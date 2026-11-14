@@ -53,6 +53,18 @@ struct DynamicTool {
   std::function<pike::Result<std::string>(const ToolCallRequest&)> handler{};
 };
 
+enum class ToolOutputStream : std::uint8_t { kStdout = 0, kStderr };
+
+// Incremental output observed while a tool executes. `text` is the newly
+// captured chunk, not the accumulated output; observers keep their own
+// bounded preview.
+struct ToolOutputChunk {
+  std::string tool_call_id{};
+  std::string tool_name{};
+  ToolOutputStream stream{ToolOutputStream::kStdout};
+  std::string text{};
+};
+
 // Executes the built-in workspace tools (`read_file`, `write_file`,
 // `edit_file`, `bash`, `codemode`) through the five-stage Tool Pipeline:
 //
@@ -101,6 +113,7 @@ class ToolPipeline {
   // the reactor thread when a validated call starts and finishes executing.
   using ExecutionObserver =
       std::function<void(const ToolCallRequest&, ExecutionPhase)>;
+  using OutputObserver = std::function<void(const ToolOutputChunk&)>;
 
   struct Config {
     // Tools execute inside this directory; relative paths and the bash cwd
@@ -118,6 +131,8 @@ class ToolPipeline {
     std::chrono::milliseconds codemode_default_timeout{30000};
     // Optional execution progress observer; empty disables notifications.
     ExecutionObserver observer{};
+    // Optional incremental output observer (stdout/stderr tails).
+    OutputObserver output_observer{};
   };
 
   ToolPipeline(pike::EventLoop& loop, Config config);
@@ -145,6 +160,16 @@ class ToolPipeline {
   // Returns false when no dynamic tool with this name is registered.
   bool UnregisterTool(std::string_view name);
   [[nodiscard]] bool HasTool(std::string_view name) const;
+
+  // Replaces the execution/output observation hooks (used by the Session
+  // Coordinator to project live tool state into the Read Model). Passing an
+  // empty callback disables that notification.
+  void SetExecutionObserver(ExecutionObserver observer);
+  void SetOutputObserver(OutputObserver observer);
+
+  // Cancels in-flight tool work (currently the active bash child) after an
+  // interrupt request. Returns the number of cancelled operations.
+  std::size_t CancelActive();
 
  private:
   struct Impl;

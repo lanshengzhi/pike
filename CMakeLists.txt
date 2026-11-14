@@ -119,6 +119,10 @@ add_library(pike_session STATIC
   src/session/JournalWriter.cpp
   src/session/ContextCompiler.cpp
   src/session/TurnEngine.cpp
+  src/session/ReadModel.cpp
+  src/session/SessionCoordinator.cpp
+  src/session/RecoveryPolicy.cpp
+  src/session/CompactionPlanner.cpp
 )
 target_include_directories(pike_session
   PUBLIC
@@ -199,6 +203,11 @@ add_executable(pike_tests
   tests/session/ConversationHistoryTest.cpp
   tests/session/JournalWriterTest.cpp
   tests/session/TurnEngineTest.cpp
+  tests/session/ReadModelTest.cpp
+  tests/session/SessionCoordinatorTest.cpp
+  tests/session/RecoveryPolicyTest.cpp
+  tests/session/CompactionPlannerTest.cpp
+  tests/session/PromptRunRecoveryTest.cpp
   tests/cli/SessionResumeE2ETest.cpp
   tests/tools/ToolPipelineTest.cpp
   tests/tools/CodemodeSandboxTest.cpp

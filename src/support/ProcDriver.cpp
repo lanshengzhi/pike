@@ -740,6 +740,22 @@ void ProcDriver::CloseChildStdin(OpId op) {
   child.on_stdin_writable = nullptr;
 }
 
+std::size_t ProcDriver::CancelAll() noexcept {
+  std::vector<OpId> ops;
+  ops.reserve(children_.size());
+  for (const auto& [op, child] : children_) {
+    (void)child;
+    ops.push_back(op);
+  }
+  std::size_t cancelled = 0;
+  for (const OpId op : ops) {
+    if (Cancel(op)) {
+      ++cancelled;
+    }
+  }
+  return cancelled;
+}
+
 bool ProcDriver::Cancel(OpId op) noexcept {
   const auto it = children_.find(op);
   if (it == children_.end()) {

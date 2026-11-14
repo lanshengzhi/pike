@@ -298,6 +298,7 @@ struct OpenAiCompatAdapter::Impl {
   pike::EventLoop& loop;
   Config config;
   HttpTransport transport;
+  std::optional<pike::OpId> active_op{};
 };
 
 Result<OpenAiCompatAdapter> OpenAiCompatAdapter::Create(pike::EventLoop& loop,
@@ -321,6 +322,17 @@ OpenAiCompatAdapter& OpenAiCompatAdapter::operator=(
 
 bool OpenAiCompatAdapter::Tracing() const noexcept {
   return impl_->transport.Tracing();
+}
+
+bool OpenAiCompatAdapter::CancelActive() {
+  if (!impl_->active_op.has_value()) {
+    return false;
+  }
+  return impl_->transport.Cancel(*impl_->active_op);
+}
+
+void OpenAiCompatAdapter::SetSessionAffinity(std::string_view session_id) {
+  impl_->config.session_affinity.assign(session_id.data(), session_id.size());
 }
 
 Result<void> OpenAiCompatAdapter::Stream(const InferenceRequest& request,
@@ -387,11 +399,14 @@ Result<void> OpenAiCompatAdapter::Stream(const InferenceRequest& request,
   PIKE_ASSIGN_OR_RETURN(pike::OpId op,
                         impl.transport.Start(std::move(http), std::move(handlers)));
 
+  impl.active_op = op;
   // The transport enforces total_timeout itself; the pump deadline is a
   // backstop in case a driver regression strands the op.
   const auto deadline =
       pike::EventLoop::Now() + impl.config.total_timeout + std::chrono::seconds{5};
-  if (const Status pump = impl.loop.RunUntil(op, deadline); !pump.has_value()) {
+  const Status pump = impl.loop.RunUntil(op, deadline);
+  impl.active_op.reset();
+  if (!pump.has_value()) {
     (void)impl.transport.Cancel(op);
     Error err = pump.error();
     err.PushFrame(std::source_location::current());

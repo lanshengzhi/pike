@@ -1,0 +1,219 @@
+#pragma once
+
+#include "pike/session/ConversationRecord.hpp"
+#include "pike/support/Result.hpp"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace pike::session {
+
+// Lifecycle of the session as observed through the Read Model.
+enum class SessionStatus : std::uint8_t {
+  kIdle = 0,
+  kRunning,
+  kClosed,
+};
+
+// One durable Conversation Record projected for observers. `id` and
+// `parent_id` are the journal/history identity of the record.
+struct ReadRecord {
+  std::string id{};
+  std::string parent_id{};
+  ConversationRecord record{};
+  bool operator==(const ReadRecord&) const = default;
+};
+
+// Live state of one in-flight tool execution. Output tails are byte-bounded
+// previews (see kToolTailBytes), not the full captured output.
+struct ActiveToolExecution {
+  std::string tool_call_id{};
+  std::string tool_name{};
+  std::string arguments_json{};
+  bool running{true};
+  std::string stdout_tail{};
+  std::string stderr_tail{};
+  bool operator==(const ActiveToolExecution&) const = default;
+};
+
+enum class ReadToolStream : std::uint8_t {
+  kStdout = 0,
+  kStderr,
+};
+
+// Recovery state of the active/most recent Prompt Run. `retry_remaining_ms`
+// is the projected countdown of the reactor-backed backoff timer; it is
+// refreshed by RecoveryRetryCountdown patches while the run waits.
+enum class RecoveryPhase : std::uint8_t {
+  kIdle = 0,
+  kRetryScheduled,
+  kCompacting,
+};
+
+struct ReadRecoveryState {
+  RecoveryPhase phase{RecoveryPhase::kIdle};
+  std::uint32_t retry_attempt{0};
+  std::uint32_t retry_budget{0};
+  std::uint64_t retry_delay_ms{0};
+  std::uint64_t retry_remaining_ms{0};
+  std::uint64_t compaction_count{0};
+  std::string error_code{};
+  bool operator==(const ReadRecoveryState&) const = default;
+};
+
+// Maximum retained bytes of each live tool output preview.
+inline constexpr std::size_t kToolTailBytes = 4096;
+
+// Complete, self-sufficient projection of session state. A Base snapshot is
+// always enough for a newly attached observer; Patches then transform it into
+// every later Base (ADR-0004).
+struct ReadModelBase {
+  std::uint64_t revision{0};
+  std::string session_id{};
+  SessionStatus status{SessionStatus::kIdle};
+  std::string active_cursor{};
+  std::vector<std::string> lineage{};
+  std::vector<ReadRecord> records{};
+  // Prompt admitted for the active/most recent Prompt Run.
+  std::string prompt{};
+  // In-flight assistant text/reasoning of the active turn.
+  std::string streaming_text{};
+  std::string streaming_reasoning{};
+  std::vector<ActiveToolExecution> active_tools{};
+  ReadRecoveryState recovery{};
+  std::uint64_t prompt_runs{0};
+  bool interrupt_requested{false};
+  std::string last_error_code{};
+  std::string last_error_message{};
+  bool operator==(const ReadModelBase&) const = default;
+};
+
+struct PromptAdmitted {
+  std::string prompt{};
+  bool operator==(const PromptAdmitted&) const = default;
+};
+
+struct AssistantTextDelta {
+  std::string text{};
+  bool operator==(const AssistantTextDelta&) const = default;
+};
+
+struct AssistantReasoningDelta {
+  std::string text{};
+  bool operator==(const AssistantReasoningDelta&) const = default;
+};
+
+struct RecordAppended {
+  std::string record_id{};
+  std::string parent_id{};
+  ConversationRecord record{};
+  bool operator==(const RecordAppended&) const = default;
+};
+
+struct ToolStarted {
+  ActiveToolExecution tool{};
+  bool operator==(const ToolStarted&) const = default;
+};
+
+struct ToolOutputDelta {
+  std::string tool_call_id{};
+  ReadToolStream stream{ReadToolStream::kStdout};
+  std::string text{};
+  bool operator==(const ToolOutputDelta&) const = default;
+};
+
+struct ToolPhaseChanged {
+  std::string tool_call_id{};
+  bool running{true};
+  bool operator==(const ToolPhaseChanged&) const = default;
+};
+
+struct ToolCompleted {
+  std::string tool_call_id{};
+  std::string record_id{};
+  std::string parent_id{};
+  ConversationRecord record{};
+  bool operator==(const ToolCompleted&) const = default;
+};
+
+struct BranchSwitched {
+  std::string active_cursor{};
+  std::vector<std::string> lineage{};
+  bool operator==(const BranchSwitched&) const = default;
+};
+
+struct InterruptRequested {
+  bool operator==(const InterruptRequested&) const = default;
+};
+
+struct RecoveryRetryScheduled {
+  std::uint32_t attempt{0};
+  std::uint32_t budget{0};
+  std::uint64_t delay_ms{0};
+  std::uint64_t remaining_ms{0};
+  std::string error_code{};
+  bool operator==(const RecoveryRetryScheduled&) const = default;
+};
+
+struct RecoveryRetryCountdown {
+  std::uint32_t attempt{0};
+  std::uint64_t remaining_ms{0};
+  bool operator==(const RecoveryRetryCountdown&) const = default;
+};
+
+struct RecoveryRetryStarted {
+  std::uint32_t attempt{0};
+  bool operator==(const RecoveryRetryStarted&) const = default;
+};
+
+struct CompactionStarted {
+  std::string error_code{};
+  std::uint32_t compaction_attempt{0};
+  bool operator==(const CompactionStarted&) const = default;
+};
+
+struct RunFinished {
+  bool success{true};
+  std::string error_code{};
+  std::string error_message{};
+  bool operator==(const RunFinished&) const = default;
+};
+
+struct SessionClosed {
+  bool operator==(const SessionClosed&) const = default;
+};
+
+using ReadModelPatchPayload =
+    std::variant<PromptAdmitted, AssistantTextDelta, AssistantReasoningDelta,
+                 RecordAppended, ToolStarted, ToolOutputDelta,
+                 ToolPhaseChanged, ToolCompleted, BranchSwitched,
+                 InterruptRequested, RecoveryRetryScheduled,
+                 RecoveryRetryCountdown, RecoveryRetryStarted,
+                 CompactionStarted, RunFinished, SessionClosed>;
+
+// Ordered, versioned delta. `revision` is the Base revision produced by
+// applying this patch (always previous revision + 1).
+struct ReadModelPatch {
+  std::uint64_t revision{0};
+  ReadModelPatchPayload payload{};
+};
+
+// A subscription receives either a complete Base snapshot or one Patch.
+using ReadModelEvent = std::variant<ReadModelBase, ReadModelPatch>;
+
+// The single state-transition function for the projection. Every coordinator
+// mutation goes through this function before being published, so
+// Apply(Base, Patches...) is exactly the live Base at the final revision.
+[[nodiscard]] ReadModelBase ApplyReadModelPatch(const ReadModelBase& base,
+                                                const ReadModelPatch& patch);
+
+// Applies an ordered patch sequence. Fails with kInvalidArgument when a patch
+// revision is not exactly the next revision, so a stale/gapped stream can
+// never silently diverge.
+[[nodiscard]] Result<ReadModelBase> ApplyReadModelPatches(
+    ReadModelBase base, std::span<const ReadModelPatch> patches);
+
+}  // namespace pike::session

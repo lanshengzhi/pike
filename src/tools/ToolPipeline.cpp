@@ -692,6 +692,14 @@ void ExecuteReadGroup(
       return;
     }
     task->data.append(buffer, static_cast<std::size_t>(n));
+    if (config.output_observer) {
+      config.output_observer(ToolOutputChunk{
+          .tool_call_id = call.request.id,
+          .tool_name = call.request.name,
+          .stream = ToolOutputStream::kStdout,
+          .text = std::string{buffer, static_cast<std::size_t>(n)},
+      });
+    }
     if (task->data.size() > cap) {
       task->truncated = true;
       finish(task);
@@ -874,7 +882,19 @@ ToolOutcome ExecuteBash(const ToolCallRequest& request, const BashArgs& args,
                       .deadline = EventLoop::Now() + timeout,
                       .working_directory = config.workspace_root,
                   },
-                  [](pike::ProcDriver::Stream, std::string_view) {},
+                  [&config, &request](pike::ProcDriver::Stream stream,
+                                      std::string_view data) {
+                    if (config.output_observer) {
+                      config.output_observer(ToolOutputChunk{
+                          .tool_call_id = request.id,
+                          .tool_name = request.name,
+                          .stream = stream == pike::ProcDriver::Stream::kStdout
+                                        ? ToolOutputStream::kStdout
+                                        : ToolOutputStream::kStderr,
+                          .text = std::string{data},
+                      });
+                    }
+                  },
                   [&final](pike::OpId, const pike::ProcDriver::Outcome& outcome) {
                     final = outcome;
                   });
@@ -1317,7 +1337,18 @@ struct ToolPipeline::Impl {
             .deadline = pike::EventLoop::Now() + timeout,
             .working_directory = config.workspace_root,
         },
-        [](pike::ProcDriver::Stream, std::string_view) {},
+        [this, job](pike::ProcDriver::Stream stream, std::string_view data) {
+          if (config.output_observer) {
+            config.output_observer(ToolOutputChunk{
+                .tool_call_id = job->call.request.id,
+                .tool_name = job->call.request.name,
+                .stream = stream == pike::ProcDriver::Stream::kStdout
+                              ? ToolOutputStream::kStdout
+                              : ToolOutputStream::kStderr,
+                .text = std::string{data},
+            });
+          }
+        },
         [this, job, timeout](pike::OpId,
                              const pike::ProcDriver::Outcome& outcome) {
           ToolOutcome tool = BashOutcome(job->call.request, outcome, timeout);
@@ -1457,6 +1488,18 @@ ToolPipeline::ToolPipeline(pike::EventLoop& loop, Config config)
     : impl_(std::make_unique<Impl>(loop, std::move(config))) {}
 
 ToolPipeline::~ToolPipeline() = default;
+
+void ToolPipeline::SetExecutionObserver(ExecutionObserver observer) {
+  impl_->config.observer = std::move(observer);
+}
+
+void ToolPipeline::SetOutputObserver(OutputObserver observer) {
+  impl_->config.output_observer = std::move(observer);
+}
+
+std::size_t ToolPipeline::CancelActive() {
+  return impl_->procs.CancelAll();
+}
 
 std::vector<pike::ai::ToolSchema> ToolPipeline::ToolSchemas() const {
   std::vector<pike::ai::ToolSchema> schemas;

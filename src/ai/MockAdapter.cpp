@@ -171,6 +171,11 @@ const std::vector<InferenceRequest>& MockAdapter::Requests() const noexcept {
   return requests_;
 }
 
+bool MockAdapter::CancelActive() {
+  cancel_requested_ = true;
+  return true;
+}
+
 Result<void> MockAdapter::Stream(const InferenceRequest& request,
                                  EventCallback on_event) {
   const std::size_t request_index = requests_.size();
@@ -198,6 +203,9 @@ Result<void> MockAdapter::Stream(const InferenceRequest& request,
 
 Result<void> MockAdapter::StreamOne(const MockTurn& turn, EventCallback& on_event) {
   std::size_t emitted = 0;
+  if (cancel_requested_) {
+    return Fail(ErrorCode::kCancelled, "mock stream cancelled");
+  }
 
   if (!turn.sse_replay.empty()) {
     const Result<std::size_t> replayed =
@@ -208,6 +216,9 @@ Result<void> MockAdapter::StreamOne(const MockTurn& turn, EventCallback& on_even
     emitted = *replayed;
   } else {
     for (const StreamEvent& ev : turn.events) {
+      if (cancel_requested_) {
+        return Fail(ErrorCode::kCancelled, "mock stream cancelled");
+      }
       ++emitted;
       on_event(ev);
     }
