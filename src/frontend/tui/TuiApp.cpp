@@ -918,6 +918,17 @@ class TuiApp {
     if (base_.status == pike::session::SessionStatus::kRunning) {
       status += "  Esc/Ctrl+C interrupt";
     }
+    if (base_.recovery.phase == pike::session::RecoveryPhase::kRetryScheduled) {
+      status += "  retry " + std::to_string(base_.recovery.retry_attempt) +
+                "/" + std::to_string(base_.recovery.retry_budget) + " in " +
+                std::to_string(base_.recovery.retry_remaining_ms) + "ms";
+    } else if (base_.recovery.phase ==
+               pike::session::RecoveryPhase::kCompacting) {
+      status += "  compacting";
+      if (!base_.recovery.error_code.empty()) {
+        status += " (" + base_.recovery.error_code + ")";
+      }
+    }
     if (!status_message_.empty()) {
       status += "  |  " + status_message_;
     }
