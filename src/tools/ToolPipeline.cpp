@@ -1370,8 +1370,9 @@ struct ToolPipeline::Impl {
   // Async host bridge used by the Codemode sandbox. Calls are validated and
   // authorized eagerly, queued in guest request order, and started by
   // DrainHostJobs on the reactor; each reports exactly once, possibly after the
-  // sandbox run has already been abandoned. Recursive codemode calls are
-  // rejected.
+  // sandbox run has already been abandoned. Recursive codemode calls and
+  // dynamically registered tools are rejected: a dynamic handler may pump the
+  // reactor on its own deadline, which the sandbox budget cannot bound.
   CodemodeHostOperation StartHostCall(const CodemodeHostCall& call,
                                       CodemodeHostCallback complete) {
     const auto reject = [&complete](pike::Error error) {

@@ -330,6 +330,36 @@ TEST_CASE("ToolPipeline codemode: host calls keep strict guest request order") {
   CHECK(ReadFileText(workspace.Path(), "race.txt") == "third");
 }
 
+TEST_CASE("ToolPipeline codemode: dynamically registered tools are rejected at the host bridge") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  int calls = 0;
+  REQUIRE(pipeline
+              .RegisterTool({.schema = {.name = "mcp__fake__echo"},
+                             .handler = [&calls](const ToolCallRequest&) {
+                               ++calls;
+                               return std::string{"should not run"};
+                             }})
+              .has_value());
+
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    try {
+      await tools.call("mcp__fake__echo", { text: "hi" });
+      return "accepted";
+    } catch (error) {
+      return error.code + ":" + error.message;
+    }
+  )");
+
+  CAPTURE(outcome.error.message);
+  CHECK(outcome.success == true);
+  CHECK(outcome.content.find("ToolValidationFailed") != std::string::npos);
+  CHECK(outcome.content.find("dynamically registered") != std::string::npos);
+  CHECK(calls == 0);
+}
+
 TEST_CASE("ToolPipeline codemode: a timed-out run leaves no queued host calls behind") {
   pike::EventLoop loop;
   TempDir workspace;

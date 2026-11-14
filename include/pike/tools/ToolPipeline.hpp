@@ -127,8 +127,8 @@ class ToolPipeline {
   ToolPipeline(ToolPipeline&&) = delete;
   ToolPipeline& operator=(ToolPipeline&&) = delete;
 
-  // JSON-Schema descriptors of the built-in tools, advertised to the model
-  // through InferenceRequest::tools.
+  // JSON-Schema descriptors of the built-in and dynamically registered tools,
+  // advertised to the model through InferenceRequest::tools.
   [[nodiscard]] std::vector<pike::ai::ToolSchema> ToolSchemas() const;
 
   // Runs all five stages over one batch. The returned outcomes are always in
