@@ -174,6 +174,7 @@ TEST_CASE("TraceRecorder: response headers are recorded with credentials redacte
   const std::vector<HttpHeader> headers{
       {"Content-Type", "text/event-stream"},
       {"X-Api-Key", "pike-secret-response-key"},
+      {"Set-Cookie", "pike-secret-response-cookie; Path=/"},
       {"X-Request-Id", "req-123"},
   };
   recorder->RecordResponseStart(
@@ -189,9 +190,13 @@ TEST_CASE("TraceRecorder: response headers are recorded with credentials redacte
                        "text/event-stream\n") != std::string::npos);
   CHECK(contents->find(": PIKE_TRACE response-header X-Request-Id: req-123\n") !=
         std::string::npos);
-  // Response-side credentials are redacted exactly like request-side ones.
+  // Response-side credentials are redacted exactly like request-side ones,
+  // including freshly issued session cookies.
   CHECK(contents->find("pike-secret-response-key") == std::string::npos);
+  CHECK(contents->find("pike-secret-response-cookie") == std::string::npos);
   CHECK(contents->find(": PIKE_TRACE response-header X-Api-Key: <redacted>\n") !=
+        std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE response-header Set-Cookie: <redacted>\n") !=
         std::string::npos);
 }
 
@@ -251,6 +256,7 @@ TEST_CASE("TraceRecorder: request metadata is SSE comments with credentials reda
       {"Authorization", "Bearer pike-secret-token"},
       {"Proxy-Authorization", "Basic pike-secret-proxy"},
       {"X-Api-Key", "pike-secret-key"},
+      {"Cookie", "pike-secret-cookie"},
       {"Content-Type", "application/json"},
   };
   recorder->RecordRequest("POST", "http://127.0.0.1:9/v1/chat/completions",
@@ -268,6 +274,10 @@ TEST_CASE("TraceRecorder: request metadata is SSE comments with credentials reda
   CHECK(contents->find("pike-secret-token") == std::string::npos);
   CHECK(contents->find("pike-secret-proxy") == std::string::npos);
   CHECK(contents->find("pike-secret-key") == std::string::npos);
+  // Session cookies are credentials too: the trace must never hold them.
+  CHECK(contents->find("pike-secret-cookie") == std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE request-header Cookie: <redacted>\n") !=
+        std::string::npos);
   CHECK(contents->find("<redacted>") != std::string::npos);
   CHECK(contents->find("application/json") != std::string::npos);
   CHECK(contents->find("data: {\"x\":1}\r\n\r\n") != std::string::npos);

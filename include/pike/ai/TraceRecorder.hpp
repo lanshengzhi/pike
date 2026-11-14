@@ -19,8 +19,10 @@ namespace pike::ai {
 // SseParser); response body bytes are appended verbatim. The result feeds
 // directly into the Mock Adapter for offline replay:
 //   PIKE_TRACE=<path> run   ->   PIKE_MOCK_SSE=<same path> replay
-// Credential headers (Authorization, Proxy-Authorization, X-Api-Key) are
-// redacted before writing, in both request and response headers.
+// Credential headers -- Authorization, Proxy-Authorization, X-Api-Key, and
+// the cookie family (Cookie, Cookie2, Set-Cookie, Set-Cookie2), which carry
+// live session credentials -- are redacted before writing, in both request
+// and response headers.
 //
 // Path exclusivity: a trace path may be held by at most one live recorder
 // per process. Open() on a path that is already held fails with

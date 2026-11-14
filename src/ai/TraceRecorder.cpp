@@ -85,8 +85,12 @@ Result<TraceRecorder> TraceRecorder::Open(const std::string_view path) {
 
 bool TraceRecorder::IsCredentialHeader(const std::string_view name) noexcept {
   const std::string lower = LowerAscii(name);
+  // Cookie headers carry live session credentials in both directions
+  // (Cookie/Cookie2 on requests, Set-Cookie/Set-Cookie2 on responses), so
+  // they are redacted exactly like explicit credential headers.
   return lower == "authorization" || lower == "proxy-authorization" ||
-         lower == "x-api-key";
+         lower == "x-api-key" || lower == "cookie" || lower == "cookie2" ||
+         lower == "set-cookie" || lower == "set-cookie2";
 }
 
 void TraceRecorder::RecordRequest(

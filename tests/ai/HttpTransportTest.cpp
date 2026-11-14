@@ -304,7 +304,8 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
       loop, [&](std::string_view request) {
         request_seen.assign(request.data(), request.size());
         HttpResponseScript script;
-        script.headers = {{"Content-Type", "text/event-stream"}};
+        script.headers = {{"Content-Type", "text/event-stream"},
+                          {"Set-Cookie", "pike-secret-set-cookie; Path=/"}};
         script.chunks = {payload.substr(0, 50), payload.substr(50)};
         script.chunk_delays_ms = {0, 15};
         return script;
@@ -336,6 +337,7 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
   HttpRequest request{.method = "POST",
                       .url = server.BaseUrl() + "/v1/chat/completions"};
   request.headers = {{"Authorization", "Bearer pike-secret-token"},
+                     {"Cookie", "pike-secret-cookie"},
                      {"Content-Type", "application/json"}};
   request.body = R"({"model":"mock-model"})";
   const auto op =
@@ -345,6 +347,7 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
 
   // The wire carried the real credential; the trace must not.
   CHECK(request_seen.find("Bearer pike-secret-token") != std::string::npos);
+  CHECK(request_seen.find("pike-secret-cookie") != std::string::npos);
   CHECK(log.completed);
   CHECK(log.outcome.ok());
   CHECK(JoinChunks(log.chunks) == payload);
@@ -356,6 +359,14 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
   std::remove(path.c_str());
   REQUIRE(contents.has_value());
   CHECK(contents->find("pike-secret-token") == std::string::npos);
+  // Session cookies travel the wire in both directions but must never
+  // reach the trace fixture.
+  CHECK(contents->find("pike-secret-cookie") == std::string::npos);
+  CHECK(contents->find("pike-secret-set-cookie") == std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE request-header Cookie: <redacted>\n") !=
+        std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE response-header Set-Cookie: "
+                       "<redacted>\n") != std::string::npos);
   CHECK(contents->find("<redacted>") != std::string::npos);
   CHECK(contents->find(": PIKE_TRACE request POST ") != std::string::npos);
   CHECK(contents->find(": PIKE_TRACE response 200\n") != std::string::npos);
