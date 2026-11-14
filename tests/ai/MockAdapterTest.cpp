@@ -20,6 +20,7 @@ using pike::ai::ReasoningDelta;
 using pike::ai::StreamEvent;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
+using pike::ai::ThinkingSignature;
 using pike::ai::ToolCallDelta;
 using pike::ai::ToolCall;
 using pike::ai::Usage;
@@ -126,6 +127,7 @@ TEST_CASE("MockAdapter: recorded Anthropic SSE replays through the Anthropic dec
       Usage{.prompt_tokens = 25, .completion_tokens = 1, .total_tokens = 26},
       ReasoningDelta{.text = "Let me "},
       ReasoningDelta{.text = "check the weather."},
+      ThinkingSignature{.signature = "SigMock123"},
       TextDelta{.text = "I'll check "},
       TextDelta{.text = "the weather."},
       ToolCallDelta{.index = 2, .id = "toolu_01Mock", .name = "get_weather"},

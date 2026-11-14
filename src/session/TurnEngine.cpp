@@ -64,6 +64,7 @@ pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
     request.tools = pipeline_.ToolSchemas();
 
     std::string turn_text;
+    std::vector<pike::ai::AssistantBlock> turn_blocks;
     std::vector<pike::ai::ToolCall> tool_calls;
     const auto stream =
         adapter_.Stream(request, [&](const pike::ai::StreamEvent& event) {
@@ -72,6 +73,29 @@ pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
           }
           if (const auto* delta = std::get_if<pike::ai::TextDelta>(&event)) {
             turn_text += delta->text;
+            if (turn_blocks.empty() ||
+                !std::holds_alternative<pike::ai::TextBlock>(turn_blocks.back())) {
+              turn_blocks.emplace_back(pike::ai::TextBlock{});
+            }
+            std::get<pike::ai::TextBlock>(turn_blocks.back()).text += delta->text;
+          } else if (const auto* reasoning =
+                         std::get_if<pike::ai::ReasoningDelta>(&event)) {
+            if (turn_blocks.empty() ||
+                !std::holds_alternative<pike::ai::ThinkingBlock>(
+                    turn_blocks.back())) {
+              turn_blocks.emplace_back(pike::ai::ThinkingBlock{});
+            }
+            std::get<pike::ai::ThinkingBlock>(turn_blocks.back()).thinking +=
+                reasoning->text;
+          } else if (const auto* signature =
+                         std::get_if<pike::ai::ThinkingSignature>(&event)) {
+            if (turn_blocks.empty() ||
+                !std::holds_alternative<pike::ai::ThinkingBlock>(
+                    turn_blocks.back())) {
+              turn_blocks.emplace_back(pike::ai::ThinkingBlock{});
+            }
+            std::get<pike::ai::ThinkingBlock>(turn_blocks.back()).signature +=
+                signature->signature;
           } else if (const auto* call = std::get_if<pike::ai::ToolCall>(&event)) {
             // The decoder emits fully reassembled calls before StreamFinished.
             tool_calls.push_back(*call);
@@ -86,13 +110,20 @@ pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
         .content = turn_text,
     };
     assistant.tool_calls.reserve(tool_calls.size());
+    turn_blocks.reserve(turn_blocks.size() + tool_calls.size());
     for (const pike::ai::ToolCall& call : tool_calls) {
       assistant.tool_calls.push_back(pike::ai::ToolCallRef{
           .id = call.id,
           .name = call.name,
           .arguments = call.arguments,
       });
+      turn_blocks.push_back(pike::ai::ToolUseBlock{
+          .id = call.id,
+          .name = call.name,
+          .input_json = call.arguments,
+      });
     }
+    assistant.blocks = std::move(turn_blocks);
     transcript.push_back(std::move(assistant));
 
     if (tool_calls.empty()) {
@@ -117,6 +148,7 @@ pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
       transcript.push_back(pike::ai::ModelMessage{
           .role = pike::ai::MessageRole::kTool,
           .content = NormalizeOutcome(outcome),
+          .tool_use_id = outcome.tool_call_id,
           .tool_call_id = outcome.tool_call_id,
       });
     }

@@ -48,6 +48,8 @@ struct MockScript {
 //   PIKE_MOCK_FORMAT=<format>      replay decoder: "openai" (default) | "anthropic"
 //   PIKE_MOCK_ERROR=<Code[:msg]>   terminal structured error (Code = ErrorCodeName);
 //                                  with a turn directory it fails the last turn
+//   PIKE_MOCK_CAPTURE_DIR=<dir>    write request-<n>.json for every Stream()
+//                                  call (test/diagnostic seam)
 //   (neither set)                   canned deterministic greeting
 [[nodiscard]] pike::Result<MockScript> MockScriptFromEnv();
 
@@ -69,6 +71,7 @@ class MockAdapter final : public ProviderAdapter {
   MockScript script_;
   std::size_t next_turn_{0};
   std::vector<InferenceRequest> requests_;
+  std::string capture_dir_{};  // PIKE_MOCK_CAPTURE_DIR at construction.
 };
 
 }  // namespace pike::ai

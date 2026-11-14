@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -44,26 +45,39 @@ struct ToolOutcome {
 // `edit_file`, `bash`) through the five-stage Tool Pipeline:
 //
 //   Validate   - parse the arguments JSON and check required fields and
-//                types per tool. Unknown tool names and invalid arguments
-//                become kToolValidationFailed outcomes here.
-//   Authorize  - resolve file-tool paths against the workspace root; paths
-//                escaping the workspace are rejected (kInvalidArgument).
+//                types per tool. Unknown fields, missing required fields,
+//                unknown tool names, and invalid values become
+//                kToolValidationFailed outcomes here.
+//   Authorize  - resolve file-tool paths against the workspace root with
+//                symlink-aware canonicalization; paths escaping the workspace
+//                are rejected (kInvalidArgument).
 //   Schedule   - split the batch into read-only groups and a serial lane.
-//                Read-only tools are scheduled concurrently within their
-//                group; mutating and shell tools keep strict request order.
-//                A read group runs at its position in the request stream, so
-//                reads observe every mutation requested before them.
+//                Read-only tools are dispatched concurrently through reactor
+//                operations within their group; mutating and shell tools keep
+//                strict request order. A read group runs at its position in
+//                the request stream, so reads observe every mutation
+//                requested before them.
 //   Execute    - run the scheduled lanes on the reactor thread. bash runs
 //                asynchronously through the ProcDriver and is pumped to
-//                completion with EventLoop::RunUntil; local file tools run
-//                synchronously against the workspace.
+//                completion with EventLoop::RunUntil; read_file streams
+//                through reactor-scheduled chunk reads; the remaining local
+//                file tools run synchronously against the workspace.
 //   Normalize  - project every result back to a ToolOutcome in the original
 //                request order, success or failure.
 //
 // Single-threaded determinism (ADR-0001): all work happens on the reactor
-// thread; "concurrent" describes conservative scheduling, never threads.
+// thread; "concurrent" means overlapping reactor-scheduled operations, never
+// threads.
 class ToolPipeline {
  public:
+  enum class ExecutionPhase : std::uint8_t { kStarted = 0, kFinished };
+
+  // Observation hook for live tool progress (frontends/ReadModel) and for
+  // deterministic scheduling assertions in tests. Invoked synchronously on
+  // the reactor thread when a validated call starts and finishes executing.
+  using ExecutionObserver =
+      std::function<void(const ToolCallRequest&, ExecutionPhase)>;
+
   struct Config {
     // Tools execute inside this directory; relative paths and the bash cwd
     // resolve against it. Must name an existing directory (canonicalized).
@@ -74,6 +88,8 @@ class ToolPipeline {
     std::size_t max_output_bytes{1u << 20};
     // Maximum bytes read_file returns.
     std::size_t max_read_bytes{1u << 20};
+    // Optional execution progress observer; empty disables notifications.
+    ExecutionObserver observer{};
   };
 
   ToolPipeline(pike::EventLoop& loop, Config config);

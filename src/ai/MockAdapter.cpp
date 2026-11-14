@@ -4,7 +4,10 @@
 #include "pike/ai/OpenAiStreamDecoder.hpp"
 #include "pike/ai/SseParser.hpp"
 
+#include <glaze/glaze.hpp>
+
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 #include <unistd.h>
@@ -70,9 +73,99 @@ Result<std::size_t> ReplayRecordedSse(const std::string& bytes,
   return emitted;
 }
 
+// Deterministic request capture for the CLI E2E seam: each Stream() call
+// writes request-<n>.json so a test can prove later turns observed the tool
+// results produced by earlier turns.
+struct CaptureToolCall {
+  std::string id{};
+  std::string name{};
+  std::string arguments{};
+};
+
+struct CaptureMessage {
+  std::string role{};
+  std::string content{};
+  std::string tool_use_id{};
+  std::string tool_call_id{};
+  std::vector<CaptureToolCall> tool_calls{};
+};
+
+struct CaptureRequest {
+  std::string model{};
+  std::string system{};
+  std::vector<std::string> tools{};
+  std::vector<CaptureMessage> messages{};
+};
+
+std::string_view CaptureRoleName(MessageRole role) {
+  switch (role) {
+    case MessageRole::kSystem:
+      return "system";
+    case MessageRole::kUser:
+      return "user";
+    case MessageRole::kAssistant:
+      return "assistant";
+    case MessageRole::kTool:
+      return "tool";
+  }
+  return "user";
+}
+
+Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
+                                 const InferenceRequest& request) {
+  CaptureRequest capture;
+  capture.model = request.model;
+  capture.system = request.system;
+  capture.tools.reserve(request.tools.size());
+  for (const ToolSchema& tool : request.tools) {
+    capture.tools.push_back(tool.name);
+  }
+  capture.messages.reserve(request.messages.size());
+  for (const ModelMessage& message : request.messages) {
+    CaptureMessage wire{
+        .role = std::string{CaptureRoleName(message.role)},
+        .content = message.content,
+        .tool_use_id = message.tool_use_id,
+        .tool_call_id = message.tool_call_id,
+    };
+    wire.tool_calls.reserve(message.tool_calls.size());
+    for (const ToolCallRef& call : message.tool_calls) {
+      wire.tool_calls.push_back(CaptureToolCall{
+          .id = call.id, .name = call.name, .arguments = call.arguments});
+    }
+    capture.messages.push_back(std::move(wire));
+  }
+
+  std::string text;
+  if (const auto ec = glz::write_json(capture, text)) {
+    return Fail(ErrorCode::kInternal,
+                "Failed to encode mock request capture: " +
+                    glz::format_error(ec, text));
+  }
+  const std::string path =
+      dir + "/request-" + std::to_string(index) + ".json";
+  std::FILE* f = std::fopen(path.c_str(), "wb");
+  if (f == nullptr) {
+    return Fail(ErrorCode::kIoError,
+                std::string{"Failed to open mock request capture: "} + path);
+  }
+  const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+  const bool close_ok = std::fclose(f) == 0;
+  if (!ok || !close_ok) {
+    return Fail(ErrorCode::kIoError,
+                std::string{"Failed to write mock request capture: "} + path);
+  }
+  return Ok();
+}
+
 }  // namespace
 
-MockAdapter::MockAdapter(MockScript script) : script_(std::move(script)) {}
+MockAdapter::MockAdapter(MockScript script) : script_(std::move(script)) {
+  if (const char* dir = std::getenv("PIKE_MOCK_CAPTURE_DIR");
+      dir != nullptr && dir[0] != '\0') {
+    capture_dir_ = dir;
+  }
+}
 
 const std::vector<InferenceRequest>& MockAdapter::Requests() const noexcept {
   return requests_;
@@ -80,6 +173,10 @@ const std::vector<InferenceRequest>& MockAdapter::Requests() const noexcept {
 
 Result<void> MockAdapter::Stream(const InferenceRequest& request,
                                  EventCallback on_event) {
+  const std::size_t request_index = requests_.size();
+  if (!capture_dir_.empty()) {
+    PIKE_TRY(WriteRequestCapture(capture_dir_, request_index, request));
+  }
   requests_.push_back(request);
 
   if (!script_.turns.empty()) {

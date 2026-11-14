@@ -13,6 +13,8 @@ namespace {
 
 // Wire shapes (OpenAI chat.completion.chunk). Unknown JSON fields are ignored;
 // nullable/missing fields map to std::optional.
+namespace openai_stream_wire {
+
 struct ChunkToolCallFunction {
   std::optional<std::string> name{};
   std::optional<std::string> arguments{};
@@ -56,6 +58,10 @@ struct WireBody {
   std::optional<std::vector<ChunkChoice>> choices{};
   std::optional<ChunkUsage> usage{};
 };
+
+}
+
+using namespace openai_stream_wire;
 
 Result<FinishReason> MapFinishReason(std::string_view reason) {
   if (reason == "stop") {

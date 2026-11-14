@@ -43,9 +43,35 @@ std::string_view RoleName(MessageRole role) {
   return "user";
 }
 
+namespace openai_wire {
+
+struct WireToolCallFunction {
+  std::string name{};
+  std::string arguments{};
+};
+
+struct WireToolCall {
+  std::string id{};
+  std::string type{"function"};
+  WireToolCallFunction function{};
+};
+
 struct WireMessage {
   std::string role{};
-  std::string content{};
+  std::optional<std::string> content{};
+  std::optional<std::vector<WireToolCall>> tool_calls{};
+  std::optional<std::string> tool_call_id{};
+};
+
+struct WireToolFunction {
+  std::string name{};
+  std::string description{};
+  glz::raw_json parameters{};
+};
+
+struct WireTool {
+  std::string type{"function"};
+  WireToolFunction function{};
 };
 
 struct WireStreamOptions {
@@ -60,30 +86,74 @@ struct WireRequestBody {
   WireStreamOptions stream_options{};
   std::optional<double> temperature{};
   std::optional<std::int32_t> max_tokens{};
+  std::optional<std::vector<WireTool>> tools{};
 };
+
+}
+
+using namespace openai_wire;
 
 Result<std::string> BuildRequestBody(const InferenceRequest& request) {
   WireRequestBody body{.model = request.model};
   if (!request.system.empty()) {
-    body.messages.push_back(WireMessage{.role = "system", .content = request.system});
+    body.messages.push_back(WireMessage{.role = "system",
+                                        .content = request.system});
   }
   body.messages.reserve(body.messages.size() + request.messages.size());
   for (const ModelMessage& message : request.messages) {
-    body.messages.push_back(WireMessage{
-        .role = std::string{RoleName(message.role)},
-        .content = message.content,
-    });
+    WireMessage wire{.role = std::string{RoleName(message.role)},
+                     .content = message.content};
+    if (!message.tool_calls.empty()) {
+      std::vector<WireToolCall> calls;
+      calls.reserve(message.tool_calls.size());
+      for (const ToolCallRef& call : message.tool_calls) {
+        calls.push_back(WireToolCall{
+            .id = call.id,
+            .function = WireToolCallFunction{.name = call.name,
+                                             .arguments = call.arguments},
+        });
+      }
+      wire.tool_calls = std::move(calls);
+    }
+    if (!message.tool_call_id.empty()) {
+      wire.tool_call_id = message.tool_call_id;
+    } else if (!message.tool_use_id.empty()) {
+      wire.tool_call_id = message.tool_use_id;
+    }
+    body.messages.push_back(std::move(wire));
   }
   body.temperature = request.sampling.temperature;
   body.max_tokens = request.sampling.max_tokens;
 
-  std::string text;
-  if (const auto ec = glz::write_json(body, text)) {
+  if (!request.tools.empty()) {
+    body.tools.emplace();
+    body.tools->reserve(request.tools.size());
+    for (const ToolSchema& schema : request.tools) {
+      glz::generic parameters;
+      if (const auto ec = glz::read_json(parameters, schema.parameters_json);
+          ec) {
+        return Fail(ErrorCode::kInternal,
+                    "Tool '" + schema.name +
+                        "' parameters_json is not valid JSON: " +
+                        glz::format_error(ec, schema.parameters_json));
+      }
+      body.tools->push_back(WireTool{
+          .function = WireToolFunction{
+              .name = schema.name,
+              .description = schema.description,
+              .parameters = glz::raw_json{schema.parameters_json},
+          },
+      });
+    }
+  }
+
+  const auto text = glz::write_json(body);
+  if (!text.has_value()) {
     return Fail(ErrorCode::kInternal,
                 "Failed to encode OpenAI chat completions request: " +
-                    glz::format_error(ec, text));
+                    glz::format_error(text.error(), ""));
   }
-  return text;
+  return *text;
 }
 
 std::string_view Trim(std::string_view value) {

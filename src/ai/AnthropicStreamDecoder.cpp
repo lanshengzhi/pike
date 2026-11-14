@@ -13,6 +13,8 @@ namespace {
 
 // Wire shapes (Anthropic Messages SSE). Unknown JSON fields are ignored;
 // nullable/missing fields map to std::optional.
+namespace anthropic_stream_wire {
+
 struct WireUsage {
   std::optional<std::int64_t> input_tokens{};
   std::optional<std::int64_t> output_tokens{};
@@ -36,6 +38,7 @@ struct WireDelta {
   std::optional<std::string> type{};
   std::optional<std::string> text{};
   std::optional<std::string> thinking{};
+  std::optional<std::string> signature{};
   std::optional<std::string> partial_json{};
   std::optional<std::string> stop_reason{};
 };
@@ -56,6 +59,10 @@ struct WireBody {
   std::optional<WireUsage> usage{};
   std::optional<WireError> error{};
 };
+
+}
+
+using namespace anthropic_stream_wire;
 
 Result<FinishReason> MapStopReason(std::string_view reason) {
   if (reason == "end_turn" || reason == "stop_sequence") {
@@ -184,6 +191,10 @@ Result<void> AnthropicStreamDecoder::FeedSseEvent(
       if (delta.thinking.has_value()) {
         Emit(ReasoningDelta{.text = *delta.thinking});
       }
+    } else if (delta_type == "signature_delta") {
+      if (delta.signature.has_value()) {
+        Emit(ThinkingSignature{.signature = *delta.signature});
+      }
     } else if (delta_type == "input_json_delta") {
       if (delta.partial_json.has_value()) {
         const std::size_t call_index = static_cast<std::size_t>(std::max<std::int64_t>(index, 0));
@@ -191,7 +202,7 @@ Result<void> AnthropicStreamDecoder::FeedSseEvent(
         Emit(ToolCallDelta{.index = call_index, .arguments_fragment = *delta.partial_json});
       }
     }
-    // signature_delta and unknown delta types carry no normalized event.
+    // Unknown delta types carry no normalized event.
     return Ok();
   }
 

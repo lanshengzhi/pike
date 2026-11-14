@@ -1,7 +1,10 @@
 #include <doctest/doctest.h>
 
+#include <glaze/glaze.hpp>
+
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -288,13 +291,24 @@ std::string ReadFile(const std::string& path) {
   return content;
 }
 
+std::optional<glz::generic> ReadJsonFile(const std::string& path) {
+  const std::string text = ReadFile(path);
+  glz::generic doc{};
+  if (glz::read_json(doc, text)) {
+    return std::nullopt;
+  }
+  return doc;
+}
+
 }  // namespace
 
-TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, and verifies a file") {
+TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, verifies, and feeds results back") {
   TempDir workspace{"/tmp/pike-e2e-workspace-XXXXXX"};
   TempDir script_dir{"/tmp/pike-e2e-mock-XXXXXX"};
+  TempDir capture_dir{"/tmp/pike-e2e-capture-XXXXXX"};
   REQUIRE(!workspace.Path().empty());
   REQUIRE(!script_dir.Path().empty());
+  REQUIRE(!capture_dir.Path().empty());
 
   // The workspace starts with a note the agent must fix.
   WriteFile(workspace.Path() + "/note.txt", "hello pike\n");
@@ -323,14 +337,48 @@ TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, and verifies a fil
   WriteFile(script_dir.Path() + "/turn-3.sse",
             MakeTurnSse("Note fixed.", {}, "stop"));
 
-  const RunResult result =
-      RunPike({"--print", "please fix note.txt"},
-              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path()},
-              workspace.Path());
+  const RunResult result = RunPike(
+      {"--print", "please fix note.txt"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+       "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
+      workspace.Path());
 
   CHECK(result.exit_code == 0);
   CHECK(result.stdout_text == "Reading the note. Editing. Verifying. Note fixed.\n");
   CHECK(result.stderr_text.empty());
   // The tool loop actually executed inside the temporary workspace.
   CHECK(ReadFile(workspace.Path() + "/note.txt") == "hello world\n");
+
+  // Every request the model saw is captured at the MockAdapter seam. The
+  // second turn must contain the read_file result (not just the original
+  // prompt), and the fourth turn must contain every prior tool result,
+  // proving the multi-turn feedback loop rather than four independent runs.
+  const auto request0 = ReadJsonFile(capture_dir.Path() + "/request-0.json");
+  const auto request1 = ReadJsonFile(capture_dir.Path() + "/request-1.json");
+  const auto request3 = ReadJsonFile(capture_dir.Path() + "/request-3.json");
+  REQUIRE(request0.has_value());
+  REQUIRE(request1.has_value());
+  REQUIRE(request3.has_value());
+
+  CHECK((*request0)["tools"].get_array().size() == 4);
+  const auto& messages1 = (*request1)["messages"].get_array();
+  REQUIRE(messages1.size() == 3);
+  CHECK(messages1[0]["role"].get_string() == "user");
+  CHECK(messages1[1]["role"].get_string() == "assistant");
+  REQUIRE(messages1[1]["tool_calls"].get_array().size() == 1);
+  CHECK(messages1[1]["tool_calls"].get_array()[0]["id"].get_string() ==
+        "call_read");
+  CHECK(messages1[2]["role"].get_string() == "tool");
+  CHECK(messages1[2]["tool_call_id"].get_string() == "call_read");
+  CHECK(messages1[2]["content"].get_string() == "hello pike\n");
+
+  const auto& messages3 = (*request3)["messages"].get_array();
+  REQUIRE(messages3.size() == 7);
+  CHECK(messages3[2]["tool_call_id"].get_string() == "call_read");
+  CHECK(messages3[2]["content"].get_string() == "hello pike\n");
+  CHECK(messages3[4]["tool_call_id"].get_string() == "call_edit");
+  CHECK(messages3[4]["content"].get_string() == "edited note.txt");
+  CHECK(messages3[6]["tool_call_id"].get_string() == "call_verify");
+  CHECK(messages3[6]["content"].get_string().find("exit_code=0") !=
+        std::string::npos);
 }

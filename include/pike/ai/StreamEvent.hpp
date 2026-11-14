@@ -16,6 +16,14 @@ struct ReasoningDelta {
   bool operator==(const ReasoningDelta&) const = default;
 };
 
+// Provider signature for the current thinking block (Anthropic
+// signature_delta). It must be retained verbatim in assistant history for
+// extended-thinking/tool-use round trips.
+struct ThinkingSignature {
+  std::string signature{};
+  bool operator==(const ThinkingSignature&) const = default;
+};
+
 // Raw per-content-block projection of one tool call: a Start opens the
 // provider's block slot and InputDeltas append its JSON fragments. Anthropic
 // emits this sequence alongside the normalized ToolCallDelta/ToolCall pair;
@@ -76,7 +84,8 @@ struct StreamFinished {
 };
 
 using StreamEvent =
-    std::variant<TextDelta, ReasoningDelta, ToolCallStart, ToolCallInputDelta,
-                 ToolCallDelta, ToolCall, Usage, StreamFinished>;
+    std::variant<TextDelta, ReasoningDelta, ThinkingSignature, ToolCallStart,
+                 ToolCallInputDelta, ToolCallDelta, ToolCall, Usage,
+                 StreamFinished>;
 
 }  // namespace pike::ai

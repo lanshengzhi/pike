@@ -1,5 +1,8 @@
 #include <doctest/doctest.h>
 
+#include <glaze/glaze.hpp>
+
+#include <pike/ai/AnthropicAdapter.hpp>
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/session/TurnEngine.hpp>
 #include <pike/support/EventLoop.hpp>
@@ -19,9 +22,11 @@ using pike::ai::FinishReason;
 using pike::ai::MockAdapter;
 using pike::ai::MockScript;
 using pike::ai::MockTurn;
+using pike::ai::ReasoningDelta;
 using pike::ai::StreamEvent;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
+using pike::ai::ThinkingSignature;
 using pike::ai::ToolCall;
 using pike::session::TurnEngine;
 
@@ -277,4 +282,74 @@ TEST_CASE("TurnEngine: the observer sees streamed text deltas in order") {
 
   REQUIRE(result.has_value());
   CHECK(observed == "ab");
+}
+
+TEST_CASE("TurnEngine: extended-thinking tool history retains signature for Anthropic replay") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events =
+                   {ReasoningDelta{.text = "Let me check. "},
+                    ThinkingSignature{.signature = "SigMock123"},
+                    TextDelta{.text = "Checking. "},
+                    Call("toolu_01Mock", "bash", R"({"command":"true"})"),
+                    StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "Done."},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+
+  TurnEngine engine{loop, adapter, pipeline,
+                    {.model = "claude-mock-1"}};
+  const auto result = engine.Run("check the workspace");
+
+  REQUIRE(result.has_value());
+  REQUIRE(result->transcript.size() == 4);
+
+  const auto& assistant = result->transcript[1];
+  REQUIRE(assistant.blocks.size() == 3);
+  const auto* thinking = std::get_if<pike::ai::ThinkingBlock>(&assistant.blocks[0]);
+  REQUIRE(thinking != nullptr);
+  CHECK(thinking->thinking == "Let me check. ");
+  CHECK(thinking->signature == "SigMock123");
+  const auto* text = std::get_if<pike::ai::TextBlock>(&assistant.blocks[1]);
+  REQUIRE(text != nullptr);
+  CHECK(text->text == "Checking. ");
+  const auto* tool_use = std::get_if<pike::ai::ToolUseBlock>(&assistant.blocks[2]);
+  REQUIRE(tool_use != nullptr);
+  CHECK(tool_use->id == "toolu_01Mock");
+  CHECK(tool_use->name == "bash");
+  CHECK(tool_use->input_json == R"({"command":"true"})");
+
+  const auto& tool_result = result->transcript[2];
+  CHECK(tool_result.tool_use_id == "toolu_01Mock");
+  CHECK(tool_result.tool_call_id == "toolu_01Mock");
+
+  // The next Anthropic request replays the signed thinking block verbatim and
+  // answers the tool_use with a tool_result block in the same round trip.
+  REQUIRE(adapter.Requests().size() == 2);
+  const auto payload = pike::ai::SerializeAnthropicRequest(adapter.Requests()[1]);
+  REQUIRE(payload.has_value());
+  glz::generic wire{};
+  REQUIRE(!static_cast<bool>(glz::read_json(wire, *payload)));
+  const auto& messages = wire["messages"].get_array();
+  REQUIRE(messages.size() == 3);
+  const auto& wire_blocks = messages[1]["content"].get_array();
+  REQUIRE(wire_blocks.size() == 3);
+  CHECK(wire_blocks[0]["type"].get_string() == "thinking");
+  CHECK(wire_blocks[0]["thinking"].get_string() == "Let me check. ");
+  CHECK(wire_blocks[0]["signature"].get_string() == "SigMock123");
+  CHECK(wire_blocks[1]["type"].get_string() == "text");
+  CHECK(wire_blocks[1]["text"].get_string() == "Checking. ");
+  CHECK(wire_blocks[2]["type"].get_string() == "tool_use");
+  CHECK(wire_blocks[2]["id"].get_string() == "toolu_01Mock");
+  CHECK(wire_blocks[2]["name"].get_string() == "bash");
+  const auto& wire_result = messages[2]["content"].get_array();
+  REQUIRE(wire_result.size() == 1);
+  CHECK(wire_result[0]["type"].get_string() == "tool_result");
+  CHECK(wire_result[0]["tool_use_id"].get_string() == "toolu_01Mock");
 }
