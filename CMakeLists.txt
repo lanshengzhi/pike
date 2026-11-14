@@ -89,6 +89,7 @@ target_link_libraries(pike_ai
 # ---- Tools Layer (pike_tools): five-stage Tool Pipeline, built-in tools ----
 add_library(pike_tools STATIC
   src/tools/ToolPipeline.cpp
+  src/tools/CodemodeSandbox.cpp
 )
 target_include_directories(pike_tools
   PUBLIC
@@ -99,6 +100,8 @@ target_link_libraries(pike_tools
     pike_ai
     pike_support
     pike_compile_options
+  PRIVATE
+    qjs
 )
 
 # ---- Session Layer (pike_session): conversation records, context compilation ----
@@ -182,6 +185,7 @@ add_executable(pike_tests
   tests/session/TurnEngineTest.cpp
   tests/cli/SessionResumeE2ETest.cpp
   tests/tools/ToolPipelineTest.cpp
+  tests/tools/CodemodeSandboxTest.cpp
 )
 target_include_directories(pike_tests
   PRIVATE
