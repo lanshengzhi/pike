@@ -2,6 +2,7 @@
 
 #include <glaze/glaze.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -158,9 +159,12 @@ Result<void> AnthropicStreamDecoder::FeedSseEvent(
         Emit(ReasoningDelta{.text = *block.thinking});
       }
     } else if (block_type == "tool_use") {
-      Emit(ToolCallStart{.index = index,
-                         .id = block.id.value_or(""),
-                         .name = block.name.value_or("")});
+      const std::size_t call_index = static_cast<std::size_t>(std::max<std::int64_t>(index, 0));
+      ToolCall call{.index = call_index,
+                    .id = block.id.value_or(""),
+                    .name = block.name.value_or("")};
+      tool_calls_[call_index] = call;
+      Emit(ToolCallDelta{.index = call_index, .id = call.id, .name = call.name});
     }
     return Ok();  // Unknown block types open nothing but are not fatal.
   }
@@ -182,7 +186,9 @@ Result<void> AnthropicStreamDecoder::FeedSseEvent(
       }
     } else if (delta_type == "input_json_delta") {
       if (delta.partial_json.has_value()) {
-        Emit(ToolCallInputDelta{.index = index, .partial_json = *delta.partial_json});
+        const std::size_t call_index = static_cast<std::size_t>(std::max<std::int64_t>(index, 0));
+        tool_calls_[call_index].arguments += *delta.partial_json;
+        Emit(ToolCallDelta{.index = call_index, .arguments_fragment = *delta.partial_json});
       }
     }
     // signature_delta and unknown delta types carry no normalized event.
@@ -191,6 +197,11 @@ Result<void> AnthropicStreamDecoder::FeedSseEvent(
 
   if (type == "message_delta") {
     if (body.delta.has_value() && body.delta->stop_reason.has_value()) {
+      for (auto& [index, call] : tool_calls_) {
+        if (call.arguments.empty()) call.arguments = "{}";
+        Emit(call);
+      }
+      tool_calls_.clear();
       PIKE_ASSIGN_OR_RETURN(FinishReason reason,
                             MapStopReason(*body.delta->stop_reason));
       Emit(StreamFinished{.reason = reason});

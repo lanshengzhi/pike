@@ -6,6 +6,8 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string_view>
+#include <unistd.h>
 #include <utility>
 
 namespace pike::ai {
@@ -72,25 +74,50 @@ Result<std::size_t> ReplayRecordedSse(const std::string& bytes,
 
 MockAdapter::MockAdapter(MockScript script) : script_(std::move(script)) {}
 
-Result<void> MockAdapter::Stream(const InferenceRequest&, EventCallback on_event) {
+const std::vector<InferenceRequest>& MockAdapter::Requests() const noexcept {
+  return requests_;
+}
+
+Result<void> MockAdapter::Stream(const InferenceRequest& request,
+                                 EventCallback on_event) {
+  requests_.push_back(request);
+
+  if (!script_.turns.empty()) {
+    if (next_turn_ >= script_.turns.size()) {
+      return Fail(ErrorCode::kInternal,
+                  "mock script exhausted: every scripted turn was consumed");
+    }
+    const MockTurn& turn = script_.turns[next_turn_++];
+    return StreamOne(turn, on_event);
+  }
+
+  // Single-turn script described by the flat fields.
+  MockTurn turn{.sse_replay = script_.sse_replay,
+                .events = script_.events,
+                .terminal_error = script_.terminal_error,
+                .format = script_.format};
+  return StreamOne(turn, on_event);
+}
+
+Result<void> MockAdapter::StreamOne(const MockTurn& turn, EventCallback& on_event) {
   std::size_t emitted = 0;
 
-  if (!script_.sse_replay.empty()) {
+  if (!turn.sse_replay.empty()) {
     const Result<std::size_t> replayed =
-        script_.format == MockStreamFormat::kAnthropic
-            ? ReplayRecordedSse<AnthropicStreamDecoder>(script_.sse_replay, on_event)
-            : ReplayRecordedSse<OpenAiStreamDecoder>(script_.sse_replay, on_event);
+        turn.format == MockStreamFormat::kAnthropic
+            ? ReplayRecordedSse<AnthropicStreamDecoder>(turn.sse_replay, on_event)
+            : ReplayRecordedSse<OpenAiStreamDecoder>(turn.sse_replay, on_event);
     PIKE_TRY(replayed);
     emitted = *replayed;
   } else {
-    for (const StreamEvent& ev : script_.events) {
+    for (const StreamEvent& ev : turn.events) {
       ++emitted;
       on_event(ev);
     }
   }
 
-  if (script_.terminal_error.has_value()) {
-    Error err = *script_.terminal_error;
+  if (turn.terminal_error.has_value()) {
+    Error err = *turn.terminal_error;
     if (emitted > 0) {
       err.partial_output_emitted = true;
     }
@@ -102,6 +129,7 @@ Result<void> MockAdapter::Stream(const InferenceRequest&, EventCallback on_event
 Result<MockScript> MockScriptFromEnv() {
   MockScript script;
 
+  std::optional<Error> parsed_error;
   if (const char* error_spec = std::getenv("PIKE_MOCK_ERROR"); error_spec != nullptr) {
     const std::string_view spec{error_spec};
     const auto sep = spec.find(':');
@@ -116,8 +144,51 @@ Result<MockScript> MockScriptFromEnv() {
                   std::string{"Unknown PIKE_MOCK_ERROR code name: '"} +
                       std::string{name} + "'");
     }
-    script.terminal_error =
+    parsed_error =
         MakeError(code, message.empty() ? "mock adapter scripted failure" : std::move(message));
+  }
+
+  if (const char* format = std::getenv("PIKE_MOCK_FORMAT"); format != nullptr) {
+    const std::string_view value{format};
+    if (value == "openai") script.format = MockStreamFormat::kOpenAi;
+    else if (value == "anthropic") script.format = MockStreamFormat::kAnthropic;
+    else return Fail(ErrorCode::kInvalidArgument, "Unknown PIKE_MOCK_FORMAT: " + std::string{value});
+  }
+
+  const char* turn_dir = std::getenv("PIKE_MOCK_SSE_DIR");
+  const char* single_fixture = std::getenv("PIKE_MOCK_SSE");
+  if (turn_dir != nullptr && single_fixture != nullptr) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "PIKE_MOCK_SSE and PIKE_MOCK_SSE_DIR are mutually exclusive");
+  }
+
+  if (turn_dir != nullptr) {
+    // One recorded .sse fixture per model turn: turn-0.sse, turn-1.sse, ...
+    // Discovery stops at the first missing index, so gaps are not allowed.
+    for (std::size_t index = 0;; ++index) {
+      const std::string path =
+          std::string{turn_dir} + "/turn-" + std::to_string(index) + ".sse";
+      if (::access(path.c_str(), R_OK) != 0) {
+        break;
+      }
+      PIKE_ASSIGN_OR_RETURN(std::string bytes, ReadFile(path.c_str()));
+      script.turns.push_back(MockTurn{.sse_replay = std::move(bytes), .format = script.format});
+    }
+    if (script.turns.empty()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  std::string{"PIKE_MOCK_SSE_DIR '"} + turn_dir +
+                      "' contains no turn-0.sse fixture");
+    }
+    if (parsed_error.has_value()) {
+      // A scripted error terminates the final turn so earlier turns replay
+      // their full tool loops first.
+      script.turns.back().terminal_error = parsed_error;
+    }
+    return script;
+  }
+
+  if (parsed_error.has_value()) {
+    script.terminal_error = parsed_error;
   } else {
     // Deterministic canned greeting so bare `PIKE_PROVIDER=mock pike --print`
     // works offline with no fixture.
@@ -125,21 +196,8 @@ Result<MockScript> MockScriptFromEnv() {
                      StreamFinished{.reason = FinishReason::kStop}};
   }
 
-  if (const char* format = std::getenv("PIKE_MOCK_FORMAT"); format != nullptr) {
-    const std::string_view value{format};
-    if (value == "openai") {
-      script.format = MockStreamFormat::kOpenAi;
-    } else if (value == "anthropic") {
-      script.format = MockStreamFormat::kAnthropic;
-    } else {
-      return Fail(ErrorCode::kInvalidArgument,
-                  std::string{"Unknown PIKE_MOCK_FORMAT: '"} + std::string{value} +
-                      "' (expected 'openai' or 'anthropic')");
-    }
-  }
-
-  if (const char* fixture = std::getenv("PIKE_MOCK_SSE"); fixture != nullptr) {
-    PIKE_ASSIGN_OR_RETURN(script.sse_replay, ReadFile(fixture));
+  if (single_fixture != nullptr) {
+    PIKE_ASSIGN_OR_RETURN(script.sse_replay, ReadFile(single_fixture));
   }
 
   return script;

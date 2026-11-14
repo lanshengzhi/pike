@@ -1,5 +1,7 @@
 #include <doctest/doctest.h>
 
+#include <cstdio>
+#include <cstring>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -27,8 +29,10 @@ std::string ReadAll(int fd) {
 }
 
 // Spawns the real pike binary with an exact environment (no inheritance).
+// When `cwd` is non-empty the child chdirs into it before exec.
 RunResult RunPike(const std::vector<std::string>& args,
-                  const std::vector<std::string>& env) {
+                  const std::vector<std::string>& env,
+                  const std::string& cwd = {}) {
   int out_pipe[2];
   int err_pipe[2];
   if (::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0) {
@@ -37,6 +41,9 @@ RunResult RunPike(const std::vector<std::string>& args,
 
   const pid_t pid = ::fork();
   if (pid == 0) {
+    if (!cwd.empty()) {
+      ::chdir(cwd.c_str());
+    }
     ::dup2(out_pipe[1], STDOUT_FILENO);
     ::dup2(err_pipe[1], STDERR_FILENO);
     ::close(out_pipe[0]);
@@ -85,7 +92,7 @@ RunResult RunPike(const std::vector<std::string>& args,
 std::string HelloFixturePath() { return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse"; }
 
 std::string AnthropicFixturePath() {
-  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_anthropic_tools.sse";
+  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_anthropic_hello.sse";
 }
 
 }  // namespace
@@ -158,8 +165,8 @@ TEST_CASE("Print mode E2E: recorded Anthropic streams replay through the mock ad
                "PIKE_MOCK_SSE=" + AnthropicFixturePath()});
 
   CHECK(result.exit_code == 0);
-  // Only TextDeltas reach stdout: "I'll check " + "the weather.".
-  CHECK(result.stdout_text == "I'll check the weather.\n");
+  // Only TextDeltas reach stdout: "Hello from " + "Anthropic.".
+  CHECK(result.stdout_text == "Hello from Anthropic.\n");
   CHECK(result.stderr_text.empty());
 }
 
@@ -180,4 +187,150 @@ TEST_CASE("Print mode E2E: anthropic provider validates its configuration") {
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text.find("PIKE_MODEL") != std::string::npos);
   }
+}
+
+namespace {
+
+// JSON-escapes a string for embedding as a JSON string value.
+std::string JsonEscape(std::string_view value) {
+  std::string out;
+  for (const char c : value) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      default:
+        out += c;
+    }
+  }
+  return out;
+}
+
+struct ScriptedToolCall {
+  std::string id{};
+  std::string name{};
+  std::string arguments{};  // Raw JSON object text.
+};
+
+// Builds one recorded-OpenAI-SSE mock turn: optional assistant text, optional
+// tool calls, then the terminal finish chunk.
+std::string MakeTurnSse(const std::string& text,
+                        const std::vector<ScriptedToolCall>& calls,
+                        const std::string& finish_reason) {
+  std::string sse =
+      "data: {\"id\":\"chatcmpl-e2e\",\"object\":\"chat.completion.chunk\","
+      "\"created\":1737000000,\"model\":\"mock-model\",\"choices\":[{\"index\":0,"
+      "\"delta\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":null}]}\n\n";
+  if (!text.empty()) {
+    sse += "data: {\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
+           JsonEscape(text) + "\"},\"finish_reason\":null}]}\n\n";
+  }
+  for (std::size_t i = 0; i < calls.size(); ++i) {
+    const ScriptedToolCall& call = calls[i];
+    sse += "data: {\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{" +
+           std::string{"\"index\":"} + std::to_string(i) +
+           ",\"id\":\"" + call.id +
+           "\",\"type\":\"function\",\"function\":{\"name\":\"" + call.name +
+           "\",\"arguments\":\"" + JsonEscape(call.arguments) + "\"}}]},\"finish_reason\":null}]}\n\n";
+  }
+  sse += "data: [DONE]\n\n";
+  sse += "data: {\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" +
+         finish_reason + "\"}]}\n\n";
+  return sse;
+}
+
+class TempDir {
+ public:
+  TempDir(const char* tmpl) {
+    std::vector<char> buf(tmpl, tmpl + std::strlen(tmpl) + 1);
+    if (::mkdtemp(buf.data()) != nullptr) {
+      path_ = buf.data();
+    }
+  }
+  ~TempDir() {
+    if (!path_.empty()) {
+      const std::string cmd = "rm -rf '" + path_ + "'";
+      if (std::system(cmd.c_str()) != 0) {
+        // Best-effort cleanup.
+      }
+    }
+  }
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+  [[nodiscard]] const std::string& Path() const { return path_; }
+
+ private:
+  std::string path_{};
+};
+
+void WriteFile(const std::string& path, const std::string& content) {
+  std::FILE* f = std::fopen(path.c_str(), "wb");
+  REQUIRE(f != nullptr);
+  REQUIRE(std::fwrite(content.data(), 1, content.size(), f) == content.size());
+  REQUIRE(std::fclose(f) == 0);
+}
+
+std::string ReadFile(const std::string& path) {
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  REQUIRE(f != nullptr);
+  std::string content;
+  char buf[4096];
+  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
+    content.append(buf, n);
+  }
+  REQUIRE(std::fclose(f) == 0);
+  return content;
+}
+
+}  // namespace
+
+TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, and verifies a file") {
+  TempDir workspace{"/tmp/pike-e2e-workspace-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-e2e-mock-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+  REQUIRE(!script_dir.Path().empty());
+
+  // The workspace starts with a note the agent must fix.
+  WriteFile(workspace.Path() + "/note.txt", "hello pike\n");
+
+  // Turn 0: read the file. Turn 1: edit it. Turn 2: verify with bash.
+  // Turn 3: final answer with no tool calls.
+  WriteFile(script_dir.Path() + "/turn-0.sse",
+            MakeTurnSse("Reading the note. ",
+                        {ScriptedToolCall{.id = "call_read",
+                                          .name = "read_file",
+                                          .arguments = R"({"path":"note.txt"})"}},
+                        "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-1.sse",
+            MakeTurnSse("Editing. ",
+                        {ScriptedToolCall{.id = "call_edit",
+                                          .name = "edit_file",
+                                          .arguments =
+                                              R"({"path":"note.txt","old_text":"hello pike","new_text":"hello world"})"}},
+                        "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-2.sse",
+            MakeTurnSse("Verifying. ",
+                        {ScriptedToolCall{.id = "call_verify",
+                                          .name = "bash",
+                                          .arguments = R"({"command":"grep -q 'hello world' note.txt"})"}},
+                        "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-3.sse",
+            MakeTurnSse("Note fixed.", {}, "stop"));
+
+  const RunResult result =
+      RunPike({"--print", "please fix note.txt"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path()},
+              workspace.Path());
+
+  CHECK(result.exit_code == 0);
+  CHECK(result.stdout_text == "Reading the note. Editing. Verifying. Note fixed.\n");
+  CHECK(result.stderr_text.empty());
+  // The tool loop actually executed inside the temporary workspace.
+  CHECK(ReadFile(workspace.Path() + "/note.txt") == "hello world\n");
 }

@@ -3,6 +3,8 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
+#include <sys/types.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -19,8 +21,13 @@ namespace pike {
 // reactor. Spawns children in their own session (process group), streams
 // stdout/stderr incrementally up to a per-stream byte cap, enforces
 // deadlines by killing the whole process group, and reaps exit statuses via
-// pidfd readiness — all on the reactor thread, without worker threads or
-// blocking waits. See docs/adr/0001-single-threaded-epoll-reactor-and-nested-pump.md.
+// pidfd readiness on the reactor thread, without worker threads or
+// blocking waits. Every child is reaped through a reactor-owned reaper: a
+// failed spawn abandons its child to the reactor instead of waiting for
+// it, and destruction transfers in-flight children to the reactor, so a
+// child that is slow to exit after SIGKILL (the kernel does not guarantee
+// a prompt exit) never stalls the reactor thread.
+// See docs/adr/0001-single-threaded-epoll-reactor-and-nested-pump.md.
 //
 // All methods must be called from the reactor's single thread. Spawned
 // operations resolve like any reactor operation: the returned OpId is passed
@@ -61,11 +68,18 @@ class ProcDriver {
     // When set, the child exceeding this monotonic deadline is SIGKILLed
     // along with its process group and resolves with ExitReason::kTimeout.
     std::optional<EventLoop::Deadline> deadline{};
+    // When set, the child chdirs into this directory before exec; a chdir
+    // failure surfaces exactly like an exec failure (kSubprocessFailed with
+    // the errno in sys_or_http_code).
+    std::optional<std::string> working_directory{};
   };
 
   // Invoked on the reactor thread with each captured chunk as it arrives.
   // Once a stream hits its cap, later bytes are dropped and no further
-  // chunks are delivered for that stream.
+  // chunks are delivered for that stream. The callback may re-enter the
+  // driver (e.g. Cancel its own operation), but it must not destroy the
+  // ProcDriver: the driver owns the dispatch currently executing the
+  // callback.
   using OutputCallback =
       std::move_only_function<void(Stream stream, std::string_view data)>;
   // Invoked on the reactor thread exactly once with the final Outcome,
@@ -74,7 +88,10 @@ class ProcDriver {
       std::move_only_function<void(OpId op, const Outcome& outcome)>;
 
   explicit ProcDriver(EventLoop& loop);
-  // Kills and reaps any in-flight children and closes their descriptors.
+  // Kills any in-flight children and closes their pipe descriptors without
+  // waiting for exits; the reactor reaps the children asynchronously on
+  // later dispatches (a child already exited when the loop tears down is
+  // reaped best-effort).
   ~ProcDriver();
 
   ProcDriver(const ProcDriver&) = delete;
@@ -85,16 +102,23 @@ class ProcDriver {
   // Spawns argv[0] with argv as its argument vector (no shell). The child's
   // stdin is connected to /dev/null and stdout/stderr are streamed back.
   // Returns the reactor operation id, or a structured error (the child
-  // failing to exec surfaces as ErrorCode::kSubprocessFailed).
+  // failing to exec surfaces as ErrorCode::kSubprocessFailed). While
+  // confirming the exec, Spawn drives the reactor through a nested pump so
+  // timers and in-flight children stay responsive even if the kernel is slow
+  // to load the child. Exceeding the internal bound abandons the child and
+  // fails the spawn with ErrorCode::kTimeout; an exhausted nested-pump depth (or a
+  // registration failure) propagates that error after killing the child and
+  // handing reaping to the reactor.
   [[nodiscard]] Result<OpId> Spawn(std::vector<std::string> argv,
                                    SpawnConfig config,
                                    OutputCallback on_output,
                                    ExitCallback on_exit);
 
   // Requests immediate termination of an in-flight child: SIGKILLs its
-  // process group and resolves the operation with ExitReason::kCancelled
-  // once the child is reaped and its pipes drained. Returns false when the
-  // operation is unknown or already finished.
+  // process group (including orphaned group members that survived the
+  // leader) and resolves the operation with ExitReason::kCancelled once the
+  // child is reaped and its pipes drained. Returns false when the operation
+  // is unknown or already finished.
   [[nodiscard]] bool Cancel(OpId op) noexcept;
 
  private:
@@ -102,10 +126,15 @@ class ProcDriver {
 
   void DrainStream(OpId op, Stream stream);
   void OnStreamEof(OpId op, Stream stream);
-  void OnPidfdReady(OpId op);
   void OnDeadline(OpId op);
   void TryFinish(OpId op);
   void Finalize(OpId op);
+  // Waits for the child's exec-status pipe to resolve: returns the child's
+  // exec errno (0 when exec succeeded). Kills the child, abandons it to the
+  // reactor for reaping, and returns an error if confirmation never
+  // arrives.
+  [[nodiscard]] Result<int> AwaitExecConfirmation(pid_t pid, int exec_read_fd,
+                                                  int pidfd);
 
   EventLoop& loop_;
   // Owns the registered pipe/pidfd descriptors; keyed by reactor OpId.

@@ -55,6 +55,8 @@ add_library(pike_ai STATIC
   src/ai/MockAdapter.cpp
   src/ai/TraceRecorder.cpp
   src/ai/HttpTransport.cpp
+  src/ai/Catalog.cpp
+  src/ai/OpenAiCompatAdapter.cpp
 )
 target_include_directories(pike_ai
   PUBLIC
@@ -67,9 +69,25 @@ target_link_libraries(pike_ai
     pike_compile_options
 )
 
+# ---- Tools Layer (pike_tools): five-stage Tool Pipeline, built-in tools ----
+add_library(pike_tools STATIC
+  src/tools/ToolPipeline.cpp
+)
+target_include_directories(pike_tools
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(pike_tools
+  PUBLIC
+    pike_ai
+    pike_support
+    pike_compile_options
+)
+
 # ---- Session Layer (pike_session): conversation records, context compilation ----
 add_library(pike_session STATIC
   src/session/ContextCompiler.cpp
+  src/session/TurnEngine.cpp
 )
 target_include_directories(pike_session
   PUBLIC
@@ -78,12 +96,14 @@ target_include_directories(pike_session
 target_link_libraries(pike_session
   PUBLIC
     pike_ai
+    pike_tools
     pike_compile_options
 )
 
 # ---- Frontend CLI Library (pike_frontend_cli) ----
 add_library(pike_frontend_cli STATIC
   src/frontend/cli/CliApp.cpp
+  src/frontend/cli/ModelsCommand.cpp
   src/frontend/cli/PrintMode.cpp
 )
 target_include_directories(pike_frontend_cli
@@ -122,6 +142,7 @@ add_executable(pike_tests
   tests/support/CurlDriverTest.cpp
   tests/cli/CliAppTest.cpp
   tests/cli/PrintModeE2ETest.cpp
+  tests/cli/ModelsCommandE2ETest.cpp
   tests/ai/SseParserTest.cpp
   tests/ai/OpenAiStreamDecoderTest.cpp
   tests/ai/AnthropicStreamDecoderTest.cpp
@@ -129,7 +150,11 @@ add_executable(pike_tests
   tests/ai/MockAdapterTest.cpp
   tests/ai/TraceRecorderTest.cpp
   tests/ai/HttpTransportTest.cpp
+  tests/ai/CatalogTest.cpp
+  tests/ai/OpenAiCompatAdapterTest.cpp
   tests/session/ContextCompilerTest.cpp
+  tests/session/TurnEngineTest.cpp
+  tests/tools/ToolPipelineTest.cpp
 )
 target_include_directories(pike_tests
   PRIVATE
@@ -140,6 +165,7 @@ target_link_libraries(pike_tests
     pike_support
     pike_frontend_cli
     pike_ai
+    pike_tools
     pike_session
     doctest::doctest
     pike_compile_options

@@ -14,6 +14,15 @@ struct SamplingParameters {
   std::optional<std::int32_t> max_tokens{};
 };
 
+// Product-neutral descriptor of one tool the model may call, in JSON-Schema
+// shape (OpenAI function-calling compatible). `parameters_json` holds a
+// complete JSON Schema object for the arguments.
+struct ToolSchema {
+  std::string name{};
+  std::string description{};
+  std::string parameters_json{};
+};
+
 // Standardized, product-neutral model input sent to a Provider Adapter.
 // Session history types never appear here (see ADR-0004).
 struct InferenceRequest {
@@ -21,6 +30,9 @@ struct InferenceRequest {
   std::string system{};
   std::vector<ModelMessage> messages{};
   SamplingParameters sampling{};
+  // Tool descriptors advertised for this request; empty when the run is
+  // tool-less.
+  std::vector<ToolSchema> tools{};
 };
 
 }  // namespace pike::ai

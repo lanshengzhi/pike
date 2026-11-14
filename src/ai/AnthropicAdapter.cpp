@@ -50,12 +50,19 @@ struct WireMessage {
   WireContent content{};
 };
 
+struct WireTool {
+  std::string name{};
+  std::string description{};
+  glz::raw_json input_schema{};
+};
+
 struct WireRequest {
   std::string model{};
   std::int64_t max_tokens{0};
   std::optional<std::string> system{};
   std::optional<double> temperature{};
   std::vector<WireMessage> messages{};
+  std::optional<std::vector<WireTool>> tools{};
   bool stream{true};
 };
 
@@ -98,8 +105,17 @@ Result<WireMessage> SerializeMessage(const ModelMessage& message) {
       return WireMessage{.role = "user", .content = message.content};
     }
     case MessageRole::kAssistant: {
-      if (message.blocks.empty()) {
+      if (message.blocks.empty() && message.tool_calls.empty()) {
         return WireMessage{.role = "assistant", .content = message.content};
+      }
+      if (message.blocks.empty()) {
+        std::vector<WireBlock> blocks;
+        if (!message.content.empty()) blocks.emplace_back(WireTextBlock{.text = message.content});
+        for (const auto& call : message.tool_calls) {
+          PIKE_ASSIGN_OR_RETURN(WireBlock block, SerializeAssistantBlock(ToolUseBlock{.id = call.id, .name = call.name, .input_json = call.arguments}));
+          blocks.push_back(std::move(block));
+        }
+        return WireMessage{.role = "assistant", .content = std::move(blocks)};
       }
       std::vector<WireBlock> blocks;
       blocks.reserve(message.blocks.size());
@@ -114,7 +130,8 @@ Result<WireMessage> SerializeMessage(const ModelMessage& message) {
         return Fail(ErrorCode::kInvalidArgument,
                     "kTool messages carry plain content, not blocks");
       }
-      if (message.tool_use_id.empty()) {
+      const std::string& result_id = message.tool_use_id.empty() ? message.tool_call_id : message.tool_use_id;
+      if (result_id.empty()) {
         return Fail(ErrorCode::kInvalidArgument,
                     "kTool messages require tool_use_id");
       }
@@ -122,7 +139,7 @@ Result<WireMessage> SerializeMessage(const ModelMessage& message) {
       return WireMessage{
           .role = "user",
           .content = std::vector<WireBlock>{WireToolResultBlock{
-              .tool_use_id = message.tool_use_id, .content = message.content}}};
+              .tool_use_id = result_id, .content = message.content}}};
     }
   }
   return Fail(ErrorCode::kInternal, "Unreachable message role");
@@ -161,6 +178,16 @@ Result<std::string> SerializeAnthropicRequest(const InferenceRequest& request) {
     wire.system = std::move(system);
   }
   wire.messages = std::move(messages);
+  if (!request.tools.empty()) {
+    wire.tools.emplace();
+    for (const auto& tool : request.tools) {
+      glz::generic schema;
+      if (glz::read_json(schema, tool.parameters_json) || !schema.is_object())
+        return Fail(ErrorCode::kInvalidArgument, "Tool schema must be a JSON object");
+      wire.tools->push_back(WireTool{.name = tool.name, .description = tool.description,
+                                     .input_schema = glz::raw_json{tool.parameters_json}});
+    }
+  }
 
   const auto payload = glz::write_json(wire);
   if (!payload.has_value()) {

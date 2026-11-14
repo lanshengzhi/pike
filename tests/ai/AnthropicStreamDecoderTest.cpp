@@ -17,8 +17,8 @@ using pike::ai::ReasoningDelta;
 using pike::ai::StreamEvent;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
-using pike::ai::ToolCallInputDelta;
-using pike::ai::ToolCallStart;
+using pike::ai::ToolCallDelta;
+using pike::ai::ToolCall;
 using pike::ai::Usage;
 
 pike::ai::SseParser::Event NamedEvent(std::string name, std::string data) {
@@ -112,11 +112,13 @@ TEST_CASE("AnthropicStreamDecoder: canonical stream normalizes to StreamEvents")
       ReasoningDelta{.text = "check the weather."},
       TextDelta{.text = "I'll check "},
       TextDelta{.text = "the weather."},
-      ToolCallStart{.index = 2, .id = "toolu_01Mock", .name = "get_weather"},
-      ToolCallInputDelta{.index = 2, .partial_json = "{\"city\":"},
-      ToolCallInputDelta{.index = 2, .partial_json = "\"Paris\"}"},
-      ToolCallStart{.index = 3, .id = "toolu_02Mock", .name = "get_time"},
-      ToolCallInputDelta{.index = 3, .partial_json = "{\"tz\":\"UTC\"}"},
+      ToolCallDelta{.index = 2, .id = "toolu_01Mock", .name = "get_weather"},
+      ToolCallDelta{.index = 2, .arguments_fragment = "{\"city\":"},
+      ToolCallDelta{.index = 2, .arguments_fragment = "\"Paris\"}"},
+      ToolCallDelta{.index = 3, .id = "toolu_02Mock", .name = "get_time"},
+      ToolCallDelta{.index = 3, .arguments_fragment = "{\"tz\":\"UTC\"}"},
+      ToolCall{.index = 2, .id = "toolu_01Mock", .name = "get_weather", .arguments = "{\"city\":\"Paris\"}"},
+      ToolCall{.index = 3, .id = "toolu_02Mock", .name = "get_time", .arguments = "{\"tz\":\"UTC\"}"},
       StreamFinished{.reason = FinishReason::kToolCalls},
       Usage{.prompt_tokens = 25, .completion_tokens = 89, .total_tokens = 114},
   };
@@ -151,12 +153,14 @@ TEST_CASE("AnthropicStreamDecoder: byte-split replay of a recorded stream "
       ReasoningDelta{.text = "check the weather."},
       TextDelta{.text = "I'll check "},
       TextDelta{.text = "the weather."},
-      ToolCallStart{.index = 2, .id = "toolu_01Mock", .name = "get_weather"},
-      ToolCallInputDelta{.index = 2, .partial_json = "{\"city\":"},
-      ToolCallInputDelta{.index = 2, .partial_json = "\"Paris\"}"},
-      ToolCallStart{.index = 3, .id = "toolu_02Mock", .name = "get_time"},
-      ToolCallInputDelta{.index = 3, .partial_json = "{\"tz\":"},
-      ToolCallInputDelta{.index = 3, .partial_json = "\"UTC\"}"},
+      ToolCallDelta{.index = 2, .id = "toolu_01Mock", .name = "get_weather"},
+      ToolCallDelta{.index = 2, .arguments_fragment = "{\"city\":"},
+      ToolCallDelta{.index = 2, .arguments_fragment = "\"Paris\"}"},
+      ToolCallDelta{.index = 3, .id = "toolu_02Mock", .name = "get_time"},
+      ToolCallDelta{.index = 3, .arguments_fragment = "{\"tz\":"},
+      ToolCallDelta{.index = 3, .arguments_fragment = "\"UTC\"}"},
+      ToolCall{.index = 2, .id = "toolu_01Mock", .name = "get_weather", .arguments = "{\"city\":\"Paris\"}"},
+      ToolCall{.index = 3, .id = "toolu_02Mock", .name = "get_time", .arguments = "{\"tz\":\"UTC\"}"},
       StreamFinished{.reason = FinishReason::kToolCalls},
       Usage{.prompt_tokens = 25, .completion_tokens = 89, .total_tokens = 114},
   };

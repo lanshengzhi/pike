@@ -1,0 +1,84 @@
+#pragma once
+
+#include "pike/ai/ModelMessage.hpp"
+#include "pike/ai/StreamEvent.hpp"
+#include "pike/support/Result.hpp"
+
+#include <cstddef>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace pike {
+
+class EventLoop;
+
+}  // namespace pike
+
+namespace pike::ai {
+
+class ProviderAdapter;
+
+}  // namespace pike::ai
+
+namespace pike::tools {
+
+class ToolPipeline;
+
+}  // namespace pike::tools
+
+namespace pike::session {
+
+// Outcome of one completed Turn Engine run: the final assistant text plus
+// the model-visible transcript built across every turn.
+struct TurnResult {
+  std::string assistant_text{};
+  std::size_t turns{0};
+  std::vector<pike::ai::ModelMessage> transcript{};
+};
+
+// Deterministic state machine driving one round of model streaming and its
+// resulting batch of tool executions within a Prompt Run (see GLOSSARY.md
+// "Turn Engine"). Runs the multi-turn agent loop: stream one assistant turn
+// through the Provider Adapter, feed any requested tool calls through the
+// five-stage Tool Pipeline, append the normalized outcomes to the transcript,
+// and repeat until the model answers without tool calls. Tool failures are
+// structured outcomes fed back to the model; they never abort the run.
+// Adapter stream errors propagate as the Result's terminal error.
+//
+// pike_ai stays free of session concepts (ADR-0004): the transcript is a
+// plain model-message list, and ConversationRecord persistence is layered on
+// top in T09.
+class TurnEngine {
+ public:
+  struct Config {
+    std::string system_prompt{};
+    std::string model{};
+    // Safety bound on model turns per run; exceeding it fails kInternal.
+    std::size_t max_turns{16};
+  };
+
+  // Observation hook for streaming frontends (e.g. Print Mode prints
+  // TextDeltas as they arrive). Invoked synchronously on the reactor thread.
+  using EventObserver = std::function<void(const pike::ai::StreamEvent&)>;
+
+  TurnEngine(pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
+             pike::tools::ToolPipeline& pipeline, Config config);
+  ~TurnEngine();
+  TurnEngine(const TurnEngine&) = delete;
+  TurnEngine& operator=(const TurnEngine&) = delete;
+  TurnEngine(TurnEngine&&) = delete;
+  TurnEngine& operator=(TurnEngine&&) = delete;
+
+  [[nodiscard]] pike::Result<TurnResult> Run(std::string_view user_prompt,
+                                             EventObserver observer = {});
+
+ private:
+  pike::EventLoop& loop_;
+  pike::ai::ProviderAdapter& adapter_;
+  pike::tools::ToolPipeline& pipeline_;
+  Config config_;
+};
+
+}  // namespace pike::session

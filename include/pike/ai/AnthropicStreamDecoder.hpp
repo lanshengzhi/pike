@@ -5,6 +5,7 @@
 #include "pike/support/Result.hpp"
 
 #include <functional>
+#include <map>
 #include <string_view>
 
 namespace pike::ai {
@@ -37,6 +38,11 @@ namespace pike::ai {
 // Usage is emitted twice when the wire carries it: once from message_start
 // (input/output snapshot) and once from message_delta (cumulative output);
 // the latest Usage event is authoritative.
+//
+// Tool use is emitted twice per call: ToolCallDelta fragments as the block
+// streams, then a fully reassembled ToolCall (empty input normalized to
+// "{}") immediately before StreamFinished. ToolCallStart/ToolCallInputDelta
+// mirror the raw content-block projection.
 class AnthropicStreamDecoder {
  public:
   using EventCallback = std::function<void(const StreamEvent&)>;
@@ -51,6 +57,7 @@ class AnthropicStreamDecoder {
   EventCallback on_event_;
   std::int64_t input_tokens_{0};
   std::size_t emitted_{0};
+  std::map<std::size_t, ToolCall> tool_calls_{};
 };
 
 }  // namespace pike::ai

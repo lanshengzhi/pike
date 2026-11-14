@@ -80,7 +80,154 @@ std::string TempTracePath() {
   return "/tmp/pike_trace_" + std::to_string(getpid()) + ".sse";
 }
 
+std::string TempTracePathFor(const std::string& suffix) {
+  return TempTracePath() + suffix;
+}
+
 }  // namespace
+
+TEST_CASE("TraceRecorder: a path held by a live recorder cannot be reopened") {
+  const std::string path = TempTracePathFor(".collision");
+  std::remove(path.c_str());
+  {
+    auto first = TraceRecorder::Open(path);
+    REQUIRE(first.has_value());
+    first->RecordResponseStart(200);
+    first->RecordResponseBodyChunk("data: first\r\n\r\n");
+    // Flush real bytes to disk before the collision attempt so a rejected
+    // reopen that truncated underneath us would be detectable.
+    REQUIRE(first->Flush().has_value());
+    const auto before = ReadFile(path);
+    REQUIRE(before.has_value());
+
+    // A second live recorder on the same path must fail fast instead of
+    // truncating the first recorder's trace underneath it.
+    const auto second = TraceRecorder::Open(path);
+    REQUIRE(!second.has_value());
+    CHECK(second.error().code == pike::ErrorCode::kAlreadyExists);
+
+    const auto after = ReadFile(path);
+    REQUIRE(after.has_value());
+    CHECK(*after == *before);
+
+    REQUIRE(first->Flush().has_value());
+  }  // `first` closes here; the path becomes claimable again.
+
+  const auto contents_after = ReadFile(path);
+  std::remove(path.c_str());
+  REQUIRE(contents_after.has_value());
+  CHECK(contents_after->find("data: first") != std::string::npos);
+
+  auto reopened = TraceRecorder::Open(path);
+  REQUIRE(reopened.has_value());
+  reopened->RecordResponseBodyChunk("data: second\r\n\r\n");
+  REQUIRE(reopened->Flush().has_value());
+  const auto contents_reopened = ReadFile(path);
+  std::remove(path.c_str());
+  REQUIRE(contents_reopened.has_value());
+  CHECK(contents_reopened->find("data: second") != std::string::npos);
+  // Reopening after close truncates, as a fresh `>` redirection would.
+  CHECK(contents_reopened->find("data: first") == std::string::npos);
+}
+
+TEST_CASE("TraceRecorder: write and flush failures surface as sticky kIoError") {
+  if (::access("/dev/full", W_OK) != 0) {
+    return;  // Environment lacks /dev/full; nothing deterministic to assert.
+  }
+  {
+    auto recorder = TraceRecorder::Open("/dev/full");
+    REQUIRE(recorder.has_value());
+    REQUIRE(recorder->enabled());
+
+    recorder->RecordResponseStart(200);
+    recorder->RecordResponseBodyChunk("data: buffered\r\n\r\n");
+    // Small writes only buffer; the failure must surface at Flush().
+    const auto flush_status = recorder->Flush();
+    REQUIRE(!flush_status.has_value());
+    CHECK(flush_status.error().code == pike::ErrorCode::kIoError);
+    CHECK(flush_status.error().message.find("/dev/full") !=
+          std::string::npos);
+
+    // The failure is sticky: later flushes and status() keep reporting it
+    // instead of pretending the trace is healthy.
+    CHECK(!recorder->status().has_value());
+    CHECK(!recorder->Flush().has_value());
+  }
+  {
+    // A write larger than the stdio buffer fails immediately, no flush
+    // needed. Scoped so the path is claimable again (path exclusivity).
+    auto direct = TraceRecorder::Open("/dev/full");
+    REQUIRE(direct.has_value());
+    direct->RecordResponseBodyChunk(std::string(1 << 20, 'x'));
+    CHECK(!direct->status().has_value());
+    CHECK(!direct->Flush().has_value());
+  }
+}
+
+TEST_CASE("TraceRecorder: response headers are recorded with credentials redacted") {
+  EnvGuard guard("PIKE_TRACE");
+  const std::string path = TempTracePathFor(".resp-headers");
+  std::remove(path.c_str());
+  auto recorder = TraceRecorder::Open(path);
+  REQUIRE(recorder.has_value());
+
+  const std::vector<HttpHeader> headers{
+      {"Content-Type", "text/event-stream"},
+      {"X-Api-Key", "pike-secret-response-key"},
+      {"Set-Cookie", "pike-secret-response-cookie; Path=/"},
+      {"X-Request-Id", "req-123"},
+  };
+  recorder->RecordResponseStart(
+      200, std::span<const HttpHeader>(headers.data(), headers.size()));
+  recorder->RecordResponseBodyChunk("data: x\r\n\r\n");
+  REQUIRE(recorder->Flush().has_value());
+
+  const auto contents = ReadFile(path);
+  std::remove(path.c_str());
+  REQUIRE(contents.has_value());
+  CHECK(contents->find(": PIKE_TRACE response 200\n") != std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE response-header Content-Type: "
+                       "text/event-stream\n") != std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE response-header X-Request-Id: req-123\n") !=
+        std::string::npos);
+  // Response-side credentials are redacted exactly like request-side ones,
+  // including freshly issued session cookies.
+  CHECK(contents->find("pike-secret-response-key") == std::string::npos);
+  CHECK(contents->find("pike-secret-response-cookie") == std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE response-header X-Api-Key: <redacted>\n") !=
+        std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE response-header Set-Cookie: <redacted>\n") !=
+        std::string::npos);
+}
+
+TEST_CASE("TraceRecorder: metadata cannot forge SSE frames through CR/LF injection") {
+  EnvGuard guard("PIKE_TRACE");
+  const std::string path = TempTracePathFor(".forgery");
+  std::remove(path.c_str());
+  auto recorder = TraceRecorder::Open(path);
+  REQUIRE(recorder.has_value());
+
+  // A hostile peer (or a mangled proxy) must not be able to break a header
+  // value out of its comment line and inject a forged `data:` frame into
+  // the replayable stream.
+  const std::vector<HttpHeader> headers{
+      {"X-Evil", "safe\r\ndata: forged-injection"},
+  };
+  recorder->RecordResponseStart(
+      200, std::span<const HttpHeader>(headers.data(), headers.size()));
+  recorder->RecordResponseBodyChunk("data: real\r\n\r\n");
+  REQUIRE(recorder->Flush().has_value());
+
+  const auto contents = ReadFile(path);
+  std::remove(path.c_str());
+  REQUIRE(contents.has_value());
+  // The injected text is preserved (defanged) but never starts a line.
+  CHECK(contents->find("data: forged-injection") != std::string::npos);
+  CHECK(contents->find("\ndata: forged-injection") == std::string::npos);
+  CHECK(contents->find("\rdata: forged-injection") == std::string::npos);
+  // The genuine body frame is present at line start and replays.
+  CHECK(contents->find("\ndata: real\r\n") != std::string::npos);
+}
 
 TEST_CASE("TraceRecorder: disabled when PIKE_TRACE is unset") {
   EnvGuard guard("PIKE_TRACE");
@@ -109,6 +256,7 @@ TEST_CASE("TraceRecorder: request metadata is SSE comments with credentials reda
       {"Authorization", "Bearer pike-secret-token"},
       {"Proxy-Authorization", "Basic pike-secret-proxy"},
       {"X-Api-Key", "pike-secret-key"},
+      {"Cookie", "pike-secret-cookie"},
       {"Content-Type", "application/json"},
   };
   recorder->RecordRequest("POST", "http://127.0.0.1:9/v1/chat/completions",
@@ -117,7 +265,7 @@ TEST_CASE("TraceRecorder: request metadata is SSE comments with credentials reda
                           R"({"model":"mock"})");
   recorder->RecordResponseStart(200);
   recorder->RecordResponseBodyChunk("data: {\"x\":1}\r\n\r\n");
-  recorder->Flush();
+  REQUIRE(recorder->Flush().has_value());
 
   const auto contents = ReadFile(path);
   std::remove(path.c_str());
@@ -126,6 +274,10 @@ TEST_CASE("TraceRecorder: request metadata is SSE comments with credentials reda
   CHECK(contents->find("pike-secret-token") == std::string::npos);
   CHECK(contents->find("pike-secret-proxy") == std::string::npos);
   CHECK(contents->find("pike-secret-key") == std::string::npos);
+  // Session cookies are credentials too: the trace must never hold them.
+  CHECK(contents->find("pike-secret-cookie") == std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE request-header Cookie: <redacted>\n") !=
+        std::string::npos);
   CHECK(contents->find("<redacted>") != std::string::npos);
   CHECK(contents->find("application/json") != std::string::npos);
   CHECK(contents->find("data: {\"x\":1}\r\n\r\n") != std::string::npos);
@@ -213,7 +365,7 @@ TEST_CASE("PIKE_TRACE recording replays through MockAdapter identically to the l
   REQUIRE(loop.RunUntil(*op, pike::EventLoop::Now() + std::chrono::seconds{5})
               .has_value());
   parser.Complete();
-  recorder.Flush();
+  REQUIRE(recorder.Flush().has_value());
 
   // The wire carried the real credential; only the trace is redacted.
   CHECK(request_seen.find("Bearer pike-secret-token") != std::string::npos);
