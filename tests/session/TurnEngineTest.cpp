@@ -4,6 +4,7 @@
 
 #include <pike/ai/AnthropicAdapter.hpp>
 #include <pike/ai/MockAdapter.hpp>
+#include <pike/session/ConversationHistory.hpp>
 #include <pike/session/TurnEngine.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
@@ -352,4 +353,39 @@ TEST_CASE("TurnEngine: extended-thinking tool history retains signature for Anth
   REQUIRE(wire_result.size() == 1);
   CHECK(wire_result[0]["type"].get_string() == "tool_result");
   CHECK(wire_result[0]["tool_use_id"].get_string() == "toolu_01Mock");
+}
+
+TEST_CASE("TurnEngine: structural history runs compile only the active branch lineage") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+
+  pike::session::ConversationHistory history{"s-structural"};
+  REQUIRE(history.Append(pike::session::UserPromptRecord{.text = "root"})
+              .has_value());
+  const std::string root_id{history.active_cursor()};
+  REQUIRE(history.Append(
+                     pike::session::AssistantTurnRecord{.text = "abandoned"})
+              .has_value());
+  REQUIRE(history.Fork(root_id).has_value());
+
+  MockScript script;
+  script.events = {TextDelta{.text = "branch answer"},
+                   StreamFinished{.reason = FinishReason::kStop}};
+  MockAdapter adapter{std::move(script)};
+
+  TurnEngine engine{loop, adapter, pipeline, {}};
+  const auto result = engine.RunWithHistory(history, "branch prompt");
+  REQUIRE(result.has_value());
+  CHECK(history.ActiveRecords().size() == 1);
+
+  REQUIRE(adapter.Requests().size() == 1);
+  const auto& messages = adapter.Requests()[0].messages;
+  REQUIRE(messages.size() == 2);
+  CHECK(messages[0].content == "root");
+  CHECK(messages[1].content == "branch prompt");
+  for (const auto& message : messages) {
+    CHECK(message.content != "abandoned");
+  }
 }

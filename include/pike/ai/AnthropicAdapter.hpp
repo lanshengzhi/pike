@@ -5,7 +5,9 @@
 #include "pike/ai/ProviderAdapter.hpp"
 
 #include <chrono>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace pike::ai {
 
@@ -54,10 +56,13 @@ class AnthropicAdapter final : public ProviderAdapter {
   [[nodiscard]] pike::Result<void> Stream(const InferenceRequest& request,
                                           EventCallback on_event) override;
 
+  bool CancelActive() override;
+
  private:
   pike::EventLoop& loop_;
   HttpTransport& transport_;
   Config config_;
+  std::optional<pike::OpId> active_op_{};
 };
 
 }  // namespace pike::ai

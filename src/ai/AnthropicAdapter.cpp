@@ -263,6 +263,13 @@ AnthropicAdapter::AnthropicAdapter(pike::EventLoop& loop,
   }
 }
 
+bool AnthropicAdapter::CancelActive() {
+  if (!active_op_.has_value()) {
+    return false;
+  }
+  return transport_.Cancel(*active_op_);
+}
+
 Result<void> AnthropicAdapter::Stream(const InferenceRequest& request,
                                       EventCallback on_event) {
   if (config_.api_key.empty()) {
@@ -330,11 +337,13 @@ Result<void> AnthropicAdapter::Stream(const InferenceRequest& request,
                   },
           }));
 
+  active_op_ = op;
   // The transfer's own total_timeout bounds the wait; the pump deadline is
   // slack on top so a driver timeout surfaces as the transfer's kTimeout
   // rather than the pump's.
   auto pump = loop_.RunUntil(op, pike::EventLoop::Now() + config_.total_timeout +
                                     std::chrono::milliseconds{5000});
+  active_op_.reset();
   if (!pump) {
     // Callbacks capture this stack frame. Cancel before returning on a pump
     // error so no in-flight transfer can invoke them after it is gone.

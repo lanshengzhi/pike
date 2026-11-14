@@ -122,6 +122,11 @@ class ProcDriver {
   // is unknown or already finished.
   [[nodiscard]] bool Cancel(OpId op) noexcept;
 
+  // Cancels every in-flight child (SIGKILL to each process group). Returns
+  // how many operations were cancelled. Completions arrive through the
+  // normal exit callbacks as the reactor reaps them.
+  [[nodiscard]] std::size_t CancelAll() noexcept;
+
  private:
   struct Child;
 

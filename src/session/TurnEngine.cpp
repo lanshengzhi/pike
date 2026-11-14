@@ -3,6 +3,7 @@
 #include <pike/ai/ProviderAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include <pike/session/ContextCompiler.hpp>
+#include <pike/session/ConversationHistory.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/support/Result.hpp>
 #include <pike/tools/ToolPipeline.hpp>
@@ -45,31 +46,52 @@ TurnEngine::TurnEngine(pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter
 TurnEngine::~TurnEngine() = default;
 
 pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
-                                         EventObserver observer) {
-  return RunImpl({}, user_prompt, std::move(observer));
+                                         EventObserver observer,
+                                         RecordObserver record_observer) {
+  return RunImpl({}, user_prompt, std::move(observer),
+                 std::move(record_observer));
 }
 
 pike::Result<TurnResult> TurnEngine::RunWithHistory(
     std::span<const ConversationRecord> history, std::string_view user_prompt,
-    EventObserver observer) {
-  return RunImpl(history, user_prompt, std::move(observer));
-}
-
-pike::Result<TurnResult> TurnEngine::RunImpl(
-    std::span<const ConversationRecord> history, std::string_view user_prompt,
-    EventObserver observer) {
+    EventObserver observer, RecordObserver record_observer) {
   std::vector<pike::ai::ModelMessage> transcript;
   if (!history.empty()) {
     const ContextCompiler compiler;
     transcript = compiler.Compile("", history).messages;
   }
+  return RunImpl(std::move(transcript), user_prompt, std::move(observer),
+                 std::move(record_observer));
+}
+
+pike::Result<TurnResult> TurnEngine::RunWithHistory(
+    const ConversationHistory& history, std::string_view user_prompt,
+    EventObserver observer, RecordObserver record_observer) {
+  const ContextCompiler compiler;
+  std::vector<pike::ai::ModelMessage> transcript =
+      compiler.Compile("", history).messages;
+  return RunImpl(std::move(transcript), user_prompt, std::move(observer),
+                 std::move(record_observer));
+}
+
+pike::Result<TurnResult> TurnEngine::RunImpl(
+    std::vector<pike::ai::ModelMessage> transcript, std::string_view user_prompt,
+    EventObserver observer, RecordObserver record_observer) {
   transcript.push_back(pike::ai::ModelMessage{
       .role = pike::ai::MessageRole::kUser,
       .content = std::string{user_prompt},
   });
 
   std::vector<ConversationRecord> new_records;
-  new_records.push_back(UserPromptRecord{.text = std::string{user_prompt}});
+  const auto commit = [&new_records, &record_observer](
+                          ConversationRecord record) -> pike::Status {
+    new_records.push_back(std::move(record));
+    if (record_observer) {
+      return record_observer(new_records.back());
+    }
+    return pike::Ok();
+  };
+  PIKE_TRY(commit(UserPromptRecord{.text = std::string{user_prompt}}));
 
   for (std::size_t turn = 1;; ++turn) {
     if (turn > config_.max_turns) {
@@ -161,7 +183,7 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
     }
     assistant.blocks = std::move(turn_blocks);
     transcript.push_back(std::move(assistant));
-    new_records.push_back(std::move(assistant_record));
+    PIKE_TRY(commit(std::move(assistant_record)));
 
     if (tool_calls.empty()) {
       return TurnResult{
@@ -203,7 +225,7 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
             std::string{pike::ErrorCodeName(outcome.error.code)};
         record.error_message = outcome.error.message;
       }
-      new_records.push_back(std::move(record));
+      PIKE_TRY(commit(std::move(record)));
     }
   }
 }
