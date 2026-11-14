@@ -78,7 +78,24 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(sqlite3_amalgamation)
 
-# ---- Future Ticket Dependencies (T10+ / T15) ----
+# ---- T10 Dependencies ----
+
+# QuickJS-ng (embedded Codemode sandbox). The `qjs` static library is linked
+# PRIVATE into pike_tools; <quickjs.h> never appears in a public header.
+# QJS_BUILD_LIBC=OFF keeps the host std/os modules out of the embedded engine.
+set(QJS_BUILD_LIBC OFF CACHE BOOL "" FORCE)
+set(QJS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(QJS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+  quickjs
+  GIT_REPOSITORY https://github.com/quickjs-ng/quickjs.git
+  GIT_TAG        v0.18.0
+  GIT_SHALLOW    TRUE
+  SYSTEM
+  EXCLUDE_FROM_ALL
+)
+FetchContent_MakeAvailable(quickjs)
+
+# ---- Future Ticket Dependencies (T15) ----
 # Reserve this section for:
-#   - T10+: QuickJS-ng (embedded JS sandbox)
 #   - T15+: utf8proc, md4c, FTXUI (ftxui::screen and ftxui::dom ONLY; never ftxui::component)
