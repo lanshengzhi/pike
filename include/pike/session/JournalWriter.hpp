@@ -40,8 +40,10 @@ struct SessionSnapshot {
 [[nodiscard]] Result<std::string> DefaultSessionDatabasePath();
 
 // Read-only view of a durable session journal, used by `pike sessions`.
-// Opening never creates the database or SQLite WAL sidecar files, and an
-// existing journal is readable even when its directory is read-only.
+// Opening never creates the database. A checkpointed journal is read through
+// an immutable snapshot, so listing creates no WAL sidecar files and works
+// inside a read-only directory; a pending WAL uses a normal read-only
+// connection instead.
 class JournalReader {
  public:
   // Fails with kNotFound when the database file does not exist.
