@@ -41,6 +41,18 @@ struct ToolOutcome {
   pike::Error error{};    // Meaningful only when success == false.
 };
 
+// A dynamically registered tool: the model-facing schema plus the handler run
+// during the Execute stage. This is how MCP-discovered tools join the same
+// catalog and pipeline as the built-ins.
+struct DynamicTool {
+  pike::ai::ToolSchema schema{};
+  // Runs synchronously on the reactor thread and may pump the reactor (an MCP
+  // stdio round trip does); it must resolve within its own deadline. The
+  // returned text is the normalized content for the model; a failure becomes
+  // a structured ToolOutcome and never aborts the batch.
+  std::function<pike::Result<std::string>(const ToolCallRequest&)> handler{};
+};
+
 // Executes the built-in workspace tools (`read_file`, `write_file`,
 // `edit_file`, `bash`) through the five-stage Tool Pipeline:
 //
@@ -68,6 +80,10 @@ struct ToolOutcome {
 // Single-threaded determinism (ADR-0001): all work happens on the reactor
 // thread; "concurrent" means overlapping reactor-scheduled operations, never
 // threads.
+//
+// Dynamically registered tools (DynamicTool) participate in the same stages:
+// a JSON-object argument check, the serial lane, the shared execution
+// observer, and ToolOutcome normalization.
 class ToolPipeline {
  public:
   enum class ExecutionPhase : std::uint8_t { kStarted = 0, kFinished };
@@ -107,6 +123,16 @@ class ToolPipeline {
   // the original request order, one per request, including failures.
   [[nodiscard]] std::vector<ToolOutcome> Execute(
       std::span<const ToolCallRequest> calls);
+
+  // ---- Dynamic tool catalog ----
+  // Registers a tool discovered at runtime (e.g. from an MCP server).
+  // kInvalidArgument when the name/handler/schema is empty or the schema is
+  // not a JSON object; kAlreadyExists when the name shadows a built-in or an
+  // already registered dynamic tool.
+  [[nodiscard]] Status RegisterTool(DynamicTool tool);
+  // Returns false when no dynamic tool with this name is registered.
+  bool UnregisterTool(std::string_view name);
+  [[nodiscard]] bool HasTool(std::string_view name) const;
 
  private:
   struct Impl;

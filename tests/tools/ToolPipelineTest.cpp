@@ -676,3 +676,230 @@ TEST_CASE("ToolPipeline configuration: a missing workspace root fails every call
   CHECK(outcomes[0].success == false);
   CHECK(outcomes[0].error.code == pike::ErrorCode::kInvalidArgument);
 }
+
+TEST_CASE("ToolPipeline registers dynamic tools and advertises them to the model") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  int calls = 0;
+  std::string seen_arguments;
+  const pike::Status registered = pipeline.RegisterTool({
+      .schema = {.name = "mcp__fake__echo",
+                 .description = "Echo text through an MCP server.",
+                 .parameters_json =
+                     R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]})"},
+      .handler = [&calls, &seen_arguments](const ToolCallRequest& request)
+          -> pike::Result<std::string> {
+        ++calls;
+        seen_arguments = request.arguments;
+        return "echoed " + request.arguments;
+      },
+  });
+  REQUIRE(registered.has_value());
+  CHECK(pipeline.HasTool("mcp__fake__echo"));
+  CHECK(!pipeline.HasTool("mcp__fake__missing"));
+
+  const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
+  REQUIRE(schemas.size() == 5);  // four built-ins + one dynamic tool.
+  CHECK(schemas.back().name == "mcp__fake__echo");
+  CHECK(schemas.back().description == "Echo text through an MCP server.");
+  CHECK(schemas.back().parameters_json.find("\"text\"") != std::string::npos);
+
+  const std::vector<ToolCallRequest> calls_batch{ToolCallRequest{
+      .id = "call_echo", .name = "mcp__fake__echo", .arguments = R"({"text":"hi"})"}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls_batch);
+  REQUIRE(outcomes.size() == 1);
+  CHECK(outcomes[0].success);
+  CHECK(outcomes[0].tool_call_id == "call_echo");
+  CHECK(outcomes[0].content == R"(echoed {"text":"hi"})");
+  CHECK(calls == 1);
+  CHECK(seen_arguments == R"({"text":"hi"})");
+}
+
+TEST_CASE("ToolPipeline rejects invalid dynamic tool registrations") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  auto handler = [](const ToolCallRequest&) -> pike::Result<std::string> {
+    return std::string{"ok"};
+  };
+
+  // Shadowing a built-in is a conflict, not an override.
+  auto builtin = pipeline.RegisterTool(
+      {.schema = {.name = "read_file"}, .handler = handler});
+  REQUIRE(!builtin.has_value());
+  CHECK(builtin.error().code == pike::ErrorCode::kAlreadyExists);
+
+  auto empty_name =
+      pipeline.RegisterTool({.schema = {.name = ""}, .handler = handler});
+  REQUIRE(!empty_name.has_value());
+  CHECK(empty_name.error().code == pike::ErrorCode::kInvalidArgument);
+
+  auto no_handler =
+      pipeline.RegisterTool({.schema = {.name = "mcp__fake__x"}, .handler = {}});
+  REQUIRE(!no_handler.has_value());
+  CHECK(no_handler.error().code == pike::ErrorCode::kInvalidArgument);
+
+  auto bad_schema = pipeline.RegisterTool(
+      {.schema = {.name = "mcp__fake__x", .parameters_json = "{oops"},
+       .handler = handler});
+  REQUIRE(!bad_schema.has_value());
+  CHECK(bad_schema.error().code == pike::ErrorCode::kInvalidArgument);
+
+  auto array_schema = pipeline.RegisterTool(
+      {.schema = {.name = "mcp__fake__x", .parameters_json = "[1]"},
+       .handler = handler});
+  REQUIRE(!array_schema.has_value());
+  CHECK(array_schema.error().code == pike::ErrorCode::kInvalidArgument);
+
+  REQUIRE(pipeline
+              .RegisterTool({.schema = {.name = "mcp__fake__x"}, .handler = handler})
+              .has_value());
+  auto duplicate =
+      pipeline.RegisterTool({.schema = {.name = "mcp__fake__x"}, .handler = handler});
+  REQUIRE(!duplicate.has_value());
+  CHECK(duplicate.error().code == pike::ErrorCode::kAlreadyExists);
+
+  // An empty parameters_json gets the permissive object default.
+  const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
+  CHECK(schemas.back().parameters_json == R"({"type":"object"})");
+}
+
+TEST_CASE("ToolPipeline serializes dynamic tool execution in request order") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  std::vector<std::string> order;
+  REQUIRE(pipeline
+              .RegisterTool({.schema = {.name = "mcp__fake__first"},
+                             .handler = [&order](const ToolCallRequest&) {
+                               order.push_back("first");
+                               return std::string{"first done"};
+                             }})
+              .has_value());
+  REQUIRE(pipeline
+              .RegisterTool({.schema = {.name = "mcp__fake__second"},
+                             .handler = [&order](const ToolCallRequest&) {
+                               order.push_back("second");
+                               return std::string{"second done"};
+                             }})
+              .has_value());
+
+  const std::vector<ToolCallRequest> calls_batch{
+      ToolCallRequest{.id = "1", .name = "mcp__fake__first", .arguments = "{}"},
+      ToolCallRequest{.id = "2",
+                      .name = "write_file",
+                      .arguments = R"({"path":"order.txt","content":"written"})"},
+      ToolCallRequest{.id = "3", .name = "mcp__fake__second", .arguments = "{}"},
+  };
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls_batch);
+  REQUIRE(outcomes.size() == 3);
+  CHECK(outcomes[0].tool_call_id == "1");
+  CHECK(outcomes[0].content == "first done");
+  CHECK(outcomes[1].tool_call_id == "2");
+  CHECK(outcomes[1].success);
+  CHECK(outcomes[2].tool_call_id == "3");
+  CHECK(outcomes[2].content == "second done");
+  CHECK(order == std::vector<std::string>{"first", "second"});
+}
+
+TEST_CASE("ToolPipeline normalizes dynamic tool failures without aborting the batch") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  REQUIRE(pipeline
+              .RegisterTool(
+                  {.schema = {.name = "mcp__fake__timeout"},
+                   .handler = [](const ToolCallRequest&) -> pike::Result<std::string> {
+                     return pike::Fail(pike::ErrorCode::kTimeout,
+                                       "tools/call timed out after 25ms");
+                   }})
+              .has_value());
+  REQUIRE(pipeline
+              .RegisterTool(
+                  {.schema = {.name = "mcp__fake__ok"},
+                   .handler = [](const ToolCallRequest&) {
+                     return std::string{"survived"};
+                   }})
+              .has_value());
+
+  const std::vector<ToolCallRequest> calls_batch{
+      ToolCallRequest{.id = "1", .name = "mcp__fake__timeout", .arguments = "{}"},
+      ToolCallRequest{.id = "2", .name = "mcp__fake__ok", .arguments = "{}"},
+  };
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls_batch);
+  REQUIRE(outcomes.size() == 2);
+  CHECK(!outcomes[0].success);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kTimeout);
+  CHECK(outcomes[0].error.message == "tools/call timed out after 25ms");
+  CHECK(outcomes[1].success);
+  CHECK(outcomes[1].content == "survived");
+}
+
+TEST_CASE("ToolPipeline validates dynamic tool arguments as JSON objects") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  int calls = 0;
+  REQUIRE(pipeline
+              .RegisterTool({.schema = {.name = "mcp__fake__echo"},
+                             .handler = [&calls](const ToolCallRequest& request) {
+                               ++calls;
+                               return request.arguments.empty()
+                                          ? std::string{"empty"}
+                                          : std::string{"args"};
+                             }})
+              .has_value());
+
+  const std::vector<ToolCallRequest> malformed_batch{ToolCallRequest{
+      .id = "1", .name = "mcp__fake__echo", .arguments = "{oops"}};
+  const std::vector<ToolOutcome> malformed = pipeline.Execute(malformed_batch);
+  REQUIRE(malformed.size() == 1);
+  CHECK(!malformed[0].success);
+  CHECK(malformed[0].error.code == pike::ErrorCode::kToolValidationFailed);
+  CHECK(calls == 0);
+
+  const std::vector<ToolCallRequest> non_object_batch{ToolCallRequest{
+      .id = "2", .name = "mcp__fake__echo", .arguments = "[1]"}};
+  const std::vector<ToolOutcome> non_object = pipeline.Execute(non_object_batch);
+  REQUIRE(non_object.size() == 1);
+  CHECK(!non_object[0].success);
+  CHECK(non_object[0].error.code == pike::ErrorCode::kToolValidationFailed);
+  CHECK(calls == 0);
+
+  const std::vector<ToolCallRequest> empty_batch{ToolCallRequest{
+      .id = "3", .name = "mcp__fake__echo", .arguments = ""}};
+  const std::vector<ToolOutcome> empty = pipeline.Execute(empty_batch);
+  REQUIRE(empty.size() == 1);
+  CHECK(empty[0].success);
+  CHECK(empty[0].content == "empty");
+  CHECK(calls == 1);
+}
+
+TEST_CASE("ToolPipeline stops dispatching an unregistered dynamic tool") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  REQUIRE(pipeline
+              .RegisterTool({.schema = {.name = "mcp__fake__gone"},
+                             .handler = [](const ToolCallRequest&) {
+                               return std::string{"still here"};
+                             }})
+              .has_value());
+  CHECK(pipeline.UnregisterTool("mcp__fake__gone"));
+  CHECK(!pipeline.UnregisterTool("mcp__fake__gone"));
+  CHECK(!pipeline.HasTool("mcp__fake__gone"));
+
+  const std::vector<ToolCallRequest> gone_batch{ToolCallRequest{
+      .id = "1", .name = "mcp__fake__gone", .arguments = "{}"}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(gone_batch);
+  REQUIRE(outcomes.size() == 1);
+  CHECK(!outcomes[0].success);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
+}

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"echo: hello"},{"type":"text","text":"second block"}],"isError":false}}

@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -851,4 +852,163 @@ TEST_CASE("ProcDriver surfaces structured spawn errors") {
       procs.Spawn({"/nonexistent/pike-no-such-binary"}, {}, {}, {});
   REQUIRE(!missing.has_value());
   CHECK(missing.error().code == pike::ErrorCode::kSubprocessFailed);
+}
+
+TEST_CASE("ProcDriver streams stdin to a child and delivers EOF on CloseStdin") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+
+  // `cat` echoes stdin to stdout until EOF, so the round trip proves both
+  // the write path and the stdin-pipe close.
+  ProcDriver::SpawnConfig config;
+  config.stdin_pipe = true;
+  Captured captured;
+  const auto spawn = procs.Spawn({"/bin/cat"}, config, {}, CaptureExit(captured));
+  REQUIRE(spawn.has_value());
+
+  REQUIRE(procs.SetStdinWritableCallback(
+              *spawn, [](pike::OpId) {}) .has_value());
+  const auto first = procs.WriteStdin(*spawn, "hello\n");
+  REQUIRE(first.has_value());
+  CHECK(*first == 6);
+  REQUIRE(procs.CloseStdin(*spawn).has_value());
+
+  const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+  REQUIRE(st.has_value());
+  REQUIRE(captured.finished);
+  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
+  CHECK(captured.outcome.exit_code == 0);
+  CHECK(captured.outcome.stdout_data == "hello\n");
+}
+
+TEST_CASE("ProcDriver retries a backpressured stdin write through the writable callback") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+
+  // Larger than a pipe buffer: the first write is partial, so the driver must
+  // arm EPOLLOUT and re-invoke the callback until every byte is accepted.
+  std::string payload;
+  payload.reserve(256 * 1024);
+  for (std::size_t i = 0; i < 256 * 1024; ++i) {
+    payload.push_back(static_cast<char>('a' + (i % 26)));
+  }
+
+  ProcDriver::SpawnConfig config;
+  config.stdin_pipe = true;
+  Captured captured;
+  const auto spawn = procs.Spawn({"/bin/cat"}, config, {}, CaptureExit(captured));
+  REQUIRE(spawn.has_value());
+
+  std::size_t offset = 0;
+  int writable_calls = 0;
+  std::optional<pike::Error> write_error;
+  std::optional<pike::Error> close_error;
+  const pike::OpId op = *spawn;
+  // Assertions stay outside the data-dependent retry loop so the test's
+  // assertion count does not vary with pipe-buffer scheduling.
+  const auto flush = [&procs, &offset, &payload, &writable_calls, &write_error,
+                      &close_error, op](pike::OpId) {
+    ++writable_calls;
+    while (offset < payload.size()) {
+      const auto written =
+          procs.WriteStdin(op, std::string_view{payload}.substr(offset));
+      if (!written.has_value()) {
+        write_error = written.error();
+        return;
+      }
+      if (*written == 0) {
+        return;  // Still backpressured; wait for the next notification.
+      }
+      offset += *written;
+    }
+    const pike::Status closed = procs.CloseStdin(op);
+    if (!closed.has_value()) {
+      close_error = closed.error();
+    }
+  };
+  REQUIRE(procs.SetStdinWritableCallback(op, flush).has_value());
+  flush(op);  // First attempt happens synchronously.
+
+  const pike::Status st = loop.RunUntil(op, EventLoop::Now() + 10s);
+  REQUIRE(st.has_value());
+  REQUIRE(captured.finished);
+  REQUIRE(!write_error.has_value());
+  REQUIRE(!close_error.has_value());
+  CHECK(offset == payload.size());
+  CHECK(writable_calls >= 1);
+  CHECK(captured.outcome.stdout_data == payload);
+}
+
+TEST_CASE("ProcDriver reports a closed child stdin without raising SIGPIPE") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+
+  const auto spawn = procs.Spawn({"/bin/sh", "-c", "exec 0<&-; sleep 0.5"},
+                                 {.stdin_pipe = true}, {}, {});
+  REQUIRE(spawn.has_value());
+
+  // Wait (without pumping the reactor) until the shell has closed its stdin;
+  // the write must surface EPIPE as a structured error, never SIGPIPE.
+  std::optional<pike::Error> failure;
+  for (int attempt = 0; attempt < 200; ++attempt) {
+    const auto written = procs.WriteStdin(*spawn, "x");
+    if (!written.has_value()) {
+      failure = written.error();
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  REQUIRE(failure.has_value());
+  CHECK(failure->code == pike::ErrorCode::kCancelled);
+
+  // The operation is still tracked and can be cleaned up normally.
+  CHECK(procs.Cancel(*spawn));
+  (void)loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+}
+
+TEST_CASE("ProcDriver rejects stdin operations on children without a stdin pipe") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+
+  Captured captured;
+  const auto spawn = procs.Spawn({"/bin/true"}, {}, {}, CaptureExit(captured));
+  REQUIRE(spawn.has_value());
+  const auto written = procs.WriteStdin(*spawn, "x");
+  REQUIRE(!written.has_value());
+  CHECK(written.error().code == pike::ErrorCode::kInvalidArgument);
+  const auto unknown = procs.WriteStdin(999999, "x");
+  REQUIRE(!unknown.has_value());
+  CHECK(unknown.error().code == pike::ErrorCode::kNotFound);
+  CHECK(!procs.CloseStdin(999999).has_value());
+  (void)loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+}
+
+TEST_CASE("ProcDriver delivers uncapped chunks when output is not retained") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+
+  // 2 KiB of output with a 32-byte cap: retention is disabled, so delivery
+  // must keep flowing past the capture cap for a long-lived coprocess.
+  ProcDriver::SpawnConfig config;
+  config.retain_output = false;
+  config.max_output_bytes = 32;
+  std::string delivered;
+  Captured captured;
+  const auto spawn = procs.Spawn(
+      {"/bin/sh", "-c", "i=0; while [ $i -lt 200 ]; do printf '0123456789'; i=$((i+1)); done"},
+      config,
+      [&delivered](ProcDriver::Stream stream, std::string_view data) {
+        if (stream == ProcDriver::Stream::kStdout) {
+          delivered.append(data);
+        }
+      },
+      CaptureExit(captured));
+  REQUIRE(spawn.has_value());
+
+  const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+  REQUIRE(st.has_value());
+  REQUIRE(captured.finished);
+  CHECK(delivered.size() == 2000);
+  CHECK(captured.outcome.stdout_data.empty());
+  CHECK(!captured.outcome.stdout_truncated);
 }

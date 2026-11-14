@@ -66,6 +66,15 @@ class ProcDriver {
     // stream is flagged truncated, while the pipe keeps being drained so a
     // chatty child can never deadlock on a full pipe.
     std::size_t max_output_bytes{1u << 20};
+    // When false, output chunks are delivered to OutputCallback but not
+    // accumulated into Outcome::stdout_data/stderr_data. A long-lived
+    // coprocess (e.g. an MCP stdio server) streams without ever hitting the
+    // capture cap or growing the driver's memory.
+    bool retain_output{true};
+    // When true, the child's stdin is connected to a driver-owned
+    // non-blocking pipe instead of /dev/null. Frames are written with
+    // WriteStdin() and EOF is delivered with CloseStdin().
+    bool stdin_pipe{false};
     // When set, the child exceeding this monotonic deadline is SIGKILLed
     // along with its process group and resolves with ExitReason::kTimeout.
     std::optional<EventLoop::Deadline> deadline{};
@@ -87,6 +96,11 @@ class ProcDriver {
   // before the operation is marked complete.
   using ExitCallback =
       std::move_only_function<void(OpId op, const Outcome& outcome)>;
+  // Invoked on the reactor thread when a previously backpressured stdin
+  // write can make progress again. The callback should retry WriteStdin()
+  // with the bytes it still owns; the registration is one-shot per
+  // backpressure episode.
+  using StdinWritableCallback = std::move_only_function<void(OpId op)>;
 
   explicit ProcDriver(EventLoop& loop);
   // Kills any in-flight children and closes their pipe descriptors without
@@ -101,7 +115,8 @@ class ProcDriver {
   ProcDriver& operator=(ProcDriver&&) = delete;
 
   // Spawns argv[0] with argv as its argument vector (no shell). The child's
-  // stdin is connected to /dev/null and stdout/stderr are streamed back.
+  // stdin is connected to /dev/null unless SpawnConfig::stdin_pipe is set;
+  // stdout/stderr are always streamed back.
   // Returns the reactor operation id, or a structured error (the child
   // failing to exec surfaces as ErrorCode::kSubprocessFailed). While
   // confirming the exec, Spawn drives the reactor through a nested pump so
@@ -122,11 +137,36 @@ class ProcDriver {
   // is unknown or already finished.
   [[nodiscard]] bool Cancel(OpId op) noexcept;
 
+  // ---- stdin (spawned with SpawnConfig::stdin_pipe) ----
+
+  // Writes as much of `data` as the non-blocking pipe accepts and returns
+  // the accepted byte count (possibly 0 when the child is not reading fast
+  // enough). The caller keeps the remainder and retries after the
+  // StdinWritableCallback fires. A child that closed its stdin surfaces as
+  // ErrorCode::kCancelled (never SIGPIPE); an unknown operation as
+  // kNotFound; an operation spawned without stdin_pipe as kInvalidArgument.
+  [[nodiscard]] Result<std::size_t> WriteStdin(OpId op, std::string_view data);
+
+  // Registers (or replaces) the writable notification callback for a child
+  // spawned with stdin_pipe. Invoked at most once per WriteStdin() that
+  // stopped on backpressure; retrying WriteStdin() re-arms it.
+  [[nodiscard]] Status SetStdinWritableCallback(OpId op,
+                                                StdinWritableCallback callback);
+
+  // Closes the child's stdin (EOF). Idempotent: closing an already closed or
+  // absent stdin pipe is a no-op. Unknown operations fail with kNotFound.
+  [[nodiscard]] Status CloseStdin(OpId op);
+
  private:
   struct Child;
 
   void DrainStream(OpId op, Stream stream);
   void OnStreamEof(OpId op, Stream stream);
+  void OnStdinWritable(OpId op);
+  // Registers EPOLLOUT while a write is blocked. Returns the registration
+  // error when the descriptor cannot be armed.
+  [[nodiscard]] Status ArmStdinWritable(OpId op);
+  void CloseChildStdin(OpId op);
   void OnDeadline(OpId op);
   void TryFinish(OpId op);
   void Finalize(OpId op);

@@ -72,6 +72,9 @@ target_link_libraries(pike_ai
 # ---- Tools Layer (pike_tools): five-stage Tool Pipeline, built-in tools ----
 add_library(pike_tools STATIC
   src/tools/ToolPipeline.cpp
+  src/tools/McpProtocol.cpp
+  src/tools/McpStdioClient.cpp
+  src/tools/McpConfig.cpp
 )
 target_include_directories(pike_tools
   PUBLIC
@@ -132,6 +135,11 @@ target_link_libraries(pike
     pike_compile_options
 )
 
+# ---- Deterministic MCP stdio fake server (test fixture subprocess) ----
+add_executable(pike_fake_mcp_server
+  tests/support/FakeMcpServer.cpp
+)
+
 # ---- Single Test Executable (pike_tests) ----
 add_executable(pike_tests
   tests/test_main.cpp
@@ -155,6 +163,9 @@ add_executable(pike_tests
   tests/session/ContextCompilerTest.cpp
   tests/session/TurnEngineTest.cpp
   tests/tools/ToolPipelineTest.cpp
+  tests/tools/McpProtocolTest.cpp
+  tests/tools/McpStdioClientTest.cpp
+  tests/tools/McpConfigTest.cpp
 )
 target_include_directories(pike_tests
   PRIVATE
@@ -181,5 +192,6 @@ target_compile_definitions(pike_tests
     PIKE_TARGET_GRAPH_PATH="${CMAKE_BINARY_DIR}/pike_target_graph.txt"
     PIKE_E2E_PIKE_BIN="$<TARGET_FILE:pike>"
     PIKE_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    PIKE_FAKE_MCP_SERVER_BIN="$<TARGET_FILE:pike_fake_mcp_server>"
 )
-add_dependencies(pike_tests pike)
+add_dependencies(pike_tests pike pike_fake_mcp_server)

@@ -273,9 +273,17 @@ pike::Status CreateParentDirs(const std::string& path) {
 
 // ---- Validated call representation ------------------------------------------
 
+// A dynamically registered tool entry. Owned through a unique_ptr in Impl so
+// the pointer stays valid across later registrations.
+struct DynamicEntry {
+  pike::ai::ToolSchema schema{};
+  std::function<pike::Result<std::string>(const ToolCallRequest&)> handler{};
+};
+
 struct ValidatedCall {
   ToolCallRequest request;
-  const ToolSpec* spec;
+  const ToolSpec* spec;  // nullptr for a dynamic tool.
+  const DynamicEntry* dynamic{nullptr};
   std::variant<ReadFileArgs, WriteFileArgs, EditFileArgs, BashArgs> args;
   std::string resolved_path{};  // File tools: workspace-absolute target.
 };
@@ -737,11 +745,47 @@ struct ToolPipeline::Impl {
   // Validate one call: parse arguments and check schema constraints. A
   // missing required field is reported distinctly from an explicit empty
   // value; write_file content may be empty but must be present.
+  const DynamicEntry* FindDynamic(std::string_view name) const {
+    for (const std::unique_ptr<DynamicEntry>& entry : dynamic_tools) {
+      if (entry->schema.name == name) {
+        return entry.get();
+      }
+    }
+    return nullptr;
+  }
+
   pike::Result<ValidatedCall> Validate(const ToolCallRequest& call) const {
     const ToolSpec* spec = FindTool(call.name);
     if (spec == nullptr) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "unknown tool '" + call.name + "'");
+      const DynamicEntry* dynamic = FindDynamic(call.name);
+      if (dynamic == nullptr) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "unknown tool '" + call.name + "'");
+      }
+      // Stage 1 for dynamic tools: arguments must be a JSON object. The
+      // per-tool schema is the remote server's business (MCP tools/call
+      // validates it), but a non-object payload is already invalid here.
+      const std::string empty_object = "{}";
+      const std::string_view arguments =
+          call.arguments.empty() ? std::string_view{empty_object}
+                                 : std::string_view{call.arguments};
+      glz::generic document{};
+      if (const auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(
+              document, arguments);
+          ec) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          call.name + ": arguments are not valid JSON: " +
+                              glz::format_error(ec, arguments));
+      }
+      if (!document.is_object()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          call.name + ": arguments must be a JSON object");
+      }
+      ValidatedCall validated{.request = call,
+                              .spec = nullptr,
+                              .dynamic = dynamic,
+                              .args = ReadFileArgs{}};
+      return validated;
     }
     ValidatedCall validated{.request = call, .spec = spec, .args = ReadFileArgs{}};
     switch (spec->kind) {
@@ -837,6 +881,7 @@ struct ToolPipeline::Impl {
   Config config;
   pike::ProcDriver procs;
   std::optional<pike::Error> config_error;
+  std::vector<std::unique_ptr<DynamicEntry>> dynamic_tools;
 };
 
 ToolPipeline::ToolPipeline(pike::EventLoop& loop, Config config)
@@ -846,7 +891,7 @@ ToolPipeline::~ToolPipeline() = default;
 
 std::vector<pike::ai::ToolSchema> ToolPipeline::ToolSchemas() const {
   std::vector<pike::ai::ToolSchema> schemas;
-  schemas.reserve(std::size(kToolSpecs));
+  schemas.reserve(std::size(kToolSpecs) + impl_->dynamic_tools.size());
   for (const ToolSpec& spec : kToolSpecs) {
     schemas.push_back(pike::ai::ToolSchema{
         .name = std::string{spec.name},
@@ -854,7 +899,68 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::ToolSchemas() const {
         .parameters_json = std::string{spec.parameters_schema},
     });
   }
+  for (const std::unique_ptr<DynamicEntry>& entry : impl_->dynamic_tools) {
+    schemas.push_back(entry->schema);
+  }
   return schemas;
+}
+
+Status ToolPipeline::RegisterTool(DynamicTool tool) {
+  if (tool.schema.name.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "ToolPipeline::RegisterTool requires a non-empty tool name");
+  }
+  if (!tool.handler) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "ToolPipeline::RegisterTool requires a handler for '" +
+                    tool.schema.name + "'");
+  }
+  if (FindTool(tool.schema.name) != nullptr) {
+    return Fail(ErrorCode::kAlreadyExists,
+                "dynamic tool '" + tool.schema.name +
+                    "' conflicts with a built-in tool");
+  }
+  if (impl_->FindDynamic(tool.schema.name) != nullptr) {
+    return Fail(ErrorCode::kAlreadyExists,
+                "dynamic tool '" + tool.schema.name + "' is already registered");
+  }
+  if (tool.schema.parameters_json.empty()) {
+    tool.schema.parameters_json = R"({"type":"object"})";
+  }
+  glz::generic schema{};
+  if (const auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(
+          schema, tool.schema.parameters_json);
+      ec) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "dynamic tool '" + tool.schema.name +
+                    "' has an invalid parameters schema: " +
+                    glz::format_error(ec, tool.schema.parameters_json));
+  }
+  if (!schema.is_object()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "dynamic tool '" + tool.schema.name +
+                    "' parameters schema must be a JSON object");
+  }
+  auto entry = std::make_unique<DynamicEntry>();
+  entry->schema = std::move(tool.schema);
+  entry->handler = std::move(tool.handler);
+  impl_->dynamic_tools.push_back(std::move(entry));
+  return Ok();
+}
+
+bool ToolPipeline::UnregisterTool(std::string_view name) {
+  for (auto it = impl_->dynamic_tools.begin();
+       it != impl_->dynamic_tools.end(); ++it) {
+    if ((*it)->schema.name == name) {
+      impl_->dynamic_tools.erase(it);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ToolPipeline::HasTool(std::string_view name) const {
+  return FindTool(name) != nullptr || impl_->FindDynamic(name) != nullptr;
 }
 
 std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> calls) {
@@ -875,7 +981,7 @@ std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> 
       outcomes[i] = FailOutcome(calls[i], std::move(checked.error()));
       continue;
     }
-    if (checked->spec->kind != ToolKind::kBash) {
+    if (checked->spec != nullptr && checked->spec->kind != ToolKind::kBash) {
       std::string path;
       switch (checked->spec->kind) {
         case ToolKind::kReadFile:
@@ -914,9 +1020,10 @@ std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> 
       ++i;  // Already failed validation/authorization; no scheduling needed.
       continue;
     }
-    if (validated[i]->spec->read_only) {
+    if (validated[i]->spec != nullptr && validated[i]->spec->read_only) {
       const std::size_t begin = i;
       while (i < calls.size() && validated[i].has_value() &&
+             validated[i]->spec != nullptr &&
              validated[i]->spec->read_only) {
         ++i;
       }
@@ -934,6 +1041,22 @@ std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> 
                              ToolPipeline::ExecutionPhase::kStarted);
     }
     ToolOutcome outcome = [&]() -> ToolOutcome {
+      if (call.spec == nullptr) {
+        // Dynamic (e.g. MCP) tool: the handler owns its own deadline and
+        // returns model-facing content or a structured failure.
+        if (call.dynamic == nullptr) {
+          return FailOutcome(
+              call.request,
+              pike::MakeError(pike::ErrorCode::kInternal,
+                              "dynamic tool '" + call.request.name +
+                                  "' has no registry entry"));
+        }
+        pike::Result<std::string> result = call.dynamic->handler(call.request);
+        if (!result.has_value()) {
+          return FailOutcome(call.request, std::move(result.error()));
+        }
+        return OkOutcome(call.request, std::move(*result));
+      }
       switch (call.spec->kind) {
         case ToolKind::kReadFile:
           return ExecuteReadFile(call.request, std::get<ReadFileArgs>(call.args),
