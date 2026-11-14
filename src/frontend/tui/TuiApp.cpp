@@ -15,6 +15,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/McpConfig.hpp"
+#include "pike/tools/McpHttpClient.hpp"
 #include "pike/tools/McpStdioClient.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -1454,22 +1455,63 @@ int RunTui(const TuiOptions& options) {
     std::fprintf(stderr, "%s\n", pike::FormatError(mcp_config.error()).c_str());
     return 2;
   }
-  std::vector<std::unique_ptr<pike::tools::McpStdioClient>> mcp_clients;
-  mcp_clients.reserve(mcp_config->servers.size());
-  for (const pike::tools::McpServerConfig& server : mcp_config->servers) {
-    auto client = std::make_unique<pike::tools::McpStdioClient>(loop);
-    auto started = client->Start(server);
+  std::vector<std::unique_ptr<pike::tools::McpStdioClient>> mcp_stdio_clients;
+  std::vector<std::unique_ptr<pike::tools::McpHttpClient>> mcp_http_clients;
+  for (const pike::tools::McpServerDefinition& server : mcp_config->servers) {
+    if (server.transport == pike::tools::McpTransport::kStdio) {
+      auto client = std::make_unique<pike::tools::McpStdioClient>(loop);
+      auto started = client->Start(server.stdio);
+      if (!started.has_value()) {
+        std::fprintf(stderr, "%s\n",
+                     pike::FormatError(started.error().ToError()).c_str());
+        return 2;
+      }
+      mcp_stdio_clients.push_back(std::move(client));
+      continue;
+    }
+
+    if (!provider->transport.has_value()) {
+      auto created = pike::ai::HttpTransport::Create(loop);
+      if (!created.has_value()) {
+        std::fprintf(stderr, "%s\n",
+                     pike::FormatError(created.error()).c_str());
+        return 2;
+      }
+      provider->transport.emplace(std::move(*created));
+    }
+    const std::string server_name = server.http.name;
+    auto client = std::make_unique<pike::tools::McpHttpClient>(
+        loop, *provider->transport,
+        [server_name](std::string_view url) {
+          std::fprintf(stderr,
+                       "MCP server '%s' requires OAuth authorization; open:\n"
+                       "%.*s\n",
+                       server_name.c_str(), static_cast<int>(url.size()),
+                       url.data());
+        });
+    auto started = client->Start(server.http);
     if (!started.has_value()) {
       std::fprintf(stderr, "%s\n",
                    pike::FormatError(started.error().ToError()).c_str());
       return 2;
     }
-    mcp_clients.push_back(std::move(client));
+    mcp_http_clients.push_back(std::move(client));
   }
 
   pike::tools::ToolPipeline pipeline{
       loop, {.workspace_root = std::move(*workspace)}};
-  for (const std::unique_ptr<pike::tools::McpStdioClient>& client : mcp_clients) {
+  for (const std::unique_ptr<pike::tools::McpStdioClient>& client :
+       mcp_stdio_clients) {
+    const pike::Status registered =
+        pike::tools::RegisterMcpTools(pipeline, *client);
+    if (!registered.has_value()) {
+      std::fprintf(stderr, "%s\n",
+                   pike::FormatError(registered.error()).c_str());
+      return 2;
+    }
+  }
+  for (const std::unique_ptr<pike::tools::McpHttpClient>& client :
+       mcp_http_clients) {
     const pike::Status registered =
         pike::tools::RegisterMcpTools(pipeline, *client);
     if (!registered.has_value()) {
@@ -1515,7 +1557,7 @@ int RunTui(const TuiOptions& options) {
       "You are pike, a deterministic coding-agent runtime. You can use the "
       "built-in workspace tools read_file, write_file, edit_file, bash, and "
       "codemode (JavaScript that calls those tools asynchronously).";
-  if (!mcp_clients.empty()) {
+  if (!mcp_stdio_clients.empty() || !mcp_http_clients.empty()) {
     system_prompt +=
         " MCP server tools are available under the mcp__<server>__<tool> names.";
   }
