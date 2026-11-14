@@ -2,6 +2,7 @@
 
 #include "pike/support/ProcDriver.hpp"
 
+#include <dirent.h>
 #include <signal.h>
 
 #include <cstdio>
@@ -51,6 +52,22 @@ bool ProcessIsNotAlive(long pid) {
     return true;
   }
   return rparen[2] == 'Z' || rparen[2] == 'X';
+}
+
+long CountOpenFds() {
+  DIR* dir = opendir("/proc/self/fd");
+  if (dir == nullptr) {
+    return -1;
+  }
+  long count = 0;
+  while (dirent* entry = readdir(dir)) {
+    if (entry->d_name[0] == '.') {
+      continue;
+    }
+    ++count;
+  }
+  closedir(dir);
+  return count;
 }
 
 }  // namespace
@@ -265,4 +282,82 @@ TEST_CASE("ProcDriver reports signal death with the terminating signal") {
   CHECK(captured.outcome.reason == ProcDriver::ExitReason::kSignaled);
   CHECK(captured.outcome.term_signal == SIGKILL);
   CHECK(captured.outcome.exit_code == -1);
+}
+
+TEST_CASE("ProcDriver explicit cancellation kills the child and releases all descriptors") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const long fds_before = CountOpenFds();
+  REQUIRE(fds_before >= 0);
+
+  Captured captured;
+  const auto spawn = procs.Spawn({"/bin/sh", "-c", "echo $$; sleep 60"}, {}, {},
+                                 CaptureExit(captured));
+  REQUIRE(spawn.has_value());
+
+  bool cancel_result = false;
+  bool cancel_result_valid = false;
+  (void)loop.ScheduleTimer(EventLoop::Now() + 50ms, [&] {
+    cancel_result = procs.Cancel(*spawn);
+    cancel_result_valid = true;
+  });
+
+  const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+  REQUIRE(st.has_value());
+  CHECK(cancel_result_valid);
+  CHECK(cancel_result);
+
+  REQUIRE(captured.finished);
+  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kCancelled);
+  CHECK(captured.outcome.exit_code == -1);
+  CHECK(!procs.Cancel(*spawn));
+
+  // The driver reaped the child itself: the pid is fully gone.
+  const long shell_pid = std::atol(captured.outcome.stdout_data.c_str());
+  REQUIRE(shell_pid > 1);
+  errno = 0;
+  CHECK(kill(shell_pid, 0) == -1);
+  CHECK(errno == ESRCH);
+
+  // All pipe and pidfd descriptors were closed on the reactor thread before
+  // the pump returned.
+  const long fds_after = CountOpenFds();
+  CHECK(fds_after == fds_before);
+}
+
+TEST_CASE("ProcDriver child resolves inside a nested RunUntil pump") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const auto base = EventLoop::Now();
+
+  const pike::OpId outer = loop.CreateOp();
+  (void)loop.ScheduleTimer(base + 20ms, [&] {
+    Captured captured;
+    const auto spawn = procs.Spawn({"/bin/sh", "-c", "printf nested; exit 4"},
+                                   {}, {}, CaptureExit(captured));
+    REQUIRE(spawn.has_value());
+    const pike::Status pump = loop.RunUntil(*spawn, base + 5s);
+    CHECK(pump.has_value());
+    CHECK(captured.finished);
+    CHECK(captured.outcome.exit_code == 4);
+    CHECK(captured.outcome.stdout_data == "nested");
+    loop.Complete(outer);
+  });
+
+  const pike::Status st = loop.RunUntil(outer, base + 5s);
+  REQUIRE(st.has_value());
+}
+
+TEST_CASE("ProcDriver surfaces structured spawn errors") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+
+  const auto empty = procs.Spawn({}, {}, {}, {});
+  REQUIRE(!empty.has_value());
+  CHECK(empty.error().code == pike::ErrorCode::kInvalidArgument);
+
+  const auto missing =
+      procs.Spawn({"/nonexistent/pike-no-such-binary"}, {}, {}, {});
+  REQUIRE(!missing.has_value());
+  CHECK(missing.error().code == pike::ErrorCode::kSubprocessFailed);
 }
