@@ -160,6 +160,29 @@ target_compile_definitions(pike_frontend_cli
     PIKE_VERSION_STRING="${PROJECT_VERSION}"
 )
 
+# ---- Frontend TUI Library (pike_frontend_tui) ----
+# ADR-0003: ftxui::screen + ftxui::dom are a pure in-memory rasterizer. The
+# reactor owns TTY input and finalized blocks go to main-screen scrollback.
+add_library(pike_frontend_tui STATIC
+  src/frontend/tui/TerminalInput.cpp
+  src/frontend/tui/TerminalRenderer.cpp
+  src/frontend/tui/TerminalSession.cpp
+  src/frontend/tui/TuiApp.cpp
+)
+target_include_directories(pike_frontend_tui
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tui
+)
+target_link_libraries(pike_frontend_tui
+  PUBLIC
+    pike_session
+    pike_support
+    pike_compile_options
+    ftxui::dom
+)
+
 # ---- Runtime Executable (pike) ----
 add_executable(pike
   src/app/main.cpp
@@ -167,6 +190,7 @@ add_executable(pike
 target_link_libraries(pike
   PRIVATE
     pike_frontend_cli
+    pike_frontend_tui
     pike_support
     pike_compile_options
 )
@@ -209,6 +233,7 @@ add_executable(pike_tests
   tests/session/CompactionPlannerTest.cpp
   tests/session/PromptRunRecoveryTest.cpp
   tests/cli/SessionResumeE2ETest.cpp
+  tests/tui/TuiE2ETest.cpp
   tests/tools/ToolPipelineTest.cpp
   tests/tools/CodemodeSandboxTest.cpp
   tests/tools/McpProtocolTest.cpp
@@ -223,7 +248,9 @@ add_executable(pike_tests
 target_include_directories(pike_tests
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli
 )
+find_library(PIKE_UTIL_LIBRARY util REQUIRED)
 target_link_libraries(pike_tests
   PRIVATE
     pike_support
@@ -234,6 +261,7 @@ target_link_libraries(pike_tests
     pike_sqlite3
     doctest::doctest
     pike_compile_options
+    ${PIKE_UTIL_LIBRARY}
 )
 
 # ---- Automated Architecture Boundary Verification ----

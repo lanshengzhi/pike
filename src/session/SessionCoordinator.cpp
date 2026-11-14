@@ -243,6 +243,45 @@ struct SessionCoordinator::Impl {
     return Ok();
   }
 
+  Result<void> SubmitSwitchModel(const SwitchModel& command) {
+    if (state.status == SessionStatus::kClosed) {
+      return Fail(ErrorCode::kInvalidArgument, "session is closed");
+    }
+    if (state.status == SessionStatus::kRunning) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "cannot switch models during a prompt run");
+    }
+    config.model = command.model;
+    return Ok();
+  }
+
+  Result<void> SubmitCompact(const CompactSession& /*command*/) {
+    if (state.status == SessionStatus::kClosed) {
+      return Fail(ErrorCode::kInvalidArgument, "session is closed");
+    }
+    if (state.status == SessionStatus::kRunning) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "cannot compact during a prompt run");
+    }
+    // Manual compaction boundary: retain the latest assistant answer as the
+    // branch summary and mark the records before it as compacted. Automatic
+    // PromptRun compaction (recovery policy) will reuse this record kind.
+    std::string summary = "(no assistant text yet)";
+    const std::vector<ConversationRecord> active = history.ActiveRecords();
+    for (auto it = active.rbegin(); it != active.rend(); ++it) {
+      if (const auto* assistant = std::get_if<AssistantTurnRecord>(&*it);
+          assistant != nullptr && !assistant->text.empty()) {
+        summary = assistant->text;
+        break;
+      }
+    }
+    CompactionBoundaryRecord record{
+        .summary = std::move(summary),
+        .compacted_record_count = active.size(),
+    };
+    return CommitRecord(ConversationRecord{std::move(record)});
+  }
+
   Result<void> SubmitUserBash(const RunUserBash& command) {
     if (state.status == SessionStatus::kClosed) {
       return Fail(ErrorCode::kInvalidArgument, "session is closed");
@@ -323,6 +362,10 @@ struct SessionCoordinator::Impl {
             return Ok();
           } else if constexpr (std::is_same_v<T, RunUserBash>) {
             return SubmitUserBash(value);
+          } else if constexpr (std::is_same_v<T, SwitchModel>) {
+            return SubmitSwitchModel(value);
+          } else if constexpr (std::is_same_v<T, CompactSession>) {
+            return SubmitCompact(value);
           } else if constexpr (std::is_same_v<T, AppendBranchSummary>) {
             if (state.status == SessionStatus::kClosed) {
               return Fail(ErrorCode::kInvalidArgument, "session is closed");
@@ -350,6 +393,9 @@ struct SessionCoordinator::Impl {
             }
             Publish(SessionClosed{});
             return Ok();
+          } else {
+            return Fail(ErrorCode::kInternal,
+                        "unhandled session command variant");
           }
         },
         command);

@@ -2,9 +2,11 @@
 #include "pike/cli/ModelsCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
 #include "pike/cli/SessionsCommand.hpp"
+#include "pike/tui/TuiApp.hpp"
 
 #include <cstdio>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 int main(int argc, char** argv) {
@@ -49,25 +51,39 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Error: --fork requires --resume <session-id>\n");
         return 2;
       }
-      if (!resume_session_id.empty() && !print_mode) {
-        std::fprintf(stderr, "Error: --resume requires --print\n");
-        return 2;
-      }
-      if (print_mode) {
-        std::string prompt;
-        for (const auto& part : prompt_parts) {
-          if (!prompt.empty()) {
-            prompt += ' ';
-          }
-          prompt += part;
+
+      std::string prompt;
+      for (const auto& part : prompt_parts) {
+        if (!prompt.empty()) {
+          prompt += ' ';
         }
+        prompt += part;
+      }
+
+      if (print_mode) {
         return pike::cli::RunPrintMode(pike::cli::PrintOptions{
             .prompt = std::move(prompt),
             .resume_session_id = std::move(resume_session_id),
             .fork_record_id = std::move(fork_record_id),
         });
       }
-      // Interactive TUI is wired in T15.
+
+      const bool interactive =
+          ::isatty(STDIN_FILENO) != 0 && ::isatty(STDOUT_FILENO) != 0;
+      if (interactive) {
+        return pike::tui::RunTui(pike::tui::TuiOptions{
+            .resume_session_id = std::move(resume_session_id),
+            .fork_record_id = std::move(fork_record_id),
+            .initial_prompt = std::move(prompt),
+        });
+      }
+
+      if (!resume_session_id.empty()) {
+        std::fprintf(stderr, "Error: --resume requires --print\n");
+        return 2;
+      }
+      // Non-interactive invocations without --print keep the historical
+      // help output so shell pipelines never block on a TUI.
       std::fprintf(stdout, "%s", app.FormatHelp().c_str());
       return 0;
   }

@@ -96,6 +96,28 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(quickjs)
 
-# ---- Future Ticket Dependencies (T15) ----
+# ---- T15 Dependencies ----
+
+# FTXUI (main-screen scrollback flow): only the pure screen + dom rasterizer
+# libraries are linked. ftxui::component (ScreenInteractive) is intentionally
+# never built into pike; the single-threaded epoll reactor owns terminal input.
+set(FTXUI_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(FTXUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(FTXUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(FTXUI_BUILD_TESTS_FUZZER OFF CACHE BOOL "" FORCE)
+set(FTXUI_BUILD_MODULES OFF CACHE BOOL "" FORCE)
+set(FTXUI_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(FTXUI_QUIET ON CACHE BOOL "" FORCE)
+FetchContent_Declare(
+  ftxui
+  GIT_REPOSITORY https://github.com/ArthurSonzogni/FTXUI.git
+  GIT_TAG        v7.0.3
+  GIT_SHALLOW    TRUE
+  SYSTEM
+  EXCLUDE_FROM_ALL
+)
+FetchContent_MakeAvailable(ftxui)
+
+# ---- Future Ticket Dependencies ----
 # Reserve this section for:
-#   - T15+: utf8proc, md4c, FTXUI (ftxui::screen and ftxui::dom ONLY; never ftxui::component)
+#   - T15+: utf8proc, md4c
