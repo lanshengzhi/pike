@@ -24,11 +24,6 @@ void WriteStderr(std::string_view text) {
 }  // namespace
 
 int RunPrintMode(const PrintOptions& options) {
-  if (options.prompt.empty()) {
-    WriteStderr("Error: --print requires a prompt (usage: pike --print \"PROMPT\")");
-    return 2;
-  }
-
   const char* provider_env = std::getenv("PIKE_PROVIDER");
   const std::string_view provider =
       provider_env != nullptr ? std::string_view{provider_env} : std::string_view{};

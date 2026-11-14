@@ -134,6 +134,12 @@ TEST_CASE("Print mode E2E: provider selection is explicit") {
     CHECK(result.stderr_text.find("PIKE_PROVIDER") != std::string::npos);
   }
 
+  SUBCASE("mock provider accepts print mode without a prompt argument") {
+    const RunResult result = RunPike({"--print"}, {"PIKE_PROVIDER=mock"});
+    CHECK(result.exit_code == 0);
+    CHECK(result.stdout_text == "Hello from the pike mock adapter.\n");
+  }
+
   SUBCASE("mock provider without a fixture streams the canned greeting") {
     const RunResult result = RunPike({"--print", "hi"}, {"PIKE_PROVIDER=mock"});
     CHECK(result.exit_code == 0);
