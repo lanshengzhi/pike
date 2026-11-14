@@ -4,6 +4,7 @@
 
 #include <pike/support/EventLoop.hpp>
 #include <pike/support/ProcDriver.hpp>
+#include <pike/tools/CodemodeSandbox.hpp>
 
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -32,7 +33,13 @@ namespace {
 
 // ---- Built-in tool registry -------------------------------------------------
 
-enum class ToolKind : std::uint8_t { kReadFile, kWriteFile, kEditFile, kBash };
+enum class ToolKind : std::uint8_t {
+  kReadFile,
+  kWriteFile,
+  kEditFile,
+  kBash,
+  kCodemode
+};
 
 struct ToolSpec {
   std::string_view name;
@@ -46,6 +53,7 @@ constexpr std::string_view kReadFileSchema = R"({"type":"object","properties":{"
 constexpr std::string_view kWriteFileSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative or absolute path to write."},"content":{"type":"string","description":"Complete new file content."}},"required":["path","content"],"additionalProperties":false})";
 constexpr std::string_view kEditFileSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative or absolute path to edit."},"old_text":{"type":"string","description":"Exact text to replace; must occur exactly once."},"new_text":{"type":"string","description":"Replacement text."}},"required":["path","old_text","new_text"],"additionalProperties":false})";
 constexpr std::string_view kBashSchema = R"({"type":"object","properties":{"command":{"type":"string","description":"Shell command executed with /bin/sh -c inside the workspace."},"timeout_ms":{"type":"integer","minimum":1,"description":"Per-invocation timeout ceiling in milliseconds."}},"required":["command"],"additionalProperties":false})";
+constexpr std::string_view kCodemodeSchema = R"({"type":"object","properties":{"script":{"type":"string","description":"JavaScript program executed in an embedded QuickJS sandbox. It may use top-level await and return a value. The global tools object exposes read_file, write_file, edit_file, bash, and call(name, args); each returns a Promise."},"timeout_ms":{"type":"integer","minimum":1,"description":"Per-invocation wall-clock timeout ceiling in milliseconds."}},"required":["script"],"additionalProperties":false})";
 
 constexpr ToolSpec kToolSpecs[] = {
     ToolSpec{.name = "read_file",
@@ -68,6 +76,14 @@ constexpr ToolSpec kToolSpecs[] = {
              .read_only = false,
              .description = "Execute a shell command asynchronously inside the workspace.",
              .parameters_schema = kBashSchema},
+    ToolSpec{.name = "codemode",
+             .kind = ToolKind::kCodemode,
+             .read_only = false,
+             .description =
+                 "Execute JavaScript in an embedded QuickJS sandbox that can "
+                 "asynchronously call the workspace tools and return a "
+                 "consolidated result.",
+             .parameters_schema = kCodemodeSchema},
 };
 
 const ToolSpec* FindTool(std::string_view name) {
@@ -102,6 +118,10 @@ struct BashWire {
   std::optional<std::string> command{};
   std::optional<std::uint64_t> timeout_ms{};
 };
+struct CodemodeWire {
+  std::optional<std::string> script{};
+  std::optional<std::uint64_t> timeout_ms{};
+};
 
 struct ReadFileArgs {
   std::string path{};
@@ -119,6 +139,10 @@ struct EditFileArgs {
 };
 struct BashArgs {
   std::string command{};
+  std::optional<std::uint64_t> timeout_ms{};
+};
+struct CodemodeArgs {
+  std::string script{};
   std::optional<std::uint64_t> timeout_ms{};
 };
 
@@ -276,7 +300,8 @@ pike::Status CreateParentDirs(const std::string& path) {
 struct ValidatedCall {
   ToolCallRequest request;
   const ToolSpec* spec;
-  std::variant<ReadFileArgs, WriteFileArgs, EditFileArgs, BashArgs> args;
+  std::variant<ReadFileArgs, WriteFileArgs, EditFileArgs, BashArgs, CodemodeArgs>
+      args;
   std::string resolved_path{};  // File tools: workspace-absolute target.
 };
 
@@ -556,39 +581,9 @@ ToolOutcome ExecuteEditFile(const ToolCallRequest& request, const EditFileArgs& 
   return OkOutcome(request, "edited " + args.path);
 }
 
-ToolOutcome ExecuteBash(const ToolCallRequest& request, const BashArgs& args,
-                        const ToolPipeline::Config& config, pike::ProcDriver& procs,
-                        pike::EventLoop& loop) {
-  using pike::EventLoop;
-  const EventLoop::Milliseconds timeout =
-      args.timeout_ms.has_value()
-          ? EventLoop::Milliseconds{static_cast<int64_t>(*args.timeout_ms)}
-          : config.bash_default_timeout;
-
-  pike::ProcDriver::Outcome final{};
-  const auto spawned =
-      procs.Spawn({"/bin/sh", "-c", args.command},
-                  pike::ProcDriver::SpawnConfig{
-                      .max_output_bytes = config.max_output_bytes,
-                      .deadline = EventLoop::Now() + timeout,
-                      .working_directory = config.workspace_root,
-                  },
-                  [](pike::ProcDriver::Stream, std::string_view) {},
-                  [&final](pike::OpId, const pike::ProcDriver::Outcome& outcome) {
-                    final = outcome;
-                  });
-  if (!spawned.has_value()) {
-    return FailOutcome(request, std::move(spawned.error()));
-  }
-  // Pump the reactor until the child is reaped. The driver enforces the
-  // deadline itself (SIGKILL on the process group); the pump deadline is a
-  // larger bound that should only fire on reactor malfunction.
-  const pike::Status pump = loop.RunUntil(*spawned, EventLoop::Now() + timeout +
-                                                      std::chrono::seconds(30));
-  if (!pump.has_value()) {
-    return FailOutcome(request, pump.error());
-  }
-
+ToolOutcome BashOutcome(const ToolCallRequest& request,
+                        const pike::ProcDriver::Outcome& final,
+                        pike::EventLoop::Milliseconds timeout) {
   std::string content = "exit_code=" + std::to_string(final.exit_code) + "\n";
   content += final.stdout_data;
   if (!final.stderr_data.empty()) {
@@ -634,6 +629,66 @@ ToolOutcome ExecuteBash(const ToolCallRequest& request, const BashArgs& args,
                                               "bash: unreachable exit reason"));
 }
 
+pike::EventLoop::Milliseconds BashTimeout(const BashArgs& args,
+                                          const ToolPipeline::Config& config) {
+  return args.timeout_ms.has_value()
+             ? pike::EventLoop::Milliseconds{
+                   static_cast<int64_t>(*args.timeout_ms)}
+             : config.bash_default_timeout;
+}
+
+ToolOutcome ExecuteBash(const ToolCallRequest& request, const BashArgs& args,
+                        const ToolPipeline::Config& config, pike::ProcDriver& procs,
+                        pike::EventLoop& loop) {
+  using pike::EventLoop;
+  const EventLoop::Milliseconds timeout = BashTimeout(args, config);
+
+  pike::ProcDriver::Outcome final{};
+  const auto spawned =
+      procs.Spawn({"/bin/sh", "-c", args.command},
+                  pike::ProcDriver::SpawnConfig{
+                      .max_output_bytes = config.max_output_bytes,
+                      .deadline = EventLoop::Now() + timeout,
+                      .working_directory = config.workspace_root,
+                  },
+                  [](pike::ProcDriver::Stream, std::string_view) {},
+                  [&final](pike::OpId, const pike::ProcDriver::Outcome& outcome) {
+                    final = outcome;
+                  });
+  if (!spawned.has_value()) {
+    return FailOutcome(request, spawned.error());
+  }
+  // Pump the reactor until the child is reaped. The driver enforces the
+  // deadline itself (SIGKILL on the process group); the pump deadline is a
+  // larger bound that should only fire on reactor malfunction.
+  const pike::Status pump = loop.RunUntil(*spawned, EventLoop::Now() + timeout +
+                                                      std::chrono::seconds(30));
+  if (!pump.has_value()) {
+    return FailOutcome(request, pump.error());
+  }
+  return BashOutcome(request, final, timeout);
+}
+
+ToolOutcome ExecuteCodemode(const ToolCallRequest& request,
+                            const CodemodeArgs& args,
+                            CodemodeSandbox& sandbox) {
+  const std::chrono::milliseconds timeout =
+      args.timeout_ms.has_value()
+          ? std::chrono::milliseconds{static_cast<int64_t>(*args.timeout_ms)}
+          : std::chrono::milliseconds{0};
+  auto result = sandbox.Run(args.script, timeout);
+  if (!result.has_value()) {
+    return FailOutcome(request, std::move(result.error()));
+  }
+  return OkOutcome(request, std::move(result->value));
+}
+
+CodemodeHostOutcome ToHostOutcome(ToolOutcome outcome) {
+  return CodemodeHostOutcome{.success = outcome.success,
+                             .content = std::move(outcome.content),
+                             .error = std::move(outcome.error)};
+}
+
 }  // namespace
 
 struct ToolPipeline::Impl {
@@ -642,17 +697,26 @@ struct ToolPipeline::Impl {
     if (config.workspace_root.empty()) {
       config_error = pike::MakeError(pike::ErrorCode::kInvalidArgument,
                                      "tool pipeline requires a workspace_root");
-      return;
+    } else {
+      char resolved[PATH_MAX];
+      if (::realpath(config.workspace_root.c_str(), resolved) == nullptr) {
+        config_error = pike::MakeError(
+            pike::ErrorCode::kInvalidArgument,
+            "workspace_root '" + config.workspace_root +
+                "' is not an existing directory: " + std::strerror(errno));
+      } else {
+        config.workspace_root = resolved;
+      }
     }
-    char resolved[PATH_MAX];
-    if (::realpath(config.workspace_root.c_str(), resolved) == nullptr) {
-      config_error = pike::MakeError(pike::ErrorCode::kInvalidArgument,
-                                     "workspace_root '" + config.workspace_root +
-                                         "' is not an existing directory: " +
-                                         std::strerror(errno));
-      return;
-    }
-    config.workspace_root = resolved;
+
+    CodemodeSandboxConfig sandbox_config;
+    sandbox_config.memory_limit_bytes = config.codemode_memory_limit_bytes;
+    sandbox_config.wall_clock_timeout = config.codemode_default_timeout;
+    sandbox_config.host_invoker =
+        [this](const CodemodeHostCall& call, CodemodeHostCallback complete) {
+          return StartHostCall(call, std::move(complete));
+        };
+    sandbox = std::make_unique<CodemodeSandbox>(loop, std::move(sandbox_config));
   }
 
   // Resolve a tool-supplied path against the workspace with POSIX symlink
@@ -829,13 +893,161 @@ struct ToolPipeline::Impl {
                                   .timeout_ms = wire.timeout_ms};
         break;
       }
+      case ToolKind::kCodemode: {
+        PIKE_ASSIGN_OR_RETURN(
+            auto wire, (ParseArguments<CodemodeWire>(call.name, call.arguments)));
+        if (!wire.script.has_value()) {
+          return std::unexpected(MissingRequired(call.name, "script"));
+        }
+        if (wire.script->empty()) {
+          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "codemode: script must be a non-empty string");
+        }
+        if (wire.timeout_ms.has_value() && *wire.timeout_ms == 0) {
+          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                            "codemode: timeout_ms must be >= 1");
+        }
+        validated.args = CodemodeArgs{.script = std::move(*wire.script),
+                                      .timeout_ms = wire.timeout_ms};
+        break;
+      }
     }
     return validated;
+  }
+
+  ToolOutcome ExecuteValidated(const ValidatedCall& call) {
+    switch (call.spec->kind) {
+      case ToolKind::kReadFile:
+        return ExecuteReadFile(call.request, std::get<ReadFileArgs>(call.args),
+                               call.resolved_path, config.max_read_bytes);
+      case ToolKind::kWriteFile:
+        return ExecuteWriteFile(call.request, std::get<WriteFileArgs>(call.args),
+                                call.resolved_path);
+      case ToolKind::kEditFile:
+        return ExecuteEditFile(call.request, std::get<EditFileArgs>(call.args),
+                               call.resolved_path, config.max_read_bytes);
+      case ToolKind::kBash:
+        return ExecuteBash(call.request, std::get<BashArgs>(call.args), config,
+                           procs, loop);
+      case ToolKind::kCodemode:
+        return ExecuteCodemode(call.request, std::get<CodemodeArgs>(call.args),
+                               *sandbox);
+    }
+    return FailOutcome(
+        call.request,
+        pike::MakeError(pike::ErrorCode::kInternal, "unreachable tool kind"));
+  }
+
+  // Async host bridge used by the Codemode sandbox. Every call starts on the
+  // reactor and reports exactly once; codemode can therefore run several host
+  // tools concurrently through Promise.allSettled and pump them in one
+  // nested RunUntil. Recursive codemode calls are rejected.
+  CodemodeHostOperation StartHostCall(const CodemodeHostCall& call,
+                                      CodemodeHostCallback complete) {
+    const auto reject = [&complete](pike::Error error) {
+      complete(CodemodeHostOutcome{.success = false,
+                                   .content = {},
+                                   .error = std::move(error)});
+      return CodemodeHostOperation{};
+    };
+    if (config_error.has_value()) {
+      return reject(*config_error);
+    }
+
+    ToolCallRequest request{.id = "codemode:" + call.name,
+                            .name = call.name,
+                            .arguments = call.arguments};
+    auto checked = Validate(request);
+    if (!checked.has_value()) {
+      return reject(std::move(checked.error()));
+    }
+    if (checked->spec->kind == ToolKind::kCodemode) {
+      return reject(pike::MakeError(
+          pike::ErrorCode::kToolValidationFailed,
+          "codemode: host tools cannot invoke codemode recursively"));
+    }
+
+    if (checked->spec->kind != ToolKind::kBash) {
+      std::string path;
+      switch (checked->spec->kind) {
+        case ToolKind::kReadFile:
+          path = std::get<ReadFileArgs>(checked->args).path;
+          break;
+        case ToolKind::kWriteFile:
+          path = std::get<WriteFileArgs>(checked->args).path;
+          break;
+        case ToolKind::kEditFile:
+          path = std::get<EditFileArgs>(checked->args).path;
+          break;
+        case ToolKind::kBash:
+        case ToolKind::kCodemode:
+          break;
+      }
+      auto resolved = ResolveInWorkspace(path);
+      if (!resolved.has_value()) {
+        return reject(std::move(resolved.error()));
+      }
+      checked->resolved_path = std::move(*resolved);
+
+      const pike::OpId timer = loop.ScheduleTimerAfter(
+          pike::EventLoop::Milliseconds{0},
+          [this, call = std::move(*checked),
+           complete = std::move(complete)]() mutable {
+            if (config.observer) {
+              config.observer(call.request,
+                              ToolPipeline::ExecutionPhase::kStarted);
+            }
+            ToolOutcome outcome = ExecuteValidated(call);
+            if (config.observer) {
+              config.observer(call.request,
+                              ToolPipeline::ExecutionPhase::kFinished);
+            }
+            complete(ToHostOutcome(std::move(outcome)));
+          });
+      return CodemodeHostOperation{
+          .op = timer,
+          .cancel = [this, timer] { (void)loop.CancelTimer(timer); },
+      };
+    }
+
+    const BashArgs& args = std::get<BashArgs>(checked->args);
+    const pike::EventLoop::Milliseconds timeout = BashTimeout(args, config);
+    if (config.observer) {
+      config.observer(request, ToolPipeline::ExecutionPhase::kStarted);
+    }
+    auto spawned = procs.Spawn(
+        {"/bin/sh", "-c", args.command},
+        pike::ProcDriver::SpawnConfig{
+            .max_output_bytes = config.max_output_bytes,
+            .deadline = pike::EventLoop::Now() + timeout,
+            .working_directory = config.workspace_root,
+        },
+        [](pike::ProcDriver::Stream, std::string_view) {},
+        [this, request, timeout,
+         complete = complete](pike::OpId,
+                              const pike::ProcDriver::Outcome& outcome) mutable {
+          ToolOutcome tool = BashOutcome(request, outcome, timeout);
+          if (config.observer) {
+            config.observer(request, ToolPipeline::ExecutionPhase::kFinished);
+          }
+          complete(ToHostOutcome(std::move(tool)));
+        });
+    if (!spawned.has_value()) {
+      if (config.observer) {
+        config.observer(request, ToolPipeline::ExecutionPhase::kFinished);
+      }
+      return reject(std::move(spawned.error()));
+    }
+    return CodemodeHostOperation{
+        .op = *spawned,
+        .cancel = [this, spawned = *spawned] { (void)procs.Cancel(spawned); },
+    };
   }
 
   pike::EventLoop& loop;
   Config config;
   pike::ProcDriver procs;
+  std::unique_ptr<CodemodeSandbox> sandbox;
   std::optional<pike::Error> config_error;
 };
 
@@ -875,7 +1087,8 @@ std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> 
       outcomes[i] = FailOutcome(calls[i], std::move(checked.error()));
       continue;
     }
-    if (checked->spec->kind != ToolKind::kBash) {
+    if (checked->spec->kind != ToolKind::kBash &&
+        checked->spec->kind != ToolKind::kCodemode) {
       std::string path;
       switch (checked->spec->kind) {
         case ToolKind::kReadFile:
@@ -888,6 +1101,7 @@ std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> 
           path = std::get<EditFileArgs>(checked->args).path;
           break;
         case ToolKind::kBash:
+        case ToolKind::kCodemode:
           break;
       }
       auto resolved = impl_->ResolveInWorkspace(path);
@@ -933,28 +1147,7 @@ std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> 
       impl_->config.observer(call.request,
                              ToolPipeline::ExecutionPhase::kStarted);
     }
-    ToolOutcome outcome = [&]() -> ToolOutcome {
-      switch (call.spec->kind) {
-        case ToolKind::kReadFile:
-          return ExecuteReadFile(call.request, std::get<ReadFileArgs>(call.args),
-                                 call.resolved_path,
-                                 impl_->config.max_read_bytes);
-        case ToolKind::kWriteFile:
-          return ExecuteWriteFile(call.request,
-                                  std::get<WriteFileArgs>(call.args),
-                                  call.resolved_path);
-        case ToolKind::kEditFile:
-          return ExecuteEditFile(call.request, std::get<EditFileArgs>(call.args),
-                                 call.resolved_path,
-                                 impl_->config.max_read_bytes);
-        case ToolKind::kBash:
-          return ExecuteBash(call.request, std::get<BashArgs>(call.args),
-                             impl_->config, impl_->procs, impl_->loop);
-      }
-      return FailOutcome(
-          call.request,
-          pike::MakeError(pike::ErrorCode::kInternal, "unreachable tool kind"));
-    }();
+    ToolOutcome outcome = impl_->ExecuteValidated(call);
     if (impl_->config.observer) {
       impl_->config.observer(call.request,
                              ToolPipeline::ExecutionPhase::kFinished);

@@ -188,7 +188,8 @@ int RunPrintMode(const PrintOptions& options) {
       pipeline,
       {.system_prompt =
            "You are pike, a deterministic coding-agent runtime. You can use the "
-           "built-in workspace tools read_file, write_file, edit_file, and bash.",
+           "built-in workspace tools read_file, write_file, edit_file, bash, and "
+           "codemode (JavaScript that calls those tools asynchronously).",
        .model = std::move(model)}};
 
   bool text_emitted = false;
