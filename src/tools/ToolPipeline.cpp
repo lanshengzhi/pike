@@ -914,6 +914,7 @@ ToolOutcome ExecuteBash(const ToolCallRequest& request, const BashArgs& args,
 
 ToolOutcome ExecuteCodemode(const ToolCallRequest& request,
                             const CodemodeArgs& args,
+                            const ToolPipeline::Config& config,
                             CodemodeSandbox& sandbox) {
   const std::chrono::milliseconds timeout =
       args.timeout_ms.has_value()
@@ -923,7 +924,15 @@ ToolOutcome ExecuteCodemode(const ToolCallRequest& request,
   if (!result.has_value()) {
     return FailOutcome(request, std::move(result.error()));
   }
-  return OkOutcome(request, std::move(result->value));
+  // Cap the guest-returned value exactly like bash caps captured output:
+  // keep the head and append a deterministic truncation marker, so the guest
+  // can never hand the provider an unbounded tool result.
+  std::string value = std::move(result->value);
+  if (value.size() > config.codemode_max_output_bytes) {
+    value.resize(config.codemode_max_output_bytes);
+    value += "\n[output truncated]\n";
+  }
+  return OkOutcome(request, std::move(value));
 }
 
 CodemodeHostOutcome ToHostOutcome(ToolOutcome outcome) {
@@ -1229,7 +1238,7 @@ struct ToolPipeline::Impl {
                            procs, loop);
       case ToolKind::kCodemode:
         return ExecuteCodemode(call.request, std::get<CodemodeArgs>(call.args),
-                               *sandbox);
+                               config, *sandbox);
     }
     return FailOutcome(
         call.request,
