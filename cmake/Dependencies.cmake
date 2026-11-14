@@ -65,8 +65,20 @@ FetchContent_MakeAvailable(glaze)
 # Header hygiene: <curl/curl.h> is confined to .cpp translation units.
 find_package(CURL REQUIRED)
 
-# ---- Future Ticket Dependencies (T09+ / T10+ / T15) ----
+# ---- T09 Dependencies ----
+
+# sqlite3 (single-file C amalgamation, WAL session journal). Compiled with
+# SQLITE_THREADSAFE=0 because all journal I/O runs on the single-threaded
+# reactor; <sqlite3.h> stays confined to .cpp translation units.
+FetchContent_Declare(
+  sqlite3_amalgamation
+  URL      https://sqlite.org/2026/sqlite-amalgamation-3540100.zip
+  URL_HASH SHA256=0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(sqlite3_amalgamation)
+
+# ---- Future Ticket Dependencies (T10+ / T15) ----
 # Reserve this section for:
-#   - T09+: sqlite3 (single-file C amalgamation)
 #   - T10+: QuickJS-ng (embedded JS sandbox)
 #   - T15+: utf8proc, md4c, FTXUI (ftxui::screen and ftxui::dom ONLY; never ftxui::component)

@@ -6,7 +6,9 @@
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/session/ContextCompiler.hpp"
+#include "pike/session/ConversationHistory.hpp"
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/JournalWriter.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 #include <pike/ai/Catalog.hpp>
@@ -182,6 +184,48 @@ int RunPrintMode(const PrintOptions& options) {
   pike::tools::ToolPipeline pipeline{
       loop, {.workspace_root = std::move(*workspace)}};
 
+  // Every run owns a durable session. A fresh process resumes the persisted
+  // branched tree and active cursor; --fork re-points that cursor before the
+  // next prompt branches from an earlier record.
+  auto db_path = pike::session::DefaultSessionDatabasePath();
+  if (!db_path.has_value()) {
+    WriteStderr(pike::FormatError(db_path.error()));
+    return 2;
+  }
+  auto journal = pike::session::JournalWriter::Open(*db_path);
+  if (!journal.has_value()) {
+    WriteStderr(pike::FormatError(journal.error()));
+    return 2;
+  }
+
+  std::unique_ptr<pike::session::ConversationHistory> history;
+  if (!options.resume_session_id.empty()) {
+    auto loaded = pike::session::ConversationHistory::Load(
+        *journal, options.resume_session_id);
+    if (!loaded.has_value()) {
+      WriteStderr(pike::FormatError(loaded.error()));
+      return 2;
+    }
+    history =
+        std::make_unique<pike::session::ConversationHistory>(std::move(*loaded));
+    if (!options.fork_record_id.empty()) {
+      const auto forked = history->Fork(options.fork_record_id);
+      if (!forked.has_value()) {
+        WriteStderr(pike::FormatError(forked.error()));
+        return 2;
+      }
+    }
+  } else {
+    auto created =
+        pike::session::ConversationHistory::Create(*journal, options.prompt);
+    if (!created.has_value()) {
+      WriteStderr(pike::FormatError(created.error()));
+      return 2;
+    }
+    history = std::make_unique<pike::session::ConversationHistory>(
+        std::move(*created));
+  }
+
   pike::session::TurnEngine engine{
       loop,
       *adapter,
@@ -191,9 +235,12 @@ int RunPrintMode(const PrintOptions& options) {
            "built-in workspace tools read_file, write_file, edit_file, and bash.",
        .model = std::move(model)}};
 
+  const std::vector<pike::session::ConversationRecord> lineage =
+      history->ActiveRecords();
   bool text_emitted = false;
-  const auto run =
-      engine.Run(options.prompt, [&text_emitted](const pike::ai::StreamEvent& event) {
+  const auto run = engine.RunWithHistory(
+      lineage, options.prompt,
+      [&text_emitted](const pike::ai::StreamEvent& event) {
         if (const auto* delta = std::get_if<pike::ai::TextDelta>(&event)) {
           std::fwrite(delta->text.data(), 1, delta->text.size(), stdout);
           std::fflush(stdout);
@@ -206,6 +253,17 @@ int RunPrintMode(const PrintOptions& options) {
     }
     WriteStderr(pike::FormatError(run.error()));
     return 1;
+  }
+
+  for (const pike::session::ConversationRecord& record : run->new_records) {
+    const auto appended = history->Append(record);
+    if (!appended.has_value()) {
+      if (text_emitted) {
+        std::fputc('\n', stdout);
+      }
+      WriteStderr(pike::FormatError(appended.error()));
+      return 1;
+    }
   }
 
   std::fputc('\n', stdout);
