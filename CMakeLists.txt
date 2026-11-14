@@ -52,6 +52,7 @@ add_library(pike_ai STATIC
   src/ai/OpenAiStreamDecoder.cpp
   src/ai/MockAdapter.cpp
   src/ai/TraceRecorder.cpp
+  src/ai/HttpTransport.cpp
 )
 target_include_directories(pike_ai
   PUBLIC
@@ -123,6 +124,7 @@ add_executable(pike_tests
   tests/ai/OpenAiStreamDecoderTest.cpp
   tests/ai/MockAdapterTest.cpp
   tests/ai/TraceRecorderTest.cpp
+  tests/ai/HttpTransportTest.cpp
   tests/session/ContextCompilerTest.cpp
 )
 target_include_directories(pike_tests

@@ -67,6 +67,11 @@ class CurlDriver {
   };
 
   explicit CurlDriver(EventLoop& loop);
+  // Destruction cancels every in-flight transfer: each pending on_complete
+  // fires exactly once with kCancelled (http_status carries any headers
+  // already received) and the transfer's RunUntil pump is released, so host
+  // teardown never strands a nested pump. Destroy only from host code
+  // outside the driver's own callbacks.
   ~CurlDriver();
   CurlDriver(const CurlDriver&) = delete;
   CurlDriver& operator=(const CurlDriver&) = delete;

@@ -33,6 +33,10 @@ struct HttpResponseScript {
   // When true, the server deliberately never responds nor closes, so the
   // peer's timeout and cancellation paths can be exercised.
   bool hang{false};
+  // When true, an "HTTP/1.1 100 Continue" interim block is written before
+  // the final response block, so clients must not mistake the interim
+  // status line and (empty) header set for the final response headers.
+  bool send_100_continue_first{false};
 };
 
 // Deterministic single-threaded HTTP/1.1 peer bound to 127.0.0.1:<ephemeral>
@@ -205,8 +209,12 @@ class LoopbackHttpServer {
 
   void BeginResponse(ConnIt it) {
     Connection& conn = it->second;
-    std::string head = "HTTP/1.1 " + std::to_string(conn.script.status) + " " +
-                       conn.script.status_text + "\r\n";
+    std::string head;
+    if (conn.script.send_100_continue_first) {
+      head += "HTTP/1.1 100 Continue\r\n\r\n";
+    }
+    head += "HTTP/1.1 " + std::to_string(conn.script.status) + " " +
+           conn.script.status_text + "\r\n";
     bool has_content_type = false;
     for (const auto& [name, value] : conn.script.headers) {
       if (name == "Content-Type") {

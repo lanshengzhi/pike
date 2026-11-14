@@ -49,11 +49,12 @@ Error MapCurlError(CURLcode code) {
   }
 }
 
-void ParseHeaderBlock(const std::string& block, long& status_code,
+void ParseHeaderBlock(const std::string_view block, long& status_code,
                       std::vector<HttpHeader>& headers) {
   // Status line: "HTTP/1.1 200 OK".
   const auto line_end = block.find("\r\n");
-  const std::string_view first_line{block.data(), line_end};
+  const std::string_view first_line =
+      line_end == std::string_view::npos ? block : block.substr(0, line_end);
   const auto space = first_line.find(' ');
   if (space != std::string_view::npos) {
     const std::string_view rest = first_line.substr(space + 1);
@@ -129,19 +130,39 @@ struct CurlDriver::Impl {
   }
 
   ~Impl() {
-    // In-flight transfers are torn down without callbacks: the driver is
-    // disappearing, but pending RunUntil pumps must not hang.
+    // In-flight transfers resolve through the same public contract as any
+    // other abort: on_complete fires exactly once per started transfer with
+    // kCancelled, then the RunUntil pump is released. Contexts move to a
+    // local list first so the callbacks below observe a driver with no
+    // in-flight state (a Cancel() query finds nothing; Start() during
+    // destruction is a use-after-free by contract and must not happen).
+    std::vector<std::unique_ptr<RequestCtx>> pending;
+    pending.reserve(requests.size());
     for (auto& [op, ctx] : requests) {
+      (void)op;
       if (ctx->deadline_timer != 0) {
         (void)loop.CancelTimer(ctx->deadline_timer);
       }
       (void)curl_multi_remove_handle(multi, ctx->easy);
-      curl_slist_free_all(ctx->request_headers);
-      curl_easy_cleanup(ctx->easy);
-      loop.Complete(op);
+      easy_to_op.erase(ctx->easy);
+      pending.push_back(std::move(ctx));
     }
     requests.clear();
-    easy_to_op.clear();
+    for (auto& ctx : pending) {
+      const OpId op = ctx->op;
+      curl_slist_free_all(ctx->request_headers);
+      curl_easy_cleanup(ctx->easy);
+      HttpTransferResult result;
+      result.error =
+          MakeError(ErrorCode::kCancelled,
+                    "CurlDriver destroyed with transfer in flight");
+      result.http_status = ctx->status_code;
+      result.bytes_received = ctx->bytes_received;
+      if (ctx->handlers.on_complete) {
+        ctx->handlers.on_complete(op, result);
+      }
+      loop.Complete(op);
+    }
     if (multi != nullptr) {
       curl_multi_cleanup(multi);
     }
@@ -333,18 +354,38 @@ struct CurlDriver::Impl {
   static size_t OnHeader(char* ptr, size_t size, size_t nmemb, void* userp) {
     auto* req = static_cast<RequestCtx*>(userp);
     const size_t n = size * nmemb;
-    if (!req->headers_delivered) {
-      req->header_block.append(static_cast<const char*>(ptr), n);
-      if (req->header_block.find("\r\n\r\n") != std::string::npos) {
-        ParseHeaderBlock(req->header_block, req->status_code,
-                         req->parsed_headers);
-        req->headers_delivered = true;
-        if (req->handlers.on_headers) {
-          req->handlers.on_headers(
-              req->status_code,
-              std::span<const HttpHeader>(req->parsed_headers.data(),
-                                          req->parsed_headers.size()));
-        }
+    if (req->headers_delivered) {
+      return n;  // Trailers after the final block are ignored.
+    }
+    req->header_block.append(static_cast<const char*>(ptr), n);
+    // libcurl replays this callback for every response block, including
+    // interim 1xx ones ("HTTP/1.1 100 Continue\r\n\r\n") that precede the
+    // final response. A block ends at its first blank line; consume
+    // completed blocks in order and deliver only the final (non-1xx) one so
+    // an interim status line can never mask the real headers.
+    while (!req->headers_delivered) {
+      const auto block_end = req->header_block.find("\r\n\r\n");
+      if (block_end == std::string::npos) {
+        break;
+      }
+      const std::string_view block{req->header_block.data(), block_end + 4};
+      req->header_block.erase(0, block_end + 4);
+      long status = 0;
+      std::vector<HttpHeader> headers;
+      ParseHeaderBlock(block, status, headers);
+      // 100 Continue and 103 Early Hints are interim; 101 Switching
+      // Protocols is itself the terminal response for an upgraded stream.
+      if (status >= 100 && status < 200 && status != 101) {
+        continue;
+      }
+      req->status_code = status;
+      req->parsed_headers = std::move(headers);
+      req->headers_delivered = true;
+      if (req->handlers.on_headers) {
+        req->handlers.on_headers(
+            req->status_code,
+            std::span<const HttpHeader>(req->parsed_headers.data(),
+                                        req->parsed_headers.size()));
       }
     }
     return n;

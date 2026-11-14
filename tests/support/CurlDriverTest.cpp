@@ -197,6 +197,56 @@ TEST_CASE("CurlDriver multiplexes concurrent transfers on one reactor") {
   CHECK(driver.InFlightCount() == 0);
 }
 
+TEST_CASE("CurlDriver reports final headers when the server sends an interim 100 Continue") {
+  EventLoop loop;
+  LoopbackHttpServer server{
+      loop, [](std::string_view) {
+        HttpResponseScript script;
+        script.send_100_continue_first = true;
+        script.headers = {{"Content-Type", "text/event-stream"}};
+        script.chunks = {"data: after-continue\r\n\r\n"};
+        return script;
+      }};
+  REQUIRE(server.ok());
+  CurlDriver driver{loop};
+
+  TransferLog log;
+  int header_callbacks = 0;
+  CurlDriver::Handlers handlers = LoggingHandlers(log);
+  handlers.on_headers =
+      [&log, &header_callbacks](long status,
+                                std::span<const HttpHeader> headers) {
+        ++header_callbacks;
+        log.status = status;
+        log.headers.assign(headers.begin(), headers.end());
+      };
+
+  // A POST body over libcurl's 1 KiB threshold also makes the real client
+  // advertise Expect: 100-continue; the scripted interim block exercises the
+  // header-callback path either way.
+  const auto op = driver.Start(
+      HttpRequest{.method = "POST",
+                  .url = server.BaseUrl(),
+                  .body = std::string(2048, 'q')},
+      std::move(handlers));
+  REQUIRE(op.has_value());
+  REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 5s).has_value());
+
+  REQUIRE(log.completed);
+  CHECK(log.outcome.ok());
+  CHECK(log.outcome.http_status == 200);
+  // The interim 1xx block must not mask the final response: on_headers fires
+  // exactly once, with the 200 status and the final header set.
+  CHECK(header_callbacks == 1);
+  CHECK(log.status == 200);
+  const auto content_type = std::find_if(
+      log.headers.begin(), log.headers.end(),
+      [](const HttpHeader& h) { return h.name == "Content-Type"; });
+  REQUIRE(content_type != log.headers.end());
+  CHECK(content_type->value == "text/event-stream");
+  CHECK(JoinChunks(log.chunks) == "data: after-continue\r\n\r\n");
+}
+
 TEST_CASE("CurlDriver per-request timeout aborts promptly and cleans up") {
   EventLoop loop;
   bool handler_called = false;
@@ -251,6 +301,75 @@ TEST_CASE("CurlDriver per-request timeout aborts promptly and cleans up") {
   REQUIRE(loop.RunUntil(*op2, EventLoop::Now() + 5s).has_value());
   CHECK(second.outcome.ok());
   CHECK(JoinChunks(second.chunks) == "after-timeout");
+}
+
+TEST_CASE("CurlDriver destruction delivers on_complete exactly once for every in-flight transfer") {
+  EventLoop loop;
+  LoopbackHttpServer server{
+      loop, [](std::string_view) {
+        HttpResponseScript script;
+        script.hang = true;  // Accept, then stay silent: transfers never finish.
+        return script;
+      }};
+  REQUIRE(server.ok());
+
+  TransferLog log_a;
+  TransferLog log_b;
+  int completions = 0;
+  OpId op_a = 0;
+  OpId op_b = 0;
+  {
+    CurlDriver driver{loop};
+    CurlDriver::Handlers handlers_a = LoggingHandlers(log_a);
+    CurlDriver::Handlers handlers_b = LoggingHandlers(log_b);
+    handlers_a.on_complete =
+        [&log_a, &completions](OpId op, const HttpTransferResult& result) {
+          ++completions;
+          log_a.completed = true;
+          log_a.completed_op = op;
+          log_a.outcome = result;
+        };
+    handlers_b.on_complete =
+        [&log_b, &completions](OpId op, const HttpTransferResult& result) {
+          ++completions;
+          log_b.completed = true;
+          log_b.completed_op = op;
+          log_b.outcome = result;
+        };
+    const auto started_a = driver.Start(
+        HttpRequest{.method = "GET", .url = server.BaseUrl() + "/a"},
+        std::move(handlers_a));
+    const auto started_b = driver.Start(
+        HttpRequest{.method = "GET", .url = server.BaseUrl() + "/b"},
+        std::move(handlers_b));
+    REQUIRE(started_a.has_value());
+    REQUIRE(started_b.has_value());
+    op_a = *started_a;
+    op_b = *started_b;
+
+    // Let both connections establish so the transfers are genuinely in
+    // flight, then destroy the driver before any terminal outcome.
+    const pike::OpId warmup = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(50ms, [&] { loop.Complete(warmup); });
+    REQUIRE(loop.RunUntil(warmup, EventLoop::Now() + 5s).has_value());
+    CHECK(!log_a.completed);
+    CHECK(!log_b.completed);
+    CHECK(driver.InFlightCount() == 2);
+  }  // <- destruction must resolve both transfers
+
+  // The documented contract holds: on_complete fired exactly once per
+  // started transfer, with kCancelled as the terminal outcome.
+  CHECK(completions == 2);
+  CHECK(log_a.completed);
+  CHECK(log_a.completed_op == op_a);
+  CHECK(log_a.outcome.error.code == pike::ErrorCode::kCancelled);
+  CHECK(log_b.completed);
+  CHECK(log_b.completed_op == op_b);
+  CHECK(log_b.outcome.error.code == pike::ErrorCode::kCancelled);
+
+  // The RunUntil pumps were released: both ops already complete.
+  REQUIRE(loop.RunUntil(op_a, EventLoop::Now() + 1s).has_value());
+  REQUIRE(loop.RunUntil(op_b, EventLoop::Now() + 1s).has_value());
 }
 
 TEST_CASE("CurlDriver explicit cancellation aborts an in-flight transfer") {
