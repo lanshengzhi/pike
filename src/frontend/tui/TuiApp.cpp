@@ -518,6 +518,7 @@ class TuiApp {
         loop_, adapter_, pipeline_, *history_, config_);
     base_ = coordinator_->Snapshot();
     committed_.clear();
+    pending_prompt_.clear();
   }
 
   void StartSession(
@@ -528,6 +529,7 @@ class TuiApp {
     history_ = std::move(history);
     base_ = {};
     committed_.clear();
+    pending_prompt_.clear();
     interrupt_retries_ = 0;
     if (clear_screen) {
       renderer_.ClearScreen();
@@ -559,10 +561,16 @@ class TuiApp {
       return;
     }
 
-    const bool run_failed =
-        std::holds_alternative<pike::session::RunFinished>(patch->payload) &&
-        !std::get<pike::session::RunFinished>(patch->payload).success;
-    if (run_failed && !base_.streaming_text.empty()) {
+    const auto* finished =
+        std::get_if<pike::session::RunFinished>(&patch->payload);
+    // A run that aborts before its first record (e.g. adapter failure) still
+    // leaves a finalized user prompt that belongs in scrollback exactly once.
+    if (finished != nullptr && !pending_prompt_.empty()) {
+      blocks.push_back(UserPromptBlock(pending_prompt_));
+      pending_prompt_.clear();
+    }
+    if (finished != nullptr && !finished->success &&
+        !base_.streaming_text.empty()) {
       blocks.push_back(AssistantBlock(base_.streaming_text, true));
     }
 
@@ -572,6 +580,10 @@ class TuiApp {
         [this, &blocks](const auto& payload) {
           using T = std::decay_t<decltype(payload)>;
           if constexpr (std::is_same_v<T, pike::session::RecordAppended>) {
+            if (std::holds_alternative<pike::session::UserPromptRecord>(
+                    payload.record)) {
+              pending_prompt_.clear();
+            }
             if (committed_.insert(payload.record_id).second) {
               blocks.push_back(RecordBlock(payload.record));
             }
@@ -584,6 +596,7 @@ class TuiApp {
             CollectLineageBlocks(blocks);
           } else if constexpr (std::is_same_v<T, pike::session::PromptAdmitted>) {
             interrupt_retries_ = 0;
+            pending_prompt_ = payload.prompt;
             status_message_ = "running";
           } else if constexpr (std::is_same_v<T, pike::session::InterruptRequested>) {
             status_message_ = "stopping";
@@ -1406,6 +1419,7 @@ class TuiApp {
   std::string editor_{};
   std::size_t editor_cursor_{0};
   std::string status_message_{};
+  std::string pending_prompt_{};
 
   Overlay overlay_{Overlay::kNone};
   std::vector<SelectorItem> selector_items_{};

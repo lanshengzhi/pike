@@ -250,6 +250,26 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
   CHECK(process->exit_code() == 0);
 }
 
+
+TEST_CASE("TUI E2E: a failed run still commits its finalized prompt and error") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  auto process = PtyProcess::Spawn(
+      {}, {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=RateLimited:mock rate limit",
+           "TERM=xterm-256color", "PATH=/usr/local/bin:/usr/bin:/bin",
+           "HOME=/tmp", "XDG_CONFIG_HOME=" + config.Path()});
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("idle", 5000));
+
+  CHECK(process->Write("please fail\n"));
+  CHECK(process->WaitForCount("you> ", 1, 5000));
+  CHECK(process->WaitFor("error> ", 5000));
+  CHECK(process->WaitForCount("idle", 2, 5000));
+
+  CHECK(process->Write("\x15\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
 TEST_CASE("TUI E2E: a non-TTY default invocation keeps the print/help surface") {
   const RunResult result = RunPike({}, {"PIKE_PROVIDER=mock"});
   CHECK(result.exit_code == 0);
