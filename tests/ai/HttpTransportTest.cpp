@@ -80,6 +80,11 @@ std::string TempTracePath() {
   return "/tmp/pike_http_transport_" + std::to_string(getpid()) + ".sse";
 }
 
+std::string TempConcurrentTracePath() {
+  return "/tmp/pike_http_transport_concurrent_" + std::to_string(getpid()) +
+         ".sse";
+}
+
 struct TransferLog {
   bool completed{false};
   OpId completed_op{0};
@@ -107,6 +112,19 @@ std::string JoinChunks(const std::vector<std::string>& chunks) {
   }
   return out;
 }
+
+// Per-request live observation: transfer outcome plus the normalized event
+// stream decoded from the wire, for replay comparison.
+struct ObservedTransfer {
+  TransferLog log{};
+  std::vector<StreamEvent> events{};
+  OpenAiStreamDecoder decoder{[this](const StreamEvent& ev) {
+    events.push_back(ev);
+  }};
+  SseParser parser{[this](const SseParser::Event& ev) {
+    REQUIRE(decoder.FeedSseEvent(ev).has_value());
+  }};
+};
 
 }  // namespace
 
@@ -246,4 +264,184 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
     CAPTURE(i);
     CHECK(replayed[i] == live_events[i]);
   }
+}
+
+TEST_CASE("HttpTransport: concurrent traced transfers write isolated per-request files that replay through MockAdapter") {
+  EnvGuard trace_guard("PIKE_TRACE");
+  EnvGuard mock_sse_guard("PIKE_MOCK_SSE");
+  EnvGuard mock_err_guard("PIKE_MOCK_ERROR");
+  const std::string path = TempConcurrentTracePath();
+  const std::string alpha_path = path;           // Started first  -> <path>
+  const std::string beta_path = path + ".req1";  // Started second -> <path>.req1
+  setenv("PIKE_TRACE", path.c_str(), 1);
+
+  pike::EventLoop loop;
+  auto transport = HttpTransport::Create(loop);
+  REQUIRE(transport.has_value());
+  CHECK(transport->Tracing());
+
+  // OpenAI-shaped SSE payloads with disjoint text so cross-contamination
+  // between per-request trace files is detectable after replay.
+  const std::string alpha_payload =
+      "data: {\"id\":\"chatcmpl-alpha\",\"choices\":[{\"index\":0,\"delta\":{"
+      "\"content\":\"Alpha-only-content\"},\"finish_reason\":null}]}\r\n"
+      "\r\n"
+      "data: {\"id\":\"chatcmpl-alpha\",\"choices\":[{\"index\":0,\"delta\":{"
+      "\"content\":\" second\"},\"finish_reason\":null}]}\r\n"
+      "\r\n"
+      "data: [DONE]\r\n"
+      "\r\n"
+      "data: {\"id\":\"chatcmpl-alpha\",\"choices\":[{\"index\":0,\"delta\":{},"
+      "\"finish_reason\":\"stop\"}]}\r\n"
+      "\r\n";
+  const std::string beta_payload =
+      "data: {\"id\":\"chatcmpl-beta\",\"choices\":[{\"index\":0,\"delta\":{"
+      "\"content\":\"Beta-only-content\"},\"finish_reason\":null}]}\r\n"
+      "\r\n"
+      "data: {\"id\":\"chatcmpl-beta\",\"choices\":[{\"index\":0,\"delta\":{"
+      "\"content\":\" second\"},\"finish_reason\":null}]}\r\n"
+      "\r\n"
+      "data: [DONE]\r\n"
+      "\r\n"
+      "data: {\"id\":\"chatcmpl-beta\",\"choices\":[{\"index\":0,\"delta\":{},"
+      "\"finish_reason\":\"stop\"}]}\r\n"
+      "\r\n";
+
+  int requests_seen = 0;
+  int completions_seen = 0;
+  bool overlapped = false;
+  LoopbackHttpServer server{
+      loop, [&](std::string_view request) {
+        ++requests_seen;
+        if (requests_seen == 2) {
+          // Both transfers were started back-to-back before the loop ran, so
+          // the second request must arrive while the first response is still
+          // streaming: this proves the transfers multiplexed concurrently
+          // rather than ran sequentially.
+          overlapped = completions_seen == 0;
+        }
+        const bool is_alpha =
+            request.find("/alpha") != std::string_view::npos;
+        HttpResponseScript script;
+        script.headers = {{"Content-Type", "text/event-stream"}};
+        if (is_alpha) {
+          script.chunks = {alpha_payload.substr(0, 60),
+                           alpha_payload.substr(60)};
+          script.chunk_delays_ms = {50, 50};
+        } else {
+          script.chunks = {beta_payload.substr(0, 60), beta_payload.substr(60)};
+          script.chunk_delays_ms = {20, 20};
+        }
+        return script;
+      }};
+  REQUIRE(server.ok());
+
+  ObservedTransfer alpha;
+  ObservedTransfer beta;
+
+  HttpRequest alpha_request{.method = "POST",
+                            .url = server.BaseUrl() + "/alpha"};
+  alpha_request.headers = {{"Authorization", "Bearer pike-secret-token"},
+                           {"Content-Type", "application/json"}};
+  alpha_request.body = R"({"model":"mock-model","request":"alpha"})";
+  HttpTransport::Handlers alpha_handlers = LoggingHandlers(alpha.log);
+  alpha_handlers.on_body = [&alpha](std::string_view chunk) {
+    alpha.log.chunks.emplace_back(chunk);
+    alpha.parser.Feed(chunk);
+  };
+  alpha_handlers.on_complete =
+      [&alpha, &completions_seen](OpId op, const pike::HttpTransferResult& r) {
+        alpha.log.completed = true;
+        alpha.log.completed_op = op;
+        alpha.log.outcome = r;
+        alpha.parser.Complete();
+        ++completions_seen;
+      };
+  const auto alpha_op =
+      transport->Start(std::move(alpha_request), std::move(alpha_handlers));
+  REQUIRE(alpha_op.has_value());
+
+  HttpRequest beta_request{.method = "POST",
+                           .url = server.BaseUrl() + "/beta"};
+  beta_request.headers = {{"Authorization", "Bearer pike-secret-token"},
+                          {"Content-Type", "application/json"}};
+  beta_request.body = R"({"model":"mock-model","request":"beta"})";
+  HttpTransport::Handlers beta_handlers = LoggingHandlers(beta.log);
+  beta_handlers.on_body = [&beta](std::string_view chunk) {
+    beta.log.chunks.emplace_back(chunk);
+    beta.parser.Feed(chunk);
+  };
+  beta_handlers.on_complete =
+      [&beta, &completions_seen](OpId op, const pike::HttpTransferResult& r) {
+        beta.log.completed = true;
+        beta.log.completed_op = op;
+        beta.log.outcome = r;
+        beta.parser.Complete();
+        ++completions_seen;
+      };
+  const auto beta_op =
+      transport->Start(std::move(beta_request), std::move(beta_handlers));
+  REQUIRE(beta_op.has_value());
+
+  // Beta's delays elapse first, so it finishes before alpha; completion order
+  // is the reverse of start order, which must not matter for file naming.
+  REQUIRE(loop.RunUntil(*beta_op, pike::EventLoop::Now() + 5s).has_value());
+  REQUIRE(loop.RunUntil(*alpha_op, pike::EventLoop::Now() + 5s).has_value());
+
+  CHECK(overlapped);
+  CHECK(alpha.log.completed);
+  CHECK(beta.log.completed);
+  CHECK(alpha.log.outcome.ok());
+  CHECK(beta.log.outcome.ok());
+  CHECK(JoinChunks(alpha.log.chunks) == alpha_payload);
+  CHECK(JoinChunks(beta.log.chunks) == beta_payload);
+  REQUIRE(!alpha.events.empty());
+  REQUIRE(!beta.events.empty());
+
+  // Each concurrent transfer was recorded into its own deterministic
+  // per-request file: <path> for the first started request, <path>.req1 for
+  // the second. Neither file may contain the other request's stream.
+  const auto alpha_trace = ReadFile(alpha_path);
+  const auto beta_trace = ReadFile(beta_path);
+  std::remove(alpha_path.c_str());
+  std::remove(beta_path.c_str());
+  std::remove((path + ".req2").c_str());
+  REQUIRE(alpha_trace.has_value());
+  REQUIRE(beta_trace.has_value());
+
+  for (const std::string* trace : {&*alpha_trace, &*beta_trace}) {
+    CHECK(trace->starts_with(": PIKE_TRACE v1\n"));
+    CHECK(trace->find("pike-secret-token") == std::string::npos);
+    CHECK(trace->find("<redacted>") != std::string::npos);
+    CHECK(trace->find(": PIKE_TRACE response 200\n") != std::string::npos);
+  }
+  CHECK(alpha_trace->find("Alpha-only-content") != std::string::npos);
+  CHECK(alpha_trace->find("Beta-only-content") == std::string::npos);
+  CHECK(beta_trace->find("Beta-only-content") != std::string::npos);
+  CHECK(beta_trace->find("Alpha-only-content") == std::string::npos);
+
+  // Each per-request trace is a self-contained v1 fixture: replayed through
+  // the Mock Adapter it reproduces that request's exact live event stream.
+  const auto replay_matches =
+      [](const std::string& trace, const std::vector<StreamEvent>& live) {
+        MockScript script;
+        script.sse_replay = trace;
+        MockAdapter adapter{std::move(script)};
+        std::vector<StreamEvent> replayed;
+        const auto st =
+            adapter.Stream({}, [&replayed](const StreamEvent& ev) {
+              replayed.push_back(ev);
+            });
+        if (!st.has_value() || replayed.size() != live.size()) {
+          return false;
+        }
+        for (std::size_t i = 0; i < replayed.size(); ++i) {
+          if (!(replayed[i] == live[i])) {
+            return false;
+          }
+        }
+        return true;
+      };
+  CHECK(replay_matches(*alpha_trace, alpha.events));
+  CHECK(replay_matches(*beta_trace, beta.events));
 }

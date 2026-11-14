@@ -17,12 +17,22 @@ namespace pike::ai {
 // PIKE_TRACE=<path> is set, every transfer started through this transport is
 // recorded -- request line, headers, and body as SSE comments with credential
 // headers redacted, followed by the verbatim response byte stream -- and the
-// trace is flushed when the transfer completes. The result feeds directly
-// into the Mock Adapter for offline replay:
-//   PIKE_TRACE=<path> run   ->   PIKE_MOCK_SSE=<same path> replay
+// trace is flushed when the transfer completes.
+//
+// Concurrent transfers never share a file: each request is numbered in start
+// order on the single-threaded reactor (so the numbering is deterministic),
+// request 0 is recorded to <path> itself, and request N (N >= 1) to the
+// sibling "<path>.reqN". Every per-request file is a self-contained v1 trace
+// whose response stream is never interleaved with another request's, so each
+// one feeds directly into the Mock Adapter for offline replay:
+//   PIKE_TRACE=<path> run   ->   PIKE_MOCK_SSE=<path> (or <path>.reqN) replay
+// A run with a single request behaves exactly as before: <path> alone holds
+// the full trace, written from Create() onward.
+//
 // When PIKE_TRACE is unset the transport records nothing and creates no
 // file. A set-but-unwritable path fails Create() with kIoError so trace
-// misconfiguration surfaces at startup instead of silently dropping traces.
+// misconfiguration surfaces at startup instead of silently dropping traces;
+// a set-but-unwritable per-request sibling fails Start() with kIoError.
 //
 // Threading and lifetime match pike::CurlDriver: all callbacks run on the
 // reactor thread, and destroying the transport cancels in-flight transfers

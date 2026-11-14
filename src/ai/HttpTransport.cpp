@@ -1,28 +1,59 @@
 #include "pike/ai/HttpTransport.hpp"
 
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace pike::ai {
+namespace {
+
+// Deterministic per-request trace file naming: request 0 (the first started
+// on this transport) reuses the PIKE_TRACE <path> itself; request N >= 1
+// gets the sibling "<path>.reqN".
+[[nodiscard]] std::string PerRequestTracePath(const std::string& base,
+                                              std::uint64_t index) {
+  return base + ".req" + std::to_string(index);
+}
+
+}  // namespace
 
 struct HttpTransport::Impl {
-  Impl(EventLoop& loop_ref, TraceRecorder recorder)
-      : trace(std::move(recorder)), driver(loop_ref) {}
+  Impl(EventLoop& loop_ref, std::string trace_path,
+       std::shared_ptr<TraceRecorder> primary)
+      : trace_path(std::move(trace_path)),
+        trace_primary(std::move(primary)),
+        driver(loop_ref) {}
 
-  // Declaration order is a lifetime contract: the recorder is declared
+  // Declaration order is a lifetime contract: the trace state is declared
   // before the driver so the driver is destroyed first -- its destructor
   // cancels in-flight transfers, and those on_complete callbacks (wrapped
-  // below) still touch `trace` for the final flush.
-  TraceRecorder trace;
+  // below) flush through per-request recorders they co-own via the handler
+  // closures.
+  std::string trace_path;                        // empty -> tracing disabled
+  std::shared_ptr<TraceRecorder> trace_primary;  // request 0's recorder
+  std::uint64_t next_trace_index{0};
   CurlDriver driver;
 };
 
 Result<HttpTransport> HttpTransport::Create(EventLoop& loop) {
-  PIKE_ASSIGN_OR_RETURN(TraceRecorder trace, TraceRecorder::FromEnv());
+  const char* env_value = std::getenv("PIKE_TRACE");
+  const bool tracing = env_value != nullptr && *env_value != '\0';
+  const std::string trace_path = tracing ? env_value : "";
+  std::shared_ptr<TraceRecorder> primary;
+  if (tracing) {
+    // Open request 0's file eagerly so a set-but-unwritable PIKE_TRACE fails
+    // Create() with kIoError instead of dropping traces silently.
+    PIKE_ASSIGN_OR_RETURN(TraceRecorder opened,
+                          TraceRecorder::Open(trace_path));
+    primary = std::make_shared<TraceRecorder>(std::move(opened));
+  }
   HttpTransport transport;
-  transport.impl_ = std::make_unique<Impl>(loop, std::move(trace));
+  transport.impl_ =
+      std::make_unique<Impl>(loop, trace_path, std::move(primary));
   return transport;
 }
 
@@ -33,11 +64,25 @@ HttpTransport& HttpTransport::operator=(HttpTransport&& other) noexcept =
 
 Result<OpId> HttpTransport::Start(HttpRequest request, Handlers handlers) {
   Impl& impl = *impl_;
-  if (!impl.trace.enabled()) {
+  if (impl.trace_path.empty()) {
     return impl.driver.Start(std::move(request), std::move(handlers));
   }
 
-  impl.trace.RecordRequest(
+  // Assign each traced request its own file in start order (the reactor is
+  // single-threaded, so numbering is deterministic): request 0 -> <path>,
+  // request N -> <path>.reqN. Concurrent response streams therefore never
+  // interleave into one non-replayable file; every per-request file replays
+  // standalone through PIKE_MOCK_SSE.
+  const std::uint64_t trace_index = impl.next_trace_index++;
+  std::shared_ptr<TraceRecorder> trace = impl.trace_primary;
+  if (trace_index > 0) {
+    PIKE_ASSIGN_OR_RETURN(
+        TraceRecorder opened,
+        TraceRecorder::Open(PerRequestTracePath(impl.trace_path, trace_index)));
+    trace = std::make_shared<TraceRecorder>(std::move(opened));
+  }
+
+  trace->RecordRequest(
       request.method, request.url,
       std::span<const pike::HttpHeader>(request.headers.data(),
                                         request.headers.size()),
@@ -45,8 +90,9 @@ Result<OpId> HttpTransport::Start(HttpRequest request, Handlers handlers) {
 
   // Wrap the caller's handlers so the trace observes the wire stream before
   // user processing and is flushed at the terminal outcome; user callbacks
-  // keep their original ordering guarantees.
-  TraceRecorder* trace = &impl.trace;
+  // keep their original ordering guarantees. The closures co-own the
+  // recorder so it lives until the last callback runs (a cancelled
+  // transfer's on_complete may fire during driver destruction).
   Handlers wrapped;
   wrapped.on_headers =
       [trace, user = std::move(handlers.on_headers)](
@@ -80,6 +126,8 @@ std::size_t HttpTransport::InFlightCount() const noexcept {
   return impl_->driver.InFlightCount();
 }
 
-bool HttpTransport::Tracing() const noexcept { return impl_->trace.enabled(); }
+bool HttpTransport::Tracing() const noexcept {
+  return impl_->trace_primary != nullptr;
+}
 
 }  // namespace pike::ai
