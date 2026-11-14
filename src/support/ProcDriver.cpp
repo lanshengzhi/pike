@@ -136,6 +136,38 @@ void KillProcessGroup(pid_t pid) noexcept {
   }
 }
 
+// Timer retries need no new descriptor and never block the reactor.
+class TimedReaper : public std::enable_shared_from_this<TimedReaper> {
+ public:
+  static void Start(EventLoop& loop, pid_t pid) {
+    auto entry = std::shared_ptr<TimedReaper>(new TimedReaper(loop, pid));
+    entry->Schedule();
+  }
+  ~TimedReaper() { (void)Reap(); }
+
+ private:
+  TimedReaper(EventLoop& loop, pid_t pid) : loop_(loop), pid_(pid) {}
+  bool Reap() noexcept {
+    if (done_) return true;
+    int status = 0;
+    pid_t result;
+    do {
+      result = waitpid(pid_, &status, WNOHANG);
+    } while (result < 0 && errno == EINTR);
+    done_ = result == pid_ || (result < 0 && errno == ECHILD);
+    return done_;
+  }
+  void Schedule() {
+    (void)loop_.ScheduleTimerAfter(std::chrono::milliseconds(10),
+        [self = shared_from_this()] {
+          if (!self->Reap()) self->Schedule();
+        });
+  }
+  EventLoop& loop_;
+  pid_t pid_;
+  bool done_{false};
+};
+
 // Reactor-owned reaper for one child process. The reaper registers its
 // pidfd with the loop and reaps the child with WNOHANG when the pidfd
 // becomes readable, so the reactor thread never blocks in waitpid. The
@@ -148,12 +180,8 @@ class ReapEntry {
  public:
   using Hook = std::move_only_function<void()>;
 
-  // Takes ownership of `pidfd` (already opened O_NONBLOCK) and registers
-  // it with the loop. The caller kills the child before Start(), so the
-  // child is already exiting in the failure paths below. On registration
-  // failure the pidfd is closed and a best-effort non-blocking reap is
-  // attempted; the error is propagated so the caller can fail the
-  // operation that needed the reaper.
+  // Takes ownership of `pidfd` and registers it with the loop. On failure
+  // the descriptor is closed and the caller retains the unreaped child.
   [[nodiscard]] static Result<std::shared_ptr<ReapEntry>> Start(
       EventLoop& loop, int pidfd, pid_t pid, Hook hook = {}) {
     auto entry = std::shared_ptr<ReapEntry>(new ReapEntry(loop, pidfd, pid));
@@ -162,7 +190,9 @@ class ReapEntry {
                             [entry](std::uint32_t) { entry->OnReady(); });
         !reg.has_value()) {
       CloseFd(entry->pidfd_);
-      entry->ReapBestEffort();
+      // The caller still owns the unreaped child and will kill it before
+      // handing it to the timer fallback. Do not consume its wait status.
+      entry->reaped_ = true;
       return std::unexpected(reg.error());
     }
     entry->hook_ = std::move(hook);
@@ -233,7 +263,10 @@ class ReapEntry {
       return;
     }
     int status = 0;
-    const pid_t reaped = waitpid(pid_, &status, WNOHANG);
+    pid_t reaped;
+    do {
+      reaped = waitpid(pid_, &status, WNOHANG);
+    } while (reaped < 0 && errno == EINTR);
     if (reaped == pid_) {
       reaped_ = true;
       wait_status_ = status;
@@ -251,6 +284,14 @@ class ReapEntry {
   int wait_status_{-1};
   Hook hook_{};
 };
+
+// The loop owns either the pidfd watch or the descriptor-free timer retry.
+void AbandonChild(EventLoop& loop, pid_t pid, int pidfd) {
+  KillProcessGroup(pid);
+  if (pidfd < 0 || !ReapEntry::Start(loop, pidfd, pid).has_value()) {
+    TimedReaper::Start(loop, pid);
+  }
+}
 
 bool ContainsNul(std::string_view value) noexcept {
   return value.find('\0') != std::string_view::npos;
@@ -405,14 +446,7 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   const int pidfd = OpenPidfd(pid);
   if (pidfd < 0) {
     const int err = errno;
-    KillProcessGroup(pid);
-    // Without a pidfd the reactor cannot reap this child; the SIGKILLed
-    // child is usually already exiting, so a non-blocking reap recovers
-    // the common case and any survivor is reaped by init when this
-    // process exits. This path only triggers under fd exhaustion.
-    int status = 0;
-    while (waitpid(pid, &status, WNOHANG) < 0 && errno == EINTR) {
-    }
+    AbandonChild(loop_, pid, -1);
     return Fail(ErrorCode::kIoError,
                 "ProcDriver::Spawn: pidfd_open failed for child")
         .WithSysOrHttpCode(err);
@@ -428,8 +462,7 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
     // The child reported its exec errno and is exiting; the kill is a
     // harmless no-op on the already-dead leader and covers a confirmation
     // read that raced ahead of the exit. Reaping transfers to the reactor.
-    KillProcessGroup(pid);
-    (void)ReapEntry::Start(loop_, pidfd, pid);
+    AbandonChild(loop_, pid, pidfd);
     return Fail(ErrorCode::kSubprocessFailed,
                 std::string("ProcDriver::Spawn failed to exec ")
                     .append(argv[0])
@@ -448,14 +481,16 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   child->on_output = std::move(on_output);
   child->on_exit = std::move(on_exit);
 
+  bool out_registered = false;
+  bool err_registered = false;
   auto fail_spawn = [&](Error error) -> Result<OpId> {
     KillProcessGroup(pid);
     if (child->out_read >= 0) {
-      (void)loop_.RemoveFd(child->out_read);
+      if (out_registered) (void)loop_.RemoveFd(child->out_read);
       CloseFd(child->out_read);
     }
     if (child->err_read >= 0) {
-      (void)loop_.RemoveFd(child->err_read);
+      if (err_registered) (void)loop_.RemoveFd(child->err_read);
       CloseFd(child->err_read);
     }
     if (child->reaper) {
@@ -467,10 +502,16 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
     return std::unexpected(std::move(error));
   };
 
-  PIKE_ASSIGN_OR_RETURN(child->reaper,
-                        ReapEntry::Start(loop_, pidfd, pid, [this, op] {
-                          TryFinish(op);
-                        }));
+  auto reaper = ReapEntry::Start(loop_, pidfd, pid, [this, op] {
+    TryFinish(op);
+  });
+  if (!reaper.has_value()) {
+    // Start consumed the pidfd. fail_spawn kills the child and closes pipes;
+    // the timer retries the reap after this stack unwinds.
+    TimedReaper::Start(loop_, pid);
+    return fail_spawn(reaper.error());
+  }
+  child->reaper = std::move(*reaper);
 
   if (const Status reg = loop_.RegisterFd(
           child->out_read, EPOLLIN,
@@ -478,12 +519,14 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
       !reg.has_value()) {
     return fail_spawn(reg.error());
   }
+  out_registered = true;
   if (const Status reg = loop_.RegisterFd(
           child->err_read, EPOLLIN,
           [this, op](std::uint32_t) { DrainStream(op, Stream::kStderr); });
       !reg.has_value()) {
     return fail_spawn(reg.error());
   }
+  err_registered = true;
 
   if (config.deadline.has_value()) {
     child->timer_op = loop_.ScheduleTimer(
@@ -535,8 +578,7 @@ Result<int> ProcDriver::AwaitExecConfirmation(pid_t pid, int exec_read_fd,
     // propagate the registration error instead of stalling the reactor
     // thread on a polling fallback; the unconfirmed child is killed and
     // abandoned to the reactor for reaping.
-    KillProcessGroup(pid);
-    (void)ReapEntry::Start(loop_, pidfd, pid);
+    AbandonChild(loop_, pid, pidfd);
     return std::unexpected(reg.error());
   }
   const Status pump =
@@ -552,8 +594,7 @@ Result<int> ProcDriver::AwaitExecConfirmation(pid_t pid, int exec_read_fd,
     // pump is the only confirmation path (ADR-0001); the reactor thread
     // must never block on a poll fallback here. The child is killed and
     // abandoned to the reactor, and the pump error propagates.
-    KillProcessGroup(pid);
-    (void)ReapEntry::Start(loop_, pidfd, pid);
+    AbandonChild(loop_, pid, pidfd);
     return std::unexpected(pump.error());
   }
   return exec_status;
