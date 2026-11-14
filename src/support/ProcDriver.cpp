@@ -7,11 +7,13 @@
 
 #include <csignal>
 #include <fcntl.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace pike {
@@ -303,17 +305,47 @@ bool ContainsNul(std::string_view value) noexcept {
   return value.find('\0') != std::string_view::npos;
 }
 
+// Writes to a pipe without letting a closed reader raise SIGPIPE. The
+// signal is blocked only for the duration of the call; a pending SIGPIPE
+// generated while blocked is consumed with sigtimedwait so it can never be
+// delivered later when the mask is restored. The reactor is single
+// threaded, so the mask swap cannot race another write.
+ssize_t WriteNoSigpipe(int fd, const void* data, std::size_t size) noexcept {
+  sigset_t pipe_set;
+  sigset_t old_set;
+  sigemptyset(&pipe_set);
+  sigaddset(&pipe_set, SIGPIPE);
+  if (::pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set) != 0) {
+    return ::write(fd, data, size);
+  }
+  const ssize_t written = ::write(fd, data, size);
+  const int write_errno = errno;
+  if (written < 0 && write_errno == EPIPE) {
+    sigset_t pending;
+    sigemptyset(&pending);
+    if (::sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1) {
+      const timespec zero{.tv_sec = 0, .tv_nsec = 0};
+      (void)::sigtimedwait(&pipe_set, nullptr, &zero);
+    }
+  }
+  (void)::pthread_sigmask(SIG_SETMASK, &old_set, nullptr);
+  errno = write_errno;
+  return written;
+}
+
 }  // namespace
 
 struct ProcDriver::Child {
   pid_t pid{-1};
   int out_read{-1};
   int err_read{-1};
+  int in_write{-1};
   OpId op{0};
   OpId timer_op{0};
   SpawnConfig config{};
   OutputCallback on_output{};
   ExitCallback on_exit{};
+  StdinWritableCallback on_stdin_writable{};
   std::shared_ptr<ReapEntry> reaper{};
   std::string out_data{};
   std::string err_data{};
@@ -322,6 +354,7 @@ struct ProcDriver::Child {
   bool out_eof{false};
   bool err_eof{false};
   bool kill_requested{false};
+  bool stdin_write_registered{false};
   ExitReason pending_reason{ExitReason::kExited};
 };
 
@@ -345,6 +378,13 @@ ProcDriver::~ProcDriver() {
     if (child->err_read >= 0) {
       (void)loop_.RemoveFd(child->err_read);
       CloseFd(child->err_read);
+    }
+    if (child->in_write >= 0) {
+      if (child->stdin_write_registered) {
+        (void)loop_.RemoveFd(child->in_write);
+        child->stdin_write_registered = false;
+      }
+      CloseFd(child->in_write);
     }
     if (child->reaper) {
       // The pidfd registration stays with the loop: the reaper reaps the
@@ -383,6 +423,10 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   PIKE_ASSIGN_OR_RETURN(out_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
   OwnedPipe err_pipe;
   PIKE_ASSIGN_OR_RETURN(err_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
+  OwnedPipe in_pipe;
+  if (config.stdin_pipe) {
+    PIKE_ASSIGN_OR_RETURN(in_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
+  }
   // CLOEXEC makes a successful exec close this end; the child writes its
   // exec errno here when execvp fails. Non-blocking so the confirmation can
   // be driven through the reactor instead of a stalling read.
@@ -403,11 +447,24 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   }
   if (pid == 0) {
     // Child: only async-signal-safe setup, no allocation, then exec.
-    const int null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    if (null_fd >= 0) {
-      dup2(null_fd, STDIN_FILENO);
-      if (null_fd != STDIN_FILENO) {
-        close(null_fd);
+    if (in_pipe.read_fd >= 0) {
+      dup2(in_pipe.read_fd, STDIN_FILENO);
+      if (in_pipe.read_fd != STDIN_FILENO) {
+        close(in_pipe.read_fd);
+      }
+      // The pipe ends were created O_NONBLOCK for the parent's end; the
+      // child's stdin must stay blocking so its reads never see EAGAIN.
+      const int in_flags = fcntl(STDIN_FILENO, F_GETFL);
+      if (in_flags >= 0) {
+        fcntl(STDIN_FILENO, F_SETFL, in_flags & ~O_NONBLOCK);
+      }
+    } else {
+      const int null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+      if (null_fd >= 0) {
+        dup2(null_fd, STDIN_FILENO);
+        if (null_fd != STDIN_FILENO) {
+          close(null_fd);
+        }
       }
     }
     dup2(out_pipe.write_fd, STDOUT_FILENO);
@@ -444,6 +501,7 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   CloseFd(out_pipe.write_fd);
   CloseFd(err_pipe.write_fd);
   CloseFd(exec_pipe.write_fd);
+  CloseFd(in_pipe.read_fd);
 
   // Open the pidfd before confirming exec so every post-fork exit path —
   // failed exec, pump refusal, registration failure — can hand the child
@@ -482,6 +540,9 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   child->pid = pid;
   child->out_read = out_pipe.Release().read_fd;
   child->err_read = err_pipe.Release().read_fd;
+  if (config.stdin_pipe) {
+    child->in_write = in_pipe.Release().write_fd;
+  }
   child->op = op;
   child->config = config;
   child->on_output = std::move(on_output);
@@ -499,6 +560,7 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
       if (err_registered) (void)loop_.RemoveFd(child->err_read);
       CloseFd(child->err_read);
     }
+    CloseFd(child->in_write);
     if (child->reaper) {
       // The pidfd registration stays live in the loop but detached from
       // this op: the reactor reaps the killed child on a later dispatch
@@ -541,6 +603,141 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
 
   children_.emplace(op, std::move(child));
   return op;
+}
+
+Result<std::size_t> ProcDriver::WriteStdin(OpId op, std::string_view data) {
+  const auto it = children_.find(op);
+  if (it == children_.end()) {
+    return Fail(ErrorCode::kNotFound,
+                "ProcDriver::WriteStdin: unknown operation");
+  }
+  Child& child = *it->second;
+  if (child.in_write < 0) {
+    if (child.config.stdin_pipe) {
+      return Fail(ErrorCode::kCancelled,
+                  "ProcDriver::WriteStdin: child stdin is closed");
+    }
+    return Fail(ErrorCode::kInvalidArgument,
+                "ProcDriver::WriteStdin: operation was not spawned with "
+                "stdin_pipe");
+  }
+
+  std::size_t written = 0;
+  while (written < data.size()) {
+    const ssize_t n = WriteNoSigpipe(child.in_write, data.data() + written,
+                                     data.size() - written);
+    if (n > 0) {
+      written += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      const Status armed = ArmStdinWritable(op);
+      if (!armed.has_value() && written == 0) {
+        return std::unexpected(armed.error());
+      }
+      break;
+    }
+    if (n < 0 && errno == EPIPE) {
+      // The child closed its stdin (or exited): EOF-equivalent, and the
+      // remaining bytes are undeliverable.
+      CloseChildStdin(op);
+      return Fail(ErrorCode::kCancelled,
+                  "ProcDriver::WriteStdin: child closed its stdin");
+    }
+    const int err = errno;
+    CloseChildStdin(op);
+    return Fail(ErrorCode::kIoError,
+                std::string{"ProcDriver::WriteStdin: "} + std::strerror(err))
+        .WithSysOrHttpCode(err);
+  }
+  return written;
+}
+
+Status ProcDriver::SetStdinWritableCallback(OpId op,
+                                            StdinWritableCallback callback) {
+  const auto it = children_.find(op);
+  if (it == children_.end()) {
+    return Fail(ErrorCode::kNotFound,
+                "ProcDriver::SetStdinWritableCallback: unknown operation");
+  }
+  if (!it->second->config.stdin_pipe) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "ProcDriver::SetStdinWritableCallback: operation was not "
+                "spawned with stdin_pipe");
+  }
+  it->second->on_stdin_writable = std::move(callback);
+  return Ok();
+}
+
+Status ProcDriver::CloseStdin(OpId op) {
+  const auto it = children_.find(op);
+  if (it == children_.end()) {
+    return Fail(ErrorCode::kNotFound, "ProcDriver::CloseStdin: unknown operation");
+  }
+  CloseChildStdin(op);
+  return Ok();
+}
+
+Status ProcDriver::ArmStdinWritable(OpId op) {
+  const auto it = children_.find(op);
+  if (it == children_.end()) {
+    return Fail(ErrorCode::kNotFound,
+                "ProcDriver::ArmStdinWritable: unknown operation");
+  }
+  Child& child = *it->second;
+  if (child.in_write < 0 || child.stdin_write_registered) {
+    return Ok();
+  }
+  Status registered = loop_.RegisterFd(
+      child.in_write, EPOLLOUT, [this, op](std::uint32_t) { OnStdinWritable(op); });
+  if (registered.has_value()) {
+    child.stdin_write_registered = true;
+  }
+  return registered;
+}
+
+void ProcDriver::OnStdinWritable(OpId op) {
+  const auto it = children_.find(op);
+  if (it == children_.end()) {
+    return;
+  }
+  Child& child = *it->second;
+  if (child.in_write < 0) {
+    return;
+  }
+  if (child.stdin_write_registered) {
+    (void)loop_.RemoveFd(child.in_write);
+    child.stdin_write_registered = false;
+  }
+  // Move the callback out before invoking it: it may re-enter the driver and
+  // finalize this child (which destroys the member).
+  StdinWritableCallback callback = std::move(child.on_stdin_writable);
+  if (callback) {
+    callback(op);
+  }
+  // Restore it unless the callback replaced or cleared it (or finalized the
+  // child, in which case there is nothing left to restore).
+  const auto again = children_.find(op);
+  if (again != children_.end() && !again->second->on_stdin_writable && callback) {
+    again->second->on_stdin_writable = std::move(callback);
+  }
+}
+
+void ProcDriver::CloseChildStdin(OpId op) {
+  const auto it = children_.find(op);
+  if (it == children_.end()) {
+    return;
+  }
+  Child& child = *it->second;
+  if (child.in_write >= 0 && child.stdin_write_registered) {
+    (void)loop_.RemoveFd(child.in_write);
+    child.stdin_write_registered = false;
+  }
+  CloseFd(child.in_write);
+  child.on_stdin_writable = nullptr;
 }
 
 bool ProcDriver::Cancel(OpId op) noexcept {
@@ -634,6 +831,14 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
     if (n > 0) {
       budget -= static_cast<std::size_t>(n);
       const std::size_t avail = static_cast<std::size_t>(n);
+      if (!child.config.retain_output) {
+        // Streaming-only mode: no cap and no retention, so a long-lived
+        // coprocess can never exhaust memory or lose frames.
+        if (child.on_output) {
+          child.on_output(stream, std::string_view(chunk, avail));
+        }
+        continue;
+      }
       std::size_t keep = avail;
       if (buffer.size() >= cap) {
         keep = 0;
@@ -728,6 +933,13 @@ void ProcDriver::Finalize(OpId op) {
   if (child->timer_op != 0) {
     (void)loop.CancelTimer(child->timer_op);
     child->timer_op = 0;
+  }
+  if (child->in_write >= 0) {
+    if (child->stdin_write_registered) {
+      (void)loop.RemoveFd(child->in_write);
+      child->stdin_write_registered = false;
+    }
+    CloseFd(child->in_write);
   }
 
   Outcome outcome;

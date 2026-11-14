@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"fail_tool","description":"Always reports a tool error.","inputSchema":{"type":"object"}}]}}

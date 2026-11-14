@@ -306,3 +306,89 @@ TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, verifies, and feed
   CHECK(messages3[6]["content"].get_string().find("exit_code=0") !=
         std::string::npos);
 }
+
+TEST_CASE("Print mode E2E: a configured MCP stdio server registers and executes tools") {
+  TempDir workspace{"/tmp/pike-e2e-mcp-workspace-XXXXXX"};
+  TempDir mcp_dir{"/tmp/pike-e2e-mcp-config-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-e2e-mcp-script-XXXXXX"};
+  TempDir capture_dir{"/tmp/pike-e2e-mcp-capture-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+  REQUIRE(!mcp_dir.Path().empty());
+  REQUIRE(!script_dir.Path().empty());
+  REQUIRE(!capture_dir.Path().empty());
+
+  const std::string config_path = mcp_dir.Path() + "/mcp.json";
+  WriteFile(config_path,
+            std::string{"{\"servers\":[{\"name\":\"demo\",\"transport\":\"stdio\","
+                        "\"command\":\""} +
+                JsonEscape(PIKE_FAKE_MCP_SERVER_BIN) +
+                "\",\"args\":[\"normal\"],\"request_timeout_ms\":5000}]}");
+
+  // Turn 0 asks for the MCP-discovered tool; the fake server echoes the
+  // params payload back as the tool result. Turn 1 answers with plain text.
+  WriteFile(script_dir.Path() + "/turn-0.sse",
+            MakeTurnSse("", {ScriptedToolCall{.id = "call_mcp",
+                                              .name = "mcp__demo__echo",
+                                              .arguments = R"({"text":"hello mcp"})"}},
+                        "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-1.sse", MakeTurnSse("MCP replied.", {}, "stop"));
+
+  const RunResult result = RunPike(
+      {"--print", "use the mcp tool"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+       "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path(),
+       "PIKE_MCP_CONFIG=" + config_path},
+      workspace.Path());
+
+  CHECK(result.exit_code == 0);
+  CHECK(result.stdout_text == "MCP replied.\n");
+  // Server stderr diagnostics stay captured, never echoed into the CLI stream.
+  CHECK(result.stderr_text.empty());
+
+  const auto request0 = ReadJsonFile(capture_dir.Path() + "/request-0.json");
+  const auto request1 = ReadJsonFile(capture_dir.Path() + "/request-1.json");
+  REQUIRE(request0.has_value());
+  REQUIRE(request1.has_value());
+
+  // MockAdapter captures the model-facing InferenceRequest: the tool catalog
+  // is the list of advertised tool names, including both MCP tools.
+  const auto& tools = (*request0)["tools"].get_array();
+  CHECK(tools.size() == 7);  // five built-ins + two MCP tools.
+  bool advertised = false;
+  for (const auto& tool : tools) {
+    if (tool.get_string() == "mcp__demo__echo") {
+      advertised = true;
+    }
+  }
+  CHECK(advertised);
+
+  const auto& messages = (*request1)["messages"].get_array();
+  REQUIRE(messages.size() == 3);
+  CHECK(messages[1]["role"].get_string() == "assistant");
+  CHECK(messages[1]["tool_calls"].get_array()[0]["name"].get_string() ==
+        "mcp__demo__echo");
+  CHECK(messages[2]["role"].get_string() == "tool");
+  CHECK(messages[2]["tool_call_id"].get_string() == "call_mcp");
+  CHECK(messages[2]["content"].get_string() ==
+        R"({"name":"echo","arguments":{"text":"hello mcp"}})");
+}
+
+TEST_CASE("Print mode E2E: an unusable MCP server configuration fails before the run") {
+  TempDir workspace{"/tmp/pike-e2e-mcp-bad-workspace-XXXXXX"};
+  TempDir mcp_dir{"/tmp/pike-e2e-mcp-bad-config-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+
+  const std::string config_path = mcp_dir.Path() + "/mcp.json";
+  WriteFile(config_path,
+            R"({"servers":[{"name":"broken","command":"/nonexistent/pike-mcp-server"}]})");
+
+  const RunResult result = RunPike(
+      {"--print", "hello"},
+      {"PIKE_PROVIDER=mock", "PIKE_MCP_CONFIG=" + config_path},
+      workspace.Path());
+
+  CHECK(result.exit_code == 2);
+  CHECK(result.stdout_text.empty());
+  CHECK(result.stderr_text.find("Error[") != std::string::npos);
+  CHECK(result.stderr_text.find("broken") != std::string::npos);
+}

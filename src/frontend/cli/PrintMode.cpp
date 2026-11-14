@@ -19,6 +19,8 @@
 #include <pike/session/TurnEngine.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/support/Result.hpp>
+#include <pike/tools/McpConfig.hpp>
+#include <pike/tools/McpStdioClient.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
 #include <cerrno>
@@ -181,8 +183,44 @@ int RunPrintMode(const PrintOptions& options) {
     WriteStderr(pike::FormatError(workspace.error()));
     return 2;
   }
+
+  // Configured MCP stdio servers launch before the turn starts. Their client
+  // outlives the pipeline so Tool Pipeline handlers never dangle.
+  auto mcp_config = pike::tools::LoadMcpConfig();
+  if (!mcp_config.has_value()) {
+    WriteStderr(pike::FormatError(mcp_config.error()));
+    return 2;
+  }
+  std::vector<std::unique_ptr<pike::tools::McpStdioClient>> mcp_clients;
+  mcp_clients.reserve(mcp_config->servers.size());
+  for (const pike::tools::McpServerConfig& server : mcp_config->servers) {
+    auto client = std::make_unique<pike::tools::McpStdioClient>(loop);
+    auto started = client->Start(server);
+    if (!started.has_value()) {
+      WriteStderr(pike::FormatError(started.error().ToError()));
+      return 2;
+    }
+    mcp_clients.push_back(std::move(client));
+  }
+
   pike::tools::ToolPipeline pipeline{
       loop, {.workspace_root = std::move(*workspace)}};
+  for (const std::unique_ptr<pike::tools::McpStdioClient>& client : mcp_clients) {
+    const pike::Status registered = pike::tools::RegisterMcpTools(pipeline, *client);
+    if (!registered.has_value()) {
+      WriteStderr(pike::FormatError(registered.error()));
+      return 2;
+    }
+  }
+
+  std::string system_prompt =
+      "You are pike, a deterministic coding-agent runtime. You can use the "
+      "built-in workspace tools read_file, write_file, edit_file, bash, and "
+      "codemode (JavaScript that calls those tools asynchronously).";
+  if (!mcp_clients.empty()) {
+    system_prompt +=
+        " MCP server tools are available under the mcp__<server>__<tool> names.";
+  }
 
   // Every run owns a durable session. A fresh process resumes the persisted
   // branched tree and active cursor; --fork re-points that cursor before the
@@ -230,11 +268,7 @@ int RunPrintMode(const PrintOptions& options) {
       loop,
       *adapter,
       pipeline,
-      {.system_prompt =
-           "You are pike, a deterministic coding-agent runtime. You can use the "
-           "built-in workspace tools read_file, write_file, edit_file, bash, and "
-           "codemode (JavaScript that calls those tools asynchronously).",
-       .model = std::move(model)}};
+      {.system_prompt = std::move(system_prompt), .model = std::move(model)}};
 
   const std::vector<pike::session::ConversationRecord> lineage =
       history->ActiveRecords();
