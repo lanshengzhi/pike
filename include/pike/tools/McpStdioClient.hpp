@@ -2,7 +2,7 @@
 
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
-#include "pike/tools/McpProtocol.hpp"
+#include "pike/tools/McpToolSource.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -28,12 +28,6 @@ struct McpServerConfig {
   std::size_t max_stderr_bytes{64u << 10};
 };
 
-struct McpServerInfo {
-  std::string name{};
-  std::string version{};
-  std::string protocol_version{};
-};
-
 // MCP stdio JSON-RPC 2.0 client running on the single-threaded reactor.
 //
 // Lifecycle (MCP 2025-06-18): spawn the server process, `initialize`, then the
@@ -49,7 +43,7 @@ struct McpServerInfo {
 // kTransportClosed, kTimeout) instead of hanging the reactor. A protocol
 // violation or transport loss is fatal: the client tears the server down and
 // later calls fail with kTransportClosed.
-class McpStdioClient {
+class McpStdioClient final : public McpToolSource {
  public:
   explicit McpStdioClient(pike::EventLoop& loop);
   ~McpStdioClient();
@@ -63,10 +57,11 @@ class McpStdioClient {
   // destroy it (or call Stop()) and construct a new client to retry.
   [[nodiscard]] McpResult<void> Start(McpServerConfig config);
 
-  [[nodiscard]] bool Running() const noexcept;
-  [[nodiscard]] const std::string& ServerName() const noexcept;
+  [[nodiscard]] bool Running() const noexcept override;
+  [[nodiscard]] const std::string& ServerName() const noexcept override;
   [[nodiscard]] const McpServerInfo& Info() const noexcept;
-  [[nodiscard]] const std::vector<McpToolDescriptor>& Tools() const noexcept;
+  [[nodiscard]] const std::vector<McpToolDescriptor>& Tools() const noexcept
+      override;
   // Captured stderr lines (bounded rolling tail, in arrival order).
   [[nodiscard]] const std::vector<std::string>& StderrLines() const noexcept;
 
@@ -74,7 +69,7 @@ class McpStdioClient {
   // text means "{}"). `timeout` overrides McpServerConfig::request_timeout.
   [[nodiscard]] McpResult<McpCallResult> CallTool(
       std::string_view tool_name, std::string_view arguments_json,
-      std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
 
   // Best-effort orderly shutdown: closes stdin and waits up to `grace` for the
   // server to exit on EOF, then SIGKILLs its process group. Idempotent. Call it
@@ -85,17 +80,5 @@ class McpStdioClient {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
-
-// Builds the model-facing tool name for one discovered MCP tool.
-[[nodiscard]] std::string McpQualifiedToolName(std::string_view server,
-                                               std::string_view tool);
-
-// Registers every discovered tool on the pipeline under
-// mcp__<server>__<tool>, routing each call through client.CallTool(). All
-// names are checked before the first registration, so a conflict leaves the
-// catalog unchanged. The client must outlive the pipeline (destroy the
-// pipeline first).
-[[nodiscard]] Status RegisterMcpTools(ToolPipeline& pipeline,
-                                      McpStdioClient& client);
 
 }  // namespace pike::tools

@@ -2,6 +2,7 @@
 
 #include <glaze/glaze.hpp>
 
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -391,4 +392,176 @@ TEST_CASE("Print mode E2E: an unusable MCP server configuration fails before the
   CHECK(result.stdout_text.empty());
   CHECK(result.stderr_text.find("Error[") != std::string::npos);
   CHECK(result.stderr_text.find("broken") != std::string::npos);
+}
+
+namespace {
+
+// Standalone MCP Streamable-HTTP fixture server in its own process: the E2E
+// runner blocks while pike runs, so the server cannot share the test reactor.
+class FakeHttpServerProcess {
+ public:
+  explicit FakeHttpServerProcess(const std::string& mode) {
+    int out_pipe[2];
+    if (::pipe(out_pipe) != 0) {
+      return;
+    }
+    pid_ = ::fork();
+    if (pid_ == 0) {
+      ::dup2(out_pipe[1], STDOUT_FILENO);
+      ::close(out_pipe[0]);
+      ::close(out_pipe[1]);
+      ::execl(PIKE_FAKE_MCP_HTTP_SERVER_BIN, PIKE_FAKE_MCP_HTTP_SERVER_BIN,
+              mode.c_str(), static_cast<char*>(nullptr));
+      _exit(127);
+    }
+    ::close(out_pipe[1]);
+    std::string line;
+    char c = '\0';
+    while (::read(out_pipe[0], &c, 1) == 1) {
+      if (c == '\n') {
+        break;
+      }
+      line.push_back(c);
+    }
+    ::close(out_pipe[0]);
+    if (line.starts_with("url=")) {
+      url_ = line.substr(4);
+    }
+  }
+  ~FakeHttpServerProcess() {
+    if (pid_ > 0) {
+      ::kill(pid_, SIGKILL);
+      int status = 0;
+      (void)::waitpid(pid_, &status, 0);
+    }
+  }
+  FakeHttpServerProcess(const FakeHttpServerProcess&) = delete;
+  FakeHttpServerProcess& operator=(const FakeHttpServerProcess&) = delete;
+  [[nodiscard]] const std::string& Url() const { return url_; }
+
+ private:
+  pid_t pid_{-1};
+  std::string url_{};
+};
+
+std::string BaseUrlOf(const std::string& mcp_url) {
+  if (mcp_url.ends_with("/mcp")) {
+    return mcp_url.substr(0, mcp_url.size() - 4);
+  }
+  return mcp_url;
+}
+
+}  // namespace
+
+TEST_CASE("Print mode E2E: a configured MCP Streamable-HTTP server registers and executes tools") {
+  TempDir workspace{"/tmp/pike-e2e-mcp-http-workspace-XXXXXX"};
+  TempDir mcp_dir{"/tmp/pike-e2e-mcp-http-config-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-e2e-mcp-http-script-XXXXXX"};
+  TempDir capture_dir{"/tmp/pike-e2e-mcp-http-capture-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+
+  FakeHttpServerProcess server("normal");
+  REQUIRE(!server.Url().empty());
+
+  const std::string config_path = mcp_dir.Path() + "/mcp.json";
+  WriteFile(config_path,
+            std::string{R"({"servers":[{"name":"demo","transport":"http","url":")"} +
+                JsonEscape(server.Url()) +
+                R"(","request_timeout_ms":5000}]})");
+
+  WriteFile(script_dir.Path() + "/turn-0.sse",
+            MakeTurnSse("", {ScriptedToolCall{.id = "call_http_mcp",
+                                              .name = "mcp__demo__echo",
+                                              .arguments = R"({"text":"hello http"})"}},
+                        "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-1.sse",
+            MakeTurnSse("HTTP MCP replied.", {}, "stop"));
+
+  const RunResult result = RunPike(
+      {"--print", "use the http mcp tool"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+       "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path(),
+       "PIKE_MCP_CONFIG=" + config_path},
+      workspace.Path());
+
+  CHECK(result.exit_code == 0);
+  CHECK(result.stdout_text == "HTTP MCP replied.\n");
+  CHECK(result.stderr_text.empty());
+
+  const auto request0 = ReadJsonFile(capture_dir.Path() + "/request-0.json");
+  const auto request1 = ReadJsonFile(capture_dir.Path() + "/request-1.json");
+  REQUIRE(request0.has_value());
+  REQUIRE(request1.has_value());
+  bool advertised = false;
+  for (const auto& tool : (*request0)["tools"].get_array()) {
+    if (tool.get_string() == "mcp__demo__echo") {
+      advertised = true;
+    }
+  }
+  CHECK(advertised);
+  const auto& messages = (*request1)["messages"].get_array();
+  REQUIRE(messages.size() == 3);
+  CHECK(messages[2]["role"].get_string() == "tool");
+  CHECK(messages[2]["content"].get_string() == R"(echo:{"text":"hello http"})");
+}
+
+TEST_CASE("Print mode E2E: an expired MCP HTTP token refreshes before the tool run") {
+  TempDir workspace{"/tmp/pike-e2e-mcp-refresh-workspace-XXXXXX"};
+  TempDir mcp_dir{"/tmp/pike-e2e-mcp-refresh-config-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-e2e-mcp-refresh-script-XXXXXX"};
+  TempDir capture_dir{"/tmp/pike-e2e-mcp-refresh-capture-XXXXXX"};
+  TempDir secret_dir{"/tmp/pike-e2e-mcp-refresh-secret-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+
+  FakeHttpServerProcess server("refresh");
+  REQUIRE(!server.Url().empty());
+  const std::string base_url = BaseUrlOf(server.Url());
+
+  const std::string credential_path = secret_dir.Path() + "/credentials.json";
+  WriteFile(credential_path,
+            std::string{R"({"credentials":[{"server_url":")"} +
+                JsonEscape(server.Url()) +
+                R"(","access_token":"expired-token","refresh_token":"e2e-refresh-token",)" +
+                R"("token_type":"Bearer","expires_at_unix_ms":1000,"client_id":"e2e-client"}]})");
+
+  const std::string config_path = mcp_dir.Path() + "/mcp.json";
+  WriteFile(config_path,
+            std::string{R"({"servers":[{"name":"demo","transport":"http","url":")"} +
+                JsonEscape(server.Url()) +
+                R"(","request_timeout_ms":5000,"oauth":{"client_id":"e2e-client",)" +
+                R"("authorization_endpoint":")" + JsonEscape(base_url) +
+                R"(/authorize","token_endpoint":")" + JsonEscape(base_url) +
+                R"(/token","scope":"tools.read"}}]})");
+
+  WriteFile(script_dir.Path() + "/turn-0.sse",
+            MakeTurnSse("", {ScriptedToolCall{.id = "call_refreshed",
+                                              .name = "mcp__demo__echo",
+                                              .arguments = R"({"text":"after refresh"})"}},
+                        "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-1.sse",
+            MakeTurnSse("Refreshed and called.", {}, "stop"));
+
+  const RunResult result = RunPike(
+      {"--print", "use the refreshed http mcp tool"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+       "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path(),
+       "PIKE_MCP_CONFIG=" + config_path,
+       "PIKE_MCP_CREDENTIALS=" + credential_path},
+      workspace.Path());
+
+  CHECK(result.exit_code == 0);
+  CHECK(result.stdout_text == "Refreshed and called.\n");
+  CHECK(result.stderr_text.empty());
+
+  const auto request1 = ReadJsonFile(capture_dir.Path() + "/request-1.json");
+  REQUIRE(request1.has_value());
+  const auto& messages = (*request1)["messages"].get_array();
+  REQUIRE(messages.size() == 3);
+  CHECK(messages[2]["content"].get_string() ==
+        R"(echo:{"text":"after refresh"})");
+
+  // The rotated credential was persisted after the refresh grant.
+  const std::string stored = ReadFile(credential_path);
+  CHECK(stored.find("e2e-fresh-token") != std::string::npos);
+  CHECK(stored.find("expired-token") == std::string::npos);
 }
