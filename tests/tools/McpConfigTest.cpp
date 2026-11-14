@@ -114,7 +114,7 @@ TEST_CASE("MCP config: parses stdio servers with arguments and timeouts") {
   REQUIRE(config.has_value());
   CHECK(config->source_path == path);
   REQUIRE(config->servers.size() == 2);
-  const pike::tools::McpServerConfig& files = config->servers[0];
+  const pike::tools::McpServerConfig& files = config->servers[0].stdio;
   CHECK(files.name == "files");
   REQUIRE(files.argv.size() == 3);
   CHECK(files.argv[0] == "mcp-server-files");
@@ -124,10 +124,10 @@ TEST_CASE("MCP config: parses stdio servers with arguments and timeouts") {
   CHECK(files.request_timeout == std::chrono::milliseconds{4000});
   CHECK(files.max_frame_bytes == 8192);
   CHECK(files.max_stderr_bytes == 2048);
-  CHECK(config->servers[1].name == "search");
-  CHECK(config->servers[1].initialize_timeout ==
+  CHECK(config->servers[1].stdio.name == "search");
+  CHECK(config->servers[1].stdio.initialize_timeout ==
         std::chrono::milliseconds{10000});
-  CHECK(config->servers[1].request_timeout ==
+  CHECK(config->servers[1].stdio.request_timeout ==
         std::chrono::milliseconds{30000});
 }
 
@@ -149,7 +149,7 @@ TEST_CASE("MCP config: the XDG location is discovered when no explicit path is s
   REQUIRE(config.has_value());
   CHECK(config->source_path == path);
   REQUIRE(config->servers.size() == 1);
-  CHECK(config->servers[0].name == "demo");
+  CHECK(config->servers[0].stdio.name == "demo");
 }
 
 TEST_CASE("MCP config: a missing explicit path is an error") {
@@ -179,7 +179,23 @@ TEST_CASE("MCP config: invalid entries are rejected with actionable messages") {
       {R"({"servers":[{"name":"x"}]})", "missing \"command\""},
       {R"({"servers":[{"name":"x","command":""}]})", "missing \"command\""},
       {R"({"servers":[{"name":"x","command":"y","transport":"http"}]})",
-       "unsupported transport 'http'"},
+       "must not set \"command\""},
+      {R"({"servers":[{"name":"x","transport":"http"}]})",
+       "needs an http(s) \"url\""},
+      {R"({"servers":[{"name":"x","transport":"http","url":"ftp://x"}]})",
+       "needs an http(s) \"url\""},
+      {R"({"servers":[{"name":"x","command":"y","transport":"sse"}]})",
+       "unsupported transport 'sse'"},
+      {R"({"servers":[{"name":"x","command":"y","url":"http://x"}]})",
+       "sets \"url\""},
+      {R"({"servers":[{"name":"x","command":"y","oauth":{}}]})",
+       "sets \"oauth\""},
+      {R"({"servers":[{"name":"x","transport":"http","url":"http://x","oauth":{}}]})",
+       "missing \"client_id\""},
+      {R"({"servers":[{"name":"x","transport":"http","url":"http://x","oauth":{"client_id":"c"}}]})",
+       "missing \"authorization_endpoint\""},
+      {R"({"servers":[{"name":"x","transport":"http","url":"http://x","oauth":{"client_id":"c","authorization_endpoint":"a"}}]})",
+       "missing \"token_endpoint\""},
       {R"({"servers":[{"name":"x","command":"y","request_timeout_ms":0}]})",
        "request_timeout_ms must be positive"},
       {R"({"servers":[{"name":"x","command":"y"},{"name":"x","command":"z"}]})",
@@ -199,4 +215,55 @@ TEST_CASE("MCP config: invalid entries are rejected with actionable messages") {
       CHECK(config.error().message.find(needle) != std::string::npos);
     }
   }
+}
+
+TEST_CASE("MCP config: parses Streamable-HTTP servers with OAuth endpoints") {
+  const std::string text = R"({
+    "servers": [
+      {"name": "remote", "transport": "http", "url": "https://mcp.example/mcp",
+       "initialize_timeout_ms": 3000, "request_timeout_ms": 4500,
+       "max_response_bytes": 12345,
+       "oauth": {"client_id": "pike",
+                 "authorization_endpoint": "https://auth.example/authorize",
+                 "token_endpoint": "https://auth.example/token",
+                 "scope": "tools.read tools.write",
+                 "resource": "https://mcp.example/mcp",
+                 "authorize_timeout_ms": 120000,
+                 "token_timeout_ms": 15000}},
+      {"name": "local", "command": "mcp-local"}
+    ]
+  })";
+  const std::string path = FixturePathForTest("mcp-http.json");
+  WriteFile(path, text);
+
+  ScopedEnv explicit_path{"PIKE_MCP_CONFIG"};
+  explicit_path.Set(path);
+
+  const auto config = pike::tools::LoadMcpConfig();
+  REQUIRE(config.has_value());
+  REQUIRE(config->servers.size() == 2);
+  const pike::tools::McpServerDefinition& remote = config->servers[0];
+  CHECK(remote.transport == pike::tools::McpTransport::kHttp);
+  CHECK(remote.Name() == "remote");
+  CHECK(remote.http.url == "https://mcp.example/mcp");
+  CHECK(remote.http.initialize_timeout == std::chrono::milliseconds{3000});
+  CHECK(remote.http.request_timeout == std::chrono::milliseconds{4500});
+  CHECK(remote.http.max_response_bytes == 12345);
+  REQUIRE(remote.http.oauth.has_value());
+  CHECK(remote.http.oauth->client_id == "pike");
+  CHECK(remote.http.oauth->authorization_endpoint ==
+        "https://auth.example/authorize");
+  CHECK(remote.http.oauth->token_endpoint == "https://auth.example/token");
+  CHECK(remote.http.oauth->scope == "tools.read tools.write");
+  CHECK(remote.http.oauth->resource == "https://mcp.example/mcp");
+  CHECK(remote.http.oauth->authorize_timeout ==
+        std::chrono::milliseconds{120000});
+  CHECK(remote.http.oauth->token_timeout ==
+        std::chrono::milliseconds{15000});
+
+  const pike::tools::McpServerDefinition& local = config->servers[1];
+  CHECK(local.transport == pike::tools::McpTransport::kStdio);
+  CHECK(local.Name() == "local");
+  REQUIRE(local.stdio.argv.size() == 1);
+  CHECK(local.stdio.argv[0] == "mcp-local");
 }
