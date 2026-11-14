@@ -50,7 +50,9 @@ struct ToolOutcome {
 //                kToolValidationFailed outcomes here.
 //   Authorize  - resolve file-tool paths against the workspace root with
 //                symlink-aware canonicalization; paths escaping the workspace
-//                are rejected (kInvalidArgument).
+//                are rejected (kInvalidArgument). Existing non-regular file
+//                targets are rejected here, and a regular target's device and
+//                inode identity is recorded for execution-time revalidation.
 //   Schedule   - split the batch into read-only groups and a serial lane.
 //                Read-only tools are dispatched concurrently through reactor
 //                operations within their group; mutating and shell tools keep
@@ -61,7 +63,10 @@ struct ToolOutcome {
 //                asynchronously through the ProcDriver and is pumped to
 //                completion with EventLoop::RunUntil; read_file streams
 //                through reactor-scheduled chunk reads; the remaining local
-//                file tools run synchronously against the workspace.
+//                file tools run synchronously against the workspace. File
+//                opens are non-blocking, re-check that the opened inode is a
+//                regular file, and compare its device/inode with the
+//                authorized identity before reading, truncating, or writing.
 //   Normalize  - project every result back to a ToolOutcome in the original
 //                request order, success or failure.
 //

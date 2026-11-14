@@ -176,30 +176,97 @@ bool IsWithinRoot(std::string_view path, std::string_view root) {
          path[root.size()] == '/';
 }
 
-pike::Result<int> OpenRegularFile(const std::string& path,
-                                  std::string_view display_path) {
-  // stat() before open rejects FIFOs, sockets, devices and directories with a
-  // structured error instead of entering the reactor (where a non-blocking
-  // read of, say, a FIFO with a live writer can spin 0ms timers forever).
+// Identity of the canonical target captured during authorization. Comparing it
+// with the fstat() of an opened descriptor detects a path swapped for another
+// file (for example a symlink planted after the workspace check).
+struct FileIdentity {
+  dev_t device{};
+  ino_t inode{};
+  bool operator==(const FileIdentity&) const = default;
+};
+
+FileIdentity IdentityOf(const struct stat& st) noexcept {
+  return FileIdentity{.device = st.st_dev, .inode = st.st_ino};
+}
+
+bool MatchesIdentity(const struct stat& st,
+                     const FileIdentity& identity) noexcept {
+  return st.st_dev == identity.device && st.st_ino == identity.inode;
+}
+
+pike::Error TargetChanged(std::string_view action, std::string_view path) {
+  return pike::MakeError(
+      pike::ErrorCode::kInvalidArgument,
+      "cannot " + std::string{action} + " '" + std::string{path} +
+          "': target changed after authorization (possible symlink swap)");
+}
+
+// Authorize stage for file tools: stat the already-canonicalized target with
+// lstat (a final symlink means it was swapped after realpath), reject existing
+// non-regular targets, and remember a regular target's identity so Execute can
+// prove it opened the same inode. A missing target is allowed for write_file.
+pike::Result<std::optional<FileIdentity>> AuthorizeFileTarget(
+    const std::string& resolved, std::string_view display_path) {
   struct stat st {};
-  if (::stat(path.c_str(), &st) != 0) {
+  if (::lstat(resolved.c_str(), &st) != 0) {
+    if (errno == ENOENT) {
+      return std::optional<FileIdentity>{};
+    }
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "cannot stat '" + std::string{display_path} + "': " +
+                          std::strerror(errno));
+  }
+  if (!S_ISREG(st.st_mode)) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "cannot access '" + std::string{display_path} +
+                          "': not a regular file");
+  }
+  return std::optional<FileIdentity>{IdentityOf(st)};
+}
+
+// Open a file for reading without ever blocking the reactor on a special
+// target. The pre-open lstat rejects non-regular files and symlinks; a known
+// expected identity catches a swap before open. O_NONBLOCK/O_NOFOLLOW make the
+// race safe: open cannot sleep on a FIFO and cannot follow a freshly planted
+// final symlink; fstat revalidates the opened inode.
+pike::Result<int> OpenRegularFile(
+    const std::string& path, std::string_view display_path,
+    std::optional<FileIdentity> expected_identity = std::nullopt,
+    FileIdentity* opened_identity = nullptr) {
+  // lstat() before open rejects FIFOs, sockets, devices, directories and
+  // symlinks with a structured error instead of entering the reactor (where a
+  // non-blocking read of, say, a FIFO with a live writer can spin 0ms timers
+  // forever).
+  struct stat st {};
+  if (::lstat(path.c_str(), &st) != 0) {
     return pike::Fail(pike::ErrorCode::kNotFound,
                       "cannot open '" + std::string{display_path} + "': " +
                           std::strerror(errno));
   }
   if (!S_ISREG(st.st_mode)) {
+    if (expected_identity.has_value()) {
+      return std::unexpected(TargetChanged("open", display_path));
+    }
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "cannot open '" + std::string{display_path} +
                           "': not a regular file");
   }
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (expected_identity.has_value() &&
+      !MatchesIdentity(st, *expected_identity)) {
+    return std::unexpected(TargetChanged("open", display_path));
+  }
+  const int fd =
+      ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
   if (fd < 0) {
+    if (errno == ELOOP) {
+      return std::unexpected(TargetChanged("open", display_path));
+    }
     return pike::Fail(pike::ErrorCode::kNotFound,
                       "cannot open '" + std::string{display_path} + "': " +
                           std::strerror(errno));
   }
   // fstat() after open closes the stat/open race: the path could have been
-  // swapped for a special file between the two calls.
+  // swapped for a special file or another regular file between the two calls.
   struct stat opened {};
   if (::fstat(fd, &opened) != 0) {
     const int saved = errno;
@@ -214,11 +281,33 @@ pike::Result<int> OpenRegularFile(const std::string& path,
                       "cannot open '" + std::string{display_path} +
                           "': not a regular file");
   }
+  if (!MatchesIdentity(opened, IdentityOf(st))) {
+    ::close(fd);
+    return std::unexpected(TargetChanged("open", display_path));
+  }
+  if (expected_identity.has_value() &&
+      !MatchesIdentity(opened, *expected_identity)) {
+    ::close(fd);
+    return std::unexpected(TargetChanged("open", display_path));
+  }
+  if (opened_identity != nullptr) {
+    *opened_identity = IdentityOf(opened);
+  }
   return fd;
 }
 
-pike::Result<std::string> ReadWholeFile(const std::string& path, std::size_t max_bytes) {
-  PIKE_ASSIGN_OR_RETURN(const int fd, OpenRegularFile(path, path));
+struct FileSnapshot {
+  std::string data{};
+  FileIdentity identity{};
+};
+
+pike::Result<FileSnapshot> ReadWholeFile(
+    const std::string& path, std::size_t max_bytes,
+    std::optional<FileIdentity> expected_identity = std::nullopt) {
+  FileIdentity opened_identity{};
+  PIKE_ASSIGN_OR_RETURN(
+      const int fd,
+      OpenRegularFile(path, path, expected_identity, &opened_identity));
   std::string data;
   char buffer[16384];
   bool truncated = false;
@@ -249,15 +338,95 @@ pike::Result<std::string> ReadWholeFile(const std::string& path, std::size_t max
     return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
                       "file '" + path + "' exceeds the readable size limit");
   }
-  return data;
+  return FileSnapshot{.data = std::move(data),
+                      .identity = opened_identity};
 }
 
+// Write a regular file without ever blocking the reactor on a special target.
+// The pre-open lstat rejects existing non-regular files; O_NONBLOCK/O_NOFOLLOW
+// keep a race from sleeping in open() or following a planted symlink. The
+// opened inode must be regular and must match both the pre-open stat and the
+// identity authorized earlier. Truncation happens only after those checks, so
+// a swapped target is never destroyed.
 pike::Status WriteWholeFile(const std::string& path, std::string_view content,
-                            mode_t mode) {
-  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
-  if (fd < 0) {
+                            mode_t mode,
+                            std::optional<FileIdentity> expected_identity) {
+  struct stat before {};
+  bool found_regular = false;
+  FileIdentity before_identity{};
+  if (::lstat(path.c_str(), &before) == 0) {
+    if (!S_ISREG(before.st_mode)) {
+      if (expected_identity.has_value()) {
+        return std::unexpected(TargetChanged("write", path));
+      }
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "cannot write '" + path + "': not a regular file");
+    }
+    found_regular = true;
+    before_identity = IdentityOf(before);
+    if (expected_identity.has_value() &&
+        !(before_identity == *expected_identity)) {
+      return std::unexpected(TargetChanged("write", path));
+    }
+  } else if (errno != ENOENT) {
     return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot open '" + path + "' for writing: " + std::strerror(errno));
+                      "cannot stat '" + path + "': " + std::strerror(errno));
+  }
+  if (expected_identity.has_value() && !found_regular) {
+    return std::unexpected(TargetChanged("write", path));
+  }
+
+  const int fd = ::open(
+      path.c_str(),
+      O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, mode);
+  if (fd < 0) {
+    if (errno == ELOOP) {
+      return std::unexpected(TargetChanged("write", path));
+    }
+    if (errno == ENXIO || errno == EISDIR) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "cannot write '" + path + "': not a regular file");
+    }
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "cannot open '" + path + "' for writing: " +
+                          std::strerror(errno));
+  }
+  // fstat() after open closes the stat/open race: a path swapped for a FIFO or
+  // another regular file is rejected before truncation.
+  struct stat opened {};
+  if (::fstat(fd, &opened) != 0) {
+    const int saved = errno;
+    ::close(fd);
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "cannot stat '" + path + "': " + std::strerror(saved));
+  }
+  if (!S_ISREG(opened.st_mode)) {
+    ::close(fd);
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "cannot write '" + path + "': not a regular file");
+  }
+  const FileIdentity opened_identity = IdentityOf(opened);
+  if ((expected_identity.has_value() &&
+       !(opened_identity == *expected_identity)) ||
+      (found_regular && !(opened_identity == before_identity))) {
+    ::close(fd);
+    return std::unexpected(TargetChanged("write", path));
+  }
+
+  // Regular-file writes do not need O_NONBLOCK; restore blocking so the write
+  // loop retains ordinary descriptor semantics.
+  const int flags = ::fcntl(fd, F_GETFL);
+  if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
+    (void)::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+  }
+
+  // Truncate only after the opened inode is proven to be the authorized file.
+  if (::ftruncate(fd, 0) != 0) {
+    const int saved = errno;
+    ::close(fd);
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "cannot truncate '" + path + "': " +
+                          std::strerror(saved));
   }
   std::size_t written = 0;
   while (written < content.size()) {
@@ -315,6 +484,9 @@ struct ValidatedCall {
   const ToolSpec* spec;
   std::variant<ReadFileArgs, WriteFileArgs, EditFileArgs, BashArgs> args;
   std::string resolved_path{};  // File tools: workspace-absolute target.
+  // File tools: identity of the regular target observed during Authorize.
+  // Executors compare it with the opened descriptor before reading/writing.
+  std::optional<FileIdentity> authorized_identity{};
 };
 
 // ---- Executors (Execute stage) ----------------------------------------------
@@ -368,12 +540,14 @@ std::string SelectReadLines(const std::string& data, const ReadFileArgs& args) {
 }
 
 ToolOutcome ExecuteReadFile(const ToolCallRequest& request, const ReadFileArgs& args,
-                            const std::string& resolved, std::size_t max_read_bytes) {
-  auto data = ReadWholeFile(resolved, max_read_bytes);
-  if (!data.has_value()) {
-    return FailOutcome(request, std::move(data.error()));
+                            const std::string& resolved, std::size_t max_read_bytes,
+                            std::optional<FileIdentity> authorized_identity) {
+  auto snapshot =
+      ReadWholeFile(resolved, max_read_bytes, authorized_identity);
+  if (!snapshot.has_value()) {
+    return FailOutcome(request, std::move(snapshot.error()));
   }
-  return OkOutcome(request, SelectReadLines(*data, args));
+  return OkOutcome(request, SelectReadLines(snapshot->data, args));
 }
 
 // Stage 4 for one read-only group: every read is opened and advanced through
@@ -501,8 +675,9 @@ void ExecuteReadGroup(
     tasks.push_back(task);
     const ReadFileArgs& args = std::get<ReadFileArgs>(task->call->args);
     notify(task->call->request, ToolPipeline::ExecutionPhase::kStarted);
-    const pike::Result<int> opened =
-        OpenRegularFile(task->call->resolved_path, args.path);
+    const pike::Result<int> opened = OpenRegularFile(
+        task->call->resolved_path, args.path,
+        task->call->authorized_identity);
     if (!opened.has_value()) {
       task->error = opened.error();
       finish(task);
@@ -539,11 +714,13 @@ void ExecuteReadGroup(
 }
 
 ToolOutcome ExecuteWriteFile(const ToolCallRequest& request, const WriteFileArgs& args,
-                             const std::string& resolved) {
+                             const std::string& resolved,
+                             std::optional<FileIdentity> authorized_identity) {
   if (const pike::Status st = CreateParentDirs(resolved); !st.has_value()) {
     return FailOutcome(request, st.error());
   }
-  if (const pike::Status st = WriteWholeFile(resolved, args.content, 0644);
+  if (const pike::Status st =
+          WriteWholeFile(resolved, args.content, 0644, authorized_identity);
       !st.has_value()) {
     return FailOutcome(request, st.error());
   }
@@ -552,16 +729,19 @@ ToolOutcome ExecuteWriteFile(const ToolCallRequest& request, const WriteFileArgs
 }
 
 ToolOutcome ExecuteEditFile(const ToolCallRequest& request, const EditFileArgs& args,
-                            const std::string& resolved, std::size_t max_read_bytes) {
-  auto data = ReadWholeFile(resolved, max_read_bytes);
-  if (!data.has_value()) {
-    return FailOutcome(request, std::move(data.error()));
+                            const std::string& resolved, std::size_t max_read_bytes,
+                            std::optional<FileIdentity> authorized_identity) {
+  auto snapshot =
+      ReadWholeFile(resolved, max_read_bytes, authorized_identity);
+  if (!snapshot.has_value()) {
+    return FailOutcome(request, std::move(snapshot.error()));
   }
+  const std::string& data = snapshot->data;
 
   // Count non-overlapping occurrences, left to right.
   std::size_t occurrences = 0;
   std::size_t position = 0;
-  while ((position = data->find(args.old_text, position)) != std::string::npos) {
+  while ((position = data.find(args.old_text, position)) != std::string::npos) {
     ++occurrences;
     position += args.old_text.size();
   }
@@ -581,10 +761,11 @@ ToolOutcome ExecuteEditFile(const ToolCallRequest& request, const EditFileArgs& 
                        "old_text must match exactly one location");
   }
 
-  const std::size_t at = data->find(args.old_text);
-  std::string updated = *data;
+  const std::size_t at = data.find(args.old_text);
+  std::string updated = data;
   updated.replace(at, args.old_text.size(), args.new_text);
-  if (const pike::Status st = WriteWholeFile(resolved, updated, 0644);
+  if (const pike::Status st =
+          WriteWholeFile(resolved, updated, 0644, snapshot->identity);
       !st.has_value()) {
     return FailOutcome(request, st.error());
   }
@@ -931,6 +1112,12 @@ std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> 
         continue;
       }
       checked->resolved_path = std::move(*resolved);
+      auto identity = AuthorizeFileTarget(checked->resolved_path, path);
+      if (!identity.has_value()) {
+        outcomes[i] = FailOutcome(calls[i], std::move(identity.error()));
+        continue;
+      }
+      checked->authorized_identity = std::move(*identity);
     }
     validated[i] = std::move(*checked);
   }
@@ -973,15 +1160,18 @@ std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> 
         case ToolKind::kReadFile:
           return ExecuteReadFile(call.request, std::get<ReadFileArgs>(call.args),
                                  call.resolved_path,
-                                 impl_->config.max_read_bytes);
+                                 impl_->config.max_read_bytes,
+                                 call.authorized_identity);
         case ToolKind::kWriteFile:
           return ExecuteWriteFile(call.request,
                                   std::get<WriteFileArgs>(call.args),
-                                  call.resolved_path);
+                                  call.resolved_path,
+                                  call.authorized_identity);
         case ToolKind::kEditFile:
           return ExecuteEditFile(call.request, std::get<EditFileArgs>(call.args),
                                  call.resolved_path,
-                                 impl_->config.max_read_bytes);
+                                 impl_->config.max_read_bytes,
+                                 call.authorized_identity);
         case ToolKind::kBash:
           return ExecuteBash(call.request, std::get<BashArgs>(call.args),
                              impl_->config, impl_->procs, impl_->loop);
