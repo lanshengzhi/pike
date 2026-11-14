@@ -1,0 +1,96 @@
+cmake_minimum_required(VERSION 3.25)
+
+# Must be set before project() so compiler checks and targets use ccache.
+find_program(PIKE_CCACHE_PROGRAM ccache)
+if(PIKE_CCACHE_PROGRAM)
+  if(NOT DEFINED CMAKE_C_COMPILER_LAUNCHER)
+    set(CMAKE_C_COMPILER_LAUNCHER "${PIKE_CCACHE_PROGRAM}")
+  endif()
+  if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${PIKE_CCACHE_PROGRAM}")
+  endif()
+endif()
+
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+project(pike VERSION 0.1.0 LANGUAGES C CXX)
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "pike only supports Linux (found CMAKE_SYSTEM_NAME='${CMAKE_SYSTEM_NAME}')")
+endif()
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+include(cmake/CompilerOptions.cmake)
+include(cmake/Dependencies.cmake)
+include(cmake/ArchitectureBoundary.cmake)
+
+# ---- Core Support Library (pike_support) ----
+add_library(pike_support STATIC
+  src/support/Result.cpp
+)
+target_include_directories(pike_support
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(pike_support
+  PUBLIC
+    absl::inlined_vector
+    pike_compile_options
+)
+
+# ---- Frontend CLI Library (pike_frontend_cli) ----
+add_library(pike_frontend_cli STATIC
+  src/frontend/cli/CliApp.cpp
+)
+target_include_directories(pike_frontend_cli
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(pike_frontend_cli
+  PUBLIC
+    pike_support
+    pike_compile_options
+)
+target_compile_definitions(pike_frontend_cli
+  PRIVATE
+    PIKE_VERSION_STRING="${PROJECT_VERSION}"
+)
+
+# ---- Runtime Executable (pike) ----
+add_executable(pike
+  src/app/main.cpp
+)
+target_link_libraries(pike
+  PRIVATE
+    pike_frontend_cli
+    pike_support
+    pike_compile_options
+)
+
+# ---- Single Test Executable (pike_tests) ----
+add_executable(pike_tests
+  tests/test_main.cpp
+  tests/support/ResultTest.cpp
+  tests/support/BoundaryTest.cpp
+  tests/cli/CliAppTest.cpp
+)
+target_link_libraries(pike_tests
+  PRIVATE
+    pike_support
+    pike_frontend_cli
+    doctest::doctest
+    pike_compile_options
+)
+
+# ---- Automated Architecture Boundary Verification ----
+pike_verify_architecture_boundaries(
+  OUTPUT_GRAPH "${CMAKE_BINARY_DIR}/pike_target_graph.txt"
+)
+target_compile_definitions(pike_tests
+  PRIVATE
+    DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS
+    PIKE_TARGET_GRAPH_PATH="${CMAKE_BINARY_DIR}/pike_target_graph.txt"
+)

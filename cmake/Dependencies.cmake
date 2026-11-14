@@ -1,0 +1,55 @@
+# Share FetchContent downloads/sources across concurrent git worktrees.
+if(NOT DEFINED FETCHCONTENT_BASE_DIR OR "${FETCHCONTENT_BASE_DIR}" STREQUAL "")
+  if(DEFINED ENV{XDG_CACHE_HOME} AND NOT "$ENV{XDG_CACHE_HOME}" STREQUAL "")
+    set(FETCHCONTENT_BASE_DIR "$ENV{XDG_CACHE_HOME}/pike-fetchcontent" CACHE PATH "Shared FetchContent cache" FORCE)
+  elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+    set(FETCHCONTENT_BASE_DIR "$ENV{HOME}/.cache/pike-fetchcontent" CACHE PATH "Shared FetchContent cache" FORCE)
+  endif()
+endif()
+
+include(FetchContent)
+
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+# ---- T01 Dependencies ----
+
+# abseil-cpp (for absl::InlinedVector)
+set(ABSL_PROPAGATE_CXX_STD ON CACHE BOOL "" FORCE)
+set(ABSL_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(ABSL_USE_SYSTEM_INCLUDES ON CACHE BOOL "" FORCE)
+set(ABSL_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+  abseil-cpp
+  GIT_REPOSITORY https://github.com/abseil/abseil-cpp.git
+  GIT_TAG        20260817.0
+  GIT_SHALLOW    TRUE
+  SYSTEM
+  EXCLUDE_FROM_ALL
+)
+
+# doctest (single test binary runner)
+set(DOCTEST_WITH_TESTS OFF CACHE BOOL "" FORCE)
+set(DOCTEST_WITH_MAIN_IN_STATIC_LIB OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+  doctest
+  GIT_REPOSITORY https://github.com/doctest/doctest.git
+  GIT_TAG        v2.5.3
+  GIT_SHALLOW    TRUE
+  SYSTEM
+  EXCLUDE_FROM_ALL
+)
+
+# Note on CLI11: Upstream CLI11 unconditionally uses C++ exceptions (throw/try/catch)
+# for CLI::ParseError, CallForHelp, and CallForVersion, and does not compile under
+# -fno-exceptions. Per AGENTS.md ("All targets compile with -fno-exceptions -fno-rtti"),
+# pike implements a zero-exception CliApp parser returning pike::Result<T>.
+
+FetchContent_MakeAvailable(abseil-cpp doctest)
+
+# ---- Future Ticket Dependencies (T04+ / T09+ / T10+ / T15) ----
+# Reserve this section for:
+#   - T04+: glaze (JSON reflection/parsing without exceptions)
+#   - T06+: libcurl (system find_package(CURL REQUIRED))
+#   - T09+: sqlite3 (single-file C amalgamation)
+#   - T10+: QuickJS-ng (embedded JS sandbox)
+#   - T15+: utf8proc, md4c, FTXUI (ftxui::screen and ftxui::dom ONLY; never ftxui::component)
