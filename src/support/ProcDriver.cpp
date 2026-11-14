@@ -7,7 +7,6 @@
 
 #include <csignal>
 #include <fcntl.h>
-#include <poll.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -127,9 +126,24 @@ int OpenPidfd(pid_t pid) noexcept {
 
 // The spawned child is a session and process-group leader (setsid), so a
 // negative pid signals the whole group: forked grandchildren die with it.
+// A child signalled in its pre-setsid window has no group of its own yet,
+// so the group signal misses with ESRCH and the direct signal to the
+// leader must finish the job; it is a harmless no-op once the child is
+// already gone.
 void KillProcessGroup(pid_t pid) noexcept {
-  if (::kill(-pid, SIGKILL) != 0 && errno != ESRCH) {
+  if (::kill(-pid, SIGKILL) != 0) {
     (void)::kill(pid, SIGKILL);
+  }
+}
+
+// Abandons a forked child whose exec confirmation failed or never arrived,
+// then reaps it. KillProcessGroup covers a child that already session-led
+// (and any post-exec descendants); the direct-signal fallback inside it is
+// the kill that matters for a pre-setsid child. This blocking reap can stall
+// the reactor until the kernel completes the child's exit.
+void KillAndReapChild(pid_t pid) noexcept {
+  KillProcessGroup(pid);
+  while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
   }
 }
 
@@ -390,61 +404,30 @@ Result<int> ProcDriver::AwaitExecConfirmation(pid_t pid, int exec_read_fd) {
         exec_status = status;
         loop_.Complete(probe);
       });
-  if (reg.has_value()) {
-    const Status pump =
-        loop_.RunUntil(probe, EventLoop::Now() + kExecConfirmTimeout);
-    // Always deregister first: closing the descriptor without removing the
-    // registration would leave a stale entry shadowing a future reuse of
-    // this fd number in the loop registry.
-    (void)loop_.RemoveFd(exec_read_fd);
-    if (pump.has_value()) {
-      return exec_status;
-    }
-    if (pump.error().code != ErrorCode::kRecursionLimitExceeded) {
-      // Confirmation never arrived (child stopped before exec, or an epoll
-      // failure): abandon the child.
-      KillProcessGroup(pid);
-      int status = 0;
-      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-      }
-      return std::unexpected(pump.error());
-    }
-    // kRecursionLimitExceeded: no pump can run at this nesting depth; fall
-    // through to the bounded poll so the spawn can still complete.
+  if (!reg.has_value()) {
+    // The reactor cannot watch the confirmation pipe. Fail fast and
+    // propagate the registration error instead of stalling the reactor
+    // thread on a polling fallback; the unconfirmed child is abandoned.
+    KillAndReapChild(pid);
+    return std::unexpected(reg.error());
   }
-
-  const EventLoop::Deadline deadline = EventLoop::Now() + kExecConfirmTimeout;
-  pollfd pfd{.fd = exec_read_fd, .events = POLLIN, .revents = 0};
-  for (;;) {
-    const auto remaining =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
-                                                               EventLoop::Now())
-            .count();
-    const int wait_ms = remaining > 0 ? static_cast<int>(remaining) + 1 : 0;
-    const int rc = poll(&pfd, 1, wait_ms);
-    if (rc > 0) {
-      const int status = DecodeExecStatus(exec_read_fd);
-      if (status >= 0) {
-        return status;
-      }
-      continue;  // Readable but nothing to read yet; retry.
-    }
-    if (rc < 0 && errno == EINTR) {
-      continue;
-    }
-    KillProcessGroup(pid);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    if (rc == 0) {
-      return Fail(ErrorCode::kTimeout,
-                  "ProcDriver::Spawn timed out awaiting child exec "
-                  "confirmation")
-          .WithSysOrHttpCode(ETIMEDOUT);
-    }
-    const int err = errno;
-    return Fail(ErrorCode::kIoError, std::strerror(err)).WithSysOrHttpCode(err);
+  const Status pump =
+      loop_.RunUntil(probe, EventLoop::Now() + kExecConfirmTimeout);
+  // Always deregister first: closing the descriptor without removing the
+  // registration would leave a stale entry shadowing a future reuse of
+  // this fd number in the loop registry.
+  (void)loop_.RemoveFd(exec_read_fd);
+  if (!pump.has_value()) {
+    // Return an error on either outcome: the child never confirmed within
+    // kExecConfirmTimeout (stopped before exec), or no pump can run at the
+    // current nesting depth (kRecursionLimitExceeded). A bounded nested
+    // pump is the only confirmation path (ADR-0001); the reactor thread
+    // must never block on a poll fallback here. Abandon the child and
+    // propagate the pump error.
+    KillAndReapChild(pid);
+    return std::unexpected(pump.error());
   }
+  return exec_status;
 }
 
 void ProcDriver::DrainStream(OpId op, Stream stream) {

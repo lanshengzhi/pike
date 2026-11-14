@@ -5,11 +5,14 @@
 #include <dirent.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -556,6 +559,59 @@ TEST_CASE("ProcDriver Spawn keeps the reactor responsive while confirming exec")
   REQUIRE(st.has_value());
   CHECK(captured.finished);
   CHECK(captured.outcome.exit_code == 0);
+}
+
+TEST_CASE("ProcDriver spawn fails fast at the nested-pump depth limit and reaps the child") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const long fds_before = CountOpenFds();
+
+  // Descend kMaxPumpDepth nested RunUntil pumps (the ADR-0001 host-bridge
+  // shape). At the bottom the reactor refuses to nest another pump, and a
+  // Spawn attempted there must fail fast with kRecursionLimitExceeded
+  // instead of falling back to a poll that blocks the reactor thread for
+  // up to the exec-confirmation bound.
+  std::function<void(int)> descend = [&](int remaining) {
+    if (remaining == 0) {
+      const auto spawn =
+          procs.Spawn({"/bin/sh", "-c", "sleep 0.2"}, {}, {}, {});
+      REQUIRE(!spawn.has_value());
+      CHECK(spawn.error().code == pike::ErrorCode::kRecursionLimitExceeded);
+
+      // The abandoned child was killed and reaped before Spawn returned,
+      // so this process has no children left. If the pre-setsid kill had
+      // missed its window, the child would still be running or would sit
+      // as an unreaped zombie and waitpid would report it.
+      int status = 0;
+      errno = 0;
+      CHECK(waitpid(-1, &status, WNOHANG) == -1);
+      CHECK(errno == ECHILD);
+      return;
+    }
+    const pike::OpId op = loop.CreateOp();
+    (void)loop.ScheduleTimer(EventLoop::Now(), [&, op, remaining] {
+      descend(remaining - 1);
+      loop.Complete(op);
+    });
+    const pike::Status st = loop.RunUntil(op, EventLoop::Now() + 5s);
+    REQUIRE(st.has_value());
+  };
+  descend(pike::EventLoop::kMaxPumpDepth);
+
+  // The failed spawn leaked no pipe descriptors and no exec-pipe
+  // registration: a stale entry would shadow a reused fd number and make
+  // the next Spawn fail with kAlreadyExists.
+  CHECK(CountOpenFds() == fds_before);
+
+  Captured captured;
+  const auto respawn =
+      procs.Spawn({"/bin/sh", "-c", "exit 0"}, {}, {}, CaptureExit(captured));
+  REQUIRE(respawn.has_value());
+  const pike::Status st = loop.RunUntil(*respawn, EventLoop::Now() + 5s);
+  REQUIRE(st.has_value());
+  CHECK(captured.finished);
+  CHECK(captured.outcome.exit_code == 0);
+  CHECK(CountOpenFds() == fds_before);
 }
 
 TEST_CASE("ProcDriver spawn setup failure leaks no descriptors") {
