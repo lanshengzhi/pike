@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <set>
 #include <unordered_map>
 
@@ -115,7 +116,7 @@ class EventLoop {
 
   struct FdEntry {
     std::uint32_t events;
-    FdCallback callback;
+    std::shared_ptr<FdCallback> callback;
   };
   std::unordered_map<int, FdEntry> fds_;
 };

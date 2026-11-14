@@ -7,7 +7,6 @@
 #include <cerrno>
 #include <cstring>
 #include <utility>
-#include <vector>
 
 namespace pike {
 
@@ -84,7 +83,8 @@ Status EventLoop::RegisterFd(int fd, std::uint32_t epoll_events, FdCallback cb) 
     return Fail(ErrorCode::kIoError, std::strerror(err))
         .WithSysOrHttpCode(err);
   }
-  fds_.emplace(fd, FdEntry{.events = epoll_events, .callback = std::move(cb)});
+  fds_.emplace(fd, FdEntry{.events = epoll_events,
+                            .callback = std::make_shared<FdCallback>(std::move(cb))});
   return Ok();
 }
 
@@ -155,20 +155,15 @@ void EventLoop::DrainTimerFd() {
 }
 
 void EventLoop::FireExpiredTimers() {
-  const Deadline now = Now();
-  // Extract expired timers first, re-arm the timerfd, and only then invoke
-  // callbacks: a callback may start a nested RunUntil pump, which must
-  // observe the re-armed timerfd for the remaining deadlines.
-  std::vector<TimerCallback> due;
-  while (!timers_.empty() && timers_.begin()->deadline <= now) {
+  // Leave all but the current timer in the queue so callbacks can cancel
+  // them and nested pumps can dispatch them, even if already overdue.
+  while (!timers_.empty() && timers_.begin()->deadline <= Now()) {
     auto node = timers_.extract(timers_.begin());
     timer_index_.erase(node.value().id);
-    due.push_back(std::move(node.value().callback));
+    ArmTimerFd();
+    node.value().callback();
   }
   ArmTimerFd();
-  for (TimerCallback& cb : due) {
-    cb();
-  }
 }
 
 int EventLoop::CeilWaitMs(Deadline at) noexcept {
@@ -229,7 +224,9 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
       }
       const auto it = fds_.find(fd);
       if (it != fds_.end()) {
-        it->second.callback(events[i].events);
+        // A callback may remove its own registration while it is running.
+        auto callback = it->second.callback;
+        (*callback)(events[i].events);
       }
     }
   }

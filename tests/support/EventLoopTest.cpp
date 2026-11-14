@@ -320,6 +320,31 @@ TEST_CASE("EventLoop nested RunUntil pumps events inside an active callback") {
   }
 }
 
+TEST_CASE("EventLoop overdue timers remain visible to callbacks and nested pumps") {
+  EventLoop loop;
+  const auto at = EventLoop::Now();
+  const auto inner = loop.CreateOp();
+  const auto outer = loop.CreateOp();
+  std::vector<int> fired;
+  pike::OpId cancelled = 0;
+
+  (void)loop.ScheduleTimer(at, [&] {
+    fired.push_back(1);
+    CHECK(loop.CancelTimer(cancelled));
+    CHECK(loop.RunUntil(inner, EventLoop::Now() + 200ms).has_value());
+    fired.push_back(3);
+    loop.Complete(outer);
+  });
+  cancelled = loop.ScheduleTimer(at, [&] { fired.push_back(99); });
+  (void)loop.ScheduleTimer(at, [&] {
+    fired.push_back(2);
+    loop.Complete(inner);
+  });
+
+  REQUIRE(loop.RunUntil(outer, EventLoop::Now() + 1s).has_value());
+  CHECK(fired == std::vector<int>{1, 2, 3});
+}
+
 TEST_CASE("EventLoop nested pump exceeds maximum recursion depth") {
   EventLoop loop;
   const auto base = EventLoop::Now();
