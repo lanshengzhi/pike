@@ -279,6 +279,62 @@ TEST_CASE("OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, a
   CHECK(messages[3]["content"].get_string() == "alpha\n");
 }
 
+TEST_CASE("OpenAiCompatAdapter: assistant tool calls without text omit content") {
+  pike::EventLoop loop;
+  std::string captured_request;
+  LoopbackHttpServer server{loop, [&](std::string_view request) {
+                              captured_request = std::string{request};
+                              return HttpResponseScript{
+                                  .status = 200,
+                                  .headers = {{"Content-Type", "text/event-stream"}},
+                                  .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{},"
+                                             "\"finish_reason\":\"stop\"}]}\n\n"},
+                              };
+                            }};
+  REQUIRE(server.ok());
+
+  auto created = pike::ai::OpenAiCompatAdapter::Create(
+      loop, {.base_url = server.BaseUrl() + "/v1"});
+  REQUIRE(created.has_value());
+
+  const pike::ai::InferenceRequest request{
+      .model = "gpt-4.1",
+      .messages =
+          {
+              pike::ai::ModelMessage{.role = pike::ai::MessageRole::kUser,
+                                     .content = "read a.txt"},
+              pike::ai::ModelMessage{
+                  .role = pike::ai::MessageRole::kAssistant,
+                  .tool_calls = {pike::ai::ToolCallRef{
+                      .id = "call_read",
+                      .name = "read_file",
+                      .arguments = R"({"path":"a.txt"})",
+                  }}},
+              pike::ai::ModelMessage{.role = pike::ai::MessageRole::kTool,
+                                     .content = "alpha\n",
+                                     .tool_call_id = "call_read"},
+          },
+  };
+  REQUIRE(Collect(*created, request).size() == 1);
+
+  const std::string body = captured_request.substr(captured_request.find("\r\n\r\n") + 4);
+  glz::generic parsed{};
+  REQUIRE(!static_cast<bool>(glz::read_json(parsed, body)));
+
+  const auto& messages = parsed["messages"].get_array();
+  REQUIRE(messages.size() == 3);
+
+  CHECK(messages[1]["role"].get_string() == "assistant");
+  const auto& assistant = messages[1].get_object();
+  CHECK(assistant.find("content") == assistant.end());
+  const auto& calls = messages[1]["tool_calls"].get_array();
+  REQUIRE(calls.size() == 1);
+  CHECK(calls[0]["function"]["name"].get_string() == "read_file");
+
+  // Tool results still carry their content verbatim.
+  CHECK(messages[2]["content"].get_string() == "alpha\n");
+}
+
 TEST_CASE("OpenAiCompatAdapter: router endpoints attach the stable Session Affinity header") {
   pike::EventLoop loop;
   std::vector<std::string> captured_requests;

@@ -126,8 +126,23 @@ Result<WireMessage> SerializeMessage(const ModelMessage& message) {
       std::vector<WireBlock> blocks;
       blocks.reserve(message.blocks.size());
       for (const AssistantBlock& block : message.blocks) {
+        // Anthropic accepts thinking only with the provider-issued signature.
+        // Proxied streams can deliver reasoning without one; replaying it
+        // verbatim makes the next request fail with HTTP 400, so drop it.
+        if (const auto* thinking = std::get_if<ThinkingBlock>(&block);
+            thinking != nullptr && thinking->signature.empty()) {
+          continue;
+        }
         PIKE_ASSIGN_OR_RETURN(WireBlock wire, SerializeAssistantBlock(block));
         blocks.push_back(std::move(wire));
+      }
+      if (blocks.empty()) {
+        if (!message.content.empty()) {
+          return WireMessage{.role = "assistant", .content = message.content};
+        }
+        return Fail(ErrorCode::kInvalidArgument,
+                    "assistant message has no replayable content after "
+                    "dropping thinking blocks without signatures");
       }
       return WireMessage{.role = "assistant", .content = std::move(blocks)};
     }
