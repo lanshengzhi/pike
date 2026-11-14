@@ -27,6 +27,23 @@ include(cmake/CompilerOptions.cmake)
 include(cmake/Dependencies.cmake)
 include(cmake/ArchitectureBoundary.cmake)
 
+# ---- T09 SQLite Amalgamation (C library, no upstream CMake project) ----
+add_library(pike_sqlite3 STATIC
+  "${sqlite3_amalgamation_SOURCE_DIR}/sqlite3.c"
+)
+target_include_directories(pike_sqlite3
+  PUBLIC
+    "${sqlite3_amalgamation_SOURCE_DIR}"
+)
+target_compile_definitions(pike_sqlite3
+  PRIVATE
+    SQLITE_THREADSAFE=0
+    SQLITE_OMIT_LOAD_EXTENSION
+    SQLITE_DQS=0
+)
+# Third-party C amalgamation: suppress its unavoidable warning volume.
+target_compile_options(pike_sqlite3 PRIVATE -w)
+
 # ---- Core Support Library (pike_support) ----
 add_library(pike_support STATIC
   src/support/Result.cpp
@@ -89,6 +106,9 @@ target_link_libraries(pike_tools
 
 # ---- Session Layer (pike_session): conversation records, context compilation ----
 add_library(pike_session STATIC
+  src/session/ConversationRecord.cpp
+  src/session/ConversationHistory.cpp
+  src/session/JournalWriter.cpp
   src/session/ContextCompiler.cpp
   src/session/TurnEngine.cpp
 )
@@ -101,6 +121,8 @@ target_link_libraries(pike_session
     pike_ai
     pike_tools
     pike_compile_options
+  PRIVATE
+    pike_sqlite3
 )
 
 # ---- Frontend CLI Library (pike_frontend_cli) ----
@@ -108,6 +130,7 @@ add_library(pike_frontend_cli STATIC
   src/frontend/cli/CliApp.cpp
   src/frontend/cli/ModelsCommand.cpp
   src/frontend/cli/PrintMode.cpp
+  src/frontend/cli/SessionsCommand.cpp
 )
 target_include_directories(pike_frontend_cli
   PUBLIC
@@ -161,7 +184,10 @@ add_executable(pike_tests
   tests/ai/CatalogTest.cpp
   tests/ai/OpenAiCompatAdapterTest.cpp
   tests/session/ContextCompilerTest.cpp
+  tests/session/ConversationHistoryTest.cpp
+  tests/session/JournalWriterTest.cpp
   tests/session/TurnEngineTest.cpp
+  tests/cli/SessionResumeE2ETest.cpp
   tests/tools/ToolPipelineTest.cpp
   tests/tools/McpProtocolTest.cpp
   tests/tools/McpStdioClientTest.cpp

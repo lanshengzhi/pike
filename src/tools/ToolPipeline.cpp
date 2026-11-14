@@ -176,12 +176,49 @@ bool IsWithinRoot(std::string_view path, std::string_view root) {
          path[root.size()] == '/';
 }
 
-pike::Result<std::string> ReadWholeFile(const std::string& path, std::size_t max_bytes) {
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+pike::Result<int> OpenRegularFile(const std::string& path,
+                                  std::string_view display_path) {
+  // stat() before open rejects FIFOs, sockets, devices and directories with a
+  // structured error instead of entering the reactor (where a non-blocking
+  // read of, say, a FIFO with a live writer can spin 0ms timers forever).
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0) {
+    return pike::Fail(pike::ErrorCode::kNotFound,
+                      "cannot open '" + std::string{display_path} + "': " +
+                          std::strerror(errno));
+  }
+  if (!S_ISREG(st.st_mode)) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "cannot open '" + std::string{display_path} +
+                          "': not a regular file");
+  }
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) {
     return pike::Fail(pike::ErrorCode::kNotFound,
-                      "cannot open '" + path + "': " + std::strerror(errno));
+                      "cannot open '" + std::string{display_path} + "': " +
+                          std::strerror(errno));
   }
+  // fstat() after open closes the stat/open race: the path could have been
+  // swapped for a special file between the two calls.
+  struct stat opened {};
+  if (::fstat(fd, &opened) != 0) {
+    const int saved = errno;
+    ::close(fd);
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "cannot stat '" + std::string{display_path} + "': " +
+                          std::strerror(saved));
+  }
+  if (!S_ISREG(opened.st_mode)) {
+    ::close(fd);
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "cannot open '" + std::string{display_path} +
+                          "': not a regular file");
+  }
+  return fd;
+}
+
+pike::Result<std::string> ReadWholeFile(const std::string& path, std::size_t max_bytes) {
+  PIKE_ASSIGN_OR_RETURN(const int fd, OpenRegularFile(path, path));
   std::string data;
   char buffer[16384];
   bool truncated = false;
@@ -472,16 +509,14 @@ void ExecuteReadGroup(
     tasks.push_back(task);
     const ReadFileArgs& args = std::get<ReadFileArgs>(task->call->args);
     notify(task->call->request, ToolPipeline::ExecutionPhase::kStarted);
-    task->fd = ::open(task->call->resolved_path.c_str(),
-                      O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (task->fd < 0) {
-      task->error =
-          pike::MakeError(pike::ErrorCode::kNotFound,
-                          "cannot open '" + args.path +
-                              "': " + std::strerror(errno));
+    const pike::Result<int> opened =
+        OpenRegularFile(task->call->resolved_path, args.path);
+    if (!opened.has_value()) {
+      task->error = opened.error();
       finish(task);
       continue;
     }
+    task->fd = *opened;
     schedule_next(task);
   }
 

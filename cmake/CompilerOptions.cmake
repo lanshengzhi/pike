@@ -1,6 +1,9 @@
 # Enforce -fno-exceptions -fno-rtti across all targets (including FetchContent deps)
 # so ABI and binary invariants hold everywhere.
-add_compile_options(-fno-exceptions -fno-rtti)
+add_compile_options(
+  $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
+  $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
+)
 
 find_program(PIKE_LLD_PROGRAM ld.lld)
 if(PIKE_LLD_PROGRAM)

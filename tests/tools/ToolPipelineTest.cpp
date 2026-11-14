@@ -4,11 +4,16 @@
 #include <pike/tools/ToolPipeline.hpp>
 
 #include <cstdlib>
+#include <chrono>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace {
@@ -271,6 +276,63 @@ TEST_CASE("ToolPipeline read_file: full content, line offsets, and limits") {
         RunOne(pipeline, "c6", "read_file", R"({"path":"missing.txt"})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kNotFound);
+  }
+}
+
+TEST_CASE("ToolPipeline read_file: non-regular files are rejected with a structured error") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("a FIFO with a live writer fails immediately instead of spinning") {
+    const std::string fifo = JoinPath(workspace.Path(), "pipe.fifo");
+    REQUIRE(::mkfifo(fifo.c_str(), 0644) == 0);
+    // A live reader+writer pair makes a naive O_NONBLOCK read report EAGAIN
+    // forever, so the old executor spun 0ms timers until the 30s deadline.
+    const int reader = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    REQUIRE(reader >= 0);
+    const int writer = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    REQUIRE(writer >= 0);
+    const auto started = std::chrono::steady_clock::now();
+    const ToolOutcome outcome =
+        RunOne(pipeline, "fifo", "read_file", R"({"path":"pipe.fifo"})");
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    REQUIRE(::close(writer) == 0);
+    REQUIRE(::close(reader) == 0);
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
+    CHECK(elapsed < std::chrono::seconds{5});
+  }
+
+  SUBCASE("a directory is rejected as a non-regular file") {
+    REQUIRE(::mkdir(JoinPath(workspace.Path(), "dir").c_str(), 0755) == 0);
+    const ToolOutcome outcome =
+        RunOne(pipeline, "dir", "read_file", R"({"path":"dir"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
+  }
+
+  SUBCASE("a unix socket is rejected as a non-regular file") {
+    const std::string path = JoinPath(workspace.Path(), "sock");
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(fd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    REQUIRE(path.size() < sizeof(addr.sun_path));
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    REQUIRE(::bind(fd, reinterpret_cast<const sockaddr*>(&addr),
+                   sizeof(addr)) == 0);
+    const ToolOutcome outcome =
+        RunOne(pipeline, "sock", "read_file", R"({"path":"sock"})");
+    REQUIRE(::close(fd) == 0);
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
   }
 }
 
