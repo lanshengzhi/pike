@@ -12,15 +12,28 @@ namespace pike::ai {
 // Deterministic Provider Adapter that replays a recorded OpenAI SSE stream
 // through the real SseParser + OpenAiStreamDecoder, or emits scripted events,
 // then optionally fails with a structured terminal error.
-struct MockScript {
+struct MockTurn {
   std::string sse_replay{};           // Recorded SSE bytes (takes precedence).
   std::vector<StreamEvent> events{};  // Scripted events when sse_replay is empty.
   std::optional<pike::Error> terminal_error{};
 };
 
+struct MockScript {
+  std::string sse_replay{};           // Recorded SSE bytes (takes precedence).
+  std::vector<StreamEvent> events{};  // Scripted events when sse_replay is empty.
+  std::optional<pike::Error> terminal_error{};
+  // When non-empty, each Stream() call consumes the next turn in order and
+  // the flat fields above are ignored (single-turn scripts leave this empty).
+  std::vector<MockTurn> turns{};
+};
+
 // Builds a MockScript from the environment:
 //   PIKE_MOCK_SSE=<path>           replay a recorded .sse fixture
-//   PIKE_MOCK_ERROR=<Code[:msg]>   terminal structured error (Code = ErrorCodeName)
+//   PIKE_MOCK_SSE_DIR=<dir>        replay dir/turn-0.sse, dir/turn-1.sse, ...
+//                                  as one turn per Stream() call (conflicts
+//                                  with PIKE_MOCK_SSE)
+//   PIKE_MOCK_ERROR=<Code[:msg]>   terminal structured error (Code = ErrorCodeName);
+//                                  with a turn directory it fails the last turn
 //   (neither set)                   canned deterministic greeting
 [[nodiscard]] pike::Result<MockScript> MockScriptFromEnv();
 
@@ -31,8 +44,17 @@ class MockAdapter final : public ProviderAdapter {
   [[nodiscard]] pike::Result<void> Stream(const InferenceRequest& request,
                                           EventCallback on_event) override;
 
+  // Every request received so far, in call order. Lets tests verify the
+  // Tool Pipeline feedback (tool messages appended between turns).
+  [[nodiscard]] const std::vector<InferenceRequest>& Requests() const noexcept;
+
  private:
+  [[nodiscard]] pike::Result<void> StreamOne(const MockTurn& turn,
+                                             EventCallback& on_event);
+
   MockScript script_;
+  std::size_t next_turn_{0};
+  std::vector<InferenceRequest> requests_;
 };
 
 }  // namespace pike::ai

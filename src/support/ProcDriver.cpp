@@ -258,6 +258,15 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
       fcntl(STDERR_FILENO, F_SETFL, err_flags & ~O_NONBLOCK);
     }
     setsid();
+    if (config.working_directory.has_value()) {
+      if (chdir(config.working_directory->c_str()) != 0) {
+        const int chdir_errno = errno;
+        const ssize_t ignored =
+            write(exec_pipe.write_fd, &chdir_errno, sizeof(chdir_errno));
+        (void)ignored;
+        _exit(127);
+      }
+    }
     execvp(argv_ptrs[0], argv_ptrs.data());
     const int exec_errno = errno;
     const ssize_t ignored =
