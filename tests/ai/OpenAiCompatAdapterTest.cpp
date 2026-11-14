@@ -198,6 +198,87 @@ TEST_CASE("OpenAiCompatAdapter: reassembles indexed tool-call argument fragments
   CHECK(std::get<StreamFinished>(events[4]).reason == FinishReason::kToolCalls);
 }
 
+TEST_CASE("OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, and tool results") {
+  pike::EventLoop loop;
+  std::string captured_request;
+  LoopbackHttpServer server{loop, [&](std::string_view request) {
+                              captured_request = std::string{request};
+                              return HttpResponseScript{
+                                  .status = 200,
+                                  .headers = {{"Content-Type", "text/event-stream"}},
+                                  .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{},"
+                                             "\"finish_reason\":\"stop\"}]}\n\n"},
+                              };
+                            }};
+  REQUIRE(server.ok());
+
+  auto created = pike::ai::OpenAiCompatAdapter::Create(
+      loop, {.base_url = server.BaseUrl() + "/v1"});
+  REQUIRE(created.has_value());
+
+  const pike::ai::InferenceRequest request{
+      .model = "gpt-4.1",
+      .system = "You are pike.",
+      .messages =
+          {
+              pike::ai::ModelMessage{.role = pike::ai::MessageRole::kUser,
+                                     .content = "read a.txt"},
+              pike::ai::ModelMessage{
+                  .role = pike::ai::MessageRole::kAssistant,
+                  .content = "Reading.",
+                  .tool_calls = {pike::ai::ToolCallRef{
+                      .id = "call_read",
+                      .name = "read_file",
+                      .arguments = R"({"path":"a.txt"})",
+                  }}},
+              pike::ai::ModelMessage{.role = pike::ai::MessageRole::kTool,
+                                     .content = "alpha\n",
+                                     .tool_call_id = "call_read"},
+          },
+      .tools = {pike::ai::ToolSchema{
+          .name = "read_file",
+          .description = "Read a workspace file.",
+          .parameters_json =
+              R"({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false})",
+      }},
+  };
+  REQUIRE(Collect(*created, request).size() == 1);
+
+  const std::string body = captured_request.substr(captured_request.find("\r\n\r\n") + 4);
+  glz::generic parsed{};
+  REQUIRE(!static_cast<bool>(glz::read_json(parsed, body)));
+
+  const auto& tools = parsed["tools"].get_array();
+  REQUIRE(tools.size() == 1);
+  CHECK(tools[0]["type"].get_string() == "function");
+  CHECK(tools[0]["function"]["name"].get_string() == "read_file");
+  CHECK(tools[0]["function"]["description"].get_string() ==
+        "Read a workspace file.");
+  const auto& parameters = tools[0]["function"]["parameters"];
+  CHECK(parameters["type"].get_string() == "object");
+  CHECK(parameters["required"].get_array()[0].get_string() == "path");
+  CHECK(parameters["additionalProperties"].get_boolean() == false);
+
+  const auto& messages = parsed["messages"].get_array();
+  REQUIRE(messages.size() == 4);
+  CHECK(messages[0]["role"].get_string() == "system");
+  CHECK(messages[1]["role"].get_string() == "user");
+
+  CHECK(messages[2]["role"].get_string() == "assistant");
+  CHECK(messages[2]["content"].get_string() == "Reading.");
+  const auto& calls = messages[2]["tool_calls"].get_array();
+  REQUIRE(calls.size() == 1);
+  CHECK(calls[0]["id"].get_string() == "call_read");
+  CHECK(calls[0]["type"].get_string() == "function");
+  CHECK(calls[0]["function"]["name"].get_string() == "read_file");
+  CHECK(calls[0]["function"]["arguments"].get_string() ==
+        R"({"path":"a.txt"})");
+
+  CHECK(messages[3]["role"].get_string() == "tool");
+  CHECK(messages[3]["tool_call_id"].get_string() == "call_read");
+  CHECK(messages[3]["content"].get_string() == "alpha\n");
+}
+
 TEST_CASE("OpenAiCompatAdapter: router endpoints attach the stable Session Affinity header") {
   pike::EventLoop loop;
   std::vector<std::string> captured_requests;

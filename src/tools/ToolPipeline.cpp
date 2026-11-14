@@ -11,11 +11,16 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits.h>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -74,7 +79,29 @@ const ToolSpec* FindTool(std::string_view name) {
   return nullptr;
 }
 
-// ---- Argument structs (glaze-tolerant: unknown keys ignored) ----------------
+// ---- Argument structs -------------------------------------------------------
+// Wire structs keep required strings optional so a missing field is distinct
+// from an explicitly empty value (write_file with no `content` must never
+// truncate a file). Unknown keys are schema violations.
+
+struct ReadFileWire {
+  std::optional<std::string> path{};
+  std::optional<std::uint64_t> offset{};
+  std::optional<std::uint64_t> limit{};
+};
+struct WriteFileWire {
+  std::optional<std::string> path{};
+  std::optional<std::string> content{};
+};
+struct EditFileWire {
+  std::optional<std::string> path{};
+  std::optional<std::string> old_text{};
+  std::optional<std::string> new_text{};
+};
+struct BashWire {
+  std::optional<std::string> command{};
+  std::optional<std::uint64_t> timeout_ms{};
+};
 
 struct ReadFileArgs {
   std::string path{};
@@ -98,50 +125,55 @@ struct BashArgs {
 template <typename T>
 pike::Result<T> ParseArguments(std::string_view tool, std::string_view arguments) {
   T parsed{};
-  const auto ec =
-      glz::read<glz::opts{.error_on_unknown_keys = false}>(parsed, arguments);
+  const auto ec = glz::read<glz::opts{.error_on_unknown_keys = true}>(
+      parsed, arguments);
   if (ec) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      std::string{tool} + ": arguments are not valid JSON for the tool schema: " +
-                          glz::format_error(ec, arguments));
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        std::string{tool} +
+            ": arguments are not valid JSON for the tool schema: " +
+            glz::format_error(ec, arguments));
   }
   return parsed;
 }
 
+pike::Error MissingRequired(std::string_view tool, std::string_view field) {
+  return pike::MakeError(
+      pike::ErrorCode::kToolValidationFailed,
+      std::string{tool} + ": missing required string field '" +
+          std::string{field} + "'");
+}
+
 // ---- Filesystem helpers ------------------------------------------------------
 
-// Lexically normalize an absolute path, resolving "." and ".." components
-// without touching the filesystem. ".." at the root is dropped, so the
-// result never escapes the filesystem root.
-std::string LexicalNormalize(std::string_view absolute) {
-  std::vector<std::string_view> components;
-  std::size_t pos = 0;
-  while (pos <= absolute.size()) {
-    const std::size_t slash = absolute.find('/', pos);
-    const std::size_t end = slash == std::string_view::npos ? absolute.size() : slash;
-    const std::string_view component = absolute.substr(pos, end - pos);
-    if (!component.empty() && component != ".") {
-      if (component == "..") {
-        if (!components.empty()) {
-          components.pop_back();
-        }
-      } else {
-        components.push_back(component);
-      }
-    }
-    if (slash == std::string_view::npos) {
-      break;
-    }
-    pos = slash + 1;
+std::string ParentPath(std::string_view absolute) {
+  if (absolute.empty() || absolute == "/") {
+    return "/";
   }
-  std::string normalized = "/";
-  for (std::size_t i = 0; i < components.size(); ++i) {
-    if (i != 0) {
-      normalized += '/';
-    }
-    normalized += components[i];
+  const std::size_t slash = absolute.find_last_of('/');
+  if (slash == std::string_view::npos || slash == 0) {
+    return "/";
   }
-  return normalized;
+  return std::string{absolute.substr(0, slash)};
+}
+
+std::string JoinPath(std::string_view parent, std::string_view child) {
+  if (parent == "/") {
+    return "/" + std::string{child};
+  }
+  return std::string{parent} + "/" + std::string{child};
+}
+
+bool IsWithinRoot(std::string_view path, std::string_view root) {
+  if (root == "/") {
+    return !path.empty() && path.front() == '/';
+  }
+  if (path == root) {
+    return true;
+  }
+  return path.size() > root.size() &&
+         path.compare(0, root.size(), root) == 0 &&
+         path[root.size()] == '/';
 }
 
 pike::Result<std::string> ReadWholeFile(const std::string& path, std::size_t max_bytes) {
@@ -268,19 +300,13 @@ ToolOutcome FailOutcome(const ToolCallRequest& request, pike::Error error,
   return outcome;
 }
 
-ToolOutcome ExecuteReadFile(const ToolCallRequest& request, const ReadFileArgs& args,
-                            const std::string& resolved, std::size_t max_read_bytes) {
-  auto data = ReadWholeFile(resolved, max_read_bytes);
-  if (!data.has_value()) {
-    return FailOutcome(request, std::move(data.error()));
-  }
-
+std::string SelectReadLines(const std::string& data, const ReadFileArgs& args) {
   // Locate line boundaries: line i starts at offsets[i]; a line's slice runs
   // up to and including its terminating newline when one exists.
   std::vector<std::size_t> starts;
   starts.push_back(0);
-  for (std::size_t i = 0; i < data->size(); ++i) {
-    if ((*data)[i] == '\n' && i + 1 < data->size()) {
+  for (std::size_t i = 0; i < data.size(); ++i) {
+    if (data[i] == '\n' && i + 1 < data.size()) {
       starts.push_back(i + 1);
     }
   }
@@ -296,12 +322,185 @@ ToolOutcome ExecuteReadFile(const ToolCallRequest& request, const ReadFileArgs& 
     // End just past the last selected line's newline, or at EOF when the
     // file has no trailing newline.
     const std::size_t last_line = first - 1 + (count - 1);
-    const std::size_t newline = data->find('\n', starts[last_line]);
+    const std::size_t newline = data.find('\n', starts[last_line]);
     const std::size_t end =
-        newline == std::string::npos ? data->size() : newline + 1;
-    selected = data->substr(begin, end - begin);
+        newline == std::string::npos ? data.size() : newline + 1;
+    selected = data.substr(begin, end - begin);
   }
-  return OkOutcome(request, std::move(selected));
+  return selected;
+}
+
+ToolOutcome ExecuteReadFile(const ToolCallRequest& request, const ReadFileArgs& args,
+                            const std::string& resolved, std::size_t max_read_bytes) {
+  auto data = ReadWholeFile(resolved, max_read_bytes);
+  if (!data.has_value()) {
+    return FailOutcome(request, std::move(data.error()));
+  }
+  return OkOutcome(request, SelectReadLines(*data, args));
+}
+
+// Stage 4 for one read-only group: every read is opened and advanced through
+// reactor-scheduled chunk reads before the group completes, so operations
+// overlap on the single reactor thread without blocking it. The large read in
+// tests deliberately finishes after a tiny read requested later, proving the
+// group is genuinely in flight together rather than a sequential loop.
+void ExecuteReadGroup(
+    pike::EventLoop& loop, const ToolPipeline::Config& config,
+    const std::vector<std::optional<ValidatedCall>>& validated,
+    std::span<const std::size_t> indices, std::vector<ToolOutcome>& outcomes) {
+  if (indices.empty()) {
+    return;
+  }
+  constexpr std::size_t kReadChunkBytes = 16 * 1024;
+
+  struct ReadTask {
+    const ValidatedCall* call{nullptr};
+    std::size_t outcome_index{0};
+    int fd{-1};
+    std::string data{};
+    bool truncated{false};
+    std::optional<pike::Error> error{};
+    pike::OpId timer{0};
+    bool done{false};
+  };
+
+  const pike::OpId group = loop.CreateOp();
+  std::size_t remaining = indices.size();
+  std::vector<std::shared_ptr<ReadTask>> tasks;
+  tasks.reserve(indices.size());
+
+  const auto notify = [&config](const ToolCallRequest& request,
+                                ToolPipeline::ExecutionPhase phase) {
+    if (config.observer) {
+      config.observer(request, phase);
+    }
+  };
+
+  std::function<void(const std::shared_ptr<ReadTask>&)> advance;
+  const auto schedule_next = [&loop, &advance](
+                                 const std::shared_ptr<ReadTask>& task) {
+    task->timer = loop.ScheduleTimerAfter(
+        pike::EventLoop::Milliseconds{0}, [&advance, task] { advance(task); });
+  };
+
+  const auto finish = [&](const std::shared_ptr<ReadTask>& task) {
+    if (task->done) {
+      return;
+    }
+    task->done = true;
+    if (task->fd >= 0) {
+      ::close(task->fd);
+      task->fd = -1;
+    }
+    const ValidatedCall& call = *task->call;
+    const ReadFileArgs& args = std::get<ReadFileArgs>(call.args);
+    if (task->error.has_value()) {
+      outcomes[task->outcome_index] =
+          FailOutcome(call.request, *task->error);
+    } else if (task->truncated) {
+      outcomes[task->outcome_index] = FailOutcome(
+          call.request,
+          pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                          "file '" + args.path +
+                              "' exceeds the readable size limit"));
+    } else {
+      outcomes[task->outcome_index] =
+          OkOutcome(call.request, SelectReadLines(task->data, args));
+    }
+    notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+    if (--remaining == 0) {
+      loop.Complete(group);
+    }
+  };
+
+  advance = [&](const std::shared_ptr<ReadTask>& task) {
+    if (task->done) {
+      return;
+    }
+    const ValidatedCall& call = *task->call;
+    const ReadFileArgs& args = std::get<ReadFileArgs>(call.args);
+    const std::size_t cap = config.max_read_bytes;
+    if (task->data.size() > cap) {
+      task->truncated = true;
+      finish(task);
+      return;
+    }
+    const std::size_t room =
+        std::min<std::size_t>(kReadChunkBytes, cap + 1 - task->data.size());
+    char buffer[kReadChunkBytes];
+    const ssize_t n = ::read(task->fd, buffer, room);
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+        schedule_next(task);
+        return;
+      }
+      task->error =
+          pike::MakeError(pike::ErrorCode::kIoError,
+                          "cannot read '" + args.path +
+                              "': " + std::strerror(errno));
+      finish(task);
+      return;
+    }
+    if (n == 0) {
+      if (task->data.size() > cap) {
+        task->truncated = true;
+      }
+      finish(task);
+      return;
+    }
+    task->data.append(buffer, static_cast<std::size_t>(n));
+    if (task->data.size() > cap) {
+      task->truncated = true;
+      finish(task);
+      return;
+    }
+    schedule_next(task);
+  };
+
+  for (const std::size_t index : indices) {
+    auto task = std::make_shared<ReadTask>();
+    task->call = &*validated[index];
+    task->outcome_index = index;
+    tasks.push_back(task);
+    const ReadFileArgs& args = std::get<ReadFileArgs>(task->call->args);
+    notify(task->call->request, ToolPipeline::ExecutionPhase::kStarted);
+    task->fd = ::open(task->call->resolved_path.c_str(),
+                      O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (task->fd < 0) {
+      task->error =
+          pike::MakeError(pike::ErrorCode::kNotFound,
+                          "cannot open '" + args.path +
+                              "': " + std::strerror(errno));
+      finish(task);
+      continue;
+    }
+    schedule_next(task);
+  }
+
+  if (remaining == 0) {
+    loop.Complete(group);
+  }
+  const pike::Status pumped = loop.RunUntil(
+      group, pike::EventLoop::Now() + std::chrono::seconds{30});
+  if (!pumped.has_value()) {
+    for (const auto& task : tasks) {
+      if (task->done) {
+        continue;
+      }
+      task->done = true;
+      if (task->timer != 0) {
+        (void)loop.CancelTimer(task->timer);
+        task->timer = 0;
+      }
+      if (task->fd >= 0) {
+        ::close(task->fd);
+        task->fd = -1;
+      }
+      outcomes[task->outcome_index] =
+          FailOutcome(task->call->request, pumped.error());
+      notify(task->call->request, ToolPipeline::ExecutionPhase::kFinished);
+    }
+  }
 }
 
 ToolOutcome ExecuteWriteFile(const ToolCallRequest& request, const WriteFileArgs& args,
@@ -456,24 +655,88 @@ struct ToolPipeline::Impl {
     config.workspace_root = resolved;
   }
 
-  // Resolve a tool-supplied path against the workspace and verify it stays
-  // inside. Authorize stage.
+  // Resolve a tool-supplied path against the workspace with POSIX symlink
+  // semantics: existing components are canonicalized through realpath while
+  // '..' still applies to the resolved parent, and a missing tail is appended
+  // lexically. The final canonical path must stay inside the workspace.
+  // Authorize stage.
   pike::Result<std::string> ResolveInWorkspace(const std::string& path) const {
-    std::string candidate;
-    if (!path.empty() && path.front() == '/') {
-      candidate = LexicalNormalize(path);
-    } else {
-      candidate = LexicalNormalize(config.workspace_root + "/" + path);
-    }
     const std::string& root = config.workspace_root;
-    if (candidate != root && candidate.compare(0, root.size() + 1, root + "/") != 0) {
+    std::string current = path.starts_with('/') ? "/" : root;
+    std::string_view rest = path;
+    if (path.starts_with('/')) {
+      const std::size_t first = path.find_first_not_of('/');
+      rest = first == std::string::npos ? std::string_view{}
+                                        : std::string_view{path}.substr(first);
+    }
+
+    std::vector<std::string> pending;
+    bool missing = false;
+    std::size_t pos = 0;
+    while (pos <= rest.size()) {
+      const std::size_t slash = rest.find('/', pos);
+      const std::size_t end =
+          slash == std::string_view::npos ? rest.size() : slash;
+      const std::string_view component = rest.substr(pos, end - pos);
+      pos = slash == std::string_view::npos ? rest.size() + 1 : slash + 1;
+      if (component.empty() || component == ".") {
+        continue;
+      }
+      if (component == "..") {
+        if (missing) {
+          if (!pending.empty()) {
+            pending.pop_back();
+          } else {
+            current = ParentPath(current);
+          }
+        } else {
+          current = ParentPath(current);
+        }
+        continue;
+      }
+      if (missing) {
+        pending.emplace_back(component);
+        continue;
+      }
+
+      const std::string next = JoinPath(current, component);
+      struct stat st {};
+      if (::lstat(next.c_str(), &st) == 0) {
+        if (S_ISLNK(st.st_mode)) {
+          char resolved[PATH_MAX];
+          if (::realpath(next.c_str(), resolved) == nullptr) {
+            return pike::Fail(
+                pike::ErrorCode::kInvalidArgument,
+                "path '" + path +
+                    "' contains a dangling or unresolvable symlink");
+          }
+          current = resolved;
+        } else {
+          current = next;
+        }
+      } else if (errno == ENOENT) {
+        missing = true;
+        pending.emplace_back(component);
+      } else {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "cannot resolve path '" + path + "': " + std::strerror(errno));
+      }
+    }
+
+    for (const std::string& component : pending) {
+      current = JoinPath(current, component);
+    }
+    if (!IsWithinRoot(current, root)) {
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
                         "path '" + path + "' escapes the workspace root");
     }
-    return candidate;
+    return current;
   }
 
-  // Validate one call: parse arguments and check schema constraints.
+  // Validate one call: parse arguments and check schema constraints. A
+  // missing required field is reported distinctly from an explicit empty
+  // value; write_file content may be empty but must be present.
   pike::Result<ValidatedCall> Validate(const ToolCallRequest& call) const {
     const ToolSpec* spec = FindTool(call.name);
     if (spec == nullptr) {
@@ -483,55 +746,87 @@ struct ToolPipeline::Impl {
     ValidatedCall validated{.request = call, .spec = spec, .args = ReadFileArgs{}};
     switch (spec->kind) {
       case ToolKind::kReadFile: {
-        PIKE_ASSIGN_OR_RETURN(auto args, (ParseArguments<ReadFileArgs>(call.name, call.arguments)));
-        if (args.path.empty()) {
+        PIKE_ASSIGN_OR_RETURN(
+            auto wire, (ParseArguments<ReadFileWire>(call.name, call.arguments)));
+        if (!wire.path.has_value()) {
+          return std::unexpected(MissingRequired(call.name, "path"));
+        }
+        if (wire.path->empty()) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                             "read_file: path must be a non-empty string");
         }
-        if (args.offset.has_value() && *args.offset == 0) {
+        if (wire.offset.has_value() && *wire.offset == 0) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                             "read_file: offset must be >= 1");
         }
-        if (args.limit.has_value() && *args.limit == 0) {
+        if (wire.limit.has_value() && *wire.limit == 0) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                             "read_file: limit must be >= 1");
         }
-        validated.args = std::move(args);
+        validated.args = ReadFileArgs{.path = std::move(*wire.path),
+                                      .offset = wire.offset,
+                                      .limit = wire.limit};
         break;
       }
       case ToolKind::kWriteFile: {
-        PIKE_ASSIGN_OR_RETURN(auto args, (ParseArguments<WriteFileArgs>(call.name, call.arguments)));
-        if (args.path.empty()) {
+        PIKE_ASSIGN_OR_RETURN(
+            auto wire, (ParseArguments<WriteFileWire>(call.name, call.arguments)));
+        if (!wire.path.has_value()) {
+          return std::unexpected(MissingRequired(call.name, "path"));
+        }
+        if (!wire.content.has_value()) {
+          return std::unexpected(MissingRequired(call.name, "content"));
+        }
+        if (wire.path->empty()) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                             "write_file: path must be a non-empty string");
         }
-        validated.args = std::move(args);
+        validated.args = WriteFileArgs{.path = std::move(*wire.path),
+                                       .content = std::move(*wire.content)};
         break;
       }
       case ToolKind::kEditFile: {
-        PIKE_ASSIGN_OR_RETURN(auto args, (ParseArguments<EditFileArgs>(call.name, call.arguments)));
-        if (args.path.empty()) {
+        PIKE_ASSIGN_OR_RETURN(
+            auto wire, (ParseArguments<EditFileWire>(call.name, call.arguments)));
+        if (!wire.path.has_value()) {
+          return std::unexpected(MissingRequired(call.name, "path"));
+        }
+        if (!wire.old_text.has_value()) {
+          return std::unexpected(MissingRequired(call.name, "old_text"));
+        }
+        if (!wire.new_text.has_value()) {
+          return std::unexpected(MissingRequired(call.name, "new_text"));
+        }
+        if (wire.path->empty()) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                             "edit_file: path must be a non-empty string");
         }
-        if (args.old_text.empty()) {
+        if (wire.old_text->empty()) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                             "edit_file: old_text must be non-empty");
         }
-        validated.args = std::move(args);
+        validated.args =
+            EditFileArgs{.path = std::move(*wire.path),
+                         .old_text = std::move(*wire.old_text),
+                         .new_text = std::move(*wire.new_text)};
         break;
       }
       case ToolKind::kBash: {
-        PIKE_ASSIGN_OR_RETURN(auto args, (ParseArguments<BashArgs>(call.name, call.arguments)));
-        if (args.command.empty()) {
+        PIKE_ASSIGN_OR_RETURN(
+            auto wire, (ParseArguments<BashWire>(call.name, call.arguments)));
+        if (!wire.command.has_value()) {
+          return std::unexpected(MissingRequired(call.name, "command"));
+        }
+        if (wire.command->empty()) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                             "bash: command must be a non-empty string");
         }
-        if (args.timeout_ms.has_value() && *args.timeout_ms == 0) {
+        if (wire.timeout_ms.has_value() && *wire.timeout_ms == 0) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                             "bash: timeout_ms must be >= 1");
         }
-        validated.args = std::move(args);
+        validated.args = BashArgs{.command = std::move(*wire.command),
+                                  .timeout_ms = wire.timeout_ms};
         break;
       }
     }
@@ -634,28 +929,46 @@ std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> 
 
   // Stage 4 (Execute).
   auto execute_one = [this](const ValidatedCall& call) -> ToolOutcome {
-    switch (call.spec->kind) {
-      case ToolKind::kReadFile:
-        return ExecuteReadFile(call.request, std::get<ReadFileArgs>(call.args),
-                               call.resolved_path, impl_->config.max_read_bytes);
-      case ToolKind::kWriteFile:
-        return ExecuteWriteFile(call.request, std::get<WriteFileArgs>(call.args),
-                                call.resolved_path);
-      case ToolKind::kEditFile:
-        return ExecuteEditFile(call.request, std::get<EditFileArgs>(call.args),
-                               call.resolved_path, impl_->config.max_read_bytes);
-      case ToolKind::kBash:
-        return ExecuteBash(call.request, std::get<BashArgs>(call.args),
-                           impl_->config, impl_->procs, impl_->loop);
+    if (impl_->config.observer) {
+      impl_->config.observer(call.request,
+                             ToolPipeline::ExecutionPhase::kStarted);
     }
-    return FailOutcome(call.request, pike::MakeError(pike::ErrorCode::kInternal,
-                                                     "unreachable tool kind"));
+    ToolOutcome outcome = [&]() -> ToolOutcome {
+      switch (call.spec->kind) {
+        case ToolKind::kReadFile:
+          return ExecuteReadFile(call.request, std::get<ReadFileArgs>(call.args),
+                                 call.resolved_path,
+                                 impl_->config.max_read_bytes);
+        case ToolKind::kWriteFile:
+          return ExecuteWriteFile(call.request,
+                                  std::get<WriteFileArgs>(call.args),
+                                  call.resolved_path);
+        case ToolKind::kEditFile:
+          return ExecuteEditFile(call.request, std::get<EditFileArgs>(call.args),
+                                 call.resolved_path,
+                                 impl_->config.max_read_bytes);
+        case ToolKind::kBash:
+          return ExecuteBash(call.request, std::get<BashArgs>(call.args),
+                             impl_->config, impl_->procs, impl_->loop);
+      }
+      return FailOutcome(
+          call.request,
+          pike::MakeError(pike::ErrorCode::kInternal, "unreachable tool kind"));
+    }();
+    if (impl_->config.observer) {
+      impl_->config.observer(call.request,
+                             ToolPipeline::ExecutionPhase::kFinished);
+    }
+    return outcome;
   };
   for (const Step& step : schedule) {
     if (step.kind == StepKind::kReadGroup) {
+      std::vector<std::size_t> group;
+      group.reserve(step.end - step.begin);
       for (std::size_t i = step.begin; i < step.end; ++i) {
-        outcomes[i] = execute_one(*validated[i]);
+        group.push_back(i);
       }
+      ExecuteReadGroup(impl_->loop, impl_->config, validated, group, outcomes);
     } else {
       outcomes[step.begin] = execute_one(*validated[step.begin]);
     }

@@ -16,6 +16,8 @@ namespace {
 
 // ---- Anthropic Messages API request wire shapes (write-only) ----
 
+namespace anthropic_wire {
+
 struct WireTextBlock {
   std::string type{"text"};
   std::string text{};
@@ -65,6 +67,10 @@ struct WireRequest {
   std::optional<std::vector<WireTool>> tools{};
   bool stream{true};
 };
+
+}
+
+using namespace anthropic_wire;
 
 Result<WireBlock> SerializeAssistantBlock(const AssistantBlock& block) {
   if (const auto* text = std::get_if<TextBlock>(&block)) {
