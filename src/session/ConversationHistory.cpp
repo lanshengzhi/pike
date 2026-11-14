@@ -14,12 +14,43 @@ namespace pike::session {
 ConversationHistory::ConversationHistory(std::string session_id)
     : session_id_(std::move(session_id)) {}
 
+ConversationHistory::ConversationHistory(ConversationHistory&& other) noexcept
+    : session_id_(std::move(other.session_id_)),
+      active_cursor_(std::move(other.active_cursor_)),
+      entries_(std::move(other.entries_)),
+      journal_(std::exchange(other.journal_, nullptr)),
+      pending_title_(std::move(other.pending_title_)),
+      session_committed_(std::exchange(other.session_committed_, false)) {
+  other.session_id_.clear();
+  other.active_cursor_.clear();
+  other.entries_.clear();
+  other.pending_title_.clear();
+}
+
+ConversationHistory& ConversationHistory::operator=(
+    ConversationHistory&& other) noexcept {
+  if (this != &other) {
+    session_id_ = std::move(other.session_id_);
+    active_cursor_ = std::move(other.active_cursor_);
+    entries_ = std::move(other.entries_);
+    journal_ = std::exchange(other.journal_, nullptr);
+    pending_title_ = std::move(other.pending_title_);
+    session_committed_ = std::exchange(other.session_committed_, false);
+    other.session_id_.clear();
+    other.active_cursor_.clear();
+    other.entries_.clear();
+    other.pending_title_.clear();
+  }
+  return *this;
+}
+
 Result<ConversationHistory> ConversationHistory::Create(
     JournalWriter& journal, std::string_view title) {
-  PIKE_ASSIGN_OR_RETURN(std::string session_id,
-                        journal.CreateSession(title));
-  ConversationHistory history{std::move(session_id)};
+  // Defer the durable session row until the first record commits so a run
+  // that aborts early never leaves an empty, listable session behind.
+  ConversationHistory history{detail::GenerateId("s-")};
   history.journal_ = &journal;
+  history.pending_title_ = std::string{title};
   return history;
 }
 
@@ -29,6 +60,7 @@ Result<ConversationHistory> ConversationHistory::Load(
                         journal.LoadSession(session_id));
   ConversationHistory history{snapshot.summary.session_id};
   history.journal_ = &journal;
+  history.session_committed_ = true;
   history.active_cursor_ = snapshot.summary.active_record_id;
   history.entries_.reserve(snapshot.records.size());
   for (StoredRecord& stored : snapshot.records) {
@@ -44,8 +76,16 @@ Result<ConversationHistory> ConversationHistory::Load(
 Result<std::string> ConversationHistory::Append(ConversationRecord record) {
   std::string id;
   if (journal_ != nullptr) {
-    PIKE_ASSIGN_OR_RETURN(
-        id, journal_->Append(session_id_, active_cursor_, record));
+    if (!session_committed_) {
+      PIKE_ASSIGN_OR_RETURN(
+          id, journal_->CreateSessionWithRecord(session_id_, pending_title_,
+                                                record));
+      session_committed_ = true;
+      pending_title_.clear();
+    } else {
+      PIKE_ASSIGN_OR_RETURN(
+          id, journal_->Append(session_id_, active_cursor_, record));
+    }
   } else {
     id = detail::GenerateId("r-");
   }
@@ -87,8 +127,8 @@ const HistoryEntry* ConversationHistory::Find(
   return nullptr;
 }
 
-std::vector<std::string> ConversationHistory::LineageIds() const {
-  std::vector<std::string> ids;
+Lineage ConversationHistory::LineageIds() const {
+  Lineage ids;
   std::string cursor = active_cursor_;
   while (!cursor.empty() && ids.size() <= entries_.size()) {
     const HistoryEntry* entry = Find(cursor);
@@ -104,7 +144,7 @@ std::vector<std::string> ConversationHistory::LineageIds() const {
 
 std::vector<ConversationRecord> ConversationHistory::ActiveRecords() const {
   std::vector<ConversationRecord> records;
-  for (const std::string& id : LineageIds()) {
+  for (const RecordId& id : LineageIds()) {
     const HistoryEntry* entry = Find(id);
     if (entry != nullptr) {
       records.push_back(entry->record);

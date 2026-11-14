@@ -1,116 +1,18 @@
 #include <doctest/doctest.h>
 
-#include <atomic>
+#include "PikeE2ERunner.hpp"
+
 #include <cstdio>
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
-#include <utility>
 #include <vector>
 
 namespace {
 
-struct RunResult {
-  int exit_code{-1};
-  std::string stdout_text{};
-  std::string stderr_text{};
-};
-
-std::string ReadAll(int fd) {
-  std::string out;
-  char buf[4096];
-  while (const ssize_t n = ::read(fd, buf, sizeof(buf))) {
-    if (n < 0) {
-      break;
-    }
-    out.append(buf, static_cast<std::size_t>(n));
-  }
-  return out;
-}
-
-std::string AutoSessionDbPath() {
-  static std::atomic<unsigned> counter{0};
-  return "/tmp/pike-models-e2e-session-" + std::to_string(::getpid()) + "-" +
-         std::to_string(counter.fetch_add(1, std::memory_order_relaxed)) +
-         ".db";
-}
-
-// Spawns the real pike binary with an exact environment (no inheritance).
-// Unless the caller provides PIKE_SESSION_DB, an isolated temporary journal
-// keeps session persistence out of the test's fake HOME.
-RunResult RunPike(const std::vector<std::string>& args,
-                  const std::vector<std::string>& env) {
-  int out_pipe[2];
-  int err_pipe[2];
-  if (::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0) {
-    return {.exit_code = -1};
-  }
-
-  bool has_session_db = false;
-  for (const std::string& entry : env) {
-    if (entry.starts_with("PIKE_SESSION_DB=")) {
-      has_session_db = true;
-      break;
-    }
-  }
-  std::vector<std::string> child_env = env;
-  std::string auto_db;
-  if (!has_session_db) {
-    auto_db = AutoSessionDbPath();
-    child_env.push_back("PIKE_SESSION_DB=" + auto_db);
-  }
-
-  const pid_t pid = ::fork();
-  if (pid == 0) {
-    ::dup2(out_pipe[1], STDOUT_FILENO);
-    ::dup2(err_pipe[1], STDERR_FILENO);
-    ::close(out_pipe[0]);
-    ::close(out_pipe[1]);
-    ::close(err_pipe[0]);
-    ::close(err_pipe[1]);
-
-    std::vector<std::string> argv_storage;
-    argv_storage.push_back(PIKE_E2E_PIKE_BIN);
-    argv_storage.insert(argv_storage.end(), args.begin(), args.end());
-    std::vector<char*> argv;
-    argv.reserve(argv_storage.size() + 1);
-    for (auto& s : argv_storage) {
-      argv.push_back(s.data());
-    }
-    argv.push_back(nullptr);
-
-    std::vector<char*> envp;
-    envp.reserve(child_env.size() + 1);
-    for (auto& s : child_env) {
-      envp.push_back(const_cast<char*>(s.data()));
-    }
-    envp.push_back(nullptr);
-
-    ::execve(PIKE_E2E_PIKE_BIN, argv.data(), envp.data());
-    _exit(127);
-  }
-
-  ::close(out_pipe[1]);
-  ::close(err_pipe[1]);
-  RunResult result;
-  result.stdout_text = ReadAll(out_pipe[0]);
-  result.stderr_text = ReadAll(err_pipe[0]);
-  ::close(out_pipe[0]);
-  ::close(err_pipe[0]);
-
-  int status = 0;
-  if (::waitpid(pid, &status, 0) == pid && WIFEXITED(status)) {
-    result.exit_code = WEXITSTATUS(status);
-  }
-  if (!auto_db.empty()) {
-    std::remove(auto_db.c_str());
-    std::remove((auto_db + "-wal").c_str());
-    std::remove((auto_db + "-shm").c_str());
-  }
-  return result;
-}
+using pike::test::RunPike;
+using pike::test::RunResult;
 
 std::string MakeTempDir(const char* tmpl) {
   std::string path{tmpl};

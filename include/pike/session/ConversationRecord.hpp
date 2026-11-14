@@ -8,6 +8,9 @@
 
 namespace pike::session {
 
+// Stable identity of one Conversation Record within a session.
+using RecordId = std::string;
+
 // One model-requested tool invocation retained in conversation history so a
 // resumed assistant turn can be replayed with its exact tool-call ids.
 struct ToolCallRecord {

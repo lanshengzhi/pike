@@ -1,22 +1,44 @@
 #include <doctest/doctest.h>
 
+#include "pike/session/ConversationHistory.hpp"
 #include "pike/session/JournalWriter.hpp"
 #include "TempSessionDb.hpp"
 
+#include <sqlite3.h>
+
+#include <filesystem>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
 
 using pike::session::AssistantTurnRecord;
+using pike::session::ConversationHistory;
 using pike::session::BranchSummaryRecord;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::ConversationRecord;
+using pike::session::JournalReader;
 using pike::session::JournalWriter;
 using pike::session::ToolCallRecord;
 using pike::session::ToolExecutionRecord;
 using pike::session::UserBashRecord;
 using pike::session::UserPromptRecord;
+
+void SetParent(sqlite3* db, const std::string& record_id,
+               const std::string& parent_id) {
+  sqlite3_stmt* stmt = nullptr;
+  REQUIRE(sqlite3_prepare_v2(db, "UPDATE records SET parent_id = ? WHERE id = ?;",
+                             -1, &stmt, nullptr) == SQLITE_OK);
+  REQUIRE(stmt != nullptr);
+  sqlite3_bind_text(stmt, 1, parent_id.data(),
+                    static_cast<int>(parent_id.size()), SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, record_id.data(),
+                    static_cast<int>(record_id.size()), SQLITE_TRANSIENT);
+  REQUIRE(sqlite3_step(stmt) == SQLITE_DONE);
+  REQUIRE(sqlite3_finalize(stmt) == SQLITE_OK);
+}
 
 }  // namespace
 
@@ -172,4 +194,170 @@ TEST_CASE("JournalWriter: sessions list, active cursor moves, and errors are typ
                                    UserPromptRecord{.text = "x"});
   REQUIRE(!bad_parent.has_value());
   CHECK(bad_parent.error().code == pike::ErrorCode::kNotFound);
+}
+
+TEST_CASE("JournalReader: an absent journal is NotFound and creates no files") {
+  pike::test::TempSessionDb temp;
+  REQUIRE(!temp.path().empty());
+  const std::string path = temp.path();
+
+  auto reader = JournalReader::Open(path);
+  REQUIRE(!reader.has_value());
+  CHECK(reader.error().code == pike::ErrorCode::kNotFound);
+  CHECK(reader.error().message.find("does not exist") != std::string::npos);
+  CHECK(!std::filesystem::exists(path));
+  CHECK(!std::filesystem::exists(path + "-wal"));
+  CHECK(!std::filesystem::exists(path + "-shm"));
+}
+
+TEST_CASE("JournalReader: lists a journal without creating WAL side files") {
+  pike::test::TempSessionDb temp;
+  REQUIRE(!temp.path().empty());
+  const std::string path = temp.path();
+  {
+    auto writer = JournalWriter::Open(path);
+    REQUIRE(writer.has_value());
+    auto session = writer->CreateSession("listed session");
+    REQUIRE(session.has_value());
+    auto record =
+        writer->Append(*session, "", UserPromptRecord{.text = "durable"});
+    REQUIRE(record.has_value());
+  }
+  // Normalize the setup: only the journal file itself survives.
+  std::filesystem::remove(path + "-wal");
+  std::filesystem::remove(path + "-shm");
+
+  auto reader = JournalReader::Open(path);
+  REQUIRE(reader.has_value());
+  auto listed = reader->ListSessions();
+  REQUIRE(listed.has_value());
+  REQUIRE(listed->size() == 1);
+  CHECK((*listed)[0].title == "listed session");
+  CHECK((*listed)[0].record_count == 1);
+  CHECK(!std::filesystem::exists(path + "-wal"));
+  CHECK(!std::filesystem::exists(path + "-shm"));
+  CHECK(!std::filesystem::exists(path + "-journal"));
+}
+
+TEST_CASE("JournalReader: sees committed records in a live WAL") {
+  pike::test::TempSessionDb temp;
+  REQUIRE(!temp.path().empty());
+  const std::string path = temp.path();
+  auto writer = JournalWriter::Open(path);
+  REQUIRE(writer.has_value());
+  auto session = writer->CreateSession("live session");
+  REQUIRE(session.has_value());
+  REQUIRE(writer->Append(*session, "", UserPromptRecord{.text = "committed"})
+              .has_value());
+  // The writer connection stays open, so the record lives in the WAL and its
+  // -shm sidecar exists: a read-only listing must still observe it.
+  REQUIRE(std::filesystem::exists(path + "-wal"));
+
+  auto reader = JournalReader::Open(path);
+  REQUIRE(reader.has_value());
+  auto listed = reader->ListSessions();
+  REQUIRE(listed.has_value());
+  REQUIRE(listed->size() == 1);
+  CHECK((*listed)[0].session_id == *session);
+  CHECK((*listed)[0].record_count == 1);
+}
+
+TEST_CASE("JournalReader: reads a journal path containing URI metacharacters") {
+  pike::test::TempSessionDb temp;
+  REQUIRE(!temp.path().empty());
+  const std::string dir = temp.dir() + "/space dir%#?";
+  REQUIRE(std::filesystem::create_directories(dir));
+  const std::string path = dir + "/sessions.db";
+  {
+    auto writer = JournalWriter::Open(path);
+    REQUIRE(writer.has_value());
+    REQUIRE(writer->CreateSession("encoded path").has_value());
+  }
+  std::filesystem::remove(path + "-wal");
+  std::filesystem::remove(path + "-shm");
+
+  auto reader = JournalReader::Open(path);
+  REQUIRE(reader.has_value());
+  auto listed = reader->ListSessions();
+  REQUIRE(listed.has_value());
+  REQUIRE(listed->size() == 1);
+  CHECK((*listed)[0].title == "encoded path");
+}
+
+TEST_CASE("JournalReader: lists a journal inside a read-only directory") {
+  if (::geteuid() == 0) {
+    return;  // Root bypasses directory permissions.
+  }
+  pike::test::TempSessionDb temp;
+  REQUIRE(!temp.path().empty());
+  const std::string path = temp.path();
+  {
+    auto writer = JournalWriter::Open(path);
+    REQUIRE(writer.has_value());
+    auto session = writer->CreateSession("read only session");
+    REQUIRE(session.has_value());
+    REQUIRE(writer->Append(*session, "", UserPromptRecord{.text = "durable"})
+                .has_value());
+  }
+  std::filesystem::remove(path + "-wal");
+  std::filesystem::remove(path + "-shm");
+
+  REQUIRE(::chmod(temp.dir().c_str(), 0555) == 0);
+  auto reader = JournalReader::Open(path);
+  pike::Result<std::vector<pike::session::SessionSummary>> listed =
+      reader.has_value()
+          ? reader->ListSessions()
+          : pike::Result<std::vector<pike::session::SessionSummary>>{
+                std::unexpected(reader.error())};
+  REQUIRE(::chmod(temp.dir().c_str(), 0755) == 0);
+
+  REQUIRE(reader.has_value());
+  REQUIRE(listed.has_value());
+  REQUIRE(listed->size() == 1);
+  CHECK((*listed)[0].title == "read only session");
+}
+
+TEST_CASE("JournalWriter: LoadSession rejects a persisted parent cycle") {
+  pike::test::TempSessionDb temp;
+  REQUIRE(!temp.path().empty());
+  std::string session_id;
+  std::string first_id;
+  std::string second_id;
+  {
+    auto writer = JournalWriter::Open(temp.path());
+    REQUIRE(writer.has_value());
+    auto session = writer->CreateSession("cycle");
+    REQUIRE(session.has_value());
+    session_id = *session;
+    auto first =
+        writer->Append(session_id, "", UserPromptRecord{.text = "first"});
+    REQUIRE(first.has_value());
+    first_id = *first;
+    auto second = writer->Append(session_id, first_id,
+                                 AssistantTurnRecord{.text = "second"});
+    REQUIRE(second.has_value());
+    second_id = *second;
+  }
+  {
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open_v2(temp.path().c_str(), &db, SQLITE_OPEN_READWRITE,
+                            nullptr) == SQLITE_OK);
+    REQUIRE(db != nullptr);
+    SetParent(db, first_id, second_id);
+    SetParent(db, second_id, first_id);
+    REQUIRE(sqlite3_close_v2(db) == SQLITE_OK);
+  }
+
+  auto writer = JournalWriter::Open(temp.path());
+  REQUIRE(writer.has_value());
+  auto snapshot = writer->LoadSession(session_id);
+  REQUIRE(!snapshot.has_value());
+  CHECK(snapshot.error().code == pike::ErrorCode::kDatabaseError);
+  CHECK(snapshot.error().message.find("cycle") != std::string::npos);
+  CHECK(snapshot.error().message.find(session_id) != std::string::npos);
+
+  auto history = ConversationHistory::Load(*writer, session_id);
+  REQUIRE(!history.has_value());
+  CHECK(history.error().code == pike::ErrorCode::kDatabaseError);
+  CHECK(history.error().message.find("cycle") != std::string::npos);
 }

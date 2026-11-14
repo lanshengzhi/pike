@@ -40,8 +40,12 @@ int RunSessionsCommand() {
     WriteStderr(pike::FormatError(db_path.error()));
     return 2;
   }
-  auto journal = pike::session::JournalWriter::Open(*db_path);
+  auto journal = pike::session::JournalReader::Open(*db_path);
   if (!journal.has_value()) {
+    if (journal.error().code == pike::ErrorCode::kNotFound) {
+      std::fputs("No sessions recorded.\n", stdout);
+      return 0;
+    }
     WriteStderr(pike::FormatError(journal.error()));
     return 2;
   }
