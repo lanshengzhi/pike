@@ -543,6 +543,36 @@ TEST_CASE("AnthropicAdapter: live SSE stream normalizes through HttpTransport") 
   CHECK(parsed->messages[0].role == "user");
 }
 
+TEST_CASE("AnthropicAdapter: CancelActive releases an in-flight transport") {
+  pike::EventLoop loop;
+  LoopbackHttpServer server{
+      loop, [](std::string_view) {
+        return HttpResponseScript{.status = 200, .hang = true};
+      }};
+  REQUIRE(server.ok());
+
+  auto transport = pike::ai::HttpTransport::Create(loop);
+  REQUIRE(transport.has_value());
+  AnthropicAdapter::Config config;
+  config.api_key = "test-key";
+  config.base_url = server.BaseUrl();
+  AnthropicAdapter adapter{loop, *transport, std::move(config)};
+
+  bool cancelled = false;
+  loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{25}, [&] {
+    cancelled = adapter.CancelActive();
+  });
+
+  std::vector<StreamEvent> events;
+  const auto st = adapter.Stream(MakeRequest(), [&events](const StreamEvent& ev) {
+    events.push_back(ev);
+  });
+  CHECK(events.empty());
+  CHECK(cancelled);
+  REQUIRE(!st.has_value());
+  CHECK(st.error().code == pike::ErrorCode::kCancelled);
+}
+
 TEST_CASE("AnthropicAdapter: PIKE_TRACE live recording replays through MockAdapter identically") {
   EnvGuard trace_guard("PIKE_TRACE");
   const std::string path =

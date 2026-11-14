@@ -762,6 +762,34 @@ TEST_CASE("ToolPipeline bash: asynchronous shell execution inside the workspace"
   }
 }
 
+TEST_CASE("ToolPipeline: CancelActive stops the in-flight bash child") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  // The interrupt arrives from a reactor callback while Execute() pumps the
+  // child, exactly like a Session Coordinator InterruptRun.
+  bool cancel_reported = false;
+  const pike::OpId timer = loop.ScheduleTimerAfter(
+      pike::EventLoop::Milliseconds{50}, [&] {
+        cancel_reported = pipeline.CancelActive() == 1;
+      });
+
+  const std::vector<ToolCallRequest> calls{ToolCallRequest{
+      .id = "c_cancel",
+      .name = "bash",
+      .arguments = R"({"command":"sleep 30","timeout_ms":3000})"}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+  (void)loop.CancelTimer(timer);
+
+  REQUIRE(outcomes.size() == 1);
+  CHECK(cancel_reported);
+  CHECK(outcomes[0].success == false);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kCancelled);
+  // The interrupt is idempotent: nothing is left in flight to cancel.
+  CHECK(pipeline.CancelActive() == 0);
+}
+
 TEST_CASE("ToolPipeline scheduling: write and shell tools run in strict request order") {
   pike::EventLoop loop;
   TempDir workspace;

@@ -157,6 +157,11 @@ class ProcDriver {
   // absent stdin pipe is a no-op. Unknown operations fail with kNotFound.
   [[nodiscard]] Status CloseStdin(OpId op);
 
+  // Cancels every in-flight child (SIGKILL to each process group). Returns
+  // how many operations were cancelled. Completions arrive through the
+  // normal exit callbacks as the reactor reaps them.
+  [[nodiscard]] std::size_t CancelAll() noexcept;
+
  private:
   struct Child;
 

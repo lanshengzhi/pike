@@ -3,6 +3,7 @@
 #include <pike/ai/ProviderAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include <pike/session/ContextCompiler.hpp>
+#include <pike/session/ConversationHistory.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/support/Result.hpp>
 #include <pike/tools/ToolPipeline.hpp>
@@ -45,31 +46,73 @@ TurnEngine::TurnEngine(pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter
 TurnEngine::~TurnEngine() = default;
 
 pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
-                                         EventObserver observer) {
-  return RunImpl({}, user_prompt, std::move(observer));
+                                         EventObserver observer,
+                                         RecordObserver record_observer) {
+  return RunImpl({}, user_prompt, std::move(observer),
+                 std::move(record_observer));
 }
 
 pike::Result<TurnResult> TurnEngine::RunWithHistory(
     std::span<const ConversationRecord> history, std::string_view user_prompt,
-    EventObserver observer) {
-  return RunImpl(history, user_prompt, std::move(observer));
-}
-
-pike::Result<TurnResult> TurnEngine::RunImpl(
-    std::span<const ConversationRecord> history, std::string_view user_prompt,
-    EventObserver observer) {
+    EventObserver observer, RecordObserver record_observer) {
   std::vector<pike::ai::ModelMessage> transcript;
   if (!history.empty()) {
     const ContextCompiler compiler;
     transcript = compiler.Compile("", history).messages;
   }
+  return RunImpl(std::move(transcript), user_prompt, std::move(observer),
+                 std::move(record_observer));
+}
+
+pike::Result<TurnResult> TurnEngine::RunWithHistory(
+    const ConversationHistory& history, std::string_view user_prompt,
+    EventObserver observer, RecordObserver record_observer) {
+  const ContextCompiler compiler;
+  std::vector<pike::ai::ModelMessage> transcript =
+      compiler.Compile("", history).messages;
+  return RunImpl(std::move(transcript), user_prompt, std::move(observer),
+                 std::move(record_observer));
+}
+
+pike::Result<TurnResult> TurnEngine::RunImpl(
+    std::vector<pike::ai::ModelMessage> transcript, std::string_view user_prompt,
+    EventObserver observer, RecordObserver record_observer) {
   transcript.push_back(pike::ai::ModelMessage{
       .role = pike::ai::MessageRole::kUser,
       .content = std::string{user_prompt},
   });
 
   std::vector<ConversationRecord> new_records;
-  new_records.push_back(UserPromptRecord{.text = std::string{user_prompt}});
+  new_records.push_back(
+      ConversationRecord{UserPromptRecord{.text = std::string{user_prompt}}});
+  // The opening UserPromptRecord stays in `new_records` but is journaled
+  // lazily, together with the first record that follows it (or at the end of a
+  // successful run). Journaling the prompt by itself would make a run that
+  // aborts before the model answers leave an empty, listable session behind
+  // (T09); every later record still commits as soon as it is produced, so a
+  // crash mid-run never loses completed work (T13).
+  bool prompt_pending = true;
+  const auto publish = [&record_observer](const ConversationRecord& record)
+      -> pike::Status {
+    if (record_observer) {
+      return record_observer(record);
+    }
+    return pike::Ok();
+  };
+  const auto commit_prompt = [&new_records, &prompt_pending, &publish]()
+      -> pike::Status {
+    if (!prompt_pending) {
+      return pike::Ok();
+    }
+    prompt_pending = false;
+    return publish(new_records.front());
+  };
+  const auto commit = [&new_records, &commit_prompt, &publish](
+                          ConversationRecord record) -> pike::Status {
+    new_records.push_back(std::move(record));
+    PIKE_TRY(commit_prompt());
+    return publish(new_records.back());
+  };
 
   for (std::size_t turn = 1;; ++turn) {
     if (turn > config_.max_turns) {
@@ -161,9 +204,10 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
     }
     assistant.blocks = std::move(turn_blocks);
     transcript.push_back(std::move(assistant));
-    new_records.push_back(std::move(assistant_record));
+    PIKE_TRY(commit(std::move(assistant_record)));
 
     if (tool_calls.empty()) {
+      PIKE_TRY(commit_prompt());
       return TurnResult{
           .assistant_text = turn_text,
           .turns = turn,
@@ -203,7 +247,7 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
             std::string{pike::ErrorCodeName(outcome.error.code)};
         record.error_message = outcome.error.message;
       }
-      new_records.push_back(std::move(record));
+      PIKE_TRY(commit(std::move(record)));
     }
   }
 }

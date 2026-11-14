@@ -373,6 +373,39 @@ TEST_CASE("OpenAiCompatAdapter: router endpoints attach the stable Session Affin
     REQUIRE(captured_requests.size() == before + 1);
     CHECK(captured_requests.back().find("X-Magpie-Session") == std::string::npos);
   }
+
+  SUBCASE("the active session identity can replace affinity after resume/fork") {
+    created->SetSessionAffinity("session-resumed-77");
+    REQUIRE(Collect(*created, SimpleRequest()).size() == 1);
+    CHECK(captured_requests.back().find(
+              "X-Magpie-Session: session-resumed-77") != std::string::npos);
+    CHECK(captured_requests.back().find("session-42") == std::string::npos);
+  }
+}
+
+TEST_CASE("OpenAiCompatAdapter: CancelActive releases an in-flight transport") {
+  pike::EventLoop loop;
+  pike::testing::LoopbackHttpServer server{
+      loop, [](std::string_view) {
+        return HttpResponseScript{.status = 200, .hang = true};
+      }};
+  REQUIRE(server.ok());
+
+  auto created = pike::ai::OpenAiCompatAdapter::Create(
+      loop, {.base_url = server.BaseUrl() + "/v1"});
+  REQUIRE(created.has_value());
+
+  bool cancelled = false;
+  loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{25}, [&] {
+    cancelled = created->CancelActive();
+  });
+
+  pike::Error terminal;
+  const std::vector<StreamEvent> events =
+      Collect(*created, SimpleRequest(), &terminal);
+  CHECK(events.empty());
+  CHECK(cancelled);
+  CHECK(terminal.code == pike::ErrorCode::kCancelled);
 }
 
 TEST_CASE("OpenAiCompatAdapter: HTTP error statuses map to typed failure kinds") {

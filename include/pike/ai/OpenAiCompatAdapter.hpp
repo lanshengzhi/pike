@@ -58,6 +58,9 @@ class OpenAiCompatAdapter final : public ProviderAdapter {
   [[nodiscard]] pike::Result<void> Stream(
       const InferenceRequest& request, EventCallback on_event) override;
 
+  bool CancelActive() override;
+  void SetSessionAffinity(std::string_view session_id) override;
+
   // True exactly when PIKE_TRACE was set and writable at Create() time.
   [[nodiscard]] bool Tracing() const noexcept;
 

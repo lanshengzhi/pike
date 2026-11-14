@@ -16,7 +16,9 @@
 #include <pike/ai/OpenAiCompatAdapter.hpp>
 #include <pike/ai/ProviderAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
-#include <pike/session/TurnEngine.hpp>
+#include <pike/session/ReadModel.hpp>
+#include <pike/session/SessionCommand.hpp>
+#include <pike/session/SessionCoordinator.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/support/Result.hpp>
 #include <pike/tools/McpConfig.hpp>
@@ -31,7 +33,6 @@
 #include <limits.h>
 #include <memory>
 #include <optional>
-#include <random>
 #include <string>
 #include <string_view>
 
@@ -41,20 +42,6 @@ namespace {
 void WriteStderr(std::string_view text) {
   std::fwrite(text.data(), 1, text.size(), stderr);
   std::fputc('\n', stderr);
-}
-
-// Stable correlation id for Session Affinity when the user did not provide
-// one: random hex, generated once per process.
-std::string GenerateSessionId() {
-  std::random_device rng;
-  std::string id = "pike-";
-  for (int i = 0; i < 4; ++i) {
-    const unsigned int word = rng();
-    for (int nibble = 0; nibble < 8; ++nibble) {
-      id += "0123456789abcdef"[(word >> (nibble * 4)) & 0xf];
-    }
-  }
-  return id;
 }
 
 // Built-in tools execute inside the workspace: PIKE_WORKSPACE when set,
@@ -148,21 +135,14 @@ int RunPrintMode(const PrintOptions& options) {
     }
     model = endpoint->id;
 
-    std::string session_affinity;
-    if (endpoint->router) {
-      if (const char* env_id = std::getenv("PIKE_SESSION_ID");
-          env_id != nullptr && env_id[0] != '\0') {
-        session_affinity = env_id;
-      } else {
-        session_affinity = GenerateSessionId();
-      }
-    }
-
+    // Session Affinity is set from the durable session identity once the
+    // session is opened/resumed below, so a fresh process, a resume, and a
+    // fork all correlate turns by the actual active session (not a
+    // per-process id).
     auto created = pike::ai::OpenAiCompatAdapter::Create(
         loop, {.base_url = endpoint->base_url,
                .api_key = endpoint->api_key,
-               .router = endpoint->router,
-               .session_affinity = std::move(session_affinity)});
+               .router = endpoint->router});
     if (!created.has_value()) {
       WriteStderr(pike::FormatError(created.error()));
       return 2;
@@ -246,13 +226,6 @@ int RunPrintMode(const PrintOptions& options) {
     }
     history =
         std::make_unique<pike::session::ConversationHistory>(std::move(*loaded));
-    if (!options.fork_record_id.empty()) {
-      const auto forked = history->Fork(options.fork_record_id);
-      if (!forked.has_value()) {
-        WriteStderr(pike::FormatError(forked.error()));
-        return 2;
-      }
-    }
   } else {
     auto created =
         pike::session::ConversationHistory::Create(*journal, options.prompt);
@@ -264,41 +237,51 @@ int RunPrintMode(const PrintOptions& options) {
         std::move(*created));
   }
 
-  pike::session::TurnEngine engine{
+  // Print Mode is the first Read Model observer: it submits one
+  // SessionCommand and renders assistant text from the same versioned patch
+  // stream the interactive TUI consumes.
+  pike::session::SessionCoordinator coordinator{
       loop,
       *adapter,
       pipeline,
+      *history,
       {.system_prompt = std::move(system_prompt), .model = std::move(model)}};
 
-  const std::vector<pike::session::ConversationRecord> lineage =
-      history->ActiveRecords();
+  if (!options.fork_record_id.empty()) {
+    const auto forked = coordinator.Submit(
+        pike::session::SessionCommand{pike::session::SwitchBranch{
+            .record_id = options.fork_record_id}});
+    if (!forked.has_value()) {
+      WriteStderr(pike::FormatError(forked.error()));
+      return 2;
+    }
+  }
+
   bool text_emitted = false;
-  const auto run = engine.RunWithHistory(
-      lineage, options.prompt,
-      [&text_emitted](const pike::ai::StreamEvent& event) {
-        if (const auto* delta = std::get_if<pike::ai::TextDelta>(&event)) {
-          std::fwrite(delta->text.data(), 1, delta->text.size(), stdout);
-          std::fflush(stdout);
-          text_emitted = true;
+  [[maybe_unused]] auto stream = coordinator.Subscribe(
+      0, [&text_emitted](const pike::session::ReadModelEvent& event) {
+        const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
+        if (patch == nullptr) {
+          return;
         }
+        const auto* delta = std::get_if<pike::session::AssistantTextDelta>(
+            &patch->payload);
+        if (delta == nullptr) {
+          return;
+        }
+        std::fwrite(delta->text.data(), 1, delta->text.size(), stdout);
+        std::fflush(stdout);
+        text_emitted = true;
       });
+
+  const auto run = coordinator.Submit(pike::session::SessionCommand{
+      pike::session::SubmitPrompt{.prompt = options.prompt}});
   if (!run.has_value()) {
     if (text_emitted) {
       std::fputc('\n', stdout);
     }
     WriteStderr(pike::FormatError(run.error()));
     return 1;
-  }
-
-  for (const pike::session::ConversationRecord& record : run->new_records) {
-    const auto appended = history->Append(record);
-    if (!appended.has_value()) {
-      if (text_emitted) {
-        std::fputc('\n', stdout);
-      }
-      WriteStderr(pike::FormatError(appended.error()));
-      return 1;
-    }
   }
 
   std::fputc('\n', stdout);

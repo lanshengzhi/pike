@@ -64,6 +64,8 @@ class MockAdapter final : public ProviderAdapter {
   // Tool Pipeline feedback (tool messages appended between turns).
   [[nodiscard]] const std::vector<InferenceRequest>& Requests() const noexcept;
 
+  bool CancelActive() override;
+
  private:
   [[nodiscard]] pike::Result<void> StreamOne(const MockTurn& turn,
                                              EventCallback& on_event);
@@ -72,6 +74,7 @@ class MockAdapter final : public ProviderAdapter {
   std::size_t next_turn_{0};
   std::vector<InferenceRequest> requests_;
   std::string capture_dir_{};  // PIKE_MOCK_CAPTURE_DIR at construction.
+  bool cancel_requested_{false};
 };
 
 }  // namespace pike::ai
