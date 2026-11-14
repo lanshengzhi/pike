@@ -132,6 +132,38 @@ struct SessionCoordinator::Impl {
     }
   }
 
+  // Projects structured recovery progress from the Turn Engine into the one
+  // Read Model stream. The retry timer's countdown is a first-class patch so
+  // a late joiner sees the remaining wait in its Base snapshot.
+  void PublishRecovery(const RecoveryEvent& event) {
+    switch (event.kind) {
+      case RecoveryEvent::Kind::kRetryScheduled:
+        Publish(RecoveryRetryScheduled{
+            .attempt = event.attempt,
+            .budget = event.retry_budget,
+            .delay_ms = event.delay_ms,
+            .remaining_ms = event.remaining_ms,
+            .error_code = std::string{ErrorCodeName(event.error_code)},
+        });
+        break;
+      case RecoveryEvent::Kind::kRetryCountdown:
+        Publish(RecoveryRetryCountdown{
+            .attempt = event.attempt,
+            .remaining_ms = event.remaining_ms,
+        });
+        break;
+      case RecoveryEvent::Kind::kRetryStarted:
+        Publish(RecoveryRetryStarted{.attempt = event.attempt});
+        break;
+      case RecoveryEvent::Kind::kCompactionStarted:
+        Publish(CompactionStarted{
+            .error_code = std::string{ErrorCodeName(event.error_code)},
+            .compaction_attempt = event.compactions_used,
+        });
+        break;
+    }
+  }
+
   // Commits one produced Conversation Record through the journal-first
   // history, then projects the commit. `ToolExecutionRecord`s use the
   // ToolCompleted transition so live ActiveToolExecution state clears in the
@@ -177,7 +209,12 @@ struct SessionCoordinator::Impl {
         pipeline,
         {.system_prompt = config.system_prompt,
          .model = config.model,
-         .max_turns = config.max_turns},
+         .max_turns = config.max_turns,
+         .recovery = config.recovery,
+         .compaction = config.compaction,
+         .summarizer = config.summarizer,
+         .cancellation_requested =
+             [this]() { return state.interrupt_requested; }},
     };
     const auto result = engine.RunWithHistory(
         history, command.prompt,
@@ -192,7 +229,8 @@ struct SessionCoordinator::Impl {
         },
         [this](const ConversationRecord& record) {
           return CommitRecord(record);
-        });
+        },
+        [this](const RecoveryEvent& event) { PublishRecovery(event); });
     if (!result.has_value()) {
       Publish(RunFinished{
           .success = false,
