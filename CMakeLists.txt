@@ -43,9 +43,41 @@ target_link_libraries(pike_support
     pike_compile_options
 )
 
+# ---- AI Layer (pike_ai): product-neutral inference types, SSE parsing, adapters ----
+add_library(pike_ai STATIC
+  src/ai/SseParser.cpp
+  src/ai/OpenAiStreamDecoder.cpp
+  src/ai/MockAdapter.cpp
+)
+target_include_directories(pike_ai
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(pike_ai
+  PUBLIC
+    pike_support
+    glaze::glaze
+    pike_compile_options
+)
+
+# ---- Session Layer (pike_session): conversation records, context compilation ----
+add_library(pike_session STATIC
+  src/session/ContextCompiler.cpp
+)
+target_include_directories(pike_session
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(pike_session
+  PUBLIC
+    pike_ai
+    pike_compile_options
+)
+
 # ---- Frontend CLI Library (pike_frontend_cli) ----
 add_library(pike_frontend_cli STATIC
   src/frontend/cli/CliApp.cpp
+  src/frontend/cli/PrintMode.cpp
 )
 target_include_directories(pike_frontend_cli
   PUBLIC
@@ -53,6 +85,7 @@ target_include_directories(pike_frontend_cli
 )
 target_link_libraries(pike_frontend_cli
   PUBLIC
+    pike_session
     pike_support
     pike_compile_options
 )
@@ -80,11 +113,18 @@ add_executable(pike_tests
   tests/support/ProcDriverTest.cpp
   tests/support/BoundaryTest.cpp
   tests/cli/CliAppTest.cpp
+  tests/cli/PrintModeE2ETest.cpp
+  tests/ai/SseParserTest.cpp
+  tests/ai/OpenAiStreamDecoderTest.cpp
+  tests/ai/MockAdapterTest.cpp
+  tests/session/ContextCompilerTest.cpp
 )
 target_link_libraries(pike_tests
   PRIVATE
     pike_support
     pike_frontend_cli
+    pike_ai
+    pike_session
     doctest::doctest
     pike_compile_options
 )
@@ -97,4 +137,7 @@ target_compile_definitions(pike_tests
   PRIVATE
     DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS
     PIKE_TARGET_GRAPH_PATH="${CMAKE_BINARY_DIR}/pike_target_graph.txt"
+    PIKE_E2E_PIKE_BIN="$<TARGET_FILE:pike>"
+    PIKE_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
 )
+add_dependencies(pike_tests pike)

@@ -136,6 +136,79 @@ std::string_view ErrorCodeName(ErrorCode code) noexcept {
   return "Unknown";
 }
 
+ErrorCode ErrorCodeFromName(std::string_view name) noexcept {
+  if (name == "Unknown") {
+    return ErrorCode::kUnknown;
+  }
+  if (name == "InvalidArgument") {
+    return ErrorCode::kInvalidArgument;
+  }
+  if (name == "NotFound") {
+    return ErrorCode::kNotFound;
+  }
+  if (name == "AlreadyExists") {
+    return ErrorCode::kAlreadyExists;
+  }
+  if (name == "PermissionDenied") {
+    return ErrorCode::kPermissionDenied;
+  }
+  if (name == "IoError") {
+    return ErrorCode::kIoError;
+  }
+  if (name == "Timeout") {
+    return ErrorCode::kTimeout;
+  }
+  if (name == "Cancelled") {
+    return ErrorCode::kCancelled;
+  }
+  if (name == "ParseError") {
+    return ErrorCode::kParseError;
+  }
+  if (name == "Internal") {
+    return ErrorCode::kInternal;
+  }
+  if (name == "NetworkError") {
+    return ErrorCode::kNetworkError;
+  }
+  if (name == "RateLimited") {
+    return ErrorCode::kRateLimited;
+  }
+  if (name == "ContextLengthExceeded") {
+    return ErrorCode::kContextLengthExceeded;
+  }
+  if (name == "AuthError") {
+    return ErrorCode::kAuthError;
+  }
+  if (name == "UpstreamServerError") {
+    return ErrorCode::kUpstreamServerError;
+  }
+  if (name == "UpstreamBadRequest") {
+    return ErrorCode::kUpstreamBadRequest;
+  }
+  if (name == "ProtocolError") {
+    return ErrorCode::kProtocolError;
+  }
+  if (name == "SubprocessFailed") {
+    return ErrorCode::kSubprocessFailed;
+  }
+  if (name == "ToolExecutionFailed") {
+    return ErrorCode::kToolExecutionFailed;
+  }
+  if (name == "ToolValidationFailed") {
+    return ErrorCode::kToolValidationFailed;
+  }
+  if (name == "SandboxMemoryLimit") {
+    return ErrorCode::kSandboxMemoryLimit;
+  }
+  if (name == "SandboxTimeout") {
+    return ErrorCode::kSandboxTimeout;
+  }
+  if (name == "DatabaseError") {
+    return ErrorCode::kDatabaseError;
+  }
+  return ErrorCode::kUnknown;
+}
+
 std::string FormatError(const Error& err) { return err.Format(); }
 
 }  // namespace pike

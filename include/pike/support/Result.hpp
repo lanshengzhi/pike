@@ -131,6 +131,7 @@ class ErrorBuilder {
     std::source_location loc = std::source_location::current());
 
 [[nodiscard]] std::string_view ErrorCodeName(ErrorCode code) noexcept;
+[[nodiscard]] ErrorCode ErrorCodeFromName(std::string_view name) noexcept;
 [[nodiscard]] std::string FormatError(const Error& err);
 
 }  // namespace pike
