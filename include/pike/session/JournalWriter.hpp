@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/SessionDirectory.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
@@ -10,16 +11,6 @@
 #include <vector>
 
 namespace pike::session {
-
-// Listing projection for `pike sessions`.
-struct SessionSummary {
-  std::string session_id{};
-  std::int64_t created_ms{0};
-  std::int64_t updated_ms{0};
-  std::size_t record_count{0};
-  std::string active_record_id{};
-  std::string title{};
-};
 
 // One durable Conversation Record as committed to the journal.
 struct StoredRecord {

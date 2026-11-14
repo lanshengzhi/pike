@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pike {
@@ -36,6 +37,39 @@ namespace pike::session {
 
 class ConversationHistory;
 class SessionCoordinator;
+
+// Frontend-described intent for which durable session a coordinator should
+// open (GLOSSARY.md "Session Command" boundary). Frontends pass this
+// instead of naming JournalWriter or ConversationHistory: journal-path
+// resolution, journal opening, and history create/load/fork all happen
+// inside pike_session (ADR-0004).
+struct SessionOpenSpec {
+  // New-session journal title; ignored when resuming.
+  std::string title{};
+  // Empty opens a fresh session; non-empty loads that persisted session.
+  std::string resume_session_id{};
+  // Optional with resume_session_id: re-point the active cursor at this
+  // earlier record before the coordinator starts, so the next append
+  // branches from there (equivalent to submitting SwitchBranch first).
+  std::string fork_record_id{};
+  // Empty resolves DefaultSessionDatabasePath() (PIKE_SESSION_DB, then XDG,
+  // then HOME); non-empty overrides it (tests, dedicated journal files).
+  std::string journal_path{};
+
+  [[nodiscard]] static SessionOpenSpec New(std::string title) {
+    SessionOpenSpec spec;
+    spec.title = std::move(title);
+    return spec;
+  }
+
+  [[nodiscard]] static SessionOpenSpec Resume(std::string session_id,
+                                              std::string fork_record_id = {}) {
+    SessionOpenSpec spec;
+    spec.resume_session_id = std::move(session_id);
+    spec.fork_record_id = std::move(fork_record_id);
+    return spec;
+  }
+};
 
 // Handle to one Read Model subscription. Drain() returns the initial Base
 // snapshot followed by ordered Patches. When the bounded queue overflows,
@@ -89,6 +123,17 @@ class SessionCoordinator {
   SessionCoordinator(SessionCoordinator&&) = delete;
   SessionCoordinator& operator=(SessionCoordinator&&) = delete;
 
+  // Opens the durable session described by `spec` and returns a coordinator
+  // that owns the journal writer and conversation history. The optional fork
+  // is applied before the first Base snapshot, so a resumed+forked session
+  // observes the forked cursor exactly as if SwitchBranch had been the first
+  // command. This is the only session-lifecycle entrypoint frontends use
+  // (ADR-0004); the borrowing constructor below remains the seam for tests
+  // and other in-memory history hosts.
+  [[nodiscard]] static pike::Result<std::unique_ptr<SessionCoordinator>> Open(
+      pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
+      pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec);
+
   // Admits one explicit intent. Prompt runs are synchronous on the reactor
   // thread and publish every transition as it happens. A failed Prompt Run
   // still publishes RunFinished{failure} and returns the terminal error.
@@ -108,6 +153,10 @@ class SessionCoordinator {
   friend class ReadModelSubscription;
 
   struct Impl;
+  // Wraps an already-opened Impl (used by Open()); takes over ownership
+  // bookkeeping such as the subscription back-pointer.
+  explicit SessionCoordinator(std::unique_ptr<Impl> impl);
+
   std::unique_ptr<Impl> impl_;
 };
 

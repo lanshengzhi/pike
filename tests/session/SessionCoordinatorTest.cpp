@@ -8,6 +8,7 @@
 #include <pike/session/JournalWriter.hpp>
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCoordinator.hpp>
+#include <pike/session/SessionDirectory.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
@@ -467,6 +468,131 @@ TEST_CASE("SessionCoordinator: an interrupt command cancels the active provider 
   CHECK(snapshot.status == SessionStatus::kIdle);
   CHECK(snapshot.last_error_code == "Cancelled");
   CHECK(!snapshot.interrupt_requested);
+}
+
+TEST_CASE("SessionCoordinator::Open owns the journal and history through the session lifecycle") {
+  pike::test::TempSessionDb db;
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+
+  // One-turn script reused for every prompt submitted in this test.
+  const auto make_adapter = [] {
+    return MockAdapter{MockScript{
+        .turns = {MockTurn{.events =
+                               {TextDelta{.text = "hi"},
+                                StreamFinished{.reason = FinishReason::kStop}}}}}};
+  };
+
+  std::string session_id;
+  {
+    MockAdapter adapter = make_adapter();
+    auto opened = SessionCoordinator::Open(
+        loop, adapter, pipeline, {.model = "mock-model"},
+        pike::session::SessionOpenSpec{.title = "opened fresh",
+                                         .journal_path = db.path()});
+    REQUIRE(opened.has_value());
+    auto coordinator = std::move(*opened);
+    session_id = coordinator->Snapshot().session_id;
+    CHECK(!session_id.empty());
+
+    // The durable session appears in listings only after its first commit.
+    auto listed = pike::session::ListPersistedSessions(db.path());
+    REQUIRE(listed.has_value());
+    CHECK(listed->empty());
+
+    REQUIRE(coordinator->Submit(SessionCommand{SubmitPrompt{"one"}})
+                .has_value());
+    CHECK(coordinator->Snapshot().records.size() == 2);
+    // The coordinator (not the caller) owns the journal: the session is
+    // listable without any external JournalWriter handle.
+    listed = pike::session::ListPersistedSessions(db.path());
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->size() == 1);
+    CHECK((*listed)[0].session_id == session_id);
+    CHECK((*listed)[0].title == "opened fresh");
+    CHECK((*listed)[0].record_count == 2);
+  }  // <- coordinator and its owned journal/history are destroyed here.
+
+  // Resume reloads the persisted tree and cursor into a coordinator-owned
+  // history.
+  const std::string prompt_record_id = [&] {
+    MockAdapter adapter = make_adapter();
+    auto reopened = SessionCoordinator::Open(
+        loop, adapter, pipeline, {.model = "mock-model"},
+        pike::session::SessionOpenSpec{.resume_session_id = session_id,
+                                         .journal_path = db.path()});
+    REQUIRE(reopened.has_value());
+    auto coordinator = std::move(*reopened);
+    const ReadModelBase snapshot = coordinator->Snapshot();
+    CHECK(snapshot.session_id == session_id);
+    CHECK(snapshot.records.size() == 2);
+    CHECK(snapshot.lineage.size() == 2);
+    REQUIRE(coordinator->Submit(SessionCommand{SubmitPrompt{"two"}})
+                .has_value());
+    return snapshot.records[0].id;
+  }();
+
+  // Resume + fork re-points the cursor before the first Base snapshot, so the
+  // next append branches from the forked record.
+  {
+    MockAdapter adapter = make_adapter();
+    auto forked = SessionCoordinator::Open(
+        loop, adapter, pipeline, {.model = "mock-model"},
+        pike::session::SessionOpenSpec{.resume_session_id = session_id,
+                                         .fork_record_id = prompt_record_id,
+                                         .journal_path = db.path()});
+    REQUIRE(forked.has_value());
+    auto coordinator = std::move(*forked);
+    CHECK(coordinator->Snapshot().active_cursor == prompt_record_id);
+    REQUIRE(coordinator->Submit(SessionCommand{SubmitPrompt{"branched"}})
+                .has_value());
+
+    auto listed = pike::session::ListPersistedSessions(db.path());
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->size() == 1);
+    // 2 ("one") + 2 ("two") + 2 ("branched") durable records.
+    CHECK((*listed)[0].record_count == 6);
+  }
+}
+
+TEST_CASE("SessionCoordinator::Open surfaces typed resume and fork errors") {
+  pike::test::TempSessionDb db;
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+  MockAdapter adapter{MockScript{
+      .turns = {MockTurn{.events =
+                             {TextDelta{.text = "hi"},
+                              StreamFinished{.reason = FinishReason::kStop}}}}}};
+
+  const auto missing = SessionCoordinator::Open(
+      loop, adapter, pipeline, {.model = "mock-model"},
+      pike::session::SessionOpenSpec{.resume_session_id = "s-missing",
+                                       .journal_path = db.path()});
+  REQUIRE(!missing.has_value());
+  CHECK(missing.error().code == pike::ErrorCode::kNotFound);
+
+  // A fork against an unknown record fails before any coordinator exists.
+  auto opened = SessionCoordinator::Open(
+      loop, adapter, pipeline, {.model = "mock-model"},
+      pike::session::SessionOpenSpec{.title = "seed",
+                                       .journal_path = db.path()});
+  REQUIRE(opened.has_value());
+  const std::string session_id = (*opened)->Snapshot().session_id;
+  REQUIRE((*opened)->Submit(SessionCommand{SubmitPrompt{"seed prompt"}})
+              .has_value());
+  (*opened).reset();
+
+  const auto bad_fork = SessionCoordinator::Open(
+      loop, adapter, pipeline, {.model = "mock-model"},
+      pike::session::SessionOpenSpec{.resume_session_id = session_id,
+                                       .fork_record_id = "r-missing",
+                                       .journal_path = db.path()});
+  REQUIRE(!bad_fork.has_value());
+  CHECK(bad_fork.error().code == pike::ErrorCode::kNotFound);
 }
 
 TEST_CASE("SessionCoordinator: router affinity follows the active session identity") {

@@ -21,6 +21,7 @@ using pike::session::CompactionBoundaryRecord;
 using pike::session::ConversationRecord;
 using pike::session::JournalReader;
 using pike::session::JournalWriter;
+using pike::session::ListPersistedSessions;
 using pike::session::ToolCallRecord;
 using pike::session::ToolExecutionRecord;
 using pike::session::UserBashRecord;
@@ -41,6 +42,38 @@ void SetParent(sqlite3* db, const std::string& record_id,
 }
 
 }  // namespace
+
+TEST_CASE("ListPersistedSessions: read-only listing never creates the journal") {
+  pike::test::TempSessionDb temp;
+
+  // A missing database means "no sessions yet": an empty list, no error,
+  // and no database file (or WAL sidecar) appears.
+  auto listed = ListPersistedSessions(temp.path());
+  REQUIRE(listed.has_value());
+  CHECK(listed->empty());
+  CHECK(!std::filesystem::exists(temp.path()));
+  CHECK(!std::filesystem::exists(temp.path() + "-wal"));
+  CHECK(!std::filesystem::exists(temp.path() + "-shm"));
+
+  // An explicit path lists committed sessions.
+  auto journal = JournalWriter::Open(temp.path());
+  REQUIRE(journal.has_value());
+  const auto created = journal->CreateSession("listed title");
+  REQUIRE(created.has_value());
+  listed = ListPersistedSessions(temp.path());
+  REQUIRE(listed.has_value());
+  REQUIRE(listed->size() == 1);
+  CHECK((*listed)[0].session_id == *created);
+  CHECK((*listed)[0].title == "listed title");
+
+  // An empty path resolves PIKE_SESSION_DB like the frontends do.
+  REQUIRE(::setenv("PIKE_SESSION_DB", temp.path().c_str(), 1) == 0);
+  auto via_env = ListPersistedSessions();
+  REQUIRE(::unsetenv("PIKE_SESSION_DB") == 0);
+  REQUIRE(via_env.has_value());
+  REQUIRE(via_env->size() == 1);
+  CHECK((*via_env)[0].session_id == *created);
+}
 
 TEST_CASE("JournalWriter: SQLite opens in WAL mode and commits strict order") {
   pike::test::TempSessionDb temp;

@@ -3,6 +3,7 @@
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/session/ConversationHistory.hpp"
+#include "pike/session/JournalWriter.hpp"
 #include "pike/session/TurnEngine.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
@@ -56,6 +57,14 @@ struct SessionCoordinator::Impl {
     std::function<void(const ReadModelEvent&)> live{};
   };
 
+  // Journal + history owned on behalf of a frontend that opened the session
+  // through SessionCoordinator::Open(). The borrowing constructor below
+  // leaves this empty.
+  struct Owned {
+    JournalWriter journal;
+    ConversationHistory history;
+  };
+
   Impl(pike::EventLoop& loop_ref, pike::ai::ProviderAdapter& adapter_ref,
        pike::tools::ToolPipeline& pipeline_ref,
        ConversationHistory& history_ref, Config cfg)
@@ -65,30 +74,70 @@ struct SessionCoordinator::Impl {
         history(history_ref),
         config(std::move(cfg)),
         state(BuildBase(history)) {
+    AttachPipelineObservers();
+  }
+
+  Impl(pike::EventLoop& loop_ref, pike::ai::ProviderAdapter& adapter_ref,
+       pike::tools::ToolPipeline& pipeline_ref, std::unique_ptr<Owned> owned_in,
+       Config cfg)
+      : loop(loop_ref),
+        adapter(adapter_ref),
+        pipeline(pipeline_ref),
+        owned(std::move(owned_in)),
+        history(owned->history),
+        config(std::move(cfg)),
+        state(BuildBase(history)) {
+    AttachPipelineObservers();
+  }
+
+  // Indirection for the pipeline observer callbacks: they capture this
+  // gate instead of `this` so that a coordinator whose successor already
+  // attached its own observers (TUI session switching opens the new session
+  // before releasing the old one) never calls into a dead Impl, and its
+  // destructor never clears the single observer slot out from under the
+  // successor. Destruction nulls `owner`, turning stale callbacks into
+  // no-ops.
+  struct ObserverGate {
+    Impl* owner;
+  };
+
+  void AttachPipelineObservers() {
+    gate = std::make_shared<ObserverGate>(ObserverGate{this});
+    const std::shared_ptr<ObserverGate> gate_ref = gate;
     adapter.SetSessionAffinity(state.session_id);
     pipeline.SetExecutionObserver(
-        [this](const pike::tools::ToolCallRequest& call,
-               pike::tools::ToolPipeline::ExecutionPhase phase) {
+        [gate_ref](const pike::tools::ToolCallRequest& call,
+                   pike::tools::ToolPipeline::ExecutionPhase phase) {
+          Impl* self = gate_ref->owner;
+          if (self == nullptr) {
+            return;
+          }
           if (phase == pike::tools::ToolPipeline::ExecutionPhase::kStarted) {
-            Publish(ToolStarted{.tool = ActiveToolExecution{
-                                    .tool_call_id = call.id,
-                                    .tool_name = call.name,
-                                    .arguments_json = call.arguments,
-                                }});
+            self->Publish(ToolStarted{.tool = ActiveToolExecution{
+                                          .tool_call_id = call.id,
+                                          .tool_name = call.name,
+                                          .arguments_json = call.arguments,
+                                      }});
           } else {
-            Publish(ToolPhaseChanged{.tool_call_id = call.id,
-                                     .running = false});
+            self->Publish(ToolPhaseChanged{.tool_call_id = call.id,
+                                           .running = false});
           }
         });
-    pipeline.SetOutputObserver([this](const pike::tools::ToolOutputChunk& chunk) {
-      Publish(ToolOutputDelta{
-          .tool_call_id = chunk.tool_call_id,
-          .stream = chunk.stream == pike::tools::ToolOutputStream::kStdout
-                        ? ReadToolStream::kStdout
-                        : ReadToolStream::kStderr,
-          .text = chunk.text,
-      });
-    });
+    pipeline.SetOutputObserver(
+        [gate_ref](const pike::tools::ToolOutputChunk& chunk) {
+          Impl* self = gate_ref->owner;
+          if (self == nullptr) {
+            return;
+          }
+          self->Publish(ToolOutputDelta{
+              .tool_call_id = chunk.tool_call_id,
+              .stream =
+                  chunk.stream == pike::tools::ToolOutputStream::kStdout
+                      ? ReadToolStream::kStdout
+                      : ReadToolStream::kStderr,
+              .text = chunk.text,
+          });
+        });
   }
 
   static ReadModelBase BuildBase(const ConversationHistory& history) {
@@ -452,7 +501,12 @@ struct SessionCoordinator::Impl {
   pike::EventLoop& loop;
   pike::ai::ProviderAdapter& adapter;
   pike::tools::ToolPipeline& pipeline;
+  // Non-null when the session was opened through SessionCoordinator::Open();
+  // must be declared before `history` so the reference binds to a live
+  // history and destruction order stays safe.
+  std::unique_ptr<Owned> owned{};
   ConversationHistory& history;
+  std::shared_ptr<ObserverGate> gate{};
   Config config;
   ReadModelBase state;
   std::vector<std::unique_ptr<Subscriber>> subscribers;
@@ -470,11 +524,54 @@ SessionCoordinator::SessionCoordinator(pike::EventLoop& loop,
   impl_->this_owner = this;
 }
 
+SessionCoordinator::SessionCoordinator(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {
+  impl_->this_owner = this;
+}
+
+Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
+    pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
+    pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec) {
+  std::string db_path = spec.journal_path;
+  if (db_path.empty()) {
+    PIKE_ASSIGN_OR_RETURN(db_path, DefaultSessionDatabasePath());
+  }
+  PIKE_ASSIGN_OR_RETURN(JournalWriter journal, JournalWriter::Open(db_path));
+
+  // Stable heap address for the journal BEFORE the history binds to it:
+  // ConversationHistory keeps a raw JournalWriter*, so the journal's final
+  // address must be fixed first and the history created/loaded against it.
+  auto owned =
+      std::make_unique<Impl::Owned>(Impl::Owned{.journal = std::move(journal)});
+
+  ConversationHistory history{""};
+  if (spec.resume_session_id.empty()) {
+    PIKE_ASSIGN_OR_RETURN(
+        history, ConversationHistory::Create(owned->journal, spec.title));
+  } else {
+    PIKE_ASSIGN_OR_RETURN(
+        history,
+        ConversationHistory::Load(owned->journal, spec.resume_session_id));
+    // Fork before the first Base snapshot: the resumed session observes the
+    // forked cursor exactly as if SwitchBranch had been its first command.
+    if (!spec.fork_record_id.empty()) {
+      PIKE_TRY(history.Fork(spec.fork_record_id));
+    }
+  }
+  owned->history = std::move(history);
+
+  auto impl = std::make_unique<Impl>(loop, adapter, pipeline, std::move(owned),
+                                     std::move(config));
+  return std::unique_ptr<SessionCoordinator>{new SessionCoordinator(
+      std::move(impl))};
+}
+
 SessionCoordinator::~SessionCoordinator() {
-  // The pipeline may outlive the coordinator; never leave observers that
-  // capture a destroyed projection behind.
-  impl_->pipeline.SetExecutionObserver({});
-  impl_->pipeline.SetOutputObserver({});
+  // The pipeline may outlive the coordinator: the installed callbacks
+  // capture the observer gate, so nulling it turns them into no-ops instead
+  // of dangling calls (and never disturbs a successor coordinator that
+  // already attached its own observers to the single observer slot).
+  impl_->gate->owner = nullptr;
 }
 
 Result<void> SessionCoordinator::Submit(const SessionCommand& command) {
