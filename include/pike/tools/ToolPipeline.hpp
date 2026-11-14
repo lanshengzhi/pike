@@ -54,7 +54,7 @@ struct ToolOutputChunk {
 };
 
 // Executes the built-in workspace tools (`read_file`, `write_file`,
-// `edit_file`, `bash`) through the five-stage Tool Pipeline:
+// `edit_file`, `bash`, `codemode`) through the five-stage Tool Pipeline:
 //
 //   Validate   - parse the arguments JSON and check required fields and
 //                types per tool. Unknown fields, missing required fields,
@@ -68,7 +68,10 @@ struct ToolOutputChunk {
 //                operations within their group; mutating and shell tools keep
 //                strict request order. A read group runs at its position in
 //                the request stream, so reads observe every mutation
-//                requested before them.
+//                requested before them. `codemode` occupies the serial lane;
+//                the host calls one script issues through a single nested pump
+//                reproduce the same contract, so a shell command still sees
+//                the workspace as of its guest request position.
 //   Execute    - run the scheduled lanes on the reactor thread. bash runs
 //                asynchronously through the ProcDriver and is pumped to
 //                completion with EventLoop::RunUntil; read_file streams
@@ -101,6 +104,10 @@ class ToolPipeline {
     std::size_t max_output_bytes{1u << 20};
     // Maximum bytes read_file returns.
     std::size_t max_read_bytes{1u << 20};
+    // QuickJS guest allocation ceiling for the codemode tool.
+    std::size_t codemode_memory_limit_bytes{64u << 20};
+    // Default codemode wall-clock budget; a per-call timeout_ms wins.
+    std::chrono::milliseconds codemode_default_timeout{30000};
     // Optional execution progress observer; empty disables notifications.
     ExecutionObserver observer{};
     // Optional incremental output observer (stdout/stderr tails).

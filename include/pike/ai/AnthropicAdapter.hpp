@@ -19,6 +19,10 @@ namespace pike::ai {
 //     as ordered content blocks when ModelMessage::blocks is non-empty,
 //     else as a string; kTool serializes as a user message carrying one
 //     tool_result block (ModelMessage::tool_use_id is required).
+//   - Thinking blocks are replayed only when they carry a provider
+//     signature. Signature-less thinking (e.g. from a proxied stream) is
+//     dropped so the next turn cannot fail with HTTP 400; a message left
+//     with no replayable content at all fails with kInvalidArgument.
 //   - "max_tokens" is required by Anthropic: SamplingParameters::max_tokens
 //     when set, else kDefaultMaxTokens.
 // ToolUseBlock::input_json is validated as a JSON object and embedded

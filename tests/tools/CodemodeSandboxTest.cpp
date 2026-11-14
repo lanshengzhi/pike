@@ -1,0 +1,360 @@
+#include <doctest/doctest.h>
+
+#include <pike/support/EventLoop.hpp>
+#include <pike/tools/ToolPipeline.hpp>
+
+#include <chrono>
+#include <charconv>
+#include <cstdint>
+#include <cstdlib>
+#include <fcntl.h>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using pike::tools::ToolCallRequest;
+using pike::tools::ToolOutcome;
+using pike::tools::ToolPipeline;
+
+class TempDir {
+ public:
+  TempDir() {
+    char tmpl[] = "/tmp/pike-codemode-test-XXXXXX";
+    char* made = ::mkdtemp(tmpl);
+    if (made != nullptr) {
+      path_ = made;
+    }
+  }
+  ~TempDir() {
+    if (!path_.empty()) {
+      const std::string cmd = "rm -rf '" + path_ + "'";
+      if (std::system(cmd.c_str()) != 0) {
+        // Best-effort cleanup.
+      }
+    }
+  }
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+
+  [[nodiscard]] const std::string& Path() const { return path_; }
+
+ private:
+  std::string path_{};
+};
+
+void WriteFile(const std::string& path, std::string_view content) {
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  REQUIRE(fd >= 0);
+  std::size_t written = 0;
+  while (written < content.size()) {
+    const ssize_t n =
+        ::write(fd, content.data() + written, content.size() - written);
+    REQUIRE(n > 0);
+    written += static_cast<std::size_t>(n);
+  }
+  REQUIRE(::close(fd) == 0);
+}
+
+std::string ReadFileText(const std::string& dir, std::string_view name) {
+  const int fd = ::open((dir + "/" + std::string{name}).c_str(), O_RDONLY);
+  REQUIRE(fd >= 0);
+  std::string content;
+  char buf[256];
+  ssize_t n = 0;
+  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+    content.append(buf, static_cast<std::size_t>(n));
+  }
+  REQUIRE(::close(fd) == 0);
+  return content;
+}
+
+std::string JsonEscape(std::string_view value) {
+  std::string out;
+  out.reserve(value.size() + 8);
+  for (const char c : value) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        out += c;
+        break;
+    }
+  }
+  return out;
+}
+
+std::string CodemodeArguments(std::string_view script,
+                              std::optional<std::uint64_t> timeout_ms = {}) {
+  std::string json = "{\"script\":\"" + JsonEscape(script) + "\"";
+  if (timeout_ms.has_value()) {
+    json += ",\"timeout_ms\":" + std::to_string(*timeout_ms);
+  }
+  json += "}";
+  return json;
+}
+
+ToolOutcome RunCodemode(ToolPipeline& pipeline, std::string_view script,
+                        std::optional<std::uint64_t> timeout_ms = {}) {
+  const std::vector<ToolCallRequest> calls{ToolCallRequest{
+      .id = "call_codemode",
+      .name = "codemode",
+      .arguments = CodemodeArguments(script, timeout_ms),
+  }};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+  REQUIRE(outcomes.size() == 1);
+  return outcomes[0];
+}
+
+}  // namespace
+
+TEST_CASE("ToolPipeline codemode: awaits host tools sequentially and consolidates a result") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(workspace.Path() + "/note.txt", "alpha\nbeta\n");
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    const first = await tools.read_file({ path: "note.txt", limit: 1 });
+    const second = await tools.bash({ command: "printf 'from-bash'" });
+    return JSON.stringify({
+      first: first.trim(),
+      second: second.split("\n").pop().trim(),
+    });
+  )");
+
+  CAPTURE(outcome.error.message);
+  CHECK(outcome.success == true);
+  CHECK(outcome.content == R"({"first":"alpha","second":"from-bash"})");
+}
+TEST_CASE("ToolPipeline codemode: Promise.allSettled runs host tools concurrently and filters failures") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(workspace.Path() + "/note.txt", "alpha\n");
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    const settled = await Promise.allSettled([
+      tools.read_file({ path: "note.txt" }),
+      tools.read_file({ path: "missing.txt" }),
+      tools.bash({ command: "printf ok" }),
+    ]);
+    const values = settled
+      .filter((entry) => entry.status === "fulfilled")
+      .map((entry) => entry.value.trim());
+    const failures = settled
+      .filter((entry) => entry.status === "rejected")
+      .map((entry) => entry.reason.code);
+    return JSON.stringify({ values, failures });
+  )");
+
+  CHECK(outcome.success == true);
+  CHECK(outcome.content.find(R"("alpha")") != std::string::npos);
+  CHECK(outcome.content.find(R"("exit_code=0\nok")") != std::string::npos);
+  CHECK(outcome.content.find(R"("failures":["NotFound"])") != std::string::npos);
+}
+
+TEST_CASE("ToolPipeline codemode: concurrent bash host calls overlap on the reactor") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    const started = Date.now();
+    const settled = await Promise.allSettled([
+      tools.bash({ command: "sleep 0.3; printf a" }),
+      tools.bash({ command: "sleep 0.3; printf b" }),
+    ]);
+    return JSON.stringify({
+      elapsed_ms: Date.now() - started,
+      values: settled.map((entry) => entry.value.split("\n").pop()),
+    });
+  )");
+
+  CHECK(outcome.success == true);
+  CHECK(outcome.content.find(R"("values":["a","b"])") != std::string::npos);
+  // Sequential execution would take >= 600ms; the nested pump overlaps them.
+  const std::size_t elapsed_pos = outcome.content.find("elapsed_ms\":");
+  REQUIRE(elapsed_pos != std::string::npos);
+  long elapsed = -1;
+  const char* begin = outcome.content.data() + elapsed_pos + 12;
+  const auto parsed = std::from_chars(begin, outcome.content.data() + outcome.content.size(),
+                                      elapsed);
+  REQUIRE(parsed.ec == std::errc{});
+  CHECK(elapsed < 520);
+}
+
+TEST_CASE("ToolPipeline codemode: a trailing expression is the completion value") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(workspace.Path() + "/note.txt", "alpha\n");
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    const text = await tools.read_file({ path: "note.txt" });
+    text.trim();
+  )");
+
+  CHECK(outcome.success == true);
+  CHECK(outcome.content == "alpha");
+}
+
+TEST_CASE("ToolPipeline codemode: an infinite script is interrupted with SandboxTimeout") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop,
+                        {.workspace_root = workspace.Path(),
+                         .codemode_default_timeout = std::chrono::milliseconds{100}}};
+
+  const ToolOutcome outcome = RunCodemode(pipeline, "while (true) {}");
+
+  CHECK(outcome.success == false);
+  CHECK(outcome.error.code == pike::ErrorCode::kSandboxTimeout);
+  CHECK(outcome.error.message.find("wall-clock") != std::string::npos);
+}
+
+TEST_CASE("ToolPipeline codemode: waiting on a host tool past the deadline times out") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop,
+                        {.workspace_root = workspace.Path(),
+                         .codemode_default_timeout = std::chrono::milliseconds{120}}};
+
+  const ToolOutcome outcome = RunCodemode(
+      pipeline, "return await tools.bash({ command: 'sleep 5' });");
+
+  CHECK(outcome.success == false);
+  CHECK(outcome.error.code == pike::ErrorCode::kSandboxTimeout);
+}
+
+TEST_CASE("ToolPipeline codemode: allocation past the memory ceiling fails with SandboxMemoryLimit") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .codemode_memory_limit_bytes = 4u << 20,
+       .codemode_default_timeout = std::chrono::seconds{5}}};
+
+  const ToolOutcome outcome = RunCodemode(
+      pipeline,
+      "const chunks = []; while (true) { chunks.push(new Array(65536).fill(7)); }");
+
+  CAPTURE(outcome.error.message);
+  CHECK(outcome.success == false);
+  CHECK(outcome.error.code == pike::ErrorCode::kSandboxMemoryLimit);
+  CHECK(outcome.error.message.find("memory limit") != std::string::npos);
+}
+
+TEST_CASE("ToolPipeline codemode: validation rejects missing scripts and bad timeouts") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const std::vector<ToolCallRequest> calls{
+      ToolCallRequest{.id = "missing", .name = "codemode", .arguments = "{}"},
+      ToolCallRequest{.id = "zero_timeout", .name = "codemode",
+                      .arguments = R"({"script":"1","timeout_ms":0})"},
+  };
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+
+  REQUIRE(outcomes.size() == 2);
+  CHECK(outcomes[0].success == false);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
+  CHECK(outcomes[0].error.message.find("script") != std::string::npos);
+  CHECK(outcomes[1].success == false);
+  CHECK(outcomes[1].error.code == pike::ErrorCode::kToolValidationFailed);
+  CHECK(outcomes[1].error.message.find("timeout_ms") != std::string::npos);
+}
+
+// The pipeline's Schedule stage keeps mutating and shell tools in one serial
+// lane. Guest host calls must preserve that contract inside a single
+// Promise.allSettled: a shell command sees the workspace as of its request
+// position, so a mutation requested after it cannot leak backwards.
+TEST_CASE("ToolPipeline codemode: host calls keep strict guest request order") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    const settled = await Promise.allSettled([
+      tools.write_file({ path: "race.txt", content: "first" }),
+      tools.write_file({ path: "race.txt", content: "second" }),
+      tools.bash({ command: "sleep 0.1; cat race.txt" }),
+      tools.write_file({ path: "race.txt", content: "third" }),
+    ]);
+    const rejected = settled.filter((entry) => entry.status === "rejected");
+    if (rejected.length > 0) throw rejected[0].reason;
+    return settled[2].value.split("\n").pop();
+  )");
+
+  CAPTURE(outcome.error.message);
+  CHECK(outcome.success == true);
+  CHECK(outcome.content == "second");
+  CHECK(ReadFileText(workspace.Path(), "race.txt") == "third");
+}
+
+TEST_CASE("ToolPipeline codemode: a timed-out run leaves no queued host calls behind") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop,
+                        {.workspace_root = workspace.Path(),
+                         .codemode_default_timeout = std::chrono::milliseconds{120}}};
+
+  // The write is queued behind the slow shell command and must be cancelled
+  // with the run instead of firing into the next one.
+  const ToolOutcome timed_out = RunCodemode(pipeline, R"(
+    await Promise.allSettled([
+      tools.bash({ command: "sleep 5" }),
+      tools.write_file({ path: "abandoned.txt", content: "never" }),
+    ]);
+  )");
+  CHECK(timed_out.success == false);
+  CHECK(timed_out.error.code == pike::ErrorCode::kSandboxTimeout);
+
+  const ToolOutcome next_run = RunCodemode(pipeline, R"(
+    await tools.write_file({ path: "kept.txt", content: "kept" });
+    return (await tools.read_file({ path: "kept.txt" })).trim();
+  )");
+  CAPTURE(next_run.error.message);
+  CHECK(next_run.success == true);
+  CHECK(next_run.content == "kept");
+  CHECK(ReadFileText(workspace.Path(), "kept.txt") == "kept");
+}
+
+TEST_CASE("ToolPipeline codemode: reads observe the mutations requested before them") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(workspace.Path() + "/note.txt", "original\n");
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    const settled = await Promise.allSettled([
+      tools.write_file({ path: "note.txt", content: "first" }),
+      tools.edit_file({ path: "note.txt", old_text: "first", new_text: "second" }),
+      tools.read_file({ path: "note.txt" }),
+    ]);
+    return settled[2].value.trim();
+  )");
+
+  CAPTURE(outcome.error.message);
+  CHECK(outcome.success == true);
+  CHECK(outcome.content == "second");
+}

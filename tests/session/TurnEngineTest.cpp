@@ -154,12 +154,51 @@ TEST_CASE("TurnEngine: multi-turn loop reads, edits, and verifies a workspace fi
   for (const auto& request : adapter.Requests()) {
     CHECK(request.model == "mock-model");
     CHECK(request.system == "system");
-    CHECK(request.tools.size() == 4);
+    CHECK(request.tools.size() == 5);
   }
   REQUIRE(adapter.Requests()[1].messages.size() == 4);
   CHECK(adapter.Requests()[1].messages[2].content == "hello pike\n");
   CHECK(adapter.Requests()[1].messages[3].content.find("unknown tool") !=
         std::string::npos);
+}
+
+TEST_CASE("TurnEngine: codemode is advertised and can call workspace tools mid-run") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(workspace.Path(), "greeting.txt", "alpha\n");
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events =
+                   {Call("c_codemode", "codemode",
+                         R"({"script":"const text = await tools.read_file({ path: 'greeting.txt' }); return text.trim().toUpperCase();"})"),
+                    StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "Sandbox result received."},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+
+  TurnEngine engine{loop, adapter, pipeline, {}};
+  const auto result = engine.Run("run codemode");
+
+  REQUIRE(result.has_value());
+  CHECK(result->turns == 2);
+  REQUIRE(adapter.Requests().size() == 2);
+  const auto& schemas = adapter.Requests()[0].tools;
+  REQUIRE(schemas.size() == 5);
+  bool saw_codemode = false;
+  for (const auto& schema : schemas) {
+    saw_codemode = saw_codemode || schema.name == "codemode";
+  }
+  CHECK(saw_codemode);
+
+  using pike::ai::MessageRole;
+  REQUIRE(result->transcript.size() == 4);
+  CHECK(result->transcript[2].role == MessageRole::kTool);
+  CHECK(result->transcript[2].tool_call_id == "c_codemode");
+  CHECK(result->transcript[2].content == "ALPHA");
 }
 
 TEST_CASE("TurnEngine: tool failures are fed back without aborting the run") {

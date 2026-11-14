@@ -284,7 +284,7 @@ TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, verifies, and feed
   REQUIRE(request1.has_value());
   REQUIRE(request3.has_value());
 
-  CHECK((*request0)["tools"].get_array().size() == 4);
+  CHECK((*request0)["tools"].get_array().size() == 5);
   const auto& messages1 = (*request1)["messages"].get_array();
   REQUIRE(messages1.size() == 3);
   CHECK(messages1[0]["role"].get_string() == "user");

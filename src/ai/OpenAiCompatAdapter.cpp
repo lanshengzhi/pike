@@ -101,8 +101,16 @@ Result<std::string> BuildRequestBody(const InferenceRequest& request) {
   }
   body.messages.reserve(body.messages.size() + request.messages.size());
   for (const ModelMessage& message : request.messages) {
+    std::optional<std::string> content = message.content;
+    // Assistant tool-call turns have no text to send when the model only
+    // requested tools; OpenAI-compatible gateways reject an empty string
+    // content, so omit the field entirely in that case.
+    if (message.role == MessageRole::kAssistant &&
+        !message.tool_calls.empty() && message.content.empty()) {
+      content.reset();
+    }
     WireMessage wire{.role = std::string{RoleName(message.role)},
-                     .content = message.content};
+                     .content = std::move(content)};
     if (!message.tool_calls.empty()) {
       std::vector<WireToolCall> calls;
       calls.reserve(message.tool_calls.size());

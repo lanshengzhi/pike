@@ -361,6 +361,73 @@ TEST_CASE("SerializeAnthropicRequest: thinking blocks carry their signature") {
   CHECK((*assistant.blocks)[1].type == std::optional<std::string>{"text"});
 }
 
+TEST_CASE("SerializeAnthropicRequest: replay drops thinking blocks without a signature") {
+  SUBCASE("signature-less thinking is omitted while other blocks survive") {
+    InferenceRequest request;
+    request.model = "claude-mock-1";
+    request.messages = {
+        ModelMessage{.role = MessageRole::kUser, .content = "Hi"},
+        ModelMessage{.role = MessageRole::kAssistant,
+                     .blocks = {ThinkingBlock{.thinking = "unsigned reasoning"},
+                                TextBlock{.text = "Answer: 42"}}},
+    };
+
+    const auto payload = pike::ai::SerializeAnthropicRequest(request);
+    REQUIRE(payload.has_value());
+    const auto parsed = ParsePayload(*payload);
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->messages.size() == 2);
+    const ReadMessage& assistant = parsed->messages[1];
+    REQUIRE(assistant.blocks.has_value());
+    REQUIRE(assistant.blocks->size() == 1);
+    CHECK((*assistant.blocks)[0].type == std::optional<std::string>{"text"});
+    CHECK((*assistant.blocks)[0].text ==
+          std::optional<std::string>{"Answer: 42"});
+    CHECK((*assistant.blocks)[0].signature == std::nullopt);
+  }
+
+  SUBCASE("signed thinking still round-trips verbatim") {
+    InferenceRequest request;
+    request.model = "claude-mock-1";
+    request.messages = {
+        ModelMessage{.role = MessageRole::kUser, .content = "Hi"},
+        ModelMessage{.role = MessageRole::kAssistant,
+                     .blocks = {ThinkingBlock{.thinking = "signed reasoning",
+                                              .signature = "sig-abc"},
+                                TextBlock{.text = "Answer: 42"}}},
+    };
+
+    const auto payload = pike::ai::SerializeAnthropicRequest(request);
+    REQUIRE(payload.has_value());
+    const auto parsed = ParsePayload(*payload);
+    REQUIRE(parsed.has_value());
+    const ReadMessage& assistant = parsed->messages[1];
+    REQUIRE(assistant.blocks.has_value());
+    REQUIRE(assistant.blocks->size() == 2);
+    CHECK((*assistant.blocks)[0].type ==
+          std::optional<std::string>{"thinking"});
+    CHECK((*assistant.blocks)[0].thinking ==
+          std::optional<std::string>{"signed reasoning"});
+    CHECK((*assistant.blocks)[0].signature ==
+          std::optional<std::string>{"sig-abc"});
+  }
+
+  SUBCASE("an assistant message left with only unsigned thinking fails typed") {
+    InferenceRequest request;
+    request.model = "claude-mock-1";
+    request.messages = {
+        ModelMessage{.role = MessageRole::kAssistant,
+                     .blocks = {ThinkingBlock{.thinking = "unsigned"}}},
+    };
+
+    const auto payload = pike::ai::SerializeAnthropicRequest(request);
+    REQUIRE(!payload.has_value());
+    CHECK(payload.error().code == pike::ErrorCode::kInvalidArgument);
+    CHECK(payload.error().message.find("without signatures") !=
+          std::string::npos);
+  }
+}
+
 TEST_CASE("SerializeAnthropicRequest: kSystem messages fold into the system string") {
   InferenceRequest request;
   request.model = "claude-mock-1";
