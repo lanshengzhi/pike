@@ -336,6 +336,108 @@ TEST_CASE("ToolPipeline read_file: non-regular files are rejected with a structu
   }
 }
 
+TEST_CASE("ToolPipeline write_file: non-regular targets are rejected without opening them") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("a FIFO target with a live reader never receives a write") {
+    const std::string fifo = JoinPath(workspace.Path(), "sink.fifo");
+    REQUIRE(::mkfifo(fifo.c_str(), 0644) == 0);
+    // A live reader makes the old O_WRONLY open() succeed immediately, so a
+    // regression is an observable wrong write instead of an indefinite hang.
+    const int reader = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    REQUIRE(reader >= 0);
+    const auto started = std::chrono::steady_clock::now();
+    const ToolOutcome outcome = RunOne(
+        pipeline, "fifo_write", "write_file",
+        R"({"path":"sink.fifo","content":"pwned\n"})");
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    REQUIRE(::close(reader) == 0);
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
+    CHECK(elapsed < std::chrono::seconds{5});
+    struct stat st {};
+    REQUIRE(::lstat(fifo.c_str(), &st) == 0);
+    CHECK(S_ISFIFO(st.st_mode));
+  }
+
+  SUBCASE("a directory target is rejected as a non-regular file") {
+    REQUIRE(::mkdir(JoinPath(workspace.Path(), "dir").c_str(), 0755) == 0);
+    const ToolOutcome outcome = RunOne(
+        pipeline, "dir_write", "write_file",
+        R"({"path":"dir","content":"pwned\n"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
+  }
+
+  SUBCASE("a unix socket target is rejected as a non-regular file") {
+    const std::string path = JoinPath(workspace.Path(), "sock");
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(fd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    REQUIRE(path.size() < sizeof(addr.sun_path));
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    REQUIRE(::bind(fd, reinterpret_cast<const sockaddr*>(&addr),
+                   sizeof(addr)) == 0);
+    const ToolOutcome outcome = RunOne(
+        pipeline, "sock_write", "write_file",
+        R"({"path":"sock","content":"pwned\n"})");
+    REQUIRE(::close(fd) == 0);
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE("ToolPipeline write_file: a FIFO planted after authorization is rejected without blocking") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  const std::string fifo = JoinPath(workspace.Path(), "late.fifo");
+  int reader = -1;
+  bool planted = false;
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .observer =
+           [&reader, &planted, &fifo](
+               const ToolCallRequest& call,
+               ToolPipeline::ExecutionPhase phase) {
+             if (call.id != "plant_fifo" ||
+                 phase != ToolPipeline::ExecutionPhase::kStarted || planted) {
+               return;
+             }
+             const bool made = ::mkfifo(fifo.c_str(), 0644) == 0;
+             reader = made ? ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+                           : -1;
+             planted = made && reader >= 0;
+           }}};
+
+  const auto started = std::chrono::steady_clock::now();
+  const ToolOutcome outcome =
+      RunOne(pipeline, "plant_fifo", "write_file",
+             R"({"path":"late.fifo","content":"pwned\n"})");
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  if (reader >= 0) {
+    REQUIRE(::close(reader) == 0);
+  }
+  REQUIRE(planted);
+  CHECK(outcome.success == false);
+  CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+  CHECK(outcome.error.message.find("not a regular file") !=
+        std::string::npos);
+  CHECK(elapsed < std::chrono::seconds{5});
+  struct stat st {};
+  REQUIRE(::lstat(fifo.c_str(), &st) == 0);
+  CHECK(S_ISFIFO(st.st_mode));
+}
+
 TEST_CASE("ToolPipeline authorization: paths escaping the workspace are rejected") {
   pike::EventLoop loop;
   TempDir workspace;
@@ -429,6 +531,17 @@ TEST_CASE("ToolPipeline authorization: symlinks cannot escape the workspace") {
     CHECK(outcome.success == true);
     CHECK(outcome.content == "inside\n");
   }
+
+  SUBCASE("writing through a symlink to a file inside the workspace remains usable") {
+    WriteFile(JoinPath(workspace.Path(), "inside.txt"), "inside\n");
+    REQUIRE(::symlink(JoinPath(workspace.Path(), "inside.txt").c_str(),
+                      JoinPath(workspace.Path(), "write-alias.txt").c_str()) == 0);
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c6", "write_file",
+               R"({"path":"write-alias.txt","content":"updated\n"})");
+    CHECK(outcome.success == true);
+    CHECK(ReadFileText(workspace.Path(), "inside.txt") == "updated\n");
+  }
 }
 
 TEST_CASE("ToolPipeline write_file: creates missing parent directories and overwrites") {
@@ -464,6 +577,42 @@ TEST_CASE("ToolPipeline write_file: creates missing parent directories and overw
     REQUIRE(n > 0);
     CHECK(std::string(buf, static_cast<std::size_t>(n)) == "after\n");
   }
+}
+
+TEST_CASE("ToolPipeline write_file: a target swapped after authorization is rejected") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  TempDir outside;
+  WriteFile(JoinPath(workspace.Path(), "victim.txt"), "inside\n");
+  WriteFile(JoinPath(outside.Path(), "secret.txt"), "outside\n");
+
+  bool swapped = false;
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .observer =
+           [&swapped, &workspace, &outside](
+               const ToolCallRequest& call,
+               ToolPipeline::ExecutionPhase phase) {
+             if (call.id != "swap_write" ||
+                 phase != ToolPipeline::ExecutionPhase::kStarted || swapped) {
+               return;
+             }
+             swapped = ::unlink(JoinPath(workspace.Path(), "victim.txt").c_str()) == 0;
+             swapped = swapped &&
+                       ::symlink(JoinPath(outside.Path(), "secret.txt").c_str(),
+                                 JoinPath(workspace.Path(), "victim.txt").c_str()) == 0;
+           }}};
+
+  const ToolOutcome outcome =
+      RunOne(pipeline, "swap_write", "write_file",
+             R"({"path":"victim.txt","content":"pwned\n"})");
+  REQUIRE(swapped);
+  CHECK(outcome.success == false);
+  CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+  CHECK(outcome.error.message.find("changed") != std::string::npos);
+  // The swap target outside the workspace is never opened or truncated.
+  CHECK(ReadFileText(outside.Path(), "secret.txt") == "outside\n");
 }
 
 TEST_CASE("ToolPipeline edit_file: exact unique replacement, deterministic ambiguity failures") {
@@ -521,6 +670,41 @@ TEST_CASE("ToolPipeline edit_file: exact unique replacement, deterministic ambig
     REQUIRE(n > 0);
     CHECK(std::string(buf, static_cast<std::size_t>(n)) == "dup\ndup\n");
   }
+}
+
+TEST_CASE("ToolPipeline edit_file: a target swapped after authorization is rejected before rewrite") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  TempDir outside;
+  WriteFile(JoinPath(workspace.Path(), "code.txt"), "inside text\n");
+  WriteFile(JoinPath(outside.Path(), "secret.txt"), "outside text\n");
+
+  bool swapped = false;
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .observer =
+           [&swapped, &workspace, &outside](
+               const ToolCallRequest& call,
+               ToolPipeline::ExecutionPhase phase) {
+             if (call.id != "swap_edit" ||
+                 phase != ToolPipeline::ExecutionPhase::kStarted || swapped) {
+               return;
+             }
+             swapped = ::unlink(JoinPath(workspace.Path(), "code.txt").c_str()) == 0;
+             swapped = swapped &&
+                       ::symlink(JoinPath(outside.Path(), "secret.txt").c_str(),
+                                 JoinPath(workspace.Path(), "code.txt").c_str()) == 0;
+           }}};
+
+  const ToolOutcome outcome =
+      RunOne(pipeline, "swap_edit", "edit_file",
+             R"({"path":"code.txt","old_text":"outside","new_text":"pwned"})");
+  REQUIRE(swapped);
+  CHECK(outcome.success == false);
+  CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+  CHECK(outcome.error.message.find("changed") != std::string::npos);
+  CHECK(ReadFileText(outside.Path(), "secret.txt") == "outside text\n");
 }
 
 TEST_CASE("ToolPipeline bash: asynchronous shell execution inside the workspace") {
