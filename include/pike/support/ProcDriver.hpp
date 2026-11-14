@@ -93,8 +93,11 @@ class ProcDriver {
   // failing to exec surfaces as ErrorCode::kSubprocessFailed). While
   // confirming the exec, Spawn drives the reactor through a nested pump so
   // timers and in-flight children stay responsive even if the kernel is slow
-  // to load the child; if confirmation exceeds an internal bound the child
-  // is killed and the spawn fails with ErrorCode::kTimeout.
+  // to load the child. Confirmation never blocks the reactor thread:
+  // exceeding the internal bound abandons the child and fails the spawn
+  // with ErrorCode::kTimeout, and an exhausted nested-pump depth (or a
+  // registration failure) propagates that error after cleaning up the
+  // child.
   [[nodiscard]] Result<OpId> Spawn(std::vector<std::string> argv,
                                    SpawnConfig config,
                                    OutputCallback on_output,
