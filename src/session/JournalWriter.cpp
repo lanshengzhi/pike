@@ -1079,4 +1079,24 @@ Result<std::string> DefaultSessionDatabasePath() {
       "XDG_DATA_HOME, or HOME");
 }
 
+Result<std::vector<SessionSummary>> ListPersistedSessions(
+    std::string_view journal_path) {
+  std::string path;
+  if (journal_path.empty()) {
+    PIKE_ASSIGN_OR_RETURN(path, DefaultSessionDatabasePath());
+  } else {
+    path = std::string{journal_path};
+  }
+  auto journal = JournalReader::Open(path);
+  if (!journal.has_value()) {
+    // A missing journal means "no sessions yet", never an error, and the
+    // read-only open already guarantees no database file is created.
+    if (journal.error().code == ErrorCode::kNotFound) {
+      return std::vector<SessionSummary>{};
+    }
+    return std::unexpected(journal.error());
+  }
+  return journal->ListSessions();
+}
+
 }  // namespace pike::session

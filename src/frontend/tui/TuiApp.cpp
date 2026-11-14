@@ -1,22 +1,14 @@
 #include "pike/tui/TuiApp.hpp"
 
-#include "pike/ai/AnthropicAdapter.hpp"
-#include "pike/ai/Catalog.hpp"
-#include "pike/ai/HttpTransport.hpp"
-#include "pike/ai/MockAdapter.hpp"
-#include "pike/ai/OpenAiCompatAdapter.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
-#include "pike/session/ConversationHistory.hpp"
+#include "pike/frontend/AppWiring.hpp"
 #include "pike/session/ConversationRecord.hpp"
-#include "pike/session/JournalWriter.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
+#include "pike/session/SessionDirectory.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
-#include "pike/tools/McpConfig.hpp"
-#include "pike/tools/McpHttpClient.hpp"
-#include "pike/tools/McpStdioClient.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include "TerminalInput.hpp"
@@ -264,129 +256,6 @@ std::string ResultMessage(const pike::Error& error) {
   return std::string{pike::ErrorCodeName(error.code)} + ": " + error.message;
 }
 
-// ---- Provider construction ---------------------------------------------
-
-struct ProviderBundle {
-  std::optional<pike::ai::HttpTransport> transport{};
-  std::unique_ptr<pike::ai::ProviderAdapter> adapter{};
-  std::string model{};
-  std::string provider{};
-  std::vector<std::string> model_ids{};
-};
-
-pike::Result<ProviderBundle> BuildProvider(pike::EventLoop& loop) {
-  ProviderBundle bundle;
-  const char* provider_env = std::getenv("PIKE_PROVIDER");
-  const std::string_view provider =
-      provider_env != nullptr ? std::string_view{provider_env}
-                              : std::string_view{};
-  bundle.provider = std::string{provider};
-
-  if (provider == "mock") {
-    auto script = pike::ai::MockScriptFromEnv();
-    if (!script.has_value()) {
-      return std::unexpected(script.error());
-    }
-    bundle.adapter = std::make_unique<pike::ai::MockAdapter>(std::move(*script));
-    bundle.model_ids.push_back("mock");
-    return bundle;
-  }
-
-  if (provider == "openai") {
-    auto catalog = pike::ai::LoadCatalog();
-    if (!catalog.has_value()) {
-      return std::unexpected(catalog.error());
-    }
-    const pike::ai::ModelEndpoint* endpoint =
-        pike::ai::ResolveEndpoint(*catalog, {});
-    if (endpoint == nullptr) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "PIKE_PROVIDER=openai but no model endpoint is configured (set "
-          "PIKE_BASE_URL or add entries to $XDG_CONFIG_HOME/pike/models.json)");
-    }
-    bundle.model = endpoint->id;
-    for (const pike::ai::ModelEndpoint& model : catalog->models) {
-      bundle.model_ids.push_back(model.id);
-    }
-    auto created = pike::ai::OpenAiCompatAdapter::Create(
-        loop, {.base_url = endpoint->base_url,
-               .api_key = endpoint->api_key,
-               .router = endpoint->router});
-    if (!created.has_value()) {
-      return std::unexpected(created.error());
-    }
-    bundle.adapter =
-        std::make_unique<pike::ai::OpenAiCompatAdapter>(std::move(*created));
-    return bundle;
-  }
-
-  if (provider == "anthropic") {
-    const char* key = std::getenv("PIKE_API_KEY");
-    if (key == nullptr || *key == '\0') {
-      key = std::getenv("ANTHROPIC_API_KEY");
-    }
-    if (key == nullptr || *key == '\0') {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "PIKE_PROVIDER=anthropic requires PIKE_API_KEY or "
-                        "ANTHROPIC_API_KEY");
-    }
-    const char* model_env = std::getenv("PIKE_MODEL");
-    if (model_env == nullptr || *model_env == '\0') {
-      model_env = std::getenv("ANTHROPIC_MODEL");
-    }
-    if (model_env == nullptr || *model_env == '\0') {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "PIKE_PROVIDER=anthropic requires PIKE_MODEL or "
-                        "ANTHROPIC_MODEL");
-    }
-    bundle.model = model_env;
-    bundle.model_ids.push_back(bundle.model);
-
-    pike::ai::AnthropicAdapter::Config config;
-    config.api_key = key;
-    if (const char* base = std::getenv("PIKE_BASE_URL");
-        base != nullptr && *base != '\0') {
-      config.base_url = base;
-    } else if (const char* base = std::getenv("ANTHROPIC_BASE_URL");
-               base != nullptr && *base != '\0') {
-      config.base_url = base;
-    }
-    auto transport = pike::ai::HttpTransport::Create(loop);
-    if (!transport.has_value()) {
-      return std::unexpected(transport.error());
-    }
-    bundle.transport.emplace(std::move(*transport));
-    bundle.adapter = std::make_unique<pike::ai::AnthropicAdapter>(
-        loop, *bundle.transport, std::move(config));
-    return bundle;
-  }
-
-  if (provider.empty()) {
-    return pike::Fail(
-        pike::ErrorCode::kInvalidArgument,
-        "interactive mode requires PIKE_PROVIDER to select an adapter "
-        "(this build supports: mock, openai, anthropic)");
-  }
-  return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                    "unsupported PIKE_PROVIDER '" + std::string{provider} +
-                        "' (this build supports: mock, openai, anthropic)");
-}
-
-pike::Result<std::string> ResolveWorkspaceRoot() {
-  if (const char* env = std::getenv("PIKE_WORKSPACE");
-      env != nullptr && env[0] != '\0') {
-    return std::string{env};
-  }
-  char cwd[PATH_MAX];
-  if (::getcwd(cwd, sizeof(cwd)) == nullptr) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      std::string{"cannot resolve the working directory: "} +
-                          std::strerror(errno));
-  }
-  return std::string{cwd};
-}
-
 // ---- TUI state machine --------------------------------------------------
 
 // SIGWINCH via signalfd keeps resize handling on the same epoll reactor
@@ -444,21 +313,26 @@ class ResizeWatcher {
 
 class TuiApp {
  public:
+  // `coordinator` is the already-opened initial session (journal open,
+  // history create/load/fork all happened inside pike_session via
+  // SessionCoordinator::Open). `journal_path` is the same path override the
+  // session was opened with (empty = default resolution) and is reused for
+  // session switching and listing; the TUI never names JournalWriter or
+  // ConversationHistory (ADR-0004).
   TuiApp(pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
-         pike::tools::ToolPipeline& pipeline, pike::session::JournalWriter& journal,
-         std::unique_ptr<pike::session::ConversationHistory> history,
+         pike::tools::ToolPipeline& pipeline,
+         std::unique_ptr<pike::session::SessionCoordinator> coordinator,
          pike::session::SessionCoordinator::Config config,
-         std::vector<std::string> model_ids, std::string provider,
-         std::string fork_record_id, TerminalRenderer& renderer)
+         std::string journal_path, std::vector<std::string> model_ids,
+         std::string provider, TerminalRenderer& renderer)
       : loop_(loop),
         adapter_(adapter),
         pipeline_(pipeline),
-        journal_(journal),
-        history_(std::move(history)),
+        coordinator_(std::move(coordinator)),
         config_(std::move(config)),
+        journal_path_(std::move(journal_path)),
         model_ids_(std::move(model_ids)),
         provider_(std::move(provider)),
-        fork_record_id_(std::move(fork_record_id)),
         renderer_(renderer) {}
 
   void SetInitialPrompt(std::string prompt) {
@@ -468,17 +342,9 @@ class TuiApp {
 
   int Run() {
     status_message_ = "type a prompt  |  !shell  |  /model /session /compact /clear  |  Ctrl+D exits";
-    StartCoordinator();
-    if (!fork_record_id_.empty()) {
-      auto forked = coordinator_->Submit(pike::session::SessionCommand{
-          pike::session::SwitchBranch{.record_id = fork_record_id_}});
-      if (!forked.has_value()) {
-        renderer_.Finish();
-        std::fprintf(stderr, "%s\n", pike::FormatError(forked.error()).c_str());
-        return 2;
-      }
-    }
-
+    base_ = coordinator_->Snapshot();
+    committed_.clear();
+    pending_prompt_.clear();
     subscription_ = coordinator_->Subscribe(
         0, [this](const pike::session::ReadModelEvent& event) {
           OnEvent(event);
@@ -514,20 +380,21 @@ class TuiApp {
 
   enum class Overlay : std::uint8_t { kNone = 0, kModel, kSession };
 
-  void StartCoordinator() {
-    coordinator_ = std::make_unique<pike::session::SessionCoordinator>(
-        loop_, adapter_, pipeline_, *history_, config_);
-    base_ = coordinator_->Snapshot();
-    committed_.clear();
-    pending_prompt_.clear();
-  }
-
-  void StartSession(
-      std::unique_ptr<pike::session::ConversationHistory> history,
-      bool clear_screen) {
+  // Opens a new durable session inside pike_session and re-subscribes. On
+  // failure the previous coordinator stays active (the new one already
+  // attached the pipeline's single observer slot, so the destructive
+  // handoff below only runs on success).
+  void OpenCoordinator(const pike::session::SessionOpenSpec& spec,
+                       bool clear_screen) {
+    auto opened = pike::session::SessionCoordinator::Open(
+        loop_, adapter_, pipeline_, config_, spec);
+    if (!opened.has_value()) {
+      status_message_ = ResultMessage(opened.error());
+      RenderActive();
+      return;
+    }
     coordinator_.reset();
     subscription_ = pike::session::ReadModelSubscription{};
-    history_ = std::move(history);
     base_ = {};
     committed_.clear();
     pending_prompt_.clear();
@@ -535,8 +402,7 @@ class TuiApp {
     if (clear_screen) {
       renderer_.ClearScreen();
     }
-    coordinator_ = std::make_unique<pike::session::SessionCoordinator>(
-        loop_, adapter_, pipeline_, *history_, config_);
+    coordinator_ = std::move(*opened);
     subscription_ = coordinator_->Subscribe(
         0, [this](const pike::session::ReadModelEvent& event) {
           OnEvent(event);
@@ -1293,7 +1159,7 @@ class TuiApp {
     selector_index_ = 0;
     selector_items_.push_back(
         SelectorItem{.label = "+ new session", .value = "@new"});
-    auto sessions = journal_.ListSessions();
+    auto sessions = pike::session::ListPersistedSessions(journal_path_);
     if (!sessions.has_value()) {
       status_message_ = ResultMessage(sessions.error());
     } else {
@@ -1363,31 +1229,15 @@ class TuiApp {
   }
 
   void SwitchSession(const std::string& session_id) {
-    auto loaded =
-        pike::session::ConversationHistory::Load(journal_, session_id);
-    if (!loaded.has_value()) {
-      status_message_ = ResultMessage(loaded.error());
-      RenderActive();
-      return;
-    }
     status_message_ = "session " + ShortSessionId(session_id);
-    StartSession(
-        std::make_unique<pike::session::ConversationHistory>(std::move(*loaded)),
-        true);
+    OpenCoordinator(pike::session::SessionOpenSpec::Resume(session_id),
+                    /*clear_screen=*/true);
   }
 
   void StartNewSession() {
-    auto created =
-        pike::session::ConversationHistory::Create(journal_, "pike tui");
-    if (!created.has_value()) {
-      status_message_ = ResultMessage(created.error());
-      RenderActive();
-      return;
-    }
     status_message_ = "new session";
-    StartSession(
-        std::make_unique<pike::session::ConversationHistory>(std::move(*created)),
-        true);
+    OpenCoordinator(pike::session::SessionOpenSpec::New("pike tui"),
+                    /*clear_screen=*/true);
   }
 
   void RequestExit(int code) {
@@ -1404,12 +1254,12 @@ class TuiApp {
   pike::EventLoop& loop_;
   pike::ai::ProviderAdapter& adapter_;
   pike::tools::ToolPipeline& pipeline_;
-  pike::session::JournalWriter& journal_;
-  std::unique_ptr<pike::session::ConversationHistory> history_;
   pike::session::SessionCoordinator::Config config_;
+  // Journal path override the active session was opened with (empty =
+  // default resolution); reused for switching and listing only.
+  std::string journal_path_;
   std::vector<std::string> model_ids_;
   std::string provider_;
-  std::string fork_record_id_;
   TerminalRenderer& renderer_;
 
   std::unique_ptr<pike::session::SessionCoordinator> coordinator_{};
@@ -1438,13 +1288,13 @@ class TuiApp {
 int RunTui(const TuiOptions& options) {
   pike::EventLoop loop;
 
-  auto provider = BuildProvider(loop);
+  auto provider = pike::frontend::BuildProvider(loop);
   if (!provider.has_value()) {
     std::fprintf(stderr, "%s\n", pike::FormatError(provider.error()).c_str());
     return 2;
   }
 
-  auto workspace = ResolveWorkspaceRoot();
+  auto workspace = pike::frontend::ResolveWorkspaceRoot();
   if (!workspace.has_value()) {
     std::fprintf(stderr, "%s\n", pike::FormatError(workspace.error()).c_str());
     return 2;
@@ -1455,111 +1305,48 @@ int RunTui(const TuiOptions& options) {
     std::fprintf(stderr, "%s\n", pike::FormatError(mcp_config.error()).c_str());
     return 2;
   }
-  std::vector<std::unique_ptr<pike::tools::McpStdioClient>> mcp_stdio_clients;
-  std::vector<std::unique_ptr<pike::tools::McpHttpClient>> mcp_http_clients;
-  for (const pike::tools::McpServerDefinition& server : mcp_config->servers) {
-    if (server.transport == pike::tools::McpTransport::kStdio) {
-      auto client = std::make_unique<pike::tools::McpStdioClient>(loop);
-      auto started = client->Start(server.stdio);
-      if (!started.has_value()) {
-        std::fprintf(stderr, "%s\n",
-                     pike::FormatError(started.error().ToError()).c_str());
-        return 2;
-      }
-      mcp_stdio_clients.push_back(std::move(client));
-      continue;
-    }
-
-    if (!provider->transport.has_value()) {
-      auto created = pike::ai::HttpTransport::Create(loop);
-      if (!created.has_value()) {
-        std::fprintf(stderr, "%s\n",
-                     pike::FormatError(created.error()).c_str());
-        return 2;
-      }
-      provider->transport.emplace(std::move(*created));
-    }
-    const std::string server_name = server.http.name;
-    auto client = std::make_unique<pike::tools::McpHttpClient>(
-        loop, *provider->transport,
-        [server_name](std::string_view url) {
-          std::fprintf(stderr,
-                       "MCP server '%s' requires OAuth authorization; open:\n"
-                       "%.*s\n",
-                       server_name.c_str(), static_cast<int>(url.size()),
-                       url.data());
-        });
-    auto started = client->Start(server.http);
-    if (!started.has_value()) {
-      std::fprintf(stderr, "%s\n",
-                   pike::FormatError(started.error().ToError()).c_str());
-      return 2;
-    }
-    mcp_http_clients.push_back(std::move(client));
+  auto mcp = pike::frontend::StartMcpServers(
+      loop, provider->transport, *mcp_config,
+      [](std::string_view server_name, std::string_view url) {
+        std::fprintf(stderr,
+                     "MCP server '%.*s' requires OAuth authorization; open:\n"
+                     "%.*s\n",
+                     static_cast<int>(server_name.size()), server_name.data(),
+                     static_cast<int>(url.size()), url.data());
+      });
+  if (!mcp.has_value()) {
+    std::fprintf(stderr, "%s\n", pike::FormatError(mcp.error()).c_str());
+    return 2;
   }
 
   pike::tools::ToolPipeline pipeline{
       loop, {.workspace_root = std::move(*workspace)}};
-  for (const std::unique_ptr<pike::tools::McpStdioClient>& client :
-       mcp_stdio_clients) {
-    const pike::Status registered =
-        pike::tools::RegisterMcpTools(pipeline, *client);
-    if (!registered.has_value()) {
-      std::fprintf(stderr, "%s\n",
-                   pike::FormatError(registered.error()).c_str());
-      return 2;
-    }
-  }
-  for (const std::unique_ptr<pike::tools::McpHttpClient>& client :
-       mcp_http_clients) {
-    const pike::Status registered =
-        pike::tools::RegisterMcpTools(pipeline, *client);
-    if (!registered.has_value()) {
-      std::fprintf(stderr, "%s\n",
-                   pike::FormatError(registered.error()).c_str());
-      return 2;
-    }
-  }
-
-  auto db_path = pike::session::DefaultSessionDatabasePath();
-  if (!db_path.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(db_path.error()).c_str());
-    return 2;
-  }
-  auto journal = pike::session::JournalWriter::Open(*db_path);
-  if (!journal.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(journal.error()).c_str());
+  const pike::Status registered =
+      pike::frontend::RegisterMcpClients(pipeline, *mcp);
+  if (!registered.has_value()) {
+    std::fprintf(stderr, "%s\n", pike::FormatError(registered.error()).c_str());
     return 2;
   }
 
-  std::unique_ptr<pike::session::ConversationHistory> history;
-  if (!options.resume_session_id.empty()) {
-    auto loaded = pike::session::ConversationHistory::Load(
-        *journal, options.resume_session_id);
-    if (!loaded.has_value()) {
-      std::fprintf(stderr, "%s\n", pike::FormatError(loaded.error()).c_str());
-      return 2;
-    }
-    history =
-        std::make_unique<pike::session::ConversationHistory>(std::move(*loaded));
-  } else {
-    auto created =
-        pike::session::ConversationHistory::Create(*journal, "pike tui");
-    if (!created.has_value()) {
-      std::fprintf(stderr, "%s\n", pike::FormatError(created.error()).c_str());
-      return 2;
-    }
-    history = std::make_unique<pike::session::ConversationHistory>(
-        std::move(*created));
-  }
-
-  std::string system_prompt =
-      "You are pike, a deterministic coding-agent runtime. You can use the "
-      "built-in workspace tools read_file, write_file, edit_file, bash, and "
-      "codemode (JavaScript that calls those tools asynchronously).";
-  if (!mcp_stdio_clients.empty() || !mcp_http_clients.empty()) {
-    system_prompt +=
-        " MCP server tools are available under the mcp__<server>__<tool> names.";
+  // Session lifecycle (journal path resolution, journal open, history
+  // create/load/fork) happens inside pike_session; the TUI only receives a
+  // coordinator plus the path override to reuse for switching/listing
+  // (ADR-0004).
+  const pike::session::SessionOpenSpec open_spec{
+      .title = "pike tui",
+      .resume_session_id = options.resume_session_id,
+      .fork_record_id = options.fork_record_id,
+  };
+  pike::session::SessionCoordinator::Config coordinator_config{
+      .system_prompt =
+          pike::frontend::BuildSystemPrompt(pike::frontend::HasMcpTools(*mcp)),
+      .model = provider->model,
+  };
+  auto coordinator = pike::session::SessionCoordinator::Open(
+      loop, *provider->adapter, pipeline, coordinator_config, open_spec);
+  if (!coordinator.has_value()) {
+    std::fprintf(stderr, "%s\n", pike::FormatError(coordinator.error()).c_str());
+    return 2;
   }
 
   auto raw = RawTerminal::Enable();
@@ -1574,15 +1361,11 @@ int RunTui(const TuiOptions& options) {
     TuiApp app{loop,
                *provider->adapter,
                pipeline,
-               *journal,
-               std::move(history),
-               pike::session::SessionCoordinator::Config{
-                   .system_prompt = std::move(system_prompt),
-                   .model = provider->model,
-               },
+               std::move(*coordinator),
+               std::move(coordinator_config),
+               open_spec.journal_path,
                std::move(provider->model_ids),
                std::move(provider->provider),
-               std::move(options.fork_record_id),
                renderer};
     app.SetInitialPrompt(options.initial_prompt);
     return app.Run();

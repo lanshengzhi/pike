@@ -127,6 +127,11 @@ class ToolPipeline {
     std::size_t max_read_bytes{1u << 20};
     // QuickJS guest allocation ceiling for the codemode tool.
     std::size_t codemode_memory_limit_bytes{64u << 20};
+    // Maximum bytes of the codemode tool's returned value handed back to the
+    // model. Larger guest completion values are head-truncated at this cap
+    // and carry the same deterministic "[output truncated]" marker as bash
+    // output, so the guest can never hand the provider an unbounded result.
+    std::size_t codemode_max_output_bytes{1u << 20};
     // Default codemode wall-clock budget; a per-call timeout_ms wins.
     std::chrono::milliseconds codemode_default_timeout{30000};
     // Optional execution progress observer; empty disables notifications.

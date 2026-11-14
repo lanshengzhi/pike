@@ -762,6 +762,44 @@ TEST_CASE("ToolPipeline bash: asynchronous shell execution inside the workspace"
   }
 }
 
+TEST_CASE("ToolPipeline codemode: the returned value is capped with a deterministic truncation marker") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  constexpr std::size_t kCap = 1024;
+  ToolPipeline pipeline{loop,
+                        {.workspace_root = workspace.Path(),
+                         .codemode_max_output_bytes = kCap}};
+
+  SUBCASE("an oversized completion value keeps the head and marks truncation") {
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c_big", "codemode",
+        R"({"script":"return 'x'.repeat(100000);"})");
+    CHECK(outcome.success == true);
+    // Head-truncated at the configured cap, exactly like bash output, with
+    // the same deterministic marker.
+    CHECK(outcome.content.size() == kCap + std::string{"\n[output truncated]\n"}.size());
+    CHECK(outcome.content.find_first_not_of('x') == kCap);
+    CHECK(outcome.content.substr(kCap) == "\n[output truncated]\n");
+  }
+
+  SUBCASE("a small completion value passes through unchanged") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c_small", "codemode",
+               R"({"script":"return 'short and sweet';"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "short and sweet");
+  }
+
+  SUBCASE("a value exactly at the cap is not marked truncated") {
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c_exact", "codemode",
+        R"({"script":"return 'x'.repeat(1024);"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content.size() == kCap);
+    CHECK(outcome.content.find("[output truncated]") == std::string::npos);
+  }
+}
+
 TEST_CASE("ToolPipeline: CancelActive stops the in-flight bash child") {
   pike::EventLoop loop;
   TempDir workspace;

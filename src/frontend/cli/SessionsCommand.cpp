@@ -1,6 +1,6 @@
 #include "pike/cli/SessionsCommand.hpp"
 
-#include "pike/session/JournalWriter.hpp"
+#include "pike/session/SessionDirectory.hpp"
 #include "pike/support/Result.hpp"
 
 #include <chrono>
@@ -35,21 +35,9 @@ std::string FormatTimestamp(std::int64_t epoch_ms) {
 }  // namespace
 
 int RunSessionsCommand() {
-  auto db_path = pike::session::DefaultSessionDatabasePath();
-  if (!db_path.has_value()) {
-    WriteStderr(pike::FormatError(db_path.error()));
-    return 2;
-  }
-  auto journal = pike::session::JournalReader::Open(*db_path);
-  if (!journal.has_value()) {
-    if (journal.error().code == pike::ErrorCode::kNotFound) {
-      std::fputs("No sessions recorded.\n", stdout);
-      return 0;
-    }
-    WriteStderr(pike::FormatError(journal.error()));
-    return 2;
-  }
-  auto sessions = journal->ListSessions();
+  // Read-only listing through pike_session; a missing journal lists as
+  // "no sessions yet" and is never created.
+  auto sessions = pike::session::ListPersistedSessions();
   if (!sessions.has_value()) {
     WriteStderr(pike::FormatError(sessions.error()));
     return 2;

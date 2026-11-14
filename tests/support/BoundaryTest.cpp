@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <sstream>
@@ -108,6 +109,57 @@ pike::Result<std::string> ReadFile(const char* path) {
 }
 
 }  // namespace
+
+TEST_CASE("Architecture boundary: frontends never name JournalWriter or ConversationHistory") {
+  // ADR-0004: frontends interact with pike_session ONLY through
+  // SessionCommand + the Read Model stream. Session lifecycle (journal
+  // open, history create/load/fork) belongs to pike_session, so frontend
+  // sources must never include the two session-internal headers. This test
+  // pins that source-level boundary.
+  namespace fs = std::filesystem;
+  const fs::path root = fs::path{PIKE_SOURCE_DIR} / "src" / "frontend";
+  REQUIRE(fs::is_directory(root));
+
+  const std::vector<std::string_view> forbidden_includes{
+      "pike/session/JournalWriter.hpp",
+      "pike/session/ConversationHistory.hpp",
+  };
+
+  std::vector<std::string> violations;
+  for (const auto& entry : fs::recursive_directory_iterator(root)) {
+    if (!entry.is_regular_file()) {
+      continue;
+    }
+    const std::string ext = entry.path().extension().string();
+    if (ext != ".cpp" && ext != ".hpp") {
+      continue;
+    }
+    auto content = ReadFile(entry.path().string().c_str());
+    REQUIRE(content.has_value());
+    std::istringstream lines{*content};
+    std::string line;
+    while (std::getline(lines, line)) {
+      const std::size_t first = line.find_first_not_of(" \t");
+      if (first == std::string::npos) {
+        continue;
+      }
+      const std::string_view trimmed =
+          std::string_view{line}.substr(first);
+      if (!trimmed.starts_with("#include")) {
+        continue;
+      }
+      for (const std::string_view forbidden : forbidden_includes) {
+        if (trimmed.find(forbidden) != std::string_view::npos) {
+          violations.push_back(entry.path().string() + " includes " +
+                               std::string{forbidden});
+        }
+      }
+    }
+  }
+
+  CAPTURE(violations);
+  CHECK(violations.empty());
+}
 
 TEST_CASE("Architecture boundary: Headless Core has no TUI/frontend dependencies") {
   SUBCASE("generated CMake target graph satisfies Headless Core boundaries") {
