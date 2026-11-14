@@ -115,3 +115,81 @@ TEST_CASE("OpenAiStreamDecoder: malformed payloads are parse errors with context
   CHECK(st.error().frames.size() >= 1);
   CHECK(events.empty());
 }
+
+TEST_CASE("OpenAiStreamDecoder: indexed multi-fragment tool calls reassemble") {
+  using pike::ai::ToolCall;
+  using pike::ai::ToolCallDelta;
+
+  std::vector<StreamEvent> events;
+  OpenAiStreamDecoder decoder{[&events](const StreamEvent& ev) { events.push_back(ev); }};
+
+  const std::vector<std::string> payloads{
+      // First fragment for index 0 carries id + name; arguments start empty.
+      R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"read_file","arguments":""}}]},"finish_reason":null}]})",
+      // First fragment for index 1 interleaves before index 0 continues.
+      R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_def","type":"function","function":{"name":"bash","arguments":"{\"cmd\":"}}]},"finish_reason":null}]})",
+      R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a\"}"}}]},"finish_reason":null}]})",
+      R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"ls\"}"}}]},"finish_reason":null}]})",
+      R"({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})",
+      R"({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})",
+  };
+  for (const auto& payload : payloads) {
+    const auto st = decoder.FeedSseEvent(DataEvent(payload));
+    REQUIRE(st.has_value());
+  }
+
+  // Incremental fragments stream in arrival order...
+  const std::vector<StreamEvent> expected{
+      ToolCallDelta{.index = 0, .id = "call_abc", .name = "read_file", .arguments_fragment = ""},
+      ToolCallDelta{.index = 1, .id = "call_def", .name = "bash", .arguments_fragment = "{\"cmd\":"},
+      ToolCallDelta{.index = 0, .arguments_fragment = "{\"path\":\"a\"}"},
+      ToolCallDelta{.index = 1, .arguments_fragment = "\"ls\"}"},
+      // ...then fully reassembled tool calls (ascending index) precede the
+      // finish event, so downstream consumers never join JSON fragments.
+      ToolCall{.index = 0, .id = "call_abc", .name = "read_file", .arguments = "{\"path\":\"a\"}"},
+      ToolCall{.index = 1, .id = "call_def", .name = "bash", .arguments = "{\"cmd\":\"ls\"}"},
+      StreamFinished{.reason = FinishReason::kToolCalls},
+      Usage{.prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15},
+  };
+  REQUIRE(events.size() == expected.size());
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    CAPTURE(i);
+    CHECK(events[i] == expected[i]);
+  }
+}
+
+TEST_CASE("OpenAiStreamDecoder: text, reasoning, and tool deltas combine in one stream") {
+  std::vector<StreamEvent> events;
+  OpenAiStreamDecoder decoder{[&events](const StreamEvent& ev) { events.push_back(ev); }};
+
+  const std::vector<std::string> payloads{
+      R"({"choices":[{"index":0,"delta":{"reasoning_content":"think"},"finish_reason":null}]})",
+      R"({"choices":[{"index":0,"delta":{"content":"I'll read that.","tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":null}]})",
+      R"({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})",
+  };
+  for (const auto& payload : payloads) {
+    REQUIRE(decoder.FeedSseEvent(DataEvent(payload)).has_value());
+  }
+
+  REQUIRE(events.size() == 5);
+  CHECK(std::get<ReasoningDelta>(events[0]).text == "think");
+  CHECK(std::get<TextDelta>(events[1]).text == "I'll read that.");
+  const auto& delta = std::get<pike::ai::ToolCallDelta>(events[2]);
+  CHECK(delta.id == "call_x");
+  CHECK(delta.name == "read_file");
+  CHECK(std::get<pike::ai::ToolCall>(events[3]).arguments == "{}");
+  CHECK(std::get<StreamFinished>(events[4]).reason == FinishReason::kToolCalls);
+}
+
+TEST_CASE("OpenAiStreamDecoder: malformed reassembled tool-call arguments fail") {
+  OpenAiStreamDecoder decoder{[](const StreamEvent&) {}};
+  const std::vector<std::string> payloads{
+      R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_bad","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]},"finish_reason":null}]})",
+      R"({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})",
+  };
+  REQUIRE(decoder.FeedSseEvent(DataEvent(payloads[0])).has_value());
+  const auto st = decoder.FeedSseEvent(DataEvent(payloads[1]));
+  REQUIRE(!st.has_value());
+  CHECK(st.error().code == pike::ErrorCode::kParseError);
+  CHECK(st.error().partial_output_emitted);
+}

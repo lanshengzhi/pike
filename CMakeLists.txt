@@ -53,6 +53,8 @@ add_library(pike_ai STATIC
   src/ai/MockAdapter.cpp
   src/ai/TraceRecorder.cpp
   src/ai/HttpTransport.cpp
+  src/ai/Catalog.cpp
+  src/ai/OpenAiCompatAdapter.cpp
 )
 target_include_directories(pike_ai
   PUBLIC
@@ -82,6 +84,7 @@ target_link_libraries(pike_session
 # ---- Frontend CLI Library (pike_frontend_cli) ----
 add_library(pike_frontend_cli STATIC
   src/frontend/cli/CliApp.cpp
+  src/frontend/cli/ModelsCommand.cpp
   src/frontend/cli/PrintMode.cpp
 )
 target_include_directories(pike_frontend_cli
@@ -120,11 +123,14 @@ add_executable(pike_tests
   tests/support/CurlDriverTest.cpp
   tests/cli/CliAppTest.cpp
   tests/cli/PrintModeE2ETest.cpp
+  tests/cli/ModelsCommandE2ETest.cpp
   tests/ai/SseParserTest.cpp
   tests/ai/OpenAiStreamDecoderTest.cpp
   tests/ai/MockAdapterTest.cpp
   tests/ai/TraceRecorderTest.cpp
   tests/ai/HttpTransportTest.cpp
+  tests/ai/CatalogTest.cpp
+  tests/ai/OpenAiCompatAdapterTest.cpp
   tests/session/ContextCompilerTest.cpp
 )
 target_include_directories(pike_tests
