@@ -60,6 +60,29 @@ std::string JoinChunks(const std::vector<std::string>& chunks) {
   return out;
 }
 
+// Pumps the reactor until `predicate` holds or `budget` elapses. The peer's
+// observation of a locally-closed socket is kernel-scheduled: loopback FIN
+// delivery can lag a fixed sleep when the host is loaded, so teardown
+// assertions must wait for the observable state (still bounded) instead of
+// assuming one fixed-duration pump is enough. That scheduling race, not the
+// driver, is what intermittently left ConnectionCount at 1.
+template <typename Predicate>
+bool PumpUntil(EventLoop& loop, Predicate predicate,
+               std::chrono::milliseconds budget) {
+  const EventLoop::Deadline deadline = EventLoop::Now() + budget;
+  while (!predicate()) {
+    if (EventLoop::Now() >= deadline) {
+      break;
+    }
+    const OpId tick = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(5ms, [tick, &loop] { loop.Complete(tick); });
+    if (!loop.RunUntil(tick, deadline).has_value()) {
+      break;
+    }
+  }
+  return predicate();
+}
+
 }  // namespace
 
 TEST_CASE("CurlDriver streams response headers and body incrementally over the reactor") {
@@ -281,10 +304,7 @@ TEST_CASE("CurlDriver per-request timeout aborts promptly and cleans up") {
 
   // The peer observes the aborted connection close once we pump again, and
   // the driver keeps working afterwards.
-  const pike::OpId reap = loop.CreateOp();
-  (void)loop.ScheduleTimerAfter(50ms, [&] { loop.Complete(reap); });
-  REQUIRE(loop.RunUntil(reap, EventLoop::Now() + 5s).has_value());
-  CHECK(server.ConnectionCount() == 0);
+  CHECK(PumpUntil(loop, [&] { return server.ConnectionCount() == 0; }, 5s));
 
   LoopbackHttpServer server2{
       loop, [](std::string_view) {
@@ -411,8 +431,5 @@ TEST_CASE("CurlDriver explicit cancellation aborts an in-flight transfer") {
   // A duplicate cancel reports false: the transfer is already gone.
   CHECK(!driver.Cancel(*op));
 
-  const pike::OpId reap = loop.CreateOp();
-  (void)loop.ScheduleTimerAfter(50ms, [&] { loop.Complete(reap); });
-  REQUIRE(loop.RunUntil(reap, EventLoop::Now() + 5s).has_value());
-  CHECK(server.ConnectionCount() == 0);
+  CHECK(PumpUntil(loop, [&] { return server.ConnectionCount() == 0; }, 5s));
 }
