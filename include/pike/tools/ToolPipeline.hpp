@@ -42,7 +42,7 @@ struct ToolOutcome {
 };
 
 // Executes the built-in workspace tools (`read_file`, `write_file`,
-// `edit_file`, `bash`) through the five-stage Tool Pipeline:
+// `edit_file`, `bash`, `codemode`) through the five-stage Tool Pipeline:
 //
 //   Validate   - parse the arguments JSON and check required fields and
 //                types per tool. Unknown fields, missing required fields,
@@ -93,6 +93,10 @@ class ToolPipeline {
     std::size_t max_output_bytes{1u << 20};
     // Maximum bytes read_file returns.
     std::size_t max_read_bytes{1u << 20};
+    // QuickJS guest allocation ceiling for the codemode tool.
+    std::size_t codemode_memory_limit_bytes{64u << 20};
+    // Default codemode wall-clock budget; a per-call timeout_ms wins.
+    std::chrono::milliseconds codemode_default_timeout{30000};
     // Optional execution progress observer; empty disables notifications.
     ExecutionObserver observer{};
   };
