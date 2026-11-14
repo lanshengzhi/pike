@@ -5,6 +5,8 @@
 #include <signal.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +29,28 @@ ProcDriver::ExitCallback CaptureExit(Captured& captured) {
     captured.finished = true;
     ++captured.exit_callback_count;
   };
+}
+
+// A killed grandchild outlives its parent as a zombie until init reaps it,
+// so "kill(pid, 0) fails" is not a reliable death check there. Treat a
+// missing /proc entry (fully reaped) or state Z/X (dead, awaiting reap) as
+// "not alive"; anything else means the process is still running.
+bool ProcessIsNotAlive(long pid) {
+  const std::string path =
+      std::string("/proc/") + std::to_string(pid) + "/stat";
+  FILE* file = std::fopen(path.c_str(), "re");
+  if (file == nullptr) {
+    return true;
+  }
+  char buffer[512];
+  const std::size_t n = std::fread(buffer, 1, sizeof(buffer) - 1, file);
+  std::fclose(file);
+  buffer[n] = '\0';
+  const char* rparen = std::strrchr(buffer, ')');
+  if (rparen == nullptr || rparen[1] == '\0' || rparen[2] == '\0') {
+    return true;
+  }
+  return rparen[2] == 'Z' || rparen[2] == 'X';
 }
 
 }  // namespace
@@ -177,6 +201,53 @@ TEST_CASE("ProcDriver truncates at the byte cap without deadlocking the child") 
   // The callback saw exactly the capped bytes - nothing beyond the cap.
   CHECK(callback_stdout_bytes == kCap);
   CHECK(callback_stderr_bytes == kCap);
+}
+
+TEST_CASE("ProcDriver kills the process group and resolves kTimeout on deadline") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+
+  // The shell echoes its own pid and a backgrounded grandchild's pid, then
+  // waits. The driver session-leads the shell, so the grandchild shares the
+  // shell's process group; both must die when the deadline expires.
+  ProcDriver::SpawnConfig config;
+  config.deadline = EventLoop::Now() + 200ms;
+
+  Captured captured;
+  const auto spawn = procs.Spawn(
+      {"/bin/sh", "-c", "echo $$; sleep 60 & echo $!; wait"}, config, {},
+      CaptureExit(captured));
+  REQUIRE(spawn.has_value());
+
+  const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+  REQUIRE(st.has_value());
+  REQUIRE(captured.finished);
+
+  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kTimeout);
+  CHECK(captured.outcome.exit_code == -1);
+
+  // Parse the two pids the child printed before being killed.
+  const std::string& out = captured.outcome.stdout_data;
+  const std::size_t newline = out.find('\n');
+  REQUIRE(newline != std::string::npos);
+  const std::size_t newline2 = out.find('\n', newline + 1);
+  REQUIRE(newline2 != std::string::npos);
+  const long shell_pid = std::atol(out.substr(0, newline).c_str());
+  const long grandchild_pid =
+      std::atol(out.substr(newline + 1, newline2 - newline - 1).c_str());
+  REQUIRE(shell_pid > 1);
+  REQUIRE(grandchild_pid > 1);
+
+  // Both the group leader and the grandchild in its process group are gone.
+  // The driver reaps the leader itself; the orphaned grandchild may linger
+  // as a zombie until init reaps it, so check "not alive" rather than ESRCH.
+  errno = 0;
+  CHECK(kill(shell_pid, 0) == -1);
+  CHECK(errno == ESRCH);
+  CHECK(ProcessIsNotAlive(grandchild_pid));
+
+  // Reap completed: cancellation is a no-op.
+  CHECK(!procs.Cancel(*spawn));
 }
 
 TEST_CASE("ProcDriver reports signal death with the terminating signal") {
