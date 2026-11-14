@@ -31,6 +31,7 @@ include(cmake/ArchitectureBoundary.cmake)
 add_library(pike_support STATIC
   src/support/Result.cpp
   src/support/EventLoop.cpp
+  src/support/CurlDriver.cpp
 )
 target_include_directories(pike_support
   PUBLIC
@@ -40,6 +41,8 @@ target_link_libraries(pike_support
   PUBLIC
     absl::inlined_vector
     pike_compile_options
+  PRIVATE
+    CURL::libcurl
 )
 
 # ---- AI Layer (pike_ai): product-neutral inference types, SSE parsing, adapters ----
@@ -47,6 +50,7 @@ add_library(pike_ai STATIC
   src/ai/SseParser.cpp
   src/ai/OpenAiStreamDecoder.cpp
   src/ai/MockAdapter.cpp
+  src/ai/TraceRecorder.cpp
 )
 target_include_directories(pike_ai
   PUBLIC
@@ -110,12 +114,18 @@ add_executable(pike_tests
   tests/support/ResultTest.cpp
   tests/support/EventLoopTest.cpp
   tests/support/BoundaryTest.cpp
+  tests/support/CurlDriverTest.cpp
   tests/cli/CliAppTest.cpp
   tests/cli/PrintModeE2ETest.cpp
   tests/ai/SseParserTest.cpp
   tests/ai/OpenAiStreamDecoderTest.cpp
   tests/ai/MockAdapterTest.cpp
+  tests/ai/TraceRecorderTest.cpp
   tests/session/ContextCompilerTest.cpp
+)
+target_include_directories(pike_tests
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
 )
 target_link_libraries(pike_tests
   PRIVATE

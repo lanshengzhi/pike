@@ -59,10 +59,14 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(glaze)
 
-# ---- Future Ticket Dependencies (T04+ / T09+ / T10+ / T15) ----
+# ---- T06 Dependencies ----
+
+# libcurl (system): multi-socket HTTP/SSE transport for pike_support.
+# Header hygiene: <curl/curl.h> is confined to .cpp translation units.
+find_package(CURL REQUIRED)
+
+# ---- Future Ticket Dependencies (T09+ / T10+ / T15) ----
 # Reserve this section for:
-#   - T04+: glaze (JSON reflection/parsing without exceptions)
-#   - T06+: libcurl (system find_package(CURL REQUIRED))
 #   - T09+: sqlite3 (single-file C amalgamation)
 #   - T10+: QuickJS-ng (embedded JS sandbox)
 #   - T15+: utf8proc, md4c, FTXUI (ftxui::screen and ftxui::dom ONLY; never ftxui::component)
