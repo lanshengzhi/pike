@@ -13,6 +13,7 @@ namespace {
 using pike::ai::InferenceRequest;
 using pike::ai::MessageRole;
 using pike::session::AssistantTurnRecord;
+using pike::session::CompactionBoundaryRecord;
 using pike::session::ContextCompiler;
 using pike::session::ConversationRecord;
 using pike::session::UserPromptRecord;
@@ -38,6 +39,39 @@ TEST_CASE("ContextCompiler: records and system prompt become a product-neutral r
   CHECK(request.messages[1].content == "first answer");
   CHECK(request.messages[2].role == MessageRole::kUser);
   CHECK(request.messages[2].content == "follow-up");
+}
+
+TEST_CASE("ContextCompiler: the latest compaction boundary elides earlier records") {
+  const ContextCompiler compiler;
+  const std::vector<ConversationRecord> records{
+      UserPromptRecord{.text = "old prompt"},
+      AssistantTurnRecord{.text = "old answer"},
+      CompactionBoundaryRecord{.summary = "summary of the old branch",
+                               .compacted_record_count = 2},
+      UserPromptRecord{.text = "new prompt"},
+      AssistantTurnRecord{.text = "new answer"},
+  };
+
+  const InferenceRequest request = compiler.Compile("sys", records, "m");
+  REQUIRE(request.messages.size() == 3);
+  CHECK(request.messages[0].role == MessageRole::kUser);
+  CHECK(request.messages[0].content ==
+        "[Compaction summary] summary of the old branch");
+  CHECK(request.messages[1].content == "new prompt");
+  CHECK(request.messages[2].content == "new answer");
+}
+
+TEST_CASE("ContextCompiler: a lone compaction boundary is the model-visible start") {
+  const ContextCompiler compiler;
+  const std::vector<ConversationRecord> records{
+      UserPromptRecord{.text = "first"},
+      CompactionBoundaryRecord{.summary = "replaces everything before it",
+                               .compacted_record_count = 1},
+  };
+  const InferenceRequest request = compiler.Compile("", records);
+  REQUIRE(request.messages.size() == 1);
+  CHECK(request.messages[0].content ==
+        "[Compaction summary] replaces everything before it");
 }
 
 TEST_CASE("ContextCompiler: edge inputs compile deterministically") {

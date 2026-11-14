@@ -79,9 +79,22 @@ pike::ai::InferenceRequest ContextCompiler::Compile(
   pike::ai::InferenceRequest request;
   request.model.assign(model.data(), model.size());
   request.system.assign(system_prompt.data(), system_prompt.size());
-  request.messages.reserve(records.size());
-  for (const ConversationRecord& record : records) {
-    request.messages.push_back(CompileRecord(record));
+
+  // A compaction boundary replaces every record before it: the boundary's
+  // summary is the model-visible start of the branch, so a compacted
+  // conversation compiles to a strictly smaller request. Later records (new
+  // turns after the boundary) remain model-visible.
+  std::size_t start = 0;
+  for (std::size_t i = records.size(); i > 0; --i) {
+    if (std::holds_alternative<CompactionBoundaryRecord>(records[i - 1])) {
+      start = i - 1;
+      break;
+    }
+  }
+
+  request.messages.reserve(records.size() - start);
+  for (std::size_t i = start; i < records.size(); ++i) {
+    request.messages.push_back(CompileRecord(records[i]));
   }
   return request;
 }

@@ -44,6 +44,26 @@ enum class ReadToolStream : std::uint8_t {
   kStderr,
 };
 
+// Recovery state of the active/most recent Prompt Run. `retry_remaining_ms`
+// is the projected countdown of the reactor-backed backoff timer; it is
+// refreshed by RecoveryRetryCountdown patches while the run waits.
+enum class RecoveryPhase : std::uint8_t {
+  kIdle = 0,
+  kRetryScheduled,
+  kCompacting,
+};
+
+struct ReadRecoveryState {
+  RecoveryPhase phase{RecoveryPhase::kIdle};
+  std::uint32_t retry_attempt{0};
+  std::uint32_t retry_budget{0};
+  std::uint64_t retry_delay_ms{0};
+  std::uint64_t retry_remaining_ms{0};
+  std::uint64_t compaction_count{0};
+  std::string error_code{};
+  bool operator==(const ReadRecoveryState&) const = default;
+};
+
 // Maximum retained bytes of each live tool output preview.
 inline constexpr std::size_t kToolTailBytes = 4096;
 
@@ -63,6 +83,7 @@ struct ReadModelBase {
   std::string streaming_text{};
   std::string streaming_reasoning{};
   std::vector<ActiveToolExecution> active_tools{};
+  ReadRecoveryState recovery{};
   std::uint64_t prompt_runs{0};
   bool interrupt_requested{false};
   std::string last_error_code{};
@@ -128,6 +149,32 @@ struct InterruptRequested {
   bool operator==(const InterruptRequested&) const = default;
 };
 
+struct RecoveryRetryScheduled {
+  std::uint32_t attempt{0};
+  std::uint32_t budget{0};
+  std::uint64_t delay_ms{0};
+  std::uint64_t remaining_ms{0};
+  std::string error_code{};
+  bool operator==(const RecoveryRetryScheduled&) const = default;
+};
+
+struct RecoveryRetryCountdown {
+  std::uint32_t attempt{0};
+  std::uint64_t remaining_ms{0};
+  bool operator==(const RecoveryRetryCountdown&) const = default;
+};
+
+struct RecoveryRetryStarted {
+  std::uint32_t attempt{0};
+  bool operator==(const RecoveryRetryStarted&) const = default;
+};
+
+struct CompactionStarted {
+  std::string error_code{};
+  std::uint32_t compaction_attempt{0};
+  bool operator==(const CompactionStarted&) const = default;
+};
+
 struct RunFinished {
   bool success{true};
   std::string error_code{};
@@ -143,7 +190,9 @@ using ReadModelPatchPayload =
     std::variant<PromptAdmitted, AssistantTextDelta, AssistantReasoningDelta,
                  RecordAppended, ToolStarted, ToolOutputDelta,
                  ToolPhaseChanged, ToolCompleted, BranchSwitched,
-                 InterruptRequested, RunFinished, SessionClosed>;
+                 InterruptRequested, RecoveryRetryScheduled,
+                 RecoveryRetryCountdown, RecoveryRetryStarted,
+                 CompactionStarted, RunFinished, SessionClosed>;
 
 // Ordered, versioned delta. `revision` is the Base revision produced by
 // applying this patch (always previous revision + 1).

@@ -2,7 +2,9 @@
 
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/StreamEvent.hpp"
+#include "pike/session/CompactionPlanner.hpp"
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/RecoveryPolicy.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstddef>
@@ -54,6 +56,11 @@ struct TurnResult {
 // structured outcomes fed back to the model; they never abort the run.
 // Adapter stream errors propagate as the Result's terminal error.
 //
+// One TurnEngine::Run/RunWithHistory invocation is one Prompt Run: it owns the
+// structured RecoveryPolicy state (retry budget and compaction budget), the
+// timer-backed retry wait, and the CompactionPlanner summarization that
+// continues the same run after a context overflow.
+//
 // pike_ai stays free of session concepts (ADR-0004): the transcript is a
 // plain model-message list, and ConversationRecord persistence is layered on
 // top in T09.
@@ -64,6 +71,15 @@ class TurnEngine {
     std::string model{};
     // Safety bound on model turns per run; exceeding it fails kInternal.
     std::size_t max_turns{16};
+    // Structured retry/compaction budgets and reactor backoff policy.
+    RecoveryPolicy::Config recovery{};
+    CompactionPlanner::Config compaction{};
+    // Optional summarizer override (tests or a custom policy). Empty uses
+    // SummarizeWithProvider through the same Provider Adapter.
+    CompactionSummarizer summarizer{};
+    // Polled while waiting for a retry timer so an interrupt command can end
+    // the backoff without waiting for the full delay.
+    std::function<bool()> cancellation_requested{};
   };
 
   // Observation hook for streaming frontends (e.g. Print Mode prints
@@ -85,27 +101,31 @@ class TurnEngine {
 
   [[nodiscard]] pike::Result<TurnResult> Run(std::string_view user_prompt,
                                              EventObserver observer = {},
-                                             RecordObserver record_observer = {});
+                                             RecordObserver record_observer = {},
+                                             RecoveryObserver recovery_observer = {});
 
   // Resumes a Prompt Run from an already-persisted branch lineage. The
   // history is compiled by the Context Compiler and prepended to the model
   // transcript; only newly produced records appear in TurnResult.
   [[nodiscard]] pike::Result<TurnResult> RunWithHistory(
       std::span<const ConversationRecord> history, std::string_view user_prompt,
-      EventObserver observer = {}, RecordObserver record_observer = {});
+      EventObserver observer = {}, RecordObserver record_observer = {},
+      RecoveryObserver recovery_observer = {});
 
   // Structural lineage overload: compiles the Conversation History's active
   // branch directly (including resume/fork cursor state) instead of a
   // detached span snapshot.
   [[nodiscard]] pike::Result<TurnResult> RunWithHistory(
       const ConversationHistory& history, std::string_view user_prompt,
-      EventObserver observer = {}, RecordObserver record_observer = {});
+      EventObserver observer = {}, RecordObserver record_observer = {},
+      RecoveryObserver recovery_observer = {});
 
  private:
   [[nodiscard]] pike::Result<TurnResult> RunImpl(
       std::vector<pike::ai::ModelMessage> transcript,
+      std::vector<ConversationRecord> context_records,
       std::string_view user_prompt, EventObserver observer,
-      RecordObserver record_observer);
+      RecordObserver record_observer, RecoveryObserver recovery_observer);
 
   pike::EventLoop& loop_;
   pike::ai::ProviderAdapter& adapter_;
