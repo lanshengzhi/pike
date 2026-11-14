@@ -9,8 +9,11 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -249,4 +252,59 @@ TEST_CASE("Session E2E: sessions and resume surface typed configuration errors")
   CHECK(resume_without_print.exit_code == 2);
   CHECK(resume_without_print.stderr_text.find("--resume requires --print") !=
         std::string::npos);
+}
+
+TEST_CASE("Session E2E: pike sessions does not create a journal that never existed") {
+  pike::test::TempSessionDb temp;
+  REQUIRE(!temp.path().empty());
+  const std::string path = temp.path();
+
+  const RunResult result = RunPike({"sessions"}, {"PIKE_SESSION_DB=" + path});
+  CHECK(result.exit_code == 0);
+  CHECK(result.stdout_text.find("No sessions recorded.") != std::string::npos);
+  CHECK(result.stderr_text.empty());
+  CHECK(!std::filesystem::exists(path));
+  CHECK(!std::filesystem::exists(path + "-wal"));
+  CHECK(!std::filesystem::exists(path + "-shm"));
+}
+
+TEST_CASE("Session E2E: an aborted run leaves no empty session listed") {
+  pike::test::TempSessionDb temp;
+  REQUIRE(!temp.path().empty());
+
+  const RunResult aborted = RunPike(
+      {"--print", "aborted prompt"},
+      {"PIKE_PROVIDER=mock", "PIKE_SESSION_DB=" + temp.path(),
+       "PIKE_MOCK_ERROR=RateLimited:mock aborted before any record"});
+  CHECK(aborted.exit_code != 0);
+  CHECK(aborted.stderr_text.find("Error[RateLimited]") != std::string::npos);
+
+  const RunResult listed =
+      RunPike({"sessions"}, {"PIKE_SESSION_DB=" + temp.path()});
+  CHECK(listed.exit_code == 0);
+  CHECK(listed.stdout_text.find("No sessions recorded.") != std::string::npos);
+  CHECK(listed.stderr_text.empty());
+}
+
+TEST_CASE("Session E2E: pike sessions lists a journal inside a read-only directory") {
+  if (::geteuid() == 0) {
+    return;  // Root bypasses directory permissions.
+  }
+  pike::test::TempSessionDb temp;
+  TempDir capture{"/tmp/pike-session-capture-XXXXXX"};
+  REQUIRE(!temp.path().empty());
+  REQUIRE(!capture.path().empty());
+
+  const RunResult first =
+      RunPike({"--print", "first prompt"}, MockEnv(temp.path(), capture.path()));
+  REQUIRE(first.exit_code == 0);
+
+  REQUIRE(::chmod(temp.dir().c_str(), 0555) == 0);
+  const RunResult listed =
+      RunPike({"sessions"}, {"PIKE_SESSION_DB=" + temp.path()});
+  REQUIRE(::chmod(temp.dir().c_str(), 0755) == 0);
+
+  CHECK(listed.exit_code == 0);
+  CHECK(listed.stdout_text.find("first prompt") != std::string::npos);
+  CHECK(listed.stderr_text.empty());
 }

@@ -39,6 +39,33 @@ struct SessionSnapshot {
 // $HOME/.local/share/pike/sessions.db. Fails when none is available.
 [[nodiscard]] Result<std::string> DefaultSessionDatabasePath();
 
+// Read-only view of a durable session journal, used by `pike sessions`.
+// Opening never creates the database. A checkpointed journal is read through
+// an immutable snapshot, so listing creates no WAL sidecar files and works
+// inside a read-only directory; a pending WAL uses a normal read-only
+// connection instead.
+class JournalReader {
+ public:
+  // Fails with kNotFound when the database file does not exist.
+  static Result<JournalReader> Open(std::string_view db_path);
+
+  JournalReader(JournalReader&&) noexcept;
+  JournalReader& operator=(JournalReader&&) noexcept;
+  ~JournalReader();
+  JournalReader(const JournalReader&) = delete;
+  JournalReader& operator=(const JournalReader&) = delete;
+
+  [[nodiscard]] Result<std::vector<SessionSummary>> ListSessions() const;
+
+  [[nodiscard]] std::string_view path() const noexcept;
+
+ private:
+  struct Impl;
+  explicit JournalReader(std::unique_ptr<Impl> impl);
+
+  std::unique_ptr<Impl> impl_;
+};
+
 // Single-ordered SQLite WAL persistence sink (see GLOSSARY.md "Journal
 // Writer"). All writes use BEGIN IMMEDIATE so a single writer retains strict
 // record ordering while concurrent readers keep their WAL snapshots.
@@ -55,6 +82,13 @@ class JournalWriter {
   JournalWriter& operator=(const JournalWriter&) = delete;
 
   [[nodiscard]] Result<std::string> CreateSession(std::string_view title = {});
+  // Atomically creates the session row and commits its first record. Used by
+  // ConversationHistory so a run that exits before its first commit leaves no
+  // empty session behind. The caller supplies the session id and it must not
+  // already exist.
+  [[nodiscard]] Result<std::string> CreateSessionWithRecord(
+      std::string_view session_id, std::string_view title,
+      const ConversationRecord& record);
   // Commits one record in strict sequence and advances the session's active
   // cursor atomically. Empty parent_record_id marks a root record.
   [[nodiscard]] Result<std::string> Append(

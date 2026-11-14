@@ -7,7 +7,10 @@
 #include "pike/session/JournalWriter.hpp"
 #include "TempSessionDb.hpp"
 
+#include <absl/container/inlined_vector.h>
+
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -19,6 +22,14 @@ using pike::session::ConversationRecord;
 using pike::session::JournalWriter;
 using pike::session::ToolExecutionRecord;
 using pike::session::UserPromptRecord;
+
+static_assert(std::is_same_v<pike::session::Lineage,
+                             absl::InlinedVector<pike::session::RecordId, 1>>,
+              "spec #16 mandates an absl::InlinedVector<RecordId, 1> lineage");
+static_assert(!std::is_copy_constructible_v<ConversationHistory>);
+static_assert(!std::is_copy_assignable_v<ConversationHistory>);
+static_assert(std::is_nothrow_move_constructible_v<ConversationHistory>);
+static_assert(std::is_nothrow_move_assignable_v<ConversationHistory>);
 
 std::vector<std::string> Texts(const std::vector<ConversationRecord>& records) {
   std::vector<std::string> texts;
@@ -46,7 +57,7 @@ TEST_CASE("ConversationHistory: fork scopes the active lineage and compiles only
   REQUIRE(followup.has_value());
 
   CHECK(history.LineageIds() ==
-        std::vector<std::string>{*prompt, *answer, *followup});
+        pike::session::Lineage{*prompt, *answer, *followup});
   CHECK(Texts(history.ActiveRecords()) ==
         std::vector<std::string>{"first prompt", "first answer", "follow-up"});
 
@@ -60,8 +71,8 @@ TEST_CASE("ConversationHistory: fork scopes the active lineage and compiles only
       AssistantTurnRecord{.text = "forked answer"});
   REQUIRE(forked_answer.has_value());
 
-  CHECK(history.LineageIds() ==
-        std::vector<std::string>{*prompt, *forked_turn, *forked_answer});
+  CHECK(history.LineageIds() == pike::session::Lineage{*prompt, *forked_turn,
+                                                       *forked_answer});
   CHECK(Texts(history.ActiveRecords()) ==
         std::vector<std::string>{"first prompt", "forked prompt", "forked answer"});
 
@@ -122,8 +133,8 @@ TEST_CASE("ConversationHistory: persisted branch tree reloads in a fresh writer"
   REQUIRE(loaded.has_value());
   CHECK(loaded->active_cursor() != root_id);
   CHECK(loaded->LineageIds() ==
-        std::vector<std::string>{root_id, fork_id,
-                                   std::string{loaded->active_cursor()}});
+        pike::session::Lineage{root_id, fork_id,
+                               std::string{loaded->active_cursor()}});
   CHECK(Texts(loaded->ActiveRecords()) ==
         std::vector<std::string>{"root prompt", "branch prompt", "branch answer"});
 
@@ -141,4 +152,55 @@ TEST_CASE("ConversationHistory: persisted branch tree reloads in a fresh writer"
         std::vector<std::string>{"root prompt", "branch prompt", "branch answer",
                                  "continue"});
   REQUIRE(resumed->entries().size() == 6);
+}
+
+TEST_CASE("ConversationHistory: no empty session is persisted before the first record") {
+  pike::test::TempSessionDb temp;
+  REQUIRE(!temp.path().empty());
+  auto writer = JournalWriter::Open(temp.path());
+  REQUIRE(writer.has_value());
+
+  auto created = ConversationHistory::Create(*writer, "aborted run");
+  REQUIRE(created.has_value());
+  CHECK(!created->session_id().empty());
+  CHECK(created->entries().empty());
+
+  // A process that exits before committing a record leaves no listed session.
+  auto before = writer->ListSessions();
+  REQUIRE(before.has_value());
+  CHECK(before->empty());
+
+  auto first = created->Append(UserPromptRecord{.text = "first durable record"});
+  REQUIRE(first.has_value());
+  auto after = writer->ListSessions();
+  REQUIRE(after.has_value());
+  REQUIRE(after->size() == 1);
+  CHECK((*after)[0].session_id == created->session_id());
+  CHECK((*after)[0].record_count == 1);
+  CHECK((*after)[0].active_record_id == *first);
+  CHECK((*after)[0].title == "aborted run");
+}
+
+TEST_CASE("ConversationHistory: moving transfers the journal binding and empties the source") {
+  pike::test::TempSessionDb temp;
+  REQUIRE(!temp.path().empty());
+  auto writer = JournalWriter::Open(temp.path());
+  REQUIRE(writer.has_value());
+  auto created = ConversationHistory::Create(*writer, "moved session");
+  REQUIRE(created.has_value());
+  const std::string session_id{created->session_id()};
+
+  ConversationHistory moved{std::move(*created)};
+  CHECK(moved.session_id() == session_id);
+  CHECK(created->session_id().empty());
+  CHECK(created->active_cursor().empty());
+  CHECK(created->entries().empty());
+
+  auto record = moved.Append(UserPromptRecord{.text = "after move"});
+  REQUIRE(record.has_value());
+  auto listed = writer->ListSessions();
+  REQUIRE(listed.has_value());
+  REQUIRE(listed->size() == 1);
+  CHECK((*listed)[0].session_id == session_id);
+  CHECK((*listed)[0].record_count == 1);
 }

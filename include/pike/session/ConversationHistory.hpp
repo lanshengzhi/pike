@@ -3,6 +3,8 @@
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/support/Result.hpp"
 
+#include <absl/container/inlined_vector.h>
+
 #include <string>
 #include <string_view>
 #include <vector>
@@ -10,6 +12,9 @@
 namespace pike::session {
 
 class JournalWriter;
+
+// Ordered record ids from root to the active cursor.
+using Lineage = absl::InlinedVector<RecordId, 1>;
 
 // One node in the in-memory branched conversation tree.
 struct HistoryEntry {
@@ -26,6 +31,10 @@ struct HistoryEntry {
 class ConversationHistory {
  public:
   explicit ConversationHistory(std::string session_id = {});
+  ConversationHistory(ConversationHistory&& other) noexcept;
+  ConversationHistory& operator=(ConversationHistory&& other) noexcept;
+  ConversationHistory(const ConversationHistory&) = delete;
+  ConversationHistory& operator=(const ConversationHistory&) = delete;
 
   // Creates a new durable session and an empty history bound to it.
   static Result<ConversationHistory> Create(JournalWriter& journal,
@@ -46,7 +55,7 @@ class ConversationHistory {
   [[nodiscard]] std::string_view active_cursor() const noexcept {
     return active_cursor_;
   }
-  [[nodiscard]] std::vector<std::string> LineageIds() const;
+  [[nodiscard]] Lineage LineageIds() const;
   [[nodiscard]] std::vector<ConversationRecord> ActiveRecords() const;
   [[nodiscard]] const std::vector<HistoryEntry>& entries() const noexcept {
     return entries_;
@@ -58,6 +67,8 @@ class ConversationHistory {
   std::string active_cursor_{};
   std::vector<HistoryEntry> entries_{};
   JournalWriter* journal_{nullptr};
+  std::string pending_title_{};
+  bool session_committed_{false};
 };
 
 }  // namespace pike::session

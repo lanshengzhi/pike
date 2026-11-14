@@ -123,6 +123,7 @@ target_link_libraries(pike_session
   PUBLIC
     pike_ai
     pike_tools
+    absl::inlined_vector
     pike_compile_options
   PRIVATE
     pike_sqlite3
@@ -208,6 +209,7 @@ target_link_libraries(pike_tests
     pike_ai
     pike_tools
     pike_session
+    pike_sqlite3
     doctest::doctest
     pike_compile_options
 )
