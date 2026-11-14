@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <limits.h>
 #include <memory>
@@ -1157,10 +1158,162 @@ struct ToolPipeline::Impl {
         pike::MakeError(pike::ErrorCode::kInternal, "unreachable tool kind"));
   }
 
-  // Async host bridge used by the Codemode sandbox. Every call starts on the
-  // reactor and reports exactly once; codemode can therefore run several host
-  // tools concurrently through Promise.allSettled and pump them in one
-  // nested RunUntil. Recursive codemode calls are rejected.
+  // ---- Codemode host-call scheduling ----
+  //
+  // The Schedule stage keeps mutating and shell tools in one serial lane. A
+  // guest script requests the same tools from inside one Promise.allSettled,
+  // so the bridge reproduces that contract for the calls of a single pump:
+  // host tools start in guest request order, a local file tool waits for every
+  // host call the guest requested before it, and only a run of consecutive
+  // shell calls overlaps. `bash` therefore still sees the workspace state as
+  // of its request position instead of observing a later mutation.
+  struct HostJob {
+    ValidatedCall call;
+    CodemodeHostCallback complete{};
+    CodemodeHostOperation operation{};
+    bool shell{false};
+    bool started{false};
+    bool cancelled{false};
+  };
+
+  void Notify(const ToolCallRequest& request,
+              ToolPipeline::ExecutionPhase phase) {
+    if (config.observer) {
+      config.observer(request, phase);
+    }
+  }
+
+  // Starts queued jobs in request order. A job that completes synchronously
+  // inside StartHostJob re-enters here; the outer loop picks the work up.
+  void DrainHostJobs() {
+    if (host_draining) {
+      return;
+    }
+    host_draining = true;
+    struct ResetFlag {
+      bool& flag;
+      ~ResetFlag() { flag = false; }
+    } reset_flag{host_draining};
+
+    for (;;) {
+      std::shared_ptr<HostJob> next{};
+      bool shell_in_flight = false;
+      bool local_in_flight = false;
+      for (const std::shared_ptr<HostJob>& job : host_jobs) {
+        if (!job->started) {
+          next = job;
+          break;
+        }
+        if (job->shell) {
+          shell_in_flight = true;
+        } else {
+          local_in_flight = true;
+        }
+      }
+      if (next == nullptr || local_in_flight) {
+        return;  // Nothing queued, or a local tool holds the lane.
+      }
+      if (!next->shell && shell_in_flight) {
+        return;  // A mutation waits for the shells requested before it.
+      }
+      StartHostJob(next);
+      if (!next->shell) {
+        return;  // Local file tools run one at a time, in request order.
+      }
+    }
+  }
+
+  void StartHostJob(const std::shared_ptr<HostJob>& job) {
+    job->started = true;
+    if (job->shell) {
+      StartShellJob(job);
+    } else {
+      StartLocalJob(job);
+    }
+  }
+
+  // Local file tools run through a 0 ms timer so their completion lands during
+  // the nested pump instead of on the guest's C call stack.
+  void StartLocalJob(const std::shared_ptr<HostJob>& job) {
+    const pike::OpId timer = loop.ScheduleTimerAfter(
+        pike::EventLoop::Milliseconds{0}, [this, job]() {
+          Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
+          ToolOutcome outcome = ExecuteValidated(job->call);
+          Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
+          FinishHostJob(job, ToHostOutcome(std::move(outcome)));
+        });
+    job->operation = CodemodeHostOperation{
+        .op = timer,
+        .cancel = [this, timer] { (void)loop.CancelTimer(timer); },
+    };
+  }
+
+  void StartShellJob(const std::shared_ptr<HostJob>& job) {
+    const BashArgs& args = std::get<BashArgs>(job->call.args);
+    const pike::EventLoop::Milliseconds timeout = BashTimeout(args, config);
+    Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
+    auto spawned = procs.Spawn(
+        {"/bin/sh", "-c", args.command},
+        pike::ProcDriver::SpawnConfig{
+            .max_output_bytes = config.max_output_bytes,
+            .deadline = pike::EventLoop::Now() + timeout,
+            .working_directory = config.workspace_root,
+        },
+        [](pike::ProcDriver::Stream, std::string_view) {},
+        [this, job, timeout](pike::OpId,
+                             const pike::ProcDriver::Outcome& outcome) {
+          ToolOutcome tool = BashOutcome(job->call.request, outcome, timeout);
+          Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
+          FinishHostJob(job, ToHostOutcome(std::move(tool)));
+        });
+    if (!spawned.has_value()) {
+      Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
+      FinishHostJob(job,
+                    CodemodeHostOutcome{.success = false,
+                                        .content = {},
+                                        .error = std::move(spawned.error())});
+      return;
+    }
+    job->operation = CodemodeHostOperation{
+        .op = *spawned,
+        .cancel = [this, op = *spawned] { (void)procs.Cancel(op); },
+    };
+  }
+
+  // Reports one finished host job exactly once and advances the queue.
+  void FinishHostJob(const std::shared_ptr<HostJob>& job,
+                     CodemodeHostOutcome outcome) {
+    const auto it = std::find(host_jobs.begin(), host_jobs.end(), job);
+    if (it == host_jobs.end() || job->cancelled) {
+      return;  // Cancelled by a run that already gave up on the result.
+    }
+    host_jobs.erase(it);
+    CodemodeHostCallback complete = std::move(job->complete);
+    complete(std::move(outcome));
+    DrainHostJobs();
+  }
+
+  // Drops a queued or in-flight host job when the sandbox run is abandoned
+  // (deadline, memory limit, or script error). Teardown deliberately does not
+  // start the next queued job: the whole run is unwinding.
+  void CancelHostJob(const std::shared_ptr<HostJob>& job) {
+    const auto it = std::find(host_jobs.begin(), host_jobs.end(), job);
+    if (it == host_jobs.end()) {
+      return;  // Already reported.
+    }
+    job->cancelled = true;
+    host_jobs.erase(it);
+    if (job->started && job->operation.cancel) {
+      auto cancel = std::move(job->operation.cancel);
+      cancel();
+    }
+  }
+
+  // Async host bridge used by the Codemode sandbox. Calls are validated and
+  // authorized eagerly, queued in guest request order, and started by
+  // DrainHostJobs on the reactor; each reports exactly once, possibly after the
+  // sandbox run has already been abandoned. Recursive codemode calls are
+  // rejected.
   CodemodeHostOperation StartHostCall(const CodemodeHostCall& call,
                                       CodemodeHostCallback complete) {
     const auto reject = [&complete](pike::Error error) {
@@ -1212,59 +1365,17 @@ struct ToolPipeline::Impl {
         return reject(std::move(identity.error()));
       }
       checked->authorized_identity = std::move(*identity);
-
-      const pike::OpId timer = loop.ScheduleTimerAfter(
-          pike::EventLoop::Milliseconds{0},
-          [this, call = std::move(*checked),
-           complete = std::move(complete)]() mutable {
-            if (config.observer) {
-              config.observer(call.request,
-                              ToolPipeline::ExecutionPhase::kStarted);
-            }
-            ToolOutcome outcome = ExecuteValidated(call);
-            if (config.observer) {
-              config.observer(call.request,
-                              ToolPipeline::ExecutionPhase::kFinished);
-            }
-            complete(ToHostOutcome(std::move(outcome)));
-          });
-      return CodemodeHostOperation{
-          .op = timer,
-          .cancel = [this, timer] { (void)loop.CancelTimer(timer); },
-      };
     }
 
-    const BashArgs& args = std::get<BashArgs>(checked->args);
-    const pike::EventLoop::Milliseconds timeout = BashTimeout(args, config);
-    if (config.observer) {
-      config.observer(request, ToolPipeline::ExecutionPhase::kStarted);
-    }
-    auto spawned = procs.Spawn(
-        {"/bin/sh", "-c", args.command},
-        pike::ProcDriver::SpawnConfig{
-            .max_output_bytes = config.max_output_bytes,
-            .deadline = pike::EventLoop::Now() + timeout,
-            .working_directory = config.workspace_root,
-        },
-        [](pike::ProcDriver::Stream, std::string_view) {},
-        [this, request, timeout,
-         complete = complete](pike::OpId,
-                              const pike::ProcDriver::Outcome& outcome) mutable {
-          ToolOutcome tool = BashOutcome(request, outcome, timeout);
-          if (config.observer) {
-            config.observer(request, ToolPipeline::ExecutionPhase::kFinished);
-          }
-          complete(ToHostOutcome(std::move(tool)));
-        });
-    if (!spawned.has_value()) {
-      if (config.observer) {
-        config.observer(request, ToolPipeline::ExecutionPhase::kFinished);
-      }
-      return reject(std::move(spawned.error()));
-    }
+    auto job = std::make_shared<HostJob>();
+    job->shell = checked->spec->kind == ToolKind::kBash;
+    job->call = std::move(*checked);
+    job->complete = std::move(complete);
+    host_jobs.push_back(job);
+    DrainHostJobs();
     return CodemodeHostOperation{
-        .op = *spawned,
-        .cancel = [this, spawned = *spawned] { (void)procs.Cancel(spawned); },
+        .op = job->operation.op,
+        .cancel = [this, job] { CancelHostJob(job); },
     };
   }
 
@@ -1273,6 +1384,8 @@ struct ToolPipeline::Impl {
   pike::ProcDriver procs;
   std::unique_ptr<CodemodeSandbox> sandbox;
   std::optional<pike::Error> config_error;
+  std::deque<std::shared_ptr<HostJob>> host_jobs;
+  bool host_draining{false};
 };
 
 ToolPipeline::ToolPipeline(pike::EventLoop& loop, Config config)

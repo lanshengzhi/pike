@@ -60,6 +60,19 @@ void WriteFile(const std::string& path, std::string_view content) {
   REQUIRE(::close(fd) == 0);
 }
 
+std::string ReadFileText(const std::string& dir, std::string_view name) {
+  const int fd = ::open((dir + "/" + std::string{name}).c_str(), O_RDONLY);
+  REQUIRE(fd >= 0);
+  std::string content;
+  char buf[256];
+  ssize_t n = 0;
+  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+    content.append(buf, static_cast<std::size_t>(n));
+  }
+  REQUIRE(::close(fd) == 0);
+  return content;
+}
+
 std::string JsonEscape(std::string_view value) {
   std::string out;
   out.reserve(value.size() + 8);
@@ -269,4 +282,79 @@ TEST_CASE("ToolPipeline codemode: validation rejects missing scripts and bad tim
   CHECK(outcomes[1].success == false);
   CHECK(outcomes[1].error.code == pike::ErrorCode::kToolValidationFailed);
   CHECK(outcomes[1].error.message.find("timeout_ms") != std::string::npos);
+}
+
+// The pipeline's Schedule stage keeps mutating and shell tools in one serial
+// lane. Guest host calls must preserve that contract inside a single
+// Promise.allSettled: a shell command sees the workspace as of its request
+// position, so a mutation requested after it cannot leak backwards.
+TEST_CASE("ToolPipeline codemode: host calls keep strict guest request order") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    const settled = await Promise.allSettled([
+      tools.write_file({ path: "race.txt", content: "first" }),
+      tools.write_file({ path: "race.txt", content: "second" }),
+      tools.bash({ command: "sleep 0.1; cat race.txt" }),
+      tools.write_file({ path: "race.txt", content: "third" }),
+    ]);
+    const rejected = settled.filter((entry) => entry.status === "rejected");
+    if (rejected.length > 0) throw rejected[0].reason;
+    return settled[2].value.split("\n").pop();
+  )");
+
+  CAPTURE(outcome.error.message);
+  CHECK(outcome.success == true);
+  CHECK(outcome.content == "second");
+  CHECK(ReadFileText(workspace.Path(), "race.txt") == "third");
+}
+
+TEST_CASE("ToolPipeline codemode: a timed-out run leaves no queued host calls behind") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop,
+                        {.workspace_root = workspace.Path(),
+                         .codemode_default_timeout = std::chrono::milliseconds{120}}};
+
+  // The write is queued behind the slow shell command and must be cancelled
+  // with the run instead of firing into the next one.
+  const ToolOutcome timed_out = RunCodemode(pipeline, R"(
+    await Promise.allSettled([
+      tools.bash({ command: "sleep 5" }),
+      tools.write_file({ path: "abandoned.txt", content: "never" }),
+    ]);
+  )");
+  CHECK(timed_out.success == false);
+  CHECK(timed_out.error.code == pike::ErrorCode::kSandboxTimeout);
+
+  const ToolOutcome next_run = RunCodemode(pipeline, R"(
+    await tools.write_file({ path: "kept.txt", content: "kept" });
+    return (await tools.read_file({ path: "kept.txt" })).trim();
+  )");
+  CAPTURE(next_run.error.message);
+  CHECK(next_run.success == true);
+  CHECK(next_run.content == "kept");
+  CHECK(ReadFileText(workspace.Path(), "kept.txt") == "kept");
+}
+
+TEST_CASE("ToolPipeline codemode: reads observe the mutations requested before them") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(workspace.Path() + "/note.txt", "original\n");
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    const settled = await Promise.allSettled([
+      tools.write_file({ path: "note.txt", content: "first" }),
+      tools.edit_file({ path: "note.txt", old_text: "first", new_text: "second" }),
+      tools.read_file({ path: "note.txt" }),
+    ]);
+    return settled[2].value.trim();
+  )");
+
+  CAPTURE(outcome.error.message);
+  CHECK(outcome.success == true);
+  CHECK(outcome.content == "second");
 }

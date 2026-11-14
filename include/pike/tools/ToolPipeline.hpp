@@ -58,7 +58,10 @@ struct ToolOutcome {
 //                operations within their group; mutating and shell tools keep
 //                strict request order. A read group runs at its position in
 //                the request stream, so reads observe every mutation
-//                requested before them.
+//                requested before them. `codemode` occupies the serial lane;
+//                the host calls one script issues through a single nested pump
+//                reproduce the same contract, so a shell command still sees
+//                the workspace as of its guest request position.
 //   Execute    - run the scheduled lanes on the reactor thread. bash runs
 //                asynchronously through the ProcDriver and is pumped to
 //                completion with EventLoop::RunUntil; read_file streams

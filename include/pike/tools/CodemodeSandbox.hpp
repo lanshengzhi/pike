@@ -76,6 +76,12 @@ struct CodemodeResult {
 // are enforced by QuickJS itself (allocation limit + interrupt handler) and
 // surface as kSandboxMemoryLimit / kSandboxTimeout.
 //
+// Host calls requested by one pump are started in guest request order: local
+// file tools run one at a time and wait for the shell commands requested before
+// them, while a run of consecutive shell calls overlaps. A script therefore
+// keeps the Tool Pipeline's conservative scheduling even when it fans out with
+// Promise.allSettled.
+//
 // quickjs.h is deliberately confined to src/tools/CodemodeSandbox.cpp.
 class CodemodeSandbox {
  public:
