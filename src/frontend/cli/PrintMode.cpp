@@ -5,13 +5,17 @@
 #include <pike/ai/OpenAiCompatAdapter.hpp>
 #include <pike/ai/ProviderAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
-#include <pike/session/ContextCompiler.hpp>
-#include <pike/session/ConversationRecord.hpp>
+#include <pike/session/TurnEngine.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/support/Result.hpp>
+#include <pike/tools/ToolPipeline.hpp>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <unistd.h>
+#include <limits.h>
 #include <memory>
 #include <random>
 #include <string>
@@ -39,6 +43,22 @@ std::string GenerateSessionId() {
   return id;
 }
 
+// Built-in tools execute inside the workspace: PIKE_WORKSPACE when set,
+// otherwise the current working directory.
+pike::Result<std::string> ResolveWorkspaceRoot() {
+  if (const char* env = std::getenv("PIKE_WORKSPACE");
+      env != nullptr && env[0] != '\0') {
+    return std::string{env};
+  }
+  char cwd[PATH_MAX];
+  if (::getcwd(cwd, sizeof(cwd)) == nullptr) {
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      std::string{"cannot resolve the working directory: "} +
+                          std::strerror(errno));
+  }
+  return std::string{cwd};
+}
+
 }  // namespace
 
 int RunPrintMode(const PrintOptions& options) {
@@ -46,16 +66,10 @@ int RunPrintMode(const PrintOptions& options) {
   const std::string_view provider =
       provider_env != nullptr ? std::string_view{provider_env} : std::string_view{};
 
-  const pike::session::ContextCompiler compiler;
-  const std::vector<pike::session::ConversationRecord> records{
-      pike::session::UserPromptRecord{.text = options.prompt},
-  };
-  pike::ai::InferenceRequest request =
-      compiler.Compile("You are pike, a deterministic coding-agent runtime.", records);
-
   // Outlives the adapter: the adapter's transport registers on the reactor.
   pike::EventLoop loop;
   std::unique_ptr<pike::ai::ProviderAdapter> adapter;
+  std::string model;
   if (provider == "mock") {
     auto script = pike::ai::MockScriptFromEnv();
     if (!script.has_value()) {
@@ -69,15 +83,14 @@ int RunPrintMode(const PrintOptions& options) {
       WriteStderr(pike::FormatError(catalog.error()));
       return 2;
     }
-    const pike::ai::ModelEndpoint* endpoint =
-        pike::ai::ResolveEndpoint(*catalog, request.model);
+    const pike::ai::ModelEndpoint* endpoint = pike::ai::ResolveEndpoint(*catalog, {});
     if (endpoint == nullptr) {
       WriteStderr("Error: PIKE_PROVIDER=openai but no model endpoint is configured "
                   "for the requested model (set PIKE_BASE_URL or add entries to "
                   "$XDG_CONFIG_HOME/pike/models.json)");
       return 2;
     }
-    request.model = endpoint->id;
+    model = endpoint->id;
 
     std::string session_affinity;
     if (endpoint->router) {
@@ -109,20 +122,37 @@ int RunPrintMode(const PrintOptions& options) {
     return 2;
   }
 
+  auto workspace = ResolveWorkspaceRoot();
+  if (!workspace.has_value()) {
+    WriteStderr(pike::FormatError(workspace.error()));
+    return 2;
+  }
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = std::move(*workspace)}};
+
+  pike::session::TurnEngine engine{
+      loop,
+      *adapter,
+      pipeline,
+      {.system_prompt =
+           "You are pike, a deterministic coding-agent runtime. You can use the "
+           "built-in workspace tools read_file, write_file, edit_file, and bash.",
+       .model = std::move(model)}};
+
   bool text_emitted = false;
-  const auto stream_result =
-      adapter->Stream(request, [&text_emitted](const pike::ai::StreamEvent& event) {
+  const auto run =
+      engine.Run(options.prompt, [&text_emitted](const pike::ai::StreamEvent& event) {
         if (const auto* delta = std::get_if<pike::ai::TextDelta>(&event)) {
           std::fwrite(delta->text.data(), 1, delta->text.size(), stdout);
           std::fflush(stdout);
           text_emitted = true;
         }
       });
-  if (!stream_result.has_value()) {
+  if (!run.has_value()) {
     if (text_emitted) {
       std::fputc('\n', stdout);
     }
-    WriteStderr(pike::FormatError(stream_result.error()));
+    WriteStderr(pike::FormatError(run.error()));
     return 1;
   }
 

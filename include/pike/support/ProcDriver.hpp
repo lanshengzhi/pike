@@ -64,6 +64,10 @@ class ProcDriver {
     // When set, the child exceeding this monotonic deadline is SIGKILLed
     // along with its process group and resolves with ExitReason::kTimeout.
     std::optional<EventLoop::Deadline> deadline{};
+    // When set, the child chdirs into this directory before exec; a chdir
+    // failure surfaces exactly like an exec failure (kSubprocessFailed with
+    // the errno in sys_or_http_code).
+    std::optional<std::string> working_directory{};
   };
 
   // Invoked on the reactor thread with each captured chunk as it arrives.

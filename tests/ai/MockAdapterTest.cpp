@@ -192,3 +192,136 @@ TEST_CASE("MockScriptFromEnv: environment knobs build deterministic scripts") {
     CHECK(!events.empty());
   }
 }
+
+TEST_CASE("MockAdapter: multi-turn scripts consume one turn per Stream call") {
+  using pike::ai::MockTurn;
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {TextDelta{.text = "first turn"},
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "second turn"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+
+  std::vector<StreamEvent> first;
+  REQUIRE(adapter.Stream({}, [&first](const StreamEvent& ev) { first.push_back(ev); })
+              .has_value());
+  std::vector<StreamEvent> second;
+  REQUIRE(adapter.Stream({}, [&second](const StreamEvent& ev) { second.push_back(ev); })
+              .has_value());
+
+  REQUIRE(first.size() == 2);
+  CHECK(first[0] == StreamEvent{TextDelta{.text = "first turn"}});
+  REQUIRE(second.size() == 2);
+  CHECK(second[0] == StreamEvent{TextDelta{.text = "second turn"}});
+
+  const auto exhausted = adapter.Stream({}, [](const StreamEvent&) {});
+  REQUIRE(!exhausted.has_value());
+  CHECK(exhausted.error().code == pike::ErrorCode::kInternal);
+  CHECK(exhausted.error().message.find("exhausted") != std::string::npos);
+}
+
+TEST_CASE("MockAdapter: Stream records every request for verification") {
+  MockScript script;
+  script.turns = {pike::ai::MockTurn{.events = {StreamFinished{.reason = FinishReason::kStop}}},
+                  pike::ai::MockTurn{.events = {StreamFinished{.reason = FinishReason::kStop}}}};
+  MockAdapter adapter{std::move(script)};
+
+  pike::ai::InferenceRequest first_request;
+  first_request.model = "m1";
+  pike::ai::InferenceRequest second_request;
+  second_request.model = "m2";
+  REQUIRE(adapter.Stream(first_request, [](const StreamEvent&) {}).has_value());
+  REQUIRE(adapter.Stream(second_request, [](const StreamEvent&) {}).has_value());
+
+  REQUIRE(adapter.Requests().size() == 2);
+  CHECK(adapter.Requests()[0].model == "m1");
+  CHECK(adapter.Requests()[1].model == "m2");
+}
+
+TEST_CASE("MockScriptFromEnv: PIKE_MOCK_SSE_DIR scripts one SSE fixture per turn") {
+  EnvGuard sse("PIKE_MOCK_SSE");
+  EnvGuard sse_dir("PIKE_MOCK_SSE_DIR");
+  EnvGuard err("PIKE_MOCK_ERROR");
+
+  char tmpl[] = "/tmp/pike-mock-turns-XXXXXX";
+  REQUIRE(::mkdtemp(tmpl) != nullptr);
+  const std::string dir = tmpl;
+  const std::string fixture =
+      "data: {\"id\":\"a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"turn zero\"},\"finish_reason\":null}]}\n\n"
+      "data: [DONE]\n\n"
+      "data: {\"id\":\"a\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+  for (const std::string name : {"turn-0.sse", "turn-1.sse"}) {
+    std::FILE* f = std::fopen((dir + "/" + name).c_str(), "wb");
+    REQUIRE(f != nullptr);
+    REQUIRE(std::fwrite(fixture.data(), 1, fixture.size(), f) == fixture.size());
+    REQUIRE(std::fclose(f) == 0);
+  }
+  ::setenv("PIKE_MOCK_SSE_DIR", dir.c_str(), 1);
+
+  const auto script = pike::ai::MockScriptFromEnv();
+  REQUIRE(script.has_value());
+  REQUIRE(script->turns.size() == 2);
+
+  MockAdapter adapter{*script};
+  std::vector<StreamEvent> events;
+  REQUIRE(adapter.Stream({}, [&events](const StreamEvent& ev) { events.push_back(ev); })
+              .has_value());
+  REQUIRE(events.size() == 2);
+  CHECK(events[0] == StreamEvent{TextDelta{.text = "turn zero"}});
+
+  const std::string cleanup = "rm -rf '" + dir + "'";
+  REQUIRE(std::system(cleanup.c_str()) == 0);
+}
+
+TEST_CASE("MockScriptFromEnv: PIKE_MOCK_ERROR with a turn directory fails the last turn") {
+  EnvGuard sse("PIKE_MOCK_SSE");
+  EnvGuard sse_dir("PIKE_MOCK_SSE_DIR");
+  EnvGuard err("PIKE_MOCK_ERROR");
+
+  char tmpl[] = "/tmp/pike-mock-turns-err-XXXXXX";
+  REQUIRE(::mkdtemp(tmpl) != nullptr);
+  const std::string dir = tmpl;
+  const std::string fixture =
+      "data: {\"id\":\"a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n"
+      "data: [DONE]\n\n"
+      "data: {\"id\":\"a\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+  for (const std::string name : {"turn-0.sse", "turn-1.sse"}) {
+    std::FILE* f = std::fopen((dir + "/" + name).c_str(), "wb");
+    REQUIRE(f != nullptr);
+    REQUIRE(std::fwrite(fixture.data(), 1, fixture.size(), f) == fixture.size());
+    REQUIRE(std::fclose(f) == 0);
+  }
+  ::setenv("PIKE_MOCK_SSE_DIR", dir.c_str(), 1);
+  ::setenv("PIKE_MOCK_ERROR", "RateLimited:last turn fails", 1);
+
+  const auto script = pike::ai::MockScriptFromEnv();
+  REQUIRE(script.has_value());
+  REQUIRE(script->turns.size() == 2);
+  CHECK(!script->turns[0].terminal_error.has_value());
+  REQUIRE(script->turns[1].terminal_error.has_value());
+  CHECK(script->turns[1].terminal_error->code == pike::ErrorCode::kRateLimited);
+
+  const std::string cleanup = "rm -rf '" + dir + "'";
+  REQUIRE(std::system(cleanup.c_str()) == 0);
+}
+
+TEST_CASE("MockScriptFromEnv: a turn directory without turn-0.sse is a config error") {
+  EnvGuard sse("PIKE_MOCK_SSE");
+  EnvGuard sse_dir("PIKE_MOCK_SSE_DIR");
+  EnvGuard err("PIKE_MOCK_ERROR");
+
+  char tmpl[] = "/tmp/pike-mock-turns-empty-XXXXXX";
+  REQUIRE(::mkdtemp(tmpl) != nullptr);
+  const std::string dir = tmpl;
+  ::setenv("PIKE_MOCK_SSE_DIR", dir.c_str(), 1);
+
+  const auto script = pike::ai::MockScriptFromEnv();
+  REQUIRE(!script.has_value());
+  CHECK(script.error().code == pike::ErrorCode::kInvalidArgument);
+
+  const std::string cleanup = "rm -rf '" + dir + "'";
+  REQUIRE(std::system(cleanup.c_str()) == 0);
+}
