@@ -2,10 +2,12 @@
 
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/StreamEvent.hpp"
+#include "pike/session/ConversationRecord.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstddef>
 #include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,6 +38,9 @@ struct TurnResult {
   std::string assistant_text{};
   std::size_t turns{0};
   std::vector<pike::ai::ModelMessage> transcript{};
+  // Only the records produced by this run, in commit order. A resumed run's
+  // pre-existing history is not repeated here.
+  std::vector<ConversationRecord> new_records{};
 };
 
 // Deterministic state machine driving one round of model streaming and its
@@ -74,7 +79,18 @@ class TurnEngine {
   [[nodiscard]] pike::Result<TurnResult> Run(std::string_view user_prompt,
                                              EventObserver observer = {});
 
+  // Resumes a Prompt Run from an already-persisted branch lineage. The
+  // history is compiled by the Context Compiler and prepended to the model
+  // transcript; only newly produced records appear in TurnResult.
+  [[nodiscard]] pike::Result<TurnResult> RunWithHistory(
+      std::span<const ConversationRecord> history, std::string_view user_prompt,
+      EventObserver observer = {});
+
  private:
+  [[nodiscard]] pike::Result<TurnResult> RunImpl(
+      std::span<const ConversationRecord> history, std::string_view user_prompt,
+      EventObserver observer);
+
   pike::EventLoop& loop_;
   pike::ai::ProviderAdapter& adapter_;
   pike::tools::ToolPipeline& pipeline_;

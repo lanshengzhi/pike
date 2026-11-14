@@ -2,10 +2,12 @@
 
 #include <pike/ai/ProviderAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
+#include <pike/session/ContextCompiler.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/support/Result.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -44,11 +46,30 @@ TurnEngine::~TurnEngine() = default;
 
 pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
                                          EventObserver observer) {
+  return RunImpl({}, user_prompt, std::move(observer));
+}
+
+pike::Result<TurnResult> TurnEngine::RunWithHistory(
+    std::span<const ConversationRecord> history, std::string_view user_prompt,
+    EventObserver observer) {
+  return RunImpl(history, user_prompt, std::move(observer));
+}
+
+pike::Result<TurnResult> TurnEngine::RunImpl(
+    std::span<const ConversationRecord> history, std::string_view user_prompt,
+    EventObserver observer) {
   std::vector<pike::ai::ModelMessage> transcript;
+  if (!history.empty()) {
+    const ContextCompiler compiler;
+    transcript = compiler.Compile("", history).messages;
+  }
   transcript.push_back(pike::ai::ModelMessage{
       .role = pike::ai::MessageRole::kUser,
       .content = std::string{user_prompt},
   });
+
+  std::vector<ConversationRecord> new_records;
+  new_records.push_back(UserPromptRecord{.text = std::string{user_prompt}});
 
   for (std::size_t turn = 1;; ++turn) {
     if (turn > config_.max_turns) {
@@ -64,6 +85,8 @@ pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
     request.tools = pipeline_.ToolSchemas();
 
     std::string turn_text;
+    std::string turn_reasoning;
+    std::string turn_signature;
     std::vector<pike::ai::AssistantBlock> turn_blocks;
     std::vector<pike::ai::ToolCall> tool_calls;
     const auto stream =
@@ -80,6 +103,7 @@ pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
             std::get<pike::ai::TextBlock>(turn_blocks.back()).text += delta->text;
           } else if (const auto* reasoning =
                          std::get_if<pike::ai::ReasoningDelta>(&event)) {
+            turn_reasoning += reasoning->text;
             if (turn_blocks.empty() ||
                 !std::holds_alternative<pike::ai::ThinkingBlock>(
                     turn_blocks.back())) {
@@ -89,6 +113,7 @@ pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
                 reasoning->text;
           } else if (const auto* signature =
                          std::get_if<pike::ai::ThinkingSignature>(&event)) {
+            turn_signature += signature->signature;
             if (turn_blocks.empty() ||
                 !std::holds_alternative<pike::ai::ThinkingBlock>(
                     turn_blocks.back())) {
@@ -111,6 +136,12 @@ pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
     };
     assistant.tool_calls.reserve(tool_calls.size());
     turn_blocks.reserve(turn_blocks.size() + tool_calls.size());
+    AssistantTurnRecord assistant_record{
+        .text = turn_text,
+        .reasoning = turn_reasoning,
+        .reasoning_signature = turn_signature,
+    };
+    assistant_record.tool_calls.reserve(tool_calls.size());
     for (const pike::ai::ToolCall& call : tool_calls) {
       assistant.tool_calls.push_back(pike::ai::ToolCallRef{
           .id = call.id,
@@ -122,15 +153,22 @@ pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
           .name = call.name,
           .input_json = call.arguments,
       });
+      assistant_record.tool_calls.push_back(ToolCallRecord{
+          .id = call.id,
+          .name = call.name,
+          .arguments = call.arguments,
+      });
     }
     assistant.blocks = std::move(turn_blocks);
     transcript.push_back(std::move(assistant));
+    new_records.push_back(std::move(assistant_record));
 
     if (tool_calls.empty()) {
       return TurnResult{
           .assistant_text = turn_text,
           .turns = turn,
           .transcript = std::move(transcript),
+          .new_records = std::move(new_records),
       };
     }
 
@@ -144,13 +182,28 @@ pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
       });
     }
     const std::vector<pike::tools::ToolOutcome> outcomes = pipeline_.Execute(batch);
-    for (const pike::tools::ToolOutcome& outcome : outcomes) {
+    for (std::size_t i = 0; i < outcomes.size(); ++i) {
+      const pike::tools::ToolOutcome& outcome = outcomes[i];
+      const std::string normalized = NormalizeOutcome(outcome);
       transcript.push_back(pike::ai::ModelMessage{
           .role = pike::ai::MessageRole::kTool,
-          .content = NormalizeOutcome(outcome),
+          .content = normalized,
           .tool_use_id = outcome.tool_call_id,
           .tool_call_id = outcome.tool_call_id,
       });
+      ToolExecutionRecord record{
+          .tool_call_id = outcome.tool_call_id,
+          .tool_name = outcome.name,
+          .arguments_json = i < batch.size() ? batch[i].arguments : std::string{},
+          .success = outcome.success,
+          .content = normalized,
+      };
+      if (!outcome.success) {
+        record.error_code =
+            std::string{pike::ErrorCodeName(outcome.error.code)};
+        record.error_message = outcome.error.message;
+      }
+      new_records.push_back(std::move(record));
     }
   }
 }

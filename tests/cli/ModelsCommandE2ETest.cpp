@@ -1,5 +1,7 @@
 #include <doctest/doctest.h>
 
+#include <atomic>
+#include <cstdio>
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
@@ -28,13 +30,36 @@ std::string ReadAll(int fd) {
   return out;
 }
 
+std::string AutoSessionDbPath() {
+  static std::atomic<unsigned> counter{0};
+  return "/tmp/pike-models-e2e-session-" + std::to_string(::getpid()) + "-" +
+         std::to_string(counter.fetch_add(1, std::memory_order_relaxed)) +
+         ".db";
+}
+
 // Spawns the real pike binary with an exact environment (no inheritance).
+// Unless the caller provides PIKE_SESSION_DB, an isolated temporary journal
+// keeps session persistence out of the test's fake HOME.
 RunResult RunPike(const std::vector<std::string>& args,
                   const std::vector<std::string>& env) {
   int out_pipe[2];
   int err_pipe[2];
   if (::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0) {
     return {.exit_code = -1};
+  }
+
+  bool has_session_db = false;
+  for (const std::string& entry : env) {
+    if (entry.starts_with("PIKE_SESSION_DB=")) {
+      has_session_db = true;
+      break;
+    }
+  }
+  std::vector<std::string> child_env = env;
+  std::string auto_db;
+  if (!has_session_db) {
+    auto_db = AutoSessionDbPath();
+    child_env.push_back("PIKE_SESSION_DB=" + auto_db);
   }
 
   const pid_t pid = ::fork();
@@ -57,8 +82,8 @@ RunResult RunPike(const std::vector<std::string>& args,
     argv.push_back(nullptr);
 
     std::vector<char*> envp;
-    envp.reserve(env.size() + 1);
-    for (auto& s : env) {
+    envp.reserve(child_env.size() + 1);
+    for (auto& s : child_env) {
       envp.push_back(const_cast<char*>(s.data()));
     }
     envp.push_back(nullptr);
@@ -78,6 +103,11 @@ RunResult RunPike(const std::vector<std::string>& args,
   int status = 0;
   if (::waitpid(pid, &status, 0) == pid && WIFEXITED(status)) {
     result.exit_code = WEXITSTATUS(status);
+  }
+  if (!auto_db.empty()) {
+    std::remove(auto_db.c_str());
+    std::remove((auto_db + "-wal").c_str());
+    std::remove((auto_db + "-shm").c_str());
   }
   return result;
 }
