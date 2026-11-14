@@ -270,6 +270,40 @@ TEST_CASE("TUI E2E: a failed run still commits its finalized prompt and error") 
   CHECK(process->exit_code() == 0);
 }
 
+
+TEST_CASE("TUI E2E: --resume restores committed history into scrollback") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  TempDir data{"/tmp/pike-tui-data-XXXXXX"};
+  const std::string db = data.Path() + "/sessions.db";
+  std::vector<std::string> base_env = TuiEnv(config);
+  base_env.push_back("PIKE_SESSION_DB=" + db);
+
+  const RunResult printed =
+      RunPike({"--print", "remember this"}, base_env);
+  REQUIRE(printed.exit_code == 0);
+
+  const RunResult sessions = RunPike({"sessions"}, base_env);
+  REQUIRE(sessions.exit_code == 0);
+  const std::size_t header_end = sessions.stdout_text.find('\n');
+  REQUIRE(header_end != std::string::npos);
+  const std::string first_row = sessions.stdout_text.substr(header_end + 1);
+  const std::size_t id_end = first_row.find(' ');
+  REQUIRE(id_end != std::string::npos);
+  const std::string session_id = first_row.substr(0, id_end);
+  REQUIRE(!session_id.empty());
+
+  auto process =
+      PtyProcess::Spawn({"--resume", session_id}, base_env);
+  REQUIRE(process.has_value());
+  CHECK(process->WaitFor("you> ", 5000));
+  CHECK(process->WaitFor("assistant> ", 5000));
+  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
+
+  CHECK(process->Write("\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
 TEST_CASE("TUI E2E: a non-TTY default invocation keeps the print/help surface") {
   const RunResult result = RunPike({}, {"PIKE_PROVIDER=mock"});
   CHECK(result.exit_code == 0);
