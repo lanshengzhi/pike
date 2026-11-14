@@ -267,6 +267,12 @@ pike::Error McpProtocolError::ToError() const {
     case McpErrorKind::kRemoteError:
       code = pike::ErrorCode::kToolExecutionFailed;
       break;
+    case McpErrorKind::kAuthRequired:
+      code = pike::ErrorCode::kAuthError;
+      break;
+    case McpErrorKind::kHttpError:
+      code = pike::ErrorCode::kUpstreamServerError;
+      break;
   }
   pike::Error error = pike::MakeError(code, message);
   if (!server.empty()) {
@@ -274,6 +280,8 @@ pike::Error McpProtocolError::ToError() const {
   }
   if (kind == McpErrorKind::kRemoteError) {
     error.sys_or_http_code = json_rpc_code;
+  } else if (http_status != 0) {
+    error.sys_or_http_code = http_status;
   }
   return error;
 }
@@ -402,6 +410,51 @@ McpResult<void> McpFrameDecoder::Feed(std::string_view bytes,
         max_frame_bytes_)));
   }
   return {};
+}
+
+McpResult<McpServerInfo> ParseInitializeResult(
+    std::string_view result_json) {
+  constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
+  glz::generic doc{};
+  if (const auto ec = glz::read<kReadOpts>(doc, result_json); ec) {
+    return std::unexpected(ProtocolError(
+        std::string{"initialize result is not valid JSON: "} +
+        glz::format_error(ec, result_json)));
+  }
+  if (!doc.is_object()) {
+    return std::unexpected(
+        ProtocolError("initialize result must be an object"));
+  }
+  const auto* version = FindField(doc, "protocolVersion");
+  if (version == nullptr || !version->is_string()) {
+    return std::unexpected(
+        ProtocolError("initialize result is missing \"protocolVersion\""));
+  }
+  McpServerInfo parsed;
+  parsed.protocol_version = version->get<std::string>();
+  if (parsed.protocol_version != "2024-11-05" &&
+      parsed.protocol_version != "2025-03-26" &&
+      parsed.protocol_version != "2025-06-18" &&
+      parsed.protocol_version != "2025-11-25") {
+    return std::unexpected(ProtocolError(
+        "server negotiated unsupported protocol version '" +
+        parsed.protocol_version + "'"));
+  }
+  if (const auto* server_info = FindField(doc, "serverInfo")) {
+    if (!server_info->is_object()) {
+      return std::unexpected(
+          ProtocolError("serverInfo must be an object"));
+    }
+    if (const auto* name = FindField(*server_info, "name");
+        name != nullptr && name->is_string()) {
+      parsed.name = name->get<std::string>();
+    }
+    if (const auto* info_version = FindField(*server_info, "version");
+        info_version != nullptr && info_version->is_string()) {
+      parsed.version = info_version->get<std::string>();
+    }
+  }
+  return parsed;
 }
 
 McpResult<void> ValidateMcpArguments(std::string_view arguments_json) {

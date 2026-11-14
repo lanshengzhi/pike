@@ -3,8 +3,8 @@
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
-#include <cstdio>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -15,6 +15,16 @@ namespace {
 
 constexpr glz::opts kJsonOpts{.error_on_unknown_keys = false};
 
+struct FileOAuth {
+  std::optional<std::string> client_id{};
+  std::optional<std::string> authorization_endpoint{};
+  std::optional<std::string> token_endpoint{};
+  std::optional<std::string> scope{};
+  std::optional<std::string> resource{};
+  std::optional<std::int64_t> authorize_timeout_ms{};
+  std::optional<std::int64_t> token_timeout_ms{};
+};
+
 struct FileServer {
   std::optional<std::string> name{};
   std::optional<std::string> transport{};
@@ -24,6 +34,9 @@ struct FileServer {
   std::optional<std::int64_t> request_timeout_ms{};
   std::optional<std::int64_t> max_frame_bytes{};
   std::optional<std::int64_t> max_stderr_bytes{};
+  std::optional<std::string> url{};
+  std::optional<std::int64_t> max_response_bytes{};
+  std::optional<FileOAuth> oauth{};
 };
 
 struct FileConfig {
@@ -132,6 +145,61 @@ void ApplyOptionalSize(const std::optional<std::int64_t>& wire,
   target = static_cast<std::size_t>(*wire);
 }
 
+bool IsHttpUrl(std::string_view url) noexcept {
+  return url.starts_with("http://") || url.starts_with("https://");
+}
+
+Result<McpOAuthConfig> BuildOAuth(const FileOAuth& file,
+                                  std::string_view server_name) {
+  if (!file.client_id.has_value() || file.client_id->empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + std::string{server_name} +
+                    "' oauth is missing \"client_id\"");
+  }
+  if (!file.authorization_endpoint.has_value() ||
+      file.authorization_endpoint->empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + std::string{server_name} +
+                    "' oauth is missing \"authorization_endpoint\"");
+  }
+  if (!file.token_endpoint.has_value() || file.token_endpoint->empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + std::string{server_name} +
+                    "' oauth is missing \"token_endpoint\"");
+  }
+  McpOAuthConfig oauth;
+  oauth.client_id = *file.client_id;
+  oauth.authorization_endpoint = *file.authorization_endpoint;
+  oauth.token_endpoint = *file.token_endpoint;
+  if (file.scope.has_value()) {
+    oauth.scope = *file.scope;
+  }
+  if (file.resource.has_value()) {
+    oauth.resource = *file.resource;
+  }
+  std::string errors;
+  ApplyOptionalTimeout(file.authorize_timeout_ms, oauth.authorize_timeout,
+                       "authorize_timeout_ms", errors);
+  ApplyOptionalTimeout(file.token_timeout_ms, oauth.token_timeout,
+                       "token_timeout_ms", errors);
+  if (!errors.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + std::string{server_name} +
+                    "' oauth: " + errors);
+  }
+  return oauth;
+}
+
+McpTransport ParseTransport(const FileServer& entry) {
+  if (!entry.transport.has_value() || *entry.transport == "stdio") {
+    return McpTransport::kStdio;
+  }
+  if (*entry.transport == "http") {
+    return McpTransport::kHttp;
+  }
+  return McpTransport::kStdio;
+}
+
 }  // namespace
 
 Result<McpConfig> LoadMcpConfig() {
@@ -158,52 +226,105 @@ Result<McpConfig> LoadMcpConfig() {
 
   for (std::size_t index = 0; index < file.servers->size(); ++index) {
     const FileServer& entry = (*file.servers)[index];
-    const std::string position =
-        "servers[" + std::to_string(index) + "]";
+    const std::string position = "servers[" + std::to_string(index) + "]";
     if (!entry.name.has_value() || !IsPortableServerName(*entry.name)) {
       return Fail(ErrorCode::kInvalidArgument,
                   "MCP config " + position +
                       " needs a name matching [A-Za-z0-9_-]{1,64}");
     }
     const std::string& name = *entry.name;
-    for (const McpServerConfig& existing : config.servers) {
-      if (existing.name == name) {
+    for (const McpServerDefinition& existing : config.servers) {
+      if (existing.Name() == name) {
         return Fail(ErrorCode::kInvalidArgument,
                     "MCP config defines server '" + name + "' more than once");
       }
     }
-    if (entry.transport.has_value() && *entry.transport != "stdio") {
+
+    if (entry.transport.has_value() && *entry.transport != "stdio" &&
+        *entry.transport != "http") {
       return Fail(ErrorCode::kInvalidArgument,
                   "MCP config server '" + name + "' uses unsupported transport '" +
-                      *entry.transport + "' (this build supports stdio)");
-    }
-    if (!entry.command.has_value() || entry.command->empty()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP config server '" + name + "' is missing \"command\"");
+                      *entry.transport + "' (this build supports stdio and http)");
     }
 
-    McpServerConfig server;
-    server.name = name;
-    server.argv.push_back(*entry.command);
-    if (entry.args.has_value()) {
-      server.argv.insert(server.argv.end(), entry.args->begin(),
-                         entry.args->end());
-    }
+    const McpTransport transport = ParseTransport(entry);
+    McpServerDefinition definition;
+    definition.transport = transport;
 
-    std::string errors;
-    ApplyOptionalTimeout(entry.initialize_timeout_ms, server.initialize_timeout,
-                         "initialize_timeout_ms", errors);
-    ApplyOptionalTimeout(entry.request_timeout_ms, server.request_timeout,
-                         "request_timeout_ms", errors);
-    ApplyOptionalSize(entry.max_frame_bytes, server.max_frame_bytes,
-                      "max_frame_bytes", errors);
-    ApplyOptionalSize(entry.max_stderr_bytes, server.max_stderr_bytes,
-                      "max_stderr_bytes", errors);
-    if (!errors.empty()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP config server '" + name + "': " + errors);
+    if (transport == McpTransport::kStdio) {
+      if (entry.url.has_value()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "MCP config server '" + name +
+                        "' sets \"url\" but the stdio transport does not use it");
+      }
+      if (entry.oauth.has_value()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "MCP config server '" + name +
+                        "' sets \"oauth\" but the stdio transport does not use it");
+      }
+      if (!entry.command.has_value() || entry.command->empty()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "MCP config server '" + name + "' is missing \"command\"");
+      }
+      McpServerConfig server;
+      server.name = name;
+      server.argv.push_back(*entry.command);
+      if (entry.args.has_value()) {
+        server.argv.insert(server.argv.end(), entry.args->begin(),
+                           entry.args->end());
+      }
+      std::string errors;
+      ApplyOptionalTimeout(entry.initialize_timeout_ms,
+                           server.initialize_timeout, "initialize_timeout_ms",
+                           errors);
+      ApplyOptionalTimeout(entry.request_timeout_ms, server.request_timeout,
+                           "request_timeout_ms", errors);
+      ApplyOptionalSize(entry.max_frame_bytes, server.max_frame_bytes,
+                        "max_frame_bytes", errors);
+      ApplyOptionalSize(entry.max_stderr_bytes, server.max_stderr_bytes,
+                        "max_stderr_bytes", errors);
+      if (!errors.empty()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "MCP config server '" + name + "': " + errors);
+      }
+      definition.stdio = std::move(server);
+    } else {
+      if (entry.command.has_value()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "MCP config server '" + name +
+                        "' uses the http transport and must not set "
+                        "\"command\"");
+      }
+      if (!entry.url.has_value() || !IsHttpUrl(*entry.url)) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "MCP config server '" + name +
+                        "' needs an http(s) \"url\"");
+      }
+      McpHttpServerConfig server;
+      server.name = name;
+      server.url = *entry.url;
+      std::string errors;
+      ApplyOptionalTimeout(entry.initialize_timeout_ms,
+                           server.initialize_timeout, "initialize_timeout_ms",
+                           errors);
+      ApplyOptionalTimeout(entry.request_timeout_ms, server.request_timeout,
+                           "request_timeout_ms", errors);
+      ApplyOptionalSize(entry.max_response_bytes, server.max_response_bytes,
+                        "max_response_bytes", errors);
+      if (!errors.empty()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "MCP config server '" + name + "': " + errors);
+      }
+      if (entry.oauth.has_value()) {
+        auto oauth = BuildOAuth(*entry.oauth, name);
+        if (!oauth.has_value()) {
+          return std::unexpected(oauth.error());
+        }
+        server.oauth = std::move(*oauth);
+      }
+      definition.http = std::move(server);
     }
-    config.servers.push_back(std::move(server));
+    config.servers.push_back(std::move(definition));
   }
   return config;
 }

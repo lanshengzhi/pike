@@ -16,13 +16,6 @@ namespace {
 constexpr std::string_view kInitializeParams =
     R"({"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":"0.1.0"}})";
 
-// Protocol revisions this client can speak after negotiate; the client speaks
-// 2025-06-18 and accepts the compatible revisions still deployed in the wild.
-bool IsSupportedProtocolVersion(std::string_view version) noexcept {
-  return version == "2024-11-05" || version == "2025-03-26" ||
-         version == "2025-06-18" || version == "2025-11-25";
-}
-
 bool IsPortableServerName(std::string_view name) noexcept {
   if (name.empty() || name.size() > 64) {
     return false;
@@ -338,52 +331,6 @@ struct McpStdioClient::Impl {
               std::format("request '{}' resolved without a response", method)));
   }
 
-  [[nodiscard]] McpResult<McpServerInfo> ParseInitializeResult(
-      std::string_view result_json) const {
-    glz::generic doc{};
-    if (const auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(
-            doc, result_json);
-        ec) {
-      return std::unexpected(Error(
-          McpErrorKind::kProtocolError,
-          std::string{"initialize result is not valid JSON: "} +
-              glz::format_error(ec, result_json)));
-    }
-    if (!doc.is_object()) {
-      return std::unexpected(Error(McpErrorKind::kProtocolError,
-                                   "initialize result must be an object"));
-    }
-    const auto* version = FindField(doc, "protocolVersion");
-    if (version == nullptr || !version->is_string()) {
-      return std::unexpected(
-          Error(McpErrorKind::kProtocolError,
-                "initialize result is missing \"protocolVersion\""));
-    }
-    McpServerInfo parsed;
-    parsed.protocol_version = version->get<std::string>();
-    if (!IsSupportedProtocolVersion(parsed.protocol_version)) {
-      return std::unexpected(Error(
-          McpErrorKind::kProtocolError,
-          "server negotiated unsupported protocol version '" +
-              parsed.protocol_version + "'"));
-    }
-    if (const auto* server_info = FindField(doc, "serverInfo")) {
-      if (!server_info->is_object()) {
-        return std::unexpected(Error(McpErrorKind::kProtocolError,
-                                     "serverInfo must be an object"));
-      }
-      if (const auto* name = FindField(*server_info, "name");
-          name != nullptr && name->is_string()) {
-        parsed.name = name->get<std::string>();
-      }
-      if (const auto* info_version = FindField(*server_info, "version");
-          info_version != nullptr && info_version->is_string()) {
-        parsed.version = info_version->get<std::string>();
-      }
-    }
-    return parsed;
-  }
-
   void Stop(std::chrono::milliseconds grace) {
     running = false;
     failed = true;
@@ -514,7 +461,7 @@ McpResult<void> McpStdioClient::Start(McpServerConfig config) {
     impl.FailClient(initialize.error());
     return std::unexpected(*impl.terminal_error);
   }
-  auto parsed_info = impl.ParseInitializeResult(initialize->result_json);
+  auto parsed_info = ParseInitializeResult(initialize->result_json);
   if (!parsed_info.has_value()) {
     impl.FailClient(parsed_info.error());
     return std::unexpected(*impl.terminal_error);
@@ -636,78 +583,6 @@ McpResult<McpCallResult> McpStdioClient::CallTool(
 
 void McpStdioClient::Stop(std::chrono::milliseconds grace) {
   impl_->Stop(grace);
-}
-
-std::string McpQualifiedToolName(std::string_view server, std::string_view tool) {
-  std::string name = "mcp__";
-  name.append(server);
-  name.append("__");
-  name.append(tool);
-  return name;
-}
-
-Status RegisterMcpTools(ToolPipeline& pipeline, McpStdioClient& client) {
-  if (!client.Running()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "cannot register tools from a stopped MCP server '" +
-                    client.ServerName() + "'");
-  }
-  const std::string& server = client.ServerName();
-  std::vector<std::string> names;
-  names.reserve(client.Tools().size());
-  for (const McpToolDescriptor& tool : client.Tools()) {
-    names.push_back(McpQualifiedToolName(server, tool.name));
-    if (pipeline.HasTool(names.back())) {
-      return Fail(ErrorCode::kAlreadyExists,
-                  "MCP tool '" + names.back() + "' conflicts with an existing tool");
-    }
-  }
-  for (std::size_t index = 0; index < client.Tools().size(); ++index) {
-    const McpToolDescriptor& tool = client.Tools()[index];
-    std::string qualified = names[index];
-    DynamicTool dynamic;
-    dynamic.schema = pike::ai::ToolSchema{
-        .name = qualified,
-        .description = tool.description,
-        .parameters_json = tool.input_schema_json,
-    };
-    dynamic.handler =
-        [&client, tool_name = tool.name,
-         server_name = server](const ToolCallRequest& request)
-        -> pike::Result<std::string> {
-      auto result = client.CallTool(tool_name, request.arguments);
-      if (!result.has_value()) {
-        auto error = result.error();
-        return std::unexpected(error.ToError());
-      }
-      if (result->is_error) {
-        std::string message = "MCP tool '" + server_name + "__" + tool_name +
-                              "' reported an error";
-        if (!result->content_text.empty()) {
-          message += ": ";
-          message += result->content_text;
-        }
-        return std::unexpected(
-            MakeError(ErrorCode::kToolExecutionFailed, std::move(message)));
-      }
-      if (!result->content_text.empty()) {
-        return result->content_text;
-      }
-      if (!result->structured_json.empty()) {
-        return result->structured_json;
-      }
-      return std::string{};
-    };
-    const Status registered = pipeline.RegisterTool(std::move(dynamic));
-    if (!registered.has_value()) {
-      // Best-effort rollback keeps the catalog unchanged on a late conflict.
-      for (std::size_t rollback = 0; rollback < index; ++rollback) {
-        (void)pipeline.UnregisterTool(names[rollback]);
-      }
-      return registered;
-    }
-  }
-  return Ok();
 }
 
 }  // namespace pike::tools

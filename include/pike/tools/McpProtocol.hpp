@@ -26,6 +26,11 @@ enum class McpErrorKind : std::uint8_t {
   kTransportClosed,
   kTimeout,
   kRemoteError,
+  // The server (or the token endpoint) rejected the credentials and no
+  // automatic refresh succeeded: the caller must re-authenticate.
+  kAuthRequired,
+  // A non-2xx Streamable-HTTP response that is not an authentication failure.
+  kHttpError,
 };
 
 struct McpProtocolError {
@@ -34,6 +39,10 @@ struct McpProtocolError {
   std::string server{};           // Server name when known.
   std::int64_t json_rpc_code{0};  // error.code for kRemoteError.
   std::string json_rpc_data{};    // Raw error.data JSON text, may be empty.
+  long http_status{0};            // HTTP status for kHttpError/kAuthRequired.
+  // Where the user must go to re-authenticate (kAuthRequired); empty when the
+  // server has no OAuth configuration.
+  std::string authorization_url{};
 
   [[nodiscard]] pike::Error ToError() const;
 };
@@ -59,6 +68,13 @@ struct McpToolDescriptor {
   std::string name{};
   std::string description{};
   std::string input_schema_json{R"({"type":"object"})"};
+};
+
+// Handshake result of the initialize exchange.
+struct McpServerInfo {
+  std::string name{};
+  std::string version{};
+  std::string protocol_version{};
 };
 
 // One parsed tools/list page.
@@ -133,6 +149,10 @@ class McpFrameDecoder {
   std::string buffer_{};
   std::size_t max_frame_bytes_{kDefaultMaxFrameBytes};
 };
+
+// Parses an initialize result and validates the negotiated protocolVersion.
+[[nodiscard]] McpResult<McpServerInfo> ParseInitializeResult(
+    std::string_view result_json);
 
 // Validates tools/call arguments: empty text means "{}"; anything else must
 // be a JSON object.

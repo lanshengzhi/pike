@@ -92,7 +92,12 @@ add_library(pike_tools STATIC
   src/tools/CodemodeSandbox.cpp
   src/tools/McpProtocol.cpp
   src/tools/McpStdioClient.cpp
+  src/tools/McpToolSource.cpp
+  src/tools/McpHttpClient.cpp
   src/tools/McpConfig.cpp
+  src/tools/OAuthPkce.cpp
+  src/tools/McpCredentials.cpp
+  src/tools/McpOAuth.cpp
 )
 target_include_directories(pike_tools
   PUBLIC
@@ -166,9 +171,12 @@ target_link_libraries(pike
     pike_compile_options
 )
 
-# ---- Deterministic MCP stdio fake server (test fixture subprocess) ----
+# ---- Deterministic MCP fixture servers (test fixture subprocesses) ----
 add_executable(pike_fake_mcp_server
   tests/support/FakeMcpServer.cpp
+)
+add_executable(pike_fake_mcp_http_server
+  tests/support/FakeMcpHttpServer.cpp
 )
 
 # ---- Single Test Executable (pike_tests) ----
@@ -206,6 +214,11 @@ add_executable(pike_tests
   tests/tools/McpProtocolTest.cpp
   tests/tools/McpStdioClientTest.cpp
   tests/tools/McpConfigTest.cpp
+  tests/tools/OAuthPkceTest.cpp
+  tests/tools/McpCredentialStoreTest.cpp
+  tests/tools/McpOAuthLoopbackTest.cpp
+  tests/tools/McpOAuthClientTest.cpp
+  tests/tools/McpHttpClientTest.cpp
 )
 target_include_directories(pike_tests
   PRIVATE
@@ -234,5 +247,6 @@ target_compile_definitions(pike_tests
     PIKE_E2E_PIKE_BIN="$<TARGET_FILE:pike>"
     PIKE_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
     PIKE_FAKE_MCP_SERVER_BIN="$<TARGET_FILE:pike_fake_mcp_server>"
+    PIKE_FAKE_MCP_HTTP_SERVER_BIN="$<TARGET_FILE:pike_fake_mcp_http_server>"
 )
-add_dependencies(pike_tests pike pike_fake_mcp_server)
+add_dependencies(pike_tests pike pike_fake_mcp_server pike_fake_mcp_http_server)
