@@ -130,6 +130,55 @@ TEST_CASE("ProcDriver streams concurrent children while timers keep firing") {
   CHECK(!procs.Cancel(*stream_b));
 }
 
+TEST_CASE("ProcDriver truncates at the byte cap without deadlocking the child") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+
+  // Each stream emits 100000 deterministic bytes ('O' x 100000 on stdout,
+  // 'E' x 100000 on stderr). The independent expected prefixes are plain
+  // literals, not derived from the driver's chunking.
+  constexpr std::size_t kCap = 4096;
+  ProcDriver::SpawnConfig config;
+  config.max_output_bytes = kCap;
+
+  std::size_t callback_stdout_bytes = 0;
+  std::size_t callback_stderr_bytes = 0;
+  Captured captured;
+  const auto spawn = procs.Spawn(
+      {"/bin/sh", "-c",
+       "awk 'BEGIN{for(i=0;i<100000;i++)printf \"O\"}'; "
+       "awk 'BEGIN{for(i=0;i<100000;i++)printf \"E\"}' >&2"},
+      config,
+      [&](ProcDriver::Stream stream, std::string_view data) {
+        if (stream == ProcDriver::Stream::kStdout) {
+          callback_stdout_bytes += data.size();
+        } else {
+          callback_stderr_bytes += data.size();
+        }
+      },
+      CaptureExit(captured));
+  REQUIRE(spawn.has_value());
+
+  const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+  // Completing at all proves the pipes kept draining: a stalled reader
+  // would wedge the child and blow the 5s pump deadline.
+  REQUIRE(st.has_value());
+  REQUIRE(captured.finished);
+
+  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
+  CHECK(captured.outcome.exit_code == 0);
+  CHECK(captured.outcome.stdout_data.size() == kCap);
+  CHECK(captured.outcome.stdout_data == std::string(kCap, 'O'));
+  CHECK(captured.outcome.stdout_truncated);
+  CHECK(captured.outcome.stderr_data.size() == kCap);
+  CHECK(captured.outcome.stderr_data == std::string(kCap, 'E'));
+  CHECK(captured.outcome.stderr_truncated);
+
+  // The callback saw exactly the capped bytes - nothing beyond the cap.
+  CHECK(callback_stdout_bytes == kCap);
+  CHECK(callback_stderr_bytes == kCap);
+}
+
 TEST_CASE("ProcDriver reports signal death with the terminating signal") {
   EventLoop loop;
   ProcDriver procs(loop);
