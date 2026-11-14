@@ -4,8 +4,10 @@
 
 #include <signal.h>
 
+#include <cstdio>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -50,6 +52,82 @@ TEST_CASE("ProcDriver captures exit status and separates stdout from stderr") {
   CHECK(captured.outcome.stderr_data == "hello-err");
   CHECK(!captured.outcome.stdout_truncated);
   CHECK(!captured.outcome.stderr_truncated);
+}
+
+TEST_CASE("ProcDriver streams concurrent children while timers keep firing") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const auto base = EventLoop::Now();
+
+  // Event log lets the test assert ordering without wall-clock flakiness:
+  // the timer must fire between the first and last chunks of a child whose
+  // writes are separated by long sleeps.
+  std::vector<std::string> events;
+  (void)loop.ScheduleTimer(base + 80ms, [&events] { events.push_back("timer"); });
+
+  Captured captured_a;
+  const auto stream_a = procs.Spawn(
+      {"/bin/sh", "-c", "printf 'a1'; sleep 0.2; printf 'a2'; sleep 0.2; printf 'a3'"},
+      {},
+      [&events](ProcDriver::Stream stream, std::string_view data) {
+        events.push_back(
+            std::string(stream == ProcDriver::Stream::kStdout ? "A-out:" : "A-err:") +
+            std::string(data));
+      },
+      CaptureExit(captured_a));
+  REQUIRE(stream_a.has_value());
+
+  Captured captured_b;
+  const auto stream_b = procs.Spawn(
+      {"/bin/sh", "-c",
+       "printf 'b1' >&2; sleep 0.1; printf 'b2'; printf 'b3' >&2; exit 5"},
+      {},
+      [&events](ProcDriver::Stream stream, std::string_view data) {
+        events.push_back(
+            std::string(stream == ProcDriver::Stream::kStdout ? "B-out:" : "B-err:") +
+            std::string(data));
+      },
+      CaptureExit(captured_b));
+  REQUIRE(stream_b.has_value());
+
+  // Child A takes ~400ms total; the 80ms timer must fire mid-stream.
+  const pike::Status st_a = loop.RunUntil(*stream_a, base + 5s);
+  REQUIRE(st_a.has_value());
+  const pike::Status st_b = loop.RunUntil(*stream_b, base + 5s);
+  REQUIRE(st_b.has_value());
+
+  auto find_event = [&events](std::string_view needle) {
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      if (events[i] == needle) {
+        return static_cast<long>(i);
+      }
+    }
+    return -1L;
+  };
+  const long first_a = find_event("A-out:a1");
+  const long last_a = find_event("A-out:a3");
+  const long timer_at = find_event("timer");
+  CHECK(first_a >= 0);
+  CHECK(last_a >= 0);
+  CHECK(timer_at > first_a);
+  CHECK(timer_at < last_a);
+
+  // Both children resolve independently with their own exit outcomes.
+  REQUIRE(captured_a.finished);
+  CHECK(captured_a.outcome.reason == ProcDriver::ExitReason::kExited);
+  CHECK(captured_a.outcome.exit_code == 0);
+  CHECK(captured_a.outcome.stdout_data == "a1a2a3");
+  CHECK(captured_a.outcome.stderr_data.empty());
+
+  REQUIRE(captured_b.finished);
+  CHECK(captured_b.outcome.reason == ProcDriver::ExitReason::kExited);
+  CHECK(captured_b.outcome.exit_code == 5);
+  CHECK(captured_b.outcome.stdout_data == "b2");
+  CHECK(captured_b.outcome.stderr_data == "b1b3");
+
+  // Completed operations reject cancellation.
+  CHECK(!procs.Cancel(*stream_a));
+  CHECK(!procs.Cancel(*stream_b));
 }
 
 TEST_CASE("ProcDriver reports signal death with the terminating signal") {
