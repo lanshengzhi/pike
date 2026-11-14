@@ -2,6 +2,7 @@
 
 #include <glaze/glaze.hpp>
 
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -12,10 +13,23 @@ namespace {
 
 // Wire shapes (OpenAI chat.completion.chunk). Unknown JSON fields are ignored;
 // nullable/missing fields map to std::optional.
+struct ChunkToolCallFunction {
+  std::optional<std::string> name{};
+  std::optional<std::string> arguments{};
+};
+
+struct ChunkToolCall {
+  std::optional<std::size_t> index{};
+  std::optional<std::string> id{};
+  std::optional<std::string> type{};
+  std::optional<ChunkToolCallFunction> function{};
+};
+
 struct ChunkDelta {
   std::optional<std::string> content{};
   std::optional<std::string> reasoning_content{};
   std::optional<std::string> reasoning{};
+  std::optional<std::vector<ChunkToolCall>> tool_calls{};
 };
 
 struct ChunkChoice {
@@ -81,10 +95,20 @@ ErrorCode MapErrorCode(std::string_view code, std::string_view type) {
   return ErrorCode::kUpstreamBadRequest;
 }
 
+[[nodiscard]] bool IsValidJson(std::string_view text) {
+  glz::generic value{};
+  return !static_cast<bool>(glz::read_json(value, text));
+}
+
 }  // namespace
 
 OpenAiStreamDecoder::OpenAiStreamDecoder(EventCallback on_event)
     : on_event_(std::move(on_event)) {}
+
+void OpenAiStreamDecoder::Emit(const StreamEvent& event) {
+  emitted_any_ = true;
+  on_event_(event);
+}
 
 Result<void> OpenAiStreamDecoder::FeedSseEvent(const SseParser::Event& event) {
   if (event.data.empty() || event.data == "[DONE]") {
@@ -100,10 +124,11 @@ Result<void> OpenAiStreamDecoder::FeedSseEvent(const SseParser::Event& event) {
   }
 
   if (body.error) {
-    Error err = Fail(MapErrorCode(body.error->code.value_or(""),
-                                  body.error->type.value_or("")),
-                     body.error->message.value_or("upstream error"))
-                    .WithPartialOutputEmitted(true);
+    Error err =
+        Fail(MapErrorCode(body.error->code.value_or(""),
+                          body.error->type.value_or("")),
+             body.error->message.value_or("upstream error"))
+            .WithPartialOutputEmitted(emitted_any_);
     return std::unexpected(std::move(err));
   }
 
@@ -111,24 +136,69 @@ Result<void> OpenAiStreamDecoder::FeedSseEvent(const SseParser::Event& event) {
     for (const auto& choice : *body.choices) {
       if (choice.delta) {
         if (choice.delta->content.has_value()) {
-          on_event_(TextDelta{.text = *choice.delta->content});
+          Emit(TextDelta{.text = *choice.delta->content});
         }
         if (choice.delta->reasoning_content.has_value()) {
-          on_event_(ReasoningDelta{.text = *choice.delta->reasoning_content});
+          Emit(ReasoningDelta{.text = *choice.delta->reasoning_content});
         } else if (choice.delta->reasoning.has_value()) {
-          on_event_(ReasoningDelta{.text = *choice.delta->reasoning});
+          Emit(ReasoningDelta{.text = *choice.delta->reasoning});
+        }
+        if (choice.delta->tool_calls.has_value()) {
+          for (const auto& tool_call : *choice.delta->tool_calls) {
+            const std::size_t index = tool_call.index.value_or(0);
+            PendingToolCall& pending = pending_tool_calls_[index];
+            ToolCallDelta delta{.index = index};
+            if (tool_call.id.has_value()) {
+              pending.id = *tool_call.id;
+              delta.id = *tool_call.id;
+            }
+            if (tool_call.function.has_value()) {
+              if (tool_call.function->name.has_value()) {
+                pending.name = *tool_call.function->name;
+                delta.name = *tool_call.function->name;
+              }
+              if (tool_call.function->arguments.has_value()) {
+                pending.arguments += *tool_call.function->arguments;
+                delta.arguments_fragment = *tool_call.function->arguments;
+              }
+            }
+            Emit(delta);
+          }
         }
       }
       if (choice.finish_reason.has_value()) {
         PIKE_ASSIGN_OR_RETURN(FinishReason reason,
                               MapFinishReason(*choice.finish_reason));
-        on_event_(StreamFinished{.reason = reason});
+        // Reassemble every pending tool call (ascending stream index) before
+        // the finish event so consumers never join JSON fragments.
+        for (auto& [index, pending] : pending_tool_calls_) {
+          (void)index;
+          if (pending.arguments.empty()) {
+            pending.arguments = "{}";
+          }
+          if (!IsValidJson(pending.arguments)) {
+            return Fail(ErrorCode::kParseError,
+                        "Tool call '" + pending.name +
+                            "' arguments are not valid JSON: " + pending.arguments)
+                .WithPartialOutputEmitted(true);
+          }
+        }
+        for (const auto& [index, pending] : pending_tool_calls_) {
+          Emit(ToolCall{
+              .index = index,
+              .id = pending.id,
+              .name = pending.name,
+              .arguments = pending.arguments,
+          });
+        }
+        pending_tool_calls_.clear();
+        Emit(StreamFinished{.reason = reason});
       }
     }
   }
 
   if (body.usage) {
-    on_event_(Usage{
+    Emit(Usage{
         .prompt_tokens = body.usage->prompt_tokens.value_or(0),
         .completion_tokens = body.usage->completion_tokens.value_or(0),
         .total_tokens = body.usage->total_tokens.value_or(0),

@@ -32,6 +32,7 @@ add_library(pike_support STATIC
   src/support/Result.cpp
   src/support/EventLoop.cpp
   src/support/ProcDriver.cpp
+  src/support/CurlDriver.cpp
 )
 target_include_directories(pike_support
   PUBLIC
@@ -41,6 +42,8 @@ target_link_libraries(pike_support
   PUBLIC
     absl::inlined_vector
     pike_compile_options
+  PRIVATE
+    CURL::libcurl
 )
 
 # ---- AI Layer (pike_ai): product-neutral inference types, SSE parsing, adapters ----
@@ -48,6 +51,10 @@ add_library(pike_ai STATIC
   src/ai/SseParser.cpp
   src/ai/OpenAiStreamDecoder.cpp
   src/ai/MockAdapter.cpp
+  src/ai/TraceRecorder.cpp
+  src/ai/HttpTransport.cpp
+  src/ai/Catalog.cpp
+  src/ai/OpenAiCompatAdapter.cpp
 )
 target_include_directories(pike_ai
   PUBLIC
@@ -77,6 +84,7 @@ target_link_libraries(pike_session
 # ---- Frontend CLI Library (pike_frontend_cli) ----
 add_library(pike_frontend_cli STATIC
   src/frontend/cli/CliApp.cpp
+  src/frontend/cli/ModelsCommand.cpp
   src/frontend/cli/PrintMode.cpp
 )
 target_include_directories(pike_frontend_cli
@@ -112,12 +120,22 @@ add_executable(pike_tests
   tests/support/EventLoopTest.cpp
   tests/support/ProcDriverTest.cpp
   tests/support/BoundaryTest.cpp
+  tests/support/CurlDriverTest.cpp
   tests/cli/CliAppTest.cpp
   tests/cli/PrintModeE2ETest.cpp
+  tests/cli/ModelsCommandE2ETest.cpp
   tests/ai/SseParserTest.cpp
   tests/ai/OpenAiStreamDecoderTest.cpp
   tests/ai/MockAdapterTest.cpp
+  tests/ai/TraceRecorderTest.cpp
+  tests/ai/HttpTransportTest.cpp
+  tests/ai/CatalogTest.cpp
+  tests/ai/OpenAiCompatAdapterTest.cpp
   tests/session/ContextCompilerTest.cpp
+)
+target_include_directories(pike_tests
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
 )
 target_link_libraries(pike_tests
   PRIVATE

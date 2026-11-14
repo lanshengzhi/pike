@@ -1,4 +1,5 @@
 #include "pike/cli/CliApp.hpp"
+#include "pike/cli/ModelsCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
 
 #include <cstdio>
@@ -14,6 +15,7 @@ int main(int argc, char** argv) {
               &print_mode)
       .SetPositionalTarget("prompt", "Prompt text for --print mode",
                            &prompt_parts);
+  app.AddSubcommand("models", "List configured model endpoints");
 
   auto parsed = app.Parse(argc, argv);
   if (!parsed.has_value()) {
@@ -28,6 +30,9 @@ int main(int argc, char** argv) {
       std::fprintf(stdout, "%s\n", parsed->output.c_str());
       return 0;
     case pike::cli::CliParseAction::kRun:
+      if (parsed->matched_subcommand == "models") {
+        return pike::cli::RunModelsCommand();
+      }
       if (print_mode) {
         std::string prompt;
         for (const auto& part : prompt_parts) {
