@@ -259,6 +259,25 @@ TEST_CASE("MCP stdio client reports malformed frames as structured protocol erro
   client.Stop();
 }
 
+TEST_CASE("MCP stdio client reports a malformed tools/call response as a protocol error") {
+  pike::EventLoop loop;
+  McpStdioClient client(loop);
+  REQUIRE(client.Start(Config("malformed-call")).has_value());
+
+  const auto called = client.CallTool("echo", "{}");
+  REQUIRE(!called.has_value());
+  CHECK(called.error().kind == McpErrorKind::kProtocolError);
+  CHECK(called.error().message.find("malformed JSON-RPC frame") !=
+        std::string::npos);
+  CHECK(called.error().ToError().code == pike::ErrorCode::kProtocolError);
+  // A malformed frame poisons the stream: the server is torn down.
+  CHECK(!client.Running());
+  const auto after = client.CallTool("echo", "{}");
+  REQUIRE(!after.has_value());
+  CHECK(after.error().kind == McpErrorKind::kTransportClosed);
+  client.Stop();
+}
+
 TEST_CASE("MCP stdio client reports a server crash as a transport-closed error") {
   pike::EventLoop loop;
   McpStdioClient client(loop);

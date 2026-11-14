@@ -258,6 +258,10 @@ int main(int argc, char** argv) {
           std::_Exit(3);
         }
         const std::string id = ExtractNumericId(line);
+        if (mode == "malformed-call") {
+          Respond(R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":{)");
+          continue;
+        }
         Respond(CallToolResponse(id, mode, line));
         continue;
       }

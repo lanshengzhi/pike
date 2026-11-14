@@ -91,6 +91,81 @@ TEST_CASE("MCP framing decodes recorded JSON-RPC frames at 1-, 7-, and whole-chu
   }
 }
 
+TEST_CASE("MCP recorded fixtures drive the full decode and payload-parse surface") {
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{7},
+                                  std::size_t{1} << 20}) {
+    CAPTURE(chunk);
+
+    const std::vector<McpIncoming> page2 =
+        DecodeFixture("tools_list_page2.jsonl", chunk);
+    REQUIRE(page2.size() == 1);
+    const auto parsed_page2 = pike::tools::ParseToolsListResult(page2[0].result_json);
+    REQUIRE(parsed_page2.has_value());
+    REQUIRE(parsed_page2->tools.size() == 1);
+    CHECK(parsed_page2->tools[0].name == "fail_tool");
+    CHECK(parsed_page2->next_cursor.empty());
+
+    const std::vector<McpIncoming> call_text =
+        DecodeFixture("call_tool_text.jsonl", chunk);
+    REQUIRE(call_text.size() == 1);
+    const auto parsed_text = pike::tools::ParseCallToolResult(call_text[0].result_json);
+    REQUIRE(parsed_text.has_value());
+    CHECK(!parsed_text->is_error);
+    CHECK(parsed_text->content_text == "echo: hello\nsecond block");
+
+    const std::vector<McpIncoming> call_error =
+        DecodeFixture("call_tool_is_error.jsonl", chunk);
+    REQUIRE(call_error.size() == 1);
+    const auto parsed_error =
+        pike::tools::ParseCallToolResult(call_error[0].result_json);
+    REQUIRE(parsed_error.has_value());
+    CHECK(parsed_error->is_error);
+    CHECK(parsed_error->content_text == "tool exploded");
+
+    const std::vector<McpIncoming> notification =
+        DecodeFixture("server_notification.jsonl", chunk);
+    REQUIRE(notification.size() == 1);
+    CHECK(notification[0].kind == McpIncoming::Kind::kNotification);
+
+    const std::vector<McpIncoming> request =
+        DecodeFixture("server_request.jsonl", chunk);
+    REQUIRE(request.size() == 1);
+    CHECK(request[0].kind == McpIncoming::Kind::kRequest);
+    CHECK(request[0].id_kind == McpIdKind::kString);
+    CHECK(request[0].id == "srv-9");
+    CHECK(request[0].method == "roots/list");
+    CHECK(request[0].params_json == "{}");
+  }
+
+  // Recorded malformed envelopes must fail with the structured protocol error
+  // rather than yielding a half-valid frame.
+  for (const char* fixture :
+       {"malformed_garbage.jsonl", "wrong_jsonrpc.jsonl",
+        "response_both_result_and_error.jsonl",
+        "response_neither_result_nor_error.jsonl"}) {
+    CAPTURE(fixture);
+    McpFrameDecoder decoder;
+    const std::string bytes = ReadFixture(fixture);
+    const auto status =
+        decoder.Feed(bytes, [](McpIncoming&&) {});
+    CHECK(!status.has_value());
+    if (!status.has_value()) {
+      CHECK(status.error().kind == McpErrorKind::kProtocolError);
+    }
+  }
+
+  // A frame with a non-portable tool name decodes but fails payload parsing.
+  const std::vector<McpIncoming> invalid =
+      DecodeFixture("tools_list_invalid_name.jsonl", 4);
+  REQUIRE(invalid.size() == 1);
+  const auto parsed_invalid =
+      pike::tools::ParseToolsListResult(invalid[0].result_json);
+  CHECK(!parsed_invalid.has_value());
+  if (!parsed_invalid.has_value()) {
+    CHECK(parsed_invalid.error().kind == McpErrorKind::kProtocolError);
+  }
+}
+
 TEST_CASE("MCP framing classifies notifications and server requests distinctly") {
   auto notification = pike::tools::DecodeMcpFrame(
       R"({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})");
@@ -199,9 +274,11 @@ TEST_CASE("MCP framing surfaces the offending frame and keeps decoding after it"
   REQUIRE(!status.has_value());
   CHECK(status.error().kind == McpErrorKind::kProtocolError);
   CHECK(ids.empty());
+  // The valid frame that followed the bad one was retained, not discarded.
   REQUIRE(decoder
               .Feed("", [&ids](McpIncoming&& frame) { ids.push_back(frame.id); })
               .has_value());
+  CHECK(ids == std::vector<std::string>{"2"});
 }
 
 TEST_CASE("MCP encoders emit single-line JSON-RPC 2.0 frames with validated params") {
