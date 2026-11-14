@@ -158,13 +158,19 @@ class TimedReaper : public std::enable_shared_from_this<TimedReaper> {
     return done_;
   }
   void Schedule() {
-    (void)loop_.ScheduleTimerAfter(std::chrono::milliseconds(10),
-        [self = shared_from_this()] {
-          if (!self->Reap()) self->Schedule();
-        });
+    (void)loop_.ScheduleTimerAfter(delay_, [self = shared_from_this()] {
+      if (!self->Reap()) {
+        // A child stuck in uninterruptible sleep can stay unreaped for a
+        // long time; back off so the retry chain never runs at 100 Hz.
+        self->delay_ = std::min(self->delay_ * 2, kMaxRetryDelay);
+        self->Schedule();
+      }
+    });
   }
+  static constexpr std::chrono::milliseconds kMaxRetryDelay{250};
   EventLoop& loop_;
   pid_t pid_;
+  std::chrono::milliseconds delay_{10};
   bool done_{false};
 };
 
