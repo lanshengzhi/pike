@@ -16,6 +16,23 @@ struct ReasoningDelta {
   bool operator==(const ReasoningDelta&) const = default;
 };
 
+// Raw per-content-block projection of one tool call: a Start opens the
+// provider's block slot and InputDeltas append its JSON fragments. Anthropic
+// emits this sequence alongside the normalized ToolCallDelta/ToolCall pair;
+// consumers that need complete calls should use those instead.
+struct ToolCallStart {
+  std::int64_t index{0};
+  std::string id{};
+  std::string name{};
+  bool operator==(const ToolCallStart&) const = default;
+};
+
+struct ToolCallInputDelta {
+  std::int64_t index{0};
+  std::string partial_json{};
+  bool operator==(const ToolCallInputDelta&) const = default;
+};
+
 struct Usage {
   std::int64_t prompt_tokens{0};
   std::int64_t completion_tokens{0};
@@ -58,9 +75,8 @@ struct StreamFinished {
   bool operator==(const StreamFinished&) const = default;
 };
 
-// Normalized, provider-neutral stream event.
 using StreamEvent =
-    std::variant<TextDelta, ReasoningDelta, ToolCallDelta, ToolCall, Usage,
-                 StreamFinished>;
+    std::variant<TextDelta, ReasoningDelta, ToolCallStart, ToolCallInputDelta,
+                 ToolCallDelta, ToolCall, Usage, StreamFinished>;
 
 }  // namespace pike::ai
