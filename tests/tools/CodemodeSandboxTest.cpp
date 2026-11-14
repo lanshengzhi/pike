@@ -244,6 +244,25 @@ TEST_CASE("ToolPipeline codemode: waiting on a host tool past the deadline times
   CHECK(outcome.error.code == pike::ErrorCode::kSandboxTimeout);
 }
 
+TEST_CASE("ToolPipeline codemode: a microtask storm still hits the wall-clock deadline") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop,
+                        {.workspace_root = workspace.Path(),
+                         .codemode_default_timeout = std::chrono::milliseconds{100}}};
+
+  // An endless `.then` chain never returns to the reactor pump: the drain loop
+  // keeps finding jobs, so only the QuickJS interrupt handler can end it.
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    function spin() { Promise.resolve().then(spin); }
+    spin();
+    await new Promise(() => {});
+  )");
+
+  CHECK(outcome.success == false);
+  CHECK(outcome.error.code == pike::ErrorCode::kSandboxTimeout);
+}
+
 TEST_CASE("ToolPipeline codemode: allocation past the memory ceiling fails with SandboxMemoryLimit") {
   pike::EventLoop loop;
   TempDir workspace;
