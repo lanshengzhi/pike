@@ -30,6 +30,7 @@ include(cmake/ArchitectureBoundary.cmake)
 # ---- Core Support Library (pike_support) ----
 add_library(pike_support STATIC
   src/support/Result.cpp
+  src/support/EventLoop.cpp
 )
 target_include_directories(pike_support
   PUBLIC
@@ -74,6 +75,7 @@ target_link_libraries(pike
 add_executable(pike_tests
   tests/test_main.cpp
   tests/support/ResultTest.cpp
+  tests/support/EventLoopTest.cpp
   tests/support/BoundaryTest.cpp
   tests/cli/CliAppTest.cpp
 )

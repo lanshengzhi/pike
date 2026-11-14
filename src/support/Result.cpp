@@ -130,6 +130,8 @@ std::string_view ErrorCodeName(ErrorCode code) noexcept {
       return "SandboxTimeout";
     case ErrorCode::kDatabaseError:
       return "DatabaseError";
+    case ErrorCode::kRecursionLimitExceeded:
+      return "RecursionLimitExceeded";
   }
   return "Unknown";
 }
