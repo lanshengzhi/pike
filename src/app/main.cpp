@@ -1,6 +1,7 @@
 #include "pike/cli/CliApp.hpp"
 #include "pike/cli/ModelsCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
+#include "pike/cli/SessionsCommand.hpp"
 
 #include <cstdio>
 #include <string>
@@ -10,12 +11,20 @@ int main(int argc, char** argv) {
   auto app = pike::cli::MakeDefaultPikeCli();
 
   bool print_mode = false;
+  std::string resume_session_id;
+  std::string fork_record_id;
   std::vector<std::string> prompt_parts;
   app.AddFlag("--print", "-p", "Compile one prompt, stream the reply, and exit",
               &print_mode)
+      .AddOption("--resume", "", "SESSION_ID",
+                 "Resume a persisted session (with --print)", &resume_session_id)
+      .AddOption("--fork", "", "RECORD_ID",
+                 "Fork from an earlier record of the resumed session",
+                 &fork_record_id)
       .SetPositionalTarget("prompt", "Prompt text for --print mode",
                            &prompt_parts);
   app.AddSubcommand("models", "List configured model endpoints");
+  app.AddSubcommand("sessions", "List persisted sessions");
 
   auto parsed = app.Parse(argc, argv);
   if (!parsed.has_value()) {
@@ -33,6 +42,17 @@ int main(int argc, char** argv) {
       if (parsed->matched_subcommand == "models") {
         return pike::cli::RunModelsCommand();
       }
+      if (parsed->matched_subcommand == "sessions") {
+        return pike::cli::RunSessionsCommand();
+      }
+      if (!fork_record_id.empty() && resume_session_id.empty()) {
+        std::fprintf(stderr, "Error: --fork requires --resume <session-id>\n");
+        return 2;
+      }
+      if (!resume_session_id.empty() && !print_mode) {
+        std::fprintf(stderr, "Error: --resume requires --print\n");
+        return 2;
+      }
       if (print_mode) {
         std::string prompt;
         for (const auto& part : prompt_parts) {
@@ -41,7 +61,11 @@ int main(int argc, char** argv) {
           }
           prompt += part;
         }
-        return pike::cli::RunPrintMode(pike::cli::PrintOptions{.prompt = std::move(prompt)});
+        return pike::cli::RunPrintMode(pike::cli::PrintOptions{
+            .prompt = std::move(prompt),
+            .resume_session_id = std::move(resume_session_id),
+            .fork_record_id = std::move(fork_record_id),
+        });
       }
       // Interactive TUI is wired in T15.
       std::fprintf(stdout, "%s", app.FormatHelp().c_str());
