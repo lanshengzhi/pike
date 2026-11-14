@@ -21,8 +21,12 @@ namespace pike {
 // reactor. Spawns children in their own session (process group), streams
 // stdout/stderr incrementally up to a per-stream byte cap, enforces
 // deadlines by killing the whole process group, and reaps exit statuses via
-// pidfd readiness on the reactor thread, without worker threads. Failed
-// spawns and destruction currently use blocking waits to reap children.
+// pidfd readiness on the reactor thread, without worker threads or
+// blocking waits. Every child is reaped through a reactor-owned reaper: a
+// failed spawn abandons its child to the reactor instead of waiting for
+// it, and destruction transfers in-flight children to the reactor, so a
+// child that is slow to exit after SIGKILL (the kernel does not guarantee
+// a prompt exit) never stalls the reactor thread.
 // See docs/adr/0001-single-threaded-epoll-reactor-and-nested-pump.md.
 //
 // All methods must be called from the reactor's single thread. Spawned
@@ -84,7 +88,10 @@ class ProcDriver {
       std::move_only_function<void(OpId op, const Outcome& outcome)>;
 
   explicit ProcDriver(EventLoop& loop);
-  // Kills and reaps any in-flight children and closes their descriptors.
+  // Kills any in-flight children and closes their pipe descriptors without
+  // waiting for exits; the reactor reaps the children asynchronously on
+  // later dispatches (a child already exited when the loop tears down is
+  // reaped best-effort).
   ~ProcDriver();
 
   ProcDriver(const ProcDriver&) = delete;
@@ -100,8 +107,8 @@ class ProcDriver {
   // timers and in-flight children stay responsive even if the kernel is slow
   // to load the child. Exceeding the internal bound abandons the child and
   // fails the spawn with ErrorCode::kTimeout; an exhausted nested-pump depth (or a
-  // registration failure) propagates that error after cleaning up the
-  // child. Cleanup can block while waiting for the child to exit.
+  // registration failure) propagates that error after killing the child and
+  // handing reaping to the reactor.
   [[nodiscard]] Result<OpId> Spawn(std::vector<std::string> argv,
                                    SpawnConfig config,
                                    OutputCallback on_output,
@@ -119,14 +126,15 @@ class ProcDriver {
 
   void DrainStream(OpId op, Stream stream);
   void OnStreamEof(OpId op, Stream stream);
-  void OnPidfdReady(OpId op);
   void OnDeadline(OpId op);
   void TryFinish(OpId op);
   void Finalize(OpId op);
   // Waits for the child's exec-status pipe to resolve: returns the child's
-  // exec errno (0 when exec succeeded). Kills and reaps the child and
-  // returns an error if confirmation never arrives.
-  [[nodiscard]] Result<int> AwaitExecConfirmation(pid_t pid, int exec_read_fd);
+  // exec errno (0 when exec succeeded). Kills the child, abandons it to the
+  // reactor for reaping, and returns an error if confirmation never
+  // arrives.
+  [[nodiscard]] Result<int> AwaitExecConfirmation(pid_t pid, int exec_read_fd,
+                                                  int pidfd);
 
   EventLoop& loop_;
   // Owns the registered pipe/pidfd descriptors; keyed by reactor OpId.

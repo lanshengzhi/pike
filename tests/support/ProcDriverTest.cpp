@@ -93,6 +93,37 @@ long CountOpenFds() {
   return count;
 }
 
+// Reaping is reactor-owned: a killed child becomes reapable only when the
+// reactor observes the pidfd on some later dispatch. This process is the
+// child's parent, so waitpid(-1, WNOHANG) is the ground truth: it reports
+// a pid while the child is still un-reaped (zombie or still exiting) and
+// fails with ECHILD once the child is gone. (ECHILD cannot be spoofed by a
+// still-running child: waitpid only returns it when the process has no
+// children at all.) Between beats the reactor gets first refusal at the
+// reap; a beat that beats the kernel to the exit reaps the child itself,
+// which the reaper observes as ECHILD and cleans up from on the next
+// dispatch.
+void PumpUntilChildrenReaped(EventLoop& loop) {
+  int status = 0;
+  for (int beat = 0; beat < 100; ++beat) {
+    errno = 0;
+    const pid_t reaped = waitpid(-1, &status, WNOHANG);
+    if (reaped == -1 && errno == ECHILD) {
+      break;
+    }
+    const pike::OpId done = loop.CreateOp();
+    (void)loop.ScheduleTimer(EventLoop::Now() + 5ms,
+                             [&loop, done] { loop.Complete(done); });
+    (void)loop.RunUntil(done, EventLoop::Now() + 1s);
+  }
+  // One unconditional beat so a reaper that observed ECHILD (test-side
+  // steal) or a just-exited child can self-clean on a real dispatch.
+  const pike::OpId done = loop.CreateOp();
+  (void)loop.ScheduleTimer(EventLoop::Now() + 5ms,
+                           [&loop, done] { loop.Complete(done); });
+  (void)loop.RunUntil(done, EventLoop::Now() + 1s);
+}
+
 }  // namespace
 
 TEST_CASE("ProcDriver captures exit status and separates stdout from stderr") {
@@ -486,7 +517,7 @@ TEST_CASE("ProcDriver child resolves inside a nested RunUntil pump") {
   REQUIRE(st.has_value());
 }
 
-TEST_CASE("ProcDriver destruction deregisters in-flight children from the loop") {
+TEST_CASE("ProcDriver destruction hands in-flight children to the reactor") {
   EventLoop loop;
   const long fds_before = CountOpenFds();
 
@@ -497,9 +528,21 @@ TEST_CASE("ProcDriver destruction deregisters in-flight children from the loop")
     const auto spawn =
         doomed.Spawn({"/bin/sh", "-c", "sleep 60"}, config, {}, {});
     REQUIRE(spawn.has_value());
-    // `doomed` dies here with the child in flight: it must kill and reap
-    // the child and hand every registration back to the loop.
+    // `doomed` dies here with the child in flight. Destruction must not
+    // wait for the child (SIGKILL does not guarantee a prompt exit): it
+    // kills the child, closes the pipes, and hands reaping to the reactor.
   }
+
+  // The reactor reaps the killed child on later dispatches while the loop
+  // runs; once it does, no zombie remains and every descriptor is closed.
+  // `sleep 60` never exits on its own, so reaching ECHILD also proves the
+  // kill was delivered. A bounded wall-clock guard documents that the
+  // destructor itself never waits on the child's exit.
+  PumpUntilChildrenReaped(loop);
+  int status = 0;
+  errno = 0;
+  CHECK(waitpid(-1, &status, WNOHANG) == -1);
+  CHECK(errno == ECHILD);
   CHECK(CountOpenFds() == fds_before);
 
   // A fresh driver on the same loop must be able to register newly
@@ -561,6 +604,38 @@ TEST_CASE("ProcDriver Spawn keeps the reactor responsive while confirming exec")
   CHECK(captured.outcome.exit_code == 0);
 }
 
+TEST_CASE("ProcDriver failed exec reaps the abandoned child on the reactor") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const long fds_before = CountOpenFds();
+
+  const auto missing =
+      procs.Spawn({"/nonexistent/pike-no-such-binary"}, {}, {}, {});
+  REQUIRE(!missing.has_value());
+  CHECK(missing.error().code == pike::ErrorCode::kSubprocessFailed);
+
+  // The child that failed to exec is reaped by the reactor on a later
+  // dispatch rather than by a Spawn that waits for it: after pumping there
+  // must be no zombie, no survivor, and no leaked descriptors, and the
+  // driver must remain fully usable.
+  PumpUntilChildrenReaped(loop);
+  int status = 0;
+  errno = 0;
+  CHECK(waitpid(-1, &status, WNOHANG) == -1);
+  CHECK(errno == ECHILD);
+  CHECK(CountOpenFds() == fds_before);
+
+  Captured captured;
+  const auto spawn =
+      procs.Spawn({"/bin/sh", "-c", "exit 0"}, {}, {}, CaptureExit(captured));
+  REQUIRE(spawn.has_value());
+  const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+  REQUIRE(st.has_value());
+  CHECK(captured.finished);
+  CHECK(captured.outcome.exit_code == 0);
+  CHECK(CountOpenFds() == fds_before);
+}
+
 TEST_CASE("ProcDriver spawn fails fast at the nested-pump depth limit and reaps the child") {
   EventLoop loop;
   ProcDriver procs(loop);
@@ -578,14 +653,10 @@ TEST_CASE("ProcDriver spawn fails fast at the nested-pump depth limit and reaps 
       REQUIRE(!spawn.has_value());
       CHECK(spawn.error().code == pike::ErrorCode::kRecursionLimitExceeded);
 
-      // The abandoned child was killed and reaped before Spawn returned,
-      // so this process has no children left. If the pre-setsid kill had
-      // missed its window, the child would still be running or would sit
-      // as an unreaped zombie and waitpid would report it.
-      int status = 0;
-      errno = 0;
-      CHECK(waitpid(-1, &status, WNOHANG) == -1);
-      CHECK(errno == ECHILD);
+      // Spawn must fail fast: it abandons the child to the reactor and
+      // returns without waiting for the kill or the reap. If it had
+      // blocked on either, the still-nested pumps below could not make
+      // progress. The reap itself is asserted once back at pump depth 0.
       return;
     }
     const pike::OpId op = loop.CreateOp();
@@ -597,6 +668,16 @@ TEST_CASE("ProcDriver spawn fails fast at the nested-pump depth limit and reaps 
     REQUIRE(st.has_value());
   };
   descend(pike::EventLoop::kMaxPumpDepth);
+
+  // The abandoned child was SIGKILLed and is reaped by the reactor, not by
+  // Spawn: after pumping, this process has no children left. If the
+  // pre-setsid kill had missed its window, the child would still be running
+  // and PumpUntilChildrenReaped would exhaust its beats.
+  PumpUntilChildrenReaped(loop);
+  int status = 0;
+  errno = 0;
+  CHECK(waitpid(-1, &status, WNOHANG) == -1);
+  CHECK(errno == ECHILD);
 
   // The failed spawn leaked no pipe descriptors and no exec-pipe
   // registration: a stale entry would shadow a reused fd number and make
