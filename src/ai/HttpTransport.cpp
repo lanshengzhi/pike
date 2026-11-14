@@ -87,6 +87,12 @@ Result<OpId> HttpTransport::Start(HttpRequest request, Handlers handlers) {
       std::span<const pike::HttpHeader>(request.headers.data(),
                                         request.headers.size()),
       request.body);
+  // Fail fast: if the request metadata could not be written the trace is
+  // already broken, so propagate the kIoError instead of running a
+  // transfer whose recording is known to be truncated.
+  if (const auto st = trace->status(); !st.has_value()) {
+    return std::unexpected(st.error());
+  }
 
   // Wrap the caller's handlers so the trace observes the wire stream before
   // user processing and is flushed at the terminal outcome; user callbacks
@@ -97,7 +103,7 @@ Result<OpId> HttpTransport::Start(HttpRequest request, Handlers handlers) {
   wrapped.on_headers =
       [trace, user = std::move(handlers.on_headers)](
           long status, std::span<const pike::HttpHeader> headers) mutable {
-        trace->RecordResponseStart(status);
+        trace->RecordResponseStart(status, headers);
         if (user) {
           user(status, headers);
         }
@@ -112,7 +118,22 @@ Result<OpId> HttpTransport::Start(HttpRequest request, Handlers handlers) {
   wrapped.on_complete =
       [trace, user = std::move(handlers.on_complete)](
           OpId op, const pike::HttpTransferResult& result) mutable {
-        trace->Flush();
+        // Flush the trace at the terminal outcome. A trace write/flush
+        // failure turns an otherwise-successful transfer into a kIoError
+        // terminal outcome: a silently truncated fixture would poison
+        // every later offline replay, so the failure must surface here.
+        // A transfer that failed on its own keeps its own error.
+        const auto flush_status = trace->Flush();
+        if (!flush_status.has_value() && result.ok()) {
+          pike::HttpTransferResult trace_failed = result;
+          trace_failed.error = flush_status.error();
+          trace_failed.error.partial_output_emitted =
+              result.bytes_received > 0;
+          if (user) {
+            user(op, trace_failed);
+          }
+          return;
+        }
         if (user) {
           user(op, result);
         }

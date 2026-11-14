@@ -164,6 +164,117 @@ TEST_CASE("HttpTransport: unwritable PIKE_TRACE fails Create with kIoError") {
   CHECK(transport.error().code == pike::ErrorCode::kIoError);
 }
 
+TEST_CASE("HttpTransport: a second live transport on the same PIKE_TRACE path fails Create without truncating the first") {
+  EnvGuard trace_guard("PIKE_TRACE");
+  const std::string path = TempTracePath() + ".collision";
+  std::remove(path.c_str());
+  setenv("PIKE_TRACE", path.c_str(), 1);
+
+  pike::EventLoop loop;
+  auto first = HttpTransport::Create(loop);
+  REQUIRE(first.has_value());
+  CHECK(first->Tracing());
+
+  // Two live transports must not share one trace path: the second Create
+  // fails fast instead of truncating the first transport's trace file.
+  const auto second = HttpTransport::Create(loop);
+  REQUIRE(!second.has_value());
+  CHECK(second.error().code == pike::ErrorCode::kAlreadyExists);
+
+  LoopbackHttpServer server{
+      loop, [](std::string_view) {
+        HttpResponseScript script;
+        script.headers = {{"Content-Type", "text/event-stream"}};
+        script.chunks = {"data: first-transport\r\n\r\n"};
+        return script;
+      }};
+  REQUIRE(server.ok());
+
+  TransferLog log;
+  const auto op = first->Start(
+      HttpRequest{.method = "POST", .url = server.BaseUrl() + "/first"},
+      LoggingHandlers(log));
+  REQUIRE(op.has_value());
+  REQUIRE(loop.RunUntil(*op, pike::EventLoop::Now() + 5s).has_value());
+  CHECK(log.completed);
+  CHECK(log.outcome.ok());
+
+  const auto contents = ReadFile(path);
+  std::remove(path.c_str());
+  REQUIRE(contents.has_value());
+  CHECK(contents->starts_with(": PIKE_TRACE v1\n"));
+  CHECK(contents->find("data: first-transport") != std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE response 200\n") != std::string::npos);
+}
+
+TEST_CASE("HttpTransport: trace write failures surface at on_complete instead of silently truncating") {
+  if (::access("/dev/full", W_OK) != 0) {
+    return;  // Environment lacks /dev/full; nothing deterministic to assert.
+  }
+  EnvGuard trace_guard("PIKE_TRACE");
+  setenv("PIKE_TRACE", "/dev/full", 1);
+
+  pike::EventLoop loop;
+  // /dev/full opens fine (fopen succeeds, the banner write buffers), so
+  // Create() succeeds; the failure must surface at the terminal outcome.
+  auto transport = HttpTransport::Create(loop);
+  REQUIRE(transport.has_value());
+  CHECK(transport->Tracing());
+
+  std::string request_seen;
+  LoopbackHttpServer server{
+      loop, [&](std::string_view request) {
+        request_seen.assign(request.data(), request.size());
+        HttpResponseScript script;
+        script.headers = {{"Content-Type", "text/event-stream"}};
+        script.chunks = {"data: payload\r\n\r\n"};
+        return script;
+      }};
+  REQUIRE(server.ok());
+
+  TransferLog log;
+  const auto op = transport->Start(
+      HttpRequest{.method = "POST", .url = server.BaseUrl() + "/traced"},
+      LoggingHandlers(log));
+  REQUIRE(op.has_value());
+  REQUIRE(loop.RunUntil(*op, pike::EventLoop::Now() + 5s).has_value());
+
+  // The HTTP transfer itself succeeded -- the server saw the request and
+  // the body arrived -- but the trace could not be written, so the
+  // terminal outcome must say so instead of leaving a silently truncated
+  // fixture behind.
+  CHECK(!request_seen.empty());
+  CHECK(log.completed);
+  CHECK(JoinChunks(log.chunks) == "data: payload\r\n\r\n");
+  REQUIRE(!log.outcome.ok());
+  CHECK(log.outcome.error.code == pike::ErrorCode::kIoError);
+  CHECK(log.outcome.error.message.find("TraceRecorder") != std::string::npos);
+  CHECK(log.outcome.error.partial_output_emitted);
+}
+
+TEST_CASE("HttpTransport: Start fails fast when the trace cannot be written") {
+  if (::access("/dev/full", W_OK) != 0) {
+    return;  // Environment lacks /dev/full; nothing deterministic to assert.
+  }
+  EnvGuard trace_guard("PIKE_TRACE");
+  setenv("PIKE_TRACE", "/dev/full", 1);
+
+  pike::EventLoop loop;
+  auto transport = HttpTransport::Create(loop);
+  REQUIRE(transport.has_value());
+
+  // A request body larger than the stdio buffer makes the trace write fail
+  // during RecordRequest; Start() must propagate that kIoError instead of
+  // running a transfer whose trace is already known to be broken.
+  HttpRequest request{.method = "POST",
+                      .url = "http://127.0.0.1:9/v1/chat/completions"};
+  request.body = std::string(1 << 20, 'x');
+  const auto op = transport->Start(std::move(request), HttpTransport::Handlers{});
+  REQUIRE(!op.has_value());
+  CHECK(op.error().code == pike::ErrorCode::kIoError);
+  CHECK(op.error().message.find("TraceRecorder") != std::string::npos);
+}
+
 TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays through MockAdapter") {
   EnvGuard trace_guard("PIKE_TRACE");
   EnvGuard mock_sse_guard("PIKE_MOCK_SSE");
@@ -193,7 +304,8 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
       loop, [&](std::string_view request) {
         request_seen.assign(request.data(), request.size());
         HttpResponseScript script;
-        script.headers = {{"Content-Type", "text/event-stream"}};
+        script.headers = {{"Content-Type", "text/event-stream"},
+                          {"Set-Cookie", "pike-secret-set-cookie; Path=/"}};
         script.chunks = {payload.substr(0, 50), payload.substr(50)};
         script.chunk_delays_ms = {0, 15};
         return script;
@@ -225,6 +337,7 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
   HttpRequest request{.method = "POST",
                       .url = server.BaseUrl() + "/v1/chat/completions"};
   request.headers = {{"Authorization", "Bearer pike-secret-token"},
+                     {"Cookie", "pike-secret-cookie"},
                      {"Content-Type", "application/json"}};
   request.body = R"({"model":"mock-model"})";
   const auto op =
@@ -234,6 +347,7 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
 
   // The wire carried the real credential; the trace must not.
   CHECK(request_seen.find("Bearer pike-secret-token") != std::string::npos);
+  CHECK(request_seen.find("pike-secret-cookie") != std::string::npos);
   CHECK(log.completed);
   CHECK(log.outcome.ok());
   CHECK(JoinChunks(log.chunks) == payload);
@@ -245,9 +359,22 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
   std::remove(path.c_str());
   REQUIRE(contents.has_value());
   CHECK(contents->find("pike-secret-token") == std::string::npos);
+  // Session cookies travel the wire in both directions but must never
+  // reach the trace fixture.
+  CHECK(contents->find("pike-secret-cookie") == std::string::npos);
+  CHECK(contents->find("pike-secret-set-cookie") == std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE request-header Cookie: <redacted>\n") !=
+        std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE response-header Set-Cookie: "
+                       "<redacted>\n") != std::string::npos);
   CHECK(contents->find("<redacted>") != std::string::npos);
   CHECK(contents->find(": PIKE_TRACE request POST ") != std::string::npos);
   CHECK(contents->find(": PIKE_TRACE response 200\n") != std::string::npos);
+  // Response headers are recorded next to the status line.
+  CHECK(contents->find(": PIKE_TRACE response-header Content-Type: "
+                       "text/event-stream\n") != std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE response-header Cache-Control: "
+                       "no-cache\n") != std::string::npos);
 
   // The recorded trace replays through the Mock Adapter and reproduces the
   // exact same normalized event stream offline.
@@ -259,6 +386,130 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
     replayed.push_back(ev);
   });
   REQUIRE(st.has_value());
+  REQUIRE(replayed.size() == live_events.size());
+  for (std::size_t i = 0; i < replayed.size(); ++i) {
+    CAPTURE(i);
+    CHECK(replayed[i] == live_events[i]);
+  }
+}
+
+TEST_CASE("HttpTransport: non-OpenAI provider stream records and replays provider-neutrally through SseParser") {
+  EnvGuard trace_guard("PIKE_TRACE");
+  const std::string path = TempTracePath() + ".anthropic";
+  std::remove(path.c_str());
+  setenv("PIKE_TRACE", path.c_str(), 1);
+
+  pike::EventLoop loop;
+  auto transport = HttpTransport::Create(loop);
+  REQUIRE(transport.has_value());
+
+  // Anthropic Messages SSE framing (T08's wire shape): named events with
+  // provider-specific JSON schemas -- deliberately nothing like OpenAI's
+  // `choices` chunks -- plus the provider's own credential header.
+  const std::string payload =
+      "event: message_start\r\n"
+      "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01\","
+      "\"role\":\"assistant\",\"model\":\"claude-mock\"}}\r\n"
+      "\r\n"
+      "event: content_block_start\r\n"
+      "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":"
+      "{\"type\":\"text\",\"text\":\"\"}}\r\n"
+      "\r\n"
+      "event: content_block_delta\r\n"
+      "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":"
+      "{\"type\":\"text_delta\",\"text\":\"Hello\"}}\r\n"
+      "\r\n"
+      "event: content_block_delta\r\n"
+      "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":"
+      "{\"type\":\"text_delta\",\"text\":\" from Anthropic\"}}\r\n"
+      "\r\n"
+      "event: message_delta\r\n"
+      "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":"
+      "\"end_turn\"}}\r\n"
+      "\r\n"
+      "event: message_stop\r\n"
+      "data: {\"type\":\"message_stop\"}\r\n"
+      "\r\n";
+  std::string request_seen;
+  LoopbackHttpServer server{
+      loop, [&](std::string_view request) {
+        request_seen.assign(request.data(), request.size());
+        HttpResponseScript script;
+        script.headers = {{"Content-Type", "text/event-stream"},
+                          {"Anthropic-Organization-Id", "org-pike-test"}};
+        // Awkward chunk boundaries mid-JSON prove byte-safe recording.
+        script.chunks = {payload.substr(0, 37), payload.substr(37, 41),
+                         payload.substr(78)};
+        script.chunk_delays_ms = {0, 15, 15};
+        return script;
+      }};
+  REQUIRE(server.ok());
+
+  std::vector<pike::ai::SseParser::Event> live_events;
+  pike::ai::SseParser parser{[&live_events](const pike::ai::SseParser::Event& ev) {
+    live_events.push_back(ev);
+  }};
+
+  TransferLog log;
+  HttpTransport::Handlers handlers = LoggingHandlers(log);
+  handlers.on_body = [&parser, &log](std::string_view chunk) {
+    log.chunks.emplace_back(chunk);
+    parser.Feed(chunk);
+  };
+  handlers.on_complete = [&parser, &log](OpId op,
+                                         const pike::HttpTransferResult& r) {
+    log.completed = true;
+    log.completed_op = op;
+    log.outcome = r;
+    parser.Complete();
+  };
+
+  HttpRequest request{.method = "POST", .url = server.BaseUrl() + "/v1/messages"};
+  request.headers = {{"X-Api-Key", "pike-secret-anthropic-key"},
+                     {"Anthropic-Version", "2023-06-01"},
+                     {"Content-Type", "application/json"}};
+  request.body = R"({"model":"claude-mock","max_tokens":64})";
+  const auto op = transport->Start(std::move(request), std::move(handlers));
+  REQUIRE(op.has_value());
+  REQUIRE(loop.RunUntil(*op, pike::EventLoop::Now() + 5s).has_value());
+
+  CHECK(log.completed);
+  CHECK(log.outcome.ok());
+  CHECK(JoinChunks(log.chunks) == payload);
+  REQUIRE(live_events.size() == 6);
+  CHECK(live_events[0].name == "message_start");
+  CHECK(live_events[5].name == "message_stop");
+
+  // The wire carried the real credential; the trace must not, and the
+  // provider's request/response metadata must be recorded.
+  CHECK(request_seen.find("pike-secret-anthropic-key") != std::string::npos);
+  const auto contents = ReadFile(path);
+  std::remove(path.c_str());
+  REQUIRE(contents.has_value());
+  CHECK(contents->find("pike-secret-anthropic-key") == std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE request-header X-Api-Key: <redacted>\n") !=
+        std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE request-header Anthropic-Version: "
+                       "2023-06-01\n") != std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE response-header Anthropic-Organization-Id: "
+                       "org-pike-test\n") != std::string::npos);
+  CHECK(contents->find(": PIKE_TRACE request-body | "
+                       "{\"model\":\"claude-mock\",\"max_tokens\":64}\n") !=
+        std::string::npos);
+
+  // Provider-neutral replay: the trace file feeds a fresh SseParser (one
+  // byte at a time) and reproduces the exact same named SSE event stream --
+  // recording is byte-verbatim and parsing is provider-agnostic, so any
+  // provider's decoder (OpenAI today, Anthropic with T08) can consume it.
+  std::vector<pike::ai::SseParser::Event> replayed;
+  pike::ai::SseParser replay_parser{
+      [&replayed](const pike::ai::SseParser::Event& ev) {
+        replayed.push_back(ev);
+      }};
+  for (const char c : *contents) {
+    replay_parser.Feed(std::string_view{&c, 1});
+  }
+  replay_parser.Complete();
   REQUIRE(replayed.size() == live_events.size());
   for (std::size_t i = 0; i < replayed.size(); ++i) {
     CAPTURE(i);

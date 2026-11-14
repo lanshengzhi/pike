@@ -21,8 +21,9 @@ namespace pike {
 // reactor. Spawns children in their own session (process group), streams
 // stdout/stderr incrementally up to a per-stream byte cap, enforces
 // deadlines by killing the whole process group, and reaps exit statuses via
-// pidfd readiness — all on the reactor thread, without worker threads or
-// blocking waits. See docs/adr/0001-single-threaded-epoll-reactor-and-nested-pump.md.
+// pidfd readiness on the reactor thread, without worker threads. Failed
+// spawns and destruction currently use blocking waits to reap children.
+// See docs/adr/0001-single-threaded-epoll-reactor-and-nested-pump.md.
 //
 // All methods must be called from the reactor's single thread. Spawned
 // operations resolve like any reactor operation: the returned OpId is passed
@@ -97,8 +98,10 @@ class ProcDriver {
   // failing to exec surfaces as ErrorCode::kSubprocessFailed). While
   // confirming the exec, Spawn drives the reactor through a nested pump so
   // timers and in-flight children stay responsive even if the kernel is slow
-  // to load the child; if confirmation exceeds an internal bound the child
-  // is killed and the spawn fails with ErrorCode::kTimeout.
+  // to load the child. Exceeding the internal bound abandons the child and
+  // fails the spawn with ErrorCode::kTimeout; an exhausted nested-pump depth (or a
+  // registration failure) propagates that error after cleaning up the
+  // child. Cleanup can block while waiting for the child to exit.
   [[nodiscard]] Result<OpId> Spawn(std::vector<std::string> argv,
                                    SpawnConfig config,
                                    OutputCallback on_output,
