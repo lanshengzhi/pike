@@ -22,11 +22,12 @@ namespace pike {
 // stdout/stderr incrementally up to a per-stream byte cap, enforces
 // deadlines by killing the whole process group, and reaps exit statuses via
 // pidfd readiness on the reactor thread, without worker threads or
-// blocking waits. Every child is reaped through a reactor-owned reaper: a
-// failed spawn abandons its child to the reactor instead of waiting for
-// it, and destruction transfers in-flight children to the reactor, so a
-// child that is slow to exit after SIGKILL (the kernel does not guarantee
-// a prompt exit) never stalls the reactor thread.
+// blocking waits. Failed spawns and destruction hand killed children to the
+// reactor; if pidfd setup fails, timer-driven waitpid retries need no new
+// descriptor. The reactor must continue to be pumped for reaping to finish.
+// At reactor teardown only a non-blocking final reap is possible. A child
+// still exiting can remain a zombie until another owner reaps it or the
+// parent exits; SIGKILL does not guarantee prompt exit.
 // See docs/adr/0001-single-threaded-epoll-reactor-and-nested-pump.md.
 //
 // All methods must be called from the reactor's single thread. Spawned
@@ -90,8 +91,8 @@ class ProcDriver {
   explicit ProcDriver(EventLoop& loop);
   // Kills any in-flight children and closes their pipe descriptors without
   // waiting for exits; the reactor reaps the children asynchronously on
-  // later dispatches (a child already exited when the loop tears down is
-  // reaped best-effort).
+  // later dispatches. Keep pumping the reactor until cleanup completes;
+  // teardown performs only a best-effort non-blocking reap.
   ~ProcDriver();
 
   ProcDriver(const ProcDriver&) = delete;

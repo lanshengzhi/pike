@@ -3,6 +3,12 @@
 #include "pike/support/ProcDriver.hpp"
 
 #include <dirent.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/epoll.h>
+#include <unistd.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -344,8 +350,10 @@ TEST_CASE("ProcDriver kills the process group and resolves kTimeout on deadline"
   // The driver reaps the leader itself; the orphaned grandchild finishes
   // its exit path on its own schedule, so allow a grace window there.
   errno = 0;
-  CHECK(kill(static_cast<pid_t>(shell_pid), 0) == -1);
-  CHECK(errno == ESRCH);
+  const int kill_result = kill(static_cast<pid_t>(shell_pid), 0);
+  const int kill_errno = errno;
+  CHECK(kill_result == -1);
+  CHECK(kill_errno == ESRCH);
   CHECK(WaitProcessNotAlive(grandchild_pid, 2s));
 
   // Reap completed: cancellation is a no-op.
@@ -454,8 +462,10 @@ TEST_CASE("ProcDriver explicit cancellation kills the child and releases all des
   const long shell_pid = std::atol(captured.outcome.stdout_data.c_str());
   REQUIRE(shell_pid > 1);
   errno = 0;
-  CHECK(kill(static_cast<pid_t>(shell_pid), 0) == -1);
-  CHECK(errno == ESRCH);
+  const int kill_result = kill(static_cast<pid_t>(shell_pid), 0);
+  const int kill_errno = errno;
+  CHECK(kill_result == -1);
+  CHECK(kill_errno == ESRCH);
 
   // All pipe and pidfd descriptors were closed on the reactor thread before
   // the pump returned.
@@ -541,8 +551,10 @@ TEST_CASE("ProcDriver destruction hands in-flight children to the reactor") {
   PumpUntilChildrenReaped(loop);
   int status = 0;
   errno = 0;
-  CHECK(waitpid(-1, &status, WNOHANG) == -1);
-  CHECK(errno == ECHILD);
+  const pid_t reaped = waitpid(-1, &status, WNOHANG);
+  const int reap_errno = errno;
+  CHECK(reaped == -1);
+  CHECK(reap_errno == ECHILD);
   CHECK(CountOpenFds() == fds_before);
 
   // A fresh driver on the same loop must be able to register newly
@@ -621,8 +633,10 @@ TEST_CASE("ProcDriver failed exec reaps the abandoned child on the reactor") {
   PumpUntilChildrenReaped(loop);
   int status = 0;
   errno = 0;
-  CHECK(waitpid(-1, &status, WNOHANG) == -1);
-  CHECK(errno == ECHILD);
+  const pid_t reaped = waitpid(-1, &status, WNOHANG);
+  const int reap_errno = errno;
+  CHECK(reaped == -1);
+  CHECK(reap_errno == ECHILD);
   CHECK(CountOpenFds() == fds_before);
 
   Captured captured;
@@ -676,8 +690,10 @@ TEST_CASE("ProcDriver spawn fails fast at the nested-pump depth limit and reaps 
   PumpUntilChildrenReaped(loop);
   int status = 0;
   errno = 0;
-  CHECK(waitpid(-1, &status, WNOHANG) == -1);
-  CHECK(errno == ECHILD);
+  const pid_t reaped = waitpid(-1, &status, WNOHANG);
+  const int reap_errno = errno;
+  CHECK(reaped == -1);
+  CHECK(reap_errno == ECHILD);
 
   // The failed spawn leaked no pipe descriptors and no exec-pipe
   // registration: a stale entry would shadow a reused fd number and make
@@ -694,6 +710,89 @@ TEST_CASE("ProcDriver spawn fails fast at the nested-pump depth limit and reaps 
   CHECK(captured.outcome.exit_code == 0);
   CHECK(CountOpenFds() == fds_before);
 }
+
+TEST_CASE("ProcDriver rejects a pidfd registration failure and cleans up the child") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const long before = CountOpenFds();
+  int occupied = -1;
+  (void)loop.ScheduleTimer(EventLoop::Now(), [&] {
+    DIR* dir = opendir("/proc/self/fd");
+    REQUIRE(dir != nullptr);
+    while (dirent* entry = readdir(dir)) {
+      const int fd = std::atoi(entry->d_name);
+      if (fd <= 2) continue;
+      const std::string path = std::string("/proc/self/fd/") + entry->d_name;
+      char target[128]{};
+      const ssize_t n = readlink(path.c_str(), target, sizeof(target) - 1);
+      if (n > 0 && std::string_view(target, static_cast<std::size_t>(n)) ==
+                       "anon_inode:[pidfd]") {
+        occupied = fd;
+        break;
+      }
+    }
+    closedir(dir);
+    REQUIRE(occupied >= 0);
+    REQUIRE(loop.RegisterFd(occupied, EPOLLIN, [](std::uint32_t) {}).has_value());
+  });
+  const auto spawn = procs.Spawn({"/bin/sh", "-c", "sleep 60"}, {}, {}, {});
+  REQUIRE(occupied >= 0);
+  REQUIRE(!spawn.has_value());
+  // The test's registration owns no descriptor and must be removed even
+  // though the failed spawn closed its pidfd.
+  (void)loop.RemoveFd(occupied);
+  const auto marker = loop.CreateOp();
+  (void)loop.ScheduleTimerAfter(200ms, [&] { loop.Complete(marker); });
+  REQUIRE(loop.RunUntil(marker, EventLoop::Now() + 2s).has_value());
+  int status = 0;
+  errno = 0;
+  const pid_t reaped = waitpid(-1, &status, WNOHANG);
+  const int reap_errno = errno;
+  CHECK(reaped == -1);
+  CHECK(reap_errno == ECHILD);
+  CHECK(CountOpenFds() == before);
+}
+
+#ifdef SYS_pidfd_open
+TEST_CASE("ProcDriver reaps a child when pidfd_open is unavailable") {
+  // Isolate the irreversible seccomp filter from the test runner. It denies
+  // only pidfd_open, leaving the actual fork, reactor and wait paths intact.
+  const pid_t sandbox = fork();
+  REQUIRE(sandbox >= 0);
+  if (sandbox == 0) {
+    sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_pidfd_open, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EMFILE),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    sock_fprog program{static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])), filter};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) _exit(77);
+    EventLoop loop;
+    ProcDriver procs(loop);
+    const long before = CountOpenFds();
+    const auto spawn = procs.Spawn({"/bin/sh", "-c", "sleep 60"}, {}, {}, {});
+    if (spawn.has_value()) _exit(1);
+    const auto marker = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(200ms, [&] { loop.Complete(marker); });
+    if (!loop.RunUntil(marker, EventLoop::Now() + 2s).has_value()) _exit(2);
+    int status = 0;
+    errno = 0;
+    if (waitpid(-1, &status, WNOHANG) != -1 || errno != ECHILD) _exit(3);
+    if (CountOpenFds() != before) _exit(4);
+    _exit(0);
+  }
+  int status = 0;
+  REQUIRE(waitpid(sandbox, &status, 0) == sandbox);
+  REQUIRE(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 77) {
+    WARN("seccomp filter unavailable; pidfd_open failure test skipped");
+  } else {
+    CHECK(WEXITSTATUS(status) == 0);
+  }
+}
+#endif
 
 TEST_CASE("ProcDriver spawn setup failure leaks no descriptors") {
   EventLoop loop;
