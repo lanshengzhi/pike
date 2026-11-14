@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <string>
+#include <variant>
+#include <vector>
 
 namespace pike::ai {
 
@@ -14,9 +16,38 @@ enum class MessageRole : std::uint8_t {
   kTool,
 };
 
+// Ordered structured content for multi-block assistant messages. Plain-text
+// exchanges leave ModelMessage::blocks empty and use ModelMessage::content.
+struct TextBlock {
+  std::string text{};
+  bool operator==(const TextBlock&) const = default;
+};
+
+struct ThinkingBlock {
+  std::string thinking{};
+  std::string signature{};  // Provider signature for history replay.
+  bool operator==(const ThinkingBlock&) const = default;
+};
+
+struct ToolUseBlock {
+  std::string id{};          // Provider tool-call id (answers via kTool).
+  std::string name{};        // Tool name.
+  std::string input_json{};  // Verbatim JSON object text.
+  bool operator==(const ToolUseBlock&) const = default;
+};
+
+using AssistantBlock = std::variant<TextBlock, ThinkingBlock, ToolUseBlock>;
+
 struct ModelMessage {
   MessageRole role{MessageRole::kUser};
   std::string content{};
+  // kAssistant only: ordered structured blocks. When empty, `content`
+  // serializes as a plain string. Serializers reject non-empty blocks on
+  // other roles.
+  std::vector<AssistantBlock> blocks{};
+  // kTool only: id of the assistant tool_use this result answers. `content`
+  // carries the result text.
+  std::string tool_use_id{};
 };
 
 }  // namespace pike::ai

@@ -15,11 +15,33 @@ namespace {
 using pike::ai::FinishReason;
 using pike::ai::MockAdapter;
 using pike::ai::MockScript;
+using pike::ai::MockStreamFormat;
 using pike::ai::ReasoningDelta;
 using pike::ai::StreamEvent;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
+using pike::ai::ToolCallInputDelta;
+using pike::ai::ToolCallStart;
 using pike::ai::Usage;
+
+pike::Result<std::string> ReadFixture(const std::string& name) {
+  const std::string path = std::string{PIKE_TEST_FIXTURE_DIR} + "/" + name;
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (f == nullptr) {
+    return pike::Fail(pike::ErrorCode::kIoError, "open failed: " + path);
+  }
+  std::string content;
+  char buf[4096];
+  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
+    content.append(buf, n);
+  }
+  const bool read_error = std::ferror(f) != 0;
+  std::fclose(f);
+  if (read_error) {
+    return pike::Fail(pike::ErrorCode::kIoError, "read failed: " + path);
+  }
+  return content;
+}
 
 const char* kRecordedStream =
     "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":null}]}\r\n"
@@ -82,6 +104,102 @@ TEST_CASE("MockAdapter: replayed recorded SSE normalizes to StreamEvents") {
   for (std::size_t i = 0; i < events.size(); ++i) {
     CAPTURE(i);
     CHECK(events[i] == expected[i]);
+  }
+}
+
+TEST_CASE("MockAdapter: recorded Anthropic SSE replays through the Anthropic decoder") {
+  const auto fixture = ReadFixture("mock_anthropic_tools.sse");
+  REQUIRE(fixture.has_value());
+
+  MockScript script;
+  script.sse_replay = *fixture;
+  script.format = MockStreamFormat::kAnthropic;
+  MockAdapter adapter{std::move(script)};
+
+  std::vector<StreamEvent> events;
+  const auto st = adapter.Stream({}, [&events](const StreamEvent& ev) {
+    events.push_back(ev);
+  });
+
+  REQUIRE(st.has_value());
+  const std::vector<StreamEvent> expected{
+      Usage{.prompt_tokens = 25, .completion_tokens = 1, .total_tokens = 26},
+      ReasoningDelta{.text = "Let me "},
+      ReasoningDelta{.text = "check the weather."},
+      TextDelta{.text = "I'll check "},
+      TextDelta{.text = "the weather."},
+      ToolCallStart{.index = 2, .id = "toolu_01Mock", .name = "get_weather"},
+      ToolCallInputDelta{.index = 2, .partial_json = "{\"city\":"},
+      ToolCallInputDelta{.index = 2, .partial_json = "\"Paris\"}"},
+      ToolCallStart{.index = 3, .id = "toolu_02Mock", .name = "get_time"},
+      ToolCallInputDelta{.index = 3, .partial_json = "{\"tz\":"},
+      ToolCallInputDelta{.index = 3, .partial_json = "\"UTC\"}"},
+      StreamFinished{.reason = FinishReason::kToolCalls},
+      Usage{.prompt_tokens = 25, .completion_tokens = 89, .total_tokens = 114},
+  };
+  REQUIRE(events.size() == expected.size());
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    CAPTURE(i);
+    CHECK(events[i] == expected[i]);
+  }
+}
+
+TEST_CASE("MockAdapter: OpenAI remains the default replay format") {
+  const auto fixture = ReadFixture("mock_openai_hello.sse");
+  REQUIRE(fixture.has_value());
+
+  MockScript script;
+  script.sse_replay = *fixture;  // No format: must select the OpenAI decoder.
+  MockAdapter adapter{std::move(script)};
+
+  std::vector<StreamEvent> events;
+  const auto st = adapter.Stream({}, [&events](const StreamEvent& ev) {
+    events.push_back(ev);
+  });
+  REQUIRE(st.has_value());
+  const std::vector<StreamEvent> expected{
+      TextDelta{.text = "Hello"},
+      TextDelta{.text = ", "},
+      TextDelta{.text = "world \xf0\x9f\x8e\x89"},
+      StreamFinished{.reason = FinishReason::kStop},
+  };
+  REQUIRE(events.size() == expected.size());
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    CAPTURE(i);
+    CHECK(events[i] == expected[i]);
+  }
+}
+
+TEST_CASE("MockScriptFromEnv: PIKE_MOCK_FORMAT selects the replay decoder") {
+  EnvGuard fmt("PIKE_MOCK_FORMAT");
+  EnvGuard sse("PIKE_MOCK_SSE");
+  EnvGuard err("PIKE_MOCK_ERROR");
+
+  SUBCASE("unset defaults to OpenAI") {
+    const auto script = pike::ai::MockScriptFromEnv();
+    REQUIRE(script.has_value());
+    CHECK(script->format == MockStreamFormat::kOpenAi);
+  }
+
+  SUBCASE("explicit openai") {
+    setenv("PIKE_MOCK_FORMAT", "openai", 1);
+    const auto script = pike::ai::MockScriptFromEnv();
+    REQUIRE(script.has_value());
+    CHECK(script->format == MockStreamFormat::kOpenAi);
+  }
+
+  SUBCASE("anthropic") {
+    setenv("PIKE_MOCK_FORMAT", "anthropic", 1);
+    const auto script = pike::ai::MockScriptFromEnv();
+    REQUIRE(script.has_value());
+    CHECK(script->format == MockStreamFormat::kAnthropic);
+  }
+
+  SUBCASE("unknown format is a configuration error") {
+    setenv("PIKE_MOCK_FORMAT", "bogopic", 1);
+    const auto script = pike::ai::MockScriptFromEnv();
+    REQUIRE(!script.has_value());
+    CHECK(script.error().code == pike::ErrorCode::kInvalidArgument);
   }
 }
 

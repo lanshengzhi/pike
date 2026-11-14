@@ -84,6 +84,10 @@ RunResult RunPike(const std::vector<std::string>& args,
 
 std::string HelloFixturePath() { return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse"; }
 
+std::string AnthropicFixturePath() {
+  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_anthropic_tools.sse";
+}
+
 }  // namespace
 
 TEST_CASE("Print mode E2E: PIKE_PROVIDER=mock pike --print streams the reply") {
@@ -144,5 +148,36 @@ TEST_CASE("Print mode E2E: provider selection is explicit") {
     const RunResult result = RunPike({"--print", "hi"}, {"PIKE_PROVIDER=mock"});
     CHECK(result.exit_code == 0);
     CHECK(result.stdout_text == "Hello from the pike mock adapter.\n");
+  }
+}
+
+TEST_CASE("Print mode E2E: recorded Anthropic streams replay through the mock adapter") {
+  const RunResult result =
+      RunPike({"--print", "weather in Paris?"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_FORMAT=anthropic",
+               "PIKE_MOCK_SSE=" + AnthropicFixturePath()});
+
+  CHECK(result.exit_code == 0);
+  // Only TextDeltas reach stdout: "I'll check " + "the weather.".
+  CHECK(result.stdout_text == "I'll check the weather.\n");
+  CHECK(result.stderr_text.empty());
+}
+
+TEST_CASE("Print mode E2E: anthropic provider validates its configuration") {
+  SUBCASE("missing API key is a configuration error") {
+    const RunResult result =
+        RunPike({"--print", "hi"}, {"PIKE_PROVIDER=anthropic"});
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text.find("PIKE_API_KEY") != std::string::npos);
+  }
+
+  SUBCASE("missing model is a configuration error") {
+    const RunResult result = RunPike({"--print", "hi"},
+                                     {"PIKE_PROVIDER=anthropic",
+                                      "PIKE_API_KEY=test-key"});
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text.find("PIKE_MODEL") != std::string::npos);
   }
 }

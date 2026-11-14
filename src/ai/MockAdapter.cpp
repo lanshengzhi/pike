@@ -1,5 +1,6 @@
 #include "pike/ai/MockAdapter.hpp"
 
+#include "pike/ai/AnthropicStreamDecoder.hpp"
 #include "pike/ai/OpenAiStreamDecoder.hpp"
 #include "pike/ai/SseParser.hpp"
 
@@ -30,6 +31,43 @@ Result<std::string> ReadFile(const char* path) {
   return content;
 }
 
+// Replays recorded SSE bytes through the real incremental parser (1-byte
+// feeds dogfood the chunk-boundary invariance) and the format's decoder.
+// Returns the emitted-event count, or the decoder's terminal error with
+// partial_output_emitted upgraded when output preceded it.
+template <typename Decoder>
+Result<std::size_t> ReplayRecordedSse(const std::string& bytes,
+                                      const ProviderAdapter::EventCallback& on_event) {
+  std::size_t emitted = 0;
+  std::optional<Error> decode_error;
+  Decoder decoder{[&on_event, &emitted](const StreamEvent& ev) {
+    ++emitted;
+    on_event(ev);
+  }};
+  SseParser parser{[&decoder, &decode_error](const SseParser::Event& ev) {
+    if (decode_error.has_value()) {
+      return;
+    }
+    if (const auto st = decoder.FeedSseEvent(ev); !st.has_value()) {
+      decode_error = st.error();
+    }
+  }};
+
+  for (std::size_t i = 0; i < bytes.size() && !decode_error.has_value(); ++i) {
+    parser.Feed(std::string_view{bytes.data() + i, 1});
+  }
+  if (!decode_error.has_value()) {
+    parser.Complete();
+  }
+  if (decode_error.has_value()) {
+    if (emitted > 0 && !decode_error->partial_output_emitted) {
+      decode_error->partial_output_emitted = true;
+    }
+    return std::unexpected(*decode_error);
+  }
+  return emitted;
+}
+
 }  // namespace
 
 MockAdapter::MockAdapter(MockScript script) : script_(std::move(script)) {}
@@ -38,35 +76,12 @@ Result<void> MockAdapter::Stream(const InferenceRequest&, EventCallback on_event
   std::size_t emitted = 0;
 
   if (!script_.sse_replay.empty()) {
-    // Replay through the real incremental parser (1-byte feeds dogfood the
-    // chunk-boundary invariance) and the OpenAI chunk decoder.
-    std::optional<Error> decode_error;
-    OpenAiStreamDecoder decoder{[&on_event, &emitted](const StreamEvent& ev) {
-      ++emitted;
-      on_event(ev);
-    }};
-    SseParser parser{[&decoder, &decode_error](const SseParser::Event& ev) {
-      if (decode_error.has_value()) {
-        return;
-      }
-      if (const auto st = decoder.FeedSseEvent(ev); !st.has_value()) {
-        decode_error = st.error();
-      }
-    }};
-
-    const std::string& bytes = script_.sse_replay;
-    for (std::size_t i = 0; i < bytes.size() && !decode_error.has_value(); ++i) {
-      parser.Feed(std::string_view{bytes.data() + i, 1});
-    }
-    if (!decode_error.has_value()) {
-      parser.Complete();
-    }
-    if (decode_error.has_value()) {
-      if (emitted > 0 && !decode_error->partial_output_emitted) {
-        decode_error->partial_output_emitted = true;
-      }
-      return std::unexpected(*decode_error);
-    }
+    const Result<std::size_t> replayed =
+        script_.format == MockStreamFormat::kAnthropic
+            ? ReplayRecordedSse<AnthropicStreamDecoder>(script_.sse_replay, on_event)
+            : ReplayRecordedSse<OpenAiStreamDecoder>(script_.sse_replay, on_event);
+    PIKE_TRY(replayed);
+    emitted = *replayed;
   } else {
     for (const StreamEvent& ev : script_.events) {
       ++emitted;
@@ -108,6 +123,19 @@ Result<MockScript> MockScriptFromEnv() {
     // works offline with no fixture.
     script.events = {TextDelta{.text = "Hello from the pike mock adapter."},
                      StreamFinished{.reason = FinishReason::kStop}};
+  }
+
+  if (const char* format = std::getenv("PIKE_MOCK_FORMAT"); format != nullptr) {
+    const std::string_view value{format};
+    if (value == "openai") {
+      script.format = MockStreamFormat::kOpenAi;
+    } else if (value == "anthropic") {
+      script.format = MockStreamFormat::kAnthropic;
+    } else {
+      return Fail(ErrorCode::kInvalidArgument,
+                  std::string{"Unknown PIKE_MOCK_FORMAT: '"} + std::string{value} +
+                      "' (expected 'openai' or 'anthropic')");
+    }
   }
 
   if (const char* fixture = std::getenv("PIKE_MOCK_SSE"); fixture != nullptr) {
