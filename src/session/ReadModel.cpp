@@ -66,6 +66,7 @@ ReadModelBase ApplyReadModelPatch(const ReadModelBase& base,
           next.streaming_text.clear();
           next.streaming_reasoning.clear();
           next.active_tools.clear();
+          next.recovery = ReadRecoveryState{};
           ++next.prompt_runs;
           next.interrupt_requested = false;
           next.last_error_code.clear();
@@ -77,6 +78,13 @@ ReadModelBase ApplyReadModelPatch(const ReadModelBase& base,
         } else if constexpr (std::is_same_v<T, RecordAppended>) {
           next.active_cursor = value.record_id;
           AppendRecord(next, value.record_id, value.parent_id, value.record);
+          if (std::holds_alternative<CompactionBoundaryRecord>(
+                  value.record)) {
+            next.recovery.phase = RecoveryPhase::kIdle;
+            next.recovery.retry_remaining_ms = 0;
+            next.recovery.error_code.clear();
+            ++next.recovery.compaction_count;
+          }
         } else if constexpr (std::is_same_v<T, ToolStarted>) {
           RemoveActiveTool(next, value.tool.tool_call_id);
           next.active_tools.push_back(value.tool);
@@ -105,24 +113,52 @@ ReadModelBase ApplyReadModelPatch(const ReadModelBase& base,
           next.lineage = value.lineage;
         } else if constexpr (std::is_same_v<T, InterruptRequested>) {
           next.interrupt_requested = true;
+        } else if constexpr (std::is_same_v<T, RecoveryRetryScheduled>) {
+          next.recovery.phase = RecoveryPhase::kRetryScheduled;
+          next.recovery.retry_attempt = value.attempt;
+          next.recovery.retry_budget = value.budget;
+          next.recovery.retry_delay_ms = value.delay_ms;
+          next.recovery.retry_remaining_ms = value.remaining_ms;
+          next.recovery.error_code = value.error_code;
+          // Output from the failed attempt is not part of the retried stream.
+          next.streaming_text.clear();
+          next.streaming_reasoning.clear();
+        } else if constexpr (std::is_same_v<T, RecoveryRetryCountdown>) {
+          if (next.recovery.phase == RecoveryPhase::kRetryScheduled) {
+            next.recovery.retry_attempt = value.attempt;
+            next.recovery.retry_remaining_ms = value.remaining_ms;
+          }
+        } else if constexpr (std::is_same_v<T, RecoveryRetryStarted>) {
+          next.recovery.phase = RecoveryPhase::kIdle;
+          next.recovery.retry_remaining_ms = 0;
+        } else if constexpr (std::is_same_v<T, CompactionStarted>) {
+          next.recovery.phase = RecoveryPhase::kCompacting;
+          next.recovery.retry_remaining_ms = 0;
+          next.recovery.error_code = value.error_code;
         } else if constexpr (std::is_same_v<T, RunFinished>) {
           next.status = SessionStatus::kIdle;
           next.streaming_text.clear();
           next.streaming_reasoning.clear();
           next.active_tools.clear();
           next.interrupt_requested = false;
+          next.recovery.phase = RecoveryPhase::kIdle;
+          next.recovery.retry_remaining_ms = 0;
           if (value.success) {
             next.last_error_code.clear();
             next.last_error_message.clear();
+            next.recovery.error_code.clear();
           } else {
             next.last_error_code = value.error_code;
             next.last_error_message = value.error_message;
+            next.recovery.error_code = value.error_code;
           }
         } else if constexpr (std::is_same_v<T, SessionClosed>) {
           next.status = SessionStatus::kClosed;
           next.streaming_text.clear();
           next.streaming_reasoning.clear();
           next.active_tools.clear();
+          next.recovery.phase = RecoveryPhase::kIdle;
+          next.recovery.retry_remaining_ms = 0;
         }
       },
       patch.payload);

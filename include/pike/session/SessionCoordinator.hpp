@@ -1,6 +1,8 @@
 #pragma once
 
+#include "pike/session/CompactionPlanner.hpp"
 #include "pike/session/ReadModel.hpp"
+#include "pike/session/RecoveryPolicy.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/Result.hpp"
 
@@ -69,6 +71,10 @@ class SessionCoordinator {
     std::chrono::milliseconds user_bash_timeout{30000};
     std::string user_bash_working_directory{};
     std::size_t subscription_capacity{64};
+    RecoveryPolicy::Config recovery{};
+    CompactionPlanner::Config compaction{};
+    // Optional summarizer override; empty uses the active Provider Adapter.
+    CompactionSummarizer summarizer{};
   };
 
   // `history` is mutated in place and must outlive the coordinator. The

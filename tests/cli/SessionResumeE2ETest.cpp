@@ -275,7 +275,8 @@ TEST_CASE("Session E2E: an aborted run leaves no empty session listed") {
   const RunResult aborted = RunPike(
       {"--print", "aborted prompt"},
       {"PIKE_PROVIDER=mock", "PIKE_SESSION_DB=" + temp.path(),
-       "PIKE_MOCK_ERROR=RateLimited:mock aborted before any record"});
+       "PIKE_MOCK_ERROR=RateLimited:mock aborted before any record",
+       "PIKE_RECOVERY_MAX_RETRIES=0"});
   CHECK(aborted.exit_code != 0);
   CHECK(aborted.stderr_text.find("Error[RateLimited]") != std::string::npos);
 

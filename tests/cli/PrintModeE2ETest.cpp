@@ -37,12 +37,23 @@ TEST_CASE("Print mode E2E: PIKE_PROVIDER=mock pike --print streams the reply") {
 TEST_CASE("Print mode E2E: scripted structured error fails non-zero with a diagnostic trace") {
   const RunResult result =
       RunPike({"--print", "trigger failure"},
-              {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=RateLimited:mock rate limit hit"});
+              {"PIKE_PROVIDER=mock",
+               "PIKE_MOCK_ERROR=RateLimited:mock rate limit hit",
+               "PIKE_RECOVERY_MAX_RETRIES=0"});
 
   CHECK(result.exit_code != 0);
   CHECK(result.stdout_text.empty());
   CHECK(result.stderr_text.find("Error[RateLimited]") != std::string::npos);
   CHECK(result.stderr_text.find("mock rate limit hit") != std::string::npos);
+}
+
+TEST_CASE("Print mode E2E: PIKE_RECOVERY_MAX_RETRIES rejects invalid values") {
+  const RunResult result =
+      RunPike({"--print", "hi"},
+              {"PIKE_PROVIDER=mock", "PIKE_RECOVERY_MAX_RETRIES=-1"});
+  CHECK(result.exit_code == 2);
+  CHECK(result.stderr_text.find("PIKE_RECOVERY_MAX_RETRIES") !=
+        std::string::npos);
 }
 
 TEST_CASE("Print mode E2E: partial output is streamed before a terminal error") {

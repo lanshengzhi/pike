@@ -26,6 +26,7 @@
 #include <pike/tools/ToolPipeline.hpp>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -240,12 +241,28 @@ int RunPrintMode(const PrintOptions& options) {
   // Print Mode is the first Read Model observer: it submits one
   // SessionCommand and renders assistant text from the same versioned patch
   // stream the interactive TUI consumes.
-  pike::session::SessionCoordinator coordinator{
-      loop,
-      *adapter,
-      pipeline,
-      *history,
-      {.system_prompt = std::move(system_prompt), .model = std::move(model)}};
+  pike::session::SessionCoordinator::Config coordinator_config;
+  coordinator_config.system_prompt = std::move(system_prompt);
+  coordinator_config.model = std::move(model);
+  // Operational/test knob for the structured retry budget. A value of 0
+  // disables automatic backoff retries while keeping compaction recovery.
+  if (const char* retries = std::getenv("PIKE_RECOVERY_MAX_RETRIES");
+      retries != nullptr && retries[0] != '\0') {
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(retries, &end, 10);
+    if (errno != 0 || end == retries || *end != '\0' ||
+        parsed > UINT32_MAX) {
+      WriteStderr(
+          "Error: PIKE_RECOVERY_MAX_RETRIES must be a non-negative integer");
+      return 2;
+    }
+    coordinator_config.recovery.max_retries =
+        static_cast<std::uint32_t>(parsed);
+  }
+  pike::session::SessionCoordinator coordinator{loop, *adapter, pipeline,
+                                                *history,
+                                                std::move(coordinator_config)};
 
   if (!options.fork_record_id.empty()) {
     const auto forked = coordinator.Submit(

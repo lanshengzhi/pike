@@ -8,6 +8,9 @@
 #include <pike/support/Result.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
@@ -34,6 +37,95 @@ std::string NormalizeOutcome(const pike::tools::ToolOutcome& outcome) {
   return text;
 }
 
+std::uint64_t CeilMs(std::chrono::steady_clock::duration duration) {
+  if (duration <= std::chrono::steady_clock::duration::zero()) {
+    return 0;
+  }
+  const auto ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
+  return static_cast<std::uint64_t>((ns + 999'999) / 1'000'000);
+}
+
+// Waits on the reactor for one scheduled retry, projecting the remaining
+// countdown through the Recovery Observer. The timer is the only thing that
+// advances the wait; no thread or sleep is involved.
+pike::Status WaitForRetry(pike::EventLoop& loop,
+                          const RecoveryPolicy::Config& config,
+                          const RecoveryEvent& scheduled,
+                          const RecoveryObserver& observer,
+                          const std::function<bool()>& cancellation_requested) {
+  const auto delay = std::chrono::milliseconds{
+      static_cast<std::int64_t>(scheduled.delay_ms)};
+  const auto retry_at = pike::EventLoop::Now() + delay;
+  std::uint64_t last_remaining = scheduled.remaining_ms;
+
+  while (true) {
+    if (cancellation_requested && cancellation_requested()) {
+      return pike::Fail(pike::ErrorCode::kCancelled,
+                        "prompt run interrupted during recovery backoff");
+    }
+    const auto now = pike::EventLoop::Now();
+    if (now >= retry_at) {
+      break;
+    }
+    auto step = config.countdown_tick;
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        retry_at - now);
+    if (remaining < step) {
+      step = remaining;
+    }
+    if (step < std::chrono::milliseconds{1}) {
+      step = std::chrono::milliseconds{1};
+    }
+
+    const pike::OpId op = loop.CreateOp();
+    const pike::OpId timer = loop.ScheduleTimerAfter(
+        step, [&loop, op] { loop.Complete(op); });
+    const pike::Status pumped =
+        loop.RunUntil(op, retry_at + std::chrono::seconds{1});
+    if (!pumped.has_value()) {
+      (void)loop.CancelTimer(timer);
+      return std::unexpected(pumped.error());
+    }
+
+    const auto after = pike::EventLoop::Now();
+    std::uint64_t remaining_ms = 0;
+    if (after < retry_at) {
+      remaining_ms = CeilMs(retry_at - after);
+      if (remaining_ms > last_remaining) {
+        remaining_ms = last_remaining;
+      }
+    }
+    if (remaining_ms < last_remaining) {
+      last_remaining = remaining_ms;
+      if (observer) {
+        observer(RecoveryEvent{
+            .kind = RecoveryEvent::Kind::kRetryCountdown,
+            .error_code = scheduled.error_code,
+            .attempt = scheduled.attempt,
+            .retry_budget = scheduled.retry_budget,
+            .delay_ms = scheduled.delay_ms,
+            .remaining_ms = remaining_ms,
+            .compactions_used = scheduled.compactions_used,
+        });
+      }
+    }
+  }
+
+  if (observer) {
+    observer(RecoveryEvent{
+        .kind = RecoveryEvent::Kind::kRetryStarted,
+        .error_code = scheduled.error_code,
+        .attempt = scheduled.attempt,
+        .retry_budget = scheduled.retry_budget,
+        .delay_ms = scheduled.delay_ms,
+        .remaining_ms = 0,
+        .compactions_used = scheduled.compactions_used,
+    });
+  }
+  return pike::Ok();
+}
+
 }  // namespace
 
 TurnEngine::TurnEngine(pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
@@ -47,36 +139,46 @@ TurnEngine::~TurnEngine() = default;
 
 pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
                                          EventObserver observer,
-                                         RecordObserver record_observer) {
-  return RunImpl({}, user_prompt, std::move(observer),
-                 std::move(record_observer));
+                                         RecordObserver record_observer,
+                                         RecoveryObserver recovery_observer) {
+  return RunImpl({}, {}, user_prompt, std::move(observer),
+                 std::move(record_observer), std::move(recovery_observer));
 }
 
 pike::Result<TurnResult> TurnEngine::RunWithHistory(
     std::span<const ConversationRecord> history, std::string_view user_prompt,
-    EventObserver observer, RecordObserver record_observer) {
+    EventObserver observer, RecordObserver record_observer,
+    RecoveryObserver recovery_observer) {
+  std::vector<ConversationRecord> context_records(history.begin(),
+                                                  history.end());
   std::vector<pike::ai::ModelMessage> transcript;
-  if (!history.empty()) {
+  if (!context_records.empty()) {
     const ContextCompiler compiler;
-    transcript = compiler.Compile("", history).messages;
+    transcript = compiler.Compile("", context_records).messages;
   }
-  return RunImpl(std::move(transcript), user_prompt, std::move(observer),
-                 std::move(record_observer));
+  return RunImpl(std::move(transcript), std::move(context_records), user_prompt,
+                 std::move(observer), std::move(record_observer),
+                 std::move(recovery_observer));
 }
 
 pike::Result<TurnResult> TurnEngine::RunWithHistory(
     const ConversationHistory& history, std::string_view user_prompt,
-    EventObserver observer, RecordObserver record_observer) {
+    EventObserver observer, RecordObserver record_observer,
+    RecoveryObserver recovery_observer) {
+  std::vector<ConversationRecord> context_records = history.ActiveRecords();
   const ContextCompiler compiler;
   std::vector<pike::ai::ModelMessage> transcript =
       compiler.Compile("", history).messages;
-  return RunImpl(std::move(transcript), user_prompt, std::move(observer),
-                 std::move(record_observer));
+  return RunImpl(std::move(transcript), std::move(context_records), user_prompt,
+                 std::move(observer), std::move(record_observer),
+                 std::move(recovery_observer));
 }
 
 pike::Result<TurnResult> TurnEngine::RunImpl(
-    std::vector<pike::ai::ModelMessage> transcript, std::string_view user_prompt,
-    EventObserver observer, RecordObserver record_observer) {
+    std::vector<pike::ai::ModelMessage> transcript,
+    std::vector<ConversationRecord> context_records,
+    std::string_view user_prompt, EventObserver observer,
+    RecordObserver record_observer, RecoveryObserver recovery_observer) {
   transcript.push_back(pike::ai::ModelMessage{
       .role = pike::ai::MessageRole::kUser,
       .content = std::string{user_prompt},
@@ -99,19 +201,66 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
     }
     return pike::Ok();
   };
-  const auto commit_prompt = [&new_records, &prompt_pending, &publish]()
+  const auto commit_prompt =
+      [&new_records, &context_records, &prompt_pending, &publish]()
       -> pike::Status {
     if (!prompt_pending) {
       return pike::Ok();
     }
     prompt_pending = false;
+    context_records.push_back(new_records.front());
     return publish(new_records.front());
   };
-  const auto commit = [&new_records, &commit_prompt, &publish](
-                          ConversationRecord record) -> pike::Status {
+  const auto commit = [&new_records, &context_records, &commit_prompt,
+                       &publish](ConversationRecord record) -> pike::Status {
     new_records.push_back(std::move(record));
     PIKE_TRY(commit_prompt());
+    context_records.push_back(new_records.back());
     return publish(new_records.back());
+  };
+
+  const RecoveryPolicy recovery_policy{config_.recovery};
+  const CompactionPlanner compaction_planner{config_.compaction};
+  RecoveryPolicy::State recovery_state{};
+
+  // Replaces the current model-visible context with one committed compaction
+  // boundary. The boundary is journal-first through ConversationHistory, so a
+  // resume observes the same smaller context the retried request used.
+  const auto compact_context = [this, &commit_prompt, &commit,
+                                &context_records, &transcript,
+                                &compaction_planner]() -> pike::Status {
+    PIKE_TRY(commit_prompt());
+    PIKE_ASSIGN_OR_RETURN(CompactionPlan plan,
+                          compaction_planner.Plan(context_records));
+
+    std::string summary;
+    if (config_.summarizer) {
+      PIKE_ASSIGN_OR_RETURN(summary, config_.summarizer(plan));
+    } else {
+      PIKE_ASSIGN_OR_RETURN(
+          summary, SummarizeWithProvider(adapter_, plan, config_.model));
+    }
+    if (summary.empty()) {
+      summary = plan.fallback_summary;
+    }
+    summary = TruncateUtf8(summary, config_.compaction.max_summary_bytes);
+    if (summary.empty()) {
+      return pike::Fail(pike::ErrorCode::kInternal,
+                        "context compaction produced an empty summary");
+    }
+
+    CompactionBoundaryRecord boundary{
+        .summary = std::move(summary),
+        .compacted_record_count = plan.compacted_record_count,
+    };
+    PIKE_TRY(commit(ConversationRecord{std::move(boundary)}));
+
+    const ConversationRecord committed_boundary = context_records.back();
+    context_records.clear();
+    context_records.push_back(committed_boundary);
+    const ContextCompiler compiler;
+    transcript = compiler.Compile("", context_records, config_.model).messages;
+    return pike::Ok();
   };
 
   for (std::size_t turn = 1;; ++turn) {
@@ -120,6 +269,7 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
                         "turn engine exceeded max_turns without the model "
                         "completing the run");
     }
+    recovery_state.retries_used = 0;
 
     pike::ai::InferenceRequest request;
     request.model = config_.model;
@@ -132,45 +282,117 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
     std::string turn_signature;
     std::vector<pike::ai::AssistantBlock> turn_blocks;
     std::vector<pike::ai::ToolCall> tool_calls;
-    const auto stream =
-        adapter_.Stream(request, [&](const pike::ai::StreamEvent& event) {
-          if (observer) {
-            observer(event);
-          }
-          if (const auto* delta = std::get_if<pike::ai::TextDelta>(&event)) {
-            turn_text += delta->text;
-            if (turn_blocks.empty() ||
-                !std::holds_alternative<pike::ai::TextBlock>(turn_blocks.back())) {
-              turn_blocks.emplace_back(pike::ai::TextBlock{});
+    const auto reset_attempt = [&turn_text, &turn_reasoning, &turn_signature,
+                                &turn_blocks, &tool_calls]() {
+      turn_text.clear();
+      turn_reasoning.clear();
+      turn_signature.clear();
+      turn_blocks.clear();
+      tool_calls.clear();
+    };
+
+    for (;;) {
+      const auto stream =
+          adapter_.Stream(request, [&](const pike::ai::StreamEvent& event) {
+            if (observer) {
+              observer(event);
             }
-            std::get<pike::ai::TextBlock>(turn_blocks.back()).text += delta->text;
-          } else if (const auto* reasoning =
-                         std::get_if<pike::ai::ReasoningDelta>(&event)) {
-            turn_reasoning += reasoning->text;
-            if (turn_blocks.empty() ||
-                !std::holds_alternative<pike::ai::ThinkingBlock>(
-                    turn_blocks.back())) {
-              turn_blocks.emplace_back(pike::ai::ThinkingBlock{});
+            if (const auto* delta =
+                    std::get_if<pike::ai::TextDelta>(&event)) {
+              turn_text += delta->text;
+              if (turn_blocks.empty() ||
+                  !std::holds_alternative<pike::ai::TextBlock>(
+                      turn_blocks.back())) {
+                turn_blocks.emplace_back(pike::ai::TextBlock{});
+              }
+              std::get<pike::ai::TextBlock>(turn_blocks.back()).text +=
+                  delta->text;
+            } else if (const auto* reasoning =
+                           std::get_if<pike::ai::ReasoningDelta>(&event)) {
+              turn_reasoning += reasoning->text;
+              if (turn_blocks.empty() ||
+                  !std::holds_alternative<pike::ai::ThinkingBlock>(
+                      turn_blocks.back())) {
+                turn_blocks.emplace_back(pike::ai::ThinkingBlock{});
+              }
+              std::get<pike::ai::ThinkingBlock>(turn_blocks.back())
+                  .thinking += reasoning->text;
+            } else if (const auto* signature =
+                           std::get_if<pike::ai::ThinkingSignature>(&event)) {
+              turn_signature += signature->signature;
+              if (turn_blocks.empty() ||
+                  !std::holds_alternative<pike::ai::ThinkingBlock>(
+                      turn_blocks.back())) {
+                turn_blocks.emplace_back(pike::ai::ThinkingBlock{});
+              }
+              std::get<pike::ai::ThinkingBlock>(turn_blocks.back())
+                  .signature += signature->signature;
+            } else if (const auto* call =
+                           std::get_if<pike::ai::ToolCall>(&event)) {
+              // The decoder emits fully reassembled calls before
+              // StreamFinished.
+              tool_calls.push_back(*call);
             }
-            std::get<pike::ai::ThinkingBlock>(turn_blocks.back()).thinking +=
-                reasoning->text;
-          } else if (const auto* signature =
-                         std::get_if<pike::ai::ThinkingSignature>(&event)) {
-            turn_signature += signature->signature;
-            if (turn_blocks.empty() ||
-                !std::holds_alternative<pike::ai::ThinkingBlock>(
-                    turn_blocks.back())) {
-              turn_blocks.emplace_back(pike::ai::ThinkingBlock{});
-            }
-            std::get<pike::ai::ThinkingBlock>(turn_blocks.back()).signature +=
-                signature->signature;
-          } else if (const auto* call = std::get_if<pike::ai::ToolCall>(&event)) {
-            // The decoder emits fully reassembled calls before StreamFinished.
-            tool_calls.push_back(*call);
-          }
-        });
-    if (!stream.has_value()) {
-      return std::unexpected(stream.error());
+          });
+      if (stream.has_value()) {
+        recovery_state.retries_used = 0;
+        break;
+      }
+
+      const pike::Error error = stream.error();
+      const RecoveryPolicy::Decision decision =
+          recovery_policy.Decide(error, recovery_state);
+
+      if (decision.action == RecoveryPolicy::Action::kRetry) {
+        ++recovery_state.retries_used;
+        const std::uint64_t delay_ms =
+            static_cast<std::uint64_t>(decision.delay.count());
+        const RecoveryEvent scheduled{
+            .kind = RecoveryEvent::Kind::kRetryScheduled,
+            .error_code = error.code,
+            .attempt = decision.attempt,
+            .retry_budget = decision.retry_budget,
+            .delay_ms = delay_ms,
+            .remaining_ms = delay_ms,
+            .compactions_used = recovery_state.compactions_used,
+        };
+        if (recovery_observer) {
+          recovery_observer(scheduled);
+        }
+        const pike::Status waited =
+            WaitForRetry(loop_, config_.recovery, scheduled, recovery_observer,
+                         config_.cancellation_requested);
+        if (!waited.has_value()) {
+          return std::unexpected(waited.error());
+        }
+        reset_attempt();
+        continue;
+      }
+
+      if (decision.action == RecoveryPolicy::Action::kCompact) {
+        ++recovery_state.compactions_used;
+        if (recovery_observer) {
+          recovery_observer(RecoveryEvent{
+              .kind = RecoveryEvent::Kind::kCompactionStarted,
+              .error_code = error.code,
+              .attempt = 0,
+              .retry_budget = recovery_policy.config().max_retries,
+              .delay_ms = 0,
+              .remaining_ms = 0,
+              .compactions_used = recovery_state.compactions_used,
+          });
+        }
+        const pike::Status compacted = compact_context();
+        if (!compacted.has_value()) {
+          return std::unexpected(compacted.error());
+        }
+        request.messages = transcript;
+        recovery_state.retries_used = 0;
+        reset_attempt();
+        continue;
+      }
+
+      return std::unexpected(error);
     }
 
     pike::ai::ModelMessage assistant{
@@ -225,7 +447,8 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
           .arguments = call.arguments,
       });
     }
-    const std::vector<pike::tools::ToolOutcome> outcomes = pipeline_.Execute(batch);
+    const std::vector<pike::tools::ToolOutcome> outcomes =
+        pipeline_.Execute(batch);
     for (std::size_t i = 0; i < outcomes.size(); ++i) {
       const pike::tools::ToolOutcome& outcome = outcomes[i];
       const std::string normalized = NormalizeOutcome(outcome);
@@ -238,7 +461,8 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
       ToolExecutionRecord record{
           .tool_call_id = outcome.tool_call_id,
           .tool_name = outcome.name,
-          .arguments_json = i < batch.size() ? batch[i].arguments : std::string{},
+          .arguments_json =
+              i < batch.size() ? batch[i].arguments : std::string{},
           .success = outcome.success,
           .content = normalized,
       };

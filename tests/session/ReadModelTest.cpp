@@ -13,11 +13,17 @@ using pike::session::ApplyReadModelPatch;
 using pike::session::AssistantTextDelta;
 using pike::session::AssistantTurnRecord;
 using pike::session::BranchSwitched;
+using pike::session::CompactionBoundaryRecord;
+using pike::session::CompactionStarted;
 using pike::session::PromptAdmitted;
 using pike::session::ReadModelBase;
 using pike::session::ReadModelPatch;
 using pike::session::ReadRecord;
 using pike::session::ReadToolStream;
+using pike::session::RecoveryPhase;
+using pike::session::RecoveryRetryCountdown;
+using pike::session::RecoveryRetryScheduled;
+using pike::session::RecoveryRetryStarted;
 using pike::session::RecordAppended;
 using pike::session::RunFinished;
 using pike::session::SessionStatus;
@@ -139,6 +145,65 @@ TEST_CASE("ReadModel: a gapped or stale patch stream is rejected") {
   const auto applied = ApplyReadModelPatches(base, skipped);
   CHECK(!applied.has_value());
   CHECK(applied.error().code == pike::ErrorCode::kInvalidArgument);
+}
+
+TEST_CASE("ReadModel: recovery retry and compaction state are recoverable from Base plus Patches") {
+  ReadModelBase base;
+  const std::vector<ReadModelPatch> patches{
+      {.revision = 1, .payload = PromptAdmitted{.prompt = "go"}},
+      {.revision = 2, .payload = AssistantTextDelta{.text = "partial"}},
+      {.revision = 3,
+       .payload = RecoveryRetryScheduled{.attempt = 1,
+                                         .budget = 3,
+                                         .delay_ms = 200,
+                                         .remaining_ms = 200,
+                                         .error_code = "RateLimited"}},
+      {.revision = 4,
+       .payload = RecoveryRetryCountdown{.attempt = 1, .remaining_ms = 50}},
+      {.revision = 5, .payload = RecoveryRetryStarted{.attempt = 1}},
+      {.revision = 6,
+       .payload = CompactionStarted{.error_code = "ContextLengthExceeded"}},
+      {.revision = 7,
+       .payload = RecordAppended{
+           .record_id = "r-boundary",
+           .parent_id = "",
+           .record = CompactionBoundaryRecord{.summary = "small context",
+                                              .compacted_record_count = 2},
+       }},
+      {.revision = 8, .payload = RunFinished{.success = true}},
+  };
+
+  const auto applied = ApplyReadModelPatches(base, patches);
+  REQUIRE(applied.has_value());
+  CHECK(applied->recovery.phase == RecoveryPhase::kIdle);
+  CHECK(applied->recovery.retry_attempt == 1);
+  CHECK(applied->recovery.retry_budget == 3);
+  CHECK(applied->recovery.retry_delay_ms == 200);
+  CHECK(applied->recovery.retry_remaining_ms == 0);
+  CHECK(applied->recovery.compaction_count == 1);
+  CHECK(applied->recovery.error_code.empty());
+  CHECK(applied->streaming_text.empty());
+
+  // While waiting, the Base alone carries everything a late observer needs.
+  ReadModelBase waiting = base;
+  for (std::size_t i = 0; i < 4; ++i) {
+    waiting = ApplyReadModelPatch(waiting, patches[i]);
+  }
+  CHECK(waiting.recovery.phase == RecoveryPhase::kRetryScheduled);
+  CHECK(waiting.recovery.retry_attempt == 1);
+  CHECK(waiting.recovery.retry_remaining_ms == 50);
+  CHECK(waiting.streaming_text.empty());
+
+  // A failed run keeps the terminal structured code visible.
+  const std::vector<ReadModelPatch> failed{
+      {.revision = 1,
+       .payload = RunFinished{.success = false,
+                              .error_code = "RateLimited",
+                              .error_message = "still limited"}},
+  };
+  const auto failed_base = ApplyReadModelPatches(base, failed);
+  REQUIRE(failed_base.has_value());
+  CHECK(failed_base->recovery.error_code == "RateLimited");
 }
 
 TEST_CASE("ReadModel: live tool output previews keep a bounded tail") {
