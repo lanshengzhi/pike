@@ -1,0 +1,83 @@
+# Pike
+
+Pike is an autonomous coding-agent runtime for model-driven software engineering in a user's workspace. This context defines its core execution model, conversation and inference boundaries, verification loop, and interactive presentation surfaces.
+
+## Language
+
+### Architecture and Verification Loop
+
+**Verification Loop**:
+The closed-loop feedback cycle through which an agent edits, compiles, filters tests, and diagnoses failures with high signal-to-noise ratio.
+_Avoid_: CI pipeline, parity gate, test suite
+
+**Headless Core**:
+The conversation, tool orchestration, and session-state capability independent of any user interface or terminal presentation.
+_Avoid_: UI-driven runtime, mixed controller-view engine, owner facade
+
+**Main-Screen Scrollback Flow**:
+The interactive terminal presentation model in which finalized conversation blocks are permanently committed to native terminal scrollback while only the active bottom region is redrawn in place.
+_Avoid_: Full-screen viewport redraw, alt-screen history buffer
+
+### Conversation, Context, and Inference
+
+**Conversation Record**:
+A domain fact recorded in an ongoing session history, including user prompts, assistant turns, tool executions, user shell executions, branch summaries, and compaction boundaries.
+_Avoid_: Provider message, wire payload, raw JSON line
+
+**Context Compiler**:
+The stateless policy step that selects, orders, formats, and budgets a branch's Conversation Records into the model-visible window for a single inference call.
+_Avoid_: Session store reader, provider serializer, history mutator
+
+**Inference Request**:
+The standardized, product-neutral model input consisting of system instructions, model messages, tool schemas, and sampling parameters sent to a Provider Adapter.
+_Avoid_: Session history, conversation record variant
+
+**Provider Adapter**:
+A protocol translator that streams an Inference Request to a model endpoint and emits normalized stream events and structured terminal outcomes.
+_Avoid_: Model runtime, session manager
+
+**Mock Adapter**:
+The built-in deterministic Provider Adapter that replays recorded streams or scripted turns and errors without network access.
+_Avoid_: External mock server, test-only stub
+
+**Session Affinity**:
+The stable correlation identity attached to requests routed through a local LLM router so that upstream caches and stateful routes recognize turns belonging to the same session.
+_Avoid_: Session metadata, auth token
+
+### Session Lifecycle and State Projection
+
+**Session Coordinator**:
+The session-lifetime owner responsible for command admission, active branch selection, activity serialization, and coordinated history commits.
+_Avoid_: God session object, UI controller
+
+**Prompt Run**:
+The single-request lifecycle object governing one admitted user prompt from initial turn through tool batches, structured recovery, and terminal completion.
+_Avoid_: Session boolean flags, raw agent loop
+
+**Turn Engine**:
+The deterministic state machine driving a single round of model streaming and its resulting batch of tool executions within a Prompt Run.
+_Avoid_: Provider stream callback, thread pool executor
+
+**Tool Pipeline**:
+The five-stage execution sequence—validation, authorization, conservative scheduling, execution, and result normalization—applied to every tool call batch.
+_Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
+
+**Recovery Policy**:
+The structured decision rule in a Prompt Run that maps typed inference failures to backoff retries, automatic context compaction, or terminal errors without inspecting error text.
+_Avoid_: Regex error matcher, adapter-level silent retry
+
+**Conversation History**:
+The in-memory branched tree of Conversation Records and active cursor for a session, distinct from its persistent storage encoding.
+_Avoid_: SQLite table, JSONL file handle
+
+**Journal Writer**:
+The single-ordered persistence sink that commits Conversation Records and session metadata to durable storage.
+_Avoid_: Caller-drained async channel, scattered SQL queries
+
+**Session Command**:
+An explicit intent submitted by a frontend to the Session Coordinator to mutate session state or start/cancel work.
+_Avoid_: Direct state mutation, shared mutable pointer
+
+**Read Model**:
+The complete, self-sufficient, frontend-independent projection of session state published as a Base snapshot followed by ordered Patches, including active tool execution progress.
+_Avoid_: Multi-channel event stream, push-only tool delta

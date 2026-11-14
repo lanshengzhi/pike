@@ -1,0 +1,8 @@
+build/
+build-*/
+.cache/
+.scratch/
+compile_commands.json
+*.o
+*.a
+*.so
