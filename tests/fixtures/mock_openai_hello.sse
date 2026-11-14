@@ -1,0 +1,12 @@
+data: {"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1737000000,"model":"mock-model","choices":[{"index":0,"delta":{"role":"assistant","content":null},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-mock","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-mock","choices":[{"index":0,"delta":{"content":", "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-mock","choices":[{"index":0,"delta":{"content":"world 🎉"},"finish_reason":null}]}
+
+data: [DONE]
+
+data: {"id":"chatcmpl-mock","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+

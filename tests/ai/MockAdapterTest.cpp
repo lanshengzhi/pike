@@ -1,0 +1,194 @@
+#include <doctest/doctest.h>
+
+#include "pike/ai/MockAdapter.hpp"
+#include "pike/ai/StreamEvent.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using pike::ai::FinishReason;
+using pike::ai::MockAdapter;
+using pike::ai::MockScript;
+using pike::ai::ReasoningDelta;
+using pike::ai::StreamEvent;
+using pike::ai::StreamFinished;
+using pike::ai::TextDelta;
+using pike::ai::Usage;
+
+const char* kRecordedStream =
+    "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":null}]}\r\n"
+    "\r\n"
+    "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":null}]}\r\n"
+    "\r\n"
+    "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\r\n"
+    "\r\n"
+    "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\", world\"},\"finish_reason\":null}]}\r\n"
+    "\r\n"
+    "data: [DONE]\r\n"
+    "\r\n"
+    "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n"
+    "\r\n"
+    "data: {\"id\":\"chatcmpl-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\r\n"
+    "\r\n";
+
+struct EnvGuard {
+  explicit EnvGuard(const char* key) : key_(key) {
+    const char* v = std::getenv(key_);
+    if (v != nullptr) {
+      saved_ = v;
+      had_ = true;
+    }
+    unsetenv(key_);
+  }
+  ~EnvGuard() {
+    if (had_) {
+      setenv(key_, saved_.c_str(), 1);
+    } else {
+      unsetenv(key_);
+    }
+  }
+  const char* key_;
+  bool had_{false};
+  std::string saved_{};
+};
+
+}  // namespace
+
+TEST_CASE("MockAdapter: replayed recorded SSE normalizes to StreamEvents") {
+  MockScript script;
+  script.sse_replay = kRecordedStream;
+  MockAdapter adapter{std::move(script)};
+
+  std::vector<StreamEvent> events;
+  const auto st = adapter.Stream({}, [&events](const StreamEvent& ev) {
+    events.push_back(ev);
+  });
+
+  REQUIRE(st.has_value());
+  const std::vector<StreamEvent> expected{
+      ReasoningDelta{.text = "thinking"},
+      TextDelta{.text = "Hello"},
+      TextDelta{.text = ", world"},
+      StreamFinished{.reason = FinishReason::kStop},
+      Usage{.prompt_tokens = 3, .completion_tokens = 2, .total_tokens = 5},
+  };
+  REQUIRE(events.size() == expected.size());
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    CAPTURE(i);
+    CHECK(events[i] == expected[i]);
+  }
+}
+
+TEST_CASE("MockAdapter: scripted error after partial output is marked partial") {
+  MockScript script;
+  script.events = {TextDelta{.text = "partial "}, TextDelta{.text = "text"}};
+  script.terminal_error = pike::Fail(pike::ErrorCode::kRateLimited, "mock rate limit")
+                              .WithSysOrHttpCode(429)
+                              .WithRetryAfterMs(500);
+  MockAdapter adapter{std::move(script)};
+
+  std::vector<StreamEvent> events;
+  const auto st = adapter.Stream({}, [&events](const StreamEvent& ev) {
+    events.push_back(ev);
+  });
+
+  REQUIRE(!st.has_value());
+  CHECK(st.error().code == pike::ErrorCode::kRateLimited);
+  CHECK(st.error().sys_or_http_code == 429);
+  CHECK(st.error().retry_after_ms == 500);
+  CHECK(st.error().partial_output_emitted == true);
+  CHECK(events.size() == 2);
+}
+
+TEST_CASE("MockAdapter: immediate scripted error carries no partial output") {
+  MockScript script;
+  script.terminal_error = pike::MakeError(pike::ErrorCode::kAuthError, "mock auth failure");
+  MockAdapter adapter{std::move(script)};
+
+  bool emitted = false;
+  const auto st = adapter.Stream({}, [&emitted](const StreamEvent&) { emitted = true; });
+
+  REQUIRE(!st.has_value());
+  CHECK(st.error().code == pike::ErrorCode::kAuthError);
+  CHECK(st.error().partial_output_emitted == false);
+  CHECK(!emitted);
+}
+
+TEST_CASE("MockScriptFromEnv: environment knobs build deterministic scripts") {
+  EnvGuard sse("PIKE_MOCK_SSE");
+  EnvGuard err("PIKE_MOCK_ERROR");
+
+  SUBCASE("canned greeting when neither knob is set") {
+    const auto script = pike::ai::MockScriptFromEnv();
+    REQUIRE(script.has_value());
+    CHECK(!script->events.empty());
+    CHECK(script->sse_replay.empty());
+    CHECK(!script->terminal_error.has_value());
+  }
+
+  SUBCASE("PIKE_MOCK_ERROR parses Code:message into a structured error") {
+    setenv("PIKE_MOCK_ERROR", "RateLimited:mock rate limit hit", 1);
+    const auto script = pike::ai::MockScriptFromEnv();
+    REQUIRE(script.has_value());
+    REQUIRE(script->terminal_error.has_value());
+    CHECK(script->terminal_error->code == pike::ErrorCode::kRateLimited);
+    CHECK(script->terminal_error->message == "mock rate limit hit");
+  }
+
+  SUBCASE("PIKE_MOCK_ERROR with bare code uses a default message") {
+    setenv("PIKE_MOCK_ERROR", "ContextLengthExceeded", 1);
+    const auto script = pike::ai::MockScriptFromEnv();
+    REQUIRE(script.has_value());
+    REQUIRE(script->terminal_error.has_value());
+    CHECK(script->terminal_error->code == pike::ErrorCode::kContextLengthExceeded);
+    CHECK(!script->terminal_error->message.empty());
+  }
+
+  SUBCASE("unknown error code name is a configuration error") {
+    setenv("PIKE_MOCK_ERROR", "NoSuchCode", 1);
+    const auto script = pike::ai::MockScriptFromEnv();
+    REQUIRE(!script.has_value());
+    CHECK(script.error().code == pike::ErrorCode::kInvalidArgument);
+  }
+
+  SUBCASE("missing SSE fixture path is an IO error") {
+    setenv("PIKE_MOCK_SSE", "/nonexistent/pike-fixture.sse", 1);
+    const auto script = pike::ai::MockScriptFromEnv();
+    REQUIRE(!script.has_value());
+    CHECK(script.error().code == pike::ErrorCode::kIoError);
+  }
+
+  SUBCASE("SSE replay and error combine: replay first, then fail") {
+    setenv("PIKE_MOCK_ERROR", "UpstreamServerError:mock upstream 500", 1);
+    // Write a tiny fixture to a temp file.
+    const std::string path = std::string{"/tmp/pike_mock_"} + std::to_string(getpid()) + ".sse";
+    {
+      std::FILE* f = std::fopen(path.c_str(), "wb");
+      REQUIRE(f != nullptr);
+      const std::string bytes =
+          "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\r\n\r\n";
+      std::fwrite(bytes.data(), 1, bytes.size(), f);
+      std::fclose(f);
+    }
+    setenv("PIKE_MOCK_SSE", path.c_str(), 1);
+
+    const auto script = pike::ai::MockScriptFromEnv();
+    std::remove(path.c_str());
+    REQUIRE(script.has_value());
+    CHECK(script->terminal_error.has_value());
+    MockAdapter adapter{*script};
+    std::vector<StreamEvent> events;
+    const auto st = adapter.Stream({}, [&events](const StreamEvent& ev) {
+      events.push_back(ev);
+    });
+    REQUIRE(!st.has_value());
+    CHECK(st.error().partial_output_emitted == true);
+    CHECK(!events.empty());
+  }
+}

@@ -46,6 +46,19 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(abseil-cpp doctest)
 
+# ---- T04 Dependencies ----
+
+# glaze (exception-free JSON reflection/parsing for provider wire protocols)
+FetchContent_Declare(
+  glaze
+  GIT_REPOSITORY https://github.com/stephenberry/glaze.git
+  GIT_TAG        v9.1.0
+  GIT_SHALLOW    TRUE
+  SYSTEM
+  EXCLUDE_FROM_ALL
+)
+FetchContent_MakeAvailable(glaze)
+
 # ---- Future Ticket Dependencies (T04+ / T09+ / T10+ / T15) ----
 # Reserve this section for:
 #   - T04+: glaze (JSON reflection/parsing without exceptions)
