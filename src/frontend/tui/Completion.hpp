@@ -1,0 +1,62 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace pike::tui {
+
+struct CompletionItem {
+  std::string label{};   // rendered in the selector
+  std::string insert{};  // text replacing the recognised token on accept
+  bool directory{false};
+};
+
+// A completion context detected under the caret.
+struct CompletionRequest {
+  enum class Kind : std::uint8_t {
+    kSlashCommand = 0,
+    kFilePath,
+  };
+
+  Kind kind{Kind::kSlashCommand};
+  // Typed prefix used for matching. For file paths this is the text after the
+  // '@' marker.
+  std::string token{};
+  // Byte range replaced when a candidate is accepted. It always covers the
+  // whole token (not just the typed prefix) so accepting never duplicates the
+  // suffix the caret happened to sit inside.
+  std::size_t replace_begin{0};
+  std::size_t replace_end{0};
+};
+
+// Traversal bounds for @path completion. Traversal stops after max_entries
+// directory entries, never descends past max_depth, and returns at most
+// max_results candidates.
+struct FileSearchLimits {
+  int max_entries{2000};
+  int max_depth{8};
+  std::size_t max_results{50};
+};
+
+// Detects the completion context at `cursor`. Slash commands only match a
+// token that starts at buffer offset 0; @path tokens match anywhere.
+[[nodiscard]] std::optional<CompletionRequest> DetectCompletion(
+    std::string_view text, std::size_t cursor);
+
+// Existing interactive slash commands matching `prefix` (which includes the
+// leading '/'), in stable order.
+[[nodiscard]] std::vector<CompletionItem> CompleteSlashCommands(
+    std::string_view prefix);
+
+// Bounded, workspace-confined relative path completion. Directory symlinks are
+// listed but never followed, `.git` and `node_modules` are skipped, and the
+// result is sorted lexicographically and capped at limits.max_results.
+[[nodiscard]] std::vector<CompletionItem> CompleteFilePaths(
+    std::string_view prefix, const std::string& workspace_root,
+    const FileSearchLimits& limits);
+
+}  // namespace pike::tui

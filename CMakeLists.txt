@@ -165,6 +165,9 @@ target_compile_definitions(pike_frontend_cli
 # ADR-0003: ftxui::screen + ftxui::dom are a pure in-memory rasterizer. The
 # reactor owns TTY input and finalized blocks go to main-screen scrollback.
 add_library(pike_frontend_tui STATIC
+  src/frontend/tui/Completion.cpp
+  src/frontend/tui/InputHistory.cpp
+  src/frontend/tui/PromptEditor.cpp
   src/frontend/tui/TerminalInput.cpp
   src/frontend/tui/TerminalRenderer.cpp
   src/frontend/tui/TerminalSession.cpp
@@ -237,6 +240,10 @@ add_executable(pike_tests
   tests/session/PromptRunRecoveryTest.cpp
   tests/session/PromptQueueTest.cpp
   tests/cli/SessionResumeE2ETest.cpp
+  tests/tui/TerminalInputTest.cpp
+  tests/tui/PromptEditorTest.cpp
+  tests/tui/InputHistoryTest.cpp
+  tests/tui/CompletionTest.cpp
   tests/tui/TuiE2ETest.cpp
   tests/tools/ToolPipelineTest.cpp
   tests/tools/CodemodeSandboxTest.cpp
@@ -253,12 +260,14 @@ target_include_directories(pike_tests
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tui
 )
 find_library(PIKE_UTIL_LIBRARY util REQUIRED)
 target_link_libraries(pike_tests
   PRIVATE
     pike_support
     pike_frontend_cli
+    pike_frontend_tui
     pike_ai
     pike_tools
     pike_session

@@ -133,12 +133,12 @@ TEST_CASE("TUI E2E: multi-turn prompts commit prompt and assistant blocks once")
   REQUIRE(process.has_value());
   REQUIRE(process->WaitFor("idle", 5000));
 
-  CHECK(process->Write("first turn\n"));
+  CHECK(process->Write("first turn\r"));
   CHECK(process->WaitForCount("you> ", 1, 5000));
   CHECK(process->WaitForCount("assistant> ", 1, 5000));
   CHECK(process->WaitForCount("idle", 2, 5000));
 
-  CHECK(process->Write("second turn\n"));
+  CHECK(process->Write("second turn\r"));
   CHECK(process->WaitForCount("you> ", 2, 5000));
   CHECK(process->WaitForCount("assistant> ", 2, 5000));
   CHECK(process->WaitForCount("idle", 3, 5000));
@@ -172,7 +172,7 @@ TEST_CASE("TUI E2E: live tool cards render tail previews into scrollback") {
   REQUIRE(process.has_value());
   REQUIRE(process->WaitFor("idle", 5000));
 
-  CHECK(process->Write("read the note\n"));
+  CHECK(process->Write("read the note\r"));
   CHECK(process->WaitFor("tool> read", 5000));
   CHECK(process->WaitFor("hello from the tool", 5000));
   CHECK(process->WaitFor("Tool result received.", 5000));
@@ -189,30 +189,30 @@ TEST_CASE("TUI E2E: slash commands and !bash dispatch without blocking the react
   REQUIRE(process.has_value());
   REQUIRE(process->WaitFor("idle", 5000));
 
-  CHECK(process->Write("/model\n"));
+  CHECK(process->Write("/model\r"));
   CHECK(process->WaitFor("Select model", 5000));
   CHECK(process->Write("\x1b"));
   CHECK(process->WaitFor("model=mock", 5000));
 
-  CHECK(process->Write("/session\n"));
+  CHECK(process->Write("/session\r"));
   CHECK(process->WaitFor("Select session", 5000));
   CHECK(process->WaitFor("+ new session", 5000));
   CHECK(process->Write("\x1b"));
 
   // An empty session has no record to replace: the command reports the clear
   // boundary error instead of inventing a summary.
-  CHECK(process->Write("/compact\n"));
+  CHECK(process->Write("/compact\r"));
   CHECK(process->WaitFor("cannot compact an empty conversation", 5000));
 
-  CHECK(process->Write("/clear\n"));
+  CHECK(process->Write("/clear\r"));
   CHECK(process->WaitFor("new session", 5000));
 
-  CHECK(process->Write("!echo shell-output\n"));
+  CHECK(process->Write("!echo shell-output\r"));
   CHECK(process->WaitForCount("shell> ", 1, 5000));
   CHECK(process->WaitFor("echo shell-output", 5000));
   CHECK(process->WaitForCount("shell-output", 2, 5000));
 
-  CHECK(process->Write("/exit\n"));
+  CHECK(process->Write("/exit\r"));
   CHECK(process->WaitExit(5000));
   CHECK(process->exit_code() == 0);
 }
@@ -239,7 +239,7 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
   REQUIRE(process.has_value());
   REQUIRE(process->WaitFor("idle", 5000));
 
-  CHECK(process->Write("run the slow tool\n"));
+  CHECK(process->Write("run the slow tool\r"));
   CHECK(process->WaitFor("sleep 10", 5000));
   CHECK(process->Write("\x1b"));  // Escape interrupts the active Prompt Run.
   CHECK(process->WaitFor("stopping", 5000));
@@ -261,7 +261,7 @@ TEST_CASE("TUI E2E: a failed run still commits its finalized prompt and error") 
   REQUIRE(process.has_value());
   REQUIRE(process->WaitFor("idle", 5000));
 
-  CHECK(process->Write("please fail\n"));
+  CHECK(process->Write("please fail\r"));
   CHECK(process->WaitForCount("you> ", 1, 5000));
   CHECK(process->WaitFor("error> ", 5000));
   CHECK(process->WaitForCount("idle", 2, 5000));
@@ -301,6 +301,169 @@ TEST_CASE("TUI E2E: --resume restores committed history into scrollback") {
   CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
 
   CHECK(process->Write("\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
+TEST_CASE("TUI E2E: Ctrl+J and Shift+Enter insert newlines and Enter submits once") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  auto process = PtyProcess::Spawn({}, TuiEnv(config));
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("idle", 5000));
+
+  // Ctrl+J (0x0A) inserts a line break instead of submitting.
+  CHECK(process->Write("line one\nline two"));
+  CHECK_FALSE(process->WaitForCount("you> ", 1, 300));
+  // Shift+Enter as a Kitty CSI-u sequence does the same.
+  CHECK(process->Write("\x1b[13;2uline three"));
+  CHECK(process->Write("\r"));
+  CHECK(process->WaitForCount("you> ", 1, 5000));
+  CHECK(process->WaitForCount("assistant> ", 1, 5000));
+  CHECK(process->WaitFor("ready", 5000));
+
+  CHECK(process->Write("\x03\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
+TEST_CASE("TUI E2E: UTF-8 prompts survive editing and commit intact") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  auto process = PtyProcess::Spawn({}, TuiEnv(config));
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("idle", 5000));
+
+  CHECK(process->Write("h\xC3\xA9llo \xE4\xB8\x96\xE7\x95\x8C\r"));
+  CHECK(process->WaitForCount("you> ", 1, 5000));
+  CHECK(process->WaitForCount("assistant> ", 1, 5000));
+  CHECK(process->output().find("\xE4\xB8\x96\xE7\x95\x8C") !=
+        std::string::npos);
+  CHECK(process->WaitFor("ready", 5000));
+
+  // One Backspace removes a whole three-byte glyph, never a partial one.
+  CHECK(process->Write("\xE4\xB8\x96\xE7\x95\x8C\x7f\xE5\xA5\xBD\r"));
+  CHECK(process->WaitForCount("you> ", 2, 5000));
+  CHECK(process->output().find("\xE4\xB8\x96\xE5\xA5\xBD") !=
+        std::string::npos);
+  CHECK(process->WaitFor("ready", 5000));
+
+  CHECK(process->Write("\x03\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
+TEST_CASE("TUI E2E: Up recalls history and Down restores the draft") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  auto process = PtyProcess::Spawn({}, TuiEnv(config));
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("idle", 5000));
+
+  CHECK(process->Write("alpha prompt\r"));
+  CHECK(process->WaitForCount("you> ", 1, 5000));
+  CHECK(process->WaitForCount("assistant> ", 1, 5000));
+  CHECK(process->WaitFor("ready", 5000));
+
+  // A draft survives a round trip through history.
+  CHECK(process->Write("draft-marker"));
+  CHECK(process->Write("\x1b[A"));  // Up: recall the previous prompt.
+  CHECK(process->Write("\x1b[B"));  // Down: back to the saved draft.
+  CHECK(process->Write("\r"));
+  CHECK(process->WaitForCount("you> ", 2, 5000));
+  CHECK(process->WaitForCount("assistant> ", 2, 5000));
+  CHECK(process->output().find("draft-marker") != std::string::npos);
+  CHECK(process->WaitFor("ready", 5000));
+
+  // Two Ups reach the oldest entry, which is then submitted again.
+  CHECK(process->Write("\x1b[A\x1b[A\r"));
+  CHECK(process->WaitForCount("you> ", 3, 5000));
+  CHECK(process->WaitForCount("assistant> ", 3, 5000));
+  CHECK(process->WaitFor("ready", 5000));
+
+  CHECK(process->Write("\x03\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
+TEST_CASE("TUI E2E: slash and @path completion accept with Enter without submitting") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  TempDir workspace{"/tmp/pike-tui-workspace-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+  WriteFile(workspace.Path() + "/note.txt", "hello from the completion file\n");
+
+  std::vector<std::string> env = TuiEnv(config);
+  env.push_back("PIKE_WORKSPACE=" + workspace.Path());
+  auto process = PtyProcess::Spawn({}, env, workspace.Path());
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("idle", 5000));
+
+  // Typing '/' opens the command list; typing narrows it.
+  CHECK(process->Write("/"));
+  CHECK(process->WaitFor("commands", 5000));
+  CHECK(process->Write("mo"));
+  CHECK(process->WaitFor("/model", 5000));
+
+  // Enter accepts the completion and must not submit the prompt.
+  CHECK(process->Write("\r"));
+  CHECK_FALSE(process->WaitForCount("you> ", 1, 300));
+  // A second Enter submits the completed command.
+  CHECK(process->Write("\r"));
+  CHECK(process->WaitFor("Select model", 5000));
+  CHECK(process->Write("\x1b"));
+  CHECK(process->WaitFor("model=mock", 5000));
+  CHECK(process->Write("\x15"));  // Clear the completed command.
+
+  // @path completion lists workspace files and completes without submitting.
+  CHECK(process->Write("read @not"));
+  CHECK(process->WaitFor("paths", 5000));
+  CHECK(process->WaitFor("note.txt", 5000));
+  CHECK(process->Write("\r"));
+  CHECK_FALSE(process->WaitForCount("you> ", 1, 300));
+  CHECK(process->Write("\r"));
+  CHECK(process->WaitForCount("you> ", 1, 5000));
+  CHECK(process->WaitForCount("assistant> ", 1, 5000));
+  CHECK(process->WaitFor("ready", 5000));
+
+  CHECK(process->Write("\x03\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
+TEST_CASE("TUI E2E: resize keeps the caret line visible in a long prompt") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  auto process = PtyProcess::Spawn({}, TuiEnv(config), {}, 100, 30);
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("idle", 5000));
+
+  // Ten visual lines exceed the editor window, so it scrolls with the caret.
+  for (int i = 1; i <= 9; ++i) {
+    CHECK(process->Write("line-" + std::to_string(i) + "\n"));
+  }
+  CHECK(process->Write("tail-marker"));
+  CHECK(process->WaitFor("tail-marker", 5000));
+
+  std::size_t frames = 0;
+  for (std::size_t at = process->output().find("\x1b[?2026h");
+       at != std::string::npos;
+       at = process->output().find("\x1b[?2026h", at + 1)) {
+    ++frames;
+  }
+  const std::size_t before = process->output().size();
+  REQUIRE(process->Resize(70, 14));
+  // A width change first erases the active region and then repaints it, so
+  // two synchronized frames follow the resize.
+  CHECK(process->WaitForCount("\x1b[?2026h", frames + 2, 3000));
+
+  // The frame drawn after the resize still shows the caret line.
+  const std::string fresh = process->output().substr(before);
+  CHECK(fresh.find("tail-marker") != std::string::npos);
+  CHECK(fresh.find("\x1b[?25h") != std::string::npos);
+
+  // The whole multi-line prompt is still submitted as one prompt.
+  CHECK(process->Write("\r"));
+  CHECK(process->WaitForCount("you> ", 1, 5000));
+  CHECK(process->WaitForCount("assistant> ", 1, 5000));
+  CHECK(process->WaitFor("ready", 5000));
+
+  CHECK(process->Write("\x03\x04"));
   CHECK(process->WaitExit(5000));
   CHECK(process->exit_code() == 0);
 }

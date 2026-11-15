@@ -1,0 +1,194 @@
+#include "Completion.hpp"
+
+#include <algorithm>
+#include <filesystem>
+#include <system_error>
+#include <utility>
+
+namespace pike::tui {
+namespace {
+
+struct SlashCommand {
+  std::string_view name;
+  std::string_view description;
+};
+
+// Kept in sync with TuiApp::HandleSlash; the completion list is the only
+// discovery surface for commands.
+constexpr SlashCommand kSlashCommands[] = {
+    {"/clear", "start a new session"},
+    {"/compact", "record a compaction boundary"},
+    {"/exit", "leave the TUI"},
+    {"/help", "list slash commands"},
+    {"/model", "switch the active model"},
+    {"/quit", "leave the TUI"},
+    {"/session", "switch or start a session"},
+};
+
+bool StartsWith(std::string_view text, std::string_view prefix) {
+  return text.size() >= prefix.size() &&
+         text.substr(0, prefix.size()) == prefix;
+}
+
+bool IsSkippedDirectory(std::string_view name) {
+  return name == ".git" || name == "node_modules";
+}
+
+bool IsTokenBreak(char c) { return c == ' ' || c == '\t' || c == '\n'; }
+
+}  // namespace
+
+std::optional<CompletionRequest> DetectCompletion(std::string_view text,
+                                                  std::size_t cursor) {
+  cursor = std::min(cursor, text.size());
+  std::size_t begin = cursor;
+  while (begin > 0 && !IsTokenBreak(text[begin - 1])) {
+    --begin;
+  }
+  std::size_t end = cursor;
+  while (end < text.size() && !IsTokenBreak(text[end])) {
+    ++end;
+  }
+  const std::string_view token = text.substr(begin, cursor - begin);
+
+  const std::size_t at = token.rfind('@');
+  if (at != std::string_view::npos) {
+    return CompletionRequest{
+        .kind = CompletionRequest::Kind::kFilePath,
+        .token = std::string{token.substr(at + 1)},
+        .replace_begin = begin + at,
+        .replace_end = end,
+    };
+  }
+  if (begin == 0 && !token.empty() && token.front() == '/') {
+    return CompletionRequest{
+        .kind = CompletionRequest::Kind::kSlashCommand,
+        .token = std::string{token},
+        .replace_begin = 0,
+        .replace_end = end,
+    };
+  }
+  return std::nullopt;
+}
+
+std::vector<CompletionItem> CompleteSlashCommands(std::string_view prefix) {
+  std::vector<CompletionItem> items;
+  for (const SlashCommand& command : kSlashCommands) {
+    if (!StartsWith(command.name, prefix)) {
+      continue;
+    }
+    items.push_back(CompletionItem{
+        .label = std::string{command.name} + "  " +
+                 std::string{command.description},
+        .insert = std::string{command.name},
+        .directory = false,
+    });
+  }
+  return items;
+}
+
+std::vector<CompletionItem> CompleteFilePaths(
+    std::string_view prefix, const std::string& workspace_root,
+    const FileSearchLimits& limits) {
+  std::vector<CompletionItem> items;
+  if (workspace_root.empty() || limits.max_entries <= 0 ||
+      limits.max_depth <= 0 || limits.max_results == 0) {
+    return items;
+  }
+
+  std::error_code ec;
+  const std::filesystem::path root{workspace_root};
+  if (!std::filesystem::is_directory(root, ec) || ec) {
+    return items;
+  }
+
+  struct Pending {
+    std::filesystem::path path{};
+    std::string relative{};
+    int depth{0};
+  };
+
+  std::vector<Pending> stack;
+  stack.push_back(Pending{.path = root, .relative = std::string{}, .depth = 0});
+
+  int visited = 0;
+  while (!stack.empty() && visited < limits.max_entries) {
+    Pending current = std::move(stack.back());
+    stack.pop_back();
+    if (current.depth >= limits.max_depth) {
+      continue;
+    }
+    std::filesystem::directory_iterator iterator{
+        current.path,
+        std::filesystem::directory_options::skip_permission_denied, ec};
+    if (ec) {
+      ec.clear();
+      continue;
+    }
+    const std::filesystem::directory_iterator end{};
+    for (; iterator != end; iterator.increment(ec)) {
+      if (ec) {
+        ec.clear();
+        break;
+      }
+      if (++visited > limits.max_entries) {
+        break;
+      }
+      const std::filesystem::directory_entry& entry = *iterator;
+      const std::string name = entry.path().filename().string();
+      const bool is_directory = entry.is_directory(ec);
+      if (ec) {
+        ec.clear();
+        continue;
+      }
+      if (is_directory && IsSkippedDirectory(name)) {
+        continue;
+      }
+      if (!is_directory) {
+        const bool is_regular = entry.is_regular_file(ec);
+        if (ec) {
+          ec.clear();
+          continue;
+        }
+        if (!is_regular) {
+          continue;
+        }
+      }
+      const std::string relative = current.relative.empty()
+                                       ? name
+                                       : current.relative + "/" + name;
+      if (StartsWith(relative, prefix)) {
+        const std::string insert = is_directory ? relative + "/" : relative;
+        items.push_back(CompletionItem{
+            .label = insert,
+            .insert = insert,
+            .directory = is_directory,
+        });
+      }
+      if (is_directory) {
+        const bool symlink = entry.is_symlink(ec);
+        if (ec) {
+          ec.clear();
+          continue;
+        }
+        if (symlink) {
+          continue;  // Never follow directory symlinks outside the workspace.
+        }
+        stack.push_back(Pending{.path = entry.path(),
+                                .relative = relative,
+                                .depth = current.depth + 1});
+      }
+    }
+  }
+
+  std::sort(items.begin(), items.end(),
+            [](const CompletionItem& a, const CompletionItem& b) {
+              return a.insert < b.insert;
+            });
+  if (items.size() > limits.max_results) {
+    items.resize(limits.max_results);
+  }
+  return items;
+}
+
+}  // namespace pike::tui

@@ -11,6 +11,9 @@
 #include "pike/support/Result.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
+#include "Completion.hpp"
+#include "InputHistory.hpp"
+#include "PromptEditor.hpp"
 #include "TerminalInput.hpp"
 #include "TerminalRenderer.hpp"
 #include "TerminalSession.hpp"
@@ -142,95 +145,32 @@ Element LinesElement(const std::vector<std::string>& lines) {
   return ftxui::vbox(std::move(elements));
 }
 
-std::size_t PreviousCodepoint(std::string_view text, std::size_t index) {
-  if (index == 0) {
-    return 0;
-  }
-  --index;
-  while (index > 0 &&
-         (static_cast<unsigned char>(text[index]) & 0xC0) == 0x80) {
-    --index;
-  }
-  return index;
-}
-
-std::size_t NextCodepoint(std::string_view text, std::size_t index) {
-  if (index >= text.size()) {
-    return text.size();
-  }
-  ++index;
-  while (index < text.size() &&
-         (static_cast<unsigned char>(text[index]) & 0xC0) == 0x80) {
-    ++index;
-  }
-  return index;
-}
-
-struct EditorView {
-  std::string before{};
-  std::string at{" "};
-  std::string after{};
-};
-
-EditorView WindowedEditor(std::string_view text, std::size_t cursor,
-                          int available_width) {
-  EditorView view;
-  if (available_width < 1) {
-    available_width = 1;
-  }
-  cursor = std::min(cursor, text.size());
-  const std::size_t at_end = NextCodepoint(text, cursor);
-  const std::string at_text =
-      cursor < text.size() ? std::string{text.substr(cursor, at_end - cursor)}
-                           : std::string{" "};
-  const int at_width = std::max(1, ftxui::string_width(at_text));
-
-  if (ftxui::string_width(text) + 1 <= available_width && cursor < text.size()) {
-    view.before = std::string{text.substr(0, cursor)};
-    view.at = at_text;
-    view.after = std::string{text.substr(at_end)};
-    return view;
-  }
-  if (cursor >= text.size() && ftxui::string_width(text) < available_width) {
-    view.before = std::string{text};
-    view.at = " ";
-    view.after.clear();
-    return view;
-  }
-
-  // Slide a one-line window so the cursor is always visible.
-  std::size_t start = cursor;
-  int before_width = 0;
-  while (start > 0) {
-    const std::size_t previous = PreviousCodepoint(text, start);
-    const int width =
-        ftxui::string_width(text.substr(previous, start - previous));
-    if (before_width + width + at_width > available_width) {
+// Renders multi-line text (prompts, shell output) as one paragraph per
+// logical line so committed blocks keep the user's line breaks.
+Element ParagraphLines(std::string_view text) {
+  Elements rows;
+  std::size_t start = 0;
+  while (true) {
+    const std::size_t separator = text.find('\n', start);
+    if (separator == std::string_view::npos) {
+      rows.push_back(ftxui::paragraph(text.substr(start)) | ftxui::flex);
       break;
     }
-    before_width += width;
-    start = previous;
+    rows.push_back(ftxui::paragraph(text.substr(start, separator - start)) |
+                   ftxui::flex);
+    start = separator + 1;
   }
+  return ftxui::vbox(std::move(rows));
+}
 
-  std::size_t end = at_end;
-  int total_width = before_width + at_width;
-  while (end < text.size()) {
-    const std::size_t next = NextCodepoint(text, end);
-    const int width =
-        ftxui::string_width(text.substr(end, next - end));
-    if (total_width + width > available_width) {
-      break;
-    }
-    total_width += width;
-    end = next;
-  }
+// The editor grows with its content but never crowds out the streaming /
+// tool-card region or the status line.
+int EditorVisibleLineCap(int terminal_rows) {
+  return std::clamp(terminal_rows - 6, 1, 8);
+}
 
-  view.before = std::string{text.substr(start, cursor - start)};
-  view.at = at_text;
-  view.after = cursor < text.size()
-                   ? std::string{text.substr(at_end, end - at_end)}
-                   : std::string{};
-  return view;
+int CompletionVisibleRows(int terminal_rows, int editor_lines) {
+  return std::clamp(terminal_rows - 2 - editor_lines, 1, 6);
 }
 
 std::string ShortSessionId(std::string_view id) {
@@ -324,24 +264,28 @@ class TuiApp {
          std::unique_ptr<pike::session::SessionCoordinator> coordinator,
          pike::session::SessionCoordinator::Config config,
          std::string journal_path, std::vector<std::string> model_ids,
-         std::string provider, TerminalRenderer& renderer)
+         std::string provider, std::string workspace_root,
+         TerminalRenderer& renderer)
       : loop_(loop),
         adapter_(adapter),
         pipeline_(pipeline),
-        coordinator_(std::move(coordinator)),
         config_(std::move(config)),
         journal_path_(std::move(journal_path)),
         model_ids_(std::move(model_ids)),
         provider_(std::move(provider)),
-        renderer_(renderer) {}
+        workspace_root_(std::move(workspace_root)),
+        renderer_(renderer),
+        coordinator_(std::move(coordinator)) {}
 
   void SetInitialPrompt(std::string prompt) {
-    editor_ = std::move(prompt);
-    editor_cursor_ = editor_.size();
+    editor_.SetText(std::move(prompt), kEditorEnd);
+    ResetHistoryCursor(history_cursor_, history_);
   }
 
   int Run() {
-    status_message_ = "type a prompt  |  !shell  |  /model /session /compact /clear  |  Ctrl+D exits";
+    status_message_ =
+        "type a prompt  |  Enter sends, Ctrl+J newline  |  !shell  |  "
+        "/ and @ auto-complete  |  Ctrl+D exits";
     base_ = coordinator_->Snapshot();
     committed_.clear();
     pending_prompt_.clear();
@@ -378,7 +322,12 @@ class TuiApp {
     std::string value{};
   };
 
-  enum class Overlay : std::uint8_t { kNone = 0, kModel, kSession };
+  enum class Overlay : std::uint8_t {
+    kNone = 0,
+    kModel,
+    kSession,
+    kComplete,
+  };
 
   // Opens a new durable session inside pike_session and re-subscribes. On
   // failure the previous coordinator stays active (the new one already
@@ -548,7 +497,7 @@ class TuiApp {
     return ftxui::hbox({
         ftxui::text("you> ") | ftxui::bold |
             ftxui::color(ftxui::Color::Cyan),
-        ftxui::paragraph(text) | ftxui::flex,
+        ParagraphLines(text) | ftxui::flex,
     });
   }
 
@@ -597,7 +546,7 @@ class TuiApp {
         ftxui::text("shell> ") | ftxui::bold |
             ftxui::color(shell.success ? ftxui::Color::Cyan
                                        : ftxui::Color::Red),
-        ftxui::paragraph(shell.command) | ftxui::flex,
+        ParagraphLines(shell.command) | ftxui::flex,
         ftxui::text("  [exit " + std::to_string(shell.exit_code) + "]") |
             ftxui::dim,
     }));
@@ -635,55 +584,109 @@ class TuiApp {
   void RenderActive() {
     const int width = renderer_.width();
     const int rows = TerminalRows(STDOUT_FILENO);
-    const int budget = std::max(1, rows - 2);
+    const int wrap_width = std::max(1, width - 2);
+    editor_wrap_width_ = wrap_width;
 
-    Elements upper;
-    Element editor = EmptyEditor();
+    const EditorLayout layout =
+        LayoutEditor(editor_.text(), editor_.cursor(), wrap_width);
+    const int total_lines =
+        std::max(1, static_cast<int>(layout.lines.size()));
+    const int editor_lines =
+        std::min(total_lines, EditorVisibleLineCap(rows));
+    const int completion_rows =
+        overlay_ == Overlay::kComplete && !completion_items_.empty()
+            ? CompletionVisibleRows(rows, editor_lines)
+            : 0;
+    const int upper_budget =
+        std::max(1, rows - 2 - (editor_lines - 1) - completion_rows);
 
-    if (overlay_ != Overlay::kNone) {
-      Elements selector;
-      selector.push_back(ftxui::hbox({
-          ftxui::text(overlay_ == Overlay::kModel ? "Select model"
-                                                  : "Select session") |
-              ftxui::bold,
-          ftxui::text("  (up/down, Enter, Esc)") | ftxui::dim,
-      }));
-      const int visible_rows = std::max(1, budget - 1);
-      const int count = static_cast<int>(selector_items_.size());
-      int start = 0;
-      if (count > visible_rows) {
-        start = std::clamp(static_cast<int>(selector_index_) - visible_rows / 2,
-                           0, count - visible_rows);
-      }
-      const int end = std::min(count, start + visible_rows);
-      if (count == 0) {
-        selector.push_back(ftxui::text("(none)") | ftxui::dim);
-      }
-      for (int i = start; i < end; ++i) {
-        const bool selected = static_cast<std::size_t>(i) == selector_index_;
-        Element line = ftxui::text(
-            std::string{selected ? "> " : "  "} + selector_items_[i].label);
-        if (selected) {
-          line = line | ftxui::inverted;
-        }
-        selector.push_back(line);
-      }
-      upper = std::move(selector);
-      editor = ftxui::text("") | ftxui::dim;
+    Elements region;
+    if (overlay_ == Overlay::kModel || overlay_ == Overlay::kSession) {
+      region.push_back(SelectorElement(std::max(1, rows - 2)));
+      region.push_back(ftxui::text("") | ftxui::dim);
     } else {
-      BuildActiveUpper(upper, budget, width);
-      editor = EditorElement(width);
+      Elements upper;
+      BuildActiveUpper(upper, upper_budget, width);
+      if (!upper.empty()) {
+        region.push_back(ftxui::vbox(std::move(upper)) |
+                         ftxui::size(ftxui::HEIGHT, ftxui::LESS_THAN,
+                                     upper_budget));
+      }
+      editor_scroll_ = AdjustEditorScroll(
+          editor_scroll_, static_cast<int>(layout.cursor_line), editor_lines,
+          total_lines);
+      region.push_back(EditorElement(layout, editor_lines));
+      if (completion_rows > 0) {
+        region.push_back(CompletionElement(completion_rows));
+      }
     }
+    region.push_back(StatusElement(width));
+    renderer_.Render(ftxui::vbox(std::move(region)));
+  }
 
-    Elements rows_elements;
-    if (!upper.empty()) {
-      rows_elements.push_back(ftxui::vbox(std::move(upper)) |
-                              ftxui::size(ftxui::HEIGHT, ftxui::LESS_THAN,
-                                          budget));
+  // Shared overlay body: a windowed, inverted-selection item list.
+  void AppendItemRows(Elements& rows, const std::vector<std::string>& labels,
+                      std::size_t selected, int visible_rows) {
+    const int count = static_cast<int>(labels.size());
+    if (count == 0) {
+      rows.push_back(ftxui::text("(none)") | ftxui::dim);
+      return;
     }
-    rows_elements.push_back(editor);
-    rows_elements.push_back(StatusElement(width));
-    renderer_.Render(ftxui::vbox(std::move(rows_elements)));
+    int start = 0;
+    if (count > visible_rows) {
+      start = std::clamp(static_cast<int>(selected) - visible_rows / 2, 0,
+                         count - visible_rows);
+    }
+    const int end = std::min(count, start + visible_rows);
+    for (int i = start; i < end; ++i) {
+      const bool is_selected = static_cast<std::size_t>(i) == selected;
+      Element line = ftxui::text(
+          std::string{is_selected ? "> " : "  "} +
+          labels[static_cast<std::size_t>(i)]);
+      if (is_selected) {
+        line = line | ftxui::inverted;
+      }
+      rows.push_back(std::move(line));
+    }
+  }
+
+  Element SelectorElement(int budget) {
+    Elements selector;
+    selector.push_back(ftxui::hbox({
+        ftxui::text(overlay_ == Overlay::kModel ? "Select model"
+                                                : "Select session") |
+            ftxui::bold,
+        ftxui::text("  (up/down, Enter, Esc)") | ftxui::dim,
+    }));
+    std::vector<std::string> labels;
+    labels.reserve(selector_items_.size());
+    for (const SelectorItem& item : selector_items_) {
+      labels.push_back(item.label);
+    }
+    AppendItemRows(selector, labels, selector_index_, std::max(1, budget - 1));
+    return ftxui::vbox(std::move(selector));
+  }
+
+  // Slash/@path completion list. Enter accepts a candidate instead of
+  // submitting the editor, so completion can never fire a prompt by accident.
+  Element CompletionElement(int visible_rows) {
+    Elements rows;
+    rows.push_back(ftxui::hbox({
+        ftxui::text(completion_request_.kind ==
+                            CompletionRequest::Kind::kSlashCommand
+                        ? "commands"
+                        : "paths") |
+            ftxui::bold,
+        ftxui::text("  (up/down, Enter, Esc)") | ftxui::dim,
+    }));
+    std::vector<std::string> labels;
+    labels.reserve(completion_items_.size());
+    for (const CompletionItem& item : completion_items_) {
+      labels.push_back(item.label);
+    }
+    AppendItemRows(rows, labels, completion_index_,
+                   std::max(1, visible_rows - 1));
+    return ftxui::vbox(std::move(rows));
   }
 
   void BuildActiveUpper(Elements& upper, int budget, int width) {
@@ -767,23 +770,49 @@ class TuiApp {
     }
   }
 
-  Element EmptyEditor() {
-    return ftxui::text("> ") | ftxui::color(ftxui::Color::Cyan);
-  }
+  // Multi-line editor view: one row per visual line, a "> " gutter on the
+  // first line, and the caret on its own visual line. The visible window is
+  // scrolled so the caret stays on screen for long buffers and after resize.
+  Element EditorElement(const EditorLayout& layout, int visible_lines) {
+    const std::string& text = editor_.text();
+    const std::size_t caret = editor_.cursor();
+    Elements rows;
+    for (int i = 0; i < visible_lines; ++i) {
+      const int index = editor_scroll_ + i;
+      if (index >= static_cast<int>(layout.lines.size())) {
+        break;
+      }
+      const EditorLine& line = layout.lines[static_cast<std::size_t>(index)];
+      const bool caret_here =
+          static_cast<std::size_t>(index) == layout.cursor_line;
+      const ftxui::Decorator gutter_style =
+          line.begin == 0
+              ? (ftxui::bold | ftxui::color(ftxui::Color::Cyan))
+              : ftxui::dim;
 
-  Element EditorElement(int width) {
-    const int available = std::max(1, width - 2);
-    const EditorView view =
-        WindowedEditor(editor_, editor_cursor_, available);
-    Element caret = ftxui::focusCursorBar(ftxui::text(view.at));
-    return ftxui::hbox({
-               ftxui::text("> ") | ftxui::bold |
-                   ftxui::color(ftxui::Color::Cyan),
-               ftxui::text(view.before),
-               std::move(caret),
-               ftxui::text(view.after),
-           }) |
-           ftxui::size(ftxui::HEIGHT, ftxui::EQUAL, 1);
+      const std::string before =
+          caret_here ? text.substr(line.begin, caret - line.begin)
+                     : text.substr(line.begin, line.end - line.begin);
+      Elements cells;
+      cells.push_back(ftxui::text(line.begin == 0 ? "> " : "  ") |
+                      gutter_style);
+      cells.push_back(ftxui::text(before));
+      if (caret_here) {
+        std::size_t next = caret;
+        std::string at{" "};
+        if (caret < text.size() && text[caret] != '\n') {
+          next = NextCodepoint(text, caret);
+          at = text.substr(caret, next - caret);
+        }
+        cells.push_back(ftxui::focusCursorBar(ftxui::text(at)));
+        if (next < line.end) {
+          cells.push_back(ftxui::text(text.substr(next, line.end - next)));
+        }
+      }
+      rows.push_back(ftxui::hbox(std::move(cells)));
+    }
+    return ftxui::vbox(std::move(rows)) |
+           ftxui::size(ftxui::HEIGHT, ftxui::EQUAL, visible_lines);
   }
 
   Element StatusElement(int /*width*/) {
@@ -850,9 +879,11 @@ class TuiApp {
     if (event.key == Key::kCtrlC) {
       if (base_.status == pike::session::SessionStatus::kRunning) {
         InterruptRun();
+      } else if (overlay_ != Overlay::kNone) {
+        CloseOverlay();
+        RenderActive();
       } else if (!editor_.empty()) {
-        editor_.clear();
-        editor_cursor_ = 0;
+        ClearEditor();
         status_message_ = "input cleared";
         RenderActive();
       } else {
@@ -862,8 +893,7 @@ class TuiApp {
       return;
     }
 
-    if (overlay_ != Overlay::kNone) {
-      OnOverlayKey(event);
+    if (overlay_ != Overlay::kNone && HandleOverlayKey(event)) {
       return;
     }
 
@@ -872,6 +902,17 @@ class TuiApp {
         return;  // handled above
       case Key::kEnter:
         SubmitEditor();
+        return;
+      case Key::kNewline:
+        editor_.InsertNewline();
+        AfterEditorEdit();
+        return;
+      case Key::kTab:
+        RefreshCompletion(/*allow_exact=*/true);
+        RenderActive();
+        return;
+      case Key::kAltEnter:
+        AdmitFollowUp();
         return;
       case Key::kEscape:
         if (base_.status == pike::session::SessionStatus::kRunning) {
@@ -882,8 +923,8 @@ class TuiApp {
         if (editor_.empty()) {
           RequestExit(0);
         } else {
-          EraseAtCursor();
-          RenderActive();
+          editor_.DeleteAtCursor();
+          AfterEditorEdit();
         }
         return;
       case Key::kCtrlL:
@@ -891,82 +932,197 @@ class TuiApp {
         RenderActive();
         return;
       case Key::kBackspace:
-        if (editor_cursor_ > 0) {
-          const std::size_t previous =
-              PreviousCodepoint(editor_, editor_cursor_);
-          editor_.erase(previous, editor_cursor_ - previous);
-          editor_cursor_ = previous;
-          RenderActive();
-        }
+        editor_.Backspace();
+        AfterEditorEdit();
         return;
       case Key::kDelete:
-        EraseAtCursor();
-        RenderActive();
+        editor_.DeleteAtCursor();
+        AfterEditorEdit();
         return;
       case Key::kLeft:
-        if (editor_cursor_ > 0) {
-          editor_cursor_ = PreviousCodepoint(editor_, editor_cursor_);
-          RenderActive();
-        }
+        editor_.MoveLeft();
+        AfterEditorEdit();
         return;
       case Key::kRight:
-        if (editor_cursor_ < editor_.size()) {
-          editor_cursor_ = NextCodepoint(editor_, editor_cursor_);
-          RenderActive();
-        }
+        editor_.MoveRight();
+        AfterEditorEdit();
         return;
       case Key::kHome:
-        editor_cursor_ = 0;
-        RenderActive();
+        editor_.MoveHome();
+        AfterEditorEdit();
         return;
       case Key::kEnd:
-        editor_cursor_ = editor_.size();
-        RenderActive();
+        editor_.MoveEnd();
+        AfterEditorEdit();
         return;
       case Key::kCtrlU:
-        editor_.clear();
-        editor_cursor_ = 0;
-        RenderActive();
+        editor_.EraseToLineStart();
+        AfterEditorEdit();
         return;
       case Key::kCtrlW:
-        ErasePreviousWord();
-        RenderActive();
+        editor_.ErasePreviousWord();
+        AfterEditorEdit();
         return;
       case Key::kUp:
+        // Up recalls history from the first visual line and otherwise moves
+        // the caret between wrapped/literal lines. Both behaviours are keyed
+        // off the same deterministic layout, so they never fight.
+        if (editor_.AtFirstVisualLine(editor_wrap_width_)) {
+          const std::optional<std::string> recalled =
+              HistoryPrevious(history_, history_cursor_, editor_.text());
+          if (recalled.has_value()) {
+            editor_.SetText(*recalled, kEditorEnd);
+            RenderActive();
+          }
+          return;
+        }
+        editor_.MoveUp(editor_wrap_width_);
+        AfterEditorEdit();
+        return;
       case Key::kDown:
+        // Down walks back to the draft from the last visual line.
+        if (editor_.AtLastVisualLine(editor_wrap_width_)) {
+          const std::optional<std::string> recalled =
+              HistoryNext(history_, history_cursor_, editor_.text());
+          if (recalled.has_value()) {
+            editor_.SetText(*recalled, kEditorEnd);
+            RenderActive();
+          }
+          return;
+        }
+        editor_.MoveDown(editor_wrap_width_);
+        AfterEditorEdit();
         return;
       case Key::kText:
-        editor_.insert(editor_cursor_, event.text);
-        editor_cursor_ += event.text.size();
-        RenderActive();
+        editor_.InsertText(event.text);
+        AfterEditorEdit();
         return;
     }
   }
 
-  void EraseAtCursor() {
-    if (editor_cursor_ >= editor_.size()) {
-      return;
-    }
-    const std::size_t next = NextCodepoint(editor_, editor_cursor_);
-    editor_.erase(editor_cursor_, next - editor_cursor_);
+  // Renders after an editor mutation and re-derives the completion overlay
+  // from the new caret context.
+  void AfterEditorEdit() {
+    RefreshCompletion(/*allow_exact=*/false);
+    RenderActive();
   }
 
-  void ErasePreviousWord() {
-    std::size_t begin = editor_cursor_;
-    while (begin > 0 &&
-           (editor_[begin - 1] == ' ' || editor_[begin - 1] == '\t')) {
-      --begin;
+  void ClearEditor() {
+    editor_.Clear();
+    editor_scroll_ = 0;
+    ResetHistoryCursor(history_cursor_, history_);
+    CloseCompletion();
+  }
+
+  void CloseOverlay() {
+    overlay_ = Overlay::kNone;
+    completion_items_.clear();
+    completion_index_ = 0;
+    completion_request_ = CompletionRequest{};
+  }
+
+  void CloseCompletion() {
+    if (overlay_ != Overlay::kComplete) {
+      return;
     }
-    while (begin > 0 && editor_[begin - 1] != ' ' &&
-           editor_[begin - 1] != '\t') {
-      begin = PreviousCodepoint(editor_, begin);
+    CloseOverlay();
+  }
+
+  // Recomputes the completion overlay from the caret context. `allow_exact`
+  // keeps an exact-match candidate visible (Tab), which is how a directory is
+  // expanded into its children.
+  void RefreshCompletion(bool allow_exact) {
+    if (overlay_ == Overlay::kModel || overlay_ == Overlay::kSession) {
+      return;
     }
-    editor_.erase(begin, editor_cursor_ - begin);
-    editor_cursor_ = begin;
+    const std::optional<CompletionRequest> request =
+        DetectCompletion(editor_.text(), editor_.cursor());
+    if (!request.has_value()) {
+      CloseCompletion();
+      return;
+    }
+    std::vector<CompletionItem> items =
+        request->kind == CompletionRequest::Kind::kSlashCommand
+            ? CompleteSlashCommands(request->token)
+            : CompleteFilePaths(request->token, workspace_root_,
+                                completion_limits_);
+    if (items.empty()) {
+      CloseCompletion();
+      return;
+    }
+    // Only surface completions that actually change the token; a fully typed
+    // command or path must leave Enter free to submit the prompt.
+    if (!allow_exact &&
+        std::none_of(items.begin(), items.end(),
+                     [&request](const CompletionItem& item) {
+                       return item.insert != request->token;
+                     })) {
+      CloseCompletion();
+      return;
+    }
+    const bool same_request =
+        overlay_ == Overlay::kComplete &&
+        request->kind == completion_request_.kind &&
+        request->token == completion_request_.token &&
+        request->replace_begin == completion_request_.replace_begin;
+    completion_request_ = *request;
+    completion_items_ = std::move(items);
+    if (!same_request || completion_index_ >= completion_items_.size()) {
+      completion_index_ = 0;
+    }
+    overlay_ = Overlay::kComplete;
+  }
+
+  void MoveCompletion(int delta) {
+    if (completion_items_.empty()) {
+      return;
+    }
+    const std::size_t count = completion_items_.size();
+    if (delta < 0) {
+      completion_index_ = (completion_index_ + count - 1) % count;
+    } else {
+      completion_index_ = (completion_index_ + 1) % count;
+    }
+    RenderActive();
+  }
+
+  // Inserts the selected candidate and never submits: accepting a completion
+  // is an editor edit, so a stray Enter cannot start a Prompt Run.
+  void AcceptCompletion() {
+    if (overlay_ != Overlay::kComplete || completion_items_.empty()) {
+      return;
+    }
+    const CompletionItem item = completion_items_[completion_index_];
+    std::string text = editor_.text();
+    const std::size_t begin =
+        std::min(completion_request_.replace_begin, text.size());
+    const std::size_t end = std::min(
+        std::max(completion_request_.replace_end, begin), text.size());
+    const std::string insert =
+        completion_request_.kind == CompletionRequest::Kind::kFilePath
+            ? "@" + item.insert
+            : item.insert;
+    text.replace(begin, end - begin, insert);
+    editor_.SetText(std::move(text), begin + insert.size());
+    CloseOverlay();
+    // A directory re-opens on its children; a complete file/command stays
+    // closed.
+    RefreshCompletion(/*allow_exact=*/false);
+    RenderActive();
+  }
+
+  // Follow-up queue admission point. The steering/follow-up core queue is not
+  // part of this build: when it lands, Alt+Enter submits its SessionCommand
+  // here (and Alt+Up restores queued messages) with no other key plumbing
+  // changes. Until then the keystroke is acknowledged without side effects.
+  void AdmitFollowUp() {
+    status_message_ =
+        "Alt+Enter follow-up queuing is not available in this build";
+    RenderActive();
   }
 
   void SubmitEditor() {
-    const std::string line = TrimAscii(editor_);
+    const std::string line = TrimAscii(editor_.text());
     if (line.empty()) {
       return;
     }
@@ -984,17 +1140,20 @@ class TuiApp {
       return;
     }
 
-    editor_.clear();
-    editor_cursor_ = 0;
+    ClearEditor();
     status_message_.clear();
     auto submitted = coordinator_->Submit(
         pike::session::SessionCommand{pike::session::SubmitPrompt{line}});
     if (!submitted.has_value()) {
-      editor_ = line;
-      editor_cursor_ = editor_.size();
+      editor_.SetText(line, kEditorEnd);
       status_message_ = ResultMessage(submitted.error());
+      RefreshCompletion(/*allow_exact=*/false);
       RenderActive();
+      return;
     }
+    // Only successfully admitted prompts enter the process-local history.
+    history_.Add(line);
+    ResetHistoryCursor(history_cursor_, history_);
   }
 
   void HandleSlash(const std::string& line) {
@@ -1009,8 +1168,7 @@ class TuiApp {
     }
     if (command == "/help") {
       status_message_ = "/model /session /compact /clear /exit  |  !command";
-      editor_.clear();
-      editor_cursor_ = 0;
+      ClearEditor();
       RenderActive();
       return;
     }
@@ -1025,8 +1183,7 @@ class TuiApp {
       } else {
         SelectModel(argument);
       }
-      editor_.clear();
-      editor_cursor_ = 0;
+      ClearEditor();
       return;
     }
     if (command == "/session") {
@@ -1035,8 +1192,7 @@ class TuiApp {
       } else {
         SwitchSession(argument);
       }
-      editor_.clear();
-      editor_cursor_ = 0;
+      ClearEditor();
       return;
     }
     if (command == "/compact") {
@@ -1047,22 +1203,19 @@ class TuiApp {
       } else {
         status_message_ = "compaction boundary recorded";
       }
-      editor_.clear();
-      editor_cursor_ = 0;
+      ClearEditor();
       RenderActive();
       return;
     }
     if (command == "/clear") {
-      editor_.clear();
-      editor_cursor_ = 0;
+      ClearEditor();
       (void)coordinator_->Submit(
           pike::session::SessionCommand{pike::session::CloseSession{}});
       StartNewSession();
       return;
     }
     status_message_ = "unknown command " + command;
-    editor_.clear();
-    editor_cursor_ = 0;
+    ClearEditor();
     RenderActive();
   }
 
@@ -1078,8 +1231,7 @@ class TuiApp {
       RenderActive();
       return;
     }
-    editor_.clear();
-    editor_cursor_ = 0;
+    ClearEditor();
     status_message_ = "running shell command";
     auto submitted = coordinator_->Submit(pike::session::SessionCommand{
         pike::session::RunUserBash{.command = std::move(command)}});
@@ -1179,32 +1331,57 @@ class TuiApp {
     RenderActive();
   }
 
-  void OnOverlayKey(const InputEvent& event) {
+  // Returns true when the overlay consumed the key. Completing lets ordinary
+  // editing keys fall through so the candidate list refines as you type.
+  bool HandleOverlayKey(const InputEvent& event) {
+    if (overlay_ == Overlay::kComplete) {
+      switch (event.key) {
+        case Key::kUp:
+          MoveCompletion(-1);
+          return true;
+        case Key::kDown:
+          MoveCompletion(1);
+          return true;
+        case Key::kEnter:
+          AcceptCompletion();
+          return true;
+        case Key::kEscape:
+          CloseCompletion();
+          RenderActive();
+          return true;
+        case Key::kTab:
+          RefreshCompletion(/*allow_exact=*/true);
+          RenderActive();
+          return true;
+        default:
+          return false;
+      }
+    }
+
     switch (event.key) {
       case Key::kEscape:
-      case Key::kCtrlC:
         overlay_ = Overlay::kNone;
         RenderActive();
-        return;
+        return true;
       case Key::kUp:
         if (!selector_items_.empty()) {
           selector_index_ = (selector_index_ + selector_items_.size() - 1) %
                             selector_items_.size();
           RenderActive();
         }
-        return;
+        return true;
       case Key::kDown:
         if (!selector_items_.empty()) {
           selector_index_ =
               (selector_index_ + 1) % selector_items_.size();
           RenderActive();
         }
-        return;
+        return true;
       case Key::kEnter: {
         if (selector_items_.empty()) {
           overlay_ = Overlay::kNone;
           RenderActive();
-          return;
+          return true;
         }
         const SelectorItem selected = selector_items_[selector_index_];
         if (overlay_ == Overlay::kModel) {
@@ -1221,10 +1398,11 @@ class TuiApp {
             RenderActive();
           }
         }
-        return;
+        return true;
       }
       default:
-        return;
+        // Model/session selectors are modal.
+        return true;
     }
   }
 
@@ -1260,6 +1438,9 @@ class TuiApp {
   std::string journal_path_;
   std::vector<std::string> model_ids_;
   std::string provider_;
+  // Workspace root the built-in tools run inside; also bounds @path
+  // completion traversal so the editor never scans outside it.
+  std::string workspace_root_;
   TerminalRenderer& renderer_;
 
   std::unique_ptr<pike::session::SessionCoordinator> coordinator_{};
@@ -1267,14 +1448,23 @@ class TuiApp {
   pike::session::ReadModelBase base_{};
   std::set<std::string> committed_{};
 
-  std::string editor_{};
-  std::size_t editor_cursor_{0};
+  PromptEditor editor_{};
+  InputHistory history_{};
+  HistoryCursor history_cursor_{};
+  int editor_scroll_{0};
+  // Display columns available to the editor body, refreshed on every render
+  // and reused by the key handler for visual-line motion and history edges.
+  int editor_wrap_width_{78};
   std::string status_message_{};
   std::string pending_prompt_{};
 
   Overlay overlay_{Overlay::kNone};
   std::vector<SelectorItem> selector_items_{};
   std::size_t selector_index_{0};
+  CompletionRequest completion_request_{};
+  std::vector<CompletionItem> completion_items_{};
+  std::size_t completion_index_{0};
+  FileSearchLimits completion_limits_{};
 
   TerminalInputParser input_parser_{};
   pike::OpId lifetime_op_{0};
@@ -1319,8 +1509,9 @@ int RunTui(const TuiOptions& options) {
     return 2;
   }
 
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = std::move(*workspace)}};
+  std::string workspace_root = std::move(*workspace);
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace_root}};
   const pike::Status registered =
       pike::frontend::RegisterMcpClients(pipeline, *mcp);
   if (!registered.has_value()) {
@@ -1366,6 +1557,7 @@ int RunTui(const TuiOptions& options) {
                open_spec.journal_path,
                std::move(provider->model_ids),
                std::move(provider->provider),
+               std::move(workspace_root),
                renderer};
     app.SetInitialPrompt(options.initial_prompt);
     return app.Run();

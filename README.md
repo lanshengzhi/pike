@@ -122,15 +122,26 @@ The TUI renders the editor, status bar, and live tool cards in place while final
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Submit |
-| `Esc` | Interrupt the running turn |
-| `Ctrl+C` | Interrupt a running turn; clear non-empty input; hint to exit |
+| `Enter` | Submit the editor, or accept the selected completion |
+| `Ctrl+J`, `Shift+Enter` | Insert a line break (`Ctrl+J` works on every terminal) |
+| `↑` / `↓` | Move between visual lines; on the first/last line they walk input history |
+| `Tab` | Open or refresh slash-command / `@path` completion |
+| `Esc` | Cancel a completion or selector; otherwise interrupt the running turn |
+| `Ctrl+C` | Interrupt a running turn; close an overlay; clear non-empty input; hint to exit |
 | `Ctrl+D` | Exit when the editor is empty, otherwise delete at cursor |
 | `Ctrl+L` | Clear the screen |
-| `Ctrl+U` / `Ctrl+W` | Clear the line / delete the previous word |
-| `←` `→`, `Home`, `End`, `Backspace`, `Delete` | Cursor editing |
+| `Ctrl+U` / `Ctrl+W` | Erase to the start of the line / delete the previous word |
+| `←` `→`, `Home`, `End`, `Backspace`, `Delete` | UTF-8 aware cursor editing |
+
+The editor is multi-line and scrolls with the caret, so long prompts stay editable inside a fixed bottom region. `Enter` submits the whole buffer; `Ctrl+J` (and `Shift+Enter` on terminals that report it) inserts a line break instead.
 
 Submitting while a turn is running is rejected with `a run is active; Esc/Ctrl+C interrupts`. The session core itself already accepts such messages as Steering/Follow-Up messages (see [Run lifecycle and message queue](#run-lifecycle-and-message-queue)); the TUI surface for that queue is not wired up yet.
+
+### Input history and completion
+
+Submitted prompts are kept in a process-local history: `↑` on the first line recalls the previous prompt, `↓` on the last line walks back to the draft you were typing. Nothing is written to disk, and blank or repeated prompts are not recorded.
+
+Typing `/` at the start of the editor lists the slash commands; typing `@` anywhere lists workspace files. Both use the same inline selector: `↑`/`↓` to choose, `Enter` to accept, `Esc` to cancel. Accepting only edits the prompt, so a stray `Enter` never starts a run. File completion walks at most 2000 entries, 8 levels deep and 50 results, never follows directory symlinks, and skips `.git` and `node_modules`, so it stays inside the workspace. A fully typed command or path closes the list and leaves `Enter` to submit.
 
 ## Configuration
 
@@ -297,7 +308,7 @@ pike is a strict acyclic DAG. The Headless Core knows nothing about terminals, a
 | `pike_tools` | Five-stage Tool Pipeline, built-in workspace tools, QuickJS codemode sandbox, MCP clients and OAuth |
 | `pike_session` | Conversation records, branched history, context compiler, turn engine, recovery and compaction, SQLite journal, session coordinator, Read Model |
 | `pike_frontend_cli` | Argument parsing, `models` / `sessions` commands, print mode |
-| `pike_frontend_tui` | Terminal input/renderer, main-screen scrollback flow, selectors and slash commands |
+| `pike_frontend_tui` | Terminal input/renderer, main-screen scrollback flow, multi-line editor, input history, completion, selectors and slash commands |
 | `pike` | Composition root and entry point |
 | `pike_tests` | Single `doctest` binary spanning unit, protocol replay, PTY, and E2E seams |
 
@@ -360,7 +371,7 @@ src/ai/                SSE parsing, adapters, catalog, tracing
 src/tools/             tool pipeline, codemode, MCP
 src/session/           records, history, compiler, journal, coordinator
 src/frontend/cli/      print mode and CLI commands
-src/frontend/tui/      terminal session, renderer, TUI app
+src/frontend/tui/      terminal input/renderer, editor, history, completion, TUI app
 include/pike/          public headers, mirrored by layer
 tests/                 doctest suites, fixtures, fake MCP servers
 cmake/                 compiler options, dependencies, boundary check
@@ -380,10 +391,11 @@ docs/                  ADRs and agent-facing process docs
 
 - **Linux only.** Windows and macOS are out of scope; the core targets `epoll` and POSIX primitives directly.
 - **No packaging.** No `install` rules, containers, or release artifacts yet.
-- **One adapter kind per process.** `/model` switches the model id, not the transport or base URL.
-- **Proactive compaction needs a context window.** `TurnEngine`/`SessionCoordinator` accept `context_window_tokens`, `reserve_tokens`, `keep_recent_tokens`, and a token estimator through `CompactionPlanner::Config`, but the CLI/TUI do not populate the window yet, so they rely on `ContextLengthExceeded` recovery until the model runtime supplies it.
-- **Minimal session management.** `pike sessions` lists only; there is no delete, rename, or export command, and the TUI has no input history on `↑`/`↓`.
-- **No TUI queue surface yet.** The session core queues Steering/Follow-Up messages submitted during a run and exposes them through the Read Model, but the TUI does not render or submit into that queue yet.
+- **Configured model APIs only.** `/model` routes among configured OpenAI-compatible and Anthropic endpoints; other provider protocols are not implemented.
+- **Proactive compaction needs model metadata.** Model Runtime populates `context_window_tokens` when the selected endpoint declares it; unknown windows fall back to `ContextLengthExceeded` recovery. `reserve_tokens`, `keep_recent_tokens`, and the token estimator remain configurable through `CompactionPlanner::Config`.
+- **Minimal session management.** `pike sessions` lists only; there is no delete, rename, or export command.
+- **Process-local input history.** `↑`/`↓` walk the prompts submitted in the current process; history is not persisted across restarts.
+- **Minimal queue display.** Enter submits Steering messages and Alt+Enter submits Follow-Up messages; queued-message review and Alt+Up restoration are not implemented yet.
 - **No subagents or plugin system.** Tools are the five built-ins plus configured MCP servers.
 - **No legacy `pi` JSONL compatibility.** SQLite WAL is the sole authoritative session store.
 

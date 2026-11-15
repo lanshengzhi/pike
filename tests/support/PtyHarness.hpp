@@ -115,6 +115,19 @@ class PtyProcess {
     return true;
   }
 
+  // Resizes the pseudo terminal. The child's kernel-side window size changes,
+  // its foreground process group receives SIGWINCH, and TerminalColumns() /
+  // TerminalRows() observe the new size.
+  [[nodiscard]] bool Resize(int columns, int rows) {
+    if (master_ < 0) {
+      return false;
+    }
+    winsize window{};
+    window.ws_col = static_cast<unsigned short>(columns);
+    window.ws_row = static_cast<unsigned short>(rows);
+    return ::ioctl(master_, TIOCSWINSZ, &window) == 0;
+  }
+
   [[nodiscard]] bool WaitFor(std::string_view needle, int timeout_ms) {
     return WaitForCount(needle, 1, timeout_ms);
   }
