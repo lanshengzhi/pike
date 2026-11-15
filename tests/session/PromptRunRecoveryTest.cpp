@@ -174,7 +174,7 @@ RunStats RunRewordedRateLimit(std::string message) {
   SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
   std::size_t retries = 0;
-  auto stream = coordinator.Subscribe(
+  [[maybe_unused]] auto stream = coordinator.Subscribe(
       256, [&retries](const ReadModelEvent& event) {
         const auto* patch = std::get_if<ReadModelPatch>(&event);
         if (patch != nullptr &&

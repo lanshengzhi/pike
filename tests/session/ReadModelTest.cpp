@@ -128,7 +128,7 @@ pike::ai::MockTurn ToolBatchTurn(std::size_t calls) {
   pike::ai::MockTurn turn;
   for (std::size_t i = 0; i < calls; ++i) {
     turn.events.push_back(pike::ai::ToolCall{
-        .index = static_cast<std::int64_t>(i),
+        .index = i,
         .id = "c" + std::to_string(i),
         .name = "bash",
         .arguments = R"({"command":"true"})"});
@@ -1030,7 +1030,7 @@ TEST_CASE("ReadModel: fixed-seed frontend activity keeps every stream exact") {
   // One scripted frontend action per published revision until the seeded op
   // list is exhausted: every action therefore lands inside a notification.
   std::uint64_t next_trigger = 2;
-  auto root = coordinator.Subscribe(
+  [[maybe_unused]] auto root = coordinator.Subscribe(
       512, [&](const ReadModelEvent& event) {
         logs[0].push_back(event);
         const auto* patch = std::get_if<ReadModelPatch>(&event);

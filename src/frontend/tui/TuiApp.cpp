@@ -215,7 +215,7 @@ class ResizeWatcher {
       return;
     }
     const pike::Status registered = loop.RegisterFd(
-        fd_, EPOLLIN, [this, fd = fd_, callback = std::move(on_resize)](
+        fd_, EPOLLIN, [fd = fd_, callback = std::move(on_resize)](
                           std::uint32_t) {
           signalfd_siginfo info{};
           while (::read(fd, &info, sizeof(info)) ==

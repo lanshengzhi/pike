@@ -707,7 +707,7 @@ TEST_CASE("PromptQueue: reentrant subscriptions do not replay a revision twice")
 
   std::optional<pike::session::ReadModelSubscription> late;
   bool subscribed = false;
-  auto existing = coordinator.Subscribe(
+  [[maybe_unused]] auto existing = coordinator.Subscribe(
       512, [&](const ReadModelEvent& event) {
         const auto* patch = std::get_if<ReadModelPatch>(&event);
         if (patch == nullptr || subscribed ||

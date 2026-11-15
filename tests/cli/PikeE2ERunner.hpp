@@ -83,7 +83,7 @@ inline RunResult RunPikeWithStreams(const std::vector<std::string>& args,
     }
     termios attributes{};
     if (::tcgetattr(stdout_slave, &attributes) == 0) {
-      attributes.c_oflag &= ~OPOST;
+      attributes.c_oflag &= ~static_cast<tcflag_t>(OPOST);
       (void)::tcsetattr(stdout_slave, TCSANOW, &attributes);
     }
   } else if (::pipe(out_pipe) != 0) {

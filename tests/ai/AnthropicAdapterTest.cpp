@@ -642,9 +642,10 @@ TEST_CASE("AnthropicAdapter: CancelActive releases an in-flight transport") {
   AnthropicAdapter adapter{loop, *transport, std::move(config)};
 
   bool cancelled = false;
-  loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{25}, [&] {
-    cancelled = adapter.CancelActive();
-  });
+  static_cast<void>(
+      loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{25}, [&] {
+        cancelled = adapter.CancelActive();
+      }));
 
   std::vector<StreamEvent> events;
   const auto st = adapter.Stream(MakeRequest(), [&events](const StreamEvent& ev) {

@@ -453,9 +453,10 @@ TEST_CASE("OpenAiCompatAdapter: CancelActive releases an in-flight transport") {
   REQUIRE(created.has_value());
 
   bool cancelled = false;
-  loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{25}, [&] {
-    cancelled = created->CancelActive();
-  });
+  static_cast<void>(
+      loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{25}, [&] {
+        cancelled = created->CancelActive();
+      }));
 
   pike::Error terminal;
   const std::vector<StreamEvent> events =
