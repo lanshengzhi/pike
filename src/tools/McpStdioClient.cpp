@@ -28,7 +28,8 @@ bool IsPortableServerName(std::string_view name) noexcept {
 
 void AppendEscapedJsonString(std::string& out, std::string_view text) {
   out.push_back('"');
-  for (const unsigned char c : text) {
+  for (const char raw : text) {
+    const auto c = static_cast<unsigned char>(raw);
     switch (c) {
       case '"':
         out += "\\\"";
@@ -55,15 +56,6 @@ void AppendEscapedJsonString(std::string& out, std::string_view text) {
     }
   }
   out.push_back('"');
-}
-
-const glz::generic* FindField(const glz::generic& object, std::string_view key) {
-  if (!object.is_object()) {
-    return nullptr;
-  }
-  const auto& fields = object.get_object();
-  const auto it = fields.find(key);
-  return it == fields.end() ? nullptr : &it->second;
 }
 
 std::string ExitDescription(const ProcDriver::Outcome& outcome) {

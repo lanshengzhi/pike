@@ -67,7 +67,7 @@ struct SessionCoordinator::Impl {
   // leaves this empty.
   struct Owned {
     JournalWriter journal;
-    ConversationHistory history;
+    ConversationHistory history{};
   };
 
   Impl(pike::EventLoop& loop_ref, pike::ai::ProviderAdapter& adapter_ref,

@@ -74,7 +74,8 @@ std::string BodySnippet(std::string_view body) {
 
 void AppendEscapedJsonString(std::string& out, std::string_view text) {
   out.push_back('"');
-  for (const unsigned char c : text) {
+  for (const char raw : text) {
+    const auto c = static_cast<unsigned char>(raw);
     switch (c) {
       case '"':
         out += "\\\"";

@@ -246,7 +246,8 @@ Result<std::string> GenerateOAuthState() {
 std::string PercentEncode(std::string_view text) {
   std::string out;
   out.reserve(text.size());
-  for (const unsigned char c : text) {
+  for (const char raw : text) {
+    const auto c = static_cast<unsigned char>(raw);
     const bool unreserved =
         (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
         (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' ||
