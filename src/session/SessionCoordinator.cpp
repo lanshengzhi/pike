@@ -625,12 +625,18 @@ struct SessionCoordinator::Impl {
     subscriber->live = std::move(live);
     subscriber->notified_revision = state.revision;
     const ReadModelEvent initial = ReadModelEvent{state};
-    if (subscriber->live) {
-      subscriber->live(initial);
-    }
-    subscriber->pending.push_back(initial);
     const std::uint64_t id = subscriber->id;
+    // Register the subscriber (with its Base already queued for Drain) BEFORE
+    // delivering the initial Base: a live observer may publish reentrantly, and
+    // those patches must still reach this subscription. Registering after the
+    // callback would drop every revision the observer produced from its first
+    // Base, so its stream would gap and ApplyReadModelPatches would reject it.
     subscribers.push_back(std::move(subscriber));
+    Subscriber& registered = *subscribers.back();
+    registered.pending.push_back(initial);
+    if (registered.live) {
+      registered.live(initial);
+    }
     return ReadModelSubscription{this_owner, id};
   }
 

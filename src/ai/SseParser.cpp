@@ -77,6 +77,10 @@ void SseParser::EmitEvent() {
   if (!data_buffer_.empty() && data_buffer_.back() == '\n') {
     data_buffer_.pop_back();
   }
+  if (event_name_.empty()) {
+    // An empty `event:` field dispatches as the default event type.
+    event_name_ = "message";
+  }
   Event event{.name = std::move(event_name_), .data = std::move(data_buffer_)};
   event_name_ = "message";
   data_buffer_.clear();

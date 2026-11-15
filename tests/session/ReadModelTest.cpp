@@ -1,8 +1,24 @@
 #include <doctest/doctest.h>
 
+#include <pike/ai/MockAdapter.hpp>
+#include <pike/ai/StreamEvent.hpp>
+#include <pike/session/ConversationHistory.hpp>
 #include <pike/session/ReadModel.hpp>
+#include <pike/session/SessionCommand.hpp>
+#include <pike/session/SessionCoordinator.hpp>
+#include <pike/support/EventLoop.hpp>
+#include <pike/tools/ToolPipeline.hpp>
 
+#include "TempSessionDb.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <random>
+#include <span>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -10,15 +26,23 @@ namespace {
 using pike::session::ActiveToolExecution;
 using pike::session::ApplyReadModelPatches;
 using pike::session::ApplyReadModelPatch;
+using pike::session::AssistantReasoningDelta;
 using pike::session::AssistantTextDelta;
 using pike::session::AssistantTurnRecord;
 using pike::session::BranchSwitched;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::CompactionStarted;
+using pike::session::InterruptRequested;
 using pike::session::PromptAdmitted;
+using pike::session::PromptDelivery;
+using pike::session::QueuedPrompt;
+using pike::session::QueuedPromptsChanged;
 using pike::session::ReadModelBase;
+using pike::session::ReadModelEvent;
 using pike::session::ReadModelPatch;
+using pike::session::ReadModelPatchPayload;
 using pike::session::ReadRecord;
+using pike::session::ReadRecoveryState;
 using pike::session::ReadToolStream;
 using pike::session::RecoveryPhase;
 using pike::session::RecoveryRetryCountdown;
@@ -26,7 +50,11 @@ using pike::session::RecoveryRetryScheduled;
 using pike::session::RecoveryRetryStarted;
 using pike::session::RecordAppended;
 using pike::session::RunFinished;
+using pike::session::ClearQueuedPrompts;
+using pike::session::SessionClosed;
+using pike::session::SessionCommand;
 using pike::session::SessionStatus;
+using pike::session::SubmitPrompt;
 using pike::session::ToolCallRecord;
 using pike::session::ToolCompleted;
 using pike::session::ToolExecutionRecord;
@@ -34,6 +62,184 @@ using pike::session::ToolOutputDelta;
 using pike::session::ToolPhaseChanged;
 using pike::session::ToolStarted;
 using pike::session::UserPromptRecord;
+
+// Replays one subscription's events onto a Base. Any gap, duplicate revision,
+// or patch delivered before the snapshot is recorded as a failure: that is the
+// "revision is continuous" and "no Base+Patch duplication" contract.
+struct MirroredStream {
+  bool has_base{false};
+  std::size_t bases{0};
+  std::string failure{};
+  ReadModelBase state{};
+
+  void Ingest(const std::vector<ReadModelEvent>& events) {
+    for (const ReadModelEvent& event : events) {
+      if (const auto* base = std::get_if<ReadModelBase>(&event)) {
+        ++bases;
+        has_base = true;
+        state = *base;
+        continue;
+      }
+      const ReadModelPatch& patch = std::get<ReadModelPatch>(event);
+      if (!has_base) {
+        failure = "patch before Base";
+        return;
+      }
+      if (patch.revision != state.revision + 1) {
+        failure = "revision " + std::to_string(patch.revision) +
+                  " does not follow " + std::to_string(state.revision);
+        return;
+      }
+      state = ApplyReadModelPatch(state, patch);
+    }
+  }
+};
+
+template <typename T>
+std::size_t CountPayload(const std::vector<ReadModelEvent>& log) {
+  std::size_t count = 0;
+  for (const ReadModelEvent& event : log) {
+    if (const auto* patch = std::get_if<ReadModelPatch>(&event);
+        patch != nullptr && std::holds_alternative<T>(patch->payload)) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+pike::ai::MockTurn TextTurn(std::string text) {
+  return pike::ai::MockTurn{
+      .events = {pike::ai::TextDelta{.text = std::move(text)},
+                 pike::ai::StreamFinished{
+                     .reason = pike::ai::FinishReason::kStop}}};
+}
+
+pike::ai::MockTurn ToolTurn(std::string tool_call_id) {
+  return pike::ai::MockTurn{
+      .events = {pike::ai::ToolCall{.index = 0,
+                                    .id = std::move(tool_call_id),
+                                    .name = "bash",
+                                    .arguments = R"({"command":"true"})"},
+                 pike::ai::StreamFinished{
+                     .reason = pike::ai::FinishReason::kToolCalls}}};
+}
+
+pike::ai::MockTurn ToolBatchTurn(std::size_t calls) {
+  pike::ai::MockTurn turn;
+  for (std::size_t i = 0; i < calls; ++i) {
+    turn.events.push_back(pike::ai::ToolCall{
+        .index = static_cast<std::int64_t>(i),
+        .id = "c" + std::to_string(i),
+        .name = "bash",
+        .arguments = R"({"command":"true"})"});
+  }
+  turn.events.push_back(
+      pike::ai::StreamFinished{.reason = pike::ai::FinishReason::kToolCalls});
+  return turn;
+}
+
+// Deterministic palette for the projection replay: one payload of every class
+// that mutates the projection, chosen by a fixed-seed generator.
+ReadModelPatchPayload SeededPayload(std::mt19937& rng, std::uint64_t step) {
+  const std::string tag = "s" + std::to_string(step);
+  switch (rng() % 15) {
+    case 0:
+      return PromptAdmitted{.prompt = "prompt " + tag};
+    case 1: {
+      std::vector<QueuedPrompt> prompts;
+      const std::size_t count = rng() % 4;
+      for (std::size_t i = 0; i < count; ++i) {
+        prompts.push_back(QueuedPrompt{
+            .id = step * 10 + i,
+            .delivery = (rng() % 2) == 0 ? PromptDelivery::kSteer
+                                         : PromptDelivery::kFollowUp,
+            .text = "queued " + tag + "-" + std::to_string(i),
+        });
+      }
+      return QueuedPromptsChanged{.prompts = std::move(prompts)};
+    }
+    case 2:
+      return AssistantTextDelta{.text = "text " + tag};
+    case 3:
+      return AssistantReasoningDelta{.text = "reason " + tag};
+    case 4:
+      return RecordAppended{.record_id = "r" + tag,
+                            .parent_id = "r-root",
+                            .record = UserPromptRecord{.text = tag}};
+    case 5:
+      return RecordAppended{
+          .record_id = "r" + tag,
+          .parent_id = "r-root",
+          .record = AssistantTurnRecord{
+              .text = tag,
+              .reasoning = "reasoning",
+              .reasoning_signature = "sig",
+              .tool_calls = {ToolCallRecord{
+                  .id = "c" + tag, .name = "bash", .arguments = "{}"}},
+          }};
+    case 6:
+      return RecordAppended{
+          .record_id = "r" + tag,
+          .parent_id = "r-root",
+          .record = CompactionBoundaryRecord{.summary = "sum " + tag,
+                                             .compacted_record_count = 2}};
+    case 7:
+      return ToolStarted{.tool = ActiveToolExecution{
+                             .tool_call_id = "c" + std::to_string(rng() % 3),
+                             .tool_name = "bash",
+                             .arguments_json = "{}",
+                         }};
+    case 8: {
+      const std::size_t size = (rng() % 2) == 0
+                                   ? std::size_t{7}
+                                   : pike::session::kToolTailBytes + 13;
+      return ToolOutputDelta{
+          .tool_call_id = "c" + std::to_string(rng() % 3),
+          .stream = (rng() % 2) == 0 ? ReadToolStream::kStdout
+                                     : ReadToolStream::kStderr,
+          .text = std::string(size, static_cast<char>('a' + (step % 26))),
+      };
+    }
+    case 9:
+      return ToolPhaseChanged{.tool_call_id = "c" + std::to_string(rng() % 3),
+                              .running = (rng() % 2) == 0};
+    case 10:
+      return ToolCompleted{
+          .tool_call_id = "c" + std::to_string(rng() % 3),
+          .record_id = "r" + tag,
+          .parent_id = "r-root",
+          .record = ToolExecutionRecord{.tool_call_id = "c" + tag,
+                                        .tool_name = "bash",
+                                        .arguments_json = "{}",
+                                        .success = true,
+                                        .content = "ok"}};
+    case 11:
+      return BranchSwitched{.active_cursor = "r" + tag,
+                            .lineage = {"r-root", "r" + tag}};
+    case 12:
+      switch (rng() % 4) {
+        case 0:
+          return RecoveryRetryScheduled{.attempt = 1,
+                                        .budget = 3,
+                                        .delay_ms = 100,
+                                        .remaining_ms = 100,
+                                        .error_code = "RateLimited"};
+        case 1:
+          return RecoveryRetryCountdown{.attempt = 1, .remaining_ms = 40};
+        case 2:
+          return RecoveryRetryStarted{.attempt = 1};
+        default:
+          return CompactionStarted{.error_code = "ContextLengthExceeded",
+                                   .compaction_attempt = 1};
+      }
+    case 13:
+      return InterruptRequested{};
+    default:
+      return RunFinished{.success = (rng() % 3) != 0,
+                         .error_code = "RateLimited",
+                         .error_message = "try again later"};
+  }
+}
 
 }  // namespace
 
@@ -295,4 +501,614 @@ TEST_CASE("ReadModel: queued-message patches replay into an exactly settled proj
     stepwise = ApplyReadModelPatch(stepwise, patch);
   }
   CHECK(stepwise == *applied);
+}
+
+TEST_CASE("ReadModel: prompt admission resets run-scoped state but keeps the queue") {
+  using pike::session::QueuedPrompt;
+  using pike::session::QueuedPromptsChanged;
+
+  ReadModelBase base;
+  base.revision = 7;
+  base.status = SessionStatus::kIdle;
+  base.streaming_text = "stale text";
+  base.streaming_reasoning = "stale reasoning";
+  base.active_tools = {ActiveToolExecution{.tool_call_id = "c0",
+                                           .tool_name = "bash"}};
+  base.recovery = ReadRecoveryState{.phase = RecoveryPhase::kRetryScheduled,
+                                    .retry_attempt = 2,
+                                    .retry_budget = 3,
+                                    .error_code = "RateLimited"};
+  base.interrupt_requested = true;
+  base.last_error_code = "RateLimited";
+  base.last_error_message = "retry later";
+  // A follow-up left behind by an interrupted run must survive the next
+  // admission: it is still pending work for this session.
+  base.queued_prompts = {QueuedPrompt{.id = 41,
+                                      .delivery = PromptDelivery::kFollowUp,
+                                      .text = "afterwards"}};
+  base.prompt_runs = 3;
+
+  const ReadModelBase untouched = base;
+  const ReadModelBase next =
+      ApplyReadModelPatch(base,
+                          ReadModelPatch{.revision = 8,
+                                         .payload = PromptAdmitted{
+                                             .prompt = "next prompt"}});
+
+  // The transition function is pure: the input Base is never mutated.
+  CHECK(base == untouched);
+  CHECK(next.revision == 8);
+  CHECK(next.status == SessionStatus::kRunning);
+  CHECK(next.prompt == "next prompt");
+  CHECK(next.prompt_runs == 4);
+  CHECK(next.streaming_text.empty());
+  CHECK(next.streaming_reasoning.empty());
+  CHECK(next.active_tools.empty());
+  CHECK(next.recovery == ReadRecoveryState{});
+  CHECK(!next.interrupt_requested);
+  CHECK(next.last_error_code.empty());
+  CHECK(next.last_error_message.empty());
+  CHECK(next.queued_prompts == untouched.queued_prompts);
+  CHECK(!next.settled());
+}
+
+TEST_CASE("ReadModel: tool lifecycle patches are identity-safe and order-stable") {
+  ReadModelBase state;
+  std::uint64_t revision = 0;
+  const auto publish = [&state, &revision](ReadModelPatchPayload payload) {
+    state = ApplyReadModelPatch(
+        state, ReadModelPatch{.revision = ++revision, .payload = std::move(payload)});
+  };
+
+  publish(ToolStarted{.tool = ActiveToolExecution{.tool_call_id = "c1",
+                                                  .tool_name = "bash",
+                                                  .arguments_json = "{}"}});
+  publish(ToolStarted{.tool = ActiveToolExecution{.tool_call_id = "c2",
+                                                  .tool_name = "read",
+                                                  .arguments_json = "{}"}});
+  REQUIRE(state.active_tools.size() == 2);
+  // Re-announcing an in-flight call replaces it instead of duplicating it and
+  // moves it to the newest slot, so the projection order matches the stream.
+  publish(ToolStarted{.tool = ActiveToolExecution{.tool_call_id = "c1",
+                                                  .tool_name = "edit",
+                                                  .arguments_json = "{}"}});
+  REQUIRE(state.active_tools.size() == 2);
+  CHECK(state.active_tools[0].tool_call_id == "c2");
+  CHECK(state.active_tools[1].tool_call_id == "c1");
+  CHECK(state.active_tools[1].tool_name == "edit");
+
+  // Output for an unknown call id is a no-op, but it still consumes a
+  // revision: the stream must never silently drop a patch.
+  publish(ToolOutputDelta{.tool_call_id = "gone",
+                          .stream = ReadToolStream::kStdout,
+                          .text = "ignored"});
+  CHECK(state.revision == revision);
+  publish(ToolPhaseChanged{.tool_call_id = "gone", .running = false});
+  CHECK(state.active_tools.size() == 2);
+
+  // stdout and stderr previews are independent.
+  publish(ToolOutputDelta{.tool_call_id = "c2",
+                          .stream = ReadToolStream::kStdout,
+                          .text = "out"});
+  publish(ToolOutputDelta{.tool_call_id = "c2",
+                          .stream = ReadToolStream::kStderr,
+                          .text = "err"});
+  CHECK(state.active_tools[0].stdout_tail == "out");
+  CHECK(state.active_tools[0].stderr_tail == "err");
+
+  // Many small writes keep exactly the last kToolTailBytes bytes.
+  publish(ToolOutputDelta{.tool_call_id = "c2",
+                          .stream = ReadToolStream::kStdout,
+                          .text = "HEAD"});
+  const std::string flood(pike::session::kToolTailBytes, 'a');
+  publish(ToolOutputDelta{.tool_call_id = "c2",
+                          .stream = ReadToolStream::kStdout,
+                          .text = flood});
+  CHECK(state.active_tools[0].stdout_tail.size() ==
+        pike::session::kToolTailBytes);
+  CHECK(state.active_tools[0].stdout_tail == flood);
+  publish(ToolOutputDelta{.tool_call_id = "c2",
+                          .stream = ReadToolStream::kStdout,
+                          .text = "TAIL"});
+  CHECK(state.active_tools[0].stdout_tail.size() ==
+        pike::session::kToolTailBytes);
+  CHECK(state.active_tools[0].stdout_tail.ends_with("aaaa" "TAIL"));
+
+  // Completion removes exactly the finished call and appends one record.
+  publish(ToolCompleted{.tool_call_id = "c2",
+                        .record_id = "r-1",
+                        .parent_id = "r-0",
+                        .record = ToolExecutionRecord{.tool_call_id = "c2",
+                                                      .tool_name = "read",
+                                                      .arguments_json = "{}",
+                                                      .success = true,
+                                                      .content = "out"}});
+  REQUIRE(state.active_tools.size() == 1);
+  CHECK(state.active_tools[0].tool_call_id == "c1");
+  CHECK(state.records.size() == 1);
+  CHECK(state.active_cursor == "r-1");
+}
+
+TEST_CASE("ReadModel: terminal patches clear live state and settle the projection") {
+  const auto running_state = [] {
+    ReadModelBase base;
+    base.status = SessionStatus::kRunning;
+    base.streaming_text = "partial";
+    base.streaming_reasoning = "why";
+    base.active_tools = {ActiveToolExecution{.tool_call_id = "c1",
+                                             .tool_name = "bash"}};
+    base.interrupt_requested = true;
+    base.recovery = ReadRecoveryState{.phase = RecoveryPhase::kRetryScheduled,
+                                      .retry_attempt = 1,
+                                      .retry_remaining_ms = 120};
+    return base;
+  };
+
+  SUBCASE("a failed run clears live state but keeps the terminal error") {
+    const ReadModelBase base = running_state();
+    const ReadModelBase failed = ApplyReadModelPatch(
+        base, ReadModelPatch{.revision = base.revision + 1,
+                             .payload = RunFinished{.success = false,
+                                                    .error_code = "RateLimited",
+                                                    .error_message = "limited"}});
+    CHECK(failed.status == SessionStatus::kIdle);
+    CHECK(failed.streaming_text.empty());
+    CHECK(failed.streaming_reasoning.empty());
+    CHECK(failed.active_tools.empty());
+    CHECK(!failed.interrupt_requested);
+    CHECK(failed.recovery.phase == RecoveryPhase::kIdle);
+    CHECK(failed.recovery.retry_remaining_ms == 0);
+    CHECK(failed.last_error_code == "RateLimited");
+    CHECK(failed.last_error_message == "limited");
+    CHECK(failed.recovery.error_code == "RateLimited");
+    CHECK(failed.settled());
+  }
+
+  SUBCASE("a successful run also clears the previous error") {
+    ReadModelBase base = running_state();
+    base.last_error_code = "RateLimited";
+    base.last_error_message = "stale";
+    const ReadModelBase finished = ApplyReadModelPatch(
+        base, ReadModelPatch{
+                  .revision = base.revision + 1,
+                  .payload =
+                      RunFinished{.success = true,
+                                  .finish_reason =
+                                      pike::ai::FinishReason::kLength}});
+    CHECK(finished.status == SessionStatus::kIdle);
+    CHECK(finished.last_error_code.empty());
+    CHECK(finished.last_error_message.empty());
+    CHECK(finished.recovery.error_code.empty());
+    CHECK(finished.settled());
+  }
+
+  SUBCASE("closing clears live state and is settled only with an empty queue") {
+    ReadModelBase base = running_state();
+    base.revision = 4;
+    const ReadModelBase closed = ApplyReadModelPatch(
+        base, ReadModelPatch{.revision = 5, .payload = SessionClosed{}});
+    CHECK(closed.status == SessionStatus::kClosed);
+    CHECK(closed.active_tools.empty());
+    CHECK(closed.streaming_text.empty());
+    CHECK(closed.settled());
+  }
+
+  SUBCASE("an idle run that still has queued work is not settled") {
+    ReadModelBase base;
+    base.queued_prompts = {QueuedPrompt{.id = 9,
+                                        .delivery = PromptDelivery::kFollowUp,
+                                        .text = "later"}};
+    CHECK(base.status == SessionStatus::kIdle);
+    CHECK(!base.settled());
+    const ReadModelBase cleared = ApplyReadModelPatch(
+        base, ReadModelPatch{.revision = 1,
+                             .payload = QueuedPromptsChanged{}});
+    CHECK(cleared.settled());
+  }
+}
+
+TEST_CASE("ReadModel: patch replay rejects gaps, duplicates and stale bases") {
+  ReadModelBase base;
+  base.session_id = "s-validate";
+  const std::vector<ReadModelPatch> valid{
+      {.revision = 1, .payload = PromptAdmitted{.prompt = "go"}},
+      {.revision = 2, .payload = AssistantTextDelta{.text = "ok"}},
+      {.revision = 3, .payload = RunFinished{.success = true}},
+  };
+
+  SUBCASE("an empty patch sequence is the identity") {
+    const auto applied =
+        ApplyReadModelPatches(base, std::span<const ReadModelPatch>{});
+    REQUIRE(applied.has_value());
+    CHECK(*applied == base);
+  }
+
+  SUBCASE("a duplicate revision is rejected, not applied twice") {
+    const std::vector<ReadModelPatch> duplicate{valid[0], valid[0]};
+    const auto applied = ApplyReadModelPatches(base, duplicate);
+    CHECK(!applied.has_value());
+    CHECK(applied.error().code == pike::ErrorCode::kInvalidArgument);
+  }
+
+  SUBCASE("revision zero never follows revision zero") {
+    const std::vector<ReadModelPatch> zero_revision{
+        {.revision = 0, .payload = InterruptRequested{}}};
+    const auto applied = ApplyReadModelPatches(base, zero_revision);
+    CHECK(!applied.has_value());
+  }
+
+  SUBCASE("a stream that predates its Base is rejected") {
+    ReadModelBase ahead = base;
+    ahead.revision = 5;
+    const auto applied = ApplyReadModelPatches(ahead, valid);
+    REQUIRE(!applied.has_value());
+    CHECK(applied.error().code == pike::ErrorCode::kInvalidArgument);
+    CHECK(applied.error().message.find("does not follow") != std::string::npos);
+  }
+
+  SUBCASE("a valid stream equals the stepwise application") {
+    const auto applied = ApplyReadModelPatches(base, valid);
+    REQUIRE(applied.has_value());
+    ReadModelBase stepwise = base;
+    for (const ReadModelPatch& patch : valid) {
+      stepwise = ApplyReadModelPatch(stepwise, patch);
+    }
+    CHECK(*applied == stepwise);
+  }
+}
+
+TEST_CASE("ReadModel: fixed-seed patch streams replay into one deterministic Base") {
+  constexpr std::uint64_t kSteps = 200;
+  std::mt19937 rng{0x5EEDu};
+  std::vector<ReadModelPatch> patches;
+  patches.reserve(kSteps);
+
+  ReadModelBase base;
+  base.session_id = "s-seeded";
+  const ReadModelBase original = base;
+  ReadModelBase stepwise = base;
+  for (std::uint64_t step = 1; step <= kSteps; ++step) {
+    ReadModelPatch patch{.revision = step,
+                         .payload = SeededPayload(rng, step)};
+    stepwise = ApplyReadModelPatch(stepwise, patch);
+    // Every patch advances the projection by exactly one revision.
+    CHECK(stepwise.revision == step);
+    patches.push_back(std::move(patch));
+  }
+  // The pure stepwise replay never mutated the input Base.
+  CHECK(base == original);
+
+  const auto bulk = ApplyReadModelPatches(base, patches);
+  REQUIRE(bulk.has_value());
+  CHECK(bulk->revision == kSteps);
+  CHECK(*bulk == stepwise);
+  // Replaying the same Base plus the same patches is deterministic.
+  const auto replay = ApplyReadModelPatches(base, patches);
+  REQUIRE(replay.has_value());
+  CHECK(*replay == *bulk);
+
+  // Splitting the stream at any point is equivalent to applying it whole.
+  for (const std::size_t cut :
+       {std::size_t{0}, std::size_t{1}, std::size_t{7}, kSteps / 2, kSteps}) {
+    const auto split = static_cast<std::ptrdiff_t>(cut);
+    const std::vector<ReadModelPatch> head(patches.begin(),
+                                           patches.begin() + split);
+    const std::vector<ReadModelPatch> tail(patches.begin() + split,
+                                           patches.end());
+    CAPTURE(cut);
+    const auto head_state = ApplyReadModelPatches(base, head);
+    REQUIRE(head_state.has_value());
+    const auto whole = ApplyReadModelPatches(*head_state, tail);
+    REQUIRE(whole.has_value());
+    CHECK(*whole == *bulk);
+  }
+}
+
+TEST_CASE("ReadModel: work published from an initial-Base observer is not lost") {
+  pike::EventLoop loop;
+  pike::test::TempSessionDb workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                    {.workspace_root = workspace.dir()}};
+  pike::ai::MockAdapter adapter{
+      pike::ai::MockScript{.turns = {TextTurn("first"), TextTurn("second")}}};
+  pike::session::ConversationHistory history{"s-initial-base"};
+  pike::session::SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
+
+  std::vector<ReadModelEvent> live_log;
+  bool submitted = false;
+  auto subscription = coordinator.Subscribe(
+      64, [&](const ReadModelEvent& event) {
+        live_log.push_back(event);
+        if (submitted || !std::holds_alternative<ReadModelBase>(event)) {
+          return;
+        }
+        // A frontend that starts work the moment its first Base arrives: the
+        // patches published here must still reach this very subscription.
+        submitted = true;
+        CHECK(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+      });
+  REQUIRE(submitted);
+  REQUIRE(coordinator
+              .Submit(SessionCommand{SubmitPrompt{"again"}})
+              .has_value());
+
+  MirroredStream live;
+  live.Ingest(live_log);
+  CHECK(live.failure.empty());
+  CHECK(live.bases == 1);
+  CHECK(live.state == coordinator.Snapshot());
+  CHECK(live.state.prompt_runs == 2);
+  CHECK(live.state.status == SessionStatus::kIdle);
+
+  // The queued (Drain) path carries the same stream: no revision may be
+  // skipped between the initial Base and later patches.
+  MirroredStream queued;
+  queued.Ingest(subscription.Drain());
+  CHECK(queued.failure.empty());
+  CHECK(queued.bases == 1);
+  CHECK(queued.state == coordinator.Snapshot());
+}
+
+TEST_CASE("ReadModel: a RunFinished observer can start the next run in order") {
+  pike::EventLoop loop;
+  pike::test::TempSessionDb workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                    {.workspace_root = workspace.dir()}};
+  pike::ai::MockAdapter adapter{
+      pike::ai::MockScript{.turns = {TextTurn("first"), TextTurn("second")}}};
+  pike::session::ConversationHistory history{"s-chained-run"};
+  pike::session::SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
+
+  std::vector<ReadModelEvent> log;
+  bool chained = false;
+  auto subscription = coordinator.Subscribe(
+      256, [&](const ReadModelEvent& event) {
+        log.push_back(event);
+        const auto* patch = std::get_if<ReadModelPatch>(&event);
+        if (patch == nullptr || chained ||
+            !std::holds_alternative<RunFinished>(patch->payload)) {
+          return;
+        }
+        chained = true;
+        // Starting the follow-up run from inside the RunFinished notification
+        // nests one publish frame; the outbox must still emit in order.
+        CHECK(coordinator
+                  .Submit(SessionCommand{SubmitPrompt{"and again"}})
+                  .has_value());
+      });
+
+  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+  REQUIRE(chained);
+  CHECK(CountPayload<PromptAdmitted>(log) == 2);
+  CHECK(CountPayload<RunFinished>(log) == 2);
+
+  // The nested run is delivered strictly after the RunFinished it reacted to.
+  std::size_t first_finished = log.size();
+  std::size_t last_admitted = 0;
+  // log[0] is the initial Base; every later entry is a Patch.
+  for (std::size_t i = 1; i < log.size(); ++i) {
+    const auto& patch = std::get<ReadModelPatch>(log[i]);
+    if (std::holds_alternative<RunFinished>(patch.payload) &&
+        first_finished == log.size()) {
+      first_finished = i;
+    }
+    if (std::holds_alternative<PromptAdmitted>(patch.payload)) {
+      last_admitted = i;
+    }
+  }
+  REQUIRE(first_finished < log.size());
+  CHECK(first_finished < last_admitted);
+  // The nested run's own RunFinished is the last patch of the stream.
+  CHECK(std::holds_alternative<RunFinished>(
+      std::get<ReadModelPatch>(log.back()).payload));
+
+  MirroredStream live;
+  live.Ingest(log);
+  CHECK(live.failure.empty());
+  CHECK(live.bases == 1);
+  CHECK(live.state == coordinator.Snapshot());
+  CHECK(live.state.prompt_runs == 2);
+
+  MirroredStream queued;
+  queued.Ingest(subscription.Drain());
+  CHECK(queued.failure.empty());
+  CHECK(queued.state == coordinator.Snapshot());
+}
+
+TEST_CASE("ReadModel: a nested subscription never replays a revision twice") {
+  pike::EventLoop loop;
+  pike::test::TempSessionDb workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                    {.workspace_root = workspace.dir()}};
+  pike::ai::MockAdapter adapter{pike::ai::MockScript{
+      .turns = {ToolTurn("c1"), TextTurn("first answer"),
+                TextTurn("steered answer")}}};
+  pike::session::ConversationHistory history{"s-nested-subscribe"};
+  pike::session::SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
+
+  std::vector<ReadModelEvent> log;
+  std::vector<ReadModelEvent> nested_log;
+  std::optional<pike::session::ReadModelSubscription> nested;
+  std::uint64_t nested_base_revision = 0;
+  bool queued = false;
+  auto subscription = coordinator.Subscribe(
+      256, [&](const ReadModelEvent& event) {
+        log.push_back(event);
+        const auto* patch = std::get_if<ReadModelPatch>(&event);
+        if (patch == nullptr || queued ||
+            !std::holds_alternative<ToolStarted>(patch->payload)) {
+          return;
+        }
+        queued = true;
+        // Publish a queue patch reentrantly, then attach a second observer.
+        // Its Base already contains that patch, so the outbox must not replay
+        // the same revision to it.
+        REQUIRE(coordinator
+                    .Submit(SessionCommand{SubmitPrompt{
+                        .prompt = "steer now",
+                        .delivery = PromptDelivery::kSteer}})
+                    .has_value());
+        nested_base_revision = coordinator.Snapshot().revision;
+        nested.emplace(coordinator.Subscribe(
+            64, [&nested_log](const ReadModelEvent& inner) {
+              nested_log.push_back(inner);
+            }));
+      });
+
+  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+  REQUIRE(queued);
+  REQUIRE(nested.has_value());
+
+  // The nested Base is the revision right after the reentrant queue patch...
+  REQUIRE(!nested_log.empty());
+  const auto* nested_base = std::get_if<ReadModelBase>(&nested_log.front());
+  REQUIRE(nested_base != nullptr);
+  CHECK(nested_base->revision == nested_base_revision);
+  CHECK(CountPayload<QueuedPromptsChanged>(log) == 2);
+  CHECK(CountPayload<ToolStarted>(log) == 1);
+
+  MirroredStream nested_stream;
+  nested_stream.Ingest(nested_log);
+  CHECK(nested_stream.failure.empty());
+  CHECK(nested_stream.bases == 1);
+  CHECK(nested_stream.state == coordinator.Snapshot());
+  // The queue patch is inside the Base, so only the injection is replayed.
+  CHECK(CountPayload<QueuedPromptsChanged>(nested_log) == 1);
+
+  MirroredStream live;
+  live.Ingest(log);
+  CHECK(live.failure.empty());
+  CHECK(live.bases == 1);
+  CHECK(live.state == coordinator.Snapshot());
+  CHECK(live.state.queued_prompts.empty());
+  CHECK(live.state.settled());
+
+  MirroredStream queued_path;
+  queued_path.Ingest(subscription.Drain());
+  CHECK(queued_path.failure.empty());
+  CHECK(queued_path.state == coordinator.Snapshot());
+}
+
+TEST_CASE("ReadModel: fixed-seed frontend activity keeps every stream exact") {
+  pike::EventLoop loop;
+  pike::test::TempSessionDb workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                    {.workspace_root = workspace.dir()}};
+  pike::ai::MockScript script;
+  // Four serial tool calls guarantee enough revisions for every seeded op to
+  // fire while the first run is still publishing, so each op lands inside a
+  // notification frame.
+  script.turns.push_back(ToolBatchTurn(4));
+  for (int i = 0; i < 23; ++i) {
+    script.turns.push_back(TextTurn("answer " + std::to_string(i)));
+  }
+  pike::ai::MockAdapter adapter{std::move(script)};
+  pike::session::ConversationHistory history{"s-seeded-chaos"};
+  pike::session::SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
+
+  // One observer overflows and is only drained at the end, one is drained
+  // reentrantly from inside the root observer, and the seeded op order decides
+  // which frontend action happens at which revision. Fixed inputs, no timing.
+  auto starved = coordinator.Subscribe(2);
+  auto busy = coordinator.Subscribe(2);
+  MirroredStream busy_stream;
+
+  std::mt19937 rng{0xA11CEu};
+  std::vector<int> ops;
+  ops.reserve(9);
+  for (int i = 0; i < 9; ++i) {
+    ops.push_back(static_cast<int>(rng() % 5));
+  }
+
+  std::vector<std::vector<ReadModelEvent>> logs(1);
+  std::vector<pike::session::ReadModelSubscription> attached;
+  std::size_t next_op = 0;
+  // One scripted frontend action per published revision until the seeded op
+  // list is exhausted: every action therefore lands inside a notification.
+  std::uint64_t next_trigger = 2;
+  auto root = coordinator.Subscribe(
+      512, [&](const ReadModelEvent& event) {
+        logs[0].push_back(event);
+        const auto* patch = std::get_if<ReadModelPatch>(&event);
+        if (patch == nullptr || patch->revision < next_trigger ||
+            next_op >= ops.size()) {
+          return;
+        }
+        next_trigger = patch->revision + 1;
+        switch (ops[next_op++]) {
+          case 0: {
+            // A new observer attaches mid-stream and must see a self-contained
+            // Base followed by contiguous patches only.
+            logs.emplace_back();
+            const std::size_t index = logs.size() - 1;
+            attached.push_back(coordinator.Subscribe(
+                64, [&logs, index](const ReadModelEvent& nested) {
+                  logs[index].push_back(nested);
+                }));
+            break;
+          }
+          case 1:
+            CHECK(coordinator
+                      .Submit(SessionCommand{SubmitPrompt{
+                          .prompt = "steer",
+                          .delivery = PromptDelivery::kSteer}})
+                      .has_value());
+            break;
+          case 2:
+            CHECK(coordinator
+                      .Submit(SessionCommand{SubmitPrompt{
+                          .prompt = "follow",
+                          .delivery = PromptDelivery::kFollowUp}})
+                      .has_value());
+            break;
+          case 3:
+            CHECK(coordinator.Submit(SessionCommand{ClearQueuedPrompts{}})
+                      .has_value());
+            break;
+          default:
+            // A recovering observer drains from inside a notification.
+            busy_stream.Ingest(busy.Drain());
+            break;
+        }
+      });
+
+  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+  // The fixed seed reached every scripted frontend action.
+  CHECK(next_op == ops.size());
+  const ReadModelBase snapshot = coordinator.Snapshot();
+  CHECK(snapshot.status == SessionStatus::kIdle);
+
+  // Every observer: exactly one Base, then a contiguous patch stream that
+  // lands on the live Snapshot (ApplyReadModelPatches(Base, Patches) == live).
+  for (std::size_t i = 0; i < logs.size(); ++i) {
+    CAPTURE(i);
+    MirroredStream stream;
+    stream.Ingest(logs[i]);
+    CHECK(stream.failure.empty());
+    CHECK(stream.bases == 1);
+    CHECK(stream.state == snapshot);
+  }
+  // The root observer has seen every published revision exactly once.
+  CHECK(logs[0].size() == snapshot.revision + 1);
+
+  // The reentrantly drained observer converges too, through every fresh Base
+  // the overflow path handed it.
+  busy_stream.Ingest(busy.Drain());
+  CHECK(busy_stream.failure.empty());
+  CHECK(busy_stream.state == snapshot);
+
+  // A starved queue recovers with exactly one fresh Base and no stale patch.
+  CHECK(starved.overflowed());
+  const std::vector<ReadModelEvent> recovered = starved.Drain();
+  REQUIRE(recovered.size() == 1);
+  const auto* recovered_base = std::get_if<ReadModelBase>(&recovered[0]);
+  REQUIRE(recovered_base != nullptr);
+  CHECK(*recovered_base == snapshot);
+  CHECK(!starved.overflowed());
+  // A drained subscription continues from the recovered revision.
+  CHECK(starved.Drain().empty());
 }
