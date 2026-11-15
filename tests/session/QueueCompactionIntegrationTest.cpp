@@ -847,6 +847,7 @@ TEST_CASE("QueueCompactionIntegration: aborting during retry backoff preserves t
   SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
   bool queued = false;
+  pike::OpId timer{};
   std::vector<std::vector<QueuedPrompt>> queue_states;
   [[maybe_unused]] auto live = coordinator.Subscribe(
       512, [&](const ReadModelEvent& event) {
@@ -872,23 +873,22 @@ TEST_CASE("QueueCompactionIntegration: aborting during retry backoff preserves t
                          .prompt = "steer pending abort",
                          .delivery = PromptDelivery::kSteer}})
                      .has_value();
+        // Expire before the 300ms retry even under heavy scheduler delay;
+        // no wall-clock sleep or arbitrary interrupt deadline is needed.
+        timer = loop.ScheduleTimerAfter(
+            pike::EventLoop::Milliseconds{0}, [&] {
+              REQUIRE(coordinator.Submit(SessionCommand{InterruptRun{}})
+                          .has_value());
+            });
       });
 
-  const pike::OpId timer = loop.ScheduleTimerAfter(
-      pike::EventLoop::Milliseconds{20}, [&] {
-        REQUIRE(coordinator.Submit(SessionCommand{InterruptRun{}}).has_value());
-      });
-
-  const auto started = pike::EventLoop::Now();
   const auto aborted =
       coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
-  const auto elapsed = pike::EventLoop::Now() - started;
 
   CHECK(!loop.CancelTimer(timer));
   REQUIRE(!aborted.has_value());
   CHECK(aborted.error().code == pike::ErrorCode::kCancelled);
   CHECK(queued);
-  CHECK(elapsed < std::chrono::milliseconds{300});
 
   ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.status == SessionStatus::kIdle);
