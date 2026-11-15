@@ -33,7 +33,7 @@ It is built around **Agentic Ergonomics**: interfaces narrow enough that an agen
 | glibc `libutil` | PTY tests link `-lutil`; present in standard Debian/Ubuntu toolchains |
 | `ccache`, `ld.lld` | Optional; both are auto-detected and used when present |
 
-Third-party sources are fetched on the first configure into `$XDG_CACHE_HOME/pike-fetchcontent` (falling back to `~/.cache/pike-fetchcontent`). Override with `-DFETCHCONTENT_BASE_DIR=<path>`. `ccache` is wired into the compilers automatically, so concurrent `git worktree` checkouts share downloads and object files.
+Third-party sources are fetched on the first configure into `$XDG_CACHE_HOME/pike-fetchcontent` (falling back to `~/.cache/pike-fetchcontent`). Override with `-DFETCHCONTENT_BASE_DIR=<path>`. Population is serialized per cache; dependency build outputs stay private to each top-level build directory. `ccache` is wired into the compilers automatically, so concurrent `git worktree` checkouts safely share downloads, sources, and object files.
 
 ## Build
 
@@ -292,7 +292,7 @@ Location: `$XDG_CONFIG_HOME/pike/mcp.json`, or the path in `PIKE_MCP_CONFIG` (a 
 | `$XDG_CONFIG_HOME/pike/mcp.json` | MCP server definitions |
 | `$XDG_DATA_HOME/pike/sessions.db` | SQLite WAL session journal |
 | `$XDG_STATE_HOME/pike/mcp-credentials.json` | OAuth tokens for MCP servers |
-| `$XDG_CACHE_HOME/pike-fetchcontent/` | Shared FetchContent sources and builds |
+| `$XDG_CACHE_HOME/pike-fetchcontent/` | Shared FetchContent downloads and source checkouts; build outputs are local |
 | `build/dev/` | Default local build tree (`pike`, `pike_tests`, fixture servers) |
 
 `XDG_*` variables fall back to `~/.config`, `~/.local/share`, `~/.local/state`, and `~/.cache`.

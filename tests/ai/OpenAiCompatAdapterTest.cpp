@@ -13,6 +13,7 @@
 #include <string_view>
 #include <variant>
 #include <vector>
+#include <unistd.h>
 
 #include "LoopbackHttpServer.hpp"
 
@@ -60,7 +61,8 @@ class EnvGuard {
 };
 
 std::string MakeTempPath(std::string_view name) {
-  return std::string{"/tmp/pike-adapter-test-"} + std::string{name} + ".txt";
+  return std::string{"/tmp/pike-adapter-test-"} +
+         std::to_string(::getpid()) + "-" + std::string{name} + ".txt";
 }
 
 pike::ai::InferenceRequest SimpleRequest() {
