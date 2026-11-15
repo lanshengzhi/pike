@@ -11,7 +11,10 @@
 #include <utility>
 
 namespace pike::tools {
-namespace {
+
+// Wire shape of mcp.json. Named (not anonymous): glaze's reflection
+// instantiates cross-TU templates over these types, which requires linkage.
+namespace mcp_config_file {
 
 constexpr glz::opts kJsonOpts{.error_on_unknown_keys = false};
 
@@ -42,6 +45,12 @@ struct FileServer {
 struct FileConfig {
   std::optional<std::vector<FileServer>> servers{};
 };
+
+}  // namespace mcp_config_file
+
+namespace {
+
+using namespace mcp_config_file;
 
 bool IsPortableServerName(std::string_view name) noexcept {
   if (name.empty() || name.size() > 64) {

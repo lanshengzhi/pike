@@ -12,7 +12,6 @@
 #include <vector>
 
 namespace pike::ai {
-namespace {
 
 // ---- Anthropic Messages API request wire shapes (write-only) ----
 
@@ -68,9 +67,23 @@ struct WireRequest {
   bool stream{true};
 };
 
+// Error envelope for non-2xx HTTP responses: {"type":"error","error":
+// {"type":...,"message":...}} (the top-level type is ignored). Named with
+// the other wire shapes: glaze's reflection requires linkage.
+struct WireErrorEnvelope {
+  std::optional<std::string> type{};
+  std::optional<std::string> message{};
+};
+
+struct WireErrorBody {
+  std::optional<WireErrorEnvelope> error{};
+};
+
 }
 
 using namespace anthropic_wire;
+
+namespace {
 
 Result<WireBlock> SerializeAssistantBlock(const AssistantBlock& block) {
   if (const auto* text = std::get_if<TextBlock>(&block)) {
@@ -220,16 +233,7 @@ Result<std::string> SerializeAnthropicRequest(const InferenceRequest& request) {
 
 namespace {
 
-// Error envelope for non-2xx HTTP responses: {"type":"error","error":
-// {"type":...,"message":...}} (the top-level type is ignored).
-struct WireErrorEnvelope {
-  std::optional<std::string> type{};
-  std::optional<std::string> message{};
-};
-
-struct WireErrorBody {
-  std::optional<WireErrorEnvelope> error{};
-};
+// (Error envelope shapes live in anthropic_wire above; see there.)
 
 std::uint64_t ParseRetryAfterMs(
     const std::span<const pike::HttpHeader>& headers) {
@@ -382,7 +386,7 @@ Result<void> AnthropicAdapter::Stream(const InferenceRequest& request,
   }
 
   if (http_status < 200 || http_status >= 300) {
-    WireErrorBody wire_error;
+    anthropic_wire::WireErrorBody wire_error;
     constexpr auto kOpts = glz::opts{.error_on_unknown_keys = false};
     if (const auto ec = glz::read<kOpts>(wire_error, error_body); ec) {
       const ErrorCode code = http_status >= 500

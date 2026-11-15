@@ -14,7 +14,41 @@
 #include <utility>
 
 namespace pike::ai {
+
+// Deterministic request capture for the CLI E2E seam: each Stream() call
+// writes request-<n>.json so a test can prove later turns observed the tool
+// results produced by earlier turns.
+//
+// Named (not anonymous): glaze's reflection instantiates cross-TU templates
+// over these types, which requires linkage.
+namespace mock_capture {
+
+struct CaptureToolCall {
+  std::string id{};
+  std::string name{};
+  std::string arguments{};
+};
+
+struct CaptureMessage {
+  std::string role{};
+  std::string content{};
+  std::string tool_use_id{};
+  std::string tool_call_id{};
+  std::vector<CaptureToolCall> tool_calls{};
+};
+
+struct CaptureRequest {
+  std::string model{};
+  std::string system{};
+  std::vector<std::string> tools{};
+  std::vector<CaptureMessage> messages{};
+};
+
+}  // namespace mock_capture
+
 namespace {
+
+using namespace mock_capture;
 
 Result<std::string> ReadFile(const char* path) {
   std::FILE* f = std::fopen(path, "rb");
@@ -72,30 +106,6 @@ Result<std::size_t> ReplayRecordedSse(const std::string& bytes,
   }
   return emitted;
 }
-
-// Deterministic request capture for the CLI E2E seam: each Stream() call
-// writes request-<n>.json so a test can prove later turns observed the tool
-// results produced by earlier turns.
-struct CaptureToolCall {
-  std::string id{};
-  std::string name{};
-  std::string arguments{};
-};
-
-struct CaptureMessage {
-  std::string role{};
-  std::string content{};
-  std::string tool_use_id{};
-  std::string tool_call_id{};
-  std::vector<CaptureToolCall> tool_calls{};
-};
-
-struct CaptureRequest {
-  std::string model{};
-  std::string system{};
-  std::vector<std::string> tools{};
-  std::vector<CaptureMessage> messages{};
-};
 
 std::string_view CaptureRoleName(MessageRole role) {
   switch (role) {

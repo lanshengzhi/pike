@@ -9,10 +9,14 @@
 #include <utility>
 
 namespace pike::ai {
-namespace {
 
 // Wire shape of $XDG_CONFIG_HOME/pike/models.json. Unknown keys are ignored;
 // nullable/missing fields map to std::optional.
+//
+// Named (not anonymous): glaze's reflection instantiates cross-TU templates
+// over these types, which requires linkage.
+namespace catalog_file {
+
 struct FileModel {
   std::optional<std::string> id{};
   std::optional<std::string> base_url{};
@@ -25,6 +29,12 @@ struct FileCatalog {
   std::optional<std::string> default_model{};
   std::optional<std::vector<FileModel>> models{};
 };
+
+}  // namespace catalog_file
+
+namespace {
+
+using namespace catalog_file;
 
 // Resolves the XDG config home. Returns "" when neither XDG_CONFIG_HOME nor
 // HOME is set; the catalog then comes from the environment alone. Legacy

@@ -24,6 +24,19 @@
 #include <vector>
 
 namespace pike::tools {
+
+namespace oauth_token_wire {
+struct TokenWire {
+  std::optional<std::string> access_token{};
+  std::optional<std::string> refresh_token{};
+  std::optional<std::string> token_type{};
+  std::optional<std::string> scope{};
+  std::optional<std::int64_t> expires_in{};
+  std::optional<std::string> error{};
+  std::optional<std::string> error_description{};
+};
+}  // namespace oauth_token_wire
+using namespace oauth_token_wire;
 namespace {
 
 constexpr std::string_view kCallbackPage =
@@ -510,15 +523,6 @@ void AppendFormField(std::string& body, std::string_view key,
   body += FormField(key, value);
 }
 
-struct TokenWire {
-  std::optional<std::string> access_token{};
-  std::optional<std::string> refresh_token{};
-  std::optional<std::string> token_type{};
-  std::optional<std::string> scope{};
-  std::optional<std::int64_t> expires_in{};
-  std::optional<std::string> error{};
-  std::optional<std::string> error_description{};
-};
 
 }  // namespace
 

@@ -9,10 +9,13 @@
 #include <utility>
 
 namespace pike::ai {
-namespace {
 
 // Wire shapes (Anthropic Messages SSE). Unknown JSON fields are ignored;
 // nullable/missing fields map to std::optional.
+//
+// These types are named (not in an anonymous namespace) because glaze's
+// reflection instantiates cross-TU templates over them; anonymous-namespace
+// types have no linkage and fail under clang.
 namespace anthropic_stream_wire {
 
 struct WireUsage {
@@ -63,6 +66,8 @@ struct WireBody {
 }
 
 using namespace anthropic_stream_wire;
+
+namespace {
 
 Result<FinishReason> MapStopReason(std::string_view reason) {
   if (reason == "end_turn" || reason == "stop_sequence") {

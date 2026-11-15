@@ -9,7 +9,6 @@
 #include <vector>
 
 namespace pike::ai {
-namespace {
 
 // Wire shapes (OpenAI chat.completion.chunk). Unknown JSON fields are ignored;
 // nullable/missing fields map to std::optional.
@@ -62,6 +61,8 @@ struct WireBody {
 }
 
 using namespace openai_stream_wire;
+
+namespace {
 
 Result<FinishReason> MapFinishReason(std::string_view reason) {
   if (reason == "stop") {

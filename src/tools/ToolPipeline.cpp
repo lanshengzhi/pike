@@ -30,7 +30,46 @@
 #include <vector>
 
 namespace pike::tools {
+
+// ---- Argument structs -------------------------------------------------------
+// Wire structs keep required strings optional so a missing field is distinct
+// from an explicitly empty value (write_file with no `content` must never
+// truncate a file). Unknown keys are schema violations.
+//
+// Named (not anonymous): glaze's reflection instantiates cross-TU templates
+// over these types, which requires linkage.
+namespace tool_wire {
+
+struct ReadFileWire {
+  std::optional<std::string> path{};
+  std::optional<std::uint64_t> offset{};
+  std::optional<std::uint64_t> limit{};
+};
+struct WriteFileWire {
+  std::optional<std::string> path{};
+  std::optional<std::string> content{};
+};
+struct EditFileWire {
+  std::optional<std::string> path{};
+  std::optional<std::string> old_text{};
+  std::optional<std::string> new_text{};
+};
+struct BashWire {
+  std::optional<std::string> command{};
+  std::optional<std::uint64_t> timeout_ms{};
+};
+struct CodemodeWire {
+  std::optional<std::string> script{};
+  std::optional<std::uint64_t> timeout_ms{};
+};
+
+}  // namespace tool_wire
+
+using namespace tool_wire;
+
 namespace {
+
+using namespace tool_wire;
 
 // ---- Built-in tool registry -------------------------------------------------
 
@@ -96,33 +135,6 @@ const ToolSpec* FindTool(std::string_view name) {
   return nullptr;
 }
 
-// ---- Argument structs -------------------------------------------------------
-// Wire structs keep required strings optional so a missing field is distinct
-// from an explicitly empty value (write_file with no `content` must never
-// truncate a file). Unknown keys are schema violations.
-
-struct ReadFileWire {
-  std::optional<std::string> path{};
-  std::optional<std::uint64_t> offset{};
-  std::optional<std::uint64_t> limit{};
-};
-struct WriteFileWire {
-  std::optional<std::string> path{};
-  std::optional<std::string> content{};
-};
-struct EditFileWire {
-  std::optional<std::string> path{};
-  std::optional<std::string> old_text{};
-  std::optional<std::string> new_text{};
-};
-struct BashWire {
-  std::optional<std::string> command{};
-  std::optional<std::uint64_t> timeout_ms{};
-};
-struct CodemodeWire {
-  std::optional<std::string> script{};
-  std::optional<std::uint64_t> timeout_ms{};
-};
 
 struct ReadFileArgs {
   std::string path{};

@@ -21,7 +21,6 @@
 #include "pike/ai/SseParser.hpp"
 
 namespace pike::ai {
-namespace {
 
 // Session Affinity correlation header understood by Magpie (yetone/magpie):
 // the router scopes upstream caches and routing-group picks to it and returns
@@ -92,6 +91,8 @@ struct WireRequestBody {
 }
 
 using namespace openai_wire;
+
+namespace {
 
 Result<std::string> BuildRequestBody(const InferenceRequest& request) {
   WireRequestBody body{.model = request.model};

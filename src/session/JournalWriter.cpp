@@ -21,6 +21,31 @@
 #include <vector>
 
 namespace pike::session {
+
+namespace journal_wire {
+struct RecordWire {
+  std::string kind{};
+  std::string text{};
+  std::string reasoning{};
+  std::string reasoning_signature{};
+  std::vector<ToolCallRecord> tool_calls{};
+  std::string tool_call_id{};
+  std::string tool_name{};
+  std::string arguments_json{};
+  bool success{true};
+  std::string content{};
+  std::string error_code{};
+  std::string error_message{};
+  std::string command{};
+  std::string output{};
+  std::int32_t exit_code{0};
+  std::string summary{};
+  std::string source_branch_id{};
+  std::string source_record_id{};
+  std::size_t compacted_record_count{0};
+};
+}  // namespace journal_wire
+using namespace journal_wire;
 namespace {
 
 constexpr std::int64_t kBusyTimeoutMs = 5000;
@@ -362,27 +387,6 @@ Result<std::string> QueryJournalMode(sqlite3* db) {
 // Canonical JSON-in-column payload. Keeping one tolerant wire shape (all
 // kind-specific fields present) makes schema evolution forward-compatible
 // while preserving every field of every variant exactly.
-struct RecordWire {
-  std::string kind{};
-  std::string text{};
-  std::string reasoning{};
-  std::string reasoning_signature{};
-  std::vector<ToolCallRecord> tool_calls{};
-  std::string tool_call_id{};
-  std::string tool_name{};
-  std::string arguments_json{};
-  bool success{true};
-  std::string content{};
-  std::string error_code{};
-  std::string error_message{};
-  std::string command{};
-  std::string output{};
-  std::int32_t exit_code{0};
-  std::string summary{};
-  std::string source_branch_id{};
-  std::string source_record_id{};
-  std::size_t compacted_record_count{0};
-};
 
 RecordWire ToWire(const ConversationRecord& record) {
   RecordWire wire;

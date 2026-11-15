@@ -18,7 +18,10 @@
 #include <vector>
 
 namespace pike::tools {
-namespace {
+
+// Credential-store wire shapes. Named (not anonymous): glaze's reflection
+// instantiates cross-TU templates over these types, which requires linkage.
+namespace mcp_credentials_wire {
 
 constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
 
@@ -35,6 +38,12 @@ struct CredentialWire {
 struct StoreWire {
   std::vector<CredentialWire> credentials{};
 };
+
+}  // namespace mcp_credentials_wire
+
+namespace {
+
+using namespace mcp_credentials_wire;
 
 McpCredential ToCredential(const CredentialWire& wire) {
   McpCredential credential;
