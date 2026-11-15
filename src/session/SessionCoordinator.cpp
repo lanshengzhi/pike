@@ -80,6 +80,7 @@ struct SessionCoordinator::Impl {
         config(std::move(cfg)),
         state(BuildBase(history)) {
     AttachPipelineObservers();
+    RefreshModelMetadata();
   }
 
   Impl(pike::EventLoop& loop_ref, pike::ai::ProviderAdapter& adapter_ref,
@@ -93,6 +94,7 @@ struct SessionCoordinator::Impl {
         config(std::move(cfg)),
         state(BuildBase(history)) {
     AttachPipelineObservers();
+    RefreshModelMetadata();
   }
 
   // Indirection for the pipeline observer callbacks: they capture this
@@ -143,6 +145,23 @@ struct SessionCoordinator::Impl {
               .text = chunk.text,
           });
         });
+  }
+
+  // Refreshes the metadata that session compaction can read. Adapters that
+  // do not manage models return nullopt, leaving caller-provided defaults.
+  void RefreshModelMetadata() {
+    const std::optional<pike::ai::ModelInfo> info =
+        adapter.ResolveModel(config.model);
+    if (!info.has_value()) {
+      return;
+    }
+    if (config.model.empty()) {
+      config.model = info->id;
+    }
+    config.compaction.context_window_tokens =
+        info->context_window > 0
+            ? static_cast<std::size_t>(info->context_window)
+            : 0;
   }
 
   static ReadModelBase BuildBase(const ConversationHistory& history) {
@@ -326,6 +345,7 @@ struct SessionCoordinator::Impl {
         {.system_prompt = config.system_prompt,
          .model = config.model,
          .max_turns = config.max_turns,
+         .thinking = config.thinking,
          .recovery = config.recovery,
          .compaction = config.compaction,
          .summarizer = config.summarizer,
@@ -371,7 +391,12 @@ struct SessionCoordinator::Impl {
       return Fail(ErrorCode::kInvalidArgument,
                   "cannot switch models during a prompt run");
     }
+    // Validate against the routing adapter before changing the session's
+    // model. Plain adapters accept the id unchanged; a Model Runtime rejects
+    // ids it has no configured endpoint for.
+    PIKE_TRY(adapter.SelectModel(command.model));
     config.model = command.model;
+    RefreshModelMetadata();
     return Ok();
   }
 
@@ -703,6 +728,10 @@ Result<void> SessionCoordinator::Submit(const SessionCommand& command) {
 }
 
 ReadModelBase SessionCoordinator::Snapshot() const { return impl_->state; }
+
+std::optional<pike::ai::ModelInfo> SessionCoordinator::CurrentModelInfo() const {
+  return impl_->adapter.ResolveModel(impl_->config.model);
+}
 
 ReadModelSubscription SessionCoordinator::Subscribe(
     std::size_t queue_capacity,

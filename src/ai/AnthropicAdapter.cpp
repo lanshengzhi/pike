@@ -5,6 +5,7 @@
 
 #include <glaze/glaze.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -12,6 +13,26 @@
 #include <vector>
 
 namespace pike::ai {
+
+std::int32_t AnthropicThinkingBudget(ThinkingLevel level) noexcept {
+  switch (level) {
+    case ThinkingLevel::kOff:
+      return 0;
+    case ThinkingLevel::kMinimal:
+      return kMinThinkingBudgetTokens;
+    case ThinkingLevel::kLow:
+      return 2048;
+    case ThinkingLevel::kMedium:
+      return 4096;
+    case ThinkingLevel::kHigh:
+      return 8192;
+    case ThinkingLevel::kXHigh:
+      return 16384;
+    case ThinkingLevel::kMax:
+      return 32768;
+  }
+  return 0;
+}
 
 // ---- Anthropic Messages API request wire shapes (write-only) ----
 
@@ -57,11 +78,17 @@ struct WireTool {
   glz::raw_json input_schema{};
 };
 
+struct WireThinking {
+  std::string type{"enabled"};
+  std::int64_t budget_tokens{0};
+};
+
 struct WireRequest {
   std::string model{};
   std::int64_t max_tokens{0};
   std::optional<std::string> system{};
   std::optional<double> temperature{};
+  std::optional<WireThinking> thinking{};
   std::vector<WireMessage> messages{};
   std::optional<std::vector<WireTool>> tools{};
   bool stream{true};
@@ -189,8 +216,34 @@ Result<std::string> SerializeAnthropicRequest(const InferenceRequest& request) {
 
   WireRequest wire;
   wire.model = request.model;
-  wire.max_tokens = request.sampling.max_tokens.value_or(kDefaultMaxTokens);
-  if (request.sampling.temperature.has_value()) {
+  std::int64_t max_tokens = request.sampling.max_tokens.value_or(kDefaultMaxTokens);
+  const std::int32_t requested_budget =
+      AnthropicThinkingBudget(request.thinking);
+  if (requested_budget > 0) {
+    std::int64_t budget = requested_budget;
+    if (request.sampling.max_tokens.has_value()) {
+      // Preserve an explicit max_tokens exactly; shrink the budget so the
+      // provider's budget < max_tokens rule holds. If no valid budget
+      // remains, thinking is explicitly downgraded to off.
+      budget = std::min<std::int64_t>(
+          budget, static_cast<std::int64_t>(max_tokens) - 1);
+      if (budget >= kMinThinkingBudgetTokens) {
+        wire.thinking = WireThinking{.budget_tokens = budget};
+      }
+    } else {
+      // No caller limit: keep the existing default when it already leaves
+      // room, otherwise raise it just enough for the mapped budget.
+      if (max_tokens <= budget) {
+        max_tokens = budget + kMinThinkingBudgetTokens;
+      }
+      wire.thinking = WireThinking{.budget_tokens = budget};
+    }
+  }
+  wire.max_tokens = max_tokens;
+  // Anthropic requires temperature=1 when thinking is enabled. Omitting the
+  // field keeps the historical temperature behavior for non-thinking runs
+  // while never sending an invalid combination.
+  if (!wire.thinking.has_value() && request.sampling.temperature.has_value()) {
     wire.temperature = request.sampling.temperature;
   }
 

@@ -152,6 +152,63 @@ TEST_CASE("OpenAiCompatAdapter: streams normalized events over the wire") {
   CHECK(messages[1]["role"].get_string() == "user");
 }
 
+TEST_CASE("OpenAiCompatAdapter: maps unified thinking levels to reasoning_effort") {
+  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kOff).empty());
+  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kMinimal) ==
+        "minimal");
+  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kLow) == "low");
+  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kMedium) ==
+        "medium");
+  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kHigh) ==
+        "high");
+  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kXHigh) ==
+        "high");
+  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kMax) ==
+        "high");
+
+  pike::EventLoop loop;
+  std::string captured_request;
+  LoopbackHttpServer server{loop, [&](std::string_view request) {
+                              captured_request = std::string{request};
+                              return HttpResponseScript{
+                                  .status = 200,
+                                  .headers = {{"Content-Type", "text/event-stream"}},
+                                  .chunks = {"data: {\"choices\":[{\"index\":0,"
+                                             "\"delta\":{},\"finish_reason\":"
+                                             "\"stop\"}]}\n\n"},
+                              };
+                            }};
+  REQUIRE(server.ok());
+  auto created = pike::ai::OpenAiCompatAdapter::Create(
+      loop, {.base_url = server.BaseUrl() + "/v1"});
+  REQUIRE(created.has_value());
+
+  InferenceRequest request = SimpleRequest();
+  request.thinking = pike::ai::ThinkingLevel::kXHigh;
+  request.sampling.temperature = 0.7;
+  request.sampling.max_tokens = 321;
+  REQUIRE(Collect(*created, request).size() == 1);
+
+  glz::generic parsed{};
+  REQUIRE(!static_cast<bool>(
+      glz::read_json(parsed,
+                     captured_request.substr(captured_request.find("\r\n\r\n") + 4))));
+  CHECK(parsed["reasoning_effort"].get_string() == "high");
+  CHECK(parsed["temperature"].get_number() == 0.7);
+  CHECK(parsed["max_tokens"].get_number() == 321.0);
+
+  request.thinking = pike::ai::ThinkingLevel::kOff;
+  captured_request.clear();
+  REQUIRE(Collect(*created, request).size() == 1);
+  glz::generic parsed_without_thinking{};
+  REQUIRE(!static_cast<bool>(
+      glz::read_json(parsed_without_thinking,
+                     captured_request.substr(captured_request.find("\r\n\r\n") + 4))));
+  CHECK(!parsed_without_thinking.contains("reasoning_effort"));
+  CHECK(parsed_without_thinking["temperature"].get_number() == 0.7);
+  CHECK(parsed_without_thinking["max_tokens"].get_number() == 321.0);
+}
+
 TEST_CASE("OpenAiCompatAdapter: reassembles indexed tool-call argument fragments") {
   pike::EventLoop loop;
   LoopbackHttpServer server{loop, [](std::string_view) {

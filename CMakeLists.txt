@@ -73,6 +73,7 @@ add_library(pike_ai STATIC
   src/ai/TraceRecorder.cpp
   src/ai/HttpTransport.cpp
   src/ai/Catalog.cpp
+  src/ai/ModelRuntime.cpp
   src/ai/OpenAiCompatAdapter.cpp
 )
 target_include_directories(pike_ai
@@ -222,6 +223,7 @@ add_executable(pike_tests
   tests/ai/TraceRecorderTest.cpp
   tests/ai/HttpTransportTest.cpp
   tests/ai/CatalogTest.cpp
+  tests/ai/ModelRuntimeTest.cpp
   tests/ai/OpenAiCompatAdapterTest.cpp
   tests/session/ContextCompilerTest.cpp
   tests/session/ConversationHistoryTest.cpp

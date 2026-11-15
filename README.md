@@ -155,13 +155,13 @@ recent. Unknown windows never trigger proactive compaction.
 
 ### Providers
 
-`PIKE_PROVIDER` is required and selects exactly one adapter per process:
+`PIKE_PROVIDER` is required and selects the startup provider mode:
 
 - `mock` — deterministic offline adapter (canned reply, recorded SSE, or scripted failure).
-- `openai` — any OpenAI-compatible endpoint, direct or behind a local router. The adapter appends `/chat/completions` to `base_url` and sends `Authorization: Bearer <key>` when a key is set. With `router: true`, requests also carry `X-Magpie-Session: <session-id>` for upstream session affinity.
-- `anthropic` — native Messages API streaming. Configured only through environment variables (`PIKE_API_KEY` / `ANTHROPIC_API_KEY`, `PIKE_MODEL` / `ANTHROPIC_MODEL`, optional `PIKE_BASE_URL` / `ANTHROPIC_BASE_URL`); it does not read `models.json`.
+- `openai` — builds an in-process Model Runtime over every catalog endpoint. Each OpenAI-compatible endpoint appends `/chat/completions` to `base_url` and sends `Authorization: Bearer <key>` when a key is set. With `router: true`, requests also carry `X-Magpie-Session: <session-id>` for upstream session affinity. When `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL` are also set, the same runtime registers that Anthropic endpoint too.
+- `anthropic` — native Messages API streaming. Configured through environment variables (`PIKE_API_KEY` / `ANTHROPIC_API_KEY`, `PIKE_MODEL` / `ANTHROPIC_MODEL`, optional `PIKE_BASE_URL` / `ANTHROPIC_BASE_URL`); it does not read `models.json`.
 
-The TUI `/model` command changes the model id sent on the next request; it does not rebuild the adapter or its base URL.
+The TUI `/model` command validates the id against the Model Runtime and routes subsequent requests to that model's endpoint and provider. A model id that is not configured is rejected instead of being sent to the previous endpoint.
 
 ### `models.json`
 
@@ -175,18 +175,33 @@ Location: `$XDG_CONFIG_HOME/pike/models.json` (default `~/.config/pike/models.js
       "id": "local-router",
       "base_url": "http://127.0.0.1:1234/v1",
       "router": true,
-      "api_key_env": "PIKE_API_KEY"
+      "api_key_env": "PIKE_API_KEY",
+      "context_window": 128000,
+      "max_output": 16384,
+      "reasoning": "high"
     },
     {
       "id": "gpt-4o-mini",
       "base_url": "https://api.openai.com/v1",
       "api_key_env": "OPENAI_API_KEY"
+    },
+    {
+      "id": "claude-sonnet",
+      "api": "anthropic",
+      "base_url": "https://api.anthropic.com",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "context_window": 200000,
+      "max_output": 64000,
+      "reasoning": "high"
     }
   ]
 }
 ```
 
 - `id` and `base_url` are required.
+- `api` is `openai` (default) or `anthropic`; `provider` is accepted as an alias.
+- `context_window` / `max_output` describe the model limits exposed to session compaction.
+- `reasoning` is the highest supported unified thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), and `thinking_format` optionally overrides the wire mapping (`openai_effort` or `anthropic_budget`).
 - Use `api_key_env` to read a key from the environment, or `api_key` to inline one.
 - `PIKE_BASE_URL` / `PIKE_ROUTER_URL` inject additional endpoints at load time; `PIKE_MODEL` sets the default model and wins over `default_model`.
 - Check the result with `pike models` (the default endpoint is marked with `*`).
@@ -238,7 +253,10 @@ Location: `$XDG_CONFIG_HOME/pike/mcp.json`, or the path in `PIKE_MCP_CONFIG` (a 
 | `PIKE_API_KEY` | Bearer key for `openai`; fallback key for `anthropic` |
 | `PIKE_BASE_URL` | Direct OpenAI-compatible base URL, or Anthropic base URL override |
 | `PIKE_ROUTER_URL` | Register a router endpoint (`router: true` semantics) |
-| `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL` | Anthropic fallbacks |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL` | Anthropic fallbacks; with `PIKE_PROVIDER=openai`, a complete key+model pair also registers an Anthropic route alongside the catalog |
+| `PIKE_THINKING_MAX` / `PIKE_REASONING_MAX` | Highest unified thinking level advertised for env-discovered endpoints (`off` by default) |
+| `PIKE_THINKING_DOWNGRADE` | `1` clamps an unsupported level to the model ceiling; `0` rejects it |
+| `PIKE_CONTEXT_WINDOW`, `PIKE_MAX_OUTPUT` | Model limits for the explicit `PIKE_PROVIDER=anthropic` route |
 | `PIKE_WORKSPACE` | Workspace root for tools (default: current directory) |
 | `PIKE_MCP_CONFIG` | Explicit `mcp.json` path |
 | `PIKE_MCP_CREDENTIALS` | MCP credential store path |

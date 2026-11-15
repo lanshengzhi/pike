@@ -415,6 +415,7 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
     request.system = config_.system_prompt;
     request.messages = transcript;
     request.tools = pipeline_.ToolSchemas();
+    request.thinking = config_.thinking;
 
     std::string turn_text;
     std::string turn_reasoning;

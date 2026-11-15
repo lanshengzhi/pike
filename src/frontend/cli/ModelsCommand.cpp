@@ -34,7 +34,7 @@ int RunModelsCommand() {
   if (catalog->models.empty()) {
     WriteStderr("No models configured. Add entries to "
                 "$XDG_CONFIG_HOME/pike/models.json or set PIKE_BASE_URL / "
-                "PIKE_ROUTER_URL.");
+                "PIKE_ROUTER_URL / ANTHROPIC_API_KEY+ANTHROPIC_MODEL.");
     return 0;
   }
 

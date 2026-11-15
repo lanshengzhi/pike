@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/ai/ModelInfo.hpp"
 #include "pike/session/CompactionPlanner.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
@@ -109,6 +110,9 @@ class SessionCoordinator {
   struct Config {
     std::string system_prompt{};
     std::string model{};
+    // Unified thinking level for Prompt Run requests. The routing adapter
+    // clamps it to the active model's capability before dispatch.
+    pike::ai::ThinkingLevel thinking{pike::ai::ThinkingLevel::kOff};
     // Optional safety bound on model requests per Prompt Run. Empty (the
     // default) sets no bound, so long tool chains and queued-message
     // continuations are not artificially cut short; interrupt remains the user
@@ -160,6 +164,11 @@ class SessionCoordinator {
 
   // Current complete Base snapshot (the same value a new observer receives).
   [[nodiscard]] ReadModelBase Snapshot() const;
+
+  // Metadata for the active model when the adapter is a routing runtime.
+  // CompactionPlanner::Config::context_window_tokens is refreshed whenever
+  // SwitchModel succeeds.
+  [[nodiscard]] std::optional<pike::ai::ModelInfo> CurrentModelInfo() const;
 
   // Subscribes to the stream. `queue_capacity` bounds the queued patch
   // backlog (0 uses Config::subscription_capacity); `live` optionally

@@ -141,11 +141,17 @@ struct ReadMessage {
   std::optional<std::vector<ReadBlock>> blocks{};
 };
 
+struct ReadThinking {
+  std::optional<std::string> type{};
+  std::optional<std::int64_t> budget_tokens{};
+};
+
 struct ReadRequest {
   std::string model{};
   std::int64_t max_tokens{0};
   std::optional<std::string> system{};
   std::optional<double> temperature{};
+  std::optional<ReadThinking> thinking{};
   bool stream{false};
   std::vector<ReadMessage> messages{};
 };
@@ -186,6 +192,21 @@ pike::Result<ReadRequest> ParsePayload(const std::string& payload) {
   }
   if (const auto it = obj.find("stream"); it != obj.end() && it->second.is_boolean()) {
     out.stream = it->second.template get<bool>();
+  }
+  if (const auto it = obj.find("thinking");
+      it != obj.end() && it->second.is_object()) {
+    ReadThinking thinking;
+    const auto& thinking_obj = it->second.get_object();
+    if (const auto type_it = thinking_obj.find("type");
+        type_it != thinking_obj.end() && type_it->second.is_string()) {
+      thinking.type = type_it->second.template as<std::string>();
+    }
+    if (const auto budget_it = thinking_obj.find("budget_tokens");
+        budget_it != thinking_obj.end() && budget_it->second.is_number()) {
+      thinking.budget_tokens = static_cast<std::int64_t>(
+          budget_it->second.template as<double>());
+    }
+    out.thinking = std::move(thinking);
   }
 
   const auto messages_it = obj.find("messages");
@@ -334,6 +355,68 @@ TEST_CASE("SerializeAnthropicRequest: plain-text histories and defaults") {
   CHECK(parsed->messages[1].role == "assistant");
   REQUIRE(parsed->messages[1].text_content.has_value());
   CHECK(*parsed->messages[1].text_content == "Hello!");
+}
+
+TEST_CASE("SerializeAnthropicRequest: thinking levels map to valid budgets") {
+  SUBCASE("a medium request raises the default max_tokens above its budget") {
+    InferenceRequest request;
+    request.model = "claude-mock-1";
+    request.messages = {
+        ModelMessage{.role = MessageRole::kUser, .content = "Hi"},
+    };
+    request.sampling.temperature = 0.2;
+    request.thinking = pike::ai::ThinkingLevel::kMedium;
+
+    const auto payload = pike::ai::SerializeAnthropicRequest(request);
+    REQUIRE(payload.has_value());
+    const auto parsed = ParsePayload(*payload);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->thinking.has_value());
+    CHECK(parsed->thinking->type == std::optional<std::string>{"enabled"});
+    CHECK(parsed->thinking->budget_tokens == std::optional<std::int64_t>{4096});
+    CHECK(parsed->max_tokens > 4096);
+    // Anthropic requires temperature=1 with thinking; the field is omitted
+    // rather than sending an invalid combination.
+    CHECK(!parsed->temperature.has_value());
+  }
+
+  SUBCASE("an explicit max_tokens is preserved and the budget shrinks") {
+    InferenceRequest request;
+    request.model = "claude-mock-1";
+    request.messages = {
+        ModelMessage{.role = MessageRole::kUser, .content = "Hi"},
+    };
+    request.sampling.max_tokens = 4096;
+    request.thinking = pike::ai::ThinkingLevel::kHigh;
+
+    const auto payload = pike::ai::SerializeAnthropicRequest(request);
+    REQUIRE(payload.has_value());
+    const auto parsed = ParsePayload(*payload);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->max_tokens == 4096);
+    CHECK(parsed->thinking.has_value());
+    CHECK(parsed->thinking->budget_tokens ==
+          std::optional<std::int64_t>{4095});
+  }
+
+  SUBCASE("thinking is dropped when max_tokens cannot exceed a valid budget") {
+    InferenceRequest request;
+    request.model = "claude-mock-1";
+    request.messages = {
+        ModelMessage{.role = MessageRole::kUser, .content = "Hi"},
+    };
+    request.sampling.max_tokens = 1024;
+    request.sampling.temperature = 0.3;
+    request.thinking = pike::ai::ThinkingLevel::kHigh;
+
+    const auto payload = pike::ai::SerializeAnthropicRequest(request);
+    REQUIRE(payload.has_value());
+    const auto parsed = ParsePayload(*payload);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->max_tokens == 1024);
+    CHECK(!parsed->thinking.has_value());
+    CHECK(parsed->temperature == std::optional<double>{0.3});
+  }
 }
 
 TEST_CASE("SerializeAnthropicRequest: thinking blocks carry their signature") {

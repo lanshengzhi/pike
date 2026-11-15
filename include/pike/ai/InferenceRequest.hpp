@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/ai/ModelMessage.hpp"
+#include "pike/ai/Thinking.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -33,6 +34,9 @@ struct InferenceRequest {
   // Tool descriptors advertised for this request; empty when the run is
   // tool-less.
   std::vector<ToolSchema> tools{};
+  // Unified thinking level. The Model Runtime lowers this to the routed
+  // model's capability before dispatch; adapters only translate the level.
+  ThinkingLevel thinking{ThinkingLevel::kOff};
 };
 
 }  // namespace pike::ai

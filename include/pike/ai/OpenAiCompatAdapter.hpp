@@ -3,6 +3,7 @@
 #include <chrono>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "pike/ai/HttpTransport.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
@@ -10,6 +11,12 @@
 #include "pike/support/Result.hpp"
 
 namespace pike::ai {
+
+// Conservative mapping from the unified level to the Chat Completions
+// `reasoning_effort` enum. kOff yields an empty view (omit the field);
+// xhigh/max lower to "high" because Chat Completions has no higher value.
+[[nodiscard]] std::string_view OpenAiReasoningEffort(
+    ThinkingLevel level) noexcept;
 
 // Provider Adapter for OpenAI-compatible Chat Completions endpoints: direct
 // (api.openai.com, vLLM, OpenRouter, ...) or a Local LLM Router such as
@@ -49,6 +56,13 @@ class OpenAiCompatAdapter final : public ProviderAdapter {
 
   [[nodiscard]] static pike::Result<OpenAiCompatAdapter> Create(
       pike::EventLoop& loop, Config config);
+
+  // Creates an adapter that shares a caller-owned transport. The transport
+  // must outlive the adapter. The Model Runtime uses this overload so all
+  // live endpoints (and MCP HTTP clients) share one PIKE_TRACE stream.
+  [[nodiscard]] static pike::Result<OpenAiCompatAdapter> Create(
+      pike::EventLoop& loop, HttpTransport& transport, Config config);
+
   ~OpenAiCompatAdapter() override;
   OpenAiCompatAdapter(const OpenAiCompatAdapter&) = delete;
   OpenAiCompatAdapter& operator=(const OpenAiCompatAdapter&) = delete;

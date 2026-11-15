@@ -248,3 +248,84 @@ TEST_CASE("Catalog: ResolveEndpoint picks the requested, then default model") {
   catalog.default_model.clear();
   CHECK(pike::ai::ResolveEndpoint(catalog, "")->id == "first");
 }
+
+TEST_CASE("Catalog: model metadata and env Anthropic endpoints register together") {
+  const std::string xdg = MakeTempDir();
+  const std::string pike_dir = xdg + "/pike";
+  REQUIRE(mkdir(pike_dir.c_str(), 0700) == 0);
+  WriteFile(pike_dir + "/models.json", R"json({
+    "default_model": "oa-reasoning",
+    "models": [
+      {"id": "oa-reasoning", "base_url": "https://openai.example/v1",
+       "context_window": 128000, "max_output": 16384,
+       "reasoning": "high"},
+      {"id": "claude-file", "base_url": "https://anthropic.example",
+       "api": "anthropic", "api_key": "sk-file",
+       "context_window": 200000, "max_output": 64000,
+       "reasoning": "medium"}
+    ]
+  })json");
+
+  EnvGuard xdg_guard("XDG_CONFIG_HOME", xdg);
+  EnvGuard base_url_guard("PIKE_BASE_URL");
+  EnvGuard router_guard("PIKE_ROUTER_URL");
+  EnvGuard model_guard("PIKE_MODEL");
+  EnvGuard anthropic_key_guard("ANTHROPIC_API_KEY", "sk-ant-env");
+  EnvGuard anthropic_model_guard("ANTHROPIC_MODEL", "claude-env");
+  EnvGuard anthropic_base_guard("ANTHROPIC_BASE_URL", "http://127.0.0.1:7777");
+  EnvGuard thinking_guard("PIKE_THINKING_MAX", "xhigh");
+
+  const auto catalog = pike::ai::LoadCatalog();
+  REQUIRE(catalog.has_value());
+  REQUIRE(catalog->models.size() == 3);
+
+  const auto* openai = FindById(*catalog, "oa-reasoning");
+  REQUIRE(openai != nullptr);
+  CHECK(openai->api == pike::ai::ModelApi::kOpenAiCompat);
+  CHECK(openai->context_window == 128000);
+  CHECK(openai->max_output == 16384);
+  CHECK(openai->thinking.max_level == pike::ai::ThinkingLevel::kHigh);
+  CHECK(openai->thinking.wire_format ==
+        pike::ai::ThinkingWireFormat::kOpenAiEffort);
+
+  const auto* anthropic_file = FindById(*catalog, "claude-file");
+  REQUIRE(anthropic_file != nullptr);
+  CHECK(anthropic_file->api == pike::ai::ModelApi::kAnthropic);
+  CHECK(anthropic_file->api_key == "sk-file");
+  CHECK(anthropic_file->thinking.max_level ==
+        pike::ai::ThinkingLevel::kMedium);
+  CHECK(anthropic_file->thinking.wire_format ==
+        pike::ai::ThinkingWireFormat::kAnthropicBudget);
+
+  const auto* anthropic_env = FindById(*catalog, "claude-env");
+  REQUIRE(anthropic_env != nullptr);
+  CHECK(anthropic_env->api == pike::ai::ModelApi::kAnthropic);
+  CHECK(anthropic_env->base_url == "http://127.0.0.1:7777");
+  CHECK(anthropic_env->api_key == "sk-ant-env");
+  CHECK(anthropic_env->api_key_env == "ANTHROPIC_API_KEY");
+  CHECK(anthropic_env->thinking.max_level ==
+        pike::ai::ThinkingLevel::kXHigh);
+  CHECK(anthropic_env->thinking.wire_format ==
+        pike::ai::ThinkingWireFormat::kAnthropicBudget);
+}
+
+TEST_CASE("Catalog: invalid thinking metadata fails with kInvalidArgument") {
+  const std::string xdg = MakeTempDir();
+  const std::string pike_dir = xdg + "/pike";
+  REQUIRE(mkdir(pike_dir.c_str(), 0700) == 0);
+  EnvGuard xdg_guard("XDG_CONFIG_HOME", xdg);
+  EnvGuard base_url_guard("PIKE_BASE_URL");
+  EnvGuard router_guard("PIKE_ROUTER_URL");
+  EnvGuard model_guard("PIKE_MODEL");
+  EnvGuard anthropic_key_guard("ANTHROPIC_API_KEY");
+  EnvGuard anthropic_model_guard("ANTHROPIC_MODEL");
+
+  WriteFile(pike_dir + "/models.json", R"json({
+    "models": [{"id": "bad", "base_url": "http://x/v1",
+                "reasoning": "turbo"}]
+  })json");
+  const auto catalog = pike::ai::LoadCatalog();
+  REQUIRE(!catalog.has_value());
+  CHECK(catalog.error().code == pike::ErrorCode::kInvalidArgument);
+  CHECK(catalog.error().message.find("reasoning") != std::string::npos);
+}

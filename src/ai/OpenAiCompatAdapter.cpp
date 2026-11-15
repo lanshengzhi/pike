@@ -28,6 +28,24 @@ namespace pike::ai {
 // https://github.com/yetone/magpie/blob/main/docs/subsystems/gateway-sessions.md
 constexpr std::string_view kSessionAffinityHeader = "X-Magpie-Session";
 
+std::string_view OpenAiReasoningEffort(ThinkingLevel level) noexcept {
+  switch (level) {
+    case ThinkingLevel::kOff:
+      return {};
+    case ThinkingLevel::kMinimal:
+      return "minimal";
+    case ThinkingLevel::kLow:
+      return "low";
+    case ThinkingLevel::kMedium:
+      return "medium";
+    case ThinkingLevel::kHigh:
+    case ThinkingLevel::kXHigh:
+    case ThinkingLevel::kMax:
+      return "high";
+  }
+  return {};
+}
+
 std::string_view RoleName(MessageRole role) {
   switch (role) {
     case MessageRole::kSystem:
@@ -85,6 +103,7 @@ struct WireRequestBody {
   WireStreamOptions stream_options{};
   std::optional<double> temperature{};
   std::optional<std::int32_t> max_tokens{};
+  std::optional<std::string> reasoning_effort{};
   std::optional<std::vector<WireTool>> tools{};
 };
 
@@ -133,6 +152,10 @@ Result<std::string> BuildRequestBody(const InferenceRequest& request) {
   }
   body.temperature = request.sampling.temperature;
   body.max_tokens = request.sampling.max_tokens;
+  const std::string_view effort = OpenAiReasoningEffort(request.thinking);
+  if (!effort.empty()) {
+    body.reasoning_effort = std::string{effort};
+  }
 
   if (!request.tools.empty()) {
     body.tools.emplace();
@@ -294,11 +317,18 @@ struct StreamState {
 
 struct OpenAiCompatAdapter::Impl {
   Impl(pike::EventLoop& loop_ref, Config cfg, HttpTransport transport_ref)
-      : loop(loop_ref), config(std::move(cfg)), transport(std::move(transport_ref)) {}
+      : loop(loop_ref),
+        config(std::move(cfg)),
+        owned_transport(std::move(transport_ref)),
+        transport(&*owned_transport) {}
+
+  Impl(pike::EventLoop& loop_ref, Config cfg, HttpTransport* transport_ref)
+      : loop(loop_ref), config(std::move(cfg)), transport(transport_ref) {}
 
   pike::EventLoop& loop;
   Config config;
-  HttpTransport transport;
+  std::optional<HttpTransport> owned_transport{};
+  HttpTransport* transport{nullptr};
   std::optional<pike::OpId> active_op{};
 };
 
@@ -315,6 +345,18 @@ Result<OpenAiCompatAdapter> OpenAiCompatAdapter::Create(pike::EventLoop& loop,
   return adapter;
 }
 
+Result<OpenAiCompatAdapter> OpenAiCompatAdapter::Create(
+    pike::EventLoop& loop, HttpTransport& transport, Config config) {
+  if (config.base_url.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "OpenAiCompatAdapter requires a non-empty base_url");
+  }
+  OpenAiCompatAdapter adapter;
+  adapter.impl_ =
+      std::make_unique<Impl>(loop, std::move(config), &transport);
+  return adapter;
+}
+
 OpenAiCompatAdapter::~OpenAiCompatAdapter() = default;
 OpenAiCompatAdapter::OpenAiCompatAdapter(OpenAiCompatAdapter&& other) noexcept =
     default;
@@ -322,14 +364,14 @@ OpenAiCompatAdapter& OpenAiCompatAdapter::operator=(
     OpenAiCompatAdapter&& other) noexcept = default;
 
 bool OpenAiCompatAdapter::Tracing() const noexcept {
-  return impl_->transport.Tracing();
+  return impl_->transport->Tracing();
 }
 
 bool OpenAiCompatAdapter::CancelActive() {
   if (!impl_->active_op.has_value()) {
     return false;
   }
-  return impl_->transport.Cancel(*impl_->active_op);
+  return impl_->transport->Cancel(*impl_->active_op);
 }
 
 void OpenAiCompatAdapter::SetSessionAffinity(std::string_view session_id) {
@@ -397,8 +439,9 @@ Result<void> OpenAiCompatAdapter::Stream(const InferenceRequest& request,
     state->transfer = result;
   };
 
-  PIKE_ASSIGN_OR_RETURN(pike::OpId op,
-                        impl.transport.Start(std::move(http), std::move(handlers)));
+  PIKE_ASSIGN_OR_RETURN(
+      pike::OpId op,
+      impl.transport->Start(std::move(http), std::move(handlers)));
 
   impl.active_op = op;
   // The transport enforces total_timeout itself; the pump deadline is a
@@ -408,7 +451,7 @@ Result<void> OpenAiCompatAdapter::Stream(const InferenceRequest& request,
   const Status pump = impl.loop.RunUntil(op, deadline);
   impl.active_op.reset();
   if (!pump.has_value()) {
-    (void)impl.transport.Cancel(op);
+    (void)impl.transport->Cancel(op);
     Error err = pump.error();
     err.PushFrame(std::source_location::current());
     return std::unexpected(std::move(err));

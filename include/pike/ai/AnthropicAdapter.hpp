@@ -24,10 +24,22 @@ namespace pike::ai {
 //     dropped so the next turn cannot fail with HTTP 400; a message left
 //     with no replayable content at all fails with kInvalidArgument.
 //   - "max_tokens" is required by Anthropic: SamplingParameters::max_tokens
-//     when set, else kDefaultMaxTokens.
+//     when set, else kDefaultMaxTokens. Extended thinking is enabled only when
+//     a non-off ThinkingLevel is present and max_tokens can exceed a valid
+//     budget; a positive budget is used as-is, and when no explicit
+//     max_tokens was supplied the default is raised to keep
+//     budget < max_tokens. Anthropic requires temperature=1 with thinking, so
+//     a configured temperature is omitted whenever thinking is emitted.
 // ToolUseBlock::input_json is validated as a JSON object and embedded
 // verbatim; structurally invalid requests fail with kInvalidArgument.
 inline constexpr std::int32_t kDefaultMaxTokens = 4096;
+inline constexpr std::int32_t kMinThinkingBudgetTokens = 1024;
+
+// Conservative token budget for one unified level. Anthropic only exposes an
+// enabled/disabled switch plus budget_tokens, so higher levels map to larger
+// budgets. kOff returns 0.
+[[nodiscard]] std::int32_t AnthropicThinkingBudget(
+    ThinkingLevel level) noexcept;
 
 [[nodiscard]] pike::Result<std::string> SerializeAnthropicRequest(
     const InferenceRequest& request);

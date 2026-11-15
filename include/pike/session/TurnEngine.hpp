@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/ai/ModelMessage.hpp"
+#include "pike/ai/Thinking.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/session/CompactionPlanner.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -104,6 +105,8 @@ class TurnEngine {
     // request counts (including those that carry an injected queued message)
     // and exceeding the bound fails kInternal.
     std::optional<std::size_t> max_turns{};
+    // Unified thinking level for every model request in this run.
+    pike::ai::ThinkingLevel thinking{pike::ai::ThinkingLevel::kOff};
     // Structured retry/compaction budgets and reactor backoff policy.
     RecoveryPolicy::Config recovery{};
     CompactionPlanner::Config compaction{};
