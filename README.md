@@ -144,9 +144,7 @@ The TUI renders the editor, status bar, and live tool cards in place while final
 | `Ctrl+U` / `Ctrl+W` | Erase to the start of the line / delete the previous word |
 | `←` `→`, `Home`, `End`, `Backspace`, `Delete` | UTF-8 aware cursor editing |
 
-The editor is multi-line and scrolls with the caret, so long prompts stay editable inside a fixed bottom region. `Enter` submits the whole buffer; `Ctrl+J` (and `Shift+Enter` on terminals that report it) inserts a line break instead.
-
-Submitting while a turn is running is rejected with `a run is active; Esc/Ctrl+C interrupts`. The session core itself already accepts such messages as Steering/Follow-Up messages (see [Run lifecycle and message queue](#run-lifecycle-and-message-queue)); the TUI surface for that queue is not wired up yet.
+The editor is multi-line and scrolls with the caret, so long prompts stay editable inside a fixed bottom region. When idle, `Enter` submits the whole buffer; `Ctrl+J` (and `Shift+Enter` on terminals that report it) inserts a line break instead. While a run is active, `Enter` queues a Steering message and `Alt+Enter` queues a Follow-Up message; both are delivered by the session core at the next valid boundary. Slash commands and `!shell` remain idle-only. Queued-message review and `Alt+Up` restoration are not implemented yet.
 
 ### Input history and completion
 
