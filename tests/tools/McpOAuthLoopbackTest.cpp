@@ -57,8 +57,11 @@ struct Browser {
     REQUIRE(started.has_value());
   }
 
-  CurlDriver driver;
+  // Driver callbacks reference responses, including while CurlDriver's
+  // destructor settles outstanding transfers. Declare responses first so the
+  // driver is destroyed first and the referenced storage remains alive.
   std::vector<BrowserResponse> responses{};
+  CurlDriver driver;
 };
 
 std::string QueryEscape(std::string_view text) {
