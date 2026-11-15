@@ -53,6 +53,10 @@ struct SessionCoordinator::Impl {
   struct Subscriber {
     std::uint64_t id{0};
     std::size_t capacity{64};
+    // Revision already represented by the Base/Patches delivered to this
+    // subscriber. A reentrant subscription starts at the current Base and
+    // must not receive an older or duplicate patch from the pending outbox.
+    std::uint64_t notified_revision{0};
     std::vector<ReadModelEvent> pending{};
     bool overflowed{false};
     std::function<void(const ReadModelEvent&)> live{};
@@ -182,24 +186,29 @@ struct SessionCoordinator::Impl {
   }
 
   void Notify(const ReadModelPatch& patch) {
-    // A live observer may subscribe reentrantly; the new subscriber already
-    // received a Base containing this patch, so only existing subscribers
-    // see the Patch itself.
-    const std::size_t existing_subscribers = subscribers.size();
-    for (std::size_t i = 0; i < existing_subscribers; ++i) {
-      Subscriber& subscriber = *subscribers[i];
-      if (subscriber.live) {
-        subscriber.live(ReadModelEvent{patch});
-      }
-      if (subscriber.overflowed) {
+    // The subscriber set may change reentrantly. Revision filtering, rather
+    // than a snapshot of its size, prevents a new subscriber from receiving a
+    // patch already included in its initial Base (or an older queued patch).
+    for (std::size_t i = 0; i < subscribers.size(); ++i) {
+      // The pointee stays stable if a live callback appends a subscriber and
+      // reallocates the unique_ptr vector; re-read the vector on each index.
+      Subscriber* subscriber = subscribers[i].get();
+      if (patch.revision <= subscriber->notified_revision) {
         continue;
       }
-      if (subscriber.pending.size() >= subscriber.capacity) {
-        subscriber.pending.clear();
-        subscriber.overflowed = true;
+      subscriber->notified_revision = patch.revision;
+      if (subscriber->live) {
+        subscriber->live(ReadModelEvent{patch});
+      }
+      if (subscriber->overflowed) {
         continue;
       }
-      subscriber.pending.push_back(ReadModelEvent{patch});
+      if (subscriber->pending.size() >= subscriber->capacity) {
+        subscriber->pending.clear();
+        subscriber->overflowed = true;
+        continue;
+      }
+      subscriber->pending.push_back(ReadModelEvent{patch});
     }
   }
 
@@ -531,6 +540,7 @@ struct SessionCoordinator::Impl {
       subscriber->capacity = 1;
     }
     subscriber->live = std::move(live);
+    subscriber->notified_revision = state.revision;
     const ReadModelEvent initial = ReadModelEvent{state};
     if (subscriber->live) {
       subscriber->live(initial);
@@ -550,6 +560,7 @@ struct SessionCoordinator::Impl {
       if (subscriber.overflowed) {
         subscriber.overflowed = false;
         subscriber.pending.clear();
+        subscriber.notified_revision = state.revision;
         return {ReadModelEvent{state}};
       }
       std::vector<ReadModelEvent> drained = std::move(subscriber.pending);

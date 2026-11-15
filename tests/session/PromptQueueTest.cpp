@@ -687,3 +687,55 @@ TEST_CASE("PromptQueue: an injected message is journaled and replays on resume")
 
   DrainPatches(live);
 }
+
+TEST_CASE("PromptQueue: reentrant subscriptions do not replay a revision twice") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {TextDelta{.text = "first"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+      MockTurn{.events = {TextDelta{.text = "second"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  pike::session::ConversationHistory history{"s-reentrant-subscribe"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
+
+  std::optional<pike::session::ReadModelSubscription> late;
+  bool subscribed = false;
+  auto existing = coordinator.Subscribe(
+      512, [&](const ReadModelEvent& event) {
+        const auto* patch = std::get_if<ReadModelPatch>(&event);
+        if (patch == nullptr || subscribed ||
+            !std::holds_alternative<pike::session::PromptAdmitted>(
+                patch->payload)) {
+          return;
+        }
+        subscribed = true;
+        // PromptAdmitted is rev1. This nested queue patch is rev2, and the
+        // late subscriber's Base already contains rev2. The outbox must not
+        // subsequently deliver rev2 to that subscriber a second time.
+        REQUIRE(coordinator
+                    .Submit(SessionCommand{SubmitPrompt{.prompt = "queued"}})
+                    .has_value());
+        late.emplace(coordinator.Subscribe(512));
+      });
+
+  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+  REQUIRE(subscribed);
+  REQUIRE(late.has_value());
+
+  ReadModelBase initial;
+  const std::vector<ReadModelPatch> patches =
+      DrainPatches(*late, &initial);
+  CHECK(initial.revision == 2);
+  REQUIRE(!patches.empty());
+  CHECK(patches.front().revision == initial.revision + 1);
+  const auto applied = ApplyReadModelPatches(initial, patches);
+  REQUIRE(applied.has_value());
+  CHECK(*applied == coordinator.Snapshot());
+}
