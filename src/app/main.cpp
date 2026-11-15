@@ -95,14 +95,14 @@ int main(int argc, char** argv) {
       }
 
       if (prompts->empty()) {
-        if (!resume_session_id.empty()) {
-          std::fprintf(stderr, "Error: --resume requires --print\n");
-          return 2;
-        }
         if (print_mode) {
           std::fprintf(stderr,
                        "Error: no prompt provided; pass prompt text, pipe "
                        "stdin, or use --help\n");
+          return 2;
+        }
+        if (!resume_session_id.empty()) {
+          std::fprintf(stderr, "Error: --resume requires --print\n");
           return 2;
         }
         // Implicit non-TTY invocation with no prompt keeps the historical

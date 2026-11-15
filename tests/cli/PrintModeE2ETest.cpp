@@ -365,6 +365,12 @@ TEST_CASE("Print input: @files fold into the first prompt and empty input yields
   REQUIRE(empty.has_value());
   CHECK(empty->empty());
 
+  const std::vector<std::string> whitespace_prompt{" \n\t"};
+  const auto whitespace =
+      pike::cli::BuildPrintPrompts(whitespace_prompt, "");
+  REQUIRE(whitespace.has_value());
+  CHECK(whitespace->empty());
+
   const std::vector<std::string> missing{"@/nonexistent/pike-print-file"};
   const auto failed = pike::cli::BuildPrintPrompts(missing, "");
   REQUIRE(!failed.has_value());

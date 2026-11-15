@@ -98,7 +98,7 @@ Result<std::vector<std::string>> BuildPrintPrompts(
   std::vector<std::string> messages;
   std::vector<std::string> file_paths;
   for (const std::string& positional : positionals) {
-    if (positional.empty()) {
+    if (!HasNonWhitespace(positional)) {
       continue;
     }
     if (positional.front() == '@') {
