@@ -16,7 +16,7 @@ It is built around **Agentic Ergonomics**: interfaces narrow enough that an agen
 - **Workspace tools with real guards.** `read_file`, `write_file`, `edit_file`, `bash`, and an embedded QuickJS-ng `codemode` sandbox. Paths are confined to the workspace (including symlink escapes), authorization is re-checked before every mutation, read-only tool groups run concurrently, and mutating tools stay in strict request order.
 - **MCP on both transports.** `stdio` JSON-RPC servers and Streamable-HTTP servers register their tools as `mcp__<server>__<tool>`, with a POSIX loopback OAuth flow and a credential store.
 - **Durable, branched sessions.** Records are ordered in SQLite WAL, the history is an in-memory tree, and `--resume` / `--fork` reopen or branch any earlier point without leaking sibling branches into the model context.
-- **Structured recovery.** `RecoveryPolicy` retries transient failures with bounded exponential backoff (honoring `retry_after_ms`) and runs LLM summarization compaction on context overflow.
+- **Structured recovery.** `RecoveryPolicy` retries transient failures with bounded exponential backoff (honoring `retry_after_ms`). `CompactionPlanner` runs LLM summarization on context overflow or when a configured context-window threshold is crossed, replaces only the old prefix, and keeps recent records (including complete tool-call/tool-result pairs).
 - **Two frontends, one state stream.** Print mode and the interactive TUI both consume only `SessionCommand` input and a versioned `ReadModel` (`Base` + `Patch`) output. The TUI commits finalized blocks to native terminal scrollback and redraws only the active bottom region.
 - **Offline verification loop.** A single `doctest` binary covers unit, protocol-replay, PTY, and end-to-end CLI/TUI seams with no API keys or external daemons.
 
@@ -111,7 +111,7 @@ The TUI renders the editor, status bar, and live tool cards in place while final
 | `/model <id>` | Switch the model id |
 | `/session` | Open the session selector (includes "+ new session") |
 | `/session <id>` | Switch to a persisted session |
-| `/compact` | Record a compaction boundary for the active branch |
+| `/compact` | Summarize the active branch through the model and keep recent records |
 | `/clear` | Close the session and start a fresh one |
 | `/help` | Show the command hint in the status bar |
 | `/exit`, `/quit` | Exit |
@@ -130,6 +130,28 @@ The TUI renders the editor, status bar, and live tool cards in place while final
 Submitting while a turn is running is rejected with `a run is active; Esc/Ctrl+C interrupts`. The session core itself already accepts such messages as Steering/Follow-Up messages (see [Run lifecycle and message queue](#run-lifecycle-and-message-queue)); the TUI surface for that queue is not wired up yet.
 
 ## Configuration
+
+### Compaction
+
+`CompactionPlanner::Config` (reachable from both `TurnEngine::Config::compaction`
+and `SessionCoordinator::Config::compaction`) controls context compaction:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Enable automatic compaction (threshold and overflow); manual `/compact` still works |
+| `context_window_tokens` | `0` | Model context window; `0` means unknown and disables proactive threshold checks |
+| `reserve_tokens` | `16384` | Free-token margin below the window that starts proactive compaction |
+| `keep_recent_tokens` | `20000` | Estimated tokens of the recent suffix kept verbatim |
+| `max_proactive_compactions` | `2` | Proactive compactions allowed per Prompt Run |
+| `max_record_bytes` | `4096` | Per-record cap in the summarization digest |
+| `max_digest_bytes` | `32768` | Total digest cap; older records fall out first |
+| `max_summary_bytes` | `8192` | Final summary ceiling |
+| `token_estimator` | chars/4 | Optional model-runtime tokenizer hook |
+
+Proactive checks run before a new prompt and after tool results, immediately
+before the next model request. Reactive `ContextLengthExceeded` recovery still
+runs afterwards and forces progress when the heuristic considers everything
+recent. Unknown windows never trigger proactive compaction.
 
 ### Providers
 
@@ -338,7 +360,7 @@ docs/                  ADRs and agent-facing process docs
 - **Linux only.** Windows and macOS are out of scope; the core targets `epoll` and POSIX primitives directly.
 - **No packaging.** No `install` rules, containers, or release artifacts yet.
 - **One adapter kind per process.** `/model` switches the model id, not the transport or base URL.
-- **Reactive compaction.** Context compaction triggers on a `ContextLengthExceeded` failure; there is no pre-flight token budget.
+- **Proactive compaction needs a context window.** `TurnEngine`/`SessionCoordinator` accept `context_window_tokens`, `reserve_tokens`, `keep_recent_tokens`, and a token estimator through `CompactionPlanner::Config`, but the CLI/TUI do not populate the window yet, so they rely on `ContextLengthExceeded` recovery until the model runtime supplies it.
 - **Minimal session management.** `pike sessions` lists only; there is no delete, rename, or export command, and the TUI has no input history on `↑`/`↓`.
 - **No TUI queue surface yet.** The session core queues Steering/Follow-Up messages submitted during a run and exposes them through the Read Model, but the TUI does not render or submit into that queue yet.
 - **No subagents or plugin system.** Tools are the five built-ins plus configured MCP servers.

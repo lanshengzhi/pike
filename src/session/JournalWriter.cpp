@@ -43,6 +43,8 @@ struct RecordWire {
   std::string source_branch_id{};
   std::string source_record_id{};
   std::size_t compacted_record_count{0};
+  std::string first_kept_record_id{};
+  std::size_t kept_record_count{0};
 };
 }  // namespace journal_wire
 using namespace journal_wire;
@@ -421,6 +423,8 @@ RecordWire ToWire(const ConversationRecord& record) {
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
           wire.summary = value.summary;
           wire.compacted_record_count = value.compacted_record_count;
+          wire.first_kept_record_id = value.first_kept_record_id;
+          wire.kept_record_count = value.kept_record_count;
         }
       },
       record);
@@ -488,6 +492,8 @@ Result<ConversationRecord> DeserializeRecord(std::string_view json) {
     return ConversationRecord{CompactionBoundaryRecord{
         .summary = std::move(wire.summary),
         .compacted_record_count = wire.compacted_record_count,
+        .first_kept_record_id = std::move(wire.first_kept_record_id),
+        .kept_record_count = wire.kept_record_count,
     }};
   }
   return Fail(ErrorCode::kParseError,

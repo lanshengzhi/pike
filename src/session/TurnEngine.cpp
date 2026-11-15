@@ -141,7 +141,7 @@ pike::Result<TurnResult> TurnEngine::Run(std::string_view user_prompt,
                                          EventObserver observer,
                                          RecordObserver record_observer,
                                          RecoveryObserver recovery_observer) {
-  return RunImpl({}, {}, user_prompt, std::move(observer),
+  return RunImpl({}, {}, {}, user_prompt, std::move(observer),
                  std::move(record_observer), std::move(recovery_observer));
 }
 
@@ -151,87 +151,127 @@ pike::Result<TurnResult> TurnEngine::RunWithHistory(
     RecoveryObserver recovery_observer) {
   std::vector<ConversationRecord> context_records(history.begin(),
                                                   history.end());
+  std::vector<std::string> context_ids(context_records.size());
   std::vector<pike::ai::ModelMessage> transcript;
   if (!context_records.empty()) {
     const ContextCompiler compiler;
     transcript = compiler.Compile("", context_records).messages;
   }
-  return RunImpl(std::move(transcript), std::move(context_records), user_prompt,
-                 std::move(observer), std::move(record_observer),
-                 std::move(recovery_observer));
+  return RunImpl(std::move(transcript), std::move(context_records),
+                 std::move(context_ids), user_prompt, std::move(observer),
+                 std::move(record_observer), std::move(recovery_observer));
 }
 
 pike::Result<TurnResult> TurnEngine::RunWithHistory(
     const ConversationHistory& history, std::string_view user_prompt,
     EventObserver observer, RecordObserver record_observer,
     RecoveryObserver recovery_observer) {
-  std::vector<ConversationRecord> context_records = history.ActiveRecords();
+  const Lineage lineage = history.LineageIds();
+  std::vector<ConversationRecord> context_records;
+  std::vector<std::string> context_ids;
+  context_records.reserve(lineage.size());
+  context_ids.reserve(lineage.size());
+  for (const RecordId& id : lineage) {
+    const HistoryEntry* entry = history.Find(id);
+    if (entry == nullptr) {
+      continue;
+    }
+    context_records.push_back(entry->record);
+    context_ids.push_back(id);
+  }
   const ContextCompiler compiler;
   std::vector<pike::ai::ModelMessage> transcript =
       compiler.Compile("", history).messages;
-  return RunImpl(std::move(transcript), std::move(context_records), user_prompt,
-                 std::move(observer), std::move(record_observer),
-                 std::move(recovery_observer));
+  return RunImpl(std::move(transcript), std::move(context_records),
+                 std::move(context_ids), user_prompt, std::move(observer),
+                 std::move(record_observer), std::move(recovery_observer));
 }
 
 pike::Result<TurnResult> TurnEngine::RunImpl(
     std::vector<pike::ai::ModelMessage> transcript,
     std::vector<ConversationRecord> context_records,
-    std::string_view user_prompt, EventObserver observer,
-    RecordObserver record_observer, RecoveryObserver recovery_observer) {
-  transcript.push_back(pike::ai::ModelMessage{
-      .role = pike::ai::MessageRole::kUser,
-      .content = std::string{user_prompt},
-  });
+    std::vector<std::string> context_ids, std::string_view user_prompt,
+    EventObserver observer, RecordObserver record_observer,
+    RecoveryObserver recovery_observer) {
+  if (context_ids.size() < context_records.size()) {
+    context_ids.resize(context_records.size());
+  }
 
   std::vector<ConversationRecord> new_records;
-  new_records.push_back(
-      ConversationRecord{UserPromptRecord{.text = std::string{user_prompt}}});
-  // The opening UserPromptRecord stays in `new_records` but is journaled
-  // lazily, together with the first record that follows it (or at the end of a
-  // successful run). Journaling the prompt by itself would make a run that
-  // aborts before the model answers leave an empty, listable session behind
-  // (T09); every later record still commits as soon as it is produced, so a
-  // crash mid-run never loses completed work (T13).
-  bool prompt_pending = true;
+  // The opening UserPromptRecord is journaled lazily, together with the first
+  // record that follows it (or at the end of a successful run). Journaling the
+  // prompt by itself would make a run that aborts before the model answers
+  // leave an empty, listable session behind (T09); every later record still
+  // commits as soon as it is produced, so a crash mid-run never loses
+  // completed work (T13). The record is captured directly rather than read
+  // from `new_records.front()`: a proactive pre-run compaction can commit its
+  // boundary into `new_records` before the prompt is journaled.
+  const ConversationRecord prompt_record{
+      UserPromptRecord{.text = std::string{user_prompt}}};
+  bool prompt_pending = false;
+
   const auto publish = [&record_observer](const ConversationRecord& record)
-      -> pike::Status {
+      -> pike::Result<std::string> {
     if (record_observer) {
       return record_observer(record);
     }
-    return pike::Ok();
+    return std::string{};
   };
   const auto commit_prompt =
-      [&new_records, &context_records, &prompt_pending, &publish]()
-      -> pike::Status {
+      [&prompt_record, &context_records, &context_ids, &prompt_pending,
+       &publish]() -> pike::Status {
     if (!prompt_pending) {
       return pike::Ok();
     }
     prompt_pending = false;
-    context_records.push_back(new_records.front());
-    return publish(new_records.front());
+    context_records.push_back(prompt_record);
+    PIKE_ASSIGN_OR_RETURN(std::string id, publish(prompt_record));
+    context_ids.push_back(std::move(id));
+    return pike::Ok();
   };
-  const auto commit = [&new_records, &context_records, &commit_prompt,
+  const auto commit = [&new_records, &context_records, &context_ids,
+                       &commit_prompt,
                        &publish](ConversationRecord record) -> pike::Status {
     new_records.push_back(std::move(record));
     PIKE_TRY(commit_prompt());
     context_records.push_back(new_records.back());
-    return publish(new_records.back());
+    PIKE_ASSIGN_OR_RETURN(std::string id, publish(new_records.back()));
+    context_ids.push_back(std::move(id));
+    return pike::Ok();
   };
 
   const RecoveryPolicy recovery_policy{config_.recovery};
   const CompactionPlanner compaction_planner{config_.compaction};
   RecoveryPolicy::State recovery_state{};
+  std::uint32_t proactive_compactions_used = 0;
 
-  // Replaces the current model-visible context with one committed compaction
-  // boundary. The boundary is journal-first through ConversationHistory, so a
-  // resume observes the same smaller context the retried request used.
+  // Replaces the current model-visible prefix with one committed compaction
+  // boundary while retaining the recent suffix chosen by the planner. The
+  // boundary is journal-first through ConversationHistory, so a resume observes
+  // exactly the smaller context the retried request used. Returns false when
+  // the visible context has nothing old enough to replace.
   const auto compact_context = [this, &commit_prompt, &commit,
-                                &context_records, &transcript,
-                                &compaction_planner]() -> pike::Status {
+                                &context_records, &context_ids, &transcript,
+                                &compaction_planner](bool force)
+      -> pike::Result<bool> {
     PIKE_TRY(commit_prompt());
-    PIKE_ASSIGN_OR_RETURN(CompactionPlan plan,
-                          compaction_planner.Plan(context_records));
+    std::vector<CompactionEntry> entries;
+    entries.reserve(context_records.size());
+    for (std::size_t i = 0; i < context_records.size(); ++i) {
+      entries.push_back(CompactionEntry{
+          .record_id = i < context_ids.size()
+                           ? std::string_view{context_ids[i]}
+                           : std::string_view{},
+          .record = &context_records[i],
+      });
+    }
+    PIKE_ASSIGN_OR_RETURN(
+        CompactionPlan plan,
+        compaction_planner.Plan(std::span<const CompactionEntry>{entries},
+                                CompactionPlanOptions{.force = force}));
+    if (!plan.has_candidates()) {
+      return false;
+    }
 
     std::string summary;
     if (config_.summarizer) {
@@ -252,14 +292,48 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
     CompactionBoundaryRecord boundary{
         .summary = std::move(summary),
         .compacted_record_count = plan.compacted_record_count,
+        .first_kept_record_id = std::move(plan.first_kept_record_id),
+        .kept_record_count = plan.kept_record_count,
     };
     PIKE_TRY(commit(ConversationRecord{std::move(boundary)}));
 
-    const ConversationRecord committed_boundary = context_records.back();
-    context_records.clear();
-    context_records.push_back(committed_boundary);
     const ContextCompiler compiler;
     transcript = compiler.Compile("", context_records, config_.model).messages;
+    return true;
+  };
+
+  // Proactive threshold check against the context window. A non-empty
+  // `prompt` projects a message that is not committed yet (the pre-run check)
+  // without summarizing it. Unknown or disabled windows never trigger.
+  const auto maybe_proactive_compact =
+      [this, &compaction_planner, &compact_context, &transcript,
+       &proactive_compactions_used](std::string_view prompt) -> pike::Status {
+    if (!compaction_planner.ProactiveEnabled()) {
+      return pike::Ok();
+    }
+    if (proactive_compactions_used >=
+        compaction_planner.config().max_proactive_compactions) {
+      return pike::Ok();
+    }
+    pike::ai::InferenceRequest probe;
+    probe.model = config_.model;
+    probe.system = config_.system_prompt;
+    probe.messages = transcript;
+    if (!prompt.empty()) {
+      probe.messages.push_back(pike::ai::ModelMessage{
+          .role = pike::ai::MessageRole::kUser,
+          .content = std::string{prompt},
+      });
+    }
+    probe.tools = pipeline_.ToolSchemas();
+    if (!compaction_planner.ShouldCompact(
+            compaction_planner.EstimateRequestTokens(probe))) {
+      return pike::Ok();
+    }
+    PIKE_ASSIGN_OR_RETURN(const bool compacted, compact_context(false));
+    if (compacted) {
+      ++proactive_compactions_used;
+    }
     return pike::Ok();
   };
 
@@ -267,7 +341,8 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
   std::vector<InjectedPrompt> injected;
   // Injects one queued message as the next user message of the transcript and
   // as a durable UserPromptRecord, so a resume observes exactly the context
-  // the model saw.
+  // the model saw. The shared commit path also appends the durable id used by
+  // compaction's retained-record boundary.
   const auto inject = [&injected, &transcript, &commit](
                           const QueuedPrompt& queued,
                           std::size_t request_turn) -> pike::Status {
@@ -296,6 +371,20 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
   // top of the next iteration a steering injection boundary.
   bool steering_boundary = false;
 
+  // Before a new prompt: compact the existing history when the projected
+  // request (history + prompt + tools) crosses the window. The prompt itself
+  // is appended afterwards so it is never part of the summarized prefix.
+  if (!context_records.empty()) {
+    PIKE_TRY(maybe_proactive_compact(user_prompt));
+  }
+
+  new_records.push_back(prompt_record);
+  prompt_pending = true;
+  transcript.push_back(pike::ai::ModelMessage{
+      .role = pike::ai::MessageRole::kUser,
+      .content = std::string{user_prompt},
+  });
+
   for (std::size_t turn = 1;; ++turn) {
     if (config_.max_turns.has_value() && turn > *config_.max_turns) {
       return pike::Fail(pike::ErrorCode::kInternal,
@@ -314,6 +403,12 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
       }
     }
     recovery_state.retries_used = 0;
+
+    // After a tool batch (turn > 1) the next request is projected from the
+    // canonical context; compact before sending it when it crosses the window.
+    if (turn > 1) {
+      PIKE_TRY(maybe_proactive_compact({}));
+    }
 
     pike::ai::InferenceRequest request;
     request.model = config_.model;
@@ -414,6 +509,10 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
       }
 
       if (decision.action == RecoveryPolicy::Action::kCompact) {
+        if (!config_.compaction.enabled) {
+          // Automatic compaction is disabled; manual /compact still works.
+          return std::unexpected(error);
+        }
         ++recovery_state.compactions_used;
         if (recovery_observer) {
           recovery_observer(RecoveryEvent{
@@ -426,9 +525,11 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
               .compactions_used = recovery_state.compactions_used,
           });
         }
-        const pike::Status compacted = compact_context();
-        if (!compacted.has_value()) {
-          return std::unexpected(compacted.error());
+        PIKE_ASSIGN_OR_RETURN(const bool compacted,
+                              compact_context(/*force=*/true));
+        if (!compacted) {
+          return pike::Fail(pike::ErrorCode::kInternal,
+                            "context overflow left no records to summarize");
         }
         request.messages = transcript;
         recovery_state.retries_used = 0;

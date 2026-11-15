@@ -1,11 +1,13 @@
 #include "pike/session/CompactionPlanner.hpp"
 
+#include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/StreamEvent.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -16,13 +18,71 @@
 namespace pike::session {
 namespace {
 
-constexpr std::string_view kCompactionSystemPrompt =
-    "You are pike's context compaction summarizer. Summarize the conversation "
-    "records so the coding agent can continue the same task after the older "
-    "history is discarded. Preserve user intent, decisions, file paths, tool "
-    "results, errors, and unfinished work. Do not call tools. Respond with the "
-    "summary only.";
+// Structured checkpoint format shared by first and iterative summaries. It
+// mirrors pi's compaction output so a resumed agent keeps goal, constraints,
+// progress, decisions, next steps, and critical context.
+constexpr std::string_view kSummaryFormat =
+    "Use this EXACT format:\n"
+    "## Goal\n"
+    "[What the user is trying to accomplish]\n\n"
+    "## Constraints & Preferences\n"
+    "- [Requirements mentioned by the user]\n\n"
+    "## Progress\n"
+    "### Done\n"
+    "- [x] [Completed tasks]\n\n"
+    "### In Progress\n"
+    "- [ ] [Current work]\n\n"
+    "### Blocked\n"
+    "- [Issues, if any]\n\n"
+    "## Key Decisions\n"
+    "- **[Decision]**: [Rationale]\n\n"
+    "## Next Steps\n"
+    "1. [What should happen next]\n\n"
+    "## Critical Context\n"
+    "- [Data needed to continue: file paths, function names, errors]\n";
 
+constexpr std::string_view kSummarizationSystemPrompt =
+    "You are pike's context compaction summarizer. The messages you receive "
+    "are a conversation to summarize, not a conversation to continue. Create "
+    "a structured checkpoint summary that another model will use to continue "
+    "the same coding task after the older history is discarded. Preserve exact "
+    "file paths, function names, commands, tool results, decisions, errors, "
+    "and unfinished work. Never call tools. Respond with the summary only.";
+
+constexpr std::string_view kInitialSummarizationPrompt =
+    "Create a structured context checkpoint summary from the conversation "
+    "above.";
+
+constexpr std::string_view kUpdateSummarizationPrompt =
+    "The conversation above contains NEW messages to incorporate into the "
+    "existing summary provided in <previous-summary> tags. Update the existing "
+    "summary instead of replacing it: preserve all still-relevant information, "
+    "move completed work to Done, refresh Next Steps, and keep exact file "
+    "paths, function names, and error messages.";
+
+constexpr std::string_view kTurnPrefixPrompt =
+    "The conversation ends in the middle of a user turn. Keep the original "
+    "request and the progress made before the cut, because the later messages "
+    "in that turn are retained verbatim after the summary.";
+
+bool IsBoundary(const ConversationRecord& record) {
+  return std::holds_alternative<CompactionBoundaryRecord>(record);
+}
+
+bool IsToolResult(const ConversationRecord& record) {
+  return std::holds_alternative<ToolExecutionRecord>(record);
+}
+
+bool StartsTurn(const ConversationRecord& record) {
+  return std::holds_alternative<UserPromptRecord>(record) ||
+         std::holds_alternative<UserBashRecord>(record) ||
+         std::holds_alternative<BranchSummaryRecord>(record) ||
+         std::holds_alternative<CompactionBoundaryRecord>(record);
+}
+
+// Renders one record for the summarizer. Thinking is omitted like pi: replayed
+// reasoning is usually not part of the live model context, and including it can
+// make the summary request larger than the context it summarizes.
 std::string RenderRecord(const ConversationRecord& record,
                          std::size_t max_record_bytes) {
   std::string text;
@@ -35,12 +95,8 @@ std::string RenderRecord(const ConversationRecord& record,
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
           text = "Assistant: ";
           text += value.text;
-          if (!value.reasoning.empty()) {
-            text += "\nReasoning: ";
-            text += value.reasoning;
-          }
           for (const ToolCallRecord& call : value.tool_calls) {
-            text += "\nTool call ";
+            text += "\nAssistant tool call: ";
             text += call.name;
             text += "(";
             text += call.arguments;
@@ -74,7 +130,64 @@ std::string RenderRecord(const ConversationRecord& record,
   return TruncateUtf8(text, max_record_bytes);
 }
 
+// Digest selection: keep the newest summarized records that fit, prefixing a
+// marker when older records were dropped.
+std::string BuildDigest(
+    std::span<const CompactionEntry> entries, std::size_t span_start,
+    std::size_t cut, const CompactionPlanner::Config& config) {
+  std::vector<std::string> rendered;
+  rendered.reserve(cut - span_start);
+  for (std::size_t i = span_start; i < cut; ++i) {
+    if (IsBoundary(*entries[i].record)) {
+      continue;  // The previous summary is passed separately.
+    }
+    rendered.push_back(
+        RenderRecord(*entries[i].record, config.max_record_bytes));
+  }
+
+  // Reserve room for the omission marker up front so the final truncation
+  // never cuts into the newest record that must survive.
+  constexpr std::string_view kOmittedMarker = "[Earlier records omitted]\n";
+  const std::size_t marker_bytes = kOmittedMarker.size();
+  const std::size_t budget = config.max_digest_bytes > marker_bytes
+                                 ? config.max_digest_bytes - marker_bytes
+                                 : 0;
+  std::vector<std::string> selected;
+  std::size_t used = 0;
+  bool omitted = false;
+  for (auto it = rendered.rbegin(); it != rendered.rend(); ++it) {
+    const std::size_t separator = selected.empty() ? 0 : 1;
+    if (used + separator + it->size() > budget) {
+      if (selected.empty()) {
+        selected.push_back(TruncateUtf8(*it, budget));
+        used = selected.back().size();
+      }
+      omitted = true;
+      break;
+    }
+    used += separator + it->size();
+    selected.push_back(*it);
+  }
+  std::reverse(selected.begin(), selected.end());
+
+  std::string digest;
+  if (omitted) {
+    digest = std::string{kOmittedMarker};
+  }
+  for (const std::string& part : selected) {
+    if (!digest.empty() && digest.back() != '\n') {
+      digest.push_back('\n');
+    }
+    digest += part;
+  }
+  return TruncateUtf8(digest, config.max_digest_bytes);
+}
+
 }  // namespace
+
+std::size_t DefaultTokenEstimate(std::string_view text) noexcept {
+  return text.size() / 4 + (text.size() % 4 == 0 ? 0 : 1);
+}
 
 std::string TruncateUtf8(std::string_view text, std::size_t max_bytes) {
   if (text.size() <= max_bytes) {
@@ -105,60 +218,241 @@ CompactionPlanner::CompactionPlanner(Config config) : config_(config) {
   }
 }
 
+std::size_t CompactionPlanner::EstimateTextTokens(
+    std::string_view text) const {
+  if (config_.token_estimator) {
+    return config_.token_estimator(text);
+  }
+  return DefaultTokenEstimate(text);
+}
+
+std::size_t CompactionPlanner::EstimateRecordTokens(
+    const ConversationRecord& record) const {
+  return EstimateTextTokens(
+      RenderRecord(record, std::numeric_limits<std::size_t>::max()));
+}
+
+std::size_t CompactionPlanner::EstimateRequestTokens(
+    const pike::ai::InferenceRequest& request) const {
+  std::size_t total = EstimateTextTokens(request.system);
+  for (const pike::ai::ToolSchema& tool : request.tools) {
+    total += EstimateTextTokens(tool.name);
+    total += EstimateTextTokens(tool.description);
+    total += EstimateTextTokens(tool.parameters_json);
+  }
+  for (const pike::ai::ModelMessage& message : request.messages) {
+    total += EstimateTextTokens(message.tool_use_id);
+    if (message.role == pike::ai::MessageRole::kAssistant &&
+        !message.blocks.empty()) {
+      for (const pike::ai::AssistantBlock& block : message.blocks) {
+        std::visit(
+            [&total, this](const auto& value) {
+              using T = std::decay_t<decltype(value)>;
+              if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+                total += EstimateTextTokens(value.text);
+              } else if constexpr (std::is_same_v<T, pike::ai::ThinkingBlock>) {
+                total += EstimateTextTokens(value.thinking);
+              } else if constexpr (std::is_same_v<T, pike::ai::ToolUseBlock>) {
+                total += EstimateTextTokens(value.name);
+                total += EstimateTextTokens(value.input_json);
+              }
+            },
+            block);
+      }
+      continue;
+    }
+    total += EstimateTextTokens(message.content);
+    for (const pike::ai::ToolCallRef& call : message.tool_calls) {
+      total += EstimateTextTokens(call.name);
+      total += EstimateTextTokens(call.arguments);
+    }
+  }
+  return total;
+}
+
+bool CompactionPlanner::ProactiveEnabled() const noexcept {
+  return config_.enabled && config_.context_window_tokens > 0 &&
+         config_.context_window_tokens > config_.reserve_tokens;
+}
+
+std::size_t CompactionPlanner::ContextTokenLimit() const noexcept {
+  if (!ProactiveEnabled()) {
+    return 0;
+  }
+  return config_.context_window_tokens - config_.reserve_tokens;
+}
+
+bool CompactionPlanner::ShouldCompact(
+    std::size_t estimated_tokens) const noexcept {
+  const std::size_t limit = ContextTokenLimit();
+  return limit > 0 && estimated_tokens > limit;
+}
+
 Result<CompactionPlan> CompactionPlanner::Plan(
-    std::span<const ConversationRecord> records) const {
-  if (records.empty()) {
+    std::span<const ConversationRecord> records,
+    CompactionPlanOptions options) const {
+  std::vector<CompactionEntry> entries;
+  entries.reserve(records.size());
+  for (const ConversationRecord& record : records) {
+    entries.push_back(CompactionEntry{.record_id = {}, .record = &record});
+  }
+  return Plan(std::span<const CompactionEntry>{entries}, options);
+}
+
+Result<CompactionPlan> CompactionPlanner::Plan(
+    std::span<const CompactionEntry> entries,
+    CompactionPlanOptions options) const {
+  const std::size_t count = entries.size();
+  if (count == 0) {
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot compact an empty conversation");
   }
-
-  std::vector<std::string> rendered;
-  rendered.reserve(records.size());
-  for (const ConversationRecord& record : records) {
-    rendered.push_back(RenderRecord(record, config_.max_record_bytes));
+  for (const CompactionEntry& entry : entries) {
+    if (entry.record == nullptr) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "compaction entry has no conversation record");
+    }
   }
 
-  // Keep the newest context that fits: recent user intent, tool results, and
-  // unfinished work matter most when the older history is discarded.
-  std::vector<std::string> selected;
-  std::size_t used = 0;
-  bool omitted = false;
-  for (auto it = rendered.rbegin(); it != rendered.rend(); ++it) {
-    const std::size_t separator = selected.empty() ? 0 : 1;
-    if (used + separator + it->size() > config_.max_digest_bytes) {
-      // Always retain a bounded piece of the newest record: it carries the
-      // current user intent even when the digest budget is very small.
-      if (selected.empty()) {
-        selected.push_back(
-            TruncateUtf8(*it, config_.max_digest_bytes));
-        used = selected.back().size();
-      }
-      omitted = true;
+  // The newest boundary owns the retained suffix: repeated compaction starts
+  // from its first kept record, not from the session start.
+  std::size_t last_boundary = count;
+  for (std::size_t i = count; i > 0; --i) {
+    if (IsBoundary(*entries[i - 1].record)) {
+      last_boundary = i - 1;
       break;
     }
-    used += separator + it->size();
-    selected.push_back(*it);
   }
-  std::reverse(selected.begin(), selected.end());
+
+  std::string previous_summary;
+  std::size_t span_start = 0;
+  if (last_boundary < count) {
+    const auto& boundary =
+        std::get<CompactionBoundaryRecord>(*entries[last_boundary].record);
+    previous_summary = boundary.summary;
+    bool resolved = false;
+    if (!boundary.first_kept_record_id.empty()) {
+      for (std::size_t i = 0; i < last_boundary; ++i) {
+        if (entries[i].record_id == boundary.first_kept_record_id) {
+          span_start = i;
+          resolved = true;
+          break;
+        }
+      }
+    }
+    if (!resolved && boundary.kept_record_count > 0 &&
+        boundary.kept_record_count <= last_boundary) {
+      span_start = last_boundary - boundary.kept_record_count;
+      resolved = true;
+    }
+    if (!resolved) {
+      // Legacy or count-less boundary: only its summary is known, so the
+      // replacement starts at the boundary itself.
+      span_start = last_boundary;
+    }
+    // Never reopen a span that still contains an older boundary summary; the
+    // model-visible chain must stay summary -> retained records.
+    for (std::size_t i = last_boundary; i > 0; --i) {
+      if (IsBoundary(*entries[i - 1].record)) {
+        if (span_start <= i - 1) {
+          span_start = i;
+        }
+        break;
+      }
+    }
+  }
+
+  // A summarized prefix must not begin with an orphan tool result. Walking
+  // backwards adds the assistant tool call that produced it.
+  while (span_start > 0 && IsToolResult(*entries[span_start].record)) {
+    --span_start;
+  }
+
+  // Valid cut points are model-visible records that are not tool results (a
+  // tool result must stay with its tool call) and not boundaries (the previous
+  // summary is carried separately).
+  std::vector<std::size_t> cut_points;
+  cut_points.reserve(count - span_start);
+  for (std::size_t i = span_start; i < count; ++i) {
+    const ConversationRecord& record = *entries[i].record;
+    if (IsToolResult(record) || IsBoundary(record)) {
+      continue;
+    }
+    cut_points.push_back(i);
+  }
+
+  std::size_t cut = cut_points.empty() ? count : cut_points.front();
+  if (!cut_points.empty()) {
+    std::size_t accumulated = 0;
+    bool exceeded = false;
+    for (std::size_t i = count; i > span_start; --i) {
+      accumulated += EstimateRecordTokens(*entries[i - 1].record);
+      if (accumulated >= config_.keep_recent_tokens) {
+        const auto it = std::lower_bound(cut_points.begin(),
+                                         cut_points.end(), i - 1);
+        cut = it != cut_points.end() ? *it : cut_points.back();
+        exceeded = true;
+        break;
+      }
+    }
+    if (!exceeded) {
+      // Everything is recent: a normal pass has nothing old enough to
+      // replace. Overflow recovery forces progress instead.
+      cut = options.force ? count : cut_points.front();
+    }
+  }
+  if (!options.force && cut <= span_start) {
+    return CompactionPlan{};
+  }
+  if (options.force && cut <= span_start) {
+    cut = count;
+  }
+  // The previous boundary belongs to the replaced prefix whenever there are
+  // new records after it, so the summary chain never keeps two summaries.
+  if (last_boundary < count && cut <= last_boundary) {
+    cut = last_boundary + 1;
+  }
+
+  std::size_t content_count = 0;
+  for (std::size_t i = span_start; i < cut; ++i) {
+    if (!IsBoundary(*entries[i].record)) {
+      ++content_count;
+    }
+  }
+  if (content_count == 0) {
+    // Repeated compaction with nothing new since the last boundary.
+    return CompactionPlan{};
+  }
 
   CompactionPlan plan;
-  plan.compacted_record_count = records.size();
-  if (omitted) {
-    plan.transcript_digest = "[Earlier records omitted]\n";
+  plan.compacted_record_count = cut - span_start;
+  plan.kept_record_count = count - cut;
+  plan.previous_summary = last_boundary < cut ? previous_summary : std::string{};
+  if (cut < count && !entries[cut].record_id.empty()) {
+    plan.first_kept_record_id = std::string{entries[cut].record_id};
   }
-  for (const std::string& part : selected) {
-    if (!plan.transcript_digest.empty() &&
-        plan.transcript_digest.back() != '\n') {
-      plan.transcript_digest.push_back('\n');
+
+  // A cut inside one user-message span is a split turn: the summary must also
+  // carry the early part of that turn because the retained suffix starts with
+  // an assistant message.
+  if (cut < count && !StartsTurn(*entries[cut].record)) {
+    for (std::size_t i = cut; i > span_start; --i) {
+      if (StartsTurn(*entries[i - 1].record)) {
+        plan.is_split_turn = true;
+        break;
+      }
     }
-    plan.transcript_digest += part;
   }
+
+  plan.max_summary_tokens =
+      std::max<std::size_t>(256, config_.max_summary_bytes / 4);
   plan.transcript_digest =
-      TruncateUtf8(plan.transcript_digest, config_.max_digest_bytes);
+      BuildDigest(entries, span_start, cut, config_);
 
   std::string fallback =
-      "Context compacted after " + std::to_string(records.size()) +
-      (records.size() == 1 ? " record." : " records.");
+      "Context compacted after " +
+      std::to_string(plan.compacted_record_count) +
+      (plan.compacted_record_count == 1 ? " record." : " records.");
   if (!plan.transcript_digest.empty()) {
     fallback += "\n";
     fallback += plan.transcript_digest;
@@ -173,11 +467,45 @@ Result<std::string> SummarizeWithProvider(
     std::string_view model) {
   pike::ai::InferenceRequest request;
   request.model.assign(model.data(), model.size());
-  request.system = std::string{kCompactionSystemPrompt};
+  request.system = std::string{kSummarizationSystemPrompt};
+
+  std::string prompt;
+  if (!plan.transcript_digest.empty()) {
+    prompt += "<conversation>\n";
+    prompt += plan.transcript_digest;
+    prompt += "\n</conversation>\n\n";
+  }
+  if (!plan.previous_summary.empty()) {
+    prompt += "<previous-summary>\n";
+    prompt += plan.previous_summary;
+    prompt += "\n</previous-summary>\n\n";
+  }
+  prompt += plan.previous_summary.empty() ? kInitialSummarizationPrompt
+                                          : kUpdateSummarizationPrompt;
+  prompt += "\n\n";
+  prompt += kSummaryFormat;
+  if (plan.is_split_turn) {
+    prompt += "\n";
+    prompt += kTurnPrefixPrompt;
+    prompt += "\n";
+  }
+  if (!plan.custom_instructions.empty()) {
+    prompt += "\nAdditional focus for this summary: ";
+    prompt += plan.custom_instructions;
+  }
+
   request.messages.push_back(pike::ai::ModelMessage{
       .role = pike::ai::MessageRole::kUser,
-      .content = "Conversation records to compact:\n" + plan.transcript_digest,
+      .content = std::move(prompt),
   });
+  // Bound the generation so one summary cannot consume the whole context
+  // window it is trying to free.
+  const std::size_t summary_tokens =
+      std::max<std::size_t>(256, plan.max_summary_tokens);
+  request.sampling.max_tokens = static_cast<std::int32_t>(
+      std::min<std::size_t>(summary_tokens,
+                            static_cast<std::size_t>(
+                                std::numeric_limits<std::int32_t>::max())));
 
   std::string summary;
   const auto status =

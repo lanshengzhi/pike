@@ -76,7 +76,11 @@ struct TurnResult {
 // One TurnEngine::Run/RunWithHistory invocation is one Prompt Run: it owns the
 // structured RecoveryPolicy state (retry budget and compaction budget), the
 // timer-backed retry wait, and the CompactionPlanner summarization that
-// continues the same run after a context overflow.
+// continues the same run after a context overflow. CompactionPlanner::Config
+// also supplies the proactive context-window threshold: when a model runtime
+// fills context_window_tokens, the engine compacts before the first request
+// and again after tool results whenever the projected request crosses
+// context_window_tokens - reserve_tokens.
 //
 // A run also owns the injection boundaries for queued user messages, so a
 // message submitted while the agent works does not require a second run:
@@ -120,10 +124,12 @@ class TurnEngine {
   // TextDeltas as they arrive). Invoked synchronously on the reactor thread.
   using EventObserver = std::function<void(const pike::ai::StreamEvent&)>;
   // Invoked synchronously for every Conversation Record as soon as it is
-  // produced, before the run continues. The Session Coordinator commits
-  // each record to the journal here, so a crash mid-run never loses records
-  // that were already produced.
-  using RecordObserver = std::function<pike::Status(const ConversationRecord&)>;
+  // produced, before the run continues. The Session Coordinator commits each
+  // record to the journal here, so a crash mid-run never loses records that
+  // were already produced. Returns the committed record identity, or an empty
+  // id when the host does not persist (detached in-memory runs).
+  using RecordObserver =
+      std::function<pike::Result<std::string>(const ConversationRecord&)>;
 
   TurnEngine(pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
              pike::tools::ToolPipeline& pipeline, Config config);
@@ -158,8 +164,9 @@ class TurnEngine {
   [[nodiscard]] pike::Result<TurnResult> RunImpl(
       std::vector<pike::ai::ModelMessage> transcript,
       std::vector<ConversationRecord> context_records,
-      std::string_view user_prompt, EventObserver observer,
-      RecordObserver record_observer, RecoveryObserver recovery_observer);
+      std::vector<std::string> context_ids, std::string_view user_prompt,
+      EventObserver observer, RecordObserver record_observer,
+      RecoveryObserver recovery_observer);
 
   pike::EventLoop& loop_;
   pike::ai::ProviderAdapter& adapter_;

@@ -247,13 +247,11 @@ struct SessionCoordinator::Impl {
   // Commits one produced Conversation Record through the journal-first
   // history, then projects the commit. `ToolExecutionRecord`s use the
   // ToolCompleted transition so live ActiveToolExecution state clears in the
-  // same patch that makes the result durable.
-  Status CommitRecord(const ConversationRecord& record) {
+  // same patch that makes the result durable. Returns the durable record id so
+  // the Turn Engine can keep compaction boundaries identity-stable.
+  Result<std::string> CommitRecord(const ConversationRecord& record) {
     const std::string parent_id{history.active_cursor()};
-    auto appended = history.Append(record);
-    if (!appended.has_value()) {
-      return std::unexpected(appended.error());
-    }
+    PIKE_ASSIGN_OR_RETURN(const std::string id, history.Append(record));
     const HistoryEntry& entry =
         history.entries()[history.entries().size() - 1];
     if (const auto* tool = std::get_if<ToolExecutionRecord>(&entry.record)) {
@@ -270,7 +268,7 @@ struct SessionCoordinator::Impl {
           .record = entry.record,
       });
     }
-    return Ok();
+    return id;
   }
 
   // Publishes the authoritative queued-message set. The queue lives in the
@@ -377,7 +375,7 @@ struct SessionCoordinator::Impl {
     return Ok();
   }
 
-  Result<void> SubmitCompact(const CompactSession& /*command*/) {
+  Result<void> SubmitCompact(const CompactSession& command) {
     if (state.status == SessionStatus::kClosed) {
       return Fail(ErrorCode::kInvalidArgument, "session is closed");
     }
@@ -385,23 +383,59 @@ struct SessionCoordinator::Impl {
       return Fail(ErrorCode::kInvalidArgument,
                   "cannot compact during a prompt run");
     }
-    // Manual compaction boundary: retain the latest assistant answer as the
-    // branch summary and mark the records before it as compacted. Automatic
-    // PromptRun compaction (recovery policy) will reuse this record kind.
-    std::string summary = "(no assistant text yet)";
-    const std::vector<ConversationRecord> active = history.ActiveRecords();
-    for (auto it = active.rbegin(); it != active.rend(); ++it) {
-      if (const auto* assistant = std::get_if<AssistantTurnRecord>(&*it);
-          assistant != nullptr && !assistant->text.empty()) {
-        summary = assistant->text;
-        break;
+
+    const Lineage lineage = history.LineageIds();
+    std::vector<CompactionEntry> entries;
+    entries.reserve(lineage.size());
+    for (const RecordId& id : lineage) {
+      const HistoryEntry* entry = history.Find(id);
+      if (entry == nullptr) {
+        continue;
       }
+      entries.push_back(CompactionEntry{
+          .record_id = entry->id,
+          .record = &entry->record,
+      });
     }
+    const CompactionPlanner planner{config.compaction};
+    PIKE_ASSIGN_OR_RETURN(
+        CompactionPlan plan,
+        planner.Plan(std::span<const CompactionEntry>{entries}));
+    if (!plan.has_candidates()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "nothing to compact: the active context already fits the "
+                  "keep-recent budget");
+    }
+
+    // `/compact [instructions]` focuses the summary; the same Provider
+    // summarizer used by overflow recovery produces it.
+    plan.custom_instructions = command.instructions;
+    std::string summary;
+    if (config.summarizer) {
+      PIKE_ASSIGN_OR_RETURN(summary, config.summarizer(plan));
+    } else {
+      PIKE_ASSIGN_OR_RETURN(
+          summary, SummarizeWithProvider(adapter, plan, config.model));
+    }
+    if (summary.empty()) {
+      summary = plan.fallback_summary;
+    }
+    summary = TruncateUtf8(summary, config.compaction.max_summary_bytes);
+    if (summary.empty()) {
+      return Fail(ErrorCode::kInternal,
+                  "context compaction produced an empty summary");
+    }
+
     CompactionBoundaryRecord record{
         .summary = std::move(summary),
-        .compacted_record_count = active.size(),
+        .compacted_record_count = plan.compacted_record_count,
+        .first_kept_record_id = std::move(plan.first_kept_record_id),
+        .kept_record_count = plan.kept_record_count,
     };
-    return CommitRecord(ConversationRecord{std::move(record)});
+    PIKE_ASSIGN_OR_RETURN(std::string id,
+                          CommitRecord(ConversationRecord{std::move(record)}));
+    (void)id;
+    return Ok();
   }
 
   Result<void> SubmitUserBash(const RunUserBash& command) {
@@ -451,7 +485,10 @@ struct SessionCoordinator::Impl {
         .success = outcome.reason == pike::ProcDriver::ExitReason::kExited &&
                    outcome.exit_code == 0,
     };
-    return CommitRecord(ConversationRecord{std::move(record)});
+    PIKE_ASSIGN_OR_RETURN(std::string id,
+                          CommitRecord(ConversationRecord{std::move(record)}));
+    (void)id;
+    return Ok();
   }
 
   Result<void> Submit(const SessionCommand& command) {
@@ -513,7 +550,8 @@ struct SessionCoordinator::Impl {
                         ? std::string{history.active_cursor()}
                         : value.source_record_id,
             };
-            return CommitRecord(ConversationRecord{std::move(record)});
+            PIKE_TRY(CommitRecord(ConversationRecord{std::move(record)}));
+            return Ok();
           } else if constexpr (std::is_same_v<T, CloseSession>) {
             if (state.status == SessionStatus::kRunning) {
               return Fail(ErrorCode::kInvalidArgument,

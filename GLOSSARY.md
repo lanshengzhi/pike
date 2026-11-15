@@ -28,6 +28,14 @@ _Avoid_: Provider message, wire payload, raw JSON line
 The stateless policy step that selects, orders, formats, and budgets a branch's Conversation Records into the model-visible window for a single inference call.
 _Avoid_: Session store reader, provider serializer, history mutator
 
+**Context Compaction**:
+The replacement of an old model-visible prefix with a structured summary while retaining the recent suffix and its complete tool-call/tool-result pairs.
+_Avoid_: History deletion, assistant-text copy
+
+**Compaction Boundary**:
+A Conversation Record that carries the replacement summary, the first-kept record identity, and the retained-suffix size so repeated compaction and resume rebuild the same model-visible context.
+_Avoid_: Session reset, checkpoints directory
+
 **Inference Request**:
 The standardized, product-neutral model input consisting of system instructions, model messages, tool schemas, and sampling parameters sent to a Provider Adapter.
 _Avoid_: Session history, conversation record variant

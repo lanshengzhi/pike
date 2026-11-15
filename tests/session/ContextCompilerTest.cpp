@@ -3,6 +3,7 @@
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/session/ContextCompiler.hpp"
+#include "pike/session/ConversationHistory.hpp"
 #include "pike/session/ConversationRecord.hpp"
 
 #include <span>
@@ -16,6 +17,7 @@ using pike::ai::MessageRole;
 using pike::session::AssistantTurnRecord;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::ContextCompiler;
+using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
 using pike::session::UserPromptRecord;
 
@@ -73,6 +75,92 @@ TEST_CASE("ContextCompiler: a lone compaction boundary is the model-visible star
   REQUIRE(request.messages.size() == 1);
   CHECK(request.messages[0].content ==
         "[Compaction summary] replaces everything before it");
+}
+
+TEST_CASE("ContextCompiler: a boundary keeps its recent records before the summary") {
+  const ContextCompiler compiler;
+  const std::vector<ConversationRecord> records{
+      UserPromptRecord{.text = "old prompt"},
+      AssistantTurnRecord{.text = "old answer"},
+      UserPromptRecord{.text = "kept prompt"},
+      AssistantTurnRecord{.text = "kept answer"},
+      CompactionBoundaryRecord{.summary = "summary of the old branch",
+                               .compacted_record_count = 2,
+                               .kept_record_count = 2},
+  };
+
+  const InferenceRequest request = compiler.Compile("sys", records, "m");
+  REQUIRE(request.messages.size() == 3);
+  CHECK(request.messages[0].content ==
+        "[Compaction summary] summary of the old branch");
+  CHECK(request.messages[1].content == "kept prompt");
+  CHECK(request.messages[2].content == "kept answer");
+}
+
+TEST_CASE("ContextCompiler: a boundary resolves its first kept record by id") {
+  ConversationHistory history{"s-compile-boundary"};
+  const auto id0 = history.Append(
+      ConversationRecord{UserPromptRecord{.text = "old prompt"}});
+  REQUIRE(id0.has_value());
+  const auto id1 = history.Append(
+      ConversationRecord{AssistantTurnRecord{.text = "old answer"}});
+  REQUIRE(id1.has_value());
+  const auto id2 = history.Append(
+      ConversationRecord{UserPromptRecord{.text = "kept prompt"}});
+  REQUIRE(id2.has_value());
+  const auto id3 = history.Append(
+      ConversationRecord{AssistantTurnRecord{.text = "kept answer"}});
+  REQUIRE(id3.has_value());
+  REQUIRE(history
+              .Append(ConversationRecord{CompactionBoundaryRecord{
+                  .summary = "summary",
+                  .compacted_record_count = 2,
+                  .first_kept_record_id = *id2,
+                  .kept_record_count = 0,
+              }})
+              .has_value());
+
+  const ContextCompiler compiler;
+  const InferenceRequest request = compiler.Compile("sys", history, "m");
+  REQUIRE(request.messages.size() == 3);
+  CHECK(request.messages[0].content == "[Compaction summary] summary");
+  CHECK(request.messages[1].content == "kept prompt");
+  CHECK(request.messages[2].content == "kept answer");
+}
+
+TEST_CASE("ContextCompiler: repeated boundaries never duplicate an older summary") {
+  const ContextCompiler compiler;
+  const std::vector<ConversationRecord> records{
+      UserPromptRecord{.text = "first"},
+      CompactionBoundaryRecord{.summary = "first summary",
+                               .compacted_record_count = 1,
+                               .kept_record_count = 0},
+      UserPromptRecord{.text = "second"},
+      AssistantTurnRecord{.text = "second answer"},
+      CompactionBoundaryRecord{.summary = "second summary",
+                               .compacted_record_count = 3,
+                               .kept_record_count = 2},
+  };
+  const InferenceRequest request = compiler.Compile("", records);
+  REQUIRE(request.messages.size() == 3);
+  CHECK(request.messages[0].content == "[Compaction summary] second summary");
+  CHECK(request.messages[1].content == "second");
+  CHECK(request.messages[2].content == "second answer");
+}
+
+TEST_CASE("ContextCompiler: a missing first-kept id falls back safely") {
+  const ContextCompiler compiler;
+  const std::vector<ConversationRecord> records{
+      UserPromptRecord{.text = "old"},
+      AssistantTurnRecord{.text = "old answer"},
+      CompactionBoundaryRecord{.summary = "summary",
+                               .compacted_record_count = 1,
+                               .first_kept_record_id = "r-missing",
+                               .kept_record_count = 0},
+  };
+  const InferenceRequest request = compiler.Compile("", records);
+  REQUIRE(request.messages.size() == 1);
+  CHECK(request.messages[0].content == "[Compaction summary] summary");
 }
 
 TEST_CASE("ContextCompiler: edge inputs compile deterministically") {

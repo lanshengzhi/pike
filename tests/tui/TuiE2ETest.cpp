@@ -200,8 +200,10 @@ TEST_CASE("TUI E2E: slash commands and !bash dispatch without blocking the react
   CHECK(process->WaitFor("+ new session", 5000));
   CHECK(process->Write("\x1b"));
 
+  // An empty session has no record to replace: the command reports the clear
+  // boundary error instead of inventing a summary.
   CHECK(process->Write("/compact\n"));
-  CHECK(process->WaitFor("compact> ", 5000));
+  CHECK(process->WaitFor("cannot compact an empty conversation", 5000));
 
   CHECK(process->Write("/clear\n"));
   CHECK(process->WaitFor("new session", 5000));

@@ -53,10 +53,14 @@ struct SwitchModel {
   std::string model{};
 };
 
-// Appends a CompactionBoundaryRecord summarizing the active branch so later
-// context compilation can treat everything before it as compacted. Idle-only
-// (automatic PromptRun compaction belongs to the recovery policy).
-struct CompactSession {};
+// Summarizes the active branch through the Provider summarizer and appends a
+// CompactionBoundaryRecord, so later context compilation sees the summary plus
+// the retained recent records. `instructions` optionally focuses the summary
+// (pi's `/compact [instructions]`). Idle-only; automatic PromptRun compaction
+// is driven by the threshold and recovery policies.
+struct CompactSession {
+  std::string instructions{};
+};
 
 // Appends a BranchSummaryRecord. Empty source ids default to the active
 // session/cursor, which is the summary of the branch being left behind.

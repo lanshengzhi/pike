@@ -71,39 +71,112 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
   return message;
 }
 
-}  // namespace
-
-pike::ai::InferenceRequest ContextCompiler::Compile(
-    std::string_view system_prompt, std::span<const ConversationRecord> records,
-    std::string_view model) const {
+pike::ai::InferenceRequest CompileLineage(
+    std::string_view system_prompt, std::string_view model,
+    std::span<const ConversationRecord> records,
+    std::span<const RecordId> record_ids) {
   pike::ai::InferenceRequest request;
   request.model.assign(model.data(), model.size());
   request.system.assign(system_prompt.data(), system_prompt.size());
 
-  // A compaction boundary replaces every record before it: the boundary's
-  // summary is the model-visible start of the branch, so a compacted
-  // conversation compiles to a strictly smaller request. Later records (new
-  // turns after the boundary) remain model-visible.
-  std::size_t start = 0;
-  for (std::size_t i = records.size(); i > 0; --i) {
+  const std::size_t count = records.size();
+  std::size_t last_boundary = count;
+  for (std::size_t i = count; i > 0; --i) {
     if (std::holds_alternative<CompactionBoundaryRecord>(records[i - 1])) {
-      start = i - 1;
+      last_boundary = i - 1;
       break;
     }
   }
 
-  request.messages.reserve(records.size() - start);
-  for (std::size_t i = start; i < records.size(); ++i) {
+  if (last_boundary == count) {
+    request.messages.reserve(count);
+    for (const ConversationRecord& record : records) {
+      request.messages.push_back(CompileRecord(record));
+    }
+    return request;
+  }
+
+  const auto& boundary =
+      std::get<CompactionBoundaryRecord>(records[last_boundary]);
+
+  // Resolve the retained suffix. A stable id wins; the durable record count is
+  // the fallback for in-memory runs, legacy boundaries, or a fork that removed
+  // the identified record. Without either, only the summary is visible (the
+  // pre-retention behavior).
+  std::size_t kept_start = last_boundary;
+  bool resolved = false;
+  if (!boundary.first_kept_record_id.empty() &&
+      record_ids.size() == count) {
+    for (std::size_t i = 0; i < last_boundary; ++i) {
+      if (record_ids[i] == boundary.first_kept_record_id) {
+        kept_start = i;
+        resolved = true;
+        break;
+      }
+    }
+  }
+  if (!resolved && boundary.kept_record_count > 0 &&
+      boundary.kept_record_count <= last_boundary) {
+    kept_start = last_boundary - boundary.kept_record_count;
+  }
+
+  // Never re-emit an older boundary summary inside the retained suffix: the
+  // model-visible chain is exactly one summary followed by retained records.
+  for (std::size_t i = last_boundary; i > 0; --i) {
+    if (std::holds_alternative<CompactionBoundaryRecord>(records[i - 1])) {
+      if (kept_start <= i - 1) {
+        kept_start = i;
+      }
+      break;
+    }
+  }
+  // A retained suffix must not start with an orphan tool result; including
+  // the assistant tool call keeps the pairing complete.
+  while (kept_start > 0 && kept_start < last_boundary &&
+         std::holds_alternative<ToolExecutionRecord>(records[kept_start])) {
+    --kept_start;
+  }
+
+  request.messages.reserve(1 + (last_boundary - kept_start) +
+                           (count - last_boundary - 1));
+  request.messages.push_back(CompileRecord(records[last_boundary]));
+  for (std::size_t i = kept_start; i < last_boundary; ++i) {
+    if (std::holds_alternative<CompactionBoundaryRecord>(records[i])) {
+      continue;
+    }
+    request.messages.push_back(CompileRecord(records[i]));
+  }
+  for (std::size_t i = last_boundary + 1; i < count; ++i) {
     request.messages.push_back(CompileRecord(records[i]));
   }
   return request;
 }
 
+}  // namespace
+
+pike::ai::InferenceRequest ContextCompiler::Compile(
+    std::string_view system_prompt, std::span<const ConversationRecord> records,
+    std::string_view model) const {
+  return CompileLineage(system_prompt, model, records, {});
+}
+
 pike::ai::InferenceRequest ContextCompiler::Compile(
     std::string_view system_prompt, const ConversationHistory& history,
     std::string_view model) const {
-  const std::vector<ConversationRecord> records = history.ActiveRecords();
-  return Compile(system_prompt, records, model);
+  const Lineage lineage = history.LineageIds();
+  std::vector<ConversationRecord> records;
+  std::vector<RecordId> ids;
+  records.reserve(lineage.size());
+  ids.reserve(lineage.size());
+  for (const RecordId& id : lineage) {
+    const HistoryEntry* entry = history.Find(id);
+    if (entry == nullptr) {
+      continue;
+    }
+    records.push_back(entry->record);
+    ids.push_back(id);
+  }
+  return CompileLineage(system_prompt, model, records, ids);
 }
 
 }  // namespace pike::session

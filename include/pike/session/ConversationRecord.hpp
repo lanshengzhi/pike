@@ -66,7 +66,15 @@ struct BranchSummaryRecord {
 
 struct CompactionBoundaryRecord {
   std::string summary{};
+  // Records whose model-visible context this boundary replaces.
   std::size_t compacted_record_count{0};
+  // Stable identity of the first record retained verbatim after the cut.
+  // Empty only for detached in-memory contexts or legacy boundaries.
+  std::string first_kept_record_id{};
+  // Number of records directly before the boundary that stay model-visible.
+  // Durable fallback when first_kept_record_id is unavailable (in-memory
+  // histories, or a fork that removed the identified record).
+  std::size_t kept_record_count{0};
   bool operator==(const CompactionBoundaryRecord&) const = default;
 };
 
