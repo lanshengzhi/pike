@@ -1,0 +1,44 @@
+name: verification
+
+on:
+  push:
+    branches: [main, "integration/**"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: ${{ matrix.compiler }} · ${{ matrix.cache }} cache
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+        cache: [warm]
+        include:
+          # One leg simulates a fresh clone: isolate the shared FetchContent
+          # cache so third-party sources are downloaded and built from scratch.
+          - compiler: gcc
+            cache: cold
+    env:
+      CC: ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
+      CXX: ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build ccache lld libcurl4-openssl-dev
+
+      - name: Isolate shared dependency cache (cold start)
+        if: matrix.cache == 'cold'
+        run: echo "XDG_CACHE_HOME=${RUNNER_TEMP}/fresh-xdg-cache" >> "$GITHUB_ENV"
+
+      - name: Verification loop
+        # Flake sentinel: the full suite must pass three times in a row.
+        run: ./scripts/check.sh && ./scripts/check.sh && ./scripts/check.sh
