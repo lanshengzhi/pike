@@ -104,14 +104,14 @@ TEST_CASE("TurnEngine: multi-turn loop reads, edits, and verifies a workspace fi
   script.turns = {
       MockTurn{.events =
                    {TextDelta{.text = "Reading the note. "},
-                    Call("c_read", "read_file", R"({"path":"note.txt"})"),
+                    Call("c_read", "read", R"({"path":"note.txt"})"),
                     // An invalid batch-mate must not abort the turn.
                     Call("c_bogus", "frobnicate", "{}"),
                     StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events =
                    {TextDelta{.text = "Fixing the typo. "},
-                    Call("c_edit", "edit_file",
-                         R"({"path":"note.txt","old_text":"hello pike","new_text":"hello world"})"),
+                    Call("c_edit", "edit",
+                         R"({"path":"note.txt","edits":[{"oldText":"hello pike","newText":"hello world"}]})"),
                     StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events =
                    {TextDelta{.text = "Verifying. "},
@@ -141,7 +141,7 @@ TEST_CASE("TurnEngine: multi-turn loop reads, edits, and verifies a workspace fi
   CHECK(transcript[1].role == MessageRole::kAssistant);
   CHECK(transcript[1].content == "Reading the note. ");
   REQUIRE(transcript[1].tool_calls.size() == 2);
-  CHECK(transcript[1].tool_calls[0].name == "read_file");
+  CHECK(transcript[1].tool_calls[0].name == "read");
   CHECK(transcript[2].role == MessageRole::kTool);
   CHECK(transcript[2].tool_call_id == "c_read");
   CHECK(transcript[2].content == "hello pike\n");
@@ -174,7 +174,7 @@ TEST_CASE("TurnEngine: codemode is advertised and can call workspace tools mid-r
   script.turns = {
       MockTurn{.events =
                    {Call("c_codemode", "codemode",
-                         R"({"script":"const text = await tools.read_file({ path: 'greeting.txt' }); return text.trim().toUpperCase();"})"),
+                         R"({"script":"const text = await tools.read({ path: 'greeting.txt' }); return text.trim().toUpperCase();"})"),
                     StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events = {TextDelta{.text = "Sandbox result received."},
                           StreamFinished{.reason = FinishReason::kStop}}},
@@ -212,8 +212,8 @@ TEST_CASE("TurnEngine: tool failures are fed back without aborting the run") {
   MockScript script;
   script.turns = {
       MockTurn{.events =
-                   {Call("c_edit", "edit_file",
-                         R"({"path":"doc.txt","old_text":"not-there","new_text":"x"})"),
+                   {Call("c_edit", "edit",
+                         R"({"path":"doc.txt","edits":[{"oldText":"not-there","newText":"x"}]})"),
                     StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events = {TextDelta{.text = "recovered"},
                           StreamFinished{.reason = FinishReason::kStop}}},

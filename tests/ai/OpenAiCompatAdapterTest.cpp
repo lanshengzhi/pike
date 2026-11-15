@@ -219,7 +219,7 @@ TEST_CASE("OpenAiCompatAdapter: reassembles indexed tool-call argument fragments
                                       {
                                           "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":"
                                           "[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\","
-                                          "\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}"
+                                          "\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]}"
                                           ",\"finish_reason\":null}]}\n\n",
                                           "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":"
                                           "[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}"
@@ -250,7 +250,7 @@ TEST_CASE("OpenAiCompatAdapter: reassembles indexed tool-call argument fragments
   CHECK(std::get<ToolCallDelta>(events[2]).arguments_fragment == "\"a\"}");
   const auto& reassembled = std::get<ToolCall>(events[3]);
   CHECK(reassembled.id == "call_abc");
-  CHECK(reassembled.name == "read_file");
+  CHECK(reassembled.name == "read");
   CHECK(reassembled.arguments == "{\"path\":\"a\"}");
   CHECK(std::get<StreamFinished>(events[4]).reason == FinishReason::kToolCalls);
 }
@@ -285,7 +285,7 @@ TEST_CASE("OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, a
                   .content = "Reading.",
                   .tool_calls = {pike::ai::ToolCallRef{
                       .id = "call_read",
-                      .name = "read_file",
+                      .name = "read",
                       .arguments = R"({"path":"a.txt"})",
                   }}},
               pike::ai::ModelMessage{.role = pike::ai::MessageRole::kTool,
@@ -293,7 +293,7 @@ TEST_CASE("OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, a
                                      .tool_call_id = "call_read"},
           },
       .tools = {pike::ai::ToolSchema{
-          .name = "read_file",
+          .name = "read",
           .description = "Read a workspace file.",
           .parameters_json =
               R"({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false})",
@@ -308,7 +308,7 @@ TEST_CASE("OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, a
   const auto& tools = parsed["tools"].get_array();
   REQUIRE(tools.size() == 1);
   CHECK(tools[0]["type"].get_string() == "function");
-  CHECK(tools[0]["function"]["name"].get_string() == "read_file");
+  CHECK(tools[0]["function"]["name"].get_string() == "read");
   CHECK(tools[0]["function"]["description"].get_string() ==
         "Read a workspace file.");
   const auto& parameters = tools[0]["function"]["parameters"];
@@ -327,7 +327,7 @@ TEST_CASE("OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, a
   REQUIRE(calls.size() == 1);
   CHECK(calls[0]["id"].get_string() == "call_read");
   CHECK(calls[0]["type"].get_string() == "function");
-  CHECK(calls[0]["function"]["name"].get_string() == "read_file");
+  CHECK(calls[0]["function"]["name"].get_string() == "read");
   CHECK(calls[0]["function"]["arguments"].get_string() ==
         R"({"path":"a.txt"})");
 
@@ -364,7 +364,7 @@ TEST_CASE("OpenAiCompatAdapter: assistant tool calls without text omit content")
                   .role = pike::ai::MessageRole::kAssistant,
                   .tool_calls = {pike::ai::ToolCallRef{
                       .id = "call_read",
-                      .name = "read_file",
+                      .name = "read",
                       .arguments = R"({"path":"a.txt"})",
                   }}},
               pike::ai::ModelMessage{.role = pike::ai::MessageRole::kTool,
@@ -386,7 +386,7 @@ TEST_CASE("OpenAiCompatAdapter: assistant tool calls without text omit content")
   CHECK(assistant.find("content") == assistant.end());
   const auto& calls = messages[1]["tool_calls"].get_array();
   REQUIRE(calls.size() == 1);
-  CHECK(calls[0]["function"]["name"].get_string() == "read_file");
+  CHECK(calls[0]["function"]["name"].get_string() == "read");
 
   // Tool results still carry their content verbatim.
   CHECK(messages[2]["content"].get_string() == "alpha\n");

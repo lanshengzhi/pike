@@ -69,12 +69,13 @@ struct CodemodeResult {
 // Embedded QuickJS-ng Codemode sandbox (docs/adr/0002).
 //
 // Guest programs run on the reactor thread. The global `tools` object exposes
-// `read_file`, `write_file`, `edit_file`, `bash`, and `call(name, args)`, each
-// returning a Promise settled by the asynchronous host bridge. Synchronous
-// guest `await` / `Promise.allSettled` is driven by a bounded nested
-// EventLoop::RunUntil pump, never by threads. Memory and wall-clock ceilings
-// are enforced by QuickJS itself (allocation limit + interrupt handler) and
-// surface as kSandboxMemoryLimit / kSandboxTimeout.
+// `read`, `write`, `edit`, `bash`, and `call(name, args)`, each returning a
+// Promise settled by the asynchronous host bridge. `tools.edit` takes
+// `{ path, edits: [{ oldText, newText }] }`, exactly like the model-facing
+// tool. Synchronous guest `await` / `Promise.allSettled` is driven by a
+// bounded nested EventLoop::RunUntil pump, never by threads. Memory and
+// wall-clock ceilings are enforced by QuickJS itself (allocation limit +
+// interrupt handler) and surface as kSandboxMemoryLimit / kSandboxTimeout.
 //
 // Host calls requested by one pump are started in guest request order: local
 // file tools run one at a time and wait for the shell commands requested before

@@ -254,15 +254,15 @@ TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, verifies, and feed
   WriteFile(script_dir.Path() + "/turn-0.sse",
             MakeTurnSse("Reading the note. ",
                         {ScriptedToolCall{.id = "call_read",
-                                          .name = "read_file",
+                                          .name = "read",
                                           .arguments = R"({"path":"note.txt"})"}},
                         "tool_calls"));
   WriteFile(script_dir.Path() + "/turn-1.sse",
             MakeTurnSse("Editing. ",
                         {ScriptedToolCall{.id = "call_edit",
-                                          .name = "edit_file",
+                                          .name = "edit",
                                           .arguments =
-                                              R"({"path":"note.txt","old_text":"hello pike","new_text":"hello world"})"}},
+                                              R"({"path":"note.txt","edits":[{"oldText":"hello pike","newText":"hello world"}]})"}},
                         "tool_calls"));
   WriteFile(script_dir.Path() + "/turn-2.sse",
             MakeTurnSse("Verifying. ",
@@ -286,7 +286,7 @@ TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, verifies, and feed
   CHECK(ReadFile(workspace.Path() + "/note.txt") == "hello world\n");
 
   // Every request the model saw is captured at the MockAdapter seam. The
-  // second turn must contain the read_file result (not just the original
+  // second turn must contain the read result (not just the original
   // prompt), and the fourth turn must contain every prior tool result,
   // proving the multi-turn feedback loop rather than four independent runs.
   const auto request0 = ReadJsonFile(capture_dir.Path() + "/request-0.json");
@@ -297,6 +297,16 @@ TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, verifies, and feed
   REQUIRE(request3.has_value());
 
   CHECK((*request0)["tools"].get_array().size() == 5);
+  std::vector<std::string> advertised_tools;
+  for (const auto& tool : (*request0)["tools"].get_array()) {
+    advertised_tools.push_back(tool.get_string());
+  }
+  CHECK(advertised_tools ==
+        std::vector<std::string>{"read", "write", "edit", "bash", "codemode"});
+  const std::string system_prompt = (*request0)["system"].get_string();
+  CHECK(system_prompt.find("read, write, edit") != std::string::npos);
+  CHECK(system_prompt.find("edits: [{ oldText, newText }]") !=
+        std::string::npos);
   const auto& messages1 = (*request1)["messages"].get_array();
   REQUIRE(messages1.size() == 3);
   CHECK(messages1[0]["role"].get_string() == "user");

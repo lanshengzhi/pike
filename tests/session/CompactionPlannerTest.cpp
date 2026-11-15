@@ -66,11 +66,11 @@ TEST_CASE("CompactionPlanner: keeps recent records and counts the replaced prefi
                  .text = "recent answer",
                  .tool_calls = {ToolCallRecord{
                      .id = "c1",
-                     .name = "read_file",
+                     .name = "read",
                      .arguments = R"({"path":"a.txt"})"}},
              }},
       {"r4", ToolExecutionRecord{.tool_call_id = "c1",
-                                 .tool_name = "read_file",
+                                 .tool_name = "read",
                                  .arguments_json = R"({"path":"a.txt"})",
                                  .success = true,
                                  .content = "file contents"}},

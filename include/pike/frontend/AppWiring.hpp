@@ -356,8 +356,15 @@ template <typename OAuthPrompt>
 [[nodiscard]] inline std::string BuildSystemPrompt(bool has_mcp_tools) {
   std::string system_prompt =
       "You are pike, a deterministic coding-agent runtime. You can use the "
-      "built-in workspace tools read_file, write_file, edit_file, bash, and "
-      "codemode (JavaScript that calls those tools asynchronously).";
+      "built-in workspace tools read, write, edit, bash, and codemode "
+      "(JavaScript that calls those tools asynchronously as tools.read, "
+      "tools.write, tools.edit, and tools.bash, or generically as "
+      "tools.call(name, args)). Use read to examine files instead of cat or "
+      "sed, write only for new files or complete rewrites, and edit for "
+      "targeted changes. edit takes { path, edits: [{ oldText, newText }] }: "
+      "every oldText must exactly and uniquely match the original file and "
+      "must not overlap another edit in the same call, so batch disjoint "
+      "changes to one file into a single call.";
   if (has_mcp_tools) {
     system_prompt +=
         " MCP server tools are available under the mcp__<server>__<tool> names.";

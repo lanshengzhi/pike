@@ -159,7 +159,7 @@ TEST_CASE("TUI E2E: live tool cards render tail previews into scrollback") {
   WriteFile(script_dir.Path() + "/turn-0.sse",
             MakeTurnSse("Reading the note.",
                         {ScriptedToolCall{.id = "call_read",
-                                          .name = "read_file",
+                                          .name = "read",
                                           .arguments = R"({"path":"note.txt"})"}},
                         "tool_calls"));
   WriteFile(script_dir.Path() + "/turn-1.sse",
@@ -173,8 +173,7 @@ TEST_CASE("TUI E2E: live tool cards render tail previews into scrollback") {
   REQUIRE(process->WaitFor("idle", 5000));
 
   CHECK(process->Write("read the note\n"));
-  CHECK(process->WaitFor("read_file", 5000));
-  CHECK(process->WaitFor("tool> read_file", 5000));
+  CHECK(process->WaitFor("tool> read", 5000));
   CHECK(process->WaitFor("hello from the tool", 5000));
   CHECK(process->WaitFor("Tool result received.", 5000));
   CHECK(process->WaitForCount("idle", 2, 5000));

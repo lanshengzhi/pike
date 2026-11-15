@@ -123,7 +123,7 @@ TEST_CASE("JournalWriter: every ConversationRecord variant round-trips losslessl
           .reasoning_signature = "signature-abc",
           .tool_calls =
               {ToolCallRecord{.id = "call-a",
-                              .name = "read_file",
+                              .name = "read",
                               .arguments = R"({"path":"a.txt"})"},
                ToolCallRecord{.id = "call-b",
                               .name = "bash",

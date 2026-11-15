@@ -65,8 +65,8 @@ struct ToolOutputChunk {
   std::string text{};
 };
 
-// Executes the built-in workspace tools (`read_file`, `write_file`,
-// `edit_file`, `bash`, `codemode`) through the five-stage Tool Pipeline:
+// Executes the built-in workspace tools (`read`, `write`, `edit`, `bash`,
+// `codemode`) through the five-stage Tool Pipeline:
 //
 //   Validate   - parse the arguments JSON and check required fields and
 //                types per tool. Unknown fields, missing required fields,
@@ -88,12 +88,16 @@ struct ToolOutputChunk {
 //                the workspace as of its guest request position.
 //   Execute    - run the scheduled lanes on the reactor thread. bash runs
 //                asynchronously through the ProcDriver and is pumped to
-//                completion with EventLoop::RunUntil; read_file streams
-//                through reactor-scheduled chunk reads; the remaining local
-//                file tools run synchronously against the workspace. File
-//                opens are non-blocking, re-check that the opened inode is a
-//                regular file, and compare its device/inode with the
-//                authorized identity before reading, truncating, or writing.
+//                completion with EventLoop::RunUntil; read streams through
+//                reactor-scheduled chunk reads; the remaining local file tools
+//                run synchronously against the workspace. File opens are
+//                non-blocking, re-check that the opened inode is a regular
+//                file, and compare its device/inode with the authorized
+//                identity before reading, truncating, or writing. edit matches
+//                every edits[].oldText against the original content, rejects a
+//                non-unique or overlapping range, and writes only after every
+//                edit has matched, so a failed call never leaves a partial
+//                result on disk.
 //   Normalize  - project every result back to a ToolOutcome in the original
 //                request order, success or failure.
 //
@@ -123,7 +127,7 @@ class ToolPipeline {
     std::chrono::milliseconds bash_default_timeout{30000};
     // Per-stream capture cap for bash output.
     std::size_t max_output_bytes{1u << 20};
-    // Maximum bytes read_file returns.
+    // Maximum bytes read returns.
     std::size_t max_read_bytes{1u << 20};
     // QuickJS guest allocation ceiling for the codemode tool.
     std::size_t codemode_memory_limit_bytes{64u << 20};

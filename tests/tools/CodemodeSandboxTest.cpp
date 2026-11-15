@@ -132,7 +132,7 @@ TEST_CASE("ToolPipeline codemode: awaits host tools sequentially and consolidate
   ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
 
   const ToolOutcome outcome = RunCodemode(pipeline, R"(
-    const first = await tools.read_file({ path: "note.txt", limit: 1 });
+    const first = await tools.read({ path: "note.txt", limit: 1 });
     const second = await tools.bash({ command: "printf 'from-bash'" });
     return JSON.stringify({
       first: first.trim(),
@@ -144,6 +144,106 @@ TEST_CASE("ToolPipeline codemode: awaits host tools sequentially and consolidate
   CHECK(outcome.success == true);
   CHECK(outcome.content == R"({"first":"alpha","second":"from-bash"})");
 }
+TEST_CASE("ToolPipeline codemode: tools.edit applies multiple edits and call() exposes the same catalog") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    const write = await tools.call("write", { path: "note.txt", content: "alpha beta\n" });
+    const direct = await tools.edit({
+      path: "note.txt",
+      edits: [
+        { oldText: "alpha", newText: "ALPHA" },
+        { oldText: "beta", newText: "BETA" },
+      ],
+    });
+    const via_call = await tools.call("edit", {
+      path: "note.txt",
+      edits: [{ oldText: "ALPHA BETA", newText: "done" }],
+    });
+    const via_read = await tools.call("read", { path: "note.txt" });
+    return JSON.stringify({
+      write: write.trim(),
+      direct: direct.trim(),
+      via_call: via_call.trim(),
+      text: via_read.trim(),
+    });
+  )");
+
+  CAPTURE(outcome.error.message);
+  CHECK(outcome.success == true);
+  CHECK(outcome.content.find(R"("write":"wrote 11 bytes to note.txt")") !=
+        std::string::npos);
+  CHECK(outcome.content.find(
+            std::string{"\"direct\":\"edited note.txt (2 edits)\""}) !=
+        std::string::npos);
+  CHECK(outcome.content.find(R"("via_call":"edited note.txt")") !=
+        std::string::npos);
+  CHECK(outcome.content.find(R"("text":"done")") != std::string::npos);
+  CHECK(ReadFileText(workspace.Path(), "note.txt") == "done\n");
+}
+
+TEST_CASE("ToolPipeline codemode: legacy tool names are not exposed") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(workspace.Path() + "/note.txt", "alpha\n");
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    const current = ["read", "write", "edit", "bash", "call"]
+      .map((name) => typeof tools[name]);
+    const legacy = ["read_file", "write_file", "edit_file"]
+      .map((name) => typeof tools[name]);
+    let code = "none";
+    try {
+      await tools.call("read_file", { path: "note.txt" });
+    } catch (error) {
+      code = error.code;
+    }
+    return JSON.stringify({ current, legacy, code });
+  )");
+
+  CAPTURE(outcome.error.message);
+  CHECK(outcome.success == true);
+  CHECK(outcome.content.find(
+            R"("current":["function","function","function","function","function"])") !=
+        std::string::npos);
+  CHECK(outcome.content.find(
+            R"("legacy":["undefined","undefined","undefined"])") !=
+        std::string::npos);
+  CHECK(outcome.content.find(R"("code":"ToolValidationFailed")") !=
+        std::string::npos);
+}
+
+TEST_CASE("ToolPipeline codemode: a failed multi-edit never leaves a partial result") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(workspace.Path() + "/note.txt", "first\nsecond\n");
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  const ToolOutcome outcome = RunCodemode(pipeline, R"(
+    try {
+      await tools.edit({
+        path: "note.txt",
+        edits: [
+          { oldText: "first", newText: "FIRST" },
+          { oldText: "missing", newText: "x" },
+        ],
+      });
+      return "accepted";
+    } catch (error) {
+      return error.code + ":" + error.message;
+    }
+  )");
+
+  CAPTURE(outcome.error.message);
+  CHECK(outcome.success == true);
+  CHECK(outcome.content.find("ToolExecutionFailed") != std::string::npos);
+  CHECK(outcome.content.find("matched 0") != std::string::npos);
+  CHECK(ReadFileText(workspace.Path(), "note.txt") == "first\nsecond\n");
+}
+
 TEST_CASE("ToolPipeline codemode: Promise.allSettled runs host tools concurrently and filters failures") {
   pike::EventLoop loop;
   TempDir workspace;
@@ -152,8 +252,8 @@ TEST_CASE("ToolPipeline codemode: Promise.allSettled runs host tools concurrentl
 
   const ToolOutcome outcome = RunCodemode(pipeline, R"(
     const settled = await Promise.allSettled([
-      tools.read_file({ path: "note.txt" }),
-      tools.read_file({ path: "missing.txt" }),
+      tools.read({ path: "note.txt" }),
+      tools.read({ path: "missing.txt" }),
       tools.bash({ command: "printf ok" }),
     ]);
     const values = settled
@@ -208,7 +308,7 @@ TEST_CASE("ToolPipeline codemode: a trailing expression is the completion value"
   ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
 
   const ToolOutcome outcome = RunCodemode(pipeline, R"(
-    const text = await tools.read_file({ path: "note.txt" });
+    const text = await tools.read({ path: "note.txt" });
     text.trim();
   )");
 
@@ -314,10 +414,10 @@ TEST_CASE("ToolPipeline codemode: host calls keep strict guest request order") {
 
   const ToolOutcome outcome = RunCodemode(pipeline, R"(
     const settled = await Promise.allSettled([
-      tools.write_file({ path: "race.txt", content: "first" }),
-      tools.write_file({ path: "race.txt", content: "second" }),
+      tools.write({ path: "race.txt", content: "first" }),
+      tools.write({ path: "race.txt", content: "second" }),
       tools.bash({ command: "sleep 0.1; cat race.txt" }),
-      tools.write_file({ path: "race.txt", content: "third" }),
+      tools.write({ path: "race.txt", content: "third" }),
     ]);
     const rejected = settled.filter((entry) => entry.status === "rejected");
     if (rejected.length > 0) throw rejected[0].reason;
@@ -372,15 +472,15 @@ TEST_CASE("ToolPipeline codemode: a timed-out run leaves no queued host calls be
   const ToolOutcome timed_out = RunCodemode(pipeline, R"(
     await Promise.allSettled([
       tools.bash({ command: "sleep 5" }),
-      tools.write_file({ path: "abandoned.txt", content: "never" }),
+      tools.write({ path: "abandoned.txt", content: "never" }),
     ]);
   )");
   CHECK(timed_out.success == false);
   CHECK(timed_out.error.code == pike::ErrorCode::kSandboxTimeout);
 
   const ToolOutcome next_run = RunCodemode(pipeline, R"(
-    await tools.write_file({ path: "kept.txt", content: "kept" });
-    return (await tools.read_file({ path: "kept.txt" })).trim();
+    await tools.write({ path: "kept.txt", content: "kept" });
+    return (await tools.read({ path: "kept.txt" })).trim();
   )");
   CAPTURE(next_run.error.message);
   CHECK(next_run.success == true);
@@ -396,9 +496,9 @@ TEST_CASE("ToolPipeline codemode: reads observe the mutations requested before t
 
   const ToolOutcome outcome = RunCodemode(pipeline, R"(
     const settled = await Promise.allSettled([
-      tools.write_file({ path: "note.txt", content: "first" }),
-      tools.edit_file({ path: "note.txt", old_text: "first", new_text: "second" }),
-      tools.read_file({ path: "note.txt" }),
+      tools.write({ path: "note.txt", content: "first" }),
+      tools.edit({ path: "note.txt", edits: [{ oldText: "first", newText: "second" }] }),
+      tools.read({ path: "note.txt" }),
     ]);
     return settled[2].value.trim();
   )");

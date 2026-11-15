@@ -19,20 +19,20 @@ using pike::EventLoop;
 constexpr std::string_view kScriptFilename = "codemode.js";
 
 enum class HostTool : int {
-  kReadFile = 0,
-  kWriteFile = 1,
-  kEditFile = 2,
+  kRead = 0,
+  kWrite = 1,
+  kEdit = 2,
   kBash = 3,
 };
 
 constexpr std::string_view HostToolName(HostTool tool) {
   switch (tool) {
-    case HostTool::kReadFile:
-      return "read_file";
-    case HostTool::kWriteFile:
-      return "write_file";
-    case HostTool::kEditFile:
-      return "edit_file";
+    case HostTool::kRead:
+      return "read";
+    case HostTool::kWrite:
+      return "write";
+    case HostTool::kEdit:
+      return "edit";
     case HostTool::kBash:
       return "bash";
   }
@@ -293,12 +293,9 @@ pike::Status RegisterTools(JSContext* ctx) {
   };
 
   const bool ok =
-      define("read_file", HostToolCall,
-             static_cast<int>(HostTool::kReadFile)) &&
-      define("write_file", HostToolCall,
-             static_cast<int>(HostTool::kWriteFile)) &&
-      define("edit_file", HostToolCall,
-             static_cast<int>(HostTool::kEditFile)) &&
+      define("read", HostToolCall, static_cast<int>(HostTool::kRead)) &&
+      define("write", HostToolCall, static_cast<int>(HostTool::kWrite)) &&
+      define("edit", HostToolCall, static_cast<int>(HostTool::kEdit)) &&
       define("bash", HostToolCall, static_cast<int>(HostTool::kBash)) &&
       define("call", HostToolCall, /*magic=*/-1);
   if (!ok) {

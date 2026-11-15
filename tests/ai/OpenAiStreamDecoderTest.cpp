@@ -125,7 +125,7 @@ TEST_CASE("OpenAiStreamDecoder: indexed multi-fragment tool calls reassemble") {
 
   const std::vector<std::string> payloads{
       // First fragment for index 0 carries id + name; arguments start empty.
-      R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"read_file","arguments":""}}]},"finish_reason":null}]})",
+      R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"read","arguments":""}}]},"finish_reason":null}]})",
       // First fragment for index 1 interleaves before index 0 continues.
       R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_def","type":"function","function":{"name":"bash","arguments":"{\"cmd\":"}}]},"finish_reason":null}]})",
       R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a\"}"}}]},"finish_reason":null}]})",
@@ -140,13 +140,13 @@ TEST_CASE("OpenAiStreamDecoder: indexed multi-fragment tool calls reassemble") {
 
   // Incremental fragments stream in arrival order...
   const std::vector<StreamEvent> expected{
-      ToolCallDelta{.index = 0, .id = "call_abc", .name = "read_file", .arguments_fragment = ""},
+      ToolCallDelta{.index = 0, .id = "call_abc", .name = "read", .arguments_fragment = ""},
       ToolCallDelta{.index = 1, .id = "call_def", .name = "bash", .arguments_fragment = "{\"cmd\":"},
       ToolCallDelta{.index = 0, .arguments_fragment = "{\"path\":\"a\"}"},
       ToolCallDelta{.index = 1, .arguments_fragment = "\"ls\"}"},
       // ...then fully reassembled tool calls (ascending index) precede the
       // finish event, so downstream consumers never join JSON fragments.
-      ToolCall{.index = 0, .id = "call_abc", .name = "read_file", .arguments = "{\"path\":\"a\"}"},
+      ToolCall{.index = 0, .id = "call_abc", .name = "read", .arguments = "{\"path\":\"a\"}"},
       ToolCall{.index = 1, .id = "call_def", .name = "bash", .arguments = "{\"cmd\":\"ls\"}"},
       StreamFinished{.reason = FinishReason::kToolCalls},
       Usage{.prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15},
@@ -164,7 +164,7 @@ TEST_CASE("OpenAiStreamDecoder: text, reasoning, and tool deltas combine in one 
 
   const std::vector<std::string> payloads{
       R"({"choices":[{"index":0,"delta":{"reasoning_content":"think"},"finish_reason":null}]})",
-      R"({"choices":[{"index":0,"delta":{"content":"I'll read that.","tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":null}]})",
+      R"({"choices":[{"index":0,"delta":{"content":"I'll read that.","tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"read","arguments":"{}"}}]},"finish_reason":null}]})",
       R"({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})",
   };
   for (const auto& payload : payloads) {
@@ -176,7 +176,7 @@ TEST_CASE("OpenAiStreamDecoder: text, reasoning, and tool deltas combine in one 
   CHECK(std::get<TextDelta>(events[1]).text == "I'll read that.");
   const auto& delta = std::get<pike::ai::ToolCallDelta>(events[2]);
   CHECK(delta.id == "call_x");
-  CHECK(delta.name == "read_file");
+  CHECK(delta.name == "read");
   CHECK(std::get<pike::ai::ToolCall>(events[3]).arguments == "{}");
   CHECK(std::get<StreamFinished>(events[4]).reason == FinishReason::kToolCalls);
 }
@@ -184,7 +184,7 @@ TEST_CASE("OpenAiStreamDecoder: text, reasoning, and tool deltas combine in one 
 TEST_CASE("OpenAiStreamDecoder: malformed reassembled tool-call arguments fail") {
   OpenAiStreamDecoder decoder{[](const StreamEvent&) {}};
   const std::vector<std::string> payloads{
-      R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_bad","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]},"finish_reason":null}]})",
+      R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_bad","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]},"finish_reason":null}]})",
       R"({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})",
   };
   REQUIRE(decoder.FeedSseEvent(DataEvent(payloads[0])).has_value());

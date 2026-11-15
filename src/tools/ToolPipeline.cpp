@@ -33,24 +33,40 @@ namespace pike::tools {
 
 // ---- Argument structs -------------------------------------------------------
 // Wire structs keep required strings optional so a missing field is distinct
-// from an explicitly empty value (write_file with no `content` must never
+// from an explicitly empty value (write with no `content` must never
 // truncate a file). Unknown keys are schema violations.
 //
 // Named (not anonymous): glaze's reflection instantiates cross-TU templates
 // over these types, which requires linkage.
 namespace tool_wire {
 
-struct ReadFileWire {
+struct ReadWire {
   std::optional<std::string> path{};
   std::optional<std::uint64_t> offset{};
   std::optional<std::uint64_t> limit{};
 };
-struct WriteFileWire {
+struct WriteWire {
   std::optional<std::string> path{};
   std::optional<std::string> content{};
 };
-struct EditFileWire {
+// One entry of the model-facing `edits` array. CamelCase member names are the
+// wire keys; every other key inside an entry is a schema violation.
+struct EditPairWire {
+  std::optional<std::string> oldText{};
+  std::optional<std::string> newText{};
+};
+// `edits` is the supported shape. The top-level legacy single-edit fields stay
+// parseable for clients written against the original single-edit contract
+// (`oldText` / `newText`) and pike's earlier snake_case spelling (`old_text` /
+// `new_text`).
+// Validation accepts a complete legacy pair only as a one-element edit list and
+// rejects mixing it with `edits`, so the compatibility path cannot weaken the
+// uniqueness, overlap, or no-partial-write checks.
+struct EditWire {
   std::optional<std::string> path{};
+  std::optional<std::vector<EditPairWire>> edits{};
+  std::optional<std::string> oldText{};
+  std::optional<std::string> newText{};
   std::optional<std::string> old_text{};
   std::optional<std::string> new_text{};
 };
@@ -74,9 +90,9 @@ using namespace tool_wire;
 // ---- Built-in tool registry -------------------------------------------------
 
 enum class ToolKind : std::uint8_t {
-  kReadFile,
-  kWriteFile,
-  kEditFile,
+  kRead,
+  kWrite,
+  kEdit,
   kBash,
   kCodemode
 };
@@ -89,28 +105,32 @@ struct ToolSpec {
   std::string_view parameters_schema;  // JSON Schema object for `arguments`.
 };
 
-constexpr std::string_view kReadFileSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative or absolute path to read."},"offset":{"type":"integer","minimum":1,"description":"1-based line number of the first line returned."},"limit":{"type":"integer","minimum":1,"description":"Maximum number of lines returned."}},"required":["path"],"additionalProperties":false})";
-constexpr std::string_view kWriteFileSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative or absolute path to write."},"content":{"type":"string","description":"Complete new file content."}},"required":["path","content"],"additionalProperties":false})";
-constexpr std::string_view kEditFileSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative or absolute path to edit."},"old_text":{"type":"string","description":"Exact text to replace; must occur exactly once."},"new_text":{"type":"string","description":"Replacement text."}},"required":["path","old_text","new_text"],"additionalProperties":false})";
+constexpr std::string_view kReadSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)."},"offset":{"type":"integer","minimum":1,"description":"Line number to start reading from (1-indexed)."},"limit":{"type":"integer","minimum":1,"description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false})";
+constexpr std::string_view kWriteSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to write (relative or absolute)."},"content":{"type":"string","description":"Content to write to the file; missing parent directories are created."}},"required":["path","content"],"additionalProperties":false})";
+constexpr std::string_view kEditSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to edit (relative or absolute)."},"edits":{"type":"array","minItems":1,"description":"One or more targeted replacements, each matched against the original file. Every oldText must be unique and must not overlap another edit; merge nearby changes into one edit.","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text for one targeted replacement. Must occur exactly once in the original file and must not overlap another edits[].oldText."},"newText":{"type":"string","description":"Replacement text for this targeted edit."}},"required":["oldText","newText"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false})";
 constexpr std::string_view kBashSchema = R"({"type":"object","properties":{"command":{"type":"string","description":"Shell command executed with /bin/sh -c inside the workspace."},"timeout_ms":{"type":"integer","minimum":1,"description":"Per-invocation timeout ceiling in milliseconds."}},"required":["command"],"additionalProperties":false})";
-constexpr std::string_view kCodemodeSchema = R"({"type":"object","properties":{"script":{"type":"string","description":"JavaScript program executed in an embedded QuickJS sandbox. It may use top-level await and return a value. The global tools object exposes read_file, write_file, edit_file, bash, and call(name, args); each returns a Promise."},"timeout_ms":{"type":"integer","minimum":1,"description":"Per-invocation wall-clock timeout ceiling in milliseconds."}},"required":["script"],"additionalProperties":false})";
+constexpr std::string_view kCodemodeSchema = R"({"type":"object","properties":{"script":{"type":"string","description":"JavaScript program executed in an embedded QuickJS sandbox. It may use top-level await and return a value. The global tools object exposes read, write, edit, bash, and call(name, args); each returns a Promise. tools.edit accepts { path, edits: [{ oldText, newText }] }."},"timeout_ms":{"type":"integer","minimum":1,"description":"Per-invocation wall-clock timeout ceiling in milliseconds."}},"required":["script"],"additionalProperties":false})";
 
 constexpr ToolSpec kToolSpecs[] = {
-    ToolSpec{.name = "read_file",
-             .kind = ToolKind::kReadFile,
+    ToolSpec{.name = "read",
+             .kind = ToolKind::kRead,
              .read_only = true,
              .description = "Read a workspace file, optionally by line offset and limit.",
-             .parameters_schema = kReadFileSchema},
-    ToolSpec{.name = "write_file",
-             .kind = ToolKind::kWriteFile,
+             .parameters_schema = kReadSchema},
+    ToolSpec{.name = "write",
+             .kind = ToolKind::kWrite,
              .read_only = false,
-             .description = "Write a workspace file, creating missing parent directories.",
-             .parameters_schema = kWriteFileSchema},
-    ToolSpec{.name = "edit_file",
-             .kind = ToolKind::kEditFile,
+             .description =
+                 "Write content to a workspace file, creating missing parent "
+                 "directories and overwriting an existing file.",
+             .parameters_schema = kWriteSchema},
+    ToolSpec{.name = "edit",
+             .kind = ToolKind::kEdit,
              .read_only = false,
-             .description = "Replace exactly one unique occurrence of exact text in a workspace file.",
-             .parameters_schema = kEditFileSchema},
+             .description =
+                 "Edit a workspace file with one or more unique, non-overlapping "
+                 "exact-text replacements, all matched against the original content.",
+             .parameters_schema = kEditSchema},
     ToolSpec{.name = "bash",
              .kind = ToolKind::kBash,
              .read_only = false,
@@ -136,19 +156,22 @@ const ToolSpec* FindTool(std::string_view name) {
 }
 
 
-struct ReadFileArgs {
+struct ReadArgs {
   std::string path{};
   std::optional<std::uint64_t> offset{};
   std::optional<std::uint64_t> limit{};
 };
-struct WriteFileArgs {
+struct WriteArgs {
   std::string path{};
   std::string content{};
 };
-struct EditFileArgs {
-  std::string path{};
+struct EditPair {
   std::string old_text{};
   std::string new_text{};
+};
+struct EditArgs {
+  std::string path{};
+  std::vector<EditPair> edits{};
 };
 struct BashArgs {
   std::string command{};
@@ -179,6 +202,96 @@ pike::Error MissingRequired(std::string_view tool, std::string_view field) {
       pike::ErrorCode::kToolValidationFailed,
       std::string{tool} + ": missing required string field '" +
           std::string{field} + "'");
+}
+
+// Normalizes the supported `edits` array or a complete legacy single-edit
+// pair into one edit list. The legacy forms are accepted only on their own
+// (never combined with `edits` or with each other) and each entry is still
+// checked for required, non-empty oldText, so compatibility cannot bypass the
+// uniqueness/overlap/no-partial-write contract enforced at execution time.
+pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
+  const bool has_legacy_camel =
+      wire.oldText.has_value() || wire.newText.has_value();
+  const bool has_legacy_snake =
+      wire.old_text.has_value() || wire.new_text.has_value();
+  if (wire.edits.has_value() && (has_legacy_camel || has_legacy_snake)) {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "edit: 'edits' cannot be combined with legacy top-level oldText/newText "
+        "fields");
+  }
+
+  std::vector<EditPair> edits;
+  if (wire.edits.has_value()) {
+    edits.reserve(wire.edits->size());
+    for (std::size_t i = 0; i < wire.edits->size(); ++i) {
+      EditPairWire& entry = (*wire.edits)[i];
+      const std::string label = "edits[" + std::to_string(i) + "]";
+      if (!entry.oldText.has_value()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "edit: " + label +
+                              ": missing required string field 'oldText'");
+      }
+      if (!entry.newText.has_value()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "edit: " + label +
+                              ": missing required string field 'newText'");
+      }
+      if (entry.oldText->empty()) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "edit: " + label +
+                              ".oldText must be a non-empty string");
+      }
+      edits.push_back(EditPair{.old_text = std::move(*entry.oldText),
+                               .new_text = std::move(*entry.newText)});
+    }
+  } else if (has_legacy_camel && has_legacy_snake) {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "edit: legacy single-edit fields are ambiguous; use either "
+        "oldText/newText or old_text/new_text");
+  } else if (has_legacy_camel) {
+    if (!wire.oldText.has_value()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "edit: missing required string field 'oldText'");
+    }
+    if (!wire.newText.has_value()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "edit: missing required string field 'newText'");
+    }
+    if (wire.oldText->empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "edit: oldText must be a non-empty string");
+    }
+    edits.push_back(EditPair{.old_text = std::move(*wire.oldText),
+                             .new_text = std::move(*wire.newText)});
+  } else if (has_legacy_snake) {
+    if (!wire.old_text.has_value()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "edit: missing required string field 'old_text'");
+    }
+    if (!wire.new_text.has_value()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "edit: missing required string field 'new_text'");
+    }
+    if (wire.old_text->empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "edit: old_text must be a non-empty string");
+    }
+    edits.push_back(EditPair{.old_text = std::move(*wire.old_text),
+                             .new_text = std::move(*wire.new_text)});
+  } else {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "edit: missing required array field 'edits' (or a complete legacy "
+        "oldText/newText pair)");
+  }
+
+  if (edits.empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "edit: edits must contain at least one replacement");
+  }
+  return edits;
 }
 
 // ---- Filesystem helpers ------------------------------------------------------
@@ -241,7 +354,7 @@ pike::Error TargetChanged(std::string_view action, std::string_view path) {
 // Authorize stage for file tools: stat the already-canonicalized target with
 // lstat (a final symlink means it was swapped after realpath), reject existing
 // non-regular targets, and remember a regular target's identity so Execute can
-// prove it opened the same inode. A missing target is allowed for write_file.
+// prove it opened the same inode. A missing target is allowed for write.
 pike::Result<std::optional<FileIdentity>> AuthorizeFileTarget(
     const std::string& resolved, std::string_view display_path) {
   struct stat st {};
@@ -525,7 +638,7 @@ struct ValidatedCall {
   ToolCallRequest request;
   const ToolSpec* spec;  // nullptr for a dynamic tool.
   const DynamicEntry* dynamic{nullptr};
-  std::variant<ReadFileArgs, WriteFileArgs, EditFileArgs, BashArgs, CodemodeArgs>
+  std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, CodemodeArgs>
       args;
   std::string resolved_path{};  // File tools: workspace-absolute target.
   // File tools: identity of the regular target observed during Authorize.
@@ -553,7 +666,7 @@ ToolOutcome FailOutcome(const ToolCallRequest& request, pike::Error error,
   return outcome;
 }
 
-std::string SelectReadLines(const std::string& data, const ReadFileArgs& args) {
+std::string SelectReadLines(const std::string& data, const ReadArgs& args) {
   // Locate line boundaries: line i starts at offsets[i]; a line's slice runs
   // up to and including its terminating newline when one exists.
   std::vector<std::size_t> starts;
@@ -583,9 +696,9 @@ std::string SelectReadLines(const std::string& data, const ReadFileArgs& args) {
   return selected;
 }
 
-ToolOutcome ExecuteReadFile(const ToolCallRequest& request, const ReadFileArgs& args,
-                            const std::string& resolved, std::size_t max_read_bytes,
-                            std::optional<FileIdentity> authorized_identity) {
+ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
+                        const std::string& resolved, std::size_t max_read_bytes,
+                        std::optional<FileIdentity> authorized_identity) {
   auto snapshot =
       ReadWholeFile(resolved, max_read_bytes, authorized_identity);
   if (!snapshot.has_value()) {
@@ -648,7 +761,7 @@ void ExecuteReadGroup(
       task->fd = -1;
     }
     const ValidatedCall& call = *task->call;
-    const ReadFileArgs& args = std::get<ReadFileArgs>(call.args);
+    const ReadArgs& args = std::get<ReadArgs>(call.args);
     if (task->error.has_value()) {
       outcomes[task->outcome_index] =
           FailOutcome(call.request, *task->error);
@@ -673,7 +786,7 @@ void ExecuteReadGroup(
       return;
     }
     const ValidatedCall& call = *task->call;
-    const ReadFileArgs& args = std::get<ReadFileArgs>(call.args);
+    const ReadArgs& args = std::get<ReadArgs>(call.args);
     const std::size_t cap = config.max_read_bytes;
     if (task->data.size() > cap) {
       task->truncated = true;
@@ -725,7 +838,7 @@ void ExecuteReadGroup(
     task->call = &*validated[index];
     task->outcome_index = index;
     tasks.push_back(task);
-    const ReadFileArgs& args = std::get<ReadFileArgs>(task->call->args);
+    const ReadArgs& args = std::get<ReadArgs>(task->call->args);
     notify(task->call->request, ToolPipeline::ExecutionPhase::kStarted);
     const pike::Result<int> opened = OpenRegularFile(
         task->call->resolved_path, args.path,
@@ -765,9 +878,9 @@ void ExecuteReadGroup(
   }
 }
 
-ToolOutcome ExecuteWriteFile(const ToolCallRequest& request, const WriteFileArgs& args,
-                             const std::string& resolved,
-                             std::optional<FileIdentity> authorized_identity) {
+ToolOutcome ExecuteWrite(const ToolCallRequest& request, const WriteArgs& args,
+                         const std::string& resolved,
+                         std::optional<FileIdentity> authorized_identity) {
   if (const pike::Status st = CreateParentDirs(resolved); !st.has_value()) {
     return FailOutcome(request, st.error());
   }
@@ -780,9 +893,9 @@ ToolOutcome ExecuteWriteFile(const ToolCallRequest& request, const WriteFileArgs
                                 " bytes to " + args.path);
 }
 
-ToolOutcome ExecuteEditFile(const ToolCallRequest& request, const EditFileArgs& args,
-                            const std::string& resolved, std::size_t max_read_bytes,
-                            std::optional<FileIdentity> authorized_identity) {
+ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
+                        const std::string& resolved, std::size_t max_read_bytes,
+                        std::optional<FileIdentity> authorized_identity) {
   auto snapshot =
       ReadWholeFile(resolved, max_read_bytes, authorized_identity);
   if (!snapshot.has_value()) {
@@ -790,38 +903,90 @@ ToolOutcome ExecuteEditFile(const ToolCallRequest& request, const EditFileArgs& 
   }
   const std::string& data = snapshot->data;
 
-  // Count non-overlapping occurrences, left to right.
-  std::size_t occurrences = 0;
-  std::size_t position = 0;
-  while ((position = data.find(args.old_text, position)) != std::string::npos) {
-    ++occurrences;
-    position += args.old_text.size();
-  }
-  if (occurrences == 0) {
-    return FailOutcome(request,
-                       pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                                       "edit_file: old_text matched 0 locations in '" +
-                                           args.path + "' (must match exactly 1)"),
-                       "old_text must match exactly one location, matched 0");
-  }
-  if (occurrences > 1) {
-    return FailOutcome(request,
-                       pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                                       "edit_file: old_text matched " +
-                                           std::to_string(occurrences) + " locations in '" +
-                                           args.path + "' (must match exactly 1)"),
-                       "old_text must match exactly one location");
+  // Match every edit against the original content, never against the result of
+  // an earlier edit. Each oldText must match exactly one unique location.
+  struct Match {
+    std::size_t index{0};
+    std::size_t length{0};
+    std::size_t edit_index{0};
+    const EditPair* edit{nullptr};
+  };
+  std::vector<Match> matches;
+  matches.reserve(args.edits.size());
+  for (std::size_t i = 0; i < args.edits.size(); ++i) {
+    const EditPair& edit = args.edits[i];
+    std::size_t occurrences = 0;
+    std::size_t first = std::string::npos;
+    std::size_t position = 0;
+    while ((position = data.find(edit.old_text, position)) !=
+           std::string::npos) {
+      if (occurrences == 0) {
+        first = position;
+      }
+      ++occurrences;
+      position += edit.old_text.size();
+    }
+    const std::string label = "edits[" + std::to_string(i) + "].oldText";
+    if (occurrences == 0) {
+      return FailOutcome(
+          request,
+          pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                          "edit: " + label + " matched 0 locations in '" +
+                              args.path + "' (must match exactly 1)"),
+          label + " must match exactly one location, matched 0");
+    }
+    if (occurrences > 1) {
+      return FailOutcome(
+          request,
+          pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                          "edit: " + label + " matched " +
+                              std::to_string(occurrences) +
+                              " locations in '" + args.path +
+                              "' (must match exactly 1)"),
+          label + " must match exactly one location");
+    }
+    matches.push_back(Match{.index = first,
+                             .length = edit.old_text.size(),
+                             .edit_index = i,
+                             .edit = &edit});
   }
 
-  const std::size_t at = data.find(args.old_text);
+  // Reject overlapping or nested ranges before any write. Sorting by start
+  // makes adjacent range comparisons sufficient.
+  std::sort(matches.begin(), matches.end(),
+            [](const Match& lhs, const Match& rhs) {
+              return lhs.index < rhs.index;
+            });
+  for (std::size_t i = 1; i < matches.size(); ++i) {
+    const Match& previous = matches[i - 1];
+    const Match& current = matches[i];
+    if (previous.index + previous.length > current.index) {
+      return FailOutcome(
+          request,
+          pike::MakeError(
+              pike::ErrorCode::kToolExecutionFailed,
+              "edit: edits[" + std::to_string(previous.edit_index) +
+                  "] and edits[" + std::to_string(current.edit_index) +
+                  "] overlap in '" + args.path +
+                  "'; merge them into one edit or target disjoint regions"));
+    }
+  }
+
+  // Apply from the end so offsets stay valid against the original content.
   std::string updated = data;
-  updated.replace(at, args.old_text.size(), args.new_text);
+  for (auto it = matches.rbegin(); it != matches.rend(); ++it) {
+    updated.replace(it->index, it->length, it->edit->new_text);
+  }
   if (const pike::Status st =
           WriteWholeFile(resolved, updated, 0644, snapshot->identity);
       !st.has_value()) {
     return FailOutcome(request, st.error());
   }
-  return OkOutcome(request, "edited " + args.path);
+  if (matches.size() == 1) {
+    return OkOutcome(request, "edited " + args.path);
+  }
+  return OkOutcome(request, "edited " + args.path + " (" +
+                                std::to_string(matches.size()) + " edits)");
 }
 
 ToolOutcome BashOutcome(const ToolCallRequest& request,
@@ -1064,7 +1229,7 @@ struct ToolPipeline::Impl {
 
   // Validate one call: parse arguments and check schema constraints. A
   // missing required field is reported distinctly from an explicit empty
-  // value; write_file content may be empty but must be present.
+  // value; write content may be empty but must be present.
   const DynamicEntry* FindDynamic(std::string_view name) const {
     for (const std::unique_ptr<DynamicEntry>& entry : dynamic_tools) {
       if (entry->schema.name == name) {
@@ -1104,37 +1269,37 @@ struct ToolPipeline::Impl {
       ValidatedCall validated{.request = call,
                               .spec = nullptr,
                               .dynamic = dynamic,
-                              .args = ReadFileArgs{}};
+                              .args = ReadArgs{}};
       return validated;
     }
-    ValidatedCall validated{.request = call, .spec = spec, .args = ReadFileArgs{}};
+    ValidatedCall validated{.request = call, .spec = spec, .args = ReadArgs{}};
     switch (spec->kind) {
-      case ToolKind::kReadFile: {
+      case ToolKind::kRead: {
         PIKE_ASSIGN_OR_RETURN(
-            auto wire, (ParseArguments<ReadFileWire>(call.name, call.arguments)));
+            auto wire, (ParseArguments<ReadWire>(call.name, call.arguments)));
         if (!wire.path.has_value()) {
           return std::unexpected(MissingRequired(call.name, "path"));
         }
         if (wire.path->empty()) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "read_file: path must be a non-empty string");
+                            "read: path must be a non-empty string");
         }
         if (wire.offset.has_value() && *wire.offset == 0) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "read_file: offset must be >= 1");
+                            "read: offset must be >= 1");
         }
         if (wire.limit.has_value() && *wire.limit == 0) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "read_file: limit must be >= 1");
+                            "read: limit must be >= 1");
         }
-        validated.args = ReadFileArgs{.path = std::move(*wire.path),
-                                      .offset = wire.offset,
-                                      .limit = wire.limit};
+        validated.args = ReadArgs{.path = std::move(*wire.path),
+                                  .offset = wire.offset,
+                                  .limit = wire.limit};
         break;
       }
-      case ToolKind::kWriteFile: {
+      case ToolKind::kWrite: {
         PIKE_ASSIGN_OR_RETURN(
-            auto wire, (ParseArguments<WriteFileWire>(call.name, call.arguments)));
+            auto wire, (ParseArguments<WriteWire>(call.name, call.arguments)));
         if (!wire.path.has_value()) {
           return std::unexpected(MissingRequired(call.name, "path"));
         }
@@ -1143,36 +1308,25 @@ struct ToolPipeline::Impl {
         }
         if (wire.path->empty()) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "write_file: path must be a non-empty string");
+                            "write: path must be a non-empty string");
         }
-        validated.args = WriteFileArgs{.path = std::move(*wire.path),
-                                       .content = std::move(*wire.content)};
+        validated.args = WriteArgs{.path = std::move(*wire.path),
+                                   .content = std::move(*wire.content)};
         break;
       }
-      case ToolKind::kEditFile: {
+      case ToolKind::kEdit: {
         PIKE_ASSIGN_OR_RETURN(
-            auto wire, (ParseArguments<EditFileWire>(call.name, call.arguments)));
+            auto wire, (ParseArguments<EditWire>(call.name, call.arguments)));
         if (!wire.path.has_value()) {
           return std::unexpected(MissingRequired(call.name, "path"));
         }
-        if (!wire.old_text.has_value()) {
-          return std::unexpected(MissingRequired(call.name, "old_text"));
-        }
-        if (!wire.new_text.has_value()) {
-          return std::unexpected(MissingRequired(call.name, "new_text"));
-        }
         if (wire.path->empty()) {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "edit_file: path must be a non-empty string");
+                            "edit: path must be a non-empty string");
         }
-        if (wire.old_text->empty()) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "edit_file: old_text must be non-empty");
-        }
-        validated.args =
-            EditFileArgs{.path = std::move(*wire.path),
-                         .old_text = std::move(*wire.old_text),
-                         .new_text = std::move(*wire.new_text)};
+        PIKE_ASSIGN_OR_RETURN(std::vector<EditPair> edits, NormalizeEdits(wire));
+        validated.args = EditArgs{.path = std::move(*wire.path),
+                                  .edits = std::move(edits)};
         break;
       }
       case ToolKind::kBash: {
@@ -1233,18 +1387,17 @@ struct ToolPipeline::Impl {
       return OkOutcome(call.request, std::move(*result));
     }
     switch (call.spec->kind) {
-      case ToolKind::kReadFile:
-        return ExecuteReadFile(call.request, std::get<ReadFileArgs>(call.args),
-                               call.resolved_path, config.max_read_bytes,
-                               call.authorized_identity);
-      case ToolKind::kWriteFile:
-        return ExecuteWriteFile(call.request, std::get<WriteFileArgs>(call.args),
-                                call.resolved_path,
-                                call.authorized_identity);
-      case ToolKind::kEditFile:
-        return ExecuteEditFile(call.request, std::get<EditFileArgs>(call.args),
-                               call.resolved_path, config.max_read_bytes,
-                               call.authorized_identity);
+      case ToolKind::kRead:
+        return ExecuteRead(call.request, std::get<ReadArgs>(call.args),
+                           call.resolved_path, config.max_read_bytes,
+                           call.authorized_identity);
+      case ToolKind::kWrite:
+        return ExecuteWrite(call.request, std::get<WriteArgs>(call.args),
+                            call.resolved_path, call.authorized_identity);
+      case ToolKind::kEdit:
+        return ExecuteEdit(call.request, std::get<EditArgs>(call.args),
+                           call.resolved_path, config.max_read_bytes,
+                           call.authorized_identity);
       case ToolKind::kBash:
         return ExecuteBash(call.request, std::get<BashArgs>(call.args), config,
                            procs, loop);
@@ -1458,14 +1611,14 @@ struct ToolPipeline::Impl {
     if (checked->spec->kind != ToolKind::kBash) {
       std::string path;
       switch (checked->spec->kind) {
-        case ToolKind::kReadFile:
-          path = std::get<ReadFileArgs>(checked->args).path;
+        case ToolKind::kRead:
+          path = std::get<ReadArgs>(checked->args).path;
           break;
-        case ToolKind::kWriteFile:
-          path = std::get<WriteFileArgs>(checked->args).path;
+        case ToolKind::kWrite:
+          path = std::get<WriteArgs>(checked->args).path;
           break;
-        case ToolKind::kEditFile:
-          path = std::get<EditFileArgs>(checked->args).path;
+        case ToolKind::kEdit:
+          path = std::get<EditArgs>(checked->args).path;
           break;
         case ToolKind::kBash:
         case ToolKind::kCodemode:
@@ -1618,14 +1771,14 @@ std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> 
         checked->spec->kind != ToolKind::kCodemode) {
       std::string path;
       switch (checked->spec->kind) {
-        case ToolKind::kReadFile:
-          path = std::get<ReadFileArgs>(checked->args).path;
+        case ToolKind::kRead:
+          path = std::get<ReadArgs>(checked->args).path;
           break;
-        case ToolKind::kWriteFile:
-          path = std::get<WriteFileArgs>(checked->args).path;
+        case ToolKind::kWrite:
+          path = std::get<WriteArgs>(checked->args).path;
           break;
-        case ToolKind::kEditFile:
-          path = std::get<EditFileArgs>(checked->args).path;
+        case ToolKind::kEdit:
+          path = std::get<EditArgs>(checked->args).path;
           break;
         case ToolKind::kBash:
         case ToolKind::kCodemode:
