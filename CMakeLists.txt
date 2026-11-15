@@ -239,6 +239,7 @@ add_executable(pike_tests
   tests/session/CompactionExperienceTest.cpp
   tests/session/PromptRunRecoveryTest.cpp
   tests/session/PromptQueueTest.cpp
+  tests/session/QueueCompactionIntegrationTest.cpp
   tests/cli/SessionResumeE2ETest.cpp
   tests/tui/TerminalInputTest.cpp
   tests/tui/PromptEditorTest.cpp
