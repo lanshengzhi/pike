@@ -24,8 +24,10 @@ jobs:
           - compiler: gcc
             cache: cold
     env:
-      CC: ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}
-      CXX: ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }}
+      # The bare `clang` on the runner image predates C++23 std::expected;
+      # pin clang-18, which fully supports the C++23 feature set we use.
+      CC: ${{ matrix.compiler == 'clang' && 'clang-18' || 'gcc' }}
+      CXX: ${{ matrix.compiler == 'clang' && 'clang++-18' || 'g++' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -33,7 +35,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build ccache lld libcurl4-openssl-dev
+            ninja-build ccache lld libcurl4-openssl-dev clang-18
 
       - name: Isolate shared dependency cache (cold start)
         if: matrix.cache == 'cold'

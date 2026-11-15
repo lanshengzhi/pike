@@ -5,6 +5,7 @@
 #include "pike/session/ContextCompiler.hpp"
 #include "pike/session/ConversationRecord.hpp"
 
+#include <span>
 #include <string>
 #include <vector>
 
@@ -78,7 +79,8 @@ TEST_CASE("ContextCompiler: edge inputs compile deterministically") {
   const ContextCompiler compiler;
 
   SUBCASE("empty records yield a system-only request") {
-    const InferenceRequest request = compiler.Compile("sys only", {}, "m");
+    const InferenceRequest request = compiler.Compile(
+        "sys only", std::span<const ConversationRecord>{}, "m");
     CHECK(request.system == "sys only");
     CHECK(request.messages.empty());
   }
