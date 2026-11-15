@@ -14,7 +14,9 @@
 #include "pike/cli/PrintMode.hpp"
 
 using pike::test::RunPike;
+using pike::test::RunPikeWithStreams;
 using pike::test::RunResult;
+using pike::test::RunStreamOptions;
 
 namespace {
 
@@ -43,10 +45,10 @@ TEST_CASE("Print mode E2E: scripted structured error fails non-zero with a diagn
                "PIKE_MOCK_ERROR=RateLimited:mock rate limit hit",
                "PIKE_RECOVERY_MAX_RETRIES=0"});
 
-  CHECK(result.exit_code != 0);
+  CHECK(result.exit_code == 1);
   CHECK(result.stdout_text.empty());
-  CHECK(result.stderr_text.find("Error[RateLimited]") != std::string::npos);
-  CHECK(result.stderr_text.find("mock rate limit hit") != std::string::npos);
+  CHECK(result.stderr_text.starts_with(
+      "Error[RateLimited] (sys_or_http=0): mock rate limit hit\n"));
 }
 
 TEST_CASE("Print mode E2E: PIKE_RECOVERY_MAX_RETRIES rejects invalid values") {
@@ -54,8 +56,9 @@ TEST_CASE("Print mode E2E: PIKE_RECOVERY_MAX_RETRIES rejects invalid values") {
       RunPike({"--print", "hi"},
               {"PIKE_PROVIDER=mock", "PIKE_RECOVERY_MAX_RETRIES=-1"});
   CHECK(result.exit_code == 2);
-  CHECK(result.stderr_text.find("PIKE_RECOVERY_MAX_RETRIES") !=
-        std::string::npos);
+  CHECK(result.stdout_text.empty());
+  CHECK(result.stderr_text ==
+        "Error: PIKE_RECOVERY_MAX_RETRIES must be a non-negative integer\n");
 }
 
 TEST_CASE("Print mode E2E: terminal error after partial text keeps stdout clean") {
@@ -64,10 +67,11 @@ TEST_CASE("Print mode E2E: terminal error after partial text keeps stdout clean"
       {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
        "PIKE_MOCK_ERROR=UpstreamServerError:mock upstream 500"});
 
-  CHECK(result.exit_code != 0);
+  CHECK(result.exit_code == 1);
   CHECK(result.stdout_text.empty());
-  CHECK(result.stderr_text.find("Error[UpstreamServerError]") != std::string::npos);
-  CHECK(result.stderr_text.find("partial_output=true") != std::string::npos);
+  CHECK(result.stderr_text.starts_with(
+      "Error[UpstreamServerError] (sys_or_http=0, partial_output=true): "
+      "mock upstream 500\n"));
 }
 
 TEST_CASE("Print mode E2E: provider selection is explicit") {
@@ -89,7 +93,9 @@ TEST_CASE("Print mode E2E: provider selection is explicit") {
     const RunResult result = RunPike({"--print"}, {"PIKE_PROVIDER=mock"});
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
-    CHECK(result.stderr_text.find("no prompt") != std::string::npos);
+    CHECK(result.stderr_text ==
+          "Error: no prompt provided; pass prompt text, pipe stdin, or use "
+          "--help\n");
   }
 
   SUBCASE("implicit non-TTY invocation without a prompt prints help") {
@@ -388,6 +394,121 @@ TEST_CASE("Print mode E2E: a prompt without --print selects print on non-TTY str
   CHECK(result.stderr_text.empty());
 }
 
+TEST_CASE("Print mode E2E: mixed TTY streams select print or help without blocking") {
+  const std::vector<std::string> env{"PIKE_PROVIDER=mock",
+                                     "PIKE_MOCK_SSE=" + HelloFixturePath()};
+
+  SUBCASE("stdin TTY + stdout pipe with a prompt selects print") {
+    RunStreamOptions options;
+    options.stdin_tty = true;
+    const RunResult result =
+        RunPikeWithStreams({"say hello"}, env, options);
+    CHECK(result.exit_code == 0);
+    CHECK(result.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
+    CHECK(result.stderr_text.empty());
+  }
+
+  SUBCASE("explicit --print with a prompt ignores an interactive stdin") {
+    RunStreamOptions options;
+    options.stdin_tty = true;
+    const RunResult result =
+        RunPikeWithStreams({"--print", "say hello"}, env, options);
+    CHECK(result.exit_code == 0);
+    CHECK(result.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
+    CHECK(result.stderr_text.empty());
+  }
+
+  SUBCASE("stdin pipe + stdout TTY with a prompt selects print and reads stdin") {
+    TempDir capture_dir{"/tmp/pike-e2e-tty-capture-XXXXXX"};
+    REQUIRE(!capture_dir.Path().empty());
+    std::vector<std::string> capture_env = env;
+    capture_env.push_back("PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path());
+
+    RunStreamOptions options;
+    options.stdout_tty = true;
+    options.stdin_text = "piped context line\n";
+    const RunResult result =
+        RunPikeWithStreams({"summarize"}, capture_env, options);
+    CHECK(result.exit_code == 0);
+    CHECK(result.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
+    CHECK(result.stderr_text.empty());
+
+    const auto request =
+        ReadJsonFile(capture_dir.Path() + "/request-0.json");
+    REQUIRE(request.has_value());
+    CHECK((*request)["messages"].get_array()[0]["content"].get_string() ==
+          "piped context line\nsummarize");
+  }
+
+  SUBCASE("stdin TTY + stdout pipe without a prompt prints help") {
+    RunStreamOptions options;
+    options.stdin_tty = true;
+    const RunResult result = RunPikeWithStreams({}, env, options);
+    CHECK(result.exit_code == 0);
+    CHECK(result.stdout_text.find("Usage:") != std::string::npos);
+    CHECK(result.stderr_text.empty());
+  }
+
+  SUBCASE("stdin pipe + stdout TTY without a prompt prints help") {
+    RunStreamOptions options;
+    options.stdout_tty = true;
+    const RunResult result = RunPikeWithStreams({}, env, options);
+    CHECK(result.exit_code == 0);
+    CHECK(result.stdout_text.find("Usage:") != std::string::npos);
+    CHECK(result.stderr_text.empty());
+  }
+
+  SUBCASE("explicit --print without input is a usage error on a TTY stdin") {
+    RunStreamOptions options;
+    options.stdin_tty = true;
+    const RunResult result = RunPikeWithStreams({"--print"}, env, options);
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text ==
+          "Error: no prompt provided; pass prompt text, pipe stdin, or use "
+          "--help\n");
+  }
+}
+
+TEST_CASE("Print mode E2E: explicit --print rejects empty and whitespace-only input") {
+  const std::vector<std::string> env{"PIKE_PROVIDER=mock"};
+  const std::string expected_error =
+      "Error: no prompt provided; pass prompt text, pipe stdin, or use --help\n";
+
+  SUBCASE("whitespace-only positional with empty stdin") {
+    const RunResult result = RunPike({"--print", " \n\t "}, env);
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text == expected_error);
+  }
+
+  SUBCASE("empty positional with whitespace-only stdin") {
+    const RunResult result = RunPike({"--print", ""}, env, {}, " \n\t ");
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text == expected_error);
+  }
+
+  SUBCASE("whitespace-only positional and whitespace-only stdin") {
+    const RunResult result =
+        RunPike({"--print", " \t"}, env, {}, "\n\t ");
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text == expected_error);
+  }
+
+  SUBCASE("only an empty @file") {
+    TempDir dir{"/tmp/pike-print-empty-file-XXXXXX"};
+    REQUIRE(!dir.Path().empty());
+    const std::string empty_file = dir.Path() + "/empty.txt";
+    WriteFile(empty_file, "");
+    const RunResult result = RunPike({"--print", "@" + empty_file}, env);
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text == expected_error);
+  }
+}
+
 TEST_CASE("Print mode E2E: piped stdin prefixes the first prompt") {
   TempDir capture_dir{"/tmp/pike-e2e-stdin-capture-XXXXXX"};
   REQUIRE(!capture_dir.Path().empty());
@@ -429,7 +550,7 @@ TEST_CASE("Print mode E2E: multiple prompts run in order and only the final answ
        "second prompt"},
       {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
        "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
-      workspace.Path());
+      workspace.Path(), "piped context line\n");
 
   CHECK(result.exit_code == 0);
   CHECK(result.stdout_text == "second answer\n");
@@ -442,11 +563,49 @@ TEST_CASE("Print mode E2E: multiple prompts run in order and only the final answ
   REQUIRE(request1.has_value());
   const std::string first_prompt =
       (*request0)["messages"].get_array()[0]["content"].get_string();
-  CHECK(first_prompt.find("one file body") != std::string::npos);
-  CHECK(first_prompt.find("two file body") != std::string::npos);
-  CHECK(first_prompt.find("first prompt") != std::string::npos);
-  CHECK(first_prompt.find("second prompt") == std::string::npos);
+  CHECK(first_prompt ==
+        "piped context line\n"
+        "<file name=\"one.txt\">\n"
+        "one file body\n"
+        "</file>\n"
+        "<file name=\"two.txt\">\n"
+        "two file body\n"
+        "</file>\n"
+        "first prompt");
 
+  const auto& second_messages = (*request1)["messages"].get_array();
+  REQUIRE(second_messages.size() == 3);
+  CHECK(second_messages[1]["content"].get_string() == "first answer");
+  CHECK(second_messages[2]["content"].get_string() == "second prompt");
+}
+
+TEST_CASE("Print mode E2E: empty piped stdin with multiple prompts runs every prompt") {
+  TempDir script_dir{"/tmp/pike-e2e-empty-stdin-XXXXXX"};
+  TempDir capture_dir{"/tmp/pike-e2e-empty-stdin-capture-XXXXXX"};
+  REQUIRE(!script_dir.Path().empty());
+  REQUIRE(!capture_dir.Path().empty());
+  WriteFile(script_dir.Path() + "/turn-0.sse",
+            MakeTurnSse("first answer", {}, "stop"));
+  WriteFile(script_dir.Path() + "/turn-1.sse",
+            MakeTurnSse("second answer", {}, "stop"));
+
+  const RunResult result = RunPike(
+      {"--print", "first prompt", "second prompt"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+       "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
+      {}, "");
+
+  CHECK(result.exit_code == 0);
+  CHECK(result.stdout_text == "second answer\n");
+  CHECK(result.stderr_text.empty());
+
+  const auto request0 = ReadJsonFile(capture_dir.Path() + "/request-0.json");
+  const auto request1 = ReadJsonFile(capture_dir.Path() + "/request-1.json");
+  REQUIRE(request0.has_value());
+  REQUIRE(request1.has_value());
+  const auto& first_messages = (*request0)["messages"].get_array();
+  REQUIRE(first_messages.size() == 1);
+  CHECK(first_messages[0]["content"].get_string() == "first prompt");
   const auto& second_messages = (*request1)["messages"].get_array();
   REQUIRE(second_messages.size() == 3);
   CHECK(second_messages[1]["content"].get_string() == "first answer");
@@ -468,8 +627,9 @@ TEST_CASE("Print mode E2E: a length-truncated final answer still prints its text
 
   CHECK(result.exit_code == 1);
   CHECK(result.stdout_text == "partial answer\n");
-  CHECK(result.stderr_text.find("truncated") != std::string::npos);
-  CHECK(result.stderr_text.find("length") != std::string::npos);
+  CHECK(result.stderr_text ==
+        "Warning: response truncated: the model reached its output token "
+        "limit (finish reason: length)\n");
 }
 
 TEST_CASE("Print mode E2E: @file read failures are usage errors on stderr") {
@@ -490,8 +650,83 @@ TEST_CASE("Print mode E2E: an aborted/error final answer is non-zero with no std
 
   CHECK(result.exit_code == 1);
   CHECK(result.stdout_text.empty());
-  CHECK(result.stderr_text.find("Error[Cancelled]") != std::string::npos);
-  CHECK(result.stderr_text.find("mock stream aborted") != std::string::npos);
+  CHECK(result.stderr_text.starts_with(
+      "Error[Cancelled] (sys_or_http=0): mock stream aborted\n"));
+}
+
+TEST_CASE("Print mode E2E: --resume/--fork validation precedence over prompt input") {
+  const std::vector<std::string> env{"PIKE_PROVIDER=mock"};
+  const std::string no_prompt =
+      "Error: no prompt provided; pass prompt text, pipe stdin, or use --help\n";
+
+  SUBCASE("--fork without --resume wins over an unreadable @file") {
+    const RunResult result = RunPike(
+        {"--fork", "r-missing", "--print", "@/nonexistent/pike-priority",
+         "prompt"},
+        env);
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text ==
+          "Error: --fork requires --resume <session-id>\n");
+  }
+
+  SUBCASE("--fork without --resume wins over missing input") {
+    const RunResult result =
+        RunPike({"--fork", "r-missing", "--print"}, env);
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text ==
+          "Error: --fork requires --resume <session-id>\n");
+  }
+
+  SUBCASE("missing input is reported before opening the resumed session") {
+    const RunResult result =
+        RunPike({"--resume", "s-missing", "--print"}, env);
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text == no_prompt);
+    CHECK(result.stderr_text.find("does not exist") == std::string::npos);
+  }
+
+  SUBCASE("whitespace-only input is reported before opening the session") {
+    const RunResult result =
+        RunPike({"--resume", "s-missing", "--print", " \n\t "}, env);
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text == no_prompt);
+    CHECK(result.stderr_text.find("does not exist") == std::string::npos);
+  }
+
+  SUBCASE("an unreadable @file is reported before opening the session") {
+    const RunResult result = RunPike(
+        {"--resume", "s-missing", "--print", "@/nonexistent/pike-priority",
+         "prompt"},
+        env);
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text.starts_with(
+        "Error[IoError] (sys_or_http=0): cannot read @file "
+        "'/nonexistent/pike-priority': "));
+    CHECK(result.stderr_text.find("pike-priority") != std::string::npos);
+  }
+
+  SUBCASE("implicit non-TTY resume without a prompt asks for --print") {
+    const RunResult result = RunPike({"--resume", "s-missing", " \n\t "}, env);
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text == "Error: --resume requires --print\n");
+  }
+
+  SUBCASE("a prompt selects auto print so --resume need not repeat --print") {
+    const RunResult result = RunPike({"--resume", "s-missing", "hello"}, env);
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text.starts_with(
+        "Error[NotFound] (sys_or_http=0): session 's-missing' does not "
+        "exist\n"));
+    CHECK(result.stderr_text.find("--resume requires --print") ==
+          std::string::npos);
+  }
 }
 
 TEST_CASE("Print mode E2E: a configured MCP stdio server registers and executes tools") {
