@@ -1,0 +1,281 @@
+cmake_minimum_required(VERSION 3.25)
+
+# Must be set before project() so compiler checks and targets use ccache.
+find_program(PIKE_CCACHE_PROGRAM ccache)
+if(PIKE_CCACHE_PROGRAM)
+  if(NOT DEFINED CMAKE_C_COMPILER_LAUNCHER)
+    set(CMAKE_C_COMPILER_LAUNCHER "${PIKE_CCACHE_PROGRAM}")
+  endif()
+  if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${PIKE_CCACHE_PROGRAM}")
+  endif()
+endif()
+
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+project(pike VERSION 0.1.0 LANGUAGES C CXX)
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "pike only supports Linux (found CMAKE_SYSTEM_NAME='${CMAKE_SYSTEM_NAME}')")
+endif()
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+include(cmake/CompilerOptions.cmake)
+include(cmake/Dependencies.cmake)
+include(cmake/ArchitectureBoundary.cmake)
+
+# ---- T09 SQLite Amalgamation (C library, no upstream CMake project) ----
+add_library(pike_sqlite3 STATIC
+  "${sqlite3_amalgamation_SOURCE_DIR}/sqlite3.c"
+)
+target_include_directories(pike_sqlite3
+  PUBLIC
+    "${sqlite3_amalgamation_SOURCE_DIR}"
+)
+target_compile_definitions(pike_sqlite3
+  PRIVATE
+    SQLITE_THREADSAFE=0
+    SQLITE_OMIT_LOAD_EXTENSION
+    SQLITE_DQS=0
+)
+# Third-party C amalgamation: suppress its unavoidable warning volume.
+target_compile_options(pike_sqlite3 PRIVATE -w)
+
+# ---- Core Support Library (pike_support) ----
+add_library(pike_support STATIC
+  src/support/Result.cpp
+  src/support/EventLoop.cpp
+  src/support/ProcDriver.cpp
+  src/support/CurlDriver.cpp
+)
+target_include_directories(pike_support
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(pike_support
+  PUBLIC
+    absl::inlined_vector
+    pike_compile_options
+  PRIVATE
+    CURL::libcurl
+)
+
+# ---- AI Layer (pike_ai): product-neutral inference types, SSE parsing, adapters ----
+add_library(pike_ai STATIC
+  src/ai/SseParser.cpp
+  src/ai/OpenAiStreamDecoder.cpp
+  src/ai/AnthropicStreamDecoder.cpp
+  src/ai/AnthropicAdapter.cpp
+  src/ai/MockAdapter.cpp
+  src/ai/TraceRecorder.cpp
+  src/ai/HttpTransport.cpp
+  src/ai/Catalog.cpp
+  src/ai/OpenAiCompatAdapter.cpp
+)
+target_include_directories(pike_ai
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(pike_ai
+  PUBLIC
+    pike_support
+    glaze::glaze
+    pike_compile_options
+)
+
+# ---- Tools Layer (pike_tools): five-stage Tool Pipeline, built-in tools ----
+add_library(pike_tools STATIC
+  src/tools/ToolPipeline.cpp
+  src/tools/CodemodeSandbox.cpp
+  src/tools/McpProtocol.cpp
+  src/tools/McpStdioClient.cpp
+  src/tools/McpToolSource.cpp
+  src/tools/McpHttpClient.cpp
+  src/tools/McpConfig.cpp
+  src/tools/OAuthPkce.cpp
+  src/tools/McpCredentials.cpp
+  src/tools/McpOAuth.cpp
+)
+target_include_directories(pike_tools
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(pike_tools
+  PUBLIC
+    pike_ai
+    pike_support
+    pike_compile_options
+  PRIVATE
+    qjs
+)
+
+# ---- Session Layer (pike_session): conversation records, context compilation ----
+add_library(pike_session STATIC
+  src/session/ConversationRecord.cpp
+  src/session/ConversationHistory.cpp
+  src/session/JournalWriter.cpp
+  src/session/ContextCompiler.cpp
+  src/session/TurnEngine.cpp
+  src/session/ReadModel.cpp
+  src/session/SessionCoordinator.cpp
+  src/session/RecoveryPolicy.cpp
+  src/session/CompactionPlanner.cpp
+)
+target_include_directories(pike_session
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(pike_session
+  PUBLIC
+    pike_ai
+    pike_tools
+    absl::inlined_vector
+    pike_compile_options
+  PRIVATE
+    pike_sqlite3
+)
+
+# ---- Frontend CLI Library (pike_frontend_cli) ----
+add_library(pike_frontend_cli STATIC
+  src/frontend/cli/CliApp.cpp
+  src/frontend/cli/ModelsCommand.cpp
+  src/frontend/cli/PrintMode.cpp
+  src/frontend/cli/SessionsCommand.cpp
+)
+target_include_directories(pike_frontend_cli
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(pike_frontend_cli
+  PUBLIC
+    pike_session
+    pike_support
+    pike_compile_options
+)
+target_compile_definitions(pike_frontend_cli
+  PRIVATE
+    PIKE_VERSION_STRING="${PROJECT_VERSION}"
+)
+
+# ---- Frontend TUI Library (pike_frontend_tui) ----
+# ADR-0003: ftxui::screen + ftxui::dom are a pure in-memory rasterizer. The
+# reactor owns TTY input and finalized blocks go to main-screen scrollback.
+add_library(pike_frontend_tui STATIC
+  src/frontend/tui/TerminalInput.cpp
+  src/frontend/tui/TerminalRenderer.cpp
+  src/frontend/tui/TerminalSession.cpp
+  src/frontend/tui/TuiApp.cpp
+)
+target_include_directories(pike_frontend_tui
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tui
+)
+target_link_libraries(pike_frontend_tui
+  PUBLIC
+    pike_session
+    pike_support
+    pike_compile_options
+    ftxui::dom
+)
+
+# ---- Runtime Executable (pike) ----
+add_executable(pike
+  src/app/main.cpp
+)
+target_link_libraries(pike
+  PRIVATE
+    pike_frontend_cli
+    pike_frontend_tui
+    pike_support
+    pike_compile_options
+)
+
+# ---- Deterministic MCP fixture servers (test fixture subprocesses) ----
+add_executable(pike_fake_mcp_server
+  tests/support/FakeMcpServer.cpp
+)
+add_executable(pike_fake_mcp_http_server
+  tests/support/FakeMcpHttpServer.cpp
+)
+
+# ---- Single Test Executable (pike_tests) ----
+add_executable(pike_tests
+  tests/test_main.cpp
+  tests/support/ResultTest.cpp
+  tests/support/EventLoopTest.cpp
+  tests/support/ProcDriverTest.cpp
+  tests/support/BoundaryTest.cpp
+  tests/support/CurlDriverTest.cpp
+  tests/cli/CliAppTest.cpp
+  tests/cli/PrintModeE2ETest.cpp
+  tests/cli/ModelsCommandE2ETest.cpp
+  tests/ai/SseParserTest.cpp
+  tests/ai/OpenAiStreamDecoderTest.cpp
+  tests/ai/AnthropicStreamDecoderTest.cpp
+  tests/ai/AnthropicAdapterTest.cpp
+  tests/ai/MockAdapterTest.cpp
+  tests/ai/TraceRecorderTest.cpp
+  tests/ai/HttpTransportTest.cpp
+  tests/ai/CatalogTest.cpp
+  tests/ai/OpenAiCompatAdapterTest.cpp
+  tests/session/ContextCompilerTest.cpp
+  tests/session/ConversationHistoryTest.cpp
+  tests/session/JournalWriterTest.cpp
+  tests/session/TurnEngineTest.cpp
+  tests/session/ReadModelTest.cpp
+  tests/session/SessionCoordinatorTest.cpp
+  tests/session/RecoveryPolicyTest.cpp
+  tests/session/CompactionPlannerTest.cpp
+  tests/session/PromptRunRecoveryTest.cpp
+  tests/cli/SessionResumeE2ETest.cpp
+  tests/tui/TuiE2ETest.cpp
+  tests/tools/ToolPipelineTest.cpp
+  tests/tools/CodemodeSandboxTest.cpp
+  tests/tools/McpProtocolTest.cpp
+  tests/tools/McpStdioClientTest.cpp
+  tests/tools/McpConfigTest.cpp
+  tests/tools/OAuthPkceTest.cpp
+  tests/tools/McpCredentialStoreTest.cpp
+  tests/tools/McpOAuthLoopbackTest.cpp
+  tests/tools/McpOAuthClientTest.cpp
+  tests/tools/McpHttpClientTest.cpp
+)
+target_include_directories(pike_tests
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli
+)
+find_library(PIKE_UTIL_LIBRARY util REQUIRED)
+target_link_libraries(pike_tests
+  PRIVATE
+    pike_support
+    pike_frontend_cli
+    pike_ai
+    pike_tools
+    pike_session
+    pike_sqlite3
+    doctest::doctest
+    pike_compile_options
+    ${PIKE_UTIL_LIBRARY}
+)
+
+# ---- Automated Architecture Boundary Verification ----
+pike_verify_architecture_boundaries(
+  OUTPUT_GRAPH "${CMAKE_BINARY_DIR}/pike_target_graph.txt"
+)
+target_compile_definitions(pike_tests
+  PRIVATE
+    DOCTEST_CONFIG_NO_EXCEPTIONS_BUT_WITH_ALL_ASSERTS
+    PIKE_TARGET_GRAPH_PATH="${CMAKE_BINARY_DIR}/pike_target_graph.txt"
+    PIKE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    PIKE_E2E_PIKE_BIN="$<TARGET_FILE:pike>"
+    PIKE_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    PIKE_FAKE_MCP_SERVER_BIN="$<TARGET_FILE:pike_fake_mcp_server>"
+    PIKE_FAKE_MCP_HTTP_SERVER_BIN="$<TARGET_FILE:pike_fake_mcp_http_server>"
+)
+add_dependencies(pike_tests pike pike_fake_mcp_server pike_fake_mcp_http_server)

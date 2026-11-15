@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}
+{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}
+
+{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}

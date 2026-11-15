@@ -1,0 +1,65 @@
+#pragma once
+
+#include "pike/support/Result.hpp"
+#include "pike/tools/McpHttpClient.hpp"
+#include "pike/tools/McpStdioClient.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace pike::tools {
+
+// Transport selected for one configured MCP server.
+enum class McpTransport : std::uint8_t { kStdio = 0, kHttp };
+
+// One mcp.json server entry: the transport discriminator plus the matching
+// transport configuration. Exactly one payload is meaningful.
+struct McpServerDefinition {
+  McpTransport transport{McpTransport::kStdio};
+  McpServerConfig stdio{};      // transport == kStdio
+  McpHttpServerConfig http{};   // transport == kHttp
+
+  [[nodiscard]] const std::string& Name() const noexcept {
+    return transport == McpTransport::kStdio ? stdio.name : http.name;
+  }
+};
+
+// MCP servers configured for this runtime, in file order (registration order).
+struct McpConfig {
+  std::vector<McpServerDefinition> servers{};
+  // Path the configuration was read from; empty when no file exists.
+  std::string source_path{};
+};
+
+// Loads MCP server definitions. Resolution order:
+//   $PIKE_MCP_CONFIG (an explicitly named file; missing is an error)
+//   $XDG_CONFIG_HOME/pike/mcp.json, else $HOME/.config/pike/mcp.json
+// A missing implicit file is an empty configuration, not an error.
+//
+// Wire shape:
+//   {
+//     "servers": [
+//       {"name": "files", "transport": "stdio", "command": "mcp-server-files",
+//        "args": ["--root", "."], "initialize_timeout_ms": 10000,
+//        "request_timeout_ms": 30000, "max_frame_bytes": 4194304,
+//        "max_stderr_bytes": 65536},
+//       {"name": "remote", "transport": "http", "url": "https://host/mcp",
+//        "initialize_timeout_ms": 10000, "request_timeout_ms": 30000,
+//        "max_response_bytes": 4194304,
+//        "oauth": {"client_id": "pike",
+//                  "authorization_endpoint": "https://auth/authorize",
+//                  "token_endpoint": "https://auth/token",
+//                  "scope": "tools.read", "resource": "https://host/mcp",
+//                  "authorize_timeout_ms": 300000,
+//                  "token_timeout_ms": 30000}}
+//     ]
+//   }
+//
+// `transport` defaults to "stdio" when omitted. Malformed JSON is
+// kParseError. An invalid entry is kInvalidArgument: missing/duplicated name,
+// stdio without command, http without an http(s) url, http carrying stdio
+// fields, a non-positive timeout/size, or incomplete OAuth endpoints.
+[[nodiscard]] Result<McpConfig> LoadMcpConfig();
+
+}  // namespace pike::tools

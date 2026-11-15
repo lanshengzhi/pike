@@ -1,0 +1,1217 @@
+#include <doctest/doctest.h>
+
+#include <pike/support/EventLoop.hpp>
+#include <pike/tools/ToolPipeline.hpp>
+
+#include <cstdlib>
+#include <chrono>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace {
+
+using pike::tools::ToolCallRequest;
+using pike::tools::ToolOutcome;
+using pike::tools::ToolPipeline;
+
+// RAII-owned unique temporary directory (mkdtemp + recursive removal).
+class TempDir {
+ public:
+  TempDir() {
+    char tmpl[] = "/tmp/pike-tools-test-XXXXXX";
+    char* made = ::mkdtemp(tmpl);
+    if (made != nullptr) {
+      path_ = made;
+    }
+  }
+  ~TempDir() {
+    if (!path_.empty()) {
+      const std::string cmd = "rm -rf '" + path_ + "'";
+      if (std::system(cmd.c_str()) != 0) {
+        // Best-effort cleanup; leaks a temp dir on failure.
+      }
+    }
+  }
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+
+  [[nodiscard]] const std::string& Path() const { return path_; }
+
+ private:
+  std::string path_{};
+};
+
+ToolPipeline MakePipeline(pike::EventLoop& loop, const std::string& workspace) {
+  return ToolPipeline{loop, {.workspace_root = workspace}};
+}
+
+const ToolOutcome* FindOutcome(const std::vector<ToolOutcome>& outcomes,
+                               std::string_view tool_call_id) {
+  for (const ToolOutcome& outcome : outcomes) {
+    if (outcome.tool_call_id == tool_call_id) {
+      return &outcome;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+TEST_CASE("ToolPipeline validation: unknown tool names become structured error outcomes") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  const std::vector<ToolCallRequest> calls{
+      ToolCallRequest{.id = "call_unknown", .name = "delete_everything",
+                      .arguments = "{}"},
+      ToolCallRequest{.id = "call_known", .name = "read_file",
+                      .arguments = R"({"path":"notes.txt"})"},
+  };
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+
+  REQUIRE(outcomes.size() == 2);
+  CHECK(outcomes[0].tool_call_id == "call_unknown");
+  CHECK(outcomes[0].name == "delete_everything");
+  CHECK(outcomes[0].success == false);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
+  CHECK(outcomes[0].error.message.find("unknown tool") != std::string::npos);
+  // Validation failures never abort the batch: the valid call still ran.
+  const ToolOutcome* known = FindOutcome(outcomes, "call_known");
+  REQUIRE(known != nullptr);
+}
+
+TEST_CASE("ToolPipeline validation: malformed arguments JSON is rejected at the validation stage") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  const std::vector<ToolCallRequest> calls{ToolCallRequest{
+      .id = "call_bad_json", .name = "read_file", .arguments = R"({"path":)"}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+
+  REQUIRE(outcomes.size() == 1);
+  CHECK(outcomes[0].success == false);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
+}
+
+TEST_CASE("ToolPipeline validation: missing required fields are rejected") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  const std::vector<ToolCallRequest> calls{ToolCallRequest{
+      .id = "call_missing", .name = "read_file", .arguments = "{}"}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+
+  REQUIRE(outcomes.size() == 1);
+  CHECK(outcomes[0].success == false);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
+  CHECK(outcomes[0].error.message.find("path") != std::string::npos);
+}
+
+TEST_CASE("ToolPipeline validation: wrong argument types are rejected") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  const std::vector<ToolCallRequest> calls{ToolCallRequest{
+      .id = "call_wrong_type", .name = "write_file",
+      .arguments = R"({"path":"x.txt","content":42})"}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+
+  REQUIRE(outcomes.size() == 1);
+  CHECK(outcomes[0].success == false);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
+}
+
+namespace {
+
+void WriteFile(const std::string& path, std::string_view content) {
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  REQUIRE(fd >= 0);
+  std::size_t written = 0;
+  while (written < content.size()) {
+    const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
+    REQUIRE(n > 0);
+    written += static_cast<std::size_t>(n);
+  }
+  REQUIRE(::close(fd) == 0);
+}
+
+std::string JoinPath(const std::string& dir, std::string_view name) {
+  return dir + "/" + std::string{name};
+}
+
+std::string ReadFileText(const std::string& dir, std::string_view name) {
+  const int fd = ::open(JoinPath(dir, name).c_str(), O_RDONLY);
+  REQUIRE(fd >= 0);
+  std::string content;
+  char buf[256];
+  ssize_t n;
+  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+    content.append(buf, static_cast<std::size_t>(n));
+  }
+  REQUIRE(::close(fd) == 0);
+  return content;
+}
+
+ToolOutcome RunOne(ToolPipeline& pipeline, std::string id, std::string name,
+                   std::string arguments) {
+  const std::vector<ToolCallRequest> calls{
+      ToolCallRequest{.id = std::move(id), .name = std::move(name),
+                      .arguments = std::move(arguments)}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+  REQUIRE(outcomes.size() == 1);
+  return outcomes[0];
+}
+
+}  // namespace
+
+TEST_CASE("ToolPipeline validation: unknown fields are rejected by the schema") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(JoinPath(workspace.Path(), "notes.txt"), "safe\n");
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  const std::vector<ToolCallRequest> calls{ToolCallRequest{
+      .id = "call_extra", .name = "read_file",
+      .arguments = R"({"path":"notes.txt","truncate":true})"}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+
+  REQUIRE(outcomes.size() == 1);
+  CHECK(outcomes[0].success == false);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
+  CHECK(outcomes[0].error.message.find("unknown") != std::string::npos);
+}
+
+TEST_CASE("ToolPipeline validation: missing required content never truncates an existing file") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(JoinPath(workspace.Path(), "keep.txt"), "keep me\n");
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  const ToolOutcome missing =
+      RunOne(pipeline, "c_missing", "write_file", R"({"path":"keep.txt"})");
+  CHECK(missing.success == false);
+  CHECK(missing.error.code == pike::ErrorCode::kToolValidationFailed);
+  CHECK(missing.error.message.find("content") != std::string::npos);
+
+  // A missing required field is not the same request as an explicit empty
+  // value: only the latter is allowed to produce an empty file.
+  CHECK(ReadFileText(workspace.Path(), "keep.txt") == "keep me\n");
+  const ToolOutcome empty = RunOne(
+      pipeline, "c_empty", "write_file", R"({"path":"empty.txt","content":""})");
+  CHECK(empty.success == true);
+  CHECK(ReadFileText(workspace.Path(), "empty.txt").empty());
+}
+
+TEST_CASE("ToolPipeline validation: argument values outside the schema are rejected") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  const std::vector<ToolCallRequest> calls{ToolCallRequest{
+      .id = "call_zero_offset", .name = "read_file",
+      .arguments = R"({"path":"x.txt","offset":0})"}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+
+  REQUIRE(outcomes.size() == 1);
+  CHECK(outcomes[0].success == false);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
+}
+
+TEST_CASE("ToolPipeline read_file: full content, line offsets, and limits") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(JoinPath(workspace.Path(), "notes.txt"), "alpha\nbeta\ngamma\ndelta\n");
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("reads the full file without offset or limit") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c1", "read_file", R"({"path":"notes.txt"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "alpha\nbeta\ngamma\ndelta\n");
+  }
+
+  SUBCASE("offset selects the 1-based starting line") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c2", "read_file", R"({"path":"notes.txt","offset":2})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "beta\ngamma\ndelta\n");
+  }
+
+  SUBCASE("limit caps the number of returned lines") {
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c3", "read_file", R"({"path":"notes.txt","offset":2,"limit":2})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "beta\ngamma\n");
+  }
+
+  SUBCASE("offset past the end returns empty content successfully") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c4", "read_file", R"({"path":"notes.txt","offset":99})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content.empty());
+  }
+
+  SUBCASE("a file without a trailing newline keeps its last line") {
+    WriteFile(JoinPath(workspace.Path(), "bare.txt"), "one\ntwo");
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c5", "read_file", R"({"path":"bare.txt"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "one\ntwo");
+  }
+
+  SUBCASE("reading a missing file is a structured kNotFound outcome") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c6", "read_file", R"({"path":"missing.txt"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kNotFound);
+  }
+}
+
+TEST_CASE("ToolPipeline read_file: non-regular files are rejected with a structured error") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("a FIFO with a live writer fails immediately instead of spinning") {
+    const std::string fifo = JoinPath(workspace.Path(), "pipe.fifo");
+    REQUIRE(::mkfifo(fifo.c_str(), 0644) == 0);
+    // A live reader+writer pair makes a naive O_NONBLOCK read report EAGAIN
+    // forever, so the old executor spun 0ms timers until the 30s deadline.
+    const int reader = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    REQUIRE(reader >= 0);
+    const int writer = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    REQUIRE(writer >= 0);
+    const auto started = std::chrono::steady_clock::now();
+    const ToolOutcome outcome =
+        RunOne(pipeline, "fifo", "read_file", R"({"path":"pipe.fifo"})");
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    REQUIRE(::close(writer) == 0);
+    REQUIRE(::close(reader) == 0);
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
+    CHECK(elapsed < std::chrono::seconds{5});
+  }
+
+  SUBCASE("a directory is rejected as a non-regular file") {
+    REQUIRE(::mkdir(JoinPath(workspace.Path(), "dir").c_str(), 0755) == 0);
+    const ToolOutcome outcome =
+        RunOne(pipeline, "dir", "read_file", R"({"path":"dir"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
+  }
+
+  SUBCASE("a unix socket is rejected as a non-regular file") {
+    const std::string path = JoinPath(workspace.Path(), "sock");
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(fd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    REQUIRE(path.size() < sizeof(addr.sun_path));
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    REQUIRE(::bind(fd, reinterpret_cast<const sockaddr*>(&addr),
+                   sizeof(addr)) == 0);
+    const ToolOutcome outcome =
+        RunOne(pipeline, "sock", "read_file", R"({"path":"sock"})");
+    REQUIRE(::close(fd) == 0);
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE("ToolPipeline write_file: non-regular targets are rejected without opening them") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("a FIFO target with a live reader never receives a write") {
+    const std::string fifo = JoinPath(workspace.Path(), "sink.fifo");
+    REQUIRE(::mkfifo(fifo.c_str(), 0644) == 0);
+    // A live reader makes the old O_WRONLY open() succeed immediately, so a
+    // regression is an observable wrong write instead of an indefinite hang.
+    const int reader = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    REQUIRE(reader >= 0);
+    const auto started = std::chrono::steady_clock::now();
+    const ToolOutcome outcome = RunOne(
+        pipeline, "fifo_write", "write_file",
+        R"({"path":"sink.fifo","content":"pwned\n"})");
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    REQUIRE(::close(reader) == 0);
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
+    CHECK(elapsed < std::chrono::seconds{5});
+    struct stat st {};
+    REQUIRE(::lstat(fifo.c_str(), &st) == 0);
+    CHECK(S_ISFIFO(st.st_mode));
+  }
+
+  SUBCASE("a directory target is rejected as a non-regular file") {
+    REQUIRE(::mkdir(JoinPath(workspace.Path(), "dir").c_str(), 0755) == 0);
+    const ToolOutcome outcome = RunOne(
+        pipeline, "dir_write", "write_file",
+        R"({"path":"dir","content":"pwned\n"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
+  }
+
+  SUBCASE("a unix socket target is rejected as a non-regular file") {
+    const std::string path = JoinPath(workspace.Path(), "sock");
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(fd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    REQUIRE(path.size() < sizeof(addr.sun_path));
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    REQUIRE(::bind(fd, reinterpret_cast<const sockaddr*>(&addr),
+                   sizeof(addr)) == 0);
+    const ToolOutcome outcome = RunOne(
+        pipeline, "sock_write", "write_file",
+        R"({"path":"sock","content":"pwned\n"})");
+    REQUIRE(::close(fd) == 0);
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("not a regular file") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE("ToolPipeline write_file: a FIFO planted after authorization is rejected without blocking") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  const std::string fifo = JoinPath(workspace.Path(), "late.fifo");
+  int reader = -1;
+  bool planted = false;
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .observer =
+           [&reader, &planted, &fifo](
+               const ToolCallRequest& call,
+               ToolPipeline::ExecutionPhase phase) {
+             if (call.id != "plant_fifo" ||
+                 phase != ToolPipeline::ExecutionPhase::kStarted || planted) {
+               return;
+             }
+             const bool made = ::mkfifo(fifo.c_str(), 0644) == 0;
+             reader = made ? ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+                           : -1;
+             planted = made && reader >= 0;
+           }}};
+
+  const auto started = std::chrono::steady_clock::now();
+  const ToolOutcome outcome =
+      RunOne(pipeline, "plant_fifo", "write_file",
+             R"({"path":"late.fifo","content":"pwned\n"})");
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  if (reader >= 0) {
+    REQUIRE(::close(reader) == 0);
+  }
+  REQUIRE(planted);
+  CHECK(outcome.success == false);
+  CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+  CHECK(outcome.error.message.find("not a regular file") !=
+        std::string::npos);
+  CHECK(elapsed < std::chrono::seconds{5});
+  struct stat st {};
+  REQUIRE(::lstat(fifo.c_str(), &st) == 0);
+  CHECK(S_ISFIFO(st.st_mode));
+}
+
+TEST_CASE("ToolPipeline authorization: paths escaping the workspace are rejected") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("relative traversal is rejected") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c1", "read_file", R"({"path":"../outside.txt"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("escapes the workspace") != std::string::npos);
+  }
+
+  SUBCASE("absolute paths outside the workspace are rejected") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c2", "read_file", R"({"path":"/etc/hostname"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+  }
+
+  SUBCASE("absolute paths inside the workspace are allowed") {
+    WriteFile(JoinPath(workspace.Path(), "ok.txt"), "in\n");
+    const ToolOutcome outcome = RunOne(pipeline, "c3", "read_file",
+                                       R"({"path":")" + workspace.Path() + R"(/ok.txt"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "in\n");
+  }
+
+  SUBCASE("a dot-dot that stays inside the workspace is allowed") {
+    WriteFile(JoinPath(workspace.Path(), "ok2.txt"), "in\n");
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c4", "read_file", R"({"path":"sub/../ok2.txt"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "in\n");
+  }
+}
+
+TEST_CASE("ToolPipeline authorization: symlinks cannot escape the workspace") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  TempDir outside;
+  WriteFile(JoinPath(outside.Path(), "secret.txt"), "outside secret\n");
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  REQUIRE(::symlink(JoinPath(outside.Path(), "secret.txt").c_str(),
+                    JoinPath(workspace.Path(), "leak.txt").c_str()) == 0);
+  REQUIRE(::symlink(outside.Path().c_str(),
+                    JoinPath(workspace.Path(), "leakdir").c_str()) == 0);
+  REQUIRE(::symlink(JoinPath(outside.Path(), "planted.txt").c_str(),
+                    JoinPath(workspace.Path(), "dangling.txt").c_str()) == 0);
+
+  SUBCASE("reading through a symlinked file is rejected") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c1", "read_file", R"({"path":"leak.txt"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(outcome.error.message.find("escapes the workspace") != std::string::npos);
+  }
+
+  SUBCASE("reading through a symlinked directory is rejected") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c2", "read_file", R"({"path":"leakdir/secret.txt"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+  }
+
+  SUBCASE("writing through a symlinked directory is rejected") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c3", "write_file",
+               R"({"path":"leakdir/planted.txt","content":"pwned\n"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(::access(JoinPath(outside.Path(), "planted.txt").c_str(), F_OK) != 0);
+  }
+
+  SUBCASE("writing through a dangling symlink is rejected") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c4", "write_file",
+               R"({"path":"dangling.txt","content":"pwned\n"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+    CHECK(::access(JoinPath(outside.Path(), "planted.txt").c_str(), F_OK) != 0);
+  }
+
+  SUBCASE("a symlink to a file inside the workspace remains usable") {
+    WriteFile(JoinPath(workspace.Path(), "inside.txt"), "inside\n");
+    REQUIRE(::symlink(JoinPath(workspace.Path(), "inside.txt").c_str(),
+                      JoinPath(workspace.Path(), "alias.txt").c_str()) == 0);
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c5", "read_file", R"({"path":"alias.txt"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "inside\n");
+  }
+
+  SUBCASE("writing through a symlink to a file inside the workspace remains usable") {
+    WriteFile(JoinPath(workspace.Path(), "inside.txt"), "inside\n");
+    REQUIRE(::symlink(JoinPath(workspace.Path(), "inside.txt").c_str(),
+                      JoinPath(workspace.Path(), "write-alias.txt").c_str()) == 0);
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c6", "write_file",
+               R"({"path":"write-alias.txt","content":"updated\n"})");
+    CHECK(outcome.success == true);
+    CHECK(ReadFileText(workspace.Path(), "inside.txt") == "updated\n");
+  }
+}
+
+TEST_CASE("ToolPipeline write_file: creates missing parent directories and overwrites") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("creates missing parent directories") {
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c1", "write_file",
+        R"({"path":"deep/nested/dir/file.txt","content":"created\n"})");
+    CHECK(outcome.success == true);
+    const int fd = ::open(JoinPath(workspace.Path(), "deep/nested/dir/file.txt").c_str(), O_RDONLY);
+    REQUIRE(fd >= 0);
+    char buf[64];
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    REQUIRE(::close(fd) == 0);
+    REQUIRE(n > 0);
+    CHECK(std::string(buf, static_cast<std::size_t>(n)) == "created\n");
+  }
+
+  SUBCASE("overwrites an existing file") {
+    WriteFile(JoinPath(workspace.Path(), "existing.txt"), "before\n");
+    const ToolOutcome outcome = RunOne(pipeline, "c2", "write_file",
+                                       R"({"path":"existing.txt","content":"after\n"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content.find("wrote 6 bytes") != std::string::npos);
+    const int fd = ::open(JoinPath(workspace.Path(), "existing.txt").c_str(), O_RDONLY);
+    REQUIRE(fd >= 0);
+    char buf[64];
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    REQUIRE(::close(fd) == 0);
+    REQUIRE(n > 0);
+    CHECK(std::string(buf, static_cast<std::size_t>(n)) == "after\n");
+  }
+}
+
+TEST_CASE("ToolPipeline write_file: a target swapped after authorization is rejected") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  TempDir outside;
+  WriteFile(JoinPath(workspace.Path(), "victim.txt"), "inside\n");
+  WriteFile(JoinPath(outside.Path(), "secret.txt"), "outside\n");
+
+  bool swapped = false;
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .observer =
+           [&swapped, &workspace, &outside](
+               const ToolCallRequest& call,
+               ToolPipeline::ExecutionPhase phase) {
+             if (call.id != "swap_write" ||
+                 phase != ToolPipeline::ExecutionPhase::kStarted || swapped) {
+               return;
+             }
+             swapped = ::unlink(JoinPath(workspace.Path(), "victim.txt").c_str()) == 0;
+             swapped = swapped &&
+                       ::symlink(JoinPath(outside.Path(), "secret.txt").c_str(),
+                                 JoinPath(workspace.Path(), "victim.txt").c_str()) == 0;
+           }}};
+
+  const ToolOutcome outcome =
+      RunOne(pipeline, "swap_write", "write_file",
+             R"({"path":"victim.txt","content":"pwned\n"})");
+  REQUIRE(swapped);
+  CHECK(outcome.success == false);
+  CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+  CHECK(outcome.error.message.find("changed") != std::string::npos);
+  // The swap target outside the workspace is never opened or truncated.
+  CHECK(ReadFileText(outside.Path(), "secret.txt") == "outside\n");
+}
+
+TEST_CASE("ToolPipeline edit_file: exact unique replacement, deterministic ambiguity failures") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("replaces exactly one occurrence") {
+    WriteFile(JoinPath(workspace.Path(), "code.txt"), "int main() {\n    return 0;\n}\n");
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c1", "edit_file",
+        R"({"path":"code.txt","old_text":"return 0","new_text":"return 42"})");
+    CHECK(outcome.success == true);
+    const int fd = ::open(JoinPath(workspace.Path(), "code.txt").c_str(), O_RDONLY);
+    REQUIRE(fd >= 0);
+    std::string content;
+    char buf[256];
+    ssize_t n;
+    while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+      content.append(buf, static_cast<std::size_t>(n));
+    }
+    REQUIRE(::close(fd) == 0);
+    CHECK(content == "int main() {\n    return 42;\n}\n");
+  }
+
+  SUBCASE("fails deterministically when old_text occurs zero times") {
+    WriteFile(JoinPath(workspace.Path(), "code.txt"), "alpha\n");
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c2", "edit_file",
+        R"({"path":"code.txt","old_text":"missing","new_text":"x"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
+    CHECK(outcome.error.message.find("matched 0") != std::string::npos);
+  }
+
+  SUBCASE("fails deterministically when old_text occurs multiple times") {
+    WriteFile(JoinPath(workspace.Path(), "code.txt"), "dup\ndup\n");
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c3", "edit_file",
+        R"({"path":"code.txt","old_text":"dup","new_text":"x"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
+    CHECK(outcome.error.message.find("matched 2 locations") != std::string::npos);
+  }
+
+  SUBCASE("a failed edit leaves the file untouched") {
+    WriteFile(JoinPath(workspace.Path(), "code.txt"), "dup\ndup\n");
+    RunOne(pipeline, "c4", "edit_file",
+           R"({"path":"code.txt","old_text":"dup","new_text":"x"})");
+    const int fd = ::open(JoinPath(workspace.Path(), "code.txt").c_str(), O_RDONLY);
+    REQUIRE(fd >= 0);
+    char buf[64];
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    REQUIRE(::close(fd) == 0);
+    REQUIRE(n > 0);
+    CHECK(std::string(buf, static_cast<std::size_t>(n)) == "dup\ndup\n");
+  }
+}
+
+TEST_CASE("ToolPipeline edit_file: a target swapped after authorization is rejected before rewrite") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  TempDir outside;
+  WriteFile(JoinPath(workspace.Path(), "code.txt"), "inside text\n");
+  WriteFile(JoinPath(outside.Path(), "secret.txt"), "outside text\n");
+
+  bool swapped = false;
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .observer =
+           [&swapped, &workspace, &outside](
+               const ToolCallRequest& call,
+               ToolPipeline::ExecutionPhase phase) {
+             if (call.id != "swap_edit" ||
+                 phase != ToolPipeline::ExecutionPhase::kStarted || swapped) {
+               return;
+             }
+             swapped = ::unlink(JoinPath(workspace.Path(), "code.txt").c_str()) == 0;
+             swapped = swapped &&
+                       ::symlink(JoinPath(outside.Path(), "secret.txt").c_str(),
+                                 JoinPath(workspace.Path(), "code.txt").c_str()) == 0;
+           }}};
+
+  const ToolOutcome outcome =
+      RunOne(pipeline, "swap_edit", "edit_file",
+             R"({"path":"code.txt","old_text":"outside","new_text":"pwned"})");
+  REQUIRE(swapped);
+  CHECK(outcome.success == false);
+  CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+  CHECK(outcome.error.message.find("changed") != std::string::npos);
+  CHECK(ReadFileText(outside.Path(), "secret.txt") == "outside text\n");
+}
+
+TEST_CASE("ToolPipeline bash: asynchronous shell execution inside the workspace") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("captures stdout and exit code") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c1", "bash", R"({"command":"printf hello; exit 3"})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kSubprocessFailed);
+    CHECK(outcome.error.message.find("exit_code=3") != std::string::npos);
+    CHECK(outcome.content.find("hello") != std::string::npos);
+    CHECK(outcome.content.find("exit_code") != std::string::npos);
+  }
+
+  SUBCASE("runs with the workspace as its working directory") {
+    WriteFile(JoinPath(workspace.Path(), "here.txt"), "x");
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c2", "bash", R"({"command":"test -f here.txt && pwd"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content.find(workspace.Path()) != std::string::npos);
+  }
+
+  SUBCASE("captures stderr separately from stdout") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c3", "bash", R"({"command":"echo out; echo err 1>&2"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content.find("out") != std::string::npos);
+    CHECK(outcome.content.find("err") != std::string::npos);
+    CHECK(outcome.content.find("[stderr]") != std::string::npos);
+  }
+
+  SUBCASE("a per-call timeout kills the command with a kTimeout outcome") {
+    const ToolOutcome outcome = RunOne(pipeline, "c4", "bash",
+                                       R"({"command":"sleep 5","timeout_ms":100})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kTimeout);
+  }
+
+  SUBCASE("a failing command does not block the batch") {
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{.id = "fail", .name = "bash",
+                        .arguments = R"({"command":"exit 1"})"},
+        ToolCallRequest{.id = "ok", .name = "bash",
+                        .arguments = R"({"command":"echo still-running"})"},
+    };
+    const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+    REQUIRE(outcomes.size() == 2);
+    CHECK(outcomes[0].success == false);
+    CHECK(outcomes[0].error.code == pike::ErrorCode::kSubprocessFailed);
+    CHECK(outcomes[1].success == true);
+    CHECK(outcomes[1].content.find("still-running") != std::string::npos);
+  }
+}
+
+TEST_CASE("ToolPipeline codemode: the returned value is capped with a deterministic truncation marker") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  constexpr std::size_t kCap = 1024;
+  ToolPipeline pipeline{loop,
+                        {.workspace_root = workspace.Path(),
+                         .codemode_max_output_bytes = kCap}};
+
+  SUBCASE("an oversized completion value keeps the head and marks truncation") {
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c_big", "codemode",
+        R"({"script":"return 'x'.repeat(100000);"})");
+    CHECK(outcome.success == true);
+    // Head-truncated at the configured cap, exactly like bash output, with
+    // the same deterministic marker.
+    CHECK(outcome.content.size() == kCap + std::string{"\n[output truncated]\n"}.size());
+    CHECK(outcome.content.find_first_not_of('x') == kCap);
+    CHECK(outcome.content.substr(kCap) == "\n[output truncated]\n");
+  }
+
+  SUBCASE("a small completion value passes through unchanged") {
+    const ToolOutcome outcome =
+        RunOne(pipeline, "c_small", "codemode",
+               R"({"script":"return 'short and sweet';"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "short and sweet");
+  }
+
+  SUBCASE("a value exactly at the cap is not marked truncated") {
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c_exact", "codemode",
+        R"({"script":"return 'x'.repeat(1024);"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content.size() == kCap);
+    CHECK(outcome.content.find("[output truncated]") == std::string::npos);
+  }
+}
+
+TEST_CASE("ToolPipeline: CancelActive stops the in-flight bash child") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  // The interrupt arrives from a reactor callback while Execute() pumps the
+  // child, exactly like a Session Coordinator InterruptRun.
+  bool cancel_reported = false;
+  const pike::OpId timer = loop.ScheduleTimerAfter(
+      pike::EventLoop::Milliseconds{50}, [&] {
+        cancel_reported = pipeline.CancelActive() == 1;
+      });
+
+  const std::vector<ToolCallRequest> calls{ToolCallRequest{
+      .id = "c_cancel",
+      .name = "bash",
+      .arguments = R"({"command":"sleep 30","timeout_ms":3000})"}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+  (void)loop.CancelTimer(timer);
+
+  REQUIRE(outcomes.size() == 1);
+  CHECK(cancel_reported);
+  CHECK(outcomes[0].success == false);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kCancelled);
+  // The interrupt is idempotent: nothing is left in flight to cancel.
+  CHECK(pipeline.CancelActive() == 0);
+}
+
+TEST_CASE("ToolPipeline scheduling: write and shell tools run in strict request order") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("shell commands append in request order") {
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{.id = "s1", .name = "bash",
+                        .arguments = R"({"command":"echo first >> order.log"})"},
+        ToolCallRequest{.id = "w1", .name = "write_file",
+                        .arguments = R"({"path":"order.log","content":"clobbered\n"})"},
+        ToolCallRequest{.id = "s2", .name = "bash",
+                        .arguments = R"({"command":"echo second >> order.log"})"},
+    };
+    const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+    REQUIRE(outcomes.size() == 3);
+    CHECK(outcomes[0].success == true);
+    CHECK(outcomes[1].success == true);
+    CHECK(outcomes[2].success == true);
+    const int fd = ::open(JoinPath(workspace.Path(), "order.log").c_str(), O_RDONLY);
+    REQUIRE(fd >= 0);
+    std::string content;
+    char buf[128];
+    ssize_t n;
+    while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+      content.append(buf, static_cast<std::size_t>(n));
+    }
+    REQUIRE(::close(fd) == 0);
+    CHECK(content == "clobbered\nsecond\n");
+  }
+
+  SUBCASE("a shell tool observes mutations requested before it") {
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{.id = "w", .name = "write_file",
+                        .arguments = R"({"path":"seed.txt","content":"seed\n"})"},
+        ToolCallRequest{.id = "s", .name = "bash",
+                        .arguments = R"({"command":"cat seed.txt"})"},
+    };
+    const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+    REQUIRE(outcomes.size() == 2);
+    CHECK(outcomes[0].success == true);
+    REQUIRE(outcomes[1].success == true);
+    CHECK(outcomes[1].content.find("seed") != std::string::npos);
+  }
+}
+
+TEST_CASE("ToolPipeline scheduling: read-only groups run concurrently at their stream position") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(JoinPath(workspace.Path(), "doc.txt"), "original\n");
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("reads observe every mutation requested before them") {
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{.id = "r1", .name = "read_file",
+                        .arguments = R"({"path":"doc.txt"})"},
+        ToolCallRequest{.id = "w", .name = "write_file",
+                        .arguments = R"({"path":"doc.txt","content":"updated\n"})"},
+        ToolCallRequest{.id = "r2", .name = "read_file",
+                        .arguments = R"({"path":"doc.txt"})"},
+    };
+    const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+    REQUIRE(outcomes.size() == 3);
+    CHECK(outcomes[0].success == true);
+    CHECK(outcomes[0].content == "original\n");
+    CHECK(outcomes[1].success == true);
+    CHECK(outcomes[2].success == true);
+    CHECK(outcomes[2].content == "updated\n");
+  }
+
+  SUBCASE("a failing read does not block the other reads in its group") {
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{.id = "bad", .name = "read_file",
+                        .arguments = R"({"path":"missing.txt"})"},
+        ToolCallRequest{.id = "good", .name = "read_file",
+                        .arguments = R"({"path":"doc.txt"})"},
+        ToolCallRequest{.id = "also-good", .name = "read_file",
+                        .arguments = R"({"path":"doc.txt","limit":1})"},
+    };
+    const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+    REQUIRE(outcomes.size() == 3);
+    CHECK(outcomes[0].success == false);
+    CHECK(outcomes[0].error.code == pike::ErrorCode::kNotFound);
+    CHECK(outcomes[1].success == true);
+    CHECK(outcomes[1].content == "original\n");
+    CHECK(outcomes[2].success == true);
+    CHECK(outcomes[2].content == "original\n");
+  }
+
+  SUBCASE("outcomes are normalized in request order regardless of scheduling lane") {
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{.id = "r", .name = "read_file",
+                        .arguments = R"({"path":"doc.txt","limit":1})"},
+        ToolCallRequest{.id = "s", .name = "bash",
+                        .arguments = R"({"command":"echo lane"})"},
+        ToolCallRequest{.id = "w", .name = "edit_file",
+                        .arguments = R"({"path":"doc.txt","old_text":"original","new_text":"done"})"},
+    };
+    const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+    REQUIRE(outcomes.size() == 3);
+    CHECK(outcomes[0].tool_call_id == "r");
+    CHECK(outcomes[0].success == true);
+    CHECK(outcomes[1].tool_call_id == "s");
+    CHECK(outcomes[1].success == true);
+    CHECK(outcomes[2].tool_call_id == "w");
+    CHECK(outcomes[2].success == true);
+  }
+}
+
+TEST_CASE("ToolPipeline scheduling: read-only groups are dispatched concurrently on the reactor") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  // A large read spans several reactor chunks; a tiny read requested second
+  // must finish first if both were genuinely in flight together.
+  WriteFile(JoinPath(workspace.Path(), "large.txt"),
+            std::string(128 * 1024, 'L'));
+  WriteFile(JoinPath(workspace.Path(), "small.txt"), "s\n");
+
+  std::vector<std::pair<std::string, ToolPipeline::ExecutionPhase>> events;
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .observer =
+           [&events](const ToolCallRequest& call,
+                     ToolPipeline::ExecutionPhase phase) {
+             events.emplace_back(call.id, phase);
+           }}};
+
+  const std::vector<ToolCallRequest> calls{
+      ToolCallRequest{.id = "big", .name = "read_file",
+                      .arguments = R"({"path":"large.txt"})"},
+      ToolCallRequest{.id = "small", .name = "read_file",
+                      .arguments = R"({"path":"small.txt"})"},
+  };
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+
+  REQUIRE(outcomes.size() == 2);
+  CHECK(outcomes[0].success == true);
+  CHECK(outcomes[0].content.size() == 128 * 1024);
+  CHECK(outcomes[1].success == true);
+  CHECK(outcomes[1].content == "s\n");
+
+  using Phase = ToolPipeline::ExecutionPhase;
+  REQUIRE(events.size() == 4);
+  CHECK(events[0] == std::pair<std::string, Phase>{"big", Phase::kStarted});
+  CHECK(events[1] == std::pair<std::string, Phase>{"small", Phase::kStarted});
+  CHECK(events[2] == std::pair<std::string, Phase>{"small", Phase::kFinished});
+  CHECK(events[3] == std::pair<std::string, Phase>{"big", Phase::kFinished});
+}
+
+TEST_CASE("ToolPipeline configuration: a missing workspace root fails every call deterministically") {
+  pike::EventLoop loop;
+  ToolPipeline pipeline = MakePipeline(loop, "/nonexistent/pike-workspace-zzz");
+  const std::vector<ToolCallRequest> calls{
+      ToolCallRequest{.id = "c", .name = "read_file", .arguments = R"({"path":"x"})"}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+  REQUIRE(outcomes.size() == 1);
+  CHECK(outcomes[0].success == false);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kInvalidArgument);
+}
+
+TEST_CASE("ToolPipeline registers dynamic tools and advertises them to the model") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  int calls = 0;
+  std::string seen_arguments;
+  const pike::Status registered = pipeline.RegisterTool({
+      .schema = {.name = "mcp__fake__echo",
+                 .description = "Echo text through an MCP server.",
+                 .parameters_json =
+                     R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]})"},
+      .handler = [&calls, &seen_arguments](const ToolCallRequest& request)
+          -> pike::Result<std::string> {
+        ++calls;
+        seen_arguments = request.arguments;
+        return "echoed " + request.arguments;
+      },
+  });
+  REQUIRE(registered.has_value());
+  CHECK(pipeline.HasTool("mcp__fake__echo"));
+  CHECK(!pipeline.HasTool("mcp__fake__missing"));
+
+  const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
+  REQUIRE(schemas.size() == 6);  // five built-ins + one dynamic tool.
+  CHECK(schemas.back().name == "mcp__fake__echo");
+  CHECK(schemas.back().description == "Echo text through an MCP server.");
+  CHECK(schemas.back().parameters_json.find("\"text\"") != std::string::npos);
+
+  const std::vector<ToolCallRequest> calls_batch{ToolCallRequest{
+      .id = "call_echo", .name = "mcp__fake__echo", .arguments = R"({"text":"hi"})"}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls_batch);
+  REQUIRE(outcomes.size() == 1);
+  CHECK(outcomes[0].success);
+  CHECK(outcomes[0].tool_call_id == "call_echo");
+  CHECK(outcomes[0].content == R"(echoed {"text":"hi"})");
+  CHECK(calls == 1);
+  CHECK(seen_arguments == R"({"text":"hi"})");
+}
+
+TEST_CASE("ToolPipeline rejects invalid dynamic tool registrations") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  auto handler = [](const ToolCallRequest&) -> pike::Result<std::string> {
+    return std::string{"ok"};
+  };
+
+  // Shadowing a built-in is a conflict, not an override.
+  auto builtin = pipeline.RegisterTool(
+      {.schema = {.name = "read_file"}, .handler = handler});
+  REQUIRE(!builtin.has_value());
+  CHECK(builtin.error().code == pike::ErrorCode::kAlreadyExists);
+
+  auto empty_name =
+      pipeline.RegisterTool({.schema = {.name = ""}, .handler = handler});
+  REQUIRE(!empty_name.has_value());
+  CHECK(empty_name.error().code == pike::ErrorCode::kInvalidArgument);
+
+  auto no_handler =
+      pipeline.RegisterTool({.schema = {.name = "mcp__fake__x"}, .handler = {}});
+  REQUIRE(!no_handler.has_value());
+  CHECK(no_handler.error().code == pike::ErrorCode::kInvalidArgument);
+
+  auto bad_schema = pipeline.RegisterTool(
+      {.schema = {.name = "mcp__fake__x", .parameters_json = "{oops"},
+       .handler = handler});
+  REQUIRE(!bad_schema.has_value());
+  CHECK(bad_schema.error().code == pike::ErrorCode::kInvalidArgument);
+
+  auto array_schema = pipeline.RegisterTool(
+      {.schema = {.name = "mcp__fake__x", .parameters_json = "[1]"},
+       .handler = handler});
+  REQUIRE(!array_schema.has_value());
+  CHECK(array_schema.error().code == pike::ErrorCode::kInvalidArgument);
+
+  REQUIRE(pipeline
+              .RegisterTool({.schema = {.name = "mcp__fake__x"}, .handler = handler})
+              .has_value());
+  auto duplicate =
+      pipeline.RegisterTool({.schema = {.name = "mcp__fake__x"}, .handler = handler});
+  REQUIRE(!duplicate.has_value());
+  CHECK(duplicate.error().code == pike::ErrorCode::kAlreadyExists);
+
+  // An empty parameters_json gets the permissive object default.
+  const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
+  CHECK(schemas.back().parameters_json == R"({"type":"object"})");
+}
+
+TEST_CASE("ToolPipeline serializes dynamic tool execution in request order") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  std::vector<std::string> order;
+  REQUIRE(pipeline
+              .RegisterTool({.schema = {.name = "mcp__fake__first"},
+                             .handler = [&order](const ToolCallRequest&) {
+                               order.push_back("first");
+                               return std::string{"first done"};
+                             }})
+              .has_value());
+  REQUIRE(pipeline
+              .RegisterTool({.schema = {.name = "mcp__fake__second"},
+                             .handler = [&order](const ToolCallRequest&) {
+                               order.push_back("second");
+                               return std::string{"second done"};
+                             }})
+              .has_value());
+
+  const std::vector<ToolCallRequest> calls_batch{
+      ToolCallRequest{.id = "1", .name = "mcp__fake__first", .arguments = "{}"},
+      ToolCallRequest{.id = "2",
+                      .name = "write_file",
+                      .arguments = R"({"path":"order.txt","content":"written"})"},
+      ToolCallRequest{.id = "3", .name = "mcp__fake__second", .arguments = "{}"},
+  };
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls_batch);
+  REQUIRE(outcomes.size() == 3);
+  CHECK(outcomes[0].tool_call_id == "1");
+  CHECK(outcomes[0].content == "first done");
+  CHECK(outcomes[1].tool_call_id == "2");
+  CHECK(outcomes[1].success);
+  CHECK(outcomes[2].tool_call_id == "3");
+  CHECK(outcomes[2].content == "second done");
+  CHECK(order == std::vector<std::string>{"first", "second"});
+}
+
+TEST_CASE("ToolPipeline normalizes dynamic tool failures without aborting the batch") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  REQUIRE(pipeline
+              .RegisterTool(
+                  {.schema = {.name = "mcp__fake__timeout"},
+                   .handler = [](const ToolCallRequest&) -> pike::Result<std::string> {
+                     return pike::Fail(pike::ErrorCode::kTimeout,
+                                       "tools/call timed out after 25ms");
+                   }})
+              .has_value());
+  REQUIRE(pipeline
+              .RegisterTool(
+                  {.schema = {.name = "mcp__fake__ok"},
+                   .handler = [](const ToolCallRequest&) {
+                     return std::string{"survived"};
+                   }})
+              .has_value());
+
+  const std::vector<ToolCallRequest> calls_batch{
+      ToolCallRequest{.id = "1", .name = "mcp__fake__timeout", .arguments = "{}"},
+      ToolCallRequest{.id = "2", .name = "mcp__fake__ok", .arguments = "{}"},
+  };
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls_batch);
+  REQUIRE(outcomes.size() == 2);
+  CHECK(!outcomes[0].success);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kTimeout);
+  CHECK(outcomes[0].error.message == "tools/call timed out after 25ms");
+  CHECK(outcomes[1].success);
+  CHECK(outcomes[1].content == "survived");
+}
+
+TEST_CASE("ToolPipeline validates dynamic tool arguments as JSON objects") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  int calls = 0;
+  REQUIRE(pipeline
+              .RegisterTool({.schema = {.name = "mcp__fake__echo"},
+                             .handler = [&calls](const ToolCallRequest& request) {
+                               ++calls;
+                               return request.arguments.empty()
+                                          ? std::string{"empty"}
+                                          : std::string{"args"};
+                             }})
+              .has_value());
+
+  const std::vector<ToolCallRequest> malformed_batch{ToolCallRequest{
+      .id = "1", .name = "mcp__fake__echo", .arguments = "{oops"}};
+  const std::vector<ToolOutcome> malformed = pipeline.Execute(malformed_batch);
+  REQUIRE(malformed.size() == 1);
+  CHECK(!malformed[0].success);
+  CHECK(malformed[0].error.code == pike::ErrorCode::kToolValidationFailed);
+  CHECK(calls == 0);
+
+  const std::vector<ToolCallRequest> non_object_batch{ToolCallRequest{
+      .id = "2", .name = "mcp__fake__echo", .arguments = "[1]"}};
+  const std::vector<ToolOutcome> non_object = pipeline.Execute(non_object_batch);
+  REQUIRE(non_object.size() == 1);
+  CHECK(!non_object[0].success);
+  CHECK(non_object[0].error.code == pike::ErrorCode::kToolValidationFailed);
+  CHECK(calls == 0);
+
+  const std::vector<ToolCallRequest> empty_batch{ToolCallRequest{
+      .id = "3", .name = "mcp__fake__echo", .arguments = ""}};
+  const std::vector<ToolOutcome> empty = pipeline.Execute(empty_batch);
+  REQUIRE(empty.size() == 1);
+  CHECK(empty[0].success);
+  CHECK(empty[0].content == "empty");
+  CHECK(calls == 1);
+}
+
+TEST_CASE("ToolPipeline stops dispatching an unregistered dynamic tool") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  REQUIRE(pipeline
+              .RegisterTool({.schema = {.name = "mcp__fake__gone"},
+                             .handler = [](const ToolCallRequest&) {
+                               return std::string{"still here"};
+                             }})
+              .has_value());
+  CHECK(pipeline.UnregisterTool("mcp__fake__gone"));
+  CHECK(!pipeline.UnregisterTool("mcp__fake__gone"));
+  CHECK(!pipeline.HasTool("mcp__fake__gone"));
+
+  const std::vector<ToolCallRequest> gone_batch{ToolCallRequest{
+      .id = "1", .name = "mcp__fake__gone", .arguments = "{}"}};
+  const std::vector<ToolOutcome> outcomes = pipeline.Execute(gone_batch);
+  REQUIRE(outcomes.size() == 1);
+  CHECK(!outcomes[0].success);
+  CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
+}

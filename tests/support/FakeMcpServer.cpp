@@ -1,0 +1,275 @@
+// Deterministic MCP stdio fake server used by the MCP client tests.
+//
+// It speaks newline-delimited JSON-RPC 2.0 over its own stdin/stdout exactly
+// like a real MCP server, writes structured diagnostics to stderr, and has
+// scripted failure modes selected by argv[1]. Frames are hand-written string
+// literals on purpose: they are an independent source of truth for the
+// client's encoder, not a round trip through the production code.
+
+#include <cerrno>
+#include <csignal>
+#include <ctime>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+
+namespace {
+
+constexpr const char* kReadyBanner = "fake-mcp: ready";
+
+void WriteAll(int fd, std::string_view bytes) {
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    const ssize_t n = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      std::_Exit(0);  // The client is gone.
+    }
+    offset += static_cast<std::size_t>(n);
+  }
+}
+
+void WriteLineFd(int fd, std::string_view line) {
+  WriteAll(fd, line);
+  WriteAll(fd, "\n");
+}
+
+void Respond(std::string_view json) { WriteLineFd(STDOUT_FILENO, json); }
+
+void Log(std::string_view line) { WriteLineFd(STDERR_FILENO, line); }
+
+std::string EscapeJson(std::string_view text) {
+  std::string out;
+  out.reserve(text.size() + 8);
+  for (const char c : text) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        out.push_back(c);
+        break;
+    }
+  }
+  return out;
+}
+
+// Extracts the request id digits ("id":3). The client only sends numeric ids.
+std::string ExtractNumericId(std::string_view line) {
+  const std::size_t pos = line.find("\"id\":");
+  if (pos == std::string_view::npos) {
+    return "0";
+  }
+  std::size_t start = pos + 5;
+  while (start < line.size() && line[start] == ' ') {
+    ++start;
+  }
+  std::size_t end = start;
+  while (end < line.size() &&
+         ((line[end] >= '0' && line[end] <= '9') || line[end] == '-')) {
+    ++end;
+  }
+  if (end == start) {
+    return "0";
+  }
+  return std::string{line.substr(start, end - start)};
+}
+
+// Extracts the raw params object text. The client always emits "params" as the
+// last member of a request, so everything after it up to the closing brace of
+// the request is exactly the params JSON.
+std::string ExtractParams(std::string_view line) {
+  const std::size_t pos = line.find("\"params\":");
+  if (pos == std::string_view::npos) {
+    return "{}";
+  }
+  const std::size_t start = pos + 9;
+  if (start >= line.size()) {
+    return "{}";
+  }
+  const std::size_t last = line.rfind('}');
+  if (last == std::string_view::npos || last < start) {
+    return "{}";
+  }
+  return std::string{line.substr(start, last - start)};
+}
+
+bool Contains(std::string_view haystack, std::string_view needle) {
+  return haystack.find(needle) != std::string_view::npos;
+}
+
+void SleepForever() {
+  for (;;) {
+    timespec ts{.tv_sec = 1, .tv_nsec = 0};
+    (void)::nanosleep(&ts, nullptr);
+  }
+}
+
+constexpr const char* kInitializeResult =
+    R"({"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"}}})";
+constexpr const char* kBadVersionResult =
+    R"({"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"1999-01-01","capabilities":{"tools":{}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"}}})";
+
+std::string ToolsListResult(const std::string& id, std::string_view mode,
+                            std::string_view line) {
+  if (mode == "no-tools") {
+    return R"({"jsonrpc":"2.0","id":)" + id +
+           R"(,"result":{"tools":[]}})";
+  }
+  if (mode == "paged") {
+    if (Contains(line, "\"cursor\":\"page-2\"")) {
+      return R"({"jsonrpc":"2.0","id":)" + id +
+             R"(,"result":{"tools":[{"name":"add","description":"Add two integers.","inputSchema":{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]}}]}})";
+    }
+    return R"({"jsonrpc":"2.0","id":)" + id +
+           R"(,"result":{"tools":[{"name":"echo","description":"Echo the params JSON back.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}],"nextCursor":"page-2"}})";
+  }
+  if (mode == "invalid-tool-name") {
+    return R"({"jsonrpc":"2.0","id":)" + id +
+           R"(,"result":{"tools":[{"name":"bad name!","description":"not portable","inputSchema":{"type":"object"}}]}})";
+  }
+  if (mode == "malformed-list") {
+    return R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":{)";
+  }
+  return R"({"jsonrpc":"2.0","id":)" + id +
+         R"(,"result":{"tools":[{"name":"echo","description":"Echo the params JSON back.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Text to echo."}},"required":["text"]}},{"name":"fail_tool","description":"Report a tool error.","inputSchema":{"type":"object"}}]}})";
+}
+
+std::string CallToolResponse(const std::string& id, std::string_view mode,
+                             std::string_view line) {
+  if (mode == "rpc-error") {
+    return R"({"jsonrpc":"2.0","id":)" + id +
+           R"(,"error":{"code":-32602,"message":"Invalid params","data":{"detail":"missing text"}}})";
+  }
+  if (Contains(line, "\"name\":\"fail_tool\"")) {
+    return R"({"jsonrpc":"2.0","id":)" + id +
+           R"(,"result":{"content":[{"type":"text","text":"boom"}],"isError":true}})";
+  }
+  // echo: reflect the whole params object back as text content, proving the
+  // arguments crossed the pipe verbatim.
+  const std::string params = ExtractParams(line);
+  return R"({"jsonrpc":"2.0","id":)" + id +
+         R"(,"result":{"content":[{"type":"text","text":")" + EscapeJson(params) +
+         R"("}],"isError":false}})";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    std::fprintf(stderr, "usage: %s <mode>\n", argv[0]);
+    return 2;
+  }
+  (void)std::signal(SIGPIPE, SIG_IGN);
+  const std::string mode = argv[1];
+
+  if (mode == "oversized-stderr") {
+    std::string line(99, 'e');
+    line += '\n';
+    for (int i = 0; i < 2000; ++i) {
+      WriteAll(STDERR_FILENO, line);  // ~200 KiB of diagnostics.
+    }
+  }
+  Log(kReadyBanner);
+  Log("fake-mcp: pid=" + std::to_string(::getpid()));
+
+  std::string buffer;
+  char chunk[4096];
+  while (true) {
+    const ssize_t n = ::read(STDIN_FILENO, chunk, sizeof(chunk));
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return 0;
+    }
+    if (n == 0) {
+      return 0;  // EOF: the client closed stdin.
+    }
+    buffer.append(chunk, static_cast<std::size_t>(n));
+    while (true) {
+      const std::size_t newline = buffer.find('\n');
+      if (newline == std::string::npos) {
+        break;
+      }
+      const std::string line = buffer.substr(0, newline);
+      buffer.erase(0, newline + 1);
+      if (line.empty()) {
+        continue;
+      }
+
+      if (Contains(line, "\"method\":\"initialize\"")) {
+        if (mode == "crash-on-init") {
+          std::_Exit(3);
+        }
+        Log("fake-mcp: request initialize");
+        if (mode == "slow-init") {
+          SleepForever();
+        }
+        const std::string id = ExtractNumericId(line);
+        std::string frame =
+            mode == "bad-version" ? kBadVersionResult : kInitializeResult;
+        const std::size_t placeholder = frame.find("%s");
+        if (placeholder != std::string::npos) {
+          frame.replace(placeholder, 2, id);
+        }
+        Respond(frame);
+        if (mode == "server-request") {
+          Respond(R"({"jsonrpc":"2.0","id":"srv-1","method":"roots/list"})");
+        }
+        continue;
+      }
+      if (Contains(line, "\"method\":\"notifications/initialized\"")) {
+        Log("fake-mcp: request notifications/initialized");
+        continue;
+      }
+      if (Contains(line, "\"method\":\"tools/list\"")) {
+        Log(std::string{"fake-mcp: request tools/list"} +
+            (Contains(line, "\"cursor\"") ? " cursor" : ""));
+        if (mode == "crash-on-list") {
+          std::_Exit(4);
+        }
+        const std::string id = ExtractNumericId(line);
+        Respond(ToolsListResult(id, mode, line));
+        continue;
+      }
+      if (Contains(line, "\"method\":\"tools/call\"")) {
+        Log("fake-mcp: request tools/call");
+        if (mode == "slow-call") {
+          SleepForever();
+        }
+        if (mode == "crash-call") {
+          std::_Exit(3);
+        }
+        const std::string id = ExtractNumericId(line);
+        if (mode == "malformed-call") {
+          Respond(R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":{)");
+          continue;
+        }
+        Respond(CallToolResponse(id, mode, line));
+        continue;
+      }
+      if (Contains(line, "\"error\":{\"code\":-32601")) {
+        Log("fake-mcp: server-request-reply -32601");
+        continue;
+      }
+      Log("fake-mcp: unknown frame");
+    }
+  }
+}
