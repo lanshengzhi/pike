@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "PikeE2ERunner.hpp"
+#include "pike/cli/PrintMode.hpp"
 
 using pike::test::RunPike;
 using pike::test::RunResult;
@@ -25,7 +26,7 @@ std::string AnthropicFixturePath() {
 
 }  // namespace
 
-TEST_CASE("Print mode E2E: PIKE_PROVIDER=mock pike --print streams the reply") {
+TEST_CASE("Print mode E2E: PIKE_PROVIDER=mock pike --print writes the final reply") {
   const RunResult result =
       RunPike({"--print", "say hello"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
@@ -57,14 +58,14 @@ TEST_CASE("Print mode E2E: PIKE_RECOVERY_MAX_RETRIES rejects invalid values") {
         std::string::npos);
 }
 
-TEST_CASE("Print mode E2E: partial output is streamed before a terminal error") {
+TEST_CASE("Print mode E2E: terminal error after partial text keeps stdout clean") {
   const RunResult result = RunPike(
       {"--print", "partial failure"},
       {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
        "PIKE_MOCK_ERROR=UpstreamServerError:mock upstream 500"});
 
   CHECK(result.exit_code != 0);
-  CHECK(result.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
+  CHECK(result.stdout_text.empty());
   CHECK(result.stderr_text.find("Error[UpstreamServerError]") != std::string::npos);
   CHECK(result.stderr_text.find("partial_output=true") != std::string::npos);
 }
@@ -84,10 +85,18 @@ TEST_CASE("Print mode E2E: provider selection is explicit") {
     CHECK(result.stderr_text.find("PIKE_PROVIDER") != std::string::npos);
   }
 
-  SUBCASE("mock provider accepts print mode without a prompt argument") {
+  SUBCASE("explicit --print without a prompt is a usage error") {
     const RunResult result = RunPike({"--print"}, {"PIKE_PROVIDER=mock"});
+    CHECK(result.exit_code == 2);
+    CHECK(result.stdout_text.empty());
+    CHECK(result.stderr_text.find("no prompt") != std::string::npos);
+  }
+
+  SUBCASE("implicit non-TTY invocation without a prompt prints help") {
+    const RunResult result = RunPike({}, {"PIKE_PROVIDER=mock"});
     CHECK(result.exit_code == 0);
-    CHECK(result.stdout_text == "Hello from the pike mock adapter.\n");
+    CHECK(result.stdout_text.find("Usage:") != std::string::npos);
+    CHECK(result.stderr_text.empty());
   }
 
   SUBCASE("mock provider without a fixture streams the canned greeting") {
@@ -104,7 +113,8 @@ TEST_CASE("Print mode E2E: recorded Anthropic streams replay through the mock ad
                "PIKE_MOCK_SSE=" + AnthropicFixturePath()});
 
   CHECK(result.exit_code == 0);
-  // Only TextDeltas reach stdout: "Hello from " + "Anthropic.".
+  // Only the final assistant turn reaches stdout; deltas from earlier turns
+  // are still observed internally but never leak into text print output.
   CHECK(result.stdout_text == "Hello from Anthropic.\n");
   CHECK(result.stderr_text.empty());
 }
@@ -280,8 +290,11 @@ TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, verifies, and feed
       workspace.Path());
 
   CHECK(result.exit_code == 0);
-  CHECK(result.stdout_text == "Reading the note. Editing. Verifying. Note fixed.\n");
+  CHECK(result.stdout_text == "Note fixed.\n");
   CHECK(result.stderr_text.empty());
+  CHECK(result.stdout_text.find("Reading the note.") == std::string::npos);
+  CHECK(result.stdout_text.find("Editing.") == std::string::npos);
+  CHECK(result.stdout_text.find("Verifying.") == std::string::npos);
   // The tool loop actually executed inside the temporary workspace.
   CHECK(ReadFile(workspace.Path() + "/note.txt") == "hello world\n");
 
@@ -327,6 +340,152 @@ TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, verifies, and feed
   CHECK(messages3[6]["tool_call_id"].get_string() == "call_verify");
   CHECK(messages3[6]["content"].get_string().find("exit_code=0") !=
         std::string::npos);
+}
+
+TEST_CASE("Print input: @files fold into the first prompt and empty input yields no prompts") {
+  TempDir dir{"/tmp/pike-print-input-XXXXXX"};
+  REQUIRE(!dir.Path().empty());
+  const std::string first = dir.Path() + "/first.txt";
+  const std::string second = dir.Path() + "/second.txt";
+  WriteFile(first, "alpha content\n");
+  WriteFile(second, "beta content");
+
+  const std::vector<std::string> args{
+      "@" + first, "first prompt", "@" + second, "second prompt"};
+  const auto prompts = pike::cli::BuildPrintPrompts(args, "stdin context\n");
+  REQUIRE(prompts.has_value());
+  REQUIRE(prompts->size() == 2);
+  CHECK((*prompts)[0].find("stdin context") == 0);
+  CHECK((*prompts)[0].find("alpha content") != std::string::npos);
+  CHECK((*prompts)[0].find("beta content") != std::string::npos);
+  CHECK((*prompts)[0].find("first prompt") != std::string::npos);
+  CHECK((*prompts)[1] == "second prompt");
+
+  const auto empty = pike::cli::BuildPrintPrompts({}, " \n\t");
+  REQUIRE(empty.has_value());
+  CHECK(empty->empty());
+
+  const std::vector<std::string> missing{"@/nonexistent/pike-print-file"};
+  const auto failed = pike::cli::BuildPrintPrompts(missing, "");
+  REQUIRE(!failed.has_value());
+  CHECK(failed.error().code == pike::ErrorCode::kIoError);
+  CHECK(failed.error().message.find("pike-print-file") != std::string::npos);
+}
+
+TEST_CASE("Print mode E2E: a prompt without --print selects print on non-TTY streams") {
+  const RunResult result =
+      RunPike({"say hello"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
+
+  CHECK(result.exit_code == 0);
+  CHECK(result.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
+  CHECK(result.stderr_text.empty());
+}
+
+TEST_CASE("Print mode E2E: piped stdin prefixes the first prompt") {
+  TempDir capture_dir{"/tmp/pike-e2e-stdin-capture-XXXXXX"};
+  REQUIRE(!capture_dir.Path().empty());
+
+  const RunResult result = RunPike(
+      {"summarize the change"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
+      {}, "piped context line\n");
+
+  CHECK(result.exit_code == 0);
+  CHECK(result.stdout_text == "Hello from the pike mock adapter.\n");
+  CHECK(result.stderr_text.empty());
+  const auto request = ReadJsonFile(capture_dir.Path() + "/request-0.json");
+  REQUIRE(request.has_value());
+  const auto& messages = (*request)["messages"].get_array();
+  REQUIRE(!messages.empty());
+  const std::string prompt = messages[0]["content"].get_string();
+  CHECK(prompt.find("piped context line") != std::string::npos);
+  CHECK(prompt.find("summarize the change") != std::string::npos);
+}
+
+TEST_CASE("Print mode E2E: multiple prompts run in order and only the final answer is printed") {
+  TempDir workspace{"/tmp/pike-e2e-multi-workspace-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-e2e-multi-script-XXXXXX"};
+  TempDir capture_dir{"/tmp/pike-e2e-multi-capture-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+  REQUIRE(!script_dir.Path().empty());
+  REQUIRE(!capture_dir.Path().empty());
+
+  WriteFile(workspace.Path() + "/one.txt", "one file body\n");
+  WriteFile(workspace.Path() + "/two.txt", "two file body\n");
+  WriteFile(script_dir.Path() + "/turn-0.sse",
+            MakeTurnSse("first answer", {}, "stop"));
+  WriteFile(script_dir.Path() + "/turn-1.sse",
+            MakeTurnSse("second answer", {}, "stop"));
+
+  const RunResult result = RunPike(
+      {"--print", "@one.txt", "@two.txt", "first prompt", "--",
+       "second prompt"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+       "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
+      workspace.Path());
+
+  CHECK(result.exit_code == 0);
+  CHECK(result.stdout_text == "second answer\n");
+  CHECK(result.stdout_text.find("first answer") == std::string::npos);
+  CHECK(result.stderr_text.empty());
+
+  const auto request0 = ReadJsonFile(capture_dir.Path() + "/request-0.json");
+  const auto request1 = ReadJsonFile(capture_dir.Path() + "/request-1.json");
+  REQUIRE(request0.has_value());
+  REQUIRE(request1.has_value());
+  const std::string first_prompt =
+      (*request0)["messages"].get_array()[0]["content"].get_string();
+  CHECK(first_prompt.find("one file body") != std::string::npos);
+  CHECK(first_prompt.find("two file body") != std::string::npos);
+  CHECK(first_prompt.find("first prompt") != std::string::npos);
+  CHECK(first_prompt.find("second prompt") == std::string::npos);
+
+  const auto& second_messages = (*request1)["messages"].get_array();
+  REQUIRE(second_messages.size() == 3);
+  CHECK(second_messages[1]["content"].get_string() == "first answer");
+  CHECK(second_messages[2]["content"].get_string() == "second prompt");
+}
+
+TEST_CASE("Print mode E2E: a length-truncated final answer still prints its text and exits non-zero") {
+  TempDir workspace{"/tmp/pike-e2e-length-workspace-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-e2e-length-script-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+  REQUIRE(!script_dir.Path().empty());
+  WriteFile(script_dir.Path() + "/turn-0.sse",
+            MakeTurnSse("partial answer", {}, "length"));
+
+  const RunResult result = RunPike(
+      {"--print", "truncate the answer"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path()},
+      workspace.Path());
+
+  CHECK(result.exit_code == 1);
+  CHECK(result.stdout_text == "partial answer\n");
+  CHECK(result.stderr_text.find("truncated") != std::string::npos);
+  CHECK(result.stderr_text.find("length") != std::string::npos);
+}
+
+TEST_CASE("Print mode E2E: @file read failures are usage errors on stderr") {
+  const RunResult result =
+      RunPike({"--print", "@/nonexistent/pike-e2e-file", "explain"},
+              {"PIKE_PROVIDER=mock"});
+
+  CHECK(result.exit_code == 2);
+  CHECK(result.stdout_text.empty());
+  CHECK(result.stderr_text.find("pike-e2e-file") != std::string::npos);
+}
+
+TEST_CASE("Print mode E2E: an aborted/error final answer is non-zero with no stdout text") {
+  const RunResult result = RunPike(
+      {"--print", "abort this"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=Cancelled:mock stream aborted",
+       "PIKE_RECOVERY_MAX_RETRIES=0"});
+
+  CHECK(result.exit_code == 1);
+  CHECK(result.stdout_text.empty());
+  CHECK(result.stderr_text.find("Error[Cancelled]") != std::string::npos);
+  CHECK(result.stderr_text.find("mock stream aborted") != std::string::npos);
 }
 
 TEST_CASE("Print mode E2E: a configured MCP stdio server registers and executes tools") {

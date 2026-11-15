@@ -1,8 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -35,15 +37,19 @@ inline std::string AutoSessionDbPath() {
 }
 
 // Spawns the real pike binary with an exact environment (no inheritance).
-// When `cwd` is non-empty the child chdirs into it before exec. Unless the
-// caller provides PIKE_SESSION_DB, each run gets an isolated temporary
-// journal that is removed afterwards.
+// When `cwd` is non-empty the child chdirs into it before exec. `stdin_text`
+// is fed through a pipe (empty means immediate EOF), so every run has a
+// deterministic non-TTY stdin. Unless the caller provides PIKE_SESSION_DB,
+// each run gets an isolated temporary journal that is removed afterwards.
 inline RunResult RunPike(const std::vector<std::string>& args,
                          const std::vector<std::string>& env,
-                         const std::string& cwd = {}) {
+                         const std::string& cwd = {},
+                         std::string_view stdin_text = {}) {
   int out_pipe[2];
   int err_pipe[2];
-  if (::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0) {
+  int in_pipe[2];
+  if (::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0 ||
+      ::pipe(in_pipe) != 0) {
     return {.exit_code = -1};
   }
 
@@ -66,8 +72,11 @@ inline RunResult RunPike(const std::vector<std::string>& args,
     if (!cwd.empty()) {
       ::chdir(cwd.c_str());
     }
+    ::dup2(in_pipe[0], STDIN_FILENO);
     ::dup2(out_pipe[1], STDOUT_FILENO);
     ::dup2(err_pipe[1], STDERR_FILENO);
+    ::close(in_pipe[0]);
+    ::close(in_pipe[1]);
     ::close(out_pipe[0]);
     ::close(out_pipe[1]);
     ::close(err_pipe[0]);
@@ -98,6 +107,21 @@ inline RunResult RunPike(const std::vector<std::string>& args,
 
   ::close(out_pipe[1]);
   ::close(err_pipe[1]);
+  ::close(in_pipe[0]);
+  std::size_t written = 0;
+  while (written < stdin_text.size()) {
+    const ssize_t chunk =
+        ::write(in_pipe[1], stdin_text.data() + written,
+                stdin_text.size() - written);
+    if (chunk < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    written += static_cast<std::size_t>(chunk);
+  }
+  ::close(in_pipe[1]);
   RunResult result;
   result.stdout_text = ReadAll(out_pipe[0]);
   result.stderr_text = ReadAll(err_pipe[0]);

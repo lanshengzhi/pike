@@ -74,20 +74,20 @@ ANTHROPIC_MODEL=claude-sonnet-4-5 \
 ./build/dev/pike
 ```
 
-`pike` with no arguments starts the TUI when both stdin and stdout are terminals; otherwise it prints help so shell pipelines never block.
+`pike` with both stdin and stdout attached to terminals starts the TUI. If either stream is redirected, a prompt runs in print mode automatically; without a prompt the CLI prints help instead of blocking a pipeline.
 
 ## CLI reference
 
 | Command | Description |
 | --- | --- |
 | `pike` | Interactive TUI (TTY) or help text (non-TTY) |
-| `pike "prompt"` | TUI with the prompt pre-filled as the first input |
-| `pike -p, --print "prompt"` | One prompt, stream the reply to stdout, exit |
+| `pike "prompt"` | TUI with the prompt pre-filled, or print mode when a stream is redirected |
+| `pike -p, --print "prompt"` | Run one or more prompts, write the final assistant text to stdout, exit |
 | `pike models` | List configured model endpoints |
 | `pike sessions` | List persisted sessions (read-only; never creates the database) |
 | `-h, --help` | Help |
 | `-v, --version` | Version |
-| `--resume <SESSION_ID>` | Resume a persisted session (TUI, or print mode with `-p`) |
+| `--resume <SESSION_ID>` | Resume a persisted session (TUI, or print mode) |
 | `--fork <RECORD_ID>` | Fork from an earlier record of the resumed session; requires `--resume` |
 | `--` | End option parsing, so a prompt may start with `-` |
 
@@ -95,11 +95,14 @@ ANTHROPIC_MODEL=claude-sonnet-4-5 \
 pike -p "explain the recovery policy"
 pike -p --resume s-9b48be2b1044ee14 "continue where we left off"
 pike -p --resume s-9b48be2b1044ee14 --fork r-209ea8bc05afa4fb "try the other approach"
+git diff | pike -p "review this change"
+pike -p @notes.md "summarize these notes"
+pike -p "first prompt" "second prompt"
 ```
 
-Exit codes: `0` success, `1` failed prompt run, `2` configuration or usage error.
+Print mode runs repeated prompt positionals in order in one session. Piped stdin is prepended to the first prompt, and each `@path` positional folds a text file into that first prompt; the final assistant answer is the only text written to stdout. Structured diagnostics and truncation warnings go to stderr as `Error[Code] (...): message` followed by numbered `file:line (function)` frames, or as a one-line warning.
 
-Print mode writes assistant text deltas to stdout as they arrive and a trailing newline on success. Structured diagnostics go to stderr as `Error[Code] (...): message`, followed by numbered `file:line (function)` frames from the failure site outward.
+Exit codes: `0` success, `1` failed prompt run or a final answer truncated at the model's output-token limit, `2` configuration or usage error.
 
 ## Interactive TUI
 

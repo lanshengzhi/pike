@@ -422,13 +422,17 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
     std::string turn_signature;
     std::vector<pike::ai::AssistantBlock> turn_blocks;
     std::vector<pike::ai::ToolCall> tool_calls;
+    pike::ai::FinishReason turn_finish_reason{
+        pike::ai::FinishReason::kStop};
     const auto reset_attempt = [&turn_text, &turn_reasoning, &turn_signature,
-                                &turn_blocks, &tool_calls]() {
+                                &turn_blocks, &tool_calls,
+                                &turn_finish_reason]() {
       turn_text.clear();
       turn_reasoning.clear();
       turn_signature.clear();
       turn_blocks.clear();
       tool_calls.clear();
+      turn_finish_reason = pike::ai::FinishReason::kStop;
     };
 
     for (;;) {
@@ -472,6 +476,9 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
               // The decoder emits fully reassembled calls before
               // StreamFinished.
               tool_calls.push_back(*call);
+            } else if (const auto* finished =
+                           std::get_if<pike::ai::StreamFinished>(&event)) {
+              turn_finish_reason = finished->reason;
             }
           });
       if (stream.has_value()) {
@@ -594,6 +601,7 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
       return TurnResult{
           .assistant_text = turn_text,
           .turns = turn,
+          .finish_reason = turn_finish_reason,
           .transcript = std::move(transcript),
           .new_records = std::move(new_records),
           .injected = std::move(injected),

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/ai/StreamEvent.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/support/Result.hpp"
@@ -204,6 +205,10 @@ struct RunFinished {
   bool success{true};
   std::string error_code{};
   std::string error_message{};
+  // Structured stop reason of the final assistant turn on success. Keeping
+  // the provider's FinishReason in the RunFinished patch lets text frontends
+  // report truncation without inferring it from streamed text or deltas.
+  pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
   bool operator==(const RunFinished&) const = default;
 };
 

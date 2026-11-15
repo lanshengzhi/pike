@@ -3,7 +3,9 @@
 #include "pike/cli/CliApp.hpp"
 
 #include <array>
+#include <string>
 #include <string_view>
+#include <vector>
 
 TEST_CASE("CliApp parses --version, --help, flags, options, subcommands, and errors") {
   SUBCASE("--version and -v return version output") {
@@ -66,6 +68,24 @@ TEST_CASE("CliApp parses --version, --help, flags, options, subcommands, and err
     CHECK(sub_res->action == pike::cli::CliParseAction::kRun);
     CHECK(sub_res->matched_subcommand == "sessions");
     CHECK(json == true);
+  }
+
+  SUBCASE("-- stops option parsing and keeps ordered prompt positionals") {
+    pike::cli::CliApp app{"pike", "Pike coding-agent runtime", "0.1.0"};
+    bool print_mode = false;
+    std::vector<std::string> positionals;
+    app.AddFlag("--print", "-p", "Print mode", &print_mode);
+    app.SetPositionalTarget("prompt", "Prompt text", &positionals);
+
+    const std::array<std::string_view, 6> args{
+        "pike", "--print", "first", "--", "-second", "third"};
+    auto res = app.Parse(args);
+    REQUIRE(res.has_value());
+    CHECK(print_mode == true);
+    REQUIRE(positionals.size() == 3);
+    CHECK(positionals[0] == "first");
+    CHECK(positionals[1] == "-second");
+    CHECK(positionals[2] == "third");
   }
 
   SUBCASE("unknown flag and missing option value return InvalidArgument error") {

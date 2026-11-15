@@ -54,6 +54,10 @@ struct InjectedPrompt {
 struct TurnResult {
   std::string assistant_text{};
   std::size_t turns{0};
+  // Structured stop reason of the final assistant turn. Print Mode uses this
+  // to distinguish a normal completion from an output-token truncation
+  // without re-parsing stream events or guessing from text length.
+  pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
   std::vector<pike::ai::ModelMessage> transcript{};
   // Only the records produced by this run, in commit order. A resumed run's
   // pre-existing history is not repeated here.

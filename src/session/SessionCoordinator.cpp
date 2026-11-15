@@ -379,7 +379,8 @@ struct SessionCoordinator::Impl {
       });
       return std::unexpected(result.error());
     }
-    Publish(RunFinished{.success = true});
+    Publish(RunFinished{.success = true,
+                        .finish_reason = result->finish_reason});
     return Ok();
   }
 

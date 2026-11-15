@@ -1,5 +1,6 @@
 #include "pike/cli/PrintMode.hpp"
 
+#include "pike/ai/StreamEvent.hpp"
 #include "pike/frontend/AppWiring.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
@@ -11,9 +12,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <unistd.h>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace pike::cli {
 namespace {
@@ -23,9 +29,130 @@ void WriteStderr(std::string_view text) {
   std::fputc('\n', stderr);
 }
 
+bool HasNonWhitespace(std::string_view text) {
+  return text.find_first_not_of(" \t\r\n\v\f") != std::string_view::npos;
+}
+
+std::string_view TrimWhitespace(std::string_view text) {
+  const std::size_t begin = text.find_first_not_of(" \t\r\n\v\f");
+  if (begin == std::string_view::npos) {
+    return {};
+  }
+  const std::size_t end = text.find_last_not_of(" \t\r\n\v\f");
+  return text.substr(begin, end - begin + 1);
+}
+
+Result<std::string> ReadTextFile(const std::string& path) {
+  std::FILE* file = std::fopen(path.c_str(), "rb");
+  if (file == nullptr) {
+    return Fail(ErrorCode::kIoError,
+                "cannot read @file '" + path + "': " + std::strerror(errno));
+  }
+  std::string content;
+  char buffer[8192];
+  while (const std::size_t read = std::fread(buffer, 1, sizeof(buffer), file)) {
+    content.append(buffer, read);
+  }
+  const bool read_failed = std::ferror(file) != 0;
+  const int read_errno = errno;
+  std::fclose(file);
+  if (read_failed) {
+    return Fail(ErrorCode::kIoError,
+                "cannot read @file '" + path + "': " +
+                    std::strerror(read_errno));
+  }
+  return content;
+}
+
+void AppendLineBreak(std::string& text) {
+  if (!text.empty() && text.back() != '\n') {
+    text.push_back('\n');
+  }
+}
+
 }  // namespace
 
+Result<std::string> ReadPipedStdin() {
+  std::string content;
+  char buffer[8192];
+  while (true) {
+    const ssize_t read = ::read(STDIN_FILENO, buffer, sizeof(buffer));
+    if (read > 0) {
+      content.append(buffer, static_cast<std::size_t>(read));
+      continue;
+    }
+    if (read == 0) {
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return Fail(ErrorCode::kIoError,
+                std::string{"failed to read stdin: "} + std::strerror(errno));
+  }
+  return content;
+}
+
+Result<std::vector<std::string>> BuildPrintPrompts(
+    std::span<const std::string> positionals, std::string_view stdin_content) {
+  std::vector<std::string> messages;
+  std::vector<std::string> file_paths;
+  for (const std::string& positional : positionals) {
+    if (positional.empty()) {
+      continue;
+    }
+    if (positional.front() == '@') {
+      const std::string path = positional.substr(1);
+      if (path.empty()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "empty @file argument; expected @path");
+      }
+      file_paths.push_back(path);
+    } else {
+      messages.push_back(positional);
+    }
+  }
+
+  std::string first_prompt;
+  const std::string_view stdin_text = TrimWhitespace(stdin_content);
+  if (!stdin_text.empty()) {
+    first_prompt.append(stdin_text.data(), stdin_text.size());
+    AppendLineBreak(first_prompt);
+  }
+  for (const std::string& path : file_paths) {
+    PIKE_ASSIGN_OR_RETURN(std::string content, ReadTextFile(path));
+    // Empty files contribute no text, exactly like an empty prompt part.
+    if (content.empty()) {
+      continue;
+    }
+    first_prompt += "<file name=\"";
+    first_prompt += path;
+    first_prompt += "\">\n";
+    first_prompt += content;
+    AppendLineBreak(first_prompt);
+    first_prompt += "</file>\n";
+  }
+
+  std::vector<std::string> prompts;
+  if (!messages.empty()) {
+    AppendLineBreak(first_prompt);
+    first_prompt += messages.front();
+    prompts.push_back(std::move(first_prompt));
+    for (std::size_t i = 1; i < messages.size(); ++i) {
+      prompts.push_back(std::move(messages[i]));
+    }
+  } else if (HasNonWhitespace(first_prompt)) {
+    prompts.push_back(std::move(first_prompt));
+  }
+  return prompts;
+}
+
 int RunPrintMode(const PrintOptions& options) {
+  if (options.prompts.empty()) {
+    WriteStderr("Error: no prompt provided");
+    return 2;
+  }
+
   pike::EventLoop loop;
 
   // Live providers drive the reactor in-process; the loop and transport
@@ -98,7 +225,7 @@ int RunPrintMode(const PrintOptions& options) {
   auto coordinator = pike::session::SessionCoordinator::Open(
       loop, *provider->adapter, pipeline, std::move(coordinator_config),
       pike::session::SessionOpenSpec{
-          .title = options.prompt,
+          .title = options.prompts.front(),
           .resume_session_id = options.resume_session_id,
           .fork_record_id = options.fork_record_id,
       });
@@ -107,38 +234,75 @@ int RunPrintMode(const PrintOptions& options) {
     return 2;
   }
 
-  // Print Mode is the first Read Model observer: it submits one
-  // SessionCommand and renders assistant text from the same versioned patch
-  // stream the interactive TUI consumes.
-  bool text_emitted = false;
+  // Print Mode is the first Read Model observer. It deliberately ignores
+  // AssistantTextDelta patches: those are turn-local stream fragments and
+  // must not leak onto stdout when a later turn produces the real answer.
+  // The committed AssistantTurnRecord is the authoritative text, and
+  // RunFinished carries the provider's structured finish reason.
+  struct RunView {
+    std::string final_text{};
+    pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
+    bool finished{false};
+  };
+  RunView current;
   [[maybe_unused]] auto stream = (*coordinator)->Subscribe(
-      0, [&text_emitted](const pike::session::ReadModelEvent& event) {
+      0, [&current](const pike::session::ReadModelEvent& event) {
         const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
         if (patch == nullptr) {
           return;
         }
-        const auto* delta = std::get_if<pike::session::AssistantTextDelta>(
-            &patch->payload);
-        if (delta == nullptr) {
-          return;
-        }
-        std::fwrite(delta->text.data(), 1, delta->text.size(), stdout);
-        std::fflush(stdout);
-        text_emitted = true;
+        std::visit(
+            [&current](const auto& payload) {
+              using T = std::decay_t<decltype(payload)>;
+              if constexpr (std::is_same_v<T, pike::session::PromptAdmitted>) {
+                current = RunView{};
+              } else if constexpr (std::is_same_v<
+                                       T, pike::session::RecordAppended>) {
+                if (const auto* assistant =
+                        std::get_if<pike::session::AssistantTurnRecord>(
+                            &payload.record)) {
+                  current.final_text = assistant->text;
+                }
+              } else if constexpr (std::is_same_v<
+                                       T, pike::session::RunFinished>) {
+                current.finish_reason = payload.finish_reason;
+                current.finished = true;
+              }
+            },
+            patch->payload);
       });
 
-  const auto run = (*coordinator)
-                       ->Submit(pike::session::SessionCommand{
-                           pike::session::SubmitPrompt{.prompt = options.prompt}});
-  if (!run.has_value()) {
-    if (text_emitted) {
-      std::fputc('\n', stdout);
+  RunView final_view;
+  for (const std::string& prompt : options.prompts) {
+    current = RunView{};
+    const auto run = (*coordinator)
+                         ->Submit(pike::session::SessionCommand{
+                             pike::session::SubmitPrompt{.prompt = prompt}});
+    if (!run.has_value()) {
+      WriteStderr(pike::FormatError(run.error()));
+      return 1;
     }
-    WriteStderr(pike::FormatError(run.error()));
-    return 1;
+    if (!current.finished) {
+      WriteStderr("Error[Internal]: prompt run finished without RunFinished");
+      return 1;
+    }
+    final_view = current;
   }
 
-  std::fputc('\n', stdout);
+  // Text print emits exactly one final assistant answer after every prompt
+  // has run. Diagnostics and truncation warnings stay on stderr.
+  if (!final_view.final_text.empty()) {
+    std::fwrite(final_view.final_text.data(), 1, final_view.final_text.size(),
+                stdout);
+    std::fputc('\n', stdout);
+    std::fflush(stdout);
+  }
+  if (final_view.finish_reason == pike::ai::FinishReason::kLength) {
+    WriteStderr(
+        "Warning: response truncated: the model reached its output token "
+        "limit (finish reason: length)");
+    return 1;
+  }
   return 0;
 }
 
