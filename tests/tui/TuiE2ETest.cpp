@@ -217,6 +217,48 @@ TEST_CASE("TUI E2E: slash commands and !bash dispatch without blocking the react
   CHECK(process->exit_code() == 0);
 }
 
+TEST_CASE("TUI E2E: Enter steers and Alt+Enter queues follow-up work") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  TempDir workspace{"/tmp/pike-tui-workspace-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-tui-script-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+  REQUIRE(!script_dir.Path().empty());
+  WriteFile(script_dir.Path() + "/turn-0.sse",
+            MakeTurnSse("running tools",
+                        {ScriptedToolCall{.id = "call_wait",
+                                          .name = "bash",
+                                          .arguments = R"({"command":"sleep 1"})"}},
+                        "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-1.sse",
+            MakeTurnSse("steered answer", {}, "stop"));
+  WriteFile(script_dir.Path() + "/turn-2.sse",
+            MakeTurnSse("follow-up answer", {}, "stop"));
+
+  std::vector<std::string> env = TuiEnv(config);
+  env.push_back("PIKE_WORKSPACE=" + workspace.Path());
+  env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
+  auto process = PtyProcess::Spawn({}, env, workspace.Path());
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("idle", 5000));
+
+  CHECK(process->Write("start the task\r"));
+  CHECK(process->WaitFor("tool bash", 5000));
+  CHECK(process->Write("steer now\r"));
+  CHECK(process->WaitFor("steering queued", 5000));
+  CHECK(process->Write("follow later\x1b[13;3u"));
+  CHECK(process->WaitFor("follow-up queued", 5000));
+  CHECK(process->WaitFor("steered answer", 5000));
+  CHECK(process->WaitFor("follow-up answer", 5000));
+  CHECK(process->WaitFor("ready", 5000));
+  CHECK(process->output().find("a run is active") == std::string::npos);
+  CHECK(process->output().find("not available in this build") ==
+        std::string::npos);
+
+  CHECK(process->Write("\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
 TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   TempDir workspace{"/tmp/pike-tui-workspace-XXXXXX"};

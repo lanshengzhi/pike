@@ -1111,17 +1111,18 @@ class TuiApp {
     RenderActive();
   }
 
-  // Follow-up queue admission point. The steering/follow-up core queue is not
-  // part of this build: when it lands, Alt+Enter submits its SessionCommand
-  // here (and Alt+Up restores queued messages) with no other key plumbing
-  // changes. Until then the keystroke is acknowledged without side effects.
+  // Alt+Enter queues Follow-Up work while a run is active; at idle it starts
+  // a run just like Enter. Slash commands and !shell keep their ordinary
+  // idle-only behavior through the same editor admission path.
   void AdmitFollowUp() {
-    status_message_ =
-        "Alt+Enter follow-up queuing is not available in this build";
-    RenderActive();
+    SubmitEditorPrompt(pike::session::PromptDelivery::kFollowUp);
   }
 
   void SubmitEditor() {
+    SubmitEditorPrompt(pike::session::PromptDelivery::kSteer);
+  }
+
+  void SubmitEditorPrompt(pike::session::PromptDelivery delivery) {
     const std::string line = TrimAscii(editor_.text());
     if (line.empty()) {
       return;
@@ -1134,16 +1135,19 @@ class TuiApp {
       HandleShell(line.substr(1));
       return;
     }
-    if (base_.status != pike::session::SessionStatus::kIdle) {
-      status_message_ = "a run is active; Esc/Ctrl+C interrupts";
-      RenderActive();
-      return;
-    }
 
+    const bool queued =
+        base_.status == pike::session::SessionStatus::kRunning;
     ClearEditor();
-    status_message_.clear();
+    status_message_ =
+        queued
+            ? (delivery == pike::session::PromptDelivery::kFollowUp
+                   ? "follow-up queued"
+                   : "steering queued")
+            : std::string{};
     auto submitted = coordinator_->Submit(
-        pike::session::SessionCommand{pike::session::SubmitPrompt{line}});
+        pike::session::SessionCommand{pike::session::SubmitPrompt{
+            .prompt = line, .delivery = delivery}});
     if (!submitted.has_value()) {
       editor_.SetText(line, kEditorEnd);
       status_message_ = ResultMessage(submitted.error());
@@ -1197,7 +1201,8 @@ class TuiApp {
     }
     if (command == "/compact") {
       auto submitted = coordinator_->Submit(
-          pike::session::SessionCommand{pike::session::CompactSession{}});
+          pike::session::SessionCommand{
+              pike::session::CompactSession{.instructions = argument}});
       if (!submitted.has_value()) {
         status_message_ = ResultMessage(submitted.error());
       } else {
