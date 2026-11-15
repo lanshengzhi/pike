@@ -3,6 +3,7 @@
 #include "pike/support/ProcDriver.hpp"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
@@ -800,9 +801,11 @@ TEST_CASE("ProcDriver spawn setup failure leaks no descriptors") {
   ProcDriver procs(loop);
   const long fds_before = CountOpenFds();
 
-  // Leave room for exactly one pipe so the second pipe2() during setup
-  // fails with EMFILE; every partially-created descriptor must be closed
-  // on the way out.
+  // Fill the process fd table, then release exactly three slots. Spawn's
+  // first pipe needs two and succeeds; its second pipe needs two more and
+  // fails with EMFILE, exercising cleanup of the partially-created pipe.
+  // Counting spare descriptors directly is unreliable because /proc/self/fd
+  // includes the directory handle and can differ from the process limit.
   struct RlimitRestore {
     struct rlimit previous {};
     bool armed{false};
@@ -820,14 +823,38 @@ TEST_CASE("ProcDriver spawn setup failure leaks no descriptors") {
     }
   } guard;
 
-  struct rlimit tight {};
-  REQUIRE(getrlimit(RLIMIT_NOFILE, &tight) == 0);
-  if (static_cast<long>(tight.rlim_max) - fds_before < 8) {
+  struct rlimit original {};
+  REQUIRE(getrlimit(RLIMIT_NOFILE, &original) == 0);
+  rlim_t target = original.rlim_cur > 64 ? 64 : original.rlim_cur;
+  if (target < static_cast<rlim_t>(fds_before + 8)) {
     WARN("insufficient RLIMIT_NOFILE headroom to force setup failure");
     return;
   }
-  tight.rlim_cur = static_cast<rlim_t>(fds_before + 2);
-  guard.Engage(tight);
+  original.rlim_cur = target;
+  guard.Engage(original);
+
+  std::vector<int> held;
+  int fill_errno = 0;
+  while (true) {
+    const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      fill_errno = errno;
+      break;
+    }
+    held.push_back(fd);
+  }
+  if (held.size() < 4) {
+    for (const int fd : held) {
+      ::close(fd);
+    }
+    WARN("could not fill the process fd table");
+    return;
+  }
+  CHECK(fill_errno == EMFILE);
+  for (int i = 0; i < 3; ++i) {
+    ::close(held.back());
+    held.pop_back();
+  }
 
   const auto spawn = procs.Spawn({"/bin/sh", "-c", "exit 0"}, {}, {}, {});
   CHECK(!spawn.has_value());
@@ -835,8 +862,9 @@ TEST_CASE("ProcDriver spawn setup failure leaks no descriptors") {
     CHECK(spawn.error().code == pike::ErrorCode::kIoError);
   }
 
-  struct rlimit restored {};
-  REQUIRE(getrlimit(RLIMIT_NOFILE, &restored) == 0);
+  for (const int fd : held) {
+    ::close(fd);
+  }
   CHECK(CountOpenFds() == fds_before);
 }
 
