@@ -231,3 +231,68 @@ TEST_CASE("ReadModel: live tool output previews keep a bounded tail") {
         pike::session::kToolTailBytes);
   CHECK(applied->active_tools[0].stdout_tail.ends_with("TAIL"));
 }
+
+TEST_CASE("ReadModel: queued-message patches replay into an exactly settled projection") {
+  using pike::session::PromptDelivery;
+  using pike::session::QueuedPrompt;
+  using pike::session::QueuedPromptsChanged;
+
+  ReadModelBase base;
+  base.session_id = "s-queue";
+  const std::vector<QueuedPrompt> steer_only{
+      QueuedPrompt{.id = 1,
+                   .delivery = PromptDelivery::kSteer,
+                   .text = "steer while tools run"},
+  };
+  const std::vector<QueuedPrompt> both{
+      steer_only[0],
+      QueuedPrompt{.id = 2,
+                   .delivery = PromptDelivery::kFollowUp,
+                   .text = "follow up afterwards"},
+  };
+  const std::vector<QueuedPrompt> follow_up_only{both[1]};
+
+  const std::vector<ReadModelPatch> patches{
+      {.revision = 1, .payload = PromptAdmitted{.prompt = "go"}},
+      {.revision = 2, .payload = QueuedPromptsChanged{.prompts = steer_only}},
+      {.revision = 3, .payload = QueuedPromptsChanged{.prompts = both}},
+      {.revision = 4, .payload = QueuedPromptsChanged{.prompts = follow_up_only}},
+      {.revision = 5,
+       .payload = RunFinished{.success = false,
+                              .error_code = "Cancelled",
+                              .error_message = "interrupted"}},
+  };
+
+  const auto applied = ApplyReadModelPatches(base, patches);
+  REQUIRE(applied.has_value());
+  CHECK(applied->status == SessionStatus::kIdle);
+  CHECK(applied->prompt_runs == 1);
+  // The interrupted run left one follow-up queued: idle but NOT settled.
+  REQUIRE(applied->queued_prompts.size() == 1);
+  CHECK(applied->queued_prompts[0].id == 2);
+  CHECK(applied->queued_prompts[0].delivery == PromptDelivery::kFollowUp);
+  CHECK(!applied->settled());
+
+  // Mid-run Bases carry the queue, so a late observer needs no earlier patch.
+  ReadModelBase mid_run = base;
+  for (std::size_t i = 0; i < 3; ++i) {
+    mid_run = ApplyReadModelPatch(mid_run, patches[i]);
+  }
+  CHECK(mid_run.status == SessionStatus::kRunning);
+  CHECK(mid_run.queued_prompts == both);
+  CHECK(!mid_run.settled());
+
+  // Clearing the queue settles the session.
+  const auto cleared = ApplyReadModelPatch(
+      *applied, ReadModelPatch{.revision = 6,
+                               .payload = QueuedPromptsChanged{}});
+  CHECK(cleared.queued_prompts.empty());
+  CHECK(cleared.settled());
+
+  // One-patch-at-a-time application is identical to the whole stream.
+  ReadModelBase stepwise = base;
+  for (const ReadModelPatch& patch : patches) {
+    stepwise = ApplyReadModelPatch(stepwise, patch);
+  }
+  CHECK(stepwise == *applied);
+}

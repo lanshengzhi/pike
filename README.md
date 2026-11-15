@@ -127,7 +127,7 @@ The TUI renders the editor, status bar, and live tool cards in place while final
 | `Ctrl+U` / `Ctrl+W` | Clear the line / delete the previous word |
 | `←` `→`, `Home`, `End`, `Backspace`, `Delete` | Cursor editing |
 
-Submitting while a turn is running is rejected with `a run is active; Esc/Ctrl+C interrupts`.
+Submitting while a turn is running is rejected with `a run is active; Esc/Ctrl+C interrupts`. The session core itself already accepts such messages as Steering/Follow-Up messages (see [Run lifecycle and message queue](#run-lifecycle-and-message-queue)); the TUI surface for that queue is not wired up yet.
 
 ## Configuration
 
@@ -267,6 +267,22 @@ Invariants enforced by the build:
 
 Read [GLOSSARY.md](GLOSSARY.md) for the domain vocabulary and [docs/adr/](docs/adr/) for the decisions behind the reactor, dependency strategy, scrollback flow, and single read model.
 
+### Run lifecycle and message queue
+
+One `SubmitPrompt` admitted from an idle session starts one **Prompt Run**: a `TurnEngine` invocation that owns the model loop, its tool batches, structured recovery, and compaction. The Read Model's `queued_prompts` disambiguates two endings:
+
+| Ending | Read Model |
+| --- | --- |
+| Low-level run stopped (interrupt, provider failure) | `status == kIdle`, `queued_prompts` may be non-empty, `settled() == false` |
+| Settled | `status != kRunning` and `queued_prompts` empty, `settled() == true` |
+
+A `SubmitPrompt` that arrives while a run is active is never rejected; its `delivery` class decides where it lands:
+
+- `PromptDelivery::kSteer` (default) — injected after the current assistant response **and all of its tool calls** complete, before the next model request.
+- `PromptDelivery::kFollowUp` — injected only when no tool work and no steering message remain, i.e. when the run would otherwise settle.
+
+One message is delivered per boundary (steering first). Injected messages become ordinary `UserPromptRecord`s, so a resume replays exactly the context the model saw. The queue is projected into every Base and published as `QueuedPromptsChanged` patches; it survives an abort so a frontend can render and retrieve pending messages later, and `ClearQueuedPrompts` drops it without starting work. `SessionCoordinator::Config::max_turns` is an optional safety bound on model requests per run — unset by default, so long tool chains and steering continuations are not cut off.
+
 ## Development
 
 ```bash
@@ -324,6 +340,7 @@ docs/                  ADRs and agent-facing process docs
 - **One adapter kind per process.** `/model` switches the model id, not the transport or base URL.
 - **Reactive compaction.** Context compaction triggers on a `ContextLengthExceeded` failure; there is no pre-flight token budget.
 - **Minimal session management.** `pike sessions` lists only; there is no delete, rename, or export command, and the TUI has no input history on `↑`/`↓`.
+- **No TUI queue surface yet.** The session core queues Steering/Follow-Up messages submitted during a run and exposes them through the Read Model, but the TUI does not render or submit into that queue yet.
 - **No subagents or plugin system.** Tools are the five built-ins plus configured MCP servers.
 - **No legacy `pi` JSONL compatibility.** SQLite WAL is the sole authoritative session store.
 

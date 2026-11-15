@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pike/session/PromptQueue.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -9,12 +11,28 @@ namespace pike::session {
 
 // Explicit frontend intent submitted to the Session Coordinator. Frontends
 // never mutate session state directly (GLOSSARY.md "Session Command").
+//
+// Admission depends on session state, not on the caller: an idle session
+// starts a Prompt Run immediately, while a running session queues the message
+// for injection instead of rejecting it.
 struct SubmitPrompt {
   std::string prompt{};
+  // Only meaningful while a Prompt Run is active (GLOSSARY.md "Steering
+  // Message" / "Follow-Up Message"). The default matches the interactive
+  // case: text typed while the agent works steers the run in progress.
+  PromptDelivery delivery{PromptDelivery::kSteer};
 };
+
+// Drops every queued Steering/Follow-Up message without starting work. The
+// queued messages are frontend-owned pending intents, so clearing them is
+// admissible in any session status; observers see the new queue through the
+// Read Model.
+struct ClearQueuedPrompts {};
 
 // Requests cancellation of the active Prompt Run and its provider transfer /
 // in-flight tool work. The pending run publishes a failed RunFinished patch.
+// Queued Steering/Follow-Up messages are not discarded: an aborted run leaves
+// them in the Read Model queue for the next run or for the frontend to clear.
 struct InterruptRun {};
 
 // Re-points the active cursor at an earlier record; the next append branches
@@ -53,6 +71,6 @@ struct CloseSession {};
 using SessionCommand =
     std::variant<SubmitPrompt, InterruptRun, SwitchBranch, RunUserBash,
                  SwitchModel, CompactSession, AppendBranchSummary,
-                 CloseSession>;
+                 ClearQueuedPrompts, CloseSession>;
 
 }  // namespace pike::session

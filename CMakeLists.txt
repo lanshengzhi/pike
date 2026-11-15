@@ -232,6 +232,7 @@ add_executable(pike_tests
   tests/session/RecoveryPolicyTest.cpp
   tests/session/CompactionPlannerTest.cpp
   tests/session/PromptRunRecoveryTest.cpp
+  tests/session/PromptQueueTest.cpp
   tests/cli/SessionResumeE2ETest.cpp
   tests/tui/TuiE2ETest.cpp
   tests/tools/ToolPipelineTest.cpp

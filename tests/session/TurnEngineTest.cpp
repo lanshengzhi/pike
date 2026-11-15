@@ -11,6 +11,7 @@
 
 #include <cstdlib>
 #include <fcntl.h>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -427,4 +428,232 @@ TEST_CASE("TurnEngine: structural history runs compile only the active branch li
   for (const auto& message : messages) {
     CHECK(message.content != "abandoned");
   }
+}
+
+TEST_CASE("TurnEngine: steering is injected after the whole tool batch, before the next request") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {TextDelta{.text = "Checking. "},
+                          Call("c1", "bash", R"({"command":"true"})"),
+                          Call("c2", "bash", R"({"command":"true"})"),
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "Done."},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+
+  // Every intake poll records the delivery class it asked for and how many
+  // model requests had already been issued, so the boundary protocol itself is
+  // pinned by the test.
+  std::vector<std::pair<pike::session::PromptDelivery, std::size_t>> asks;
+  int steer_available = 1;
+  TurnEngine engine{
+      loop, adapter, pipeline,
+      {.model = "mock-model",
+       .prompt_intake =
+           [&](pike::session::PromptDelivery delivery)
+           -> std::optional<pike::session::QueuedPrompt> {
+         asks.emplace_back(delivery, adapter.Requests().size());
+         if (delivery != pike::session::PromptDelivery::kSteer ||
+             steer_available == 0) {
+           return std::nullopt;
+         }
+         --steer_available;
+         return pike::session::QueuedPrompt{
+             .id = 7,
+             .delivery = pike::session::PromptDelivery::kSteer,
+             .text = "also check the logs",
+         };
+       }}};
+
+  const auto result = engine.Run("go");
+
+  REQUIRE(result.has_value());
+  CHECK(result->turns == 2);
+  REQUIRE(result->injected.size() == 1);
+  CHECK(result->injected[0].text == "also check the logs");
+  CHECK(result->injected[0].delivery == pike::session::PromptDelivery::kSteer);
+  CHECK(result->injected[0].turn == 2);
+  CHECK(asks == std::vector<std::pair<pike::session::PromptDelivery,
+                                      std::size_t>>{
+                    {pike::session::PromptDelivery::kSteer, 1},
+                    {pike::session::PromptDelivery::kSteer, 2},
+                    {pike::session::PromptDelivery::kFollowUp, 2},
+                });
+
+  // The steered request carries both tool results and then the user message:
+  // steering lands after all tool calls of the turn, never in the middle.
+  REQUIRE(adapter.Requests().size() == 2);
+  using pike::ai::MessageRole;
+  const auto& messages = adapter.Requests()[1].messages;
+  REQUIRE(messages.size() == 5);
+  CHECK(messages[0].role == MessageRole::kUser);
+  CHECK(messages[0].content == "go");
+  CHECK(messages[1].role == MessageRole::kAssistant);
+  CHECK(messages[2].role == MessageRole::kTool);
+  CHECK(messages[2].tool_call_id == "c1");
+  CHECK(messages[3].role == MessageRole::kTool);
+  CHECK(messages[3].tool_call_id == "c2");
+  CHECK(messages[4].role == MessageRole::kUser);
+  CHECK(messages[4].content == "also check the logs");
+
+  // The injected message is a durable Conversation Record between the tool
+  // results and the answering assistant turn, so a resume sees it too.
+  REQUIRE(result->new_records.size() == 6);
+  const auto* injected_record =
+      std::get_if<pike::session::UserPromptRecord>(&result->new_records[4]);
+  REQUIRE(injected_record != nullptr);
+  CHECK(injected_record->text == "also check the logs");
+  CHECK(std::holds_alternative<pike::session::ToolExecutionRecord>(
+      result->new_records[3]));
+  CHECK(std::get<pike::session::AssistantTurnRecord>(result->new_records[5])
+            .text == "Done.");
+}
+
+TEST_CASE("TurnEngine: a follow-up is injected only when the run would settle") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {Call("c1", "bash", R"({"command":"true"})"),
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "First answer."},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+      MockTurn{.events = {TextDelta{.text = "Second answer."},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+
+  int follow_ups = 1;
+  TurnEngine engine{
+      loop, adapter, pipeline,
+      {.model = "mock-model",
+       .prompt_intake =
+           [&](pike::session::PromptDelivery delivery)
+           -> std::optional<pike::session::QueuedPrompt> {
+         if (delivery != pike::session::PromptDelivery::kFollowUp ||
+             follow_ups == 0) {
+           return std::nullopt;
+         }
+         --follow_ups;
+         return pike::session::QueuedPrompt{
+             .id = 1,
+             .delivery = pike::session::PromptDelivery::kFollowUp,
+             .text = "and then write the summary",
+         };
+       }}};
+
+  const auto result = engine.Run("check the build");
+
+  REQUIRE(result.has_value());
+  // Three model requests: the follow-up only joins after the model answered
+  // without tool calls, never at the tool-call boundary.
+  CHECK(result->turns == 3);
+  REQUIRE(result->injected.size() == 1);
+  CHECK(result->injected[0].delivery ==
+        pike::session::PromptDelivery::kFollowUp);
+  CHECK(result->injected[0].turn == 3);
+
+  REQUIRE(adapter.Requests().size() == 3);
+  CHECK(adapter.Requests()[1].messages.size() == 3);
+  const auto& settled_request = adapter.Requests()[2].messages;
+  REQUIRE(settled_request.size() == 5);
+  CHECK(settled_request.back().content == "and then write the summary");
+  CHECK(result->assistant_text == "Second answer.");
+}
+
+TEST_CASE("TurnEngine: one queued message is delivered per boundary, steering before follow-up") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {Call("c1", "bash", R"({"command":"true"})"),
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "answer one"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+      MockTurn{.events = {TextDelta{.text = "answer two"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+      MockTurn{.events = {TextDelta{.text = "answer three"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+
+  std::vector<std::string> steering{"steer-1", "steer-2"};
+  std::vector<std::string> follow_ups{"follow-1"};
+  TurnEngine engine{
+      loop, adapter, pipeline,
+      {.model = "mock-model",
+       .prompt_intake =
+           [&](pike::session::PromptDelivery delivery)
+           -> std::optional<pike::session::QueuedPrompt> {
+         std::vector<std::string>& source =
+             delivery == pike::session::PromptDelivery::kSteer ? steering
+                                                               : follow_ups;
+         pike::session::QueuedPrompt queued{
+             .delivery = delivery,
+         };
+         if (source.empty()) {
+           return std::nullopt;
+         }
+         queued.text = source.front();
+         source.erase(source.begin());
+         return queued;
+       }}};
+
+  const auto result = engine.Run("go");
+
+  REQUIRE(result.has_value());
+  CHECK(result->turns == 4);
+  REQUIRE(result->injected.size() == 3);
+  CHECK(result->injected[0].text == "steer-1");
+  CHECK(result->injected[1].text == "steer-2");
+  CHECK(result->injected[2].text == "follow-1");
+  CHECK(result->injected[2].delivery ==
+        pike::session::PromptDelivery::kFollowUp);
+  CHECK(result->injected[2].turn == 4);
+  CHECK(steering.empty());
+  CHECK(follow_ups.empty());
+
+  REQUIRE(adapter.Requests().size() == 4);
+  CHECK(adapter.Requests()[1].messages.back().content == "steer-1");
+  CHECK(adapter.Requests()[2].messages.back().content == "steer-2");
+  CHECK(adapter.Requests()[3].messages.back().content == "follow-1");
+}
+
+TEST_CASE("TurnEngine: no turn bound is imposed by default, so long tool chains complete") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+
+  constexpr std::size_t kToolTurns = 40;
+  MockScript script;
+  for (std::size_t i = 0; i < kToolTurns; ++i) {
+    script.turns.push_back(MockTurn{
+        .events = {Call("c" + std::to_string(i), "bash", R"({"command":"true"})"),
+                   StreamFinished{.reason = FinishReason::kToolCalls}}});
+  }
+  script.turns.push_back(MockTurn{
+      .events = {TextDelta{.text = "chain complete"},
+                 StreamFinished{.reason = FinishReason::kStop}}});
+  MockAdapter adapter{std::move(script)};
+
+  TurnEngine engine{loop, adapter, pipeline, {}};
+  const auto result = engine.Run("walk a long tool chain");
+
+  REQUIRE(result.has_value());
+  CHECK(result->turns == kToolTurns + 1);
+  CHECK(result->assistant_text == "chain complete");
+  CHECK(result->injected.empty());
 }

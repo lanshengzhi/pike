@@ -4,11 +4,13 @@
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/session/CompactionPlanner.hpp"
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/PromptQueue.hpp"
 #include "pike/session/RecoveryPolicy.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -36,6 +38,16 @@ namespace pike::session {
 
 class ConversationHistory;
 
+// One queued user message injected into the model loop of a Prompt Run, in
+// injection order. `turn` is the 1-based model request the message was
+// injected before.
+struct InjectedPrompt {
+  std::string text{};
+  PromptDelivery delivery{PromptDelivery::kSteer};
+  std::size_t turn{0};
+  bool operator==(const InjectedPrompt&) const = default;
+};
+
 // Outcome of one completed Turn Engine run: the final assistant text plus
 // the model-visible transcript built across every turn.
 struct TurnResult {
@@ -45,6 +57,11 @@ struct TurnResult {
   // Only the records produced by this run, in commit order. A resumed run's
   // pre-existing history is not repeated here.
   std::vector<ConversationRecord> new_records{};
+  // Queued Steering/Follow-Up messages delivered inside this run. A successful
+  // run ends at the settle boundary where both queues were empty; anything a
+  // frontend queues afterwards, and anything still pending after an
+  // abort/failure, stays in the Read Model queue for the next run.
+  std::vector<InjectedPrompt> injected{};
 };
 
 // Deterministic state machine driving one round of model streaming and its
@@ -61,6 +78,14 @@ struct TurnResult {
 // timer-backed retry wait, and the CompactionPlanner summarization that
 // continues the same run after a context overflow.
 //
+// A run also owns the injection boundaries for queued user messages, so a
+// message submitted while the agent works does not require a second run:
+//  - steering is injected after the current assistant response and all of its
+//    tool calls complete, before the next model request;
+//  - follow-up is injected only when the run would otherwise settle, i.e. no
+//    tool work, no steering, and the model just answered without tool calls.
+// The run settles only when both classes are empty.
+//
 // pike_ai stays free of session concepts (ADR-0004): the transcript is a
 // plain model-message list, and ConversationRecord persistence is layered on
 // top in T09.
@@ -69,8 +94,12 @@ class TurnEngine {
   struct Config {
     std::string system_prompt{};
     std::string model{};
-    // Safety bound on model turns per run; exceeding it fails kInternal.
-    std::size_t max_turns{16};
+    // Optional safety bound on model requests per run. Empty (the default)
+    // sets no bound: long tool chains and queued-message continuations are
+    // legitimate, and the user can always interrupt. When set, every model
+    // request counts (including those that carry an injected queued message)
+    // and exceeding the bound fails kInternal.
+    std::optional<std::size_t> max_turns{};
     // Structured retry/compaction budgets and reactor backoff policy.
     RecoveryPolicy::Config recovery{};
     CompactionPlanner::Config compaction{};
@@ -80,6 +109,11 @@ class TurnEngine {
     // Polled while waiting for a retry timer so an interrupt command can end
     // the backoff without waiting for the full delay.
     std::function<bool()> cancellation_requested{};
+    // Polled at the model loop's injection boundaries for queued user
+    // messages: steering before every model request that follows tool work,
+    // follow-up only when the run would otherwise settle. Empty accepts none.
+    // Exactly one message is delivered per boundary (default one-at-a-time).
+    PromptIntake prompt_intake{};
   };
 
   // Observation hook for streaming frontends (e.g. Print Mode prints

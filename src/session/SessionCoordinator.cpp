@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -157,9 +158,30 @@ struct SessionCoordinator::Impl {
   }
 
   void Publish(ReadModelPatchPayload payload) {
+    // State transitions are applied synchronously in call order, so a live
+    // observer that Submits reentrantly (the way a frontend queues a steering
+    // message from inside a running turn) always reads an up-to-date Base.
+    // Only the notifications are buffered, and the outermost frame emits them
+    // so every subscriber observes one strictly increasing revision sequence.
     ReadModelPatch patch{.revision = state.revision + 1,
                          .payload = std::move(payload)};
     state = ApplyReadModelPatch(state, patch);
+    outbox.push_back(std::move(patch));
+    if (notifying) {
+      return;
+    }
+    notifying = true;
+    // Deque pop: a live observer's reentrant Publish must not invalidate the
+    // patch being delivered.
+    while (!outbox.empty()) {
+      ReadModelPatch next = std::move(outbox.front());
+      outbox.pop_front();
+      Notify(next);
+    }
+    notifying = false;
+  }
+
+  void Notify(const ReadModelPatch& patch) {
     // A live observer may subscribe reentrantly; the new subscriber already
     // received a Base containing this patch, so only existing subscribers
     // see the Patch itself.
@@ -242,13 +264,51 @@ struct SessionCoordinator::Impl {
     return Ok();
   }
 
+  // Publishes the authoritative queued-message set. The queue lives in the
+  // Read Model projection itself, so there is exactly one source of truth.
+  void PublishQueue(std::vector<QueuedPrompt> prompts) {
+    Publish(QueuedPromptsChanged{.prompts = std::move(prompts)});
+  }
+
+  // Queues one submitted message behind the active run, preserving submission
+  // order within its delivery class.
+  Result<void> EnqueuePrompt(const SubmitPrompt& command) {
+    if (state.queued_prompts.size() >= config.max_queued_prompts) {
+      return Fail(ErrorCode::kInvalidArgument, "prompt queue is full");
+    }
+    std::vector<QueuedPrompt> queued = state.queued_prompts;
+    queued.push_back(QueuedPrompt{
+        .id = next_queued_prompt_id++,
+        .delivery = command.delivery,
+        .text = command.prompt,
+    });
+    PublishQueue(std::move(queued));
+    return Ok();
+  }
+
+  // Turn Engine injection boundary: hands it the oldest queued message of one
+  // delivery class and publishes the shrunken queue in the same patch. Nullopt
+  // means "nothing of that class is pending".
+  std::optional<QueuedPrompt> TakeQueuedPrompt(PromptDelivery delivery) {
+    std::vector<QueuedPrompt> queued = state.queued_prompts;
+    for (auto it = queued.begin(); it != queued.end(); ++it) {
+      if (it->delivery != delivery) {
+        continue;
+      }
+      QueuedPrompt taken = *it;
+      queued.erase(it);
+      PublishQueue(std::move(queued));
+      return taken;
+    }
+    return std::nullopt;
+  }
+
   Result<void> SubmitPromptRun(const SubmitPrompt& command) {
     if (state.status == SessionStatus::kClosed) {
       return Fail(ErrorCode::kInvalidArgument, "session is closed");
     }
     if (state.status == SessionStatus::kRunning) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "a prompt run is already active");
+      return EnqueuePrompt(command);
     }
     Publish(PromptAdmitted{.prompt = command.prompt});
 
@@ -263,7 +323,11 @@ struct SessionCoordinator::Impl {
          .compaction = config.compaction,
          .summarizer = config.summarizer,
          .cancellation_requested =
-             [this]() { return state.interrupt_requested; }},
+             [this]() { return state.interrupt_requested; },
+         .prompt_intake =
+             [this](PromptDelivery delivery) {
+               return TakeQueuedPrompt(delivery);
+             }},
     };
     const auto result = engine.RunWithHistory(
         history, command.prompt,
@@ -415,6 +479,12 @@ struct SessionCoordinator::Impl {
             return SubmitSwitchModel(value);
           } else if constexpr (std::is_same_v<T, CompactSession>) {
             return SubmitCompact(value);
+          } else if constexpr (std::is_same_v<T, ClearQueuedPrompts>) {
+            if (state.queued_prompts.empty()) {
+              return Ok();
+            }
+            PublishQueue({});
+            return Ok();
           } else if constexpr (std::is_same_v<T, AppendBranchSummary>) {
             if (state.status == SessionStatus::kClosed) {
               return Fail(ErrorCode::kInvalidArgument, "session is closed");
@@ -509,6 +579,11 @@ struct SessionCoordinator::Impl {
   std::shared_ptr<ObserverGate> gate{};
   Config config;
   ReadModelBase state;
+  // Notifications awaiting emission; see Publish().
+  std::deque<ReadModelPatch> outbox{};
+  bool notifying{false};
+  // Identity source for queued prompts (never reused within a session).
+  std::uint64_t next_queued_prompt_id{1};
   std::vector<std::unique_ptr<Subscriber>> subscribers;
   std::uint64_t next_subscription_id{1};
   SessionCoordinator* this_owner{nullptr};

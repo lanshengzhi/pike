@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/session/CompactionPlanner.hpp"
+#include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/RecoveryPolicy.hpp"
 #include "pike/session/SessionCommand.hpp"
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -96,12 +98,22 @@ class ReadModelSubscription {
 // activity serialization, and coordinated history commits (GLOSSARY.md
 // "Session Coordinator"). All frontend interaction goes through Submit()
 // and the single versioned Read Model stream.
+//
+// Prompt admission (GLOSSARY.md "Prompt Queue"): at idle a SubmitPrompt starts
+// a Prompt Run immediately; while a run is active the message is queued as a
+// Steering or Follow-Up message and injected by the running Turn Engine at its
+// next injection boundary. The queue is part of the Read Model, survives an
+// aborted/failed run, and is dropped only by ClearQueuedPrompts.
 class SessionCoordinator {
  public:
   struct Config {
     std::string system_prompt{};
     std::string model{};
-    std::size_t max_turns{16};
+    // Optional safety bound on model requests per Prompt Run. Empty (the
+    // default) sets no bound, so long tool chains and queued-message
+    // continuations are not artificially cut short; interrupt remains the user
+    // escape hatch.
+    std::optional<std::size_t> max_turns{};
     std::chrono::milliseconds user_bash_timeout{30000};
     std::string user_bash_working_directory{};
     std::size_t subscription_capacity{64};
@@ -109,6 +121,10 @@ class SessionCoordinator {
     CompactionPlanner::Config compaction{};
     // Optional summarizer override; empty uses the active Provider Adapter.
     CompactionSummarizer summarizer{};
+    // Upper bound on queued Steering/Follow-Up messages, so a runaway frontend
+    // cannot grow the queue without limit. Reaching it rejects further
+    // submissions with kInvalidArgument.
+    std::size_t max_queued_prompts{64};
   };
 
   // `history` is mutated in place and must outlive the coordinator. The
@@ -137,6 +153,9 @@ class SessionCoordinator {
   // Admits one explicit intent. Prompt runs are synchronous on the reactor
   // thread and publish every transition as it happens. A failed Prompt Run
   // still publishes RunFinished{failure} and returns the terminal error.
+  // SubmitPrompt while a run is active queues (never rejects) the message, so
+  // frontends may call Submit from inside a reactor callback of the running
+  // run (a keystroke, a tool observer, a scheduled timer).
   [[nodiscard]] pike::Result<void> Submit(const SessionCommand& command);
 
   // Current complete Base snapshot (the same value a new observer receives).

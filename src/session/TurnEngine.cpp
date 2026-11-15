@@ -263,11 +263,55 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
     return pike::Ok();
   };
 
+  // Queued user messages delivered into this run, in injection order.
+  std::vector<InjectedPrompt> injected;
+  // Injects one queued message as the next user message of the transcript and
+  // as a durable UserPromptRecord, so a resume observes exactly the context
+  // the model saw.
+  const auto inject = [&injected, &transcript, &commit](
+                          const QueuedPrompt& queued,
+                          std::size_t request_turn) -> pike::Status {
+    transcript.push_back(pike::ai::ModelMessage{
+        .role = pike::ai::MessageRole::kUser,
+        .content = queued.text,
+    });
+    PIKE_TRY(
+        commit(ConversationRecord{UserPromptRecord{.text = queued.text}}));
+    injected.push_back(InjectedPrompt{
+        .text = queued.text,
+        .delivery = queued.delivery,
+        .turn = request_turn,
+    });
+    return pike::Ok();
+  };
+  const auto take_queued =
+      [this](PromptDelivery delivery) -> std::optional<QueuedPrompt> {
+    if (!config_.prompt_intake) {
+      return std::nullopt;
+    }
+    return config_.prompt_intake(delivery);
+  };
+
+  // True when the previous model request ended with tool work, which makes the
+  // top of the next iteration a steering injection boundary.
+  bool steering_boundary = false;
+
   for (std::size_t turn = 1;; ++turn) {
-    if (turn > config_.max_turns) {
+    if (config_.max_turns.has_value() && turn > *config_.max_turns) {
       return pike::Fail(pike::ErrorCode::kInternal,
                         "turn engine exceeded max_turns without the model "
                         "completing the run");
+    }
+    // Steering boundary: the previous assistant response and all of its tool
+    // calls are complete, so one queued steering message joins the transcript
+    // ahead of this model request. The run start (turn 1) is not a boundary:
+    // the admitted prompt is the opening user message.
+    if (steering_boundary) {
+      steering_boundary = false;
+      if (std::optional<QueuedPrompt> queued =
+              take_queued(PromptDelivery::kSteer)) {
+        PIKE_TRY(inject(*queued, turn));
+      }
     }
     recovery_state.retries_used = 0;
 
@@ -429,12 +473,28 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
     PIKE_TRY(commit(std::move(assistant_record)));
 
     if (tool_calls.empty()) {
+      // Settle boundary: the model answered without tool calls, so the run
+      // would finish here. Queued work takes priority over settling. Steering
+      // goes first because it is injected before the next model request like
+      // any other steering boundary; follow-up applies only when no tool work
+      // and no steering remain. One message per boundary (one-at-a-time).
+      if (std::optional<QueuedPrompt> queued =
+              take_queued(PromptDelivery::kSteer)) {
+        PIKE_TRY(inject(*queued, turn + 1));
+        continue;
+      }
+      if (std::optional<QueuedPrompt> queued =
+              take_queued(PromptDelivery::kFollowUp)) {
+        PIKE_TRY(inject(*queued, turn + 1));
+        continue;
+      }
       PIKE_TRY(commit_prompt());
       return TurnResult{
           .assistant_text = turn_text,
           .turns = turn,
           .transcript = std::move(transcript),
           .new_records = std::move(new_records),
+          .injected = std::move(injected),
       };
     }
 
@@ -473,6 +533,11 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
       }
       PIKE_TRY(commit(std::move(record)));
     }
+
+    // Next iteration starts at the steering boundary: this assistant response
+    // and every tool call it requested are complete, so a queued steering
+    // message is injected before the following model request.
+    steering_boundary = true;
   }
 }
 

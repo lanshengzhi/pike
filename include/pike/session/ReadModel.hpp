@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/PromptQueue.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
@@ -11,7 +12,9 @@
 
 namespace pike::session {
 
-// Lifecycle of the session as observed through the Read Model.
+// Lifecycle of the session as observed through the Read Model. kIdle means no
+// Prompt Run is active; it does not imply the session is settled, because
+// queued messages can still be pending (see ReadModelBase::settled()).
 enum class SessionStatus : std::uint8_t {
   kIdle = 0,
   kRunning,
@@ -84,16 +87,38 @@ struct ReadModelBase {
   std::string streaming_reasoning{};
   std::vector<ActiveToolExecution> active_tools{};
   ReadRecoveryState recovery{};
+  // Steering/Follow-Up messages accepted but not yet injected into the active
+  // (or next) Prompt Run, in submission order. This is the authoritative queue
+  // projection: it survives an aborted or failed run so a frontend can render
+  // and retrieve pending messages later.
+  std::vector<QueuedPrompt> queued_prompts{};
   std::uint64_t prompt_runs{0};
   bool interrupt_requested{false};
   std::string last_error_code{};
   std::string last_error_message{};
+
+  // True when no Prompt Run is active and no queued message remains. A run
+  // that merely stopped (interrupt, provider failure) can leave queued work
+  // behind; that state is idle but NOT settled, and the next run delivers it.
+  [[nodiscard]] bool settled() const noexcept {
+    return status != SessionStatus::kRunning && queued_prompts.empty();
+  }
+
   bool operator==(const ReadModelBase&) const = default;
 };
 
 struct PromptAdmitted {
   std::string prompt{};
   bool operator==(const PromptAdmitted&) const = default;
+};
+
+// The queued-message set changed: a message was admitted during a run,
+// injected into the running turn loop, or cleared. The patch carries the whole
+// queue, so applying it is a plain assignment and a replayed stream can never
+// drift from the live projection.
+struct QueuedPromptsChanged {
+  std::vector<QueuedPrompt> prompts{};
+  bool operator==(const QueuedPromptsChanged&) const = default;
 };
 
 struct AssistantTextDelta {
@@ -187,10 +212,10 @@ struct SessionClosed {
 };
 
 using ReadModelPatchPayload =
-    std::variant<PromptAdmitted, AssistantTextDelta, AssistantReasoningDelta,
-                 RecordAppended, ToolStarted, ToolOutputDelta,
-                 ToolPhaseChanged, ToolCompleted, BranchSwitched,
-                 InterruptRequested, RecoveryRetryScheduled,
+    std::variant<PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
+                 AssistantReasoningDelta, RecordAppended, ToolStarted,
+                 ToolOutputDelta, ToolPhaseChanged, ToolCompleted,
+                 BranchSwitched, InterruptRequested, RecoveryRetryScheduled,
                  RecoveryRetryCountdown, RecoveryRetryStarted,
                  CompactionStarted, RunFinished, SessionClosed>;
 

@@ -78,6 +78,22 @@ _Avoid_: Caller-drained async channel, scattered SQL queries
 An explicit intent submitted by a frontend to the Session Coordinator to mutate session state or start/cancel work.
 _Avoid_: Direct state mutation, shared mutable pointer
 
+**Steering Message**:
+A user message submitted while a Prompt Run is active, injected after the current assistant response and all of its tool calls complete, before the next model request.
+_Avoid_: Mid-stream injection, immediate interrupt
+
+**Follow-Up Message**:
+A user message submitted while a Prompt Run is active that is injected only when no tool work and no Steering Message remain, i.e. when the run would otherwise settle.
+_Avoid_: Second prompt run, automatic restart
+
+**Prompt Queue**:
+The ordered, observable holding area for Steering and Follow-Up messages not yet injected into a Prompt Run; it survives an aborted run so a frontend can render and retrieve pending messages.
+_Avoid_: Worker queue, thread mailbox
+
+**Settled**:
+The session state in which no Prompt Run is active and no queued message remains, as opposed to the end of one low-level run that may leave queued messages behind.
+_Avoid_: Idle, finished flag
+
 **Read Model**:
 The complete, self-sufficient, frontend-independent projection of session state published as a Base snapshot followed by ordered Patches, including active tool execution progress.
 _Avoid_: Multi-channel event stream, push-only tool delta

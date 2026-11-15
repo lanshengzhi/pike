@@ -71,6 +71,8 @@ ReadModelBase ApplyReadModelPatch(const ReadModelBase& base,
           next.interrupt_requested = false;
           next.last_error_code.clear();
           next.last_error_message.clear();
+        } else if constexpr (std::is_same_v<T, QueuedPromptsChanged>) {
+          next.queued_prompts = value.prompts;
         } else if constexpr (std::is_same_v<T, AssistantTextDelta>) {
           next.streaming_text += value.text;
         } else if constexpr (std::is_same_v<T, AssistantReasoningDelta>) {
