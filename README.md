@@ -67,7 +67,17 @@ PIKE_MODEL=qwen3-coder \
 PIKE_API_KEY=local-key \
 ./build/dev/pike
 
-# 3. Anthropic Messages API.
+# 3. Optional: a local gateway such as Magpie, which also exposes an
+#    OpenAI-compatible /v1 endpoint. PIKE_ROUTER_URL also sends
+#    X-Magpie-Session for upstream session affinity. Use a gateway key, not an
+#    upstream key.
+PIKE_PROVIDER=openai \
+PIKE_ROUTER_URL=http://127.0.0.1:3425/v1 \
+PIKE_MODEL=auto/deepseek-v4.1-flash \
+PIKE_API_KEY="$MAGPIE_GATEWAY_KEY" \
+./build/dev/pike
+
+# 4. Anthropic Messages API.
 PIKE_PROVIDER=anthropic \
 ANTHROPIC_API_KEY=sk-ant-... \
 ANTHROPIC_MODEL=claude-sonnet-4-5 \
@@ -114,7 +124,7 @@ The TUI renders the editor, status bar, and live tool cards in place while final
 | `/model <id>` | Switch the model id |
 | `/session` | Open the session selector (includes "+ new session") |
 | `/session <id>` | Switch to a persisted session |
-| `/compact` | Summarize the active branch through the model and keep recent records |
+| `/compact [instructions]` | Summarize the active branch through the model, keep recent records, and optionally focus the summary on `instructions` |
 | `/clear` | Close the session and start a fresh one |
 | `/help` | Show the command hint in the status bar |
 | `/exit`, `/quit` | Exit |
@@ -122,7 +132,8 @@ The TUI renders the editor, status bar, and live tool cards in place while final
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Submit the editor, or accept the selected completion |
+| `Enter` | Submit the editor, accept the selected completion, or queue a Steering message while a run is active |
+| `Alt+Enter` | Queue a Follow-Up message; it is delivered when the run would otherwise settle |
 | `Ctrl+J`, `Shift+Enter` | Insert a line break (`Ctrl+J` works on every terminal) |
 | `↑` / `↓` | Move between visual lines; on the first/last line they walk input history |
 | `Tab` | Open or refresh slash-command / `@path` completion |
@@ -214,6 +225,7 @@ Location: `$XDG_CONFIG_HOME/pike/models.json` (default `~/.config/pike/models.js
 
 - `id` and `base_url` are required.
 - `api` is `openai` (default) or `anthropic`; `provider` is accepted as an alias.
+- `router: true` marks an OpenAI-compatible routing gateway: requests also carry `X-Magpie-Session: <session-id>` so the gateway can keep one upstream session. Use it for Magpie or any gateway with the same affinity header.
 - `context_window` / `max_output` describe the model limits exposed to session compaction.
 - `reasoning` is the highest supported unified thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), and `thinking_format` optionally overrides the wire mapping (`openai_effort` or `anthropic_budget`).
 - Use `api_key_env` to read a key from the environment, or `api_key` to inline one.
@@ -350,6 +362,8 @@ One message is delivered per boundary (steering first). Injected messages become
 `check.sh` configures the build if needed, builds quietly, runs tests, and prints only a summary on success or the filtered diagnostic chain on failure. Use `PIKE_BUILD_DIR` and `PIKE_BUILD_TYPE` to target another tree.
 
 The suite is fully offline. It uses the mock adapter, recorded SSE fixtures, real POSIX pipes/processes, loopback sockets, a headless PTY, and deterministic fake MCP servers (`pike_fake_mcp_server`, `pike_fake_mcp_http_server`). CI runs the complete suite three times in a row on GCC and Clang 19, plus a cold-cache leg that simulates a fresh clone.
+
+Live provider checks are separate and optional: they need real credentials or a local gateway, spend real quota, and are never part of `check.sh`. Use print mode with a temporary `PIKE_SESSION_DB`, workspace, and gateway key to exercise real streaming, tools, resume, and compaction without touching normal sessions.
 
 Record a live stream and turn it into a fixture:
 
