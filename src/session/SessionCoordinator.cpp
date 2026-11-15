@@ -147,21 +147,27 @@ struct SessionCoordinator::Impl {
         });
   }
 
+  // Applies one resolved model's metadata to the session's compaction
+  // budget. A zero window is meaningful: proactive compaction is disabled
+  // until a model with a known window is selected.
+  void ApplyModelMetadata(const pike::ai::ModelInfo& info) {
+    if (config.model.empty()) {
+      config.model = info.id;
+    }
+    config.compaction.context_window_tokens =
+        info.context_window > 0
+            ? static_cast<std::size_t>(info.context_window)
+            : 0;
+  }
+
   // Refreshes the metadata that session compaction can read. Adapters that
   // do not manage models return nullopt, leaving caller-provided defaults.
   void RefreshModelMetadata() {
     const std::optional<pike::ai::ModelInfo> info =
         adapter.ResolveModel(config.model);
-    if (!info.has_value()) {
-      return;
+    if (info.has_value()) {
+      ApplyModelMetadata(*info);
     }
-    if (config.model.empty()) {
-      config.model = info->id;
-    }
-    config.compaction.context_window_tokens =
-        info->context_window > 0
-            ? static_cast<std::size_t>(info->context_window)
-            : 0;
   }
 
   static ReadModelBase BuildBase(const ConversationHistory& history) {
@@ -392,12 +398,25 @@ struct SessionCoordinator::Impl {
       return Fail(ErrorCode::kInvalidArgument,
                   "cannot switch models during a prompt run");
     }
-    // Validate against the routing adapter before changing the session's
-    // model. Plain adapters accept the id unchanged; a Model Runtime rejects
-    // ids it has no configured endpoint for.
+    // Resolve both sides before mutating adapter or session state. A managed
+    // adapter must describe the target model; plain adapters return nullopt
+    // for both and keep their pass-through behavior. A failed metadata
+    // refresh is therefore atomic: the old model, route, and compaction
+    // budget remain in effect.
+    const std::optional<pike::ai::ModelInfo> previous_info =
+        adapter.ResolveModel(config.model);
+    const std::optional<pike::ai::ModelInfo> selected_info =
+        adapter.ResolveModel(command.model);
+    if (previous_info.has_value() && !selected_info.has_value()) {
+      return Fail(ErrorCode::kNotFound,
+                  "model '" + command.model +
+                      "' has no resolvable metadata on the active adapter");
+    }
     PIKE_TRY(adapter.SelectModel(command.model));
     config.model = command.model;
-    RefreshModelMetadata();
+    if (selected_info.has_value()) {
+      ApplyModelMetadata(*selected_info);
+    }
     return Ok();
   }
 

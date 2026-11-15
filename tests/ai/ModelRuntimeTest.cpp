@@ -238,6 +238,267 @@ TEST_CASE("ModelRuntime: routes one process across OpenAI endpoints and Anthropi
         "oa-a-secondary");
 }
 
+TEST_CASE("ModelRuntime: Anthropic thinking budget, max_tokens, and temperature stay exact") {
+  pike::EventLoop loop;
+  std::vector<std::string> requests;
+  LoopbackHttpServer server{loop, [&](std::string_view request) {
+                              requests.emplace_back(request);
+                              return AnthropicScript();
+                            }};
+  REQUIRE(server.ok());
+  auto transport = pike::ai::HttpTransport::Create(loop);
+  REQUIRE(transport.has_value());
+
+  ModelRuntimeConfig config;
+  config.default_model = "claude-exact";
+  config.routes = {ModelRouteConfig{
+      .model =
+          ModelInfo{
+              .id = "claude-exact",
+              .api = ModelApi::kAnthropic,
+              .endpoint = server.BaseUrl(),
+              .context_window = 200000,
+              .max_output = 64000,
+              .thinking = ThinkingCapability{
+                  .max_level = ThinkingLevel::kMax,
+                  .wire_format = ThinkingWireFormat::kAnthropicBudget,
+              },
+          },
+      .api_key = "sk-ant",
+  }};
+  auto runtime = ModelRuntime::Create(loop, *transport, config);
+  REQUIRE(runtime.has_value());
+
+  const auto send = [&](ThinkingLevel level,
+                        std::optional<double> temperature,
+                        std::optional<std::int32_t> max_tokens) {
+    pike::ai::InferenceRequest request = UserRequest("claude-exact");
+    request.thinking = level;
+    request.sampling.temperature = temperature;
+    request.sampling.max_tokens = max_tokens;
+    CHECK(CollectText(*runtime, request) == "anthropic-reply");
+    REQUIRE(requests.size() == 1);
+    const glz::generic body = ParseBody(requests[0]);
+    requests.clear();
+    return body;
+  };
+
+  SUBCASE("minimal uses the minimum budget under the default max_tokens") {
+    const glz::generic body = send(ThinkingLevel::kMinimal, 0.4, std::nullopt);
+    CHECK(body["thinking"]["type"].get_string() == "enabled");
+    CHECK(body["thinking"]["budget_tokens"].get_number() == 1024.0);
+    CHECK(body["max_tokens"].get_number() == 4096.0);
+    CHECK(!body.contains("temperature"));
+  }
+
+  SUBCASE("low keeps the default max_tokens above its budget") {
+    const glz::generic body = send(ThinkingLevel::kLow, 0.4, std::nullopt);
+    CHECK(body["thinking"]["budget_tokens"].get_number() == 2048.0);
+    CHECK(body["max_tokens"].get_number() == 4096.0);
+    CHECK(!body.contains("temperature"));
+  }
+
+  SUBCASE("medium raises the default max_tokens to budget plus the minimum") {
+    const glz::generic body = send(ThinkingLevel::kMedium, std::nullopt,
+                                   std::nullopt);
+    CHECK(body["thinking"]["budget_tokens"].get_number() == 4096.0);
+    CHECK(body["max_tokens"].get_number() == 5120.0);
+    CHECK(!body.contains("temperature"));
+  }
+
+  SUBCASE("an explicit max_tokens is preserved and shrinks the budget") {
+    const glz::generic body = send(ThinkingLevel::kHigh, 0.6, 4096);
+    CHECK(body["thinking"]["budget_tokens"].get_number() == 4095.0);
+    CHECK(body["max_tokens"].get_number() == 4096.0);
+    CHECK(!body.contains("temperature"));
+  }
+
+  SUBCASE("max clamps its budget below an explicit max_tokens") {
+    const glz::generic body = send(ThinkingLevel::kMax, std::nullopt, 20000);
+    CHECK(body["thinking"]["budget_tokens"].get_number() == 19999.0);
+    CHECK(body["max_tokens"].get_number() == 20000.0);
+    CHECK(!body.contains("temperature"));
+  }
+
+  SUBCASE("a max_tokens too small drops thinking and preserves sampling") {
+    const glz::generic body = send(ThinkingLevel::kHigh, 0.3, 1024);
+    CHECK(!body.contains("thinking"));
+    CHECK(body["max_tokens"].get_number() == 1024.0);
+    CHECK(body["temperature"].get_number() == 0.3);
+  }
+
+  SUBCASE("off preserves temperature and max_tokens exactly") {
+    const glz::generic body = send(ThinkingLevel::kOff, 0.25, 1234);
+    CHECK(!body.contains("thinking"));
+    CHECK(body["max_tokens"].get_number() == 1234.0);
+    CHECK(body["temperature"].get_number() == 0.25);
+  }
+}
+
+TEST_CASE("ModelRuntime: OpenAI reasoning_effort stays exact across levels") {
+  pike::EventLoop loop;
+  std::vector<std::string> requests;
+  LoopbackHttpServer server{loop, [&](std::string_view request) {
+                              requests.emplace_back(request);
+                              return OpenAiScript();
+                            }};
+  REQUIRE(server.ok());
+  auto transport = pike::ai::HttpTransport::Create(loop);
+  REQUIRE(transport.has_value());
+
+  ModelRuntimeConfig config;
+  config.default_model = "reasoner";
+  config.routes = {ModelRouteConfig{
+      .model =
+          ModelInfo{
+              .id = "reasoner",
+              .endpoint = server.BaseUrl() + "/v1",
+              .context_window = 128000,
+              .max_output = 16384,
+              .thinking = ThinkingCapability{
+                  .max_level = ThinkingLevel::kMax,
+                  .wire_format = ThinkingWireFormat::kOpenAiEffort,
+              },
+          },
+      .api_key = "sk-openai",
+  }};
+  auto runtime = ModelRuntime::Create(loop, *transport, config);
+  REQUIRE(runtime.has_value());
+
+  struct Case {
+    ThinkingLevel level;
+    std::string_view effort;
+  };
+  const Case cases[] = {
+      {ThinkingLevel::kMinimal, "minimal"},
+      {ThinkingLevel::kLow, "low"},
+      {ThinkingLevel::kMedium, "medium"},
+      {ThinkingLevel::kHigh, "high"},
+      {ThinkingLevel::kXHigh, "high"},
+      {ThinkingLevel::kMax, "high"},
+  };
+  for (const Case& c : cases) {
+    CAPTURE(static_cast<int>(c.level));
+    pike::ai::InferenceRequest request = UserRequest("reasoner");
+    request.thinking = c.level;
+    request.sampling.temperature = 0.7;
+    request.sampling.max_tokens = 321;
+    CHECK(CollectText(*runtime, request) == "openai-reply");
+    REQUIRE(requests.size() == 1);
+    const glz::generic body = ParseBody(requests[0]);
+    CHECK(body["reasoning_effort"].get_string() == c.effort);
+    CHECK(body["temperature"].get_number() == 0.7);
+    CHECK(body["max_tokens"].get_number() == 321.0);
+    CHECK(!body.contains("thinking"));
+    requests.clear();
+  }
+
+  pike::ai::InferenceRequest off = UserRequest("reasoner");
+  off.thinking = ThinkingLevel::kOff;
+  off.sampling.temperature = 0.7;
+  off.sampling.max_tokens = 321;
+  CHECK(CollectText(*runtime, off) == "openai-reply");
+  REQUIRE(requests.size() == 1);
+  const glz::generic body = ParseBody(requests[0]);
+  CHECK(!body.contains("reasoning_effort"));
+  CHECK(body["temperature"].get_number() == 0.7);
+  CHECK(body["max_tokens"].get_number() == 321.0);
+}
+
+TEST_CASE("ModelRuntime: distinct endpoints and credentials route without cross-talk") {
+  pike::EventLoop loop;
+  std::vector<std::string> requests_a;
+  std::vector<std::string> requests_b;
+  LoopbackHttpServer server_a{loop, [&](std::string_view request) {
+                                requests_a.emplace_back(request);
+                                return OpenAiScript();
+                              }};
+  LoopbackHttpServer server_b{loop, [&](std::string_view request) {
+                                requests_b.emplace_back(request);
+                                return OpenAiScript();
+                              }};
+  REQUIRE(server_a.ok());
+  REQUIRE(server_b.ok());
+  auto transport = pike::ai::HttpTransport::Create(loop);
+  REQUIRE(transport.has_value());
+
+  ModelRuntimeConfig config;
+  config.default_model = "a-main";
+  config.routes = {
+      ModelRouteConfig{
+          .model = ModelInfo{.id = "a-main",
+                             .endpoint = server_a.BaseUrl() + "/v1",
+                             .context_window = 1000},
+          .api_key = "sk-a",
+      },
+      ModelRouteConfig{
+          .model = ModelInfo{.id = "a-alias",
+                             .endpoint = server_a.BaseUrl() + "/v1",
+                             .context_window = 1000},
+          .api_key = "sk-a",
+      },
+      ModelRouteConfig{
+          .model = ModelInfo{.id = "a-other-key",
+                             .endpoint = server_a.BaseUrl() + "/v1",
+                             .context_window = 1000},
+          .api_key = "sk-other",
+      },
+      ModelRouteConfig{
+          .model = ModelInfo{.id = "b-main",
+                             .endpoint = server_b.BaseUrl() + "/v1",
+                             .context_window = 2000},
+          .api_key = "sk-b",
+      },
+  };
+  auto runtime = ModelRuntime::Create(loop, *transport, config);
+  REQUIRE(runtime.has_value());
+  // Same endpoint+credential share an adapter; a distinct credential or
+  // endpoint gets its own adapter.
+  CHECK(runtime->AdapterCount() == 3);
+
+  CHECK(CollectText(*runtime, UserRequest("a-main")) == "openai-reply");
+  REQUIRE(requests_a.size() == 1);
+  CHECK(requests_b.empty());
+  CHECK(requests_a[0].find("Authorization: Bearer sk-a") != std::string::npos);
+  CHECK(ParseBody(requests_a[0])["model"].get_string() == "a-main");
+
+  CHECK(CollectText(*runtime, UserRequest("b-main")) == "openai-reply");
+  REQUIRE(requests_b.size() == 1);
+  CHECK(requests_a.size() == 1);
+  CHECK(requests_b[0].find("Authorization: Bearer sk-b") != std::string::npos);
+  CHECK(ParseBody(requests_b[0])["model"].get_string() == "b-main");
+
+  CHECK(CollectText(*runtime, UserRequest("a-alias")) == "openai-reply");
+  REQUIRE(requests_a.size() == 2);
+  CHECK(requests_b.size() == 1);
+  CHECK(requests_a[1].find("Authorization: Bearer sk-a") != std::string::npos);
+  CHECK(ParseBody(requests_a[1])["model"].get_string() == "a-alias");
+
+  CHECK(CollectText(*runtime, UserRequest("a-other-key")) == "openai-reply");
+  REQUIRE(requests_a.size() == 3);
+  CHECK(requests_a[2].find("Authorization: Bearer sk-other") !=
+        std::string::npos);
+  CHECK(ParseBody(requests_a[2])["model"].get_string() == "a-other-key");
+
+  // An empty request follows the selected route, and a rejected selection
+  // leaves that route and its metadata untouched.
+  REQUIRE(runtime->SelectModel("b-main").has_value());
+  CHECK(CollectText(*runtime, UserRequest({})) == "openai-reply");
+  REQUIRE(requests_b.size() == 2);
+  CHECK(ParseBody(requests_b[1])["model"].get_string() == "b-main");
+  CHECK(!runtime->SelectModel("missing").has_value());
+  CHECK(runtime->ActiveModel() == "b-main");
+  CHECK(runtime->Models().size() == 4);
+  const auto b_info = runtime->ResolveModel("b-main");
+  REQUIRE(b_info.has_value());
+  CHECK(b_info->endpoint == server_b.BaseUrl() + "/v1");
+  CHECK(b_info->context_window == 2000);
+  CHECK(CollectText(*runtime, UserRequest({})) == "openai-reply");
+  REQUIRE(requests_b.size() == 3);
+  REQUIRE(requests_a.size() == 3);
+  CHECK(ParseBody(requests_b[2])["model"].get_string() == "b-main");
+}
+
 TEST_CASE("ModelRuntime: clamps and rejects thinking by model capability") {
   pike::EventLoop loop;
   std::vector<std::string> requests;
@@ -384,6 +645,9 @@ TEST_CASE("ModelRuntime: unknown, duplicate, and malformed routes are typed erro
                            .endpoint = "http://127.0.0.1:1/v1"}}};
     auto runtime = ModelRuntime::Create(loop, *transport, config);
     REQUIRE(runtime.has_value());
+    const std::vector<ModelInfo> models_before = runtime->Models();
+    const auto known_before = runtime->ResolveModel("known");
+    REQUIRE(known_before.has_value());
     CHECK(!runtime->ValidateModel("missing").has_value());
     CHECK(runtime->ValidateModel("missing").error().code ==
           pike::ErrorCode::kNotFound);
@@ -394,6 +658,8 @@ TEST_CASE("ModelRuntime: unknown, duplicate, and malformed routes are typed erro
         runtime->Stream(UserRequest("missing"), [](const StreamEvent&) {});
     REQUIRE(!status.has_value());
     CHECK(status.error().code == pike::ErrorCode::kNotFound);
+    CHECK(runtime->Models() == models_before);
+    CHECK(runtime->ResolveModel("known") == known_before);
   }
 }
 

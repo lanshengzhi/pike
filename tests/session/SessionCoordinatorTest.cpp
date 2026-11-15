@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <fcntl.h>
 #include <functional>
 #include <optional>
@@ -44,6 +45,7 @@ using pike::session::ApplyReadModelPatches;
 using pike::session::AssistantTextDelta;
 using pike::session::BranchSummaryRecord;
 using pike::session::CloseSession;
+using pike::session::CompactionBoundaryRecord;
 using pike::session::InterruptRun;
 using pike::session::PromptAdmitted;
 using pike::session::ReadModelBase;
@@ -160,6 +162,95 @@ class ProbeAdapter final : public pike::ai::ProviderAdapter {
  private:
   std::function<void()> on_second_stream_;
   int calls_{0};
+};
+
+std::string OpenAiSse(std::string text) {
+  return "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
+         std::move(text) +
+         "\"},\"finish_reason\":null}]}\n\n"
+         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+         "\"stop\"}]}\n\n";
+}
+
+pike::testing::HttpResponseScript OpenAiReply(std::string text) {
+  return pike::testing::HttpResponseScript{
+      .status = 200,
+      .headers = {{"Content-Type", "text/event-stream"}},
+      .chunks = {OpenAiSse(std::move(text))},
+  };
+}
+
+pike::testing::HttpResponseScript ContextOverflowReply() {
+  return pike::testing::HttpResponseScript{
+      .status = 400,
+      .status_text = "Bad Request",
+      .headers = {{"Content-Type", "application/json"}},
+      .chunks = {
+          R"({"error":{"message":"prompt too long","type":"invalid_request_error","code":"context_length_exceeded"}})"},
+  };
+}
+
+std::vector<CompactionBoundaryRecord> Boundaries(
+    const pike::session::ReadModelBase& snapshot) {
+  std::vector<CompactionBoundaryRecord> boundaries;
+  for (const pike::session::ReadRecord& record : snapshot.records) {
+    if (const auto* boundary =
+            std::get_if<CompactionBoundaryRecord>(&record.record)) {
+      boundaries.push_back(*boundary);
+    }
+  }
+  return boundaries;
+}
+
+// A record whose presence makes the injected estimator cross any test window
+// deterministically, independent of tool-schema and system-prompt sizes.
+std::string LargeMarkedText() {
+  return std::string(400, 'x') + " LARGE_CONTEXT_MARKER";
+}
+
+std::size_t MarkerTokenEstimate(std::string_view text) {
+  return text.find("LARGE_CONTEXT_MARKER") != std::string_view::npos ? 1000
+                                                                      : 1;
+}
+
+class MetadataProbeAdapter final : public pike::ai::ProviderAdapter {
+ public:
+  pike::Result<void> Stream(const pike::ai::InferenceRequest& request,
+                            EventCallback on_event) override {
+    requests_.push_back(request);
+    on_event(TextDelta{.text = "metadata-reply"});
+    on_event(StreamFinished{.reason = FinishReason::kStop});
+    return pike::Ok();
+  }
+
+  pike::Result<void> ValidateModel(std::string_view model) const override {
+    if (model == "old" || model == "new") {
+      return pike::Ok();
+    }
+    return pike::Fail(pike::ErrorCode::kNotFound,
+                      "unknown model id '" + std::string{model} + "'");
+  }
+
+  std::optional<pike::ai::ModelInfo> ResolveModel(
+      std::string_view model) const override {
+    if (model == "old") {
+      return pike::ai::ModelInfo{
+          .id = "old",
+          .endpoint = "http://metadata.invalid/v1",
+          .context_window = 120,
+          .max_output = 8000,
+      };
+    }
+    // "new" is accepted by SelectModel but its metadata refresh fails.
+    return std::nullopt;
+  }
+
+  const std::vector<pike::ai::InferenceRequest>& Requests() const noexcept {
+    return requests_;
+  }
+
+ private:
+  std::vector<pike::ai::InferenceRequest> requests_;
 };
 
 }  // namespace
@@ -763,6 +854,213 @@ TEST_CASE("SessionCoordinator: SwitchModel validates and routes to a new endpoin
   REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"third"}}).has_value());
   CHECK(requests_b.size() == 2);
   CHECK(requests_a.size() == 1);
+}
+
+TEST_CASE("SessionCoordinator: model switches refresh proactive compaction and keep overflow recovery") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+
+  std::vector<std::string> requests_a;
+  std::vector<std::string> requests_b;
+  std::deque<pike::testing::HttpResponseScript> replies_a;
+  std::deque<pike::testing::HttpResponseScript> replies_b;
+  pike::testing::LoopbackHttpServer server_a{
+      loop, [&](std::string_view request) {
+        requests_a.emplace_back(request);
+        if (replies_a.empty()) {
+          return pike::testing::HttpResponseScript{
+              .status = 500, .status_text = "Internal Server Error"};
+        }
+        pike::testing::HttpResponseScript reply = std::move(replies_a.front());
+        replies_a.pop_front();
+        return reply;
+      }};
+  pike::testing::LoopbackHttpServer server_b{
+      loop, [&](std::string_view request) {
+        requests_b.emplace_back(request);
+        if (replies_b.empty()) {
+          return pike::testing::HttpResponseScript{
+              .status = 500, .status_text = "Internal Server Error"};
+        }
+        pike::testing::HttpResponseScript reply = std::move(replies_b.front());
+        replies_b.pop_front();
+        return reply;
+      }};
+  REQUIRE(server_a.ok());
+  REQUIRE(server_b.ok());
+
+  replies_a.push_back(OpenAiReply("SUMMARY-A1"));
+  replies_a.push_back(OpenAiReply("answer-a1"));
+  replies_a.push_back(OpenAiReply("SUMMARY-A2"));
+  replies_a.push_back(OpenAiReply("answer-a2"));
+  replies_b.push_back(ContextOverflowReply());
+  replies_b.push_back(OpenAiReply("SUMMARY-B"));
+  replies_b.push_back(OpenAiReply(LargeMarkedText()));
+
+  auto transport = pike::ai::HttpTransport::Create(loop);
+  REQUIRE(transport.has_value());
+  pike::ai::ModelRuntimeConfig runtime_config;
+  runtime_config.default_model = "window-a";
+  runtime_config.routes = {
+      pike::ai::ModelRouteConfig{
+          .model = pike::ai::ModelInfo{
+              .id = "window-a",
+              .endpoint = server_a.BaseUrl() + "/v1",
+              .context_window = 120,
+              .max_output = 8000,
+          },
+          .api_key = "sk-a",
+      },
+      pike::ai::ModelRouteConfig{
+          .model = pike::ai::ModelInfo{
+              .id = "window-b",
+              .endpoint = server_b.BaseUrl() + "/v1",
+              // Unknown window: only reactive overflow recovery may compact.
+              .context_window = 0,
+              .max_output = 8000,
+          },
+          .api_key = "sk-b",
+      },
+  };
+  auto runtime =
+      pike::ai::ModelRuntime::Create(loop, *transport, runtime_config);
+  REQUIRE(runtime.has_value());
+
+  SessionCoordinator::Config config;
+  config.model = "window-a";
+  config.system_prompt = "You are pike.";
+  config.recovery.max_retries = 0;
+  config.compaction.reserve_tokens = 20;
+  config.compaction.keep_recent_tokens = 3;
+  config.compaction.token_estimator = MarkerTokenEstimate;
+
+  pike::session::ConversationHistory history{"s-window-switch"};
+  REQUIRE(history.Append(UserPromptRecord{.text = "first goal"}).has_value());
+  REQUIRE(history.Append(pike::session::AssistantTurnRecord{
+                             .text = LargeMarkedText()})
+              .has_value());
+  REQUIRE(history.Append(UserPromptRecord{.text = "continue"}).has_value());
+  SessionCoordinator coordinator{loop, *runtime, pipeline, history, config};
+
+  const auto initial = coordinator.CurrentModelInfo();
+  REQUIRE(initial.has_value());
+  CHECK(initial->id == "window-a");
+  CHECK(initial->context_window == 120);
+
+  // Model A declares a small window, so the projected request compacts before
+  // the prompt is sent.
+  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"next-a"}}).has_value());
+  REQUIRE(requests_a.size() == 2);
+  CHECK(requests_b.empty());
+  CHECK(requests_a[0].find("context compaction summarizer") !=
+        std::string::npos);
+  CHECK(requests_a[0].find("\"model\":\"window-a\"") != std::string::npos);
+  CHECK(requests_a[1].find("next-a") != std::string::npos);
+  CHECK(requests_a[1].find("\"model\":\"window-a\"") != std::string::npos);
+  auto boundaries = Boundaries(coordinator.Snapshot());
+  REQUIRE(boundaries.size() == 1);
+  CHECK(boundaries[0].summary == "SUMMARY-A1");
+
+  // Model B has no declared window: proactive compaction is off, but a real
+  // context overflow still compacts and retries on the same endpoint.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::SwitchModel{.model = "window-b"}})
+              .has_value());
+  const auto switched = coordinator.CurrentModelInfo();
+  REQUIRE(switched.has_value());
+  CHECK(switched->id == "window-b");
+  CHECK(switched->context_window == 0);
+
+  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"next-b"}}).has_value());
+  REQUIRE(requests_b.size() == 3);
+  CHECK(requests_a.size() == 2);
+  CHECK(requests_b[0].find("context compaction summarizer") ==
+        std::string::npos);
+  CHECK(requests_b[0].find("next-b") != std::string::npos);
+  CHECK(requests_b[0].find("\"model\":\"window-b\"") != std::string::npos);
+  CHECK(requests_b[1].find("context compaction summarizer") !=
+        std::string::npos);
+  CHECK(requests_b[2].find("\"model\":\"window-b\"") != std::string::npos);
+  boundaries = Boundaries(coordinator.Snapshot());
+  REQUIRE(boundaries.size() == 2);
+  CHECK(boundaries[1].summary == "SUMMARY-B");
+
+  // Switching back restores A's window and proactive compaction.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::SwitchModel{.model = "window-a"}})
+              .has_value());
+  const auto restored = coordinator.CurrentModelInfo();
+  REQUIRE(restored.has_value());
+  CHECK(restored->id == "window-a");
+  CHECK(restored->context_window == 120);
+
+  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"next-c"}}).has_value());
+  REQUIRE(requests_a.size() == 4);
+  CHECK(requests_b.size() == 3);
+  CHECK(requests_a[2].find("context compaction summarizer") !=
+        std::string::npos);
+  CHECK(requests_a[3].find("next-c") != std::string::npos);
+  CHECK(requests_a[3].find("\"model\":\"window-a\"") != std::string::npos);
+  boundaries = Boundaries(coordinator.Snapshot());
+  REQUIRE(boundaries.size() == 3);
+  CHECK(boundaries[2].summary == "SUMMARY-A2");
+}
+
+TEST_CASE("SessionCoordinator: a failed model refresh preserves model and compaction budget") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+  MetadataProbeAdapter adapter;
+
+  SessionCoordinator::Config config;
+  config.model = "old";
+  config.system_prompt = "You are pike.";
+  config.compaction.reserve_tokens = 20;
+  config.compaction.keep_recent_tokens = 3;
+  config.compaction.token_estimator = MarkerTokenEstimate;
+
+  pike::session::ConversationHistory history{"s-refresh-failure"};
+  REQUIRE(history.Append(UserPromptRecord{.text = "first goal"}).has_value());
+  REQUIRE(history.Append(pike::session::AssistantTurnRecord{
+                             .text = LargeMarkedText()})
+              .has_value());
+  REQUIRE(history.Append(UserPromptRecord{.text = "continue"}).has_value());
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
+
+  const auto old_info = coordinator.CurrentModelInfo();
+  REQUIRE(old_info.has_value());
+  CHECK(old_info->id == "old");
+  CHECK(old_info->context_window == 120);
+
+  const auto unknown = coordinator.Submit(
+      SessionCommand{pike::session::SwitchModel{.model = "missing"}});
+  REQUIRE(!unknown.has_value());
+  CHECK(unknown.error().code == pike::ErrorCode::kNotFound);
+  CHECK(coordinator.CurrentModelInfo() == old_info);
+
+  // "new" passes ValidateModel but cannot resolve metadata after selection.
+  const auto stale = coordinator.Submit(
+      SessionCommand{pike::session::SwitchModel{.model = "new"}});
+  REQUIRE(!stale.has_value());
+  CHECK(stale.error().code == pike::ErrorCode::kNotFound);
+  CHECK(coordinator.CurrentModelInfo() == old_info);
+
+  // The old model's window must still drive the pre-run compaction, and both
+  // the summarizer and the final request must stay on the old model id.
+  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"next"}}).has_value());
+  REQUIRE(adapter.Requests().size() == 2);
+  CHECK(adapter.Requests()[0].model == "old");
+  CHECK(adapter.Requests()[0].tools.empty());
+  CHECK(adapter.Requests()[1].model == "old");
+  CHECK(adapter.Requests()[1].messages.back().content == "next");
+  const auto boundaries = Boundaries(coordinator.Snapshot());
+  REQUIRE(boundaries.size() == 1);
+  CHECK(boundaries[0].summary == "metadata-reply");
 }
 
 TEST_CASE("SessionCoordinator: configured thinking level reaches the inference request") {
