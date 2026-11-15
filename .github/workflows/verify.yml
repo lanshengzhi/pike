@@ -37,6 +37,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ninja-build ccache lld libcurl4-openssl-dev clang-18
 
+      - name: Debug toolchain
+        run: |
+          "${CXX}" --version
+          echo | "${CXX}" -std=c++23 -dM -E -x c++ - | grep -E '__cplusplus|__cpp_concepts' || true
+          printf '#include <expected>\nint main(){std::expected<int,int> e=1;return *e;}\n' > /tmp/e.cpp
+          "${CXX}" -std=c++23 -fno-exceptions -fno-rtti /tmp/e.cpp -o /tmp/e && /tmp/e && echo "expected OK"
+
       - name: Isolate shared dependency cache (cold start)
         if: matrix.cache == 'cold'
         run: echo "XDG_CACHE_HOME=${RUNNER_TEMP}/fresh-xdg-cache" >> "$GITHUB_ENV"
