@@ -12,7 +12,8 @@ concurrency:
 jobs:
   verify:
     name: ${{ matrix.compiler }} · ${{ matrix.cache }} cache
-    runs-on: ubuntu-latest
+    # Pinned (not ubuntu-latest) so the toolchain legs below stay stable.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -24,10 +25,10 @@ jobs:
           - compiler: gcc
             cache: cold
     env:
-      # The bare `clang` on the runner image predates C++23 std::expected;
-      # pin clang-18, which fully supports the C++23 feature set we use.
-      CC: ${{ matrix.compiler == 'clang' && 'clang-18' || 'gcc' }}
-      CXX: ${{ matrix.compiler == 'clang' && 'clang++-18' || 'g++' }}
+      # libstdc++ guards <expected> behind __cpp_concepts >= 202002L, which
+      # clang only reports from version 19 onward — pin clang-19.
+      CC: ${{ matrix.compiler == 'clang' && 'clang-19' || 'gcc' }}
+      CXX: ${{ matrix.compiler == 'clang' && 'clang++-19' || 'g++' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -35,14 +36,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build ccache lld libcurl4-openssl-dev clang-18
+            ninja-build ccache lld libcurl4-openssl-dev
 
-      - name: Debug toolchain
+      - name: Install clang-19
+        if: matrix.compiler == 'clang'
         run: |
-          "${CXX}" --version
-          echo | "${CXX}" -std=c++23 -dM -E -x c++ - | grep -E '__cplusplus|__cpp_concepts' || true
-          printf '#include <expected>\nint main(){std::expected<int,int> e=1;return *e;}\n' > /tmp/e.cpp
-          "${CXX}" -std=c++23 -fno-exceptions -fno-rtti /tmp/e.cpp -o /tmp/e && /tmp/e && echo "expected OK"
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-19.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19
 
       - name: Isolate shared dependency cache (cold start)
         if: matrix.cache == 'cold'
