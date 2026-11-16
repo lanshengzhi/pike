@@ -1,9 +1,10 @@
 # AGENTS.md — Pike Operational Playbook
 
-`pike` is a zero-debt C++23 coding-agent runtime optimized for **Agentic Ergonomics**: zero-hallucination interfaces, sub-second incremental builds, pinpoint CLI test filtering, and high-SNR failure diagnostics.
+`pike` is a zero-debt C++23 coding-agent runtime optimized for [**Agentic Ergonomics**](./docs/agents/agentic-ergonomics.md): zero-hallucination interfaces, sub-second incremental builds, pinpoint CLI test filtering, and high-SNR failure diagnostics.
 
 ## Core Documents & Tracker
 - **Domain Glossary:** [`GLOSSARY.md`](./GLOSSARY.md) (sole vocabulary authority; keep free of implementation details).
+- **Agentic Ergonomics Standard:** [`docs/agents/agentic-ergonomics.md`](./docs/agents/agentic-ergonomics.md) (six dimensions, review evidence, lifecycle gates).
 - **Architecture Decision Records:** [`docs/adr/`](./docs/adr/).
 - **Issue Tracker:** GitHub Issues via `gh` (`lanshengzhi/pike`). See [`docs/agents/issue-tracker.md`](./docs/agents/issue-tracker.md).
 - **Triage Labels:** Canonical roles to tracker labels. See [`docs/agents/triage-labels.md`](./docs/agents/triage-labels.md).
@@ -30,3 +31,4 @@ Always use `./scripts/check.sh` for low-noise, high-SNR feedback:
    - `pike_session` (Headless Core) knows nothing about `FTXUI` or terminal escape codes.
    - Frontends (`pike_frontend_cli`, `pike_frontend_tui`) communicate with `pike_session` solely via `SessionCommand` and `ReadModel` (`Base` + `Patch`).
 6. **Offline Deterministic Testing:** Drive unit and E2E tests via `MockAdapter` (`PIKE_PROVIDER=mock`) and recorded `.sse` fixtures—never require live API keys or external daemon processes in automated tests.
+7. **Agentic Ergonomics:** Follow [`docs/agents/agentic-ergonomics.md`](./docs/agents/agentic-ergonomics.md). New public concepts update `GLOSSARY.md`; hard-to-reverse decisions get an ADR; PR evidence covers the six dimensions. Never turn an emergent, cross-module property into a local coding-style rule.

@@ -4,7 +4,7 @@
 
 **pike** is a deterministic, single-threaded C++23 coding-agent runtime for Linux. It streams replies from OpenAI-compatible or Anthropic endpoints, executes workspace and MCP tools, and persists every conversation record to a branched SQLite WAL journal.
 
-It is built around **Agentic Ergonomics**: interfaces narrow enough that an agent cannot misread them, sub-second incremental builds, pinpoint test filtering, and failure output that names the exact `file:line` frame instead of burying it in a log.
+It is built around [**Agentic Ergonomics**](docs/agents/agentic-ergonomics.md): interfaces narrow enough that an agent cannot misread them, sub-second incremental builds, pinpoint test filtering, and failure output that names the exact `file:line` frame instead of burying it in a log.
 
 > **Status:** `0.1.0`. The full tracer-bullet graph (spec [#16](https://github.com/lanshengzhi/pike/issues/16), tickets #1–#15) is implemented, and CI runs the complete suite on GCC and Clang 19. CLI flags and on-disk formats may still change before 1.0.
 
@@ -395,8 +395,9 @@ docs/                  ADRs and agent-facing process docs
 
 - [AGENTS.md](AGENTS.md) — operational playbook: verification commands, engineering rules, layering.
 - [GLOSSARY.md](GLOSSARY.md) — authoritative domain vocabulary.
+- [Agentic Ergonomics standard](docs/agents/agentic-ergonomics.md) — six dimensions, review evidence, lifecycle gates.
 - [docs/adr/](docs/adr/) — architecture decision records.
-- [docs/agents/](docs/agents/) — issue tracker and triage conventions.
+- [docs/agents/](docs/agents/) — issue tracker, triage conventions, and the ergonomics standard.
 - [Spec issue #16](https://github.com/lanshengzhi/pike/issues/16) — full architecture spec and task graph.
 
 ## Limitations and non-goals

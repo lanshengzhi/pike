@@ -10,6 +10,10 @@ Pike is an autonomous coding-agent runtime for model-driven software engineering
 The closed-loop feedback cycle through which an agent edits, compiles, filters tests, and diagnoses failures with high signal-to-noise ratio.
 _Avoid_: CI pipeline, parity gate, test suite
 
+**Agentic Ergonomics**:
+The degree to which a repository lets a coding agent with only general engineering priors and the repository's public docs and tools discover its contracts, make a local and controlled change, run targeted deterministic checks, and act on structured feedback within bounded time and context, without human navigation, translation, or rescue.
+_Avoid_: agent-friendly, LLM-friendly, developer experience
+
 **Headless Core**:
 The conversation, tool orchestration, and session-state capability independent of any user interface or terminal presentation.
 _Avoid_: UI-driven runtime, mixed controller-view engine, owner facade
