@@ -285,6 +285,7 @@ TEST_CASE("OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, a
               pike::ai::ModelMessage{
                   .role = pike::ai::MessageRole::kAssistant,
                   .content = "Reading.",
+                  .blocks = {pike::ai::ThinkingBlock{.thinking = "Need the file."}},
                   .tool_calls = {pike::ai::ToolCallRef{
                       .id = "call_read",
                       .name = "read",
@@ -325,6 +326,7 @@ TEST_CASE("OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, a
 
   CHECK(messages[2]["role"].get_string() == "assistant");
   CHECK(messages[2]["content"].get_string() == "Reading.");
+  CHECK(messages[2]["reasoning_content"].get_string() == "Need the file.");
   const auto& calls = messages[2]["tool_calls"].get_array();
   REQUIRE(calls.size() == 1);
   CHECK(calls[0]["id"].get_string() == "call_read");
@@ -410,7 +412,6 @@ TEST_CASE("OpenAiCompatAdapter: router endpoints attach the stable Session Affin
 
   auto created = pike::ai::OpenAiCompatAdapter::Create(
       loop, {.base_url = server.BaseUrl() + "/v1",
-             .router = true,
              .session_affinity = "session-42"});
   REQUIRE(created.has_value());
 
@@ -419,18 +420,6 @@ TEST_CASE("OpenAiCompatAdapter: router endpoints attach the stable Session Affin
   REQUIRE(captured_requests.size() == 2);
   for (const auto& request : captured_requests) {
     CHECK(request.find("X-Magpie-Session: session-42") != std::string::npos);
-  }
-
-  SUBCASE("direct endpoints never attach the affinity header") {
-    auto direct = pike::ai::OpenAiCompatAdapter::Create(
-        loop, {.base_url = server.BaseUrl() + "/v1",
-               .router = false,
-               .session_affinity = "session-42"});
-    REQUIRE(direct.has_value());
-    const std::size_t before = captured_requests.size();
-    REQUIRE(Collect(*direct, SimpleRequest()).size() == 1);
-    REQUIRE(captured_requests.size() == before + 1);
-    CHECK(captured_requests.back().find("X-Magpie-Session") == std::string::npos);
   }
 
   SUBCASE("the active session identity can replace affinity after resume/fork") {

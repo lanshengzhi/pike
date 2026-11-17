@@ -2,7 +2,7 @@
 
 [![verification](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml/badge.svg)](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml)
 
-**pike** is a deterministic, single-threaded C++23 coding-agent runtime for Linux. It streams replies from OpenAI-compatible or Anthropic endpoints, executes workspace and MCP tools, and persists every conversation record to a branched SQLite WAL journal.
+**pike** is a deterministic, single-threaded C++23 coding-agent runtime for Linux. It streams replies through the local magpie LLM gateway, executes workspace and MCP tools, and persists every conversation record to a branched SQLite WAL journal.
 
 It is built around [**Agentic Ergonomics**](docs/agents/agentic-ergonomics.md): interfaces narrow enough that an agent cannot misread them, sub-second incremental builds, pinpoint test filtering, and failure output that names the exact `file:line` frame instead of burying it in a log.
 
@@ -12,7 +12,7 @@ It is built around [**Agentic Ergonomics**](docs/agents/agentic-ergonomics.md): 
 
 - **One thread, one reactor.** HTTP/SSE (`libcurl` `CURLM`), child processes (`pipe2` + `pidfd`), timers (`timerfd`), TTY input, and the nested QuickJS bridge all run on a single `epoll` `EventLoop`. No worker pools, mutexes, or condition variables in the core.
 - **Exception-free error spine.** Every target compiles with `-fno-exceptions -fno-rtti`; fallible operations return `pike::Result<T>` / `pike::Status` (`std::expected`) carrying a structured `ErrorCode`, optional `retry_after_ms`, and a captured source-location frame chain.
-- **Deterministic provider I/O.** An incremental, byte-boundary-invariant SSE parser feeds native OpenAI-compatible and Anthropic decoders. Recorded streams replay through the same parser in the `MockAdapter`, so a production edge case becomes a regression test without live credentials.
+- **Deterministic provider I/O.** An incremental, byte-boundary-invariant SSE parser feeds the Chat Completions decoder. Recorded streams replay through the same parser in the `MockAdapter`, so a production edge case becomes a regression test without live credentials.
 - **Workspace tools with real guards.** `read`, `write`, `edit`, `bash`, and an embedded QuickJS-ng `codemode` sandbox. `edit` applies one or more `oldText`/`newText` replacements per call, each matched against the original file and required to be unique and non-overlapping before anything is written. Paths are confined to the workspace (including symlink escapes), authorization is re-checked before every mutation, read-only tool groups run concurrently, and mutating tools stay in strict request order.
 - **MCP on both transports.** `stdio` JSON-RPC servers and Streamable-HTTP servers register their tools as `mcp__<server>__<tool>`, with a POSIX loopback OAuth flow and a credential store.
 - **Durable, branched sessions.** Records are ordered in SQLite WAL, the history is an in-memory tree, and `--resume` / `--fork` reopen or branch any earlier point without leaking sibling branches into the model context.
@@ -25,6 +25,7 @@ It is built around [**Agentic Ergonomics**](docs/agents/agentic-ergonomics.md): 
 | Requirement | Notes |
 | --- | --- |
 | Linux | Enforced at configure time (`epoll`, `pidfd`, `timerfd`, POSIX only) |
+| magpie | Online inference requires a running gateway with at least one chat model; offline mock and tests do not |
 | CMake ≥ 3.25 | Minimum declared by the project; FetchContent supplies dependencies |
 | Ninja | The verification script configures with `-G Ninja` |
 | C++23 compiler | GCC ≥ 13, or Clang ≥ 19 when using libstdc++ ([`<expected>` gate](https://github.com/lanshengzhi/pike/blob/main/.github/workflows/verify.yml)) |
@@ -56,32 +57,19 @@ There is no `install` target yet; run the binary from the build directory or cop
 ## Quick start
 
 ```bash
-# 1. Offline sanity check — the mock provider needs no key or network.
+# Configure at least one model in magpie and start its app or server:
+magpie serve
+```
+
+With magpie running, open another terminal:
+
+```bash
+# List available models and run pike.
+./build/dev/pike models
+PIKE_MODEL=provider/model ./build/dev/pike
+
+# Offline sanity check.
 PIKE_PROVIDER=mock ./build/dev/pike -p "hello"
-
-# 2. Any OpenAI-compatible endpoint (base_url must include the API version prefix,
-#    because pike appends /chat/completions).
-PIKE_PROVIDER=openai \
-PIKE_BASE_URL=http://127.0.0.1:1234/v1 \
-PIKE_MODEL=qwen3-coder \
-PIKE_API_KEY=local-key \
-./build/dev/pike
-
-# 3. Optional: a local gateway such as Magpie, which also exposes an
-#    OpenAI-compatible /v1 endpoint. PIKE_ROUTER_URL also sends
-#    X-Magpie-Session for upstream session affinity. Use a gateway key, not an
-#    upstream key.
-PIKE_PROVIDER=openai \
-PIKE_ROUTER_URL=http://127.0.0.1:3425/v1 \
-PIKE_MODEL=auto/deepseek-v4.1-flash \
-PIKE_API_KEY="$MAGPIE_GATEWAY_KEY" \
-./build/dev/pike
-
-# 4. Anthropic Messages API.
-PIKE_PROVIDER=anthropic \
-ANTHROPIC_API_KEY=sk-ant-... \
-ANTHROPIC_MODEL=claude-sonnet-4-5 \
-./build/dev/pike
 ```
 
 `pike` with both stdin and stdout attached to terminals starts the TUI. If either stream is redirected, a prompt runs in print mode automatically; without a prompt the CLI prints help instead of blocking a pipeline.
@@ -93,7 +81,7 @@ ANTHROPIC_MODEL=claude-sonnet-4-5 \
 | `pike` | Interactive TUI (TTY) or help text (non-TTY) |
 | `pike "prompt"` | TUI with the prompt pre-filled, or print mode when a stream is redirected |
 | `pike -p, --print "prompt"` | Run one or more prompts, write the final assistant text to stdout, exit |
-| `pike models` | List configured model endpoints |
+| `pike models` | List chat model IDs available from magpie |
 | `pike sessions` | List persisted sessions (read-only; never creates the database) |
 | `-h, --help` | Help |
 | `-v, --version` | Version |
@@ -176,59 +164,21 @@ before the next model request. Reactive `ContextLengthExceeded` recovery still
 runs afterwards and forces progress when the heuristic considers everything
 recent. Unknown windows never trigger proactive compaction.
 
-### Providers
+### Magpie gateway
 
-`PIKE_PROVIDER` is required and selects the startup provider mode:
+pike discovers magpie on `127.0.0.1:3425`, using the port in
+`$XDG_CONFIG_HOME/magpie/settings.json` when configured. It verifies
+`/api/hello` and reads the chat models and their capabilities from
+`/v1/models` when the process starts. Set `PIKE_MODEL` to select an available
+model; otherwise the first model is selected. The TUI `/model` selector uses
+that startup catalog. Restart pike after changing magpie's model list. Pike
+uses the highest recognized reasoning level as a ceiling; it does not check
+whether intermediate levels appear in the model's advertised list.
 
-- `mock` — deterministic offline adapter (canned reply, recorded SSE, or scripted failure).
-- `openai` — builds an in-process Model Runtime over every catalog endpoint. Each OpenAI-compatible endpoint appends `/chat/completions` to `base_url` and sends `Authorization: Bearer <key>` when a key is set. With `router: true`, requests also carry `X-Magpie-Session: <session-id>` for upstream session affinity. When `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL` are also set, the same runtime registers that Anthropic endpoint too.
-- `anthropic` — native Messages API streaming. Configured through environment variables (`PIKE_API_KEY` / `ANTHROPIC_API_KEY`, `PIKE_MODEL` / `ANTHROPIC_MODEL`, optional `PIKE_BASE_URL` / `ANTHROPIC_BASE_URL`); it does not read `models.json`.
-
-The TUI `/model` command validates the id against the Model Runtime and routes subsequent requests to that model's endpoint and provider. A model id that is not configured is rejected instead of being sent to the previous endpoint.
-
-### `models.json`
-
-Location: `$XDG_CONFIG_HOME/pike/models.json` (default `~/.config/pike/models.json`). Unknown keys are ignored; a missing file is not an error.
-
-```json
-{
-  "default_model": "local-router",
-  "models": [
-    {
-      "id": "local-router",
-      "base_url": "http://127.0.0.1:1234/v1",
-      "router": true,
-      "api_key_env": "PIKE_API_KEY",
-      "context_window": 128000,
-      "max_output": 16384,
-      "reasoning": "high"
-    },
-    {
-      "id": "gpt-4o-mini",
-      "base_url": "https://api.openai.com/v1",
-      "api_key_env": "OPENAI_API_KEY"
-    },
-    {
-      "id": "claude-sonnet",
-      "api": "anthropic",
-      "base_url": "https://api.anthropic.com",
-      "api_key_env": "ANTHROPIC_API_KEY",
-      "context_window": 200000,
-      "max_output": 64000,
-      "reasoning": "high"
-    }
-  ]
-}
-```
-
-- `id` and `base_url` are required.
-- `api` is `openai` (default) or `anthropic`; `provider` is accepted as an alias.
-- `router: true` marks an OpenAI-compatible routing gateway: requests also carry `X-Magpie-Session: <session-id>` so the gateway can keep one upstream session. Use it for Magpie or any gateway with the same affinity header.
-- `context_window` / `max_output` describe the model limits exposed to session compaction.
-- `reasoning` is the highest supported unified thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), and `thinking_format` optionally overrides the wire mapping (`openai_effort` or `anthropic_budget`).
-- Use `api_key_env` to read a key from the environment, or `api_key` to inline one.
-- `PIKE_BASE_URL` / `PIKE_ROUTER_URL` inject additional endpoints at load time; `PIKE_MODEL` sets the default model and wins over `default_model`.
-- Check the result with `pike models` (the default endpoint is marked with `*`).
+`PIKE_MAGPIE_URL` overrides the gateway origin (without `/v1`). For a remote
+magpie gateway, set `PIKE_MAGPIE_KEY` to a gateway key. The default local key
+is `magpie-pike`; pike sends its session ID to magpie for routing affinity.
+The offline `PIKE_PROVIDER=mock` remains available for tests.
 
 ### `mcp.json`
 
@@ -272,15 +222,10 @@ Location: `$XDG_CONFIG_HOME/pike/mcp.json`, or the path in `PIKE_MCP_CONFIG` (a 
 
 | Variable | Purpose |
 | --- | --- |
-| `PIKE_PROVIDER` | `mock`, `openai`, or `anthropic` (required) |
-| `PIKE_MODEL` | Default model id |
-| `PIKE_API_KEY` | Bearer key for `openai`; fallback key for `anthropic` |
-| `PIKE_BASE_URL` | Direct OpenAI-compatible base URL, or Anthropic base URL override |
-| `PIKE_ROUTER_URL` | Register a router endpoint (`router: true` semantics) |
-| `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL` | Anthropic fallbacks; with `PIKE_PROVIDER=openai`, a complete key+model pair also registers an Anthropic route alongside the catalog |
-| `PIKE_THINKING_MAX` / `PIKE_REASONING_MAX` | Highest unified thinking level advertised for env-discovered endpoints (`off` by default) |
-| `PIKE_THINKING_DOWNGRADE` | `1` clamps an unsupported level to the model ceiling; `0` rejects it |
-| `PIKE_CONTEXT_WINDOW`, `PIKE_MAX_OUTPUT` | Model limits for the explicit `PIKE_PROVIDER=anthropic` route |
+| `PIKE_PROVIDER` | `magpie` (default) or `mock` |
+| `PIKE_MODEL` | Default magpie model ID |
+| `PIKE_MAGPIE_URL` | Gateway origin override, without `/v1` |
+| `PIKE_MAGPIE_KEY` | Gateway key (default: `magpie-pike`) |
 | `PIKE_WORKSPACE` | Workspace root for tools (default: current directory) |
 | `PIKE_MCP_CONFIG` | Explicit `mcp.json` path |
 | `PIKE_MCP_CREDENTIALS` | MCP credential store path |
@@ -289,7 +234,6 @@ Location: `$XDG_CONFIG_HOME/pike/mcp.json`, or the path in `PIKE_MCP_CONFIG` (a 
 | `PIKE_RECOVERY_MAX_RETRIES` | Print mode: retry budget after the first attempt (default `4`; `0` disables retries) |
 | `PIKE_MOCK_SSE` | Replay one recorded `.sse` file |
 | `PIKE_MOCK_SSE_DIR` | Replay `turn-0.sse`, `turn-1.sse`, … as successive model turns |
-| `PIKE_MOCK_FORMAT` | Fixture dialect: `openai` (default) or `anthropic` |
 | `PIKE_MOCK_ERROR` | Script a terminal failure, e.g. `RateLimited:slow down` |
 | `PIKE_MOCK_CAPTURE_DIR` | Write every mock request to `request-<n>.json` for assertions |
 | `PIKE_BUILD_DIR`, `PIKE_BUILD_TYPE` | Build directory and type used by `scripts/check.sh` |
@@ -298,7 +242,6 @@ Location: `$XDG_CONFIG_HOME/pike/mcp.json`, or the path in `PIKE_MCP_CONFIG` (a 
 
 | Path | Contents |
 | --- | --- |
-| `$XDG_CONFIG_HOME/pike/models.json` | Model catalog |
 | `$XDG_CONFIG_HOME/pike/mcp.json` | MCP server definitions |
 | `$XDG_DATA_HOME/pike/sessions.db` | SQLite WAL session journal |
 | `$XDG_STATE_HOME/pike/mcp-credentials.json` | OAuth tokens for MCP servers |
@@ -314,7 +257,7 @@ pike is a strict acyclic DAG. The Headless Core knows nothing about terminals, a
 | Target | Responsibility |
 | --- | --- |
 | `pike_support` | `Result<T>` / `Status` error spine, `epoll` `EventLoop`, timers, subprocesses, `libcurl` multi-socket transport |
-| `pike_ai` | Product-neutral inference types, SSE parser, OpenAI-compatible and Anthropic adapters, model catalog, mock adapter, trace recorder |
+| `pike_ai` | Product-neutral inference types, SSE parser, magpie gateway client, model catalog, mock adapter, trace recorder |
 | `pike_tools` | Five-stage Tool Pipeline, built-in workspace tools, QuickJS codemode sandbox, MCP clients and OAuth |
 | `pike_session` | Conversation records, branched history, context compiler, turn engine, recovery and compaction, SQLite journal, session coordinator, Read Model |
 | `pike_frontend_cli` | Argument parsing, `models` / `sessions` commands, print mode |
@@ -361,14 +304,14 @@ One message is delivered per boundary (steering first). Injected messages become
 
 The suite is fully offline. It uses the mock adapter, recorded SSE fixtures, real POSIX pipes/processes, loopback sockets, a headless PTY, and deterministic fake MCP servers (`pike_fake_mcp_server`, `pike_fake_mcp_http_server`). CI runs the complete suite three times in a row on GCC and Clang 19, plus a cold-cache leg that simulates a fresh clone.
 
-Live provider checks are separate and optional: they need real credentials or a local gateway, spend real quota, and are never part of `check.sh`. Use print mode with a temporary `PIKE_SESSION_DB`, workspace, and gateway key to exercise real streaming, tools, resume, and compaction without touching normal sessions.
+Live magpie gateway checks are separate and optional: they may spend real quota and are never part of `check.sh`. Use print mode with a temporary `PIKE_SESSION_DB` and workspace to exercise real streaming, tools, resume, and compaction without touching normal sessions; set a gateway key if the gateway requires one.
 
 Record a live stream and turn it into a fixture:
 
 ```bash
-# with the provider's env already configured
-PIKE_PROVIDER=anthropic PIKE_TRACE=/tmp/session.sse ./build/dev/pike -p "diagnose this"
-PIKE_PROVIDER=mock PIKE_MOCK_FORMAT=anthropic PIKE_MOCK_SSE=/tmp/session.sse \
+# with magpie running and a model configured
+PIKE_TRACE=/tmp/session.sse ./build/dev/pike -p "diagnose this"
+PIKE_PROVIDER=mock PIKE_MOCK_SSE=/tmp/session.sse \
   ./build/dev/pike -p "replay"
 ```
 
@@ -404,8 +347,8 @@ docs/                  ADRs and agent-facing process docs
 
 - **Linux only.** Windows and macOS are out of scope; the core targets `epoll` and POSIX primitives directly.
 - **No packaging.** No `install` rules, containers, or release artifacts yet.
-- **Configured model APIs only.** `/model` routes among configured OpenAI-compatible and Anthropic endpoints; other provider protocols are not implemented.
-- **Proactive compaction needs model metadata.** Model Runtime populates `context_window_tokens` when the selected endpoint declares it; unknown windows fall back to `ContextLengthExceeded` recovery. `reserve_tokens`, `keep_recent_tokens`, and the token estimator remain configurable through `CompactionPlanner::Config`.
+- **Startup model snapshot.** `/model` uses magpie's catalog as it stood when pike started; restart after changing available models.
+- **Proactive compaction needs model metadata.** Model Runtime populates `context_window_tokens` when magpie's catalog supplies a window for the selected model; unknown windows fall back to `ContextLengthExceeded` recovery. `reserve_tokens`, `keep_recent_tokens`, and the token estimator remain configurable through `CompactionPlanner::Config`.
 - **Minimal session management.** `pike sessions` lists only; there is no delete, rename, or export command.
 - **Process-local input history.** `↑`/`↓` walk the prompts submitted in the current process; history is not persisted across restarts.
 - **Minimal queue display.** Enter submits Steering messages and Alt+Enter submits Follow-Up messages; queued-message review and Alt+Up restoration are not implemented yet.

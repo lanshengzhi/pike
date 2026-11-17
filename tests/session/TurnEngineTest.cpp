@@ -2,7 +2,6 @@
 
 #include <glaze/glaze.hpp>
 
-#include <pike/ai/AnthropicAdapter.hpp>
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/session/ConversationHistory.hpp>
 #include <pike/session/TurnEngine.hpp>
@@ -370,29 +369,15 @@ TEST_CASE("TurnEngine: extended-thinking tool history retains signature for Anth
   CHECK(tool_result.tool_use_id == "toolu_01Mock");
   CHECK(tool_result.tool_call_id == "toolu_01Mock");
 
-  // The next Anthropic request replays the signed thinking block verbatim and
-  // answers the tool_use with a tool_result block in the same round trip.
   REQUIRE(adapter.Requests().size() == 2);
-  const auto payload = pike::ai::SerializeAnthropicRequest(adapter.Requests()[1]);
-  REQUIRE(payload.has_value());
-  glz::generic wire{};
-  REQUIRE(!static_cast<bool>(glz::read_json(wire, *payload)));
-  const auto& messages = wire["messages"].get_array();
+  const auto& messages = adapter.Requests()[1].messages;
   REQUIRE(messages.size() == 3);
-  const auto& wire_blocks = messages[1]["content"].get_array();
-  REQUIRE(wire_blocks.size() == 3);
-  CHECK(wire_blocks[0]["type"].get_string() == "thinking");
-  CHECK(wire_blocks[0]["thinking"].get_string() == "Let me check. ");
-  CHECK(wire_blocks[0]["signature"].get_string() == "SigMock123");
-  CHECK(wire_blocks[1]["type"].get_string() == "text");
-  CHECK(wire_blocks[1]["text"].get_string() == "Checking. ");
-  CHECK(wire_blocks[2]["type"].get_string() == "tool_use");
-  CHECK(wire_blocks[2]["id"].get_string() == "toolu_01Mock");
-  CHECK(wire_blocks[2]["name"].get_string() == "bash");
-  const auto& wire_result = messages[2]["content"].get_array();
-  REQUIRE(wire_result.size() == 1);
-  CHECK(wire_result[0]["type"].get_string() == "tool_result");
-  CHECK(wire_result[0]["tool_use_id"].get_string() == "toolu_01Mock");
+  REQUIRE(messages[1].blocks.size() == 3);
+  const auto* replayed = std::get_if<pike::ai::ThinkingBlock>(&messages[1].blocks[0]);
+  REQUIRE(replayed != nullptr);
+  CHECK(replayed->thinking == "Let me check. ");
+  CHECK(replayed->signature == "SigMock123");
+  CHECK(messages[2].tool_call_id == "toolu_01Mock");
 }
 
 TEST_CASE("TurnEngine: structural history runs compile only the active branch lineage") {

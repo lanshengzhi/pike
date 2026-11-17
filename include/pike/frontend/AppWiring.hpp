@@ -11,7 +11,7 @@
 // Header-only so both frontend targets share one source without introducing
 // a link dependency between them.
 
-#include "pike/ai/AnthropicAdapter.hpp"
+#include "pike/ai/MagpieCatalog.hpp"
 #include "pike/ai/Catalog.hpp"
 #include "pike/ai/HttpTransport.hpp"
 #include "pike/ai/ModelRuntime.hpp"
@@ -42,73 +42,17 @@
 
 namespace pike::frontend {
 
-[[nodiscard]] inline pike::Result<pike::ai::ThinkingCapability>
-ThinkingCapabilityFromEnv(pike::ai::ModelApi api) {
-  pike::ai::ThinkingCapability capability;
-  const char* level_name = std::getenv("PIKE_THINKING_MAX");
-  if (level_name == nullptr || level_name[0] == '\0') {
-    level_name = std::getenv("PIKE_REASONING_MAX");
-  }
-  if (level_name != nullptr && level_name[0] != '\0') {
-    const auto level = pike::ai::ParseThinkingLevel(level_name);
-    if (!level.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        std::string{"Unknown PIKE_THINKING_MAX value: '"} +
-                            level_name + "'");
-    }
-    capability.max_level = *level;
-    if (*level != pike::ai::ThinkingLevel::kOff) {
-      capability.wire_format =
-          api == pike::ai::ModelApi::kAnthropic
-              ? pike::ai::ThinkingWireFormat::kAnthropicBudget
-              : pike::ai::ThinkingWireFormat::kOpenAiEffort;
-    }
-  }
-  if (const char* downgrade = std::getenv("PIKE_THINKING_DOWNGRADE");
-      downgrade != nullptr && downgrade[0] != '\0') {
-    const std::string_view value{downgrade};
-    if (value == "0" || value == "false" || value == "off") {
-      capability.allow_downgrade = false;
-    } else if (value == "1" || value == "true" || value == "on") {
-      capability.allow_downgrade = true;
-    } else {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        std::string{"Unknown PIKE_THINKING_DOWNGRADE value: '"} +
-                            downgrade + "'");
-    }
-  }
-  return capability;
-}
-
-[[nodiscard]] inline pike::Result<std::int64_t> EnvByteLimit(
-    const char* name) {
-  const char* value = std::getenv(name);
-  if (value == nullptr || value[0] == '\0') {
-    return std::int64_t{0};
-  }
-  errno = 0;
-  char* end = nullptr;
-  const long long parsed = std::strtoll(value, &end, 10);
-  if (errno != 0 || end == value || *end != '\0' || parsed < 0) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      std::string{"Invalid "} + name +
-                          " (expected a non-negative integer)");
-  }
-  return static_cast<std::int64_t>(parsed);
-}
-
 [[nodiscard]] inline pike::Result<std::unique_ptr<pike::ai::ModelRuntime>>
 BuildRuntimeAdapter(pike::EventLoop& loop,
                     std::unique_ptr<pike::ai::HttpTransport>& transport,
-                    pike::ai::ModelRuntimeConfig config) {
+                    const pike::ai::Catalog& catalog) {
   auto created_transport = pike::ai::HttpTransport::Create(loop);
   if (!created_transport.has_value()) {
     return std::unexpected(created_transport.error());
   }
   transport =
       std::make_unique<pike::ai::HttpTransport>(std::move(*created_transport));
-  auto runtime = pike::ai::ModelRuntime::Create(loop, *transport,
-                                                std::move(config));
+  auto runtime = pike::ai::ModelRuntime::Create(loop, *transport, catalog);
   if (!runtime.has_value()) {
     return std::unexpected(runtime.error());
   }
@@ -128,134 +72,38 @@ struct ProviderBundle {
   std::vector<std::string> model_ids{};
 };
 
-// Selects the adapter from PIKE_PROVIDER (mock, openai, anthropic) and any
-// provider-specific env configuration.
+// Production inference uses the magpie gateway; mock remains available for tests.
 [[nodiscard]] inline pike::Result<ProviderBundle> BuildProvider(
     pike::EventLoop& loop) {
   ProviderBundle bundle;
-  const char* provider_env = std::getenv("PIKE_PROVIDER");
-  const std::string_view provider =
-      provider_env != nullptr ? std::string_view{provider_env}
-                              : std::string_view{};
-  bundle.provider = std::string{provider};
-
-  if (provider == "mock") {
+  const char* provider = std::getenv("PIKE_PROVIDER");
+  if (provider != nullptr && std::string_view{provider} == "mock") {
     auto script = pike::ai::MockScriptFromEnv();
-    if (!script.has_value()) {
-      return std::unexpected(script.error());
-    }
+    if (!script) return std::unexpected(script.error());
     bundle.adapter = std::make_unique<pike::ai::MockAdapter>(std::move(*script));
+    bundle.provider = "mock";
     bundle.model_ids.push_back("mock");
     return bundle;
   }
-
-  if (provider == "openai") {
-    auto catalog = pike::ai::LoadCatalog();
-    if (!catalog.has_value()) {
-      return std::unexpected(catalog.error());
-    }
-    const pike::ai::ModelEndpoint* endpoint =
-        pike::ai::ResolveEndpoint(*catalog, {});
-    if (endpoint == nullptr) {
-      return pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "PIKE_PROVIDER=openai but no model endpoint is configured (set "
-          "PIKE_BASE_URL or add entries to $XDG_CONFIG_HOME/pike/models.json)");
-    }
-    auto adapter = BuildRuntimeAdapter(
-        loop, bundle.transport,
-        pike::ai::RuntimeConfigFromCatalog(*catalog));
-    if (!adapter.has_value()) {
-      return std::unexpected(adapter.error());
-    }
-    bundle.model = std::string{(*adapter)->ActiveModel()};
-    for (const pike::ai::ModelInfo& model : (*adapter)->Models()) {
-      bundle.model_ids.push_back(model.id);
-    }
-    bundle.adapter = std::move(*adapter);
-    return bundle;
-  }
-
-  if (provider == "anthropic") {
-    const char* key = std::getenv("PIKE_API_KEY");
-    if (key == nullptr || *key == '\0') {
-      key = std::getenv("ANTHROPIC_API_KEY");
-    }
-    if (key == nullptr || *key == '\0') {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "PIKE_PROVIDER=anthropic requires PIKE_API_KEY or "
-                        "ANTHROPIC_API_KEY");
-    }
-    const char* model_env = std::getenv("PIKE_MODEL");
-    if (model_env == nullptr || *model_env == '\0') {
-      model_env = std::getenv("ANTHROPIC_MODEL");
-    }
-    if (model_env == nullptr || *model_env == '\0') {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "PIKE_PROVIDER=anthropic requires PIKE_MODEL or "
-                        "ANTHROPIC_MODEL");
-    }
-    bundle.model = model_env;
-    bundle.model_ids.push_back(bundle.model);
-
-    std::string base_url{"https://api.anthropic.com"};
-    if (const char* base = std::getenv("PIKE_BASE_URL");
-        base != nullptr && *base != '\0') {
-      base_url = base;
-    } else if (const char* base = std::getenv("ANTHROPIC_BASE_URL");
-               base != nullptr && *base != '\0') {
-      base_url = base;
-    }
-    auto thinking = ThinkingCapabilityFromEnv(pike::ai::ModelApi::kAnthropic);
-    if (!thinking.has_value()) {
-      return std::unexpected(thinking.error());
-    }
-    auto context_window = EnvByteLimit("PIKE_CONTEXT_WINDOW");
-    if (!context_window.has_value()) {
-      return std::unexpected(context_window.error());
-    }
-    auto max_output = EnvByteLimit("PIKE_MAX_OUTPUT");
-    if (!max_output.has_value()) {
-      return std::unexpected(max_output.error());
-    }
-    std::string auth_ref = "PIKE_API_KEY";
-    const char* pike_key = std::getenv("PIKE_API_KEY");
-    if ((pike_key == nullptr || pike_key[0] == '\0') &&
-        std::getenv("ANTHROPIC_API_KEY") != nullptr) {
-      auth_ref = "ANTHROPIC_API_KEY";
-    }
-    pike::ai::ModelRuntimeConfig runtime_config;
-    runtime_config.default_model = bundle.model;
-    runtime_config.routes.push_back(pike::ai::ModelRouteConfig{
-        .model =
-            pike::ai::ModelInfo{
-                .id = bundle.model,
-                .api = pike::ai::ModelApi::kAnthropic,
-                .endpoint = std::move(base_url),
-                .auth_ref = std::move(auth_ref),
-                .context_window = *context_window,
-                .max_output = *max_output,
-                .thinking = *thinking,
-            },
-        .api_key = key,
-    });
-    auto adapter =
-        BuildRuntimeAdapter(loop, bundle.transport, std::move(runtime_config));
-    if (!adapter.has_value()) {
-      return std::unexpected(adapter.error());
-    }
-    bundle.adapter = std::move(*adapter);
-    return bundle;
-  }
-
-  if (provider.empty()) {
+  if (provider != nullptr && *provider != '\0' && std::string_view{provider} != "magpie")
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "PIKE_PROVIDER is required to select an adapter (this "
-                      "build supports: mock, openai, anthropic)");
-  }
-  return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                    "unsupported PIKE_PROVIDER '" + std::string{provider} +
-                        "' (this build supports: mock, openai, anthropic)");
+                      "PIKE_PROVIDER must be magpie or mock");
+  auto catalog = pike::ai::LoadMagpieCatalog(loop);
+  if (!catalog) return std::unexpected(catalog.error());
+  if (catalog->models.empty())
+    return pike::Fail(pike::ErrorCode::kNotFound,
+                      "Magpie has no chat models; add a provider in magpie");
+  if (!pike::ai::ResolveModel(*catalog, catalog->default_model))
+    return pike::Fail(pike::ErrorCode::kNotFound,
+                      "Model '" + catalog->default_model +
+                          "' is not available in magpie; run pike models");
+  auto adapter = BuildRuntimeAdapter(loop, bundle.transport, *catalog);
+  if (!adapter) return std::unexpected(adapter.error());
+  bundle.provider = "magpie";
+  bundle.model = std::string{(*adapter)->ActiveModel()};
+  for (const auto& model : (*adapter)->Models()) bundle.model_ids.push_back(model.id);
+  bundle.adapter = std::move(*adapter);
+  return bundle;
 }
 
 // Built-in tools execute inside the workspace: PIKE_WORKSPACE when set,

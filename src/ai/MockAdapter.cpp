@@ -1,6 +1,5 @@
 #include "pike/ai/MockAdapter.hpp"
 
-#include "pike/ai/AnthropicStreamDecoder.hpp"
 #include "pike/ai/OpenAiStreamDecoder.hpp"
 #include "pike/ai/SseParser.hpp"
 
@@ -206,8 +205,7 @@ Result<void> MockAdapter::Stream(const InferenceRequest& request,
   // Single-turn script described by the flat fields.
   MockTurn turn{.sse_replay = script_.sse_replay,
                 .events = script_.events,
-                .terminal_error = script_.terminal_error,
-                .format = script_.format};
+                .terminal_error = script_.terminal_error};
   return StreamOne(turn, on_event);
 }
 
@@ -219,9 +217,7 @@ Result<void> MockAdapter::StreamOne(const MockTurn& turn, EventCallback& on_even
 
   if (!turn.sse_replay.empty()) {
     const Result<std::size_t> replayed =
-        turn.format == MockStreamFormat::kAnthropic
-            ? ReplayRecordedSse<AnthropicStreamDecoder>(turn.sse_replay, on_event)
-            : ReplayRecordedSse<OpenAiStreamDecoder>(turn.sse_replay, on_event);
+        ReplayRecordedSse<OpenAiStreamDecoder>(turn.sse_replay, on_event);
     PIKE_TRY(replayed);
     emitted = *replayed;
   } else {
@@ -266,13 +262,6 @@ Result<MockScript> MockScriptFromEnv() {
         MakeError(code, message.empty() ? "mock adapter scripted failure" : std::move(message));
   }
 
-  if (const char* format = std::getenv("PIKE_MOCK_FORMAT"); format != nullptr) {
-    const std::string_view value{format};
-    if (value == "openai") script.format = MockStreamFormat::kOpenAi;
-    else if (value == "anthropic") script.format = MockStreamFormat::kAnthropic;
-    else return Fail(ErrorCode::kInvalidArgument, "Unknown PIKE_MOCK_FORMAT: " + std::string{value});
-  }
-
   const char* turn_dir = std::getenv("PIKE_MOCK_SSE_DIR");
   const char* single_fixture = std::getenv("PIKE_MOCK_SSE");
   if (turn_dir != nullptr && single_fixture != nullptr) {
@@ -290,7 +279,7 @@ Result<MockScript> MockScriptFromEnv() {
         break;
       }
       PIKE_ASSIGN_OR_RETURN(std::string bytes, ReadFile(path.c_str()));
-      script.turns.push_back(MockTurn{.sse_replay = std::move(bytes), .format = script.format});
+      script.turns.push_back(MockTurn{.sse_replay = std::move(bytes)});
     }
     if (script.turns.empty()) {
       return Fail(ErrorCode::kInvalidArgument,

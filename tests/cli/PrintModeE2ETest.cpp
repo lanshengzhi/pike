@@ -22,9 +22,7 @@ namespace {
 
 std::string HelloFixturePath() { return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse"; }
 
-std::string AnthropicFixturePath() {
-  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_anthropic_hello.sse";
-}
+
 
 }  // namespace
 
@@ -79,13 +77,7 @@ TEST_CASE("Print mode E2E: provider selection is explicit") {
     const RunResult result =
         RunPike({"--print", "hi"}, {"PIKE_PROVIDER=bogus"});
     CHECK(result.exit_code != 0);
-    CHECK(result.stderr_text.find("bogus") != std::string::npos);
-    CHECK(result.stderr_text.find("PIKE_PROVIDER") != std::string::npos);
-  }
-
-  SUBCASE("missing provider is rejected") {
-    const RunResult result = RunPike({"--print", "hi"}, {});
-    CHECK(result.exit_code != 0);
+    CHECK(result.stderr_text.find("magpie") != std::string::npos);
     CHECK(result.stderr_text.find("PIKE_PROVIDER") != std::string::npos);
   }
 
@@ -112,37 +104,6 @@ TEST_CASE("Print mode E2E: provider selection is explicit") {
   }
 }
 
-TEST_CASE("Print mode E2E: recorded Anthropic streams replay through the mock adapter") {
-  const RunResult result =
-      RunPike({"--print", "weather in Paris?"},
-              {"PIKE_PROVIDER=mock", "PIKE_MOCK_FORMAT=anthropic",
-               "PIKE_MOCK_SSE=" + AnthropicFixturePath()});
-
-  CHECK(result.exit_code == 0);
-  // Only the final assistant turn reaches stdout; deltas from earlier turns
-  // are still observed internally but never leak into text print output.
-  CHECK(result.stdout_text == "Hello from Anthropic.\n");
-  CHECK(result.stderr_text.empty());
-}
-
-TEST_CASE("Print mode E2E: anthropic provider validates its configuration") {
-  SUBCASE("missing API key is a configuration error") {
-    const RunResult result =
-        RunPike({"--print", "hi"}, {"PIKE_PROVIDER=anthropic"});
-    CHECK(result.exit_code == 2);
-    CHECK(result.stdout_text.empty());
-    CHECK(result.stderr_text.find("PIKE_API_KEY") != std::string::npos);
-  }
-
-  SUBCASE("missing model is a configuration error") {
-    const RunResult result = RunPike({"--print", "hi"},
-                                     {"PIKE_PROVIDER=anthropic",
-                                      "PIKE_API_KEY=test-key"});
-    CHECK(result.exit_code == 2);
-    CHECK(result.stdout_text.empty());
-    CHECK(result.stderr_text.find("PIKE_MODEL") != std::string::npos);
-  }
-}
 
 namespace {
 

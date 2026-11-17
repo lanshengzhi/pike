@@ -67,12 +67,11 @@ target_link_libraries(pike_support
 add_library(pike_ai STATIC
   src/ai/SseParser.cpp
   src/ai/OpenAiStreamDecoder.cpp
-  src/ai/AnthropicStreamDecoder.cpp
-  src/ai/AnthropicAdapter.cpp
   src/ai/MockAdapter.cpp
   src/ai/TraceRecorder.cpp
   src/ai/HttpTransport.cpp
   src/ai/Catalog.cpp
+  src/ai/MagpieCatalog.cpp
   src/ai/ModelRuntime.cpp
   src/ai/OpenAiCompatAdapter.cpp
 )
@@ -220,12 +219,10 @@ add_executable(pike_tests
   tests/cli/ModelsCommandE2ETest.cpp
   tests/ai/SseParserTest.cpp
   tests/ai/OpenAiStreamDecoderTest.cpp
-  tests/ai/AnthropicStreamDecoderTest.cpp
-  tests/ai/AnthropicAdapterTest.cpp
   tests/ai/MockAdapterTest.cpp
   tests/ai/TraceRecorderTest.cpp
   tests/ai/HttpTransportTest.cpp
-  tests/ai/CatalogTest.cpp
+  tests/ai/MagpieCatalogTest.cpp
   tests/ai/ModelRuntimeTest.cpp
   tests/ai/OpenAiCompatAdapterTest.cpp
   tests/session/ContextCompilerTest.cpp

@@ -21,13 +21,6 @@ enum class ThinkingLevel : std::uint8_t {
   kMax,
 };
 
-// How an adapter expresses a non-off thinking level on the wire.
-enum class ThinkingWireFormat : std::uint8_t {
-  kNone = 0,        // No provider parameter; capability is informational.
-  kOpenAiEffort,    // Chat Completions "reasoning_effort".
-  kAnthropicBudget,  // Messages API "thinking.budget_tokens".
-};
-
 [[nodiscard]] constexpr std::string_view ThinkingLevelName(
     ThinkingLevel level) noexcept {
   switch (level) {
@@ -110,41 +103,6 @@ inline bool EqualsIgnoreCase(std::string_view lhs,
                  static_cast<std::uint8_t>(ceiling)
              ? requested
              : ceiling;
-}
-
-[[nodiscard]] constexpr std::string_view ThinkingWireFormatName(
-    ThinkingWireFormat format) noexcept {
-  switch (format) {
-    case ThinkingWireFormat::kNone:
-      return "none";
-    case ThinkingWireFormat::kOpenAiEffort:
-      return "openai_effort";
-    case ThinkingWireFormat::kAnthropicBudget:
-      return "anthropic_budget";
-  }
-  return "none";
-}
-
-[[nodiscard]] inline std::optional<ThinkingWireFormat> ParseThinkingWireFormat(
-    std::string_view name) noexcept {
-  using thinking_detail::EqualsIgnoreCase;
-  if (EqualsIgnoreCase(name, "none") || EqualsIgnoreCase(name, "off")) {
-    return ThinkingWireFormat::kNone;
-  }
-  if (EqualsIgnoreCase(name, "openai") ||
-      EqualsIgnoreCase(name, "openai_effort") ||
-      EqualsIgnoreCase(name, "openai_reasoning_effort") ||
-      EqualsIgnoreCase(name, "reasoning_effort")) {
-    return ThinkingWireFormat::kOpenAiEffort;
-  }
-  if (EqualsIgnoreCase(name, "anthropic") ||
-      EqualsIgnoreCase(name, "anthropic_budget") ||
-      EqualsIgnoreCase(name, "anthropic_thinking_budget") ||
-      EqualsIgnoreCase(name, "thinking_budget") ||
-      EqualsIgnoreCase(name, "budget_tokens")) {
-    return ThinkingWireFormat::kAnthropicBudget;
-  }
-  return std::nullopt;
 }
 
 }  // namespace pike::ai

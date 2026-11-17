@@ -15,7 +15,6 @@ namespace {
 using pike::ai::FinishReason;
 using pike::ai::MockAdapter;
 using pike::ai::MockScript;
-using pike::ai::MockStreamFormat;
 using pike::ai::ReasoningDelta;
 using pike::ai::StreamEvent;
 using pike::ai::StreamFinished;
@@ -108,46 +107,6 @@ TEST_CASE("MockAdapter: replayed recorded SSE normalizes to StreamEvents") {
   }
 }
 
-TEST_CASE("MockAdapter: recorded Anthropic SSE replays through the Anthropic decoder") {
-  const auto fixture = ReadFixture("mock_anthropic_tools.sse");
-  REQUIRE(fixture.has_value());
-
-  MockScript script;
-  script.sse_replay = *fixture;
-  script.format = MockStreamFormat::kAnthropic;
-  MockAdapter adapter{std::move(script)};
-
-  std::vector<StreamEvent> events;
-  const auto st = adapter.Stream({}, [&events](const StreamEvent& ev) {
-    events.push_back(ev);
-  });
-
-  REQUIRE(st.has_value());
-  const std::vector<StreamEvent> expected{
-      Usage{.prompt_tokens = 25, .completion_tokens = 1, .total_tokens = 26},
-      ReasoningDelta{.text = "Let me "},
-      ReasoningDelta{.text = "check the weather."},
-      ThinkingSignature{.signature = "SigMock123"},
-      TextDelta{.text = "I'll check "},
-      TextDelta{.text = "the weather."},
-      ToolCallDelta{.index = 2, .id = "toolu_01Mock", .name = "get_weather"},
-      ToolCallDelta{.index = 2, .arguments_fragment = "{\"city\":"},
-      ToolCallDelta{.index = 2, .arguments_fragment = "\"Paris\"}"},
-      ToolCallDelta{.index = 3, .id = "toolu_02Mock", .name = "get_time"},
-      ToolCallDelta{.index = 3, .arguments_fragment = "{\"tz\":"},
-      ToolCallDelta{.index = 3, .arguments_fragment = "\"UTC\"}"},
-      ToolCall{.index = 2, .id = "toolu_01Mock", .name = "get_weather", .arguments = "{\"city\":\"Paris\"}"},
-      ToolCall{.index = 3, .id = "toolu_02Mock", .name = "get_time", .arguments = "{\"tz\":\"UTC\"}"},
-      StreamFinished{.reason = FinishReason::kToolCalls},
-      Usage{.prompt_tokens = 25, .completion_tokens = 89, .total_tokens = 114},
-  };
-  REQUIRE(events.size() == expected.size());
-  for (std::size_t i = 0; i < events.size(); ++i) {
-    CAPTURE(i);
-    CHECK(events[i] == expected[i]);
-  }
-}
-
 TEST_CASE("MockAdapter: OpenAI remains the default replay format") {
   const auto fixture = ReadFixture("mock_openai_hello.sse");
   REQUIRE(fixture.has_value());
@@ -171,39 +130,6 @@ TEST_CASE("MockAdapter: OpenAI remains the default replay format") {
   for (std::size_t i = 0; i < events.size(); ++i) {
     CAPTURE(i);
     CHECK(events[i] == expected[i]);
-  }
-}
-
-TEST_CASE("MockScriptFromEnv: PIKE_MOCK_FORMAT selects the replay decoder") {
-  EnvGuard fmt("PIKE_MOCK_FORMAT");
-  EnvGuard sse("PIKE_MOCK_SSE");
-  EnvGuard err("PIKE_MOCK_ERROR");
-
-  SUBCASE("unset defaults to OpenAI") {
-    const auto script = pike::ai::MockScriptFromEnv();
-    REQUIRE(script.has_value());
-    CHECK(script->format == MockStreamFormat::kOpenAi);
-  }
-
-  SUBCASE("explicit openai") {
-    setenv("PIKE_MOCK_FORMAT", "openai", 1);
-    const auto script = pike::ai::MockScriptFromEnv();
-    REQUIRE(script.has_value());
-    CHECK(script->format == MockStreamFormat::kOpenAi);
-  }
-
-  SUBCASE("anthropic") {
-    setenv("PIKE_MOCK_FORMAT", "anthropic", 1);
-    const auto script = pike::ai::MockScriptFromEnv();
-    REQUIRE(script.has_value());
-    CHECK(script->format == MockStreamFormat::kAnthropic);
-  }
-
-  SUBCASE("unknown format is a configuration error") {
-    setenv("PIKE_MOCK_FORMAT", "bogopic", 1);
-    const auto script = pike::ai::MockScriptFromEnv();
-    REQUIRE(!script.has_value());
-    CHECK(script.error().code == pike::ErrorCode::kInvalidArgument);
   }
 }
 

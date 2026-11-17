@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
       .SetPositionalTarget("prompt",
                            "Prompt text (repeatable; @path adds a text file)",
                            &prompt_parts);
-  app.AddSubcommand("models", "List configured model endpoints");
+  app.AddSubcommand("models", "List magpie chat models");
   app.AddSubcommand("sessions", "List persisted sessions");
 
   auto parsed = app.Parse(argc, argv);

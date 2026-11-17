@@ -76,6 +76,7 @@ struct WireToolCall {
 struct WireMessage {
   std::string role{};
   std::optional<std::string> content{};
+  std::optional<std::string> reasoning_content{};
   std::optional<std::vector<WireToolCall>> tool_calls{};
   std::optional<std::string> tool_call_id{};
 };
@@ -131,6 +132,14 @@ Result<std::string> BuildRequestBody(const InferenceRequest& request) {
     }
     WireMessage wire{.role = std::string{RoleName(message.role)},
                      .content = std::move(content)};
+    if (message.role == MessageRole::kAssistant) {
+      for (const auto& block : message.blocks) {
+        if (const auto* thinking = std::get_if<ThinkingBlock>(&block)) {
+          if (!wire.reasoning_content) wire.reasoning_content.emplace();
+          *wire.reasoning_content += thinking->thinking;
+        }
+      }
+    }
     if (!message.tool_calls.empty()) {
       std::vector<WireToolCall> calls;
       calls.reserve(message.tool_calls.size());
@@ -397,6 +406,7 @@ Result<void> OpenAiCompatAdapter::Stream(const InferenceRequest& request,
       .total_timeout = impl.config.total_timeout,
       .idle_timeout = impl.config.idle_timeout,
   };
+  http.headers.push_back(pike::HttpHeader{.name = "User-Agent", .value = "pike/0.1"});
   http.headers.push_back(pike::HttpHeader{.name = "Content-Type",
                                           .value = "application/json"});
   http.headers.push_back(pike::HttpHeader{.name = "Accept",
@@ -407,7 +417,7 @@ Result<void> OpenAiCompatAdapter::Stream(const InferenceRequest& request,
         .value = "Bearer " + impl.config.api_key,
     });
   }
-  if (impl.config.router && !impl.config.session_affinity.empty()) {
+  if (!impl.config.session_affinity.empty()) {
     http.headers.push_back(pike::HttpHeader{
         .name = std::string{kSessionAffinityHeader},
         .value = impl.config.session_affinity,

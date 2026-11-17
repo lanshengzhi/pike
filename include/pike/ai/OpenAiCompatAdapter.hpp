@@ -18,17 +18,8 @@ namespace pike::ai {
 [[nodiscard]] std::string_view OpenAiReasoningEffort(
     ThinkingLevel level) noexcept;
 
-// Provider Adapter for OpenAI-compatible Chat Completions endpoints: direct
-// (api.openai.com, vLLM, OpenRouter, ...) or a Local LLM Router such as
-// Magpie. Streams POST {base_url}/chat/completions with "stream": true and
-// normalizes the SSE chunk flow through the real SseParser +
-// OpenAiStreamDecoder (text, reasoning, and reassembled tool calls).
-//
-// Session Affinity: when the endpoint is a router and `session_affinity` is
-// non-empty, every request carries the stable correlation header
-// `X-Magpie-Session: <session_affinity>` so upstream caches and stateful
-// routes recognize turns of the same session. Direct endpoints never attach
-// it.
+// Streams magpie Chat Completions and normalizes text, reasoning, and tool calls.
+// When set, session_affinity is sent as X-Magpie-Session on every request.
 //
 // Failure mapping is fully typed (no downstream regex): canonical
 // {"error": {...}} bodies classify by error.code; remaining HTTP statuses
@@ -47,7 +38,6 @@ class OpenAiCompatAdapter final : public ProviderAdapter {
     // e.g. "http://127.0.0.1:3425/v1"; a trailing slash is tolerated.
     std::string base_url{};
     std::string api_key{};  // empty -> no Authorization header
-    bool router{false};
     std::string session_affinity{};
     std::chrono::milliseconds total_timeout{60'000};
     // SSE stall guard: abort when fewer than 1 byte/s flow for this long.

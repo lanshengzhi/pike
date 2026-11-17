@@ -236,7 +236,6 @@ class MetadataProbeAdapter final : public pike::ai::ProviderAdapter {
     if (model == "old") {
       return pike::ai::ModelInfo{
           .id = "old",
-          .endpoint = "http://metadata.invalid/v1",
           .context_window = 120,
           .max_output = 8000,
       };
@@ -706,7 +705,6 @@ TEST_CASE("SessionCoordinator: router affinity follows the active session identi
   REQUIRE(server.ok());
   auto created = pike::ai::OpenAiCompatAdapter::Create(
       loop, {.base_url = server.BaseUrl() + "/v1",
-             .router = true,
              .session_affinity = "stale-process-id"});
   REQUIRE(created.has_value());
 
@@ -725,135 +723,39 @@ TEST_CASE("SessionCoordinator: router affinity follows the active session identi
 }
 
 
-TEST_CASE("SessionCoordinator: SwitchModel validates and routes to a new endpoint") {
+TEST_CASE("SessionCoordinator: SwitchModel uses the gateway and updates model metadata") {
   pike::EventLoop loop;
   TempDir workspace;
-  std::vector<std::string> requests_a;
-  std::vector<std::string> requests_b;
-  const auto reply = [](std::string text) {
-    return pike::testing::HttpResponseScript{
-        .status = 200,
-        .headers = {{"Content-Type", "text/event-stream"}},
-        .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
-                   "\"" + text + "\"},\"finish_reason\":null}]}\n\n"
-                   "data: {\"choices\":[{\"index\":0,\"delta\":{},"
-                   "\"finish_reason\":\"stop\"}]}\n\n"},
-    };
-  };
-  const pike::testing::HttpResponseScript anthropic_reply{
-      .status = 200,
-      .headers = {{"Content-Type", "text/event-stream"}},
-      .chunks = {"event: message_start\n"
-                 "data: {\"type\":\"message_start\",\"message\":{\"id\":"
-                 "\"msg_01\",\"type\":\"message\",\"role\":\"assistant\","
-                 "\"model\":\"model-b\",\"content\":[],\"stop_reason\":null,"
-                 "\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,"
-                 "\"output_tokens\":1}}}\n\n"
-                 "event: content_block_start\n"
-                 "data: {\"type\":\"content_block_start\",\"index\":0,"
-                 "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
-                 "event: content_block_delta\n"
-                 "data: {\"type\":\"content_block_delta\",\"index\":0,"
-                 "\"delta\":{\"type\":\"text_delta\",\"text\":\"from-b\"}}"
-                 "\n\n"
-                 "event: content_block_stop\n"
-                 "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
-                 "event: message_delta\n"
-                 "data: {\"type\":\"message_delta\",\"delta\":{"
-                 "\"stop_reason\":\"end_turn\",\"stop_sequence\":null},"
-                 "\"usage\":{\"output_tokens\":1}}\n\n"
-                 "event: message_stop\n"
-                 "data: {\"type\":\"message_stop\"}\n\n"},
-  };
-  pike::testing::LoopbackHttpServer server_a{
-      loop, [&](std::string_view request) {
-        requests_a.emplace_back(request);
-        return reply("from-a");
-      }};
-  pike::testing::LoopbackHttpServer server_b{
-      loop, [&](std::string_view request) {
-        requests_b.emplace_back(request);
-        return anthropic_reply;
-      }};
-  REQUIRE(server_a.ok());
-  REQUIRE(server_b.ok());
-
+  std::vector<std::string> requests;
+  pike::testing::LoopbackHttpServer server{loop, [&](std::string_view request) {
+    requests.emplace_back(request);
+    return OpenAiReply("answer");
+  }};
+  REQUIRE(server.ok());
   auto transport = pike::ai::HttpTransport::Create(loop);
-  REQUIRE(transport.has_value());
-  pike::ai::ModelRuntimeConfig runtime_config;
-  runtime_config.default_model = "model-a";
-  runtime_config.routes = {
-      pike::ai::ModelRouteConfig{
-          .model = pike::ai::ModelInfo{
-              .id = "model-a",
-              .endpoint = server_a.BaseUrl() + "/v1",
-              .context_window = 100000,
-              .max_output = 8000,
-          },
-          .api_key = "sk-a",
-      },
-      pike::ai::ModelRouteConfig{
-          .model = pike::ai::ModelInfo{
-              .id = "model-b",
-              .api = pike::ai::ModelApi::kAnthropic,
-              .endpoint = server_b.BaseUrl(),
-              .context_window = 200000,
-              .max_output = 16000,
-          },
-          .api_key = "sk-b",
-      },
-  };
-  auto runtime =
-      pike::ai::ModelRuntime::Create(loop, *transport, runtime_config);
-  REQUIRE(runtime.has_value());
-
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  REQUIRE(transport);
+  const std::string base = server.BaseUrl() + "/v1";
+  pike::ai::Catalog catalog{
+      .models = {{.id = "model-a",
+                  .context_window = 100000},
+                 {.id = "model-b",
+                  .context_window = 200000}},
+      .default_model = "model-a", .base_url = base, .api_key = "magpie-pike"};
+  auto runtime = pike::ai::ModelRuntime::Create(loop, *transport, catalog);
+  REQUIRE(runtime);
+  pike::tools::ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
   pike::session::ConversationHistory history{"s-switch-model"};
-  SessionCoordinator coordinator{
-      loop, *runtime, pipeline, history, {.model = "model-a"}};
-
-  const auto initial = coordinator.CurrentModelInfo();
-  REQUIRE(initial.has_value());
-  CHECK(initial->id == "model-a");
-  CHECK(initial->context_window == 100000);
-  CHECK(initial->max_output == 8000);
-
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"first"}}).has_value());
-  REQUIRE(requests_a.size() == 1);
-  CHECK(requests_b.empty());
-  CHECK(requests_a[0].find("\"model\":\"model-a\"") != std::string::npos);
-  CHECK(std::get<pike::session::AssistantTurnRecord>(
-            coordinator.Snapshot().records.back().record)
-            .text == "from-a");
-
-  REQUIRE(coordinator
-              .Submit(SessionCommand{
-                  pike::session::SwitchModel{.model = "model-b"}})
-              .has_value());
-  const auto switched = coordinator.CurrentModelInfo();
-  REQUIRE(switched.has_value());
-  CHECK(switched->id == "model-b");
-  CHECK(switched->context_window == 200000);
-  CHECK(switched->max_output == 16000);
-
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"second"}}).has_value());
-  REQUIRE(requests_b.size() == 1);
-  CHECK(requests_a.size() == 1);
-  CHECK(requests_b[0].starts_with("POST /v1/messages HTTP/1.1"));
-  CHECK(requests_b[0].find("x-api-key: sk-b") != std::string::npos);
-  CHECK(requests_b[0].find("\"model\":\"model-b\"") != std::string::npos);
-  CHECK(coordinator.Snapshot().prompt_runs == 2);
-
-  // An unknown id is rejected before the session model changes, so the next
-  // prompt still routes to the previously selected endpoint.
-  const auto rejected = coordinator.Submit(
-      SessionCommand{pike::session::SwitchModel{.model = "missing"}});
-  REQUIRE(!rejected.has_value());
-  CHECK(rejected.error().code == pike::ErrorCode::kNotFound);
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"third"}}).has_value());
-  CHECK(requests_b.size() == 2);
-  CHECK(requests_a.size() == 1);
+  SessionCoordinator coordinator{loop, *runtime, pipeline, history, {.model = "model-a"}};
+  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"first"}}));
+  REQUIRE(coordinator.Submit(SessionCommand{pike::session::SwitchModel{.model = "model-b"}}));
+  REQUIRE(coordinator.CurrentModelInfo());
+  CHECK(coordinator.CurrentModelInfo()->context_window == 200000);
+  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"second"}}));
+  REQUIRE(requests.size() == 2);
+  CHECK(requests[0].find("\"model\":\"model-a\"") != std::string::npos);
+  CHECK(requests[1].find("\"model\":\"model-b\"") != std::string::npos);
+  CHECK(requests[1].find("X-Magpie-Session: s-switch-model") != std::string::npos);
+  CHECK_FALSE(coordinator.Submit(SessionCommand{pike::session::SwitchModel{.model = "missing"}}));
 }
 
 TEST_CASE("SessionCoordinator: model switches refresh proactive compaction and keep overflow recovery") {
@@ -868,28 +770,16 @@ TEST_CASE("SessionCoordinator: model switches refresh proactive compaction and k
   std::deque<pike::testing::HttpResponseScript> replies_b;
   pike::testing::LoopbackHttpServer server_a{
       loop, [&](std::string_view request) {
-        requests_a.emplace_back(request);
-        if (replies_a.empty()) {
-          return pike::testing::HttpResponseScript{
-              .status = 500, .status_text = "Internal Server Error"};
-        }
-        pike::testing::HttpResponseScript reply = std::move(replies_a.front());
-        replies_a.pop_front();
-        return reply;
-      }};
-  pike::testing::LoopbackHttpServer server_b{
-      loop, [&](std::string_view request) {
-        requests_b.emplace_back(request);
-        if (replies_b.empty()) {
-          return pike::testing::HttpResponseScript{
-              .status = 500, .status_text = "Internal Server Error"};
-        }
-        pike::testing::HttpResponseScript reply = std::move(replies_b.front());
-        replies_b.pop_front();
-        return reply;
+        const bool is_b = request.find("\"model\":\"window-b\"") != std::string_view::npos;
+        auto& requests = is_b ? requests_b : requests_a;
+        auto& replies = is_b ? replies_b : replies_a;
+        requests.emplace_back(request);
+        if (replies.empty()) return pike::testing::HttpResponseScript{.status = 500, .status_text = "Internal Server Error"};
+        auto response = std::move(replies.front());
+        replies.pop_front();
+        return response;
       }};
   REQUIRE(server_a.ok());
-  REQUIRE(server_b.ok());
 
   replies_a.push_back(OpenAiReply("SUMMARY-A1"));
   replies_a.push_back(OpenAiReply("answer-a1"));
@@ -901,31 +791,12 @@ TEST_CASE("SessionCoordinator: model switches refresh proactive compaction and k
 
   auto transport = pike::ai::HttpTransport::Create(loop);
   REQUIRE(transport.has_value());
-  pike::ai::ModelRuntimeConfig runtime_config;
-  runtime_config.default_model = "window-a";
-  runtime_config.routes = {
-      pike::ai::ModelRouteConfig{
-          .model = pike::ai::ModelInfo{
-              .id = "window-a",
-              .endpoint = server_a.BaseUrl() + "/v1",
-              .context_window = 120,
-              .max_output = 8000,
-          },
-          .api_key = "sk-a",
-      },
-      pike::ai::ModelRouteConfig{
-          .model = pike::ai::ModelInfo{
-              .id = "window-b",
-              .endpoint = server_b.BaseUrl() + "/v1",
-              // Unknown window: only reactive overflow recovery may compact.
-              .context_window = 0,
-              .max_output = 8000,
-          },
-          .api_key = "sk-b",
-      },
-  };
-  auto runtime =
-      pike::ai::ModelRuntime::Create(loop, *transport, runtime_config);
+  const std::string base = server_a.BaseUrl() + "/v1";
+  pike::ai::Catalog catalog{
+      .models = {{.id = "window-a", .context_window = 120, .max_output = 8000},
+                 {.id = "window-b", .context_window = 0, .max_output = 8000}},
+      .default_model = "window-a", .base_url = base, .api_key = "magpie-pike"};
+  auto runtime = pike::ai::ModelRuntime::Create(loop, *transport, catalog);
   REQUIRE(runtime.has_value());
 
   SessionCoordinator::Config config;

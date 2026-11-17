@@ -8,7 +8,7 @@
 - **Architecture Decision Records:** [`docs/adr/`](./docs/adr/).
 - **Issue Tracker:** GitHub Issues via `gh` (`lanshengzhi/pike`). See [`docs/agents/issue-tracker.md`](./docs/agents/issue-tracker.md).
 - **Triage Labels:** Canonical roles to tracker labels. See [`docs/agents/triage-labels.md`](./docs/agents/triage-labels.md).
-- **Architecture Spec & Task Graph:** GitHub Issue `#16` (`gh issue view 16`), with tracer-bullet child tickets `#1`–`#15`.
+- **Architecture Spec & Task Graph:** GitHub Issue `#16` (`gh issue view 16`), with historical tracer-bullet child tickets `#1`–`#15`. For model gateway changes, read [ADR-0006](./docs/adr/0006-magpie-inference-gateway.md).
 
 ## Verification Loop Commands
 

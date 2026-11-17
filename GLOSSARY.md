@@ -44,16 +44,24 @@ _Avoid_: Session reset, checkpoints directory
 The standardized, product-neutral model input consisting of system instructions, model messages, tool schemas, and sampling parameters sent to a Provider Adapter.
 _Avoid_: Session history, conversation record variant
 
+**Model Gateway**:
+The service through which Pike accesses available models, with provider accounts, credentials, and routing managed outside Pike.
+_Avoid_: Provider, model endpoint
+
+**Model Catalog**:
+The set of model identities and known capabilities available through the Model Gateway.
+_Avoid_: Provider configuration, endpoint list
+
 **Provider Adapter**:
-A protocol translator that streams an Inference Request to a model endpoint and emits normalized stream events and structured terminal outcomes.
-_Avoid_: Model runtime, session manager
+Pike's inference boundary for streaming an Inference Request and emitting normalized events and terminal outcomes.
+_Avoid_: Model Gateway, session manager
 
 **Mock Adapter**:
 The built-in deterministic Provider Adapter that replays recorded streams or scripted turns and errors without network access.
 _Avoid_: External mock server, test-only stub
 
 **Session Affinity**:
-The stable correlation identity attached to requests routed through a local LLM router so that upstream caches and stateful routes recognize turns belonging to the same session.
+The association of inference requests with a session so that the Model Gateway can recognize turns belonging to that session.
 _Avoid_: Session metadata, auth token
 
 ### Session Lifecycle and State Projection
