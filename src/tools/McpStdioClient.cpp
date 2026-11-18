@@ -1,62 +1,15 @@
 #include "pike/tools/McpStdioClient.hpp"
 
-#include <glaze/glaze.hpp>
-
 #include <pike/support/ProcDriver.hpp>
+#include <pike/tools/McpPeer.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
 #include <algorithm>
 #include <format>
-#include <limits>
 #include <utility>
 
 namespace pike::tools {
 namespace {
-
-constexpr std::string_view kInitializeParams =
-    R"({"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":"0.1.0"}})";
-
-bool IsPortableServerName(std::string_view name) noexcept {
-  if (name.empty() || name.size() > 64) {
-    return false;
-  }
-  return std::all_of(name.begin(), name.end(), [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_' || c == '-';
-  });
-}
-
-void AppendEscapedJsonString(std::string& out, std::string_view text) {
-  out.push_back('"');
-  for (const char raw : text) {
-    const auto c = static_cast<unsigned char>(raw);
-    switch (c) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        if (c < 0x20) {
-          out += std::format("\\u{:04x}", static_cast<unsigned int>(c));
-        } else {
-          out.push_back(static_cast<char>(c));
-        }
-        break;
-    }
-  }
-  out.push_back('"');
-}
 
 std::string ExitDescription(const ProcDriver::Outcome& outcome) {
   switch (outcome.reason) {
@@ -75,7 +28,14 @@ std::string ExitDescription(const ProcDriver::Outcome& outcome) {
 
 }  // namespace
 
+// MCP stdio transport: the peer owns the JSON-RPC conversation; this Impl
+// owns the child process -- spawn, the stdin/stdout pipes, stderr capture,
+// the recording seam, and the process-group teardown.
 struct McpStdioClient::Impl {
+  // One request awaiting its response on the reactor: OnFrame resolves it
+  // (or a timeout/exit failure does) and the Exchange pump observes it.
+  // The single slot is the stdio transport's real concurrency budget: the
+  // reactor runs one nested pump at a time.
   struct Pending {
     std::int64_t id{0};
     pike::OpId op{0};
@@ -84,18 +44,85 @@ struct McpStdioClient::Impl {
     bool has_failure{false};
   };
 
-  explicit Impl(pike::EventLoop& loop) : loop(loop), procs(loop) {}
+  explicit Impl(pike::EventLoop& loop_ref) : loop(loop_ref), procs(loop_ref) {}
 
-  [[nodiscard]] McpProtocolError Error(McpErrorKind kind,
-                                       std::string message) const {
-    McpProtocolError error{.kind = kind, .server = config.name};
-    error.message = std::move(message);
-    return error;
+  // ---- transport seam (what the peer cannot know) ----
+
+  // One complete request/response exchange over the pipes: queue the frame
+  // and pump the reactor until OnFrame resolves the pending slot, the
+  // server exits, or the deadline passes.
+  [[nodiscard]] McpResult<McpIncoming> Exchange(
+      std::int64_t id, std::string_view method, std::string_view frame,
+      std::chrono::milliseconds timeout) {
+    if (pending.has_value()) {
+      return std::unexpected(peer.Error(McpErrorKind::kProtocolError,
+                                       "a request is already in flight"));
+    }
+    pending.emplace(Pending{.id = id, .op = loop.CreateOp()});
+    AppendOutbound(frame);
+    FlushOutbound();
+
+    const pike::Status pump =
+        loop.RunUntil(pending->op, pike::EventLoop::Now() + timeout);
+    std::optional<Pending> done = std::move(pending);
+    pending.reset();
+
+    if (done->has_failure) {
+      return std::unexpected(std::move(done->failure));
+    }
+    if (done->response.has_value()) {
+      return std::move(*done->response);
+    }
+    if (!pump.has_value()) {
+      if (pump.error().code == pike::ErrorCode::kTimeout) {
+        // Consume the abandoned op so the reactor's completion registry does
+        // not grow with every timed-out request (a no-op at the pump limit).
+        loop.Complete(done->op);
+        (void)loop.RunUntil(done->op, pike::EventLoop::Now());
+        return std::unexpected(peer.Error(
+            McpErrorKind::kTimeout,
+            std::format("request '{}' timed out after {}ms", method,
+                        timeout.count())));
+      }
+      return std::unexpected(peer.Error(
+          McpErrorKind::kProtocolError,
+          std::format("reactor pump failed while awaiting '{}': {}",
+                      method, pump.error().message)));
+    }
+    return std::unexpected(peer.Error(
+        McpErrorKind::kProtocolError,
+        std::format("request '{}' resolved without a response", method)));
   }
 
+  [[nodiscard]] McpExchange MakeExchange() {
+    return [this](std::int64_t id, McpRequestKind, std::string_view method,
+                  std::string_view frame, std::chrono::milliseconds timeout) {
+      return Exchange(id, method, frame, timeout);
+    };
+  }
+
+  // One notification on the pipe; a flush that kills the conversation is
+  // the only failure surface.
+  [[nodiscard]] McpResult<void> Notify(std::string_view frame) {
+    AppendOutbound(frame);
+    FlushOutbound();
+    if (peer.Ended()) {
+      return std::unexpected(peer.TerminalError().value_or(
+          peer.Error(McpErrorKind::kTransportClosed,
+                     "client already failed")));
+    }
+    return {};
+  }
+
+  [[nodiscard]] McpNotify MakeNotify() {
+    return [this](std::string_view frame) { return Notify(frame); };
+  }
+
+  // ---- pipe internals ----
+
   void AppendOutbound(std::string_view frame) {
-    // The recording seam: every complete frame on its way from the encoder
-    // to the child's stdin pipe, before any backpressure-driven partial
+    // The recording seam: every complete frame on its way from the peer to
+    // the child's stdin pipe, before any backpressure-driven partial
     // write, so a recording captures whole messages byte-for-byte. No-op
     // unless McpServerConfig::record_path enabled it.
     recorder.RecordFrame(frame);
@@ -119,15 +146,12 @@ struct McpStdioClient::Impl {
     CompletePending();
   }
 
-  // A protocol violation or transport loss is terminal: record it, resolve any
-  // waiting request, and kill the server so it cannot linger.
+  // A protocol violation (the peer recorded it under its kEnd policy) or a
+  // transport loss is terminal: resolve any pumping request with the
+  // recorded failure and kill the server so it cannot linger.
   void FailClient(McpProtocolError error) {
-    failed = true;
-    running = false;
-    if (!terminal_error.has_value()) {
-      terminal_error = error;
-    }
-    FailPending(std::move(error));
+    peer.Fail(std::move(error));
+    FailPending(*peer.TerminalError());
     if (server_op != 0 && !server_exited) {
       (void)procs.Cancel(server_op);
     }
@@ -140,9 +164,9 @@ struct McpStdioClient::Impl {
     while (!outbound.empty()) {
       auto written = procs.WriteStdin(server_op, outbound);
       if (!written.has_value()) {
-        FailClient(Error(McpErrorKind::kTransportClosed,
-                         "cannot write to server stdin: " +
-                             written.error().message));
+        FailClient(peer.Error(McpErrorKind::kTransportClosed,
+                               "cannot write to server stdin: " +
+                                   written.error().message));
         return;
       }
       if (*written == 0) {
@@ -190,17 +214,16 @@ struct McpStdioClient::Impl {
 
   void OnServerExit(pike::OpId, const ProcDriver::Outcome& outcome) {
     server_exited = true;
-    exit_outcome = outcome;
-    running = false;
+    peer.MarkEnded();
     std::string message = ExitDescription(outcome);
     if (!stderr_lines.empty()) {
       message += " (last stderr: " + stderr_lines.back() + ")";
     }
-    FailPending(Error(McpErrorKind::kTransportClosed, std::move(message)));
+    FailPending(peer.Error(McpErrorKind::kTransportClosed, std::move(message)));
   }
 
   void OnFrame(McpIncoming frame) {
-    if (failed) {
+    if (peer.Ended()) {
       return;
     }
     switch (frame.kind) {
@@ -214,7 +237,7 @@ struct McpStdioClient::Impl {
             frame.id_kind, frame.id, kMcpMethodNotFound,
             "method '" + frame.method + "' is not supported by this client");
         if (!reply.has_value()) {
-          FailClient(std::move(reply.error()));
+          FailClient(peer.RejectIncoming(std::move(reply.error())));
           return;
         }
         AppendOutbound(*reply);
@@ -225,32 +248,23 @@ struct McpStdioClient::Impl {
         if (!pending.has_value() || pending->response.has_value() ||
             pending->has_failure) {
           // Late response after a timeout, or an unsolicited response: the
-          // request it belongs to no longer exists.
+          // request it names is no longer pending; pi reports it and reads
+          // on, and the stdio transport has no report surface beyond
+          // dropping it.
           return;
         }
-        const bool null_id = frame.id_kind == McpIdKind::kNone;
-        if (null_id && !frame.has_error) {
-          FailClient(Error(McpErrorKind::kProtocolError,
-                           "response has a null id and no error object"));
+        auto matched = peer.MatchResponse(pending->id, std::move(frame));
+        if (!matched.has_value()) {
+          if (matched.error().kind == McpErrorKind::kRemoteError) {
+            FailPending(std::move(matched.error()));
+          } else {
+            // kEnd policy: the peer recorded the violation and ended the
+            // conversation; tear the process down.
+            FailClient(std::move(matched.error()));
+          }
           return;
         }
-        if (!null_id && frame.id != std::to_string(pending->id)) {
-          FailClient(Error(McpErrorKind::kProtocolError,
-                           "response id '" + frame.id +
-                               "' does not match the pending request id '" +
-                               std::to_string(pending->id) + "'"));
-          return;
-        }
-        if (frame.has_error) {
-          McpProtocolError error =
-              Error(McpErrorKind::kRemoteError, frame.error_message);
-          error.json_rpc_code = frame.error_code;
-          error.json_rpc_data = std::move(frame.error_data_json);
-          pending->failure = std::move(error);
-          pending->has_failure = true;
-        } else {
-          pending->response = std::move(frame);
-        }
+        pending->response = std::move(*matched);
         CompletePending();
         return;
       }
@@ -258,79 +272,111 @@ struct McpStdioClient::Impl {
   }
 
   void OnStdout(std::string_view data) {
-    if (failed) {
+    if (peer.Ended()) {
       return;
     }
     auto status = decoder.Feed(data, [this](McpIncoming&& frame) {
       OnFrame(std::move(frame));
     });
     if (!status.has_value()) {
-      FailClient(std::move(status.error()));
+      // kEnd policy: a frame that cannot be decoded ends the conversation.
+      FailClient(peer.RejectIncoming(std::move(status.error())));
     }
   }
 
-  [[nodiscard]] McpResult<McpIncoming> Request(
-      std::string_view method, std::string_view params_json,
-      std::chrono::milliseconds timeout) {
-    if (failed) {
-      return std::unexpected(
-          terminal_error.value_or(Error(McpErrorKind::kTransportClosed,
-                                        "client already failed")));
+  [[nodiscard]] McpResult<void> Start(McpServerConfig new_config) {
+    if (server_op != 0 || peer.Running()) {
+      return std::unexpected(peer.Error(McpErrorKind::kProtocolError,
+                                        "MCP client is already started"));
     }
-    if (!running) {
-      return std::unexpected(
-          Error(McpErrorKind::kTransportClosed, "server is not running"));
+    if (!IsPortableMcpServerName(new_config.name)) {
+      return std::unexpected(peer.Error(
+          McpErrorKind::kProtocolError,
+          "MCP server name '" + new_config.name +
+              "' must match [A-Za-z0-9_-]{1,64}"));
     }
-    if (pending.has_value()) {
-      return std::unexpected(Error(McpErrorKind::kProtocolError,
-                                   "a request is already in flight"));
+    if (new_config.argv.empty() || new_config.argv[0].empty()) {
+      return std::unexpected(peer.Error(
+          McpErrorKind::kTransportClosed,
+          "MCP server '" + new_config.name + "' has an empty command"));
     }
-    auto frame = EncodeMcpRequest(next_id, method, params_json);
-    if (!frame.has_value()) {
-      auto error = frame.error();
-      error.server = config.name;
-      return std::unexpected(std::move(error));
+    auto valid_timeouts = ValidateMcpTimeouts(new_config.initialize_timeout,
+                                             new_config.request_timeout);
+    if (!valid_timeouts.has_value()) {
+      return std::unexpected(std::move(valid_timeouts.error()));
     }
-    pending.emplace(Pending{.id = next_id, .op = loop.CreateOp()});
-    ++next_id;
-    AppendOutbound(*frame);
-    FlushOutbound();
 
-    const pike::Status pump =
-        loop.RunUntil(pending->op, pike::EventLoop::Now() + timeout);
-    std::optional<Pending> done = std::move(pending);
-    pending.reset();
+    config = std::move(new_config);
+    // Fresh conversation state for this server; the stdio transport's kEnd
+    // policy: a broken frame ends the conversation (see McpViolationPolicy).
+    peer = McpPeer{config.name, McpViolationPolicy::kEnd};
+    decoder = McpFrameDecoder{config.max_frame_bytes};
+    server_exited = false;
+    stop_started = false;
+    stderr_lines.clear();
+    stderr_partial.clear();
+    outbound.clear();
 
-    if (done->has_failure) {
-      return std::unexpected(std::move(done->failure));
+    // Recording is diagnostics, never protocol: an unopenable path disables
+    // it and the session proceeds; the sticky failure stays on the recorder.
+    recorder.Stop();
+    if (!config.record_path.empty()) {
+      (void)recorder.Start(config.record_path);
     }
-    if (done->response.has_value()) {
-      return std::move(*done->response);
+
+    ProcDriver::SpawnConfig spawn;
+    spawn.retain_output = false;  // Streaming coprocess: never cap frame delivery.
+    spawn.stdin_pipe = true;
+    auto spawned = procs.Spawn(
+        config.argv, spawn,
+        [this](ProcDriver::Stream stream, std::string_view data) {
+          if (stream == ProcDriver::Stream::kStdout) {
+            OnStdout(data);
+          } else {
+            OnStderr(data);
+          }
+        },
+        [this](pike::OpId op, const ProcDriver::Outcome& outcome) {
+          OnServerExit(op, outcome);
+        });
+    if (!spawned.has_value()) {
+      return std::unexpected(peer.Error(
+          McpErrorKind::kTransportClosed,
+          "failed to spawn MCP server '" + config.name +
+              "': " + spawned.error().message));
     }
-    if (!pump.has_value()) {
-      if (pump.error().code == pike::ErrorCode::kTimeout) {
-        // Consume the abandoned op so the reactor's completion registry does
-        // not grow with every timed-out request (a no-op at the pump limit).
-        loop.Complete(done->op);
-        (void)loop.RunUntil(done->op, pike::EventLoop::Now());
-        return std::unexpected(Error(
-            McpErrorKind::kTimeout,
-            std::format("request '{}' timed out after {}ms", method,
-                        timeout.count())));
-      }
-      return std::unexpected(
-          Error(McpErrorKind::kProtocolError,
-                std::format("reactor pump failed while awaiting '{}': {}",
-                            method, pump.error().message)));
+    server_op = *spawned;
+    // The process lives, so the conversation is admitted (initialize is
+    // exempt from the running rule either way; tools/list needs this).
+    peer.MarkRunning();
+
+    const pike::Status writable = procs.SetStdinWritableCallback(
+        server_op, [this](pike::OpId) { FlushOutbound(); });
+    if (!writable.has_value()) {
+      FailClient(peer.Error(McpErrorKind::kTransportClosed,
+                            "cannot register the server stdin: " +
+                                writable.error().message));
+      return std::unexpected(*peer.TerminalError());
     }
-    return std::unexpected(
-        Error(McpErrorKind::kProtocolError,
-              std::format("request '{}' resolved without a response", method)));
+
+    const McpExchange exchange = MakeExchange();
+    const McpNotify notify = MakeNotify();
+    auto handshake = peer.InitializeHandshake(exchange, notify,
+                                              config.initialize_timeout);
+    if (!handshake.has_value()) {
+      FailClient(std::move(handshake.error()));
+      return std::unexpected(*peer.TerminalError());
+    }
+    auto discovered = peer.DiscoverTools(exchange, config.request_timeout);
+    if (!discovered.has_value()) {
+      FailClient(std::move(discovered.error()));
+      return std::unexpected(*peer.TerminalError());
+    }
+    return {};
   }
 
   void Stop(std::chrono::milliseconds grace) {
-    running = false;
-    failed = true;
+    peer.MarkEnded();
     recorder.Stop();
     if (server_op == 0 || server_exited) {
       server_op = 0;
@@ -359,8 +405,7 @@ struct McpStdioClient::Impl {
   pike::EventLoop& loop;
   ProcDriver procs;
   McpServerConfig config{};
-  McpServerInfo info{};
-  std::vector<McpToolDescriptor> tools{};
+  McpPeer peer{"", McpViolationPolicy::kEnd};
   std::vector<std::string> stderr_lines{};
   std::string stderr_partial{};
   McpFrameDecoder decoder{};
@@ -368,14 +413,9 @@ struct McpStdioClient::Impl {
   McpStdioRecorder recorder{};
   std::string outbound{};
   pike::OpId server_op{0};
-  bool running{false};
-  bool failed{false};
   bool stop_started{false};
   bool server_exited{false};
-  ProcDriver::Outcome exit_outcome{};
-  std::int64_t next_id{1};
   std::optional<Pending> pending{};
-  std::optional<McpProtocolError> terminal_error{};
 };
 
 McpStdioClient::McpStdioClient(pike::EventLoop& loop)
@@ -386,164 +426,21 @@ McpStdioClient::~McpStdioClient() {
 }
 
 McpResult<void> McpStdioClient::Start(McpServerConfig config) {
-  Impl& impl = *impl_;
-  if (impl.server_op != 0 || impl.running) {
-    return std::unexpected(impl.Error(McpErrorKind::kProtocolError,
-                                     "MCP client is already started"));
-  }
-  if (!IsPortableServerName(config.name)) {
-    return std::unexpected(impl.Error(
-        McpErrorKind::kProtocolError,
-        "MCP server name '" + config.name +
-            "' must match [A-Za-z0-9_-]{1,64}"));
-  }
-  if (config.argv.empty() || config.argv[0].empty()) {
-    return std::unexpected(impl.Error(
-        McpErrorKind::kTransportClosed,
-        "MCP server '" + config.name + "' has an empty command"));
-  }
-  if (config.initialize_timeout.count() <= 0 ||
-      config.request_timeout.count() <= 0) {
-    return std::unexpected(impl.Error(
-        McpErrorKind::kProtocolError,
-        "MCP server timeouts must be positive"));
-  }
-
-  impl.config = std::move(config);
-  impl.decoder = McpFrameDecoder{impl.config.max_frame_bytes};
-  impl.next_id = 1;
-  impl.failed = false;
-  impl.stop_started = false;
-  impl.server_exited = false;
-  impl.terminal_error.reset();
-  impl.tools.clear();
-  impl.stderr_lines.clear();
-  impl.stderr_partial.clear();
-  impl.outbound.clear();
-
-  // Recording is diagnostics, never protocol: an unopenable path disables
-  // it and the session proceeds; the sticky failure stays on the recorder.
-  impl.recorder.Stop();
-  if (!impl.config.record_path.empty()) {
-    (void)impl.recorder.Start(impl.config.record_path);
-  }
-
-  ProcDriver::SpawnConfig spawn;
-  spawn.retain_output = false;  // Streaming coprocess: never cap frame delivery.
-  spawn.stdin_pipe = true;
-  auto spawned = impl.procs.Spawn(
-      impl.config.argv, spawn,
-      [&impl](ProcDriver::Stream stream, std::string_view data) {
-        if (stream == ProcDriver::Stream::kStdout) {
-          impl.OnStdout(data);
-        } else {
-          impl.OnStderr(data);
-        }
-      },
-      [&impl](pike::OpId op, const ProcDriver::Outcome& outcome) {
-        impl.OnServerExit(op, outcome);
-      });
-  if (!spawned.has_value()) {
-    return std::unexpected(impl.Error(
-        McpErrorKind::kTransportClosed,
-        "failed to spawn MCP server '" + impl.config.name +
-            "': " + spawned.error().message));
-  }
-  impl.server_op = *spawned;
-  impl.running = true;
-
-  const pike::Status writable = impl.procs.SetStdinWritableCallback(
-      impl.server_op, [&impl](pike::OpId) { impl.FlushOutbound(); });
-  if (!writable.has_value()) {
-    impl.FailClient(impl.Error(McpErrorKind::kTransportClosed,
-                              "cannot register the server stdin: " +
-                                  writable.error().message));
-    return std::unexpected(*impl.terminal_error);
-  }
-
-  std::string init_params{kInitializeParams};
-  auto initialize =
-      impl.Request("initialize", init_params, impl.config.initialize_timeout);
-  if (!initialize.has_value()) {
-    impl.FailClient(initialize.error());
-    return std::unexpected(*impl.terminal_error);
-  }
-  auto parsed_info = ParseInitializeResult(initialize->result_json);
-  if (!parsed_info.has_value()) {
-    impl.FailClient(parsed_info.error());
-    return std::unexpected(*impl.terminal_error);
-  }
-  impl.info = std::move(*parsed_info);
-
-  auto initialized = EncodeMcpNotification("notifications/initialized");
-  if (!initialized.has_value()) {
-    impl.FailClient(std::move(initialized.error()));
-    return std::unexpected(*impl.terminal_error);
-  }
-  impl.AppendOutbound(*initialized);
-  impl.FlushOutbound();
-  if (impl.failed) {
-    return std::unexpected(*impl.terminal_error);
-  }
-
-  std::string cursor;
-  for (std::size_t page = 0;; ++page) {
-    if (page >= 64) {
-      impl.FailClient(impl.Error(McpErrorKind::kProtocolError,
-                                "tools/list pagination exceeded 64 pages"));
-      return std::unexpected(*impl.terminal_error);
-    }
-    std::string params;
-    if (!cursor.empty()) {
-      params = R"({"cursor":)";
-      AppendEscapedJsonString(params, cursor);
-      params.push_back('}');
-    }
-    auto response =
-        impl.Request("tools/list", params, impl.config.request_timeout);
-    if (!response.has_value()) {
-      impl.FailClient(response.error());
-      return std::unexpected(*impl.terminal_error);
-    }
-    auto parsed = ParseToolsListResult(response->result_json);
-    if (!parsed.has_value()) {
-      auto error = parsed.error();
-      error.server = impl.config.name;
-      impl.FailClient(std::move(error));
-      return std::unexpected(*impl.terminal_error);
-    }
-    for (McpToolDescriptor& tool : parsed->tools) {
-      // Keep the first occurrence of a duplicated name so registration stays
-      // deterministic.
-      const bool duplicate =
-          std::any_of(impl.tools.begin(), impl.tools.end(),
-                      [&tool](const McpToolDescriptor& existing) {
-                        return existing.name == tool.name;
-                      });
-      if (!duplicate) {
-        impl.tools.push_back(std::move(tool));
-      }
-    }
-    if (parsed->next_cursor.empty()) {
-      break;
-    }
-    cursor = std::move(parsed->next_cursor);
-  }
-  return {};
+  return impl_->Start(std::move(config));
 }
 
-bool McpStdioClient::Running() const noexcept { return impl_->running; }
+bool McpStdioClient::Running() const noexcept { return impl_->peer.Running(); }
 
 const std::string& McpStdioClient::ServerName() const noexcept {
-  return impl_->config.name;
+  return impl_->peer.ServerName();
 }
 
 const McpServerInfo& McpStdioClient::Info() const noexcept {
-  return impl_->info;
+  return impl_->peer.Info();
 }
 
 const std::vector<McpToolDescriptor>& McpStdioClient::Tools() const noexcept {
-  return impl_->tools;
+  return impl_->peer.Tools();
 }
 
 const std::vector<std::string>& McpStdioClient::StderrLines() const noexcept {
@@ -554,38 +451,10 @@ McpResult<McpCallResult> McpStdioClient::CallTool(
     std::string_view tool_name, std::string_view arguments_json,
     std::optional<std::chrono::milliseconds> timeout) {
   Impl& impl = *impl_;
-  if (!impl.running) {
-    return std::unexpected(
-        impl.Error(McpErrorKind::kTransportClosed, "server is not running"));
-  }
-  if (tool_name.empty()) {
-    return std::unexpected(impl.Error(McpErrorKind::kProtocolError,
-                                     "tool name must be non-empty"));
-  }
-  auto valid_arguments = ValidateMcpArguments(arguments_json);
-  if (!valid_arguments.has_value()) {
-    auto error = valid_arguments.error();
-    error.server = impl.config.name;
-    return std::unexpected(std::move(error));
-  }
-  std::string params = R"({"name":)";
-  AppendEscapedJsonString(params, tool_name);
-  params += R"(,"arguments":)";
-  params += arguments_json.empty() ? "{}" : arguments_json;
-  params.push_back('}');
-
-  auto response = impl.Request("tools/call", params,
-                               timeout.value_or(impl.config.request_timeout));
-  if (!response.has_value()) {
-    return std::unexpected(std::move(response.error()));
-  }
-  auto parsed = ParseCallToolResult(response->result_json);
-  if (!parsed.has_value()) {
-    auto error = parsed.error();
-    error.server = impl.config.name;
-    return std::unexpected(std::move(error));
-  }
-  return parsed;
+  const McpExchange exchange = impl.MakeExchange();
+  return impl.peer.CallTool(tool_name, arguments_json,
+                            timeout.value_or(impl.config.request_timeout),
+                            exchange);
 }
 
 void McpStdioClient::Stop(std::chrono::milliseconds grace) {

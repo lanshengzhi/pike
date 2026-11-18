@@ -127,6 +127,7 @@ add_library(pike_tools STATIC
   src/tools/ToolPipeline.cpp
   src/tools/CodemodeSandbox.cpp
   src/tools/McpProtocol.cpp
+  src/tools/McpPeer.cpp
   src/tools/McpStdioClient.cpp
   src/tools/McpStdioRecorder.cpp
   src/tools/McpToolSource.cpp
@@ -283,6 +284,7 @@ add_executable(pike_tests
   tests/tools/ToolPipelineTest.cpp
   tests/tools/CodemodeSandboxTest.cpp
   tests/tools/McpProtocolTest.cpp
+  tests/tools/McpPeerTest.cpp
   tests/tools/McpStdioClientTest.cpp
   tests/tools/McpStdioRecordingTest.cpp
   tests/tools/McpConfigTest.cpp

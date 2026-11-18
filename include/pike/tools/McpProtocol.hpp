@@ -110,6 +110,26 @@ struct McpIncoming {
 
 // ---- Encoding (single-line JSON, no trailing newline) ----
 
+// The client's initialize params: the negotiated protocol version, the
+// roots capability, and pike's implementation identity. One constant so
+// every transport offers the same capability surface byte-for-byte.
+inline constexpr std::string_view kMcpInitializeParams =
+    R"({"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":"0.1.0"}})";
+
+// Params objects for the fixed client->server methods: the single place
+// the member order and string escaping live, so both transports put the
+// same bytes on the wire. Empty text means the params member is absent.
+
+// A tools/list page request: `{"cursor":...}` from the second page on,
+// nothing for the first.
+[[nodiscard]] std::string EncodeMcpToolsListParams(
+    std::string_view next_cursor);
+
+// A tools/call request: `arguments_json` follows ValidateMcpArguments (empty
+// text means "{}"); `tool_name` is escaped as one JSON string.
+[[nodiscard]] McpResult<std::string> EncodeMcpCallToolParams(
+    std::string_view tool_name, std::string_view arguments_json);
+
 [[nodiscard]] McpResult<std::string> EncodeMcpRequest(
     std::int64_t id, std::string_view method, std::string_view params_json = {});
 [[nodiscard]] McpResult<std::string> EncodeMcpNotification(

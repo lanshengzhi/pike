@@ -90,6 +90,18 @@ _Avoid_: Function signature, JSON blob, tool descriptor
 The single declarative source of a built-in tool's argument surface, from which both the accepted keys and the published Tool Schema derive; a key may parse without being published, so acceptance can be a strict superset of advertisement for legacy compatibility, never the reverse.
 _Avoid_: Hand-synced schema literal, argument DTO
 
+**MCP Peer**:
+The client half of one MCP server conversation — request identity, response matching, the initialize-then-discover sequence, and the handling of messages that break the protocol — written once and shared by every MCP transport.
+_Avoid_: Transport wrapper, per-transport protocol copy, connection object
+
+**Protocol Violation**:
+A message from an MCP server that the JSON-RPC conversation cannot take as an answer, a request, or a notification: one that cannot be decoded, or a response that names no pending request.
+_Avoid_: Malformed frame, transport error
+
+**Violation Policy**:
+How an MCP peer takes a Protocol Violation: end the whole conversation, or fail only the exchange the message belonged to.
+_Avoid_: Error suppression, per-frame retry mode
+
 **Recovery Policy**:
 The structured decision rule in a Prompt Run that maps typed inference failures to backoff retries, automatic context compaction, or terminal errors without inspecting error text.
 _Avoid_: Regex error matcher, adapter-level silent retry

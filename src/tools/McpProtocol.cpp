@@ -292,6 +292,30 @@ bool IsFatalMcpError(McpErrorKind kind) noexcept {
          kind == McpErrorKind::kTransportClosed;
 }
 
+std::string EncodeMcpToolsListParams(std::string_view next_cursor) {
+  if (next_cursor.empty()) {
+    return {};
+  }
+  std::string params = R"({"cursor":)";
+  AppendEscapedJsonString(params, next_cursor);
+  params.push_back('}');
+  return params;
+}
+
+McpResult<std::string> EncodeMcpCallToolParams(std::string_view tool_name,
+                                                std::string_view arguments_json) {
+  auto valid = ValidateMcpArguments(arguments_json);
+  if (!valid.has_value()) {
+    return std::unexpected(std::move(valid.error()));
+  }
+  std::string params = R"({"name":)";
+  AppendEscapedJsonString(params, tool_name);
+  params += R"(,"arguments":)";
+  params += arguments_json.empty() ? "{}" : arguments_json;
+  params.push_back('}');
+  return params;
+}
+
 McpResult<std::string> EncodeMcpRequest(std::int64_t id, std::string_view method,
                                         std::string_view params_json) {
   if (method.empty()) {
