@@ -117,8 +117,12 @@ class TurnEngine {
     // Optional summarizer override (tests or a custom policy). Empty uses
     // SummarizeWithProvider through the same Provider Adapter.
     CompactionSummarizer summarizer{};
-    // Polled while waiting for a retry timer so an interrupt command can end
-    // the backoff without waiting for the full delay.
+    // Polled at two boundaries so an interrupt command can end the run
+    // deterministically: while waiting for a retry timer (ending the backoff
+    // without waiting out the delay), and at the top of every turn iteration
+    // before the next model request, where an interrupt that landed during
+    // tool work ends the run aborted with those tool results already
+    // recorded (ADR-0007).
     std::function<bool()> cancellation_requested{};
     // Polled at the model loop's injection boundaries for queued user
     // messages: steering before every model request that follows tool work,

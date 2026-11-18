@@ -20,6 +20,7 @@ using pike::session::BranchSummaryRecord;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::ConversationRecord;
 using pike::session::JournalReader;
+using pike::session::RunOutcomeRecord;
 using pike::session::JournalWriter;
 using pike::session::ListPersistedSessions;
 using pike::session::ToolCallRecord;
@@ -152,6 +153,12 @@ TEST_CASE("JournalWriter: every ConversationRecord variant round-trips losslessl
       CompactionBoundaryRecord{
           .summary = "compacted seven older records",
           .compacted_record_count = 7,
+      },
+      RunOutcomeRecord{
+          .outcome = "aborted",
+          .finish_reason = "stop",
+          .error_code = "UpstreamServerError",
+          .error_message = "interrupt raced with an upstream 500",
       },
   };
 

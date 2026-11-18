@@ -276,7 +276,8 @@ TEST_CASE("SessionCoordinator: every turn transition is published through one pa
   CHECK(captured.patches.size() == final_state.revision);
   CHECK(CountPatches<PromptAdmitted>(captured.patches) == 1);
   CHECK(CountPatches<AssistantTextDelta>(captured.patches) >= 2);
-  CHECK(CountPatches<RecordAppended>(captured.patches) == 3);
+  // prompt, assistant, tool result, and the terminal outcome marker.
+  CHECK(CountPatches<RecordAppended>(captured.patches) == 4);
   CHECK(CountPatches<ToolStarted>(captured.patches) == 1);
   CHECK(CountPatches<ToolOutputDelta>(captured.patches) >= 1);
   CHECK(CountPatches<ToolPhaseChanged>(captured.patches) >= 1);
@@ -292,11 +293,18 @@ TEST_CASE("SessionCoordinator: every turn transition is published through one pa
   CHECK(final_state.prompt == "go");
   CHECK(final_state.streaming_text.empty());
   CHECK(final_state.active_tools.empty());
-  REQUIRE(final_state.records.size() == 4);
+  REQUIRE(final_state.records.size() == 5);
   CHECK(final_state.active_cursor == final_state.records.back().id);
   CHECK(std::get<pike::session::AssistantTurnRecord>(
-            final_state.records.back().record)
+            final_state.records[3].record)
             .text == "Done.");
+  // The run's terminal outcome marker closes the record stream.
+  CHECK(std::get<pike::session::RunOutcomeRecord>(
+            final_state.records[4].record)
+            .outcome == "completed");
+  CHECK(std::get<pike::session::RunOutcomeRecord>(
+            final_state.records[4].record)
+            .finish_reason == "stop");
 }
 
 TEST_CASE("SessionCoordinator: a mid-turn late joiner receives the live tool tail and converges") {
@@ -520,8 +528,13 @@ TEST_CASE("SessionCoordinator: records are committed to the journal before the r
 
   auto final_snapshot = journal->LoadSession(history.session_id());
   REQUIRE(final_snapshot.has_value());
-  CHECK(final_snapshot->records.size() == 4);
-  CHECK(coordinator.Snapshot().records.size() == 4);
+  // prompt, assistant, tool, final answer, and the run's terminal outcome
+  // marker.
+  CHECK(final_snapshot->records.size() == 5);
+  CHECK(coordinator.Snapshot().records.size() == 5);
+  CHECK(std::get<pike::session::RunOutcomeRecord>(
+            final_snapshot->records[4].record)
+            .outcome == "completed");
 }
 
 TEST_CASE("SessionCoordinator: an interrupt command cancels the active provider transfer") {
@@ -557,8 +570,90 @@ TEST_CASE("SessionCoordinator: an interrupt command cancels the active provider 
   CHECK(interrupt_submitted);
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.status == SessionStatus::kIdle);
-  CHECK(snapshot.last_error_code == "Cancelled");
+  // The interrupted transfer classifies the run as Aborted, not as a
+  // Cancelled failure: the outcome is projected and the error state stays
+  // clean (ADR-0007).
+  CHECK(snapshot.last_outcome == pike::session::RunOutcome::kAborted);
+  CHECK(snapshot.last_error_code.empty());
+  CHECK(snapshot.last_error_message.empty());
   CHECK(!snapshot.interrupt_requested);
+}
+
+TEST_CASE("SessionCoordinator: an interrupt during in-flight tool work records aborted results and persists them") {
+  pike::test::TempSessionDb db;
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+
+  // Turn 1 requests a slow bash call; the scripted second turn must never be
+  // consumed because the interrupt ends the run at the next model request.
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {TextDelta{.text = "Working. "},
+                          ToolCall{.index = 0,
+                                   .id = "c_slow",
+                                   .name = "bash",
+                                   .arguments =
+                                       "{\"command\":\"sleep 30\"}"},
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "must not arrive"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+
+  auto journal = pike::session::JournalWriter::Open(db.path());
+  REQUIRE(journal.has_value());
+  auto created =
+      pike::session::ConversationHistory::Create(*journal, "tool abort");
+  REQUIRE(created.has_value());
+  pike::session::ConversationHistory history = std::move(*created);
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
+
+  bool interrupt_submitted = false;
+  const pike::OpId timer = loop.ScheduleTimerAfter(
+      pike::EventLoop::Milliseconds{50}, [&] {
+        interrupt_submitted =
+            coordinator.Submit(SessionCommand{InterruptRun{}}).has_value();
+      });
+
+  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  CHECK(loop.CancelTimer(timer) == false);
+  REQUIRE(!result.has_value());
+  CHECK(interrupt_submitted);
+  // The engine ended the run at the next-request interrupt boundary.
+  CHECK(result.error().code == pike::ErrorCode::kCancelled);
+  CHECK(result.error().message == "prompt run interrupted");
+  REQUIRE(adapter.Requests().size() == 1);
+
+  const ReadModelBase snapshot = coordinator.Snapshot();
+  CHECK(snapshot.status == SessionStatus::kIdle);
+  CHECK(snapshot.last_outcome == pike::session::RunOutcome::kAborted);
+  CHECK(snapshot.last_error_code.empty());
+
+  // The in-flight tool call recorded an aborted result that persisted with
+  // pi's "Operation aborted" (pi agent-loop.ts:626), and the run's terminal
+  // marker mirrors the Aborted outcome into the journal (ADR-0007).
+  const auto persisted = journal->LoadSession(history.session_id());
+  REQUIRE(persisted.has_value());
+  REQUIRE(persisted->records.size() == 4);
+  const auto* aborted_tool = std::get_if<ToolExecutionRecord>(
+      &persisted->records[2].record);
+  REQUIRE(aborted_tool != nullptr);
+  CHECK(aborted_tool->tool_call_id == "c_slow");
+  CHECK(!aborted_tool->success);
+  CHECK(aborted_tool->error_code == "Cancelled");
+  CHECK(aborted_tool->error_message == "Operation aborted");
+  const auto* marker = std::get_if<pike::session::RunOutcomeRecord>(
+      &persisted->records[3].record);
+  REQUIRE(marker != nullptr);
+  CHECK(marker->outcome == "aborted");
+  // The finish reason of a run that never completed its final turn is the
+  // immaterial default; the outcome outranks it in the PiStopReason mapping.
+  CHECK(marker->finish_reason == "stop");
+  CHECK(marker->error_code == "Cancelled");
+  CHECK(marker->error_message == "prompt run interrupted");
 }
 
 TEST_CASE("SessionCoordinator::Open owns the journal and history through the session lifecycle") {
@@ -595,7 +690,8 @@ TEST_CASE("SessionCoordinator::Open owns the journal and history through the ses
 
     REQUIRE(coordinator->Submit(SessionCommand{SubmitPrompt{"one"}})
                 .has_value());
-    CHECK(coordinator->Snapshot().records.size() == 2);
+    // prompt, assistant, and the terminal outcome marker.
+    CHECK(coordinator->Snapshot().records.size() == 3);
     // The coordinator (not the caller) owns the journal: the session is
     // listable without any external JournalWriter handle.
     listed = pike::session::ListPersistedSessions(db.path());
@@ -603,7 +699,7 @@ TEST_CASE("SessionCoordinator::Open owns the journal and history through the ses
     REQUIRE(listed->size() == 1);
     CHECK((*listed)[0].session_id == session_id);
     CHECK((*listed)[0].title == "opened fresh");
-    CHECK((*listed)[0].record_count == 2);
+    CHECK((*listed)[0].record_count == 3);
   }  // <- coordinator and its owned journal/history are destroyed here.
 
   // Resume reloads the persisted tree and cursor into a coordinator-owned
@@ -618,8 +714,8 @@ TEST_CASE("SessionCoordinator::Open owns the journal and history through the ses
     auto coordinator = std::move(*reopened);
     const ReadModelBase snapshot = coordinator->Snapshot();
     CHECK(snapshot.session_id == session_id);
-    CHECK(snapshot.records.size() == 2);
-    CHECK(snapshot.lineage.size() == 2);
+    CHECK(snapshot.records.size() == 3);
+    CHECK(snapshot.lineage.size() == 3);
     REQUIRE(coordinator->Submit(SessionCommand{SubmitPrompt{"two"}})
                 .has_value());
     return snapshot.records[0].id;
@@ -643,8 +739,8 @@ TEST_CASE("SessionCoordinator::Open owns the journal and history through the ses
     auto listed = pike::session::ListPersistedSessions(db.path());
     REQUIRE(listed.has_value());
     REQUIRE(listed->size() == 1);
-    // 2 ("one") + 2 ("two") + 2 ("branched") durable records.
-    CHECK((*listed)[0].record_count == 6);
+    // 3 ("one") + 3 ("two") + 3 ("branched") durable records.
+    CHECK((*listed)[0].record_count == 9);
   }
 }
 

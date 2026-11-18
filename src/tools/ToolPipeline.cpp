@@ -1449,9 +1449,13 @@ ToolOutcome BashOutcome(const ToolCallRequest& request,
                                              std::to_string(timeout.count()) + "ms"),
                          std::move(content));
     case pike::ProcDriver::ExitReason::kCancelled:
+      // Interrupted in flight: the call records an aborted result with pi's
+      // "Operation aborted" (pi agent-loop.ts:626) and keeps the partial
+      // output in the content, so no call is left without a result and the
+      // record persists like any other tool outcome (ADR-0007).
       return FailOutcome(request,
                          pike::MakeError(pike::ErrorCode::kCancelled,
-                                         "bash: command was cancelled"),
+                                         "Operation aborted"),
                          std::move(content));
   }
   return FailOutcome(request, pike::MakeError(pike::ErrorCode::kInternal,

@@ -50,6 +50,7 @@ using pike::session::RecoveryRetryScheduled;
 using pike::session::RecoveryRetryStarted;
 using pike::session::RecordAppended;
 using pike::session::RunFinished;
+using pike::session::RunOutcome;
 using pike::session::ClearQueuedPrompts;
 using pike::session::SessionClosed;
 using pike::session::SessionCommand;
@@ -234,10 +235,22 @@ ReadModelPatchPayload SeededPayload(std::mt19937& rng, std::uint64_t step) {
       }
     case 13:
       return InterruptRequested{};
-    default:
-      return RunFinished{.success = (rng() % 3) != 0,
-                         .error_code = "RateLimited",
-                         .error_message = "try again later"};
+    default: {
+      // Cycle the three outcomes so the replay covers the terminal projection
+      // of each, matching the new three-valued RunFinished shape.
+      static constexpr RunOutcome kCycle[3] = {
+          RunOutcome::kCompleted, RunOutcome::kAborted, RunOutcome::kError};
+      const RunOutcome outcome = kCycle[rng() % 3];
+      return RunFinished{.outcome = outcome,
+                         .error_code =
+                             outcome == RunOutcome::kCompleted
+                                 ? std::string{}
+                                 : std::string{"RateLimited"},
+                         .error_message =
+                             outcome == RunOutcome::kCompleted
+                                 ? std::string{}
+                                 : std::string{"try again later"}};
+    }
   }
 }
 
@@ -298,7 +311,7 @@ TEST_CASE("ReadModel: ordered patches transform a Base into the exact live proje
            },
        }},
       {.revision = 11,
-       .payload = RunFinished{.success = true}},
+       .payload = RunFinished{.outcome = RunOutcome::kCompleted}},
   };
 
   const auto applied = ApplyReadModelPatches(base, patches);
@@ -376,7 +389,8 @@ TEST_CASE("ReadModel: recovery retry and compaction state are recoverable from B
            .record = CompactionBoundaryRecord{.summary = "small context",
                                               .compacted_record_count = 2},
        }},
-      {.revision = 8, .payload = RunFinished{.success = true}},
+      {.revision = 8,
+       .payload = RunFinished{.outcome = RunOutcome::kCompleted}},
   };
 
   const auto applied = ApplyReadModelPatches(base, patches);
@@ -403,7 +417,7 @@ TEST_CASE("ReadModel: recovery retry and compaction state are recoverable from B
   // A failed run keeps the terminal structured code visible.
   const std::vector<ReadModelPatch> failed{
       {.revision = 1,
-       .payload = RunFinished{.success = false,
+       .payload = RunFinished{.outcome = RunOutcome::kError,
                               .error_code = "RateLimited",
                               .error_message = "still limited"}},
   };
@@ -464,7 +478,7 @@ TEST_CASE("ReadModel: queued-message patches replay into an exactly settled proj
       {.revision = 3, .payload = QueuedPromptsChanged{.prompts = both}},
       {.revision = 4, .payload = QueuedPromptsChanged{.prompts = follow_up_only}},
       {.revision = 5,
-       .payload = RunFinished{.success = false,
+       .payload = RunFinished{.outcome = RunOutcome::kAborted,
                               .error_code = "Cancelled",
                               .error_message = "interrupted"}},
   };
@@ -648,7 +662,7 @@ TEST_CASE("ReadModel: terminal patches clear live state and settle the projectio
     const ReadModelBase base = running_state();
     const ReadModelBase failed = ApplyReadModelPatch(
         base, ReadModelPatch{.revision = base.revision + 1,
-                             .payload = RunFinished{.success = false,
+                             .payload = RunFinished{.outcome = RunOutcome::kError,
                                                     .error_code = "RateLimited",
                                                     .error_message = "limited"}});
     CHECK(failed.status == SessionStatus::kIdle);
@@ -658,10 +672,36 @@ TEST_CASE("ReadModel: terminal patches clear live state and settle the projectio
     CHECK(!failed.interrupt_requested);
     CHECK(failed.recovery.phase == RecoveryPhase::kIdle);
     CHECK(failed.recovery.retry_remaining_ms == 0);
+    CHECK(failed.last_outcome == RunOutcome::kError);
     CHECK(failed.last_error_code == "RateLimited");
     CHECK(failed.last_error_message == "limited");
     CHECK(failed.recovery.error_code == "RateLimited");
     CHECK(failed.settled());
+  }
+
+  SUBCASE("an aborted run clears live state and is not a failure") {
+    ReadModelBase base = running_state();
+    base.last_error_code = "RateLimited";
+    base.last_error_message = "stale";
+    const ReadModelBase aborted = ApplyReadModelPatch(
+        base, ReadModelPatch{
+                  .revision = base.revision + 1,
+                  .payload = RunFinished{
+                      .outcome = RunOutcome::kAborted,
+                      .error_code = "UpstreamServerError",
+                      .error_message = "interrupt raced with a 500"}});
+    CHECK(aborted.status == SessionStatus::kIdle);
+    CHECK(aborted.streaming_text.empty());
+    CHECK(aborted.active_tools.empty());
+    CHECK(!aborted.interrupt_requested);
+    CHECK(aborted.recovery.phase == RecoveryPhase::kIdle);
+    // The outcome is carried; the error projection is cleared because an
+    // aborted run is not a failure (ADR-0007).
+    CHECK(aborted.last_outcome == RunOutcome::kAborted);
+    CHECK(aborted.last_error_code.empty());
+    CHECK(aborted.last_error_message.empty());
+    CHECK(aborted.recovery.error_code.empty());
+    CHECK(aborted.settled());
   }
 
   SUBCASE("a successful run also clears the previous error") {
@@ -672,10 +712,11 @@ TEST_CASE("ReadModel: terminal patches clear live state and settle the projectio
         base, ReadModelPatch{
                   .revision = base.revision + 1,
                   .payload =
-                      RunFinished{.success = true,
+                      RunFinished{.outcome = RunOutcome::kCompleted,
                                   .finish_reason =
                                       pike::ai::FinishReason::kLength}});
     CHECK(finished.status == SessionStatus::kIdle);
+    CHECK(finished.last_outcome == RunOutcome::kCompleted);
     CHECK(finished.last_error_code.empty());
     CHECK(finished.last_error_message.empty());
     CHECK(finished.recovery.error_code.empty());
@@ -713,7 +754,8 @@ TEST_CASE("ReadModel: patch replay rejects gaps, duplicates and stale bases") {
   const std::vector<ReadModelPatch> valid{
       {.revision = 1, .payload = PromptAdmitted{.prompt = "go"}},
       {.revision = 2, .payload = AssistantTextDelta{.text = "ok"}},
-      {.revision = 3, .payload = RunFinished{.success = true}},
+      {.revision = 3,
+       .payload = RunFinished{.outcome = RunOutcome::kCompleted}},
   };
 
   SUBCASE("an empty patch sequence is the identity") {

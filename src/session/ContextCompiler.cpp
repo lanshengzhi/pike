@@ -10,6 +10,12 @@
 namespace pike::session {
 namespace {
 
+// Run outcome markers are session bookkeeping, not conversation content:
+// they never reach the model (ADR-0007).
+bool IsRunOutcome(const ConversationRecord& record) {
+  return std::holds_alternative<RunOutcomeRecord>(record);
+}
+
 pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
   pike::ai::ModelMessage message;
   std::visit(
@@ -91,6 +97,9 @@ pike::ai::InferenceRequest CompileLineage(
   if (last_boundary == count) {
     request.messages.reserve(count);
     for (const ConversationRecord& record : records) {
+      if (IsRunOutcome(record)) {
+        continue;
+      }
       request.messages.push_back(CompileRecord(record));
     }
     return request;
@@ -141,12 +150,16 @@ pike::ai::InferenceRequest CompileLineage(
                            (count - last_boundary - 1));
   request.messages.push_back(CompileRecord(records[last_boundary]));
   for (std::size_t i = kept_start; i < last_boundary; ++i) {
-    if (std::holds_alternative<CompactionBoundaryRecord>(records[i])) {
+    if (std::holds_alternative<CompactionBoundaryRecord>(records[i]) ||
+        IsRunOutcome(records[i])) {
       continue;
     }
     request.messages.push_back(CompileRecord(records[i]));
   }
   for (std::size_t i = last_boundary + 1; i < count; ++i) {
+    if (IsRunOutcome(records[i])) {
+      continue;
+    }
     request.messages.push_back(CompileRecord(records[i]));
   }
   return request;

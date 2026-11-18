@@ -238,10 +238,14 @@ int RunPrintMode(const PrintOptions& options) {
   // AssistantTextDelta patches: those are turn-local stream fragments and
   // must not leak onto stdout when a later turn produces the real answer.
   // The committed AssistantTurnRecord is the authoritative text, and
-  // RunFinished carries the provider's structured finish reason.
+  // RunFinished carries the run's three-valued outcome plus the provider's
+  // structured finish reason.
   struct RunView {
     std::string final_text{};
     pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
+    pike::session::RunOutcome outcome{
+        pike::session::RunOutcome::kCompleted};
+    std::string outcome_detail{};
     bool finished{false};
   };
   RunView current;
@@ -266,6 +270,8 @@ int RunPrintMode(const PrintOptions& options) {
               } else if constexpr (std::is_same_v<
                                        T, pike::session::RunFinished>) {
                 current.finish_reason = payload.finish_reason;
+                current.outcome = payload.outcome;
+                current.outcome_detail = payload.error_message;
                 current.finished = true;
               }
             },
@@ -279,7 +285,17 @@ int RunPrintMode(const PrintOptions& options) {
                          ->Submit(pike::session::SessionCommand{
                              pike::session::SubmitPrompt{.prompt = prompt}});
     if (!run.has_value()) {
-      WriteStderr(pike::FormatError(run.error()));
+      // pi's print mode treats an aborted run like an error for exit
+      // purposes (pi modes/print-mode.ts:154): non-zero exit with one stderr
+      // line. The aborted line is the outcome's detail, not an Error[..]
+      // failure report (ADR-0007).
+      if (current.outcome == pike::session::RunOutcome::kAborted) {
+        WriteStderr(current.outcome_detail.empty()
+                        ? std::string{"Request aborted"}
+                        : current.outcome_detail);
+      } else {
+        WriteStderr(pike::FormatError(run.error()));
+      }
       return 1;
     }
     if (!current.finished) {

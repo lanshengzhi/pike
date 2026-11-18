@@ -40,6 +40,7 @@ using pike::session::QueuedPromptsChanged;
 using pike::session::ReadModelBase;
 using pike::session::ReadModelEvent;
 using pike::session::ReadModelPatch;
+using pike::session::RunOutcomeRecord;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
 using pike::session::SessionStatus;
@@ -184,7 +185,7 @@ TEST_CASE("PromptQueue: a message submitted mid-run steers the active run") {
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
   CHECK(snapshot.prompt_runs == 1);
-  REQUIRE(snapshot.records.size() == 6);
+  REQUIRE(snapshot.records.size() == 7);
   const auto* injected = std::get_if<UserPromptRecord>(
       &snapshot.records[4].record);
   REQUIRE(injected != nullptr);
@@ -192,6 +193,10 @@ TEST_CASE("PromptQueue: a message submitted mid-run steers the active run") {
   CHECK(std::get<pike::session::AssistantTurnRecord>(
             snapshot.records[5].record)
             .text == "Steered answer.");
+  // The run's terminal outcome marker closes the record sequence.
+  CHECK(std::get<pike::session::RunOutcomeRecord>(
+            snapshot.records[6].record)
+            .outcome == "completed");
 
   ReadModelBase initial{};
   const std::vector<ReadModelPatch> patches = DrainPatches(live, &initial);
@@ -259,10 +264,13 @@ TEST_CASE("PromptQueue: a follow-up waits until the run would settle") {
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
-  REQUIRE(snapshot.records.size() == 6);
+  REQUIRE(snapshot.records.size() == 7);
   CHECK(std::get<pike::session::AssistantTurnRecord>(
-            snapshot.records.back().record)
+            snapshot.records[5].record)
             .text == "Follow-up answer.");
+  CHECK(std::get<pike::session::RunOutcomeRecord>(
+            snapshot.records[6].record)
+            .outcome == "completed");
 
   ReadModelBase initial{};
   const std::vector<ReadModelPatch> patches = DrainPatches(live, &initial);
@@ -329,7 +337,7 @@ TEST_CASE("PromptQueue: mixed steering and follow-up drain one at a time") {
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
-  REQUIRE(snapshot.records.size() == 9);
+  REQUIRE(snapshot.records.size() == 10);
   CHECK(snapshot.records[3].record == pike::session::ConversationRecord{
                                          UserPromptRecord{.text = "steer-one"}});
   CHECK(snapshot.records[5].record == pike::session::ConversationRecord{
@@ -515,7 +523,11 @@ TEST_CASE("PromptQueue: an interrupted run keeps its queued messages") {
 
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.status == SessionStatus::kIdle);
-  CHECK(snapshot.last_error_code == "Cancelled");
+  // The interrupted run is Aborted, not a failure: the outcome is projected,
+  // and no error code rides the error state (ADR-0007).
+  CHECK(snapshot.last_outcome == pike::session::RunOutcome::kAborted);
+  CHECK(snapshot.last_error_code.empty());
+  CHECK(snapshot.last_error_message.empty());
   // The run ended, but the queued message was not injected: idle yet not
   // settled, and the queue is still exactly what the frontend submitted.
   REQUIRE(snapshot.queued_prompts.size() == 1);
@@ -600,13 +612,18 @@ TEST_CASE("PromptQueue: a failed run leaves queued work that the next run delive
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
-  REQUIRE(snapshot.records.size() == 5);
+  REQUIRE(snapshot.records.size() == 6);
   CHECK(snapshot.records[3].record ==
         pike::session::ConversationRecord{
             UserPromptRecord{.text = "carry this over"}});
   CHECK(std::get<pike::session::AssistantTurnRecord>(
-            snapshot.records.back().record)
+            snapshot.records[4].record)
             .text == "delivered");
+  // The failed first run committed nothing, so only the second run carries
+  // a terminal outcome marker.
+  CHECK(std::get<RunOutcomeRecord>(snapshot.records[5].record)
+            .outcome == "completed");
+  CHECK(snapshot.last_outcome == pike::session::RunOutcome::kCompleted);
 
   ReadModelBase initial{};
   const std::vector<ReadModelPatch> patches = DrainPatches(live, &initial);
@@ -663,7 +680,7 @@ TEST_CASE("PromptQueue: an injected message is journaled and replays on resume")
   // consumed it, exactly like the prompt the run was admitted with.
   auto snapshot = journal->LoadSession(history.session_id());
   REQUIRE(snapshot.has_value());
-  REQUIRE(snapshot->records.size() == 5);
+  REQUIRE(snapshot->records.size() == 6);
   const auto* injected =
       std::get_if<UserPromptRecord>(&snapshot->records[3].record);
   REQUIRE(injected != nullptr);
@@ -680,7 +697,7 @@ TEST_CASE("PromptQueue: an injected message is journaled and replays on resume")
   REQUIRE(resumed.has_value());
   const std::vector<pike::session::ConversationRecord> active =
       resumed->ActiveRecords();
-  REQUIRE(active.size() == 5);
+  REQUIRE(active.size() == 6);
   CHECK(active[3] ==
         pike::session::ConversationRecord{UserPromptRecord{
             .text = "journaled steer"}});

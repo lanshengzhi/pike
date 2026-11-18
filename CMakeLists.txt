@@ -160,6 +160,7 @@ add_library(pike_session STATIC
   src/session/ReadModel.cpp
   src/session/SessionCoordinator.cpp
   src/session/RecoveryPolicy.cpp
+  src/session/RunOutcome.cpp
   src/session/CompactionPlanner.cpp
 )
 target_include_directories(pike_session
@@ -270,6 +271,7 @@ add_executable(pike_tests
   tests/session/ReadModelTest.cpp
   tests/session/SessionCoordinatorTest.cpp
   tests/session/RecoveryPolicyTest.cpp
+  tests/session/RunOutcomeTest.cpp
   tests/session/CompactionPlannerTest.cpp
   tests/session/CompactionExperienceTest.cpp
   tests/session/PromptRunRecoveryTest.cpp

@@ -30,9 +30,11 @@ struct SubmitPrompt {
 struct ClearQueuedPrompts {};
 
 // Requests cancellation of the active Prompt Run and its provider transfer /
-// in-flight tool work. The pending run publishes a failed RunFinished patch.
-// Queued Steering/Follow-Up messages are not discarded: an aborted run leaves
-// them in the Read Model queue for the next run or for the frontend to clear.
+// in-flight tool work. The pending run ends with the Aborted outcome and a
+// RunFinished patch carrying the three-valued terminal state; in-flight tool
+// calls record aborted results first. Queued Steering/Follow-Up messages
+// are not discarded: an aborted run leaves them in the Read Model queue for
+// the next run or for the frontend to clear (ADR-0007).
 struct InterruptRun {};
 
 // Re-points the active cursor at an earlier record; the next append branches

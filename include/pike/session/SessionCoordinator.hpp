@@ -155,11 +155,13 @@ class SessionCoordinator {
       pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec);
 
   // Admits one explicit intent. Prompt runs are synchronous on the reactor
-  // thread and publish every transition as it happens. A failed Prompt Run
-  // still publishes RunFinished{failure} and returns the terminal error.
-  // SubmitPrompt while a run is active queues (never rejects) the message, so
-  // frontends may call Submit from inside a reactor callback of the running
-  // run (a keystroke, a tool observer, a scheduled timer).
+  // thread and publish every transition as it happens. A Prompt Run that
+  // ends in failure or by interrupt still publishes RunFinished with its
+  // three-valued outcome and returns the terminal error (an interrupted run
+  // classifies as Aborted; ADR-0007). SubmitPrompt while a run is active
+  // queues (never rejects) the message, so frontends may call Submit from
+  // inside a reactor callback of the running run (a keystroke, a tool
+  // observer, a scheduled timer).
   [[nodiscard]] pike::Result<void> Submit(const SessionCommand& command);
 
   // Current complete Base snapshot (the same value a new observer receives).

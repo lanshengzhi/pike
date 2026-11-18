@@ -4,6 +4,7 @@
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/session/ConversationHistory.hpp"
 #include "pike/session/JournalWriter.hpp"
+#include "pike/session/RunOutcome.hpp"
 #include "pike/session/TurnEngine.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
@@ -362,6 +363,13 @@ struct SessionCoordinator::Impl {
                return TakeQueuedPrompt(delivery);
              }},
     };
+    // Conversation Records this run committed. The terminal RunOutcomeRecord
+    // mirrors the run's outcome into the journal only when the run committed
+    // at least one record: a run that ends before its first commit still
+    // journals nothing, preserving the no-empty-session discipline (T09);
+    // with records committed, the mirror lands after them, so aborted and
+    // failed runs are distinguishable in the record shape (ADR-0007).
+    std::size_t committed_records = 0;
     const auto result = engine.RunWithHistory(
         history, command.prompt,
         [this](const pike::ai::StreamEvent& event) {
@@ -373,20 +381,55 @@ struct SessionCoordinator::Impl {
             Publish(AssistantReasoningDelta{.text = reasoning->text});
           }
         },
-        [this](const ConversationRecord& record) {
+        [this, &committed_records](const ConversationRecord& record) {
+          ++committed_records;
           return CommitRecord(record);
         },
         [this](const RecoveryEvent& event) { PublishRecovery(event); });
+
+    // Three-valued terminal outcome (ADR-0007): a successful run completed;
+    // a failed run ended aborted when the operator interrupted it (the
+    // reserved layer-0 kCancelled code included) with any in-flight real
+    // error preserved as the detail, and error otherwise.
+    RunFinished finished{};
+    if (result.has_value()) {
+      finished.outcome = RunOutcome::kCompleted;
+      finished.finish_reason = result->finish_reason;
+    } else {
+      const pike::Error& error = result.error();
+      finished.outcome = ClassifyRunOutcome(error, state.interrupt_requested);
+      finished.error_code = std::string{ErrorCodeName(error.code)};
+      finished.error_message = error.message;
+    }
+
+    // Journal-first mirror of the outcome, committed before the RunFinished
+    // patch like every durable fact. A mirror-commit failure after a
+    // completed run fails the run (the durable record would misreport it);
+    // after a failed or aborted run the already-decided outcome stands and
+    // the run's terminal error is returned.
+    if (committed_records > 0) {
+      const auto mirrored = CommitRecord(ConversationRecord{RunOutcomeRecord{
+          .outcome = std::string{RunOutcomeName(finished.outcome)},
+          .finish_reason =
+              std::string{FinishReasonName(finished.finish_reason)},
+          .error_code = finished.error_code,
+          .error_message = finished.error_message,
+      }});
+      if (!mirrored.has_value() && result.has_value()) {
+        Publish(RunFinished{
+            .outcome = RunOutcome::kError,
+            .error_code =
+                std::string{ErrorCodeName(mirrored.error().code)},
+            .error_message = mirrored.error().message,
+        });
+        return std::unexpected(mirrored.error());
+      }
+    }
+
+    Publish(finished);
     if (!result.has_value()) {
-      Publish(RunFinished{
-          .success = false,
-          .error_code = std::string{ErrorCodeName(result.error().code)},
-          .error_message = result.error().message,
-      });
       return std::unexpected(result.error());
     }
-    Publish(RunFinished{.success = true,
-                        .finish_reason = result->finish_reason});
     return Ok();
   }
 

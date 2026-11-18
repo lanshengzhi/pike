@@ -48,6 +48,8 @@ using pike::session::ReadModelPatch;
 using pike::session::RecoveryEvent;
 using pike::session::RecoveryPhase;
 using pike::session::RecoveryPolicy;
+using pike::session::RunFinished;
+using pike::session::RunOutcome;
 using pike::session::RecoveryRetryCountdown;
 using pike::session::RecoveryRetryScheduled;
 using pike::session::RecoveryRetryStarted;
@@ -590,15 +592,39 @@ TEST_CASE("SessionCoordinator: interrupt during retry backoff ends the run witho
                 .has_value();
       });
 
+  auto stream = coordinator.Subscribe(64);
   const auto started = pike::EventLoop::Now();
   const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
   const auto elapsed = pike::EventLoop::Now() - started;
 
   CHECK(!loop.CancelTimer(timer));
   REQUIRE(!result.has_value());
-  CHECK(result.error().code == pike::ErrorCode::kCancelled);
   CHECK(interrupt_submitted);
   CHECK(elapsed < std::chrono::milliseconds{500});
   CHECK(coordinator.Snapshot().status == SessionStatus::kIdle);
-  CHECK(coordinator.Snapshot().last_error_code == "Cancelled");
+
+  // Cancellation wins over the in-flight provider failure, and that failure
+  // is preserved as the Aborted outcome's detail (ADR-0007): the run reports
+  // aborted, not RateLimited-failed, and the real error stays visible as
+  // the outcome's detail while the error projection stays clean.
+  CHECK(result.error().code == pike::ErrorCode::kRateLimited);
+  CHECK(result.error().message == "slow down");
+  const ReadModelBase snapshot = coordinator.Snapshot();
+  CHECK(snapshot.last_outcome == pike::session::RunOutcome::kAborted);
+  CHECK(snapshot.last_error_code.empty());
+  CHECK(snapshot.last_error_message.empty());
+
+  // The RunFinished patch carries the three-valued outcome with the real
+  // error as the aborted detail.
+  const CapturedStream captured = DrainAll(stream);
+  const auto finished = std::find_if(
+      captured.patches.begin(), captured.patches.end(),
+      [](const ReadModelPatch& patch) {
+        return std::holds_alternative<RunFinished>(patch.payload);
+      });
+  REQUIRE(finished != captured.patches.end());
+  const auto& terminal = std::get<RunFinished>(finished->payload);
+  CHECK(terminal.outcome == pike::session::RunOutcome::kAborted);
+  CHECK(terminal.error_code == "RateLimited");
+  CHECK(terminal.error_message == "slow down");
 }

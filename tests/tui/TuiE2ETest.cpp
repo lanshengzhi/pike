@@ -285,7 +285,11 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
   CHECK(process->WaitFor("sleep 10", 5000));
   CHECK(process->Write("\x1b"));  // Escape interrupts the active Prompt Run.
   CHECK(process->WaitFor("stopping", 5000));
+  // The aborted run renders as its own dim line with the preserved detail,
+  // never as an Error[..] failure status (ADR-0007).
+  CHECK(process->WaitFor("aborted> ", 5000));
   CHECK(process->WaitForCount("idle", 2, 5000));
+  CHECK(process->output().find("error> ") == std::string::npos);
 
   // The interrupted prompt is restored into the editor; clear it, then exit.
   CHECK(process->Write("\x15\x04"));

@@ -3,6 +3,7 @@
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/PromptQueue.hpp"
+#include "pike/session/RunOutcome.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
@@ -95,6 +96,11 @@ struct ReadModelBase {
   std::vector<QueuedPrompt> queued_prompts{};
   std::uint64_t prompt_runs{0};
   bool interrupt_requested{false};
+  // Terminal outcome of the most recently finished Prompt Run (completed for
+  // a session with no finished runs). An aborted run is not a failure, so
+  // it never projects into last_error_code/last_error_message; frontends
+  // read this field to render the aborted ending distinctly (ADR-0007).
+  RunOutcome last_outcome{RunOutcome::kCompleted};
   std::string last_error_code{};
   std::string last_error_message{};
 
@@ -201,13 +207,24 @@ struct CompactionStarted {
   bool operator==(const CompactionStarted&) const = default;
 };
 
+// Terminal projection of one Prompt Run. The three-valued `outcome` is the
+// contract-layer word for how the run ended (pi: completed | aborted |
+// error) and replaces the former `success` bool, which could not tell an
+// operator interrupt from a failure. `finish_reason` stays alongside it as
+// the dual field: the pair derives pi's single stopReason through the total
+// PiStopReason mapping (ADR-0007).
 struct RunFinished {
-  bool success{true};
+  RunOutcome outcome{RunOutcome::kCompleted};
+  // Outcome detail: the terminal error identity for kError; the preserved
+  // in-flight error (or the layer-0 cancellation site) for kAborted; empty
+  // for kCompleted.
   std::string error_code{};
   std::string error_message{};
-  // Structured stop reason of the final assistant turn on success. Keeping
-  // the provider's FinishReason in the RunFinished patch lets text frontends
-  // report truncation without inferring it from streamed text or deltas.
+  // Structured stop reason of the final assistant turn on completion.
+  // Keeping the provider's FinishReason in the RunFinished patch lets text
+  // frontends report truncation without inferring it from streamed text or
+  // deltas. Immaterial for kAborted/kError pairs, where the outcome outranks
+  // it in the PiStopReason mapping.
   pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
   bool operator==(const RunFinished&) const = default;
 };

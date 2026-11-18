@@ -106,7 +106,8 @@ TEST_CASE("Session E2E: pike sessions lists a persisted session and --resume con
   REQUIRE(listed->size() == 1);
   const std::string session_id = (*listed)[0].session_id;
   CHECK((*listed)[0].title == "first prompt");
-  CHECK((*listed)[0].record_count == 2);
+  // prompt, assistant, and the run's terminal outcome marker (ADR-0007).
+  CHECK((*listed)[0].record_count == 3);
 
   const RunResult sessions = RunPike({"sessions"}, env_first);
   CHECK(sessions.exit_code == 0);
@@ -137,16 +138,25 @@ TEST_CASE("Session E2E: pike sessions lists a persisted session and --resume con
 
   auto snapshot = writer->LoadSession(session_id);
   REQUIRE(snapshot.has_value());
-  REQUIRE(snapshot->records.size() == 4);
-  CHECK(snapshot->records[2].parent_id == snapshot->records[1].id);
+  REQUIRE(snapshot->records.size() == 6);
+  // The journal mirrors each run's terminal outcome: completed with the
+  // final turn's stop reason (ADR-0007).
+  CHECK(snapshot->records[2].record ==
+        pike::session::ConversationRecord{pike::session::RunOutcomeRecord{
+            .outcome = "completed", .finish_reason = "stop"}});
+  CHECK(snapshot->records[5].record ==
+        pike::session::ConversationRecord{pike::session::RunOutcomeRecord{
+            .outcome = "completed", .finish_reason = "stop"}});
   CHECK(snapshot->records[3].parent_id == snapshot->records[2].id);
-  CHECK(snapshot->summary.active_record_id == snapshot->records[3].id);
+  CHECK(snapshot->records[4].parent_id == snapshot->records[3].id);
+  CHECK(snapshot->records[5].parent_id == snapshot->records[4].id);
+  CHECK(snapshot->summary.active_record_id == snapshot->records[5].id);
 
   auto history =
       pike::session::ConversationHistory::Load(*writer, session_id);
   REQUIRE(history.has_value());
-  REQUIRE(history->ActiveRecords().size() == 4);
-  CHECK(std::get<pike::session::UserPromptRecord>(history->ActiveRecords()[2])
+  REQUIRE(history->ActiveRecords().size() == 6);
+  CHECK(std::get<pike::session::UserPromptRecord>(history->ActiveRecords()[3])
             .text == "second prompt");
 }
 
@@ -172,7 +182,7 @@ TEST_CASE("Session E2E: --fork branches from an earlier record and later resumes
   const std::string session_id = (*listed)[0].session_id;
   auto initial = writer->LoadSession(session_id);
   REQUIRE(initial.has_value());
-  REQUIRE(initial->records.size() == 2);
+  REQUIRE(initial->records.size() == 3);
   const std::string root_prompt_id = initial->records[0].id;
 
   // Fork from the first prompt: the old assistant answer must not enter the
@@ -194,18 +204,22 @@ TEST_CASE("Session E2E: --fork branches from an earlier record and later resumes
 
   auto branched = writer->LoadSession(session_id);
   REQUIRE(branched.has_value());
-  REQUIRE(branched->records.size() == 4);
-  CHECK(branched->records[2].parent_id == root_prompt_id);
-  CHECK(branched->records[3].parent_id == branched->records[2].id);
-  CHECK(branched->summary.active_record_id == branched->records[3].id);
+  REQUIRE(branched->records.size() == 6);
+  CHECK(branched->records[3].parent_id == root_prompt_id);
+  CHECK(branched->records[4].parent_id == branched->records[3].id);
+  CHECK(branched->records[5].parent_id == branched->records[4].id);
+  CHECK(branched->records[5].record ==
+        pike::session::ConversationRecord{pike::session::RunOutcomeRecord{
+            .outcome = "completed", .finish_reason = "stop"}});
+  CHECK(branched->summary.active_record_id == branched->records[5].id);
 
   auto history =
       pike::session::ConversationHistory::Load(*writer, session_id);
   REQUIRE(history.has_value());
-  CHECK(history->LineageIds().size() == 3);
+  CHECK(history->LineageIds().size() == 4);
   CHECK(history->LineageIds()[0] == root_prompt_id);
   const auto active = history->ActiveRecords();
-  REQUIRE(active.size() == 3);
+  REQUIRE(active.size() == 4);
   CHECK(std::get<pike::session::UserPromptRecord>(active[1]).text ==
         "forked prompt");
 

@@ -145,14 +145,18 @@ ReadModelBase ApplyReadModelPatch(const ReadModelBase& base,
           next.interrupt_requested = false;
           next.recovery.phase = RecoveryPhase::kIdle;
           next.recovery.retry_remaining_ms = 0;
-          if (value.success) {
-            next.last_error_code.clear();
-            next.last_error_message.clear();
-            next.recovery.error_code.clear();
-          } else {
+          next.last_outcome = value.outcome;
+          if (value.outcome == RunOutcome::kError) {
             next.last_error_code = value.error_code;
             next.last_error_message = value.error_message;
             next.recovery.error_code = value.error_code;
+          } else {
+            // Completed and aborted are not failures. An aborted run keeps
+            // no error projection (ADR-0007): its detail rides the patch and
+            // the journal mirror, not the error state.
+            next.last_error_code.clear();
+            next.last_error_message.clear();
+            next.recovery.error_code.clear();
           }
         } else if constexpr (std::is_same_v<T, SessionClosed>) {
           next.status = SessionStatus::kClosed;

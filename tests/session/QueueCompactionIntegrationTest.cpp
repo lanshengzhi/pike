@@ -55,6 +55,7 @@ using pike::session::ReadModelEvent;
 using pike::session::ReadModelPatch;
 using pike::session::RecoveryPhase;
 using pike::session::RecoveryRetryScheduled;
+using pike::session::RunOutcomeRecord;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
 using pike::session::SessionOpenSpec;
@@ -283,7 +284,7 @@ TEST_CASE("QueueCompactionIntegration: steering survives proactive compaction an
     CHECK(snapshot.queued_prompts.empty());
     CHECK(snapshot.recovery.compaction_count == 1);
     CHECK(snapshot.prompt_runs == 1);
-    REQUIRE(snapshot.records.size() == 6);
+    REQUIRE(snapshot.records.size() == 7);
     CHECK(snapshot.records[0].record ==
           ConversationRecord{UserPromptRecord{.text = "run the tool"}});
     const auto* committed_call = std::get_if<AssistantTurnRecord>(
@@ -309,6 +310,9 @@ TEST_CASE("QueueCompactionIntegration: steering survives proactive compaction an
     CHECK(boundary->first_kept_record_id == snapshot.records[1].id);
     CHECK(snapshot.records[5].record ==
           ConversationRecord{AssistantTurnRecord{.text = "final answer"}});
+    CHECK(snapshot.records[6].record ==
+          ConversationRecord{RunOutcomeRecord{.outcome = "completed",
+                                              .finish_reason = "stop"}});
     CHECK(snapshot.active_cursor == snapshot.records.back().id);
   }
 
@@ -319,13 +323,17 @@ TEST_CASE("QueueCompactionIntegration: steering survives proactive compaction an
   REQUIRE(!session_id.empty());
   auto persisted = journal->LoadSession(session_id);
   REQUIRE(persisted.has_value());
-  REQUIRE(persisted->records.size() == 6);
-  CHECK(persisted->summary.active_record_id == persisted->records[5].id);
+  REQUIRE(persisted->records.size() == 7);
+  CHECK(persisted->summary.active_record_id == persisted->records[6].id);
   for (std::size_t i = 1; i < persisted->records.size(); ++i) {
     CHECK(persisted->records[i].parent_id == persisted->records[i - 1].id);
   }
   CHECK(persisted->records[0].seq == 1);
-  CHECK(persisted->records[5].seq == 6);
+  CHECK(persisted->records[6].seq == 7);
+  // The terminal marker is durable and closes the parent chain.
+  CHECK(persisted->records[6].record ==
+        ConversationRecord{RunOutcomeRecord{.outcome = "completed",
+                                            .finish_reason = "stop"}});
   CHECK(persisted->records[0].record ==
         ConversationRecord{UserPromptRecord{.text = "run the tool"}});
   CHECK(persisted->records[3].record ==
@@ -385,7 +393,7 @@ TEST_CASE("QueueCompactionIntegration: steering survives proactive compaction an
   CHECK(resumed_snapshot.status == SessionStatus::kIdle);
   CHECK(resumed_snapshot.settled());
   CHECK(resumed_snapshot.queued_prompts.empty());
-  REQUIRE(resumed_snapshot.records.size() == 8);
+  REQUIRE(resumed_snapshot.records.size() == 10);
   CHECK(resumed_snapshot.active_cursor == resumed_snapshot.records.back().id);
 }
 
@@ -495,7 +503,7 @@ TEST_CASE("QueueCompactionIntegration: steering queued during retry waits past t
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
   CHECK(snapshot.last_error_code.empty());
-  REQUIRE(snapshot.records.size() == 8);
+  REQUIRE(snapshot.records.size() == 9);
   CHECK(snapshot.records[0].record ==
         ConversationRecord{UserPromptRecord{.text = "do the work"}});
   const auto* assistant_call =
@@ -517,6 +525,9 @@ TEST_CASE("QueueCompactionIntegration: steering queued during retry waits past t
         ConversationRecord{UserPromptRecord{.text = "follow after retry"}});
   CHECK(snapshot.records[7].record ==
         ConversationRecord{AssistantTurnRecord{.text = "Follow after retry."}});
+  CHECK(snapshot.records[8].record ==
+        ConversationRecord{RunOutcomeRecord{.outcome = "completed",
+                                            .finish_reason = "stop"}});
   CHECK(snapshot.active_cursor == snapshot.records.back().id);
 
   // The retry reused the tool result instead of rerunning the side effect.
@@ -643,7 +654,7 @@ TEST_CASE("QueueCompactionIntegration: queued messages wait for the compacted re
   CHECK(snapshot.settled());
   CHECK(snapshot.recovery.compaction_count == 1);
   CHECK(snapshot.recovery.phase == RecoveryPhase::kIdle);
-  REQUIRE(snapshot.records.size() == 9);
+  REQUIRE(snapshot.records.size() == 10);
   CHECK(snapshot.records[0].record ==
         ConversationRecord{UserPromptRecord{.text = "run the tool"}});
   const auto* assistant_call =
@@ -672,6 +683,9 @@ TEST_CASE("QueueCompactionIntegration: queued messages wait for the compacted re
         ConversationRecord{UserPromptRecord{.text = "follow after compaction"}});
   CHECK(snapshot.records[8].record ==
         ConversationRecord{AssistantTurnRecord{.text = "followed after compaction"}});
+  CHECK(snapshot.records[9].record ==
+        ConversationRecord{RunOutcomeRecord{.outcome = "completed",
+                                            .finish_reason = "stop"}});
   CHECK(snapshot.active_cursor == snapshot.records.back().id);
 
   // The failed and compacted attempts did not replay the completed tool.
@@ -808,7 +822,7 @@ TEST_CASE("QueueCompactionIntegration: a failed run leaves both queue classes to
   CHECK(snapshot.queued_prompts.empty());
   CHECK(snapshot.last_error_code.empty());
   CHECK(snapshot.prompt_runs == 2);
-  REQUIRE(snapshot.records.size() == 7);
+  REQUIRE(snapshot.records.size() == 8);
   CHECK(snapshot.records[0].record ==
         ConversationRecord{UserPromptRecord{.text = "second prompt"}});
   CHECK(snapshot.records[3].record ==
@@ -819,6 +833,9 @@ TEST_CASE("QueueCompactionIntegration: a failed run leaves both queue classes to
         ConversationRecord{UserPromptRecord{.text = "follow in next run"}});
   CHECK(snapshot.records[6].record ==
         ConversationRecord{AssistantTurnRecord{.text = "answer after follow"}});
+  CHECK(snapshot.records[7].record ==
+        ConversationRecord{RunOutcomeRecord{.outcome = "completed",
+                                            .finish_reason = "stop"}});
   CHECK(snapshot.active_cursor == snapshot.records.back().id);
 
   // The second run's tool executed exactly once.
@@ -887,13 +904,17 @@ TEST_CASE("QueueCompactionIntegration: aborting during retry backoff preserves t
 
   CHECK(!loop.CancelTimer(timer));
   REQUIRE(!aborted.has_value());
-  CHECK(aborted.error().code == pike::ErrorCode::kCancelled);
+  // Cancellation wins over the in-flight RateLimited failure; the error is
+  // preserved as the Aborted outcome's detail (ADR-0007).
+  CHECK(aborted.error().code == pike::ErrorCode::kRateLimited);
+  CHECK(aborted.error().message == "slow down");
   CHECK(queued);
 
   ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.status == SessionStatus::kIdle);
   CHECK(!snapshot.settled());
-  CHECK(snapshot.last_error_code == "Cancelled");
+  CHECK(snapshot.last_outcome == pike::session::RunOutcome::kAborted);
+  CHECK(snapshot.last_error_code.empty());
   CHECK(snapshot.records.empty());
   REQUIRE(snapshot.queued_prompts.size() == 2);
   CHECK(snapshot.queued_prompts[0].text == "follow pending abort");

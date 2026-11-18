@@ -93,6 +93,20 @@ TEST_CASE("RecoveryPolicy: transport and upstream server failures are transient"
   }
 }
 
+TEST_CASE("RecoveryPolicy: the reserved cancellation code is explicitly terminal") {
+  // kCancelled is the layer-0 cancellation encoding: an interrupt ends the
+  // run aborted and is never retried or compacted away, by an explicit case
+  // rather than the default fall-through (ADR-0007).
+  CHECK(!RecoveryPolicy::IsTransient(ErrorCode::kCancelled));
+  CHECK(!RecoveryPolicy::IsContextOverflow(ErrorCode::kCancelled));
+
+  const RecoveryPolicy policy{TestConfig()};
+  const RecoveryPolicy::Decision decision = policy.Decide(
+      Structured(ErrorCode::kCancelled, "prompt run interrupted"),
+      RecoveryPolicy::State{});
+  CHECK(decision.action == RecoveryPolicy::Action::kFail);
+}
+
 TEST_CASE("RecoveryPolicy: context overflow compacts within its budget then fails") {
   const RecoveryPolicy policy{TestConfig()};
   RecoveryPolicy::State state;

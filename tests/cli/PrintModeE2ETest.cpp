@@ -604,6 +604,9 @@ TEST_CASE("Print mode E2E: @file read failures are usage errors on stderr") {
 }
 
 TEST_CASE("Print mode E2E: an aborted/error final answer is non-zero with no stdout text") {
+  // A run that ends aborted exits non-zero like pi's print mode
+  // (print-mode.ts:154), but the stderr line is the outcome detail, not an
+  // Error[..] failure report (ADR-0007).
   const RunResult result = RunPike(
       {"--print", "abort this"},
       {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=Cancelled:mock stream aborted",
@@ -611,8 +614,17 @@ TEST_CASE("Print mode E2E: an aborted/error final answer is non-zero with no std
 
   CHECK(result.exit_code == 1);
   CHECK(result.stdout_text.empty());
-  CHECK(result.stderr_text.starts_with(
-      "Error[Cancelled] (sys_or_http=0): mock stream aborted\n"));
+  CHECK(result.stderr_text.starts_with("mock stream aborted\n"));
+
+  // A real provider failure keeps the structured failure report.
+  const RunResult failed = RunPike(
+      {"--print", "fail this"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=RateLimited:mock rate limit",
+       "PIKE_RECOVERY_MAX_RETRIES=0"});
+  CHECK(failed.exit_code == 1);
+  CHECK(failed.stdout_text.empty());
+  CHECK(failed.stderr_text.starts_with(
+      "Error[RateLimited] (sys_or_http=0): mock rate limit\n"));
 }
 
 TEST_CASE("Print mode E2E: --resume/--fork validation precedence over prompt input") {

@@ -19,7 +19,10 @@ std::string_view ConversationRecordKind(
   if (std::holds_alternative<BranchSummaryRecord>(record)) {
     return "branch_summary";
   }
-  return "compaction_boundary";
+  if (std::holds_alternative<CompactionBoundaryRecord>(record)) {
+    return "compaction_boundary";
+  }
+  return "run_outcome";
 }
 
 }  // namespace pike::session

@@ -69,6 +69,12 @@ bool IsBoundary(const ConversationRecord& record) {
   return std::holds_alternative<CompactionBoundaryRecord>(record);
 }
 
+// Run outcome markers are session bookkeeping, not conversation facts; they
+// are skipped by digests like boundaries (ADR-0007).
+bool IsRunOutcome(const ConversationRecord& record) {
+  return std::holds_alternative<RunOutcomeRecord>(record);
+}
+
 bool IsToolResult(const ConversationRecord& record) {
   return std::holds_alternative<ToolExecutionRecord>(record);
 }
@@ -124,6 +130,11 @@ std::string RenderRecord(const ConversationRecord& record,
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
           text = "Previous compaction summary: ";
           text += value.summary;
+        } else if constexpr (std::is_same_v<T, RunOutcomeRecord>) {
+          // Never selected into digests (see IsRunOutcome); rendered only so
+          // token estimation sees a determined value for every record kind.
+          text = "Run outcome: ";
+          text += value.outcome;
         }
       },
       record);
@@ -138,8 +149,9 @@ std::string BuildDigest(
   std::vector<std::string> rendered;
   rendered.reserve(cut - span_start);
   for (std::size_t i = span_start; i < cut; ++i) {
-    if (IsBoundary(*entries[i].record)) {
-      continue;  // The previous summary is passed separately.
+    if (IsBoundary(*entries[i].record) || IsRunOutcome(*entries[i].record)) {
+      continue;  // The previous summary is passed separately; run outcome
+                 // markers carry no conversation fact.
     }
     rendered.push_back(
         RenderRecord(*entries[i].record, config.max_record_bytes));

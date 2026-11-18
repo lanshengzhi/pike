@@ -49,11 +49,18 @@ std::uint64_t CeilMs(std::chrono::steady_clock::duration duration) {
 // Waits on the reactor for one scheduled retry, projecting the remaining
 // countdown through the Recovery Observer. The timer is the only thing that
 // advances the wait; no thread or sleep is involved.
+//
+// When the operator interrupts during the backoff, the in-flight error that
+// started the wait is returned unchanged: cancellation wins over that error,
+// and the caller classifies the run aborted with the error preserved as the
+// outcome's detail (pi: anthropic-messages.ts:1168-1169). The layer-0
+// channel keeps the real error; no synthetic kCancelled is substituted.
 pike::Status WaitForRetry(pike::EventLoop& loop,
                           const RecoveryPolicy::Config& config,
                           const RecoveryEvent& scheduled,
                           const RecoveryObserver& observer,
-                          const std::function<bool()>& cancellation_requested) {
+                          const std::function<bool()>& cancellation_requested,
+                          const pike::Error& in_flight) {
   const auto delay = std::chrono::milliseconds{
       static_cast<std::int64_t>(scheduled.delay_ms)};
   const auto retry_at = pike::EventLoop::Now() + delay;
@@ -61,8 +68,7 @@ pike::Status WaitForRetry(pike::EventLoop& loop,
 
   while (true) {
     if (cancellation_requested && cancellation_requested()) {
-      return pike::Fail(pike::ErrorCode::kCancelled,
-                        "prompt run interrupted during recovery backoff");
+      return std::unexpected(in_flight);
     }
     const auto now = pike::EventLoop::Now();
     if (now >= retry_at) {
@@ -386,6 +392,17 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
   });
 
   for (std::size_t turn = 1;; ++turn) {
+    // Interrupt boundary: an interrupt requested while a tool batch ran (or
+    // from any reentrant observer) ends the run before the next model
+    // request, exactly where pi's loop sees the aborted signal and stops
+    // (pi agent-loop.ts:261-268). In-flight tool calls have already recorded
+    // aborted results, so nothing is left dangling; the caller classifies the
+    // reserved kCancelled code as the Aborted outcome.
+    if (config_.cancellation_requested &&
+        config_.cancellation_requested()) {
+      return pike::Fail(pike::ErrorCode::kCancelled,
+                        "prompt run interrupted");
+    }
     if (config_.max_turns.has_value() && turn > *config_.max_turns) {
       return pike::Fail(pike::ErrorCode::kInternal,
                         "turn engine exceeded max_turns without the model "
@@ -508,7 +525,7 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
         }
         const pike::Status waited =
             WaitForRetry(loop_, config_.recovery, scheduled, recovery_observer,
-                         config_.cancellation_requested);
+                         config_.cancellation_requested, error);
         if (!waited.has_value()) {
           return std::unexpected(waited.error());
         }

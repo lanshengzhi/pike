@@ -379,13 +379,14 @@ class TuiApp {
 
     const auto* finished =
         std::get_if<pike::session::RunFinished>(&patch->payload);
-    // A run that aborts before its first record (e.g. adapter failure) still
+    // A run that ends before its first record (e.g. adapter failure) still
     // leaves a finalized user prompt that belongs in scrollback exactly once.
     if (finished != nullptr && !pending_prompt_.empty()) {
       blocks.push_back(UserPromptBlock(pending_prompt_));
       pending_prompt_.clear();
     }
-    if (finished != nullptr && !finished->success &&
+    if (finished != nullptr &&
+        finished->outcome != pike::session::RunOutcome::kCompleted &&
         !base_.streaming_text.empty()) {
       blocks.push_back(AssistantBlock(base_.streaming_text, true));
     }
@@ -401,11 +402,15 @@ class TuiApp {
               pending_prompt_.clear();
             }
             if (committed_.insert(payload.record_id).second) {
-              blocks.push_back(RecordBlock(payload.record));
+              if (auto block = RecordBlock(payload.record)) {
+                blocks.push_back(std::move(*block));
+              }
             }
           } else if constexpr (std::is_same_v<T, pike::session::ToolCompleted>) {
             if (committed_.insert(payload.record_id).second) {
-              blocks.push_back(RecordBlock(payload.record));
+              if (auto block = RecordBlock(payload.record)) {
+                blocks.push_back(std::move(*block));
+              }
             }
           } else if constexpr (std::is_same_v<T, pike::session::BranchSwitched>) {
             blocks.push_back(BranchSeparator(payload.active_cursor));
@@ -418,13 +423,24 @@ class TuiApp {
             status_message_ = "stopping";
           } else if constexpr (std::is_same_v<T, pike::session::RunFinished>) {
             interrupt_retries_ = 0;
-            if (payload.success) {
-              status_message_ = "ready";
-            } else {
-              status_message_ =
-                  payload.error_code + ": " + payload.error_message;
-              blocks.push_back(ErrorBlock(payload.error_code,
-                                          payload.error_message));
+            switch (payload.outcome) {
+              case pike::session::RunOutcome::kCompleted:
+                status_message_ = "ready";
+                break;
+              case pike::session::RunOutcome::kAborted:
+                // An aborted run is not a failure: one distinct dim line in
+                // scrollback plus the single-word status, never an error
+                // status line (ADR-0007). The detail is the preserved
+                // in-flight error when one raced with the interrupt.
+                status_message_ = "aborted";
+                blocks.push_back(AbortedBlock(payload.error_message));
+                break;
+              case pike::session::RunOutcome::kError:
+                status_message_ =
+                    payload.error_code + ": " + payload.error_message;
+                blocks.push_back(ErrorBlock(payload.error_code,
+                                            payload.error_message));
+                break;
             }
           } else if constexpr (std::is_same_v<T, pike::session::SessionClosed>) {
             status_message_ = "session closed";
@@ -451,7 +467,9 @@ class TuiApp {
         continue;
       }
       committed_.insert(id);
-      blocks.push_back(RecordBlock(found->record));
+      if (auto block = RecordBlock(found->record)) {
+        blocks.push_back(std::move(*block));
+      }
     }
   }
 
@@ -462,9 +480,13 @@ class TuiApp {
     RenderActive();
   }
 
-  Element RecordBlock(const pike::session::ConversationRecord& record) {
+  // Renders one Conversation Record into scrollback. Run outcome markers
+  // render nothing: the RunFinished patch already projects the terminal
+  // line, and the marker is journal bookkeeping (ADR-0007).
+  std::optional<Element> RecordBlock(
+      const pike::session::ConversationRecord& record) {
     return std::visit(
-        [this](const auto& value) -> Element {
+        [this](const auto& value) -> std::optional<Element> {
           using T = std::decay_t<decltype(value)>;
           if constexpr (std::is_same_v<T, pike::session::UserPromptRecord>) {
             return UserPromptBlock(value.text);
@@ -488,6 +510,8 @@ class TuiApp {
           } else if constexpr (std::is_same_v<T,
                                               pike::session::CompactionBoundaryRecord>) {
             return SummaryBlock("compact", value.summary);
+          } else {
+            return std::nullopt;
           }
         },
         record);
@@ -572,6 +596,19 @@ class TuiApp {
             ftxui::color(ftxui::Color::Red),
         ftxui::text(": " + std::string{message}) | ftxui::flex,
     });
+  }
+
+  Element AbortedBlock(std::string_view detail) {
+    // An aborted run is not a failure: one dim line, no error styling and no
+    // error status line (ADR-0007). The detail is the preserved in-flight
+    // error when one raced with the interrupt, otherwise the interrupt site.
+    return ftxui::hbox({
+        ftxui::text("aborted> ") | ftxui::bold |
+            ftxui::color(ftxui::Color::Yellow),
+        ftxui::text(detail.empty() ? std::string{"Operation aborted"}
+                                  : std::string{detail}) |
+            ftxui::flex,
+    }) | ftxui::dim;
   }
 
   Element BranchSeparator(std::string_view cursor) {
@@ -1145,12 +1182,22 @@ class TuiApp {
                    ? "follow-up queued"
                    : "steering queued")
             : std::string{};
+    // A run that ends aborted during Submit has already rendered its distinct
+    // dim line and "aborted" status through the RunFinished patch; the raw
+    // layer-0 kCancelled error must not overwrite that with an error status
+    // line (ADR-0007).
+    const std::uint64_t prompt_runs_before = base_.prompt_runs;
     auto submitted = coordinator_->Submit(
         pike::session::SessionCommand{pike::session::SubmitPrompt{
             .prompt = line, .delivery = delivery}});
     if (!submitted.has_value()) {
       editor_.SetText(line, kEditorEnd);
-      status_message_ = ResultMessage(submitted.error());
+      const bool run_ended_aborted =
+          base_.prompt_runs == prompt_runs_before + 1 &&
+          base_.last_outcome == pike::session::RunOutcome::kAborted;
+      if (!run_ended_aborted) {
+        status_message_ = ResultMessage(submitted.error());
+      }
       RefreshCompletion(/*allow_exact=*/false);
       RenderActive();
       return;

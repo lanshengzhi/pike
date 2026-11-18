@@ -45,6 +45,8 @@ struct RecordWire {
   std::size_t compacted_record_count{0};
   std::string first_kept_record_id{};
   std::size_t kept_record_count{0};
+  std::string outcome{};
+  std::string finish_reason{};
 };
 }  // namespace journal_wire
 using namespace journal_wire;
@@ -425,6 +427,11 @@ RecordWire ToWire(const ConversationRecord& record) {
           wire.compacted_record_count = value.compacted_record_count;
           wire.first_kept_record_id = value.first_kept_record_id;
           wire.kept_record_count = value.kept_record_count;
+        } else if constexpr (std::is_same_v<T, RunOutcomeRecord>) {
+          wire.outcome = value.outcome;
+          wire.finish_reason = value.finish_reason;
+          wire.error_code = value.error_code;
+          wire.error_message = value.error_message;
         }
       },
       record);
@@ -494,6 +501,14 @@ Result<ConversationRecord> DeserializeRecord(std::string_view json) {
         .compacted_record_count = wire.compacted_record_count,
         .first_kept_record_id = std::move(wire.first_kept_record_id),
         .kept_record_count = wire.kept_record_count,
+    }};
+  }
+  if (wire.kind == "run_outcome") {
+    return ConversationRecord{RunOutcomeRecord{
+        .outcome = std::move(wire.outcome),
+        .finish_reason = std::move(wire.finish_reason),
+        .error_code = std::move(wire.error_code),
+        .error_message = std::move(wire.error_message),
     }};
   }
   return Fail(ErrorCode::kParseError,

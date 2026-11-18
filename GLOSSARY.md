@@ -74,6 +74,14 @@ _Avoid_: God session object, UI controller
 The single-request lifecycle object governing one admitted user prompt from initial turn through tool batches, structured recovery, and terminal completion.
 _Avoid_: Session boolean flags, raw agent loop
 
+**Aborted**:
+The terminal outcome of a Prompt Run that ended because the operator interrupted it — distinct from Error, which reports a failure. An aborted run is not a failure.
+_Avoid_: cancelled, interrupted (as an outcome), soft failure
+
+**Interrupt**:
+The operator action that requests an in-flight Prompt Run to stop; its terminal result is an Aborted outcome.
+_Avoid_: cancel (as an action), kill
+
 **Turn Engine**:
 The deterministic state machine driving a single round of model streaming and its resulting batch of tool executions within a Prompt Run.
 _Avoid_: Provider stream callback, thread pool executor

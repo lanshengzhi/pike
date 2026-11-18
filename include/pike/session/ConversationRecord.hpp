@@ -78,9 +78,30 @@ struct CompactionBoundaryRecord {
   bool operator==(const CompactionBoundaryRecord&) const = default;
 };
 
+// Terminal marker of one Prompt Run, committed when the run ends so the
+// journal distinguishes an aborted ending from a failure (ADR-0007). The
+// dual field mirrors RunFinished: `finish_reason` stays alongside the new
+// `outcome` instead of collapsing into pi's single stopReason shape. Values
+// use the RunOutcomeName / FinishReasonName wire vocabulary; the pair
+// derives pi's stop reason through the total PiStopReason mapping.
+struct RunOutcomeRecord {
+  // "completed" | "aborted" | "error" (RunOutcomeName).
+  std::string outcome{};
+  // Structured stop reason of the run's final assistant turn
+  // (FinishReasonName).
+  std::string finish_reason{};
+  // Outcome detail: the terminal error identity for "error"; the preserved
+  // in-flight error, or the layer-0 cancellation site, for "aborted"; empty
+  // for "completed".
+  std::string error_code{};
+  std::string error_message{};
+  bool operator==(const RunOutcomeRecord&) const = default;
+};
+
 using ConversationRecord =
     std::variant<UserPromptRecord, AssistantTurnRecord, ToolExecutionRecord,
-                 UserBashRecord, BranchSummaryRecord, CompactionBoundaryRecord>;
+                 UserBashRecord, BranchSummaryRecord, CompactionBoundaryRecord,
+                 RunOutcomeRecord>;
 
 // Stable journal payload discriminator for a record variant.
 [[nodiscard]] std::string_view ConversationRecordKind(
