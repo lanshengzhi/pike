@@ -375,3 +375,132 @@ TEST_CASE("EventLoop nested pump exceeds maximum recursion depth") {
   CHECK(*depth_error == pike::ErrorCode::kRecursionLimitExceeded);
   CHECK(ok_pumps == EventLoop::kMaxPumpDepth - 1);
 }
+
+TEST_CASE("EventLoop DescribePending lists exactly the live reactor state") {
+  Pipe pipe;
+  SocketPair socks;
+  REQUIRE(pipe.read_fd >= 0);
+  REQUIRE(socks.a >= 0);
+  EventLoop loop;
+  const auto base = EventLoop::Now();
+
+  // A consumed operation and a fired timer never show up as pending.
+  const pike::OpId consumed = loop.CreateOp();
+  (void)loop.ScheduleTimer(base + 10ms,
+                           [&loop, consumed] { loop.Complete(consumed); });
+  REQUIRE(loop.RunUntil(consumed, base + 5s).has_value());
+
+  (void)loop.CreateOp();  // ids 3 and 4 stay pending
+  (void)loop.CreateOp();
+  const pike::OpId c = loop.CreateOp();  // id 5 completes immediately
+  loop.Complete(c);
+
+  (void)loop.ScheduleTimer(base + 400ms, [] {});  // timer 6 stays live
+  const pike::OpId cancelled =                        // timer 7 is cancelled
+      loop.ScheduleTimer(base + 150ms, [] {});
+  CHECK(loop.CancelTimer(cancelled));
+  (void)loop.ScheduleTimer(base + 150ms, [] {});  // timer 8 stays live
+  (void)loop.ScheduleTimer(base + 150ms, [] {});  // timer 9 stays live
+
+  auto noop = [](std::uint32_t) {};
+  REQUIRE(loop.RegisterFd(pipe.read_fd, EPOLLIN, noop).has_value());
+  REQUIRE(loop.RegisterFd(socks.a, EPOLLOUT, noop).has_value());
+  REQUIRE(loop.ModifyFd(socks.a, EPOLLIN | EPOLLOUT).has_value());
+
+  const std::string dump = loop.DescribePending();
+  CHECK(dump.find("EventLoop pending state: 2 pending ops, 3 timers, "
+                  "2 watched fds") == 0);
+  CHECK(dump.find("pending ops (2): 3 4\n") != std::string::npos);
+  // The consumed op (1), completed op (5), fired timer (2), and cancelled
+  // timer (7) are all absent.
+  CHECK(dump.find("timer 2:") == std::string::npos);
+  CHECK(dump.find("timer 7:") == std::string::npos);
+  CHECK(dump.find("timers (3): next deadline due in ") != std::string::npos);
+  CHECK(dump.find("  timer 8: due in ") != std::string::npos);
+  CHECK(dump.find("  timer 9: due in ") != std::string::npos);
+  CHECK(dump.find("  timer 6: due in ") != std::string::npos);
+  CHECK(dump.find("overdue") == std::string::npos);
+  // Equal deadlines (timers 8 and 9) list in schedule order, ahead of the
+  // later timer 6.
+  CHECK(dump.find("timer 8:") < dump.find("timer 9:"));
+  CHECK(dump.find("timer 9:") < dump.find("timer 6:"));
+  CHECK(dump.find("\n  fd " + std::to_string(pipe.read_fd) + ": EPOLLIN") !=
+        std::string::npos);
+  CHECK(dump.find("\n  fd " + std::to_string(socks.a) +
+                  ": EPOLLIN|EPOLLOUT") != std::string::npos);
+}
+
+TEST_CASE("EventLoop DescribePending renders identical state identically") {
+  Pipe pipe;
+  SocketPair socks;
+  REQUIRE(pipe.read_fd >= 0);
+  REQUIRE(socks.a >= 0);
+
+  const auto build = [&] {
+    EventLoop loop;
+    const auto base = EventLoop::Now();
+    (void)loop.CreateOp();                    // op 1 stays pending
+    (void)loop.CreateOp();                    // op 2 stays pending
+    const pike::OpId done = loop.CreateOp();  // op 3 completes
+    loop.Complete(done);
+    (void)loop.ScheduleTimer(base - 500ms, [] {});  // overdue, timer 4
+    (void)loop.ScheduleTimer(base - 500ms, [] {});  // equal deadline, timer 5
+    (void)loop.ScheduleTimer(base + 250ms, [] {});  // future, timer 6
+    auto noop = [](std::uint32_t) {};
+    (void)loop.RegisterFd(pipe.read_fd, EPOLLIN, noop);
+    (void)loop.RegisterFd(socks.a, EPOLLIN | EPOLLOUT, noop);
+    return loop.DescribePending();
+  };
+
+  // Two separately constructed reactors (different heap addresses, different
+  // unordered_map bucket orders) render byte-identically.
+  const std::string first = build();
+  const std::string second = build();
+  CHECK(first == second);
+  CHECK(first.find("EventLoop pending state: 2 pending ops, 3 timers, "
+                   "2 watched fds") == 0);
+  CHECK(first.find("pending ops (2): 1 2\n") != std::string::npos);
+  // Equal deadlines render in schedule order (timer 4 before timer 5), and
+  // overdue timers are called out.
+  CHECK(first.find("timer 4: overdue by ") <
+        first.find("timer 5: overdue by "));
+  CHECK(first.find("(2 overdue)") != std::string::npos);
+}
+
+TEST_CASE("EventLoop DescribePending summarizes an idle reactor") {
+  EventLoop loop;
+  CHECK(loop.DescribePending() ==
+        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds\n"
+        "pending ops (0)\n"
+        "timers (0)\n"
+        "watched fds (0)");
+}
+
+TEST_CASE("EventLoop RunUntil timeout reports pending reactor state") {
+  Pipe pipe;
+  REQUIRE(pipe.read_fd >= 0);
+  EventLoop loop;
+
+  const pike::OpId never = loop.CreateOp();  // op 1 stays pending
+  const pike::OpId done = loop.CreateOp();   // op 2 completes
+  loop.Complete(done);
+  (void)loop.ScheduleTimer(EventLoop::Now() + 400ms, [] {});  // timer 3
+  auto noop = [](std::uint32_t) {};
+  REQUIRE(loop.RegisterFd(pipe.read_fd, EPOLLIN, noop).has_value());
+
+  // Already-expired deadline: the pump times out without waiting.
+  const pike::Status st = loop.RunUntil(never, EventLoop::Now() - 1s);
+  REQUIRE(!st.has_value());
+  CHECK(st.error().code == pike::ErrorCode::kTimeout);
+  const std::string& message = st.error().message;
+  CHECK(message.find("EventLoop::RunUntil deadline expired before "
+                     "operation completed") == 0);
+  CHECK(message.find("EventLoop pending state: 1 pending ops, 1 timers, "
+                     "1 watched fds\n") != std::string::npos);
+  CHECK(message.find("pending ops (1): 1\n") != std::string::npos);
+  CHECK(message.find("timers (1): next deadline due in ") !=
+        std::string::npos);
+  CHECK(message.find("  timer 3: due in ") != std::string::npos);
+  CHECK(message.find("\n  fd " + std::to_string(pipe.read_fd) +
+                     ": EPOLLIN") != std::string::npos);
+}

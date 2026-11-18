@@ -4,11 +4,83 @@
 #include <sys/timerfd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <format>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace pike {
+
+namespace {
+
+// Renders `events` as symbolic epoll flag names joined with '|', ordered by
+// bit value; bits without a known name fall back to hex. Deterministic: the
+// same mask always renders the same string.
+std::string DescribeEpollEvents(std::uint32_t events) {
+  struct NamedBit {
+    std::uint32_t bit;
+    std::string_view name;
+  };
+  static constexpr NamedBit kNamedBits[]{
+      {EPOLLIN, "EPOLLIN"},
+      {EPOLLPRI, "EPOLLPRI"},
+      {EPOLLOUT, "EPOLLOUT"},
+      {EPOLLERR, "EPOLLERR"},
+      {EPOLLHUP, "EPOLLHUP"},
+      {EPOLLRDNORM, "EPOLLRDNORM"},
+      {EPOLLRDBAND, "EPOLLRDBAND"},
+      {EPOLLWRNORM, "EPOLLWRNORM"},
+      {EPOLLWRBAND, "EPOLLWRBAND"},
+      {EPOLLMSG, "EPOLLMSG"},
+      {EPOLLRDHUP, "EPOLLRDHUP"},
+      {EPOLLEXCLUSIVE, "EPOLLEXCLUSIVE"},
+      {EPOLLWAKEUP, "EPOLLWAKEUP"},
+      {EPOLLONESHOT, "EPOLLONESHOT"},
+      {EPOLLET, "EPOLLET"},
+  };
+
+  std::string mask;
+  std::uint32_t named = 0;
+  for (const NamedBit& entry : kNamedBits) {
+    if ((events & entry.bit) == 0) {
+      continue;
+    }
+    if (!mask.empty()) {
+      mask += '|';
+    }
+    mask += entry.name;
+    named |= entry.bit;
+  }
+  if (const std::uint32_t unnamed = events & ~named; unnamed != 0) {
+    if (!mask.empty()) {
+      mask += '|';
+    }
+    mask += std::format("{:#x}", unnamed);
+  }
+  if (mask.empty()) {
+    mask = "0x0";
+  }
+  return mask;
+}
+
+// Renders the distance of `at` from `now` as a whole-millisecond magnitude,
+// truncated toward zero. `at <= now` counts as overdue, matching the
+// FireExpiredTimers() boundary.
+std::string DescribeDeadlineDistance(EventLoop::Deadline at,
+                                     EventLoop::Deadline now) {
+  const auto delta =
+      std::chrono::duration_cast<EventLoop::Milliseconds>(at - now);
+  if (at <= now) {
+    return std::format("overdue by {}ms", -delta.count());
+  }
+  return std::format("due in {}ms", delta.count());
+}
+
+}  // namespace
 
 EventLoop::EventLoop() {
   epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
@@ -28,7 +100,11 @@ EventLoop::~EventLoop() {
   }
 }
 
-OpId EventLoop::CreateOp() noexcept { return next_op_id_++; }
+OpId EventLoop::CreateOp() {
+  const OpId id = next_op_id_++;
+  ops_.emplace(id, false);
+  return id;
+}
 
 void EventLoop::Complete(OpId op) noexcept { ops_[op] = true; }
 
@@ -38,7 +114,9 @@ bool EventLoop::IsComplete(OpId op) const noexcept {
 }
 
 OpId EventLoop::ScheduleTimer(Deadline at, TimerCallback cb) {
-  const OpId id = CreateOp();
+  // Timer handles share the OpId space but live in timers_/timer_index_,
+  // not the operation registry.
+  const OpId id = next_op_id_++;
   const std::uint64_t seq = next_seq_++;
   auto [it, inserted] = timers_.insert(TimerEntry{
       .deadline = at,
@@ -201,8 +279,9 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
     if (Now() >= deadline) {
       decrement_depth();
       return Fail(ErrorCode::kTimeout,
-                  "EventLoop::RunUntil deadline expired before operation "
-                  "completed");
+                  std::format("EventLoop::RunUntil deadline expired before "
+                              "operation completed\n{}",
+                              DescribePending()));
     }
     epoll_event events[64];
     const int n = epoll_wait(epoll_fd_, events, 64, ComputeWaitMs(deadline));
@@ -234,6 +313,65 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
   decrement_depth();
   ops_.erase(target);
   return Ok();
+}
+
+std::string EventLoop::DescribePending() const {
+  std::vector<OpId> pending_ops;
+  for (const auto& [op, completed] : ops_) {
+    if (!completed) {
+      pending_ops.push_back(op);
+    }
+  }
+  std::sort(pending_ops.begin(), pending_ops.end());
+
+  std::vector<std::pair<int, std::uint32_t>> watched;
+  for (const auto& [fd, entry] : fds_) {
+    watched.emplace_back(fd, entry.events);
+  }
+  std::sort(watched.begin(), watched.end());
+
+  const Deadline now = Now();
+  std::size_t overdue = 0;
+  for (const TimerEntry& timer : timers_) {
+    if (timer.deadline <= now) {
+      ++overdue;
+    }
+  }
+
+  std::string out = std::format(
+      "EventLoop pending state: {} pending ops, {} timers, {} watched fds",
+      pending_ops.size(), timers_.size(), watched.size());
+
+  out += std::format("\npending ops ({})", pending_ops.size());
+  if (!pending_ops.empty()) {
+    out += ':';
+  }
+  for (const OpId op : pending_ops) {
+    out += std::format(" {}", op);
+  }
+
+  out += std::format("\ntimers ({})", timers_.size());
+  if (!timers_.empty()) {
+    out += ": next deadline ";
+    out += DescribeDeadlineDistance(timers_.begin()->deadline, now);
+    if (overdue > 0) {
+      out += std::format(" ({} overdue)", overdue);
+    }
+    // timers_ is ordered by (deadline, seq): equal deadlines list in
+    // schedule order.
+    for (const TimerEntry& timer : timers_) {
+      out += std::format("\n  timer {}: ", timer.id);
+      out += DescribeDeadlineDistance(timer.deadline, now);
+    }
+  }
+
+  out += std::format("\nwatched fds ({})", watched.size());
+  for (const auto& [fd, events] : watched) {
+    out += std::format("\n  fd {}: ", fd);
+    out += DescribeEpollEvents(events);
+  }
+
+  return out;
 }
 
 }  // namespace pike

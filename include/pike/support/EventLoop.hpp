@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <string>
 #include <unordered_map>
 
 namespace pike {
@@ -44,10 +45,12 @@ class EventLoop {
   [[nodiscard]] static Deadline Now() noexcept { return Clock::now(); }
 
   // ---- Operation completion registry ----
-  // A OpId identifies an asynchronous operation. Drivers call Complete() when
-  // an operation resolves; RunUntil() blocks the current callback until the
-  // target operation completes or the deadline expires.
-  [[nodiscard]] OpId CreateOp() noexcept;
+  // A OpId identifies an asynchronous operation. CreateOp() registers the
+  // operation as pending; drivers call Complete() when it resolves, and a
+  // successful RunUntil() consumes the completed entry. RunUntil() blocks
+  // the current callback until the target operation completes or the
+  // deadline expires.
+  [[nodiscard]] OpId CreateOp();
   void Complete(OpId op) noexcept;
   [[nodiscard]] bool IsComplete(OpId op) const noexcept;
 
@@ -74,8 +77,25 @@ class EventLoop {
   // Processes reactor events on the current thread until `target` completes
   // or `deadline` expires. Returns Ok() on completion, kTimeout when the
   // deadline expires first, or kRecursionLimitExceeded when the maximum
-  // nesting depth would be exceeded.
+  // nesting depth would be exceeded. The kTimeout message carries a
+  // DescribePending() dump of what the reactor still held.
   [[nodiscard]] Status RunUntil(OpId target, Deadline deadline);
+
+  // ---- Diagnostics ----
+  // Renders the reactor's live state as a deterministic, human-readable
+  // listing, suitable for bug reports and test assertions:
+  //   - pending operation ids: count first, then ids sorted numerically;
+  //   - timers in deadline order (equal deadlines in schedule order), each
+  //     shown as a whole-millisecond duration relative to Now(), with
+  //     already-overdue timers called out;
+  //   - watched fds sorted by fd number, with symbolic epoll interest
+  //     masks (EPOLLIN|EPOLLOUT|...; unknown bits fall back to hex).
+  // The output contains no addresses or other run-specific values, so the
+  // same reactor state renders byte-identically across runs. Completed
+  // operations (including ones resolved after their pump timed out) are
+  // omitted; only what the reactor still holds is listed. All string
+  // building happens here, never on the scheduling paths.
+  [[nodiscard]] std::string DescribePending() const;
 
  private:
   struct TimerEntry {
@@ -109,7 +129,9 @@ class EventLoop {
   std::unordered_map<OpId, std::set<TimerEntry, TimerByDeadline>::iterator>
       timer_index_;
 
-  std::unordered_map<OpId, bool> ops_;  // pending/completed operations
+  // Operation registry: false = pending, true = completed but not yet
+  // consumed by a successful RunUntil().
+  std::unordered_map<OpId, bool> ops_;
   OpId next_op_id_{1};
 
   std::uint32_t pump_depth_{0};
