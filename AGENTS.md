@@ -6,6 +6,7 @@ Pike is a single-threaded C++23 coding-agent runtime designed for [Agentic Ergon
 
 - **Domain:** Before changing domain terms, read [GLOSSARY.md](./GLOSSARY.md), the vocabulary authority. Keep implementation details out of the glossary.
 - **Architecture:** Before changing a boundary, read the relevant [ADRs](./docs/adr/). For model gateway changes, read [ADR-0006](./docs/adr/0006-magpie-inference-gateway.md).
+- **Module boundaries:** For the human-readable layer map and the protocol rules the build cannot express, read [module-dependencies.md](./docs/module-dependencies.md).
 - **Spec:** For architecture requirements, read GitHub issue #16 (`gh issue view 16`); tracer-bullet tickets #1–#15 are historical.
 - **Issues:** For tracker operations, read [issue-tracker.md](./docs/agents/issue-tracker.md); for triage, also read [triage-labels.md](./docs/agents/triage-labels.md).
 - **Build cache:** When changing dependency or cache configuration, read [Dependencies.cmake](./cmake/Dependencies.cmake) and [CMakeLists.txt](./CMakeLists.txt).

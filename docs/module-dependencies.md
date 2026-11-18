@@ -1,0 +1,32 @@
+# Module Dependencies
+
+The human-readable map of pike's strict layering (engineering rule 4 in [AGENTS.md](../AGENTS.md)). Every row is one CMake target in [CMakeLists.txt](../CMakeLists.txt); the *Depends on* column mirrors its `target_link_libraries` calls, so a link that is not in this table is not in the build, and vice versa.
+
+## Dependency table
+
+| Module | Depends on | Third-party, kept private |
+| --- | --- | --- |
+| `pike_support` | Abseil (inlined_vector) | libcurl |
+| `pike_ai` | `pike_support`, glaze | — |
+| `pike_tools` | `pike_ai`, `pike_support` | quickjs |
+| `pike_session` | `pike_ai`, `pike_tools`, Abseil (inlined_vector) | sqlite3 (vendored as `pike_sqlite3`) |
+| `pike_frontend_cli` | `pike_session`, `pike_support` | — |
+| `pike_frontend_tui` | `pike_session`, `pike_support`, ftxui (a pure rasterizer, [ADR-0003](./adr/0003-ftxui-dom-with-main-screen-scrollback-flow.md)) | — |
+| `pike` (executable) | `pike_frontend_cli`, `pike_frontend_tui`, `pike_support` | — |
+
+`pike_compile_options` (the shared flags, including `-fno-exceptions -fno-rtti`) is not a module and is omitted. Test targets (`pike_tests`, `pike_fake_mcp_server`, `pike_fake_mcp_http_server`) link the modules they exercise and are not part of the layering.
+
+## What the table cannot express
+
+These layering rules from engineering rule 4 are protocol constraints the build graph does not enforce by itself:
+
+- **`pike_ai` knows nothing** about `ConversationRecord`, branches, compaction, or `UserBash`.
+- **`pike_session` (the headless core) knows nothing** about FTXUI or terminal escape codes.
+- **Frontends talk to `pike_session` solely through `SessionCommand` and the Read Model (`Base` + `Patch`)** — the link edge `pike_frontend_* → pike_session` exists, but the sanctioned surface is that protocol, not the core's internals.
+- **Heavy third-party headers never appear in public `.hpp` files** (engineering rule 2): `curl/curl.h`, `sqlite3.h`, and `quickjs.h` stay inside the owning module's `.cpp` translation units — exactly the *Third-party, kept private* column above.
+
+And one invariant that spans every row: all I/O runs on the single-threaded epoll `EventLoop` owned by `pike_support` ([ADR-0001](./adr/0001-single-threaded-epoll-reactor-and-nested-pump.md)); no module above it introduces threads, and none may.
+
+## Deriving and checking
+
+The table follows the `add_library` / `target_link_libraries` calls in the root `CMakeLists.txt`. A CI leg can diff this table against those calls mechanically: parse each `target_link_libraries`, split PUBLIC from PRIVATE, and compare. When adding or moving a link, update this table in the same commit.
