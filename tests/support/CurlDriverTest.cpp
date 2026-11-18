@@ -212,11 +212,23 @@ TEST_CASE("CurlDriver multiplexes concurrent transfers on one reactor") {
   CHECK(log_b.outcome.ok());
   CHECK(JoinChunks(log_a.chunks) == "a-0a-1a-2");
   CHECK(JoinChunks(log_b.chunks) == "b-0b-1b-2");
-  // One reactor interleaved the two chunked transfers: each transfer kept
-  // its own chunk order (asserted above) while their chunks interleaved
-  // here, proving true multiplexing rather than sequential draining.
-  CHECK(arrival == std::vector<std::string>{"a-0", "b-0", "a-1", "b-1",
-                                            "a-2", "b-2"});
+  // One reactor interleaved the two chunked transfers. Assert the property,
+  // not a global order: each transfer kept its own chunk order, and the two
+  // streams interleaved rather than one draining to completion before the
+  // other made progress. The exact global interleaving depends on loopback
+  // timing (a-0 at 0 ms vs b-0 at 5 ms) that libcurl's poll cadence cannot
+  // guarantee under load (issue #19).
+  std::vector<std::string> a_arrival;
+  std::vector<std::string> b_arrival;
+  for (const std::string& chunk : arrival) {
+    (chunk.starts_with("a-") ? a_arrival : b_arrival).push_back(chunk);
+  }
+  CHECK(a_arrival == std::vector<std::string>{"a-0", "a-1", "a-2"});
+  CHECK(b_arrival == std::vector<std::string>{"b-0", "b-1", "b-2"});
+  CHECK(arrival != std::vector<std::string>{"a-0", "a-1", "a-2",
+                                            "b-0", "b-1", "b-2"});
+  CHECK(arrival != std::vector<std::string>{"b-0", "b-1", "b-2",
+                                            "a-0", "a-1", "a-2"});
   CHECK(driver.InFlightCount() == 0);
 }
 
