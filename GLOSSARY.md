@@ -82,6 +82,14 @@ _Avoid_: Provider stream callback, thread pool executor
 The five-stage execution sequence—validation, authorization, conservative scheduling, execution, and result normalization—applied to every tool call batch.
 _Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
 
+**Tool Schema**:
+The model-facing declaration of a tool's name, description, and argument shape, carried in every Inference Request; a built-in tool's schema is derived from its Wire Struct, and a remote server's is taken as received.
+_Avoid_: Function signature, JSON blob, tool descriptor
+
+**Wire Struct**:
+The single declarative source of a built-in tool's argument surface, from which both the accepted keys and the published Tool Schema derive; a key may parse without being published, so acceptance can be a strict superset of advertisement for legacy compatibility, never the reverse.
+_Avoid_: Hand-synced schema literal, argument DTO
+
 **Recovery Policy**:
 The structured decision rule in a Prompt Run that maps typed inference failures to backoff retries, automatic context compaction, or terminal errors without inspecting error text.
 _Avoid_: Regex error matcher, adapter-level silent retry
