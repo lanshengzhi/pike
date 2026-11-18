@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -102,14 +104,433 @@ struct ToolSpec {
   ToolKind kind;
   bool read_only;
   std::string_view description;
-  std::string_view parameters_schema;  // JSON Schema object for `arguments`.
+  // JSON Schema object for `arguments`, generated below from the same wire
+  // struct that ParseArguments reads (see the schema-derivation section).
+  std::string_view parameters_schema;
 };
 
-constexpr std::string_view kReadSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)."},"offset":{"type":"integer","minimum":1,"description":"Line number to start reading from (1-indexed)."},"limit":{"type":"integer","minimum":1,"description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false})";
-constexpr std::string_view kWriteSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to write (relative or absolute)."},"content":{"type":"string","description":"Content to write to the file; missing parent directories are created."}},"required":["path","content"],"additionalProperties":false})";
-constexpr std::string_view kEditSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to edit (relative or absolute)."},"edits":{"type":"array","minItems":1,"description":"One or more targeted replacements, each matched against the original file. Every oldText must be unique and must not overlap another edit; merge nearby changes into one edit.","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text for one targeted replacement. Must occur exactly once in the original file and must not overlap another edits[].oldText."},"newText":{"type":"string","description":"Replacement text for this targeted edit."}},"required":["oldText","newText"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false})";
-constexpr std::string_view kBashSchema = R"({"type":"object","properties":{"command":{"type":"string","description":"Shell command executed with /bin/sh -c inside the workspace."},"timeout_ms":{"type":"integer","minimum":1,"description":"Per-invocation timeout ceiling in milliseconds."}},"required":["command"],"additionalProperties":false})";
-constexpr std::string_view kCodemodeSchema = R"({"type":"object","properties":{"script":{"type":"string","description":"JavaScript program executed in an embedded QuickJS sandbox. It may use top-level await and return a value. The global tools object exposes read, write, edit, bash, and call(name, args); each returns a Promise. tools.edit accepts { path, edits: [{ oldText, newText }] }."},"timeout_ms":{"type":"integer","minimum":1,"description":"Per-invocation wall-clock timeout ceiling in milliseconds."}},"required":["script"],"additionalProperties":false})";
+// ---- Built-in tool schema derivation ---------------------------------------
+//
+// One source of truth for what each built-in tool accepts: the wire struct.
+// glaze parses the wire structs by reflection, so the member names are
+// exactly the keys ParseArguments accepts. The generator below reflects the
+// same structs again (glz::reflect) for names, declaration order, and C++
+// field types, and adds only what reflection cannot know — descriptions,
+// required flags, integer minimums, array minItems — from one constexpr
+// table per struct. The tables are locked to their structs at compile time
+// (same size, same key names, same order), so a wire field cannot be added,
+// renamed, or reordered without the published schema following: what the
+// runtime accepts and what the model is told can no longer drift silently.
+// The migration doctest pins the generated text byte-for-byte to the frozen
+// hand-written literals this section replaced.
+//
+// The one deliberate divergence is the edit legacy spellings: they stay
+// parseable (see EditWire) but are marked unpublished, so the schema still
+// declares only the supported `edits` shape.
+//
+// glz::write_json_schema (also vendored) is not used: it emits $defs/anyOf
+// scaffolding and its own key order, so reproducing pike's frozen compact
+// literals would need a hand-written post-pass — a third declaration to keep
+// in sync, exactly the drift this generator removes.
+
+// Per-field publication metadata for one wire struct, positional: entry i
+// describes reflected field i. Well-formedness is compile-time checked
+// (FieldTableLockedToStruct below).
+struct FieldMeta {
+  std::string_view key{};         // Wire key; must equal the reflected name.
+  std::string_view description{}; // Published description; non-empty when
+                                   // published.
+  bool required{false};            // Listed in the schema's "required" array.
+  bool published{true};           // Legacy-only fields parse but stay
+                                   // undeclared.
+  std::uint64_t minimum{0};       // Integer fields: "minimum"; must be > 0.
+  std::uint64_t min_items{0};     // Array fields: "minItems"; must be > 0.
+};
+
+constexpr std::array<FieldMeta, 3> kReadFields{{
+    {.key = "path",
+     .description = "Path to the file to read (relative or absolute).",
+     .required = true},
+    {.key = "offset",
+     .description = "Line number to start reading from (1-indexed).",
+     .minimum = 1},
+    {.key = "limit",
+     .description = "Maximum number of lines to read.",
+     .minimum = 1},
+}};
+
+constexpr std::array<FieldMeta, 2> kWriteFields{{
+    {.key = "path",
+     .description = "Path to the file to write (relative or absolute).",
+     .required = true},
+    {.key = "content",
+     .description =
+         "Content to write to the file; missing parent directories are "
+         "created.",
+     .required = true},
+}};
+
+constexpr std::array<FieldMeta, 6> kEditFields{{
+    {.key = "path",
+     .description = "Path to the file to edit (relative or absolute).",
+     .required = true},
+    {.key = "edits",
+     .description =
+         "One or more targeted replacements, each matched against the "
+         "original file. Every oldText must be unique and must not overlap "
+         "another edit; merge nearby changes into one edit.",
+     .required = true,
+     .min_items = 1},
+    // Legacy single-edit spellings (see EditWire): parseable for old
+    // clients, never declared to the model.
+    {.key = "oldText", .published = false},
+    {.key = "newText", .published = false},
+    {.key = "old_text", .published = false},
+    {.key = "new_text", .published = false},
+}};
+
+constexpr std::array<FieldMeta, 2> kEditPairFields{{
+    {.key = "oldText",
+     .description =
+         "Exact text for one targeted replacement. Must occur exactly once "
+         "in the original file and must not overlap another edits[].oldText.",
+     .required = true},
+    {.key = "newText",
+     .description = "Replacement text for this targeted edit.",
+     .required = true},
+}};
+
+constexpr std::array<FieldMeta, 2> kBashFields{{
+    {.key = "command",
+     .description =
+         "Shell command executed with /bin/sh -c inside the workspace.",
+     .required = true},
+    {.key = "timeout_ms",
+     .description = "Per-invocation timeout ceiling in milliseconds.",
+     .minimum = 1},
+}};
+
+constexpr std::array<FieldMeta, 2> kCodemodeFields{{
+    {.key = "script",
+     .description =
+         "JavaScript program executed in an embedded QuickJS sandbox. It "
+         "may use top-level await and return a value. The global tools "
+         "object exposes read, write, edit, bash, and call(name, args); each "
+         "returns a Promise. tools.edit accepts { path, edits: [{ oldText, "
+         "newText }] }.",
+     .required = true},
+    {.key = "timeout_ms",
+     .description = "Per-invocation wall-clock timeout ceiling in "
+                   "milliseconds.",
+     .minimum = 1},
+}};
+
+// The field table for one wire struct. An unknown struct fails the build, so
+// an array-of-struct field cannot smuggle in an undeclared nested object.
+template <typename W>
+constexpr auto FieldTableFor() {
+  if constexpr (std::same_as<W, ReadWire>) {
+    return kReadFields;
+  } else if constexpr (std::same_as<W, WriteWire>) {
+    return kWriteFields;
+  } else if constexpr (std::same_as<W, EditWire>) {
+    return kEditFields;
+  } else if constexpr (std::same_as<W, EditPairWire>) {
+    return kEditPairFields;
+  } else if constexpr (std::same_as<W, BashWire>) {
+    return kBashFields;
+  } else if constexpr (std::same_as<W, CodemodeWire>) {
+    return kCodemodeFields;
+  } else {
+    static_assert(sizeof(W) == 0,
+                  "no schema field table for this wire struct");
+  }
+}
+
+// The C++ type of wire struct W's reflected field at index I.
+template <typename W, std::size_t I>
+using WireField =
+    std::remove_reference_t<typename glz::reflect<W>::template type<I>>;
+
+// JSON classification of wire field types. The wire structs use exactly
+// these three shapes; a field of any other shape fails the emitter's
+// static_assert, forcing the parser-facing struct and the published schema
+// to grow together.
+template <typename T>
+struct IsWireStringField : std::false_type {};
+template <>
+struct IsWireStringField<std::optional<std::string>> : std::true_type {};
+
+template <typename T>
+struct IsWireIntegerField : std::false_type {};
+template <typename V>
+  requires(std::integral<V> && !std::same_as<V, bool>)
+struct IsWireIntegerField<std::optional<V>> : std::true_type {};
+
+template <typename T>
+struct IsWireStructArrayField : std::false_type {};
+template <typename E>
+struct IsWireStructArrayField<std::optional<std::vector<E>>>
+    : std::true_type {
+  using Element = E;
+};
+
+// Emission sink for pass one: counts the exact output length.
+struct SchemaLengthCounter {
+  std::size_t length{0};
+  constexpr void Append(std::string_view text) { length += text.size(); }
+};
+
+// Emission sink for pass two: fills a buffer of exactly the counted length.
+// Both passes run the same emission code in constant evaluation, so a fill
+// longer than its count is a compile-time array-bounds error, never a
+// silent truncation.
+template <std::size_t N>
+struct SchemaTextBuffer {
+  std::array<char, N> chars{};
+  std::size_t length{0};
+  constexpr void Append(std::string_view text) {
+    for (const char c : text) {
+      chars[length++] = c;
+    }
+  }
+};
+
+constexpr char HexDigit(unsigned value) {
+  return static_cast<char>(value < 10 ? '0' + value : 'a' + (value - 10));
+}
+
+// Appends `text` as a JSON string literal. The frozen keys and descriptions
+// contain nothing that needs escaping, so they pass through byte-identical;
+// the escape arms keep any future metadata from producing invalid JSON.
+constexpr void AppendJsonString(auto& out, std::string_view text) {
+  out.Append("\"");
+  for (const char c : text) {
+    switch (c) {
+      case '"': out.Append(R"(\")"); break;
+      case '\\': out.Append(R"(\\)"); break;
+      case '\b': out.Append(R"(\b)"); break;
+      case '\f': out.Append(R"(\f)"); break;
+      case '\n': out.Append(R"(\n)"); break;
+      case '\r': out.Append(R"(\r)"); break;
+      case '\t': out.Append(R"(\t)"); break;
+      default: {
+        const unsigned char code = static_cast<unsigned char>(c);
+        if (code >= 0x20) {
+          out.Append(std::string_view{&c, 1});
+        } else {
+          const char escape[6] = {'\\', 'u', '0', '0', HexDigit(code >> 4),
+                                  HexDigit(code & 0xF)};
+          out.Append(std::string_view{escape, 6});
+        }
+      }
+    }
+  }
+  out.Append("\"");
+}
+
+// Decimal text for a schema bound (a small positive number today).
+constexpr void AppendUnsigned(auto& out, std::uint64_t value) {
+  char reversed[20];  // std::uint64_t never needs more than 20 digits.
+  std::size_t count = 0;
+  do {
+    const unsigned digit = static_cast<unsigned>(value % 10);
+    reversed[count++] = static_cast<char>('0' + digit);
+    value /= 10;
+  } while (value != 0);
+  for (std::size_t i = count; i > 0; --i) {
+    out.Append(std::string_view{&reversed[i - 1], 1});
+  }
+}
+
+template <typename W>
+constexpr void EmitObjectSchema(auto& out);
+
+// Emits one field's JSON Schema; the reflected C++ type alone decides the
+// JSON type.
+template <typename W, std::size_t I>
+constexpr void EmitFieldSchema(auto& out) {
+  using Field = WireField<W, I>;
+  const FieldMeta field = FieldTableFor<W>()[I];
+  if constexpr (IsWireStringField<Field>::value) {
+    out.Append(R"({"type":"string","description":)");
+    AppendJsonString(out, field.description);
+    out.Append("}");
+  } else if constexpr (IsWireIntegerField<Field>::value) {
+    out.Append(R"({"type":"integer","minimum":)");
+    AppendUnsigned(out, field.minimum);
+    out.Append(R"(,"description":)");
+    AppendJsonString(out, field.description);
+    out.Append("}");
+  } else if constexpr (IsWireStructArrayField<Field>::value) {
+    out.Append(R"({"type":"array","minItems":)");
+    AppendUnsigned(out, field.min_items);
+    out.Append(R"(,"description":)");
+    AppendJsonString(out, field.description);
+    out.Append(R"(,"items":)");
+    EmitObjectSchema<typename IsWireStructArrayField<Field>::Element>(out);
+    out.Append("}");
+  } else {
+    static_assert(sizeof(W) == 0,
+                  "wire field type has no JSON Schema mapping");
+  }
+}
+
+// Emits `"key":<field schema>` for field I when published, comma-separated.
+template <typename W, std::size_t I>
+constexpr void EmitPublishedProperty(auto& out, bool& first) {
+  const FieldMeta field = FieldTableFor<W>()[I];
+  if (!field.published) {
+    return;
+  }
+  if (!first) {
+    out.Append(",");
+  }
+  first = false;
+  AppendJsonString(out, field.key);
+  out.Append(":");
+  EmitFieldSchema<W, I>(out);
+}
+
+template <typename W, std::size_t... I>
+constexpr void EmitProperties(auto& out, bool& first,
+                              std::index_sequence<I...>) {
+  (EmitPublishedProperty<W, I>(out, first), ...);
+}
+
+// Emits a key of the "required" array for published required fields, in
+// field order.
+template <typename W, std::size_t I>
+constexpr void EmitRequiredKey(auto& out, bool& first) {
+  const FieldMeta field = FieldTableFor<W>()[I];
+  if (!field.published || !field.required) {
+    return;
+  }
+  if (!first) {
+    out.Append(",");
+  }
+  first = false;
+  AppendJsonString(out, field.key);
+}
+
+template <typename W, std::size_t... I>
+constexpr void EmitRequiredKeys(auto& out, bool& first,
+                                std::index_sequence<I...>) {
+  (EmitRequiredKey<W, I>(out, first), ...);
+}
+
+// Emits the JSON Schema object for wire struct W:
+//   {"type":"object","properties":{...},"required":[...],
+//    "additionalProperties":false}
+// Properties and required keys appear in field-declaration order, skipping
+// unpublished legacy fields, which reproduces the frozen literals exactly.
+template <typename W>
+constexpr void EmitObjectSchema(auto& out) {
+  constexpr auto field_count = glz::reflect<W>::size;
+  out.Append(R"({"type":"object","properties":{)");
+  bool first = true;
+  EmitProperties<W>(out, first, std::make_index_sequence<field_count>{});
+  out.Append("},\"required\":[");
+  first = true;
+  EmitRequiredKeys<W>(out, first, std::make_index_sequence<field_count>{});
+  out.Append("],\"additionalProperties\":false}");
+}
+
+// Well-formedness of one table entry against its reflected field type.
+template <typename W, std::size_t I>
+consteval bool FieldWellFormed() {
+  const FieldMeta field = FieldTableFor<W>()[I];
+  if (!field.published) {
+    return !field.required;
+  }
+  if (field.description.empty()) {
+    return false;
+  }
+  using Field = WireField<W, I>;
+  if constexpr (IsWireIntegerField<Field>::value) {
+    return field.minimum > 0;
+  } else if constexpr (IsWireStructArrayField<Field>::value) {
+    return field.min_items > 0;
+  } else {
+    return true;
+  }
+}
+
+template <typename W, std::size_t... I>
+consteval bool AllFieldsWellFormed(std::index_sequence<I...>) {
+  return (FieldWellFormed<W, I>() && ...);
+}
+
+// Compile-time lockstep between a wire struct and its field table: same
+// size, same key names, same order, well-formed entries. A wire field added,
+// renamed, or reordered without a matching table entry (or vice versa) fails
+// here, so what glaze parses and what the schema declares cannot drift apart
+// silently.
+template <typename W>
+consteval bool FieldTableLockedToStruct() {
+  constexpr auto keys = glz::reflect<W>::keys;
+  constexpr auto table = FieldTableFor<W>();
+  if (keys.size() != table.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    if (keys[i] != table[i].key) {
+      return false;
+    }
+  }
+  return AllFieldsWellFormed<W>(std::make_index_sequence<keys.size()>{});
+}
+
+static_assert(FieldTableLockedToStruct<ReadWire>(),
+              "kReadFields must match ReadWire's fields");
+static_assert(FieldTableLockedToStruct<WriteWire>(),
+              "kWriteFields must match WriteWire's fields");
+static_assert(FieldTableLockedToStruct<EditWire>(),
+              "kEditFields must match EditWire's fields");
+static_assert(FieldTableLockedToStruct<EditPairWire>(),
+              "kEditPairFields must match EditPairWire's fields");
+static_assert(FieldTableLockedToStruct<BashWire>(),
+              "kBashFields must match BashWire's fields");
+static_assert(FieldTableLockedToStruct<CodemodeWire>(),
+              "kCodemodeFields must match CodemodeWire's fields");
+
+// Exact-length schema text for wire struct W, generated in two constexpr
+// passes (count, then fill) so the buffer cannot overflow and both passes
+// are verified as constant expressions.
+template <typename W>
+constexpr std::size_t SchemaLength() {
+  SchemaLengthCounter counter{};
+  EmitObjectSchema<W>(counter);
+  return counter.length;
+}
+
+template <typename W>
+struct SchemaTextFor {
+  static constexpr auto value = [] {
+    constexpr std::size_t length = SchemaLength<W>();
+    SchemaTextBuffer<length> buffer{};
+    EmitObjectSchema<W>(buffer);
+    return buffer;
+  }();
+};
+
+// Published built-in schemas: string views over compile-time buffers, the
+// same shape the old hand-written literals held.
+constexpr const auto& kReadSchemaText = SchemaTextFor<ReadWire>::value;
+constexpr std::string_view kReadSchema{kReadSchemaText.chars.data(),
+                                        kReadSchemaText.length};
+constexpr const auto& kWriteSchemaText = SchemaTextFor<WriteWire>::value;
+constexpr std::string_view kWriteSchema{kWriteSchemaText.chars.data(),
+                                          kWriteSchemaText.length};
+constexpr const auto& kEditSchemaText = SchemaTextFor<EditWire>::value;
+constexpr std::string_view kEditSchema{kEditSchemaText.chars.data(),
+                                        kEditSchemaText.length};
+constexpr const auto& kBashSchemaText = SchemaTextFor<BashWire>::value;
+constexpr std::string_view kBashSchema{kBashSchemaText.chars.data(),
+                                        kBashSchemaText.length};
+constexpr const auto& kCodemodeSchemaText = SchemaTextFor<CodemodeWire>::value;
+constexpr std::string_view kCodemodeSchema{
+    kCodemodeSchemaText.chars.data(), kCodemodeSchemaText.length};
 
 constexpr ToolSpec kToolSpecs[] = {
     ToolSpec{.name = "read",

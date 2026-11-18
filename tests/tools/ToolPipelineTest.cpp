@@ -219,14 +219,41 @@ TEST_CASE("ToolPipeline validation: argument values outside the schema are rejec
   TempDir workspace;
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
 
-  const std::vector<ToolCallRequest> calls{ToolCallRequest{
-      .id = "call_zero_offset", .name = "read",
-      .arguments = R"({"path":"x.txt","offset":0})"}};
-  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+  // Every published "minimum": 0 must be a structured validation failure,
+  // exactly as the generated schemas promise.
+  SUBCASE("read offset must be >= 1") {
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c_zero_offset", "read", R"({"path":"x.txt","offset":0})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
+    CHECK(outcome.error.message.find("offset") != std::string::npos);
+  }
 
-  REQUIRE(outcomes.size() == 1);
-  CHECK(outcomes[0].success == false);
-  CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
+  SUBCASE("read limit must be >= 1") {
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c_zero_limit", "read", R"({"path":"x.txt","limit":0})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
+    CHECK(outcome.error.message.find("limit") != std::string::npos);
+  }
+
+  SUBCASE("bash timeout_ms must be >= 1") {
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c_zero_bash_timeout", "bash",
+        R"({"command":"true","timeout_ms":0})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
+    CHECK(outcome.error.message.find("timeout_ms") != std::string::npos);
+  }
+
+  SUBCASE("codemode timeout_ms must be >= 1") {
+    const ToolOutcome outcome = RunOne(
+        pipeline, "c_zero_codemode_timeout", "codemode",
+        R"({"script":"return 1","timeout_ms":0})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
+    CHECK(outcome.error.message.find("timeout_ms") != std::string::npos);
+  }
 }
 
 TEST_CASE("ToolPipeline read: full content, line offsets, and limits") {
@@ -917,6 +944,39 @@ TEST_CASE("ToolPipeline schema: the model sees read/write/edit and no legacy nam
   CHECK(legacy.success == false);
   CHECK(legacy.error.code == pike::ErrorCode::kToolValidationFailed);
   CHECK(legacy.error.message.find("unknown tool") != std::string::npos);
+}
+
+namespace {
+
+// The hand-written schema literals the derivation in ToolPipeline.cpp
+// replaced, copied verbatim before the change. Byte-identity against them is
+// the migration guarantee: deriving the published schemas from the wire
+// structs must not change a single byte the model sees.
+constexpr std::string_view kFrozenReadSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)."},"offset":{"type":"integer","minimum":1,"description":"Line number to start reading from (1-indexed)."},"limit":{"type":"integer","minimum":1,"description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false})";
+constexpr std::string_view kFrozenWriteSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to write (relative or absolute)."},"content":{"type":"string","description":"Content to write to the file; missing parent directories are created."}},"required":["path","content"],"additionalProperties":false})";
+constexpr std::string_view kFrozenEditSchema = R"({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to edit (relative or absolute)."},"edits":{"type":"array","minItems":1,"description":"One or more targeted replacements, each matched against the original file. Every oldText must be unique and must not overlap another edit; merge nearby changes into one edit.","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text for one targeted replacement. Must occur exactly once in the original file and must not overlap another edits[].oldText."},"newText":{"type":"string","description":"Replacement text for this targeted edit."}},"required":["oldText","newText"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false})";
+constexpr std::string_view kFrozenBashSchema = R"({"type":"object","properties":{"command":{"type":"string","description":"Shell command executed with /bin/sh -c inside the workspace."},"timeout_ms":{"type":"integer","minimum":1,"description":"Per-invocation timeout ceiling in milliseconds."}},"required":["command"],"additionalProperties":false})";
+constexpr std::string_view kFrozenCodemodeSchema = R"({"type":"object","properties":{"script":{"type":"string","description":"JavaScript program executed in an embedded QuickJS sandbox. It may use top-level await and return a value. The global tools object exposes read, write, edit, bash, and call(name, args); each returns a Promise. tools.edit accepts { path, edits: [{ oldText, newText }] }."},"timeout_ms":{"type":"integer","minimum":1,"description":"Per-invocation wall-clock timeout ceiling in milliseconds."}},"required":["script"],"additionalProperties":false})";
+
+}  // namespace
+
+TEST_CASE("ToolPipeline schema: generated schemas are byte-identical to the frozen literals") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
+  REQUIRE(schemas.size() == 5);
+  CHECK(schemas[0].name == "read");
+  CHECK(schemas[0].parameters_json == kFrozenReadSchema);
+  CHECK(schemas[1].name == "write");
+  CHECK(schemas[1].parameters_json == kFrozenWriteSchema);
+  CHECK(schemas[2].name == "edit");
+  CHECK(schemas[2].parameters_json == kFrozenEditSchema);
+  CHECK(schemas[3].name == "bash");
+  CHECK(schemas[3].parameters_json == kFrozenBashSchema);
+  CHECK(schemas[4].name == "codemode");
+  CHECK(schemas[4].parameters_json == kFrozenCodemodeSchema);
 }
 
 TEST_CASE("ToolPipeline edit: a target swapped after authorization is rejected before rewrite") {
