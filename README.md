@@ -6,7 +6,7 @@
 
 It is built around [**Agentic Ergonomics**](docs/agents/agentic-ergonomics.md): interfaces narrow enough that an agent cannot misread them, sub-second incremental builds, pinpoint test filtering, and failure output that names the exact `file:line` frame instead of burying it in a log.
 
-> **Status:** `0.1.0`. The full tracer-bullet graph (spec [#16](https://github.com/lanshengzhi/pike/issues/16), tickets #1–#15) is implemented, and CI runs the complete suite on GCC and Clang 19. CLI flags and on-disk formats may still change before 1.0.
+> **Status:** `0.1.0`. The full tracer-bullet graph (spec [#16](https://github.com/lanshengzhi/pike/issues/16), tickets #1–#15) is implemented, and CI runs the complete suite on GCC and Clang 19 plus an ASan + UBSan leg. CLI flags and on-disk formats may still change before 1.0.
 
 ## Highlights
 
@@ -302,7 +302,15 @@ One message is delivered per boundary (steering first). Injected messages become
 
 `check.sh` configures the build if needed, builds quietly, runs tests, and prints only a summary on success or the filtered diagnostic chain on failure. Use `PIKE_BUILD_DIR` and `PIKE_BUILD_TYPE` to target another tree.
 
-The suite is fully offline. It uses the mock adapter, recorded SSE fixtures, real POSIX pipes/processes, loopback sockets, a headless PTY, and deterministic fake MCP servers (`pike_fake_mcp_server`, `pike_fake_mcp_http_server`). CI runs the complete suite three times in a row on GCC and Clang 19, plus a cold-cache leg that simulates a fresh clone.
+Sanitizer coverage: configure a separate tree with `-DPIKE_SANITIZE_ADDRESS=ON -DPIKE_SANITIZE_UNDEFINED=ON` (both default OFF) and run the same loop in it — every target, including the test binary, then compiles and links with ASan and UBSan, and any finding aborts the run instead of passing unseen:
+
+```bash
+cmake -S . -B build/sanitize -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  -DPIKE_SANITIZE_ADDRESS=ON -DPIKE_SANITIZE_UNDEFINED=ON
+PIKE_BUILD_DIR=build/sanitize ./scripts/check.sh
+```
+
+The suite is fully offline. It uses the mock adapter, recorded SSE fixtures, real POSIX pipes/processes, loopback sockets, a headless PTY, and deterministic fake MCP servers (`pike_fake_mcp_server`, `pike_fake_mcp_http_server`). CI runs the complete suite three times in a row on GCC and Clang 19, plus a cold-cache leg that simulates a fresh clone and an ASan + UBSan leg on GCC.
 
 Live magpie gateway checks are separate and optional: they may spend real quota and are never part of `check.sh`. Use print mode with a temporary `PIKE_SESSION_DB` and workspace to exercise real streaming, tools, resume, and compaction without touching normal sessions; set a gateway key if the gateway requires one.
 

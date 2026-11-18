@@ -100,7 +100,9 @@ Evidence:
   external daemon;
 - recorded streams and fixed fixtures replace live provider dependencies;
 - repeated runs do not depend on sleeps, timing races, or shared ports;
-- full-suite verification remains available as the integration gate.
+- full-suite verification remains available as the integration gate, and the
+  same suite runs in CI under ASan and UBSan with any finding aborting the
+  run (`PIKE_SANITIZE_ADDRESS` / `PIKE_SANITIZE_UNDEFINED`).
 
 Anti-patterns: whole-suite-only feedback, network-dependent tests, arbitrary
 sleeps, order-dependent state, tests that pass only on a developer machine.

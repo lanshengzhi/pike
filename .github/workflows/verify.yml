@@ -55,3 +55,30 @@ jobs:
       - name: Verification loop
         # Flake sentinel: the full suite must pass three times in a row.
         run: ./scripts/check.sh && ./scripts/check.sh && ./scripts/check.sh
+
+  sanitize:
+    # ASan + UBSan leg of the verification loop: the same full suite, with every
+    # memory error and undefined behavior aborting the run. pike is
+    # single-threaded by design (ADR-0001), so TSan adds nothing. Flags are
+    # wired in CMakeLists.txt (PIKE_SANITIZE_ADDRESS / PIKE_SANITIZE_UNDEFINED).
+    name: gcc · ASan + UBSan
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc
+      CXX: g++
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build ccache lld libcurl4-openssl-dev
+
+      - name: Sanitized verification loop
+        # Separate build tree so the sanitizer flags never leak into the
+        # default configure; check.sh builds and tests it incrementally.
+        run: |
+          cmake -S . -B build/sanitize -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DPIKE_SANITIZE_ADDRESS=ON -DPIKE_SANITIZE_UNDEFINED=ON
+          PIKE_BUILD_DIR=build/sanitize ./scripts/check.sh

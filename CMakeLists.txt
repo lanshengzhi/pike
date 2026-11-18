@@ -23,6 +23,42 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# ---- Sanitizer builds (opt-in; CI 'sanitize' job runs ASan + UBSan) ----
+# Modeled on kotatsu's KOTATSU_SANITIZE_* options: global flags, so every
+# target is instrumented, including FetchContent dependencies and the test
+# binary, and cross-boundary accesses in the QuickJS / SQLite / C seams are
+# caught too. Both default OFF and add nothing to the unsanitized build.
+option(PIKE_SANITIZE_ADDRESS "Compile and link all targets with AddressSanitizer" OFF)
+option(PIKE_SANITIZE_UNDEFINED
+  "Compile all targets with UndefinedBehaviorSanitizer, aborting on findings" OFF)
+
+set(pike_sanitize_compile_flags "")
+set(pike_sanitize_link_flags "")
+if(PIKE_SANITIZE_ADDRESS)
+  # ASan halts on reports by default; the explicit -fno-sanitize-recover keeps
+  # that true even if a future compiler default flips to recover mode.
+  list(APPEND pike_sanitize_compile_flags
+    -fsanitize=address
+    -fno-sanitize-recover=address
+  )
+  list(APPEND pike_sanitize_link_flags -fsanitize=address)
+endif()
+if(PIKE_SANITIZE_UNDEFINED)
+  # Abort on the first UB finding instead of printing and continuing: a
+  # report the suite survives would pass unseen in a green job.
+  list(APPEND pike_sanitize_compile_flags
+    -fsanitize=undefined
+    -fno-sanitize-recover=undefined
+  )
+  list(APPEND pike_sanitize_link_flags -fsanitize=undefined)
+endif()
+if(pike_sanitize_compile_flags)
+  # Readable frames in sanitizer reports.
+  list(APPEND pike_sanitize_compile_flags -fno-omit-frame-pointer)
+  add_compile_options(${pike_sanitize_compile_flags})
+  add_link_options(${pike_sanitize_link_flags})
+endif()
+
 include(cmake/CompilerOptions.cmake)
 include(cmake/Dependencies.cmake)
 include(cmake/ArchitectureBoundary.cmake)
