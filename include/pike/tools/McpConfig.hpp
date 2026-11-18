@@ -43,7 +43,7 @@ struct McpConfig {
 //       {"name": "files", "transport": "stdio", "command": "mcp-server-files",
 //        "args": ["--root", "."], "initialize_timeout_ms": 10000,
 //        "request_timeout_ms": 30000, "max_frame_bytes": 4194304,
-//        "max_stderr_bytes": 65536},
+//        "max_stderr_bytes": 65536, "record_path": "/tmp/files-session.jsonl"},
 //       {"name": "remote", "transport": "http", "url": "https://host/mcp",
 //        "initialize_timeout_ms": 10000, "request_timeout_ms": 30000,
 //        "max_response_bytes": 4194304,
@@ -56,10 +56,15 @@ struct McpConfig {
 //     ]
 //   }
 //
-// `transport` defaults to "stdio" when omitted. Malformed JSON is
-// kParseError. An invalid entry is kInvalidArgument: missing/duplicated name,
-// stdio without command, http without an http(s) url, http carrying stdio
-// fields, a non-positive timeout/size, or incomplete OAuth endpoints.
+// `transport` defaults to "stdio" when omitted. "record_path" (stdio only)
+// opts a server into client->server transport recording: every framed
+// JSON-RPC message is appended to the JSONL file as one
+// {"ts":<ms>,"msg":"<frame>"} line (steady_clock-relative ts); unset or
+// empty disables it and a recording failure never disturbs the session.
+// Malformed JSON is kParseError. An invalid entry is kInvalidArgument:
+// missing/duplicated name, stdio without command, http without an http(s)
+// url, http carrying stdio fields or a non-empty "record_path", a
+// non-positive timeout/size, or incomplete OAuth endpoints.
 [[nodiscard]] Result<McpConfig> LoadMcpConfig();
 
 }  // namespace pike::tools

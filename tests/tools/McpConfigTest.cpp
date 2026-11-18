@@ -172,6 +172,29 @@ TEST_CASE("MCP config: malformed JSON is a parse error") {
   CHECK(config.error().code == pike::ErrorCode::kParseError);
 }
 
+TEST_CASE("MCP config: record_path opts a stdio server into transport recording") {
+  const std::string text = R"({
+    "servers": [
+      {"name": "recorded", "command": "mcp-server-x",
+       "record_path": "/tmp/recorded-session.jsonl"},
+      {"name": "plain", "command": "mcp-server-y", "record_path": ""}
+    ]
+  })";
+  const std::string path = FixturePathForTest("mcp.json");
+  WriteFile(path, text);
+
+  ScopedEnv explicit_path{"PIKE_MCP_CONFIG"};
+  explicit_path.Set(path);
+
+  const auto config = pike::tools::LoadMcpConfig();
+  REQUIRE(config.has_value());
+  REQUIRE(config->servers.size() == 2);
+  CHECK(config->servers[0].stdio.record_path ==
+        "/tmp/recorded-session.jsonl");
+  // An explicit empty record_path means disabled, like an absent one.
+  CHECK(config->servers[1].stdio.record_path.empty());
+}
+
 TEST_CASE("MCP config: invalid entries are rejected with actionable messages") {
   const std::vector<std::pair<std::string, std::string>> invalid_entries{
       {R"({"servers":[{"command":"x"}]})", "name matching"},
@@ -200,6 +223,8 @@ TEST_CASE("MCP config: invalid entries are rejected with actionable messages") {
        "request_timeout_ms must be positive"},
       {R"({"servers":[{"name":"x","command":"y"},{"name":"x","command":"z"}]})",
        "more than once"},
+      {R"({"servers":[{"name":"x","transport":"http","url":"http://x","record_path":"/tmp/r.jsonl"}]})",
+       "records only"},
   };
   for (const auto& [text, needle] : invalid_entries) {
     CAPTURE(text);

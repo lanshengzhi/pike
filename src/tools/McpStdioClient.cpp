@@ -94,6 +94,11 @@ struct McpStdioClient::Impl {
   }
 
   void AppendOutbound(std::string_view frame) {
+    // The recording seam: every complete frame on its way from the encoder
+    // to the child's stdin pipe, before any backpressure-driven partial
+    // write, so a recording captures whole messages byte-for-byte. No-op
+    // unless McpServerConfig::record_path enabled it.
+    recorder.RecordFrame(frame);
     outbound.append(frame);
     outbound.push_back('\n');
   }
@@ -326,6 +331,7 @@ struct McpStdioClient::Impl {
   void Stop(std::chrono::milliseconds grace) {
     running = false;
     failed = true;
+    recorder.Stop();
     if (server_op == 0 || server_exited) {
       server_op = 0;
       return;
@@ -358,6 +364,8 @@ struct McpStdioClient::Impl {
   std::vector<std::string> stderr_lines{};
   std::string stderr_partial{};
   McpFrameDecoder decoder{};
+  // Opt-in recording seam on the framed write path (AppendOutbound).
+  McpStdioRecorder recorder{};
   std::string outbound{};
   pike::OpId server_op{0};
   bool running{false};
@@ -412,6 +420,13 @@ McpResult<void> McpStdioClient::Start(McpServerConfig config) {
   impl.stderr_lines.clear();
   impl.stderr_partial.clear();
   impl.outbound.clear();
+
+  // Recording is diagnostics, never protocol: an unopenable path disables
+  // it and the session proceeds; the sticky failure stays on the recorder.
+  impl.recorder.Stop();
+  if (!impl.config.record_path.empty()) {
+    (void)impl.recorder.Start(impl.config.record_path);
+  }
 
   ProcDriver::SpawnConfig spawn;
   spawn.retain_output = false;  // Streaming coprocess: never cap frame delivery.

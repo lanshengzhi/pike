@@ -215,6 +215,7 @@ Location: `$XDG_CONFIG_HOME/pike/mcp.json`, or the path in `PIKE_MCP_CONFIG` (a 
 
 - `stdio` servers require `command`; `http` servers require an `http(s)` `url` and no `command`.
 - Optional limits: `initialize_timeout_ms`, `request_timeout_ms`, `max_frame_bytes`, `max_stderr_bytes` (stdio), `max_response_bytes` (http).
+- Optional stdio-only `record_path`: record every client-to-server JSON-RPC frame to a JSONL file as one `{"ts":<ms since session start>,"msg":"<frame>"}` line per message. Recordings replay as deterministic offline regression tests (the stdio counterpart of `PIKE_TRACE`); unset means no recording, and a recording failure never disturbs the session.
 - OAuth uses an ephemeral loopback listener at `http://127.0.0.1:<port>/callback`; the frontend surfaces the authorization URL. Tokens are refreshed as needed and stored in the credential file with owner-only permissions.
 - Discovered tools are advertised to the model as `mcp__<server>__<tool>`.
 

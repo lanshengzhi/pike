@@ -37,6 +37,7 @@ struct FileServer {
   std::optional<std::int64_t> request_timeout_ms{};
   std::optional<std::int64_t> max_frame_bytes{};
   std::optional<std::int64_t> max_stderr_bytes{};
+  std::optional<std::string> record_path{};
   std::optional<std::string> url{};
   std::optional<std::int64_t> max_response_bytes{};
   std::optional<FileOAuth> oauth{};
@@ -296,6 +297,10 @@ Result<McpConfig> LoadMcpConfig() {
         return Fail(ErrorCode::kInvalidArgument,
                     "MCP config server '" + name + "': " + errors);
       }
+      if (entry.record_path.has_value()) {
+        // Empty means disabled, matching the McpServerConfig default.
+        server.record_path = *entry.record_path;
+      }
       definition.stdio = std::move(server);
     } else {
       if (entry.command.has_value()) {
@@ -303,6 +308,12 @@ Result<McpConfig> LoadMcpConfig() {
                     "MCP config server '" + name +
                         "' uses the http transport and must not set "
                         "\"command\"");
+      }
+      if (entry.record_path.has_value() && !entry.record_path->empty()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "MCP config server '" + name +
+                        "' sets \"record_path\" but this build records only "
+                        "the stdio transport");
       }
       if (!entry.url.has_value() || !IsHttpUrl(*entry.url)) {
         return Fail(ErrorCode::kInvalidArgument,
