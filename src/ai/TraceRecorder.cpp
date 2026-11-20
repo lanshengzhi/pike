@@ -149,7 +149,7 @@ Status TraceRecorder::Flush() {
   }
   if (std::fflush(file_) != 0) {
     CaptureIoError("flush");
-    return std::unexpected(*error_);
+    return status();
   }
   return Ok();
 }

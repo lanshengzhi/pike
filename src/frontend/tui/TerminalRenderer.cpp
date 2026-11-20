@@ -52,6 +52,18 @@ std::vector<std::string> SplitScreenLines(const std::string& text) {
   return lines;
 }
 
+int ParsePositiveEnvInt(const char* value) {
+  if (value == nullptr || value[0] == '\0') {
+    return 0;
+  }
+  char* end = nullptr;
+  const long parsed = std::strtol(value, &end, 10);
+  if (end == value || *end != '\0' || parsed <= 0 || parsed > 10000) {
+    return 0;
+  }
+  return static_cast<int>(parsed);
+}
+
 }  // namespace
 
 int TerminalColumns(int fd) {
@@ -60,12 +72,9 @@ int TerminalColumns(int fd) {
     return std::clamp(static_cast<int>(size.ws_col), kMinimumWidth,
                       kMaximumWidth);
   }
-  if (const char* columns = std::getenv("COLUMNS");
-      columns != nullptr && columns[0] != '\0') {
-    const int parsed = std::atoi(columns);
-    if (parsed > 0) {
-      return std::clamp(parsed, kMinimumWidth, kMaximumWidth);
-    }
+  if (const int parsed = ParsePositiveEnvInt(std::getenv("COLUMNS"));
+      parsed > 0) {
+    return std::clamp(parsed, kMinimumWidth, kMaximumWidth);
   }
   return 80;
 }
@@ -77,12 +86,9 @@ int TerminalRows(int fd) {
   if (::ioctl(fd, TIOCGWINSZ, &size) == 0 && size.ws_row > 0) {
     return std::clamp(static_cast<int>(size.ws_row), 6, 200);
   }
-  if (const char* rows = std::getenv("LINES");
-      rows != nullptr && rows[0] != '\0') {
-    const int parsed = std::atoi(rows);
-    if (parsed > 0) {
-      return std::clamp(parsed, 6, 200);
-    }
+  if (const int parsed = ParsePositiveEnvInt(std::getenv("LINES"));
+      parsed > 0) {
+    return std::clamp(parsed, 6, 200);
   }
   return 24;
 }

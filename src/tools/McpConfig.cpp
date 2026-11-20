@@ -111,6 +111,9 @@ Result<std::string> ReadConfigFile(const ConfigPath& config_path) {
   char buffer[4096];
   while (const std::size_t n = std::fread(buffer, 1, sizeof(buffer), file)) {
     content.append(buffer, n);
+    if (n < sizeof(buffer)) {
+      break;
+    }
   }
   const bool read_error = std::ferror(file) != 0;
   std::fclose(file);

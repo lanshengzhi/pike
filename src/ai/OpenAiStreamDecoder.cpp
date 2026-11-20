@@ -173,9 +173,11 @@ Result<void> OpenAiStreamDecoder::FeedSseEvent(const SseParser::Event& event) {
           }
         }
       }
-      if (choice.finish_reason.has_value()) {
+      if (const std::optional<std::string>& finish_reason =
+              choice.finish_reason;
+          finish_reason.has_value()) {
         PIKE_ASSIGN_OR_RETURN(FinishReason reason,
-                              MapFinishReason(*choice.finish_reason));
+                              MapFinishReason(*finish_reason));
         // Reassemble every pending tool call (ascending stream index) before
         // the finish event so consumers never join JSON fragments.
         for (auto& [index, pending] : pending_tool_calls_) {

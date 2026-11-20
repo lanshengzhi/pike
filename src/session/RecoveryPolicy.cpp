@@ -27,10 +27,9 @@ bool RecoveryPolicy::IsTransient(pike::ErrorCode code) noexcept {
     case pike::ErrorCode::kUpstreamServerError:
       return true;
     // The reserved cancellation code is terminal by contract, stated
-    // explicitly instead of falling through the default: an interrupt ends
+    // explicitly instead of falling through silently: an interrupt ends
     // the run aborted and is never retried or compacted away (ADR-0007).
     case pike::ErrorCode::kCancelled:
-      return false;
     default:
       return false;
   }

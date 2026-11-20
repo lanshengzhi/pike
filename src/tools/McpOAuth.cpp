@@ -382,6 +382,10 @@ struct OAuthLoopbackListener::Impl {
     if (failure.has_value()) {
       return std::unexpected(*failure);
     }
+    if (!callback.has_value()) {
+      return Fail(ErrorCode::kInternal,
+                  "OAuth loopback listener completed without callback");
+    }
     return *callback;
   }
 

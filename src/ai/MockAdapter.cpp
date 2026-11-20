@@ -59,6 +59,9 @@ Result<std::string> ReadFile(const char* path) {
   char buf[4096];
   while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
     content.append(buf, n);
+    if (n < sizeof(buf)) {
+      break;
+    }
   }
   const bool read_error = std::ferror(f) != 0;
   std::fclose(f);

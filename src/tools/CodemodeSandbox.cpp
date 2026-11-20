@@ -16,7 +16,7 @@ namespace {
 
 using pike::EventLoop;
 
-constexpr std::string_view kScriptFilename = "codemode.js";
+constexpr const char* kScriptFilename = "codemode.js";
 
 enum class HostTool : int {
   kRead = 0,
@@ -421,8 +421,11 @@ pike::Status PumpHostCalls(JSContext* ctx,
       }
       call->done = true;
       call->outcome = std::move(outcome);
-      if (dispatch->remaining > 0 && --dispatch->remaining == 0) {
-        dispatch->state->loop->Complete(dispatch->group);
+      if (dispatch->remaining > 0) {
+        --dispatch->remaining;
+        if (dispatch->remaining == 0) {
+          dispatch->state->loop->Complete(dispatch->group);
+        }
       }
     };
     call->operation = state->invoker(
@@ -579,9 +582,8 @@ struct CodemodeSandbox::Impl {
     JSValue evaluation = JS_UNDEFINED;
     JsEvaluationGuard guard{
         .ctx = ctx, .evaluation = &evaluation, .state = state};
-    evaluation =
-        JS_Eval(ctx, source.c_str(), source.size(), kScriptFilename.data(),
-                JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC);
+    evaluation = JS_Eval(ctx, source.c_str(), source.size(), kScriptFilename,
+                         JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC);
     if (JS_IsException(evaluation)) {
       JSValue exception = JS_GetException(ctx);
       const std::string text = ErrorText(ctx, exception);
@@ -593,9 +595,9 @@ struct CodemodeSandbox::Impl {
         std::string wrapped = "async function __pike_main() {\n";
         wrapped += source;
         wrapped += "\n}\n__pike_main();";
-        evaluation = JS_Eval(ctx, wrapped.c_str(), wrapped.size(),
-                             kScriptFilename.data(),
-                             JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC);
+        evaluation =
+            JS_Eval(ctx, wrapped.c_str(), wrapped.size(), kScriptFilename,
+                    JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC);
         if (JS_IsException(evaluation)) {
           JSValue retry_exception = JS_GetException(ctx);
           const pike::Status status = StatusFromReason(

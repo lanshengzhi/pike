@@ -41,6 +41,28 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang-format-19
       - run: PIKE_CLANG_FORMAT=clang-format-19 python3 scripts/check_format.py
 
+  clang-tidy:
+    name: Static analysis (clang-tidy)
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang-19
+      CXX: clang++-19
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain and clang-tidy-19
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-19.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build ccache lld libcurl4-openssl-dev clang-19 clang-tidy-19
+      - name: Configure compile_commands.json
+        run: cmake -S . -B build/clang -G Ninja -DCMAKE_BUILD_TYPE=Debug
+      - name: Run clang-tidy
+        run: PIKE_CLANG_TIDY=clang-tidy-19 python3 scripts/check_tidy.py -p build/clang
+
   verify:
     name: ${{ matrix.compiler }} · ${{ matrix.cache }} cache
     # Pinned (not ubuntu-latest) so the toolchain legs below stay stable.

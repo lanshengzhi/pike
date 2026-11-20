@@ -275,7 +275,6 @@ struct SessionCoordinator::Impl {
   // same patch that makes the result durable. Returns the durable record id so
   // the Turn Engine can keep compaction boundaries identity-stable.
   Result<std::string> CommitRecord(const ConversationRecord& record) {
-    const std::string parent_id{history.active_cursor()};
     PIKE_ASSIGN_OR_RETURN(const std::string id, history.Append(record));
     const HistoryEntry& entry = history.entries()[history.entries().size() - 1];
     if (const auto* tool = std::get_if<ToolExecutionRecord>(&entry.record)) {

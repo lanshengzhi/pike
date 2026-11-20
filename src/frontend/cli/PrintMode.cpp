@@ -53,6 +53,9 @@ Result<std::string> ReadTextFile(const std::string& path) {
   char buffer[8192];
   while (const std::size_t read = std::fread(buffer, 1, sizeof(buffer), file)) {
     content.append(buffer, read);
+    if (read < sizeof(buffer)) {
+      break;
+    }
   }
   const bool read_failed = std::ferror(file) != 0;
   const int read_errno = errno;

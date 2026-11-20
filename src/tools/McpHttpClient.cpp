@@ -94,7 +94,6 @@ struct McpHttpClient::Impl {
       std::int64_t id, McpRequestKind kind, std::string_view method,
       std::string_view frame, std::chrono::milliseconds timeout) {
     const bool is_initialize = kind == McpRequestKind::kInitialize;
-    const std::string request_id = std::to_string(id);
 
     bool auth_retried = false;
     bool session_retried = false;

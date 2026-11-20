@@ -19,12 +19,12 @@
 namespace pike {
 namespace {
 
-constexpr std::size_t kReadChunkBytes = 64 * 1024;
+constexpr std::size_t kReadChunkBytes = std::size_t{64} * 1024;
 // Maximum bytes drained from one stream per reactor dispatch. Yielding
 // between dispatches (level-triggered readiness resumes the drain) keeps a
 // continuously-producing child from monopolizing the reactor thread and
 // starving timers or sibling operations.
-constexpr std::size_t kMaxDrainPerDispatchBytes = 64 * 1024;
+constexpr std::size_t kMaxDrainPerDispatchBytes = std::size_t{64} * 1024;
 
 // Generous bound for the kernel to confirm a child exec. Normal
 // confirmation arrives in microseconds; exceeding it means the child was

@@ -133,6 +133,9 @@ Result<std::string> ReadWholeFile(const std::string& path) {
   char buffer[8192];
   while (const std::size_t n = std::fread(buffer, 1, sizeof(buffer), file)) {
     content.append(buffer, n);
+    if (n < sizeof(buffer)) {
+      break;
+    }
   }
   const bool read_error = std::ferror(file) != 0;
   std::fclose(file);

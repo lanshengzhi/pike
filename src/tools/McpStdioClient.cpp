@@ -58,15 +58,21 @@ struct McpStdioClient::Impl {
       return std::unexpected(peer.Error(McpErrorKind::kProtocolError,
                                         "a request is already in flight"));
     }
-    pending.emplace(Pending{.id = id, .op = loop.CreateOp()});
+    const pike::OpId op = loop.CreateOp();
+    pending.emplace(Pending{.id = id, .op = op});
     AppendOutbound(frame);
     FlushOutbound();
 
     const pike::Status pump =
-        loop.RunUntil(pending->op, pike::EventLoop::Now() + timeout);
+        loop.RunUntil(op, pike::EventLoop::Now() + timeout);
     std::optional<Pending> done = std::move(pending);
     pending.reset();
 
+    if (!done.has_value()) {
+      return std::unexpected(peer.Error(
+          McpErrorKind::kProtocolError,
+          std::format("in-flight request '{}' state was cleared", method)));
+    }
     if (done->has_failure) {
       return std::unexpected(std::move(done->failure));
     }
@@ -148,9 +154,17 @@ struct McpStdioClient::Impl {
   // A protocol violation (the peer recorded it under its kEnd policy) or a
   // transport loss is terminal: resolve any pumping request with the
   // recorded failure and kill the server so it cannot linger.
+  [[nodiscard]] McpProtocolError TerminalErrorOrFallback() const {
+    if (const auto& terminal = peer.TerminalError(); terminal.has_value()) {
+      return *terminal;
+    }
+    return peer.Error(McpErrorKind::kTransportClosed,
+                      "MCP stdio client terminated");
+  }
+
   void FailClient(McpProtocolError error) {
     peer.Fail(std::move(error));
-    FailPending(*peer.TerminalError());
+    FailPending(TerminalErrorOrFallback());
     if (server_op != 0 && !server_exited) {
       (void)procs.Cancel(server_op);
     }
@@ -355,7 +369,7 @@ struct McpStdioClient::Impl {
       FailClient(peer.Error(
           McpErrorKind::kTransportClosed,
           "cannot register the server stdin: " + writable.error().message));
-      return std::unexpected(*peer.TerminalError());
+      return std::unexpected(TerminalErrorOrFallback());
     }
 
     const McpExchange exchange = MakeExchange();
@@ -364,12 +378,12 @@ struct McpStdioClient::Impl {
         peer.InitializeHandshake(exchange, notify, config.initialize_timeout);
     if (!handshake.has_value()) {
       FailClient(std::move(handshake.error()));
-      return std::unexpected(*peer.TerminalError());
+      return std::unexpected(TerminalErrorOrFallback());
     }
     auto discovered = peer.DiscoverTools(exchange, config.request_timeout);
     if (!discovered.has_value()) {
       FailClient(std::move(discovered.error()));
-      return std::unexpected(*peer.TerminalError());
+      return std::unexpected(TerminalErrorOrFallback());
     }
     return {};
   }

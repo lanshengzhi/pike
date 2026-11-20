@@ -1146,7 +1146,7 @@ void ExecuteReadGroup(
   if (indices.empty()) {
     return;
   }
-  constexpr std::size_t kReadChunkBytes = 16 * 1024;
+  constexpr std::size_t kReadChunkBytes = std::size_t{16} * 1024;
 
   struct ReadTask {
     const ValidatedCall* call{nullptr};
@@ -1259,8 +1259,12 @@ void ExecuteReadGroup(
   };
 
   for (const std::size_t index : indices) {
+    const std::optional<ValidatedCall>& slot = validated[index];
+    if (!slot.has_value()) {
+      continue;
+    }
     auto task = std::make_shared<ReadTask>();
-    task->call = &*validated[index];
+    task->call = &*slot;
     task->outcome_index = index;
     tasks.push_back(task);
     const ReadArgs& args = std::get<ReadArgs>(task->call->args);
@@ -2235,14 +2239,19 @@ std::vector<ToolOutcome> ToolPipeline::Execute(
   };
   std::vector<Step> schedule;
   for (std::size_t i = 0; i < calls.size();) {
-    if (!validated[i].has_value()) {
+    const std::optional<ValidatedCall>& current = validated[i];
+    if (!current.has_value()) {
       ++i;  // Already failed validation/authorization; no scheduling needed.
       continue;
     }
-    if (validated[i]->spec != nullptr && validated[i]->spec->read_only) {
+    if (current->spec != nullptr && current->spec->read_only) {
       const std::size_t begin = i;
-      while (i < calls.size() && validated[i].has_value() &&
-             validated[i]->spec != nullptr && validated[i]->spec->read_only) {
+      while (i < calls.size()) {
+        const std::optional<ValidatedCall>& next = validated[i];
+        if (!next.has_value() || next->spec == nullptr ||
+            !next->spec->read_only) {
+          break;
+        }
         ++i;
       }
       schedule.push_back(
@@ -2275,8 +2284,9 @@ std::vector<ToolOutcome> ToolPipeline::Execute(
         group.push_back(i);
       }
       ExecuteReadGroup(impl_->loop, impl_->config, validated, group, outcomes);
-    } else {
-      outcomes[step.begin] = execute_one(*validated[step.begin]);
+    } else if (const std::optional<ValidatedCall>& call = validated[step.begin];
+               call.has_value()) {
+      outcomes[step.begin] = execute_one(*call);
     }
   }
   return outcomes;

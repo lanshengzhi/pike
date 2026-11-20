@@ -175,7 +175,6 @@ std::string BuildDigest(std::span<const CompactionEntry> entries,
     if (used + separator + it->size() > budget) {
       if (selected.empty()) {
         selected.push_back(TruncateUtf8(*it, budget));
-        used = selected.back().size();
       }
       omitted = true;
       break;

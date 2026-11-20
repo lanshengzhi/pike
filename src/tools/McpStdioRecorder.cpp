@@ -66,7 +66,11 @@ pike::Status McpStdioRecorder::Start(const std::string& path) {
   std::FILE* file = std::fopen(path.c_str(), "wb");
   if (file == nullptr) {
     CaptureIoError("open", errno != 0 ? errno : EIO);
-    return std::unexpected(*error_);
+    if (error_.has_value()) {
+      return std::unexpected(*error_);
+    }
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "cannot open MCP stdio recording '" + path + "'");
   }
   file_ = file;
   start_ = std::chrono::steady_clock::now();
