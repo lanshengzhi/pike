@@ -14,7 +14,8 @@
 #include <vector>
 
 namespace pike::ai {
-namespace {
+namespace magpie_wire {
+// Glaze reflection requires types with external linkage under Clang.
 struct Settings {
   std::optional<int> port{};
 };
@@ -30,6 +31,13 @@ struct WireModel {
 struct WireCatalog {
   std::vector<WireModel> data{};
 };
+}  // namespace magpie_wire
+
+namespace {
+using magpie_wire::Hello;
+using magpie_wire::Settings;
+using magpie_wire::WireCatalog;
+using magpie_wire::WireModel;
 constexpr auto kJson = glz::opts{.error_on_unknown_keys = false};
 
 Result<std::string> GatewayUrl() {
