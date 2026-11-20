@@ -29,4 +29,4 @@ And one invariant that spans every row: all I/O runs on the single-threaded epol
 
 ## Deriving and checking
 
-The table follows the `add_library` / `target_link_libraries` calls in the root `CMakeLists.txt`. A CI leg can diff this table against those calls mechanically: parse each `target_link_libraries`, split PUBLIC from PRIVATE, and compare. When adding or moving a link, update this table in the same commit.
+The table follows the `add_library` / `target_link_libraries` calls in the root `CMakeLists.txt`. `scripts/check_architecture_rules.py` (run in `scripts/check.sh` and CI, with unit tests in `scripts/test_architecture_rules.py`) mechanically diffs this table against `CMakeLists.txt` and enforces header hygiene, single-threaded determinism, and source-level layering. When adding or moving a link, update this table in the same commit.

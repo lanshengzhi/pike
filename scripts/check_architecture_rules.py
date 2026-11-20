@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Enforce Pike's mechanical architecture rules from AGENTS.md and docs/module-dependencies.md."""
+from dataclasses import dataclass
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+# Strip comments and string/char literals while preserving newlines so line numbers stay exact.
+_CPP_NON_CODE = re.compile(
+    r'//[^\n]*'
+    r'|/\*[\s\S]*?\*/'
+    r'|(?:u8|u|U|L)?R"([^\s()\\]{0,16})\([\s\S]*?\)\1"'
+    r'|(?:u8|u|U|L)?"(?:\\[\s\S]|[^"\\])*"'
+    r'|(?:u8|u|U|L)?\'(?:\\[\s\S]|[^\'\\])*\''
+)
+_CPP_COMMENT = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/')
+_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
+
+FORBIDDEN_PUBLIC_HEADERS = frozenset({
+    'curl/curl.h',
+    'sqlite3.h',
+    'quickjs.h',
+})
+
+FORBIDDEN_THREAD_HEADERS = frozenset({
+    'thread',
+    'mutex',
+    'shared_mutex',
+    'condition_variable',
+    'future',
+    'latch',
+    'barrier',
+    'semaphore',
+    'stop_token',
+})
+
+FORBIDDEN_THREAD_SYMBOLS = re.compile(
+    r'\b(?:'
+    r'pthread_create'
+    r'|pthread_mutex_\w+'
+    r'|pthread_cond_\w+'
+    r'|pthread_rwlock_\w+'
+    r'|pthread_spin_\w+'
+    r')\b'
+    r'|\bstd\s*::\s*(?:'
+    r'thread|jthread|async|mutex|recursive_mutex|timed_mutex|'
+    r'shared_mutex|condition_variable|condition_variable_any'
+    r')\b'
+)
+
+LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
+    'support': (
+        'pike/ai/',
+        'pike/tools/',
+        'pike/session/',
+        'pike/cli/',
+        'pike/tui/',
+        'pike/frontend/',
+        'ftxui/',
+    ),
+    'ai': (
+        'pike/tools/',
+        'pike/session/',
+        'pike/cli/',
+        'pike/tui/',
+        'pike/frontend/',
+        'ftxui/',
+    ),
+    'tools': (
+        'pike/session/',
+        'pike/cli/',
+        'pike/tui/',
+        'pike/frontend/',
+        'ftxui/',
+    ),
+    'session': (
+        'pike/cli/',
+        'pike/tui/',
+        'pike/frontend/',
+        'ftxui/',
+    ),
+}
+
+FRONTEND_FORBIDDEN_INCLUDES = frozenset({
+    'pike/session/JournalWriter.hpp',
+    'pike/session/ConversationHistory.hpp',
+})
+
+# Target mapping between CMakeLists.txt and docs/module-dependencies.md.
+IGNORED_CMAKE_TARGETS = frozenset({
+    'pike_compile_options',
+    'pike_sqlite3',
+    'pike_tests',
+    'pike_fake_mcp_server',
+    'pike_fake_mcp_http_server',
+})
+IGNORED_LINK_ITEMS = frozenset({'pike_compile_options'})
+CMAKE_TO_DOC_DEP = {
+    'absl::inlined_vector': 'Abseil (inlined_vector)',
+    'CURL::libcurl': 'libcurl',
+    'glaze::glaze': 'glaze',
+    'qjs': 'quickjs',
+    'pike_sqlite3': 'sqlite3',
+    'ftxui::dom': 'ftxui',
+}
+
+
+def _preserve_newlines(match):
+    return '\n' * match.group(0).count('\n')
+
+
+def strip_comments(source):
+    return _CPP_COMMENT.sub(_preserve_newlines, source)
+
+
+def strip_comments_and_literals(source):
+    return _CPP_NON_CODE.sub(_preserve_newlines, source)
+
+
+def iter_includes(source):
+    """Yield (line_number, include_path) for every #include outside comments."""
+    cleaned = strip_comments(source)
+    for m in _INCLUDE_RE.finditer(cleaned):
+        line_no = cleaned.count('\n', 0, m.start()) + 1
+        yield line_no, m.group(1)
+
+
+def classify_layer(rel_path):
+    """Return the architectural layer name for a repo-relative path, or None."""
+    parts = pathlib.PurePosixPath(rel_path).parts
+    if len(parts) >= 3 and parts[0] == 'include' and parts[1] == 'pike':
+        sub = parts[2]
+        if sub in LAYER_FORBIDDEN_INCLUDE_PREFIXES:
+            return sub
+        if sub in ('cli', 'tui', 'frontend'):
+            return 'frontend'
+    if len(parts) >= 2 and parts[0] == 'src':
+        sub = parts[1]
+        if sub in LAYER_FORBIDDEN_INCLUDE_PREFIXES:
+            return sub
+        if sub == 'frontend':
+            return 'frontend'
+    return None
+
+
+def check_header_hygiene(rel_path, source):
+    errors = []
+    p = pathlib.PurePosixPath(rel_path)
+    if not (p.parts and p.parts[0] == 'include' and p.suffix == '.hpp'):
+        return errors
+    for line_no, inc in iter_includes(source):
+        if inc in FORBIDDEN_PUBLIC_HEADERS:
+            errors.append(
+                f'{rel_path}:{line_no}: forbidden third-party header <{inc}> in public header '
+                f'(AGENTS.md rule 2; keep heavy third-party headers in .cpp files)'
+            )
+    return errors
+
+
+def check_single_threaded(rel_path, source):
+    errors = []
+    for line_no, inc in iter_includes(source):
+        if inc in FORBIDDEN_THREAD_HEADERS:
+            errors.append(
+                f'{rel_path}:{line_no}: forbidden threading header <{inc}> '
+                f'(AGENTS.md rule 3 / ADR-0001: all I/O runs on the single-threaded EventLoop)'
+            )
+    code_only = strip_comments_and_literals(source)
+    for m in FORBIDDEN_THREAD_SYMBOLS.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden threading primitive "{m.group(0)}" '
+            f'(AGENTS.md rule 3 / ADR-0001: single-threaded runtime)'
+        )
+    return errors
+
+
+def check_source_layering(rel_path, source):
+    errors = []
+    layer = classify_layer(rel_path)
+    if layer is None:
+        return errors
+    if layer == 'frontend':
+        for line_no, inc in iter_includes(source):
+            if inc in FRONTEND_FORBIDDEN_INCLUDES:
+                errors.append(
+                    f'{rel_path}:{line_no}: frontend must not include session-internal header "{inc}" '
+                    f'(AGENTS.md rule 4 / ADR-0004)'
+                )
+        return errors
+
+    forbidden_prefixes = LAYER_FORBIDDEN_INCLUDE_PREFIXES[layer]
+    for line_no, inc in iter_includes(source):
+        for prefix in forbidden_prefixes:
+            if inc.startswith(prefix):
+                errors.append(
+                    f'{rel_path}:{line_no}: layer pike_{layer} must not include "{inc}" '
+                    f'(AGENTS.md rule 4; see docs/module-dependencies.md)'
+                )
+                break
+    return errors
+
+
+def check_source_file(rel_path, source):
+    errors = []
+    errors.extend(check_header_hygiene(rel_path, source))
+    errors.extend(check_single_threaded(rel_path, source))
+    errors.extend(check_source_layering(rel_path, source))
+    return errors
+
+
+@dataclass(frozen=True)
+class ModuleDeps:
+    depends_on: frozenset
+    private_third_party: frozenset
+
+
+def _strip_cmake_comments(text):
+    return '\n'.join(re.sub(r'#.*', '', line) for line in text.splitlines())
+
+
+def parse_cmake_modules(cmake_text):
+    """Parse add_library/add_executable and target_link_libraries from CMakeLists.txt."""
+    cleaned = _strip_cmake_comments(cmake_text)
+    target_kinds = {}
+    for m in re.finditer(r'\b(add_library|add_executable)\s*\(\s*([A-Za-z0-9_.-]+)', cleaned):
+        kind, name = m.group(1), m.group(2)
+        if name not in IGNORED_CMAKE_TARGETS:
+            target_kinds[name] = kind
+
+    modules = {name: (set(), set()) for name in target_kinds}
+    for m in re.finditer(r'\btarget_link_libraries\s*\(([^)]*)\)', cleaned, re.DOTALL):
+        tokens = m.group(1).split()
+        if not tokens:
+            continue
+        target = tokens[0]
+        if target not in modules:
+            continue
+        kind = target_kinds[target]
+        scope = None
+        pub_set, priv_set = modules[target]
+        for tok in tokens[1:]:
+            if tok in ('PUBLIC', 'PRIVATE', 'INTERFACE'):
+                scope = tok
+                continue
+            if tok in IGNORED_LINK_ITEMS or tok.startswith('$'):
+                continue
+            mapped = CMAKE_TO_DOC_DEP.get(tok, tok)
+            if kind == 'add_executable':
+                # Executables have no PUBLIC consumers; their links are listed in "Depends on".
+                pub_set.add(mapped)
+            elif scope == 'PRIVATE':
+                priv_set.add(mapped)
+            else:
+                pub_set.add(mapped)
+
+    return {
+        name: ModuleDeps(frozenset(pub), frozenset(priv))
+        for name, (pub, priv) in modules.items()
+    }
+
+
+def _parse_doc_dep_cell(cell):
+    text = cell.strip()
+    if text in ('', '—', '-', 'none', 'None'):
+        return frozenset()
+    items = set()
+    # Split on commas outside parentheses so notes like "(a pure rasterizer, [ADR])" stay attached.
+    parts = []
+    depth = 0
+    current = []
+    for ch in text:
+        if ch == '(':
+            depth += 1
+            current.append(ch)
+        elif ch == ')':
+            depth = max(0, depth - 1)
+            current.append(ch)
+        elif ch == ',' and depth == 0:
+            parts.append(''.join(current))
+            current = []
+        else:
+            current.append(ch)
+    if current:
+        parts.append(''.join(current))
+
+    for part in parts:
+        item = part.strip().replace('`', '')
+        if not item:
+            continue
+        # Keep "Abseil (inlined_vector)" intact; strip explanatory parenthetical notes on others.
+        if item != 'Abseil (inlined_vector)':
+            item = item.split('(', 1)[0].strip()
+        if item:
+            items.add(item)
+    return frozenset(items)
+
+
+def parse_doc_module_table(doc_text):
+    """Parse the Markdown dependency table in docs/module-dependencies.md."""
+    modules = {}
+    in_table = False
+    for line in doc_text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith('|'):
+            if in_table:
+                break
+            continue
+        cells = [c.strip() for c in stripped.strip('|').split('|')]
+        if len(cells) < 3:
+            continue
+        if cells[0] == 'Module':
+            in_table = True
+            continue
+        if all(set(c) <= {'-', ':'} for c in cells):
+            continue
+        if not in_table:
+            continue
+        mod_match = re.search(r'`([^`]+)`', cells[0])
+        mod_name = mod_match.group(1) if mod_match else cells[0].strip()
+        modules[mod_name] = ModuleDeps(
+            depends_on=_parse_doc_dep_cell(cells[1]),
+            private_third_party=_parse_doc_dep_cell(cells[2]),
+        )
+    return modules
+
+
+def check_module_dependency_table(cmake_text, doc_text):
+    errors = []
+    cmake_mods = parse_cmake_modules(cmake_text)
+    doc_mods = parse_doc_module_table(doc_text)
+
+    for mod in sorted(set(cmake_mods) - set(doc_mods)):
+        errors.append(
+            f'docs/module-dependencies.md: missing module `{mod}` present in CMakeLists.txt'
+        )
+    for mod in sorted(set(doc_mods) - set(cmake_mods)):
+        errors.append(
+            f'docs/module-dependencies.md: lists module `{mod}` not found in CMakeLists.txt'
+        )
+    for mod in sorted(set(cmake_mods) & set(doc_mods)):
+        cm = cmake_mods[mod]
+        dm = doc_mods[mod]
+        if cm.depends_on != dm.depends_on:
+            errors.append(
+                f'docs/module-dependencies.md: `{mod}` Depends on mismatch '
+                f'(CMakeLists.txt={sorted(cm.depends_on)}, doc={sorted(dm.depends_on)})'
+            )
+        if cm.private_third_party != dm.private_third_party:
+            errors.append(
+                f'docs/module-dependencies.md: `{mod}` Third-party kept private mismatch '
+                f'(CMakeLists.txt={sorted(cm.private_third_party)}, doc={sorted(dm.private_third_party)})'
+            )
+    return errors
+
+
+def main():
+    errors = []
+    source_paths = sorted(
+        p for directory in ('include', 'src')
+        for p in (ROOT / directory).rglob('*')
+        if p.suffix in ('.cpp', '.hpp')
+    )
+    for path in source_paths:
+        rel_path = path.relative_to(ROOT).as_posix()
+        try:
+            content = path.read_text(encoding='utf-8')
+        except (OSError, UnicodeError) as exc:
+            errors.append(f'{rel_path}: {exc}')
+            continue
+        errors.extend(check_source_file(rel_path, content))
+
+    cmake_path = ROOT / 'CMakeLists.txt'
+    doc_path = ROOT / 'docs' / 'module-dependencies.md'
+    errors.extend(
+        check_module_dependency_table(
+            cmake_path.read_text(encoding='utf-8'),
+            doc_path.read_text(encoding='utf-8'),
+        )
+    )
+
+    if errors:
+        for err in errors:
+            print(err, file=sys.stderr)
+        return 1
+    print(f'PASS: architecture rules ({len(source_paths)} source files + module dependency table)')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
