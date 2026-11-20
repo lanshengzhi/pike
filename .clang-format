@@ -1,0 +1,3 @@
+BasedOnStyle: Google
+Standard: c++23
+SortIncludes: Never

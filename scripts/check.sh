@@ -24,6 +24,9 @@ if [[ $# -eq 0 ]]; then
 fi
 run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_variant_visitors.py"
 run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_architecture_rules.py"
+if command -v clang-format >/dev/null 2>&1 || command -v clang-format-19 >/dev/null 2>&1; then
+  run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py"
+fi
 
 strip_build_noise() {
   grep -v -E '^(\[[0-9]+/[0-9]+\] (Building|Linking|Generating|Running|Automatic|Re-running)|-- |ninja: no work to do\.|ninja: build stopped:|ninja: Entering directory)' || true
