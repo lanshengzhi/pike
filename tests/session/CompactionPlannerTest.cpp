@@ -355,3 +355,67 @@ TEST_CASE(
   REQUIRE(!summary.has_value());
   CHECK(summary.error().code == pike::ErrorCode::kUpstreamServerError);
 }
+
+TEST_CASE(
+    "CompactionPlanner: TruncateUtf8 never leaves incomplete multibyte "
+    "sequences across all byte offsets") {
+  // Verify valid UTF-8 for every possible byte cut across 1-, 2-, 3-, and
+  // 4-byte UTF-8 code points.
+  auto is_valid_utf8 = [](std::string_view s) {
+    std::size_t i = 0;
+    while (i < s.size()) {
+      const unsigned char c = static_cast<unsigned char>(s[i]);
+      std::size_t len = 0;
+      if ((c & 0x80U) == 0x00U) {
+        len = 1;
+      } else if ((c & 0xE0U) == 0xC0U) {
+        len = 2;
+      } else if ((c & 0xF0U) == 0xE0U) {
+        len = 3;
+      } else if ((c & 0xF8U) == 0xF0U) {
+        len = 4;
+      } else {
+        return false;
+      }
+      if (i + len > s.size()) {
+        return false;
+      }
+      for (std::size_t k = 1; k < len; ++k) {
+        if ((static_cast<unsigned char>(s[i + k]) & 0xC0U) != 0x80U) {
+          return false;
+        }
+      }
+      i += len;
+    }
+    return true;
+  };
+
+  // "a" (1B) + "é" (2B) + "中" (3B) + "😀" (4B) + "!" (1B) = 11 bytes.
+  const std::string mixed = "a\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80!";
+  REQUIRE(mixed.size() == 11);
+  REQUIRE(is_valid_utf8(mixed));
+
+  const std::size_t expected_lengths[] = {
+      0,   // 0
+      1,   // 1: "a"
+      1,   // 2: mid-"é" -> "a"
+      3,   // 3: "aé"
+      3,   // 4: lead of "中" -> "aé"
+      3,   // 5: mid-"中" -> "aé"
+      6,   // 6: "aé中"
+      6,   // 7: lead of "😀" -> "aé中"
+      6,   // 8: mid-"😀" -> "aé中"
+      6,   // 9: mid-"😀" -> "aé中"
+      10,  // 10: "aé中😀"
+      11,  // 11: full string
+      11,  // 12: beyond end
+  };
+  for (std::size_t max_bytes = 0; max_bytes <= mixed.size() + 1; ++max_bytes) {
+    const std::string truncated = pike::session::TruncateUtf8(mixed, max_bytes);
+    CAPTURE(max_bytes);
+    CHECK(truncated.size() == expected_lengths[max_bytes]);
+    CHECK(truncated.size() <= max_bytes);
+    CHECK(mixed.starts_with(truncated));
+    CHECK(is_valid_utf8(truncated));
+  }
+}

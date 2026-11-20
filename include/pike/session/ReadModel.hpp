@@ -254,6 +254,11 @@ using ReadModelEvent = std::variant<ReadModelBase, ReadModelPatch>;
 // The single state-transition function for the projection. Every coordinator
 // mutation goes through this function before being published, so
 // Apply(Base, Patches...) is exactly the live Base at the final revision.
+// High-frequency streaming paths use ApplyReadModelPatchInPlace to avoid
+// deep-copying `records` on every token or tool-output delta.
+void ApplyReadModelPatchInPlace(ReadModelBase& base,
+                                const ReadModelPatch& patch);
+
 [[nodiscard]] ReadModelBase ApplyReadModelPatch(const ReadModelBase& base,
                                                 const ReadModelPatch& patch);
 

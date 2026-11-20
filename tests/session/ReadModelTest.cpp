@@ -1159,3 +1159,59 @@ TEST_CASE("ReadModel: fixed-seed frontend activity keeps every stream exact") {
   // A drained subscription continues from the recovered revision.
   CHECK(starved.Drain().empty());
 }
+
+TEST_CASE(
+    "ReadModel: ApplyReadModelPatchInPlace avoids copying records on "
+    "streaming deltas and keeps tool tail bounded") {
+  ReadModelBase state;
+  state.session_id = "s-inplace";
+  state.records.push_back(ReadRecord{
+      .id = "r-1",
+      .parent_id = "",
+      .record = UserPromptRecord{.text = "hello"},
+  });
+  const ReadRecord* records_ptr = state.records.data();
+
+  pike::session::ApplyReadModelPatchInPlace(
+      state, ReadModelPatch{.revision = 1,
+                            .payload = AssistantTextDelta{.text = "part1"}});
+  pike::session::ApplyReadModelPatchInPlace(
+      state, ReadModelPatch{.revision = 2,
+                            .payload = AssistantTextDelta{.text = "part2"}});
+  CHECK(state.records.data() == records_ptr);
+  CHECK(state.streaming_text == "part1part2");
+
+  pike::session::ApplyReadModelPatchInPlace(
+      state, ReadModelPatch{.revision = 3,
+                            .payload = ToolStarted{.tool = ActiveToolExecution{
+                                                       .tool_call_id = "t1",
+                                                       .tool_name = "bash",
+                                                   }}});
+  // Single chunk larger than kToolTailBytes retains only the trailing window.
+  const std::string oversized =
+      std::string(pike::session::kToolTailBytes + 512, 'a') + "TAIL";
+  pike::session::ApplyReadModelPatchInPlace(
+      state, ReadModelPatch{.revision = 4,
+                            .payload = ToolOutputDelta{
+                                .tool_call_id = "t1",
+                                .stream = ReadToolStream::kStdout,
+                                .text = oversized,
+                            }});
+  CHECK(state.records.data() == records_ptr);
+  REQUIRE(state.active_tools.size() == 1);
+  CHECK(state.active_tools[0].stdout_tail.size() ==
+        pike::session::kToolTailBytes);
+  CHECK(state.active_tools[0].stdout_tail.ends_with("TAIL"));
+
+  // Subsequent small chunk rolls the window forward without exceeding the cap.
+  pike::session::ApplyReadModelPatchInPlace(
+      state, ReadModelPatch{.revision = 5,
+                            .payload = ToolOutputDelta{
+                                .tool_call_id = "t1",
+                                .stream = ReadToolStream::kStdout,
+                                .text = "+END",
+                            }});
+  CHECK(state.active_tools[0].stdout_tail.size() ==
+        pike::session::kToolTailBytes);
+  CHECK(state.active_tools[0].stdout_tail.ends_with("TAIL+END"));
+}

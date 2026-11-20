@@ -389,7 +389,7 @@ class TuiApp {
       blocks.push_back(AssistantBlock(base_.streaming_text, true));
     }
 
-    base_ = pike::session::ApplyReadModelPatch(base_, *patch);
+    pike::session::ApplyReadModelPatchInPlace(base_, *patch);
 
     std::visit(
         [this, &blocks](const auto& payload) {

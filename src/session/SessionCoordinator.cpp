@@ -194,7 +194,7 @@ struct SessionCoordinator::Impl {
     // so every subscriber observes one strictly increasing revision sequence.
     ReadModelPatch patch{.revision = state.revision + 1,
                          .payload = std::move(payload)};
-    state = ApplyReadModelPatch(state, patch);
+    ApplyReadModelPatchInPlace(state, patch);
     outbox.push_back(std::move(patch));
     if (notifying) {
       return;

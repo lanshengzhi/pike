@@ -12,10 +12,17 @@ namespace pike::session {
 namespace {
 
 void AppendTail(std::string& tail, std::string_view text) {
-  tail.append(text.data(), text.size());
-  if (tail.size() > kToolTailBytes) {
-    tail.erase(0, tail.size() - kToolTailBytes);
+  if (text.empty()) {
+    return;
   }
+  if (text.size() >= kToolTailBytes) {
+    tail.assign(text.data() + (text.size() - kToolTailBytes), kToolTailBytes);
+    return;
+  }
+  if (tail.size() + text.size() > kToolTailBytes) {
+    tail.erase(0, tail.size() + text.size() - kToolTailBytes);
+  }
+  tail.append(text.data(), text.size());
 }
 
 ActiveToolExecution* FindActiveTool(ReadModelBase& base,
@@ -54,9 +61,8 @@ void AppendRecord(ReadModelBase& base, std::string record_id,
 
 }  // namespace
 
-ReadModelBase ApplyReadModelPatch(const ReadModelBase& base,
-                                  const ReadModelPatch& patch) {
-  ReadModelBase next = base;
+void ApplyReadModelPatchInPlace(ReadModelBase& next,
+                                const ReadModelPatch& patch) {
   next.revision = patch.revision;
   std::visit(
       [&next](const auto& value) {
@@ -170,6 +176,12 @@ ReadModelBase ApplyReadModelPatch(const ReadModelBase& base,
         }
       },
       patch.payload);
+}
+
+ReadModelBase ApplyReadModelPatch(const ReadModelBase& base,
+                                  const ReadModelPatch& patch) {
+  ReadModelBase next = base;
+  ApplyReadModelPatchInPlace(next, patch);
   return next;
 }
 
@@ -182,7 +194,7 @@ Result<ReadModelBase> ApplyReadModelPatches(
           "read model patch revision " + std::to_string(patch.revision) +
               " does not follow revision " + std::to_string(base.revision));
     }
-    base = ApplyReadModelPatch(base, patch);
+    ApplyReadModelPatchInPlace(base, patch);
   }
   return base;
 }
