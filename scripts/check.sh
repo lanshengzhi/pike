@@ -24,7 +24,7 @@ if [[ $# -eq 0 ]]; then
 fi
 run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_variant_visitors.py"
 run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_architecture_rules.py"
-if command -v clang-format >/dev/null 2>&1 || command -v clang-format-19 >/dev/null 2>&1; then
+if [[ "${PIKE_SKIP_FORMAT_CHECK:-0}" != "1" ]] && (command -v clang-format-19 >/dev/null 2>&1 || command -v clang-format >/dev/null 2>&1); then
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py"
 fi
 

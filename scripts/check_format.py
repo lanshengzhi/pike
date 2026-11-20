@@ -16,7 +16,7 @@ def resolve_clang_format():
     env_bin = os.environ.get('PIKE_CLANG_FORMAT', '').strip()
     if env_bin:
         return env_bin
-    for candidate in ('clang-format', 'clang-format-19'):
+    for candidate in ('clang-format-19', 'clang-format'):
         path = shutil.which(candidate)
         if path:
             return path

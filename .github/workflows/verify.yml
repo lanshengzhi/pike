@@ -60,6 +60,9 @@ jobs:
       # clang only reports from version 19 onward — pin clang-19.
       CC: ${{ matrix.compiler == 'clang' && 'clang-19' || 'gcc' }}
       CXX: ${{ matrix.compiler == 'clang' && 'clang++-19' || 'g++' }}
+      # Formatting is enforced by the dedicated clang-format-19 job above;
+      # avoid tripping on Ubuntu's preinstalled clang-format-18 here.
+      PIKE_SKIP_FORMAT_CHECK: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -97,6 +100,7 @@ jobs:
     env:
       CC: gcc
       CXX: g++
+      PIKE_SKIP_FORMAT_CHECK: "1"
     steps:
       - uses: actions/checkout@v4
 
