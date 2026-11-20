@@ -431,13 +431,13 @@ constexpr void EmitRequiredKeys(auto& out, bool& first,
 // unpublished legacy fields, which reproduces the frozen literals exactly.
 template <typename W>
 constexpr void EmitObjectSchema(auto& out) {
-  constexpr auto field_count = glz::reflect<W>::size;
+  constexpr auto kFieldCount = glz::reflect<W>::size;
   out.Append(R"({"type":"object","properties":{)");
   bool first = true;
-  EmitProperties<W>(out, first, std::make_index_sequence<field_count>{});
+  EmitProperties<W>(out, first, std::make_index_sequence<kFieldCount>{});
   out.Append("},\"required\":[");
   first = true;
-  EmitRequiredKeys<W>(out, first, std::make_index_sequence<field_count>{});
+  EmitRequiredKeys<W>(out, first, std::make_index_sequence<kFieldCount>{});
   out.Append("],\"additionalProperties\":false}");
 }
 
@@ -473,17 +473,17 @@ consteval bool AllFieldsWellFormed(std::index_sequence<I...>) {
 // silently.
 template <typename W>
 consteval bool FieldTableLockedToStruct() {
-  constexpr auto keys = glz::reflect<W>::keys;
-  constexpr auto table = FieldTableFor<W>();
-  if (keys.size() != table.size()) {
+  constexpr auto kKeys = glz::reflect<W>::keys;
+  constexpr auto kTable = FieldTableFor<W>();
+  if (kKeys.size() != kTable.size()) {
     return false;
   }
-  for (std::size_t i = 0; i < keys.size(); ++i) {
-    if (keys[i] != table[i].key) {
+  for (std::size_t i = 0; i < kKeys.size(); ++i) {
+    if (kKeys[i] != kTable[i].key) {
       return false;
     }
   }
-  return AllFieldsWellFormed<W>(std::make_index_sequence<keys.size()>{});
+  return AllFieldsWellFormed<W>(std::make_index_sequence<kKeys.size()>{});
 }
 
 static_assert(FieldTableLockedToStruct<ReadWire>(),
@@ -511,9 +511,9 @@ constexpr std::size_t SchemaLength() {
 
 template <typename W>
 struct SchemaTextFor {
-  static constexpr auto value = [] {
-    constexpr std::size_t length = SchemaLength<W>();
-    SchemaTextBuffer<length> buffer{};
+  static constexpr auto kValue = [] {
+    constexpr std::size_t kLength = SchemaLength<W>();
+    SchemaTextBuffer<kLength> buffer{};
     EmitObjectSchema<W>(buffer);
     return buffer;
   }();
@@ -521,19 +521,19 @@ struct SchemaTextFor {
 
 // Published built-in schemas: string views over compile-time buffers, the
 // same shape the old hand-written literals held.
-constexpr const auto& kReadSchemaText = SchemaTextFor<ReadWire>::value;
+constexpr const auto& kReadSchemaText = SchemaTextFor<ReadWire>::kValue;
 constexpr std::string_view kReadSchema{kReadSchemaText.chars.data(),
                                        kReadSchemaText.length};
-constexpr const auto& kWriteSchemaText = SchemaTextFor<WriteWire>::value;
+constexpr const auto& kWriteSchemaText = SchemaTextFor<WriteWire>::kValue;
 constexpr std::string_view kWriteSchema{kWriteSchemaText.chars.data(),
                                         kWriteSchemaText.length};
-constexpr const auto& kEditSchemaText = SchemaTextFor<EditWire>::value;
+constexpr const auto& kEditSchemaText = SchemaTextFor<EditWire>::kValue;
 constexpr std::string_view kEditSchema{kEditSchemaText.chars.data(),
                                        kEditSchemaText.length};
-constexpr const auto& kBashSchemaText = SchemaTextFor<BashWire>::value;
+constexpr const auto& kBashSchemaText = SchemaTextFor<BashWire>::kValue;
 constexpr std::string_view kBashSchema{kBashSchemaText.chars.data(),
                                        kBashSchemaText.length};
-constexpr const auto& kCodemodeSchemaText = SchemaTextFor<CodemodeWire>::value;
+constexpr const auto& kCodemodeSchemaText = SchemaTextFor<CodemodeWire>::kValue;
 constexpr std::string_view kCodemodeSchema{kCodemodeSchemaText.chars.data(),
                                            kCodemodeSchemaText.length};
 
@@ -2180,9 +2180,10 @@ bool ToolPipeline::HasTool(std::string_view name) const {
 std::vector<ToolOutcome> ToolPipeline::Execute(
     std::span<const ToolCallRequest> calls) {
   std::vector<ToolOutcome> outcomes(calls.size());
-  if (impl_->config_error.has_value()) {
+  if (const std::optional<pike::Error>& config_error = impl_->config_error;
+      config_error.has_value()) {
     for (std::size_t i = 0; i < calls.size(); ++i) {
-      outcomes[i] = FailOutcome(calls[i], *impl_->config_error);
+      outcomes[i] = FailOutcome(calls[i], *config_error);
     }
     return outcomes;
   }

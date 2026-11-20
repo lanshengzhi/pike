@@ -194,6 +194,8 @@ pike::Result<TurnResult> TurnEngine::RunWithHistory(
                  std::move(record_observer), std::move(recovery_observer));
 }
 
+// Tracked complexity outlier; ratchet down when splitting RunImpl.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 pike::Result<TurnResult> TurnEngine::RunImpl(
     std::vector<pike::ai::ModelMessage> transcript,
     std::vector<ConversationRecord> context_records,

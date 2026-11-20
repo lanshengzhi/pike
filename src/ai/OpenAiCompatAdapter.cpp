@@ -379,10 +379,11 @@ bool OpenAiCompatAdapter::Tracing() const noexcept {
 }
 
 bool OpenAiCompatAdapter::CancelActive() {
-  if (!impl_->active_op.has_value()) {
+  const std::optional<OpId>& active_op = impl_->active_op;
+  if (!active_op.has_value()) {
     return false;
   }
-  return impl_->transport->Cancel(*impl_->active_op);
+  return impl_->transport->Cancel(*active_op);
 }
 
 void OpenAiCompatAdapter::SetSessionAffinity(std::string_view session_id) {
@@ -488,8 +489,9 @@ Result<void> OpenAiCompatAdapter::Stream(const InferenceRequest& request,
     return std::unexpected(std::move(err));
   }
 
-  if (state->decode_error.has_value()) {
-    Error err = *state->decode_error;
+  if (const std::optional<Error>& decode_error = state->decode_error;
+      decode_error.has_value()) {
+    Error err = *decode_error;
     if (err.sys_or_http_code == 0) {
       err.sys_or_http_code = state->http_status;
     }
