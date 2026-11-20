@@ -404,6 +404,64 @@ ProcDriver::~ProcDriver() {
   children_.clear();
 }
 
+namespace {
+
+[[noreturn]] void ExecInChild(
+    int in_read_fd, int out_write_fd, int err_write_fd, int exec_write_fd,
+    const std::optional<std::string>& working_directory,
+    char* const* argv_ptrs) {
+  // Child: only async-signal-safe setup, no allocation, then exec.
+  if (in_read_fd >= 0) {
+    dup2(in_read_fd, STDIN_FILENO);
+    if (in_read_fd != STDIN_FILENO) {
+      close(in_read_fd);
+    }
+    // The pipe ends were created O_NONBLOCK for the parent's end; the
+    // child's stdin must stay blocking so its reads never see EAGAIN.
+    const int in_flags = fcntl(STDIN_FILENO, F_GETFL);
+    if (in_flags >= 0) {
+      fcntl(STDIN_FILENO, F_SETFL, in_flags & ~O_NONBLOCK);
+    }
+  } else {
+    const int null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (null_fd >= 0) {
+      dup2(null_fd, STDIN_FILENO);
+      if (null_fd != STDIN_FILENO) {
+        close(null_fd);
+      }
+    }
+  }
+  dup2(out_write_fd, STDOUT_FILENO);
+  dup2(err_write_fd, STDERR_FILENO);
+  // Pipe write ends were created O_NONBLOCK for the parent; the child's
+  // stdio must stay blocking so its writes never see EAGAIN.
+  const int out_flags = fcntl(STDOUT_FILENO, F_GETFL);
+  if (out_flags >= 0) {
+    fcntl(STDOUT_FILENO, F_SETFL, out_flags & ~O_NONBLOCK);
+  }
+  const int err_flags = fcntl(STDERR_FILENO, F_GETFL);
+  if (err_flags >= 0) {
+    fcntl(STDERR_FILENO, F_SETFL, err_flags & ~O_NONBLOCK);
+  }
+  setsid();
+  if (working_directory.has_value()) {
+    if (chdir(working_directory->c_str()) != 0) {
+      const int chdir_errno = errno;
+      const ssize_t ignored =
+          write(exec_write_fd, &chdir_errno, sizeof(chdir_errno));
+      (void)ignored;
+      _exit(127);
+    }
+  }
+  execvp(argv_ptrs[0], argv_ptrs);
+  const int exec_errno = errno;
+  const ssize_t ignored = write(exec_write_fd, &exec_errno, sizeof(exec_errno));
+  (void)ignored;
+  _exit(127);
+}
+
+}  // namespace
+
 Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
                                SpawnConfig config, OutputCallback on_output,
                                ExitCallback on_exit) {
@@ -445,55 +503,8 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
     return Fail(ErrorCode::kIoError, std::strerror(err)).WithSysOrHttpCode(err);
   }
   if (pid == 0) {
-    // Child: only async-signal-safe setup, no allocation, then exec.
-    if (in_pipe.read_fd >= 0) {
-      dup2(in_pipe.read_fd, STDIN_FILENO);
-      if (in_pipe.read_fd != STDIN_FILENO) {
-        close(in_pipe.read_fd);
-      }
-      // The pipe ends were created O_NONBLOCK for the parent's end; the
-      // child's stdin must stay blocking so its reads never see EAGAIN.
-      const int in_flags = fcntl(STDIN_FILENO, F_GETFL);
-      if (in_flags >= 0) {
-        fcntl(STDIN_FILENO, F_SETFL, in_flags & ~O_NONBLOCK);
-      }
-    } else {
-      const int null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-      if (null_fd >= 0) {
-        dup2(null_fd, STDIN_FILENO);
-        if (null_fd != STDIN_FILENO) {
-          close(null_fd);
-        }
-      }
-    }
-    dup2(out_pipe.write_fd, STDOUT_FILENO);
-    dup2(err_pipe.write_fd, STDERR_FILENO);
-    // Pipe write ends were created O_NONBLOCK for the parent; the child's
-    // stdio must stay blocking so its writes never see EAGAIN.
-    const int out_flags = fcntl(STDOUT_FILENO, F_GETFL);
-    if (out_flags >= 0) {
-      fcntl(STDOUT_FILENO, F_SETFL, out_flags & ~O_NONBLOCK);
-    }
-    const int err_flags = fcntl(STDERR_FILENO, F_GETFL);
-    if (err_flags >= 0) {
-      fcntl(STDERR_FILENO, F_SETFL, err_flags & ~O_NONBLOCK);
-    }
-    setsid();
-    if (config.working_directory.has_value()) {
-      if (chdir(config.working_directory->c_str()) != 0) {
-        const int chdir_errno = errno;
-        const ssize_t ignored =
-            write(exec_pipe.write_fd, &chdir_errno, sizeof(chdir_errno));
-        (void)ignored;
-        _exit(127);
-      }
-    }
-    execvp(argv_ptrs[0], argv_ptrs.data());
-    const int exec_errno = errno;
-    const ssize_t ignored =
-        write(exec_pipe.write_fd, &exec_errno, sizeof(exec_errno));
-    (void)ignored;
-    _exit(127);
+    ExecInChild(in_pipe.read_fd, out_pipe.write_fd, err_pipe.write_fd,
+                exec_pipe.write_fd, config.working_directory, argv_ptrs.data());
   }
 
   // The child holds its own copies; the parent only reads.

@@ -130,6 +130,105 @@ bool IsPortableToolName(std::string_view name) noexcept {
   });
 }
 
+McpResult<void> ParseFrameId(const glz::generic& doc, McpIncoming& frame) {
+  const auto* id = FindField(doc, "id");
+  if (id == nullptr) {
+    return {};
+  }
+  if (id->is_null()) {
+    frame.id_is_null = true;
+    frame.id_kind = McpIdKind::kNone;
+    return {};
+  }
+  if (id->is_string()) {
+    frame.id_kind = McpIdKind::kString;
+    frame.id = id->get<std::string>();
+    return {};
+  }
+  if (id->is_number()) {
+    const auto number =
+        NodeAsInteger(*id, "id", std::numeric_limits<std::int64_t>::min(),
+                      std::numeric_limits<std::int64_t>::max());
+    if (!number.has_value()) {
+      return std::unexpected(number.error());
+    }
+    frame.id_kind = McpIdKind::kNumber;
+    frame.id = std::to_string(*number);
+    return {};
+  }
+  return std::unexpected(
+      ProtocolError("frame \"id\" must be a string, number, or null"));
+}
+
+McpResult<McpIncoming> DecodeMethodFrame(const glz::generic& doc,
+                                         const glz::generic& method,
+                                         McpIncoming frame) {
+  auto text = NodeAsString(method, "method");
+  if (!text.has_value()) {
+    return std::unexpected(text.error());
+  }
+  if (text->empty()) {
+    return std::unexpected(ProtocolError("frame \"method\" must be non-empty"));
+  }
+  frame.method = std::move(*text);
+  if (const auto* params = FindField(doc, "params")) {
+    auto dumped = DumpNode(*params, "params");
+    if (!dumped.has_value()) {
+      return std::unexpected(dumped.error());
+    }
+    frame.params_json = std::move(*dumped);
+  }
+  if (FindField(doc, "result") != nullptr ||
+      FindField(doc, "error") != nullptr) {
+    return std::unexpected(
+        ProtocolError("frame mixes \"method\" with a response payload"));
+  }
+  frame.kind = frame.id_kind == McpIdKind::kNone && !frame.id_is_null
+                   ? McpIncoming::Kind::kNotification
+                   : McpIncoming::Kind::kRequest;
+  if (frame.kind == McpIncoming::Kind::kRequest && frame.id_is_null) {
+    return std::unexpected(
+        ProtocolError("frame request \"id\" must not be null"));
+  }
+  return frame;
+}
+
+McpResult<void> DecodeErrorObject(const glz::generic& error,
+                                  McpIncoming& frame) {
+  if (!error.is_object()) {
+    return std::unexpected(ProtocolError("\"error\" must be a JSON object"));
+  }
+  const auto* code = FindField(error, "code");
+  if (code == nullptr) {
+    return std::unexpected(ProtocolError("\"error\" is missing \"code\""));
+  }
+  auto parsed_code =
+      NodeAsInteger(*code, "error.code", std::numeric_limits<int>::min(),
+                    std::numeric_limits<int>::max());
+  if (!parsed_code.has_value()) {
+    return std::unexpected(parsed_code.error());
+  }
+  const auto* message = FindField(error, "message");
+  if (message == nullptr) {
+    return std::unexpected(ProtocolError("\"error\" is missing \"message\""));
+  }
+  auto parsed_message = NodeAsString(*message, "error.message");
+  if (!parsed_message.has_value()) {
+    return std::unexpected(parsed_message.error());
+  }
+  frame.has_error = true;
+  frame.error_code = *parsed_code;
+  frame.error_message = std::move(*parsed_message);
+  if (const auto* data = FindField(error, "data")) {
+    auto dumped = DumpNode(*data, "error.data");
+    if (!dumped.has_value()) {
+      return std::unexpected(dumped.error());
+    }
+    frame.error_data_json = std::move(*dumped);
+  }
+  return {};
+}
+
 McpResult<McpIncoming> DecodeEnvelope(const glz::generic& doc) {
   McpIncoming frame;
 
@@ -140,59 +239,12 @@ McpResult<McpIncoming> DecodeEnvelope(const glz::generic& doc) {
         ProtocolError("frame is missing \"jsonrpc\":\"2.0\""));
   }
 
-  if (const auto* id = FindField(doc, "id")) {
-    if (id->is_null()) {
-      frame.id_is_null = true;
-      frame.id_kind = McpIdKind::kNone;
-    } else if (id->is_string()) {
-      frame.id_kind = McpIdKind::kString;
-      frame.id = id->get<std::string>();
-    } else if (id->is_number()) {
-      const auto number =
-          NodeAsInteger(*id, "id", std::numeric_limits<std::int64_t>::min(),
-                        std::numeric_limits<std::int64_t>::max());
-      if (!number.has_value()) {
-        return std::unexpected(number.error());
-      }
-      frame.id_kind = McpIdKind::kNumber;
-      frame.id = std::to_string(*number);
-    } else {
-      return std::unexpected(
-          ProtocolError("frame \"id\" must be a string, number, or null"));
-    }
+  if (auto parsed_id = ParseFrameId(doc, frame); !parsed_id.has_value()) {
+    return std::unexpected(parsed_id.error());
   }
 
   if (const auto* method = FindField(doc, "method")) {
-    auto text = NodeAsString(*method, "method");
-    if (!text.has_value()) {
-      return std::unexpected(text.error());
-    }
-    if (text->empty()) {
-      return std::unexpected(
-          ProtocolError("frame \"method\" must be non-empty"));
-    }
-    frame.method = std::move(*text);
-    if (const auto* params = FindField(doc, "params")) {
-      auto dumped = DumpNode(*params, "params");
-      if (!dumped.has_value()) {
-        return std::unexpected(dumped.error());
-      }
-      frame.params_json = std::move(*dumped);
-    }
-    const bool has_result = FindField(doc, "result") != nullptr;
-    const bool has_error = FindField(doc, "error") != nullptr;
-    if (has_result || has_error) {
-      return std::unexpected(
-          ProtocolError("frame mixes \"method\" with a response payload"));
-    }
-    frame.kind = frame.id_kind == McpIdKind::kNone && !frame.id_is_null
-                     ? McpIncoming::Kind::kNotification
-                     : McpIncoming::Kind::kRequest;
-    if (frame.kind == McpIncoming::Kind::kRequest && frame.id_is_null) {
-      return std::unexpected(
-          ProtocolError("frame request \"id\" must not be null"));
-    }
-    return frame;
+    return DecodeMethodFrame(doc, *method, std::move(frame));
   }
 
   // Response: exactly one of a result payload or an error object, and the
@@ -219,36 +271,8 @@ McpResult<McpIncoming> DecodeEnvelope(const glz::generic& doc) {
     frame.result_json = std::move(*dumped);
   }
   if (error != nullptr) {
-    if (!error->is_object()) {
-      return std::unexpected(ProtocolError("\"error\" must be a JSON object"));
-    }
-    const auto* code = FindField(*error, "code");
-    if (code == nullptr) {
-      return std::unexpected(ProtocolError("\"error\" is missing \"code\""));
-    }
-    auto parsed_code =
-        NodeAsInteger(*code, "error.code", std::numeric_limits<int>::min(),
-                      std::numeric_limits<int>::max());
-    if (!parsed_code.has_value()) {
-      return std::unexpected(parsed_code.error());
-    }
-    const auto* message = FindField(*error, "message");
-    if (message == nullptr) {
-      return std::unexpected(ProtocolError("\"error\" is missing \"message\""));
-    }
-    auto parsed_message = NodeAsString(*message, "error.message");
-    if (!parsed_message.has_value()) {
-      return std::unexpected(parsed_message.error());
-    }
-    frame.has_error = true;
-    frame.error_code = *parsed_code;
-    frame.error_message = std::move(*parsed_message);
-    if (const auto* data = FindField(*error, "data")) {
-      auto dumped = DumpNode(*data, "error.data");
-      if (!dumped.has_value()) {
-        return std::unexpected(dumped.error());
-      }
-      frame.error_data_json = std::move(*dumped);
+    if (auto decoded = DecodeErrorObject(*error, frame); !decoded.has_value()) {
+      return std::unexpected(decoded.error());
     }
   }
   return frame;

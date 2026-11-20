@@ -213,6 +213,90 @@ McpTransport ParseTransport(const FileServer& entry) {
   return McpTransport::kStdio;
 }
 
+Result<McpServerConfig> BuildStdioServer(const FileServer& entry,
+                                         const std::string& name) {
+  if (entry.url.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name +
+                    "' sets \"url\" but the stdio transport does not use it");
+  }
+  if (entry.oauth.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name +
+                    "' sets \"oauth\" but the stdio transport does not use it");
+  }
+  if (!entry.command.has_value() || entry.command->empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name + "' is missing \"command\"");
+  }
+  McpServerConfig server;
+  server.name = name;
+  server.argv.push_back(*entry.command);
+  if (entry.args.has_value()) {
+    server.argv.insert(server.argv.end(), entry.args->begin(),
+                       entry.args->end());
+  }
+  std::string errors;
+  ApplyOptionalTimeout(entry.initialize_timeout_ms, server.initialize_timeout,
+                       "initialize_timeout_ms", errors);
+  ApplyOptionalTimeout(entry.request_timeout_ms, server.request_timeout,
+                       "request_timeout_ms", errors);
+  ApplyOptionalSize(entry.max_frame_bytes, server.max_frame_bytes,
+                    "max_frame_bytes", errors);
+  ApplyOptionalSize(entry.max_stderr_bytes, server.max_stderr_bytes,
+                    "max_stderr_bytes", errors);
+  if (!errors.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name + "': " + errors);
+  }
+  if (entry.record_path.has_value()) {
+    // Empty means disabled, matching the McpServerConfig default.
+    server.record_path = *entry.record_path;
+  }
+  return server;
+}
+
+Result<McpHttpServerConfig> BuildHttpServer(const FileServer& entry,
+                                            const std::string& name) {
+  if (entry.command.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name +
+                    "' uses the http transport and must not set \"command\"");
+  }
+  if (entry.record_path.has_value() && !entry.record_path->empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name +
+                    "' sets \"record_path\" but this build records only "
+                    "the stdio transport");
+  }
+  if (!entry.url.has_value() || !IsHttpUrl(*entry.url)) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name + "' needs an http(s) \"url\"");
+  }
+  McpHttpServerConfig server;
+  server.name = name;
+  server.url = *entry.url;
+  std::string errors;
+  ApplyOptionalTimeout(entry.initialize_timeout_ms, server.initialize_timeout,
+                       "initialize_timeout_ms", errors);
+  ApplyOptionalTimeout(entry.request_timeout_ms, server.request_timeout,
+                       "request_timeout_ms", errors);
+  ApplyOptionalSize(entry.max_response_bytes, server.max_response_bytes,
+                    "max_response_bytes", errors);
+  if (!errors.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name + "': " + errors);
+  }
+  if (entry.oauth.has_value()) {
+    auto oauth = BuildOAuth(*entry.oauth, name);
+    if (!oauth.has_value()) {
+      return std::unexpected(oauth.error());
+    }
+    server.oauth = std::move(*oauth);
+  }
+  return server;
+}
+
 }  // namespace
 
 Result<McpConfig> LoadMcpConfig() {
@@ -264,91 +348,10 @@ Result<McpConfig> LoadMcpConfig() {
     const McpTransport transport = ParseTransport(entry);
     McpServerDefinition definition;
     definition.transport = transport;
-
     if (transport == McpTransport::kStdio) {
-      if (entry.url.has_value()) {
-        return Fail(
-            ErrorCode::kInvalidArgument,
-            "MCP config server '" + name +
-                "' sets \"url\" but the stdio transport does not use it");
-      }
-      if (entry.oauth.has_value()) {
-        return Fail(
-            ErrorCode::kInvalidArgument,
-            "MCP config server '" + name +
-                "' sets \"oauth\" but the stdio transport does not use it");
-      }
-      if (!entry.command.has_value() || entry.command->empty()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "MCP config server '" + name + "' is missing \"command\"");
-      }
-      McpServerConfig server;
-      server.name = name;
-      server.argv.push_back(*entry.command);
-      if (entry.args.has_value()) {
-        server.argv.insert(server.argv.end(), entry.args->begin(),
-                           entry.args->end());
-      }
-      std::string errors;
-      ApplyOptionalTimeout(entry.initialize_timeout_ms,
-                           server.initialize_timeout, "initialize_timeout_ms",
-                           errors);
-      ApplyOptionalTimeout(entry.request_timeout_ms, server.request_timeout,
-                           "request_timeout_ms", errors);
-      ApplyOptionalSize(entry.max_frame_bytes, server.max_frame_bytes,
-                        "max_frame_bytes", errors);
-      ApplyOptionalSize(entry.max_stderr_bytes, server.max_stderr_bytes,
-                        "max_stderr_bytes", errors);
-      if (!errors.empty()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "MCP config server '" + name + "': " + errors);
-      }
-      if (entry.record_path.has_value()) {
-        // Empty means disabled, matching the McpServerConfig default.
-        server.record_path = *entry.record_path;
-      }
-      definition.stdio = std::move(server);
+      PIKE_ASSIGN_OR_RETURN(definition.stdio, BuildStdioServer(entry, name));
     } else {
-      if (entry.command.has_value()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "MCP config server '" + name +
-                        "' uses the http transport and must not set "
-                        "\"command\"");
-      }
-      if (entry.record_path.has_value() && !entry.record_path->empty()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "MCP config server '" + name +
-                        "' sets \"record_path\" but this build records only "
-                        "the stdio transport");
-      }
-      if (!entry.url.has_value() || !IsHttpUrl(*entry.url)) {
-        return Fail(
-            ErrorCode::kInvalidArgument,
-            "MCP config server '" + name + "' needs an http(s) \"url\"");
-      }
-      McpHttpServerConfig server;
-      server.name = name;
-      server.url = *entry.url;
-      std::string errors;
-      ApplyOptionalTimeout(entry.initialize_timeout_ms,
-                           server.initialize_timeout, "initialize_timeout_ms",
-                           errors);
-      ApplyOptionalTimeout(entry.request_timeout_ms, server.request_timeout,
-                           "request_timeout_ms", errors);
-      ApplyOptionalSize(entry.max_response_bytes, server.max_response_bytes,
-                        "max_response_bytes", errors);
-      if (!errors.empty()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "MCP config server '" + name + "': " + errors);
-      }
-      if (entry.oauth.has_value()) {
-        auto oauth = BuildOAuth(*entry.oauth, name);
-        if (!oauth.has_value()) {
-          return std::unexpected(oauth.error());
-        }
-        server.oauth = std::move(*oauth);
-      }
-      definition.http = std::move(server);
+      PIKE_ASSIGN_OR_RETURN(definition.http, BuildHttpServer(entry, name));
     }
     config.servers.push_back(std::move(definition));
   }

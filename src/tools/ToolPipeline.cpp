@@ -1139,46 +1139,39 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
 // overlap on the single reactor thread without blocking it. The large read in
 // tests deliberately finishes after a tiny read requested later, proving the
 // group is genuinely in flight together rather than a sequential loop.
-void ExecuteReadGroup(
-    pike::EventLoop& loop, const ToolPipeline::Config& config,
-    const std::vector<std::optional<ValidatedCall>>& validated,
-    std::span<const std::size_t> indices, std::vector<ToolOutcome>& outcomes) {
-  if (indices.empty()) {
-    return;
-  }
-  constexpr std::size_t kReadChunkBytes = std::size_t{16} * 1024;
+struct ReadTask {
+  const ValidatedCall* call{nullptr};
+  std::size_t outcome_index{0};
+  int fd{-1};
+  std::string data{};
+  bool truncated{false};
+  std::optional<pike::Error> error{};
+  pike::OpId timer{0};
+  bool done{false};
+};
 
-  struct ReadTask {
-    const ValidatedCall* call{nullptr};
-    std::size_t outcome_index{0};
-    int fd{-1};
-    std::string data{};
-    bool truncated{false};
-    std::optional<pike::Error> error{};
-    pike::OpId timer{0};
-    bool done{false};
-  };
+struct ReadGroupRunner {
+  static constexpr std::size_t kReadChunkBytes = std::size_t{16} * 1024;
 
-  const pike::OpId group = loop.CreateOp();
-  std::size_t remaining = indices.size();
-  std::vector<std::shared_ptr<ReadTask>> tasks;
-  tasks.reserve(indices.size());
+  pike::EventLoop& loop;
+  const ToolPipeline::Config& config;
+  std::vector<ToolOutcome>& outcomes;
+  pike::OpId group;
+  std::size_t remaining;
 
-  const auto notify = [&config](const ToolCallRequest& request,
-                                ToolPipeline::ExecutionPhase phase) {
+  void Notify(const ToolCallRequest& request,
+              ToolPipeline::ExecutionPhase phase) const {
     if (config.observer) {
       config.observer(request, phase);
     }
-  };
+  }
 
-  std::function<void(const std::shared_ptr<ReadTask>&)> advance;
-  const auto schedule_next = [&loop,
-                              &advance](const std::shared_ptr<ReadTask>& task) {
+  void ScheduleNext(const std::shared_ptr<ReadTask>& task) {
     task->timer = loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{0},
-                                          [&advance, task] { advance(task); });
-  };
+                                          [this, task] { Advance(task); });
+  }
 
-  const auto finish = [&](const std::shared_ptr<ReadTask>& task) {
+  void Finish(const std::shared_ptr<ReadTask>& task) {
     if (task->done) {
       return;
     }
@@ -1201,13 +1194,13 @@ void ExecuteReadGroup(
       outcomes[task->outcome_index] =
           OkOutcome(call.request, SelectReadLines(task->data, args));
     }
-    notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+    Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
     if (--remaining == 0) {
       loop.Complete(group);
     }
-  };
+  }
 
-  advance = [&](const std::shared_ptr<ReadTask>& task) {
+  void Advance(const std::shared_ptr<ReadTask>& task) {
     if (task->done) {
       return;
     }
@@ -1216,7 +1209,7 @@ void ExecuteReadGroup(
     const std::size_t cap = config.max_read_bytes;
     if (task->data.size() > cap) {
       task->truncated = true;
-      finish(task);
+      Finish(task);
       return;
     }
     const std::size_t room =
@@ -1225,20 +1218,20 @@ void ExecuteReadGroup(
     const ssize_t n = ::read(task->fd, buffer, room);
     if (n < 0) {
       if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-        schedule_next(task);
+        ScheduleNext(task);
         return;
       }
       task->error = pike::MakeError(
           pike::ErrorCode::kIoError,
           "cannot read '" + args.path + "': " + std::strerror(errno));
-      finish(task);
+      Finish(task);
       return;
     }
     if (n == 0) {
       if (task->data.size() > cap) {
         task->truncated = true;
       }
-      finish(task);
+      Finish(task);
       return;
     }
     task->data.append(buffer, static_cast<std::size_t>(n));
@@ -1252,11 +1245,30 @@ void ExecuteReadGroup(
     }
     if (task->data.size() > cap) {
       task->truncated = true;
-      finish(task);
+      Finish(task);
       return;
     }
-    schedule_next(task);
+    ScheduleNext(task);
+  }
+};
+
+void ExecuteReadGroup(
+    pike::EventLoop& loop, const ToolPipeline::Config& config,
+    const std::vector<std::optional<ValidatedCall>>& validated,
+    std::span<const std::size_t> indices, std::vector<ToolOutcome>& outcomes) {
+  if (indices.empty()) {
+    return;
+  }
+
+  ReadGroupRunner runner{
+      .loop = loop,
+      .config = config,
+      .outcomes = outcomes,
+      .group = loop.CreateOp(),
+      .remaining = indices.size(),
   };
+  std::vector<std::shared_ptr<ReadTask>> tasks;
+  tasks.reserve(indices.size());
 
   for (const std::size_t index : indices) {
     const std::optional<ValidatedCall>& slot = validated[index];
@@ -1268,23 +1280,23 @@ void ExecuteReadGroup(
     task->outcome_index = index;
     tasks.push_back(task);
     const ReadArgs& args = std::get<ReadArgs>(task->call->args);
-    notify(task->call->request, ToolPipeline::ExecutionPhase::kStarted);
+    runner.Notify(task->call->request, ToolPipeline::ExecutionPhase::kStarted);
     const pike::Result<int> opened = OpenRegularFile(
         task->call->resolved_path, args.path, task->call->authorized_identity);
     if (!opened.has_value()) {
       task->error = opened.error();
-      finish(task);
+      runner.Finish(task);
       continue;
     }
     task->fd = *opened;
-    schedule_next(task);
+    runner.ScheduleNext(task);
   }
 
-  if (remaining == 0) {
-    loop.Complete(group);
+  if (runner.remaining == 0) {
+    loop.Complete(runner.group);
   }
-  const pike::Status pumped =
-      loop.RunUntil(group, pike::EventLoop::Now() + std::chrono::seconds{30});
+  const pike::Status pumped = loop.RunUntil(
+      runner.group, pike::EventLoop::Now() + std::chrono::seconds{30});
   if (!pumped.has_value()) {
     for (const auto& task : tasks) {
       if (task->done) {
@@ -1301,7 +1313,8 @@ void ExecuteReadGroup(
       }
       outcomes[task->outcome_index] =
           FailOutcome(task->call->request, pumped.error());
-      notify(task->call->request, ToolPipeline::ExecutionPhase::kFinished);
+      runner.Notify(task->call->request,
+                    ToolPipeline::ExecutionPhase::kFinished);
     }
   }
 }
@@ -1671,6 +1684,124 @@ struct ToolPipeline::Impl {
     return nullptr;
   }
 
+  static pike::Result<ValidatedCall> ValidateDynamic(
+      const ToolCallRequest& call, const DynamicEntry* dynamic) {
+    // Stage 1 for dynamic tools: arguments must be a JSON object. The
+    // per-tool schema is the remote server's business (MCP tools/call
+    // validates it), but a non-object payload is already invalid here.
+    const std::string empty_object = "{}";
+    const std::string_view arguments = call.arguments.empty()
+                                           ? std::string_view{empty_object}
+                                           : std::string_view{call.arguments};
+    glz::generic document{};
+    if (const auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(
+            document, arguments);
+        ec) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        call.name + ": arguments are not valid JSON: " +
+                            glz::format_error(ec, arguments));
+    }
+    if (!document.is_object()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        call.name + ": arguments must be a JSON object");
+    }
+    return ValidatedCall{.request = call,
+                         .spec = nullptr,
+                         .dynamic = dynamic,
+                         .args = ReadArgs{}};
+  }
+
+  static pike::Result<ReadArgs> ValidateRead(const ToolCallRequest& call) {
+    PIKE_ASSIGN_OR_RETURN(
+        auto wire, (ParseArguments<ReadWire>(call.name, call.arguments)));
+    if (!wire.path.has_value()) {
+      return std::unexpected(MissingRequired(call.name, "path"));
+    }
+    if (wire.path->empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "read: path must be a non-empty string");
+    }
+    if (wire.offset.has_value() && *wire.offset == 0) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "read: offset must be >= 1");
+    }
+    if (wire.limit.has_value() && *wire.limit == 0) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "read: limit must be >= 1");
+    }
+    return ReadArgs{.path = std::move(*wire.path),
+                    .offset = wire.offset,
+                    .limit = wire.limit};
+  }
+
+  static pike::Result<WriteArgs> ValidateWrite(const ToolCallRequest& call) {
+    PIKE_ASSIGN_OR_RETURN(
+        auto wire, (ParseArguments<WriteWire>(call.name, call.arguments)));
+    if (!wire.path.has_value()) {
+      return std::unexpected(MissingRequired(call.name, "path"));
+    }
+    if (!wire.content.has_value()) {
+      return std::unexpected(MissingRequired(call.name, "content"));
+    }
+    if (wire.path->empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "write: path must be a non-empty string");
+    }
+    return WriteArgs{.path = std::move(*wire.path),
+                     .content = std::move(*wire.content)};
+  }
+
+  static pike::Result<EditArgs> ValidateEdit(const ToolCallRequest& call) {
+    PIKE_ASSIGN_OR_RETURN(
+        auto wire, (ParseArguments<EditWire>(call.name, call.arguments)));
+    if (!wire.path.has_value()) {
+      return std::unexpected(MissingRequired(call.name, "path"));
+    }
+    if (wire.path->empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "edit: path must be a non-empty string");
+    }
+    PIKE_ASSIGN_OR_RETURN(std::vector<EditPair> edits, NormalizeEdits(wire));
+    return EditArgs{.path = std::move(*wire.path), .edits = std::move(edits)};
+  }
+
+  static pike::Result<BashArgs> ValidateBash(const ToolCallRequest& call) {
+    PIKE_ASSIGN_OR_RETURN(
+        auto wire, (ParseArguments<BashWire>(call.name, call.arguments)));
+    if (!wire.command.has_value()) {
+      return std::unexpected(MissingRequired(call.name, "command"));
+    }
+    if (wire.command->empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "bash: command must be a non-empty string");
+    }
+    if (wire.timeout_ms.has_value() && *wire.timeout_ms == 0) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "bash: timeout_ms must be >= 1");
+    }
+    return BashArgs{.command = std::move(*wire.command),
+                    .timeout_ms = wire.timeout_ms};
+  }
+
+  static pike::Result<CodemodeArgs> ValidateCodemode(
+      const ToolCallRequest& call) {
+    PIKE_ASSIGN_OR_RETURN(
+        auto wire, (ParseArguments<CodemodeWire>(call.name, call.arguments)));
+    if (!wire.script.has_value()) {
+      return std::unexpected(MissingRequired(call.name, "script"));
+    }
+    if (wire.script->empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "codemode: script must be a non-empty string");
+    }
+    if (wire.timeout_ms.has_value() && *wire.timeout_ms == 0) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "codemode: timeout_ms must be >= 1");
+    }
+    return CodemodeArgs{.script = std::move(*wire.script),
+                        .timeout_ms = wire.timeout_ms};
+  }
+
   pike::Result<ValidatedCall> Validate(const ToolCallRequest& call) const {
     const ToolSpec* spec = FindTool(call.name);
     if (spec == nullptr) {
@@ -1679,123 +1810,28 @@ struct ToolPipeline::Impl {
         return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                           "unknown tool '" + call.name + "'");
       }
-      // Stage 1 for dynamic tools: arguments must be a JSON object. The
-      // per-tool schema is the remote server's business (MCP tools/call
-      // validates it), but a non-object payload is already invalid here.
-      const std::string empty_object = "{}";
-      const std::string_view arguments = call.arguments.empty()
-                                             ? std::string_view{empty_object}
-                                             : std::string_view{call.arguments};
-      glz::generic document{};
-      if (const auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(
-              document, arguments);
-          ec) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          call.name + ": arguments are not valid JSON: " +
-                              glz::format_error(ec, arguments));
-      }
-      if (!document.is_object()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          call.name + ": arguments must be a JSON object");
-      }
-      ValidatedCall validated{.request = call,
-                              .spec = nullptr,
-                              .dynamic = dynamic,
-                              .args = ReadArgs{}};
-      return validated;
+      return ValidateDynamic(call, dynamic);
     }
     ValidatedCall validated{.request = call, .spec = spec, .args = ReadArgs{}};
     switch (spec->kind) {
       case ToolKind::kRead: {
-        PIKE_ASSIGN_OR_RETURN(
-            auto wire, (ParseArguments<ReadWire>(call.name, call.arguments)));
-        if (!wire.path.has_value()) {
-          return std::unexpected(MissingRequired(call.name, "path"));
-        }
-        if (wire.path->empty()) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "read: path must be a non-empty string");
-        }
-        if (wire.offset.has_value() && *wire.offset == 0) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "read: offset must be >= 1");
-        }
-        if (wire.limit.has_value() && *wire.limit == 0) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "read: limit must be >= 1");
-        }
-        validated.args = ReadArgs{.path = std::move(*wire.path),
-                                  .offset = wire.offset,
-                                  .limit = wire.limit};
+        PIKE_ASSIGN_OR_RETURN(validated.args, ValidateRead(call));
         break;
       }
       case ToolKind::kWrite: {
-        PIKE_ASSIGN_OR_RETURN(
-            auto wire, (ParseArguments<WriteWire>(call.name, call.arguments)));
-        if (!wire.path.has_value()) {
-          return std::unexpected(MissingRequired(call.name, "path"));
-        }
-        if (!wire.content.has_value()) {
-          return std::unexpected(MissingRequired(call.name, "content"));
-        }
-        if (wire.path->empty()) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "write: path must be a non-empty string");
-        }
-        validated.args = WriteArgs{.path = std::move(*wire.path),
-                                   .content = std::move(*wire.content)};
+        PIKE_ASSIGN_OR_RETURN(validated.args, ValidateWrite(call));
         break;
       }
       case ToolKind::kEdit: {
-        PIKE_ASSIGN_OR_RETURN(
-            auto wire, (ParseArguments<EditWire>(call.name, call.arguments)));
-        if (!wire.path.has_value()) {
-          return std::unexpected(MissingRequired(call.name, "path"));
-        }
-        if (wire.path->empty()) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "edit: path must be a non-empty string");
-        }
-        PIKE_ASSIGN_OR_RETURN(std::vector<EditPair> edits,
-                              NormalizeEdits(wire));
-        validated.args =
-            EditArgs{.path = std::move(*wire.path), .edits = std::move(edits)};
+        PIKE_ASSIGN_OR_RETURN(validated.args, ValidateEdit(call));
         break;
       }
       case ToolKind::kBash: {
-        PIKE_ASSIGN_OR_RETURN(
-            auto wire, (ParseArguments<BashWire>(call.name, call.arguments)));
-        if (!wire.command.has_value()) {
-          return std::unexpected(MissingRequired(call.name, "command"));
-        }
-        if (wire.command->empty()) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "bash: command must be a non-empty string");
-        }
-        if (wire.timeout_ms.has_value() && *wire.timeout_ms == 0) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "bash: timeout_ms must be >= 1");
-        }
-        validated.args = BashArgs{.command = std::move(*wire.command),
-                                  .timeout_ms = wire.timeout_ms};
+        PIKE_ASSIGN_OR_RETURN(validated.args, ValidateBash(call));
         break;
       }
       case ToolKind::kCodemode: {
-        PIKE_ASSIGN_OR_RETURN(auto wire, (ParseArguments<CodemodeWire>(
-                                             call.name, call.arguments)));
-        if (!wire.script.has_value()) {
-          return std::unexpected(MissingRequired(call.name, "script"));
-        }
-        if (wire.script->empty()) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "codemode: script must be a non-empty string");
-        }
-        if (wire.timeout_ms.has_value() && *wire.timeout_ms == 0) {
-          return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                            "codemode: timeout_ms must be >= 1");
-        }
-        validated.args = CodemodeArgs{.script = std::move(*wire.script),
-                                      .timeout_ms = wire.timeout_ms};
+        PIKE_ASSIGN_OR_RETURN(validated.args, ValidateCodemode(call));
         break;
       }
     }
@@ -2177,6 +2213,63 @@ bool ToolPipeline::HasTool(std::string_view name) const {
   return FindTool(name) != nullptr || impl_->FindDynamic(name) != nullptr;
 }
 
+namespace {
+
+enum class ScheduleStepKind : std::uint8_t { kReadGroup, kSerial };
+
+struct ScheduleStep {
+  ScheduleStepKind kind;
+  std::size_t begin;  // kReadGroup: [begin, end) indexes; kSerial: index.
+  std::size_t end;
+};
+
+std::string PathForFileTool(const ValidatedCall& call) {
+  switch (call.spec->kind) {
+    case ToolKind::kRead:
+      return std::get<ReadArgs>(call.args).path;
+    case ToolKind::kWrite:
+      return std::get<WriteArgs>(call.args).path;
+    case ToolKind::kEdit:
+      return std::get<EditArgs>(call.args).path;
+    case ToolKind::kBash:
+    case ToolKind::kCodemode:
+      return {};
+  }
+  return {};
+}
+
+std::vector<ScheduleStep> BuildExecutionSchedule(
+    const std::vector<std::optional<ValidatedCall>>& validated) {
+  std::vector<ScheduleStep> schedule;
+  for (std::size_t i = 0; i < validated.size();) {
+    const std::optional<ValidatedCall>& current = validated[i];
+    if (!current.has_value()) {
+      ++i;  // Already failed validation/authorization; no scheduling needed.
+      continue;
+    }
+    if (current->spec != nullptr && current->spec->read_only) {
+      const std::size_t begin = i;
+      while (i < validated.size()) {
+        const std::optional<ValidatedCall>& next = validated[i];
+        if (!next.has_value() || next->spec == nullptr ||
+            !next->spec->read_only) {
+          break;
+        }
+        ++i;
+      }
+      schedule.push_back(ScheduleStep{
+          .kind = ScheduleStepKind::kReadGroup, .begin = begin, .end = i});
+    } else {
+      schedule.push_back(ScheduleStep{
+          .kind = ScheduleStepKind::kSerial, .begin = i, .end = i + 1});
+      ++i;
+    }
+  }
+  return schedule;
+}
+
+}  // namespace
+
 std::vector<ToolOutcome> ToolPipeline::Execute(
     std::span<const ToolCallRequest> calls) {
   std::vector<ToolOutcome> outcomes(calls.size());
@@ -2199,21 +2292,7 @@ std::vector<ToolOutcome> ToolPipeline::Execute(
     }
     if (checked->spec != nullptr && checked->spec->kind != ToolKind::kBash &&
         checked->spec->kind != ToolKind::kCodemode) {
-      std::string path;
-      switch (checked->spec->kind) {
-        case ToolKind::kRead:
-          path = std::get<ReadArgs>(checked->args).path;
-          break;
-        case ToolKind::kWrite:
-          path = std::get<WriteArgs>(checked->args).path;
-          break;
-        case ToolKind::kEdit:
-          path = std::get<EditArgs>(checked->args).path;
-          break;
-        case ToolKind::kBash:
-        case ToolKind::kCodemode:
-          break;
-      }
+      const std::string path = PathForFileTool(*checked);
       auto resolved = impl_->ResolveInWorkspace(path);
       if (!resolved.has_value()) {
         outcomes[i] = FailOutcome(calls[i], std::move(resolved.error()));
@@ -2232,37 +2311,7 @@ std::vector<ToolOutcome> ToolPipeline::Execute(
 
   // Stage 3 (Schedule): maximal read-only groups run concurrently at their
   // stream position; write/shell tools keep strict request order.
-  enum class StepKind : std::uint8_t { kReadGroup, kSerial };
-  struct Step {
-    StepKind kind;
-    std::size_t begin;  // kReadGroup: [begin, end) indexes; kSerial: index.
-    std::size_t end;
-  };
-  std::vector<Step> schedule;
-  for (std::size_t i = 0; i < calls.size();) {
-    const std::optional<ValidatedCall>& current = validated[i];
-    if (!current.has_value()) {
-      ++i;  // Already failed validation/authorization; no scheduling needed.
-      continue;
-    }
-    if (current->spec != nullptr && current->spec->read_only) {
-      const std::size_t begin = i;
-      while (i < calls.size()) {
-        const std::optional<ValidatedCall>& next = validated[i];
-        if (!next.has_value() || next->spec == nullptr ||
-            !next->spec->read_only) {
-          break;
-        }
-        ++i;
-      }
-      schedule.push_back(
-          Step{.kind = StepKind::kReadGroup, .begin = begin, .end = i});
-    } else {
-      schedule.push_back(
-          Step{.kind = StepKind::kSerial, .begin = i, .end = i + 1});
-      ++i;
-    }
-  }
+  const std::vector<ScheduleStep> schedule = BuildExecutionSchedule(validated);
 
   // Stage 4 (Execute).
   auto execute_one = [this](const ValidatedCall& call) -> ToolOutcome {
@@ -2277,8 +2326,8 @@ std::vector<ToolOutcome> ToolPipeline::Execute(
     }
     return outcome;
   };
-  for (const Step& step : schedule) {
-    if (step.kind == StepKind::kReadGroup) {
+  for (const ScheduleStep& step : schedule) {
+    if (step.kind == ScheduleStepKind::kReadGroup) {
       std::vector<std::size_t> group;
       group.reserve(step.end - step.begin);
       for (std::size_t i = step.begin; i < step.end; ++i) {

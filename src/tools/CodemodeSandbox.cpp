@@ -542,6 +542,77 @@ struct CodemodeSandbox::Impl {
   Impl(pike::EventLoop& loop_ref, CodemodeSandboxConfig cfg)
       : loop(loop_ref), config(std::move(cfg)) {}
 
+  static pike::Status EvalAsyncScript(JSContext* ctx, const std::string& source,
+                                      const RunState& state,
+                                      JSValue& evaluation) {
+    evaluation = JS_Eval(ctx, source.c_str(), source.size(), kScriptFilename,
+                         JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC);
+    if (!JS_IsException(evaluation)) {
+      return pike::Ok();
+    }
+    JSValue exception = JS_GetException(ctx);
+    const std::string text = ErrorText(ctx, exception);
+    if (LooksLikeIllegalReturn(text) && !state.timed_out) {
+      // Support explicit `return` in guest programs by retrying as an async
+      // function body. Scripts using a trailing expression already work
+      // through the plain async-script evaluation above.
+      JS_FreeValue(ctx, exception);
+      std::string wrapped = "async function __pike_main() {\n";
+      wrapped += source;
+      wrapped += "\n}\n__pike_main();";
+      evaluation =
+          JS_Eval(ctx, wrapped.c_str(), wrapped.size(), kScriptFilename,
+                  JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC);
+      if (!JS_IsException(evaluation)) {
+        return pike::Ok();
+      }
+      JSValue retry_exception = JS_GetException(ctx);
+      const pike::Status status = StatusFromReason(
+          ctx, retry_exception, "javascript evaluation", state.timed_out);
+      JS_FreeValue(ctx, retry_exception);
+      return status;
+    }
+    const pike::Status status = StatusFromReason(
+        ctx, exception, "javascript evaluation", state.timed_out);
+    JS_FreeValue(ctx, exception);
+    return status;
+  }
+
+  static pike::Status PumpUntilSettled(JSRuntime* runtime, JSContext* ctx,
+                                       const std::shared_ptr<RunState>& state,
+                                       JSValue& evaluation) {
+    for (;;) {
+      if (EventLoop::Now() >= state->deadline) {
+        state->timed_out = true;
+        return TimeoutStatus(*state);
+      }
+      if (!state->pending.empty()) {
+        PIKE_TRY(PumpHostCalls(ctx, state));
+      }
+
+      int drained = 0;
+      PIKE_TRY(DrainJobs(runtime, ctx, *state, &drained));
+      if (state->timed_out) {
+        return TimeoutStatus(*state);
+      }
+
+      const JSPromiseStateEnum promise_state = JS_PromiseState(ctx, evaluation);
+      if (state->pending.empty() && promise_state != JS_PROMISE_PENDING) {
+        return pike::Ok();
+      }
+      if (state->pending.empty() && drained == 0) {
+        JSValue reason = JS_PromiseResult(ctx, evaluation);
+        const pike::Status status = StatusFromReason(
+            ctx, reason, "script awaited a promise that can never settle",
+            false);
+        JS_FreeValue(ctx, reason);
+        JS_FreeValue(ctx, evaluation);
+        evaluation = JS_UNDEFINED;
+        return status;
+      }
+    }
+  }
+
   pike::Result<CodemodeResult> Run(std::string_view script,
                                    std::chrono::milliseconds timeout) {
     const std::chrono::milliseconds budget =
@@ -573,45 +644,13 @@ struct CodemodeSandbox::Impl {
     JS_SetContextOpaque(quickjs.context, state.get());
     JSContext* ctx = quickjs.context;
 
-    if (const pike::Status registered = RegisterTools(ctx);
-        !registered.has_value()) {
-      return std::unexpected(registered.error());
-    }
+    PIKE_TRY(RegisterTools(ctx));
 
     const std::string source{script};
     JSValue evaluation = JS_UNDEFINED;
     JsEvaluationGuard guard{
         .ctx = ctx, .evaluation = &evaluation, .state = state};
-    evaluation = JS_Eval(ctx, source.c_str(), source.size(), kScriptFilename,
-                         JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC);
-    if (JS_IsException(evaluation)) {
-      JSValue exception = JS_GetException(ctx);
-      const std::string text = ErrorText(ctx, exception);
-      if (LooksLikeIllegalReturn(text) && !state->timed_out) {
-        // Support explicit `return` in guest programs by retrying as an async
-        // function body. Scripts using a trailing expression already work
-        // through the plain async-script evaluation above.
-        JS_FreeValue(ctx, exception);
-        std::string wrapped = "async function __pike_main() {\n";
-        wrapped += source;
-        wrapped += "\n}\n__pike_main();";
-        evaluation =
-            JS_Eval(ctx, wrapped.c_str(), wrapped.size(), kScriptFilename,
-                    JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC);
-        if (JS_IsException(evaluation)) {
-          JSValue retry_exception = JS_GetException(ctx);
-          const pike::Status status = StatusFromReason(
-              ctx, retry_exception, "javascript evaluation", state->timed_out);
-          JS_FreeValue(ctx, retry_exception);
-          return std::unexpected(status.error());
-        }
-      } else {
-        const pike::Status status = StatusFromReason(
-            ctx, exception, "javascript evaluation", state->timed_out);
-        JS_FreeValue(ctx, exception);
-        return std::unexpected(status.error());
-      }
-    }
+    PIKE_TRY(EvalAsyncScript(ctx, source, *state, evaluation));
 
     JSValue completion = JS_UNDEFINED;
     bool envelope = true;
@@ -620,44 +659,7 @@ struct CodemodeSandbox::Impl {
       // Pump until the current evaluation promise settles. Async JS_Eval
       // resolves to a {value: completion} envelope, so a script whose
       // completion value is itself a Promise is unwrapped and pumped again.
-      for (;;) {
-        if (EventLoop::Now() >= state->deadline) {
-          state->timed_out = true;
-          return std::unexpected(TimeoutStatus(*state).error());
-        }
-        if (!state->pending.empty()) {
-          if (const pike::Status pumped = PumpHostCalls(ctx, state);
-              !pumped.has_value()) {
-            return std::unexpected(pumped.error());
-          }
-        }
-
-        int drained = 0;
-        if (const pike::Status jobs =
-                DrainJobs(quickjs.runtime, ctx, *state, &drained);
-            !jobs.has_value()) {
-          return std::unexpected(jobs.error());
-        }
-        if (state->timed_out) {
-          return std::unexpected(TimeoutStatus(*state).error());
-        }
-
-        const JSPromiseStateEnum promise_state =
-            JS_PromiseState(ctx, evaluation);
-        if (state->pending.empty() && promise_state != JS_PROMISE_PENDING) {
-          break;
-        }
-        if (state->pending.empty() && drained == 0) {
-          JSValue reason = JS_PromiseResult(ctx, evaluation);
-          const pike::Status status = StatusFromReason(
-              ctx, reason, "script awaited a promise that can never settle",
-              false);
-          JS_FreeValue(ctx, reason);
-          JS_FreeValue(ctx, evaluation);
-          evaluation = JS_UNDEFINED;
-          return std::unexpected(status.error());
-        }
-      }
+      PIKE_TRY(PumpUntilSettled(quickjs.runtime, ctx, state, evaluation));
 
       const JSPromiseStateEnum promise_state = JS_PromiseState(ctx, evaluation);
       if (promise_state == JS_PROMISE_REJECTED) {

@@ -87,6 +87,50 @@ std::vector<CompletionItem> CompleteSlashCommands(std::string_view prefix) {
   return items;
 }
 
+struct PendingDirectory {
+  std::filesystem::path path{};
+  std::string relative{};
+  int depth{0};
+};
+
+void ProcessDirectoryEntry(const std::filesystem::directory_entry& entry,
+                           const PendingDirectory& current,
+                           std::string_view prefix,
+                           std::vector<CompletionItem>& items,
+                           std::vector<PendingDirectory>& stack) {
+  std::error_code ec;
+  const std::string name = entry.path().filename().string();
+  const bool is_directory = entry.is_directory(ec);
+  if (ec || (is_directory && IsSkippedDirectory(name))) {
+    return;
+  }
+  if (!is_directory) {
+    const bool is_regular = entry.is_regular_file(ec);
+    if (ec || !is_regular) {
+      return;
+    }
+  }
+  const std::string relative =
+      current.relative.empty() ? name : current.relative + "/" + name;
+  if (StartsWith(relative, prefix)) {
+    const std::string insert = is_directory ? relative + "/" : relative;
+    items.push_back(CompletionItem{
+        .label = insert,
+        .insert = insert,
+        .directory = is_directory,
+    });
+  }
+  if (!is_directory) {
+    return;
+  }
+  const bool symlink = entry.is_symlink(ec);
+  if (ec || symlink) {
+    return;  // Never follow directory symlinks outside the workspace.
+  }
+  stack.push_back(PendingDirectory{
+      .path = entry.path(), .relative = relative, .depth = current.depth + 1});
+}
+
 std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
                                               const std::string& workspace_root,
                                               const FileSearchLimits& limits) {
@@ -102,18 +146,13 @@ std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
     return items;
   }
 
-  struct Pending {
-    std::filesystem::path path{};
-    std::string relative{};
-    int depth{0};
-  };
-
-  std::vector<Pending> stack;
-  stack.push_back(Pending{.path = root, .relative = std::string{}, .depth = 0});
+  std::vector<PendingDirectory> stack;
+  stack.push_back(
+      PendingDirectory{.path = root, .relative = std::string{}, .depth = 0});
 
   int visited = 0;
   while (!stack.empty() && visited < limits.max_entries) {
-    Pending current = std::move(stack.back());
+    PendingDirectory current = std::move(stack.back());
     stack.pop_back();
     if (current.depth >= limits.max_depth) {
       continue;
@@ -134,49 +173,7 @@ std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
       if (++visited > limits.max_entries) {
         break;
       }
-      const std::filesystem::directory_entry& entry = *iterator;
-      const std::string name = entry.path().filename().string();
-      const bool is_directory = entry.is_directory(ec);
-      if (ec) {
-        ec.clear();
-        continue;
-      }
-      if (is_directory && IsSkippedDirectory(name)) {
-        continue;
-      }
-      if (!is_directory) {
-        const bool is_regular = entry.is_regular_file(ec);
-        if (ec) {
-          ec.clear();
-          continue;
-        }
-        if (!is_regular) {
-          continue;
-        }
-      }
-      const std::string relative =
-          current.relative.empty() ? name : current.relative + "/" + name;
-      if (StartsWith(relative, prefix)) {
-        const std::string insert = is_directory ? relative + "/" : relative;
-        items.push_back(CompletionItem{
-            .label = insert,
-            .insert = insert,
-            .directory = is_directory,
-        });
-      }
-      if (is_directory) {
-        const bool symlink = entry.is_symlink(ec);
-        if (ec) {
-          ec.clear();
-          continue;
-        }
-        if (symlink) {
-          continue;  // Never follow directory symlinks outside the workspace.
-        }
-        stack.push_back(Pending{.path = entry.path(),
-                                .relative = relative,
-                                .depth = current.depth + 1});
-      }
+      ProcessDirectoryEntry(*iterator, current, prefix, items, stack);
     }
   }
 
