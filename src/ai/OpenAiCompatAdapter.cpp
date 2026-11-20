@@ -289,8 +289,8 @@ Error ClassifyHttpFailure(long http_status,
 // Per-transfer state shared by the transport callbacks (all invoked on the
 // reactor thread) and the terminal assembly in Stream().
 struct StreamState {
-  explicit StreamState(ProviderAdapter::EventCallback on_event)
-      : on_event(std::move(on_event)) {}
+  explicit StreamState(ProviderAdapter::EventCallback callback)
+      : on_event(std::move(callback)) {}
 
   void OnSseEvent(const SseParser::Event& event) {
     if (decode_error.has_value()) {

@@ -19,5 +19,8 @@ target_compile_options(pike_compile_options
     -Wall
     -Wextra
     -Wconversion
-    -Werror=return-type
+    -Wsign-conversion
+    -Wshadow
+    -Wnon-virtual-dtor
+    -Werror
 )

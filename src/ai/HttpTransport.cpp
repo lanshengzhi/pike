@@ -22,9 +22,9 @@ namespace {
 }  // namespace
 
 struct HttpTransport::Impl {
-  Impl(EventLoop& loop_ref, std::string trace_path,
+  Impl(EventLoop& loop_ref, std::string path,
        std::shared_ptr<TraceRecorder> primary)
-      : trace_path(std::move(trace_path)),
+      : trace_path(std::move(path)),
         trace_primary(std::move(primary)),
         driver(loop_ref) {}
 

@@ -107,7 +107,7 @@ McpResult<McpIncoming> McpPeer::MatchResponse(std::int64_t pending_id,
     error.json_rpc_data = std::move(frame.error_data_json);
     return std::unexpected(std::move(error));
   }
-  return std::move(frame);
+  return frame;
 }
 
 McpResult<McpIncoming> McpPeer::Request(
