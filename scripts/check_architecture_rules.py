@@ -83,10 +83,20 @@ LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
     ),
 }
 
-FRONTEND_FORBIDDEN_INCLUDES = frozenset({
-    'pike/session/JournalWriter.hpp',
-    'pike/session/ConversationHistory.hpp',
+FRONTEND_ALLOWED_SESSION_HEADERS = frozenset({
+    'pike/session/ConversationRecord.hpp',
+    'pike/session/PromptQueue.hpp',
+    'pike/session/ReadModel.hpp',
+    'pike/session/RunOutcome.hpp',
+    'pike/session/SessionCommand.hpp',
+    'pike/session/SessionCoordinator.hpp',
+    'pike/session/SessionDirectory.hpp',
 })
+
+FRONTEND_SUBLAYER_FORBIDDEN_PREFIXES = {
+    'frontend_cli': ('pike/tui/', 'ftxui/'),
+    'frontend_tui': ('pike/cli/',),
+}
 
 # Target mapping between CMakeLists.txt and docs/module-dependencies.md.
 IGNORED_CMAKE_TARGETS = frozenset({
@@ -134,13 +144,23 @@ def classify_layer(rel_path):
         sub = parts[2]
         if sub in LAYER_FORBIDDEN_INCLUDE_PREFIXES:
             return sub
-        if sub in ('cli', 'tui', 'frontend'):
+        if sub == 'cli':
+            return 'frontend_cli'
+        if sub == 'tui':
+            return 'frontend_tui'
+        if sub == 'frontend':
             return 'frontend'
     if len(parts) >= 2 and parts[0] == 'src':
         sub = parts[1]
         if sub in LAYER_FORBIDDEN_INCLUDE_PREFIXES:
             return sub
         if sub == 'frontend':
+            if len(parts) >= 3 and parts[2] == 'cli':
+                return 'frontend_cli'
+            if len(parts) >= 3 and parts[2] == 'tui':
+                return 'frontend_tui'
+            return 'frontend'
+        if sub == 'app':
             return 'frontend'
     return None
 
@@ -182,13 +202,21 @@ def check_source_layering(rel_path, source):
     layer = classify_layer(rel_path)
     if layer is None:
         return errors
-    if layer == 'frontend':
+    if layer in ('frontend', 'frontend_cli', 'frontend_tui'):
+        forbidden_sub = FRONTEND_SUBLAYER_FORBIDDEN_PREFIXES.get(layer, ())
         for line_no, inc in iter_includes(source):
-            if inc in FRONTEND_FORBIDDEN_INCLUDES:
+            if inc.startswith('pike/session/') and inc not in FRONTEND_ALLOWED_SESSION_HEADERS:
                 errors.append(
                     f'{rel_path}:{line_no}: frontend must not include session-internal header "{inc}" '
-                    f'(AGENTS.md rule 4 / ADR-0004)'
+                    f'(AGENTS.md rule 4 / ADR-0004; see docs/module-dependencies.md)'
                 )
+            for prefix in forbidden_sub:
+                if inc.startswith(prefix):
+                    errors.append(
+                        f'{rel_path}:{line_no}: layer {layer} must not include "{inc}" '
+                        f'(AGENTS.md rule 4; see docs/module-dependencies.md)'
+                    )
+                    break
         return errors
 
     forbidden_prefixes = LAYER_FORBIDDEN_INCLUDE_PREFIXES[layer]

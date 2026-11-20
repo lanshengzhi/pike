@@ -145,6 +145,17 @@ expect_fail(
     ),
     "pike_session must not include",
 )
+expect_pass(
+    "frontend may include sanctioned session protocol headers",
+    rules.check_source_layering(
+        "src/frontend/tui/TuiApp.cpp",
+        '#include "pike/session/SessionCoordinator.hpp"\n'
+        '#include "pike/session/SessionCommand.hpp"\n'
+        '#include "pike/session/ReadModel.hpp"\n'
+        '#include "pike/session/SessionDirectory.hpp"\n'
+        '#include "pike/session/ConversationRecord.hpp"\n',
+    ),
+)
 expect_fail(
     "frontend header must not include JournalWriter",
     rules.check_source_layering(
@@ -152,6 +163,31 @@ expect_fail(
         '#include "pike/session/JournalWriter.hpp"\n',
     ),
     "JournalWriter.hpp",
+)
+expect_fail(
+    "frontend must not include session-internal TurnEngine or ContextCompiler",
+    rules.check_source_layering(
+        "src/frontend/cli/PrintMode.cpp",
+        '#include "pike/session/TurnEngine.hpp"\n'
+        '#include "pike/session/ContextCompiler.hpp"\n',
+    ),
+    "TurnEngine.hpp",
+)
+expect_fail(
+    "frontend_cli must not include ftxui or pike/tui",
+    rules.check_source_layering(
+        "src/frontend/cli/PrintMode.cpp",
+        '#include <ftxui/dom/elements.hpp>\n',
+    ),
+    "frontend_cli must not include",
+)
+expect_fail(
+    "frontend_tui must not include pike/cli",
+    rules.check_source_layering(
+        "src/frontend/tui/TuiApp.cpp",
+        '#include "pike/cli/CliApp.hpp"\n',
+    ),
+    "frontend_tui must not include",
 )
 
 # 4. Module dependency table sync (docs/module-dependencies.md)
