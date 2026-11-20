@@ -57,7 +57,9 @@ class ScopedEnv {
   ScopedEnv(const ScopedEnv&) = delete;
   ScopedEnv& operator=(const ScopedEnv&) = delete;
 
-  void Set(const std::string& value) { ::setenv(name_.c_str(), value.c_str(), 1); }
+  void Set(const std::string& value) {
+    ::setenv(name_.c_str(), value.c_str(), 1);
+  }
   void Unset() { ::unsetenv(name_.c_str()); }
 
  private:
@@ -74,7 +76,8 @@ std::string FixturePathForTest(std::string_view name) {
 void WriteFile(const std::string& path, std::string_view content) {
   std::FILE* file = std::fopen(path.c_str(), "wb");
   REQUIRE(file != nullptr);
-  REQUIRE(std::fwrite(content.data(), 1, content.size(), file) == content.size());
+  REQUIRE(std::fwrite(content.data(), 1, content.size(), file) ==
+          content.size());
   REQUIRE(std::fclose(file) == 0);
 }
 
@@ -131,7 +134,8 @@ TEST_CASE("MCP config: parses stdio servers with arguments and timeouts") {
         std::chrono::milliseconds{30000});
 }
 
-TEST_CASE("MCP config: the XDG location is discovered when no explicit path is set") {
+TEST_CASE(
+    "MCP config: the XDG location is discovered when no explicit path is set") {
   TempDir config_home;
   const std::string pike_dir = config_home.Path() + "/pike";
   REQUIRE(::mkdir(pike_dir.c_str(), 0755) == 0);
@@ -172,7 +176,8 @@ TEST_CASE("MCP config: malformed JSON is a parse error") {
   CHECK(config.error().code == pike::ErrorCode::kParseError);
 }
 
-TEST_CASE("MCP config: record_path opts a stdio server into transport recording") {
+TEST_CASE(
+    "MCP config: record_path opts a stdio server into transport recording") {
   const std::string text = R"({
     "servers": [
       {"name": "recorded", "command": "mcp-server-x",
@@ -189,8 +194,7 @@ TEST_CASE("MCP config: record_path opts a stdio server into transport recording"
   const auto config = pike::tools::LoadMcpConfig();
   REQUIRE(config.has_value());
   REQUIRE(config->servers.size() == 2);
-  CHECK(config->servers[0].stdio.record_path ==
-        "/tmp/recorded-session.jsonl");
+  CHECK(config->servers[0].stdio.record_path == "/tmp/recorded-session.jsonl");
   // An explicit empty record_path means disabled, like an absent one.
   CHECK(config->servers[1].stdio.record_path.empty());
 }
@@ -283,8 +287,7 @@ TEST_CASE("MCP config: parses Streamable-HTTP servers with OAuth endpoints") {
   CHECK(remote.http.oauth->resource == "https://mcp.example/mcp");
   CHECK(remote.http.oauth->authorize_timeout ==
         std::chrono::milliseconds{120000});
-  CHECK(remote.http.oauth->token_timeout ==
-        std::chrono::milliseconds{15000});
+  CHECK(remote.http.oauth->token_timeout == std::chrono::milliseconds{15000});
 
   const pike::tools::McpServerDefinition& local = config->servers[1];
   CHECK(local.transport == pike::tools::McpTransport::kStdio);

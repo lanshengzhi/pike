@@ -91,13 +91,7 @@ using namespace tool_wire;
 
 // ---- Built-in tool registry -------------------------------------------------
 
-enum class ToolKind : std::uint8_t {
-  kRead,
-  kWrite,
-  kEdit,
-  kBash,
-  kCodemode
-};
+enum class ToolKind : std::uint8_t { kRead, kWrite, kEdit, kBash, kCodemode };
 
 struct ToolSpec {
   std::string_view name;
@@ -137,14 +131,14 @@ struct ToolSpec {
 // describes reflected field i. Well-formedness is compile-time checked
 // (FieldTableLockedToStruct below).
 struct FieldMeta {
-  std::string_view key{};         // Wire key; must equal the reflected name.
-  std::string_view description{}; // Published description; non-empty when
+  std::string_view key{};          // Wire key; must equal the reflected name.
+  std::string_view description{};  // Published description; non-empty when
                                    // published.
   bool required{false};            // Listed in the schema's "required" array.
-  bool published{true};           // Legacy-only fields parse but stay
+  bool published{true};            // Legacy-only fields parse but stay
                                    // undeclared.
-  std::uint64_t minimum{0};       // Integer fields: "minimum"; must be > 0.
-  std::uint64_t min_items{0};     // Array fields: "minItems"; must be > 0.
+  std::uint64_t minimum{0};        // Integer fields: "minimum"; must be > 0.
+  std::uint64_t min_items{0};      // Array fields: "minItems"; must be > 0.
 };
 
 constexpr std::array<FieldMeta, 3> kReadFields{{
@@ -221,7 +215,7 @@ constexpr std::array<FieldMeta, 2> kCodemodeFields{{
      .required = true},
     {.key = "timeout_ms",
      .description = "Per-invocation wall-clock timeout ceiling in "
-                   "milliseconds.",
+                    "milliseconds.",
      .minimum = 1},
 }};
 
@@ -242,8 +236,7 @@ constexpr auto FieldTableFor() {
   } else if constexpr (std::same_as<W, CodemodeWire>) {
     return kCodemodeFields;
   } else {
-    static_assert(sizeof(W) == 0,
-                  "no schema field table for this wire struct");
+    static_assert(sizeof(W) == 0, "no schema field table for this wire struct");
   }
 }
 
@@ -270,8 +263,7 @@ struct IsWireIntegerField<std::optional<V>> : std::true_type {};
 template <typename T>
 struct IsWireStructArrayField : std::false_type {};
 template <typename E>
-struct IsWireStructArrayField<std::optional<std::vector<E>>>
-    : std::true_type {
+struct IsWireStructArrayField<std::optional<std::vector<E>>> : std::true_type {
   using Element = E;
 };
 
@@ -307,20 +299,34 @@ constexpr void AppendJsonString(auto& out, std::string_view text) {
   out.Append("\"");
   for (const char c : text) {
     switch (c) {
-      case '"': out.Append(R"(\")"); break;
-      case '\\': out.Append(R"(\\)"); break;
-      case '\b': out.Append(R"(\b)"); break;
-      case '\f': out.Append(R"(\f)"); break;
-      case '\n': out.Append(R"(\n)"); break;
-      case '\r': out.Append(R"(\r)"); break;
-      case '\t': out.Append(R"(\t)"); break;
+      case '"':
+        out.Append(R"(\")");
+        break;
+      case '\\':
+        out.Append(R"(\\)");
+        break;
+      case '\b':
+        out.Append(R"(\b)");
+        break;
+      case '\f':
+        out.Append(R"(\f)");
+        break;
+      case '\n':
+        out.Append(R"(\n)");
+        break;
+      case '\r':
+        out.Append(R"(\r)");
+        break;
+      case '\t':
+        out.Append(R"(\t)");
+        break;
       default: {
         const unsigned char code = static_cast<unsigned char>(c);
         if (code >= 0x20) {
           out.Append(std::string_view{&c, 1});
         } else {
-          const char escape[6] = {'\\', 'u', '0', '0', HexDigit(code >> 4),
-                                  HexDigit(code & 0xF)};
+          const char escape[6] = {
+              '\\', 'u', '0', '0', HexDigit(code >> 4), HexDigit(code & 0xF)};
           out.Append(std::string_view{escape, 6});
         }
       }
@@ -371,8 +377,7 @@ constexpr void EmitFieldSchema(auto& out) {
     EmitObjectSchema<typename IsWireStructArrayField<Field>::Element>(out);
     out.Append("}");
   } else {
-    static_assert(sizeof(W) == 0,
-                  "wire field type has no JSON Schema mapping");
+    static_assert(sizeof(W) == 0, "wire field type has no JSON Schema mapping");
   }
 }
 
@@ -518,25 +523,26 @@ struct SchemaTextFor {
 // same shape the old hand-written literals held.
 constexpr const auto& kReadSchemaText = SchemaTextFor<ReadWire>::value;
 constexpr std::string_view kReadSchema{kReadSchemaText.chars.data(),
-                                        kReadSchemaText.length};
+                                       kReadSchemaText.length};
 constexpr const auto& kWriteSchemaText = SchemaTextFor<WriteWire>::value;
 constexpr std::string_view kWriteSchema{kWriteSchemaText.chars.data(),
-                                          kWriteSchemaText.length};
+                                        kWriteSchemaText.length};
 constexpr const auto& kEditSchemaText = SchemaTextFor<EditWire>::value;
 constexpr std::string_view kEditSchema{kEditSchemaText.chars.data(),
-                                        kEditSchemaText.length};
+                                       kEditSchemaText.length};
 constexpr const auto& kBashSchemaText = SchemaTextFor<BashWire>::value;
 constexpr std::string_view kBashSchema{kBashSchemaText.chars.data(),
-                                        kBashSchemaText.length};
+                                       kBashSchemaText.length};
 constexpr const auto& kCodemodeSchemaText = SchemaTextFor<CodemodeWire>::value;
-constexpr std::string_view kCodemodeSchema{
-    kCodemodeSchemaText.chars.data(), kCodemodeSchemaText.length};
+constexpr std::string_view kCodemodeSchema{kCodemodeSchemaText.chars.data(),
+                                           kCodemodeSchemaText.length};
 
 constexpr ToolSpec kToolSpecs[] = {
     ToolSpec{.name = "read",
              .kind = ToolKind::kRead,
              .read_only = true,
-             .description = "Read a workspace file, optionally by line offset and limit.",
+             .description =
+                 "Read a workspace file, optionally by line offset and limit.",
              .parameters_schema = kReadSchema},
     ToolSpec{.name = "write",
              .kind = ToolKind::kWrite,
@@ -545,17 +551,20 @@ constexpr ToolSpec kToolSpecs[] = {
                  "Write content to a workspace file, creating missing parent "
                  "directories and overwriting an existing file.",
              .parameters_schema = kWriteSchema},
-    ToolSpec{.name = "edit",
-             .kind = ToolKind::kEdit,
-             .read_only = false,
-             .description =
-                 "Edit a workspace file with one or more unique, non-overlapping "
-                 "exact-text replacements, all matched against the original content.",
-             .parameters_schema = kEditSchema},
+    ToolSpec{
+        .name = "edit",
+        .kind = ToolKind::kEdit,
+        .read_only = false,
+        .description =
+            "Edit a workspace file with one or more unique, non-overlapping "
+            "exact-text replacements, all matched against the original "
+            "content.",
+        .parameters_schema = kEditSchema},
     ToolSpec{.name = "bash",
              .kind = ToolKind::kBash,
              .read_only = false,
-             .description = "Execute a shell command asynchronously inside the workspace.",
+             .description =
+                 "Execute a shell command asynchronously inside the workspace.",
              .parameters_schema = kBashSchema},
     ToolSpec{.name = "codemode",
              .kind = ToolKind::kCodemode,
@@ -575,7 +584,6 @@ const ToolSpec* FindTool(std::string_view name) {
   }
   return nullptr;
 }
-
 
 struct ReadArgs {
   std::string path{};
@@ -604,10 +612,11 @@ struct CodemodeArgs {
 };
 
 template <typename T>
-pike::Result<T> ParseArguments(std::string_view tool, std::string_view arguments) {
+pike::Result<T> ParseArguments(std::string_view tool,
+                               std::string_view arguments) {
   T parsed{};
-  const auto ec = glz::read<glz::opts{.error_on_unknown_keys = true}>(
-      parsed, arguments);
+  const auto ec =
+      glz::read<glz::opts{.error_on_unknown_keys = true}>(parsed, arguments);
   if (ec) {
     return pike::Fail(
         pike::ErrorCode::kToolValidationFailed,
@@ -619,10 +628,10 @@ pike::Result<T> ParseArguments(std::string_view tool, std::string_view arguments
 }
 
 pike::Error MissingRequired(std::string_view tool, std::string_view field) {
-  return pike::MakeError(
-      pike::ErrorCode::kToolValidationFailed,
-      std::string{tool} + ": missing required string field '" +
-          std::string{field} + "'");
+  return pike::MakeError(pike::ErrorCode::kToolValidationFailed,
+                         std::string{tool} +
+                             ": missing required string field '" +
+                             std::string{field} + "'");
 }
 
 // Normalizes the supported `edits` array or a complete legacy single-edit
@@ -636,10 +645,10 @@ pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
   const bool has_legacy_snake =
       wire.old_text.has_value() || wire.new_text.has_value();
   if (wire.edits.has_value() && (has_legacy_camel || has_legacy_snake)) {
-    return pike::Fail(
-        pike::ErrorCode::kToolValidationFailed,
-        "edit: 'edits' cannot be combined with legacy top-level oldText/newText "
-        "fields");
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "edit: 'edits' cannot be combined with legacy top-level "
+                      "oldText/newText "
+                      "fields");
   }
 
   std::vector<EditPair> edits;
@@ -649,19 +658,19 @@ pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
       EditPairWire& entry = (*wire.edits)[i];
       const std::string label = "edits[" + std::to_string(i) + "]";
       if (!entry.oldText.has_value()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "edit: " + label +
-                              ": missing required string field 'oldText'");
+        return pike::Fail(
+            pike::ErrorCode::kToolValidationFailed,
+            "edit: " + label + ": missing required string field 'oldText'");
       }
       if (!entry.newText.has_value()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "edit: " + label +
-                              ": missing required string field 'newText'");
+        return pike::Fail(
+            pike::ErrorCode::kToolValidationFailed,
+            "edit: " + label + ": missing required string field 'newText'");
       }
       if (entry.oldText->empty()) {
-        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                          "edit: " + label +
-                              ".oldText must be a non-empty string");
+        return pike::Fail(
+            pike::ErrorCode::kToolValidationFailed,
+            "edit: " + label + ".oldText must be a non-empty string");
       }
       edits.push_back(EditPair{.old_text = std::move(*entry.oldText),
                                .new_text = std::move(*entry.newText)});
@@ -715,7 +724,8 @@ pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
   return edits;
 }
 
-// ---- Filesystem helpers ------------------------------------------------------
+// ---- Filesystem helpers
+// ------------------------------------------------------
 
 std::string ParentPath(std::string_view absolute) {
   if (absolute.empty() || absolute == "/") {
@@ -742,8 +752,7 @@ bool IsWithinRoot(std::string_view path, std::string_view root) {
   if (path == root) {
     return true;
   }
-  return path.size() > root.size() &&
-         path.compare(0, root.size(), root) == 0 &&
+  return path.size() > root.size() && path.compare(0, root.size(), root) == 0 &&
          path[root.size()] == '/';
 }
 
@@ -778,14 +787,14 @@ pike::Error TargetChanged(std::string_view action, std::string_view path) {
 // prove it opened the same inode. A missing target is allowed for write.
 pike::Result<std::optional<FileIdentity>> AuthorizeFileTarget(
     const std::string& resolved, std::string_view display_path) {
-  struct stat st {};
+  struct stat st{};
   if (::lstat(resolved.c_str(), &st) != 0) {
     if (errno == ENOENT) {
       return std::optional<FileIdentity>{};
     }
     return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot stat '" + std::string{display_path} + "': " +
-                          std::strerror(errno));
+                      "cannot stat '" + std::string{display_path} +
+                          "': " + std::strerror(errno));
   }
   if (!S_ISREG(st.st_mode)) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
@@ -808,19 +817,19 @@ pike::Result<int> OpenRegularFile(
   // symlinks with a structured error instead of entering the reactor (where a
   // non-blocking read of, say, a FIFO with a live writer can spin 0ms timers
   // forever).
-  struct stat st {};
+  struct stat st{};
   if (::lstat(path.c_str(), &st) != 0) {
     return pike::Fail(pike::ErrorCode::kNotFound,
-                      "cannot open '" + std::string{display_path} + "': " +
-                          std::strerror(errno));
+                      "cannot open '" + std::string{display_path} +
+                          "': " + std::strerror(errno));
   }
   if (!S_ISREG(st.st_mode)) {
     if (expected_identity.has_value()) {
       return std::unexpected(TargetChanged("open", display_path));
     }
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "cannot open '" + std::string{display_path} +
-                          "': not a regular file");
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "cannot open '" + std::string{display_path} + "': not a regular file");
   }
   if (expected_identity.has_value() &&
       !MatchesIdentity(st, *expected_identity)) {
@@ -833,24 +842,24 @@ pike::Result<int> OpenRegularFile(
       return std::unexpected(TargetChanged("open", display_path));
     }
     return pike::Fail(pike::ErrorCode::kNotFound,
-                      "cannot open '" + std::string{display_path} + "': " +
-                          std::strerror(errno));
+                      "cannot open '" + std::string{display_path} +
+                          "': " + std::strerror(errno));
   }
   // fstat() after open closes the stat/open race: the path could have been
   // swapped for a special file or another regular file between the two calls.
-  struct stat opened {};
+  struct stat opened{};
   if (::fstat(fd, &opened) != 0) {
     const int saved = errno;
     ::close(fd);
     return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot stat '" + std::string{display_path} + "': " +
-                          std::strerror(saved));
+                      "cannot stat '" + std::string{display_path} +
+                          "': " + std::strerror(saved));
   }
   if (!S_ISREG(opened.st_mode)) {
     ::close(fd);
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "cannot open '" + std::string{display_path} +
-                          "': not a regular file");
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "cannot open '" + std::string{display_path} + "': not a regular file");
   }
   if (!MatchesIdentity(opened, IdentityOf(st))) {
     ::close(fd);
@@ -909,8 +918,7 @@ pike::Result<FileSnapshot> ReadWholeFile(
     return pike::Fail(pike::ErrorCode::kToolExecutionFailed,
                       "file '" + path + "' exceeds the readable size limit");
   }
-  return FileSnapshot{.data = std::move(data),
-                      .identity = opened_identity};
+  return FileSnapshot{.data = std::move(data), .identity = opened_identity};
 }
 
 // Write a regular file without ever blocking the reactor on a special target.
@@ -922,7 +930,7 @@ pike::Result<FileSnapshot> ReadWholeFile(
 pike::Status WriteWholeFile(const std::string& path, std::string_view content,
                             mode_t mode,
                             std::optional<FileIdentity> expected_identity) {
-  struct stat before {};
+  struct stat before{};
   bool found_regular = false;
   FileIdentity before_identity{};
   if (::lstat(path.c_str(), &before) == 0) {
@@ -947,9 +955,9 @@ pike::Status WriteWholeFile(const std::string& path, std::string_view content,
     return std::unexpected(TargetChanged("write", path));
   }
 
-  const int fd = ::open(
-      path.c_str(),
-      O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, mode);
+  const int fd =
+      ::open(path.c_str(),
+             O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, mode);
   if (fd < 0) {
     if (errno == ELOOP) {
       return std::unexpected(TargetChanged("write", path));
@@ -958,13 +966,13 @@ pike::Status WriteWholeFile(const std::string& path, std::string_view content,
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
                         "cannot write '" + path + "': not a regular file");
     }
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot open '" + path + "' for writing: " +
-                          std::strerror(errno));
+    return pike::Fail(
+        pike::ErrorCode::kIoError,
+        "cannot open '" + path + "' for writing: " + std::strerror(errno));
   }
   // fstat() after open closes the stat/open race: a path swapped for a FIFO or
   // another regular file is rejected before truncation.
-  struct stat opened {};
+  struct stat opened{};
   if (::fstat(fd, &opened) != 0) {
     const int saved = errno;
     ::close(fd);
@@ -995,9 +1003,9 @@ pike::Status WriteWholeFile(const std::string& path, std::string_view content,
   if (::ftruncate(fd, 0) != 0) {
     const int saved = errno;
     ::close(fd);
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot truncate '" + path + "': " +
-                          std::strerror(saved));
+    return pike::Fail(
+        pike::ErrorCode::kIoError,
+        "cannot truncate '" + path + "': " + std::strerror(saved));
   }
   std::size_t written = 0;
   while (written < content.size()) {
@@ -1035,15 +1043,15 @@ pike::Status CreateParentDirs(const std::string& path) {
     }
     const std::string partial = prefix.substr(0, i);
     if (::mkdir(partial.c_str(), 0755) != 0 && errno != EEXIST) {
-      return pike::Fail(pike::ErrorCode::kIoError,
-                        "cannot create directory '" + partial + "': " +
-                            std::strerror(errno));
+      return pike::Fail(
+          pike::ErrorCode::kIoError,
+          "cannot create directory '" + partial + "': " + std::strerror(errno));
     }
   }
   if (::mkdir(prefix.c_str(), 0755) != 0 && errno != EEXIST) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "cannot create directory '" + prefix + "': " +
-                          std::strerror(errno));
+    return pike::Fail(
+        pike::ErrorCode::kIoError,
+        "cannot create directory '" + prefix + "': " + std::strerror(errno));
   }
   return pike::Ok();
 }
@@ -1059,8 +1067,7 @@ struct ValidatedCall {
   ToolCallRequest request;
   const ToolSpec* spec;  // nullptr for a dynamic tool.
   const DynamicEntry* dynamic{nullptr};
-  std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, CodemodeArgs>
-      args;
+  std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, CodemodeArgs> args;
   std::string resolved_path{};  // File tools: workspace-absolute target.
   // File tools: identity of the regular target observed during Authorize.
   // Executors compare it with the opened descriptor before reading/writing.
@@ -1120,8 +1127,7 @@ std::string SelectReadLines(const std::string& data, const ReadArgs& args) {
 ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
                         const std::string& resolved, std::size_t max_read_bytes,
                         std::optional<FileIdentity> authorized_identity) {
-  auto snapshot =
-      ReadWholeFile(resolved, max_read_bytes, authorized_identity);
+  auto snapshot = ReadWholeFile(resolved, max_read_bytes, authorized_identity);
   if (!snapshot.has_value()) {
     return FailOutcome(request, std::move(snapshot.error()));
   }
@@ -1166,10 +1172,10 @@ void ExecuteReadGroup(
   };
 
   std::function<void(const std::shared_ptr<ReadTask>&)> advance;
-  const auto schedule_next = [&loop, &advance](
-                                 const std::shared_ptr<ReadTask>& task) {
-    task->timer = loop.ScheduleTimerAfter(
-        pike::EventLoop::Milliseconds{0}, [&advance, task] { advance(task); });
+  const auto schedule_next = [&loop,
+                              &advance](const std::shared_ptr<ReadTask>& task) {
+    task->timer = loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{0},
+                                          [&advance, task] { advance(task); });
   };
 
   const auto finish = [&](const std::shared_ptr<ReadTask>& task) {
@@ -1184,14 +1190,13 @@ void ExecuteReadGroup(
     const ValidatedCall& call = *task->call;
     const ReadArgs& args = std::get<ReadArgs>(call.args);
     if (task->error.has_value()) {
-      outcomes[task->outcome_index] =
-          FailOutcome(call.request, *task->error);
+      outcomes[task->outcome_index] = FailOutcome(call.request, *task->error);
     } else if (task->truncated) {
-      outcomes[task->outcome_index] = FailOutcome(
-          call.request,
-          pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                          "file '" + args.path +
-                              "' exceeds the readable size limit"));
+      outcomes[task->outcome_index] =
+          FailOutcome(call.request,
+                      pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                                      "file '" + args.path +
+                                          "' exceeds the readable size limit"));
     } else {
       outcomes[task->outcome_index] =
           OkOutcome(call.request, SelectReadLines(task->data, args));
@@ -1223,10 +1228,9 @@ void ExecuteReadGroup(
         schedule_next(task);
         return;
       }
-      task->error =
-          pike::MakeError(pike::ErrorCode::kIoError,
-                          "cannot read '" + args.path +
-                              "': " + std::strerror(errno));
+      task->error = pike::MakeError(
+          pike::ErrorCode::kIoError,
+          "cannot read '" + args.path + "': " + std::strerror(errno));
       finish(task);
       return;
     }
@@ -1262,8 +1266,7 @@ void ExecuteReadGroup(
     const ReadArgs& args = std::get<ReadArgs>(task->call->args);
     notify(task->call->request, ToolPipeline::ExecutionPhase::kStarted);
     const pike::Result<int> opened = OpenRegularFile(
-        task->call->resolved_path, args.path,
-        task->call->authorized_identity);
+        task->call->resolved_path, args.path, task->call->authorized_identity);
     if (!opened.has_value()) {
       task->error = opened.error();
       finish(task);
@@ -1276,8 +1279,8 @@ void ExecuteReadGroup(
   if (remaining == 0) {
     loop.Complete(group);
   }
-  const pike::Status pumped = loop.RunUntil(
-      group, pike::EventLoop::Now() + std::chrono::seconds{30});
+  const pike::Status pumped =
+      loop.RunUntil(group, pike::EventLoop::Now() + std::chrono::seconds{30});
   if (!pumped.has_value()) {
     for (const auto& task : tasks) {
       if (task->done) {
@@ -1317,8 +1320,7 @@ ToolOutcome ExecuteWrite(const ToolCallRequest& request, const WriteArgs& args,
 ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
                         const std::string& resolved, std::size_t max_read_bytes,
                         std::optional<FileIdentity> authorized_identity) {
-  auto snapshot =
-      ReadWholeFile(resolved, max_read_bytes, authorized_identity);
+  auto snapshot = ReadWholeFile(resolved, max_read_bytes, authorized_identity);
   if (!snapshot.has_value()) {
     return FailOutcome(request, std::move(snapshot.error()));
   }
@@ -1361,23 +1363,21 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
           request,
           pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
                           "edit: " + label + " matched " +
-                              std::to_string(occurrences) +
-                              " locations in '" + args.path +
-                              "' (must match exactly 1)"),
+                              std::to_string(occurrences) + " locations in '" +
+                              args.path + "' (must match exactly 1)"),
           label + " must match exactly one location");
     }
     matches.push_back(Match{.index = first,
-                             .length = edit.old_text.size(),
-                             .edit_index = i,
-                             .edit = &edit});
+                            .length = edit.old_text.size(),
+                            .edit_index = i,
+                            .edit = &edit});
   }
 
   // Reject overlapping or nested ranges before any write. Sorting by start
   // makes adjacent range comparisons sufficient.
-  std::sort(matches.begin(), matches.end(),
-            [](const Match& lhs, const Match& rhs) {
-              return lhs.index < rhs.index;
-            });
+  std::sort(
+      matches.begin(), matches.end(),
+      [](const Match& lhs, const Match& rhs) { return lhs.index < rhs.index; });
   for (std::size_t i = 1; i < matches.size(); ++i) {
     const Match& previous = matches[i - 1];
     const Match& current = matches[i];
@@ -1431,11 +1431,12 @@ ToolOutcome BashOutcome(const ToolCallRequest& request,
       if (final.exit_code == 0) {
         return OkOutcome(request, std::move(content));
       }
-      return FailOutcome(request,
-                         pike::MakeError(pike::ErrorCode::kSubprocessFailed,
-                                         "bash: command exited with exit_code=" +
-                                             std::to_string(final.exit_code)),
-                         std::move(content));
+      return FailOutcome(
+          request,
+          pike::MakeError(pike::ErrorCode::kSubprocessFailed,
+                          "bash: command exited with exit_code=" +
+                              std::to_string(final.exit_code)),
+          std::move(content));
     case pike::ProcDriver::ExitReason::kSignaled:
       return FailOutcome(request,
                          pike::MakeError(pike::ErrorCode::kSubprocessFailed,
@@ -1443,20 +1444,21 @@ ToolOutcome BashOutcome(const ToolCallRequest& request,
                                              std::to_string(final.term_signal)),
                          std::move(content));
     case pike::ProcDriver::ExitReason::kTimeout:
-      return FailOutcome(request,
-                         pike::MakeError(pike::ErrorCode::kTimeout,
-                                         "bash: command timed out after " +
-                                             std::to_string(timeout.count()) + "ms"),
-                         std::move(content));
+      return FailOutcome(
+          request,
+          pike::MakeError(pike::ErrorCode::kTimeout,
+                          "bash: command timed out after " +
+                              std::to_string(timeout.count()) + "ms"),
+          std::move(content));
     case pike::ProcDriver::ExitReason::kCancelled:
       // Interrupted in flight: the call records an aborted result with pi's
       // "Operation aborted" (pi agent-loop.ts:626) and keeps the partial
       // output in the content, so no call is left without a result and the
       // record persists like any other tool outcome (ADR-0007).
-      return FailOutcome(request,
-                         pike::MakeError(pike::ErrorCode::kCancelled,
-                                         "Operation aborted"),
-                         std::move(content));
+      return FailOutcome(
+          request,
+          pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"),
+          std::move(content));
   }
   return FailOutcome(request, pike::MakeError(pike::ErrorCode::kInternal,
                                               "bash: unreachable exit reason"));
@@ -1465,49 +1467,49 @@ ToolOutcome BashOutcome(const ToolCallRequest& request,
 pike::EventLoop::Milliseconds BashTimeout(const BashArgs& args,
                                           const ToolPipeline::Config& config) {
   return args.timeout_ms.has_value()
-             ? pike::EventLoop::Milliseconds{
-                   static_cast<int64_t>(*args.timeout_ms)}
+             ? pike::EventLoop::Milliseconds{static_cast<int64_t>(
+                   *args.timeout_ms)}
              : config.bash_default_timeout;
 }
 
 ToolOutcome ExecuteBash(const ToolCallRequest& request, const BashArgs& args,
-                        const ToolPipeline::Config& config, pike::ProcDriver& procs,
-                        pike::EventLoop& loop) {
+                        const ToolPipeline::Config& config,
+                        pike::ProcDriver& procs, pike::EventLoop& loop) {
   using pike::EventLoop;
   const EventLoop::Milliseconds timeout = BashTimeout(args, config);
 
   pike::ProcDriver::Outcome final{};
-  const auto spawned =
-      procs.Spawn({"/bin/sh", "-c", args.command},
-                  pike::ProcDriver::SpawnConfig{
-                      .max_output_bytes = config.max_output_bytes,
-                      .deadline = EventLoop::Now() + timeout,
-                      .working_directory = config.workspace_root,
-                  },
-                  [&config, &request](pike::ProcDriver::Stream stream,
-                                      std::string_view data) {
-                    if (config.output_observer) {
-                      config.output_observer(ToolOutputChunk{
-                          .tool_call_id = request.id,
-                          .tool_name = request.name,
-                          .stream = stream == pike::ProcDriver::Stream::kStdout
-                                        ? ToolOutputStream::kStdout
-                                        : ToolOutputStream::kStderr,
-                          .text = std::string{data},
-                      });
-                    }
-                  },
-                  [&final](pike::OpId, const pike::ProcDriver::Outcome& outcome) {
-                    final = outcome;
-                  });
+  const auto spawned = procs.Spawn(
+      {"/bin/sh", "-c", args.command},
+      pike::ProcDriver::SpawnConfig{
+          .max_output_bytes = config.max_output_bytes,
+          .deadline = EventLoop::Now() + timeout,
+          .working_directory = config.workspace_root,
+      },
+      [&config, &request](pike::ProcDriver::Stream stream,
+                          std::string_view data) {
+        if (config.output_observer) {
+          config.output_observer(ToolOutputChunk{
+              .tool_call_id = request.id,
+              .tool_name = request.name,
+              .stream = stream == pike::ProcDriver::Stream::kStdout
+                            ? ToolOutputStream::kStdout
+                            : ToolOutputStream::kStderr,
+              .text = std::string{data},
+          });
+        }
+      },
+      [&final](pike::OpId, const pike::ProcDriver::Outcome& outcome) {
+        final = outcome;
+      });
   if (!spawned.has_value()) {
     return FailOutcome(request, spawned.error());
   }
   // Pump the reactor until the child is reaped. The driver enforces the
   // deadline itself (SIGKILL on the process group); the pump deadline is a
   // larger bound that should only fire on reactor malfunction.
-  const pike::Status pump = loop.RunUntil(*spawned, EventLoop::Now() + timeout +
-                                                      std::chrono::seconds(30));
+  const pike::Status pump = loop.RunUntil(
+      *spawned, EventLoop::Now() + timeout + std::chrono::seconds(30));
   if (!pump.has_value()) {
     return FailOutcome(request, pump.error());
   }
@@ -1566,11 +1568,12 @@ struct ToolPipeline::Impl {
     CodemodeSandboxConfig sandbox_config;
     sandbox_config.memory_limit_bytes = config.codemode_memory_limit_bytes;
     sandbox_config.wall_clock_timeout = config.codemode_default_timeout;
-    sandbox_config.host_invoker =
-        [this](const CodemodeHostCall& call, CodemodeHostCallback complete) {
-          return StartHostCall(call, std::move(complete));
-        };
-    sandbox = std::make_unique<CodemodeSandbox>(loop, std::move(sandbox_config));
+    sandbox_config.host_invoker = [this](const CodemodeHostCall& call,
+                                         CodemodeHostCallback complete) {
+      return StartHostCall(call, std::move(complete));
+    };
+    sandbox =
+        std::make_unique<CodemodeSandbox>(loop, std::move(sandbox_config));
   }
 
   // Resolve a tool-supplied path against the workspace with POSIX symlink
@@ -1618,7 +1621,7 @@ struct ToolPipeline::Impl {
       }
 
       const std::string next = JoinPath(current, component);
-      struct stat st {};
+      struct stat st{};
       if (::lstat(next.c_str(), &st) == 0) {
         if (S_ISLNK(st.st_mode)) {
           char resolved[PATH_MAX];
@@ -1676,9 +1679,9 @@ struct ToolPipeline::Impl {
       // per-tool schema is the remote server's business (MCP tools/call
       // validates it), but a non-object payload is already invalid here.
       const std::string empty_object = "{}";
-      const std::string_view arguments =
-          call.arguments.empty() ? std::string_view{empty_object}
-                                 : std::string_view{call.arguments};
+      const std::string_view arguments = call.arguments.empty()
+                                             ? std::string_view{empty_object}
+                                             : std::string_view{call.arguments};
       glz::generic document{};
       if (const auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(
               document, arguments);
@@ -1749,9 +1752,10 @@ struct ToolPipeline::Impl {
           return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                             "edit: path must be a non-empty string");
         }
-        PIKE_ASSIGN_OR_RETURN(std::vector<EditPair> edits, NormalizeEdits(wire));
-        validated.args = EditArgs{.path = std::move(*wire.path),
-                                  .edits = std::move(edits)};
+        PIKE_ASSIGN_OR_RETURN(std::vector<EditPair> edits,
+                              NormalizeEdits(wire));
+        validated.args =
+            EditArgs{.path = std::move(*wire.path), .edits = std::move(edits)};
         break;
       }
       case ToolKind::kBash: {
@@ -1773,8 +1777,8 @@ struct ToolPipeline::Impl {
         break;
       }
       case ToolKind::kCodemode: {
-        PIKE_ASSIGN_OR_RETURN(
-            auto wire, (ParseArguments<CodemodeWire>(call.name, call.arguments)));
+        PIKE_ASSIGN_OR_RETURN(auto wire, (ParseArguments<CodemodeWire>(
+                                             call.name, call.arguments)));
         if (!wire.script.has_value()) {
           return std::unexpected(MissingRequired(call.name, "script"));
         }
@@ -1800,10 +1804,9 @@ struct ToolPipeline::Impl {
       // returns model-facing content or a structured failure.
       if (call.dynamic == nullptr) {
         return FailOutcome(
-            call.request,
-            pike::MakeError(pike::ErrorCode::kInternal,
-                            "dynamic tool '" + call.request.name +
-                                "' has no registry entry"));
+            call.request, pike::MakeError(pike::ErrorCode::kInternal,
+                                          "dynamic tool '" + call.request.name +
+                                              "' has no registry entry"));
       }
       pike::Result<std::string> result = call.dynamic->handler(call.request);
       if (!result.has_value()) {
@@ -1830,9 +1833,8 @@ struct ToolPipeline::Impl {
         return ExecuteCodemode(call.request, std::get<CodemodeArgs>(call.args),
                                config, *sandbox);
     }
-    return FailOutcome(
-        call.request,
-        pike::MakeError(pike::ErrorCode::kInternal, "unreachable tool kind"));
+    return FailOutcome(call.request, pike::MakeError(pike::ErrorCode::kInternal,
+                                                     "unreachable tool kind"));
   }
 
   // ---- Codemode host-call scheduling ----
@@ -2006,9 +2008,8 @@ struct ToolPipeline::Impl {
   CodemodeHostOperation StartHostCall(const CodemodeHostCall& call,
                                       CodemodeHostCallback complete) {
     const auto reject = [&complete](pike::Error error) {
-      complete(CodemodeHostOutcome{.success = false,
-                                   .content = {},
-                                   .error = std::move(error)});
+      complete(CodemodeHostOutcome{
+          .success = false, .content = {}, .error = std::move(error)});
       return CodemodeHostOperation{};
     };
     if (config_error.has_value()) {
@@ -2096,9 +2097,7 @@ void ToolPipeline::SetOutputObserver(OutputObserver observer) {
   impl_->config.output_observer = std::move(observer);
 }
 
-std::size_t ToolPipeline::CancelActive() {
-  return impl_->procs.CancelAll();
-}
+std::size_t ToolPipeline::CancelActive() { return impl_->procs.CancelAll(); }
 
 std::vector<pike::ai::ToolSchema> ToolPipeline::ToolSchemas() const {
   std::vector<pike::ai::ToolSchema> schemas;
@@ -2132,8 +2131,8 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
                     "' conflicts with a built-in tool");
   }
   if (impl_->FindDynamic(tool.schema.name) != nullptr) {
-    return Fail(ErrorCode::kAlreadyExists,
-                "dynamic tool '" + tool.schema.name + "' is already registered");
+    return Fail(ErrorCode::kAlreadyExists, "dynamic tool '" + tool.schema.name +
+                                               "' is already registered");
   }
   if (tool.schema.parameters_json.empty()) {
     tool.schema.parameters_json = R"({"type":"object"})";
@@ -2160,8 +2159,8 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
 }
 
 bool ToolPipeline::UnregisterTool(std::string_view name) {
-  for (auto it = impl_->dynamic_tools.begin();
-       it != impl_->dynamic_tools.end(); ++it) {
+  for (auto it = impl_->dynamic_tools.begin(); it != impl_->dynamic_tools.end();
+       ++it) {
     if ((*it)->schema.name == name) {
       impl_->dynamic_tools.erase(it);
       return true;
@@ -2174,7 +2173,8 @@ bool ToolPipeline::HasTool(std::string_view name) const {
   return FindTool(name) != nullptr || impl_->FindDynamic(name) != nullptr;
 }
 
-std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> calls) {
+std::vector<ToolOutcome> ToolPipeline::Execute(
+    std::span<const ToolCallRequest> calls) {
   std::vector<ToolOutcome> outcomes(calls.size());
   if (impl_->config_error.has_value()) {
     for (std::size_t i = 0; i < calls.size(); ++i) {
@@ -2242,13 +2242,14 @@ std::vector<ToolOutcome> ToolPipeline::Execute(std::span<const ToolCallRequest> 
     if (validated[i]->spec != nullptr && validated[i]->spec->read_only) {
       const std::size_t begin = i;
       while (i < calls.size() && validated[i].has_value() &&
-             validated[i]->spec != nullptr &&
-             validated[i]->spec->read_only) {
+             validated[i]->spec != nullptr && validated[i]->spec->read_only) {
         ++i;
       }
-      schedule.push_back(Step{.kind = StepKind::kReadGroup, .begin = begin, .end = i});
+      schedule.push_back(
+          Step{.kind = StepKind::kReadGroup, .begin = begin, .end = i});
     } else {
-      schedule.push_back(Step{.kind = StepKind::kSerial, .begin = i, .end = i + 1});
+      schedule.push_back(
+          Step{.kind = StepKind::kSerial, .begin = i, .end = i + 1});
       ++i;
     }
   }

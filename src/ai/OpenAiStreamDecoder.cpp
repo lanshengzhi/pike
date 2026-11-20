@@ -58,7 +58,7 @@ struct WireBody {
   std::optional<ChunkUsage> usage{};
 };
 
-}
+}  // namespace openai_stream_wire
 
 using namespace openai_stream_wire;
 
@@ -78,7 +78,8 @@ Result<FinishReason> MapFinishReason(std::string_view reason) {
     return FinishReason::kContentFilter;
   }
   return Fail(ErrorCode::kProtocolError,
-              std::string{"Unknown OpenAI finish_reason: '"} + std::string{reason} + "'");
+              std::string{"Unknown OpenAI finish_reason: '"} +
+                  std::string{reason} + "'");
 }
 
 ErrorCode MapErrorCode(std::string_view code, std::string_view type) {
@@ -131,11 +132,10 @@ Result<void> OpenAiStreamDecoder::FeedSseEvent(const SseParser::Event& event) {
   }
 
   if (body.error) {
-    Error err =
-        Fail(MapErrorCode(body.error->code.value_or(""),
-                          body.error->type.value_or("")),
-             body.error->message.value_or("upstream error"))
-            .WithPartialOutputEmitted(emitted_any_);
+    Error err = Fail(MapErrorCode(body.error->code.value_or(""),
+                                  body.error->type.value_or("")),
+                     body.error->message.value_or("upstream error"))
+                    .WithPartialOutputEmitted(emitted_any_);
     return std::unexpected(std::move(err));
   }
 
@@ -186,7 +186,8 @@ Result<void> OpenAiStreamDecoder::FeedSseEvent(const SseParser::Event& event) {
           if (!IsValidJson(pending.arguments)) {
             return Fail(ErrorCode::kParseError,
                         "Tool call '" + pending.name +
-                            "' arguments are not valid JSON: " + pending.arguments)
+                            "' arguments are not valid JSON: " +
+                            pending.arguments)
                 .WithPartialOutputEmitted(true);
           }
         }

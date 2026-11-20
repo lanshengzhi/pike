@@ -16,10 +16,10 @@ int main(int argc, char** argv) {
   std::string resume_session_id;
   std::string fork_record_id;
   std::vector<std::string> prompt_parts;
-  app.AddFlag("--print", "-p",
-              "Run prompts in text print mode and exit", &print_mode)
-      .AddOption("--resume", "", "SESSION_ID",
-                 "Resume a persisted session", &resume_session_id)
+  app.AddFlag("--print", "-p", "Run prompts in text print mode and exit",
+              &print_mode)
+      .AddOption("--resume", "", "SESSION_ID", "Resume a persisted session",
+                 &resume_session_id)
       .AddOption("--fork", "", "RECORD_ID",
                  "Fork from an earlier record of the resumed session",
                  &fork_record_id)

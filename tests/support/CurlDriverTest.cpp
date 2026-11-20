@@ -85,7 +85,9 @@ bool PumpUntil(EventLoop& loop, Predicate predicate,
 
 }  // namespace
 
-TEST_CASE("CurlDriver streams response headers and body incrementally over the reactor") {
+TEST_CASE(
+    "CurlDriver streams response headers and body incrementally over the "
+    "reactor") {
   EventLoop loop;
   const auto main_thread = std::this_thread::get_id();
   std::thread::id callback_thread{};
@@ -144,9 +146,9 @@ TEST_CASE("CurlDriver retains POST body until the transfer completes") {
   EventLoop loop;
   std::string received;
   LoopbackHttpServer server{loop, [&](std::string_view request) {
-    received.assign(request);
-    return HttpResponseScript{};
-  }};
+                              received.assign(request);
+                              return HttpResponseScript{};
+                            }};
   REQUIRE(server.ok());
   CurlDriver driver{loop};
   TransferLog log;
@@ -166,17 +168,18 @@ TEST_CASE("CurlDriver retains POST body until the transfer completes") {
 TEST_CASE("CurlDriver multiplexes concurrent transfers on one reactor") {
   EventLoop loop;
   std::vector<std::string> arrival;
-  LoopbackHttpServer server{
-      loop, [&](std::string_view request) {
-        const bool is_a = request.starts_with("GET /a ");
-        HttpResponseScript script;
-        script.headers = {{"Content-Type", "text/plain"}};
-        const std::string tag = is_a ? "a" : "b";
-        script.chunks = {tag + "-0", tag + "-1", tag + "-2"};
-        // a: 0,15,30 ms; b: 5,20,35 ms -> interleaved arrival order.
-        script.chunk_delays_ms = {is_a ? 0 : 5, 15, 15};
-        return script;
-      }};
+  LoopbackHttpServer server{loop, [&](std::string_view request) {
+                              const bool is_a = request.starts_with("GET /a ");
+                              HttpResponseScript script;
+                              script.headers = {{"Content-Type", "text/plain"}};
+                              const std::string tag = is_a ? "a" : "b";
+                              script.chunks = {tag + "-0", tag + "-1",
+                                               tag + "-2"};
+                              // a: 0,15,30 ms; b: 5,20,35 ms -> interleaved
+                              // arrival order.
+                              script.chunk_delays_ms = {is_a ? 0 : 5, 15, 15};
+                              return script;
+                            }};
   REQUIRE(server.ok());
   CurlDriver driver{loop};
 
@@ -193,12 +196,12 @@ TEST_CASE("CurlDriver multiplexes concurrent transfers on one reactor") {
     log_b.chunks.emplace_back(chunk);
   };
 
-  const auto op_a = driver.Start(
-      HttpRequest{.method = "GET", .url = server.BaseUrl() + "/a"},
-      std::move(handlers_a));
-  const auto op_b = driver.Start(
-      HttpRequest{.method = "GET", .url = server.BaseUrl() + "/b"},
-      std::move(handlers_b));
+  const auto op_a =
+      driver.Start(HttpRequest{.method = "GET", .url = server.BaseUrl() + "/a"},
+                   std::move(handlers_a));
+  const auto op_b =
+      driver.Start(HttpRequest{.method = "GET", .url = server.BaseUrl() + "/b"},
+                   std::move(handlers_b));
   REQUIRE(op_a.has_value());
   REQUIRE(op_b.has_value());
   CHECK(driver.InFlightCount() == 2);
@@ -225,14 +228,16 @@ TEST_CASE("CurlDriver multiplexes concurrent transfers on one reactor") {
   }
   CHECK(a_arrival == std::vector<std::string>{"a-0", "a-1", "a-2"});
   CHECK(b_arrival == std::vector<std::string>{"b-0", "b-1", "b-2"});
-  CHECK(arrival != std::vector<std::string>{"a-0", "a-1", "a-2",
-                                            "b-0", "b-1", "b-2"});
-  CHECK(arrival != std::vector<std::string>{"b-0", "b-1", "b-2",
-                                            "a-0", "a-1", "a-2"});
+  CHECK(arrival !=
+        std::vector<std::string>{"a-0", "a-1", "a-2", "b-0", "b-1", "b-2"});
+  CHECK(arrival !=
+        std::vector<std::string>{"b-0", "b-1", "b-2", "a-0", "a-1", "a-2"});
   CHECK(driver.InFlightCount() == 0);
 }
 
-TEST_CASE("CurlDriver reports final headers when the server sends an interim 100 Continue") {
+TEST_CASE(
+    "CurlDriver reports final headers when the server sends an interim 100 "
+    "Continue") {
   EventLoop loop;
   LoopbackHttpServer server{
       loop, [](std::string_view) {
@@ -248,22 +253,20 @@ TEST_CASE("CurlDriver reports final headers when the server sends an interim 100
   TransferLog log;
   int header_callbacks = 0;
   CurlDriver::Handlers handlers = LoggingHandlers(log);
-  handlers.on_headers =
-      [&log, &header_callbacks](long status,
-                                std::span<const HttpHeader> headers) {
-        ++header_callbacks;
-        log.status = status;
-        log.headers.assign(headers.begin(), headers.end());
-      };
+  handlers.on_headers = [&log, &header_callbacks](
+                            long status, std::span<const HttpHeader> headers) {
+    ++header_callbacks;
+    log.status = status;
+    log.headers.assign(headers.begin(), headers.end());
+  };
 
   // A POST body over libcurl's 1 KiB threshold also makes the real client
   // advertise Expect: 100-continue; the scripted interim block exercises the
   // header-callback path either way.
-  const auto op = driver.Start(
-      HttpRequest{.method = "POST",
-                  .url = server.BaseUrl(),
-                  .body = std::string(2048, 'q')},
-      std::move(handlers));
+  const auto op = driver.Start(HttpRequest{.method = "POST",
+                                           .url = server.BaseUrl(),
+                                           .body = std::string(2048, 'q')},
+                               std::move(handlers));
   REQUIRE(op.has_value());
   REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 5s).has_value());
 
@@ -297,11 +300,10 @@ TEST_CASE("CurlDriver per-request timeout aborts promptly and cleans up") {
 
   TransferLog log;
   const auto start = EventLoop::Now();
-  const auto op = driver.Start(
-      HttpRequest{.method = "GET",
-                  .url = server.BaseUrl() + "/hang",
-                  .total_timeout = 80ms},
-      LoggingHandlers(log));
+  const auto op = driver.Start(HttpRequest{.method = "GET",
+                                           .url = server.BaseUrl() + "/hang",
+                                           .total_timeout = 80ms},
+                               LoggingHandlers(log));
   REQUIRE(op.has_value());
 
   const pike::Status pump = loop.RunUntil(*op, EventLoop::Now() + 5s);
@@ -318,12 +320,11 @@ TEST_CASE("CurlDriver per-request timeout aborts promptly and cleans up") {
   // the driver keeps working afterwards.
   CHECK(PumpUntil(loop, [&] { return server.ConnectionCount() == 0; }, 5s));
 
-  LoopbackHttpServer server2{
-      loop, [](std::string_view) {
-        HttpResponseScript script;
-        script.chunks = {"after-timeout"};
-        return script;
-      }};
+  LoopbackHttpServer server2{loop, [](std::string_view) {
+                               HttpResponseScript script;
+                               script.chunks = {"after-timeout"};
+                               return script;
+                             }};
   REQUIRE(server2.ok());
   TransferLog second;
   const auto op2 = driver.Start(
@@ -335,12 +336,15 @@ TEST_CASE("CurlDriver per-request timeout aborts promptly and cleans up") {
   CHECK(JoinChunks(second.chunks) == "after-timeout");
 }
 
-TEST_CASE("CurlDriver destruction delivers on_complete exactly once for every in-flight transfer") {
+TEST_CASE(
+    "CurlDriver destruction delivers on_complete exactly once for every "
+    "in-flight transfer") {
   EventLoop loop;
   LoopbackHttpServer server{
       loop, [](std::string_view) {
         HttpResponseScript script;
-        script.hang = true;  // Accept, then stay silent: transfers never finish.
+        script.hang =
+            true;  // Accept, then stay silent: transfers never finish.
         return script;
       }};
   REQUIRE(server.ok());
@@ -354,20 +358,20 @@ TEST_CASE("CurlDriver destruction delivers on_complete exactly once for every in
     CurlDriver driver{loop};
     CurlDriver::Handlers handlers_a = LoggingHandlers(log_a);
     CurlDriver::Handlers handlers_b = LoggingHandlers(log_b);
-    handlers_a.on_complete =
-        [&log_a, &completions](OpId op, const HttpTransferResult& result) {
-          ++completions;
-          log_a.completed = true;
-          log_a.completed_op = op;
-          log_a.outcome = result;
-        };
-    handlers_b.on_complete =
-        [&log_b, &completions](OpId op, const HttpTransferResult& result) {
-          ++completions;
-          log_b.completed = true;
-          log_b.completed_op = op;
-          log_b.outcome = result;
-        };
+    handlers_a.on_complete = [&log_a, &completions](
+                                 OpId op, const HttpTransferResult& result) {
+      ++completions;
+      log_a.completed = true;
+      log_a.completed_op = op;
+      log_a.outcome = result;
+    };
+    handlers_b.on_complete = [&log_b, &completions](
+                                 OpId op, const HttpTransferResult& result) {
+      ++completions;
+      log_b.completed = true;
+      log_b.completed_op = op;
+      log_b.outcome = result;
+    };
     const auto started_a = driver.Start(
         HttpRequest{.method = "GET", .url = server.BaseUrl() + "/a"},
         std::move(handlers_a));

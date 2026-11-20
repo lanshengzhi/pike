@@ -15,7 +15,8 @@ int RunModelsCommand() {
     return 2;
   }
   if (catalog->models.empty()) {
-    std::fprintf(stderr, "Magpie has no chat models. Add a provider in magpie.\n");
+    std::fprintf(stderr,
+                 "Magpie has no chat models. Add a provider in magpie.\n");
     return 0;
   }
   for (const auto& model : catalog->models) {

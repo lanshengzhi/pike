@@ -55,12 +55,13 @@ std::string HeaderValue(const std::string& headers, std::string_view name) {
     return {};
   }
   pos += needle.size();
-  while (pos < headers.size() && (headers[pos] == ' ' || headers[pos] == '\t')) {
+  while (pos < headers.size() &&
+         (headers[pos] == ' ' || headers[pos] == '\t')) {
     ++pos;
   }
   const std::size_t end = headers.find("\r\n", pos);
-  return headers.substr(pos, end == std::string::npos ? std::string::npos
-                                                      : end - pos);
+  return headers.substr(
+      pos, end == std::string::npos ? std::string::npos : end - pos);
 }
 
 bool SendAll(int fd, std::string_view bytes) {
@@ -111,9 +112,8 @@ bool ReadRequest(int fd, Request& request) {
     }
   }
   request.headers = buffer.substr(0, header_end + 2);
-  const std::size_t content_length =
-      static_cast<std::size_t>(std::strtoul(
-          HeaderValue(request.headers, "content-length").c_str(), nullptr, 10));
+  const std::size_t content_length = static_cast<std::size_t>(std::strtoul(
+      HeaderValue(request.headers, "content-length").c_str(), nullptr, 10));
   std::string body = buffer.substr(header_end + 4);
   while (body.size() < content_length) {
     const ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
@@ -128,9 +128,9 @@ bool ReadRequest(int fd, Request& request) {
   const std::string_view line =
       std::string_view{request.headers}.substr(0, line_end);
   const std::size_t first = line.find(' ');
-  const std::size_t second =
-      first == std::string_view::npos ? std::string_view::npos
-                                      : line.find(' ', first + 1);
+  const std::size_t second = first == std::string_view::npos
+                                 ? std::string_view::npos
+                                 : line.find(' ', first + 1);
   if (first == std::string_view::npos || second == std::string_view::npos) {
     return false;
   }
@@ -228,7 +228,7 @@ std::string FormValue(std::string_view body, std::string_view key) {
     const std::size_t end = body.find('&', pos);
     const std::string_view entry =
         body.substr(pos, end == std::string_view::npos ? std::string_view::npos
-                                                      : end - pos);
+                                                       : end - pos);
     if (entry.starts_with(needle)) {
       return std::string{entry.substr(needle.size())};
     }
@@ -284,8 +284,9 @@ Response Handle(std::string_view mode, const Request& request) {
     }
     if (FormValue(request.body, "grant_type") != "refresh_token" ||
         FormValue(request.body, "refresh_token") != kRefreshToken) {
-      return Json(400, "Bad Request",
-                  R"({"error":"invalid_grant","error_description":"unknown refresh token"})");
+      return Json(
+          400, "Bad Request",
+          R"({"error":"invalid_grant","error_description":"unknown refresh token"})");
     }
     return Json(200, "OK",
                 R"({"access_token":")" + std::string{kFreshToken} +
@@ -294,9 +295,8 @@ Response Handle(std::string_view mode, const Request& request) {
                     R"(","expires_in":3600,"scope":"tools.read"})");
   }
 
-  if (mode == "refresh" &&
-      HeaderValue(request.headers, "authorization") !=
-          "Bearer " + std::string{kFreshToken}) {
+  if (mode == "refresh" && HeaderValue(request.headers, "authorization") !=
+                               "Bearer " + std::string{kFreshToken}) {
     Response unauthorized = Json(
         401, "Unauthorized",
         R"({"error":"invalid_token","error_description":"bearer required"})");
@@ -352,7 +352,9 @@ Response Handle(std::string_view mode, const Request& request) {
     sse.status_text = "OK";
     sse.content_type = "text/event-stream";
     sse.body =
-        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n"
+        "event: message\ndata: "
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/"
+        "progress\",\"params\":{\"progress\":1}}\n\n"
         "event: message\ndata: " +
         response + "\n\n";
     return sse;
@@ -367,8 +369,7 @@ Response Handle(std::string_view mode, const Request& request) {
 int main(int argc, char** argv) {
   const std::string mode = argc > 1 ? argv[1] : "normal";
 
-  const int listen_fd =
-      ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  const int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (listen_fd < 0) {
     return 1;
   }
@@ -389,7 +390,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   const std::string url =
-      "url=http://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/mcp\n";
+      "url=http://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) +
+      "/mcp\n";
   (void)WriteAll(STDOUT_FILENO, url);
 
   while (true) {

@@ -56,7 +56,7 @@ struct McpStdioClient::Impl {
       std::chrono::milliseconds timeout) {
     if (pending.has_value()) {
       return std::unexpected(peer.Error(McpErrorKind::kProtocolError,
-                                       "a request is already in flight"));
+                                        "a request is already in flight"));
     }
     pending.emplace(Pending{.id = id, .op = loop.CreateOp()});
     AppendOutbound(frame);
@@ -79,15 +79,15 @@ struct McpStdioClient::Impl {
         // not grow with every timed-out request (a no-op at the pump limit).
         loop.Complete(done->op);
         (void)loop.RunUntil(done->op, pike::EventLoop::Now());
-        return std::unexpected(peer.Error(
-            McpErrorKind::kTimeout,
-            std::format("request '{}' timed out after {}ms", method,
-                        timeout.count())));
+        return std::unexpected(
+            peer.Error(McpErrorKind::kTimeout,
+                       std::format("request '{}' timed out after {}ms", method,
+                                   timeout.count())));
       }
-      return std::unexpected(peer.Error(
-          McpErrorKind::kProtocolError,
-          std::format("reactor pump failed while awaiting '{}': {}",
-                      method, pump.error().message)));
+      return std::unexpected(
+          peer.Error(McpErrorKind::kProtocolError,
+                     std::format("reactor pump failed while awaiting '{}': {}",
+                                 method, pump.error().message)));
     }
     return std::unexpected(peer.Error(
         McpErrorKind::kProtocolError,
@@ -108,8 +108,7 @@ struct McpStdioClient::Impl {
     FlushOutbound();
     if (peer.Ended()) {
       return std::unexpected(peer.TerminalError().value_or(
-          peer.Error(McpErrorKind::kTransportClosed,
-                     "client already failed")));
+          peer.Error(McpErrorKind::kTransportClosed, "client already failed")));
     }
     return {};
   }
@@ -164,9 +163,9 @@ struct McpStdioClient::Impl {
     while (!outbound.empty()) {
       auto written = procs.WriteStdin(server_op, outbound);
       if (!written.has_value()) {
-        FailClient(peer.Error(McpErrorKind::kTransportClosed,
-                               "cannot write to server stdin: " +
-                                   written.error().message));
+        FailClient(peer.Error(
+            McpErrorKind::kTransportClosed,
+            "cannot write to server stdin: " + written.error().message));
         return;
       }
       if (*written == 0) {
@@ -275,9 +274,8 @@ struct McpStdioClient::Impl {
     if (peer.Ended()) {
       return;
     }
-    auto status = decoder.Feed(data, [this](McpIncoming&& frame) {
-      OnFrame(std::move(frame));
-    });
+    auto status = decoder.Feed(
+        data, [this](McpIncoming&& frame) { OnFrame(std::move(frame)); });
     if (!status.has_value()) {
       // kEnd policy: a frame that cannot be decoded ends the conversation.
       FailClient(peer.RejectIncoming(std::move(status.error())));
@@ -290,10 +288,10 @@ struct McpStdioClient::Impl {
                                         "MCP client is already started"));
     }
     if (!IsPortableMcpServerName(new_config.name)) {
-      return std::unexpected(peer.Error(
-          McpErrorKind::kProtocolError,
-          "MCP server name '" + new_config.name +
-              "' must match [A-Za-z0-9_-]{1,64}"));
+      return std::unexpected(
+          peer.Error(McpErrorKind::kProtocolError,
+                     "MCP server name '" + new_config.name +
+                         "' must match [A-Za-z0-9_-]{1,64}"));
     }
     if (new_config.argv.empty() || new_config.argv[0].empty()) {
       return std::unexpected(peer.Error(
@@ -301,7 +299,7 @@ struct McpStdioClient::Impl {
           "MCP server '" + new_config.name + "' has an empty command"));
     }
     auto valid_timeouts = ValidateMcpTimeouts(new_config.initialize_timeout,
-                                             new_config.request_timeout);
+                                              new_config.request_timeout);
     if (!valid_timeouts.has_value()) {
       return std::unexpected(std::move(valid_timeouts.error()));
     }
@@ -325,7 +323,8 @@ struct McpStdioClient::Impl {
     }
 
     ProcDriver::SpawnConfig spawn;
-    spawn.retain_output = false;  // Streaming coprocess: never cap frame delivery.
+    spawn.retain_output =
+        false;  // Streaming coprocess: never cap frame delivery.
     spawn.stdin_pipe = true;
     auto spawned = procs.Spawn(
         config.argv, spawn,
@@ -340,10 +339,10 @@ struct McpStdioClient::Impl {
           OnServerExit(op, outcome);
         });
     if (!spawned.has_value()) {
-      return std::unexpected(peer.Error(
-          McpErrorKind::kTransportClosed,
-          "failed to spawn MCP server '" + config.name +
-              "': " + spawned.error().message));
+      return std::unexpected(peer.Error(McpErrorKind::kTransportClosed,
+                                        "failed to spawn MCP server '" +
+                                            config.name +
+                                            "': " + spawned.error().message));
     }
     server_op = *spawned;
     // The process lives, so the conversation is admitted (initialize is
@@ -353,16 +352,16 @@ struct McpStdioClient::Impl {
     const pike::Status writable = procs.SetStdinWritableCallback(
         server_op, [this](pike::OpId) { FlushOutbound(); });
     if (!writable.has_value()) {
-      FailClient(peer.Error(McpErrorKind::kTransportClosed,
-                            "cannot register the server stdin: " +
-                                writable.error().message));
+      FailClient(peer.Error(
+          McpErrorKind::kTransportClosed,
+          "cannot register the server stdin: " + writable.error().message));
       return std::unexpected(*peer.TerminalError());
     }
 
     const McpExchange exchange = MakeExchange();
     const McpNotify notify = MakeNotify();
-    auto handshake = peer.InitializeHandshake(exchange, notify,
-                                              config.initialize_timeout);
+    auto handshake =
+        peer.InitializeHandshake(exchange, notify, config.initialize_timeout);
     if (!handshake.has_value()) {
       FailClient(std::move(handshake.error()));
       return std::unexpected(*peer.TerminalError());

@@ -69,8 +69,8 @@ class RecoveryPolicy {
   [[nodiscard]] const Config& config() const noexcept { return config_; }
 
  private:
-  [[nodiscard]] std::chrono::milliseconds DelayFor(
-      const pike::Error& error, std::uint32_t attempt) const;
+  [[nodiscard]] std::chrono::milliseconds DelayFor(const pike::Error& error,
+                                                   std::uint32_t attempt) const;
 
   Config config_{};
 };

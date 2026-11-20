@@ -146,9 +146,9 @@ std::string RenderRecord(const ConversationRecord& record,
 
 // Digest selection: keep the newest summarized records that fit, prefixing a
 // marker when older records were dropped.
-std::string BuildDigest(
-    std::span<const CompactionEntry> entries, std::size_t span_start,
-    std::size_t cut, const CompactionPlanner::Config& config) {
+std::string BuildDigest(std::span<const CompactionEntry> entries,
+                        std::size_t span_start, std::size_t cut,
+                        const CompactionPlanner::Config& config) {
   std::vector<std::string> rendered;
   rendered.reserve(cut - span_start);
   for (std::size_t i = span_start; i < cut; ++i) {
@@ -214,8 +214,7 @@ std::string TruncateUtf8(std::string_view text, std::size_t max_bytes) {
   std::size_t cut = max_bytes;
   // Move back to the start of the code point straddling the cut so the
   // retained prefix is always valid UTF-8.
-  while (cut > 0 &&
-         (static_cast<unsigned char>(text[cut]) & 0xC0U) == 0x80U) {
+  while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0U) == 0x80U) {
     --cut;
   }
   return std::string{text.substr(0, cut)};
@@ -233,8 +232,7 @@ CompactionPlanner::CompactionPlanner(Config config) : config_(config) {
   }
 }
 
-std::size_t CompactionPlanner::EstimateTextTokens(
-    std::string_view text) const {
+std::size_t CompactionPlanner::EstimateTextTokens(std::string_view text) const {
   if (config_.token_estimator) {
     return config_.token_estimator(text);
   }
@@ -405,8 +403,8 @@ Result<CompactionPlan> CompactionPlanner::Plan(
     for (std::size_t i = count; i > span_start; --i) {
       accumulated += EstimateRecordTokens(*entries[i - 1].record);
       if (accumulated >= config_.keep_recent_tokens) {
-        const auto it = std::lower_bound(cut_points.begin(),
-                                         cut_points.end(), i - 1);
+        const auto it =
+            std::lower_bound(cut_points.begin(), cut_points.end(), i - 1);
         cut = it != cut_points.end() ? *it : cut_points.back();
         exceeded = true;
         break;
@@ -444,7 +442,8 @@ Result<CompactionPlan> CompactionPlanner::Plan(
   CompactionPlan plan;
   plan.compacted_record_count = cut - span_start;
   plan.kept_record_count = count - cut;
-  plan.previous_summary = last_boundary < cut ? previous_summary : std::string{};
+  plan.previous_summary =
+      last_boundary < cut ? previous_summary : std::string{};
   if (cut < count && !entries[cut].record_id.empty()) {
     plan.first_kept_record_id = std::string{entries[cut].record_id};
   }
@@ -463,25 +462,22 @@ Result<CompactionPlan> CompactionPlanner::Plan(
 
   plan.max_summary_tokens =
       std::max<std::size_t>(256, config_.max_summary_bytes / 4);
-  plan.transcript_digest =
-      BuildDigest(entries, span_start, cut, config_);
+  plan.transcript_digest = BuildDigest(entries, span_start, cut, config_);
 
   std::string fallback =
-      "Context compacted after " +
-      std::to_string(plan.compacted_record_count) +
+      "Context compacted after " + std::to_string(plan.compacted_record_count) +
       (plan.compacted_record_count == 1 ? " record." : " records.");
   if (!plan.transcript_digest.empty()) {
     fallback += "\n";
     fallback += plan.transcript_digest;
   }
-  plan.fallback_summary =
-      TruncateUtf8(fallback, config_.max_summary_bytes);
+  plan.fallback_summary = TruncateUtf8(fallback, config_.max_summary_bytes);
   return plan;
 }
 
-Result<std::string> SummarizeWithProvider(
-    pike::ai::ProviderAdapter& adapter, const CompactionPlan& plan,
-    std::string_view model) {
+Result<std::string> SummarizeWithProvider(pike::ai::ProviderAdapter& adapter,
+                                          const CompactionPlan& plan,
+                                          std::string_view model) {
   pike::ai::InferenceRequest request;
   request.model.assign(model.data(), model.size());
   request.system = std::string{kSummarizationSystemPrompt};
@@ -519,10 +515,9 @@ Result<std::string> SummarizeWithProvider(
   // window it is trying to free.
   const std::size_t summary_tokens =
       std::max<std::size_t>(256, plan.max_summary_tokens);
-  request.sampling.max_tokens = static_cast<std::int32_t>(
-      std::min<std::size_t>(summary_tokens,
-                            static_cast<std::size_t>(
-                                std::numeric_limits<std::int32_t>::max())));
+  request.sampling.max_tokens = static_cast<std::int32_t>(std::min<std::size_t>(
+      summary_tokens,
+      static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())));
 
   std::string summary;
   const auto status =

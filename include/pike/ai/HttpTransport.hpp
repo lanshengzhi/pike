@@ -55,7 +55,8 @@ class HttpTransport {
   using Handlers = pike::CurlDriver::Handlers;
 
   // Opens the trace recorder from the environment; see the class comment.
-  [[nodiscard]] static pike::Result<HttpTransport> Create(pike::EventLoop& loop);
+  [[nodiscard]] static pike::Result<HttpTransport> Create(
+      pike::EventLoop& loop);
 
   ~HttpTransport();
   HttpTransport(const HttpTransport&) = delete;

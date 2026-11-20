@@ -21,8 +21,7 @@ std::string TruncateEntry(std::string_view entry) {
     return std::string{entry};
   }
   std::size_t end = InputHistory::kMaxEntryBytes;
-  while (end > 0 &&
-         (static_cast<unsigned char>(entry[end]) & 0xC0) == 0x80) {
+  while (end > 0 && (static_cast<unsigned char>(entry[end]) & 0xC0) == 0x80) {
     --end;
   }
   return std::string{entry.substr(0, end)};

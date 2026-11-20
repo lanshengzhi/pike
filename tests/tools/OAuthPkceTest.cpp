@@ -13,9 +13,9 @@ namespace {
 using pike::tools::Base64UrlEncode;
 using pike::tools::GenerateCodeVerifier;
 using pike::tools::GenerateOAuthState;
-using pike::tools::PkceCodeChallenge;
 using pike::tools::PercentDecode;
 using pike::tools::PercentEncode;
+using pike::tools::PkceCodeChallenge;
 
 bool IsBase64UrlChar(char c) {
   return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
@@ -33,7 +33,8 @@ TEST_CASE("OAuth PKCE: RFC 7636 Appendix B S256 challenge vector") {
         "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
 }
 
-TEST_CASE("OAuth PKCE: base64url encoding omits padding and uses the URL alphabet") {
+TEST_CASE(
+    "OAuth PKCE: base64url encoding omits padding and uses the URL alphabet") {
   const std::array<std::uint8_t, 2> bytes{0xfb, 0xff};
   CHECK(Base64UrlEncode(bytes) == "-_8");
 

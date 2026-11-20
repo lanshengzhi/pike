@@ -58,9 +58,8 @@ Result<std::string> ReadTextFile(const std::string& path) {
   const int read_errno = errno;
   std::fclose(file);
   if (read_failed) {
-    return Fail(ErrorCode::kIoError,
-                "cannot read @file '" + path + "': " +
-                    std::strerror(read_errno));
+    return Fail(ErrorCode::kIoError, "cannot read @file '" + path +
+                                         "': " + std::strerror(read_errno));
   }
   return content;
 }
@@ -189,8 +188,8 @@ int RunPrintMode(const PrintOptions& options) {
     return 2;
   }
 
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = std::move(*workspace)}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = std::move(*workspace)}};
   const pike::Status registered =
       pike::frontend::RegisterMcpClients(pipeline, *mcp);
   if (!registered.has_value()) {
@@ -209,8 +208,7 @@ int RunPrintMode(const PrintOptions& options) {
     errno = 0;
     char* end = nullptr;
     const unsigned long parsed = std::strtoul(retries, &end, 10);
-    if (errno != 0 || end == retries || *end != '\0' ||
-        parsed > UINT32_MAX) {
+    if (errno != 0 || end == retries || *end != '\0' || parsed > UINT32_MAX) {
       WriteStderr(
           "Error: PIKE_RECOVERY_MAX_RETRIES must be a non-negative integer");
       return 2;
@@ -244,58 +242,65 @@ int RunPrintMode(const PrintOptions& options) {
   struct RunView {
     std::string final_text{};
     pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
-    pike::session::RunOutcome outcome{
-        pike::session::RunOutcome::kCompleted};
+    pike::session::RunOutcome outcome{pike::session::RunOutcome::kCompleted};
     std::string outcome_detail{};
     bool finished{false};
   };
   RunView current;
-  [[maybe_unused]] auto stream = (*coordinator)->Subscribe(
-      0, [&current](const pike::session::ReadModelEvent& event) {
-        const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
-        if (patch == nullptr) {
-          return;
-        }
-        std::visit(
-            [&current](const auto& payload) {
-              using T = std::decay_t<decltype(payload)>;
-              if constexpr (std::is_same_v<T, pike::session::PromptAdmitted>) {
-                current = RunView{};
-              } else if constexpr (std::is_same_v<
-                                       T, pike::session::RecordAppended>) {
-                if (const auto* assistant =
-                        std::get_if<pike::session::AssistantTurnRecord>(
-                            &payload.record)) {
-                  current.final_text = assistant->text;
-                }
-              } else if constexpr (std::is_same_v<
-                                       T, pike::session::RunFinished>) {
-                current.finish_reason = payload.finish_reason;
-                current.outcome = payload.outcome;
-                current.outcome_detail = payload.error_message;
-                current.finished = true;
-              } else if constexpr (
-                  std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
-                  std::is_same_v<T, pike::session::AssistantTextDelta> ||
-                  std::is_same_v<T, pike::session::AssistantReasoningDelta> ||
-                  std::is_same_v<T, pike::session::ToolStarted> ||
-                  std::is_same_v<T, pike::session::ToolOutputDelta> ||
-                  std::is_same_v<T, pike::session::ToolPhaseChanged> ||
-                  std::is_same_v<T, pike::session::ToolCompleted> ||
-                  std::is_same_v<T, pike::session::BranchSwitched> ||
-                  std::is_same_v<T, pike::session::InterruptRequested> ||
-                  std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
-                  std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
-                  std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
-                  std::is_same_v<T, pike::session::CompactionStarted> ||
-                  std::is_same_v<T, pike::session::SessionClosed>) {
-                // These patches do not affect the final print result.
-              } else {
-                static_assert(kAlwaysFalse<T>, "unhandled read model patch");
-              }
-            },
-            patch->payload);
-      });
+  [[maybe_unused]] auto stream =
+      (*coordinator)
+          ->Subscribe(0, [&current](
+                             const pike::session::ReadModelEvent& event) {
+            const auto* patch =
+                std::get_if<pike::session::ReadModelPatch>(&event);
+            if (patch == nullptr) {
+              return;
+            }
+            std::visit(
+                [&current](const auto& payload) {
+                  using T = std::decay_t<decltype(payload)>;
+                  if constexpr (std::is_same_v<T,
+                                               pike::session::PromptAdmitted>) {
+                    current = RunView{};
+                  } else if constexpr (std::is_same_v<
+                                           T, pike::session::RecordAppended>) {
+                    if (const auto* assistant =
+                            std::get_if<pike::session::AssistantTurnRecord>(
+                                &payload.record)) {
+                      current.final_text = assistant->text;
+                    }
+                  } else if constexpr (std::is_same_v<
+                                           T, pike::session::RunFinished>) {
+                    current.finish_reason = payload.finish_reason;
+                    current.outcome = payload.outcome;
+                    current.outcome_detail = payload.error_message;
+                    current.finished = true;
+                  } else if constexpr (
+                      std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
+                      std::is_same_v<T, pike::session::AssistantTextDelta> ||
+                      std::is_same_v<T,
+                                     pike::session::AssistantReasoningDelta> ||
+                      std::is_same_v<T, pike::session::ToolStarted> ||
+                      std::is_same_v<T, pike::session::ToolOutputDelta> ||
+                      std::is_same_v<T, pike::session::ToolPhaseChanged> ||
+                      std::is_same_v<T, pike::session::ToolCompleted> ||
+                      std::is_same_v<T, pike::session::BranchSwitched> ||
+                      std::is_same_v<T, pike::session::InterruptRequested> ||
+                      std::is_same_v<T,
+                                     pike::session::RecoveryRetryScheduled> ||
+                      std::is_same_v<T,
+                                     pike::session::RecoveryRetryCountdown> ||
+                      std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
+                      std::is_same_v<T, pike::session::CompactionStarted> ||
+                      std::is_same_v<T, pike::session::SessionClosed>) {
+                    // These patches do not affect the final print result.
+                  } else {
+                    static_assert(kAlwaysFalse<T>,
+                                  "unhandled read model patch");
+                  }
+                },
+                patch->payload);
+          });
 
   RunView final_view;
   for (const std::string& prompt : options.prompts) {

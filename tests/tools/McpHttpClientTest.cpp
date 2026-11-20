@@ -27,6 +27,12 @@ namespace {
 using namespace std::chrono_literals;
 
 using pike::EventLoop;
+using pike::testing::FakeMcpHttpServer;
+using pike::testing::FakeOAuthTokenServer;
+using pike::testing::FormValue;
+using pike::testing::LoopbackBrowser;
+using pike::testing::ParseFormBody;
+using pike::testing::UrlQueryParam;
 using pike::tools::McpCredential;
 using pike::tools::McpCredentialStore;
 using pike::tools::McpErrorKind;
@@ -37,12 +43,6 @@ using pike::tools::McpQualifiedToolName;
 using pike::tools::RegisterMcpTools;
 using pike::tools::ToolCallRequest;
 using pike::tools::ToolPipeline;
-using pike::testing::FakeMcpHttpServer;
-using pike::testing::FakeOAuthTokenServer;
-using pike::testing::FormValue;
-using pike::testing::LoopbackBrowser;
-using pike::testing::ParseFormBody;
-using pike::testing::UrlQueryParam;
 
 class TempDir {
  public:
@@ -109,7 +109,9 @@ std::string BearerHeader(const pike::testing::RecordedHttpRequest& request) {
 
 }  // namespace
 
-TEST_CASE("MCP HTTP client: initialize, initialize notification, tools/list, call, and session delete") {
+TEST_CASE(
+    "MCP HTTP client: initialize, initialize notification, tools/list, call, "
+    "and session delete") {
   EventLoop loop;
   FakeMcpHttpServer server(loop);
   auto transport = pike::ai::HttpTransport::Create(loop);
@@ -140,7 +142,8 @@ TEST_CASE("MCP HTTP client: initialize, initialize notification, tools/list, cal
   CHECK(initialize.body.find("clientInfo") != std::string::npos);
 
   const auto& initialized = server.requests()[1];
-  CHECK(initialized.body.find("notifications/initialized") != std::string::npos);
+  CHECK(initialized.body.find("notifications/initialized") !=
+        std::string::npos);
   CHECK(initialized.Header("mcp-session-id") == "session-1");
   CHECK(initialized.Header("mcp-protocol-version") == "2025-06-18");
 
@@ -170,9 +173,10 @@ TEST_CASE("MCP HTTP client: initialize, initialize notification, tools/list, cal
   CHECK(server.requests().back().Header("mcp-session-id") == "session-1");
 }
 
-TEST_CASE("MCP HTTP client: SSE replies decode across arbitrary chunk boundaries") {
-  for (const std::size_t chunk_size : {std::size_t{1}, std::size_t{7},
-                                       std::size_t{0}}) {
+TEST_CASE(
+    "MCP HTTP client: SSE replies decode across arbitrary chunk boundaries") {
+  for (const std::size_t chunk_size :
+       {std::size_t{1}, std::size_t{7}, std::size_t{0}}) {
     CAPTURE(chunk_size);
     EventLoop loop;
     FakeMcpHttpServer::Config config;
@@ -192,7 +196,9 @@ TEST_CASE("MCP HTTP client: SSE replies decode across arbitrary chunk boundaries
   }
 }
 
-TEST_CASE("MCP HTTP client: 401 runs the loopback OAuth flow, stores tokens, and retries") {
+TEST_CASE(
+    "MCP HTTP client: 401 runs the loopback OAuth flow, stores tokens, and "
+    "retries") {
   EventLoop loop;
   FakeMcpHttpServer server(loop);
   server.RequireBearer("fixture-access-token");
@@ -208,16 +214,13 @@ TEST_CASE("MCP HTTP client: 401 runs the loopback OAuth flow, stores tokens, and
 
   auto transport = pike::ai::HttpTransport::Create(loop);
   REQUIRE(transport.has_value());
-  McpHttpClient authed(loop, *transport,
-                       [&](std::string_view url) {
-                         token_server.SetAuthorizationCode("code-http-1");
-                         token_server.SetCodeChallenge(
-                             UrlQueryParam(url, "code_challenge"));
-                         const std::string redirect =
-                             UrlQueryParam(url, "redirect_uri");
-                         browser.Visit(redirect + "?code=code-http-1&state=" +
-                                       UrlQueryParam(url, "state"));
-                       });
+  McpHttpClient authed(loop, *transport, [&](std::string_view url) {
+    token_server.SetAuthorizationCode("code-http-1");
+    token_server.SetCodeChallenge(UrlQueryParam(url, "code_challenge"));
+    const std::string redirect = UrlQueryParam(url, "redirect_uri");
+    browser.Visit(redirect +
+                  "?code=code-http-1&state=" + UrlQueryParam(url, "state"));
+  });
 
   REQUIRE(authed.Start(config).has_value());
   CHECK(authed.Running());
@@ -248,14 +251,16 @@ TEST_CASE("MCP HTTP client: 401 runs the loopback OAuth flow, stores tokens, and
   const auto result = authed.CallTool("echo", R"({"text":"authorized"})");
   REQUIRE(result.has_value());
   CHECK(result->content_text == R"(echo:{"text":"authorized"})");
-  CHECK(BearerHeader(server.requests().back()) == "Bearer fixture-access-token");
+  CHECK(BearerHeader(server.requests().back()) ==
+        "Bearer fixture-access-token");
 
   CHECK(browser.WaitAll(5000ms));
   REQUIRE(browser.responses().size() == 1);
   CHECK(browser.responses()[0].status == 200);
 }
 
-TEST_CASE("MCP HTTP client: an expired stored token refreshes before the request") {
+TEST_CASE(
+    "MCP HTTP client: an expired stored token refreshes before the request") {
   EventLoop loop;
   FakeMcpHttpServer server(loop);
   server.RequireBearer("fresh-token");
@@ -281,9 +286,8 @@ TEST_CASE("MCP HTTP client: an expired stored token refreshes before the request
   auto transport = pike::ai::HttpTransport::Create(loop);
   REQUIRE(transport.has_value());
   bool presenter_called = false;
-  McpHttpClient client(loop, *transport, [&](std::string_view) {
-    presenter_called = true;
-  });
+  McpHttpClient client(loop, *transport,
+                       [&](std::string_view) { presenter_called = true; });
   REQUIRE(client.Start(config).has_value());
   CHECK(!presenter_called);
   CHECK(client.Running());
@@ -309,7 +313,9 @@ TEST_CASE("MCP HTTP client: an expired stored token refreshes before the request
   CHECK((*stored)->expires_at_unix_ms > McpCredentialStore::NowUnixMillis());
 }
 
-TEST_CASE("MCP HTTP client: a revoked non-expired token refreshes on 401 and retries once") {
+TEST_CASE(
+    "MCP HTTP client: a revoked non-expired token refreshes on 401 and retries "
+    "once") {
   EventLoop loop;
   FakeMcpHttpServer server(loop);
   server.RequireBearer("fresh-token");
@@ -344,7 +350,9 @@ TEST_CASE("MCP HTTP client: a revoked non-expired token refreshes on 401 and ret
                   "grant_type") == "refresh_token");
 }
 
-TEST_CASE("MCP HTTP client: a failed refresh surfaces structured re-authentication guidance") {
+TEST_CASE(
+    "MCP HTTP client: a failed refresh surfaces structured re-authentication "
+    "guidance") {
   EventLoop loop;
   FakeMcpHttpServer server(loop);
   server.RequireBearer("never-issued");
@@ -382,7 +390,8 @@ TEST_CASE("MCP HTTP client: a failed refresh surfaces structured re-authenticati
   CHECK(server.requests().empty());
 }
 
-TEST_CASE("MCP HTTP client: an expired session 404 re-initializes and retries") {
+TEST_CASE(
+    "MCP HTTP client: an expired session 404 re-initializes and retries") {
   EventLoop loop;
   FakeMcpHttpServer server(loop);
   auto transport = pike::ai::HttpTransport::Create(loop);
@@ -401,7 +410,9 @@ TEST_CASE("MCP HTTP client: an expired session 404 re-initializes and retries") 
   CHECK(server.CountRpcMethod("tools/call") == 2);
 }
 
-TEST_CASE("MCP HTTP client tools register and execute through the shared Tool Pipeline") {
+TEST_CASE(
+    "MCP HTTP client tools register and execute through the shared Tool "
+    "Pipeline") {
   EventLoop loop;
   FakeMcpHttpServer server(loop);
   auto transport = pike::ai::HttpTransport::Create(loop);
@@ -427,7 +438,8 @@ TEST_CASE("MCP HTTP client tools register and execute through the shared Tool Pi
       .name = McpQualifiedToolName("remote", "echo"),
       .arguments = R"({"text":"via-pipeline"})",
   }};
-  const std::vector<pike::tools::ToolOutcome> outcomes = pipeline.Execute(calls);
+  const std::vector<pike::tools::ToolOutcome> outcomes =
+      pipeline.Execute(calls);
   REQUIRE(outcomes.size() == 1);
   CHECK(outcomes[0].success);
   CHECK(outcomes[0].content == R"(echo:{"text":"via-pipeline"})");

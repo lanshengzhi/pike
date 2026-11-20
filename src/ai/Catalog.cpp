@@ -3,8 +3,9 @@
 namespace pike::ai {
 
 const ModelInfo* ResolveModel(const Catalog& catalog,
-                                     std::string_view model) noexcept {
-  const std::string_view wanted = model.empty() ? std::string_view{catalog.default_model} : model;
+                              std::string_view model) noexcept {
+  const std::string_view wanted =
+      model.empty() ? std::string_view{catalog.default_model} : model;
   if (!wanted.empty()) {
     for (const auto& endpoint : catalog.models) {
       if (endpoint.id == wanted) return &endpoint;

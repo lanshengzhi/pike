@@ -217,8 +217,8 @@ class ResizeWatcher {
       return;
     }
     const pike::Status registered = loop.RegisterFd(
-        fd_, EPOLLIN, [fd = fd_, callback = std::move(on_resize)](
-                          std::uint32_t) {
+        fd_, EPOLLIN,
+        [fd = fd_, callback = std::move(on_resize)](std::uint32_t) {
           signalfd_siginfo info{};
           while (::read(fd, &info, sizeof(info)) ==
                  static_cast<ssize_t>(sizeof(info))) {
@@ -292,16 +292,15 @@ class TuiApp {
     committed_.clear();
     pending_prompt_.clear();
     subscription_ = coordinator_->Subscribe(
-        0, [this](const pike::session::ReadModelEvent& event) {
-          OnEvent(event);
-        });
+        0,
+        [this](const pike::session::ReadModelEvent& event) { OnEvent(event); });
 
     const pike::Status registered = loop_.RegisterFd(
-        STDIN_FILENO, EPOLLIN,
-        [this](std::uint32_t /*events*/) { OnInput(); });
+        STDIN_FILENO, EPOLLIN, [this](std::uint32_t /*events*/) { OnInput(); });
     if (!registered.has_value()) {
       renderer_.Finish();
-      std::fprintf(stderr, "%s\n", pike::FormatError(registered.error()).c_str());
+      std::fprintf(stderr, "%s\n",
+                   pike::FormatError(registered.error()).c_str());
       return 2;
     }
 
@@ -355,9 +354,8 @@ class TuiApp {
     }
     coordinator_ = std::move(*opened);
     subscription_ = coordinator_->Subscribe(
-        0, [this](const pike::session::ReadModelEvent& event) {
-          OnEvent(event);
-        });
+        0,
+        [this](const pike::session::ReadModelEvent& event) { OnEvent(event); });
   }
 
   // ---- ReadModel projection -> scrollback ------------------------------
@@ -365,16 +363,14 @@ class TuiApp {
   void OnEvent(const pike::session::ReadModelEvent& event) {
     std::vector<Element> blocks;
 
-    if (const auto* base =
-            std::get_if<pike::session::ReadModelBase>(&event)) {
+    if (const auto* base = std::get_if<pike::session::ReadModelBase>(&event)) {
       base_ = *base;
       CollectLineageBlocks(blocks);
       CommitAndRender(blocks);
       return;
     }
 
-    const auto* patch =
-        std::get_if<pike::session::ReadModelPatch>(&event);
+    const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
     if (patch == nullptr) {
       return;
     }
@@ -408,20 +404,24 @@ class TuiApp {
                 blocks.push_back(std::move(*block));
               }
             }
-          } else if constexpr (std::is_same_v<T, pike::session::ToolCompleted>) {
+          } else if constexpr (std::is_same_v<T,
+                                              pike::session::ToolCompleted>) {
             if (committed_.insert(payload.record_id).second) {
               if (auto block = RecordBlock(payload.record)) {
                 blocks.push_back(std::move(*block));
               }
             }
-          } else if constexpr (std::is_same_v<T, pike::session::BranchSwitched>) {
+          } else if constexpr (std::is_same_v<T,
+                                              pike::session::BranchSwitched>) {
             blocks.push_back(BranchSeparator(payload.active_cursor));
             CollectLineageBlocks(blocks);
-          } else if constexpr (std::is_same_v<T, pike::session::PromptAdmitted>) {
+          } else if constexpr (std::is_same_v<T,
+                                              pike::session::PromptAdmitted>) {
             interrupt_retries_ = 0;
             pending_prompt_ = payload.prompt;
             status_message_ = "running";
-          } else if constexpr (std::is_same_v<T, pike::session::InterruptRequested>) {
+          } else if constexpr (std::is_same_v<
+                                   T, pike::session::InterruptRequested>) {
             status_message_ = "stopping";
           } else if constexpr (std::is_same_v<T, pike::session::RunFinished>) {
             interrupt_retries_ = 0;
@@ -440,11 +440,12 @@ class TuiApp {
               case pike::session::RunOutcome::kError:
                 status_message_ =
                     payload.error_code + ": " + payload.error_message;
-                blocks.push_back(ErrorBlock(payload.error_code,
-                                            payload.error_message));
+                blocks.push_back(
+                    ErrorBlock(payload.error_code, payload.error_message));
                 break;
             }
-          } else if constexpr (std::is_same_v<T, pike::session::SessionClosed>) {
+          } else if constexpr (std::is_same_v<T,
+                                              pike::session::SessionClosed>) {
             status_message_ = "session closed";
           } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
             status_message_ = "tool " + payload.tool.tool_name + " running";
@@ -473,11 +474,11 @@ class TuiApp {
       if (committed_.contains(id)) {
         continue;
       }
-      const auto found = std::find_if(
-          base_.records.begin(), base_.records.end(),
-          [&id](const pike::session::ReadRecord& record) {
-            return record.id == id;
-          });
+      const auto found =
+          std::find_if(base_.records.begin(), base_.records.end(),
+                       [&id](const pike::session::ReadRecord& record) {
+                         return record.id == id;
+                       });
       if (found == base_.records.end()) {
         continue;
       }
@@ -505,27 +506,29 @@ class TuiApp {
           using T = std::decay_t<decltype(value)>;
           if constexpr (std::is_same_v<T, pike::session::UserPromptRecord>) {
             return UserPromptBlock(value.text);
-          } else if constexpr (std::is_same_v<T,
-                                              pike::session::AssistantTurnRecord>) {
+          } else if constexpr (std::is_same_v<
+                                   T, pike::session::AssistantTurnRecord>) {
             Elements rows;
             rows.push_back(AssistantBlock(value.text, false));
             if (!value.reasoning.empty()) {
               rows.push_back(ReasoningBlock(value.reasoning));
             }
             return ftxui::vbox(std::move(rows));
-          } else if constexpr (std::is_same_v<T,
-                                              pike::session::ToolExecutionRecord>) {
+          } else if constexpr (std::is_same_v<
+                                   T, pike::session::ToolExecutionRecord>) {
             return ToolBlock(value);
           } else if constexpr (std::is_same_v<T,
                                               pike::session::UserBashRecord>) {
             return UserBashBlock(value);
-          } else if constexpr (std::is_same_v<T,
-                                              pike::session::BranchSummaryRecord>) {
+          } else if constexpr (std::is_same_v<
+                                   T, pike::session::BranchSummaryRecord>) {
             return SummaryBlock("branch", value.summary);
-          } else if constexpr (std::is_same_v<T,
-                                              pike::session::CompactionBoundaryRecord>) {
+          } else if constexpr (std::is_same_v<
+                                   T,
+                                   pike::session::CompactionBoundaryRecord>) {
             return SummaryBlock("compact", value.summary);
-          } else if constexpr (std::is_same_v<T, pike::session::RunOutcomeRecord>) {
+          } else if constexpr (std::is_same_v<
+                                   T, pike::session::RunOutcomeRecord>) {
             return std::nullopt;
           } else {
             static_assert(kAlwaysFalse<T>, "unhandled conversation record");
@@ -536,17 +539,16 @@ class TuiApp {
 
   Element UserPromptBlock(std::string_view text) {
     return ftxui::hbox({
-        ftxui::text("you> ") | ftxui::bold |
-            ftxui::color(ftxui::Color::Cyan),
+        ftxui::text("you> ") | ftxui::bold | ftxui::color(ftxui::Color::Cyan),
         ParagraphLines(text) | ftxui::flex,
     });
   }
 
   Element AssistantBlock(std::string_view text, bool partial) {
-    const std::string prefix = partial ? "assistant> [partial] " : "assistant> ";
+    const std::string prefix =
+        partial ? "assistant> [partial] " : "assistant> ";
     return ftxui::hbox({
-        ftxui::text(prefix) | ftxui::bold |
-            ftxui::color(ftxui::Color::Green),
+        ftxui::text(prefix) | ftxui::bold | ftxui::color(ftxui::Color::Green),
         ftxui::paragraph(text) | ftxui::flex,
     });
   }
@@ -569,9 +571,9 @@ class TuiApp {
                                       : ftxui::Color::Red),
     }));
     if (!tool.arguments_json.empty()) {
-      rows.push_back(ftxui::text("  " + TruncateAscii(
-                                          OneLine(tool.arguments_json), 200)) |
-                     ftxui::dim);
+      rows.push_back(
+          ftxui::text("  " + TruncateAscii(OneLine(tool.arguments_json), 200)) |
+          ftxui::dim);
     }
     const std::string preview = TailBytes(tool.content, 2000);
     if (!preview.empty()) {
@@ -609,8 +611,7 @@ class TuiApp {
   Element ErrorBlock(std::string_view code, std::string_view message) {
     return ftxui::hbox({
         ftxui::text("error> ") | ftxui::bold | ftxui::color(ftxui::Color::Red),
-        ftxui::text(std::string{code}) |
-            ftxui::color(ftxui::Color::Red),
+        ftxui::text(std::string{code}) | ftxui::color(ftxui::Color::Red),
         ftxui::text(": " + std::string{message}) | ftxui::flex,
     });
   }
@@ -620,12 +621,13 @@ class TuiApp {
     // error status line (ADR-0007). The detail is the preserved in-flight
     // error when one raced with the interrupt, otherwise the interrupt site.
     return ftxui::hbox({
-        ftxui::text("aborted> ") | ftxui::bold |
-            ftxui::color(ftxui::Color::Yellow),
-        ftxui::text(detail.empty() ? std::string{"Operation aborted"}
-                                  : std::string{detail}) |
-            ftxui::flex,
-    }) | ftxui::dim;
+               ftxui::text("aborted> ") | ftxui::bold |
+                   ftxui::color(ftxui::Color::Yellow),
+               ftxui::text(detail.empty() ? std::string{"Operation aborted"}
+                                          : std::string{detail}) |
+                   ftxui::flex,
+           }) |
+           ftxui::dim;
   }
 
   Element BranchSeparator(std::string_view cursor) {
@@ -643,10 +645,8 @@ class TuiApp {
 
     const EditorLayout layout =
         LayoutEditor(editor_.text(), editor_.cursor(), wrap_width);
-    const int total_lines =
-        std::max(1, static_cast<int>(layout.lines.size()));
-    const int editor_lines =
-        std::min(total_lines, EditorVisibleLineCap(rows));
+    const int total_lines = std::max(1, static_cast<int>(layout.lines.size()));
+    const int editor_lines = std::min(total_lines, EditorVisibleLineCap(rows));
     const int completion_rows =
         overlay_ == Overlay::kComplete && !completion_items_.empty()
             ? CompletionVisibleRows(rows, editor_lines)
@@ -662,13 +662,13 @@ class TuiApp {
       Elements upper;
       BuildActiveUpper(upper, upper_budget, width);
       if (!upper.empty()) {
-        region.push_back(ftxui::vbox(std::move(upper)) |
-                         ftxui::size(ftxui::HEIGHT, ftxui::LESS_THAN,
-                                     upper_budget));
+        region.push_back(
+            ftxui::vbox(std::move(upper)) |
+            ftxui::size(ftxui::HEIGHT, ftxui::LESS_THAN, upper_budget));
       }
-      editor_scroll_ = AdjustEditorScroll(
-          editor_scroll_, static_cast<int>(layout.cursor_line), editor_lines,
-          total_lines);
+      editor_scroll_ = AdjustEditorScroll(editor_scroll_,
+                                          static_cast<int>(layout.cursor_line),
+                                          editor_lines, total_lines);
       region.push_back(EditorElement(layout, editor_lines));
       if (completion_rows > 0) {
         region.push_back(CompletionElement(completion_rows));
@@ -694,9 +694,8 @@ class TuiApp {
     const int end = std::min(count, start + visible_rows);
     for (int i = start; i < end; ++i) {
       const bool is_selected = static_cast<std::size_t>(i) == selected;
-      Element line = ftxui::text(
-          std::string{is_selected ? "> " : "  "} +
-          labels[static_cast<std::size_t>(i)]);
+      Element line = ftxui::text(std::string{is_selected ? "> " : "  "} +
+                                 labels[static_cast<std::size_t>(i)]);
       if (is_selected) {
         line = line | ftxui::inverted;
       }
@@ -760,9 +759,9 @@ class TuiApp {
         !base_.prompt.empty() && take(1) == 1) {
       upper.push_back(ftxui::hbox({
           ftxui::text("run> ") | ftxui::dim,
-          ftxui::text(TruncateAscii(OneLine(base_.prompt),
-                                    static_cast<std::size_t>(
-                                        std::max(1, width - 8)))) |
+          ftxui::text(
+              TruncateAscii(OneLine(base_.prompt),
+                            static_cast<std::size_t>(std::max(1, width - 8)))) |
               ftxui::dim,
       }));
     }
@@ -770,9 +769,9 @@ class TuiApp {
     if (!base_.streaming_reasoning.empty()) {
       const int lines = take(std::min(2, remaining));
       if (lines > 0) {
-        const std::vector<std::string> tail = TailLines(
-            TailBytes(base_.streaming_reasoning, 16384),
-            std::max(1, width - 10), lines);
+        const std::vector<std::string> tail =
+            TailLines(TailBytes(base_.streaming_reasoning, 16384),
+                      std::max(1, width - 10), lines);
         upper.push_back(ftxui::hbox({
             ftxui::text("thinking> ") | ftxui::dim,
             LinesElement(tail) | ftxui::dim,
@@ -791,8 +790,8 @@ class TuiApp {
       }
     }
 
-    const int max_cards = std::min<int>(
-        2, static_cast<int>(base_.active_tools.size()));
+    const int max_cards =
+        std::min<int>(2, static_cast<int>(base_.active_tools.size()));
     for (int i = 0; i < max_cards && remaining > 1; ++i) {
       const pike::session::ActiveToolExecution& tool =
           base_.active_tools[base_.active_tools.size() - 1 -
@@ -808,16 +807,16 @@ class TuiApp {
               ftxui::color(ftxui::Color::Yellow),
           ftxui::text(tool.running ? " [running]" : " [done]") | ftxui::dim,
       }));
-      card.push_back(ftxui::text(
-                         "  " + TruncateAscii(OneLine(tool.arguments_json),
-                                              static_cast<std::size_t>(
-                                                  std::max(1, width - 6)))) |
-                     ftxui::dim);
+      card.push_back(
+          ftxui::text("  " + TruncateAscii(OneLine(tool.arguments_json),
+                                           static_cast<std::size_t>(
+                                               std::max(1, width - 6)))) |
+          ftxui::dim);
       const std::string& stream =
           !tool.stdout_tail.empty() ? tool.stdout_tail : tool.stderr_tail;
       if (!stream.empty() && card_budget > 2) {
-        const std::vector<std::string> tail = TailLines(
-            stream, std::max(1, width - 4), card_budget - 2);
+        const std::vector<std::string> tail =
+            TailLines(stream, std::max(1, width - 4), card_budget - 2);
         card.push_back(LinesElement(tail) | ftxui::dim);
       }
       upper.push_back(ftxui::vbox(std::move(card)) | ftxui::border);
@@ -840,9 +839,8 @@ class TuiApp {
       const bool caret_here =
           static_cast<std::size_t>(index) == layout.cursor_line;
       const ftxui::Decorator gutter_style =
-          line.begin == 0
-              ? (ftxui::bold | ftxui::color(ftxui::Color::Cyan))
-              : ftxui::dim;
+          line.begin == 0 ? (ftxui::bold | ftxui::color(ftxui::Color::Cyan))
+                          : ftxui::dim;
 
       const std::string before =
           caret_here ? text.substr(line.begin, caret - line.begin)
@@ -871,10 +869,9 @@ class TuiApp {
 
   Element StatusElement(int /*width*/) {
     std::string status = "pike";
-    const std::string model =
-        config_.model.empty()
-            ? (provider_ == "mock" ? "mock" : "(default)")
-            : config_.model;
+    const std::string model = config_.model.empty()
+                                  ? (provider_ == "mock" ? "mock" : "(default)")
+                                  : config_.model;
     status += "  model=" + model;
     status += "  session=" + ShortSessionId(base_.session_id);
     status += "  " + StatusName(base_.status);
@@ -1106,11 +1103,10 @@ class TuiApp {
     }
     // Only surface completions that actually change the token; a fully typed
     // command or path must leave Enter free to submit the prompt.
-    if (!allow_exact &&
-        std::none_of(items.begin(), items.end(),
-                     [&request](const CompletionItem& item) {
-                       return item.insert != request->token;
-                     })) {
+    if (!allow_exact && std::none_of(items.begin(), items.end(),
+                                     [&request](const CompletionItem& item) {
+                                       return item.insert != request->token;
+                                     })) {
       CloseCompletion();
       return;
     }
@@ -1150,8 +1146,8 @@ class TuiApp {
     std::string text = editor_.text();
     const std::size_t begin =
         std::min(completion_request_.replace_begin, text.size());
-    const std::size_t end = std::min(
-        std::max(completion_request_.replace_end, begin), text.size());
+    const std::size_t end =
+        std::min(std::max(completion_request_.replace_end, begin), text.size());
     const std::string insert =
         completion_request_.kind == CompletionRequest::Kind::kFilePath
             ? "@" + item.insert
@@ -1190,23 +1186,20 @@ class TuiApp {
       return;
     }
 
-    const bool queued =
-        base_.status == pike::session::SessionStatus::kRunning;
+    const bool queued = base_.status == pike::session::SessionStatus::kRunning;
     ClearEditor();
     status_message_ =
-        queued
-            ? (delivery == pike::session::PromptDelivery::kFollowUp
-                   ? "follow-up queued"
-                   : "steering queued")
-            : std::string{};
+        queued ? (delivery == pike::session::PromptDelivery::kFollowUp
+                      ? "follow-up queued"
+                      : "steering queued")
+               : std::string{};
     // A run that ends aborted during Submit has already rendered its distinct
     // dim line and "aborted" status through the RunFinished patch; the raw
     // layer-0 kCancelled error must not overwrite that with an error status
     // line (ADR-0007).
     const std::uint64_t prompt_runs_before = base_.prompt_runs;
-    auto submitted = coordinator_->Submit(
-        pike::session::SessionCommand{pike::session::SubmitPrompt{
-            .prompt = line, .delivery = delivery}});
+    auto submitted = coordinator_->Submit(pike::session::SessionCommand{
+        pike::session::SubmitPrompt{.prompt = line, .delivery = delivery}});
     if (!submitted.has_value()) {
       editor_.SetText(line, kEditorEnd);
       const bool run_ended_aborted =
@@ -1228,8 +1221,9 @@ class TuiApp {
     const std::size_t space = line.find(' ');
     const std::string command =
         space == std::string::npos ? line : line.substr(0, space);
-    const std::string argument =
-        space == std::string::npos ? std::string{} : TrimAscii(line.substr(space + 1));
+    const std::string argument = space == std::string::npos
+                                     ? std::string{}
+                                     : TrimAscii(line.substr(space + 1));
     if (command == "/exit" || command == "/quit") {
       RequestExit(0);
       return;
@@ -1264,9 +1258,8 @@ class TuiApp {
       return;
     }
     if (command == "/compact") {
-      auto submitted = coordinator_->Submit(
-          pike::session::SessionCommand{
-              pike::session::CompactSession{.instructions = argument}});
+      auto submitted = coordinator_->Submit(pike::session::SessionCommand{
+          pike::session::CompactSession{.instructions = argument}});
       if (!submitted.has_value()) {
         status_message_ = ResultMessage(submitted.error());
       } else {
@@ -1326,15 +1319,13 @@ class TuiApp {
     if (base_.status == pike::session::SessionStatus::kRunning &&
         interrupt_retries_ < 50) {
       ++interrupt_retries_;
-      (void)loop_.ScheduleTimerAfter(pike::EventLoop::Milliseconds{10},
-                                     [this]() {
-                                       if (!exit_requested_ &&
-                                           base_.status ==
-                                               pike::session::SessionStatus::
-                                                   kRunning) {
-                                         InterruptRun();
-                                       }
-                                     });
+      (void)loop_.ScheduleTimerAfter(
+          pike::EventLoop::Milliseconds{10}, [this]() {
+            if (!exit_requested_ &&
+                base_.status == pike::session::SessionStatus::kRunning) {
+              InterruptRun();
+            }
+          });
     }
   }
 
@@ -1362,8 +1353,8 @@ class TuiApp {
   }
 
   void SelectModel(const std::string& model) {
-    auto submitted = coordinator_->Submit(
-        pike::session::SessionCommand{pike::session::SwitchModel{.model = model}});
+    auto submitted = coordinator_->Submit(pike::session::SessionCommand{
+        pike::session::SwitchModel{.model = model}});
     if (!submitted.has_value()) {
       status_message_ = ResultMessage(submitted.error());
     } else {
@@ -1388,8 +1379,8 @@ class TuiApp {
         const std::string title =
             session.title.empty() ? "(untitled)" : session.title;
         selector_items_.push_back(SelectorItem{
-            .label = ShortSessionId(session.session_id) + "  " + title +
-                     "  [" + std::to_string(session.record_count) + "]",
+            .label = ShortSessionId(session.session_id) + "  " + title + "  [" +
+                     std::to_string(session.record_count) + "]",
             .value = session.session_id,
         });
         if (session.session_id == base_.session_id) {
@@ -1441,8 +1432,7 @@ class TuiApp {
         return true;
       case Key::kDown:
         if (!selector_items_.empty()) {
-          selector_index_ =
-              (selector_index_ + 1) % selector_items_.size();
+          selector_index_ = (selector_index_ + 1) % selector_items_.size();
           RenderActive();
         }
         return true;
@@ -1579,8 +1569,7 @@ int RunTui(const TuiOptions& options) {
   }
 
   std::string workspace_root = std::move(*workspace);
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace_root}};
+  pike::tools::ToolPipeline pipeline{loop, {.workspace_root = workspace_root}};
   const pike::Status registered =
       pike::frontend::RegisterMcpClients(pipeline, *mcp);
   if (!registered.has_value()) {
@@ -1605,7 +1594,8 @@ int RunTui(const TuiOptions& options) {
   auto coordinator = pike::session::SessionCoordinator::Open(
       loop, *provider->adapter, pipeline, coordinator_config, open_spec);
   if (!coordinator.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(coordinator.error()).c_str());
+    std::fprintf(stderr, "%s\n",
+                 pike::FormatError(coordinator.error()).c_str());
     return 2;
   }
 

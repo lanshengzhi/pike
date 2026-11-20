@@ -59,16 +59,15 @@ Result<std::vector<QueryPair>> ParseQuery(std::string_view query) {
   std::size_t start = 0;
   while (start <= query.size()) {
     const std::size_t amp = query.find('&', start);
-    const std::string_view entry =
-        query.substr(start, amp == std::string_view::npos
-                                ? std::string_view::npos
-                                : amp - start);
+    const std::string_view entry = query.substr(
+        start,
+        amp == std::string_view::npos ? std::string_view::npos : amp - start);
     if (!entry.empty()) {
       const std::size_t equals = entry.find('=');
       const std::string_view raw_key = entry.substr(0, equals);
-      const std::string_view raw_value =
-          equals == std::string_view::npos ? std::string_view{}
-                                           : entry.substr(equals + 1);
+      const std::string_view raw_value = equals == std::string_view::npos
+                                             ? std::string_view{}
+                                             : entry.substr(equals + 1);
       auto key = PercentDecode(raw_key);
       if (!key.has_value()) {
         return std::unexpected(key.error());
@@ -77,8 +76,8 @@ Result<std::vector<QueryPair>> ParseQuery(std::string_view query) {
       if (!value.has_value()) {
         return std::unexpected(value.error());
       }
-      pairs.push_back(QueryPair{.key = std::move(*key),
-                                .value = std::move(*value)});
+      pairs.push_back(
+          QueryPair{.key = std::move(*key), .value = std::move(*value)});
     }
     if (amp == std::string_view::npos) {
       break;
@@ -180,8 +179,7 @@ struct OAuthLoopbackListener::Impl {
     }
     Connection& conn = it->second;
     conn.responded = true;
-    conn.pending_write =
-        ResponsePage(status, status_text, body);
+    conn.pending_write = ResponsePage(status, status_text, body);
     Flush(fd);
   }
 
@@ -216,14 +214,14 @@ struct OAuthLoopbackListener::Impl {
       Respond(fd, 404, "Not Found", kNotFoundPage);
       return;
     }
-    const std::string_view query =
-        question == std::string_view::npos ? std::string_view{}
-                                           : target.substr(question + 1);
+    const std::string_view query = question == std::string_view::npos
+                                       ? std::string_view{}
+                                       : target.substr(question + 1);
     auto pairs = ParseQuery(query);
     if (!pairs.has_value()) {
-      SetFailure(MakeError(ErrorCode::kAuthError,
-                     "OAuth redirect has a malformed query: " +
-                         pairs.error().message));
+      SetFailure(MakeError(
+          ErrorCode::kAuthError,
+          "OAuth redirect has a malformed query: " + pairs.error().message));
       Respond(fd, 400, "Bad Request", kFailurePage);
       return;
     }
@@ -246,22 +244,23 @@ struct OAuthLoopbackListener::Impl {
 
     const std::string_view state = QueryValue(*pairs, "state");
     if (state != expected_state) {
-      SetFailure(MakeError(ErrorCode::kAuthError,
-                     "OAuth redirect state does not match the authorization "
-                     "request"));
+      SetFailure(
+          MakeError(ErrorCode::kAuthError,
+                    "OAuth redirect state does not match the authorization "
+                    "request"));
       Respond(fd, 400, "Bad Request", kFailurePage);
       return;
     }
     const std::string_view code = QueryValue(*pairs, "code");
     if (code.empty()) {
       SetFailure(MakeError(ErrorCode::kProtocolError,
-                     "OAuth redirect is missing the authorization code"));
+                           "OAuth redirect is missing the authorization code"));
       Respond(fd, 400, "Bad Request", kFailurePage);
       return;
     }
 
-    callback = OAuthCallback{.code = std::string{code},
-                             .state = std::string{state}};
+    callback =
+        OAuthCallback{.code = std::string{code}, .state = std::string{state}};
     CloseListener();
     Respond(fd, 200, "OK", kCallbackPage);
   }
@@ -295,23 +294,20 @@ struct OAuthLoopbackListener::Impl {
           const std::string_view request{it->second.received.data(),
                                          header_end};
           const std::size_t line_end = request.find("\r\n");
-          const std::string_view request_line =
-              request.substr(0, line_end);
+          const std::string_view request_line = request.substr(0, line_end);
           const std::size_t first_space = request_line.find(' ');
           const std::size_t second_space =
               first_space == std::string_view::npos
                   ? std::string_view::npos
                   : request_line.find(' ', first_space + 1);
-          const bool get =
-              first_space != std::string_view::npos &&
-              request_line.substr(0, first_space) == "GET";
+          const bool get = first_space != std::string_view::npos &&
+                           request_line.substr(0, first_space) == "GET";
           if (!get || second_space == std::string_view::npos) {
             Respond(fd, 405, "Method Not Allowed", kNotFoundPage);
             return;
           }
-          const std::string_view target =
-              request_line.substr(first_space + 1,
-                                  second_space - first_space - 1);
+          const std::string_view target = request_line.substr(
+              first_space + 1, second_space - first_space - 1);
           HandleCallback(fd, target);
           return;
         }
@@ -328,8 +324,8 @@ struct OAuthLoopbackListener::Impl {
 
   void AcceptReady() {
     while (listen_fd >= 0) {
-      const int fd = ::accept4(listen_fd, nullptr, nullptr,
-                               SOCK_NONBLOCK | SOCK_CLOEXEC);
+      const int fd =
+          ::accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
       if (fd < 0) {
         return;
       }
@@ -367,8 +363,7 @@ struct OAuthLoopbackListener::Impl {
       (void)loop.RunUntil(op, pike::EventLoop::Now());
       op = 0;
       waiting = false;
-      if (!pumped.has_value() &&
-          pumped.error().code != ErrorCode::kTimeout) {
+      if (!pumped.has_value() && pumped.error().code != ErrorCode::kTimeout) {
         auto error = pumped.error();
         error.PushFrame(std::source_location::current());
         return std::unexpected(std::move(error));
@@ -377,9 +372,9 @@ struct OAuthLoopbackListener::Impl {
         return Fail(ErrorCode::kCancelled,
                     "OAuth loopback listener was closed");
       }
-      return Fail(ErrorCode::kTimeout,
-                  "timed out waiting for the OAuth redirect on " +
-                      RedirectUri());
+      return Fail(
+          ErrorCode::kTimeout,
+          "timed out waiting for the OAuth redirect on " + RedirectUri());
     }
     CloseSockets();
     op = 0;
@@ -423,8 +418,7 @@ Result<OAuthLoopbackListener> OAuthLoopbackListener::Bind(
   address.sin_family = AF_INET;
   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   address.sin_port = 0;
-  if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) !=
-          0 ||
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
       ::listen(fd, 8) != 0) {
     const int saved = errno;
     ::close(fd);
@@ -436,9 +430,8 @@ Result<OAuthLoopbackListener> OAuthLoopbackListener::Bind(
   if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
     const int saved = errno;
     ::close(fd);
-    return Fail(ErrorCode::kIoError,
-                "cannot read the OAuth loopback port: " +
-                    std::string{std::strerror(saved)});
+    return Fail(ErrorCode::kIoError, "cannot read the OAuth loopback port: " +
+                                         std::string{std::strerror(saved)});
   }
   impl->listen_fd = fd;
   impl->port = ntohs(address.sin_port);
@@ -492,7 +485,6 @@ void OAuthLoopbackListener::Close() noexcept {
   }
 }
 
-
 // ---- Authorization-code + refresh-token client ----
 
 namespace {
@@ -500,8 +492,8 @@ namespace {
 constexpr std::string_view kFormContentType =
     "application/x-www-form-urlencoded";
 
-void AppendQuery(std::string& url, std::string_view key,
-                 std::string_view value, bool first) {
+void AppendQuery(std::string& url, std::string_view key, std::string_view value,
+                 bool first) {
   url += first ? '?' : '&';
   url += PercentEncode(key);
   url += '=';
@@ -522,7 +514,6 @@ void AppendFormField(std::string& body, std::string_view key,
   }
   body += FormField(key, value);
 }
-
 
 }  // namespace
 
@@ -550,8 +541,8 @@ struct McpOAuthClient::Impl {
     pike::HttpRequest request;
     request.method = "POST";
     request.url = config.token_endpoint;
-    request.headers.push_back(pike::HttpHeader{.name = "Content-Type",
-                                               .value = std::string{kFormContentType}});
+    request.headers.push_back(pike::HttpHeader{
+        .name = "Content-Type", .value = std::string{kFormContentType}});
     request.headers.push_back(
         pike::HttpHeader{.name = "Accept", .value = "application/json"});
     request.body = std::move(body);
@@ -574,14 +565,16 @@ struct McpOAuthClient::Impl {
       return std::unexpected(started.error());
     }
     const pike::OpId op = *started;
-    const pike::Status pumped = loop.RunUntil(
-        op, pike::EventLoop::Now() + config.token_timeout + std::chrono::seconds{1});
+    const pike::Status pumped =
+        loop.RunUntil(op, pike::EventLoop::Now() + config.token_timeout +
+                              std::chrono::seconds{1});
     if (!transfer.done) {
-      if (pumped.has_value() || pumped.error().code == pike::ErrorCode::kTimeout) {
+      if (pumped.has_value() ||
+          pumped.error().code == pike::ErrorCode::kTimeout) {
         (void)driver.Cancel(op);
-        return Fail(ErrorCode::kTimeout,
-                    "OAuth token endpoint '" + config.token_endpoint +
-                        "' did not respond in time");
+        return Fail(ErrorCode::kTimeout, "OAuth token endpoint '" +
+                                             config.token_endpoint +
+                                             "' did not respond in time");
       }
       return std::unexpected(pumped.error());
     }
@@ -625,9 +618,9 @@ struct McpOAuthClient::Impl {
           .WithSysOrHttpCode(static_cast<std::int64_t>(response.status));
     }
     if (!parsed) {
-      return Fail(ErrorCode::kProtocolError,
-                  "OAuth token endpoint returned a non-JSON body: " +
-                      response.body);
+      return Fail(
+          ErrorCode::kProtocolError,
+          "OAuth token endpoint returned a non-JSON body: " + response.body);
     }
     if (!wire.access_token.has_value() || wire.access_token->empty()) {
       return Fail(ErrorCode::kProtocolError,
@@ -744,8 +737,8 @@ struct McpOAuthClient::Impl {
     return ParseTokenResponse(*response);
   }
 
-  [[nodiscard]] Result<McpOAuthTokens> Refresh(
-      std::string_view refresh_token, std::string_view resource_url) {
+  [[nodiscard]] Result<McpOAuthTokens> Refresh(std::string_view refresh_token,
+                                               std::string_view resource_url) {
     const Status valid = Validate(false);
     if (!valid.has_value()) {
       return std::unexpected(valid.error());
@@ -788,8 +781,8 @@ Result<McpOAuthTokens> McpOAuthClient::Authorize(
   return impl_->Authorize(resource_url);
 }
 
-Result<McpOAuthTokens> McpOAuthClient::Refresh(
-    std::string_view refresh_token, std::string_view resource_url) {
+Result<McpOAuthTokens> McpOAuthClient::Refresh(std::string_view refresh_token,
+                                               std::string_view resource_url) {
   return impl_->Refresh(refresh_token, resource_url);
 }
 

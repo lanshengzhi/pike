@@ -34,8 +34,10 @@ struct RecordedHttpRequest {
       for (std::size_t i = 0; i < name.size(); ++i) {
         const char a = header_name[i];
         const char b = name[i];
-        const char lower_a = (a >= 'A' && a <= 'Z') ? static_cast<char>(a + 32) : a;
-        const char lower_b = (b >= 'A' && b <= 'Z') ? static_cast<char>(b + 32) : b;
+        const char lower_a =
+            (a >= 'A' && a <= 'Z') ? static_cast<char>(a + 32) : a;
+        const char lower_b =
+            (b >= 'A' && b <= 'Z') ? static_cast<char>(b + 32) : b;
         if (lower_a != lower_b) {
           equal = false;
           break;
@@ -58,8 +60,10 @@ struct RecordedHttpRequest {
       for (std::size_t i = 0; i < name.size(); ++i) {
         const char a = header_name[i];
         const char b = name[i];
-        const char lower_a = (a >= 'A' && a <= 'Z') ? static_cast<char>(a + 32) : a;
-        const char lower_b = (b >= 'A' && b <= 'Z') ? static_cast<char>(b + 32) : b;
+        const char lower_a =
+            (a >= 'A' && a <= 'Z') ? static_cast<char>(a + 32) : a;
+        const char lower_b =
+            (b >= 'A' && b <= 'Z') ? static_cast<char>(b + 32) : b;
         if (lower_a != lower_b) {
           equal = false;
           break;
@@ -86,16 +90,14 @@ inline RecordedHttpRequest ParseRecordedRequest(std::string_view raw) {
   bool first_line = true;
   while (line_start <= head.size()) {
     const std::size_t line_end = head.find("\r\n", line_start);
-    const std::string_view line =
-        head.substr(line_start, line_end == std::string_view::npos
-                                    ? std::string_view::npos
-                                    : line_end - line_start);
+    const std::string_view line = head.substr(
+        line_start, line_end == std::string_view::npos ? std::string_view::npos
+                                                       : line_end - line_start);
     if (first_line) {
       const std::size_t first = line.find(' ');
-      const std::size_t second =
-          first == std::string_view::npos
-              ? std::string_view::npos
-              : line.find(' ', first + 1);
+      const std::size_t second = first == std::string_view::npos
+                                     ? std::string_view::npos
+                                     : line.find(' ', first + 1);
       if (first != std::string_view::npos && second != std::string_view::npos) {
         request.method = std::string{line.substr(0, first)};
         request.target =
@@ -127,10 +129,10 @@ inline std::string DecodeFormComponent(std::string_view text) {
     if (text[i] == '+') {
       out.push_back(' ');
     } else if (text[i] == '%' && i + 2 < text.size()) {
-      const int high = static_cast<int>(std::strtol(
-          std::string{text.substr(i + 1, 1)}.c_str(), nullptr, 16));
-      const int low = static_cast<int>(std::strtol(
-          std::string{text.substr(i + 2, 1)}.c_str(), nullptr, 16));
+      const int high = static_cast<int>(
+          std::strtol(std::string{text.substr(i + 1, 1)}.c_str(), nullptr, 16));
+      const int low = static_cast<int>(
+          std::strtol(std::string{text.substr(i + 2, 1)}.c_str(), nullptr, 16));
       out.push_back(static_cast<char>((high << 4) | low));
       i += 2;
     } else {
@@ -146,18 +148,16 @@ inline std::vector<std::pair<std::string, std::string>> ParseFormBody(
   std::size_t start = 0;
   while (start <= body.size()) {
     const std::size_t amp = body.find('&', start);
-    const std::string_view entry =
-        body.substr(start, amp == std::string_view::npos
-                               ? std::string_view::npos
-                               : amp - start);
+    const std::string_view entry = body.substr(
+        start,
+        amp == std::string_view::npos ? std::string_view::npos : amp - start);
     if (!entry.empty()) {
       const std::size_t equals = entry.find('=');
       const std::string_view key = entry.substr(0, equals);
-      const std::string_view value =
-          equals == std::string_view::npos ? std::string_view{}
-                                           : entry.substr(equals + 1);
-      fields.emplace_back(DecodeFormComponent(key),
-                          DecodeFormComponent(value));
+      const std::string_view value = equals == std::string_view::npos
+                                         ? std::string_view{}
+                                         : entry.substr(equals + 1);
+      fields.emplace_back(DecodeFormComponent(key), DecodeFormComponent(value));
     }
     if (amp == std::string_view::npos) {
       break;
@@ -349,8 +349,7 @@ class FakeOAuthTokenServer {
 
   FakeOAuthTokenServer(pike::EventLoop& loop, Config config)
       : config_(std::move(config)),
-        server_(loop,
-                [this](std::string_view raw) { return Handle(raw); }) {}
+        server_(loop, [this](std::string_view raw) { return Handle(raw); }) {}
 
   [[nodiscard]] bool ok() const { return server_.ok(); }
   [[nodiscard]] std::string BaseUrl() const { return server_.BaseUrl(); }
@@ -406,20 +405,23 @@ class FakeOAuthTokenServer {
           FormValue(fields, "refresh_token") == expected_refresh_token_));
 
     if (!failure_error_.empty() || !grant_ok) {
-      const std::string error = failure_error_.empty() ? "invalid_grant" : failure_error_;
+      const std::string error =
+          failure_error_.empty() ? "invalid_grant" : failure_error_;
       std::string body = R"({"error":")" + JsonEscape(error) + R"(")";
       if (!failure_description_.empty()) {
-        body += R"(,"error_description":")" +
-                JsonEscape(failure_description_) + R"(")";
+        body += R"(,"error_description":")" + JsonEscape(failure_description_) +
+                R"(")";
       }
       body += "}";
       return JsonResponse(failure_status_ == 0 ? 400 : failure_status_, body);
     }
 
-    std::string body = R"({"access_token":")" + JsonEscape(config_.access_token) +
+    std::string body = R"({"access_token":")" +
+                       JsonEscape(config_.access_token) +
                        R"(","token_type":"Bearer")";
     if (!config_.refresh_token.empty()) {
-      body += R"(,"refresh_token":")" + JsonEscape(config_.refresh_token) + R"(")";
+      body +=
+          R"(,"refresh_token":")" + JsonEscape(config_.refresh_token) + R"(")";
     }
     body += R"(,"expires_in":)" + std::to_string(config_.expires_in_seconds);
     if (!config_.scope.empty()) {
@@ -430,10 +432,11 @@ class FakeOAuthTokenServer {
   }
 
   static HttpResponseScript JsonResponse(int status, std::string body,
-                                        std::string_view status_text = {}) {
+                                         std::string_view status_text = {}) {
     HttpResponseScript script;
     script.status = status;
-    script.status_text = status_text.empty() ? "Bad Request" : std::string{status_text};
+    script.status_text =
+        status_text.empty() ? "Bad Request" : std::string{status_text};
     script.headers.emplace_back("Content-Type", "application/json");
     script.chunks.push_back(std::move(body));
     return script;
@@ -459,7 +462,6 @@ inline std::string UrlQueryParam(std::string_view url, std::string_view key) {
   const auto fields = ParseFormBody(url.substr(question + 1));
   return FormValue(fields, key);
 }
-
 
 // Deterministic MCP Streamable-HTTP server (2025-06-18): one endpoint,
 // `Mcp-Session-Id` session enforcement, JSON or SSE JSON-RPC responses, and
@@ -601,22 +603,24 @@ class FakeMcpHttpServer {
       const std::string cursor = ExtractJsonString(request.body, "cursor");
       std::string tools;
       if (config_.paged_tools && cursor.empty()) {
-        tools = R"([{"name":"echo","description":"Echo the arguments JSON back.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}])";
+        tools =
+            R"([{"name":"echo","description":"Echo the arguments JSON back.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}])";
         return Json(200,
                     R"({"jsonrpc":"2.0","id":)" + id +
                         R"(,"result":{"tools":)" + tools +
                         R"(,"nextCursor":"page-2"}})",
                     "OK");
       }
-      tools = R"([{"name":"echo","description":"Echo the arguments JSON back.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}})";
+      tools =
+          R"([{"name":"echo","description":"Echo the arguments JSON back.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}})";
       if (!config_.paged_tools) {
         tools +=
             R"(,{"name":"fail_tool","description":"Always reports a tool error.","inputSchema":{"type":"object"}})";
       }
       tools += "]";
       return Json(200,
-                  R"({"jsonrpc":"2.0","id":)" + id +
-                      R"(,"result":{"tools":)" + tools + "}}",
+                  R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":{"tools":)" +
+                      tools + "}}",
                   "OK");
     }
 
@@ -637,8 +641,8 @@ class FakeMcpHttpServer {
             arguments = request.body.substr(start, end - start - 1);
           }
         }
-        result = R"({"content":[{"type":"text","text":")" + JsonEscape("echo:" + arguments) +
-                 R"("}],"isError":false})";
+        result = R"({"content":[{"type":"text","text":")" +
+                 JsonEscape("echo:" + arguments) + R"("}],"isError":false})";
       }
       const std::string response =
           R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":)" + result + "}";
@@ -646,7 +650,9 @@ class FakeMcpHttpServer {
         return Json(200, response, "OK");
       }
       const std::string sse =
-          "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n"
+          "event: message\ndata: "
+          "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/"
+          "progress\",\"params\":{\"progress\":1}}\n\n"
           "event: message\ndata: " +
           response + "\n\n";
       HttpResponseScript script;

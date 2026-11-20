@@ -55,8 +55,7 @@ std::array<std::uint8_t, 32> Sha256(std::span<const std::uint8_t> data) {
     message.push_back(0U);
   }
   for (int shift = 56; shift >= 0; shift -= 8) {
-    message.push_back(
-        static_cast<std::uint8_t>((bit_length >> shift) & 0xffU));
+    message.push_back(static_cast<std::uint8_t>((bit_length >> shift) & 0xffU));
   }
 
   for (std::size_t offset = 0; offset < message.size(); offset += 64U) {
@@ -69,12 +68,12 @@ std::array<std::uint8_t, 32> Sha256(std::span<const std::uint8_t> data) {
                  static_cast<std::uint32_t>(message[base + 3]);
     }
     for (std::size_t i = 16U; i < 64U; ++i) {
-      const std::uint32_t s0 =
-          RotateRight(words[i - 15U], 7U) ^
-          RotateRight(words[i - 15U], 18U) ^ (words[i - 15U] >> 3U);
-      const std::uint32_t s1 =
-          RotateRight(words[i - 2U], 17U) ^
-          RotateRight(words[i - 2U], 19U) ^ (words[i - 2U] >> 10U);
+      const std::uint32_t s0 = RotateRight(words[i - 15U], 7U) ^
+                               RotateRight(words[i - 15U], 18U) ^
+                               (words[i - 15U] >> 3U);
+      const std::uint32_t s1 = RotateRight(words[i - 2U], 17U) ^
+                               RotateRight(words[i - 2U], 19U) ^
+                               (words[i - 2U] >> 10U);
       words[i] = words[i - 16U] + s0 + words[i - 7U] + s1;
     }
 
@@ -119,10 +118,8 @@ std::array<std::uint8_t, 32> Sha256(std::span<const std::uint8_t> data) {
   std::array<std::uint8_t, 32> digest{};
   for (std::size_t i = 0; i < state.size(); ++i) {
     digest[i * 4U] = static_cast<std::uint8_t>((state[i] >> 24U) & 0xffU);
-    digest[i * 4U + 1U] =
-        static_cast<std::uint8_t>((state[i] >> 16U) & 0xffU);
-    digest[i * 4U + 2U] =
-        static_cast<std::uint8_t>((state[i] >> 8U) & 0xffU);
+    digest[i * 4U + 1U] = static_cast<std::uint8_t>((state[i] >> 16U) & 0xffU);
+    digest[i * 4U + 2U] = static_cast<std::uint8_t>((state[i] >> 8U) & 0xffU);
     digest[i * 4U + 3U] = static_cast<std::uint8_t>(state[i] & 0xffU);
   }
   return digest;
@@ -248,10 +245,9 @@ std::string PercentEncode(std::string_view text) {
   out.reserve(text.size());
   for (const char raw : text) {
     const auto c = static_cast<unsigned char>(raw);
-    const bool unreserved =
-        (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-        (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' ||
-        c == '~';
+    const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                            (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+                            c == '_' || c == '~';
     if (unreserved) {
       out.push_back(static_cast<char>(c));
       continue;

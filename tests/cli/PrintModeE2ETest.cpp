@@ -20,13 +20,14 @@ using pike::test::RunStreamOptions;
 
 namespace {
 
-std::string HelloFixturePath() { return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse"; }
-
-
+std::string HelloFixturePath() {
+  return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
+}
 
 }  // namespace
 
-TEST_CASE("Print mode E2E: PIKE_PROVIDER=mock pike --print writes the final reply") {
+TEST_CASE(
+    "Print mode E2E: PIKE_PROVIDER=mock pike --print writes the final reply") {
   const RunResult result =
       RunPike({"--print", "say hello"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
@@ -36,12 +37,13 @@ TEST_CASE("Print mode E2E: PIKE_PROVIDER=mock pike --print writes the final repl
   CHECK(result.stderr_text.empty());
 }
 
-TEST_CASE("Print mode E2E: scripted structured error fails non-zero with a diagnostic trace") {
-  const RunResult result =
-      RunPike({"--print", "trigger failure"},
-              {"PIKE_PROVIDER=mock",
-               "PIKE_MOCK_ERROR=RateLimited:mock rate limit hit",
-               "PIKE_RECOVERY_MAX_RETRIES=0"});
+TEST_CASE(
+    "Print mode E2E: scripted structured error fails non-zero with a "
+    "diagnostic trace") {
+  const RunResult result = RunPike(
+      {"--print", "trigger failure"},
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=RateLimited:mock rate limit hit",
+       "PIKE_RECOVERY_MAX_RETRIES=0"});
 
   CHECK(result.exit_code == 1);
   CHECK(result.stdout_text.empty());
@@ -59,11 +61,12 @@ TEST_CASE("Print mode E2E: PIKE_RECOVERY_MAX_RETRIES rejects invalid values") {
         "Error: PIKE_RECOVERY_MAX_RETRIES must be a non-negative integer\n");
 }
 
-TEST_CASE("Print mode E2E: terminal error after partial text keeps stdout clean") {
-  const RunResult result = RunPike(
-      {"--print", "partial failure"},
-      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
-       "PIKE_MOCK_ERROR=UpstreamServerError:mock upstream 500"});
+TEST_CASE(
+    "Print mode E2E: terminal error after partial text keeps stdout clean") {
+  const RunResult result =
+      RunPike({"--print", "partial failure"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+               "PIKE_MOCK_ERROR=UpstreamServerError:mock upstream 500"});
 
   CHECK(result.exit_code == 1);
   CHECK(result.stdout_text.empty());
@@ -104,7 +107,6 @@ TEST_CASE("Print mode E2E: provider selection is explicit") {
   }
 }
 
-
 namespace {
 
 // JSON-escapes a string for embedding as a JSON string value.
@@ -141,23 +143,34 @@ std::string MakeTurnSse(const std::string& text,
                         const std::string& finish_reason) {
   std::string sse =
       "data: {\"id\":\"chatcmpl-e2e\",\"object\":\"chat.completion.chunk\","
-      "\"created\":1737000000,\"model\":\"mock-model\",\"choices\":[{\"index\":0,"
-      "\"delta\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":null}]}\n\n";
+      "\"created\":1737000000,\"model\":\"mock-model\",\"choices\":[{\"index\":"
+      "0,"
+      "\"delta\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":"
+      "null}]}\n\n";
   if (!text.empty()) {
-    sse += "data: {\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
-           JsonEscape(text) + "\"},\"finish_reason\":null}]}\n\n";
+    sse +=
+        "data: "
+        "{\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{"
+        "\"content\":\"" +
+        JsonEscape(text) + "\"},\"finish_reason\":null}]}\n\n";
   }
   for (std::size_t i = 0; i < calls.size(); ++i) {
     const ScriptedToolCall& call = calls[i];
-    sse += "data: {\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{" +
-           std::string{"\"index\":"} + std::to_string(i) +
-           ",\"id\":\"" + call.id +
-           "\",\"type\":\"function\",\"function\":{\"name\":\"" + call.name +
-           "\",\"arguments\":\"" + JsonEscape(call.arguments) + "\"}}]},\"finish_reason\":null}]}\n\n";
+    sse +=
+        "data: "
+        "{\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{\"tool_"
+        "calls\":[{" +
+        std::string{"\"index\":"} + std::to_string(i) + ",\"id\":\"" + call.id +
+        "\",\"type\":\"function\",\"function\":{\"name\":\"" + call.name +
+        "\",\"arguments\":\"" + JsonEscape(call.arguments) +
+        "\"}}]},\"finish_reason\":null}]}\n\n";
   }
   sse += "data: [DONE]\n\n";
-  sse += "data: {\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" +
-         finish_reason + "\"}]}\n\n";
+  sse +=
+      "data: "
+      "{\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{},"
+      "\"finish_reason\":\"" +
+      finish_reason + "\"}]}\n\n";
   return sse;
 }
 
@@ -215,7 +228,9 @@ std::optional<glz::generic> ReadJsonFile(const std::string& path) {
 
 }  // namespace
 
-TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, verifies, and feeds results back") {
+TEST_CASE(
+    "Print mode E2E: mock multi-turn loop reads, edits, verifies, and feeds "
+    "results back") {
   TempDir workspace{"/tmp/pike-e2e-workspace-XXXXXX"};
   TempDir script_dir{"/tmp/pike-e2e-mock-XXXXXX"};
   TempDir capture_dir{"/tmp/pike-e2e-capture-XXXXXX"};
@@ -228,33 +243,40 @@ TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, verifies, and feed
 
   // Turn 0: read the file. Turn 1: edit it. Turn 2: verify with bash.
   // Turn 3: final answer with no tool calls.
-  WriteFile(script_dir.Path() + "/turn-0.sse",
-            MakeTurnSse("Reading the note. ",
-                        {ScriptedToolCall{.id = "call_read",
-                                          .name = "read",
-                                          .arguments = R"({"path":"note.txt"})"}},
-                        "tool_calls"));
-  WriteFile(script_dir.Path() + "/turn-1.sse",
-            MakeTurnSse("Editing. ",
-                        {ScriptedToolCall{.id = "call_edit",
-                                          .name = "edit",
-                                          .arguments =
-                                              R"({"path":"note.txt","edits":[{"oldText":"hello pike","newText":"hello world"}]})"}},
-                        "tool_calls"));
-  WriteFile(script_dir.Path() + "/turn-2.sse",
-            MakeTurnSse("Verifying. ",
-                        {ScriptedToolCall{.id = "call_verify",
-                                          .name = "bash",
-                                          .arguments = R"({"command":"grep -q 'hello world' note.txt"})"}},
-                        "tool_calls"));
+  WriteFile(
+      script_dir.Path() + "/turn-0.sse",
+      MakeTurnSse("Reading the note. ",
+                  {ScriptedToolCall{.id = "call_read",
+                                    .name = "read",
+                                    .arguments = R"({"path":"note.txt"})"}},
+                  "tool_calls"));
+  WriteFile(
+      script_dir.Path() + "/turn-1.sse",
+      MakeTurnSse(
+          "Editing. ",
+          {ScriptedToolCall{
+              .id = "call_edit",
+              .name = "edit",
+              .arguments =
+                  R"({"path":"note.txt","edits":[{"oldText":"hello pike","newText":"hello world"}]})"}},
+          "tool_calls"));
+  WriteFile(
+      script_dir.Path() + "/turn-2.sse",
+      MakeTurnSse(
+          "Verifying. ",
+          {ScriptedToolCall{
+              .id = "call_verify",
+              .name = "bash",
+              .arguments = R"({"command":"grep -q 'hello world' note.txt"})"}},
+          "tool_calls"));
   WriteFile(script_dir.Path() + "/turn-3.sse",
             MakeTurnSse("Note fixed.", {}, "stop"));
 
-  const RunResult result = RunPike(
-      {"--print", "please fix note.txt"},
-      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
-       "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
-      workspace.Path());
+  const RunResult result =
+      RunPike({"--print", "please fix note.txt"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+               "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
+              workspace.Path());
 
   CHECK(result.exit_code == 0);
   CHECK(result.stdout_text == "Note fixed.\n");
@@ -309,7 +331,9 @@ TEST_CASE("Print mode E2E: mock multi-turn loop reads, edits, verifies, and feed
         std::string::npos);
 }
 
-TEST_CASE("Print input: @files fold into the first prompt and empty input yields no prompts") {
+TEST_CASE(
+    "Print input: @files fold into the first prompt and empty input yields no "
+    "prompts") {
   TempDir dir{"/tmp/pike-print-input-XXXXXX"};
   REQUIRE(!dir.Path().empty());
   const std::string first = dir.Path() + "/first.txt";
@@ -317,8 +341,8 @@ TEST_CASE("Print input: @files fold into the first prompt and empty input yields
   WriteFile(first, "alpha content\n");
   WriteFile(second, "beta content");
 
-  const std::vector<std::string> args{
-      "@" + first, "first prompt", "@" + second, "second prompt"};
+  const std::vector<std::string> args{"@" + first, "first prompt", "@" + second,
+                                      "second prompt"};
   const auto prompts = pike::cli::BuildPrintPrompts(args, "stdin context\n");
   REQUIRE(prompts.has_value());
   REQUIRE(prompts->size() == 2);
@@ -333,8 +357,7 @@ TEST_CASE("Print input: @files fold into the first prompt and empty input yields
   CHECK(empty->empty());
 
   const std::vector<std::string> whitespace_prompt{" \n\t"};
-  const auto whitespace =
-      pike::cli::BuildPrintPrompts(whitespace_prompt, "");
+  const auto whitespace = pike::cli::BuildPrintPrompts(whitespace_prompt, "");
   REQUIRE(whitespace.has_value());
   CHECK(whitespace->empty());
 
@@ -345,7 +368,9 @@ TEST_CASE("Print input: @files fold into the first prompt and empty input yields
   CHECK(failed.error().message.find("pike-print-file") != std::string::npos);
 }
 
-TEST_CASE("Print mode E2E: a prompt without --print selects print on non-TTY streams") {
+TEST_CASE(
+    "Print mode E2E: a prompt without --print selects print on non-TTY "
+    "streams") {
   const RunResult result =
       RunPike({"say hello"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
@@ -355,15 +380,15 @@ TEST_CASE("Print mode E2E: a prompt without --print selects print on non-TTY str
   CHECK(result.stderr_text.empty());
 }
 
-TEST_CASE("Print mode E2E: mixed TTY streams select print or help without blocking") {
+TEST_CASE(
+    "Print mode E2E: mixed TTY streams select print or help without blocking") {
   const std::vector<std::string> env{"PIKE_PROVIDER=mock",
                                      "PIKE_MOCK_SSE=" + HelloFixturePath()};
 
   SUBCASE("stdin TTY + stdout pipe with a prompt selects print") {
     RunStreamOptions options;
     options.stdin_tty = true;
-    const RunResult result =
-        RunPikeWithStreams({"say hello"}, env, options);
+    const RunResult result = RunPikeWithStreams({"say hello"}, env, options);
     CHECK(result.exit_code == 0);
     CHECK(result.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
     CHECK(result.stderr_text.empty());
@@ -379,7 +404,8 @@ TEST_CASE("Print mode E2E: mixed TTY streams select print or help without blocki
     CHECK(result.stderr_text.empty());
   }
 
-  SUBCASE("stdin pipe + stdout TTY with a prompt selects print and reads stdin") {
+  SUBCASE(
+      "stdin pipe + stdout TTY with a prompt selects print and reads stdin") {
     TempDir capture_dir{"/tmp/pike-e2e-tty-capture-XXXXXX"};
     REQUIRE(!capture_dir.Path().empty());
     std::vector<std::string> capture_env = env;
@@ -394,8 +420,7 @@ TEST_CASE("Print mode E2E: mixed TTY streams select print or help without blocki
     CHECK(result.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
     CHECK(result.stderr_text.empty());
 
-    const auto request =
-        ReadJsonFile(capture_dir.Path() + "/request-0.json");
+    const auto request = ReadJsonFile(capture_dir.Path() + "/request-0.json");
     REQUIRE(request.has_value());
     CHECK((*request)["messages"].get_array()[0]["content"].get_string() ==
           "piped context line\nsummarize");
@@ -431,10 +456,13 @@ TEST_CASE("Print mode E2E: mixed TTY streams select print or help without blocki
   }
 }
 
-TEST_CASE("Print mode E2E: explicit --print rejects empty and whitespace-only input") {
+TEST_CASE(
+    "Print mode E2E: explicit --print rejects empty and whitespace-only "
+    "input") {
   const std::vector<std::string> env{"PIKE_PROVIDER=mock"};
   const std::string expected_error =
-      "Error: no prompt provided; pass prompt text, pipe stdin, or use --help\n";
+      "Error: no prompt provided; pass prompt text, pipe stdin, or use "
+      "--help\n";
 
   SUBCASE("whitespace-only positional with empty stdin") {
     const RunResult result = RunPike({"--print", " \n\t "}, env);
@@ -451,8 +479,7 @@ TEST_CASE("Print mode E2E: explicit --print rejects empty and whitespace-only in
   }
 
   SUBCASE("whitespace-only positional and whitespace-only stdin") {
-    const RunResult result =
-        RunPike({"--print", " \t"}, env, {}, "\n\t ");
+    const RunResult result = RunPike({"--print", " \t"}, env, {}, "\n\t ");
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text == expected_error);
@@ -476,8 +503,8 @@ TEST_CASE("Print mode E2E: piped stdin prefixes the first prompt") {
 
   const RunResult result = RunPike(
       {"summarize the change"},
-      {"PIKE_PROVIDER=mock", "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
-      {}, "piped context line\n");
+      {"PIKE_PROVIDER=mock", "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()}, {},
+      "piped context line\n");
 
   CHECK(result.exit_code == 0);
   CHECK(result.stdout_text == "Hello from the pike mock adapter.\n");
@@ -491,7 +518,9 @@ TEST_CASE("Print mode E2E: piped stdin prefixes the first prompt") {
   CHECK(prompt.find("summarize the change") != std::string::npos);
 }
 
-TEST_CASE("Print mode E2E: multiple prompts run in order and only the final answer is printed") {
+TEST_CASE(
+    "Print mode E2E: multiple prompts run in order and only the final answer "
+    "is printed") {
   TempDir workspace{"/tmp/pike-e2e-multi-workspace-XXXXXX"};
   TempDir script_dir{"/tmp/pike-e2e-multi-script-XXXXXX"};
   TempDir capture_dir{"/tmp/pike-e2e-multi-capture-XXXXXX"};
@@ -506,12 +535,12 @@ TEST_CASE("Print mode E2E: multiple prompts run in order and only the final answ
   WriteFile(script_dir.Path() + "/turn-1.sse",
             MakeTurnSse("second answer", {}, "stop"));
 
-  const RunResult result = RunPike(
-      {"--print", "@one.txt", "@two.txt", "first prompt", "--",
-       "second prompt"},
-      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
-       "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
-      workspace.Path(), "piped context line\n");
+  const RunResult result =
+      RunPike({"--print", "@one.txt", "@two.txt", "first prompt", "--",
+               "second prompt"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+               "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
+              workspace.Path(), "piped context line\n");
 
   CHECK(result.exit_code == 0);
   CHECK(result.stdout_text == "second answer\n");
@@ -540,7 +569,9 @@ TEST_CASE("Print mode E2E: multiple prompts run in order and only the final answ
   CHECK(second_messages[2]["content"].get_string() == "second prompt");
 }
 
-TEST_CASE("Print mode E2E: empty piped stdin with multiple prompts runs every prompt") {
+TEST_CASE(
+    "Print mode E2E: empty piped stdin with multiple prompts runs every "
+    "prompt") {
   TempDir script_dir{"/tmp/pike-e2e-empty-stdin-XXXXXX"};
   TempDir capture_dir{"/tmp/pike-e2e-empty-stdin-capture-XXXXXX"};
   REQUIRE(!script_dir.Path().empty());
@@ -550,11 +581,11 @@ TEST_CASE("Print mode E2E: empty piped stdin with multiple prompts runs every pr
   WriteFile(script_dir.Path() + "/turn-1.sse",
             MakeTurnSse("second answer", {}, "stop"));
 
-  const RunResult result = RunPike(
-      {"--print", "first prompt", "second prompt"},
-      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
-       "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
-      {}, "");
+  const RunResult result =
+      RunPike({"--print", "first prompt", "second prompt"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+               "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
+              {}, "");
 
   CHECK(result.exit_code == 0);
   CHECK(result.stdout_text == "second answer\n");
@@ -573,7 +604,9 @@ TEST_CASE("Print mode E2E: empty piped stdin with multiple prompts runs every pr
   CHECK(second_messages[2]["content"].get_string() == "second prompt");
 }
 
-TEST_CASE("Print mode E2E: a length-truncated final answer still prints its text and exits non-zero") {
+TEST_CASE(
+    "Print mode E2E: a length-truncated final answer still prints its text and "
+    "exits non-zero") {
   TempDir workspace{"/tmp/pike-e2e-length-workspace-XXXXXX"};
   TempDir script_dir{"/tmp/pike-e2e-length-script-XXXXXX"};
   REQUIRE(!workspace.Path().empty());
@@ -581,10 +614,10 @@ TEST_CASE("Print mode E2E: a length-truncated final answer still prints its text
   WriteFile(script_dir.Path() + "/turn-0.sse",
             MakeTurnSse("partial answer", {}, "length"));
 
-  const RunResult result = RunPike(
-      {"--print", "truncate the answer"},
-      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path()},
-      workspace.Path());
+  const RunResult result =
+      RunPike({"--print", "truncate the answer"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path()},
+              workspace.Path());
 
   CHECK(result.exit_code == 1);
   CHECK(result.stdout_text == "partial answer\n");
@@ -603,7 +636,9 @@ TEST_CASE("Print mode E2E: @file read failures are usage errors on stderr") {
   CHECK(result.stderr_text.find("pike-e2e-file") != std::string::npos);
 }
 
-TEST_CASE("Print mode E2E: an aborted/error final answer is non-zero with no stdout text") {
+TEST_CASE(
+    "Print mode E2E: an aborted/error final answer is non-zero with no stdout "
+    "text") {
   // A run that ends aborted exits non-zero like pi's print mode
   // (print-mode.ts:154), but the stderr line is the outcome detail, not an
   // Error[..] failure report (ADR-0007).
@@ -627,16 +662,17 @@ TEST_CASE("Print mode E2E: an aborted/error final answer is non-zero with no std
       "Error[RateLimited] (sys_or_http=0): mock rate limit\n"));
 }
 
-TEST_CASE("Print mode E2E: --resume/--fork validation precedence over prompt input") {
+TEST_CASE(
+    "Print mode E2E: --resume/--fork validation precedence over prompt input") {
   const std::vector<std::string> env{"PIKE_PROVIDER=mock"};
   const std::string no_prompt =
-      "Error: no prompt provided; pass prompt text, pipe stdin, or use --help\n";
+      "Error: no prompt provided; pass prompt text, pipe stdin, or use "
+      "--help\n";
 
   SUBCASE("--fork without --resume wins over an unreadable @file") {
-    const RunResult result = RunPike(
-        {"--fork", "r-missing", "--print", "@/nonexistent/pike-priority",
-         "prompt"},
-        env);
+    const RunResult result = RunPike({"--fork", "r-missing", "--print",
+                                      "@/nonexistent/pike-priority", "prompt"},
+                                     env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text ==
@@ -644,8 +680,7 @@ TEST_CASE("Print mode E2E: --resume/--fork validation precedence over prompt inp
   }
 
   SUBCASE("--fork without --resume wins over missing input") {
-    const RunResult result =
-        RunPike({"--fork", "r-missing", "--print"}, env);
+    const RunResult result = RunPike({"--fork", "r-missing", "--print"}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text ==
@@ -653,8 +688,7 @@ TEST_CASE("Print mode E2E: --resume/--fork validation precedence over prompt inp
   }
 
   SUBCASE("missing input is reported before opening the resumed session") {
-    const RunResult result =
-        RunPike({"--resume", "s-missing", "--print"}, env);
+    const RunResult result = RunPike({"--resume", "s-missing", "--print"}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text == no_prompt);
@@ -671,10 +705,9 @@ TEST_CASE("Print mode E2E: --resume/--fork validation precedence over prompt inp
   }
 
   SUBCASE("an unreadable @file is reported before opening the session") {
-    const RunResult result = RunPike(
-        {"--resume", "s-missing", "--print", "@/nonexistent/pike-priority",
-         "prompt"},
-        env);
+    const RunResult result = RunPike({"--resume", "s-missing", "--print",
+                                      "@/nonexistent/pike-priority", "prompt"},
+                                     env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text.starts_with(
@@ -702,7 +735,9 @@ TEST_CASE("Print mode E2E: --resume/--fork validation precedence over prompt inp
   }
 }
 
-TEST_CASE("Print mode E2E: a configured MCP stdio server registers and executes tools") {
+TEST_CASE(
+    "Print mode E2E: a configured MCP stdio server registers and executes "
+    "tools") {
   TempDir workspace{"/tmp/pike-e2e-mcp-workspace-XXXXXX"};
   TempDir mcp_dir{"/tmp/pike-e2e-mcp-config-XXXXXX"};
   TempDir script_dir{"/tmp/pike-e2e-mcp-script-XXXXXX"};
@@ -713,27 +748,31 @@ TEST_CASE("Print mode E2E: a configured MCP stdio server registers and executes 
   REQUIRE(!capture_dir.Path().empty());
 
   const std::string config_path = mcp_dir.Path() + "/mcp.json";
-  WriteFile(config_path,
-            std::string{"{\"servers\":[{\"name\":\"demo\",\"transport\":\"stdio\","
-                        "\"command\":\""} +
-                JsonEscape(PIKE_FAKE_MCP_SERVER_BIN) +
-                "\",\"args\":[\"normal\"],\"request_timeout_ms\":5000}]}");
+  WriteFile(
+      config_path,
+      std::string{"{\"servers\":[{\"name\":\"demo\",\"transport\":\"stdio\","
+                  "\"command\":\""} +
+          JsonEscape(PIKE_FAKE_MCP_SERVER_BIN) +
+          "\",\"args\":[\"normal\"],\"request_timeout_ms\":5000}]}");
 
   // Turn 0 asks for the MCP-discovered tool; the fake server echoes the
   // params payload back as the tool result. Turn 1 answers with plain text.
-  WriteFile(script_dir.Path() + "/turn-0.sse",
-            MakeTurnSse("", {ScriptedToolCall{.id = "call_mcp",
-                                              .name = "mcp__demo__echo",
-                                              .arguments = R"({"text":"hello mcp"})"}},
-                        "tool_calls"));
-  WriteFile(script_dir.Path() + "/turn-1.sse", MakeTurnSse("MCP replied.", {}, "stop"));
+  WriteFile(
+      script_dir.Path() + "/turn-0.sse",
+      MakeTurnSse("",
+                  {ScriptedToolCall{.id = "call_mcp",
+                                    .name = "mcp__demo__echo",
+                                    .arguments = R"({"text":"hello mcp"})"}},
+                  "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-1.sse",
+            MakeTurnSse("MCP replied.", {}, "stop"));
 
-  const RunResult result = RunPike(
-      {"--print", "use the mcp tool"},
-      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
-       "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path(),
-       "PIKE_MCP_CONFIG=" + config_path},
-      workspace.Path());
+  const RunResult result =
+      RunPike({"--print", "use the mcp tool"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+               "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path(),
+               "PIKE_MCP_CONFIG=" + config_path},
+              workspace.Path());
 
   CHECK(result.exit_code == 0);
   CHECK(result.stdout_text == "MCP replied.\n");
@@ -768,19 +807,22 @@ TEST_CASE("Print mode E2E: a configured MCP stdio server registers and executes 
         R"({"name":"echo","arguments":{"text":"hello mcp"}})");
 }
 
-TEST_CASE("Print mode E2E: an unusable MCP server configuration fails before the run") {
+TEST_CASE(
+    "Print mode E2E: an unusable MCP server configuration fails before the "
+    "run") {
   TempDir workspace{"/tmp/pike-e2e-mcp-bad-workspace-XXXXXX"};
   TempDir mcp_dir{"/tmp/pike-e2e-mcp-bad-config-XXXXXX"};
   REQUIRE(!workspace.Path().empty());
 
   const std::string config_path = mcp_dir.Path() + "/mcp.json";
-  WriteFile(config_path,
-            R"({"servers":[{"name":"broken","command":"/nonexistent/pike-mcp-server"}]})");
+  WriteFile(
+      config_path,
+      R"({"servers":[{"name":"broken","command":"/nonexistent/pike-mcp-server"}]})");
 
-  const RunResult result = RunPike(
-      {"--print", "hello"},
-      {"PIKE_PROVIDER=mock", "PIKE_MCP_CONFIG=" + config_path},
-      workspace.Path());
+  const RunResult result =
+      RunPike({"--print", "hello"},
+              {"PIKE_PROVIDER=mock", "PIKE_MCP_CONFIG=" + config_path},
+              workspace.Path());
 
   CHECK(result.exit_code == 2);
   CHECK(result.stdout_text.empty());
@@ -847,7 +889,9 @@ std::string BaseUrlOf(const std::string& mcp_url) {
 
 }  // namespace
 
-TEST_CASE("Print mode E2E: a configured MCP Streamable-HTTP server registers and executes tools") {
+TEST_CASE(
+    "Print mode E2E: a configured MCP Streamable-HTTP server registers and "
+    "executes tools") {
   TempDir workspace{"/tmp/pike-e2e-mcp-http-workspace-XXXXXX"};
   TempDir mcp_dir{"/tmp/pike-e2e-mcp-http-config-XXXXXX"};
   TempDir script_dir{"/tmp/pike-e2e-mcp-http-script-XXXXXX"};
@@ -858,25 +902,27 @@ TEST_CASE("Print mode E2E: a configured MCP Streamable-HTTP server registers and
   REQUIRE(!server.Url().empty());
 
   const std::string config_path = mcp_dir.Path() + "/mcp.json";
-  WriteFile(config_path,
-            std::string{R"({"servers":[{"name":"demo","transport":"http","url":")"} +
-                JsonEscape(server.Url()) +
-                R"(","request_timeout_ms":5000}]})");
+  WriteFile(
+      config_path,
+      std::string{R"({"servers":[{"name":"demo","transport":"http","url":")"} +
+          JsonEscape(server.Url()) + R"(","request_timeout_ms":5000}]})");
 
-  WriteFile(script_dir.Path() + "/turn-0.sse",
-            MakeTurnSse("", {ScriptedToolCall{.id = "call_http_mcp",
-                                              .name = "mcp__demo__echo",
-                                              .arguments = R"({"text":"hello http"})"}},
-                        "tool_calls"));
+  WriteFile(
+      script_dir.Path() + "/turn-0.sse",
+      MakeTurnSse("",
+                  {ScriptedToolCall{.id = "call_http_mcp",
+                                    .name = "mcp__demo__echo",
+                                    .arguments = R"({"text":"hello http"})"}},
+                  "tool_calls"));
   WriteFile(script_dir.Path() + "/turn-1.sse",
             MakeTurnSse("HTTP MCP replied.", {}, "stop"));
 
-  const RunResult result = RunPike(
-      {"--print", "use the http mcp tool"},
-      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
-       "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path(),
-       "PIKE_MCP_CONFIG=" + config_path},
-      workspace.Path());
+  const RunResult result =
+      RunPike({"--print", "use the http mcp tool"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+               "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path(),
+               "PIKE_MCP_CONFIG=" + config_path},
+              workspace.Path());
 
   CHECK(result.exit_code == 0);
   CHECK(result.stdout_text == "HTTP MCP replied.\n");
@@ -899,7 +945,8 @@ TEST_CASE("Print mode E2E: a configured MCP Streamable-HTTP server registers and
   CHECK(messages[2]["content"].get_string() == R"(echo:{"text":"hello http"})");
 }
 
-TEST_CASE("Print mode E2E: an expired MCP HTTP token refreshes before the tool run") {
+TEST_CASE(
+    "Print mode E2E: an expired MCP HTTP token refreshes before the tool run") {
   TempDir workspace{"/tmp/pike-e2e-mcp-refresh-workspace-XXXXXX"};
   TempDir mcp_dir{"/tmp/pike-e2e-mcp-refresh-config-XXXXXX"};
   TempDir script_dir{"/tmp/pike-e2e-mcp-refresh-script-XXXXXX"};
@@ -912,36 +959,40 @@ TEST_CASE("Print mode E2E: an expired MCP HTTP token refreshes before the tool r
   const std::string base_url = BaseUrlOf(server.Url());
 
   const std::string credential_path = secret_dir.Path() + "/credentials.json";
-  WriteFile(credential_path,
-            std::string{R"({"credentials":[{"server_url":")"} +
-                JsonEscape(server.Url()) +
-                R"(","access_token":"expired-token","refresh_token":"e2e-refresh-token",)" +
-                R"("token_type":"Bearer","expires_at_unix_ms":1000,"client_id":"e2e-client"}]})");
+  WriteFile(
+      credential_path,
+      std::string{R"({"credentials":[{"server_url":")"} +
+          JsonEscape(server.Url()) +
+          R"(","access_token":"expired-token","refresh_token":"e2e-refresh-token",)" +
+          R"("token_type":"Bearer","expires_at_unix_ms":1000,"client_id":"e2e-client"}]})");
 
   const std::string config_path = mcp_dir.Path() + "/mcp.json";
-  WriteFile(config_path,
-            std::string{R"({"servers":[{"name":"demo","transport":"http","url":")"} +
-                JsonEscape(server.Url()) +
-                R"(","request_timeout_ms":5000,"oauth":{"client_id":"e2e-client",)" +
-                R"("authorization_endpoint":")" + JsonEscape(base_url) +
-                R"(/authorize","token_endpoint":")" + JsonEscape(base_url) +
-                R"(/token","scope":"tools.read"}}]})");
+  WriteFile(
+      config_path,
+      std::string{R"({"servers":[{"name":"demo","transport":"http","url":")"} +
+          JsonEscape(server.Url()) +
+          R"(","request_timeout_ms":5000,"oauth":{"client_id":"e2e-client",)" +
+          R"("authorization_endpoint":")" + JsonEscape(base_url) +
+          R"(/authorize","token_endpoint":")" + JsonEscape(base_url) +
+          R"(/token","scope":"tools.read"}}]})");
 
   WriteFile(script_dir.Path() + "/turn-0.sse",
-            MakeTurnSse("", {ScriptedToolCall{.id = "call_refreshed",
-                                              .name = "mcp__demo__echo",
-                                              .arguments = R"({"text":"after refresh"})"}},
-                        "tool_calls"));
+            MakeTurnSse(
+                "",
+                {ScriptedToolCall{.id = "call_refreshed",
+                                  .name = "mcp__demo__echo",
+                                  .arguments = R"({"text":"after refresh"})"}},
+                "tool_calls"));
   WriteFile(script_dir.Path() + "/turn-1.sse",
             MakeTurnSse("Refreshed and called.", {}, "stop"));
 
-  const RunResult result = RunPike(
-      {"--print", "use the refreshed http mcp tool"},
-      {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
-       "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path(),
-       "PIKE_MCP_CONFIG=" + config_path,
-       "PIKE_MCP_CREDENTIALS=" + credential_path},
-      workspace.Path());
+  const RunResult result =
+      RunPike({"--print", "use the refreshed http mcp tool"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+               "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path(),
+               "PIKE_MCP_CONFIG=" + config_path,
+               "PIKE_MCP_CREDENTIALS=" + credential_path},
+              workspace.Path());
 
   CHECK(result.exit_code == 0);
   CHECK(result.stdout_text == "Refreshed and called.\n");

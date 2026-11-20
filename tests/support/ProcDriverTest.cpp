@@ -139,9 +139,9 @@ TEST_CASE("ProcDriver captures exit status and separates stdout from stderr") {
   ProcDriver procs(loop);
 
   Captured captured;
-  const auto spawn =
-      procs.Spawn({"/bin/sh", "-c", "printf 'hello-out'; printf 'hello-err' >&2; exit 7"},
-                  {}, {}, CaptureExit(captured));
+  const auto spawn = procs.Spawn(
+      {"/bin/sh", "-c", "printf 'hello-out'; printf 'hello-err' >&2; exit 7"},
+      {}, {}, CaptureExit(captured));
   REQUIRE(spawn.has_value());
   CHECK(!captured.finished);
 
@@ -169,8 +169,8 @@ TEST_CASE("ProcDriver continuous output flood cannot starve timers") {
   config.max_output_bytes = 4096;
 
   Captured captured;
-  const auto spawn = procs.Spawn({"/usr/bin/yes"}, config, {},
-                                 CaptureExit(captured));
+  const auto spawn =
+      procs.Spawn({"/usr/bin/yes"}, config, {}, CaptureExit(captured));
   REQUIRE(spawn.has_value());
 
   bool timer_fired = false;
@@ -197,16 +197,19 @@ TEST_CASE("ProcDriver streams concurrent children while timers keep firing") {
   // the timer must fire between the first and last chunks of a child whose
   // writes are separated by long sleeps.
   std::vector<std::string> events;
-  (void)loop.ScheduleTimer(base + 80ms, [&events] { events.push_back("timer"); });
+  (void)loop.ScheduleTimer(base + 80ms,
+                           [&events] { events.push_back("timer"); });
 
   Captured captured_a;
   const auto stream_a = procs.Spawn(
-      {"/bin/sh", "-c", "printf 'a1'; sleep 0.2; printf 'a2'; sleep 0.2; printf 'a3'"},
+      {"/bin/sh", "-c",
+       "printf 'a1'; sleep 0.2; printf 'a2'; sleep 0.2; printf 'a3'"},
       {},
       [&events](ProcDriver::Stream stream, std::string_view data) {
-        events.push_back(
-            std::string(stream == ProcDriver::Stream::kStdout ? "A-out:" : "A-err:") +
-            std::string(data));
+        events.push_back(std::string(stream == ProcDriver::Stream::kStdout
+                                         ? "A-out:"
+                                         : "A-err:") +
+                         std::string(data));
       },
       CaptureExit(captured_a));
   REQUIRE(stream_a.has_value());
@@ -217,9 +220,10 @@ TEST_CASE("ProcDriver streams concurrent children while timers keep firing") {
        "printf 'b1' >&2; sleep 0.1; printf 'b2'; printf 'b3' >&2; exit 5"},
       {},
       [&events](ProcDriver::Stream stream, std::string_view data) {
-        events.push_back(
-            std::string(stream == ProcDriver::Stream::kStdout ? "B-out:" : "B-err:") +
-            std::string(data));
+        events.push_back(std::string(stream == ProcDriver::Stream::kStdout
+                                         ? "B-out:"
+                                         : "B-err:") +
+                         std::string(data));
       },
       CaptureExit(captured_b));
   REQUIRE(stream_b.has_value());
@@ -264,7 +268,8 @@ TEST_CASE("ProcDriver streams concurrent children while timers keep firing") {
   CHECK(!procs.Cancel(*stream_b));
 }
 
-TEST_CASE("ProcDriver truncates at the byte cap without deadlocking the child") {
+TEST_CASE(
+    "ProcDriver truncates at the byte cap without deadlocking the child") {
   EventLoop loop;
   ProcDriver procs(loop);
 
@@ -313,7 +318,8 @@ TEST_CASE("ProcDriver truncates at the byte cap without deadlocking the child") 
   CHECK(callback_stderr_bytes == kCap);
 }
 
-TEST_CASE("ProcDriver kills the process group and resolves kTimeout on deadline") {
+TEST_CASE(
+    "ProcDriver kills the process group and resolves kTimeout on deadline") {
   EventLoop loop;
   ProcDriver procs(loop);
 
@@ -324,9 +330,9 @@ TEST_CASE("ProcDriver kills the process group and resolves kTimeout on deadline"
   config.deadline = EventLoop::Now() + 200ms;
 
   Captured captured;
-  const auto spawn = procs.Spawn(
-      {"/bin/sh", "-c", "echo $$; sleep 60 & echo $!; wait"}, config, {},
-      CaptureExit(captured));
+  const auto spawn =
+      procs.Spawn({"/bin/sh", "-c", "echo $$; sleep 60 & echo $!; wait"},
+                  config, {}, CaptureExit(captured));
   REQUIRE(spawn.has_value());
 
   const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
@@ -362,7 +368,9 @@ TEST_CASE("ProcDriver kills the process group and resolves kTimeout on deadline"
   CHECK(!procs.Cancel(*spawn));
 }
 
-TEST_CASE("ProcDriver cancellation kills an orphaned group after the leader is reaped") {
+TEST_CASE(
+    "ProcDriver cancellation kills an orphaned group after the leader is "
+    "reaped") {
   EventLoop loop;
   ProcDriver procs(loop);
 
@@ -370,8 +378,9 @@ TEST_CASE("ProcDriver cancellation kills an orphaned group after the leader is r
   // exits at once. The driver reaps the leader within milliseconds while
   // the orphaned grandchild keeps running and holds the stdout pipe open.
   Captured captured;
-  const auto spawn = procs.Spawn({"/bin/sh", "-c", "(sleep 60) & echo $!; exit 0"},
-                                 {}, {}, CaptureExit(captured));
+  const auto spawn =
+      procs.Spawn({"/bin/sh", "-c", "(sleep 60) & echo $!; exit 0"}, {}, {},
+                  CaptureExit(captured));
   REQUIRE(spawn.has_value());
 
   (void)loop.ScheduleTimer(EventLoop::Now() + 100ms,
@@ -390,7 +399,8 @@ TEST_CASE("ProcDriver cancellation kills an orphaned group after the leader is r
   CHECK(WaitProcessNotAlive(grandchild_pid, 2s));
 }
 
-TEST_CASE("ProcDriver deadline kills an orphaned group after the leader is reaped") {
+TEST_CASE(
+    "ProcDriver deadline kills an orphaned group after the leader is reaped") {
   EventLoop loop;
   ProcDriver procs(loop);
 
@@ -400,8 +410,9 @@ TEST_CASE("ProcDriver deadline kills an orphaned group after the leader is reape
   config.deadline = EventLoop::Now() + 200ms;
 
   Captured captured;
-  const auto spawn = procs.Spawn({"/bin/sh", "-c", "(sleep 60) & echo $!; exit 0"},
-                                 config, {}, CaptureExit(captured));
+  const auto spawn =
+      procs.Spawn({"/bin/sh", "-c", "(sleep 60) & echo $!; exit 0"}, config, {},
+                  CaptureExit(captured));
   REQUIRE(spawn.has_value());
 
   const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
@@ -432,7 +443,9 @@ TEST_CASE("ProcDriver reports signal death with the terminating signal") {
   CHECK(captured.outcome.exit_code == -1);
 }
 
-TEST_CASE("ProcDriver explicit cancellation kills the child and releases all descriptors") {
+TEST_CASE(
+    "ProcDriver explicit cancellation kills the child and releases all "
+    "descriptors") {
   EventLoop loop;
   ProcDriver procs(loop);
   const long fds_before = CountOpenFds();
@@ -588,7 +601,8 @@ TEST_CASE("ProcDriver destruction hands in-flight children to the reactor") {
   CHECK(CountOpenFds() == fds_before);
 }
 
-TEST_CASE("ProcDriver Spawn keeps the reactor responsive while confirming exec") {
+TEST_CASE(
+    "ProcDriver Spawn keeps the reactor responsive while confirming exec") {
   EventLoop loop;
   ProcDriver procs(loop);
 
@@ -597,7 +611,8 @@ TEST_CASE("ProcDriver Spawn keeps the reactor responsive while confirming exec")
   // must be driven through the reactor instead: an already-expired timer
   // scheduled before Spawn fires before Spawn returns.
   bool failure_timer_fired = false;
-  (void)loop.ScheduleTimer(EventLoop::Now(), [&] { failure_timer_fired = true; });
+  (void)loop.ScheduleTimer(EventLoop::Now(),
+                           [&] { failure_timer_fired = true; });
   const auto missing =
       procs.Spawn({"/nonexistent/pike-no-such-binary"}, {}, {}, {});
   REQUIRE(!missing.has_value());
@@ -605,7 +620,8 @@ TEST_CASE("ProcDriver Spawn keeps the reactor responsive while confirming exec")
   CHECK(failure_timer_fired);
 
   bool success_timer_fired = false;
-  (void)loop.ScheduleTimer(EventLoop::Now(), [&] { success_timer_fired = true; });
+  (void)loop.ScheduleTimer(EventLoop::Now(),
+                           [&] { success_timer_fired = true; });
   Captured captured;
   const auto spawn =
       procs.Spawn({"/bin/sh", "-c", "exit 0"}, {}, {}, CaptureExit(captured));
@@ -652,7 +668,9 @@ TEST_CASE("ProcDriver failed exec reaps the abandoned child on the reactor") {
   CHECK(CountOpenFds() == fds_before);
 }
 
-TEST_CASE("ProcDriver spawn fails fast at the nested-pump depth limit and reaps the child") {
+TEST_CASE(
+    "ProcDriver spawn fails fast at the nested-pump depth limit and reaps the "
+    "child") {
   EventLoop loop;
   ProcDriver procs(loop);
   const long fds_before = CountOpenFds();
@@ -713,7 +731,8 @@ TEST_CASE("ProcDriver spawn fails fast at the nested-pump depth limit and reaps 
   CHECK(CountOpenFds() == fds_before);
 }
 
-TEST_CASE("ProcDriver rejects a pidfd registration failure and cleans up the child") {
+TEST_CASE(
+    "ProcDriver rejects a pidfd registration failure and cleans up the child") {
   EventLoop loop;
   ProcDriver procs(loop);
   const long before = CountOpenFds();
@@ -735,7 +754,8 @@ TEST_CASE("ProcDriver rejects a pidfd registration failure and cleans up the chi
     }
     closedir(dir);
     REQUIRE(occupied >= 0);
-    REQUIRE(loop.RegisterFd(occupied, EPOLLIN, [](std::uint32_t) {}).has_value());
+    REQUIRE(
+        loop.RegisterFd(occupied, EPOLLIN, [](std::uint32_t) {}).has_value());
   });
   const auto spawn = procs.Spawn({"/bin/sh", "-c", "sleep 60"}, {}, {}, {});
   REQUIRE(occupied >= 0);
@@ -768,9 +788,12 @@ TEST_CASE("ProcDriver reaps a child when pidfd_open is unavailable") {
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EMFILE),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
-    sock_fprog program{static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])), filter};
+    sock_fprog program{
+        static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])),
+        filter};
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
-        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) _exit(77);
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0)
+      _exit(77);
     EventLoop loop;
     ProcDriver procs(loop);
     const long before = CountOpenFds();
@@ -807,7 +830,7 @@ TEST_CASE("ProcDriver spawn setup failure leaks no descriptors") {
   // Counting spare descriptors directly is unreliable because /proc/self/fd
   // includes the directory handle and can differ from the process limit.
   struct RlimitRestore {
-    struct rlimit previous {};
+    struct rlimit previous{};
     bool armed{false};
     void Engage(struct rlimit next) {
       if (!armed) {
@@ -823,7 +846,7 @@ TEST_CASE("ProcDriver spawn setup failure leaks no descriptors") {
     }
   } guard;
 
-  struct rlimit original {};
+  struct rlimit original{};
   REQUIRE(getrlimit(RLIMIT_NOFILE, &original) == 0);
   rlim_t target = original.rlim_cur > 64 ? 64 : original.rlim_cur;
   if (target < static_cast<rlim_t>(fds_before + 8)) {
@@ -882,7 +905,8 @@ TEST_CASE("ProcDriver surfaces structured spawn errors") {
   CHECK(missing.error().code == pike::ErrorCode::kSubprocessFailed);
 }
 
-TEST_CASE("ProcDriver streams stdin to a child and delivers EOF on CloseStdin") {
+TEST_CASE(
+    "ProcDriver streams stdin to a child and delivers EOF on CloseStdin") {
   EventLoop loop;
   ProcDriver procs(loop);
 
@@ -891,11 +915,12 @@ TEST_CASE("ProcDriver streams stdin to a child and delivers EOF on CloseStdin") 
   ProcDriver::SpawnConfig config;
   config.stdin_pipe = true;
   Captured captured;
-  const auto spawn = procs.Spawn({"/bin/cat"}, config, {}, CaptureExit(captured));
+  const auto spawn =
+      procs.Spawn({"/bin/cat"}, config, {}, CaptureExit(captured));
   REQUIRE(spawn.has_value());
 
-  REQUIRE(procs.SetStdinWritableCallback(
-              *spawn, [](pike::OpId) {}) .has_value());
+  REQUIRE(
+      procs.SetStdinWritableCallback(*spawn, [](pike::OpId) {}).has_value());
   const auto first = procs.WriteStdin(*spawn, "hello\n");
   REQUIRE(first.has_value());
   CHECK(*first == 6);
@@ -909,7 +934,9 @@ TEST_CASE("ProcDriver streams stdin to a child and delivers EOF on CloseStdin") 
   CHECK(captured.outcome.stdout_data == "hello\n");
 }
 
-TEST_CASE("ProcDriver retries a backpressured stdin write through the writable callback") {
+TEST_CASE(
+    "ProcDriver retries a backpressured stdin write through the writable "
+    "callback") {
   EventLoop loop;
   ProcDriver procs(loop);
 
@@ -924,7 +951,8 @@ TEST_CASE("ProcDriver retries a backpressured stdin write through the writable c
   ProcDriver::SpawnConfig config;
   config.stdin_pipe = true;
   Captured captured;
-  const auto spawn = procs.Spawn({"/bin/cat"}, config, {}, CaptureExit(captured));
+  const auto spawn =
+      procs.Spawn({"/bin/cat"}, config, {}, CaptureExit(captured));
   REQUIRE(spawn.has_value());
 
   std::size_t offset = 0;
@@ -994,7 +1022,8 @@ TEST_CASE("ProcDriver reports a closed child stdin without raising SIGPIPE") {
   (void)loop.RunUntil(*spawn, EventLoop::Now() + 5s);
 }
 
-TEST_CASE("ProcDriver rejects stdin operations on children without a stdin pipe") {
+TEST_CASE(
+    "ProcDriver rejects stdin operations on children without a stdin pipe") {
   EventLoop loop;
   ProcDriver procs(loop);
 
@@ -1023,7 +1052,8 @@ TEST_CASE("ProcDriver delivers uncapped chunks when output is not retained") {
   std::string delivered;
   Captured captured;
   const auto spawn = procs.Spawn(
-      {"/bin/sh", "-c", "i=0; while [ $i -lt 200 ]; do printf '0123456789'; i=$((i+1)); done"},
+      {"/bin/sh", "-c",
+       "i=0; while [ $i -lt 200 ]; do printf '0123456789'; i=$((i+1)); done"},
       config,
       [&delivered](ProcDriver::Stream stream, std::string_view data) {
         if (stream == ProcDriver::Stream::kStdout) {

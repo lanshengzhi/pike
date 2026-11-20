@@ -108,7 +108,7 @@ struct WireRequestBody {
   std::optional<std::vector<WireTool>> tools{};
 };
 
-}
+}  // namespace openai_wire
 
 using namespace openai_wire;
 
@@ -117,8 +117,8 @@ namespace {
 Result<std::string> BuildRequestBody(const InferenceRequest& request) {
   WireRequestBody body{.model = request.model};
   if (!request.system.empty()) {
-    body.messages.push_back(WireMessage{.role = "system",
-                                        .content = request.system});
+    body.messages.push_back(
+        WireMessage{.role = "system", .content = request.system});
   }
   body.messages.reserve(body.messages.size() + request.messages.size());
   for (const ModelMessage& message : request.messages) {
@@ -179,11 +179,12 @@ Result<std::string> BuildRequestBody(const InferenceRequest& request) {
                         glz::format_error(ec, schema.parameters_json));
       }
       body.tools->push_back(WireTool{
-          .function = WireToolFunction{
-              .name = schema.name,
-              .description = schema.description,
-              .parameters = glz::raw_json{schema.parameters_json},
-          },
+          .function =
+              WireToolFunction{
+                  .name = schema.name,
+                  .description = schema.description,
+                  .parameters = glz::raw_json{schema.parameters_json},
+              },
       });
     }
   }
@@ -198,18 +199,20 @@ Result<std::string> BuildRequestBody(const InferenceRequest& request) {
 }
 
 std::string_view Trim(std::string_view value) {
-  while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
+  while (!value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.front())) != 0) {
     value.remove_prefix(1);
   }
-  while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())) != 0) {
+  while (!value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.back())) != 0) {
     value.remove_suffix(1);
   }
   return value;
 }
 
 // Header lookup is case-insensitive (HTTP field names).
-std::optional<std::string_view> FindHeader(std::span<const pike::HttpHeader> headers,
-                                           std::string_view name) {
+std::optional<std::string_view> FindHeader(
+    std::span<const pike::HttpHeader> headers, std::string_view name) {
   for (const auto& header : headers) {
     if (header.name.size() != name.size()) {
       continue;
@@ -233,14 +236,13 @@ std::optional<std::string_view> FindHeader(std::span<const pike::HttpHeader> hea
 // endpoints also send retry-after-ms. Unparseable values mean "no hint".
 std::uint64_t ParseRetryAfterMs(std::string_view value) {
   value = Trim(value);
-  if (!value.empty() &&
-      std::all_of(value.begin(), value.end(), [](char c) {
+  if (!value.empty() && std::all_of(value.begin(), value.end(), [](char c) {
         return std::isdigit(static_cast<unsigned char>(c)) != 0;
       })) {
-    constexpr std::uint64_t kMaxSeconds = std::numeric_limits<std::uint64_t>::max() / 1000;
-    const std::uint64_t seconds =
-        std::min<std::uint64_t>(std::strtoull(std::string{value}.c_str(), nullptr, 10),
-                                kMaxSeconds);
+    constexpr std::uint64_t kMaxSeconds =
+        std::numeric_limits<std::uint64_t>::max() / 1000;
+    const std::uint64_t seconds = std::min<std::uint64_t>(
+        std::strtoull(std::string{value}.c_str(), nullptr, 10), kMaxSeconds);
     return seconds * 1000;
   }
   std::tm tm{};
@@ -262,7 +264,8 @@ std::uint64_t RetryAfterFromHeaders(std::span<const pike::HttpHeader> headers) {
       return std::strtoull(trimmed.c_str(), nullptr, 10);
     }
   }
-  if (const auto seconds = FindHeader(headers, "retry-after"); seconds.has_value()) {
+  if (const auto seconds = FindHeader(headers, "retry-after");
+      seconds.has_value()) {
     return ParseRetryAfterMs(*seconds);
   }
   return 0;
@@ -278,9 +281,8 @@ Error ClassifyHttpFailure(long http_status,
   } else if (http_status >= 500) {
     code = ErrorCode::kUpstreamServerError;
   }
-  Error err =
-      MakeError(code, "OpenAI-compatible endpoint returned HTTP " +
-                          std::to_string(http_status));
+  Error err = MakeError(code, "OpenAI-compatible endpoint returned HTTP " +
+                                  std::to_string(http_status));
   err.sys_or_http_code = http_status;
   err.retry_after_ms = RetryAfterFromHeaders(headers);
   return err;
@@ -314,10 +316,11 @@ struct StreamState {
   std::size_t emitted{0};
   std::optional<Error> decode_error{};
   // Sentinel: overwritten by on_complete exactly once.
-  pike::HttpTransferResult transfer{.error = pike::MakeError(
-                                        pike::ErrorCode::kInternal,
-                                        "transfer did not complete")};
-  SseParser parser{[this](const SseParser::Event& event) { OnSseEvent(event); }};
+  pike::HttpTransferResult transfer{
+      .error = pike::MakeError(pike::ErrorCode::kInternal,
+                               "transfer did not complete")};
+  SseParser parser{
+      [this](const SseParser::Event& event) { OnSseEvent(event); }};
   OpenAiStreamDecoder decoder{
       [this](const StreamEvent& event) { OnStreamEvent(event); }};
 };
@@ -361,8 +364,7 @@ Result<OpenAiCompatAdapter> OpenAiCompatAdapter::Create(
                 "OpenAiCompatAdapter requires a non-empty base_url");
   }
   OpenAiCompatAdapter adapter;
-  adapter.impl_ =
-      std::make_unique<Impl>(loop, std::move(config), &transport);
+  adapter.impl_ = std::make_unique<Impl>(loop, std::move(config), &transport);
   return adapter;
 }
 
@@ -406,11 +408,12 @@ Result<void> OpenAiCompatAdapter::Stream(const InferenceRequest& request,
       .total_timeout = impl.config.total_timeout,
       .idle_timeout = impl.config.idle_timeout,
   };
-  http.headers.push_back(pike::HttpHeader{.name = "User-Agent", .value = "pike/0.1"});
-  http.headers.push_back(pike::HttpHeader{.name = "Content-Type",
-                                          .value = "application/json"});
-  http.headers.push_back(pike::HttpHeader{.name = "Accept",
-                                          .value = "text/event-stream"});
+  http.headers.push_back(
+      pike::HttpHeader{.name = "User-Agent", .value = "pike/0.1"});
+  http.headers.push_back(
+      pike::HttpHeader{.name = "Content-Type", .value = "application/json"});
+  http.headers.push_back(
+      pike::HttpHeader{.name = "Accept", .value = "text/event-stream"});
   if (!impl.config.api_key.empty()) {
     http.headers.push_back(pike::HttpHeader{
         .name = "Authorization",
@@ -426,16 +429,16 @@ Result<void> OpenAiCompatAdapter::Stream(const InferenceRequest& request,
 
   auto state = std::make_shared<StreamState>(std::move(on_event));
   HttpTransport::Handlers handlers;
-  handlers.on_headers =
-      [state](long status, std::span<const pike::HttpHeader> headers) {
-        state->http_status = status;
-        state->headers.assign(headers.begin(), headers.end());
-        if (const auto content_type = FindHeader(headers, "content-type");
-            content_type.has_value() &&
-            content_type->find("text/event-stream") != std::string_view::npos) {
-          state->event_stream = true;
-        }
-      };
+  handlers.on_headers = [state](long status,
+                                std::span<const pike::HttpHeader> headers) {
+    state->http_status = status;
+    state->headers.assign(headers.begin(), headers.end());
+    if (const auto content_type = FindHeader(headers, "content-type");
+        content_type.has_value() &&
+        content_type->find("text/event-stream") != std::string_view::npos) {
+      state->event_stream = true;
+    }
+  };
   handlers.on_body = [state](std::string_view chunk) {
     // Error responses are plain JSON, not SSE data: lines; accumulate them
     // for a single synthesized decoder event instead of the SSE parser.
@@ -445,7 +448,8 @@ Result<void> OpenAiCompatAdapter::Stream(const InferenceRequest& request,
       state->raw_body += chunk;
     }
   };
-  handlers.on_complete = [state](pike::OpId, const pike::HttpTransferResult& result) {
+  handlers.on_complete = [state](pike::OpId,
+                                 const pike::HttpTransferResult& result) {
     state->transfer = result;
   };
 
@@ -456,8 +460,8 @@ Result<void> OpenAiCompatAdapter::Stream(const InferenceRequest& request,
   impl.active_op = op;
   // The transport enforces total_timeout itself; the pump deadline is a
   // backstop in case a driver regression strands the op.
-  const auto deadline =
-      pike::EventLoop::Now() + impl.config.total_timeout + std::chrono::seconds{5};
+  const auto deadline = pike::EventLoop::Now() + impl.config.total_timeout +
+                        std::chrono::seconds{5};
   const Status pump = impl.loop.RunUntil(op, deadline);
   impl.active_op.reset();
   if (!pump.has_value()) {
@@ -472,7 +476,8 @@ Result<void> OpenAiCompatAdapter::Stream(const InferenceRequest& request,
   if (state->event_stream) {
     state->parser.Complete();
   } else if (!state->raw_body.empty()) {
-    state->OnSseEvent(SseParser::Event{.name = "message", .data = state->raw_body});
+    state->OnSseEvent(
+        SseParser::Event{.name = "message", .data = state->raw_body});
   }
 
   if (state->transfer.error.code != pike::ErrorCode::kUnknown) {

@@ -15,15 +15,16 @@ namespace pike::ai {
 // the real SseParser and Chat Completions decoder, or emits scripted
 // events, then optionally fails with a structured terminal error.
 struct MockTurn {
-  std::string sse_replay{};           // Recorded SSE bytes (takes precedence).
-  std::vector<StreamEvent> events{};  // Scripted events when sse_replay is empty.
+  std::string sse_replay{};  // Recorded SSE bytes (takes precedence).
+  std::vector<StreamEvent>
+      events{};  // Scripted events when sse_replay is empty.
   std::optional<pike::Error> terminal_error{};
-
 };
 
 struct MockScript {
-  std::string sse_replay{};           // Recorded SSE bytes (takes precedence).
-  std::vector<StreamEvent> events{};  // Scripted events when sse_replay is empty.
+  std::string sse_replay{};  // Recorded SSE bytes (takes precedence).
+  std::vector<StreamEvent>
+      events{};  // Scripted events when sse_replay is empty.
   std::optional<pike::Error> terminal_error{};
   // When non-empty, each Stream() call consumes the next turn in order and
   // the flat fields above are ignored (single-turn scripts leave this empty).
@@ -35,7 +36,8 @@ struct MockScript {
 //   PIKE_MOCK_SSE_DIR=<dir>        replay dir/turn-0.sse, dir/turn-1.sse, ...
 //                                  as one turn per Stream() call (conflicts
 //                                  with PIKE_MOCK_SSE)
-//   PIKE_MOCK_ERROR=<Code[:msg]>   terminal structured error (Code = ErrorCodeName);
+//   PIKE_MOCK_ERROR=<Code[:msg]>   terminal structured error (Code =
+//   ErrorCodeName);
 //                                  with a turn directory it fails the last turn
 //   PIKE_MOCK_CAPTURE_DIR=<dir>    write request-<n>.json for every Stream()
 //                                  call (test/diagnostic seam)

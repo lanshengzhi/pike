@@ -73,8 +73,7 @@ class McpCredentialStore {
   }
 
  private:
-  McpCredentialStore(std::string path,
-                     std::vector<McpCredential> credentials)
+  McpCredentialStore(std::string path, std::vector<McpCredential> credentials)
       : path_(std::move(path)), credentials_(std::move(credentials)) {}
 
   [[nodiscard]] Status Flush() const;

@@ -81,7 +81,7 @@ void WriteFile(const std::string& path, std::string_view content) {
 }
 
 mode_t FileMode(const std::string& path) {
-  struct stat info {};
+  struct stat info{};
   REQUIRE(::stat(path.c_str(), &info) == 0);
   return info.st_mode & 0777;
 }
@@ -93,7 +93,8 @@ McpCredential MakeCredential(std::string url) {
   credential.refresh_token = "refresh-one";
   credential.token_type = "Bearer";
   credential.scope = "tools.read tools.write";
-  credential.expires_at_unix_ms = McpCredentialStore::NowUnixMillis() + 3'600'000;
+  credential.expires_at_unix_ms =
+      McpCredentialStore::NowUnixMillis() + 3'600'000;
   credential.client_id = "pike-client";
   return credential;
 }
@@ -159,7 +160,8 @@ TEST_CASE("MCP credential store: entries are keyed per server URL") {
   CHECK((*two)->access_token == "token-two");
 }
 
-TEST_CASE("MCP credential store: saving an existing URL replaces only that entry") {
+TEST_CASE(
+    "MCP credential store: saving an existing URL replaces only that entry") {
   TempDir dir;
   const std::string path = dir.Path() + "/mcp-credentials.json";
   auto opened = McpCredentialStore::Open(path);
@@ -202,7 +204,8 @@ TEST_CASE("MCP credential store: remove drops one server and reports misses") {
   CHECK(reopened->entries().empty());
 }
 
-TEST_CASE("MCP credential store: a malformed file fails Open with kParseError") {
+TEST_CASE(
+    "MCP credential store: a malformed file fails Open with kParseError") {
   TempDir dir;
   const std::string path = dir.Path() + "/mcp-credentials.json";
   WriteFile(path, R"({"credentials":[{"server_url":42}]})");

@@ -46,8 +46,7 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
               });
             }
             if (!rec.text.empty()) {
-              message.blocks.push_back(
-                  pike::ai::TextBlock{.text = rec.text});
+              message.blocks.push_back(pike::ai::TextBlock{.text = rec.text});
             }
             for (const ToolCallRecord& call : rec.tool_calls) {
               message.blocks.push_back(pike::ai::ToolUseBlock{
@@ -119,8 +118,7 @@ pike::ai::InferenceRequest CompileLineage(
   // pre-retention behavior).
   std::size_t kept_start = last_boundary;
   bool resolved = false;
-  if (!boundary.first_kept_record_id.empty() &&
-      record_ids.size() == count) {
+  if (!boundary.first_kept_record_id.empty() && record_ids.size() == count) {
     for (std::size_t i = 0; i < last_boundary; ++i) {
       if (record_ids[i] == boundary.first_kept_record_id) {
         kept_start = i;

@@ -218,10 +218,9 @@ std::vector<std::string> LoadReplayTranscript(const char* path) {
   std::size_t start = 0;
   while (start <= content.size()) {
     const std::size_t newline = content.find('\n', start);
-    const std::string line =
-        newline == std::string::npos
-            ? content.substr(start)
-            : content.substr(start, newline - start);
+    const std::string line = newline == std::string::npos
+                                 ? content.substr(start)
+                                 : content.substr(start, newline - start);
     const std::size_t key = line.find("\"msg\":\"");
     if (key != std::string::npos) {
       frames.push_back(
@@ -250,8 +249,7 @@ constexpr const char* kBadVersionResult =
 std::string ToolsListResult(const std::string& id, std::string_view mode,
                             std::string_view line) {
   if (mode == "no-tools") {
-    return R"({"jsonrpc":"2.0","id":)" + id +
-           R"(,"result":{"tools":[]}})";
+    return R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":{"tools":[]}})";
   }
   if (mode == "paged") {
     if (Contains(line, "\"cursor\":\"page-2\"")) {
@@ -286,8 +284,8 @@ std::string CallToolResponse(const std::string& id, std::string_view mode,
   // arguments crossed the pipe verbatim.
   const std::string params = ExtractParams(line);
   return R"({"jsonrpc":"2.0","id":)" + id +
-         R"(,"result":{"content":[{"type":"text","text":")" + EscapeJson(params) +
-         R"("}],"isError":false}})";
+         R"(,"result":{"content":[{"type":"text","text":")" +
+         EscapeJson(params) + R"("}],"isError":false}})";
 }
 
 }  // namespace
@@ -355,9 +353,8 @@ int main(int argc, char** argv) {
         }
         const std::string& expected = replay_transcript[replay_index];
         if (line != expected) {
-          Log("fake-mcp: replay mismatch " +
-              std::to_string(replay_index + 1) + "/" +
-              std::to_string(replay_transcript.size()));
+          Log("fake-mcp: replay mismatch " + std::to_string(replay_index + 1) +
+              "/" + std::to_string(replay_transcript.size()));
           Log("fake-mcp: expected: " + expected);
           Log("fake-mcp: received: " + line);
           std::_Exit(5);

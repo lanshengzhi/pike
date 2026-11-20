@@ -19,9 +19,9 @@ McpResult<void> ValidateMcpTimeouts(
     std::chrono::milliseconds initialize_timeout,
     std::chrono::milliseconds request_timeout) {
   if (initialize_timeout.count() <= 0 || request_timeout.count() <= 0) {
-    return std::unexpected(McpProtocolError{
-        .kind = McpErrorKind::kProtocolError,
-        .message = "MCP server timeouts must be positive"});
+    return std::unexpected(
+        McpProtocolError{.kind = McpErrorKind::kProtocolError,
+                         .message = "MCP server timeouts must be positive"});
   }
   return {};
 }
@@ -63,8 +63,7 @@ void McpPeer::Fail(McpProtocolError error) {
   ended_ = true;
 }
 
-McpProtocolError McpPeer::Error(McpErrorKind kind,
-                                std::string message) const {
+McpProtocolError McpPeer::Error(McpErrorKind kind, std::string message) const {
   McpProtocolError error{.kind = kind, .server = server_name_};
   error.message = std::move(message);
   return error;
@@ -88,17 +87,16 @@ McpProtocolError McpPeer::RejectIncoming(McpProtocolError error) {
 McpResult<McpIncoming> McpPeer::MatchResponse(std::int64_t pending_id,
                                               McpIncoming frame) {
   if (frame.id_kind == McpIdKind::kNone) {
-    return std::unexpected(RejectIncoming(Error(
-        McpErrorKind::kProtocolError,
-        "response has a null id, so it names no pending request")));
+    return std::unexpected(RejectIncoming(
+        Error(McpErrorKind::kProtocolError,
+              "response has a null id, so it names no pending request")));
   }
   const std::string expected_id = std::to_string(pending_id);
   if (frame.id != expected_id) {
     return std::unexpected(RejectIncoming(Error(
         McpErrorKind::kProtocolError,
         "response id '" + frame.id +
-            "' does not match the pending request id '" +
-            expected_id + "'")));
+            "' does not match the pending request id '" + expected_id + "'")));
   }
   if (frame.has_error) {
     McpProtocolError error =
@@ -110,13 +108,14 @@ McpResult<McpIncoming> McpPeer::MatchResponse(std::int64_t pending_id,
   return frame;
 }
 
-McpResult<McpIncoming> McpPeer::Request(
-    std::string_view method, std::string_view params, McpRequestKind kind,
-    std::chrono::milliseconds timeout, const McpExchange& exchange) {
+McpResult<McpIncoming> McpPeer::Request(std::string_view method,
+                                        std::string_view params,
+                                        McpRequestKind kind,
+                                        std::chrono::milliseconds timeout,
+                                        const McpExchange& exchange) {
   if (ended_) {
-    return std::unexpected(
-        terminal_error_.value_or(Error(McpErrorKind::kTransportClosed,
-                                       "client already failed")));
+    return std::unexpected(terminal_error_.value_or(
+        Error(McpErrorKind::kTransportClosed, "client already failed")));
   }
   if (!running_ && kind != McpRequestKind::kInitialize) {
     return std::unexpected(
@@ -137,9 +136,9 @@ McpResult<McpIncoming> McpPeer::Request(
 McpResult<void> McpPeer::InitializeHandshake(
     const McpExchange& exchange, const McpNotify& notify,
     std::chrono::milliseconds initialize_timeout) {
-  auto reply = Request("initialize", kMcpInitializeParams,
-                       McpRequestKind::kInitialize, initialize_timeout,
-                       exchange);
+  auto reply =
+      Request("initialize", kMcpInitializeParams, McpRequestKind::kInitialize,
+              initialize_timeout, exchange);
   if (!reply.has_value()) {
     return std::unexpected(std::move(reply.error()));
   }
@@ -197,9 +196,10 @@ McpResult<void> McpPeer::DiscoverTools(const McpExchange& exchange,
   return {};
 }
 
-McpResult<McpCallResult> McpPeer::CallTool(
-    std::string_view tool_name, std::string_view arguments_json,
-    std::chrono::milliseconds timeout, const McpExchange& exchange) {
+McpResult<McpCallResult> McpPeer::CallTool(std::string_view tool_name,
+                                           std::string_view arguments_json,
+                                           std::chrono::milliseconds timeout,
+                                           const McpExchange& exchange) {
   if (!running_) {
     return std::unexpected(
         Error(McpErrorKind::kTransportClosed, "server is not running"));
@@ -212,8 +212,8 @@ McpResult<McpCallResult> McpPeer::CallTool(
   if (!params.has_value()) {
     return std::unexpected(Attribute(std::move(params.error())));
   }
-  auto reply = Request("tools/call", *params, McpRequestKind::kNormal,
-                       timeout, exchange);
+  auto reply = Request("tools/call", *params, McpRequestKind::kNormal, timeout,
+                       exchange);
   if (!reply.has_value()) {
     return std::unexpected(std::move(reply.error()));
   }

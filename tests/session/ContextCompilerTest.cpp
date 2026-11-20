@@ -23,7 +23,9 @@ using pike::session::UserPromptRecord;
 
 }  // namespace
 
-TEST_CASE("ContextCompiler: records and system prompt become a product-neutral request") {
+TEST_CASE(
+    "ContextCompiler: records and system prompt become a product-neutral "
+    "request") {
   const ContextCompiler compiler;
   const std::vector<ConversationRecord> records{
       UserPromptRecord{.text = "first prompt"},
@@ -31,7 +33,8 @@ TEST_CASE("ContextCompiler: records and system prompt become a product-neutral r
       UserPromptRecord{.text = "follow-up"},
   };
 
-  const InferenceRequest request = compiler.Compile("You are pike.", records, "mock-model");
+  const InferenceRequest request =
+      compiler.Compile("You are pike.", records, "mock-model");
 
   CHECK(request.system == "You are pike.");
   CHECK(request.model == "mock-model");
@@ -44,7 +47,8 @@ TEST_CASE("ContextCompiler: records and system prompt become a product-neutral r
   CHECK(request.messages[2].content == "follow-up");
 }
 
-TEST_CASE("ContextCompiler: the latest compaction boundary elides earlier records") {
+TEST_CASE(
+    "ContextCompiler: the latest compaction boundary elides earlier records") {
   const ContextCompiler compiler;
   const std::vector<ConversationRecord> records{
       UserPromptRecord{.text = "old prompt"},
@@ -64,7 +68,8 @@ TEST_CASE("ContextCompiler: the latest compaction boundary elides earlier record
   CHECK(request.messages[2].content == "new answer");
 }
 
-TEST_CASE("ContextCompiler: a lone compaction boundary is the model-visible start") {
+TEST_CASE(
+    "ContextCompiler: a lone compaction boundary is the model-visible start") {
   const ContextCompiler compiler;
   const std::vector<ConversationRecord> records{
       UserPromptRecord{.text = "first"},
@@ -77,7 +82,8 @@ TEST_CASE("ContextCompiler: a lone compaction boundary is the model-visible star
         "[Compaction summary] replaces everything before it");
 }
 
-TEST_CASE("ContextCompiler: a boundary keeps its recent records before the summary") {
+TEST_CASE(
+    "ContextCompiler: a boundary keeps its recent records before the summary") {
   const ContextCompiler compiler;
   const std::vector<ConversationRecord> records{
       UserPromptRecord{.text = "old prompt"},
@@ -128,7 +134,8 @@ TEST_CASE("ContextCompiler: a boundary resolves its first kept record by id") {
   CHECK(request.messages[2].content == "kept answer");
 }
 
-TEST_CASE("ContextCompiler: repeated boundaries never duplicate an older summary") {
+TEST_CASE(
+    "ContextCompiler: repeated boundaries never duplicate an older summary") {
   const ContextCompiler compiler;
   const std::vector<ConversationRecord> records{
       UserPromptRecord{.text = "first"},
@@ -174,7 +181,8 @@ TEST_CASE("ContextCompiler: edge inputs compile deterministically") {
   }
 
   SUBCASE("empty system prompt is preserved as-is") {
-    const std::vector<ConversationRecord> records{UserPromptRecord{.text = "hi"}};
+    const std::vector<ConversationRecord> records{
+        UserPromptRecord{.text = "hi"}};
     const InferenceRequest request = compiler.Compile("", records);
     CHECK(request.system.empty());
     CHECK(request.model.empty());
@@ -183,7 +191,8 @@ TEST_CASE("ContextCompiler: edge inputs compile deterministically") {
   }
 
   SUBCASE("compiler is stateless: repeated compiles are independent") {
-    const std::vector<ConversationRecord> records{UserPromptRecord{.text = "one"}};
+    const std::vector<ConversationRecord> records{
+        UserPromptRecord{.text = "one"}};
     const InferenceRequest first = compiler.Compile("A", records);
     const InferenceRequest second = compiler.Compile("B", records);
     CHECK(first.system == "A");

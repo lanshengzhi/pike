@@ -9,7 +9,8 @@ namespace {
 
 pike::Result<int> LeafFailure(std::uint_least32_t* captured_line) {
   *captured_line = std::source_location::current().line() + 1;
-  return pike::Fail(pike::ErrorCode::kRateLimited, "upstream rate limit exceeded")
+  return pike::Fail(pike::ErrorCode::kRateLimited,
+                    "upstream rate limit exceeded")
       .WithSysOrHttpCode(429)
       .WithRetryAfterMs(1500)
       .WithPartialOutputEmitted(true);
@@ -42,7 +43,9 @@ pike::Result<int> UseMoveOnlySuccess() {
 }  // namespace
 
 TEST_CASE("Result and Status diagnostic spine") {
-  SUBCASE("captures originating and intermediate frames in order and formats deterministically") {
+  SUBCASE(
+      "captures originating and intermediate frames in order and formats "
+      "deterministically") {
     std::uint_least32_t leaf_line = 0;
     std::uint_least32_t middle_line = 0;
     std::uint_least32_t outer_line = 0;
@@ -69,7 +72,8 @@ TEST_CASE("Result and Status diagnostic spine") {
 
     const std::string formatted = err.Format();
     const std::string expected_header =
-        "Error[RateLimited] (sys_or_http=429, retry_after_ms=1500, partial_output=true): "
+        "Error[RateLimited] (sys_or_http=429, retry_after_ms=1500, "
+        "partial_output=true): "
         "upstream rate limit exceeded";
     CHECK(formatted.find(expected_header) == 0);
 
@@ -82,8 +86,10 @@ TEST_CASE("Result and Status diagnostic spine") {
     CHECK(pos0 < pos1);
     CHECK(pos1 < pos2);
     CHECK(formatted.find(":" + std::to_string(leaf_line)) != std::string::npos);
-    CHECK(formatted.find(":" + std::to_string(middle_line)) != std::string::npos);
-    CHECK(formatted.find(":" + std::to_string(outer_line)) != std::string::npos);
+    CHECK(formatted.find(":" + std::to_string(middle_line)) !=
+          std::string::npos);
+    CHECK(formatted.find(":" + std::to_string(outer_line)) !=
+          std::string::npos);
 
     // Formatting must be 100% deterministic across calls.
     CHECK(err.Format() == formatted);
@@ -100,7 +106,8 @@ TEST_CASE("Result and Status diagnostic spine") {
     auto err = pike::MakeError(pike::ErrorCode::kIoError, "read failed")
                    .WithSysOrHttpCode(5);
     for (int i = 0; i < 6; ++i) {
-      err.PushFrame(std::source_location::current(), "step " + std::to_string(i));
+      err.PushFrame(std::source_location::current(),
+                    "step " + std::to_string(i));
     }
     CHECK(err.frames.size() == 7);
     const std::string text = pike::FormatError(err);

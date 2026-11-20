@@ -59,8 +59,7 @@ class LoopbackHttpServer {
       return;
     }
     int one = 1;
-    (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one,
-                       sizeof(one));
+    (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -123,8 +122,8 @@ class LoopbackHttpServer {
 
   void AcceptReady() {
     while (true) {
-      const int fd = ::accept4(listen_fd_, nullptr, nullptr,
-                               SOCK_NONBLOCK | SOCK_CLOEXEC);
+      const int fd =
+          ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
       if (fd < 0) {
         break;  // EAGAIN: no more pending connections.
       }
@@ -148,8 +147,8 @@ class LoopbackHttpServer {
         const auto value_end = received.find("\r\n", value_begin);
         const std::string digits =
             received.substr(value_begin, value_end - value_begin);
-        content_length = static_cast<std::size_t>(
-            std::strtol(digits.c_str(), nullptr, 10));
+        content_length =
+            static_cast<std::size_t>(std::strtol(digits.c_str(), nullptr, 10));
       }
     }
     return header_end + 4 + content_length;
@@ -187,8 +186,7 @@ class LoopbackHttpServer {
       const std::size_t end = RequestEnd(conn.received);
       if (end != std::string::npos && conn.received.size() >= end) {
         conn.responded = true;
-        conn.script =
-            handler_(std::string_view{conn.received}.substr(0, end));
+        conn.script = handler_(std::string_view{conn.received}.substr(0, end));
         conn.received.clear();
         if (conn.script.hang) {
           return;  // Deliberately keep the connection open and silent.
@@ -214,7 +212,7 @@ class LoopbackHttpServer {
       head += "HTTP/1.1 100 Continue\r\n\r\n";
     }
     head += "HTTP/1.1 " + std::to_string(conn.script.status) + " " +
-           conn.script.status_text + "\r\n";
+            conn.script.status_text + "\r\n";
     bool has_content_type = false;
     for (const auto& [name, value] : conn.script.headers) {
       if (name == "Content-Type") {
@@ -237,9 +235,8 @@ class LoopbackHttpServer {
   void PumpWrite(ConnIt it) {
     Connection& conn = it->second;
     while (!conn.pending_write.empty()) {
-      const ssize_t n =
-          ::send(conn.fd, conn.pending_write.data(), conn.pending_write.size(),
-                 MSG_NOSIGNAL);
+      const ssize_t n = ::send(conn.fd, conn.pending_write.data(),
+                               conn.pending_write.size(), MSG_NOSIGNAL);
       if (n > 0) {
         conn.pending_write.erase(0, static_cast<std::size_t>(n));
         continue;

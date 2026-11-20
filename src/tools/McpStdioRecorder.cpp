@@ -78,9 +78,8 @@ void McpStdioRecorder::RecordFrame(std::string_view frame) {
     return;  // Disabled (default), degraded, or nothing to record.
   }
   const auto elapsed = std::chrono::steady_clock::now() - start_;
-  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                      elapsed)
-                      .count();
+  const auto ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
   std::string line;
   line.reserve(frame.size() + 32);
   line += "{\"ts\":";

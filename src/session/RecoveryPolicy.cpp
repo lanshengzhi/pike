@@ -57,8 +57,7 @@ RecoveryPolicy::Decision RecoveryPolicy::Decide(const pike::Error& error,
     return decision;
   }
 
-  if (IsTransient(error.code) &&
-      state.retries_used < config_.max_retries) {
+  if (IsTransient(error.code) && state.retries_used < config_.max_retries) {
     decision.action = Action::kRetry;
     decision.attempt = state.retries_used + 1;
     decision.retry_budget = config_.max_retries;
@@ -80,8 +79,8 @@ std::chrono::milliseconds RecoveryPolicy::DelayFor(
   if (delay <= std::chrono::milliseconds{0}) {
     return delay;
   }
-  for (std::uint32_t i = 1;
-       i < attempt && delay < config_.max_retry_delay; ++i) {
+  for (std::uint32_t i = 1; i < attempt && delay < config_.max_retry_delay;
+       ++i) {
     delay *= 2;
     if (delay > config_.max_retry_delay) {
       delay = config_.max_retry_delay;

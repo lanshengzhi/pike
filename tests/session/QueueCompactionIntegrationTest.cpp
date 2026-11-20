@@ -102,9 +102,8 @@ ToolCall BashPrint(std::string id, const std::string& payload) {
 }
 
 MockTurn TextTurn(std::string text) {
-  return MockTurn{
-      .events = {TextDelta{.text = std::move(text)},
-                 StreamFinished{.reason = FinishReason::kStop}}};
+  return MockTurn{.events = {TextDelta{.text = std::move(text)},
+                             StreamFinished{.reason = FinishReason::kStop}}};
 }
 
 std::string LargeText(std::size_t size) { return std::string(size, 'x'); }
@@ -114,8 +113,7 @@ std::string ReadFile(const std::string& path) {
   REQUIRE(file != nullptr);
   std::string content;
   char buffer[256];
-  while (const std::size_t read =
-             std::fread(buffer, 1, sizeof(buffer), file)) {
+  while (const std::size_t read = std::fread(buffer, 1, sizeof(buffer), file)) {
     content.append(buffer, read);
   }
   REQUIRE(std::fclose(file) == 0);
@@ -162,12 +160,14 @@ void CheckToolPair(std::span<const ModelMessage> messages,
 
 }  // namespace
 
-TEST_CASE("QueueCompactionIntegration: steering survives proactive compaction and SQLite resume") {
+TEST_CASE(
+    "QueueCompactionIntegration: steering survives proactive compaction and "
+    "SQLite resume") {
   pike::test::TempSessionDb db;
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   const std::string tool_output = LargeText(400);
   std::string session_id;
@@ -175,9 +175,10 @@ TEST_CASE("QueueCompactionIntegration: steering survives proactive compaction an
   {
     MockScript script;
     script.turns = {
-        MockTurn{.events = {TextDelta{.text = "working. "},
-                            BashPrint("c_big", tool_output),
-                            StreamFinished{.reason = FinishReason::kToolCalls}}},
+        MockTurn{
+            .events = {TextDelta{.text = "working. "},
+                       BashPrint("c_big", tool_output),
+                       StreamFinished{.reason = FinishReason::kToolCalls}}},
         TextTurn("PROACTIVE SUMMARY"),
         TextTurn("final answer"),
     };
@@ -216,8 +217,8 @@ TEST_CASE("QueueCompactionIntegration: steering survives proactive compaction an
 
     bool queued = false;
     std::vector<std::vector<QueuedPrompt>> queue_states;
-    [[maybe_unused]] auto live = coordinator.Subscribe(
-        512, [&](const ReadModelEvent& event) {
+    [[maybe_unused]] auto live =
+        coordinator.Subscribe(512, [&](const ReadModelEvent& event) {
           const auto* patch = std::get_if<ReadModelPatch>(&event);
           if (patch == nullptr) {
             return;
@@ -230,8 +231,8 @@ TEST_CASE("QueueCompactionIntegration: steering survives proactive compaction an
             return;
           }
           queued = coordinator
-                       .Submit(SessionCommand{SubmitPrompt{
-                           .prompt = "also check the logs"}})
+                       .Submit(SessionCommand{
+                           SubmitPrompt{.prompt = "also check the logs"}})
                        .has_value();
         });
 
@@ -287,22 +288,22 @@ TEST_CASE("QueueCompactionIntegration: steering survives proactive compaction an
     REQUIRE(snapshot.records.size() == 7);
     CHECK(snapshot.records[0].record ==
           ConversationRecord{UserPromptRecord{.text = "run the tool"}});
-    const auto* committed_call = std::get_if<AssistantTurnRecord>(
-        &snapshot.records[1].record);
+    const auto* committed_call =
+        std::get_if<AssistantTurnRecord>(&snapshot.records[1].record);
     REQUIRE(committed_call != nullptr);
     REQUIRE(committed_call->tool_calls.size() == 1);
     CHECK(committed_call->tool_calls[0].id == "c_big");
     CHECK(committed_call->text == "working. ");
-    const auto* committed_result = std::get_if<ToolExecutionRecord>(
-        &snapshot.records[2].record);
+    const auto* committed_result =
+        std::get_if<ToolExecutionRecord>(&snapshot.records[2].record);
     REQUIRE(committed_result != nullptr);
     CHECK(committed_result->tool_call_id == "c_big");
     CHECK(committed_result->success);
     CHECK(snapshot.records[3].record ==
           ConversationRecord{UserPromptRecord{.text = "also check the logs"}});
 
-    const auto* boundary = std::get_if<CompactionBoundaryRecord>(
-        &snapshot.records[4].record);
+    const auto* boundary =
+        std::get_if<CompactionBoundaryRecord>(&snapshot.records[4].record);
     REQUIRE(boundary != nullptr);
     CHECK(boundary->summary == "PROACTIVE SUMMARY");
     CHECK(boundary->compacted_record_count == 1);
@@ -332,26 +333,26 @@ TEST_CASE("QueueCompactionIntegration: steering survives proactive compaction an
   CHECK(persisted->records[6].seq == 7);
   // The terminal marker is durable and closes the parent chain.
   CHECK(persisted->records[6].record ==
-        ConversationRecord{RunOutcomeRecord{.outcome = "completed",
-                                            .finish_reason = "stop"}});
+        ConversationRecord{
+            RunOutcomeRecord{.outcome = "completed", .finish_reason = "stop"}});
   CHECK(persisted->records[0].record ==
         ConversationRecord{UserPromptRecord{.text = "run the tool"}});
   CHECK(persisted->records[3].record ==
         ConversationRecord{UserPromptRecord{.text = "also check the logs"}});
-  const auto* stored_boundary = std::get_if<CompactionBoundaryRecord>(
-      &persisted->records[4].record);
+  const auto* stored_boundary =
+      std::get_if<CompactionBoundaryRecord>(&persisted->records[4].record);
   REQUIRE(stored_boundary != nullptr);
   CHECK(stored_boundary->summary == "PROACTIVE SUMMARY");
   CHECK(stored_boundary->compacted_record_count == 1);
   CHECK(stored_boundary->kept_record_count == 3);
   CHECK(stored_boundary->first_kept_record_id == persisted->records[1].id);
-  const auto* stored_call = std::get_if<AssistantTurnRecord>(
-      &persisted->records[1].record);
+  const auto* stored_call =
+      std::get_if<AssistantTurnRecord>(&persisted->records[1].record);
   REQUIRE(stored_call != nullptr);
   REQUIRE(stored_call->tool_calls.size() == 1);
   CHECK(stored_call->tool_calls[0].id == "c_big");
-  const auto* stored_result = std::get_if<ToolExecutionRecord>(
-      &persisted->records[2].record);
+  const auto* stored_result =
+      std::get_if<ToolExecutionRecord>(&persisted->records[2].record);
   REQUIRE(stored_result != nullptr);
   CHECK(stored_result->tool_call_id == "c_big");
 
@@ -368,8 +369,8 @@ TEST_CASE("QueueCompactionIntegration: steering survives proactive compaction an
   resume_config.compaction.enabled = false;
   SessionOpenSpec resume_spec = SessionOpenSpec::Resume(session_id);
   resume_spec.journal_path = db.path();
-  auto resumed = SessionCoordinator::Open(loop, resume_adapter, pipeline,
-                                          resume_config, std::move(resume_spec));
+  auto resumed = SessionCoordinator::Open(
+      loop, resume_adapter, pipeline, resume_config, std::move(resume_spec));
   REQUIRE(resumed.has_value());
   REQUIRE((*resumed)
               ->Submit(SessionCommand{SubmitPrompt{"resume after restart"}})
@@ -397,21 +398,21 @@ TEST_CASE("QueueCompactionIntegration: steering survives proactive compaction an
   CHECK(resumed_snapshot.active_cursor == resumed_snapshot.records.back().id);
 }
 
-TEST_CASE("QueueCompactionIntegration: steering queued during retry waits past the retried request") {
+TEST_CASE(
+    "QueueCompactionIntegration: steering queued during retry waits past the "
+    "retried request") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
       MockTurn{.events = {TextDelta{.text = "checking. "},
-                          BashCall("c_retry",
-                                   "printf x >> side-effects.txt"),
+                          BashCall("c_retry", "printf x >> side-effects.txt"),
                           StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.terminal_error =
-                   pike::MakeError(pike::ErrorCode::kRateLimited,
-                                   "slow down")},
+                   pike::MakeError(pike::ErrorCode::kRateLimited, "slow down")},
       TextTurn("Retry answer."),
       TextTurn("Steered after retry."),
       TextTurn("Follow after retry."),
@@ -430,8 +431,8 @@ TEST_CASE("QueueCompactionIntegration: steering queued during retry waits past t
 
   bool queued = false;
   std::vector<std::vector<QueuedPrompt>> queue_states;
-  [[maybe_unused]] auto live = coordinator.Subscribe(
-      512, [&](const ReadModelEvent& event) {
+  [[maybe_unused]] auto live =
+      coordinator.Subscribe(512, [&](const ReadModelEvent& event) {
         const auto* patch = std::get_if<ReadModelPatch>(&event);
         if (patch == nullptr) {
           return;
@@ -447,14 +448,14 @@ TEST_CASE("QueueCompactionIntegration: steering queued during retry waits past t
         // Submit the lower-priority class first, so the assertions below pin
         // class priority rather than accidental submission order.
         queued = coordinator
-                     .Submit(SessionCommand{SubmitPrompt{
-                         .prompt = "follow after retry",
-                         .delivery = PromptDelivery::kFollowUp}})
+                     .Submit(SessionCommand{
+                         SubmitPrompt{.prompt = "follow after retry",
+                                      .delivery = PromptDelivery::kFollowUp}})
                      .has_value() &&
                  coordinator
-                     .Submit(SessionCommand{SubmitPrompt{
-                         .prompt = "steer during retry",
-                         .delivery = PromptDelivery::kSteer}})
+                     .Submit(SessionCommand{
+                         SubmitPrompt{.prompt = "steer during retry",
+                                      .delivery = PromptDelivery::kSteer}})
                      .has_value();
       });
 
@@ -519,26 +520,28 @@ TEST_CASE("QueueCompactionIntegration: steering queued during retry waits past t
         ConversationRecord{AssistantTurnRecord{.text = "Retry answer."}});
   CHECK(snapshot.records[4].record ==
         ConversationRecord{UserPromptRecord{.text = "steer during retry"}});
-  CHECK(snapshot.records[5].record ==
-        ConversationRecord{AssistantTurnRecord{.text = "Steered after retry."}});
+  CHECK(snapshot.records[5].record == ConversationRecord{AssistantTurnRecord{
+                                          .text = "Steered after retry."}});
   CHECK(snapshot.records[6].record ==
         ConversationRecord{UserPromptRecord{.text = "follow after retry"}});
   CHECK(snapshot.records[7].record ==
         ConversationRecord{AssistantTurnRecord{.text = "Follow after retry."}});
   CHECK(snapshot.records[8].record ==
-        ConversationRecord{RunOutcomeRecord{.outcome = "completed",
-                                            .finish_reason = "stop"}});
+        ConversationRecord{
+            RunOutcomeRecord{.outcome = "completed", .finish_reason = "stop"}});
   CHECK(snapshot.active_cursor == snapshot.records.back().id);
 
   // The retry reused the tool result instead of rerunning the side effect.
   CHECK(ReadFile(workspace.Path() + "/side-effects.txt") == "x");
 }
 
-TEST_CASE("QueueCompactionIntegration: queued messages wait for the compacted retry to finish") {
+TEST_CASE(
+    "QueueCompactionIntegration: queued messages wait for the compacted retry "
+    "to finish") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   const std::string tool_output = LargeText(400);
   MockScript script;
@@ -548,9 +551,9 @@ TEST_CASE("QueueCompactionIntegration: queued messages wait for the compacted re
                                    "printf '" + tool_output +
                                        "'; printf x >> side-effects.txt"),
                           StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.terminal_error = pike::MakeError(
-                   pike::ErrorCode::kContextLengthExceeded,
-                   "maximum context length exceeded")},
+      MockTurn{.terminal_error =
+                   pike::MakeError(pike::ErrorCode::kContextLengthExceeded,
+                                   "maximum context length exceeded")},
       TextTurn("OVERFLOW SUMMARY"),
       TextTurn("recovered answer"),
       TextTurn("steered after compaction"),
@@ -574,8 +577,8 @@ TEST_CASE("QueueCompactionIntegration: queued messages wait for the compacted re
   std::size_t tool_started = 0;
   std::vector<std::vector<QueuedPrompt>> queue_states;
 
-  [[maybe_unused]] auto live = coordinator.Subscribe(
-      512, [&](const ReadModelEvent& event) {
+  [[maybe_unused]] auto live =
+      coordinator.Subscribe(512, [&](const ReadModelEvent& event) {
         const auto* patch = std::get_if<ReadModelPatch>(&event);
         if (patch == nullptr) {
           return;
@@ -587,20 +590,19 @@ TEST_CASE("QueueCompactionIntegration: queued messages wait for the compacted re
                 std::get_if<QueuedPromptsChanged>(&patch->payload)) {
           queue_states.push_back(change->prompts);
         }
-        if (queued ||
-            !std::holds_alternative<pike::session::CompactionStarted>(
-                patch->payload)) {
+        if (queued || !std::holds_alternative<pike::session::CompactionStarted>(
+                          patch->payload)) {
           return;
         }
         queued = coordinator
-                     .Submit(SessionCommand{SubmitPrompt{
-                         .prompt = "follow after compaction",
-                         .delivery = PromptDelivery::kFollowUp}})
+                     .Submit(SessionCommand{
+                         SubmitPrompt{.prompt = "follow after compaction",
+                                      .delivery = PromptDelivery::kFollowUp}})
                      .has_value() &&
                  coordinator
-                     .Submit(SessionCommand{SubmitPrompt{
-                         .prompt = "steer after compaction",
-                         .delivery = PromptDelivery::kSteer}})
+                     .Submit(SessionCommand{
+                         SubmitPrompt{.prompt = "steer after compaction",
+                                      .delivery = PromptDelivery::kSteer}})
                      .has_value();
       });
 
@@ -666,8 +668,8 @@ TEST_CASE("QueueCompactionIntegration: queued messages wait for the compacted re
       std::get_if<ToolExecutionRecord>(&snapshot.records[2].record);
   REQUIRE(tool_result != nullptr);
   CHECK(tool_result->tool_call_id == "c_overflow");
-  const auto* boundary = std::get_if<CompactionBoundaryRecord>(
-      &snapshot.records[3].record);
+  const auto* boundary =
+      std::get_if<CompactionBoundaryRecord>(&snapshot.records[3].record);
   REQUIRE(boundary != nullptr);
   CHECK(boundary->summary == "OVERFLOW SUMMARY");
   CHECK(boundary->compacted_record_count == 1);
@@ -677,15 +679,16 @@ TEST_CASE("QueueCompactionIntegration: queued messages wait for the compacted re
         ConversationRecord{AssistantTurnRecord{.text = "recovered answer"}});
   CHECK(snapshot.records[5].record ==
         ConversationRecord{UserPromptRecord{.text = "steer after compaction"}});
-  CHECK(snapshot.records[6].record ==
-        ConversationRecord{AssistantTurnRecord{.text = "steered after compaction"}});
-  CHECK(snapshot.records[7].record ==
-        ConversationRecord{UserPromptRecord{.text = "follow after compaction"}});
+  CHECK(snapshot.records[6].record == ConversationRecord{AssistantTurnRecord{
+                                          .text = "steered after compaction"}});
+  CHECK(snapshot.records[7].record == ConversationRecord{UserPromptRecord{
+                                          .text = "follow after compaction"}});
   CHECK(snapshot.records[8].record ==
-        ConversationRecord{AssistantTurnRecord{.text = "followed after compaction"}});
+        ConversationRecord{
+            AssistantTurnRecord{.text = "followed after compaction"}});
   CHECK(snapshot.records[9].record ==
-        ConversationRecord{RunOutcomeRecord{.outcome = "completed",
-                                            .finish_reason = "stop"}});
+        ConversationRecord{
+            RunOutcomeRecord{.outcome = "completed", .finish_reason = "stop"}});
   CHECK(snapshot.active_cursor == snapshot.records.back().id);
 
   // The failed and compacted attempts did not replay the completed tool.
@@ -693,19 +696,20 @@ TEST_CASE("QueueCompactionIntegration: queued messages wait for the compacted re
   CHECK(ReadFile(workspace.Path() + "/side-effects.txt") == "x");
 }
 
-TEST_CASE("QueueCompactionIntegration: a failed run leaves both queue classes to the next run") {
+TEST_CASE(
+    "QueueCompactionIntegration: a failed run leaves both queue classes to the "
+    "next run") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
-      MockTurn{.terminal_error = pike::MakeError(
-                   pike::ErrorCode::kUpstreamServerError,
-                   "upstream unavailable")},
-      MockTurn{.events = {BashCall("c_second",
-                                   "printf y >> side-effects.txt"),
+      MockTurn{.terminal_error =
+                   pike::MakeError(pike::ErrorCode::kUpstreamServerError,
+                                   "upstream unavailable")},
+      MockTurn{.events = {BashCall("c_second", "printf y >> side-effects.txt"),
                           StreamFinished{.reason = FinishReason::kToolCalls}}},
       TextTurn("answer after steer"),
       TextTurn("answer after follow"),
@@ -721,8 +725,8 @@ TEST_CASE("QueueCompactionIntegration: a failed run leaves both queue classes to
 
   bool queued = false;
   std::vector<std::vector<QueuedPrompt>> queue_states;
-  [[maybe_unused]] auto live = coordinator.Subscribe(
-      512, [&](const ReadModelEvent& event) {
+  [[maybe_unused]] auto live =
+      coordinator.Subscribe(512, [&](const ReadModelEvent& event) {
         const auto* patch = std::get_if<ReadModelPatch>(&event);
         if (patch == nullptr) {
           return;
@@ -731,20 +735,19 @@ TEST_CASE("QueueCompactionIntegration: a failed run leaves both queue classes to
                 std::get_if<QueuedPromptsChanged>(&patch->payload)) {
           queue_states.push_back(change->prompts);
         }
-        if (queued ||
-            !std::holds_alternative<pike::session::PromptAdmitted>(
-                patch->payload)) {
+        if (queued || !std::holds_alternative<pike::session::PromptAdmitted>(
+                          patch->payload)) {
           return;
         }
         queued = coordinator
-                     .Submit(SessionCommand{SubmitPrompt{
-                         .prompt = "follow in next run",
-                         .delivery = PromptDelivery::kFollowUp}})
+                     .Submit(SessionCommand{
+                         SubmitPrompt{.prompt = "follow in next run",
+                                      .delivery = PromptDelivery::kFollowUp}})
                      .has_value() &&
                  coordinator
-                     .Submit(SessionCommand{SubmitPrompt{
-                         .prompt = "steer in next run",
-                         .delivery = PromptDelivery::kSteer}})
+                     .Submit(SessionCommand{
+                         SubmitPrompt{.prompt = "steer in next run",
+                                      .delivery = PromptDelivery::kSteer}})
                      .has_value();
       });
 
@@ -834,24 +837,25 @@ TEST_CASE("QueueCompactionIntegration: a failed run leaves both queue classes to
   CHECK(snapshot.records[6].record ==
         ConversationRecord{AssistantTurnRecord{.text = "answer after follow"}});
   CHECK(snapshot.records[7].record ==
-        ConversationRecord{RunOutcomeRecord{.outcome = "completed",
-                                            .finish_reason = "stop"}});
+        ConversationRecord{
+            RunOutcomeRecord{.outcome = "completed", .finish_reason = "stop"}});
   CHECK(snapshot.active_cursor == snapshot.records.back().id);
 
   // The second run's tool executed exactly once.
   CHECK(ReadFile(workspace.Path() + "/side-effects.txt") == "y");
 }
 
-TEST_CASE("QueueCompactionIntegration: aborting during retry backoff preserves the queue") {
+TEST_CASE(
+    "QueueCompactionIntegration: aborting during retry backoff preserves the "
+    "queue") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
-  script.turns = {MockTurn{.terminal_error =
-                               pike::MakeError(pike::ErrorCode::kRateLimited,
-                                               "slow down")}};
+  script.turns = {MockTurn{.terminal_error = pike::MakeError(
+                               pike::ErrorCode::kRateLimited, "slow down")}};
   MockAdapter adapter{std::move(script)};
   ConversationHistory history{"s-abort-retry-queue"};
 
@@ -866,8 +870,8 @@ TEST_CASE("QueueCompactionIntegration: aborting during retry backoff preserves t
   bool queued = false;
   pike::OpId timer{};
   std::vector<std::vector<QueuedPrompt>> queue_states;
-  [[maybe_unused]] auto live = coordinator.Subscribe(
-      512, [&](const ReadModelEvent& event) {
+  [[maybe_unused]] auto live =
+      coordinator.Subscribe(512, [&](const ReadModelEvent& event) {
         const auto* patch = std::get_if<ReadModelPatch>(&event);
         if (patch == nullptr) {
           return;
@@ -881,26 +885,24 @@ TEST_CASE("QueueCompactionIntegration: aborting during retry backoff preserves t
           return;
         }
         queued = coordinator
-                     .Submit(SessionCommand{SubmitPrompt{
-                         .prompt = "follow pending abort",
-                         .delivery = PromptDelivery::kFollowUp}})
+                     .Submit(SessionCommand{
+                         SubmitPrompt{.prompt = "follow pending abort",
+                                      .delivery = PromptDelivery::kFollowUp}})
                      .has_value() &&
                  coordinator
-                     .Submit(SessionCommand{SubmitPrompt{
-                         .prompt = "steer pending abort",
-                         .delivery = PromptDelivery::kSteer}})
+                     .Submit(SessionCommand{
+                         SubmitPrompt{.prompt = "steer pending abort",
+                                      .delivery = PromptDelivery::kSteer}})
                      .has_value();
         // Expire before the 300ms retry even under heavy scheduler delay;
         // no wall-clock sleep or arbitrary interrupt deadline is needed.
-        timer = loop.ScheduleTimerAfter(
-            pike::EventLoop::Milliseconds{0}, [&] {
-              REQUIRE(coordinator.Submit(SessionCommand{InterruptRun{}})
-                          .has_value());
-            });
+        timer = loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{0}, [&] {
+          REQUIRE(
+              coordinator.Submit(SessionCommand{InterruptRun{}}).has_value());
+        });
       });
 
-  const auto aborted =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  const auto aborted = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
 
   CHECK(!loop.CancelTimer(timer));
   REQUIRE(!aborted.has_value());

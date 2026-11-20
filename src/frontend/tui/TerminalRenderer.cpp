@@ -130,16 +130,13 @@ void TerminalRenderer::Render(ftxui::Element document) {
                                                ftxui::Dimension::Fit(doc));
   ftxui::Render(screen, doc);
 
-  std::vector<std::string> current_lines =
-      SplitScreenLines(screen.ToString());
+  std::vector<std::string> current_lines = SplitScreenLines(screen.ToString());
   const int current_rows = static_cast<int>(current_lines.size());
   const ftxui::Screen::Cursor cursor = screen.cursor();
   const bool show_cursor =
-      cursor.shape != ftxui::Screen::Cursor::Shape::Hidden &&
-      current_rows > 0;
-  const int cursor_y =
-      show_cursor ? std::clamp(cursor.y, 0, current_rows - 1)
-                  : std::max(0, current_rows - 1);
+      cursor.shape != ftxui::Screen::Cursor::Shape::Hidden && current_rows > 0;
+  const int cursor_y = show_cursor ? std::clamp(cursor.y, 0, current_rows - 1)
+                                   : std::max(0, current_rows - 1);
   const int cursor_x = show_cursor ? std::max(0, cursor.x) : 0;
 
   std::string out;
@@ -153,10 +150,9 @@ void TerminalRenderer::Render(ftxui::Element document) {
   for (int y = 0; y < max_rows; ++y) {
     const bool has_current = y < current_rows;
     const bool had_previous = y < previous_rows_;
-    const bool changed =
-        !has_current || !had_previous ||
-        current_lines[static_cast<std::size_t>(y)] !=
-            previous_lines_[static_cast<std::size_t>(y)];
+    const bool changed = !has_current || !had_previous ||
+                         current_lines[static_cast<std::size_t>(y)] !=
+                             previous_lines_[static_cast<std::size_t>(y)];
     if (has_current) {
       if (changed) {
         out += "\r\x1B[2K";
@@ -186,8 +182,7 @@ void TerminalRenderer::Render(ftxui::Element document) {
   previous_cursor_x_ = cursor_x;
 }
 
-void TerminalRenderer::CommitBlocks(
-    std::span<const ftxui::Element> blocks) {
+void TerminalRenderer::CommitBlocks(std::span<const ftxui::Element> blocks) {
   if (blocks.empty()) {
     return;
   }

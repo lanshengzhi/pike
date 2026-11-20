@@ -91,8 +91,8 @@ EditorLayout LayoutEditor(std::string_view text, std::size_t cursor,
   std::size_t index = 0;
   while (true) {
     if (index >= text.size() || text[index] == '\n') {
-      layout.lines.push_back(EditorLine{
-          .begin = line_begin, .end = index, .width = line_width});
+      layout.lines.push_back(
+          EditorLine{.begin = line_begin, .end = index, .width = line_width});
       if (index >= text.size()) {
         break;
       }
@@ -104,8 +104,8 @@ EditorLayout LayoutEditor(std::string_view text, std::size_t cursor,
     const std::size_t next = NextCodepoint(text, index);
     const int glyph = DisplayWidth(text.substr(index, next - index));
     if (line_width > 0 && line_width + glyph > wrap_width) {
-      layout.lines.push_back(EditorLine{
-          .begin = line_begin, .end = index, .width = line_width});
+      layout.lines.push_back(
+          EditorLine{.begin = line_begin, .end = index, .width = line_width});
       line_begin = index;
       line_width = 0;
       continue;
@@ -124,9 +124,9 @@ EditorLayout LayoutEditor(std::string_view text, std::size_t cursor,
     }
   }
   layout.cursor_line = cursor_line;
-  layout.cursor_column = DisplayWidth(
-      text.substr(layout.lines[cursor_line].begin,
-                  cursor - layout.lines[cursor_line].begin));
+  layout.cursor_column =
+      DisplayWidth(text.substr(layout.lines[cursor_line].begin,
+                               cursor - layout.lines[cursor_line].begin));
   return layout;
 }
 

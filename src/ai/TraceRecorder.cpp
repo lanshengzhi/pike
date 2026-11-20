@@ -31,9 +31,7 @@ namespace {
   return OpenTracePaths().insert(path).second;
 }
 
-void ReleaseTracePath(const std::string& path) {
-  OpenTracePaths().erase(path);
-}
+void ReleaseTracePath(const std::string& path) { OpenTracePaths().erase(path); }
 
 }  // namespace
 
@@ -101,9 +99,8 @@ void TraceRecorder::RecordRequest(
                std::string{url});
   for (const pike::HttpHeader& header : headers) {
     WriteComment("PIKE_TRACE request-header " + header.name + ": " +
-                 (IsCredentialHeader(header.name)
-                      ? std::string{kRedacted}
-                      : header.value));
+                 (IsCredentialHeader(header.name) ? std::string{kRedacted}
+                                                  : header.value));
   }
   if (!body.empty()) {
     WriteComment("PIKE_TRACE request-body follows");
@@ -112,10 +109,9 @@ void TraceRecorder::RecordRequest(
     std::size_t pos = 0;
     while (pos <= body.size()) {
       const auto end = body.find('\n', pos);
-      const std::string_view line =
-          end == std::string_view::npos
-              ? body.substr(pos)
-              : body.substr(pos, end - pos);
+      const std::string_view line = end == std::string_view::npos
+                                        ? body.substr(pos)
+                                        : body.substr(pos, end - pos);
       if (!line.empty() && line.back() == '\r') {
         WriteComment("PIKE_TRACE request-body | " +
                      std::string{line.substr(0, line.size() - 1)});
@@ -135,9 +131,8 @@ void TraceRecorder::RecordResponseStart(
   WriteComment("PIKE_TRACE response " + std::to_string(http_status));
   for (const pike::HttpHeader& header : headers) {
     WriteComment("PIKE_TRACE response-header " + header.name + ": " +
-                 (IsCredentialHeader(header.name)
-                      ? std::string{kRedacted}
-                      : header.value));
+                 (IsCredentialHeader(header.name) ? std::string{kRedacted}
+                                                  : header.value));
   }
 }
 
@@ -184,9 +179,7 @@ void TraceRecorder::WriteComment(const std::string_view text) {
   WriteAll("\n");
 }
 
-void TraceRecorder::WriteRaw(const std::string_view bytes) {
-  WriteAll(bytes);
-}
+void TraceRecorder::WriteRaw(const std::string_view bytes) { WriteAll(bytes); }
 
 void TraceRecorder::WriteAll(const std::string_view bytes) {
   if (file_ == nullptr || bytes.empty() || error_.has_value()) {
@@ -202,10 +195,9 @@ void TraceRecorder::CaptureIoError(const char* op) {
     return;
   }
   const int err = errno != 0 ? errno : EIO;
-  Error error =
-      MakeError(ErrorCode::kIoError,
-                std::string{"TraceRecorder: "} + op + " failed on '" +
-                    path_ + "': " + std::strerror(err));
+  Error error = MakeError(ErrorCode::kIoError, std::string{"TraceRecorder: "} +
+                                                   op + " failed on '" + path_ +
+                                                   "': " + std::strerror(err));
   error.WithSysOrHttpCode(err);
   error_ = std::move(error);
 }

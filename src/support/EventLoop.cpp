@@ -26,20 +26,13 @@ std::string DescribeEpollEvents(std::uint32_t events) {
     std::string_view name;
   };
   static constexpr NamedBit kNamedBits[]{
-      {EPOLLIN, "EPOLLIN"},
-      {EPOLLPRI, "EPOLLPRI"},
-      {EPOLLOUT, "EPOLLOUT"},
-      {EPOLLERR, "EPOLLERR"},
-      {EPOLLHUP, "EPOLLHUP"},
-      {EPOLLRDNORM, "EPOLLRDNORM"},
-      {EPOLLRDBAND, "EPOLLRDBAND"},
-      {EPOLLWRNORM, "EPOLLWRNORM"},
-      {EPOLLWRBAND, "EPOLLWRBAND"},
-      {EPOLLMSG, "EPOLLMSG"},
-      {EPOLLRDHUP, "EPOLLRDHUP"},
-      {EPOLLEXCLUSIVE, "EPOLLEXCLUSIVE"},
-      {EPOLLWAKEUP, "EPOLLWAKEUP"},
-      {EPOLLONESHOT, "EPOLLONESHOT"},
+      {EPOLLIN, "EPOLLIN"},         {EPOLLPRI, "EPOLLPRI"},
+      {EPOLLOUT, "EPOLLOUT"},       {EPOLLERR, "EPOLLERR"},
+      {EPOLLHUP, "EPOLLHUP"},       {EPOLLRDNORM, "EPOLLRDNORM"},
+      {EPOLLRDBAND, "EPOLLRDBAND"}, {EPOLLWRNORM, "EPOLLWRNORM"},
+      {EPOLLWRBAND, "EPOLLWRBAND"}, {EPOLLMSG, "EPOLLMSG"},
+      {EPOLLRDHUP, "EPOLLRDHUP"},   {EPOLLEXCLUSIVE, "EPOLLEXCLUSIVE"},
+      {EPOLLWAKEUP, "EPOLLWAKEUP"}, {EPOLLONESHOT, "EPOLLONESHOT"},
       {EPOLLET, "EPOLLET"},
   };
 
@@ -135,8 +128,7 @@ bool EventLoop::CancelTimer(OpId timer) noexcept {
   if (it == timer_index_.end()) {
     return false;
   }
-  const bool was_earliest =
-      it->second == timers_.begin() && !timers_.empty();
+  const bool was_earliest = it->second == timers_.begin() && !timers_.empty();
   timers_.erase(it->second);
   timer_index_.erase(it);
   if (was_earliest) {
@@ -145,7 +137,8 @@ bool EventLoop::CancelTimer(OpId timer) noexcept {
   return true;
 }
 
-Status EventLoop::RegisterFd(int fd, std::uint32_t epoll_events, FdCallback cb) {
+Status EventLoop::RegisterFd(int fd, std::uint32_t epoll_events,
+                             FdCallback cb) {
   if (fd < 0 || epoll_events == 0) {
     return Fail(ErrorCode::kInvalidArgument,
                 "EventLoop::RegisterFd requires a valid fd and non-empty "
@@ -158,25 +151,23 @@ Status EventLoop::RegisterFd(int fd, std::uint32_t epoll_events, FdCallback cb) 
   epoll_event ev{.events = epoll_events, .data = {.fd = fd}};
   if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) != 0) {
     const int err = errno;
-    return Fail(ErrorCode::kIoError, std::strerror(err))
-        .WithSysOrHttpCode(err);
+    return Fail(ErrorCode::kIoError, std::strerror(err)).WithSysOrHttpCode(err);
   }
-  fds_.emplace(fd, FdEntry{.events = epoll_events,
-                            .callback = std::make_shared<FdCallback>(std::move(cb))});
+  fds_.emplace(
+      fd, FdEntry{.events = epoll_events,
+                  .callback = std::make_shared<FdCallback>(std::move(cb))});
   return Ok();
 }
 
 Status EventLoop::ModifyFd(int fd, std::uint32_t epoll_events) noexcept {
   const auto it = fds_.find(fd);
   if (it == fds_.end()) {
-    return Fail(ErrorCode::kNotFound,
-                "EventLoop::ModifyFd: fd not registered");
+    return Fail(ErrorCode::kNotFound, "EventLoop::ModifyFd: fd not registered");
   }
   epoll_event ev{.events = epoll_events, .data = {.fd = fd}};
   if (epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &ev) != 0) {
     const int err = errno;
-    return Fail(ErrorCode::kIoError, std::strerror(err))
-        .WithSysOrHttpCode(err);
+    return Fail(ErrorCode::kIoError, std::strerror(err)).WithSysOrHttpCode(err);
   }
   it->second.events = epoll_events;
   return Ok();
@@ -185,14 +176,13 @@ Status EventLoop::ModifyFd(int fd, std::uint32_t epoll_events) noexcept {
 Status EventLoop::RemoveFd(int fd) noexcept {
   const auto it = fds_.find(fd);
   if (it == fds_.end()) {
-    return Fail(ErrorCode::kNotFound,
-                "EventLoop::RemoveFd: fd not registered");
+    return Fail(ErrorCode::kNotFound, "EventLoop::RemoveFd: fd not registered");
   }
   fds_.erase(it);
-  if (epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr) != 0 && errno != ENOENT) {
+  if (epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr) != 0 &&
+      errno != ENOENT) {
     const int err = errno;
-    return Fail(ErrorCode::kIoError, std::strerror(err))
-        .WithSysOrHttpCode(err);
+    return Fail(ErrorCode::kIoError, std::strerror(err)).WithSysOrHttpCode(err);
   }
   return Ok();
 }
@@ -258,7 +248,8 @@ int EventLoop::CeilWaitMs(Deadline at) noexcept {
 
 int EventLoop::ComputeWaitMs(Deadline deadline) const noexcept {
   constexpr int kMaxWaitMs = 24 * 60 * 60 * 1000;
-  int wait_ms = timers_.empty() ? kMaxWaitMs : CeilWaitMs(timers_.begin()->deadline);
+  int wait_ms =
+      timers_.empty() ? kMaxWaitMs : CeilWaitMs(timers_.begin()->deadline);
   const int deadline_ms = CeilWaitMs(deadline);
   if (deadline_ms < wait_ms) {
     wait_ms = deadline_ms;

@@ -61,8 +61,8 @@ class EnvGuard {
 };
 
 std::string MakeTempPath(std::string_view name) {
-  return std::string{"/tmp/pike-adapter-test-"} +
-         std::to_string(::getpid()) + "-" + std::string{name} + ".txt";
+  return std::string{"/tmp/pike-adapter-test-"} + std::to_string(::getpid()) +
+         "-" + std::string{name} + ".txt";
 }
 
 pike::ai::InferenceRequest SimpleRequest() {
@@ -92,33 +92,35 @@ std::vector<StreamEvent> Collect(pike::ai::OpenAiCompatAdapter& adapter,
 TEST_CASE("OpenAiCompatAdapter: streams normalized events over the wire") {
   pike::EventLoop loop;
   std::string captured_request;
-  LoopbackHttpServer server{loop, [&](std::string_view request) {
-                              captured_request = std::string{request};
-                              return HttpResponseScript{
-                                  .status = 200,
-                                  .headers = {{"Content-Type", "text/event-stream"}},
-                                  .chunks =
-                                      {
-                                          "data: "
-                                          "{\"choices\":[{\"index\":0,\"delta\":{"
-                                          "\"reasoning_content\":\"think\"},\"finish_reason\":null}"
-                                          "]}\n"
-                                          "\n",
-                                          "data: "
-                                          "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\""
-                                          "},\"finish_reason\":null}]}\n"
-                                          "\n",
-                                          "data: "
-                                          "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-                                          "\"stop\"}]}\n"
-                                          "\n",
-                                          "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,"
-                                          "\"completion_tokens\":5,\"total_tokens\":15}}\n"
-                                          "\n",
-                                          "data: [DONE]\n\n",
-                                      },
-                              };
-                            }};
+  LoopbackHttpServer server{
+      loop, [&](std::string_view request) {
+        captured_request = std::string{request};
+        return HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {
+                    "data: "
+                    "{\"choices\":[{\"index\":0,\"delta\":{"
+                    "\"reasoning_content\":\"think\"},\"finish_reason\":null}"
+                    "]}\n"
+                    "\n",
+                    "data: "
+                    "{\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                    "\"Hello\""
+                    "},\"finish_reason\":null}]}\n"
+                    "\n",
+                    "data: "
+                    "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+                    "\"stop\"}]}\n"
+                    "\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,"
+                    "\"completion_tokens\":5,\"total_tokens\":15}}\n"
+                    "\n",
+                    "data: [DONE]\n\n",
+                },
+        };
+      }};
   REQUIRE(server.ok());
 
   auto created = pike::ai::OpenAiCompatAdapter::Create(
@@ -138,10 +140,13 @@ TEST_CASE("OpenAiCompatAdapter: streams normalized events over the wire") {
   // The request is a well-formed OpenAI Chat Completions POST.
   CHECK(captured_request.find("POST /v1/chat/completions HTTP/1.1") !=
         std::string::npos);
-  CHECK(captured_request.find("Authorization: Bearer sk-test") != std::string::npos);
-  CHECK(captured_request.find("Accept: text/event-stream") != std::string::npos);
+  CHECK(captured_request.find("Authorization: Bearer sk-test") !=
+        std::string::npos);
+  CHECK(captured_request.find("Accept: text/event-stream") !=
+        std::string::npos);
 
-  const std::string body = captured_request.substr(captured_request.find("\r\n\r\n") + 4);
+  const std::string body =
+      captured_request.substr(captured_request.find("\r\n\r\n") + 4);
   glz::generic parsed{};
   REQUIRE(!static_cast<bool>(glz::read_json(parsed, body)));
   CHECK(parsed["model"].get_string() == "gpt-4.1");
@@ -154,11 +159,13 @@ TEST_CASE("OpenAiCompatAdapter: streams normalized events over the wire") {
   CHECK(messages[1]["role"].get_string() == "user");
 }
 
-TEST_CASE("OpenAiCompatAdapter: maps unified thinking levels to reasoning_effort") {
+TEST_CASE(
+    "OpenAiCompatAdapter: maps unified thinking levels to reasoning_effort") {
   CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kOff).empty());
   CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kMinimal) ==
         "minimal");
-  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kLow) == "low");
+  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kLow) ==
+        "low");
   CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kMedium) ==
         "medium");
   CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kHigh) ==
@@ -170,16 +177,17 @@ TEST_CASE("OpenAiCompatAdapter: maps unified thinking levels to reasoning_effort
 
   pike::EventLoop loop;
   std::string captured_request;
-  LoopbackHttpServer server{loop, [&](std::string_view request) {
-                              captured_request = std::string{request};
-                              return HttpResponseScript{
-                                  .status = 200,
-                                  .headers = {{"Content-Type", "text/event-stream"}},
-                                  .chunks = {"data: {\"choices\":[{\"index\":0,"
-                                             "\"delta\":{},\"finish_reason\":"
-                                             "\"stop\"}]}\n\n"},
-                              };
-                            }};
+  LoopbackHttpServer server{
+      loop, [&](std::string_view request) {
+        captured_request = std::string{request};
+        return HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks = {"data: {\"choices\":[{\"index\":0,"
+                       "\"delta\":{},\"finish_reason\":"
+                       "\"stop\"}]}\n\n"},
+        };
+      }};
   REQUIRE(server.ok());
   auto created = pike::ai::OpenAiCompatAdapter::Create(
       loop, {.base_url = server.BaseUrl() + "/v1"});
@@ -192,9 +200,8 @@ TEST_CASE("OpenAiCompatAdapter: maps unified thinking levels to reasoning_effort
   REQUIRE(Collect(*created, request).size() == 1);
 
   glz::generic parsed{};
-  REQUIRE(!static_cast<bool>(
-      glz::read_json(parsed,
-                     captured_request.substr(captured_request.find("\r\n\r\n") + 4))));
+  REQUIRE(!static_cast<bool>(glz::read_json(
+      parsed, captured_request.substr(captured_request.find("\r\n\r\n") + 4))));
   CHECK(parsed["reasoning_effort"].get_string() == "high");
   CHECK(parsed["temperature"].get_number() == 0.7);
   CHECK(parsed["max_tokens"].get_number() == 321.0);
@@ -203,37 +210,44 @@ TEST_CASE("OpenAiCompatAdapter: maps unified thinking levels to reasoning_effort
   captured_request.clear();
   REQUIRE(Collect(*created, request).size() == 1);
   glz::generic parsed_without_thinking{};
-  REQUIRE(!static_cast<bool>(
-      glz::read_json(parsed_without_thinking,
-                     captured_request.substr(captured_request.find("\r\n\r\n") + 4))));
+  REQUIRE(!static_cast<bool>(glz::read_json(
+      parsed_without_thinking,
+      captured_request.substr(captured_request.find("\r\n\r\n") + 4))));
   CHECK(!parsed_without_thinking.contains("reasoning_effort"));
   CHECK(parsed_without_thinking["temperature"].get_number() == 0.7);
   CHECK(parsed_without_thinking["max_tokens"].get_number() == 321.0);
 }
 
-TEST_CASE("OpenAiCompatAdapter: reassembles indexed tool-call argument fragments") {
+TEST_CASE(
+    "OpenAiCompatAdapter: reassembles indexed tool-call argument fragments") {
   pike::EventLoop loop;
-  LoopbackHttpServer server{loop, [](std::string_view) {
-                              return HttpResponseScript{
-                                  .status = 200,
-                                  .headers = {{"Content-Type", "text/event-stream"}},
-                                  .chunks =
-                                      {
-                                          "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":"
-                                          "[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\","
-                                          "\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]}"
-                                          ",\"finish_reason\":null}]}\n\n",
-                                          "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":"
-                                          "[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}"
-                                          "]},\"finish_reason\":null}]}\n\n",
-                                          "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":"
-                                          "[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\"}\"}}]}"
-                                          ",\"finish_reason\":null}]}\n\n",
-                                          "data: {\"choices\":[{\"index\":0,\"delta\":{},"
-                                          "\"finish_reason\":\"tool_calls\"}]}\n\n",
-                                      },
-                              };
-                            }};
+  LoopbackHttpServer server{
+      loop, [](std::string_view) {
+        return HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {
+                    "data: "
+                    "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":"
+                    "[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\","
+                    "\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]}"
+                    ",\"finish_reason\":null}]}\n\n",
+                    "data: "
+                    "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":"
+                    "[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":"
+                    "\"}}"
+                    "]},\"finish_reason\":null}]}\n\n",
+                    "data: "
+                    "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":"
+                    "[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\"}\"}}"
+                    "]}"
+                    ",\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},"
+                    "\"finish_reason\":\"tool_calls\"}]}\n\n",
+                },
+        };
+      }};
   REQUIRE(server.ok());
 
   auto created = pike::ai::OpenAiCompatAdapter::Create(
@@ -241,7 +255,8 @@ TEST_CASE("OpenAiCompatAdapter: reassembles indexed tool-call argument fragments
   REQUIRE(created.has_value());
 
   pike::Error terminal;
-  const std::vector<StreamEvent> events = Collect(*created, SimpleRequest(), &terminal);
+  const std::vector<StreamEvent> events =
+      Collect(*created, SimpleRequest(), &terminal);
   if (terminal.code != pike::ErrorCode::kUnknown) {
     MESSAGE("terminal: ", pike::FormatError(terminal));
   }
@@ -257,18 +272,21 @@ TEST_CASE("OpenAiCompatAdapter: reassembles indexed tool-call argument fragments
   CHECK(std::get<StreamFinished>(events[4]).reason == FinishReason::kToolCalls);
 }
 
-TEST_CASE("OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, and tool results") {
+TEST_CASE(
+    "OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, and "
+    "tool results") {
   pike::EventLoop loop;
   std::string captured_request;
-  LoopbackHttpServer server{loop, [&](std::string_view request) {
-                              captured_request = std::string{request};
-                              return HttpResponseScript{
-                                  .status = 200,
-                                  .headers = {{"Content-Type", "text/event-stream"}},
-                                  .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{},"
-                                             "\"finish_reason\":\"stop\"}]}\n\n"},
-                              };
-                            }};
+  LoopbackHttpServer server{
+      loop, [&](std::string_view request) {
+        captured_request = std::string{request};
+        return HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{},"
+                       "\"finish_reason\":\"stop\"}]}\n\n"},
+        };
+      }};
   REQUIRE(server.ok());
 
   auto created = pike::ai::OpenAiCompatAdapter::Create(
@@ -282,15 +300,15 @@ TEST_CASE("OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, a
           {
               pike::ai::ModelMessage{.role = pike::ai::MessageRole::kUser,
                                      .content = "read a.txt"},
-              pike::ai::ModelMessage{
-                  .role = pike::ai::MessageRole::kAssistant,
-                  .content = "Reading.",
-                  .blocks = {pike::ai::ThinkingBlock{.thinking = "Need the file."}},
-                  .tool_calls = {pike::ai::ToolCallRef{
-                      .id = "call_read",
-                      .name = "read",
-                      .arguments = R"({"path":"a.txt"})",
-                  }}},
+              pike::ai::ModelMessage{.role = pike::ai::MessageRole::kAssistant,
+                                     .content = "Reading.",
+                                     .blocks = {pike::ai::ThinkingBlock{
+                                         .thinking = "Need the file."}},
+                                     .tool_calls = {pike::ai::ToolCallRef{
+                                         .id = "call_read",
+                                         .name = "read",
+                                         .arguments = R"({"path":"a.txt"})",
+                                     }}},
               pike::ai::ModelMessage{.role = pike::ai::MessageRole::kTool,
                                      .content = "alpha\n",
                                      .tool_call_id = "call_read"},
@@ -304,7 +322,8 @@ TEST_CASE("OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, a
   };
   REQUIRE(Collect(*created, request).size() == 1);
 
-  const std::string body = captured_request.substr(captured_request.find("\r\n\r\n") + 4);
+  const std::string body =
+      captured_request.substr(captured_request.find("\r\n\r\n") + 4);
   glz::generic parsed{};
   REQUIRE(!static_cast<bool>(glz::read_json(parsed, body)));
 
@@ -340,18 +359,20 @@ TEST_CASE("OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, a
   CHECK(messages[3]["content"].get_string() == "alpha\n");
 }
 
-TEST_CASE("OpenAiCompatAdapter: assistant tool calls without text omit content") {
+TEST_CASE(
+    "OpenAiCompatAdapter: assistant tool calls without text omit content") {
   pike::EventLoop loop;
   std::string captured_request;
-  LoopbackHttpServer server{loop, [&](std::string_view request) {
-                              captured_request = std::string{request};
-                              return HttpResponseScript{
-                                  .status = 200,
-                                  .headers = {{"Content-Type", "text/event-stream"}},
-                                  .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{},"
-                                             "\"finish_reason\":\"stop\"}]}\n\n"},
-                              };
-                            }};
+  LoopbackHttpServer server{
+      loop, [&](std::string_view request) {
+        captured_request = std::string{request};
+        return HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{},"
+                       "\"finish_reason\":\"stop\"}]}\n\n"},
+        };
+      }};
   REQUIRE(server.ok());
 
   auto created = pike::ai::OpenAiCompatAdapter::Create(
@@ -364,13 +385,12 @@ TEST_CASE("OpenAiCompatAdapter: assistant tool calls without text omit content")
           {
               pike::ai::ModelMessage{.role = pike::ai::MessageRole::kUser,
                                      .content = "read a.txt"},
-              pike::ai::ModelMessage{
-                  .role = pike::ai::MessageRole::kAssistant,
-                  .tool_calls = {pike::ai::ToolCallRef{
-                      .id = "call_read",
-                      .name = "read",
-                      .arguments = R"({"path":"a.txt"})",
-                  }}},
+              pike::ai::ModelMessage{.role = pike::ai::MessageRole::kAssistant,
+                                     .tool_calls = {pike::ai::ToolCallRef{
+                                         .id = "call_read",
+                                         .name = "read",
+                                         .arguments = R"({"path":"a.txt"})",
+                                     }}},
               pike::ai::ModelMessage{.role = pike::ai::MessageRole::kTool,
                                      .content = "alpha\n",
                                      .tool_call_id = "call_read"},
@@ -378,7 +398,8 @@ TEST_CASE("OpenAiCompatAdapter: assistant tool calls without text omit content")
   };
   REQUIRE(Collect(*created, request).size() == 1);
 
-  const std::string body = captured_request.substr(captured_request.find("\r\n\r\n") + 4);
+  const std::string body =
+      captured_request.substr(captured_request.find("\r\n\r\n") + 4);
   glz::generic parsed{};
   REQUIRE(!static_cast<bool>(glz::read_json(parsed, body)));
 
@@ -396,23 +417,26 @@ TEST_CASE("OpenAiCompatAdapter: assistant tool calls without text omit content")
   CHECK(messages[2]["content"].get_string() == "alpha\n");
 }
 
-TEST_CASE("OpenAiCompatAdapter: router endpoints attach the stable Session Affinity header") {
+TEST_CASE(
+    "OpenAiCompatAdapter: router endpoints attach the stable Session Affinity "
+    "header") {
   pike::EventLoop loop;
   std::vector<std::string> captured_requests;
-  LoopbackHttpServer server{loop, [&](std::string_view request) {
-                              captured_requests.emplace_back(request);
-                              return HttpResponseScript{
-                                  .status = 200,
-                                  .headers = {{"Content-Type", "text/event-stream"}},
-                                  .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{},"
-                                             "\"finish_reason\":\"stop\"}]}\n\n"},
-                              };
-                            }};
+  LoopbackHttpServer server{
+      loop, [&](std::string_view request) {
+        captured_requests.emplace_back(request);
+        return HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{},"
+                       "\"finish_reason\":\"stop\"}]}\n\n"},
+        };
+      }};
   REQUIRE(server.ok());
 
   auto created = pike::ai::OpenAiCompatAdapter::Create(
-      loop, {.base_url = server.BaseUrl() + "/v1",
-             .session_affinity = "session-42"});
+      loop,
+      {.base_url = server.BaseUrl() + "/v1", .session_affinity = "session-42"});
   REQUIRE(created.has_value());
 
   REQUIRE(Collect(*created, SimpleRequest()).size() == 1);
@@ -422,7 +446,8 @@ TEST_CASE("OpenAiCompatAdapter: router endpoints attach the stable Session Affin
     CHECK(request.find("X-Magpie-Session: session-42") != std::string::npos);
   }
 
-  SUBCASE("the active session identity can replace affinity after resume/fork") {
+  SUBCASE(
+      "the active session identity can replace affinity after resume/fork") {
     created->SetSessionAffinity("session-resumed-77");
     REQUIRE(Collect(*created, SimpleRequest()).size() == 1);
     CHECK(captured_requests.back().find(
@@ -433,10 +458,10 @@ TEST_CASE("OpenAiCompatAdapter: router endpoints attach the stable Session Affin
 
 TEST_CASE("OpenAiCompatAdapter: CancelActive releases an in-flight transport") {
   pike::EventLoop loop;
-  pike::testing::LoopbackHttpServer server{
-      loop, [](std::string_view) {
-        return HttpResponseScript{.status = 200, .hang = true};
-      }};
+  pike::testing::LoopbackHttpServer server{loop, [](std::string_view) {
+                                             return HttpResponseScript{
+                                                 .status = 200, .hang = true};
+                                           }};
   REQUIRE(server.ok());
 
   auto created = pike::ai::OpenAiCompatAdapter::Create(
@@ -445,9 +470,8 @@ TEST_CASE("OpenAiCompatAdapter: CancelActive releases an in-flight transport") {
 
   bool cancelled = false;
   static_cast<void>(
-      loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{25}, [&] {
-        cancelled = created->CancelActive();
-      }));
+      loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{25},
+                              [&] { cancelled = created->CancelActive(); }));
 
   pike::Error terminal;
   const std::vector<StreamEvent> events =
@@ -457,7 +481,8 @@ TEST_CASE("OpenAiCompatAdapter: CancelActive releases an in-flight transport") {
   CHECK(terminal.code == pike::ErrorCode::kCancelled);
 }
 
-TEST_CASE("OpenAiCompatAdapter: HTTP error statuses map to typed failure kinds") {
+TEST_CASE(
+    "OpenAiCompatAdapter: HTTP error statuses map to typed failure kinds") {
   struct Case {
     const char* name;
     int status;
@@ -471,15 +496,18 @@ TEST_CASE("OpenAiCompatAdapter: HTTP error statuses map to typed failure kinds")
           .name = "401 unauthorized",
           .status = 401,
           .headers = {{"Content-Type", "application/json"}},
-          .body = R"({"error":{"message":"bad key","type":"invalid_request_error","code":"invalid_api_key"}})",
+          .body =
+              R"({"error":{"message":"bad key","type":"invalid_request_error","code":"invalid_api_key"}})",
           .code = pike::ErrorCode::kAuthError,
           .retry_after_ms = 0,
       },
       {
           .name = "429 rate limited with Retry-After",
           .status = 429,
-          .headers = {{"Content-Type", "application/json"}, {"Retry-After", "3"}},
-          .body = R"({"error":{"message":"slow down","type":"requests","code":"rate_limit_exceeded"}})",
+          .headers = {{"Content-Type", "application/json"},
+                      {"Retry-After", "3"}},
+          .body =
+              R"({"error":{"message":"slow down","type":"requests","code":"rate_limit_exceeded"}})",
           .code = pike::ErrorCode::kRateLimited,
           .retry_after_ms = 3000,
       },
@@ -487,7 +515,8 @@ TEST_CASE("OpenAiCompatAdapter: HTTP error statuses map to typed failure kinds")
           .name = "400 context overflow",
           .status = 400,
           .headers = {{"Content-Type", "application/json"}},
-          .body = R"({"error":{"message":"prompt too long","type":"invalid_request_error","code":"context_length_exceeded"}})",
+          .body =
+              R"({"error":{"message":"prompt too long","type":"invalid_request_error","code":"context_length_exceeded"}})",
           .code = pike::ErrorCode::kContextLengthExceeded,
           .retry_after_ms = 0,
       },
@@ -495,14 +524,16 @@ TEST_CASE("OpenAiCompatAdapter: HTTP error statuses map to typed failure kinds")
           .name = "500 upstream failure",
           .status = 500,
           .headers = {{"Content-Type", "application/json"}},
-          .body = R"({"error":{"message":"boom","type":"server_error","code":"internal_error"}})",
+          .body =
+              R"({"error":{"message":"boom","type":"server_error","code":"internal_error"}})",
           .code = pike::ErrorCode::kUpstreamServerError,
           .retry_after_ms = 0,
       },
       {
           .name = "503 with Retry-After",
           .status = 503,
-          .headers = {{"Content-Type", "application/json"}, {"Retry-After", "1"}},
+          .headers = {{"Content-Type", "application/json"},
+                      {"Retry-After", "1"}},
           .body = "",
           .code = pike::ErrorCode::kUpstreamServerError,
           .retry_after_ms = 1000,
@@ -526,7 +557,8 @@ TEST_CASE("OpenAiCompatAdapter: HTTP error statuses map to typed failure kinds")
     REQUIRE(created.has_value());
 
     pike::Error terminal;
-    const std::vector<StreamEvent> events = Collect(*created, SimpleRequest(), &terminal);
+    const std::vector<StreamEvent> events =
+        Collect(*created, SimpleRequest(), &terminal);
     CHECK(events.empty());
     CHECK(terminal.code == c.code);
     CHECK(terminal.sys_or_http_code == c.status);
@@ -536,19 +568,20 @@ TEST_CASE("OpenAiCompatAdapter: HTTP error statuses map to typed failure kinds")
 
 TEST_CASE("OpenAiCompatAdapter: mid-stream error keeps partial output") {
   pike::EventLoop loop;
-  LoopbackHttpServer server{loop, [](std::string_view) {
-                              return HttpResponseScript{
-                                  .status = 200,
-                                  .headers = {{"Content-Type", "text/event-stream"}},
-                                  .chunks =
-                                      {
-                                          "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
-                                          "\"partial\"},\"finish_reason\":null}]}\n\n",
-                                          "data: {\"error\":{\"message\":\"slow down\",\"type\":"
-                                          "\"requests\",\"code\":\"rate_limit_exceeded\"}}\n\n",
-                                      },
-                              };
-                            }};
+  LoopbackHttpServer server{
+      loop, [](std::string_view) {
+        return HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                    "\"partial\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"error\":{\"message\":\"slow down\",\"type\":"
+                    "\"requests\",\"code\":\"rate_limit_exceeded\"}}\n\n",
+                },
+        };
+      }};
   REQUIRE(server.ok());
 
   auto created = pike::ai::OpenAiCompatAdapter::Create(
@@ -556,14 +589,16 @@ TEST_CASE("OpenAiCompatAdapter: mid-stream error keeps partial output") {
   REQUIRE(created.has_value());
 
   pike::Error terminal;
-  const std::vector<StreamEvent> events = Collect(*created, SimpleRequest(), &terminal);
+  const std::vector<StreamEvent> events =
+      Collect(*created, SimpleRequest(), &terminal);
   REQUIRE(events.size() == 1);
   CHECK(std::get<TextDelta>(events[0]).text == "partial");
   CHECK(terminal.code == pike::ErrorCode::kRateLimited);
   CHECK(terminal.partial_output_emitted);
 }
 
-TEST_CASE("OpenAiCompatAdapter: PIKE_TRACE records a replayable live exchange") {
+TEST_CASE(
+    "OpenAiCompatAdapter: PIKE_TRACE records a replayable live exchange") {
   const std::string trace_path = MakeTempPath("trace");
   std::remove(trace_path.c_str());
   EnvGuard trace_guard("PIKE_TRACE", trace_path);
@@ -571,19 +606,20 @@ TEST_CASE("OpenAiCompatAdapter: PIKE_TRACE records a replayable live exchange") 
   std::vector<StreamEvent> live_events;
   {
     pike::EventLoop loop;
-    LoopbackHttpServer server{loop, [](std::string_view) {
-                                return HttpResponseScript{
-                                    .status = 200,
-                                    .headers = {{"Content-Type", "text/event-stream"}},
-                                    .chunks =
-                                        {
-                                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
-                                            "\"traced\"},\"finish_reason\":null}]}\n\n",
-                                            "data: {\"choices\":[{\"index\":0,\"delta\":{},"
-                                            "\"finish_reason\":\"stop\"}]}\n\n",
-                                        },
-                                };
-                              }};
+    LoopbackHttpServer server{
+        loop, [](std::string_view) {
+          return HttpResponseScript{
+              .status = 200,
+              .headers = {{"Content-Type", "text/event-stream"}},
+              .chunks =
+                  {
+                      "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                      "\"traced\"},\"finish_reason\":null}]}\n\n",
+                      "data: {\"choices\":[{\"index\":0,\"delta\":{},"
+                      "\"finish_reason\":\"stop\"}]}\n\n",
+                  },
+          };
+        }};
     REQUIRE(server.ok());
 
     auto created = pike::ai::OpenAiCompatAdapter::Create(
@@ -603,10 +639,10 @@ TEST_CASE("OpenAiCompatAdapter: PIKE_TRACE records a replayable live exchange") 
 
   pike::ai::MockAdapter mock{pike::ai::MockScript{.sse_replay = trace_text}};
   std::vector<StreamEvent> replayed_events;
-  const auto st = mock.Stream(SimpleRequest(),
-                              [&replayed_events](const StreamEvent& ev) {
-                                replayed_events.push_back(ev);
-                              });
+  const auto st =
+      mock.Stream(SimpleRequest(), [&replayed_events](const StreamEvent& ev) {
+        replayed_events.push_back(ev);
+      });
   REQUIRE(st.has_value());
   CHECK(replayed_events == live_events);
   std::remove(trace_path.c_str());

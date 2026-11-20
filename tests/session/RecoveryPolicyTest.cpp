@@ -29,7 +29,9 @@ Error Structured(ErrorCode code, std::string message) {
 
 }  // namespace
 
-TEST_CASE("RecoveryPolicy: transient and rate-limited codes retry with exponential backoff") {
+TEST_CASE(
+    "RecoveryPolicy: transient and rate-limited codes retry with exponential "
+    "backoff") {
   const RecoveryPolicy policy{TestConfig()};
   RecoveryPolicy::State state;
 
@@ -70,7 +72,8 @@ TEST_CASE("RecoveryPolicy: retry_after_ms overrides exponential backoff") {
   CHECK(decision.delay == std::chrono::milliseconds{1234});
 }
 
-TEST_CASE("RecoveryPolicy: transport and upstream server failures are transient") {
+TEST_CASE(
+    "RecoveryPolicy: transport and upstream server failures are transient") {
   const RecoveryPolicy policy{TestConfig()};
   const RecoveryPolicy::State state;
 
@@ -93,7 +96,8 @@ TEST_CASE("RecoveryPolicy: transport and upstream server failures are transient"
   }
 }
 
-TEST_CASE("RecoveryPolicy: the reserved cancellation code is explicitly terminal") {
+TEST_CASE(
+    "RecoveryPolicy: the reserved cancellation code is explicitly terminal") {
   // kCancelled is the layer-0 cancellation encoding: an interrupt ends the
   // run aborted and is never retried or compacted away, by an explicit case
   // rather than the default fall-through (ADR-0007).
@@ -101,13 +105,14 @@ TEST_CASE("RecoveryPolicy: the reserved cancellation code is explicitly terminal
   CHECK(!RecoveryPolicy::IsContextOverflow(ErrorCode::kCancelled));
 
   const RecoveryPolicy policy{TestConfig()};
-  const RecoveryPolicy::Decision decision = policy.Decide(
-      Structured(ErrorCode::kCancelled, "prompt run interrupted"),
-      RecoveryPolicy::State{});
+  const RecoveryPolicy::Decision decision =
+      policy.Decide(Structured(ErrorCode::kCancelled, "prompt run interrupted"),
+                    RecoveryPolicy::State{});
   CHECK(decision.action == RecoveryPolicy::Action::kFail);
 }
 
-TEST_CASE("RecoveryPolicy: context overflow compacts within its budget then fails") {
+TEST_CASE(
+    "RecoveryPolicy: context overflow compacts within its budget then fails") {
   const RecoveryPolicy policy{TestConfig()};
   RecoveryPolicy::State state;
   const Error overflow =
@@ -125,7 +130,8 @@ TEST_CASE("RecoveryPolicy: context overflow compacts within its budget then fail
   CHECK(decision.action == RecoveryPolicy::Action::kFail);
 }
 
-TEST_CASE("RecoveryPolicy: decisions never inspect human-readable message text") {
+TEST_CASE(
+    "RecoveryPolicy: decisions never inspect human-readable message text") {
   const RecoveryPolicy policy{TestConfig()};
   const RecoveryPolicy::State state;
 
@@ -147,10 +153,10 @@ TEST_CASE("RecoveryPolicy: decisions never inspect human-readable message text")
   const RecoveryPolicy::Decision c = policy.Decide(
       Structured(ErrorCode::kContextLengthExceeded, "maximum context length"),
       state);
-  const RecoveryPolicy::Decision d = policy.Decide(
-      Structured(ErrorCode::kContextLengthExceeded,
-                 "totally different provider wording"),
-      state);
+  const RecoveryPolicy::Decision d =
+      policy.Decide(Structured(ErrorCode::kContextLengthExceeded,
+                               "totally different provider wording"),
+                    state);
   CHECK(c.action == RecoveryPolicy::Action::kCompact);
   CHECK(c.action == d.action);
 }
@@ -178,7 +184,6 @@ TEST_CASE("RecoveryPolicy: zero budgets disable recovery and stay terminal") {
 
   CHECK(policy.Decide(Structured(ErrorCode::kRateLimited, "x"), state).action ==
         RecoveryPolicy::Action::kFail);
-  CHECK(policy.Decide(
-            Structured(ErrorCode::kContextLengthExceeded, "x"), state)
+  CHECK(policy.Decide(Structured(ErrorCode::kContextLengthExceeded, "x"), state)
             .action == RecoveryPolicy::Action::kFail);
 }

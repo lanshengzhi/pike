@@ -27,9 +27,9 @@ std::string NormalizeOutcome(const pike::tools::ToolOutcome& outcome) {
   if (outcome.success) {
     return outcome.content;
   }
-  std::string text =
-      "Error[" + std::string{pike::ErrorCodeName(outcome.error.code)} + "]: " +
-      outcome.error.message;
+  std::string text = "Error[" +
+                     std::string{pike::ErrorCodeName(outcome.error.code)} +
+                     "]: " + outcome.error.message;
   if (!outcome.content.empty()) {
     text += '\n';
     text += outcome.content;
@@ -61,8 +61,8 @@ pike::Status WaitForRetry(pike::EventLoop& loop,
                           const RecoveryObserver& observer,
                           const std::function<bool()>& cancellation_requested,
                           const pike::Error& in_flight) {
-  const auto delay = std::chrono::milliseconds{
-      static_cast<std::int64_t>(scheduled.delay_ms)};
+  const auto delay =
+      std::chrono::milliseconds{static_cast<std::int64_t>(scheduled.delay_ms)};
   const auto retry_at = pike::EventLoop::Now() + delay;
   std::uint64_t last_remaining = scheduled.remaining_ms;
 
@@ -75,8 +75,8 @@ pike::Status WaitForRetry(pike::EventLoop& loop,
       break;
     }
     auto step = config.countdown_tick;
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        retry_at - now);
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(retry_at - now);
     if (remaining < step) {
       step = remaining;
     }
@@ -85,8 +85,8 @@ pike::Status WaitForRetry(pike::EventLoop& loop,
     }
 
     const pike::OpId op = loop.CreateOp();
-    const pike::OpId timer = loop.ScheduleTimerAfter(
-        step, [&loop, op] { loop.Complete(op); });
+    const pike::OpId timer =
+        loop.ScheduleTimerAfter(step, [&loop, op] { loop.Complete(op); });
     const pike::Status pumped =
         loop.RunUntil(op, retry_at + std::chrono::seconds{1});
     if (!pumped.has_value()) {
@@ -134,7 +134,8 @@ pike::Status WaitForRetry(pike::EventLoop& loop,
 
 }  // namespace
 
-TurnEngine::TurnEngine(pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
+TurnEngine::TurnEngine(pike::EventLoop& loop,
+                       pike::ai::ProviderAdapter& adapter,
                        pike::tools::ToolPipeline& pipeline, Config config)
     : loop_(loop),
       adapter_(adapter),
@@ -216,16 +217,16 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
       UserPromptRecord{.text = std::string{user_prompt}}};
   bool prompt_pending = false;
 
-  const auto publish = [&record_observer](const ConversationRecord& record)
-      -> pike::Result<std::string> {
+  const auto publish =
+      [&record_observer](
+          const ConversationRecord& record) -> pike::Result<std::string> {
     if (record_observer) {
       return record_observer(record);
     }
     return std::string{};
   };
-  const auto commit_prompt =
-      [&prompt_record, &context_records, &context_ids, &prompt_pending,
-       &publish]() -> pike::Status {
+  const auto commit_prompt = [&prompt_record, &context_records, &context_ids,
+                              &prompt_pending, &publish]() -> pike::Status {
     if (!prompt_pending) {
       return pike::Ok();
     }
@@ -256,18 +257,16 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
   // boundary is journal-first through ConversationHistory, so a resume observes
   // exactly the smaller context the retried request used. Returns false when
   // the visible context has nothing old enough to replace.
-  const auto compact_context = [this, &commit_prompt, &commit,
-                                &context_records, &context_ids, &transcript,
-                                &compaction_planner](bool force)
-      -> pike::Result<bool> {
+  const auto compact_context =
+      [this, &commit_prompt, &commit, &context_records, &context_ids,
+       &transcript, &compaction_planner](bool force) -> pike::Result<bool> {
     PIKE_TRY(commit_prompt());
     std::vector<CompactionEntry> entries;
     entries.reserve(context_records.size());
     for (std::size_t i = 0; i < context_records.size(); ++i) {
       entries.push_back(CompactionEntry{
-          .record_id = i < context_ids.size()
-                           ? std::string_view{context_ids[i]}
-                           : std::string_view{},
+          .record_id = i < context_ids.size() ? std::string_view{context_ids[i]}
+                                              : std::string_view{},
           .record = &context_records[i],
       });
     }
@@ -356,8 +355,7 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
         .role = pike::ai::MessageRole::kUser,
         .content = queued.text,
     });
-    PIKE_TRY(
-        commit(ConversationRecord{UserPromptRecord{.text = queued.text}}));
+    PIKE_TRY(commit(ConversationRecord{UserPromptRecord{.text = queued.text}}));
     injected.push_back(InjectedPrompt{
         .text = queued.text,
         .delivery = queued.delivery,
@@ -398,10 +396,8 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
     // (pi agent-loop.ts:261-268). In-flight tool calls have already recorded
     // aborted results, so nothing is left dangling; the caller classifies the
     // reserved kCancelled code as the Aborted outcome.
-    if (config_.cancellation_requested &&
-        config_.cancellation_requested()) {
-      return pike::Fail(pike::ErrorCode::kCancelled,
-                        "prompt run interrupted");
+    if (config_.cancellation_requested && config_.cancellation_requested()) {
+      return pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted");
     }
     if (config_.max_turns.has_value() && turn > *config_.max_turns) {
       return pike::Fail(pike::ErrorCode::kInternal,
@@ -439,8 +435,7 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
     std::string turn_signature;
     std::vector<pike::ai::AssistantBlock> turn_blocks;
     std::vector<pike::ai::ToolCall> tool_calls;
-    pike::ai::FinishReason turn_finish_reason{
-        pike::ai::FinishReason::kStop};
+    pike::ai::FinishReason turn_finish_reason{pike::ai::FinishReason::kStop};
     const auto reset_attempt = [&turn_text, &turn_reasoning, &turn_signature,
                                 &turn_blocks, &tool_calls,
                                 &turn_finish_reason]() {
@@ -458,8 +453,7 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
             if (observer) {
               observer(event);
             }
-            if (const auto* delta =
-                    std::get_if<pike::ai::TextDelta>(&event)) {
+            if (const auto* delta = std::get_if<pike::ai::TextDelta>(&event)) {
               turn_text += delta->text;
               if (turn_blocks.empty() ||
                   !std::holds_alternative<pike::ai::TextBlock>(
@@ -476,8 +470,8 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
                       turn_blocks.back())) {
                 turn_blocks.emplace_back(pike::ai::ThinkingBlock{});
               }
-              std::get<pike::ai::ThinkingBlock>(turn_blocks.back())
-                  .thinking += reasoning->text;
+              std::get<pike::ai::ThinkingBlock>(turn_blocks.back()).thinking +=
+                  reasoning->text;
             } else if (const auto* signature =
                            std::get_if<pike::ai::ThinkingSignature>(&event)) {
               turn_signature += signature->signature;
@@ -486,8 +480,8 @@ pike::Result<TurnResult> TurnEngine::RunImpl(
                       turn_blocks.back())) {
                 turn_blocks.emplace_back(pike::ai::ThinkingBlock{});
               }
-              std::get<pike::ai::ThinkingBlock>(turn_blocks.back())
-                  .signature += signature->signature;
+              std::get<pike::ai::ThinkingBlock>(turn_blocks.back()).signature +=
+                  signature->signature;
             } else if (const auto* call =
                            std::get_if<pike::ai::ToolCall>(&event)) {
               // The decoder emits fully reassembled calls before

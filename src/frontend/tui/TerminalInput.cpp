@@ -32,10 +32,9 @@ std::vector<std::string_view> CsiFields(std::string_view params) {
   std::size_t start = 0;
   while (start <= params.size()) {
     const std::size_t separator = params.find(';', start);
-    std::string_view field =
-        separator == std::string_view::npos
-            ? params.substr(start)
-            : params.substr(start, separator - start);
+    std::string_view field = separator == std::string_view::npos
+                                 ? params.substr(start)
+                                 : params.substr(start, separator - start);
     const std::size_t colon = field.find(':');
     if (colon != std::string_view::npos) {
       field = field.substr(0, colon);
@@ -138,8 +137,7 @@ std::vector<InputEvent> TerminalInputParser::Feed(std::string_view bytes) {
 
   std::size_t index = 0;
   while (index < pending_.size()) {
-    const unsigned char byte =
-        static_cast<unsigned char>(pending_[index]);
+    const unsigned char byte = static_cast<unsigned char>(pending_[index]);
 
     if (byte == 0x1B) {
       flush_text();
@@ -230,8 +228,7 @@ std::vector<InputEvent> TerminalInputParser::Feed(std::string_view bytes) {
       events.push_back(
           InputEvent{.key = byte == '\r' ? Key::kEnter : Key::kNewline});
       ++index;
-      if (byte == '\r' && index < pending_.size() &&
-          pending_[index] == '\n') {
+      if (byte == '\r' && index < pending_.size() && pending_[index] == '\n') {
         ++index;
       }
       continue;

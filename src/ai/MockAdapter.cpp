@@ -74,8 +74,8 @@ Result<std::string> ReadFile(const char* path) {
 // Returns the emitted-event count, or the decoder's terminal error with
 // partial_output_emitted upgraded when output preceded it.
 template <typename Decoder>
-Result<std::size_t> ReplayRecordedSse(const std::string& bytes,
-                                      const ProviderAdapter::EventCallback& on_event) {
+Result<std::size_t> ReplayRecordedSse(
+    const std::string& bytes, const ProviderAdapter::EventCallback& on_event) {
   std::size_t emitted = 0;
   std::optional<Error> decode_error;
   Decoder decoder{[&on_event, &emitted](const StreamEvent& ev) {
@@ -151,8 +151,7 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
                 "Failed to encode mock request capture: " +
                     glz::format_error(ec, text));
   }
-  const std::string path =
-      dir + "/request-" + std::to_string(index) + ".json";
+  const std::string path = dir + "/request-" + std::to_string(index) + ".json";
   std::FILE* f = std::fopen(path.c_str(), "wb");
   if (f == nullptr) {
     return Fail(ErrorCode::kIoError,
@@ -209,7 +208,8 @@ Result<void> MockAdapter::Stream(const InferenceRequest& request,
   return StreamOne(turn, on_event);
 }
 
-Result<void> MockAdapter::StreamOne(const MockTurn& turn, EventCallback& on_event) {
+Result<void> MockAdapter::StreamOne(const MockTurn& turn,
+                                    EventCallback& on_event) {
   std::size_t emitted = 0;
   if (cancel_requested_) {
     return Fail(ErrorCode::kCancelled, "mock stream cancelled");
@@ -244,14 +244,14 @@ Result<MockScript> MockScriptFromEnv() {
   MockScript script;
 
   std::optional<Error> parsed_error;
-  if (const char* error_spec = std::getenv("PIKE_MOCK_ERROR"); error_spec != nullptr) {
+  if (const char* error_spec = std::getenv("PIKE_MOCK_ERROR");
+      error_spec != nullptr) {
     const std::string_view spec{error_spec};
     const auto sep = spec.find(':');
     const std::string_view name = spec.substr(0, sep);
-    std::string message =
-        sep == std::string_view::npos
-            ? std::string{"mock adapter scripted failure"}
-            : std::string{spec.substr(sep + 1)};
+    std::string message = sep == std::string_view::npos
+                              ? std::string{"mock adapter scripted failure"}
+                              : std::string{spec.substr(sep + 1)};
     const ErrorCode code = pike::ErrorCodeFromName(name);
     if (code == ErrorCode::kUnknown) {
       return Fail(ErrorCode::kInvalidArgument,
@@ -259,7 +259,8 @@ Result<MockScript> MockScriptFromEnv() {
                       std::string{name} + "'");
     }
     parsed_error =
-        MakeError(code, message.empty() ? "mock adapter scripted failure" : std::move(message));
+        MakeError(code, message.empty() ? "mock adapter scripted failure"
+                                        : std::move(message));
   }
 
   const char* turn_dir = std::getenv("PIKE_MOCK_SSE_DIR");

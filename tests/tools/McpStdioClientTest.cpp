@@ -97,7 +97,8 @@ void SleepMs(int ms) {
 // timer fires, so diagnostics assertions never race a response pump.
 void PumpLoop(pike::EventLoop& loop, std::chrono::milliseconds window = 5ms) {
   const pike::OpId probe = loop.CreateOp();
-  (void)loop.ScheduleTimerAfter(window, [&loop, probe] { loop.Complete(probe); });
+  (void)loop.ScheduleTimerAfter(window,
+                                [&loop, probe] { loop.Complete(probe); });
   REQUIRE(loop.RunUntil(probe, pike::EventLoop::Now() + 2s).has_value());
 }
 
@@ -114,7 +115,9 @@ bool WaitProcessGone(long pid, std::chrono::milliseconds grace) {
 
 }  // namespace
 
-TEST_CASE("MCP stdio client performs initialize -> initialized -> tools/list and captures stderr") {
+TEST_CASE(
+    "MCP stdio client performs initialize -> initialized -> tools/list and "
+    "captures stderr") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
 
@@ -129,7 +132,8 @@ TEST_CASE("MCP stdio client performs initialize -> initialized -> tools/list and
   REQUIRE(client.Tools().size() == 2);
   CHECK(client.Tools()[0].name == "echo");
   CHECK(client.Tools()[0].description == "Echo the params JSON back.");
-  CHECK(client.Tools()[0].input_schema_json.find("\"text\"") != std::string::npos);
+  CHECK(client.Tools()[0].input_schema_json.find("\"text\"") !=
+        std::string::npos);
   CHECK(client.Tools()[1].name == "fail_tool");
 
   // The fake server logs every request to stderr as it reads it, so the
@@ -226,7 +230,9 @@ TEST_CASE("MCP stdio client round-trips tools/call arguments and tool errors") {
   client.Stop();
 }
 
-TEST_CASE("MCP stdio client surfaces JSON-RPC error objects as structured remote errors") {
+TEST_CASE(
+    "MCP stdio client surfaces JSON-RPC error objects as structured remote "
+    "errors") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   REQUIRE(client.Start(Config("rpc-error")).has_value());
@@ -246,7 +252,8 @@ TEST_CASE("MCP stdio client surfaces JSON-RPC error objects as structured remote
   client.Stop();
 }
 
-TEST_CASE("MCP stdio client reports malformed frames as structured protocol errors") {
+TEST_CASE(
+    "MCP stdio client reports malformed frames as structured protocol errors") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   const auto started = client.Start(Config("malformed-list"));
@@ -259,7 +266,9 @@ TEST_CASE("MCP stdio client reports malformed frames as structured protocol erro
   client.Stop();
 }
 
-TEST_CASE("MCP stdio client reports a malformed tools/call response as a protocol error") {
+TEST_CASE(
+    "MCP stdio client reports a malformed tools/call response as a protocol "
+    "error") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   REQUIRE(client.Start(Config("malformed-call")).has_value());
@@ -278,7 +287,8 @@ TEST_CASE("MCP stdio client reports a malformed tools/call response as a protoco
   client.Stop();
 }
 
-TEST_CASE("MCP stdio client reports a server crash as a transport-closed error") {
+TEST_CASE(
+    "MCP stdio client reports a server crash as a transport-closed error") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   REQUIRE(client.Start(Config("crash-call")).has_value());
@@ -301,7 +311,8 @@ TEST_CASE("MCP stdio client reports a server crash as a transport-closed error")
   }
 }
 
-TEST_CASE("MCP stdio client fails Start when the server crashes during initialize") {
+TEST_CASE(
+    "MCP stdio client fails Start when the server crashes during initialize") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   const auto started = client.Start(Config("crash-on-init"));
@@ -311,7 +322,9 @@ TEST_CASE("MCP stdio client fails Start when the server crashes during initializ
   client.Stop();
 }
 
-TEST_CASE("MCP stdio client times out a hung tools/call without hanging the reactor") {
+TEST_CASE(
+    "MCP stdio client times out a hung tools/call without hanging the "
+    "reactor") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   REQUIRE(client.Start(Config("slow-call")).has_value());
@@ -325,7 +338,8 @@ TEST_CASE("MCP stdio client times out a hung tools/call without hanging the reac
   REQUIRE(!called.has_value());
   CHECK(called.error().kind == McpErrorKind::kTimeout);
   CHECK(called.error().ToError().code == pike::ErrorCode::kTimeout);
-  CHECK(called.error().message.find("timed out after 50ms") != std::string::npos);
+  CHECK(called.error().message.find("timed out after 50ms") !=
+        std::string::npos);
   CHECK(elapsed >= 45ms);
   CHECK(elapsed < 2s);
   // The timed-out request is still an independent request: the transport is
@@ -344,19 +358,22 @@ TEST_CASE("MCP stdio client times out a hung tools/call without hanging the reac
   }
 }
 
-TEST_CASE("MCP stdio client rejects an unsupported negotiated protocol version") {
+TEST_CASE(
+    "MCP stdio client rejects an unsupported negotiated protocol version") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   const auto started = client.Start(Config("bad-version"));
   REQUIRE(!started.has_value());
   CHECK(started.error().kind == McpErrorKind::kProtocolError);
-  CHECK(started.error().message.find("unsupported protocol version '1999-01-01'") !=
-        std::string::npos);
+  CHECK(started.error().message.find(
+            "unsupported protocol version '1999-01-01'") != std::string::npos);
   CHECK(!client.Running());
   client.Stop();
 }
 
-TEST_CASE("MCP stdio client answers server-initiated requests with method-not-found") {
+TEST_CASE(
+    "MCP stdio client answers server-initiated requests with "
+    "method-not-found") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   REQUIRE(client.Start(Config("server-request")).has_value());
@@ -406,7 +423,9 @@ TEST_CASE("MCP stdio client rejects calls before Start and a second Start") {
   client.Stop();
 }
 
-TEST_CASE("MCP discovered tools are registered on the pipeline under mcp__<server>__<tool>") {
+TEST_CASE(
+    "MCP discovered tools are registered on the pipeline under "
+    "mcp__<server>__<tool>") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   REQUIRE(client.Start(Config("normal", "demo")).has_value());
@@ -423,14 +442,15 @@ TEST_CASE("MCP discovered tools are registered on the pipeline under mcp__<serve
   CHECK(schemas[5].parameters_json.find("\"text\"") != std::string::npos);
 
   const std::vector<pike::tools::ToolCallRequest> calls{
-      pike::tools::ToolCallRequest{.id = "call_1",
-                                   .name = "mcp__demo__echo",
-                                   .arguments = R"({"text":"through the pipeline"})"},
-      pike::tools::ToolCallRequest{.id = "call_2",
-                                   .name = "mcp__demo__fail_tool",
-                                   .arguments = "{}"},
+      pike::tools::ToolCallRequest{
+          .id = "call_1",
+          .name = "mcp__demo__echo",
+          .arguments = R"({"text":"through the pipeline"})"},
+      pike::tools::ToolCallRequest{
+          .id = "call_2", .name = "mcp__demo__fail_tool", .arguments = "{}"},
   };
-  const std::vector<pike::tools::ToolOutcome> outcomes = pipeline.Execute(calls);
+  const std::vector<pike::tools::ToolOutcome> outcomes =
+      pipeline.Execute(calls);
   REQUIRE(outcomes.size() == 2);
   CHECK(outcomes[0].success);
   CHECK(outcomes[0].content ==
@@ -458,7 +478,9 @@ TEST_CASE("MCP tool registration rejects a stopped server") {
   CHECK(registered.error().code == pike::ErrorCode::kInvalidArgument);
 }
 
-TEST_CASE("MCP pipeline calls recover from a timed-out server without hanging the reactor") {
+TEST_CASE(
+    "MCP pipeline calls recover from a timed-out server without hanging the "
+    "reactor") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   McpServerConfig config = Config("slow-call", "slow");
@@ -471,7 +493,8 @@ TEST_CASE("MCP pipeline calls recover from a timed-out server without hanging th
       pike::tools::ToolCallRequest{
           .id = "call_timeout", .name = "mcp__slow__echo", .arguments = "{}"}};
   const auto begin = std::chrono::steady_clock::now();
-  const std::vector<pike::tools::ToolOutcome> outcomes = pipeline.Execute(calls);
+  const std::vector<pike::tools::ToolOutcome> outcomes =
+      pipeline.Execute(calls);
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - begin);
   REQUIRE(outcomes.size() == 1);
@@ -508,7 +531,9 @@ TEST_CASE("MCP tools execute during a multi-turn TurnEngine run") {
   };
   pike::ai::MockAdapter adapter{std::move(script)};
   pike::session::TurnEngine engine{
-      loop, adapter, pipeline,
+      loop,
+      adapter,
+      pipeline,
       {.system_prompt = "system", .model = "mock-model"}};
 
   const auto result = engine.Run("please echo through the MCP server");

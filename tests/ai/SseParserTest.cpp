@@ -21,7 +21,8 @@ bool operator==(const CapturedEvent& lhs, const CapturedEvent& rhs) {
   return lhs.name == rhs.name && lhs.data == rhs.data;
 }
 
-std::vector<CapturedEvent> FeedInChunks(std::string_view input, std::size_t chunk_size) {
+std::vector<CapturedEvent> FeedInChunks(std::string_view input,
+                                        std::size_t chunk_size) {
   std::vector<CapturedEvent> events;
   SseParser parser{[&events](const SseParser::Event& ev) {
     events.push_back(CapturedEvent{.name = ev.name, .data = ev.data});
@@ -151,9 +152,11 @@ std::string JsonStringField(std::string_view chunk, std::string_view key) {
 
 }  // namespace
 
-TEST_CASE("SseParser: incremental feeds produce chunk-boundary-invariant events") {
-  // Recorded-style stream exercising: comments, explicit event names, multi-line
-  // data buffers, CRLF framing, and multi-byte UTF-8 payloads (héllo 🎉).
+TEST_CASE(
+    "SseParser: incremental feeds produce chunk-boundary-invariant events") {
+  // Recorded-style stream exercising: comments, explicit event names,
+  // multi-line data buffers, CRLF framing, and multi-byte UTF-8 payloads (héllo
+  // 🎉).
   const std::string doc =
       ": keepalive ignored\r\n"
       "\r\n"
@@ -165,7 +168,8 @@ TEST_CASE("SseParser: incremental feeds produce chunk-boundary-invariant events"
       "\r\n";
 
   const std::vector<CapturedEvent> expected{
-      {.name = "message", .data = "{\"text\":\"h\xc3\xa9llo\"}\n{\"text\":\" \xf0\x9f\x8e\x89\"}"},
+      {.name = "message",
+       .data = "{\"text\":\"h\xc3\xa9llo\"}\n{\"text\":\" \xf0\x9f\x8e\x89\"}"},
       {.name = "message", .data = "{\"done\":true}"},
   };
 
@@ -174,8 +178,9 @@ TEST_CASE("SseParser: incremental feeds produce chunk-boundary-invariant events"
   }
 
   SUBCASE("1-byte, 2-byte, 3-byte, 7-byte, and 13-byte feeds are identical") {
-    for (const std::size_t chunk : {std::size_t{1}, std::size_t{2}, std::size_t{3},
-                                    std::size_t{7}, std::size_t{13}}) {
+    for (const std::size_t chunk :
+         {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{7},
+          std::size_t{13}}) {
       CAPTURE(chunk);
       CHECK(FeedInChunks(doc, chunk) == expected);
     }
@@ -193,7 +198,8 @@ TEST_CASE("SseParser: framing edge cases") {
     parser.Feed(first);
     parser.Feed(second);
     parser.Complete();
-    CHECK(events == std::vector<CapturedEvent>{{.name = "message", .data = "a\nb"}});
+    CHECK(events ==
+          std::vector<CapturedEvent>{{.name = "message", .data = "a\nb"}});
   }
 
   SUBCASE("LF-only and CR-only line endings are accepted") {
@@ -248,7 +254,8 @@ TEST_CASE("SseParser: framing edge cases") {
     }};
     parser.Feed(doc);
     parser.Complete();
-    CHECK(events == std::vector<CapturedEvent>{{.name = "message", .data = "tail"}});
+    CHECK(events ==
+          std::vector<CapturedEvent>{{.name = "message", .data = "tail"}});
   }
 
   SUBCASE("multi-byte UTF-8 split across 1-byte feeds survives intact") {
@@ -260,17 +267,22 @@ TEST_CASE("SseParser: framing edge cases") {
   }
 }
 
-TEST_CASE("SseParser: provider tool-argument fragments reassemble at every split") {
+TEST_CASE(
+    "SseParser: provider tool-argument fragments reassemble at every split") {
   // OpenAI chat.completion.chunk stream carrying one tool call whose
   // `arguments` JSON arrives in three fragments. The second fragment starts
   // with a JSON-escaped newline and the third starts right after the closing
   // quote of "command", i.e. exactly where a byte-unsafe parser would corrupt
   // the tool arguments the model produced.
   const std::vector<WireEvent> chunks{
-      {.data = R"({"choices":[{"delta":{"role":"assistant","content":"Reading "}}]})"},
-      {.data = R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"printf 'a"}}]}}]})"},
-      {.data = R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\nb'\""}}]}}]})"},
-      {.data = R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":",\"timeout_ms\":1200}"}}]}}]})"},
+      {.data =
+           R"({"choices":[{"delta":{"role":"assistant","content":"Reading "}}]})"},
+      {.data =
+           R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"printf 'a"}}]}}]})"},
+      {.data =
+           R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\nb'\""}}]}}]})"},
+      {.data =
+           R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":",\"timeout_ms\":1200}"}}]}}]})"},
       {.data = R"({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})"},
       {.data = "[DONE]"},
   };
@@ -285,7 +297,8 @@ TEST_CASE("SseParser: provider tool-argument fragments reassemble at every split
   }
 
   SUBCASE("the fragments decode to the model's original tool arguments") {
-    const std::vector<CapturedEvent> events = FeedInChunks(RenderSse(chunks), 3);
+    const std::vector<CapturedEvent> events =
+        FeedInChunks(RenderSse(chunks), 3);
     REQUIRE(events.size() == chunks.size());
     // The live decoder sees these chunks verbatim: no merge, no reorder.
     for (std::size_t i = 0; i < chunks.size(); ++i) {
@@ -307,38 +320,51 @@ TEST_CASE("SseParser: provider tool-argument fragments reassemble at every split
   }
 }
 
-TEST_CASE("SseParser: interleaved thinking and tool-call blocks keep event order") {
+TEST_CASE(
+    "SseParser: interleaved thinking and tool-call blocks keep event order") {
   // Anthropic Messages stream: a thinking block, then a tool_use block whose
   // input JSON is fragmented, then the stop delta. Event names and payloads
   // must stay paired and ordered under any split. The thinking text carries
   // raw multi-byte UTF-8, so a split inside a code point is exercised too.
   const std::string thinking_utf8 =
       R"({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me check )"
-      "\xc3\xa9" R"( then )" "\xf0\x9f\x8e\x89" R"(."}})";
+      "\xc3\xa9"
+      R"( then )"
+      "\xf0\x9f\x8e\x89"
+      R"(."}})";
   const std::vector<WireEvent> events{
       {.name = "message_start",
-       .data = R"({"type":"message_start","message":{"id":"msg_1","role":"assistant"}})"},
+       .data =
+           R"({"type":"message_start","message":{"id":"msg_1","role":"assistant"}})"},
       {.name = "content_block_start",
-       .data = R"({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}})"},
+       .data =
+           R"({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}})"},
       {.name = "content_block_delta",
-       .data = R"({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me check "}})"},
+       .data =
+           R"({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me check "}})"},
       {.name = "content_block_delta", .data = thinking_utf8},
       {.name = "content_block_delta",
-       .data = R"({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}})"},
+       .data =
+           R"({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}})"},
       {.name = "content_block_stop",
        .data = R"({"type":"content_block_stop","index":0})"},
       {.name = "content_block_start",
-       .data = R"({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}})"},
+       .data =
+           R"({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}})"},
       {.name = "content_block_delta",
-       .data = R"({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"comm"}})"},
+       .data =
+           R"({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"comm"}})"},
       {.name = "content_block_delta",
-       .data = R"({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"and\":\"tr"}})"},
+       .data =
+           R"({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"and\":\"tr"}})"},
       {.name = "content_block_delta",
-       .data = R"({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"ue\"}"}})"},
+       .data =
+           R"({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"ue\"}"}})"},
       {.name = "content_block_stop",
        .data = R"({"type":"content_block_stop","index":1})"},
       {.name = "message_delta",
-       .data = R"({"type":"message_delta","delta":{"stop_reason":"tool_use"}})"},
+       .data =
+           R"({"type":"message_delta","delta":{"stop_reason":"tool_use"}})"},
       {.name = "message_stop", .data = R"({"type":"message_stop"})"},
   };
 
@@ -370,7 +396,9 @@ TEST_CASE("SseParser: interleaved thinking and tool-call blocks keep event order
   CHECK(JsonStringField(fed[4].data, "signature") == "sig-1");
 }
 
-TEST_CASE("SseParser: malformed payloads are forwarded verbatim and never stop framing") {
+TEST_CASE(
+    "SseParser: malformed payloads are forwarded verbatim and never stop "
+    "framing") {
   // The parser is a framing layer: it must not validate JSON, drop a broken
   // event, or let one broken event swallow the next one.
   const std::vector<WireEvent> events{
@@ -413,7 +441,8 @@ TEST_CASE("SseParser: a mid-stream error event does not truncate the stream") {
       {.name = "message",
        .data = R"({"choices":[{"delta":{"content":"partial"}}]})"},
       {.name = "error",
-       .data = R"({"type":"error","error":{"type":"overloaded_error","message":"busy"}})"},
+       .data =
+           R"({"type":"error","error":{"type":"overloaded_error","message":"busy"}})"},
       {.name = "message",
        .data = R"({"choices":[{"delta":{"content":"after"}}]})"},
       {.name = "message", .data = "[DONE]"},
@@ -427,11 +456,13 @@ TEST_CASE("SseParser: a mid-stream error event does not truncate the stream") {
   const std::vector<CapturedEvent> full = FeedInChunks(doc, 5);
   REQUIRE(full == expected);
   const std::vector<CapturedEvent> up_to_error(full.begin(), full.begin() + 2);
-  CHECK(up_to_error == std::vector<CapturedEvent>(expected.begin(),
-                                                  expected.begin() + 2));
+  CHECK(up_to_error ==
+        std::vector<CapturedEvent>(expected.begin(), expected.begin() + 2));
 }
 
-TEST_CASE("SseParser: trailing events without a blank line are flushed for every split") {
+TEST_CASE(
+    "SseParser: trailing events without a blank line are flushed for every "
+    "split") {
   SUBCASE("trailing multi-line event with no final blank line or newline") {
     const std::string doc =
         "data: first\r\n"
@@ -463,7 +494,8 @@ TEST_CASE("SseParser: trailing events without a blank line are flushed for every
     parser.Feed("data: tail");
     parser.Complete();
     parser.Complete();
-    CHECK(events == std::vector<CapturedEvent>{{.name = "message", .data = "tail"}});
+    CHECK(events ==
+          std::vector<CapturedEvent>{{.name = "message", .data = "tail"}});
   }
 
   SUBCASE("Complete with no data never emits") {
@@ -534,7 +566,8 @@ TEST_CASE("SseParser: field syntax edge cases") {
     CheckFramingInvariant(doc, expected);
   }
 
-  SUBCASE("a blank line without data does not dispatch or leak the event name") {
+  SUBCASE(
+      "a blank line without data does not dispatch or leak the event name") {
     const std::string doc =
         "event: custom\n"
         "\n"

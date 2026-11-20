@@ -151,9 +151,8 @@ struct McpHttpClient::Impl {
   }
 
   [[nodiscard]] McpExchange MakeExchange() {
-    return [this](std::int64_t id, McpRequestKind kind,
-                  std::string_view method, std::string_view frame,
-                  std::chrono::milliseconds timeout) {
+    return [this](std::int64_t id, McpRequestKind kind, std::string_view method,
+                  std::string_view frame, std::chrono::milliseconds timeout) {
       return Exchange(id, kind, method, frame, timeout);
     };
   }
@@ -187,7 +186,8 @@ struct McpHttpClient::Impl {
           McpErrorKind::kHttpError,
           "notifications/initialized returned HTTP " +
               std::to_string(response->status) +
-              (response->body.empty() ? "" : ": " + BodySnippet(response->body)));
+              (response->body.empty() ? ""
+                                      : ": " + BodySnippet(response->body)));
       error.http_status = response->status;
       return std::unexpected(std::move(error));
     }
@@ -245,23 +245,23 @@ struct McpHttpClient::Impl {
     return error;
   }
 
-  [[nodiscard]] Result<HttpResponse> Post(
-      std::string_view body, std::chrono::milliseconds timeout,
-      bool with_session, bool with_protocol_version, bool with_auth) {
+  [[nodiscard]] Result<HttpResponse> Post(std::string_view body,
+                                          std::chrono::milliseconds timeout,
+                                          bool with_session,
+                                          bool with_protocol_version,
+                                          bool with_auth) {
     HttpResponse exchange;
     pike::HttpRequest request;
     request.method = "POST";
     request.url = config.url;
     request.headers.reserve(6);
-    request.headers.push_back(pike::HttpHeader{.name = "Content-Type",
-                                               .value = "application/json"});
     request.headers.push_back(
-        pike::HttpHeader{.name = "Accept",
-                         .value = "application/json, text/event-stream"});
+        pike::HttpHeader{.name = "Content-Type", .value = "application/json"});
+    request.headers.push_back(pike::HttpHeader{
+        .name = "Accept", .value = "application/json, text/event-stream"});
     if (with_session && !session_id.empty()) {
-      request.headers.push_back(
-          pike::HttpHeader{.name = std::string{kSessionHeader},
-                           .value = session_id});
+      request.headers.push_back(pike::HttpHeader{
+          .name = std::string{kSessionHeader}, .value = session_id});
     }
     if (with_protocol_version) {
       request.headers.push_back(
@@ -285,8 +285,8 @@ struct McpHttpClient::Impl {
                exchange.headers.assign(headers.begin(), headers.end());
              },
          .on_body =
-             [&exchange, max_bytes = config.max_response_bytes](
-                 std::string_view chunk) {
+             [&exchange,
+              max_bytes = config.max_response_bytes](std::string_view chunk) {
                if (exchange.truncated) {
                  return;
                }
@@ -335,14 +335,14 @@ struct McpHttpClient::Impl {
   // undecodable events, and responses for other ids are skipped, as pi's
   // response stream reads on) or the whole body of an application/json
   // reply. The peer's matcher validates the frame against the awaited id.
-  [[nodiscard]] McpResult<McpIncoming> DecodeReply(
-      const HttpResponse& response, std::int64_t request_id,
-      std::string_view method) {
+  [[nodiscard]] McpResult<McpIncoming> DecodeReply(const HttpResponse& response,
+                                                   std::int64_t request_id,
+                                                   std::string_view method) {
     if (response.status == 202) {
-      return std::unexpected(peer.Error(
-          McpErrorKind::kProtocolError,
-          "server accepted '" + std::string{method} +
-              "' with HTTP 202 but returned no JSON-RPC response"));
+      return std::unexpected(
+          peer.Error(McpErrorKind::kProtocolError,
+                     "server accepted '" + std::string{method} +
+                         "' with HTTP 202 but returned no JSON-RPC response"));
     }
     if (response.status < 200 || response.status >= 300) {
       McpProtocolError error = peer.Error(
@@ -354,36 +354,35 @@ struct McpHttpClient::Impl {
       return std::unexpected(std::move(error));
     }
     if (response.truncated) {
-      return std::unexpected(peer.Error(
-          McpErrorKind::kProtocolError,
-          "MCP response exceeded " + std::to_string(config.max_response_bytes) +
-              " bytes"));
+      return std::unexpected(
+          peer.Error(McpErrorKind::kProtocolError,
+                     "MCP response exceeded " +
+                         std::to_string(config.max_response_bytes) + " bytes"));
     }
 
     std::optional<McpIncoming> matched{};
     if (IsEventStream(response.headers)) {
       const std::string expected_id = std::to_string(request_id);
-      pike::ai::SseParser parser(
-          [&matched, &expected_id](const pike::ai::SseParser::Event& event) {
-            if (matched.has_value() || event.data.empty()) {
-              return;
-            }
-            auto frame = DecodeMcpFrame(event.data);
-            if (!frame.has_value()) {
-              // An event that cannot be decoded fails no exchange: like
-              // pi, the stream is read on for the response it may carry.
-              return;
-            }
-            if (frame->kind != McpIncoming::Kind::kResponse ||
-                frame->id_kind == McpIdKind::kNone ||
-                frame->id != expected_id) {
-              // Notifications, server-initiated requests, and responses
-              // naming other ids are advisory; the matching response is
-              // the terminal frame of the stream.
-              return;
-            }
-            matched = std::move(*frame);
-          });
+      pike::ai::SseParser parser([&matched, &expected_id](
+                                     const pike::ai::SseParser::Event& event) {
+        if (matched.has_value() || event.data.empty()) {
+          return;
+        }
+        auto frame = DecodeMcpFrame(event.data);
+        if (!frame.has_value()) {
+          // An event that cannot be decoded fails no exchange: like
+          // pi, the stream is read on for the response it may carry.
+          return;
+        }
+        if (frame->kind != McpIncoming::Kind::kResponse ||
+            frame->id_kind == McpIdKind::kNone || frame->id != expected_id) {
+          // Notifications, server-initiated requests, and responses
+          // naming other ids are advisory; the matching response is
+          // the terminal frame of the stream.
+          return;
+        }
+        matched = std::move(*frame);
+      });
       parser.Feed(response.body);
       parser.Complete();
     } else {
@@ -397,16 +396,16 @@ struct McpHttpClient::Impl {
     }
 
     if (!matched.has_value()) {
-      return std::unexpected(peer.Error(
-          McpErrorKind::kProtocolError,
-          "MCP response to '" + std::string{method} +
-              "' contained no matching JSON-RPC response"));
+      return std::unexpected(
+          peer.Error(McpErrorKind::kProtocolError,
+                     "MCP response to '" + std::string{method} +
+                         "' contained no matching JSON-RPC response"));
     }
     if (matched->kind != McpIncoming::Kind::kResponse) {
-      return std::unexpected(peer.Error(
-          McpErrorKind::kProtocolError,
-          "MCP '" + std::string{method} +
-              "' reply is not a JSON-RPC response"));
+      return std::unexpected(
+          peer.Error(McpErrorKind::kProtocolError,
+                     "MCP '" + std::string{method} +
+                         "' reply is not a JSON-RPC response"));
     }
     return peer.MatchResponse(request_id, std::move(*matched));
   }
@@ -431,10 +430,9 @@ struct McpHttpClient::Impl {
     if (credentials.has_value()) {
       const pike::Status saved = credentials->Save(updated);
       if (!saved.has_value()) {
-        return std::unexpected(
-            peer.Error(McpErrorKind::kProtocolError,
-                        "cannot persist MCP credentials: " +
-                            saved.error().message));
+        return std::unexpected(peer.Error(
+            McpErrorKind::kProtocolError,
+            "cannot persist MCP credentials: " + saved.error().message));
       }
     }
     credential = std::move(updated);
@@ -447,8 +445,8 @@ struct McpHttpClient::Impl {
           AuthRequired("no refreshable MCP credential is stored"));
     }
     if (credential->refresh_token.empty()) {
-      return std::unexpected(AuthRequired(
-          "the stored MCP credential has no refresh token"));
+      return std::unexpected(
+          AuthRequired("the stored MCP credential has no refresh token"));
     }
     const std::string previous_refresh = credential->refresh_token;
     auto tokens = oauth->Refresh(previous_refresh, config.url);
@@ -483,8 +481,8 @@ struct McpHttpClient::Impl {
       const pike::Error& error = tokens.error();
       if (error.code == pike::ErrorCode::kAuthError ||
           error.code == pike::ErrorCode::kUpstreamBadRequest) {
-        return std::unexpected(AuthRequired(
-            "MCP OAuth authorization failed: " + error.message));
+        return std::unexpected(
+            AuthRequired("MCP OAuth authorization failed: " + error.message));
       }
       return std::unexpected(MapTokenError(error));
     }
@@ -501,9 +499,8 @@ struct McpHttpClient::Impl {
     pike::HttpRequest request;
     request.method = "DELETE";
     request.url = config.url;
-    request.headers.push_back(
-        pike::HttpHeader{.name = std::string{kSessionHeader},
-                         .value = session_id});
+    request.headers.push_back(pike::HttpHeader{
+        .name = std::string{kSessionHeader}, .value = session_id});
     request.headers.push_back(
         pike::HttpHeader{.name = std::string{kProtocolVersionHeader},
                          .value = std::string{kProtocolVersion}});
@@ -519,16 +516,15 @@ struct McpHttpClient::Impl {
     bool done = false;
     auto started = transport.Start(
         std::move(request),
-        {.on_complete =
-             [&done](pike::OpId, const pike::HttpTransferResult&) {
-               done = true;
-             }});
+        {.on_complete = [&done](pike::OpId, const pike::HttpTransferResult&) {
+          done = true;
+        }});
     if (!started.has_value()) {
       return;
     }
     const pike::OpId op = *started;
-    if (!loop.RunUntil(op, pike::EventLoop::Now() + timeout +
-                                   std::chrono::seconds{1})
+    if (!loop.RunUntil(
+                 op, pike::EventLoop::Now() + timeout + std::chrono::seconds{1})
              .has_value() &&
         !done) {
       (void)transport.Cancel(op);
@@ -552,28 +548,27 @@ struct McpHttpClient::Impl {
                                         "MCP client is already started"));
     }
     if (!IsPortableMcpServerName(server_config.name)) {
-      return std::unexpected(peer.Error(
-          McpErrorKind::kProtocolError,
-          "MCP server name '" + server_config.name +
-              "' must match [A-Za-z0-9_-]{1,64}"));
+      return std::unexpected(
+          peer.Error(McpErrorKind::kProtocolError,
+                     "MCP server name '" + server_config.name +
+                         "' must match [A-Za-z0-9_-]{1,64}"));
     }
     if (server_config.url.empty() ||
         (!server_config.url.starts_with("http://") &&
          !server_config.url.starts_with("https://"))) {
-      return std::unexpected(peer.Error(
-          McpErrorKind::kProtocolError,
-          "MCP HTTP server '" + server_config.name +
-              "' needs an http:// or https:// url"));
+      return std::unexpected(
+          peer.Error(McpErrorKind::kProtocolError,
+                     "MCP HTTP server '" + server_config.name +
+                         "' needs an http:// or https:// url"));
     }
     auto valid_timeouts = ValidateMcpTimeouts(server_config.initialize_timeout,
-                                             server_config.request_timeout);
+                                              server_config.request_timeout);
     if (!valid_timeouts.has_value()) {
       return std::unexpected(std::move(valid_timeouts.error()));
     }
     if (server_config.max_response_bytes == 0) {
-      return std::unexpected(
-          peer.Error(McpErrorKind::kProtocolError,
-                     "max_response_bytes must be positive"));
+      return std::unexpected(peer.Error(McpErrorKind::kProtocolError,
+                                        "max_response_bytes must be positive"));
     }
 
     config = std::move(server_config);
@@ -600,8 +595,8 @@ struct McpHttpClient::Impl {
       }
       auto opened = McpCredentialStore::Open(std::move(path));
       if (!opened.has_value()) {
-        return std::unexpected(peer.Error(McpErrorKind::kProtocolError,
-                                         opened.error().message));
+        return std::unexpected(
+            peer.Error(McpErrorKind::kProtocolError, opened.error().message));
       }
       credentials.emplace(std::move(*opened));
       oauth = std::make_unique<McpOAuthClient>(loop, *config.oauth, presenter);
@@ -629,8 +624,8 @@ struct McpHttpClient::Impl {
 
     const McpExchange exchange = MakeExchange();
     const McpNotify notify = MakeNotify();
-    auto handshake = peer.InitializeHandshake(exchange, notify,
-                                              config.initialize_timeout);
+    auto handshake =
+        peer.InitializeHandshake(exchange, notify, config.initialize_timeout);
     if (!handshake.has_value()) {
       FailClient(std::move(handshake.error()));
       return std::unexpected(std::move(handshake.error()));
@@ -710,8 +705,8 @@ McpResult<McpCallResult> McpHttpClient::CallTool(
   Impl& impl = *impl_;
   const McpExchange exchange = impl.MakeExchange();
   return impl.peer.CallTool(tool_name, arguments_json,
-                             timeout.value_or(impl.config.request_timeout),
-                             exchange);
+                            timeout.value_or(impl.config.request_timeout),
+                            exchange);
 }
 
 void McpHttpClient::Stop() { impl_->Stop(); }

@@ -55,8 +55,7 @@ namespace {
 
 constexpr std::int64_t kBusyTimeoutMs = 5000;
 
-Error DbError(sqlite3* db, std::string_view context,
-              int rc = SQLITE_ERROR) {
+Error DbError(sqlite3* db, std::string_view context, int rc = SQLITE_ERROR) {
   return MakeError(ErrorCode::kDatabaseError,
                    std::string{context} + ": " + sqlite3_errmsg(db))
       .WithSysOrHttpCode(rc == SQLITE_ERROR ? sqlite3_extended_errcode(db)
@@ -108,7 +107,7 @@ class Statement {
 };
 
 Result<Statement> Prepare(sqlite3* db, const char* sql,
-                           std::string_view context) {
+                          std::string_view context) {
   sqlite3_stmt* stmt = nullptr;
   const int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
   if (rc != SQLITE_OK) {
@@ -120,7 +119,8 @@ Result<Statement> Prepare(sqlite3* db, const char* sql,
 
 Result<void> BindText(sqlite3_stmt* stmt, int index, std::string_view value,
                       std::string_view context) {
-  if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+  if (value.size() >
+      static_cast<std::size_t>(std::numeric_limits<int>::max())) {
     return Fail(ErrorCode::kInvalidArgument,
                 std::string{context} + ": value exceeds SQLite TEXT limit");
   }
@@ -207,8 +207,7 @@ std::string NormalizeTitle(std::string_view text, std::size_t max_bytes = 80) {
   }
   // Do not leave a truncated UTF-8 sequence at the byte limit.
   while (!title.empty()) {
-    const unsigned char last =
-        static_cast<unsigned char>(title.back());
+    const unsigned char last = static_cast<unsigned char>(title.back());
     if ((last & 0x80U) == 0) {
       break;
     }
@@ -221,8 +220,7 @@ std::string NormalizeTitle(std::string_view text, std::size_t max_bytes = 80) {
       title.clear();
       break;
     }
-    const unsigned char lead =
-        static_cast<unsigned char>(title[start - 1]);
+    const unsigned char lead = static_cast<unsigned char>(title[start - 1]);
     const std::size_t needed = lead >= 0xF0U   ? 4
                                : lead >= 0xE0U ? 3
                                : lead >= 0xC0U ? 2
@@ -252,9 +250,9 @@ class ImmediateTransaction {
       std::string message{"begin immediate transaction: "};
       message += errmsg != nullptr ? errmsg : sqlite3_errmsg(db);
       sqlite3_free(errmsg);
-      return std::unexpected(MakeError(ErrorCode::kDatabaseError,
-                                       std::move(message))
-                                 .WithSysOrHttpCode(rc));
+      return std::unexpected(
+          MakeError(ErrorCode::kDatabaseError, std::move(message))
+              .WithSysOrHttpCode(rc));
     }
     return ImmediateTransaction{db};
   }
@@ -310,8 +308,8 @@ Result<void> EnsureParentDirectory(const std::string& path) {
   std::filesystem::create_directories(parent, ec);
   if (ec) {
     return Fail(ErrorCode::kIoError,
-                "cannot create session database directory '" +
-                    parent.string() + "': " + ec.message());
+                "cannot create session database directory '" + parent.string() +
+                    "': " + ec.message());
   }
   return Ok();
 }
@@ -338,10 +336,9 @@ std::string ImmutableReadOnlyUri(const std::string& path) {
   constexpr char kHex[] = "0123456789ABCDEF";
   for (const char raw : absolute) {
     const auto c = static_cast<unsigned char>(raw);
-    const bool unreserved =
-        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-        (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '.' ||
-        c == '_' || c == '~';
+    const bool unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '/' || c == '-' ||
+                            c == '.' || c == '_' || c == '~';
     if (unreserved) {
       uri.push_back(static_cast<char>(c));
     } else {
@@ -354,8 +351,7 @@ std::string ImmutableReadOnlyUri(const std::string& path) {
   return uri;
 }
 
-Result<sqlite3*> OpenReadOnlyDatabase(const std::string& path,
-                                      bool immutable) {
+Result<sqlite3*> OpenReadOnlyDatabase(const std::string& path, bool immutable) {
   sqlite3* db = nullptr;
   const std::string target = immutable ? ImmutableReadOnlyUri(path) : path;
   int flags = SQLITE_OPEN_READONLY;
@@ -380,8 +376,8 @@ Result<sqlite3*> OpenReadOnlyDatabase(const std::string& path,
 }
 
 Result<std::string> QueryJournalMode(sqlite3* db) {
-  PIKE_ASSIGN_OR_RETURN(Statement stmt,
-                        Prepare(db, "PRAGMA journal_mode;", "read journal mode"));
+  PIKE_ASSIGN_OR_RETURN(
+      Statement stmt, Prepare(db, "PRAGMA journal_mode;", "read journal mode"));
   const int rc = sqlite3_step(stmt.get());
   if (rc != SQLITE_ROW) {
     return std::unexpected(DbError(db, "read journal mode", rc));
@@ -445,9 +441,8 @@ Result<std::string> SerializeRecord(const ConversationRecord& record) {
   const RecordWire wire = ToWire(record);
   std::string json;
   if (const auto ec = glz::write_json(wire, json); ec) {
-    return Fail(ErrorCode::kInternal,
-                "failed to encode conversation record: " +
-                    glz::format_error(ec, json));
+    return Fail(ErrorCode::kInternal, "failed to encode conversation record: " +
+                                          glz::format_error(ec, json));
   }
   return json;
 }
@@ -675,8 +670,7 @@ Result<std::string> JournalWriter::CreateSessionWithRecord(
     if (rc != SQLITE_DONE) {
       if ((rc & 0xFF) == SQLITE_CONSTRAINT) {
         return Fail(ErrorCode::kAlreadyExists,
-                    "session '" + std::string{session_id} +
-                        "' already exists");
+                    "session '" + std::string{session_id} + "' already exists");
       }
       return std::unexpected(DbError(db, "insert session", rc));
     }
@@ -697,8 +691,8 @@ Result<std::string> JournalWriter::CreateSessionWithRecord(
     PIKE_TRY(BindText(insert.get(), 3, ConversationRecordKind(record),
                       "insert first conversation record"));
     sqlite3_bind_int64(insert.get(), 4, now);
-    PIKE_TRY(BindText(insert.get(), 5, payload,
-                      "insert first conversation record"));
+    PIKE_TRY(
+        BindText(insert.get(), 5, payload, "insert first conversation record"));
     const int rc = sqlite3_step(insert.get());
     if (rc != SQLITE_DONE) {
       return std::unexpected(
@@ -715,8 +709,7 @@ Result<std::string> JournalWriter::CreateSessionWithRecord(
                 "advance session cursor"));
     sqlite3_bind_int64(update.get(), 1, now);
     PIKE_TRY(BindText(update.get(), 2, record_id, "advance session cursor"));
-    PIKE_TRY(BindText(update.get(), 3, session_id,
-                      "advance session cursor"));
+    PIKE_TRY(BindText(update.get(), 3, session_id, "advance session cursor"));
     const int rc = sqlite3_step(update.get());
     if (rc != SQLITE_DONE) {
       return std::unexpected(DbError(db, "advance session cursor", rc));
@@ -727,9 +720,9 @@ Result<std::string> JournalWriter::CreateSessionWithRecord(
   return record_id;
 }
 
-Result<std::string> JournalWriter::Append(
-    std::string_view session_id, std::string_view parent_record_id,
-    const ConversationRecord& record) {
+Result<std::string> JournalWriter::Append(std::string_view session_id,
+                                          std::string_view parent_record_id,
+                                          const ConversationRecord& record) {
   if (session_id.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
   }
@@ -742,12 +735,11 @@ Result<std::string> JournalWriter::Append(
   PIKE_ASSIGN_OR_RETURN(auto txn, ImmediateTransaction::Begin(db));
 
   {
-    PIKE_ASSIGN_OR_RETURN(
-        Statement session_stmt,
-        Prepare(db, "SELECT 1 FROM sessions WHERE id = ?;",
-                "find session for append"));
-    PIKE_TRY(BindText(session_stmt.get(), 1, session_id,
-                      "find session for append"));
+    PIKE_ASSIGN_OR_RETURN(Statement session_stmt,
+                          Prepare(db, "SELECT 1 FROM sessions WHERE id = ?;",
+                                  "find session for append"));
+    PIKE_TRY(
+        BindText(session_stmt.get(), 1, session_id, "find session for append"));
     if (sqlite3_step(session_stmt.get()) != SQLITE_ROW) {
       return Fail(ErrorCode::kNotFound,
                   "session '" + std::string{session_id} + "' does not exist");
@@ -757,17 +749,16 @@ Result<std::string> JournalWriter::Append(
   if (!parent_record_id.empty()) {
     PIKE_ASSIGN_OR_RETURN(
         Statement parent_stmt,
-        Prepare(db,
-                "SELECT 1 FROM records WHERE id = ? AND session_id = ?;",
+        Prepare(db, "SELECT 1 FROM records WHERE id = ? AND session_id = ?;",
                 "find parent record"));
-    PIKE_TRY(BindText(parent_stmt.get(), 1, parent_record_id,
-                      "find parent record"));
+    PIKE_TRY(
+        BindText(parent_stmt.get(), 1, parent_record_id, "find parent record"));
     PIKE_TRY(BindText(parent_stmt.get(), 2, session_id, "find parent record"));
     if (sqlite3_step(parent_stmt.get()) != SQLITE_ROW) {
-      return Fail(ErrorCode::kNotFound,
-                  "parent record '" + std::string{parent_record_id} +
-                      "' is not part of session '" + std::string{session_id} +
-                      "'");
+      return Fail(ErrorCode::kNotFound, "parent record '" +
+                                            std::string{parent_record_id} +
+                                            "' is not part of session '" +
+                                            std::string{session_id} + "'");
     }
   }
 
@@ -779,8 +770,8 @@ Result<std::string> JournalWriter::Append(
                 "SELECT COALESCE(MAX(seq), 0) + 1 FROM records "
                 "WHERE session_id = ?;",
                 "allocate record sequence"));
-    PIKE_TRY(BindText(seq_stmt.get(), 1, session_id,
-                      "allocate record sequence"));
+    PIKE_TRY(
+        BindText(seq_stmt.get(), 1, session_id, "allocate record sequence"));
     const int rc = sqlite3_step(seq_stmt.get());
     if (rc != SQLITE_ROW) {
       return std::unexpected(DbError(db, "allocate record sequence", rc));
@@ -797,8 +788,8 @@ Result<std::string> JournalWriter::Append(
                 " payload_json) VALUES(?, ?, ?, ?, ?, ?, ?);",
                 "insert conversation record"));
     PIKE_TRY(BindText(insert.get(), 1, id, "insert conversation record"));
-    PIKE_TRY(BindText(insert.get(), 2, session_id,
-                      "insert conversation record"));
+    PIKE_TRY(
+        BindText(insert.get(), 2, session_id, "insert conversation record"));
     if (parent_record_id.empty()) {
       sqlite3_bind_null(insert.get(), 3);
     } else {
@@ -809,8 +800,7 @@ Result<std::string> JournalWriter::Append(
     PIKE_TRY(BindText(insert.get(), 5, ConversationRecordKind(record),
                       "insert conversation record"));
     sqlite3_bind_int64(insert.get(), 6, now);
-    PIKE_TRY(BindText(insert.get(), 7, payload,
-                      "insert conversation record"));
+    PIKE_TRY(BindText(insert.get(), 7, payload, "insert conversation record"));
     const int rc = sqlite3_step(insert.get());
     if (rc != SQLITE_DONE) {
       return std::unexpected(DbError(db, "insert conversation record", rc));
@@ -828,8 +818,7 @@ Result<std::string> JournalWriter::Append(
     sqlite3_bind_int64(update.get(), 1, now);
     PIKE_TRY(BindText(update.get(), 2, id, "advance session cursor"));
     PIKE_TRY(BindText(update.get(), 3, title, "advance session cursor"));
-    PIKE_TRY(BindText(update.get(), 4, session_id,
-                      "advance session cursor"));
+    PIKE_TRY(BindText(update.get(), 4, session_id, "advance session cursor"));
     const int rc = sqlite3_step(update.get());
     if (rc != SQLITE_DONE) {
       return std::unexpected(DbError(db, "advance session cursor", rc));
@@ -856,16 +845,14 @@ Status JournalWriter::SetActiveCursor(std::string_view session_id,
   {
     PIKE_ASSIGN_OR_RETURN(
         Statement find,
-        Prepare(db,
-                "SELECT 1 FROM records WHERE id = ? AND session_id = ?;",
+        Prepare(db, "SELECT 1 FROM records WHERE id = ? AND session_id = ?;",
                 "find active record"));
     PIKE_TRY(BindText(find.get(), 1, record_id, "find active record"));
     PIKE_TRY(BindText(find.get(), 2, session_id, "find active record"));
     if (sqlite3_step(find.get()) != SQLITE_ROW) {
-      return Fail(ErrorCode::kNotFound,
-                  "record '" + std::string{record_id} +
-                      "' is not part of session '" + std::string{session_id} +
-                      "'");
+      return Fail(ErrorCode::kNotFound, "record '" + std::string{record_id} +
+                                            "' is not part of session '" +
+                                            std::string{session_id} + "'");
     }
   }
 
@@ -1012,9 +999,7 @@ Result<std::string> JournalWriter::JournalMode() const {
   return QueryJournalMode(impl_->db);
 }
 
-std::string_view JournalWriter::path() const noexcept {
-  return impl_->path;
-}
+std::string_view JournalWriter::path() const noexcept { return impl_->path; }
 
 struct JournalReader::Impl {
   sqlite3* db{nullptr};
@@ -1044,9 +1029,8 @@ Result<JournalReader> JournalReader::Open(std::string_view db_path) {
   std::error_code ec;
   if (!std::filesystem::exists(path, ec)) {
     if (ec) {
-      return Fail(ErrorCode::kIoError,
-                  "cannot inspect session database '" + path +
-                      "': " + ec.message());
+      return Fail(ErrorCode::kIoError, "cannot inspect session database '" +
+                                           path + "': " + ec.message());
     }
     return Fail(ErrorCode::kNotFound,
                 "session database '" + path + "' does not exist");
@@ -1054,7 +1038,7 @@ Result<JournalReader> JournalReader::Open(std::string_view db_path) {
 
   // No pending WAL: an immutable snapshot is both non-creating and safe. A
   // pending WAL needs a normal read-only connection so SQLite can read it.
-  PIKE_ASSIGN_OR_RETURN(sqlite3* db,
+  PIKE_ASSIGN_OR_RETURN(sqlite3 * db,
                         OpenReadOnlyDatabase(path, !HasPendingWal(path)));
   auto impl = std::make_unique<Impl>();
   impl->db = db;
@@ -1078,16 +1062,13 @@ Result<std::vector<SessionSummary>> JournalReader::ListSessions() const {
       return std::vector<SessionSummary>{};
     }
     if (rc != SQLITE_ROW) {
-      return std::unexpected(
-          DbError(db, "inspect session journal schema", rc));
+      return std::unexpected(DbError(db, "inspect session journal schema", rc));
     }
   }
   return QuerySessionSummaries(db);
 }
 
-std::string_view JournalReader::path() const noexcept {
-  return impl_->path;
-}
+std::string_view JournalReader::path() const noexcept { return impl_->path; }
 
 Result<std::string> DefaultSessionDatabasePath() {
   if (const char* env = std::getenv("PIKE_SESSION_DB");
@@ -1098,13 +1079,13 @@ Result<std::string> DefaultSessionDatabasePath() {
       xdg != nullptr && xdg[0] != '\0') {
     return std::string{xdg} + "/pike/sessions.db";
   }
-  if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+  if (const char* home = std::getenv("HOME");
+      home != nullptr && home[0] != '\0') {
     return std::string{home} + "/.local/share/pike/sessions.db";
   }
-  return Fail(
-      ErrorCode::kInvalidArgument,
-      "cannot resolve the session database path: set PIKE_SESSION_DB, "
-      "XDG_DATA_HOME, or HOME");
+  return Fail(ErrorCode::kInvalidArgument,
+              "cannot resolve the session database path: set PIKE_SESSION_DB, "
+              "XDG_DATA_HOME, or HOME");
 }
 
 Result<std::vector<SessionSummary>> ListPersistedSessions(

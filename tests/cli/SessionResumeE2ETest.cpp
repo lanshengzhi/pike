@@ -78,13 +78,14 @@ std::optional<glz::generic> ReadJsonFile(const std::string& path) {
 std::vector<std::string> MockEnv(const std::string& db,
                                  const std::string& capture_dir) {
   return {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
-          "PIKE_SESSION_DB=" + db,
-          "PIKE_MOCK_CAPTURE_DIR=" + capture_dir};
+          "PIKE_SESSION_DB=" + db, "PIKE_MOCK_CAPTURE_DIR=" + capture_dir};
 }
 
 }  // namespace
 
-TEST_CASE("Session E2E: pike sessions lists a persisted session and --resume continues its branch") {
+TEST_CASE(
+    "Session E2E: pike sessions lists a persisted session and --resume "
+    "continues its branch") {
   pike::test::TempSessionDb temp;
   TempDir capture_first{"/tmp/pike-session-capture-XXXXXX"};
   TempDir capture_resume{"/tmp/pike-session-capture-XXXXXX"};
@@ -115,9 +116,9 @@ TEST_CASE("Session E2E: pike sessions lists a persisted session and --resume con
   CHECK(sessions.stdout_text.find("first prompt") != std::string::npos);
   CHECK(sessions.stderr_text.empty());
 
-  const RunResult resumed = RunPike(
-      {"--resume", session_id, "--print", "second prompt"},
-      MockEnv(temp.path(), capture_resume.path()));
+  const RunResult resumed =
+      RunPike({"--resume", session_id, "--print", "second prompt"},
+              MockEnv(temp.path(), capture_resume.path()));
   CHECK(resumed.exit_code == 0);
   CHECK(resumed.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
   CHECK(resumed.stderr_text.empty());
@@ -131,8 +132,7 @@ TEST_CASE("Session E2E: pike sessions lists a persisted session and --resume con
   CHECK(messages[0]["role"].get_string() == "user");
   CHECK(messages[0]["content"].get_string() == "first prompt");
   CHECK(messages[1]["role"].get_string() == "assistant");
-  CHECK(messages[1]["content"].get_string() ==
-        "Hello, world \xf0\x9f\x8e\x89");
+  CHECK(messages[1]["content"].get_string() == "Hello, world \xf0\x9f\x8e\x89");
   CHECK(messages[2]["role"].get_string() == "user");
   CHECK(messages[2]["content"].get_string() == "second prompt");
 
@@ -152,15 +152,16 @@ TEST_CASE("Session E2E: pike sessions lists a persisted session and --resume con
   CHECK(snapshot->records[5].parent_id == snapshot->records[4].id);
   CHECK(snapshot->summary.active_record_id == snapshot->records[5].id);
 
-  auto history =
-      pike::session::ConversationHistory::Load(*writer, session_id);
+  auto history = pike::session::ConversationHistory::Load(*writer, session_id);
   REQUIRE(history.has_value());
   REQUIRE(history->ActiveRecords().size() == 6);
   CHECK(std::get<pike::session::UserPromptRecord>(history->ActiveRecords()[3])
             .text == "second prompt");
 }
 
-TEST_CASE("Session E2E: --fork branches from an earlier record and later resumes follow the fork") {
+TEST_CASE(
+    "Session E2E: --fork branches from an earlier record and later resumes "
+    "follow the fork") {
   pike::test::TempSessionDb temp;
   TempDir capture_first{"/tmp/pike-session-capture-XXXXXX"};
   TempDir capture_fork{"/tmp/pike-session-capture-XXXXXX"};
@@ -170,8 +171,8 @@ TEST_CASE("Session E2E: --fork branches from an earlier record and later resumes
   REQUIRE(!capture_fork.path().empty());
   REQUIRE(!capture_after.path().empty());
 
-  const RunResult first = RunPike(
-      {"--print", "first prompt"}, MockEnv(temp.path(), capture_first.path()));
+  const RunResult first = RunPike({"--print", "first prompt"},
+                                  MockEnv(temp.path(), capture_first.path()));
   REQUIRE(first.exit_code == 0);
 
   auto writer = pike::session::JournalWriter::Open(temp.path());
@@ -187,10 +188,9 @@ TEST_CASE("Session E2E: --fork branches from an earlier record and later resumes
 
   // Fork from the first prompt: the old assistant answer must not enter the
   // new branch's compiled context.
-  const RunResult forked = RunPike(
-      {"--resume", session_id, "--fork", root_prompt_id, "--print",
-       "forked prompt"},
-      MockEnv(temp.path(), capture_fork.path()));
+  const RunResult forked = RunPike({"--resume", session_id, "--fork",
+                                    root_prompt_id, "--print", "forked prompt"},
+                                   MockEnv(temp.path(), capture_fork.path()));
   CHECK(forked.exit_code == 0);
   CHECK(forked.stderr_text.empty());
 
@@ -213,8 +213,7 @@ TEST_CASE("Session E2E: --fork branches from an earlier record and later resumes
             .outcome = "completed", .finish_reason = "stop"}});
   CHECK(branched->summary.active_record_id == branched->records[5].id);
 
-  auto history =
-      pike::session::ConversationHistory::Load(*writer, session_id);
+  auto history = pike::session::ConversationHistory::Load(*writer, session_id);
   REQUIRE(history.has_value());
   CHECK(history->LineageIds().size() == 4);
   CHECK(history->LineageIds()[0] == root_prompt_id);
@@ -224,9 +223,9 @@ TEST_CASE("Session E2E: --fork branches from an earlier record and later resumes
         "forked prompt");
 
   // A later resume continues the forked branch tip, not the abandoned one.
-  const RunResult after = RunPike(
-      {"--resume", session_id, "--print", "after fork"},
-      MockEnv(temp.path(), capture_after.path()));
+  const RunResult after =
+      RunPike({"--resume", session_id, "--print", "after fork"},
+              MockEnv(temp.path(), capture_after.path()));
   CHECK(after.exit_code == 0);
   const auto after_request =
       ReadJsonFile(capture_after.path() + "/request-0.json");
@@ -239,36 +238,38 @@ TEST_CASE("Session E2E: --fork branches from an earlier record and later resumes
   CHECK(after_messages[3]["content"].get_string() == "after fork");
 }
 
-TEST_CASE("Session E2E: sessions and resume surface typed configuration errors") {
+TEST_CASE(
+    "Session E2E: sessions and resume surface typed configuration errors") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
 
-  const RunResult empty = RunPike(
-      {"sessions"}, {"PIKE_SESSION_DB=" + temp.path()});
+  const RunResult empty =
+      RunPike({"sessions"}, {"PIKE_SESSION_DB=" + temp.path()});
   CHECK(empty.exit_code == 0);
   CHECK(empty.stdout_text.find("No sessions recorded.") != std::string::npos);
 
-  const RunResult missing = RunPike(
-      {"--resume", "s-missing", "--print", "hello"},
-      {"PIKE_PROVIDER=mock", "PIKE_SESSION_DB=" + temp.path()});
+  const RunResult missing =
+      RunPike({"--resume", "s-missing", "--print", "hello"},
+              {"PIKE_PROVIDER=mock", "PIKE_SESSION_DB=" + temp.path()});
   CHECK(missing.exit_code == 2);
   CHECK(missing.stderr_text.find("does not exist") != std::string::npos);
 
-  const RunResult fork_without_resume = RunPike(
-      {"--fork", "r-missing", "--print", "hello"},
-      {"PIKE_PROVIDER=mock", "PIKE_SESSION_DB=" + temp.path()});
+  const RunResult fork_without_resume =
+      RunPike({"--fork", "r-missing", "--print", "hello"},
+              {"PIKE_PROVIDER=mock", "PIKE_SESSION_DB=" + temp.path()});
   CHECK(fork_without_resume.exit_code == 2);
   CHECK(fork_without_resume.stderr_text.find("--fork requires --resume") !=
         std::string::npos);
 
-  const RunResult resume_without_print = RunPike(
-      {"--resume", "s-missing"}, {"PIKE_SESSION_DB=" + temp.path()});
+  const RunResult resume_without_print =
+      RunPike({"--resume", "s-missing"}, {"PIKE_SESSION_DB=" + temp.path()});
   CHECK(resume_without_print.exit_code == 2);
   CHECK(resume_without_print.stderr_text.find("--resume requires --print") !=
         std::string::npos);
 }
 
-TEST_CASE("Session E2E: pike sessions does not create a journal that never existed") {
+TEST_CASE(
+    "Session E2E: pike sessions does not create a journal that never existed") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
   const std::string path = temp.path();
@@ -286,11 +287,11 @@ TEST_CASE("Session E2E: an aborted run leaves no empty session listed") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
 
-  const RunResult aborted = RunPike(
-      {"--print", "aborted prompt"},
-      {"PIKE_PROVIDER=mock", "PIKE_SESSION_DB=" + temp.path(),
-       "PIKE_MOCK_ERROR=RateLimited:mock aborted before any record",
-       "PIKE_RECOVERY_MAX_RETRIES=0"});
+  const RunResult aborted =
+      RunPike({"--print", "aborted prompt"},
+              {"PIKE_PROVIDER=mock", "PIKE_SESSION_DB=" + temp.path(),
+               "PIKE_MOCK_ERROR=RateLimited:mock aborted before any record",
+               "PIKE_RECOVERY_MAX_RETRIES=0"});
   CHECK(aborted.exit_code != 0);
   CHECK(aborted.stderr_text.find("Error[RateLimited]") != std::string::npos);
 
@@ -301,7 +302,8 @@ TEST_CASE("Session E2E: an aborted run leaves no empty session listed") {
   CHECK(listed.stderr_text.empty());
 }
 
-TEST_CASE("Session E2E: pike sessions lists a journal inside a read-only directory") {
+TEST_CASE(
+    "Session E2E: pike sessions lists a journal inside a read-only directory") {
   if (::geteuid() == 0) {
     return;  // Root bypasses directory permissions.
   }
@@ -310,8 +312,8 @@ TEST_CASE("Session E2E: pike sessions lists a journal inside a read-only directo
   REQUIRE(!temp.path().empty());
   REQUIRE(!capture.path().empty());
 
-  const RunResult first =
-      RunPike({"--print", "first prompt"}, MockEnv(temp.path(), capture.path()));
+  const RunResult first = RunPike({"--print", "first prompt"},
+                                  MockEnv(temp.path(), capture.path()));
   REQUIRE(first.exit_code == 0);
 
   REQUIRE(::chmod(temp.dir().c_str(), 0555) == 0);

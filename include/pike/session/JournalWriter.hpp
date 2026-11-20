@@ -82,9 +82,9 @@ class JournalWriter {
       const ConversationRecord& record);
   // Commits one record in strict sequence and advances the session's active
   // cursor atomically. Empty parent_record_id marks a root record.
-  [[nodiscard]] Result<std::string> Append(
-      std::string_view session_id, std::string_view parent_record_id,
-      const ConversationRecord& record);
+  [[nodiscard]] Result<std::string> Append(std::string_view session_id,
+                                           std::string_view parent_record_id,
+                                           const ConversationRecord& record);
   [[nodiscard]] Status SetActiveCursor(std::string_view session_id,
                                        std::string_view record_id);
 

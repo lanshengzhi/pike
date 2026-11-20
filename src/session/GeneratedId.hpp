@@ -17,8 +17,8 @@ inline std::string GenerateId(std::string_view prefix) {
   std::uint64_t value = static_cast<std::uint64_t>(
       std::chrono::steady_clock::now().time_since_epoch().count());
   value ^= static_cast<std::uint64_t>(::getpid()) << 32U;
-  value ^= counter.fetch_add(1, std::memory_order_relaxed) *
-           0x9e3779b97f4a7c15ULL;
+  value ^=
+      counter.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL;
   // splitmix64 finalizer spreads adjacent timestamps across the id space.
   value += 0x9e3779b97f4a7c15ULL;
   value = (value ^ (value >> 30U)) * 0xbf58476d1ce4e5b9ULL;

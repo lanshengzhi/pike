@@ -24,10 +24,10 @@ namespace pike::test {
 // the End-to-End Surface seam for Main-Screen Scrollback Flow.
 class PtyProcess {
  public:
-  static std::optional<PtyProcess> Spawn(
-      const std::vector<std::string>& args,
-      const std::vector<std::string>& env, const std::string& cwd = {},
-      int columns = 100, int rows = 30) {
+  static std::optional<PtyProcess> Spawn(const std::vector<std::string>& args,
+                                         const std::vector<std::string>& env,
+                                         const std::string& cwd = {},
+                                         int columns = 100, int rows = 30) {
     std::vector<std::string> child_env = env;
     bool has_session_db = false;
     for (const std::string& entry : child_env) {
@@ -39,9 +39,10 @@ class PtyProcess {
     std::string auto_db;
     if (!has_session_db) {
       static std::atomic<unsigned> counter{0};
-      auto_db = "/tmp/pike-pty-session-" + std::to_string(::getpid()) + "-" +
-                std::to_string(counter.fetch_add(1, std::memory_order_relaxed)) +
-                ".db";
+      auto_db =
+          "/tmp/pike-pty-session-" + std::to_string(::getpid()) + "-" +
+          std::to_string(counter.fetch_add(1, std::memory_order_relaxed)) +
+          ".db";
       child_env.push_back("PIKE_SESSION_DB=" + auto_db);
     }
 
@@ -134,8 +135,8 @@ class PtyProcess {
 
   [[nodiscard]] bool WaitForCount(std::string_view needle, std::size_t count,
                                   int timeout_ms) {
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds{timeout_ms};
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds{timeout_ms};
     while (std::chrono::steady_clock::now() < deadline) {
       (void)Pump(20);
       if (CountOccurrences(output_, needle) >= count) {
@@ -157,8 +158,8 @@ class PtyProcess {
   }
 
   [[nodiscard]] bool WaitExit(int timeout_ms) {
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds{timeout_ms};
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds{timeout_ms};
     while (std::chrono::steady_clock::now() < deadline) {
       (void)Pump(20);
       if (ReapIfExited()) {
@@ -170,8 +171,8 @@ class PtyProcess {
   }
 
   [[nodiscard]] std::string ReadRemaining(int timeout_ms) {
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds{timeout_ms};
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds{timeout_ms};
     while (std::chrono::steady_clock::now() < deadline) {
       if (!Pump(20)) {
         break;

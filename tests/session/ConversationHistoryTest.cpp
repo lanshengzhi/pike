@@ -47,7 +47,9 @@ std::vector<std::string> Texts(const std::vector<ConversationRecord>& records) {
 
 }  // namespace
 
-TEST_CASE("ConversationHistory: fork scopes the active lineage and compiles only that branch") {
+TEST_CASE(
+    "ConversationHistory: fork scopes the active lineage and compiles only "
+    "that branch") {
   ConversationHistory history{"session-1"};
   auto prompt = history.Append(UserPromptRecord{.text = "first prompt"});
   REQUIRE(prompt.has_value());
@@ -67,14 +69,15 @@ TEST_CASE("ConversationHistory: fork scopes the active lineage and compiles only
   CHECK(history.active_cursor() == *prompt);
   auto forked_turn = history.Append(UserPromptRecord{.text = "forked prompt"});
   REQUIRE(forked_turn.has_value());
-  auto forked_answer = history.Append(
-      AssistantTurnRecord{.text = "forked answer"});
+  auto forked_answer =
+      history.Append(AssistantTurnRecord{.text = "forked answer"});
   REQUIRE(forked_answer.has_value());
 
-  CHECK(history.LineageIds() == pike::session::Lineage{*prompt, *forked_turn,
-                                                       *forked_answer});
+  CHECK(history.LineageIds() ==
+        pike::session::Lineage{*prompt, *forked_turn, *forked_answer});
   CHECK(Texts(history.ActiveRecords()) ==
-        std::vector<std::string>{"first prompt", "forked prompt", "forked answer"});
+        std::vector<std::string>{"first prompt", "forked prompt",
+                                 "forked answer"});
 
   const ContextCompiler compiler;
   const pike::ai::InferenceRequest request =
@@ -93,7 +96,8 @@ TEST_CASE("ConversationHistory: fork scopes the active lineage and compiles only
   CHECK(history.active_cursor() == *forked_answer);
 }
 
-TEST_CASE("ConversationHistory: persisted branch tree reloads in a fresh writer") {
+TEST_CASE(
+    "ConversationHistory: persisted branch tree reloads in a fresh writer") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
   std::string session_id;
@@ -136,7 +140,8 @@ TEST_CASE("ConversationHistory: persisted branch tree reloads in a fresh writer"
         pike::session::Lineage{root_id, fork_id,
                                std::string{loaded->active_cursor()}});
   CHECK(Texts(loaded->ActiveRecords()) ==
-        std::vector<std::string>{"root prompt", "branch prompt", "branch answer"});
+        std::vector<std::string>{"root prompt", "branch prompt",
+                                 "branch answer"});
 
   // An existing branch tip continues: append a follow-up and reload again.
   auto followup = loaded->Append(UserPromptRecord{.text = "continue"});
@@ -149,12 +154,14 @@ TEST_CASE("ConversationHistory: persisted branch tree reloads in a fresh writer"
   REQUIRE(resumed.has_value());
   CHECK(resumed->active_cursor() == continued);
   CHECK(Texts(resumed->ActiveRecords()) ==
-        std::vector<std::string>{"root prompt", "branch prompt", "branch answer",
-                                 "continue"});
+        std::vector<std::string>{"root prompt", "branch prompt",
+                                 "branch answer", "continue"});
   REQUIRE(resumed->entries().size() == 6);
 }
 
-TEST_CASE("ConversationHistory: no empty session is persisted before the first record") {
+TEST_CASE(
+    "ConversationHistory: no empty session is persisted before the first "
+    "record") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
   auto writer = JournalWriter::Open(temp.path());
@@ -170,7 +177,8 @@ TEST_CASE("ConversationHistory: no empty session is persisted before the first r
   REQUIRE(before.has_value());
   CHECK(before->empty());
 
-  auto first = created->Append(UserPromptRecord{.text = "first durable record"});
+  auto first =
+      created->Append(UserPromptRecord{.text = "first durable record"});
   REQUIRE(first.has_value());
   auto after = writer->ListSessions();
   REQUIRE(after.has_value());
@@ -181,7 +189,9 @@ TEST_CASE("ConversationHistory: no empty session is persisted before the first r
   CHECK((*after)[0].title == "aborted run");
 }
 
-TEST_CASE("ConversationHistory: moving transfers the journal binding and empties the source") {
+TEST_CASE(
+    "ConversationHistory: moving transfers the journal binding and empties the "
+    "source") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
   auto writer = JournalWriter::Open(temp.path());

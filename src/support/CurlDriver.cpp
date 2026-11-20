@@ -59,8 +59,9 @@ void ParseHeaderBlock(const std::string_view block, long& status_code,
   if (space != std::string_view::npos) {
     const std::string_view rest = first_line.substr(space + 1);
     const auto digits_end = rest.find(' ');
-    const std::string_view digits =
-        digits_end == std::string_view::npos ? rest : rest.substr(0, digits_end);
+    const std::string_view digits = digits_end == std::string_view::npos
+                                        ? rest
+                                        : rest.substr(0, digits_end);
     int status = 0;
     if (std::from_chars(digits.data(), digits.data() + digits.size(), status)
             .ec == std::errc{}) {
@@ -121,10 +122,8 @@ struct CurlDriver::Impl {
       curl_multi_setopt(multi, CURLMOPT_TIMERDATA, this);
     }
     if (timer_fd >= 0) {
-      const Status reg =
-          loop.RegisterFd(timer_fd, EPOLLIN, [this](std::uint32_t) {
-            OnCurlTimerFdReady();
-          });
+      const Status reg = loop.RegisterFd(
+          timer_fd, EPOLLIN, [this](std::uint32_t) { OnCurlTimerFdReady(); });
       timer_ok = timer_ok && reg.has_value();
     }
   }
@@ -153,9 +152,8 @@ struct CurlDriver::Impl {
       curl_slist_free_all(ctx->request_headers);
       curl_easy_cleanup(ctx->easy);
       HttpTransferResult result;
-      result.error =
-          MakeError(ErrorCode::kCancelled,
-                    "CurlDriver destroyed with transfer in flight");
+      result.error = MakeError(ErrorCode::kCancelled,
+                               "CurlDriver destroyed with transfer in flight");
       result.http_status = ctx->status_code;
       result.bytes_received = ctx->bytes_received;
       if (ctx->handlers.on_complete) {
@@ -217,9 +215,8 @@ struct CurlDriver::Impl {
       return 0;
     }
 
-    const std::uint32_t events =
-        ((what & CURL_POLL_IN) != 0 ? EPOLLIN : 0u) |
-        ((what & CURL_POLL_OUT) != 0 ? EPOLLOUT : 0u);
+    const std::uint32_t events = ((what & CURL_POLL_IN) != 0 ? EPOLLIN : 0u) |
+                                 ((what & CURL_POLL_OUT) != 0 ? EPOLLOUT : 0u);
     if (events == 0) {
       return 0;  // CURL_POLL_NONE: nothing to register yet.
     }
@@ -230,10 +227,9 @@ struct CurlDriver::Impl {
       self->socks.emplace(s, sock);
     }
     if (sock->registered_events == 0) {
-      const Status reg =
-          self->loop.RegisterFd(s, events, [self, s](std::uint32_t ev) {
-            self->OnSocketReady(s, ev);
-          });
+      const Status reg = self->loop.RegisterFd(
+          s, events,
+          [self, s](std::uint32_t ev) { self->OnSocketReady(s, ev); });
       if (reg.has_value()) {
         sock->registered_events = events;
       }
@@ -345,8 +341,7 @@ struct CurlDriver::Impl {
     const size_t n = size * nmemb;
     req->bytes_received += n;
     if (req->handlers.on_body) {
-      req->handlers.on_body(
-          std::string_view{static_cast<const char*>(ptr), n});
+      req->handlers.on_body(std::string_view{static_cast<const char*>(ptr), n});
     }
     return n;
   }
@@ -442,9 +437,9 @@ struct CurlDriver::Impl {
       // SSE guard: long-lived streams stay open while bytes flow, but a
       // stalled transfer aborts cleanly.
       curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
-      const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(
-                              request.idle_timeout)
-                              .count();
+      const auto idle_s =
+          std::chrono::duration_cast<std::chrono::seconds>(request.idle_timeout)
+              .count();
       curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME,
                        static_cast<long>(idle_s < 1 ? 1 : idle_s));
     }
@@ -488,7 +483,9 @@ struct CurlDriver::Impl {
     return true;
   }
 
-  [[nodiscard]] std::size_t InFlight() const noexcept { return requests.size(); }
+  [[nodiscard]] std::size_t InFlight() const noexcept {
+    return requests.size();
+  }
 
   EventLoop& loop;
   CURLM* multi{nullptr};

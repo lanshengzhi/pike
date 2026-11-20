@@ -150,7 +150,7 @@ class McpPeer {
   // conversation ends with it, and the caller tears its transport down;
   // under kTolerate it is only the caller's exchange failure.
   [[nodiscard]] McpResult<McpIncoming> MatchResponse(std::int64_t pending_id,
-                                                    McpIncoming frame);
+                                                     McpIncoming frame);
 
   // Reports one protocol violation observed outside MatchResponse (a
   // frame that could not be decoded at all): attributed to the peer's
@@ -170,9 +170,8 @@ class McpPeer {
   // terminal error; a non-handshake request needs a running one), id
   // allocation, encoding, and the exchange call.
   [[nodiscard]] McpResult<McpIncoming> Request(
-      std::string_view method, std::string_view params,
-      McpRequestKind kind, std::chrono::milliseconds timeout,
-      const McpExchange& exchange);
+      std::string_view method, std::string_view params, McpRequestKind kind,
+      std::chrono::milliseconds timeout, const McpExchange& exchange);
 
   // Stamps `error` with the peer's server name when it has none.
   [[nodiscard]] McpProtocolError Attribute(McpProtocolError error) const;

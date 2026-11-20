@@ -24,9 +24,12 @@ pike::ai::SseParser::Event DataEvent(std::string data) {
 
 }  // namespace
 
-TEST_CASE("OpenAiStreamDecoder: canonical chunk sequence normalizes to StreamEvents") {
+TEST_CASE(
+    "OpenAiStreamDecoder: canonical chunk sequence normalizes to "
+    "StreamEvents") {
   std::vector<StreamEvent> events;
-  OpenAiStreamDecoder decoder{[&events](const StreamEvent& ev) { events.push_back(ev); }};
+  OpenAiStreamDecoder decoder{
+      [&events](const StreamEvent& ev) { events.push_back(ev); }};
 
   const std::vector<std::string> payloads{
       // Role announcement carries no content.
@@ -63,12 +66,14 @@ TEST_CASE("OpenAiStreamDecoder: canonical chunk sequence normalizes to StreamEve
 
 TEST_CASE("OpenAiStreamDecoder: finish reasons and tool-call terminal") {
   std::vector<StreamEvent> events;
-  OpenAiStreamDecoder decoder{[&events](const StreamEvent& ev) { events.push_back(ev); }};
+  OpenAiStreamDecoder decoder{
+      [&events](const StreamEvent& ev) { events.push_back(ev); }};
 
   for (const char* reason : {"length", "tool_calls", "content_filter"}) {
     const std::string payload =
-        std::string{"{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""} + reason +
-                    "\"}]}";
+        std::string{
+            "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""} +
+        reason + "\"}]}";
     const auto st = decoder.FeedSseEvent(DataEvent(payload));
     REQUIRE(st.has_value());
   }
@@ -76,10 +81,13 @@ TEST_CASE("OpenAiStreamDecoder: finish reasons and tool-call terminal") {
   REQUIRE(events.size() == 3);
   CHECK(std::get<StreamFinished>(events[0]).reason == FinishReason::kLength);
   CHECK(std::get<StreamFinished>(events[1]).reason == FinishReason::kToolCalls);
-  CHECK(std::get<StreamFinished>(events[2]).reason == FinishReason::kContentFilter);
+  CHECK(std::get<StreamFinished>(events[2]).reason ==
+        FinishReason::kContentFilter);
 }
 
-TEST_CASE("OpenAiStreamDecoder: canonical error bodies classify to structured Errors") {
+TEST_CASE(
+    "OpenAiStreamDecoder: canonical error bodies classify to structured "
+    "Errors") {
   struct Case {
     const char* payload;
     pike::ErrorCode code;
@@ -105,9 +113,11 @@ TEST_CASE("OpenAiStreamDecoder: canonical error bodies classify to structured Er
   }
 }
 
-TEST_CASE("OpenAiStreamDecoder: malformed payloads are parse errors with context") {
+TEST_CASE(
+    "OpenAiStreamDecoder: malformed payloads are parse errors with context") {
   std::vector<StreamEvent> events;
-  OpenAiStreamDecoder decoder{[&events](const StreamEvent&) { events.push_back(TextDelta{}); }};
+  OpenAiStreamDecoder decoder{
+      [&events](const StreamEvent&) { events.push_back(TextDelta{}); }};
 
   const auto st = decoder.FeedSseEvent(DataEvent("{\"choices\": [truncated"));
   REQUIRE(!st.has_value());
@@ -121,7 +131,8 @@ TEST_CASE("OpenAiStreamDecoder: indexed multi-fragment tool calls reassemble") {
   using pike::ai::ToolCallDelta;
 
   std::vector<StreamEvent> events;
-  OpenAiStreamDecoder decoder{[&events](const StreamEvent& ev) { events.push_back(ev); }};
+  OpenAiStreamDecoder decoder{
+      [&events](const StreamEvent& ev) { events.push_back(ev); }};
 
   const std::vector<std::string> payloads{
       // First fragment for index 0 carries id + name; arguments start empty.
@@ -140,14 +151,26 @@ TEST_CASE("OpenAiStreamDecoder: indexed multi-fragment tool calls reassemble") {
 
   // Incremental fragments stream in arrival order...
   const std::vector<StreamEvent> expected{
-      ToolCallDelta{.index = 0, .id = "call_abc", .name = "read", .arguments_fragment = ""},
-      ToolCallDelta{.index = 1, .id = "call_def", .name = "bash", .arguments_fragment = "{\"cmd\":"},
+      ToolCallDelta{.index = 0,
+                    .id = "call_abc",
+                    .name = "read",
+                    .arguments_fragment = ""},
+      ToolCallDelta{.index = 1,
+                    .id = "call_def",
+                    .name = "bash",
+                    .arguments_fragment = "{\"cmd\":"},
       ToolCallDelta{.index = 0, .arguments_fragment = "{\"path\":\"a\"}"},
       ToolCallDelta{.index = 1, .arguments_fragment = "\"ls\"}"},
       // ...then fully reassembled tool calls (ascending index) precede the
       // finish event, so downstream consumers never join JSON fragments.
-      ToolCall{.index = 0, .id = "call_abc", .name = "read", .arguments = "{\"path\":\"a\"}"},
-      ToolCall{.index = 1, .id = "call_def", .name = "bash", .arguments = "{\"cmd\":\"ls\"}"},
+      ToolCall{.index = 0,
+               .id = "call_abc",
+               .name = "read",
+               .arguments = "{\"path\":\"a\"}"},
+      ToolCall{.index = 1,
+               .id = "call_def",
+               .name = "bash",
+               .arguments = "{\"cmd\":\"ls\"}"},
       StreamFinished{.reason = FinishReason::kToolCalls},
       Usage{.prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15},
   };
@@ -158,9 +181,12 @@ TEST_CASE("OpenAiStreamDecoder: indexed multi-fragment tool calls reassemble") {
   }
 }
 
-TEST_CASE("OpenAiStreamDecoder: text, reasoning, and tool deltas combine in one stream") {
+TEST_CASE(
+    "OpenAiStreamDecoder: text, reasoning, and tool deltas combine in one "
+    "stream") {
   std::vector<StreamEvent> events;
-  OpenAiStreamDecoder decoder{[&events](const StreamEvent& ev) { events.push_back(ev); }};
+  OpenAiStreamDecoder decoder{
+      [&events](const StreamEvent& ev) { events.push_back(ev); }};
 
   const std::vector<std::string> payloads{
       R"({"choices":[{"index":0,"delta":{"reasoning_content":"think"},"finish_reason":null}]})",
@@ -181,7 +207,8 @@ TEST_CASE("OpenAiStreamDecoder: text, reasoning, and tool deltas combine in one 
   CHECK(std::get<StreamFinished>(events[4]).reason == FinishReason::kToolCalls);
 }
 
-TEST_CASE("OpenAiStreamDecoder: malformed reassembled tool-call arguments fail") {
+TEST_CASE(
+    "OpenAiStreamDecoder: malformed reassembled tool-call arguments fail") {
   OpenAiStreamDecoder decoder{[](const StreamEvent&) {}};
   const std::vector<std::string> payloads{
       R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_bad","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]},"finish_reason":null}]})",

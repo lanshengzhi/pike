@@ -59,7 +59,8 @@ struct OAuthCallback {
 // per attempt. No threads: all sockets are driven by the reactor.
 class OAuthLoopbackListener {
  public:
-  [[nodiscard]] static Result<OAuthLoopbackListener> Bind(pike::EventLoop& loop);
+  [[nodiscard]] static Result<OAuthLoopbackListener> Bind(
+      pike::EventLoop& loop);
   ~OAuthLoopbackListener();
   OAuthLoopbackListener(const OAuthLoopbackListener&) = delete;
   OAuthLoopbackListener& operator=(const OAuthLoopbackListener&) = delete;

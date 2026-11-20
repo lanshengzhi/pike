@@ -39,7 +39,8 @@ CliApp& CliApp::AddOption(std::string long_name, std::string short_name,
 }
 
 CliApp& CliApp::AddSubcommand(std::string name, std::string description) {
-  auto sub_app = std::make_unique<CliApp>(name_ + " " + name, description, version_);
+  auto sub_app =
+      std::make_unique<CliApp>(name_ + " " + name, description, version_);
   subcommands_.push_back(SubcommandDef{
       .name = std::move(name),
       .description = std::move(description),
@@ -48,7 +49,8 @@ CliApp& CliApp::AddSubcommand(std::string name, std::string description) {
   return *subcommands_.back().app;
 }
 
-void CliApp::SetPositionalTarget(std::string value_name, std::string description,
+void CliApp::SetPositionalTarget(std::string value_name,
+                                 std::string description,
                                  std::vector<std::string>* target) {
   positional_name_ = std::move(value_name);
   positional_description_ = std::move(description);
@@ -66,7 +68,8 @@ Result<CliParseResult> CliApp::Parse(int argc, const char* const* argv) const {
   return Parse(std::span<const std::string_view>(args));
 }
 
-Result<CliParseResult> CliApp::Parse(std::span<const std::string_view> args) const {
+Result<CliParseResult> CliApp::Parse(
+    std::span<const std::string_view> args) const {
   bool end_of_flags = false;
   for (std::size_t i = 1; i < args.size(); ++i) {
     const std::string_view arg = args[i];
@@ -97,7 +100,8 @@ Result<CliParseResult> CliApp::Parse(std::span<const std::string_view> args) con
           if (sub_res.matched_subcommand.empty()) {
             sub_res.matched_subcommand = sub.name;
           } else {
-            sub_res.matched_subcommand = sub.name + " " + sub_res.matched_subcommand;
+            sub_res.matched_subcommand =
+                sub.name + " " + sub_res.matched_subcommand;
           }
           return sub_res;
         }

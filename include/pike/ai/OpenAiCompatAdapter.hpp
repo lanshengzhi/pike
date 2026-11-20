@@ -18,8 +18,9 @@ namespace pike::ai {
 [[nodiscard]] std::string_view OpenAiReasoningEffort(
     ThinkingLevel level) noexcept;
 
-// Streams magpie Chat Completions and normalizes text, reasoning, and tool calls.
-// When set, session_affinity is sent as X-Magpie-Session on every request.
+// Streams magpie Chat Completions and normalizes text, reasoning, and tool
+// calls. When set, session_affinity is sent as X-Magpie-Session on every
+// request.
 //
 // Failure mapping is fully typed (no downstream regex): canonical
 // {"error": {...}} bodies classify by error.code; remaining HTTP statuses
@@ -59,8 +60,8 @@ class OpenAiCompatAdapter final : public ProviderAdapter {
   OpenAiCompatAdapter(OpenAiCompatAdapter&& other) noexcept;
   OpenAiCompatAdapter& operator=(OpenAiCompatAdapter&& other) noexcept;
 
-  [[nodiscard]] pike::Result<void> Stream(
-      const InferenceRequest& request, EventCallback on_event) override;
+  [[nodiscard]] pike::Result<void> Stream(const InferenceRequest& request,
+                                          EventCallback on_event) override;
 
   bool CancelActive() override;
   void SetSessionAffinity(std::string_view session_id) override;

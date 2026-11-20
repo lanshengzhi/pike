@@ -128,8 +128,8 @@ struct SessionCoordinator::Impl {
                                           .arguments_json = call.arguments,
                                       }});
           } else {
-            self->Publish(ToolPhaseChanged{.tool_call_id = call.id,
-                                           .running = false});
+            self->Publish(
+                ToolPhaseChanged{.tool_call_id = call.id, .running = false});
           }
         });
     pipeline.SetOutputObserver(
@@ -140,10 +140,9 @@ struct SessionCoordinator::Impl {
           }
           self->Publish(ToolOutputDelta{
               .tool_call_id = chunk.tool_call_id,
-              .stream =
-                  chunk.stream == pike::tools::ToolOutputStream::kStdout
-                      ? ReadToolStream::kStdout
-                      : ReadToolStream::kStderr,
+              .stream = chunk.stream == pike::tools::ToolOutputStream::kStdout
+                            ? ReadToolStream::kStdout
+                            : ReadToolStream::kStderr,
               .text = chunk.text,
           });
         });
@@ -157,9 +156,8 @@ struct SessionCoordinator::Impl {
       config.model = info.id;
     }
     config.compaction.context_window_tokens =
-        info.context_window > 0
-            ? static_cast<std::size_t>(info.context_window)
-            : 0;
+        info.context_window > 0 ? static_cast<std::size_t>(info.context_window)
+                                : 0;
   }
 
   // Refreshes the metadata that session compaction can read. Adapters that
@@ -279,8 +277,7 @@ struct SessionCoordinator::Impl {
   Result<std::string> CommitRecord(const ConversationRecord& record) {
     const std::string parent_id{history.active_cursor()};
     PIKE_ASSIGN_OR_RETURN(const std::string id, history.Append(record));
-    const HistoryEntry& entry =
-        history.entries()[history.entries().size() - 1];
+    const HistoryEntry& entry = history.entries()[history.entries().size() - 1];
     if (const auto* tool = std::get_if<ToolExecutionRecord>(&entry.record)) {
       Publish(ToolCompleted{
           .tool_call_id = tool->tool_call_id,
@@ -374,8 +371,7 @@ struct SessionCoordinator::Impl {
     const auto result = engine.RunWithHistory(
         history, command.prompt,
         [this](const pike::ai::StreamEvent& event) {
-          if (const auto* text =
-                  std::get_if<pike::ai::TextDelta>(&event)) {
+          if (const auto* text = std::get_if<pike::ai::TextDelta>(&event)) {
             Publish(AssistantTextDelta{.text = text->text});
           } else if (const auto* reasoning =
                          std::get_if<pike::ai::ReasoningDelta>(&event)) {
@@ -419,8 +415,7 @@ struct SessionCoordinator::Impl {
       if (!mirrored.has_value() && result.has_value()) {
         Publish(RunFinished{
             .outcome = RunOutcome::kError,
-            .error_code =
-                std::string{ErrorCodeName(mirrored.error().code)},
+            .error_code = std::string{ErrorCodeName(mirrored.error().code)},
             .error_message = mirrored.error().message,
         });
         return std::unexpected(mirrored.error());
@@ -503,8 +498,8 @@ struct SessionCoordinator::Impl {
     if (config.summarizer) {
       PIKE_ASSIGN_OR_RETURN(summary, config.summarizer(plan));
     } else {
-      PIKE_ASSIGN_OR_RETURN(
-          summary, SummarizeWithProvider(adapter, plan, config.model));
+      PIKE_ASSIGN_OR_RETURN(summary,
+                            SummarizeWithProvider(adapter, plan, config.model));
     }
     if (summary.empty()) {
       summary = plan.fallback_summary;
@@ -539,10 +534,9 @@ struct SessionCoordinator::Impl {
       return Fail(ErrorCode::kInvalidArgument,
                   "user bash command must not be empty");
     }
-    const auto timeout =
-        command.timeout_ms.has_value()
-            ? std::chrono::milliseconds{*command.timeout_ms}
-            : config.user_bash_timeout;
+    const auto timeout = command.timeout_ms.has_value()
+                             ? std::chrono::milliseconds{*command.timeout_ms}
+                             : config.user_bash_timeout;
     pike::ProcDriver procs{loop};
     pike::ProcDriver::Outcome outcome{};
     pike::ProcDriver::SpawnConfig spawn{
@@ -560,8 +554,7 @@ struct SessionCoordinator::Impl {
       return std::unexpected(spawned.error());
     }
     auto pump = loop.RunUntil(
-        *spawned,
-        pike::EventLoop::Now() + timeout + std::chrono::seconds{30});
+        *spawned, pike::EventLoop::Now() + timeout + std::chrono::seconds{30});
     if (!pump.has_value()) {
       return std::unexpected(pump.error());
     }
@@ -630,14 +623,12 @@ struct SessionCoordinator::Impl {
             }
             BranchSummaryRecord record{
                 .summary = value.summary,
-                .source_branch_id =
-                    value.source_branch_id.empty()
-                        ? std::string{history.session_id()}
-                        : value.source_branch_id,
-                .source_record_id =
-                    value.source_record_id.empty()
-                        ? std::string{history.active_cursor()}
-                        : value.source_record_id,
+                .source_branch_id = value.source_branch_id.empty()
+                                        ? std::string{history.session_id()}
+                                        : value.source_branch_id,
+                .source_record_id = value.source_record_id.empty()
+                                        ? std::string{history.active_cursor()}
+                                        : value.source_record_id,
             };
             PIKE_TRY(CommitRecord(ConversationRecord{std::move(record)}));
             return Ok();
@@ -656,8 +647,7 @@ struct SessionCoordinator::Impl {
   }
 
   ReadModelSubscription Subscribe(
-      std::size_t capacity,
-      std::function<void(const ReadModelEvent&)> live) {
+      std::size_t capacity, std::function<void(const ReadModelEvent&)> live) {
     auto subscriber = std::make_unique<Subscriber>();
     subscriber->id = next_subscription_id++;
     subscriber->capacity =
@@ -767,9 +757,8 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
     PIKE_ASSIGN_OR_RETURN(
         history, ConversationHistory::Create(owned->journal, spec.title));
   } else {
-    PIKE_ASSIGN_OR_RETURN(
-        history,
-        ConversationHistory::Load(owned->journal, spec.resume_session_id));
+    PIKE_ASSIGN_OR_RETURN(history, ConversationHistory::Load(
+                                       owned->journal, spec.resume_session_id));
     // Fork before the first Base snapshot: the resumed session observes the
     // forked cursor exactly as if SwitchBranch had been its first command.
     if (!spec.fork_record_id.empty()) {
@@ -780,8 +769,8 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
 
   auto impl = std::make_unique<Impl>(loop, adapter, pipeline, std::move(owned),
                                      std::move(config));
-  return std::unique_ptr<SessionCoordinator>{new SessionCoordinator(
-      std::move(impl))};
+  return std::unique_ptr<SessionCoordinator>{
+      new SessionCoordinator(std::move(impl))};
 }
 
 SessionCoordinator::~SessionCoordinator() {
@@ -798,7 +787,8 @@ Result<void> SessionCoordinator::Submit(const SessionCommand& command) {
 
 ReadModelBase SessionCoordinator::Snapshot() const { return impl_->state; }
 
-std::optional<pike::ai::ModelInfo> SessionCoordinator::CurrentModelInfo() const {
+std::optional<pike::ai::ModelInfo> SessionCoordinator::CurrentModelInfo()
+    const {
   return impl_->adapter.ResolveModel(impl_->config.model);
 }
 

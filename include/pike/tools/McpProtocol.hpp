@@ -131,7 +131,8 @@ inline constexpr std::string_view kMcpInitializeParams =
     std::string_view tool_name, std::string_view arguments_json);
 
 [[nodiscard]] McpResult<std::string> EncodeMcpRequest(
-    std::int64_t id, std::string_view method, std::string_view params_json = {});
+    std::int64_t id, std::string_view method,
+    std::string_view params_json = {});
 [[nodiscard]] McpResult<std::string> EncodeMcpNotification(
     std::string_view method, std::string_view params_json = {});
 [[nodiscard]] McpResult<std::string> EncodeMcpErrorResponse(
@@ -152,8 +153,7 @@ class McpFrameDecoder {
 
   using FrameCallback = std::function<void(McpIncoming&&)>;
 
-  explicit McpFrameDecoder(
-      std::size_t max_frame_bytes = kDefaultMaxFrameBytes);
+  explicit McpFrameDecoder(std::size_t max_frame_bytes = kDefaultMaxFrameBytes);
 
   // Feeds bytes and invokes `on_frame` for every complete frame, in order.
   // On a decode error the offending frame is discarded and the error is

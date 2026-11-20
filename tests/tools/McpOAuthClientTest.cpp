@@ -18,14 +18,14 @@ namespace {
 using namespace std::chrono_literals;
 
 using pike::EventLoop;
-using pike::tools::McpCredentialStore;
-using pike::tools::McpOAuthClient;
-using pike::tools::McpOAuthConfig;
 using pike::testing::FakeOAuthTokenServer;
 using pike::testing::FormValue;
 using pike::testing::LoopbackBrowser;
 using pike::testing::ParseFormBody;
 using pike::testing::UrlQueryParam;
+using pike::tools::McpCredentialStore;
+using pike::tools::McpOAuthClient;
+using pike::tools::McpOAuthConfig;
 
 McpOAuthConfig ConfigFor(const FakeOAuthTokenServer& server) {
   McpOAuthConfig config;
@@ -40,7 +40,9 @@ McpOAuthConfig ConfigFor(const FakeOAuthTokenServer& server) {
 
 }  // namespace
 
-TEST_CASE("OAuth client: authorization-code flow completes the loopback redirect and exchanges PKCE") {
+TEST_CASE(
+    "OAuth client: authorization-code flow completes the loopback redirect and "
+    "exchanges PKCE") {
   EventLoop loop;
   FakeOAuthTokenServer token_server(loop);
   LoopbackBrowser browser(loop);
@@ -48,8 +50,7 @@ TEST_CASE("OAuth client: authorization-code flow completes the loopback redirect
   std::string redirect_uri;
 
   McpOAuthClient client(
-      loop, ConfigFor(token_server),
-      [&](std::string_view url) {
+      loop, ConfigFor(token_server), [&](std::string_view url) {
         authorization_url = url;
         redirect_uri = UrlQueryParam(url, "redirect_uri");
         token_server.SetAuthorizationCode("authorization-code-1");
@@ -118,8 +119,8 @@ TEST_CASE("OAuth client: refresh_token grant rotates the stored access token") {
   token_server.SetExpectedRefreshToken("fixture-refresh-token");
 
   McpOAuthClient client(loop, ConfigFor(token_server));
-  const auto tokens = client.Refresh("fixture-refresh-token",
-                                     "https://mcp.example.test/mcp");
+  const auto tokens =
+      client.Refresh("fixture-refresh-token", "https://mcp.example.test/mcp");
   REQUIRE(tokens.has_value());
   CHECK(tokens->access_token == "rotated-access-token");
   CHECK(tokens->refresh_token == "rotated-refresh-token");
@@ -132,14 +133,16 @@ TEST_CASE("OAuth client: refresh_token grant rotates the stored access token") {
   CHECK(FormValue(fields, "resource") == "https://mcp.example.test/mcp");
 }
 
-TEST_CASE("OAuth client: a rejected refresh surfaces the structured token-endpoint error") {
+TEST_CASE(
+    "OAuth client: a rejected refresh surfaces the structured token-endpoint "
+    "error") {
   EventLoop loop;
   FakeOAuthTokenServer token_server(loop);
   token_server.FailWith(400, "invalid_grant", "refresh token expired");
 
   McpOAuthClient client(loop, ConfigFor(token_server));
-  const auto tokens = client.Refresh("stale-refresh-token",
-                                     "https://mcp.example.test/mcp");
+  const auto tokens =
+      client.Refresh("stale-refresh-token", "https://mcp.example.test/mcp");
   REQUIRE(!tokens.has_value());
   CHECK(tokens.error().code == pike::ErrorCode::kAuthError);
   CHECK(tokens.error().sys_or_http_code == 400);
@@ -148,7 +151,8 @@ TEST_CASE("OAuth client: a rejected refresh surfaces the structured token-endpoi
         std::string::npos);
 }
 
-TEST_CASE("OAuth client: an authorization timeout closes the loopback listener") {
+TEST_CASE(
+    "OAuth client: an authorization timeout closes the loopback listener") {
   EventLoop loop;
   FakeOAuthTokenServer token_server(loop);
   McpOAuthConfig config = ConfigFor(token_server);
@@ -184,7 +188,8 @@ TEST_CASE("OAuth client: missing OAuth configuration is a typed error") {
   McpOAuthConfig missing_token = ConfigFor(token_server);
   missing_token.token_endpoint.clear();
   McpOAuthClient without_token(loop, missing_token);
-  const auto second = without_token.Refresh("refresh", "https://mcp.example.test/mcp");
+  const auto second =
+      without_token.Refresh("refresh", "https://mcp.example.test/mcp");
   REQUIRE(!second.has_value());
   CHECK(second.error().code == pike::ErrorCode::kInvalidArgument);
 }

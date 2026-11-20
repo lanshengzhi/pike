@@ -150,10 +150,10 @@ class TurnEngine {
   TurnEngine(TurnEngine&&) = delete;
   TurnEngine& operator=(TurnEngine&&) = delete;
 
-  [[nodiscard]] pike::Result<TurnResult> Run(std::string_view user_prompt,
-                                             EventObserver observer = {},
-                                             RecordObserver record_observer = {},
-                                             RecoveryObserver recovery_observer = {});
+  [[nodiscard]] pike::Result<TurnResult> Run(
+      std::string_view user_prompt, EventObserver observer = {},
+      RecordObserver record_observer = {},
+      RecoveryObserver recovery_observer = {});
 
   // Resumes a Prompt Run from an already-persisted branch lineage. The
   // history is compiled by the Context Compiler and prepended to the model

@@ -37,8 +37,9 @@ struct ToolOutcome {
   std::string tool_call_id{};
   std::string name{};
   bool success{false};
-  std::string content{};  // Normalized result text (diagnostic detail on failure).
-  pike::Error error{};    // Meaningful only when success == false.
+  std::string
+      content{};  // Normalized result text (diagnostic detail on failure).
+  pike::Error error{};  // Meaningful only when success == false.
 };
 
 // A dynamically registered tool: the model-facing schema plus the handler run

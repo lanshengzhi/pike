@@ -44,7 +44,9 @@ constexpr std::string_view kFrozenPiStopReason[3][4] = {
 
 }  // namespace
 
-TEST_CASE("RunOutcome: the (finish_reason, outcome) -> pi stopReason mapping is total and byte-frozen") {
+TEST_CASE(
+    "RunOutcome: the (finish_reason, outcome) -> pi stopReason mapping is "
+    "total and byte-frozen") {
   // Totality over the full corpus: every pair resolves to a determined value.
   for (const pike::session::RunOutcome outcome : kOutcomes) {
     for (const pike::ai::FinishReason reason : kFinishReasons) {
@@ -60,7 +62,8 @@ TEST_CASE("RunOutcome: the (finish_reason, outcome) -> pi stopReason mapping is 
   // The mapping never produces pi's non-terminal or unimplemented values.
   for (const pike::session::RunOutcome outcome : kOutcomes) {
     for (const pike::ai::FinishReason reason : kFinishReasons) {
-      const std::string_view mapped = pike::session::PiStopReason(reason, outcome);
+      const std::string_view mapped =
+          pike::session::PiStopReason(reason, outcome);
       CHECK(mapped != "pending");
       CHECK(mapped != "deferred");
     }

@@ -43,8 +43,8 @@ class TempDir {
 
 void WriteFile(const std::string& path, const std::string& content = "x\n") {
   std::error_code ec;
-  std::filesystem::create_directories(
-      std::filesystem::path{path}.parent_path(), ec);
+  std::filesystem::create_directories(std::filesystem::path{path}.parent_path(),
+                                      ec);
   std::FILE* file = std::fopen(path.c_str(), "wb");
   REQUIRE(file != nullptr);
   REQUIRE(std::fwrite(content.data(), 1, content.size(), file) ==
@@ -63,7 +63,8 @@ std::vector<std::string> Inserts(const std::vector<CompletionItem>& items) {
 
 }  // namespace
 
-TEST_CASE("Completion: slash commands are recognised only at the buffer start") {
+TEST_CASE(
+    "Completion: slash commands are recognised only at the buffer start") {
   const auto request = DetectCompletion("/mo", 3);
   REQUIRE(request.has_value());
   CHECK(request->kind == CompletionRequest::Kind::kSlashCommand);
@@ -82,7 +83,8 @@ TEST_CASE("Completion: slash commands are recognised only at the buffer start") 
   CHECK(inside->replace_end == 5);
 }
 
-TEST_CASE("Completion: @path tokens are recognised anywhere in the caret word") {
+TEST_CASE(
+    "Completion: @path tokens are recognised anywhere in the caret word") {
   const auto request = DetectCompletion("read @src/ma please", 12);
   REQUIRE(request.has_value());
   CHECK(request->kind == CompletionRequest::Kind::kFilePath);
@@ -101,9 +103,8 @@ TEST_CASE("Completion: @path tokens are recognised anywhere in the caret word") 
 
 TEST_CASE("Completion: slash candidates filter by prefix") {
   const std::vector<std::string> all = Inserts(CompleteSlashCommands("/"));
-  CHECK(all == std::vector<std::string>{"/clear", "/compact", "/exit",
-                                        "/help", "/model", "/quit",
-                                        "/session"});
+  CHECK(all == std::vector<std::string>{"/clear", "/compact", "/exit", "/help",
+                                        "/model", "/quit", "/session"});
 
   const std::vector<std::string> model = Inserts(CompleteSlashCommands("/mo"));
   CHECK(model == std::vector<std::string>{"/model"});
@@ -112,20 +113,20 @@ TEST_CASE("Completion: slash candidates filter by prefix") {
   CHECK(none.empty());
 
   // Labels carry the description shown by the overlay.
-  const std::vector<CompletionItem> compact =
-      CompleteSlashCommands("/compact");
+  const std::vector<CompletionItem> compact = CompleteSlashCommands("/compact");
   REQUIRE(compact.size() == 1);
   CHECK(compact[0].label.find("compaction") != std::string::npos);
   CHECK_FALSE(compact[0].directory);
 }
 
-TEST_CASE("Completion: file candidates are sorted, bounded and workspace-relative") {
+TEST_CASE(
+    "Completion: file candidates are sorted, bounded and workspace-relative") {
   TempDir workspace{"/tmp/pike-completion-XXXXXX"};
   REQUIRE(!workspace.Path().empty());
   WriteFile(workspace.Path() + "/note.txt");
   WriteFile(workspace.Path() + "/notes/second.md");
   WriteFile(workspace.Path() + "/src/main.cpp");
-  WriteFile(workspace.Path() + "/.git/config");         // skipped directory
+  WriteFile(workspace.Path() + "/.git/config");          // skipped directory
   WriteFile(workspace.Path() + "/node_modules/x/i.js");  // skipped directory
 
   FileSearchLimits limits;
@@ -151,8 +152,8 @@ TEST_CASE("Completion: file candidates are sorted, bounded and workspace-relativ
   const std::vector<std::string> root =
       Inserts(CompleteFilePaths("", workspace.Path(), limits));
   CHECK(root == std::vector<std::string>{"note.txt", "notes/",
-                                        "notes/second.md", "src/",
-                                        "src/main.cpp"});
+                                         "notes/second.md", "src/",
+                                         "src/main.cpp"});
 }
 
 TEST_CASE("Completion: traversal respects max_entries and max_results") {

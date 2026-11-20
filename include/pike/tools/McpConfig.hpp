@@ -17,8 +17,8 @@ enum class McpTransport : std::uint8_t { kStdio = 0, kHttp };
 // transport configuration. Exactly one payload is meaningful.
 struct McpServerDefinition {
   McpTransport transport{McpTransport::kStdio};
-  McpServerConfig stdio{};      // transport == kStdio
-  McpHttpServerConfig http{};   // transport == kHttp
+  McpServerConfig stdio{};     // transport == kStdio
+  McpHttpServerConfig http{};  // transport == kHttp
 
   [[nodiscard]] const std::string& Name() const noexcept {
     return transport == McpTransport::kStdio ? stdio.name : http.name;

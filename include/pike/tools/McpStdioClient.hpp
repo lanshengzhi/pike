@@ -20,8 +20,9 @@ class ToolPipeline;
 // Configuration for one MCP server launched over stdio. The name scopes its
 // discovered tools as mcp__<name>__<tool>.
 struct McpServerConfig {
-  std::string name{};               // [A-Za-z0-9_-]{1,64}
-  std::vector<std::string> argv{};  // Command + args; exec'd directly, no shell.
+  std::string name{};  // [A-Za-z0-9_-]{1,64}
+  std::vector<std::string>
+      argv{};  // Command + args; exec'd directly, no shell.
   std::chrono::milliseconds initialize_timeout{10000};
   std::chrono::milliseconds request_timeout{30000};
   std::size_t max_frame_bytes{McpFrameDecoder::kDefaultMaxFrameBytes};
@@ -65,8 +66,8 @@ class McpStdioClient final : public McpToolSource {
   [[nodiscard]] bool Running() const noexcept override;
   [[nodiscard]] const std::string& ServerName() const noexcept override;
   [[nodiscard]] const McpServerInfo& Info() const noexcept;
-  [[nodiscard]] const std::vector<McpToolDescriptor>& Tools() const noexcept
-      override;
+  [[nodiscard]] const std::vector<McpToolDescriptor>& Tools()
+      const noexcept override;
   // Captured stderr lines (bounded rolling tail, in arrival order).
   [[nodiscard]] const std::vector<std::string>& StderrLines() const noexcept;
 

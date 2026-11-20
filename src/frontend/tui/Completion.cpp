@@ -78,8 +78,8 @@ std::vector<CompletionItem> CompleteSlashCommands(std::string_view prefix) {
       continue;
     }
     items.push_back(CompletionItem{
-        .label = std::string{command.name} + "  " +
-                 std::string{command.description},
+        .label =
+            std::string{command.name} + "  " + std::string{command.description},
         .insert = std::string{command.name},
         .directory = false,
     });
@@ -87,9 +87,9 @@ std::vector<CompletionItem> CompleteSlashCommands(std::string_view prefix) {
   return items;
 }
 
-std::vector<CompletionItem> CompleteFilePaths(
-    std::string_view prefix, const std::string& workspace_root,
-    const FileSearchLimits& limits) {
+std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
+                                              const std::string& workspace_root,
+                                              const FileSearchLimits& limits) {
   std::vector<CompletionItem> items;
   if (workspace_root.empty() || limits.max_entries <= 0 ||
       limits.max_depth <= 0 || limits.max_results == 0) {
@@ -154,9 +154,8 @@ std::vector<CompletionItem> CompleteFilePaths(
           continue;
         }
       }
-      const std::string relative = current.relative.empty()
-                                       ? name
-                                       : current.relative + "/" + name;
+      const std::string relative =
+          current.relative.empty() ? name : current.relative + "/" + name;
       if (StartsWith(relative, prefix)) {
         const std::string insert = is_directory ? relative + "/" : relative;
         items.push_back(CompletionItem{

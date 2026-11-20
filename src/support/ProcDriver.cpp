@@ -193,9 +193,8 @@ class ReapEntry {
   [[nodiscard]] static Result<std::shared_ptr<ReapEntry>> Start(
       EventLoop& loop, int pidfd, pid_t pid, Hook hook = {}) {
     auto entry = std::shared_ptr<ReapEntry>(new ReapEntry(loop, pidfd, pid));
-    if (const Status reg =
-            loop.RegisterFd(pidfd, EPOLLIN,
-                            [entry](std::uint32_t) { entry->OnReady(); });
+    if (const Status reg = loop.RegisterFd(
+            pidfd, EPOLLIN, [entry](std::uint32_t) { entry->OnReady(); });
         !reg.has_value()) {
       CloseFd(entry->pidfd_);
       // The caller still owns the unreaped child and will kill it before
@@ -519,8 +518,8 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   // Confirm exec through the reactor: timers and in-flight children stay
   // responsive even if the kernel is slow to load the child.
   int exec_status = -1;
-  PIKE_ASSIGN_OR_RETURN(
-      exec_status, AwaitExecConfirmation(pid, exec_pipe.read_fd, pidfd));
+  PIKE_ASSIGN_OR_RETURN(exec_status,
+                        AwaitExecConfirmation(pid, exec_pipe.read_fd, pidfd));
   CloseFd(exec_pipe.read_fd);
   if (exec_status != 0) {
     // The child reported its exec errno and is exiting; the kill is a
@@ -570,9 +569,8 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
     return std::unexpected(std::move(error));
   };
 
-  auto reaper = ReapEntry::Start(loop_, pidfd, pid, [this, op] {
-    TryFinish(op);
-  });
+  auto reaper =
+      ReapEntry::Start(loop_, pidfd, pid, [this, op] { TryFinish(op); });
   if (!reaper.has_value()) {
     // Start consumed the pidfd. fail_spawn kills the child and closes pipes;
     // the timer retries the reap after this stack unwinds.
@@ -597,8 +595,8 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   err_registered = true;
 
   if (config.deadline.has_value()) {
-    child->timer_op = loop_.ScheduleTimer(
-        *config.deadline, [this, op] { OnDeadline(op); });
+    child->timer_op =
+        loop_.ScheduleTimer(*config.deadline, [this, op] { OnDeadline(op); });
   }
 
   children_.emplace(op, std::move(child));
@@ -675,7 +673,8 @@ Status ProcDriver::SetStdinWritableCallback(OpId op,
 Status ProcDriver::CloseStdin(OpId op) {
   const auto it = children_.find(op);
   if (it == children_.end()) {
-    return Fail(ErrorCode::kNotFound, "ProcDriver::CloseStdin: unknown operation");
+    return Fail(ErrorCode::kNotFound,
+                "ProcDriver::CloseStdin: unknown operation");
   }
   CloseChildStdin(op);
   return Ok();
@@ -691,8 +690,9 @@ Status ProcDriver::ArmStdinWritable(OpId op) {
   if (child.in_write < 0 || child.stdin_write_registered) {
     return Ok();
   }
-  Status registered = loop_.RegisterFd(
-      child.in_write, EPOLLOUT, [this, op](std::uint32_t) { OnStdinWritable(op); });
+  Status registered =
+      loop_.RegisterFd(child.in_write, EPOLLOUT,
+                       [this, op](std::uint32_t) { OnStdinWritable(op); });
   if (registered.has_value()) {
     child.stdin_write_registered = true;
   }
@@ -721,7 +721,8 @@ void ProcDriver::OnStdinWritable(OpId op) {
   // Restore it unless the callback replaced or cleared it (or finalized the
   // child, in which case there is nothing left to restore).
   const auto again = children_.find(op);
-  if (again != children_.end() && !again->second->on_stdin_writable && callback) {
+  if (again != children_.end() && !again->second->on_stdin_writable &&
+      callback) {
     again->second->on_stdin_writable = std::move(callback);
   }
 }
@@ -841,8 +842,7 @@ void ProcDriver::DrainStream(OpId op, Stream stream) {
     const std::size_t cap = child.config.max_output_bytes;
 
     char chunk[kReadChunkBytes];
-    const std::size_t want =
-        budget < sizeof(chunk) ? budget : sizeof(chunk);
+    const std::size_t want = budget < sizeof(chunk) ? budget : sizeof(chunk);
     const ssize_t n = read(fd, chunk, want);
     if (n > 0) {
       budget -= static_cast<std::size_t>(n);

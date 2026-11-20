@@ -15,14 +15,14 @@
 namespace {
 
 using pike::session::AssistantTurnRecord;
-using pike::session::ConversationHistory;
 using pike::session::BranchSummaryRecord;
 using pike::session::CompactionBoundaryRecord;
+using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
 using pike::session::JournalReader;
-using pike::session::RunOutcomeRecord;
 using pike::session::JournalWriter;
 using pike::session::ListPersistedSessions;
+using pike::session::RunOutcomeRecord;
 using pike::session::ToolCallRecord;
 using pike::session::ToolExecutionRecord;
 using pike::session::UserBashRecord;
@@ -31,7 +31,8 @@ using pike::session::UserPromptRecord;
 void SetParent(sqlite3* db, const std::string& record_id,
                const std::string& parent_id) {
   sqlite3_stmt* stmt = nullptr;
-  REQUIRE(sqlite3_prepare_v2(db, "UPDATE records SET parent_id = ? WHERE id = ?;",
+  REQUIRE(sqlite3_prepare_v2(db,
+                             "UPDATE records SET parent_id = ? WHERE id = ?;",
                              -1, &stmt, nullptr) == SQLITE_OK);
   REQUIRE(stmt != nullptr);
   sqlite3_bind_text(stmt, 1, parent_id.data(),
@@ -44,7 +45,8 @@ void SetParent(sqlite3* db, const std::string& record_id,
 
 }  // namespace
 
-TEST_CASE("ListPersistedSessions: read-only listing never creates the journal") {
+TEST_CASE(
+    "ListPersistedSessions: read-only listing never creates the journal") {
   pike::test::TempSessionDb temp;
 
   // A missing database means "no sessions yet": an empty list, no error,
@@ -89,7 +91,8 @@ TEST_CASE("JournalWriter: SQLite opens in WAL mode and commits strict order") {
   auto session = writer->CreateSession("first prompt");
   REQUIRE(session.has_value());
 
-  auto first = writer->Append(*session, "", UserPromptRecord{.text = "first prompt"});
+  auto first =
+      writer->Append(*session, "", UserPromptRecord{.text = "first prompt"});
   auto second = writer->Append(*session, *first,
                                AssistantTurnRecord{.text = "first answer"});
   auto third = writer->Append(*session, *second,
@@ -112,7 +115,8 @@ TEST_CASE("JournalWriter: SQLite opens in WAL mode and commits strict order") {
   CHECK(snapshot->summary.record_count == 3);
 }
 
-TEST_CASE("JournalWriter: every ConversationRecord variant round-trips losslessly") {
+TEST_CASE(
+    "JournalWriter: every ConversationRecord variant round-trips losslessly") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
 
@@ -122,13 +126,13 @@ TEST_CASE("JournalWriter: every ConversationRecord variant round-trips losslessl
           .text = "assistant text",
           .reasoning = "reasoning text",
           .reasoning_signature = "signature-abc",
-          .tool_calls =
-              {ToolCallRecord{.id = "call-a",
-                              .name = "read",
-                              .arguments = R"({"path":"a.txt"})"},
-               ToolCallRecord{.id = "call-b",
-                              .name = "bash",
-                              .arguments = R"({"command":"printf ok"})"}},
+          .tool_calls = {ToolCallRecord{.id = "call-a",
+                                        .name = "read",
+                                        .arguments = R"({"path":"a.txt"})"},
+                         ToolCallRecord{
+                             .id = "call-b",
+                             .name = "bash",
+                             .arguments = R"({"command":"printf ok"})"}},
       },
       ToolExecutionRecord{
           .tool_call_id = "call-b",
@@ -189,7 +193,8 @@ TEST_CASE("JournalWriter: every ConversationRecord variant round-trips losslessl
   CHECK(snapshot->summary.title == "round trip");
 }
 
-TEST_CASE("JournalWriter: sessions list, active cursor moves, and errors are typed") {
+TEST_CASE(
+    "JournalWriter: sessions list, active cursor moves, and errors are typed") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
   auto writer = JournalWriter::Open(temp.path());
@@ -203,8 +208,8 @@ TEST_CASE("JournalWriter: sessions list, active cursor moves, and errors are typ
   REQUIRE(session.has_value());
   auto first = writer->Append(*session, "", UserPromptRecord{.text = "one"});
   REQUIRE(first.has_value());
-  auto second = writer->Append(*session, *first,
-                               AssistantTurnRecord{.text = "two"});
+  auto second =
+      writer->Append(*session, *first, AssistantTurnRecord{.text = "two"});
   REQUIRE(second.has_value());
 
   auto moved = writer->SetActiveCursor(*session, *first);
@@ -225,13 +230,12 @@ TEST_CASE("JournalWriter: sessions list, active cursor moves, and errors are typ
   REQUIRE(!missing_session.has_value());
   CHECK(missing_session.error().code == pike::ErrorCode::kNotFound);
 
-  auto bad_record =
-      writer->SetActiveCursor(*session, "does-not-exist");
+  auto bad_record = writer->SetActiveCursor(*session, "does-not-exist");
   REQUIRE(!bad_record.has_value());
   CHECK(bad_record.error().code == pike::ErrorCode::kNotFound);
 
-  auto bad_parent = writer->Append(*session, "missing-parent",
-                                   UserPromptRecord{.text = "x"});
+  auto bad_parent =
+      writer->Append(*session, "missing-parent", UserPromptRecord{.text = "x"});
   REQUIRE(!bad_parent.has_value());
   CHECK(bad_parent.error().code == pike::ErrorCode::kNotFound);
 }

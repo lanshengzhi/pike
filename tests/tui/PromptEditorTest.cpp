@@ -195,7 +195,8 @@ TEST_CASE("PromptEditor: layout keeps empty lines addressable") {
   CHECK(trailing.cursor_line == 1);
 }
 
-TEST_CASE("PromptEditor: wide glyphs advance the layout by their display width") {
+TEST_CASE(
+    "PromptEditor: wide glyphs advance the layout by their display width") {
   const std::string text = "\xE4\xB8\x96\xE7\x95\x8C";  // 世界
   const EditorLayout layout = LayoutEditor(text, text.size(), 40);
   REQUIRE(layout.lines.size() == 1);

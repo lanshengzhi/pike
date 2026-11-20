@@ -110,7 +110,9 @@ pike::Result<std::string> ReadFile(const char* path) {
 
 }  // namespace
 
-TEST_CASE("Architecture boundary: frontends never name JournalWriter or ConversationHistory") {
+TEST_CASE(
+    "Architecture boundary: frontends never name JournalWriter or "
+    "ConversationHistory") {
   // ADR-0004: frontends interact with pike_session ONLY through
   // SessionCommand + the Read Model stream. Session lifecycle (journal
   // open, history create/load/fork) belongs to pike_session, so frontend
@@ -143,8 +145,7 @@ TEST_CASE("Architecture boundary: frontends never name JournalWriter or Conversa
       if (first == std::string::npos) {
         continue;
       }
-      const std::string_view trimmed =
-          std::string_view{line}.substr(first);
+      const std::string_view trimmed = std::string_view{line}.substr(first);
       if (!trimmed.starts_with("#include")) {
         continue;
       }
@@ -161,7 +162,8 @@ TEST_CASE("Architecture boundary: frontends never name JournalWriter or Conversa
   CHECK(violations.empty());
 }
 
-TEST_CASE("Architecture boundary: Headless Core has no TUI/frontend dependencies") {
+TEST_CASE(
+    "Architecture boundary: Headless Core has no TUI/frontend dependencies") {
   SUBCASE("generated CMake target graph satisfies Headless Core boundaries") {
     auto content = ReadFile(PIKE_TARGET_GRAPH_PATH);
     REQUIRE(content.has_value());
@@ -174,7 +176,8 @@ TEST_CASE("Architecture boundary: Headless Core has no TUI/frontend dependencies
     CHECK(g.contains("pike_frontend_cli"));
 
     const auto status = CheckHeadlessCoreBoundaries(g);
-    const std::string status_msg = status.has_value() ? "" : status.error().Format();
+    const std::string status_msg =
+        status.has_value() ? "" : status.error().Format();
     INFO(status_msg);
     CHECK(status.has_value());
   }

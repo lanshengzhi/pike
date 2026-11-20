@@ -77,9 +77,8 @@ Result<std::string> ConversationHistory::Append(ConversationRecord record) {
   std::string id;
   if (journal_ != nullptr) {
     if (!session_committed_) {
-      PIKE_ASSIGN_OR_RETURN(
-          id, journal_->CreateSessionWithRecord(session_id_, pending_title_,
-                                                record));
+      PIKE_ASSIGN_OR_RETURN(id, journal_->CreateSessionWithRecord(
+                                    session_id_, pending_title_, record));
       session_committed_ = true;
       pending_title_.clear();
     } else {

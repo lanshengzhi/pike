@@ -95,7 +95,8 @@ TEST_CASE("OAuth loopback listener binds 127.0.0.1 on an ephemeral port") {
   CHECK(!listener->listening());
 }
 
-TEST_CASE("OAuth loopback listener captures code and state then closes immediately") {
+TEST_CASE(
+    "OAuth loopback listener captures code and state then closes immediately") {
   EventLoop loop;
   auto listener = OAuthLoopbackListener::Bind(loop);
   REQUIRE(listener.has_value());
@@ -105,8 +106,7 @@ TEST_CASE("OAuth loopback listener captures code and state then closes immediate
   Browser browser(loop);
   browser.Visit(redirect_uri + "?code=the-code-123&state=state-abc");
 
-  const auto callback =
-      listener->WaitUntil(EventLoop::Now() + 5s, "state-abc");
+  const auto callback = listener->WaitUntil(EventLoop::Now() + 5s, "state-abc");
   REQUIRE(callback.has_value());
   CHECK(callback->code == "the-code-123");
   CHECK(callback->state == "state-abc");
@@ -117,7 +117,8 @@ TEST_CASE("OAuth loopback listener captures code and state then closes immediate
   while (browser.responses.size() == 1 && !browser.responses[0].done &&
          EventLoop::Now() < deadline) {
     const OpId probe = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(5ms, [&loop, probe] { loop.Complete(probe); });
+    (void)loop.ScheduleTimerAfter(5ms,
+                                  [&loop, probe] { loop.Complete(probe); });
     REQUIRE(loop.RunUntil(probe, deadline).has_value());
   }
   REQUIRE(browser.responses[0].done);
@@ -127,9 +128,11 @@ TEST_CASE("OAuth loopback listener captures code and state then closes immediate
 
   // The listener socket is gone: a fresh connection is refused.
   Browser after(loop);
-  after.Visit("http://127.0.0.1:" + std::to_string(port) + "/callback?code=x&state=y");
+  after.Visit("http://127.0.0.1:" + std::to_string(port) +
+              "/callback?code=x&state=y");
   const OpId probe = loop.CreateOp();
-  (void)loop.ScheduleTimerAfter(500ms, [&loop, probe] { loop.Complete(probe); });
+  (void)loop.ScheduleTimerAfter(500ms,
+                                [&loop, probe] { loop.Complete(probe); });
   (void)loop.RunUntil(probe, EventLoop::Now() + 2s);
   REQUIRE(after.responses.size() == 1);
   REQUIRE(after.responses[0].done);
@@ -156,7 +159,8 @@ TEST_CASE("OAuth loopback listener answers unrelated paths and keeps waiting") {
          !(browser.responses.size() == 2 && browser.responses[0].done &&
            browser.responses[1].done)) {
     const OpId probe = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(5ms, [&loop, probe] { loop.Complete(probe); });
+    (void)loop.ScheduleTimerAfter(5ms,
+                                  [&loop, probe] { loop.Complete(probe); });
     REQUIRE(loop.RunUntil(probe, deadline).has_value());
   }
   REQUIRE(browser.responses[0].done);
@@ -183,7 +187,8 @@ TEST_CASE("OAuth loopback listener rejects a mismatched state") {
   const auto deadline = EventLoop::Now() + 5s;
   while (!browser.responses[0].done && EventLoop::Now() < deadline) {
     const OpId probe = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(5ms, [&loop, probe] { loop.Complete(probe); });
+    (void)loop.ScheduleTimerAfter(5ms,
+                                  [&loop, probe] { loop.Complete(probe); });
     REQUIRE(loop.RunUntil(probe, deadline).has_value());
   }
   REQUIRE(browser.responses[0].done);
@@ -224,7 +229,8 @@ TEST_CASE("OAuth loopback listener times out without a redirect and closes") {
   browser.Visit("http://127.0.0.1:" + std::to_string(port) +
                 "/callback?code=x&state=y");
   const OpId probe = loop.CreateOp();
-  (void)loop.ScheduleTimerAfter(300ms, [&loop, probe] { loop.Complete(probe); });
+  (void)loop.ScheduleTimerAfter(300ms,
+                                [&loop, probe] { loop.Complete(probe); });
   (void)loop.RunUntil(probe, EventLoop::Now() + 2s);
   REQUIRE(browser.responses[0].done);
   CHECK(browser.responses[0].error.code != pike::ErrorCode::kUnknown);

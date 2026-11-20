@@ -24,12 +24,14 @@ class ModelRuntime final : public ProviderAdapter {
   ModelRuntime& operator=(ModelRuntime&&) noexcept;
 
   [[nodiscard]] Result<void> Stream(const InferenceRequest& request,
-                                     EventCallback on_event) override;
+                                    EventCallback on_event) override;
   bool CancelActive() override;
   void SetSessionAffinity(std::string_view session_id) override;
-  [[nodiscard]] Result<void> ValidateModel(std::string_view model) const override;
+  [[nodiscard]] Result<void> ValidateModel(
+      std::string_view model) const override;
   [[nodiscard]] Result<void> SelectModel(std::string_view model) override;
-  [[nodiscard]] std::optional<ModelInfo> ResolveModel(std::string_view model) const override;
+  [[nodiscard]] std::optional<ModelInfo> ResolveModel(
+      std::string_view model) const override;
   [[nodiscard]] const std::vector<ModelInfo>& Models() const noexcept;
   [[nodiscard]] std::string_view ActiveModel() const noexcept;
 

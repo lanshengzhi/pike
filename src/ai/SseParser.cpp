@@ -54,7 +54,8 @@ void SseParser::DispatchLine() {
   }
 
   const auto colon = line.find(':');
-  const std::string_view field{line.data(), colon == std::string::npos ? line.size() : colon};
+  const std::string_view field{
+      line.data(), colon == std::string::npos ? line.size() : colon};
   std::string_view value{};
   if (colon != std::string::npos) {
     value = std::string_view{line}.substr(colon + 1);
@@ -73,7 +74,8 @@ void SseParser::DispatchLine() {
 }
 
 void SseParser::EmitEvent() {
-  // The data buffer joins multiple data: lines with '\n'; strip the trailing one.
+  // The data buffer joins multiple data: lines with '\n'; strip the trailing
+  // one.
   if (!data_buffer_.empty() && data_buffer_.back() == '\n') {
     data_buffer_.pop_back();
   }

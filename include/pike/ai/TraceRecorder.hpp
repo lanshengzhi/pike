@@ -79,9 +79,8 @@ class TraceRecorder {
   // Response status line and headers (redacted), followed by the verbatim
   // response byte stream. Header values are sanitized so a hostile peer
   // cannot forge SSE frames inside the comment metadata.
-  void RecordResponseStart(
-      long http_status,
-      std::span<const pike::HttpHeader> headers = {});
+  void RecordResponseStart(long http_status,
+                           std::span<const pike::HttpHeader> headers = {});
   // Response body bytes are appended verbatim (they are the replayable SSE).
   void RecordResponseBodyChunk(std::string_view bytes);
 

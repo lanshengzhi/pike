@@ -7,7 +7,9 @@
 #include <string_view>
 #include <vector>
 
-TEST_CASE("CliApp parses --version, --help, flags, options, subcommands, and errors") {
+TEST_CASE(
+    "CliApp parses --version, --help, flags, options, subcommands, and "
+    "errors") {
   SUBCASE("--version and -v return version output") {
     auto app = pike::cli::MakeDefaultPikeCli();
     const std::array<std::string_view, 2> args{"pike", "--version"};
@@ -39,15 +41,16 @@ TEST_CASE("CliApp parses --version, --help, flags, options, subcommands, and err
     bool print_mode = false;
     std::string model;
     std::vector<std::string> positionals;
-    app.AddFlag("--print", "-p", "Run in non-interactive print mode", &print_mode);
+    app.AddFlag("--print", "-p", "Run in non-interactive print mode",
+                &print_mode);
     app.AddOption("--model", "-m", "MODEL", "Model identifier", &model);
     app.SetPositionalTarget("PROMPT", "Prompt text", &positionals);
     auto& sessions = app.AddSubcommand("sessions", "Manage sessions");
     bool json = false;
     sessions.AddFlag("--json", "", "JSON output", &json);
 
-    const std::array<std::string_view, 5> args{
-        "pike", "-p", "--model=gpt-5", "hello", "world"};
+    const std::array<std::string_view, 5> args{"pike", "-p", "--model=gpt-5",
+                                               "hello", "world"};
     auto res = app.Parse(args);
     REQUIRE(res.has_value());
     if (!res.has_value()) {
@@ -62,7 +65,8 @@ TEST_CASE("CliApp parses --version, --help, flags, options, subcommands, and err
       CHECK(positionals[1] == "world");
     }
 
-    const std::array<std::string_view, 3> sub_args{"pike", "sessions", "--json"};
+    const std::array<std::string_view, 3> sub_args{"pike", "sessions",
+                                                   "--json"};
     auto sub_res = app.Parse(sub_args);
     REQUIRE(sub_res.has_value());
     CHECK(sub_res->action == pike::cli::CliParseAction::kRun);
@@ -77,8 +81,8 @@ TEST_CASE("CliApp parses --version, --help, flags, options, subcommands, and err
     app.AddFlag("--print", "-p", "Print mode", &print_mode);
     app.SetPositionalTarget("prompt", "Prompt text", &positionals);
 
-    const std::array<std::string_view, 6> args{
-        "pike", "--print", "first", "--", "-second", "third"};
+    const std::array<std::string_view, 6> args{"pike", "--print", "first",
+                                               "--",   "-second", "third"};
     auto res = app.Parse(args);
     REQUIRE(res.has_value());
     CHECK(print_mode == true);
@@ -88,9 +92,11 @@ TEST_CASE("CliApp parses --version, --help, flags, options, subcommands, and err
     CHECK(positionals[2] == "third");
   }
 
-  SUBCASE("unknown flag and missing option value return InvalidArgument error") {
+  SUBCASE(
+      "unknown flag and missing option value return InvalidArgument error") {
     auto app = pike::cli::MakeDefaultPikeCli();
-    const std::array<std::string_view, 2> unknown_args{"pike", "--does-not-exist"};
+    const std::array<std::string_view, 2> unknown_args{"pike",
+                                                       "--does-not-exist"};
     auto res = app.Parse(unknown_args);
     REQUIRE(!res.has_value());
     CHECK(res.error().code == pike::ErrorCode::kInvalidArgument);

@@ -139,25 +139,27 @@ class ErrorBuilder {
 #define PIKE_CONCAT_IMPL(a, b) a##b
 #define PIKE_CONCAT(a, b) PIKE_CONCAT_IMPL(a, b)
 
-#define PIKE_TRY(expr)                                                          \
-  do {                                                                          \
-    auto PIKE_CONCAT(_pike_try_res_, __LINE__) = (expr);                        \
-    if (!PIKE_CONCAT(_pike_try_res_, __LINE__).has_value()) {                   \
-      auto PIKE_CONCAT(_pike_try_err_, __LINE__) =                              \
-          std::move(PIKE_CONCAT(_pike_try_res_, __LINE__)).error();             \
-      PIKE_CONCAT(_pike_try_err_, __LINE__).PushFrame(                          \
-          std::source_location::current());                                     \
-      return std::unexpected(std::move(PIKE_CONCAT(_pike_try_err_, __LINE__))); \
-    }                                                                           \
+#define PIKE_TRY(expr)                                              \
+  do {                                                              \
+    auto PIKE_CONCAT(_pike_try_res_, __LINE__) = (expr);            \
+    if (!PIKE_CONCAT(_pike_try_res_, __LINE__).has_value()) {       \
+      auto PIKE_CONCAT(_pike_try_err_, __LINE__) =                  \
+          std::move(PIKE_CONCAT(_pike_try_res_, __LINE__)).error(); \
+      PIKE_CONCAT(_pike_try_err_, __LINE__)                         \
+          .PushFrame(std::source_location::current());              \
+      return std::unexpected(                                       \
+          std::move(PIKE_CONCAT(_pike_try_err_, __LINE__)));        \
+    }                                                               \
   } while (false)
 
-#define PIKE_ASSIGN_OR_RETURN(lhs, ...)                                         \
-  auto PIKE_CONCAT(_pike_assign_res_, __LINE__) = (__VA_ARGS__);                \
-  if (!PIKE_CONCAT(_pike_assign_res_, __LINE__).has_value()) {                  \
-    auto PIKE_CONCAT(_pike_assign_err_, __LINE__) =                             \
-        std::move(PIKE_CONCAT(_pike_assign_res_, __LINE__)).error();            \
-    PIKE_CONCAT(_pike_assign_err_, __LINE__).PushFrame(                         \
-        std::source_location::current());                                       \
-    return std::unexpected(std::move(PIKE_CONCAT(_pike_assign_err_, __LINE__)));\
-  }                                                                             \
+#define PIKE_ASSIGN_OR_RETURN(lhs, ...)                              \
+  auto PIKE_CONCAT(_pike_assign_res_, __LINE__) = (__VA_ARGS__);     \
+  if (!PIKE_CONCAT(_pike_assign_res_, __LINE__).has_value()) {       \
+    auto PIKE_CONCAT(_pike_assign_err_, __LINE__) =                  \
+        std::move(PIKE_CONCAT(_pike_assign_res_, __LINE__)).error(); \
+    PIKE_CONCAT(_pike_assign_err_, __LINE__)                         \
+        .PushFrame(std::source_location::current());                 \
+    return std::unexpected(                                          \
+        std::move(PIKE_CONCAT(_pike_assign_err_, __LINE__)));        \
+  }                                                                  \
   lhs = std::move(PIKE_CONCAT(_pike_assign_res_, __LINE__)).value()

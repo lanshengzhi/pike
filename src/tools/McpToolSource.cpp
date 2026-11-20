@@ -8,7 +8,8 @@
 
 namespace pike::tools {
 
-std::string McpQualifiedToolName(std::string_view server, std::string_view tool) {
+std::string McpQualifiedToolName(std::string_view server,
+                                 std::string_view tool) {
   std::string name = "mcp__";
   name.append(server);
   name.append("__");
@@ -28,9 +29,9 @@ Status RegisterMcpTools(ToolPipeline& pipeline, McpToolSource& source) {
   for (const McpToolDescriptor& tool : source.Tools()) {
     names.push_back(McpQualifiedToolName(server, tool.name));
     if (pipeline.HasTool(names.back())) {
-      return Fail(ErrorCode::kAlreadyExists,
-                  "MCP tool '" + names.back() +
-                      "' conflicts with an existing tool");
+      return Fail(
+          ErrorCode::kAlreadyExists,
+          "MCP tool '" + names.back() + "' conflicts with an existing tool");
     }
   }
   for (std::size_t index = 0; index < source.Tools().size(); ++index) {
@@ -43,9 +44,8 @@ Status RegisterMcpTools(ToolPipeline& pipeline, McpToolSource& source) {
         .parameters_json = tool.input_schema_json,
     };
     dynamic.handler =
-        [&source, tool_name = tool.name,
-         server_name = server](const ToolCallRequest& request)
-        -> pike::Result<std::string> {
+        [&source, tool_name = tool.name, server_name = server](
+            const ToolCallRequest& request) -> pike::Result<std::string> {
       auto result = source.CallTool(tool_name, request.arguments);
       if (!result.has_value()) {
         auto error = result.error();

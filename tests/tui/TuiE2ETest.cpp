@@ -42,7 +42,8 @@ class TempDir {
 void WriteFile(const std::string& path, const std::string& content) {
   std::FILE* file = std::fopen(path.c_str(), "wb");
   REQUIRE(file != nullptr);
-  REQUIRE(std::fwrite(content.data(), 1, content.size(), file) == content.size());
+  REQUIRE(std::fwrite(content.data(), 1, content.size(), file) ==
+          content.size());
   REQUIRE(std::fclose(file) == 0);
 }
 
@@ -77,23 +78,34 @@ std::string MakeTurnSse(const std::string& text,
                         const std::string& finish_reason) {
   std::string sse =
       "data: {\"id\":\"chatcmpl-tui\",\"object\":\"chat.completion.chunk\","
-      "\"created\":1737000000,\"model\":\"mock-model\",\"choices\":[{\"index\":0,"
-      "\"delta\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":null}]}\n\n";
+      "\"created\":1737000000,\"model\":\"mock-model\",\"choices\":[{\"index\":"
+      "0,"
+      "\"delta\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":"
+      "null}]}\n\n";
   if (!text.empty()) {
-    sse += "data: {\"id\":\"chatcmpl-tui\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
-           JsonEscape(text) + "\"},\"finish_reason\":null}]}\n\n";
+    sse +=
+        "data: "
+        "{\"id\":\"chatcmpl-tui\",\"choices\":[{\"index\":0,\"delta\":{"
+        "\"content\":\"" +
+        JsonEscape(text) + "\"},\"finish_reason\":null}]}\n\n";
   }
   for (std::size_t i = 0; i < calls.size(); ++i) {
     const ScriptedToolCall& call = calls[i];
-    sse += "data: {\"id\":\"chatcmpl-tui\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{" +
-           std::string{"\"index\":"} + std::to_string(i) +
-           ",\"id\":\"" + call.id +
-           "\",\"type\":\"function\",\"function\":{\"name\":\"" + call.name +
-           "\",\"arguments\":\"" + JsonEscape(call.arguments) + "\"}}]},\"finish_reason\":null}]}\n\n";
+    sse +=
+        "data: "
+        "{\"id\":\"chatcmpl-tui\",\"choices\":[{\"index\":0,\"delta\":{\"tool_"
+        "calls\":[{" +
+        std::string{"\"index\":"} + std::to_string(i) + ",\"id\":\"" + call.id +
+        "\",\"type\":\"function\",\"function\":{\"name\":\"" + call.name +
+        "\",\"arguments\":\"" + JsonEscape(call.arguments) +
+        "\"}}]},\"finish_reason\":null}]}\n\n";
   }
   sse += "data: [DONE]\n\n";
-  sse += "data: {\"id\":\"chatcmpl-tui\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" +
-         finish_reason + "\"}]}\n\n";
+  sse +=
+      "data: "
+      "{\"id\":\"chatcmpl-tui\",\"choices\":[{\"index\":0,\"delta\":{},"
+      "\"finish_reason\":\"" +
+      finish_reason + "\"}]}\n\n";
   return sse;
 }
 
@@ -111,7 +123,8 @@ constexpr const char* kNoAltScreen = "\x1b[?1049h";
 
 }  // namespace
 
-TEST_CASE("TUI E2E: a PTY launches the main-screen UI and restores the terminal") {
+TEST_CASE(
+    "TUI E2E: a PTY launches the main-screen UI and restores the terminal") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process = PtyProcess::Spawn({}, TuiEnv(config));
   REQUIRE(process.has_value());
@@ -127,7 +140,8 @@ TEST_CASE("TUI E2E: a PTY launches the main-screen UI and restores the terminal"
   CHECK(process->output().find("\x1b[0m") != std::string::npos);
 }
 
-TEST_CASE("TUI E2E: multi-turn prompts commit prompt and assistant blocks once") {
+TEST_CASE(
+    "TUI E2E: multi-turn prompts commit prompt and assistant blocks once") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process = PtyProcess::Spawn({}, TuiEnv(config));
   REQUIRE(process.has_value());
@@ -156,12 +170,13 @@ TEST_CASE("TUI E2E: live tool cards render tail previews into scrollback") {
   REQUIRE(!workspace.Path().empty());
   REQUIRE(!script_dir.Path().empty());
   WriteFile(workspace.Path() + "/note.txt", "hello from the tool\n");
-  WriteFile(script_dir.Path() + "/turn-0.sse",
-            MakeTurnSse("Reading the note.",
-                        {ScriptedToolCall{.id = "call_read",
-                                          .name = "read",
-                                          .arguments = R"({"path":"note.txt"})"}},
-                        "tool_calls"));
+  WriteFile(
+      script_dir.Path() + "/turn-0.sse",
+      MakeTurnSse("Reading the note.",
+                  {ScriptedToolCall{.id = "call_read",
+                                    .name = "read",
+                                    .arguments = R"({"path":"note.txt"})"}},
+                  "tool_calls"));
   WriteFile(script_dir.Path() + "/turn-1.sse",
             MakeTurnSse("Tool result received.", {}, "stop"));
 
@@ -183,7 +198,8 @@ TEST_CASE("TUI E2E: live tool cards render tail previews into scrollback") {
   CHECK(process->exit_code() == 0);
 }
 
-TEST_CASE("TUI E2E: slash commands and !bash dispatch without blocking the reactor") {
+TEST_CASE(
+    "TUI E2E: slash commands and !bash dispatch without blocking the reactor") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process = PtyProcess::Spawn({}, TuiEnv(config));
   REQUIRE(process.has_value());
@@ -223,12 +239,13 @@ TEST_CASE("TUI E2E: Enter steers and Alt+Enter queues follow-up work") {
   TempDir script_dir{"/tmp/pike-tui-script-XXXXXX"};
   REQUIRE(!workspace.Path().empty());
   REQUIRE(!script_dir.Path().empty());
-  WriteFile(script_dir.Path() + "/turn-0.sse",
-            MakeTurnSse("running tools",
-                        {ScriptedToolCall{.id = "call_wait",
-                                          .name = "bash",
-                                          .arguments = R"({"command":"sleep 1"})"}},
-                        "tool_calls"));
+  WriteFile(
+      script_dir.Path() + "/turn-0.sse",
+      MakeTurnSse("running tools",
+                  {ScriptedToolCall{.id = "call_wait",
+                                    .name = "bash",
+                                    .arguments = R"({"command":"sleep 1"})"}},
+                  "tool_calls"));
   WriteFile(script_dir.Path() + "/turn-1.sse",
             MakeTurnSse("steered answer", {}, "stop"));
   WriteFile(script_dir.Path() + "/turn-2.sse",
@@ -265,12 +282,13 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
   TempDir script_dir{"/tmp/pike-tui-script-XXXXXX"};
   REQUIRE(!workspace.Path().empty());
   REQUIRE(!script_dir.Path().empty());
-  WriteFile(script_dir.Path() + "/turn-0.sse",
-            MakeTurnSse("",
-                        {ScriptedToolCall{.id = "call_slow",
-                                          .name = "bash",
-                                          .arguments = R"({"command":"sleep 10"})"}},
-                        "tool_calls"));
+  WriteFile(
+      script_dir.Path() + "/turn-0.sse",
+      MakeTurnSse("",
+                  {ScriptedToolCall{.id = "call_slow",
+                                    .name = "bash",
+                                    .arguments = R"({"command":"sleep 10"})"}},
+                  "tool_calls"));
   WriteFile(script_dir.Path() + "/turn-1.sse",
             MakeTurnSse("should not arrive", {}, "stop"));
 
@@ -297,8 +315,8 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
   CHECK(process->exit_code() == 0);
 }
 
-
-TEST_CASE("TUI E2E: a failed run still commits its finalized prompt and error") {
+TEST_CASE(
+    "TUI E2E: a failed run still commits its finalized prompt and error") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process = PtyProcess::Spawn(
       {}, {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=RateLimited:mock rate limit",
@@ -317,7 +335,6 @@ TEST_CASE("TUI E2E: a failed run still commits its finalized prompt and error") 
   CHECK(process->exit_code() == 0);
 }
 
-
 TEST_CASE("TUI E2E: --resume restores committed history into scrollback") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   TempDir data{"/tmp/pike-tui-data-XXXXXX"};
@@ -325,8 +342,7 @@ TEST_CASE("TUI E2E: --resume restores committed history into scrollback") {
   std::vector<std::string> base_env = TuiEnv(config);
   base_env.push_back("PIKE_SESSION_DB=" + db);
 
-  const RunResult printed =
-      RunPike({"--print", "remember this"}, base_env);
+  const RunResult printed = RunPike({"--print", "remember this"}, base_env);
   REQUIRE(printed.exit_code == 0);
 
   const RunResult sessions = RunPike({"sessions"}, base_env);
@@ -339,8 +355,7 @@ TEST_CASE("TUI E2E: --resume restores committed history into scrollback") {
   const std::string session_id = first_row.substr(0, id_end);
   REQUIRE(!session_id.empty());
 
-  auto process =
-      PtyProcess::Spawn({"--resume", session_id}, base_env);
+  auto process = PtyProcess::Spawn({"--resume", session_id}, base_env);
   REQUIRE(process.has_value());
   CHECK(process->WaitFor("you> ", 5000));
   CHECK(process->WaitFor("assistant> ", 5000));
@@ -351,7 +366,8 @@ TEST_CASE("TUI E2E: --resume restores committed history into scrollback") {
   CHECK(process->exit_code() == 0);
 }
 
-TEST_CASE("TUI E2E: Ctrl+J and Shift+Enter insert newlines and Enter submits once") {
+TEST_CASE(
+    "TUI E2E: Ctrl+J and Shift+Enter insert newlines and Enter submits once") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process = PtyProcess::Spawn({}, TuiEnv(config));
   REQUIRE(process.has_value());
@@ -429,7 +445,9 @@ TEST_CASE("TUI E2E: Up recalls history and Down restores the draft") {
   CHECK(process->exit_code() == 0);
 }
 
-TEST_CASE("TUI E2E: slash and @path completion accept with Enter without submitting") {
+TEST_CASE(
+    "TUI E2E: slash and @path completion accept with Enter without "
+    "submitting") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   TempDir workspace{"/tmp/pike-tui-workspace-XXXXXX"};
   REQUIRE(!workspace.Path().empty());
@@ -514,7 +532,8 @@ TEST_CASE("TUI E2E: resize keeps the caret line visible in a long prompt") {
   CHECK(process->exit_code() == 0);
 }
 
-TEST_CASE("TUI E2E: a non-TTY default invocation keeps the print/help surface") {
+TEST_CASE(
+    "TUI E2E: a non-TTY default invocation keeps the print/help surface") {
   const RunResult result = RunPike({}, {"PIKE_PROVIDER=mock"});
   CHECK(result.exit_code == 0);
   CHECK(result.stdout_text.find("Usage:") != std::string::npos);

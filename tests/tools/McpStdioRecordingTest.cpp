@@ -116,7 +116,8 @@ bool HasLine(const std::vector<std::string>& lines, std::string_view needle) {
 // stderr pipe is captured before diagnostics assertions.
 void PumpLoop(pike::EventLoop& loop, std::chrono::milliseconds window = 5ms) {
   const pike::OpId probe = loop.CreateOp();
-  (void)loop.ScheduleTimerAfter(window, [&loop, probe] { loop.Complete(probe); });
+  (void)loop.ScheduleTimerAfter(window,
+                                [&loop, probe] { loop.Complete(probe); });
   REQUIRE(loop.RunUntil(probe, pike::EventLoop::Now() + 2s).has_value());
 }
 
@@ -128,7 +129,9 @@ std::vector<McpRecordedFrame> ReadRecording(const std::string& path) {
 
 }  // namespace
 
-TEST_CASE("McpStdioRecorder writes byte-faithful JSONL with non-decreasing timestamps") {
+TEST_CASE(
+    "McpStdioRecorder writes byte-faithful JSONL with non-decreasing "
+    "timestamps") {
   TempDir dir;
   McpStdioRecorder recorder;
   CHECK(!recorder.active());
@@ -143,7 +146,8 @@ TEST_CASE("McpStdioRecorder writes byte-faithful JSONL with non-decreasing times
   // Quotes, backslashes, and JSON escapes must survive the JSONL embedding.
   recorder.RecordFrame(
       R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"text":"quote \" and backslash \\ tab \t"}})");
-  recorder.RecordFrame(R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
+  recorder.RecordFrame(
+      R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
   // A raw control byte is \u-escaped and still round-trips byte-for-byte.
   recorder.RecordFrame(std::string{"raw control \x01 byte"});
   recorder.Stop();
@@ -153,9 +157,11 @@ TEST_CASE("McpStdioRecorder writes byte-faithful JSONL with non-decreasing times
   const std::vector<McpRecordedFrame> frames =
       ReadRecording(dir.Path() + "/unit.jsonl");
   REQUIRE(frames.size() == 3);
-  CHECK(frames[0].msg ==
-        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"text":"quote \" and backslash \\ tab \t"}})");
-  CHECK(frames[1].msg == R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
+  CHECK(
+      frames[0].msg ==
+      R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"text":"quote \" and backslash \\ tab \t"}})");
+  CHECK(frames[1].msg ==
+        R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
   CHECK(frames[2].msg == std::string{"raw control \x01 byte"});
   CHECK(frames[0].ts >= 0);
   for (std::size_t i = 1; i < frames.size(); ++i) {
@@ -191,16 +197,20 @@ TEST_CASE("McpStdioRecorder degrades on an unopenable path") {
 
   // A later successful Start recovers: the sticky error is cleared.
   REQUIRE(recorder.Start(dir.Path() + "/again.jsonl").has_value());
-  recorder.RecordFrame(R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
+  recorder.RecordFrame(
+      R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
   recorder.Stop();
   CHECK(recorder.status().has_value());
   const std::vector<McpRecordedFrame> frames =
       ReadRecording(dir.Path() + "/again.jsonl");
   REQUIRE(frames.size() == 1);
-  CHECK(frames[0].msg == R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
+  CHECK(frames[0].msg ==
+        R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
 }
 
-TEST_CASE("ReadMcpRecording parses the recording format without interpreting frames") {
+TEST_CASE(
+    "ReadMcpRecording parses the recording format without interpreting "
+    "frames") {
   // An empty recording is zero frames, not an error.
   const auto empty = pike::tools::ReadMcpRecording("");
   REQUIRE(empty.has_value());
@@ -208,9 +218,11 @@ TEST_CASE("ReadMcpRecording parses the recording format without interpreting fra
 
   // Blank lines are tolerated; the reader stays at the recording-format
   // level: "msg" need not be JSON-RPC at all (it never interprets payloads).
-  const auto parsed = pike::tools::ReadMcpRecording(
-      R"({"ts":0,"msg":"not json-rpc at all"})" "\n\n"
-      R"({"ts":3,"msg":"{\"jsonrpc\":\"2.0\"}"})" "\n");
+  const auto parsed =
+      pike::tools::ReadMcpRecording(R"({"ts":0,"msg":"not json-rpc at all"})"
+                                    "\n\n"
+                                    R"({"ts":3,"msg":"{\"jsonrpc\":\"2.0\"}"})"
+                                    "\n");
   REQUIRE(parsed.has_value());
   REQUIRE(parsed->size() == 2);
   CHECK((*parsed)[0].ts == 0);
@@ -218,11 +230,13 @@ TEST_CASE("ReadMcpRecording parses the recording format without interpreting fra
   CHECK((*parsed)[1].ts == 3);
   CHECK((*parsed)[1].msg == R"({"jsonrpc":"2.0"})");
 
-  for (const std::string_view bad :
-       {"not json\n",
-        R"({"ts":-1,"msg":"x"})" "\n",   // negative ts
-        R"({"msg":"x"})" "\n",           // missing ts
-        R"({"ts":5})" "\n"}) {           // missing msg
+  for (const std::string_view bad : {"not json\n",
+                                     R"({"ts":-1,"msg":"x"})"
+                                     "\n",  // negative ts
+                                     R"({"msg":"x"})"
+                                     "\n",  // missing ts
+                                     R"({"ts":5})"
+                                     "\n"}) {  // missing msg
     CAPTURE(bad);
     const auto result = pike::tools::ReadMcpRecording(bad);
     REQUIRE(!result.has_value());
@@ -230,7 +244,9 @@ TEST_CASE("ReadMcpRecording parses the recording format without interpreting fra
   }
 }
 
-TEST_CASE("MCP stdio recording captures every framed client->server message in order") {
+TEST_CASE(
+    "MCP stdio recording captures every framed client->server message in "
+    "order") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   TempDir dir;
@@ -243,8 +259,8 @@ TEST_CASE("MCP stdio recording captures every framed client->server message in o
   REQUIRE(echoed.has_value());
   // Arguments carrying JSON escapes must survive the double embedding
   // (frame -> JSONL string) byte-for-byte.
-  const auto tricky = client.CallTool(
-      "echo", R"({"text":"quote \" backslash \\ end"})");
+  const auto tricky =
+      client.CallTool("echo", R"({"text":"quote \" backslash \\ end"})");
   REQUIRE(tricky.has_value());
   client.Stop();
 
@@ -253,15 +269,18 @@ TEST_CASE("MCP stdio recording captures every framed client->server message in o
   // Byte-faithful to what crossed the pipe: the literals are the client
   // encoder's exact output, duplicated here as an independent source of
   // truth (the FakeMcpServer discipline).
-  CHECK(frames[0].msg ==
-        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":"0.1.0"}}})");
+  CHECK(
+      frames[0].msg ==
+      R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":"0.1.0"}}})");
   CHECK(frames[1].msg ==
         R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
   CHECK(frames[2].msg == R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
-  CHECK(frames[3].msg ==
-        R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}})");
-  CHECK(frames[4].msg ==
-        R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"text":"quote \" backslash \\ end"}}})");
+  CHECK(
+      frames[3].msg ==
+      R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}})");
+  CHECK(
+      frames[4].msg ==
+      R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"text":"quote \" backslash \\ end"}}})");
   // Milliseconds since session start, monotonically non-decreasing.
   CHECK(frames[0].ts >= 0);
   for (std::size_t i = 1; i < frames.size(); ++i) {
@@ -283,7 +302,9 @@ TEST_CASE("MCP stdio recording captures every framed client->server message in o
   CHECK(first->id == "1");
 }
 
-TEST_CASE("MCP stdio recording captures a request even when the server never answers") {
+TEST_CASE(
+    "MCP stdio recording captures a request even when the server never "
+    "answers") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   TempDir dir;
@@ -312,7 +333,8 @@ TEST_CASE("MCP stdio recording captures a request even when the server never ans
   }
 }
 
-TEST_CASE("MCP stdio recording is disabled by default with no file side effects") {
+TEST_CASE(
+    "MCP stdio recording is disabled by default with no file side effects") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   TempDir dir;
@@ -352,12 +374,13 @@ TEST_CASE("MCP stdio recording failures degrade without breaking the session") {
   client.Stop();
 }
 
-TEST_CASE("A replayed transcript that no longer matches the client fails loudly") {
+TEST_CASE(
+    "A replayed transcript that no longer matches the client fails loudly") {
   // Corrupt one frame of the checked-in transcript: a client whose wire
   // behavior drifted from the recording must fail the replay, not pass it
   // silently. This is the signal that makes a recording a regression net.
-  std::string transcript = ReadFile(
-      FixturePath("recorded_client_transcript.jsonl"));
+  std::string transcript =
+      ReadFile(FixturePath("recorded_client_transcript.jsonl"));
   // The recorded tools/list id, frame 3 of 4, still escaped inside the
   // JSONL "msg" string. Drift it to an id no client would ever send.
   const std::string needle = R"x(\"id\":2)x";
@@ -389,8 +412,10 @@ TEST_CASE("A recorded MCP stdio transcript replays without a live server") {
   // The checked-in transcript pins what the client sends during a full
   // session: initialize -> notifications/initialized -> tools/list ->
   // tools/call. It must itself parse as a recording.
-  const std::string transcript_path = FixturePath("recorded_client_transcript.jsonl");
-  const std::vector<McpRecordedFrame> transcript = ReadRecording(transcript_path);
+  const std::string transcript_path =
+      FixturePath("recorded_client_transcript.jsonl");
+  const std::vector<McpRecordedFrame> transcript =
+      ReadRecording(transcript_path);
   REQUIRE(transcript.size() == 4);
   const std::string_view expected_methods[] = {
       "initialize", "notifications/initialized", "tools/list", "tools/call"};

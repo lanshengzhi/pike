@@ -48,8 +48,8 @@ Error&& Error::PushFrame(std::source_location loc, std::string ctx) && {
 }
 
 std::string Error::Format() const {
-  std::string out =
-      std::format("Error[{}] (sys_or_http={}", ErrorCodeName(code), sys_or_http_code);
+  std::string out = std::format("Error[{}] (sys_or_http={}",
+                                ErrorCodeName(code), sys_or_http_code);
   if (retry_after_ms > 0) {
     out += std::format(", retry_after_ms={}", retry_after_ms);
   }
@@ -78,7 +78,8 @@ Error MakeError(ErrorCode code, std::string message, std::source_location loc) {
   return err;
 }
 
-ErrorBuilder Fail(ErrorCode code, std::string message, std::source_location loc) {
+ErrorBuilder Fail(ErrorCode code, std::string message,
+                  std::source_location loc) {
   return ErrorBuilder(MakeError(code, std::move(message), loc));
 }
 

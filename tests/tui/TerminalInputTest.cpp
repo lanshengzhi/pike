@@ -130,8 +130,7 @@ TEST_CASE("TerminalInput: Enter submits while newline keys insert") {
 TEST_CASE("TerminalInput: Alt+Enter is a distinct key for follow-up queuing") {
   TerminalInputParser parser;
   CHECK(Keys(parser.Feed("\x1b[13;3u")) == std::vector<Key>{Key::kAltEnter});
-  CHECK(Keys(parser.Feed("\x1b[27;3;13~")) ==
-        std::vector<Key>{Key::kAltEnter});
+  CHECK(Keys(parser.Feed("\x1b[27;3;13~")) == std::vector<Key>{Key::kAltEnter});
 }
 
 TEST_CASE("TerminalInput: text, newline and submit in one chunk stay ordered") {
@@ -241,7 +240,8 @@ TEST_CASE("TerminalInput: text and line keys are invariant under every split") {
   CHECK(FeedInChunks(doc, doc.size()) == expected);
 }
 
-TEST_CASE("TerminalInput: a chunk boundary right after ESC degrades to Escape") {
+TEST_CASE(
+    "TerminalInput: a chunk boundary right after ESC degrades to Escape") {
   // Documented trade-off: a lone ESC at the end of a read is reported
   // immediately so Escape cancels overlays without waiting for a timeout.
   // Consequence: an escape sequence is only recognized when at least the byte
@@ -268,10 +268,10 @@ TEST_CASE("TerminalInput: a chunk boundary right after ESC degrades to Escape") 
 
 TEST_CASE("TerminalInput: UTF-8 code points are held until complete") {
   const std::vector<std::string> code_points{
-      "a",                  // 1 byte
-      "\xC3\xA9",           // 2 bytes, é
-      "\xE4\xB8\x96",       // 3 bytes, 世
-      "\xF0\x9F\x8E\x89",   // 4 bytes, 🎉
+      "a",                 // 1 byte
+      "\xC3\xA9",          // 2 bytes, é
+      "\xE4\xB8\x96",      // 3 bytes, 世
+      "\xF0\x9F\x8E\x89",  // 4 bytes, 🎉
   };
   for (const std::string& code_point : code_points) {
     CAPTURE(code_point.size());
@@ -313,8 +313,12 @@ TEST_CASE("TerminalInput: malformed UTF-8 is forwarded and never stalls") {
     // The parser splits framing, it does not validate UTF-8: an overlong
     // sequence still advances one code point (and never swallows the next).
     TerminalInputParser parser;
-    const std::vector<InputEvent> events = parser.Feed("\xC0\x80" "x");
-    CHECK(TextOf(events) == "\xC0\x80" "x");
+    const std::vector<InputEvent> events = parser.Feed(
+        "\xC0\x80"
+        "x");
+    CHECK(TextOf(events) ==
+          "\xC0\x80"
+          "x");
   }
 
   SUBCASE("a stray continuation byte is forwarded") {
@@ -329,7 +333,9 @@ TEST_CASE("TerminalInput: malformed UTF-8 is forwarded and never stalls") {
     CHECK(parser.Feed("\xE4\xB8").empty());
     // 'A' is not a continuation byte, so the incomplete lead and the orphaned
     // continuation are emitted rather than buffered forever.
-    CHECK(TextOf(parser.Feed("A")) == "\xE4\xB8" "A");
+    CHECK(TextOf(parser.Feed("A")) ==
+          "\xE4\xB8"
+          "A");
   }
 
   SUBCASE("a lead byte followed by garbage keeps the garbage") {
@@ -425,7 +431,9 @@ TEST_CASE("TerminalInput: Enter, Ctrl+J and CRLF semantics") {
   }
 }
 
-TEST_CASE("TerminalInput: the ESC CR shift+enter mapping applies only within one read") {
+TEST_CASE(
+    "TerminalInput: the ESC CR shift+enter mapping applies only within one "
+    "read") {
   SUBCASE("ESC CR in one read is a line break") {
     // Kitty's "map shift+enter send_text all \e\r" form.
     TerminalInputParser parser;
@@ -489,7 +497,8 @@ TEST_CASE("TerminalInput: the ESC CR shift+enter mapping applies only within one
   }
 }
 
-TEST_CASE("TerminalInput: unsupported Enter encodings are swallowed, never typed") {
+TEST_CASE(
+    "TerminalInput: unsupported Enter encodings are swallowed, never typed") {
   SUBCASE("CSI-u modifiers other than Shift/Alt produce no event") {
     // Ctrl+Shift+Enter (5) is not bound: it must not fall through as text or
     // as a submit, so a frontend cannot accidentally submit.
@@ -502,8 +511,7 @@ TEST_CASE("TerminalInput: unsupported Enter encodings are swallowed, never typed
   SUBCASE("Shift+Enter and Alt+Enter stay distinct keys") {
     TerminalInputParser parser;
     CHECK(Keys(parser.Feed("\x1b[13;2u")) == std::vector<Key>{Key::kNewline});
-    CHECK(Keys(parser.Feed("\x1b[13;3u")) ==
-          std::vector<Key>{Key::kAltEnter});
+    CHECK(Keys(parser.Feed("\x1b[13;3u")) == std::vector<Key>{Key::kAltEnter});
     CHECK(Keys(parser.Feed("\x1b[27;2;13~")) ==
           std::vector<Key>{Key::kNewline});
     CHECK(Keys(parser.Feed("\x1b[27;3;13~")) ==
@@ -511,11 +519,14 @@ TEST_CASE("TerminalInput: unsupported Enter encodings are swallowed, never typed
   }
 }
 
-TEST_CASE("TerminalInput: NUL and unmapped control bytes are dropped, not typed") {
+TEST_CASE(
+    "TerminalInput: NUL and unmapped control bytes are dropped, not typed") {
   SUBCASE("NUL splits surrounding text and is not forwarded") {
     TerminalInputParser parser;
     const std::vector<InputEvent> events =
-        parser.Feed(std::string_view{"a\x00" "b", 3});
+        parser.Feed(std::string_view{"a\x00"
+                                     "b",
+                                     3});
     REQUIRE(events.size() == 2);
     CHECK(events[0].text == "a");
     CHECK(events[1].text == "b");

@@ -105,18 +105,17 @@ bool LooksLikeIllegalReturn(std::string_view text) {
 }
 
 pike::Status TimeoutStatus(const RunState& state) {
-  return pike::Fail(
-      pike::ErrorCode::kSandboxTimeout,
-      "codemode: wall-clock deadline exceeded after " +
-          std::to_string(state.budget.count()) + "ms; script interrupted");
+  return pike::Fail(pike::ErrorCode::kSandboxTimeout,
+                    "codemode: wall-clock deadline exceeded after " +
+                        std::to_string(state.budget.count()) +
+                        "ms; script interrupted");
 }
 
 pike::Status MemoryStatus(const CodemodeSandboxConfig& config) {
-  return pike::Fail(
-      pike::ErrorCode::kSandboxMemoryLimit,
-      "codemode: memory limit of " +
-          std::to_string(config.memory_limit_bytes) +
-          " bytes exceeded; script terminated");
+  return pike::Fail(pike::ErrorCode::kSandboxMemoryLimit,
+                    "codemode: memory limit of " +
+                        std::to_string(config.memory_limit_bytes) +
+                        " bytes exceeded; script terminated");
 }
 
 // Converts an owned JS reason/exception value into a structured Status.
@@ -188,8 +187,8 @@ JSValue MakeHostError(JSContext* ctx, const CodemodeHostOutcome& outcome) {
     return error;
   }
   const std::string message =
-      "Error[" + std::string{pike::ErrorCodeName(outcome.error.code)} + "]: " +
-      outcome.error.message;
+      "Error[" + std::string{pike::ErrorCodeName(outcome.error.code)} +
+      "]: " + outcome.error.message;
   (void)JS_SetPropertyStr(ctx, error, "name",
                           JS_NewString(ctx, "SandboxToolError"));
   (void)JS_SetPropertyStr(ctx, error, "message",
@@ -230,7 +229,8 @@ JSValue HostToolCall(JSContext* ctx, JSValueConst /*this_val*/, int argc,
   } else {
     if (argc < 2 || !JS_IsString(argv[0])) {
       return MakeRejectedPromise(
-          ctx, JS_NewString(ctx, "tools.call expects a tool name and argument object"));
+          ctx, JS_NewString(
+                   ctx, "tools.call expects a tool name and argument object"));
     }
     name = JsValueToString(ctx, argv[0]);
     argument = argv[1];
@@ -239,13 +239,14 @@ JSValue HostToolCall(JSContext* ctx, JSValueConst /*this_val*/, int argc,
   JSValue encoded = JS_JSONStringify(ctx, argument, JS_UNDEFINED, JS_UNDEFINED);
   if (JS_IsException(encoded)) {
     const std::string text = TakeExceptionText(ctx);
-    return MakeRejectedPromise(
-        ctx, JS_NewStringLen(ctx, text.data(), text.size()));
+    return MakeRejectedPromise(ctx,
+                               JS_NewStringLen(ctx, text.data(), text.size()));
   }
   if (JS_IsUndefined(encoded)) {
     JS_FreeValue(ctx, encoded);
     return MakeRejectedPromise(
-        ctx, JS_NewString(ctx, "host tool arguments must be JSON-serializable"));
+        ctx,
+        JS_NewString(ctx, "host tool arguments must be JSON-serializable"));
   }
   std::string arguments = JsValueToString(ctx, encoded);
   JS_FreeValue(ctx, encoded);
@@ -269,19 +270,20 @@ JSValue HostToolCall(JSContext* ctx, JSValueConst /*this_val*/, int argc,
 pike::Status RegisterTools(JSContext* ctx) {
   JSValue global = JS_GetGlobalObject(ctx);
   if (JS_IsException(global)) {
-    return CurrentExceptionStatus(ctx, "creating the guest global object", false);
+    return CurrentExceptionStatus(ctx, "creating the guest global object",
+                                  false);
   }
   JSValue tools = JS_NewObject(ctx);
   if (JS_IsException(tools)) {
     JS_FreeValue(ctx, global);
-    return CurrentExceptionStatus(ctx, "creating the guest tools object", false);
+    return CurrentExceptionStatus(ctx, "creating the guest tools object",
+                                  false);
   }
 
   const auto define = [ctx, tools](const char* name, JSCFunctionMagic* fn,
                                    int magic) {
-    JSValue callable =
-        JS_NewCFunctionMagic(ctx, fn, name, /*length=*/1,
-                             JS_CFUNC_generic_magic, magic);
+    JSValue callable = JS_NewCFunctionMagic(ctx, fn, name, /*length=*/1,
+                                            JS_CFUNC_generic_magic, magic);
     if (JS_IsException(callable)) {
       return false;
     }
@@ -380,7 +382,8 @@ pike::Status SettleCall(JSContext* ctx, PendingCall& call) {
 // Dispatches all pending host calls, pumps the reactor until every one
 // resolves, then settles their guest promises. This is the nested RunUntil
 // bridge from ADR 0001: no threads, and all callbacks run on this thread.
-pike::Status PumpHostCalls(JSContext* ctx, const std::shared_ptr<RunState>& state) {
+pike::Status PumpHostCalls(JSContext* ctx,
+                           const std::shared_ptr<RunState>& state) {
   if (state->pending.empty()) {
     return pike::Ok();
   }
@@ -411,17 +414,17 @@ pike::Status PumpHostCalls(JSContext* ctx, const std::shared_ptr<RunState>& stat
       continue;
     }
 
-    CodemodeHostCallback complete =
-        [dispatch, call](CodemodeHostOutcome outcome) {
-          if (call->done) {
-            return;
-          }
-          call->done = true;
-          call->outcome = std::move(outcome);
-          if (dispatch->remaining > 0 && --dispatch->remaining == 0) {
-            dispatch->state->loop->Complete(dispatch->group);
-          }
-        };
+    CodemodeHostCallback complete = [dispatch,
+                                     call](CodemodeHostOutcome outcome) {
+      if (call->done) {
+        return;
+      }
+      call->done = true;
+      call->outcome = std::move(outcome);
+      if (dispatch->remaining > 0 && --dispatch->remaining == 0) {
+        dispatch->state->loop->Complete(dispatch->group);
+      }
+    };
     call->operation = state->invoker(
         CodemodeHostCall{.name = call->name, .arguments = call->arguments},
         std::move(complete));
@@ -574,12 +577,11 @@ struct CodemodeSandbox::Impl {
 
     const std::string source{script};
     JSValue evaluation = JS_UNDEFINED;
-    JsEvaluationGuard guard{.ctx = ctx,
-                            .evaluation = &evaluation,
-                            .state = state};
-    evaluation = JS_Eval(
-        ctx, source.c_str(), source.size(), kScriptFilename.data(),
-        JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC);
+    JsEvaluationGuard guard{
+        .ctx = ctx, .evaluation = &evaluation, .state = state};
+    evaluation =
+        JS_Eval(ctx, source.c_str(), source.size(), kScriptFilename.data(),
+                JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC);
     if (JS_IsException(evaluation)) {
       JSValue exception = JS_GetException(ctx);
       const std::string text = ErrorText(ctx, exception);
@@ -597,15 +599,13 @@ struct CodemodeSandbox::Impl {
         if (JS_IsException(evaluation)) {
           JSValue retry_exception = JS_GetException(ctx);
           const pike::Status status = StatusFromReason(
-              ctx, retry_exception, "javascript evaluation",
-              state->timed_out);
+              ctx, retry_exception, "javascript evaluation", state->timed_out);
           JS_FreeValue(ctx, retry_exception);
           return std::unexpected(status.error());
         }
       } else {
-        const pike::Status status =
-            StatusFromReason(ctx, exception, "javascript evaluation",
-                             state->timed_out);
+        const pike::Status status = StatusFromReason(
+            ctx, exception, "javascript evaluation", state->timed_out);
         JS_FreeValue(ctx, exception);
         return std::unexpected(status.error());
       }
@@ -631,8 +631,8 @@ struct CodemodeSandbox::Impl {
         }
 
         int drained = 0;
-        if (const pike::Status jobs = DrainJobs(quickjs.runtime, ctx, *state,
-                                                &drained);
+        if (const pike::Status jobs =
+                DrainJobs(quickjs.runtime, ctx, *state, &drained);
             !jobs.has_value()) {
           return std::unexpected(jobs.error());
         }
@@ -642,15 +642,14 @@ struct CodemodeSandbox::Impl {
 
         const JSPromiseStateEnum promise_state =
             JS_PromiseState(ctx, evaluation);
-        if (state->pending.empty() &&
-            promise_state != JS_PROMISE_PENDING) {
+        if (state->pending.empty() && promise_state != JS_PROMISE_PENDING) {
           break;
         }
         if (state->pending.empty() && drained == 0) {
           JSValue reason = JS_PromiseResult(ctx, evaluation);
           const pike::Status status = StatusFromReason(
-              ctx, reason,
-              "script awaited a promise that can never settle", false);
+              ctx, reason, "script awaited a promise that can never settle",
+              false);
           JS_FreeValue(ctx, reason);
           JS_FreeValue(ctx, evaluation);
           evaluation = JS_UNDEFINED;
@@ -658,12 +657,11 @@ struct CodemodeSandbox::Impl {
         }
       }
 
-      const JSPromiseStateEnum promise_state =
-          JS_PromiseState(ctx, evaluation);
+      const JSPromiseStateEnum promise_state = JS_PromiseState(ctx, evaluation);
       if (promise_state == JS_PROMISE_REJECTED) {
         JSValue reason = JS_PromiseResult(ctx, evaluation);
-        const pike::Status status = StatusFromReason(
-            ctx, reason, "script rejected", state->timed_out);
+        const pike::Status status =
+            StatusFromReason(ctx, reason, "script rejected", state->timed_out);
         JS_FreeValue(ctx, reason);
         JS_FreeValue(ctx, evaluation);
         evaluation = JS_UNDEFINED;
@@ -699,8 +697,7 @@ struct CodemodeSandbox::Impl {
       break;
     }
 
-    pike::Result<std::string> serialized =
-        SerializeCompletion(ctx, completion);
+    pike::Result<std::string> serialized = SerializeCompletion(ctx, completion);
     JS_FreeValue(ctx, completion);
     if (!serialized.has_value()) {
       return std::unexpected(serialized.error());

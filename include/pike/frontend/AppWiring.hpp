@@ -72,7 +72,8 @@ struct ProviderBundle {
   std::vector<std::string> model_ids{};
 };
 
-// Production inference uses the magpie gateway; mock remains available for tests.
+// Production inference uses the magpie gateway; mock remains available for
+// tests.
 [[nodiscard]] inline pike::Result<ProviderBundle> BuildProvider(
     pike::EventLoop& loop) {
   ProviderBundle bundle;
@@ -80,12 +81,14 @@ struct ProviderBundle {
   if (provider != nullptr && std::string_view{provider} == "mock") {
     auto script = pike::ai::MockScriptFromEnv();
     if (!script) return std::unexpected(script.error());
-    bundle.adapter = std::make_unique<pike::ai::MockAdapter>(std::move(*script));
+    bundle.adapter =
+        std::make_unique<pike::ai::MockAdapter>(std::move(*script));
     bundle.provider = "mock";
     bundle.model_ids.push_back("mock");
     return bundle;
   }
-  if (provider != nullptr && *provider != '\0' && std::string_view{provider} != "magpie")
+  if (provider != nullptr && *provider != '\0' &&
+      std::string_view{provider} != "magpie")
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "PIKE_PROVIDER must be magpie or mock");
   auto catalog = pike::ai::LoadMagpieCatalog(loop);
@@ -101,7 +104,8 @@ struct ProviderBundle {
   if (!adapter) return std::unexpected(adapter.error());
   bundle.provider = "magpie";
   bundle.model = std::string{(*adapter)->ActiveModel()};
-  for (const auto& model : (*adapter)->Models()) bundle.model_ids.push_back(model.id);
+  for (const auto& model : (*adapter)->Models())
+    bundle.model_ids.push_back(model.id);
   bundle.adapter = std::move(*adapter);
   return bundle;
 }
@@ -159,13 +163,12 @@ template <typename OAuthPrompt>
       if (!created.has_value()) {
         return std::unexpected(created.error());
       }
-      transport = std::make_unique<pike::ai::HttpTransport>(
-          std::move(*created));
+      transport =
+          std::make_unique<pike::ai::HttpTransport>(std::move(*created));
     }
     const std::string server_name = server.http.name;
     auto client = std::make_unique<pike::tools::McpHttpClient>(
-        loop, *transport,
-        [server_name, on_oauth](std::string_view url) {
+        loop, *transport, [server_name, on_oauth](std::string_view url) {
           on_oauth(server_name, url);
         });
     auto started = client->Start(server.http);
@@ -215,7 +218,8 @@ template <typename OAuthPrompt>
       "changes to one file into a single call.";
   if (has_mcp_tools) {
     system_prompt +=
-        " MCP server tools are available under the mcp__<server>__<tool> names.";
+        " MCP server tools are available under the mcp__<server>__<tool> "
+        "names.";
   }
   return system_prompt;
 }

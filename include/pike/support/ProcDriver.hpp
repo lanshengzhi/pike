@@ -122,12 +122,11 @@ class ProcDriver {
   // confirming the exec, Spawn drives the reactor through a nested pump so
   // timers and in-flight children stay responsive even if the kernel is slow
   // to load the child. Exceeding the internal bound abandons the child and
-  // fails the spawn with ErrorCode::kTimeout; an exhausted nested-pump depth (or a
-  // registration failure) propagates that error after killing the child and
-  // handing reaping to the reactor.
+  // fails the spawn with ErrorCode::kTimeout; an exhausted nested-pump depth
+  // (or a registration failure) propagates that error after killing the child
+  // and handing reaping to the reactor.
   [[nodiscard]] Result<OpId> Spawn(std::vector<std::string> argv,
-                                   SpawnConfig config,
-                                   OutputCallback on_output,
+                                   SpawnConfig config, OutputCallback on_output,
                                    ExitCallback on_exit);
 
   // Requests immediate termination of an in-flight child: SIGKILLs its

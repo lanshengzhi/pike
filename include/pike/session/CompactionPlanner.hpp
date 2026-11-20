@@ -127,8 +127,7 @@ class CompactionPlanner {
   [[nodiscard]] std::size_t EstimateRequestTokens(
       const pike::ai::InferenceRequest& request) const;
 
-  [[nodiscard]] std::size_t EstimateTextTokens(
-      std::string_view text) const;
+  [[nodiscard]] std::size_t EstimateTextTokens(std::string_view text) const;
 
   [[nodiscard]] std::size_t EstimateRecordTokens(
       const ConversationRecord& record) const;

@@ -125,7 +125,9 @@ ToolOutcome RunCodemode(ToolPipeline& pipeline, std::string_view script,
 
 }  // namespace
 
-TEST_CASE("ToolPipeline codemode: awaits host tools sequentially and consolidates a result") {
+TEST_CASE(
+    "ToolPipeline codemode: awaits host tools sequentially and consolidates a "
+    "result") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(workspace.Path() + "/note.txt", "alpha\nbeta\n");
@@ -144,7 +146,9 @@ TEST_CASE("ToolPipeline codemode: awaits host tools sequentially and consolidate
   CHECK(outcome.success == true);
   CHECK(outcome.content == R"({"first":"alpha","second":"from-bash"})");
 }
-TEST_CASE("ToolPipeline codemode: tools.edit applies multiple edits and call() exposes the same catalog") {
+TEST_CASE(
+    "ToolPipeline codemode: tools.edit applies multiple edits and call() "
+    "exposes the same catalog") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
@@ -175,9 +179,8 @@ TEST_CASE("ToolPipeline codemode: tools.edit applies multiple edits and call() e
   CHECK(outcome.success == true);
   CHECK(outcome.content.find(R"("write":"wrote 11 bytes to note.txt")") !=
         std::string::npos);
-  CHECK(outcome.content.find(
-            std::string{"\"direct\":\"edited note.txt (2 edits)\""}) !=
-        std::string::npos);
+  CHECK(outcome.content.find(std::string{
+            "\"direct\":\"edited note.txt (2 edits)\""}) != std::string::npos);
   CHECK(outcome.content.find(R"("via_call":"edited note.txt")") !=
         std::string::npos);
   CHECK(outcome.content.find(R"("text":"done")") != std::string::npos);
@@ -206,9 +209,10 @@ TEST_CASE("ToolPipeline codemode: legacy tool names are not exposed") {
 
   CAPTURE(outcome.error.message);
   CHECK(outcome.success == true);
-  CHECK(outcome.content.find(
-            R"("current":["function","function","function","function","function"])") !=
-        std::string::npos);
+  CHECK(
+      outcome.content.find(
+          R"("current":["function","function","function","function","function"])") !=
+      std::string::npos);
   CHECK(outcome.content.find(
             R"("legacy":["undefined","undefined","undefined"])") !=
         std::string::npos);
@@ -216,7 +220,9 @@ TEST_CASE("ToolPipeline codemode: legacy tool names are not exposed") {
         std::string::npos);
 }
 
-TEST_CASE("ToolPipeline codemode: a failed multi-edit never leaves a partial result") {
+TEST_CASE(
+    "ToolPipeline codemode: a failed multi-edit never leaves a partial "
+    "result") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(workspace.Path() + "/note.txt", "first\nsecond\n");
@@ -244,7 +250,9 @@ TEST_CASE("ToolPipeline codemode: a failed multi-edit never leaves a partial res
   CHECK(ReadFileText(workspace.Path(), "note.txt") == "first\nsecond\n");
 }
 
-TEST_CASE("ToolPipeline codemode: Promise.allSettled runs host tools concurrently and filters failures") {
+TEST_CASE(
+    "ToolPipeline codemode: Promise.allSettled runs host tools concurrently "
+    "and filters failures") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(workspace.Path() + "/note.txt", "alpha\n");
@@ -268,10 +276,13 @@ TEST_CASE("ToolPipeline codemode: Promise.allSettled runs host tools concurrentl
   CHECK(outcome.success == true);
   CHECK(outcome.content.find(R"("alpha")") != std::string::npos);
   CHECK(outcome.content.find(R"("exit_code=0\nok")") != std::string::npos);
-  CHECK(outcome.content.find(R"("failures":["NotFound"])") != std::string::npos);
+  CHECK(outcome.content.find(R"("failures":["NotFound"])") !=
+        std::string::npos);
 }
 
-TEST_CASE("ToolPipeline codemode: concurrent bash host calls overlap on the reactor") {
+TEST_CASE(
+    "ToolPipeline codemode: concurrent bash host calls overlap on the "
+    "reactor") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
@@ -295,13 +306,14 @@ TEST_CASE("ToolPipeline codemode: concurrent bash host calls overlap on the reac
   REQUIRE(elapsed_pos != std::string::npos);
   long elapsed = -1;
   const char* begin = outcome.content.data() + elapsed_pos + 12;
-  const auto parsed = std::from_chars(begin, outcome.content.data() + outcome.content.size(),
-                                      elapsed);
+  const auto parsed = std::from_chars(
+      begin, outcome.content.data() + outcome.content.size(), elapsed);
   REQUIRE(parsed.ec == std::errc{});
   CHECK(elapsed < 520);
 }
 
-TEST_CASE("ToolPipeline codemode: a trailing expression is the completion value") {
+TEST_CASE(
+    "ToolPipeline codemode: a trailing expression is the completion value") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(workspace.Path() + "/note.txt", "alpha\n");
@@ -316,12 +328,15 @@ TEST_CASE("ToolPipeline codemode: a trailing expression is the completion value"
   CHECK(outcome.content == "alpha");
 }
 
-TEST_CASE("ToolPipeline codemode: an infinite script is interrupted with SandboxTimeout") {
+TEST_CASE(
+    "ToolPipeline codemode: an infinite script is interrupted with "
+    "SandboxTimeout") {
   pike::EventLoop loop;
   TempDir workspace;
-  ToolPipeline pipeline{loop,
-                        {.workspace_root = workspace.Path(),
-                         .codemode_default_timeout = std::chrono::milliseconds{100}}};
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .codemode_default_timeout = std::chrono::milliseconds{100}}};
 
   const ToolOutcome outcome = RunCodemode(pipeline, "while (true) {}");
 
@@ -330,26 +345,32 @@ TEST_CASE("ToolPipeline codemode: an infinite script is interrupted with Sandbox
   CHECK(outcome.error.message.find("wall-clock") != std::string::npos);
 }
 
-TEST_CASE("ToolPipeline codemode: waiting on a host tool past the deadline times out") {
+TEST_CASE(
+    "ToolPipeline codemode: waiting on a host tool past the deadline times "
+    "out") {
   pike::EventLoop loop;
   TempDir workspace;
-  ToolPipeline pipeline{loop,
-                        {.workspace_root = workspace.Path(),
-                         .codemode_default_timeout = std::chrono::milliseconds{120}}};
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .codemode_default_timeout = std::chrono::milliseconds{120}}};
 
-  const ToolOutcome outcome = RunCodemode(
-      pipeline, "return await tools.bash({ command: 'sleep 5' });");
+  const ToolOutcome outcome =
+      RunCodemode(pipeline, "return await tools.bash({ command: 'sleep 5' });");
 
   CHECK(outcome.success == false);
   CHECK(outcome.error.code == pike::ErrorCode::kSandboxTimeout);
 }
 
-TEST_CASE("ToolPipeline codemode: a microtask storm still hits the wall-clock deadline") {
+TEST_CASE(
+    "ToolPipeline codemode: a microtask storm still hits the wall-clock "
+    "deadline") {
   pike::EventLoop loop;
   TempDir workspace;
-  ToolPipeline pipeline{loop,
-                        {.workspace_root = workspace.Path(),
-                         .codemode_default_timeout = std::chrono::milliseconds{100}}};
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .codemode_default_timeout = std::chrono::milliseconds{100}}};
 
   // An endless `.then` chain never returns to the reactor pump: the drain loop
   // keeps finding jobs, so only the QuickJS interrupt handler can end it.
@@ -363,18 +384,20 @@ TEST_CASE("ToolPipeline codemode: a microtask storm still hits the wall-clock de
   CHECK(outcome.error.code == pike::ErrorCode::kSandboxTimeout);
 }
 
-TEST_CASE("ToolPipeline codemode: allocation past the memory ceiling fails with SandboxMemoryLimit") {
+TEST_CASE(
+    "ToolPipeline codemode: allocation past the memory ceiling fails with "
+    "SandboxMemoryLimit") {
   pike::EventLoop loop;
   TempDir workspace;
-  ToolPipeline pipeline{
-      loop,
-      {.workspace_root = workspace.Path(),
-       .codemode_memory_limit_bytes = 4u << 20,
-       .codemode_default_timeout = std::chrono::seconds{5}}};
+  ToolPipeline pipeline{loop,
+                        {.workspace_root = workspace.Path(),
+                         .codemode_memory_limit_bytes = 4u << 20,
+                         .codemode_default_timeout = std::chrono::seconds{5}}};
 
-  const ToolOutcome outcome = RunCodemode(
-      pipeline,
-      "const chunks = []; while (true) { chunks.push(new Array(65536).fill(7)); }");
+  const ToolOutcome outcome =
+      RunCodemode(pipeline,
+                  "const chunks = []; while (true) { chunks.push(new "
+                  "Array(65536).fill(7)); }");
 
   CAPTURE(outcome.error.message);
   CHECK(outcome.success == false);
@@ -382,14 +405,17 @@ TEST_CASE("ToolPipeline codemode: allocation past the memory ceiling fails with 
   CHECK(outcome.error.message.find("memory limit") != std::string::npos);
 }
 
-TEST_CASE("ToolPipeline codemode: validation rejects missing scripts and bad timeouts") {
+TEST_CASE(
+    "ToolPipeline codemode: validation rejects missing scripts and bad "
+    "timeouts") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
 
   const std::vector<ToolCallRequest> calls{
       ToolCallRequest{.id = "missing", .name = "codemode", .arguments = "{}"},
-      ToolCallRequest{.id = "zero_timeout", .name = "codemode",
+      ToolCallRequest{.id = "zero_timeout",
+                      .name = "codemode",
                       .arguments = R"({"script":"1","timeout_ms":0})"},
   };
   const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
@@ -430,7 +456,9 @@ TEST_CASE("ToolPipeline codemode: host calls keep strict guest request order") {
   CHECK(ReadFileText(workspace.Path(), "race.txt") == "third");
 }
 
-TEST_CASE("ToolPipeline codemode: dynamically registered tools are rejected at the host bridge") {
+TEST_CASE(
+    "ToolPipeline codemode: dynamically registered tools are rejected at the "
+    "host bridge") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
@@ -438,10 +466,11 @@ TEST_CASE("ToolPipeline codemode: dynamically registered tools are rejected at t
   int calls = 0;
   REQUIRE(pipeline
               .RegisterTool({.schema = {.name = "mcp__fake__echo"},
-                             .handler = [&calls](const ToolCallRequest&) {
-                               ++calls;
-                               return std::string{"should not run"};
-                             }})
+                             .handler =
+                                 [&calls](const ToolCallRequest&) {
+                                   ++calls;
+                                   return std::string{"should not run"};
+                                 }})
               .has_value());
 
   const ToolOutcome outcome = RunCodemode(pipeline, R"(
@@ -460,12 +489,15 @@ TEST_CASE("ToolPipeline codemode: dynamically registered tools are rejected at t
   CHECK(calls == 0);
 }
 
-TEST_CASE("ToolPipeline codemode: a timed-out run leaves no queued host calls behind") {
+TEST_CASE(
+    "ToolPipeline codemode: a timed-out run leaves no queued host calls "
+    "behind") {
   pike::EventLoop loop;
   TempDir workspace;
-  ToolPipeline pipeline{loop,
-                        {.workspace_root = workspace.Path(),
-                         .codemode_default_timeout = std::chrono::milliseconds{120}}};
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(),
+       .codemode_default_timeout = std::chrono::milliseconds{120}}};
 
   // The write is queued behind the slow shell command and must be cancelled
   // with the run instead of firing into the next one.
@@ -488,7 +520,9 @@ TEST_CASE("ToolPipeline codemode: a timed-out run leaves no queued host calls be
   CHECK(ReadFileText(workspace.Path(), "kept.txt") == "kept");
 }
 
-TEST_CASE("ToolPipeline codemode: reads observe the mutations requested before them") {
+TEST_CASE(
+    "ToolPipeline codemode: reads observe the mutations requested before "
+    "them") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(workspace.Path() + "/note.txt", "original\n");

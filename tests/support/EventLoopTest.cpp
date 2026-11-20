@@ -29,11 +29,10 @@ TEST_CASE("EventLoop timers fire in deterministic deadline order") {
   (void)loop.ScheduleTimer(base + 10ms, [&fired] { fired.push_back(10); });
   (void)loop.ScheduleTimer(base + 20ms, [&fired] { fired.push_back(20); });
   (void)loop.ScheduleTimer(base + 10ms, [&fired] { fired.push_back(11); });
-  (void)loop.ScheduleTimer(base + 30ms,
-                           [&fired, done, &loop] {
-                             fired.push_back(31);
-                             loop.Complete(done);
-                           });
+  (void)loop.ScheduleTimer(base + 30ms, [&fired, done, &loop] {
+    fired.push_back(31);
+    loop.Complete(done);
+  });
 
   const pike::Status st = loop.RunUntil(done, base + 5s);
   REQUIRE(st.has_value());
@@ -51,11 +50,10 @@ TEST_CASE("EventLoop cancelled timers never invoke their callbacks") {
         loop.ScheduleTimer(base + 10ms, [&fired] { fired.push_back(10); });
     CHECK(loop.CancelTimer(cancelled));
     (void)loop.ScheduleTimer(base + 20ms, [&fired] { fired.push_back(20); });
-    (void)loop.ScheduleTimer(base + 30ms,
-                             [&fired, done, &loop] {
-                               fired.push_back(30);
-                               loop.Complete(done);
-                             });
+    (void)loop.ScheduleTimer(base + 30ms, [&fired, done, &loop] {
+      fired.push_back(30);
+      loop.Complete(done);
+    });
 
     const pike::Status st = loop.RunUntil(done, base + 5s);
     REQUIRE(st.has_value());
@@ -71,16 +69,14 @@ TEST_CASE("EventLoop cancelled timers never invoke their callbacks") {
     const pike::OpId done = loop.CreateOp();
     const pike::OpId later =
         loop.ScheduleTimer(base + 30ms, [&fired] { fired.push_back(30); });
-    (void)loop.ScheduleTimer(base + 10ms,
-                             [&fired, later, &loop] {
-                               fired.push_back(10);
-                               CHECK(loop.CancelTimer(later));
-                             });
-    (void)loop.ScheduleTimer(base + 20ms,
-                             [&fired, done, &loop] {
-                               fired.push_back(20);
-                               loop.Complete(done);
-                             });
+    (void)loop.ScheduleTimer(base + 10ms, [&fired, later, &loop] {
+      fired.push_back(10);
+      CHECK(loop.CancelTimer(later));
+    });
+    (void)loop.ScheduleTimer(base + 20ms, [&fired, done, &loop] {
+      fired.push_back(20);
+      loop.Complete(done);
+    });
 
     const pike::Status st = loop.RunUntil(done, base + 5s);
     REQUIRE(st.has_value());
@@ -148,9 +144,8 @@ TEST_CASE("EventLoop fd readiness dispatches without busy-waiting") {
     const auto base = EventLoop::Now();
 
     const pike::OpId done = loop.CreateOp();
-    const pike::Status reg = loop.RegisterFd(
-        pipe.read_fd, EPOLLIN,
-        [&](std::uint32_t events) {
+    const pike::Status reg =
+        loop.RegisterFd(pipe.read_fd, EPOLLIN, [&](std::uint32_t events) {
           callback_thread = std::this_thread::get_id();
           CHECK((events & EPOLLIN) != 0);
           char buf[16];
@@ -180,9 +175,8 @@ TEST_CASE("EventLoop fd readiness dispatches without busy-waiting") {
     std::vector<const char*> steps;
 
     const pike::OpId done = loop.CreateOp();
-    const pike::Status reg = loop.RegisterFd(
-        socks.a, EPOLLOUT,
-        [&](std::uint32_t events) {
+    const pike::Status reg =
+        loop.RegisterFd(socks.a, EPOLLOUT, [&](std::uint32_t events) {
           if ((events & EPOLLOUT) != 0) {
             CHECK(send(socks.a, "ping", 4, MSG_NOSIGNAL) == 4);
             steps.push_back("wrote-ping");
@@ -238,12 +232,12 @@ TEST_CASE("EventLoop fd readiness dispatches without busy-waiting") {
     bool saw_eof = false;
 
     const pike::OpId done = loop.CreateOp();
-    REQUIRE(loop
-                .RegisterFd(socks.a, EPOLLIN,
+    REQUIRE(loop.RegisterFd(socks.a, EPOLLIN,
                             [&](std::uint32_t events) {
                               seen_events = events;
                               char buf[8];
-                              const ssize_t n = recv(socks.a, buf, sizeof(buf), 0);
+                              const ssize_t n =
+                                  recv(socks.a, buf, sizeof(buf), 0);
                               saw_eof = (n == 0);
                               loop.Complete(done);
                             })
@@ -268,8 +262,7 @@ TEST_CASE("EventLoop nested RunUntil pumps events inside an active callback") {
 
     const pike::OpId inner = loop.CreateOp();
     const pike::OpId outer = loop.CreateOp();
-    REQUIRE(loop
-                .RegisterFd(pipe.read_fd, EPOLLIN,
+    REQUIRE(loop.RegisterFd(pipe.read_fd, EPOLLIN,
                             [&](std::uint32_t) {
                               inner_thread = std::this_thread::get_id();
                               char buf[8];
@@ -278,9 +271,8 @@ TEST_CASE("EventLoop nested RunUntil pumps events inside an active callback") {
                               loop.Complete(inner);
                             })
                 .has_value());
-    (void)loop.ScheduleTimer(base + 30ms, [&] {
-      CHECK(write(pipe.write_fd, "ping", 4) == 4);
-    });
+    (void)loop.ScheduleTimer(
+        base + 30ms, [&] { CHECK(write(pipe.write_fd, "ping", 4) == 4); });
     (void)loop.ScheduleTimer(base + 10ms, [&] {
       steps.push_back("outer-enter");
       const pike::Status pump = loop.RunUntil(inner, base + 5s);
@@ -307,8 +299,8 @@ TEST_CASE("EventLoop nested RunUntil pumps events inside an active callback") {
       const auto start = EventLoop::Now();
       const pike::Status pump = loop.RunUntil(never, base + 40ms);
       elapsed = EventLoop::Now() - start;
-      pump_error = pump.has_value() ? pike::ErrorCode::kUnknown
-                                    : pump.error().code;
+      pump_error =
+          pump.has_value() ? pike::ErrorCode::kUnknown : pump.error().code;
       loop.Complete(done);
     });
 
@@ -320,7 +312,8 @@ TEST_CASE("EventLoop nested RunUntil pumps events inside an active callback") {
   }
 }
 
-TEST_CASE("EventLoop overdue timers remain visible to callbacks and nested pumps") {
+TEST_CASE(
+    "EventLoop overdue timers remain visible to callbacks and nested pumps") {
   EventLoop loop;
   const auto at = EventLoop::Now();
   const auto inner = loop.CreateOp();
@@ -356,17 +349,16 @@ TEST_CASE("EventLoop nested pump exceeds maximum recursion depth") {
     op = loop.CreateOp();
   }
   for (std::uint32_t k = 0; k < EventLoop::kMaxPumpDepth; ++k) {
-    (void)loop.ScheduleTimer(base + std::chrono::milliseconds(2 * (k + 1)),
-                             [&, k] {
-                               const pike::Status pump =
-                                   loop.RunUntil(ops[k + 1], base + 30s);
-                               if (pump.has_value()) {
-                                 ++ok_pumps;
-                               } else if (!depth_error.has_value()) {
-                                 depth_error = pump.error().code;
-                               }
-                               loop.Complete(ops[k]);
-                             });
+    (void)loop.ScheduleTimer(
+        base + std::chrono::milliseconds(2 * (k + 1)), [&, k] {
+          const pike::Status pump = loop.RunUntil(ops[k + 1], base + 30s);
+          if (pump.has_value()) {
+            ++ok_pumps;
+          } else if (!depth_error.has_value()) {
+            depth_error = pump.error().code;
+          }
+          loop.Complete(ops[k]);
+        });
   }
 
   const pike::Status st = loop.RunUntil(ops[0], base + 30s);
@@ -396,7 +388,7 @@ TEST_CASE("EventLoop DescribePending lists exactly the live reactor state") {
   loop.Complete(c);
 
   (void)loop.ScheduleTimer(base + 400ms, [] {});  // timer 6 stays live
-  const pike::OpId cancelled =                        // timer 7 is cancelled
+  const pike::OpId cancelled =                    // timer 7 is cancelled
       loop.ScheduleTimer(base + 150ms, [] {});
   CHECK(loop.CancelTimer(cancelled));
   (void)loop.ScheduleTimer(base + 150ms, [] {});  // timer 8 stays live
@@ -426,8 +418,8 @@ TEST_CASE("EventLoop DescribePending lists exactly the live reactor state") {
   CHECK(dump.find("timer 9:") < dump.find("timer 6:"));
   CHECK(dump.find("\n  fd " + std::to_string(pipe.read_fd) + ": EPOLLIN") !=
         std::string::npos);
-  CHECK(dump.find("\n  fd " + std::to_string(socks.a) +
-                  ": EPOLLIN|EPOLLOUT") != std::string::npos);
+  CHECK(dump.find("\n  fd " + std::to_string(socks.a) + ": EPOLLIN|EPOLLOUT") !=
+        std::string::npos);
 }
 
 TEST_CASE("EventLoop DescribePending renders identical state identically") {
@@ -498,9 +490,8 @@ TEST_CASE("EventLoop RunUntil timeout reports pending reactor state") {
   CHECK(message.find("EventLoop pending state: 1 pending ops, 1 timers, "
                      "1 watched fds\n") != std::string::npos);
   CHECK(message.find("pending ops (1): 1\n") != std::string::npos);
-  CHECK(message.find("timers (1): next deadline due in ") !=
-        std::string::npos);
+  CHECK(message.find("timers (1): next deadline due in ") != std::string::npos);
   CHECK(message.find("  timer 3: due in ") != std::string::npos);
-  CHECK(message.find("\n  fd " + std::to_string(pipe.read_fd) +
-                     ": EPOLLIN") != std::string::npos);
+  CHECK(message.find("\n  fd " + std::to_string(pipe.read_fd) + ": EPOLLIN") !=
+        std::string::npos);
 }

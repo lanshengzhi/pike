@@ -39,9 +39,9 @@ using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
 using pike::ai::ToolCall;
 using pike::session::AssistantTurnRecord;
-using pike::session::CompactSession;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::CompactionPlanner;
+using pike::session::CompactSession;
 using pike::session::ContextCompiler;
 using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
@@ -80,9 +80,8 @@ class TempDir {
 };
 
 MockTurn TextTurn(std::string text) {
-  return MockTurn{
-      .events = {TextDelta{.text = std::move(text)},
-                 StreamFinished{.reason = FinishReason::kStop}}};
+  return MockTurn{.events = {TextDelta{.text = std::move(text)},
+                             StreamFinished{.reason = FinishReason::kStop}}};
 }
 
 std::string LargeText(std::size_t size, char filler = 'x') {
@@ -121,23 +120,24 @@ std::vector<CompactionBoundaryRecord> Boundaries(
 
 }  // namespace
 
-TEST_CASE("SessionCoordinator: manual compaction summarizes through the provider and keeps recent records") {
+TEST_CASE(
+    "SessionCoordinator: manual compaction summarizes through the provider and "
+    "keeps recent records") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   ConversationHistory history{"s-manual-compact"};
   const std::string p0 = Append(
       history, ConversationRecord{UserPromptRecord{.text = "first request"}});
   const std::string a0 = Append(
-      history,
-      ConversationRecord{AssistantTurnRecord{.text = "first answer"}});
+      history, ConversationRecord{AssistantTurnRecord{.text = "first answer"}});
   const std::string p1 = Append(
       history, ConversationRecord{UserPromptRecord{.text = "second request"}});
-  const std::string a1 = Append(
-      history,
-      ConversationRecord{AssistantTurnRecord{.text = "second answer"}});
+  const std::string a1 =
+      Append(history,
+             ConversationRecord{AssistantTurnRecord{.text = "second answer"}});
   REQUIRE(!p0.empty());
   REQUIRE(!a0.empty());
   REQUIRE(!p1.empty());
@@ -155,9 +155,8 @@ TEST_CASE("SessionCoordinator: manual compaction summarizes through the provider
   SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
   auto stream = coordinator.Subscribe(64);
 
-  const auto submitted =
-      coordinator.Submit(SessionCommand{CompactSession{
-          .instructions = "focus on the constraints"}});
+  const auto submitted = coordinator.Submit(SessionCommand{
+      CompactSession{.instructions = "focus on the constraints"}});
   REQUIRE(submitted.has_value());
 
   // One provider call, tool-less, with the manual focus in the prompt.
@@ -197,12 +196,14 @@ TEST_CASE("SessionCoordinator: manual compaction summarizes through the provider
   CHECK(!events.empty());
 }
 
-TEST_CASE("SessionCoordinator: manual compaction persists a resumable retained boundary") {
+TEST_CASE(
+    "SessionCoordinator: manual compaction persists a resumable retained "
+    "boundary") {
   pike::test::TempSessionDb db;
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   auto journal = pike::session::JournalWriter::Open(db.path());
   REQUIRE(journal.has_value());
@@ -225,9 +226,7 @@ TEST_CASE("SessionCoordinator: manual compaction persists a resumable retained b
   config.model = "mock-model";
   config.compaction.keep_recent_tokens = 10;
   SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
-  REQUIRE(coordinator
-              .Submit(SessionCommand{CompactSession{}})
-              .has_value());
+  REQUIRE(coordinator.Submit(SessionCommand{CompactSession{}}).has_value());
 
   auto persisted = journal->LoadSession(history.session_id());
   REQUIRE(persisted.has_value());
@@ -254,19 +253,19 @@ TEST_CASE("SessionCoordinator: manual compaction persists a resumable retained b
   CHECK(resumed.messages[2].content == "kept answer");
 }
 
-TEST_CASE("SessionCoordinator: manual compaction reports clear boundary errors") {
+TEST_CASE(
+    "SessionCoordinator: manual compaction reports clear boundary errors") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   SUBCASE("empty history") {
     MockAdapter adapter{MockScript{}};
     ConversationHistory history{"s-compact-empty"};
     SessionCoordinator coordinator{
         loop, adapter, pipeline, history, {.model = "mock-model"}};
-    const auto submitted =
-        coordinator.Submit(SessionCommand{CompactSession{}});
+    const auto submitted = coordinator.Submit(SessionCommand{CompactSession{}});
     REQUIRE(!submitted.has_value());
     CHECK(submitted.error().code == pike::ErrorCode::kInvalidArgument);
     CHECK(submitted.error().message.find("empty conversation") !=
@@ -281,8 +280,7 @@ TEST_CASE("SessionCoordinator: manual compaction reports clear boundary errors")
     Append(history, ConversationRecord{AssistantTurnRecord{.text = "hello"}});
     SessionCoordinator coordinator{
         loop, adapter, pipeline, history, {.model = "mock-model"}};
-    const auto submitted =
-        coordinator.Submit(SessionCommand{CompactSession{}});
+    const auto submitted = coordinator.Submit(SessionCommand{CompactSession{}});
     REQUIRE(!submitted.has_value());
     CHECK(submitted.error().code == pike::ErrorCode::kInvalidArgument);
     CHECK(submitted.error().message.find("nothing to compact") !=
@@ -304,19 +302,19 @@ TEST_CASE("SessionCoordinator: manual compaction reports clear boundary errors")
     config.model = "mock-model";
     config.compaction.keep_recent_tokens = 0;
     SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
-    const auto submitted =
-        coordinator.Submit(SessionCommand{CompactSession{}});
+    const auto submitted = coordinator.Submit(SessionCommand{CompactSession{}});
     REQUIRE(!submitted.has_value());
     CHECK(submitted.error().code == pike::ErrorCode::kUpstreamServerError);
     CHECK(coordinator.Snapshot().records.size() == 2);
   }
 }
 
-TEST_CASE("TurnEngine: unknown context window never triggers proactive compaction") {
+TEST_CASE(
+    "TurnEngine: unknown context window never triggers proactive compaction") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
   MockScript script;
   script.turns = {TextTurn("plain answer")};
   MockAdapter adapter{std::move(script)};
@@ -332,11 +330,12 @@ TEST_CASE("TurnEngine: unknown context window never triggers proactive compactio
   CHECK(result->assistant_text == "plain answer");
 }
 
-TEST_CASE("SessionCoordinator: proactive threshold compacts before a new prompt") {
+TEST_CASE(
+    "SessionCoordinator: proactive threshold compacts before a new prompt") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   SessionCoordinator::Config config;
   config.model = "mock-model";
@@ -359,8 +358,7 @@ TEST_CASE("SessionCoordinator: proactive threshold compacts before a new prompt"
   Append(history, ConversationRecord{UserPromptRecord{.text = "first goal"}});
   const std::string long_answer = LargeText(400);
   const std::string answer_id = Append(
-      history,
-      ConversationRecord{AssistantTurnRecord{.text = long_answer}});
+      history, ConversationRecord{AssistantTurnRecord{.text = long_answer}});
   Append(history, ConversationRecord{UserPromptRecord{.text = "continue"}});
 
   MockScript script;
@@ -400,11 +398,13 @@ TEST_CASE("SessionCoordinator: proactive threshold compacts before a new prompt"
   CHECK(boundaries[0].kept_record_count == 2);
 }
 
-TEST_CASE("SessionCoordinator: proactive threshold after tool results keeps tool-call pairing") {
+TEST_CASE(
+    "SessionCoordinator: proactive threshold after tool results keeps "
+    "tool-call pairing") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   SessionCoordinator::Config config;
   config.model = "mock-model";
@@ -426,8 +426,7 @@ TEST_CASE("SessionCoordinator: proactive threshold after tool results keeps tool
   const ToolCall call = BashPrint("c_big", tool_output);
   MockScript script;
   script.turns = {
-      MockTurn{.events = {TextDelta{.text = "running. "},
-                          call,
+      MockTurn{.events = {TextDelta{.text = "running. "}, call,
                           StreamFinished{.reason = FinishReason::kToolCalls}}},
       TextTurn("SUMMARY AFTER TOOL"),
       TextTurn("final answer"),
@@ -475,8 +474,8 @@ TEST_CASE("SessionCoordinator: proactive threshold after tool results keeps tool
 TEST_CASE("TurnEngine: overflow recovery retains the recent tool pair") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   const std::string tool_output = LargeText(400);
   MockScript script;
@@ -500,11 +499,9 @@ TEST_CASE("TurnEngine: overflow recovery retains the recent tool pair") {
   TurnEngine engine{loop, adapter, pipeline, config};
 
   std::vector<RecoveryEvent> recovery;
-  const auto result =
-      engine.Run("run the tool", {}, {},
-                 [&recovery](const RecoveryEvent& event) {
-                   recovery.push_back(event);
-                 });
+  const auto result = engine.Run(
+      "run the tool", {}, {},
+      [&recovery](const RecoveryEvent& event) { recovery.push_back(event); });
   REQUIRE(result.has_value());
   CHECK(result->assistant_text == "recovered answer");
   REQUIRE(adapter.Requests().size() == 4);
@@ -512,8 +509,7 @@ TEST_CASE("TurnEngine: overflow recovery retains the recent tool pair") {
   // the retried smaller context with the assistant tool call and its result.
   const InferenceRequest& retried = adapter.Requests()[3];
   REQUIRE(retried.messages.size() == 3);
-  CHECK(retried.messages[0].content ==
-        "[Compaction summary] OVERFLOW SUMMARY");
+  CHECK(retried.messages[0].content == "[Compaction summary] OVERFLOW SUMMARY");
   CHECK(retried.messages[1].role == MessageRole::kAssistant);
   REQUIRE(retried.messages[1].tool_calls.size() == 1);
   CHECK(retried.messages[1].tool_calls[0].id == "c_overflow");
@@ -542,11 +538,13 @@ TEST_CASE("TurnEngine: overflow recovery retains the recent tool pair") {
   CHECK(saw_boundary);
 }
 
-TEST_CASE("SessionCoordinator: an empty summarizer result falls back deterministically") {
+TEST_CASE(
+    "SessionCoordinator: an empty summarizer result falls back "
+    "deterministically") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   ConversationHistory history{"s-compact-fallback"};
   Append(history, ConversationRecord{UserPromptRecord{.text = "keep this"}});
@@ -554,8 +552,8 @@ TEST_CASE("SessionCoordinator: an empty summarizer result falls back determinist
 
   // A provider that produces no text at all.
   MockScript script;
-  script.turns = {MockTurn{
-      .events = {StreamFinished{.reason = FinishReason::kStop}}}};
+  script.turns = {
+      MockTurn{.events = {StreamFinished{.reason = FinishReason::kStop}}}};
   MockAdapter adapter{std::move(script)};
 
   SessionCoordinator::Config config;
@@ -570,11 +568,12 @@ TEST_CASE("SessionCoordinator: an empty summarizer result falls back determinist
   CHECK(boundaries[0].summary.find("keep this") != std::string::npos);
 }
 
-TEST_CASE("TurnEngine: disabled automatic compaction leaves overflow terminal") {
+TEST_CASE(
+    "TurnEngine: disabled automatic compaction leaves overflow terminal") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
   MockScript script;
   script.turns = {
       MockTurn{.terminal_error = ContextOverflow()},
@@ -594,12 +593,14 @@ TEST_CASE("TurnEngine: disabled automatic compaction leaves overflow terminal") 
   CHECK(adapter.Requests().size() == 1);
 }
 
-TEST_CASE("SessionCoordinator::Open: automatic threshold compaction survives resume") {
+TEST_CASE(
+    "SessionCoordinator::Open: automatic threshold compaction survives "
+    "resume") {
   pike::test::TempSessionDb db;
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   const std::string long_answer = LargeText(400);
   std::string session_id;
@@ -638,8 +639,8 @@ TEST_CASE("SessionCoordinator::Open: automatic threshold compaction survives res
     pike::session::SessionOpenSpec spec =
         pike::session::SessionOpenSpec::Resume(session_id);
     spec.journal_path = db.path();
-    auto coordinator = SessionCoordinator::Open(
-        loop, adapter, pipeline, config, std::move(spec));
+    auto coordinator = SessionCoordinator::Open(loop, adapter, pipeline, config,
+                                                std::move(spec));
     REQUIRE(coordinator.has_value());
     REQUIRE((*coordinator)
                 ->Submit(SessionCommand{SubmitPrompt{"next request"}})
@@ -665,11 +666,13 @@ TEST_CASE("SessionCoordinator::Open: automatic threshold compaction survives res
   CHECK(resumed.messages[4].content == "done");
 }
 
-TEST_CASE("SessionCoordinator: repeated manual compaction updates the previous summary") {
+TEST_CASE(
+    "SessionCoordinator: repeated manual compaction updates the previous "
+    "summary") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   ConversationHistory history{"s-repeated-compact"};
   Append(history, ConversationRecord{UserPromptRecord{.text = "old goal"}});
@@ -709,7 +712,6 @@ TEST_CASE("SessionCoordinator: repeated manual compaction updates the previous s
   const ContextCompiler compiler;
   const InferenceRequest resumed = compiler.Compile("", history);
   REQUIRE(resumed.messages.size() == 2);
-  CHECK(resumed.messages[0].content ==
-        "[Compaction summary] UPDATED SUMMARY");
+  CHECK(resumed.messages[0].content == "[Compaction summary] UPDATED SUMMARY");
   CHECK(resumed.messages[1].content == "new work");
 }

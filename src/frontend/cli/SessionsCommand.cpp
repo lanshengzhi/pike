@@ -19,8 +19,7 @@ void WriteStderr(std::string_view text) {
 }
 
 std::string FormatTimestamp(std::int64_t epoch_ms) {
-  const std::time_t seconds =
-      static_cast<std::time_t>(epoch_ms / 1000);
+  const std::time_t seconds = static_cast<std::time_t>(epoch_ms / 1000);
   std::tm utc{};
   if (::gmtime_r(&seconds, &utc) == nullptr) {
     return std::to_string(epoch_ms);
@@ -48,13 +47,13 @@ int RunSessionsCommand() {
     return 0;
   }
 
-  std::fputs("SESSION ID                       RECORDS  UPDATED               TITLE\n",
-             stdout);
+  std::fputs(
+      "SESSION ID                       RECORDS  UPDATED               TITLE\n",
+      stdout);
   for (const pike::session::SessionSummary& session : *sessions) {
     const std::string updated = FormatTimestamp(session.updated_ms);
-    std::fprintf(stdout, "%-32s %7zu  %-20s %s\n",
-                 session.session_id.c_str(), session.record_count,
-                 updated.c_str(), session.title.c_str());
+    std::fprintf(stdout, "%-32s %7zu  %-20s %s\n", session.session_id.c_str(),
+                 session.record_count, updated.c_str(), session.title.c_str());
   }
   return 0;
 }

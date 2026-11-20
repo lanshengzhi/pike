@@ -39,8 +39,10 @@ class CliApp {
   void SetPositionalTarget(std::string value_name, std::string description,
                            std::vector<std::string>* target);
 
-  [[nodiscard]] Result<CliParseResult> Parse(int argc, const char* const* argv) const;
-  [[nodiscard]] Result<CliParseResult> Parse(std::span<const std::string_view> args) const;
+  [[nodiscard]] Result<CliParseResult> Parse(int argc,
+                                             const char* const* argv) const;
+  [[nodiscard]] Result<CliParseResult> Parse(
+      std::span<const std::string_view> args) const;
 
   [[nodiscard]] std::string FormatHelp() const;
   [[nodiscard]] std::string FormatVersion() const;

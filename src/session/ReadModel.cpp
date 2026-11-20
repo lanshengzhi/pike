@@ -81,8 +81,7 @@ ReadModelBase ApplyReadModelPatch(const ReadModelBase& base,
         } else if constexpr (std::is_same_v<T, RecordAppended>) {
           next.active_cursor = value.record_id;
           AppendRecord(next, value.record_id, value.parent_id, value.record);
-          if (std::holds_alternative<CompactionBoundaryRecord>(
-                  value.record)) {
+          if (std::holds_alternative<CompactionBoundaryRecord>(value.record)) {
             next.recovery.phase = RecoveryPhase::kIdle;
             next.recovery.retry_remaining_ms = 0;
             next.recovery.error_code.clear();
@@ -178,11 +177,10 @@ Result<ReadModelBase> ApplyReadModelPatches(
     ReadModelBase base, std::span<const ReadModelPatch> patches) {
   for (const ReadModelPatch& patch : patches) {
     if (patch.revision != base.revision + 1) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "read model patch revision " +
-                      std::to_string(patch.revision) +
-                      " does not follow revision " +
-                      std::to_string(base.revision));
+      return Fail(
+          ErrorCode::kInvalidArgument,
+          "read model patch revision " + std::to_string(patch.revision) +
+              " does not follow revision " + std::to_string(base.revision));
     }
     base = ApplyReadModelPatch(base, patch);
   }

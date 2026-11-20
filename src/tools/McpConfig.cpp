@@ -193,9 +193,9 @@ Result<McpOAuthConfig> BuildOAuth(const FileOAuth& file,
   ApplyOptionalTimeout(file.token_timeout_ms, oauth.token_timeout,
                        "token_timeout_ms", errors);
   if (!errors.empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP config server '" + std::string{server_name} +
-                    "' oauth: " + errors);
+    return Fail(ErrorCode::kInvalidArgument, "MCP config server '" +
+                                                 std::string{server_name} +
+                                                 "' oauth: " + errors);
   }
   return oauth;
 }
@@ -226,9 +226,9 @@ Result<McpConfig> LoadMcpConfig() {
 
   FileConfig file;
   if (const auto ec = glz::read<kJsonOpts>(file, *content); ec) {
-    return Fail(ErrorCode::kParseError,
-                "failed to parse MCP config " + config_path.path + ": " +
-                    glz::format_error(ec, *content));
+    return Fail(ErrorCode::kParseError, "failed to parse MCP config " +
+                                            config_path.path + ": " +
+                                            glz::format_error(ec, *content));
   }
   if (!file.servers.has_value()) {
     return config;
@@ -253,8 +253,9 @@ Result<McpConfig> LoadMcpConfig() {
     if (entry.transport.has_value() && *entry.transport != "stdio" &&
         *entry.transport != "http") {
       return Fail(ErrorCode::kInvalidArgument,
-                  "MCP config server '" + name + "' uses unsupported transport '" +
-                      *entry.transport + "' (this build supports stdio and http)");
+                  "MCP config server '" + name +
+                      "' uses unsupported transport '" + *entry.transport +
+                      "' (this build supports stdio and http)");
     }
 
     const McpTransport transport = ParseTransport(entry);
@@ -263,14 +264,16 @@ Result<McpConfig> LoadMcpConfig() {
 
     if (transport == McpTransport::kStdio) {
       if (entry.url.has_value()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "MCP config server '" + name +
-                        "' sets \"url\" but the stdio transport does not use it");
+        return Fail(
+            ErrorCode::kInvalidArgument,
+            "MCP config server '" + name +
+                "' sets \"url\" but the stdio transport does not use it");
       }
       if (entry.oauth.has_value()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "MCP config server '" + name +
-                        "' sets \"oauth\" but the stdio transport does not use it");
+        return Fail(
+            ErrorCode::kInvalidArgument,
+            "MCP config server '" + name +
+                "' sets \"oauth\" but the stdio transport does not use it");
       }
       if (!entry.command.has_value() || entry.command->empty()) {
         return Fail(ErrorCode::kInvalidArgument,
@@ -316,9 +319,9 @@ Result<McpConfig> LoadMcpConfig() {
                         "the stdio transport");
       }
       if (!entry.url.has_value() || !IsHttpUrl(*entry.url)) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "MCP config server '" + name +
-                        "' needs an http(s) \"url\"");
+        return Fail(
+            ErrorCode::kInvalidArgument,
+            "MCP config server '" + name + "' needs an http(s) \"url\"");
       }
       McpHttpServerConfig server;
       server.name = name;

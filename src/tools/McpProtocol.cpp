@@ -62,13 +62,13 @@ McpResult<void> ValidateJsonObject(std::string_view text,
                                    std::string_view what) {
   glz::generic doc{};
   if (const auto ec = glz::read<kJsonOpts>(doc, text); ec) {
-    return std::unexpected(ProtocolError(
-        std::string{what} + " is not valid JSON: " + glz::format_error(ec, text)));
+    return std::unexpected(
+        ProtocolError(std::string{what} +
+                      " is not valid JSON: " + glz::format_error(ec, text)));
   }
   if (!doc.is_object()) {
-    return std::unexpected(ProtocolError(std::string{what} +
-                                         " must be a JSON object: " +
-                                         std::string{text}));
+    return std::unexpected(ProtocolError(
+        std::string{what} + " must be a JSON object: " + std::string{text}));
   }
   return {};
 }
@@ -77,13 +77,14 @@ McpResult<std::string> DumpNode(const glz::generic& node,
                                 std::string_view what) {
   auto dumped = node.dump();
   if (!dumped) {
-    return std::unexpected(ProtocolError("failed to re-encode " +
-                                         std::string{what}));
+    return std::unexpected(
+        ProtocolError("failed to re-encode " + std::string{what}));
   }
   return std::move(*dumped);
 }
 
-const glz::generic* FindField(const glz::generic& object, std::string_view key) {
+const glz::generic* FindField(const glz::generic& object,
+                              std::string_view key) {
   if (!object.is_object()) {
     return nullptr;
   }
@@ -93,17 +94,17 @@ const glz::generic* FindField(const glz::generic& object, std::string_view key) 
 }
 
 McpResult<std::int64_t> NodeAsInteger(const glz::generic& node,
-                                      std::string_view what,
-                                      std::int64_t min,
+                                      std::string_view what, std::int64_t min,
                                       std::int64_t max) {
   if (!node.is_number()) {
-    return std::unexpected(ProtocolError(std::string{what} + " must be a number"));
+    return std::unexpected(
+        ProtocolError(std::string{what} + " must be a number"));
   }
   const double value = node.get<double>();
   if (!std::isfinite(value) || std::trunc(value) != value ||
       value < static_cast<double>(min) || value > static_cast<double>(max)) {
-    return std::unexpected(ProtocolError(std::string{what} +
-                                         " must be an integer in range"));
+    return std::unexpected(
+        ProtocolError(std::string{what} + " must be an integer in range"));
   }
   return static_cast<std::int64_t>(value);
 }
@@ -111,7 +112,8 @@ McpResult<std::int64_t> NodeAsInteger(const glz::generic& node,
 McpResult<std::string> NodeAsString(const glz::generic& node,
                                     std::string_view what) {
   if (!node.is_string()) {
-    return std::unexpected(ProtocolError(std::string{what} + " must be a string"));
+    return std::unexpected(
+        ProtocolError(std::string{what} + " must be a string"));
   }
   return node.get<std::string>();
 }
@@ -146,9 +148,9 @@ McpResult<McpIncoming> DecodeEnvelope(const glz::generic& doc) {
       frame.id_kind = McpIdKind::kString;
       frame.id = id->get<std::string>();
     } else if (id->is_number()) {
-      const auto number = NodeAsInteger(*id, "id",
-                                        std::numeric_limits<std::int64_t>::min(),
-                                        std::numeric_limits<std::int64_t>::max());
+      const auto number =
+          NodeAsInteger(*id, "id", std::numeric_limits<std::int64_t>::min(),
+                        std::numeric_limits<std::int64_t>::max());
       if (!number.has_value()) {
         return std::unexpected(number.error());
       }
@@ -166,7 +168,8 @@ McpResult<McpIncoming> DecodeEnvelope(const glz::generic& doc) {
       return std::unexpected(text.error());
     }
     if (text->empty()) {
-      return std::unexpected(ProtocolError("frame \"method\" must be non-empty"));
+      return std::unexpected(
+          ProtocolError("frame \"method\" must be non-empty"));
     }
     frame.method = std::move(*text);
     if (const auto* params = FindField(doc, "params")) {
@@ -179,8 +182,8 @@ McpResult<McpIncoming> DecodeEnvelope(const glz::generic& doc) {
     const bool has_result = FindField(doc, "result") != nullptr;
     const bool has_error = FindField(doc, "error") != nullptr;
     if (has_result || has_error) {
-      return std::unexpected(ProtocolError(
-          "frame mixes \"method\" with a response payload"));
+      return std::unexpected(
+          ProtocolError("frame mixes \"method\" with a response payload"));
     }
     frame.kind = frame.id_kind == McpIdKind::kNone && !frame.id_is_null
                      ? McpIncoming::Kind::kNotification
@@ -223,9 +226,9 @@ McpResult<McpIncoming> DecodeEnvelope(const glz::generic& doc) {
     if (code == nullptr) {
       return std::unexpected(ProtocolError("\"error\" is missing \"code\""));
     }
-    auto parsed_code = NodeAsInteger(
-        *code, "error.code", std::numeric_limits<int>::min(),
-        std::numeric_limits<int>::max());
+    auto parsed_code =
+        NodeAsInteger(*code, "error.code", std::numeric_limits<int>::min(),
+                      std::numeric_limits<int>::max());
     if (!parsed_code.has_value()) {
       return std::unexpected(parsed_code.error());
     }
@@ -302,8 +305,8 @@ std::string EncodeMcpToolsListParams(std::string_view next_cursor) {
   return params;
 }
 
-McpResult<std::string> EncodeMcpCallToolParams(std::string_view tool_name,
-                                                std::string_view arguments_json) {
+McpResult<std::string> EncodeMcpCallToolParams(
+    std::string_view tool_name, std::string_view arguments_json) {
   auto valid = ValidateMcpArguments(arguments_json);
   if (!valid.has_value()) {
     return std::unexpected(std::move(valid.error()));
@@ -316,13 +319,15 @@ McpResult<std::string> EncodeMcpCallToolParams(std::string_view tool_name,
   return params;
 }
 
-McpResult<std::string> EncodeMcpRequest(std::int64_t id, std::string_view method,
+McpResult<std::string> EncodeMcpRequest(std::int64_t id,
+                                        std::string_view method,
                                         std::string_view params_json) {
   if (method.empty()) {
     return std::unexpected(ProtocolError("request method must be non-empty"));
   }
   if (!params_json.empty()) {
-    if (auto valid = ValidateJsonObject(params_json, "params"); !valid.has_value()) {
+    if (auto valid = ValidateJsonObject(params_json, "params");
+        !valid.has_value()) {
       return std::unexpected(valid.error());
     }
   }
@@ -343,10 +348,12 @@ McpResult<std::string> EncodeMcpRequest(std::int64_t id, std::string_view method
 McpResult<std::string> EncodeMcpNotification(std::string_view method,
                                              std::string_view params_json) {
   if (method.empty()) {
-    return std::unexpected(ProtocolError("notification method must be non-empty"));
+    return std::unexpected(
+        ProtocolError("notification method must be non-empty"));
   }
   if (!params_json.empty()) {
-    if (auto valid = ValidateJsonObject(params_json, "params"); !valid.has_value()) {
+    if (auto valid = ValidateJsonObject(params_json, "params");
+        !valid.has_value()) {
       return std::unexpected(valid.error());
     }
   }
@@ -415,8 +422,8 @@ McpResult<void> McpFrameDecoder::Feed(std::string_view bytes,
       --end;  // Tolerate CRLF framing.
     }
     if (end > start) {
-      auto frame = DecodeMcpFrame(
-          std::string_view{buffer_}.substr(start, end - start));
+      auto frame =
+          DecodeMcpFrame(std::string_view{buffer_}.substr(start, end - start));
       if (!frame.has_value()) {
         buffer_.erase(0, newline + 1);
         return std::unexpected(frame.error());
@@ -437,14 +444,13 @@ McpResult<void> McpFrameDecoder::Feed(std::string_view bytes,
   return {};
 }
 
-McpResult<McpServerInfo> ParseInitializeResult(
-    std::string_view result_json) {
+McpResult<McpServerInfo> ParseInitializeResult(std::string_view result_json) {
   constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
   glz::generic doc{};
   if (const auto ec = glz::read<kReadOpts>(doc, result_json); ec) {
-    return std::unexpected(ProtocolError(
-        std::string{"initialize result is not valid JSON: "} +
-        glz::format_error(ec, result_json)));
+    return std::unexpected(
+        ProtocolError(std::string{"initialize result is not valid JSON: "} +
+                      glz::format_error(ec, result_json)));
   }
   if (!doc.is_object()) {
     return std::unexpected(
@@ -461,14 +467,13 @@ McpResult<McpServerInfo> ParseInitializeResult(
       parsed.protocol_version != "2025-03-26" &&
       parsed.protocol_version != "2025-06-18" &&
       parsed.protocol_version != "2025-11-25") {
-    return std::unexpected(ProtocolError(
-        "server negotiated unsupported protocol version '" +
-        parsed.protocol_version + "'"));
+    return std::unexpected(
+        ProtocolError("server negotiated unsupported protocol version '" +
+                      parsed.protocol_version + "'"));
   }
   if (const auto* server_info = FindField(doc, "serverInfo")) {
     if (!server_info->is_object()) {
-      return std::unexpected(
-          ProtocolError("serverInfo must be an object"));
+      return std::unexpected(ProtocolError("serverInfo must be an object"));
     }
     if (const auto* name = FindField(*server_info, "name");
         name != nullptr && name->is_string()) {
@@ -490,16 +495,18 @@ McpResult<void> ValidateMcpArguments(std::string_view arguments_json) {
 McpResult<McpToolsPage> ParseToolsListResult(std::string_view result_json) {
   glz::generic doc{};
   if (const auto ec = glz::read<kJsonOpts>(doc, result_json); ec) {
-    return std::unexpected(ProtocolError(
-        std::string{"tools/list result is not valid JSON: "} +
-        glz::format_error(ec, result_json)));
+    return std::unexpected(
+        ProtocolError(std::string{"tools/list result is not valid JSON: "} +
+                      glz::format_error(ec, result_json)));
   }
   if (!doc.is_object()) {
-    return std::unexpected(ProtocolError("tools/list result must be an object"));
+    return std::unexpected(
+        ProtocolError("tools/list result must be an object"));
   }
   const auto* tools = FindField(doc, "tools");
   if (tools == nullptr || !tools->is_array()) {
-    return std::unexpected(ProtocolError("tools/list result is missing \"tools\""));
+    return std::unexpected(
+        ProtocolError("tools/list result is missing \"tools\""));
   }
 
   McpToolsPage page;
@@ -512,16 +519,17 @@ McpResult<McpToolsPage> ParseToolsListResult(std::string_view result_json) {
     }
     const auto* name = FindField(entry, "name");
     if (name == nullptr) {
-      return std::unexpected(ProtocolError("tools/list entry is missing \"name\""));
+      return std::unexpected(
+          ProtocolError("tools/list entry is missing \"name\""));
     }
     auto parsed_name = NodeAsString(*name, "tools/list tool name");
     if (!parsed_name.has_value()) {
       return std::unexpected(parsed_name.error());
     }
     if (!IsPortableToolName(*parsed_name)) {
-      return std::unexpected(ProtocolError(
-          "tools/list tool name '" + *parsed_name +
-          "' is not portable ([A-Za-z0-9_-]{1,128})"));
+      return std::unexpected(
+          ProtocolError("tools/list tool name '" + *parsed_name +
+                        "' is not portable ([A-Za-z0-9_-]{1,128})"));
     }
     McpToolDescriptor descriptor{.name = std::move(*parsed_name)};
     if (const auto* description = FindField(entry, "description")) {
@@ -560,12 +568,13 @@ McpResult<McpToolsPage> ParseToolsListResult(std::string_view result_json) {
 McpResult<McpCallResult> ParseCallToolResult(std::string_view result_json) {
   glz::generic doc{};
   if (const auto ec = glz::read<kJsonOpts>(doc, result_json); ec) {
-    return std::unexpected(ProtocolError(
-        std::string{"tools/call result is not valid JSON: "} +
-        glz::format_error(ec, result_json)));
+    return std::unexpected(
+        ProtocolError(std::string{"tools/call result is not valid JSON: "} +
+                      glz::format_error(ec, result_json)));
   }
   if (!doc.is_object()) {
-    return std::unexpected(ProtocolError("tools/call result must be an object"));
+    return std::unexpected(
+        ProtocolError("tools/call result must be an object"));
   }
 
   McpCallResult result{.raw_result_json = std::string{result_json}};

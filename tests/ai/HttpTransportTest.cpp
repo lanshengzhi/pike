@@ -118,9 +118,8 @@ std::string JoinChunks(const std::vector<std::string>& chunks) {
 struct ObservedTransfer {
   TransferLog log{};
   std::vector<StreamEvent> events{};
-  OpenAiStreamDecoder decoder{[this](const StreamEvent& ev) {
-    events.push_back(ev);
-  }};
+  OpenAiStreamDecoder decoder{
+      [this](const StreamEvent& ev) { events.push_back(ev); }};
   SseParser parser{[this](const SseParser::Event& ev) {
     REQUIRE(decoder.FeedSseEvent(ev).has_value());
   }};
@@ -128,19 +127,19 @@ struct ObservedTransfer {
 
 }  // namespace
 
-TEST_CASE("HttpTransport: PIKE_TRACE unset records nothing and transfers normally") {
+TEST_CASE(
+    "HttpTransport: PIKE_TRACE unset records nothing and transfers normally") {
   EnvGuard guard("PIKE_TRACE");
   pike::EventLoop loop;
   auto transport = HttpTransport::Create(loop);
   REQUIRE(transport.has_value());
   CHECK(!transport->Tracing());
 
-  LoopbackHttpServer server{
-      loop, [](std::string_view) {
-        HttpResponseScript script;
-        script.chunks = {"untraced-body"};
-        return script;
-      }};
+  LoopbackHttpServer server{loop, [](std::string_view) {
+                              HttpResponseScript script;
+                              script.chunks = {"untraced-body"};
+                              return script;
+                            }};
   REQUIRE(server.ok());
 
   TransferLog log;
@@ -164,7 +163,9 @@ TEST_CASE("HttpTransport: unwritable PIKE_TRACE fails Create with kIoError") {
   CHECK(transport.error().code == pike::ErrorCode::kIoError);
 }
 
-TEST_CASE("HttpTransport: a second live transport on the same PIKE_TRACE path fails Create without truncating the first") {
+TEST_CASE(
+    "HttpTransport: a second live transport on the same PIKE_TRACE path fails "
+    "Create without truncating the first") {
   EnvGuard trace_guard("PIKE_TRACE");
   const std::string path = TempTracePath() + ".collision";
   std::remove(path.c_str());
@@ -207,7 +208,9 @@ TEST_CASE("HttpTransport: a second live transport on the same PIKE_TRACE path fa
   CHECK(contents->find(": PIKE_TRACE response 200\n") != std::string::npos);
 }
 
-TEST_CASE("HttpTransport: trace write failures surface at on_complete instead of silently truncating") {
+TEST_CASE(
+    "HttpTransport: trace write failures surface at on_complete instead of "
+    "silently truncating") {
   if (::access("/dev/full", W_OK) != 0) {
     return;  // Environment lacks /dev/full; nothing deterministic to assert.
   }
@@ -269,13 +272,16 @@ TEST_CASE("HttpTransport: Start fails fast when the trace cannot be written") {
   HttpRequest request{.method = "POST",
                       .url = "http://127.0.0.1:9/v1/chat/completions"};
   request.body = std::string(1 << 20, 'x');
-  const auto op = transport->Start(std::move(request), HttpTransport::Handlers{});
+  const auto op =
+      transport->Start(std::move(request), HttpTransport::Handlers{});
   REQUIRE(!op.has_value());
   CHECK(op.error().code == pike::ErrorCode::kIoError);
   CHECK(op.error().message.find("TraceRecorder") != std::string::npos);
 }
 
-TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays through MockAdapter") {
+TEST_CASE(
+    "HttpTransport: PIKE_TRACE set records redacted traffic that replays "
+    "through MockAdapter") {
   EnvGuard trace_guard("PIKE_TRACE");
   EnvGuard mock_sse_guard("PIKE_MOCK_SSE");
   EnvGuard mock_err_guard("PIKE_MOCK_ERROR");
@@ -313,9 +319,8 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
   REQUIRE(server.ok());
 
   std::vector<StreamEvent> live_events;
-  OpenAiStreamDecoder decoder{[&live_events](const StreamEvent& ev) {
-    live_events.push_back(ev);
-  }};
+  OpenAiStreamDecoder decoder{
+      [&live_events](const StreamEvent& ev) { live_events.push_back(ev); }};
   SseParser parser{[&decoder](const SseParser::Event& ev) {
     REQUIRE(decoder.FeedSseEvent(ev).has_value());
   }};
@@ -340,8 +345,7 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
                      {"Cookie", "pike-secret-cookie"},
                      {"Content-Type", "application/json"}};
   request.body = R"({"model":"mock-model"})";
-  const auto op =
-      transport->Start(std::move(request), std::move(handlers));
+  const auto op = transport->Start(std::move(request), std::move(handlers));
   REQUIRE(op.has_value());
   REQUIRE(loop.RunUntil(*op, pike::EventLoop::Now() + 5s).has_value());
 
@@ -382,9 +386,8 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
   script.sse_replay = *contents;
   MockAdapter adapter{std::move(script)};
   std::vector<StreamEvent> replayed;
-  const auto st = adapter.Stream({}, [&replayed](const StreamEvent& ev) {
-    replayed.push_back(ev);
-  });
+  const auto st = adapter.Stream(
+      {}, [&replayed](const StreamEvent& ev) { replayed.push_back(ev); });
   REQUIRE(st.has_value());
   REQUIRE(replayed.size() == live_events.size());
   for (std::size_t i = 0; i < replayed.size(); ++i) {
@@ -393,7 +396,9 @@ TEST_CASE("HttpTransport: PIKE_TRACE set records redacted traffic that replays t
   }
 }
 
-TEST_CASE("HttpTransport: non-OpenAI provider stream records and replays provider-neutrally through SseParser") {
+TEST_CASE(
+    "HttpTransport: non-OpenAI provider stream records and replays "
+    "provider-neutrally through SseParser") {
   EnvGuard trace_guard("PIKE_TRACE");
   const std::string path = TempTracePath() + ".anthropic";
   std::remove(path.c_str());
@@ -446,9 +451,10 @@ TEST_CASE("HttpTransport: non-OpenAI provider stream records and replays provide
   REQUIRE(server.ok());
 
   std::vector<pike::ai::SseParser::Event> live_events;
-  pike::ai::SseParser parser{[&live_events](const pike::ai::SseParser::Event& ev) {
-    live_events.push_back(ev);
-  }};
+  pike::ai::SseParser parser{
+      [&live_events](const pike::ai::SseParser::Event& ev) {
+        live_events.push_back(ev);
+      }};
 
   TransferLog log;
   HttpTransport::Handlers handlers = LoggingHandlers(log);
@@ -464,7 +470,8 @@ TEST_CASE("HttpTransport: non-OpenAI provider stream records and replays provide
     parser.Complete();
   };
 
-  HttpRequest request{.method = "POST", .url = server.BaseUrl() + "/v1/messages"};
+  HttpRequest request{.method = "POST",
+                      .url = server.BaseUrl() + "/v1/messages"};
   request.headers = {{"X-Api-Key", "pike-secret-anthropic-key"},
                      {"Anthropic-Version", "2023-06-01"},
                      {"Content-Type", "application/json"}};
@@ -491,8 +498,9 @@ TEST_CASE("HttpTransport: non-OpenAI provider stream records and replays provide
         std::string::npos);
   CHECK(contents->find(": PIKE_TRACE request-header Anthropic-Version: "
                        "2023-06-01\n") != std::string::npos);
-  CHECK(contents->find(": PIKE_TRACE response-header Anthropic-Organization-Id: "
-                       "org-pike-test\n") != std::string::npos);
+  CHECK(
+      contents->find(": PIKE_TRACE response-header Anthropic-Organization-Id: "
+                     "org-pike-test\n") != std::string::npos);
   CHECK(contents->find(": PIKE_TRACE request-body | "
                        "{\"model\":\"claude-mock\",\"max_tokens\":64}\n") !=
         std::string::npos);
@@ -517,13 +525,16 @@ TEST_CASE("HttpTransport: non-OpenAI provider stream records and replays provide
   }
 }
 
-TEST_CASE("HttpTransport: concurrent traced transfers write isolated per-request files that replay through MockAdapter") {
+TEST_CASE(
+    "HttpTransport: concurrent traced transfers write isolated per-request "
+    "files that replay through MockAdapter") {
   EnvGuard trace_guard("PIKE_TRACE");
   EnvGuard mock_sse_guard("PIKE_MOCK_SSE");
   EnvGuard mock_err_guard("PIKE_MOCK_ERROR");
   const std::string path = TempConcurrentTracePath();
-  const std::string alpha_path = path;           // Started first  -> <path>
-  const std::string beta_path = path + ".req1";  // Started second -> <path>.req1
+  const std::string alpha_path = path;  // Started first  -> <path>
+  const std::string beta_path =
+      path + ".req1";  // Started second -> <path>.req1
   setenv("PIKE_TRACE", path.c_str(), 1);
 
   pike::EventLoop loop;
@@ -571,8 +582,7 @@ TEST_CASE("HttpTransport: concurrent traced transfers write isolated per-request
           // rather than ran sequentially.
           overlapped = completions_seen == 0;
         }
-        const bool is_alpha =
-            request.find("/alpha") != std::string_view::npos;
+        const bool is_alpha = request.find("/alpha") != std::string_view::npos;
         HttpResponseScript script;
         script.headers = {{"Content-Type", "text/event-stream"}};
         if (is_alpha) {
@@ -600,20 +610,19 @@ TEST_CASE("HttpTransport: concurrent traced transfers write isolated per-request
     alpha.log.chunks.emplace_back(chunk);
     alpha.parser.Feed(chunk);
   };
-  alpha_handlers.on_complete =
-      [&alpha, &completions_seen](OpId op, const pike::HttpTransferResult& r) {
-        alpha.log.completed = true;
-        alpha.log.completed_op = op;
-        alpha.log.outcome = r;
-        alpha.parser.Complete();
-        ++completions_seen;
-      };
+  alpha_handlers.on_complete = [&alpha, &completions_seen](
+                                   OpId op, const pike::HttpTransferResult& r) {
+    alpha.log.completed = true;
+    alpha.log.completed_op = op;
+    alpha.log.outcome = r;
+    alpha.parser.Complete();
+    ++completions_seen;
+  };
   const auto alpha_op =
       transport->Start(std::move(alpha_request), std::move(alpha_handlers));
   REQUIRE(alpha_op.has_value());
 
-  HttpRequest beta_request{.method = "POST",
-                           .url = server.BaseUrl() + "/beta"};
+  HttpRequest beta_request{.method = "POST", .url = server.BaseUrl() + "/beta"};
   beta_request.headers = {{"Authorization", "Bearer pike-secret-token"},
                           {"Content-Type", "application/json"}};
   beta_request.body = R"({"model":"mock-model","request":"beta"})";
@@ -622,14 +631,14 @@ TEST_CASE("HttpTransport: concurrent traced transfers write isolated per-request
     beta.log.chunks.emplace_back(chunk);
     beta.parser.Feed(chunk);
   };
-  beta_handlers.on_complete =
-      [&beta, &completions_seen](OpId op, const pike::HttpTransferResult& r) {
-        beta.log.completed = true;
-        beta.log.completed_op = op;
-        beta.log.outcome = r;
-        beta.parser.Complete();
-        ++completions_seen;
-      };
+  beta_handlers.on_complete = [&beta, &completions_seen](
+                                  OpId op, const pike::HttpTransferResult& r) {
+    beta.log.completed = true;
+    beta.log.completed_op = op;
+    beta.log.outcome = r;
+    beta.parser.Complete();
+    ++completions_seen;
+  };
   const auto beta_op =
       transport->Start(std::move(beta_request), std::move(beta_handlers));
   REQUIRE(beta_op.has_value());
@@ -673,26 +682,24 @@ TEST_CASE("HttpTransport: concurrent traced transfers write isolated per-request
 
   // Each per-request trace is a self-contained v1 fixture: replayed through
   // the Mock Adapter it reproduces that request's exact live event stream.
-  const auto replay_matches =
-      [](const std::string& trace, const std::vector<StreamEvent>& live) {
-        MockScript script;
-        script.sse_replay = trace;
-        MockAdapter adapter{std::move(script)};
-        std::vector<StreamEvent> replayed;
-        const auto st =
-            adapter.Stream({}, [&replayed](const StreamEvent& ev) {
-              replayed.push_back(ev);
-            });
-        if (!st.has_value() || replayed.size() != live.size()) {
-          return false;
-        }
-        for (std::size_t i = 0; i < replayed.size(); ++i) {
-          if (!(replayed[i] == live[i])) {
-            return false;
-          }
-        }
-        return true;
-      };
+  const auto replay_matches = [](const std::string& trace,
+                                 const std::vector<StreamEvent>& live) {
+    MockScript script;
+    script.sse_replay = trace;
+    MockAdapter adapter{std::move(script)};
+    std::vector<StreamEvent> replayed;
+    const auto st = adapter.Stream(
+        {}, [&replayed](const StreamEvent& ev) { replayed.push_back(ev); });
+    if (!st.has_value() || replayed.size() != live.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < replayed.size(); ++i) {
+      if (!(replayed[i] == live[i])) {
+        return false;
+      }
+    }
+    return true;
+  };
   CHECK(replay_matches(*alpha_trace, alpha.events));
   CHECK(replay_matches(*beta_trace, beta.events));
 }

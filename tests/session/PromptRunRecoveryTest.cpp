@@ -48,11 +48,11 @@ using pike::session::ReadModelPatch;
 using pike::session::RecoveryEvent;
 using pike::session::RecoveryPhase;
 using pike::session::RecoveryPolicy;
-using pike::session::RunFinished;
-using pike::session::RunOutcome;
 using pike::session::RecoveryRetryCountdown;
 using pike::session::RecoveryRetryScheduled;
 using pike::session::RecoveryRetryStarted;
+using pike::session::RunFinished;
+using pike::session::RunOutcome;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
 using pike::session::SessionStatus;
@@ -100,11 +100,11 @@ std::string ReadFileText(const std::string& dir, std::string_view name) {
 }
 
 ToolCall BashAppend(std::string id, std::string path) {
-  return ToolCall{.index = 0,
-                  .id = std::move(id),
-                  .name = "bash",
-                  .arguments =
-                      "{\"command\":\"printf x >> " + std::move(path) + "\"}"};
+  return ToolCall{
+      .index = 0,
+      .id = std::move(id),
+      .name = "bash",
+      .arguments = "{\"command\":\"printf x >> " + std::move(path) + "\"}"};
 }
 
 RecoveryPolicy::Config FastRecovery(std::chrono::milliseconds base,
@@ -142,8 +142,7 @@ CapturedStream DrainAll(pike::session::ReadModelSubscription& subscription) {
 template <typename T>
 std::size_t CountPatches(const std::vector<ReadModelPatch>& patches) {
   return static_cast<std::size_t>(std::count_if(
-      patches.begin(), patches.end(),
-      [](const ReadModelPatch& patch) {
+      patches.begin(), patches.end(), [](const ReadModelPatch& patch) {
         return std::holds_alternative<T>(patch.payload);
       }));
 }
@@ -156,14 +155,13 @@ struct RunStats {
 RunStats RunRewordedRateLimit(std::string message) {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
-      MockTurn{.terminal_error =
-                   pike::MakeError(pike::ErrorCode::kRateLimited,
-                                   std::move(message))},
+      MockTurn{.terminal_error = pike::MakeError(pike::ErrorCode::kRateLimited,
+                                                 std::move(message))},
       MockTurn{.events = {TextDelta{.text = "recovered"},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
@@ -171,13 +169,13 @@ RunStats RunRewordedRateLimit(std::string message) {
   pike::session::ConversationHistory history{"s-reword"};
   SessionCoordinator::Config config;
   config.model = "mock-model";
-  config.recovery = FastRecovery(std::chrono::milliseconds{1},
-                                 std::chrono::milliseconds{1});
+  config.recovery =
+      FastRecovery(std::chrono::milliseconds{1}, std::chrono::milliseconds{1});
   SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
   std::size_t retries = 0;
-  [[maybe_unused]] auto stream = coordinator.Subscribe(
-      256, [&retries](const ReadModelEvent& event) {
+  [[maybe_unused]] auto stream =
+      coordinator.Subscribe(256, [&retries](const ReadModelEvent& event) {
         const auto* patch = std::get_if<ReadModelPatch>(&event);
         if (patch != nullptr &&
             std::holds_alternative<RecoveryRetryScheduled>(patch->payload)) {
@@ -186,17 +184,18 @@ RunStats RunRewordedRateLimit(std::string message) {
       });
   const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
   REQUIRE(result.has_value());
-  return RunStats{.requests = adapter.Requests().size(),
-                  .retries = retries};
+  return RunStats{.requests = adapter.Requests().size(), .retries = retries};
 }
 
 }  // namespace
 
-TEST_CASE("TurnEngine: rate-limited failures retry on the reactor timer without rerunning tools") {
+TEST_CASE(
+    "TurnEngine: rate-limited failures retry on the reactor timer without "
+    "rerunning tools") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   pike::Error rate_limited =
       pike::MakeError(pike::ErrorCode::kRateLimited, "slow down");
@@ -215,16 +214,14 @@ TEST_CASE("TurnEngine: rate-limited failures retry on the reactor timer without 
   std::vector<RecoveryEvent> recovery;
   TurnEngine::Config config;
   config.model = "mock-model";
-  config.recovery = FastRecovery(std::chrono::milliseconds{1},
-                                 std::chrono::milliseconds{5});
+  config.recovery =
+      FastRecovery(std::chrono::milliseconds{1}, std::chrono::milliseconds{5});
   TurnEngine engine{loop, adapter, pipeline, config};
 
   const auto started = pike::EventLoop::Now();
   const auto result = engine.Run(
       "do the work", {}, {},
-      [&recovery](const RecoveryEvent& event) {
-        recovery.push_back(event);
-      });
+      [&recovery](const RecoveryEvent& event) { recovery.push_back(event); });
   const auto elapsed = pike::EventLoop::Now() - started;
 
   REQUIRE(result.has_value());
@@ -243,12 +240,10 @@ TEST_CASE("TurnEngine: rate-limited failures retry on the reactor timer without 
   bool countdown = false;
   bool started_retry = false;
   for (const RecoveryEvent& event : recovery) {
-    scheduled = scheduled ||
-                event.kind == RecoveryEvent::Kind::kRetryScheduled;
-    countdown = countdown ||
-                event.kind == RecoveryEvent::Kind::kRetryCountdown;
-    started_retry = started_retry ||
-                    event.kind == RecoveryEvent::Kind::kRetryStarted;
+    scheduled = scheduled || event.kind == RecoveryEvent::Kind::kRetryScheduled;
+    countdown = countdown || event.kind == RecoveryEvent::Kind::kRetryCountdown;
+    started_retry =
+        started_retry || event.kind == RecoveryEvent::Kind::kRetryStarted;
     if (event.kind == RecoveryEvent::Kind::kRetryScheduled) {
       CHECK(event.error_code == pike::ErrorCode::kRateLimited);
       CHECK(event.attempt == 1);
@@ -261,17 +256,18 @@ TEST_CASE("TurnEngine: rate-limited failures retry on the reactor timer without 
   CHECK(started_retry);
 }
 
-TEST_CASE("TurnEngine: retry budget exhaustion returns the last structured error") {
+TEST_CASE(
+    "TurnEngine: retry budget exhaustion returns the last structured error") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   for (int i = 0; i < 3; ++i) {
     MockTurn turn;
-    turn.terminal_error = pike::MakeError(
-        pike::ErrorCode::kUpstreamServerError, "upstream is unavailable");
+    turn.terminal_error = pike::MakeError(pike::ErrorCode::kUpstreamServerError,
+                                          "upstream is unavailable");
     script.turns.push_back(std::move(turn));
   }
   MockAdapter adapter{std::move(script)};
@@ -281,9 +277,8 @@ TEST_CASE("TurnEngine: retry budget exhaustion returns the last structured error
   config.recovery = FastRecovery(std::chrono::milliseconds{1},
                                  std::chrono::milliseconds{1}, 2);
   TurnEngine engine{loop, adapter, pipeline, config};
-  const auto result = engine.Run(
-      "go", {}, {},
-      [&retries](const RecoveryEvent& event) {
+  const auto result =
+      engine.Run("go", {}, {}, [&retries](const RecoveryEvent& event) {
         if (event.kind == RecoveryEvent::Kind::kRetryScheduled) {
           ++retries;
         }
@@ -295,20 +290,22 @@ TEST_CASE("TurnEngine: retry budget exhaustion returns the last structured error
   CHECK(retries == 2);
 }
 
-TEST_CASE("TurnEngine: context overflow compacts to a smaller request and continues") {
+TEST_CASE(
+    "TurnEngine: context overflow compacts to a smaller request and "
+    "continues") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
       MockTurn{.events = {TextDelta{.text = "Checking. "},
                           BashAppend("c_append", "side_effects.txt"),
                           StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.terminal_error = pike::MakeError(
-                   pike::ErrorCode::kContextLengthExceeded,
-                   "maximum context length exceeded")},
+      MockTurn{.terminal_error =
+                   pike::MakeError(pike::ErrorCode::kContextLengthExceeded,
+                                   "maximum context length exceeded")},
       MockTurn{.events = {TextDelta{.text = "finished after compaction"},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
@@ -317,8 +314,8 @@ TEST_CASE("TurnEngine: context overflow compacts to a smaller request and contin
   std::vector<RecoveryEvent> recovery;
   TurnEngine::Config config;
   config.model = "mock-model";
-  config.recovery = FastRecovery(std::chrono::milliseconds{1},
-                                 std::chrono::milliseconds{1});
+  config.recovery =
+      FastRecovery(std::chrono::milliseconds{1}, std::chrono::milliseconds{1});
   config.summarizer = [](const pike::session::CompactionPlan& plan)
       -> pike::Result<std::string> {
     CHECK(plan.compacted_record_count == 3);
@@ -328,9 +325,7 @@ TEST_CASE("TurnEngine: context overflow compacts to a smaller request and contin
 
   const auto result = engine.Run(
       "do the work", {}, {},
-      [&recovery](const RecoveryEvent& event) {
-        recovery.push_back(event);
-      });
+      [&recovery](const RecoveryEvent& event) { recovery.push_back(event); });
 
   REQUIRE(result.has_value());
   CHECK(result->assistant_text == "finished after compaction");
@@ -363,17 +358,19 @@ TEST_CASE("TurnEngine: context overflow compacts to a smaller request and contin
   CHECK(saw_boundary);
 }
 
-TEST_CASE("SessionCoordinator: retry countdown and attempt count are projected into the ReadModel") {
+TEST_CASE(
+    "SessionCoordinator: retry countdown and attempt count are projected into "
+    "the ReadModel") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
-      MockTurn{.terminal_error =
-                   pike::MakeError(pike::ErrorCode::kRateLimited,
-                                   "provider-specific prose that must not be parsed")},
+      MockTurn{.terminal_error = pike::MakeError(
+                   pike::ErrorCode::kRateLimited,
+                   "provider-specific prose that must not be parsed")},
       MockTurn{.events = {TextDelta{.text = "ok"},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
@@ -389,19 +386,18 @@ TEST_CASE("SessionCoordinator: retry countdown and attempt count are projected i
   std::vector<ReadModelPatch> patches;
   ReadModelBase during_retry{};
   bool sampled = false;
-  auto stream = coordinator.Subscribe(
-      512, [&](const ReadModelEvent& event) {
-        const auto* patch = std::get_if<ReadModelPatch>(&event);
-        if (patch == nullptr) {
-          return;
-        }
-        patches.push_back(*patch);
-        if (!sampled &&
-            std::holds_alternative<RecoveryRetryCountdown>(patch->payload)) {
-          during_retry = coordinator.Snapshot();
-          sampled = true;
-        }
-      });
+  auto stream = coordinator.Subscribe(512, [&](const ReadModelEvent& event) {
+    const auto* patch = std::get_if<ReadModelPatch>(&event);
+    if (patch == nullptr) {
+      return;
+    }
+    patches.push_back(*patch);
+    if (!sampled &&
+        std::holds_alternative<RecoveryRetryCountdown>(patch->payload)) {
+      during_retry = coordinator.Snapshot();
+      sampled = true;
+    }
+  });
 
   const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
   REQUIRE(result.has_value());
@@ -431,17 +427,20 @@ TEST_CASE("SessionCoordinator: retry countdown and attempt count are projected i
 
   CapturedStream captured = DrainAll(stream);
   REQUIRE(captured.saw_base);
-  const auto applied = ApplyReadModelPatches(captured.initial, captured.patches);
+  const auto applied =
+      ApplyReadModelPatches(captured.initial, captured.patches);
   REQUIRE(applied.has_value());
   CHECK(*applied == final_state);
 }
 
-TEST_CASE("SessionCoordinator: overflow commits a boundary to history and journal without replaying tools") {
+TEST_CASE(
+    "SessionCoordinator: overflow commits a boundary to history and journal "
+    "without replaying tools") {
   pike::test::TempSessionDb db;
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   auto journal = pike::session::JournalWriter::Open(db.path());
   REQUIRE(journal.has_value());
@@ -455,11 +454,13 @@ TEST_CASE("SessionCoordinator: overflow commits a boundary to history and journa
       MockTurn{.events = {TextDelta{.text = "Checking. "},
                           BashAppend("c_append", "side_effects.txt"),
                           StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.terminal_error = pike::MakeError(
-                   pike::ErrorCode::kContextLengthExceeded,
-                   "context window is full")},
-      MockTurn{.events = {TextDelta{.text = "Work summary: the file was appended once."},
-                          StreamFinished{.reason = FinishReason::kStop}}},
+      MockTurn{.terminal_error =
+                   pike::MakeError(pike::ErrorCode::kContextLengthExceeded,
+                                   "context window is full")},
+      MockTurn{
+          .events = {TextDelta{.text =
+                                   "Work summary: the file was appended once."},
+                     StreamFinished{.reason = FinishReason::kStop}}},
       MockTurn{.events = {TextDelta{.text = "done"},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
@@ -471,8 +472,8 @@ TEST_CASE("SessionCoordinator: overflow commits a boundary to history and journa
   SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
   std::vector<ReadModelPatch> patches;
-  auto stream = coordinator.Subscribe(
-      512, [&patches](const ReadModelEvent& event) {
+  auto stream =
+      coordinator.Subscribe(512, [&patches](const ReadModelEvent& event) {
         if (const auto* patch = std::get_if<ReadModelPatch>(&event)) {
           patches.push_back(*patch);
         }
@@ -496,8 +497,7 @@ TEST_CASE("SessionCoordinator: overflow commits a boundary to history and journa
     if (const auto* boundary =
             std::get_if<CompactionBoundaryRecord>(&record.record)) {
       saw_boundary = true;
-      CHECK(boundary->summary ==
-            "Work summary: the file was appended once.");
+      CHECK(boundary->summary == "Work summary: the file was appended once.");
       CHECK(boundary->compacted_record_count == 3);
     }
   }
@@ -510,8 +510,7 @@ TEST_CASE("SessionCoordinator: overflow commits a boundary to history and journa
     if (const auto* boundary =
             std::get_if<CompactionBoundaryRecord>(&stored.record)) {
       persisted_boundary = true;
-      CHECK(boundary->summary ==
-            "Work summary: the file was appended once.");
+      CHECK(boundary->summary == "Work summary: the file was appended once.");
       CHECK(boundary->compacted_record_count == 3);
     }
   }
@@ -546,12 +545,15 @@ TEST_CASE("SessionCoordinator: overflow commits a boundary to history and journa
 
   CapturedStream captured = DrainAll(stream);
   REQUIRE(captured.saw_base);
-  const auto applied = ApplyReadModelPatches(captured.initial, captured.patches);
+  const auto applied =
+      ApplyReadModelPatches(captured.initial, captured.patches);
   REQUIRE(applied.has_value());
   CHECK(*applied == snapshot);
 }
 
-TEST_CASE("SessionCoordinator: reworded provider error text preserves retry behavior") {
+TEST_CASE(
+    "SessionCoordinator: reworded provider error text preserves retry "
+    "behavior") {
   const RunStats first =
       RunRewordedRateLimit("FreeUsageLimitError: monthly usage limit reached");
   const RunStats second =
@@ -563,16 +565,18 @@ TEST_CASE("SessionCoordinator: reworded provider error text preserves retry beha
   CHECK(second.retries == 1);
 }
 
-TEST_CASE("SessionCoordinator: interrupt during retry backoff ends the run without waiting") {
+TEST_CASE(
+    "SessionCoordinator: interrupt during retry backoff ends the run without "
+    "waiting") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
-      MockTurn{.terminal_error = pike::MakeError(
-                   pike::ErrorCode::kRateLimited, "slow down")},
+      MockTurn{.terminal_error =
+                   pike::MakeError(pike::ErrorCode::kRateLimited, "slow down")},
   };
   MockAdapter adapter{std::move(script)};
   pike::session::ConversationHistory history{"s-retry-interrupt"};
@@ -584,11 +588,10 @@ TEST_CASE("SessionCoordinator: interrupt during retry backoff ends the run witho
   SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
   bool interrupt_submitted = false;
-  const pike::OpId timer = loop.ScheduleTimerAfter(
-      pike::EventLoop::Milliseconds{20}, [&] {
+  const pike::OpId timer =
+      loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{20}, [&] {
         interrupt_submitted =
-            coordinator
-                .Submit(SessionCommand{pike::session::InterruptRun{}})
+            coordinator.Submit(SessionCommand{pike::session::InterruptRun{}})
                 .has_value();
       });
 
@@ -617,11 +620,11 @@ TEST_CASE("SessionCoordinator: interrupt during retry backoff ends the run witho
   // The RunFinished patch carries the three-valued outcome with the real
   // error as the aborted detail.
   const CapturedStream captured = DrainAll(stream);
-  const auto finished = std::find_if(
-      captured.patches.begin(), captured.patches.end(),
-      [](const ReadModelPatch& patch) {
-        return std::holds_alternative<RunFinished>(patch.payload);
-      });
+  const auto finished =
+      std::find_if(captured.patches.begin(), captured.patches.end(),
+                   [](const ReadModelPatch& patch) {
+                     return std::holds_alternative<RunFinished>(patch.payload);
+                   });
   REQUIRE(finished != captured.patches.end());
   const auto& terminal = std::get<RunFinished>(finished->payload);
   CHECK(terminal.outcome == pike::session::RunOutcome::kAborted);

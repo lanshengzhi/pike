@@ -58,9 +58,9 @@ class McpHttpClient final : public McpToolSource {
  public:
   // `transport` must outlive this client; the presenter is invoked on the
   // reactor thread with the authorization URL the user must open.
-  McpHttpClient(pike::EventLoop& loop, pike::ai::HttpTransport& transport,
-                McpOAuthClient::AuthorizationPresenter
-                    authorization_presenter = {});
+  McpHttpClient(
+      pike::EventLoop& loop, pike::ai::HttpTransport& transport,
+      McpOAuthClient::AuthorizationPresenter authorization_presenter = {});
   ~McpHttpClient() override;
   McpHttpClient(const McpHttpClient&) = delete;
   McpHttpClient& operator=(const McpHttpClient&) = delete;
@@ -74,8 +74,8 @@ class McpHttpClient final : public McpToolSource {
   [[nodiscard]] bool Running() const noexcept override;
   [[nodiscard]] const std::string& ServerName() const noexcept override;
   [[nodiscard]] const McpServerInfo& Info() const noexcept;
-  [[nodiscard]] const std::vector<McpToolDescriptor>& Tools() const noexcept
-      override;
+  [[nodiscard]] const std::vector<McpToolDescriptor>& Tools()
+      const noexcept override;
   // Mcp-Session-Id returned by the server; empty when it issued none.
   [[nodiscard]] const std::string& SessionId() const noexcept;
 

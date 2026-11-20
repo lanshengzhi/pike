@@ -24,8 +24,8 @@ using pike::ai::TextDelta;
 using pike::session::AssistantTurnRecord;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::CompactionEntry;
-using pike::session::CompactionPlanOptions;
 using pike::session::CompactionPlanner;
+using pike::session::CompactionPlanOptions;
 using pike::session::ConversationRecord;
 using pike::session::ToolCallRecord;
 using pike::session::ToolExecutionRecord;
@@ -50,7 +50,8 @@ std::vector<CompactionEntry> Entries(const std::vector<Identified>& records) {
 
 }  // namespace
 
-TEST_CASE("CompactionPlanner: keeps recent records and counts the replaced prefix") {
+TEST_CASE(
+    "CompactionPlanner: keeps recent records and counts the replaced prefix") {
   CompactionPlanner::Config config;
   config.keep_recent_tokens = 20;
   config.max_record_bytes = 64;
@@ -62,13 +63,12 @@ TEST_CASE("CompactionPlanner: keeps recent records and counts the replaced prefi
       {"r0", UserPromptRecord{.text = "ancient request that should fall out"}},
       {"r1", AssistantTurnRecord{.text = "ancient answer"}},
       {"r2", UserPromptRecord{.text = "recent request"}},
-      {"r3", AssistantTurnRecord{
-                 .text = "recent answer",
-                 .tool_calls = {ToolCallRecord{
-                     .id = "c1",
-                     .name = "read",
-                     .arguments = R"({"path":"a.txt"})"}},
-             }},
+      {"r3",
+       AssistantTurnRecord{
+           .text = "recent answer",
+           .tool_calls = {ToolCallRecord{
+               .id = "c1", .name = "read", .arguments = R"({"path":"a.txt"})"}},
+       }},
       {"r4", ToolExecutionRecord{.tool_call_id = "c1",
                                  .tool_name = "read",
                                  .arguments_json = R"({"path":"a.txt"})",
@@ -98,12 +98,12 @@ TEST_CASE("CompactionPlanner: the cut never lands on a tool result") {
 
   const std::vector<Identified> records{
       {"r0", UserPromptRecord{.text = "run the tool"}},
-      {"r1", AssistantTurnRecord{
-                 .text = "calling",
-                 .tool_calls = {ToolCallRecord{.id = "c1",
-                                               .name = "bash",
-                                               .arguments = "{}"}},
-             }},
+      {"r1",
+       AssistantTurnRecord{
+           .text = "calling",
+           .tool_calls = {ToolCallRecord{
+               .id = "c1", .name = "bash", .arguments = "{}"}},
+       }},
       {"r2", ToolExecutionRecord{.tool_call_id = "c1",
                                  .tool_name = "bash",
                                  .arguments_json = "{}",
@@ -125,19 +125,20 @@ TEST_CASE("CompactionPlanner: the cut never lands on a tool result") {
   }
 }
 
-TEST_CASE("CompactionPlanner: an oversized user span is marked as a split turn") {
+TEST_CASE(
+    "CompactionPlanner: an oversized user span is marked as a split turn") {
   CompactionPlanner::Config config;
   config.keep_recent_tokens = 10;
   const CompactionPlanner planner{config};
 
   const std::vector<Identified> records{
       {"r0", UserPromptRecord{.text = "one very large request body"}},
-      {"r1", AssistantTurnRecord{
-                 .text = "first step",
-                 .tool_calls = {ToolCallRecord{.id = "c1",
-                                               .name = "bash",
-                                               .arguments = "{}"}},
-             }},
+      {"r1",
+       AssistantTurnRecord{
+           .text = "first step",
+           .tool_calls = {ToolCallRecord{
+               .id = "c1", .name = "bash", .arguments = "{}"}},
+       }},
       {"r2", ToolExecutionRecord{.tool_call_id = "c1",
                                  .tool_name = "bash",
                                  .arguments_json = "{}",
@@ -158,7 +159,8 @@ TEST_CASE("CompactionPlanner: an oversized user span is marked as a split turn")
         std::string::npos);
 }
 
-TEST_CASE("CompactionPlanner: repeated compaction updates the previous summary") {
+TEST_CASE(
+    "CompactionPlanner: repeated compaction updates the previous summary") {
   CompactionPlanner::Config config;
   config.keep_recent_tokens = 0;
   const CompactionPlanner planner{config};
@@ -201,7 +203,9 @@ TEST_CASE("CompactionPlanner: a short context has nothing to replace") {
   CHECK(plan->transcript_digest.empty());
 }
 
-TEST_CASE("CompactionPlanner: overflow force summarizes everything under the keep budget") {
+TEST_CASE(
+    "CompactionPlanner: overflow force summarizes everything under the keep "
+    "budget") {
   CompactionPlanner::Config config;
   config.keep_recent_tokens = 20000;
   const CompactionPlanner planner{config};
@@ -212,8 +216,7 @@ TEST_CASE("CompactionPlanner: overflow force summarizes everything under the kee
   };
   const std::vector<CompactionEntry> entries = Entries(records);
 
-  const auto plan =
-      planner.Plan(entries, CompactionPlanOptions{.force = true});
+  const auto plan = planner.Plan(entries, CompactionPlanOptions{.force = true});
   REQUIRE(plan.has_value());
   REQUIRE(plan->has_candidates());
   CHECK(plan->compacted_record_count == 2);
@@ -229,7 +232,8 @@ TEST_CASE("CompactionPlanner: empty input is rejected") {
   CHECK(plan.error().code == pike::ErrorCode::kInvalidArgument);
 }
 
-TEST_CASE("CompactionPlanner: proactive threshold needs a known context window") {
+TEST_CASE(
+    "CompactionPlanner: proactive threshold needs a known context window") {
   CompactionPlanner::Config config;
   config.context_window_tokens = 0;
   config.reserve_tokens = 16384;
@@ -259,7 +263,9 @@ TEST_CASE("CompactionPlanner: proactive threshold needs a known context window")
   CHECK(!misconfigured.ShouldCompact(1'000'000));
 }
 
-TEST_CASE("CompactionPlanner: token estimation follows the chars/4 default and is injectable") {
+TEST_CASE(
+    "CompactionPlanner: token estimation follows the chars/4 default and is "
+    "injectable") {
   CompactionPlanner::Config config;
   CompactionPlanner::Config chars{config};
   CompactionPlanner default_planner{chars};
@@ -275,13 +281,14 @@ TEST_CASE("CompactionPlanner: token estimation follows the chars/4 default and i
   CHECK(custom.EstimateTextTokens("abcd") == 8);
 }
 
-TEST_CASE("CompactionPlanner: provider summarizer reuses the Provider Adapter") {
+TEST_CASE(
+    "CompactionPlanner: provider summarizer reuses the Provider Adapter") {
   pike::EventLoop loop;
   MockScript script;
-  script.turns = {MockTurn{
-      .events = {TextDelta{.text = "Compacted summary. "},
-                 TextDelta{.text = "Next step is to edit a.txt."},
-                 StreamFinished{.reason = FinishReason::kStop}}}};
+  script.turns = {
+      MockTurn{.events = {TextDelta{.text = "Compacted summary. "},
+                          TextDelta{.text = "Next step is to edit a.txt."},
+                          StreamFinished{.reason = FinishReason::kStop}}}};
   MockAdapter adapter{std::move(script)};
 
   CompactionPlanner::Config config;
@@ -297,8 +304,8 @@ TEST_CASE("CompactionPlanner: provider summarizer reuses the Provider Adapter") 
   plan->custom_instructions = "focus on the file path";
   plan->previous_summary = "Earlier summary";
 
-  const auto summary = pike::session::SummarizeWithProvider(
-      adapter, *plan, "mock-model");
+  const auto summary =
+      pike::session::SummarizeWithProvider(adapter, *plan, "mock-model");
   REQUIRE(summary.has_value());
   CHECK(*summary == "Compacted summary. Next step is to edit a.txt.");
 
@@ -314,7 +321,8 @@ TEST_CASE("CompactionPlanner: provider summarizer reuses the Provider Adapter") 
   CHECK(prompt.find("please edit the file") != std::string::npos);
   CHECK(prompt.find("<previous-summary>") != std::string::npos);
   CHECK(prompt.find("Earlier summary") != std::string::npos);
-  CHECK(prompt.find("Additional focus for this summary: focus on the file path") !=
+  CHECK(prompt.find(
+            "Additional focus for this summary: focus on the file path") !=
         std::string::npos);
   CHECK(prompt.find("## Goal") != std::string::npos);
   CHECK(prompt.find("## Progress") != std::string::npos);
@@ -322,7 +330,8 @@ TEST_CASE("CompactionPlanner: provider summarizer reuses the Provider Adapter") 
   CHECK(prompt.find("## Critical Context") != std::string::npos);
 }
 
-TEST_CASE("CompactionPlanner: provider summarizer propagates structured failures") {
+TEST_CASE(
+    "CompactionPlanner: provider summarizer propagates structured failures") {
   pike::EventLoop loop;
   MockTurn failing;
   failing.terminal_error =
@@ -337,13 +346,12 @@ TEST_CASE("CompactionPlanner: provider summarizer propagates structured failures
   const CompactionPlanner planner{config};
   const std::vector<ConversationRecord> records{
       UserPromptRecord{.text = "context"}};
-  const auto plan =
-      planner.Plan(records, CompactionPlanOptions{.force = true});
+  const auto plan = planner.Plan(records, CompactionPlanOptions{.force = true});
   REQUIRE(plan.has_value());
   REQUIRE(plan->has_candidates());
 
-  const auto summary = pike::session::SummarizeWithProvider(
-      adapter, *plan, "mock-model");
+  const auto summary =
+      pike::session::SummarizeWithProvider(adapter, *plan, "mock-model");
   REQUIRE(!summary.has_value());
   CHECK(summary.error().code == pike::ErrorCode::kUpstreamServerError);
 }

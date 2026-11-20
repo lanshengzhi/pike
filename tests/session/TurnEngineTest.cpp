@@ -58,13 +58,15 @@ class TempDir {
   std::string path_{};
 };
 
-void WriteFile(const std::string& dir, std::string_view name, std::string_view content) {
+void WriteFile(const std::string& dir, std::string_view name,
+               std::string_view content) {
   const std::string path = dir + "/" + std::string{name};
   const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
   REQUIRE(fd >= 0);
   std::size_t written = 0;
   while (written < content.size()) {
-    const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
+    const ssize_t n =
+        ::write(fd, content.data() + written, content.size() - written);
     REQUIRE(n > 0);
     written += static_cast<std::size_t>(n);
   }
@@ -86,42 +88,49 @@ std::string ReadFileText(const std::string& dir, std::string_view name) {
 }
 
 ToolCall Call(std::string id, std::string name, std::string arguments) {
-  return ToolCall{.index = 0, .id = std::move(id), .name = std::move(name),
+  return ToolCall{.index = 0,
+                  .id = std::move(id),
+                  .name = std::move(name),
                   .arguments = std::move(arguments)};
 }
 
 }  // namespace
 
-TEST_CASE("TurnEngine: multi-turn loop reads, edits, and verifies a workspace file") {
+TEST_CASE(
+    "TurnEngine: multi-turn loop reads, edits, and verifies a workspace file") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(workspace.Path(), "note.txt", "hello pike\n");
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
-      MockTurn{.events =
-                   {TextDelta{.text = "Reading the note. "},
-                    Call("c_read", "read", R"({"path":"note.txt"})"),
-                    // An invalid batch-mate must not abort the turn.
-                    Call("c_bogus", "frobnicate", "{}"),
-                    StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events =
-                   {TextDelta{.text = "Fixing the typo. "},
-                    Call("c_edit", "edit",
-                         R"({"path":"note.txt","edits":[{"oldText":"hello pike","newText":"hello world"}]})"),
-                    StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events =
-                   {TextDelta{.text = "Verifying. "},
-                    Call("c_verify", "bash", R"({"command":"grep -q 'hello world' note.txt"})"),
-                    StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "Reading the note. "},
+                          Call("c_read", "read", R"({"path":"note.txt"})"),
+                          // An invalid batch-mate must not abort the turn.
+                          Call("c_bogus", "frobnicate", "{}"),
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{
+          .events =
+              {TextDelta{.text = "Fixing the typo. "},
+               Call(
+                   "c_edit", "edit",
+                   R"({"path":"note.txt","edits":[{"oldText":"hello pike","newText":"hello world"}]})"),
+               StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{
+          .events = {TextDelta{.text = "Verifying. "},
+                     Call("c_verify", "bash",
+                          R"({"command":"grep -q 'hello world' note.txt"})"),
+                     StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events = {TextDelta{.text = "All done."},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
 
-  TurnEngine engine{loop, adapter, pipeline,
+  TurnEngine engine{loop,
+                    adapter,
+                    pipeline,
                     {.system_prompt = "system", .model = "mock-model"}};
   const auto result = engine.Run("please fix the note");
 
@@ -146,7 +155,8 @@ TEST_CASE("TurnEngine: multi-turn loop reads, edits, and verifies a workspace fi
   CHECK(transcript[2].content == "hello pike\n");
   CHECK(transcript[3].role == MessageRole::kTool);
   CHECK(transcript[3].tool_call_id == "c_bogus");
-  CHECK(transcript[3].content.find("Error[ToolValidationFailed]") != std::string::npos);
+  CHECK(transcript[3].content.find("Error[ToolValidationFailed]") !=
+        std::string::npos);
   CHECK(transcript[3].content.find("unknown tool") != std::string::npos);
 
   // Every subsequent request carried the full transcript and the tool catalog.
@@ -162,19 +172,22 @@ TEST_CASE("TurnEngine: multi-turn loop reads, edits, and verifies a workspace fi
         std::string::npos);
 }
 
-TEST_CASE("TurnEngine: codemode is advertised and can call workspace tools mid-run") {
+TEST_CASE(
+    "TurnEngine: codemode is advertised and can call workspace tools mid-run") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(workspace.Path(), "greeting.txt", "alpha\n");
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
-      MockTurn{.events =
-                   {Call("c_codemode", "codemode",
-                         R"({"script":"const text = await tools.read({ path: 'greeting.txt' }); return text.trim().toUpperCase();"})"),
-                    StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{
+          .events =
+              {Call(
+                   "c_codemode", "codemode",
+                   R"({"script":"const text = await tools.read({ path: 'greeting.txt' }); return text.trim().toUpperCase();"})"),
+               StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events = {TextDelta{.text = "Sandbox result received."},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
@@ -205,15 +218,17 @@ TEST_CASE("TurnEngine: tool failures are fed back without aborting the run") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(workspace.Path(), "doc.txt", "stable\n");
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
-      MockTurn{.events =
-                   {Call("c_edit", "edit",
-                         R"({"path":"doc.txt","edits":[{"oldText":"not-there","newText":"x"}]})"),
-                    StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{
+          .events =
+              {Call(
+                   "c_edit", "edit",
+                   R"({"path":"doc.txt","edits":[{"oldText":"not-there","newText":"x"}]})"),
+               StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events = {TextDelta{.text = "recovered"},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
@@ -230,7 +245,8 @@ TEST_CASE("TurnEngine: tool failures are fed back without aborting the run") {
   CHECK(result->transcript[2].role == MessageRole::kTool);
   CHECK(result->transcript[2].content.find("Error[ToolExecutionFailed]") !=
         std::string::npos);
-  CHECK(result->transcript[2].content.find("matched 0 locations") != std::string::npos);
+  CHECK(result->transcript[2].content.find("matched 0 locations") !=
+        std::string::npos);
   // The failed edit left the file alone.
   CHECK(ReadFileText(workspace.Path(), "doc.txt") == "stable\n");
 }
@@ -238,8 +254,8 @@ TEST_CASE("TurnEngine: tool failures are fed back without aborting the run") {
 TEST_CASE("TurnEngine: a single-turn answer completes without tools") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.events = {TextDelta{.text = "plain answer"},
@@ -258,12 +274,13 @@ TEST_CASE("TurnEngine: a single-turn answer completes without tools") {
 TEST_CASE("TurnEngine: adapter stream errors propagate as terminal failures") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockTurn failing;
   failing.events = {TextDelta{.text = "partial "}};
-  failing.terminal_error = pike::MakeError(pike::ErrorCode::kRateLimited, "slow down");
+  failing.terminal_error =
+      pike::MakeError(pike::ErrorCode::kRateLimited, "slow down");
   MockScript script;
   script.turns = {std::move(failing)};
   MockAdapter adapter{std::move(script)};
@@ -279,8 +296,8 @@ TEST_CASE("TurnEngine: adapter stream errors propagate as terminal failures") {
 TEST_CASE("TurnEngine: exceeding max_turns fails deterministically") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
@@ -304,8 +321,8 @@ TEST_CASE("TurnEngine: exceeding max_turns fails deterministically") {
 TEST_CASE("TurnEngine: the observer sees streamed text deltas in order") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.events = {TextDelta{.text = "a"}, TextDelta{.text = "b"},
@@ -324,27 +341,27 @@ TEST_CASE("TurnEngine: the observer sees streamed text deltas in order") {
   CHECK(observed == "ab");
 }
 
-TEST_CASE("TurnEngine: extended-thinking tool history retains signature for Anthropic replay") {
+TEST_CASE(
+    "TurnEngine: extended-thinking tool history retains signature for "
+    "Anthropic replay") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
-      MockTurn{.events =
-                   {ReasoningDelta{.text = "Let me check. "},
-                    ThinkingSignature{.signature = "SigMock123"},
-                    TextDelta{.text = "Checking. "},
-                    Call("toolu_01Mock", "bash", R"({"command":"true"})"),
-                    StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {ReasoningDelta{.text = "Let me check. "},
+                          ThinkingSignature{.signature = "SigMock123"},
+                          TextDelta{.text = "Checking. "},
+                          Call("toolu_01Mock", "bash", R"({"command":"true"})"),
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events = {TextDelta{.text = "Done."},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
 
-  TurnEngine engine{loop, adapter, pipeline,
-                    {.model = "claude-mock-1"}};
+  TurnEngine engine{loop, adapter, pipeline, {.model = "claude-mock-1"}};
   const auto result = engine.Run("check the workspace");
 
   REQUIRE(result.has_value());
@@ -352,14 +369,16 @@ TEST_CASE("TurnEngine: extended-thinking tool history retains signature for Anth
 
   const auto& assistant = result->transcript[1];
   REQUIRE(assistant.blocks.size() == 3);
-  const auto* thinking = std::get_if<pike::ai::ThinkingBlock>(&assistant.blocks[0]);
+  const auto* thinking =
+      std::get_if<pike::ai::ThinkingBlock>(&assistant.blocks[0]);
   REQUIRE(thinking != nullptr);
   CHECK(thinking->thinking == "Let me check. ");
   CHECK(thinking->signature == "SigMock123");
   const auto* text = std::get_if<pike::ai::TextBlock>(&assistant.blocks[1]);
   REQUIRE(text != nullptr);
   CHECK(text->text == "Checking. ");
-  const auto* tool_use = std::get_if<pike::ai::ToolUseBlock>(&assistant.blocks[2]);
+  const auto* tool_use =
+      std::get_if<pike::ai::ToolUseBlock>(&assistant.blocks[2]);
   REQUIRE(tool_use != nullptr);
   CHECK(tool_use->id == "toolu_01Mock");
   CHECK(tool_use->name == "bash");
@@ -373,26 +392,29 @@ TEST_CASE("TurnEngine: extended-thinking tool history retains signature for Anth
   const auto& messages = adapter.Requests()[1].messages;
   REQUIRE(messages.size() == 3);
   REQUIRE(messages[1].blocks.size() == 3);
-  const auto* replayed = std::get_if<pike::ai::ThinkingBlock>(&messages[1].blocks[0]);
+  const auto* replayed =
+      std::get_if<pike::ai::ThinkingBlock>(&messages[1].blocks[0]);
   REQUIRE(replayed != nullptr);
   CHECK(replayed->thinking == "Let me check. ");
   CHECK(replayed->signature == "SigMock123");
   CHECK(messages[2].tool_call_id == "toolu_01Mock");
 }
 
-TEST_CASE("TurnEngine: structural history runs compile only the active branch lineage") {
+TEST_CASE(
+    "TurnEngine: structural history runs compile only the active branch "
+    "lineage") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   pike::session::ConversationHistory history{"s-structural"};
   REQUIRE(history.Append(pike::session::UserPromptRecord{.text = "root"})
               .has_value());
   const std::string root_id{history.active_cursor()};
-  REQUIRE(history.Append(
-                     pike::session::AssistantTurnRecord{.text = "abandoned"})
-              .has_value());
+  REQUIRE(
+      history.Append(pike::session::AssistantTurnRecord{.text = "abandoned"})
+          .has_value());
   REQUIRE(history.Fork(root_id).has_value());
 
   MockScript script;
@@ -415,11 +437,13 @@ TEST_CASE("TurnEngine: structural history runs compile only the active branch li
   }
 }
 
-TEST_CASE("TurnEngine: steering is injected after the whole tool batch, before the next request") {
+TEST_CASE(
+    "TurnEngine: steering is injected after the whole tool batch, before the "
+    "next request") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
@@ -438,10 +462,11 @@ TEST_CASE("TurnEngine: steering is injected after the whole tool batch, before t
   std::vector<std::pair<pike::session::PromptDelivery, std::size_t>> asks;
   int steer_available = 1;
   TurnEngine engine{
-      loop, adapter, pipeline,
+      loop,
+      adapter,
+      pipeline,
       {.model = "mock-model",
-       .prompt_intake =
-           [&](pike::session::PromptDelivery delivery)
+       .prompt_intake = [&](pike::session::PromptDelivery delivery)
            -> std::optional<pike::session::QueuedPrompt> {
          asks.emplace_back(delivery, adapter.Requests().size());
          if (delivery != pike::session::PromptDelivery::kSteer ||
@@ -464,12 +489,12 @@ TEST_CASE("TurnEngine: steering is injected after the whole tool batch, before t
   CHECK(result->injected[0].text == "also check the logs");
   CHECK(result->injected[0].delivery == pike::session::PromptDelivery::kSteer);
   CHECK(result->injected[0].turn == 2);
-  CHECK(asks == std::vector<std::pair<pike::session::PromptDelivery,
-                                      std::size_t>>{
-                    {pike::session::PromptDelivery::kSteer, 1},
-                    {pike::session::PromptDelivery::kSteer, 2},
-                    {pike::session::PromptDelivery::kFollowUp, 2},
-                });
+  CHECK(asks ==
+        std::vector<std::pair<pike::session::PromptDelivery, std::size_t>>{
+            {pike::session::PromptDelivery::kSteer, 1},
+            {pike::session::PromptDelivery::kSteer, 2},
+            {pike::session::PromptDelivery::kFollowUp, 2},
+        });
 
   // The steered request carries both tool results and then the user message:
   // steering lands after all tool calls of the turn, never in the middle.
@@ -500,11 +525,12 @@ TEST_CASE("TurnEngine: steering is injected after the whole tool batch, before t
             .text == "Done.");
 }
 
-TEST_CASE("TurnEngine: a follow-up is injected only when the run would settle") {
+TEST_CASE(
+    "TurnEngine: a follow-up is injected only when the run would settle") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
@@ -519,10 +545,11 @@ TEST_CASE("TurnEngine: a follow-up is injected only when the run would settle") 
 
   int follow_ups = 1;
   TurnEngine engine{
-      loop, adapter, pipeline,
+      loop,
+      adapter,
+      pipeline,
       {.model = "mock-model",
-       .prompt_intake =
-           [&](pike::session::PromptDelivery delivery)
+       .prompt_intake = [&](pike::session::PromptDelivery delivery)
            -> std::optional<pike::session::QueuedPrompt> {
          if (delivery != pike::session::PromptDelivery::kFollowUp ||
              follow_ups == 0) {
@@ -555,11 +582,13 @@ TEST_CASE("TurnEngine: a follow-up is injected only when the run would settle") 
   CHECK(result->assistant_text == "Second answer.");
 }
 
-TEST_CASE("TurnEngine: one queued message is delivered per boundary, steering before follow-up") {
+TEST_CASE(
+    "TurnEngine: one queued message is delivered per boundary, steering before "
+    "follow-up") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   MockScript script;
   script.turns = {
@@ -577,10 +606,11 @@ TEST_CASE("TurnEngine: one queued message is delivered per boundary, steering be
   std::vector<std::string> steering{"steer-1", "steer-2"};
   std::vector<std::string> follow_ups{"follow-1"};
   TurnEngine engine{
-      loop, adapter, pipeline,
+      loop,
+      adapter,
+      pipeline,
       {.model = "mock-model",
-       .prompt_intake =
-           [&](pike::session::PromptDelivery delivery)
+       .prompt_intake = [&](pike::session::PromptDelivery delivery)
            -> std::optional<pike::session::QueuedPrompt> {
          std::vector<std::string>& source =
              delivery == pike::session::PromptDelivery::kSteer ? steering
@@ -616,22 +646,25 @@ TEST_CASE("TurnEngine: one queued message is delivered per boundary, steering be
   CHECK(adapter.Requests()[3].messages.back().content == "follow-1");
 }
 
-TEST_CASE("TurnEngine: no turn bound is imposed by default, so long tool chains complete") {
+TEST_CASE(
+    "TurnEngine: no turn bound is imposed by default, so long tool chains "
+    "complete") {
   pike::EventLoop loop;
   TempDir workspace;
-  pike::tools::ToolPipeline pipeline{
-      loop, {.workspace_root = workspace.Path()}};
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
 
   constexpr std::size_t kToolTurns = 40;
   MockScript script;
   for (std::size_t i = 0; i < kToolTurns; ++i) {
     script.turns.push_back(MockTurn{
-        .events = {Call("c" + std::to_string(i), "bash", R"({"command":"true"})"),
-                   StreamFinished{.reason = FinishReason::kToolCalls}}});
+        .events = {
+            Call("c" + std::to_string(i), "bash", R"({"command":"true"})"),
+            StreamFinished{.reason = FinishReason::kToolCalls}}});
   }
-  script.turns.push_back(MockTurn{
-      .events = {TextDelta{.text = "chain complete"},
-                 StreamFinished{.reason = FinishReason::kStop}}});
+  script.turns.push_back(
+      MockTurn{.events = {TextDelta{.text = "chain complete"},
+                          StreamFinished{.reason = FinishReason::kStop}}});
   MockAdapter adapter{std::move(script)};
 
   TurnEngine engine{loop, adapter, pipeline, {}};
