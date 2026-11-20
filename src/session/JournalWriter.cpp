@@ -1,6 +1,7 @@
 #include "pike/session/JournalWriter.hpp"
 
 #include "GeneratedId.hpp"
+#include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -432,6 +433,8 @@ RecordWire ToWire(const ConversationRecord& record) {
           wire.finish_reason = value.finish_reason;
           wire.error_code = value.error_code;
           wire.error_message = value.error_message;
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
         }
       },
       record);

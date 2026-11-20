@@ -7,6 +7,7 @@
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -36,6 +37,7 @@
 #include <string_view>
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
+#include <type_traits>
 #include <unistd.h>
 #include <signal.h>
 #include <utility>
@@ -446,6 +448,19 @@ class TuiApp {
             status_message_ = "session closed";
           } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
             status_message_ = "tool " + payload.tool.tool_name + " running";
+          } else if constexpr (
+              std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
+              std::is_same_v<T, pike::session::AssistantTextDelta> ||
+              std::is_same_v<T, pike::session::AssistantReasoningDelta> ||
+              std::is_same_v<T, pike::session::ToolOutputDelta> ||
+              std::is_same_v<T, pike::session::ToolPhaseChanged> ||
+              std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
+              std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
+              std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
+              std::is_same_v<T, pike::session::CompactionStarted>) {
+            // The read model already reflects these patches.
+          } else {
+            static_assert(kAlwaysFalse<T>, "unhandled read model patch");
           }
         },
         patch->payload);
@@ -510,8 +525,10 @@ class TuiApp {
           } else if constexpr (std::is_same_v<T,
                                               pike::session::CompactionBoundaryRecord>) {
             return SummaryBlock("compact", value.summary);
-          } else {
+          } else if constexpr (std::is_same_v<T, pike::session::RunOutcomeRecord>) {
             return std::nullopt;
+          } else {
+            static_assert(kAlwaysFalse<T>, "unhandled conversation record");
           }
         },
         record);

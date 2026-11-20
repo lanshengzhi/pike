@@ -4,6 +4,7 @@
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/StreamEvent.hpp"
+#include "pike/support/AlwaysFalse.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -135,6 +136,8 @@ std::string RenderRecord(const ConversationRecord& record,
           // token estimation sees a determined value for every record kind.
           text = "Run outcome: ";
           text += value.outcome;
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
         }
       },
       record);
@@ -267,6 +270,8 @@ std::size_t CompactionPlanner::EstimateRequestTokens(
               } else if constexpr (std::is_same_v<T, pike::ai::ToolUseBlock>) {
                 total += EstimateTextTokens(value.name);
                 total += EstimateTextTokens(value.input_json);
+              } else {
+                static_assert(kAlwaysFalse<T>, "unhandled assistant block");
               }
             },
             block);

@@ -6,6 +6,7 @@
 #include "pike/session/JournalWriter.hpp"
 #include "pike/session/RunOutcome.hpp"
 #include "pike/session/TurnEngine.hpp"
+#include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -648,8 +649,7 @@ struct SessionCoordinator::Impl {
             Publish(SessionClosed{});
             return Ok();
           } else {
-            return Fail(ErrorCode::kInternal,
-                        "unhandled session command variant");
+            static_assert(kAlwaysFalse<T>, "unhandled session command variant");
           }
         },
         command);

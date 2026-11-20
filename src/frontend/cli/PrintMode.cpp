@@ -5,6 +5,7 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
+#include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -273,6 +274,24 @@ int RunPrintMode(const PrintOptions& options) {
                 current.outcome = payload.outcome;
                 current.outcome_detail = payload.error_message;
                 current.finished = true;
+              } else if constexpr (
+                  std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
+                  std::is_same_v<T, pike::session::AssistantTextDelta> ||
+                  std::is_same_v<T, pike::session::AssistantReasoningDelta> ||
+                  std::is_same_v<T, pike::session::ToolStarted> ||
+                  std::is_same_v<T, pike::session::ToolOutputDelta> ||
+                  std::is_same_v<T, pike::session::ToolPhaseChanged> ||
+                  std::is_same_v<T, pike::session::ToolCompleted> ||
+                  std::is_same_v<T, pike::session::BranchSwitched> ||
+                  std::is_same_v<T, pike::session::InterruptRequested> ||
+                  std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
+                  std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
+                  std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
+                  std::is_same_v<T, pike::session::CompactionStarted> ||
+                  std::is_same_v<T, pike::session::SessionClosed>) {
+                // These patches do not affect the final print result.
+              } else {
+                static_assert(kAlwaysFalse<T>, "unhandled read model patch");
               }
             },
             patch->payload);

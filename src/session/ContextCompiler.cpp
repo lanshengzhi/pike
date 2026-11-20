@@ -1,6 +1,7 @@
 #include "pike/session/ContextCompiler.hpp"
 
 #include "pike/session/ConversationHistory.hpp"
+#include "pike/support/AlwaysFalse.hpp"
 
 #include <string>
 #include <type_traits>
@@ -71,6 +72,10 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
           message.role = pike::ai::MessageRole::kUser;
           message.content = "[Compaction summary] " + rec.summary;
+        } else if constexpr (std::is_same_v<T, RunOutcomeRecord>) {
+          // Filtered out before compilation; it is session bookkeeping.
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
         }
       },
       record);

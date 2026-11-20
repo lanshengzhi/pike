@@ -1,4 +1,5 @@
 #include "pike/session/ReadModel.hpp"
+#include "pike/support/AlwaysFalse.hpp"
 
 #include <cstddef>
 #include <string>
@@ -165,6 +166,8 @@ ReadModelBase ApplyReadModelPatch(const ReadModelBase& base,
           next.active_tools.clear();
           next.recovery.phase = RecoveryPhase::kIdle;
           next.recovery.retry_remaining_ms = 0;
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled read model patch");
         }
       },
       patch.payload);

@@ -10,6 +10,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  variant-visitors:
+    name: Variant visitor convention
+    runs-on: ubuntu-24.04
+    env:
+      CXX: g++
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/test_variant_visitors.py && python3 scripts/check_variant_visitors.py
+
   verify:
     name: ${{ matrix.compiler }} · ${{ matrix.cache }} cache
     # Pinned (not ubuntu-latest) so the toolchain legs below stay stable.
