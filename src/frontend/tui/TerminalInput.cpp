@@ -121,6 +121,108 @@ Key KeyForControl(unsigned char byte) {
   }
 }
 
+Key KeyForCsiSequence(std::string_view sequence, std::string_view body,
+                      char final_byte) {
+  switch (final_byte) {
+    case 'A':
+      return Key::kUp;
+    case 'B':
+      return Key::kDown;
+    case 'C':
+      return Key::kRight;
+    case 'D':
+      return Key::kLeft;
+    case 'H':
+      return Key::kHome;
+    case 'F':
+      return Key::kEnd;
+    case 'u':
+      return KeyForCsiU(body);
+    case '~':
+      if (sequence == "\x1B[3~") {
+        return Key::kDelete;
+      }
+      if (sequence == "\x1B[1~" || sequence == "\x1B[7~") {
+        return Key::kHome;
+      }
+      if (sequence == "\x1B[4~" || sequence == "\x1B[8~") {
+        return Key::kEnd;
+      }
+      return KeyForModifyOtherKeys(body);
+    default:
+      return Key::kText;
+  }
+}
+
+// Consumes one escape sequence starting at `index`. Returns false when an
+// incomplete CSI/SS3 sequence must wait for more bytes.
+bool ConsumeEscapeSequence(std::string_view pending, std::size_t& index,
+                           std::vector<InputEvent>& events) {
+  const std::size_t remaining = pending.size() - index;
+  if (remaining == 1) {
+    events.push_back(InputEvent{.key = Key::kEscape});
+    index += 1;
+    return true;
+  }
+  const char second = pending[index + 1];
+  if (second == '\r') {
+    // Kitty's "map shift+enter send_text all \e\r" mapping.
+    events.push_back(InputEvent{.key = Key::kNewline});
+    index += 2;
+    return true;
+  }
+  if (second != '[' && second != 'O') {
+    events.push_back(InputEvent{.key = Key::kEscape});
+    index += 1;
+    return true;
+  }
+  // CSI / SS3 sequence: wait for a final byte in 0x40..0x7E.
+  std::size_t final_index = index + 2;
+  while (final_index < pending.size()) {
+    const unsigned char candidate =
+        static_cast<unsigned char>(pending[final_index]);
+    if (candidate >= 0x40 && candidate <= 0x7E) {
+      break;
+    }
+    ++final_index;
+  }
+  if (final_index >= pending.size()) {
+    return false;  // Incomplete sequence: keep it for the next read.
+  }
+  const std::string_view sequence =
+      pending.substr(index, final_index - index + 1);
+  const std::string_view body =
+      pending.substr(index + 2, final_index - index - 2);
+  const Key key = KeyForCsiSequence(sequence, body, pending[final_index]);
+  if (key != Key::kText) {
+    events.push_back(InputEvent{.key = key});
+  }
+  index = final_index + 1;
+  return true;
+}
+
+// Consumes one UTF-8 code point starting at `index`. Returns false when an
+// incomplete multi-byte sequence must wait for more bytes.
+bool ConsumeUtf8Char(std::string_view pending, std::size_t& index,
+                     std::string& text) {
+  const std::size_t length =
+      Utf8SequenceLength(static_cast<unsigned char>(pending[index]));
+  if (index + length > pending.size()) {
+    return false;
+  }
+  for (std::size_t offset = 1; offset < length; ++offset) {
+    if (!IsContinuation(static_cast<unsigned char>(pending[index + offset]))) {
+      // Preserve forward progress instead of stalling on malformed bytes.
+      text.push_back(pending[index]);
+      ++index;
+      return true;
+    }
+  }
+  text.append(pending.substr(index, length));
+  index += length;
+  return true;
+}
+
 }  // namespace
 
 std::vector<InputEvent> TerminalInputParser::Feed(std::string_view bytes) {
@@ -141,83 +243,9 @@ std::vector<InputEvent> TerminalInputParser::Feed(std::string_view bytes) {
 
     if (byte == 0x1B) {
       flush_text();
-      const std::size_t remaining = pending_.size() - index;
-      if (remaining == 1) {
-        events.push_back(InputEvent{.key = Key::kEscape});
-        index += 1;
-        continue;
+      if (!ConsumeEscapeSequence(pending_, index, events)) {
+        break;
       }
-      const char second = pending_[index + 1];
-      if (second == '\r') {
-        // Kitty's "map shift+enter send_text all \e\r" mapping.
-        events.push_back(InputEvent{.key = Key::kNewline});
-        index += 2;
-        continue;
-      }
-      if (second != '[' && second != 'O') {
-        events.push_back(InputEvent{.key = Key::kEscape});
-        index += 1;
-        continue;
-      }
-      // CSI / SS3 sequence: wait for a final byte in 0x40..0x7E.
-      std::size_t final_index = index + 2;
-      while (final_index < pending_.size()) {
-        const unsigned char candidate =
-            static_cast<unsigned char>(pending_[final_index]);
-        if (candidate >= 0x40 && candidate <= 0x7E) {
-          break;
-        }
-        ++final_index;
-      }
-      if (final_index >= pending_.size()) {
-        break;  // Incomplete sequence: keep it for the next read.
-      }
-      const std::string sequence =
-          pending_.substr(index, final_index - index + 1);
-      const std::string_view body =
-          std::string_view{pending_}.substr(index + 2, final_index - index - 2);
-      const char final_byte = pending_[final_index];
-      Key key = Key::kText;
-      switch (final_byte) {
-        case 'A':
-          key = Key::kUp;
-          break;
-        case 'B':
-          key = Key::kDown;
-          break;
-        case 'C':
-          key = Key::kRight;
-          break;
-        case 'D':
-          key = Key::kLeft;
-          break;
-        case 'H':
-          key = Key::kHome;
-          break;
-        case 'F':
-          key = Key::kEnd;
-          break;
-        case 'u':
-          key = KeyForCsiU(body);
-          break;
-        case '~':
-          if (sequence == "\x1B[3~") {
-            key = Key::kDelete;
-          } else if (sequence == "\x1B[1~" || sequence == "\x1B[7~") {
-            key = Key::kHome;
-          } else if (sequence == "\x1B[4~" || sequence == "\x1B[8~") {
-            key = Key::kEnd;
-          } else {
-            key = KeyForModifyOtherKeys(body);
-          }
-          break;
-        default:
-          break;
-      }
-      if (key != Key::kText) {
-        events.push_back(InputEvent{.key = key});
-      }
-      index = final_index + 1;
       continue;
     }
 
@@ -244,26 +272,9 @@ std::vector<InputEvent> TerminalInputParser::Feed(std::string_view bytes) {
       continue;
     }
 
-    const std::size_t length = Utf8SequenceLength(byte);
-    if (index + length > pending_.size()) {
-      break;  // Incomplete UTF-8 code point: keep it for the next read.
+    if (!ConsumeUtf8Char(pending_, index, text)) {
+      break;
     }
-    bool valid = true;
-    for (std::size_t offset = 1; offset < length; ++offset) {
-      if (!IsContinuation(
-              static_cast<unsigned char>(pending_[index + offset]))) {
-        valid = false;
-        break;
-      }
-    }
-    if (!valid) {
-      // Preserve forward progress instead of stalling on malformed bytes.
-      text.push_back(pending_[index]);
-      ++index;
-      continue;
-    }
-    text.append(pending_, index, length);
-    index += length;
   }
 
   flush_text();

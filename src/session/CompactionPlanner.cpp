@@ -313,34 +313,22 @@ Result<CompactionPlan> CompactionPlanner::Plan(
   return Plan(std::span<const CompactionEntry>{entries}, options);
 }
 
-Result<CompactionPlan> CompactionPlanner::Plan(
-    std::span<const CompactionEntry> entries,
-    CompactionPlanOptions options) const {
-  const std::size_t count = entries.size();
-  if (count == 0) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "cannot compact an empty conversation");
-  }
-  for (const CompactionEntry& entry : entries) {
-    if (entry.record == nullptr) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "compaction entry has no conversation record");
-    }
-  }
+namespace {
 
-  // The newest boundary owns the retained suffix: repeated compaction starts
-  // from its first kept record, not from the session start.
-  std::size_t last_boundary = count;
-  for (std::size_t i = count; i > 0; --i) {
+std::size_t FindLastBoundary(std::span<const CompactionEntry> entries) {
+  for (std::size_t i = entries.size(); i > 0; --i) {
     if (IsBoundary(*entries[i - 1].record)) {
-      last_boundary = i - 1;
-      break;
+      return i - 1;
     }
   }
+  return entries.size();
+}
 
-  std::string previous_summary;
+std::size_t ResolveSpanStart(std::span<const CompactionEntry> entries,
+                             std::size_t last_boundary,
+                             std::string& previous_summary) {
   std::size_t span_start = 0;
-  if (last_boundary < count) {
+  if (last_boundary < entries.size()) {
     const auto& boundary =
         std::get<CompactionBoundaryRecord>(*entries[last_boundary].record);
     previous_summary = boundary.summary;
@@ -381,7 +369,14 @@ Result<CompactionPlan> CompactionPlanner::Plan(
   while (span_start > 0 && IsToolResult(*entries[span_start].record)) {
     --span_start;
   }
+  return span_start;
+}
 
+std::size_t ChooseCutPoint(const CompactionPlanner& planner,
+                           std::span<const CompactionEntry> entries,
+                           std::size_t span_start,
+                           std::size_t keep_recent_tokens, bool force) {
+  const std::size_t count = entries.size();
   // Valid cut points are model-visible records that are not tool results (a
   // tool result must stay with its tool call) and not boundaries (the previous
   // summary is carried separately).
@@ -394,27 +389,63 @@ Result<CompactionPlan> CompactionPlanner::Plan(
     }
     cut_points.push_back(i);
   }
+  if (cut_points.empty()) {
+    return count;
+  }
 
-  std::size_t cut = cut_points.empty() ? count : cut_points.front();
-  if (!cut_points.empty()) {
-    std::size_t accumulated = 0;
-    bool exceeded = false;
-    for (std::size_t i = count; i > span_start; --i) {
-      accumulated += EstimateRecordTokens(*entries[i - 1].record);
-      if (accumulated >= config_.keep_recent_tokens) {
-        const auto it =
-            std::lower_bound(cut_points.begin(), cut_points.end(), i - 1);
-        cut = it != cut_points.end() ? *it : cut_points.back();
-        exceeded = true;
-        break;
-      }
-    }
-    if (!exceeded) {
-      // Everything is recent: a normal pass has nothing old enough to
-      // replace. Overflow recovery forces progress instead.
-      cut = options.force ? count : cut_points.front();
+  std::size_t accumulated = 0;
+  for (std::size_t i = count; i > span_start; --i) {
+    accumulated += planner.EstimateRecordTokens(*entries[i - 1].record);
+    if (accumulated >= keep_recent_tokens) {
+      const auto it =
+          std::lower_bound(cut_points.begin(), cut_points.end(), i - 1);
+      return it != cut_points.end() ? *it : cut_points.back();
     }
   }
+  // Everything is recent: a normal pass has nothing old enough to replace.
+  // Overflow recovery forces progress instead.
+  return force ? count : cut_points.front();
+}
+
+bool IsSplitTurnCut(std::span<const CompactionEntry> entries,
+                    std::size_t span_start, std::size_t cut) {
+  if (cut >= entries.size() || StartsTurn(*entries[cut].record)) {
+    return false;
+  }
+  for (std::size_t i = cut; i > span_start; --i) {
+    if (StartsTurn(*entries[i - 1].record)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+Result<CompactionPlan> CompactionPlanner::Plan(
+    std::span<const CompactionEntry> entries,
+    CompactionPlanOptions options) const {
+  const std::size_t count = entries.size();
+  if (count == 0) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot compact an empty conversation");
+  }
+  for (const CompactionEntry& entry : entries) {
+    if (entry.record == nullptr) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "compaction entry has no conversation record");
+    }
+  }
+
+  // The newest boundary owns the retained suffix: repeated compaction starts
+  // from its first kept record, not from the session start.
+  const std::size_t last_boundary = FindLastBoundary(entries);
+  std::string previous_summary;
+  const std::size_t span_start =
+      ResolveSpanStart(entries, last_boundary, previous_summary);
+
+  std::size_t cut = ChooseCutPoint(*this, entries, span_start,
+                                   config_.keep_recent_tokens, options.force);
   if (!options.force && cut <= span_start) {
     return CompactionPlan{};
   }
@@ -446,18 +477,7 @@ Result<CompactionPlan> CompactionPlanner::Plan(
   if (cut < count && !entries[cut].record_id.empty()) {
     plan.first_kept_record_id = std::string{entries[cut].record_id};
   }
-
-  // A cut inside one user-message span is a split turn: the summary must also
-  // carry the early part of that turn because the retained suffix starts with
-  // an assistant message.
-  if (cut < count && !StartsTurn(*entries[cut].record)) {
-    for (std::size_t i = cut; i > span_start; --i) {
-      if (StartsTurn(*entries[i - 1].record)) {
-        plan.is_split_turn = true;
-        break;
-      }
-    }
-  }
+  plan.is_split_turn = IsSplitTurnCut(entries, span_start, cut);
 
   plan.max_summary_tokens =
       std::max<std::size_t>(256, config_.max_summary_bytes / 4);

@@ -14,7 +14,7 @@ CheckOptions:
   - key: bugprone-unused-return-value.AllowCastToVoid
     value: 'true'
   - key: readability-function-cognitive-complexity.Threshold
-    value: '85'
+    value: '60'
   - key: readability-function-cognitive-complexity.IgnoreMacros
     value: 'true'
   - key: readability-identifier-naming.NamespaceCase

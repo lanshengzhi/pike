@@ -8,6 +8,70 @@
 #endif
 
 namespace pike::cli {
+namespace {
+
+bool TryApplyFlag(const auto& flags, std::string_view arg) {
+  for (const auto& flag : flags) {
+    if ((!flag.long_name.empty() && arg == flag.long_name) ||
+        (!flag.short_name.empty() && arg == flag.short_name)) {
+      if (flag.target != nullptr) {
+        *flag.target = true;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+Result<bool> TryApplyOption(const auto& options,
+                            std::span<const std::string_view> args,
+                            std::size_t& index) {
+  const std::string_view arg = args[index];
+  for (const auto& opt : options) {
+    if ((!opt.long_name.empty() && arg == opt.long_name) ||
+        (!opt.short_name.empty() && arg == opt.short_name)) {
+      if (index + 1 >= args.size()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    std::format("Option '{}' requires a value", arg));
+      }
+      if (opt.target != nullptr) {
+        *opt.target = std::string(args[index + 1]);
+      }
+      ++index;
+      return true;
+    }
+    if (!opt.long_name.empty() && arg.starts_with(opt.long_name) &&
+        arg.size() > opt.long_name.size() && arg[opt.long_name.size()] == '=') {
+      if (opt.target != nullptr) {
+        *opt.target = std::string(arg.substr(opt.long_name.size() + 1));
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+Result<bool> TryDispatchSubcommand(const auto& subcommands,
+                                   std::span<const std::string_view> args,
+                                   std::size_t index, CliParseResult& out) {
+  const std::string_view arg = args[index];
+  for (const auto& sub : subcommands) {
+    if (arg != sub.name) {
+      continue;
+    }
+    PIKE_ASSIGN_OR_RETURN(auto sub_res, sub.app->Parse(args.subspan(index)));
+    if (sub_res.matched_subcommand.empty()) {
+      sub_res.matched_subcommand = sub.name;
+    } else {
+      sub_res.matched_subcommand = sub.name + " " + sub_res.matched_subcommand;
+    }
+    out = std::move(sub_res);
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
 
 CliApp::CliApp(std::string name, std::string description, std::string version)
     : name_(std::move(name)),
@@ -94,65 +158,24 @@ Result<CliParseResult> CliApp::Parse(
     }
 
     if (!end_of_flags && !arg.starts_with('-')) {
-      for (const auto& sub : subcommands_) {
-        if (arg == sub.name) {
-          PIKE_ASSIGN_OR_RETURN(auto sub_res, sub.app->Parse(args.subspan(i)));
-          if (sub_res.matched_subcommand.empty()) {
-            sub_res.matched_subcommand = sub.name;
-          } else {
-            sub_res.matched_subcommand =
-                sub.name + " " + sub_res.matched_subcommand;
-          }
-          return sub_res;
-        }
+      CliParseResult sub_res;
+      PIKE_ASSIGN_OR_RETURN(
+          const bool dispatched,
+          TryDispatchSubcommand(subcommands_, args, i, sub_res));
+      if (dispatched) {
+        return sub_res;
       }
     }
 
     if (!end_of_flags && arg.starts_with('-')) {
-      bool matched = false;
-
-      for (const auto& flag : flags_) {
-        if ((!flag.long_name.empty() && arg == flag.long_name) ||
-            (!flag.short_name.empty() && arg == flag.short_name)) {
-          if (flag.target != nullptr) {
-            *flag.target = true;
-          }
-          matched = true;
-          break;
-        }
-      }
-      if (matched) {
+      if (TryApplyFlag(flags_, arg)) {
         continue;
       }
-
-      for (const auto& opt : options_) {
-        if ((!opt.long_name.empty() && arg == opt.long_name) ||
-            (!opt.short_name.empty() && arg == opt.short_name)) {
-          if (i + 1 >= args.size()) {
-            return Fail(ErrorCode::kInvalidArgument,
-                        std::format("Option '{}' requires a value", arg));
-          }
-          if (opt.target != nullptr) {
-            *opt.target = std::string(args[i + 1]);
-          }
-          ++i;
-          matched = true;
-          break;
-        }
-        if (!opt.long_name.empty() && arg.starts_with(opt.long_name) &&
-            arg.size() > opt.long_name.size() &&
-            arg[opt.long_name.size()] == '=') {
-          if (opt.target != nullptr) {
-            *opt.target = std::string(arg.substr(opt.long_name.size() + 1));
-          }
-          matched = true;
-          break;
-        }
-      }
-      if (matched) {
+      PIKE_ASSIGN_OR_RETURN(const bool matched_option,
+                            TryApplyOption(options_, args, i));
+      if (matched_option) {
         continue;
       }
-
       return Fail(ErrorCode::kInvalidArgument,
                   std::format("Unknown option: '{}'", arg));
     }
