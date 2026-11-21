@@ -400,6 +400,7 @@ TEST_CASE(
       MockTurn{.events = {ReasoningDelta{.text = "Let me check. "},
                           ThinkingSignature{.signature = "SigMock123"},
                           TextDelta{.text = "Checking. "},
+                          pike::ai::TextSignature{.signature = "TextSig456"},
                           Call("toolu_01Mock", "bash", R"({"command":"true"})"),
                           StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events = {TextDelta{.text = "Done."},
@@ -426,6 +427,7 @@ TEST_CASE(
   const auto* text = std::get_if<pike::ai::TextBlock>(&messages[1].blocks[1]);
   REQUIRE(text != nullptr);
   CHECK(text->text == "Checking. ");
+  CHECK(text->signature == "TextSig456");
   const auto* tool_use =
       std::get_if<pike::ai::ToolUseBlock>(&messages[1].blocks[2]);
   REQUIRE(tool_use != nullptr);
@@ -439,6 +441,7 @@ TEST_CASE(
   REQUIRE(records.size() >= 2);
   const auto* assistant_record = std::get_if<AssistantTurnRecord>(&records[1]);
   REQUIRE(assistant_record != nullptr);
+  CHECK(assistant_record->text_signature == "TextSig456");
   CHECK(assistant_record->reasoning == "Let me check. ");
   CHECK(assistant_record->reasoning_signature == "SigMock123");
 }

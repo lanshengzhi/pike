@@ -246,7 +246,7 @@ class MetadataProbeAdapter final : public pike::ai::ProviderAdapter {
       return pike::ai::ModelInfo{
           .id = "old",
           .context_window = 120,
-          .max_output = 8000,
+          .max_output_tokens = 8000,
       };
     }
     // "new" is accepted by SelectModel but its metadata refresh fails.
@@ -950,8 +950,9 @@ TEST_CASE(
   REQUIRE(transport.has_value());
   const std::string base = server_a.BaseUrl() + "/v1";
   pike::ai::MagpieCatalog catalog{
-      .models = {{.id = "window-a", .context_window = 120, .max_output = 8000},
-                 {.id = "window-b", .context_window = 0, .max_output = 8000}},
+      .models =
+          {{.id = "window-a", .context_window = 120, .max_output_tokens = 8000},
+           {.id = "window-b", .context_window = 0, .max_output_tokens = 8000}},
       .default_model = "window-a",
       .base_url = base,
       .api_key = "magpie-pike"};

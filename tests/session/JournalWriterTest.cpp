@@ -124,6 +124,7 @@ TEST_CASE(
       UserPromptRecord{.text = "prompt with \"quotes\" and \xf0\x9f\x8e\x89"},
       AssistantTurnRecord{
           .text = "assistant text",
+          .text_signature = "text-signature-xyz",
           .reasoning = "reasoning text",
           .reasoning_signature = "signature-abc",
           .tool_calls = {ToolCallRecord{.id = "call-a",

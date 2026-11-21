@@ -2,21 +2,26 @@
 
 #include "pike/ai/OpenAiStreamDecoder.hpp"
 #include "pike/ai/SseParser.hpp"
+#include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string_view>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
+#include <variant>
 
 namespace pike::ai {
 
 // Deterministic request capture for the CLI E2E seam: each Stream() call
-// writes request-<n>.json so a test can prove later turns observed the tool
-// results produced by earlier turns.
+// writes request-<n>.json so tests can verify thinking levels, cache
+// retention, multimodal content blocks, opaque signatures, and tool feedback
+// across turns offline (ADR-0011).
 //
 // Named (not anonymous): glaze's reflection instantiates cross-TU templates
 // over these types, which requires linkage.
@@ -28,17 +33,39 @@ struct CaptureToolCall {
   std::string arguments{};
 };
 
+struct CaptureContentBlock {
+  std::string type{};
+  std::optional<std::string> text{};
+  std::optional<std::string> signature{};
+  std::optional<std::string> mime_type{};
+  std::optional<std::string> data{};
+};
+
+struct CaptureAssistantBlock {
+  std::string type{};
+  std::optional<std::string> text{};
+  std::optional<std::string> thinking{};
+  std::optional<std::string> signature{};
+  std::optional<std::string> id{};
+  std::optional<std::string> name{};
+  std::optional<std::string> input_json{};
+};
+
 struct CaptureMessage {
   std::string role{};
   std::string content{};
   std::string tool_use_id{};
   std::string tool_call_id{};
   std::vector<CaptureToolCall> tool_calls{};
+  std::vector<CaptureContentBlock> content_blocks{};
+  std::vector<CaptureAssistantBlock> blocks{};
 };
 
 struct CaptureRequest {
   std::string model{};
   std::string system{};
+  std::string thinking{};
+  std::optional<std::string> cache_retention{};
   std::vector<std::string> tools{};
   std::vector<CaptureMessage> messages{};
 };
@@ -128,6 +155,11 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
   CaptureRequest capture;
   capture.model = request.model;
   capture.system = request.system;
+  capture.thinking = std::string{ThinkingLevelName(request.thinking)};
+  if (request.cache_retention.has_value()) {
+    capture.cache_retention =
+        std::string{CacheRetentionName(*request.cache_retention)};
+  }
   capture.tools.reserve(request.tools.size());
   for (const ToolSchema& tool : request.tools) {
     capture.tools.push_back(tool.name);
@@ -144,6 +176,60 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
     for (const ToolCallRef& call : message.tool_calls) {
       wire.tool_calls.push_back(CaptureToolCall{
           .id = call.id, .name = call.name, .arguments = call.arguments});
+    }
+    wire.content_blocks.reserve(message.content_blocks.size());
+    for (const ContentBlock& block : message.content_blocks) {
+      std::visit(
+          [&wire](const auto& item) {
+            using T = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<T, TextBlock>) {
+              CaptureContentBlock entry{.type = "text", .text = item.text};
+              if (!item.signature.empty()) {
+                entry.signature = item.signature;
+              }
+              wire.content_blocks.push_back(std::move(entry));
+            } else if constexpr (std::is_same_v<T, ImageBlock>) {
+              wire.content_blocks.push_back(CaptureContentBlock{
+                  .type = "image",
+                  .mime_type = item.mime_type,
+                  .data = item.data,
+              });
+            } else {
+              static_assert(kAlwaysFalse<T>, "unhandled content block");
+            }
+          },
+          block);
+    }
+    wire.blocks.reserve(message.blocks.size());
+    for (const AssistantBlock& block : message.blocks) {
+      std::visit(
+          [&wire](const auto& item) {
+            using T = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<T, TextBlock>) {
+              CaptureAssistantBlock entry{.type = "text", .text = item.text};
+              if (!item.signature.empty()) {
+                entry.signature = item.signature;
+              }
+              wire.blocks.push_back(std::move(entry));
+            } else if constexpr (std::is_same_v<T, ThinkingBlock>) {
+              CaptureAssistantBlock entry{.type = "thinking",
+                                          .thinking = item.thinking};
+              if (!item.signature.empty()) {
+                entry.signature = item.signature;
+              }
+              wire.blocks.push_back(std::move(entry));
+            } else if constexpr (std::is_same_v<T, ToolUseBlock>) {
+              wire.blocks.push_back(CaptureAssistantBlock{
+                  .type = "tool_use",
+                  .id = item.id,
+                  .name = item.name,
+                  .input_json = item.input_json,
+              });
+            } else {
+              static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+            }
+          },
+          block);
     }
     capture.messages.push_back(std::move(wire));
   }

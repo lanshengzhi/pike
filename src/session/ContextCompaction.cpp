@@ -546,6 +546,24 @@ std::size_t ContextCompaction::EstimateRequestTokens(
       }
       continue;
     }
+    if (!message.content_blocks.empty()) {
+      constexpr std::size_t kImageTokenEstimate = 1200;
+      for (const pike::ai::ContentBlock& block : message.content_blocks) {
+        std::visit(
+            [&total, this](const auto& value) {
+              using T = std::decay_t<decltype(value)>;
+              if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+                total += EstimateTextTokens(config_, value.text);
+              } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
+                total += kImageTokenEstimate;
+              } else {
+                static_assert(kAlwaysFalse<T>, "unhandled content block");
+              }
+            },
+            block);
+      }
+      continue;
+    }
     total += EstimateTextTokens(config_, message.content);
     for (const pike::ai::ToolCallRef& call : message.tool_calls) {
       total += EstimateTextTokens(config_, call.name);

@@ -32,15 +32,19 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
           }
           // Only structured turns need blocks; plain text stays a plain
           // content string (preserving the T04/T05 wire shape).
-          if (!rec.tool_calls.empty() || !rec.reasoning.empty()) {
-            if (!rec.reasoning.empty()) {
+          if (!rec.tool_calls.empty() || !rec.reasoning.empty() ||
+              !rec.reasoning_signature.empty() || !rec.text_signature.empty()) {
+            if (!rec.reasoning.empty() || !rec.reasoning_signature.empty()) {
               message.blocks.push_back(pike::ai::ThinkingBlock{
                   .thinking = rec.reasoning,
                   .signature = rec.reasoning_signature,
               });
             }
-            if (!rec.text.empty()) {
-              message.blocks.push_back(pike::ai::TextBlock{.text = rec.text});
+            if (!rec.text.empty() || !rec.text_signature.empty()) {
+              message.blocks.push_back(pike::ai::TextBlock{
+                  .text = rec.text,
+                  .signature = rec.text_signature,
+              });
             }
             for (const ToolCallRecord& call : rec.tool_calls) {
               message.blocks.push_back(pike::ai::ToolUseBlock{

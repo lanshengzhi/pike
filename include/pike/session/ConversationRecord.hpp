@@ -29,7 +29,9 @@ struct UserPromptRecord {
 
 struct AssistantTurnRecord {
   std::string text{};
-  // Extended-thinking text/signature must survive resume for Anthropic replay.
+  // Opaque text signature preserved across multi-turn replay (ADR-0011).
+  std::string text_signature{};
+  // Extended-thinking text/signature must survive resume for replay.
   std::string reasoning{};
   std::string reasoning_signature{};
   std::vector<ToolCallRecord> tool_calls{};

@@ -129,10 +129,14 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
     PIKE_ASSIGN_OR_RETURN(
         pike::ai::MagpieGateway gateway,
         pike::ai::MagpieGateway::Connect(impl->loop, *impl->http_client));
-    impl->provider = "magpie";
+    const char* gateway_url = std::getenv("PIKE_GATEWAY_URL");
+    impl->provider =
+        (gateway_url != nullptr && *gateway_url != '\0') ? "gateway" : "magpie";
     impl->session_config.model = std::string{gateway.ActiveModel()};
     for (const pike::ai::ModelInfo& model : gateway.Models()) {
-      impl->model_ids.push_back(model.id);
+      if (model.kind == pike::ai::ModelKind::kChat) {
+        impl->model_ids.push_back(model.id);
+      }
     }
     impl->adapter =
         std::make_unique<pike::ai::MagpieGateway>(std::move(gateway));

@@ -3,21 +3,143 @@
 #include "pike/ai/Thinking.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace pike::ai {
+
+// Model catalog entry kind advertised by a local Model Gateway (ADR-0011).
+enum class ModelKind : std::uint8_t {
+  kChat = 0,
+  kClassifier,
+  kImage,
+};
+
+[[nodiscard]] constexpr std::string_view ModelKindName(
+    ModelKind kind) noexcept {
+  switch (kind) {
+    case ModelKind::kChat:
+      return "chat";
+    case ModelKind::kClassifier:
+      return "classifier";
+    case ModelKind::kImage:
+      return "image";
+  }
+  return "chat";
+}
+
+[[nodiscard]] inline std::optional<ModelKind> ParseModelKind(
+    std::string_view name) noexcept {
+  using ai_detail::EqualsIgnoreCase;
+  if (EqualsIgnoreCase(name, "chat")) {
+    return ModelKind::kChat;
+  }
+  if (EqualsIgnoreCase(name, "classifier") ||
+      EqualsIgnoreCase(name, "decision")) {
+    return ModelKind::kClassifier;
+  }
+  if (EqualsIgnoreCase(name, "image")) {
+    return ModelKind::kImage;
+  }
+  return std::nullopt;
+}
+
+enum class InputModality : std::uint8_t {
+  kText = 0,
+  kImage,
+};
+
+[[nodiscard]] constexpr std::string_view InputModalityName(
+    InputModality modality) noexcept {
+  switch (modality) {
+    case InputModality::kText:
+      return "text";
+    case InputModality::kImage:
+      return "image";
+  }
+  return "text";
+}
+
+[[nodiscard]] inline std::optional<InputModality> ParseInputModality(
+    std::string_view name) noexcept {
+  using ai_detail::EqualsIgnoreCase;
+  if (EqualsIgnoreCase(name, "text")) {
+    return InputModality::kText;
+  }
+  if (EqualsIgnoreCase(name, "image")) {
+    return InputModality::kImage;
+  }
+  return std::nullopt;
+}
+
+// Per-million-token USD rates advertised by the Model Gateway.
+struct ModelPricing {
+  double input_per_million{0.0};
+  double output_per_million{0.0};
+  double cache_read_per_million{0.0};
+  double cache_write_per_million{0.0};
+  // Optional 1h cache-write rate when advertised separately by the gateway;
+  // defaults to `cache_write_per_million` when absent.
+  std::optional<double> cache_write_1h_per_million{};
+  bool operator==(const ModelPricing&) const = default;
+};
+
+// Best-effort prompt cache lifetimes in seconds for short and long retention
+// tiers when advertised by the Model Gateway.
+struct PromptCacheMetadata {
+  std::optional<std::int64_t> short_ttl_seconds{};
+  std::optional<std::int64_t> long_ttl_seconds{};
+  bool operator==(const PromptCacheMetadata&) const = default;
+};
 
 struct ThinkingCapability {
   ThinkingLevel max_level{ThinkingLevel::kOff};
   bool operator==(const ThinkingCapability&) const = default;
 };
 
-// Model limits used by session compaction and thinking selection.
+// Rich Model Catalog entry describing capabilities, limits, and optional
+// pricing/cache metadata exposed by a local Model Gateway (ADR-0011).
 struct ModelInfo {
   std::string id{};
+  std::string name{};
+  std::string provider{};
+  ModelKind kind{ModelKind::kChat};
+  std::vector<InputModality> input_modalities{InputModality::kText};
+  std::vector<ThinkingLevel> reasoning_levels{};
   std::int64_t context_window{0};
-  std::int64_t max_output{0};
+  std::int64_t max_output_tokens{0};
   ThinkingCapability thinking{};
+  std::optional<ModelPricing> pricing{};
+  std::optional<PromptCacheMetadata> prompt_cache{};
+
+  [[nodiscard]] bool SupportsModality(InputModality modality) const noexcept {
+    for (const InputModality entry : input_modalities) {
+      if (entry == modality) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool SupportsImageInput() const noexcept {
+    return SupportsModality(InputModality::kImage);
+  }
+
+  [[nodiscard]] bool SupportsReasoning() const noexcept {
+    return !reasoning_levels.empty() ||
+           thinking.max_level != ThinkingLevel::kOff;
+  }
+
+  [[nodiscard]] ThinkingLevel ClampThinking(
+      ThinkingLevel requested) const noexcept {
+    if (!reasoning_levels.empty()) {
+      return ClampThinkingLevel(requested, reasoning_levels);
+    }
+    return ClampThinkingLevel(requested, thinking.max_level);
+  }
+
   bool operator==(const ModelInfo&) const = default;
 };
 

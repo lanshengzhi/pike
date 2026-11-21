@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace pike::ai {
@@ -42,7 +43,7 @@ enum class ThinkingLevel : std::uint8_t {
   return "off";
 }
 
-namespace thinking_detail {
+namespace ai_detail {
 
 inline constexpr char LowerAscii(char c) noexcept {
   return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
@@ -61,14 +62,14 @@ inline bool EqualsIgnoreCase(std::string_view lhs,
   return true;
 }
 
-}  // namespace thinking_detail
+}  // namespace ai_detail
 
 // Parses canonical names ("off", "minimal", "low", "medium", "high",
 // "xhigh", "max"). A few friendly aliases are accepted ("x-high", "none");
 // an unknown name yields nullopt so configuration errors stay explicit.
 [[nodiscard]] inline std::optional<ThinkingLevel> ParseThinkingLevel(
     std::string_view name) noexcept {
-  using thinking_detail::EqualsIgnoreCase;
+  using ai_detail::EqualsIgnoreCase;
   if (EqualsIgnoreCase(name, "off") || EqualsIgnoreCase(name, "none")) {
     return ThinkingLevel::kOff;
   }
@@ -103,6 +104,43 @@ inline bool EqualsIgnoreCase(std::string_view lhs,
                  static_cast<std::uint8_t>(ceiling)
              ? requested
              : ceiling;
+}
+
+// Clamps a requested level against the model's advertised reasoning levels.
+// kOff is never raised. If the exact level is supported it is preserved;
+// otherwise the highest supported level below `requested` is chosen, falling
+// back to the lowest supported level when every advertised level exceeds
+// `requested`. An empty list disables thinking (kOff).
+[[nodiscard]] inline ThinkingLevel ClampThinkingLevel(
+    ThinkingLevel requested,
+    std::span<const ThinkingLevel> supported) noexcept {
+  if (requested == ThinkingLevel::kOff || supported.empty()) {
+    return ThinkingLevel::kOff;
+  }
+  std::optional<ThinkingLevel> best_le{};
+  std::optional<ThinkingLevel> lowest{};
+  for (const ThinkingLevel level : supported) {
+    if (level == ThinkingLevel::kOff) {
+      continue;
+    }
+    if (!lowest.has_value() ||
+        static_cast<std::uint8_t>(level) < static_cast<std::uint8_t>(*lowest)) {
+      lowest = level;
+    }
+    if (level == requested) {
+      return requested;
+    }
+    if (static_cast<std::uint8_t>(level) <
+            static_cast<std::uint8_t>(requested) &&
+        (!best_le.has_value() || static_cast<std::uint8_t>(level) >
+                                     static_cast<std::uint8_t>(*best_le))) {
+      best_le = level;
+    }
+  }
+  if (best_le.has_value()) {
+    return *best_le;
+  }
+  return lowest.value_or(ThinkingLevel::kOff);
 }
 
 }  // namespace pike::ai

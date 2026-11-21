@@ -256,3 +256,55 @@ TEST_CASE(
   CHECK(request.messages[3].role == MessageRole::kUser);
   CHECK(request.messages[3].content == "next");
 }
+
+TEST_CASE(
+    "ContextCompiler: preserves ThinkingBlock and TextBlock signatures across "
+    "compilation") {
+  const ContextCompiler compiler;
+  const std::vector<ConversationRecord> records{
+      UserPromptRecord{.text = "hello"},
+      AssistantTurnRecord{
+          .text = "signed reply",
+          .text_signature = "text-sig-42",
+          .reasoning = "deep thought",
+          .reasoning_signature = "think-sig-99",
+      },
+      AssistantTurnRecord{
+          .text = "text-only signed",
+          .text_signature = "text-sig-only",
+      },
+      AssistantTurnRecord{
+          .text = "redacted thinking",
+          .reasoning_signature = "redacted-think-sig",
+      },
+  };
+
+  const InferenceRequest request = compiler.Compile("sys", records, "m");
+  REQUIRE(request.messages.size() == 4);
+
+  REQUIRE(request.messages[1].blocks.size() == 2);
+  const auto* think1 =
+      std::get_if<pike::ai::ThinkingBlock>(&request.messages[1].blocks[0]);
+  REQUIRE(think1 != nullptr);
+  CHECK(think1->thinking == "deep thought");
+  CHECK(think1->signature == "think-sig-99");
+  const auto* text1 =
+      std::get_if<pike::ai::TextBlock>(&request.messages[1].blocks[1]);
+  REQUIRE(text1 != nullptr);
+  CHECK(text1->text == "signed reply");
+  CHECK(text1->signature == "text-sig-42");
+
+  REQUIRE(request.messages[2].blocks.size() == 1);
+  const auto* text2 =
+      std::get_if<pike::ai::TextBlock>(&request.messages[2].blocks[0]);
+  REQUIRE(text2 != nullptr);
+  CHECK(text2->text == "text-only signed");
+  CHECK(text2->signature == "text-sig-only");
+
+  REQUIRE(request.messages[3].blocks.size() == 2);
+  const auto* think3 =
+      std::get_if<pike::ai::ThinkingBlock>(&request.messages[3].blocks[0]);
+  REQUIRE(think3 != nullptr);
+  CHECK(think3->thinking.empty());
+  CHECK(think3->signature == "redacted-think-sig");
+}

@@ -1,0 +1,14 @@
+data: {"id":"chatcmpl-v2","object":"chat.completion.chunk","created":1737000000,"model":"anthropic/claude-opus-4-6","choices":[{"index":0,"delta":{"role":"assistant","content":null},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-v2","choices":[{"index":0,"delta":{"reasoning_content":"Checking the image and files. "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-v2","choices":[{"index":0,"delta":{"reasoning_signature":"sig_think_opaque_v2"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-v2","choices":[{"index":0,"delta":{"content":"All clear.","text_signature":"sig_text_opaque_v2"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-v2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-v2","choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":80,"total_tokens":1280,"prompt_tokens_details":{"cached_tokens":900,"cache_write_tokens":200,"cache_write_1h_tokens":50},"completion_tokens_details":{"reasoning_tokens":30},"cost":{"input":0.0003,"output":0.0012,"cacheRead":0.00027,"cacheWrite":0.00075,"total":0.00252,"totalFromProvider":true}}}
+
+data: [DONE]
+

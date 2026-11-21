@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <variant>
 
@@ -11,23 +12,29 @@ struct TextDelta {
   bool operator==(const TextDelta&) const = default;
 };
 
+// Opaque provider signature associated with assistant text output. Retained
+// verbatim in assistant history for multi-turn replay (ADR-0011).
+struct TextSignature {
+  std::string signature{};
+  bool operator==(const TextSignature&) const = default;
+};
+
 struct ReasoningDelta {
   std::string text{};
   bool operator==(const ReasoningDelta&) const = default;
 };
 
-// Provider signature for the current thinking block (Anthropic
-// signature_delta). It must be retained verbatim in assistant history for
-// extended-thinking/tool-use round trips.
+// Opaque provider signature for the current thinking block (Anthropic
+// signature_delta, OpenRouter reasoning_details, or gateway reasoning
+// signature). Retained verbatim in assistant history for multi-turn replay.
 struct ThinkingSignature {
   std::string signature{};
   bool operator==(const ThinkingSignature&) const = default;
 };
 
 // Raw per-content-block projection of one tool call: a Start opens the
-// provider's block slot and InputDeltas append its JSON fragments. Anthropic
-// emits this sequence alongside the normalized ToolCallDelta/ToolCall pair;
-// consumers that need complete calls should use those instead.
+// provider's block slot and InputDeltas append its JSON fragments. Consumers
+// that need complete calls should use ToolCallDelta/ToolCall instead.
 struct ToolCallStart {
   std::int64_t index{0};
   std::string id{};
@@ -41,11 +48,38 @@ struct ToolCallInputDelta {
   bool operator==(const ToolCallInputDelta&) const = default;
 };
 
-struct Usage {
-  std::int64_t prompt_tokens{0};
-  std::int64_t completion_tokens{0};
+// Per-component USD cost breakdown for one model turn (ADR-0011).
+struct TokenCost {
+  double input{0.0};
+  double output{0.0};
+  double cache_read{0.0};
+  double cache_write{0.0};
+  double total{0.0};
+  // True when `total` was reported directly by the gateway/provider rather
+  // than derived from catalog pricing.
+  bool total_from_provider{false};
+  bool operator==(const TokenCost&) const = default;
+};
+
+// Granular token usage, prompt-cache accounting, and optional cost breakdown
+// matching pi's Usage contract (ADR-0011).
+struct TokenUsage {
+  // Non-cached input tokens (prompt tokens excluding cache_read/cache_write).
+  std::int64_t input{0};
+  // Output tokens (includes reasoning tokens when reported by OpenAI-style
+  // APIs).
+  std::int64_t output{0};
+  std::int64_t cache_read{0};
+  std::int64_t cache_write{0};
+  // Subset of cache_write written with 1h retention when reported.
+  std::optional<std::int64_t> cache_write_1h{};
+  // Reasoning/thinking token count when reported by the gateway.
+  std::optional<std::int64_t> reasoning{};
   std::int64_t total_tokens{0};
-  bool operator==(const Usage&) const = default;
+  // Per-component cost when reported by the gateway or derived from ModelInfo
+  // pricing; nullopt when neither is available.
+  std::optional<TokenCost> cost{};
+  bool operator==(const TokenUsage&) const = default;
 };
 
 enum class FinishReason : std::uint8_t {
@@ -84,8 +118,8 @@ struct StreamFinished {
 };
 
 using StreamEvent =
-    std::variant<TextDelta, ReasoningDelta, ThinkingSignature, ToolCallStart,
-                 ToolCallInputDelta, ToolCallDelta, ToolCall, Usage,
-                 StreamFinished>;
+    std::variant<TextDelta, TextSignature, ReasoningDelta, ThinkingSignature,
+                 ToolCallStart, ToolCallInputDelta, ToolCallDelta, ToolCall,
+                 TokenUsage, StreamFinished>;
 
 }  // namespace pike::ai

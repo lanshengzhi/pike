@@ -130,6 +130,7 @@ std::uint64_t CeilMs(std::chrono::steady_clock::duration duration) noexcept {
 
 struct StreamedTurn {
   std::string text{};
+  std::string text_signature{};
   std::string reasoning{};
   std::string signature{};
   std::vector<pike::ai::AssistantBlock> blocks{};
@@ -138,6 +139,7 @@ struct StreamedTurn {
 
   void Reset() {
     text.clear();
+    text_signature.clear();
     reasoning.clear();
     signature.clear();
     blocks.clear();
@@ -153,6 +155,15 @@ struct StreamedTurn {
         blocks.emplace_back(pike::ai::TextBlock{});
       }
       std::get<pike::ai::TextBlock>(blocks.back()).text += delta->text;
+    } else if (const auto* text_sig =
+                   std::get_if<pike::ai::TextSignature>(&event)) {
+      text_signature += text_sig->signature;
+      if (blocks.empty() ||
+          !std::holds_alternative<pike::ai::TextBlock>(blocks.back())) {
+        blocks.emplace_back(pike::ai::TextBlock{});
+      }
+      std::get<pike::ai::TextBlock>(blocks.back()).signature +=
+          text_sig->signature;
     } else if (const auto* reasoning_delta =
                    std::get_if<pike::ai::ReasoningDelta>(&event)) {
       reasoning += reasoning_delta->text;
@@ -698,6 +709,7 @@ struct SessionCoordinator::Impl::PromptRun
                              turn_data.tool_calls.size());
     AssistantTurnRecord assistant_record{
         .text = turn_data.text,
+        .text_signature = turn_data.text_signature,
         .reasoning = turn_data.reasoning,
         .reasoning_signature = turn_data.signature,
     };

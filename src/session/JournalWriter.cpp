@@ -27,6 +27,7 @@ namespace journal_wire {
 struct RecordWire {
   std::string kind{};
   std::string text{};
+  std::string text_signature{};
   std::string reasoning{};
   std::string reasoning_signature{};
   std::vector<ToolCallRecord> tool_calls{};
@@ -399,6 +400,7 @@ RecordWire ToWire(const ConversationRecord& record) {
           wire.text = value.text;
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
           wire.text = value.text;
+          wire.text_signature = value.text_signature;
           wire.reasoning = value.reasoning;
           wire.reasoning_signature = value.reasoning_signature;
           wire.tool_calls = value.tool_calls;
@@ -462,6 +464,7 @@ Result<ConversationRecord> DeserializeRecord(std::string_view json) {
   if (wire.kind == "assistant_turn") {
     return ConversationRecord{AssistantTurnRecord{
         .text = std::move(wire.text),
+        .text_signature = std::move(wire.text_signature),
         .reasoning = std::move(wire.reasoning),
         .reasoning_signature = std::move(wire.reasoning_signature),
         .tool_calls = std::move(wire.tool_calls),

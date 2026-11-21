@@ -20,10 +20,12 @@ using pike::ai::ReasoningDelta;
 using pike::ai::StreamEvent;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
+using pike::ai::TextSignature;
 using pike::ai::ThinkingSignature;
+using pike::ai::TokenCost;
+using pike::ai::TokenUsage;
 using pike::ai::ToolCall;
 using pike::ai::ToolCallDelta;
-using pike::ai::Usage;
 
 pike::Result<std::string> ReadFixture(const std::string& name) {
   const std::string path = std::string{PIKE_TEST_FIXTURE_DIR} + "/" + name;
@@ -110,7 +112,7 @@ TEST_CASE("MockAdapter: replayed recorded SSE normalizes to StreamEvents") {
       TextDelta{.text = "Hello"},
       TextDelta{.text = ", world"},
       StreamFinished{.reason = FinishReason::kStop},
-      Usage{.prompt_tokens = 3, .completion_tokens = 2, .total_tokens = 5},
+      TokenUsage{.input = 3, .output = 2, .total_tokens = 5},
   };
   REQUIRE(events.size() == expected.size());
   for (std::size_t i = 0; i < events.size(); ++i) {
@@ -413,6 +415,99 @@ TEST_CASE(
   const auto script = pike::ai::MockScriptFromEnv();
   REQUIRE(!script.has_value());
   CHECK(script.error().code == pike::ErrorCode::kInvalidArgument);
+
+  const std::string cleanup = "rm -rf '" + dir + "'";
+  REQUIRE(std::system(cleanup.c_str()) == 0);
+}
+
+TEST_CASE(
+    "MockAdapter: replays ADR-0011 gateway SSE fixture with signatures, "
+    "cache usage, and cost") {
+  const auto fixture = ReadFixture("mock_openai_gateway_v2.sse");
+  REQUIRE(fixture.has_value());
+
+  MockAdapter adapter{MockScript{.sse_replay = *fixture}};
+  std::vector<StreamEvent> events;
+  const auto st = pike::test::StreamSync(
+      adapter, {}, [&events](const StreamEvent& ev) { events.push_back(ev); });
+  REQUIRE(st.has_value());
+
+  REQUIRE(events.size() == 6);
+  CHECK(std::get<ReasoningDelta>(events[0]).text ==
+        "Checking the image and files. ");
+  CHECK(std::get<ThinkingSignature>(events[1]).signature ==
+        "sig_think_opaque_v2");
+  CHECK(std::get<TextDelta>(events[2]).text == "All clear.");
+  CHECK(std::get<TextSignature>(events[3]).signature == "sig_text_opaque_v2");
+  CHECK(std::get<StreamFinished>(events[4]).reason == FinishReason::kStop);
+  const auto& usage = std::get<TokenUsage>(events[5]);
+  CHECK(usage.input == 100);
+  CHECK(usage.output == 80);
+  CHECK(usage.cache_read == 900);
+  CHECK(usage.cache_write == 200);
+  REQUIRE(usage.cache_write_1h.has_value());
+  CHECK(*usage.cache_write_1h == 50);
+  REQUIRE(usage.reasoning.has_value());
+  CHECK(*usage.reasoning == 30);
+  CHECK(usage.total_tokens == 1280);
+  REQUIRE(usage.cost.has_value());
+  CHECK(usage.cost->total == doctest::Approx(0.00252));
+  CHECK(usage.cost->total_from_provider);
+}
+
+TEST_CASE(
+    "MockAdapter: PIKE_MOCK_CAPTURE_DIR captures thinking, cache retention, "
+    "images, and signatures") {
+  EnvGuard capture_guard("PIKE_MOCK_CAPTURE_DIR");
+
+  char tmpl[] = "/tmp/pike-mock-capture-v2-XXXXXX";
+  REQUIRE(::mkdtemp(tmpl) != nullptr);
+  const std::string dir = tmpl;
+  ::setenv("PIKE_MOCK_CAPTURE_DIR", dir.c_str(), 1);
+
+  MockAdapter adapter{MockScript{
+      .events = {StreamFinished{.reason = FinishReason::kStop}},
+  }};
+
+  pike::ai::InferenceRequest req;
+  req.model = "anthropic/claude-opus-4-6";
+  req.system = "sys";
+  req.thinking = pike::ai::ThinkingLevel::kXHigh;
+  req.cache_retention = pike::ai::CacheRetention::kLong;
+  req.messages.push_back(pike::ai::ModelMessage{
+      .role = pike::ai::MessageRole::kUser,
+      .content_blocks = {pike::ai::TextBlock{.text = "inspect screenshot"},
+                         pike::ai::ImageBlock{.data = "iVBORw0KGgo=",
+                                              .mime_type = "image/png"}},
+  });
+  req.messages.push_back(pike::ai::ModelMessage{
+      .role = pike::ai::MessageRole::kAssistant,
+      .content = "looks good",
+      .blocks = {pike::ai::ThinkingBlock{.thinking = "reasoning",
+                                         .signature = "sig-t"},
+                 pike::ai::TextBlock{.text = "looks good",
+                                     .signature = "sig-x"}},
+  });
+
+  REQUIRE(pike::test::StreamSync(adapter, req, [](const StreamEvent&) {
+          }).has_value());
+
+  const std::string path = dir + "/request-0.json";
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  REQUIRE(f != nullptr);
+  std::string captured;
+  char buf[4096];
+  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
+    captured.append(buf, n);
+  }
+  std::fclose(f);
+
+  CHECK(captured.find("\"thinking\":\"xhigh\"") != std::string::npos);
+  CHECK(captured.find("\"cache_retention\":\"long\"") != std::string::npos);
+  CHECK(captured.find("\"mime_type\":\"image/png\"") != std::string::npos);
+  CHECK(captured.find("\"data\":\"iVBORw0KGgo=\"") != std::string::npos);
+  CHECK(captured.find("\"signature\":\"sig-t\"") != std::string::npos);
+  CHECK(captured.find("\"signature\":\"sig-x\"") != std::string::npos);
 
   const std::string cleanup = "rm -rf '" + dir + "'";
   REQUIRE(std::system(cleanup.c_str()) == 0);
