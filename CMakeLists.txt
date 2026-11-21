@@ -133,8 +133,6 @@ add_library(pike_tools STATIC
   src/tools/McpToolSource.cpp
   src/tools/McpHttpClient.cpp
   src/tools/McpConfig.cpp
-  src/tools/OAuthPkce.cpp
-  src/tools/McpCredentials.cpp
   src/tools/McpOAuth.cpp
 )
 target_include_directories(pike_tools
@@ -289,10 +287,7 @@ add_executable(pike_tests
   tests/tools/McpStdioClientTest.cpp
   tests/tools/McpStdioRecordingTest.cpp
   tests/tools/McpConfigTest.cpp
-  tests/tools/OAuthPkceTest.cpp
-  tests/tools/McpCredentialStoreTest.cpp
-  tests/tools/McpOAuthLoopbackTest.cpp
-  tests/tools/McpOAuthClientTest.cpp
+  tests/tools/McpOAuthSessionTest.cpp
   tests/tools/McpHttpClientTest.cpp
 )
 target_include_directories(pike_tests

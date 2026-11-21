@@ -2,7 +2,6 @@
 
 #include "pike/ai/HttpTransport.hpp"
 #include "pike/support/EventLoop.hpp"
-#include "pike/tools/McpCredentials.hpp"
 #include "pike/tools/McpHttpClient.hpp"
 #include "pike/tools/McpOAuth.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -27,14 +26,17 @@ namespace {
 using namespace std::chrono_literals;
 
 using pike::EventLoop;
+using pike::testing::ExtractJsonNumber;
+using pike::testing::ExtractJsonString;
 using pike::testing::FakeMcpHttpServer;
 using pike::testing::FakeOAuthTokenServer;
 using pike::testing::FormValue;
 using pike::testing::LoopbackBrowser;
+using pike::testing::NowUnixMillis;
 using pike::testing::ParseFormBody;
+using pike::testing::ReadFixtureFile;
 using pike::testing::UrlQueryParam;
-using pike::tools::McpCredential;
-using pike::tools::McpCredentialStore;
+using pike::testing::WriteSeededCredentialStore;
 using pike::tools::McpErrorKind;
 using pike::tools::McpHttpClient;
 using pike::tools::McpHttpServerConfig;
@@ -88,19 +90,6 @@ McpOAuthConfig OAuthConfigFor(const FakeOAuthTokenServer& token_server) {
   oauth.authorize_timeout = 5000ms;
   oauth.token_timeout = 5000ms;
   return oauth;
-}
-
-McpCredential SeededCredential(std::string url, std::string access_token,
-                               std::string refresh_token,
-                               std::int64_t expires_at_unix_ms) {
-  McpCredential credential;
-  credential.server_url = std::move(url);
-  credential.access_token = std::move(access_token);
-  credential.refresh_token = std::move(refresh_token);
-  credential.token_type = "Bearer";
-  credential.expires_at_unix_ms = expires_at_unix_ms;
-  credential.client_id = "pike-http-test";
-  return credential;
 }
 
 std::string BearerHeader(const pike::testing::RecordedHttpRequest& request) {
@@ -240,13 +229,11 @@ TEST_CASE(
   CHECK(FormValue(fields, "code") == "code-http-1");
   CHECK(!FormValue(fields, "code_verifier").empty());
 
-  auto opened = McpCredentialStore::Open(credential_path);
-  REQUIRE(opened.has_value());
-  const auto stored = opened->Load(server.McpUrl());
-  REQUIRE(stored.has_value());
-  REQUIRE(stored->has_value());
-  CHECK((*stored)->access_token == "fixture-access-token");
-  CHECK((*stored)->token_type == "Bearer");
+  const std::string stored_json = ReadFixtureFile(credential_path);
+  CHECK(ExtractJsonString(stored_json, "server_url") == server.McpUrl());
+  CHECK(ExtractJsonString(stored_json, "access_token") ==
+        "fixture-access-token");
+  CHECK(ExtractJsonString(stored_json, "token_type") == "Bearer");
 
   const auto result = authed.CallTool("echo", R"({"text":"authorized"})");
   REQUIRE(result.has_value());
@@ -271,13 +258,9 @@ TEST_CASE(
   TempDir dir;
   const std::string credential_path = dir.Path() + "/credentials.json";
 
-  auto store = McpCredentialStore::Open(credential_path);
-  REQUIRE(store.has_value());
-  REQUIRE(store
-              ->Save(SeededCredential(
-                  server.McpUrl(), "expired-token", "stored-refresh-token",
-                  McpCredentialStore::NowUnixMillis() - 60'000))
-              .has_value());
+  REQUIRE(WriteSeededCredentialStore(credential_path, server.McpUrl(),
+                                     "expired-token", "stored-refresh-token",
+                                     NowUnixMillis() - 60'000));
 
   McpHttpServerConfig config = HttpConfig(server);
   config.oauth = OAuthConfigFor(token_server);
@@ -303,14 +286,12 @@ TEST_CASE(
   CHECK(FormValue(fields, "refresh_token") == "stored-refresh-token");
   CHECK(FormValue(fields, "client_id") == "pike-http-test");
 
-  auto reopened = McpCredentialStore::Open(credential_path);
-  REQUIRE(reopened.has_value());
-  const auto stored = reopened->Load(server.McpUrl());
-  REQUIRE(stored.has_value());
-  REQUIRE(stored->has_value());
-  CHECK((*stored)->access_token == "fresh-token");
-  CHECK((*stored)->refresh_token == "rotated-refresh-token");
-  CHECK((*stored)->expires_at_unix_ms > McpCredentialStore::NowUnixMillis());
+  const std::string stored_json = ReadFixtureFile(credential_path);
+  CHECK(ExtractJsonString(stored_json, "access_token") == "fresh-token");
+  CHECK(ExtractJsonString(stored_json, "refresh_token") ==
+        "rotated-refresh-token");
+  CHECK(std::stoll(ExtractJsonNumber(stored_json, "expires_at_unix_ms")) >
+        NowUnixMillis());
 }
 
 TEST_CASE(
@@ -325,13 +306,9 @@ TEST_CASE(
   TempDir dir;
   const std::string credential_path = dir.Path() + "/credentials.json";
 
-  auto store = McpCredentialStore::Open(credential_path);
-  REQUIRE(store.has_value());
-  REQUIRE(store
-              ->Save(SeededCredential(
-                  server.McpUrl(), "stale-token", "stored-refresh-token",
-                  McpCredentialStore::NowUnixMillis() + 3'600'000))
-              .has_value());
+  REQUIRE(WriteSeededCredentialStore(credential_path, server.McpUrl(),
+                                     "stale-token", "stored-refresh-token",
+                                     NowUnixMillis() + 3'600'000));
 
   McpHttpServerConfig config = HttpConfig(server);
   config.oauth = OAuthConfigFor(token_server);
@@ -361,13 +338,9 @@ TEST_CASE(
   TempDir dir;
   const std::string credential_path = dir.Path() + "/credentials.json";
 
-  auto store = McpCredentialStore::Open(credential_path);
-  REQUIRE(store.has_value());
-  REQUIRE(store
-              ->Save(SeededCredential(
-                  server.McpUrl(), "expired-token", "stale-refresh-token",
-                  McpCredentialStore::NowUnixMillis() - 60'000))
-              .has_value());
+  REQUIRE(WriteSeededCredentialStore(credential_path, server.McpUrl(),
+                                     "expired-token", "stale-refresh-token",
+                                     NowUnixMillis() - 60'000));
 
   McpHttpServerConfig config = HttpConfig(server);
   config.oauth = OAuthConfigFor(token_server);
@@ -443,4 +416,26 @@ TEST_CASE(
   REQUIRE(outcomes.size() == 1);
   CHECK(outcomes[0].success);
   CHECK(outcomes[0].content == R"(echo:{"text":"via-pipeline"})");
+}
+
+TEST_CASE(
+    "MCP HTTP client: failed Start preserves full error message and server "
+    "identity") {
+  EventLoop loop;
+  FakeMcpHttpServer server(loop);
+  server.RequireBearer("required-token");
+  auto transport = pike::ai::HttpTransport::Create(loop);
+  REQUIRE(transport.has_value());
+
+  // No OAuth config: initialize fails with 401 -> kAuthRequired. Regression
+  // test against double std::move of handshake.error() emptying the returned
+  // error's strings.
+  McpHttpClient client(loop, *transport);
+  const auto started = client.Start(HttpConfig(server));
+  REQUIRE(!started.has_value());
+  CHECK(started.error().kind == McpErrorKind::kAuthRequired);
+  CHECK(started.error().server == "remote");
+  CHECK(!started.error().message.empty());
+  CHECK(started.error().message.find("OAuth") != std::string::npos);
+  CHECK(!client.Running());
 }

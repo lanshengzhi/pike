@@ -1,10 +1,9 @@
 #pragma once
 
 #include "pike/support/EventLoop.hpp"
-#include "pike/support/Result.hpp"
+#include "pike/tools/McpProtocol.hpp"
 
 #include <chrono>
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -29,93 +28,66 @@ struct McpOAuthConfig {
   std::chrono::milliseconds token_timeout{30000};
 };
 
-// One successful authorization-code or refresh-token exchange.
-struct McpOAuthTokens {
-  std::string access_token{};
-  std::string refresh_token{};
-  std::string token_type{"Bearer"};
-  std::string scope{};
-  // Wall-clock seconds since the Unix epoch; 0 when no expiry was advertised.
-  std::int64_t expires_at_unix_ms{0};
-};
-
-struct OAuthCallback {
-  std::string code{};
-  std::string state{};
-};
-
-// Lightweight POSIX loopback redirect listener (RFC 8252 section 7.3).
+// Deep OAuth 2.0 session for one MCP Streamable-HTTP server.
 //
-// Bind() creates a non-blocking TCP socket bound to 127.0.0.1 on an ephemeral
-// port and registers it on the EventLoop reactor. WaitUntil() pumps the
-// reactor until the browser hits /callback (verifying the OAuth state), then
-// writes the completion page and closes the listening socket immediately --
-// any further connection attempt is refused. Requests for other paths (for
-// example a favicon probe) receive 404 and the listener keeps waiting. A
-// redirect carrying `error` or a mismatched `state` is a structured
-// authorization failure.
+// Owns the entire authorization lifecycle: resolving and atomically persisting
+// mode-0600 credentials keyed by server URL, proactive refresh inside the
+// expiry skew window, RFC 8252 loopback redirect + RFC 7636 PKCE S256
+// authorization-code exchange on HTTP 401/403, refresh-token preservation, and
+// structured McpErrorKind::kAuthRequired guidance.
 //
-// One instance serves exactly one authorization attempt; construct a new one
-// per attempt. No threads: all sockets are driven by the reactor.
-class OAuthLoopbackListener {
- public:
-  [[nodiscard]] static Result<OAuthLoopbackListener> Bind(
-      pike::EventLoop& loop);
-  ~OAuthLoopbackListener();
-  OAuthLoopbackListener(const OAuthLoopbackListener&) = delete;
-  OAuthLoopbackListener& operator=(const OAuthLoopbackListener&) = delete;
-  OAuthLoopbackListener(OAuthLoopbackListener&& other) noexcept;
-  OAuthLoopbackListener& operator=(OAuthLoopbackListener&& other) noexcept;
-
-  [[nodiscard]] std::uint16_t port() const noexcept;
-  // http://127.0.0.1:<port>/callback
-  [[nodiscard]] std::string RedirectUri() const;
-  [[nodiscard]] bool listening() const noexcept;
-
-  // Pumps until the redirect arrives or `deadline` expires. `expected_state`
-  // must equal the redirect's state parameter.
-  [[nodiscard]] Result<OAuthCallback> WaitUntil(
-      pike::EventLoop::Deadline deadline, std::string_view expected_state);
-
-  // Closes every socket and resolves a pending WaitUntil() with kCancelled.
-  void Close() noexcept;
-
- private:
-  OAuthLoopbackListener() = default;
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
-};
-
-// Authorization-code + refresh-token client for one MCP server. Authorize()
-// runs the complete loopback flow: bind, PKCE verifier/state, hand the
-// authorization URL to the presenter, capture the redirect, and exchange the
-// code at the token endpoint. Refresh() performs a refresh_token grant.
-//
-// Token endpoint requests use pike::CurlDriver directly (not the traced MCP
-// HttpTransport) so refresh tokens and authorization codes never land in a
-// PIKE_TRACE fixture; the trace seam stays reserved for protocol streams.
-class McpOAuthClient {
+// Token-endpoint exchanges use pike::CurlDriver directly (not the traced MCP
+// HttpTransport) so authorization codes and refresh tokens never land in a
+// PIKE_TRACE fixture.
+class McpOAuthSession {
  public:
   // Receives the authorization URL the user must open. The default presenter
   // does nothing (library callers surface it themselves).
   using AuthorizationPresenter = std::function<void(std::string_view)>;
 
-  McpOAuthClient(pike::EventLoop& loop, McpOAuthConfig config,
-                 AuthorizationPresenter presenter = {});
-  ~McpOAuthClient();
-  McpOAuthClient(const McpOAuthClient&) = delete;
-  McpOAuthClient& operator=(const McpOAuthClient&) = delete;
-  McpOAuthClient(McpOAuthClient&&) = delete;
-  McpOAuthClient& operator=(McpOAuthClient&&) = delete;
+  // Opens the durable 0600 credential store (using $PIKE_MCP_CREDENTIALS,
+  // $XDG_STATE_HOME/pike/mcp-credentials.json, or
+  // $HOME/.local/state/pike/mcp-credentials.json when `credential_store_path`
+  // is empty), loads any stored credential for `server_url`, and refreshes it
+  // proactively if inside the refresh skew window. An expired credential
+  // without a refresh token is discarded so the server's 401 drives a fresh
+  // authorization-code flow.
+  [[nodiscard]] static McpResult<std::unique_ptr<McpOAuthSession>> Open(
+      pike::EventLoop& loop, std::string server_name, std::string server_url,
+      McpOAuthConfig config, std::string credential_store_path = {},
+      AuthorizationPresenter presenter = {});
 
-  [[nodiscard]] Result<McpOAuthTokens> Authorize(std::string_view resource_url);
-  [[nodiscard]] Result<McpOAuthTokens> Refresh(std::string_view refresh_token,
-                                               std::string_view resource_url);
+  ~McpOAuthSession();
+  McpOAuthSession(const McpOAuthSession&) = delete;
+  McpOAuthSession& operator=(const McpOAuthSession&) = delete;
+  McpOAuthSession(McpOAuthSession&&) = delete;
+  McpOAuthSession& operator=(McpOAuthSession&&) = delete;
+
+  // Refreshes the active credential if it is inside the refresh skew window,
+  // then returns the formatted `Authorization` header value (`Bearer ...`), or
+  // an empty string when no token is held yet.
+  [[nodiscard]] McpResult<std::string> PrepareBearerHeader();
+
+  // Returns the currently held `Authorization` header value without performing
+  // network I/O (used for best-effort session DELETE on shutdown).
+  [[nodiscard]] std::string CurrentBearerHeader() const;
+
+  // Recovers from HTTP 401/403: uses the stored refresh token when present, or
+  // runs one RFC 8252 loopback + PKCE S256 authorization-code flow otherwise,
+  // persists the updated credential, and returns success so the caller may
+  // retry once.
+  [[nodiscard]] McpResult<void> RecoverFromUnauthorized();
+
+  // Builds a structured kAuthRequired error carrying the configured
+  // authorization endpoint as re-authentication guidance.
+  [[nodiscard]] McpProtocolError AuthRequiredError(std::string message) const;
 
   [[nodiscard]] const McpOAuthConfig& config() const noexcept;
 
  private:
   struct Impl;
+  explicit McpOAuthSession(std::unique_ptr<Impl> impl);
+
   std::unique_ptr<Impl> impl_;
 };
 

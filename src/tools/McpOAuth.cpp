@@ -4,29 +4,54 @@
 
 #include <glaze/glaze.hpp>
 
-#include "pike/tools/McpCredentials.hpp"
-#include "pike/tools/OAuthPkce.hpp"
-
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <map>
+#include <netinet/in.h>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
-#include <netinet/in.h>
 #include <sys/epoll.h>
+#include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
 namespace pike::tools {
 
-namespace oauth_token_wire {
-struct TokenWire {
+// Wire shapes for the 0600 credential store and OAuth token endpoint. Named
+// (not anonymous): glaze's reflection instantiates cross-TU templates over
+// these types, which requires linkage.
+namespace mcp_oauth_wire {
+
+constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
+
+struct CredentialRecord {
+  std::string server_url{};
+  std::string access_token{};
+  std::string refresh_token{};
+  std::string token_type{"Bearer"};
+  std::string scope{};
+  std::int64_t expires_at_unix_ms{0};
+  std::string client_id{};
+};
+
+struct CredentialStoreWire {
+  std::vector<CredentialRecord> credentials{};
+};
+
+struct TokenResponseWire {
   std::optional<std::string> access_token{};
   std::optional<std::string> refresh_token{};
   std::optional<std::string> token_type{};
@@ -35,9 +60,22 @@ struct TokenWire {
   std::optional<std::string> error{};
   std::optional<std::string> error_description{};
 };
-}  // namespace oauth_token_wire
-using namespace oauth_token_wire;
+
+}  // namespace mcp_oauth_wire
+
 namespace {
+
+using mcp_oauth_wire::CredentialRecord;
+using mcp_oauth_wire::CredentialStoreWire;
+using mcp_oauth_wire::kReadOpts;
+using mcp_oauth_wire::TokenResponseWire;
+
+constexpr std::chrono::seconds kRefreshSkew{30};
+constexpr std::string_view kFormContentType =
+    "application/x-www-form-urlencoded";
+constexpr std::string_view kBase64UrlAlphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+constexpr std::string_view kHexDigits = "0123456789abcdef";
 
 constexpr std::string_view kCallbackPage =
     "<!doctype html><html><body><h1>Authorization complete</h1>"
@@ -48,12 +86,529 @@ constexpr std::string_view kFailurePage =
 constexpr std::string_view kNotFoundPage =
     "<!doctype html><html><body><p>Not found.</p></body></html>";
 
+// FIPS 180-4 SHA-256 round constants.
+constexpr std::array<std::uint32_t, 64> kSha256K{
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU,
+    0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U, 0xd807aa98U, 0x12835b01U,
+    0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U,
+    0xc19bf174U, 0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
+    0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU, 0x983e5152U,
+    0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U,
+    0x06ca6351U, 0x14292967U, 0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU,
+    0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+    0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U,
+    0xd6990624U, 0xf40e3585U, 0x106aa070U, 0x19a4c116U, 0x1e376c08U,
+    0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU,
+    0x682e6ff3U, 0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+    0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U};
+
+// ---- PKCE S256 & URL encoding primitives (internal) ----
+
+constexpr std::uint32_t RotateRight(std::uint32_t value,
+                                    std::uint32_t bits) noexcept {
+  return (value >> bits) | (value << (32U - bits));
+}
+
+std::array<std::uint8_t, 32> Sha256(std::span<const std::uint8_t> data) {
+  std::array<std::uint32_t, 8> state{0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U,
+                                     0xa54ff53aU, 0x510e527fU, 0x9b05688cU,
+                                     0x1f83d9abU, 0x5be0cd19U};
+
+  std::vector<std::uint8_t> message(data.begin(), data.end());
+  const std::uint64_t bit_length =
+      static_cast<std::uint64_t>(message.size()) * 8U;
+  message.push_back(0x80U);
+  while ((message.size() % 64U) != 56U) {
+    message.push_back(0U);
+  }
+  for (int shift = 56; shift >= 0; shift -= 8) {
+    message.push_back(static_cast<std::uint8_t>((bit_length >> shift) & 0xffU));
+  }
+
+  for (std::size_t offset = 0; offset < message.size(); offset += 64U) {
+    std::array<std::uint32_t, 64> words{};
+    for (std::size_t i = 0; i < 16U; ++i) {
+      const std::size_t base = offset + i * 4U;
+      words[i] = (static_cast<std::uint32_t>(message[base]) << 24U) |
+                 (static_cast<std::uint32_t>(message[base + 1]) << 16U) |
+                 (static_cast<std::uint32_t>(message[base + 2]) << 8U) |
+                 static_cast<std::uint32_t>(message[base + 3]);
+    }
+    for (std::size_t i = 16U; i < 64U; ++i) {
+      const std::uint32_t s0 = RotateRight(words[i - 15U], 7U) ^
+                               RotateRight(words[i - 15U], 18U) ^
+                               (words[i - 15U] >> 3U);
+      const std::uint32_t s1 = RotateRight(words[i - 2U], 17U) ^
+                               RotateRight(words[i - 2U], 19U) ^
+                               (words[i - 2U] >> 10U);
+      words[i] = words[i - 16U] + s0 + words[i - 7U] + s1;
+    }
+
+    std::uint32_t a = state[0];
+    std::uint32_t b = state[1];
+    std::uint32_t c = state[2];
+    std::uint32_t d = state[3];
+    std::uint32_t e = state[4];
+    std::uint32_t f = state[5];
+    std::uint32_t g = state[6];
+    std::uint32_t h = state[7];
+
+    for (std::size_t i = 0; i < 64U; ++i) {
+      const std::uint32_t s1 =
+          RotateRight(e, 6U) ^ RotateRight(e, 11U) ^ RotateRight(e, 25U);
+      const std::uint32_t choice = (e & f) ^ (~e & g);
+      const std::uint32_t temp1 = h + s1 + choice + kSha256K[i] + words[i];
+      const std::uint32_t s0 =
+          RotateRight(a, 2U) ^ RotateRight(a, 13U) ^ RotateRight(a, 22U);
+      const std::uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
+      const std::uint32_t temp2 = s0 + majority;
+      h = g;
+      g = f;
+      f = e;
+      e = d + temp1;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2;
+    }
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+  }
+
+  std::array<std::uint8_t, 32> digest{};
+  for (std::size_t i = 0; i < state.size(); ++i) {
+    digest[i * 4U] = static_cast<std::uint8_t>((state[i] >> 24U) & 0xffU);
+    digest[i * 4U + 1U] = static_cast<std::uint8_t>((state[i] >> 16U) & 0xffU);
+    digest[i * 4U + 2U] = static_cast<std::uint8_t>((state[i] >> 8U) & 0xffU);
+    digest[i * 4U + 3U] = static_cast<std::uint8_t>(state[i] & 0xffU);
+  }
+  return digest;
+}
+
+std::string Base64UrlEncode(std::span<const std::uint8_t> bytes) {
+  std::string out;
+  out.reserve((bytes.size() * 4U + 2U) / 3U);
+  std::size_t i = 0;
+  while (i + 3U <= bytes.size()) {
+    const std::uint32_t block =
+        (static_cast<std::uint32_t>(bytes[i]) << 16U) |
+        (static_cast<std::uint32_t>(bytes[i + 1U]) << 8U) |
+        static_cast<std::uint32_t>(bytes[i + 2U]);
+    out.push_back(kBase64UrlAlphabet[(block >> 18U) & 0x3fU]);
+    out.push_back(kBase64UrlAlphabet[(block >> 12U) & 0x3fU]);
+    out.push_back(kBase64UrlAlphabet[(block >> 6U) & 0x3fU]);
+    out.push_back(kBase64UrlAlphabet[block & 0x3fU]);
+    i += 3U;
+  }
+  const std::size_t remaining = bytes.size() - i;
+  if (remaining == 1U) {
+    const std::uint32_t block = static_cast<std::uint32_t>(bytes[i]) << 16U;
+    out.push_back(kBase64UrlAlphabet[(block >> 18U) & 0x3fU]);
+    out.push_back(kBase64UrlAlphabet[(block >> 12U) & 0x3fU]);
+  } else if (remaining == 2U) {
+    const std::uint32_t block =
+        (static_cast<std::uint32_t>(bytes[i]) << 16U) |
+        (static_cast<std::uint32_t>(bytes[i + 1U]) << 8U);
+    out.push_back(kBase64UrlAlphabet[(block >> 18U) & 0x3fU]);
+    out.push_back(kBase64UrlAlphabet[(block >> 12U) & 0x3fU]);
+    out.push_back(kBase64UrlAlphabet[(block >> 6U) & 0x3fU]);
+  }
+  return out;
+}
+
+std::string PkceCodeChallenge(std::string_view code_verifier) {
+  const auto digest = Sha256(std::span<const std::uint8_t>{
+      reinterpret_cast<const std::uint8_t*>(code_verifier.data()),
+      code_verifier.size()});
+  return Base64UrlEncode(digest);
+}
+
+Result<void> FillRandom(std::span<std::uint8_t> out) {
+  std::size_t filled = 0;
+  while (filled < out.size()) {
+    const ssize_t n = ::getrandom(out.data() + filled, out.size() - filled, 0);
+    if (n > 0) {
+      filled += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    break;
+  }
+  if (filled == out.size()) {
+    return Ok();
+  }
+
+  const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return Fail(ErrorCode::kIoError,
+                "cannot read randomness for the OAuth flow: " +
+                    std::string{std::strerror(errno)});
+  }
+  while (filled < out.size()) {
+    const ssize_t n = ::read(fd, out.data() + filled, out.size() - filled);
+    if (n > 0) {
+      filled += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    const int saved = errno;
+    ::close(fd);
+    return Fail(ErrorCode::kIoError,
+                "cannot read randomness for the OAuth flow: " +
+                    std::string{std::strerror(saved)});
+  }
+  ::close(fd);
+  return Ok();
+}
+
+Result<std::string> GenerateCodeVerifier() {
+  std::array<std::uint8_t, 32> bytes{};
+  PIKE_TRY(FillRandom(bytes));
+  return Base64UrlEncode(bytes);
+}
+
+Result<std::string> GenerateOAuthState() {
+  std::array<std::uint8_t, 16> bytes{};
+  PIKE_TRY(FillRandom(bytes));
+  std::string out;
+  out.reserve(bytes.size() * 2U);
+  for (const std::uint8_t byte : bytes) {
+    out.push_back(kHexDigits[(byte >> 4U) & 0x0fU]);
+    out.push_back(kHexDigits[byte & 0x0fU]);
+  }
+  return out;
+}
+
+int HexValue(char c) noexcept {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  return -1;
+}
+
+std::string PercentEncode(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char raw : text) {
+    const auto c = static_cast<unsigned char>(raw);
+    const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                            (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+                            c == '_' || c == '~';
+    if (unreserved) {
+      out.push_back(static_cast<char>(c));
+      continue;
+    }
+    static constexpr std::string_view kUpperHex = "0123456789ABCDEF";
+    out.push_back('%');
+    out.push_back(kUpperHex[(c >> 4U) & 0x0fU]);
+    out.push_back(kUpperHex[c & 0x0fU]);
+  }
+  return out;
+}
+
+Result<std::string> PercentDecode(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (c == '+') {
+      out.push_back(' ');
+      continue;
+    }
+    if (c != '%') {
+      out.push_back(c);
+      continue;
+    }
+    if (i + 2U >= text.size()) {
+      return Fail(ErrorCode::kParseError,
+                  "truncated percent escape in '" + std::string{text} + "'");
+    }
+    const int high = HexValue(text[i + 1U]);
+    const int low = HexValue(text[i + 2U]);
+    if (high < 0 || low < 0) {
+      return Fail(ErrorCode::kParseError,
+                  "invalid percent escape in '" + std::string{text} + "'");
+    }
+    out.push_back(static_cast<char>((high << 4) | low));
+    i += 2U;
+  }
+  return out;
+}
+
+void AppendQuery(std::string& url, std::string_view key, std::string_view value,
+                 bool first) {
+  url += first ? '?' : '&';
+  url += PercentEncode(key);
+  url += '=';
+  url += PercentEncode(value);
+}
+
+void AppendFormField(std::string& body, std::string_view key,
+                     std::string_view value, bool first) {
+  if (!first) {
+    body += '&';
+  }
+  body += PercentEncode(key);
+  body += '=';
+  body += PercentEncode(value);
+}
+
+// ---- Durable 0600 credential persistence (internal) ----
+
+std::int64_t NowUnixMillis() noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+bool IsCredentialExpired(const CredentialRecord& credential,
+                         std::int64_t now_unix_ms) noexcept {
+  if (credential.expires_at_unix_ms == 0) {
+    return false;
+  }
+  const std::int64_t skew_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(kRefreshSkew)
+          .count();
+  return credential.expires_at_unix_ms <= now_unix_ms + skew_ms;
+}
+
+Result<std::string> ResolveCredentialStorePath(std::string explicit_path) {
+  if (!explicit_path.empty()) {
+    return explicit_path;
+  }
+  if (const char* env_path = std::getenv("PIKE_MCP_CREDENTIALS");
+      env_path != nullptr && env_path[0] != '\0') {
+    return std::string{env_path};
+  }
+  if (const char* state_home = std::getenv("XDG_STATE_HOME");
+      state_home != nullptr && state_home[0] != '\0') {
+    return std::string{state_home} + "/pike/mcp-credentials.json";
+  }
+  if (const char* home = std::getenv("HOME");
+      home != nullptr && home[0] != '\0') {
+    return std::string{home} + "/.local/state/pike/mcp-credentials.json";
+  }
+  return Fail(ErrorCode::kNotFound,
+              "cannot resolve an MCP credential store path: set "
+              "PIKE_MCP_CREDENTIALS, XDG_STATE_HOME, or HOME");
+}
+
+std::string DirectoryOf(const std::string& path) {
+  const std::size_t slash = path.find_last_of('/');
+  if (slash == std::string::npos) {
+    return ".";
+  }
+  if (slash == 0) {
+    return "/";
+  }
+  return path.substr(0, slash);
+}
+
+Status MakeDirectories0700(const std::string& path) {
+  if (path.empty() || path == ".") {
+    return Ok();
+  }
+  std::string prefix;
+  std::size_t start = 0;
+  if (path.front() == '/') {
+    prefix = "/";
+    start = 1;
+  }
+  while (start <= path.size()) {
+    const std::size_t slash = path.find('/', start);
+    const std::string component = path.substr(
+        start, slash == std::string::npos ? std::string::npos : slash - start);
+    if (!component.empty()) {
+      if (!prefix.empty() && prefix.back() != '/') {
+        prefix.push_back('/');
+      }
+      prefix += component;
+      if (::mkdir(prefix.c_str(), 0700) != 0 && errno != EEXIST) {
+        return Fail(ErrorCode::kIoError,
+                    "cannot create credential directory '" + prefix +
+                        "': " + std::string{std::strerror(errno)});
+      }
+      struct stat info{};
+      if (::stat(prefix.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) {
+        return Fail(ErrorCode::kIoError, "credential path component '" +
+                                             prefix + "' is not a directory");
+      }
+    }
+    if (slash == std::string::npos) {
+      break;
+    }
+    start = slash + 1;
+  }
+  return Ok();
+}
+
+Result<std::string> ReadWholeFile(const std::string& path) {
+  std::FILE* file = std::fopen(path.c_str(), "rb");
+  if (file == nullptr) {
+    if (errno == ENOENT) {
+      return std::string{};
+    }
+    return Fail(ErrorCode::kIoError,
+                "cannot open MCP credential store '" + path +
+                    "': " + std::string{std::strerror(errno)});
+  }
+  std::string content;
+  char buffer[8192];
+  while (const std::size_t n = std::fread(buffer, 1, sizeof(buffer), file)) {
+    content.append(buffer, n);
+    if (n < sizeof(buffer)) {
+      break;
+    }
+  }
+  const bool read_error = std::ferror(file) != 0;
+  std::fclose(file);
+  if (read_error) {
+    return Fail(ErrorCode::kIoError,
+                "cannot read MCP credential store '" + path + "'");
+  }
+  return content;
+}
+
+Status WriteAll(int fd, std::string_view bytes) {
+  std::size_t offset = 0;
+  while (offset < bytes.size()) {
+    const ssize_t n = ::write(fd, bytes.data() + offset, bytes.size() - offset);
+    if (n > 0) {
+      offset += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    return Fail(ErrorCode::kIoError, "cannot write MCP credential store: " +
+                                         std::string{std::strerror(errno)});
+  }
+  return Ok();
+}
+
+Result<std::vector<CredentialRecord>> ReadCredentialStore(
+    const std::string& path) {
+  PIKE_ASSIGN_OR_RETURN(const std::string content, ReadWholeFile(path));
+  std::vector<CredentialRecord> credentials;
+  if (content.empty()) {
+    return credentials;
+  }
+  CredentialStoreWire wire;
+  if (const auto ec = glz::read<kReadOpts>(wire, content); ec) {
+    return Fail(ErrorCode::kParseError,
+                "malformed MCP credential store '" + path +
+                    "': " + glz::format_error(ec, content));
+  }
+  credentials.reserve(wire.credentials.size());
+  for (CredentialRecord& entry : wire.credentials) {
+    if (entry.server_url.empty()) {
+      return Fail(ErrorCode::kParseError,
+                  "malformed MCP credential store '" + path +
+                      "': entry is missing \"server_url\"");
+    }
+    if (entry.token_type.empty()) {
+      entry.token_type = "Bearer";
+    }
+    credentials.push_back(std::move(entry));
+  }
+  return credentials;
+}
+
+Status WriteCredentialStore(const std::string& path,
+                            const std::vector<CredentialRecord>& credentials) {
+  CredentialStoreWire wire{.credentials = credentials};
+  std::string json;
+  if (const auto ec = glz::write_json(wire, json); ec) {
+    return Fail(ErrorCode::kInternal,
+                "failed to encode MCP credential store: " +
+                    glz::format_error(ec, json));
+  }
+
+  PIKE_TRY(MakeDirectories0700(DirectoryOf(path)));
+
+  const std::string temp_path = path + ".tmp";
+  const int fd =
+      ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    return Fail(ErrorCode::kIoError,
+                "cannot open MCP credential store '" + temp_path +
+                    "': " + std::string{std::strerror(errno)});
+  }
+  if (::fchmod(fd, 0600) != 0) {
+    const int saved = errno;
+    ::close(fd);
+    ::unlink(temp_path.c_str());
+    return Fail(ErrorCode::kIoError, "cannot set MCP credential store mode: " +
+                                         std::string{std::strerror(saved)});
+  }
+  const Status written = WriteAll(fd, json);
+  if (!written.has_value()) {
+    ::close(fd);
+    ::unlink(temp_path.c_str());
+    return written;
+  }
+  if (::fsync(fd) != 0) {
+    const int saved = errno;
+    ::close(fd);
+    ::unlink(temp_path.c_str());
+    return Fail(ErrorCode::kIoError, "cannot flush MCP credential store: " +
+                                         std::string{std::strerror(saved)});
+  }
+  ::close(fd);
+  if (::rename(temp_path.c_str(), path.c_str()) != 0) {
+    const int saved = errno;
+    ::unlink(temp_path.c_str());
+    return Fail(ErrorCode::kIoError,
+                "cannot publish MCP credential store '" + path +
+                    "': " + std::string{std::strerror(saved)});
+  }
+  return Ok();
+}
+
+Status UpsertCredentialOnDisk(const std::string& path,
+                              const CredentialRecord& updated) {
+  // Re-read the store before publishing so sibling servers sharing the same
+  // credential file never clobber one another's tokens.
+  PIKE_ASSIGN_OR_RETURN(std::vector<CredentialRecord> credentials,
+                        ReadCredentialStore(path));
+  bool replaced = false;
+  for (CredentialRecord& existing : credentials) {
+    if (existing.server_url == updated.server_url) {
+      existing = updated;
+      replaced = true;
+      break;
+    }
+  }
+  if (!replaced) {
+    credentials.push_back(updated);
+  }
+  return WriteCredentialStore(path, credentials);
+}
+
+// ---- Loopback redirect listener (RFC 8252 section 7.3, internal) ----
+
 struct QueryPair {
   std::string key{};
   std::string value{};
 };
 
-// Splits `a=1&b=2` and percent-decodes both sides.
 Result<std::vector<QueryPair>> ParseQuery(std::string_view query) {
   std::vector<QueryPair> pairs;
   std::size_t start = 0;
@@ -68,16 +623,10 @@ Result<std::vector<QueryPair>> ParseQuery(std::string_view query) {
       const std::string_view raw_value = equals == std::string_view::npos
                                              ? std::string_view{}
                                              : entry.substr(equals + 1);
-      auto key = PercentDecode(raw_key);
-      if (!key.has_value()) {
-        return std::unexpected(key.error());
-      }
-      auto value = PercentDecode(raw_value);
-      if (!value.has_value()) {
-        return std::unexpected(value.error());
-      }
+      PIKE_ASSIGN_OR_RETURN(std::string key, PercentDecode(raw_key));
+      PIKE_ASSIGN_OR_RETURN(std::string value, PercentDecode(raw_value));
       pairs.push_back(
-          QueryPair{.key = std::move(*key), .value = std::move(*value)});
+          QueryPair{.key = std::move(key), .value = std::move(value)});
     }
     if (amp == std::string_view::npos) {
       break;
@@ -108,9 +657,101 @@ std::string ResponsePage(int status, std::string_view status_text,
   return response;
 }
 
-}  // namespace
+// Single-attempt non-blocking 127.0.0.1 redirect listener driven on the
+// EventLoop reactor. Closes its listening socket immediately once a callback
+// arrives, times out, or fails.
+class LoopbackListener {
+ public:
+  [[nodiscard]] static Result<std::unique_ptr<LoopbackListener>> Bind(
+      pike::EventLoop& loop) {
+    auto listener =
+        std::unique_ptr<LoopbackListener>(new LoopbackListener(loop));
+    const int fd =
+        ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+      return Fail(ErrorCode::kIoError,
+                  "cannot create the OAuth loopback socket: " +
+                      std::string{std::strerror(errno)});
+    }
+    int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) !=
+            0 ||
+        ::listen(fd, 8) != 0) {
+      const int saved = errno;
+      ::close(fd);
+      return Fail(ErrorCode::kIoError,
+                  "cannot bind the OAuth loopback listener to 127.0.0.1: " +
+                      std::string{std::strerror(saved)});
+    }
+    socklen_t length = sizeof(address);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) !=
+        0) {
+      const int saved = errno;
+      ::close(fd);
+      return Fail(ErrorCode::kIoError, "cannot read the OAuth loopback port: " +
+                                           std::string{std::strerror(saved)});
+    }
+    listener->listen_fd_ = fd;
+    listener->port_ = ntohs(address.sin_port);
+    const Status registered = loop.RegisterFd(
+        fd, EPOLLIN,
+        [raw = listener.get()](std::uint32_t) { raw->AcceptReady(); });
+    if (!registered.has_value()) {
+      ::close(fd);
+      listener->listen_fd_ = -1;
+      return std::unexpected(registered.error());
+    }
+    return listener;
+  }
 
-struct OAuthLoopbackListener::Impl {
+  ~LoopbackListener() { CloseSockets(); }
+  LoopbackListener(const LoopbackListener&) = delete;
+  LoopbackListener& operator=(const LoopbackListener&) = delete;
+
+  [[nodiscard]] std::string RedirectUri() const {
+    return "http://127.0.0.1:" + std::to_string(port_) + "/callback";
+  }
+
+  [[nodiscard]] Result<std::string> WaitForCode(
+      pike::EventLoop::Deadline deadline, std::string_view expected_state) {
+    expected_state_ = std::string{expected_state};
+    op_ = loop_.CreateOp();
+    waiting_ = true;
+
+    const Status pumped = loop_.RunUntil(op_, deadline);
+    if (!code_.has_value() && !failure_.has_value()) {
+      CloseSockets();
+      loop_.Complete(op_);
+      (void)loop_.RunUntil(op_, pike::EventLoop::Now());
+      op_ = 0;
+      waiting_ = false;
+      if (!pumped.has_value() && pumped.error().code != ErrorCode::kTimeout) {
+        return std::unexpected(pumped.error());
+      }
+      return Fail(
+          ErrorCode::kTimeout,
+          "timed out waiting for the OAuth redirect on " + RedirectUri());
+    }
+    CloseSockets();
+    op_ = 0;
+    waiting_ = false;
+    if (failure_.has_value()) {
+      return std::unexpected(*failure_);
+    }
+    if (!code_.has_value()) {
+      return Fail(ErrorCode::kInternal,
+                  "OAuth loopback listener completed without authorization "
+                  "code");
+    }
+    return *code_;
+  }
+
+ private:
   struct Connection {
     int fd{-1};
     std::string received{};
@@ -118,74 +759,71 @@ struct OAuthLoopbackListener::Impl {
     bool responded{false};
   };
 
-  explicit Impl(pike::EventLoop& loop_ref) : loop(loop_ref) {}
-  ~Impl() { CloseSockets(); }
+  explicit LoopbackListener(pike::EventLoop& loop) : loop_(loop) {}
 
   void CloseListener() noexcept {
-    if (listen_fd >= 0) {
-      (void)loop.RemoveFd(listen_fd);
-      ::close(listen_fd);
-      listen_fd = -1;
+    if (listen_fd_ >= 0) {
+      (void)loop_.RemoveFd(listen_fd_);
+      ::close(listen_fd_);
+      listen_fd_ = -1;
     }
   }
 
   void CloseConnection(int fd) noexcept {
-    const auto it = connections.find(fd);
-    if (it == connections.end()) {
+    const auto it = connections_.find(fd);
+    if (it == connections_.end()) {
       return;
     }
-    (void)loop.RemoveFd(fd);
+    (void)loop_.RemoveFd(fd);
     ::close(fd);
-    connections.erase(it);
+    connections_.erase(it);
   }
 
   void CloseSockets() noexcept {
     CloseListener();
-    while (!connections.empty()) {
-      CloseConnection(connections.begin()->first);
+    while (!connections_.empty()) {
+      CloseConnection(connections_.begin()->first);
     }
   }
 
   void MaybeComplete() {
-    if (!waiting || (!callback.has_value() && !failure.has_value()) ||
-        op == 0) {
+    if (!waiting_ || (!code_.has_value() && !failure_.has_value()) ||
+        op_ == 0) {
       return;
     }
-    // Resolve only after the browser's completion page drained.
-    for (const auto& [fd, conn] : connections) {
+    for (const auto& [fd, conn] : connections_) {
       (void)fd;
       if (conn.responded && !conn.pending_write.empty()) {
         return;
       }
     }
     CloseSockets();
-    if (op != 0) {
-      loop.Complete(op);
+    if (op_ != 0) {
+      loop_.Complete(op_);
     }
   }
 
   void SetFailure(pike::Error error) {
-    if (!failure.has_value()) {
-      failure = std::move(error);
+    if (!failure_.has_value()) {
+      failure_ = std::move(error);
     }
     CloseListener();
   }
 
   void Respond(int fd, int status, std::string_view status_text,
                std::string_view body) {
-    const auto it = connections.find(fd);
-    if (it == connections.end()) {
+    const auto it = connections_.find(fd);
+    if (it == connections_.end()) {
       return;
     }
-    Connection& conn = it->second;
-    conn.responded = true;
-    conn.pending_write = ResponsePage(status, status_text, body);
+    it->second.responded = true;
+    it->second.pending_write = ResponsePage(status, status_text, body);
     Flush(fd);
   }
 
   void Flush(int fd) {
-    const auto it = connections.find(fd);
-    if (it == connections.end()) {
+    const auto it = connections_.find(fd);
+    if (it == connections_.end()) {
       return;
     }
     Connection& conn = it->second;
@@ -197,7 +835,7 @@ struct OAuthLoopbackListener::Impl {
         continue;
       }
       if (n < 0 && errno == EAGAIN) {
-        (void)loop.ModifyFd(conn.fd, EPOLLIN | EPOLLOUT);
+        (void)loop_.ModifyFd(conn.fd, EPOLLIN | EPOLLOUT);
         return;
       }
       CloseConnection(fd);
@@ -243,7 +881,7 @@ struct OAuthLoopbackListener::Impl {
     }
 
     const std::string_view state = QueryValue(*pairs, "state");
-    if (state != expected_state) {
+    if (state != expected_state_) {
       SetFailure(
           MakeError(ErrorCode::kAuthError,
                     "OAuth redirect state does not match the authorization "
@@ -259,15 +897,14 @@ struct OAuthLoopbackListener::Impl {
       return;
     }
 
-    callback =
-        OAuthCallback{.code = std::string{code}, .state = std::string{state}};
+    code_ = std::string{code};
     CloseListener();
     Respond(fd, 200, "OK", kCallbackPage);
   }
 
   void ConnectionReady(int fd, std::uint32_t events) {
-    const auto it = connections.find(fd);
-    if (it == connections.end()) {
+    const auto it = connections_.find(fd);
+    if (it == connections_.end()) {
       return;
     }
     if ((events & (EPOLLERR | EPOLLHUP)) != 0 && (events & EPOLLIN) == 0) {
@@ -275,7 +912,7 @@ struct OAuthLoopbackListener::Impl {
       return;
     }
     if ((events & EPOLLIN) != 0) {
-      bool accepted = false;
+      bool peer_closed = false;
       char buffer[4096];
       while (true) {
         const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
@@ -284,7 +921,7 @@ struct OAuthLoopbackListener::Impl {
           continue;
         }
         if (n == 0) {
-          accepted = true;
+          peer_closed = true;
         }
         break;
       }
@@ -300,9 +937,9 @@ struct OAuthLoopbackListener::Impl {
               first_space == std::string_view::npos
                   ? std::string_view::npos
                   : request_line.find(' ', first_space + 1);
-          const bool get = first_space != std::string_view::npos &&
-                           request_line.substr(0, first_space) == "GET";
-          if (!get || second_space == std::string_view::npos) {
+          const bool is_get = first_space != std::string_view::npos &&
+                              request_line.substr(0, first_space) == "GET";
+          if (!is_get || second_space == std::string_view::npos) {
             Respond(fd, 405, "Method Not Allowed", kNotFoundPage);
             return;
           }
@@ -312,7 +949,7 @@ struct OAuthLoopbackListener::Impl {
           return;
         }
       }
-      if (accepted) {
+      if (peer_closed) {
         CloseConnection(fd);
         return;
       }
@@ -323,14 +960,14 @@ struct OAuthLoopbackListener::Impl {
   }
 
   void AcceptReady() {
-    while (listen_fd >= 0) {
+    while (listen_fd_ >= 0) {
       const int fd =
-          ::accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+          ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
       if (fd < 0) {
         return;
       }
-      connections.emplace(fd, Connection{.fd = fd});
-      const Status registered = loop.RegisterFd(
+      connections_.emplace(fd, Connection{.fd = fd});
+      const Status registered = loop_.RegisterFd(
           fd, EPOLLIN,
           [this, fd](std::uint32_t events) { ConnectionReady(fd, events); });
       if (!registered.has_value()) {
@@ -339,200 +976,118 @@ struct OAuthLoopbackListener::Impl {
     }
   }
 
-  [[nodiscard]] Result<OAuthCallback> WaitUntil(
-      pike::EventLoop::Deadline deadline, std::string_view state) {
-    if (wait_started) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "OAuth loopback listener already waited for a redirect");
-    }
-    if (listen_fd < 0) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "OAuth loopback listener is closed");
-    }
-    wait_started = true;
-    expected_state = std::string{state};
-    op = loop.CreateOp();
-    waiting = true;
-
-    const Status pumped = loop.RunUntil(op, deadline);
-    if (!callback.has_value() && !failure.has_value()) {
-      // The deadline expired (or the pump could not run): consume the
-      // abandoned operation so the reactor registry never grows.
-      CloseSockets();
-      loop.Complete(op);
-      (void)loop.RunUntil(op, pike::EventLoop::Now());
-      op = 0;
-      waiting = false;
-      if (!pumped.has_value() && pumped.error().code != ErrorCode::kTimeout) {
-        auto error = pumped.error();
-        error.PushFrame(std::source_location::current());
-        return std::unexpected(std::move(error));
-      }
-      if (cancelled) {
-        return Fail(ErrorCode::kCancelled,
-                    "OAuth loopback listener was closed");
-      }
-      return Fail(
-          ErrorCode::kTimeout,
-          "timed out waiting for the OAuth redirect on " + RedirectUri());
-    }
-    CloseSockets();
-    op = 0;
-    waiting = false;
-    if (failure.has_value()) {
-      return std::unexpected(*failure);
-    }
-    if (!callback.has_value()) {
-      return Fail(ErrorCode::kInternal,
-                  "OAuth loopback listener completed without callback");
-    }
-    return *callback;
-  }
-
-  [[nodiscard]] std::string RedirectUri() const {
-    return "http://127.0.0.1:" + std::to_string(port) + "/callback";
-  }
-
-  pike::EventLoop& loop;
-  int listen_fd{-1};
-  std::uint16_t port{0};
-  pike::OpId op{0};
-  bool waiting{false};
-  bool wait_started{false};
-  bool cancelled{false};
-  std::string expected_state{};
-  std::optional<OAuthCallback> callback{};
-  std::optional<pike::Error> failure{};
-  std::map<int, Connection> connections{};
+  pike::EventLoop& loop_;
+  int listen_fd_{-1};
+  std::uint16_t port_{0};
+  pike::OpId op_{0};
+  bool waiting_{false};
+  std::string expected_state_{};
+  std::optional<std::string> code_{};
+  std::optional<pike::Error> failure_{};
+  std::map<int, Connection> connections_{};
 };
-
-Result<OAuthLoopbackListener> OAuthLoopbackListener::Bind(
-    pike::EventLoop& loop) {
-  auto impl = std::make_unique<Impl>(loop);
-  const int fd =
-      ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
-    return Fail(ErrorCode::kIoError,
-                "cannot create the OAuth loopback socket: " +
-                    std::string{std::strerror(errno)});
-  }
-  int one = 1;
-  (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  address.sin_port = 0;
-  if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
-      ::listen(fd, 8) != 0) {
-    const int saved = errno;
-    ::close(fd);
-    return Fail(ErrorCode::kIoError,
-                "cannot bind the OAuth loopback listener to 127.0.0.1: " +
-                    std::string{std::strerror(saved)});
-  }
-  socklen_t length = sizeof(address);
-  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-    const int saved = errno;
-    ::close(fd);
-    return Fail(ErrorCode::kIoError, "cannot read the OAuth loopback port: " +
-                                         std::string{std::strerror(saved)});
-  }
-  impl->listen_fd = fd;
-  impl->port = ntohs(address.sin_port);
-  const Status registered = loop.RegisterFd(
-      fd, EPOLLIN, [raw = impl.get()](std::uint32_t) { raw->AcceptReady(); });
-  if (!registered.has_value()) {
-    ::close(fd);
-    impl->listen_fd = -1;
-    return std::unexpected(registered.error());
-  }
-  OAuthLoopbackListener listener;
-  listener.impl_ = std::move(impl);
-  return listener;
-}
-
-OAuthLoopbackListener::~OAuthLoopbackListener() = default;
-OAuthLoopbackListener::OAuthLoopbackListener(
-    OAuthLoopbackListener&& other) noexcept = default;
-OAuthLoopbackListener& OAuthLoopbackListener::operator=(
-    OAuthLoopbackListener&& other) noexcept = default;
-
-std::uint16_t OAuthLoopbackListener::port() const noexcept {
-  return impl_ != nullptr ? impl_->port : 0;
-}
-
-std::string OAuthLoopbackListener::RedirectUri() const {
-  return impl_ != nullptr ? impl_->RedirectUri() : std::string{};
-}
-
-bool OAuthLoopbackListener::listening() const noexcept {
-  return impl_ != nullptr && impl_->listen_fd >= 0;
-}
-
-Result<OAuthCallback> OAuthLoopbackListener::WaitUntil(
-    pike::EventLoop::Deadline deadline, std::string_view expected_state) {
-  if (impl_ == nullptr) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "OAuth loopback listener is not bound");
-  }
-  return impl_->WaitUntil(deadline, expected_state);
-}
-
-void OAuthLoopbackListener::Close() noexcept {
-  if (impl_ == nullptr) {
-    return;
-  }
-  impl_->cancelled = true;
-  impl_->CloseSockets();
-  if (impl_->waiting && impl_->op != 0) {
-    impl_->loop.Complete(impl_->op);
-  }
-}
-
-// ---- Authorization-code + refresh-token client ----
-
-namespace {
-
-constexpr std::string_view kFormContentType =
-    "application/x-www-form-urlencoded";
-
-void AppendQuery(std::string& url, std::string_view key, std::string_view value,
-                 bool first) {
-  url += first ? '?' : '&';
-  url += PercentEncode(key);
-  url += '=';
-  url += PercentEncode(value);
-}
-
-std::string FormField(std::string_view key, std::string_view value) {
-  std::string field = PercentEncode(key);
-  field += '=';
-  field += PercentEncode(value);
-  return field;
-}
-
-void AppendFormField(std::string& body, std::string_view key,
-                     std::string_view value, bool first) {
-  if (!first) {
-    body += '&';
-  }
-  body += FormField(key, value);
-}
 
 }  // namespace
 
-struct McpOAuthClient::Impl {
-  Impl(pike::EventLoop& loop_ref, McpOAuthConfig oauth_config,
-       AuthorizationPresenter authorization_presenter)
-      : loop(loop_ref),
-        config(std::move(oauth_config)),
-        presenter(std::move(authorization_presenter)),
-        driver(loop_ref) {}
-
+struct McpOAuthSession::Impl {
   struct FormResponse {
     long status{0};
     std::string body{};
   };
+
+  Impl(pike::EventLoop& loop_ref, std::string name, std::string url,
+       McpOAuthConfig oauth_config, std::string store_path_in,
+       AuthorizationPresenter authorization_presenter)
+      : loop(loop_ref),
+        server_name(std::move(name)),
+        server_url(std::move(url)),
+        config(std::move(oauth_config)),
+        store_path(std::move(store_path_in)),
+        presenter(std::move(authorization_presenter)),
+        driver(loop_ref) {}
+
+  [[nodiscard]] McpProtocolError MakeError(McpErrorKind kind,
+                                           std::string message) const {
+    return McpProtocolError{
+        .kind = kind,
+        .message = std::move(message),
+        .server = server_name,
+    };
+  }
+
+  [[nodiscard]] McpProtocolError AuthRequired(std::string message,
+                                              long http_status = 0) const {
+    McpProtocolError error =
+        MakeError(McpErrorKind::kAuthRequired, std::move(message));
+    error.http_status = http_status;
+    if (!config.authorization_endpoint.empty()) {
+      error.authorization_url = config.authorization_endpoint;
+      error.message += " Re-authenticate at " + error.authorization_url;
+    }
+    return error;
+  }
+
+  [[nodiscard]] McpProtocolError MapTokenError(const pike::Error& error) const {
+    McpErrorKind kind = McpErrorKind::kProtocolError;
+    if (error.code == ErrorCode::kTimeout) {
+      kind = McpErrorKind::kTimeout;
+    } else if (error.code == ErrorCode::kNetworkError) {
+      kind = McpErrorKind::kTransportClosed;
+    } else if (error.code == ErrorCode::kRateLimited ||
+               error.code == ErrorCode::kUpstreamServerError ||
+               error.code == ErrorCode::kUpstreamBadRequest) {
+      kind = McpErrorKind::kHttpError;
+    }
+    McpProtocolError mapped = MakeError(kind, error.message);
+    mapped.http_status = static_cast<long>(error.sys_or_http_code);
+    return mapped;
+  }
+
+  [[nodiscard]] Status Validate(bool needs_authorization_endpoint) const {
+    if (config.client_id.empty()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "MCP OAuth configuration is missing \"client_id\"");
+    }
+    if (config.token_endpoint.empty()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "MCP OAuth configuration is missing \"token_endpoint\"");
+    }
+    if (needs_authorization_endpoint && config.authorization_endpoint.empty()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "MCP OAuth configuration is missing "
+                  "\"authorization_endpoint\"");
+    }
+    if (config.authorize_timeout.count() <= 0 ||
+        config.token_timeout.count() <= 0) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "MCP OAuth timeouts must be positive");
+    }
+    return Ok();
+  }
+
+  [[nodiscard]] std::string ResourceIndicator() const {
+    return config.resource.empty() ? server_url : config.resource;
+  }
+
+  [[nodiscard]] std::string BuildAuthorizationUrl(
+      std::string_view redirect_uri, std::string_view challenge,
+      std::string_view state, std::string_view resource) const {
+    std::string url = config.authorization_endpoint;
+    const bool first = url.find('?') == std::string::npos;
+    AppendQuery(url, "response_type", "code", first);
+    AppendQuery(url, "client_id", config.client_id, false);
+    AppendQuery(url, "redirect_uri", redirect_uri, false);
+    AppendQuery(url, "code_challenge", challenge, false);
+    AppendQuery(url, "code_challenge_method", "S256", false);
+    AppendQuery(url, "state", state, false);
+    if (!config.scope.empty()) {
+      AppendQuery(url, "scope", config.scope, false);
+    }
+    if (!resource.empty()) {
+      AppendQuery(url, "resource", resource, false);
+    }
+    return url;
+  }
 
   [[nodiscard]] Result<FormResponse> PostForm(std::string body) {
     struct Transfer {
@@ -569,12 +1124,11 @@ struct McpOAuthClient::Impl {
       return std::unexpected(started.error());
     }
     const pike::OpId op = *started;
-    const pike::Status pumped =
+    const Status pumped =
         loop.RunUntil(op, pike::EventLoop::Now() + config.token_timeout +
                               std::chrono::seconds{1});
     if (!transfer.done) {
-      if (pumped.has_value() ||
-          pumped.error().code == pike::ErrorCode::kTimeout) {
+      if (pumped.has_value() || pumped.error().code == ErrorCode::kTimeout) {
         (void)driver.Cancel(op);
         return Fail(ErrorCode::kTimeout, "OAuth token endpoint '" +
                                              config.token_endpoint +
@@ -589,10 +1143,9 @@ struct McpOAuthClient::Impl {
                         .body = std::move(transfer.body)};
   }
 
-  [[nodiscard]] Result<McpOAuthTokens> ParseTokenResponse(
-      const FormResponse& response) const {
-    constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
-    TokenWire wire;
+  [[nodiscard]] Result<CredentialRecord> ParseTokenResponse(
+      const FormResponse& response, std::string previous_refresh) const {
+    TokenResponseWire wire;
     const auto parse_status = glz::read<kReadOpts>(wire, response.body);
     const bool parsed = !parse_status;
     if (response.status < 200 || response.status >= 300) {
@@ -630,167 +1183,261 @@ struct McpOAuthClient::Impl {
       return Fail(ErrorCode::kProtocolError,
                   "OAuth token response is missing \"access_token\"");
     }
-    McpOAuthTokens tokens;
-    tokens.access_token = *wire.access_token;
-    if (wire.refresh_token.has_value()) {
-      tokens.refresh_token = *wire.refresh_token;
-    }
-    if (wire.token_type.has_value() && !wire.token_type->empty()) {
-      tokens.token_type = *wire.token_type;
-    }
+
+    CredentialRecord updated;
+    updated.server_url = server_url;
+    updated.access_token = *wire.access_token;
+    updated.refresh_token =
+        (wire.refresh_token.has_value() && !wire.refresh_token->empty())
+            ? *wire.refresh_token
+            : std::move(previous_refresh);
+    updated.token_type =
+        (wire.token_type.has_value() && !wire.token_type->empty())
+            ? *wire.token_type
+            : "Bearer";
     if (wire.scope.has_value()) {
-      tokens.scope = *wire.scope;
+      updated.scope = *wire.scope;
     }
     if (wire.expires_in.has_value() && *wire.expires_in > 0) {
-      tokens.expires_at_unix_ms =
-          McpCredentialStore::NowUnixMillis() + *wire.expires_in * 1000;
+      updated.expires_at_unix_ms = NowUnixMillis() + *wire.expires_in * 1000;
     }
-    return tokens;
+    updated.client_id = config.client_id;
+    return updated;
   }
 
-  [[nodiscard]] Status Validate(bool needs_authorization_endpoint) const {
-    if (config.client_id.empty()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP OAuth configuration is missing \"client_id\"");
+  [[nodiscard]] McpResult<void> PersistCredential(CredentialRecord updated) {
+    const Status saved = UpsertCredentialOnDisk(store_path, updated);
+    if (!saved.has_value()) {
+      return std::unexpected(MakeError(
+          McpErrorKind::kProtocolError,
+          "cannot persist MCP credentials: " + saved.error().message));
     }
-    if (config.token_endpoint.empty()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP OAuth configuration is missing \"token_endpoint\"");
-    }
-    if (needs_authorization_endpoint && config.authorization_endpoint.empty()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP OAuth configuration is missing "
-                  "\"authorization_endpoint\"");
-    }
-    if (config.authorize_timeout.count() <= 0 ||
-        config.token_timeout.count() <= 0) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP OAuth timeouts must be positive");
-    }
-    return Ok();
+    credential = std::move(updated);
+    return {};
   }
 
-  [[nodiscard]] std::string BuildAuthorizationUrl(
-      std::string_view redirect_uri, std::string_view challenge,
-      std::string_view state, std::string_view resource) const {
-    std::string url = config.authorization_endpoint;
-    bool first = url.find('?') == std::string::npos;
-    AppendQuery(url, "response_type", "code", first);
-    AppendQuery(url, "client_id", config.client_id, false);
-    AppendQuery(url, "redirect_uri", redirect_uri, false);
-    AppendQuery(url, "code_challenge", challenge, false);
-    AppendQuery(url, "code_challenge_method", "S256", false);
-    AppendQuery(url, "state", state, false);
-    if (!config.scope.empty()) {
-      AppendQuery(url, "scope", config.scope, false);
+  [[nodiscard]] McpResult<void> RefreshCredential() {
+    if (!credential.has_value()) {
+      return std::unexpected(
+          AuthRequired("no refreshable MCP credential is stored"));
     }
+    if (credential->refresh_token.empty()) {
+      return std::unexpected(
+          AuthRequired("the stored MCP credential has no refresh token"));
+    }
+    const Status valid = Validate(false);
+    if (!valid.has_value()) {
+      return std::unexpected(
+          MakeError(McpErrorKind::kProtocolError, valid.error().message));
+    }
+
+    const std::string previous_refresh = credential->refresh_token;
+    const std::string resource = ResourceIndicator();
+    std::string form;
+    AppendFormField(form, "grant_type", "refresh_token", true);
+    AppendFormField(form, "refresh_token", previous_refresh, false);
+    AppendFormField(form, "client_id", config.client_id, false);
     if (!resource.empty()) {
-      AppendQuery(url, "resource", resource, false);
+      AppendFormField(form, "resource", resource, false);
     }
-    return url;
+
+    auto response = PostForm(std::move(form));
+    if (!response.has_value()) {
+      return std::unexpected(MapTokenError(response.error()));
+    }
+    auto parsed = ParseTokenResponse(*response, previous_refresh);
+    if (!parsed.has_value()) {
+      const pike::Error& error = parsed.error();
+      if (error.code == ErrorCode::kAuthError ||
+          error.code == ErrorCode::kUpstreamBadRequest) {
+        return std::unexpected(
+            AuthRequired("automatic MCP token refresh failed: " + error.message,
+                         static_cast<long>(error.sys_or_http_code)));
+      }
+      return std::unexpected(MapTokenError(error));
+    }
+    return PersistCredential(std::move(*parsed));
   }
 
-  [[nodiscard]] Result<McpOAuthTokens> Authorize(
-      std::string_view resource_url) {
+  [[nodiscard]] McpResult<void> AuthorizeInteractive() {
     const Status valid = Validate(true);
     if (!valid.has_value()) {
-      return std::unexpected(valid.error());
+      return std::unexpected(
+          MakeError(McpErrorKind::kProtocolError, valid.error().message));
     }
     auto verifier = GenerateCodeVerifier();
     if (!verifier.has_value()) {
-      return std::unexpected(verifier.error());
+      return std::unexpected(MapTokenError(verifier.error()));
     }
     auto state = GenerateOAuthState();
     if (!state.has_value()) {
-      return std::unexpected(state.error());
+      return std::unexpected(MapTokenError(state.error()));
     }
-    auto listener = OAuthLoopbackListener::Bind(loop);
+    auto listener = LoopbackListener::Bind(loop);
     if (!listener.has_value()) {
-      return std::unexpected(listener.error());
+      return std::unexpected(MapTokenError(listener.error()));
     }
-    const std::string redirect_uri = listener->RedirectUri();
-    const std::string challenge = PkceCodeChallenge(*verifier);
-    const std::string resource =
-        config.resource.empty() ? std::string{resource_url} : config.resource;
 
+    const std::string redirect_uri = (*listener)->RedirectUri();
+    const std::string challenge = PkceCodeChallenge(*verifier);
+    const std::string resource = ResourceIndicator();
     const std::string authorization_url =
         BuildAuthorizationUrl(redirect_uri, challenge, *state, resource);
     if (presenter) {
       presenter(authorization_url);
     }
 
-    auto callback = listener->WaitUntil(
+    auto code = (*listener)->WaitForCode(
         pike::EventLoop::Now() + config.authorize_timeout, *state);
-    if (!callback.has_value()) {
-      return std::unexpected(callback.error());
+    if (!code.has_value()) {
+      const pike::Error& error = code.error();
+      if (error.code == ErrorCode::kAuthError) {
+        return std::unexpected(
+            AuthRequired("MCP OAuth authorization failed: " + error.message));
+      }
+      return std::unexpected(MapTokenError(error));
     }
 
     std::string form;
     AppendFormField(form, "grant_type", "authorization_code", true);
-    AppendFormField(form, "code", callback->code, false);
+    AppendFormField(form, "code", *code, false);
     AppendFormField(form, "redirect_uri", redirect_uri, false);
     AppendFormField(form, "client_id", config.client_id, false);
     AppendFormField(form, "code_verifier", *verifier, false);
     if (!resource.empty()) {
       AppendFormField(form, "resource", resource, false);
     }
+
     auto response = PostForm(std::move(form));
     if (!response.has_value()) {
-      return std::unexpected(response.error());
+      return std::unexpected(MapTokenError(response.error()));
     }
-    return ParseTokenResponse(*response);
+    auto parsed = ParseTokenResponse(*response, {});
+    if (!parsed.has_value()) {
+      const pike::Error& error = parsed.error();
+      if (error.code == ErrorCode::kAuthError ||
+          error.code == ErrorCode::kUpstreamBadRequest) {
+        return std::unexpected(
+            AuthRequired("MCP OAuth authorization failed: " + error.message,
+                         static_cast<long>(error.sys_or_http_code)));
+      }
+      return std::unexpected(MapTokenError(error));
+    }
+    authorized_once = true;
+    return PersistCredential(std::move(*parsed));
   }
 
-  [[nodiscard]] Result<McpOAuthTokens> Refresh(std::string_view refresh_token,
-                                               std::string_view resource_url) {
-    const Status valid = Validate(false);
-    if (!valid.has_value()) {
-      return std::unexpected(valid.error());
+  [[nodiscard]] std::string FormatBearerHeader() const {
+    if (!credential.has_value() || credential->access_token.empty()) {
+      return {};
     }
-    if (refresh_token.empty()) {
-      return Fail(ErrorCode::kAuthError,
-                  "cannot refresh an MCP token: no refresh token is stored");
+    return "Bearer " + credential->access_token;
+  }
+
+  [[nodiscard]] McpResult<std::string> PrepareBearerHeader() {
+    if (credential.has_value() && !credential->access_token.empty() &&
+        IsCredentialExpired(*credential, NowUnixMillis())) {
+      auto refreshed = RefreshCredential();
+      if (!refreshed.has_value()) {
+        return std::unexpected(std::move(refreshed.error()));
+      }
     }
-    const std::string resource =
-        config.resource.empty() ? std::string{resource_url} : config.resource;
-    std::string form;
-    AppendFormField(form, "grant_type", "refresh_token", true);
-    AppendFormField(form, "refresh_token", refresh_token, false);
-    AppendFormField(form, "client_id", config.client_id, false);
-    if (!resource.empty()) {
-      AppendFormField(form, "resource", resource, false);
+    return FormatBearerHeader();
+  }
+
+  [[nodiscard]] McpResult<void> RecoverFromUnauthorized() {
+    if (credential.has_value() && !credential->refresh_token.empty()) {
+      return RefreshCredential();
     }
-    auto response = PostForm(std::move(form));
-    if (!response.has_value()) {
-      return std::unexpected(response.error());
+    if (authorized_once) {
+      return std::unexpected(AuthRequired(
+          "stored MCP credentials were rejected and no refresh token is "
+          "available"));
     }
-    return ParseTokenResponse(*response);
+    return AuthorizeInteractive();
   }
 
   pike::EventLoop& loop;
+  std::string server_name{};
+  std::string server_url{};
   McpOAuthConfig config{};
+  std::string store_path{};
   AuthorizationPresenter presenter{};
   pike::CurlDriver driver;
+  std::optional<CredentialRecord> credential{};
+  bool authorized_once{false};
 };
 
-McpOAuthClient::McpOAuthClient(pike::EventLoop& loop, McpOAuthConfig config,
-                               AuthorizationPresenter presenter)
-    : impl_(std::make_unique<Impl>(loop, std::move(config),
-                                   std::move(presenter))) {}
+McpResult<std::unique_ptr<McpOAuthSession>> McpOAuthSession::Open(
+    pike::EventLoop& loop, std::string server_name, std::string server_url,
+    McpOAuthConfig config, std::string credential_store_path,
+    AuthorizationPresenter presenter) {
+  auto path = ResolveCredentialStorePath(std::move(credential_store_path));
+  if (!path.has_value()) {
+    return std::unexpected(McpProtocolError{
+        .kind = McpErrorKind::kProtocolError,
+        .message = path.error().message,
+        .server = std::move(server_name),
+    });
+  }
+  auto stored_entries = ReadCredentialStore(*path);
+  if (!stored_entries.has_value()) {
+    return std::unexpected(McpProtocolError{
+        .kind = McpErrorKind::kProtocolError,
+        .message = stored_entries.error().message,
+        .server = std::move(server_name),
+    });
+  }
 
-McpOAuthClient::~McpOAuthClient() = default;
+  auto impl = std::make_unique<Impl>(loop, std::move(server_name),
+                                     std::move(server_url), std::move(config),
+                                     std::move(*path), std::move(presenter));
+  for (CredentialRecord& entry : *stored_entries) {
+    if (entry.server_url == impl->server_url) {
+      impl->credential = std::move(entry);
+      break;
+    }
+  }
 
-Result<McpOAuthTokens> McpOAuthClient::Authorize(
-    std::string_view resource_url) {
-  return impl_->Authorize(resource_url);
+  if (impl->credential.has_value() &&
+      IsCredentialExpired(*impl->credential, NowUnixMillis())) {
+    if (impl->credential->refresh_token.empty()) {
+      // No refresh material: start unauthenticated so the server's 401 drives
+      // a fresh authorization-code flow.
+      impl->credential.reset();
+    } else {
+      auto refreshed = impl->RefreshCredential();
+      if (!refreshed.has_value()) {
+        return std::unexpected(std::move(refreshed.error()));
+      }
+    }
+  }
+
+  return std::unique_ptr<McpOAuthSession>{new McpOAuthSession(std::move(impl))};
 }
 
-Result<McpOAuthTokens> McpOAuthClient::Refresh(std::string_view refresh_token,
-                                               std::string_view resource_url) {
-  return impl_->Refresh(refresh_token, resource_url);
+McpOAuthSession::McpOAuthSession(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+
+McpOAuthSession::~McpOAuthSession() = default;
+
+McpResult<std::string> McpOAuthSession::PrepareBearerHeader() {
+  return impl_->PrepareBearerHeader();
 }
 
-const McpOAuthConfig& McpOAuthClient::config() const noexcept {
+std::string McpOAuthSession::CurrentBearerHeader() const {
+  return impl_->FormatBearerHeader();
+}
+
+McpResult<void> McpOAuthSession::RecoverFromUnauthorized() {
+  return impl_->RecoverFromUnauthorized();
+}
+
+McpProtocolError McpOAuthSession::AuthRequiredError(std::string message) const {
+  return impl_->AuthRequired(std::move(message));
+}
+
+const McpOAuthConfig& McpOAuthSession::config() const noexcept {
   return impl_->config;
 }
 
