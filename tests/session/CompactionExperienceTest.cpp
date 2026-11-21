@@ -10,10 +10,8 @@
 #include <pike/session/ConversationRecord.hpp>
 #include <pike/session/JournalWriter.hpp>
 #include <pike/session/ReadModel.hpp>
-#include <pike/session/RecoveryPolicy.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
-#include <pike/session/TurnEngine.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
@@ -41,17 +39,18 @@ using pike::ai::ToolCall;
 using pike::session::AssistantTurnRecord;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::CompactionPlanner;
+using pike::session::CompactionStarted;
 using pike::session::CompactSession;
 using pike::session::ContextCompiler;
 using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
-using pike::session::RecoveryEvent;
+using pike::session::ReadModelEvent;
+using pike::session::ReadModelPatch;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
 using pike::session::SessionStatus;
 using pike::session::SubmitPrompt;
 using pike::session::ToolExecutionRecord;
-using pike::session::TurnEngine;
 using pike::session::UserPromptRecord;
 
 class TempDir {
@@ -310,7 +309,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "TurnEngine: unknown context window never triggers proactive compaction") {
+    "SessionCoordinator: unknown context window never triggers proactive "
+    "compaction") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -318,16 +318,17 @@ TEST_CASE(
   MockScript script;
   script.turns = {TextTurn("plain answer")};
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-unknown-window"};
 
-  TurnEngine::Config config;
+  SessionCoordinator::Config config;
   config.model = "mock-model";
   config.compaction.context_window_tokens = 0;
   config.compaction.keep_recent_tokens = 0;
-  TurnEngine engine{loop, adapter, pipeline, config};
-  const auto result = engine.Run("hello");
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
+  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"hello"}});
   REQUIRE(result.has_value());
   CHECK(adapter.Requests().size() == 1);
-  CHECK(result->assistant_text == "plain answer");
+  CHECK(Boundaries(coordinator.Snapshot()).empty());
 }
 
 TEST_CASE(
@@ -471,7 +472,8 @@ TEST_CASE(
   CHECK(resumed.messages[3].content == "final answer");
 }
 
-TEST_CASE("TurnEngine: overflow recovery retains the recent tool pair") {
+TEST_CASE(
+    "SessionCoordinator: overflow recovery retains the recent tool pair") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -488,22 +490,35 @@ TEST_CASE("TurnEngine: overflow recovery retains the recent tool pair") {
       TextTurn("recovered answer"),
   };
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-overflow-pair"};
 
-  TurnEngine::Config config;
+  SessionCoordinator::Config config;
   config.model = "mock-model";
   config.compaction.keep_recent_tokens = 20;
   config.recovery.max_retries = 0;
   config.recovery.base_retry_delay = std::chrono::milliseconds{1};
   config.recovery.max_retry_delay = std::chrono::milliseconds{1};
   config.recovery.countdown_tick = std::chrono::milliseconds{1};
-  TurnEngine engine{loop, adapter, pipeline, config};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
-  std::vector<RecoveryEvent> recovery;
-  const auto result = engine.Run(
-      "run the tool", {}, {},
-      [&recovery](const RecoveryEvent& event) { recovery.push_back(event); });
+  bool saw_overflow_compaction = false;
+  [[maybe_unused]] auto stream = coordinator.Subscribe(
+      256, [&saw_overflow_compaction](const ReadModelEvent& event) {
+        const auto* patch = std::get_if<ReadModelPatch>(&event);
+        if (patch == nullptr) {
+          return;
+        }
+        if (const auto* started =
+                std::get_if<CompactionStarted>(&patch->payload)) {
+          saw_overflow_compaction = true;
+          CHECK(started->error_code == "ContextLengthExceeded");
+          CHECK(started->compaction_attempt == 1);
+        }
+      });
+
+  const auto result =
+      coordinator.Submit(SessionCommand{SubmitPrompt{"run the tool"}});
   REQUIRE(result.has_value());
-  CHECK(result->assistant_text == "recovered answer");
   REQUIRE(adapter.Requests().size() == 4);
   // Request 1 was the failed overflow; request 2 is the summary; request 3 is
   // the retried smaller context with the assistant tool call and its result.
@@ -516,26 +531,12 @@ TEST_CASE("TurnEngine: overflow recovery retains the recent tool pair") {
   CHECK(retried.messages[2].role == MessageRole::kTool);
   CHECK(retried.messages[2].tool_call_id == "c_overflow");
 
-  bool saw_overflow_compaction = false;
-  for (const RecoveryEvent& event : recovery) {
-    if (event.kind == RecoveryEvent::Kind::kCompactionStarted) {
-      saw_overflow_compaction = true;
-      CHECK(event.error_code == pike::ErrorCode::kContextLengthExceeded);
-      CHECK(event.compactions_used == 1);
-    }
-  }
   CHECK(saw_overflow_compaction);
-
-  bool saw_boundary = false;
-  for (const ConversationRecord& record : result->new_records) {
-    if (const auto* boundary = std::get_if<CompactionBoundaryRecord>(&record)) {
-      saw_boundary = true;
-      CHECK(boundary->summary == "OVERFLOW SUMMARY");
-      CHECK(boundary->compacted_record_count == 1);
-      CHECK(boundary->kept_record_count == 2);
-    }
-  }
-  CHECK(saw_boundary);
+  const auto boundaries = Boundaries(coordinator.Snapshot());
+  REQUIRE(boundaries.size() == 1);
+  CHECK(boundaries[0].summary == "OVERFLOW SUMMARY");
+  CHECK(boundaries[0].compacted_record_count == 1);
+  CHECK(boundaries[0].kept_record_count == 2);
 }
 
 TEST_CASE(
@@ -569,7 +570,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "TurnEngine: disabled automatic compaction leaves overflow terminal") {
+    "SessionCoordinator: disabled automatic compaction leaves overflow "
+    "terminal") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -580,14 +582,15 @@ TEST_CASE(
       TextTurn("must not be reached"),
   };
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-compact-disabled"};
 
-  TurnEngine::Config config;
+  SessionCoordinator::Config config;
   config.model = "mock-model";
   config.compaction.enabled = false;
   config.compaction.keep_recent_tokens = 0;
   config.recovery.max_retries = 0;
-  TurnEngine engine{loop, adapter, pipeline, config};
-  const auto result = engine.Run("hello");
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
+  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"hello"}});
   REQUIRE(!result.has_value());
   CHECK(result.error().code == pike::ErrorCode::kContextLengthExceeded);
   CHECK(adapter.Requests().size() == 1);

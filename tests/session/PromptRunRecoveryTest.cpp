@@ -2,14 +2,12 @@
 
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
-#include <pike/session/ConversationHistory.hpp>
 #include <pike/session/ContextCompiler.hpp>
+#include <pike/session/ConversationHistory.hpp>
 #include <pike/session/ConversationRecord.hpp>
 #include <pike/session/JournalWriter.hpp>
 #include <pike/session/ReadModel.hpp>
-#include <pike/session/RecoveryPolicy.hpp>
 #include <pike/session/SessionCoordinator.hpp>
-#include <pike/session/TurnEngine.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
@@ -36,18 +34,17 @@ using pike::ai::MockTurn;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
 using pike::ai::ToolCall;
-using pike::session::AppendBranchSummary;
 using pike::session::ApplyReadModelPatches;
 using pike::session::AssistantTurnRecord;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::CompactionStarted;
+using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
 using pike::session::ReadModelBase;
 using pike::session::ReadModelEvent;
 using pike::session::ReadModelPatch;
-using pike::session::RecoveryEvent;
+using pike::session::RecoveryConfig;
 using pike::session::RecoveryPhase;
-using pike::session::RecoveryPolicy;
 using pike::session::RecoveryRetryCountdown;
 using pike::session::RecoveryRetryScheduled;
 using pike::session::RecoveryRetryStarted;
@@ -58,7 +55,6 @@ using pike::session::SessionCoordinator;
 using pike::session::SessionStatus;
 using pike::session::SubmitPrompt;
 using pike::session::ToolStarted;
-using pike::session::TurnEngine;
 
 class TempDir {
  public:
@@ -107,11 +103,11 @@ ToolCall BashAppend(std::string id, std::string path) {
       .arguments = "{\"command\":\"printf x >> " + std::move(path) + "\"}"};
 }
 
-RecoveryPolicy::Config FastRecovery(std::chrono::milliseconds base,
-                                    std::chrono::milliseconds tick,
-                                    std::uint32_t max_retries = 2,
-                                    std::uint32_t max_compactions = 2) {
-  RecoveryPolicy::Config config;
+RecoveryConfig FastRecovery(std::chrono::milliseconds base,
+                            std::chrono::milliseconds tick,
+                            std::uint32_t max_retries = 2,
+                            std::uint32_t max_compactions = 2) {
+  RecoveryConfig config;
   config.max_retries = max_retries;
   config.max_compactions = max_compactions;
   config.base_retry_delay = base;
@@ -147,6 +143,17 @@ std::size_t CountPatches(const std::vector<ReadModelPatch>& patches) {
       }));
 }
 
+std::string LastAssistantText(const ConversationHistory& history) {
+  const auto records = history.ActiveRecords();
+  for (std::size_t i = records.size(); i > 0; --i) {
+    if (const auto* assistant =
+            std::get_if<AssistantTurnRecord>(&records[i - 1])) {
+      return assistant->text;
+    }
+  }
+  return {};
+}
+
 struct RunStats {
   std::size_t requests{0};
   std::size_t retries{0};
@@ -166,7 +173,7 @@ RunStats RunRewordedRateLimit(std::string message) {
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
-  pike::session::ConversationHistory history{"s-reword"};
+  ConversationHistory history{"s-reword"};
   SessionCoordinator::Config config;
   config.model = "mock-model";
   config.recovery =
@@ -190,7 +197,7 @@ RunStats RunRewordedRateLimit(std::string message) {
 }  // namespace
 
 TEST_CASE(
-    "TurnEngine: rate-limited failures retry on the reactor timer without "
+    "PromptRun: rate-limited failures retry on the reactor timer without "
     "rerunning tools") {
   pike::EventLoop loop;
   TempDir workspace;
@@ -210,22 +217,29 @@ TEST_CASE(
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-retry-no-rerun"};
 
-  std::vector<RecoveryEvent> recovery;
-  TurnEngine::Config config;
+  SessionCoordinator::Config config;
   config.model = "mock-model";
   config.recovery =
       FastRecovery(std::chrono::milliseconds{1}, std::chrono::milliseconds{5});
-  TurnEngine engine{loop, adapter, pipeline, config};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
+
+  std::vector<ReadModelPatch> patches;
+  [[maybe_unused]] auto stream =
+      coordinator.Subscribe(256, [&patches](const ReadModelEvent& event) {
+        if (const auto* patch = std::get_if<ReadModelPatch>(&event)) {
+          patches.push_back(*patch);
+        }
+      });
 
   const auto started = pike::EventLoop::Now();
-  const auto result = engine.Run(
-      "do the work", {}, {},
-      [&recovery](const RecoveryEvent& event) { recovery.push_back(event); });
+  const auto result =
+      coordinator.Submit(SessionCommand{SubmitPrompt{"do the work"}});
   const auto elapsed = pike::EventLoop::Now() - started;
 
   REQUIRE(result.has_value());
-  CHECK(result->assistant_text == "recovered");
+  CHECK(LastAssistantText(history) == "recovered");
   CHECK(elapsed >= std::chrono::milliseconds{30});
   // The bash side effect ran exactly once (before the failed turn), and the
   // retried request reused the same tool-result transcript.
@@ -236,63 +250,217 @@ TEST_CASE(
   CHECK(adapter.Requests()[1].messages.back().content.find("exit_code=0") !=
         std::string::npos);
 
-  bool scheduled = false;
-  bool countdown = false;
-  bool started_retry = false;
-  for (const RecoveryEvent& event : recovery) {
-    scheduled = scheduled || event.kind == RecoveryEvent::Kind::kRetryScheduled;
-    countdown = countdown || event.kind == RecoveryEvent::Kind::kRetryCountdown;
-    started_retry =
-        started_retry || event.kind == RecoveryEvent::Kind::kRetryStarted;
-    if (event.kind == RecoveryEvent::Kind::kRetryScheduled) {
-      CHECK(event.error_code == pike::ErrorCode::kRateLimited);
-      CHECK(event.attempt == 1);
-      CHECK(event.retry_budget == 2);
-      CHECK(event.delay_ms == 30);
+  bool saw_scheduled = false;
+  for (const ReadModelPatch& patch : patches) {
+    if (const auto* sched =
+            std::get_if<RecoveryRetryScheduled>(&patch.payload)) {
+      saw_scheduled = true;
+      CHECK(sched->error_code == "RateLimited");
+      CHECK(sched->attempt == 1);
+      CHECK(sched->budget == 2);
+      CHECK(sched->delay_ms == 30);
     }
   }
-  CHECK(scheduled);
-  CHECK(countdown);
-  CHECK(started_retry);
+  CHECK(saw_scheduled);
+  CHECK(CountPatches<RecoveryRetryCountdown>(patches) >= 1);
+  CHECK(CountPatches<RecoveryRetryStarted>(patches) == 1);
 }
 
 TEST_CASE(
-    "TurnEngine: retry budget exhaustion returns the last structured error") {
+    "PromptRun: exponential backoff doubles up to max_retry_delay then "
+    "exhausts") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
 
   MockScript script;
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < 4; ++i) {
     MockTurn turn;
     turn.terminal_error = pike::MakeError(pike::ErrorCode::kUpstreamServerError,
                                           "upstream is unavailable");
     script.turns.push_back(std::move(turn));
   }
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-backoff"};
 
-  std::size_t retries = 0;
-  TurnEngine::Config config;
-  config.recovery = FastRecovery(std::chrono::milliseconds{1},
-                                 std::chrono::milliseconds{1}, 2);
-  TurnEngine engine{loop, adapter, pipeline, config};
-  const auto result =
-      engine.Run("go", {}, {}, [&retries](const RecoveryEvent& event) {
-        if (event.kind == RecoveryEvent::Kind::kRetryScheduled) {
-          ++retries;
+  SessionCoordinator::Config config;
+  config.recovery.max_retries = 3;
+  config.recovery.base_retry_delay = std::chrono::milliseconds{4};
+  config.recovery.max_retry_delay = std::chrono::milliseconds{12};
+  config.recovery.countdown_tick = std::chrono::milliseconds{2};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
+
+  std::vector<std::uint64_t> scheduled_delays;
+  std::vector<std::uint32_t> scheduled_attempts;
+  [[maybe_unused]] auto stream =
+      coordinator.Subscribe(256, [&](const ReadModelEvent& event) {
+        const auto* patch = std::get_if<ReadModelPatch>(&event);
+        if (patch == nullptr) {
+          return;
+        }
+        if (const auto* sched =
+                std::get_if<RecoveryRetryScheduled>(&patch->payload)) {
+          scheduled_delays.push_back(sched->delay_ms);
+          scheduled_attempts.push_back(sched->attempt);
+          CHECK(sched->budget == 3);
         }
       });
 
+  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+
   REQUIRE(!result.has_value());
   CHECK(result.error().code == pike::ErrorCode::kUpstreamServerError);
-  CHECK(adapter.Requests().size() == 3);
-  CHECK(retries == 2);
+  CHECK(adapter.Requests().size() == 4);
+  CHECK(scheduled_attempts == std::vector<std::uint32_t>{1, 2, 3});
+  // 4 -> 8 -> 12 (clamped from 16 to max_retry_delay=12).
+  CHECK(scheduled_delays == std::vector<std::uint64_t>{4, 8, 12});
 }
 
 TEST_CASE(
-    "TurnEngine: context overflow compacts to a smaller request and "
-    "continues") {
+    "PromptRun: transient codes retry while non-transient and cancelled codes "
+    "fail immediately") {
+  for (const pike::ErrorCode code :
+       {pike::ErrorCode::kNetworkError, pike::ErrorCode::kTimeout,
+        pike::ErrorCode::kUpstreamServerError, pike::ErrorCode::kRateLimited}) {
+    pike::EventLoop loop;
+    TempDir workspace;
+    pike::tools::ToolPipeline pipeline{loop,
+                                       {.workspace_root = workspace.Path()}};
+    MockScript script;
+    script.turns = {
+        MockTurn{.terminal_error = pike::MakeError(code, "transient")},
+        MockTurn{.events = {TextDelta{.text = "ok"},
+                            StreamFinished{.reason = FinishReason::kStop}}},
+    };
+    MockAdapter adapter{std::move(script)};
+    ConversationHistory history{"s-transient"};
+    SessionCoordinator::Config config;
+    config.recovery = FastRecovery(std::chrono::milliseconds{1},
+                                   std::chrono::milliseconds{1}, 1);
+    SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
+
+    const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+    REQUIRE(result.has_value());
+    CHECK(adapter.Requests().size() == 2);
+  }
+
+  for (const pike::ErrorCode code :
+       {pike::ErrorCode::kAuthError, pike::ErrorCode::kUpstreamBadRequest,
+        pike::ErrorCode::kCancelled, pike::ErrorCode::kProtocolError}) {
+    pike::EventLoop loop;
+    TempDir workspace;
+    pike::tools::ToolPipeline pipeline{loop,
+                                       {.workspace_root = workspace.Path()}};
+    MockScript script;
+    script.turns = {
+        MockTurn{.terminal_error = pike::MakeError(code, "terminal")},
+        MockTurn{.events = {TextDelta{.text = "unreachable"},
+                            StreamFinished{.reason = FinishReason::kStop}}},
+    };
+    MockAdapter adapter{std::move(script)};
+    ConversationHistory history{"s-terminal"};
+    SessionCoordinator::Config config;
+    config.recovery = FastRecovery(std::chrono::milliseconds{1},
+                                   std::chrono::milliseconds{1}, 3);
+    SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
+
+    const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+    REQUIRE(!result.has_value());
+    CHECK(result.error().code == code);
+    CHECK(adapter.Requests().size() == 1);
+    if (code == pike::ErrorCode::kCancelled) {
+      CHECK(coordinator.Snapshot().last_outcome == RunOutcome::kAborted);
+    } else {
+      CHECK(coordinator.Snapshot().last_outcome == RunOutcome::kError);
+    }
+  }
+}
+
+TEST_CASE(
+    "PromptRun: partial output is never replayed on transient or overflow "
+    "errors") {
+  for (const pike::ErrorCode code :
+       {pike::ErrorCode::kRateLimited, pike::ErrorCode::kUpstreamServerError,
+        pike::ErrorCode::kContextLengthExceeded}) {
+    pike::EventLoop loop;
+    TempDir workspace;
+    pike::tools::ToolPipeline pipeline{loop,
+                                       {.workspace_root = workspace.Path()}};
+    MockTurn failing;
+    failing.events = {TextDelta{.text = "already emitted"}};
+    failing.terminal_error = pike::MakeError(code, "failed mid-stream");
+    MockScript script;
+    script.turns = {
+        std::move(failing),
+        MockTurn{.events = {TextDelta{.text = "unreachable"},
+                            StreamFinished{.reason = FinishReason::kStop}}},
+    };
+    MockAdapter adapter{std::move(script)};
+    ConversationHistory history{"s-partial"};
+    SessionCoordinator::Config config;
+    config.recovery = FastRecovery(std::chrono::milliseconds{1},
+                                   std::chrono::milliseconds{1}, 3, 2);
+    SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
+
+    const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+    REQUIRE(!result.has_value());
+    CHECK(result.error().code == code);
+    CHECK(result.error().partial_output_emitted);
+    CHECK(adapter.Requests().size() == 1);
+  }
+}
+
+TEST_CASE("PromptRun: zero recovery budgets disable retries and compaction") {
+  {
+    pike::EventLoop loop;
+    TempDir workspace;
+    pike::tools::ToolPipeline pipeline{loop,
+                                       {.workspace_root = workspace.Path()}};
+    MockScript script;
+    script.turns = {
+        MockTurn{.terminal_error =
+                     pike::MakeError(pike::ErrorCode::kRateLimited, "x")},
+    };
+    MockAdapter adapter{std::move(script)};
+    ConversationHistory history{"s-zero-retry"};
+    SessionCoordinator::Config config;
+    config.recovery.max_retries = 0;
+    config.recovery.max_compactions = 0;
+    SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
+
+    const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+    REQUIRE(!result.has_value());
+    CHECK(result.error().code == pike::ErrorCode::kRateLimited);
+    CHECK(adapter.Requests().size() == 1);
+  }
+  {
+    pike::EventLoop loop;
+    TempDir workspace;
+    pike::tools::ToolPipeline pipeline{loop,
+                                       {.workspace_root = workspace.Path()}};
+    MockScript script;
+    script.turns = {
+        MockTurn{.terminal_error = pike::MakeError(
+                     pike::ErrorCode::kContextLengthExceeded, "x")},
+    };
+    MockAdapter adapter{std::move(script)};
+    ConversationHistory history{"s-zero-compact"};
+    SessionCoordinator::Config config;
+    config.recovery.max_retries = 0;
+    config.recovery.max_compactions = 0;
+    SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
+
+    const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+    REQUIRE(!result.has_value());
+    CHECK(result.error().code == pike::ErrorCode::kContextLengthExceeded);
+    CHECK(adapter.Requests().size() == 1);
+  }
+}
+
+TEST_CASE(
+    "PromptRun: context overflow compacts within its budget then fails when "
+    "exhausted") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -310,9 +478,9 @@ TEST_CASE(
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-overflow-compact"};
 
-  std::vector<RecoveryEvent> recovery;
-  TurnEngine::Config config;
+  SessionCoordinator::Config config;
   config.model = "mock-model";
   config.recovery =
       FastRecovery(std::chrono::milliseconds{1}, std::chrono::milliseconds{1});
@@ -321,14 +489,21 @@ TEST_CASE(
     CHECK(plan.compacted_record_count == 3);
     return std::string{"summary of the prior work"};
   };
-  TurnEngine engine{loop, adapter, pipeline, config};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
-  const auto result = engine.Run(
-      "do the work", {}, {},
-      [&recovery](const RecoveryEvent& event) { recovery.push_back(event); });
+  std::vector<ReadModelPatch> patches;
+  [[maybe_unused]] auto stream =
+      coordinator.Subscribe(256, [&patches](const ReadModelEvent& event) {
+        if (const auto* patch = std::get_if<ReadModelPatch>(&event)) {
+          patches.push_back(*patch);
+        }
+      });
+
+  const auto result =
+      coordinator.Submit(SessionCommand{SubmitPrompt{"do the work"}});
 
   REQUIRE(result.has_value());
-  CHECK(result->assistant_text == "finished after compaction");
+  CHECK(LastAssistantText(history) == "finished after compaction");
   CHECK(ReadFileText(workspace.Path(), "side_effects.txt") == "x");
   REQUIRE(adapter.Requests().size() == 3);
   // The retried request is the compacted context: one summary message only.
@@ -338,17 +513,17 @@ TEST_CASE(
   CHECK(adapter.Requests()[2].tools.size() == 5);
 
   bool compaction_started = false;
-  for (const RecoveryEvent& event : recovery) {
-    if (event.kind == RecoveryEvent::Kind::kCompactionStarted) {
+  for (const ReadModelPatch& patch : patches) {
+    if (const auto* started = std::get_if<CompactionStarted>(&patch.payload)) {
       compaction_started = true;
-      CHECK(event.error_code == pike::ErrorCode::kContextLengthExceeded);
-      CHECK(event.compactions_used == 1);
+      CHECK(started->error_code == "ContextLengthExceeded");
+      CHECK(started->compaction_attempt == 1);
     }
   }
   CHECK(compaction_started);
 
   bool saw_boundary = false;
-  for (const ConversationRecord& record : result->new_records) {
+  for (const ConversationRecord& record : history.ActiveRecords()) {
     if (const auto* boundary = std::get_if<CompactionBoundaryRecord>(&record)) {
       saw_boundary = true;
       CHECK(boundary->summary == "summary of the prior work");
@@ -375,7 +550,7 @@ TEST_CASE(
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
-  pike::session::ConversationHistory history{"s-retry-projection"};
+  ConversationHistory history{"s-retry-projection"};
 
   SessionCoordinator::Config config;
   config.model = "mock-model";
@@ -444,10 +619,9 @@ TEST_CASE(
 
   auto journal = pike::session::JournalWriter::Open(db.path());
   REQUIRE(journal.has_value());
-  auto created =
-      pike::session::ConversationHistory::Create(*journal, "compaction");
+  auto created = ConversationHistory::Create(*journal, "compaction");
   REQUIRE(created.has_value());
-  pike::session::ConversationHistory history = std::move(*created);
+  ConversationHistory history = std::move(*created);
 
   MockScript script;
   script.turns = {
@@ -518,8 +692,7 @@ TEST_CASE(
 
   // A fresh process that reloads the journal compiles the smaller context
   // from the boundary, not the discarded pre-compaction records.
-  auto reloaded =
-      pike::session::ConversationHistory::Load(*journal, history.session_id());
+  auto reloaded = ConversationHistory::Load(*journal, history.session_id());
   REQUIRE(reloaded.has_value());
   const pike::session::ContextCompiler compiler;
   const auto resumed_request = compiler.Compile("", *reloaded);
@@ -579,7 +752,7 @@ TEST_CASE(
                    pike::MakeError(pike::ErrorCode::kRateLimited, "slow down")},
   };
   MockAdapter adapter{std::move(script)};
-  pike::session::ConversationHistory history{"s-retry-interrupt"};
+  ConversationHistory history{"s-retry-interrupt"};
 
   SessionCoordinator::Config config;
   config.model = "mock-model";
@@ -607,18 +780,14 @@ TEST_CASE(
   CHECK(coordinator.Snapshot().status == SessionStatus::kIdle);
 
   // Cancellation wins over the in-flight provider failure, and that failure
-  // is preserved as the Aborted outcome's detail (ADR-0007): the run reports
-  // aborted, not RateLimited-failed, and the real error stays visible as
-  // the outcome's detail while the error projection stays clean.
+  // is preserved as the Aborted outcome's detail (ADR-0007).
   CHECK(result.error().code == pike::ErrorCode::kRateLimited);
   CHECK(result.error().message == "slow down");
   const ReadModelBase snapshot = coordinator.Snapshot();
-  CHECK(snapshot.last_outcome == pike::session::RunOutcome::kAborted);
+  CHECK(snapshot.last_outcome == RunOutcome::kAborted);
   CHECK(snapshot.last_error_code.empty());
   CHECK(snapshot.last_error_message.empty());
 
-  // The RunFinished patch carries the three-valued outcome with the real
-  // error as the aborted detail.
   const CapturedStream captured = DrainAll(stream);
   const auto finished =
       std::find_if(captured.patches.begin(), captured.patches.end(),
@@ -627,7 +796,7 @@ TEST_CASE(
                    });
   REQUIRE(finished != captured.patches.end());
   const auto& terminal = std::get<RunFinished>(finished->payload);
-  CHECK(terminal.outcome == pike::session::RunOutcome::kAborted);
+  CHECK(terminal.outcome == RunOutcome::kAborted);
   CHECK(terminal.error_code == "RateLimited");
   CHECK(terminal.error_message == "slow down");
 }

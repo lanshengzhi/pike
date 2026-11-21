@@ -4,7 +4,6 @@
 #include "pike/session/CompactionPlanner.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
-#include "pike/session/RecoveryPolicy.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/Result.hpp"
 
@@ -95,6 +94,19 @@ class ReadModelSubscription {
   std::uint64_t id_{0};
 };
 
+// Structured recovery budgets and reactor backoff policy for one Prompt Run
+// (see GLOSSARY.md "Recovery Policy"). Decisions inspect only ErrorCode and
+// structured Error fields, never human-readable message text.
+struct RecoveryConfig {
+  std::uint32_t max_retries{4};
+  std::uint32_t max_compactions{2};
+  std::chrono::milliseconds base_retry_delay{250};
+  std::chrono::milliseconds max_retry_delay{8000};
+  // How often the retry countdown is projected into the Read Model while the
+  // reactor waits for the backoff timer.
+  std::chrono::milliseconds countdown_tick{100};
+};
+
 // Session-lifetime owner of command admission, active branch selection,
 // activity serialization, and coordinated history commits (GLOSSARY.md
 // "Session Coordinator"). All frontend interaction goes through Submit()
@@ -102,7 +114,7 @@ class ReadModelSubscription {
 //
 // Prompt admission (GLOSSARY.md "Prompt Queue"): at idle a SubmitPrompt starts
 // a Prompt Run immediately; while a run is active the message is queued as a
-// Steering or Follow-Up message and injected by the running Turn Engine at its
+// Steering or Follow-Up message and injected by the active Prompt Run at its
 // next injection boundary. The queue is part of the Read Model, survives an
 // aborted/failed run, and is dropped only by ClearQueuedPrompts.
 class SessionCoordinator {
@@ -121,7 +133,7 @@ class SessionCoordinator {
     std::chrono::milliseconds user_bash_timeout{30000};
     std::string user_bash_working_directory{};
     std::size_t subscription_capacity{64};
-    RecoveryPolicy::Config recovery{};
+    RecoveryConfig recovery{};
     CompactionPlanner::Config compaction{};
     // Optional summarizer override; empty uses the active Provider Adapter.
     CompactionSummarizer summarizer{};

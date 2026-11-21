@@ -16,7 +16,7 @@ It is built around [**Agentic Ergonomics**](docs/agents/agentic-ergonomics.md): 
 - **Workspace tools with real guards.** `read`, `write`, `edit`, `bash`, and an embedded QuickJS-ng `codemode` sandbox. `edit` applies one or more `oldText`/`newText` replacements per call, each matched against the original file and required to be unique and non-overlapping before anything is written. Paths are confined to the workspace (including symlink escapes), authorization is re-checked before every mutation, read-only tool groups run concurrently, and mutating tools stay in strict request order.
 - **MCP on both transports.** `stdio` JSON-RPC servers and Streamable-HTTP servers register their tools as `mcp__<server>__<tool>`, with a POSIX loopback OAuth flow and a credential store.
 - **Durable, branched sessions.** Records are ordered in SQLite WAL, the history is an in-memory tree, and `--resume` / `--fork` reopen or branch any earlier point without leaking sibling branches into the model context.
-- **Structured recovery.** `RecoveryPolicy` retries transient failures with bounded exponential backoff (honoring `retry_after_ms`). `CompactionPlanner` runs LLM summarization on context overflow or when a configured context-window threshold is crossed, replaces only the old prefix, and keeps recent records (including complete tool-call/tool-result pairs).
+- **Structured recovery.** Each Prompt Run's Recovery Policy retries transient failures with bounded exponential backoff (honoring `retry_after_ms`). `CompactionPlanner` runs LLM summarization on context overflow or when a configured context-window threshold is crossed, replaces only the old prefix, and keeps recent records (including complete tool-call/tool-result pairs).
 - **Two frontends, one state stream.** Print mode and the interactive TUI both consume only `SessionCommand` input and a versioned `ReadModel` (`Base` + `Patch`) output. The TUI commits finalized blocks to native terminal scrollback and redraws only the active bottom region.
 - **Offline verification loop.** A single `doctest` binary covers unit, protocol-replay, PTY, and end-to-end CLI/TUI seams with no API keys or external daemons.
 
@@ -144,8 +144,7 @@ Typing `/` at the start of the editor lists the slash commands; typing `@` anywh
 
 ### Compaction
 
-`CompactionPlanner::Config` (reachable from both `TurnEngine::Config::compaction`
-and `SessionCoordinator::Config::compaction`) controls context compaction:
+`CompactionPlanner::Config` (reachable from `SessionCoordinator::Config::compaction`) controls context compaction:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -277,7 +276,7 @@ Read [GLOSSARY.md](GLOSSARY.md) for the domain vocabulary and [docs/adr/](docs/a
 
 ### Run lifecycle and message queue
 
-One `SubmitPrompt` admitted from an idle session starts one **Prompt Run**: a `TurnEngine` invocation that owns the model loop, its tool batches, structured recovery, and compaction. The Read Model's `queued_prompts` disambiguates two endings:
+One `SubmitPrompt` admitted from an idle session starts one **Prompt Run** that owns the model loop, its tool batches, structured recovery, and compaction. The Read Model's `queued_prompts` disambiguates two endings:
 
 | Ending | Read Model |
 | --- | --- |

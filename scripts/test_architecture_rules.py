@@ -81,7 +81,7 @@ expect_pass(
 )
 expect_fail(
     "rejects <thread>",
-    rules.check_single_threaded("src/session/TurnEngine.cpp", '#include <thread>\n'),
+    rules.check_single_threaded("src/session/PromptRun.cpp", '#include <thread>\n'),
     "<thread>",
 )
 expect_fail(
@@ -109,7 +109,7 @@ expect_fail(
 expect_pass(
     "pike_session may include pike_ai and pike_tools",
     rules.check_source_layering(
-        "src/session/TurnEngine.cpp",
+        "src/session/PromptRun.cpp",
         '#include "pike/ai/ModelMessage.hpp"\n#include "pike/tools/ToolPipeline.hpp"\n',
     ),
 )
@@ -165,13 +165,13 @@ expect_fail(
     "JournalWriter.hpp",
 )
 expect_fail(
-    "frontend must not include session-internal TurnEngine or ContextCompiler",
+    "frontend must not include session-internal CompactionPlanner or ContextCompiler",
     rules.check_source_layering(
         "src/frontend/cli/PrintMode.cpp",
-        '#include "pike/session/TurnEngine.hpp"\n'
+        '#include "pike/session/CompactionPlanner.hpp"\n'
         '#include "pike/session/ContextCompiler.hpp"\n',
     ),
-    "TurnEngine.hpp",
+    "CompactionPlanner.hpp",
 )
 expect_fail(
     "frontend_cli must not include ftxui or pike/tui",

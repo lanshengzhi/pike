@@ -2,7 +2,9 @@
 
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
-#include <pike/session/TurnEngine.hpp>
+#include <pike/session/ConversationHistory.hpp>
+#include <pike/session/SessionCommand.hpp>
+#include <pike/session/SessionCoordinator.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/McpProtocol.hpp>
 #include <pike/tools/McpStdioClient.hpp>
@@ -507,7 +509,7 @@ TEST_CASE(
   CHECK(HasLine(client.StderrLines(), "request tools/call"));
 }
 
-TEST_CASE("MCP tools execute during a multi-turn TurnEngine run") {
+TEST_CASE("MCP tools execute during a multi-turn Prompt Run") {
   pike::EventLoop loop;
   McpStdioClient client(loop);
   REQUIRE(client.Start(Config("normal", "live")).has_value());
@@ -530,16 +532,19 @@ TEST_CASE("MCP tools execute during a multi-turn TurnEngine run") {
                          .reason = pike::ai::FinishReason::kStop}}},
   };
   pike::ai::MockAdapter adapter{std::move(script)};
-  pike::session::TurnEngine engine{
+  pike::session::ConversationHistory history{"s-mcp-multi-turn"};
+  pike::session::SessionCoordinator coordinator{
       loop,
       adapter,
       pipeline,
+      history,
       {.system_prompt = "system", .model = "mock-model"}};
 
-  const auto result = engine.Run("please echo through the MCP server");
+  const auto result = coordinator.Submit(pike::session::SessionCommand{
+      pike::session::SubmitPrompt{"please echo through the MCP server"}});
   REQUIRE(result.has_value());
-  CHECK(result->turns == 2);
-  CHECK(result->assistant_text == "done via mcp");
+  CHECK(coordinator.Snapshot().last_outcome ==
+        pike::session::RunOutcome::kCompleted);
 
   // The dynamic MCP tool joined the model-facing catalog for every turn.
   REQUIRE(adapter.Requests().size() == 2);

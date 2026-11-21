@@ -1,41 +1,54 @@
 #include <doctest/doctest.h>
 
-#include <glaze/glaze.hpp>
-
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/session/ConversationHistory.hpp>
-#include <pike/session/TurnEngine.hpp>
+#include <pike/session/ReadModel.hpp>
+#include <pike/session/SessionCommand.hpp>
+#include <pike/session/SessionCoordinator.hpp>
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
 #include <cstdlib>
 #include <fcntl.h>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <unistd.h>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
 
 using pike::ai::FinishReason;
+using pike::ai::MessageRole;
 using pike::ai::MockAdapter;
 using pike::ai::MockScript;
 using pike::ai::MockTurn;
 using pike::ai::ReasoningDelta;
-using pike::ai::StreamEvent;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
 using pike::ai::ThinkingSignature;
 using pike::ai::ToolCall;
-using pike::session::TurnEngine;
+using pike::session::AssistantTextDelta;
+using pike::session::AssistantTurnRecord;
+using pike::session::ConversationHistory;
+using pike::session::ConversationRecord;
+using pike::session::PromptDelivery;
+using pike::session::ReadModelEvent;
+using pike::session::ReadModelPatch;
+using pike::session::RunOutcome;
+using pike::session::SessionCommand;
+using pike::session::SessionCoordinator;
+using pike::session::SubmitPrompt;
+using pike::session::ToolExecutionRecord;
+using pike::session::ToolStarted;
+using pike::session::UserPromptRecord;
 
 // RAII-owned unique temporary directory (mkdtemp + recursive removal).
 class TempDir {
  public:
   TempDir() {
-    char tmpl[] = "/tmp/pike-turn-test-XXXXXX";
+    char tmpl[] = "/tmp/pike-prompt-run-test-XXXXXX";
     char* made = ::mkdtemp(tmpl);
     if (made != nullptr) {
       path_ = made;
@@ -94,10 +107,21 @@ ToolCall Call(std::string id, std::string name, std::string arguments) {
                   .arguments = std::move(arguments)};
 }
 
+std::string LastAssistantText(const ConversationHistory& history) {
+  const auto records = history.ActiveRecords();
+  for (std::size_t i = records.size(); i > 0; --i) {
+    if (const auto* assistant =
+            std::get_if<AssistantTurnRecord>(&records[i - 1])) {
+      return assistant->text;
+    }
+  }
+  return {};
+}
+
 }  // namespace
 
 TEST_CASE(
-    "TurnEngine: multi-turn loop reads, edits, and verifies a workspace file") {
+    "PromptRun: multi-turn loop reads, edits, and verifies a workspace file") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(workspace.Path(), "note.txt", "hello pike\n");
@@ -127,37 +151,21 @@ TEST_CASE(
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-multi-turn"};
+  SessionCoordinator coordinator{
+      loop,
+      adapter,
+      pipeline,
+      history,
+      {.system_prompt = "system", .model = "mock-model"}};
 
-  TurnEngine engine{loop,
-                    adapter,
-                    pipeline,
-                    {.system_prompt = "system", .model = "mock-model"}};
-  const auto result = engine.Run("please fix the note");
+  const auto result =
+      coordinator.Submit(SessionCommand{SubmitPrompt{"please fix the note"}});
 
   REQUIRE(result.has_value());
-  CHECK(result->turns == 4);
-  CHECK(result->assistant_text == "All done.");
+  CHECK(coordinator.Snapshot().last_outcome == RunOutcome::kCompleted);
+  CHECK(LastAssistantText(history) == "All done.");
   CHECK(ReadFileText(workspace.Path(), "note.txt") == "hello world\n");
-
-  // Transcript: user, then (assistant + tool messages) per tool turn, then
-  // the final assistant answer.
-  using pike::ai::MessageRole;
-  const auto& transcript = result->transcript;
-  REQUIRE(transcript.size() == 9);
-  CHECK(transcript[0].role == MessageRole::kUser);
-  CHECK(transcript[0].content == "please fix the note");
-  CHECK(transcript[1].role == MessageRole::kAssistant);
-  CHECK(transcript[1].content == "Reading the note. ");
-  REQUIRE(transcript[1].tool_calls.size() == 2);
-  CHECK(transcript[1].tool_calls[0].name == "read");
-  CHECK(transcript[2].role == MessageRole::kTool);
-  CHECK(transcript[2].tool_call_id == "c_read");
-  CHECK(transcript[2].content == "hello pike\n");
-  CHECK(transcript[3].role == MessageRole::kTool);
-  CHECK(transcript[3].tool_call_id == "c_bogus");
-  CHECK(transcript[3].content.find("Error[ToolValidationFailed]") !=
-        std::string::npos);
-  CHECK(transcript[3].content.find("unknown tool") != std::string::npos);
 
   // Every subsequent request carried the full transcript and the tool catalog.
   REQUIRE(adapter.Requests().size() == 4);
@@ -166,14 +174,26 @@ TEST_CASE(
     CHECK(request.system == "system");
     CHECK(request.tools.size() == 5);
   }
-  REQUIRE(adapter.Requests()[1].messages.size() == 4);
-  CHECK(adapter.Requests()[1].messages[2].content == "hello pike\n");
-  CHECK(adapter.Requests()[1].messages[3].content.find("unknown tool") !=
+  const auto& second_messages = adapter.Requests()[1].messages;
+  REQUIRE(second_messages.size() == 4);
+  CHECK(second_messages[0].role == MessageRole::kUser);
+  CHECK(second_messages[0].content == "please fix the note");
+  CHECK(second_messages[1].role == MessageRole::kAssistant);
+  CHECK(second_messages[1].content == "Reading the note. ");
+  REQUIRE(second_messages[1].tool_calls.size() == 2);
+  CHECK(second_messages[1].tool_calls[0].name == "read");
+  CHECK(second_messages[2].role == MessageRole::kTool);
+  CHECK(second_messages[2].tool_call_id == "c_read");
+  CHECK(second_messages[2].content == "hello pike\n");
+  CHECK(second_messages[3].role == MessageRole::kTool);
+  CHECK(second_messages[3].tool_call_id == "c_bogus");
+  CHECK(second_messages[3].content.find("Error[ToolValidationFailed]") !=
         std::string::npos);
+  CHECK(second_messages[3].content.find("unknown tool") != std::string::npos);
 }
 
 TEST_CASE(
-    "TurnEngine: codemode is advertised and can call workspace tools mid-run") {
+    "PromptRun: codemode is advertised and can call workspace tools mid-run") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(workspace.Path(), "greeting.txt", "alpha\n");
@@ -192,12 +212,13 @@ TEST_CASE(
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-codemode"};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  TurnEngine engine{loop, adapter, pipeline, {}};
-  const auto result = engine.Run("run codemode");
+  const auto result =
+      coordinator.Submit(SessionCommand{SubmitPrompt{"run codemode"}});
 
   REQUIRE(result.has_value());
-  CHECK(result->turns == 2);
   REQUIRE(adapter.Requests().size() == 2);
   const auto& schemas = adapter.Requests()[0].tools;
   REQUIRE(schemas.size() == 5);
@@ -207,14 +228,14 @@ TEST_CASE(
   }
   CHECK(saw_codemode);
 
-  using pike::ai::MessageRole;
-  REQUIRE(result->transcript.size() == 4);
-  CHECK(result->transcript[2].role == MessageRole::kTool);
-  CHECK(result->transcript[2].tool_call_id == "c_codemode");
-  CHECK(result->transcript[2].content == "ALPHA");
+  const auto& second_messages = adapter.Requests()[1].messages;
+  REQUIRE(second_messages.size() == 3);
+  CHECK(second_messages[2].role == MessageRole::kTool);
+  CHECK(second_messages[2].tool_call_id == "c_codemode");
+  CHECK(second_messages[2].content == "ALPHA");
 }
 
-TEST_CASE("TurnEngine: tool failures are fed back without aborting the run") {
+TEST_CASE("PromptRun: tool failures are fed back without aborting the run") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(workspace.Path(), "doc.txt", "stable\n");
@@ -233,25 +254,27 @@ TEST_CASE("TurnEngine: tool failures are fed back without aborting the run") {
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-tool-fail"};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  TurnEngine engine{loop, adapter, pipeline, {}};
-  const auto result = engine.Run("try an edit");
+  const auto result =
+      coordinator.Submit(SessionCommand{SubmitPrompt{"try an edit"}});
 
   REQUIRE(result.has_value());
-  CHECK(result->turns == 2);
-  using pike::ai::MessageRole;
-  REQUIRE(result->transcript.size() == 4);
-  CHECK(result->transcript[1].tool_calls.size() == 1);
-  CHECK(result->transcript[2].role == MessageRole::kTool);
-  CHECK(result->transcript[2].content.find("Error[ToolExecutionFailed]") !=
+  REQUIRE(adapter.Requests().size() == 2);
+  const auto& second_messages = adapter.Requests()[1].messages;
+  REQUIRE(second_messages.size() == 3);
+  CHECK(second_messages[1].tool_calls.size() == 1);
+  CHECK(second_messages[2].role == MessageRole::kTool);
+  CHECK(second_messages[2].content.find("Error[ToolExecutionFailed]") !=
         std::string::npos);
-  CHECK(result->transcript[2].content.find("matched 0 locations") !=
+  CHECK(second_messages[2].content.find("matched 0 locations") !=
         std::string::npos);
   // The failed edit left the file alone.
   CHECK(ReadFileText(workspace.Path(), "doc.txt") == "stable\n");
 }
 
-TEST_CASE("TurnEngine: a single-turn answer completes without tools") {
+TEST_CASE("PromptRun: a single-turn answer completes without tools") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -261,17 +284,19 @@ TEST_CASE("TurnEngine: a single-turn answer completes without tools") {
   script.events = {TextDelta{.text = "plain answer"},
                    StreamFinished{.reason = FinishReason::kStop}};
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-single-turn"};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  TurnEngine engine{loop, adapter, pipeline, {}};
-  const auto result = engine.Run("hi");
+  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"hi"}});
 
   REQUIRE(result.has_value());
-  CHECK(result->turns == 1);
-  CHECK(result->assistant_text == "plain answer");
-  CHECK(result->transcript.size() == 2);
+  CHECK(adapter.Requests().size() == 1);
+  CHECK(LastAssistantText(history) == "plain answer");
+  // UserPrompt + AssistantTurn + RunOutcomeRecord
+  CHECK(history.ActiveRecords().size() == 3);
 }
 
-TEST_CASE("TurnEngine: adapter stream errors propagate as terminal failures") {
+TEST_CASE("PromptRun: adapter stream errors propagate as terminal failures") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -284,16 +309,20 @@ TEST_CASE("TurnEngine: adapter stream errors propagate as terminal failures") {
   MockScript script;
   script.turns = {std::move(failing)};
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-stream-err"};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  TurnEngine engine{loop, adapter, pipeline, {}};
-  const auto result = engine.Run("go");
+  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
 
   REQUIRE(!result.has_value());
   CHECK(result.error().code == pike::ErrorCode::kRateLimited);
   CHECK(result.error().partial_output_emitted == true);
+  CHECK(adapter.Requests().size() == 1);
+  CHECK(coordinator.Snapshot().last_outcome == RunOutcome::kError);
+  CHECK(coordinator.Snapshot().last_error_code == "RateLimited");
 }
 
-TEST_CASE("TurnEngine: exceeding max_turns fails deterministically") {
+TEST_CASE("PromptRun: exceeding max_turns fails deterministically") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -309,16 +338,20 @@ TEST_CASE("TurnEngine: exceeding max_turns fails deterministically") {
                           StreamFinished{.reason = FinishReason::kToolCalls}}},
   };
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-max-turns"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.max_turns = 2}};
 
-  TurnEngine engine{loop, adapter, pipeline, {.max_turns = 2}};
-  const auto result = engine.Run("loop forever");
+  const auto result =
+      coordinator.Submit(SessionCommand{SubmitPrompt{"loop forever"}});
 
   REQUIRE(!result.has_value());
   CHECK(result.error().code == pike::ErrorCode::kInternal);
   CHECK(result.error().message.find("max_turns") != std::string::npos);
+  CHECK(adapter.Requests().size() == 2);
 }
 
-TEST_CASE("TurnEngine: the observer sees streamed text deltas in order") {
+TEST_CASE("PromptRun: live ReadModel subscriber sees streamed text in order") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -328,22 +361,30 @@ TEST_CASE("TurnEngine: the observer sees streamed text deltas in order") {
   script.events = {TextDelta{.text = "a"}, TextDelta{.text = "b"},
                    StreamFinished{.reason = FinishReason::kStop}};
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-stream-order"};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  TurnEngine engine{loop, adapter, pipeline, {}};
   std::string observed;
-  const auto result = engine.Run("hi", [&observed](const StreamEvent& event) {
-    if (const auto* delta = std::get_if<TextDelta>(&event)) {
-      observed += delta->text;
-    }
-  });
+  [[maybe_unused]] auto stream =
+      coordinator.Subscribe(64, [&observed](const ReadModelEvent& event) {
+        const auto* patch = std::get_if<ReadModelPatch>(&event);
+        if (patch == nullptr) {
+          return;
+        }
+        if (const auto* delta =
+                std::get_if<AssistantTextDelta>(&patch->payload)) {
+          observed += delta->text;
+        }
+      });
+
+  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"hi"}});
 
   REQUIRE(result.has_value());
   CHECK(observed == "ab");
 }
 
 TEST_CASE(
-    "TurnEngine: extended-thinking tool history retains signature for "
-    "Anthropic replay") {
+    "PromptRun: extended-thinking tool history retains signature for replay") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -360,72 +401,66 @@ TEST_CASE(
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-thinking-sig"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "claude-mock-1"}};
 
-  TurnEngine engine{loop, adapter, pipeline, {.model = "claude-mock-1"}};
-  const auto result = engine.Run("check the workspace");
+  const auto result =
+      coordinator.Submit(SessionCommand{SubmitPrompt{"check the workspace"}});
 
   REQUIRE(result.has_value());
-  REQUIRE(result->transcript.size() == 4);
-
-  const auto& assistant = result->transcript[1];
-  REQUIRE(assistant.blocks.size() == 3);
-  const auto* thinking =
-      std::get_if<pike::ai::ThinkingBlock>(&assistant.blocks[0]);
-  REQUIRE(thinking != nullptr);
-  CHECK(thinking->thinking == "Let me check. ");
-  CHECK(thinking->signature == "SigMock123");
-  const auto* text = std::get_if<pike::ai::TextBlock>(&assistant.blocks[1]);
-  REQUIRE(text != nullptr);
-  CHECK(text->text == "Checking. ");
-  const auto* tool_use =
-      std::get_if<pike::ai::ToolUseBlock>(&assistant.blocks[2]);
-  REQUIRE(tool_use != nullptr);
-  CHECK(tool_use->id == "toolu_01Mock");
-  CHECK(tool_use->name == "bash");
-  CHECK(tool_use->input_json == R"({"command":"true"})");
-
-  const auto& tool_result = result->transcript[2];
-  CHECK(tool_result.tool_use_id == "toolu_01Mock");
-  CHECK(tool_result.tool_call_id == "toolu_01Mock");
-
   REQUIRE(adapter.Requests().size() == 2);
   const auto& messages = adapter.Requests()[1].messages;
   REQUIRE(messages.size() == 3);
   REQUIRE(messages[1].blocks.size() == 3);
-  const auto* replayed =
+  const auto* thinking =
       std::get_if<pike::ai::ThinkingBlock>(&messages[1].blocks[0]);
-  REQUIRE(replayed != nullptr);
-  CHECK(replayed->thinking == "Let me check. ");
-  CHECK(replayed->signature == "SigMock123");
+  REQUIRE(thinking != nullptr);
+  CHECK(thinking->thinking == "Let me check. ");
+  CHECK(thinking->signature == "SigMock123");
+  const auto* text = std::get_if<pike::ai::TextBlock>(&messages[1].blocks[1]);
+  REQUIRE(text != nullptr);
+  CHECK(text->text == "Checking. ");
+  const auto* tool_use =
+      std::get_if<pike::ai::ToolUseBlock>(&messages[1].blocks[2]);
+  REQUIRE(tool_use != nullptr);
+  CHECK(tool_use->id == "toolu_01Mock");
+  CHECK(tool_use->name == "bash");
+  CHECK(tool_use->input_json == R"({"command":"true"})");
+  CHECK(messages[2].tool_use_id == "toolu_01Mock");
   CHECK(messages[2].tool_call_id == "toolu_01Mock");
+
+  const auto records = history.ActiveRecords();
+  REQUIRE(records.size() >= 2);
+  const auto* assistant_record = std::get_if<AssistantTurnRecord>(&records[1]);
+  REQUIRE(assistant_record != nullptr);
+  CHECK(assistant_record->reasoning == "Let me check. ");
+  CHECK(assistant_record->reasoning_signature == "SigMock123");
 }
 
 TEST_CASE(
-    "TurnEngine: structural history runs compile only the active branch "
+    "PromptRun: structural history runs compile only the active branch "
     "lineage") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
 
-  pike::session::ConversationHistory history{"s-structural"};
-  REQUIRE(history.Append(pike::session::UserPromptRecord{.text = "root"})
-              .has_value());
+  ConversationHistory history{"s-structural"};
+  REQUIRE(history.Append(UserPromptRecord{.text = "root"}).has_value());
   const std::string root_id{history.active_cursor()};
-  REQUIRE(
-      history.Append(pike::session::AssistantTurnRecord{.text = "abandoned"})
-          .has_value());
+  REQUIRE(history.Append(AssistantTurnRecord{.text = "abandoned"}).has_value());
   REQUIRE(history.Fork(root_id).has_value());
 
   MockScript script;
   script.events = {TextDelta{.text = "branch answer"},
                    StreamFinished{.reason = FinishReason::kStop}};
   MockAdapter adapter{std::move(script)};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  TurnEngine engine{loop, adapter, pipeline, {}};
-  const auto result = engine.RunWithHistory(history, "branch prompt");
+  const auto result =
+      coordinator.Submit(SessionCommand{SubmitPrompt{"branch prompt"}});
   REQUIRE(result.has_value());
-  CHECK(history.ActiveRecords().size() == 1);
 
   REQUIRE(adapter.Requests().size() == 1);
   const auto& messages = adapter.Requests()[0].messages;
@@ -438,7 +473,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "TurnEngine: steering is injected after the whole tool batch, before the "
+    "PromptRun: steering is injected after the whole tool batch, before the "
     "next request") {
   pike::EventLoop loop;
   TempDir workspace;
@@ -455,51 +490,37 @@ TEST_CASE(
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-steer"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
 
-  // Every intake poll records the delivery class it asked for and how many
-  // model requests had already been issued, so the boundary protocol itself is
-  // pinned by the test.
-  std::vector<std::pair<pike::session::PromptDelivery, std::size_t>> asks;
-  int steer_available = 1;
-  TurnEngine engine{
-      loop,
-      adapter,
-      pipeline,
-      {.model = "mock-model",
-       .prompt_intake = [&](pike::session::PromptDelivery delivery)
-           -> std::optional<pike::session::QueuedPrompt> {
-         asks.emplace_back(delivery, adapter.Requests().size());
-         if (delivery != pike::session::PromptDelivery::kSteer ||
-             steer_available == 0) {
-           return std::nullopt;
-         }
-         --steer_available;
-         return pike::session::QueuedPrompt{
-             .id = 7,
-             .delivery = pike::session::PromptDelivery::kSteer,
-             .text = "also check the logs",
-         };
-       }}};
+  bool submitted_steer = false;
+  [[maybe_unused]] auto stream =
+      coordinator.Subscribe(128, [&](const ReadModelEvent& event) {
+        const auto* patch = std::get_if<ReadModelPatch>(&event);
+        if (patch == nullptr || submitted_steer) {
+          return;
+        }
+        if (std::holds_alternative<ToolStarted>(patch->payload)) {
+          submitted_steer = true;
+          CHECK(coordinator
+                    .Submit(SessionCommand{SubmitPrompt{
+                        .prompt = "also check the logs",
+                        .delivery = PromptDelivery::kSteer,
+                    }})
+                    .has_value());
+        }
+      });
 
-  const auto result = engine.Run("go");
+  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
 
   REQUIRE(result.has_value());
-  CHECK(result->turns == 2);
-  REQUIRE(result->injected.size() == 1);
-  CHECK(result->injected[0].text == "also check the logs");
-  CHECK(result->injected[0].delivery == pike::session::PromptDelivery::kSteer);
-  CHECK(result->injected[0].turn == 2);
-  CHECK(asks ==
-        std::vector<std::pair<pike::session::PromptDelivery, std::size_t>>{
-            {pike::session::PromptDelivery::kSteer, 1},
-            {pike::session::PromptDelivery::kSteer, 2},
-            {pike::session::PromptDelivery::kFollowUp, 2},
-        });
+  REQUIRE(submitted_steer);
+  CHECK(coordinator.Snapshot().queued_prompts.empty());
 
   // The steered request carries both tool results and then the user message:
   // steering lands after all tool calls of the turn, never in the middle.
   REQUIRE(adapter.Requests().size() == 2);
-  using pike::ai::MessageRole;
   const auto& messages = adapter.Requests()[1].messages;
   REQUIRE(messages.size() == 5);
   CHECK(messages[0].role == MessageRole::kUser);
@@ -514,19 +535,18 @@ TEST_CASE(
 
   // The injected message is a durable Conversation Record between the tool
   // results and the answering assistant turn, so a resume sees it too.
-  REQUIRE(result->new_records.size() == 6);
-  const auto* injected_record =
-      std::get_if<pike::session::UserPromptRecord>(&result->new_records[4]);
+  const auto records = history.ActiveRecords();
+  REQUIRE(records.size() == 7);  // 6 turn records + RunOutcomeRecord
+  CHECK(std::holds_alternative<ToolExecutionRecord>(records[3]));
+  const auto* injected_record = std::get_if<UserPromptRecord>(&records[4]);
   REQUIRE(injected_record != nullptr);
   CHECK(injected_record->text == "also check the logs");
-  CHECK(std::holds_alternative<pike::session::ToolExecutionRecord>(
-      result->new_records[3]));
-  CHECK(std::get<pike::session::AssistantTurnRecord>(result->new_records[5])
-            .text == "Done.");
+  const auto* final_assistant = std::get_if<AssistantTurnRecord>(&records[5]);
+  REQUIRE(final_assistant != nullptr);
+  CHECK(final_assistant->text == "Done.");
 }
 
-TEST_CASE(
-    "TurnEngine: a follow-up is injected only when the run would settle") {
+TEST_CASE("PromptRun: a follow-up is injected only when the run would settle") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
@@ -542,48 +562,45 @@ TEST_CASE(
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-followup"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
 
-  int follow_ups = 1;
-  TurnEngine engine{
-      loop,
-      adapter,
-      pipeline,
-      {.model = "mock-model",
-       .prompt_intake = [&](pike::session::PromptDelivery delivery)
-           -> std::optional<pike::session::QueuedPrompt> {
-         if (delivery != pike::session::PromptDelivery::kFollowUp ||
-             follow_ups == 0) {
-           return std::nullopt;
-         }
-         --follow_ups;
-         return pike::session::QueuedPrompt{
-             .id = 1,
-             .delivery = pike::session::PromptDelivery::kFollowUp,
-             .text = "and then write the summary",
-         };
-       }}};
+  bool submitted_followup = false;
+  [[maybe_unused]] auto stream =
+      coordinator.Subscribe(128, [&](const ReadModelEvent& event) {
+        const auto* patch = std::get_if<ReadModelPatch>(&event);
+        if (patch == nullptr || submitted_followup) {
+          return;
+        }
+        if (std::holds_alternative<ToolStarted>(patch->payload)) {
+          submitted_followup = true;
+          CHECK(coordinator
+                    .Submit(SessionCommand{SubmitPrompt{
+                        .prompt = "and then write the summary",
+                        .delivery = PromptDelivery::kFollowUp,
+                    }})
+                    .has_value());
+        }
+      });
 
-  const auto result = engine.Run("check the build");
+  const auto result =
+      coordinator.Submit(SessionCommand{SubmitPrompt{"check the build"}});
 
   REQUIRE(result.has_value());
+  REQUIRE(submitted_followup);
   // Three model requests: the follow-up only joins after the model answered
   // without tool calls, never at the tool-call boundary.
-  CHECK(result->turns == 3);
-  REQUIRE(result->injected.size() == 1);
-  CHECK(result->injected[0].delivery ==
-        pike::session::PromptDelivery::kFollowUp);
-  CHECK(result->injected[0].turn == 3);
-
   REQUIRE(adapter.Requests().size() == 3);
   CHECK(adapter.Requests()[1].messages.size() == 3);
   const auto& settled_request = adapter.Requests()[2].messages;
   REQUIRE(settled_request.size() == 5);
   CHECK(settled_request.back().content == "and then write the summary");
-  CHECK(result->assistant_text == "Second answer.");
+  CHECK(LastAssistantText(history) == "Second answer.");
 }
 
 TEST_CASE(
-    "TurnEngine: one queued message is delivered per boundary, steering before "
+    "PromptRun: one queued message is delivered per boundary, steering before "
     "follow-up") {
   pike::EventLoop loop;
   TempDir workspace;
@@ -602,44 +619,45 @@ TEST_CASE(
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-queue-order"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
 
-  std::vector<std::string> steering{"steer-1", "steer-2"};
-  std::vector<std::string> follow_ups{"follow-1"};
-  TurnEngine engine{
-      loop,
-      adapter,
-      pipeline,
-      {.model = "mock-model",
-       .prompt_intake = [&](pike::session::PromptDelivery delivery)
-           -> std::optional<pike::session::QueuedPrompt> {
-         std::vector<std::string>& source =
-             delivery == pike::session::PromptDelivery::kSteer ? steering
-                                                               : follow_ups;
-         pike::session::QueuedPrompt queued{
-             .delivery = delivery,
-         };
-         if (source.empty()) {
-           return std::nullopt;
-         }
-         queued.text = source.front();
-         source.erase(source.begin());
-         return queued;
-       }}};
+  bool queued_all = false;
+  [[maybe_unused]] auto stream =
+      coordinator.Subscribe(128, [&](const ReadModelEvent& event) {
+        const auto* patch = std::get_if<ReadModelPatch>(&event);
+        if (patch == nullptr || queued_all) {
+          return;
+        }
+        if (std::holds_alternative<ToolStarted>(patch->payload)) {
+          queued_all = true;
+          CHECK(coordinator
+                    .Submit(SessionCommand{SubmitPrompt{
+                        .prompt = "follow-1",
+                        .delivery = PromptDelivery::kFollowUp,
+                    }})
+                    .has_value());
+          CHECK(coordinator
+                    .Submit(SessionCommand{SubmitPrompt{
+                        .prompt = "steer-1",
+                        .delivery = PromptDelivery::kSteer,
+                    }})
+                    .has_value());
+          CHECK(coordinator
+                    .Submit(SessionCommand{SubmitPrompt{
+                        .prompt = "steer-2",
+                        .delivery = PromptDelivery::kSteer,
+                    }})
+                    .has_value());
+        }
+      });
 
-  const auto result = engine.Run("go");
+  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
 
   REQUIRE(result.has_value());
-  CHECK(result->turns == 4);
-  REQUIRE(result->injected.size() == 3);
-  CHECK(result->injected[0].text == "steer-1");
-  CHECK(result->injected[1].text == "steer-2");
-  CHECK(result->injected[2].text == "follow-1");
-  CHECK(result->injected[2].delivery ==
-        pike::session::PromptDelivery::kFollowUp);
-  CHECK(result->injected[2].turn == 4);
-  CHECK(steering.empty());
-  CHECK(follow_ups.empty());
-
+  REQUIRE(queued_all);
+  CHECK(coordinator.Snapshot().queued_prompts.empty());
   REQUIRE(adapter.Requests().size() == 4);
   CHECK(adapter.Requests()[1].messages.back().content == "steer-1");
   CHECK(adapter.Requests()[2].messages.back().content == "steer-2");
@@ -647,7 +665,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "TurnEngine: no turn bound is imposed by default, so long tool chains "
+    "PromptRun: no turn bound is imposed by default, so long tool chains "
     "complete") {
   pike::EventLoop loop;
   TempDir workspace;
@@ -666,12 +684,13 @@ TEST_CASE(
       MockTurn{.events = {TextDelta{.text = "chain complete"},
                           StreamFinished{.reason = FinishReason::kStop}}});
   MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-long-chain"};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  TurnEngine engine{loop, adapter, pipeline, {}};
-  const auto result = engine.Run("walk a long tool chain");
+  const auto result = coordinator.Submit(
+      SessionCommand{SubmitPrompt{"walk a long tool chain"}});
 
   REQUIRE(result.has_value());
-  CHECK(result->turns == kToolTurns + 1);
-  CHECK(result->assistant_text == "chain complete");
-  CHECK(result->injected.empty());
+  CHECK(adapter.Requests().size() == kToolTurns + 1);
+  CHECK(LastAssistantText(history) == "chain complete");
 }

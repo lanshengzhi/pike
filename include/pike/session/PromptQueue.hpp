@@ -1,8 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
-#include <optional>
 #include <string>
 
 namespace pike::session {
@@ -28,16 +26,5 @@ struct QueuedPrompt {
   std::string text{};
   bool operator==(const QueuedPrompt&) const = default;
 };
-
-// Polled by the Turn Engine at the two injection boundaries of its model loop.
-// Returns the oldest queued message of `delivery` and removes it from the
-// queue, or nullopt when nothing of that class is pending. The empty function
-// means "this run accepts no queued work".
-//
-// Injection policy belongs to the Turn Engine (it owns the run lifecycle);
-// the queue itself and its Read Model projection belong to the Session
-// Coordinator.
-using PromptIntake =
-    std::function<std::optional<QueuedPrompt>(PromptDelivery delivery)>;
 
 }  // namespace pike::session

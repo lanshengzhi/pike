@@ -9,7 +9,6 @@
 #include <pike/session/ConversationRecord.hpp>
 #include <pike/session/JournalWriter.hpp>
 #include <pike/session/ReadModel.hpp>
-#include <pike/session/RecoveryPolicy.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
 #include <pike/support/EventLoop.hpp>
