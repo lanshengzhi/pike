@@ -3,7 +3,9 @@
 #include "pike/session/ConversationRecord.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -21,7 +23,7 @@ struct LineageEntry {
 };
 
 // Resolved model-visible window of one branch lineage (GLOSSARY.md "Context
-// Compiler", "Compaction Boundary", ADR-0007). Shared by ContextCompiler and
+// Compiler", "Compaction Boundary", ADR-0009). Shared by ContextCompiler and
 // ContextCompaction so boundary resolution, orphan tool-result protection, and
 // bookkeeping filtering cannot drift.
 struct ActiveWindow {
@@ -37,15 +39,31 @@ struct ActiveWindow {
 
 [[nodiscard]] bool IsCompactionBoundary(
     const ConversationRecord& record) noexcept;
-[[nodiscard]] bool IsRunOutcome(const ConversationRecord& record) noexcept;
+[[nodiscard]] bool IsAbortedOrErrorAssistant(
+    const ConversationRecord& record) noexcept;
 [[nodiscard]] bool IsToolResult(const ConversationRecord& record) noexcept;
 
-// True for records that represent model-visible conversation content: neither
-// CompactionBoundaryRecord summaries nor RunOutcomeRecord bookkeeping.
+// True for records that represent model-visible conversation content:
+// excludes compaction boundaries, system delta messages (replayed separately),
+// aborted/error assistant turns, excluded bash executions, and non-context
+// metadata entries (model_change, thinking_level_change, usage, context_edit,
+// label, session_info, custom, unknown).
 [[nodiscard]] bool IsVisibleContent(const ConversationRecord& record) noexcept;
 
 [[nodiscard]] ActiveWindow ResolveActiveWindow(
     std::span<const LineageEntry> entries) noexcept;
+
+// Replays incremental SystemMessageRecord deltas across the active window
+// (starting with CompactionBoundaryRecord::system_message if present, then
+// post-compaction SystemMessageRecords, or all SystemMessageRecords when no
+// compaction exists). Returns std::nullopt when no system messages exist.
+[[nodiscard]] std::optional<SystemMessageRecord> ReplayActiveSystemMessage(
+    std::span<const LineageEntry> entries, const ActiveWindow& window);
+
+// Renders a replayed SystemMessageRecord into a complete system prompt string
+// (content followed by remaining non-null sections, joined by "\n\n").
+[[nodiscard]] std::string RenderSystemMessageText(
+    const SystemMessageRecord& message);
 
 [[nodiscard]] std::vector<LineageEntry> CollectLineageEntries(
     const ConversationHistory& history);

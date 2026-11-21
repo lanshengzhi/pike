@@ -32,6 +32,13 @@ struct ReadRecord {
   bool operator==(const ReadRecord&) const = default;
 };
 
+// Resolved user bookmark label on a record (`label` entries).
+struct ReadLabel {
+  std::string target_id{};
+  std::string label{};
+  bool operator==(const ReadLabel&) const = default;
+};
+
 // Live state of one in-flight tool execution. Output tails are byte-bounded
 // previews (see kToolTailBytes), not the full captured output.
 struct ActiveToolExecution {
@@ -78,10 +85,19 @@ inline constexpr std::size_t kToolTailBytes = 4096;
 struct ReadModelBase {
   std::uint64_t revision{0};
   std::string session_id{};
+  std::string session_file{};
+  std::string session_dir{};
+  std::string cwd{};
+  std::string parent_session{};
+  std::string session_name{};
+  std::string model{};
+  std::string thinking_level{"off"};
+  bool persisted{true};
   SessionStatus status{SessionStatus::kIdle};
   std::string active_cursor{};
   std::vector<std::string> lineage{};
   std::vector<ReadRecord> records{};
+  std::vector<ReadLabel> labels{};
   // Prompt admitted for the active/most recent Prompt Run.
   std::string prompt{};
   // In-flight assistant text/reasoning of the active turn.
@@ -103,6 +119,10 @@ struct ReadModelBase {
   RunOutcome last_outcome{RunOutcome::kCompleted};
   std::string last_error_code{};
   std::string last_error_message{};
+  // Output path of the most recent ExportSession command, if any.
+  std::string last_export_path{};
+  // User prompt text selected for editor prefill after `/fork`.
+  std::string forked_editor_text{};
 
   // True when no Prompt Run is active and no queued message remains. A run
   // that merely stopped (interrupt, provider failure) can leave queued work
@@ -221,12 +241,36 @@ struct RunFinished {
   std::string error_code{};
   std::string error_message{};
   // Structured stop reason of the final assistant turn on completion.
-  // Keeping the provider's FinishReason in the RunFinished patch lets text
-  // frontends report truncation without inferring it from streamed text or
-  // deltas. Immaterial for kAborted/kError pairs, where the outcome outranks
-  // it in the PiStopReason mapping.
   pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
   bool operator==(const RunFinished&) const = default;
+};
+
+// Published when `/new`, `/resume`, `/fork`, `/clone`, or `/import` replaces
+// the active session managed by SessionCoordinator.
+struct SessionReplaced {
+  std::string reason{};  // "new" | "resume" | "fork" | "clone" | "import"
+  std::string session_id{};
+  std::string session_file{};
+  std::string session_dir{};
+  std::string cwd{};
+  std::string parent_session{};
+  std::string session_name{};
+  std::string model{};
+  std::string thinking_level{"off"};
+  bool persisted{true};
+  std::string active_cursor{};
+  std::vector<std::string> lineage{};
+  std::vector<ReadRecord> records{};
+  std::vector<ReadLabel> labels{};
+  std::string forked_editor_text{};
+  bool operator==(const SessionReplaced&) const = default;
+};
+
+// Published when ExportSession writes a session file (HTML or JSONL).
+struct SessionExported {
+  std::string format{};  // "html" | "jsonl"
+  std::string output_path{};
+  bool operator==(const SessionExported&) const = default;
 };
 
 struct SessionClosed {
@@ -239,7 +283,8 @@ using ReadModelPatchPayload =
                  ToolOutputDelta, ToolPhaseChanged, ToolCompleted,
                  BranchSwitched, InterruptRequested, RecoveryRetryScheduled,
                  RecoveryRetryCountdown, RecoveryRetryStarted,
-                 CompactionStarted, RunFinished, SessionClosed>;
+                 CompactionStarted, RunFinished, SessionReplaced,
+                 SessionExported, SessionClosed>;
 
 // Ordered, versioned delta. `revision` is the Base revision produced by
 // applying this patch (always previous revision + 1).

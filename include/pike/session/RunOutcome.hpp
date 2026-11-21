@@ -29,8 +29,8 @@ enum class RunOutcome : std::uint8_t {
     std::string_view name) noexcept;
 
 // Wire vocabulary for the structured stop reason of the final assistant
-// turn, as journaled in RunOutcomeRecord.finish_reason and carried by
-// RunFinished.finish_reason.
+// turn, carried by RunFinished.finish_reason and mapped to pi's stopReason
+// on assistant message entries via PiStopReason().
 [[nodiscard]] std::string_view FinishReasonName(
     pike::ai::FinishReason reason) noexcept;
 

@@ -1,6 +1,8 @@
 #include "SessionCoordinatorImpl.hpp"
 
+#include "GeneratedId.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
+#include "pike/ai/Thinking.hpp"
 #include "pike/session/ContextCompaction.hpp"
 #include "pike/session/ConversationHistory.hpp"
 #include "pike/session/JournalWriter.hpp"
@@ -9,13 +11,16 @@
 #include "pike/support/ProcDriver.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -24,11 +29,34 @@
 namespace pike::session {
 namespace {
 
-// The Read Model is a frontend-facing DTO: project the history's absl-backed
-// Lineage into a plain vector so ReadModel.hpp stays free of third-party
-// headers and observers never depend on ConversationHistory internals.
 std::vector<std::string> ProjectLineage(const Lineage& lineage) {
   return std::vector<std::string>(lineage.begin(), lineage.end());
+}
+
+std::vector<ReadLabel> ProjectLabels(const ConversationHistory& history) {
+  std::vector<ReadLabel> labels;
+  labels.reserve(history.ResolvedLabels().size());
+  for (const auto& [target_id, pair] : history.ResolvedLabels()) {
+    labels.push_back(ReadLabel{.target_id = target_id, .label = pair.first});
+  }
+  std::sort(labels.begin(), labels.end(),
+            [](const ReadLabel& a, const ReadLabel& b) {
+              return a.target_id < b.target_id;
+            });
+  return labels;
+}
+
+std::vector<ReadRecord> ProjectRecords(const ConversationHistory& history) {
+  std::vector<ReadRecord> records;
+  records.reserve(history.entries().size());
+  for (const HistoryEntry& entry : history.entries()) {
+    records.push_back(ReadRecord{
+        .id = entry.id,
+        .parent_id = entry.parent_id,
+        .record = entry.record,
+    });
+  }
+  return records;
 }
 
 std::string UserBashOutput(const pike::ProcDriver::Outcome& outcome) {
@@ -58,7 +86,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       user_bash_procs(loop_ref),
       history(history_ref),
       config(std::move(cfg)),
-      state(BuildBase(history)) {
+      state(BuildBase(history, config, nullptr)) {
   AttachPipelineObservers();
   RefreshModelMetadata();
 }
@@ -74,7 +102,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       owned(std::move(owned_in)),
       history(owned->history),
       config(std::move(cfg)),
-      state(BuildBase(history)) {
+      state(BuildBase(history, config, &owned->journal)) {
   AttachPipelineObservers();
   RefreshModelMetadata();
 }
@@ -122,6 +150,10 @@ void SessionCoordinator::Impl::ApplyModelMetadata(
   if (config.model.empty()) {
     config.model = info.id;
   }
+  if (config.provider.empty() && !info.provider.empty()) {
+    config.provider = info.provider;
+  }
+  state.model = config.model;
   config.compaction.context_window_tokens =
       info.context_window > 0 ? static_cast<std::size_t>(info.context_window)
                               : 0;
@@ -136,28 +168,62 @@ void SessionCoordinator::Impl::RefreshModelMetadata() {
 }
 
 ReadModelBase SessionCoordinator::Impl::BuildBase(
-    const ConversationHistory& history) {
+    const ConversationHistory& history, const Config& config,
+    const JournalWriter* journal) {
+  const SessionContextSettings ctx = history.ContextSettings();
   ReadModelBase base;
   base.session_id = std::string{history.session_id()};
+  base.session_file = std::string{history.session_file()};
+  base.session_dir =
+      journal != nullptr ? std::string{journal->session_dir()} : std::string{};
+  base.cwd = std::string{history.cwd()};
+  base.parent_session = std::string{history.parent_session()};
+  base.session_name = history.SessionName();
+  base.model = !ctx.model_id.empty() ? ctx.model_id : config.model;
+  base.thinking_level =
+      !ctx.thinking_level.empty() && ctx.thinking_level != "off"
+          ? ctx.thinking_level
+          : std::string{pike::ai::ThinkingLevelName(config.thinking)};
+  base.persisted = journal != nullptr ? journal->is_persisted() : false;
   base.active_cursor = std::string{history.active_cursor()};
   base.lineage = ProjectLineage(history.LineageIds());
-  base.records.reserve(history.entries().size());
-  for (const HistoryEntry& entry : history.entries()) {
-    base.records.push_back(ReadRecord{
-        .id = entry.id,
-        .parent_id = entry.parent_id,
-        .record = entry.record,
-    });
-  }
+  base.records = ProjectRecords(history);
+  base.labels = ProjectLabels(history);
   return base;
 }
 
+void SessionCoordinator::Impl::PublishSessionReplaced(
+    std::string reason, std::string forked_editor_text) {
+  adapter.SetSessionAffinity(history.session_id());
+  const SessionContextSettings ctx = history.ContextSettings();
+  const std::string effective_model =
+      !ctx.model_id.empty() ? ctx.model_id : config.model;
+  const std::string effective_thinking =
+      !ctx.thinking_level.empty() && ctx.thinking_level != "off"
+          ? ctx.thinking_level
+          : std::string{pike::ai::ThinkingLevelName(config.thinking)};
+  Publish(SessionReplaced{
+      .reason = std::move(reason),
+      .session_id = std::string{history.session_id()},
+      .session_file = std::string{history.session_file()},
+      .session_dir = owned != nullptr
+                         ? std::string{owned->journal.session_dir()}
+                         : std::string{},
+      .cwd = std::string{history.cwd()},
+      .parent_session = std::string{history.parent_session()},
+      .session_name = history.SessionName(),
+      .model = effective_model,
+      .thinking_level = effective_thinking,
+      .persisted = owned != nullptr && owned->journal.is_persisted(),
+      .active_cursor = std::string{history.active_cursor()},
+      .lineage = ProjectLineage(history.LineageIds()),
+      .records = ProjectRecords(history),
+      .labels = ProjectLabels(history),
+      .forked_editor_text = std::move(forked_editor_text),
+  });
+}
+
 void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
-  // State transitions are applied synchronously in call order, so a live
-  // observer that Submits reentrantly (the way a frontend queues a steering
-  // message from inside a running turn) always reads an up-to-date Base.
-  // Only the notifications are buffered, and the outermost frame emits them
-  // so every subscriber observes one strictly increasing revision sequence.
   ReadModelPatch patch{.revision = state.revision + 1,
                        .payload = std::move(payload)};
   ApplyReadModelPatchInPlace(state, patch);
@@ -166,8 +232,6 @@ void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
     return;
   }
   notifying = true;
-  // Deque pop: a live observer's reentrant Publish must not invalidate the
-  // patch being delivered.
   while (!outbox.empty()) {
     ReadModelPatch next = std::move(outbox.front());
     outbox.pop_front();
@@ -177,12 +241,7 @@ void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
 }
 
 void SessionCoordinator::Impl::Notify(const ReadModelPatch& patch) {
-  // The subscriber set may change reentrantly. Revision filtering, rather
-  // than a snapshot of its size, prevents a new subscriber from receiving a
-  // patch already included in its initial Base (or an older queued patch).
   for (std::size_t i = 0; i < subscribers.size(); ++i) {
-    // The pointee stays stable if a live callback appends a subscriber and
-    // reallocates the unique_ptr vector; re-read the vector on each index.
     Subscriber* subscriber = subscribers[i].get();
     if (patch.revision <= subscriber->notified_revision) {
       continue;
@@ -205,21 +264,26 @@ void SessionCoordinator::Impl::Notify(const ReadModelPatch& patch) {
 
 Result<std::string> SessionCoordinator::Impl::CommitRecord(
     const ConversationRecord& record) {
+  const std::size_t before_count = history.entries().size();
   PIKE_ASSIGN_OR_RETURN(const std::string id, history.Append(record));
-  const HistoryEntry& entry = history.entries()[history.entries().size() - 1];
-  if (const auto* tool = std::get_if<ToolExecutionRecord>(&entry.record)) {
-    Publish(ToolCompleted{
-        .tool_call_id = tool->tool_call_id,
-        .record_id = entry.id,
-        .parent_id = entry.parent_id,
-        .record = entry.record,
-    });
-  } else {
-    Publish(RecordAppended{
-        .record_id = entry.id,
-        .parent_id = entry.parent_id,
-        .record = entry.record,
-    });
+  // If a pending explicit session name was auto-flushed as an extra preceding
+  // SessionInfoRecord, publish every newly appended entry in order.
+  for (std::size_t idx = before_count; idx < history.entries().size(); ++idx) {
+    const HistoryEntry& entry = history.entries()[idx];
+    if (const auto* tool = std::get_if<ToolExecutionRecord>(&entry.record)) {
+      Publish(ToolCompleted{
+          .tool_call_id = tool->tool_call_id,
+          .record_id = entry.id,
+          .parent_id = entry.parent_id,
+          .record = entry.record,
+      });
+    } else {
+      Publish(RecordAppended{
+          .record_id = entry.id,
+          .parent_id = entry.parent_id,
+          .record = entry.record,
+      });
+    }
   }
   return id;
 }
@@ -281,11 +345,6 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot switch models during a prompt run");
   }
-  // Resolve both sides before mutating adapter or session state. A managed
-  // adapter must describe the target model; plain adapters return nullopt
-  // for both and keep their pass-through behavior. A failed metadata
-  // refresh is therefore atomic: the old model, route, and compaction
-  // budget remain in effect.
   const std::optional<pike::ai::ModelInfo> previous_info =
       adapter.ResolveModel(config.model);
   const std::optional<pike::ai::ModelInfo> selected_info =
@@ -299,6 +358,14 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
   config.model = command.model;
   if (selected_info.has_value()) {
     ApplyModelMetadata(*selected_info);
+  }
+  if (!history.entries().empty()) {
+    PIKE_TRY(CommitRecord(ConversationRecord{ModelChangeRecord{
+        .provider = config.provider,
+        .model_id = config.model,
+    }}));
+  } else {
+    state.model = config.model;
   }
   return Ok();
 }
@@ -387,9 +454,10 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
   const std::shared_ptr<bool> alive_ref = alive;
   auto done = std::make_shared<bool>(false);
   std::string cmd_copy = command.command;
+  const bool exclude_from_context = command.exclude_from_context;
   auto spawned = user_bash_procs.Spawn(
       {"/bin/sh", "-c", command.command}, std::move(spawn), {},
-      [this, alive_ref, done, cmd = cmd_copy](
+      [this, alive_ref, done, cmd = cmd_copy, exclude_from_context](
           pike::OpId op, const pike::ProcDriver::Outcome& outcome) {
         if (!*alive_ref || *done) {
           return;
@@ -400,7 +468,9 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
           active_user_bash_cancel = {};
         }
         std::string output = UserBashOutput(outcome);
-        if (outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
+        const bool cancelled =
+            outcome.reason == pike::ProcDriver::ExitReason::kCancelled;
+        if (cancelled) {
           if (!output.empty() && output.back() != '\n') {
             output += '\n';
           }
@@ -415,6 +485,10 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
             .success =
                 outcome.reason == pike::ProcDriver::ExitReason::kExited &&
                 outcome.exit_code == 0,
+            .cancelled = cancelled,
+            .truncated = outcome.stdout_truncated || outcome.stderr_truncated,
+            .exclude_from_context = exclude_from_context,
+            .timestamp_ms = detail::NowMs(),
         };
         (void)CommitRecord(ConversationRecord{std::move(record)});
       });
@@ -424,7 +498,8 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
   const pike::OpId op = *spawned;
   active_user_bash_op = op;
   active_user_bash_cancel = [this, alive_ref, done, op,
-                             cmd = std::move(cmd_copy)]() {
+                             cmd = std::move(cmd_copy),
+                             exclude_from_context]() {
     if (!*alive_ref || *done) {
       return;
     }
@@ -438,9 +513,245 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
         .output = "Operation aborted",
         .exit_code = -1,
         .success = false,
+        .cancelled = true,
+        .exclude_from_context = exclude_from_context,
+        .timestamp_ms = detail::NowMs(),
     };
     (void)CommitRecord(ConversationRecord{std::move(record)});
   };
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitNewSession(
+    const NewSession& command) {
+  if (state.status == SessionStatus::kRunning || HasActiveWork()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot start a new session while work is active");
+  }
+  if (owned != nullptr) {
+    PIKE_ASSIGN_OR_RETURN(ConversationHistory next,
+                          ConversationHistory::Create(
+                              owned->journal, command.name, command.session_id,
+                              command.parent_session));
+    owned->history = std::move(next);
+  } else {
+    std::string id = command.session_id.empty() ? detail::GenerateSessionId()
+                                                : command.session_id;
+    history = ConversationHistory{std::move(id)};
+    if (!command.name.empty()) {
+      PIKE_TRY(history.Append(SessionInfoRecord{.name = command.name}));
+    }
+  }
+  PublishSessionReplaced("new");
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitResumeSession(
+    const ResumeSession& command) {
+  if (state.status == SessionStatus::kRunning || HasActiveWork()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot resume another session while work is active");
+  }
+  if (command.session_path_or_id.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "session path or id must not be empty");
+  }
+  if (owned == nullptr) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot resume persisted sessions on a detached history");
+  }
+  PIKE_ASSIGN_OR_RETURN(
+      ResolvedSessionPath resolved,
+      ResolveSessionPath(command.session_path_or_id, owned->journal.cwd(),
+                         owned->journal.session_dir()));
+  if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
+    return Fail(ErrorCode::kNotFound,
+                "session '" + command.session_path_or_id + "' does not exist");
+  }
+  PIKE_ASSIGN_OR_RETURN(
+      ConversationHistory loaded,
+      ConversationHistory::Load(owned->journal, resolved.path));
+  owned->history = std::move(loaded);
+  PublishSessionReplaced("resume");
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitForkSession(
+    const ForkSession& command) {
+  if (state.status == SessionStatus::kRunning || HasActiveWork()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot fork a session while work is active");
+  }
+
+  std::string target_leaf_id;
+  std::string forked_editor_text;
+  if (command.entry_id.empty()) {
+    target_leaf_id = std::string{history.active_cursor()};
+  } else {
+    const HistoryEntry* selected = history.Find(command.entry_id);
+    if (selected == nullptr) {
+      return Fail(ErrorCode::kNotFound,
+                  "entry '" + command.entry_id + "' not found for forking");
+    }
+    if (command.at_entry) {
+      target_leaf_id = selected->id;
+    } else {
+      const auto* user = std::get_if<UserPromptRecord>(&selected->record);
+      if (user == nullptr) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "entry '" + command.entry_id +
+                        "' is not a user message for before-entry forking");
+      }
+      target_leaf_id = selected->parent_id;
+      forked_editor_text = user->text;
+    }
+  }
+
+  const std::string previous_file{history.session_file()};
+  std::vector<HistoryEntry> branch_entries;
+  if (!target_leaf_id.empty()) {
+    for (const HistoryEntry* entry : history.BranchLineage(target_leaf_id)) {
+      branch_entries.push_back(*entry);
+    }
+  }
+
+  if (owned != nullptr && owned->journal.is_persisted()) {
+    if (target_leaf_id.empty()) {
+      PIKE_ASSIGN_OR_RETURN(
+          ConversationHistory next,
+          ConversationHistory::Create(owned->journal, {}, {}, previous_file));
+      owned->history = std::move(next);
+    } else {
+      PIKE_ASSIGN_OR_RETURN(std::string forked_path,
+                            owned->journal.CreateBranchedSessionFile(
+                                history.header(), previous_file, branch_entries,
+                                history.ResolvedLabels()));
+      PIKE_ASSIGN_OR_RETURN(
+          ConversationHistory loaded,
+          ConversationHistory::Load(owned->journal, forked_path));
+      owned->history = std::move(loaded);
+    }
+  } else {
+    // In-memory / borrowed fork: build a new session with fresh id and the
+    // retained branch path.
+    ConversationHistory next{detail::GenerateSessionId()};
+    for (const HistoryEntry& entry : branch_entries) {
+      if (std::holds_alternative<LabelRecord>(entry.record)) {
+        continue;
+      }
+      PIKE_TRY(next.Append(entry.record));
+    }
+    history = std::move(next);
+  }
+
+  PublishSessionReplaced("fork", std::move(forked_editor_text));
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitCloneSession(
+    const CloneSession& /*command*/) {
+  if (state.status == SessionStatus::kRunning || HasActiveWork()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot clone a session while work is active");
+  }
+  const std::string previous_file{history.session_file()};
+  const std::string previous_cursor{history.active_cursor()};
+
+  if (owned != nullptr && owned->journal.is_persisted()) {
+    if (history.entries().empty()) {
+      PIKE_ASSIGN_OR_RETURN(
+          ConversationHistory next,
+          ConversationHistory::Create(owned->journal, history.SessionName(), {},
+                                      previous_file));
+      owned->history = std::move(next);
+    } else {
+      PIKE_ASSIGN_OR_RETURN(
+          std::string cloned_path,
+          owned->journal.CloneSessionFile(history.header(), previous_file,
+                                          history.entries()));
+      PIKE_ASSIGN_OR_RETURN(
+          ConversationHistory loaded,
+          ConversationHistory::Load(owned->journal, cloned_path));
+      if (!previous_cursor.empty() && loaded.Find(previous_cursor) != nullptr) {
+        PIKE_TRY(loaded.MoveCursor(previous_cursor));
+      }
+      owned->history = std::move(loaded);
+    }
+  } else {
+    ConversationHistory next{detail::GenerateSessionId()};
+    for (const HistoryEntry& entry : history.entries()) {
+      PIKE_TRY(next.Append(entry.record));
+    }
+    history = std::move(next);
+  }
+
+  PublishSessionReplaced("clone");
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitImportSession(
+    const ImportSession& command) {
+  if (state.status == SessionStatus::kRunning || HasActiveWork()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot import a session while work is active");
+  }
+  if (command.input_path.empty()) {
+    return Fail(ErrorCode::kInvalidArgument, "import path must not be empty");
+  }
+  if (owned != nullptr) {
+    PIKE_ASSIGN_OR_RETURN(std::string imported_path,
+                          owned->journal.ImportSessionFile(command.input_path));
+    PIKE_ASSIGN_OR_RETURN(
+        ConversationHistory loaded,
+        ConversationHistory::Load(owned->journal, imported_path));
+    owned->history = std::move(loaded);
+  } else {
+    JournalWriter reader = JournalWriter::InMemory(history.cwd());
+    PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap,
+                          reader.LoadSessionFile(command.input_path));
+    ConversationHistory next{snap.header.id};
+    for (StoredRecord& rec : snap.records) {
+      PIKE_TRY(next.Append(std::move(rec.record)));
+    }
+    history = std::move(next);
+  }
+
+  PublishSessionReplaced("import");
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitExportSession(
+    const ExportSession& command) {
+  if (state.status == SessionStatus::kRunning || HasActiveWork()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot export a session while work is active");
+  }
+  const bool as_jsonl = command.format == SessionExportFormat::kJsonl ||
+                        (command.format == SessionExportFormat::kAuto &&
+                         command.output_path.ends_with(".jsonl"));
+
+  JournalWriter fallback_writer = JournalWriter::InMemory(history.cwd());
+  const JournalWriter& writer =
+      owned != nullptr ? owned->journal : fallback_writer;
+
+  if (as_jsonl) {
+    std::vector<HistoryEntry> branch;
+    for (const HistoryEntry* e : history.ActiveLineage()) {
+      branch.push_back(*e);
+    }
+    PIKE_ASSIGN_OR_RETURN(std::string written,
+                          writer.ExportBranchToJsonl(history.header(), branch,
+                                                     command.output_path));
+    Publish(SessionExported{.format = "jsonl", .output_path = written});
+    return Ok();
+  }
+
+  PIKE_ASSIGN_OR_RETURN(
+      std::string written,
+      writer.ExportToHtml(history.header(), history.entries(),
+                          history.active_cursor(), config.system_prompt,
+                          command.output_path));
+  Publish(SessionExported{.format = "html", .output_path = written});
   return Ok();
 }
 
@@ -487,11 +798,25 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           if (state.status == SessionStatus::kClosed) {
             return Fail(ErrorCode::kInvalidArgument, "session is closed");
           }
-          PIKE_TRY(history.Fork(value.record_id));
+          const std::string previous_leaf{history.active_cursor()};
+          if (value.record_id.empty()) {
+            history.ResetCursor();
+          } else {
+            PIKE_TRY(history.Fork(value.record_id));
+          }
           Publish(BranchSwitched{
               .active_cursor = std::string{history.active_cursor()},
               .lineage = ProjectLineage(history.LineageIds()),
           });
+          if (!value.summary.empty()) {
+            BranchSummaryRecord rec{
+                .summary = value.summary,
+                .source_branch_id = std::string{history.session_id()},
+                .source_record_id =
+                    previous_leaf.empty() ? std::string{"root"} : previous_leaf,
+            };
+            PIKE_TRY(CommitRecord(ConversationRecord{std::move(rec)}));
+          }
           return Ok();
         } else if constexpr (std::is_same_v<T, RunUserBash>) {
           return SubmitUserBash(value);
@@ -524,6 +849,44 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           };
           PIKE_TRY(CommitRecord(ConversationRecord{std::move(record)}));
           return Ok();
+        } else if constexpr (std::is_same_v<T, NewSession>) {
+          return SubmitNewSession(value);
+        } else if constexpr (std::is_same_v<T, ResumeSession>) {
+          return SubmitResumeSession(value);
+        } else if constexpr (std::is_same_v<T, SetSessionName>) {
+          if (state.status == SessionStatus::kClosed) {
+            return Fail(ErrorCode::kInvalidArgument, "session is closed");
+          }
+          if (state.status == SessionStatus::kRunning) {
+            return Fail(ErrorCode::kInvalidArgument,
+                        "cannot rename a session during a prompt run");
+          }
+          PIKE_TRY(CommitRecord(
+              ConversationRecord{SessionInfoRecord{.name = value.name}}));
+          return Ok();
+        } else if constexpr (std::is_same_v<T, SetEntryLabel>) {
+          if (state.status == SessionStatus::kClosed) {
+            return Fail(ErrorCode::kInvalidArgument, "session is closed");
+          }
+          if (state.status == SessionStatus::kRunning) {
+            return Fail(ErrorCode::kInvalidArgument,
+                        "cannot label entries during a prompt run");
+          }
+          if (history.Find(value.target_id) == nullptr) {
+            return Fail(ErrorCode::kNotFound,
+                        "entry '" + value.target_id + "' not found");
+          }
+          PIKE_TRY(CommitRecord(ConversationRecord{LabelRecord{
+              .target_id = value.target_id, .label = value.label}}));
+          return Ok();
+        } else if constexpr (std::is_same_v<T, ForkSession>) {
+          return SubmitForkSession(value);
+        } else if constexpr (std::is_same_v<T, CloneSession>) {
+          return SubmitCloneSession(value);
+        } else if constexpr (std::is_same_v<T, ImportSession>) {
+          return SubmitImportSession(value);
+        } else if constexpr (std::is_same_v<T, ExportSession>) {
+          return SubmitExportSession(value);
         } else if constexpr (std::is_same_v<T, CloseSession>) {
           if (state.status == SessionStatus::kRunning) {
             return Fail(ErrorCode::kInvalidArgument,
@@ -551,11 +914,6 @@ ReadModelSubscription SessionCoordinator::Impl::Subscribe(
   subscriber->notified_revision = state.revision;
   const ReadModelEvent initial = ReadModelEvent{state};
   const std::uint64_t id = subscriber->id;
-  // Register the subscriber (with its Base already queued for Drain) BEFORE
-  // delivering the initial Base: a live observer may publish reentrantly, and
-  // those patches must still reach this subscription. Registering after the
-  // callback would drop every revision the observer produced from its first
-  // Base, so its stream would gap and ApplyReadModelPatches would reject it.
   subscribers.push_back(std::move(subscriber));
   Subscriber& registered = *subscribers.back();
   registered.pending.push_back(initial);
@@ -611,32 +969,150 @@ SessionCoordinator::SessionCoordinator(std::unique_ptr<Impl> impl)
 Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
     pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
     pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec) {
-  std::string db_path = spec.journal_path;
-  if (db_path.empty()) {
-    PIKE_ASSIGN_OR_RETURN(db_path, DefaultSessionDatabasePath());
+  if (!spec.session_id.empty() && !IsValidSessionId(spec.session_id)) {
+    return Fail(
+        ErrorCode::kInvalidArgument,
+        "Session id must be non-empty, contain only alphanumeric characters, "
+        "'-', '_', and '.', and start and end with an alphanumeric character");
   }
-  PIKE_ASSIGN_OR_RETURN(JournalWriter journal, JournalWriter::Open(db_path));
 
-  // Stable heap address for the journal BEFORE the history binds to it:
-  // ConversationHistory keeps a raw JournalWriter*, so the journal's final
-  // address must be fixed first and the history created/loaded against it.
-  auto owned =
-      std::make_unique<Impl::Owned>(Impl::Owned{.journal = std::move(journal)});
-
-  ConversationHistory history{""};
-  if (spec.resume_session_id.empty()) {
-    PIKE_ASSIGN_OR_RETURN(
-        history, ConversationHistory::Create(owned->journal, spec.title));
+  std::unique_ptr<Impl::Owned> owned;
+  if (spec.mode == SessionOpenSpec::Mode::kInMemory) {
+    JournalWriter journal = JournalWriter::InMemory(spec.cwd);
+    owned = std::make_unique<Impl::Owned>(
+        Impl::Owned{.journal = std::move(journal)});
+    PIKE_ASSIGN_OR_RETURN(owned->history,
+                          ConversationHistory::Create(owned->journal, spec.name,
+                                                      spec.session_id));
   } else {
-    PIKE_ASSIGN_OR_RETURN(history, ConversationHistory::Load(
-                                       owned->journal, spec.resume_session_id));
-    // Fork before the first Base snapshot: the resumed session observes the
-    // forked cursor exactly as if SwitchBranch had been its first command.
-    if (!spec.fork_record_id.empty()) {
-      PIKE_TRY(history.Fork(spec.fork_record_id));
+    PIKE_ASSIGN_OR_RETURN(std::string dir,
+                          ResolveSessionDir(spec.session_dir, spec.cwd));
+    PIKE_ASSIGN_OR_RETURN(JournalWriter journal,
+                          JournalWriter::Open(dir, spec.cwd));
+    owned = std::make_unique<Impl::Owned>(
+        Impl::Owned{.journal = std::move(journal)});
+
+    switch (spec.mode) {
+      case SessionOpenSpec::Mode::kNew: {
+        PIKE_ASSIGN_OR_RETURN(owned->history,
+                              ConversationHistory::Create(
+                                  owned->journal, spec.name, spec.session_id));
+        break;
+      }
+      case SessionOpenSpec::Mode::kContinue: {
+        PIKE_ASSIGN_OR_RETURN(
+            auto most_recent,
+            FindMostRecentSession(spec.cwd, owned->journal.session_dir()));
+        if (most_recent.has_value()) {
+          PIKE_ASSIGN_OR_RETURN(
+              owned->history,
+              ConversationHistory::Load(owned->journal, *most_recent));
+          if (!spec.name.empty()) {
+            PIKE_TRY(
+                owned->history.Append(SessionInfoRecord{.name = spec.name}));
+          }
+        } else {
+          PIKE_ASSIGN_OR_RETURN(
+              owned->history, ConversationHistory::Create(
+                                  owned->journal, spec.name, spec.session_id));
+        }
+        break;
+      }
+      case SessionOpenSpec::Mode::kOpen: {
+        if (spec.session_arg.empty()) {
+          return Fail(ErrorCode::kInvalidArgument,
+                      "session path or id must not be empty");
+        }
+        PIKE_ASSIGN_OR_RETURN(ResolvedSessionPath resolved,
+                              ResolveSessionPath(spec.session_arg, spec.cwd,
+                                                 owned->journal.session_dir()));
+        if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
+          return Fail(ErrorCode::kNotFound,
+                      "session '" + spec.session_arg + "' does not exist");
+        }
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(resolved.path, ec) && !ec;
+        const bool empty_file =
+            exists && std::filesystem::file_size(resolved.path, ec) == 0 && !ec;
+        if (resolved.kind == ResolvedSessionPath::Kind::kPath &&
+            (!exists || empty_file)) {
+          PIKE_ASSIGN_OR_RETURN(
+              owned->history,
+              ConversationHistory::Create(owned->journal, spec.name,
+                                          spec.session_id, {}, resolved.path));
+        } else {
+          PIKE_ASSIGN_OR_RETURN(
+              owned->history,
+              ConversationHistory::Load(owned->journal, resolved.path));
+          if (!spec.fork_record_id.empty()) {
+            PIKE_TRY(owned->history.Fork(spec.fork_record_id));
+          }
+          if (!spec.name.empty()) {
+            PIKE_TRY(
+                owned->history.Append(SessionInfoRecord{.name = spec.name}));
+          }
+        }
+        break;
+      }
+      case SessionOpenSpec::Mode::kFork: {
+        if (spec.session_arg.empty()) {
+          return Fail(ErrorCode::kInvalidArgument,
+                      "--fork requires a session path or id");
+        }
+        if (!spec.session_id.empty()) {
+          PIKE_ASSIGN_OR_RETURN(
+              auto existing,
+              FindSessionByExactId(spec.session_id, spec.cwd,
+                                   owned->journal.session_dir()));
+          if (existing.has_value()) {
+            return Fail(
+                ErrorCode::kAlreadyExists,
+                "session already exists with id '" + spec.session_id + "'");
+          }
+        }
+        PIKE_ASSIGN_OR_RETURN(ResolvedSessionPath resolved,
+                              ResolveSessionPath(spec.session_arg, spec.cwd,
+                                                 owned->journal.session_dir()));
+        if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
+          return Fail(ErrorCode::kNotFound,
+                      "no session found matching '" + spec.session_arg + "'");
+        }
+        PIKE_ASSIGN_OR_RETURN(std::string forked_file,
+                              owned->journal.ForkSessionFile(
+                                  resolved.path, spec.cwd, spec.session_id));
+        PIKE_ASSIGN_OR_RETURN(owned->history, ConversationHistory::Load(
+                                                  owned->journal, forked_file));
+        if (!spec.name.empty()) {
+          PIKE_TRY(owned->history.Append(SessionInfoRecord{.name = spec.name}));
+        }
+        break;
+      }
+      case SessionOpenSpec::Mode::kSessionId: {
+        if (spec.session_id.empty()) {
+          return Fail(ErrorCode::kInvalidArgument,
+                      "--session-id requires a valid session id");
+        }
+        PIKE_ASSIGN_OR_RETURN(
+            auto existing, FindSessionByExactId(spec.session_id, spec.cwd,
+                                                owned->journal.session_dir()));
+        if (existing.has_value()) {
+          PIKE_ASSIGN_OR_RETURN(owned->history, ConversationHistory::Load(
+                                                    owned->journal, *existing));
+          if (!spec.name.empty()) {
+            PIKE_TRY(
+                owned->history.Append(SessionInfoRecord{.name = spec.name}));
+          }
+        } else {
+          PIKE_ASSIGN_OR_RETURN(
+              owned->history, ConversationHistory::Create(
+                                  owned->journal, spec.name, spec.session_id));
+        }
+        break;
+      }
+      case SessionOpenSpec::Mode::kInMemory:
+        break;
     }
   }
-  owned->history = std::move(history);
 
   auto impl = std::make_unique<Impl>(loop, adapter, pipeline, std::move(owned),
                                      std::move(config));
@@ -653,10 +1129,6 @@ SessionCoordinator::~SessionCoordinator() {
     cancel_fn();
   }
   (void)impl_->user_bash_procs.CancelAll();
-  // The pipeline may outlive the coordinator: the installed callbacks
-  // capture the observer gate, so nulling it turns them into no-ops instead
-  // of dangling calls (and never disturbs a successor coordinator that
-  // already attached its own observers to the single observer slot).
   impl_->gate->owner = nullptr;
 }
 

@@ -21,9 +21,6 @@ struct SessionCoordinator::Impl {
   struct Subscriber {
     std::uint64_t id{0};
     std::size_t capacity{64};
-    // Revision already represented by the Base/Patches delivered to this
-    // subscriber. A reentrant subscription starts at the current Base and
-    // must not receive an older or duplicate patch from the pending outbox.
     std::uint64_t notified_revision{0};
     std::vector<ReadModelEvent> pending{};
     bool overflowed{false};
@@ -38,13 +35,6 @@ struct SessionCoordinator::Impl {
     ConversationHistory history{};
   };
 
-  // Indirection for the pipeline observer callbacks: they capture this
-  // gate instead of `this` so that a coordinator whose successor already
-  // attached its own observers (TUI session switching opens the new session
-  // before releasing the old one) never calls into a dead Impl, and its
-  // destructor never clears the single observer slot out from under the
-  // successor. Destruction nulls `owner`, turning stale callbacks into
-  // no-ops.
   struct ObserverGate {
     Impl* owner;
   };
@@ -60,7 +50,11 @@ struct SessionCoordinator::Impl {
   void AttachPipelineObservers();
   void ApplyModelMetadata(const pike::ai::ModelInfo& info);
   void RefreshModelMetadata();
-  static ReadModelBase BuildBase(const ConversationHistory& history);
+  static ReadModelBase BuildBase(const ConversationHistory& history,
+                                 const Config& config,
+                                 const JournalWriter* journal);
+  void PublishSessionReplaced(std::string reason,
+                              std::string forked_editor_text = {});
 
   void Publish(ReadModelPatchPayload payload);
   void Notify(const ReadModelPatch& patch);
@@ -79,6 +73,12 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitSwitchModel(const SwitchModel& command);
   Result<void> SubmitCompact(const CompactSession& command);
   Result<void> SubmitUserBash(const RunUserBash& command);
+  Result<void> SubmitNewSession(const NewSession& command);
+  Result<void> SubmitResumeSession(const ResumeSession& command);
+  Result<void> SubmitForkSession(const ForkSession& command);
+  Result<void> SubmitCloneSession(const CloneSession& command);
+  Result<void> SubmitImportSession(const ImportSession& command);
+  Result<void> SubmitExportSession(const ExportSession& command);
   Result<void> Submit(const SessionCommand& command);
   [[nodiscard]] bool HasActiveWork() const noexcept;
 
@@ -91,9 +91,6 @@ struct SessionCoordinator::Impl {
   pike::ai::ProviderAdapter& adapter;
   pike::tools::ToolPipeline& pipeline;
   pike::ProcDriver user_bash_procs;
-  // Non-null when the session was opened through SessionCoordinator::Open();
-  // must be declared before `history` so the reference binds to a live
-  // history and destruction order stays safe.
   std::unique_ptr<Owned> owned{};
   ConversationHistory& history;
   std::shared_ptr<ObserverGate> gate{};
@@ -105,10 +102,8 @@ struct SessionCoordinator::Impl {
   std::optional<pike::OpId> active_user_bash_op{};
   std::function<void()> active_user_bash_cancel{};
   std::function<void()> active_compact_cancel{};
-  // Notifications awaiting emission; see Publish().
   std::deque<ReadModelPatch> outbox{};
   bool notifying{false};
-  // Identity source for queued prompts (never reused within a session).
   std::uint64_t next_queued_prompt_id{1};
   std::vector<std::unique_ptr<Subscriber>> subscribers;
   std::uint64_t next_subscription_id{1};

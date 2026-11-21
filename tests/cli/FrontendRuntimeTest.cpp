@@ -106,7 +106,7 @@ TEST_CASE(
       PIKE_FAKE_MCP_SERVER_BIN + R"(","args":["normal"]}]})";
   REQUIRE(WriteFile(mcp_path, mcp_json));
 
-  const std::string db_path = dir.Path() + "/sessions.sqlite3";
+  const std::string session_dir = dir.Path() + "/sessions";
 
   ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
   ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
@@ -116,11 +116,7 @@ TEST_CASE(
   ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"7"}};
 
   auto runtime = FrontendRuntime::Open(FrontendRuntime::Options{
-      .session =
-          pike::session::SessionOpenSpec{
-              .title = "rt-test",
-              .journal_path = db_path,
-          },
+      .session = pike::session::SessionOpenSpec::New("rt-test", session_dir),
   });
   const std::string open_err =
       runtime.has_value() ? std::string{} : pike::FormatError(runtime.error());
@@ -131,7 +127,7 @@ TEST_CASE(
   }
   CHECK((*runtime)->ProviderName() == "mock");
   CHECK((*runtime)->WorkspaceRoot() == dir.Path());
-  CHECK((*runtime)->JournalPath() == db_path);
+  CHECK((*runtime)->SessionDir() == session_dir);
   CHECK((*runtime)->RecoveryMaxRetries() == 7);
   CHECK((*runtime)->McpToolCount() == 2);
 
@@ -145,13 +141,13 @@ TEST_CASE(
                   pike::session::SubmitPrompt{.prompt = "hello"}})
               .has_value());
   const pike::session::ReadModelBase snap = (*runtime)->Session().Snapshot();
+  // SessionInfoRecord ("rt-test") + UserPromptRecord + AssistantTurnRecord.
   REQUIRE(snap.records.size() == 3);
   const auto* assistant =
-      std::get_if<pike::session::AssistantTurnRecord>(&snap.records[1].record);
+      std::get_if<pike::session::AssistantTurnRecord>(&snap.records[2].record);
   REQUIRE(assistant != nullptr);
   CHECK(assistant->text == "Hello, world 🎉");
-  CHECK(std::holds_alternative<pike::session::RunOutcomeRecord>(
-      snap.records[2].record));
+  CHECK(assistant->stop_reason == "stop");
 
   // SwitchModel succeeds on mock and keeps active model empty for mock.
   REQUIRE((*runtime)->SwitchModel("mock").has_value());
@@ -159,17 +155,17 @@ TEST_CASE(
 
   // Failed SwitchSession leaves the active session untouched.
   const auto bad_switch = (*runtime)->SwitchSession(
-      pike::session::SessionOpenSpec::Resume("s-does-not-exist"));
+      pike::session::SessionOpenSpec::Open("s-does-not-exist"));
   REQUIRE_FALSE(bad_switch.has_value());
   CHECK(bad_switch.error().code == pike::ErrorCode::kNotFound);
   CHECK((*runtime)->Session().Snapshot().session_id == first_session_id);
 
-  // Successful SwitchSession reuses the runtime's journal path override.
+  // Successful SwitchSession reuses the runtime's session directory override.
   REQUIRE((*runtime)
               ->SwitchSession(pike::session::SessionOpenSpec::New("second"))
               .has_value());
   CHECK((*runtime)->Session().Snapshot().session_id != first_session_id);
-  CHECK((*runtime)->JournalPath() == db_path);
+  CHECK((*runtime)->SessionDir() == session_dir);
 }
 
 TEST_CASE(
@@ -188,11 +184,8 @@ TEST_CASE(
   SUBCASE("negative value rejected") {
     ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"-1"}};
     auto runtime = FrontendRuntime::Open(FrontendRuntime::Options{
-        .session =
-            pike::session::SessionOpenSpec{
-                .title = "bad-retry",
-                .journal_path = dir.Path() + "/sessions.sqlite3",
-            },
+        .session = pike::session::SessionOpenSpec::New(
+            "bad-retry", dir.Path() + "/sessions"),
     });
     REQUIRE_FALSE(runtime.has_value());
     CHECK(runtime.error().code == pike::ErrorCode::kInvalidArgument);
@@ -203,11 +196,8 @@ TEST_CASE(
   SUBCASE("non-numeric value rejected") {
     ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"abc"}};
     auto runtime = FrontendRuntime::Open(FrontendRuntime::Options{
-        .session =
-            pike::session::SessionOpenSpec{
-                .title = "bad-retry-2",
-                .journal_path = dir.Path() + "/sessions.sqlite3",
-            },
+        .session = pike::session::SessionOpenSpec::New(
+            "bad-retry-2", dir.Path() + "/sessions"),
     });
     REQUIRE_FALSE(runtime.has_value());
     CHECK(runtime.error().code == pike::ErrorCode::kInvalidArgument);

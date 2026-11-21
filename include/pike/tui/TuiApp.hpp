@@ -1,17 +1,20 @@
 #pragma once
 
+#include "pike/session/SessionCoordinator.hpp"
+
 #include <string>
 
 namespace pike::tui {
 
-// Options carried from the CLI into the interactive main-screen scrollback
-// frontend. Session construction (journal, history, provider adapter, tool
-// pipeline) happens inside RunTui; the TUI itself observes and mutates session
-// state exclusively through SessionCommand + the ReadModel stream
-// (ADR-0004).
+// Options carried from the CLI into the interactive TUI frontend. Session
+// construction (journal, history, provider adapter, tool pipeline) happens
+// inside RunTui; the TUI itself observes and mutates session state exclusively
+// through SessionCommand + the ReadModel stream (ADR-0004).
 struct TuiOptions {
-  std::string resume_session_id{};
-  std::string fork_record_id{};
+  pike::session::SessionOpenSpec session{};
+  // When true (`-r`/`--resume`), open the interactive session selector on
+  // startup.
+  bool open_resume_picker{false};
   // Prompt text prefilled into the editor when the TUI opens (e.g. a
   // positional CLI prompt without --print). It is not submitted
   // automatically.

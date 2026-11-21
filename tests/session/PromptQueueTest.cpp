@@ -41,7 +41,6 @@ using pike::session::QueuedPromptsChanged;
 using pike::session::ReadModelBase;
 using pike::session::ReadModelEvent;
 using pike::session::ReadModelPatch;
-using pike::session::RunOutcomeRecord;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
 using pike::session::SessionStatus;
@@ -185,16 +184,15 @@ TEST_CASE("PromptQueue: a message submitted mid-run steers the active run") {
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
   CHECK(snapshot.prompt_runs == 1);
-  REQUIRE(snapshot.records.size() == 7);
+  REQUIRE(snapshot.records.size() == 6);
   const auto* injected =
       std::get_if<UserPromptRecord>(&snapshot.records[4].record);
   REQUIRE(injected != nullptr);
   CHECK(injected->text == "also check the logs");
-  CHECK(std::get<pike::session::AssistantTurnRecord>(snapshot.records[5].record)
-            .text == "Steered answer.");
-  // The run's terminal outcome marker closes the record sequence.
-  CHECK(std::get<pike::session::RunOutcomeRecord>(snapshot.records[6].record)
-            .outcome == "completed");
+  const auto& final_turn =
+      std::get<pike::session::AssistantTurnRecord>(snapshot.records[5].record);
+  CHECK(final_turn.text == "Steered answer.");
+  CHECK(final_turn.stop_reason == "stop");
 
   ReadModelBase initial{};
   const std::vector<ReadModelPatch> patches = DrainPatches(live, &initial);
@@ -262,11 +260,11 @@ TEST_CASE("PromptQueue: a follow-up waits until the run would settle") {
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
-  REQUIRE(snapshot.records.size() == 7);
-  CHECK(std::get<pike::session::AssistantTurnRecord>(snapshot.records[5].record)
-            .text == "Follow-up answer.");
-  CHECK(std::get<pike::session::RunOutcomeRecord>(snapshot.records[6].record)
-            .outcome == "completed");
+  REQUIRE(snapshot.records.size() == 6);
+  const auto& final_turn =
+      std::get<pike::session::AssistantTurnRecord>(snapshot.records[5].record);
+  CHECK(final_turn.text == "Follow-up answer.");
+  CHECK(final_turn.stop_reason == "stop");
 
   ReadModelBase initial{};
   const std::vector<ReadModelPatch> patches = DrainPatches(live, &initial);
@@ -332,7 +330,7 @@ TEST_CASE("PromptQueue: mixed steering and follow-up drain one at a time") {
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
-  REQUIRE(snapshot.records.size() == 10);
+  REQUIRE(snapshot.records.size() == 9);
   CHECK(
       snapshot.records[3].record ==
       pike::session::ConversationRecord{UserPromptRecord{.text = "steer-one"}});
@@ -605,25 +603,31 @@ TEST_CASE(
 
   REQUIRE(adapter.Requests().size() == 3);
   const auto& delivered = adapter.Requests()[2].messages;
-  REQUIRE(delivered.size() == 4);
-  CHECK(delivered[0].content == "second");
-  CHECK(delivered[2].role == pike::ai::MessageRole::kTool);
-  CHECK(delivered[3].role == pike::ai::MessageRole::kUser);
-  CHECK(delivered[3].content == "carry this over");
+  // The failed turn's assistant entry (stopReason="error") is omitted from LLM
+  // context while the user prompts and tool pair remain.
+  REQUIRE(delivered.size() == 5);
+  CHECK(delivered[0].content == "first");
+  CHECK(delivered[1].content == "second");
+  CHECK(delivered[3].role == pike::ai::MessageRole::kTool);
+  CHECK(delivered[4].role == pike::ai::MessageRole::kUser);
+  CHECK(delivered[4].content == "carry this over");
 
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
-  REQUIRE(snapshot.records.size() == 6);
-  CHECK(snapshot.records[3].record ==
+  REQUIRE(snapshot.records.size() == 7);
+  const auto& failed_turn =
+      std::get<pike::session::AssistantTurnRecord>(snapshot.records[1].record);
+  CHECK(failed_turn.text == "partial ");
+  CHECK(failed_turn.stop_reason == "error");
+  CHECK(failed_turn.error_message == "mock 500");
+  CHECK(snapshot.records[5].record ==
         pike::session::ConversationRecord{
             UserPromptRecord{.text = "carry this over"}});
-  CHECK(std::get<pike::session::AssistantTurnRecord>(snapshot.records[4].record)
-            .text == "delivered");
-  // The failed first run committed nothing, so only the second run carries
-  // a terminal outcome marker.
-  CHECK(std::get<RunOutcomeRecord>(snapshot.records[5].record).outcome ==
-        "completed");
+  const auto& delivered_turn =
+      std::get<pike::session::AssistantTurnRecord>(snapshot.records[6].record);
+  CHECK(delivered_turn.text == "delivered");
+  CHECK(delivered_turn.stop_reason == "stop");
   CHECK(snapshot.last_outcome == pike::session::RunOutcome::kCompleted);
 
   ReadModelBase initial{};
@@ -681,15 +685,17 @@ TEST_CASE(
   // consumed it, exactly like the prompt the run was admitted with.
   auto snapshot = journal->LoadSession(history.session_id());
   REQUIRE(snapshot.has_value());
+  // session_info ("queued"), prompt ("go"), tool assistant, tool result,
+  // steered user prompt, final assistant answer.
   REQUIRE(snapshot->records.size() == 6);
   const auto* injected =
-      std::get_if<UserPromptRecord>(&snapshot->records[3].record);
+      std::get_if<UserPromptRecord>(&snapshot->records[4].record);
   REQUIRE(injected != nullptr);
   CHECK(injected->text == "journaled steer");
-  CHECK(snapshot->records[3].parent_id == snapshot->records[2].id);
   CHECK(snapshot->records[4].parent_id == snapshot->records[3].id);
+  CHECK(snapshot->records[5].parent_id == snapshot->records[4].id);
   CHECK(
-      std::get<pike::session::AssistantTurnRecord>(snapshot->records[4].record)
+      std::get<pike::session::AssistantTurnRecord>(snapshot->records[5].record)
           .text == "steered answer");
 
   // A resumed history replays the same model-visible context.
@@ -699,8 +705,9 @@ TEST_CASE(
   const std::vector<pike::session::ConversationRecord> active =
       resumed->ActiveRecords();
   REQUIRE(active.size() == 6);
-  CHECK(active[3] == pike::session::ConversationRecord{
-                         UserPromptRecord{.text = "journaled steer"}});
+  const auto* active_injected = std::get_if<UserPromptRecord>(&active[4]);
+  REQUIRE(active_injected != nullptr);
+  CHECK(active_injected->text == "journaled steer");
 
   DrainPatches(live);
 }

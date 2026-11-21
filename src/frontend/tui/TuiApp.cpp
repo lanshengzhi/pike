@@ -264,6 +264,8 @@ class TuiApp {
     ResetHistoryCursor(history_cursor_, history_);
   }
 
+  void SetOpenResumePicker(bool open) { open_resume_picker_ = open; }
+
   int Run() {
     status_message_ =
         "type a prompt  |  Enter sends, Ctrl+J newline  |  !shell  |  "
@@ -274,6 +276,9 @@ class TuiApp {
     subscription_ = runtime_.Session().Subscribe(
         0,
         [this](const pike::session::ReadModelEvent& event) { OnEvent(event); });
+    if (open_resume_picker_) {
+      OpenSessionSelector();
+    }
 
     const pike::Status registered = runtime_.Loop().RegisterFd(
         STDIN_FILENO, EPOLLIN, [this](std::uint32_t /*events*/) { OnInput(); });
@@ -307,31 +312,10 @@ class TuiApp {
     kNone = 0,
     kModel,
     kSession,
+    kTree,
+    kFork,
     kComplete,
   };
-
-  // Opens a new durable session inside pike_session and re-subscribes. On
-  // failure the previous session stays active inside FrontendRuntime.
-  void OpenCoordinator(const pike::session::SessionOpenSpec& spec,
-                       bool clear_screen) {
-    const pike::Result<void> switched = runtime_.SwitchSession(spec);
-    if (!switched.has_value()) {
-      status_message_ = ResultMessage(switched.error());
-      RenderActive();
-      return;
-    }
-    subscription_ = pike::session::ReadModelSubscription{};
-    base_ = {};
-    committed_.clear();
-    pending_prompt_.clear();
-    interrupt_retries_ = 0;
-    if (clear_screen) {
-      renderer_.ClearScreen();
-    }
-    subscription_ = runtime_.Session().Subscribe(
-        0,
-        [this](const pike::session::ReadModelEvent& event) { OnEvent(event); });
-  }
 
   // ---- ReadModel projection -> scrollback ------------------------------
 
@@ -427,6 +411,34 @@ class TuiApp {
                 break;
             }
           } else if constexpr (std::is_same_v<T,
+                                              pike::session::SessionReplaced>) {
+            committed_.clear();
+            pending_prompt_.clear();
+            interrupt_retries_ = 0;
+            renderer_.ClearScreen();
+            if (!payload.forked_editor_text.empty()) {
+              editor_.SetText(payload.forked_editor_text, kEditorEnd);
+            }
+            if (payload.reason == "new") {
+              status_message_ = "new session";
+            } else if (payload.reason == "fork") {
+              status_message_ =
+                  "forked session " + ShortSessionId(payload.session_id);
+            } else if (payload.reason == "clone") {
+              status_message_ =
+                  "cloned session " + ShortSessionId(payload.session_id);
+            } else if (payload.reason == "import") {
+              status_message_ =
+                  "imported session " + ShortSessionId(payload.session_id);
+            } else {
+              status_message_ = "session " + ShortSessionId(payload.session_id);
+            }
+            CollectLineageBlocks(blocks);
+          } else if constexpr (std::is_same_v<T,
+                                              pike::session::SessionExported>) {
+            status_message_ =
+                "exported " + payload.format + ": " + payload.output_path;
+          } else if constexpr (std::is_same_v<T,
                                               pike::session::SessionClosed>) {
             status_message_ = "session closed";
           } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
@@ -478,9 +490,8 @@ class TuiApp {
     RenderActive();
   }
 
-  // Renders one Conversation Record into scrollback. Run outcome markers
-  // render nothing: the RunFinished patch already projects the terminal
-  // line, and the marker is journal bookkeeping (ADR-0007).
+  // Renders one Conversation Record into scrollback. Metadata/state entries
+  // render nothing into scrollback.
   std::optional<Element> RecordBlock(
       const pike::session::ConversationRecord& record) {
     return std::visit(
@@ -490,6 +501,11 @@ class TuiApp {
             return UserPromptBlock(value.text);
           } else if constexpr (std::is_same_v<
                                    T, pike::session::AssistantTurnRecord>) {
+            if ((value.stop_reason == "aborted" ||
+                 value.stop_reason == "error") &&
+                value.text.empty() && value.reasoning.empty()) {
+              return std::nullopt;
+            }
             Elements rows;
             rows.push_back(AssistantBlock(value.text, false));
             if (!value.reasoning.empty()) {
@@ -510,7 +526,23 @@ class TuiApp {
                                    pike::session::CompactionBoundaryRecord>) {
             return SummaryBlock("compact", value.summary);
           } else if constexpr (std::is_same_v<
-                                   T, pike::session::RunOutcomeRecord>) {
+                                   T, pike::session::CustomMessageRecord>) {
+            if (!value.display) {
+              return std::nullopt;
+            }
+            return SummaryBlock(
+                value.custom_type.empty() ? "custom" : value.custom_type,
+                value.content_text);
+          } else if constexpr (
+              std::is_same_v<T, pike::session::SystemMessageRecord> ||
+              std::is_same_v<T, pike::session::ModelChangeRecord> ||
+              std::is_same_v<T, pike::session::ThinkingLevelChangeRecord> ||
+              std::is_same_v<T, pike::session::UsageRecord> ||
+              std::is_same_v<T, pike::session::ContextEditRecord> ||
+              std::is_same_v<T, pike::session::LabelRecord> ||
+              std::is_same_v<T, pike::session::SessionInfoRecord> ||
+              std::is_same_v<T, pike::session::CustomEntryRecord> ||
+              std::is_same_v<T, pike::session::UnknownEntryRecord>) {
             return std::nullopt;
           } else {
             static_assert(kAlwaysFalse<T>, "unhandled conversation record");
@@ -687,10 +719,16 @@ class TuiApp {
 
   Element SelectorElement(int budget) {
     Elements selector;
+    std::string title = "Select session";
+    if (overlay_ == Overlay::kModel) {
+      title = "Select model";
+    } else if (overlay_ == Overlay::kTree) {
+      title = "Session tree";
+    } else if (overlay_ == Overlay::kFork) {
+      title = "Fork from message";
+    }
     selector.push_back(ftxui::hbox({
-        ftxui::text(overlay_ == Overlay::kModel ? "Select model"
-                                                : "Select session") |
-            ftxui::bold,
+        ftxui::text(title) | ftxui::bold,
         ftxui::text("  (up/down, Enter, Esc)") | ftxui::dim,
     }));
     std::vector<std::string> labels;
@@ -1069,7 +1107,8 @@ class TuiApp {
   // keeps an exact-match candidate visible (Tab), which is how a directory is
   // expanded into its children.
   void RefreshCompletion(bool allow_exact) {
-    if (overlay_ == Overlay::kModel || overlay_ == Overlay::kSession) {
+    if (overlay_ == Overlay::kModel || overlay_ == Overlay::kSession ||
+        overlay_ == Overlay::kTree || overlay_ == Overlay::kFork) {
       return;
     }
     const std::optional<CompletionRequest> request =
@@ -1169,7 +1208,11 @@ class TuiApp {
       return;
     }
     if (line.front() == '!') {
-      HandleShell(line.substr(1));
+      if (line.size() >= 2 && line[1] == '!') {
+        HandleShell(line.substr(2), /*exclude_from_context=*/true);
+      } else {
+        HandleShell(line.substr(1), /*exclude_from_context=*/false);
+      }
       return;
     }
 
@@ -1216,7 +1259,9 @@ class TuiApp {
       return;
     }
     if (command == "/help") {
-      status_message_ = "/model /session /compact /clear /exit  |  !command";
+      status_message_ =
+          "/new /resume /name /session /tree /fork /clone /import /export "
+          "/model /compact /exit  |  !cmd  !!cmd";
       ClearEditor();
       RenderActive();
       return;
@@ -1235,13 +1280,119 @@ class TuiApp {
       ClearEditor();
       return;
     }
-    if (command == "/session") {
+    if (command == "/new") {
+      ClearEditor();
+      StartNewSession();
+      return;
+    }
+    if (command == "/resume") {
       if (argument.empty()) {
         OpenSessionSelector();
       } else {
         SwitchSession(argument);
       }
       ClearEditor();
+      return;
+    }
+    if (command == "/name") {
+      ClearEditor();
+      if (argument.empty()) {
+        status_message_ = base_.session_name.empty()
+                              ? "session has no name (use /name <name>)"
+                              : "session name: " + base_.session_name;
+      } else {
+        auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+            pike::session::SetSessionName{.name = argument}});
+        status_message_ = res.has_value() ? "session named: " + argument
+                                          : ResultMessage(res.error());
+      }
+      RenderActive();
+      return;
+    }
+    if (command == "/session") {
+      ClearEditor();
+      std::string info = "session " + base_.session_id;
+      if (!base_.session_name.empty()) {
+        info += " (" + base_.session_name + ")";
+      }
+      info += "  records=" + std::to_string(base_.records.size());
+      if (!base_.session_file.empty()) {
+        info += "  file=" + base_.session_file;
+      } else if (!base_.persisted) {
+        info += "  [in-memory]";
+      }
+      status_message_ = std::move(info);
+      RenderActive();
+      return;
+    }
+    if (command == "/tree") {
+      ClearEditor();
+      if (argument.empty()) {
+        OpenTreeSelector();
+      } else {
+        const std::string target =
+            argument == "root" ? std::string{} : argument;
+        auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+            pike::session::SwitchBranch{.record_id = target}});
+        if (!res.has_value()) {
+          status_message_ = ResultMessage(res.error());
+        } else {
+          status_message_ = target.empty()
+                                ? "switched to root"
+                                : "switched to " + ShortSessionId(target);
+        }
+        RenderActive();
+      }
+      return;
+    }
+    if (command == "/fork") {
+      ClearEditor();
+      if (argument.empty()) {
+        OpenForkSelector();
+      } else {
+        auto res = runtime_.Session().Submit(
+            pike::session::SessionCommand{pike::session::ForkSession{
+                .entry_id = argument, .at_entry = false}});
+        if (!res.has_value()) {
+          status_message_ = ResultMessage(res.error());
+          RenderActive();
+        }
+      }
+      return;
+    }
+    if (command == "/clone") {
+      ClearEditor();
+      auto res = runtime_.Session().Submit(
+          pike::session::SessionCommand{pike::session::CloneSession{}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+        RenderActive();
+      }
+      return;
+    }
+    if (command == "/import") {
+      ClearEditor();
+      if (argument.empty()) {
+        status_message_ = "usage: /import <path.jsonl>";
+        RenderActive();
+        return;
+      }
+      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::ImportSession{.input_path = argument}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+        RenderActive();
+      }
+      return;
+    }
+    if (command == "/export") {
+      ClearEditor();
+      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::ExportSession{.output_path = argument}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+      }
+      RenderActive();
       return;
     }
     if (command == "/compact") {
@@ -1256,22 +1407,15 @@ class TuiApp {
       RenderActive();
       return;
     }
-    if (command == "/clear") {
-      ClearEditor();
-      (void)runtime_.Session().Submit(
-          pike::session::SessionCommand{pike::session::CloseSession{}});
-      StartNewSession();
-      return;
-    }
     status_message_ = "unknown command " + command;
     ClearEditor();
     RenderActive();
   }
 
-  void HandleShell(std::string command) {
+  void HandleShell(std::string command, bool exclude_from_context) {
     command = TrimAscii(command);
     if (command.empty()) {
-      status_message_ = "usage: !<shell command>";
+      status_message_ = "usage: !<shell command> or !!<shell command>";
       RenderActive();
       return;
     }
@@ -1282,8 +1426,10 @@ class TuiApp {
     }
     ClearEditor();
     status_message_ = "running shell command";
-    auto submitted = runtime_.Session().Submit(pike::session::SessionCommand{
-        pike::session::RunUserBash{.command = std::move(command)}});
+    auto submitted = runtime_.Session().Submit(
+        pike::session::SessionCommand{pike::session::RunUserBash{
+            .command = std::move(command),
+            .exclude_from_context = exclude_from_context}});
     if (!submitted.has_value()) {
       status_message_ = ResultMessage(submitted.error());
     }
@@ -1356,7 +1502,8 @@ class TuiApp {
     selector_items_.push_back(
         SelectorItem{.label = "+ new session", .value = "@new"});
     auto sessions = pike::session::ListPersistedSessions(
-        std::string{runtime_.JournalPath()});
+        std::string{runtime_.SessionDir()},
+        std::string{runtime_.WorkspaceRoot()});
     if (!sessions.has_value()) {
       status_message_ = ResultMessage(sessions.error());
     } else {
@@ -1372,6 +1519,53 @@ class TuiApp {
           selector_index_ = selector_items_.size() - 1;
         }
       }
+    }
+    RenderActive();
+  }
+
+  void OpenTreeSelector() {
+    overlay_ = Overlay::kTree;
+    selector_items_.clear();
+    selector_index_ = 0;
+    selector_items_.push_back(SelectorItem{.label = "(root)", .value = ""});
+    for (const pike::session::ReadRecord& rec : base_.records) {
+      std::string preview{pike::session::ConversationRecordKind(rec.record)};
+      if (const auto* u =
+              std::get_if<pike::session::UserPromptRecord>(&rec.record)) {
+        preview += ": " + TruncateAscii(OneLine(u->text), 50);
+      } else if (const auto* a =
+                     std::get_if<pike::session::AssistantTurnRecord>(
+                         &rec.record)) {
+        preview += ": " + TruncateAscii(OneLine(a->text), 50);
+      }
+      selector_items_.push_back(SelectorItem{
+          .label = ShortSessionId(rec.id) + "  " + preview,
+          .value = rec.id,
+      });
+      if (rec.id == base_.active_cursor) {
+        selector_index_ = selector_items_.size() - 1;
+      }
+    }
+    RenderActive();
+  }
+
+  void OpenForkSelector() {
+    overlay_ = Overlay::kFork;
+    selector_items_.clear();
+    selector_index_ = 0;
+    for (const pike::session::ReadRecord& rec : base_.records) {
+      if (const auto* u =
+              std::get_if<pike::session::UserPromptRecord>(&rec.record)) {
+        selector_items_.push_back(SelectorItem{
+            .label = ShortSessionId(rec.id) + "  " +
+                     TruncateAscii(OneLine(u->text), 60),
+            .value = rec.id,
+        });
+      }
+    }
+    if (selector_items_.empty()) {
+      overlay_ = Overlay::kNone;
+      status_message_ = "no user messages to fork";
     }
     RenderActive();
   }
@@ -1431,6 +1625,23 @@ class TuiApp {
         if (overlay_ == Overlay::kModel) {
           overlay_ = Overlay::kNone;
           SelectModel(selected.value);
+        } else if (overlay_ == Overlay::kTree) {
+          overlay_ = Overlay::kNone;
+          auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+              pike::session::SwitchBranch{.record_id = selected.value}});
+          if (!res.has_value()) {
+            status_message_ = ResultMessage(res.error());
+          }
+          RenderActive();
+        } else if (overlay_ == Overlay::kFork) {
+          overlay_ = Overlay::kNone;
+          auto res = runtime_.Session().Submit(
+              pike::session::SessionCommand{pike::session::ForkSession{
+                  .entry_id = selected.value, .at_entry = false}});
+          if (!res.has_value()) {
+            status_message_ = ResultMessage(res.error());
+            RenderActive();
+          }
         } else {
           overlay_ = Overlay::kNone;
           if (selected.value == "@new") {
@@ -1450,16 +1661,23 @@ class TuiApp {
     }
   }
 
-  void SwitchSession(const std::string& session_id) {
-    status_message_ = "session " + ShortSessionId(session_id);
-    OpenCoordinator(pike::session::SessionOpenSpec::Resume(session_id),
-                    /*clear_screen=*/true);
+  void SwitchSession(const std::string& session_path_or_id) {
+    auto res = runtime_.Session().Submit(
+        pike::session::SessionCommand{pike::session::ResumeSession{
+            .session_path_or_id = session_path_or_id}});
+    if (!res.has_value()) {
+      status_message_ = ResultMessage(res.error());
+      RenderActive();
+    }
   }
 
   void StartNewSession() {
-    status_message_ = "new session";
-    OpenCoordinator(pike::session::SessionOpenSpec::New("pike tui"),
-                    /*clear_screen=*/true);
+    auto res = runtime_.Session().Submit(
+        pike::session::SessionCommand{pike::session::NewSession{}});
+    if (!res.has_value()) {
+      status_message_ = ResultMessage(res.error());
+      RenderActive();
+    }
   }
 
   void RequestExit(int code) {
@@ -1501,6 +1719,7 @@ class TuiApp {
   TerminalInputParser input_parser_{};
   pike::OpId lifetime_op_{0};
   int interrupt_retries_{0};
+  bool open_resume_picker_{false};
   bool exit_requested_{false};
   int exit_code_{0};
 };
@@ -1510,12 +1729,7 @@ class TuiApp {
 int RunTui(const TuiOptions& options) {
   auto runtime = pike::frontend::FrontendRuntime::Open(
       pike::frontend::FrontendRuntime::Options{
-          .session =
-              pike::session::SessionOpenSpec{
-                  .title = "pike tui",
-                  .resume_session_id = options.resume_session_id,
-                  .fork_record_id = options.fork_record_id,
-              },
+          .session = options.session,
       },
       [](std::string_view server_name, std::string_view url) {
         std::fprintf(stderr,
@@ -1539,6 +1753,7 @@ int RunTui(const TuiOptions& options) {
   renderer.SetWidth(TerminalColumns(STDOUT_FILENO));
   TuiApp app{**runtime, renderer};
   app.SetInitialPrompt(options.initial_prompt);
+  app.SetOpenResumePicker(options.open_resume_picker);
   return app.Run();
 }
 

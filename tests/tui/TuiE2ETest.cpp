@@ -210,17 +210,20 @@ TEST_CASE(
   CHECK(process->Write("\x1b"));
   CHECK(process->WaitFor("model=mock", 5000));
 
-  CHECK(process->Write("/session\r"));
+  CHECK(process->Write("/resume\r"));
   CHECK(process->WaitFor("Select session", 5000));
   CHECK(process->WaitFor("+ new session", 5000));
   CHECK(process->Write("\x1b"));
+
+  CHECK(process->Write("/session\r"));
+  CHECK(process->WaitFor("session ", 5000));
 
   // An empty session has no record to replace: the command reports the clear
   // boundary error instead of inventing a summary.
   CHECK(process->Write("/compact\r"));
   CHECK(process->WaitFor("cannot compact an empty conversation", 5000));
 
-  CHECK(process->Write("/clear\r"));
+  CHECK(process->Write("/new\r"));
   CHECK(process->WaitFor("new session", 5000));
 
   CHECK(process->Write("!echo shell-output\r"));
@@ -335,12 +338,12 @@ TEST_CASE(
   CHECK(process->exit_code() == 0);
 }
 
-TEST_CASE("TUI E2E: --resume restores committed history into scrollback") {
+TEST_CASE("TUI E2E: --session restores committed history into scrollback") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   TempDir data{"/tmp/pike-tui-data-XXXXXX"};
-  const std::string db = data.Path() + "/sessions.db";
+  const std::string session_dir = data.Path() + "/sessions";
   std::vector<std::string> base_env = TuiEnv(config);
-  base_env.push_back("PIKE_SESSION_DB=" + db);
+  base_env.push_back("PIKE_SESSION_DIR=" + session_dir);
 
   const RunResult printed = RunPike({"--print", "remember this"}, base_env);
   REQUIRE(printed.exit_code == 0);
@@ -355,13 +358,33 @@ TEST_CASE("TUI E2E: --resume restores committed history into scrollback") {
   const std::string session_id = first_row.substr(0, id_end);
   REQUIRE(!session_id.empty());
 
-  auto process = PtyProcess::Spawn({"--resume", session_id}, base_env);
+  auto process = PtyProcess::Spawn({"--session", session_id}, base_env);
   REQUIRE(process.has_value());
   CHECK(process->WaitFor("you> ", 5000));
   CHECK(process->WaitFor("assistant> ", 5000));
   CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
 
   CHECK(process->Write("\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
+TEST_CASE("TUI E2E: -r / --resume opens the interactive session picker") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  TempDir data{"/tmp/pike-tui-data-XXXXXX"};
+  const std::string session_dir = data.Path() + "/sessions";
+  std::vector<std::string> base_env = TuiEnv(config);
+  base_env.push_back("PIKE_SESSION_DIR=" + session_dir);
+
+  const RunResult printed = RunPike({"--print", "picker target"}, base_env);
+  REQUIRE(printed.exit_code == 0);
+
+  auto process = PtyProcess::Spawn({"-r"}, base_env);
+  REQUIRE(process.has_value());
+  CHECK(process->WaitFor("Select session", 5000));
+  CHECK(process->WaitFor("picker target", 5000));
+  CHECK(process->Write("\x1b"));  // Dismiss picker.
+  CHECK(process->Write("\x04"));  // Exit cleanly.
   CHECK(process->WaitExit(5000));
   CHECK(process->exit_code() == 0);
 }

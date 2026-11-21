@@ -57,7 +57,8 @@ using pike::session::ContextCompaction;
 using pike::session::ContextCompiler;
 using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
-using pike::session::RunOutcomeRecord;
+using pike::session::CustomEntryRecord;
+using pike::session::ModelChangeRecord;
 using pike::session::ToolCallRecord;
 using pike::session::ToolExecutionRecord;
 using pike::session::UserPromptRecord;
@@ -281,21 +282,21 @@ TEST_CASE("ContextCompaction: repeated compaction updates previous summary") {
 }
 
 TEST_CASE(
-    "ContextCompaction: RunOutcomeRecord bookkeeping is skipped for cuts, "
-    "budgets, and content checks") {
+    "ContextCompaction: aborted/error assistant turns and metadata entries are "
+    "skipped for cuts, budgets, and content checks") {
   SUBCASE(
       "never chosen as first_kept_record_id or counted toward keep budget") {
     CompactionConfig config;
     config.keep_recent_tokens = 0;
     const ContextCompaction compaction{config};
 
-    ConversationHistory history{"s-run-outcome-cut"};
+    ConversationHistory history{"s-aborted-cut"};
     Append(history, UserPromptRecord{.text = "first prompt"});
     const std::string answer_id =
         Append(history, AssistantTurnRecord{.text = "first answer"});
-    const std::string outcome_id = Append(
-        history,
-        RunOutcomeRecord{.outcome = "completed", .finish_reason = "stop"});
+    const std::string aborted_id = Append(
+        history, AssistantTurnRecord{.stop_reason = "aborted",
+                                     .error_message = "Request aborted"});
 
     MockAdapter adapter{MockScript{}};
     const auto result = CompactNow(
@@ -306,13 +307,14 @@ TEST_CASE(
         });
     REQUIRE(result.has_value());
     REQUIRE(result->has_value());
-    CHECK((*result)->first_kept_record_id != outcome_id);
+    CHECK((*result)->first_kept_record_id != aborted_id);
     CHECK((*result)->first_kept_record_id == answer_id);
     CHECK((*result)->compacted_record_count == 1);
     CHECK((*result)->kept_record_count == 2);
+    CHECK((*result)->tokens_before > 0);
 
     // Committing the boundary and compiling with ContextCompiler agrees on the
-    // retained visible suffix (skipping RunOutcomeRecord).
+    // retained visible suffix (skipping aborted assistant turn).
     Append(history, **result);
     const ContextCompiler compiler;
     const InferenceRequest compiled = compiler.Compile("", history);
@@ -321,18 +323,22 @@ TEST_CASE(
     CHECK(compiled.messages[1].content == "first answer");
   }
 
-  SUBCASE("boundary followed only by RunOutcomeRecord has nothing to compact") {
+  SUBCASE(
+      "boundary followed only by aborted/metadata entries has nothing to "
+      "compact") {
     CompactionConfig config;
     config.keep_recent_tokens = 0;
     const ContextCompaction compaction{config};
 
-    ConversationHistory history{"s-boundary-then-outcome"};
+    ConversationHistory history{"s-boundary-then-meta"};
     Append(history, UserPromptRecord{.text = "old"});
     Append(history, CompactionBoundaryRecord{.summary = "existing summary",
                                              .compacted_record_count = 1,
                                              .kept_record_count = 0});
-    Append(history,
-           RunOutcomeRecord{.outcome = "aborted", .error_code = "Cancelled"});
+    Append(history, AssistantTurnRecord{.stop_reason = "aborted",
+                                        .error_message = "Cancelled"});
+    Append(history, CustomEntryRecord{.custom_type = "codemode-store",
+                                      .data_json = "{}"});
 
     MockAdapter adapter{MockScript{}};
     const auto normal = CompactNow(compaction, history, adapter);
@@ -348,16 +354,13 @@ TEST_CASE(
   }
 
   SUBCASE(
-      "clamping past a prior boundary advances past trailing "
-      "RunOutcomeRecord") {
+      "clamping past a prior boundary advances past trailing metadata "
+      "entries") {
     CompactionConfig config;
-    // next_answer (6) + next_prompt (5) = 11 < 15; adding kept_prior_2 (9)
-    // crosses 15 at index 2 (strictly after span_start=1 and before
-    // last_boundary=3), exercising the clamp past last_boundary + outcome.
     config.keep_recent_tokens = 15;
     const ContextCompaction compaction{config};
 
-    ConversationHistory history{"s-clamp-skip-outcome"};
+    ConversationHistory history{"s-clamp-skip-meta"};
     Append(history, UserPromptRecord{.text = "ancient"});
     const std::string kept_prior_1 =
         Append(history, UserPromptRecord{.text = "first kept prior prompt"});
@@ -367,9 +370,8 @@ TEST_CASE(
                                     .compacted_record_count = 1,
                                     .first_kept_record_id = kept_prior_1,
                                     .kept_record_count = 2});
-    const std::string outcome_after = Append(
-        history,
-        RunOutcomeRecord{.outcome = "completed", .finish_reason = "stop"});
+    const std::string meta_after = Append(
+        history, ModelChangeRecord{.provider = "magpie", .model_id = "m2"});
     const std::string next_prompt =
         Append(history, UserPromptRecord{.text = "next prompt"});
     Append(history, AssistantTurnRecord{.text = "next answer"});
@@ -386,7 +388,7 @@ TEST_CASE(
     REQUIRE(result.has_value());
     REQUIRE(result->has_value());
     if (result->has_value()) {
-      CHECK((*result)->first_kept_record_id != outcome_after);
+      CHECK((*result)->first_kept_record_id != meta_after);
       CHECK((*result)->first_kept_record_id == next_prompt);
       CHECK((*result)->compacted_record_count == 2);
       CHECK((*result)->kept_record_count == 2);

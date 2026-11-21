@@ -290,8 +290,9 @@ TEST_CASE(
   CHECK(captured.patches.size() == final_state.revision);
   CHECK(CountPatches<PromptAdmitted>(captured.patches) == 1);
   CHECK(CountPatches<AssistantTextDelta>(captured.patches) >= 2);
-  // prompt, assistant, tool result, and the terminal outcome marker.
-  CHECK(CountPatches<RecordAppended>(captured.patches) == 4);
+  // prompt, tool-calling assistant, and final assistant (tool result uses
+  // ToolCompleted).
+  CHECK(CountPatches<RecordAppended>(captured.patches) == 3);
   CHECK(CountPatches<ToolStarted>(captured.patches) == 1);
   CHECK(CountPatches<ToolOutputDelta>(captured.patches) >= 1);
   CHECK(CountPatches<ToolPhaseChanged>(captured.patches) >= 1);
@@ -307,16 +308,12 @@ TEST_CASE(
   CHECK(final_state.prompt == "go");
   CHECK(final_state.streaming_text.empty());
   CHECK(final_state.active_tools.empty());
-  REQUIRE(final_state.records.size() == 5);
+  REQUIRE(final_state.records.size() == 4);
   CHECK(final_state.active_cursor == final_state.records.back().id);
-  CHECK(std::get<pike::session::AssistantTurnRecord>(
-            final_state.records[3].record)
-            .text == "Done.");
-  // The run's terminal outcome marker closes the record stream.
-  CHECK(std::get<pike::session::RunOutcomeRecord>(final_state.records[4].record)
-            .outcome == "completed");
-  CHECK(std::get<pike::session::RunOutcomeRecord>(final_state.records[4].record)
-            .finish_reason == "stop");
+  const auto& final_assistant = std::get<pike::session::AssistantTurnRecord>(
+      final_state.records[3].record);
+  CHECK(final_assistant.text == "Done.");
+  CHECK(final_assistant.stop_reason == "stop");
 }
 
 TEST_CASE(
@@ -550,19 +547,19 @@ TEST_CASE(
 
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"})
               .has_value());
-  // At the second provider request: user prompt + assistant turn + tool
-  // execution were already durable; the final assistant turn was not.
-  CHECK(records_during_run == 3);
+  // At the second provider request: session_info + user prompt + assistant turn
+  // + tool execution were already durable; the final assistant turn was not.
+  CHECK(records_during_run == 4);
 
   auto final_snapshot = journal->LoadSession(history.session_id());
   REQUIRE(final_snapshot.has_value());
-  // prompt, assistant, tool, final answer, and the run's terminal outcome
-  // marker.
+  // session_info, prompt, assistant, tool, final answer.
   CHECK(final_snapshot->records.size() == 5);
   CHECK(coordinator.Snapshot().records.size() == 5);
-  CHECK(std::get<pike::session::RunOutcomeRecord>(
-            final_snapshot->records[4].record)
-            .outcome == "completed");
+  const auto& final_assistant = std::get<pike::session::AssistantTurnRecord>(
+      final_snapshot->records[4].record);
+  CHECK(final_assistant.text == "done");
+  CHECK(final_assistant.stop_reason == "stop");
 }
 
 TEST_CASE(
@@ -667,27 +664,27 @@ TEST_CASE(
   CHECK(snapshot.last_error_code.empty());
 
   // The in-flight tool call recorded an aborted result that persisted with
-  // pi's "Operation aborted" (pi agent-loop.ts:626), and the run's terminal
-  // marker mirrors the Aborted outcome into the journal (ADR-0007).
+  // pi's "Operation aborted" (pi agent-loop.ts:626), and the run's aborted
+  // assistant entry persists stopReason="aborted" + errorMessage directly on
+  // the assistant message (ADR-0009).
   const auto persisted = journal->LoadSession(history.session_id());
   REQUIRE(persisted.has_value());
-  REQUIRE(persisted->records.size() == 4);
+  // session_info ("tool abort"), user prompt, tool-calling assistant,
+  // aborted tool result, aborted empty-content assistant turn.
+  REQUIRE(persisted->records.size() == 5);
   const auto* aborted_tool =
-      std::get_if<ToolExecutionRecord>(&persisted->records[2].record);
+      std::get_if<ToolExecutionRecord>(&persisted->records[3].record);
   REQUIRE(aborted_tool != nullptr);
   CHECK(aborted_tool->tool_call_id == "c_slow");
   CHECK(!aborted_tool->success);
   CHECK(aborted_tool->error_code == "Cancelled");
   CHECK(aborted_tool->error_message == "Operation aborted");
-  const auto* marker = std::get_if<pike::session::RunOutcomeRecord>(
-      &persisted->records[3].record);
-  REQUIRE(marker != nullptr);
-  CHECK(marker->outcome == "aborted");
-  // The finish reason of a run that never completed its final turn is the
-  // immaterial default; the outcome outranks it in the PiStopReason mapping.
-  CHECK(marker->finish_reason == "stop");
-  CHECK(marker->error_code == "Cancelled");
-  CHECK(marker->error_message == "prompt run interrupted");
+  const auto* aborted_turn = std::get_if<pike::session::AssistantTurnRecord>(
+      &persisted->records[4].record);
+  REQUIRE(aborted_turn != nullptr);
+  CHECK(aborted_turn->text.empty());
+  CHECK(aborted_turn->stop_reason == "aborted");
+  CHECK(aborted_turn->error_message == "prompt run interrupted");
 }
 
 TEST_CASE(
@@ -712,8 +709,7 @@ TEST_CASE(
     MockAdapter adapter = make_adapter();
     auto opened = SessionCoordinator::Open(
         loop, adapter, pipeline, {.model = "mock-model"},
-        pike::session::SessionOpenSpec{.title = "opened fresh",
-                                       .journal_path = db.path()});
+        pike::session::SessionOpenSpec::New("opened fresh", db.path()));
     REQUIRE(opened.has_value());
     auto coordinator = std::move(*opened);
     session_id = coordinator->Snapshot().session_id;
@@ -727,7 +723,7 @@ TEST_CASE(
     REQUIRE(
         pike::test::SubmitPromptAndWait(loop, *coordinator, SubmitPrompt{"one"})
             .has_value());
-    // prompt, assistant, and the terminal outcome marker.
+    // session_info ("opened fresh"), prompt, assistant.
     CHECK(coordinator->Snapshot().records.size() == 3);
     // The coordinator (not the caller) owns the journal: the session is
     // listable without any external JournalWriter handle.
@@ -745,8 +741,7 @@ TEST_CASE(
     MockAdapter adapter = make_adapter();
     auto reopened = SessionCoordinator::Open(
         loop, adapter, pipeline, {.model = "mock-model"},
-        pike::session::SessionOpenSpec{.resume_session_id = session_id,
-                                       .journal_path = db.path()});
+        pike::session::SessionOpenSpec::Open(session_id, db.path()));
     REQUIRE(reopened.has_value());
     auto coordinator = std::move(*reopened);
     const ReadModelBase snapshot = coordinator->Snapshot();
@@ -756,18 +751,17 @@ TEST_CASE(
     REQUIRE(
         pike::test::SubmitPromptAndWait(loop, *coordinator, SubmitPrompt{"two"})
             .has_value());
-    return snapshot.records[0].id;
+    return snapshot.records[1].id;
   }();
 
-  // Resume + fork re-points the cursor before the first Base snapshot, so the
-  // next append branches from the forked record.
+  // Open + fork_record_id re-points the cursor before the first Base snapshot,
+  // so the next append branches from the forked record.
   {
     MockAdapter adapter = make_adapter();
     auto forked = SessionCoordinator::Open(
         loop, adapter, pipeline, {.model = "mock-model"},
-        pike::session::SessionOpenSpec{.resume_session_id = session_id,
-                                       .fork_record_id = prompt_record_id,
-                                       .journal_path = db.path()});
+        pike::session::SessionOpenSpec::Open(session_id, db.path(),
+                                             prompt_record_id));
     REQUIRE(forked.has_value());
     auto coordinator = std::move(*forked);
     CHECK(coordinator->Snapshot().active_cursor == prompt_record_id);
@@ -778,8 +772,8 @@ TEST_CASE(
     auto listed = pike::session::ListPersistedSessions(db.path());
     REQUIRE(listed.has_value());
     REQUIRE(listed->size() == 1);
-    // 3 ("one") + 3 ("two") + 3 ("branched") durable records.
-    CHECK((*listed)[0].record_count == 9);
+    // 3 ("opened fresh"+"one") + 2 ("two") + 2 ("branched") durable records.
+    CHECK((*listed)[0].record_count == 7);
   }
 }
 
@@ -796,16 +790,14 @@ TEST_CASE("SessionCoordinator::Open surfaces typed resume and fork errors") {
 
   const auto missing = SessionCoordinator::Open(
       loop, adapter, pipeline, {.model = "mock-model"},
-      pike::session::SessionOpenSpec{.resume_session_id = "s-missing",
-                                     .journal_path = db.path()});
+      pike::session::SessionOpenSpec::Open("s-missing", db.path()));
   REQUIRE(!missing.has_value());
   CHECK(missing.error().code == pike::ErrorCode::kNotFound);
 
   // A fork against an unknown record fails before any coordinator exists.
-  auto opened =
-      SessionCoordinator::Open(loop, adapter, pipeline, {.model = "mock-model"},
-                               pike::session::SessionOpenSpec{
-                                   .title = "seed", .journal_path = db.path()});
+  auto opened = SessionCoordinator::Open(
+      loop, adapter, pipeline, {.model = "mock-model"},
+      pike::session::SessionOpenSpec::New("seed", db.path()));
   REQUIRE(opened.has_value());
   const std::string session_id = (*opened)->Snapshot().session_id;
   REQUIRE(pike::test::SubmitPromptAndWait(loop, **opened,
@@ -815,9 +807,7 @@ TEST_CASE("SessionCoordinator::Open surfaces typed resume and fork errors") {
 
   const auto bad_fork = SessionCoordinator::Open(
       loop, adapter, pipeline, {.model = "mock-model"},
-      pike::session::SessionOpenSpec{.resume_session_id = session_id,
-                                     .fork_record_id = "r-missing",
-                                     .journal_path = db.path()});
+      pike::session::SessionOpenSpec::Open(session_id, db.path(), "r-missing"));
   REQUIRE(!bad_fork.has_value());
   CHECK(bad_fork.error().code == pike::ErrorCode::kNotFound);
 }
@@ -1327,5 +1317,210 @@ TEST_CASE(
       }
     }
     CHECK(saw_aborted);
+  }
+}
+
+TEST_CASE(
+    "SessionCoordinator: lifecycle commands cover /new, /resume, /name, "
+    "/tree, /fork, /clone, /import, /export, and label") {
+  pike::test::TempSessionDb db;
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  MockAdapter adapter{MockScript{
+      .turns = {
+          MockTurn{.events = {TextDelta{.text = "reply one"},
+                              StreamFinished{.reason = FinishReason::kStop}}},
+          MockTurn{.events = {TextDelta{.text = "reply two"},
+                              StreamFinished{.reason = FinishReason::kStop}}},
+          MockTurn{.events = {TextDelta{.text = "reply three"},
+                              StreamFinished{.reason = FinishReason::kStop}}},
+      }}};
+
+  auto opened = SessionCoordinator::Open(
+      loop, adapter, pipeline, {.model = "mock-model"},
+      pike::session::SessionOpenSpec::New("", db.path()));
+  REQUIRE(opened.has_value());
+  SessionCoordinator& coordinator = **opened;
+  auto stream = coordinator.Subscribe(256);
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{"turn one"})
+              .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{"turn two"})
+              .has_value());
+
+  const std::string first_id = coordinator.Snapshot().session_id;
+  const std::string first_file = coordinator.Snapshot().session_file;
+  const std::string second_user_id = coordinator.Snapshot().records[2].id;
+
+  // /name appends SessionInfoRecord and updates ReadModel.session_name.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::SetSessionName{.name = "Sprint 3"}})
+              .has_value());
+  CHECK(coordinator.Snapshot().session_name == "Sprint 3");
+
+  // SetEntryLabel attaches and updates a label in ReadModel.labels.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{pike::session::SetEntryLabel{
+                  .target_id = second_user_id, .label = "checkpoint"}})
+              .has_value());
+  REQUIRE(coordinator.Snapshot().labels.size() == 1);
+  CHECK(coordinator.Snapshot().labels[0].target_id == second_user_id);
+  CHECK(coordinator.Snapshot().labels[0].label == "checkpoint");
+
+  // /export HTML and JSONL.
+  const std::string html_path = workspace.Path() + "/export.html";
+  const std::string jsonl_path = workspace.Path() + "/export.jsonl";
+  REQUIRE(coordinator
+              .Submit(SessionCommand{pike::session::ExportSession{
+                  .output_path = html_path,
+                  .format = pike::session::SessionExportFormat::kHtml}})
+              .has_value());
+  CHECK(coordinator.Snapshot().last_export_path == html_path);
+  REQUIRE(coordinator
+              .Submit(SessionCommand{pike::session::ExportSession{
+                  .output_path = jsonl_path,
+                  .format = pike::session::SessionExportFormat::kJsonl}})
+              .has_value());
+  CHECK(coordinator.Snapshot().last_export_path == jsonl_path);
+
+  // /fork at the second user prompt creates a new session file with
+  // parentSession pointing to first_file and returns "turn two" in
+  // forked_editor_text.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{pike::session::ForkSession{
+                  .entry_id = second_user_id, .at_entry = false}})
+              .has_value());
+  const ReadModelBase after_fork = coordinator.Snapshot();
+  CHECK(after_fork.session_id != first_id);
+  CHECK(after_fork.parent_session == first_file);
+  CHECK(after_fork.forked_editor_text == "turn two");
+  CHECK(after_fork.records.size() == 2);  // turn one + reply one only.
+
+  // /clone creates an independent copy with a new session id and parentSession.
+  const std::string fork_file = after_fork.session_file;
+  REQUIRE(coordinator.Submit(SessionCommand{pike::session::CloneSession{}})
+              .has_value());
+  const ReadModelBase after_clone = coordinator.Snapshot();
+  CHECK(after_clone.session_id != after_fork.session_id);
+  CHECK(after_clone.parent_session == fork_file);
+  CHECK(after_clone.records.size() == 2);
+
+  // /new starts a fresh empty session; /resume switches back to first_id.
+  REQUIRE(coordinator.Submit(SessionCommand{pike::session::NewSession{}})
+              .has_value());
+  CHECK(coordinator.Snapshot().records.empty());
+  CHECK(coordinator.Snapshot().session_id != first_id);
+
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::ResumeSession{.session_path_or_id = first_id}})
+              .has_value());
+  CHECK(coordinator.Snapshot().session_id == first_id);
+  CHECK(coordinator.Snapshot().session_name == "Sprint 3");
+
+  // /tree with root reset and branch summary.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  SwitchBranch{.record_id = "", .summary = "reset to root"}})
+              .has_value());
+  CHECK(coordinator.Snapshot().lineage.size() == 1);
+  CHECK(std::holds_alternative<BranchSummaryRecord>(
+      coordinator.Snapshot().records.back().record));
+
+  // /import loads the exported JSONL file into the session dir.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::ImportSession{.input_path = jsonl_path}})
+              .has_value());
+  CHECK(coordinator.Snapshot().session_id == first_id);
+  CHECK(coordinator.Snapshot().session_file != first_file);
+  CHECK(!coordinator.Snapshot().records.empty());
+
+  // Every transition is replayable from Base + Patches.
+  const CapturedStream captured = DrainAll(stream);
+  const auto applied =
+      ApplyReadModelPatches(captured.initial, captured.patches);
+  REQUIRE(applied.has_value());
+  CHECK(*applied == coordinator.Snapshot());
+}
+
+TEST_CASE(
+    "SessionCoordinator::Open supports kInMemory, kContinue, kFork, and "
+    "kSessionId modes") {
+  pike::test::TempSessionDb db;
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  const auto make_adapter = [] {
+    return MockAdapter{MockScript{
+        .turns = {MockTurn{
+            .events = {TextDelta{.text = "ok"},
+                       StreamFinished{.reason = FinishReason::kStop}}}}}};
+  };
+
+  // kInMemory never creates a session directory or file.
+  {
+    MockAdapter adapter = make_adapter();
+    auto mem = SessionCoordinator::Open(
+        loop, adapter, pipeline, {.model = "mock-model"},
+        pike::session::SessionOpenSpec::InMemory("mem-1"));
+    REQUIRE(mem.has_value());
+    CHECK((*mem)->Snapshot().session_id == "mem-1");
+    CHECK(!(*mem)->Snapshot().persisted);
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, **mem, SubmitPrompt{"ephem"})
+                .has_value());
+    auto listed = pike::session::ListPersistedSessions(db.path());
+    REQUIRE(listed.has_value());
+    CHECK(listed->empty());
+  }
+
+  // kSessionId creates on first use and resumes on second use.
+  {
+    MockAdapter adapter = make_adapter();
+    auto sid = SessionCoordinator::Open(
+        loop, adapter, pipeline, {.model = "mock-model"},
+        pike::session::SessionOpenSpec::WithSessionId("explicit.id_1",
+                                                      db.path()));
+    REQUIRE(sid.has_value());
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, **sid, SubmitPrompt{"first"})
+                .has_value());
+  }
+  {
+    MockAdapter adapter = make_adapter();
+    auto sid2 = SessionCoordinator::Open(
+        loop, adapter, pipeline, {.model = "mock-model"},
+        pike::session::SessionOpenSpec::WithSessionId("explicit.id_1",
+                                                      db.path()));
+    REQUIRE(sid2.has_value());
+    CHECK((*sid2)->Snapshot().records.size() == 2);
+  }
+
+  // kContinue resumes the most recent session.
+  {
+    MockAdapter adapter = make_adapter();
+    auto cont = SessionCoordinator::Open(
+        loop, adapter, pipeline, {.model = "mock-model"},
+        pike::session::SessionOpenSpec::Continue(db.path()));
+    REQUIRE(cont.has_value());
+    CHECK((*cont)->Snapshot().session_id == "explicit.id_1");
+  }
+
+  // kFork creates a new file with parentSession pointing to explicit.id_1.
+  {
+    MockAdapter adapter = make_adapter();
+    auto forked = SessionCoordinator::Open(
+        loop, adapter, pipeline, {.model = "mock-model"},
+        pike::session::SessionOpenSpec::Fork("explicit.id_1", db.path()));
+    REQUIRE(forked.has_value());
+    CHECK((*forked)->Snapshot().session_id != "explicit.id_1");
+    CHECK((*forked)->Snapshot().parent_session.find("explicit.id_1") !=
+          std::string::npos);
+    CHECK((*forked)->Snapshot().records.size() == 2);
   }
 }

@@ -664,32 +664,36 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Print mode E2E: --resume/--fork validation precedence over prompt input") {
+    "Print mode E2E: session flag validation precedence over prompt input") {
   const std::vector<std::string> env{"PIKE_PROVIDER=mock"};
   const std::string no_prompt =
       "Error: no prompt provided; pass prompt text, pipe stdin, or use "
       "--help\n";
 
-  SUBCASE("--fork without --resume wins over an unreadable @file") {
-    const RunResult result = RunPike({"--fork", "r-missing", "--print",
-                                      "@/nonexistent/pike-priority", "prompt"},
-                                     env);
+  SUBCASE("conflicting --fork and --session wins over an unreadable @file") {
+    const RunResult result =
+        RunPike({"--fork", "s-a", "--session", "s-b", "--print",
+                 "@/nonexistent/pike-priority", "prompt"},
+                env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text ==
-          "Error: --fork requires --resume <session-id>\n");
+          "Error: --fork cannot be combined with --session\n");
   }
 
-  SUBCASE("--fork without --resume wins over missing input") {
-    const RunResult result = RunPike({"--fork", "r-missing", "--print"}, env);
+  SUBCASE("--resume in non-TTY print mode fails before reading @files") {
+    const RunResult result = RunPike(
+        {"--resume", "--print", "@/nonexistent/pike-priority", "prompt"}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
-    CHECK(result.stderr_text ==
-          "Error: --fork requires --resume <session-id>\n");
+    CHECK(
+        result.stderr_text.find("--resume requires an interactive terminal") !=
+        std::string::npos);
   }
 
-  SUBCASE("missing input is reported before opening the resumed session") {
-    const RunResult result = RunPike({"--resume", "s-missing", "--print"}, env);
+  SUBCASE("missing input is reported before opening the target session") {
+    const RunResult result =
+        RunPike({"--session", "s-missing", "--print"}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text == no_prompt);
@@ -698,7 +702,7 @@ TEST_CASE(
 
   SUBCASE("whitespace-only input is reported before opening the session") {
     const RunResult result =
-        RunPike({"--resume", "s-missing", "--print", " \n\t "}, env);
+        RunPike({"--session", "s-missing", "--print", " \n\t "}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
     CHECK(result.stderr_text == no_prompt);
@@ -706,7 +710,7 @@ TEST_CASE(
   }
 
   SUBCASE("an unreadable @file is reported before opening the session") {
-    const RunResult result = RunPike({"--resume", "s-missing", "--print",
+    const RunResult result = RunPike({"--session", "s-missing", "--print",
                                       "@/nonexistent/pike-priority", "prompt"},
                                      env);
     CHECK(result.exit_code == 2);
@@ -717,22 +721,20 @@ TEST_CASE(
     CHECK(result.stderr_text.find("pike-priority") != std::string::npos);
   }
 
-  SUBCASE("implicit non-TTY resume without a prompt asks for --print") {
-    const RunResult result = RunPike({"--resume", "s-missing", " \n\t "}, env);
+  SUBCASE("implicit non-TTY --session without a prompt asks for --print") {
+    const RunResult result = RunPike({"--session", "s-missing", " \n\t "}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
-    CHECK(result.stderr_text == "Error: --resume requires --print\n");
+    CHECK(result.stderr_text.find("requires --print or a prompt") !=
+          std::string::npos);
   }
 
-  SUBCASE("a prompt selects auto print so --resume need not repeat --print") {
-    const RunResult result = RunPike({"--resume", "s-missing", "hello"}, env);
+  SUBCASE("a prompt selects auto print so --session need not repeat --print") {
+    const RunResult result = RunPike({"--session", "s-missing", "hello"}, env);
     CHECK(result.exit_code == 2);
     CHECK(result.stdout_text.empty());
-    CHECK(result.stderr_text.starts_with(
-        "Error[NotFound] (sys_or_http=0): session 's-missing' does not "
-        "exist\n"));
-    CHECK(result.stderr_text.find("--resume requires --print") ==
-          std::string::npos);
+    CHECK(result.stderr_text.find("Error[NotFound]") != std::string::npos);
+    CHECK(result.stderr_text.find("requires --print") == std::string::npos);
   }
 }
 

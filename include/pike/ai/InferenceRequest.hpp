@@ -58,6 +58,7 @@ struct ToolSchema {
   std::string name{};
   std::string description{};
   std::string parameters_json{};
+  bool operator==(const ToolSchema&) const = default;
 };
 
 // Standardized, product-neutral model input sent to a Provider Adapter.

@@ -16,13 +16,20 @@ struct SlashCommand {
 // Kept in sync with TuiApp::HandleSlash; the completion list is the only
 // discovery surface for commands.
 constexpr SlashCommand kSlashCommands[] = {
-    {"/clear", "start a new session"},
+    {"/clone", "clone the current session into a new session"},
     {"/compact", "record a compaction boundary"},
     {"/exit", "leave the TUI"},
+    {"/export", "export the session to HTML or JSONL"},
+    {"/fork", "fork the session into a new session file"},
     {"/help", "list slash commands"},
+    {"/import", "import a JSONL session file"},
     {"/model", "switch the active model"},
+    {"/name", "set or show the session display name"},
+    {"/new", "start a new session"},
     {"/quit", "leave the TUI"},
-    {"/session", "switch or start a session"},
+    {"/resume", "switch or resume a persisted session"},
+    {"/session", "show current session information"},
+    {"/tree", "navigate the session branch tree"},
 };
 
 bool StartsWith(std::string_view text, std::string_view prefix) {

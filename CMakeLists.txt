@@ -26,7 +26,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # ---- Sanitizer builds (opt-in; CI 'sanitize' job runs ASan + UBSan) ----
 # Modeled on kotatsu's KOTATSU_SANITIZE_* options: global flags, so every
 # target is instrumented, including FetchContent dependencies and the test
-# binary, and cross-boundary accesses in the QuickJS / SQLite / C seams are
+# binary, and cross-boundary accesses in the QuickJS / C seams are
 # caught too. Both default OFF and add nothing to the unsanitized build.
 option(PIKE_SANITIZE_ADDRESS "Compile and link all targets with AddressSanitizer" OFF)
 option(PIKE_SANITIZE_UNDEFINED
@@ -62,23 +62,6 @@ endif()
 include(cmake/CompilerOptions.cmake)
 include(cmake/Dependencies.cmake)
 include(cmake/ArchitectureBoundary.cmake)
-
-# ---- T09 SQLite Amalgamation (C library, no upstream CMake project) ----
-add_library(pike_sqlite3 STATIC
-  "${sqlite3_amalgamation_SOURCE_DIR}/sqlite3.c"
-)
-target_include_directories(pike_sqlite3
-  PUBLIC
-    "${sqlite3_amalgamation_SOURCE_DIR}"
-)
-target_compile_definitions(pike_sqlite3
-  PRIVATE
-    SQLITE_THREADSAFE=0
-    SQLITE_OMIT_LOAD_EXTENSION
-    SQLITE_DQS=0
-)
-# Third-party C amalgamation: suppress its unavoidable warning volume.
-target_compile_options(pike_sqlite3 PRIVATE -w)
 
 # ---- Core Support Library (pike_support) ----
 add_library(pike_support STATIC
@@ -168,8 +151,6 @@ target_link_libraries(pike_session
     pike_tools
     absl::inlined_vector
     pike_compile_options
-  PRIVATE
-    pike_sqlite3
 )
 
 # ---- Shared Frontend Runtime (pike_frontend_runtime) ----
@@ -318,7 +299,6 @@ target_link_libraries(pike_tests
     pike_ai
     pike_tools
     pike_session
-    pike_sqlite3
     doctest::doctest
     pike_compile_options
     ${PIKE_UTIL_LIBRARY}

@@ -21,7 +21,7 @@ Pike is a single-threaded C++23 coding-agent runtime designed for [Agentic Ergon
 ## Engineering Rules
 
 1. **No Exceptions / No RTTI:** All targets compile with `-fno-exceptions -fno-rtti`. Return `pike::Result<T>` or `pike::Status` and propagate with `PIKE_TRY` / `PIKE_ASSIGN_OR_RETURN`.
-2. **Header Hygiene:** Never include `<curl/curl.h>`, `<sqlite3.h>`, or `<quickjs.h>` in public `.hpp` files. Keep heavy third-party headers confined to `.cpp` translation units.
+2. **Header Hygiene:** Never include `<curl/curl.h>` or `<quickjs.h>` in public `.hpp` files. Keep heavy third-party headers confined to `.cpp` translation units.
 3. **Single-Threaded Determinism:** All I/O runs on the single-threaded `epoll` `EventLoop`. Never introduce worker thread pools, mutexes, or condition variables into `pike_support`, `pike_ai`, `pike_tools`, or `pike_session`.
 4. **Strict Layering:**
    - `pike_ai` knows nothing about `ConversationRecord`, branches, compaction, or `UserBash`.

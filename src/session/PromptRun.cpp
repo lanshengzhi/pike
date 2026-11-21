@@ -1,5 +1,6 @@
 #include "SessionCoordinatorImpl.hpp"
 
+#include "GeneratedId.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/StreamEvent.hpp"
@@ -135,6 +136,7 @@ struct StreamedTurn {
   std::string signature{};
   std::vector<pike::ai::AssistantBlock> blocks{};
   std::vector<pike::ai::ToolCall> tool_calls{};
+  std::optional<pike::ai::TokenUsage> usage{};
   pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
 
   void Reset() {
@@ -144,6 +146,7 @@ struct StreamedTurn {
     signature.clear();
     blocks.clear();
     tool_calls.clear();
+    usage.reset();
     finish_reason = pike::ai::FinishReason::kStop;
   }
 
@@ -184,6 +187,8 @@ struct StreamedTurn {
           sig->signature;
     } else if (const auto* call = std::get_if<pike::ai::ToolCall>(&event)) {
       tool_calls.push_back(*call);
+    } else if (const auto* tok = std::get_if<pike::ai::TokenUsage>(&event)) {
+      usage = *tok;
     } else if (const auto* finished =
                    std::get_if<pike::ai::StreamFinished>(&event)) {
       finish_reason = finished->reason;
@@ -211,6 +216,8 @@ struct SessionCoordinator::Impl::PromptRun
   std::string user_prompt;
 
   std::vector<pike::ai::ModelMessage> transcript{};
+  std::string compiled_system{};
+  std::vector<pike::ai::ToolSchema> compiled_tools{};
   ConversationRecord prompt_record;
   bool prompt_pending{false};
   std::size_t committed_records{0};
@@ -317,7 +324,11 @@ struct SessionCoordinator::Impl::PromptRun
 
   void Start() {
     const ContextCompiler compiler;
-    transcript = compiler.Compile("", host.history, host.config.model).messages;
+    pike::ai::InferenceRequest compiled = compiler.Compile(
+        host.config.system_prompt, host.history, host.config.model);
+    transcript = std::move(compiled.messages);
+    compiled_system = std::move(compiled.system);
+    compiled_tools = std::move(compiled.tools);
 
     if (!transcript.empty()) {
       auto self = shared_from_this();
@@ -390,9 +401,11 @@ struct SessionCoordinator::Impl::PromptRun
     }
     current_request = pike::ai::InferenceRequest{};
     current_request.model = host.config.model;
-    current_request.system = host.config.system_prompt;
+    current_request.system =
+        !compiled_system.empty() ? compiled_system : host.config.system_prompt;
     current_request.messages = transcript;
-    current_request.tools = host.pipeline.ToolSchemas();
+    current_request.tools =
+        !compiled_tools.empty() ? compiled_tools : host.pipeline.ToolSchemas();
     current_request.thinking = host.config.thinking;
     StartModelStream();
   }
@@ -471,11 +484,15 @@ struct SessionCoordinator::Impl::PromptRun
           Finish(std::unexpected(st.error()));
           return;
         }
-        Finish(streamed.finish_reason);
+        const pike::ai::FinishReason fr = streamed.finish_reason;
+        streamed.Reset();
+        Finish(fr);
         return;
       }
 
-      StartToolBatch(streamed.tool_calls);
+      std::vector<pike::ai::ToolCall> calls = std::move(streamed.tool_calls);
+      streamed.Reset();
+      StartToolBatch(calls);
       return;
     }
 
@@ -639,9 +656,12 @@ struct SessionCoordinator::Impl::PromptRun
             return;
           }
           const ContextCompiler compiler;
-          self->transcript =
-              compiler.Compile("", self->host.history, self->host.config.model)
-                  .messages;
+          pike::ai::InferenceRequest compiled =
+              compiler.Compile(self->host.config.system_prompt,
+                               self->host.history, self->host.config.model);
+          self->transcript = std::move(compiled.messages);
+          self->compiled_system = std::move(compiled.system);
+          self->compiled_tools = std::move(compiled.tools);
           cb(true);
         },
         CompactionRequest{
@@ -712,6 +732,13 @@ struct SessionCoordinator::Impl::PromptRun
         .text_signature = turn_data.text_signature,
         .reasoning = turn_data.reasoning,
         .reasoning_signature = turn_data.signature,
+        .api = "openai-completions",
+        .provider = host.config.provider,
+        .model = host.config.model,
+        .usage = turn_data.usage,
+        .stop_reason = std::string{PiStopReason(turn_data.finish_reason,
+                                                RunOutcome::kCompleted)},
+        .timestamp_ms = detail::NowMs(),
     };
     assistant_record.tool_calls.reserve(turn_data.tool_calls.size());
     for (const pike::ai::ToolCall& call : turn_data.tool_calls) {
@@ -857,23 +884,41 @@ struct SessionCoordinator::Impl::PromptRun
       host.last_run_error = error;
     }
 
-    if (committed_records > 0) {
-      const auto mirrored =
-          host.CommitRecord(ConversationRecord{RunOutcomeRecord{
-              .outcome = std::string{RunOutcomeName(finish_patch.outcome)},
-              .finish_reason =
-                  std::string{FinishReasonName(finish_patch.finish_reason)},
-              .error_code = finish_patch.error_code,
-              .error_message = finish_patch.error_message,
-          }});
-      if (!mirrored.has_value() && result.has_value()) {
-        host.last_run_error = mirrored.error();
-        host.Publish(RunFinished{
-            .outcome = RunOutcome::kError,
-            .error_code = std::string{ErrorCodeName(mirrored.error().code)},
-            .error_message = mirrored.error().message,
-        });
-        return;
+    // ADR-0009: Aborted and failed turns persist stopReason (derived via
+    // PiStopReason) and errorMessage directly on the assistant message entry,
+    // including empty-content turns, replacing the legacy RunOutcomeRecord.
+    // Brand-new sessions with zero committed records and zero streamed output
+    // still commit nothing so early startup/provider failures never create an
+    // empty session file.
+    if (!result.has_value()) {
+      const bool has_partial = !streamed.text.empty() ||
+                               !streamed.reasoning.empty() ||
+                               !streamed.tool_calls.empty();
+      if (committed_records > 0 || has_partial ||
+          !host.history.entries().empty()) {
+        AssistantTurnRecord failed_turn{
+            .text = streamed.text,
+            .text_signature = streamed.text_signature,
+            .reasoning = streamed.reasoning,
+            .reasoning_signature = streamed.signature,
+            .api = "openai-completions",
+            .provider = host.config.provider,
+            .model = host.config.model,
+            .usage = streamed.usage,
+            .stop_reason = std::string{PiStopReason(finish_patch.finish_reason,
+                                                    finish_patch.outcome)},
+            .error_message = finish_patch.error_message,
+            .timestamp_ms = detail::NowMs(),
+        };
+        failed_turn.tool_calls.reserve(streamed.tool_calls.size());
+        for (const pike::ai::ToolCall& call : streamed.tool_calls) {
+          failed_turn.tool_calls.push_back(ToolCallRecord{
+              .id = call.id,
+              .name = call.name,
+              .arguments = call.arguments,
+          });
+        }
+        (void)Commit(ConversationRecord{std::move(failed_turn)});
       }
     }
 

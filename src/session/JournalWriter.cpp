@@ -1,526 +1,2375 @@
 #include "pike/session/JournalWriter.hpp"
 
+#include "ContextWindow.hpp"
 #include "GeneratedId.hpp"
+#include "pike/session/ConversationHistory.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
-#include <sqlite3.h>
-
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
+#include <format>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <system_error>
 #include <type_traits>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace pike::session {
-
-namespace journal_wire {
-struct RecordWire {
-  std::string kind{};
-  std::string text{};
-  std::string text_signature{};
-  std::string reasoning{};
-  std::string reasoning_signature{};
-  std::vector<ToolCallRecord> tool_calls{};
-  std::string tool_call_id{};
-  std::string tool_name{};
-  std::string arguments_json{};
-  bool success{true};
-  std::string content{};
-  std::string error_code{};
-  std::string error_message{};
-  std::string command{};
-  std::string output{};
-  std::int32_t exit_code{0};
-  std::string summary{};
-  std::string source_branch_id{};
-  std::string source_record_id{};
-  std::size_t compacted_record_count{0};
-  std::string first_kept_record_id{};
-  std::size_t kept_record_count{0};
-  std::string outcome{};
-  std::string finish_reason{};
-};
-}  // namespace journal_wire
-using namespace journal_wire;
 namespace {
 
-constexpr std::int64_t kBusyTimeoutMs = 5000;
+constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
+constexpr std::size_t kMaxHeaderScanBytes = 1024 * 1024;
 
-Error DbError(sqlite3* db, std::string_view context, int rc = SQLITE_ERROR) {
-  return MakeError(ErrorCode::kDatabaseError,
-                   std::string{context} + ": " + sqlite3_errmsg(db))
-      .WithSysOrHttpCode(rc == SQLITE_ERROR ? sqlite3_extended_errcode(db)
-                                            : rc);
+// ---- Path & string utilities ---------------------------------------------
+
+std::string CurrentWorkingDirectory() {
+  std::error_code ec;
+  const std::filesystem::path cwd = std::filesystem::current_path(ec);
+  return ec ? std::string{} : cwd.string();
 }
 
-Status ExecSql(sqlite3* db, const char* sql, std::string_view context) {
-  char* errmsg = nullptr;
-  const int rc = sqlite3_exec(db, sql, nullptr, nullptr, &errmsg);
-  if (rc != SQLITE_OK) {
-    std::string message{context};
-    message += ": ";
-    message += errmsg != nullptr ? errmsg : sqlite3_errmsg(db);
-    sqlite3_free(errmsg);
-    return Fail(ErrorCode::kDatabaseError, std::move(message))
-        .WithSysOrHttpCode(rc);
+std::string ExpandTilde(std::string_view path) {
+  if (path.empty() || path.front() != '~') {
+    return std::string{path};
   }
-  return Ok();
-}
-
-// Move-only sqlite3_stmt* RAII guard.
-class Statement {
- public:
-  Statement() = default;
-  explicit Statement(sqlite3_stmt* stmt) : stmt_(stmt) {}
-  ~Statement() {
-    if (stmt_ != nullptr) {
-      sqlite3_finalize(stmt_);
+  if (path.size() == 1 || path[1] == '/') {
+    if (const char* home = std::getenv("HOME");
+        home != nullptr && home[0] != '\0') {
+      return std::string{home} + std::string{path.substr(1)};
     }
   }
-  Statement(Statement&& other) noexcept
-      : stmt_(std::exchange(other.stmt_, nullptr)) {}
-  Statement& operator=(Statement&& other) noexcept {
-    if (this != &other) {
-      if (stmt_ != nullptr) {
-        sqlite3_finalize(stmt_);
-      }
-      stmt_ = std::exchange(other.stmt_, nullptr);
-    }
-    return *this;
-  }
-  Statement(const Statement&) = delete;
-  Statement& operator=(const Statement&) = delete;
-
-  [[nodiscard]] sqlite3_stmt* get() const noexcept { return stmt_; }
-
- private:
-  sqlite3_stmt* stmt_{nullptr};
-};
-
-Result<Statement> Prepare(sqlite3* db, const char* sql,
-                          std::string_view context) {
-  sqlite3_stmt* stmt = nullptr;
-  const int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
-  if (rc != SQLITE_OK) {
-    sqlite3_finalize(stmt);
-    return std::unexpected(DbError(db, context, rc));
-  }
-  return Statement{stmt};
+  return std::string{path};
 }
 
-Result<void> BindText(sqlite3_stmt* stmt, int index, std::string_view value,
-                      std::string_view context) {
-  if (value.size() >
-      static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-    return Fail(ErrorCode::kInvalidArgument,
-                std::string{context} + ": value exceeds SQLite TEXT limit");
-  }
-  const int rc =
-      sqlite3_bind_text(stmt, index, value.data(),
-                        static_cast<int>(value.size()), SQLITE_TRANSIENT);
-  if (rc != SQLITE_OK) {
-    return Fail(ErrorCode::kDatabaseError,
-                std::string{context} + ": failed to bind TEXT value")
-        .WithSysOrHttpCode(rc);
-  }
-  return Ok();
-}
-
-std::string ColumnText(sqlite3_stmt* stmt, int column) {
-  const unsigned char* raw = sqlite3_column_text(stmt, column);
-  const int bytes = sqlite3_column_bytes(stmt, column);
-  if (raw == nullptr || bytes <= 0) {
+std::string NormalizePath(std::string_view raw,
+                          std::string_view base_cwd = {}) {
+  if (raw.empty()) {
     return {};
   }
-  return std::string{reinterpret_cast<const char*>(raw),
-                     static_cast<std::size_t>(bytes)};
-}
-
-Result<std::vector<SessionSummary>> QuerySessionSummaries(sqlite3* db) {
-  PIKE_ASSIGN_OR_RETURN(
-      Statement stmt,
-      Prepare(db,
-              "SELECT s.id, s.created_ms, s.updated_ms, s.active_record_id,"
-              " s.title, (SELECT COUNT(*) FROM records r"
-              " WHERE r.session_id = s.id)"
-              " FROM sessions s ORDER BY s.updated_ms DESC, s.id ASC;",
-              "list sessions"));
-  std::vector<SessionSummary> sessions;
-  for (;;) {
-    const int rc = sqlite3_step(stmt.get());
-    if (rc == SQLITE_DONE) {
-      break;
-    }
-    if (rc != SQLITE_ROW) {
-      return std::unexpected(DbError(db, "list sessions", rc));
-    }
-    SessionSummary summary;
-    summary.session_id = ColumnText(stmt.get(), 0);
-    summary.created_ms = sqlite3_column_int64(stmt.get(), 1);
-    summary.updated_ms = sqlite3_column_int64(stmt.get(), 2);
-    summary.active_record_id = ColumnText(stmt.get(), 3);
-    summary.title = ColumnText(stmt.get(), 4);
-    const std::int64_t count = sqlite3_column_int64(stmt.get(), 5);
-    summary.record_count =
-        count > 0 ? static_cast<std::size_t>(count) : std::size_t{0};
-    sessions.push_back(std::move(summary));
-  }
-  return sessions;
-}
-
-std::int64_t NowMs() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
-
-std::string NormalizeTitle(std::string_view text, std::size_t max_bytes = 80) {
-  std::string title;
-  title.reserve(text.size() < max_bytes ? text.size() : max_bytes);
-  bool previous_space = true;
-  for (const char c : text) {
-    if (title.size() >= max_bytes) {
-      break;
-    }
-    const bool whitespace = c == '\n' || c == '\r' || c == '\t' || c == ' ';
-    if (whitespace) {
-      if (!previous_space) {
-        title.push_back(' ');
-        previous_space = true;
+  std::filesystem::path p{ExpandTilde(raw)};
+  if (p.is_relative()) {
+    if (!base_cwd.empty()) {
+      p = std::filesystem::path{ExpandTilde(base_cwd)} / p;
+    } else {
+      std::error_code ec;
+      const auto abs = std::filesystem::absolute(p, ec);
+      if (!ec) {
+        p = abs;
       }
+    }
+  }
+  p = p.lexically_normal();
+  std::string out = p.string();
+  while (out.size() > 1 && out.back() == '/') {
+    out.pop_back();
+  }
+  return out;
+}
+
+bool PathsEqual(std::string_view a, std::string_view b) {
+  return NormalizePath(a) == NormalizePath(b);
+}
+
+std::string FileTimestamp(std::string_view iso_timestamp) {
+  std::string out;
+  out.reserve(iso_timestamp.size());
+  for (const char c : iso_timestamp) {
+    out.push_back((c == ':' || c == '.') ? '-' : c);
+  }
+  return out;
+}
+
+std::string TrimWhitespace(std::string_view text) {
+  std::size_t begin = 0;
+  std::size_t end = text.size();
+  while (begin < end && (text[begin] == ' ' || text[begin] == '\t' ||
+                         text[begin] == '\r' || text[begin] == '\n')) {
+    ++begin;
+  }
+  while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' ||
+                         text[end - 1] == '\r' || text[end - 1] == '\n')) {
+    --end;
+  }
+  return std::string{text.substr(begin, end - begin)};
+}
+
+std::string SanitizeSessionName(std::string_view name) {
+  std::string out;
+  out.reserve(name.size());
+  bool prev_newline = false;
+  for (const char c : name) {
+    if (c == '\r' || c == '\n') {
+      if (!prev_newline) {
+        out.push_back(' ');
+        prev_newline = true;
+      }
+    } else {
+      out.push_back(c);
+      prev_newline = false;
+    }
+  }
+  return TrimWhitespace(out);
+}
+
+bool IsAsciiAlnum(char c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9');
+}
+
+// ---- Low-level JSON builders & glz::generic helpers ----------------------
+
+void AppendJsonString(std::string& out, std::string_view text) {
+  out.push_back('"');
+  for (const char raw : text) {
+    const auto c = static_cast<unsigned char>(raw);
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      case '\b':
+        out += "\\b";
+        break;
+      case '\f':
+        out += "\\f";
+        break;
+      default:
+        if (c < 0x20U) {
+          out += std::format("\\u{:04x}", static_cast<unsigned int>(c));
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  out.push_back('"');
+}
+
+void AppendJsonNumber(std::string& out, double value) {
+  if (!std::isfinite(value)) {
+    out += "0";
+    return;
+  }
+  std::string encoded;
+  if (!glz::write_json(value, encoded)) {
+    out += encoded;
+  } else {
+    out += "0";
+  }
+}
+
+void AppendJsonRawOrNull(std::string& out, std::string_view raw_json,
+                         std::string_view fallback = "null") {
+  if (raw_json.empty()) {
+    out += fallback;
+    return;
+  }
+  glz::generic parsed{};
+  if (glz::read<kReadOpts>(parsed, raw_json)) {
+    out += fallback;
+    return;
+  }
+  auto dumped = parsed.dump();
+  if (!dumped) {
+    out += fallback;
+    return;
+  }
+  out += *dumped;
+}
+
+void AppendJsonRawObjectOrEmpty(std::string& out, std::string_view raw_json) {
+  if (raw_json.empty()) {
+    out += "{}";
+    return;
+  }
+  glz::generic parsed{};
+  if (glz::read<kReadOpts>(parsed, raw_json) || !parsed.is_object()) {
+    out += "{}";
+    return;
+  }
+  auto dumped = parsed.dump();
+  if (!dumped) {
+    out += "{}";
+    return;
+  }
+  out += *dumped;
+}
+
+const glz::generic* FindField(const glz::generic& obj, std::string_view key) {
+  if (!obj.is_object()) {
+    return nullptr;
+  }
+  const auto& map = obj.get_object();
+  const auto it = map.find(key);
+  return it == map.end() ? nullptr : &it->second;
+}
+
+std::optional<std::string> GetString(const glz::generic& obj,
+                                     std::string_view key) {
+  const auto* field = FindField(obj, key);
+  if (field == nullptr || !field->is_string()) {
+    return std::nullopt;
+  }
+  return field->get<std::string>();
+}
+
+std::optional<bool> GetBool(const glz::generic& obj, std::string_view key) {
+  const auto* field = FindField(obj, key);
+  if (field == nullptr || !field->is_boolean()) {
+    return std::nullopt;
+  }
+  return field->get<bool>();
+}
+
+std::optional<std::int64_t> GetInt64(const glz::generic& obj,
+                                     std::string_view key) {
+  const auto* field = FindField(obj, key);
+  if (field == nullptr || !field->is_number()) {
+    return std::nullopt;
+  }
+  const double v = field->get<double>();
+  if (!std::isfinite(v)) {
+    return std::nullopt;
+  }
+  return static_cast<std::int64_t>(v);
+}
+
+std::optional<double> GetDouble(const glz::generic& obj, std::string_view key) {
+  const auto* field = FindField(obj, key);
+  if (field == nullptr || !field->is_number()) {
+    return std::nullopt;
+  }
+  const double v = field->get<double>();
+  if (!std::isfinite(v)) {
+    return std::nullopt;
+  }
+  return v;
+}
+
+std::string DumpGeneric(const glz::generic& node) {
+  auto dumped = node.dump();
+  return dumped ? std::move(*dumped) : std::string{};
+}
+
+// ---- Usage / ContentBlock / SystemMessage JSON codecs --------------------
+
+void AppendUsageJson(std::string& out, const pike::ai::TokenUsage& usage) {
+  out += "{\"input\":";
+  out += std::to_string(usage.input);
+  out += ",\"output\":";
+  out += std::to_string(usage.output);
+  out += ",\"cacheRead\":";
+  out += std::to_string(usage.cache_read);
+  out += ",\"cacheWrite\":";
+  out += std::to_string(usage.cache_write);
+  if (usage.cache_write_1h.has_value()) {
+    out += ",\"cacheWrite1h\":";
+    out += std::to_string(*usage.cache_write_1h);
+  }
+  if (usage.reasoning.has_value()) {
+    out += ",\"reasoning\":";
+    out += std::to_string(*usage.reasoning);
+  }
+  out += ",\"totalTokens\":";
+  out += std::to_string(usage.total_tokens);
+  out += ",\"cost\":{\"input\":";
+  if (usage.cost.has_value()) {
+    AppendJsonNumber(out, usage.cost->input);
+    out += ",\"output\":";
+    AppendJsonNumber(out, usage.cost->output);
+    out += ",\"cacheRead\":";
+    AppendJsonNumber(out, usage.cost->cache_read);
+    out += ",\"cacheWrite\":";
+    AppendJsonNumber(out, usage.cost->cache_write);
+    out += ",\"total\":";
+    AppendJsonNumber(out, usage.cost->total);
+    if (usage.cost->total_from_provider) {
+      out += ",\"totalFromProvider\":true";
+    }
+  } else {
+    out += "0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0";
+  }
+  out += "}}";
+}
+
+std::optional<pike::ai::TokenUsage> ParseUsageJson(const glz::generic* node) {
+  if (node == nullptr || !node->is_object()) {
+    return std::nullopt;
+  }
+  pike::ai::TokenUsage usage;
+  usage.input = GetInt64(*node, "input").value_or(0);
+  usage.output = GetInt64(*node, "output").value_or(0);
+  usage.cache_read = GetInt64(*node, "cacheRead").value_or(0);
+  usage.cache_write = GetInt64(*node, "cacheWrite").value_or(0);
+  usage.cache_write_1h = GetInt64(*node, "cacheWrite1h");
+  usage.reasoning = GetInt64(*node, "reasoning");
+  usage.total_tokens = GetInt64(*node, "totalTokens")
+                           .value_or(usage.input + usage.output +
+                                     usage.cache_read + usage.cache_write);
+  if (const auto* cost = FindField(*node, "cost");
+      cost != nullptr && cost->is_object()) {
+    pike::ai::TokenCost tc;
+    tc.input = GetDouble(*cost, "input").value_or(0.0);
+    tc.output = GetDouble(*cost, "output").value_or(0.0);
+    tc.cache_read = GetDouble(*cost, "cacheRead").value_or(0.0);
+    tc.cache_write = GetDouble(*cost, "cacheWrite").value_or(0.0);
+    tc.total = GetDouble(*cost, "total").value_or(0.0);
+    tc.total_from_provider =
+        GetBool(*cost, "totalFromProvider").value_or(false);
+    usage.cost = tc;
+  }
+  return usage;
+}
+
+void AppendContentBlocksJson(
+    std::string& out, const std::vector<pike::ai::ContentBlock>& blocks) {
+  out.push_back('[');
+  for (std::size_t i = 0; i < blocks.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    std::visit(
+        [&out](const auto& block) {
+          using T = std::decay_t<decltype(block)>;
+          if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+            out += "{\"type\":\"text\",\"text\":";
+            AppendJsonString(out, block.text);
+            if (!block.signature.empty()) {
+              out += ",\"textSignature\":";
+              AppendJsonString(out, block.signature);
+            }
+            out.push_back('}');
+          } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
+            out += "{\"type\":\"image\",\"data\":";
+            AppendJsonString(out, block.data);
+            out += ",\"mimeType\":";
+            AppendJsonString(out, block.mime_type);
+            out.push_back('}');
+          } else {
+            static_assert(kAlwaysFalse<T>, "unhandled content block");
+          }
+        },
+        blocks[i]);
+  }
+  out.push_back(']');
+}
+
+void ParseContentField(const glz::generic* content_node, std::string& out_text,
+                       std::vector<pike::ai::ContentBlock>& out_blocks,
+                       bool& out_is_array) {
+  out_text.clear();
+  out_blocks.clear();
+  out_is_array = false;
+  if (content_node == nullptr || content_node->is_null()) {
+    return;
+  }
+  if (content_node->is_string()) {
+    out_text = content_node->get<std::string>();
+    return;
+  }
+  if (!content_node->is_array()) {
+    return;
+  }
+  out_is_array = true;
+  bool first_text = true;
+  for (const glz::generic& item : content_node->get_array()) {
+    if (!item.is_object()) {
       continue;
     }
-    title.push_back(c);
-    previous_space = false;
-  }
-  while (!title.empty() && title.back() == ' ') {
-    title.pop_back();
-  }
-  // Do not leave a truncated UTF-8 sequence at the byte limit.
-  while (!title.empty()) {
-    const unsigned char last = static_cast<unsigned char>(title.back());
-    if ((last & 0x80U) == 0) {
-      break;
-    }
-    std::size_t start = title.size();
-    while (start > 0 &&
-           (static_cast<unsigned char>(title[start - 1]) & 0xC0U) == 0x80U) {
-      --start;
-    }
-    if (start == 0) {
-      title.clear();
-      break;
-    }
-    const unsigned char lead = static_cast<unsigned char>(title[start - 1]);
-    const std::size_t needed = lead >= 0xF0U   ? 4
-                               : lead >= 0xE0U ? 3
-                               : lead >= 0xC0U ? 2
-                                               : 1;
-    if (title.size() - (start - 1) == needed) {
-      break;
-    }
-    title.resize(start - 1);
-  }
-  return title;
-}
-
-std::string TitleForRecord(const ConversationRecord& record) {
-  if (const auto* prompt = std::get_if<UserPromptRecord>(&record)) {
-    return NormalizeTitle(prompt->text);
-  }
-  return {};
-}
-
-class ImmediateTransaction {
- public:
-  static Result<ImmediateTransaction> Begin(sqlite3* db) {
-    char* errmsg = nullptr;
-    const int rc =
-        sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, &errmsg);
-    if (rc != SQLITE_OK) {
-      std::string message{"begin immediate transaction: "};
-      message += errmsg != nullptr ? errmsg : sqlite3_errmsg(db);
-      sqlite3_free(errmsg);
-      return std::unexpected(
-          MakeError(ErrorCode::kDatabaseError, std::move(message))
-              .WithSysOrHttpCode(rc));
-    }
-    return ImmediateTransaction{db};
-  }
-
-  ~ImmediateTransaction() {
-    if (active_) {
-      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
-    }
-  }
-  ImmediateTransaction(ImmediateTransaction&& other) noexcept
-      : db_(other.db_), active_(std::exchange(other.active_, false)) {}
-  ImmediateTransaction& operator=(ImmediateTransaction&& other) noexcept {
-    if (this != &other) {
-      if (active_) {
-        sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    const std::string type = GetString(item, "type").value_or("");
+    if (type == "text") {
+      pike::ai::TextBlock tb;
+      tb.text = GetString(item, "text").value_or("");
+      tb.signature = GetString(item, "textSignature").value_or("");
+      if (!first_text) {
+        out_text += '\n';
       }
-      db_ = other.db_;
-      active_ = std::exchange(other.active_, false);
-    }
-    return *this;
-  }
-  ImmediateTransaction(const ImmediateTransaction&) = delete;
-  ImmediateTransaction& operator=(const ImmediateTransaction&) = delete;
-
-  Status Commit() {
-    char* errmsg = nullptr;
-    const int rc = sqlite3_exec(db_, "COMMIT", nullptr, nullptr, &errmsg);
-    if (rc != SQLITE_OK) {
-      std::string message{"commit transaction: "};
-      message += errmsg != nullptr ? errmsg : sqlite3_errmsg(db_);
-      sqlite3_free(errmsg);
-      return Fail(ErrorCode::kDatabaseError, std::move(message))
-          .WithSysOrHttpCode(rc);
-    }
-    active_ = false;
-    return Ok();
-  }
-
- private:
-  explicit ImmediateTransaction(sqlite3* db) : db_(db) {}
-
-  sqlite3* db_{nullptr};
-  bool active_{true};
-};
-
-Result<void> EnsureParentDirectory(const std::string& path) {
-  const std::filesystem::path db_path{path};
-  const std::filesystem::path parent = db_path.parent_path();
-  if (parent.empty()) {
-    return Ok();
-  }
-  std::error_code ec;
-  std::filesystem::create_directories(parent, ec);
-  if (ec) {
-    return Fail(ErrorCode::kIoError,
-                "cannot create session database directory '" + parent.string() +
-                    "': " + ec.message());
-  }
-  return Ok();
-}
-
-// A non-empty WAL means committed rows may exist only in that file. Such a
-// journal needs a normal read-only connection so SQLite can consult the WAL;
-// an immutable snapshot would silently miss those commits.
-bool HasPendingWal(const std::string& path) {
-  std::error_code ec;
-  const auto size = std::filesystem::file_size(path + "-wal", ec);
-  return !ec && size > 0;
-}
-
-// Builds a file: URI that makes SQLite treat the database as immutable. This
-// avoids creating -wal/-shm sidecars and works in read-only directories. Only
-// safe when no pending WAL exists (see HasPendingWal).
-std::string ImmutableReadOnlyUri(const std::string& path) {
-  std::error_code ec;
-  std::string absolute = std::filesystem::absolute(path, ec).string();
-  if (ec) {
-    absolute = path;
-  }
-  std::string uri{"file:"};
-  constexpr char kHex[] = "0123456789ABCDEF";
-  for (const char raw : absolute) {
-    const auto c = static_cast<unsigned char>(raw);
-    const bool unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                            (c >= '0' && c <= '9') || c == '/' || c == '-' ||
-                            c == '.' || c == '_' || c == '~';
-    if (unreserved) {
-      uri.push_back(static_cast<char>(c));
-    } else {
-      uri.push_back('%');
-      uri.push_back(kHex[c >> 4]);
-      uri.push_back(kHex[c & 0x0F]);
+      out_text += tb.text;
+      first_text = false;
+      out_blocks.push_back(std::move(tb));
+    } else if (type == "image") {
+      pike::ai::ImageBlock ib;
+      ib.data = GetString(item, "data").value_or("");
+      ib.mime_type = GetString(item, "mimeType").value_or("");
+      out_blocks.push_back(std::move(ib));
     }
   }
-  uri += "?mode=ro&immutable=1";
-  return uri;
 }
 
-Result<sqlite3*> OpenReadOnlyDatabase(const std::string& path, bool immutable) {
-  sqlite3* db = nullptr;
-  const std::string target = immutable ? ImmutableReadOnlyUri(path) : path;
-  int flags = SQLITE_OPEN_READONLY;
-  if (immutable) {
-    flags |= SQLITE_OPEN_URI;
-  }
-  const int rc = sqlite3_open_v2(target.c_str(), &db, flags, nullptr);
-  if (rc != SQLITE_OK) {
-    std::string message{"cannot open session database '"};
-    message += path;
-    message += "' read-only: ";
-    message += db != nullptr ? sqlite3_errmsg(db) : sqlite3_errstr(rc);
-    if (db != nullptr) {
-      sqlite3_close_v2(db);
+void AppendSystemMessageObjectJson(std::string& out,
+                                   const SystemMessageRecord& sys) {
+  out += "{\"role\":\"system\",\"content\":";
+  AppendJsonString(out, sys.content);
+  if (!sys.sections.empty()) {
+    out += ",\"sections\":{";
+    for (std::size_t i = 0; i < sys.sections.size(); ++i) {
+      if (i > 0) {
+        out.push_back(',');
+      }
+      AppendJsonString(out, sys.sections[i].name);
+      out.push_back(':');
+      if (sys.sections[i].value.has_value()) {
+        AppendJsonString(out, *sys.sections[i].value);
+      } else {
+        out += "null";
+      }
     }
-    return Fail(ErrorCode::kDatabaseError, std::move(message))
-        .WithSysOrHttpCode(rc);
+    out.push_back('}');
   }
-  sqlite3_busy_timeout(db, static_cast<int>(kBusyTimeoutMs));
-  sqlite3_extended_result_codes(db, 1);
-  return db;
+  if (!sys.tools_added.empty()) {
+    out += ",\"toolsAdded\":[";
+    for (std::size_t i = 0; i < sys.tools_added.size(); ++i) {
+      if (i > 0) {
+        out.push_back(',');
+      }
+      out += "{\"name\":";
+      AppendJsonString(out, sys.tools_added[i].name);
+      out += ",\"description\":";
+      AppendJsonString(out, sys.tools_added[i].description);
+      out += ",\"parameters\":";
+      AppendJsonRawObjectOrEmpty(out, sys.tools_added[i].parameters_json);
+      out.push_back('}');
+    }
+    out.push_back(']');
+  }
+  if (!sys.tools_removed.empty()) {
+    out += ",\"toolsRemoved\":[";
+    for (std::size_t i = 0; i < sys.tools_removed.size(); ++i) {
+      if (i > 0) {
+        out.push_back(',');
+      }
+      out += "{\"name\":";
+      AppendJsonString(out, sys.tools_removed[i]);
+      out.push_back('}');
+    }
+    out.push_back(']');
+  }
+  out += ",\"timestamp\":";
+  out += std::to_string(sys.timestamp_ms);
+  out.push_back('}');
 }
 
-Result<std::string> QueryJournalMode(sqlite3* db) {
-  PIKE_ASSIGN_OR_RETURN(
-      Statement stmt, Prepare(db, "PRAGMA journal_mode;", "read journal mode"));
-  const int rc = sqlite3_step(stmt.get());
-  if (rc != SQLITE_ROW) {
-    return std::unexpected(DbError(db, "read journal mode", rc));
+SystemMessageRecord ParseSystemMessageObject(const glz::generic& msg) {
+  SystemMessageRecord sys;
+  const auto* content = FindField(msg, "content");
+  if (content != nullptr) {
+    if (content->is_string()) {
+      sys.content = content->get<std::string>();
+    } else if (content->is_array()) {
+      bool first = true;
+      for (const glz::generic& block : content->get_array()) {
+        if (block.is_object() && GetString(block, "type") == "text") {
+          if (!first) {
+            sys.content += '\n';
+          }
+          sys.content += GetString(block, "text").value_or("");
+          first = false;
+        }
+      }
+    }
   }
-  return ColumnText(stmt.get(), 0);
+  if (const auto* sections = FindField(msg, "sections");
+      sections != nullptr && sections->is_object()) {
+    for (const auto& [name, val] : sections->get_object()) {
+      if (val.is_null()) {
+        sys.sections.push_back(
+            SystemSectionDelta{.name = name, .value = std::nullopt});
+      } else if (val.is_string()) {
+        sys.sections.push_back(
+            SystemSectionDelta{.name = name, .value = val.get<std::string>()});
+      }
+    }
+  }
+  if (const auto* added = FindField(msg, "toolsAdded");
+      added != nullptr && added->is_array()) {
+    for (const glz::generic& item : added->get_array()) {
+      if (!item.is_object()) {
+        continue;
+      }
+      pike::ai::ToolSchema schema;
+      schema.name = GetString(item, "name").value_or("");
+      schema.description = GetString(item, "description").value_or("");
+      if (const auto* params = FindField(item, "parameters")) {
+        schema.parameters_json = DumpGeneric(*params);
+      }
+      if (!schema.name.empty()) {
+        sys.tools_added.push_back(std::move(schema));
+      }
+    }
+  }
+  if (const auto* removed = FindField(msg, "toolsRemoved");
+      removed != nullptr && removed->is_array()) {
+    for (const glz::generic& item : removed->get_array()) {
+      if (item.is_object()) {
+        if (auto name = GetString(item, "name");
+            name.has_value() && !name->empty()) {
+          sys.tools_removed.push_back(std::move(*name));
+        }
+      } else if (item.is_string() && !item.get<std::string>().empty()) {
+        sys.tools_removed.push_back(item.get<std::string>());
+      }
+    }
+  }
+  sys.timestamp_ms = GetInt64(msg, "timestamp").value_or(0);
+  return sys;
 }
 
-// Canonical JSON-in-column payload. Keeping one tolerant wire shape (all
-// kind-specific fields present) makes schema evolution forward-compatible
-// while preserving every field of every variant exactly.
+// ---- Session Header & Entry JSONL v3 serialization -----------------------
 
-RecordWire ToWire(const ConversationRecord& record) {
-  RecordWire wire;
-  wire.kind = std::string{ConversationRecordKind(record)};
+std::string SerializeHeaderLine(const SessionHeader& header) {
+  std::string out;
+  out.reserve(192);
+  out += "{\"type\":\"session\",\"version\":";
+  out += std::to_string(header.version > 0 ? header.version : 3);
+  out += ",\"id\":";
+  AppendJsonString(out, header.id);
+  out += ",\"timestamp\":";
+  AppendJsonString(out, header.timestamp);
+  out += ",\"cwd\":";
+  AppendJsonString(out, header.cwd);
+  if (!header.parent_session.empty()) {
+    out += ",\"parentSession\":";
+    AppendJsonString(out, header.parent_session);
+  }
+  out.push_back('}');
+  return out;
+}
+
+void AppendEntryEnvelope(std::string& out, std::string_view type,
+                         std::string_view id, std::string_view parent_id,
+                         std::string_view timestamp) {
+  out += "{\"type\":";
+  AppendJsonString(out, type);
+  out += ",\"id\":";
+  AppendJsonString(out, id);
+  out += ",\"parentId\":";
+  if (parent_id.empty()) {
+    out += "null";
+  } else {
+    AppendJsonString(out, parent_id);
+  }
+  out += ",\"timestamp\":";
+  AppendJsonString(out, timestamp);
+}
+
+std::string SerializeEntryLine(std::string_view id, std::string_view parent_id,
+                               std::string_view timestamp,
+                               const ConversationRecord& record) {
+  const std::int64_t fallback_ms =
+      detail::ParseIsoTimestampMs(timestamp).value_or(detail::NowMs());
+  std::string out;
+  out.reserve(256);
+
   std::visit(
-      [&wire](const auto& value) {
+      [&](const auto& value) {
         using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, UserPromptRecord>) {
-          wire.text = value.text;
+        if constexpr (std::is_same_v<T, SystemMessageRecord>) {
+          AppendEntryEnvelope(out, "message", id, parent_id, timestamp);
+          out += ",\"message\":";
+          SystemMessageRecord copy = value;
+          if (copy.timestamp_ms == 0) {
+            copy.timestamp_ms = fallback_ms;
+          }
+          AppendSystemMessageObjectJson(out, copy);
+          out.push_back('}');
+        } else if constexpr (std::is_same_v<T, UserPromptRecord>) {
+          AppendEntryEnvelope(out, "message", id, parent_id, timestamp);
+          out += ",\"message\":{\"role\":\"user\",\"content\":";
+          if (!value.content_blocks.empty()) {
+            AppendContentBlocksJson(out, value.content_blocks);
+          } else {
+            AppendJsonString(out, value.text);
+          }
+          out += ",\"timestamp\":";
+          out += std::to_string(value.timestamp_ms != 0 ? value.timestamp_ms
+                                                        : fallback_ms);
+          out += "}}";
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
-          wire.text = value.text;
-          wire.text_signature = value.text_signature;
-          wire.reasoning = value.reasoning;
-          wire.reasoning_signature = value.reasoning_signature;
-          wire.tool_calls = value.tool_calls;
+          AppendEntryEnvelope(out, "message", id, parent_id, timestamp);
+          out += ",\"message\":{\"role\":\"assistant\",\"content\":[";
+          bool first_block = true;
+          auto emit_comma = [&]() {
+            if (!first_block) {
+              out.push_back(',');
+            }
+            first_block = false;
+          };
+          if (!value.reasoning.empty() || !value.reasoning_signature.empty()) {
+            emit_comma();
+            out += "{\"type\":\"thinking\",\"thinking\":";
+            AppendJsonString(out, value.reasoning);
+            if (!value.reasoning_signature.empty()) {
+              out += ",\"thinkingSignature\":";
+              AppendJsonString(out, value.reasoning_signature);
+            }
+            out.push_back('}');
+          }
+          if (!value.text.empty() || !value.text_signature.empty()) {
+            emit_comma();
+            out += "{\"type\":\"text\",\"text\":";
+            AppendJsonString(out, value.text);
+            if (!value.text_signature.empty()) {
+              out += ",\"textSignature\":";
+              AppendJsonString(out, value.text_signature);
+            }
+            out.push_back('}');
+          }
+          for (const ToolCallRecord& call : value.tool_calls) {
+            emit_comma();
+            out += "{\"type\":\"toolCall\",\"id\":";
+            AppendJsonString(out, call.id);
+            out += ",\"name\":";
+            AppendJsonString(out, call.name);
+            out += ",\"arguments\":";
+            AppendJsonRawObjectOrEmpty(out, call.arguments);
+            if (!call.thought_signature.empty()) {
+              out += ",\"thoughtSignature\":";
+              AppendJsonString(out, call.thought_signature);
+            }
+            if (!call.tool_namespace.empty()) {
+              out += ",\"namespace\":";
+              AppendJsonString(out, call.tool_namespace);
+            }
+            out.push_back('}');
+          }
+          out += "],\"api\":";
+          AppendJsonString(
+              out, value.api.empty() ? "openai-completions" : value.api);
+          out += ",\"provider\":";
+          AppendJsonString(out, value.provider);
+          out += ",\"model\":";
+          AppendJsonString(out, value.model);
+          out += ",\"usage\":";
+          AppendUsageJson(out, value.usage.value_or(pike::ai::TokenUsage{}));
+          out += ",\"stopReason\":";
+          AppendJsonString(
+              out, value.stop_reason.empty() ? "stop" : value.stop_reason);
+          if (!value.error_message.empty()) {
+            out += ",\"errorMessage\":";
+            AppendJsonString(out, value.error_message);
+          }
+          out += ",\"timestamp\":";
+          out += std::to_string(value.timestamp_ms != 0 ? value.timestamp_ms
+                                                        : fallback_ms);
+          out += "}}";
         } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
-          wire.tool_call_id = value.tool_call_id;
-          wire.tool_name = value.tool_name;
-          wire.arguments_json = value.arguments_json;
-          wire.success = value.success;
-          wire.content = value.content;
-          wire.error_code = value.error_code;
-          wire.error_message = value.error_message;
+          AppendEntryEnvelope(out, "message", id, parent_id, timestamp);
+          out += ",\"message\":{\"role\":\"toolResult\",\"toolCallId\":";
+          AppendJsonString(out, value.tool_call_id);
+          out += ",\"toolName\":";
+          AppendJsonString(out, value.tool_name);
+          out += ",\"content\":";
+          if (!value.content_blocks.empty()) {
+            AppendContentBlocksJson(out, value.content_blocks);
+          } else {
+            out += "[{\"type\":\"text\",\"text\":";
+            AppendJsonString(out, value.content);
+            out += "}]";
+          }
+          if (!value.details_json.empty()) {
+            out += ",\"details\":";
+            AppendJsonRawOrNull(out, value.details_json);
+          } else if (!value.arguments_json.empty() ||
+                     !value.error_code.empty() ||
+                     !value.error_message.empty()) {
+            out += ",\"details\":{\"pike\":{";
+            bool first = true;
+            if (!value.arguments_json.empty()) {
+              out += "\"argumentsJson\":";
+              AppendJsonString(out, value.arguments_json);
+              first = false;
+            }
+            if (!value.error_code.empty()) {
+              if (!first) out.push_back(',');
+              out += "\"errorCode\":";
+              AppendJsonString(out, value.error_code);
+              first = false;
+            }
+            if (!value.error_message.empty()) {
+              if (!first) out.push_back(',');
+              out += "\"errorMessage\":";
+              AppendJsonString(out, value.error_message);
+            }
+            out += "}}";
+          }
+          out += ",\"isError\":";
+          out += value.success ? "false" : "true";
+          out += ",\"timestamp\":";
+          out += std::to_string(value.timestamp_ms != 0 ? value.timestamp_ms
+                                                        : fallback_ms);
+          out += "}}";
         } else if constexpr (std::is_same_v<T, UserBashRecord>) {
-          wire.command = value.command;
-          wire.output = value.output;
-          wire.exit_code = value.exit_code;
-          wire.success = value.success;
+          AppendEntryEnvelope(out, "message", id, parent_id, timestamp);
+          out += ",\"message\":{\"role\":\"bashExecution\",\"command\":";
+          AppendJsonString(out, value.command);
+          out += ",\"output\":";
+          AppendJsonString(out, value.output);
+          out += ",\"exitCode\":";
+          out += std::to_string(value.exit_code);
+          out += ",\"cancelled\":";
+          out += value.cancelled ? "true" : "false";
+          out += ",\"truncated\":";
+          out += value.truncated ? "true" : "false";
+          if (!value.full_output_path.empty()) {
+            out += ",\"fullOutputPath\":";
+            AppendJsonString(out, value.full_output_path);
+          }
+          out += ",\"timestamp\":";
+          out += std::to_string(value.timestamp_ms != 0 ? value.timestamp_ms
+                                                        : fallback_ms);
+          if (value.exclude_from_context) {
+            out += ",\"excludeFromContext\":true";
+          }
+          out += "}}";
+        } else if constexpr (std::is_same_v<T, ModelChangeRecord>) {
+          AppendEntryEnvelope(out, "model_change", id, parent_id, timestamp);
+          out += ",\"provider\":";
+          AppendJsonString(out, value.provider);
+          out += ",\"modelId\":";
+          AppendJsonString(out, value.model_id);
+          out.push_back('}');
+        } else if constexpr (std::is_same_v<T, ThinkingLevelChangeRecord>) {
+          AppendEntryEnvelope(out, "thinking_level_change", id, parent_id,
+                              timestamp);
+          out += ",\"thinkingLevel\":";
+          AppendJsonString(out, value.thinking_level);
+          out.push_back('}');
+        } else if constexpr (std::is_same_v<T, UsageRecord>) {
+          AppendEntryEnvelope(out, "usage", id, parent_id, timestamp);
+          out += ",\"kind\":";
+          AppendJsonString(out, value.kind);
+          out += ",\"provider\":";
+          AppendJsonString(out, value.provider);
+          out += ",\"model\":";
+          AppendJsonString(out, value.model);
+          out += ",\"usage\":";
+          AppendUsageJson(out, value.usage);
+          if (!value.note.empty()) {
+            out += ",\"note\":";
+            AppendJsonString(out, value.note);
+          }
+          out.push_back('}');
         } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
-          wire.summary = value.summary;
-          wire.source_branch_id = value.source_branch_id;
-          wire.source_record_id = value.source_record_id;
+          AppendEntryEnvelope(out, "branch_summary", id, parent_id, timestamp);
+          out += ",\"fromId\":";
+          AppendJsonString(out, value.source_record_id.empty()
+                                    ? "root"
+                                    : value.source_record_id);
+          out += ",\"summary\":";
+          AppendJsonString(out, value.summary);
+          if (!value.details_json.empty()) {
+            out += ",\"details\":";
+            AppendJsonRawOrNull(out, value.details_json);
+          }
+          if (value.usage.has_value()) {
+            out += ",\"usage\":";
+            AppendUsageJson(out, *value.usage);
+          }
+          if (value.from_hook) {
+            out += ",\"fromHook\":true";
+          }
+          out.push_back('}');
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
-          wire.summary = value.summary;
-          wire.compacted_record_count = value.compacted_record_count;
-          wire.first_kept_record_id = value.first_kept_record_id;
-          wire.kept_record_count = value.kept_record_count;
-        } else if constexpr (std::is_same_v<T, RunOutcomeRecord>) {
-          wire.outcome = value.outcome;
-          wire.finish_reason = value.finish_reason;
-          wire.error_code = value.error_code;
-          wire.error_message = value.error_message;
+          AppendEntryEnvelope(out, "compaction", id, parent_id, timestamp);
+          out += ",\"summary\":";
+          AppendJsonString(out, value.summary);
+          out += ",\"firstKeptEntryId\":";
+          AppendJsonString(out,
+                           value.first_kept_record_id.empty()
+                               ? id
+                               : std::string_view{value.first_kept_record_id});
+          out += ",\"tokensBefore\":";
+          out += std::to_string(value.tokens_before);
+          if (!value.details_json.empty()) {
+            out += ",\"details\":";
+            AppendJsonRawOrNull(out, value.details_json);
+          }
+          if (value.usage.has_value()) {
+            out += ",\"usage\":";
+            AppendUsageJson(out, *value.usage);
+          }
+          if (value.from_hook) {
+            out += ",\"fromHook\":true";
+          }
+          if (value.system_message.has_value()) {
+            out += ",\"systemMessage\":";
+            SystemMessageRecord sys = *value.system_message;
+            if (sys.timestamp_ms == 0) {
+              sys.timestamp_ms = fallback_ms;
+            }
+            AppendSystemMessageObjectJson(out, sys);
+          }
+          out.push_back('}');
+        } else if constexpr (std::is_same_v<T, ContextEditRecord>) {
+          AppendEntryEnvelope(out, "context_edit", id, parent_id, timestamp);
+          out += ",\"targetId\":";
+          AppendJsonString(out, value.target_id);
+          out += ",\"replacement\":";
+          if (value.omit) {
+            out += "null";
+          } else {
+            out += "{\"content\":";
+            if (!value.replacement_raw_json.empty()) {
+              AppendJsonRawOrNull(out, value.replacement_raw_json, "\"\"");
+            } else if (value.replacement_is_array ||
+                       !value.replacement_blocks.empty()) {
+              AppendContentBlocksJson(out, value.replacement_blocks);
+            } else {
+              AppendJsonString(out, value.replacement_text);
+            }
+            out.push_back('}');
+          }
+          out.push_back('}');
+        } else if constexpr (std::is_same_v<T, LabelRecord>) {
+          AppendEntryEnvelope(out, "label", id, parent_id, timestamp);
+          out += ",\"targetId\":";
+          AppendJsonString(out, value.target_id);
+          if (value.label.has_value()) {
+            out += ",\"label\":";
+            AppendJsonString(out, *value.label);
+          } else {
+            out += ",\"label\":null";
+          }
+          out.push_back('}');
+        } else if constexpr (std::is_same_v<T, SessionInfoRecord>) {
+          AppendEntryEnvelope(out, "session_info", id, parent_id, timestamp);
+          if (value.name.has_value()) {
+            out += ",\"name\":";
+            AppendJsonString(out, SanitizeSessionName(*value.name));
+          }
+          out.push_back('}');
+        } else if constexpr (std::is_same_v<T, CustomEntryRecord>) {
+          AppendEntryEnvelope(out, "custom", id, parent_id, timestamp);
+          out += ",\"customType\":";
+          AppendJsonString(out, value.custom_type);
+          if (!value.data_json.empty()) {
+            out += ",\"data\":";
+            AppendJsonRawOrNull(out, value.data_json);
+          }
+          out.push_back('}');
+        } else if constexpr (std::is_same_v<T, CustomMessageRecord>) {
+          AppendEntryEnvelope(out, "custom_message", id, parent_id, timestamp);
+          out += ",\"customType\":";
+          AppendJsonString(out, value.custom_type);
+          out += ",\"content\":";
+          if (value.content_is_array || !value.content_blocks.empty()) {
+            AppendContentBlocksJson(out, value.content_blocks);
+          } else {
+            AppendJsonString(out, value.content_text);
+          }
+          if (!value.details_json.empty()) {
+            out += ",\"details\":";
+            AppendJsonRawOrNull(out, value.details_json);
+          }
+          out += ",\"display\":";
+          out += value.display ? "true" : "false";
+          out.push_back('}');
+        } else if constexpr (std::is_same_v<T, UnknownEntryRecord>) {
+          glz::generic parsed{};
+          if (!value.raw_json.empty() &&
+              !glz::read<kReadOpts>(parsed, value.raw_json) &&
+              parsed.is_object()) {
+            auto& obj = parsed.get_object();
+            obj["id"] = std::string{id};
+            if (parent_id.empty()) {
+              obj["parentId"] = nullptr;
+            } else {
+              obj["parentId"] = std::string{parent_id};
+            }
+            if (!timestamp.empty()) {
+              obj["timestamp"] = std::string{timestamp};
+            }
+            out = DumpGeneric(parsed);
+          } else {
+            AppendEntryEnvelope(
+                out, value.entry_type.empty() ? "unknown" : value.entry_type,
+                id, parent_id, timestamp);
+            out.push_back('}');
+          }
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");
         }
       },
       record);
-  return wire;
+  return out;
 }
 
-Result<std::string> SerializeRecord(const ConversationRecord& record) {
-  const RecordWire wire = ToWire(record);
-  std::string json;
-  if (const auto ec = glz::write_json(wire, json); ec) {
-    return Fail(ErrorCode::kInternal, "failed to encode conversation record: " +
-                                          glz::format_error(ec, json));
+// ---- JSONL v3 deserialization --------------------------------------------
+
+std::optional<SessionHeader> ParseHeaderObject(const glz::generic& doc) {
+  if (!doc.is_object()) {
+    return std::nullopt;
   }
-  return json;
+  if (GetString(doc, "type") != "session") {
+    return std::nullopt;
+  }
+  auto id = GetString(doc, "id");
+  if (!id.has_value() || id->empty()) {
+    return std::nullopt;
+  }
+  SessionHeader header;
+  header.version = static_cast<int>(GetInt64(doc, "version").value_or(1));
+  header.id = std::move(*id);
+  header.timestamp = GetString(doc, "timestamp").value_or("");
+  header.cwd = GetString(doc, "cwd").value_or("");
+  header.parent_session = GetString(doc, "parentSession").value_or("");
+  return header;
 }
 
-Result<ConversationRecord> DeserializeRecord(std::string_view json) {
-  constexpr auto kReadOpts = glz::opts{.error_on_unknown_keys = false};
-  RecordWire wire;
-  if (const auto ec = glz::read<kReadOpts>(wire, json); ec) {
+ConversationRecord ParseEntryObject(const glz::generic& doc,
+                                    std::string_view raw_line,
+                                    std::int64_t entry_created_ms) {
+  const std::string type = GetString(doc, "type").value_or("");
+
+  if (type == "message") {
+    const auto* msg = FindField(doc, "message");
+    if (msg == nullptr || !msg->is_object()) {
+      return UnknownEntryRecord{.entry_type = type,
+                                .raw_json = std::string{raw_line}};
+    }
+    std::string role = GetString(*msg, "role").value_or("");
+    if (role == "hookMessage") {
+      role = "custom";  // v2 -> v3 migration
+    }
+    if (role == "system") {
+      SystemMessageRecord sys = ParseSystemMessageObject(*msg);
+      if (sys.timestamp_ms == 0) {
+        sys.timestamp_ms = entry_created_ms;
+      }
+      return sys;
+    }
+    if (role == "user") {
+      UserPromptRecord rec;
+      bool is_array = false;
+      ParseContentField(FindField(*msg, "content"), rec.text,
+                        rec.content_blocks, is_array);
+      // Keep content_blocks only when images or signatures are present (or
+      // multiple blocks) so plain text prompts compare cleanly.
+      const bool has_structured = std::any_of(
+          rec.content_blocks.begin(), rec.content_blocks.end(),
+          [](const pike::ai::ContentBlock& b) {
+            if (std::holds_alternative<pike::ai::ImageBlock>(b)) {
+              return true;
+            }
+            return !std::get<pike::ai::TextBlock>(b).signature.empty();
+          });
+      if (!has_structured) {
+        rec.content_blocks.clear();
+      }
+      rec.timestamp_ms = GetInt64(*msg, "timestamp").value_or(entry_created_ms);
+      return rec;
+    }
+    if (role == "assistant") {
+      AssistantTurnRecord rec;
+      if (const auto* content = FindField(*msg, "content");
+          content != nullptr && content->is_array()) {
+        for (const glz::generic& block : content->get_array()) {
+          if (!block.is_object()) {
+            continue;
+          }
+          const std::string btype = GetString(block, "type").value_or("");
+          if (btype == "text") {
+            rec.text += GetString(block, "text").value_or("");
+            if (auto sig = GetString(block, "textSignature");
+                sig.has_value() && !sig->empty()) {
+              rec.text_signature += *sig;
+            }
+          } else if (btype == "thinking") {
+            rec.reasoning += GetString(block, "thinking").value_or("");
+            if (auto sig = GetString(block, "thinkingSignature");
+                sig.has_value() && !sig->empty()) {
+              rec.reasoning_signature += *sig;
+            }
+          } else if (btype == "toolCall") {
+            ToolCallRecord call;
+            call.id = GetString(block, "id").value_or("");
+            call.name = GetString(block, "name").value_or("");
+            if (const auto* args = FindField(block, "arguments")) {
+              if (args->is_string()) {
+                call.arguments = args->get<std::string>();
+              } else {
+                call.arguments = DumpGeneric(*args);
+              }
+            }
+            call.thought_signature =
+                GetString(block, "thoughtSignature").value_or("");
+            call.tool_namespace = GetString(block, "namespace").value_or("");
+            rec.tool_calls.push_back(std::move(call));
+          }
+        }
+      } else if (content != nullptr && content->is_string()) {
+        rec.text = content->get<std::string>();
+      }
+      rec.api = GetString(*msg, "api").value_or("");
+      rec.provider = GetString(*msg, "provider").value_or("");
+      rec.model = GetString(*msg, "model").value_or("");
+      rec.usage = ParseUsageJson(FindField(*msg, "usage"));
+      rec.stop_reason = GetString(*msg, "stopReason").value_or("stop");
+      rec.error_message = GetString(*msg, "errorMessage").value_or("");
+      rec.timestamp_ms = GetInt64(*msg, "timestamp").value_or(entry_created_ms);
+      return rec;
+    }
+    if (role == "toolResult") {
+      ToolExecutionRecord rec;
+      rec.tool_call_id = GetString(*msg, "toolCallId").value_or("");
+      rec.tool_name = GetString(*msg, "toolName").value_or("");
+      bool is_array = false;
+      ParseContentField(FindField(*msg, "content"), rec.content,
+                        rec.content_blocks, is_array);
+      const bool has_image =
+          std::any_of(rec.content_blocks.begin(), rec.content_blocks.end(),
+                      [](const pike::ai::ContentBlock& b) {
+                        return std::holds_alternative<pike::ai::ImageBlock>(b);
+                      });
+      if (!has_image) {
+        rec.content_blocks.clear();
+      }
+      rec.success = !GetBool(*msg, "isError").value_or(false);
+      rec.timestamp_ms = GetInt64(*msg, "timestamp").value_or(entry_created_ms);
+      if (const auto* details = FindField(*msg, "details");
+          details != nullptr && !details->is_null()) {
+        bool pike_only_details = false;
+        if (details->is_object()) {
+          if (const auto* pike_meta = FindField(*details, "pike");
+              pike_meta != nullptr && pike_meta->is_object()) {
+            rec.arguments_json =
+                GetString(*pike_meta, "argumentsJson").value_or("");
+            rec.error_code = GetString(*pike_meta, "errorCode").value_or("");
+            rec.error_message =
+                GetString(*pike_meta, "errorMessage").value_or("");
+            if (details->get_object().size() == 1) {
+              pike_only_details = true;
+            }
+          }
+        }
+        if (!pike_only_details) {
+          rec.details_json = DumpGeneric(*details);
+        }
+      }
+      return rec;
+    }
+    if (role == "bashExecution") {
+      UserBashRecord rec;
+      rec.command = GetString(*msg, "command").value_or("");
+      rec.output = GetString(*msg, "output").value_or("");
+      if (const auto code = GetInt64(*msg, "exitCode"); code.has_value()) {
+        rec.exit_code = static_cast<std::int32_t>(*code);
+      } else {
+        rec.exit_code = -1;
+      }
+      rec.cancelled = GetBool(*msg, "cancelled").value_or(false);
+      rec.truncated = GetBool(*msg, "truncated").value_or(false);
+      rec.full_output_path = GetString(*msg, "fullOutputPath").value_or("");
+      rec.exclude_from_context =
+          GetBool(*msg, "excludeFromContext").value_or(false);
+      rec.success = !rec.cancelled && rec.exit_code == 0;
+      rec.timestamp_ms = GetInt64(*msg, "timestamp").value_or(entry_created_ms);
+      return rec;
+    }
+    if (role == "custom") {
+      // Migrated v2 hookMessage or direct custom message entry.
+      CustomMessageRecord rec;
+      rec.custom_type = GetString(*msg, "customType").value_or("");
+      ParseContentField(FindField(*msg, "content"), rec.content_text,
+                        rec.content_blocks, rec.content_is_array);
+      rec.display = GetBool(*msg, "display").value_or(true);
+      if (const auto* details = FindField(*msg, "details");
+          details != nullptr && !details->is_null()) {
+        rec.details_json = DumpGeneric(*details);
+      }
+      return rec;
+    }
+    return UnknownEntryRecord{.entry_type = "message:" + role,
+                              .raw_json = std::string{raw_line}};
+  }
+
+  if (type == "model_change") {
+    return ModelChangeRecord{
+        .provider = GetString(doc, "provider").value_or(""),
+        .model_id = GetString(doc, "modelId").value_or(""),
+    };
+  }
+  if (type == "thinking_level_change") {
+    return ThinkingLevelChangeRecord{
+        .thinking_level = GetString(doc, "thinkingLevel").value_or("off"),
+    };
+  }
+  if (type == "usage") {
+    UsageRecord rec;
+    rec.kind = GetString(doc, "kind").value_or("");
+    rec.provider = GetString(doc, "provider").value_or("");
+    rec.model = GetString(doc, "model").value_or("");
+    rec.usage = ParseUsageJson(FindField(doc, "usage"))
+                    .value_or(pike::ai::TokenUsage{});
+    rec.note = GetString(doc, "note").value_or("");
+    return rec;
+  }
+  if (type == "compaction") {
+    CompactionBoundaryRecord rec;
+    rec.summary = GetString(doc, "summary").value_or("");
+    rec.first_kept_record_id = GetString(doc, "firstKeptEntryId").value_or("");
+    rec.tokens_before = GetInt64(doc, "tokensBefore").value_or(0);
+    rec.from_hook = GetBool(doc, "fromHook").value_or(false);
+    rec.usage = ParseUsageJson(FindField(doc, "usage"));
+    if (const auto* details = FindField(doc, "details");
+        details != nullptr && !details->is_null()) {
+      rec.details_json = DumpGeneric(*details);
+    }
+    if (const auto* sys = FindField(doc, "systemMessage");
+        sys != nullptr && sys->is_object()) {
+      rec.system_message = ParseSystemMessageObject(*sys);
+    }
+    return rec;
+  }
+  if (type == "context_edit") {
+    ContextEditRecord rec;
+    rec.target_id = GetString(doc, "targetId").value_or("");
+    const auto* repl = FindField(doc, "replacement");
+    if (repl == nullptr || repl->is_null()) {
+      rec.omit = true;
+    } else if (repl->is_object()) {
+      rec.omit = false;
+      const auto* content = FindField(*repl, "content");
+      if (content != nullptr) {
+        ParseContentField(content, rec.replacement_text, rec.replacement_blocks,
+                          rec.replacement_is_array);
+        rec.replacement_raw_json = DumpGeneric(*content);
+        if (content->is_array()) {
+          bool has_assistant_specific = false;
+          std::vector<pike::ai::AssistantBlock> ablocks;
+          for (const glz::generic& item : content->get_array()) {
+            if (!item.is_object()) {
+              continue;
+            }
+            const std::string btype = GetString(item, "type").value_or("");
+            if (btype == "text") {
+              ablocks.push_back(pike::ai::TextBlock{
+                  .text = GetString(item, "text").value_or(""),
+                  .signature = GetString(item, "textSignature").value_or(""),
+              });
+            } else if (btype == "thinking") {
+              has_assistant_specific = true;
+              ablocks.push_back(pike::ai::ThinkingBlock{
+                  .thinking = GetString(item, "thinking").value_or(""),
+                  .signature =
+                      GetString(item, "thinkingSignature").value_or(""),
+              });
+            } else if (btype == "toolCall") {
+              has_assistant_specific = true;
+              ToolCallRecord call;
+              call.id = GetString(item, "id").value_or("");
+              call.name = GetString(item, "name").value_or("");
+              if (const auto* args = FindField(item, "arguments")) {
+                call.arguments = args->is_string() ? args->get<std::string>()
+                                                   : DumpGeneric(*args);
+              }
+              call.thought_signature =
+                  GetString(item, "thoughtSignature").value_or("");
+              call.tool_namespace = GetString(item, "namespace").value_or("");
+              ablocks.push_back(pike::ai::ToolUseBlock{
+                  .id = call.id,
+                  .name = call.name,
+                  .input_json = call.arguments,
+              });
+              rec.replacement_tool_calls.push_back(std::move(call));
+            }
+          }
+          if (has_assistant_specific) {
+            rec.replacement_assistant_blocks = std::move(ablocks);
+          }
+        }
+      }
+    }
+    return rec;
+  }
+  if (type == "branch_summary") {
+    BranchSummaryRecord rec;
+    rec.source_record_id = GetString(doc, "fromId").value_or("");
+    rec.summary = GetString(doc, "summary").value_or("");
+    rec.from_hook = GetBool(doc, "fromHook").value_or(false);
+    rec.usage = ParseUsageJson(FindField(doc, "usage"));
+    if (const auto* details = FindField(doc, "details");
+        details != nullptr && !details->is_null()) {
+      rec.details_json = DumpGeneric(*details);
+    }
+    return rec;
+  }
+  if (type == "label") {
+    LabelRecord rec;
+    rec.target_id = GetString(doc, "targetId").value_or("");
+    if (const auto* lbl = FindField(doc, "label");
+        lbl != nullptr && lbl->is_string()) {
+      rec.label = lbl->get<std::string>();
+    }
+    return rec;
+  }
+  if (type == "session_info") {
+    SessionInfoRecord rec;
+    if (const auto* name = FindField(doc, "name");
+        name != nullptr && name->is_string()) {
+      rec.name = name->get<std::string>();
+    }
+    return rec;
+  }
+  if (type == "custom") {
+    CustomEntryRecord rec;
+    rec.custom_type = GetString(doc, "customType").value_or("");
+    if (const auto* data = FindField(doc, "data");
+        data != nullptr && !data->is_null()) {
+      rec.data_json = DumpGeneric(*data);
+    }
+    return rec;
+  }
+  if (type == "custom_message") {
+    CustomMessageRecord rec;
+    rec.custom_type = GetString(doc, "customType").value_or("");
+    ParseContentField(FindField(doc, "content"), rec.content_text,
+                      rec.content_blocks, rec.content_is_array);
+    rec.display = GetBool(doc, "display").value_or(true);
+    if (const auto* details = FindField(doc, "details");
+        details != nullptr && !details->is_null()) {
+      rec.details_json = DumpGeneric(*details);
+    }
+    return rec;
+  }
+
+  return UnknownEntryRecord{.entry_type = type,
+                            .raw_json = std::string{raw_line}};
+}
+
+// ---- Low-level file I/O helpers ------------------------------------------
+
+Status EnsureDirectory(const std::filesystem::path& dir) {
+  if (dir.empty()) {
+    return Ok();
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec) {
+    return Fail(ErrorCode::kIoError, "cannot create session directory '" +
+                                         dir.string() + "': " + ec.message());
+  }
+  return Ok();
+}
+
+Status WriteAllFd(int fd, std::string_view data, std::string_view path) {
+  std::size_t written = 0;
+  while (written < data.size()) {
+    const ssize_t n = ::write(fd, data.data() + written, data.size() - written);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return Fail(ErrorCode::kIoError, "failed writing session file '" +
+                                           std::string{path} +
+                                           "': " + std::strerror(errno));
+    }
+    written += static_cast<std::size_t>(n);
+  }
+  return Ok();
+}
+
+Status WriteNewFileExclusive(const std::string& path,
+                             std::string_view content) {
+  PIKE_TRY(EnsureDirectory(std::filesystem::path{path}.parent_path()));
+  const int fd =
+      ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    if (errno == EEXIST) {
+      return Fail(ErrorCode::kAlreadyExists,
+                  "session file already exists: " + path);
+    }
+    return Fail(ErrorCode::kIoError, "cannot create session file '" + path +
+                                         "': " + std::strerror(errno));
+  }
+  const Status st = WriteAllFd(fd, content, path);
+  ::close(fd);
+  return st;
+}
+
+Status WriteFileTruncate(const std::string& path, std::string_view content) {
+  PIKE_TRY(EnsureDirectory(std::filesystem::path{path}.parent_path()));
+  const int fd =
+      ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    return Fail(ErrorCode::kIoError, "cannot write session file '" + path +
+                                         "': " + std::strerror(errno));
+  }
+  const Status st = WriteAllFd(fd, content, path);
+  ::close(fd);
+  return st;
+}
+
+Status AppendLineToFile(const std::string& path, std::string_view line) {
+  const int fd = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    return Fail(ErrorCode::kIoError, "cannot append to session file '" + path +
+                                         "': " + std::strerror(errno));
+  }
+  std::string payload;
+  payload.reserve(line.size() + 1);
+  payload.append(line.data(), line.size());
+  payload.push_back('\n');
+  const Status st = WriteAllFd(fd, payload, path);
+  ::close(fd);
+  return st;
+}
+
+Result<std::string> ReadEntireFile(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    if (errno == ENOENT) {
+      return Fail(ErrorCode::kNotFound, "session file does not exist: " + path);
+    }
+    return Fail(ErrorCode::kIoError, "cannot open session file '" + path +
+                                         "': " + std::strerror(errno));
+  }
+  std::string content;
+  char buf[65536];
+  while (true) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n > 0) {
+      content.append(buf, static_cast<std::size_t>(n));
+      continue;
+    }
+    if (n == 0) {
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    const int err = errno;
+    ::close(fd);
+    return Fail(ErrorCode::kIoError, "cannot read session file '" + path +
+                                         "': " + std::strerror(err));
+  }
+  ::close(fd);
+  return content;
+}
+
+std::int64_t FileMtimeMs(const std::string& path) {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) {
+    return 0;
+  }
+  return static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000 +
+         static_cast<std::int64_t>(st.st_mtim.tv_nsec) / 1'000'000;
+}
+
+std::optional<SessionHeader> ReadSessionHeaderFast(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return std::nullopt;
+  }
+  std::string pending;
+  char buf[4096];
+  std::size_t scanned = 0;
+  std::optional<SessionHeader> result;
+  while (scanned < kMaxHeaderScanBytes) {
+    const std::size_t to_read =
+        std::min<std::size_t>(sizeof(buf), kMaxHeaderScanBytes - scanned);
+    const ssize_t n = ::read(fd, buf, to_read);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (n == 0) {
+      break;
+    }
+    scanned += static_cast<std::size_t>(n);
+    pending.append(buf, static_cast<std::size_t>(n));
+
+    std::size_t start = 0;
+    while (true) {
+      const std::size_t nl = pending.find('\n', start);
+      if (nl == std::string::npos) {
+        break;
+      }
+      const std::string line =
+          TrimWhitespace(std::string_view{pending}.substr(start, nl - start));
+      start = nl + 1;
+      if (line.empty()) {
+        continue;
+      }
+      glz::generic doc{};
+      if (glz::read<kReadOpts>(doc, line)) {
+        continue;  // Skip malformed lines before header, matching pi.
+      }
+      result = ParseHeaderObject(doc);
+      ::close(fd);
+      return result;
+    }
+    pending.erase(0, start);
+  }
+  ::close(fd);
+  const std::string line = TrimWhitespace(pending);
+  if (!line.empty()) {
+    glz::generic doc{};
+    if (!glz::read<kReadOpts>(doc, line)) {
+      return ParseHeaderObject(doc);
+    }
+  }
+  return std::nullopt;
+}
+
+std::string AllocateShortId(const std::unordered_set<std::string>& existing) {
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    std::string candidate = detail::GenerateShortHexId();
+    if (!existing.contains(candidate)) {
+      return candidate;
+    }
+  }
+  return detail::GenerateSessionId();
+}
+
+// Validates parent links contain no cycle (3-color DFS).
+Status ValidateNoParentCycle(std::string_view session_id,
+                             const std::vector<StoredRecord>& records) {
+  std::unordered_map<std::string_view, std::size_t> by_id;
+  by_id.reserve(records.size());
+  for (std::size_t i = 0; i < records.size(); ++i) {
+    by_id.emplace(records[i].id, i);
+  }
+  // 0 = unvisited, 1 = visiting, 2 = visited.
+  std::vector<std::uint8_t> color(records.size(), 0);
+  for (std::size_t start = 0; start < records.size(); ++start) {
+    if (color[start] != 0) {
+      continue;
+    }
+    std::vector<std::size_t> stack;
+    std::size_t cur = start;
+    while (true) {
+      if (color[cur] == 1) {
+        return Fail(ErrorCode::kParseError,
+                    "session '" + std::string{session_id} +
+                        "' contains a parent cycle involving record '" +
+                        records[cur].id + "'");
+      }
+      if (color[cur] == 2) {
+        break;
+      }
+      color[cur] = 1;
+      stack.push_back(cur);
+      const std::string& parent = records[cur].parent_id;
+      if (parent.empty()) {
+        break;
+      }
+      const auto it = by_id.find(parent);
+      if (it == by_id.end()) {
+        break;
+      }
+      cur = it->second;
+    }
+    for (const std::size_t idx : stack) {
+      color[idx] = 2;
+    }
+  }
+  return Ok();
+}
+
+Result<SessionSnapshot> ParseSessionFileContent(const std::string& file_path,
+                                                std::string_view content) {
+  std::optional<SessionHeader> header;
+  std::vector<StoredRecord> records;
+  std::unordered_set<std::string> seen_ids;
+  // Track v1 firstKeptEntryIndex fixups when migrating v1 -> v3 in memory.
+  std::vector<std::pair<std::size_t, std::int64_t>> v1_compaction_indices;
+
+  std::size_t pos = 0;
+  std::int64_t seq = 0;
+  std::string prev_v1_id;
+  bool seen_any_json = false;
+
+  while (pos <= content.size()) {
+    const std::size_t nl = content.find('\n', pos);
+    const std::string_view raw_slice = nl == std::string_view::npos
+                                           ? content.substr(pos)
+                                           : content.substr(pos, nl - pos);
+    pos = nl == std::string_view::npos ? content.size() + 1 : nl + 1;
+
+    const std::string trimmed = TrimWhitespace(raw_slice);
+    if (trimmed.empty()) {
+      continue;
+    }
+    glz::generic doc{};
+    if (glz::read<kReadOpts>(doc, trimmed) || !doc.is_object()) {
+      // Malformed lines are skipped unless the entire file has no header.
+      continue;
+    }
+    seen_any_json = true;
+    if (!header.has_value()) {
+      header = ParseHeaderObject(doc);
+      if (!header.has_value()) {
+        return Fail(ErrorCode::kParseError,
+                    "session file is not a valid pi session: " + file_path);
+      }
+      continue;
+    }
+
+    const std::string ts = GetString(doc, "timestamp").value_or("");
+    const std::int64_t created_ms = detail::ParseIsoTimestampMs(ts).value_or(0);
+
+    std::string id = GetString(doc, "id").value_or("");
+    std::string parent_id;
+    if (const auto* pid = FindField(doc, "parentId");
+        pid != nullptr && pid->is_string()) {
+      parent_id = pid->get<std::string>();
+    }
+
+    // In-memory v1 -> v2 migration when loading legacy pi v1 files.
+    if (header->version < 2) {
+      if (id.empty()) {
+        id = AllocateShortId(seen_ids);
+      }
+      parent_id = prev_v1_id;
+      prev_v1_id = id;
+      if (GetString(doc, "type") == "compaction") {
+        if (const auto idx = GetInt64(doc, "firstKeptEntryIndex");
+            idx.has_value()) {
+          v1_compaction_indices.emplace_back(records.size(), *idx);
+        }
+      }
+    } else if (id.empty()) {
+      id = AllocateShortId(seen_ids);
+    }
+    seen_ids.insert(id);
+
+    StoredRecord stored;
+    stored.id = std::move(id);
+    stored.parent_id = std::move(parent_id);
+    stored.seq = ++seq;
+    stored.created_ms = created_ms;
+    stored.timestamp = ts;
+    stored.record = ParseEntryObject(doc, trimmed, created_ms);
+    records.push_back(std::move(stored));
+  }
+
+  if (!header.has_value()) {
+    if (!seen_any_json &&
+        content.find_first_not_of(" \t\r\n") == std::string_view::npos) {
+      return Fail(ErrorCode::kParseError,
+                  "session file is empty: " + file_path);
+    }
     return Fail(ErrorCode::kParseError,
-                "malformed conversation record payload: " +
-                    glz::format_error(ec, json));
+                "session file is not a valid pi session: " + file_path);
   }
 
-  if (wire.kind == "user_prompt") {
-    return ConversationRecord{UserPromptRecord{.text = std::move(wire.text)}};
+  for (const auto& [rec_idx, entry_idx] : v1_compaction_indices) {
+    // Entry index 0 is the header, so record index is entry_idx - 1.
+    if (entry_idx > 0 &&
+        static_cast<std::size_t>(entry_idx - 1) < records.size()) {
+      if (auto* comp =
+              std::get_if<CompactionBoundaryRecord>(&records[rec_idx].record)) {
+        comp->first_kept_record_id =
+            records[static_cast<std::size_t>(entry_idx - 1)].id;
+      }
+    }
   }
-  if (wire.kind == "assistant_turn") {
-    return ConversationRecord{AssistantTurnRecord{
-        .text = std::move(wire.text),
-        .text_signature = std::move(wire.text_signature),
-        .reasoning = std::move(wire.reasoning),
-        .reasoning_signature = std::move(wire.reasoning_signature),
-        .tool_calls = std::move(wire.tool_calls),
-    }};
+  if (header->version < 3) {
+    header->version = 3;
   }
-  if (wire.kind == "tool_execution") {
-    return ConversationRecord{ToolExecutionRecord{
-        .tool_call_id = std::move(wire.tool_call_id),
-        .tool_name = std::move(wire.tool_name),
-        .arguments_json = std::move(wire.arguments_json),
-        .success = wire.success,
-        .content = std::move(wire.content),
-        .error_code = std::move(wire.error_code),
-        .error_message = std::move(wire.error_message),
-    }};
+
+  PIKE_TRY(ValidateNoParentCycle(header->id, records));
+
+  // Derive kept_record_count and compacted_record_count for reloaded
+  // CompactionBoundaryRecords purely from pi's firstKeptEntryId + parent chain.
+  {
+    std::unordered_map<std::string_view, std::size_t> by_id;
+    by_id.reserve(records.size());
+    for (std::size_t i = 0; i < records.size(); ++i) {
+      by_id.emplace(records[i].id, i);
+    }
+    for (std::size_t idx = 0; idx < records.size(); ++idx) {
+      auto* comp = std::get_if<CompactionBoundaryRecord>(&records[idx].record);
+      if (comp == nullptr) {
+        continue;
+      }
+      // Walk ancestors of records[idx] from root to immediate parent.
+      std::vector<std::size_t> ancestors;
+      std::string_view cur = records[idx].parent_id;
+      while (!cur.empty() && ancestors.size() < records.size()) {
+        const auto it = by_id.find(cur);
+        if (it == by_id.end()) {
+          break;
+        }
+        ancestors.push_back(it->second);
+        cur = records[it->second].parent_id;
+      }
+      std::reverse(ancestors.begin(), ancestors.end());
+
+      // Resolve previous compaction boundary's span start on this branch.
+      std::size_t span_start = 0;
+      for (std::size_t a = ancestors.size(); a > 0; --a) {
+        if (const auto* prev = std::get_if<CompactionBoundaryRecord>(
+                &records[ancestors[a - 1]].record)) {
+          const std::size_t prev_idx = a - 1;
+          span_start = prev_idx;
+          if (!prev->first_kept_record_id.empty() &&
+              prev->first_kept_record_id != records[ancestors[prev_idx]].id) {
+            for (std::size_t j = 0; j < prev_idx; ++j) {
+              if (records[ancestors[j]].id == prev->first_kept_record_id) {
+                span_start = j;
+                break;
+              }
+            }
+          }
+          break;
+        }
+      }
+
+      std::size_t cut = ancestors.size();
+      if (!comp->first_kept_record_id.empty() &&
+          comp->first_kept_record_id != records[idx].id) {
+        for (std::size_t j = 0; j < ancestors.size(); ++j) {
+          if (records[ancestors[j]].id == comp->first_kept_record_id) {
+            cut = j;
+            break;
+          }
+        }
+      }
+      comp->kept_record_count = ancestors.size() - cut;
+      std::size_t compacted = 0;
+      for (std::size_t j = span_start; j < cut; ++j) {
+        if (detail::IsVisibleContent(records[ancestors[j]].record)) {
+          ++compacted;
+        }
+      }
+      comp->compacted_record_count = compacted;
+    }
   }
-  if (wire.kind == "user_bash") {
-    return ConversationRecord{UserBashRecord{
-        .command = std::move(wire.command),
-        .output = std::move(wire.output),
-        .exit_code = wire.exit_code,
-        .success = wire.success,
-    }};
+
+  SessionSummary summary;
+  summary.session_id = header->id;
+  summary.path = file_path;
+  summary.cwd = header->cwd;
+  summary.parent_session_path = header->parent_session;
+  summary.created_ms =
+      detail::ParseIsoTimestampMs(header->timestamp).value_or(0);
+  summary.record_count = records.size();
+  if (!records.empty()) {
+    summary.active_record_id = records.back().id;
   }
-  if (wire.kind == "branch_summary") {
-    return ConversationRecord{BranchSummaryRecord{
-        .summary = std::move(wire.summary),
-        .source_branch_id = std::move(wire.source_branch_id),
-        .source_record_id = std::move(wire.source_record_id),
-    }};
+
+  std::int64_t last_activity_ms = 0;
+  for (const StoredRecord& stored : records) {
+    if (const auto* info = std::get_if<SessionInfoRecord>(&stored.record)) {
+      if (info->name.has_value()) {
+        summary.name = SanitizeSessionName(*info->name);
+      } else {
+        summary.name.clear();
+      }
+    }
+    const bool is_message =
+        std::holds_alternative<SystemMessageRecord>(stored.record) ||
+        std::holds_alternative<UserPromptRecord>(stored.record) ||
+        std::holds_alternative<AssistantTurnRecord>(stored.record) ||
+        std::holds_alternative<ToolExecutionRecord>(stored.record) ||
+        std::holds_alternative<UserBashRecord>(stored.record);
+    if (is_message) {
+      ++summary.message_count;
+    }
+    if (const auto* user = std::get_if<UserPromptRecord>(&stored.record)) {
+      const std::int64_t t =
+          user->timestamp_ms > 0 ? user->timestamp_ms : stored.created_ms;
+      last_activity_ms = std::max(last_activity_ms, t);
+      if (summary.first_message.empty() && !user->text.empty()) {
+        summary.first_message = user->text;
+      }
+    } else if (const auto* asst =
+                   std::get_if<AssistantTurnRecord>(&stored.record)) {
+      const std::int64_t t =
+          asst->timestamp_ms > 0 ? asst->timestamp_ms : stored.created_ms;
+      last_activity_ms = std::max(last_activity_ms, t);
+    } else if (stored.created_ms > 0) {
+      last_activity_ms = std::max(last_activity_ms, stored.created_ms);
+    }
   }
-  if (wire.kind == "compaction_boundary") {
-    return ConversationRecord{CompactionBoundaryRecord{
-        .summary = std::move(wire.summary),
-        .compacted_record_count = wire.compacted_record_count,
-        .first_kept_record_id = std::move(wire.first_kept_record_id),
-        .kept_record_count = wire.kept_record_count,
-    }};
+  summary.updated_ms = last_activity_ms > 0
+                           ? last_activity_ms
+                           : (summary.created_ms > 0 ? summary.created_ms
+                                                     : FileMtimeMs(file_path));
+  summary.title = !summary.name.empty() ? summary.name : summary.first_message;
+
+  return SessionSnapshot{
+      .header = std::move(*header),
+      .summary = std::move(summary),
+      .records = std::move(records),
+  };
+}
+
+std::optional<SessionSummary> SummarizeSessionFile(const std::string& path) {
+  auto content = ReadEntireFile(path);
+  if (!content.has_value()) {
+    return std::nullopt;
   }
-  if (wire.kind == "run_outcome") {
-    return ConversationRecord{RunOutcomeRecord{
-        .outcome = std::move(wire.outcome),
-        .finish_reason = std::move(wire.finish_reason),
-        .error_code = std::move(wire.error_code),
-        .error_message = std::move(wire.error_message),
-    }};
+  auto parsed = ParseSessionFileContent(path, *content);
+  if (!parsed.has_value()) {
+    return std::nullopt;
   }
-  return Fail(ErrorCode::kParseError,
-              "unknown conversation record kind '" + wire.kind + "'");
+  return std::move(parsed->summary);
+}
+
+void SortSummaries(std::vector<SessionSummary>& summaries) {
+  std::sort(summaries.begin(), summaries.end(),
+            [](const SessionSummary& a, const SessionSummary& b) {
+              if (a.updated_ms != b.updated_ms) {
+                return a.updated_ms > b.updated_ms;
+              }
+              if (a.created_ms != b.created_ms) {
+                return a.created_ms > b.created_ms;
+              }
+              return a.session_id < b.session_id;
+            });
+}
+
+std::vector<SessionSummary> ScanSessionDirectory(
+    const std::string& dir, std::string_view filter_cwd = {}) {
+  std::vector<SessionSummary> summaries;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec) || ec) {
+    return summaries;
+  }
+  const std::string norm_filter =
+      filter_cwd.empty() ? std::string{} : NormalizePath(filter_cwd);
+  std::filesystem::directory_iterator it{
+      dir, std::filesystem::directory_options::skip_permission_denied, ec};
+  if (ec) {
+    return summaries;
+  }
+  const std::filesystem::directory_iterator end{};
+  for (; it != end; it.increment(ec)) {
+    if (ec) {
+      ec.clear();
+      break;
+    }
+    const std::filesystem::path p = it->path();
+    if (p.extension() != ".jsonl") {
+      continue;
+    }
+    if (auto summary = SummarizeSessionFile(p.string()); summary.has_value()) {
+      if (!norm_filter.empty() && !summary->cwd.empty() &&
+          !PathsEqual(summary->cwd, norm_filter)) {
+        continue;
+      }
+      summaries.push_back(std::move(*summary));
+    }
+  }
+  SortSummaries(summaries);
+  return summaries;
+}
+
+// ---- HTML export helpers (self-contained, offline) -----------------------
+
+std::string EscapeHtml(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char c : text) {
+    switch (c) {
+      case '&':
+        out += "&amp;";
+        break;
+      case '<':
+        out += "&lt;";
+        break;
+      case '>':
+        out += "&gt;";
+        break;
+      case '"':
+        out += "&quot;";
+        break;
+      case '\'':
+        out += "&#39;";
+        break;
+      default:
+        out.push_back(c);
+        break;
+    }
+  }
+  return out;
+}
+
+std::string Base64Encode(std::string_view input) {
+  static constexpr char kTable[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((input.size() + 2) / 3) * 4);
+  std::size_t i = 0;
+  while (i + 3 <= input.size()) {
+    const std::uint32_t v =
+        (static_cast<std::uint32_t>(static_cast<unsigned char>(input[i]))
+         << 16U) |
+        (static_cast<std::uint32_t>(static_cast<unsigned char>(input[i + 1]))
+         << 8U) |
+        static_cast<std::uint32_t>(static_cast<unsigned char>(input[i + 2]));
+    out.push_back(kTable[(v >> 18U) & 0x3FU]);
+    out.push_back(kTable[(v >> 12U) & 0x3FU]);
+    out.push_back(kTable[(v >> 6U) & 0x3FU]);
+    out.push_back(kTable[v & 0x3FU]);
+    i += 3;
+  }
+  const std::size_t rem = input.size() - i;
+  if (rem == 1) {
+    const std::uint32_t v =
+        static_cast<std::uint32_t>(static_cast<unsigned char>(input[i])) << 16U;
+    out.push_back(kTable[(v >> 18U) & 0x3FU]);
+    out.push_back(kTable[(v >> 12U) & 0x3FU]);
+    out.push_back('=');
+    out.push_back('=');
+  } else if (rem == 2) {
+    const std::uint32_t v =
+        (static_cast<std::uint32_t>(static_cast<unsigned char>(input[i]))
+         << 16U) |
+        (static_cast<std::uint32_t>(static_cast<unsigned char>(input[i + 1]))
+         << 8U);
+    out.push_back(kTable[(v >> 18U) & 0x3FU]);
+    out.push_back(kTable[(v >> 12U) & 0x3FU]);
+    out.push_back(kTable[(v >> 6U) & 0x3FU]);
+    out.push_back('=');
+  }
+  return out;
+}
+
+std::string RenderHtmlDocument(const SessionHeader& header,
+                               const std::vector<HistoryEntry>& entries,
+                               std::string_view leaf_id,
+                               std::string_view system_prompt) {
+  std::string session_data_json = "{\"header\":";
+  session_data_json += SerializeHeaderLine(header);
+  session_data_json += ",\"entries\":[";
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    if (i > 0) {
+      session_data_json.push_back(',');
+    }
+    session_data_json +=
+        SerializeEntryLine(entries[i].id, entries[i].parent_id,
+                           entries[i].timestamp, entries[i].record);
+  }
+  session_data_json += "],\"leafId\":";
+  if (leaf_id.empty()) {
+    session_data_json += "null";
+  } else {
+    AppendJsonString(session_data_json, leaf_id);
+  }
+  if (!system_prompt.empty()) {
+    session_data_json += ",\"systemPrompt\":";
+    AppendJsonString(session_data_json, system_prompt);
+  }
+  session_data_json.push_back('}');
+
+  std::string session_name;
+  for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+    if (const auto* info = std::get_if<SessionInfoRecord>(&it->record)) {
+      if (info->name.has_value()) {
+        session_name = SanitizeSessionName(*info->name);
+      }
+      break;
+    }
+  }
+
+  std::string html;
+  html.reserve(4096 + entries.size() * 256);
+  html +=
+      "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n"
+      "<meta charset=\"UTF-8\">\n"
+      "<meta name=\"viewport\" content=\"width=device-width, "
+      "initial-scale=1.0\">\n"
+      "<title>Pike Session - ";
+  html += EscapeHtml(session_name.empty() ? header.id : session_name);
+  html +=
+      "</title>\n"
+      "<style>\n"
+      "body{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"
+      "background:#18181e;color:#e6e6eb;margin:0;padding:24px;line-height:1.5;}"
+      "\n"
+      ".container{max-width:960px;margin:0 auto;}\n"
+      ".header{border-bottom:1px solid #333;padding-bottom:12px;"
+      "margin-bottom:20px;}\n"
+      ".meta{color:#9a9aa6;font-size:0.9em;}\n"
+      ".entry{background:#22222b;border:1px solid #323240;border-radius:6px;"
+      "padding:12px 16px;margin-bottom:12px;}\n"
+      ".role{font-weight:bold;color:#7cc7ff;margin-bottom:6px;}\n"
+      ".role-assistant{color:#8be9a8;}\n"
+      ".role-tool{color:#f2c97d;}\n"
+      ".role-bash{color:#d5a6ff;}\n"
+      ".role-summary{color:#ffb86c;}\n"
+      "pre{white-space:pre-wrap;word-break:break-word;margin:6px 0 0 0;}\n"
+      "</style>\n</head>\n<body>\n<div class=\"container\">\n<div "
+      "class=\"header\">\n<h1>";
+  html += EscapeHtml(session_name.empty() ? "Pike Session" : session_name);
+  html += "</h1>\n<div class=\"meta\">ID: ";
+  html += EscapeHtml(header.id);
+  if (!header.cwd.empty()) {
+    html += " &middot; CWD: ";
+    html += EscapeHtml(header.cwd);
+  }
+  if (!header.timestamp.empty()) {
+    html += " &middot; Created: ";
+    html += EscapeHtml(header.timestamp);
+  }
+  if (!header.parent_session.empty()) {
+    html += " &middot; Parent: ";
+    html += EscapeHtml(header.parent_session);
+  }
+  html += "</div>\n</div>\n";
+
+  for (const HistoryEntry& entry : entries) {
+    std::visit(
+        [&](const auto& rec) {
+          using T = std::decay_t<decltype(rec)>;
+          if constexpr (std::is_same_v<T, UserPromptRecord>) {
+            html += "<div class=\"entry\"><div class=\"role\">User</div><pre>";
+            html += EscapeHtml(rec.text);
+            html += "</pre></div>\n";
+          } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
+            html +=
+                "<div class=\"entry\"><div class=\"role "
+                "role-assistant\">Assistant";
+            if (!rec.model.empty()) {
+              html += " (" + EscapeHtml(rec.model) + ")";
+            }
+            if (rec.stop_reason == "aborted" || rec.stop_reason == "error") {
+              html += " [" + EscapeHtml(rec.stop_reason) + "]";
+            }
+            html += "</div>";
+            if (!rec.reasoning.empty()) {
+              html += "<details><summary>Thinking</summary><pre>";
+              html += EscapeHtml(rec.reasoning);
+              html += "</pre></details>";
+            }
+            if (!rec.text.empty()) {
+              html += "<pre>" + EscapeHtml(rec.text) + "</pre>";
+            }
+            for (const ToolCallRecord& call : rec.tool_calls) {
+              html += "<pre>toolCall: " + EscapeHtml(call.name) + "(" +
+                      EscapeHtml(call.arguments) + ")</pre>";
+            }
+            if (!rec.error_message.empty()) {
+              html += "<pre>Error: " + EscapeHtml(rec.error_message) + "</pre>";
+            }
+            html += "</div>\n";
+          } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
+            html +=
+                "<div class=\"entry\"><div class=\"role role-tool\">Tool: " +
+                EscapeHtml(rec.tool_name) +
+                (rec.success ? " (ok)" : " (error)") + "</div><pre>" +
+                EscapeHtml(rec.content) + "</pre></div>\n";
+          } else if constexpr (std::is_same_v<T, UserBashRecord>) {
+            html +=
+                "<div class=\"entry\"><div class=\"role role-bash\">Bash: " +
+                EscapeHtml(rec.command) + "</div><pre>" +
+                EscapeHtml(rec.output) + "</pre></div>\n";
+          } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
+            html +=
+                "<div class=\"entry\"><div class=\"role "
+                "role-summary\">Compaction Summary</div><pre>" +
+                EscapeHtml(rec.summary) + "</pre></div>\n";
+          } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
+            html +=
+                "<div class=\"entry\"><div class=\"role "
+                "role-summary\">Branch Summary</div><pre>" +
+                EscapeHtml(rec.summary) + "</pre></div>\n";
+          } else if constexpr (std::is_same_v<T, CustomMessageRecord>) {
+            if (rec.display) {
+              html += "<div class=\"entry\"><div class=\"role\">" +
+                      EscapeHtml(rec.custom_type) + "</div><pre>" +
+                      EscapeHtml(rec.content_text) + "</pre></div>\n";
+            }
+          } else if constexpr (std::is_same_v<T, SystemMessageRecord> ||
+                               std::is_same_v<T, ModelChangeRecord> ||
+                               std::is_same_v<T, ThinkingLevelChangeRecord> ||
+                               std::is_same_v<T, UsageRecord> ||
+                               std::is_same_v<T, ContextEditRecord> ||
+                               std::is_same_v<T, LabelRecord> ||
+                               std::is_same_v<T, SessionInfoRecord> ||
+                               std::is_same_v<T, CustomEntryRecord> ||
+                               std::is_same_v<T, UnknownEntryRecord>) {
+            // Metadata/state entries stay embedded in session-data payload.
+          } else {
+            static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+          }
+        },
+        entry.record);
+  }
+
+  html += "</div>\n<script id=\"session-data\" type=\"application/base64\">";
+  html += Base64Encode(session_data_json);
+  html += "</script>\n</body>\n</html>\n";
+  return html;
 }
 
 }  // namespace
 
+// ---- SessionDirectory public API -----------------------------------------
+
+Result<std::string> DefaultAgentDir() {
+  if (const char* env = std::getenv("PIKE_AGENT_DIR");
+      env != nullptr && env[0] != '\0') {
+    return NormalizePath(env);
+  }
+  if (const char* home = std::getenv("HOME");
+      home != nullptr && home[0] != '\0') {
+    return NormalizePath(std::string{home} + "/.pike/agent");
+  }
+  return Fail(ErrorCode::kInvalidArgument,
+              "cannot resolve Agent Directory: set PIKE_AGENT_DIR or HOME");
+}
+
+std::string EncodeSessionCwd(std::string_view cwd) {
+  std::string normalized;
+  std::string_view stripped = cwd;
+  if (cwd.find('\\') == std::string_view::npos &&
+      cwd.find(':') == std::string_view::npos) {
+    normalized = NormalizePath(cwd);
+    stripped = normalized;
+  }
+  while (!stripped.empty() &&
+         (stripped.front() == '/' || stripped.front() == '\\')) {
+    stripped.remove_prefix(1);
+  }
+  while (!stripped.empty() &&
+         (stripped.back() == '/' || stripped.back() == '\\')) {
+    stripped.remove_suffix(1);
+  }
+  std::string encoded = "--";
+  encoded.reserve(stripped.size() + 4);
+  for (const char c : stripped) {
+    encoded.push_back((c == '/' || c == '\\' || c == ':') ? '-' : c);
+  }
+  encoded += "--";
+  return encoded;
+}
+
+Result<std::string> DefaultSessionsRootDir(std::string_view agent_dir) {
+  std::string base;
+  if (!agent_dir.empty()) {
+    base = NormalizePath(agent_dir);
+  } else {
+    PIKE_ASSIGN_OR_RETURN(base, DefaultAgentDir());
+  }
+  return (std::filesystem::path{base} / "sessions").string();
+}
+
+Result<std::string> DefaultSessionDirForCwd(std::string_view cwd,
+                                            std::string_view agent_dir) {
+  const std::string resolved_cwd =
+      cwd.empty() ? CurrentWorkingDirectory() : NormalizePath(cwd);
+  if (resolved_cwd.empty()) {
+    return Fail(ErrorCode::kIoError,
+                "cannot resolve current working directory");
+  }
+  PIKE_ASSIGN_OR_RETURN(std::string sessions_root,
+                        DefaultSessionsRootDir(agent_dir));
+  return (std::filesystem::path{sessions_root} / EncodeSessionCwd(resolved_cwd))
+      .string();
+}
+
+Result<std::string> ResolveSessionDir(std::string_view explicit_session_dir,
+                                      std::string_view cwd) {
+  if (!explicit_session_dir.empty()) {
+    return NormalizePath(explicit_session_dir);
+  }
+  if (const char* env = std::getenv("PIKE_SESSION_DIR");
+      env != nullptr && env[0] != '\0') {
+    return NormalizePath(env);
+  }
+  return DefaultSessionDirForCwd(cwd);
+}
+
+bool IsValidSessionId(std::string_view id) noexcept {
+  if (id.empty()) {
+    return false;
+  }
+  if (!IsAsciiAlnum(id.front()) || !IsAsciiAlnum(id.back())) {
+    return false;
+  }
+  for (const char c : id) {
+    if (!IsAsciiAlnum(c) && c != '-' && c != '_' && c != '.') {
+      return false;
+    }
+  }
+  return true;
+}
+
+namespace {
+
+std::string ResolveCwdFilter(std::string_view dir, std::string_view cwd) {
+  if (cwd.empty()) {
+    return {};
+  }
+  const auto default_dir = DefaultSessionDirForCwd(cwd);
+  if (!default_dir.has_value() || !PathsEqual(dir, *default_dir)) {
+    return NormalizePath(cwd);
+  }
+  return {};
+}
+
+}  // namespace
+
+Result<std::vector<SessionSummary>> ListPersistedSessions(
+    std::string_view session_dir, std::string_view cwd) {
+  PIKE_ASSIGN_OR_RETURN(std::string dir, ResolveSessionDir(session_dir, cwd));
+  return ScanSessionDirectory(dir, ResolveCwdFilter(dir, cwd));
+}
+
+Result<std::vector<SessionSummary>> ListAllPersistedSessions(
+    std::string_view session_dir) {
+  if (!session_dir.empty()) {
+    return ScanSessionDirectory(NormalizePath(session_dir));
+  }
+  if (const char* env = std::getenv("PIKE_SESSION_DIR");
+      env != nullptr && env[0] != '\0') {
+    return ScanSessionDirectory(NormalizePath(env));
+  }
+  PIKE_ASSIGN_OR_RETURN(std::string root, DefaultSessionsRootDir());
+  std::vector<SessionSummary> all;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(root, ec) || ec) {
+    return all;
+  }
+  std::filesystem::directory_iterator it{
+      root, std::filesystem::directory_options::skip_permission_denied, ec};
+  if (ec) {
+    return all;
+  }
+  const std::filesystem::directory_iterator end{};
+  for (; it != end; it.increment(ec)) {
+    if (ec) {
+      ec.clear();
+      break;
+    }
+    std::error_code type_ec;
+    if (it->is_directory(type_ec) || it->is_symlink(type_ec)) {
+      auto sub = ScanSessionDirectory(it->path().string());
+      all.insert(all.end(), std::make_move_iterator(sub.begin()),
+                 std::make_move_iterator(sub.end()));
+    }
+  }
+  SortSummaries(all);
+  return all;
+}
+
+Result<std::optional<std::string>> FindSessionByExactId(
+    std::string_view session_id, std::string_view cwd,
+    std::string_view session_dir) {
+  PIKE_ASSIGN_OR_RETURN(std::string dir, ResolveSessionDir(session_dir, cwd));
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec) || ec) {
+    return std::optional<std::string>{std::nullopt};
+  }
+  const std::string filter_cwd = ResolveCwdFilter(dir, cwd);
+  std::filesystem::directory_iterator it{
+      dir, std::filesystem::directory_options::skip_permission_denied, ec};
+  if (ec) {
+    return std::optional<std::string>{std::nullopt};
+  }
+  const std::filesystem::directory_iterator end{};
+  for (; it != end; it.increment(ec)) {
+    if (ec) {
+      ec.clear();
+      break;
+    }
+    if (it->path().extension() != ".jsonl") {
+      continue;
+    }
+    const std::string candidate = it->path().string();
+    const auto header = ReadSessionHeaderFast(candidate);
+    if (!header.has_value() || header->id != session_id) {
+      continue;
+    }
+    if (!filter_cwd.empty() && !header->cwd.empty() &&
+        !PathsEqual(header->cwd, filter_cwd)) {
+      continue;
+    }
+    return std::optional<std::string>{candidate};
+  }
+  return std::optional<std::string>{std::nullopt};
+}
+
+Result<std::optional<std::string>> FindMostRecentSession(
+    std::string_view cwd, std::string_view session_dir) {
+  PIKE_ASSIGN_OR_RETURN(std::string dir, ResolveSessionDir(session_dir, cwd));
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec) || ec) {
+    return std::optional<std::string>{std::nullopt};
+  }
+  const std::string filter_cwd = ResolveCwdFilter(dir, cwd);
+  struct Candidate {
+    std::string path;
+    std::int64_t mtime_ms;
+  };
+  std::vector<Candidate> candidates;
+  std::filesystem::directory_iterator it{
+      dir, std::filesystem::directory_options::skip_permission_denied, ec};
+  if (ec) {
+    return std::optional<std::string>{std::nullopt};
+  }
+  const std::filesystem::directory_iterator end{};
+  for (; it != end; it.increment(ec)) {
+    if (ec) {
+      ec.clear();
+      break;
+    }
+    if (it->path().extension() != ".jsonl") {
+      continue;
+    }
+    const std::string p = it->path().string();
+    candidates.push_back(Candidate{.path = p, .mtime_ms = FileMtimeMs(p)});
+  }
+  std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate& a, const Candidate& b) {
+              if (a.mtime_ms != b.mtime_ms) {
+                return a.mtime_ms > b.mtime_ms;
+              }
+              return a.path > b.path;
+            });
+  for (const Candidate& cand : candidates) {
+    const auto header = ReadSessionHeaderFast(cand.path);
+    if (!header.has_value()) {
+      continue;
+    }
+    if (!filter_cwd.empty() && !header->cwd.empty() &&
+        !PathsEqual(header->cwd, filter_cwd)) {
+      continue;
+    }
+    return std::optional<std::string>{cand.path};
+  }
+  return std::optional<std::string>{std::nullopt};
+}
+
+Result<ResolvedSessionPath> ResolveSessionPath(std::string_view arg,
+                                               std::string_view cwd,
+                                               std::string_view session_dir) {
+  if (arg.empty()) {
+    return ResolvedSessionPath{.kind = ResolvedSessionPath::Kind::kNotFound};
+  }
+  const std::string effective_cwd =
+      cwd.empty() ? CurrentWorkingDirectory() : NormalizePath(cwd);
+
+  if (arg.find('/') != std::string_view::npos ||
+      arg.find('\\') != std::string_view::npos || arg.ends_with(".jsonl")) {
+    return ResolvedSessionPath{
+        .kind = ResolvedSessionPath::Kind::kPath,
+        .path = NormalizePath(arg, effective_cwd),
+    };
+  }
+
+  // Exact local match (header scan only).
+  if (auto exact = FindSessionByExactId(arg, effective_cwd, session_dir);
+      exact.has_value() && exact->has_value()) {
+    return ResolvedSessionPath{
+        .kind = ResolvedSessionPath::Kind::kLocal,
+        .path = **exact,
+        .cwd = effective_cwd,
+    };
+  }
+
+  // Prefix match in local directory.
+  if (auto local_sessions = ListPersistedSessions(session_dir, effective_cwd);
+      local_sessions.has_value()) {
+    for (const SessionSummary& s : *local_sessions) {
+      if (s.session_id.starts_with(arg)) {
+        return ResolvedSessionPath{
+            .kind = ResolvedSessionPath::Kind::kLocal,
+            .path = s.path,
+            .cwd = s.cwd,
+        };
+      }
+    }
+  }
+
+  // Global search across all project session directories.
+  if (auto all_sessions = ListAllPersistedSessions(session_dir);
+      all_sessions.has_value()) {
+    for (const SessionSummary& s : *all_sessions) {
+      if (s.session_id == arg) {
+        return ResolvedSessionPath{
+            .kind = ResolvedSessionPath::Kind::kGlobal,
+            .path = s.path,
+            .cwd = s.cwd,
+        };
+      }
+    }
+    for (const SessionSummary& s : *all_sessions) {
+      if (s.session_id.starts_with(arg)) {
+        return ResolvedSessionPath{
+            .kind = ResolvedSessionPath::Kind::kGlobal,
+            .path = s.path,
+            .cwd = s.cwd,
+        };
+      }
+    }
+  }
+
+  return ResolvedSessionPath{.kind = ResolvedSessionPath::Kind::kNotFound};
+}
+
+// ---- JournalWriter implementation ----------------------------------------
+
 struct JournalWriter::Impl {
-  sqlite3* db{nullptr};
-  std::string path{};
+  struct TrackedSession {
+    SessionHeader header{};
+    std::string file_path{};
+    bool flushed{false};
+    std::unordered_set<std::string> entry_ids{};
+    std::vector<StoredRecord> memory_records{};
+  };
+
+  std::string session_dir{};
+  std::string cwd{};
+  bool persisted{true};
+  std::unordered_map<std::string, TrackedSession> sessions{};
+
+  TrackedSession* FindTracked(std::string_view session_id) {
+    const auto it = sessions.find(std::string{session_id});
+    return it == sessions.end() ? nullptr : &it->second;
+  }
+
+  const TrackedSession* FindTracked(std::string_view session_id) const {
+    const auto it = sessions.find(std::string{session_id});
+    return it == sessions.end() ? nullptr : &it->second;
+  }
+
+  std::string MakeSessionFilePath(std::string_view session_id,
+                                  std::string_view iso_timestamp) const {
+    if (!persisted || session_dir.empty()) {
+      return {};
+    }
+    return (std::filesystem::path{session_dir} /
+            (FileTimestamp(iso_timestamp) + "_" + std::string{session_id} +
+             ".jsonl"))
+        .string();
+  }
 };
 
 JournalWriter::JournalWriter(std::unique_ptr<Impl> impl)
@@ -528,587 +2377,678 @@ JournalWriter::JournalWriter(std::unique_ptr<Impl> impl)
 
 JournalWriter::JournalWriter(JournalWriter&&) noexcept = default;
 JournalWriter& JournalWriter::operator=(JournalWriter&&) noexcept = default;
+JournalWriter::~JournalWriter() = default;
 
-JournalWriter::~JournalWriter() {
-  if (impl_ != nullptr && impl_->db != nullptr) {
-    sqlite3_wal_checkpoint_v2(impl_->db, nullptr, SQLITE_CHECKPOINT_TRUNCATE,
-                              nullptr, nullptr);
-    sqlite3_close_v2(impl_->db);
-    impl_->db = nullptr;
-  }
-}
-
-Result<JournalWriter> JournalWriter::Open(std::string_view db_path) {
-  if (db_path.empty()) {
+Result<JournalWriter> JournalWriter::Open(std::string_view session_dir,
+                                          std::string_view cwd) {
+  if (session_dir.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
-                "session database path must not be empty");
+                "session directory path must not be empty");
   }
-  std::string path{db_path};
-  if (path != ":memory:") {
-    PIKE_TRY(EnsureParentDirectory(path));
-  }
-
-  sqlite3* db = nullptr;
-  const int rc = sqlite3_open_v2(
-      path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
-  if (rc != SQLITE_OK) {
-    std::string message{"cannot open session database '"};
-    message += path;
-    message += "': ";
-    message += db != nullptr ? sqlite3_errmsg(db) : sqlite3_errstr(rc);
-    if (db != nullptr) {
-      sqlite3_close_v2(db);
-    }
-    return Fail(ErrorCode::kDatabaseError, std::move(message))
-        .WithSysOrHttpCode(rc);
-  }
-
-  sqlite3_busy_timeout(db, static_cast<int>(kBusyTimeoutMs));
-  sqlite3_extended_result_codes(db, 1);
-
-  const char* kSetupSql = R"sql(
-    PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = NORMAL;
-    PRAGMA foreign_keys = ON;
-    PRAGMA temp_store = MEMORY;
-    PRAGMA wal_autocheckpoint = 1000;
-    CREATE TABLE IF NOT EXISTS sessions (
-      id               TEXT PRIMARY KEY,
-      created_ms       INTEGER NOT NULL,
-      updated_ms       INTEGER NOT NULL,
-      active_record_id TEXT,
-      title            TEXT NOT NULL DEFAULT ''
-    );
-    CREATE TABLE IF NOT EXISTS records (
-      id           TEXT PRIMARY KEY,
-      session_id   TEXT NOT NULL,
-      parent_id    TEXT,
-      seq          INTEGER NOT NULL,
-      kind         TEXT NOT NULL,
-      created_ms   INTEGER NOT NULL,
-      payload_json TEXT NOT NULL,
-      UNIQUE(session_id, seq),
-      FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
-    );
-    CREATE INDEX IF NOT EXISTS idx_records_session_seq
-      ON records(session_id, seq);
-  )sql";
-  if (auto status = ExecSql(db, kSetupSql, "configure session database");
-      !status.has_value()) {
-    sqlite3_close_v2(db);
-    return std::unexpected(std::move(status).error());
-  }
-
-  auto mode = QueryJournalMode(db);
-  if (!mode.has_value()) {
-    sqlite3_close_v2(db);
-    return std::unexpected(std::move(mode).error());
-  }
-  if (*mode != "wal") {
-    sqlite3_close_v2(db);
-    return Fail(ErrorCode::kDatabaseError,
-                "session journal did not enter WAL mode (got '" + *mode + "')");
-  }
-
   auto impl = std::make_unique<Impl>();
-  impl->db = db;
-  impl->path = std::move(path);
+  impl->session_dir = NormalizePath(session_dir);
+  impl->cwd = cwd.empty() ? CurrentWorkingDirectory() : NormalizePath(cwd);
+  impl->persisted = true;
   return JournalWriter{std::move(impl)};
 }
 
-Result<std::string> JournalWriter::CreateSession(std::string_view title) {
-  const std::string id = detail::GenerateId("s-");
-  const std::int64_t now = NowMs();
-  const std::string normalized = NormalizeTitle(title);
+JournalWriter JournalWriter::InMemory(std::string_view cwd) {
+  auto impl = std::make_unique<Impl>();
+  impl->cwd = cwd.empty() ? CurrentWorkingDirectory() : NormalizePath(cwd);
+  impl->persisted = false;
+  return JournalWriter{std::move(impl)};
+}
 
-  PIKE_ASSIGN_OR_RETURN(auto txn, ImmediateTransaction::Begin(impl_->db));
-  PIKE_ASSIGN_OR_RETURN(Statement stmt,
-                        Prepare(impl_->db,
-                                "INSERT INTO sessions"
-                                "(id, created_ms, updated_ms, active_record_id,"
-                                " title) VALUES(?, ?, ?, NULL, ?);",
-                                "insert session"));
-  PIKE_TRY(BindText(stmt.get(), 1, id, "insert session"));
-  sqlite3_bind_int64(stmt.get(), 2, now);
-  sqlite3_bind_int64(stmt.get(), 3, now);
-  PIKE_TRY(BindText(stmt.get(), 4, normalized, "insert session"));
-  const int rc = sqlite3_step(stmt.get());
-  if (rc != SQLITE_DONE) {
-    return std::unexpected(DbError(impl_->db, "insert session", rc));
+Result<std::string> JournalWriter::CreateSession(
+    std::string_view title, std::string_view session_id,
+    std::string_view parent_session) {
+  std::string id;
+  if (!session_id.empty()) {
+    if (!IsValidSessionId(session_id)) {
+      return Fail(
+          ErrorCode::kInvalidArgument,
+          "Session id must be non-empty, contain only alphanumeric characters, "
+          "'-', '_', and '.', and start and end with an alphanumeric "
+          "character");
+    }
+    id = std::string{session_id};
+  } else {
+    id = detail::GenerateSessionId();
   }
-  PIKE_TRY(txn.Commit());
+
+  if (impl_->FindTracked(id) != nullptr) {
+    return Fail(ErrorCode::kAlreadyExists,
+                "session '" + id + "' already exists");
+  }
+
+  const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
+  SessionHeader header{
+      .version = 3,
+      .id = id,
+      .timestamp = ts,
+      .cwd = impl_->cwd,
+      .parent_session = std::string{parent_session},
+  };
+
+  Impl::TrackedSession tracked;
+  tracked.header = header;
+  tracked.file_path = impl_->MakeSessionFilePath(id, ts);
+  tracked.flushed = false;
+
+  const std::string sanitized_name = SanitizeSessionName(title);
+  std::string initial_payload = SerializeHeaderLine(header) + "\n";
+
+  if (!sanitized_name.empty()) {
+    const std::string info_id = AllocateShortId(tracked.entry_ids);
+    tracked.entry_ids.insert(info_id);
+    const ConversationRecord info_rec{
+        SessionInfoRecord{.name = sanitized_name}};
+    initial_payload += SerializeEntryLine(info_id, "", ts, info_rec);
+    initial_payload.push_back('\n');
+    if (!impl_->persisted) {
+      tracked.memory_records.push_back(StoredRecord{
+          .id = info_id,
+          .parent_id = {},
+          .seq = 1,
+          .created_ms = detail::ParseIsoTimestampMs(ts).value_or(0),
+          .timestamp = ts,
+          .record = info_rec,
+      });
+    }
+  }
+
+  if (impl_->persisted) {
+    PIKE_TRY(WriteNewFileExclusive(tracked.file_path, initial_payload));
+    tracked.flushed = true;
+  }
+
+  impl_->sessions.emplace(id, std::move(tracked));
   return id;
 }
 
 Result<std::string> JournalWriter::CreateSessionWithRecord(
-    std::string_view session_id, std::string_view title,
-    const ConversationRecord& record) {
+    std::string_view session_id, std::string_view explicit_name,
+    const ConversationRecord& record, std::string_view parent_session,
+    std::string_view explicit_file_path) {
   if (session_id.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
   }
-  PIKE_ASSIGN_OR_RETURN(std::string payload, SerializeRecord(record));
-  const std::string record_id = detail::GenerateId("r-");
-  const std::int64_t now = NowMs();
-  std::string normalized = NormalizeTitle(title);
-  if (normalized.empty()) {
-    normalized = TitleForRecord(record);
+  if (!IsValidSessionId(session_id)) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "invalid session id '" + std::string{session_id} + "'");
   }
-  sqlite3* db = impl_->db;
 
-  PIKE_ASSIGN_OR_RETURN(auto txn, ImmediateTransaction::Begin(db));
+  Impl::TrackedSession* existing = impl_->FindTracked(session_id);
+  if (existing != nullptr && existing->flushed) {
+    return Fail(ErrorCode::kAlreadyExists,
+                "session '" + std::string{session_id} + "' already exists");
+  }
 
-  {
-    PIKE_ASSIGN_OR_RETURN(
-        Statement insert,
-        Prepare(db,
-                "INSERT INTO sessions"
-                "(id, created_ms, updated_ms, active_record_id, title)"
-                " VALUES(?, ?, ?, NULL, ?);",
-                "insert session"));
-    PIKE_TRY(BindText(insert.get(), 1, session_id, "insert session"));
-    sqlite3_bind_int64(insert.get(), 2, now);
-    sqlite3_bind_int64(insert.get(), 3, now);
-    PIKE_TRY(BindText(insert.get(), 4, normalized, "insert session"));
-    const int rc = sqlite3_step(insert.get());
-    if (rc != SQLITE_DONE) {
-      if ((rc & 0xFF) == SQLITE_CONSTRAINT) {
-        return Fail(ErrorCode::kAlreadyExists,
-                    "session '" + std::string{session_id} + "' already exists");
-      }
-      return std::unexpected(DbError(db, "insert session", rc));
+  const std::int64_t now_ms = detail::NowMs();
+  const std::string ts = detail::FormatIsoTimestampMs(now_ms);
+  SessionHeader header{
+      .version = 3,
+      .id = std::string{session_id},
+      .timestamp = ts,
+      .cwd = impl_->cwd,
+      .parent_session = std::string{parent_session},
+  };
+
+  Impl::TrackedSession tracked;
+  tracked.header = header;
+  if (impl_->persisted) {
+    tracked.file_path = explicit_file_path.empty()
+                            ? impl_->MakeSessionFilePath(session_id, ts)
+                            : NormalizePath(explicit_file_path);
+  }
+
+  std::string payload = SerializeHeaderLine(header) + "\n";
+  std::string parent_id;
+  std::int64_t seq = 0;
+
+  const std::string sanitized_name = SanitizeSessionName(explicit_name);
+  if (!sanitized_name.empty()) {
+    const std::string info_id = AllocateShortId(tracked.entry_ids);
+    tracked.entry_ids.insert(info_id);
+    const ConversationRecord info_rec{
+        SessionInfoRecord{.name = sanitized_name}};
+    payload += SerializeEntryLine(info_id, "", ts, info_rec);
+    payload.push_back('\n');
+    parent_id = info_id;
+    ++seq;
+    if (!impl_->persisted) {
+      tracked.memory_records.push_back(StoredRecord{
+          .id = info_id,
+          .parent_id = {},
+          .seq = seq,
+          .created_ms = now_ms,
+          .timestamp = ts,
+          .record = info_rec,
+      });
     }
   }
 
-  {
-    PIKE_ASSIGN_OR_RETURN(
-        Statement insert,
-        Prepare(db,
-                "INSERT INTO records"
-                "(id, session_id, parent_id, seq, kind, created_ms,"
-                " payload_json) VALUES(?, ?, NULL, 1, ?, ?, ?);",
-                "insert first conversation record"));
-    PIKE_TRY(BindText(insert.get(), 1, record_id,
-                      "insert first conversation record"));
-    PIKE_TRY(BindText(insert.get(), 2, session_id,
-                      "insert first conversation record"));
-    PIKE_TRY(BindText(insert.get(), 3, ConversationRecordKind(record),
-                      "insert first conversation record"));
-    sqlite3_bind_int64(insert.get(), 4, now);
-    PIKE_TRY(
-        BindText(insert.get(), 5, payload, "insert first conversation record"));
-    const int rc = sqlite3_step(insert.get());
-    if (rc != SQLITE_DONE) {
-      return std::unexpected(
-          DbError(db, "insert first conversation record", rc));
+  const std::string record_id = AllocateShortId(tracked.entry_ids);
+  tracked.entry_ids.insert(record_id);
+  payload += SerializeEntryLine(record_id, parent_id, ts, record);
+  payload.push_back('\n');
+  ++seq;
+
+  if (impl_->persisted) {
+    // Explicit empty file path (e.g., --session /tmp/new.jsonl) may already
+    // exist as 0 bytes; otherwise enforce O_EXCL.
+    std::error_code ec;
+    const bool empty_existing =
+        !explicit_file_path.empty() &&
+        std::filesystem::exists(tracked.file_path, ec) && !ec &&
+        std::filesystem::file_size(tracked.file_path, ec) == 0 && !ec;
+    if (empty_existing) {
+      PIKE_TRY(WriteFileTruncate(tracked.file_path, payload));
+    } else {
+      PIKE_TRY(WriteNewFileExclusive(tracked.file_path, payload));
     }
+    tracked.flushed = true;
+  } else {
+    tracked.memory_records.push_back(StoredRecord{
+        .id = record_id,
+        .parent_id = parent_id,
+        .seq = seq,
+        .created_ms = now_ms,
+        .timestamp = ts,
+        .record = record,
+    });
   }
 
-  {
-    PIKE_ASSIGN_OR_RETURN(
-        Statement update,
-        Prepare(db,
-                "UPDATE sessions SET updated_ms = ?, active_record_id = ?"
-                " WHERE id = ?;",
-                "advance session cursor"));
-    sqlite3_bind_int64(update.get(), 1, now);
-    PIKE_TRY(BindText(update.get(), 2, record_id, "advance session cursor"));
-    PIKE_TRY(BindText(update.get(), 3, session_id, "advance session cursor"));
-    const int rc = sqlite3_step(update.get());
-    if (rc != SQLITE_DONE) {
-      return std::unexpected(DbError(db, "advance session cursor", rc));
-    }
-  }
-
-  PIKE_TRY(txn.Commit());
+  impl_->sessions.insert_or_assign(std::string{session_id}, std::move(tracked));
   return record_id;
 }
 
 Result<std::string> JournalWriter::Append(std::string_view session_id,
                                           std::string_view parent_record_id,
-                                          const ConversationRecord& record) {
+                                          const ConversationRecord& record,
+                                          std::string_view explicit_id,
+                                          std::string_view timestamp_override) {
   if (session_id.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
   }
-  PIKE_ASSIGN_OR_RETURN(std::string payload, SerializeRecord(record));
-  const std::string id = detail::GenerateId("r-");
-  const std::int64_t now = NowMs();
-  const std::string title = TitleForRecord(record);
-  sqlite3* db = impl_->db;
 
-  PIKE_ASSIGN_OR_RETURN(auto txn, ImmediateTransaction::Begin(db));
-
-  {
-    PIKE_ASSIGN_OR_RETURN(Statement session_stmt,
-                          Prepare(db, "SELECT 1 FROM sessions WHERE id = ?;",
-                                  "find session for append"));
-    PIKE_TRY(
-        BindText(session_stmt.get(), 1, session_id, "find session for append"));
-    if (sqlite3_step(session_stmt.get()) != SQLITE_ROW) {
-      return Fail(ErrorCode::kNotFound,
-                  "session '" + std::string{session_id} + "' does not exist");
+  Impl::TrackedSession* tracked = impl_->FindTracked(session_id);
+  if (tracked == nullptr && impl_->persisted) {
+    // Allow appending to an existing session on disk opened in another writer.
+    auto found = FindSessionByExactId(session_id, {}, impl_->session_dir);
+    if (found.has_value() && found->has_value()) {
+      PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap, LoadSessionFile(**found));
+      PIKE_TRY(RegisterLoadedSession(snap.header, **found, snap.records, true));
+      tracked = impl_->FindTracked(session_id);
     }
   }
-
-  if (!parent_record_id.empty()) {
-    PIKE_ASSIGN_OR_RETURN(
-        Statement parent_stmt,
-        Prepare(db, "SELECT 1 FROM records WHERE id = ? AND session_id = ?;",
-                "find parent record"));
-    PIKE_TRY(
-        BindText(parent_stmt.get(), 1, parent_record_id, "find parent record"));
-    PIKE_TRY(BindText(parent_stmt.get(), 2, session_id, "find parent record"));
-    if (sqlite3_step(parent_stmt.get()) != SQLITE_ROW) {
-      return Fail(ErrorCode::kNotFound, "parent record '" +
-                                            std::string{parent_record_id} +
-                                            "' is not part of session '" +
-                                            std::string{session_id} + "'");
-    }
+  if (tracked == nullptr) {
+    return Fail(ErrorCode::kNotFound,
+                "session '" + std::string{session_id} + "' does not exist");
   }
 
-  std::int64_t next_seq = 1;
-  {
-    PIKE_ASSIGN_OR_RETURN(
-        Statement seq_stmt,
-        Prepare(db,
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM records "
-                "WHERE session_id = ?;",
-                "allocate record sequence"));
-    PIKE_TRY(
-        BindText(seq_stmt.get(), 1, session_id, "allocate record sequence"));
-    const int rc = sqlite3_step(seq_stmt.get());
-    if (rc != SQLITE_ROW) {
-      return std::unexpected(DbError(db, "allocate record sequence", rc));
-    }
-    next_seq = sqlite3_column_int64(seq_stmt.get(), 0);
+  if (!parent_record_id.empty() &&
+      !tracked->entry_ids.contains(std::string{parent_record_id})) {
+    return Fail(ErrorCode::kNotFound, "parent record '" +
+                                          std::string{parent_record_id} +
+                                          "' is not part of session '" +
+                                          std::string{session_id} + "'");
   }
 
-  {
-    PIKE_ASSIGN_OR_RETURN(
-        Statement insert,
-        Prepare(db,
-                "INSERT INTO records"
-                "(id, session_id, parent_id, seq, kind, created_ms,"
-                " payload_json) VALUES(?, ?, ?, ?, ?, ?, ?);",
-                "insert conversation record"));
-    PIKE_TRY(BindText(insert.get(), 1, id, "insert conversation record"));
-    PIKE_TRY(
-        BindText(insert.get(), 2, session_id, "insert conversation record"));
-    if (parent_record_id.empty()) {
-      sqlite3_bind_null(insert.get(), 3);
+  const std::string id = explicit_id.empty()
+                             ? AllocateShortId(tracked->entry_ids)
+                             : std::string{explicit_id};
+  const std::int64_t now_ms = detail::NowMs();
+  const std::string ts = timestamp_override.empty()
+                             ? detail::FormatIsoTimestampMs(now_ms)
+                             : std::string{timestamp_override};
+  const std::string line = SerializeEntryLine(id, parent_record_id, ts, record);
+
+  if (impl_->persisted) {
+    if (!tracked->flushed) {
+      std::string initial = SerializeHeaderLine(tracked->header) + "\n";
+      initial += line;
+      initial.push_back('\n');
+      PIKE_TRY(WriteNewFileExclusive(tracked->file_path, initial));
+      tracked->flushed = true;
     } else {
-      PIKE_TRY(BindText(insert.get(), 3, parent_record_id,
-                        "insert conversation record"));
+      PIKE_TRY(AppendLineToFile(tracked->file_path, line));
     }
-    sqlite3_bind_int64(insert.get(), 4, next_seq);
-    PIKE_TRY(BindText(insert.get(), 5, ConversationRecordKind(record),
-                      "insert conversation record"));
-    sqlite3_bind_int64(insert.get(), 6, now);
-    PIKE_TRY(BindText(insert.get(), 7, payload, "insert conversation record"));
-    const int rc = sqlite3_step(insert.get());
-    if (rc != SQLITE_DONE) {
-      return std::unexpected(DbError(db, "insert conversation record", rc));
-    }
+  } else {
+    tracked->memory_records.push_back(StoredRecord{
+        .id = id,
+        .parent_id = std::string{parent_record_id},
+        .seq = static_cast<std::int64_t>(tracked->memory_records.size() + 1),
+        .created_ms = detail::ParseIsoTimestampMs(ts).value_or(now_ms),
+        .timestamp = ts,
+        .record = record,
+    });
   }
 
-  {
-    PIKE_ASSIGN_OR_RETURN(
-        Statement update,
-        Prepare(db,
-                "UPDATE sessions SET updated_ms = ?, active_record_id = ?,"
-                " title = CASE WHEN title = '' THEN ? ELSE title END"
-                " WHERE id = ?;",
-                "advance session cursor"));
-    sqlite3_bind_int64(update.get(), 1, now);
-    PIKE_TRY(BindText(update.get(), 2, id, "advance session cursor"));
-    PIKE_TRY(BindText(update.get(), 3, title, "advance session cursor"));
-    PIKE_TRY(BindText(update.get(), 4, session_id, "advance session cursor"));
-    const int rc = sqlite3_step(update.get());
-    if (rc != SQLITE_DONE) {
-      return std::unexpected(DbError(db, "advance session cursor", rc));
-    }
-    if (sqlite3_changes(db) == 0) {
-      return Fail(ErrorCode::kNotFound,
-                  "session '" + std::string{session_id} + "' does not exist");
-    }
-  }
-
-  PIKE_TRY(txn.Commit());
+  tracked->entry_ids.insert(id);
   return id;
 }
 
 Status JournalWriter::SetActiveCursor(std::string_view session_id,
                                       std::string_view record_id) {
-  if (session_id.empty() || record_id.empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "session id and record id must not be empty");
+  if (session_id.empty()) {
+    return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
   }
-  sqlite3* db = impl_->db;
-  PIKE_ASSIGN_OR_RETURN(auto txn, ImmediateTransaction::Begin(db));
-
-  {
-    PIKE_ASSIGN_OR_RETURN(
-        Statement find,
-        Prepare(db, "SELECT 1 FROM records WHERE id = ? AND session_id = ?;",
-                "find active record"));
-    PIKE_TRY(BindText(find.get(), 1, record_id, "find active record"));
-    PIKE_TRY(BindText(find.get(), 2, session_id, "find active record"));
-    if (sqlite3_step(find.get()) != SQLITE_ROW) {
-      return Fail(ErrorCode::kNotFound, "record '" + std::string{record_id} +
-                                            "' is not part of session '" +
-                                            std::string{session_id} + "'");
+  Impl::TrackedSession* tracked = impl_->FindTracked(session_id);
+  if (tracked == nullptr && impl_->persisted) {
+    auto found = FindSessionByExactId(session_id, {}, impl_->session_dir);
+    if (found.has_value() && found->has_value()) {
+      PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap, LoadSessionFile(**found));
+      PIKE_TRY(RegisterLoadedSession(snap.header, **found, snap.records, true));
+      tracked = impl_->FindTracked(session_id);
     }
   }
-
-  PIKE_ASSIGN_OR_RETURN(
-      Statement update,
-      Prepare(db,
-              "UPDATE sessions SET active_record_id = ?, updated_ms = ?"
-              " WHERE id = ?;",
-              "move session cursor"));
-  PIKE_TRY(BindText(update.get(), 1, record_id, "move session cursor"));
-  sqlite3_bind_int64(update.get(), 2, NowMs());
-  PIKE_TRY(BindText(update.get(), 3, session_id, "move session cursor"));
-  const int rc = sqlite3_step(update.get());
-  if (rc != SQLITE_DONE) {
-    return std::unexpected(DbError(db, "move session cursor", rc));
-  }
-  if (sqlite3_changes(db) == 0) {
+  if (tracked == nullptr) {
     return Fail(ErrorCode::kNotFound,
                 "session '" + std::string{session_id} + "' does not exist");
   }
-  PIKE_TRY(txn.Commit());
+  if (!record_id.empty() &&
+      !tracked->entry_ids.contains(std::string{record_id})) {
+    return Fail(ErrorCode::kNotFound, "record '" + std::string{record_id} +
+                                          "' is not part of session '" +
+                                          std::string{session_id} + "'");
+  }
   return Ok();
 }
 
 Result<std::vector<SessionSummary>> JournalWriter::ListSessions() const {
-  return QuerySessionSummaries(impl_->db);
+  if (!impl_->persisted) {
+    std::vector<SessionSummary> out;
+    for (const auto& [id, tracked] : impl_->sessions) {
+      SessionSummary s;
+      s.session_id = id;
+      s.cwd = tracked.header.cwd;
+      s.parent_session_path = tracked.header.parent_session;
+      s.created_ms =
+          detail::ParseIsoTimestampMs(tracked.header.timestamp).value_or(0);
+      s.updated_ms = s.created_ms;
+      s.record_count = tracked.memory_records.size();
+      if (!tracked.memory_records.empty()) {
+        s.active_record_id = tracked.memory_records.back().id;
+      }
+      out.push_back(std::move(s));
+    }
+    SortSummaries(out);
+    return out;
+  }
+  return ScanSessionDirectory(impl_->session_dir);
+}
+
+Result<SessionSnapshot> JournalWriter::LoadSessionFile(
+    std::string_view file_path) const {
+  const std::string resolved = NormalizePath(file_path, impl_->cwd);
+  PIKE_ASSIGN_OR_RETURN(std::string content, ReadEntireFile(resolved));
+  return ParseSessionFileContent(resolved, content);
 }
 
 Result<SessionSnapshot> JournalWriter::LoadSession(
-    std::string_view session_id) const {
-  if (session_id.empty()) {
+    std::string_view session_id_or_path) const {
+  if (session_id_or_path.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
   }
-  sqlite3* db = impl_->db;
-  SessionSnapshot snapshot;
-
-  {
-    PIKE_ASSIGN_OR_RETURN(
-        Statement stmt,
-        Prepare(db,
-                "SELECT id, created_ms, updated_ms, active_record_id, title"
-                " FROM sessions WHERE id = ?;",
-                "load session"));
-    PIKE_TRY(BindText(stmt.get(), 1, session_id, "load session"));
-    const int rc = sqlite3_step(stmt.get());
-    if (rc == SQLITE_DONE) {
-      return Fail(ErrorCode::kNotFound,
-                  "session '" + std::string{session_id} + "' does not exist");
-    }
-    if (rc != SQLITE_ROW) {
-      return std::unexpected(DbError(db, "load session", rc));
-    }
-    snapshot.summary.session_id = ColumnText(stmt.get(), 0);
-    snapshot.summary.created_ms = sqlite3_column_int64(stmt.get(), 1);
-    snapshot.summary.updated_ms = sqlite3_column_int64(stmt.get(), 2);
-    snapshot.summary.active_record_id = ColumnText(stmt.get(), 3);
-    snapshot.summary.title = ColumnText(stmt.get(), 4);
+  // If it looks like a file path, load directly from disk (supported even in
+  // read-only / InMemory mode so fixtures and imports load without writing).
+  if (session_id_or_path.find('/') != std::string_view::npos ||
+      session_id_or_path.find('\\') != std::string_view::npos ||
+      session_id_or_path.ends_with(".jsonl")) {
+    return LoadSessionFile(session_id_or_path);
   }
 
-  {
-    PIKE_ASSIGN_OR_RETURN(
-        Statement stmt,
-        Prepare(db,
-                "SELECT id, parent_id, seq, created_ms, payload_json"
-                " FROM records WHERE session_id = ? ORDER BY seq ASC;",
-                "load session records"));
-    PIKE_TRY(BindText(stmt.get(), 1, session_id, "load session records"));
-    for (;;) {
-      const int rc = sqlite3_step(stmt.get());
-      if (rc == SQLITE_DONE) {
-        break;
-      }
-      if (rc != SQLITE_ROW) {
-        return std::unexpected(DbError(db, "load session records", rc));
-      }
-      StoredRecord stored;
-      stored.id = ColumnText(stmt.get(), 0);
-      stored.parent_id = ColumnText(stmt.get(), 1);
-      stored.seq = sqlite3_column_int64(stmt.get(), 2);
-      stored.created_ms = sqlite3_column_int64(stmt.get(), 3);
-      const std::string payload = ColumnText(stmt.get(), 4);
-      PIKE_ASSIGN_OR_RETURN(ConversationRecord record,
-                            DeserializeRecord(payload));
-      stored.record = std::move(record);
-      snapshot.records.push_back(std::move(stored));
+  if (!impl_->persisted) {
+    const auto* tracked = impl_->FindTracked(session_id_or_path);
+    if (tracked == nullptr) {
+      return Fail(
+          ErrorCode::kNotFound,
+          "session '" + std::string{session_id_or_path} + "' does not exist");
+    }
+    SessionSnapshot snap;
+    snap.header = tracked->header;
+    snap.records = tracked->memory_records;
+    snap.summary.session_id = tracked->header.id;
+    snap.summary.cwd = tracked->header.cwd;
+    snap.summary.record_count = snap.records.size();
+    if (!snap.records.empty()) {
+      snap.summary.active_record_id = snap.records.back().id;
+    }
+    return snap;
+  }
+
+  if (const auto* tracked = impl_->FindTracked(session_id_or_path);
+      tracked != nullptr && !tracked->file_path.empty()) {
+    return LoadSessionFile(tracked->file_path);
+  }
+
+  auto found = FindSessionByExactId(session_id_or_path, {}, impl_->session_dir);
+  if (found.has_value() && found->has_value()) {
+    return LoadSessionFile(**found);
+  }
+
+  // Prefix match fallback inside session_dir.
+  for (const SessionSummary& s : ScanSessionDirectory(impl_->session_dir)) {
+    if (s.session_id.starts_with(session_id_or_path)) {
+      return LoadSessionFile(s.path);
     }
   }
 
-  snapshot.summary.record_count = snapshot.records.size();
+  return Fail(
+      ErrorCode::kNotFound,
+      "session '" + std::string{session_id_or_path} + "' does not exist");
+}
 
-  // Validate the persisted tree shape: every parent must exist in this
-  // session, the active cursor must reference a stored record, and the parent
-  // links must form a forest (no cycles).
-  std::unordered_map<std::string, const StoredRecord*> by_id;
-  by_id.reserve(snapshot.records.size());
-  for (const StoredRecord& stored : snapshot.records) {
-    by_id.emplace(stored.id, &stored);
+Result<std::string> JournalWriter::ForkSessionFile(
+    std::string_view source_file, std::string_view target_cwd,
+    std::string_view new_session_id) const {
+  if (!impl_->persisted) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot fork a session file in --no-session mode");
   }
-  for (const StoredRecord& stored : snapshot.records) {
-    if (!stored.parent_id.empty() && !by_id.contains(stored.parent_id)) {
-      return Fail(ErrorCode::kDatabaseError,
-                  "record '" + stored.id + "' references missing parent '" +
-                      stored.parent_id + "'");
+  const std::string resolved_source = NormalizePath(source_file, impl_->cwd);
+  PIKE_ASSIGN_OR_RETURN(std::string raw, ReadEntireFile(resolved_source));
+  // Validate source file cleanly first.
+  PIKE_ASSIGN_OR_RETURN(SessionSnapshot parsed,
+                        ParseSessionFileContent(resolved_source, raw));
+
+  std::string id;
+  if (!new_session_id.empty()) {
+    if (!IsValidSessionId(new_session_id)) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "invalid session id '" + std::string{new_session_id} + "'");
     }
+    id = std::string{new_session_id};
+  } else {
+    id = detail::GenerateSessionId();
   }
-  std::unordered_set<std::string> validated;
-  validated.reserve(snapshot.records.size());
-  for (const StoredRecord& stored : snapshot.records) {
-    if (validated.contains(stored.id)) {
+
+  const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
+  const std::string effective_cwd =
+      target_cwd.empty() ? impl_->cwd : NormalizePath(target_cwd);
+  SessionHeader new_header{
+      .version = 3,
+      .id = id,
+      .timestamp = ts,
+      .cwd = effective_cwd,
+      .parent_session = resolved_source,
+  };
+  const std::string dest_path = impl_->MakeSessionFilePath(id, ts);
+
+  std::string out = SerializeHeaderLine(new_header) + "\n";
+  for (const StoredRecord& rec : parsed.records) {
+    out += SerializeEntryLine(rec.id, rec.parent_id, rec.timestamp, rec.record);
+    out.push_back('\n');
+  }
+  PIKE_TRY(WriteNewFileExclusive(dest_path, out));
+  return dest_path;
+}
+
+Result<std::string> JournalWriter::CreateBranchedSessionFile(
+    const SessionHeader& source_header, std::string_view source_file,
+    const std::vector<HistoryEntry>& branch_entries,
+    const std::unordered_map<std::string, std::pair<std::string, std::string>>&
+        resolved_labels,
+    std::string_view new_session_id) const {
+  std::string id;
+  if (!new_session_id.empty()) {
+    if (!IsValidSessionId(new_session_id)) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "invalid session id '" + std::string{new_session_id} + "'");
+    }
+    id = std::string{new_session_id};
+  } else {
+    id = detail::GenerateSessionId();
+  }
+  const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
+
+  // Strip inline LabelRecords from the path and re-chain parentIds (matching
+  // pi's createBranchedSession).
+  std::vector<HistoryEntry> re_chained;
+  std::unordered_map<std::string, std::string> replacement_by_label_id;
+  std::vector<std::string> pending_label_ids;
+  std::string path_parent_id;
+  std::unordered_set<std::string> path_ids;
+
+  for (const HistoryEntry& entry : branch_entries) {
+    if (std::holds_alternative<LabelRecord>(entry.record)) {
+      pending_label_ids.push_back(entry.id);
       continue;
     }
-    std::unordered_set<std::string> path;
-    std::vector<std::string> path_ids;
-    const StoredRecord* node = &stored;
-    while (node != nullptr && !validated.contains(node->id)) {
-      if (!path.insert(node->id).second) {
-        return Fail(ErrorCode::kDatabaseError,
-                    "session '" + snapshot.summary.session_id +
-                        "' contains a parent cycle involving record '" +
-                        node->id + "'");
+    for (const std::string& label_id : pending_label_ids) {
+      replacement_by_label_id.emplace(label_id, entry.id);
+    }
+    pending_label_ids.clear();
+
+    HistoryEntry copy = entry;
+    copy.parent_id = path_parent_id;
+    if (auto* comp = std::get_if<CompactionBoundaryRecord>(&copy.record)) {
+      if (comp->first_kept_record_id != copy.id) {
+        if (const auto it =
+                replacement_by_label_id.find(comp->first_kept_record_id);
+            it != replacement_by_label_id.end()) {
+          comp->first_kept_record_id = it->second;
+        }
       }
-      path_ids.push_back(node->id);
-      if (node->parent_id.empty()) {
-        break;
-      }
-      const auto parent = by_id.find(node->parent_id);
-      if (parent == by_id.end()) {
-        break;  // Already reported as a missing parent above.
-      }
-      node = parent->second;
     }
-    validated.insert(path_ids.begin(), path_ids.end());
+    path_parent_id = copy.id;
+    path_ids.insert(copy.id);
+    re_chained.push_back(std::move(copy));
   }
-  if (!snapshot.summary.active_record_id.empty() &&
-      !by_id.contains(snapshot.summary.active_record_id)) {
-    return Fail(ErrorCode::kDatabaseError,
-                "session '" + snapshot.summary.session_id +
-                    "' active cursor references a missing record");
+
+  // Re-emit resolved labels for retained entries at the end of the branch.
+  std::string tail_parent =
+      re_chained.empty() ? std::string{} : re_chained.back().id;
+  for (const auto& [target_id, label_pair] : resolved_labels) {
+    if (!path_ids.contains(target_id)) {
+      continue;
+    }
+    const std::string label_id = AllocateShortId(path_ids);
+    path_ids.insert(label_id);
+    re_chained.push_back(HistoryEntry{
+        .id = label_id,
+        .parent_id = tail_parent,
+        .timestamp = label_pair.second.empty() ? ts : label_pair.second,
+        .record =
+            LabelRecord{.target_id = target_id, .label = label_pair.first},
+    });
+    tail_parent = label_id;
   }
-  return snapshot;
+
+  SessionHeader new_header{
+      .version = 3,
+      .id = id,
+      .timestamp = ts,
+      .cwd = source_header.cwd.empty() ? impl_->cwd : source_header.cwd,
+      .parent_session =
+          impl_->persisted ? std::string{source_file} : std::string{},
+  };
+
+  if (!impl_->persisted) {
+    return std::string{};
+  }
+
+  const std::string dest_path = impl_->MakeSessionFilePath(id, ts);
+  std::string out = SerializeHeaderLine(new_header) + "\n";
+  for (const HistoryEntry& entry : re_chained) {
+    out += SerializeEntryLine(entry.id, entry.parent_id, entry.timestamp,
+                              entry.record);
+    out.push_back('\n');
+  }
+  PIKE_TRY(WriteNewFileExclusive(dest_path, out));
+  return dest_path;
 }
 
-Result<std::string> JournalWriter::JournalMode() const {
-  return QueryJournalMode(impl_->db);
-}
-
-std::string_view JournalWriter::path() const noexcept { return impl_->path; }
-
-struct JournalReader::Impl {
-  sqlite3* db{nullptr};
-  std::string path{};
-
-  ~Impl() {
-    if (db != nullptr) {
-      sqlite3_close_v2(db);
-      db = nullptr;
+Result<std::string> JournalWriter::CloneSessionFile(
+    const SessionHeader& source_header, std::string_view source_file,
+    const std::vector<HistoryEntry>& all_entries,
+    std::string_view new_session_id) const {
+  if (!impl_->persisted) {
+    return std::string{};
+  }
+  std::string id;
+  if (!new_session_id.empty()) {
+    if (!IsValidSessionId(new_session_id)) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "invalid session id '" + std::string{new_session_id} + "'");
     }
-  }
-};
-
-JournalReader::JournalReader(std::unique_ptr<Impl> impl)
-    : impl_(std::move(impl)) {}
-
-JournalReader::JournalReader(JournalReader&&) noexcept = default;
-JournalReader& JournalReader::operator=(JournalReader&&) noexcept = default;
-JournalReader::~JournalReader() = default;
-
-Result<JournalReader> JournalReader::Open(std::string_view db_path) {
-  if (db_path.empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "session database path must not be empty");
-  }
-  std::string path{db_path};
-  std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) {
-    if (ec) {
-      return Fail(ErrorCode::kIoError, "cannot inspect session database '" +
-                                           path + "': " + ec.message());
-    }
-    return Fail(ErrorCode::kNotFound,
-                "session database '" + path + "' does not exist");
-  }
-
-  // No pending WAL: an immutable snapshot is both non-creating and safe. A
-  // pending WAL needs a normal read-only connection so SQLite can read it.
-  PIKE_ASSIGN_OR_RETURN(sqlite3 * db,
-                        OpenReadOnlyDatabase(path, !HasPendingWal(path)));
-  auto impl = std::make_unique<Impl>();
-  impl->db = db;
-  impl->path = std::move(path);
-  return JournalReader{std::move(impl)};
-}
-
-Result<std::vector<SessionSummary>> JournalReader::ListSessions() const {
-  sqlite3* db = impl_->db;
-  {
-    // A never-used or zero-byte database has no pike schema yet; listing it is
-    // an empty journal rather than a storage failure.
-    PIKE_ASSIGN_OR_RETURN(
-        Statement stmt,
-        Prepare(db,
-                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
-                " AND name = 'sessions';",
-                "inspect session journal schema"));
-    const int rc = sqlite3_step(stmt.get());
-    if (rc == SQLITE_DONE) {
-      return std::vector<SessionSummary>{};
-    }
-    if (rc != SQLITE_ROW) {
-      return std::unexpected(DbError(db, "inspect session journal schema", rc));
-    }
-  }
-  return QuerySessionSummaries(db);
-}
-
-std::string_view JournalReader::path() const noexcept { return impl_->path; }
-
-Result<std::string> DefaultSessionDatabasePath() {
-  if (const char* env = std::getenv("PIKE_SESSION_DB");
-      env != nullptr && env[0] != '\0') {
-    return std::string{env};
-  }
-  if (const char* xdg = std::getenv("XDG_DATA_HOME");
-      xdg != nullptr && xdg[0] != '\0') {
-    return std::string{xdg} + "/pike/sessions.db";
-  }
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && home[0] != '\0') {
-    return std::string{home} + "/.local/share/pike/sessions.db";
-  }
-  return Fail(ErrorCode::kInvalidArgument,
-              "cannot resolve the session database path: set PIKE_SESSION_DB, "
-              "XDG_DATA_HOME, or HOME");
-}
-
-Result<std::vector<SessionSummary>> ListPersistedSessions(
-    std::string_view journal_path) {
-  std::string path;
-  if (journal_path.empty()) {
-    PIKE_ASSIGN_OR_RETURN(path, DefaultSessionDatabasePath());
+    id = std::string{new_session_id};
   } else {
-    path = std::string{journal_path};
+    id = detail::GenerateSessionId();
   }
-  auto journal = JournalReader::Open(path);
-  if (!journal.has_value()) {
-    // A missing journal means "no sessions yet", never an error, and the
-    // read-only open already guarantees no database file is created.
-    if (journal.error().code == ErrorCode::kNotFound) {
-      return std::vector<SessionSummary>{};
+  const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
+  SessionHeader new_header{
+      .version = 3,
+      .id = id,
+      .timestamp = ts,
+      .cwd = source_header.cwd.empty() ? impl_->cwd : source_header.cwd,
+      .parent_session = std::string{source_file},
+  };
+  const std::string dest_path = impl_->MakeSessionFilePath(id, ts);
+  std::string out = SerializeHeaderLine(new_header) + "\n";
+  for (const HistoryEntry& entry : all_entries) {
+    out += SerializeEntryLine(entry.id, entry.parent_id, entry.timestamp,
+                              entry.record);
+    out.push_back('\n');
+  }
+  PIKE_TRY(WriteNewFileExclusive(dest_path, out));
+  return dest_path;
+}
+
+Result<std::string> JournalWriter::ImportSessionFile(
+    std::string_view input_path) const {
+  const std::string resolved_input = NormalizePath(input_path, impl_->cwd);
+  PIKE_ASSIGN_OR_RETURN(std::string content, ReadEntireFile(resolved_input));
+  // Validate that the input file is a valid pi JSONL session before importing.
+  PIKE_ASSIGN_OR_RETURN(SessionSnapshot parsed,
+                        ParseSessionFileContent(resolved_input, content));
+  (void)parsed;
+
+  if (!impl_->persisted) {
+    return resolved_input;
+  }
+
+  PIKE_TRY(EnsureDirectory(impl_->session_dir));
+  const std::filesystem::path src_p{resolved_input};
+  std::filesystem::path dest =
+      std::filesystem::path{impl_->session_dir} / src_p.filename();
+  if (PathsEqual(dest.string(), resolved_input)) {
+    return resolved_input;
+  }
+
+  const std::string stem = src_p.stem().string();
+  const std::string ext = src_p.extension().string();
+  std::error_code ec;
+  int suffix = 1;
+  while (std::filesystem::exists(dest, ec) && !ec) {
+    dest = std::filesystem::path{impl_->session_dir} /
+           (stem + "-" + std::to_string(suffix++) + ext);
+  }
+  PIKE_TRY(WriteNewFileExclusive(dest.string(), content));
+  return dest.string();
+}
+
+Result<std::string> JournalWriter::ExportBranchToJsonl(
+    const SessionHeader& header,
+    const std::vector<HistoryEntry>& branch_entries,
+    std::string_view output_path) const {
+  const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
+  SessionHeader export_header = header;
+  export_header.version = 3;
+  if (export_header.timestamp.empty()) {
+    export_header.timestamp = ts;
+  }
+  export_header.parent_session.clear();
+
+  std::string out = SerializeHeaderLine(export_header) + "\n";
+  std::string parent_id;
+  for (const HistoryEntry& entry : branch_entries) {
+    out += SerializeEntryLine(entry.id, parent_id,
+                              entry.timestamp.empty() ? ts : entry.timestamp,
+                              entry.record);
+    out.push_back('\n');
+    parent_id = entry.id;
+  }
+
+  std::string dest =
+      output_path.empty()
+          ? NormalizePath("session-" + FileTimestamp(ts) + ".jsonl", impl_->cwd)
+          : NormalizePath(output_path, impl_->cwd);
+  PIKE_TRY(WriteFileTruncate(dest, out));
+  return dest;
+}
+
+Result<std::string> JournalWriter::ExportToHtml(
+    const SessionHeader& header, const std::vector<HistoryEntry>& all_entries,
+    std::string_view leaf_id, std::string_view system_prompt,
+    std::string_view output_path) const {
+  const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
+  const std::string html =
+      RenderHtmlDocument(header, all_entries, leaf_id, system_prompt);
+  std::string dest;
+  if (!output_path.empty()) {
+    dest = NormalizePath(output_path, impl_->cwd);
+  } else {
+    const std::string base = header.id.empty() ? FileTimestamp(ts) : header.id;
+    dest = NormalizePath("pike-session-" + base + ".html", impl_->cwd);
+  }
+  PIKE_TRY(WriteFileTruncate(dest, html));
+  return dest;
+}
+
+Status JournalWriter::RegisterLoadedSession(
+    const SessionHeader& header, std::string_view file_path,
+    const std::vector<StoredRecord>& records, bool flushed) {
+  if (header.id.empty()) {
+    return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
+  }
+  Impl::TrackedSession tracked;
+  tracked.header = header;
+  tracked.file_path =
+      file_path.empty() ? std::string{} : NormalizePath(file_path, impl_->cwd);
+  tracked.flushed = flushed;
+  for (const StoredRecord& rec : records) {
+    tracked.entry_ids.insert(rec.id);
+    if (!impl_->persisted) {
+      tracked.memory_records.push_back(rec);
     }
-    return std::unexpected(journal.error());
   }
-  return journal->ListSessions();
+  impl_->sessions.insert_or_assign(header.id, std::move(tracked));
+  return Ok();
+}
+
+std::string_view JournalWriter::session_dir() const noexcept {
+  return impl_ ? std::string_view{impl_->session_dir} : std::string_view{};
+}
+
+std::string_view JournalWriter::path() const noexcept { return session_dir(); }
+
+std::string_view JournalWriter::cwd() const noexcept {
+  return impl_ ? std::string_view{impl_->cwd} : std::string_view{};
+}
+
+bool JournalWriter::is_persisted() const noexcept {
+  return impl_ != nullptr && impl_->persisted;
+}
+
+std::string JournalWriter::SessionFileFor(std::string_view session_id) const {
+  if (!impl_) {
+    return {};
+  }
+  if (const auto* tracked = impl_->FindTracked(session_id);
+      tracked != nullptr) {
+    return tracked->file_path;
+  }
+  return {};
+}
+
+std::string JournalWriter::PlannedSessionFile(
+    std::string_view session_id, std::string_view timestamp) const {
+  if (!impl_) {
+    return {};
+  }
+  return impl_->MakeSessionFilePath(session_id, timestamp);
 }
 
 }  // namespace pike::session

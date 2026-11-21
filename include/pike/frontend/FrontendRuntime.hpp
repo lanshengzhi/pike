@@ -43,17 +43,17 @@ class FrontendRuntime {
 
   // Resolves provider, workspace, PIKE_RECOVERY_MAX_RETRIES, and MCP
   // configuration from the environment, starts MCP servers and registers
-  // their tools on the ToolPipeline, and opens the initial durable session.
+  // their tools on the ToolPipeline, and opens the initial session.
   [[nodiscard]] static pike::Result<std::unique_ptr<FrontendRuntime>> Open(
       Options options, OAuthPromptCallback on_oauth = {});
 
   [[nodiscard]] pike::EventLoop& Loop() noexcept;
   [[nodiscard]] pike::session::SessionCoordinator& Session() noexcept;
 
-  // Opens a different durable session (resume, fork, or new) on the owned
-  // runtime and swaps it in on success. If opening fails, the current session
-  // remains active and unchanged. When `spec.journal_path` is empty, the
-  // runtime's active journal path override (if any) is reused.
+  // Opens a different session (resume, fork, or new) on the owned runtime and
+  // swaps it in on success. If opening fails, the current session remains
+  // active and unchanged. When `spec.session_dir` is empty, the runtime's
+  // active session directory override (if any) is reused.
   [[nodiscard]] pike::Result<void> SwitchSession(
       pike::session::SessionOpenSpec spec);
 
@@ -65,7 +65,7 @@ class FrontendRuntime {
   [[nodiscard]] std::string_view ProviderName() const noexcept;
   [[nodiscard]] const std::vector<std::string>& ModelIds() const noexcept;
   [[nodiscard]] std::string_view WorkspaceRoot() const noexcept;
-  [[nodiscard]] std::string_view JournalPath() const noexcept;
+  [[nodiscard]] std::string_view SessionDir() const noexcept;
   [[nodiscard]] std::size_t McpToolCount() const noexcept;
   [[nodiscard]] std::uint32_t RecoveryMaxRetries() const noexcept;
 

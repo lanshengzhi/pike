@@ -56,7 +56,6 @@ using pike::session::ReadModelEvent;
 using pike::session::ReadModelPatch;
 using pike::session::RecoveryPhase;
 using pike::session::RecoveryRetryScheduled;
-using pike::session::RunOutcomeRecord;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
 using pike::session::SessionOpenSpec;
@@ -163,7 +162,7 @@ void CheckToolPair(std::span<const ModelMessage> messages,
 
 TEST_CASE(
     "QueueCompactionIntegration: steering survives proactive compaction and "
-    "SQLite resume") {
+    "JSONL resume") {
   pike::test::TempSessionDb db;
   pike::EventLoop loop;
   TempDir workspace;
@@ -209,8 +208,7 @@ TEST_CASE(
     // not, so exactly one record is compacted and the pair stays verbatim.
     config.compaction.keep_recent_tokens = 500;
 
-    SessionOpenSpec spec = SessionOpenSpec::New("queue compaction");
-    spec.journal_path = db.path();
+    SessionOpenSpec spec = SessionOpenSpec::New("", db.path());
     auto opened = SessionCoordinator::Open(loop, adapter, pipeline, config,
                                            std::move(spec));
     REQUIRE(opened.has_value());
@@ -287,7 +285,7 @@ TEST_CASE(
     CHECK(snapshot.queued_prompts.empty());
     CHECK(snapshot.recovery.compaction_count == 1);
     CHECK(snapshot.prompt_runs == 1);
-    REQUIRE(snapshot.records.size() == 7);
+    REQUIRE(snapshot.records.size() == 6);
     CHECK(snapshot.records[0].record ==
           ConversationRecord{UserPromptRecord{.text = "run the tool"}});
     const auto* committed_call =
@@ -311,11 +309,11 @@ TEST_CASE(
     CHECK(boundary->compacted_record_count == 1);
     CHECK(boundary->kept_record_count == 3);
     CHECK(boundary->first_kept_record_id == snapshot.records[1].id);
-    CHECK(snapshot.records[5].record ==
-          ConversationRecord{AssistantTurnRecord{.text = "final answer"}});
-    CHECK(snapshot.records[6].record ==
-          ConversationRecord{RunOutcomeRecord{.outcome = "completed",
-                                              .finish_reason = "stop"}});
+    const auto* final_turn =
+        std::get_if<AssistantTurnRecord>(&snapshot.records[5].record);
+    REQUIRE(final_turn != nullptr);
+    CHECK(final_turn->text == "final answer");
+    CHECK(final_turn->stop_reason == "stop");
     CHECK(snapshot.active_cursor == snapshot.records.back().id);
   }
 
@@ -326,21 +324,26 @@ TEST_CASE(
   REQUIRE(!session_id.empty());
   auto persisted = journal->LoadSession(session_id);
   REQUIRE(persisted.has_value());
-  REQUIRE(persisted->records.size() == 7);
-  CHECK(persisted->summary.active_record_id == persisted->records[6].id);
+  REQUIRE(persisted->records.size() == 6);
+  CHECK(persisted->summary.active_record_id == persisted->records[5].id);
   for (std::size_t i = 1; i < persisted->records.size(); ++i) {
     CHECK(persisted->records[i].parent_id == persisted->records[i - 1].id);
   }
   CHECK(persisted->records[0].seq == 1);
-  CHECK(persisted->records[6].seq == 7);
-  // The terminal marker is durable and closes the parent chain.
-  CHECK(persisted->records[6].record ==
-        ConversationRecord{
-            RunOutcomeRecord{.outcome = "completed", .finish_reason = "stop"}});
-  CHECK(persisted->records[0].record ==
-        ConversationRecord{UserPromptRecord{.text = "run the tool"}});
-  CHECK(persisted->records[3].record ==
-        ConversationRecord{UserPromptRecord{.text = "also check the logs"}});
+  CHECK(persisted->records[5].seq == 6);
+  const auto* stored_final =
+      std::get_if<AssistantTurnRecord>(&persisted->records[5].record);
+  REQUIRE(stored_final != nullptr);
+  CHECK(stored_final->text == "final answer");
+  CHECK(stored_final->stop_reason == "stop");
+  const auto* stored_first =
+      std::get_if<UserPromptRecord>(&persisted->records[0].record);
+  REQUIRE(stored_first != nullptr);
+  CHECK(stored_first->text == "run the tool");
+  const auto* stored_steer =
+      std::get_if<UserPromptRecord>(&persisted->records[3].record);
+  REQUIRE(stored_steer != nullptr);
+  CHECK(stored_steer->text == "also check the logs");
   const auto* stored_boundary =
       std::get_if<CompactionBoundaryRecord>(&persisted->records[4].record);
   REQUIRE(stored_boundary != nullptr);
@@ -358,7 +361,7 @@ TEST_CASE(
   REQUIRE(stored_result != nullptr);
   CHECK(stored_result->tool_call_id == "c_big");
 
-  // A fresh coordinator loading the SQLite journal compiles the boundary plus
+  // A fresh coordinator loading the JSONL journal compiles the boundary plus
   // its retained tool pair and steering message, never the replaced prompt.
   MockScript resume_script;
   resume_script.turns = {TextTurn("resumed answer")};
@@ -369,8 +372,7 @@ TEST_CASE(
   // The resumed host does not know the context window; only reactive
   // compaction would apply, so this request is exactly the resumed context.
   resume_config.compaction.enabled = false;
-  SessionOpenSpec resume_spec = SessionOpenSpec::Resume(session_id);
-  resume_spec.journal_path = db.path();
+  SessionOpenSpec resume_spec = SessionOpenSpec::Open(session_id, db.path());
   auto resumed = SessionCoordinator::Open(
       loop, resume_adapter, pipeline, resume_config, std::move(resume_spec));
   REQUIRE(resumed.has_value());
@@ -396,7 +398,7 @@ TEST_CASE(
   CHECK(resumed_snapshot.status == SessionStatus::kIdle);
   CHECK(resumed_snapshot.settled());
   CHECK(resumed_snapshot.queued_prompts.empty());
-  REQUIRE(resumed_snapshot.records.size() == 10);
+  REQUIRE(resumed_snapshot.records.size() == 8);
   CHECK(resumed_snapshot.active_cursor == resumed_snapshot.records.back().id);
 }
 
@@ -507,7 +509,7 @@ TEST_CASE(
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
   CHECK(snapshot.last_error_code.empty());
-  REQUIRE(snapshot.records.size() == 9);
+  REQUIRE(snapshot.records.size() == 8);
   CHECK(snapshot.records[0].record ==
         ConversationRecord{UserPromptRecord{.text = "do the work"}});
   const auto* assistant_call =
@@ -519,19 +521,18 @@ TEST_CASE(
       std::get_if<ToolExecutionRecord>(&snapshot.records[2].record);
   REQUIRE(tool_result != nullptr);
   CHECK(tool_result->tool_call_id == "c_retry");
-  CHECK(snapshot.records[3].record ==
-        ConversationRecord{AssistantTurnRecord{.text = "Retry answer."}});
+  CHECK(std::get<AssistantTurnRecord>(snapshot.records[3].record).text ==
+        "Retry answer.");
   CHECK(snapshot.records[4].record ==
         ConversationRecord{UserPromptRecord{.text = "steer during retry"}});
-  CHECK(snapshot.records[5].record == ConversationRecord{AssistantTurnRecord{
-                                          .text = "Steered after retry."}});
+  CHECK(std::get<AssistantTurnRecord>(snapshot.records[5].record).text ==
+        "Steered after retry.");
   CHECK(snapshot.records[6].record ==
         ConversationRecord{UserPromptRecord{.text = "follow after retry"}});
-  CHECK(snapshot.records[7].record ==
-        ConversationRecord{AssistantTurnRecord{.text = "Follow after retry."}});
-  CHECK(snapshot.records[8].record ==
-        ConversationRecord{
-            RunOutcomeRecord{.outcome = "completed", .finish_reason = "stop"}});
+  const auto& last_retry_turn =
+      std::get<AssistantTurnRecord>(snapshot.records[7].record);
+  CHECK(last_retry_turn.text == "Follow after retry.");
+  CHECK(last_retry_turn.stop_reason == "stop");
   CHECK(snapshot.active_cursor == snapshot.records.back().id);
 
   // The retry reused the tool result instead of rerunning the side effect.
@@ -660,7 +661,7 @@ TEST_CASE(
   CHECK(snapshot.settled());
   CHECK(snapshot.recovery.compaction_count == 1);
   CHECK(snapshot.recovery.phase == RecoveryPhase::kIdle);
-  REQUIRE(snapshot.records.size() == 10);
+  REQUIRE(snapshot.records.size() == 9);
   CHECK(snapshot.records[0].record ==
         ConversationRecord{UserPromptRecord{.text = "run the tool"}});
   const auto* assistant_call =
@@ -679,20 +680,18 @@ TEST_CASE(
   CHECK(boundary->compacted_record_count == 1);
   CHECK(boundary->kept_record_count == 2);
   CHECK(boundary->first_kept_record_id == snapshot.records[1].id);
-  CHECK(snapshot.records[4].record ==
-        ConversationRecord{AssistantTurnRecord{.text = "recovered answer"}});
+  CHECK(std::get<AssistantTurnRecord>(snapshot.records[4].record).text ==
+        "recovered answer");
   CHECK(snapshot.records[5].record ==
         ConversationRecord{UserPromptRecord{.text = "steer after compaction"}});
-  CHECK(snapshot.records[6].record == ConversationRecord{AssistantTurnRecord{
-                                          .text = "steered after compaction"}});
+  CHECK(std::get<AssistantTurnRecord>(snapshot.records[6].record).text ==
+        "steered after compaction");
   CHECK(snapshot.records[7].record == ConversationRecord{UserPromptRecord{
                                           .text = "follow after compaction"}});
-  CHECK(snapshot.records[8].record ==
-        ConversationRecord{
-            AssistantTurnRecord{.text = "followed after compaction"}});
-  CHECK(snapshot.records[9].record ==
-        ConversationRecord{
-            RunOutcomeRecord{.outcome = "completed", .finish_reason = "stop"}});
+  const auto& last_compact_turn =
+      std::get<AssistantTurnRecord>(snapshot.records[8].record);
+  CHECK(last_compact_turn.text == "followed after compaction");
+  CHECK(last_compact_turn.stop_reason == "stop");
   CHECK(snapshot.active_cursor == snapshot.records.back().id);
 
   // The failed and compacted attempts did not replay the completed tool.
@@ -830,20 +829,19 @@ TEST_CASE(
   CHECK(snapshot.queued_prompts.empty());
   CHECK(snapshot.last_error_code.empty());
   CHECK(snapshot.prompt_runs == 2);
-  REQUIRE(snapshot.records.size() == 8);
+  REQUIRE(snapshot.records.size() == 7);
   CHECK(snapshot.records[0].record ==
         ConversationRecord{UserPromptRecord{.text = "second prompt"}});
   CHECK(snapshot.records[3].record ==
         ConversationRecord{UserPromptRecord{.text = "steer in next run"}});
-  CHECK(snapshot.records[4].record ==
-        ConversationRecord{AssistantTurnRecord{.text = "answer after steer"}});
+  CHECK(std::get<AssistantTurnRecord>(snapshot.records[4].record).text ==
+        "answer after steer");
   CHECK(snapshot.records[5].record ==
         ConversationRecord{UserPromptRecord{.text = "follow in next run"}});
-  CHECK(snapshot.records[6].record ==
-        ConversationRecord{AssistantTurnRecord{.text = "answer after follow"}});
-  CHECK(snapshot.records[7].record ==
-        ConversationRecord{
-            RunOutcomeRecord{.outcome = "completed", .finish_reason = "stop"}});
+  const auto& last_follow =
+      std::get<AssistantTurnRecord>(snapshot.records[6].record);
+  CHECK(last_follow.text == "answer after follow");
+  CHECK(last_follow.stop_reason == "stop");
   CHECK(snapshot.active_cursor == snapshot.records.back().id);
 
   // The second run's tool executed exactly once.

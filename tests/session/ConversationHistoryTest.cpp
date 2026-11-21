@@ -112,7 +112,7 @@ TEST_CASE(
   {
     auto writer = JournalWriter::Open(temp.path());
     REQUIRE(writer.has_value());
-    auto created = ConversationHistory::Create(*writer, "resume me");
+    auto created = ConversationHistory::Create(*writer);
     REQUIRE(created.has_value());
     session_id = std::string{created->session_id()};
 
@@ -189,7 +189,8 @@ TEST_CASE(
   REQUIRE(after.has_value());
   REQUIRE(after->size() == 1);
   CHECK((*after)[0].session_id == created->session_id());
-  CHECK((*after)[0].record_count == 1);
+  // session_info ("aborted run") + first UserPromptRecord.
+  CHECK((*after)[0].record_count == 2);
   CHECK((*after)[0].active_record_id == *first);
   CHECK((*after)[0].title == "aborted run");
 }
@@ -217,5 +218,6 @@ TEST_CASE(
   REQUIRE(listed.has_value());
   REQUIRE(listed->size() == 1);
   CHECK((*listed)[0].session_id == session_id);
-  CHECK((*listed)[0].record_count == 1);
+  // session_info ("moved session") + UserPromptRecord.
+  CHECK((*listed)[0].record_count == 2);
 }

@@ -20,7 +20,6 @@ _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
 
 FORBIDDEN_PUBLIC_HEADERS = frozenset({
     'curl/curl.h',
-    'sqlite3.h',
     'quickjs.h',
 })
 
@@ -101,7 +100,6 @@ FRONTEND_SUBLAYER_FORBIDDEN_PREFIXES = {
 # Target mapping between CMakeLists.txt and docs/module-dependencies.md.
 IGNORED_CMAKE_TARGETS = frozenset({
     'pike_compile_options',
-    'pike_sqlite3',
     'pike_tests',
     'pike_fake_mcp_server',
     'pike_fake_mcp_http_server',
@@ -112,7 +110,6 @@ CMAKE_TO_DOC_DEP = {
     'CURL::libcurl': 'libcurl',
     'glaze::glaze': 'glaze',
     'qjs': 'quickjs',
-    'pike_sqlite3': 'sqlite3',
     'ftxui::dom': 'ftxui',
 }
 

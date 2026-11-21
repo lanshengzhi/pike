@@ -92,7 +92,7 @@ struct FrontendRuntime::Impl {
   std::unique_ptr<pike::session::SessionCoordinator> coordinator{};
 
   pike::session::SessionCoordinator::Config session_config{};
-  std::string journal_path{};
+  std::string session_dir{};
   std::string workspace_root{};
   std::string provider{};
   std::vector<std::string> model_ids{};
@@ -182,7 +182,11 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
 
   impl->session_config.system_prompt =
       BuildSystemPrompt(impl->mcp_host.HasTools());
-  impl->journal_path = options.session.journal_path;
+  impl->session_config.provider = impl->provider;
+  if (options.session.cwd.empty()) {
+    options.session.cwd = impl->workspace_root;
+  }
+  impl->session_dir = options.session.session_dir;
 
   PIKE_ASSIGN_OR_RETURN(impl->coordinator,
                         pike::session::SessionCoordinator::Open(
@@ -200,8 +204,11 @@ pike::session::SessionCoordinator& FrontendRuntime::Session() noexcept {
 
 pike::Result<void> FrontendRuntime::SwitchSession(
     pike::session::SessionOpenSpec spec) {
-  if (spec.journal_path.empty()) {
-    spec.journal_path = impl_->journal_path;
+  if (spec.session_dir.empty()) {
+    spec.session_dir = impl_->session_dir;
+  }
+  if (spec.cwd.empty()) {
+    spec.cwd = impl_->workspace_root;
   }
   PIKE_ASSIGN_OR_RETURN(
       std::unique_ptr<pike::session::SessionCoordinator> opened,
@@ -209,7 +216,7 @@ pike::Result<void> FrontendRuntime::SwitchSession(
                                               *impl_->pipeline,
                                               impl_->session_config, spec));
   impl_->coordinator = std::move(opened);
-  impl_->journal_path = spec.journal_path;
+  impl_->session_dir = spec.session_dir;
   return pike::Ok();
 }
 
@@ -237,8 +244,8 @@ std::string_view FrontendRuntime::WorkspaceRoot() const noexcept {
   return impl_->workspace_root;
 }
 
-std::string_view FrontendRuntime::JournalPath() const noexcept {
-  return impl_->journal_path;
+std::string_view FrontendRuntime::SessionDir() const noexcept {
+  return impl_->session_dir;
 }
 
 std::size_t FrontendRuntime::McpToolCount() const noexcept {

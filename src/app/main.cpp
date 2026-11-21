@@ -2,6 +2,8 @@
 #include "pike/cli/ModelsCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
 #include "pike/cli/SessionsCommand.hpp"
+#include "pike/session/SessionCoordinator.hpp"
+#include "pike/session/SessionDirectory.hpp"
 #include "pike/tui/TuiApp.hpp"
 
 #include <cstdio>
@@ -9,20 +11,127 @@
 #include <unistd.h>
 #include <vector>
 
+namespace {
+
+std::string FormatFlagConflicts(std::string_view flag,
+                                const std::vector<std::string>& conflicts) {
+  std::string out = "Error: " + std::string{flag} + " cannot be combined with ";
+  for (std::size_t i = 0; i < conflicts.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += conflicts[i];
+  }
+  return out;
+}
+
+bool ValidateSessionFlags(bool continue_flag, bool resume_flag, bool no_session,
+                          const std::string& session_arg,
+                          const std::string& session_id,
+                          const std::string& fork_arg, std::string& error_out) {
+  if (!fork_arg.empty()) {
+    std::vector<std::string> conflicts;
+    if (!session_arg.empty()) conflicts.push_back("--session");
+    if (continue_flag) conflicts.push_back("--continue");
+    if (resume_flag) conflicts.push_back("--resume");
+    if (no_session) conflicts.push_back("--no-session");
+    if (!conflicts.empty()) {
+      error_out = FormatFlagConflicts("--fork", conflicts);
+      return false;
+    }
+  }
+  if (!session_id.empty()) {
+    std::vector<std::string> conflicts;
+    if (!session_arg.empty()) conflicts.push_back("--session");
+    if (continue_flag) conflicts.push_back("--continue");
+    if (resume_flag) conflicts.push_back("--resume");
+    if (!conflicts.empty()) {
+      error_out = FormatFlagConflicts("--session-id", conflicts);
+      return false;
+    }
+    if (!pike::session::IsValidSessionId(session_id)) {
+      error_out =
+          "Error: Session id must be non-empty, contain only alphanumeric "
+          "characters, '-', '_', and '.', and start and end with an "
+          "alphanumeric character";
+      return false;
+    }
+  }
+  return true;
+}
+
+pike::session::SessionOpenSpec BuildSessionOpenSpec(
+    bool continue_flag, bool no_session, const std::string& session_arg,
+    const std::string& session_id, const std::string& session_dir,
+    const std::string& fork_arg, const std::string& session_name) {
+  pike::session::SessionOpenSpec spec;
+  spec.session_dir = session_dir;
+  spec.name = session_name;
+  spec.session_id = session_id;
+
+  if (no_session) {
+    spec.mode = pike::session::SessionOpenSpec::Mode::kInMemory;
+    return spec;
+  }
+  if (!fork_arg.empty()) {
+    spec.mode = pike::session::SessionOpenSpec::Mode::kFork;
+    spec.session_arg = fork_arg;
+    return spec;
+  }
+  if (!session_arg.empty()) {
+    spec.mode = pike::session::SessionOpenSpec::Mode::kOpen;
+    spec.session_arg = session_arg;
+    return spec;
+  }
+  if (continue_flag) {
+    spec.mode = pike::session::SessionOpenSpec::Mode::kContinue;
+    return spec;
+  }
+  if (!session_id.empty()) {
+    spec.mode = pike::session::SessionOpenSpec::Mode::kSessionId;
+    return spec;
+  }
+  spec.mode = pike::session::SessionOpenSpec::Mode::kNew;
+  return spec;
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
   auto app = pike::cli::MakeDefaultPikeCli();
 
   bool print_mode = false;
-  std::string resume_session_id;
-  std::string fork_record_id;
+  bool continue_session = false;
+  bool resume_picker = false;
+  bool no_session = false;
+  std::string session_arg;
+  std::string session_id;
+  std::string session_dir;
+  std::string fork_arg;
+  std::string session_name;
   std::vector<std::string> prompt_parts;
   app.AddFlag("--print", "-p", "Run prompts in text print mode and exit",
               &print_mode)
-      .AddOption("--resume", "", "SESSION_ID", "Resume a persisted session",
-                 &resume_session_id)
-      .AddOption("--fork", "", "RECORD_ID",
-                 "Fork from an earlier record of the resumed session",
-                 &fork_record_id)
+      .AddFlag("--continue", "-c",
+               "Continue the most recent session for the current directory",
+               &continue_session)
+      .AddFlag("--resume", "-r", "Pick a session to resume", &resume_picker)
+      .AddFlag("--no-session", "", "Don't save session (ephemeral)",
+               &no_session)
+      .AddOption("--session", "", "PATH|ID",
+                 "Open a session by file path or full/partial ID", &session_arg)
+      .AddOption("--session-id", "", "ID",
+                 "Use current directory's existing session with ID, creating "
+                 "it otherwise",
+                 &session_id)
+      .AddOption("--session-dir", "", "DIR",
+                 "Directory for session storage and lookup", &session_dir)
+      .AddOption("--fork", "", "PATH|ID",
+                 "Fork a session by file path or full/partial ID into the "
+                 "current directory",
+                 &fork_arg)
+      .AddOption("--name", "-n", "NAME", "Set session display name",
+                 &session_name)
       .SetPositionalTarget("prompt",
                            "Prompt text (repeatable; @path adds a text file)",
                            &prompt_parts);
@@ -41,24 +150,30 @@ int main(int argc, char** argv) {
     case pike::cli::CliParseAction::kVersion:
       std::fprintf(stdout, "%s\n", parsed->output.c_str());
       return 0;
-    case pike::cli::CliParseAction::kRun:
+    case pike::cli::CliParseAction::kRun: {
       if (parsed->matched_subcommand == "models") {
         return pike::cli::RunModelsCommand();
       }
       if (parsed->matched_subcommand == "sessions") {
-        return pike::cli::RunSessionsCommand();
+        return pike::cli::RunSessionsCommand(session_dir);
       }
-      if (!fork_record_id.empty() && resume_session_id.empty()) {
-        std::fprintf(stderr, "Error: --fork requires --resume <session-id>\n");
+
+      std::string flag_error;
+      if (!ValidateSessionFlags(continue_session, resume_picker, no_session,
+                                session_arg, session_id, fork_arg,
+                                flag_error)) {
+        std::fprintf(stderr, "%s\n", flag_error.c_str());
         return 2;
       }
+
+      const pike::session::SessionOpenSpec session_spec =
+          BuildSessionOpenSpec(continue_session, no_session, session_arg,
+                               session_id, session_dir, fork_arg, session_name);
 
       const bool stdin_tty = ::isatty(STDIN_FILENO) != 0;
       const bool stdout_tty = ::isatty(STDOUT_FILENO) != 0;
       const bool interactive = stdin_tty && stdout_tty;
-      // Redirected input/output selects print mode unless --print already did.
-      // Both streams must be terminals for the TUI, so shell pipelines never
-      // block waiting for a renderer they cannot display.
+
       if (!print_mode && interactive) {
         std::string prompt;
         for (const auto& part : prompt_parts) {
@@ -68,16 +183,19 @@ int main(int argc, char** argv) {
           prompt += part;
         }
         return pike::tui::RunTui(pike::tui::TuiOptions{
-            .resume_session_id = std::move(resume_session_id),
-            .fork_record_id = std::move(fork_record_id),
+            .session = session_spec,
+            .open_resume_picker = resume_picker,
             .initial_prompt = std::move(prompt),
         });
       }
 
-      // Explicit --print and automatic non-TTY print share one input path:
-      // piped stdin becomes the first prompt's prefix, @path arguments add
-      // text files to that first prompt, and every other positional is an
-      // ordered follow-up prompt in the same session.
+      if (resume_picker) {
+        std::fprintf(stderr,
+                     "Error: --resume requires an interactive terminal; use "
+                     "--session <path|id> or --continue in print mode\n");
+        return 2;
+      }
+
       std::string stdin_content;
       if (!stdin_tty) {
         auto piped = pike::cli::ReadPipedStdin();
@@ -101,21 +219,21 @@ int main(int argc, char** argv) {
                        "stdin, or use --help\n");
           return 2;
         }
-        if (!resume_session_id.empty()) {
-          std::fprintf(stderr, "Error: --resume requires --print\n");
+        if (!session_arg.empty() || !fork_arg.empty() || continue_session) {
+          std::fprintf(stderr,
+                       "Error: session flag requires --print or a prompt in "
+                       "non-interactive mode\n");
           return 2;
         }
-        // Implicit non-TTY invocation with no prompt keeps the historical
-        // help output so shell pipelines never block on a TUI.
         std::fprintf(stdout, "%s", app.FormatHelp().c_str());
         return 0;
       }
 
       return pike::cli::RunPrintMode(pike::cli::PrintOptions{
           .prompts = std::move(*prompts),
-          .resume_session_id = std::move(resume_session_id),
-          .fork_record_id = std::move(fork_record_id),
+          .session = session_spec,
       });
+    }
   }
   return 0;
 }

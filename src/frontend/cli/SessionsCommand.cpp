@@ -33,10 +33,10 @@ std::string FormatTimestamp(std::int64_t epoch_ms) {
 
 }  // namespace
 
-int RunSessionsCommand() {
-  // Read-only listing through pike_session; a missing journal lists as
+int RunSessionsCommand(std::string_view session_dir) {
+  // Read-only listing through pike_session; a missing directory lists as
   // "no sessions yet" and is never created.
-  auto sessions = pike::session::ListPersistedSessions();
+  auto sessions = pike::session::ListPersistedSessions(session_dir);
   if (!sessions.has_value()) {
     WriteStderr(pike::FormatError(sessions.error()));
     return 2;
@@ -48,11 +48,12 @@ int RunSessionsCommand() {
   }
 
   std::fputs(
-      "SESSION ID                       RECORDS  UPDATED               TITLE\n",
+      "SESSION ID                           RECORDS  UPDATED               "
+      "TITLE\n",
       stdout);
   for (const pike::session::SessionSummary& session : *sessions) {
     const std::string updated = FormatTimestamp(session.updated_ms);
-    std::fprintf(stdout, "%-32s %7zu  %-20s %s\n", session.session_id.c_str(),
+    std::fprintf(stdout, "%-36s %7zu  %-20s %s\n", session.session_id.c_str(),
                  session.record_count, updated.c_str(), session.title.c_str());
   }
   return 0;

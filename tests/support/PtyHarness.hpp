@@ -29,21 +29,21 @@ class PtyProcess {
                                          const std::string& cwd = {},
                                          int columns = 100, int rows = 30) {
     std::vector<std::string> child_env = env;
-    bool has_session_db = false;
+    bool has_session_dir = false;
     for (const std::string& entry : child_env) {
-      if (entry.starts_with("PIKE_SESSION_DB=")) {
-        has_session_db = true;
+      if (entry.starts_with("PIKE_SESSION_DIR=") ||
+          entry.starts_with("PIKE_AGENT_DIR=")) {
+        has_session_dir = true;
         break;
       }
     }
-    std::string auto_db;
-    if (!has_session_db) {
+    std::string auto_dir;
+    if (!has_session_dir) {
       static std::atomic<unsigned> counter{0};
-      auto_db =
-          "/tmp/pike-pty-session-" + std::to_string(::getpid()) + "-" +
-          std::to_string(counter.fetch_add(1, std::memory_order_relaxed)) +
-          ".db";
-      child_env.push_back("PIKE_SESSION_DB=" + auto_db);
+      auto_dir =
+          "/tmp/pike-pty-sessions-" + std::to_string(::getpid()) + "-" +
+          std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
+      child_env.push_back("PIKE_SESSION_DIR=" + auto_dir);
     }
 
     winsize window{};
@@ -82,7 +82,7 @@ class PtyProcess {
     PtyProcess process;
     process.pid_ = pid;
     process.master_ = master;
-    process.session_db_ = std::move(auto_db);
+    process.session_dir_ = std::move(auto_dir);
     return process;
   }
 
@@ -264,7 +264,7 @@ class PtyProcess {
     pid_ = other.pid_;
     master_ = other.master_;
     output_ = std::move(other.output_);
-    session_db_ = std::move(other.session_db_);
+    session_dir_ = std::move(other.session_dir_);
     exit_code_ = other.exit_code_;
     reaped_ = other.reaped_;
     other.pid_ = -1;
@@ -273,13 +273,12 @@ class PtyProcess {
   }
 
   void RemoveDatabase() {
-    if (session_db_.empty()) {
+    if (session_dir_.empty()) {
       return;
     }
-    std::remove(session_db_.c_str());
-    std::remove((session_db_ + "-wal").c_str());
-    std::remove((session_db_ + "-shm").c_str());
-    session_db_.clear();
+    const std::string cmd = "rm -rf '" + session_dir_ + "'";
+    (void)std::system(cmd.c_str());
+    session_dir_.clear();
   }
 
   void Cleanup() {
@@ -299,7 +298,7 @@ class PtyProcess {
   pid_t pid_{-1};
   int master_{-1};
   std::string output_{};
-  std::string session_db_{};
+  std::string session_dir_{};
   int exit_code_{-1};
   bool reaped_{false};
 };

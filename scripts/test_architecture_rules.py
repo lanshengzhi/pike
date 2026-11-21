@@ -52,14 +52,6 @@ expect_fail(
     "curl/curl.h",
 )
 expect_fail(
-    "public header includes sqlite3.h",
-    rules.check_header_hygiene(
-        "include/pike/session/JournalWriter.hpp",
-        '#pragma once\n#include "sqlite3.h"\n',
-    ),
-    "sqlite3.h",
-)
-expect_fail(
     "public header includes quickjs.h",
     rules.check_header_hygiene(
         "include/pike/tools/CodemodeSandbox.hpp",

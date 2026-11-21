@@ -31,11 +31,10 @@ inline std::string ReadAll(int fd) {
   return out;
 }
 
-inline std::string AutoSessionDbPath() {
+inline std::string AutoSessionDirPath() {
   static std::atomic<unsigned> counter{0};
-  return "/tmp/pike-e2e-session-" + std::to_string(::getpid()) + "-" +
-         std::to_string(counter.fetch_add(1, std::memory_order_relaxed)) +
-         ".db";
+  return "/tmp/pike-e2e-sessions-" + std::to_string(::getpid()) + "-" +
+         std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
 }
 
 // Selects which child streams are attached to a pseudo terminal. The default
@@ -54,8 +53,9 @@ struct RunStreamOptions {
 // Spawns the real pike binary with an exact environment (no inheritance).
 // When `cwd` is non-empty the child chdirs into it before exec. `stdin_text`
 // is fed through a pipe (empty means immediate EOF), so every default run has
-// a deterministic non-TTY stdin. Unless the caller provides PIKE_SESSION_DB,
-// each run gets an isolated temporary journal that is removed afterwards.
+// a deterministic non-TTY stdin. Unless the caller provides PIKE_SESSION_DIR or
+// PIKE_AGENT_DIR, each run gets an isolated temporary session directory that is
+// removed afterwards.
 inline RunResult RunPikeWithStreams(const std::vector<std::string>& args,
                                     const std::vector<std::string>& env,
                                     const RunStreamOptions& options) {
@@ -94,18 +94,19 @@ inline RunResult RunPikeWithStreams(const std::vector<std::string>& args,
     return {.exit_code = -1};
   }
 
-  bool has_session_db = false;
+  bool has_session_dir = false;
   for (const std::string& entry : env) {
-    if (entry.starts_with("PIKE_SESSION_DB=")) {
-      has_session_db = true;
+    if (entry.starts_with("PIKE_SESSION_DIR=") ||
+        entry.starts_with("PIKE_AGENT_DIR=")) {
+      has_session_dir = true;
       break;
     }
   }
   std::vector<std::string> child_env = env;
-  std::string auto_db;
-  if (!has_session_db) {
-    auto_db = AutoSessionDbPath();
-    child_env.push_back("PIKE_SESSION_DB=" + auto_db);
+  std::string auto_session_dir;
+  if (!has_session_dir) {
+    auto_session_dir = AutoSessionDirPath();
+    child_env.push_back("PIKE_SESSION_DIR=" + auto_session_dir);
   }
 
   const pid_t pid = ::fork();
@@ -203,10 +204,9 @@ inline RunResult RunPikeWithStreams(const std::vector<std::string>& args,
     ::close(stdin_master);
     stdin_master = -1;
   }
-  if (!auto_db.empty()) {
-    std::remove(auto_db.c_str());
-    std::remove((auto_db + "-wal").c_str());
-    std::remove((auto_db + "-shm").c_str());
+  if (!auto_session_dir.empty()) {
+    const std::string cmd = "rm -rf '" + auto_session_dir + "'";
+    (void)std::system(cmd.c_str());
   }
   return result;
 }

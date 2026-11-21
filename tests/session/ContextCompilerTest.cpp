@@ -17,11 +17,18 @@ using pike::ai::MessageRole;
 using pike::session::AssistantTurnRecord;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::ContextCompiler;
+using pike::session::ContextEditRecord;
 using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
-using pike::session::RunOutcomeRecord;
+using pike::session::CustomEntryRecord;
+using pike::session::CustomMessageRecord;
+using pike::session::LabelRecord;
+using pike::session::ModelChangeRecord;
+using pike::session::SystemMessageRecord;
+using pike::session::SystemSectionDelta;
 using pike::session::ToolCallRecord;
 using pike::session::ToolExecutionRecord;
+using pike::session::UserBashRecord;
 using pike::session::UserPromptRecord;
 
 }  // namespace
@@ -206,14 +213,15 @@ TEST_CASE("ContextCompiler: edge inputs compile deterministically") {
 }
 
 TEST_CASE(
-    "ContextCompiler: filters RunOutcomeRecord bookkeeping and protects orphan "
-    "tool results at compaction boundaries") {
+    "ContextCompiler: filters aborted/error assistant turns and protects "
+    "orphan tool results at compaction boundaries") {
   ConversationHistory history{"s-window-invariants"};
   REQUIRE(history.Append(UserPromptRecord{.text = "old prompt"}).has_value());
   const auto call_id = history.Append(AssistantTurnRecord{
       .text = "calling",
       .tool_calls = {ToolCallRecord{
           .id = "c1", .name = "read", .arguments = R"({"path":"a.txt"})"}},
+      .stop_reason = "toolUse",
   });
   REQUIRE(call_id.has_value());
   const auto result_id = history.Append(ToolExecutionRecord{
@@ -225,8 +233,8 @@ TEST_CASE(
   });
   REQUIRE(result_id.has_value());
   REQUIRE(history
-              .Append(RunOutcomeRecord{.outcome = "completed",
-                                       .finish_reason = "stop"})
+              .Append(AssistantTurnRecord{.stop_reason = "error",
+                                          .error_message = "boom"})
               .has_value());
   // Boundary mistakenly names the tool result as first_kept_record_id: the
   // shared active-window resolver must back up to include the pairing call.
@@ -240,8 +248,8 @@ TEST_CASE(
               .has_value());
   REQUIRE(history.Append(UserPromptRecord{.text = "next"}).has_value());
   REQUIRE(history
-              .Append(RunOutcomeRecord{.outcome = "aborted",
-                                       .error_code = "Cancelled"})
+              .Append(AssistantTurnRecord{.stop_reason = "aborted",
+                                          .error_message = "Request aborted"})
               .has_value());
 
   const ContextCompiler compiler;
@@ -255,6 +263,143 @@ TEST_CASE(
   CHECK(request.messages[2].tool_call_id == "c1");
   CHECK(request.messages[3].role == MessageRole::kUser);
   CHECK(request.messages[3].content == "next");
+}
+
+TEST_CASE(
+    "ContextCompiler: replays pi system deltas, context_edit, custom_message, "
+    "and excluded bashExecution") {
+  ConversationHistory history{"s-pi-projection"};
+  REQUIRE(
+      history
+          .Append(SystemMessageRecord{
+              .content = "Base system.",
+              .sections = {SystemSectionDelta{.name = "a", .value = "SecA"},
+                           SystemSectionDelta{.name = "b", .value = "SecB"}},
+              .tools_added = {pike::ai::ToolSchema{.name = "read",
+                                                   .description = "r",
+                                                   .parameters_json = "{}"},
+                              pike::ai::ToolSchema{.name = "bash",
+                                                   .description = "b",
+                                                   .parameters_json = "{}"}},
+          })
+          .has_value());
+  const auto u1 = history.Append(UserPromptRecord{.text = "omit me"});
+  REQUIRE(u1.has_value());
+  const auto u2 = history.Append(UserPromptRecord{.text = "original prompt"});
+  REQUIRE(u2.has_value());
+  REQUIRE(history
+              .Append(UserBashRecord{.command = "secret",
+                                     .output = "hidden",
+                                     .exclude_from_context = true})
+              .has_value());
+  REQUIRE(history
+              .Append(UserBashRecord{.command = "visible",
+                                     .output = "shown",
+                                     .exclude_from_context = false})
+              .has_value());
+  REQUIRE(history
+              .Append(CustomEntryRecord{.custom_type = "codemode-store",
+                                        .data_json = R"({"k":1})"})
+              .has_value());
+  REQUIRE(history
+              .Append(CustomMessageRecord{.custom_type = "hook",
+                                          .content_text = "custom note",
+                                          .display = true})
+              .has_value());
+  REQUIRE(
+      history
+          .Append(SystemMessageRecord{
+              .content = "Appendment.",
+              .sections = {SystemSectionDelta{.name = "a",
+                                              .value = std::nullopt},
+                           SystemSectionDelta{.name = "b", .value = "SecB-v2"}},
+              .tools_added = {pike::ai::ToolSchema{
+                  .name = "grep", .description = "g", .parameters_json = "{}"}},
+              .tools_removed = {"bash"},
+          })
+          .has_value());
+  REQUIRE(history.Append(ContextEditRecord{.target_id = *u1, .omit = true})
+              .has_value());
+  REQUIRE(history
+              .Append(ContextEditRecord{.target_id = *u2,
+                                        .omit = false,
+                                        .replacement_text = "edited prompt"})
+              .has_value());
+  REQUIRE(
+      history.Append(ModelChangeRecord{.provider = "magpie", .model_id = "m2"})
+          .has_value());
+  REQUIRE(history.Append(LabelRecord{.target_id = *u2, .label = "mark"})
+              .has_value());
+
+  const ContextCompiler compiler;
+  const InferenceRequest req = compiler.Compile("ignored", history, "m2");
+  CHECK(req.system == "Base system.\n\nAppendment.\n\nSecB-v2");
+  REQUIRE(req.tools.size() == 2);
+  CHECK(req.tools[0].name == "read");
+  CHECK(req.tools[1].name == "grep");
+
+  REQUIRE(req.messages.size() == 3);
+  CHECK(req.messages[0].content == "edited prompt");
+  CHECK(req.messages[1].content.find("visible") != std::string::npos);
+  CHECK(req.messages[2].content == "custom note");
+}
+
+TEST_CASE(
+    "ContextCompiler: compaction without embedded systemMessage retains prior "
+    "system deltas and assistant context_edit preserves structured blocks") {
+  ConversationHistory history{"s-comp-no-sys"};
+  REQUIRE(
+      history
+          .Append(SystemMessageRecord{
+              .content = "Base system.",
+              .sections = {SystemSectionDelta{.name = "s1", .value = "KeepMe"}},
+              .tools_added = {pike::ai::ToolSchema{
+                  .name = "read", .description = "r", .parameters_json = "{}"}},
+          })
+          .has_value());
+  REQUIRE(history.Append(UserPromptRecord{.text = "old"}).has_value());
+  REQUIRE(history
+              .Append(CompactionBoundaryRecord{
+                  .summary = "prior summary",
+                  .first_kept_record_id = "",
+                  .kept_record_count = 0,
+              })
+              .has_value());
+  const auto ast_id =
+      history.Append(AssistantTurnRecord{.text = "original reply"});
+  REQUIRE(ast_id.has_value());
+  REQUIRE(
+      history
+          .Append(ContextEditRecord{
+              .target_id = *ast_id,
+              .omit = false,
+              .replacement_text = "edited reply",
+              .replacement_assistant_blocks =
+                  {pike::ai::ThinkingBlock{.thinking = "edited thought",
+                                           .signature = "tsig"},
+                   pike::ai::TextBlock{.text = "edited reply",
+                                       .signature = "xsig"},
+                   pike::ai::ToolUseBlock{.id = "c1",
+                                          .name = "read",
+                                          .input_json = R"({"path":"a"})"}},
+              .replacement_tool_calls = {ToolCallRecord{
+                  .id = "c1", .name = "read", .arguments = R"({"path":"a"})"}},
+              .replacement_is_array = true,
+          })
+          .has_value());
+
+  const ContextCompiler compiler;
+  const InferenceRequest req = compiler.Compile("fallback", history, "m1");
+  CHECK(req.system == "Base system.\n\nKeepMe");
+  REQUIRE(req.tools.size() == 1);
+  CHECK(req.tools[0].name == "read");
+
+  REQUIRE(req.messages.size() == 2);
+  CHECK(req.messages[0].content == "[Compaction summary] prior summary");
+  CHECK(req.messages[1].content == "edited reply");
+  REQUIRE(req.messages[1].blocks.size() == 3);
+  REQUIRE(req.messages[1].tool_calls.size() == 1);
+  CHECK(req.messages[1].tool_calls[0].id == "c1");
 }
 
 TEST_CASE(

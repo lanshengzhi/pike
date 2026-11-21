@@ -295,8 +295,12 @@ TEST_CASE("PromptRun: a single-turn answer completes without tools") {
   REQUIRE(result.has_value());
   CHECK(adapter.Requests().size() == 1);
   CHECK(LastAssistantText(history) == "plain answer");
-  // UserPrompt + AssistantTurn + RunOutcomeRecord
-  CHECK(history.ActiveRecords().size() == 3);
+  // UserPrompt + AssistantTurn (stopReason rides on the assistant entry).
+  REQUIRE(history.ActiveRecords().size() == 2);
+  const auto* assistant =
+      std::get_if<AssistantTurnRecord>(&history.ActiveRecords()[1]);
+  REQUIRE(assistant != nullptr);
+  CHECK(assistant->stop_reason == "stop");
 }
 
 TEST_CASE("PromptRun: adapter stream errors propagate as terminal failures") {
@@ -545,7 +549,7 @@ TEST_CASE(
   // The injected message is a durable Conversation Record between the tool
   // results and the answering assistant turn, so a resume sees it too.
   const auto records = history.ActiveRecords();
-  REQUIRE(records.size() == 7);  // 6 turn records + RunOutcomeRecord
+  REQUIRE(records.size() == 6);
   CHECK(std::holds_alternative<ToolExecutionRecord>(records[3]));
   const auto* injected_record = std::get_if<UserPromptRecord>(&records[4]);
   REQUIRE(injected_record != nullptr);
@@ -553,6 +557,7 @@ TEST_CASE(
   const auto* final_assistant = std::get_if<AssistantTurnRecord>(&records[5]);
   REQUIRE(final_assistant != nullptr);
   CHECK(final_assistant->text == "Done.");
+  CHECK(final_assistant->stop_reason == "stop");
 }
 
 TEST_CASE("PromptRun: a follow-up is injected only when the run would settle") {

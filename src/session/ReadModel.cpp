@@ -1,6 +1,7 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -45,13 +46,44 @@ void RemoveActiveTool(ReadModelBase& base, std::string_view tool_call_id) {
   }
 }
 
+void UpdateLabel(std::vector<ReadLabel>& labels, std::string_view target_id,
+                 const std::optional<std::string>& label) {
+  const auto it = std::find_if(
+      labels.begin(), labels.end(),
+      [&](const ReadLabel& item) { return item.target_id == target_id; });
+  if (!label.has_value() || label->empty()) {
+    if (it != labels.end()) {
+      labels.erase(it);
+    }
+    return;
+  }
+  if (it != labels.end()) {
+    it->label = *label;
+  } else {
+    labels.push_back(
+        ReadLabel{.target_id = std::string{target_id}, .label = *label});
+  }
+}
+
 void AppendRecord(ReadModelBase& base, std::string record_id,
                   std::string parent_id, ConversationRecord record) {
-  if (const auto* assistant = std::get_if<AssistantTurnRecord>(&record)) {
-    (void)assistant;
+  if (std::holds_alternative<AssistantTurnRecord>(record)) {
     base.streaming_text.clear();
     base.streaming_reasoning.clear();
+  } else if (const auto* info = std::get_if<SessionInfoRecord>(&record)) {
+    base.session_name = info->name.value_or("");
+  } else if (const auto* lbl = std::get_if<LabelRecord>(&record)) {
+    UpdateLabel(base.labels, lbl->target_id, lbl->label);
+  } else if (const auto* mc = std::get_if<ModelChangeRecord>(&record)) {
+    if (!mc->model_id.empty()) {
+      base.model = mc->model_id;
+    }
+  } else if (const auto* tc = std::get_if<ThinkingLevelChangeRecord>(&record)) {
+    if (!tc->thinking_level.empty()) {
+      base.thinking_level = tc->thinking_level;
+    }
   }
+  base.lineage.push_back(record_id);
   base.records.push_back(ReadRecord{
       .id = std::move(record_id),
       .parent_id = std::move(parent_id),
@@ -157,13 +189,38 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
             next.last_error_message = value.error_message;
             next.recovery.error_code = value.error_code;
           } else {
-            // Completed and aborted are not failures. An aborted run keeps
-            // no error projection (ADR-0007): its detail rides the patch and
-            // the journal mirror, not the error state.
             next.last_error_code.clear();
             next.last_error_message.clear();
             next.recovery.error_code.clear();
           }
+        } else if constexpr (std::is_same_v<T, SessionReplaced>) {
+          next.session_id = value.session_id;
+          next.session_file = value.session_file;
+          next.session_dir = value.session_dir;
+          next.cwd = value.cwd;
+          next.parent_session = value.parent_session;
+          next.session_name = value.session_name;
+          next.model = value.model;
+          next.thinking_level = value.thinking_level;
+          next.persisted = value.persisted;
+          next.status = SessionStatus::kIdle;
+          next.active_cursor = value.active_cursor;
+          next.lineage = value.lineage;
+          next.records = value.records;
+          next.labels = value.labels;
+          next.prompt.clear();
+          next.streaming_text.clear();
+          next.streaming_reasoning.clear();
+          next.active_tools.clear();
+          next.recovery = ReadRecoveryState{};
+          next.queued_prompts.clear();
+          next.interrupt_requested = false;
+          next.last_outcome = RunOutcome::kCompleted;
+          next.last_error_code.clear();
+          next.last_error_message.clear();
+          next.forked_editor_text = value.forked_editor_text;
+        } else if constexpr (std::is_same_v<T, SessionExported>) {
+          next.last_export_path = value.output_path;
         } else if constexpr (std::is_same_v<T, SessionClosed>) {
           next.status = SessionStatus::kClosed;
           next.streaming_text.clear();

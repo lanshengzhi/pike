@@ -644,8 +644,7 @@ TEST_CASE(
     script.turns = {TextTurn("AUTO SUMMARY"), TextTurn("done")};
     MockAdapter adapter{std::move(script)};
     pike::session::SessionOpenSpec spec =
-        pike::session::SessionOpenSpec::Resume(session_id);
-    spec.journal_path = db.path();
+        pike::session::SessionOpenSpec::Open(session_id, db.path());
     auto coordinator = SessionCoordinator::Open(loop, adapter, pipeline, config,
                                                 std::move(spec));
     REQUIRE(coordinator.has_value());

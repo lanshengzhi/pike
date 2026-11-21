@@ -98,8 +98,11 @@ std::string TruncateUtf8(std::string_view text, std::size_t max_bytes) {
 }
 
 bool StartsTurn(const ConversationRecord& record) noexcept {
+  if (const auto* bash = std::get_if<UserBashRecord>(&record)) {
+    return !bash->exclude_from_context;
+  }
   return std::holds_alternative<UserPromptRecord>(record) ||
-         std::holds_alternative<UserBashRecord>(record) ||
+         std::holds_alternative<CustomMessageRecord>(record) ||
          std::holds_alternative<BranchSummaryRecord>(record) ||
          std::holds_alternative<CompactionBoundaryRecord>(record);
 }
@@ -117,6 +120,9 @@ std::string RenderRecord(const ConversationRecord& record,
           text = "User: ";
           text += value.text;
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
+          if (value.stop_reason == "aborted" || value.stop_reason == "error") {
+            return;
+          }
           text = "Assistant: ";
           text += value.text;
           for (const ToolCallRecord& call : value.tool_calls) {
@@ -138,18 +144,34 @@ std::string RenderRecord(const ConversationRecord& record,
             text += value.error_message;
           }
         } else if constexpr (std::is_same_v<T, UserBashRecord>) {
+          if (value.exclude_from_context) {
+            return;
+          }
           text = "User shell: ";
           text += value.command;
           text += "\nOutput: ";
           text += value.output;
+        } else if constexpr (std::is_same_v<T, CustomMessageRecord>) {
+          text = "Custom (";
+          text += value.custom_type;
+          text += "): ";
+          text += value.content_text;
         } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
           text = "Branch summary: ";
           text += value.summary;
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
           text = "Previous compaction summary: ";
           text += value.summary;
-        } else if constexpr (std::is_same_v<T, RunOutcomeRecord>) {
-          // Never selected into digests or token budgets (ADR-0007).
+        } else if constexpr (std::is_same_v<T, SystemMessageRecord> ||
+                             std::is_same_v<T, ModelChangeRecord> ||
+                             std::is_same_v<T, ThinkingLevelChangeRecord> ||
+                             std::is_same_v<T, UsageRecord> ||
+                             std::is_same_v<T, ContextEditRecord> ||
+                             std::is_same_v<T, LabelRecord> ||
+                             std::is_same_v<T, SessionInfoRecord> ||
+                             std::is_same_v<T, CustomEntryRecord> ||
+                             std::is_same_v<T, UnknownEntryRecord>) {
+          // Never selected into digests or token budgets.
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");
         }
@@ -223,7 +245,7 @@ std::size_t ChooseCutPoint(const CompactionConfig& config,
   const std::size_t count = entries.size();
   // Valid cut points are model-visible content records that are not tool
   // results (a tool result must stay paired with its tool call). Boundaries
-  // and RunOutcomeRecord bookkeeping are never valid cut points.
+  // and non-context metadata entries are never valid cut points.
   std::vector<std::size_t> cut_points;
   cut_points.reserve(count - span_start);
   for (std::size_t i = span_start; i < count; ++i) {
@@ -316,6 +338,15 @@ Result<std::optional<CompactionPlan>> BuildPlan(
   CompactionPlan plan;
   plan.compacted_record_count = content_count;
   plan.kept_record_count = count - cut;
+  std::int64_t estimated_before = 0;
+  for (std::size_t i = window.span_start; i < count; ++i) {
+    if (detail::IsVisibleContent(*entries[i].record)) {
+      estimated_before += static_cast<std::int64_t>(
+          EstimateRecordTokens(config, *entries[i].record));
+    }
+  }
+  plan.tokens_before = estimated_before;
+  plan.system_message = detail::ReplayActiveSystemMessage(entries, window);
   plan.previous_summary = window.last_boundary < cut
                               ? std::string{window.previous_summary}
                               : std::string{};
@@ -401,6 +432,8 @@ Result<std::optional<CompactionBoundaryRecord>> FinalizeCompactionBoundary(
       .compacted_record_count = plan.compacted_record_count,
       .first_kept_record_id = std::move(plan.first_kept_record_id),
       .kept_record_count = plan.kept_record_count,
+      .tokens_before = plan.tokens_before,
+      .system_message = std::move(plan.system_message),
   }};
 }
 

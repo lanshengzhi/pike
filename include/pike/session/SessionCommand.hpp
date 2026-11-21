@@ -37,16 +37,20 @@ struct ClearQueuedPrompts {};
 // the next run or for the frontend to clear (ADR-0007).
 struct InterruptRun {};
 
-// Re-points the active cursor at an earlier record; the next append branches
-// from there.
+// Re-points the active cursor at an earlier record (or empty to reset to root
+// for `/tree` navigation); the next append branches from there. When `summary`
+// is non-empty, commits a BranchSummaryRecord from the abandoned leaf.
 struct SwitchBranch {
   std::string record_id{};
+  std::string summary{};
 };
 
 // Executes a user shell command and records it as a UserBashRecord.
 struct RunUserBash {
   std::string command{};
   std::optional<std::int32_t> timeout_ms{};
+  // When true (`!!` prefix), recorded with `excludeFromContext: true`.
+  bool exclude_from_context{false};
 };
 
 // Replaces the model id used for subsequent Prompt Runs. Idle-only; frontend
@@ -72,11 +76,74 @@ struct AppendBranchSummary {
   std::string source_record_id{};
 };
 
+// Starts a fresh session in the current session directory (`/new`). Idle-only.
+struct NewSession {
+  std::string session_id{};
+  std::string parent_session{};
+  std::string name{};
+};
+
+// Loads and switches to another persisted session by file path or full/partial
+// ID (`/resume`). Idle-only.
+struct ResumeSession {
+  std::string session_path_or_id{};
+};
+
+// Sets or clears the session display name via a `session_info` entry (`/name`).
+// Idle-only.
+struct SetSessionName {
+  std::string name{};
+};
+
+// Sets or clears a user-defined bookmark label on `target_id` via a `label`
+// entry (`/tree` label action). Idle-only.
+struct SetEntryLabel {
+  std::string target_id{};
+  std::optional<std::string> label{};
+};
+
+// Forks the current session into a new session file containing the branch up to
+// `entry_id` (`/fork`). Matches pi's fork semantics:
+// - `at_entry == false` (default): `entry_id` names a user message; forks at
+//   `entry.parent_id` and projects that user message text into
+//   `ReadModelBase::forked_editor_text`.
+// - `at_entry == true` (or empty `entry_id`): forks inclusively at `entry_id`
+//   (or the active cursor when empty).
+struct ForkSession {
+  std::string entry_id{};
+  bool at_entry{false};
+};
+
+// Clones the entire current session into a new session with a fresh ID and
+// `parentSession` pointing to the current session file (`/clone`). Idle-only.
+struct CloneSession {};
+
+// Validates and imports an external `.jsonl` session file into the current
+// session directory and switches to it (`/import`). Idle-only.
+struct ImportSession {
+  std::string input_path{};
+};
+
+enum class SessionExportFormat : std::uint8_t {
+  kAuto = 0,  // `.jsonl` suffix -> JSONL, otherwise HTML.
+  kHtml,
+  kJsonl,
+};
+
+// Exports the active session to HTML or JSONL (`/export`). Idle-only.
+// Publishes SessionExported on the Read Model stream with the written path.
+struct ExportSession {
+  std::string output_path{};
+  SessionExportFormat format{SessionExportFormat::kAuto};
+};
+
 struct CloseSession {};
 
 using SessionCommand =
     std::variant<SubmitPrompt, InterruptRun, SwitchBranch, RunUserBash,
                  SwitchModel, CompactSession, AppendBranchSummary,
-                 ClearQueuedPrompts, CloseSession>;
+                 ClearQueuedPrompts, NewSession, ResumeSession, SetSessionName,
+                 SetEntryLabel, ForkSession, CloneSession, ImportSession,
+                 ExportSession, CloseSession>;
 
 }  // namespace pike::session

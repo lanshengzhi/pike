@@ -2,7 +2,7 @@
 
 [![verification](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml/badge.svg)](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml)
 
-**pike** is a deterministic, single-threaded C++23 coding-agent runtime for Linux. It streams replies through the local magpie LLM gateway, executes workspace and MCP tools, and persists every conversation record to a branched SQLite WAL journal.
+**pike** is a deterministic, single-threaded C++23 coding-agent runtime for Linux. It streams replies through the local magpie LLM gateway, executes workspace and MCP tools, and persists every conversation record to a branched `pi` JSONL v3 session file.
 
 It is built around [**Agentic Ergonomics**](docs/agents/agentic-ergonomics.md): interfaces narrow enough that an agent cannot misread them, sub-second incremental builds, pinpoint test filtering, and failure output that names the exact `file:line` frame instead of burying it in a log.
 
@@ -15,7 +15,7 @@ It is built around [**Agentic Ergonomics**](docs/agents/agentic-ergonomics.md): 
 - **Deterministic provider I/O.** An incremental, byte-boundary-invariant SSE parser feeds the Chat Completions decoder. Recorded streams replay through the same parser in the `MockAdapter`, so a production edge case becomes a regression test without live credentials.
 - **Workspace tools with real guards.** `read`, `write`, `edit`, `bash`, and an embedded QuickJS-ng `codemode` sandbox. `edit` applies one or more `oldText`/`newText` replacements per call, each matched against the original file and required to be unique and non-overlapping before anything is written. Paths are confined to the workspace (including symlink escapes), authorization is re-checked before every mutation, read-only tool groups run concurrently, and mutating tools stay in strict request order.
 - **MCP on both transports.** `stdio` JSON-RPC servers and Streamable-HTTP servers register their tools as `mcp__<server>__<tool>`, with a POSIX loopback OAuth flow and a credential store.
-- **Durable, branched sessions.** Records are ordered in SQLite WAL, the history is an in-memory tree, and `--resume` / `--fork` reopen or branch any earlier point without leaking sibling branches into the model context.
+- **Durable, branched sessions.** Sessions persist as append-only `pi`-compatible JSONL v3 trees under `<agent-dir>/sessions/--<encoded-cwd>--/<timestamp>_<session-id>.jsonl` with lazy creation, `--no-session` ephemeral mode, and `--continue` / `--session` / `--fork` / `/tree` without leaking sibling branches into the model context.
 - **Structured recovery.** Each Prompt Run's Recovery Policy retries transient failures with bounded exponential backoff (honoring `retry_after_ms`). `ContextCompaction` runs LLM summarization on context overflow or when a configured context-window threshold is crossed, replaces only the old prefix, and keeps recent records (including complete tool-call/tool-result pairs).
 - **Two frontends, one state stream.** Print mode and the interactive TUI both consume only `SessionCommand` input and a versioned `ReadModel` (`Base` + `Patch`) output. The TUI commits finalized blocks to native terminal scrollback and redraws only the active bottom region.
 - **Offline verification loop.** A single `doctest` binary covers unit, protocol-replay, PTY, and end-to-end CLI/TUI seams with no API keys or external daemons.
@@ -82,17 +82,24 @@ PIKE_PROVIDER=mock ./build/dev/pike -p "hello"
 | `pike "prompt"` | TUI with the prompt pre-filled, or print mode when a stream is redirected |
 | `pike -p, --print "prompt"` | Run one or more prompts, write the final assistant text to stdout, exit |
 | `pike models` | List chat model IDs available from magpie |
-| `pike sessions` | List persisted sessions (read-only; never creates the database) |
+| `pike sessions` | List persisted sessions (read-only; never creates the session directory) |
 | `-h, --help` | Help |
 | `-v, --version` | Version |
-| `--resume <SESSION_ID>` | Resume a persisted session (TUI, or print mode) |
-| `--fork <RECORD_ID>` | Fork from an earlier record of the resumed session; requires `--resume` |
+| `-c, --continue` | Continue the most recent session for the current directory |
+| `-r, --resume` | Open the interactive session selector (TUI) |
+| `--session <PATH\|ID>` | Open a session by file path or full/partial ID |
+| `--session-id <ID>` | Use current directory's existing session with ID, or create one with that ID |
+| `--session-dir <DIR>` | Override directory for session storage and lookup |
+| `--fork <PATH\|ID>` | Fork an existing session into a new session file linked via `parentSession` |
+| `--no-session` | Run ephemerally in memory without writing any session file |
+| `-n, --name <NAME>` | Set session display name |
 | `--` | End option parsing, so a prompt may start with `-` |
 
 ```bash
 pike -p "explain the recovery policy"
-pike -p --resume s-9b48be2b1044ee14 "continue where we left off"
-pike -p --resume s-9b48be2b1044ee14 --fork r-209ea8bc05afa4fb "try the other approach"
+pike -p -c "continue where we left off"
+pike -p --session 01948b20 "follow up on that session"
+pike -p --fork 01948b20 "try the other approach"
 git diff | pike -p "review this change"
 pike -p @notes.md "summarize these notes"
 pike -p "first prompt" "second prompt"
@@ -110,13 +117,20 @@ The TUI renders the editor, status bar, and live tool cards in place while final
 | --- | --- |
 | `/model` | Open the model selector |
 | `/model <id>` | Switch the model id |
-| `/session` | Open the session selector (includes "+ new session") |
-| `/session <id>` | Switch to a persisted session |
+| `/new` | Start a new session |
+| `/resume [path\|id]` | Open the session selector or resume a session directly |
+| `/name [name]` | Show or set the session display name |
+| `/session` | Show current session ID, name, record count, and file path |
+| `/tree [entry\|root]` | Navigate the session branch tree |
+| `/fork [entry]` | Fork the session into a new `.jsonl` file |
+| `/clone` | Clone the current session into a new session file |
+| `/import <path.jsonl>` | Import a JSONL v3 session file |
+| `/export [path]` | Export the session to standalone HTML or branch JSONL |
 | `/compact [instructions]` | Summarize the active branch through the model, keep recent records, and optionally focus the summary on `instructions` |
-| `/clear` | Close the session and start a fresh one |
 | `/help` | Show the command hint in the status bar |
 | `/exit`, `/quit` | Exit |
-| `!<command>` | Run a shell command in the workspace without asking the model |
+| `!<command>` | Run a shell command in the workspace and include its output in LLM context |
+| `!!<command>` | Run a shell command in the workspace (`excludeFromContext: true`) |
 
 | Key | Action |
 | --- | --- |
@@ -229,7 +243,8 @@ Location: `$XDG_CONFIG_HOME/pike/mcp.json`, or the path in `PIKE_MCP_CONFIG` (a 
 | `PIKE_WORKSPACE` | Workspace root for tools (default: current directory) |
 | `PIKE_MCP_CONFIG` | Explicit `mcp.json` path |
 | `PIKE_MCP_CREDENTIALS` | MCP credential store path |
-| `PIKE_SESSION_DB` | Session journal path |
+| `PIKE_AGENT_DIR` | Agent directory root (default: `~/.pike/agent`) |
+| `PIKE_SESSION_DIR` | Explicit session storage directory override |
 | `PIKE_TRACE` | Record provider HTTP/SSE traffic to a replayable file |
 | `PIKE_RECOVERY_MAX_RETRIES` | Print mode: retry budget after the first attempt (default `4`; `0` disables retries) |
 | `PIKE_MOCK_SSE` | Replay one recorded `.sse` file |
@@ -243,7 +258,7 @@ Location: `$XDG_CONFIG_HOME/pike/mcp.json`, or the path in `PIKE_MCP_CONFIG` (a 
 | Path | Contents |
 | --- | --- |
 | `$XDG_CONFIG_HOME/pike/mcp.json` | MCP server definitions |
-| `$XDG_DATA_HOME/pike/sessions.db` | SQLite WAL session journal |
+| `~/.pike/agent/sessions/--<encoded-cwd>--/*.jsonl` | `pi` JSONL v3 session files |
 | `$XDG_STATE_HOME/pike/mcp-credentials.json` | OAuth tokens for MCP servers |
 | `$XDG_CACHE_HOME/pike-fetchcontent/` | Shared FetchContent downloads and source checkouts; build outputs are local |
 | `build/dev/` | Default local build tree (`pike`, `pike_tests`, fixture servers) |
@@ -259,7 +274,7 @@ pike is a strict acyclic DAG. The Headless Core knows nothing about terminals, a
 | `pike_support` | `Result<T>` / `Status` error spine, `epoll` `EventLoop`, timers, subprocesses, `libcurl` multi-socket transport |
 | `pike_ai` | Product-neutral inference types, SSE parser, magpie gateway client, model catalog, mock adapter, trace recorder |
 | `pike_tools` | Five-stage Tool Pipeline, built-in workspace tools, QuickJS codemode sandbox, MCP clients and OAuth |
-| `pike_session` | Conversation records, branched history, context compiler, turn engine, recovery and compaction, SQLite journal, session coordinator, Read Model |
+| `pike_session` | Conversation records, branched history, context compiler, prompt run, recovery and compaction, JSONL v3 journal, session coordinator, Read Model |
 | `pike_frontend_cli` | Argument parsing, `models` / `sessions` commands, print mode |
 | `pike_frontend_tui` | Terminal input/renderer, main-screen scrollback flow, multi-line editor, input history, completion, selectors and slash commands |
 | `pike` | Composition root and entry point |
@@ -268,7 +283,7 @@ pike is a strict acyclic DAG. The Headless Core knows nothing about terminals, a
 Invariants enforced by the build:
 
 - All targets compile with `-fno-exceptions -fno-rtti` and `-Wall -Wextra -Wconversion -Werror=return-type`.
-- `<curl/curl.h>`, `<sqlite3.h>`, and `<quickjs.h>` never appear in public headers.
+- `<curl/curl.h>` and `<quickjs.h>` never appear in public headers.
 - `pike_support` → `pike_ai` → `pike_tools` → `pike_session`; lower layers never depend on higher ones, and the core never links FTXUI or a frontend.
 - `CMakeLists.txt` runs an automated boundary check at configure time and writes the verified target graph to `build/dev/pike_target_graph.txt`.
 
@@ -312,7 +327,7 @@ PIKE_BUILD_DIR=build/sanitize ./scripts/check.sh
 
 The suite is fully offline. It uses the mock adapter, recorded SSE fixtures, real POSIX pipes/processes, loopback sockets, a headless PTY, and deterministic fake MCP servers (`pike_fake_mcp_server`, `pike_fake_mcp_http_server`). CI runs the complete suite three times in a row on GCC and Clang 19, plus a cold-cache leg that simulates a fresh clone and an ASan + UBSan leg on GCC.
 
-Live magpie gateway checks are separate and optional: they may spend real quota and are never part of `check.sh`. Use print mode with a temporary `PIKE_SESSION_DB` and workspace to exercise real streaming, tools, resume, and compaction without touching normal sessions; set a gateway key if the gateway requires one.
+Live magpie gateway checks are separate and optional: they may spend real quota and are never part of `check.sh`. Use print mode with a temporary `PIKE_SESSION_DIR` (or `--no-session`) and workspace to exercise real streaming, tools, resume, and compaction without touching normal sessions; set a gateway key if the gateway requires one.
 
 Record a live stream and turn it into a fixture:
 
@@ -357,11 +372,9 @@ docs/                  ADRs and agent-facing process docs
 - **No packaging.** No `install` rules, containers, or release artifacts yet.
 - **Startup model snapshot.** `/model` uses magpie's catalog as it stood when pike started; restart after changing available models.
 - **Proactive compaction needs model metadata.** Model Runtime populates `context_window_tokens` when magpie's catalog supplies a window for the selected model; unknown windows fall back to `ContextLengthExceeded` recovery. `reserve_tokens`, `keep_recent_tokens`, and the token estimator remain configurable through `CompactionConfig`.
-- **Minimal session management.** `pike sessions` lists only; there is no delete, rename, or export command.
 - **Process-local input history.** `↑`/`↓` walk the prompts submitted in the current process; history is not persisted across restarts.
 - **Minimal queue display.** Enter submits Steering messages and Alt+Enter submits Follow-Up messages; queued-message review and Alt+Up restoration are not implemented yet.
 - **No subagents or plugin system.** Tools are the five built-ins plus configured MCP servers.
-- **No legacy `pi` JSONL compatibility.** SQLite WAL is the sole authoritative session store.
 
 ## License
 

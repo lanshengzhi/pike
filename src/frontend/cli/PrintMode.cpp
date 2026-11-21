@@ -155,12 +155,7 @@ int RunPrintMode(const PrintOptions& options) {
 
   auto runtime = pike::frontend::FrontendRuntime::Open(
       pike::frontend::FrontendRuntime::Options{
-          .session =
-              pike::session::SessionOpenSpec{
-                  .title = options.prompts.front(),
-                  .resume_session_id = options.resume_session_id,
-                  .fork_record_id = options.fork_record_id,
-              },
+          .session = options.session,
       },
       [](std::string_view server_name, std::string_view url) {
         WriteStderr("MCP server '" + std::string{server_name} +
@@ -231,6 +226,8 @@ int RunPrintMode(const PrintOptions& options) {
                   std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
                   std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
                   std::is_same_v<T, pike::session::CompactionStarted> ||
+                  std::is_same_v<T, pike::session::SessionReplaced> ||
+                  std::is_same_v<T, pike::session::SessionExported> ||
                   std::is_same_v<T, pike::session::SessionClosed>) {
                 // These patches do not affect the final print result.
               } else {

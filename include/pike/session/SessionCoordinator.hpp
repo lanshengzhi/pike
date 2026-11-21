@@ -40,35 +40,90 @@ namespace pike::session {
 class ConversationHistory;
 class SessionCoordinator;
 
-// Frontend-described intent for which durable session a coordinator should
-// open (GLOSSARY.md "Session Command" boundary). Frontends pass this
-// instead of naming JournalWriter or ConversationHistory: journal-path
-// resolution, journal opening, and history create/load/fork all happen
-// inside pike_session (ADR-0004).
+// Frontend-described intent for which session a coordinator should open
+// (GLOSSARY.md "Session Command" boundary, ADR-0004, ADR-0009). Frontends
+// pass this instead of naming JournalWriter or ConversationHistory: directory
+// resolution, `.jsonl` opening, forking, and `--no-session` handling all live
+// inside pike_session.
 struct SessionOpenSpec {
-  // New-session journal title; ignored when resuming.
-  std::string title{};
-  // Empty opens a fresh session; non-empty loads that persisted session.
-  std::string resume_session_id{};
-  // Optional with resume_session_id: re-point the active cursor at this
-  // earlier record before the coordinator starts, so the next append
-  // branches from there (equivalent to submitting SwitchBranch first).
-  std::string fork_record_id{};
-  // Empty resolves DefaultSessionDatabasePath() (PIKE_SESSION_DB, then XDG,
-  // then HOME); non-empty overrides it (tests, dedicated journal files).
-  std::string journal_path{};
+  enum class Mode : std::uint8_t {
+    kNew = 0,    // Fresh session (lazy `.jsonl` creation on first commit).
+    kContinue,   // Continue most recent session for cwd, or create new.
+    kOpen,       // Open by file path or full/partial ID (`--session`).
+    kFork,       // Fork source path or ID into cwd (`--fork`).
+    kSessionId,  // Open exact ID in cwd if present, else create with that ID.
+    kInMemory,   // Ephemeral `--no-session` operation (never writes disk).
+  };
 
-  [[nodiscard]] static SessionOpenSpec New(std::string title) {
+  Mode mode{Mode::kNew};
+  // Target path or full/partial ID for kOpen / kFork.
+  std::string session_arg{};
+  // Explicit session ID for kSessionId, kFork (optional), or kInMemory.
+  std::string session_id{};
+  // Explicit session display name (`-n`/`--name`), recorded as `session_info`.
+  std::string name{};
+  // Optional working directory; empty uses process cwd.
+  std::string cwd{};
+  // Optional base session directory override (`--session-dir`); empty resolves
+  // `PIKE_SESSION_DIR` then `<agent-dir>/sessions/--<encoded-cwd>--`.
+  std::string session_dir{};
+  // Optional record id to branch from after opening (used by tests /
+  // programmatic hosts).
+  std::string fork_record_id{};
+
+  [[nodiscard]] static SessionOpenSpec New(std::string name = {},
+                                           std::string session_dir = {}) {
     SessionOpenSpec spec;
-    spec.title = std::move(title);
+    spec.mode = Mode::kNew;
+    spec.name = std::move(name);
+    spec.session_dir = std::move(session_dir);
     return spec;
   }
 
-  [[nodiscard]] static SessionOpenSpec Resume(std::string session_id,
-                                              std::string fork_record_id = {}) {
+  [[nodiscard]] static SessionOpenSpec InMemory(std::string session_id = {},
+                                                std::string name = {}) {
     SessionOpenSpec spec;
-    spec.resume_session_id = std::move(session_id);
+    spec.mode = Mode::kInMemory;
+    spec.session_id = std::move(session_id);
+    spec.name = std::move(name);
+    return spec;
+  }
+
+  [[nodiscard]] static SessionOpenSpec Continue(std::string session_dir = {}) {
+    SessionOpenSpec spec;
+    spec.mode = Mode::kContinue;
+    spec.session_dir = std::move(session_dir);
+    return spec;
+  }
+
+  [[nodiscard]] static SessionOpenSpec Open(std::string path_or_id,
+                                            std::string session_dir = {},
+                                            std::string fork_record_id = {}) {
+    SessionOpenSpec spec;
+    spec.mode = Mode::kOpen;
+    spec.session_arg = std::move(path_or_id);
+    spec.session_dir = std::move(session_dir);
     spec.fork_record_id = std::move(fork_record_id);
+    return spec;
+  }
+
+  [[nodiscard]] static SessionOpenSpec Fork(std::string path_or_id,
+                                            std::string session_dir = {},
+                                            std::string session_id = {}) {
+    SessionOpenSpec spec;
+    spec.mode = Mode::kFork;
+    spec.session_arg = std::move(path_or_id);
+    spec.session_dir = std::move(session_dir);
+    spec.session_id = std::move(session_id);
+    return spec;
+  }
+
+  [[nodiscard]] static SessionOpenSpec WithSessionId(
+      std::string session_id, std::string session_dir = {}) {
+    SessionOpenSpec spec;
+    spec.mode = Mode::kSessionId;
+    spec.session_id = std::move(session_id);
+    spec.session_dir = std::move(session_dir);
     return spec;
   }
 };
@@ -143,6 +198,8 @@ struct CompactionPlan {
   std::size_t compacted_record_count{0};
   std::size_t kept_record_count{0};
   std::string first_kept_record_id{};
+  std::int64_t tokens_before{0};
+  std::optional<SystemMessageRecord> system_message{};
   // Bounded, newest-first transcript digest handed to the summarizer.
   std::string transcript_digest{};
   // Deterministic replacement used when a summarizer returns an empty string.
@@ -169,17 +226,12 @@ using CompactionSummarizer =
 // activity serialization, and coordinated history commits (GLOSSARY.md
 // "Session Coordinator"). All frontend interaction goes through Submit()
 // and the single versioned Read Model stream.
-//
-// Prompt admission (GLOSSARY.md "Prompt Queue"): at idle a SubmitPrompt starts
-// a Prompt Run immediately; while a run is active the message is queued as a
-// Steering or Follow-Up message and injected by the active Prompt Run at its
-// next injection boundary. The queue is part of the Read Model, survives an
-// aborted/failed run, and is dropped only by ClearQueuedPrompts.
 class SessionCoordinator {
  public:
   struct Config {
     std::string system_prompt{};
     std::string model{};
+    std::string provider{};
     // Unified thinking level for Prompt Run requests. The routing adapter
     // clamps it to the active model's capability before dispatch.
     pike::ai::ThinkingLevel thinking{pike::ai::ThinkingLevel::kOff};
@@ -213,13 +265,9 @@ class SessionCoordinator {
   SessionCoordinator(SessionCoordinator&&) = delete;
   SessionCoordinator& operator=(SessionCoordinator&&) = delete;
 
-  // Opens the durable session described by `spec` and returns a coordinator
-  // that owns the journal writer and conversation history. The optional fork
-  // is applied before the first Base snapshot, so a resumed+forked session
-  // observes the forked cursor exactly as if SwitchBranch had been the first
-  // command. This is the only session-lifecycle entrypoint frontends use
-  // (ADR-0004); the borrowing constructor below remains the seam for tests
-  // and other in-memory history hosts.
+  // Opens the durable or in-memory session described by `spec` and returns a
+  // coordinator that owns the journal writer and conversation history. This is
+  // the only session-lifecycle entrypoint frontends use (ADR-0004).
   [[nodiscard]] static pike::Result<std::unique_ptr<SessionCoordinator>> Open(
       pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
       pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec);
@@ -260,8 +308,6 @@ class SessionCoordinator {
   friend class ReadModelSubscription;
 
   struct Impl;
-  // Wraps an already-opened Impl (used by Open()); takes over ownership
-  // bookkeeping such as the subscription back-pointer.
   explicit SessionCoordinator(std::unique_ptr<Impl> impl);
 
   std::unique_ptr<Impl> impl_;

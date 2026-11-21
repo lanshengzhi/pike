@@ -5,6 +5,7 @@
 
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,7 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
         if constexpr (std::is_same_v<T, UserPromptRecord>) {
           message.role = pike::ai::MessageRole::kUser;
           message.content = rec.text;
+          message.content_blocks = rec.content_blocks;
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
           message.role = pike::ai::MessageRole::kAssistant;
           message.content = rec.text;
@@ -57,6 +59,7 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
         } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
           message.role = pike::ai::MessageRole::kTool;
           message.content = rec.content;
+          message.content_blocks = rec.content_blocks;
           message.tool_use_id = rec.tool_call_id;
           message.tool_call_id = rec.tool_call_id;
         } else if constexpr (std::is_same_v<T, UserBashRecord>) {
@@ -69,14 +72,64 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
           message.role = pike::ai::MessageRole::kUser;
           message.content = "[Compaction summary] " + rec.summary;
-        } else if constexpr (std::is_same_v<T, RunOutcomeRecord>) {
-          // Filtered out before compilation; it is session bookkeeping.
+        } else if constexpr (std::is_same_v<T, CustomMessageRecord>) {
+          message.role = pike::ai::MessageRole::kUser;
+          message.content = rec.content_text;
+          message.content_blocks = rec.content_blocks;
+        } else if constexpr (std::is_same_v<T, SystemMessageRecord> ||
+                             std::is_same_v<T, ModelChangeRecord> ||
+                             std::is_same_v<T, ThinkingLevelChangeRecord> ||
+                             std::is_same_v<T, UsageRecord> ||
+                             std::is_same_v<T, ContextEditRecord> ||
+                             std::is_same_v<T, LabelRecord> ||
+                             std::is_same_v<T, SessionInfoRecord> ||
+                             std::is_same_v<T, CustomEntryRecord> ||
+                             std::is_same_v<T, UnknownEntryRecord>) {
+          // Filtered out or replayed separately before compilation.
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");
         }
       },
       record);
   return message;
+}
+
+bool IsEditableRecord(const ConversationRecord& record) noexcept {
+  return std::holds_alternative<UserPromptRecord>(record) ||
+         std::holds_alternative<AssistantTurnRecord>(record) ||
+         std::holds_alternative<ToolExecutionRecord>(record) ||
+         std::holds_alternative<CustomMessageRecord>(record);
+}
+
+void ApplyContextEdit(pike::ai::ModelMessage& message,
+                      const ContextEditRecord& edit) {
+  message.content = edit.replacement_text;
+  if (message.role == pike::ai::MessageRole::kAssistant) {
+    message.blocks.clear();
+    message.tool_calls.clear();
+    message.content_blocks.clear();
+    if (!edit.replacement_assistant_blocks.empty()) {
+      message.blocks = edit.replacement_assistant_blocks;
+    } else if (!edit.replacement_blocks.empty()) {
+      for (const pike::ai::ContentBlock& blk : edit.replacement_blocks) {
+        if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+          if (!tb->signature.empty()) {
+            message.blocks.push_back(*tb);
+          }
+        }
+      }
+    }
+    message.tool_calls.reserve(edit.replacement_tool_calls.size());
+    for (const ToolCallRecord& call : edit.replacement_tool_calls) {
+      message.tool_calls.push_back(pike::ai::ToolCallRef{
+          .id = call.id,
+          .name = call.name,
+          .arguments = call.arguments,
+      });
+    }
+  } else {
+    message.content_blocks = edit.replacement_blocks;
+  }
 }
 
 pike::ai::InferenceRequest CompileEntries(
@@ -88,6 +141,31 @@ pike::ai::InferenceRequest CompileEntries(
 
   const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
   const std::size_t count = entries.size();
+
+  // Replay incremental system prompt & tool deltas matching pi's
+  // buildSessionContext() / getCurrentSystemMessage().
+  if (const auto replayed_sys =
+          detail::ReplayActiveSystemMessage(entries, window);
+      replayed_sys.has_value()) {
+    const std::string rendered = detail::RenderSystemMessageText(*replayed_sys);
+    if (!rendered.empty()) {
+      request.system = rendered;
+    }
+    if (!replayed_sys->tools_added.empty()) {
+      request.tools = replayed_sys->tools_added;
+    }
+  }
+
+  // Collect active branch context_edit entries (latest edit per targetId wins),
+  // matching pi's buildSessionProjection().
+  std::unordered_map<std::string_view, const ContextEditRecord*> edits;
+  for (std::size_t i = window.span_start; i < count; ++i) {
+    if (const auto* edit = std::get_if<ContextEditRecord>(entries[i].record);
+        edit != nullptr && !edit->target_id.empty()) {
+      edits.insert_or_assign(edit->target_id, edit);
+    }
+  }
+
   request.messages.reserve((window.last_boundary < count ? 1 : 0) +
                            (count - window.span_start));
 
@@ -96,10 +174,24 @@ pike::ai::InferenceRequest CompileEntries(
         CompileRecord(*entries[window.last_boundary].record));
   }
   for (std::size_t i = window.span_start; i < count; ++i) {
-    if (!detail::IsVisibleContent(*entries[i].record)) {
+    const ConversationRecord& record = *entries[i].record;
+    if (!detail::IsVisibleContent(record)) {
       continue;
     }
-    request.messages.push_back(CompileRecord(*entries[i].record));
+    const ContextEditRecord* edit = nullptr;
+    if (!entries[i].record_id.empty() && IsEditableRecord(record)) {
+      if (const auto it = edits.find(entries[i].record_id); it != edits.end()) {
+        edit = it->second;
+      }
+    }
+    if (edit != nullptr && edit->omit) {
+      continue;
+    }
+    pike::ai::ModelMessage msg = CompileRecord(record);
+    if (edit != nullptr) {
+      ApplyContextEdit(msg, *edit);
+    }
+    request.messages.push_back(std::move(msg));
   }
   return request;
 }
