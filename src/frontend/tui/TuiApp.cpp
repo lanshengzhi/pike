@@ -1,7 +1,6 @@
 #include "pike/tui/TuiApp.hpp"
 
-#include "pike/ai/ProviderAdapter.hpp"
-#include "pike/frontend/AppWiring.hpp"
+#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
@@ -10,7 +9,6 @@
 #include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
-#include "pike/tools/ToolPipeline.hpp"
 
 #include "Completion.hpp"
 #include "InputHistory.hpp"
@@ -255,29 +253,11 @@ class ResizeWatcher {
 
 class TuiApp {
  public:
-  // `coordinator` is the already-opened initial session (journal open,
-  // history create/load/fork all happened inside pike_session via
-  // SessionCoordinator::Open). `journal_path` is the same path override the
-  // session was opened with (empty = default resolution) and is reused for
-  // session switching and listing; the TUI never names JournalWriter or
-  // ConversationHistory (ADR-0004).
-  TuiApp(pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
-         pike::tools::ToolPipeline& pipeline,
-         std::unique_ptr<pike::session::SessionCoordinator> coordinator,
-         pike::session::SessionCoordinator::Config config,
-         std::string journal_path, std::vector<std::string> model_ids,
-         std::string provider, std::string workspace_root,
-         TerminalRenderer& renderer)
-      : loop_(loop),
-        adapter_(adapter),
-        pipeline_(pipeline),
-        config_(std::move(config)),
-        journal_path_(std::move(journal_path)),
-        model_ids_(std::move(model_ids)),
-        provider_(std::move(provider)),
-        workspace_root_(std::move(workspace_root)),
-        renderer_(renderer),
-        coordinator_(std::move(coordinator)) {}
+  // `runtime` owns the reactor, provider, tool pipeline, MCP servers, and
+  // active SessionCoordinator; the TUI interacts with the session strictly via
+  // SessionCommand + the Read Model stream (ADR-0004).
+  TuiApp(pike::frontend::FrontendRuntime& runtime, TerminalRenderer& renderer)
+      : runtime_(runtime), renderer_(renderer) {}
 
   void SetInitialPrompt(std::string prompt) {
     editor_.SetText(std::move(prompt), kEditorEnd);
@@ -288,14 +268,14 @@ class TuiApp {
     status_message_ =
         "type a prompt  |  Enter sends, Ctrl+J newline  |  !shell  |  "
         "/ and @ auto-complete  |  Ctrl+D exits";
-    base_ = coordinator_->Snapshot();
+    base_ = runtime_.Session().Snapshot();
     committed_.clear();
     pending_prompt_.clear();
-    subscription_ = coordinator_->Subscribe(
+    subscription_ = runtime_.Session().Subscribe(
         0,
         [this](const pike::session::ReadModelEvent& event) { OnEvent(event); });
 
-    const pike::Status registered = loop_.RegisterFd(
+    const pike::Status registered = runtime_.Loop().RegisterFd(
         STDIN_FILENO, EPOLLIN, [this](std::uint32_t /*events*/) { OnInput(); });
     if (!registered.has_value()) {
       renderer_.Finish();
@@ -304,11 +284,11 @@ class TuiApp {
       return 2;
     }
 
-    ResizeWatcher resize_watcher{loop_, [this]() { OnResize(); }};
-    lifetime_op_ = loop_.CreateOp();
-    const pike::Status pumped =
-        loop_.RunUntil(lifetime_op_, pike::EventLoop::Now() + kLifetime);
-    (void)loop_.RemoveFd(STDIN_FILENO);
+    ResizeWatcher resize_watcher{runtime_.Loop(), [this]() { OnResize(); }};
+    lifetime_op_ = runtime_.Loop().CreateOp();
+    const pike::Status pumped = runtime_.Loop().RunUntil(
+        lifetime_op_, pike::EventLoop::Now() + kLifetime);
+    (void)runtime_.Loop().RemoveFd(STDIN_FILENO);
     renderer_.Finish();
     if (!pumped.has_value() && !exit_requested_) {
       std::fprintf(stderr, "%s\n", pike::FormatError(pumped.error()).c_str());
@@ -331,19 +311,15 @@ class TuiApp {
   };
 
   // Opens a new durable session inside pike_session and re-subscribes. On
-  // failure the previous coordinator stays active (the new one already
-  // attached the pipeline's single observer slot, so the destructive
-  // handoff below only runs on success).
+  // failure the previous session stays active inside FrontendRuntime.
   void OpenCoordinator(const pike::session::SessionOpenSpec& spec,
                        bool clear_screen) {
-    auto opened = pike::session::SessionCoordinator::Open(
-        loop_, adapter_, pipeline_, config_, spec);
-    if (!opened.has_value()) {
-      status_message_ = ResultMessage(opened.error());
+    const pike::Result<void> switched = runtime_.SwitchSession(spec);
+    if (!switched.has_value()) {
+      status_message_ = ResultMessage(switched.error());
       RenderActive();
       return;
     }
-    coordinator_.reset();
     subscription_ = pike::session::ReadModelSubscription{};
     base_ = {};
     committed_.clear();
@@ -352,8 +328,7 @@ class TuiApp {
     if (clear_screen) {
       renderer_.ClearScreen();
     }
-    coordinator_ = std::move(*opened);
-    subscription_ = coordinator_->Subscribe(
+    subscription_ = runtime_.Session().Subscribe(
         0,
         [this](const pike::session::ReadModelEvent& event) { OnEvent(event); });
   }
@@ -869,9 +844,11 @@ class TuiApp {
 
   Element StatusElement(int /*width*/) {
     std::string status = "pike";
-    const std::string model = config_.model.empty()
-                                  ? (provider_ == "mock" ? "mock" : "(default)")
-                                  : config_.model;
+    const std::string_view active_model = runtime_.ActiveModel();
+    const std::string model =
+        active_model.empty()
+            ? (runtime_.ProviderName() == "mock" ? "mock" : "(default)")
+            : std::string{active_model};
     status += "  model=" + model;
     status += "  session=" + ShortSessionId(base_.session_id);
     status += "  " + StatusName(base_.status);
@@ -1095,7 +1072,8 @@ class TuiApp {
     std::vector<CompletionItem> items =
         request->kind == CompletionRequest::Kind::kSlashCommand
             ? CompleteSlashCommands(request->token)
-            : CompleteFilePaths(request->token, workspace_root_,
+            : CompleteFilePaths(request->token,
+                                std::string{runtime_.WorkspaceRoot()},
                                 completion_limits_);
     if (items.empty()) {
       CloseCompletion();
@@ -1198,7 +1176,7 @@ class TuiApp {
     // layer-0 kCancelled error must not overwrite that with an error status
     // line (ADR-0007).
     const std::uint64_t prompt_runs_before = base_.prompt_runs;
-    auto submitted = coordinator_->Submit(pike::session::SessionCommand{
+    auto submitted = runtime_.Session().Submit(pike::session::SessionCommand{
         pike::session::SubmitPrompt{.prompt = line, .delivery = delivery}});
     if (!submitted.has_value()) {
       editor_.SetText(line, kEditorEnd);
@@ -1258,7 +1236,7 @@ class TuiApp {
       return;
     }
     if (command == "/compact") {
-      auto submitted = coordinator_->Submit(pike::session::SessionCommand{
+      auto submitted = runtime_.Session().Submit(pike::session::SessionCommand{
           pike::session::CompactSession{.instructions = argument}});
       if (!submitted.has_value()) {
         status_message_ = ResultMessage(submitted.error());
@@ -1271,7 +1249,7 @@ class TuiApp {
     }
     if (command == "/clear") {
       ClearEditor();
-      (void)coordinator_->Submit(
+      (void)runtime_.Session().Submit(
           pike::session::SessionCommand{pike::session::CloseSession{}});
       StartNewSession();
       return;
@@ -1295,7 +1273,7 @@ class TuiApp {
     }
     ClearEditor();
     status_message_ = "running shell command";
-    auto submitted = coordinator_->Submit(pike::session::SessionCommand{
+    auto submitted = runtime_.Session().Submit(pike::session::SessionCommand{
         pike::session::RunUserBash{.command = std::move(command)}});
     if (!submitted.has_value()) {
       status_message_ = ResultMessage(submitted.error());
@@ -1307,7 +1285,7 @@ class TuiApp {
 
   void InterruptRun() {
     status_message_ = "stopping";
-    auto submitted = coordinator_->Submit(
+    auto submitted = runtime_.Session().Submit(
         pike::session::SessionCommand{pike::session::InterruptRun{}});
     if (!submitted.has_value()) {
       status_message_ = ResultMessage(submitted.error());
@@ -1319,7 +1297,7 @@ class TuiApp {
     if (base_.status == pike::session::SessionStatus::kRunning &&
         interrupt_retries_ < 50) {
       ++interrupt_retries_;
-      (void)loop_.ScheduleTimerAfter(
+      (void)runtime_.Loop().ScheduleTimerAfter(
           pike::EventLoop::Milliseconds{10}, [this]() {
             if (!exit_requested_ &&
                 base_.status == pike::session::SessionStatus::kRunning) {
@@ -1333,7 +1311,7 @@ class TuiApp {
     overlay_ = Overlay::kModel;
     selector_items_.clear();
     selector_index_ = 0;
-    for (const std::string& model : model_ids_) {
+    for (const std::string& model : runtime_.ModelIds()) {
       if (model.empty()) {
         continue;
       }
@@ -1343,8 +1321,9 @@ class TuiApp {
       selector_items_.push_back(
           SelectorItem{.label = "mock (built-in)", .value = "mock"});
     }
+    const std::string_view active_model = runtime_.ActiveModel();
     for (std::size_t i = 0; i < selector_items_.size(); ++i) {
-      if (selector_items_[i].value == config_.model) {
+      if (selector_items_[i].value == active_model) {
         selector_index_ = i;
         break;
       }
@@ -1353,12 +1332,10 @@ class TuiApp {
   }
 
   void SelectModel(const std::string& model) {
-    auto submitted = coordinator_->Submit(pike::session::SessionCommand{
-        pike::session::SwitchModel{.model = model}});
+    auto submitted = runtime_.SwitchModel(model);
     if (!submitted.has_value()) {
       status_message_ = ResultMessage(submitted.error());
     } else {
-      config_.model = model == "mock" ? std::string{} : model;
       status_message_ = "model=" + model;
     }
     overlay_ = Overlay::kNone;
@@ -1371,7 +1348,8 @@ class TuiApp {
     selector_index_ = 0;
     selector_items_.push_back(
         SelectorItem{.label = "+ new session", .value = "@new"});
-    auto sessions = pike::session::ListPersistedSessions(journal_path_);
+    auto sessions = pike::session::ListPersistedSessions(
+        std::string{runtime_.JournalPath()});
     if (!sessions.has_value()) {
       status_message_ = ResultMessage(sessions.error());
     } else {
@@ -1484,25 +1462,13 @@ class TuiApp {
     exit_requested_ = true;
     exit_code_ = code;
     if (lifetime_op_ != 0) {
-      loop_.Complete(lifetime_op_);
+      runtime_.Loop().Complete(lifetime_op_);
     }
   }
 
-  pike::EventLoop& loop_;
-  pike::ai::ProviderAdapter& adapter_;
-  pike::tools::ToolPipeline& pipeline_;
-  pike::session::SessionCoordinator::Config config_;
-  // Journal path override the active session was opened with (empty =
-  // default resolution); reused for switching and listing only.
-  std::string journal_path_;
-  std::vector<std::string> model_ids_;
-  std::string provider_;
-  // Workspace root the built-in tools run inside; also bounds @path
-  // completion traversal so the editor never scans outside it.
-  std::string workspace_root_;
+  pike::frontend::FrontendRuntime& runtime_;
   TerminalRenderer& renderer_;
 
-  std::unique_ptr<pike::session::SessionCoordinator> coordinator_{};
   pike::session::ReadModelSubscription subscription_{};
   pike::session::ReadModelBase base_{};
   std::set<std::string> committed_{};
@@ -1535,27 +1501,15 @@ class TuiApp {
 }  // namespace
 
 int RunTui(const TuiOptions& options) {
-  pike::EventLoop loop;
-
-  auto provider = pike::frontend::BuildProvider(loop);
-  if (!provider.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(provider.error()).c_str());
-    return 2;
-  }
-
-  auto workspace = pike::frontend::ResolveWorkspaceRoot();
-  if (!workspace.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(workspace.error()).c_str());
-    return 2;
-  }
-
-  auto mcp_config = pike::tools::LoadMcpConfig();
-  if (!mcp_config.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(mcp_config.error()).c_str());
-    return 2;
-  }
-  auto mcp = pike::frontend::StartMcpServers(
-      loop, provider->transport, *mcp_config,
+  auto runtime = pike::frontend::FrontendRuntime::Open(
+      pike::frontend::FrontendRuntime::Options{
+          .session =
+              pike::session::SessionOpenSpec{
+                  .title = "pike tui",
+                  .resume_session_id = options.resume_session_id,
+                  .fork_record_id = options.fork_record_id,
+              },
+      },
       [](std::string_view server_name, std::string_view url) {
         std::fprintf(stderr,
                      "MCP server '%.*s' requires OAuth authorization; open:\n"
@@ -1563,39 +1517,8 @@ int RunTui(const TuiOptions& options) {
                      static_cast<int>(server_name.size()), server_name.data(),
                      static_cast<int>(url.size()), url.data());
       });
-  if (!mcp.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(mcp.error()).c_str());
-    return 2;
-  }
-
-  std::string workspace_root = std::move(*workspace);
-  pike::tools::ToolPipeline pipeline{loop, {.workspace_root = workspace_root}};
-  const pike::Status registered =
-      pike::frontend::RegisterMcpClients(pipeline, *mcp);
-  if (!registered.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(registered.error()).c_str());
-    return 2;
-  }
-
-  // Session lifecycle (journal path resolution, journal open, history
-  // create/load/fork) happens inside pike_session; the TUI only receives a
-  // coordinator plus the path override to reuse for switching/listing
-  // (ADR-0004).
-  const pike::session::SessionOpenSpec open_spec{
-      .title = "pike tui",
-      .resume_session_id = options.resume_session_id,
-      .fork_record_id = options.fork_record_id,
-  };
-  pike::session::SessionCoordinator::Config coordinator_config{
-      .system_prompt =
-          pike::frontend::BuildSystemPrompt(pike::frontend::HasMcpTools(*mcp)),
-      .model = provider->model,
-  };
-  auto coordinator = pike::session::SessionCoordinator::Open(
-      loop, *provider->adapter, pipeline, coordinator_config, open_spec);
-  if (!coordinator.has_value()) {
-    std::fprintf(stderr, "%s\n",
-                 pike::FormatError(coordinator.error()).c_str());
+  if (!runtime.has_value()) {
+    std::fprintf(stderr, "%s\n", pike::FormatError(runtime.error()).c_str());
     return 2;
   }
 
@@ -1607,20 +1530,9 @@ int RunTui(const TuiOptions& options) {
 
   TerminalRenderer renderer{STDOUT_FILENO};
   renderer.SetWidth(TerminalColumns(STDOUT_FILENO));
-  {
-    TuiApp app{loop,
-               *provider->adapter,
-               pipeline,
-               std::move(*coordinator),
-               std::move(coordinator_config),
-               open_spec.journal_path,
-               std::move(provider->model_ids),
-               std::move(provider->provider),
-               std::move(workspace_root),
-               renderer};
-    app.SetInitialPrompt(options.initial_prompt);
-    return app.Run();
-  }
+  TuiApp app{**runtime, renderer};
+  app.SetInitialPrompt(options.initial_prompt);
+  return app.Run();
 }
 
 }  // namespace pike::tui

@@ -1,18 +1,15 @@
 #include "pike/cli/PrintMode.hpp"
 
 #include "pike/ai/StreamEvent.hpp"
-#include "pike/frontend/AppWiring.hpp"
+#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/Result.hpp"
-#include "pike/tools/ToolPipeline.hpp"
 
 #include <cerrno>
-#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -156,83 +153,22 @@ int RunPrintMode(const PrintOptions& options) {
     return 2;
   }
 
-  pike::EventLoop loop;
-
-  // Live providers drive the reactor in-process; the loop and transport
-  // must outlive the stream call below.
-  auto provider = pike::frontend::BuildProvider(loop);
-  if (!provider.has_value()) {
-    WriteStderr(pike::FormatError(provider.error()));
-    return 2;
-  }
-
-  auto workspace = pike::frontend::ResolveWorkspaceRoot();
-  if (!workspace.has_value()) {
-    WriteStderr(pike::FormatError(workspace.error()));
-    return 2;
-  }
-
-  // Configured MCP stdio servers launch before the turn starts. Their
-  // clients outlive the pipeline so Tool Pipeline handlers never dangle.
-  auto mcp_config = pike::tools::LoadMcpConfig();
-  if (!mcp_config.has_value()) {
-    WriteStderr(pike::FormatError(mcp_config.error()));
-    return 2;
-  }
-  auto mcp = pike::frontend::StartMcpServers(
-      loop, provider->transport, *mcp_config,
+  auto runtime = pike::frontend::FrontendRuntime::Open(
+      pike::frontend::FrontendRuntime::Options{
+          .session =
+              pike::session::SessionOpenSpec{
+                  .title = options.prompts.front(),
+                  .resume_session_id = options.resume_session_id,
+                  .fork_record_id = options.fork_record_id,
+              },
+      },
       [](std::string_view server_name, std::string_view url) {
         WriteStderr("MCP server '" + std::string{server_name} +
                     "' requires OAuth authorization; open:\n" +
                     std::string{url});
       });
-  if (!mcp.has_value()) {
-    WriteStderr(pike::FormatError(mcp.error()));
-    return 2;
-  }
-
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = std::move(*workspace)}};
-  const pike::Status registered =
-      pike::frontend::RegisterMcpClients(pipeline, *mcp);
-  if (!registered.has_value()) {
-    WriteStderr(pike::FormatError(registered.error()));
-    return 2;
-  }
-
-  pike::session::SessionCoordinator::Config coordinator_config;
-  coordinator_config.system_prompt =
-      pike::frontend::BuildSystemPrompt(pike::frontend::HasMcpTools(*mcp));
-  coordinator_config.model = std::move(provider->model);
-  // Operational/test knob for the structured retry budget. A value of 0
-  // disables automatic backoff retries while keeping compaction recovery.
-  if (const char* retries = std::getenv("PIKE_RECOVERY_MAX_RETRIES");
-      retries != nullptr && retries[0] != '\0') {
-    errno = 0;
-    char* end = nullptr;
-    const unsigned long parsed = std::strtoul(retries, &end, 10);
-    if (errno != 0 || end == retries || *end != '\0' || parsed > UINT32_MAX) {
-      WriteStderr(
-          "Error: PIKE_RECOVERY_MAX_RETRIES must be a non-negative integer");
-      return 2;
-    }
-    coordinator_config.recovery.max_retries =
-        static_cast<std::uint32_t>(parsed);
-  }
-
-  // Every run owns a durable session opened inside pike_session: a fresh
-  // process resumes the persisted branched tree and active cursor, --fork
-  // re-points that cursor before the first Base snapshot, and the
-  // coordinator owns the journal writer + history (ADR-0004).
-  auto coordinator = pike::session::SessionCoordinator::Open(
-      loop, *provider->adapter, pipeline, std::move(coordinator_config),
-      pike::session::SessionOpenSpec{
-          .title = options.prompts.front(),
-          .resume_session_id = options.resume_session_id,
-          .fork_record_id = options.fork_record_id,
-      });
-  if (!coordinator.has_value()) {
-    WriteStderr(pike::FormatError(coordinator.error()));
+  if (!runtime.has_value()) {
+    WriteStderr(pike::FormatError(runtime.error()));
     return 2;
   }
 
@@ -250,67 +186,58 @@ int RunPrintMode(const PrintOptions& options) {
     bool finished{false};
   };
   RunView current;
-  [[maybe_unused]] auto stream =
-      (*coordinator)
-          ->Subscribe(0, [&current](
-                             const pike::session::ReadModelEvent& event) {
-            const auto* patch =
-                std::get_if<pike::session::ReadModelPatch>(&event);
-            if (patch == nullptr) {
-              return;
-            }
-            std::visit(
-                [&current](const auto& payload) {
-                  using T = std::decay_t<decltype(payload)>;
-                  if constexpr (std::is_same_v<T,
-                                               pike::session::PromptAdmitted>) {
-                    current = RunView{};
-                  } else if constexpr (std::is_same_v<
-                                           T, pike::session::RecordAppended>) {
-                    if (const auto* assistant =
-                            std::get_if<pike::session::AssistantTurnRecord>(
-                                &payload.record)) {
-                      current.final_text = assistant->text;
-                    }
-                  } else if constexpr (std::is_same_v<
-                                           T, pike::session::RunFinished>) {
-                    current.finish_reason = payload.finish_reason;
-                    current.outcome = payload.outcome;
-                    current.outcome_detail = payload.error_message;
-                    current.finished = true;
-                  } else if constexpr (
-                      std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
-                      std::is_same_v<T, pike::session::AssistantTextDelta> ||
-                      std::is_same_v<T,
-                                     pike::session::AssistantReasoningDelta> ||
-                      std::is_same_v<T, pike::session::ToolStarted> ||
-                      std::is_same_v<T, pike::session::ToolOutputDelta> ||
-                      std::is_same_v<T, pike::session::ToolPhaseChanged> ||
-                      std::is_same_v<T, pike::session::ToolCompleted> ||
-                      std::is_same_v<T, pike::session::BranchSwitched> ||
-                      std::is_same_v<T, pike::session::InterruptRequested> ||
-                      std::is_same_v<T,
-                                     pike::session::RecoveryRetryScheduled> ||
-                      std::is_same_v<T,
-                                     pike::session::RecoveryRetryCountdown> ||
-                      std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
-                      std::is_same_v<T, pike::session::CompactionStarted> ||
-                      std::is_same_v<T, pike::session::SessionClosed>) {
-                    // These patches do not affect the final print result.
-                  } else {
-                    static_assert(kAlwaysFalse<T>,
-                                  "unhandled read model patch");
-                  }
-                },
-                patch->payload);
-          });
+  [[maybe_unused]] auto stream = (*runtime)->Session().Subscribe(
+      0, [&current](const pike::session::ReadModelEvent& event) {
+        const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
+        if (patch == nullptr) {
+          return;
+        }
+        std::visit(
+            [&current](const auto& payload) {
+              using T = std::decay_t<decltype(payload)>;
+              if constexpr (std::is_same_v<T, pike::session::PromptAdmitted>) {
+                current = RunView{};
+              } else if constexpr (std::is_same_v<
+                                       T, pike::session::RecordAppended>) {
+                if (const auto* assistant =
+                        std::get_if<pike::session::AssistantTurnRecord>(
+                            &payload.record)) {
+                  current.final_text = assistant->text;
+                }
+              } else if constexpr (std::is_same_v<T,
+                                                  pike::session::RunFinished>) {
+                current.finish_reason = payload.finish_reason;
+                current.outcome = payload.outcome;
+                current.outcome_detail = payload.error_message;
+                current.finished = true;
+              } else if constexpr (
+                  std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
+                  std::is_same_v<T, pike::session::AssistantTextDelta> ||
+                  std::is_same_v<T, pike::session::AssistantReasoningDelta> ||
+                  std::is_same_v<T, pike::session::ToolStarted> ||
+                  std::is_same_v<T, pike::session::ToolOutputDelta> ||
+                  std::is_same_v<T, pike::session::ToolPhaseChanged> ||
+                  std::is_same_v<T, pike::session::ToolCompleted> ||
+                  std::is_same_v<T, pike::session::BranchSwitched> ||
+                  std::is_same_v<T, pike::session::InterruptRequested> ||
+                  std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
+                  std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
+                  std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
+                  std::is_same_v<T, pike::session::CompactionStarted> ||
+                  std::is_same_v<T, pike::session::SessionClosed>) {
+                // These patches do not affect the final print result.
+              } else {
+                static_assert(kAlwaysFalse<T>, "unhandled read model patch");
+              }
+            },
+            patch->payload);
+      });
 
   RunView final_view;
   for (const std::string& prompt : options.prompts) {
     current = RunView{};
-    const auto run = (*coordinator)
-                         ->Submit(pike::session::SessionCommand{
-                             pike::session::SubmitPrompt{.prompt = prompt}});
+    const auto run = (*runtime)->Session().Submit(pike::session::SessionCommand{
+        pike::session::SubmitPrompt{.prompt = prompt}});
     if (!run.has_value()) {
       // pi's print mode treats an aborted run like an error for exit
       // purposes (pi modes/print-mode.ts:154): non-zero exit with one stderr

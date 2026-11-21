@@ -130,6 +130,7 @@ add_library(pike_tools STATIC
   src/tools/McpHttpClient.cpp
   src/tools/McpConfig.cpp
   src/tools/McpOAuth.cpp
+  src/tools/McpHost.cpp
 )
 target_include_directories(pike_tools
   PUBLIC
@@ -171,6 +172,21 @@ target_link_libraries(pike_session
     pike_sqlite3
 )
 
+# ---- Shared Frontend Runtime (pike_frontend_runtime) ----
+add_library(pike_frontend_runtime STATIC
+  src/frontend/FrontendRuntime.cpp
+)
+target_include_directories(pike_frontend_runtime
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(pike_frontend_runtime
+  PUBLIC
+    pike_session
+    pike_support
+    pike_compile_options
+)
+
 # ---- Frontend CLI Library (pike_frontend_cli) ----
 add_library(pike_frontend_cli STATIC
   src/frontend/cli/CliApp.cpp
@@ -184,6 +200,7 @@ target_include_directories(pike_frontend_cli
 )
 target_link_libraries(pike_frontend_cli
   PUBLIC
+    pike_frontend_runtime
     pike_session
     pike_support
     pike_compile_options
@@ -213,6 +230,7 @@ target_include_directories(pike_frontend_tui
 )
 target_link_libraries(pike_frontend_tui
   PUBLIC
+    pike_frontend_runtime
     pike_session
     pike_support
     pike_compile_options
@@ -249,6 +267,7 @@ add_executable(pike_tests
   tests/support/CurlDriverTest.cpp
   tests/support/HttpClientTest.cpp
   tests/cli/CliAppTest.cpp
+  tests/cli/FrontendRuntimeTest.cpp
   tests/cli/PrintModeE2ETest.cpp
   tests/cli/ModelsCommandE2ETest.cpp
   tests/ai/SseParserTest.cpp
@@ -282,6 +301,7 @@ add_executable(pike_tests
   tests/tools/McpConfigTest.cpp
   tests/tools/McpOAuthSessionTest.cpp
   tests/tools/McpHttpClientTest.cpp
+  tests/tools/McpHostTest.cpp
 )
 target_include_directories(pike_tests
   PRIVATE

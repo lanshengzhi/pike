@@ -10,8 +10,9 @@ The human-readable map of pike's strict layering (engineering rule 4 in [AGENTS.
 | `pike_ai` | `pike_support`, glaze | — |
 | `pike_tools` | `pike_ai`, `pike_support` | quickjs |
 | `pike_session` | `pike_ai`, `pike_tools`, Abseil (inlined_vector) | sqlite3 (vendored as `pike_sqlite3`) |
-| `pike_frontend_cli` | `pike_session`, `pike_support` | — |
-| `pike_frontend_tui` | `pike_session`, `pike_support`, ftxui (a pure rasterizer, [ADR-0003](./adr/0003-ftxui-dom-with-main-screen-scrollback-flow.md)) | — |
+| `pike_frontend_runtime` | `pike_session`, `pike_support` | — |
+| `pike_frontend_cli` | `pike_frontend_runtime`, `pike_session`, `pike_support` | — |
+| `pike_frontend_tui` | `pike_frontend_runtime`, `pike_session`, `pike_support`, ftxui (a pure rasterizer, [ADR-0003](./adr/0003-ftxui-dom-with-main-screen-scrollback-flow.md)) | — |
 | `pike` (executable) | `pike_frontend_cli`, `pike_frontend_tui`, `pike_support` | — |
 
 `pike_compile_options` (the shared flags, including `-fno-exceptions -fno-rtti`) is not a module and is omitted. Test targets (`pike_tests`, `pike_fake_mcp_server`, `pike_fake_mcp_http_server`) link the modules they exercise and are not part of the layering.
@@ -22,7 +23,7 @@ These layering rules from engineering rule 4 are protocol constraints the build 
 
 - **`pike_ai` knows nothing** about `ConversationRecord`, branches, compaction, or `UserBash`.
 - **`pike_session` (the headless core) knows nothing** about FTXUI or terminal escape codes.
-- **Frontends talk to `pike_session` solely through the sanctioned protocol surface** — the link edge `pike_frontend_* → pike_session` exists, and `scripts/check_architecture_rules.py` enforces a strict allowlist of `pike/session/` headers (`SessionCoordinator.hpp`, `SessionCommand.hpp`, `ReadModel.hpp`, `SessionDirectory.hpp`, `ConversationRecord.hpp`, `PromptQueue.hpp`, `RunOutcome.hpp`). Session internals (`JournalWriter.hpp`, `ConversationHistory.hpp`, `ContextCompiler.hpp`, `ContextCompaction.hpp`, private headers under `src/session/`, and any future internal headers) are forbidden in frontends and `src/app/`. `include/pike/frontend/AppWiring.hpp` serves as the composition root that wires `pike_ai` and `pike_tools` into `SessionCoordinator::Open`. In addition, `pike_frontend_cli` must not include `pike/tui/` or `ftxui/`, and `pike_frontend_tui` must not include `pike/cli/`.
+- **Frontends talk to `pike_session` solely through the sanctioned protocol surface** — the link edge `pike_frontend_* → pike_session` exists, and `scripts/check_architecture_rules.py` enforces a strict allowlist of `pike/session/` headers (`SessionCoordinator.hpp`, `SessionCommand.hpp`, `ReadModel.hpp`, `SessionDirectory.hpp`, `ConversationRecord.hpp`, `PromptQueue.hpp`, `RunOutcome.hpp`). Session internals (`JournalWriter.hpp`, `ConversationHistory.hpp`, `ContextCompiler.hpp`, `ContextCompaction.hpp`, private headers under `src/session/`, and any future internal headers) are forbidden in frontends and `src/app/`. `pike_frontend_runtime` (`FrontendRuntime`) serves as the compiled RAII composition root that wires `pike_ai` and `pike_tools` into `SessionCoordinator::Open`. In addition, `pike_frontend_cli` must not include `pike/tui/` or `ftxui/`, and `pike_frontend_tui` must not include `pike/cli/`.
 - **Heavy third-party headers never appear in public `.hpp` files** (engineering rule 2): `curl/curl.h`, `sqlite3.h`, and `quickjs.h` stay inside the owning module's `.cpp` translation units — exactly the *Third-party, kept private* column above.
 
 And one invariant that spans every row: all I/O runs on the single-threaded epoll `EventLoop` owned by `pike_support` ([ADR-0001](./adr/0001-single-threaded-epoll-reactor-and-nested-pump.md)); no module above it introduces threads, and none may.

@@ -57,8 +57,9 @@ TEST_CASE("Print mode E2E: PIKE_RECOVERY_MAX_RETRIES rejects invalid values") {
               {"PIKE_PROVIDER=mock", "PIKE_RECOVERY_MAX_RETRIES=-1"});
   CHECK(result.exit_code == 2);
   CHECK(result.stdout_text.empty());
-  CHECK(result.stderr_text ==
-        "Error: PIKE_RECOVERY_MAX_RETRIES must be a non-negative integer\n");
+  CHECK(result.stderr_text.starts_with(
+      "Error[InvalidArgument] (sys_or_http=0): "
+      "PIKE_RECOVERY_MAX_RETRIES must be a non-negative integer\n"));
 }
 
 TEST_CASE(

@@ -112,7 +112,7 @@ function(pike_verify_architecture_boundaries)
   endforeach()
 
   # Also record frontend edges in the target graph file for inspection/testing.
-  foreach(fe_target IN ITEMS pike_frontend_cli pike_frontend_tui pike pike_tests)
+  foreach(fe_target IN ITEMS pike_frontend_runtime pike_frontend_cli pike_frontend_tui pike pike_tests)
     if(TARGET "${fe_target}")
       set(fe_visited "")
       set(fe_edges "")

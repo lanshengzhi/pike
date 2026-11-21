@@ -159,7 +159,7 @@ expect_pass(
 expect_fail(
     "frontend header must not include JournalWriter",
     rules.check_source_layering(
-        "include/pike/frontend/AppWiring.hpp",
+        "include/pike/frontend/FrontendRuntime.hpp",
         '#include "pike/session/JournalWriter.hpp"\n',
     ),
     "JournalWriter.hpp",
