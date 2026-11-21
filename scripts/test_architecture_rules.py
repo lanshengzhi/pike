@@ -165,13 +165,13 @@ expect_fail(
     "JournalWriter.hpp",
 )
 expect_fail(
-    "frontend must not include session-internal CompactionPlanner or ContextCompiler",
+    "frontend must not include session-internal ContextCompaction or ContextCompiler",
     rules.check_source_layering(
         "src/frontend/cli/PrintMode.cpp",
-        '#include "pike/session/CompactionPlanner.hpp"\n'
+        '#include "pike/session/ContextCompaction.hpp"\n'
         '#include "pike/session/ContextCompiler.hpp"\n',
     ),
-    "CompactionPlanner.hpp",
+    "ContextCompaction.hpp",
 )
 expect_fail(
     "frontend_cli must not include ftxui or pike/tui",

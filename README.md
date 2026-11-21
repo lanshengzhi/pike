@@ -16,7 +16,7 @@ It is built around [**Agentic Ergonomics**](docs/agents/agentic-ergonomics.md): 
 - **Workspace tools with real guards.** `read`, `write`, `edit`, `bash`, and an embedded QuickJS-ng `codemode` sandbox. `edit` applies one or more `oldText`/`newText` replacements per call, each matched against the original file and required to be unique and non-overlapping before anything is written. Paths are confined to the workspace (including symlink escapes), authorization is re-checked before every mutation, read-only tool groups run concurrently, and mutating tools stay in strict request order.
 - **MCP on both transports.** `stdio` JSON-RPC servers and Streamable-HTTP servers register their tools as `mcp__<server>__<tool>`, with a POSIX loopback OAuth flow and a credential store.
 - **Durable, branched sessions.** Records are ordered in SQLite WAL, the history is an in-memory tree, and `--resume` / `--fork` reopen or branch any earlier point without leaking sibling branches into the model context.
-- **Structured recovery.** Each Prompt Run's Recovery Policy retries transient failures with bounded exponential backoff (honoring `retry_after_ms`). `CompactionPlanner` runs LLM summarization on context overflow or when a configured context-window threshold is crossed, replaces only the old prefix, and keeps recent records (including complete tool-call/tool-result pairs).
+- **Structured recovery.** Each Prompt Run's Recovery Policy retries transient failures with bounded exponential backoff (honoring `retry_after_ms`). `ContextCompaction` runs LLM summarization on context overflow or when a configured context-window threshold is crossed, replaces only the old prefix, and keeps recent records (including complete tool-call/tool-result pairs).
 - **Two frontends, one state stream.** Print mode and the interactive TUI both consume only `SessionCommand` input and a versioned `ReadModel` (`Base` + `Patch`) output. The TUI commits finalized blocks to native terminal scrollback and redraws only the active bottom region.
 - **Offline verification loop.** A single `doctest` binary covers unit, protocol-replay, PTY, and end-to-end CLI/TUI seams with no API keys or external daemons.
 
@@ -144,7 +144,7 @@ Typing `/` at the start of the editor lists the slash commands; typing `@` anywh
 
 ### Compaction
 
-`CompactionPlanner::Config` (reachable from `SessionCoordinator::Config::compaction`) controls context compaction:
+`CompactionConfig` (reachable from `SessionCoordinator::Config::compaction`) controls context compaction:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -356,7 +356,7 @@ docs/                  ADRs and agent-facing process docs
 - **Linux only.** Windows and macOS are out of scope; the core targets `epoll` and POSIX primitives directly.
 - **No packaging.** No `install` rules, containers, or release artifacts yet.
 - **Startup model snapshot.** `/model` uses magpie's catalog as it stood when pike started; restart after changing available models.
-- **Proactive compaction needs model metadata.** Model Runtime populates `context_window_tokens` when magpie's catalog supplies a window for the selected model; unknown windows fall back to `ContextLengthExceeded` recovery. `reserve_tokens`, `keep_recent_tokens`, and the token estimator remain configurable through `CompactionPlanner::Config`.
+- **Proactive compaction needs model metadata.** Model Runtime populates `context_window_tokens` when magpie's catalog supplies a window for the selected model; unknown windows fall back to `ContextLengthExceeded` recovery. `reserve_tokens`, `keep_recent_tokens`, and the token estimator remain configurable through `CompactionConfig`.
 - **Minimal session management.** `pike sessions` lists only; there is no delete, rename, or export command.
 - **Process-local input history.** `↑`/`↓` walk the prompts submitted in the current process; history is not persisted across restarts.
 - **Minimal queue display.** Enter submits Steering messages and Alt+Enter submits Follow-Up messages; queued-message review and Alt+Up restoration are not implemented yet.

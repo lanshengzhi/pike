@@ -4,7 +4,7 @@
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/ai/ModelMessage.hpp>
 #include <pike/ai/StreamEvent.hpp>
-#include <pike/session/CompactionPlanner.hpp>
+#include <pike/session/ContextCompaction.hpp>
 #include <pike/session/ConversationHistory.hpp>
 #include <pike/session/ConversationRecord.hpp>
 #include <pike/session/JournalWriter.hpp>
@@ -42,7 +42,8 @@ using pike::ai::ToolCall;
 using pike::session::AssistantTurnRecord;
 using pike::session::ClearQueuedPrompts;
 using pike::session::CompactionBoundaryRecord;
-using pike::session::CompactionPlanner;
+using pike::session::CompactionConfig;
+using pike::session::ContextCompaction;
 using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
 using pike::session::InterruptRun;
@@ -189,9 +190,9 @@ TEST_CASE(
     const auto estimator = [](std::string_view text) -> std::size_t {
       return text.size();
     };
-    CompactionPlanner::Config budget;
+    CompactionConfig budget;
     budget.token_estimator = estimator;
-    const CompactionPlanner calculator{budget};
+    const ContextCompaction calculator{budget};
     InferenceRequest probe;
     probe.system = "You are pike.";
     probe.tools = pipeline.ToolSchemas();

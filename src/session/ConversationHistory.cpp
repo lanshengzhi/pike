@@ -18,12 +18,14 @@ ConversationHistory::ConversationHistory(ConversationHistory&& other) noexcept
     : session_id_(std::move(other.session_id_)),
       active_cursor_(std::move(other.active_cursor_)),
       entries_(std::move(other.entries_)),
+      index_by_id_(std::move(other.index_by_id_)),
       journal_(std::exchange(other.journal_, nullptr)),
       pending_title_(std::move(other.pending_title_)),
       session_committed_(std::exchange(other.session_committed_, false)) {
   other.session_id_.clear();
   other.active_cursor_.clear();
   other.entries_.clear();
+  other.index_by_id_.clear();
   other.pending_title_.clear();
 }
 
@@ -33,12 +35,14 @@ ConversationHistory& ConversationHistory::operator=(
     session_id_ = std::move(other.session_id_);
     active_cursor_ = std::move(other.active_cursor_);
     entries_ = std::move(other.entries_);
+    index_by_id_ = std::move(other.index_by_id_);
     journal_ = std::exchange(other.journal_, nullptr);
     pending_title_ = std::move(other.pending_title_);
     session_committed_ = std::exchange(other.session_committed_, false);
     other.session_id_.clear();
     other.active_cursor_.clear();
     other.entries_.clear();
+    other.index_by_id_.clear();
     other.pending_title_.clear();
   }
   return *this;
@@ -63,7 +67,10 @@ Result<ConversationHistory> ConversationHistory::Load(
   history.session_committed_ = true;
   history.active_cursor_ = snapshot.summary.active_record_id;
   history.entries_.reserve(snapshot.records.size());
+  history.index_by_id_.reserve(snapshot.records.size());
   for (StoredRecord& stored : snapshot.records) {
+    const std::size_t index = history.entries_.size();
+    history.index_by_id_.emplace(stored.id, index);
     history.entries_.push_back(HistoryEntry{
         .id = std::move(stored.id),
         .parent_id = std::move(stored.parent_id),
@@ -90,11 +97,13 @@ Result<std::string> ConversationHistory::Append(ConversationRecord record) {
   }
 
   const std::string parent = active_cursor_;
+  const std::size_t index = entries_.size();
   entries_.push_back(HistoryEntry{
       .id = id,
       .parent_id = parent,
       .record = std::move(record),
   });
+  index_by_id_.emplace(id, index);
   active_cursor_ = id;
   return id;
 }
@@ -118,36 +127,44 @@ Status ConversationHistory::Fork(std::string_view record_id) {
 
 const HistoryEntry* ConversationHistory::Find(
     std::string_view record_id) const {
-  for (const HistoryEntry& entry : entries_) {
-    if (entry.id == record_id) {
-      return &entry;
-    }
+  const auto it = index_by_id_.find(record_id);
+  if (it == index_by_id_.end() || it->second >= entries_.size()) {
+    return nullptr;
   }
-  return nullptr;
+  return &entries_[it->second];
 }
 
-Lineage ConversationHistory::LineageIds() const {
-  Lineage ids;
-  std::string cursor = active_cursor_;
-  while (!cursor.empty() && ids.size() <= entries_.size()) {
+std::vector<const HistoryEntry*> ConversationHistory::ActiveLineage() const {
+  std::vector<const HistoryEntry*> active;
+  std::string_view cursor = active_cursor_;
+  while (!cursor.empty() && active.size() < entries_.size()) {
     const HistoryEntry* entry = Find(cursor);
     if (entry == nullptr) {
       break;
     }
-    ids.push_back(entry->id);
+    active.push_back(entry);
     cursor = entry->parent_id;
   }
-  std::reverse(ids.begin(), ids.end());
+  std::reverse(active.begin(), active.end());
+  return active;
+}
+
+Lineage ConversationHistory::LineageIds() const {
+  const std::vector<const HistoryEntry*> active = ActiveLineage();
+  Lineage ids;
+  ids.reserve(active.size());
+  for (const HistoryEntry* entry : active) {
+    ids.push_back(entry->id);
+  }
   return ids;
 }
 
 std::vector<ConversationRecord> ConversationHistory::ActiveRecords() const {
+  const std::vector<const HistoryEntry*> active = ActiveLineage();
   std::vector<ConversationRecord> records;
-  for (const RecordId& id : LineageIds()) {
-    const HistoryEntry* entry = Find(id);
-    if (entry != nullptr) {
-      records.push_back(entry->record);
-    }
+  records.reserve(active.size());
+  for (const HistoryEntry* entry : active) {
+    records.push_back(entry->record);
   }
   return records;
 }

@@ -75,6 +75,11 @@ TEST_CASE(
 
   CHECK(history.LineageIds() ==
         pike::session::Lineage{*prompt, *forked_turn, *forked_answer});
+  const auto active_lineage = history.ActiveLineage();
+  REQUIRE(active_lineage.size() == 3);
+  CHECK(active_lineage[0]->id == *prompt);
+  CHECK(active_lineage[1]->id == *forked_turn);
+  CHECK(active_lineage[2]->id == *forked_answer);
   CHECK(Texts(history.ActiveRecords()) ==
         std::vector<std::string>{"first prompt", "forked prompt",
                                  "forked answer"});

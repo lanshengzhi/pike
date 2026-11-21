@@ -155,12 +155,13 @@ add_library(pike_session STATIC
   src/session/ConversationRecord.cpp
   src/session/ConversationHistory.cpp
   src/session/JournalWriter.cpp
+  src/session/ContextWindow.cpp
   src/session/ContextCompiler.cpp
+  src/session/ContextCompaction.cpp
   src/session/PromptRun.cpp
   src/session/ReadModel.cpp
   src/session/SessionCoordinator.cpp
   src/session/RunOutcome.cpp
-  src/session/CompactionPlanner.cpp
 )
 target_include_directories(pike_session
   PUBLIC
@@ -270,7 +271,7 @@ add_executable(pike_tests
   tests/session/ReadModelTest.cpp
   tests/session/SessionCoordinatorTest.cpp
   tests/session/RunOutcomeTest.cpp
-  tests/session/CompactionPlannerTest.cpp
+  tests/session/ContextCompactionTest.cpp
   tests/session/CompactionExperienceTest.cpp
   tests/session/PromptRunRecoveryTest.cpp
   tests/session/PromptQueueTest.cpp

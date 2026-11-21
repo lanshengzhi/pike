@@ -19,6 +19,9 @@ using pike::session::CompactionBoundaryRecord;
 using pike::session::ContextCompiler;
 using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
+using pike::session::RunOutcomeRecord;
+using pike::session::ToolCallRecord;
+using pike::session::ToolExecutionRecord;
 using pike::session::UserPromptRecord;
 
 }  // namespace
@@ -200,4 +203,56 @@ TEST_CASE("ContextCompiler: edge inputs compile deterministically") {
     CHECK(first.messages.size() == 1);
     CHECK(second.messages.size() == 1);
   }
+}
+
+TEST_CASE(
+    "ContextCompiler: filters RunOutcomeRecord bookkeeping and protects orphan "
+    "tool results at compaction boundaries") {
+  ConversationHistory history{"s-window-invariants"};
+  REQUIRE(history.Append(UserPromptRecord{.text = "old prompt"}).has_value());
+  const auto call_id = history.Append(AssistantTurnRecord{
+      .text = "calling",
+      .tool_calls = {ToolCallRecord{
+          .id = "c1", .name = "read", .arguments = R"({"path":"a.txt"})"}},
+  });
+  REQUIRE(call_id.has_value());
+  const auto result_id = history.Append(ToolExecutionRecord{
+      .tool_call_id = "c1",
+      .tool_name = "read",
+      .arguments_json = R"({"path":"a.txt"})",
+      .success = true,
+      .content = "file body",
+  });
+  REQUIRE(result_id.has_value());
+  REQUIRE(history
+              .Append(RunOutcomeRecord{.outcome = "completed",
+                                       .finish_reason = "stop"})
+              .has_value());
+  // Boundary mistakenly names the tool result as first_kept_record_id: the
+  // shared active-window resolver must back up to include the pairing call.
+  REQUIRE(history
+              .Append(CompactionBoundaryRecord{
+                  .summary = "earlier summary",
+                  .compacted_record_count = 2,
+                  .first_kept_record_id = *result_id,
+                  .kept_record_count = 2,
+              })
+              .has_value());
+  REQUIRE(history.Append(UserPromptRecord{.text = "next"}).has_value());
+  REQUIRE(history
+              .Append(RunOutcomeRecord{.outcome = "aborted",
+                                       .error_code = "Cancelled"})
+              .has_value());
+
+  const ContextCompiler compiler;
+  const InferenceRequest request = compiler.Compile("sys", history, "m");
+  REQUIRE(request.messages.size() == 4);
+  CHECK(request.messages[0].content == "[Compaction summary] earlier summary");
+  CHECK(request.messages[1].role == MessageRole::kAssistant);
+  REQUIRE(request.messages[1].tool_calls.size() == 1);
+  CHECK(request.messages[1].tool_calls[0].id == "c1");
+  CHECK(request.messages[2].role == MessageRole::kTool);
+  CHECK(request.messages[2].tool_call_id == "c1");
+  CHECK(request.messages[3].role == MessageRole::kUser);
+  CHECK(request.messages[3].content == "next");
 }

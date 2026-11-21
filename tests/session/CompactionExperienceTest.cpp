@@ -4,7 +4,7 @@
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/ai/ModelMessage.hpp>
 #include <pike/ai/StreamEvent.hpp>
-#include <pike/session/CompactionPlanner.hpp>
+#include <pike/session/ContextCompaction.hpp>
 #include <pike/session/ContextCompiler.hpp>
 #include <pike/session/ConversationHistory.hpp>
 #include <pike/session/ConversationRecord.hpp>
@@ -38,9 +38,10 @@ using pike::ai::TextDelta;
 using pike::ai::ToolCall;
 using pike::session::AssistantTurnRecord;
 using pike::session::CompactionBoundaryRecord;
-using pike::session::CompactionPlanner;
+using pike::session::CompactionConfig;
 using pike::session::CompactionStarted;
 using pike::session::CompactSession;
+using pike::session::ContextCompaction;
 using pike::session::ContextCompiler;
 using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
@@ -344,9 +345,9 @@ TEST_CASE(
 
   // Calibrate the window from the tool schemas so the huge assistant record is
   // the only reason the projected request crosses the threshold.
-  CompactionPlanner::Config budget;
+  CompactionConfig budget;
   budget.reserve_tokens = 100;
-  const CompactionPlanner calculator{budget};
+  const ContextCompaction calculator{budget};
   InferenceRequest probe;
   probe.system = config.system_prompt;
   probe.tools = pipeline.ToolSchemas();
@@ -411,9 +412,9 @@ TEST_CASE(
   config.model = "mock-model";
   config.system_prompt = "You are pike.";
 
-  CompactionPlanner::Config budget;
+  CompactionConfig budget;
   budget.reserve_tokens = 50;
-  const CompactionPlanner calculator{budget};
+  const ContextCompaction calculator{budget};
   InferenceRequest probe;
   probe.system = config.system_prompt;
   probe.tools = pipeline.ToolSchemas();
@@ -624,9 +625,9 @@ TEST_CASE(
   SessionCoordinator::Config config;
   config.model = "mock-model";
   config.system_prompt = "You are pike.";
-  CompactionPlanner::Config budget;
+  CompactionConfig budget;
   budget.reserve_tokens = 100;
-  const CompactionPlanner calculator{budget};
+  const ContextCompaction calculator{budget};
   InferenceRequest probe;
   probe.system = config.system_prompt;
   probe.tools = pipeline.ToolSchemas();

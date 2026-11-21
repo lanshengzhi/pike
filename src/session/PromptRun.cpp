@@ -3,7 +3,7 @@
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/StreamEvent.hpp"
-#include "pike/session/CompactionPlanner.hpp"
+#include "pike/session/ContextCompaction.hpp"
 #include "pike/session/ContextCompiler.hpp"
 #include "pike/session/ConversationHistory.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -201,7 +201,7 @@ struct SessionCoordinator::Impl::PromptRun {
   std::size_t committed_records{0};
 
   RecoveryConfig recovery_config{NormalizeRecoveryConfig(host.config.recovery)};
-  CompactionPlanner compaction_planner{host.config.compaction};
+  ContextCompaction compaction{host.config.compaction};
   std::uint32_t retries_used{0};
   std::uint32_t compactions_used{0};
   std::uint32_t proactive_compactions_used{0};
@@ -322,56 +322,25 @@ struct SessionCoordinator::Impl::PromptRun {
   }
 
   // Replaces the current model-visible prefix with one committed compaction
-  // boundary while retaining the recent suffix chosen by the planner. The
-  // boundary is journal-first through ConversationHistory, and transcript is
-  // recompiled directly from history so record identities stay intact.
+  // boundary while retaining the recent suffix chosen by Context Compaction.
+  // The boundary is journal-first through ConversationHistory, and transcript
+  // is recompiled directly from history so record identities stay intact.
   pike::Result<bool> CompactContext(bool force) {
     PIKE_TRY(CommitPrompt());
 
-    const Lineage lineage = host.history.LineageIds();
-    std::vector<CompactionEntry> entries;
-    entries.reserve(lineage.size());
-    for (const RecordId& id : lineage) {
-      const HistoryEntry* entry = host.history.Find(id);
-      if (entry == nullptr) {
-        continue;
-      }
-      entries.push_back(CompactionEntry{
-          .record_id = entry->id,
-          .record = &entry->record,
-      });
-    }
     PIKE_ASSIGN_OR_RETURN(
-        CompactionPlan plan,
-        compaction_planner.Plan(std::span<const CompactionEntry>{entries},
-                                CompactionPlanOptions{.force = force}));
-    if (!plan.has_candidates()) {
+        std::optional<CompactionBoundaryRecord> boundary,
+        compaction.Compact(host.history, host.adapter,
+                           CompactionRequest{
+                               .model = host.config.model,
+                               .force = force,
+                               .summarizer = host.config.summarizer,
+                           }));
+    if (!boundary.has_value()) {
       return false;
     }
 
-    std::string summary;
-    if (host.config.summarizer) {
-      PIKE_ASSIGN_OR_RETURN(summary, host.config.summarizer(plan));
-    } else {
-      PIKE_ASSIGN_OR_RETURN(summary, SummarizeWithProvider(host.adapter, plan,
-                                                           host.config.model));
-    }
-    if (summary.empty()) {
-      summary = plan.fallback_summary;
-    }
-    summary = TruncateUtf8(summary, host.config.compaction.max_summary_bytes);
-    if (summary.empty()) {
-      return pike::Fail(pike::ErrorCode::kInternal,
-                        "context compaction produced an empty summary");
-    }
-
-    CompactionBoundaryRecord boundary{
-        .summary = std::move(summary),
-        .compacted_record_count = plan.compacted_record_count,
-        .first_kept_record_id = std::move(plan.first_kept_record_id),
-        .kept_record_count = plan.kept_record_count,
-    };
-    PIKE_TRY(Commit(ConversationRecord{std::move(boundary)}));
+    PIKE_TRY(Commit(ConversationRecord{std::move(*boundary)}));
 
     const ContextCompiler compiler;
     transcript = compiler.Compile("", host.history, host.config.model).messages;
@@ -382,11 +351,11 @@ struct SessionCoordinator::Impl::PromptRun {
   // `prompt` projects a message that is not committed yet (the pre-run check)
   // without summarizing it. Unknown or disabled windows never trigger.
   pike::Status MaybeProactiveCompact(std::string_view prompt) {
-    if (!compaction_planner.ProactiveEnabled()) {
+    if (!compaction.ProactiveEnabled()) {
       return pike::Ok();
     }
     if (proactive_compactions_used >=
-        compaction_planner.config().max_proactive_compactions) {
+        compaction.config().max_proactive_compactions) {
       return pike::Ok();
     }
     pike::ai::InferenceRequest probe;
@@ -400,8 +369,7 @@ struct SessionCoordinator::Impl::PromptRun {
       });
     }
     probe.tools = host.pipeline.ToolSchemas();
-    if (!compaction_planner.ShouldCompact(
-            compaction_planner.EstimateRequestTokens(probe))) {
+    if (!compaction.ShouldCompact(probe)) {
       return pike::Ok();
     }
     PIKE_ASSIGN_OR_RETURN(const bool compacted, CompactContext(false));
@@ -557,7 +525,7 @@ struct SessionCoordinator::Impl::PromptRun {
     // Before a new prompt: compact the existing history when the projected
     // request (history + prompt + tools) crosses the window. The prompt itself
     // is appended afterwards so it is never part of the summarized prefix.
-    if (!host.history.LineageIds().empty()) {
+    if (!transcript.empty()) {
       PIKE_TRY(MaybeProactiveCompact(user_prompt));
     }
 

@@ -5,8 +5,10 @@
 
 #include <absl/container/inlined_vector.h>
 
+#include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace pike::session {
@@ -59,6 +61,9 @@ class ConversationHistory {
     return active_cursor_;
   }
   [[nodiscard]] Lineage LineageIds() const;
+  // Single-pass active branch from root to active cursor (non-owning pointers
+  // into entries(), valid until the next Append or move/destruction).
+  [[nodiscard]] std::vector<const HistoryEntry*> ActiveLineage() const;
   [[nodiscard]] std::vector<ConversationRecord> ActiveRecords() const;
   [[nodiscard]] const std::vector<HistoryEntry>& entries() const noexcept {
     return entries_;
@@ -66,9 +71,19 @@ class ConversationHistory {
   [[nodiscard]] const HistoryEntry* Find(std::string_view record_id) const;
 
  private:
+  struct TransparentStringHash {
+    using is_transparent = void;  // NOLINT(readability-identifier-naming)
+    std::size_t operator()(std::string_view value) const noexcept {
+      return std::hash<std::string_view>{}(value);
+    }
+  };
+
   std::string session_id_{};
   std::string active_cursor_{};
   std::vector<HistoryEntry> entries_{};
+  std::unordered_map<std::string, std::size_t, TransparentStringHash,
+                     std::equal_to<>>
+      index_by_id_{};
   JournalWriter* journal_{nullptr};
   std::string pending_title_{};
   bool session_committed_{false};

@@ -1,6 +1,7 @@
 #include "SessionCoordinatorImpl.hpp"
 
 #include "pike/ai/ProviderAdapter.hpp"
+#include "pike/session/ContextCompaction.hpp"
 #include "pike/session/ConversationHistory.hpp"
 #include "pike/session/JournalWriter.hpp"
 #include "pike/support/AlwaysFalse.hpp"
@@ -308,56 +309,24 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
                 "cannot compact during a prompt run");
   }
 
-  const Lineage lineage = history.LineageIds();
-  std::vector<CompactionEntry> entries;
-  entries.reserve(lineage.size());
-  for (const RecordId& id : lineage) {
-    const HistoryEntry* entry = history.Find(id);
-    if (entry == nullptr) {
-      continue;
-    }
-    entries.push_back(CompactionEntry{
-        .record_id = entry->id,
-        .record = &entry->record,
-    });
-  }
-  const CompactionPlanner planner{config.compaction};
+  const ContextCompaction compaction{config.compaction};
   PIKE_ASSIGN_OR_RETURN(
-      CompactionPlan plan,
-      planner.Plan(std::span<const CompactionEntry>{entries}));
-  if (!plan.has_candidates()) {
+      std::optional<CompactionBoundaryRecord> record,
+      compaction.Compact(history, adapter,
+                         CompactionRequest{
+                             .model = config.model,
+                             .custom_instructions = command.instructions,
+                             .force = false,
+                             .summarizer = config.summarizer,
+                         }));
+  if (!record.has_value()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "nothing to compact: the active context already fits the "
                 "keep-recent budget");
   }
 
-  // `/compact [instructions]` focuses the summary; the same Provider
-  // summarizer used by overflow recovery produces it.
-  plan.custom_instructions = command.instructions;
-  std::string summary;
-  if (config.summarizer) {
-    PIKE_ASSIGN_OR_RETURN(summary, config.summarizer(plan));
-  } else {
-    PIKE_ASSIGN_OR_RETURN(summary,
-                          SummarizeWithProvider(adapter, plan, config.model));
-  }
-  if (summary.empty()) {
-    summary = plan.fallback_summary;
-  }
-  summary = TruncateUtf8(summary, config.compaction.max_summary_bytes);
-  if (summary.empty()) {
-    return Fail(ErrorCode::kInternal,
-                "context compaction produced an empty summary");
-  }
-
-  CompactionBoundaryRecord record{
-      .summary = std::move(summary),
-      .compacted_record_count = plan.compacted_record_count,
-      .first_kept_record_id = std::move(plan.first_kept_record_id),
-      .kept_record_count = plan.kept_record_count,
-  };
   PIKE_ASSIGN_OR_RETURN(std::string id,
-                        CommitRecord(ConversationRecord{std::move(record)}));
+                        CommitRecord(ConversationRecord{std::move(*record)}));
   (void)id;
   return Ok();
 }
