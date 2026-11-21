@@ -1,6 +1,7 @@
 #include "pike/tools/McpPeer.hpp"
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 
 namespace pike::tools {
@@ -108,120 +109,276 @@ McpResult<McpIncoming> McpPeer::MatchResponse(std::int64_t pending_id,
   return frame;
 }
 
-McpResult<McpIncoming> McpPeer::Request(std::string_view method,
-                                        std::string_view params,
-                                        McpRequestKind kind,
-                                        std::chrono::milliseconds timeout,
-                                        const McpExchange& exchange) {
+McpOperation McpPeer::StartRequest(std::string_view method,
+                                   std::string_view params, McpRequestKind kind,
+                                   std::chrono::milliseconds timeout,
+                                   const McpExchange& exchange,
+                                   McpExchangeCallback on_complete) {
   if (ended_) {
-    return std::unexpected(terminal_error_.value_or(
-        Error(McpErrorKind::kTransportClosed, "client already failed")));
+    if (on_complete) {
+      on_complete(std::unexpected(terminal_error_.value_or(
+          Error(McpErrorKind::kTransportClosed, "client already failed"))));
+    }
+    return {};
   }
   if (!running_ && kind != McpRequestKind::kInitialize) {
-    return std::unexpected(
-        Error(McpErrorKind::kTransportClosed, "server is not running"));
+    if (on_complete) {
+      on_complete(std::unexpected(
+          Error(McpErrorKind::kTransportClosed, "server is not running")));
+    }
+    return {};
   }
   const std::int64_t id = next_id_++;
   auto frame = EncodeMcpRequest(id, method, params);
   if (!frame.has_value()) {
-    return std::unexpected(Attribute(std::move(frame.error())));
+    if (on_complete) {
+      on_complete(std::unexpected(Attribute(std::move(frame.error()))));
+    }
+    return {};
   }
-  auto reply = exchange(id, kind, method, *frame, timeout);
-  if (!reply.has_value()) {
-    return std::unexpected(Attribute(std::move(reply.error())));
-  }
-  return reply;
+  return exchange(id, kind, method, *frame, timeout,
+                  [this, cb = std::move(on_complete)](
+                      McpResult<McpIncoming> reply) mutable {
+                    if (!cb) {
+                      return;
+                    }
+                    if (!reply.has_value()) {
+                      cb(std::unexpected(Attribute(std::move(reply.error()))));
+                      return;
+                    }
+                    cb(std::move(reply));
+                  });
 }
 
-McpResult<void> McpPeer::InitializeHandshake(
-    const McpExchange& exchange, const McpNotify& notify,
-    std::chrono::milliseconds initialize_timeout) {
-  auto reply =
-      Request("initialize", kMcpInitializeParams, McpRequestKind::kInitialize,
-              initialize_timeout, exchange);
-  if (!reply.has_value()) {
-    return std::unexpected(std::move(reply.error()));
-  }
-  auto parsed = ParseInitializeResult(reply->result_json);
-  if (!parsed.has_value()) {
-    return std::unexpected(Attribute(std::move(parsed.error())));
-  }
-  info_ = std::move(*parsed);
+McpOperation McpPeer::StartInitializeHandshake(
+    McpExchange exchange, McpNotify notify,
+    std::chrono::milliseconds initialize_timeout, VoidCallback on_complete) {
+  struct HandshakeState {
+    McpPeer* peer{nullptr};
+    McpNotify notify{};
+    VoidCallback on_complete{};
+    McpOperation active{};
+    bool done{false};
+    bool cancelled{false};
 
-  auto notification = EncodeMcpNotification("notifications/initialized");
-  if (!notification.has_value()) {
-    return std::unexpected(Attribute(std::move(notification.error())));
-  }
-  auto sent = notify(*notification);
-  if (!sent.has_value()) {
-    return std::unexpected(Attribute(std::move(sent.error())));
-  }
-  return {};
-}
-
-McpResult<void> McpPeer::DiscoverTools(const McpExchange& exchange,
-                                       std::chrono::milliseconds timeout) {
-  std::string cursor;
-  for (std::size_t page = 0;; ++page) {
-    if (page >= 64) {
-      return std::unexpected(Error(McpErrorKind::kProtocolError,
-                                   "tools/list pagination exceeded 64 pages"));
-    }
-    auto reply = Request("tools/list", EncodeMcpToolsListParams(cursor),
-                         McpRequestKind::kNormal, timeout, exchange);
-    if (!reply.has_value()) {
-      return std::unexpected(std::move(reply.error()));
-    }
-    auto parsed = ParseToolsListResult(reply->result_json);
-    if (!parsed.has_value()) {
-      return std::unexpected(Attribute(std::move(parsed.error())));
-    }
-    for (McpToolDescriptor& tool : parsed->tools) {
-      // Keep the first occurrence of a duplicated name so registration
-      // stays deterministic.
-      const bool duplicate =
-          std::any_of(tools_.begin(), tools_.end(),
-                      [&tool](const McpToolDescriptor& existing) {
-                        return existing.name == tool.name;
-                      });
-      if (!duplicate) {
-        tools_.push_back(std::move(tool));
+    void Finish(McpResult<void> result) {
+      if (done) {
+        return;
+      }
+      done = true;
+      active = {};
+      auto cb = std::move(on_complete);
+      if (cb) {
+        cb(std::move(result));
       }
     }
-    if (parsed->next_cursor.empty()) {
-      break;
-    }
-    cursor = std::move(parsed->next_cursor);
-  }
-  return {};
+  };
+
+  auto state = std::make_shared<HandshakeState>();
+  state->peer = this;
+  state->notify = std::move(notify);
+  state->on_complete = std::move(on_complete);
+
+  state->active = StartRequest(
+      "initialize", kMcpInitializeParams, McpRequestKind::kInitialize,
+      initialize_timeout, exchange, [state](McpResult<McpIncoming> reply) {
+        if (state->done) {
+          return;
+        }
+        if (!reply.has_value()) {
+          state->Finish(std::unexpected(std::move(reply.error())));
+          return;
+        }
+        auto parsed = ParseInitializeResult(reply->result_json);
+        if (!parsed.has_value()) {
+          state->Finish(std::unexpected(
+              state->peer->Attribute(std::move(parsed.error()))));
+          return;
+        }
+        state->peer->info_ = std::move(*parsed);
+
+        auto notification = EncodeMcpNotification("notifications/initialized");
+        if (!notification.has_value()) {
+          state->Finish(std::unexpected(
+              state->peer->Attribute(std::move(notification.error()))));
+          return;
+        }
+        state->active =
+            state->notify(*notification, [state](McpResult<void> sent) {
+              if (state->done) {
+                return;
+              }
+              if (!sent.has_value()) {
+                state->Finish(std::unexpected(
+                    state->peer->Attribute(std::move(sent.error()))));
+                return;
+              }
+              state->Finish({});
+            });
+      });
+
+  return McpOperation{
+      .op = state->active.op,
+      .cancel =
+          [state]() {
+            if (state->done || state->cancelled) {
+              return;
+            }
+            state->cancelled = true;
+            auto cancel = std::move(state->active.cancel);
+            state->active = {};
+            if (cancel) {
+              cancel();
+            }
+            state->Finish(std::unexpected(state->peer->Error(
+                McpErrorKind::kCancelled, "Operation aborted")));
+          },
+  };
 }
 
-McpResult<McpCallResult> McpPeer::CallTool(std::string_view tool_name,
-                                           std::string_view arguments_json,
-                                           std::chrono::milliseconds timeout,
-                                           const McpExchange& exchange) {
+McpOperation McpPeer::StartDiscoverTools(McpExchange exchange,
+                                         std::chrono::milliseconds timeout,
+                                         VoidCallback on_complete) {
+  struct DiscoverState : std::enable_shared_from_this<DiscoverState> {
+    McpPeer* peer{nullptr};
+    McpExchange exchange{};
+    std::chrono::milliseconds timeout{};
+    VoidCallback on_complete{};
+    McpOperation active{};
+    std::size_t page{0};
+    bool done{false};
+    bool cancelled{false};
+
+    void Finish(McpResult<void> result) {
+      if (done) {
+        return;
+      }
+      done = true;
+      active = {};
+      auto cb = std::move(on_complete);
+      if (cb) {
+        cb(std::move(result));
+      }
+    }
+
+    void FetchPage(std::string cursor) {
+      if (done) {
+        return;
+      }
+      if (page >= 64) {
+        Finish(std::unexpected(
+            peer->Error(McpErrorKind::kProtocolError,
+                        "tools/list pagination exceeded 64 pages")));
+        return;
+      }
+      ++page;
+      auto self = shared_from_this();
+      active = peer->StartRequest(
+          "tools/list", EncodeMcpToolsListParams(cursor),
+          McpRequestKind::kNormal, timeout, exchange,
+          [self](McpResult<McpIncoming> reply) {
+            if (self->done) {
+              return;
+            }
+            if (!reply.has_value()) {
+              self->Finish(std::unexpected(std::move(reply.error())));
+              return;
+            }
+            auto parsed = ParseToolsListResult(reply->result_json);
+            if (!parsed.has_value()) {
+              self->Finish(std::unexpected(
+                  self->peer->Attribute(std::move(parsed.error()))));
+              return;
+            }
+            for (McpToolDescriptor& tool : parsed->tools) {
+              const bool duplicate = std::any_of(
+                  self->peer->tools_.begin(), self->peer->tools_.end(),
+                  [&tool](const McpToolDescriptor& existing) {
+                    return existing.name == tool.name;
+                  });
+              if (!duplicate) {
+                self->peer->tools_.push_back(std::move(tool));
+              }
+            }
+            if (parsed->next_cursor.empty()) {
+              self->Finish({});
+              return;
+            }
+            self->FetchPage(std::move(parsed->next_cursor));
+          });
+    }
+  };
+
+  auto state = std::make_shared<DiscoverState>();
+  state->peer = this;
+  state->exchange = std::move(exchange);
+  state->timeout = timeout;
+  state->on_complete = std::move(on_complete);
+  state->FetchPage({});
+
+  return McpOperation{
+      .op = state->active.op,
+      .cancel =
+          [state]() {
+            if (state->done || state->cancelled) {
+              return;
+            }
+            state->cancelled = true;
+            auto cancel = std::move(state->active.cancel);
+            state->active = {};
+            if (cancel) {
+              cancel();
+            }
+            state->Finish(std::unexpected(state->peer->Error(
+                McpErrorKind::kCancelled, "Operation aborted")));
+          },
+  };
+}
+
+McpOperation McpPeer::StartCallTool(std::string_view tool_name,
+                                    std::string_view arguments_json,
+                                    std::chrono::milliseconds timeout,
+                                    McpExchange exchange,
+                                    CallToolCallback on_complete) {
   if (!running_) {
-    return std::unexpected(
-        Error(McpErrorKind::kTransportClosed, "server is not running"));
+    if (on_complete) {
+      on_complete(std::unexpected(
+          Error(McpErrorKind::kTransportClosed, "server is not running")));
+    }
+    return {};
   }
   if (tool_name.empty()) {
-    return std::unexpected(
-        Error(McpErrorKind::kProtocolError, "tool name must be non-empty"));
+    if (on_complete) {
+      on_complete(std::unexpected(
+          Error(McpErrorKind::kProtocolError, "tool name must be non-empty")));
+    }
+    return {};
   }
   auto params = EncodeMcpCallToolParams(tool_name, arguments_json);
   if (!params.has_value()) {
-    return std::unexpected(Attribute(std::move(params.error())));
+    if (on_complete) {
+      on_complete(std::unexpected(Attribute(std::move(params.error()))));
+    }
+    return {};
   }
-  auto reply = Request("tools/call", *params, McpRequestKind::kNormal, timeout,
-                       exchange);
-  if (!reply.has_value()) {
-    return std::unexpected(std::move(reply.error()));
-  }
-  auto parsed = ParseCallToolResult(reply->result_json);
-  if (!parsed.has_value()) {
-    return std::unexpected(Attribute(std::move(parsed.error())));
-  }
-  return parsed;
+  return StartRequest(
+      "tools/call", *params, McpRequestKind::kNormal, timeout, exchange,
+      [this,
+       cb = std::move(on_complete)](McpResult<McpIncoming> reply) mutable {
+        if (!cb) {
+          return;
+        }
+        if (!reply.has_value()) {
+          cb(std::unexpected(std::move(reply.error())));
+          return;
+        }
+        auto parsed = ParseCallToolResult(reply->result_json);
+        if (!parsed.has_value()) {
+          cb(std::unexpected(Attribute(std::move(parsed.error()))));
+          return;
+        }
+        cb(std::move(*parsed));
+      });
 }
 
 }  // namespace pike::tools

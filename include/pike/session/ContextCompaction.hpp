@@ -2,9 +2,11 @@
 
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/SessionCoordinator.hpp"
+#include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <string_view>
 
@@ -31,6 +33,12 @@ struct CompactionRequest {
   CompactionSummarizer summarizer{};
 };
 
+// Handle for one asynchronous compaction pass.
+struct CompactionOp {
+  pike::OpId op{0};
+  std::function<void()> cancel{};
+};
+
 // Deep context compaction module (GLOSSARY.md "Context Compaction").
 // Owns proactive threshold evaluation, request token estimation, and the full
 // compaction pipeline: active-window resolution, cut-point selection, bounded
@@ -38,16 +46,21 @@ struct CompactionRequest {
 // UTF-8-safe truncation, and CompactionBoundaryRecord construction.
 class ContextCompaction {
  public:
+  using CompactionCallback =
+      std::function<void(Result<std::optional<CompactionBoundaryRecord>>)>;
+
   ContextCompaction() = default;
   explicit ContextCompaction(CompactionConfig config);
 
   // Plans and summarizes one compaction boundary against the active branch of
-  // `history`. Returns std::nullopt when the active window already fits the
+  // `history` asynchronously on the EventLoop without pumping RunUntil
+  // (ADR-0012). Delivers std::nullopt when the active window already fits the
   // keep-recent budget (or has no new visible content since the latest
-  // boundary). Returns kInvalidArgument on an empty active lineage, and
-  // propagates structured adapter or summarizer errors unchanged.
-  [[nodiscard]] Result<std::optional<CompactionBoundaryRecord>> Compact(
+  // boundary), kInvalidArgument on an empty active lineage, and propagates
+  // structured adapter or summarizer errors unchanged.
+  [[nodiscard]] CompactionOp StartCompact(
       const ConversationHistory& history, pike::ai::ProviderAdapter& adapter,
+      CompactionCallback on_complete,
       const CompactionRequest& request = {}) const;
 
   // Conservative request token estimate: system prompt, tool schemas, message

@@ -235,6 +235,56 @@ expect_fail(
     "Third-party kept private mismatch",
 )
 
+# 5. Reactor-native async core: no RunUntil in src/ai, src/session, src/tools (except CodemodeSandbox.cpp)
+expect_pass(
+    "CodemodeSandbox.cpp may call RunUntil",
+    rules.check_no_run_until(
+        "src/tools/CodemodeSandbox.cpp",
+        'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
+    ),
+)
+expect_pass(
+    "frontend and support may call RunUntil",
+    rules.check_no_run_until(
+        "src/frontend/cli/PrintMode.cpp",
+        'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
+    ) + rules.check_no_run_until(
+        "src/support/HttpClient.cpp",
+        'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
+    ),
+)
+expect_pass(
+    "RunUntil in comments or string literals in core layers is ignored",
+    rules.check_no_run_until(
+        "src/ai/MagpieGateway.cpp",
+        '// Never call RunUntil here\nconst char* msg = "RunUntil banned";\n',
+    ),
+)
+expect_fail(
+    "src/ai must not call RunUntil",
+    rules.check_no_run_until(
+        "src/ai/MagpieGateway.cpp",
+        'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
+    ),
+    "forbidden EventLoop::RunUntil",
+)
+expect_fail(
+    "src/session must not call RunUntil",
+    rules.check_no_run_until(
+        "src/session/PromptRun.cpp",
+        'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
+    ),
+    "forbidden EventLoop::RunUntil",
+)
+expect_fail(
+    "src/tools (non-CodemodeSandbox) must not call RunUntil",
+    rules.check_no_run_until(
+        "src/tools/ToolPipeline.cpp",
+        'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
+    ),
+    "forbidden EventLoop::RunUntil",
+)
+
 if failed:
     sys.exit(1)
 print("PASS: architecture rules tests")

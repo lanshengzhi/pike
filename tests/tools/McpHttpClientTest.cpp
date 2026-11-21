@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "McpHttpFixtures.hpp"
+#include "ToolsTestHelpers.hpp"
 
 namespace {
 
@@ -107,7 +108,8 @@ TEST_CASE(
   REQUIRE(transport.has_value());
 
   McpHttpClient client(loop, *transport);
-  const auto started = client.Start(HttpConfig(server));
+  const auto started =
+      pike::test::StartMcpHttpSync(loop, client, HttpConfig(server));
   REQUIRE(started.has_value());
   CHECK(client.Running());
   CHECK(client.ServerName() == "remote");
@@ -141,12 +143,14 @@ TEST_CASE(
   CHECK(list.Header("mcp-session-id") == "session-1");
   CHECK(list.Header("mcp-protocol-version") == "2025-06-18");
 
-  const auto echo = client.CallTool("echo", R"({"text":"hello"})");
+  const auto echo =
+      pike::test::CallMcpToolSync(loop, client, "echo", R"({"text":"hello"})");
   REQUIRE(echo.has_value());
   CHECK(!echo->is_error);
   CHECK(echo->content_text == R"(echo:{"text":"hello"})");
 
-  const auto failure = client.CallTool("fail_tool", "{}");
+  const auto failure =
+      pike::test::CallMcpToolSync(loop, client, "fail_tool", "{}");
   REQUIRE(failure.has_value());
   CHECK(failure->is_error);
   CHECK(failure->content_text == "boom");
@@ -158,6 +162,12 @@ TEST_CASE(
   client.Stop();
   CHECK(!client.Running());
   CHECK(client.SessionId().empty());
+  {
+    const pike::OpId drain = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(30ms,
+                                  [&loop, drain] { loop.Complete(drain); });
+    (void)loop.RunUntil(drain, pike::EventLoop::Now() + 2s);
+  }
   CHECK(server.CountMethod("DELETE") == 1);
   CHECK(server.requests().back().Header("mcp-session-id") == "session-1");
 }
@@ -176,8 +186,10 @@ TEST_CASE(
     REQUIRE(transport.has_value());
 
     McpHttpClient client(loop, *transport);
-    REQUIRE(client.Start(HttpConfig(server)).has_value());
-    const auto result = client.CallTool("echo", R"({"n":42})");
+    REQUIRE(pike::test::StartMcpHttpSync(loop, client, HttpConfig(server))
+                .has_value());
+    const auto result =
+        pike::test::CallMcpToolSync(loop, client, "echo", R"({"n":42})");
     REQUIRE(result.has_value());
     CHECK(!result->is_error);
     CHECK(result->content_text == R"(echo:{"n":42})");
@@ -211,7 +223,7 @@ TEST_CASE(
                   "?code=code-http-1&state=" + UrlQueryParam(url, "state"));
   });
 
-  REQUIRE(authed.Start(config).has_value());
+  REQUIRE(pike::test::StartMcpHttpSync(loop, authed, config).has_value());
   CHECK(authed.Running());
   REQUIRE(server.requests().size() >= 4);
 
@@ -235,7 +247,8 @@ TEST_CASE(
         "fixture-access-token");
   CHECK(ExtractJsonString(stored_json, "token_type") == "Bearer");
 
-  const auto result = authed.CallTool("echo", R"({"text":"authorized"})");
+  const auto result = pike::test::CallMcpToolSync(loop, authed, "echo",
+                                                  R"({"text":"authorized"})");
   REQUIRE(result.has_value());
   CHECK(result->content_text == R"(echo:{"text":"authorized"})");
   CHECK(BearerHeader(server.requests().back()) ==
@@ -271,7 +284,7 @@ TEST_CASE(
   bool presenter_called = false;
   McpHttpClient client(loop, *transport,
                        [&](std::string_view) { presenter_called = true; });
-  REQUIRE(client.Start(config).has_value());
+  REQUIRE(pike::test::StartMcpHttpSync(loop, client, config).has_value());
   CHECK(!presenter_called);
   CHECK(client.Running());
 
@@ -317,7 +330,7 @@ TEST_CASE(
   auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
   McpHttpClient client(loop, *transport);
-  REQUIRE(client.Start(config).has_value());
+  REQUIRE(pike::test::StartMcpHttpSync(loop, client, config).has_value());
   CHECK(client.Running());
 
   CHECK(BearerHeader(server.requests()[0]) == "Bearer stale-token");
@@ -349,7 +362,7 @@ TEST_CASE(
   auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
   McpHttpClient client(loop, *transport);
-  const auto started = client.Start(config);
+  const auto started = pike::test::StartMcpHttpSync(loop, client, config);
   REQUIRE(!started.has_value());
   CHECK(started.error().kind == McpErrorKind::kAuthRequired);
   CHECK(started.error().authorization_url ==
@@ -370,11 +383,13 @@ TEST_CASE(
   auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
   McpHttpClient client(loop, *transport);
-  REQUIRE(client.Start(HttpConfig(server)).has_value());
+  REQUIRE(pike::test::StartMcpHttpSync(loop, client, HttpConfig(server))
+              .has_value());
   CHECK(client.SessionId() == "session-1");
 
   server.ExpireSession();
-  const auto result = client.CallTool("echo", R"({"text":"after-expiry"})");
+  const auto result = pike::test::CallMcpToolSync(loop, client, "echo",
+                                                  R"({"text":"after-expiry"})");
   REQUIRE(result.has_value());
   CHECK(result->content_text == R"(echo:{"text":"after-expiry"})");
   CHECK(client.SessionId() == "session-2");
@@ -391,7 +406,8 @@ TEST_CASE(
   auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
   McpHttpClient client(loop, *transport);
-  REQUIRE(client.Start(HttpConfig(server)).has_value());
+  REQUIRE(pike::test::StartMcpHttpSync(loop, client, HttpConfig(server))
+              .has_value());
 
   ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
   const auto registered = RegisterMcpTools(pipeline, client);
@@ -412,7 +428,7 @@ TEST_CASE(
       .arguments = R"({"text":"via-pipeline"})",
   }};
   const std::vector<pike::tools::ToolOutcome> outcomes =
-      pipeline.Execute(calls);
+      pike::test::ExecuteBatchSync(loop, pipeline, calls);
   REQUIRE(outcomes.size() == 1);
   CHECK(outcomes[0].success);
   CHECK(outcomes[0].content == R"(echo:{"text":"via-pipeline"})");
@@ -431,11 +447,56 @@ TEST_CASE(
   // test against double std::move of handshake.error() emptying the returned
   // error's strings.
   McpHttpClient client(loop, *transport);
-  const auto started = client.Start(HttpConfig(server));
+  const auto started =
+      pike::test::StartMcpHttpSync(loop, client, HttpConfig(server));
   REQUIRE(!started.has_value());
   CHECK(started.error().kind == McpErrorKind::kAuthRequired);
   CHECK(started.error().server == "remote");
   CHECK(!started.error().message.empty());
   CHECK(started.error().message.find("OAuth") != std::string::npos);
   CHECK(!client.Running());
+}
+
+TEST_CASE(
+    "MCP HTTP client: concurrent StartCallTool requests complete on one "
+    "reactor") {
+  EventLoop loop;
+  FakeMcpHttpServer server(loop);
+  auto transport = pike::HttpClient::Create(loop);
+  REQUIRE(transport.has_value());
+  McpHttpClient client(loop, *transport);
+  REQUIRE(pike::test::StartMcpHttpSync(loop, client, HttpConfig(server))
+              .has_value());
+
+  const pike::OpId op1 = loop.CreateOp();
+  const pike::OpId op2 = loop.CreateOp();
+  std::optional<pike::tools::McpResult<pike::tools::McpCallResult>> res1;
+  std::optional<pike::tools::McpResult<pike::tools::McpCallResult>> res2;
+
+  auto call1 = client.StartCallTool(
+      "echo", R"({"text":"alpha"})",
+      [&loop, op1,
+       &res1](pike::tools::McpResult<pike::tools::McpCallResult> r) {
+        res1 = std::move(r);
+        loop.Complete(op1);
+      });
+  auto call2 = client.StartCallTool(
+      "echo", R"({"text":"beta"})",
+      [&loop, op2,
+       &res2](pike::tools::McpResult<pike::tools::McpCallResult> r) {
+        res2 = std::move(r);
+        loop.Complete(op2);
+      });
+  CHECK(call1.op != 0);
+  CHECK(call2.op != 0);
+
+  const auto deadline = pike::EventLoop::Now() + std::chrono::seconds{5};
+  REQUIRE(loop.RunUntil(op1, deadline).has_value());
+  REQUIRE(loop.RunUntil(op2, deadline).has_value());
+  REQUIRE(res1.has_value());
+  REQUIRE(res2.has_value());
+  REQUIRE(res1->has_value());
+  REQUIRE(res2->has_value());
+  CHECK((*res1)->content_text == R"(echo:{"text":"alpha"})");
+  CHECK((*res2)->content_text == R"(echo:{"text":"beta"})");
 }

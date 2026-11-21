@@ -19,6 +19,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
+#include "AsyncTestHelpers.hpp"
 #include "LoopbackHttpServer.hpp"
 
 namespace {
@@ -376,8 +377,9 @@ TEST_CASE(
   script.sse_replay = *contents;
   MockAdapter adapter{std::move(script)};
   std::vector<StreamEvent> replayed;
-  const auto st = adapter.Stream(
-      {}, [&replayed](const StreamEvent& ev) { replayed.push_back(ev); });
+  const auto st = pike::test::StreamSync(
+      adapter, {},
+      [&replayed](const StreamEvent& ev) { replayed.push_back(ev); });
   REQUIRE(st.has_value());
   CHECK(replayed == live_events);
 }
@@ -563,8 +565,9 @@ TEST_CASE(
     script.sse_replay = trace;
     MockAdapter adapter{std::move(script)};
     std::vector<StreamEvent> replayed;
-    const auto st = adapter.Stream(
-        {}, [&replayed](const StreamEvent& ev) { replayed.push_back(ev); });
+    const auto st = pike::test::StreamSync(
+        adapter, {},
+        [&replayed](const StreamEvent& ev) { replayed.push_back(ev); });
     return st.has_value() && replayed == live;
   };
   CHECK(replay_matches(*alpha_trace, alpha.events));

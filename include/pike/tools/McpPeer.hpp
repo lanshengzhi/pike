@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/McpProtocol.hpp"
 
@@ -13,6 +14,15 @@
 #include <vector>
 
 namespace pike::tools {
+
+// Cancellable handle for one non-blocking MCP operation on the reactor
+// (ADR-0012). Calling `cancel` (when set) aborts the in-flight operation on
+// the current reactor tick and resolves its completion callback with
+// McpErrorKind::kCancelled.
+struct McpOperation {
+  pike::OpId op{0};
+  std::function<void()> cancel{};
+};
 
 // What an MCP peer does at a message from its server that the JSON-RPC
 // conversation cannot take as an answer, a request, or a notification: a
@@ -47,18 +57,22 @@ enum class McpRequestKind : std::uint8_t {
   kNormal,
 };
 
-// The transport half of one MCP conversation, everything the peer cannot
-// know. One call performs one complete request/response exchange -- send
-// `frame`, the peer-encoded JSON-RPC request line carrying `id`, and return
-// the server's matching response, already validated through
-// McpPeer::MatchResponse. `timeout` bounds the whole wait; `method` is
-// for transport diagnostics.
-using McpExchange = std::function<McpResult<McpIncoming>(
+// The non-blocking transport half of one MCP conversation, everything the peer
+// cannot know. Starts one request/response exchange -- sends `frame`, the
+// peer-encoded JSON-RPC request line carrying `id`, and invokes `on_complete`
+// exactly once with the server's matching response (already validated through
+// McpPeer::MatchResponse) or a structured error. `timeout` bounds the whole
+// wait; `method` is for transport diagnostics.
+using McpExchangeCallback = std::function<void(McpResult<McpIncoming>)>;
+using McpExchange = std::function<McpOperation(
     std::int64_t id, McpRequestKind kind, std::string_view method,
-    std::string_view frame, std::chrono::milliseconds timeout)>;
+    std::string_view frame, std::chrono::milliseconds timeout,
+    McpExchangeCallback on_complete)>;
 
-// One notification delivery, as the transport performs it.
-using McpNotify = std::function<McpResult<void>(std::string_view frame)>;
+// One non-blocking notification delivery, as the transport performs it.
+using McpNotifyCallback = std::function<void(McpResult<void>)>;
+using McpNotify =
+    std::function<McpOperation(std::string_view frame, McpNotifyCallback)>;
 
 // [A-Za-z0-9_-]{1,64}: a server name scopes its discovered tools as
 // mcp__<name>__<tool>, whose alphabet must stay portable.
@@ -79,13 +93,16 @@ using McpNotify = std::function<McpResult<void>(std::string_view frame)>;
 // keeps only its genuine differences: process spawn/stderr/lifecycle for
 // stdio, HTTP posting and OAuth for Streamable-HTTP.
 //
-// Requests are synchronous on the reactor thread: a driver call performs
-// at most one exchange, and the transport pumps the reactor (nested
-// RunUntil) inside the seam it was given. The peer knows nothing about
+// Reactor-native non-blocking design (ADR-0012): every conversation driver
+// returns an McpOperation handle immediately and delivers its result through
+// a completion callback without pumping RunUntil. The peer knows nothing about
 // processes, sockets, or sessions, and nothing about pike_session or the
 // frontends.
 class McpPeer {
  public:
+  using VoidCallback = std::function<void(McpResult<void>)>;
+  using CallToolCallback = std::function<void(McpResult<McpCallResult>)>;
+
   // `server_name` scopes every error the conversation raises;
   // `policy` decides how far a protocol violation reaches (see the enum).
   McpPeer(std::string server_name, McpViolationPolicy policy);
@@ -120,25 +137,28 @@ class McpPeer {
   // later request fails with that same error.
   void Fail(McpProtocolError error);
 
-  // ---- conversation drivers (the transport provides the seam) ----
+  // ---- non-blocking conversation drivers (the transport provides the seam) --
 
   // initialize -> parse and validate the negotiated version ->
   // notifications/initialized. Satisfying the initialize admission rule
   // needs no running conversation yet.
-  [[nodiscard]] McpResult<void> InitializeHandshake(
-      const McpExchange& exchange, const McpNotify& notify,
-      std::chrono::milliseconds initialize_timeout);
+  [[nodiscard]] McpOperation StartInitializeHandshake(
+      McpExchange exchange, McpNotify notify,
+      std::chrono::milliseconds initialize_timeout, VoidCallback on_complete);
 
   // Every tools/list page: cursor pagination bounded at 64 pages, a
   // duplicated name keeping its first occurrence.
-  [[nodiscard]] McpResult<void> DiscoverTools(
-      const McpExchange& exchange, std::chrono::milliseconds timeout);
+  [[nodiscard]] McpOperation StartDiscoverTools(
+      McpExchange exchange, std::chrono::milliseconds timeout,
+      VoidCallback on_complete);
 
   // One tools/call against a discovered tool. `arguments_json` must be a
   // JSON object (empty text means "{}").
-  [[nodiscard]] McpResult<McpCallResult> CallTool(
-      std::string_view tool_name, std::string_view arguments_json,
-      std::chrono::milliseconds timeout, const McpExchange& exchange);
+  [[nodiscard]] McpOperation StartCallTool(std::string_view tool_name,
+                                           std::string_view arguments_json,
+                                           std::chrono::milliseconds timeout,
+                                           McpExchange exchange,
+                                           CallToolCallback on_complete);
 
   // ---- ingest (the transport feeds the conversation here) ----
 
@@ -166,12 +186,15 @@ class McpPeer {
                                        std::string message) const;
 
  private:
-  // One request on the seam: admission (a failed conversation replays its
-  // terminal error; a non-handshake request needs a running one), id
-  // allocation, encoding, and the exchange call.
-  [[nodiscard]] McpResult<McpIncoming> Request(
-      std::string_view method, std::string_view params, McpRequestKind kind,
-      std::chrono::milliseconds timeout, const McpExchange& exchange);
+  // One non-blocking request on the seam: admission (a failed conversation
+  // replays its terminal error; a non-handshake request needs a running one),
+  // id allocation, encoding, and the exchange call.
+  [[nodiscard]] McpOperation StartRequest(std::string_view method,
+                                          std::string_view params,
+                                          McpRequestKind kind,
+                                          std::chrono::milliseconds timeout,
+                                          const McpExchange& exchange,
+                                          McpExchangeCallback on_complete);
 
   // Stamps `error` with the peer's server name when it has none.
   [[nodiscard]] McpProtocolError Attribute(McpProtocolError error) const;

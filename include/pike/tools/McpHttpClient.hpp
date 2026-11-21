@@ -32,16 +32,12 @@ struct McpHttpServerConfig {
 // MCP Streamable-HTTP JSON-RPC 2.0 client (protocol 2025-06-18), driven by the
 // single-threaded reactor through pike::HttpClient.
 //
-// Every JSON-RPC message is an HTTP POST with Accept: application/json,
-// text/event-stream. The initialize response's Mcp-Session-Id is echoed on
-// every later request together with MCP-Protocol-Version; a response may be a
-// single application/json body or an SSE stream whose final data frame is the
-// matching JSON-RPC response. Requests are synchronous on the reactor thread:
-// one POST is pumped to completion with EventLoop::RunUntil, exactly like the
-// stdio client, so both transports feed the same RegisterMcpTools pipeline.
-// SSE notifications preceding the response are ignored, as are
-// server-initiated requests: this client advertises no server-facing
-// capabilities, so a server has no reason to send one.
+// Reactor-native non-blocking design (ADR-0012): Start() and StartCallTool()
+// dispatch HTTP POST transfers on the EventLoop via
+// pike::HttpClient::StartBuffered and return cancellable McpOperation handles
+// without pumping RunUntil. SSE notifications preceding the response are
+// ignored, as are server-initiated requests: this client advertises no
+// server-facing capabilities, so a server has no reason to send one.
 //
 // Authorization handling is delegated to McpOAuthSession (proactive refresh,
 // 401/403 refresh or RFC 8252 loopback flow, mode-0600 persistence, and
@@ -49,6 +45,8 @@ struct McpHttpServerConfig {
 // initialize without the stale session id and retries once.
 class McpHttpClient final : public McpToolSource {
  public:
+  using StartCallback = std::function<void(McpResult<void>)>;
+
   // `transport` must outlive this client; the presenter is invoked on the
   // reactor thread with the authorization URL the user must open.
   McpHttpClient(
@@ -61,8 +59,10 @@ class McpHttpClient final : public McpToolSource {
   McpHttpClient& operator=(McpHttpClient&&) = delete;
 
   // Performs initialize -> notifications/initialized -> tools/list (cursor
-  // pagination). On failure the client is left stopped and unusable.
-  [[nodiscard]] McpResult<void> Start(McpHttpServerConfig config);
+  // pagination) asynchronously. On failure the client is left stopped and
+  // unusable.
+  [[nodiscard]] McpOperation Start(McpHttpServerConfig config,
+                                   StartCallback on_complete);
 
   [[nodiscard]] bool Running() const noexcept override;
   [[nodiscard]] const std::string& ServerName() const noexcept override;
@@ -72,13 +72,13 @@ class McpHttpClient final : public McpToolSource {
   // Mcp-Session-Id returned by the server; empty when it issued none.
   [[nodiscard]] const std::string& SessionId() const noexcept;
 
-  [[nodiscard]] McpResult<McpCallResult> CallTool(
+  [[nodiscard]] McpOperation StartCallTool(
       std::string_view tool_name, std::string_view arguments_json,
+      CallToolCallback on_complete,
       std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
 
-  // Best-effort session termination: sends HTTP DELETE with the session id
-  // (a 405 from a server that forbids explicit deletion is ignored), then
-  // clears local state. Idempotent.
+  // Best-effort non-blocking session termination: fires HTTP DELETE with the
+  // session id and clears local state. Idempotent.
   void Stop();
 
  private:

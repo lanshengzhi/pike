@@ -150,10 +150,31 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
       impl->loop, pike::tools::ToolPipeline::Config{.workspace_root =
                                                         impl->workspace_root});
 
-  PIKE_ASSIGN_OR_RETURN(
-      impl->mcp_host, pike::tools::McpHost::StartFromEnv(
-                          impl->loop, *impl->pipeline, impl->http_client.get(),
-                          std::move(on_oauth)));
+  std::optional<pike::Result<pike::tools::McpHost>> mcp_result{};
+  pike::tools::McpOperation mcp_op = pike::tools::McpHost::StartFromEnv(
+      impl->loop, *impl->pipeline,
+      [&mcp_result](pike::Result<pike::tools::McpHost> res) {
+        mcp_result = std::move(res);
+      },
+      impl->http_client.get(), std::move(on_oauth));
+  if (!mcp_result.has_value()) {
+    const pike::Status pumped = impl->loop.RunUntil(
+        mcp_op.op, pike::EventLoop::Now() + std::chrono::minutes{10});
+    if (!pumped.has_value()) {
+      if (mcp_op.cancel) {
+        mcp_op.cancel();
+      }
+      return std::unexpected(pumped.error());
+    }
+  }
+  if (!mcp_result.has_value()) {
+    return pike::Fail(pike::ErrorCode::kInternal,
+                      "MCP host startup completed without a result");
+  }
+  if (!mcp_result->has_value()) {
+    return std::unexpected(std::move(mcp_result->error()));
+  }
+  impl->mcp_host = std::move(**mcp_result);
 
   impl->session_config.system_prompt =
       BuildSystemPrompt(impl->mcp_host.HasTools());

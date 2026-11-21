@@ -9,6 +9,7 @@
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
+#include "SessionTestHelpers.hpp"
 #include "TempSessionDb.hpp"
 
 #include <cstddef>
@@ -1006,7 +1007,8 @@ TEST_CASE("ReadModel: a nested subscription never replays a revision twice") {
             }));
       });
 
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"})
+              .has_value());
   REQUIRE(queued);
   REQUIRE(nested.has_value());
 
@@ -1123,7 +1125,8 @@ TEST_CASE("ReadModel: fixed-seed frontend activity keeps every stream exact") {
         }
       });
 
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"})
+              .has_value());
   // The fixed seed reached every scripted frontend action.
   CHECK(next_op == ops.size());
   const ReadModelBase snapshot = coordinator.Snapshot();

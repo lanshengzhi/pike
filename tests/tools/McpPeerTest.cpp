@@ -52,12 +52,17 @@ class ScriptedExchange {
 
   [[nodiscard]] McpExchange Bind() {
     return [this](std::int64_t id, McpRequestKind kind, std::string_view method,
-                  std::string_view frame, std::chrono::milliseconds) {
+                  std::string_view frame, std::chrono::milliseconds,
+                  pike::tools::McpExchangeCallback on_complete)
+               -> pike::tools::McpOperation {
       sent_.push_back(Sent{.id = id,
                            .kind = kind,
                            .method = std::string{method},
                            .frame = std::string{frame}});
-      return responder_(sent_.back());
+      if (on_complete) {
+        on_complete(responder_(sent_.back()));
+      }
+      return {};
     };
   }
 
@@ -86,7 +91,46 @@ constexpr std::string_view kToolsPageTwo =
 
 // The no-op notification transport: notifications need no reply.
 McpNotify OkNotify() {
-  return [](std::string_view) { return pike::tools::McpResult<void>{}; };
+  return [](std::string_view, pike::tools::McpNotifyCallback on_complete)
+             -> pike::tools::McpOperation {
+    if (on_complete) {
+      on_complete({});
+    }
+    return {};
+  };
+}
+
+McpResult<void> RunHandshake(McpPeer& peer, McpExchange exchange,
+                             McpNotify notify,
+                             std::chrono::milliseconds timeout) {
+  McpResult<void> result;
+  (void)peer.StartInitializeHandshake(
+      std::move(exchange), std::move(notify), timeout,
+      [&result](McpResult<void> res) { result = std::move(res); });
+  return result;
+}
+
+McpResult<void> RunDiscover(McpPeer& peer, McpExchange exchange,
+                            std::chrono::milliseconds timeout) {
+  McpResult<void> result;
+  (void)peer.StartDiscoverTools(
+      std::move(exchange), timeout,
+      [&result](McpResult<void> res) { result = std::move(res); });
+  return result;
+}
+
+McpResult<pike::tools::McpCallResult> RunCall(McpPeer& peer,
+                                              std::string_view tool,
+                                              std::string_view args,
+                                              std::chrono::milliseconds timeout,
+                                              McpExchange exchange) {
+  McpResult<pike::tools::McpCallResult> result;
+  (void)peer.StartCallTool(
+      tool, args, timeout, std::move(exchange),
+      [&result](McpResult<pike::tools::McpCallResult> res) {
+        result = std::move(res);
+      });
+  return result;
 }
 
 std::vector<std::string> FramesOf(const ScriptedExchange& exchange) {
@@ -122,13 +166,12 @@ TEST_CASE(
   // The handshake needs no running conversation yet (the initialize
   // admission exemption both transports rely on during Start).
   CHECK(!peer.Running());
-  REQUIRE(peer.InitializeHandshake(exchange.Bind(), OkNotify(), 5000ms)
-              .has_value());
+  REQUIRE(RunHandshake(peer, exchange.Bind(), OkNotify(), 5000ms).has_value());
   CHECK(peer.Info().name == "fake");
   CHECK(peer.Info().protocol_version == "2025-06-18");
 
   peer.MarkRunning();
-  REQUIRE(peer.DiscoverTools(exchange.Bind(), 5000ms).has_value());
+  REQUIRE(RunDiscover(peer, exchange.Bind(), 5000ms).has_value());
   REQUIRE(peer.Tools().size() == 2);  // The duplicated name kept its first.
   CHECK(peer.Tools()[0].name == "echo");
   CHECK(peer.Tools()[0].description == "Echo.");
@@ -156,7 +199,7 @@ TEST_CASE(
         R"({"content":[{"type":"text","text":"ok"}],"isError":false})");
   });
   const auto called =
-      peer.CallTool("echo", R"({"text":"hi"})", 5000ms, call.Bind());
+      RunCall(peer, "echo", R"({"text":"hi"})", 5000ms, call.Bind());
   REQUIRE(called.has_value());
   CHECK(!called->is_error);
   CHECK(called->content_text == "ok");
@@ -174,7 +217,7 @@ TEST_CASE("McpPeer bounds tools/list pagination at 64 pages") {
   McpPeer peer{"paged", McpViolationPolicy::kTolerate};
   peer.MarkRunning();
 
-  const auto discovered = peer.DiscoverTools(exchange.Bind(), 5000ms);
+  const auto discovered = RunDiscover(peer, exchange.Bind(), 5000ms);
   REQUIRE(!discovered.has_value());
   CHECK(discovered.error().kind == McpErrorKind::kProtocolError);
   CHECK(discovered.error().message ==
@@ -188,7 +231,7 @@ TEST_CASE(
     "arguments") {
   McpPeer stopped{"stopped", McpViolationPolicy::kTolerate};
   const auto before =
-      stopped.CallTool("echo", "{}", 5000ms, ScriptedExchange(nullptr).Bind());
+      RunCall(stopped, "echo", "{}", 5000ms, ScriptedExchange(nullptr).Bind());
   REQUIRE(!before.has_value());
   CHECK(before.error().kind == McpErrorKind::kTransportClosed);
   CHECK(before.error().message == "server is not running");
@@ -197,13 +240,13 @@ TEST_CASE(
   peer.MarkRunning();
 
   const auto no_name =
-      peer.CallTool("", "{}", 5000ms, ScriptedExchange(nullptr).Bind());
+      RunCall(peer, "", "{}", 5000ms, ScriptedExchange(nullptr).Bind());
   REQUIRE(!no_name.has_value());
   CHECK(no_name.error().kind == McpErrorKind::kProtocolError);
   CHECK(no_name.error().message == "tool name must be non-empty");
 
   const auto bad_arguments =
-      peer.CallTool("echo", "[1,2]", 5000ms, ScriptedExchange(nullptr).Bind());
+      RunCall(peer, "echo", "[1,2]", 5000ms, ScriptedExchange(nullptr).Bind());
   REQUIRE(!bad_arguments.has_value());
   CHECK(bad_arguments.error().kind == McpErrorKind::kProtocolError);
 
@@ -214,7 +257,7 @@ TEST_CASE(
   ScriptedExchange call([](const Sent& sent) -> McpResult<McpIncoming> {
     return Response(sent.id, R"({"content":[],"isError":false})");
   });
-  REQUIRE(peer.CallTool("echo", "", 5000ms, call.Bind()).has_value());
+  REQUIRE(RunCall(peer, "echo", "", 5000ms, call.Bind()).has_value());
   CHECK(
       call.sent()[0].frame ==
       R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}})");
@@ -285,12 +328,12 @@ TEST_CASE(
   // A later call is not admitted: CallTool answers with the running rule,
   // and a driver that reaches the seam replays the recorded terminal error.
   ScriptedExchange never(nullptr);
-  const auto after = ended.CallTool("echo", "{}", 5000ms, never.Bind());
+  const auto after = RunCall(ended, "echo", "{}", 5000ms, never.Bind());
   REQUIRE(!after.has_value());
   CHECK(after.error().kind == McpErrorKind::kTransportClosed);
   CHECK(after.error().message == "server is not running");
 
-  const auto replay = ended.DiscoverTools(never.Bind(), 5000ms);
+  const auto replay = RunDiscover(ended, never.Bind(), 5000ms);
   REQUIRE(!replay.has_value());
   CHECK(replay.error().kind == McpErrorKind::kProtocolError);
   CHECK(replay.error().message == ended.TerminalError()->message);

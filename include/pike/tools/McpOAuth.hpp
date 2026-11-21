@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/support/EventLoop.hpp"
+#include "pike/tools/McpPeer.hpp"
 #include "pike/tools/McpProtocol.hpp"
 
 #include <chrono>
@@ -45,16 +46,22 @@ class McpOAuthSession {
   // does nothing (library callers surface it themselves).
   using AuthorizationPresenter = std::function<void(std::string_view)>;
 
-  // Opens the durable 0600 credential store (using $PIKE_MCP_CREDENTIALS,
-  // $XDG_STATE_HOME/pike/mcp-credentials.json, or
-  // $HOME/.local/state/pike/mcp-credentials.json when `credential_store_path`
-  // is empty), loads any stored credential for `server_url`, and refreshes it
-  // proactively if inside the refresh skew window. An expired credential
-  // without a refresh token is discarded so the server's 401 drives a fresh
-  // authorization-code flow.
-  [[nodiscard]] static McpResult<std::unique_ptr<McpOAuthSession>> Open(
+  // Opens the durable 0600 credential store asynchronously on the EventLoop
+  // (using $PIKE_MCP_CREDENTIALS, $XDG_STATE_HOME/pike/mcp-credentials.json,
+  // or $HOME/.local/state/pike/mcp-credentials.json when
+  // `credential_store_path` is empty), loads any stored credential for
+  // `server_url`, and refreshes it proactively if inside the refresh skew
+  // window. An expired credential without a refresh token is discarded so the
+  // server's 401 drives a fresh authorization-code flow.
+  using OpenCallback =
+      std::function<void(McpResult<std::unique_ptr<McpOAuthSession>>)>;
+  using BearerCallback = std::function<void(McpResult<std::string>)>;
+  using RecoverCallback = std::function<void(McpResult<void>)>;
+
+  [[nodiscard]] static McpOperation StartOpen(
       pike::EventLoop& loop, std::string server_name, std::string server_url,
-      McpOAuthConfig config, std::string credential_store_path = {},
+      McpOAuthConfig config, OpenCallback on_complete,
+      std::string credential_store_path = {},
       AuthorizationPresenter presenter = {});
 
   ~McpOAuthSession();
@@ -64,19 +71,21 @@ class McpOAuthSession {
   McpOAuthSession& operator=(McpOAuthSession&&) = delete;
 
   // Refreshes the active credential if it is inside the refresh skew window,
-  // then returns the formatted `Authorization` header value (`Bearer ...`), or
+  // then delivers the formatted `Authorization` header value (`Bearer ...`), or
   // an empty string when no token is held yet.
-  [[nodiscard]] McpResult<std::string> PrepareBearerHeader();
+  [[nodiscard]] McpOperation StartPrepareBearerHeader(
+      BearerCallback on_complete);
 
   // Returns the currently held `Authorization` header value without performing
   // network I/O (used for best-effort session DELETE on shutdown).
   [[nodiscard]] std::string CurrentBearerHeader() const;
 
-  // Recovers from HTTP 401/403: uses the stored refresh token when present, or
-  // runs one RFC 8252 loopback + PKCE S256 authorization-code flow otherwise,
-  // persists the updated credential, and returns success so the caller may
-  // retry once.
-  [[nodiscard]] McpResult<void> RecoverFromUnauthorized();
+  // Recovers from HTTP 401/403 asynchronously: uses the stored refresh token
+  // when present, or runs one RFC 8252 loopback + PKCE S256 authorization-code
+  // flow otherwise, persists the updated credential, and invokes `on_complete`
+  // so the caller may retry once.
+  [[nodiscard]] McpOperation StartRecoverFromUnauthorized(
+      RecoverCallback on_complete);
 
   // Builds a structured kAuthRequired error carrying the configured
   // authorization endpoint as re-authentication guidance.

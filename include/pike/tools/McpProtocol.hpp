@@ -31,6 +31,8 @@ enum class McpErrorKind : std::uint8_t {
   kAuthRequired,
   // A non-2xx Streamable-HTTP response that is not an authentication failure.
   kHttpError,
+  // The operation was cancelled by the caller on the reactor thread.
+  kCancelled,
 };
 
 struct McpProtocolError {

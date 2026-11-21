@@ -358,8 +358,9 @@ Error ClassifyHttpFailure(long http_status,
 }
 
 struct StreamState {
-  explicit StreamState(ProviderAdapter::EventCallback callback)
-      : on_event(std::move(callback)) {}
+  StreamState(ProviderAdapter::EventCallback event_cb,
+              ProviderAdapter::CompletionCallback complete_cb)
+      : on_event(std::move(event_cb)), on_complete(std::move(complete_cb)) {}
 
   void OnSseEvent(const SseParser::Event& event) {
     if (decode_error.has_value()) {
@@ -372,10 +373,54 @@ struct StreamState {
 
   void OnStreamEvent(const StreamEvent& event) {
     ++emitted;
-    on_event(event);
+    if (on_event) {
+      on_event(event);
+    }
+  }
+
+  Result<void> Finalize() {
+    if (event_stream) {
+      parser.Complete();
+    } else if (!raw_body.empty()) {
+      OnSseEvent(SseParser::Event{.name = "message", .data = raw_body});
+    }
+
+    if (transfer.error.code != ErrorCode::kUnknown) {
+      Error err = transfer.error;
+      if (emitted > 0) {
+        err.partial_output_emitted = true;
+      }
+      return std::unexpected(std::move(err));
+    }
+
+    if (const std::optional<Error>& err_opt = decode_error;
+        err_opt.has_value()) {
+      Error err = *err_opt;
+      if (err.sys_or_http_code == 0) {
+        err.sys_or_http_code = http_status;
+      }
+      if (err.retry_after_ms == 0) {
+        err.retry_after_ms = RetryAfterFromHeaders(headers);
+      }
+      if (emitted > 0) {
+        err.partial_output_emitted = true;
+      }
+      return std::unexpected(std::move(err));
+    }
+
+    if (http_status >= 400) {
+      Error err = ClassifyHttpFailure(http_status, headers);
+      if (emitted > 0) {
+        err.partial_output_emitted = true;
+      }
+      return std::unexpected(std::move(err));
+    }
+
+    return Ok();
   }
 
   ProviderAdapter::EventCallback on_event;
+  ProviderAdapter::CompletionCallback on_complete;
   long http_status{0};
   std::vector<pike::HttpHeader> headers{};
   bool event_stream{false};
@@ -411,6 +456,15 @@ struct MagpieGateway::Impl {
   Impl(EventLoop& loop_ref, pike::HttpClient& http_ref, Config cfg)
       : loop(loop_ref), http(http_ref), config(std::move(cfg)) {}
 
+  ~Impl() {
+    *alive = false;
+    const std::vector<OpId> ops = active_ops;
+    active_ops.clear();
+    for (const OpId op : ops) {
+      (void)http.Cancel(op);
+    }
+  }
+
   [[nodiscard]] bool ManagedCatalog() const noexcept {
     return !config.models.empty();
   }
@@ -424,11 +478,19 @@ struct MagpieGateway::Impl {
     return nullptr;
   }
 
+  void EraseActiveOp(OpId op) {
+    const auto it = std::find(active_ops.begin(), active_ops.end(), op);
+    if (it != active_ops.end()) {
+      active_ops.erase(it);
+    }
+  }
+
   EventLoop& loop;
   pike::HttpClient& http;
   Config config;
   std::string active_model{};
-  std::optional<OpId> active_op{};
+  std::vector<OpId> active_ops{};
+  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
 };
 
 Result<MagpieCatalog> MagpieGateway::DiscoverCatalog(pike::HttpClient& http) {
@@ -566,8 +628,9 @@ MagpieGateway::MagpieGateway(MagpieGateway&& other) noexcept = default;
 MagpieGateway& MagpieGateway::operator=(MagpieGateway&& other) noexcept =
     default;
 
-Result<void> MagpieGateway::Stream(const InferenceRequest& request,
-                                   EventCallback on_event) {
+Result<pike::OpId> MagpieGateway::StartStream(const InferenceRequest& request,
+                                              EventCallback on_event,
+                                              CompletionCallback on_complete) {
   Impl& impl = *impl_;
 
   InferenceRequest effective = request;
@@ -621,7 +684,10 @@ Result<void> MagpieGateway::Stream(const InferenceRequest& request,
     });
   }
 
-  auto state = std::make_shared<StreamState>(std::move(on_event));
+  auto state = std::make_shared<StreamState>(std::move(on_event),
+                                             std::move(on_complete));
+  const std::shared_ptr<bool> alive = impl.alive;
+  Impl* raw_impl = &impl;
   pike::HttpClient::Handlers handlers;
   handlers.on_headers = [state](long status,
                                 std::span<const pike::HttpHeader> headers) {
@@ -640,72 +706,44 @@ Result<void> MagpieGateway::Stream(const InferenceRequest& request,
       state->raw_body += chunk;
     }
   };
-  handlers.on_complete = [state](OpId, const pike::HttpTransferResult& result) {
+  handlers.on_complete = [state, alive, raw_impl](
+                             OpId op, const pike::HttpTransferResult& result) {
+    if (*alive) {
+      raw_impl->EraseActiveOp(op);
+    }
     state->transfer = result;
+    Result<void> outcome = state->Finalize();
+    CompletionCallback complete = std::move(state->on_complete);
+    if (complete) {
+      complete(std::move(outcome));
+    }
   };
 
   PIKE_ASSIGN_OR_RETURN(
       const OpId op, impl.http.Start(std::move(http_req), std::move(handlers)));
+  impl.active_ops.push_back(op);
+  return op;
+}
 
-  impl.active_op = op;
-  const auto deadline =
-      EventLoop::Now() + impl.config.total_timeout + std::chrono::seconds{5};
-  const Status pump = impl.loop.RunUntil(op, deadline);
-  impl.active_op.reset();
-  if (!pump.has_value()) {
-    (void)impl.http.Cancel(op);
-    Error err = pump.error();
-    err.PushFrame(std::source_location::current());
-    return std::unexpected(std::move(err));
+bool MagpieGateway::Cancel(pike::OpId op) {
+  const auto it =
+      std::find(impl_->active_ops.begin(), impl_->active_ops.end(), op);
+  if (it == impl_->active_ops.end()) {
+    return false;
   }
-
-  if (state->event_stream) {
-    state->parser.Complete();
-  } else if (!state->raw_body.empty()) {
-    state->OnSseEvent(
-        SseParser::Event{.name = "message", .data = state->raw_body});
-  }
-
-  if (state->transfer.error.code != ErrorCode::kUnknown) {
-    Error err = state->transfer.error;
-    if (state->emitted > 0) {
-      err.partial_output_emitted = true;
-    }
-    return std::unexpected(std::move(err));
-  }
-
-  if (const std::optional<Error>& decode_error = state->decode_error;
-      decode_error.has_value()) {
-    Error err = *decode_error;
-    if (err.sys_or_http_code == 0) {
-      err.sys_or_http_code = state->http_status;
-    }
-    if (err.retry_after_ms == 0) {
-      err.retry_after_ms = RetryAfterFromHeaders(state->headers);
-    }
-    if (state->emitted > 0) {
-      err.partial_output_emitted = true;
-    }
-    return std::unexpected(std::move(err));
-  }
-
-  if (state->http_status >= 400) {
-    Error err = ClassifyHttpFailure(state->http_status, state->headers);
-    if (state->emitted > 0) {
-      err.partial_output_emitted = true;
-    }
-    return std::unexpected(std::move(err));
-  }
-
-  return Ok();
+  return impl_->http.Cancel(op);
 }
 
 bool MagpieGateway::CancelActive() {
-  const std::optional<OpId>& active_op = impl_->active_op;
-  if (!active_op.has_value()) {
+  if (impl_->active_ops.empty()) {
     return false;
   }
-  return impl_->http.Cancel(*active_op);
+  const std::vector<OpId> ops = impl_->active_ops;
+  bool cancelled = false;
+  for (const OpId op : ops) {
+    cancelled = impl_->http.Cancel(op) || cancelled;
+  }
+  return cancelled;
 }
 
 void MagpieGateway::SetSessionAffinity(std::string_view session_id) {

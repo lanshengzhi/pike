@@ -182,18 +182,21 @@ int RunPrintMode(const PrintOptions& options) {
     std::string final_text{};
     pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
     pike::session::RunOutcome outcome{pike::session::RunOutcome::kCompleted};
+    std::string error_code{};
     std::string outcome_detail{};
     bool finished{false};
   };
   RunView current;
+  pike::OpId run_done_op{0};
   [[maybe_unused]] auto stream = (*runtime)->Session().Subscribe(
-      0, [&current](const pike::session::ReadModelEvent& event) {
+      0, [&current, &run_done_op, &loop = (*runtime)->Loop()](
+             const pike::session::ReadModelEvent& event) {
         const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
         if (patch == nullptr) {
           return;
         }
         std::visit(
-            [&current](const auto& payload) {
+            [&current, &run_done_op, &loop](const auto& payload) {
               using T = std::decay_t<decltype(payload)>;
               if constexpr (std::is_same_v<T, pike::session::PromptAdmitted>) {
                 current = RunView{};
@@ -208,8 +211,12 @@ int RunPrintMode(const PrintOptions& options) {
                                                   pike::session::RunFinished>) {
                 current.finish_reason = payload.finish_reason;
                 current.outcome = payload.outcome;
+                current.error_code = payload.error_code;
                 current.outcome_detail = payload.error_message;
                 current.finished = true;
+                if (run_done_op != 0) {
+                  loop.Complete(run_done_op);
+                }
               } else if constexpr (
                   std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
                   std::is_same_v<T, pike::session::AssistantTextDelta> ||
@@ -236,24 +243,47 @@ int RunPrintMode(const PrintOptions& options) {
   RunView final_view;
   for (const std::string& prompt : options.prompts) {
     current = RunView{};
-    const auto run = (*runtime)->Session().Submit(pike::session::SessionCommand{
-        pike::session::SubmitPrompt{.prompt = prompt}});
-    if (!run.has_value()) {
+    run_done_op = (*runtime)->Loop().CreateOp();
+    const auto admitted =
+        (*runtime)->Session().Submit(pike::session::SessionCommand{
+            pike::session::SubmitPrompt{.prompt = prompt}});
+    if (!admitted.has_value()) {
+      (*runtime)->Loop().Complete(run_done_op);
+      run_done_op = 0;
+      WriteStderr(pike::FormatError(admitted.error()));
+      return 1;
+    }
+    if (!current.finished) {
+      const pike::Status pumped = (*runtime)->Loop().RunUntil(
+          run_done_op, pike::EventLoop::Now() + std::chrono::hours{24});
+      if (!pumped.has_value()) {
+        WriteStderr(pike::FormatError(pumped.error()));
+        return 1;
+      }
+    }
+    run_done_op = 0;
+    if (!current.finished) {
+      WriteStderr("Error[Internal]: prompt run finished without RunFinished");
+      return 1;
+    }
+    if (current.outcome == pike::session::RunOutcome::kAborted) {
       // pi's print mode treats an aborted run like an error for exit
       // purposes (pi modes/print-mode.ts:154): non-zero exit with one stderr
       // line. The aborted line is the outcome's detail, not an Error[..]
       // failure report (ADR-0007).
-      if (current.outcome == pike::session::RunOutcome::kAborted) {
-        WriteStderr(current.outcome_detail.empty()
-                        ? std::string{"Request aborted"}
-                        : current.outcome_detail);
-      } else {
-        WriteStderr(pike::FormatError(run.error()));
-      }
+      WriteStderr(current.outcome_detail.empty()
+                      ? std::string{"Request aborted"}
+                      : current.outcome_detail);
       return 1;
     }
-    if (!current.finished) {
-      WriteStderr("Error[Internal]: prompt run finished without RunFinished");
+    if (current.outcome == pike::session::RunOutcome::kError) {
+      if (const auto err = (*runtime)->Session().LastRunError();
+          err.has_value()) {
+        WriteStderr(pike::FormatError(*err));
+      } else {
+        WriteStderr("Error[" + current.error_code +
+                    "]: " + current.outcome_detail);
+      }
       return 1;
     }
     final_view = current;

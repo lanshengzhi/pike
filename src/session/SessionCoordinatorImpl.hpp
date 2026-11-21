@@ -3,6 +3,7 @@
 #include "pike/session/ConversationHistory.hpp"
 #include "pike/session/JournalWriter.hpp"
 #include "pike/session/SessionCoordinator.hpp"
+#include "pike/support/ProcDriver.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -70,16 +71,16 @@ struct SessionCoordinator::Impl {
   std::optional<QueuedPrompt> TakeQueuedPrompt(PromptDelivery delivery);
 
   // Implemented in src/session/PromptRun.cpp: governs one admitted Prompt Run
-  // end-to-end (model streaming, tool batches, structured recovery, context
-  // compaction, queued prompt injection, T09 journal discipline, and ADR-0007
-  // terminal outcome classification + RunFinished projection).
-  Result<void> ExecutePromptRun(std::string_view user_prompt);
+  // asynchronously on the EventLoop (ADR-0012).
+  void StartPromptRun(std::string_view user_prompt);
+  void CancelActiveRun();
 
   Result<void> SubmitPromptRun(const SubmitPrompt& command);
   Result<void> SubmitSwitchModel(const SwitchModel& command);
   Result<void> SubmitCompact(const CompactSession& command);
   Result<void> SubmitUserBash(const RunUserBash& command);
   Result<void> Submit(const SessionCommand& command);
+  [[nodiscard]] bool HasActiveWork() const noexcept;
 
   ReadModelSubscription Subscribe(
       std::size_t capacity, std::function<void(const ReadModelEvent&)> live);
@@ -89,14 +90,21 @@ struct SessionCoordinator::Impl {
   pike::EventLoop& loop;
   pike::ai::ProviderAdapter& adapter;
   pike::tools::ToolPipeline& pipeline;
+  pike::ProcDriver user_bash_procs;
   // Non-null when the session was opened through SessionCoordinator::Open();
   // must be declared before `history` so the reference binds to a live
   // history and destruction order stays safe.
   std::unique_ptr<Owned> owned{};
   ConversationHistory& history;
   std::shared_ptr<ObserverGate> gate{};
+  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
   Config config;
   ReadModelBase state;
+  std::shared_ptr<PromptRun> active_run{};
+  std::optional<pike::Error> last_run_error{};
+  std::optional<pike::OpId> active_user_bash_op{};
+  std::function<void()> active_user_bash_cancel{};
+  std::function<void()> active_compact_cancel{};
   // Notifications awaiting emission; see Publish().
   std::deque<ReadModelPatch> outbox{};
   bool notifying{false};

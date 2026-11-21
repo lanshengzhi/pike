@@ -11,6 +11,7 @@
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
+#include "SessionTestHelpers.hpp"
 #include "TempSessionDb.hpp"
 
 #include <algorithm>
@@ -189,7 +190,8 @@ RunStats RunRewordedRateLimit(std::string message) {
           ++retries;
         }
       });
-  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
   REQUIRE(result.has_value());
   return RunStats{.requests = adapter.Requests().size(), .retries = retries};
 }
@@ -234,8 +236,8 @@ TEST_CASE(
       });
 
   const auto started = pike::EventLoop::Now();
-  const auto result =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"do the work"}});
+  const auto result = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"do the work"});
   const auto elapsed = pike::EventLoop::Now() - started;
 
   REQUIRE(result.has_value());
@@ -307,7 +309,8 @@ TEST_CASE(
         }
       });
 
-  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
 
   REQUIRE(!result.has_value());
   CHECK(result.error().code == pike::ErrorCode::kUpstreamServerError);
@@ -340,7 +343,8 @@ TEST_CASE(
                                    std::chrono::milliseconds{1}, 1);
     SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
-    const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+    const auto result =
+        pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
     REQUIRE(result.has_value());
     CHECK(adapter.Requests().size() == 2);
   }
@@ -365,7 +369,8 @@ TEST_CASE(
                                    std::chrono::milliseconds{1}, 3);
     SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
-    const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+    const auto result =
+        pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
     REQUIRE(!result.has_value());
     CHECK(result.error().code == code);
     CHECK(adapter.Requests().size() == 1);
@@ -403,7 +408,8 @@ TEST_CASE(
                                    std::chrono::milliseconds{1}, 3, 2);
     SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
-    const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+    const auto result =
+        pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
     REQUIRE(!result.has_value());
     CHECK(result.error().code == code);
     CHECK(result.error().partial_output_emitted);
@@ -429,7 +435,8 @@ TEST_CASE("PromptRun: zero recovery budgets disable retries and compaction") {
     config.recovery.max_compactions = 0;
     SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
-    const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+    const auto result =
+        pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
     REQUIRE(!result.has_value());
     CHECK(result.error().code == pike::ErrorCode::kRateLimited);
     CHECK(adapter.Requests().size() == 1);
@@ -451,7 +458,8 @@ TEST_CASE("PromptRun: zero recovery budgets disable retries and compaction") {
     config.recovery.max_compactions = 0;
     SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
-    const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+    const auto result =
+        pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
     REQUIRE(!result.has_value());
     CHECK(result.error().code == pike::ErrorCode::kContextLengthExceeded);
     CHECK(adapter.Requests().size() == 1);
@@ -499,8 +507,8 @@ TEST_CASE(
         }
       });
 
-  const auto result =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"do the work"}});
+  const auto result = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"do the work"});
 
   REQUIRE(result.has_value());
   CHECK(LastAssistantText(history) == "finished after compaction");
@@ -574,7 +582,8 @@ TEST_CASE(
     }
   });
 
-  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
   REQUIRE(result.has_value());
   REQUIRE(sampled);
 
@@ -653,7 +662,8 @@ TEST_CASE(
         }
       });
 
-  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
   REQUIRE(result.has_value());
 
   // Completed tool side effects are durable and never replayed.
@@ -770,7 +780,8 @@ TEST_CASE(
 
   auto stream = coordinator.Subscribe(64);
   const auto started = pike::EventLoop::Now();
-  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
   const auto elapsed = pike::EventLoop::Now() - started;
 
   CHECK(!loop.CancelTimer(timer));

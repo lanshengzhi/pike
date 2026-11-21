@@ -79,8 +79,10 @@ class MagpieGateway final : public ProviderAdapter {
   MagpieGateway(MagpieGateway&& other) noexcept;
   MagpieGateway& operator=(MagpieGateway&& other) noexcept;
 
-  [[nodiscard]] Result<void> Stream(const InferenceRequest& request,
-                                    EventCallback on_event) override;
+  [[nodiscard]] Result<pike::OpId> StartStream(
+      const InferenceRequest& request, EventCallback on_event,
+      CompletionCallback on_complete) override;
+  bool Cancel(pike::OpId op) override;
   bool CancelActive() override;
   void SetSessionAffinity(std::string_view session_id) override;
   [[nodiscard]] Result<void> ValidateModel(

@@ -373,6 +373,13 @@ class TuiApp {
             if (std::holds_alternative<pike::session::UserPromptRecord>(
                     payload.record)) {
               pending_prompt_.clear();
+            } else if (std::holds_alternative<pike::session::UserBashRecord>(
+                           payload.record)) {
+              status_message_ = "shell command finished";
+            } else if (std::holds_alternative<
+                           pike::session::CompactionBoundaryRecord>(
+                           payload.record)) {
+              status_message_ = "compaction boundary recorded";
             }
             if (committed_.insert(payload.record_id).second) {
               if (auto block = RecordBlock(payload.record)) {
@@ -905,7 +912,8 @@ class TuiApp {
 
   void OnKey(const InputEvent& event) {
     if (event.key == Key::kCtrlC) {
-      if (base_.status == pike::session::SessionStatus::kRunning) {
+      if (base_.status == pike::session::SessionStatus::kRunning ||
+          runtime_.Session().HasActiveWork()) {
         InterruptRun();
       } else if (overlay_ != Overlay::kNone) {
         CloseOverlay();
@@ -943,7 +951,8 @@ class TuiApp {
         AdmitFollowUp();
         return;
       case Key::kEscape:
-        if (base_.status == pike::session::SessionStatus::kRunning) {
+        if (base_.status == pike::session::SessionStatus::kRunning ||
+            runtime_.Session().HasActiveWork()) {
           InterruptRun();
         }
         return;
@@ -1277,8 +1286,6 @@ class TuiApp {
         pike::session::RunUserBash{.command = std::move(command)}});
     if (!submitted.has_value()) {
       status_message_ = ResultMessage(submitted.error());
-    } else {
-      status_message_ = "shell command finished";
     }
     RenderActive();
   }

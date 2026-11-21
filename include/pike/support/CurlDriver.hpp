@@ -97,6 +97,14 @@ class CurlDriver {
   // after the terminal outcome has been delivered to on_complete.
   [[nodiscard]] Result<OpId> Start(HttpRequest request, Handlers handlers);
 
+  // Starts a non-blocking buffered transfer on the reactor. `on_complete`
+  // fires exactly once with the buffered HttpResponse or terminal Error.
+  // `max_response_bytes == 0` disables truncation.
+  using BufferedCallback = std::move_only_function<void(Result<HttpResponse>)>;
+  [[nodiscard]] Result<OpId> StartBuffered(HttpRequest request,
+                                           std::size_t max_response_bytes,
+                                           BufferedCallback on_complete);
+
   // Synchronous buffered transfer pumped on the reactor thread until
   // completion or timeout. `max_response_bytes == 0` disables truncation.
   [[nodiscard]] Result<HttpResponse> Send(HttpRequest request,

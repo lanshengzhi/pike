@@ -55,6 +55,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
     : loop(loop_ref),
       adapter(adapter_ref),
       pipeline(pipeline_ref),
+      user_bash_procs(loop_ref),
       history(history_ref),
       config(std::move(cfg)),
       state(BuildBase(history)) {
@@ -69,6 +70,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
     : loop(loop_ref),
       adapter(adapter_ref),
       pipeline(pipeline_ref),
+      user_bash_procs(loop_ref),
       owned(std::move(owned_in)),
       history(owned->history),
       config(std::move(cfg)),
@@ -264,8 +266,10 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
   if (state.status == SessionStatus::kRunning) {
     return EnqueuePrompt(command);
   }
+  last_run_error.reset();
   Publish(PromptAdmitted{.prompt = command.prompt});
-  return ExecutePromptRun(command.prompt);
+  StartPromptRun(command.prompt);
+  return Ok();
 }
 
 Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
@@ -304,30 +308,53 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
   if (state.status == SessionStatus::kClosed) {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
-  if (state.status == SessionStatus::kRunning) {
+  if (state.status == SessionStatus::kRunning || active_compact_cancel) {
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot compact during a prompt run");
   }
 
   const ContextCompaction compaction{config.compaction};
-  PIKE_ASSIGN_OR_RETURN(
-      std::optional<CompactionBoundaryRecord> record,
-      compaction.Compact(history, adapter,
-                         CompactionRequest{
-                             .model = config.model,
-                             .custom_instructions = command.instructions,
-                             .force = false,
-                             .summarizer = config.summarizer,
-                         }));
-  if (!record.has_value()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "nothing to compact: the active context already fits the "
-                "keep-recent budget");
-  }
+  auto sync_result = std::make_shared<std::optional<Result<void>>>();
+  auto done = std::make_shared<bool>(false);
+  const std::shared_ptr<bool> alive_ref = alive;
 
-  PIKE_ASSIGN_OR_RETURN(std::string id,
-                        CommitRecord(ConversationRecord{std::move(*record)}));
-  (void)id;
+  CompactionOp op = compaction.StartCompact(
+      history, adapter,
+      [this, alive_ref, sync_result,
+       done](Result<std::optional<CompactionBoundaryRecord>> record) {
+        if (!*alive_ref || *done) {
+          return;
+        }
+        *done = true;
+        active_compact_cancel = {};
+        if (!record.has_value()) {
+          *sync_result = std::unexpected(std::move(record.error()));
+          return;
+        }
+        if (!record->has_value()) {
+          *sync_result = Fail(ErrorCode::kInvalidArgument,
+                              "nothing to compact: the active context already "
+                              "fits the keep-recent budget");
+          return;
+        }
+        auto committed = CommitRecord(ConversationRecord{std::move(**record)});
+        if (!committed.has_value()) {
+          *sync_result = std::unexpected(std::move(committed.error()));
+          return;
+        }
+        *sync_result = Ok();
+      },
+      CompactionRequest{
+          .model = config.model,
+          .custom_instructions = command.instructions,
+          .force = false,
+          .summarizer = config.summarizer,
+      });
+
+  if (*done) {
+    return sync_result->has_value() ? std::move(**sync_result) : Ok();
+  }
+  active_compact_cancel = std::move(op.cancel);
   return Ok();
 }
 
@@ -340,6 +367,10 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot run user bash while a prompt run is active");
   }
+  if (active_user_bash_op.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "a user bash command is already running");
+  }
   if (command.command.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "user bash command must not be empty");
@@ -347,40 +378,76 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
   const auto timeout = command.timeout_ms.has_value()
                            ? std::chrono::milliseconds{*command.timeout_ms}
                            : config.user_bash_timeout;
-  pike::ProcDriver procs{loop};
-  pike::ProcDriver::Outcome outcome{};
   pike::ProcDriver::SpawnConfig spawn{
       .deadline = pike::EventLoop::Now() + timeout,
   };
   if (!config.user_bash_working_directory.empty()) {
     spawn.working_directory = config.user_bash_working_directory;
   }
-  auto spawned = procs.Spawn(
+  const std::shared_ptr<bool> alive_ref = alive;
+  auto done = std::make_shared<bool>(false);
+  std::string cmd_copy = command.command;
+  auto spawned = user_bash_procs.Spawn(
       {"/bin/sh", "-c", command.command}, std::move(spawn), {},
-      [&outcome](pike::OpId, const pike::ProcDriver::Outcome& final) {
-        outcome = final;
+      [this, alive_ref, done, cmd = cmd_copy](
+          pike::OpId op, const pike::ProcDriver::Outcome& outcome) {
+        if (!*alive_ref || *done) {
+          return;
+        }
+        *done = true;
+        if (active_user_bash_op.has_value() && *active_user_bash_op == op) {
+          active_user_bash_op.reset();
+          active_user_bash_cancel = {};
+        }
+        std::string output = UserBashOutput(outcome);
+        if (outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
+          if (!output.empty() && output.back() != '\n') {
+            output += '\n';
+          }
+          output += "Operation aborted";
+        }
+        UserBashRecord record{
+            .command = cmd,
+            .output = std::move(output),
+            .exit_code = outcome.reason == pike::ProcDriver::ExitReason::kExited
+                             ? outcome.exit_code
+                             : -1,
+            .success =
+                outcome.reason == pike::ProcDriver::ExitReason::kExited &&
+                outcome.exit_code == 0,
+        };
+        (void)CommitRecord(ConversationRecord{std::move(record)});
       });
   if (!spawned.has_value()) {
     return std::unexpected(spawned.error());
   }
-  auto pump = loop.RunUntil(
-      *spawned, pike::EventLoop::Now() + timeout + std::chrono::seconds{30});
-  if (!pump.has_value()) {
-    return std::unexpected(pump.error());
-  }
-  UserBashRecord record{
-      .command = command.command,
-      .output = UserBashOutput(outcome),
-      .exit_code = outcome.reason == pike::ProcDriver::ExitReason::kExited
-                       ? outcome.exit_code
-                       : -1,
-      .success = outcome.reason == pike::ProcDriver::ExitReason::kExited &&
-                 outcome.exit_code == 0,
+  const pike::OpId op = *spawned;
+  active_user_bash_op = op;
+  active_user_bash_cancel = [this, alive_ref, done, op,
+                             cmd = std::move(cmd_copy)]() {
+    if (!*alive_ref || *done) {
+      return;
+    }
+    *done = true;
+    if (active_user_bash_op.has_value() && *active_user_bash_op == op) {
+      active_user_bash_op.reset();
+    }
+    (void)user_bash_procs.Cancel(op);
+    UserBashRecord record{
+        .command = cmd,
+        .output = "Operation aborted",
+        .exit_code = -1,
+        .success = false,
+    };
+    (void)CommitRecord(ConversationRecord{std::move(record)});
   };
-  PIKE_ASSIGN_OR_RETURN(std::string id,
-                        CommitRecord(ConversationRecord{std::move(record)}));
-  (void)id;
   return Ok();
+}
+
+bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
+  return state.status == SessionStatus::kRunning ||
+         active_user_bash_op.has_value() ||
+         static_cast<bool>(active_compact_cancel);
 }
 
 Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
@@ -390,10 +457,25 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
         if constexpr (std::is_same_v<T, SubmitPrompt>) {
           return SubmitPromptRun(value);
         } else if constexpr (std::is_same_v<T, InterruptRun>) {
+          if (active_user_bash_cancel) {
+            auto cancel_fn = std::move(active_user_bash_cancel);
+            active_user_bash_cancel = {};
+            cancel_fn();
+          } else if (active_user_bash_op.has_value()) {
+            const pike::OpId op = *active_user_bash_op;
+            active_user_bash_op.reset();
+            (void)user_bash_procs.Cancel(op);
+          }
+          if (active_compact_cancel) {
+            auto cancel_fn = std::move(active_compact_cancel);
+            active_compact_cancel = {};
+            cancel_fn();
+          }
           if (state.status != SessionStatus::kRunning) {
             return Ok();
           }
           Publish(InterruptRequested{});
+          CancelActiveRun();
           (void)adapter.CancelActive();
           (void)pipeline.CancelActive();
           return Ok();
@@ -563,6 +645,14 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
 }
 
 SessionCoordinator::~SessionCoordinator() {
+  *impl_->alive = false;
+  impl_->CancelActiveRun();
+  if (impl_->active_compact_cancel) {
+    auto cancel_fn = std::move(impl_->active_compact_cancel);
+    impl_->active_compact_cancel = {};
+    cancel_fn();
+  }
+  (void)impl_->user_bash_procs.CancelAll();
   // The pipeline may outlive the coordinator: the installed callbacks
   // capture the observer gate, so nulling it turns them into no-ops instead
   // of dangling calls (and never disturbs a successor coordinator that
@@ -572,6 +662,14 @@ SessionCoordinator::~SessionCoordinator() {
 
 Result<void> SessionCoordinator::Submit(const SessionCommand& command) {
   return impl_->Submit(command);
+}
+
+bool SessionCoordinator::HasActiveWork() const noexcept {
+  return impl_->HasActiveWork();
+}
+
+std::optional<pike::Error> SessionCoordinator::LastRunError() const {
+  return impl_->last_run_error;
 }
 
 ReadModelBase SessionCoordinator::Snapshot() const { return impl_->state; }

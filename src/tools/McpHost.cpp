@@ -56,66 +56,175 @@ McpHost& McpHost::operator=(McpHost&& other) noexcept {
   return *this;
 }
 
-Result<McpHost> McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
-                               const McpConfig& config,
-                               pike::HttpClient* shared_http,
-                               OAuthPromptCallback on_oauth) {
-  auto impl = std::make_unique<Impl>();
-  impl->pipeline = &pipeline;
+McpOperation McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
+                            const McpConfig& config, StartCallback on_complete,
+                            pike::HttpClient* shared_http,
+                            OAuthPromptCallback on_oauth) {
+  const pike::OpId op = loop.CreateOp();
 
-  for (const McpServerDefinition& server : config.servers) {
-    if (server.transport == McpTransport::kStdio) {
-      auto client = std::make_unique<McpStdioClient>(loop);
-      auto started = client->Start(server.stdio);
-      if (!started.has_value()) {
-        return std::unexpected(started.error().ToError());
-      }
-      impl->clients.push_back(std::move(client));
-      continue;
+  struct HostStartState : std::enable_shared_from_this<HostStartState> {
+    pike::EventLoop& loop;
+    ToolPipeline& pipeline;
+    McpConfig config;
+    pike::HttpClient* shared_http{nullptr};
+    OAuthPromptCallback on_oauth{};
+    StartCallback on_complete{};
+    pike::OpId op{0};
+    std::unique_ptr<Impl> impl{std::make_unique<Impl>()};
+    std::size_t index{0};
+    McpOperation active{};
+    bool done{false};
+
+    HostStartState(pike::EventLoop& loop_ref, ToolPipeline& pipeline_ref,
+                   McpConfig cfg)
+        : loop(loop_ref), pipeline(pipeline_ref), config(std::move(cfg)) {
+      impl->pipeline = &pipeline_ref;
     }
 
-    pike::HttpClient* http = shared_http;
-    if (http == nullptr) {
-      if (!impl->owned_http) {
-        PIKE_ASSIGN_OR_RETURN(pike::HttpClient created,
-                              pike::HttpClient::Create(loop));
-        impl->owned_http =
-            std::make_unique<pike::HttpClient>(std::move(created));
+    void Finish(Result<McpHost> result) {
+      if (done) {
+        return;
       }
-      http = impl->owned_http.get();
+      done = true;
+      active = {};
+      if (!result.has_value() && impl != nullptr) {
+        impl->Stop();
+        impl.reset();
+      }
+      StartCallback cb = std::move(on_complete);
+      if (cb) {
+        cb(std::move(result));
+      }
+      loop.Complete(op);
     }
 
-    const std::string server_name = server.http.name;
-    auto client = std::make_unique<McpHttpClient>(
-        loop, *http, [server_name, on_oauth](std::string_view url) {
-          if (on_oauth) {
-            on_oauth(server_name, url);
+    void StartNext() {
+      if (done) {
+        return;
+      }
+      if (index >= config.servers.size()) {
+        for (const std::unique_ptr<McpToolSource>& client : impl->clients) {
+          const Status registered = RegisterMcpTools(pipeline, *client);
+          if (!registered.has_value()) {
+            Finish(std::unexpected(registered.error()));
+            return;
           }
+          const std::string& server = client->ServerName();
+          for (const McpToolDescriptor& tool : client->Tools()) {
+            impl->registered_tools.push_back(
+                McpQualifiedToolName(server, tool.name));
+          }
+        }
+        Finish(McpHost{std::move(impl)});
+        return;
+      }
+
+      const McpServerDefinition& server = config.servers[index++];
+      auto self = shared_from_this();
+
+      if (server.transport == McpTransport::kStdio) {
+        auto client = std::make_unique<McpStdioClient>(loop);
+        McpStdioClient* raw = client.get();
+        impl->clients.push_back(std::move(client));
+        active = raw->Start(server.stdio, [self](McpResult<void> started) {
+          if (self->done) {
+            return;
+          }
+          if (!started.has_value()) {
+            (void)self->loop.ScheduleTimerAfter(
+                pike::EventLoop::Milliseconds{0},
+                [self, err = started.error().ToError()]() mutable {
+                  self->Finish(std::unexpected(std::move(err)));
+                });
+            return;
+          }
+          (void)self->loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{0},
+                                              [self]() { self->StartNext(); });
         });
-    auto started = client->Start(server.http);
-    if (!started.has_value()) {
-      return std::unexpected(started.error().ToError());
-    }
-    impl->clients.push_back(std::move(client));
-  }
+        return;
+      }
 
-  for (const std::unique_ptr<McpToolSource>& client : impl->clients) {
-    PIKE_TRY(RegisterMcpTools(pipeline, *client));
-    const std::string& server = client->ServerName();
-    for (const McpToolDescriptor& tool : client->Tools()) {
-      impl->registered_tools.push_back(McpQualifiedToolName(server, tool.name));
-    }
-  }
+      pike::HttpClient* http = shared_http;
+      if (http == nullptr) {
+        if (!impl->owned_http) {
+          auto created = pike::HttpClient::Create(loop);
+          if (!created.has_value()) {
+            Finish(std::unexpected(std::move(created.error())));
+            return;
+          }
+          impl->owned_http =
+              std::make_unique<pike::HttpClient>(std::move(*created));
+        }
+        http = impl->owned_http.get();
+      }
 
-  return McpHost{std::move(impl)};
+      const std::string server_name = server.http.name;
+      auto client = std::make_unique<McpHttpClient>(
+          loop, *http, [server_name, cb = on_oauth](std::string_view url) {
+            if (cb) {
+              cb(server_name, url);
+            }
+          });
+      McpHttpClient* raw = client.get();
+      impl->clients.push_back(std::move(client));
+      active = raw->Start(server.http, [self](McpResult<void> started) {
+        if (self->done) {
+          return;
+        }
+        if (!started.has_value()) {
+          (void)self->loop.ScheduleTimerAfter(
+              pike::EventLoop::Milliseconds{0},
+              [self, err = started.error().ToError()]() mutable {
+                self->Finish(std::unexpected(std::move(err)));
+              });
+          return;
+        }
+        (void)self->loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{0},
+                                            [self]() { self->StartNext(); });
+      });
+    }
+  };
+
+  auto state = std::make_shared<HostStartState>(loop, pipeline, config);
+  state->shared_http = shared_http;
+  state->on_oauth = std::move(on_oauth);
+  state->on_complete = std::move(on_complete);
+  state->op = op;
+  state->StartNext();
+
+  return McpOperation{
+      .op = op,
+      .cancel =
+          [state]() {
+            if (state->done) {
+              return;
+            }
+            auto cancel = std::move(state->active.cancel);
+            state->active = {};
+            if (cancel) {
+              cancel();
+            }
+            state->Finish(Fail(ErrorCode::kCancelled, "Operation aborted"));
+          },
+  };
 }
 
-Result<McpHost> McpHost::StartFromEnv(pike::EventLoop& loop,
-                                      ToolPipeline& pipeline,
-                                      pike::HttpClient* shared_http,
-                                      OAuthPromptCallback on_oauth) {
-  PIKE_ASSIGN_OR_RETURN(McpConfig config, LoadMcpConfig());
-  return Start(loop, pipeline, config, shared_http, std::move(on_oauth));
+McpOperation McpHost::StartFromEnv(pike::EventLoop& loop,
+                                   ToolPipeline& pipeline,
+                                   StartCallback on_complete,
+                                   pike::HttpClient* shared_http,
+                                   OAuthPromptCallback on_oauth) {
+  auto config = LoadMcpConfig();
+  if (!config.has_value()) {
+    const pike::OpId op = loop.CreateOp();
+    if (on_complete) {
+      on_complete(std::unexpected(std::move(config.error())));
+    }
+    loop.Complete(op);
+    return McpOperation{.op = op};
+  }
+  return Start(loop, pipeline, *config, std::move(on_complete), shared_http,
+               std::move(on_oauth));
 }
 
 void McpHost::Stop() noexcept {

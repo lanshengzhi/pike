@@ -182,33 +182,52 @@ const std::vector<InferenceRequest>& MockAdapter::Requests() const noexcept {
   return requests_;
 }
 
+bool MockAdapter::Cancel(pike::OpId op) {
+  if (!active_op_.has_value() || *active_op_ != op) {
+    return false;
+  }
+  cancel_requested_ = true;
+  return true;
+}
+
 bool MockAdapter::CancelActive() {
   cancel_requested_ = true;
   return true;
 }
 
-Result<void> MockAdapter::Stream(const InferenceRequest& request,
-                                 EventCallback on_event) {
+Result<pike::OpId> MockAdapter::StartStream(const InferenceRequest& request,
+                                            EventCallback on_event,
+                                            CompletionCallback on_complete) {
   const std::size_t request_index = requests_.size();
   if (!capture_dir_.empty()) {
     PIKE_TRY(WriteRequestCapture(capture_dir_, request_index, request));
   }
   requests_.push_back(request);
 
+  const pike::OpId op = next_op_id_++;
+  active_op_ = op;
+  Result<void> result;
   if (!script_.turns.empty()) {
     if (next_turn_ >= script_.turns.size()) {
-      return Fail(ErrorCode::kInternal,
-                  "mock script exhausted: every scripted turn was consumed");
+      result = Fail(ErrorCode::kInternal,
+                    "mock script exhausted: every scripted turn was consumed");
+    } else {
+      const MockTurn& turn = script_.turns[next_turn_++];
+      result = StreamOne(turn, on_event);
     }
-    const MockTurn& turn = script_.turns[next_turn_++];
-    return StreamOne(turn, on_event);
+  } else {
+    // Single-turn script described by the flat fields.
+    MockTurn turn{.sse_replay = script_.sse_replay,
+                  .events = script_.events,
+                  .terminal_error = script_.terminal_error};
+    result = StreamOne(turn, on_event);
   }
-
-  // Single-turn script described by the flat fields.
-  MockTurn turn{.sse_replay = script_.sse_replay,
-                .events = script_.events,
-                .terminal_error = script_.terminal_error};
-  return StreamOne(turn, on_event);
+  active_op_.reset();
+  cancel_requested_ = false;
+  if (on_complete) {
+    on_complete(std::move(result));
+  }
+  return op;
 }
 
 Result<void> MockAdapter::StreamOne(const MockTurn& turn,

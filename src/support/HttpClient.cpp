@@ -327,6 +327,56 @@ std::size_t HttpClient::InFlightCount() const noexcept {
   return impl_->driver.InFlightCount();
 }
 
+Result<OpId> HttpClient::StartBuffered(HttpRequest request,
+                                       std::size_t max_response_bytes,
+                                       BufferedCallback on_complete) {
+  struct BufferedState {
+    HttpResponse response{};
+    std::size_t max_bytes{0};
+    BufferedCallback on_complete{};
+  };
+  auto state = std::make_shared<BufferedState>();
+  state->max_bytes = max_response_bytes;
+  state->on_complete = std::move(on_complete);
+
+  Handlers handlers;
+  handlers.on_headers = [state](long, std::span<const HttpHeader> headers) {
+    state->response.headers.assign(headers.begin(), headers.end());
+  };
+  handlers.on_body = [state](std::string_view chunk) {
+    if (state->max_bytes == 0) {
+      state->response.body.append(chunk);
+      return;
+    }
+    if (state->response.truncated) {
+      return;
+    }
+    const std::size_t remaining =
+        state->response.body.size() < state->max_bytes
+            ? state->max_bytes - state->response.body.size()
+            : 0;
+    if (chunk.size() > remaining) {
+      state->response.truncated = true;
+      state->response.body.append(chunk.substr(0, remaining));
+      return;
+    }
+    state->response.body.append(chunk);
+  };
+  handlers.on_complete = [state](OpId, const HttpTransferResult& result) {
+    state->response.http_status = result.http_status;
+    auto cb = std::move(state->on_complete);
+    if (!cb) {
+      return;
+    }
+    if (result.error.code != ErrorCode::kUnknown) {
+      cb(std::unexpected(result.error));
+      return;
+    }
+    cb(std::move(state->response));
+  };
+  return Start(std::move(request), std::move(handlers));
+}
+
 Result<HttpResponse> HttpClient::Send(HttpRequest request,
                                       std::size_t max_response_bytes) {
   const std::chrono::milliseconds timeout =
@@ -335,47 +385,15 @@ Result<HttpResponse> HttpClient::Send(HttpRequest request,
           : std::chrono::seconds{60};
   const std::string target_url = request.url;
 
-  HttpResponse response;
-  bool done = false;
-  Error transfer_error{};
-
-  Handlers handlers;
-  handlers.on_headers = [&response](long, std::span<const HttpHeader> headers) {
-    response.headers.assign(headers.begin(), headers.end());
-  };
-  handlers.on_body = [&response, max_response_bytes](std::string_view chunk) {
-    if (max_response_bytes == 0) {
-      response.body.append(chunk);
-      return;
-    }
-    if (response.truncated) {
-      return;
-    }
-    const std::size_t remaining =
-        response.body.size() < max_response_bytes
-            ? max_response_bytes - response.body.size()
-            : 0;
-    if (chunk.size() > remaining) {
-      response.truncated = true;
-      response.body.append(chunk.substr(0, remaining));
-      return;
-    }
-    response.body.append(chunk);
-  };
-  handlers.on_complete = [&response, &done, &transfer_error](
-                             OpId, const HttpTransferResult& result) {
-    response.http_status = result.http_status;
-    if (result.error.code != ErrorCode::kUnknown) {
-      transfer_error = result.error;
-    }
-    done = true;
-  };
-
+  std::optional<Result<HttpResponse>> outcome{};
   PIKE_ASSIGN_OR_RETURN(const OpId op,
-                        Start(std::move(request), std::move(handlers)));
+                        StartBuffered(std::move(request), max_response_bytes,
+                                      [&outcome](Result<HttpResponse> result) {
+                                        outcome = std::move(result);
+                                      }));
   const Status pumped = impl_->loop.RunUntil(
       op, EventLoop::Now() + timeout + std::chrono::seconds{1});
-  if (!done) {
+  if (!outcome.has_value()) {
     (void)Cancel(op);
     if (!pumped.has_value() && pumped.error().code != ErrorCode::kTimeout) {
       return std::unexpected(pumped.error());
@@ -383,10 +401,7 @@ Result<HttpResponse> HttpClient::Send(HttpRequest request,
     return Fail(ErrorCode::kTimeout,
                 "HTTP request to '" + target_url + "' did not respond in time");
   }
-  if (transfer_error.code != ErrorCode::kUnknown) {
-    return std::unexpected(transfer_error);
-  }
-  return response;
+  return std::move(*outcome);
 }
 
 bool HttpClient::Tracing() const noexcept {

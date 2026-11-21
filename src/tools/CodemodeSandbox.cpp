@@ -63,6 +63,8 @@ struct RunState : std::enable_shared_from_this<RunState> {
   EventLoop::Deadline deadline{};
   std::chrono::milliseconds budget{0};
   bool timed_out{false};
+  bool cancelled{false};
+  pike::OpId active_pump_group{0};
   std::size_t host_calls{0};
   std::vector<std::shared_ptr<PendingCall>> pending{};
 };
@@ -102,6 +104,10 @@ bool LooksLikeIllegalReturn(std::string_view text) {
   return text.find("return") != std::string_view::npos &&
          (text.find("not in a function") != std::string_view::npos ||
           text.find("not in function") != std::string_view::npos);
+}
+
+pike::Status CancelledStatus() {
+  return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
 }
 
 pike::Status TimeoutStatus(const RunState& state) {
@@ -433,8 +439,26 @@ pike::Status PumpHostCalls(JSContext* ctx,
         std::move(complete));
   }
 
+  state->active_pump_group = dispatch->group;
   const pike::Status pumped =
       state->loop->RunUntil(dispatch->group, state->deadline);
+  state->active_pump_group = 0;
+
+  if (state->cancelled) {
+    for (const std::shared_ptr<PendingCall>& call : state->pending) {
+      if (call->done) {
+        continue;
+      }
+      call->done = true;
+      call->cancelled = true;
+      if (call->operation.cancel) {
+        auto cancel = std::move(call->operation.cancel);
+        cancel();
+      }
+    }
+    ReleasePending(ctx, *state);
+    return CancelledStatus();
+  }
   if (!pumped.has_value()) {
     for (const std::shared_ptr<PendingCall>& call : state->pending) {
       if (call->done) {
@@ -484,6 +508,10 @@ pike::Status DrainJobs(JSRuntime* runtime, JSContext* ctx, RunState& state,
       return pike::Ok();
     }
     JSContext* error_ctx = job_ctx != nullptr ? job_ctx : ctx;
+    if (state.cancelled) {
+      (void)CurrentExceptionStatus(error_ctx, "microtask", false);
+      return CancelledStatus();
+    }
     if (state.timed_out) {
       (void)CurrentExceptionStatus(error_ctx, "microtask", true);
       return TimeoutStatus(state);
@@ -516,6 +544,9 @@ pike::Result<std::string> SerializeCompletion(JSContext* ctx,
 
 int OnJsInterrupt(JSContext* /*ctx*/, void* opaque) {
   auto* state = static_cast<RunState*>(opaque);
+  if (state->cancelled) {
+    return 1;
+  }
   if (EventLoop::Now() >= state->deadline) {
     state->timed_out = true;
     return 1;
@@ -582,6 +613,9 @@ struct CodemodeSandbox::Impl {
                                        const std::shared_ptr<RunState>& state,
                                        JSValue& evaluation) {
     for (;;) {
+      if (state->cancelled) {
+        return CancelledStatus();
+      }
       if (EventLoop::Now() >= state->deadline) {
         state->timed_out = true;
         return TimeoutStatus(*state);
@@ -592,6 +626,9 @@ struct CodemodeSandbox::Impl {
 
       int drained = 0;
       PIKE_TRY(DrainJobs(runtime, ctx, *state, &drained));
+      if (state->cancelled) {
+        return CancelledStatus();
+      }
       if (state->timed_out) {
         return TimeoutStatus(*state);
       }
@@ -626,6 +663,11 @@ struct CodemodeSandbox::Impl {
     state->invoker = config.host_invoker;
     state->budget = budget;
     state->deadline = EventLoop::Now() + budget;
+    active_run = state;
+    struct ClearActive {
+      std::weak_ptr<RunState>& slot;
+      ~ClearActive() { slot.reset(); }
+    } clear_active{active_run};
 
     QuickJsRuntime quickjs;
     quickjs.runtime = JS_NewRuntime();
@@ -650,7 +692,14 @@ struct CodemodeSandbox::Impl {
     JSValue evaluation = JS_UNDEFINED;
     JsEvaluationGuard guard{
         .ctx = ctx, .evaluation = &evaluation, .state = state};
-    PIKE_TRY(EvalAsyncScript(ctx, source, *state, evaluation));
+    {
+      const pike::Status eval_st =
+          EvalAsyncScript(ctx, source, *state, evaluation);
+      if (state->cancelled) {
+        return std::unexpected(CancelledStatus().error());
+      }
+      PIKE_TRY(eval_st);
+    }
 
     JSValue completion = JS_UNDEFINED;
     bool envelope = true;
@@ -710,8 +759,32 @@ struct CodemodeSandbox::Impl {
                           .host_calls = state->host_calls};
   }
 
+  bool CancelActive() {
+    const std::shared_ptr<RunState> state = active_run.lock();
+    if (state == nullptr || state->cancelled) {
+      return false;
+    }
+    state->cancelled = true;
+    for (const std::shared_ptr<PendingCall>& call : state->pending) {
+      if (call->done) {
+        continue;
+      }
+      call->done = true;
+      call->cancelled = true;
+      if (call->operation.cancel) {
+        auto cancel = std::move(call->operation.cancel);
+        cancel();
+      }
+    }
+    if (state->active_pump_group != 0) {
+      state->loop->Complete(state->active_pump_group);
+    }
+    return true;
+  }
+
   pike::EventLoop& loop;
   CodemodeSandboxConfig config;
+  std::weak_ptr<RunState> active_run{};
 };
 
 CodemodeSandbox::CodemodeSandbox(pike::EventLoop& loop,
@@ -724,5 +797,7 @@ pike::Result<CodemodeResult> CodemodeSandbox::Run(
     std::string_view script, std::chrono::milliseconds timeout) {
   return impl_->Run(script, timeout);
 }
+
+bool CodemodeSandbox::CancelActive() { return impl_->CancelActive(); }
 
 }  // namespace pike::tools

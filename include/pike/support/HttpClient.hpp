@@ -45,6 +45,12 @@ class HttpClient {
 
   // Starts a streaming transfer on the reactor (recorded when Tracing()).
   [[nodiscard]] Result<OpId> Start(HttpRequest request, Handlers handlers);
+  // Starts a non-blocking buffered transfer on the reactor (recorded when
+  // Tracing()). `max_response_bytes == 0` disables truncation.
+  using BufferedCallback = CurlDriver::BufferedCallback;
+  [[nodiscard]] Result<OpId> StartBuffered(HttpRequest request,
+                                           std::size_t max_response_bytes,
+                                           BufferedCallback on_complete);
   [[nodiscard]] bool Cancel(OpId op) noexcept;
   [[nodiscard]] std::size_t InFlightCount() const noexcept;
 

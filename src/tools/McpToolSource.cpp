@@ -43,31 +43,43 @@ Status RegisterMcpTools(ToolPipeline& pipeline, McpToolSource& source) {
         .description = tool.description,
         .parameters_json = tool.input_schema_json,
     };
-    dynamic.handler =
+    dynamic.start =
         [&source, tool_name = tool.name, server_name = server](
-            const ToolCallRequest& request) -> pike::Result<std::string> {
-      auto result = source.CallTool(tool_name, request.arguments);
-      if (!result.has_value()) {
-        auto error = result.error();
-        return std::unexpected(error.ToError());
-      }
-      if (result->is_error) {
-        std::string message = "MCP tool '" + server_name + "__" + tool_name +
-                              "' reported an error";
-        if (!result->content_text.empty()) {
-          message += ": ";
-          message += result->content_text;
-        }
-        return std::unexpected(
-            MakeError(ErrorCode::kToolExecutionFailed, std::move(message)));
-      }
-      if (!result->content_text.empty()) {
-        return result->content_text;
-      }
-      if (!result->structured_json.empty()) {
-        return result->structured_json;
-      }
-      return std::string{};
+            const ToolCallRequest& request,
+            DynamicTool::CompletionCallback on_complete) -> AsyncToolOp {
+      McpOperation op = source.StartCallTool(
+          tool_name, request.arguments,
+          [server_name, tool_name,
+           cb = std::move(on_complete)](McpResult<McpCallResult> result) {
+            if (!cb) {
+              return;
+            }
+            if (!result.has_value()) {
+              cb(std::unexpected(result.error().ToError()));
+              return;
+            }
+            if (result->is_error) {
+              std::string message = "MCP tool '" + server_name + "__" +
+                                    tool_name + "' reported an error";
+              if (!result->content_text.empty()) {
+                message += ": ";
+                message += result->content_text;
+              }
+              cb(std::unexpected(MakeError(ErrorCode::kToolExecutionFailed,
+                                           std::move(message))));
+              return;
+            }
+            if (!result->content_text.empty()) {
+              cb(std::move(result->content_text));
+              return;
+            }
+            if (!result->structured_json.empty()) {
+              cb(std::move(result->structured_json));
+              return;
+            }
+            cb(std::string{});
+          });
+      return AsyncToolOp{.op = op.op, .cancel = std::move(op.cancel)};
     };
     const Status registered = pipeline.RegisterTool(std::move(dynamic));
     if (!registered.has_value()) {

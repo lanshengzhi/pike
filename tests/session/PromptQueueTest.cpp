@@ -12,6 +12,7 @@
 #include <pike/tools/ToolPipeline.hpp>
 
 #include "LoopbackHttpServer.hpp"
+#include "SessionTestHelpers.hpp"
 #include "TempSessionDb.hpp"
 
 #include <algorithm>
@@ -165,7 +166,8 @@ TEST_CASE("PromptQueue: a message submitted mid-run steers the active run") {
     queued = submitted.has_value();
   });
 
-  const auto run = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  const auto run =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
   REQUIRE(run.has_value());
   CHECK(queued);
 
@@ -244,7 +246,8 @@ TEST_CASE("PromptQueue: a follow-up waits until the run would settle") {
                  .has_value();
   });
 
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"})
+              .has_value());
   CHECK(queued);
 
   // The tool-call boundary does not accept follow-ups: request 2 is unchanged,
@@ -317,7 +320,8 @@ TEST_CASE("PromptQueue: mixed steering and follow-up drain one at a time") {
             .has_value();
   });
 
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"})
+              .has_value());
   CHECK(queued);
 
   REQUIRE(adapter.Requests().size() == 4);
@@ -381,7 +385,8 @@ TEST_CASE(
         coordinator.Submit(SessionCommand{ClearQueuedPrompts{}}).has_value();
   });
 
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"})
+              .has_value());
   CHECK(handled);
 
   // The cleared message never reaches the model and the run completes as if
@@ -446,7 +451,8 @@ TEST_CASE("PromptQueue: the queue is bounded and rejects overflow") {
     }
   });
 
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"})
+              .has_value());
   CHECK(queued);
   REQUIRE(overflow.has_value());
   CHECK(overflow->code == pike::ErrorCode::kInvalidArgument);
@@ -507,7 +513,8 @@ TEST_CASE("PromptQueue: an interrupted run keeps its queued messages") {
         REQUIRE(coordinator.Submit(SessionCommand{InterruptRun{}}).has_value());
       });
 
-  const auto run = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  const auto run =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
   CHECK(loop.CancelTimer(steer_timer) == false);
   CHECK(loop.CancelTimer(interrupt_timer) == false);
   REQUIRE(!run.has_value());
@@ -583,7 +590,8 @@ TEST_CASE(
             .has_value();
   });
 
-  const auto failed = coordinator.Submit(SessionCommand{SubmitPrompt{"first"}});
+  const auto failed =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"first"});
   REQUIRE(!failed.has_value());
   CHECK(queued);
   REQUIRE(coordinator.Snapshot().queued_prompts.size() == 1);
@@ -591,8 +599,8 @@ TEST_CASE(
 
   // The next prompt starts a fresh run and delivers the leftover at its first
   // injection boundary.
-  const auto second =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"second"}});
+  const auto second = pike::test::SubmitPromptAndWait(loop, coordinator,
+                                                      SubmitPrompt{"second"});
   REQUIRE(second.has_value());
 
   REQUIRE(adapter.Requests().size() == 3);
@@ -665,7 +673,8 @@ TEST_CASE(
             .has_value();
   });
 
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"})
+              .has_value());
   CHECK(queued);
 
   // The injected message is durable in commit order, before the answer that
@@ -734,7 +743,8 @@ TEST_CASE(
         late.emplace(coordinator.Subscribe(512));
       });
 
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"})
+              .has_value());
   REQUIRE(subscribed);
   REQUIRE(late.has_value());
 

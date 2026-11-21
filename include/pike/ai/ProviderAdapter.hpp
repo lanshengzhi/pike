@@ -3,6 +3,7 @@
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/StreamEvent.hpp"
+#include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
 #include <functional>
@@ -12,21 +13,31 @@
 namespace pike::ai {
 
 // Protocol translator that streams an Inference Request to a model endpoint
-// and emits normalized StreamEvents plus a structured terminal outcome.
+// on the single-threaded EventLoop without blocking, emitting normalized
+// StreamEvents and a structured terminal outcome via callbacks (ADR-0012).
 class ProviderAdapter {
  public:
   using EventCallback = std::function<void(const StreamEvent&)>;
+  using CompletionCallback = std::function<void(pike::Result<void>)>;
 
   virtual ~ProviderAdapter() = default;
 
-  // Terminal structured failures are returned as the Result; when output was
-  // emitted before the failure, Error::partial_output_emitted is set.
-  [[nodiscard]] virtual pike::Result<void> Stream(
-      const InferenceRequest& request, EventCallback on_event) = 0;
+  // Starts streaming an Inference Request on the EventLoop without blocking.
+  // Returns a non-zero OpId handle on admission; on immediate admission error,
+  // returns the error and does not invoke on_event or on_complete.
+  // Once admitted, on_event receives normalized StreamEvents and on_complete
+  // is invoked exactly once with the terminal Result<void> (with
+  // Error::partial_output_emitted set when output preceded failure).
+  [[nodiscard]] virtual pike::Result<pike::OpId> StartStream(
+      const InferenceRequest& request, EventCallback on_event,
+      CompletionCallback on_complete) = 0;
 
-  // Cancels the transport operation currently owned by Stream(), if any.
-  // Called from a reactor callback (interrupt command) while Stream() is
-  // pumping; the pending Stream() resolves with ErrorCode::kCancelled.
+  // Cancels a specific in-flight stream started by StartStream(). Returns true
+  // if the stream was active and cancellation was triggered; its on_complete
+  // callback resolves with ErrorCode::kCancelled.
+  virtual bool Cancel(pike::OpId /*op*/) { return false; }
+
+  // Cancels any in-flight stream(s) currently owned by this adapter.
   // Adapters without a cancellable transport return false.
   virtual bool CancelActive() { return false; }
 

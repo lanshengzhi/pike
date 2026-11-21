@@ -99,6 +99,12 @@ class CodemodeSandbox {
   [[nodiscard]] pike::Result<CodemodeResult> Run(
       std::string_view script, std::chrono::milliseconds timeout = {});
 
+  // Cancels an in-flight Run() immediately on the current reactor tick: sets
+  // the QuickJS interrupt flag, cancels all pending nested host calls, and
+  // wakes any active host-call RunUntil pump so Run() returns kCancelled.
+  // Returns true if a run was active and cancellation was triggered.
+  bool CancelActive();
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

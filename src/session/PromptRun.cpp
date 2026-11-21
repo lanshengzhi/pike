@@ -17,6 +17,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -169,7 +172,6 @@ struct StreamedTurn {
       std::get<pike::ai::ThinkingBlock>(blocks.back()).signature +=
           sig->signature;
     } else if (const auto* call = std::get_if<pike::ai::ToolCall>(&event)) {
-      // The decoder emits fully reassembled calls before StreamFinished.
       tool_calls.push_back(*call);
     } else if (const auto* finished =
                    std::get_if<pike::ai::StreamFinished>(&event)) {
@@ -180,34 +182,74 @@ struct StreamedTurn {
 
 }  // namespace
 
-// Single-request lifecycle object governing one admitted user prompt from
+// Reactor-native flat state machine governing one admitted Prompt Run from
 // initial turn through tool batches, structured recovery, context compaction,
-// queued message injection, and terminal completion (GLOSSARY.md "Prompt Run").
-// Mutates SessionCoordinator's ConversationHistory directly as the single
-// source of truth and publishes Read Model patches through the host.
-struct SessionCoordinator::Impl::PromptRun {
+// queued message injection, and terminal completion (ADR-0012, ADR-0007).
+struct SessionCoordinator::Impl::PromptRun
+    : std::enable_shared_from_this<PromptRun> {
+  PromptRun(Impl& host_ref, std::string prompt_in)
+      : host(host_ref),
+        alive(host_ref.alive),
+        user_prompt(std::move(prompt_in)),
+        prompt_record(UserPromptRecord{.text = user_prompt}),
+        recovery_config(NormalizeRecoveryConfig(host_ref.config.recovery)),
+        compaction(host_ref.config.compaction) {}
+
   Impl& host;
+  std::shared_ptr<bool> alive;
   std::string user_prompt;
 
   std::vector<pike::ai::ModelMessage> transcript{};
-  // The opening UserPromptRecord is journaled lazily, together with the first
-  // record that follows it (or at the end of a successful run). Journaling the
-  // prompt by itself would make a run that aborts before the model answers
-  // leave an empty, listable session behind (T09); every later record still
-  // commits as soon as it is produced, so a crash mid-run never loses
-  // completed work (T13).
-  ConversationRecord prompt_record{UserPromptRecord{.text = user_prompt}};
+  ConversationRecord prompt_record;
   bool prompt_pending{false};
   std::size_t committed_records{0};
 
-  RecoveryConfig recovery_config{NormalizeRecoveryConfig(host.config.recovery)};
-  ContextCompaction compaction{host.config.compaction};
+  RecoveryConfig recovery_config;
+  ContextCompaction compaction;
   std::uint32_t retries_used{0};
   std::uint32_t compactions_used{0};
   std::uint32_t proactive_compactions_used{0};
 
+  std::size_t turn{0};
+  bool steering_boundary{false};
+  pike::ai::InferenceRequest current_request{};
+  StreamedTurn streamed{};
+
+  // Active cancellable operations.
+  std::optional<pike::OpId> active_stream_op{};
+  std::optional<pike::OpId> active_batch_op{};
+  std::function<void()> active_compact_cancel{};
+  pike::OpId active_retry_timer{0};
+  pike::Error in_flight_retry_error{};
+  bool waiting_retry{false};
+
+  // Trampoline for synchronous completions (e.g. MockAdapter) so the C++ call
+  // stack stays flat regardless of turn count.
+  std::deque<std::function<void()>> pending_steps{};
+  bool stepping{false};
+  bool finished{false};
+
   bool IsInterruptRequested() const noexcept {
     return host.state.interrupt_requested;
+  }
+
+  void EnqueueStep(std::function<void()> step) {
+    pending_steps.push_back(std::move(step));
+    if (stepping) {
+      return;
+    }
+    stepping = true;
+    auto self = shared_from_this();
+    while (!pending_steps.empty()) {
+      std::function<void()> next = std::move(pending_steps.front());
+      pending_steps.pop_front();
+      if (!*alive || finished) {
+        pending_steps.clear();
+        break;
+      }
+      next();
+    }
+    stepping = false;
   }
 
   pike::Status CommitSingle(const ConversationRecord& record) {
@@ -232,8 +274,6 @@ struct SessionCoordinator::Impl::PromptRun {
 
   RecoveryDecision DecideRecovery(const pike::Error& error) const noexcept {
     RecoveryDecision decision;
-    // Replay would duplicate provider output or tool-call fragments that were
-    // already observed by the caller.
     if (error.partial_output_emitted) {
       return decision;
     }
@@ -255,13 +295,218 @@ struct SessionCoordinator::Impl::PromptRun {
     return decision;
   }
 
-  // Waits on the reactor for one scheduled retry, projecting the remaining
-  // countdown directly into the Read Model. When the operator interrupts
-  // during backoff, the in-flight error that started the wait is returned
-  // unchanged so cancellation wins with the real error preserved as detail
-  // (ADR-0007).
-  pike::Status WaitForRetry(const RecoveryDecision& decision,
-                            const pike::Error& in_flight) {
+  void ProjectStreamEvent(const pike::ai::StreamEvent& event) {
+    if (const auto* text = std::get_if<pike::ai::TextDelta>(&event)) {
+      host.Publish(AssistantTextDelta{.text = text->text});
+    } else if (const auto* reasoning =
+                   std::get_if<pike::ai::ReasoningDelta>(&event)) {
+      host.Publish(AssistantReasoningDelta{.text = reasoning->text});
+    }
+  }
+
+  void Start() {
+    const ContextCompiler compiler;
+    transcript = compiler.Compile("", host.history, host.config.model).messages;
+
+    if (!transcript.empty()) {
+      auto self = shared_from_this();
+      MaybeProactiveCompact(user_prompt, [self](pike::Status st) {
+        if (!st.has_value()) {
+          self->Finish(std::unexpected(std::move(st.error())));
+          return;
+        }
+        self->OnAfterInitialCompact();
+      });
+      return;
+    }
+    OnAfterInitialCompact();
+  }
+
+  void OnAfterInitialCompact() {
+    prompt_pending = true;
+    transcript.push_back(pike::ai::ModelMessage{
+        .role = pike::ai::MessageRole::kUser,
+        .content = user_prompt,
+    });
+    turn = 1;
+    steering_boundary = false;
+    EnqueueStep([self = shared_from_this()]() { self->BeginTurn(); });
+  }
+
+  void BeginTurn() {
+    if (finished) {
+      return;
+    }
+    if (IsInterruptRequested()) {
+      Finish(pike::Fail(pike::ErrorCode::kCancelled, "prompt run interrupted"));
+      return;
+    }
+    if (host.config.max_turns.has_value() && turn > *host.config.max_turns) {
+      Finish(pike::Fail(pike::ErrorCode::kInternal,
+                        "prompt run exceeded max_turns without the model "
+                        "completing the run"));
+      return;
+    }
+    if (steering_boundary) {
+      steering_boundary = false;
+      if (std::optional<QueuedPrompt> queued =
+              host.TakeQueuedPrompt(PromptDelivery::kSteer)) {
+        if (const pike::Status st = InjectQueued(*queued); !st.has_value()) {
+          Finish(std::unexpected(st.error()));
+          return;
+        }
+      }
+    }
+    retries_used = 0;
+
+    if (turn > 1) {
+      auto self = shared_from_this();
+      MaybeProactiveCompact({}, [self](pike::Status st) {
+        if (!st.has_value()) {
+          self->Finish(std::unexpected(std::move(st.error())));
+          return;
+        }
+        self->PrepareAndStartStream();
+      });
+      return;
+    }
+    PrepareAndStartStream();
+  }
+
+  void PrepareAndStartStream() {
+    if (finished) {
+      return;
+    }
+    current_request = pike::ai::InferenceRequest{};
+    current_request.model = host.config.model;
+    current_request.system = host.config.system_prompt;
+    current_request.messages = transcript;
+    current_request.tools = host.pipeline.ToolSchemas();
+    current_request.thinking = host.config.thinking;
+    StartModelStream();
+  }
+
+  void StartModelStream() {
+    if (finished) {
+      return;
+    }
+    streamed.Reset();
+    auto self = shared_from_this();
+    auto stream_completed = std::make_shared<bool>(false);
+    auto started = host.adapter.StartStream(
+        current_request,
+        [self](const pike::ai::StreamEvent& event) {
+          if (!*self->alive || self->finished) {
+            return;
+          }
+          self->ProjectStreamEvent(event);
+          self->streamed.ApplyEvent(event);
+        },
+        [self, stream_completed](pike::Result<void> status) {
+          if (!*self->alive || self->finished || *stream_completed) {
+            return;
+          }
+          *stream_completed = true;
+          self->active_stream_op.reset();
+          self->EnqueueStep([self, st = std::move(status)]() mutable {
+            self->OnStreamComplete(std::move(st));
+          });
+        });
+    if (!started.has_value()) {
+      EnqueueStep([self, err = std::move(started.error())]() mutable {
+        self->OnStreamComplete(std::unexpected(std::move(err)));
+      });
+      return;
+    }
+    if (!*stream_completed && !finished) {
+      active_stream_op = *started;
+    }
+  }
+
+  void OnStreamComplete(pike::Result<void> status) {
+    if (finished) {
+      return;
+    }
+    if (status.has_value()) {
+      retries_used = 0;
+      if (const pike::Status committed = CommitAssistantTurn(streamed);
+          !committed.has_value()) {
+        Finish(std::unexpected(committed.error()));
+        return;
+      }
+
+      if (streamed.tool_calls.empty()) {
+        if (std::optional<QueuedPrompt> queued =
+                host.TakeQueuedPrompt(PromptDelivery::kSteer)) {
+          if (const pike::Status st = InjectQueued(*queued); !st.has_value()) {
+            Finish(std::unexpected(st.error()));
+            return;
+          }
+          ++turn;
+          EnqueueStep([self = shared_from_this()]() { self->BeginTurn(); });
+          return;
+        }
+        if (std::optional<QueuedPrompt> queued =
+                host.TakeQueuedPrompt(PromptDelivery::kFollowUp)) {
+          if (const pike::Status st = InjectQueued(*queued); !st.has_value()) {
+            Finish(std::unexpected(st.error()));
+            return;
+          }
+          ++turn;
+          EnqueueStep([self = shared_from_this()]() { self->BeginTurn(); });
+          return;
+        }
+        if (const pike::Status st = CommitPrompt(); !st.has_value()) {
+          Finish(std::unexpected(st.error()));
+          return;
+        }
+        Finish(streamed.finish_reason);
+        return;
+      }
+
+      StartToolBatch(streamed.tool_calls);
+      return;
+    }
+
+    const pike::Error error = std::move(status.error());
+    const RecoveryDecision decision = DecideRecovery(error);
+
+    if (decision.action == RecoveryAction::kRetry) {
+      ++retries_used;
+      StartRetryBackoff(decision, error);
+      return;
+    }
+
+    if (decision.action == RecoveryAction::kCompact) {
+      ++compactions_used;
+      host.Publish(CompactionStarted{
+          .error_code = std::string{ErrorCodeName(error.code)},
+          .compaction_attempt = compactions_used,
+      });
+      auto self = shared_from_this();
+      StartCompaction(/*force=*/true, [self](pike::Result<bool> compacted) {
+        if (!compacted.has_value()) {
+          self->Finish(std::unexpected(std::move(compacted.error())));
+          return;
+        }
+        if (!*compacted) {
+          self->Finish(
+              pike::Fail(pike::ErrorCode::kInternal,
+                         "context overflow left no records to summarize"));
+          return;
+        }
+        self->current_request.messages = self->transcript;
+        self->retries_used = 0;
+        self->EnqueueStep([self]() { self->StartModelStream(); });
+      });
+      return;
+    }
+
+    Finish(std::unexpected(error));
+  }
+
+  void StartRetryBackoff(const RecoveryDecision& decision,
+                         const pike::Error& in_flight) {
     const std::uint64_t delay_ms =
         static_cast<std::uint64_t>(decision.delay.count());
     host.Publish(RecoveryRetryScheduled{
@@ -272,91 +517,139 @@ struct SessionCoordinator::Impl::PromptRun {
         .error_code = std::string{ErrorCodeName(in_flight.code)},
     });
 
+    if (IsInterruptRequested()) {
+      Finish(std::unexpected(in_flight));
+      return;
+    }
+
+    waiting_retry = true;
+    in_flight_retry_error = in_flight;
     const auto retry_at = pike::EventLoop::Now() + decision.delay;
-    std::uint64_t last_remaining = delay_ms;
+    ScheduleRetryTick(decision.attempt, retry_at, delay_ms);
+  }
 
-    while (true) {
-      if (IsInterruptRequested()) {
-        return std::unexpected(in_flight);
-      }
-      const auto now = pike::EventLoop::Now();
-      if (now >= retry_at) {
-        break;
-      }
-      auto step = recovery_config.countdown_tick;
-      const auto remaining =
-          std::chrono::duration_cast<std::chrono::milliseconds>(retry_at - now);
-      if (remaining < step) {
-        step = remaining;
-      }
-      if (step < std::chrono::milliseconds{1}) {
-        step = std::chrono::milliseconds{1};
-      }
+  void ScheduleRetryTick(std::uint32_t attempt,
+                         pike::EventLoop::Deadline retry_at,
+                         std::uint64_t last_remaining) {
+    if (finished || !waiting_retry) {
+      return;
+    }
+    if (IsInterruptRequested()) {
+      waiting_retry = false;
+      Finish(std::unexpected(in_flight_retry_error));
+      return;
+    }
+    const auto now = pike::EventLoop::Now();
+    if (now >= retry_at) {
+      waiting_retry = false;
+      host.Publish(RecoveryRetryStarted{.attempt = attempt});
+      EnqueueStep([self = shared_from_this()]() { self->StartModelStream(); });
+      return;
+    }
 
-      const pike::OpId op = host.loop.CreateOp();
-      const pike::OpId timer = host.loop.ScheduleTimerAfter(
-          step, [this, op] { host.loop.Complete(op); });
-      const pike::Status pumped =
-          host.loop.RunUntil(op, retry_at + std::chrono::seconds{1});
-      if (!pumped.has_value()) {
-        (void)host.loop.CancelTimer(timer);
-        return std::unexpected(pumped.error());
-      }
+    auto step = recovery_config.countdown_tick;
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(retry_at - now);
+    if (remaining < step) {
+      step = remaining;
+    }
+    if (step < std::chrono::milliseconds{1}) {
+      step = std::chrono::milliseconds{1};
+    }
 
-      const auto after = pike::EventLoop::Now();
-      std::uint64_t remaining_ms = 0;
-      if (after < retry_at) {
-        remaining_ms = std::min(CeilMs(retry_at - after), last_remaining);
-      }
-      if (remaining_ms < last_remaining) {
-        last_remaining = remaining_ms;
-        host.Publish(RecoveryRetryCountdown{
-            .attempt = decision.attempt,
-            .remaining_ms = remaining_ms,
+    auto self = shared_from_this();
+    active_retry_timer = host.loop.ScheduleTimerAfter(
+        step, [self, attempt, retry_at, last_remaining]() {
+          if (!*self->alive || self->finished || !self->waiting_retry) {
+            return;
+          }
+          self->active_retry_timer = 0;
+          if (self->IsInterruptRequested()) {
+            self->waiting_retry = false;
+            self->Finish(std::unexpected(self->in_flight_retry_error));
+            return;
+          }
+          const auto after = pike::EventLoop::Now();
+          std::uint64_t next_remaining = last_remaining;
+          if (after < retry_at) {
+            const std::uint64_t rem =
+                std::min(CeilMs(retry_at - after), last_remaining);
+            if (rem < last_remaining) {
+              next_remaining = rem;
+              self->host.Publish(RecoveryRetryCountdown{
+                  .attempt = attempt,
+                  .remaining_ms = rem,
+              });
+            }
+            self->ScheduleRetryTick(attempt, retry_at, next_remaining);
+            return;
+          }
+          if (last_remaining > 0) {
+            self->host.Publish(RecoveryRetryCountdown{
+                .attempt = attempt,
+                .remaining_ms = 0,
+            });
+          }
+          self->waiting_retry = false;
+          self->host.Publish(RecoveryRetryStarted{.attempt = attempt});
+          self->EnqueueStep([self]() { self->StartModelStream(); });
         });
-      }
-    }
-
-    host.Publish(RecoveryRetryStarted{.attempt = decision.attempt});
-    return pike::Ok();
   }
 
-  // Replaces the current model-visible prefix with one committed compaction
-  // boundary while retaining the recent suffix chosen by Context Compaction.
-  // The boundary is journal-first through ConversationHistory, and transcript
-  // is recompiled directly from history so record identities stay intact.
-  pike::Result<bool> CompactContext(bool force) {
-    PIKE_TRY(CommitPrompt());
-
-    PIKE_ASSIGN_OR_RETURN(
-        std::optional<CompactionBoundaryRecord> boundary,
-        compaction.Compact(host.history, host.adapter,
-                           CompactionRequest{
-                               .model = host.config.model,
-                               .force = force,
-                               .summarizer = host.config.summarizer,
-                           }));
-    if (!boundary.has_value()) {
-      return false;
+  void StartCompaction(bool force,
+                       std::function<void(pike::Result<bool>)> on_done) {
+    if (const pike::Status st = CommitPrompt(); !st.has_value()) {
+      on_done(std::unexpected(st.error()));
+      return;
     }
-
-    PIKE_TRY(Commit(ConversationRecord{std::move(*boundary)}));
-
-    const ContextCompiler compiler;
-    transcript = compiler.Compile("", host.history, host.config.model).messages;
-    return true;
+    auto self = shared_from_this();
+    auto compact_done = std::make_shared<bool>(false);
+    CompactionOp op = compaction.StartCompact(
+        host.history, host.adapter,
+        [self, compact_done, cb = std::move(on_done)](
+            Result<std::optional<CompactionBoundaryRecord>> boundary) mutable {
+          if (!*self->alive || self->finished || *compact_done) {
+            return;
+          }
+          *compact_done = true;
+          self->active_compact_cancel = {};
+          if (!boundary.has_value()) {
+            cb(std::unexpected(std::move(boundary.error())));
+            return;
+          }
+          if (!boundary->has_value()) {
+            cb(false);
+            return;
+          }
+          if (const pike::Status committed =
+                  self->Commit(ConversationRecord{std::move(**boundary)});
+              !committed.has_value()) {
+            cb(std::unexpected(committed.error()));
+            return;
+          }
+          const ContextCompiler compiler;
+          self->transcript =
+              compiler.Compile("", self->host.history, self->host.config.model)
+                  .messages;
+          cb(true);
+        },
+        CompactionRequest{
+            .model = host.config.model,
+            .force = force,
+            .summarizer = host.config.summarizer,
+        });
+    if (!*compact_done && !finished) {
+      active_compact_cancel = std::move(op.cancel);
+    }
   }
 
-  // Proactive threshold check against the context window. A non-empty
-  // `prompt` projects a message that is not committed yet (the pre-run check)
-  // without summarizing it. Unknown or disabled windows never trigger.
-  pike::Status MaybeProactiveCompact(std::string_view prompt) {
-    if (!compaction.ProactiveEnabled()) {
-      return pike::Ok();
-    }
-    if (proactive_compactions_used >=
-        compaction.config().max_proactive_compactions) {
-      return pike::Ok();
+  void MaybeProactiveCompact(std::string_view prompt,
+                             std::function<void(pike::Status)> on_done) {
+    if (!compaction.ProactiveEnabled() ||
+        proactive_compactions_used >=
+            compaction.config().max_proactive_compactions) {
+      on_done(pike::Ok());
+      return;
     }
     pike::ai::InferenceRequest probe;
     probe.model = host.config.model;
@@ -370,13 +663,21 @@ struct SessionCoordinator::Impl::PromptRun {
     }
     probe.tools = host.pipeline.ToolSchemas();
     if (!compaction.ShouldCompact(probe)) {
-      return pike::Ok();
+      on_done(pike::Ok());
+      return;
     }
-    PIKE_ASSIGN_OR_RETURN(const bool compacted, CompactContext(false));
-    if (compacted) {
-      ++proactive_compactions_used;
-    }
-    return pike::Ok();
+    auto self = shared_from_this();
+    StartCompaction(/*force=*/false, [self, cb = std::move(on_done)](
+                                         pike::Result<bool> compacted) mutable {
+      if (!compacted.has_value()) {
+        cb(std::unexpected(std::move(compacted.error())));
+        return;
+      }
+      if (*compacted) {
+        ++self->proactive_compactions_used;
+      }
+      cb(pike::Ok());
+    });
   }
 
   pike::Status InjectQueued(const QueuedPrompt& queued) {
@@ -387,82 +688,27 @@ struct SessionCoordinator::Impl::PromptRun {
     return Commit(ConversationRecord{UserPromptRecord{.text = queued.text}});
   }
 
-  void ProjectStreamEvent(const pike::ai::StreamEvent& event) {
-    if (const auto* text = std::get_if<pike::ai::TextDelta>(&event)) {
-      host.Publish(AssistantTextDelta{.text = text->text});
-    } else if (const auto* reasoning =
-                   std::get_if<pike::ai::ReasoningDelta>(&event)) {
-      host.Publish(AssistantReasoningDelta{.text = reasoning->text});
-    }
-  }
-
-  pike::Result<StreamedTurn> StreamTurnWithRecovery(
-      pike::ai::InferenceRequest& request) {
-    StreamedTurn streamed;
-    for (;;) {
-      const auto stream = host.adapter.Stream(
-          request, [this, &streamed](const pike::ai::StreamEvent& event) {
-            ProjectStreamEvent(event);
-            streamed.ApplyEvent(event);
-          });
-      if (stream.has_value()) {
-        retries_used = 0;
-        return streamed;
-      }
-
-      const pike::Error error = stream.error();
-      const RecoveryDecision decision = DecideRecovery(error);
-
-      if (decision.action == RecoveryAction::kRetry) {
-        ++retries_used;
-        PIKE_TRY(WaitForRetry(decision, error));
-        streamed.Reset();
-        continue;
-      }
-
-      if (decision.action == RecoveryAction::kCompact) {
-        ++compactions_used;
-        host.Publish(CompactionStarted{
-            .error_code = std::string{ErrorCodeName(error.code)},
-            .compaction_attempt = compactions_used,
-        });
-        PIKE_ASSIGN_OR_RETURN(const bool compacted,
-                              CompactContext(/*force=*/true));
-        if (!compacted) {
-          return pike::Fail(pike::ErrorCode::kInternal,
-                            "context overflow left no records to summarize");
-        }
-        request.messages = transcript;
-        retries_used = 0;
-        streamed.Reset();
-        continue;
-      }
-
-      return std::unexpected(error);
-    }
-  }
-
-  pike::Status CommitAssistantTurn(StreamedTurn& streamed) {
+  pike::Status CommitAssistantTurn(StreamedTurn& turn_data) {
     pike::ai::ModelMessage assistant{
         .role = pike::ai::MessageRole::kAssistant,
-        .content = streamed.text,
+        .content = turn_data.text,
     };
-    assistant.tool_calls.reserve(streamed.tool_calls.size());
-    streamed.blocks.reserve(streamed.blocks.size() +
-                            streamed.tool_calls.size());
+    assistant.tool_calls.reserve(turn_data.tool_calls.size());
+    turn_data.blocks.reserve(turn_data.blocks.size() +
+                             turn_data.tool_calls.size());
     AssistantTurnRecord assistant_record{
-        .text = streamed.text,
-        .reasoning = streamed.reasoning,
-        .reasoning_signature = streamed.signature,
+        .text = turn_data.text,
+        .reasoning = turn_data.reasoning,
+        .reasoning_signature = turn_data.signature,
     };
-    assistant_record.tool_calls.reserve(streamed.tool_calls.size());
-    for (const pike::ai::ToolCall& call : streamed.tool_calls) {
+    assistant_record.tool_calls.reserve(turn_data.tool_calls.size());
+    for (const pike::ai::ToolCall& call : turn_data.tool_calls) {
       assistant.tool_calls.push_back(pike::ai::ToolCallRef{
           .id = call.id,
           .name = call.name,
           .arguments = call.arguments,
       });
-      streamed.blocks.push_back(pike::ai::ToolUseBlock{
+      turn_data.blocks.push_back(pike::ai::ToolUseBlock{
           .id = call.id,
           .name = call.name,
           .input_json = call.arguments,
@@ -473,13 +719,12 @@ struct SessionCoordinator::Impl::PromptRun {
           .arguments = call.arguments,
       });
     }
-    assistant.blocks = std::move(streamed.blocks);
+    assistant.blocks = std::move(turn_data.blocks);
     transcript.push_back(std::move(assistant));
     return Commit(std::move(assistant_record));
   }
 
-  pike::Status ExecuteToolBatch(
-      const std::vector<pike::ai::ToolCall>& tool_calls) {
+  void StartToolBatch(const std::vector<pike::ai::ToolCall>& tool_calls) {
     std::vector<pike::tools::ToolCallRequest> batch;
     batch.reserve(tool_calls.size());
     for (const pike::ai::ToolCall& call : tool_calls) {
@@ -489,172 +734,151 @@ struct SessionCoordinator::Impl::PromptRun {
           .arguments = call.arguments,
       });
     }
-    const std::vector<pike::tools::ToolOutcome> outcomes =
-        host.pipeline.Execute(batch);
-    for (std::size_t i = 0; i < outcomes.size(); ++i) {
-      const pike::tools::ToolOutcome& outcome = outcomes[i];
-      const std::string normalized = NormalizeOutcome(outcome);
-      transcript.push_back(pike::ai::ModelMessage{
-          .role = pike::ai::MessageRole::kTool,
-          .content = normalized,
-          .tool_use_id = outcome.tool_call_id,
-          .tool_call_id = outcome.tool_call_id,
-      });
-      ToolExecutionRecord record{
-          .tool_call_id = outcome.tool_call_id,
-          .tool_name = outcome.name,
-          .arguments_json =
-              i < batch.size() ? batch[i].arguments : std::string{},
-          .success = outcome.success,
-          .content = normalized,
-      };
-      if (!outcome.success) {
-        record.error_code =
-            std::string{pike::ErrorCodeName(outcome.error.code)};
-        record.error_message = outcome.error.message;
-      }
-      PIKE_TRY(Commit(std::move(record)));
-    }
-    return pike::Ok();
-  }
-
-  pike::Result<pike::ai::FinishReason> RunTurns() {
-    const ContextCompiler compiler;
-    transcript = compiler.Compile("", host.history, host.config.model).messages;
-
-    // Before a new prompt: compact the existing history when the projected
-    // request (history + prompt + tools) crosses the window. The prompt itself
-    // is appended afterwards so it is never part of the summarized prefix.
-    if (!transcript.empty()) {
-      PIKE_TRY(MaybeProactiveCompact(user_prompt));
-    }
-
-    prompt_pending = true;
-    transcript.push_back(pike::ai::ModelMessage{
-        .role = pike::ai::MessageRole::kUser,
-        .content = user_prompt,
-    });
-
-    // True when the previous model request ended with tool work, which makes
-    // the top of the next iteration a steering injection boundary.
-    bool steering_boundary = false;
-
-    for (std::size_t turn = 1;; ++turn) {
-      // Interrupt boundary: an interrupt requested while a tool batch ran (or
-      // from any reentrant observer) ends the run before the next model
-      // request, exactly where pi's loop sees the aborted signal and stops
-      // (ADR-0007).
-      if (IsInterruptRequested()) {
-        return pike::Fail(pike::ErrorCode::kCancelled,
-                          "prompt run interrupted");
-      }
-      if (host.config.max_turns.has_value() && turn > *host.config.max_turns) {
-        return pike::Fail(pike::ErrorCode::kInternal,
-                          "prompt run exceeded max_turns without the model "
-                          "completing the run");
-      }
-      if (steering_boundary) {
-        steering_boundary = false;
-        if (std::optional<QueuedPrompt> queued =
-                host.TakeQueuedPrompt(PromptDelivery::kSteer)) {
-          PIKE_TRY(InjectQueued(*queued));
-        }
-      }
-      retries_used = 0;
-
-      if (turn > 1) {
-        PIKE_TRY(MaybeProactiveCompact({}));
-      }
-
-      pike::ai::InferenceRequest request;
-      request.model = host.config.model;
-      request.system = host.config.system_prompt;
-      request.messages = transcript;
-      request.tools = host.pipeline.ToolSchemas();
-      request.thinking = host.config.thinking;
-
-      PIKE_ASSIGN_OR_RETURN(StreamedTurn streamed,
-                            StreamTurnWithRecovery(request));
-      PIKE_TRY(CommitAssistantTurn(streamed));
-
-      if (streamed.tool_calls.empty()) {
-        // Settle boundary: queued work takes priority over settling. Steering
-        // goes first; follow-up applies only when no tool work and no steering
-        // remain. One message per boundary (one-at-a-time).
-        if (std::optional<QueuedPrompt> queued =
-                host.TakeQueuedPrompt(PromptDelivery::kSteer)) {
-          PIKE_TRY(InjectQueued(*queued));
-          continue;
-        }
-        if (std::optional<QueuedPrompt> queued =
-                host.TakeQueuedPrompt(PromptDelivery::kFollowUp)) {
-          PIKE_TRY(InjectQueued(*queued));
-          continue;
-        }
-        PIKE_TRY(CommitPrompt());
-        return streamed.finish_reason;
-      }
-
-      PIKE_TRY(ExecuteToolBatch(streamed.tool_calls));
-      steering_boundary = true;
+    auto self = shared_from_this();
+    auto batch_done = std::make_shared<bool>(false);
+    const pike::OpId op = host.pipeline.StartBatch(
+        batch, [self, batch_done, batch_copy = batch](
+                   std::vector<pike::tools::ToolOutcome> outcomes) {
+          if (!*self->alive || self->finished || *batch_done) {
+            return;
+          }
+          *batch_done = true;
+          self->active_batch_op.reset();
+          self->EnqueueStep(
+              [self, batch_copy, out = std::move(outcomes)]() mutable {
+                for (std::size_t i = 0; i < out.size(); ++i) {
+                  const pike::tools::ToolOutcome& outcome = out[i];
+                  const std::string normalized = NormalizeOutcome(outcome);
+                  self->transcript.push_back(pike::ai::ModelMessage{
+                      .role = pike::ai::MessageRole::kTool,
+                      .content = normalized,
+                      .tool_use_id = outcome.tool_call_id,
+                      .tool_call_id = outcome.tool_call_id,
+                  });
+                  ToolExecutionRecord record{
+                      .tool_call_id = outcome.tool_call_id,
+                      .tool_name = outcome.name,
+                      .arguments_json = i < batch_copy.size()
+                                            ? batch_copy[i].arguments
+                                            : std::string{},
+                      .success = outcome.success,
+                      .content = normalized,
+                  };
+                  if (!outcome.success) {
+                    record.error_code =
+                        std::string{pike::ErrorCodeName(outcome.error.code)};
+                    record.error_message = outcome.error.message;
+                  }
+                  if (const pike::Status st = self->Commit(std::move(record));
+                      !st.has_value()) {
+                    self->Finish(std::unexpected(st.error()));
+                    return;
+                  }
+                }
+                self->steering_boundary = true;
+                ++self->turn;
+                self->BeginTurn();
+              });
+        });
+    if (!*batch_done && !finished) {
+      active_batch_op = op;
     }
   }
 
-  pike::Status Execute() {
-    const pike::Result<pike::ai::FinishReason> result = RunTurns();
+  void Cancel() {
+    if (finished) {
+      return;
+    }
+    if (active_retry_timer != 0) {
+      (void)host.loop.CancelTimer(active_retry_timer);
+      active_retry_timer = 0;
+    }
+    if (waiting_retry) {
+      waiting_retry = false;
+      Finish(std::unexpected(in_flight_retry_error));
+      return;
+    }
+    if (active_compact_cancel) {
+      auto cancel_fn = std::move(active_compact_cancel);
+      active_compact_cancel = {};
+      cancel_fn();
+    }
+    if (active_stream_op.has_value()) {
+      const pike::OpId op = *active_stream_op;
+      (void)host.adapter.Cancel(op);
+    }
+    if (active_batch_op.has_value()) {
+      const pike::OpId op = *active_batch_op;
+      (void)host.pipeline.Cancel(op);
+    }
+  }
 
-    // Three-valued terminal outcome (ADR-0007): a successful run completed;
-    // a failed run ended aborted when the operator interrupted it (the
-    // reserved layer-0 kCancelled code included) with any in-flight real
-    // error preserved as the detail, and error otherwise.
-    RunFinished finished{};
+  void Finish(pike::Result<pike::ai::FinishReason> result) {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    waiting_retry = false;
+    if (active_retry_timer != 0) {
+      (void)host.loop.CancelTimer(active_retry_timer);
+      active_retry_timer = 0;
+    }
+    active_compact_cancel = {};
+    active_stream_op.reset();
+    active_batch_op.reset();
+    pending_steps.clear();
+
+    if (host.active_run.get() == this) {
+      host.active_run.reset();
+    }
+
+    RunFinished finish_patch{};
     if (result.has_value()) {
-      finished.outcome = RunOutcome::kCompleted;
-      finished.finish_reason = *result;
+      finish_patch.outcome = RunOutcome::kCompleted;
+      finish_patch.finish_reason = *result;
+      host.last_run_error.reset();
     } else {
       const pike::Error& error = result.error();
-      finished.outcome = ClassifyRunOutcome(error, IsInterruptRequested());
-      finished.error_code = std::string{ErrorCodeName(error.code)};
-      finished.error_message = error.message;
+      finish_patch.outcome = ClassifyRunOutcome(error, IsInterruptRequested());
+      finish_patch.error_code = std::string{ErrorCodeName(error.code)};
+      finish_patch.error_message = error.message;
+      host.last_run_error = error;
     }
 
-    // Journal-first mirror of the outcome, committed before the RunFinished
-    // patch like every durable fact. Committed only when the run committed
-    // at least one record (T09 no-empty-session discipline).
     if (committed_records > 0) {
       const auto mirrored =
           host.CommitRecord(ConversationRecord{RunOutcomeRecord{
-              .outcome = std::string{RunOutcomeName(finished.outcome)},
+              .outcome = std::string{RunOutcomeName(finish_patch.outcome)},
               .finish_reason =
-                  std::string{FinishReasonName(finished.finish_reason)},
-              .error_code = finished.error_code,
-              .error_message = finished.error_message,
+                  std::string{FinishReasonName(finish_patch.finish_reason)},
+              .error_code = finish_patch.error_code,
+              .error_message = finish_patch.error_message,
           }});
       if (!mirrored.has_value() && result.has_value()) {
+        host.last_run_error = mirrored.error();
         host.Publish(RunFinished{
             .outcome = RunOutcome::kError,
             .error_code = std::string{ErrorCodeName(mirrored.error().code)},
             .error_message = mirrored.error().message,
         });
-        return std::unexpected(mirrored.error());
+        return;
       }
     }
 
-    host.Publish(finished);
-    if (!result.has_value()) {
-      return std::unexpected(result.error());
-    }
-    return pike::Ok();
+    host.Publish(finish_patch);
   }
 };
 
-Result<void> SessionCoordinator::Impl::ExecutePromptRun(
-    std::string_view user_prompt) {
-  PromptRun run{
-      .host = *this,
-      .user_prompt = std::string{user_prompt},
-  };
-  return run.Execute();
+void SessionCoordinator::Impl::StartPromptRun(std::string_view user_prompt) {
+  active_run = std::make_shared<PromptRun>(*this, std::string{user_prompt});
+  active_run->Start();
+}
+
+void SessionCoordinator::Impl::CancelActiveRun() {
+  if (active_run != nullptr) {
+    const std::shared_ptr<PromptRun> run = active_run;
+    run->Cancel();
+  }
 }
 
 }  // namespace pike::session

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/ai/InferenceRequest.hpp"
+#include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
 #include <chrono>
@@ -42,16 +43,27 @@ struct ToolOutcome {
   pike::Error error{};  // Meaningful only when success == false.
 };
 
-// A dynamically registered tool: the model-facing schema plus the handler run
-// during the Execute stage. This is how MCP-discovered tools join the same
-// catalog and pipeline as the built-ins.
+// Handle for an in-flight asynchronous tool operation (such as a dynamic MCP
+// tool). Calling `cancel` (when set) aborts the operation on the current
+// reactor tick; its completion callback resolves with ErrorCode::kCancelled.
+struct AsyncToolOp {
+  pike::OpId op{0};
+  std::function<void()> cancel{};
+};
+
+// A dynamically registered tool: the model-facing schema plus the non-blocking
+// starter invoked during the Execute stage. This is how MCP-discovered tools
+// join the same catalog and pipeline as the built-ins (ADR-0012).
 struct DynamicTool {
+  using CompletionCallback = std::function<void(pike::Result<std::string>)>;
+
   pike::ai::ToolSchema schema{};
-  // Runs synchronously on the reactor thread and may pump the reactor (an MCP
-  // stdio round trip does); it must resolve within its own deadline. The
-  // returned text is the normalized content for the model; a failure becomes
-  // a structured ToolOutcome and never aborts the batch.
-  std::function<pike::Result<std::string>(const ToolCallRequest&)> handler{};
+  // Starts the tool asynchronously on the reactor thread without pumping
+  // RunUntil. Must invoke `on_complete` exactly once (synchronously or on a
+  // later reactor tick) with the normalized content for the model or a
+  // structured failure.
+  std::function<AsyncToolOp(const ToolCallRequest&, CompletionCallback)>
+      start{};
 };
 
 enum class ToolOutputStream : std::uint8_t { kStdout = 0, kStderr };
@@ -87,12 +99,13 @@ struct ToolOutputChunk {
 //                the host calls one script issues through a single nested pump
 //                reproduce the same contract, so a shell command still sees
 //                the workspace as of its guest request position.
-//   Execute    - run the scheduled lanes on the reactor thread. bash runs
-//                asynchronously through the ProcDriver and is pumped to
-//                completion with EventLoop::RunUntil; read streams through
-//                reactor-scheduled chunk reads; the remaining local file tools
-//                run synchronously against the workspace. File opens are
-//                non-blocking, re-check that the opened inode is a regular
+//   Execute    - run the scheduled lanes asynchronously on the reactor thread
+//                without pumping RunUntil (ADR-0012). bash runs through
+//                ProcDriver; read streams through reactor-scheduled chunk
+//                reads; dynamic (MCP) tools run through DynamicTool::start;
+//                codemode runs via a 0 ms reactor step so StartBatch returns
+//                immediately; write/edit run against the workspace. File opens
+//                are non-blocking, re-check that the opened inode is a regular
 //                file, and compare its device/inode with the authorized
 //                identity before reading, truncating, or writing. edit matches
 //                every edits[].oldText against the original content, rejects a
@@ -152,18 +165,26 @@ class ToolPipeline {
   ToolPipeline(ToolPipeline&&) = delete;
   ToolPipeline& operator=(ToolPipeline&&) = delete;
 
+  using BatchCallback = std::function<void(std::vector<ToolOutcome>)>;
+
   // JSON-Schema descriptors of the built-in and dynamically registered tools,
   // advertised to the model through InferenceRequest::tools.
   [[nodiscard]] std::vector<pike::ai::ToolSchema> ToolSchemas() const;
 
-  // Runs all five stages over one batch. The returned outcomes are always in
-  // the original request order, one per request, including failures.
-  [[nodiscard]] std::vector<ToolOutcome> Execute(
-      std::span<const ToolCallRequest> calls);
+  // Starts all five stages over one batch asynchronously on the EventLoop
+  // without blocking. Returns a non-zero OpId completed when the batch
+  // finishes; `on_complete` is invoked exactly once with outcomes in the
+  // original request order, one per request, including failures.
+  [[nodiscard]] pike::OpId StartBatch(std::span<const ToolCallRequest> calls,
+                                      BatchCallback on_complete);
+
+  // Cancels a specific in-flight batch started by StartBatch(). Returns true
+  // if the batch was active and cancellation was triggered.
+  bool Cancel(pike::OpId batch_op);
 
   // ---- Dynamic tool catalog ----
   // Registers a tool discovered at runtime (e.g. from an MCP server).
-  // kInvalidArgument when the name/handler/schema is empty or the schema is
+  // kInvalidArgument when the name/start/schema is empty or the schema is
   // not a JSON object; kAlreadyExists when the name shadows a built-in or an
   // already registered dynamic tool.
   [[nodiscard]] Status RegisterTool(DynamicTool tool);
@@ -177,8 +198,10 @@ class ToolPipeline {
   void SetExecutionObserver(ExecutionObserver observer);
   void SetOutputObserver(OutputObserver observer);
 
-  // Cancels in-flight tool work (currently the active bash child) after an
-  // interrupt request. Returns the number of cancelled operations.
+  // Cancels all in-flight tool work (active batches, bash subprocesses,
+  // CodemodeSandbox scripts + pending nested host calls, and direct MCP
+  // requests) on the current reactor tick. Returns the number of cancelled
+  // operations.
   std::size_t CancelActive();
 
  private:

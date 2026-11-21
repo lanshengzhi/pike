@@ -301,6 +301,9 @@ pike::Error McpProtocolError::ToError() const {
     case McpErrorKind::kHttpError:
       code = pike::ErrorCode::kUpstreamServerError;
       break;
+    case McpErrorKind::kCancelled:
+      code = pike::ErrorCode::kCancelled;
+      break;
   }
   pike::Error error = pike::MakeError(code, message);
   if (!server.empty()) {

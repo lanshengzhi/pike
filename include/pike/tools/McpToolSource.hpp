@@ -1,8 +1,10 @@
 #pragma once
 
+#include "pike/tools/McpPeer.hpp"
 #include "pike/tools/McpProtocol.hpp"
 
 #include <chrono>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,16 +20,20 @@ class ToolPipeline;
 // transport.
 class McpToolSource {
  public:
+  using CallToolCallback = std::function<void(McpResult<McpCallResult>)>;
+
   virtual ~McpToolSource() = default;
 
   [[nodiscard]] virtual bool Running() const noexcept = 0;
   [[nodiscard]] virtual const std::string& ServerName() const noexcept = 0;
   [[nodiscard]] virtual const std::vector<McpToolDescriptor>& Tools()
       const noexcept = 0;
-  // `arguments_json` must be a JSON object (empty text means "{}"). `timeout`
-  // overrides the transport's configured request timeout.
-  [[nodiscard]] virtual McpResult<McpCallResult> CallTool(
+  // Starts one non-blocking tools/call on the reactor. `arguments_json` must
+  // be a JSON object (empty text means "{}"). `timeout` overrides the
+  // transport's configured request timeout.
+  [[nodiscard]] virtual McpOperation StartCallTool(
       std::string_view tool_name, std::string_view arguments_json,
+      CallToolCallback on_complete,
       std::optional<std::chrono::milliseconds> timeout = std::nullopt) = 0;
 };
 
@@ -36,7 +42,7 @@ class McpToolSource {
                                                std::string_view tool);
 
 // Registers every discovered tool on the pipeline under
-// mcp__<server>__<tool>, routing each call through source.CallTool(). All
+// mcp__<server>__<tool>, routing each call through source.StartCallTool(). All
 // names are checked before the first registration, so a conflict leaves the
 // catalog unchanged. The source must outlive the pipeline (destroy the
 // pipeline first).

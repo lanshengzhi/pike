@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -1060,7 +1061,9 @@ pike::Status CreateParentDirs(const std::string& path) {
 // the pointer stays valid across later registrations.
 struct DynamicEntry {
   pike::ai::ToolSchema schema{};
-  std::function<pike::Result<std::string>(const ToolCallRequest&)> handler{};
+  std::function<AsyncToolOp(const ToolCallRequest&,
+                            DynamicTool::CompletionCallback)>
+      start{};
 };
 
 struct ValidatedCall {
@@ -1150,14 +1153,24 @@ struct ReadTask {
   bool done{false};
 };
 
-struct ReadGroupRunner {
+struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
   static constexpr std::size_t kReadChunkBytes = std::size_t{16} * 1024;
 
   pike::EventLoop& loop;
   const ToolPipeline::Config& config;
   std::vector<ToolOutcome>& outcomes;
-  pike::OpId group;
-  std::size_t remaining;
+  std::function<void()> on_done{};
+  std::vector<std::shared_ptr<ReadTask>> tasks{};
+  std::size_t remaining{0};
+  bool finished{false};
+
+  ReadGroupState(pike::EventLoop& loop_ref, const ToolPipeline::Config& cfg,
+                 std::vector<ToolOutcome>& outcomes_ref,
+                 std::function<void()> done_cb)
+      : loop(loop_ref),
+        config(cfg),
+        outcomes(outcomes_ref),
+        on_done(std::move(done_cb)) {}
 
   void Notify(const ToolCallRequest& request,
               ToolPipeline::ExecutionPhase phase) const {
@@ -1167,8 +1180,23 @@ struct ReadGroupRunner {
   }
 
   void ScheduleNext(const std::shared_ptr<ReadTask>& task) {
-    task->timer = loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{0},
-                                          [this, task] { Advance(task); });
+    auto self = shared_from_this();
+    task->timer =
+        loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{0}, [self, task] {
+          task->timer = 0;
+          self->Advance(task);
+        });
+  }
+
+  void MaybeFinishGroup() {
+    if (finished || remaining != 0) {
+      return;
+    }
+    finished = true;
+    auto cb = std::move(on_done);
+    if (cb) {
+      cb();
+    }
   }
 
   void Finish(const std::shared_ptr<ReadTask>& task) {
@@ -1176,6 +1204,10 @@ struct ReadGroupRunner {
       return;
     }
     task->done = true;
+    if (task->timer != 0) {
+      (void)loop.CancelTimer(task->timer);
+      task->timer = 0;
+    }
     if (task->fd >= 0) {
       ::close(task->fd);
       task->fd = -1;
@@ -1195,13 +1227,44 @@ struct ReadGroupRunner {
           OkOutcome(call.request, SelectReadLines(task->data, args));
     }
     Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
-    if (--remaining == 0) {
-      loop.Complete(group);
+    if (remaining > 0) {
+      --remaining;
+    }
+    MaybeFinishGroup();
+  }
+
+  void CancelAll() {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    for (const auto& task : tasks) {
+      if (task->done) {
+        continue;
+      }
+      task->done = true;
+      if (task->timer != 0) {
+        (void)loop.CancelTimer(task->timer);
+        task->timer = 0;
+      }
+      if (task->fd >= 0) {
+        ::close(task->fd);
+        task->fd = -1;
+      }
+      outcomes[task->outcome_index] = FailOutcome(
+          task->call->request,
+          pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
+      Notify(task->call->request, ToolPipeline::ExecutionPhase::kFinished);
+    }
+    remaining = 0;
+    auto cb = std::move(on_done);
+    if (cb) {
+      cb();
     }
   }
 
   void Advance(const std::shared_ptr<ReadTask>& task) {
-    if (task->done) {
+    if (task->done || finished) {
       return;
     }
     const ValidatedCall& call = *task->call;
@@ -1252,23 +1315,30 @@ struct ReadGroupRunner {
   }
 };
 
-void ExecuteReadGroup(
+std::function<void()> StartReadGroup(
     pike::EventLoop& loop, const ToolPipeline::Config& config,
     const std::vector<std::optional<ValidatedCall>>& validated,
-    std::span<const std::size_t> indices, std::vector<ToolOutcome>& outcomes) {
+    std::span<const std::size_t> indices, std::vector<ToolOutcome>& outcomes,
+    std::function<void()> on_done) {
   if (indices.empty()) {
-    return;
+    if (on_done) {
+      on_done();
+    }
+    return {};
   }
 
-  ReadGroupRunner runner{
-      .loop = loop,
-      .config = config,
-      .outcomes = outcomes,
-      .group = loop.CreateOp(),
-      .remaining = indices.size(),
-  };
-  std::vector<std::shared_ptr<ReadTask>> tasks;
-  tasks.reserve(indices.size());
+  auto state = std::make_shared<ReadGroupState>(loop, config, outcomes,
+                                                std::move(on_done));
+  state->tasks.reserve(indices.size());
+  for (const std::size_t index : indices) {
+    if (validated[index].has_value()) {
+      ++state->remaining;
+    }
+  }
+  if (state->remaining == 0) {
+    state->MaybeFinishGroup();
+    return {};
+  }
 
   for (const std::size_t index : indices) {
     const std::optional<ValidatedCall>& slot = validated[index];
@@ -1278,45 +1348,21 @@ void ExecuteReadGroup(
     auto task = std::make_shared<ReadTask>();
     task->call = &*slot;
     task->outcome_index = index;
-    tasks.push_back(task);
+    state->tasks.push_back(task);
     const ReadArgs& args = std::get<ReadArgs>(task->call->args);
-    runner.Notify(task->call->request, ToolPipeline::ExecutionPhase::kStarted);
+    state->Notify(task->call->request, ToolPipeline::ExecutionPhase::kStarted);
     const pike::Result<int> opened = OpenRegularFile(
         task->call->resolved_path, args.path, task->call->authorized_identity);
     if (!opened.has_value()) {
       task->error = opened.error();
-      runner.Finish(task);
+      state->Finish(task);
       continue;
     }
     task->fd = *opened;
-    runner.ScheduleNext(task);
+    state->ScheduleNext(task);
   }
 
-  if (runner.remaining == 0) {
-    loop.Complete(runner.group);
-  }
-  const pike::Status pumped = loop.RunUntil(
-      runner.group, pike::EventLoop::Now() + std::chrono::seconds{30});
-  if (!pumped.has_value()) {
-    for (const auto& task : tasks) {
-      if (task->done) {
-        continue;
-      }
-      task->done = true;
-      if (task->timer != 0) {
-        (void)loop.CancelTimer(task->timer);
-        task->timer = 0;
-      }
-      if (task->fd >= 0) {
-        ::close(task->fd);
-        task->fd = -1;
-      }
-      outcomes[task->outcome_index] =
-          FailOutcome(task->call->request, pumped.error());
-      runner.Notify(task->call->request,
-                    ToolPipeline::ExecutionPhase::kFinished);
-    }
-  }
+  return [state]() { state->CancelAll(); };
 }
 
 ToolOutcome ExecuteWrite(const ToolCallRequest& request, const WriteArgs& args,
@@ -1487,50 +1533,6 @@ pike::EventLoop::Milliseconds BashTimeout(const BashArgs& args,
              ? pike::EventLoop::Milliseconds{static_cast<int64_t>(
                    *args.timeout_ms)}
              : config.bash_default_timeout;
-}
-
-ToolOutcome ExecuteBash(const ToolCallRequest& request, const BashArgs& args,
-                        const ToolPipeline::Config& config,
-                        pike::ProcDriver& procs, pike::EventLoop& loop) {
-  using pike::EventLoop;
-  const EventLoop::Milliseconds timeout = BashTimeout(args, config);
-
-  pike::ProcDriver::Outcome final{};
-  const auto spawned = procs.Spawn(
-      {"/bin/sh", "-c", args.command},
-      pike::ProcDriver::SpawnConfig{
-          .max_output_bytes = config.max_output_bytes,
-          .deadline = EventLoop::Now() + timeout,
-          .working_directory = config.workspace_root,
-      },
-      [&config, &request](pike::ProcDriver::Stream stream,
-                          std::string_view data) {
-        if (config.output_observer) {
-          config.output_observer(ToolOutputChunk{
-              .tool_call_id = request.id,
-              .tool_name = request.name,
-              .stream = stream == pike::ProcDriver::Stream::kStdout
-                            ? ToolOutputStream::kStdout
-                            : ToolOutputStream::kStderr,
-              .text = std::string{data},
-          });
-        }
-      },
-      [&final](pike::OpId, const pike::ProcDriver::Outcome& outcome) {
-        final = outcome;
-      });
-  if (!spawned.has_value()) {
-    return FailOutcome(request, spawned.error());
-  }
-  // Pump the reactor until the child is reaped. The driver enforces the
-  // deadline itself (SIGKILL on the process group); the pump deadline is a
-  // larger bound that should only fire on reactor malfunction.
-  const pike::Status pump = loop.RunUntil(
-      *spawned, EventLoop::Now() + timeout + std::chrono::seconds(30));
-  if (!pump.has_value()) {
-    return FailOutcome(request, pump.error());
-  }
-  return BashOutcome(request, final, timeout);
 }
 
 ToolOutcome ExecuteCodemode(const ToolCallRequest& request,
@@ -1838,21 +1840,11 @@ struct ToolPipeline::Impl {
     return validated;
   }
 
-  ToolOutcome ExecuteValidated(const ValidatedCall& call) {
+  ToolOutcome ExecuteLocalSync(const ValidatedCall& call) {
     if (call.spec == nullptr) {
-      // Dynamic (e.g. MCP) tool: the handler owns its own deadline and
-      // returns model-facing content or a structured failure.
-      if (call.dynamic == nullptr) {
-        return FailOutcome(
-            call.request, pike::MakeError(pike::ErrorCode::kInternal,
-                                          "dynamic tool '" + call.request.name +
-                                              "' has no registry entry"));
-      }
-      pike::Result<std::string> result = call.dynamic->handler(call.request);
-      if (!result.has_value()) {
-        return FailOutcome(call.request, std::move(result.error()));
-      }
-      return OkOutcome(call.request, std::move(*result));
+      return FailOutcome(call.request,
+                         pike::MakeError(pike::ErrorCode::kInternal,
+                                         "dynamic tool is not synchronous"));
     }
     switch (call.spec->kind) {
       case ToolKind::kRead:
@@ -1867,11 +1859,11 @@ struct ToolPipeline::Impl {
                            call.resolved_path, config.max_read_bytes,
                            call.authorized_identity);
       case ToolKind::kBash:
-        return ExecuteBash(call.request, std::get<BashArgs>(call.args), config,
-                           procs, loop);
       case ToolKind::kCodemode:
-        return ExecuteCodemode(call.request, std::get<CodemodeArgs>(call.args),
-                               config, *sandbox);
+        return FailOutcome(
+            call.request,
+            pike::MakeError(pike::ErrorCode::kInternal,
+                            "non-local tool dispatched synchronously"));
     }
     return FailOutcome(call.request, pike::MakeError(pike::ErrorCode::kInternal,
                                                      "unreachable tool kind"));
@@ -1883,14 +1875,14 @@ struct ToolPipeline::Impl {
   // guest script requests the same tools from inside one Promise.allSettled,
   // so the bridge reproduces that contract for the calls of a single pump:
   // host tools start in guest request order, a local file tool waits for every
-  // host call the guest requested before it, and only a run of consecutive
-  // shell calls overlaps. `bash` therefore still sees the workspace state as
-  // of its request position instead of observing a later mutation.
+  // host call the guest requested before it, and consecutive async calls
+  // (shell and dynamic/MCP tools) overlap under the sandbox's shared budget
+  // and cancel handle.
   struct HostJob {
     ValidatedCall call;
     CodemodeHostCallback complete{};
     CodemodeHostOperation operation{};
-    bool shell{false};
+    bool concurrent{false};  // bash and dynamic (MCP) tools overlap.
     bool started{false};
     bool cancelled{false};
   };
@@ -1916,15 +1908,15 @@ struct ToolPipeline::Impl {
 
     for (;;) {
       std::shared_ptr<HostJob> next{};
-      bool shell_in_flight = false;
+      bool concurrent_in_flight = false;
       bool local_in_flight = false;
       for (const std::shared_ptr<HostJob>& job : host_jobs) {
         if (!job->started) {
           next = job;
           break;
         }
-        if (job->shell) {
-          shell_in_flight = true;
+        if (job->concurrent) {
+          concurrent_in_flight = true;
         } else {
           local_in_flight = true;
         }
@@ -1932,11 +1924,11 @@ struct ToolPipeline::Impl {
       if (next == nullptr || local_in_flight) {
         return;  // Nothing queued, or a local tool holds the lane.
       }
-      if (!next->shell && shell_in_flight) {
-        return;  // A mutation waits for the shells requested before it.
+      if (!next->concurrent && concurrent_in_flight) {
+        return;  // A local tool waits for async calls requested before it.
       }
       StartHostJob(next);
-      if (!next->shell) {
+      if (!next->concurrent) {
         return;  // Local file tools run one at a time, in request order.
       }
     }
@@ -1944,7 +1936,9 @@ struct ToolPipeline::Impl {
 
   void StartHostJob(const std::shared_ptr<HostJob>& job) {
     job->started = true;
-    if (job->shell) {
+    if (job->call.spec == nullptr) {
+      StartDynamicHostJob(job);
+    } else if (job->call.spec->kind == ToolKind::kBash) {
       StartShellJob(job);
     } else {
       StartLocalJob(job);
@@ -1957,13 +1951,46 @@ struct ToolPipeline::Impl {
     const pike::OpId timer = loop.ScheduleTimerAfter(
         pike::EventLoop::Milliseconds{0}, [this, job]() {
           Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
-          ToolOutcome outcome = ExecuteValidated(job->call);
+          ToolOutcome outcome = ExecuteLocalSync(job->call);
           Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
           FinishHostJob(job, ToHostOutcome(std::move(outcome)));
         });
     job->operation = CodemodeHostOperation{
         .op = timer,
         .cancel = [this, timer] { (void)loop.CancelTimer(timer); },
+    };
+  }
+
+  void StartDynamicHostJob(const std::shared_ptr<HostJob>& job) {
+    if (job->call.dynamic == nullptr || !job->call.dynamic->start) {
+      FinishHostJob(job, CodemodeHostOutcome{
+                             .success = false,
+                             .content = {},
+                             .error = pike::MakeError(
+                                 pike::ErrorCode::kInternal,
+                                 "dynamic tool '" + job->call.request.name +
+                                     "' has no registry entry"),
+                         });
+      return;
+    }
+    Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
+    AsyncToolOp op = job->call.dynamic->start(
+        job->call.request, [this, job](pike::Result<std::string> result) {
+          Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
+          if (!result.has_value()) {
+            FinishHostJob(
+                job, CodemodeHostOutcome{.success = false,
+                                         .content = {},
+                                         .error = std::move(result.error())});
+            return;
+          }
+          FinishHostJob(job, CodemodeHostOutcome{.success = true,
+                                                 .content = std::move(*result),
+                                                 .error = {}});
+        });
+    job->operation = CodemodeHostOperation{
+        .op = op.op,
+        .cancel = std::move(op.cancel),
     };
   }
 
@@ -2063,18 +2090,14 @@ struct ToolPipeline::Impl {
     if (!checked.has_value()) {
       return reject(std::move(checked.error()));
     }
-    if (checked->spec == nullptr) {
-      return reject(pike::MakeError(
-          pike::ErrorCode::kToolValidationFailed,
-          "codemode: host tools cannot invoke dynamically registered tools"));
-    }
-    if (checked->spec->kind == ToolKind::kCodemode) {
+    if (checked->spec != nullptr &&
+        checked->spec->kind == ToolKind::kCodemode) {
       return reject(pike::MakeError(
           pike::ErrorCode::kToolValidationFailed,
           "codemode: host tools cannot invoke codemode recursively"));
     }
 
-    if (checked->spec->kind != ToolKind::kBash) {
+    if (checked->spec != nullptr && checked->spec->kind != ToolKind::kBash) {
       std::string path;
       switch (checked->spec->kind) {
         case ToolKind::kRead:
@@ -2103,7 +2126,8 @@ struct ToolPipeline::Impl {
     }
 
     auto job = std::make_shared<HostJob>();
-    job->shell = checked->spec->kind == ToolKind::kBash;
+    job->concurrent =
+        checked->spec == nullptr || checked->spec->kind == ToolKind::kBash;
     job->call = std::move(*checked);
     job->complete = std::move(complete);
     host_jobs.push_back(job);
@@ -2114,6 +2138,326 @@ struct ToolPipeline::Impl {
     };
   }
 
+  // ---- Non-blocking batch execution (ADR-0012) ----
+
+  enum class ScheduleStepKind : std::uint8_t { kReadGroup, kSerial };
+
+  struct ScheduleStep {
+    ScheduleStepKind kind;
+    std::size_t begin;  // kReadGroup: [begin, end) indexes; kSerial: index.
+    std::size_t end;
+  };
+
+  struct BatchState : std::enable_shared_from_this<BatchState> {
+    Impl* impl{nullptr};
+    std::shared_ptr<bool> alive{};
+    pike::OpId op{0};
+    std::vector<std::optional<ValidatedCall>> validated{};
+    std::vector<ScheduleStep> schedule{};
+    std::vector<ToolOutcome> outcomes{};
+    std::size_t step_index{0};
+    BatchCallback on_complete{};
+    std::function<void()> active_cancel{};
+    bool cancelled{false};
+    bool done{false};
+    bool advancing{false};
+    bool codemode_running{false};
+
+    void Finish() {
+      if (done) {
+        return;
+      }
+      done = true;
+      active_cancel = {};
+      if (*alive) {
+        impl->active_batches.erase(op);
+      }
+      BatchCallback cb = std::move(on_complete);
+      std::vector<ToolOutcome> final_outcomes = std::move(outcomes);
+      if (cb) {
+        cb(std::move(final_outcomes));
+      }
+      if (*alive) {
+        impl->loop.Complete(op);
+      }
+    }
+
+    void Cancel() {
+      if (done || cancelled) {
+        return;
+      }
+      cancelled = true;
+      auto cancel_fn = std::move(active_cancel);
+      active_cancel = {};
+      if (cancel_fn) {
+        cancel_fn();
+      }
+      if (!done && !advancing && !codemode_running) {
+        Advance();
+      }
+    }
+
+    void Advance() {
+      if (done || advancing) {
+        return;
+      }
+      advancing = true;
+      struct ResetAdvancing {
+        bool& flag;
+        ~ResetAdvancing() { flag = false; }
+      } reset{advancing};
+
+      while (!done && step_index < schedule.size()) {
+        const ScheduleStep step = schedule[step_index++];
+
+        if (cancelled) {
+          for (std::size_t i = step.begin; i < step.end; ++i) {
+            if (const std::optional<ValidatedCall>& call = validated[i];
+                call.has_value()) {
+              outcomes[i] = FailOutcome(
+                  call->request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                                 "Operation aborted"));
+            }
+          }
+          continue;
+        }
+
+        if (step.kind == ScheduleStepKind::kReadGroup) {
+          std::vector<std::size_t> group;
+          group.reserve(step.end - step.begin);
+          for (std::size_t i = step.begin; i < step.end; ++i) {
+            group.push_back(i);
+          }
+          auto self = shared_from_this();
+          bool sync_done = false;
+          active_cancel = StartReadGroup(impl->loop, impl->config, validated,
+                                         group, outcomes, [self, &sync_done]() {
+                                           self->active_cancel = {};
+                                           if (self->advancing) {
+                                             sync_done = true;
+                                             return;
+                                           }
+                                           self->Advance();
+                                         });
+          if (!sync_done) {
+            return;  // Async read group in flight on reactor.
+          }
+          continue;
+        }
+
+        const std::size_t idx = step.begin;
+        const std::optional<ValidatedCall>& slot = validated[idx];
+        if (!slot.has_value()) {
+          continue;
+        }
+        const ValidatedCall& call = *slot;
+
+        if (call.spec == nullptr) {
+          // Dynamic (e.g. MCP) tool: start asynchronously.
+          if (call.dynamic == nullptr || !call.dynamic->start) {
+            outcomes[idx] = FailOutcome(
+                call.request,
+                pike::MakeError(pike::ErrorCode::kInternal,
+                                "dynamic tool '" + call.request.name +
+                                    "' has no registry entry"));
+            continue;
+          }
+          impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+          auto self = shared_from_this();
+          auto step_done = std::make_shared<bool>(false);
+          bool sync_done = false;
+          AsyncToolOp dyn_op = call.dynamic->start(
+              call.request, [self, idx, step_done,
+                             &sync_done](pike::Result<std::string> result) {
+                if (*step_done) {
+                  return;
+                }
+                *step_done = true;
+                self->active_cancel = {};
+                const ValidatedCall& c = *self->validated[idx];
+                if (!result.has_value()) {
+                  if (result.error().code == pike::ErrorCode::kCancelled) {
+                    self->outcomes[idx] = FailOutcome(
+                        c.request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                                   "Operation aborted"));
+                  } else {
+                    self->outcomes[idx] =
+                        FailOutcome(c.request, std::move(result.error()));
+                  }
+                } else {
+                  self->outcomes[idx] =
+                      OkOutcome(c.request, std::move(*result));
+                }
+                if (*self->alive) {
+                  self->impl->Notify(c.request,
+                                     ToolPipeline::ExecutionPhase::kFinished);
+                }
+                if (self->advancing) {
+                  sync_done = true;
+                  return;
+                }
+                self->Advance();
+              });
+          if (!sync_done && !*step_done) {
+            active_cancel = [self, idx, step_done,
+                             inner_cancel =
+                                 std::move(dyn_op.cancel)]() mutable {
+              if (inner_cancel) {
+                auto fn = std::move(inner_cancel);
+                fn();
+              }
+              if (!*step_done) {
+                *step_done = true;
+                const ValidatedCall& c = *self->validated[idx];
+                self->outcomes[idx] = FailOutcome(
+                    c.request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                               "Operation aborted"));
+                if (*self->alive) {
+                  self->impl->Notify(c.request,
+                                     ToolPipeline::ExecutionPhase::kFinished);
+                }
+              }
+            };
+            return;
+          }
+          continue;
+        }
+
+        if (call.spec->kind == ToolKind::kBash) {
+          const BashArgs& args = std::get<BashArgs>(call.args);
+          const pike::EventLoop::Milliseconds timeout =
+              BashTimeout(args, impl->config);
+          impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+          auto self = shared_from_this();
+          auto step_done = std::make_shared<bool>(false);
+          auto spawned = impl->procs.Spawn(
+              {"/bin/sh", "-c", args.command},
+              pike::ProcDriver::SpawnConfig{
+                  .max_output_bytes = impl->config.max_output_bytes,
+                  .deadline = pike::EventLoop::Now() + timeout,
+                  .working_directory = impl->config.workspace_root,
+              },
+              [self, idx, step_done](pike::ProcDriver::Stream stream,
+                                     std::string_view data) {
+                if (*step_done || !*self->alive ||
+                    !self->impl->config.output_observer) {
+                  return;
+                }
+                const ToolCallRequest& req = self->validated[idx]->request;
+                self->impl->config.output_observer(ToolOutputChunk{
+                    .tool_call_id = req.id,
+                    .tool_name = req.name,
+                    .stream = stream == pike::ProcDriver::Stream::kStdout
+                                  ? ToolOutputStream::kStdout
+                                  : ToolOutputStream::kStderr,
+                    .text = std::string{data},
+                });
+              },
+              [self, idx, timeout, step_done](
+                  pike::OpId, const pike::ProcDriver::Outcome& outcome) {
+                if (*step_done) {
+                  return;
+                }
+                *step_done = true;
+                self->active_cancel = {};
+                const ToolCallRequest& req = self->validated[idx]->request;
+                self->outcomes[idx] = BashOutcome(req, outcome, timeout);
+                if (*self->alive) {
+                  self->impl->Notify(req,
+                                     ToolPipeline::ExecutionPhase::kFinished);
+                }
+                self->Advance();
+              });
+          if (!spawned.has_value()) {
+            *step_done = true;
+            outcomes[idx] =
+                FailOutcome(call.request, std::move(spawned.error()));
+            impl->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+            continue;
+          }
+          const pike::OpId proc_op = *spawned;
+          active_cancel = [self, idx, proc_op, step_done]() {
+            if (*self->alive) {
+              (void)self->impl->procs.Cancel(proc_op);
+            }
+            if (!*step_done) {
+              *step_done = true;
+              const ToolCallRequest& req = self->validated[idx]->request;
+              self->outcomes[idx] =
+                  FailOutcome(req, pike::MakeError(pike::ErrorCode::kCancelled,
+                                                   "Operation aborted"));
+              if (*self->alive) {
+                self->impl->Notify(req,
+                                   ToolPipeline::ExecutionPhase::kFinished);
+              }
+            }
+          };
+          return;
+        }
+
+        if (call.spec->kind == ToolKind::kCodemode) {
+          // Run QuickJS on a 0 ms reactor timer so StartBatch returns
+          // immediately and CancelActive() can abort before or during script
+          // execution.
+          auto self = shared_from_this();
+          auto timer_fired = std::make_shared<bool>(false);
+          const pike::OpId timer = impl->loop.ScheduleTimerAfter(
+              pike::EventLoop::Milliseconds{0}, [self, idx, timer_fired]() {
+                if (!*self->alive || self->done) {
+                  return;
+                }
+                *timer_fired = true;
+                const ValidatedCall& c = *self->validated[idx];
+                if (self->cancelled) {
+                  self->outcomes[idx] = FailOutcome(
+                      c.request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                                 "Operation aborted"));
+                  self->Advance();
+                  return;
+                }
+                self->impl->Notify(c.request,
+                                   ToolPipeline::ExecutionPhase::kStarted);
+                self->active_cancel = [self]() {
+                  if (*self->alive) {
+                    (void)self->impl->sandbox->CancelActive();
+                  }
+                };
+                self->codemode_running = true;
+                self->outcomes[idx] =
+                    ExecuteCodemode(c.request, std::get<CodemodeArgs>(c.args),
+                                    self->impl->config, *self->impl->sandbox);
+                self->codemode_running = false;
+                self->active_cancel = {};
+                if (*self->alive) {
+                  self->impl->Notify(c.request,
+                                     ToolPipeline::ExecutionPhase::kFinished);
+                }
+                self->Advance();
+              });
+          active_cancel = [self, idx, timer, timer_fired]() {
+            if (!*timer_fired && *self->alive) {
+              (void)self->impl->loop.CancelTimer(timer);
+              const ValidatedCall& c = *self->validated[idx];
+              self->outcomes[idx] = FailOutcome(
+                  c.request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                             "Operation aborted"));
+            }
+          };
+          return;
+        }
+
+        // Synchronous local file tool (write / edit / single read).
+        impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+        outcomes[idx] = impl->ExecuteLocalSync(call);
+        impl->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+      }
+
+      Finish();
+    }
+  };
+
+  ~Impl() { *alive = false; }
+
   pike::EventLoop& loop;
   Config config;
   pike::ProcDriver procs;
@@ -2122,6 +2466,8 @@ struct ToolPipeline::Impl {
   std::deque<std::shared_ptr<HostJob>> host_jobs;
   bool host_draining{false};
   std::vector<std::unique_ptr<DynamicEntry>> dynamic_tools;
+  std::unordered_map<pike::OpId, std::shared_ptr<BatchState>> active_batches{};
+  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
 };
 
 ToolPipeline::ToolPipeline(pike::EventLoop& loop, Config config)
@@ -2137,7 +2483,45 @@ void ToolPipeline::SetOutputObserver(OutputObserver observer) {
   impl_->config.output_observer = std::move(observer);
 }
 
-std::size_t ToolPipeline::CancelActive() { return impl_->procs.CancelAll(); }
+bool ToolPipeline::Cancel(pike::OpId batch_op) {
+  const auto it = impl_->active_batches.find(batch_op);
+  if (it == impl_->active_batches.end()) {
+    return false;
+  }
+  const std::shared_ptr<Impl::BatchState> batch = it->second;
+  batch->Cancel();
+  return true;
+}
+
+std::size_t ToolPipeline::CancelActive() {
+  std::size_t cancelled = 0;
+  if (impl_->sandbox->CancelActive()) {
+    ++cancelled;
+  }
+  if (!impl_->host_jobs.empty()) {
+    const auto jobs = impl_->host_jobs;
+    for (const auto& job : jobs) {
+      impl_->CancelHostJob(job);
+      ++cancelled;
+    }
+  }
+  if (!impl_->active_batches.empty()) {
+    std::vector<std::shared_ptr<Impl::BatchState>> batches;
+    batches.reserve(impl_->active_batches.size());
+    for (const auto& [op, batch] : impl_->active_batches) {
+      (void)op;
+      batches.push_back(batch);
+    }
+    for (const auto& batch : batches) {
+      if (!batch->cancelled) {
+        batch->Cancel();
+        ++cancelled;
+      }
+    }
+  }
+  cancelled += impl_->procs.CancelAll();
+  return cancelled;
+}
 
 std::vector<pike::ai::ToolSchema> ToolPipeline::ToolSchemas() const {
   std::vector<pike::ai::ToolSchema> schemas;
@@ -2160,9 +2544,9 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
     return Fail(ErrorCode::kInvalidArgument,
                 "ToolPipeline::RegisterTool requires a non-empty tool name");
   }
-  if (!tool.handler) {
+  if (!tool.start) {
     return Fail(ErrorCode::kInvalidArgument,
-                "ToolPipeline::RegisterTool requires a handler for '" +
+                "ToolPipeline::RegisterTool requires a start callback for '" +
                     tool.schema.name + "'");
   }
   if (FindTool(tool.schema.name) != nullptr) {
@@ -2193,7 +2577,7 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
   }
   auto entry = std::make_unique<DynamicEntry>();
   entry->schema = std::move(tool.schema);
-  entry->handler = std::move(tool.handler);
+  entry->start = std::move(tool.start);
   impl_->dynamic_tools.push_back(std::move(entry));
   return Ok();
 }
@@ -2215,14 +2599,6 @@ bool ToolPipeline::HasTool(std::string_view name) const {
 
 namespace {
 
-enum class ScheduleStepKind : std::uint8_t { kReadGroup, kSerial };
-
-struct ScheduleStep {
-  ScheduleStepKind kind;
-  std::size_t begin;  // kReadGroup: [begin, end) indexes; kSerial: index.
-  std::size_t end;
-};
-
 std::string PathForFileTool(const ValidatedCall& call) {
   switch (call.spec->kind) {
     case ToolKind::kRead:
@@ -2238,56 +2614,34 @@ std::string PathForFileTool(const ValidatedCall& call) {
   return {};
 }
 
-std::vector<ScheduleStep> BuildExecutionSchedule(
-    const std::vector<std::optional<ValidatedCall>>& validated) {
-  std::vector<ScheduleStep> schedule;
-  for (std::size_t i = 0; i < validated.size();) {
-    const std::optional<ValidatedCall>& current = validated[i];
-    if (!current.has_value()) {
-      ++i;  // Already failed validation/authorization; no scheduling needed.
-      continue;
-    }
-    if (current->spec != nullptr && current->spec->read_only) {
-      const std::size_t begin = i;
-      while (i < validated.size()) {
-        const std::optional<ValidatedCall>& next = validated[i];
-        if (!next.has_value() || next->spec == nullptr ||
-            !next->spec->read_only) {
-          break;
-        }
-        ++i;
-      }
-      schedule.push_back(ScheduleStep{
-          .kind = ScheduleStepKind::kReadGroup, .begin = begin, .end = i});
-    } else {
-      schedule.push_back(ScheduleStep{
-          .kind = ScheduleStepKind::kSerial, .begin = i, .end = i + 1});
-      ++i;
-    }
-  }
-  return schedule;
-}
-
 }  // namespace
 
-std::vector<ToolOutcome> ToolPipeline::Execute(
-    std::span<const ToolCallRequest> calls) {
-  std::vector<ToolOutcome> outcomes(calls.size());
+pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
+                                    BatchCallback on_complete) {
+  const pike::OpId op = impl_->loop.CreateOp();
+  auto batch = std::make_shared<Impl::BatchState>();
+  batch->impl = impl_.get();
+  batch->alive = impl_->alive;
+  batch->op = op;
+  batch->on_complete = std::move(on_complete);
+  batch->outcomes.resize(calls.size());
+
   if (const std::optional<pike::Error>& config_error = impl_->config_error;
       config_error.has_value()) {
     for (std::size_t i = 0; i < calls.size(); ++i) {
-      outcomes[i] = FailOutcome(calls[i], *config_error);
+      batch->outcomes[i] = FailOutcome(calls[i], *config_error);
     }
-    return outcomes;
+    batch->Finish();
+    return op;
   }
 
   // Stage 1 (Validate) and Stage 2 (Authorize). Failures become outcomes but
   // never abort the batch.
-  std::vector<std::optional<ValidatedCall>> validated(calls.size());
+  batch->validated.resize(calls.size());
   for (std::size_t i = 0; i < calls.size(); ++i) {
     auto checked = impl_->Validate(calls[i]);
     if (!checked.has_value()) {
-      outcomes[i] = FailOutcome(calls[i], std::move(checked.error()));
+      batch->outcomes[i] = FailOutcome(calls[i], std::move(checked.error()));
       continue;
     }
     if (checked->spec != nullptr && checked->spec->kind != ToolKind::kBash &&
@@ -2295,51 +2649,53 @@ std::vector<ToolOutcome> ToolPipeline::Execute(
       const std::string path = PathForFileTool(*checked);
       auto resolved = impl_->ResolveInWorkspace(path);
       if (!resolved.has_value()) {
-        outcomes[i] = FailOutcome(calls[i], std::move(resolved.error()));
+        batch->outcomes[i] = FailOutcome(calls[i], std::move(resolved.error()));
         continue;
       }
       checked->resolved_path = std::move(*resolved);
       auto identity = AuthorizeFileTarget(checked->resolved_path, path);
       if (!identity.has_value()) {
-        outcomes[i] = FailOutcome(calls[i], std::move(identity.error()));
+        batch->outcomes[i] = FailOutcome(calls[i], std::move(identity.error()));
         continue;
       }
       checked->authorized_identity = std::move(*identity);
     }
-    validated[i] = std::move(*checked);
+    batch->validated[i] = std::move(*checked);
   }
 
   // Stage 3 (Schedule): maximal read-only groups run concurrently at their
-  // stream position; write/shell tools keep strict request order.
-  const std::vector<ScheduleStep> schedule = BuildExecutionSchedule(validated);
-
-  // Stage 4 (Execute).
-  auto execute_one = [this](const ValidatedCall& call) -> ToolOutcome {
-    if (impl_->config.observer) {
-      impl_->config.observer(call.request,
-                             ToolPipeline::ExecutionPhase::kStarted);
+  // stream position; write/shell/dynamic/codemode tools keep strict order.
+  for (std::size_t i = 0; i < batch->validated.size();) {
+    const std::optional<ValidatedCall>& current = batch->validated[i];
+    if (!current.has_value()) {
+      ++i;
+      continue;
     }
-    ToolOutcome outcome = impl_->ExecuteValidated(call);
-    if (impl_->config.observer) {
-      impl_->config.observer(call.request,
-                             ToolPipeline::ExecutionPhase::kFinished);
-    }
-    return outcome;
-  };
-  for (const ScheduleStep& step : schedule) {
-    if (step.kind == ScheduleStepKind::kReadGroup) {
-      std::vector<std::size_t> group;
-      group.reserve(step.end - step.begin);
-      for (std::size_t i = step.begin; i < step.end; ++i) {
-        group.push_back(i);
+    if (current->spec != nullptr && current->spec->read_only) {
+      const std::size_t begin = i;
+      while (i < batch->validated.size()) {
+        const std::optional<ValidatedCall>& next = batch->validated[i];
+        if (!next.has_value() || next->spec == nullptr ||
+            !next->spec->read_only) {
+          break;
+        }
+        ++i;
       }
-      ExecuteReadGroup(impl_->loop, impl_->config, validated, group, outcomes);
-    } else if (const std::optional<ValidatedCall>& call = validated[step.begin];
-               call.has_value()) {
-      outcomes[step.begin] = execute_one(*call);
+      batch->schedule.push_back(
+          Impl::ScheduleStep{.kind = Impl::ScheduleStepKind::kReadGroup,
+                             .begin = begin,
+                             .end = i});
+    } else {
+      batch->schedule.push_back(Impl::ScheduleStep{
+          .kind = Impl::ScheduleStepKind::kSerial, .begin = i, .end = i + 1});
+      ++i;
     }
   }
-  return outcomes;
+
+  // Stage 4 (Execute) asynchronously on the reactor.
+  impl_->active_batches.emplace(op, batch);
+  batch->Advance();
+  return op;
 }
 
 }  // namespace pike::tools

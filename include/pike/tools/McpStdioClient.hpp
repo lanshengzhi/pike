@@ -42,26 +42,32 @@ struct McpServerConfig {
 // child's stdin/stdout; the child's stderr is captured separately as free-form
 // diagnostics and never parsed as protocol data.
 //
-// Requests are synchronous on the reactor thread: Start()/CallTool() send one
-// request, pump the reactor through a bounded nested RunUntil, and return the
-// matching response. Malformed frames, a server crash/exit, and request
-// timeouts resolve as structured McpProtocolError values (kProtocolError,
-// kTransportClosed, kTimeout) instead of hanging the reactor. A protocol
-// violation or transport loss is fatal: the client tears the server down and
-// later calls fail with kTransportClosed.
+// Reactor-native non-blocking design (ADR-0012): Start() and StartCallTool()
+// dispatch requests on the EventLoop and return cancellable McpOperation
+// handles without pumping RunUntil. Multiple concurrent requests may be in
+// flight simultaneously on one server connection, matched by JSON-RPC id.
+// Malformed frames, a server crash/exit, and request timeouts resolve as
+// structured McpProtocolError values (kProtocolError, kTransportClosed,
+// kTimeout) instead of hanging the reactor. A protocol violation or transport
+// loss is fatal: the client tears the server down and later calls fail with
+// kTransportClosed.
 class McpStdioClient final : public McpToolSource {
  public:
+  using StartCallback = std::function<void(McpResult<void>)>;
+
   explicit McpStdioClient(pike::EventLoop& loop);
-  ~McpStdioClient();
+  ~McpStdioClient() override;
   McpStdioClient(const McpStdioClient&) = delete;
   McpStdioClient& operator=(const McpStdioClient&) = delete;
   McpStdioClient(McpStdioClient&&) = delete;
   McpStdioClient& operator=(McpStdioClient&&) = delete;
 
-  // Spawns the server, performs the handshake, and discovers every tool. On
-  // failure the process is killed and the client is left stopped and unusable:
-  // destroy it (or call Stop()) and construct a new client to retry.
-  [[nodiscard]] McpResult<void> Start(McpServerConfig config);
+  // Spawns the server, performs the handshake, and discovers every tool
+  // asynchronously on the EventLoop. On failure the process is killed and the
+  // client is left stopped and unusable: destroy it (or call Stop()) and
+  // construct a new client to retry.
+  [[nodiscard]] McpOperation Start(McpServerConfig config,
+                                   StartCallback on_complete);
 
   [[nodiscard]] bool Running() const noexcept override;
   [[nodiscard]] const std::string& ServerName() const noexcept override;
@@ -71,15 +77,17 @@ class McpStdioClient final : public McpToolSource {
   // Captured stderr lines (bounded rolling tail, in arrival order).
   [[nodiscard]] const std::vector<std::string>& StderrLines() const noexcept;
 
-  // Calls one discovered tool. `arguments_json` must be a JSON object (empty
-  // text means "{}"). `timeout` overrides McpServerConfig::request_timeout.
-  [[nodiscard]] McpResult<McpCallResult> CallTool(
+  // Calls one discovered tool asynchronously. `arguments_json` must be a JSON
+  // object (empty text means "{}"). `timeout` overrides
+  // McpServerConfig::request_timeout.
+  [[nodiscard]] McpOperation StartCallTool(
       std::string_view tool_name, std::string_view arguments_json,
+      CallToolCallback on_complete,
       std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
 
-  // Best-effort orderly shutdown: closes stdin and waits up to `grace` for the
-  // server to exit on EOF, then SIGKILLs its process group. Idempotent. Call it
-  // only while no request is in flight (the normal end-of-session path).
+  // Non-blocking orderly shutdown: closes stdin and schedules a grace timer
+  // to SIGKILL the process group if the server does not exit on EOF.
+  // Idempotent.
   void Stop(std::chrono::milliseconds grace = std::chrono::milliseconds{200});
 
  private:

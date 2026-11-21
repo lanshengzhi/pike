@@ -11,12 +11,33 @@
 #include <pike/session/ConversationRecord.hpp>
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace {
+
+pike::Result<std::optional<pike::session::CompactionBoundaryRecord>> CompactNow(
+    const pike::session::ContextCompaction& compaction,
+    const pike::session::ConversationHistory& history,
+    pike::ai::ProviderAdapter& adapter,
+    const pike::session::CompactionRequest& request = {}) {
+  std::optional<
+      pike::Result<std::optional<pike::session::CompactionBoundaryRecord>>>
+      out{};
+  (void)compaction.StartCompact(
+      history, adapter,
+      [&out](
+          pike::Result<std::optional<pike::session::CompactionBoundaryRecord>>
+              res) { out = std::move(res); },
+      request);
+  return out.has_value()
+             ? std::move(*out)
+             : pike::Fail(pike::ErrorCode::kInternal,
+                          "compaction did not complete synchronously");
+}
 
 using pike::ai::FinishReason;
 using pike::ai::InferenceRequest;
@@ -113,17 +134,18 @@ TEST_CASE(
 
   CompactionPlan observed{};
   MockAdapter adapter{MockScript{}};
-  const auto result = compaction.Compact(
-      history, adapter,
-      CompactionRequest{
-          .model = "mock-model",
-          .summarizer = [&observed](const CompactionPlan& plan)
-              -> pike::Result<std::string> {
-            observed = plan;
-            // Returning empty exercises the deterministic fallback summary.
-            return std::string{};
-          },
-      });
+  const auto result =
+      CompactNow(compaction, history, adapter,
+                 CompactionRequest{
+                     .model = "mock-model",
+                     .summarizer = [&observed](const CompactionPlan& plan)
+                         -> pike::Result<std::string> {
+                       observed = plan;
+                       // Returning empty exercises the deterministic fallback
+                       // summary.
+                       return std::string{};
+                     },
+                 });
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
 
@@ -161,8 +183,8 @@ TEST_CASE("ContextCompaction: the cut never lands on a tool result") {
   const std::string r3 = Append(history, AssistantTurnRecord{.text = "done"});
 
   MockAdapter adapter{MockScript{}};
-  const auto result = compaction.Compact(
-      history, adapter,
+  const auto result = CompactNow(
+      compaction, history, adapter,
       CompactionRequest{
           .summarizer = [](const CompactionPlan&) -> pike::Result<std::string> {
             return std::string{"summary"};
@@ -200,15 +222,15 @@ TEST_CASE("ContextCompaction: an oversized user span is marked as split turn") {
 
   CompactionPlan observed{};
   MockAdapter adapter{MockScript{}};
-  const auto result = compaction.Compact(
-      history, adapter,
-      CompactionRequest{
-          .summarizer = [&observed](const CompactionPlan& plan)
-              -> pike::Result<std::string> {
-            observed = plan;
-            return std::string{"split summary"};
-          },
-      });
+  const auto result =
+      CompactNow(compaction, history, adapter,
+                 CompactionRequest{
+                     .summarizer = [&observed](const CompactionPlan& plan)
+                         -> pike::Result<std::string> {
+                       observed = plan;
+                       return std::string{"split summary"};
+                     },
+                 });
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   CHECK(observed.is_split_turn);
@@ -238,15 +260,15 @@ TEST_CASE("ContextCompaction: repeated compaction updates previous summary") {
 
   CompactionPlan observed{};
   MockAdapter adapter{MockScript{}};
-  const auto result = compaction.Compact(
-      history, adapter,
-      CompactionRequest{
-          .summarizer = [&observed](const CompactionPlan& plan)
-              -> pike::Result<std::string> {
-            observed = plan;
-            return std::string{"updated summary"};
-          },
-      });
+  const auto result =
+      CompactNow(compaction, history, adapter,
+                 CompactionRequest{
+                     .summarizer = [&observed](const CompactionPlan& plan)
+                         -> pike::Result<std::string> {
+                       observed = plan;
+                       return std::string{"updated summary"};
+                     },
+                 });
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
   CHECK(observed.previous_summary == "prior summary");
@@ -276,8 +298,8 @@ TEST_CASE(
         RunOutcomeRecord{.outcome = "completed", .finish_reason = "stop"});
 
     MockAdapter adapter{MockScript{}};
-    const auto result = compaction.Compact(
-        history, adapter,
+    const auto result = CompactNow(
+        compaction, history, adapter,
         CompactionRequest{
             .summarizer = [](const CompactionPlan&)
                 -> pike::Result<std::string> { return std::string{"summary"}; },
@@ -313,13 +335,13 @@ TEST_CASE(
            RunOutcomeRecord{.outcome = "aborted", .error_code = "Cancelled"});
 
     MockAdapter adapter{MockScript{}};
-    const auto normal = compaction.Compact(history, adapter);
+    const auto normal = CompactNow(compaction, history, adapter);
     REQUIRE(normal.has_value());
     CHECK(!normal->has_value());
     CHECK(adapter.Requests().empty());
 
-    const auto forced =
-        compaction.Compact(history, adapter, CompactionRequest{.force = true});
+    const auto forced = CompactNow(compaction, history, adapter,
+                                   CompactionRequest{.force = true});
     REQUIRE(forced.has_value());
     CHECK(!forced->has_value());
     CHECK(adapter.Requests().empty());
@@ -353,8 +375,8 @@ TEST_CASE(
     Append(history, AssistantTurnRecord{.text = "next answer"});
 
     MockAdapter adapter{MockScript{}};
-    const auto result = compaction.Compact(
-        history, adapter,
+    const auto result = CompactNow(
+        compaction, history, adapter,
         CompactionRequest{
             .summarizer =
                 [](const CompactionPlan&) -> pike::Result<std::string> {
@@ -383,7 +405,7 @@ TEST_CASE("ContextCompaction: short context, force overflow, and empty input") {
     Append(history, AssistantTurnRecord{.text = "small answer"});
 
     MockAdapter adapter{MockScript{}};
-    const auto result = compaction.Compact(history, adapter);
+    const auto result = CompactNow(compaction, history, adapter);
     REQUIRE(result.has_value());
     CHECK(!result->has_value());
     CHECK(adapter.Requests().empty());
@@ -399,8 +421,8 @@ TEST_CASE("ContextCompaction: short context, force overflow, and empty input") {
     Append(history, AssistantTurnRecord{.text = "answer"});
 
     MockAdapter adapter{MockScript{}};
-    const auto result = compaction.Compact(
-        history, adapter,
+    const auto result = CompactNow(
+        compaction, history, adapter,
         CompactionRequest{
             .force = true,
             .summarizer =
@@ -419,7 +441,7 @@ TEST_CASE("ContextCompaction: short context, force overflow, and empty input") {
     const ContextCompaction compaction;
     ConversationHistory history{"s-empty"};
     MockAdapter adapter{MockScript{}};
-    const auto result = compaction.Compact(history, adapter);
+    const auto result = CompactNow(compaction, history, adapter);
     REQUIRE(!result.has_value());
     CHECK(result.error().code == pike::ErrorCode::kInvalidArgument);
   }
@@ -495,11 +517,11 @@ TEST_CASE(
     config.keep_recent_tokens = 0;
     const ContextCompaction compaction{config};
     const auto boundary =
-        compaction.Compact(history, adapter,
-                           CompactionRequest{
-                               .model = "mock-model",
-                               .custom_instructions = "focus on the file path",
-                           });
+        CompactNow(compaction, history, adapter,
+                   CompactionRequest{
+                       .model = "mock-model",
+                       .custom_instructions = "focus on the file path",
+                   });
     REQUIRE(boundary.has_value());
     REQUIRE(boundary->has_value());
     CHECK((*boundary)->summary ==
@@ -542,9 +564,9 @@ TEST_CASE(
     CompactionConfig config;
     config.keep_recent_tokens = 0;
     const ContextCompaction compaction{config};
-    const auto boundary = compaction.Compact(
-        history, adapter,
-        CompactionRequest{.model = "mock-model", .force = true});
+    const auto boundary =
+        CompactNow(compaction, history, adapter,
+                   CompactionRequest{.model = "mock-model", .force = true});
     REQUIRE(!boundary.has_value());
     CHECK(boundary.error().code == pike::ErrorCode::kUpstreamServerError);
   }
@@ -586,9 +608,9 @@ TEST_CASE(
     script.turns = {TextTurn(mixed)};
     MockAdapter adapter{std::move(script)};
 
-    const auto boundary = compaction.Compact(
-        history, adapter,
-        CompactionRequest{.model = "mock-model", .force = true});
+    const auto boundary =
+        CompactNow(compaction, history, adapter,
+                   CompactionRequest{.model = "mock-model", .force = true});
     REQUIRE(boundary.has_value());
     REQUIRE(boundary->has_value());
     const std::string& summary = (*boundary)->summary;

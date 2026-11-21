@@ -15,6 +15,8 @@
 #include <pike/tools/McpStdioClient.hpp>
 #include <pike/tools/McpStdioRecorder.hpp>
 
+#include "ToolsTestHelpers.hpp"
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -253,14 +255,15 @@ TEST_CASE(
   const std::string record_path = dir.Path() + "/session.jsonl";
   McpServerConfig config = Config("normal");
   config.record_path = record_path;
-  REQUIRE(client.Start(config).has_value());
+  REQUIRE(pike::test::StartMcpStdioSync(loop, client, config).has_value());
 
-  const auto echoed = client.CallTool("echo", R"({"text":"hi"})");
+  const auto echoed =
+      pike::test::CallMcpToolSync(loop, client, "echo", R"({"text":"hi"})");
   REQUIRE(echoed.has_value());
   // Arguments carrying JSON escapes must survive the double embedding
   // (frame -> JSONL string) byte-for-byte.
-  const auto tricky =
-      client.CallTool("echo", R"({"text":"quote \" backslash \\ end"})");
+  const auto tricky = pike::test::CallMcpToolSync(
+      loop, client, "echo", R"({"text":"quote \" backslash \\ end"})");
   REQUIRE(tricky.has_value());
   client.Stop();
 
@@ -311,9 +314,10 @@ TEST_CASE(
   const std::string record_path = dir.Path() + "/hung.jsonl";
   McpServerConfig config = Config("slow-call");
   config.record_path = record_path;
-  REQUIRE(client.Start(config).has_value());
+  REQUIRE(pike::test::StartMcpStdioSync(loop, client, config).has_value());
 
-  const auto called = client.CallTool("echo", "{}", 80ms);
+  const auto called =
+      pike::test::CallMcpToolSync(loop, client, "echo", "{}", 80ms);
   REQUIRE(!called.has_value());
   CHECK(called.error().kind == McpErrorKind::kTimeout);
   CHECK(client.Running());
@@ -341,10 +345,11 @@ TEST_CASE(
   McpServerConfig config = Config("normal");
   // record_path stays at its default: recording is off.
   CHECK(config.record_path.empty());
-  REQUIRE(client.Start(config).has_value());
+  REQUIRE(pike::test::StartMcpStdioSync(loop, client, config).has_value());
 
   // The session behaves identically to one without the seam.
-  const auto echoed = client.CallTool("echo", R"({"text":"hi"})");
+  const auto echoed =
+      pike::test::CallMcpToolSync(loop, client, "echo", R"({"text":"hi"})");
   REQUIRE(echoed.has_value());
   CHECK(echoed->content_text == R"({"name":"echo","arguments":{"text":"hi"}})");
   client.Stop();
@@ -364,11 +369,12 @@ TEST_CASE("MCP stdio recording failures degrade without breaking the session") {
   WriteFile(dir.Path() + "/blocked", "a regular file, not a directory\n");
   McpServerConfig config = Config("normal");
   config.record_path = dir.Path() + "/blocked/session.jsonl";  // ENOTDIR.
-  const auto started = client.Start(config);
+  const auto started = pike::test::StartMcpStdioSync(loop, client, config);
   REQUIRE(started.has_value());
   CHECK(client.Running());
 
-  const auto echoed = client.CallTool("echo", R"({"text":"hi"})");
+  const auto echoed =
+      pike::test::CallMcpToolSync(loop, client, "echo", R"({"text":"hi"})");
   REQUIRE(echoed.has_value());
   CHECK(echoed->content_text == R"({"name":"echo","arguments":{"text":"hi"}})");
   client.Stop();
@@ -396,7 +402,7 @@ TEST_CASE(
   McpStdioClient client(loop);
   McpServerConfig config = Config("replay", "drifted");
   config.argv.push_back(corrupt_path);
-  const auto started = client.Start(config);
+  const auto started = pike::test::StartMcpStdioSync(loop, client, config);
   REQUIRE(!started.has_value());
   CHECK(started.error().kind == McpErrorKind::kTransportClosed);
   CHECK(started.error().message.find("exited with code 5") !=
@@ -436,7 +442,7 @@ TEST_CASE("A recorded MCP stdio transcript replays without a live server") {
   McpStdioClient client(loop);
   McpServerConfig config = Config("replay", "recorded");
   config.argv.push_back(transcript_path);
-  REQUIRE(client.Start(config).has_value());
+  REQUIRE(pike::test::StartMcpStdioSync(loop, client, config).has_value());
   CHECK(client.Running());
   CHECK(client.Info().name == "fake-mcp");
   CHECK(client.Info().version == "1.0.0");
@@ -445,7 +451,8 @@ TEST_CASE("A recorded MCP stdio transcript replays without a live server") {
   CHECK(client.Tools()[0].name == "echo");
   CHECK(client.Tools()[1].name == "fail_tool");
 
-  const auto echoed = client.CallTool("echo", R"({"text":"hi"})");
+  const auto echoed =
+      pike::test::CallMcpToolSync(loop, client, "echo", R"({"text":"hi"})");
   REQUIRE(echoed.has_value());
   CHECK(echoed->content_text == R"({"name":"echo","arguments":{"text":"hi"}})");
 

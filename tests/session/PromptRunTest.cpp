@@ -8,6 +8,8 @@
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
+#include "SessionTestHelpers.hpp"
+
 #include <cstdlib>
 #include <fcntl.h>
 #include <string>
@@ -159,8 +161,8 @@ TEST_CASE(
       history,
       {.system_prompt = "system", .model = "mock-model"}};
 
-  const auto result =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"please fix the note"}});
+  const auto result = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"please fix the note"});
 
   REQUIRE(result.has_value());
   CHECK(coordinator.Snapshot().last_outcome == RunOutcome::kCompleted);
@@ -215,8 +217,8 @@ TEST_CASE(
   ConversationHistory history{"s-codemode"};
   SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  const auto result =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"run codemode"}});
+  const auto result = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"run codemode"});
 
   REQUIRE(result.has_value());
   REQUIRE(adapter.Requests().size() == 2);
@@ -257,8 +259,8 @@ TEST_CASE("PromptRun: tool failures are fed back without aborting the run") {
   ConversationHistory history{"s-tool-fail"};
   SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  const auto result =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"try an edit"}});
+  const auto result = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"try an edit"});
 
   REQUIRE(result.has_value());
   REQUIRE(adapter.Requests().size() == 2);
@@ -287,7 +289,8 @@ TEST_CASE("PromptRun: a single-turn answer completes without tools") {
   ConversationHistory history{"s-single-turn"};
   SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"hi"}});
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"hi"});
 
   REQUIRE(result.has_value());
   CHECK(adapter.Requests().size() == 1);
@@ -312,7 +315,8 @@ TEST_CASE("PromptRun: adapter stream errors propagate as terminal failures") {
   ConversationHistory history{"s-stream-err"};
   SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
 
   REQUIRE(!result.has_value());
   CHECK(result.error().code == pike::ErrorCode::kRateLimited);
@@ -342,8 +346,8 @@ TEST_CASE("PromptRun: exceeding max_turns fails deterministically") {
   SessionCoordinator coordinator{
       loop, adapter, pipeline, history, {.max_turns = 2}};
 
-  const auto result =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"loop forever"}});
+  const auto result = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"loop forever"});
 
   REQUIRE(!result.has_value());
   CHECK(result.error().code == pike::ErrorCode::kInternal);
@@ -377,7 +381,8 @@ TEST_CASE("PromptRun: live ReadModel subscriber sees streamed text in order") {
         }
       });
 
-  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"hi"}});
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"hi"});
 
   REQUIRE(result.has_value());
   CHECK(observed == "ab");
@@ -405,8 +410,8 @@ TEST_CASE(
   SessionCoordinator coordinator{
       loop, adapter, pipeline, history, {.model = "claude-mock-1"}};
 
-  const auto result =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"check the workspace"}});
+  const auto result = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"check the workspace"});
 
   REQUIRE(result.has_value());
   REQUIRE(adapter.Requests().size() == 2);
@@ -458,8 +463,8 @@ TEST_CASE(
   MockAdapter adapter{std::move(script)};
   SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  const auto result =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"branch prompt"}});
+  const auto result = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"branch prompt"});
   REQUIRE(result.has_value());
 
   REQUIRE(adapter.Requests().size() == 1);
@@ -512,7 +517,8 @@ TEST_CASE(
         }
       });
 
-  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
 
   REQUIRE(result.has_value());
   REQUIRE(submitted_steer);
@@ -584,8 +590,8 @@ TEST_CASE("PromptRun: a follow-up is injected only when the run would settle") {
         }
       });
 
-  const auto result =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"check the build"}});
+  const auto result = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"check the build"});
 
   REQUIRE(result.has_value());
   REQUIRE(submitted_followup);
@@ -653,7 +659,8 @@ TEST_CASE(
         }
       });
 
-  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
 
   REQUIRE(result.has_value());
   REQUIRE(queued_all);
@@ -687,8 +694,8 @@ TEST_CASE(
   ConversationHistory history{"s-long-chain"};
   SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
 
-  const auto result = coordinator.Submit(
-      SessionCommand{SubmitPrompt{"walk a long tool chain"}});
+  const auto result = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"walk a long tool chain"});
 
   REQUIRE(result.has_value());
   CHECK(adapter.Requests().size() == kToolTurns + 1);

@@ -48,13 +48,15 @@ class MockAdapter final : public ProviderAdapter {
  public:
   explicit MockAdapter(MockScript script);
 
-  [[nodiscard]] pike::Result<void> Stream(const InferenceRequest& request,
-                                          EventCallback on_event) override;
+  [[nodiscard]] pike::Result<pike::OpId> StartStream(
+      const InferenceRequest& request, EventCallback on_event,
+      CompletionCallback on_complete) override;
 
   // Every request received so far, in call order. Lets tests verify the
   // Tool Pipeline feedback (tool messages appended between turns).
   [[nodiscard]] const std::vector<InferenceRequest>& Requests() const noexcept;
 
+  bool Cancel(pike::OpId op) override;
   bool CancelActive() override;
 
  private:
@@ -65,6 +67,8 @@ class MockAdapter final : public ProviderAdapter {
   std::size_t next_turn_{0};
   std::vector<InferenceRequest> requests_;
   std::string capture_dir_{};  // PIKE_MOCK_CAPTURE_DIR at construction.
+  pike::OpId next_op_id_{1};
+  std::optional<pike::OpId> active_op_{};
   bool cancel_requested_{false};
 };
 

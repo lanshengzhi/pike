@@ -231,11 +231,42 @@ def check_source_layering(rel_path, source):
     return errors
 
 
+FORBIDDEN_RUN_UNTIL_RE = re.compile(r'\bRunUntil\b')
+RUN_UNTIL_EXEMPT_PATHS = frozenset({
+    'src/tools/CodemodeSandbox.cpp',
+})
+RUN_UNTIL_BANNED_PREFIXES = (
+    'src/ai/',
+    'src/session/',
+    'src/tools/',
+    'include/pike/ai/',
+    'include/pike/session/',
+    'include/pike/tools/',
+)
+
+
+def check_no_run_until(rel_path, source):
+    errors = []
+    if rel_path in RUN_UNTIL_EXEMPT_PATHS:
+        return errors
+    if not any(rel_path.startswith(prefix) for prefix in RUN_UNTIL_BANNED_PREFIXES):
+        return errors
+    code_only = strip_comments_and_literals(source)
+    for m in FORBIDDEN_RUN_UNTIL_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden EventLoop::RunUntil call in core layer '
+            f'(ADR-0012; RunUntil is confined to CodemodeSandbox.cpp and outer/test boundaries)'
+        )
+    return errors
+
+
 def check_source_file(rel_path, source):
     errors = []
     errors.extend(check_header_hygiene(rel_path, source))
     errors.extend(check_single_threaded(rel_path, source))
     errors.extend(check_source_layering(rel_path, source))
+    errors.extend(check_no_run_until(rel_path, source))
     return errors
 
 

@@ -16,6 +16,7 @@
 #include <variant>
 #include <vector>
 
+#include "AsyncTestHelpers.hpp"
 #include "LoopbackHttpServer.hpp"
 
 namespace {
@@ -77,12 +78,13 @@ InferenceRequest SimpleRequest() {
   };
 }
 
-std::vector<StreamEvent> Collect(MagpieGateway& gateway,
+std::vector<StreamEvent> Collect(pike::EventLoop& loop, MagpieGateway& gateway,
                                  const InferenceRequest& request,
                                  pike::Error* terminal = nullptr) {
   std::vector<StreamEvent> events;
-  const auto st = gateway.Stream(
-      request, [&events](const StreamEvent& ev) { events.push_back(ev); });
+  const auto st = pike::test::StreamSync(
+      loop, gateway, request,
+      [&events](const StreamEvent& ev) { events.push_back(ev); });
   if (!st.has_value() && terminal != nullptr) {
     *terminal = st.error();
   }
@@ -203,7 +205,8 @@ TEST_CASE(
 
   InferenceRequest req;
   req.thinking = ThinkingLevel::kMax;  // Must clamp to model b's kLow.
-  REQUIRE(gateway->Stream(req, [](const StreamEvent&) {}).has_value());
+  REQUIRE(pike::test::StreamSync(loop, *gateway, req, [](const StreamEvent&) {
+          }).has_value());
   REQUIRE(requests.size() == 1);
   CHECK(requests[0].find("\"model\":\"b\"") != std::string::npos);
   CHECK(requests[0].find("\"reasoning_effort\":\"low\"") != std::string::npos);
@@ -246,7 +249,8 @@ TEST_CASE("MagpieGateway: streams normalized events over the wire") {
                                         .session_affinity = "sess-print-1"});
   REQUIRE(created.has_value());
 
-  const std::vector<StreamEvent> events = Collect(*created, SimpleRequest());
+  const std::vector<StreamEvent> events =
+      Collect(loop, *created, SimpleRequest());
   REQUIRE(events.size() == 4);
   CHECK(std::get<ReasoningDelta>(events[0]).text == "think");
   CHECK(std::get<TextDelta>(events[1]).text == "Hello");
@@ -300,7 +304,7 @@ TEST_CASE("MagpieGateway: maps unified thinking levels to reasoning_effort") {
   request.thinking = ThinkingLevel::kXHigh;
   request.sampling.temperature = 0.7;
   request.sampling.max_tokens = 321;
-  REQUIRE(Collect(*created, request).size() == 1);
+  REQUIRE(Collect(loop, *created, request).size() == 1);
 
   glz::generic parsed{};
   REQUIRE(!static_cast<bool>(glz::read_json(
@@ -311,7 +315,7 @@ TEST_CASE("MagpieGateway: maps unified thinking levels to reasoning_effort") {
 
   request.thinking = ThinkingLevel::kOff;
   captured_request.clear();
-  REQUIRE(Collect(*created, request).size() == 1);
+  REQUIRE(Collect(loop, *created, request).size() == 1);
   glz::generic parsed_without_thinking{};
   REQUIRE(!static_cast<bool>(glz::read_json(
       parsed_without_thinking,
@@ -356,7 +360,7 @@ TEST_CASE("MagpieGateway: reassembles indexed tool-call argument fragments") {
 
   pike::Error terminal;
   const std::vector<StreamEvent> events =
-      Collect(*created, SimpleRequest(), &terminal);
+      Collect(loop, *created, SimpleRequest(), &terminal);
   REQUIRE(terminal.code == pike::ErrorCode::kUnknown);
   REQUIRE(events.size() == 5);
   CHECK(std::get<ToolCallDelta>(events[0]).arguments_fragment.empty());
@@ -418,7 +422,7 @@ TEST_CASE(
               R"({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false})",
       }},
   };
-  REQUIRE(Collect(*created, request).size() == 1);
+  REQUIRE(Collect(loop, *created, request).size() == 1);
 
   const std::string body =
       captured_request.substr(captured_request.find("\r\n\r\n") + 4);
@@ -462,12 +466,12 @@ TEST_CASE("MagpieGateway: Session Affinity and CancelActive") {
                                           .session_affinity = "session-42"});
     REQUIRE(created.has_value());
 
-    REQUIRE(Collect(*created, SimpleRequest()).size() == 1);
+    REQUIRE(Collect(loop, *created, SimpleRequest()).size() == 1);
     CHECK(captured_requests.back().find("X-Magpie-Session: session-42") !=
           std::string::npos);
 
     created->SetSessionAffinity("session-resumed-77");
-    REQUIRE(Collect(*created, SimpleRequest()).size() == 1);
+    REQUIRE(Collect(loop, *created, SimpleRequest()).size() == 1);
     CHECK(captured_requests.back().find(
               "X-Magpie-Session: session-resumed-77") != std::string::npos);
     CHECK(captured_requests.back().find("session-42") == std::string::npos);
@@ -494,7 +498,7 @@ TEST_CASE("MagpieGateway: Session Affinity and CancelActive") {
 
     pike::Error terminal;
     const std::vector<StreamEvent> events =
-        Collect(*created, SimpleRequest(), &terminal);
+        Collect(loop, *created, SimpleRequest(), &terminal);
     CHECK(events.empty());
     CHECK(cancelled);
     CHECK(terminal.code == pike::ErrorCode::kCancelled);
@@ -579,7 +583,7 @@ TEST_CASE("MagpieGateway: HTTP error statuses and mid-stream failures") {
 
     pike::Error terminal;
     const std::vector<StreamEvent> events =
-        Collect(*created, SimpleRequest(), &terminal);
+        Collect(loop, *created, SimpleRequest(), &terminal);
     CHECK(events.empty());
     CHECK(terminal.code == c.code);
     CHECK(terminal.sys_or_http_code == c.status);
@@ -612,7 +616,7 @@ TEST_CASE("MagpieGateway: HTTP error statuses and mid-stream failures") {
 
     pike::Error terminal;
     const std::vector<StreamEvent> events =
-        Collect(*created, SimpleRequest(), &terminal);
+        Collect(loop, *created, SimpleRequest(), &terminal);
     REQUIRE(events.size() == 1);
     CHECK(std::get<TextDelta>(events[0]).text == "partial");
     CHECK(terminal.code == pike::ErrorCode::kRateLimited);
@@ -650,7 +654,7 @@ TEST_CASE("MagpieGateway: PIKE_TRACE records a replayable live exchange") {
         loop, *http,
         {.base_url = server.BaseUrl() + "/v1", .api_key = "sk-secret"});
     REQUIRE(created.has_value());
-    live_events = Collect(*created, SimpleRequest());
+    live_events = Collect(loop, *created, SimpleRequest());
     REQUIRE(created->Tracing());
   }
 
@@ -661,8 +665,8 @@ TEST_CASE("MagpieGateway: PIKE_TRACE records a replayable live exchange") {
 
   pike::ai::MockAdapter mock{pike::ai::MockScript{.sse_replay = trace_text}};
   std::vector<StreamEvent> replayed_events;
-  const auto st =
-      mock.Stream(SimpleRequest(), [&replayed_events](const StreamEvent& ev) {
+  const auto st = pike::test::StreamSync(
+      mock, SimpleRequest(), [&replayed_events](const StreamEvent& ev) {
         replayed_events.push_back(ev);
       });
   REQUIRE(st.has_value());

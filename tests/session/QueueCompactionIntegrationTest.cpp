@@ -14,6 +14,7 @@
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
+#include "SessionTestHelpers.hpp"
 #include "TempSessionDb.hpp"
 
 #include <chrono>
@@ -236,7 +237,8 @@ TEST_CASE(
                        .has_value();
         });
 
-    REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"run the tool"}})
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                            SubmitPrompt{"run the tool"})
                 .has_value());
     CHECK(queued);
     session_id = coordinator.Snapshot().session_id;
@@ -372,8 +374,8 @@ TEST_CASE(
   auto resumed = SessionCoordinator::Open(
       loop, resume_adapter, pipeline, resume_config, std::move(resume_spec));
   REQUIRE(resumed.has_value());
-  REQUIRE((*resumed)
-              ->Submit(SessionCommand{SubmitPrompt{"resume after restart"}})
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, **resumed,
+                                          SubmitPrompt{"resume after restart"})
               .has_value());
 
   REQUIRE(resume_adapter.Requests().size() == 1);
@@ -459,7 +461,8 @@ TEST_CASE(
                      .has_value();
       });
 
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"do the work"}})
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{"do the work"})
               .has_value());
   CHECK(queued);
 
@@ -606,7 +609,8 @@ TEST_CASE(
                      .has_value();
       });
 
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"run the tool"}})
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{"run the tool"})
               .has_value());
   CHECK(queued);
 
@@ -751,8 +755,8 @@ TEST_CASE(
                      .has_value();
       });
 
-  const auto failed =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"first prompt"}});
+  const auto failed = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"first prompt"});
   REQUIRE(!failed.has_value());
   CHECK(failed.error().code == pike::ErrorCode::kUpstreamServerError);
   CHECK(queued);
@@ -786,7 +790,8 @@ TEST_CASE(
 
   // The next run starts with its own prompt, then drains steering at the tool
   // boundary and the earlier-submitted follow-up only at settle.
-  REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"second prompt"}})
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{"second prompt"})
               .has_value());
 
   REQUIRE(adapter.Requests().size() == 4);
@@ -902,7 +907,8 @@ TEST_CASE(
         });
       });
 
-  const auto aborted = coordinator.Submit(SessionCommand{SubmitPrompt{"go"}});
+  const auto aborted =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
 
   CHECK(!loop.CancelTimer(timer));
   REQUIRE(!aborted.has_value());

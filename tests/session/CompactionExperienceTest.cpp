@@ -15,6 +15,7 @@
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
+#include "SessionTestHelpers.hpp"
 #include "TempSessionDb.hpp"
 
 #include <chrono>
@@ -326,7 +327,8 @@ TEST_CASE(
   config.compaction.context_window_tokens = 0;
   config.compaction.keep_recent_tokens = 0;
   SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
-  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"hello"}});
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"hello"});
   REQUIRE(result.has_value());
   CHECK(adapter.Requests().size() == 1);
   CHECK(Boundaries(coordinator.Snapshot()).empty());
@@ -369,8 +371,8 @@ TEST_CASE(
   MockAdapter adapter{std::move(script)};
   SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
-  const auto submitted =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"next request"}});
+  const auto submitted = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"next request"});
   REQUIRE(submitted.has_value());
 
   REQUIRE(adapter.Requests().size() == 2);
@@ -437,8 +439,8 @@ TEST_CASE(
   ConversationHistory history{"s-proactive-tool"};
   SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
 
-  const auto submitted =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"run the tool"}});
+  const auto submitted = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"run the tool"});
   REQUIRE(submitted.has_value());
 
   // turn 1 request, summarizer request, final request.
@@ -517,8 +519,8 @@ TEST_CASE(
         }
       });
 
-  const auto result =
-      coordinator.Submit(SessionCommand{SubmitPrompt{"run the tool"}});
+  const auto result = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"run the tool"});
   REQUIRE(result.has_value());
   REQUIRE(adapter.Requests().size() == 4);
   // Request 1 was the failed overflow; request 2 is the summary; request 3 is
@@ -591,7 +593,8 @@ TEST_CASE(
   config.compaction.keep_recent_tokens = 0;
   config.recovery.max_retries = 0;
   SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
-  const auto result = coordinator.Submit(SessionCommand{SubmitPrompt{"hello"}});
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"hello"});
   REQUIRE(!result.has_value());
   CHECK(result.error().code == pike::ErrorCode::kContextLengthExceeded);
   CHECK(adapter.Requests().size() == 1);
@@ -646,8 +649,8 @@ TEST_CASE(
     auto coordinator = SessionCoordinator::Open(loop, adapter, pipeline, config,
                                                 std::move(spec));
     REQUIRE(coordinator.has_value());
-    REQUIRE((*coordinator)
-                ->Submit(SessionCommand{SubmitPrompt{"next request"}})
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, **coordinator,
+                                            SubmitPrompt{"next request"})
                 .has_value());
     const auto boundaries = Boundaries((*coordinator)->Snapshot());
     REQUIRE(boundaries.size() == 1);

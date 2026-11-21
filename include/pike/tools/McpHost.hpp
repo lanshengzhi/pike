@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/support/Result.hpp"
+#include "pike/tools/McpPeer.hpp"
 
 #include <cstddef>
 #include <functional>
@@ -39,21 +40,24 @@ class McpHost {
   McpHost(const McpHost&) = delete;
   McpHost& operator=(const McpHost&) = delete;
 
-  // Starts every server in `config` and registers its discovered tools on
-  // `pipeline`. Streamable-HTTP servers reuse `shared_http` when non-null
-  // (so PIKE_TRACE orders provider and MCP transfers together); otherwise
-  // McpHost creates and owns an HttpClient on demand. On any startup or
-  // registration failure, every tool registered so far is unregistered and
-  // every started server is stopped before returning the error.
-  [[nodiscard]] static Result<McpHost> Start(
+  using StartCallback = std::function<void(Result<McpHost>)>;
+
+  // Starts every server in `config` asynchronously on `loop` and registers
+  // its discovered tools on `pipeline`. Streamable-HTTP servers reuse
+  // `shared_http` when non-null (so PIKE_TRACE orders provider and MCP
+  // transfers together); otherwise McpHost creates and owns an HttpClient on
+  // demand. On any startup or registration failure, every tool registered so
+  // far is unregistered and every started server is stopped before delivering
+  // the error.
+  [[nodiscard]] static McpOperation Start(
       pike::EventLoop& loop, ToolPipeline& pipeline, const McpConfig& config,
-      pike::HttpClient* shared_http = nullptr,
+      StartCallback on_complete, pike::HttpClient* shared_http = nullptr,
       OAuthPromptCallback on_oauth = {});
 
   // Loads MCP configuration via LoadMcpConfig() and starts all configured
-  // servers on `pipeline`.
-  [[nodiscard]] static Result<McpHost> StartFromEnv(
-      pike::EventLoop& loop, ToolPipeline& pipeline,
+  // servers asynchronously on `pipeline`.
+  [[nodiscard]] static McpOperation StartFromEnv(
+      pike::EventLoop& loop, ToolPipeline& pipeline, StartCallback on_complete,
       pike::HttpClient* shared_http = nullptr,
       OAuthPromptCallback on_oauth = {});
 

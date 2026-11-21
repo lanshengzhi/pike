@@ -2,6 +2,7 @@
 
 #include "pike/ai/MockAdapter.hpp"
 #include "pike/ai/StreamEvent.hpp"
+#include "AsyncTestHelpers.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -100,8 +101,8 @@ TEST_CASE("MockAdapter: replayed recorded SSE normalizes to StreamEvents") {
   MockAdapter adapter{std::move(script)};
 
   std::vector<StreamEvent> events;
-  const auto st = adapter.Stream(
-      {}, [&events](const StreamEvent& ev) { events.push_back(ev); });
+  const auto st = pike::test::StreamSync(
+      adapter, {}, [&events](const StreamEvent& ev) { events.push_back(ev); });
 
   REQUIRE(st.has_value());
   const std::vector<StreamEvent> expected{
@@ -127,8 +128,8 @@ TEST_CASE("MockAdapter: OpenAI remains the default replay format") {
   MockAdapter adapter{std::move(script)};
 
   std::vector<StreamEvent> events;
-  const auto st = adapter.Stream(
-      {}, [&events](const StreamEvent& ev) { events.push_back(ev); });
+  const auto st = pike::test::StreamSync(
+      adapter, {}, [&events](const StreamEvent& ev) { events.push_back(ev); });
   REQUIRE(st.has_value());
   const std::vector<StreamEvent> expected{
       TextDelta{.text = "Hello"},
@@ -154,8 +155,8 @@ TEST_CASE(
   MockAdapter adapter{std::move(script)};
 
   std::vector<StreamEvent> events;
-  const auto st = adapter.Stream(
-      {}, [&events](const StreamEvent& ev) { events.push_back(ev); });
+  const auto st = pike::test::StreamSync(
+      adapter, {}, [&events](const StreamEvent& ev) { events.push_back(ev); });
 
   REQUIRE(!st.has_value());
   CHECK(st.error().code == pike::ErrorCode::kRateLimited);
@@ -172,8 +173,8 @@ TEST_CASE("MockAdapter: immediate scripted error carries no partial output") {
   MockAdapter adapter{std::move(script)};
 
   bool emitted = false;
-  const auto st =
-      adapter.Stream({}, [&emitted](const StreamEvent&) { emitted = true; });
+  const auto st = pike::test::StreamSync(
+      adapter, {}, [&emitted](const StreamEvent&) { emitted = true; });
 
   REQUIRE(!st.has_value());
   CHECK(st.error().code == pike::ErrorCode::kAuthError);
@@ -249,8 +250,9 @@ TEST_CASE("MockScriptFromEnv: environment knobs build deterministic scripts") {
     CHECK(script->terminal_error.has_value());
     MockAdapter adapter{*script};
     std::vector<StreamEvent> events;
-    const auto st = adapter.Stream(
-        {}, [&events](const StreamEvent& ev) { events.push_back(ev); });
+    const auto st = pike::test::StreamSync(
+        adapter, {},
+        [&events](const StreamEvent& ev) { events.push_back(ev); });
     REQUIRE(!st.has_value());
     CHECK(st.error().partial_output_emitted == true);
     CHECK(!events.empty());
@@ -270,22 +272,21 @@ TEST_CASE("MockAdapter: multi-turn scripts consume one turn per Stream call") {
   MockAdapter adapter{std::move(script)};
 
   std::vector<StreamEvent> first;
-  REQUIRE(
-      adapter
-          .Stream({}, [&first](const StreamEvent& ev) { first.push_back(ev); })
-          .has_value());
+  REQUIRE(pike::test::StreamSync(adapter, {}, [&first](const StreamEvent& ev) {
+            first.push_back(ev);
+          }).has_value());
   std::vector<StreamEvent> second;
-  REQUIRE(adapter
-              .Stream({}, [&second](
-                              const StreamEvent& ev) { second.push_back(ev); })
-              .has_value());
+  REQUIRE(pike::test::StreamSync(adapter, {}, [&second](const StreamEvent& ev) {
+            second.push_back(ev);
+          }).has_value());
 
   REQUIRE(first.size() == 2);
   CHECK(first[0] == StreamEvent{TextDelta{.text = "first turn"}});
   REQUIRE(second.size() == 2);
   CHECK(second[0] == StreamEvent{TextDelta{.text = "second turn"}});
 
-  const auto exhausted = adapter.Stream({}, [](const StreamEvent&) {});
+  const auto exhausted =
+      pike::test::StreamSync(adapter, {}, [](const StreamEvent&) {});
   REQUIRE(!exhausted.has_value());
   CHECK(exhausted.error().code == pike::ErrorCode::kInternal);
   CHECK(exhausted.error().message.find("exhausted") != std::string::npos);
@@ -304,9 +305,12 @@ TEST_CASE("MockAdapter: Stream records every request for verification") {
   first_request.model = "m1";
   pike::ai::InferenceRequest second_request;
   second_request.model = "m2";
-  REQUIRE(adapter.Stream(first_request, [](const StreamEvent&) {}).has_value());
   REQUIRE(
-      adapter.Stream(second_request, [](const StreamEvent&) {}).has_value());
+      pike::test::StreamSync(adapter, first_request, [](const StreamEvent&) {
+      }).has_value());
+  REQUIRE(
+      pike::test::StreamSync(adapter, second_request, [](const StreamEvent&) {
+      }).has_value());
 
   REQUIRE(adapter.Requests().size() == 2);
   CHECK(adapter.Requests()[0].model == "m1");
@@ -345,10 +349,9 @@ TEST_CASE(
 
   MockAdapter adapter{*script};
   std::vector<StreamEvent> events;
-  REQUIRE(adapter
-              .Stream({}, [&events](
-                              const StreamEvent& ev) { events.push_back(ev); })
-              .has_value());
+  REQUIRE(pike::test::StreamSync(adapter, {}, [&events](const StreamEvent& ev) {
+            events.push_back(ev);
+          }).has_value());
   REQUIRE(events.size() == 2);
   CHECK(events[0] == StreamEvent{TextDelta{.text = "turn zero"}});
 

@@ -7,6 +7,7 @@
 #include "pike/tools/ToolPipeline.hpp"
 
 #include "McpHttpFixtures.hpp"
+#include "ToolsTestHelpers.hpp"
 
 #include <chrono>
 #include <string>
@@ -61,7 +62,7 @@ TEST_CASE("McpHost: empty configuration starts cleanly with zero tools") {
   EventLoop loop;
   ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
 
-  auto host = McpHost::Start(loop, pipeline, McpConfig{});
+  auto host = pike::test::StartMcpHostSync(loop, pipeline, McpConfig{});
   REQUIRE(host.has_value());
   CHECK(host->ServerCount() == 0);
   CHECK(host->ToolCount() == 0);
@@ -80,7 +81,7 @@ TEST_CASE(
     McpConfig config;
     config.servers.push_back(StdioServer("demo", "normal"));
 
-    auto host = McpHost::Start(loop, pipeline, config);
+    auto host = pike::test::StartMcpHostSync(loop, pipeline, config);
     REQUIRE(host.has_value());
     CHECK(host->ServerCount() == 1);
     CHECK(host->ToolCount() == 2);
@@ -94,7 +95,8 @@ TEST_CASE(
         .name = "mcp__demo__echo",
         .arguments = R"({"text":"via host"})",
     }};
-    const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+    const std::vector<ToolOutcome> outcomes =
+        pike::test::ExecuteBatchSync(loop, pipeline, calls);
     REQUIRE(outcomes.size() == 1);
     CHECK(outcomes[0].success);
     CHECK(outcomes[0].content ==
@@ -118,7 +120,7 @@ TEST_CASE(
   McpConfig config;
   config.servers.push_back(HttpServer("remote", server));
 
-  auto host = McpHost::Start(loop, pipeline, config);
+  auto host = pike::test::StartMcpHostSync(loop, pipeline, config);
   REQUIRE(host.has_value());
   CHECK(host->ServerCount() == 1);
   CHECK(host->HasTools());
@@ -129,7 +131,8 @@ TEST_CASE(
       .name = "mcp__remote__echo",
       .arguments = R"({"msg":"hi"})",
   }};
-  const std::vector<ToolOutcome> outcomes = pipeline.Execute(calls);
+  const std::vector<ToolOutcome> outcomes =
+      pike::test::ExecuteBatchSync(loop, pipeline, calls);
   REQUIRE(outcomes.size() == 1);
   CHECK(outcomes[0].success);
   CHECK(outcomes[0].content.find("hi") != std::string::npos);
@@ -158,9 +161,11 @@ TEST_CASE(
       .description = "pre-existing",
       .parameters_json = R"({"type":"object"})",
   };
-  preexisting.handler =
-      [](const ToolCallRequest&) -> pike::Result<std::string> {
-    return std::string{"preexisting"};
+  preexisting.start =
+      [](const ToolCallRequest&,
+         DynamicTool::CompletionCallback done) -> pike::tools::AsyncToolOp {
+    done(std::string{"preexisting"});
+    return {};
   };
   REQUIRE(pipeline.RegisterTool(std::move(preexisting)).has_value());
 
@@ -168,7 +173,7 @@ TEST_CASE(
   config.servers.push_back(StdioServer("first", "normal"));
   config.servers.push_back(StdioServer("second", "normal"));
 
-  auto host = McpHost::Start(loop, pipeline, config);
+  auto host = pike::test::StartMcpHostSync(loop, pipeline, config);
   REQUIRE_FALSE(host.has_value());
   CHECK(host.error().code == pike::ErrorCode::kAlreadyExists);
 

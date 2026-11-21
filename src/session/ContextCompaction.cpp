@@ -341,9 +341,8 @@ Result<std::optional<CompactionPlan>> BuildPlan(
   return std::optional<CompactionPlan>{std::move(plan)};
 }
 
-Result<std::string> SummarizeWithProvider(pike::ai::ProviderAdapter& adapter,
-                                          const CompactionPlan& plan,
-                                          std::string_view model) {
+pike::ai::InferenceRequest BuildSummarizationRequest(const CompactionPlan& plan,
+                                                     std::string_view model) {
   pike::ai::InferenceRequest request;
   request.model.assign(model.data(), model.size());
   request.system = std::string{kSummarizationSystemPrompt};
@@ -384,18 +383,25 @@ Result<std::string> SummarizeWithProvider(pike::ai::ProviderAdapter& adapter,
   request.sampling.max_tokens = static_cast<std::int32_t>(std::min<std::size_t>(
       summary_tokens,
       static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())));
+  return request;
+}
 
-  std::string summary;
-  const auto status =
-      adapter.Stream(request, [&summary](const pike::ai::StreamEvent& event) {
-        if (const auto* delta = std::get_if<pike::ai::TextDelta>(&event)) {
-          summary += delta->text;
-        }
-      });
-  if (!status.has_value()) {
-    return std::unexpected(status.error());
+Result<std::optional<CompactionBoundaryRecord>> FinalizeCompactionBoundary(
+    CompactionPlan plan, std::string summary, std::size_t max_summary_bytes) {
+  if (summary.empty()) {
+    summary = plan.fallback_summary;
   }
-  return summary;
+  summary = TruncateUtf8(summary, max_summary_bytes);
+  if (summary.empty()) {
+    return Fail(ErrorCode::kInternal,
+                "context compaction produced an empty summary");
+  }
+  return std::optional<CompactionBoundaryRecord>{CompactionBoundaryRecord{
+      .summary = std::move(summary),
+      .compacted_record_count = plan.compacted_record_count,
+      .first_kept_record_id = std::move(plan.first_kept_record_id),
+      .kept_record_count = plan.kept_record_count,
+  }};
 }
 
 }  // namespace
@@ -413,40 +419,100 @@ ContextCompaction::ContextCompaction(CompactionConfig config)
   }
 }
 
-Result<std::optional<CompactionBoundaryRecord>> ContextCompaction::Compact(
+CompactionOp ContextCompaction::StartCompact(
     const ConversationHistory& history, pike::ai::ProviderAdapter& adapter,
-    const CompactionRequest& request) const {
+    CompactionCallback on_complete, const CompactionRequest& request) const {
   const std::vector<detail::LineageEntry> entries =
       detail::CollectLineageEntries(history);
-  PIKE_ASSIGN_OR_RETURN(
-      std::optional<CompactionPlan> plan,
-      BuildPlan(config_, entries, request.force, request.custom_instructions));
+  auto plan =
+      BuildPlan(config_, entries, request.force, request.custom_instructions);
   if (!plan.has_value()) {
-    return std::optional<CompactionBoundaryRecord>{std::nullopt};
+    if (on_complete) {
+      on_complete(std::unexpected(std::move(plan.error())));
+    }
+    return {};
+  }
+  if (!plan->has_value()) {
+    if (on_complete) {
+      on_complete(std::optional<CompactionBoundaryRecord>{std::nullopt});
+    }
+    return {};
   }
 
-  std::string summary;
   if (request.summarizer) {
-    PIKE_ASSIGN_OR_RETURN(summary, request.summarizer(*plan));
-  } else {
-    PIKE_ASSIGN_OR_RETURN(summary,
-                          SummarizeWithProvider(adapter, *plan, request.model));
-  }
-  if (summary.empty()) {
-    summary = plan->fallback_summary;
-  }
-  summary = TruncateUtf8(summary, config_.max_summary_bytes);
-  if (summary.empty()) {
-    return Fail(ErrorCode::kInternal,
-                "context compaction produced an empty summary");
+    auto summary = request.summarizer(**plan);
+    if (!summary.has_value()) {
+      if (on_complete) {
+        on_complete(std::unexpected(std::move(summary.error())));
+      }
+      return {};
+    }
+    if (on_complete) {
+      on_complete(FinalizeCompactionBoundary(
+          std::move(**plan), std::move(*summary), config_.max_summary_bytes));
+    }
+    return {};
   }
 
-  return std::optional<CompactionBoundaryRecord>{CompactionBoundaryRecord{
-      .summary = std::move(summary),
-      .compacted_record_count = plan->compacted_record_count,
-      .first_kept_record_id = std::move(plan->first_kept_record_id),
-      .kept_record_count = plan->kept_record_count,
-  }};
+  struct CompactState {
+    CompactionPlan plan;
+    std::size_t max_summary_bytes{8192};
+    std::string summary{};
+    CompactionCallback on_complete{};
+    bool done{false};
+  };
+
+  auto state = std::make_shared<CompactState>(CompactState{
+      .plan = std::move(**plan),
+      .max_summary_bytes = config_.max_summary_bytes,
+      .on_complete = std::move(on_complete),
+  });
+
+  const pike::ai::InferenceRequest summary_req =
+      BuildSummarizationRequest(state->plan, request.model);
+  auto started = adapter.StartStream(
+      summary_req,
+      [state](const pike::ai::StreamEvent& event) {
+        if (const auto* delta = std::get_if<pike::ai::TextDelta>(&event)) {
+          state->summary += delta->text;
+        }
+      },
+      [state](pike::Result<void> status) {
+        if (state->done) {
+          return;
+        }
+        state->done = true;
+        CompactionCallback cb = std::move(state->on_complete);
+        if (!cb) {
+          return;
+        }
+        if (!status.has_value()) {
+          cb(std::unexpected(std::move(status.error())));
+          return;
+        }
+        cb(FinalizeCompactionBoundary(std::move(state->plan),
+                                      std::move(state->summary),
+                                      state->max_summary_bytes));
+      });
+  if (!started.has_value()) {
+    state->done = true;
+    CompactionCallback cb = std::move(state->on_complete);
+    if (cb) {
+      cb(std::unexpected(std::move(started.error())));
+    }
+    return {};
+  }
+
+  const pike::OpId op = *started;
+  return CompactionOp{
+      .op = op,
+      .cancel =
+          [&adapter, op, state]() {
+            if (!state->done) {
+              (void)adapter.Cancel(op);
+            }
+          },
+  };
 }
 
 std::size_t ContextCompaction::EstimateRequestTokens(

@@ -224,15 +224,22 @@ class SessionCoordinator {
       pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
       pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec);
 
-  // Admits one explicit intent. Prompt runs are synchronous on the reactor
-  // thread and publish every transition as it happens. A Prompt Run that
-  // ends in failure or by interrupt still publishes RunFinished with its
-  // three-valued outcome and returns the terminal error (an interrupted run
-  // classifies as Aborted; ADR-0007). SubmitPrompt while a run is active
-  // queues (never rejects) the message, so frontends may call Submit from
-  // inside a reactor callback of the running run (a keystroke, a tool
-  // observer, a scheduled timer).
+  // Admits one explicit intent without blocking inside EventLoop::RunUntil
+  // (ADR-0012). SubmitPrompt, RunUserBash, and CompactSession admit work and
+  // return immediately while publishing ReadModel patches asynchronously as
+  // the reactor advances; terminal Prompt Run outcomes (completed/aborted/
+  // error, ADR-0007) are published via RunFinished on the Read Model stream.
+  // SubmitPrompt while a run is active queues (never rejects) the message.
   [[nodiscard]] pike::Result<void> Submit(const SessionCommand& command);
+
+  // True while a Prompt Run, UserBash subprocess, or manual compaction is in
+  // flight on the reactor.
+  [[nodiscard]] bool HasActiveWork() const noexcept;
+
+  // Structured error from the most recently finished Prompt Run, if it ended
+  // with an error or aborted with a preserved in-flight error. Cleared when a
+  // new Prompt Run is admitted.
+  [[nodiscard]] std::optional<pike::Error> LastRunError() const;
 
   // Current complete Base snapshot (the same value a new observer receives).
   [[nodiscard]] ReadModelBase Snapshot() const;
