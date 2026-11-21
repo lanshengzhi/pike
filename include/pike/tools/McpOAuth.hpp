@@ -36,8 +36,8 @@ struct McpOAuthConfig {
 // authorization-code exchange on HTTP 401/403, refresh-token preservation, and
 // structured McpErrorKind::kAuthRequired guidance.
 //
-// Token-endpoint exchanges use pike::CurlDriver directly (not the traced MCP
-// HttpTransport) so authorization codes and refresh tokens never land in a
+// Token-endpoint exchanges use pike::CurlDriver directly (not the traced
+// pike::HttpClient) so authorization codes and refresh tokens never land in a
 // PIKE_TRACE fixture.
 class McpOAuthSession {
  public:

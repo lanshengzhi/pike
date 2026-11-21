@@ -496,12 +496,100 @@ struct CurlDriver::Impl {
   std::map<curl_socket_t, SockCtx*> socks{};
 };
 
+std::optional<std::string_view> FindHttpHeader(
+    std::span<const HttpHeader> headers, std::string_view name) noexcept {
+  for (const HttpHeader& header : headers) {
+    if (header.name.size() != name.size()) {
+      continue;
+    }
+    bool equal = true;
+    for (std::size_t i = 0; i < name.size(); ++i) {
+      const char a = header.name[i];
+      const char b = name[i];
+      const char lower_a =
+          (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : a;
+      const char lower_b =
+          (b >= 'A' && b <= 'Z') ? static_cast<char>(b - 'A' + 'a') : b;
+      if (lower_a != lower_b) {
+        equal = false;
+        break;
+      }
+    }
+    if (equal) {
+      return header.value;
+    }
+  }
+  return std::nullopt;
+}
+
 CurlDriver::CurlDriver(EventLoop& loop) : impl_(std::make_unique<Impl>(loop)) {}
 
 CurlDriver::~CurlDriver() = default;
 
 Result<OpId> CurlDriver::Start(HttpRequest request, Handlers handlers) {
   return impl_->StartTransfer(std::move(request), std::move(handlers));
+}
+
+Result<HttpResponse> CurlDriver::Send(HttpRequest request,
+                                      std::size_t max_response_bytes) {
+  const std::chrono::milliseconds timeout =
+      request.total_timeout > std::chrono::milliseconds::zero()
+          ? request.total_timeout
+          : std::chrono::seconds{60};
+  const std::string target_url = request.url;
+
+  HttpResponse response;
+  bool done = false;
+  Error transfer_error{};
+
+  Handlers handlers;
+  handlers.on_headers = [&response](long, std::span<const HttpHeader> headers) {
+    response.headers.assign(headers.begin(), headers.end());
+  };
+  handlers.on_body = [&response, max_response_bytes](std::string_view chunk) {
+    if (max_response_bytes == 0) {
+      response.body.append(chunk);
+      return;
+    }
+    if (response.truncated) {
+      return;
+    }
+    const std::size_t remaining =
+        response.body.size() < max_response_bytes
+            ? max_response_bytes - response.body.size()
+            : 0;
+    if (chunk.size() > remaining) {
+      response.truncated = true;
+      response.body.append(chunk.substr(0, remaining));
+      return;
+    }
+    response.body.append(chunk);
+  };
+  handlers.on_complete = [&response, &done, &transfer_error](
+                             OpId, const HttpTransferResult& result) {
+    response.http_status = result.http_status;
+    if (result.error.code != ErrorCode::kUnknown) {
+      transfer_error = result.error;
+    }
+    done = true;
+  };
+
+  PIKE_ASSIGN_OR_RETURN(const OpId op,
+                        Start(std::move(request), std::move(handlers)));
+  const Status pumped = impl_->loop.RunUntil(
+      op, EventLoop::Now() + timeout + std::chrono::seconds{1});
+  if (!done) {
+    (void)Cancel(op);
+    if (!pumped.has_value() && pumped.error().code != ErrorCode::kTimeout) {
+      return std::unexpected(pumped.error());
+    }
+    return Fail(ErrorCode::kTimeout,
+                "HTTP request to '" + target_url + "' did not respond in time");
+  }
+  if (transfer_error.code != ErrorCode::kUnknown) {
+    return std::unexpected(transfer_error);
+  }
+  return response;
 }
 
 bool CurlDriver::Cancel(OpId op) noexcept { return impl_->CancelTransfer(op); }

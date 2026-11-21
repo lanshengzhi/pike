@@ -1,6 +1,6 @@
 #include "pike/cli/ModelsCommand.hpp"
 
-#include <pike/ai/MagpieCatalog.hpp>
+#include <pike/ai/MagpieGateway.hpp>
 #include <pike/support/Result.hpp>
 
 #include <cstdio>
@@ -9,7 +9,7 @@ namespace pike::cli {
 
 int RunModelsCommand() {
   pike::EventLoop loop;
-  const auto catalog = pike::ai::LoadMagpieCatalog(loop);
+  const auto catalog = pike::ai::MagpieGateway::DiscoverCatalog(loop);
   if (!catalog) {
     std::fprintf(stderr, "%s\n", pike::FormatError(catalog.error()).c_str());
     return 2;

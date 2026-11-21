@@ -86,7 +86,7 @@ expect_fail(
 )
 expect_fail(
     "rejects <mutex>",
-    rules.check_single_threaded("include/pike/ai/ModelRuntime.hpp", '#include <mutex>\n'),
+    rules.check_single_threaded("include/pike/ai/MagpieGateway.hpp", '#include <mutex>\n'),
     "<mutex>",
 )
 expect_fail(
@@ -101,7 +101,7 @@ expect_fail(
 )
 expect_fail(
     "rejects std::jthread",
-    rules.check_single_threaded("src/ai/HttpTransport.cpp", 'void f() { std::jthread t; }\n'),
+    rules.check_single_threaded("src/support/HttpClient.cpp", 'void f() { std::jthread t; }\n'),
     "std::jthread",
 )
 
@@ -117,14 +117,14 @@ expect_fail(
     "pike_support must not include pike_ai",
     rules.check_source_layering(
         "include/pike/support/EventLoop.hpp",
-        '#include "pike/ai/Catalog.hpp"\n',
+        '#include "pike/ai/MagpieGateway.hpp"\n',
     ),
     "pike_support must not include",
 )
 expect_fail(
     "pike_ai must not include pike_session",
     rules.check_source_layering(
-        "src/ai/ModelRuntime.cpp",
+        "src/ai/MagpieGateway.cpp",
         '#include "pike/session/ConversationRecord.hpp"\n',
     ),
     "pike_ai must not include",

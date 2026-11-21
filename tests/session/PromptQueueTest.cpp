@@ -1,7 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <pike/ai/MockAdapter.hpp>
-#include <pike/ai/OpenAiCompatAdapter.hpp>
+#include <pike/ai/MagpieGateway.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include <pike/session/ConversationHistory.hpp>
 #include <pike/session/JournalWriter.hpp>
@@ -482,8 +482,10 @@ TEST_CASE("PromptQueue: an interrupted run keeps its queued messages") {
       }};
   REQUIRE(server.ok());
 
-  auto created = pike::ai::OpenAiCompatAdapter::Create(
-      loop, {.base_url = server.BaseUrl() + "/v1"});
+  auto transport = pike::HttpClient::Create(loop);
+  REQUIRE(transport.has_value());
+  auto created = pike::ai::MagpieGateway::Create(
+      loop, *transport, {.base_url = server.BaseUrl() + "/v1"});
   REQUIRE(created.has_value());
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};

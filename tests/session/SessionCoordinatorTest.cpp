@@ -1,8 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <pike/ai/MockAdapter.hpp>
-#include <pike/ai/ModelRuntime.hpp>
-#include <pike/ai/OpenAiCompatAdapter.hpp>
+#include <pike/ai/MagpieGateway.hpp>
 #include <pike/ai/ProviderAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include <pike/session/ConversationHistory.hpp>
@@ -561,8 +560,10 @@ TEST_CASE(
       }};
   REQUIRE(server.ok());
 
-  auto created = pike::ai::OpenAiCompatAdapter::Create(
-      loop, {.base_url = server.BaseUrl() + "/v1"});
+  auto transport = pike::HttpClient::Create(loop);
+  REQUIRE(transport.has_value());
+  auto created = pike::ai::MagpieGateway::Create(
+      loop, *transport, {.base_url = server.BaseUrl() + "/v1"});
   REQUIRE(created.has_value());
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
@@ -820,9 +821,12 @@ TEST_CASE(
         };
       }};
   REQUIRE(server.ok());
-  auto created = pike::ai::OpenAiCompatAdapter::Create(
-      loop, {.base_url = server.BaseUrl() + "/v1",
-             .session_affinity = "stale-process-id"});
+  auto transport = pike::HttpClient::Create(loop);
+  REQUIRE(transport.has_value());
+  auto created =
+      pike::ai::MagpieGateway::Create(loop, *transport,
+                                      {.base_url = server.BaseUrl() + "/v1",
+                                       .session_affinity = "stale-process-id"});
   REQUIRE(created.has_value());
 
   pike::tools::ToolPipeline pipeline{loop,
@@ -851,16 +855,17 @@ TEST_CASE(
                                              return OpenAiReply("answer");
                                            }};
   REQUIRE(server.ok());
-  auto transport = pike::ai::HttpTransport::Create(loop);
+  auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport);
   const std::string base = server.BaseUrl() + "/v1";
-  pike::ai::Catalog catalog{
+  pike::ai::MagpieCatalog catalog{
       .models = {{.id = "model-a", .context_window = 100000},
                  {.id = "model-b", .context_window = 200000}},
       .default_model = "model-a",
       .base_url = base,
       .api_key = "magpie-pike"};
-  auto runtime = pike::ai::ModelRuntime::Create(loop, *transport, catalog);
+  auto runtime =
+      pike::ai::MagpieGateway::FromCatalog(loop, *transport, catalog);
   REQUIRE(runtime);
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
@@ -918,16 +923,17 @@ TEST_CASE(
   replies_b.push_back(OpenAiReply("SUMMARY-B"));
   replies_b.push_back(OpenAiReply(LargeMarkedText()));
 
-  auto transport = pike::ai::HttpTransport::Create(loop);
+  auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
   const std::string base = server_a.BaseUrl() + "/v1";
-  pike::ai::Catalog catalog{
+  pike::ai::MagpieCatalog catalog{
       .models = {{.id = "window-a", .context_window = 120, .max_output = 8000},
                  {.id = "window-b", .context_window = 0, .max_output = 8000}},
       .default_model = "window-a",
       .base_url = base,
       .api_key = "magpie-pike"};
-  auto runtime = pike::ai::ModelRuntime::Create(loop, *transport, catalog);
+  auto runtime =
+      pike::ai::MagpieGateway::FromCatalog(loop, *transport, catalog);
   REQUIRE(runtime.has_value());
 
   SessionCoordinator::Config config;

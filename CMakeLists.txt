@@ -86,6 +86,7 @@ add_library(pike_support STATIC
   src/support/EventLoop.cpp
   src/support/ProcDriver.cpp
   src/support/CurlDriver.cpp
+  src/support/HttpClient.cpp
 )
 target_include_directories(pike_support
   PUBLIC
@@ -104,12 +105,7 @@ add_library(pike_ai STATIC
   src/ai/SseParser.cpp
   src/ai/OpenAiStreamDecoder.cpp
   src/ai/MockAdapter.cpp
-  src/ai/TraceRecorder.cpp
-  src/ai/HttpTransport.cpp
-  src/ai/Catalog.cpp
-  src/ai/MagpieCatalog.cpp
-  src/ai/ModelRuntime.cpp
-  src/ai/OpenAiCompatAdapter.cpp
+  src/ai/MagpieGateway.cpp
 )
 target_include_directories(pike_ai
   PUBLIC
@@ -251,17 +247,14 @@ add_executable(pike_tests
   tests/support/ProcDriverTest.cpp
   tests/support/BoundaryTest.cpp
   tests/support/CurlDriverTest.cpp
+  tests/support/HttpClientTest.cpp
   tests/cli/CliAppTest.cpp
   tests/cli/PrintModeE2ETest.cpp
   tests/cli/ModelsCommandE2ETest.cpp
   tests/ai/SseParserTest.cpp
   tests/ai/OpenAiStreamDecoderTest.cpp
   tests/ai/MockAdapterTest.cpp
-  tests/ai/TraceRecorderTest.cpp
-  tests/ai/HttpTransportTest.cpp
-  tests/ai/MagpieCatalogTest.cpp
-  tests/ai/ModelRuntimeTest.cpp
-  tests/ai/OpenAiCompatAdapterTest.cpp
+  tests/ai/MagpieGatewayTest.cpp
   tests/session/ContextCompilerTest.cpp
   tests/session/ConversationHistoryTest.cpp
   tests/session/JournalWriterTest.cpp

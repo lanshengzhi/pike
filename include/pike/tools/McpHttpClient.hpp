@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pike/ai/HttpTransport.hpp"
+#include "pike/support/HttpClient.hpp"
 #include "pike/tools/McpOAuth.hpp"
 #include "pike/tools/McpToolSource.hpp"
 
@@ -30,7 +30,7 @@ struct McpHttpServerConfig {
 };
 
 // MCP Streamable-HTTP JSON-RPC 2.0 client (protocol 2025-06-18), driven by the
-// single-threaded reactor through pike::ai::HttpTransport.
+// single-threaded reactor through pike::HttpClient.
 //
 // Every JSON-RPC message is an HTTP POST with Accept: application/json,
 // text/event-stream. The initialize response's Mcp-Session-Id is echoed on
@@ -52,7 +52,7 @@ class McpHttpClient final : public McpToolSource {
   // `transport` must outlive this client; the presenter is invoked on the
   // reactor thread with the authorization URL the user must open.
   McpHttpClient(
-      pike::EventLoop& loop, pike::ai::HttpTransport& transport,
+      pike::EventLoop& loop, pike::HttpClient& transport,
       McpOAuthSession::AuthorizationPresenter authorization_presenter = {});
   ~McpHttpClient() override;
   McpHttpClient(const McpHttpClient&) = delete;

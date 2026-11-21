@@ -11,14 +11,11 @@
 // Header-only so both frontend targets share one source without introducing
 // a link dependency between them.
 
-#include "pike/ai/MagpieCatalog.hpp"
-#include "pike/ai/Catalog.hpp"
-#include "pike/ai/HttpTransport.hpp"
-#include "pike/ai/ModelRuntime.hpp"
+#include "pike/ai/MagpieGateway.hpp"
 #include "pike/ai/MockAdapter.hpp"
-#include "pike/ai/OpenAiCompatAdapter.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/HttpClient.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHttpClient.hpp"
@@ -42,30 +39,13 @@
 
 namespace pike::frontend {
 
-[[nodiscard]] inline pike::Result<std::unique_ptr<pike::ai::ModelRuntime>>
-BuildRuntimeAdapter(pike::EventLoop& loop,
-                    std::unique_ptr<pike::ai::HttpTransport>& transport,
-                    const pike::ai::Catalog& catalog) {
-  auto created_transport = pike::ai::HttpTransport::Create(loop);
-  if (!created_transport.has_value()) {
-    return std::unexpected(created_transport.error());
-  }
-  transport =
-      std::make_unique<pike::ai::HttpTransport>(std::move(*created_transport));
-  auto runtime = pike::ai::ModelRuntime::Create(loop, *transport, catalog);
-  if (!runtime.has_value()) {
-    return std::unexpected(runtime.error());
-  }
-  return std::make_unique<pike::ai::ModelRuntime>(std::move(*runtime));
-}
-
 // Selected and constructed provider adapter plus the model metadata the
-// frontends display. `transport` is the shared live transport (Model Runtime
-// adapters and MCP-HTTP clients); it must outlive the adapter/clients.
+// frontends display. `transport` is the shared live HttpClient (MagpieGateway
+// and MCP-HTTP clients); it must outlive the adapter/clients.
 struct ProviderBundle {
-  // Heap-owned so moving the bundle cannot invalidate the Model Runtime's
-  // transport reference.
-  std::unique_ptr<pike::ai::HttpTransport> transport{};
+  // Heap-owned so moving the bundle cannot invalidate the gateway's transport
+  // reference.
+  std::unique_ptr<pike::HttpClient> transport{};
   std::unique_ptr<pike::ai::ProviderAdapter> adapter{};
   std::string model{};
   std::string provider{};
@@ -91,22 +71,18 @@ struct ProviderBundle {
       std::string_view{provider} != "magpie")
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "PIKE_PROVIDER must be magpie or mock");
-  auto catalog = pike::ai::LoadMagpieCatalog(loop);
-  if (!catalog) return std::unexpected(catalog.error());
-  if (catalog->models.empty())
-    return pike::Fail(pike::ErrorCode::kNotFound,
-                      "Magpie has no chat models; add a provider in magpie");
-  if (!pike::ai::ResolveModel(*catalog, catalog->default_model))
-    return pike::Fail(pike::ErrorCode::kNotFound,
-                      "Model '" + catalog->default_model +
-                          "' is not available in magpie; run pike models");
-  auto adapter = BuildRuntimeAdapter(loop, bundle.transport, *catalog);
-  if (!adapter) return std::unexpected(adapter.error());
+  auto created_transport = pike::HttpClient::Create(loop);
+  if (!created_transport) return std::unexpected(created_transport.error());
+  bundle.transport =
+      std::make_unique<pike::HttpClient>(std::move(*created_transport));
+  auto gateway = pike::ai::MagpieGateway::Connect(loop, *bundle.transport);
+  if (!gateway) return std::unexpected(gateway.error());
   bundle.provider = "magpie";
-  bundle.model = std::string{(*adapter)->ActiveModel()};
-  for (const auto& model : (*adapter)->Models())
+  bundle.model = std::string{gateway->ActiveModel()};
+  for (const auto& model : gateway->Models())
     bundle.model_ids.push_back(model.id);
-  bundle.adapter = std::move(*adapter);
+  bundle.adapter =
+      std::make_unique<pike::ai::MagpieGateway>(std::move(*gateway));
   return bundle;
 }
 
@@ -142,7 +118,7 @@ struct McpClients {
 // URL when a server requires OAuth (frontends render it and keep running).
 template <typename OAuthPrompt>
 [[nodiscard]] inline pike::Result<McpClients> StartMcpServers(
-    pike::EventLoop& loop, std::unique_ptr<pike::ai::HttpTransport>& transport,
+    pike::EventLoop& loop, std::unique_ptr<pike::HttpClient>& transport,
     const pike::tools::McpConfig& config, OAuthPrompt on_oauth) {
   McpClients clients;
   for (const pike::tools::McpServerDefinition& server : config.servers) {
@@ -159,12 +135,11 @@ template <typename OAuthPrompt>
     // Streamable-HTTP servers share the provider transport so PIKE_TRACE
     // numbers all live transfers deterministically.
     if (!transport) {
-      auto created = pike::ai::HttpTransport::Create(loop);
+      auto created = pike::HttpClient::Create(loop);
       if (!created.has_value()) {
         return std::unexpected(created.error());
       }
-      transport =
-          std::make_unique<pike::ai::HttpTransport>(std::move(*created));
+      transport = std::make_unique<pike::HttpClient>(std::move(*created));
     }
     const std::string server_name = server.http.name;
     auto client = std::make_unique<pike::tools::McpHttpClient>(

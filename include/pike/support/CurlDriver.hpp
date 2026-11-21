@@ -1,9 +1,11 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -19,6 +21,19 @@ struct HttpHeader {
   std::string name{};
   std::string value{};
   bool operator==(const HttpHeader&) const = default;
+};
+
+// Case-insensitive lookup on HTTP header field names.
+[[nodiscard]] std::optional<std::string_view> FindHttpHeader(
+    std::span<const HttpHeader> headers, std::string_view name) noexcept;
+
+// Buffered outcome of one synchronous HTTP transfer (CurlDriver::Send or
+// HttpClient::Send).
+struct HttpResponse {
+  long http_status{0};
+  std::vector<HttpHeader> headers{};
+  std::string body{};
+  bool truncated{false};
 };
 
 // A single HTTP/SSE transfer driven to completion on the EventLoop.
@@ -81,6 +96,11 @@ class CurlDriver {
   // Starts a transfer. The returned OpId completes (see EventLoop::RunUntil)
   // after the terminal outcome has been delivered to on_complete.
   [[nodiscard]] Result<OpId> Start(HttpRequest request, Handlers handlers);
+
+  // Synchronous buffered transfer pumped on the reactor thread until
+  // completion or timeout. `max_response_bytes == 0` disables truncation.
+  [[nodiscard]] Result<HttpResponse> Send(HttpRequest request,
+                                          std::size_t max_response_bytes = 0);
 
   // Aborts an in-flight transfer: socket watches are removed, timers are
   // cancelled, and on_complete fires with kCancelled. Call from reactor

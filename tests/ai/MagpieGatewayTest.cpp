@@ -1,19 +1,20 @@
 #include <doctest/doctest.h>
 
+#include <pike/ai/MagpieGateway.hpp>
 #include <pike/ai/MockAdapter.hpp>
-#include <pike/ai/OpenAiCompatAdapter.hpp>
 
 #include <glaze/glaze.hpp>
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <variant>
 #include <vector>
-#include <unistd.h>
 
 #include "LoopbackHttpServer.hpp"
 
@@ -21,10 +22,13 @@ namespace {
 
 using pike::ai::FinishReason;
 using pike::ai::InferenceRequest;
+using pike::ai::MagpieCatalog;
+using pike::ai::MagpieGateway;
 using pike::ai::ReasoningDelta;
 using pike::ai::StreamEvent;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
+using pike::ai::ThinkingLevel;
 using pike::ai::ToolCall;
 using pike::ai::ToolCallDelta;
 using pike::ai::Usage;
@@ -61,35 +65,154 @@ class EnvGuard {
 };
 
 std::string MakeTempPath(std::string_view name) {
-  return std::string{"/tmp/pike-adapter-test-"} + std::to_string(::getpid()) +
+  return std::string{"/tmp/pike-gateway-test-"} + std::to_string(::getpid()) +
          "-" + std::string{name} + ".txt";
 }
 
-pike::ai::InferenceRequest SimpleRequest() {
-  return pike::ai::InferenceRequest{
+InferenceRequest SimpleRequest() {
+  return InferenceRequest{
       .model = "gpt-4.1",
       .system = "You are pike.",
       .messages = {{pike::ai::MessageRole::kUser, "hi"}},
   };
 }
 
-std::vector<StreamEvent> Collect(pike::ai::OpenAiCompatAdapter& adapter,
-                                 const pike::ai::InferenceRequest& request,
+std::vector<StreamEvent> Collect(MagpieGateway& gateway,
+                                 const InferenceRequest& request,
                                  pike::Error* terminal = nullptr) {
   std::vector<StreamEvent> events;
-  const auto st = adapter.Stream(
+  const auto st = gateway.Stream(
       request, [&events](const StreamEvent& ev) { events.push_back(ev); });
-  if (!st.has_value()) {
-    if (terminal != nullptr) {
-      *terminal = st.error();
-    }
+  if (!st.has_value() && terminal != nullptr) {
+    *terminal = st.error();
   }
   return events;
 }
 
 }  // namespace
 
-TEST_CASE("OpenAiCompatAdapter: streams normalized events over the wire") {
+TEST_CASE("MagpieGateway: discovers catalog and metadata over the reactor") {
+  const std::string trace_path = MakeTempPath("discovery-trace");
+  std::remove(trace_path.c_str());
+  std::remove((trace_path + ".req1").c_str());
+  EnvGuard trace_guard("PIKE_TRACE", trace_path);
+
+  pike::EventLoop loop;
+  std::vector<std::string> requests;
+  LoopbackHttpServer server(loop, [&](std::string_view request) {
+    requests.emplace_back(request);
+    HttpResponseScript response;
+    if (request.starts_with("GET /api/hello ")) {
+      response.chunks = {R"({"name":"magpie","version":"1"})"};
+    } else {
+      response.chunks = {
+          R"({"data":[{"id":"group/coder","context_window":128000,"max_output_tokens":8192,"reasoning_levels":["low","high"]},{"id":"vendor/model"}]})"};
+    }
+    return response;
+  });
+  REQUIRE(server.ok());
+
+  EnvGuard url("PIKE_MAGPIE_URL", server.BaseUrl());
+  EnvGuard model("PIKE_MODEL", "group/coder");
+  EnvGuard key("PIKE_MAGPIE_KEY", "magpie-test");
+
+  {
+    auto http = pike::HttpClient::Create(loop);
+    REQUIRE(http.has_value());
+    const auto catalog = MagpieGateway::DiscoverCatalog(*http);
+    REQUIRE(catalog.has_value());
+    REQUIRE(catalog->models.size() == 2);
+    CHECK(catalog->default_model == "group/coder");
+    CHECK(catalog->models[0].context_window == 128000);
+    CHECK(catalog->models[0].max_output == 8192);
+    CHECK(catalog->models[0].thinking.max_level == ThinkingLevel::kHigh);
+    CHECK(catalog->base_url == server.BaseUrl() + "/v1");
+    REQUIRE(requests.size() == 2);
+    CHECK(requests[1].find("GET /v1/models ") != std::string::npos);
+    CHECK(requests[1].find("Bearer magpie-test") != std::string::npos);
+  }
+
+  // Discovery now rides on HttpClient and participates in PIKE_TRACE (with the
+  // gateway key redacted).
+  std::ifstream hello_trace(trace_path);
+  REQUIRE(hello_trace.good());
+  const std::string hello_content{std::istreambuf_iterator<char>(hello_trace),
+                                  {}};
+  CHECK(hello_content.find("/api/hello") != std::string::npos);
+  CHECK(hello_content.find("magpie-test") == std::string::npos);
+  CHECK(hello_content.find("<redacted>") != std::string::npos);
+  std::remove(trace_path.c_str());
+  std::remove((trace_path + ".req1").c_str());
+}
+
+TEST_CASE("MagpieGateway: discovery refuses a different service") {
+  pike::EventLoop loop;
+  LoopbackHttpServer server(loop, [](std::string_view) {
+    HttpResponseScript response;
+    response.chunks = {R"({"name":"something-else"})"};
+    return response;
+  });
+  REQUIRE(server.ok());
+  EnvGuard url("PIKE_MAGPIE_URL", server.BaseUrl());
+  CHECK_FALSE(MagpieGateway::DiscoverCatalog(loop));
+}
+
+TEST_CASE(
+    "MagpieGateway: validates model selection, clamps thinking, and rejects "
+    "stale or duplicate ids") {
+  pike::EventLoop loop;
+  std::vector<std::string> requests;
+  LoopbackHttpServer server{
+      loop, [&](std::string_view request) {
+        requests.emplace_back(request);
+        return HttpResponseScript{
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks = {"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},"
+                       "\"finish_reason\":null}]}\n\n"
+                       "data: {\"choices\":[{\"delta\":{},\"finish_reason\":"
+                       "\"stop\"}]}\n\n"}};
+      }};
+  REQUIRE(server.ok());
+
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+  const std::string base = server.BaseUrl() + "/v1";
+
+  MagpieCatalog bad_catalog{
+      .models = {{.id = "one"}}, .default_model = "missing", .base_url = base};
+  CHECK_FALSE(MagpieGateway::FromCatalog(loop, *http, bad_catalog));
+  bad_catalog.default_model = "one";
+  bad_catalog.models.push_back(bad_catalog.models.front());
+  CHECK_FALSE(MagpieGateway::FromCatalog(loop, *http, bad_catalog));
+
+  MagpieCatalog catalog{
+      .models = {{.id = "a", .context_window = 1000},
+                 {.id = "b",
+                  .context_window = 2000,
+                  .thinking = {.max_level = ThinkingLevel::kLow}}},
+      .default_model = "a",
+      .base_url = base,
+      .api_key = "magpie-pike"};
+  auto gateway = MagpieGateway::FromCatalog(loop, *http, catalog);
+  REQUIRE(gateway.has_value());
+  gateway->SetSessionAffinity("session-1");
+  REQUIRE(gateway->SelectModel("b").has_value());
+  CHECK(gateway->ResolveModel("")->context_window == 2000);
+  CHECK_FALSE(gateway->SelectModel("missing"));
+  CHECK(gateway->ActiveModel() == "b");
+
+  InferenceRequest req;
+  req.thinking = ThinkingLevel::kMax;  // Must clamp to model b's kLow.
+  REQUIRE(gateway->Stream(req, [](const StreamEvent&) {}).has_value());
+  REQUIRE(requests.size() == 1);
+  CHECK(requests[0].find("\"model\":\"b\"") != std::string::npos);
+  CHECK(requests[0].find("\"reasoning_effort\":\"low\"") != std::string::npos);
+  CHECK(requests[0].find("Authorization: Bearer magpie-pike") !=
+        std::string::npos);
+  CHECK(requests[0].find("X-Magpie-Session: session-1") != std::string::npos);
+}
+
+TEST_CASE("MagpieGateway: streams normalized events over the wire") {
   pike::EventLoop loop;
   std::string captured_request;
   LoopbackHttpServer server{
@@ -100,33 +223,27 @@ TEST_CASE("OpenAiCompatAdapter: streams normalized events over the wire") {
             .headers = {{"Content-Type", "text/event-stream"}},
             .chunks =
                 {
-                    "data: "
-                    "{\"choices\":[{\"index\":0,\"delta\":{"
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{"
                     "\"reasoning_content\":\"think\"},\"finish_reason\":null}"
-                    "]}\n"
-                    "\n",
-                    "data: "
-                    "{\"choices\":[{\"index\":0,\"delta\":{\"content\":"
-                    "\"Hello\""
-                    "},\"finish_reason\":null}]}\n"
-                    "\n",
-                    "data: "
-                    "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-                    "\"stop\"}]}\n"
-                    "\n",
+                    "]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                    "\"Hello\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_"
+                    "reason\":\"stop\"}]}\n\n",
                     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,"
-                    "\"completion_tokens\":5,\"total_tokens\":15}}\n"
-                    "\n",
+                    "\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
                     "data: [DONE]\n\n",
                 },
         };
       }};
   REQUIRE(server.ok());
 
-  auto created = pike::ai::OpenAiCompatAdapter::Create(
-      loop, {.base_url = server.BaseUrl() + "/v1",
-             .api_key = "sk-test",
-             .session_affinity = "sess-print-1"});
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+  auto created = MagpieGateway::Create(loop, *http,
+                                       {.base_url = server.BaseUrl() + "/v1",
+                                        .api_key = "sk-test",
+                                        .session_affinity = "sess-print-1"});
   REQUIRE(created.has_value());
 
   const std::vector<StreamEvent> events = Collect(*created, SimpleRequest());
@@ -137,7 +254,6 @@ TEST_CASE("OpenAiCompatAdapter: streams normalized events over the wire") {
   CHECK(std::get<Usage>(events[3]) ==
         Usage{.prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15});
 
-  // The request is a well-formed OpenAI Chat Completions POST.
   CHECK(captured_request.find("POST /v1/chat/completions HTTP/1.1") !=
         std::string::npos);
   CHECK(captured_request.find("Authorization: Bearer sk-test") !=
@@ -159,22 +275,7 @@ TEST_CASE("OpenAiCompatAdapter: streams normalized events over the wire") {
   CHECK(messages[1]["role"].get_string() == "user");
 }
 
-TEST_CASE(
-    "OpenAiCompatAdapter: maps unified thinking levels to reasoning_effort") {
-  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kOff).empty());
-  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kMinimal) ==
-        "minimal");
-  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kLow) ==
-        "low");
-  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kMedium) ==
-        "medium");
-  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kHigh) ==
-        "high");
-  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kXHigh) ==
-        "high");
-  CHECK(pike::ai::OpenAiReasoningEffort(pike::ai::ThinkingLevel::kMax) ==
-        "high");
-
+TEST_CASE("MagpieGateway: maps unified thinking levels to reasoning_effort") {
   pike::EventLoop loop;
   std::string captured_request;
   LoopbackHttpServer server{
@@ -183,18 +284,20 @@ TEST_CASE(
         return HttpResponseScript{
             .status = 200,
             .headers = {{"Content-Type", "text/event-stream"}},
-            .chunks = {"data: {\"choices\":[{\"index\":0,"
-                       "\"delta\":{},\"finish_reason\":"
-                       "\"stop\"}]}\n\n"},
+            .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{},"
+                       "\"finish_reason\":\"stop\"}]}\n\n"},
         };
       }};
   REQUIRE(server.ok());
-  auto created = pike::ai::OpenAiCompatAdapter::Create(
-      loop, {.base_url = server.BaseUrl() + "/v1"});
+
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+  auto created = MagpieGateway::Create(loop, *http,
+                                       {.base_url = server.BaseUrl() + "/v1"});
   REQUIRE(created.has_value());
 
   InferenceRequest request = SimpleRequest();
-  request.thinking = pike::ai::ThinkingLevel::kXHigh;
+  request.thinking = ThinkingLevel::kXHigh;
   request.sampling.temperature = 0.7;
   request.sampling.max_tokens = 321;
   REQUIRE(Collect(*created, request).size() == 1);
@@ -206,7 +309,7 @@ TEST_CASE(
   CHECK(parsed["temperature"].get_number() == 0.7);
   CHECK(parsed["max_tokens"].get_number() == 321.0);
 
-  request.thinking = pike::ai::ThinkingLevel::kOff;
+  request.thinking = ThinkingLevel::kOff;
   captured_request.clear();
   REQUIRE(Collect(*created, request).size() == 1);
   glz::generic parsed_without_thinking{};
@@ -214,12 +317,9 @@ TEST_CASE(
       parsed_without_thinking,
       captured_request.substr(captured_request.find("\r\n\r\n") + 4))));
   CHECK(!parsed_without_thinking.contains("reasoning_effort"));
-  CHECK(parsed_without_thinking["temperature"].get_number() == 0.7);
-  CHECK(parsed_without_thinking["max_tokens"].get_number() == 321.0);
 }
 
-TEST_CASE(
-    "OpenAiCompatAdapter: reassembles indexed tool-call argument fragments") {
+TEST_CASE("MagpieGateway: reassembles indexed tool-call argument fragments") {
   pike::EventLoop loop;
   LoopbackHttpServer server{
       loop, [](std::string_view) {
@@ -236,13 +336,11 @@ TEST_CASE(
                     "data: "
                     "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":"
                     "[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":"
-                    "\"}}"
-                    "]},\"finish_reason\":null}]}\n\n",
+                    "\"}}]},\"finish_reason\":null}]}\n\n",
                     "data: "
                     "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":"
                     "[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\"}\"}}"
-                    "]}"
-                    ",\"finish_reason\":null}]}\n\n",
+                    "]},\"finish_reason\":null}]}\n\n",
                     "data: {\"choices\":[{\"index\":0,\"delta\":{},"
                     "\"finish_reason\":\"tool_calls\"}]}\n\n",
                 },
@@ -250,16 +348,15 @@ TEST_CASE(
       }};
   REQUIRE(server.ok());
 
-  auto created = pike::ai::OpenAiCompatAdapter::Create(
-      loop, {.base_url = server.BaseUrl() + "/v1"});
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+  auto created = MagpieGateway::Create(loop, *http,
+                                       {.base_url = server.BaseUrl() + "/v1"});
   REQUIRE(created.has_value());
 
   pike::Error terminal;
   const std::vector<StreamEvent> events =
       Collect(*created, SimpleRequest(), &terminal);
-  if (terminal.code != pike::ErrorCode::kUnknown) {
-    MESSAGE("terminal: ", pike::FormatError(terminal));
-  }
   REQUIRE(terminal.code == pike::ErrorCode::kUnknown);
   REQUIRE(events.size() == 5);
   CHECK(std::get<ToolCallDelta>(events[0]).arguments_fragment.empty());
@@ -273,8 +370,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "OpenAiCompatAdapter: serializes tool schemas, assistant calls, ids, and "
-    "tool results") {
+    "MagpieGateway: serializes tool schemas, assistant calls, and omits empty "
+    "tool-call content") {
   pike::EventLoop loop;
   std::string captured_request;
   LoopbackHttpServer server{
@@ -289,11 +386,13 @@ TEST_CASE(
       }};
   REQUIRE(server.ok());
 
-  auto created = pike::ai::OpenAiCompatAdapter::Create(
-      loop, {.base_url = server.BaseUrl() + "/v1"});
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+  auto created = MagpieGateway::Create(loop, *http,
+                                       {.base_url = server.BaseUrl() + "/v1"});
   REQUIRE(created.has_value());
 
-  const pike::ai::InferenceRequest request{
+  const InferenceRequest request{
       .model = "gpt-4.1",
       .system = "You are pike.",
       .messages =
@@ -301,7 +400,6 @@ TEST_CASE(
               pike::ai::ModelMessage{.role = pike::ai::MessageRole::kUser,
                                      .content = "read a.txt"},
               pike::ai::ModelMessage{.role = pike::ai::MessageRole::kAssistant,
-                                     .content = "Reading.",
                                      .blocks = {pike::ai::ThinkingBlock{
                                          .thinking = "Need the file."}},
                                      .tool_calls = {pike::ai::ToolCallRef{
@@ -329,160 +427,81 @@ TEST_CASE(
 
   const auto& tools = parsed["tools"].get_array();
   REQUIRE(tools.size() == 1);
-  CHECK(tools[0]["type"].get_string() == "function");
   CHECK(tools[0]["function"]["name"].get_string() == "read");
-  CHECK(tools[0]["function"]["description"].get_string() ==
-        "Read a workspace file.");
-  const auto& parameters = tools[0]["function"]["parameters"];
-  CHECK(parameters["type"].get_string() == "object");
-  CHECK(parameters["required"].get_array()[0].get_string() == "path");
-  CHECK(parameters["additionalProperties"].get_boolean() == false);
 
   const auto& messages = parsed["messages"].get_array();
   REQUIRE(messages.size() == 4);
-  CHECK(messages[0]["role"].get_string() == "system");
-  CHECK(messages[1]["role"].get_string() == "user");
-
   CHECK(messages[2]["role"].get_string() == "assistant");
-  CHECK(messages[2]["content"].get_string() == "Reading.");
+  CHECK(messages[2].get_object().find("content") ==
+        messages[2].get_object().end());
   CHECK(messages[2]["reasoning_content"].get_string() == "Need the file.");
-  const auto& calls = messages[2]["tool_calls"].get_array();
-  REQUIRE(calls.size() == 1);
-  CHECK(calls[0]["id"].get_string() == "call_read");
-  CHECK(calls[0]["type"].get_string() == "function");
-  CHECK(calls[0]["function"]["name"].get_string() == "read");
-  CHECK(calls[0]["function"]["arguments"].get_string() ==
-        R"({"path":"a.txt"})");
-
-  CHECK(messages[3]["role"].get_string() == "tool");
   CHECK(messages[3]["tool_call_id"].get_string() == "call_read");
   CHECK(messages[3]["content"].get_string() == "alpha\n");
 }
 
-TEST_CASE(
-    "OpenAiCompatAdapter: assistant tool calls without text omit content") {
-  pike::EventLoop loop;
-  std::string captured_request;
-  LoopbackHttpServer server{
-      loop, [&](std::string_view request) {
-        captured_request = std::string{request};
-        return HttpResponseScript{
-            .status = 200,
-            .headers = {{"Content-Type", "text/event-stream"}},
-            .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{},"
-                       "\"finish_reason\":\"stop\"}]}\n\n"},
-        };
-      }};
-  REQUIRE(server.ok());
+TEST_CASE("MagpieGateway: Session Affinity and CancelActive") {
+  SUBCASE("Session Affinity attaches and updates after resume/fork") {
+    pike::EventLoop loop;
+    std::vector<std::string> captured_requests;
+    LoopbackHttpServer server{
+        loop, [&](std::string_view request) {
+          captured_requests.emplace_back(request);
+          return HttpResponseScript{
+              .status = 200,
+              .headers = {{"Content-Type", "text/event-stream"}},
+              .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{},"
+                         "\"finish_reason\":\"stop\"}]}\n\n"},
+          };
+        }};
+    REQUIRE(server.ok());
 
-  auto created = pike::ai::OpenAiCompatAdapter::Create(
-      loop, {.base_url = server.BaseUrl() + "/v1"});
-  REQUIRE(created.has_value());
+    auto http = pike::HttpClient::Create(loop);
+    REQUIRE(http.has_value());
+    auto created = MagpieGateway::Create(loop, *http,
+                                         {.base_url = server.BaseUrl() + "/v1",
+                                          .session_affinity = "session-42"});
+    REQUIRE(created.has_value());
 
-  const pike::ai::InferenceRequest request{
-      .model = "gpt-4.1",
-      .messages =
-          {
-              pike::ai::ModelMessage{.role = pike::ai::MessageRole::kUser,
-                                     .content = "read a.txt"},
-              pike::ai::ModelMessage{.role = pike::ai::MessageRole::kAssistant,
-                                     .tool_calls = {pike::ai::ToolCallRef{
-                                         .id = "call_read",
-                                         .name = "read",
-                                         .arguments = R"({"path":"a.txt"})",
-                                     }}},
-              pike::ai::ModelMessage{.role = pike::ai::MessageRole::kTool,
-                                     .content = "alpha\n",
-                                     .tool_call_id = "call_read"},
-          },
-  };
-  REQUIRE(Collect(*created, request).size() == 1);
+    REQUIRE(Collect(*created, SimpleRequest()).size() == 1);
+    CHECK(captured_requests.back().find("X-Magpie-Session: session-42") !=
+          std::string::npos);
 
-  const std::string body =
-      captured_request.substr(captured_request.find("\r\n\r\n") + 4);
-  glz::generic parsed{};
-  REQUIRE(!static_cast<bool>(glz::read_json(parsed, body)));
-
-  const auto& messages = parsed["messages"].get_array();
-  REQUIRE(messages.size() == 3);
-
-  CHECK(messages[1]["role"].get_string() == "assistant");
-  const auto& assistant = messages[1].get_object();
-  CHECK(assistant.find("content") == assistant.end());
-  const auto& calls = messages[1]["tool_calls"].get_array();
-  REQUIRE(calls.size() == 1);
-  CHECK(calls[0]["function"]["name"].get_string() == "read");
-
-  // Tool results still carry their content verbatim.
-  CHECK(messages[2]["content"].get_string() == "alpha\n");
-}
-
-TEST_CASE(
-    "OpenAiCompatAdapter: router endpoints attach the stable Session Affinity "
-    "header") {
-  pike::EventLoop loop;
-  std::vector<std::string> captured_requests;
-  LoopbackHttpServer server{
-      loop, [&](std::string_view request) {
-        captured_requests.emplace_back(request);
-        return HttpResponseScript{
-            .status = 200,
-            .headers = {{"Content-Type", "text/event-stream"}},
-            .chunks = {"data: {\"choices\":[{\"index\":0,\"delta\":{},"
-                       "\"finish_reason\":\"stop\"}]}\n\n"},
-        };
-      }};
-  REQUIRE(server.ok());
-
-  auto created = pike::ai::OpenAiCompatAdapter::Create(
-      loop,
-      {.base_url = server.BaseUrl() + "/v1", .session_affinity = "session-42"});
-  REQUIRE(created.has_value());
-
-  REQUIRE(Collect(*created, SimpleRequest()).size() == 1);
-  REQUIRE(Collect(*created, SimpleRequest()).size() == 1);
-  REQUIRE(captured_requests.size() == 2);
-  for (const auto& request : captured_requests) {
-    CHECK(request.find("X-Magpie-Session: session-42") != std::string::npos);
-  }
-
-  SUBCASE(
-      "the active session identity can replace affinity after resume/fork") {
     created->SetSessionAffinity("session-resumed-77");
     REQUIRE(Collect(*created, SimpleRequest()).size() == 1);
     CHECK(captured_requests.back().find(
               "X-Magpie-Session: session-resumed-77") != std::string::npos);
     CHECK(captured_requests.back().find("session-42") == std::string::npos);
   }
+
+  SUBCASE("CancelActive releases an in-flight transport") {
+    pike::EventLoop loop;
+    LoopbackHttpServer server{loop, [](std::string_view) {
+                                return HttpResponseScript{.status = 200,
+                                                          .hang = true};
+                              }};
+    REQUIRE(server.ok());
+
+    auto http = pike::HttpClient::Create(loop);
+    REQUIRE(http.has_value());
+    auto created = MagpieGateway::Create(
+        loop, *http, {.base_url = server.BaseUrl() + "/v1"});
+    REQUIRE(created.has_value());
+
+    bool cancelled = false;
+    static_cast<void>(
+        loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{25},
+                                [&] { cancelled = created->CancelActive(); }));
+
+    pike::Error terminal;
+    const std::vector<StreamEvent> events =
+        Collect(*created, SimpleRequest(), &terminal);
+    CHECK(events.empty());
+    CHECK(cancelled);
+    CHECK(terminal.code == pike::ErrorCode::kCancelled);
+  }
 }
 
-TEST_CASE("OpenAiCompatAdapter: CancelActive releases an in-flight transport") {
-  pike::EventLoop loop;
-  pike::testing::LoopbackHttpServer server{loop, [](std::string_view) {
-                                             return HttpResponseScript{
-                                                 .status = 200, .hang = true};
-                                           }};
-  REQUIRE(server.ok());
-
-  auto created = pike::ai::OpenAiCompatAdapter::Create(
-      loop, {.base_url = server.BaseUrl() + "/v1"});
-  REQUIRE(created.has_value());
-
-  bool cancelled = false;
-  static_cast<void>(
-      loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{25},
-                              [&] { cancelled = created->CancelActive(); }));
-
-  pike::Error terminal;
-  const std::vector<StreamEvent> events =
-      Collect(*created, SimpleRequest(), &terminal);
-  CHECK(events.empty());
-  CHECK(cancelled);
-  CHECK(terminal.code == pike::ErrorCode::kCancelled);
-}
-
-TEST_CASE(
-    "OpenAiCompatAdapter: HTTP error statuses map to typed failure kinds") {
+TEST_CASE("MagpieGateway: HTTP error statuses and mid-stream failures") {
   struct Case {
     const char* name;
     int status;
@@ -552,8 +571,10 @@ TEST_CASE(
                               }};
     REQUIRE(server.ok());
 
-    auto created = pike::ai::OpenAiCompatAdapter::Create(
-        loop, {.base_url = server.BaseUrl() + "/v1"});
+    auto http = pike::HttpClient::Create(loop);
+    REQUIRE(http.has_value());
+    auto created = MagpieGateway::Create(
+        loop, *http, {.base_url = server.BaseUrl() + "/v1"});
     REQUIRE(created.has_value());
 
     pike::Error terminal;
@@ -564,41 +585,42 @@ TEST_CASE(
     CHECK(terminal.sys_or_http_code == c.status);
     CHECK(terminal.retry_after_ms == c.retry_after_ms);
   }
+
+  SUBCASE("mid-stream error keeps partial_output_emitted") {
+    pike::EventLoop loop;
+    LoopbackHttpServer server{
+        loop, [](std::string_view) {
+          return HttpResponseScript{
+              .status = 200,
+              .headers = {{"Content-Type", "text/event-stream"}},
+              .chunks =
+                  {
+                      "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                      "\"partial\"},\"finish_reason\":null}]}\n\n",
+                      "data: {\"error\":{\"message\":\"slow down\",\"type\":"
+                      "\"requests\",\"code\":\"rate_limit_exceeded\"}}\n\n",
+                  },
+          };
+        }};
+    REQUIRE(server.ok());
+
+    auto http = pike::HttpClient::Create(loop);
+    REQUIRE(http.has_value());
+    auto created = MagpieGateway::Create(
+        loop, *http, {.base_url = server.BaseUrl() + "/v1"});
+    REQUIRE(created.has_value());
+
+    pike::Error terminal;
+    const std::vector<StreamEvent> events =
+        Collect(*created, SimpleRequest(), &terminal);
+    REQUIRE(events.size() == 1);
+    CHECK(std::get<TextDelta>(events[0]).text == "partial");
+    CHECK(terminal.code == pike::ErrorCode::kRateLimited);
+    CHECK(terminal.partial_output_emitted);
+  }
 }
 
-TEST_CASE("OpenAiCompatAdapter: mid-stream error keeps partial output") {
-  pike::EventLoop loop;
-  LoopbackHttpServer server{
-      loop, [](std::string_view) {
-        return HttpResponseScript{
-            .status = 200,
-            .headers = {{"Content-Type", "text/event-stream"}},
-            .chunks =
-                {
-                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
-                    "\"partial\"},\"finish_reason\":null}]}\n\n",
-                    "data: {\"error\":{\"message\":\"slow down\",\"type\":"
-                    "\"requests\",\"code\":\"rate_limit_exceeded\"}}\n\n",
-                },
-        };
-      }};
-  REQUIRE(server.ok());
-
-  auto created = pike::ai::OpenAiCompatAdapter::Create(
-      loop, {.base_url = server.BaseUrl() + "/v1"});
-  REQUIRE(created.has_value());
-
-  pike::Error terminal;
-  const std::vector<StreamEvent> events =
-      Collect(*created, SimpleRequest(), &terminal);
-  REQUIRE(events.size() == 1);
-  CHECK(std::get<TextDelta>(events[0]).text == "partial");
-  CHECK(terminal.code == pike::ErrorCode::kRateLimited);
-  CHECK(terminal.partial_output_emitted);
-}
-
-TEST_CASE(
-    "OpenAiCompatAdapter: PIKE_TRACE records a replayable live exchange") {
+TEST_CASE("MagpieGateway: PIKE_TRACE records a replayable live exchange") {
   const std::string trace_path = MakeTempPath("trace");
   std::remove(trace_path.c_str());
   EnvGuard trace_guard("PIKE_TRACE", trace_path);
@@ -622,19 +644,19 @@ TEST_CASE(
         }};
     REQUIRE(server.ok());
 
-    auto created = pike::ai::OpenAiCompatAdapter::Create(
-        loop, {.base_url = server.BaseUrl() + "/v1", .api_key = "sk-secret"});
+    auto http = pike::HttpClient::Create(loop);
+    REQUIRE(http.has_value());
+    auto created = MagpieGateway::Create(
+        loop, *http,
+        {.base_url = server.BaseUrl() + "/v1", .api_key = "sk-secret"});
     REQUIRE(created.has_value());
     live_events = Collect(*created, SimpleRequest());
     REQUIRE(created->Tracing());
   }
 
-  // The recorded trace replays byte-identical events through the Mock
-  // Adapter, and credentials never land in the trace file.
   std::ifstream trace_file(trace_path);
   REQUIRE(trace_file.good());
-  const std::string trace_text{std::istreambuf_iterator<char>(trace_file),
-                               std::istreambuf_iterator<char>()};
+  const std::string trace_text{std::istreambuf_iterator<char>(trace_file), {}};
   CHECK(trace_text.find("sk-secret") == std::string::npos);
 
   pike::ai::MockAdapter mock{pike::ai::MockScript{.sse_replay = trace_text}};

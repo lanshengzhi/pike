@@ -1090,13 +1090,6 @@ struct McpOAuthSession::Impl {
   }
 
   [[nodiscard]] Result<FormResponse> PostForm(std::string body) {
-    struct Transfer {
-      std::string body{};
-      long status{0};
-      bool done{false};
-      pike::Error error{};
-    } transfer;
-
     pike::HttpRequest request;
     request.method = "POST";
     request.url = config.token_endpoint;
@@ -1108,39 +1101,10 @@ struct McpOAuthSession::Impl {
     request.connect_timeout = config.token_timeout;
     request.total_timeout = config.token_timeout;
 
-    auto started = driver.Start(
-        std::move(request),
-        {.on_body =
-             [&transfer](std::string_view chunk) {
-               transfer.body.append(chunk);
-             },
-         .on_complete =
-             [&transfer](pike::OpId, const pike::HttpTransferResult& result) {
-               transfer.done = true;
-               transfer.status = result.http_status;
-               transfer.error = result.error;
-             }});
-    if (!started.has_value()) {
-      return std::unexpected(started.error());
-    }
-    const pike::OpId op = *started;
-    const Status pumped =
-        loop.RunUntil(op, pike::EventLoop::Now() + config.token_timeout +
-                              std::chrono::seconds{1});
-    if (!transfer.done) {
-      if (pumped.has_value() || pumped.error().code == ErrorCode::kTimeout) {
-        (void)driver.Cancel(op);
-        return Fail(ErrorCode::kTimeout, "OAuth token endpoint '" +
-                                             config.token_endpoint +
-                                             "' did not respond in time");
-      }
-      return std::unexpected(pumped.error());
-    }
-    if (transfer.error.code != ErrorCode::kUnknown) {
-      return std::unexpected(transfer.error);
-    }
-    return FormResponse{.status = transfer.status,
-                        .body = std::move(transfer.body)};
+    PIKE_ASSIGN_OR_RETURN(pike::HttpResponse response,
+                          driver.Send(std::move(request)));
+    return FormResponse{.status = response.http_status,
+                        .body = std::move(response.body)};
   }
 
   [[nodiscard]] Result<CredentialRecord> ParseTokenResponse(

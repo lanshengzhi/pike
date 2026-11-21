@@ -19,35 +19,16 @@ constexpr std::string_view kProtocolVersionHeader = "MCP-Protocol-Version";
 constexpr std::string_view kSessionHeader = "Mcp-Session-Id";
 constexpr std::string_view kProtocolVersion = "2025-06-18";
 
-char LowerAscii(char c) noexcept {
-  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-bool EqualsIgnoreCase(std::string_view left, std::string_view right) noexcept {
-  if (left.size() != right.size()) {
-    return false;
-  }
-  for (std::size_t i = 0; i < left.size(); ++i) {
-    if (LowerAscii(left[i]) != LowerAscii(right[i])) {
-      return false;
-    }
-  }
-  return true;
-}
-
-std::string HeaderValue(const std::vector<pike::HttpHeader>& headers,
+std::string HeaderValue(std::span<const pike::HttpHeader> headers,
                         std::string_view name) {
-  for (const pike::HttpHeader& header : headers) {
-    if (EqualsIgnoreCase(header.name, name)) {
-      return header.value;
-    }
-  }
-  return {};
+  const auto found = pike::FindHttpHeader(headers, name);
+  return found.has_value() ? std::string{*found} : std::string{};
 }
 
-bool IsEventStream(const std::vector<pike::HttpHeader>& headers) {
-  const std::string content_type = HeaderValue(headers, "content-type");
-  return content_type.find("text/event-stream") != std::string::npos;
+bool IsEventStream(std::span<const pike::HttpHeader> headers) {
+  const auto content_type = pike::FindHttpHeader(headers, "content-type");
+  return content_type.has_value() &&
+         content_type->find("text/event-stream") != std::string_view::npos;
 }
 
 std::string BodySnippet(std::string_view body) {
@@ -64,19 +45,11 @@ std::string BodySnippet(std::string_view body) {
 
 // Pure MCP Streamable-HTTP transport adapter: McpPeer owns the JSON-RPC
 // conversation and McpOAuthSession owns the OAuth lifecycle. This Impl handles
-// HTTP posting, Mcp-Session-Id / MCP-Protocol-Version headers, JSON/SSE reply
-// decoding, 404 session re-initialization, and session DELETE.
+// HTTP posting via pike::HttpClient, Mcp-Session-Id / MCP-Protocol-Version
+// headers, JSON/SSE reply decoding, 404 session re-initialization, and session
+// DELETE.
 struct McpHttpClient::Impl {
-  struct HttpResponse {
-    long status{0};
-    std::vector<pike::HttpHeader> headers{};
-    std::string body{};
-    bool truncated{false};
-    bool done{false};
-    pike::Error error{};
-  };
-
-  Impl(pike::EventLoop& loop_ref, pike::ai::HttpTransport& transport_ref,
+  Impl(pike::EventLoop& loop_ref, pike::HttpClient& transport_ref,
        McpOAuthSession::AuthorizationPresenter authorization_presenter)
       : loop(loop_ref),
         transport(transport_ref),
@@ -84,7 +57,7 @@ struct McpHttpClient::Impl {
 
   // ---- transport seam (what the peer cannot know) ----
 
-  [[nodiscard]] McpResult<HttpResponse> PostWithAuthRetry(
+  [[nodiscard]] McpResult<pike::HttpResponse> PostWithAuthRetry(
       std::string_view body, std::chrono::milliseconds timeout,
       bool with_session, bool with_protocol_version) {
     bool auth_retried = false;
@@ -102,7 +75,7 @@ struct McpHttpClient::Impl {
       if (!response.has_value()) {
         return std::unexpected(MapTransportError(response.error()));
       }
-      if (response->status == 401 || response->status == 403) {
+      if (response->http_status == 401 || response->http_status == 403) {
         if (oauth_session == nullptr) {
           return std::unexpected(peer.Error(
               McpErrorKind::kAuthRequired,
@@ -138,8 +111,8 @@ struct McpHttpClient::Impl {
       if (!response.has_value()) {
         return std::unexpected(std::move(response.error()));
       }
-      if (response->status == 404 && !session_id.empty() && !is_initialize &&
-          !session_retried) {
+      if (response->http_status == 404 && !session_id.empty() &&
+          !is_initialize && !session_retried) {
         // The server expired the session: drop the stale binding, run a fresh
         // initialize handshake, and retry this exchange once.
         session_id.clear();
@@ -179,16 +152,16 @@ struct McpHttpClient::Impl {
     if (!response.has_value()) {
       return std::unexpected(std::move(response.error()));
     }
-    if (response->status == 200 || response->status == 202 ||
-        response->status == 204) {
+    if (response->http_status == 200 || response->http_status == 202 ||
+        response->http_status == 204) {
       return {};
     }
     McpProtocolError error = peer.Error(
         McpErrorKind::kHttpError,
         "notifications/initialized returned HTTP " +
-            std::to_string(response->status) +
+            std::to_string(response->http_status) +
             (response->body.empty() ? "" : ": " + BodySnippet(response->body)));
-    error.http_status = response->status;
+    error.http_status = response->http_status;
     return std::unexpected(std::move(error));
   }
 
@@ -217,11 +190,10 @@ struct McpHttpClient::Impl {
     return peer.Error(kind, error.message);
   }
 
-  [[nodiscard]] Result<HttpResponse> Post(
+  [[nodiscard]] Result<pike::HttpResponse> Post(
       std::string_view body, std::chrono::milliseconds timeout,
       bool with_session, bool with_protocol_version,
       std::string_view authorization_header) {
-    HttpResponse exchange;
     pike::HttpRequest request;
     request.method = "POST";
     request.url = config.url;
@@ -246,78 +218,28 @@ struct McpHttpClient::Impl {
     request.body = std::string{body};
     request.connect_timeout = timeout;
     request.total_timeout = timeout;
-
-    auto started = transport.Start(
-        std::move(request),
-        {.on_headers =
-             [&exchange](long, std::span<const pike::HttpHeader> headers) {
-               exchange.headers.assign(headers.begin(), headers.end());
-             },
-         .on_body =
-             [&exchange,
-              max_bytes = config.max_response_bytes](std::string_view chunk) {
-               if (exchange.truncated) {
-                 return;
-               }
-               const std::size_t remaining =
-                   exchange.body.size() < max_bytes
-                       ? max_bytes - exchange.body.size()
-                       : 0;
-               if (chunk.size() > remaining) {
-                 exchange.truncated = true;
-                 exchange.body.append(chunk.substr(0, remaining));
-                 return;
-               }
-               exchange.body.append(chunk);
-             },
-         .on_complete =
-             [&exchange](pike::OpId, const pike::HttpTransferResult& result) {
-               exchange.status = result.http_status;
-               if (result.error.code != pike::ErrorCode::kUnknown) {
-                 exchange.error = result.error;
-               }
-               exchange.done = true;
-             }});
-    if (!started.has_value()) {
-      return std::unexpected(started.error());
-    }
-    const pike::OpId op = *started;
-    const pike::Status pumped = loop.RunUntil(
-        op, pike::EventLoop::Now() + timeout + std::chrono::seconds{1});
-    if (!exchange.done) {
-      (void)transport.Cancel(op);
-      if (!pumped.has_value() &&
-          pumped.error().code != pike::ErrorCode::kTimeout) {
-        return std::unexpected(pumped.error());
-      }
-      return Fail(pike::ErrorCode::kTimeout,
-                  "MCP server '" + config.name + "' did not respond in time");
-    }
-    if (exchange.error.code != pike::ErrorCode::kUnknown) {
-      return std::unexpected(exchange.error);
-    }
-    return exchange;
+    return transport.Send(std::move(request), config.max_response_bytes);
   }
 
   // Decodes one HTTP response body into the JSON-RPC frame that answers
   // request `id`: the terminal frame of an SSE stream or the whole body of an
   // application/json reply.
-  [[nodiscard]] McpResult<McpIncoming> DecodeReply(const HttpResponse& response,
-                                                   std::int64_t request_id,
-                                                   std::string_view method) {
-    if (response.status == 202) {
+  [[nodiscard]] McpResult<McpIncoming> DecodeReply(
+      const pike::HttpResponse& response, std::int64_t request_id,
+      std::string_view method) {
+    if (response.http_status == 202) {
       return std::unexpected(
           peer.Error(McpErrorKind::kProtocolError,
                      "server accepted '" + std::string{method} +
                          "' with HTTP 202 but returned no JSON-RPC response"));
     }
-    if (response.status < 200 || response.status >= 300) {
+    if (response.http_status < 200 || response.http_status >= 300) {
       McpProtocolError error = peer.Error(
           McpErrorKind::kHttpError,
           "MCP request '" + std::string{method} + "' returned HTTP " +
-              std::to_string(response.status) +
+              std::to_string(response.http_status) +
               (response.body.empty() ? "" : ": " + BodySnippet(response.body)));
-      error.http_status = response.status;
+      error.http_status = response.http_status;
       return std::unexpected(std::move(error));
     }
     if (response.truncated) {
@@ -395,22 +317,7 @@ struct McpHttpClient::Impl {
         std::min(config.request_timeout, std::chrono::milliseconds{5000});
     request.connect_timeout = timeout;
     request.total_timeout = timeout;
-    bool done = false;
-    auto started = transport.Start(
-        std::move(request),
-        {.on_complete = [&done](pike::OpId, const pike::HttpTransferResult&) {
-          done = true;
-        }});
-    if (!started.has_value()) {
-      return;
-    }
-    const pike::OpId op = *started;
-    if (!loop.RunUntil(
-                 op, pike::EventLoop::Now() + timeout + std::chrono::seconds{1})
-             .has_value() &&
-        !done) {
-      (void)transport.Cancel(op);
-    }
+    (void)transport.Send(std::move(request));
   }
 
   // A failed Start leaves the client unusable: the session is deleted best
@@ -501,7 +408,7 @@ struct McpHttpClient::Impl {
   }
 
   pike::EventLoop& loop;
-  pike::ai::HttpTransport& transport;
+  pike::HttpClient& transport;
   McpOAuthSession::AuthorizationPresenter presenter;
   McpHttpServerConfig config{};
   McpPeer peer{"", McpViolationPolicy::kTolerate};
@@ -514,7 +421,7 @@ struct McpHttpClient::Impl {
 };
 
 McpHttpClient::McpHttpClient(
-    pike::EventLoop& loop, pike::ai::HttpTransport& transport,
+    pike::EventLoop& loop, pike::HttpClient& transport,
     McpOAuthSession::AuthorizationPresenter authorization_presenter)
     : impl_(std::make_unique<Impl>(loop, transport,
                                    std::move(authorization_presenter))) {}

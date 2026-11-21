@@ -1,7 +1,7 @@
 #include <doctest/doctest.h>
 
-#include "pike/ai/HttpTransport.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/HttpClient.hpp"
 #include "pike/tools/McpHttpClient.hpp"
 #include "pike/tools/McpOAuth.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -103,7 +103,7 @@ TEST_CASE(
     "and session delete") {
   EventLoop loop;
   FakeMcpHttpServer server(loop);
-  auto transport = pike::ai::HttpTransport::Create(loop);
+  auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
 
   McpHttpClient client(loop, *transport);
@@ -172,7 +172,7 @@ TEST_CASE(
     config.mode = FakeMcpHttpServer::Mode::kSse;
     config.sse_chunk_size = chunk_size;
     FakeMcpHttpServer server(loop, config);
-    auto transport = pike::ai::HttpTransport::Create(loop);
+    auto transport = pike::HttpClient::Create(loop);
     REQUIRE(transport.has_value());
 
     McpHttpClient client(loop, *transport);
@@ -201,7 +201,7 @@ TEST_CASE(
   config.oauth = oauth;
   config.credential_store_path = credential_path;
 
-  auto transport = pike::ai::HttpTransport::Create(loop);
+  auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
   McpHttpClient authed(loop, *transport, [&](std::string_view url) {
     token_server.SetAuthorizationCode("code-http-1");
@@ -266,7 +266,7 @@ TEST_CASE(
   config.oauth = OAuthConfigFor(token_server);
   config.credential_store_path = credential_path;
 
-  auto transport = pike::ai::HttpTransport::Create(loop);
+  auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
   bool presenter_called = false;
   McpHttpClient client(loop, *transport,
@@ -314,7 +314,7 @@ TEST_CASE(
   config.oauth = OAuthConfigFor(token_server);
   config.credential_store_path = credential_path;
 
-  auto transport = pike::ai::HttpTransport::Create(loop);
+  auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
   McpHttpClient client(loop, *transport);
   REQUIRE(client.Start(config).has_value());
@@ -346,7 +346,7 @@ TEST_CASE(
   config.oauth = OAuthConfigFor(token_server);
   config.credential_store_path = credential_path;
 
-  auto transport = pike::ai::HttpTransport::Create(loop);
+  auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
   McpHttpClient client(loop, *transport);
   const auto started = client.Start(config);
@@ -367,7 +367,7 @@ TEST_CASE(
     "MCP HTTP client: an expired session 404 re-initializes and retries") {
   EventLoop loop;
   FakeMcpHttpServer server(loop);
-  auto transport = pike::ai::HttpTransport::Create(loop);
+  auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
   McpHttpClient client(loop, *transport);
   REQUIRE(client.Start(HttpConfig(server)).has_value());
@@ -388,7 +388,7 @@ TEST_CASE(
     "Pipeline") {
   EventLoop loop;
   FakeMcpHttpServer server(loop);
-  auto transport = pike::ai::HttpTransport::Create(loop);
+  auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
   McpHttpClient client(loop, *transport);
   REQUIRE(client.Start(HttpConfig(server)).has_value());
@@ -424,7 +424,7 @@ TEST_CASE(
   EventLoop loop;
   FakeMcpHttpServer server(loop);
   server.RequireBearer("required-token");
-  auto transport = pike::ai::HttpTransport::Create(loop);
+  auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
 
   // No OAuth config: initialize fails with 401 -> kAuthRequired. Regression
