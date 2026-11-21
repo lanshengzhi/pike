@@ -38,9 +38,9 @@ Pike targets full external behavioral and format parity with `pi` (`/home/lansy/
 
 ## Phased Migration Plan
 
-Phases are ordered by architectural dependency so each phase lands cleanly, keeps `./scripts/check.sh` green, and unlocks the next phase without throwaway code.
+Tracked under parent spec `#21` (`#22`–`#28`). Phases are ordered by architectural dependency so each phase lands cleanly, keeps `./scripts/check.sh` green, and unlocks the next phase without throwaway code.
 
-### Phase 1 — Reactor-Native Async Core and Uniform Cancellation ([ADR-0012](./adr/0012-reactor-native-async-core-and-scoped-nested-pump.md))
+### Phase 1 — Reactor-Native Async Core and Uniform Cancellation ([ADR-0012](./adr/0012-reactor-native-async-core-and-scoped-nested-pump.md), `#22`)
 
 **Why first:** Unblocks Codemode calling MCP tools (Phase 5), concurrent RPC commands during streaming (Phase 6), and deterministic cancellation across every operation.
 
@@ -49,7 +49,7 @@ Phases are ordered by architectural dependency so each phase lands cleanly, keep
 - Wire unified cancellation handles so `Interrupt` / `ToolPipeline::CancelActive()` immediately aborts gateway streams, `bash` subprocesses, QuickJS execution (including in-flight nested host calls), and direct MCP requests.
 - Add mechanical guard in `scripts/check_architecture_rules.py` banning `RunUntil` in `src/ai/`, `src/session/`, and `src/tools/` (except `CodemodeSandbox.cpp`).
 
-### Phase 2 — Local Model Gateway Contract Upgrade ([ADR-0011](./adr/0011-local-model-gateway-contract.md))
+### Phase 2 — Local Model Gateway Contract Upgrade ([ADR-0011](./adr/0011-local-model-gateway-contract.md), `#23`)
 
 **Why second:** Extends `pike_ai` types before JSONL v3 serialization (Phase 3) and multimodal tools/Codemode (Phase 5) depend on them.
 
@@ -60,7 +60,7 @@ Phases are ordered by architectural dependency so each phase lands cleanly, keep
 - Extend `ModelInfo` with display `name`, gateway `provider`/group, `input_modalities`, `reasoning_levels`, `context_window`, `max_output_tokens`, pricing/cache metadata, and optional non-LLM model entries (classifier/image).
 - Expand `MockAdapter` and `.sse` fixtures to cover multimodal requests, signature round-trips, `xhigh`/`max`, and cache/cost accounting offline.
 
-### Phase 3 — `pi` JSONL v3 Session Persistence ([ADR-0009](./adr/0009-pi-jsonl-v3-session-format.md))
+### Phase 3 — `pi` JSONL v3 Session Persistence ([ADR-0009](./adr/0009-pi-jsonl-v3-session-format.md), `#24`)
 
 **Why third:** Establishes the canonical session storage format and tree/entry model needed by `/tree`, `/fork`, `/clone`, `/name`, `/import`, `/export`, `codemode` `store()`, and RPC `sessionFile`.
 
@@ -70,9 +70,9 @@ Phases are ordered by architectural dependency so each phase lands cleanly, keep
 - Align session lifecycle commands and CLI flags: `-c/--continue`, `-r/--resume`, `--session <path|id>`, `--session-id <id>`, `--session-dir <dir>`, `--fork <path|id>`, `--no-session`, `-n/--name`, `/new`, `/resume`, `/name`, `/session`, `/tree`, `/fork`, `/clone`, `/import`, `/export` (HTML and JSONL).
 - Retire `pike_sqlite3` from `CMakeLists.txt`, `cmake/Dependencies.cmake`, `docs/module-dependencies.md`, `scripts/check_architecture_rules.py`, and [ADR-0002](./adr/0002-self-contained-dependencies-and-embedded-quickjs.md).
 
-### Phase 4 — Configuration, Project Trust, Context Files, and Resources ([ADR-0008](./adr/0008-pi-external-parity-and-runtime-boundaries.md))
+### Phase 4 — Configuration, Project Trust, Context Files, and Resources ([ADR-0008](./adr/0008-pi-external-parity-and-runtime-boundaries.md), `#25`)
 
-**Impact on open issue `#18`:** Issue `#18` was drafted against the pre-alignment XDG/snake_case/no-trust model and is superseded by this phase. Rewrite `#18` (or replace it with slices from this phase) before implementation.
+**Replaces closed `#18`:** Pre-alignment issue `#18` (XDG/snake_case/no-trust) was closed cleanly without historical carryover; this phase (`#25`) is the canonical spec.
 
 - Introduce a dedicated configuration/resource layer below `pike_session` (updated in `docs/module-dependencies.md` and `scripts/check_architecture_rules.py`) owning the single Agent Directory definition (`~/.pike/agent`, `PIKE_AGENT_DIR`) and `.pike/` project discovery.
 - Implement `pi`-compatible `settings.json` (camelCase schema, user + trusted project merge, unknown-key tolerance).
@@ -81,7 +81,7 @@ Phases are ordered by architectural dependency so each phase lands cleanly, keep
 - Implement **Skills** (`SKILL.md` discovery in `<agent-dir>/skills`, `.pike/skills`, `.agents/skills`, `--skill`, `-ns`/`--no-skills`) and **Prompt Templates** (`prompts/*.md`, `--prompt-template`, `-np`/`--no-prompt-templates`).
 - Wire `/reload` as a `SessionCommand` re-resolving settings, Context Files, Skills, Prompt Templates, MCP servers, keybindings, and themes, reflected in the Read Model.
 
-### Phase 5 — Built-In Tools, Codemode, and MCP Parity ([ADR-0008](./adr/0008-pi-external-parity-and-runtime-boundaries.md), [ADR-0012](./adr/0012-reactor-native-async-core-and-scoped-nested-pump.md))
+### Phase 5 — Built-In Tools, Codemode, and MCP Parity ([ADR-0008](./adr/0008-pi-external-parity-and-runtime-boundaries.md), [ADR-0012](./adr/0012-reactor-native-async-core-and-scoped-nested-pump.md), `#26`)
 
 - Retire default `workspace_root` confinement in `ToolPipeline::Authorize`; resolve relative paths against `cwd` and expand `~` while preserving regular-file checks.
 - Align built-in tools:
@@ -92,13 +92,13 @@ Phases are ordered by architectural dependency so each phase lands cleanly, keep
 - Migrate `mcp.json` to `pi`'s `{"mcpServers": {...}}` schema (camelCase, `${ENV}` expansion, user + trusted project merge including override-only entries), Tool Exposure (`codemode` default, `deferred`, `direct`, `hidden`), MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`), `--no-mcp`, `pike mcp <add|remove|list|login|logout>`, and `/mcp`.
 - Upgrade `codemode` to full `pi` parity: raw JavaScript source input with leading `// @options: {...}`, `tools.*` invoking both built-in and MCP tools concurrently via reactor-native ops, `text()`, `image()`, `console`, `store()`/`load()` persisted as `codemode-store` JSONL custom entries, `ALL_TOOLS` / `searchTools()` / `describeTool()` / `describeNamespace()`, `codemode.mode` (`on`/`only`) and `codemode.inlineBudget`, and optional `models.*` forwarding when the gateway exposes classifier/image models.
 
-### Phase 6 — Machine Modes (`--mode json` & `--mode rpc`) and Full CLI Parity ([ADR-0008](./adr/0008-pi-external-parity-and-runtime-boundaries.md), [ADR-0012](./adr/0012-reactor-native-async-core-and-scoped-nested-pump.md))
+### Phase 6 — Machine Modes (`--mode json` & `--mode rpc`) and Full CLI Parity ([ADR-0008](./adr/0008-pi-external-parity-and-runtime-boundaries.md), [ADR-0012](./adr/0012-reactor-native-async-core-and-scoped-nested-pump.md), `#27`)
 
 - Align remaining CLI flags and model selectors: `--model <pattern>[:<thinking>]`, `--models <patterns>`, `--list-models [search]`, `--thinking <level>`, `-p/--print`, `--mode text|json|rpc`, `--export <input> [output]`, `--offline`, `--verbose`, `@path` (text and images), and `--`; retire legacy `pike models` / `pike sessions` subcommands.
 - Implement `--mode json`: strict LF-delimited JSONL session header + `pi`-canonical lifecycle, message, tool execution, queue, and state events projected directly from `ReadModel` without breaking `ADR-0004` layering.
 - Implement `--mode rpc`: non-blocking stdin/stdout JSONL protocol on the single-threaded `EventLoop`, supporting `prompt` (with `images`), `steer`, `follow_up`, `abort`, `clear_queue`, `new_session`, `get_state`, `get_messages`, `set_model`, `cycle_model`, `set_thinking_level`, `cycle_thinking_level`, `compact`, `set_auto_compaction`, `set_steering_mode`, `set_follow_up_mode`, `bash`, `abort_bash`, `switch_session`, `fork`, `get_fork_messages`, `get_last_assistant_text`, `set_session_name`, `get_session_stats`, `get_commands`, and `export_html`.
 
-### Phase 7 — Line-Buffered Differential TUI, Themes, Keybindings, and Inline Images ([ADR-0010](./adr/0010-line-buffered-differential-terminal-renderer.md))
+### Phase 7 — Line-Buffered Differential TUI, Themes, Keybindings, and Inline Images ([ADR-0010](./adr/0010-line-buffered-differential-terminal-renderer.md), `#28`)
 
 - Replace `TerminalRenderer` / FTXUI in `pike_frontend_tui` with the exception-free line-buffered differential renderer (`utf8proc` + `md4c`, synchronized output `\x1b[?2026h/l`).
 - Implement both `--tui-mode fullscreen` (default alt-screen with scrollable viewport, scrollbar, mouse wheel, copy-on-select, exit output) and `--tui-mode regular` (main-screen scrollback with clear-and-replay on session/branch switch, `Ctrl+O`/`Ctrl+T`, and `SIGWINCH`).

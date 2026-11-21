@@ -39,6 +39,6 @@ Pike keeps its own directory and environment namespace so Pike and `pi` can coex
 ## Consequences
 
 - Legacy `pike` `0.1.0` dialects (XDG paths, `{"servers": [...]}` `mcp.json`, `bash.timeout_ms`, `/clear`, `/session` as picker, `pike models`/`pike sessions`) are retired in favor of `pi`-aligned interfaces as each roadmap slice lands.
-- Open issue `#18` (written against the pre-alignment XDG/snake_case/no-trust model) is superseded by this boundary and must be rewritten to match `pi` configuration, Project Trust, and resource discovery before implementation.
+- Pre-alignment issue `#18` (XDG/snake_case/no-trust) is closed as superseded and replaced cleanly by parent spec `#21` and Phase 4 (`#25`).
 - Built-in default tools align to `pi` (`read`, `bash`, `edit`, `write`), with `grep`, `find`, `ls` built in and `codemode` / `tool_search` opt-in via `--tools` / `defaultTools` or activated automatically when MCP Tool Exposure requires them.
 - `ToolPipeline` separates registered tools from the active model-declared set to support `--tools`, `--exclude-tools`, `--no-tools`, MCP Tool Exposure (`codemode`, `deferred`, `direct`, `hidden`), and `tool_search`.
