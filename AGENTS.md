@@ -21,11 +21,11 @@ Pike is a single-threaded C++23 coding-agent runtime designed for [Agentic Ergon
 ## Engineering Rules
 
 1. **No Exceptions / No RTTI:** All targets compile with `-fno-exceptions -fno-rtti`. Return `pike::Result<T>` or `pike::Status` and propagate with `PIKE_TRY` / `PIKE_ASSIGN_OR_RETURN`.
-2. **Header Hygiene:** Never include `<curl/curl.h>` or `<quickjs.h>` in public `.hpp` files. Keep heavy third-party headers confined to `.cpp` translation units.
+2. **Header Hygiene:** Keep third-party headers confined to `.cpp` translation units; public `.hpp` files may include only C++/POSIX standard headers, `pike/` headers, and explicitly allowlisted public types (enforced by `scripts/check_architecture_rules.py`).
 3. **Single-Threaded Determinism:** All I/O runs on the single-threaded `epoll` `EventLoop`. Never introduce worker thread pools, mutexes, or condition variables into `pike_support`, `pike_ai`, `pike_tools`, or `pike_session`.
 4. **Strict Layering:**
    - `pike_ai` knows nothing about `ConversationRecord`, branches, compaction, or `UserBash`.
-   - `pike_session` (Headless Core) knows nothing about `FTXUI` or terminal escape codes.
+   - `pike_session` (Headless Core) knows nothing about terminal UI libraries or terminal escape codes.
    - Frontends (`pike_frontend_cli`, `pike_frontend_tui`) communicate with `pike_session` solely via `SessionCommand` and `ReadModel` (`Base` + `Patch`).
 5. **Offline Deterministic Testing:** Drive unit and E2E tests via `MockAdapter` (`PIKE_PROVIDER=mock`) and recorded `.sse` fixtures—never require live API keys or external daemon processes in automated tests.
 6. **Agentic Ergonomics:** Follow the [standard](./docs/agents/agentic-ergonomics.md). New domain terms update `GLOSSARY.md`; hard-to-reverse decisions get an ADR; PR evidence covers all six dimensions. Never turn an emergent, cross-module property into a local coding-style rule.

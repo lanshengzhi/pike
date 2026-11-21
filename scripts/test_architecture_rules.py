@@ -28,19 +28,24 @@ def expect_fail(label, errors, expected_substr):
         failed = True
 
 
-# 1. Header hygiene (AGENTS.md rule 2)
+# 1. Header hygiene (AGENTS.md rule 2 — allowlist on include/)
 expect_pass(
-    "public header without third-party heavy headers",
+    "public header with stdlib, POSIX, pike, and allowlisted public third-party headers",
     rules.check_header_hygiene(
         "include/pike/support/CurlDriver.hpp",
-        '#pragma once\n// #include <curl/curl.h>\n#include <string>\n',
+        '#pragma once\n'
+        '// #include <curl/curl.h>\n'
+        '#include <string>\n'
+        '#include <sys/types.h>\n'
+        '#include <absl/container/inlined_vector.h>\n'
+        '#include "pike/support/Result.hpp"\n',
     ),
 )
 expect_pass(
     "cpp file may include private third-party header",
     rules.check_header_hygiene(
         "src/support/CurlDriver.cpp",
-        '#include <curl/curl.h>\n',
+        '#include <curl/curl.h>\n#include <utf8proc.h>\n',
     ),
 )
 expect_fail(
@@ -58,6 +63,14 @@ expect_fail(
         '#pragma once\n#include <quickjs.h>\n',
     ),
     "quickjs.h",
+)
+expect_fail(
+    "public header includes any unallowlisted third-party header (future deps)",
+    rules.check_header_hygiene(
+        "include/pike/tui/TuiApp.hpp",
+        '#pragma once\n#include <utf8proc.h>\n#include <glaze/glaze.hpp>\n',
+    ),
+    "utf8proc.h",
 )
 
 # 2. Single-threaded determinism (AGENTS.md rule 3)
@@ -275,6 +288,59 @@ expect_fail(
         'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
     ),
     "forbidden EventLoop::RunUntil",
+)
+
+# 6. Headless Core must not contain terminal escape sequences (AGENTS.md rule 4)
+expect_pass(
+    "frontend tui may emit terminal escape sequences",
+    rules.check_no_terminal_escapes(
+        "src/frontend/tui/TerminalRenderer.cpp",
+        'const char* sync = "\\x1b[?2026h";\n',
+    ),
+)
+expect_pass(
+    "comments in pike_session mentioning escape codes are allowed",
+    rules.check_no_terminal_escapes(
+        "src/session/ReadModel.cpp",
+        '// Never emit \\x1b[31m in pike_session\nconst char* ok = "plain";\n',
+    ),
+)
+expect_fail(
+    "pike_session rejects hex escape literal",
+    rules.check_no_terminal_escapes(
+        "src/session/ReadModel.cpp",
+        'const char* bad = "\\x1b[31mred\\x1b[0m";\n',
+    ),
+    "forbidden terminal escape sequence",
+)
+expect_fail(
+    "pike_session rejects octal escape literal",
+    rules.check_no_terminal_escapes(
+        "include/pike/session/ReadModel.hpp",
+        'constexpr const char* kBad = "\\033[0m";\n',
+    ),
+    "forbidden terminal escape sequence",
+)
+
+# 7. Markdown relative link verification
+expect_pass(
+    "valid relative links, external urls, anchors, and code blocks pass",
+    rules.check_markdown_links(
+        "AGENTS.md",
+        '[glossary](./GLOSSARY.md#language)\n'
+        '[ext](https://example.com/does-not-exist)\n'
+        '[anchor](#verification)\n'
+        '`[inline](./nope.md)`\n'
+        '```md\n[fenced](./also-nope.md)\n```\n',
+    ),
+)
+expect_fail(
+    "broken relative markdown link fails",
+    rules.check_markdown_links(
+        "AGENTS.md",
+        'See [missing](./docs/does-not-exist.md).\n',
+    ),
+    "broken relative link",
 )
 
 if failed:

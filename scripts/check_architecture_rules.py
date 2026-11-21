@@ -18,10 +18,56 @@ _CPP_NON_CODE = re.compile(
 _CPP_COMMENT = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/')
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
 
-FORBIDDEN_PUBLIC_HEADERS = frozenset({
-    'curl/curl.h',
-    'quickjs.h',
+# Public headers under include/ may only include pike/ headers, C++ standard
+# library headers (no '.' or '/'), standard C/POSIX system headers below, or an
+# explicitly allowlisted public third-party type header. Every other third-party
+# header (libcurl, quickjs, utf8proc, md4c, ftxui, glaze, etc.) stays in .cpp.
+ALLOWED_PUBLIC_THIRD_PARTY_HEADERS = frozenset({
+    'absl/container/inlined_vector.h',
 })
+
+ALLOWED_PUBLIC_SYSTEM_HEADERS = frozenset({
+    'arpa/inet.h',
+    'ctype.h',
+    'dirent.h',
+    'errno.h',
+    'fcntl.h',
+    'inttypes.h',
+    'limits.h',
+    'netinet/in.h',
+    'poll.h',
+    'pthread.h',
+    'signal.h',
+    'stdarg.h',
+    'stdbool.h',
+    'stddef.h',
+    'stdint.h',
+    'stdio.h',
+    'stdlib.h',
+    'string.h',
+    'sys/epoll.h',
+    'sys/ioctl.h',
+    'sys/socket.h',
+    'sys/stat.h',
+    'sys/types.h',
+    'sys/wait.h',
+    'termios.h',
+    'time.h',
+    'unistd.h',
+})
+
+TERMINAL_ESCAPE_RE = re.compile(
+    r'\\x1[bB]|\\033|\\u001[bB]|\\e[\[\]()78]|\x1b'
+)
+
+SESSION_NO_ESCAPE_PREFIXES = (
+    'src/session/',
+    'include/pike/session/',
+)
+
+_MD_FENCE_RE = re.compile(r'^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$', re.MULTILINE)
+_MD_INLINE_CODE_RE = re.compile(r'`[^`\n]+`')
+_MD_LINK_RE = re.compile(r'\[[^\]]*\]\(([^)\n]+)\)')
 
 FORBIDDEN_THREAD_HEADERS = frozenset({
     'thread',
@@ -162,17 +208,46 @@ def classify_layer(rel_path):
     return None
 
 
+def _is_allowed_public_include(inc):
+    if inc.startswith('pike/'):
+        return True
+    if inc in ALLOWED_PUBLIC_THIRD_PARTY_HEADERS:
+        return True
+    if inc in ALLOWED_PUBLIC_SYSTEM_HEADERS:
+        return True
+    # Extensionless, slashless headers are C++ standard library headers
+    # (<string>, <vector>, <cstdint>, <expected>, ...). Threading headers are
+    # separately blocked by check_single_threaded.
+    if '/' not in inc and '.' not in inc:
+        return True
+    return False
+
+
 def check_header_hygiene(rel_path, source):
     errors = []
     p = pathlib.PurePosixPath(rel_path)
     if not (p.parts and p.parts[0] == 'include' and p.suffix == '.hpp'):
         return errors
     for line_no, inc in iter_includes(source):
-        if inc in FORBIDDEN_PUBLIC_HEADERS:
+        if not _is_allowed_public_include(inc):
             errors.append(
-                f'{rel_path}:{line_no}: forbidden third-party header <{inc}> in public header '
-                f'(AGENTS.md rule 2; keep heavy third-party headers in .cpp files)'
+                f'{rel_path}:{line_no}: third-party header <{inc}> is not allowed in public header '
+                f'(AGENTS.md rule 2; keep third-party headers in .cpp files or allowlist explicitly)'
             )
+    return errors
+
+
+def check_no_terminal_escapes(rel_path, source):
+    errors = []
+    if not any(rel_path.startswith(prefix) for prefix in SESSION_NO_ESCAPE_PREFIXES):
+        return errors
+    cleaned = strip_comments(source)
+    for m in TERMINAL_ESCAPE_RE.finditer(cleaned):
+        line_no = cleaned.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden terminal escape sequence "{m.group(0)}" in Headless Core '
+            f'(AGENTS.md rule 4 / ADR-0004: pike_session knows nothing about terminal escape codes)'
+        )
     return errors
 
 
@@ -264,6 +339,41 @@ def check_source_file(rel_path, source):
     errors.extend(check_single_threaded(rel_path, source))
     errors.extend(check_source_layering(rel_path, source))
     errors.extend(check_no_run_until(rel_path, source))
+    errors.extend(check_no_terminal_escapes(rel_path, source))
+    return errors
+
+
+def check_markdown_links(rel_path, markdown_text, repo_root=ROOT):
+    """Verify relative file links in Markdown docs resolve to existing paths."""
+    errors = []
+    cleaned = _MD_FENCE_RE.sub(_preserve_newlines, markdown_text)
+    cleaned = _MD_INLINE_CODE_RE.sub(lambda m: ' ' * len(m.group(0)), cleaned)
+    base_dir = (repo_root / rel_path).parent
+    for m in _MD_LINK_RE.finditer(cleaned):
+        raw_target = m.group(1).strip()
+        if not raw_target:
+            continue
+        # Strip optional title: [text](path "title")
+        if raw_target.startswith('<') and '>' in raw_target:
+            target = raw_target[1:raw_target.index('>')].strip()
+        else:
+            target = raw_target.split()[0]
+        if (
+            not target
+            or target.startswith('#')
+            or re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:', target)
+        ):
+            continue
+        path_part = target.split('#', 1)[0].split('?', 1)[0]
+        if not path_part:
+            continue
+        resolved = (base_dir / path_part).resolve()
+        if not resolved.exists():
+            line_no = cleaned.count('\n', 0, m.start()) + 1
+            errors.append(
+                f'{rel_path}:{line_no}: broken relative link "{target}" '
+                f'(target does not exist)'
+            )
     return errors
 
 
@@ -437,11 +547,27 @@ def main():
         )
     )
 
+    markdown_paths = [
+        p for p in (ROOT / 'AGENTS.md', ROOT / 'README.md', ROOT / 'GLOSSARY.md')
+        if p.exists()
+    ] + sorted((ROOT / 'docs').rglob('*.md'))
+    for md_path in markdown_paths:
+        rel_md = md_path.relative_to(ROOT).as_posix()
+        try:
+            md_text = md_path.read_text(encoding='utf-8')
+        except (OSError, UnicodeError) as exc:
+            errors.append(f'{rel_md}: {exc}')
+            continue
+        errors.extend(check_markdown_links(rel_md, md_text, ROOT))
+
     if errors:
         for err in errors:
             print(err, file=sys.stderr)
         return 1
-    print(f'PASS: architecture rules ({len(source_paths)} source files + module dependency table)')
+    print(
+        f'PASS: architecture rules ({len(source_paths)} source files + '
+        f'module dependency table + {len(markdown_paths)} markdown docs)'
+    )
     return 0
 
 
