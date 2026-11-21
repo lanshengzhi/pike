@@ -1,6 +1,6 @@
 # Cancellation as a First-Class Terminal Outcome
 
-Status: accepted
+Status: accepted (on-disk journal encoding superseded by [ADR-0009](./0009-pi-jsonl-v3-session-format.md); contract-layer `RunOutcome`, `PiStopReason`, recovery, in-flight tool, and frontend rules remain binding)
 
 Pike's external behavior must remain a subset of pi's (`/home/lansy/Work/github/pi`). pi models an
 interrupted run as a distinct terminal outcome — `aborted`, a peer of `error` — while pike encoded

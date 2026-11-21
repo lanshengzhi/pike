@@ -18,9 +18,35 @@ _Avoid_: agent-friendly, LLM-friendly, developer experience
 The conversation, tool orchestration, and session-state capability independent of any user interface or terminal presentation.
 _Avoid_: UI-driven runtime, mixed controller-view engine, owner facade
 
-**Main-Screen Scrollback Flow**:
-The interactive terminal presentation model in which finalized conversation blocks are permanently committed to native terminal scrollback while only the active bottom region is redrawn in place.
-_Avoid_: Full-screen viewport redraw, alt-screen history buffer
+**Fullscreen Mode**:
+The default interactive terminal presentation mode using the alternate screen buffer with a scrollable transcript viewport, overlays, and exit transcript output.
+_Avoid_: Alt-screen hack, fixed-viewport UI
+
+**Main-Screen Mode**:
+The interactive terminal presentation mode on the primary screen where finalized output flows into native terminal scrollback, with state-driven clear-and-replay on session switches, visibility toggles, and resize.
+_Avoid_: Permanent immutable scrollback, append-only terminal
+
+### Configuration, Trust, and Resources
+
+**Agent Directory**:
+The user-scoped configuration and state directory holding global settings, keybindings, themes, skills, prompt templates, MCP server declarations, project trust decisions, and saved sessions.
+_Avoid_: XDG config dir, dotfile folder
+
+**Context File**:
+A Markdown instruction file discovered from the Agent Directory and workspace ancestor directories to guide the agent in the system prompt.
+_Avoid_: Instruction doc, repo rules file
+
+**Project Trust**:
+The operator's saved or per-run authorization deciding whether a working directory's local configuration and resources may load at startup.
+_Avoid_: Workspace sandbox, tool approval prompt
+
+**Skill**:
+A named capability bundle of instructions and optional supporting files whose summary is advertised in the system prompt and whose full instructions are loaded on demand.
+_Avoid_: Plugin, extension module
+
+**Prompt Template**:
+A reusable Markdown prompt exposed as a slash command that expands with positional arguments when invoked.
+_Avoid_: Macro, canned message
 
 ### Conversation, Context, and Inference
 
@@ -89,6 +115,10 @@ _Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
 **Tool Schema**:
 The model-facing declaration of a tool's name, description, and argument shape, carried in every Inference Request; a built-in tool's schema is derived from its Wire Struct, and a remote server's is taken as received.
 _Avoid_: Function signature, JSON blob, tool descriptor
+
+**Tool Exposure**:
+The visibility policy governing whether a registered tool is declared directly to the model, callable only through Codemode, deferred until discovered via tool search, or hidden.
+_Avoid_: Tool filter, MCP visibility
 
 **Wire Struct**:
 The single declarative source of a built-in tool's argument surface, from which both the accepted keys and the published Tool Schema derive; a key may parse without being published, so acceptance can be a strict superset of advertisement for legacy compatibility, never the reverse.
