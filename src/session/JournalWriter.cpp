@@ -2,6 +2,8 @@
 
 #include "ContextWindow.hpp"
 #include "GeneratedId.hpp"
+#include "pike/config/AgentPaths.hpp"
+#include "pike/config/Settings.hpp"
 #include "pike/session/ConversationHistory.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 
@@ -2033,16 +2035,7 @@ std::string RenderHtmlDocument(const SessionHeader& header,
 // ---- SessionDirectory public API -----------------------------------------
 
 Result<std::string> DefaultAgentDir() {
-  if (const char* env = std::getenv("PIKE_AGENT_DIR");
-      env != nullptr && env[0] != '\0') {
-    return NormalizePath(env);
-  }
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && home[0] != '\0') {
-    return NormalizePath(std::string{home} + "/.pike/agent");
-  }
-  return Fail(ErrorCode::kInvalidArgument,
-              "cannot resolve Agent Directory: set PIKE_AGENT_DIR or HOME");
+  return pike::config::DefaultAgentDir();
 }
 
 std::string EncodeSessionCwd(std::string_view cwd) {
@@ -2097,11 +2090,21 @@ Result<std::string> DefaultSessionDirForCwd(std::string_view cwd,
 Result<std::string> ResolveSessionDir(std::string_view explicit_session_dir,
                                       std::string_view cwd) {
   if (!explicit_session_dir.empty()) {
-    return NormalizePath(explicit_session_dir);
+    return NormalizePath(pike::config::ExpandTilde(explicit_session_dir));
   }
   if (const char* env = std::getenv("PIKE_SESSION_DIR");
       env != nullptr && env[0] != '\0') {
-    return NormalizePath(env);
+    return NormalizePath(pike::config::ExpandTilde(env));
+  }
+  if (const auto agent_dir = pike::config::DefaultAgentDir();
+      agent_dir.has_value()) {
+    const std::string resolved_cwd =
+        cwd.empty() ? CurrentWorkingDirectory() : NormalizePath(cwd);
+    if (const auto pre_dir =
+            pike::config::ReadPreTrustSessionDir(resolved_cwd, *agent_dir);
+        pre_dir.has_value() && !pre_dir->empty()) {
+      return NormalizePath(*pre_dir);
+    }
   }
   return DefaultSessionDirForCwd(cwd);
 }

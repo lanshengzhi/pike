@@ -196,6 +196,64 @@ std::string ResultMessage(const pike::Error& error) {
   return std::string{pike::ErrorCodeName(error.code)} + ": " + error.message;
 }
 
+std::optional<pike::session::ProjectTrustAction> ParseProjectTrustAction(
+    std::string_view arg) {
+  if (arg == "approve" || arg == "trust" || arg == "yes") {
+    return pike::session::ProjectTrustAction::kTrust;
+  }
+  if (arg == "parent") {
+    return pike::session::ProjectTrustAction::kTrustParent;
+  }
+  if (arg == "session") {
+    return pike::session::ProjectTrustAction::kTrustSessionOnly;
+  }
+  if (arg == "deny" || arg == "untrust" || arg == "no") {
+    return pike::session::ProjectTrustAction::kUntrust;
+  }
+  if (arg == "deny-session") {
+    return pike::session::ProjectTrustAction::kUntrustSessionOnly;
+  }
+  if (arg == "clear" || arg == "reset") {
+    return pike::session::ProjectTrustAction::kClear;
+  }
+  return std::nullopt;
+}
+
+std::optional<pike::config::ProjectTrustOption> PromptProjectTrustOnTty(
+    std::string_view cwd,
+    const std::vector<pike::config::ProjectTrustOption>& options) {
+  if (options.empty()) {
+    return std::nullopt;
+  }
+  std::fprintf(
+      stderr,
+      "Project %.*s contains project-local configuration or resources.\n"
+      "Trust this project?\n",
+      static_cast<int>(cwd.size()), cwd.data());
+  for (std::size_t i = 0; i < options.size(); ++i) {
+    std::fprintf(stderr, "  %zu) %s\n", i + 1, options[i].label.c_str());
+  }
+  std::fprintf(stderr, "Select [1-%zu] (Ctrl+D to decline): ", options.size());
+  std::fflush(stderr);
+
+  char line[64];
+  if (std::fgets(line, sizeof(line), stdin) == nullptr) {
+    std::fprintf(stderr, "\n");
+    return std::nullopt;
+  }
+  const std::string trimmed = TrimAscii(line);
+  if (trimmed.empty()) {
+    return std::nullopt;
+  }
+  char* end = nullptr;
+  const unsigned long choice = std::strtoul(trimmed.c_str(), &end, 10);
+  if (end == trimmed.c_str() || *end != '\0' || choice < 1 ||
+      choice > options.size()) {
+    return std::nullopt;
+  }
+  return options[static_cast<std::size_t>(choice - 1)];
+}
+
 // ---- TUI state machine --------------------------------------------------
 
 // SIGWINCH via signalfd keeps resize handling on the same epoll reactor
@@ -314,6 +372,7 @@ class TuiApp {
     kSession,
     kTree,
     kFork,
+    kTrust,
     kComplete,
   };
 
@@ -438,6 +497,17 @@ class TuiApp {
                                               pike::session::SessionExported>) {
             status_message_ =
                 "exported " + payload.format + ": " + payload.output_path;
+          } else if constexpr (std::is_same_v<
+                                   T, pike::session::ResourcesReloaded>) {
+            status_message_ =
+                "reloaded resources (trust=" +
+                std::string{payload.resources.project_trusted ? "trusted"
+                                                              : "untrusted"} +
+                ", context=" +
+                std::to_string(payload.resources.context_files.size()) +
+                ", skills=" + std::to_string(payload.resources.skills.size()) +
+                ", prompts=" +
+                std::to_string(payload.resources.prompt_templates.size()) + ")";
           } else if constexpr (std::is_same_v<T,
                                               pike::session::SessionClosed>) {
             status_message_ = "session closed";
@@ -669,7 +739,9 @@ class TuiApp {
         std::max(1, rows - 2 - (editor_lines - 1) - completion_rows);
 
     Elements region;
-    if (overlay_ == Overlay::kModel || overlay_ == Overlay::kSession) {
+    if (overlay_ == Overlay::kModel || overlay_ == Overlay::kSession ||
+        overlay_ == Overlay::kTree || overlay_ == Overlay::kFork ||
+        overlay_ == Overlay::kTrust) {
       region.push_back(SelectorElement(std::max(1, rows - 2)));
       region.push_back(ftxui::text("") | ftxui::dim);
     } else {
@@ -726,6 +798,11 @@ class TuiApp {
       title = "Session tree";
     } else if (overlay_ == Overlay::kFork) {
       title = "Fork from message";
+    } else if (overlay_ == Overlay::kTrust) {
+      title = "Project trust (" +
+              std::string{base_.resources.project_trusted ? "trusted"
+                                                          : "untrusted"} +
+              ")";
     }
     selector.push_back(ftxui::hbox({
         ftxui::text(title) | ftxui::bold,
@@ -1108,7 +1185,8 @@ class TuiApp {
   // expanded into its children.
   void RefreshCompletion(bool allow_exact) {
     if (overlay_ == Overlay::kModel || overlay_ == Overlay::kSession ||
-        overlay_ == Overlay::kTree || overlay_ == Overlay::kFork) {
+        overlay_ == Overlay::kTree || overlay_ == Overlay::kFork ||
+        overlay_ == Overlay::kTrust) {
       return;
     }
     const std::optional<CompletionRequest> request =
@@ -1123,6 +1201,31 @@ class TuiApp {
             : CompleteFilePaths(request->token,
                                 std::string{runtime_.WorkspaceRoot()},
                                 completion_limits_);
+    if (request->kind == CompletionRequest::Kind::kSlashCommand) {
+      for (const pike::session::ReadPromptTemplate& tmpl :
+           base_.resources.prompt_templates) {
+        const std::string cmd = "/" + tmpl.name;
+        if (cmd.starts_with(request->token)) {
+          items.push_back(CompletionItem{
+              .label = cmd + "  " + tmpl.description,
+              .insert = cmd,
+              .directory = false,
+          });
+        }
+      }
+      if (base_.resources.enable_skill_commands) {
+        for (const pike::session::ReadSkill& skill : base_.resources.skills) {
+          const std::string cmd = "/skill:" + skill.name;
+          if (cmd.starts_with(request->token)) {
+            items.push_back(CompletionItem{
+                .label = cmd + "  " + skill.description,
+                .insert = cmd,
+                .directory = false,
+            });
+          }
+        }
+      }
+    }
     if (items.empty()) {
       CloseCompletion();
       return;
@@ -1198,24 +1301,37 @@ class TuiApp {
     SubmitEditorPrompt(pike::session::PromptDelivery::kSteer);
   }
 
-  void SubmitEditorPrompt(pike::session::PromptDelivery delivery) {
-    const std::string line = TrimAscii(editor_.text());
-    if (line.empty()) {
-      return;
+  bool IsPromptTemplateOrSkillInvocation(std::string_view line) const {
+    if (!line.starts_with('/')) {
+      return false;
     }
-    if (line.front() == '/') {
-      HandleSlash(line);
-      return;
-    }
-    if (line.front() == '!') {
-      if (line.size() >= 2 && line[1] == '!') {
-        HandleShell(line.substr(2), /*exclude_from_context=*/true);
-      } else {
-        HandleShell(line.substr(1), /*exclude_from_context=*/false);
+    const std::size_t space = line.find_first_of(" \t\r\n");
+    const std::string_view cmd =
+        space == std::string_view::npos ? line : line.substr(0, space);
+    if (cmd.starts_with("/skill:")) {
+      if (!base_.resources.enable_skill_commands) {
+        return false;
       }
-      return;
+      const std::string_view skill_name = cmd.substr(7);
+      for (const pike::session::ReadSkill& s : base_.resources.skills) {
+        if (s.name == skill_name) {
+          return true;
+        }
+      }
+      return false;
     }
+    const std::string_view tmpl_name = cmd.substr(1);
+    for (const pike::session::ReadPromptTemplate& pt :
+         base_.resources.prompt_templates) {
+      if (pt.name == tmpl_name) {
+        return true;
+      }
+    }
+    return false;
+  }
 
+  void SubmitPromptLine(const std::string& line,
+                        pike::session::PromptDelivery delivery) {
     const bool queued = base_.status == pike::session::SessionStatus::kRunning;
     ClearEditor();
     status_message_ =
@@ -1247,8 +1363,29 @@ class TuiApp {
     ResetHistoryCursor(history_cursor_, history_);
   }
 
-  void HandleSlash(const std::string& line) {
-    const std::size_t space = line.find(' ');
+  void SubmitEditorPrompt(pike::session::PromptDelivery delivery) {
+    const std::string line = TrimAscii(editor_.text());
+    if (line.empty()) {
+      return;
+    }
+    if (line.front() == '/') {
+      HandleSlash(line, delivery);
+      return;
+    }
+    if (line.front() == '!') {
+      if (line.size() >= 2 && line[1] == '!') {
+        HandleShell(line.substr(2), /*exclude_from_context=*/true);
+      } else {
+        HandleShell(line.substr(1), /*exclude_from_context=*/false);
+      }
+      return;
+    }
+    SubmitPromptLine(line, delivery);
+  }
+
+  void HandleSlash(const std::string& line,
+                   pike::session::PromptDelivery delivery) {
+    const std::size_t space = line.find_first_of(" \t\r\n");
     const std::string command =
         space == std::string::npos ? line : line.substr(0, space);
     const std::string argument = space == std::string::npos
@@ -1261,12 +1398,21 @@ class TuiApp {
     if (command == "/help") {
       status_message_ =
           "/new /resume /name /session /tree /fork /clone /import /export "
-          "/model /compact /exit  |  !cmd  !!cmd";
+          "/model /compact /trust /reload /exit  |  !cmd  !!cmd";
       ClearEditor();
       RenderActive();
       return;
     }
-    if (base_.status == pike::session::SessionStatus::kRunning) {
+    static constexpr std::string_view kIdleBuiltins[] = {
+        "/model",   "/new",    "/resume", "/name",   "/session",
+        "/tree",    "/fork",   "/clone",  "/import", "/export",
+        "/compact", "/reload", "/trust",
+    };
+    const bool is_idle_builtin =
+        std::find(std::begin(kIdleBuiltins), std::end(kIdleBuiltins),
+                  command) != std::end(kIdleBuiltins);
+    if (is_idle_builtin &&
+        base_.status == pike::session::SessionStatus::kRunning) {
       status_message_ = "a run is active; Esc/Ctrl+C interrupts";
       RenderActive();
       return;
@@ -1405,6 +1551,41 @@ class TuiApp {
       }
       ClearEditor();
       RenderActive();
+      return;
+    }
+    if (command == "/reload") {
+      ClearEditor();
+      auto res = runtime_.Session().Submit(
+          pike::session::SessionCommand{pike::session::ReloadResources{}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+      }
+      RenderActive();
+      return;
+    }
+    if (command == "/trust") {
+      ClearEditor();
+      if (argument.empty()) {
+        OpenTrustSelector();
+        return;
+      }
+      const auto action = ParseProjectTrustAction(argument);
+      if (!action.has_value()) {
+        status_message_ =
+            "usage: /trust [approve|parent|session|deny|deny-session|clear]";
+        RenderActive();
+        return;
+      }
+      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::SetProjectTrust{.action = *action}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+      }
+      RenderActive();
+      return;
+    }
+    if (IsPromptTemplateOrSkillInvocation(line)) {
+      SubmitPromptLine(line, delivery);
       return;
     }
     status_message_ = "unknown command " + command;
@@ -1570,6 +1751,26 @@ class TuiApp {
     RenderActive();
   }
 
+  void OpenTrustSelector() {
+    overlay_ = Overlay::kTrust;
+    selector_items_.clear();
+    selector_index_ = 0;
+    selector_items_.push_back(
+        SelectorItem{.label = "Trust (save to trust.json)", .value = "trust"});
+    selector_items_.push_back(
+        SelectorItem{.label = "Trust parent folder (save to trust.json)",
+                     .value = "parent"});
+    selector_items_.push_back(
+        SelectorItem{.label = "Trust (this session only)", .value = "session"});
+    selector_items_.push_back(SelectorItem{
+        .label = "Do not trust (save to trust.json)", .value = "untrust"});
+    selector_items_.push_back(SelectorItem{
+        .label = "Do not trust (this session only)", .value = "deny-session"});
+    selector_items_.push_back(
+        SelectorItem{.label = "Clear saved decision", .value = "clear"});
+    RenderActive();
+  }
+
   // Returns true when the overlay consumed the key. Completing lets ordinary
   // editing keys fall through so the candidate list refines as you type.
   bool HandleOverlayKey(const InputEvent& event) {
@@ -1638,6 +1839,17 @@ class TuiApp {
           auto res = runtime_.Session().Submit(
               pike::session::SessionCommand{pike::session::ForkSession{
                   .entry_id = selected.value, .at_entry = false}});
+          if (!res.has_value()) {
+            status_message_ = ResultMessage(res.error());
+            RenderActive();
+          }
+        } else if (overlay_ == Overlay::kTrust) {
+          overlay_ = Overlay::kNone;
+          const pike::session::ProjectTrustAction action =
+              ParseProjectTrustAction(selected.value)
+                  .value_or(pike::session::ProjectTrustAction::kTrust);
+          auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+              pike::session::SetProjectTrust{.action = action}});
           if (!res.has_value()) {
             status_message_ = ResultMessage(res.error());
             RenderActive();
@@ -1727,9 +1939,25 @@ class TuiApp {
 }  // namespace
 
 int RunTui(const TuiOptions& options) {
+  auto startup_prompt_allowed = std::make_shared<bool>(true);
+  pike::config::ResourceLoaderOptions resources = options.resources;
+  resources.has_ui = true;
+  if (!resources.trust_prompt) {
+    resources.trust_prompt =
+        [startup_prompt_allowed](
+            std::string_view cwd,
+            const std::vector<pike::config::ProjectTrustOption>& choices)
+        -> std::optional<pike::config::ProjectTrustOption> {
+      if (!*startup_prompt_allowed) {
+        return std::nullopt;
+      }
+      return PromptProjectTrustOnTty(cwd, choices);
+    };
+  }
   auto runtime = pike::frontend::FrontendRuntime::Open(
       pike::frontend::FrontendRuntime::Options{
           .session = options.session,
+          .resources = std::move(resources),
       },
       [](std::string_view server_name, std::string_view url) {
         std::fprintf(stderr,
@@ -1738,6 +1966,7 @@ int RunTui(const TuiOptions& options) {
                      static_cast<int>(server_name.size()), server_name.data(),
                      static_cast<int>(url.size()), url.data());
       });
+  *startup_prompt_allowed = false;
   if (!runtime.has_value()) {
     std::fprintf(stderr, "%s\n", pike::FormatError(runtime.error()).c_str());
     return 2;

@@ -83,6 +83,29 @@ target_link_libraries(pike_support
     CURL::libcurl
 )
 
+# ---- Configuration & Resource Layer (pike_config): Agent Dir, settings, trust, context, skills, prompts ----
+add_library(pike_config STATIC
+  src/config/AgentPaths.cpp
+  src/config/Frontmatter.cpp
+  src/config/Settings.cpp
+  src/config/ProjectTrust.cpp
+  src/config/Skills.cpp
+  src/config/PromptTemplates.cpp
+  src/config/ContextFiles.cpp
+  src/config/ResourceLoader.cpp
+)
+target_include_directories(pike_config
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(pike_config
+  PUBLIC
+    pike_support
+    pike_compile_options
+  PRIVATE
+    glaze::glaze
+)
+
 # ---- AI Layer (pike_ai): product-neutral inference types, SSE parsing, adapters ----
 add_library(pike_ai STATIC
   src/ai/SseParser.cpp
@@ -122,6 +145,7 @@ target_include_directories(pike_tools
 target_link_libraries(pike_tools
   PUBLIC
     pike_ai
+    pike_config
     pike_support
     pike_compile_options
   PRIVATE
@@ -148,6 +172,7 @@ target_include_directories(pike_session
 target_link_libraries(pike_session
   PUBLIC
     pike_ai
+    pike_config
     pike_tools
     absl::inlined_vector
     pike_compile_options
@@ -247,6 +272,7 @@ add_executable(pike_tests
   tests/support/BoundaryTest.cpp
   tests/support/CurlDriverTest.cpp
   tests/support/HttpClientTest.cpp
+  tests/config/ConfigModuleTest.cpp
   tests/cli/CliAppTest.cpp
   tests/cli/FrontendRuntimeTest.cpp
   tests/cli/PrintModeE2ETest.cpp
@@ -294,6 +320,7 @@ find_library(PIKE_UTIL_LIBRARY util REQUIRED)
 target_link_libraries(pike_tests
   PRIVATE
     pike_support
+    pike_config
     pike_frontend_cli
     pike_frontend_tui
     pike_ai

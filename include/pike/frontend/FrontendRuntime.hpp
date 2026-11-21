@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/config/ResourceLoader.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
@@ -33,6 +34,7 @@ class FrontendRuntime {
 
   struct Options {
     pike::session::SessionOpenSpec session{};
+    pike::config::ResourceLoaderOptions resources{};
   };
 
   ~FrontendRuntime();

@@ -3,8 +3,11 @@
 #include "pike/ai/MagpieGateway.hpp"
 #include "pike/ai/MockAdapter.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
+#include "pike/config/ContextFiles.hpp"
+#include "pike/config/ResourceLoader.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -59,26 +62,6 @@ pike::Result<std::optional<std::uint32_t>> ParseRecoveryMaxRetriesFromEnv() {
   return std::optional<std::uint32_t>{static_cast<std::uint32_t>(parsed)};
 }
 
-std::string BuildSystemPrompt(bool has_mcp_tools) {
-  std::string system_prompt =
-      "You are pike, a deterministic coding-agent runtime. You can use the "
-      "built-in workspace tools read, write, edit, bash, and codemode "
-      "(JavaScript that calls those tools asynchronously as tools.read, "
-      "tools.write, tools.edit, and tools.bash, or generically as "
-      "tools.call(name, args)). Use read to examine files instead of cat or "
-      "sed, write only for new files or complete rewrites, and edit for "
-      "targeted changes. edit takes { path, edits: [{ oldText, newText }] }: "
-      "every oldText must exactly and uniquely match the original file and "
-      "must not overlap another edit in the same call, so batch disjoint "
-      "changes to one file into a single call.";
-  if (has_mcp_tools) {
-    system_prompt +=
-        " MCP server tools are available under the mcp__<server>__<tool> "
-        "names.";
-  }
-  return system_prompt;
-}
-
 }  // namespace
 
 struct FrontendRuntime::Impl {
@@ -94,8 +77,10 @@ struct FrontendRuntime::Impl {
   pike::session::SessionCoordinator::Config session_config{};
   std::string session_dir{};
   std::string workspace_root{};
+  std::string agent_dir{};
   std::string provider{};
   std::vector<std::string> model_ids{};
+  OAuthPromptCallback on_oauth{};
 };
 
 FrontendRuntime::FrontendRuntime(std::unique_ptr<Impl> impl) noexcept
@@ -109,6 +94,7 @@ FrontendRuntime& FrontendRuntime::operator=(FrontendRuntime&&) noexcept =
 pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
     Options options, OAuthPromptCallback on_oauth) {
   auto impl = std::make_unique<Impl>();
+  impl->on_oauth = std::move(on_oauth);
 
   const char* provider_env = std::getenv("PIKE_PROVIDER");
   if (provider_env != nullptr && std::string_view{provider_env} == "mock") {
@@ -142,25 +128,60 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
         std::make_unique<pike::ai::MagpieGateway>(std::move(gateway));
   }
 
-  PIKE_ASSIGN_OR_RETURN(impl->workspace_root, ResolveWorkspaceRoot());
+  if (!options.session.cwd.empty()) {
+    impl->workspace_root = options.session.cwd;
+  } else {
+    PIKE_ASSIGN_OR_RETURN(impl->workspace_root, ResolveWorkspaceRoot());
+  }
 
   PIKE_ASSIGN_OR_RETURN(const std::optional<std::uint32_t> max_retries,
                         ParseRecoveryMaxRetriesFromEnv());
+  impl->session_config.env_recovery_max_retries = max_retries;
   if (max_retries.has_value()) {
     impl->session_config.recovery.max_retries = *max_retries;
+  }
+
+  if (options.resources.cwd.empty()) {
+    options.resources.cwd = impl->workspace_root;
+  }
+  pike::config::ResourceLoader loader{options.resources};
+  PIKE_ASSIGN_OR_RETURN(pike::config::ResourceSnapshot initial_resources,
+                        loader.Reload());
+  impl->agent_dir = initial_resources.agent_dir;
+
+  if (!max_retries.has_value()) {
+    impl->session_config.recovery.max_retries =
+        initial_resources.settings.merged.retry.enabled
+            ? initial_resources.settings.merged.retry.max_retries
+            : 0;
+  }
+
+  if (impl->provider != "mock" &&
+      initial_resources.settings.merged.default_model.has_value() &&
+      !initial_resources.settings.merged.default_model->empty()) {
+    const std::string& desired =
+        *initial_resources.settings.merged.default_model;
+    if (impl->adapter->SelectModel(desired).has_value()) {
+      impl->session_config.model = desired;
+    }
   }
 
   impl->pipeline = std::make_unique<pike::tools::ToolPipeline>(
       impl->loop, pike::tools::ToolPipeline::Config{.workspace_root =
                                                         impl->workspace_root});
 
+  const pike::tools::LoadMcpConfigOptions mcp_cfg_opts{
+      .cwd = impl->workspace_root,
+      .agent_dir = impl->agent_dir,
+      .project_trusted = initial_resources.trust.trusted,
+  };
   std::optional<pike::Result<pike::tools::McpHost>> mcp_result{};
   pike::tools::McpOperation mcp_op = pike::tools::McpHost::StartFromEnv(
       impl->loop, *impl->pipeline,
       [&mcp_result](pike::Result<pike::tools::McpHost> res) {
         mcp_result = std::move(res);
       },
-      impl->http_client.get(), std::move(on_oauth));
+      impl->http_client.get(), impl->on_oauth, &mcp_cfg_opts);
   if (!mcp_result.has_value()) {
     const pike::Status pumped = impl->loop.RunUntil(
         mcp_op.op, pike::EventLoop::Now() + std::chrono::minutes{10});
@@ -180,9 +201,37 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   }
   impl->mcp_host = std::move(**mcp_result);
 
-  impl->session_config.system_prompt =
-      BuildSystemPrompt(impl->mcp_host.HasTools());
+  impl->session_config.has_mcp_tools = impl->mcp_host.HasTools();
+  impl->session_config.resources = options.resources;
+  impl->session_config.initial_resources = std::move(initial_resources);
   impl->session_config.provider = impl->provider;
+
+  // Wire reactor-native MCP reload hook for `/reload` and `/trust`. `raw_impl`
+  // outlives `coordinator` by Impl member declaration order.
+  Impl* raw_impl = impl.get();
+  impl->session_config.mcp_reload_hook =
+      [raw_impl](bool project_trusted,
+                 std::function<void(pike::Result<std::size_t>)> done) {
+        raw_impl->mcp_host.Stop();
+        const pike::tools::LoadMcpConfigOptions reload_opts{
+            .cwd = raw_impl->workspace_root,
+            .agent_dir = raw_impl->agent_dir,
+            .project_trusted = project_trusted,
+        };
+        (void)pike::tools::McpHost::StartFromEnv(
+            raw_impl->loop, *raw_impl->pipeline,
+            [raw_impl, done = std::move(done)](
+                pike::Result<pike::tools::McpHost> res) mutable {
+              if (!res.has_value()) {
+                done(std::unexpected(std::move(res.error())));
+                return;
+              }
+              raw_impl->mcp_host = std::move(*res);
+              done(raw_impl->mcp_host.ToolCount());
+            },
+            raw_impl->http_client.get(), raw_impl->on_oauth, &reload_opts);
+      };
+
   if (options.session.cwd.empty()) {
     options.session.cwd = impl->workspace_root;
   }
@@ -192,6 +241,7 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
                         pike::session::SessionCoordinator::Open(
                             impl->loop, *impl->adapter, *impl->pipeline,
                             impl->session_config, options.session));
+  impl->session_config.initial_resources.reset();
 
   return std::unique_ptr<FrontendRuntime>{new FrontendRuntime{std::move(impl)}};
 }

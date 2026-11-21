@@ -137,6 +137,27 @@ struct ExportSession {
   SessionExportFormat format{SessionExportFormat::kAuto};
 };
 
+// Explicit operator Project Trust update (`/trust`, ADR-0008). Idle-only.
+// Persists `<agent-dir>/trust.json` for durable choices (or updates session
+// trust state for session-only choices) and immediately reloads resources.
+enum class ProjectTrustAction : std::uint8_t {
+  kTrust = 0,
+  kTrustParent,
+  kTrustSessionOnly,
+  kUntrust,
+  kUntrustSessionOnly,
+  kClear,
+};
+
+struct SetProjectTrust {
+  ProjectTrustAction action{ProjectTrustAction::kTrust};
+};
+
+// Atomically re-resolves settings, Project Trust, Context Files, Skills,
+// Prompt Templates, MCP servers, keybindings, and themes, publishing refreshed
+// metadata and diagnostics via ReadModel (`/reload`, ADR-0008). Idle-only.
+struct ReloadResources {};
+
 struct CloseSession {};
 
 using SessionCommand =
@@ -144,6 +165,6 @@ using SessionCommand =
                  SwitchModel, CompactSession, AppendBranchSummary,
                  ClearQueuedPrompts, NewSession, ResumeSession, SetSessionName,
                  SetEntryLabel, ForkSession, CloneSession, ImportSession,
-                 ExportSession, CloseSession>;
+                 ExportSession, SetProjectTrust, ReloadResources, CloseSession>;
 
 }  // namespace pike::session

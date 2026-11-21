@@ -1,6 +1,8 @@
 #pragma once
 
 #include "pike/ai/ModelInfo.hpp"
+#include "pike/config/ContextFiles.hpp"
+#include "pike/config/ResourceLoader.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
@@ -222,6 +224,12 @@ struct CompactionPlan {
 using CompactionSummarizer =
     std::function<pike::Result<std::string>(const CompactionPlan&)>;
 
+// Reactor-native async hook invoked during `/reload` and `/trust` to restart
+// MCP servers for the refreshed Project Trust state. Invokes `done` with the
+// registered MCP tool count on success or an error on failure.
+using McpReloadHook = std::function<void(
+    bool project_trusted, std::function<void(pike::Result<std::size_t>)> done)>;
+
 // Session-lifetime owner of command admission, active branch selection,
 // activity serialization, and coordinated history commits (GLOSSARY.md
 // "Session Coordinator"). All frontend interaction goes through Submit()
@@ -230,6 +238,11 @@ class SessionCoordinator {
  public:
   struct Config {
     std::string system_prompt{};
+    // Optional structured system prompt sections built from pike_config. When
+    // non-empty, PromptRun diffs these sections against the active branch's
+    // replayed SystemMessageRecord and commits incremental JSONL v3 `system`
+    // section deltas automatically (ADR-0008, ADR-0009).
+    std::vector<pike::config::SystemPromptSection> system_prompt_sections{};
     std::string model{};
     std::string provider{};
     // Unified thinking level for Prompt Run requests. The routing adapter
@@ -251,6 +264,18 @@ class SessionCoordinator {
     // cannot grow the queue without limit. Reaching it rejects further
     // submissions with kInvalidArgument.
     std::size_t max_queued_prompts{64};
+    // Optional resource loader configuration enabling `/reload`, `/trust`,
+    // `/skill:<name>`, and prompt template expansion inside the coordinator.
+    std::optional<pike::config::ResourceLoaderOptions> resources{};
+    // Optional pre-loaded initial resource snapshot (avoids duplicate startup
+    // disk reads when FrontendRuntime resolves resources before Open()).
+    std::optional<pike::config::ResourceSnapshot> initial_resources{};
+    // Optional async MCP reload hook wired by FrontendRuntime.
+    McpReloadHook mcp_reload_hook{};
+    bool has_mcp_tools{false};
+    // Optional explicit retry budget override from PIKE_RECOVERY_MAX_RETRIES
+    // (takes precedence over settings.json retry.maxRetries on reload).
+    std::optional<std::uint32_t> env_recovery_max_retries{};
   };
 
   // `history` is mutated in place and must outlive the coordinator. The

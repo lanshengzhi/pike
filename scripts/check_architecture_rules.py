@@ -97,6 +97,16 @@ FORBIDDEN_THREAD_SYMBOLS = re.compile(
 
 LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
     'support': (
+        'pike/config/',
+        'pike/ai/',
+        'pike/tools/',
+        'pike/session/',
+        'pike/cli/',
+        'pike/tui/',
+        'pike/frontend/',
+        'ftxui/',
+    ),
+    'config': (
         'pike/ai/',
         'pike/tools/',
         'pike/session/',
@@ -106,6 +116,7 @@ LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
         'ftxui/',
     ),
     'ai': (
+        'pike/config/',
         'pike/tools/',
         'pike/session/',
         'pike/cli/',
@@ -308,9 +319,11 @@ RUN_UNTIL_EXEMPT_PATHS = frozenset({
     'src/tools/CodemodeSandbox.cpp',
 })
 RUN_UNTIL_BANNED_PREFIXES = (
+    'src/config/',
     'src/ai/',
     'src/session/',
     'src/tools/',
+    'include/pike/config/',
     'include/pike/ai/',
     'include/pike/session/',
     'include/pike/tools/',

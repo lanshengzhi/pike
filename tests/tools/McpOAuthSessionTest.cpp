@@ -521,7 +521,7 @@ TEST_CASE(
     FakeOAuthTokenServer token_server(loop);
     TempDir dir;
     ScopedEnv explicit_path{"PIKE_MCP_CREDENTIALS"};
-    ScopedEnv state_home{"XDG_STATE_HOME"};
+    ScopedEnv agent_dir{"PIKE_AGENT_DIR"};
     ScopedEnv home{"HOME"};
 
     // No env vars set -> fails Open cleanly.
@@ -531,13 +531,13 @@ TEST_CASE(
     REQUIRE(!missing.has_value());
     CHECK(missing.error().kind == McpErrorKind::kProtocolError);
 
-    // PIKE_MCP_CREDENTIALS wins over XDG_STATE_HOME and HOME.
+    // PIKE_MCP_CREDENTIALS wins over PIKE_AGENT_DIR and HOME.
     const std::string explicit_file = dir.Path() + "/explicit.json";
     REQUIRE(WriteSeededCredentialStore(
         explicit_file, "https://mcp.example.test/mcp", "from-explicit", "",
         NowUnixMillis() + 3'600'000));
     explicit_path.Set(explicit_file);
-    state_home.Set(dir.Path() + "/state");
+    agent_dir.Set(dir.Path() + "/agent");
     home.Set(dir.Path() + "/home");
     auto s_explicit = pike::test::OpenMcpOAuthSync(
         loop, "remote", "https://mcp.example.test/mcp",
@@ -545,30 +545,27 @@ TEST_CASE(
     REQUIRE(s_explicit.has_value());
     CHECK((*s_explicit)->CurrentBearerHeader() == "Bearer from-explicit");
 
-    // XDG_STATE_HOME wins when PIKE_MCP_CREDENTIALS is unset.
+    // PIKE_AGENT_DIR wins when PIKE_MCP_CREDENTIALS is unset.
     ::unsetenv("PIKE_MCP_CREDENTIALS");
-    const std::string xdg_dir = dir.Path() + "/state/pike";
-    REQUIRE(::mkdir((dir.Path() + "/state").c_str(), 0700) == 0);
-    REQUIRE(::mkdir(xdg_dir.c_str(), 0700) == 0);
+    const std::string custom_agent = dir.Path() + "/agent";
+    REQUIRE(::mkdir(custom_agent.c_str(), 0700) == 0);
     REQUIRE(WriteSeededCredentialStore(
-        xdg_dir + "/mcp-credentials.json", "https://mcp.example.test/mcp",
-        "from-xdg", "", NowUnixMillis() + 3'600'000));
-    auto s_xdg = pike::test::OpenMcpOAuthSync(loop, "remote",
-                                              "https://mcp.example.test/mcp",
-                                              ConfigFor(token_server));
-    REQUIRE(s_xdg.has_value());
-    CHECK((*s_xdg)->CurrentBearerHeader() == "Bearer from-xdg");
+        custom_agent + "/mcp-credentials.json", "https://mcp.example.test/mcp",
+        "from-agent-dir", "", NowUnixMillis() + 3'600'000));
+    auto s_agent = pike::test::OpenMcpOAuthSync(loop, "remote",
+                                                "https://mcp.example.test/mcp",
+                                                ConfigFor(token_server));
+    REQUIRE(s_agent.has_value());
+    CHECK((*s_agent)->CurrentBearerHeader() == "Bearer from-agent-dir");
 
-    // HOME fallback when both PIKE_MCP_CREDENTIALS and XDG_STATE_HOME are
-    // unset.
-    ::unsetenv("XDG_STATE_HOME");
+    // HOME/.pike/agent fallback when both PIKE_MCP_CREDENTIALS and
+    // PIKE_AGENT_DIR are unset.
+    ::unsetenv("PIKE_AGENT_DIR");
     REQUIRE(::mkdir((dir.Path() + "/home").c_str(), 0700) == 0);
-    REQUIRE(::mkdir((dir.Path() + "/home/.local").c_str(), 0700) == 0);
-    REQUIRE(::mkdir((dir.Path() + "/home/.local/state").c_str(), 0700) == 0);
-    REQUIRE(::mkdir((dir.Path() + "/home/.local/state/pike").c_str(), 0700) ==
-            0);
+    REQUIRE(::mkdir((dir.Path() + "/home/.pike").c_str(), 0700) == 0);
+    REQUIRE(::mkdir((dir.Path() + "/home/.pike/agent").c_str(), 0700) == 0);
     REQUIRE(WriteSeededCredentialStore(
-        dir.Path() + "/home/.local/state/pike/mcp-credentials.json",
+        dir.Path() + "/home/.pike/agent/mcp-credentials.json",
         "https://mcp.example.test/mcp", "from-home", "",
         NowUnixMillis() + 3'600'000));
     auto s_home = pike::test::OpenMcpOAuthSync(loop, "remote",

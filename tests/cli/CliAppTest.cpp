@@ -110,4 +110,31 @@ TEST_CASE(
     REQUIRE(!res2.has_value());
     CHECK(res2.error().code == pike::ErrorCode::kInvalidArgument);
   }
+
+  SUBCASE("repeatable multi-options and flag callbacks preserve order") {
+    pike::cli::CliApp app{"pike", "desc", "0.1.0"};
+    std::vector<std::string> skills;
+    std::optional<bool> approved;
+    app.AddMultiOption("--skill", "", "PATH", "Skill path", &skills)
+        .AddFlagCallback("--approve", "-a", "Trust project",
+                         [&approved]() { approved = true; })
+        .AddFlagCallback("--no-approve", "-na", "Untrust project",
+                         [&approved]() { approved = false; });
+
+    const std::array<std::string_view, 7> args{
+        "pike", "--skill", "a", "--skill=b", "-a", "-na", "--skill",
+    };
+    // Missing trailing value fails cleanly.
+    CHECK_FALSE(app.Parse(args).has_value());
+
+    skills.clear();
+    approved.reset();
+    const std::array<std::string_view, 7> ok_args{
+        "pike", "--skill", "a", "--skill=b", "-a", "-na", "--approve",
+    };
+    auto ok = app.Parse(ok_args);
+    REQUIRE(ok.has_value());
+    CHECK(skills == std::vector<std::string>{"a", "b"});
+    CHECK(approved == std::optional<bool>{true});
+  }
 }

@@ -1,9 +1,11 @@
 #include "SessionCoordinatorImpl.hpp"
 
+#include "ContextWindow.hpp"
 #include "GeneratedId.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/StreamEvent.hpp"
+#include "pike/config/ContextFiles.hpp"
 #include "pike/session/ContextCompaction.hpp"
 #include "pike/session/ContextCompiler.hpp"
 #include "pike/session/ConversationHistory.hpp"
@@ -244,6 +246,7 @@ struct SessionCoordinator::Impl::PromptRun
   // Trampoline for synchronous completions (e.g. MockAdapter) so the C++ call
   // stack stays flat regardless of turn count.
   std::deque<std::function<void()>> pending_steps{};
+  std::optional<SystemMessageRecord> pending_system_delta{};
   bool stepping{false};
   bool finished{false};
 
@@ -278,6 +281,11 @@ struct SessionCoordinator::Impl::PromptRun
   }
 
   pike::Status CommitPrompt() {
+    if (pending_system_delta.has_value()) {
+      SystemMessageRecord sys = std::move(*pending_system_delta);
+      pending_system_delta.reset();
+      PIKE_TRY(CommitSingle(ConversationRecord{std::move(sys)}));
+    }
     if (!prompt_pending) {
       return pike::Ok();
     }
@@ -322,6 +330,46 @@ struct SessionCoordinator::Impl::PromptRun
     }
   }
 
+  void StageSystemPromptDelta() {
+    pending_system_delta.reset();
+    if (host.config.system_prompt_sections.empty()) {
+      return;
+    }
+    const std::vector<detail::LineageEntry> entries =
+        detail::CollectLineageEntries(host.history);
+    const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
+    std::vector<pike::config::SystemPromptSection> previous_sections;
+    if (const auto replayed =
+            detail::ReplayActiveSystemMessage(entries, window);
+        replayed.has_value()) {
+      previous_sections.reserve(replayed->sections.size());
+      for (const SystemSectionDelta& d : replayed->sections) {
+        if (d.value.has_value()) {
+          previous_sections.push_back(pike::config::SystemPromptSection{
+              .name = d.name,
+              .text = *d.value,
+          });
+        }
+      }
+    }
+    const auto deltas = pike::config::DiffSystemPromptSections(
+        previous_sections, host.config.system_prompt_sections);
+    if (!deltas.empty()) {
+      SystemMessageRecord sys_rec;
+      sys_rec.timestamp_ms = detail::NowMs();
+      sys_rec.sections.reserve(deltas.size());
+      for (const auto& d : deltas) {
+        sys_rec.sections.push_back(SystemSectionDelta{
+            .name = d.name,
+            .value = d.value,
+        });
+      }
+      pending_system_delta = std::move(sys_rec);
+    }
+    compiled_system = pike::config::RenderSystemPromptSections(
+        host.config.system_prompt_sections);
+  }
+
   void Start() {
     const ContextCompiler compiler;
     pike::ai::InferenceRequest compiled = compiler.Compile(
@@ -345,6 +393,10 @@ struct SessionCoordinator::Impl::PromptRun
   }
 
   void OnAfterInitialCompact() {
+    // Stage incremental system-prompt section deltas AFTER any proactive
+    // compaction so a compaction boundary never shadows a freshly reloaded
+    // prompt section.
+    StageSystemPromptDelta();
     prompt_pending = true;
     transcript.push_back(pike::ai::ModelMessage{
         .role = pike::ai::MessageRole::kUser,
@@ -662,6 +714,9 @@ struct SessionCoordinator::Impl::PromptRun
           self->transcript = std::move(compiled.messages);
           self->compiled_system = std::move(compiled.system);
           self->compiled_tools = std::move(compiled.tools);
+          if (!self->host.config.system_prompt_sections.empty()) {
+            self->StageSystemPromptDelta();
+          }
           cb(true);
         },
         CompactionRequest{

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/config/ResourceLoader.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/Result.hpp"
 
@@ -19,6 +20,9 @@ struct PrintOptions {
   // Session opening spec derived from CLI flags (`-c`, `--session`,
   // `--session-id`, `--session-dir`, `--fork`, `--no-session`, `-n`/`--name`).
   pike::session::SessionOpenSpec session{};
+  // Configuration, Project Trust, Context Files, Skills, and Prompt Templates
+  // CLI overrides (ADR-0008).
+  pike::config::ResourceLoaderOptions resources{};
 };
 
 // Reads piped stdin to EOF. main calls this only when stdin is not a TTY so

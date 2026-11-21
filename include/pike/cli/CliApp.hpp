@@ -3,6 +3,7 @@
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -30,9 +31,17 @@ class CliApp {
   CliApp& AddFlag(std::string long_name, std::string short_name,
                   std::string description, bool* target);
 
+  CliApp& AddFlagCallback(std::string long_name, std::string short_name,
+                          std::string description,
+                          std::function<void()> callback);
+
   CliApp& AddOption(std::string long_name, std::string short_name,
                     std::string value_name, std::string description,
                     std::string* target);
+
+  CliApp& AddMultiOption(std::string long_name, std::string short_name,
+                         std::string value_name, std::string description,
+                         std::vector<std::string>* target);
 
   CliApp& AddSubcommand(std::string name, std::string description);
 
@@ -53,6 +62,7 @@ class CliApp {
     std::string short_name;
     std::string description;
     bool* target{nullptr};
+    std::function<void()> callback{};
   };
 
   struct OptionDef {
@@ -61,6 +71,7 @@ class CliApp {
     std::string value_name;
     std::string description;
     std::string* target{nullptr};
+    std::vector<std::string>* multi_target{nullptr};
   };
 
   struct SubcommandDef {

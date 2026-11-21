@@ -18,6 +18,7 @@ class HttpClient;
 namespace pike::tools {
 
 struct McpConfig;
+struct LoadMcpConfigOptions;
 class ToolPipeline;
 
 // Owns all configured MCP server clients (stdio and Streamable-HTTP) and
@@ -59,7 +60,8 @@ class McpHost {
   [[nodiscard]] static McpOperation StartFromEnv(
       pike::EventLoop& loop, ToolPipeline& pipeline, StartCallback on_complete,
       pike::HttpClient* shared_http = nullptr,
-      OAuthPromptCallback on_oauth = {});
+      OAuthPromptCallback on_oauth = {},
+      const LoadMcpConfigOptions* config_options = nullptr);
 
   // Unregisters every MCP tool from the attached ToolPipeline and stops all
   // running MCP clients. Safe to call repeatedly.

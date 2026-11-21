@@ -50,6 +50,11 @@ struct SessionCoordinator::Impl {
   void AttachPipelineObservers();
   void ApplyModelMetadata(const pike::ai::ModelInfo& info);
   void RefreshModelMetadata();
+  void EnsureResourceLoader();
+  void InitResources();
+  void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot,
+                             bool publish_patch);
+  [[nodiscard]] std::string ExpandUserPrompt(std::string_view text);
   static ReadModelBase BuildBase(const ConversationHistory& history,
                                  const Config& config,
                                  const JournalWriter* journal);
@@ -79,6 +84,8 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitCloneSession(const CloneSession& command);
   Result<void> SubmitImportSession(const ImportSession& command);
   Result<void> SubmitExportSession(const ExportSession& command);
+  Result<void> SubmitSetProjectTrust(const SetProjectTrust& command);
+  Result<void> SubmitReloadResources(const ReloadResources& command);
   Result<void> Submit(const SessionCommand& command);
   [[nodiscard]] bool HasActiveWork() const noexcept;
 
@@ -102,6 +109,10 @@ struct SessionCoordinator::Impl {
   std::optional<pike::OpId> active_user_bash_op{};
   std::function<void()> active_user_bash_cancel{};
   std::function<void()> active_compact_cancel{};
+  bool active_reload_in_flight{false};
+  std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
+  std::optional<pike::config::ResourceSnapshot> current_resources{};
+  std::uint64_t reload_generation{0};
   std::deque<ReadModelPatch> outbox{};
   bool notifying{false};
   std::uint64_t next_queued_prompt_id{1};

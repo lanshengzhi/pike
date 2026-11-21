@@ -109,13 +109,16 @@ std::string MakeTurnSse(const std::string& text,
   return sse;
 }
 
-std::vector<std::string> TuiEnv(const TempDir& config_dir) {
+std::vector<std::string> TuiEnv(const TempDir& config_dir,
+                                std::string_view workspace = {}) {
   return {
       "PIKE_PROVIDER=mock",
       "TERM=xterm-256color",
       "PATH=/usr/local/bin:/usr/bin:/bin",
       "HOME=/tmp",
-      "XDG_CONFIG_HOME=" + config_dir.Path(),
+      "PIKE_AGENT_DIR=" + config_dir.Path(),
+      "PIKE_WORKSPACE=" +
+          (workspace.empty() ? config_dir.Path() : std::string{workspace}),
   };
 }
 
@@ -180,8 +183,7 @@ TEST_CASE("TUI E2E: live tool cards render tail previews into scrollback") {
   WriteFile(script_dir.Path() + "/turn-1.sse",
             MakeTurnSse("Tool result received.", {}, "stop"));
 
-  std::vector<std::string> env = TuiEnv(config);
-  env.push_back("PIKE_WORKSPACE=" + workspace.Path());
+  std::vector<std::string> env = TuiEnv(config, workspace.Path());
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
   auto process = PtyProcess::Spawn({}, env, workspace.Path());
   REQUIRE(process.has_value());
@@ -254,8 +256,7 @@ TEST_CASE("TUI E2E: Enter steers and Alt+Enter queues follow-up work") {
   WriteFile(script_dir.Path() + "/turn-2.sse",
             MakeTurnSse("follow-up answer", {}, "stop"));
 
-  std::vector<std::string> env = TuiEnv(config);
-  env.push_back("PIKE_WORKSPACE=" + workspace.Path());
+  std::vector<std::string> env = TuiEnv(config, workspace.Path());
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
   auto process = PtyProcess::Spawn({}, env, workspace.Path());
   REQUIRE(process.has_value());
@@ -295,8 +296,7 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
   WriteFile(script_dir.Path() + "/turn-1.sse",
             MakeTurnSse("should not arrive", {}, "stop"));
 
-  std::vector<std::string> env = TuiEnv(config);
-  env.push_back("PIKE_WORKSPACE=" + workspace.Path());
+  std::vector<std::string> env = TuiEnv(config, workspace.Path());
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
   auto process = PtyProcess::Spawn({}, env, workspace.Path());
   REQUIRE(process.has_value());
@@ -321,10 +321,10 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
 TEST_CASE(
     "TUI E2E: a failed run still commits its finalized prompt and error") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
-  auto process = PtyProcess::Spawn(
-      {}, {"PIKE_PROVIDER=mock", "PIKE_MOCK_ERROR=RateLimited:mock rate limit",
-           "TERM=xterm-256color", "PATH=/usr/local/bin:/usr/bin:/bin",
-           "HOME=/tmp", "XDG_CONFIG_HOME=" + config.Path()});
+  std::vector<std::string> env = TuiEnv(config);
+  env.push_back("PIKE_MOCK_ERROR=RateLimited:mock rate limit");
+  env.push_back("PIKE_RECOVERY_MAX_RETRIES=0");
+  auto process = PtyProcess::Spawn({}, env);
   REQUIRE(process.has_value());
   REQUIRE(process->WaitFor("idle", 5000));
 
@@ -476,8 +476,7 @@ TEST_CASE(
   REQUIRE(!workspace.Path().empty());
   WriteFile(workspace.Path() + "/note.txt", "hello from the completion file\n");
 
-  std::vector<std::string> env = TuiEnv(config);
-  env.push_back("PIKE_WORKSPACE=" + workspace.Path());
+  std::vector<std::string> env = TuiEnv(config, workspace.Path());
   auto process = PtyProcess::Spawn({}, env, workspace.Path());
   REQUIRE(process.has_value());
   REQUIRE(process->WaitFor("idle", 5000));
@@ -561,4 +560,35 @@ TEST_CASE(
   CHECK(result.exit_code == 0);
   CHECK(result.stdout_text.find("Usage:") != std::string::npos);
   CHECK(result.stdout_text.find("\x1b[?2026h") == std::string::npos);
+}
+
+TEST_CASE(
+    "TUI E2E: interactive startup Project Trust prompt unlocks .pike "
+    "resources") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  TempDir workspace{"/tmp/pike-tui-workspace-XXXXXX"};
+  REQUIRE(!config.Path().empty());
+  REQUIRE(!workspace.Path().empty());
+  REQUIRE(std::system(("mkdir -p '" + workspace.Path() + "/.pike'").c_str()) ==
+          0);
+  WriteFile(workspace.Path() + "/.pike/settings.json",
+            R"({"defaultThinkingLevel":"medium"})");
+
+  auto process =
+      PtyProcess::Spawn({}, TuiEnv(config, workspace.Path()), workspace.Path());
+  REQUIRE(process.has_value());
+
+  // Startup prompts interactively on TTY when untrusted .pike resources exist.
+  REQUIRE(process->WaitFor("Trust this project?", 5000));
+  CHECK(process->Write("1\r"));
+  REQUIRE(process->WaitFor("idle", 5000));
+
+  // /trust with no args opens the selector overlay showing "(trusted)".
+  CHECK(process->Write("/trust\r"));
+  CHECK(process->WaitFor("Project trust (trusted)", 5000));
+  CHECK(process->Write("\x1b"));
+
+  CHECK(process->Write("\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
 }

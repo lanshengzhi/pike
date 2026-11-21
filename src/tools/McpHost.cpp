@@ -213,8 +213,10 @@ McpOperation McpHost::StartFromEnv(pike::EventLoop& loop,
                                    ToolPipeline& pipeline,
                                    StartCallback on_complete,
                                    pike::HttpClient* shared_http,
-                                   OAuthPromptCallback on_oauth) {
-  auto config = LoadMcpConfig();
+                                   OAuthPromptCallback on_oauth,
+                                   const LoadMcpConfigOptions* config_options) {
+  auto config = config_options != nullptr ? LoadMcpConfig(*config_options)
+                                          : LoadMcpConfig();
   if (!config.has_value()) {
     const pike::OpId op = loop.CreateOp();
     if (on_complete) {

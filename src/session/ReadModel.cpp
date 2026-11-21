@@ -221,6 +221,11 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           next.forked_editor_text = value.forked_editor_text;
         } else if constexpr (std::is_same_v<T, SessionExported>) {
           next.last_export_path = value.output_path;
+        } else if constexpr (std::is_same_v<T, ResourcesReloaded>) {
+          next.resources = value.resources;
+          if (value.thinking_level.has_value()) {
+            next.thinking_level = *value.thinking_level;
+          }
         } else if constexpr (std::is_same_v<T, SessionClosed>) {
           next.status = SessionStatus::kClosed;
           next.streaming_text.clear();

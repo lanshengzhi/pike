@@ -27,9 +27,11 @@ constexpr SlashCommand kSlashCommands[] = {
     {"/name", "set or show the session display name"},
     {"/new", "start a new session"},
     {"/quit", "leave the TUI"},
+    {"/reload", "reload settings, context files, skills, prompts, and MCP"},
     {"/resume", "switch or resume a persisted session"},
     {"/session", "show current session information"},
     {"/tree", "navigate the session branch tree"},
+    {"/trust", "manage project trust for this workspace"},
 };
 
 bool StartsWith(std::string_view text, std::string_view prefix) {

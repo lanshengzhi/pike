@@ -1,5 +1,7 @@
 #include "pike/tools/McpConfig.hpp"
 
+#include "pike/config/AgentPaths.hpp"
+
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
@@ -63,36 +65,12 @@ bool IsPortableServerName(std::string_view name) noexcept {
   });
 }
 
-std::string ConfigHome() {
-  if (const char* xdg = std::getenv("XDG_CONFIG_HOME");
-      xdg != nullptr && xdg[0] != '\0') {
-    return xdg;
-  }
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && home[0] != '\0') {
-    return std::string{home} + "/.config";
-  }
-  return {};
-}
-
 enum class LookupMode : std::uint8_t { kImplicit, kExplicit };
 
 struct ConfigPath {
   std::string path{};
   LookupMode mode{LookupMode::kImplicit};
 };
-
-ConfigPath ResolvePath() {
-  if (const char* explicit_path = std::getenv("PIKE_MCP_CONFIG");
-      explicit_path != nullptr && explicit_path[0] != '\0') {
-    return {.path = explicit_path, .mode = LookupMode::kExplicit};
-  }
-  const std::string home = ConfigHome();
-  if (home.empty()) {
-    return {};
-  }
-  return {.path = home + "/pike/mcp.json", .mode = LookupMode::kImplicit};
-}
 
 Result<std::string> ReadConfigFile(const ConfigPath& config_path) {
   if (config_path.path.empty()) {
@@ -297,10 +275,7 @@ Result<McpHttpServerConfig> BuildHttpServer(const FileServer& entry,
   return server;
 }
 
-}  // namespace
-
-Result<McpConfig> LoadMcpConfig() {
-  const ConfigPath config_path = ResolvePath();
+Result<McpConfig> LoadSingleMcpFile(const ConfigPath& config_path) {
   McpConfig config;
   auto content = ReadConfigFile(config_path);
   if (!content.has_value()) {
@@ -356,6 +331,56 @@ Result<McpConfig> LoadMcpConfig() {
     config.servers.push_back(std::move(definition));
   }
   return config;
+}
+
+}  // namespace
+
+Result<McpConfig> LoadMcpConfig(const LoadMcpConfigOptions& options) {
+  if (const char* explicit_path = std::getenv("PIKE_MCP_CONFIG");
+      explicit_path != nullptr && explicit_path[0] != '\0') {
+    return LoadSingleMcpFile(
+        ConfigPath{.path = explicit_path, .mode = LookupMode::kExplicit});
+  }
+
+  McpConfig merged;
+  const auto agent_dir = pike::config::ResolveAgentDir(options.agent_dir);
+  if (agent_dir.has_value()) {
+    PIKE_ASSIGN_OR_RETURN(
+        McpConfig user_cfg,
+        LoadSingleMcpFile(ConfigPath{
+            .path = pike::config::UserMcpConfigPath(*agent_dir),
+            .mode = LookupMode::kImplicit,
+        }));
+    merged = std::move(user_cfg);
+  }
+
+  if (options.project_trusted && !options.cwd.empty()) {
+    PIKE_ASSIGN_OR_RETURN(
+        McpConfig project_cfg,
+        LoadSingleMcpFile(ConfigPath{
+            .path = pike::config::ProjectMcpConfigPath(options.cwd),
+            .mode = LookupMode::kImplicit,
+        }));
+    if (!project_cfg.source_path.empty()) {
+      if (merged.source_path.empty()) {
+        merged.source_path = project_cfg.source_path;
+      }
+      for (McpServerDefinition& server : project_cfg.servers) {
+        bool replaced = false;
+        for (McpServerDefinition& existing : merged.servers) {
+          if (existing.Name() == server.Name()) {
+            existing = std::move(server);
+            replaced = true;
+            break;
+          }
+        }
+        if (!replaced) {
+          merged.servers.push_back(std::move(server));
+        }
+      }
+    }
+  }
+  return merged;
 }
 
 }  // namespace pike::tools

@@ -112,17 +112,42 @@ expect_fail(
 
 # 3. Source-level layering (AGENTS.md rule 4)
 expect_pass(
-    "pike_session may include pike_ai and pike_tools",
+    "pike_session may include pike_ai, pike_config, and pike_tools",
     rules.check_source_layering(
         "src/session/PromptRun.cpp",
-        '#include "pike/ai/ModelMessage.hpp"\n#include "pike/tools/ToolPipeline.hpp"\n',
+        '#include "pike/ai/ModelMessage.hpp"\n'
+        '#include "pike/config/Settings.hpp"\n'
+        '#include "pike/tools/ToolPipeline.hpp"\n',
+    ),
+)
+expect_pass(
+    "pike_config may include pike_support",
+    rules.check_source_layering(
+        "src/config/AgentPaths.cpp",
+        '#include "pike/support/Result.hpp"\n',
     ),
 )
 expect_fail(
-    "pike_support must not include pike_ai",
+    "pike_config must not include pike_session or pike_ai",
+    rules.check_source_layering(
+        "src/config/ResourceLoader.cpp",
+        '#include "pike/session/SessionCoordinator.hpp"\n',
+    ),
+    "pike_config must not include",
+)
+expect_fail(
+    "pike_ai must not include pike_config",
+    rules.check_source_layering(
+        "src/ai/MagpieGateway.cpp",
+        '#include "pike/config/AgentPaths.hpp"\n',
+    ),
+    "pike_ai must not include",
+)
+expect_fail(
+    "pike_support must not include pike_config or pike_ai",
     rules.check_source_layering(
         "include/pike/support/EventLoop.hpp",
-        '#include "pike/ai/MagpieGateway.hpp"\n',
+        '#include "pike/config/AgentPaths.hpp"\n',
     ),
     "pike_support must not include",
 )

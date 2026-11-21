@@ -307,9 +307,10 @@ TEST_CASE(
   CHECK(advertised_tools ==
         std::vector<std::string>{"read", "write", "edit", "bash", "codemode"});
   const std::string system_prompt = (*request0)["system"].get_string();
-  CHECK(system_prompt.find("read, write, edit") != std::string::npos);
-  CHECK(system_prompt.find("edits: [{ oldText, newText }]") !=
-        std::string::npos);
+  CHECK(system_prompt.find("- read:") != std::string::npos);
+  CHECK(system_prompt.find("- write:") != std::string::npos);
+  CHECK(system_prompt.find("- edit:") != std::string::npos);
+  CHECK(system_prompt.find("oldText") != std::string::npos);
   const auto& messages1 = (*request1)["messages"].get_array();
   REQUIRE(messages1.size() == 3);
   CHECK(messages1[0]["role"].get_string() == "user");
@@ -1012,4 +1013,105 @@ TEST_CASE(
   const std::string stored = ReadFile(credential_path);
   CHECK(stored.find("e2e-fresh-token") != std::string::npos);
   CHECK(stored.find("expired-token") == std::string::npos);
+}
+
+TEST_CASE(
+    "Print mode E2E: Project Trust, Context Files, Skills, Prompt Templates, "
+    "and CLI overrides") {
+  TempDir root{"/tmp/pike-e2e-phase4-XXXXXX"};
+  REQUIRE(!root.Path().empty());
+  const std::string agent_dir = root.Path() + "/agent";
+  const std::string workspace = root.Path() + "/workspace";
+  const std::string capture_untrusted = root.Path() + "/cap-untrusted";
+  const std::string capture_trusted = root.Path() + "/cap-trusted";
+  const std::string capture_flags = root.Path() + "/cap-flags";
+  std::error_code ec;
+  std::filesystem::create_directories(workspace + "/.pike/skills/proj-s", ec);
+  std::filesystem::create_directories(workspace + "/.pike/prompts", ec);
+  std::filesystem::create_directories(agent_dir + "/skills/user-s", ec);
+  std::filesystem::create_directories(capture_untrusted, ec);
+  std::filesystem::create_directories(capture_trusted, ec);
+  std::filesystem::create_directories(capture_flags, ec);
+
+  WriteFile(workspace + "/AGENTS.md", "WORKSPACE_CONTEXT_MARKER");
+  WriteFile(workspace + "/.pike/APPEND_SYSTEM.md", "PROJECT_APPEND_MARKER");
+  WriteFile(workspace + "/.pike/skills/proj-s/SKILL.md",
+            "---\ndescription: Project skill marker\n---\nSkill details.");
+  WriteFile(workspace + "/.pike/prompts/hello.md",
+            "TEMPLATE_GREETING:$1:${2:-default}");
+  WriteFile(agent_dir + "/skills/user-s/SKILL.md",
+            "---\ndescription: User skill marker\n---\nUser skill details.");
+
+  // 1. Untrusted run: Context File + user skill load; project append, project
+  //    skill, and project prompt template are gated off.
+  {
+    const RunResult res = RunPike(
+        {"--print", "/hello world"},
+        {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+         "PIKE_MOCK_CAPTURE_DIR=" + capture_untrusted,
+         "PIKE_AGENT_DIR=" + agent_dir, "HOME=" + root.Path() + "/home"},
+        workspace);
+    CHECK(res.exit_code == 0);
+    const auto req = ReadJsonFile(capture_untrusted + "/request-0.json");
+    REQUIRE(req.has_value());
+    const std::string sys = (*req)["system"].get_string();
+    CHECK(sys.find("WORKSPACE_CONTEXT_MARKER") != std::string::npos);
+    CHECK(sys.find("user-s") != std::string::npos);
+    CHECK(sys.find("PROJECT_APPEND_MARKER") == std::string::npos);
+    CHECK(sys.find("proj-s") == std::string::npos);
+    // Project prompt template was not loaded -> literal "/hello world".
+    const auto& msgs = (*req)["messages"].get_array();
+    REQUIRE(msgs.size() == 1);
+    CHECK(msgs[0]["content"].get_string() == "/hello world");
+  }
+
+  // 2. Trusted via --approve (-a): unlocks project append, project skill, and
+  //    project prompt template expansion.
+  {
+    const RunResult res = RunPike(
+        {"--print", "-a", "/hello world"},
+        {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+         "PIKE_MOCK_CAPTURE_DIR=" + capture_trusted,
+         "PIKE_AGENT_DIR=" + agent_dir, "HOME=" + root.Path() + "/home"},
+        workspace);
+    CHECK(res.exit_code == 0);
+    const auto req = ReadJsonFile(capture_trusted + "/request-0.json");
+    REQUIRE(req.has_value());
+    const std::string sys = (*req)["system"].get_string();
+    CHECK(sys.find("WORKSPACE_CONTEXT_MARKER") != std::string::npos);
+    CHECK(sys.find("PROJECT_APPEND_MARKER") != std::string::npos);
+    CHECK(sys.find("proj-s") != std::string::npos);
+    const auto& msgs = (*req)["messages"].get_array();
+    REQUIRE(msgs.size() == 1);
+    CHECK(msgs[0]["content"].get_string() == "TEMPLATE_GREETING:world:default");
+  }
+
+  // 3. Explicit CLI overrides: --system-prompt, --append-system-prompt, -nc,
+  //    -ns, -np, --prompt-template.
+  const std::string extra_tmpl = root.Path() + "/extra.md";
+  WriteFile(extra_tmpl, "EXTRA_TMPL:$1");
+  {
+    const RunResult res = RunPike(
+        {"--print", "-a", "-nc", "-ns", "-np", "--system-prompt",
+         "CUSTOM_SYS_MARKER", "--append-system-prompt", "CLI_APPEND_1",
+         "--append-system-prompt", "CLI_APPEND_2", "--prompt-template",
+         extra_tmpl, "/extra value"},
+        {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
+         "PIKE_MOCK_CAPTURE_DIR=" + capture_flags,
+         "PIKE_AGENT_DIR=" + agent_dir, "HOME=" + root.Path() + "/home"},
+        workspace);
+    CHECK(res.exit_code == 0);
+    const auto req = ReadJsonFile(capture_flags + "/request-0.json");
+    REQUIRE(req.has_value());
+    const std::string sys = (*req)["system"].get_string();
+    CHECK(sys.find("CUSTOM_SYS_MARKER") != std::string::npos);
+    CHECK(sys.find("CLI_APPEND_1") != std::string::npos);
+    CHECK(sys.find("CLI_APPEND_2") != std::string::npos);
+    CHECK(sys.find("WORKSPACE_CONTEXT_MARKER") == std::string::npos);
+    CHECK(sys.find("user-s") == std::string::npos);
+    CHECK(sys.find("proj-s") == std::string::npos);
+    const auto& msgs = (*req)["messages"].get_array();
+    REQUIRE(msgs.size() == 1);
+    CHECK(msgs[0]["content"].get_string() == "EXTRA_TMPL:value");
+  }
 }

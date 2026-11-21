@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/config/ResourceLoader.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 
 #include <string>
@@ -12,6 +13,9 @@ namespace pike::tui {
 // through SessionCommand + the ReadModel stream (ADR-0004).
 struct TuiOptions {
   pike::session::SessionOpenSpec session{};
+  // Configuration, Project Trust, Context Files, Skills, and Prompt Templates
+  // CLI overrides (ADR-0008).
+  pike::config::ResourceLoaderOptions resources{};
   // When true (`-r`/`--resume`), open the interactive session selector on
   // startup.
   bool open_resume_picker{false};

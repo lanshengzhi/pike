@@ -39,6 +39,66 @@ struct ReadLabel {
   bool operator==(const ReadLabel&) const = default;
 };
 
+struct ReadContextFile {
+  std::string path{};
+  bool operator==(const ReadContextFile&) const = default;
+};
+
+struct ReadSkill {
+  std::string name{};
+  std::string description{};
+  std::string file_path{};
+  std::string base_dir{};
+  bool disable_model_invocation{false};
+  bool operator==(const ReadSkill&) const = default;
+};
+
+struct ReadPromptTemplate {
+  std::string name{};
+  std::string description{};
+  std::string argument_hint{};
+  std::string file_path{};
+  bool operator==(const ReadPromptTemplate&) const = default;
+};
+
+struct ReadTheme {
+  std::string name{};
+  std::string file_path{};
+  bool operator==(const ReadTheme&) const = default;
+};
+
+struct ReadKeybindings {
+  std::string file_path{};
+  bool exists{false};
+  bool operator==(const ReadKeybindings&) const = default;
+};
+
+struct ReadResourceDiagnostic {
+  std::string severity{};  // "warning" | "error" | "collision"
+  std::string scope{};
+  std::string path{};
+  std::string message{};
+  bool operator==(const ReadResourceDiagnostic&) const = default;
+};
+
+// Projected configuration, Project Trust, and resource metadata owned by
+// SessionCoordinator and published atomically via ReadModelBase and
+// ResourcesReloaded (ADR-0008).
+struct ReadResources {
+  std::string agent_dir{};
+  bool project_trusted{true};
+  bool has_trust_requiring_resources{false};
+  bool enable_skill_commands{true};
+  std::uint64_t reload_generation{0};
+  std::vector<ReadContextFile> context_files{};
+  std::vector<ReadSkill> skills{};
+  std::vector<ReadPromptTemplate> prompt_templates{};
+  std::vector<ReadTheme> themes{};
+  ReadKeybindings keybindings{};
+  std::vector<ReadResourceDiagnostic> diagnostics{};
+  bool operator==(const ReadResources&) const = default;
+};
+
 // Live state of one in-flight tool execution. Output tails are byte-bounded
 // previews (see kToolTailBytes), not the full captured output.
 struct ActiveToolExecution {
@@ -123,6 +183,8 @@ struct ReadModelBase {
   std::string last_export_path{};
   // User prompt text selected for editor prefill after `/fork`.
   std::string forked_editor_text{};
+  // Resolved configuration, Project Trust, and resource metadata (ADR-0008).
+  ReadResources resources{};
 
   // True when no Prompt Run is active and no queued message remains. A run
   // that merely stopped (interrupt, provider failure) can leave queued work
@@ -273,6 +335,16 @@ struct SessionExported {
   bool operator==(const SessionExported&) const = default;
 };
 
+// Published when `/reload` or `/trust` refreshes settings, Project Trust,
+// Context Files, Skills, Prompt Templates, MCP servers, keybindings, and
+// themes.
+struct ResourcesReloaded {
+  ReadResources resources{};
+  // Set when reload updates the initial thinking level on an empty session.
+  std::optional<std::string> thinking_level{};
+  bool operator==(const ResourcesReloaded&) const = default;
+};
+
 struct SessionClosed {
   bool operator==(const SessionClosed&) const = default;
 };
@@ -284,7 +356,7 @@ using ReadModelPatchPayload =
                  BranchSwitched, InterruptRequested, RecoveryRetryScheduled,
                  RecoveryRetryCountdown, RecoveryRetryStarted,
                  CompactionStarted, RunFinished, SessionReplaced,
-                 SessionExported, SessionClosed>;
+                 SessionExported, ResourcesReloaded, SessionClosed>;
 
 // Ordered, versioned delta. `revision` is the Base revision produced by
 // applying this patch (always previous revision + 1).

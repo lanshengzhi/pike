@@ -115,8 +115,9 @@ TEST_CASE(
   CHECK((*listed)[0].name == "my named session");
   CHECK((*listed)[0].title == "my named session");
   CHECK(session_file.ends_with(".jsonl"));
-  // UserPrompt + AssistantTurn + SessionInfo (or vice versa).
-  CHECK((*listed)[0].message_count == 2);
+  // SystemMessage + UserPrompt + AssistantTurn (all `type: "message"` entries,
+  // matching pi's SessionInfo.messageCount).
+  CHECK((*listed)[0].message_count == 3);
 
   const RunResult sessions = RunPike({"sessions"}, env_first);
   CHECK(sessions.exit_code == 0);

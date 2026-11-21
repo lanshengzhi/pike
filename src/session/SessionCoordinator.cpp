@@ -3,6 +3,11 @@
 #include "GeneratedId.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/Thinking.hpp"
+#include "pike/config/AgentPaths.hpp"
+#include "pike/config/ContextFiles.hpp"
+#include "pike/config/ProjectTrust.hpp"
+#include "pike/config/PromptTemplates.hpp"
+#include "pike/config/Skills.hpp"
 #include "pike/session/ContextCompaction.hpp"
 #include "pike/session/ConversationHistory.hpp"
 #include "pike/session/JournalWriter.hpp"
@@ -74,6 +79,86 @@ std::string UserBashOutput(const pike::ProcDriver::Outcome& outcome) {
   return output;
 }
 
+std::string SeverityName(pike::config::DiagnosticSeverity sev) {
+  switch (sev) {
+    case pike::config::DiagnosticSeverity::kWarning:
+      return "warning";
+    case pike::config::DiagnosticSeverity::kError:
+      return "error";
+    case pike::config::DiagnosticSeverity::kCollision:
+      return "collision";
+  }
+  return "warning";
+}
+
+ReadResources ProjectResources(const pike::config::ResourceSnapshot& snap,
+                               std::uint64_t reload_generation) {
+  ReadResources out;
+  out.agent_dir = snap.agent_dir;
+  out.project_trusted = snap.trust.trusted;
+  out.has_trust_requiring_resources = snap.trust.has_trust_requiring_resources;
+  out.enable_skill_commands = snap.settings.merged.enable_skill_commands;
+  out.reload_generation = reload_generation;
+  out.context_files.reserve(snap.context_files.size());
+  for (const pike::config::ContextFile& cf : snap.context_files) {
+    out.context_files.push_back(ReadContextFile{.path = cf.path});
+  }
+  out.skills.reserve(snap.skills.size());
+  for (const pike::config::Skill& s : snap.skills) {
+    out.skills.push_back(ReadSkill{
+        .name = s.name,
+        .description = s.description,
+        .file_path = s.file_path,
+        .base_dir = s.base_dir,
+        .disable_model_invocation = s.disable_model_invocation,
+    });
+  }
+  out.prompt_templates.reserve(snap.prompt_templates.size());
+  for (const pike::config::PromptTemplate& pt : snap.prompt_templates) {
+    out.prompt_templates.push_back(ReadPromptTemplate{
+        .name = pt.name,
+        .description = pt.description,
+        .argument_hint = pt.argument_hint.value_or(std::string{}),
+        .file_path = pt.file_path,
+    });
+  }
+  out.themes.reserve(snap.themes.size());
+  for (const pike::config::ThemeResource& t : snap.themes) {
+    out.themes.push_back(ReadTheme{
+        .name = t.name,
+        .file_path = t.file_path,
+    });
+  }
+  out.keybindings = ReadKeybindings{
+      .file_path = snap.keybindings.file_path,
+      .exists = snap.keybindings.exists,
+  };
+  out.diagnostics.reserve(snap.diagnostics.size());
+  for (const pike::config::ResourceDiagnostic& d : snap.diagnostics) {
+    out.diagnostics.push_back(ReadResourceDiagnostic{
+        .severity = SeverityName(d.severity),
+        .scope = d.scope,
+        .path = d.path,
+        .message = d.message,
+    });
+  }
+  return out;
+}
+
+std::string JoinAppendSystemPrompts(const std::vector<std::string>& parts) {
+  std::string out;
+  for (const std::string& p : parts) {
+    if (p.empty()) {
+      continue;
+    }
+    if (!out.empty()) {
+      out += "\n\n";
+    }
+    out += p;
+  }
+  return out;
+}
+
 }  // namespace
 
 SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
@@ -89,6 +174,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       state(BuildBase(history, config, nullptr)) {
   AttachPipelineObservers();
   RefreshModelMetadata();
+  InitResources();
 }
 
 SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
@@ -105,6 +191,119 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       state(BuildBase(history, config, &owned->journal)) {
   AttachPipelineObservers();
   RefreshModelMetadata();
+  InitResources();
+}
+
+void SessionCoordinator::Impl::EnsureResourceLoader() {
+  if (resource_loader) {
+    return;
+  }
+  pike::config::ResourceLoaderOptions opts =
+      config.resources.value_or(pike::config::ResourceLoaderOptions{});
+  if (opts.cwd.empty() && !state.cwd.empty()) {
+    opts.cwd = state.cwd;
+  }
+  resource_loader = std::make_unique<pike::config::ResourceLoader>(opts);
+}
+
+void SessionCoordinator::Impl::InitResources() {
+  if (!config.resources.has_value()) {
+    return;
+  }
+  EnsureResourceLoader();
+  if (config.initial_resources.has_value()) {
+    ApplyResourceSnapshot(std::move(*config.initial_resources),
+                          /*publish_patch=*/false);
+    config.initial_resources.reset();
+    return;
+  }
+  auto loaded = resource_loader->Reload();
+  if (loaded.has_value()) {
+    ApplyResourceSnapshot(std::move(*loaded), /*publish_patch=*/false);
+  }
+}
+
+void SessionCoordinator::Impl::ApplyResourceSnapshot(
+    pike::config::ResourceSnapshot snapshot, bool publish_patch) {
+  const pike::config::Settings& merged = snapshot.settings.merged;
+
+  // Apply retry & compaction settings from settings.json (respecting any
+  // explicit PIKE_RECOVERY_MAX_RETRIES override).
+  config.compaction.enabled = merged.compaction.enabled;
+  config.compaction.reserve_tokens = merged.compaction.reserve_tokens;
+  config.compaction.keep_recent_tokens = merged.compaction.keep_recent_tokens;
+  if (config.env_recovery_max_retries.has_value()) {
+    config.recovery.max_retries = *config.env_recovery_max_retries;
+  } else {
+    config.recovery.max_retries =
+        merged.retry.enabled ? merged.retry.max_retries : 0;
+  }
+  config.recovery.base_retry_delay =
+      std::chrono::milliseconds{merged.retry.base_delay_ms};
+  config.recovery.max_retry_delay =
+      std::chrono::milliseconds{merged.retry.max_agent_delay_ms};
+
+  std::optional<std::string> updated_thinking;
+  if (merged.default_thinking_level.has_value()) {
+    if (const auto parsed =
+            pike::ai::ParseThinkingLevel(*merged.default_thinking_level);
+        parsed.has_value()) {
+      config.thinking = *parsed;
+      if (history.entries().empty()) {
+        updated_thinking = std::string{pike::ai::ThinkingLevelName(*parsed)};
+      }
+    }
+  }
+
+  // Rebuild structured system prompt sections from current resources.
+  std::vector<std::string> selected_tools;
+  for (const pike::ai::ToolSchema& schema : pipeline.ToolSchemas()) {
+    selected_tools.push_back(schema.name);
+  }
+  config.system_prompt_sections = pike::config::BuildSystemPromptSections({
+      .custom_prompt = snapshot.system_prompt,
+      .append_system_prompt =
+          JoinAppendSystemPrompts(snapshot.append_system_prompt),
+      .selected_tools = std::move(selected_tools),
+      .has_mcp_tools = config.has_mcp_tools,
+      .cwd = snapshot.cwd,
+      .context_files = snapshot.context_files,
+      .skills = snapshot.skills,
+  });
+  config.system_prompt =
+      pike::config::RenderSystemPromptSections(config.system_prompt_sections);
+
+  if (publish_patch) {
+    ++reload_generation;
+  }
+  ReadResources projected = ProjectResources(snapshot, reload_generation);
+  current_resources = std::move(snapshot);
+
+  if (publish_patch) {
+    Publish(ResourcesReloaded{
+        .resources = std::move(projected),
+        .thinking_level = std::move(updated_thinking),
+    });
+  } else {
+    state.resources = std::move(projected);
+    if (updated_thinking.has_value()) {
+      state.thinking_level = std::move(*updated_thinking);
+    }
+  }
+}
+
+std::string SessionCoordinator::Impl::ExpandUserPrompt(std::string_view text) {
+  if (!current_resources.has_value()) {
+    return std::string{text};
+  }
+  std::string expanded{text};
+  if (current_resources->settings.merged.enable_skill_commands) {
+    expanded =
+        pike::config::ExpandSkillCommand(expanded, current_resources->skills);
+  }
+  expanded = pike::config::ExpandPromptTemplate(
+      expanded, current_resources->prompt_templates);
+  return expanded;
 }
 
 void SessionCoordinator::Impl::AttachPipelineObservers() {
@@ -301,7 +500,7 @@ Result<void> SessionCoordinator::Impl::EnqueuePrompt(
   queued.push_back(QueuedPrompt{
       .id = next_queued_prompt_id++,
       .delivery = command.delivery,
-      .text = command.prompt,
+      .text = ExpandUserPrompt(command.prompt),
   });
   PublishQueue(std::move(queued));
   return Ok();
@@ -330,9 +529,10 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
   if (state.status == SessionStatus::kRunning) {
     return EnqueuePrompt(command);
   }
+  const std::string expanded = ExpandUserPrompt(command.prompt);
   last_run_error.reset();
-  Publish(PromptAdmitted{.prompt = command.prompt});
-  StartPromptRun(command.prompt);
+  Publish(PromptAdmitted{.prompt = expanded});
+  StartPromptRun(expanded);
   return Ok();
 }
 
@@ -755,10 +955,121 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
   return Ok();
 }
 
+Result<void> SessionCoordinator::Impl::SubmitSetProjectTrust(
+    const SetProjectTrust& command) {
+  if (state.status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  if (HasActiveWork()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot update project trust while work is active");
+  }
+  EnsureResourceLoader();
+
+  const std::string cwd = pike::config::ResolvePath(
+      !resource_loader->options().cwd.empty() ? resource_loader->options().cwd
+                                              : state.cwd);
+  PIKE_ASSIGN_OR_RETURN(
+      std::string agent_dir,
+      pike::config::ResolveAgentDir(resource_loader->options().agent_dir));
+  const pike::config::ProjectTrustStore store{agent_dir};
+
+  switch (command.action) {
+    case ProjectTrustAction::kTrust:
+      PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kTrusted));
+      resource_loader->ClearCliTrustOverride();
+      resource_loader->SetSessionTrustOverride(std::nullopt);
+      break;
+    case ProjectTrustAction::kTrustParent: {
+      const auto parent = pike::config::GetProjectTrustParentPath(cwd);
+      if (!parent.has_value()) {
+        PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kTrusted));
+      } else {
+        PIKE_TRY(store.SetMany({
+            pike::config::ProjectTrustUpdate{
+                .path = *parent,
+                .decision = pike::config::TrustDecision::kTrusted},
+            pike::config::ProjectTrustUpdate{
+                .path = cwd,
+                .decision = pike::config::TrustDecision::kUndecided},
+        }));
+      }
+      resource_loader->ClearCliTrustOverride();
+      resource_loader->SetSessionTrustOverride(std::nullopt);
+      break;
+    }
+    case ProjectTrustAction::kTrustSessionOnly:
+      resource_loader->SetSessionTrustOverride(true);
+      break;
+    case ProjectTrustAction::kUntrust:
+      PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kUntrusted));
+      resource_loader->ClearCliTrustOverride();
+      resource_loader->SetSessionTrustOverride(std::nullopt);
+      break;
+    case ProjectTrustAction::kUntrustSessionOnly:
+      resource_loader->SetSessionTrustOverride(false);
+      break;
+    case ProjectTrustAction::kClear:
+      PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kUndecided));
+      resource_loader->ClearCliTrustOverride();
+      resource_loader->SetSessionTrustOverride(std::nullopt);
+      break;
+  }
+
+  return SubmitReloadResources(ReloadResources{});
+}
+
+Result<void> SessionCoordinator::Impl::SubmitReloadResources(
+    const ReloadResources& /*command*/) {
+  if (state.status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  if (HasActiveWork()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot reload resources while work is active");
+  }
+  EnsureResourceLoader();
+
+  PIKE_ASSIGN_OR_RETURN(pike::config::ResourceSnapshot next,
+                        resource_loader->Reload());
+
+  if (!config.mcp_reload_hook) {
+    ApplyResourceSnapshot(std::move(next), /*publish_patch=*/true);
+    return Ok();
+  }
+
+  active_reload_in_flight = true;
+  const std::shared_ptr<bool> alive_ref = alive;
+  auto next_ptr =
+      std::make_shared<pike::config::ResourceSnapshot>(std::move(next));
+  const bool trusted = next_ptr->trust.trusted;
+  config.mcp_reload_hook(
+      trusted, [this, alive_ref, next_ptr](pike::Result<std::size_t> mcp_res) {
+        if (!*alive_ref) {
+          return;
+        }
+        active_reload_in_flight = false;
+        if (!mcp_res.has_value()) {
+          // Stop() already unregistered prior MCP tools before restart.
+          config.has_mcp_tools = false;
+          next_ptr->diagnostics.push_back(pike::config::ResourceDiagnostic{
+              .severity = pike::config::DiagnosticSeverity::kError,
+              .scope = "mcp",
+              .path = {},
+              .message = mcp_res.error().message,
+          });
+        } else {
+          config.has_mcp_tools = (*mcp_res > 0);
+        }
+        ApplyResourceSnapshot(std::move(*next_ptr), /*publish_patch=*/true);
+      });
+  return Ok();
+}
+
 bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
   return state.status == SessionStatus::kRunning ||
          active_user_bash_op.has_value() ||
-         static_cast<bool>(active_compact_cancel);
+         static_cast<bool>(active_compact_cancel) || active_reload_in_flight;
 }
 
 Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
@@ -887,6 +1198,10 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           return SubmitImportSession(value);
         } else if constexpr (std::is_same_v<T, ExportSession>) {
           return SubmitExportSession(value);
+        } else if constexpr (std::is_same_v<T, SetProjectTrust>) {
+          return SubmitSetProjectTrust(value);
+        } else if constexpr (std::is_same_v<T, ReloadResources>) {
+          return SubmitReloadResources(value);
         } else if constexpr (std::is_same_v<T, CloseSession>) {
           if (state.status == SessionStatus::kRunning) {
             return Fail(ErrorCode::kInvalidArgument,

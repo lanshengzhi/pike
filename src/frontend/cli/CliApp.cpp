@@ -17,6 +17,9 @@ bool TryApplyFlag(const auto& flags, std::string_view arg) {
       if (flag.target != nullptr) {
         *flag.target = true;
       }
+      if (flag.callback) {
+        flag.callback();
+      }
       return true;
     }
   }
@@ -37,13 +40,20 @@ Result<bool> TryApplyOption(const auto& options,
       if (opt.target != nullptr) {
         *opt.target = std::string(args[index + 1]);
       }
+      if (opt.multi_target != nullptr) {
+        opt.multi_target->emplace_back(args[index + 1]);
+      }
       ++index;
       return true;
     }
     if (!opt.long_name.empty() && arg.starts_with(opt.long_name) &&
         arg.size() > opt.long_name.size() && arg[opt.long_name.size()] == '=') {
+      const std::string_view val = arg.substr(opt.long_name.size() + 1);
       if (opt.target != nullptr) {
-        *opt.target = std::string(arg.substr(opt.long_name.size() + 1));
+        *opt.target = std::string(val);
+      }
+      if (opt.multi_target != nullptr) {
+        opt.multi_target->emplace_back(val);
       }
       return true;
     }
@@ -89,6 +99,19 @@ CliApp& CliApp::AddFlag(std::string long_name, std::string short_name,
   return *this;
 }
 
+CliApp& CliApp::AddFlagCallback(std::string long_name, std::string short_name,
+                                std::string description,
+                                std::function<void()> callback) {
+  flags_.push_back(FlagDef{
+      .long_name = std::move(long_name),
+      .short_name = std::move(short_name),
+      .description = std::move(description),
+      .target = nullptr,
+      .callback = std::move(callback),
+  });
+  return *this;
+}
+
 CliApp& CliApp::AddOption(std::string long_name, std::string short_name,
                           std::string value_name, std::string description,
                           std::string* target) {
@@ -98,6 +121,20 @@ CliApp& CliApp::AddOption(std::string long_name, std::string short_name,
       .value_name = std::move(value_name),
       .description = std::move(description),
       .target = target,
+  });
+  return *this;
+}
+
+CliApp& CliApp::AddMultiOption(std::string long_name, std::string short_name,
+                               std::string value_name, std::string description,
+                               std::vector<std::string>* target) {
+  options_.push_back(OptionDef{
+      .long_name = std::move(long_name),
+      .short_name = std::move(short_name),
+      .value_name = std::move(value_name),
+      .description = std::move(description),
+      .target = nullptr,
+      .multi_target = target,
   });
   return *this;
 }

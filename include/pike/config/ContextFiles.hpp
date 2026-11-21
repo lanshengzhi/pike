@@ -1,0 +1,106 @@
+#pragma once
+
+#include "pike/config/Skills.hpp"
+
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace pike::config {
+
+struct ContextFile {
+  std::string path{};
+  std::string content{};
+
+  bool operator==(const ContextFile&) const = default;
+};
+
+// Discovers Context Files matching pi's exact rules:
+//   - Per directory precedence: AGENTS.override.md > AGENTS.md > AGENTS.MD >
+//     CLAUDE.md > CLAUDE.MD (first regular file wins for that directory).
+//   - Order: `<agent-dir>` first, then filesystem root down to `cwd`.
+//   - Deduplicates by path and skips main-repo files shadowed by a nested
+//     linked git worktree's own context file.
+// Always runs regardless of Project Trust (caller skips when
+// `--no-context-files` / `-nc` is set).
+[[nodiscard]] std::vector<ContextFile> DiscoverContextFiles(
+    std::string_view cwd, std::string_view agent_dir);
+
+// Discovers `SYSTEM.md`: trusted `<cwd>/.pike/SYSTEM.md` wins over
+// `<agent-dir>/SYSTEM.md`.
+[[nodiscard]] std::optional<std::string> DiscoverSystemPromptFile(
+    std::string_view cwd, std::string_view agent_dir, bool project_trusted);
+
+// Discovers `APPEND_SYSTEM.md`: trusted `<cwd>/.pike/APPEND_SYSTEM.md` wins
+// over `<agent-dir>/APPEND_SYSTEM.md`.
+[[nodiscard]] std::optional<std::string> DiscoverAppendSystemPromptFile(
+    std::string_view cwd, std::string_view agent_dir, bool project_trusted);
+
+// Resolves a CLI `--system-prompt` or `--append-system-prompt` value: if
+// `input` names an existing regular file on disk, reads its content (with UTF-8
+// BOM stripped); otherwise returns `input` verbatim as literal text.
+struct ResolvedPromptInput {
+  std::string text{};
+  std::optional<std::string> source_path{};
+};
+
+[[nodiscard]] ResolvedPromptInput ResolvePromptInput(std::string_view input,
+                                                     std::string_view cwd = {});
+
+// Ordered structured system prompt section: `preamble` is untagged; every other
+// section is wrapped as `<name>\ncontent\n</name>` matching pi's
+// system-prompt.ts.
+struct SystemPromptSection {
+  std::string name{};
+  std::string text{};
+
+  bool operator==(const SystemPromptSection&) const = default;
+};
+
+struct SystemPromptSectionDelta {
+  std::string name{};
+  std::optional<std::string> value{};
+
+  bool operator==(const SystemPromptSectionDelta&) const = default;
+};
+
+struct BuildSystemPromptOptions {
+  // Custom prompt from `--system-prompt` or `SYSTEM.md` (replaces default
+  // preamble/tools/rules).
+  std::optional<std::string> custom_prompt{};
+  // Appended text from `--append-system-prompt` or `APPEND_SYSTEM.md`.
+  std::string append_system_prompt{};
+  // Tool names declared to the model. Defaults to read/bash/edit/write when
+  // empty.
+  std::vector<std::string> selected_tools{};
+  // Optional one-line descriptions keyed by tool name.
+  std::map<std::string, std::string> tool_snippets{};
+  // Optional additional guidelines.
+  std::vector<std::string> prompt_guidelines{};
+  // True when MCP server tools are registered.
+  bool has_mcp_tools{false};
+  std::string cwd{};
+  std::vector<ContextFile> context_files{};
+  std::vector<Skill> skills{};
+};
+
+// Builds ordered system prompt sections matching pi's
+// buildSystemPromptSections.
+[[nodiscard]] std::vector<SystemPromptSection> BuildSystemPromptSections(
+    const BuildSystemPromptOptions& options);
+
+// Renders ordered system prompt sections into one plain string (joined by
+// "\n\n").
+[[nodiscard]] std::string RenderSystemPromptSections(
+    const std::vector<SystemPromptSection>& sections);
+
+// Computes incremental section deltas between `previous` (currently replayed in
+// transcript) and `current` (desired). Removed sections emit `std::nullopt`.
+[[nodiscard]] std::vector<SystemPromptSectionDelta> DiffSystemPromptSections(
+    const std::vector<SystemPromptSection>& previous,
+    const std::vector<SystemPromptSection>& current);
+
+}  // namespace pike::config

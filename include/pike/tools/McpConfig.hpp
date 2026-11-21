@@ -32,9 +32,22 @@ struct McpConfig {
   std::string source_path{};
 };
 
+// Options controlling implicit MCP config discovery (ADR-0008).
+struct LoadMcpConfigOptions {
+  // Working directory used to locate trusted `<cwd>/.pike/mcp.json`.
+  std::string cwd{};
+  // Optional Agent Directory override; empty resolves PIKE_AGENT_DIR /
+  // `~/.pike/agent`.
+  std::string agent_dir{};
+  // When false, `<cwd>/.pike/mcp.json` is never loaded (Project Trust gate).
+  bool project_trusted{false};
+};
+
 // Loads MCP server definitions. Resolution order:
-//   $PIKE_MCP_CONFIG (an explicitly named file; missing is an error)
-//   $XDG_CONFIG_HOME/pike/mcp.json, else $HOME/.config/pike/mcp.json
+//   1. $PIKE_MCP_CONFIG (an explicitly named file; missing is an error)
+//   2. `<agent-dir>/mcp.json` (user scope; missing is empty)
+//      merged with `<cwd>/.pike/mcp.json` when `options.project_trusted` is
+//      true (project entries override user entries of the same name).
 // A missing implicit file is an empty configuration, not an error.
 //
 // Wire shape:
@@ -65,6 +78,7 @@ struct McpConfig {
 // missing/duplicated name, stdio without command, http without an http(s)
 // url, http carrying stdio fields or a non-empty "record_path", a
 // non-positive timeout/size, or incomplete OAuth endpoints.
-[[nodiscard]] Result<McpConfig> LoadMcpConfig();
+[[nodiscard]] Result<McpConfig> LoadMcpConfig(
+    const LoadMcpConfigOptions& options = {});
 
 }  // namespace pike::tools

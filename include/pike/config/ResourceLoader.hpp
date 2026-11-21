@@ -1,0 +1,101 @@
+#pragma once
+
+#include "pike/config/ContextFiles.hpp"
+#include "pike/config/Diagnostics.hpp"
+#include "pike/config/ProjectTrust.hpp"
+#include "pike/config/PromptTemplates.hpp"
+#include "pike/config/Settings.hpp"
+#include "pike/config/Skills.hpp"
+#include "pike/support/Result.hpp"
+
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace pike::config {
+
+struct ThemeResource {
+  std::string name{};
+  std::string file_path{};
+  ResourceScope scope{ResourceScope::kUser};
+
+  bool operator==(const ThemeResource&) const = default;
+};
+
+struct KeybindingsResource {
+  std::string file_path{};
+  bool exists{false};
+  std::string raw_json{};
+
+  bool operator==(const KeybindingsResource&) const = default;
+};
+
+struct ResourceLoaderOptions {
+  std::string cwd{};
+  std::string agent_dir{};
+  // CLI trust override (`--approve`/`-a` -> true, `--no-approve`/`-na` ->
+  // false).
+  std::optional<bool> project_trust_override{};
+  bool has_ui{false};
+  std::function<std::optional<ProjectTrustOption>(
+      std::string_view cwd, const std::vector<ProjectTrustOption>& options)>
+      trust_prompt{};
+  // Context & system prompt CLI flags.
+  bool no_context_files{false};
+  std::optional<std::string> system_prompt{};
+  std::vector<std::string> append_system_prompt{};
+  // Skills CLI flags.
+  bool no_skills{false};
+  std::vector<std::string> additional_skill_paths{};
+  // Prompt Templates CLI flags.
+  bool no_prompt_templates{false};
+  std::vector<std::string> additional_prompt_template_paths{};
+  // Themes CLI flags.
+  bool no_themes{false};
+  std::vector<std::string> additional_theme_paths{};
+};
+
+struct ResourceSnapshot {
+  std::string cwd{};
+  std::string agent_dir{};
+  ResolvedProjectTrust trust{};
+  LoadedSettings settings{};
+  std::vector<ContextFile> context_files{};
+  std::optional<std::string> system_prompt{};
+  std::optional<std::string> system_prompt_source_path{};
+  std::vector<std::string> append_system_prompt{};
+  std::vector<std::string> append_system_prompt_source_paths{};
+  std::vector<Skill> skills{};
+  std::vector<PromptTemplate> prompt_templates{};
+  std::vector<ThemeResource> themes{};
+  KeybindingsResource keybindings{};
+  std::vector<ResourceDiagnostic> diagnostics{};
+};
+
+// Unified owner of configuration, Project Trust, Context Files, Skills, Prompt
+// Templates, Themes, and Keybindings lifecycle (including atomic Reload()).
+class ResourceLoader {
+ public:
+  explicit ResourceLoader(ResourceLoaderOptions options);
+
+  // Resolves or re-resolves all resources from disk.
+  pike::Result<ResourceSnapshot> Reload();
+
+  void SetSessionTrustOverride(std::optional<bool> trusted);
+  // Clears any CLI `--approve` / `--no-approve` override so an explicit
+  // `/trust` decision persists and takes effect on subsequent reloads.
+  void ClearCliTrustOverride();
+  [[nodiscard]] const ResourceSnapshot& snapshot() const noexcept {
+    return snapshot_;
+  }
+  [[nodiscard]] const ResourceLoaderOptions& options() const noexcept {
+    return options_;
+  }
+
+ private:
+  ResourceLoaderOptions options_{};
+  std::optional<bool> session_trust_override_{};
+  ResourceSnapshot snapshot_{};
+};
+
+}  // namespace pike::config

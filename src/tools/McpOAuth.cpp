@@ -1,5 +1,7 @@
 #include "pike/tools/McpOAuth.hpp"
 
+#include "pike/config/AgentPaths.hpp"
+
 #include "pike/support/CurlDriver.hpp"
 
 #include <glaze/glaze.hpp>
@@ -397,17 +399,13 @@ Result<std::string> ResolveCredentialStorePath(std::string explicit_path) {
       env_path != nullptr && env_path[0] != '\0') {
     return std::string{env_path};
   }
-  if (const char* state_home = std::getenv("XDG_STATE_HOME");
-      state_home != nullptr && state_home[0] != '\0') {
-    return std::string{state_home} + "/pike/mcp-credentials.json";
-  }
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && home[0] != '\0') {
-    return std::string{home} + "/.local/state/pike/mcp-credentials.json";
+  const auto agent_dir = pike::config::DefaultAgentDir();
+  if (agent_dir.has_value()) {
+    return pike::config::McpCredentialsPath(*agent_dir);
   }
   return Fail(ErrorCode::kNotFound,
               "cannot resolve an MCP credential store path: set "
-              "PIKE_MCP_CREDENTIALS, XDG_STATE_HOME, or HOME");
+              "PIKE_MCP_CREDENTIALS, PIKE_AGENT_DIR, or HOME");
 }
 
 std::string DirectoryOf(const std::string& path) {

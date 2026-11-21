@@ -7,9 +7,10 @@ The human-readable map of pike's strict layering (engineering rule 4 in [AGENTS.
 | Module | Depends on | Third-party, kept private |
 | --- | --- | --- |
 | `pike_support` | Abseil (inlined_vector) | libcurl |
+| `pike_config` | `pike_support` | glaze |
 | `pike_ai` | `pike_support`, glaze | — |
-| `pike_tools` | `pike_ai`, `pike_support` | quickjs |
-| `pike_session` | `pike_ai`, `pike_tools`, Abseil (inlined_vector) | — |
+| `pike_tools` | `pike_ai`, `pike_config`, `pike_support` | quickjs |
+| `pike_session` | `pike_ai`, `pike_config`, `pike_tools`, Abseil (inlined_vector) | — |
 | `pike_frontend_runtime` | `pike_session`, `pike_support` | — |
 | `pike_frontend_cli` | `pike_frontend_runtime`, `pike_session`, `pike_support` | — |
 | `pike_frontend_tui` | `pike_frontend_runtime`, `pike_session`, `pike_support`, ftxui (a pure rasterizer, [ADR-0003](./adr/0003-ftxui-dom-with-main-screen-scrollback-flow.md)) | — |

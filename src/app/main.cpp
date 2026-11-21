@@ -2,6 +2,7 @@
 #include "pike/cli/ModelsCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
 #include "pike/cli/SessionsCommand.hpp"
+#include "pike/config/ResourceLoader.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/tui/TuiApp.hpp"
@@ -109,6 +110,8 @@ int main(int argc, char** argv) {
   std::string session_dir;
   std::string fork_arg;
   std::string session_name;
+  std::string system_prompt_arg;
+  pike::config::ResourceLoaderOptions resources;
   std::vector<std::string> prompt_parts;
   app.AddFlag("--print", "-p", "Run prompts in text print mode and exit",
               &print_mode)
@@ -132,6 +135,33 @@ int main(int argc, char** argv) {
                  &fork_arg)
       .AddOption("--name", "-n", "NAME", "Set session display name",
                  &session_name)
+      .AddOption("--system-prompt", "", "TEXT|FILE",
+                 "Override default system prompt with text or file contents",
+                 &system_prompt_arg)
+      .AddMultiOption("--append-system-prompt", "", "TEXT|FILE",
+                      "Append text or file contents to the system prompt "
+                      "(repeatable)",
+                      &resources.append_system_prompt)
+      .AddFlag("--no-context-files", "-nc",
+               "Disable AGENTS.md and CLAUDE.md discovery and loading",
+               &resources.no_context_files)
+      .AddMultiOption("--skill", "", "PATH",
+                      "Load a skill file or directory (repeatable)",
+                      &resources.additional_skill_paths)
+      .AddFlag("--no-skills", "-ns", "Disable skills discovery and loading",
+               &resources.no_skills)
+      .AddMultiOption("--prompt-template", "", "PATH",
+                      "Load a prompt template file or directory (repeatable)",
+                      &resources.additional_prompt_template_paths)
+      .AddFlag("--no-prompt-templates", "-np",
+               "Disable prompt template discovery and loading",
+               &resources.no_prompt_templates)
+      .AddFlagCallback(
+          "--approve", "-a", "Trust project-local files for this run",
+          [&resources]() { resources.project_trust_override = true; })
+      .AddFlagCallback(
+          "--no-approve", "-na", "Ignore project-local files for this run",
+          [&resources]() { resources.project_trust_override = false; })
       .SetPositionalTarget("prompt",
                            "Prompt text (repeatable; @path adds a text file)",
                            &prompt_parts);
@@ -166,6 +196,10 @@ int main(int argc, char** argv) {
         return 2;
       }
 
+      if (!system_prompt_arg.empty()) {
+        resources.system_prompt = system_prompt_arg;
+      }
+
       const pike::session::SessionOpenSpec session_spec =
           BuildSessionOpenSpec(continue_session, no_session, session_arg,
                                session_id, session_dir, fork_arg, session_name);
@@ -184,6 +218,7 @@ int main(int argc, char** argv) {
         }
         return pike::tui::RunTui(pike::tui::TuiOptions{
             .session = session_spec,
+            .resources = std::move(resources),
             .open_resume_picker = resume_picker,
             .initial_prompt = std::move(prompt),
         });
@@ -232,6 +267,7 @@ int main(int argc, char** argv) {
       return pike::cli::RunPrintMode(pike::cli::PrintOptions{
           .prompts = std::move(*prompts),
           .session = session_spec,
+          .resources = std::move(resources),
       });
     }
   }

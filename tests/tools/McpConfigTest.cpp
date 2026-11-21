@@ -85,10 +85,10 @@ void WriteFile(const std::string& path, std::string_view content) {
 
 TEST_CASE("MCP config: a missing implicit file is an empty configuration") {
   ScopedEnv explicit_path{"PIKE_MCP_CONFIG"};
-  ScopedEnv xdg{"XDG_CONFIG_HOME"};
+  ScopedEnv agent_dir{"PIKE_AGENT_DIR"};
   ScopedEnv home{"HOME"};
   TempDir dir;
-  xdg.Set(dir.Path());
+  agent_dir.Set(dir.Path());
   home.Unset();
 
   const auto config = pike::tools::LoadMcpConfig();
@@ -135,25 +135,49 @@ TEST_CASE("MCP config: parses stdio servers with arguments and timeouts") {
 }
 
 TEST_CASE(
-    "MCP config: the XDG location is discovered when no explicit path is set") {
-  TempDir config_home;
-  const std::string pike_dir = config_home.Path() + "/pike";
-  REQUIRE(::mkdir(pike_dir.c_str(), 0755) == 0);
-  const std::string path = pike_dir + "/mcp.json";
-  WriteFile(path, R"({"servers":[{"name":"demo","command":"demo-server"}]})");
+    "MCP config: Agent Directory and trust-gated project .pike/mcp.json "
+    "discovery") {
+  TempDir root;
+  const std::string agent_dir = root.Path() + "/agent";
+  const std::string workspace = root.Path() + "/workspace";
+  const std::string proj_pike = workspace + "/.pike";
+  REQUIRE(::mkdir(agent_dir.c_str(), 0755) == 0);
+  REQUIRE(::mkdir(workspace.c_str(), 0755) == 0);
+  REQUIRE(::mkdir(proj_pike.c_str(), 0755) == 0);
+
+  const std::string user_path = agent_dir + "/mcp.json";
+  WriteFile(user_path, R"({"servers":[{"name":"demo","command":"user-server"},)"
+                       R"({"name":"shared","command":"user-shared"}]})");
+  WriteFile(proj_pike + "/mcp.json",
+            R"({"servers":[{"name":"shared","command":"proj-shared"},)"
+            R"({"name":"local","command":"proj-local"}]})");
 
   ScopedEnv explicit_path{"PIKE_MCP_CONFIG"};
   explicit_path.Unset();
-  ScopedEnv xdg{"XDG_CONFIG_HOME"};
-  xdg.Set(config_home.Path());
+  ScopedEnv env_agent{"PIKE_AGENT_DIR"};
+  env_agent.Set(agent_dir);
   ScopedEnv home{"HOME"};
   home.Unset();
 
-  const auto config = pike::tools::LoadMcpConfig();
-  REQUIRE(config.has_value());
-  CHECK(config->source_path == path);
-  REQUIRE(config->servers.size() == 1);
-  CHECK(config->servers[0].stdio.name == "demo");
+  // Untrusted workspace loads only <agent-dir>/mcp.json and never
+  // .pike/mcp.json.
+  const auto untrusted =
+      pike::tools::LoadMcpConfig({.cwd = workspace, .project_trusted = false});
+  REQUIRE(untrusted.has_value());
+  CHECK(untrusted->source_path == user_path);
+  REQUIRE(untrusted->servers.size() == 2);
+  CHECK(untrusted->servers[0].stdio.name == "demo");
+  CHECK(untrusted->servers[1].stdio.argv[0] == "user-shared");
+
+  // Trusted workspace merges .pike/mcp.json, overriding matching names.
+  const auto trusted =
+      pike::tools::LoadMcpConfig({.cwd = workspace, .project_trusted = true});
+  REQUIRE(trusted.has_value());
+  REQUIRE(trusted->servers.size() == 3);
+  CHECK(trusted->servers[0].stdio.name == "demo");
+  CHECK(trusted->servers[1].stdio.name == "shared");
+  CHECK(trusted->servers[1].stdio.argv[0] == "proj-shared");
+  CHECK(trusted->servers[2].stdio.name == "local");
 }
 
 TEST_CASE("MCP config: a missing explicit path is an error") {

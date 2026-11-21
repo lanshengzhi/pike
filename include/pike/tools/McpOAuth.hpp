@@ -47,8 +47,7 @@ class McpOAuthSession {
   using AuthorizationPresenter = std::function<void(std::string_view)>;
 
   // Opens the durable 0600 credential store asynchronously on the EventLoop
-  // (using $PIKE_MCP_CREDENTIALS, $XDG_STATE_HOME/pike/mcp-credentials.json,
-  // or $HOME/.local/state/pike/mcp-credentials.json when
+  // (using $PIKE_MCP_CREDENTIALS or `<agent-dir>/mcp-credentials.json` when
   // `credential_store_path` is empty), loads any stored credential for
   // `server_url`, and refreshes it proactively if inside the refresh skew
   // window. An expired credential without a refresh token is discarded so the
