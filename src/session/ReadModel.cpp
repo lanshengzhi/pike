@@ -175,6 +175,32 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           next.recovery.phase = RecoveryPhase::kCompacting;
           next.recovery.retry_remaining_ms = 0;
           next.recovery.error_code = value.error_code;
+        } else if constexpr (std::is_same_v<T, CompactionFinished>) {
+          next.recovery.phase = RecoveryPhase::kIdle;
+          next.recovery.retry_remaining_ms = 0;
+          next.recovery.error_code.clear();
+        } else if constexpr (std::is_same_v<T, SessionSettingsChanged>) {
+          if (value.provider.has_value()) {
+            next.provider = *value.provider;
+          }
+          if (value.model.has_value()) {
+            next.model = *value.model;
+          }
+          if (value.thinking_level.has_value()) {
+            next.thinking_level = *value.thinking_level;
+          }
+          if (value.steering_mode.has_value()) {
+            next.steering_mode = *value.steering_mode;
+          }
+          if (value.follow_up_mode.has_value()) {
+            next.follow_up_mode = *value.follow_up_mode;
+          }
+          if (value.auto_compaction_enabled.has_value()) {
+            next.auto_compaction_enabled = *value.auto_compaction_enabled;
+          }
+          if (value.auto_retry_enabled.has_value()) {
+            next.auto_retry_enabled = *value.auto_retry_enabled;
+          }
         } else if constexpr (std::is_same_v<T, RunFinished>) {
           next.status = SessionStatus::kIdle;
           next.streaming_text.clear();
@@ -195,11 +221,13 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           }
         } else if constexpr (std::is_same_v<T, SessionReplaced>) {
           next.session_id = value.session_id;
+          next.session_timestamp = value.session_timestamp;
           next.session_file = value.session_file;
           next.session_dir = value.session_dir;
           next.cwd = value.cwd;
           next.parent_session = value.parent_session;
           next.session_name = value.session_name;
+          next.provider = value.provider;
           next.model = value.model;
           next.thinking_level = value.thinking_level;
           next.persisted = value.persisted;

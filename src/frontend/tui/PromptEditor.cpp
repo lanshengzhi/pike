@@ -1,6 +1,6 @@
 #include "PromptEditor.hpp"
 
-#include <ftxui/screen/string.hpp>
+#include "TextLayout.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -76,7 +76,7 @@ std::size_t NextCodepoint(std::string_view text, std::size_t index) {
   return index;
 }
 
-int DisplayWidth(std::string_view text) { return ftxui::string_width(text); }
+int DisplayWidth(std::string_view text) { return VisibleWidth(text); }
 
 EditorLayout LayoutEditor(std::string_view text, std::size_t cursor,
                           int wrap_width) {
@@ -225,6 +225,15 @@ bool PromptEditor::EraseToLineStart() {
   }
   text_.erase(start, cursor_ - start);
   cursor_ = start;
+  return true;
+}
+
+bool PromptEditor::EraseToLineEnd() {
+  const std::size_t end = LineEndFor(text_, cursor_);
+  if (end == cursor_) {
+    return false;
+  }
+  text_.erase(cursor_, end - cursor_);
   return true;
 }
 

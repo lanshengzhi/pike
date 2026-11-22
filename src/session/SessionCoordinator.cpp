@@ -134,7 +134,9 @@ ReadResources ProjectResources(const pike::config::ResourceSnapshot& snap,
   out.keybindings = ReadKeybindings{
       .file_path = snap.keybindings.file_path,
       .exists = snap.keybindings.exists,
+      .raw_json = snap.keybindings.raw_json,
   };
+  out.settings = snap.settings.merged;
   out.diagnostics.reserve(snap.diagnostics.size());
   for (const pike::config::ResourceDiagnostic& d : snap.diagnostics) {
     out.diagnostics.push_back(ReadResourceDiagnostic{
@@ -159,6 +161,16 @@ std::string JoinAppendSystemPrompts(const std::vector<std::string>& parts) {
     out += p;
   }
   return out;
+}
+
+std::string QueueDeliveryModeName(pike::config::QueueDeliveryMode mode) {
+  switch (mode) {
+    case pike::config::QueueDeliveryMode::kOneAtATime:
+      return "one-at-a-time";
+    case pike::config::QueueDeliveryMode::kAll:
+      return "all";
+  }
+  return "one-at-a-time";
 }
 
 }  // namespace
@@ -239,24 +251,28 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
     pike::config::ResourceSnapshot snapshot, bool publish_patch) {
   const pike::config::Settings& merged = snapshot.settings.merged;
 
-  // Apply retry & compaction settings from settings.json (respecting any
-  // explicit PIKE_RECOVERY_MAX_RETRIES override).
+  // Apply retry, compaction, and queue settings from settings.json (respecting
+  // any explicit PIKE_RECOVERY_MAX_RETRIES override).
   config.compaction.enabled = merged.compaction.enabled;
   config.compaction.reserve_tokens = merged.compaction.reserve_tokens;
   config.compaction.keep_recent_tokens = merged.compaction.keep_recent_tokens;
+  config.steering_mode = merged.steering_mode;
+  config.follow_up_mode = merged.follow_up_mode;
   if (config.env_recovery_max_retries.has_value()) {
     config.recovery.max_retries = *config.env_recovery_max_retries;
   } else {
     config.recovery.max_retries =
         merged.retry.enabled ? merged.retry.max_retries : 0;
   }
+  config.auto_retry_enabled = merged.retry.enabled;
   config.recovery.base_retry_delay =
       std::chrono::milliseconds{merged.retry.base_delay_ms};
   config.recovery.max_retry_delay =
       std::chrono::milliseconds{merged.retry.max_agent_delay_ms};
 
   std::optional<std::string> updated_thinking;
-  if (merged.default_thinking_level.has_value()) {
+  if (config.thinking == pike::ai::ThinkingLevel::kOff &&
+      merged.default_thinking_level.has_value()) {
     if (const auto parsed =
             pike::ai::ParseThinkingLevel(*merged.default_thinking_level);
         parsed.has_value()) {
@@ -307,6 +323,10 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
     });
   } else {
     state.resources = std::move(projected);
+    state.steering_mode = QueueDeliveryModeName(config.steering_mode);
+    state.follow_up_mode = QueueDeliveryModeName(config.follow_up_mode);
+    state.auto_compaction_enabled = config.compaction.enabled;
+    state.auto_retry_enabled = config.auto_retry_enabled;
     if (updated_thinking.has_value()) {
       state.thinking_level = std::move(*updated_thinking);
     }
@@ -465,10 +485,11 @@ void SessionCoordinator::Impl::ApplyModelMetadata(
   if (config.model.empty()) {
     config.model = info.id;
   }
-  if (config.provider.empty() && !info.provider.empty()) {
+  if (!info.provider.empty()) {
     config.provider = info.provider;
   }
   state.model = config.model;
+  state.provider = config.provider;
   config.compaction.context_window_tokens =
       info.context_window > 0 ? static_cast<std::size_t>(info.context_window)
                               : 0;
@@ -488,17 +509,23 @@ ReadModelBase SessionCoordinator::Impl::BuildBase(
   const SessionContextSettings ctx = history.ContextSettings();
   ReadModelBase base;
   base.session_id = std::string{history.session_id()};
+  base.session_timestamp = history.header().timestamp;
   base.session_file = std::string{history.session_file()};
   base.session_dir =
       journal != nullptr ? std::string{journal->session_dir()} : std::string{};
   base.cwd = std::string{history.cwd()};
   base.parent_session = std::string{history.parent_session()};
   base.session_name = history.SessionName();
+  base.provider = !ctx.provider.empty() ? ctx.provider : config.provider;
   base.model = !ctx.model_id.empty() ? ctx.model_id : config.model;
   base.thinking_level =
       !ctx.thinking_level.empty() && ctx.thinking_level != "off"
           ? ctx.thinking_level
           : std::string{pike::ai::ThinkingLevelName(config.thinking)};
+  base.steering_mode = QueueDeliveryModeName(config.steering_mode);
+  base.follow_up_mode = QueueDeliveryModeName(config.follow_up_mode);
+  base.auto_compaction_enabled = config.compaction.enabled;
+  base.auto_retry_enabled = config.auto_retry_enabled;
   base.persisted = journal != nullptr ? journal->is_persisted() : false;
   base.active_cursor = std::string{history.active_cursor()};
   base.lineage = ProjectLineage(history.LineageIds());
@@ -511,6 +538,8 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
     std::string reason, std::string forked_editor_text) {
   adapter.SetSessionAffinity(history.session_id());
   const SessionContextSettings ctx = history.ContextSettings();
+  const std::string effective_provider =
+      !ctx.provider.empty() ? ctx.provider : config.provider;
   const std::string effective_model =
       !ctx.model_id.empty() ? ctx.model_id : config.model;
   const std::string effective_thinking =
@@ -520,6 +549,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
   Publish(SessionReplaced{
       .reason = std::move(reason),
       .session_id = std::string{history.session_id()},
+      .session_timestamp = history.header().timestamp,
       .session_file = std::string{history.session_file()},
       .session_dir = owned != nullptr
                          ? std::string{owned->journal.session_dir()}
@@ -527,6 +557,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .cwd = std::string{history.cwd()},
       .parent_session = std::string{history.parent_session()},
       .session_name = history.SessionName(),
+      .provider = effective_provider,
       .model = effective_model,
       .thinking_level = effective_thinking,
       .persisted = owned != nullptr && owned->journal.is_persisted(),
@@ -625,24 +656,32 @@ Result<void> SessionCoordinator::Impl::EnqueuePrompt(
       .id = next_queued_prompt_id++,
       .delivery = command.delivery,
       .text = ExpandUserPrompt(command.prompt),
+      .images = command.images,
   });
   PublishQueue(std::move(queued));
   return Ok();
 }
 
-std::optional<QueuedPrompt> SessionCoordinator::Impl::TakeQueuedPrompt(
+std::vector<QueuedPrompt> SessionCoordinator::Impl::TakeQueuedPrompts(
     PromptDelivery delivery) {
-  std::vector<QueuedPrompt> queued = state.queued_prompts;
-  for (auto it = queued.begin(); it != queued.end(); ++it) {
-    if (it->delivery != delivery) {
-      continue;
+  const pike::config::QueueDeliveryMode mode =
+      delivery == PromptDelivery::kSteer ? config.steering_mode
+                                         : config.follow_up_mode;
+  std::vector<QueuedPrompt> taken;
+  std::vector<QueuedPrompt> remaining;
+  remaining.reserve(state.queued_prompts.size());
+  for (const QueuedPrompt& item : state.queued_prompts) {
+    if (item.delivery == delivery &&
+        (mode == pike::config::QueueDeliveryMode::kAll || taken.empty())) {
+      taken.push_back(item);
+    } else {
+      remaining.push_back(item);
     }
-    QueuedPrompt taken = *it;
-    queued.erase(it);
-    PublishQueue(std::move(queued));
-    return taken;
   }
-  return std::nullopt;
+  if (!taken.empty()) {
+    PublishQueue(std::move(remaining));
+  }
+  return taken;
 }
 
 Result<void> SessionCoordinator::Impl::SubmitPromptRun(
@@ -650,13 +689,13 @@ Result<void> SessionCoordinator::Impl::SubmitPromptRun(
   if (state.status == SessionStatus::kClosed) {
     return Fail(ErrorCode::kInvalidArgument, "session is closed");
   }
-  if (state.status == SessionStatus::kRunning) {
+  if (state.status == SessionStatus::kRunning || command.queue_only) {
     return EnqueuePrompt(command);
   }
   const std::string expanded = ExpandUserPrompt(command.prompt);
   last_run_error.reset();
   Publish(PromptAdmitted{.prompt = expanded});
-  StartPromptRun(expanded);
+  StartPromptRun(expanded, command.images);
   return Ok();
 }
 
@@ -689,7 +728,31 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
         .model_id = config.model,
     }}));
   } else {
-    state.model = config.model;
+    Publish(SessionSettingsChanged{
+        .provider = config.provider,
+        .model = config.model,
+    });
+  }
+  RefreshBashSessionEnv();
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
+    const SetThinkingLevel& command) {
+  if (state.status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  pike::ai::ThinkingLevel effective = command.level;
+  if (const auto info = adapter.ResolveModel(config.model); info.has_value()) {
+    effective = info->ClampThinking(command.level);
+  }
+  config.thinking = effective;
+  const std::string level_name{pike::ai::ThinkingLevelName(effective)};
+  if (!history.entries().empty()) {
+    PIKE_TRY(CommitRecord(ConversationRecord{
+        ThinkingLevelChangeRecord{.thinking_level = level_name}}));
+  } else {
+    Publish(SessionSettingsChanged{.thinking_level = level_name});
   }
   RefreshBashSessionEnv();
   return Ok();
@@ -704,6 +767,12 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot compact during a prompt run");
   }
+
+  Publish(CompactionStarted{
+      .reason = "manual",
+      .error_code = {},
+      .compaction_attempt = 1,
+  });
 
   const ContextCompaction compaction{config.compaction};
   auto sync_result = std::make_shared<std::optional<Result<void>>>();
@@ -720,20 +789,56 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
         *done = true;
         active_compact_cancel = {};
         if (!record.has_value()) {
+          const bool aborted =
+              record.error().code == pike::ErrorCode::kCancelled;
+          Publish(CompactionFinished{
+              .reason = "manual",
+              .success = false,
+              .aborted = aborted,
+              .will_retry = false,
+              .error_message = record.error().message,
+          });
           *sync_result = std::unexpected(std::move(record.error()));
           return;
         }
         if (!record->has_value()) {
-          *sync_result = Fail(ErrorCode::kInvalidArgument,
-                              "nothing to compact: the active context already "
-                              "fits the keep-recent budget");
+          const std::string msg =
+              "nothing to compact: the active context already fits the "
+              "keep-recent budget";
+          Publish(CompactionFinished{
+              .reason = "manual",
+              .success = false,
+              .aborted = false,
+              .will_retry = false,
+              .error_message = msg,
+          });
+          *sync_result = Fail(ErrorCode::kInvalidArgument, msg);
           return;
         }
-        auto committed = CommitRecord(ConversationRecord{std::move(**record)});
+        CompactionBoundaryRecord boundary = std::move(**record);
+        CompactionFinished finished_patch{
+            .reason = "manual",
+            .success = true,
+            .aborted = false,
+            .will_retry = false,
+            .summary = boundary.summary,
+            .first_kept_record_id = boundary.first_kept_record_id,
+            .tokens_before = boundary.tokens_before,
+            .usage = boundary.usage,
+        };
+        auto committed = CommitRecord(ConversationRecord{std::move(boundary)});
         if (!committed.has_value()) {
+          Publish(CompactionFinished{
+              .reason = "manual",
+              .success = false,
+              .aborted = false,
+              .will_retry = false,
+              .error_message = committed.error().message,
+          });
           *sync_result = std::unexpected(std::move(committed.error()));
           return;
         }
+        Publish(std::move(finished_patch));
         *sync_result = Ok();
       },
       CompactionRequest{
@@ -747,6 +852,19 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
     return sync_result->has_value() ? std::move(**sync_result) : Ok();
   }
   active_compact_cancel = std::move(op.cancel);
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitAbortUserBash() {
+  if (active_user_bash_cancel) {
+    auto cancel_fn = std::move(active_user_bash_cancel);
+    active_user_bash_cancel = {};
+    cancel_fn();
+  } else if (active_user_bash_op.has_value()) {
+    const pike::OpId op = *active_user_bash_op;
+    active_user_bash_op.reset();
+    (void)user_bash_procs.Cancel(op);
+  }
   return Ok();
 }
 
@@ -1333,10 +1451,50 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           return Ok();
         } else if constexpr (std::is_same_v<T, RunUserBash>) {
           return SubmitUserBash(value);
+        } else if constexpr (std::is_same_v<T, AbortUserBash>) {
+          return SubmitAbortUserBash();
         } else if constexpr (std::is_same_v<T, SwitchModel>) {
           return SubmitSwitchModel(value);
+        } else if constexpr (std::is_same_v<T, SetThinkingLevel>) {
+          return SubmitSetThinkingLevel(value);
         } else if constexpr (std::is_same_v<T, CompactSession>) {
           return SubmitCompact(value);
+        } else if constexpr (std::is_same_v<T, SetAutoCompaction>) {
+          if (state.status == SessionStatus::kClosed) {
+            return Fail(ErrorCode::kInvalidArgument, "session is closed");
+          }
+          config.compaction.enabled = value.enabled;
+          Publish(SessionSettingsChanged{
+              .auto_compaction_enabled = value.enabled,
+          });
+          return Ok();
+        } else if constexpr (std::is_same_v<T, SetQueueMode>) {
+          if (state.status == SessionStatus::kClosed) {
+            return Fail(ErrorCode::kInvalidArgument, "session is closed");
+          }
+          SessionSettingsChanged patch;
+          if (value.steering_mode.has_value()) {
+            config.steering_mode = *value.steering_mode;
+            patch.steering_mode = QueueDeliveryModeName(config.steering_mode);
+          }
+          if (value.follow_up_mode.has_value()) {
+            config.follow_up_mode = *value.follow_up_mode;
+            patch.follow_up_mode = QueueDeliveryModeName(config.follow_up_mode);
+          }
+          Publish(std::move(patch));
+          return Ok();
+        } else if constexpr (std::is_same_v<T, SetAutoRetry>) {
+          if (state.status == SessionStatus::kClosed) {
+            return Fail(ErrorCode::kInvalidArgument, "session is closed");
+          }
+          config.auto_retry_enabled = value.enabled;
+          Publish(SessionSettingsChanged{
+              .auto_retry_enabled = value.enabled,
+          });
+          return Ok();
+        } else if constexpr (std::is_same_v<T, AbortRetry>) {
+          AbortActiveRetry();
+          return Ok();
         } else if constexpr (std::is_same_v<T, ClearQueuedPrompts>) {
           if (state.queued_prompts.empty()) {
             return Ok();

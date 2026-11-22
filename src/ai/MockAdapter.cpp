@@ -281,6 +281,43 @@ bool MockAdapter::CancelActive() {
   return true;
 }
 
+Result<void> MockAdapter::ValidateModel(std::string_view model) const {
+  if (script_.models.empty() || model.empty()) {
+    return Ok();
+  }
+  for (const ModelInfo& info : script_.models) {
+    if (info.id == model) {
+      return Ok();
+    }
+  }
+  return Fail(ErrorCode::kNotFound,
+              "mock model '" + std::string{model} + "' not found");
+}
+
+Result<void> MockAdapter::SelectModel(std::string_view model) {
+  return ValidateModel(model);
+}
+
+std::optional<ModelInfo> MockAdapter::ResolveModel(
+    std::string_view model) const {
+  if (script_.models.empty()) {
+    return std::nullopt;
+  }
+  if (model.empty()) {
+    return script_.models.front();
+  }
+  for (const ModelInfo& info : script_.models) {
+    if (info.id == model) {
+      return info;
+    }
+  }
+  return std::nullopt;
+}
+
+std::vector<ModelInfo> MockAdapter::CatalogModels() const {
+  return script_.models;
+}
+
 Result<pike::OpId> MockAdapter::StartStream(const InferenceRequest& request,
                                             EventCallback on_event,
                                             CompletionCallback on_complete) {
@@ -348,8 +385,107 @@ Result<void> MockAdapter::StreamOne(const MockTurn& turn,
   return Ok();
 }
 
+namespace {
+
+Result<std::vector<ModelInfo>> ParseMockModelsFromEnv() {
+  const char* raw = std::getenv("PIKE_MOCK_MODELS");
+  if (raw == nullptr || raw[0] == '\0') {
+    return std::vector<ModelInfo>{};
+  }
+  std::string json_text{raw};
+  const std::size_t first_non_ws = json_text.find_first_not_of(" \t\r\n");
+  if (first_non_ws != std::string::npos && json_text[first_non_ws] != '[') {
+    PIKE_ASSIGN_OR_RETURN(json_text, ReadFile(raw));
+  }
+  glz::generic parsed{};
+  if (const auto ec = glz::read_json(parsed, json_text);
+      ec || !parsed.is_array()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "PIKE_MOCK_MODELS must be a JSON array of model entries");
+  }
+  std::vector<ModelInfo> out;
+  for (const glz::generic& item : parsed.get_array()) {
+    if (!item.is_object()) {
+      continue;
+    }
+    const auto& obj = item.get_object();
+    ModelInfo info;
+    if (auto it = obj.find("id"); it != obj.end() && it->second.is_string()) {
+      info.id = it->second.get<std::string>();
+    }
+    if (info.id.empty()) {
+      continue;
+    }
+    if (auto it = obj.find("name"); it != obj.end() && it->second.is_string()) {
+      info.name = it->second.get<std::string>();
+    } else {
+      info.name = info.id;
+    }
+    if (auto it = obj.find("provider");
+        it != obj.end() && it->second.is_string()) {
+      info.provider = it->second.get<std::string>();
+    } else {
+      info.provider = "mock";
+    }
+    if (auto it = obj.find("context_window");
+        it != obj.end() && it->second.is_number()) {
+      info.context_window = static_cast<std::int64_t>(it->second.get<double>());
+    }
+    if (auto it = obj.find("max_output_tokens");
+        it != obj.end() && it->second.is_number()) {
+      info.max_output_tokens =
+          static_cast<std::int64_t>(it->second.get<double>());
+    }
+    if (auto it = obj.find("input_modalities");
+        it != obj.end() && it->second.is_array()) {
+      info.input_modalities.clear();
+      for (const glz::generic& mod : it->second.get_array()) {
+        if (mod.is_string()) {
+          if (const auto parsed_mod =
+                  ParseInputModality(mod.get<std::string>());
+              parsed_mod.has_value()) {
+            info.input_modalities.push_back(*parsed_mod);
+          }
+        }
+      }
+      if (info.input_modalities.empty()) {
+        info.input_modalities.push_back(InputModality::kText);
+      }
+    }
+    if (auto it = obj.find("reasoning_levels");
+        it != obj.end() && it->second.is_array()) {
+      for (const glz::generic& lvl : it->second.get_array()) {
+        if (lvl.is_string()) {
+          if (const auto parsed_lvl =
+                  ParseThinkingLevel(lvl.get<std::string>());
+              parsed_lvl.has_value() && *parsed_lvl != ThinkingLevel::kOff) {
+            info.reasoning_levels.push_back(*parsed_lvl);
+            if (static_cast<std::uint8_t>(*parsed_lvl) >
+                static_cast<std::uint8_t>(info.thinking.max_level)) {
+              info.thinking.max_level = *parsed_lvl;
+            }
+          }
+        }
+      }
+    }
+    if (auto it = obj.find("reasoning");
+        it != obj.end() && it->second.is_boolean() && it->second.get<bool>() &&
+        info.reasoning_levels.empty()) {
+      info.reasoning_levels = {ThinkingLevel::kMinimal, ThinkingLevel::kLow,
+                               ThinkingLevel::kMedium,  ThinkingLevel::kHigh,
+                               ThinkingLevel::kXHigh,   ThinkingLevel::kMax};
+      info.thinking.max_level = ThinkingLevel::kMax;
+    }
+    out.push_back(std::move(info));
+  }
+  return out;
+}
+
+}  // namespace
+
 Result<MockScript> MockScriptFromEnv() {
   MockScript script;
+  PIKE_ASSIGN_OR_RETURN(script.models, ParseMockModelsFromEnv());
 
   std::optional<Error> parsed_error;
   if (const char* error_spec = std::getenv("PIKE_MOCK_ERROR");

@@ -70,17 +70,21 @@ struct SessionCoordinator::Impl {
 
   void PublishQueue(std::vector<QueuedPrompt> prompts);
   Result<void> EnqueuePrompt(const SubmitPrompt& command);
-  std::optional<QueuedPrompt> TakeQueuedPrompt(PromptDelivery delivery);
+  std::vector<QueuedPrompt> TakeQueuedPrompts(PromptDelivery delivery);
 
   // Implemented in src/session/PromptRun.cpp: governs one admitted Prompt Run
   // asynchronously on the EventLoop (ADR-0012).
-  void StartPromptRun(std::string_view user_prompt);
+  void StartPromptRun(std::string_view user_prompt,
+                      std::vector<pike::ai::ImageBlock> images = {});
   void CancelActiveRun();
+  void AbortActiveRetry();
 
   Result<void> SubmitPromptRun(const SubmitPrompt& command);
   Result<void> SubmitSwitchModel(const SwitchModel& command);
+  Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
   Result<void> SubmitCompact(const CompactSession& command);
   Result<void> SubmitUserBash(const RunUserBash& command);
+  Result<void> SubmitAbortUserBash();
   Result<void> SubmitNewSession(const NewSession& command);
   Result<void> SubmitResumeSession(const ResumeSession& command);
   Result<void> SubmitForkSession(const ForkSession& command);

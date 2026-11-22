@@ -86,8 +86,8 @@ std::vector<std::string> MockEnv(const std::string& session_dir,
 }  // namespace
 
 TEST_CASE(
-    "Session E2E: pike sessions lists a persisted JSONL v3 session and "
-    "--session / --continue continue it") {
+    "Session E2E: JSONL v3 session persistence and --session / --continue "
+    "continue it") {
   pike::test::TempSessionDb temp;
   TempDir capture_first{"/tmp/pike-session-capture-XXXXXX"};
   TempDir capture_session{"/tmp/pike-session-capture-XXXXXX"};
@@ -118,12 +118,6 @@ TEST_CASE(
   // SystemMessage + UserPrompt + AssistantTurn (all `type: "message"` entries,
   // matching pi's SessionInfo.messageCount).
   CHECK((*listed)[0].message_count == 3);
-
-  const RunResult sessions = RunPike({"sessions"}, env_first);
-  CHECK(sessions.exit_code == 0);
-  CHECK(sessions.stdout_text.find(session_id) != std::string::npos);
-  CHECK(sessions.stdout_text.find("my named session") != std::string::npos);
-  CHECK(sessions.stderr_text.empty());
 
   // --session accepts a prefix of the session ID.
   const std::string prefix = session_id.substr(0, 8);
@@ -273,16 +267,9 @@ TEST_CASE(
   CHECK((*listed)[0].session_id == "my-custom.id_1");
 }
 
-TEST_CASE(
-    "Session E2E: sessions and CLI session flags surface typed configuration "
-    "errors") {
+TEST_CASE("Session E2E: CLI session flags surface typed configuration errors") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
-
-  const RunResult empty =
-      RunPike({"sessions"}, {"PIKE_SESSION_DIR=" + temp.path()});
-  CHECK(empty.exit_code == 0);
-  CHECK(empty.stdout_text.find("No sessions recorded.") != std::string::npos);
 
   const RunResult missing =
       RunPike({"--session", "s-missing", "--print", "hello"},
@@ -319,16 +306,15 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Session E2E: pike sessions does not create a directory that never "
+    "Session E2E: ListPersistedSessions does not create a directory that never "
     "existed") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
   const std::string path = temp.path();
 
-  const RunResult result = RunPike({"sessions"}, {"PIKE_SESSION_DIR=" + path});
-  CHECK(result.exit_code == 0);
-  CHECK(result.stdout_text.find("No sessions recorded.") != std::string::npos);
-  CHECK(result.stderr_text.empty());
+  const auto listed = pike::session::ListPersistedSessions(path);
+  REQUIRE(listed.has_value());
+  CHECK(listed->empty());
   CHECK(!std::filesystem::exists(path));
 }
 
@@ -344,16 +330,14 @@ TEST_CASE("Session E2E: an early failed run leaves no empty session listed") {
   CHECK(aborted.exit_code != 0);
   CHECK(aborted.stderr_text.find("Error[RateLimited]") != std::string::npos);
 
-  const RunResult listed =
-      RunPike({"sessions"}, {"PIKE_SESSION_DIR=" + temp.path()});
-  CHECK(listed.exit_code == 0);
-  CHECK(listed.stdout_text.find("No sessions recorded.") != std::string::npos);
-  CHECK(listed.stderr_text.empty());
+  const auto listed = pike::session::ListPersistedSessions(temp.path());
+  REQUIRE(listed.has_value());
+  CHECK(listed->empty());
 }
 
 TEST_CASE(
-    "Session E2E: pike sessions lists JSONL sessions inside a read-only "
-    "directory") {
+    "Session E2E: ListPersistedSessions lists JSONL sessions inside a "
+    "read-only directory") {
   if (::geteuid() == 0) {
     return;  // Root bypasses directory permissions.
   }
@@ -367,11 +351,10 @@ TEST_CASE(
   REQUIRE(first.exit_code == 0);
 
   REQUIRE(::chmod(temp.path().c_str(), 0555) == 0);
-  const RunResult listed =
-      RunPike({"sessions"}, {"PIKE_SESSION_DIR=" + temp.path()});
+  const auto listed = pike::session::ListPersistedSessions(temp.path());
   REQUIRE(::chmod(temp.path().c_str(), 0755) == 0);
 
-  CHECK(listed.exit_code == 0);
-  CHECK(listed.stdout_text.find("first prompt") != std::string::npos);
-  CHECK(listed.stderr_text.empty());
+  REQUIRE(listed.has_value());
+  REQUIRE(listed->size() == 1);
+  CHECK((*listed)[0].title == "first prompt");
 }

@@ -8,7 +8,7 @@ namespace pike::tui {
 
 // RAII raw-mode terminal owner. Restores the exact original termios on
 // destruction so an interrupted or failed TUI never leaves the shell in raw
-// mode. Input/output file descriptors are the process's STDIN/STDOUT.
+// mode. Also supports Suspend()/Resume() for spawning external editors.
 class RawTerminal {
  public:
   static pike::Result<RawTerminal> Enable();
@@ -19,6 +19,9 @@ class RawTerminal {
   RawTerminal& operator=(const RawTerminal&) = delete;
   ~RawTerminal();
 
+  void Suspend();
+  [[nodiscard]] pike::Status Resume();
+
   [[nodiscard]] bool active() const { return active_; }
 
  private:
@@ -26,6 +29,8 @@ class RawTerminal {
   void Restore();
 
   termios original_{};
+  termios raw_{};
+  bool has_original_{false};
   bool active_{false};
 };
 

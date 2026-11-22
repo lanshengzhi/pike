@@ -21,7 +21,7 @@ _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
 # Public headers under include/ may only include pike/ headers, C++ standard
 # library headers (no '.' or '/'), standard C/POSIX system headers below, or an
 # explicitly allowlisted public third-party type header. Every other third-party
-# header (libcurl, quickjs, utf8proc, md4c, ftxui, glaze, etc.) stays in .cpp.
+# header (libcurl, quickjs, utf8proc, md4c, glaze, etc.) stays in .cpp.
 ALLOWED_PUBLIC_THIRD_PARTY_HEADERS = frozenset({
     'absl/container/inlined_vector.h',
 })
@@ -104,7 +104,8 @@ LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
         'pike/cli/',
         'pike/tui/',
         'pike/frontend/',
-        'ftxui/',
+        'md4c.h',
+        'utf8proc.h',
     ),
     'config': (
         'pike/ai/',
@@ -113,7 +114,8 @@ LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
         'pike/cli/',
         'pike/tui/',
         'pike/frontend/',
-        'ftxui/',
+        'md4c.h',
+        'utf8proc.h',
     ),
     'ai': (
         'pike/config/',
@@ -122,20 +124,23 @@ LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
         'pike/cli/',
         'pike/tui/',
         'pike/frontend/',
-        'ftxui/',
+        'md4c.h',
+        'utf8proc.h',
     ),
     'tools': (
         'pike/session/',
         'pike/cli/',
         'pike/tui/',
         'pike/frontend/',
-        'ftxui/',
+        'md4c.h',
+        'utf8proc.h',
     ),
     'session': (
         'pike/cli/',
         'pike/tui/',
         'pike/frontend/',
-        'ftxui/',
+        'md4c.h',
+        'utf8proc.h',
     ),
 }
 
@@ -150,7 +155,7 @@ FRONTEND_ALLOWED_SESSION_HEADERS = frozenset({
 })
 
 FRONTEND_SUBLAYER_FORBIDDEN_PREFIXES = {
-    'frontend_cli': ('pike/tui/', 'ftxui/'),
+    'frontend_cli': ('pike/tui/', 'md4c.h', 'utf8proc.h'),
     'frontend_tui': ('pike/cli/',),
 }
 
@@ -167,7 +172,6 @@ CMAKE_TO_DOC_DEP = {
     'CURL::libcurl': 'libcurl',
     'glaze::glaze': 'glaze',
     'qjs': 'quickjs',
-    'ftxui::dom': 'ftxui',
 }
 
 

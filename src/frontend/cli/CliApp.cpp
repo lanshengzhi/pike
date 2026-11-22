@@ -33,6 +33,17 @@ Result<bool> TryApplyOption(const auto& options,
   for (const auto& opt : options) {
     if ((!opt.long_name.empty() && arg == opt.long_name) ||
         (!opt.short_name.empty() && arg == opt.short_name)) {
+      if (opt.optional_present != nullptr) {
+        *opt.optional_present = true;
+        if (index + 1 < args.size() && !args[index + 1].starts_with('-') &&
+            !args[index + 1].starts_with('@')) {
+          if (opt.target != nullptr) {
+            *opt.target = std::string(args[index + 1]);
+          }
+          ++index;
+        }
+        return true;
+      }
       if (index + 1 >= args.size()) {
         return Fail(ErrorCode::kInvalidArgument,
                     std::format("Option '{}' requires a value", arg));
@@ -49,6 +60,9 @@ Result<bool> TryApplyOption(const auto& options,
     if (!opt.long_name.empty() && arg.starts_with(opt.long_name) &&
         arg.size() > opt.long_name.size() && arg[opt.long_name.size()] == '=') {
       const std::string_view val = arg.substr(opt.long_name.size() + 1);
+      if (opt.optional_present != nullptr) {
+        *opt.optional_present = true;
+      }
       if (opt.target != nullptr) {
         *opt.target = std::string(val);
       }
@@ -135,6 +149,22 @@ CliApp& CliApp::AddMultiOption(std::string long_name, std::string short_name,
       .description = std::move(description),
       .target = nullptr,
       .multi_target = target,
+  });
+  return *this;
+}
+
+CliApp& CliApp::AddOptionalOption(std::string long_name, std::string short_name,
+                                  std::string value_name,
+                                  std::string description, bool* present_target,
+                                  std::string* value_target) {
+  options_.push_back(OptionDef{
+      .long_name = std::move(long_name),
+      .short_name = std::move(short_name),
+      .value_name = std::move(value_name),
+      .description = std::move(description),
+      .target = value_target,
+      .multi_target = nullptr,
+      .optional_present = present_target,
   });
   return *this;
 }
@@ -277,9 +307,15 @@ std::string CliApp::FormatHelp() const {
       names += "    ";
     }
     names += opt.long_name;
-    names += " <";
-    names += opt.value_name;
-    names += ">";
+    if (opt.optional_present != nullptr) {
+      names += " [";
+      names += opt.value_name;
+      names += "]";
+    } else {
+      names += " <";
+      names += opt.value_name;
+      names += ">";
+    }
     out += std::format("  {:<26} {}\n", names, opt.description);
   }
 

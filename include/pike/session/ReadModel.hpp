@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/ai/StreamEvent.hpp"
+#include "pike/config/Settings.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/RunOutcome.hpp"
@@ -70,6 +71,7 @@ struct ReadTheme {
 struct ReadKeybindings {
   std::string file_path{};
   bool exists{false};
+  std::string raw_json{};
   bool operator==(const ReadKeybindings&) const = default;
 };
 
@@ -112,6 +114,7 @@ struct ReadResources {
   std::vector<ReadPromptTemplate> prompt_templates{};
   std::vector<ReadTheme> themes{};
   ReadKeybindings keybindings{};
+  pike::config::Settings settings{};
   std::vector<ReadResourceDiagnostic> diagnostics{};
   bool operator==(const ReadResources&) const = default;
 };
@@ -162,13 +165,19 @@ inline constexpr std::size_t kToolTailBytes = 4096;
 struct ReadModelBase {
   std::uint64_t revision{0};
   std::string session_id{};
+  std::string session_timestamp{};
   std::string session_file{};
   std::string session_dir{};
   std::string cwd{};
   std::string parent_session{};
   std::string session_name{};
+  std::string provider{};
   std::string model{};
   std::string thinking_level{"off"};
+  std::string steering_mode{"one-at-a-time"};
+  std::string follow_up_mode{"one-at-a-time"};
+  bool auto_compaction_enabled{true};
+  bool auto_retry_enabled{true};
   bool persisted{true};
   SessionStatus status{SessionStatus::kIdle};
   std::string active_cursor{};
@@ -304,9 +313,37 @@ struct RecoveryRetryStarted {
 };
 
 struct CompactionStarted {
+  std::string reason{"overflow"};  // "manual" | "threshold" | "overflow"
   std::string error_code{};
   std::uint32_t compaction_attempt{0};
   bool operator==(const CompactionStarted&) const = default;
+};
+
+struct CompactionFinished {
+  std::string reason{"manual"};  // "manual" | "threshold" | "overflow"
+  bool success{true};
+  bool aborted{false};
+  bool will_retry{false};
+  std::string error_message{};
+  std::string summary{};
+  std::string first_kept_record_id{};
+  std::int64_t tokens_before{0};
+  std::optional<pike::ai::TokenUsage> usage{};
+  bool operator==(const CompactionFinished&) const = default;
+};
+
+// Published when session-scoped runtime settings mutate (`SwitchModel` on an
+// empty session, `SetThinkingLevel`, `SetAutoCompaction`, `SetQueueMode`,
+// `SetAutoRetry`).
+struct SessionSettingsChanged {
+  std::optional<std::string> provider{};
+  std::optional<std::string> model{};
+  std::optional<std::string> thinking_level{};
+  std::optional<std::string> steering_mode{};
+  std::optional<std::string> follow_up_mode{};
+  std::optional<bool> auto_compaction_enabled{};
+  std::optional<bool> auto_retry_enabled{};
+  bool operator==(const SessionSettingsChanged&) const = default;
 };
 
 // Terminal projection of one Prompt Run. The three-valued `outcome` is the
@@ -332,11 +369,13 @@ struct RunFinished {
 struct SessionReplaced {
   std::string reason{};  // "new" | "resume" | "fork" | "clone" | "import"
   std::string session_id{};
+  std::string session_timestamp{};
   std::string session_file{};
   std::string session_dir{};
   std::string cwd{};
   std::string parent_session{};
   std::string session_name{};
+  std::string provider{};
   std::string model{};
   std::string thinking_level{"off"};
   bool persisted{true};
@@ -376,13 +415,15 @@ struct SessionClosed {
   bool operator==(const SessionClosed&) const = default;
 };
 
-using ReadModelPatchPayload = std::variant<
-    PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
-    AssistantReasoningDelta, RecordAppended, ToolStarted, ToolOutputDelta,
-    ToolPhaseChanged, ToolCompleted, BranchSwitched, InterruptRequested,
-    RecoveryRetryScheduled, RecoveryRetryCountdown, RecoveryRetryStarted,
-    CompactionStarted, RunFinished, SessionReplaced, SessionExported,
-    ResourcesReloaded, McpStateUpdated, SessionClosed>;
+using ReadModelPatchPayload =
+    std::variant<PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
+                 AssistantReasoningDelta, RecordAppended, ToolStarted,
+                 ToolOutputDelta, ToolPhaseChanged, ToolCompleted,
+                 BranchSwitched, InterruptRequested, RecoveryRetryScheduled,
+                 RecoveryRetryCountdown, RecoveryRetryStarted,
+                 CompactionStarted, CompactionFinished, SessionSettingsChanged,
+                 RunFinished, SessionReplaced, SessionExported,
+                 ResourcesReloaded, McpStateUpdated, SessionClosed>;
 
 // Ordered, versioned delta. `revision` is the Base revision produced by
 // applying this patch (always previous revision + 1).

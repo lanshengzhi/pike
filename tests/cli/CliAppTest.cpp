@@ -137,4 +137,50 @@ TEST_CASE(
     CHECK(skills == std::vector<std::string>{"a", "b"});
     CHECK(approved == std::optional<bool>{true});
   }
+
+  SUBCASE("optional-value options handle bare, spaced, and = forms") {
+    pike::cli::CliApp app{"pike", "desc", "0.1.0"};
+    bool list_models = false;
+    std::string search;
+    bool offline = false;
+    app.AddOptionalOption("--list-models", "", "SEARCH", "List models",
+                          &list_models, &search)
+        .AddFlag("--offline", "", "Offline mode", &offline);
+
+    // Bare flag followed by another flag does not consume the flag.
+    {
+      const std::array<std::string_view, 3> args{"pike", "--list-models",
+                                                 "--offline"};
+      auto res = app.Parse(args);
+      REQUIRE(res.has_value());
+      CHECK(list_models == true);
+      CHECK(search.empty());
+      CHECK(offline == true);
+    }
+
+    // Spaced search value.
+    list_models = false;
+    search.clear();
+    offline = false;
+    {
+      const std::array<std::string_view, 3> args{"pike", "--list-models",
+                                                 "sonnet"};
+      auto res = app.Parse(args);
+      REQUIRE(res.has_value());
+      CHECK(list_models == true);
+      CHECK(search == "sonnet");
+    }
+
+    // `=value` form.
+    list_models = false;
+    search.clear();
+    {
+      const std::array<std::string_view, 2> args{"pike",
+                                                 "--list-models=claude"};
+      auto res = app.Parse(args);
+      REQUIRE(res.has_value());
+      CHECK(list_models == true);
+      CHECK(search == "claude");
+    }
+  }
 }

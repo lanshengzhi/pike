@@ -1,0 +1,357 @@
+#include <doctest/doctest.h>
+
+#include "DifferentialRenderer.hpp"
+#include "InlineImage.hpp"
+#include "MarkdownRenderer.hpp"
+#include "TextLayout.hpp"
+#include "Theme.hpp"
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using pike::tui::CachedComponent;
+using pike::tui::CompositeOverlay;
+using pike::tui::DeleteKittyImage;
+using pike::tui::DifferentialRenderer;
+using pike::tui::EncodeITerm2Image;
+using pike::tui::EncodeKittyImage;
+using pike::tui::FormatHyperlink;
+using pike::tui::FrameInput;
+using pike::tui::FullscreenExitOutput;
+using pike::tui::GetImageLineExtent;
+using pike::tui::HideImagesUnderOverlay;
+using pike::tui::ImageProtocol;
+using pike::tui::IsImageLine;
+using pike::tui::MarkdownRenderOptions;
+using pike::tui::OverlaySpec;
+using pike::tui::PadToWidth;
+using pike::tui::RenderInlineImageLines;
+using pike::tui::RenderMarkdownLines;
+using pike::tui::ScrollbarMode;
+using pike::tui::SliceByColumn;
+using pike::tui::StripAnsi;
+using pike::tui::StripImageSequences;
+using pike::tui::TerminalCapabilities;
+using pike::tui::Theme;
+using pike::tui::TruncateToWidth;
+using pike::tui::TuiMode;
+using pike::tui::VisibleWidth;
+using pike::tui::WrapAnsiText;
+
+class CounterComponent final : public CachedComponent {
+ public:
+  int render_calls{0};
+  std::string label{"hello"};
+
+ protected:
+  std::vector<std::string> RenderUncached(int width) override {
+    ++render_calls;
+    return {TruncateToWidth(label, width)};
+  }
+};
+
+}  // namespace
+
+TEST_CASE("TextLayout: utf8proc width, ANSI stripping, slicing, and wrapping") {
+  CHECK(VisibleWidth("hello") == 5);
+  CHECK(VisibleWidth("\x1b[1;32mhello\x1b[0m") == 5);
+  // CJK wide glyphs count as 2 cells each.
+  CHECK(VisibleWidth("\xE4\xB8\x96\xE7\x95\x8C") == 4);
+  // Combining accent adds 0 width.
+  CHECK(VisibleWidth("e\xCC\x81") == 1);
+  // OSC 8 hyperlink does not add visible width.
+  const std::string link = FormatHyperlink("docs", "https://example.com",
+                                           /*hyperlinks_enabled=*/true);
+  CHECK(link.find("\x1b]8;;https://example.com\x07") != std::string::npos);
+  CHECK(VisibleWidth(link) == 4);
+  CHECK(StripAnsi(link) == "docs");
+
+  const std::string fallback = FormatHyperlink("docs", "https://example.com",
+                                               /*hyperlinks_enabled=*/false);
+  CHECK(fallback.find("\x1b]8;") == std::string::npos);
+  CHECK(StripAnsi(fallback) == "docs (https://example.com)");
+
+  // ANSI-preserving wrap carries SGR color onto continuation lines.
+  const std::vector<std::string> wrapped =
+      WrapAnsiText("\x1b[31malpha beta gamma\x1b[0m", 10);
+  REQUIRE(wrapped.size() >= 2);
+  CHECK(VisibleWidth(wrapped[0]) <= 10);
+  CHECK(wrapped[0].find("\x1b[0m") != std::string::npos);
+  CHECK(wrapped[1].find("\x1b[31m") != std::string::npos);
+
+  // Column slicing preserves style and never exceeds bounds.
+  const auto slice = SliceByColumn("\x1b[32mabcdef\x1b[0m", 2, 5);
+  CHECK(slice.width == 3);
+  CHECK(StripAnsi(slice.text) == "cde");
+  CHECK(slice.text.find("\x1b[32m") != std::string::npos);
+
+  CHECK(VisibleWidth(PadToWidth("hi", 6)) == 6);
+  CHECK(StripAnsi(TruncateToWidth("abcdefghij", 6)) == "abc...");
+}
+
+TEST_CASE(
+    "MarkdownRenderer: renders headings, code blocks, lists, links, and "
+    "tables") {
+  const Theme theme = Theme::Dark(true);
+  const std::string md =
+      "# Title\n\n"
+      "Paragraph with **bold**, `code`, and [link](https://pike.dev).\n\n"
+      "- item one\n"
+      "- [x] done task\n\n"
+      "```cpp\n"
+      "int main() { return 0; }\n"
+      "```\n\n"
+      "| ColA | ColB |\n"
+      "| --- | --- |\n"
+      "| 1 | 2 |\n";
+
+  const std::vector<std::string> lines = RenderMarkdownLines(
+      md, 60, theme, MarkdownRenderOptions{.hyperlinks = true});
+  REQUIRE(!lines.empty());
+
+  std::string joined;
+  for (const std::string& l : lines) {
+    CHECK(VisibleWidth(l) <= 60);
+    joined += StripAnsi(l) + "\n";
+  }
+  CHECK(joined.find("# Title") != std::string::npos);
+  CHECK(joined.find("Paragraph with bold, code, and link.") !=
+        std::string::npos);
+  CHECK(joined.find("item one") != std::string::npos);
+  CHECK(joined.find("[x] done task") != std::string::npos);
+  CHECK(joined.find("```cpp") != std::string::npos);
+  CHECK(joined.find("int main()") != std::string::npos);
+  CHECK(joined.find("ColA") != std::string::npos);
+
+  // Verify OSC 8 sequence was emitted for the markdown link.
+  bool saw_osc8 = false;
+  for (const std::string& l : lines) {
+    if (l.find("\x1b]8;;https://pike.dev\x07") != std::string::npos) {
+      saw_osc8 = true;
+    }
+  }
+  CHECK(saw_osc8);
+}
+
+TEST_CASE("InlineImage: Kitty and iTerm2 encoding and overlay clipping") {
+  const std::string kitty = EncodeKittyImage("AAAA", 10, 4, 42, false);
+  CHECK(kitty.find("\x1b_Ga=T,f=100,q=2,C=1,c=10,r=4,i=42;AAAA\x1b\\") !=
+        std::string::npos);
+  CHECK(IsImageLine(kitty));
+  const auto k_ext = GetImageLineExtent(kitty);
+  REQUIRE(k_ext.has_value());
+  CHECK(k_ext->first_row == 0);
+  CHECK(k_ext->last_row == 3);
+  CHECK(k_ext->start_col == 0);
+  CHECK(k_ext->end_col == 10);
+
+  const std::string iterm = EncodeITerm2Image("AAAA", 12, 3, 3);
+  CHECK(
+      iterm.find("\x1b]1337;File=inline=1;size=3;width=12;height=3:AAAA\x07") !=
+      std::string::npos);
+  CHECK(IsImageLine(iterm));
+
+  // Overlay intersecting the Kitty image strips it cleanly; non-intersecting
+  // image stays intact.
+  std::vector<std::string> lines = RenderInlineImageLines(
+      "AAAA", "image/png", 180, 72, 40, ImageProtocol::kKitty, {}, 77);
+  REQUIRE(lines.size() >= 2);
+  REQUIRE(IsImageLine(lines[0]));
+
+  std::vector<std::string> untouched = lines;
+  HideImagesUnderOverlay(untouched, /*overlay_row=*/0, /*overlay_col=*/30,
+                         /*overlay_width=*/10, /*overlay_height=*/2, 0);
+  CHECK(IsImageLine(untouched[0]));
+
+  std::vector<std::string> clipped = lines;
+  HideImagesUnderOverlay(clipped, /*overlay_row=*/1, /*overlay_col=*/2,
+                         /*overlay_width=*/20, /*overlay_height=*/3, 0);
+  CHECK_FALSE(IsImageLine(clipped[0]));
+  CHECK(StripImageSequences(lines[0]).empty());
+
+  // Fallback text when image protocol is disabled.
+  const auto fallback = RenderInlineImageLines("AAAA", "image/png", 640, 480,
+                                               40, ImageProtocol::kNone);
+  REQUIRE(fallback.size() == 1);
+  CHECK(fallback[0] == "[image image/png 640x480]");
+}
+
+TEST_CASE("Component: CachedComponent caches by width until invalidated") {
+  CounterComponent comp;
+  CHECK(comp.Render(20)[0] == "hello");
+  CHECK(comp.render_calls == 1);
+  CHECK(comp.Render(20)[0] == "hello");
+  CHECK(comp.render_calls == 1);
+  CHECK(comp.Render(4)[0] == "h...");
+  CHECK(comp.render_calls == 2);
+  comp.label = "world";
+  comp.Invalidate();
+  CHECK(comp.Render(4)[0] == "w...");
+  CHECK(comp.render_calls == 3);
+}
+
+TEST_CASE(
+    "DifferentialRenderer: fullscreen mode uses synchronized diffs, scrollbar, "
+    "overlay image clipping, selection, and exit output") {
+  std::vector<std::string> writes;
+  DifferentialRenderer renderer(
+      -1, TuiMode::kFullscreen,
+      [&writes](std::string_view chunk) { writes.emplace_back(chunk); });
+  renderer.SetSize(40, 8);
+  renderer.SetScrollbarMode(ScrollbarMode::kAlways);
+  const Theme theme = Theme::Dark(true);
+
+  std::vector<std::string> transcript;
+  for (int i = 0; i < 10; ++i) {
+    transcript.push_back("line " + std::to_string(i));
+  }
+  transcript[8] = EncodeKittyImage("AAAA", 10, 2, 99, false);
+
+  FrameInput frame;
+  frame.transcript_lines = transcript;
+  frame.dock_lines = {"────────", "> prompt", "footer"};
+  frame.dock_cursor = {.visible = true, .row = 1, .col = 8};
+  frame.theme = &theme;
+
+  renderer.RenderFrame(frame);
+  // First write enters alt-screen; second write is the synchronized frame.
+  REQUIRE(writes.size() >= 2);
+  CHECK(writes[0].find("\x1b[?1049h") != std::string::npos);
+  CHECK(writes.back().find("\x1b[?2026h") != std::string::npos);
+  CHECK(writes.back().find("\x1b[?2026l") != std::string::npos);
+  CHECK(writes.back().find("┃") != std::string::npos);
+
+  // Identical second frame emits zero line repaints.
+  writes.clear();
+  renderer.RenderFrame(frame);
+  REQUIRE(writes.size() == 1);
+  CHECK(writes[0].find("\x1b[2K") == std::string::npos);
+
+  // Opening a centered overlay clips the Kitty image and deletes its placement.
+  writes.clear();
+  frame.overlay = OverlaySpec{
+      .lines = {"+----------+", "|  modal   |", "+----------+"},
+      .width = 12,
+      .max_height = 5,
+      .row = 1,
+      .col = 2,
+  };
+  renderer.RenderFrame(frame);
+  REQUIRE(writes.size() == 1);
+  CHECK(writes[0].find(DeleteKittyImage(99)) != std::string::npos);
+  CHECK(writes[0].find("modal") != std::string::npos);
+
+  // Scrolling & text selection work cleanly.
+  frame.overlay.reset();
+  renderer.ScrollToTop();
+  CHECK(renderer.scroll_top() == 0);
+  CHECK_FALSE(renderer.following_end());
+  renderer.RenderFrame(frame);
+  renderer.BeginSelection(0, 0);
+  renderer.UpdateSelection(6, 1);
+  const auto selected = renderer.FinishSelection();
+  REQUIRE(selected.has_value());
+  CHECK(*selected == "line 0\nline 1");
+
+  // Exit output: resume-hint mode.
+  writes.clear();
+  renderer.SetExitOutput(FullscreenExitOutput::kResumeHint);
+  renderer.Finish("abc12345");
+  REQUIRE(writes.size() == 1);
+  CHECK(writes[0].find("\x1b[?1049l") != std::string::npos);
+  CHECK(writes[0].find("pike --session abc12345") != std::string::npos);
+}
+
+TEST_CASE(
+    "DifferentialRenderer: regular main-screen mode avoids alt-screen and "
+    "clear-and-replays on resize or forced redraw") {
+  std::vector<std::string> writes;
+  DifferentialRenderer renderer(
+      -1, TuiMode::kRegular,
+      [&writes](std::string_view chunk) { writes.emplace_back(chunk); });
+  renderer.SetSize(60, 12);
+
+  FrameInput frame;
+  frame.transcript_lines = {"you> hello", "assistant> world"};
+  frame.dock_lines = {"> ", "pike idle"};
+  frame.dock_cursor = {.visible = true, .row = 0, .col = 2};
+
+  renderer.RenderFrame(frame);
+  std::string all;
+  for (const auto& w : writes) all += w;
+  CHECK(all.find("\x1b[?1049h") == std::string::npos);
+  CHECK(all.find("\x1b[?2026h") != std::string::npos);
+
+  // Differential update on a dock-only edit must NOT clear scrollback.
+  writes.clear();
+  frame.dock_lines[0] = "> hi";
+  frame.dock_cursor.col = 4;
+  renderer.RenderFrame(frame);
+  REQUIRE(writes.size() == 1);
+  CHECK(writes[0].find("\x1b[2J\x1b[H\x1b[3J") == std::string::npos);
+  CHECK(writes[0].find("> hi") != std::string::npos);
+
+  // Explicit full redraw (e.g. Ctrl+O / Ctrl+T / /new) emits clear-and-replay.
+  writes.clear();
+  renderer.RequestFullRedraw();
+  renderer.RenderFrame(frame);
+  REQUIRE(writes.size() == 1);
+  CHECK(writes[0].find("\x1b[2J\x1b[H\x1b[3J") != std::string::npos);
+
+  // Width change also triggers clear-and-replay.
+  writes.clear();
+  renderer.SetSize(45, 12);
+  renderer.RenderFrame(frame);
+  REQUIRE(writes.size() == 1);
+  CHECK(writes[0].find("\x1b[2J\x1b[H\x1b[3J") != std::string::npos);
+}
+
+TEST_CASE(
+    "DifferentialRenderer: hardware_cursor capability gates DECTCEM and "
+    "non-overlapping image+overlay rows preserve both") {
+  std::vector<std::string> writes;
+  DifferentialRenderer renderer(
+      -1, TuiMode::kFullscreen,
+      [&writes](std::string_view chunk) { writes.emplace_back(chunk); });
+  renderer.SetSize(60, 12);
+
+  FrameInput frame;
+  frame.transcript_lines = {"hello"};
+  frame.dock_lines = {"> ", "status"};
+  frame.dock_cursor = {.visible = true, .row = 0, .col = 2};
+
+  // Default hardware_cursor=false hides hardware cursor (\x1b[?25l).
+  TerminalCapabilities caps;
+  caps.hardware_cursor = false;
+  renderer.SetCapabilities(caps);
+  renderer.RenderFrame(frame);
+  REQUIRE(!writes.empty());
+  CHECK(writes.back().find("\x1b[?25l") != std::string::npos);
+  CHECK(writes.back().find("\x1b[?25h") == std::string::npos);
+
+  // Enabling hardware_cursor=true shows hardware cursor (\x1b[?25h).
+  writes.clear();
+  caps.hardware_cursor = true;
+  renderer.SetCapabilities(caps);
+  renderer.RenderFrame(frame);
+  REQUIRE(!writes.empty());
+  CHECK(writes.back().find("\x1b[?25h") != std::string::npos);
+
+  // A left-aligned 4-column Kitty image sharing a row with a right-side overlay
+  // at col 20 preserves both the Kitty image and the overlay text.
+  std::vector<std::string> screen(5);
+  screen[1] = EncodeKittyImage("AAAA", 4, 2, 7);
+  OverlaySpec ov{
+      .lines = {"[right-overlay]"},
+      .width = 15,
+      .max_height = 1,
+      .row = 1,
+      .col = 20,
+  };
+  CompositeOverlay(screen, ov, 60, 5, 0);
+  CHECK(screen[1].find("\x1b_G") != std::string::npos);
+  CHECK(screen[1].find("[right-overlay]") != std::string::npos);
+}

@@ -71,6 +71,7 @@ class PromptEditor {
   bool Backspace();
   bool DeleteAtCursor();
   bool EraseToLineStart();   // Ctrl+U: erase [line start, caret)
+  bool EraseToLineEnd();     // Ctrl+K: erase [caret, line end)
   bool ErasePreviousWord();  // Ctrl+W: erase the previous word
 
   // Caret motion. Each returns true when the caret moved.

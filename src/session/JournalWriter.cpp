@@ -3054,4 +3054,55 @@ std::string JournalWriter::PlannedSessionFile(
   return impl_->MakeSessionFilePath(session_id, timestamp);
 }
 
+Result<std::string> ExportSessionFileToHtml(std::string_view input_path,
+                                            std::string_view output_path,
+                                            std::string_view cwd) {
+  if (input_path.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "export input session file path must not be empty");
+  }
+  const std::string resolved_cwd =
+      cwd.empty() ? CurrentWorkingDirectory() : std::string{cwd};
+  const std::string resolved_input = NormalizePath(input_path, resolved_cwd);
+  JournalWriter writer = JournalWriter::InMemory(resolved_cwd);
+  PIKE_ASSIGN_OR_RETURN(SessionSnapshot snapshot,
+                        writer.LoadSessionFile(resolved_input));
+  std::vector<HistoryEntry> entries;
+  entries.reserve(snapshot.records.size());
+  std::string leaf_id;
+  for (StoredRecord& rec : snapshot.records) {
+    leaf_id = rec.id;
+    entries.push_back(HistoryEntry{
+        .id = std::move(rec.id),
+        .parent_id = std::move(rec.parent_id),
+        .timestamp = std::move(rec.timestamp),
+        .record = std::move(rec.record),
+    });
+  }
+  return writer.ExportToHtml(snapshot.header, entries, leaf_id, {},
+                             output_path);
+}
+
+Result<void> DeletePersistedSession(std::string_view session_path) {
+  if (session_path.empty() || !session_path.ends_with(".jsonl")) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "session path must refer to a .jsonl session file");
+  }
+  std::error_code ec;
+  const std::filesystem::path target{session_path};
+  if (!std::filesystem::exists(target, ec) || ec) {
+    return Fail(ErrorCode::kNotFound,
+                "session file not found: " + std::string{session_path});
+  }
+  if (!std::filesystem::is_regular_file(target, ec) || ec) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "session path is not a regular file");
+  }
+  if (!std::filesystem::remove(target, ec) || ec) {
+    return Fail(ErrorCode::kIoError,
+                "failed to delete session file: " + ec.message());
+  }
+  return Ok();
+}
+
 }  // namespace pike::session

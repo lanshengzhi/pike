@@ -29,6 +29,9 @@ struct MockScript {
   // When non-empty, each Stream() call consumes the next turn in order and
   // the flat fields above are ignored (single-turn scripts leave this empty).
   std::vector<MockTurn> turns{};
+  // Optional catalog of models advertised by MockAdapter (e.g., via
+  // PIKE_MOCK_MODELS). When empty, MockAdapter remains an unmanaged adapter.
+  std::vector<ModelInfo> models{};
 };
 
 // Builds a MockScript from the environment:
@@ -41,6 +44,7 @@ struct MockScript {
 //                                  with a turn directory it fails the last turn
 //   PIKE_MOCK_CAPTURE_DIR=<dir>    write request-<n>.json for every Stream()
 //                                  call (test/diagnostic seam)
+//   PIKE_MOCK_MODELS=<json|path>   optional JSON array of mock catalog models
 //   (neither set)                   canned deterministic greeting
 [[nodiscard]] pike::Result<MockScript> MockScriptFromEnv();
 
@@ -58,6 +62,12 @@ class MockAdapter final : public ProviderAdapter {
 
   bool Cancel(pike::OpId op) override;
   bool CancelActive() override;
+  [[nodiscard]] pike::Result<void> ValidateModel(
+      std::string_view model) const override;
+  [[nodiscard]] pike::Result<void> SelectModel(std::string_view model) override;
+  [[nodiscard]] std::optional<ModelInfo> ResolveModel(
+      std::string_view model) const override;
+  [[nodiscard]] std::vector<ModelInfo> CatalogModels() const override;
 
  private:
   [[nodiscard]] pike::Result<void> StreamOne(const MockTurn& turn,

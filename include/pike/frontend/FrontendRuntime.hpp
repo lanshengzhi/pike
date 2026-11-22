@@ -1,5 +1,8 @@
 #pragma once
 
+#include "pike/ai/ModelInfo.hpp"
+#include "pike/ai/ModelResolver.hpp"
+#include "pike/ai/Thinking.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/EventLoop.hpp"
@@ -9,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,6 +53,17 @@ class FrontendRuntime {
     pike::session::SessionOpenSpec session{};
     pike::config::ResourceLoaderOptions resources{};
     ToolFlags tools{};
+    // `--model <pattern>[:<thinking>]`.
+    std::string model_pattern{};
+    // `--models <patterns>` (comma-separated patterns, repeatable).
+    std::vector<std::string> model_scope_patterns{};
+    // Explicit `--thinking <level>` override (takes precedence over
+    // `:<thinking>` suffixes on `--model` or `--models`).
+    std::optional<pike::ai::ThinkingLevel> thinking_level{};
+    // `--offline` or truthy `PIKE_OFFLINE`.
+    bool offline{false};
+    // `--verbose` (overrides quietStartup).
+    bool verbose{false};
   };
 
   ~FrontendRuntime();
@@ -62,6 +77,12 @@ class FrontendRuntime {
   // their tools on the ToolPipeline, and opens the initial session.
   [[nodiscard]] static pike::Result<std::unique_ptr<FrontendRuntime>> Open(
       Options options, OAuthPromptCallback on_oauth = {});
+
+  // Discovers available chat models for `--list-models [search]`. Uses
+  // MockAdapter when `PIKE_PROVIDER=mock`, otherwise queries the local Model
+  // Gateway.
+  [[nodiscard]] static pike::Result<std::vector<pike::ai::ModelInfo>>
+  DiscoverModels(bool offline = false);
 
   [[nodiscard]] pike::EventLoop& Loop() noexcept;
   [[nodiscard]] pike::session::SessionCoordinator& Session() noexcept;
@@ -80,6 +101,15 @@ class FrontendRuntime {
   [[nodiscard]] std::string_view ActiveModel() const noexcept;
   [[nodiscard]] std::string_view ProviderName() const noexcept;
   [[nodiscard]] const std::vector<std::string>& ModelIds() const noexcept;
+  [[nodiscard]] const std::vector<pike::ai::ModelInfo>& AvailableModels()
+      const noexcept;
+  [[nodiscard]] const std::vector<pike::ai::ScopedModel>& ScopedModels()
+      const noexcept;
+  void SetScopedModels(std::vector<pike::ai::ScopedModel> scoped);
+  [[nodiscard]] const std::vector<std::string>& StartupDiagnostics()
+      const noexcept;
+  [[nodiscard]] bool IsOffline() const noexcept;
+  [[nodiscard]] bool IsVerbose() const noexcept;
   [[nodiscard]] std::string_view WorkspaceRoot() const noexcept;
   [[nodiscard]] std::string_view SessionDir() const noexcept;
   [[nodiscard]] std::size_t McpToolCount() const noexcept;

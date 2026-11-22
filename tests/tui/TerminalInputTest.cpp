@@ -534,7 +534,7 @@ TEST_CASE(
 
   SUBCASE("an unmapped control byte is dropped") {
     TerminalInputParser parser;
-    CHECK(parser.Feed("\x01").empty());
+    CHECK(parser.Feed("\x1c").empty());
     CHECK(Keys(parser.Feed("\x03")) == std::vector<Key>{Key::kCtrlC});
   }
 

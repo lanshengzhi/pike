@@ -43,6 +43,14 @@ class CliApp {
                          std::string value_name, std::string description,
                          std::vector<std::string>* target);
 
+  // Registers an option that takes an optional value (e.g.
+  // `--list-models [search]`). Sets `*present_target = true` whenever matched;
+  // consumes the following argument as `*value_target` only when it does not
+  // start with '-' or '@' (or when supplied via `--opt=value`).
+  CliApp& AddOptionalOption(std::string long_name, std::string short_name,
+                            std::string value_name, std::string description,
+                            bool* present_target, std::string* value_target);
+
   CliApp& AddSubcommand(std::string name, std::string description);
 
   void SetPositionalTarget(std::string value_name, std::string description,
@@ -72,6 +80,7 @@ class CliApp {
     std::string description;
     std::string* target{nullptr};
     std::vector<std::string>* multi_target{nullptr};
+    bool* optional_present{nullptr};
   };
 
   struct SubcommandDef {

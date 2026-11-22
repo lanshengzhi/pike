@@ -1,11 +1,15 @@
 #pragma once
 
+#include "pike/ai/ModelMessage.hpp"
+#include "pike/ai/Thinking.hpp"
+#include "pike/config/Settings.hpp"
 #include "pike/session/PromptQueue.hpp"
 
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <variant>
+#include <vector>
 
 namespace pike::session {
 
@@ -13,14 +17,19 @@ namespace pike::session {
 // never mutate session state directly (GLOSSARY.md "Session Command").
 //
 // Admission depends on session state, not on the caller: an idle session
-// starts a Prompt Run immediately, while a running session queues the message
-// for injection instead of rejecting it.
+// starts a Prompt Run immediately (unless `queue_only` is true), while a
+// running session queues the message for injection instead of rejecting it.
 struct SubmitPrompt {
   std::string prompt{};
+  // Optional inline image attachments carried on the user message.
+  std::vector<pike::ai::ImageBlock> images{};
   // Only meaningful while a Prompt Run is active (GLOSSARY.md "Steering
   // Message" / "Follow-Up Message"). The default matches the interactive
   // case: text typed while the agent works steers the run in progress.
   PromptDelivery delivery{PromptDelivery::kSteer};
+  // When true (RPC `steer` / `follow_up`), always enqueue without starting a
+  // new Prompt Run if the session is currently idle.
+  bool queue_only{false};
 };
 
 // Drops every queued Steering/Follow-Up message without starting work. The
@@ -174,14 +183,46 @@ struct ManageMcp {
   std::string exposure{};
 };
 
+// Cancels an active user shell command (`!`/`!!` / RPC `abort_bash`) without
+// interrupting an unrelated Prompt Run.
+struct AbortUserBash {};
+
+// Updates the active thinking/reasoning level for subsequent turns, clamping
+// to the active model's supported capability.
+struct SetThinkingLevel {
+  pike::ai::ThinkingLevel level{pike::ai::ThinkingLevel::kOff};
+};
+
+// Enables or disables automatic compaction (threshold and context-overflow
+// recovery). Manual `CompactSession` is unaffected.
+struct SetAutoCompaction {
+  bool enabled{true};
+};
+
+// Updates steering and/or follow-up queue drain mode (`all` vs
+// `one-at-a-time`).
+struct SetQueueMode {
+  std::optional<pike::config::QueueDeliveryMode> steering_mode{};
+  std::optional<pike::config::QueueDeliveryMode> follow_up_mode{};
+};
+
+// Enables or disables automatic retry backoff on transient provider errors.
+struct SetAutoRetry {
+  bool enabled{true};
+};
+
+// Aborts an active retry backoff timer without cancelling unrelated work.
+struct AbortRetry {};
+
 struct CloseSession {};
 
 using SessionCommand =
     std::variant<SubmitPrompt, InterruptRun, SwitchBranch, RunUserBash,
-                 SwitchModel, CompactSession, AppendBranchSummary,
-                 ClearQueuedPrompts, NewSession, ResumeSession, SetSessionName,
-                 SetEntryLabel, ForkSession, CloneSession, ImportSession,
-                 ExportSession, SetProjectTrust, ReloadResources, ManageMcp,
-                 CloseSession>;
+                 AbortUserBash, SwitchModel, SetThinkingLevel, CompactSession,
+                 SetAutoCompaction, SetQueueMode, SetAutoRetry, AbortRetry,
+                 AppendBranchSummary, ClearQueuedPrompts, NewSession,
+                 ResumeSession, SetSessionName, SetEntryLabel, ForkSession,
+                 CloneSession, ImportSession, ExportSession, SetProjectTrust,
+                 ReloadResources, ManageMcp, CloseSession>;
 
 }  // namespace pike::session

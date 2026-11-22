@@ -1,16 +1,21 @@
 #include "pike/cli/PrintMode.hpp"
 
 #include "pike/ai/StreamEvent.hpp"
+#include "pike/cli/JsonProjection.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/AlwaysFalse.hpp"
+#include "pike/support/ImageUtils.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <format>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -27,6 +32,12 @@ void WriteStderr(std::string_view text) {
   std::fputc('\n', stderr);
 }
 
+void WriteStdoutLine(std::string_view line) {
+  std::fwrite(line.data(), 1, line.size(), stdout);
+  std::fputc('\n', stdout);
+  std::fflush(stdout);
+}
+
 bool HasNonWhitespace(std::string_view text) {
   return text.find_first_not_of(" \t\r\n\v\f") != std::string_view::npos;
 }
@@ -40,11 +51,25 @@ std::string_view TrimWhitespace(std::string_view text) {
   return text.substr(begin, end - begin + 1);
 }
 
-Result<std::string> ReadTextFile(const std::string& path) {
-  std::FILE* file = std::fopen(path.c_str(), "rb");
+std::string ExpandTilde(const std::string& path) {
+  if (path.empty() || path.front() != '~') {
+    return path;
+  }
+  if (path.size() == 1 || path[1] == '/') {
+    if (const char* home = std::getenv("HOME");
+        home != nullptr && *home != '\0') {
+      return std::string{home} + path.substr(1);
+    }
+  }
+  return path;
+}
+
+Result<std::string> ReadBinaryFile(const std::string& display_path,
+                                   const std::string& open_path) {
+  std::FILE* file = std::fopen(open_path.c_str(), "rb");
   if (file == nullptr) {
-    return Fail(ErrorCode::kIoError,
-                "cannot read @file '" + path + "': " + std::strerror(errno));
+    return Fail(ErrorCode::kIoError, "cannot read @file '" + display_path +
+                                         "': " + std::strerror(errno));
   }
   std::string content;
   char buffer[8192];
@@ -58,10 +83,18 @@ Result<std::string> ReadTextFile(const std::string& path) {
   const int read_errno = errno;
   std::fclose(file);
   if (read_failed) {
-    return Fail(ErrorCode::kIoError, "cannot read @file '" + path +
+    return Fail(ErrorCode::kIoError, "cannot read @file '" + display_path +
                                          "': " + std::strerror(read_errno));
   }
   return content;
+}
+
+void StripUtf8Bom(std::string& text) {
+  if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+      static_cast<unsigned char>(text[1]) == 0xBB &&
+      static_cast<unsigned char>(text[2]) == 0xBF) {
+    text.erase(0, 3);
+  }
 }
 
 void AppendLineBreak(std::string& text) {
@@ -93,8 +126,8 @@ Result<std::string> ReadPipedStdin() {
   return content;
 }
 
-Result<std::vector<std::string>> BuildPrintPrompts(
-    std::span<const std::string> positionals, std::string_view stdin_content) {
+Result<BuiltPrompts> BuildPrintInput(std::span<const std::string> positionals,
+                                     std::string_view stdin_content) {
   std::vector<std::string> messages;
   std::vector<std::string> file_paths;
   for (const std::string& positional : positionals) {
@@ -113,18 +146,42 @@ Result<std::vector<std::string>> BuildPrintPrompts(
     }
   }
 
+  BuiltPrompts built;
   std::string first_prompt;
   const std::string_view stdin_text = TrimWhitespace(stdin_content);
   if (!stdin_text.empty()) {
     first_prompt.append(stdin_text.data(), stdin_text.size());
     AppendLineBreak(first_prompt);
   }
+
   for (const std::string& path : file_paths) {
-    PIKE_ASSIGN_OR_RETURN(std::string content, ReadTextFile(path));
-    // Empty files contribute no text, exactly like an empty prompt part.
+    const std::string open_path = ExpandTilde(path);
+    PIKE_ASSIGN_OR_RETURN(std::string content, ReadBinaryFile(path, open_path));
+    // Empty files contribute no text or image, matching pi's file-processor.
     if (content.empty()) {
       continue;
     }
+    const auto bytes = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(content.data()), content.size());
+    if (const auto mime = pike::DetectSupportedImageMimeType(bytes);
+        mime.has_value()) {
+      built.initial_images.push_back(pike::ai::ImageBlock{
+          .data = pike::Base64Encode(bytes),
+          .mime_type = *mime,
+      });
+      const auto dims = pike::ParseImageDimensions(bytes, *mime);
+      first_prompt += "<file name=\"";
+      first_prompt += path;
+      first_prompt += "\">";
+      if (dims.has_value()) {
+        first_prompt +=
+            std::format("[Image dimensions: {}x{}]", dims->width, dims->height);
+      }
+      first_prompt += "</file>\n";
+      continue;
+    }
+
+    StripUtf8Bom(content);
     first_prompt += "<file name=\"";
     first_prompt += path;
     first_prompt += "\">\n";
@@ -133,21 +190,30 @@ Result<std::vector<std::string>> BuildPrintPrompts(
     first_prompt += "</file>\n";
   }
 
-  std::vector<std::string> prompts;
   if (!messages.empty()) {
     AppendLineBreak(first_prompt);
     first_prompt += messages.front();
-    prompts.push_back(std::move(first_prompt));
+    built.prompts.push_back(std::move(first_prompt));
     for (std::size_t i = 1; i < messages.size(); ++i) {
-      prompts.push_back(std::move(messages[i]));
+      built.prompts.push_back(std::move(messages[i]));
     }
-  } else if (HasNonWhitespace(first_prompt)) {
-    prompts.push_back(std::move(first_prompt));
+  } else if (HasNonWhitespace(first_prompt) || !built.initial_images.empty()) {
+    built.prompts.push_back(std::move(first_prompt));
   }
-  return prompts;
+  return built;
+}
+
+Result<std::vector<std::string>> BuildPrintPrompts(
+    std::span<const std::string> positionals, std::string_view stdin_content) {
+  PIKE_ASSIGN_OR_RETURN(BuiltPrompts built,
+                        BuildPrintInput(positionals, stdin_content));
+  return std::move(built.prompts);
 }
 
 int RunPrintMode(const PrintOptions& options) {
+  ::setenv("AI_AGENT", "pike", 1);
+  ::setenv("PIKE_CODING_AGENT", "true", 1);
+
   if (options.prompts.empty()) {
     WriteStderr("Error: no prompt provided");
     return 2;
@@ -158,6 +224,11 @@ int RunPrintMode(const PrintOptions& options) {
           .session = options.session,
           .resources = options.resources,
           .tools = options.tools,
+          .model_pattern = options.model_pattern,
+          .model_scope_patterns = options.model_scope_patterns,
+          .thinking_level = options.thinking_level,
+          .offline = options.offline,
+          .verbose = options.verbose,
       },
       [](std::string_view server_name, std::string_view url) {
         WriteStderr("MCP server '" + std::string{server_name} +
@@ -169,12 +240,21 @@ int RunPrintMode(const PrintOptions& options) {
     return 2;
   }
 
-  // Print Mode is the first Read Model observer. It deliberately ignores
-  // AssistantTextDelta patches: those are turn-local stream fragments and
-  // must not leak onto stdout when a later turn produces the real answer.
-  // The committed AssistantTurnRecord is the authoritative text, and
-  // RunFinished carries the run's three-valued outcome plus the provider's
-  // structured finish reason.
+  for (const std::string& diag : (*runtime)->StartupDiagnostics()) {
+    WriteStderr("Warning: " + diag);
+  }
+
+  const bool json_mode = options.output_mode == PrintOutputMode::kJson;
+  JsonEventProjector json_projector;
+  if (json_mode) {
+    WriteStdoutLine(
+        SerializeSessionHeaderJson((*runtime)->Session().Snapshot()));
+  }
+
+  // Print Mode observes the single Read Model stream (ADR-0004).
+  // In text mode it ignores deltas and prints only the final committed
+  // AssistantTurnRecord text; in JSON mode it projects every ReadModel patch
+  // through JsonEventProjector into strict LF-delimited pi JSONL events.
   struct RunView {
     std::string final_text{};
     pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
@@ -186,8 +266,13 @@ int RunPrintMode(const PrintOptions& options) {
   RunView current;
   pike::OpId run_done_op{0};
   [[maybe_unused]] auto stream = (*runtime)->Session().Subscribe(
-      0, [&current, &run_done_op, &loop = (*runtime)->Loop()](
-             const pike::session::ReadModelEvent& event) {
+      0, [&current, &run_done_op, &loop = (*runtime)->Loop(), json_mode,
+          &json_projector](const pike::session::ReadModelEvent& event) {
+        if (json_mode) {
+          for (const std::string& line : json_projector.OnEvent(event)) {
+            WriteStdoutLine(line);
+          }
+        }
         const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
         if (patch == nullptr) {
           return;
@@ -228,12 +313,15 @@ int RunPrintMode(const PrintOptions& options) {
                   std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
                   std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
                   std::is_same_v<T, pike::session::CompactionStarted> ||
+                  std::is_same_v<T, pike::session::CompactionFinished> ||
+                  std::is_same_v<T, pike::session::SessionSettingsChanged> ||
                   std::is_same_v<T, pike::session::SessionReplaced> ||
                   std::is_same_v<T, pike::session::SessionExported> ||
                   std::is_same_v<T, pike::session::ResourcesReloaded> ||
                   std::is_same_v<T, pike::session::McpStateUpdated> ||
                   std::is_same_v<T, pike::session::SessionClosed>) {
-                // These patches do not affect the final print result.
+                // Handled by JsonEventProjector (when json_mode) or irrelevant
+                // to the final print outcome.
               } else {
                 static_assert(kAlwaysFalse<T>, "unhandled read model patch");
               }
@@ -242,12 +330,15 @@ int RunPrintMode(const PrintOptions& options) {
       });
 
   RunView final_view;
-  for (const std::string& prompt : options.prompts) {
+  for (std::size_t i = 0; i < options.prompts.size(); ++i) {
     current = RunView{};
     run_done_op = (*runtime)->Loop().CreateOp();
-    const auto admitted =
-        (*runtime)->Session().Submit(pike::session::SessionCommand{
-            pike::session::SubmitPrompt{.prompt = prompt}});
+    pike::session::SubmitPrompt cmd{.prompt = options.prompts[i]};
+    if (i == 0 && !options.initial_images.empty()) {
+      cmd.images = options.initial_images;
+    }
+    const auto admitted = (*runtime)->Session().Submit(
+        pike::session::SessionCommand{std::move(cmd)});
     if (!admitted.has_value()) {
       (*runtime)->Loop().Complete(run_done_op);
       run_done_op = 0;
@@ -268,26 +359,30 @@ int RunPrintMode(const PrintOptions& options) {
       return 1;
     }
     if (current.outcome == pike::session::RunOutcome::kAborted) {
-      // pi's print mode treats an aborted run like an error for exit
-      // purposes (pi modes/print-mode.ts:154): non-zero exit with one stderr
-      // line. The aborted line is the outcome's detail, not an Error[..]
-      // failure report (ADR-0007).
-      WriteStderr(current.outcome_detail.empty()
-                      ? std::string{"Request aborted"}
-                      : current.outcome_detail);
+      if (!json_mode) {
+        WriteStderr(current.outcome_detail.empty()
+                        ? std::string{"Request aborted"}
+                        : current.outcome_detail);
+      }
       return 1;
     }
     if (current.outcome == pike::session::RunOutcome::kError) {
-      if (const auto err = (*runtime)->Session().LastRunError();
-          err.has_value()) {
-        WriteStderr(pike::FormatError(*err));
-      } else {
-        WriteStderr("Error[" + current.error_code +
-                    "]: " + current.outcome_detail);
+      if (!json_mode) {
+        if (const auto err = (*runtime)->Session().LastRunError();
+            err.has_value()) {
+          WriteStderr(pike::FormatError(*err));
+        } else {
+          WriteStderr("Error[" + current.error_code +
+                      "]: " + current.outcome_detail);
+        }
       }
       return 1;
     }
     final_view = current;
+  }
+
+  if (json_mode) {
+    return final_view.finish_reason == pike::ai::FinishReason::kLength ? 1 : 0;
   }
 
   // Text print emits exactly one final assistant answer after every prompt

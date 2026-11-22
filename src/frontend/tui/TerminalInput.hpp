@@ -15,6 +15,7 @@ enum class Key : std::uint8_t {
   kEnter,
   kNewline,
   kTab,
+  kShiftTab,
   kBackspace,
   kDelete,
   kLeft,
@@ -23,29 +24,83 @@ enum class Key : std::uint8_t {
   kDown,
   kHome,
   kEnd,
+  kPageUp,
+  kPageDown,
   kEscape,
+  kCtrlA,
+  kCtrlB,
   kCtrlC,
   kCtrlD,
+  kCtrlE,
+  kCtrlF,
+  kCtrlG,
+  kCtrlK,
   kCtrlL,
+  kCtrlN,
+  kCtrlO,
+  kCtrlP,
+  kCtrlS,
+  kCtrlT,
   kCtrlU,
   kCtrlW,
-  // Alt+Enter (CSI-u / modifyOtherKeys). Reserved for the follow-up queue;
-  // TuiApp::AdmitFollowUp is the single admission point for it.
+  kCtrlX,
+  // Alt+Enter (CSI-u / modifyOtherKeys). Reserved for the follow-up queue.
   kAltEnter,
+  // SGR mouse event (`\x1b[<btn;x;yM` / `m`).
+  kMouse,
+  // Terminal OSC 10/11/4 color query response (raw sequence in `text`).
+  kTerminalColorReply,
+  // Terminal primary device attributes response (`\x1b[?...c`).
+  kTerminalDeviceAttributes,
+  // Terminal color scheme notification (`\x1b[?997;1n` dark / `2n` light).
+  kTerminalColorScheme,
+};
+
+enum class MouseEventKind : std::uint8_t {
+  kPress = 0,
+  kRelease,
+  kDrag,
+  kWheel,
+};
+
+struct MouseEvent {
+  MouseEventKind kind{MouseEventKind::kPress};
+  int button{0};       // 0=left, 1=middle, 2=right
+  int x{0};            // 0-based column
+  int y{0};            // 0-based row
+  int wheel_delta{0};  // -1=up, +1=down
+  bool shift{false};
+  bool alt{false};
+  bool ctrl{false};
 };
 
 struct InputEvent {
   Key key{Key::kText};
-  std::string text{};  // UTF-8 text for Key::kText.
+  std::string text{};  // UTF-8 text for kText, raw sequence for color replies.
+  bool shift{false};
+  bool ctrl{false};
+  bool alt{false};
+  bool from_ctrl_j{false};
+  MouseEvent mouse{};
 };
 
 // Incremental TTY byte parser. Raw-mode input arrives in arbitrary chunks;
-// escape sequences and UTF-8 code points may straddle reads. A lone ESC at
-// the end of a chunk is reported immediately as kEscape (terminals send arrow
-// keys as one write in practice), so ESC still cancels overlays instantly.
+// escape sequences, OSC color replies, SGR mouse sequences, and UTF-8 code
+// points may straddle reads.
 class TerminalInputParser {
  public:
-  [[nodiscard]] std::vector<InputEvent> Feed(std::string_view bytes);
+  // When `hold_trailing_esc` is false (default), a lone trailing ESC is
+  // reported immediately as `Key::kEscape`. When true, a lone trailing ESC is
+  // buffered until the next read or `FlushPendingEscape()` (driven by
+  // `PIKE_TUI_ESC_TIMEOUT` on the EventLoop).
+  [[nodiscard]] std::vector<InputEvent> Feed(std::string_view bytes,
+                                             bool hold_trailing_esc = false);
+
+  [[nodiscard]] bool HasPendingEscape() const noexcept {
+    return pending_ == "\x1b";
+  }
+
+  [[nodiscard]] std::vector<InputEvent> FlushPendingEscape();
 
  private:
   std::string pending_{};

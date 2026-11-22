@@ -2,9 +2,9 @@
 
 #include "PikeE2ERunner.hpp"
 
-TEST_CASE("Models command reports an unavailable magpie gateway") {
-  const auto result =
-      pike::test::RunPike({"models"}, {"PIKE_MAGPIE_URL=http://127.0.0.1:1"});
+TEST_CASE("--list-models reports an unavailable magpie gateway") {
+  const auto result = pike::test::RunPike(
+      {"--list-models"}, {"PIKE_MAGPIE_URL=http://127.0.0.1:1"});
   CHECK(result.exit_code != 0);
   CHECK(result.stderr_text.find("magpie") != std::string::npos);
 }

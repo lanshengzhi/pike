@@ -1,4 +1,4 @@
-# Adopt Agentic Ergonomics as a repository engineering standard
+/# Adopt Agentic Ergonomics as a repository engineering standard
 
 Status: accepted
 

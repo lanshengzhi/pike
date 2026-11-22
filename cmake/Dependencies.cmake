@@ -100,28 +100,30 @@ pike_declare_dependency(
 )
 FetchContent_MakeAvailable(quickjs)
 
-# ---- T15 Dependencies ----
+# ---- Phase 7 / ADR-0010 TUI Dependencies ----
 
-# FTXUI (main-screen scrollback flow): only the pure screen + dom rasterizer
-# libraries are linked. ftxui::component (ScreenInteractive) is intentionally
-# never built into pike; the single-threaded epoll reactor owns terminal input.
-set(FTXUI_BUILD_DOCS OFF CACHE BOOL "" FORCE)
-set(FTXUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(FTXUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(FTXUI_BUILD_TESTS_FUZZER OFF CACHE BOOL "" FORCE)
-set(FTXUI_BUILD_MODULES OFF CACHE BOOL "" FORCE)
-set(FTXUI_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
-set(FTXUI_QUIET ON CACHE BOOL "" FORCE)
+# utf8proc (grapheme/display-width measurement for the line-buffered TUI).
+# Linked PRIVATE into pike_frontend_tui; <utf8proc.h> never enters include/.
+set(UTF8PROC_INSTALL OFF CACHE BOOL "" FORCE)
+set(UTF8PROC_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 pike_declare_dependency(
-  ftxui
-  GIT_REPOSITORY https://github.com/ArthurSonzogni/FTXUI.git
-  GIT_TAG        v7.0.3
+  utf8proc
+  GIT_REPOSITORY https://github.com/JuliaStrings/utf8proc.git
+  GIT_TAG        v2.12.0
   GIT_SHALLOW    TRUE
   SYSTEM
   EXCLUDE_FROM_ALL
 )
-FetchContent_MakeAvailable(ftxui)
 
-# ---- Future Ticket Dependencies ----
-# Reserve this section for:
-#   - T15+: utf8proc, md4c
+# md4c (CommonMark / GFM Markdown parser for the line-buffered TUI).
+# Linked PRIVATE into pike_frontend_tui; <md4c.h> never enters include/.
+set(BUILD_MD2HTML_EXECUTABLE OFF CACHE BOOL "" FORCE)
+pike_declare_dependency(
+  md4c
+  GIT_REPOSITORY https://github.com/mity/md4c.git
+  GIT_TAG        v0.6.0
+  GIT_SHALLOW    TRUE
+  SYSTEM
+  EXCLUDE_FROM_ALL
+)
+FetchContent_MakeAvailable(utf8proc md4c)

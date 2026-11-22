@@ -1,7 +1,10 @@
 #pragma once
 
+#include "pike/ai/ModelMessage.hpp"
+
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace pike::session {
 
@@ -24,6 +27,7 @@ struct QueuedPrompt {
   std::uint64_t id{0};
   PromptDelivery delivery{PromptDelivery::kSteer};
   std::string text{};
+  std::vector<pike::ai::ImageBlock> images{};
   bool operator==(const QueuedPrompt&) const = default;
 };
 

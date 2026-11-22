@@ -257,6 +257,12 @@ class SessionCoordinator {
     // Unified thinking level for Prompt Run requests. The routing adapter
     // clamps it to the active model's capability before dispatch.
     pike::ai::ThinkingLevel thinking{pike::ai::ThinkingLevel::kOff};
+    // Queue drain policy for Steering and Follow-Up messages.
+    pike::config::QueueDeliveryMode steering_mode{
+        pike::config::QueueDeliveryMode::kOneAtATime};
+    pike::config::QueueDeliveryMode follow_up_mode{
+        pike::config::QueueDeliveryMode::kOneAtATime};
+    bool auto_retry_enabled{true};
     // Optional safety bound on model requests per Prompt Run. Empty (the
     // default) sets no bound, so long tool chains and queued-message
     // continuations are not artificially cut short; interrupt remains the user

@@ -168,10 +168,10 @@ expect_fail(
     "pike_tools must not include",
 )
 expect_fail(
-    "pike_session must not include ftxui",
+    "pike_session must not include md4c or utf8proc",
     rules.check_source_layering(
         "src/session/ReadModel.cpp",
-        '#include <ftxui/dom/elements.hpp>\n',
+        '#include <md4c.h>\n',
     ),
     "pike_session must not include",
 )
@@ -204,10 +204,10 @@ expect_fail(
     "ContextCompaction.hpp",
 )
 expect_fail(
-    "frontend_cli must not include ftxui or pike/tui",
+    "frontend_cli must not include pike/tui or md4c",
     rules.check_source_layering(
         "src/frontend/cli/PrintMode.cpp",
-        '#include <ftxui/dom/elements.hpp>\n',
+        '#include "pike/tui/TuiApp.hpp"\n',
     ),
     "frontend_cli must not include",
 )
@@ -229,7 +229,8 @@ target_link_libraries(pike_support
 )
 add_library(pike_frontend_tui STATIC b.cpp)
 target_link_libraries(pike_frontend_tui
-  PUBLIC pike_support ftxui::dom pike_compile_options
+  PUBLIC pike_support pike_compile_options
+  PRIVATE md4c utf8proc
 )
 add_executable(pike main.cpp)
 target_link_libraries(pike PRIVATE pike_support pike_frontend_tui pike_compile_options)
@@ -240,7 +241,7 @@ SAMPLE_DOC_OK = """
 | Module | Depends on | Third-party, kept private |
 | --- | --- | --- |
 | `pike_support` | Abseil (inlined_vector) | libcurl |
-| `pike_frontend_tui` | `pike_support`, ftxui (a pure rasterizer, [ADR-0003](./adr/0003.md)) | — |
+| `pike_frontend_tui` | `pike_support` | md4c, utf8proc |
 | `pike` (executable) | `pike_support`, `pike_frontend_tui` | — |
 """
 SAMPLE_DOC_DRIFT = """

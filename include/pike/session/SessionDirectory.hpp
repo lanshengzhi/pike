@@ -110,4 +110,16 @@ struct ResolvedSessionPath {
     std::string_view session_id, std::string_view cwd = {},
     std::string_view session_dir = {});
 
+// Standalone session HTML export for CLI `--export <input> [output]`. Loads
+// the JSONL v3 session file at `input_path`, renders a self-contained HTML
+// file at `output_path` (or default `pike-session-<id>.html` in `cwd`), and
+// returns the written path.
+[[nodiscard]] Result<std::string> ExportSessionFileToHtml(
+    std::string_view input_path, std::string_view output_path = {},
+    std::string_view cwd = {});
+
+// Deletes a persisted `.jsonl` session file on disk (used by `/resume` Ctrl+D).
+[[nodiscard]] Result<void> DeletePersistedSession(
+    std::string_view session_path);
+
 }  // namespace pike::session

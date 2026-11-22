@@ -664,4 +664,128 @@ std::optional<std::string> ReadPreTrustSessionDir(std::string_view cwd,
   return std::nullopt;
 }
 
+pike::Status UpdateUserSettings(std::string_view agent_dir,
+                                const UserSettingsPatch& patch) {
+  if (agent_dir.empty()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "agent directory is empty");
+  }
+  const std::string path = UserSettingsPath(agent_dir);
+  std::error_code ec;
+  fs::create_directories(fs::path{path}.parent_path(), ec);
+  if (ec) {
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "failed to create settings directory: " + ec.message());
+  }
+
+  glz::generic root = glz::generic::object_t{};
+  std::string read_err;
+  if (auto raw = ReadFileIfExists(path, read_err); raw.has_value()) {
+    glz::generic parsed{};
+    if (!glz::read_json(parsed, *raw) && parsed.is_object()) {
+      root = std::move(parsed);
+    }
+  }
+  auto& obj = root.get_object();
+
+  auto ensure_subobject = [&obj](const char* key) -> glz::generic::object_t& {
+    auto it = obj.find(key);
+    if (it == obj.end() || !it->second.is_object()) {
+      obj[key] = glz::generic::object_t{};
+    }
+    return obj[key].get_object();
+  };
+
+  if (patch.theme.has_value()) {
+    obj["theme"] = *patch.theme;
+  }
+  if (patch.default_thinking_level.has_value()) {
+    obj["defaultThinkingLevel"] = *patch.default_thinking_level;
+  }
+  if (patch.tui_mode.has_value()) {
+    obj["tuiMode"] = *patch.tui_mode;
+  }
+  if (patch.fullscreen_exit_output.has_value()) {
+    obj["fullscreenExitOutput"] = *patch.fullscreen_exit_output;
+  }
+  if (patch.fullscreen_scrollbar.has_value()) {
+    obj["fullscreenScrollbar"] = *patch.fullscreen_scrollbar;
+  }
+  if (patch.fullscreen_copy_on_select.has_value()) {
+    obj["fullscreenCopyOnSelect"] = *patch.fullscreen_copy_on_select;
+  }
+  if (patch.fullscreen_wheel_scroll_lines.has_value()) {
+    obj["fullscreenWheelScrollLines"] = *patch.fullscreen_wheel_scroll_lines;
+  }
+  if (patch.hide_thinking_block.has_value()) {
+    obj["hideThinkingBlock"] = *patch.hide_thinking_block;
+  }
+  if (patch.steering_mode.has_value()) {
+    obj["steeringMode"] = *patch.steering_mode == QueueDeliveryMode::kAll
+                              ? std::string{"all"}
+                              : std::string{"one-at-a-time"};
+  }
+  if (patch.follow_up_mode.has_value()) {
+    obj["followUpMode"] = *patch.follow_up_mode == QueueDeliveryMode::kAll
+                              ? std::string{"all"}
+                              : std::string{"one-at-a-time"};
+  }
+  if (patch.auto_compaction_enabled.has_value()) {
+    ensure_subobject("compaction")["enabled"] = *patch.auto_compaction_enabled;
+  }
+  if (patch.auto_retry_enabled.has_value()) {
+    ensure_subobject("retry")["enabled"] = *patch.auto_retry_enabled;
+  }
+  if (patch.show_images.has_value()) {
+    ensure_subobject("terminal")["showImages"] = *patch.show_images;
+  }
+  if (patch.clear_on_shrink.has_value()) {
+    ensure_subobject("terminal")["clearOnShrink"] = *patch.clear_on_shrink;
+  }
+  if (patch.show_hardware_cursor.has_value()) {
+    obj["showHardwareCursor"] = *patch.show_hardware_cursor;
+  }
+  if (patch.enabled_models.has_value()) {
+    glz::generic::array_t arr;
+    arr.reserve(patch.enabled_models->size());
+    for (const std::string& m : *patch.enabled_models) {
+      arr.emplace_back(m);
+    }
+    obj["enabledModels"] = std::move(arr);
+  }
+
+  std::string serialized;
+  if (const auto write_ec =
+          glz::write<glz::opts{.prettify = true}>(root, serialized);
+      write_ec) {
+    return pike::Fail(pike::ErrorCode::kInternal,
+                      "failed to serialize settings.json");
+  }
+  serialized.push_back('\n');
+
+  const std::string tmp_path = path + ".tmp";
+  std::FILE* file = std::fopen(tmp_path.c_str(), "wb");
+  if (file == nullptr) {
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "failed to open settings.json for writing");
+  }
+  const std::size_t written =
+      std::fwrite(serialized.data(), 1, serialized.size(), file);
+  const int closed = std::fclose(file);
+  if (written != serialized.size() || closed != 0) {
+    std::error_code rm_ec;
+    fs::remove(tmp_path, rm_ec);
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "failed to write settings.json");
+  }
+  fs::rename(tmp_path, path, ec);
+  if (ec) {
+    std::error_code rm_ec;
+    fs::remove(tmp_path, rm_ec);
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "failed to commit settings.json: " + ec.message());
+  }
+  return pike::Ok();
+}
+
 }  // namespace pike::config

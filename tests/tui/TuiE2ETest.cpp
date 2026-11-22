@@ -2,6 +2,7 @@
 
 #include "PtyHarness.hpp"
 #include "PikeE2ERunner.hpp"
+#include "pike/session/SessionDirectory.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -122,12 +123,13 @@ std::vector<std::string> TuiEnv(const TempDir& config_dir,
   };
 }
 
-constexpr const char* kNoAltScreen = "\x1b[?1049h";
+constexpr const char* kEnterAltScreen = "\x1b[?1049h";
 
 }  // namespace
 
 TEST_CASE(
-    "TUI E2E: a PTY launches the main-screen UI and restores the terminal") {
+    "TUI E2E: a PTY launches fullscreen mode by default and restores the "
+    "terminal") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process = PtyProcess::Spawn({}, TuiEnv(config));
   REQUIRE(process.has_value());
@@ -138,32 +140,76 @@ TEST_CASE(
   CHECK(process->WaitExit(5000));
 
   CHECK(process->exit_code() == 0);
-  CHECK(process->output().find(kNoAltScreen) == std::string::npos);
+  CHECK(process->output().find(kEnterAltScreen) != std::string::npos);
+  CHECK(process->output().find("\x1b[?1049l") != std::string::npos);
   CHECK(process->output().find("\x1b[?25h") != std::string::npos);
   CHECK(process->output().find("\x1b[0m") != std::string::npos);
 }
 
 TEST_CASE(
-    "TUI E2E: multi-turn prompts commit prompt and assistant blocks once") {
+    "TUI E2E: --tui-mode regular stays on main screen and clear-and-replays on "
+    "session switch, visibility toggles, and resize") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  auto process =
+      PtyProcess::Spawn({"--tui-mode", "regular"}, TuiEnv(config), {}, 100, 30);
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("idle", 5000));
+
+  CHECK(process->Write("first turn\r"));
+  CHECK(process->WaitFor("you> ", 5000));
+  CHECK(process->WaitFor("assistant> ", 5000));
+  CHECK(process->WaitFor("ready", 5000));
+
+  // Ctrl+O toggles tool output folding with deterministic clear-and-replay.
+  CHECK(process->Write("\x0f"));
+  CHECK(process->WaitFor("tool outputs expanded", 5000));
+  CHECK(process->output().find("\x1b[2J\x1b[H\x1b[3J") != std::string::npos);
+
+  // Ctrl+T toggles thinking folding with clear-and-replay.
+  const std::size_t before_t = process->output().size();
+  CHECK(process->Write("\x14"));
+  CHECK(process->WaitFor("thinking blocks hidden", 5000));
+  CHECK(process->output().find("\x1b[2J\x1b[H\x1b[3J", before_t) !=
+        std::string::npos);
+
+  // Width resize triggers clear-and-replay.
+  const std::size_t before_resize = process->output().size();
+  REQUIRE(process->Resize(75, 24));
+  CHECK(process->WaitForCount("\x1b[2J\x1b[H\x1b[3J", 3, 3000));
+  CHECK(process->output().find("\x1b[2J\x1b[H\x1b[3J", before_resize) !=
+        std::string::npos);
+
+  CHECK(process->Write("\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+  CHECK(process->output().find(kEnterAltScreen) == std::string::npos);
+}
+
+TEST_CASE(
+    "TUI E2E: multi-turn prompts render and emit exit transcript cleanly") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process = PtyProcess::Spawn({}, TuiEnv(config));
   REQUIRE(process.has_value());
   REQUIRE(process->WaitFor("idle", 5000));
 
   CHECK(process->Write("first turn\r"));
-  CHECK(process->WaitForCount("you> ", 1, 5000));
-  CHECK(process->WaitForCount("assistant> ", 1, 5000));
-  CHECK(process->WaitForCount("idle", 2, 5000));
+  CHECK(process->WaitFor("first turn", 5000));
+  CHECK(process->WaitFor("ready", 5000));
 
   CHECK(process->Write("second turn\r"));
-  CHECK(process->WaitForCount("you> ", 2, 5000));
-  CHECK(process->WaitForCount("assistant> ", 2, 5000));
-  CHECK(process->WaitForCount("idle", 3, 5000));
+  CHECK(process->WaitFor("second turn", 5000));
+  CHECK(process->WaitForCount("ready", 2, 5000));
 
   CHECK(process->Write("\x04"));
   CHECK(process->WaitExit(5000));
   CHECK(process->exit_code() == 0);
-  CHECK(process->output().find(kNoAltScreen) == std::string::npos);
+  // Default fullscreenExitOutput=transcript writes the conversation after
+  // exiting the alternate screen buffer.
+  const std::size_t exit_alt = process->output().find("\x1b[?1049l");
+  REQUIRE(exit_alt != std::string::npos);
+  const std::string after_exit = process->output().substr(exit_alt);
+  CHECK(after_exit.find("first turn") != std::string::npos);
+  CHECK(after_exit.find("second turn") != std::string::npos);
 }
 
 TEST_CASE("TUI E2E: live tool cards render tail previews into scrollback") {
@@ -348,14 +394,10 @@ TEST_CASE("TUI E2E: --session restores committed history into scrollback") {
   const RunResult printed = RunPike({"--print", "remember this"}, base_env);
   REQUIRE(printed.exit_code == 0);
 
-  const RunResult sessions = RunPike({"sessions"}, base_env);
-  REQUIRE(sessions.exit_code == 0);
-  const std::size_t header_end = sessions.stdout_text.find('\n');
-  REQUIRE(header_end != std::string::npos);
-  const std::string first_row = sessions.stdout_text.substr(header_end + 1);
-  const std::size_t id_end = first_row.find(' ');
-  REQUIRE(id_end != std::string::npos);
-  const std::string session_id = first_row.substr(0, id_end);
+  const auto listed = pike::session::ListPersistedSessions(session_dir);
+  REQUIRE(listed.has_value());
+  REQUIRE(listed->size() == 1);
+  const std::string session_id = (*listed)[0].session_id;
   REQUIRE(!session_id.empty());
 
   auto process = PtyProcess::Spawn({"--session", session_id}, base_env);
@@ -515,7 +557,9 @@ TEST_CASE(
 
 TEST_CASE("TUI E2E: resize keeps the caret line visible in a long prompt") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
-  auto process = PtyProcess::Spawn({}, TuiEnv(config), {}, 100, 30);
+  std::vector<std::string> env = TuiEnv(config);
+  env.push_back("PIKE_HARDWARE_CURSOR=1");
+  auto process = PtyProcess::Spawn({}, env, {}, 100, 30);
   REQUIRE(process.has_value());
   REQUIRE(process->WaitFor("idle", 5000));
 
@@ -534,9 +578,8 @@ TEST_CASE("TUI E2E: resize keeps the caret line visible in a long prompt") {
   }
   const std::size_t before = process->output().size();
   REQUIRE(process->Resize(70, 14));
-  // A width change first erases the active region and then repaints it, so
-  // two synchronized frames follow the resize.
-  CHECK(process->WaitForCount("\x1b[?2026h", frames + 2, 3000));
+  // One atomic synchronized frame repaints after SIGWINCH.
+  CHECK(process->WaitForCount("\x1b[?2026h", frames + 1, 3000));
 
   // The frame drawn after the resize still shows the caret line.
   const std::string fresh = process->output().substr(before);
@@ -545,13 +588,16 @@ TEST_CASE("TUI E2E: resize keeps the caret line visible in a long prompt") {
 
   // The whole multi-line prompt is still submitted as one prompt.
   CHECK(process->Write("\r"));
-  CHECK(process->WaitForCount("you> ", 1, 5000));
-  CHECK(process->WaitForCount("assistant> ", 1, 5000));
+  CHECK(process->WaitFor("assistant> ", 5000));
   CHECK(process->WaitFor("ready", 5000));
 
   CHECK(process->Write("\x03\x04"));
   CHECK(process->WaitExit(5000));
   CHECK(process->exit_code() == 0);
+  // Exit transcript includes the entire multi-line prompt starting with `you>`.
+  const std::size_t exit_alt = process->output().find("\x1b[?1049l");
+  REQUIRE(exit_alt != std::string::npos);
+  CHECK(process->output().find("you> ", exit_alt) != std::string::npos);
 }
 
 TEST_CASE(
@@ -586,6 +632,258 @@ TEST_CASE(
   // /trust with no args opens the selector overlay showing "(trusted)".
   CHECK(process->Write("/trust\r"));
   CHECK(process->WaitFor("Project trust (trusted)", 5000));
+  CHECK(process->Write("\x1b"));
+
+  CHECK(process->Write("\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
+TEST_CASE(
+    "TUI E2E: /thinking, Shift+Tab, /scoped-models, /settings, /hotkeys, "
+    "/copy (OSC 52), and /quit work end-to-end") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  WriteFile(config.Path() + "/keybindings.json",
+            R"({"app.thinking.cycle": "shift+tab"})");
+  WriteFile(config.Path() + "/settings.json",
+            R"({"fullscreenExitOutput": "resume-hint"})");
+
+  std::vector<std::string> env = TuiEnv(config);
+  env.push_back("PIKE_CLIPBOARD_OSC52=1");
+  auto process = PtyProcess::Spawn({"--use-theme", "dark"}, env);
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("idle", 5000));
+
+  // Submit one turn so /copy and /session have real content.
+  CHECK(process->Write("hello copy\r"));
+  CHECK(process->WaitFor("ready", 5000));
+
+  // /copy emits OSC 52 clipboard sequence.
+  CHECK(process->Write("/copy\r"));
+  CHECK(process->WaitFor("\x1b]52;c;", 5000));
+  CHECK(process->WaitFor("copied last assistant message", 5000));
+
+  // /thinking sets level directly and Shift+Tab cycles it.
+  CHECK(process->Write("/thinking low\r"));
+  CHECK(process->WaitFor("thinking=low", 5000));
+  CHECK(process->Write("\x1b[Z"));  // Shift+Tab
+  CHECK(process->WaitFor("thinking=medium", 5000));
+
+  // /scoped-models opens modal and saves with Ctrl+S.
+  CHECK(process->Write("/scoped-models\r"));
+  CHECK(process->WaitFor("Scoped models", 5000));
+  CHECK(process->Write("\x1b"));
+
+  // /settings opens interactive settings modal.
+  CHECK(process->Write("/settings\r"));
+  CHECK(process->WaitFor("Settings", 5000));
+  CHECK(process->Write("\x1b"));
+
+  // /hotkeys opens keybindings reference modal; PageDown scrolls to app.*.
+  CHECK(process->Write("/hotkeys\r"));
+  CHECK(process->WaitFor("Hotkeys", 5000));
+  CHECK(process->Write("\x1b[6~\x1b[6~"));
+  CHECK(process->WaitFor("shift+tab", 5000));
+  CHECK(process->Write("\x1b"));
+
+  // /session prints detailed session statistics.
+  CHECK(process->Write("/session\r"));
+  CHECK(process->WaitFor("Session statistics", 5000));
+
+  // /quit exits cleanly and prints resume-hint per settings.json.
+  CHECK(process->Write("/quit\r"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+  const std::size_t exit_alt = process->output().find("\x1b[?1049l");
+  REQUIRE(exit_alt != std::string::npos);
+  CHECK(process->output().find("pike --session ", exit_alt) !=
+        std::string::npos);
+}
+
+TEST_CASE("TUI E2E: Alt+Up restores queued prompts into the editor") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  TempDir workspace{"/tmp/pike-tui-workspace-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-tui-script-XXXXXX"};
+  WriteFile(
+      script_dir.Path() + "/turn-0.sse",
+      MakeTurnSse("",
+                  {ScriptedToolCall{.id = "call_slow",
+                                    .name = "bash",
+                                    .arguments = R"({"command":"sleep 5"})"}},
+                  "tool_calls"));
+
+  std::vector<std::string> env = TuiEnv(config, workspace.Path());
+  env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
+  auto process = PtyProcess::Spawn({}, env, workspace.Path());
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("idle", 5000));
+
+  CHECK(process->Write("launch slow\r"));
+  CHECK(process->WaitFor("tool bash", 5000));
+  CHECK(process->Write("queued-restore-text\r"));
+  CHECK(process->WaitFor("steering queued", 5000));
+
+  // Alt+Up pops the queued message back into the editor.
+  CHECK(process->Write("\x1b[1;3A"));
+  CHECK(process->WaitFor("restored queued prompts to editor", 5000));
+
+  // Interrupt the running sleep tool and exit cleanly.
+  CHECK(process->Write("\x1b"));
+  CHECK(process->WaitFor("aborted> ", 5000));
+  CHECK(process->Write("\x15\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
+TEST_CASE("TUI E2E: Ctrl+G invokes external editor and reloads prompt") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  const std::string editor_script = config.Path() + "/fake-editor.sh";
+  WriteFile(editor_script, "#!/bin/sh\nprintf 'edited-by-external' > \"$1\"\n");
+  REQUIRE(std::system(("chmod +x '" + editor_script + "'").c_str()) == 0);
+
+  std::vector<std::string> env = TuiEnv(config);
+  env.push_back("EDITOR=" + editor_script);
+  auto process = PtyProcess::Spawn({}, env);
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("idle", 5000));
+
+  CHECK(process->Write("\x07"));  // Ctrl+G
+  CHECK(process->WaitFor("loaded prompt from external editor", 5000));
+  CHECK(process->WaitFor("edited-by-external", 5000));
+
+  CHECK(process->Write("\x15\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
+TEST_CASE("TUI E2E: /resume Tab toggles all directories and Ctrl+D deletes") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  TempDir dir_a{"/tmp/pike-tui-dira-XXXXXX"};
+  TempDir dir_b{"/tmp/pike-tui-dirb-XXXXXX"};
+
+  const RunResult r1 =
+      RunPike({"--print", "alpha-session-msg"}, TuiEnv(config, dir_a.Path()));
+  REQUIRE(r1.exit_code == 0);
+  const RunResult r2 =
+      RunPike({"--print", "beta-session-msg"}, TuiEnv(config, dir_b.Path()));
+  REQUIRE(r2.exit_code == 0);
+
+  auto process =
+      PtyProcess::Spawn({"-r"}, TuiEnv(config, dir_a.Path()), dir_a.Path());
+  REQUIRE(process.has_value());
+  CHECK(process->WaitFor("Select session", 5000));
+  CHECK(process->WaitFor("alpha-session-msg", 5000));
+
+  // Tab switches to all directories and surfaces dir_b's session too.
+  CHECK(process->Write("\t"));
+  CHECK(process->WaitFor("Select session (all directories)", 5000));
+  CHECK(process->WaitFor("beta-session-msg", 5000));
+
+  // Select first real session (down past "+ new session"), press Ctrl+D twice
+  // to confirm deletion.
+  CHECK(process->Write("\x1b[B"));
+  CHECK(process->Write("\x04"));
+  CHECK(process->WaitFor("press Ctrl+D again to delete session", 5000));
+  CHECK(process->Write("\x04"));
+  CHECK(process->WaitFor("deleted session", 5000));
+
+  CHECK(process->Write("\x1b"));
+  CHECK(process->Write("\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}
+
+TEST_CASE(
+    "TUI E2E: custom --theme, OSC 8 hyperlinks, and Kitty inline image "
+    "rendering + overlay clipping") {
+  TempDir config{"/tmp/pike-tui-config-XXXXXX"};
+  TempDir workspace{"/tmp/pike-tui-workspace-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-tui-script-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+
+  const std::string custom_theme = config.Path() + "/custom-solar.json";
+  WriteFile(custom_theme, R"({
+    "name": "custom-solar",
+    "colors": {
+      "accent": "#123456",
+      "mdLink": "#654321",
+      "text": "#abcdef"
+    }
+  })");
+
+  // Minimal valid 160x80 PNG file (~18x5 terminal cells) in the workspace so
+  // its placement intersects the centered floating overlay.
+  static constexpr unsigned char kPng160x80[] = {
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0xA0, 0x00, 0x00, 0x00, 0x50,
+      0x08, 0x02, 0x00, 0x00, 0x00, 0x11, 0x3F, 0xE9, 0x63, 0x00, 0x00, 0x00,
+      0x92, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0xED, 0xD1, 0x41, 0x0D, 0x00,
+      0x00, 0x08, 0x03, 0xB1, 0x49, 0xC7, 0x39, 0x33, 0xC1, 0x8B, 0x34, 0x39,
+      0x05, 0xD7, 0x64, 0x56, 0x9F, 0xB3, 0x00, 0xB0, 0x00, 0x0B, 0xB0, 0x00,
+      0x0B, 0xB0, 0x00, 0x0B, 0x30, 0x60, 0x01, 0x16, 0x60, 0x01, 0x16, 0x60,
+      0x01, 0x16, 0x60, 0xC0, 0x02, 0x2C, 0xC0, 0x02, 0x2C, 0xC0, 0x02, 0x2C,
+      0xC0, 0x02, 0x0C, 0x58, 0x80, 0x05, 0x58, 0x80, 0x05, 0x58, 0x80, 0x05,
+      0x18, 0xB0, 0x00, 0x0B, 0xB0, 0x00, 0x0B, 0xB0, 0x00, 0x0B, 0x30, 0x60,
+      0x01, 0x16, 0x60, 0x01, 0x16, 0x60, 0x01, 0x16, 0x60, 0x01, 0x06, 0x2C,
+      0xC0, 0x02, 0x2C, 0xC0, 0x02, 0x2C, 0xC0, 0x02, 0x0C, 0x58, 0x80, 0x05,
+      0x58, 0x80, 0x05, 0x58, 0x80, 0x05, 0x18, 0xB0, 0x05, 0x80, 0x05, 0x58,
+      0x80, 0x05, 0x58, 0x80, 0x05, 0x58, 0x80, 0x01, 0x0B, 0xB0, 0x00, 0x0B,
+      0xB0, 0x00, 0x0B, 0xB0, 0x00, 0x03, 0x16, 0x60, 0x01, 0x16, 0x60, 0x01,
+      0xD6, 0x55, 0x05, 0x73, 0x4E, 0xD2, 0x57, 0xA1, 0x00, 0xE3, 0x32, 0x00,
+      0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82};
+  {
+    std::FILE* f = std::fopen((workspace.Path() + "/dot.png").c_str(), "wb");
+    REQUIRE(f != nullptr);
+    REQUIRE(std::fwrite(kPng160x80, 1, sizeof(kPng160x80), f) ==
+            sizeof(kPng160x80));
+    REQUIRE(std::fclose(f) == 0);
+  }
+
+  WriteFile(
+      script_dir.Path() + "/turn-0.sse",
+      MakeTurnSse("Inspecting image.",
+                  {ScriptedToolCall{.id = "call_img",
+                                    .name = "read",
+                                    .arguments = R"({"path":"dot.png"})"}},
+                  "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-1.sse",
+            MakeTurnSse("See [docs](https://example.com/pike) for details.", {},
+                        "stop"));
+
+  std::vector<std::string> env = TuiEnv(config, workspace.Path());
+  env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
+  env.push_back("PIKE_IMAGE_PROTOCOL=kitty");
+  env.push_back("PIKE_TRUE_COLOR=1");
+  env.push_back("PIKE_HYPERLINKS=1");
+
+  auto process = PtyProcess::Spawn(
+      {"--theme", custom_theme, "--use-theme", "custom-solar"}, env,
+      workspace.Path(), 100, 30);
+  REQUIRE(process.has_value());
+  REQUIRE(process->WaitFor("idle", 5000));
+  // Custom theme truecolor accent (#123456 -> 18;52;86) is applied.
+  CHECK(process->output().find("38;2;18;52;86") != std::string::npos);
+
+  CHECK(process->Write("show dot\r"));
+  CHECK(process->WaitFor("tool> read", 5000));
+  CHECK(process->WaitFor("for details.", 5000));
+  CHECK(process->WaitFor("ready", 5000));
+
+  // OSC 8 hyperlink sequence emitted for markdown link.
+  CHECK(process->output().find("\x1b]8;;https://example.com/pike\x07") !=
+        std::string::npos);
+
+  // Expand tool output with Ctrl+O so the inline Kitty image renders.
+  CHECK(process->Write("\x0f"));
+  CHECK(process->WaitFor("\x1b_G", 5000));
+
+  // Open floating overlay (/hotkeys) over the image — must emit Kitty delete
+  // sequence (\x1b_Ga=d,d=I) so the image never paints over the modal.
+  const std::size_t before_overlay = process->output().size();
+  CHECK(process->Write("/hotkeys\r"));
+  CHECK(process->WaitFor("Hotkeys", 5000));
+  CHECK(process->output().find("\x1b_Ga=d,d=I", before_overlay) !=
+        std::string::npos);
   CHECK(process->Write("\x1b"));
 
   CHECK(process->Write("\x04"));

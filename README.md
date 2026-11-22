@@ -17,7 +17,7 @@ It is built around [**Agentic Ergonomics**](docs/agents/agentic-ergonomics.md): 
 - **MCP on both transports.** `stdio` JSON-RPC servers and Streamable-HTTP servers register their tools as `mcp__<server>__<tool>`, with a POSIX loopback OAuth flow and a credential store.
 - **Durable, branched sessions.** Sessions persist as append-only `pi`-compatible JSONL v3 trees under `<agent-dir>/sessions/--<encoded-cwd>--/<timestamp>_<session-id>.jsonl` with lazy creation, `--no-session` ephemeral mode, and `--continue` / `--session` / `--fork` / `/tree` without leaking sibling branches into the model context.
 - **Structured recovery.** Each Prompt Run's Recovery Policy retries transient failures with bounded exponential backoff (honoring `retry_after_ms`). `ContextCompaction` runs LLM summarization on context overflow or when a configured context-window threshold is crossed, replaces only the old prefix, and keeps recent records (including complete tool-call/tool-result pairs).
-- **Two frontends, one state stream.** Print mode and the interactive TUI both consume only `SessionCommand` input and a versioned `ReadModel` (`Base` + `Patch`) output. The TUI commits finalized blocks to native terminal scrollback and redraws only the active bottom region.
+- **Two frontends, one state stream.** Print mode and the interactive TUI both consume only `SessionCommand` input and a versioned `ReadModel` (`Base` + `Patch`) output. The TUI uses a line-buffered differential renderer supporting Fullscreen Mode (`--tui-mode fullscreen`, default) and Main-Screen Mode (`--tui-mode regular`).
 - **Offline verification loop.** A single `doctest` binary covers unit, protocol-replay, PTY, and end-to-end CLI/TUI seams with no API keys or external daemons.
 
 ## Requirements
@@ -65,8 +65,8 @@ With magpie running, open another terminal:
 
 ```bash
 # List available models and run pike.
-./build/dev/pike models
-PIKE_MODEL=provider/model ./build/dev/pike
+./build/dev/pike --list-models
+./build/dev/pike --model provider/model
 
 # Offline sanity check.
 PIKE_PROVIDER=mock ./build/dev/pike -p "hello"
@@ -81,8 +81,18 @@ PIKE_PROVIDER=mock ./build/dev/pike -p "hello"
 | `pike` | Interactive TUI (TTY) or help text (non-TTY) |
 | `pike "prompt"` | TUI with the prompt pre-filled, or print mode when a stream is redirected |
 | `pike -p, --print "prompt"` | Run one or more prompts, write the final assistant text to stdout, exit |
-| `pike models` | List chat model IDs available from magpie |
-| `pike sessions` | List persisted sessions (read-only; never creates the session directory) |
+| `--mode <text\|json\|rpc>` | Output mode: `text` (default), `json` (JSONL event stream), or `rpc` (non-blocking stdin/stdout JSONL RPC) |
+| `--model <PATTERN>[:<THINKING>]` | Select model by pattern/ID (supports `provider/id` and optional `:<thinking>`) |
+| `--models <PATTERNS>` | Comma-separated model patterns for cycling (supports globs and `:<thinking>`) |
+| `--list-models [SEARCH]` | List available chat models (with optional fuzzy search) |
+| `--thinking <LEVEL>` | Set thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
+| `--export <FILE> [OUTPUT]` | Export a session JSONL file to standalone HTML and exit |
+| `--tui-mode <fullscreen\|regular>` | Select Fullscreen Mode (default) or Main-Screen Mode |
+| `--theme <PATH>` | Load an extra theme file or directory (repeatable) |
+| `--use-theme <NAME>` | Activate a named theme (`system`, `dark`, `light`, or custom theme) |
+| `--no-themes` | Disable automatic theme discovery from agent/project theme directories |
+| `--offline` | Disable startup network operations (same as `PIKE_OFFLINE=1`) |
+| `--verbose` | Force verbose startup (overrides `quietStartup`) |
 | `-h, --help` | Help |
 | `-v, --version` | Version |
 | `-c, --continue` | Continue the most recent session for the current directory |
@@ -97,37 +107,46 @@ PIKE_PROVIDER=mock ./build/dev/pike -p "hello"
 
 ```bash
 pike -p "explain the recovery policy"
+pike --mode json "list files in src/"
+pike --mode rpc
 pike -p -c "continue where we left off"
 pike -p --session 01948b20 "follow up on that session"
 pike -p --fork 01948b20 "try the other approach"
 git diff | pike -p "review this change"
-pike -p @notes.md "summarize these notes"
+pike -p @notes.md @screenshot.png "summarize these attachments"
 pike -p "first prompt" "second prompt"
+pike --export session.jsonl output.html
 ```
 
-Print mode runs repeated prompt positionals in order in one session. Piped stdin is prepended to the first prompt, and each `@path` positional folds a text file into that first prompt; the final assistant answer is the only text written to stdout. Structured diagnostics and truncation warnings go to stderr as `Error[Code] (...): message` followed by numbered `file:line (function)` frames, or as a one-line warning.
+Print mode runs repeated prompt positionals in order in one session. Piped stdin is prepended to the first prompt, and each `@path` positional attaches a text file or supported image (`png`, `jpeg`, `gif`, `webp`, `bmp`) to that first prompt; in `text` mode the final assistant answer is the only text written to stdout, while `--mode json` streams strict LF-delimited `pi`-canonical JSONL starting with the `session` header. Structured diagnostics and truncation warnings go to stderr.
 
 Exit codes: `0` success, `1` failed prompt run or a final answer truncated at the model's output-token limit, `2` configuration or usage error.
 
 ## Interactive TUI
 
-The TUI renders the editor, status bar, and live tool cards in place while finalized conversation blocks are committed permanently to native scrollback (see [ADR-0003](docs/adr/0003-ftxui-dom-with-main-screen-scrollback-flow.md)).
+The TUI uses a self-contained line-buffered differential terminal renderer (`utf8proc` + `md4c`, synchronized output `\x1b[?2026h/l`) supporting both Fullscreen Mode (`--tui-mode fullscreen`, default) and Main-Screen Mode (`--tui-mode regular`), themes, keybindings, overlays, and Kitty/iTerm2 inline images (see [ADR-0010](docs/adr/0010-line-buffered-differential-terminal-renderer.md)).
 
 | Slash command | Action |
 | --- | --- |
-| `/model` | Open the model selector |
-| `/model <id>` | Switch the model id |
+| `/model [pattern]` | Open the model selector or switch the model directly |
+| `/thinking [level]` | Open the thinking-level selector or set `off\|minimal\|low\|medium\|high\|xhigh\|max` |
+| `/scoped-models` | Manage scoped models for quick cycling (`Ctrl+P` / `Shift+Ctrl+P`) |
+| `/settings` | Open the interactive settings overlay (theme, TUI mode, scrollbar, thinking, etc.) |
 | `/new` | Start a new session |
-| `/resume [path\|id]` | Open the session selector or resume a session directly |
+| `/resume [path\|id]` | Open the session selector (`Tab` toggles all dirs, `Ctrl+D` deletes) or resume directly |
 | `/name [name]` | Show or set the session display name |
-| `/session` | Show current session ID, name, record count, and file path |
-| `/tree [entry\|root]` | Navigate the session branch tree |
+| `/session` | Show session ID, name, token/cost statistics, and file path |
+| `/tree [entry\|root]` | Navigate the session branch tree (`Shift+L` edits bookmark labels) |
 | `/fork [entry]` | Fork the session into a new `.jsonl` file |
 | `/clone` | Clone the current session into a new session file |
+| `/copy` | Copy the last assistant message to the clipboard (OSC 52 / system clipboard) |
 | `/import <path.jsonl>` | Import a JSONL v3 session file |
 | `/export [path]` | Export the session to standalone HTML or branch JSONL |
 | `/compact [instructions]` | Summarize the active branch through the model, keep recent records, and optionally focus the summary on `instructions` |
-| `/help` | Show the command hint in the status bar |
+| `/trust [action]` | Inspect or update Project Trust for the current workspace |
+| `/mcp [subcommand]` | Inspect or control configured MCP servers |
+| `/reload` | Reload settings, themes, keybindings, skills, prompts, and context files |
+| `/hotkeys` | Show active keybindings (including overrides from `keybindings.json`) |
 | `/exit`, `/quit` | Exit |
 | `!<command>` | Run a shell command in the workspace and include its output in LLM context |
 | `!!<command>` | Run a shell command in the workspace (`excludeFromContext: true`) |
@@ -136,17 +155,22 @@ The TUI renders the editor, status bar, and live tool cards in place while final
 | --- | --- |
 | `Enter` | Submit the editor, accept the selected completion, or queue a Steering message while a run is active |
 | `Alt+Enter` | Queue a Follow-Up message; it is delivered when the run would otherwise settle |
+| `Alt+Up` | Restore queued Steering / Follow-Up messages back into the editor |
+| `Shift+Tab` | Cycle thinking level |
+| `Ctrl+P` / `Shift+Ctrl+P` | Cycle forward / backward through scoped models |
+| `Ctrl+O` / `Ctrl+T` | Toggle tool-output expansion / thinking-block visibility |
+| `Ctrl+G` | Edit the current prompt in `$VISUAL` / `$EDITOR` / `externalEditor` |
 | `Ctrl+J`, `Shift+Enter` | Insert a line break (`Ctrl+J` works on every terminal) |
 | `↑` / `↓` | Move between visual lines; on the first/last line they walk input history |
 | `Tab` | Open or refresh slash-command / `@path` completion |
 | `Esc` | Cancel a completion or selector; otherwise interrupt the running turn |
 | `Ctrl+C` | Interrupt a running turn; close an overlay; clear non-empty input; hint to exit |
 | `Ctrl+D` | Exit when the editor is empty, otherwise delete at cursor |
-| `Ctrl+L` | Clear the screen |
-| `Ctrl+U` / `Ctrl+W` | Erase to the start of the line / delete the previous word |
+| `Ctrl+L` | Clear/redraw the screen (or open the model selector per `keybindings.json`) |
+| `Ctrl+U` / `Ctrl+K` / `Ctrl+W` | Erase to start of line / end of line / previous word |
 | `←` `→`, `Home`, `End`, `Backspace`, `Delete` | UTF-8 aware cursor editing |
 
-The editor is multi-line and scrolls with the caret, so long prompts stay editable inside a fixed bottom region. When idle, `Enter` submits the whole buffer; `Ctrl+J` (and `Shift+Enter` on terminals that report it) inserts a line break instead. While a run is active, `Enter` queues a Steering message and `Alt+Enter` queues a Follow-Up message; both are delivered by the session core at the next valid boundary. Slash commands and `!shell` remain idle-only. Queued-message review and `Alt+Up` restoration are not implemented yet.
+The editor is multi-line and scrolls with the caret, so long prompts stay editable inside a fixed bottom region. When idle, `Enter` submits the whole buffer; `Ctrl+J` (and `Shift+Enter` on terminals that report it) inserts a line break instead. While a run is active, `Enter` queues a Steering message and `Alt+Enter` queues a Follow-Up message; queued messages appear above the editor and can be restored into the editor with `Alt+Up`. Keybindings are customizable via `<agent-dir>/keybindings.json` and inspectable with `/hotkeys`.
 
 ### Input history and completion
 
@@ -276,7 +300,7 @@ pike is a strict acyclic DAG. The Headless Core knows nothing about terminals, a
 | `pike_tools` | Five-stage Tool Pipeline, built-in workspace tools, QuickJS codemode sandbox, MCP clients and OAuth |
 | `pike_session` | Conversation records, branched history, context compiler, prompt run, recovery and compaction, JSONL v3 journal, session coordinator, Read Model |
 | `pike_frontend_cli` | Argument parsing, `models` / `sessions` commands, print mode |
-| `pike_frontend_tui` | Terminal input/renderer, main-screen scrollback flow, multi-line editor, input history, completion, selectors and slash commands |
+| `pike_frontend_tui` | Line-buffered differential terminal renderer (`utf8proc` + `md4c`), fullscreen & main-screen modes, themes, keybindings, inline images, multi-line editor, completion, overlays, and slash commands |
 | `pike` | Composition root and entry point |
 | `pike_tests` | Single `doctest` binary spanning unit, protocol replay, PTY, and E2E seams |
 
@@ -284,7 +308,7 @@ Invariants enforced by the build:
 
 - All targets compile with `-fno-exceptions -fno-rtti` and `-Wall -Wextra -Wconversion -Werror=return-type`.
 - `<curl/curl.h>` and `<quickjs.h>` never appear in public headers.
-- `pike_support` → `pike_ai` → `pike_tools` → `pike_session`; lower layers never depend on higher ones, and the core never links FTXUI or a frontend.
+- `pike_support` → `pike_ai` → `pike_tools` → `pike_session`; lower layers never depend on higher ones, and the core never links a terminal UI library or frontend.
 - `CMakeLists.txt` runs an automated boundary check at configure time and writes the verified target graph to `build/dev/pike_target_graph.txt`.
 
 Read [GLOSSARY.md](GLOSSARY.md) for the domain vocabulary and [docs/adr/](docs/adr/) for the decisions behind the reactor, dependency strategy, scrollback flow, and single read model.
@@ -373,7 +397,6 @@ docs/                  ADRs and agent-facing process docs
 - **Startup model snapshot.** `/model` uses magpie's catalog as it stood when pike started; restart after changing available models.
 - **Proactive compaction needs model metadata.** Model Runtime populates `context_window_tokens` when magpie's catalog supplies a window for the selected model; unknown windows fall back to `ContextLengthExceeded` recovery. `reserve_tokens`, `keep_recent_tokens`, and the token estimator remain configurable through `CompactionConfig`.
 - **Process-local input history.** `↑`/`↓` walk the prompts submitted in the current process; history is not persisted across restarts.
-- **Minimal queue display.** Enter submits Steering messages and Alt+Enter submits Follow-Up messages; queued-message review and Alt+Up restoration are not implemented yet.
 - **No subagents or plugin system.** Tools are the five built-ins plus configured MCP servers.
 
 ## License

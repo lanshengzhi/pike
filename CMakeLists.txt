@@ -70,6 +70,7 @@ add_library(pike_support STATIC
   src/support/ProcDriver.cpp
   src/support/CurlDriver.cpp
   src/support/HttpClient.cpp
+  src/support/ImageUtils.cpp
 )
 target_include_directories(pike_support
   PUBLIC
@@ -112,6 +113,7 @@ add_library(pike_ai STATIC
   src/ai/OpenAiStreamDecoder.cpp
   src/ai/MockAdapter.cpp
   src/ai/MagpieGateway.cpp
+  src/ai/ModelResolver.cpp
 )
 target_include_directories(pike_ai
   PUBLIC
@@ -199,10 +201,11 @@ target_link_libraries(pike_frontend_runtime
 # ---- Frontend CLI Library (pike_frontend_cli) ----
 add_library(pike_frontend_cli STATIC
   src/frontend/cli/CliApp.cpp
+  src/frontend/cli/JsonProjection.cpp
+  src/frontend/cli/ListModelsCommand.cpp
   src/frontend/cli/McpCommand.cpp
-  src/frontend/cli/ModelsCommand.cpp
   src/frontend/cli/PrintMode.cpp
-  src/frontend/cli/SessionsCommand.cpp
+  src/frontend/cli/RpcMode.cpp
 )
 target_include_directories(pike_frontend_cli
   PUBLIC
@@ -221,15 +224,23 @@ target_compile_definitions(pike_frontend_cli
 )
 
 # ---- Frontend TUI Library (pike_frontend_tui) ----
-# ADR-0003: ftxui::screen + ftxui::dom are a pure in-memory rasterizer. The
-# reactor owns TTY input and finalized blocks go to main-screen scrollback.
+# ADR-0010: exception-free line-buffered differential terminal renderer
+# supporting Fullscreen Mode (default) and Main-Screen Mode, themes,
+# keybindings, overlays, and inline images.
 add_library(pike_frontend_tui STATIC
   src/frontend/tui/Completion.cpp
+  src/frontend/tui/DifferentialRenderer.cpp
+  src/frontend/tui/InlineImage.cpp
   src/frontend/tui/InputHistory.cpp
+  src/frontend/tui/Keybindings.cpp
+  src/frontend/tui/MarkdownRenderer.cpp
   src/frontend/tui/PromptEditor.cpp
+  src/frontend/tui/TerminalCapabilities.cpp
   src/frontend/tui/TerminalInput.cpp
-  src/frontend/tui/TerminalRenderer.cpp
   src/frontend/tui/TerminalSession.cpp
+  src/frontend/tui/TextLayout.cpp
+  src/frontend/tui/Theme.cpp
+  src/frontend/tui/TranscriptView.cpp
   src/frontend/tui/TuiApp.cpp
 )
 target_include_directories(pike_frontend_tui
@@ -244,7 +255,10 @@ target_link_libraries(pike_frontend_tui
     pike_session
     pike_support
     pike_compile_options
-    ftxui::dom
+  PRIVATE
+    glaze::glaze
+    md4c
+    utf8proc
 )
 
 # ---- Runtime Executable (pike) ----
@@ -279,12 +293,14 @@ add_executable(pike_tests
   tests/config/ConfigModuleTest.cpp
   tests/cli/CliAppTest.cpp
   tests/cli/FrontendRuntimeTest.cpp
+  tests/cli/MachineModesE2ETest.cpp
   tests/cli/PrintModeE2ETest.cpp
   tests/cli/ModelsCommandE2ETest.cpp
   tests/ai/SseParserTest.cpp
   tests/ai/OpenAiStreamDecoderTest.cpp
   tests/ai/MockAdapterTest.cpp
   tests/ai/MagpieGatewayTest.cpp
+  tests/ai/ModelResolverTest.cpp
   tests/session/ContextCompilerTest.cpp
   tests/session/ConversationHistoryTest.cpp
   tests/session/JournalWriterTest.cpp
@@ -302,6 +318,8 @@ add_executable(pike_tests
   tests/tui/PromptEditorTest.cpp
   tests/tui/InputHistoryTest.cpp
   tests/tui/CompletionTest.cpp
+  tests/tui/DifferentialRendererTest.cpp
+  tests/tui/ThemeAndKeybindingsTest.cpp
   tests/tui/TuiE2ETest.cpp
   tests/tools/ToolPipelineTest.cpp
   tests/tools/CodemodeSandboxTest.cpp

@@ -203,4 +203,29 @@ struct LoadedSettings {
 [[nodiscard]] std::vector<std::string> ResolveDefaultTools(
     const std::vector<std::string>& entries);
 
+// Partial update written to `<agent-dir>/settings.json` while preserving any
+// existing user settings and unknown keys (used by `/settings`,
+// `/scoped-models`, etc.).
+struct UserSettingsPatch {
+  std::optional<std::string> theme{};
+  std::optional<std::string> default_thinking_level{};
+  std::optional<std::string> tui_mode{};
+  std::optional<std::string> fullscreen_exit_output{};
+  std::optional<std::string> fullscreen_scrollbar{};
+  std::optional<bool> fullscreen_copy_on_select{};
+  std::optional<std::string> fullscreen_wheel_scroll_lines{};
+  std::optional<bool> hide_thinking_block{};
+  std::optional<QueueDeliveryMode> steering_mode{};
+  std::optional<QueueDeliveryMode> follow_up_mode{};
+  std::optional<bool> auto_compaction_enabled{};
+  std::optional<bool> auto_retry_enabled{};
+  std::optional<bool> show_images{};
+  std::optional<bool> show_hardware_cursor{};
+  std::optional<bool> clear_on_shrink{};
+  std::optional<std::vector<std::string>> enabled_models{};
+};
+
+[[nodiscard]] pike::Status UpdateUserSettings(std::string_view agent_dir,
+                                              const UserSettingsPatch& patch);
+
 }  // namespace pike::config
