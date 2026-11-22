@@ -1,5 +1,6 @@
 #include "ToolPipelineImpl.hpp"
 
+#include "BashOutput.hpp"
 #include "BuiltinFileTools.hpp"
 #include "BuiltinSearchTools.hpp"
 #include "ToolSearchRanker.hpp"
@@ -34,14 +35,8 @@ namespace {
 pike::Result<std::string> WriteTempOutputFile(std::string_view prefix,
                                               std::string_view extension,
                                               std::string_view data) {
-  std::string tmpl = "/tmp/";
-  tmpl.append(prefix.data(), prefix.size());
-  tmpl += "-XXXXXX";
-  tmpl.append(extension.data(), extension.size());
-  std::vector<char> buf(tmpl.begin(), tmpl.end());
-  buf.push_back('\0');
-  const int suffix_len = static_cast<int>(extension.size());
-  const int fd = ::mkstemps(buf.data(), suffix_len);
+  std::string path;
+  const int fd = detail::CreateTrackedTempFile(prefix, extension, path);
   if (fd < 0) {
     return pike::Fail(
         pike::ErrorCode::kIoError,
@@ -56,7 +51,7 @@ pike::Result<std::string> WriteTempOutputFile(std::string_view prefix,
       }
       const int saved = errno;
       ::close(fd);
-      (void)::unlink(buf.data());
+      detail::RemoveTrackedSpillFile(path);
       return pike::Fail(
           pike::ErrorCode::kIoError,
           std::string{"cannot write temp file: "} + std::strerror(saved));
@@ -64,7 +59,7 @@ pike::Result<std::string> WriteTempOutputFile(std::string_view prefix,
     written += static_cast<std::size_t>(n);
   }
   ::close(fd);
-  return std::string{buf.data()};
+  return path;
 }
 
 std::string ImageExtensionForMime(std::string_view mime) {

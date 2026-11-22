@@ -698,7 +698,12 @@ TEST_CASE(
         loop, pipeline, "c1", "edit",
         R"({"path":"code.txt","edits":[{"oldText":"return 0","newText":"return 42"}]})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "edited code.txt");
+    CHECK(outcome.content.starts_with("edited code.txt\n"));
+    CHECK(outcome.content.find("--- a/code.txt\n+++ b/code.txt\n") !=
+          std::string::npos);
+    CHECK(outcome.content.find("@@ -1,3 +1,3 @@\n") != std::string::npos);
+    CHECK(outcome.content.find("-    return 0;\n+    return 42;\n") !=
+          std::string::npos);
     CHECK(ReadFileText(workspace.Path(), "code.txt") ==
           "int main() {\n    return 42;\n}\n");
   }
@@ -709,7 +714,9 @@ TEST_CASE(
         loop, pipeline, "c2", "edit",
         R"({"path":"code.txt","edits":[{"oldText":"alpha","newText":"ALPHA"},{"oldText":"gamma","newText":"GAMMA"}]})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "edited code.txt (2 edits)");
+    CHECK(outcome.content.starts_with("edited code.txt (2 edits)\n"));
+    CHECK(outcome.content.find("-alpha beta gamma\n+ALPHA beta GAMMA\n") !=
+          std::string::npos);
     CHECK(ReadFileText(workspace.Path(), "code.txt") == "ALPHA beta GAMMA\n");
   }
 
@@ -760,7 +767,8 @@ TEST_CASE(
         RunOne(loop, pipeline, "legacy_camel", "edit",
                R"({"path":"code.txt","oldText":"before","newText":"after"})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "edited code.txt");
+    CHECK(outcome.content.starts_with("edited code.txt\n"));
+    CHECK(outcome.content.find("-before\n+after\n") != std::string::npos);
     CHECK(ReadFileText(workspace.Path(), "code.txt") == "after\n");
   }
 
@@ -1262,7 +1270,9 @@ TEST_CASE(
     CHECK(outcomes[0].success == true);
     CHECK(outcomes[0].content == "original\n");
     CHECK(outcomes[1].success == true);
-    CHECK(outcomes[1].content == "edited doc.txt (2 edits)");
+    CHECK(outcomes[1].content.starts_with("edited doc.txt (2 edits)\n"));
+    CHECK(outcomes[1].content.find("-original\n+edited!\n") !=
+          std::string::npos);
     CHECK(outcomes[2].success == true);
     CHECK(outcomes[2].content == "edited!\n");
   }
@@ -1903,4 +1913,148 @@ TEST_CASE(
   no_tools_sel.no_tools = true;
   pipeline.ConfigureToolSelection(no_tools_sel);
   CHECK(pipeline.ToolSchemas().empty());
+}
+
+TEST_CASE(
+    "ToolPipeline bash output governance: spill-to-disk, head/tail, line cap, "
+    "UTF-8, and binary suppression") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  auto extract_spill_path = [](std::string_view text) -> std::string {
+    constexpr std::string_view kMarker = "full output saved to ";
+    const std::size_t pos = text.find(kMarker);
+    if (pos == std::string_view::npos) {
+      return {};
+    }
+    const std::size_t start = pos + kMarker.size();
+    const std::size_t end = text.find(']', start);
+    if (end == std::string_view::npos) {
+      return {};
+    }
+    return std::string{text.substr(start, end - start)};
+  };
+
+  SUBCASE("small output stays in memory with no spill file") {
+    ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "small", "bash", R"({"command":"echo ok"})");
+    REQUIRE(outcome.success);
+    CHECK(outcome.content == "exit_code=0\nok\n");
+    CHECK(outcome.content.find("full output saved to") == std::string::npos);
+    REQUIRE(outcome.structured_json.has_value());
+    CHECK(outcome.structured_json->find(R"("truncated":false)") !=
+          std::string::npos);
+    CHECK(outcome.structured_json->find("spill_path") == std::string::npos);
+  }
+
+  SUBCASE(
+      "oversized output by bytes spills to a readable temp file with head and "
+      "tail") {
+    ToolPipeline pipeline{
+        loop, {.workspace_root = workspace.Path(), .max_output_bytes = 512}};
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "big_bytes", "bash",
+        R"({"command":"i=1; while [ $i -le 120 ]; do echo \"item-$i-abcdef\"; i=$((i+1)); done"})");
+    REQUIRE(outcome.success);
+    CHECK(outcome.content.find("item-1-abcdef\n") != std::string::npos);
+    CHECK(outcome.content.find("[output truncated:") != std::string::npos);
+    CHECK(outcome.content.find("item-120-abcdef\n") != std::string::npos);
+    CHECK(outcome.content.find("item-60-abcdef\n") == std::string::npos);
+
+    const std::string spill_path = extract_spill_path(outcome.content);
+    REQUIRE(!spill_path.empty());
+    CHECK(spill_path.starts_with("/tmp/pike-bash-"));
+    CHECK(spill_path.ends_with(".log"));
+
+    // The model can inspect the spilled file using the `read` tool.
+    const ToolOutcome read_back =
+        RunOne(loop, pipeline, "read_spill", "read",
+               R"({"path":")" + spill_path + R"(","offset":60,"limit":1})");
+    REQUIRE(read_back.success);
+    CHECK(read_back.content == "item-60-abcdef\n");
+    (void)::unlink(spill_path.c_str());
+  }
+
+  SUBCASE("oversized output by lines spills even when under max_output_bytes") {
+    ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "big_lines", "bash",
+        R"({"command":"i=1; while [ $i -le 2200 ]; do echo \"L$i\"; i=$((i+1)); done"})");
+    REQUIRE(outcome.success);
+    CHECK(outcome.content.find("L1\n") != std::string::npos);
+    CHECK(outcome.content.find("omitted 200 of 2200 lines") !=
+          std::string::npos);
+    CHECK(outcome.content.find("L2200\n") != std::string::npos);
+
+    const std::string spill_path = extract_spill_path(outcome.content);
+    REQUIRE(!spill_path.empty());
+    const ToolOutcome read_mid =
+        RunOne(loop, pipeline, "read_mid", "read",
+               R"({"path":")" + spill_path + R"(","offset":1100,"limit":1})");
+    REQUIRE(read_mid.success);
+    CHECK(read_mid.content == "L1100\n");
+    (void)::unlink(spill_path.c_str());
+  }
+
+  SUBCASE("caps overly long lines and sanitizes invalid UTF-8 bytes") {
+    ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "long_utf8", "bash",
+        R"({"command":"printf 'head\\377'; i=0; while [ $i -lt 600 ]; do printf a; i=$((i+1)); done; printf '\\nend\\n'"})");
+    REQUIRE(outcome.success);
+    CHECK(outcome.content.find("head\xEF\xBF\xBD") != std::string::npos);
+    CHECK(outcome.content.find("... [line truncated]\nend\n") !=
+          std::string::npos);
+  }
+
+  SUBCASE(
+      "binary output with NUL bytes is suppressed and not forwarded to "
+      "output_observer") {
+    std::string observed;
+    ToolPipeline pipeline{
+        loop,
+        {.workspace_root = workspace.Path(),
+         .max_output_bytes = 256,
+         .output_observer =
+             [&observed](const pike::tools::ToolOutputChunk& chunk) {
+               observed += chunk.text;
+             }}};
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "bin", "bash",
+               R"({"command":"printf 'abc\\000def\\000ghi'"})");
+    REQUIRE(outcome.success);
+    CHECK(outcome.content.find("[binary output suppressed: 11B]") !=
+          std::string::npos);
+    CHECK(outcome.content.find("abc") == std::string::npos);
+    CHECK(outcome.content.find("full output saved to") == std::string::npos);
+    CHECK(observed.find('\0') == std::string::npos);
+    CHECK(observed.empty());
+  }
+}
+
+TEST_CASE(
+    "ToolPipeline edit: multi-edit unified diff shows context and hunks") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  std::string initial;
+  for (int i = 1; i <= 20; ++i) {
+    initial += "line-" + std::to_string(i) + "\n";
+  }
+  WriteFile(JoinPath(workspace.Path(), "multi.txt"), initial);
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  const ToolOutcome outcome = RunOne(
+      loop, pipeline, "multi_diff", "edit",
+      R"({"path":"multi.txt","edits":[{"oldText":"line-2\n","newText":"LINE-2\n"},{"oldText":"line-18\n","newText":"LINE-18\n"}]})");
+  REQUIRE(outcome.success);
+  CHECK(outcome.content.starts_with("edited multi.txt (2 edits)\n"));
+  CHECK(outcome.content.find("--- a/multi.txt\n+++ b/multi.txt\n") !=
+        std::string::npos);
+  CHECK(outcome.content.find("@@ -1,5 +1,5 @@\n") != std::string::npos);
+  CHECK(outcome.content.find("@@ -15,6 +15,6 @@\n") != std::string::npos);
+  CHECK(outcome.content.find(" line-1\n-line-2\n+LINE-2\n line-3\n") !=
+        std::string::npos);
+  CHECK(outcome.content.find(" line-17\n-line-18\n+LINE-18\n line-19\n") !=
+        std::string::npos);
 }

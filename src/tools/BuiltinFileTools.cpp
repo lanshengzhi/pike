@@ -1,6 +1,7 @@
 #include "BuiltinFileTools.hpp"
 
 #include "BuiltinSearchTools.hpp"
+#include "UnifiedDiff.hpp"
 #include "pike/support/ImageUtils.hpp"
 
 #include <fcntl.h>
@@ -769,11 +770,17 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
       !st.has_value()) {
     return FailOutcome(request, st.error());
   }
-  if (matches.size() == 1) {
-    return OkOutcome(request, "edited " + args.path);
+  std::string summary = matches.size() == 1
+                            ? ("edited " + args.path)
+                            : ("edited " + args.path + " (" +
+                               std::to_string(matches.size()) + " edits)");
+  const std::string diff =
+      MakeUnifiedDiff(data, updated, "a/" + args.path, "b/" + args.path);
+  if (!diff.empty()) {
+    summary.push_back('\n');
+    summary += diff;
   }
-  return OkOutcome(request, "edited " + args.path + " (" +
-                                std::to_string(matches.size()) + " edits)");
+  return OkOutcome(request, std::move(summary));
 }
 
 void ApplyBashSessionEnv(pike::ProcDriver::SpawnConfig& spawn,
@@ -801,39 +808,25 @@ void ApplyBashSessionEnv(pike::ProcDriver::SpawnConfig& spawn,
 
 ToolOutcome BashOutcome(const ToolCallRequest& request,
                         const pike::ProcDriver::Outcome& final,
+                        const BashOutputResult& output,
                         pike::EventLoop::Milliseconds timeout,
                         double wall_time_seconds) {
-  std::string combined = final.stdout_data;
-  if (!final.stderr_data.empty()) {
-    if (!combined.empty() && combined.back() != '\n') {
-      combined += '\n';
-    }
-    combined += final.stderr_data;
-  }
-
   std::string content = "exit_code=" + std::to_string(final.exit_code) + "\n";
-  content += final.stdout_data;
-  if (!final.stderr_data.empty()) {
-    if (final.stdout_data.empty() || final.stdout_data.back() != '\n') {
-      content += '\n';
-    }
-    content += "[stderr]\n";
-    content += final.stderr_data;
-  }
-  const bool truncated = final.stdout_truncated || final.stderr_truncated;
-  if (truncated) {
-    content += "\n[output truncated]\n";
-  }
+  content += output.body;
 
   auto build_structured = [&](int code) -> std::string {
     std::string j = "{\"output\":";
-    AppendJsonEscaped(j, combined);
+    AppendJsonEscaped(j, output.combined_output);
     j += ",\"truncated\":";
-    j += truncated ? "true" : "false";
+    j += output.truncated ? "true" : "false";
     j += ",\"exit_code\":";
     j += std::to_string(code);
     j += ",\"wall_time_seconds\":";
     j += std::format("{:.1f}", wall_time_seconds);
+    if (output.spill_path.has_value()) {
+      j += ",\"spill_path\":";
+      AppendJsonEscaped(j, *output.spill_path);
+    }
     j.push_back('}');
     return j;
   };
@@ -868,11 +861,21 @@ ToolOutcome BashOutcome(const ToolCallRequest& request,
               std::format("bash: command timed out after {:.3g} seconds",
                           static_cast<double>(timeout.count()) / 1000.0)),
           std::move(content));
-    case pike::ProcDriver::ExitReason::kCancelled:
+    case pike::ProcDriver::ExitReason::kCancelled: {
+      if (output.drain_limit_reached) {
+        ToolOutcome fail = FailOutcome(
+            request,
+            pike::MakeError(pike::ErrorCode::kSubprocessFailed,
+                            "bash: command output exceeded drain limit"),
+            std::move(content));
+        fail.structured_json = build_structured(-1);
+        return fail;
+      }
       return FailOutcome(
           request,
           pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"),
           std::move(content));
+    }
   }
   return FailOutcome(request, pike::MakeError(pike::ErrorCode::kInternal,
                                               "bash: unreachable exit reason"));

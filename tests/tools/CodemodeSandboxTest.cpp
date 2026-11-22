@@ -189,8 +189,8 @@ TEST_CASE(
   CHECK(outcome.content.find(R"("write":"wrote 11 bytes to note.txt")") !=
         std::string::npos);
   CHECK(outcome.content.find(std::string{
-            "\"direct\":\"edited note.txt (2 edits)\""}) != std::string::npos);
-  CHECK(outcome.content.find(R"("via_call":"edited note.txt")") !=
+            "\"direct\":\"edited note.txt (2 edits)\\n"}) != std::string::npos);
+  CHECK(outcome.content.find(R"("via_call":"edited note.txt\n)") !=
         std::string::npos);
   CHECK(outcome.content.find(R"("text":"done")") != std::string::npos);
   CHECK(ReadFileText(workspace.Path(), "note.txt") == "done\n");

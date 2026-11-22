@@ -1,5 +1,6 @@
 #pragma once
 
+#include "BashOutput.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
@@ -63,6 +64,7 @@ void ApplyBashSessionEnv(pike::ProcDriver::SpawnConfig& spawn,
 
 [[nodiscard]] ToolOutcome BashOutcome(const ToolCallRequest& request,
                                       const pike::ProcDriver::Outcome& final,
+                                      const BashOutputResult& output,
                                       pike::EventLoop::Milliseconds timeout,
                                       double wall_time_seconds);
 

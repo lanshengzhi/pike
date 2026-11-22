@@ -1,5 +1,6 @@
 #include "pike/tools/ToolPipeline.hpp"
 
+#include "BashOutput.hpp"
 #include "BuiltinFileTools.hpp"
 #include "BuiltinSearchTools.hpp"
 #include "ToolPipelineImpl.hpp"
@@ -936,6 +937,7 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
   const auto started_at = pike::EventLoop::Now();
   pike::ProcDriver::SpawnConfig spawn_cfg{
       .max_output_bytes = config.max_output_bytes,
+      .retain_output = false,
       .deadline = started_at + timeout,
       .working_directory = config.workspace_root,
   };
@@ -946,24 +948,40 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
       .on_complete = std::move(on_complete),
       .request = call.request,
   });
+  auto accumulator =
+      std::make_shared<detail::BashOutputAccumulator>(detail::BashOutputLimits{
+          .max_bytes = config.max_output_bytes,
+      });
+  auto proc_op_holder = std::make_shared<pike::OpId>(0);
+  auto drain_killed = std::make_shared<bool>(false);
   const std::shared_ptr<bool> is_alive = alive;
   auto spawned = procs.Spawn(
       {"/bin/sh", "-c", args.command}, std::move(spawn_cfg),
-      [this, is_alive, state](pike::ProcDriver::Stream stream,
-                              std::string_view data) {
-        if (state->done || !*is_alive || !config.output_observer) {
+      [this, is_alive, state, accumulator, proc_op_holder, drain_killed](
+          pike::ProcDriver::Stream stream, std::string_view data) {
+        if (state->done || !*is_alive) {
           return;
         }
-        config.output_observer(ToolOutputChunk{
-            .tool_call_id = state->request.id,
-            .tool_name = state->request.name,
-            .stream = stream == pike::ProcDriver::Stream::kStdout
-                          ? ToolOutputStream::kStdout
-                          : ToolOutputStream::kStderr,
-            .text = std::string{data},
-        });
+        accumulator->Append(stream, data);
+        if (config.output_observer && !accumulator->IsBinary() &&
+            !accumulator->DrainLimitReached()) {
+          config.output_observer(ToolOutputChunk{
+              .tool_call_id = state->request.id,
+              .tool_name = state->request.name,
+              .stream = stream == pike::ProcDriver::Stream::kStdout
+                            ? ToolOutputStream::kStdout
+                            : ToolOutputStream::kStderr,
+              .text = std::string{data},
+          });
+        }
+        if (accumulator->DrainLimitReached() && !*drain_killed) {
+          *drain_killed = true;
+          if (*proc_op_holder != 0) {
+            (void)procs.Cancel(*proc_op_holder);
+          }
+        }
       },
-      [this, is_alive, state, timeout, started_at](
+      [this, is_alive, state, timeout, started_at, accumulator](
           pike::OpId, const pike::ProcDriver::Outcome& outcome) {
         if (state->done || !*is_alive) {
           return;
@@ -972,8 +990,9 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
         const double wall =
             std::chrono::duration<double>(pike::EventLoop::Now() - started_at)
                 .count();
-        ToolOutcome tool =
-            detail::BashOutcome(state->request, outcome, timeout, wall);
+        const detail::BashOutputResult governed = accumulator->Finish();
+        ToolOutcome tool = detail::BashOutcome(state->request, outcome,
+                                               governed, timeout, wall);
         Notify(state->request, ToolPipeline::ExecutionPhase::kFinished);
         if (auto cb = std::move(state->on_complete)) {
           cb(std::move(tool));
@@ -992,6 +1011,11 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
     return {};
   }
   const pike::OpId proc_op = *spawned;
+  *proc_op_holder = proc_op;
+  if (accumulator->DrainLimitReached() && !state->done) {
+    *drain_killed = true;
+    (void)procs.Cancel(proc_op);
+  }
   return MakeCancellableToolOp(*this, is_alive, state, proc_op,
                                [this, is_alive, proc_op]() {
                                  if (*is_alive) {

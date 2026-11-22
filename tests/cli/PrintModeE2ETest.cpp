@@ -334,7 +334,9 @@ TEST_CASE(
   CHECK(messages3[2]["tool_call_id"].get_string() == "call_read");
   CHECK(messages3[2]["content"].get_string() == "hello pike\n");
   CHECK(messages3[4]["tool_call_id"].get_string() == "call_edit");
-  CHECK(messages3[4]["content"].get_string() == "edited note.txt");
+  CHECK(messages3[4]["content"].get_string().starts_with("edited note.txt\n"));
+  CHECK(messages3[4]["content"].get_string().find(
+            "-hello pike\n+hello world\n") != std::string::npos);
   CHECK(messages3[6]["tool_call_id"].get_string() == "call_verify");
   CHECK(messages3[6]["content"].get_string().find("exit_code=0") !=
         std::string::npos);

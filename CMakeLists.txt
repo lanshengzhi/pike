@@ -131,6 +131,8 @@ add_library(pike_tools STATIC
   src/tools/ToolPipeline.cpp
   src/tools/ToolPipelineCodemode.cpp
   src/tools/ToolWireSchemas.cpp
+  src/tools/BashOutput.cpp
+  src/tools/UnifiedDiff.cpp
   src/tools/BuiltinFileTools.cpp
   src/tools/ToolSearchRanker.cpp
   src/tools/BuiltinSearchTools.cpp
@@ -342,6 +344,8 @@ add_executable(pike_tests
   tests/tui/ThemeAndKeybindingsTest.cpp
   tests/tui/TuiControllerTest.cpp
   tests/tui/TuiE2ETest.cpp
+  tests/tools/BashOutputTest.cpp
+  tests/tools/UnifiedDiffTest.cpp
   tests/tools/ToolPipelineTest.cpp
   tests/tools/CodemodeSandboxTest.cpp
   tests/tools/McpProtocolTest.cpp
