@@ -27,7 +27,7 @@ struct FileIdentity {
 struct ValidatedCall {
   ToolCallRequest request;
   const ToolSpec* spec{nullptr};
-  const DynamicEntry* dynamic{nullptr};
+  const DynamicTool* dynamic{nullptr};
   ValidatedArgs args{ReadArgs{}};
   std::string resolved_path{};
   std::optional<FileIdentity> authorized_identity{};

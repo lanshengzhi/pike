@@ -1,6 +1,6 @@
 #include "ToolWireSchemas.hpp"
 
-#include "pike/tools/CodemodeSandbox.hpp"
+#include "CodemodeSandbox.hpp"
 
 #include <glaze/glaze.hpp>
 

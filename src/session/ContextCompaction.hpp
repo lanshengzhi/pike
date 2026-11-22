@@ -1,7 +1,7 @@
 #pragma once
 
+#include "pike/session/CompactionConfig.hpp"
 #include "pike/session/ConversationRecord.hpp"
-#include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
@@ -33,12 +33,6 @@ struct CompactionRequest {
   CompactionSummarizer summarizer{};
 };
 
-// Handle for one asynchronous compaction pass.
-struct CompactionOp {
-  pike::OpId op{0};
-  std::move_only_function<void()> cancel{};
-};
-
 // Deep context compaction module (GLOSSARY.md "Context Compaction").
 // Owns proactive threshold evaluation, request token estimation, and the full
 // compaction pipeline: active-window resolution, cut-point selection, bounded
@@ -58,7 +52,7 @@ class ContextCompaction {
   // keep-recent budget (or has no new visible content since the latest
   // boundary), kInvalidArgument on an empty active lineage, and propagates
   // structured adapter or summarizer errors unchanged.
-  [[nodiscard]] CompactionOp StartCompact(
+  [[nodiscard]] pike::AsyncOp StartCompact(
       const ConversationHistory& history, pike::ai::ProviderAdapter& adapter,
       CompactionCallback on_complete,
       const CompactionRequest& request = {}) const;

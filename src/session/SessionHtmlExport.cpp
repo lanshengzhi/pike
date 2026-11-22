@@ -274,9 +274,8 @@ Result<std::string> ExportSessionFileToHtml(std::string_view input_path,
       cwd.empty() ? detail::CurrentWorkingDirectory() : std::string{cwd};
   const std::string resolved_input =
       detail::NormalizePath(input_path, resolved_cwd);
-  JournalWriter writer = JournalWriter::InMemory(resolved_cwd);
   PIKE_ASSIGN_OR_RETURN(SessionSnapshot snapshot,
-                        writer.LoadSessionFile(resolved_input));
+                        LoadSessionFile(resolved_input, resolved_cwd));
   std::vector<HistoryEntry> entries;
   entries.reserve(snapshot.records.size());
   std::string leaf_id;
@@ -289,8 +288,8 @@ Result<std::string> ExportSessionFileToHtml(std::string_view input_path,
         .record = std::move(rec.record),
     });
   }
-  return writer.ExportToHtml(snapshot.header, entries, leaf_id, {},
-                             output_path);
+  return ExportSessionToHtml(snapshot.header, entries, leaf_id, {},
+                             resolved_cwd, output_path);
 }
 
 }  // namespace pike::session

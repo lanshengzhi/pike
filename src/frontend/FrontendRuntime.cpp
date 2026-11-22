@@ -12,10 +12,8 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/HttpClient.hpp"
-#include "pike/tools/CodemodeSandbox.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
-#include "pike/tools/McpOAuth.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cerrno>
@@ -143,12 +141,12 @@ void ConfigureCodemodeModelBridge(pike::ai::ProviderAdapter& adapter,
     return;
   }
   if (has_classifier) {
-    bridge.classify = [&adapter](std::string_view /*provider*/,
-                                 std::string_view model_id,
-                                 std::string_view context_json,
-                                 pike::tools::CodemodeHostCallback on_complete)
-        -> pike::tools::CodemodeHostOperation {
-      auto op = adapter.StartClassify(
+    bridge.classify =
+        [&adapter](
+            std::string_view /*provider*/, std::string_view model_id,
+            std::string_view context_json,
+            pike::tools::CodemodeHostCallback on_complete) -> pike::AsyncOp {
+      return adapter.StartClassify(
           model_id, context_json, std::chrono::seconds{60},
           [cb = std::move(on_complete)](pike::Result<std::string> res) mutable {
             if (!cb) return;
@@ -166,17 +164,15 @@ void ConfigureCodemodeModelBridge(pike::ai::ProviderAdapter& adapter,
                 .has_structured_json = true,
             });
           });
-      return pike::tools::CodemodeHostOperation{.op = op.op,
-                                                .cancel = std::move(op.cancel)};
     };
   }
   if (has_image) {
     bridge.generate_images =
-        [&adapter](std::string_view /*provider*/, std::string_view model_id,
-                   std::string_view context_json,
-                   pike::tools::CodemodeHostCallback on_complete)
-        -> pike::tools::CodemodeHostOperation {
-      auto op = adapter.StartGenerateImages(
+        [&adapter](
+            std::string_view /*provider*/, std::string_view model_id,
+            std::string_view context_json,
+            pike::tools::CodemodeHostCallback on_complete) -> pike::AsyncOp {
+      return adapter.StartGenerateImages(
           model_id, context_json, std::chrono::seconds{120},
           [cb = std::move(on_complete)](pike::Result<std::string> res) mutable {
             if (!cb) return;
@@ -194,8 +190,6 @@ void ConfigureCodemodeModelBridge(pike::ai::ProviderAdapter& adapter,
                 .has_structured_json = true,
             });
           });
-      return pike::tools::CodemodeHostOperation{.op = op.op,
-                                                .cancel = std::move(op.cancel)};
     };
   }
   pipeline.SetCodemodeModelBridge(std::move(bridge));
@@ -282,8 +276,8 @@ struct FrontendRuntime::Impl {
   std::unique_ptr<pike::ai::ProviderAdapter> adapter{};
   std::unique_ptr<pike::tools::ToolPipeline> pipeline{};
   pike::tools::McpHost mcp_host{};
-  pike::tools::McpOperation active_mcp_reload_op{};
-  pike::tools::McpOperation active_mcp_reconnect_op{};
+  pike::AsyncOp active_mcp_reload_op{};
+  pike::AsyncOp active_mcp_reconnect_op{};
   FrontendMcpPort mcp_port{*this};
   std::unique_ptr<pike::session::SessionCoordinator> coordinator{};
 
@@ -300,16 +294,8 @@ struct FrontendRuntime::Impl {
   bool no_mcp{false};
 
   ~Impl() {
-    if (active_mcp_reload_op.cancel) {
-      auto cancel = std::move(active_mcp_reload_op.cancel);
-      active_mcp_reload_op = {};
-      cancel();
-    }
-    if (active_mcp_reconnect_op.cancel) {
-      auto cancel = std::move(active_mcp_reconnect_op.cancel);
-      active_mcp_reconnect_op = {};
-      cancel();
-    }
+    active_mcp_reload_op.Cancel();
+    active_mcp_reconnect_op.Cancel();
   }
 
   pike::Status InitProviderAdapter() {
@@ -508,19 +494,21 @@ struct FrontendRuntime::Impl {
         .project_trusted = project_trusted,
     };
     std::optional<pike::Result<pike::tools::McpHost>> mcp_result{};
-    pike::tools::McpOperation mcp_op = pike::tools::McpHost::StartFromEnv(
+    pike::AsyncOp mcp_op = pike::tools::McpHost::StartFromEnv(
         loop, *pipeline,
         [&mcp_result](pike::Result<pike::tools::McpHost> res) {
           mcp_result = std::move(res);
         },
-        http_client.get(), on_oauth, &mcp_cfg_opts);
+        pike::tools::McpHost::StartOptions{
+            .shared_http = http_client.get(),
+            .on_oauth = on_oauth,
+            .config_options = &mcp_cfg_opts,
+        });
     if (!mcp_result.has_value()) {
       const pike::Status pumped = loop.RunUntil(
           mcp_op.op, pike::EventLoop::Now() + std::chrono::minutes{10});
       if (!pumped.has_value()) {
-        if (mcp_op.cancel) {
-          mcp_op.cancel();
-        }
+        mcp_op.Cancel();
         return std::unexpected(pumped.error());
       }
     }
@@ -548,11 +536,7 @@ struct FrontendRuntime::Impl {
         .agent_dir = agent_dir,
         .project_trusted = project_trusted,
     };
-    if (active_mcp_reload_op.cancel) {
-      auto cancel = std::move(active_mcp_reload_op.cancel);
-      active_mcp_reload_op = {};
-      cancel();
-    }
+    active_mcp_reload_op.Cancel();
     auto finished = std::make_shared<bool>(false);
     active_mcp_reload_op = pike::tools::McpHost::StartFromEnv(
         loop, *pipeline,
@@ -570,7 +554,11 @@ struct FrontendRuntime::Impl {
           mcp_host = std::move(*res);
           done(mcp_host.ToolCount());
         },
-        http_client.get(), on_oauth, &reload_opts);
+        pike::tools::McpHost::StartOptions{
+            .shared_http = http_client.get(),
+            .on_oauth = on_oauth,
+            .config_options = &reload_opts,
+        });
     if (*finished || !active_mcp_reload_op.cancel) {
       return {};
     }
@@ -579,11 +567,7 @@ struct FrontendRuntime::Impl {
         return;
       }
       *finished = true;
-      if (active_mcp_reload_op.cancel) {
-        auto cancel = std::move(active_mcp_reload_op.cancel);
-        active_mcp_reload_op = {};
-        cancel();
-      }
+      active_mcp_reload_op.Cancel();
     };
   }
 
@@ -630,7 +614,7 @@ struct FrontendRuntime::Impl {
                           "MCP HTTP server '" + cmd.server + "' not found"));
           return {};
         }
-        auto removed = pike::tools::McpOAuthSession::RemoveCredential(
+        auto removed = pike::tools::McpHost::RemoveOAuthCredential(
             *url, pike::config::McpCredentialsPath(agent_dir));
         if (!removed.has_value()) {
           done(std::unexpected(removed.error()));
@@ -644,11 +628,7 @@ struct FrontendRuntime::Impl {
       case pike::session::McpAction::kEnable:
       case pike::session::McpAction::kReconnect: {
         const bool enable = cmd.action == pike::session::McpAction::kEnable;
-        if (active_mcp_reconnect_op.cancel) {
-          auto cancel = std::move(active_mcp_reconnect_op.cancel);
-          active_mcp_reconnect_op = {};
-          cancel();
-        }
+        active_mcp_reconnect_op.Cancel();
         auto finished = std::make_shared<bool>(false);
         active_mcp_reconnect_op = mcp_host.StartReconnect(
             loop, cmd.server,
@@ -680,11 +660,7 @@ struct FrontendRuntime::Impl {
             return;
           }
           *finished = true;
-          if (active_mcp_reconnect_op.cancel) {
-            auto cancel = std::move(active_mcp_reconnect_op.cancel);
-            active_mcp_reconnect_op = {};
-            cancel();
-          }
+          active_mcp_reconnect_op.Cancel();
         };
       }
     }

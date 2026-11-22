@@ -2,10 +2,10 @@
 
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
-#include <pike/session/ContextCompiler.hpp>
-#include <pike/session/ConversationHistory.hpp>
+#include "ContextCompiler.hpp"
+#include "ConversationHistory.hpp"
 #include <pike/session/ConversationRecord.hpp>
-#include <pike/session/JournalWriter.hpp>
+#include "JournalWriter.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCoordinator.hpp>
 #include <pike/support/EventLoop.hpp>

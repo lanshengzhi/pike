@@ -5,9 +5,9 @@
 #include <pike/ai/ModelMessage.hpp>
 #include <pike/ai/ProviderAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
-#include <pike/session/ContextCompaction.hpp>
-#include <pike/session/ContextCompiler.hpp>
-#include <pike/session/ConversationHistory.hpp>
+#include "ContextCompaction.hpp"
+#include "ContextCompiler.hpp"
+#include "ConversationHistory.hpp"
 #include <pike/session/ConversationRecord.hpp>
 
 #include <cstddef>

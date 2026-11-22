@@ -501,7 +501,7 @@ TEST_CASE(
                .start = [&loop, &calls, &in_flight, &max_in_flight](
                             const ToolCallRequest& req,
                             pike::tools::DynamicTool::CompletionCallback done)
-                   -> pike::tools::AsyncToolOp {
+                   -> pike::AsyncOp {
                  ++calls;
                  ++in_flight;
                  if (in_flight > max_in_flight) {
@@ -521,10 +521,11 @@ TEST_CASE(
                        --in_flight;
                        auto cb = std::move(state->done);
                        if (cb) {
-                         cb("dyn:" + req.arguments);
+                         cb(pike::tools::DynamicToolResult{
+                             .content = "dyn:" + req.arguments});
                        }
                      });
-                 return pike::tools::AsyncToolOp{
+                 return pike::AsyncOp{
                      .op = timer,
                      .cancel =
                          [&loop, timer, state, &in_flight]() {
@@ -636,8 +637,9 @@ TEST_CASE(
                   },
               .start = [](const ToolCallRequest& req,
                           pike::tools::DynamicTool::CompletionCallback done)
-                  -> pike::tools::AsyncToolOp {
-                done("pong:" + req.arguments);
+                  -> pike::AsyncOp {
+                done(pike::tools::DynamicToolResult{.content = "pong:" +
+                                                               req.arguments});
                 return {};
               },
           })
@@ -658,8 +660,8 @@ TEST_CASE(
       .kind = pike::ai::ModelKind::kImage,
   });
   bridge.classify = [](std::string_view, std::string_view model_id,
-                       std::string_view, pike::tools::CodemodeHostCallback cb)
-      -> pike::tools::CodemodeHostOperation {
+                       std::string_view,
+                       pike::tools::CodemodeHostCallback cb) -> pike::AsyncOp {
     cb(pike::tools::CodemodeHostOutcome{
         .success = true,
         .structured_json = R"({"model":")" + std::string{model_id} +
@@ -668,10 +670,9 @@ TEST_CASE(
     });
     return {};
   };
-  bridge.generate_images = [](std::string_view, std::string_view model_id,
-                              std::string_view,
-                              pike::tools::CodemodeHostCallback cb)
-      -> pike::tools::CodemodeHostOperation {
+  bridge.generate_images =
+      [](std::string_view, std::string_view model_id, std::string_view,
+         pike::tools::CodemodeHostCallback cb) -> pike::AsyncOp {
     cb(pike::tools::CodemodeHostOutcome{
         .success = true,
         .structured_json =

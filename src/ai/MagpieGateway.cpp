@@ -1512,7 +1512,7 @@ std::string InjectModelField(std::string_view model,
   return dumped.has_value() ? std::move(*dumped) : std::string{request_json};
 }
 
-ProviderAdapter::ModelCallOp StartModelJsonPost(
+pike::AsyncOp StartModelJsonPost(
     const MagpieGateway::Config& config, pike::HttpClient& http,
     const std::shared_ptr<bool>& alive, std::string_view endpoint_path,
     std::string_view model, std::string_view request_json,
@@ -1570,7 +1570,7 @@ ProviderAdapter::ModelCallOp StartModelJsonPost(
   }
   const pike::OpId op = *started;
   pike::HttpClient* raw_http = &http;
-  return ProviderAdapter::ModelCallOp{
+  return pike::AsyncOp{
       .op = op,
       .cancel =
           [raw_http, alive, op]() {
@@ -1583,15 +1583,16 @@ ProviderAdapter::ModelCallOp StartModelJsonPost(
 
 }  // namespace
 
-ProviderAdapter::ModelCallOp MagpieGateway::StartClassify(
-    std::string_view model, std::string_view request_json,
-    std::chrono::milliseconds timeout, JsonCompletionCallback on_complete) {
+pike::AsyncOp MagpieGateway::StartClassify(std::string_view model,
+                                           std::string_view request_json,
+                                           std::chrono::milliseconds timeout,
+                                           JsonCompletionCallback on_complete) {
   return StartModelJsonPost(impl_->config, impl_->http, impl_->alive,
                             "/classify", model, request_json, 8u << 20, timeout,
                             std::move(on_complete));
 }
 
-ProviderAdapter::ModelCallOp MagpieGateway::StartGenerateImages(
+pike::AsyncOp MagpieGateway::StartGenerateImages(
     std::string_view model, std::string_view request_json,
     std::chrono::milliseconds timeout, JsonCompletionCallback on_complete) {
   return StartModelJsonPost(impl_->config, impl_->http, impl_->alive,

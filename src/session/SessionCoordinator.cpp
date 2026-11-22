@@ -10,9 +10,9 @@
 #include "pike/config/PromptTemplates.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/config/Skills.hpp"
-#include "pike/session/ContextCompaction.hpp"
-#include "pike/session/ConversationHistory.hpp"
-#include "pike/session/JournalWriter.hpp"
+#include "ContextCompaction.hpp"
+#include "ConversationHistory.hpp"
+#include "JournalWriter.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
@@ -1090,9 +1090,8 @@ Result<void> SessionCoordinator::Impl::SubmitImportSession(
         ConversationHistory::Load(owned->journal, imported_path));
     owned->history = std::move(loaded);
   } else {
-    JournalWriter reader = JournalWriter::InMemory(history.cwd());
     PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap,
-                          reader.LoadSessionFile(command.input_path));
+                          LoadSessionFile(command.input_path, history.cwd()));
     ConversationHistory next{snap.header.id};
     for (StoredRecord& rec : snap.records) {
       PIKE_TRY(next.Append(std::move(rec.record)));
@@ -1109,10 +1108,8 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
   const bool as_jsonl = command.format == SessionExportFormat::kJsonl ||
                         (command.format == SessionExportFormat::kAuto &&
                          command.output_path.ends_with(".jsonl"));
-
-  JournalWriter fallback_writer = JournalWriter::InMemory(history.cwd());
-  const JournalWriter* writer =
-      owned != nullptr ? &owned->journal : &fallback_writer;
+  const std::string_view export_cwd =
+      owned != nullptr ? owned->journal.cwd() : history.cwd();
 
   if (as_jsonl) {
     std::vector<HistoryEntry> branch;
@@ -1120,17 +1117,17 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
       branch.push_back(*e);
     }
     PIKE_ASSIGN_OR_RETURN(std::string written,
-                          writer->ExportBranchToJsonl(history.header(), branch,
-                                                      command.output_path));
+                          ExportBranchToJsonl(history.header(), branch,
+                                              export_cwd, command.output_path));
     Publish(SessionExported{.format = "jsonl", .output_path = written});
     return Ok();
   }
 
   PIKE_ASSIGN_OR_RETURN(
       std::string written,
-      writer->ExportToHtml(history.header(), history.entries(),
-                           history.active_cursor(), config.system_prompt,
-                           command.output_path));
+      ExportSessionToHtml(history.header(), history.entries(),
+                          history.active_cursor(), config.system_prompt,
+                          export_cwd, command.output_path));
   Publish(SessionExported{.format = "html", .output_path = written});
   return Ok();
 }

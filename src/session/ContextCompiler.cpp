@@ -1,4 +1,4 @@
-#include "pike/session/ContextCompiler.hpp"
+#include "ContextCompiler.hpp"
 
 #include "ContextWindow.hpp"
 #include "pike/support/AlwaysFalse.hpp"

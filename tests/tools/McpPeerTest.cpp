@@ -6,8 +6,8 @@
 
 #include <doctest/doctest.h>
 
-#include <pike/tools/McpPeer.hpp>
-#include <pike/tools/McpProtocol.hpp>
+#include "McpPeer.hpp"
+#include "McpProtocol.hpp"
 
 #include <chrono>
 #include <functional>
@@ -51,19 +51,19 @@ class ScriptedExchange {
       : responder_(std::move(responder)) {}
 
   [[nodiscard]] McpExchange Bind() {
-    return [this](std::int64_t id, McpRequestKind kind, std::string_view method,
-                  std::string_view frame, std::chrono::milliseconds,
-                  pike::tools::McpExchangeCallback on_complete)
-               -> pike::tools::McpOperation {
-      sent_.push_back(Sent{.id = id,
-                           .kind = kind,
-                           .method = std::string{method},
-                           .frame = std::string{frame}});
-      if (on_complete) {
-        on_complete(responder_(sent_.back()));
-      }
-      return {};
-    };
+    return
+        [this](std::int64_t id, McpRequestKind kind, std::string_view method,
+               std::string_view frame, std::chrono::milliseconds,
+               pike::tools::McpExchangeCallback on_complete) -> pike::AsyncOp {
+          sent_.push_back(Sent{.id = id,
+                               .kind = kind,
+                               .method = std::string{method},
+                               .frame = std::string{frame}});
+          if (on_complete) {
+            on_complete(responder_(sent_.back()));
+          }
+          return {};
+        };
   }
 
   [[nodiscard]] const std::vector<Sent>& sent() const { return sent_; }
@@ -91,8 +91,8 @@ constexpr std::string_view kToolsPageTwo =
 
 // The no-op notification transport: notifications need no reply.
 McpNotify OkNotify() {
-  return [](std::string_view, pike::tools::McpNotifyCallback on_complete)
-             -> pike::tools::McpOperation {
+  return [](std::string_view,
+            pike::tools::McpNotifyCallback on_complete) -> pike::AsyncOp {
     if (on_complete) {
       on_complete({});
     }

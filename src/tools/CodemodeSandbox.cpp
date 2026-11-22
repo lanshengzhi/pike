@@ -1,6 +1,5 @@
-#include "pike/tools/CodemodeSandbox.hpp"
+#include "CodemodeSandbox.hpp"
 
-#include "ToolImageUtils.hpp"
 #include "ToolSearchRanker.hpp"
 
 #include <glaze/glaze.hpp>
@@ -130,7 +129,7 @@ struct PendingCall {
   std::string arguments{};
   JSValue resolve{JS_UNDEFINED};
   JSValue reject{JS_UNDEFINED};
-  CodemodeHostOperation operation{};
+  pike::AsyncOp operation{};
   CodemodeHostOutcome outcome{};
   bool done{false};
   bool settled{false};

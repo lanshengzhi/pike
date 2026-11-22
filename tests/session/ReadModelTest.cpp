@@ -2,7 +2,7 @@
 
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
-#include <pike/session/ConversationHistory.hpp>
+#include "ConversationHistory.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>

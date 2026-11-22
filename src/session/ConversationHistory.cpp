@@ -1,7 +1,7 @@
-#include "pike/session/ConversationHistory.hpp"
+#include "ConversationHistory.hpp"
 
 #include "GeneratedId.hpp"
-#include "pike/session/JournalWriter.hpp"
+#include "JournalWriter.hpp"
 
 #include <algorithm>
 #include <string>
@@ -214,9 +214,6 @@ Status ConversationHistory::MoveCursor(std::string_view record_id) {
     return Fail(ErrorCode::kNotFound,
                 "record '" + std::string{record_id} +
                     "' is not part of this conversation history");
-  }
-  if (journal_ != nullptr && session_committed_) {
-    PIKE_TRY(journal_->SetActiveCursor(session_id_, record_id));
   }
   active_cursor_ = std::string{record_id};
   return Ok();

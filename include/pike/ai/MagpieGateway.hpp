@@ -132,11 +132,11 @@ class MagpieGateway final : public ProviderAdapter {
   [[nodiscard]] std::optional<ModelInfo> ResolveModel(
       std::string_view model) const override;
   [[nodiscard]] std::vector<ModelInfo> CatalogModels() const override;
-  [[nodiscard]] ModelCallOp StartClassify(
+  [[nodiscard]] pike::AsyncOp StartClassify(
       std::string_view model, std::string_view request_json,
       std::chrono::milliseconds timeout,
       JsonCompletionCallback on_complete) override;
-  [[nodiscard]] ModelCallOp StartGenerateImages(
+  [[nodiscard]] pike::AsyncOp StartGenerateImages(
       std::string_view model, std::string_view request_json,
       std::chrono::milliseconds timeout,
       JsonCompletionCallback on_complete) override;

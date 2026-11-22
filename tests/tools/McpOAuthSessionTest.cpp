@@ -1,7 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <pike/support/EventLoop.hpp>
-#include <pike/tools/McpOAuth.hpp>
+#include "McpOAuth.hpp"
 
 #include <chrono>
 #include <cstdint>

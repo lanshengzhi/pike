@@ -8,7 +8,7 @@
 #include "pike/config/Settings.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
-#include "pike/tools/CodemodeSandbox.hpp"
+#include "CodemodeSandbox.hpp"
 
 #include <limits.h>
 
@@ -102,31 +102,6 @@ struct ToolPipeline::Impl::BatchState
     }
   }
 
-  static ToolOutcome DynamicResultToOutcome(
-      const ToolCallRequest& req, pike::Result<DynamicToolResult> res) {
-    if (!res.has_value()) {
-      if (res.error().code == pike::ErrorCode::kCancelled) {
-        return detail::FailOutcome(
-            req,
-            pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
-      }
-      return detail::FailOutcome(req, std::move(res.error()));
-    }
-    if (res->is_error) {
-      ToolOutcome fail = detail::FailOutcome(
-          req,
-          pike::MakeError(pike::ErrorCode::kToolExecutionFailed, res->content),
-          res->content);
-      fail.content_blocks = std::move(res->content_blocks);
-      fail.structured_json = std::move(res->structured_json);
-      return fail;
-    }
-    ToolOutcome ok = detail::OkOutcome(req, std::move(res->content));
-    ok.content_blocks = std::move(res->content_blocks);
-    ok.structured_json = std::move(res->structured_json);
-    return ok;
-  }
-
   bool StartReadGroupStep(const ScheduleStep& step) {
     std::vector<std::size_t> group;
     group.reserve(step.end - step.begin);
@@ -154,168 +129,34 @@ struct ToolPipeline::Impl::BatchState
     return sync_done;
   }
 
-  bool StartDynamicStep(std::size_t idx, const detail::ValidatedCall& call) {
-    if (call.dynamic == nullptr ||
-        (!call.dynamic->start && !call.dynamic->start_rich)) {
-      outcomes[idx] = detail::FailOutcome(
-          call.request, pike::MakeError(pike::ErrorCode::kInternal,
-                                        "dynamic tool '" + call.request.name +
-                                            "' has no registry entry"));
-      return true;
-    }
-    impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+  template <typename StartFn>
+  bool StartAsyncStep(std::size_t idx, StartFn&& start_fn) {
     auto self = shared_from_this();
     auto step_done = std::make_shared<bool>(false);
     bool sync_done = false;
-    auto finish_dynamic = [self, idx, step_done,
-                           &sync_done](ToolOutcome outcome) {
-      if (*step_done) {
-        return;
-      }
-      *step_done = true;
-      self->active_cancel = {};
-      const detail::ValidatedCall& c = *self->validated[idx];
-      self->outcomes[idx] = std::move(outcome);
-      if (*self->alive) {
-        self->impl->Notify(c.request, ToolPipeline::ExecutionPhase::kFinished);
-      }
-      if (self->advancing) {
-        sync_done = true;
-        return;
-      }
-      self->Advance();
-    };
-
-    AsyncToolOp dyn_op{};
-    if (call.dynamic->start_rich) {
-      dyn_op = call.dynamic->start_rich(
-          call.request,
-          [self, idx, finish_dynamic](pike::Result<DynamicToolResult> res) {
-            const detail::ValidatedCall& c = *self->validated[idx];
-            finish_dynamic(DynamicResultToOutcome(c.request, std::move(res)));
-          });
-    } else {
-      dyn_op = call.dynamic->start(
-          call.request,
-          [self, idx, finish_dynamic](pike::Result<std::string> result) {
-            const detail::ValidatedCall& c = *self->validated[idx];
-            if (!result.has_value()) {
-              finish_dynamic(DynamicResultToOutcome(
-                  c.request, std::unexpected(std::move(result.error()))));
-              return;
-            }
-            finish_dynamic(detail::OkOutcome(c.request, std::move(*result)));
-          });
-    }
-    if (!sync_done && !*step_done) {
-      active_cancel = [self, idx, step_done,
-                       inner_cancel = std::move(dyn_op.cancel)]() mutable {
-        if (inner_cancel) {
-          auto fn = std::move(inner_cancel);
-          fn();
-        }
-        if (!*step_done) {
-          *step_done = true;
-          const detail::ValidatedCall& c = *self->validated[idx];
-          self->outcomes[idx] = detail::FailOutcome(
-              c.request, pike::MakeError(pike::ErrorCode::kCancelled,
-                                         "Operation aborted"));
-          if (*self->alive) {
-            self->impl->Notify(c.request,
-                               ToolPipeline::ExecutionPhase::kFinished);
-          }
-        }
-      };
-      if (cancelled || done || !*alive) {
-        auto cancel_fn = std::move(active_cancel);
-        active_cancel = {};
-        if (cancel_fn) {
-          cancel_fn();
-        }
-        return true;
-      }
-      return false;
-    }
-    return true;
-  }
-
-  bool StartBashStep(std::size_t idx, const detail::ValidatedCall& call) {
-    const auto& args = std::get<detail::BashArgs>(call.args);
-    const pike::EventLoop::Milliseconds timeout =
-        detail::BashTimeout(args, impl->config);
-    const auto started_at = pike::EventLoop::Now();
-    pike::ProcDriver::SpawnConfig spawn_cfg{
-        .max_output_bytes = impl->config.max_output_bytes,
-        .deadline = started_at + timeout,
-        .working_directory = impl->config.workspace_root,
-    };
-    detail::ApplyBashSessionEnv(spawn_cfg, impl->bash_session_env);
-    impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
-    auto self = shared_from_this();
-    auto step_done = std::make_shared<bool>(false);
-    auto spawned = impl->procs.Spawn(
-        {"/bin/sh", "-c", args.command}, std::move(spawn_cfg),
-        [self, idx, step_done](pike::ProcDriver::Stream stream,
-                               std::string_view data) {
-          if (*step_done || !*self->alive ||
-              !self->impl->config.output_observer) {
-            return;
-          }
-          const ToolCallRequest& req = self->validated[idx]->request;
-          self->impl->config.output_observer(ToolOutputChunk{
-              .tool_call_id = req.id,
-              .tool_name = req.name,
-              .stream = stream == pike::ProcDriver::Stream::kStdout
-                            ? ToolOutputStream::kStdout
-                            : ToolOutputStream::kStderr,
-              .text = std::string{data},
-          });
-        },
-        [self, idx, timeout, started_at, step_done](
-            pike::OpId, const pike::ProcDriver::Outcome& outcome) {
+    pike::AsyncOp async_op = std::forward<StartFn>(start_fn)(
+        [self, idx, step_done, &sync_done](ToolOutcome outcome) {
           if (*step_done) {
             return;
           }
           *step_done = true;
           self->active_cancel = {};
-          const double wall =
-              std::chrono::duration<double>(pike::EventLoop::Now() - started_at)
-                  .count();
-          const ToolCallRequest& req = self->validated[idx]->request;
-          self->outcomes[idx] =
-              detail::BashOutcome(req, outcome, timeout, wall);
-          if (*self->alive) {
-            self->impl->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
+          self->outcomes[idx] = std::move(outcome);
+          if (self->cancelled) {
+            return;
+          }
+          if (self->advancing) {
+            sync_done = true;
+            return;
           }
           self->Advance();
         });
-    if (!spawned.has_value()) {
-      *step_done = true;
-      outcomes[idx] =
-          detail::FailOutcome(call.request, std::move(spawned.error()));
-      if (*alive) {
-        impl->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
-      }
+    if (sync_done || *step_done) {
       return true;
     }
-    const pike::OpId proc_op = *spawned;
-    active_cancel = [self, idx, proc_op, step_done]() {
-      if (*self->alive) {
-        (void)self->impl->procs.Cancel(proc_op);
-      }
-      if (!*step_done) {
-        *step_done = true;
-        const ToolCallRequest& req = self->validated[idx]->request;
-        self->outcomes[idx] = detail::FailOutcome(
-            req,
-            pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
-        if (*self->alive) {
-          self->impl->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
-        }
-      }
-    };
+    active_cancel = [op = std::move(async_op)]() mutable { op.Cancel(); };
     // ProcDriver::Spawn pumps EventLoop::RunUntil during exec confirmation,
-    // so Cancel() can arrive before Spawn() returns `proc_op`.
+    // so Cancel() can arrive before start_fn returns.
     if (cancelled || done || !*alive) {
       auto cancel_fn = std::move(active_cancel);
       active_cancel = {};
@@ -417,13 +258,17 @@ struct ToolPipeline::Impl::BatchState
       const detail::ValidatedCall& call = *slot;
 
       if (call.spec == nullptr) {
-        if (!StartDynamicStep(idx, call)) {
+        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+              return impl->StartDynamicCall(call, std::move(done_cb));
+            })) {
           return;
         }
         continue;
       }
       if (call.spec->kind == detail::ToolKind::kBash) {
-        if (!StartBashStep(idx, call)) {
+        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+              return impl->StartBashCall(call, std::move(done_cb));
+            })) {
           return;
         }
         continue;
@@ -486,9 +331,9 @@ ToolPipeline::Impl::~Impl() {
   (void)CancelAllHostJobs();
 }
 
-const detail::DynamicEntry* ToolPipeline::Impl::FindDynamic(
+const DynamicTool* ToolPipeline::Impl::FindDynamic(
     std::string_view name) const {
-  for (const std::unique_ptr<detail::DynamicEntry>& entry : dynamic_tools) {
+  for (const std::unique_ptr<DynamicTool>& entry : dynamic_tools) {
     if (entry->schema.name == name) {
       return entry.get();
     }
@@ -496,9 +341,8 @@ const detail::DynamicEntry* ToolPipeline::Impl::FindDynamic(
   return nullptr;
 }
 
-detail::DynamicEntry* ToolPipeline::Impl::FindDynamicMutable(
-    std::string_view name) {
-  for (const std::unique_ptr<detail::DynamicEntry>& entry : dynamic_tools) {
+DynamicTool* ToolPipeline::Impl::FindDynamicMutable(std::string_view name) {
+  for (const std::unique_ptr<DynamicTool>& entry : dynamic_tools) {
     if (entry->schema.name == name) {
       return entry.get();
     }
@@ -527,7 +371,7 @@ void ToolPipeline::Impl::SetActiveTools(std::vector<std::string> names) {
     if (!HasRegisteredTool(name)) {
       continue;
     }
-    if (const detail::DynamicEntry* dyn = FindDynamic(name);
+    if (const DynamicTool* dyn = FindDynamic(name);
         dyn != nullptr && dyn->exposure == ToolExposure::kHidden) {
       continue;
     }
@@ -557,7 +401,7 @@ void ToolPipeline::Impl::SyncPromotedTools(std::span<const std::string> names) {
     if (existing.contains(name)) {
       continue;
     }
-    const detail::DynamicEntry* dyn = FindDynamic(name);
+    const DynamicTool* dyn = FindDynamic(name);
     if (detail::FindTool(name) != nullptr ||
         (dyn != nullptr && dyn->exposure != ToolExposure::kHidden)) {
       active_tools.push_back(name);
@@ -585,7 +429,7 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ActivateTools(
           .description = std::string{spec->description},
           .parameters_json = std::string{spec->parameters_schema},
       });
-    } else if (const detail::DynamicEntry* dyn = FindDynamic(name)) {
+    } else if (const DynamicTool* dyn = FindDynamic(name)) {
       if (dyn->exposure == ToolExposure::kHidden) {
         continue;
       }
@@ -626,7 +470,7 @@ std::vector<std::string> ToolPipeline::Impl::ResolveCliToolsAllowlist(
       result.emplace_back(spec.name);
     }
   }
-  for (const std::unique_ptr<detail::DynamicEntry>& entry : dynamic_tools) {
+  for (const std::unique_ptr<DynamicTool>& entry : dynamic_tools) {
     if (entry->exposure == ToolExposure::kHidden) {
       continue;
     }
@@ -662,7 +506,7 @@ void ToolPipeline::Impl::RecomputeActiveTools() {
 
   // 2. Include direct dynamic (MCP) tools by default.
   std::vector<std::string> direct_dynamic;
-  for (const std::unique_ptr<detail::DynamicEntry>& entry : dynamic_tools) {
+  for (const std::unique_ptr<DynamicTool>& entry : dynamic_tools) {
     if (entry->exposure == ToolExposure::kDirect) {
       direct_dynamic.push_back(entry->schema.name);
     }
@@ -758,7 +602,7 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ToolSchemas() const {
           .description = std::move(description),
           .parameters_json = std::string{spec->parameters_schema},
       });
-    } else if (const detail::DynamicEntry* dyn = FindDynamic(name)) {
+    } else if (const DynamicTool* dyn = FindDynamic(name)) {
       if (dyn->exposure == ToolExposure::kHidden) {
         continue;
       }
@@ -786,7 +630,7 @@ pike::Result<detail::ValidatedCall> ToolPipeline::Impl::Validate(
     const ToolCallRequest& call, bool from_codemode) const {
   const detail::ToolSpec* spec = detail::FindTool(call.name);
   if (spec == nullptr) {
-    const detail::DynamicEntry* dynamic = FindDynamic(call.name);
+    const DynamicTool* dynamic = FindDynamic(call.name);
     if (dynamic == nullptr) {
       return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                         "unknown tool '" + call.name + "'");
@@ -880,7 +724,7 @@ ToolOutcome ToolPipeline::Impl::ExecuteToolSearch(
   std::vector<detail::ToolSearchDocument> docs;
   std::unordered_map<std::string, std::string> descriptions;
 
-  for (const std::unique_ptr<detail::DynamicEntry>& entry : dynamic_tools) {
+  for (const std::unique_ptr<DynamicTool>& entry : dynamic_tools) {
     if ((entry->exposure != ToolExposure::kCodemode &&
          entry->exposure != ToolExposure::kDeferred) ||
         active_set.contains(entry->schema.name)) {
@@ -980,6 +824,219 @@ void ToolPipeline::Impl::Notify(const ToolCallRequest& request,
   }
 }
 
+namespace {
+
+ToolOutcome DynamicResultToOutcome(const ToolCallRequest& req,
+                                   pike::Result<DynamicToolResult> res) {
+  if (!res.has_value()) {
+    if (res.error().code == pike::ErrorCode::kCancelled) {
+      return detail::FailOutcome(
+          req,
+          pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
+    }
+    return detail::FailOutcome(req, std::move(res.error()));
+  }
+  if (res->is_error) {
+    ToolOutcome fail = detail::FailOutcome(
+        req,
+        pike::MakeError(pike::ErrorCode::kToolExecutionFailed, res->content),
+        res->content);
+    fail.content_blocks = std::move(res->content_blocks);
+    fail.structured_json = std::move(res->structured_json);
+    return fail;
+  }
+  ToolOutcome ok = detail::OkOutcome(req, std::move(res->content));
+  ok.content_blocks = std::move(res->content_blocks);
+  ok.structured_json = std::move(res->structured_json);
+  return ok;
+}
+
+struct AsyncToolCallState {
+  std::move_only_function<void(ToolOutcome)> on_complete{};
+  ToolCallRequest request{};
+  bool done{false};
+};
+
+template <typename ImplT>
+pike::AsyncOp MakeCancellableToolOp(
+    ImplT& impl, const std::shared_ptr<bool>& is_alive,
+    const std::shared_ptr<AsyncToolCallState>& state, pike::OpId op,
+    std::move_only_function<void()> inner_cancel) {
+  return pike::AsyncOp{
+      .op = op,
+      .cancel =
+          [&impl, is_alive, state,
+           inner_cancel = std::move(inner_cancel)]() mutable {
+            if (inner_cancel) {
+              auto fn = std::move(inner_cancel);
+              fn();
+            }
+            if (!state->done) {
+              state->done = true;
+              ToolOutcome cancelled = detail::FailOutcome(
+                  state->request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                                  "Operation aborted"));
+              if (*is_alive) {
+                impl.Notify(state->request,
+                            ToolPipeline::ExecutionPhase::kFinished);
+              }
+              if (auto cb = std::move(state->on_complete)) {
+                cb(std::move(cancelled));
+              }
+            }
+          },
+  };
+}
+
+}  // namespace
+
+pike::AsyncOp ToolPipeline::Impl::StartDynamicCall(
+    const detail::ValidatedCall& call, SingleToolCallback on_complete) {
+  if (call.dynamic == nullptr || !call.dynamic->start) {
+    if (on_complete) {
+      on_complete(detail::FailOutcome(
+          call.request, pike::MakeError(pike::ErrorCode::kInternal,
+                                        "dynamic tool '" + call.request.name +
+                                            "' has no registry entry")));
+    }
+    return {};
+  }
+  Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+  auto state = std::make_shared<AsyncToolCallState>(AsyncToolCallState{
+      .on_complete = std::move(on_complete),
+      .request = call.request,
+  });
+  const std::shared_ptr<bool> is_alive = alive;
+  pike::AsyncOp dyn_op = call.dynamic->start(
+      call.request,
+      [this, is_alive, state](pike::Result<DynamicToolResult> res) {
+        if (state->done || !*is_alive) {
+          return;
+        }
+        state->done = true;
+        ToolOutcome outcome =
+            DynamicResultToOutcome(state->request, std::move(res));
+        Notify(state->request, ToolPipeline::ExecutionPhase::kFinished);
+        if (auto cb = std::move(state->on_complete)) {
+          cb(std::move(outcome));
+        }
+      });
+  if (state->done) {
+    return {};
+  }
+  return MakeCancellableToolOp(*this, is_alive, state, dyn_op.op,
+                               std::move(dyn_op.cancel));
+}
+
+pike::AsyncOp ToolPipeline::Impl::StartBashCall(
+    const detail::ValidatedCall& call, SingleToolCallback on_complete) {
+  const auto& args = std::get<detail::BashArgs>(call.args);
+  const pike::EventLoop::Milliseconds timeout =
+      detail::BashTimeout(args, config);
+  const auto started_at = pike::EventLoop::Now();
+  pike::ProcDriver::SpawnConfig spawn_cfg{
+      .max_output_bytes = config.max_output_bytes,
+      .deadline = started_at + timeout,
+      .working_directory = config.workspace_root,
+  };
+  detail::ApplyBashSessionEnv(spawn_cfg, bash_session_env);
+  Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+
+  auto state = std::make_shared<AsyncToolCallState>(AsyncToolCallState{
+      .on_complete = std::move(on_complete),
+      .request = call.request,
+  });
+  const std::shared_ptr<bool> is_alive = alive;
+  auto spawned = procs.Spawn(
+      {"/bin/sh", "-c", args.command}, std::move(spawn_cfg),
+      [this, is_alive, state](pike::ProcDriver::Stream stream,
+                              std::string_view data) {
+        if (state->done || !*is_alive || !config.output_observer) {
+          return;
+        }
+        config.output_observer(ToolOutputChunk{
+            .tool_call_id = state->request.id,
+            .tool_name = state->request.name,
+            .stream = stream == pike::ProcDriver::Stream::kStdout
+                          ? ToolOutputStream::kStdout
+                          : ToolOutputStream::kStderr,
+            .text = std::string{data},
+        });
+      },
+      [this, is_alive, state, timeout, started_at](
+          pike::OpId, const pike::ProcDriver::Outcome& outcome) {
+        if (state->done || !*is_alive) {
+          return;
+        }
+        state->done = true;
+        const double wall =
+            std::chrono::duration<double>(pike::EventLoop::Now() - started_at)
+                .count();
+        ToolOutcome tool =
+            detail::BashOutcome(state->request, outcome, timeout, wall);
+        Notify(state->request, ToolPipeline::ExecutionPhase::kFinished);
+        if (auto cb = std::move(state->on_complete)) {
+          cb(std::move(tool));
+        }
+      });
+  if (!spawned.has_value()) {
+    state->done = true;
+    ToolOutcome fail =
+        detail::FailOutcome(state->request, std::move(spawned.error()));
+    if (*is_alive) {
+      Notify(state->request, ToolPipeline::ExecutionPhase::kFinished);
+    }
+    if (auto cb = std::move(state->on_complete)) {
+      cb(std::move(fail));
+    }
+    return {};
+  }
+  const pike::OpId proc_op = *spawned;
+  return MakeCancellableToolOp(*this, is_alive, state, proc_op,
+                               [this, is_alive, proc_op]() {
+                                 if (*is_alive) {
+                                   (void)procs.Cancel(proc_op);
+                                 }
+                               });
+}
+
+pike::AsyncOp ToolPipeline::Impl::StartSearchCall(
+    const detail::ValidatedCall& call, SingleToolCallback on_complete) {
+  Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+  auto state = std::make_shared<AsyncToolCallState>(AsyncToolCallState{
+      .on_complete = std::move(on_complete),
+      .request = call.request,
+  });
+  const std::shared_ptr<bool> is_alive = alive;
+  auto finish = [this, is_alive, state](pike::Result<std::string> res) {
+    if (state->done || !*is_alive) {
+      return;
+    }
+    state->done = true;
+    Notify(state->request, ToolPipeline::ExecutionPhase::kFinished);
+    ToolOutcome outcome =
+        res.has_value()
+            ? detail::OkOutcome(state->request, std::move(*res))
+            : detail::FailOutcome(state->request, std::move(res.error()));
+    if (auto cb = std::move(state->on_complete)) {
+      cb(std::move(outcome));
+    }
+  };
+  pike::AsyncOp op =
+      call.spec->kind == detail::ToolKind::kGrep
+          ? detail::StartGrep(loop, procs,
+                              std::get<detail::GrepParams>(call.args),
+                              call.resolved_path, std::move(finish))
+          : detail::StartFind(loop, procs,
+                              std::get<detail::FindParams>(call.args),
+                              call.resolved_path, std::move(finish));
+  if (state->done) {
+    return {};
+  }
+  return MakeCancellableToolOp(*this, is_alive, state, op.op,
+                               std::move(op.cancel));
+}
+
 // ---- ToolPipeline public facade ---------------------------------------------
 
 ToolPipeline::ToolPipeline(pike::EventLoop& loop, Config config)
@@ -1074,8 +1131,7 @@ std::vector<std::string> ToolPipeline::AllToolNames() const {
   for (const detail::ToolSpec& spec : builtins) {
     names.emplace_back(spec.name);
   }
-  for (const std::unique_ptr<detail::DynamicEntry>& entry :
-       impl_->dynamic_tools) {
+  for (const std::unique_ptr<DynamicTool>& entry : impl_->dynamic_tools) {
     names.push_back(entry->schema.name);
   }
   return names;
@@ -1111,7 +1167,7 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
     return Fail(ErrorCode::kInvalidArgument,
                 "ToolPipeline::RegisterTool requires a non-empty tool name");
   }
-  if (!tool.start && !tool.start_rich) {
+  if (!tool.start) {
     return Fail(ErrorCode::kInvalidArgument,
                 "ToolPipeline::RegisterTool requires a start callback for '" +
                     tool.schema.name + "'");
@@ -1133,15 +1189,8 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
 
   const std::string registered_name = tool.schema.name;
   const ToolExposure exposure = tool.exposure;
-  auto entry = std::make_unique<detail::DynamicEntry>();
-  entry->schema = std::move(tool.schema);
-  entry->exposure = exposure;
-  entry->tool_namespace = std::move(tool.tool_namespace);
-  entry->read_only = tool.read_only;
-  entry->output_schema_json = std::move(tool.output_schema_json);
-  entry->start = std::move(tool.start);
-  entry->start_rich = std::move(tool.start_rich);
-  impl_->dynamic_tools.push_back(std::move(entry));
+  impl_->dynamic_tools.push_back(
+      std::make_unique<DynamicTool>(std::move(tool)));
 
   // Apply active-tool selection rules (direct default, `--tools` allowlist and
   // `+`/`-` deltas, `--exclude-tools`, `--no-tools`) for tools registered
@@ -1204,7 +1253,7 @@ bool ToolPipeline::UnregisterTool(std::string_view name) {
 
 bool ToolPipeline::UpdateToolExposure(std::string_view name,
                                       ToolExposure exposure) {
-  detail::DynamicEntry* entry = impl_->FindDynamicMutable(name);
+  DynamicTool* entry = impl_->FindDynamicMutable(name);
   if (entry == nullptr) {
     return false;
   }

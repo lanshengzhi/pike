@@ -1,4 +1,4 @@
-#include "pike/tools/McpPeer.hpp"
+#include "McpPeer.hpp"
 
 #include <algorithm>
 #include <memory>
@@ -109,11 +109,12 @@ McpResult<McpIncoming> McpPeer::MatchResponse(std::int64_t pending_id,
   return frame;
 }
 
-McpOperation McpPeer::StartRequest(std::string_view method,
-                                   std::string_view params, McpRequestKind kind,
-                                   std::chrono::milliseconds timeout,
-                                   const McpExchange& exchange,
-                                   McpExchangeCallback on_complete) {
+pike::AsyncOp McpPeer::StartRequest(std::string_view method,
+                                    std::string_view params,
+                                    McpRequestKind kind,
+                                    std::chrono::milliseconds timeout,
+                                    const McpExchange& exchange,
+                                    McpExchangeCallback on_complete) {
   if (ended_) {
     if (on_complete) {
       on_complete(std::unexpected(terminal_error_.value_or(
@@ -150,14 +151,14 @@ McpOperation McpPeer::StartRequest(std::string_view method,
                   });
 }
 
-McpOperation McpPeer::StartInitializeHandshake(
+pike::AsyncOp McpPeer::StartInitializeHandshake(
     McpExchange exchange, McpNotify notify,
     std::chrono::milliseconds initialize_timeout, VoidCallback on_complete) {
   struct HandshakeState {
     McpPeer* peer{nullptr};
     McpNotify notify{};
     VoidCallback on_complete{};
-    McpOperation active{};
+    pike::AsyncOp active{};
     bool done{false};
     bool cancelled{false};
 
@@ -217,7 +218,7 @@ McpOperation McpPeer::StartInitializeHandshake(
             });
       });
 
-  return McpOperation{
+  return pike::AsyncOp{
       .op = state->active.op,
       .cancel =
           [state]() {
@@ -236,15 +237,15 @@ McpOperation McpPeer::StartInitializeHandshake(
   };
 }
 
-McpOperation McpPeer::StartDiscoverTools(McpExchange exchange,
-                                         std::chrono::milliseconds timeout,
-                                         VoidCallback on_complete) {
+pike::AsyncOp McpPeer::StartDiscoverTools(McpExchange exchange,
+                                          std::chrono::milliseconds timeout,
+                                          VoidCallback on_complete) {
   struct DiscoverState : std::enable_shared_from_this<DiscoverState> {
     McpPeer* peer{nullptr};
     McpExchange exchange{};
     std::chrono::milliseconds timeout{};
     VoidCallback on_complete{};
-    McpOperation active{};
+    pike::AsyncOp active{};
     std::size_t page{0};
     bool done{false};
     bool cancelled{false};
@@ -316,7 +317,7 @@ McpOperation McpPeer::StartDiscoverTools(McpExchange exchange,
   state->on_complete = std::move(on_complete);
   state->FetchPage({});
 
-  return McpOperation{
+  return pike::AsyncOp{
       .op = state->active.op,
       .cancel =
           [state]() {
@@ -335,11 +336,11 @@ McpOperation McpPeer::StartDiscoverTools(McpExchange exchange,
   };
 }
 
-McpOperation McpPeer::StartCallTool(std::string_view tool_name,
-                                    std::string_view arguments_json,
-                                    std::chrono::milliseconds timeout,
-                                    McpExchange exchange,
-                                    CallToolCallback on_complete) {
+pike::AsyncOp McpPeer::StartCallTool(std::string_view tool_name,
+                                     std::string_view arguments_json,
+                                     std::chrono::milliseconds timeout,
+                                     McpExchange exchange,
+                                     CallToolCallback on_complete) {
   if (!running_) {
     if (on_complete) {
       on_complete(std::unexpected(
@@ -381,10 +382,10 @@ McpOperation McpPeer::StartCallTool(std::string_view tool_name,
       });
 }
 
-McpOperation McpPeer::StartListResources(std::string_view cursor,
-                                         std::chrono::milliseconds timeout,
-                                         McpExchange exchange,
-                                         ListResourcesCallback on_complete) {
+pike::AsyncOp McpPeer::StartListResources(std::string_view cursor,
+                                          std::chrono::milliseconds timeout,
+                                          McpExchange exchange,
+                                          ListResourcesCallback on_complete) {
   return StartRequest(
       "resources/list", EncodeMcpToolsListParams(cursor),
       McpRequestKind::kNormal, timeout, exchange,
@@ -406,7 +407,7 @@ McpOperation McpPeer::StartListResources(std::string_view cursor,
       });
 }
 
-McpOperation McpPeer::StartListResourceTemplates(
+pike::AsyncOp McpPeer::StartListResourceTemplates(
     std::string_view cursor, std::chrono::milliseconds timeout,
     McpExchange exchange, ListResourceTemplatesCallback on_complete) {
   return StartRequest(
@@ -430,10 +431,10 @@ McpOperation McpPeer::StartListResourceTemplates(
       });
 }
 
-McpOperation McpPeer::StartReadResource(std::string_view uri,
-                                        std::chrono::milliseconds timeout,
-                                        McpExchange exchange,
-                                        ReadResourceCallback on_complete) {
+pike::AsyncOp McpPeer::StartReadResource(std::string_view uri,
+                                         std::chrono::milliseconds timeout,
+                                         McpExchange exchange,
+                                         ReadResourceCallback on_complete) {
   if (uri.empty()) {
     if (on_complete) {
       on_complete(std::unexpected(Error(McpErrorKind::kProtocolError,

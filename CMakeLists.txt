@@ -133,7 +133,6 @@ add_library(pike_tools STATIC
   src/tools/ToolWireSchemas.cpp
   src/tools/BuiltinFileTools.cpp
   src/tools/ToolSearchRanker.cpp
-  src/tools/ToolImageUtils.cpp
   src/tools/BuiltinSearchTools.cpp
   src/tools/CodemodeSandbox.cpp
   src/tools/McpProtocol.cpp
@@ -149,6 +148,8 @@ add_library(pike_tools STATIC
 target_include_directories(pike_tools
   PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/tools
 )
 target_link_libraries(pike_tools
   PUBLIC
@@ -182,6 +183,8 @@ add_library(pike_session STATIC
 target_include_directories(pike_session
   PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/session
 )
 target_link_libraries(pike_session
   PUBLIC
@@ -350,6 +353,8 @@ target_include_directories(pike_tests
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/session
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/tools
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tui
 )
 find_library(PIKE_UTIL_LIBRARY util REQUIRED)

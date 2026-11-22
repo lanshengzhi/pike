@@ -2,7 +2,7 @@
 
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
-#include "pike/session/ConversationHistory.hpp"
+#include "ConversationHistory.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"

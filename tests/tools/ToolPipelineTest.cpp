@@ -1392,10 +1392,11 @@ TEST_CASE(
       .start = [&calls, &seen_arguments](
                    const ToolCallRequest& request,
                    pike::tools::DynamicTool::CompletionCallback done)
-          -> pike::tools::AsyncToolOp {
+          -> pike::AsyncOp {
         ++calls;
         seen_arguments = request.arguments;
-        done("echoed " + request.arguments);
+        done(pike::tools::DynamicToolResult{.content =
+                                                "echoed " + request.arguments});
         return {};
       },
   });
@@ -1428,10 +1429,10 @@ TEST_CASE("ToolPipeline rejects invalid dynamic tool registrations") {
   TempDir workspace;
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
 
-  auto start = [](const ToolCallRequest&,
-                  pike::tools::DynamicTool::CompletionCallback done)
-      -> pike::tools::AsyncToolOp {
-    done(std::string{"ok"});
+  auto start =
+      [](const ToolCallRequest&,
+         pike::tools::DynamicTool::CompletionCallback done) -> pike::AsyncOp {
+    done(pike::tools::DynamicToolResult{.content = "ok"});
     return {};
   };
 
@@ -1489,9 +1490,9 @@ TEST_CASE("ToolPipeline serializes dynamic tool execution in request order") {
               {.schema = {.name = "mcp__fake__first"},
                .start = [&order](const ToolCallRequest&,
                                  pike::tools::DynamicTool::CompletionCallback
-                                     done) -> pike::tools::AsyncToolOp {
+                                     done) -> pike::AsyncOp {
                  order.push_back("first");
-                 done(std::string{"first done"});
+                 done(pike::tools::DynamicToolResult{.content = "first done"});
                  return {};
                }})
           .has_value());
@@ -1501,9 +1502,9 @@ TEST_CASE("ToolPipeline serializes dynamic tool execution in request order") {
               {.schema = {.name = "mcp__fake__second"},
                .start = [&order](const ToolCallRequest&,
                                  pike::tools::DynamicTool::CompletionCallback
-                                     done) -> pike::tools::AsyncToolOp {
+                                     done) -> pike::AsyncOp {
                  order.push_back("second");
-                 done(std::string{"second done"});
+                 done(pike::tools::DynamicToolResult{.content = "second done"});
                  return {};
                }})
           .has_value());
@@ -1542,7 +1543,7 @@ TEST_CASE(
               {.schema = {.name = "mcp__fake__timeout"},
                .start = [](const ToolCallRequest&,
                            pike::tools::DynamicTool::CompletionCallback done)
-                   -> pike::tools::AsyncToolOp {
+                   -> pike::AsyncOp {
                  done(pike::Fail(pike::ErrorCode::kTimeout,
                                  "tools/call timed out after 25ms"));
                  return {};
@@ -1554,8 +1555,8 @@ TEST_CASE(
               {.schema = {.name = "mcp__fake__ok"},
                .start = [](const ToolCallRequest&,
                            pike::tools::DynamicTool::CompletionCallback done)
-                   -> pike::tools::AsyncToolOp {
-                 done(std::string{"survived"});
+                   -> pike::AsyncOp {
+                 done(pike::tools::DynamicToolResult{.content = "survived"});
                  return {};
                }})
           .has_value());
@@ -1587,10 +1588,12 @@ TEST_CASE("ToolPipeline validates dynamic tool arguments as JSON objects") {
               {.schema = {.name = "mcp__fake__echo"},
                .start = [&calls](const ToolCallRequest& request,
                                  pike::tools::DynamicTool::CompletionCallback
-                                     done) -> pike::tools::AsyncToolOp {
+                                     done) -> pike::AsyncOp {
                  ++calls;
-                 done(request.arguments.empty() ? std::string{"empty"}
-                                                : std::string{"args"});
+                 done(pike::tools::DynamicToolResult{
+                     .content = request.arguments.empty() ? std::string{"empty"}
+                                                          : std::string{"args"},
+                 });
                  return {};
                }})
           .has_value());
@@ -1634,8 +1637,8 @@ TEST_CASE("ToolPipeline stops dispatching an unregistered dynamic tool") {
               {.schema = {.name = "mcp__fake__gone"},
                .start = [](const ToolCallRequest&,
                            pike::tools::DynamicTool::CompletionCallback done)
-                   -> pike::tools::AsyncToolOp {
-                 done(std::string{"still here"});
+                   -> pike::AsyncOp {
+                 done(pike::tools::DynamicToolResult{.content = "still here"});
                  return {};
                }})
           .has_value());
@@ -1810,8 +1813,8 @@ TEST_CASE(
               .exposure = pike::tools::ToolExposure::kDeferred,
               .start = [](const ToolCallRequest&,
                           pike::tools::DynamicTool::CompletionCallback done)
-                  -> pike::tools::AsyncToolOp {
-                done(std::string{"inv_001"});
+                  -> pike::AsyncOp {
+                done(pike::tools::DynamicToolResult{.content = "inv_001"});
                 return {};
               },
           })
@@ -1868,10 +1871,10 @@ TEST_CASE(
   late_sel.cli_tools =
       std::vector<std::string>{"-mcp__late__direct", "+mcp__late__deferred"};
   pipeline.ConfigureToolSelection(late_sel);
-  auto noop_start = [](const ToolCallRequest&,
-                       pike::tools::DynamicTool::CompletionCallback done)
-      -> pike::tools::AsyncToolOp {
-    done(std::string{"ok"});
+  auto noop_start =
+      [](const ToolCallRequest&,
+         pike::tools::DynamicTool::CompletionCallback done) -> pike::AsyncOp {
+    done(pike::tools::DynamicToolResult{.content = "ok"});
     return {};
   };
   REQUIRE(pipeline

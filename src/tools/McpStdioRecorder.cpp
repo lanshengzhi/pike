@@ -1,4 +1,4 @@
-#include "pike/tools/McpStdioRecorder.hpp"
+#include "McpStdioRecorder.hpp"
 
 #include <glaze/glaze.hpp>
 

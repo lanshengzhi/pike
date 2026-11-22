@@ -1,4 +1,4 @@
-#include "pike/tools/McpToolSource.hpp"
+#include "McpToolSource.hpp"
 
 #include "ToolSearchRanker.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -374,8 +374,8 @@ struct ResourceListState {
   std::vector<std::pair<std::string, McpResourceDescriptor>> items{};
   std::string next_cursor{};
   std::vector<std::string> errors{};
-  std::vector<McpOperation> ops{};
-  DynamicTool::RichCompletionCallback cb{};
+  std::vector<pike::AsyncOp> ops{};
+  DynamicTool::CompletionCallback cb{};
 
   void CompleteIfDone() {
     if (finished || remaining > 0) {
@@ -421,8 +421,8 @@ struct TemplateListState {
   std::vector<std::pair<std::string, McpResourceTemplateDescriptor>> items{};
   std::string next_cursor{};
   std::vector<std::string> errors{};
-  std::vector<McpOperation> ops{};
-  DynamicTool::RichCompletionCallback cb{};
+  std::vector<pike::AsyncOp> ops{};
+  DynamicTool::CompletionCallback cb{};
 
   void CompleteIfDone() {
     if (finished || remaining > 0) {
@@ -462,8 +462,8 @@ struct TemplateListState {
 };
 
 template <typename StateT>
-AsyncToolOp MakeCancelableListOp(std::shared_ptr<StateT> state) {
-  return AsyncToolOp{
+pike::AsyncOp MakeCancelableListOp(std::shared_ptr<StateT> state) {
+  return pike::AsyncOp{
       .op = state->ops.empty() ? 0 : state->ops.front().op,
       .cancel =
           [state = std::move(state)]() {
@@ -472,7 +472,7 @@ AsyncToolOp MakeCancelableListOp(std::shared_ptr<StateT> state) {
             }
             state->cancelled = true;
             state->finished = true;
-            for (McpOperation& op : state->ops) {
+            for (pike::AsyncOp& op : state->ops) {
               if (op.cancel) {
                 op.cancel();
               }
@@ -484,9 +484,9 @@ AsyncToolOp MakeCancelableListOp(std::shared_ptr<StateT> state) {
   };
 }
 
-AsyncToolOp StartListResourcesTool(
+pike::AsyncOp StartListResourcesTool(
     const std::vector<McpToolSource*>& sources, const ToolCallRequest& request,
-    DynamicTool::RichCompletionCallback on_complete) {
+    DynamicTool::CompletionCallback on_complete) {
   auto parsed = ParseObjectArgs(request.arguments);
   if (!parsed.has_value()) {
     on_complete(std::unexpected(parsed.error()));
@@ -515,7 +515,7 @@ AsyncToolOp StartListResourcesTool(
   const bool single_server = targets->size() == 1;
   for (McpToolSource* src : *targets) {
     std::string srv = src->ServerName();
-    McpOperation op = src->StartListResources(
+    pike::AsyncOp op = src->StartListResources(
         single_server ? cursor : std::string_view{},
         [state, srv, single_server](McpResult<McpResourcesPage> page) {
           if (state->cancelled) {
@@ -541,9 +541,9 @@ AsyncToolOp StartListResourcesTool(
   return MakeCancelableListOp(std::move(state));
 }
 
-AsyncToolOp StartListResourceTemplatesTool(
+pike::AsyncOp StartListResourceTemplatesTool(
     const std::vector<McpToolSource*>& sources, const ToolCallRequest& request,
-    DynamicTool::RichCompletionCallback on_complete) {
+    DynamicTool::CompletionCallback on_complete) {
   auto parsed = ParseObjectArgs(request.arguments);
   if (!parsed.has_value()) {
     on_complete(std::unexpected(parsed.error()));
@@ -572,7 +572,7 @@ AsyncToolOp StartListResourceTemplatesTool(
   const bool single_server = targets->size() == 1;
   for (McpToolSource* src : *targets) {
     std::string srv = src->ServerName();
-    McpOperation op = src->StartListResourceTemplates(
+    pike::AsyncOp op = src->StartListResourceTemplates(
         single_server ? cursor : std::string_view{},
         [state, srv, single_server](McpResult<McpResourceTemplatesPage> page) {
           if (state->cancelled) {
@@ -642,9 +642,9 @@ DynamicToolResult FormatReadResourceResult(const McpReadResourceResult& res) {
   return out;
 }
 
-AsyncToolOp StartReadResourceTool(
+pike::AsyncOp StartReadResourceTool(
     const std::vector<McpToolSource*>& sources, const ToolCallRequest& request,
-    DynamicTool::RichCompletionCallback on_complete) {
+    DynamicTool::CompletionCallback on_complete) {
   auto parsed = ParseObjectArgs(request.arguments);
   if (!parsed.has_value()) {
     on_complete(std::unexpected(parsed.error()));
@@ -669,7 +669,7 @@ AsyncToolOp StartReadResourceTool(
                          "' is not connected or does not expose resources"));
     return {};
   }
-  McpOperation op = src->StartReadResource(
+  pike::AsyncOp op = src->StartReadResource(
       uri, [cb = std::move(on_complete)](
                McpResult<McpReadResourceResult> res) mutable {
         if (!cb) {
@@ -681,7 +681,7 @@ AsyncToolOp StartReadResourceTool(
         }
         cb(FormatReadResourceResult(*res));
       });
-  return AsyncToolOp{.op = op.op, .cancel = std::move(op.cancel)};
+  return pike::AsyncOp{.op = op.op, .cancel = std::move(op.cancel)};
 }
 
 }  // namespace
@@ -738,11 +738,11 @@ Status RegisterMcpTools(ToolPipeline& pipeline, McpToolSource& source,
     }
     dynamic.tool_namespace = std::move(ns_info);
     dynamic.output_schema_json = tool.output_schema_json;
-    dynamic.start_rich =
+    dynamic.start =
         [&source, tool_name = tool.name, server_name = server](
             const ToolCallRequest& request,
-            DynamicTool::RichCompletionCallback on_complete) -> AsyncToolOp {
-      McpOperation op = source.StartCallTool(
+            DynamicTool::CompletionCallback on_complete) -> pike::AsyncOp {
+      pike::AsyncOp op = source.StartCallTool(
           tool_name, request.arguments,
           [server_name, tool_name, cb = std::move(on_complete)](
               McpResult<McpCallResult> result) mutable {
@@ -751,7 +751,7 @@ Status RegisterMcpTools(ToolPipeline& pipeline, McpToolSource& source,
                                         std::move(result)));
             }
           });
-      return AsyncToolOp{.op = op.op, .cancel = std::move(op.cancel)};
+      return pike::AsyncOp{.op = op.op, .cancel = std::move(op.cancel)};
     };
     const Status registered = pipeline.RegisterTool(std::move(dynamic));
     if (!registered.has_value()) {
@@ -795,9 +795,8 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
           R"json({"type":"object","properties":{"server":{"type":"string","description":"Optional MCP server name"},"cursor":{"type":"string","description":"Pagination cursor (requires server)"}},"additionalProperties":false})json",
   };
   list_res.exposure = exposure;
-  list_res.start_rich = [shared_sources](
-                            const ToolCallRequest& req,
-                            DynamicTool::RichCompletionCallback cb) {
+  list_res.start = [shared_sources](const ToolCallRequest& req,
+                                    DynamicTool::CompletionCallback cb) {
     return StartListResourcesTool(*shared_sources, req, std::move(cb));
   };
   PIKE_TRY(pipeline.RegisterTool(std::move(list_res)));
@@ -813,9 +812,8 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
           R"json({"type":"object","properties":{"server":{"type":"string","description":"Optional MCP server name"},"cursor":{"type":"string","description":"Pagination cursor (requires server)"}},"additionalProperties":false})json",
   };
   list_tpl.exposure = exposure;
-  list_tpl.start_rich = [shared_sources](
-                            const ToolCallRequest& req,
-                            DynamicTool::RichCompletionCallback cb) {
+  list_tpl.start = [shared_sources](const ToolCallRequest& req,
+                                    DynamicTool::CompletionCallback cb) {
     return StartListResourceTemplatesTool(*shared_sources, req, std::move(cb));
   };
   if (const Status st = pipeline.RegisterTool(std::move(list_tpl));
@@ -834,9 +832,8 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
           R"({"type":"object","properties":{"server":{"type":"string","description":"MCP server name"},"uri":{"type":"string","description":"Resource URI to read"}},"required":["server","uri"],"additionalProperties":false})",
   };
   read_res.exposure = exposure;
-  read_res.start_rich = [shared_sources](
-                            const ToolCallRequest& req,
-                            DynamicTool::RichCompletionCallback cb) {
+  read_res.start = [shared_sources](const ToolCallRequest& req,
+                                    DynamicTool::CompletionCallback cb) {
     return StartReadResourceTool(*shared_sources, req, std::move(cb));
   };
   if (const Status st = pipeline.RegisterTool(std::move(read_res));
@@ -847,6 +844,94 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
   registered.push_back("read_mcp_resource");
 
   return registered;
+}
+
+bool McpPeerClientBase::Running() const noexcept { return Peer().Running(); }
+
+const std::string& McpPeerClientBase::ServerName() const noexcept {
+  return Peer().ServerName();
+}
+
+const McpServerInfo& McpPeerClientBase::Info() const noexcept {
+  return Peer().Info();
+}
+
+bool McpPeerClientBase::HasResources() const noexcept {
+  return Peer().HasResources();
+}
+
+const std::string& McpPeerClientBase::Instructions() const noexcept {
+  return Peer().Instructions();
+}
+
+const std::vector<McpToolDescriptor>& McpPeerClientBase::Tools()
+    const noexcept {
+  return Peer().Tools();
+}
+
+namespace {
+
+template <typename ResultT, typename StartFn>
+pike::AsyncOp WrapPeerOp(pike::EventLoop& loop,
+                         std::move_only_function<void(ResultT)> on_complete,
+                         StartFn&& start_fn) {
+  const pike::OpId op = loop.CreateOp();
+  pike::AsyncOp inner = std::forward<StartFn>(start_fn)(
+      [&loop, op, cb = std::move(on_complete)](ResultT result) mutable {
+        if (cb) {
+          cb(std::move(result));
+        }
+        loop.Complete(op);
+      });
+  return pike::AsyncOp{.op = op, .cancel = std::move(inner.cancel)};
+}
+
+}  // namespace
+
+pike::AsyncOp McpPeerClientBase::StartCallTool(
+    std::string_view tool_name, std::string_view arguments_json,
+    CallToolCallback on_complete,
+    std::optional<std::chrono::milliseconds> timeout) {
+  return WrapPeerOp<McpResult<McpCallResult>>(
+      PeerLoop(), std::move(on_complete), [&](CallToolCallback cb) {
+        return Peer().StartCallTool(tool_name, arguments_json,
+                                    timeout.value_or(DefaultRequestTimeout()),
+                                    MakePeerExchange(), std::move(cb));
+      });
+}
+
+pike::AsyncOp McpPeerClientBase::StartListResources(
+    std::string_view cursor, ListResourcesCallback on_complete,
+    std::optional<std::chrono::milliseconds> timeout) {
+  return WrapPeerOp<McpResult<McpResourcesPage>>(
+      PeerLoop(), std::move(on_complete), [&](ListResourcesCallback cb) {
+        return Peer().StartListResources(
+            cursor, timeout.value_or(DefaultRequestTimeout()),
+            MakePeerExchange(), std::move(cb));
+      });
+}
+
+pike::AsyncOp McpPeerClientBase::StartListResourceTemplates(
+    std::string_view cursor, ListResourceTemplatesCallback on_complete,
+    std::optional<std::chrono::milliseconds> timeout) {
+  return WrapPeerOp<McpResult<McpResourceTemplatesPage>>(
+      PeerLoop(), std::move(on_complete),
+      [&](ListResourceTemplatesCallback cb) {
+        return Peer().StartListResourceTemplates(
+            cursor, timeout.value_or(DefaultRequestTimeout()),
+            MakePeerExchange(), std::move(cb));
+      });
+}
+
+pike::AsyncOp McpPeerClientBase::StartReadResource(
+    std::string_view uri, ReadResourceCallback on_complete,
+    std::optional<std::chrono::milliseconds> timeout) {
+  return WrapPeerOp<McpResult<McpReadResourceResult>>(
+      PeerLoop(), std::move(on_complete), [&](ReadResourceCallback cb) {
+        return Peer().StartReadResource(
+            uri, timeout.value_or(DefaultRequestTimeout()), MakePeerExchange(),
+            std::move(cb));
+      });
 }
 
 }  // namespace pike::tools

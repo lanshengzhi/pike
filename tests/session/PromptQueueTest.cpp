@@ -3,8 +3,8 @@
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/ai/MagpieGateway.hpp>
 #include <pike/ai/StreamEvent.hpp>
-#include <pike/session/ConversationHistory.hpp>
-#include <pike/session/JournalWriter.hpp>
+#include "ConversationHistory.hpp"
+#include "JournalWriter.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>

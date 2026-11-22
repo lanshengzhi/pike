@@ -1,7 +1,7 @@
 #include "pike/tools/McpConfig.hpp"
 
 #include "pike/config/AgentPaths.hpp"
-#include "pike/tools/McpToolSource.hpp"
+#include "McpToolSource.hpp"
 
 #include <glaze/glaze.hpp>
 

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "pike/tools/McpPeer.hpp"
-#include "pike/tools/McpProtocol.hpp"
+#include "McpPeer.hpp"
+#include "McpProtocol.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <chrono>
@@ -44,12 +44,12 @@ class McpToolSource {
   // Starts one non-blocking tools/call on the reactor. `arguments_json` must
   // be a JSON object (empty text means "{}"). `timeout` overrides the
   // transport's configured request timeout.
-  [[nodiscard]] virtual McpOperation StartCallTool(
+  [[nodiscard]] virtual pike::AsyncOp StartCallTool(
       std::string_view tool_name, std::string_view arguments_json,
       CallToolCallback on_complete,
       std::optional<std::chrono::milliseconds> timeout = std::nullopt) = 0;
 
-  [[nodiscard]] virtual McpOperation StartListResources(
+  [[nodiscard]] virtual pike::AsyncOp StartListResources(
       std::string_view /*cursor*/, ListResourcesCallback on_complete,
       std::optional<std::chrono::milliseconds> /*timeout*/ = std::nullopt) {
     if (on_complete) {
@@ -62,7 +62,7 @@ class McpToolSource {
     return {};
   }
 
-  [[nodiscard]] virtual McpOperation StartListResourceTemplates(
+  [[nodiscard]] virtual pike::AsyncOp StartListResourceTemplates(
       std::string_view /*cursor*/, ListResourceTemplatesCallback on_complete,
       std::optional<std::chrono::milliseconds> /*timeout*/ = std::nullopt) {
     if (on_complete) {
@@ -75,7 +75,7 @@ class McpToolSource {
     return {};
   }
 
-  [[nodiscard]] virtual McpOperation StartReadResource(
+  [[nodiscard]] virtual pike::AsyncOp StartReadResource(
       std::string_view /*uri*/, ReadResourceCallback on_complete,
       std::optional<std::chrono::milliseconds> /*timeout*/ = std::nullopt) {
     if (on_complete) {
@@ -87,6 +87,45 @@ class McpToolSource {
     }
     return {};
   }
+};
+
+// Shared McpPeer-backed base for transport clients (McpStdioClient and
+// McpHttpClient). Centralizes McpPeer read-only getters and reactor-op
+// forwarding so each transport only implements its lifecycle and exchange seam.
+class McpPeerClientBase : public McpToolSource {
+ public:
+  [[nodiscard]] bool Running() const noexcept override;
+  [[nodiscard]] const std::string& ServerName() const noexcept override;
+  [[nodiscard]] const McpServerInfo& Info() const noexcept;
+  [[nodiscard]] bool HasResources() const noexcept override;
+  [[nodiscard]] const std::string& Instructions() const noexcept override;
+  [[nodiscard]] const std::vector<McpToolDescriptor>& Tools()
+      const noexcept override;
+
+  [[nodiscard]] pike::AsyncOp StartCallTool(
+      std::string_view tool_name, std::string_view arguments_json,
+      CallToolCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
+
+  [[nodiscard]] pike::AsyncOp StartListResources(
+      std::string_view cursor, ListResourcesCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
+
+  [[nodiscard]] pike::AsyncOp StartListResourceTemplates(
+      std::string_view cursor, ListResourceTemplatesCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
+
+  [[nodiscard]] pike::AsyncOp StartReadResource(
+      std::string_view uri, ReadResourceCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
+
+ protected:
+  [[nodiscard]] virtual pike::EventLoop& PeerLoop() const noexcept = 0;
+  [[nodiscard]] virtual McpPeer& Peer() noexcept = 0;
+  [[nodiscard]] virtual const McpPeer& Peer() const noexcept = 0;
+  [[nodiscard]] virtual std::chrono::milliseconds DefaultRequestTimeout()
+      const noexcept = 0;
+  [[nodiscard]] virtual McpExchange MakePeerExchange() = 0;
 };
 
 // Namespace of a server's tools: `mcp__<server>` with non-identifier chars

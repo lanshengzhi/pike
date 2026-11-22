@@ -1,7 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <pike/ai/MockAdapter.hpp>
-#include <pike/session/ConversationHistory.hpp>
+#include "ConversationHistory.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
@@ -728,8 +728,9 @@ TEST_CASE(
                   .exposure = pike::tools::ToolExposure::kDeferred,
                   .start = [](const pike::tools::ToolCallRequest&,
                               pike::tools::DynamicTool::CompletionCallback done)
-                      -> pike::tools::AsyncToolOp {
-                    done(std::string{"order #42"});
+                      -> pike::AsyncOp {
+                    done(
+                        pike::tools::DynamicToolResult{.content = "order #42"});
                     return {};
                   },
               })
@@ -789,8 +790,9 @@ TEST_CASE(
                   .exposure = pike::tools::ToolExposure::kDeferred,
                   .start = [](const pike::tools::ToolCallRequest&,
                               pike::tools::DynamicTool::CompletionCallback done)
-                      -> pike::tools::AsyncToolOp {
-                    done(std::string{"order #42"});
+                      -> pike::AsyncOp {
+                    done(
+                        pike::tools::DynamicToolResult{.content = "order #42"});
                     return {};
                   },
               })

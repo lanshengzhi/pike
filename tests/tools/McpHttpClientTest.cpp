@@ -2,8 +2,8 @@
 
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
-#include "pike/tools/McpHttpClient.hpp"
-#include "pike/tools/McpOAuth.hpp"
+#include "McpHttpClient.hpp"
+#include "McpOAuth.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <chrono>

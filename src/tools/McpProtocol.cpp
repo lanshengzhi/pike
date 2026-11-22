@@ -1,4 +1,4 @@
-#include "pike/tools/McpProtocol.hpp"
+#include "McpProtocol.hpp"
 
 #include <glaze/glaze.hpp>
 

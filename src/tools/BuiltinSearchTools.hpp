@@ -87,21 +87,16 @@ struct LsParams {
 [[nodiscard]] pike::Result<std::string> ExecuteLs(
     const std::string& resolved_dir, std::uint64_t limit);
 
-struct SearchOpHandle {
-  pike::OpId op{0};
-  std::move_only_function<void()> cancel{};
-};
-
 // Starts built-in `grep` asynchronously on the reactor using `rg` (or falls
 // back cleanly to pure C++ search when `rg` is not in PATH).
-[[nodiscard]] SearchOpHandle StartGrep(
+[[nodiscard]] pike::AsyncOp StartGrep(
     pike::EventLoop& loop, pike::ProcDriver& procs, const GrepParams& params,
     const std::string& search_path,
     std::move_only_function<void(pike::Result<std::string>)> on_complete);
 
 // Starts built-in `find` asynchronously on the reactor using `fd` (or falls
 // back cleanly to pure C++ walk when `fd` is not in PATH).
-[[nodiscard]] SearchOpHandle StartFind(
+[[nodiscard]] pike::AsyncOp StartFind(
     pike::EventLoop& loop, pike::ProcDriver& procs, const FindParams& params,
     const std::string& search_path,
     std::move_only_function<void(pike::Result<std::string>)> on_complete);

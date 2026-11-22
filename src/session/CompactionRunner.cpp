@@ -20,7 +20,7 @@ std::move_only_function<void()> StartCompactionCommit(
       .summarizer = std::move(spec.summarizer),
   };
 
-  CompactionOp op = compaction.StartCompact(
+  pike::AsyncOp op = compaction.StartCompact(
       history, adapter,
       [done, reason = std::move(spec.reason),
        will_retry = spec.will_retry_on_success,

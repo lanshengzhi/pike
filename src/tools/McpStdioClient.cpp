@@ -1,7 +1,7 @@
-#include "pike/tools/McpStdioClient.hpp"
+#include "McpStdioClient.hpp"
 
 #include <pike/support/ProcDriver.hpp>
-#include <pike/tools/McpPeer.hpp>
+#include "McpPeer.hpp"
 #include <pike/tools/ToolPipeline.hpp>
 
 #include <algorithm>
@@ -102,11 +102,11 @@ struct McpStdioClient::Impl {
     loop_ref.Complete(op);
   }
 
-  [[nodiscard]] McpOperation StartExchange(std::int64_t id,
-                                           std::string_view method,
-                                           std::string_view frame,
-                                           std::chrono::milliseconds timeout,
-                                           McpExchangeCallback on_complete) {
+  [[nodiscard]] pike::AsyncOp StartExchange(std::int64_t id,
+                                            std::string_view method,
+                                            std::string_view frame,
+                                            std::chrono::milliseconds timeout,
+                                            McpExchangeCallback on_complete) {
     const pike::OpId op = loop.CreateOp();
     auto req = std::make_shared<PendingRequest>();
     req->id = id;
@@ -132,7 +132,7 @@ struct McpStdioClient::Impl {
     AppendOutbound(frame);
     FlushOutbound();
 
-    return McpOperation{
+    return pike::AsyncOp{
         .op = op,
         .cancel =
             [this, alive_ref, req]() {
@@ -155,8 +155,8 @@ struct McpStdioClient::Impl {
     };
   }
 
-  [[nodiscard]] McpOperation StartNotify(std::string_view frame,
-                                         McpNotifyCallback on_complete) {
+  [[nodiscard]] pike::AsyncOp StartNotify(std::string_view frame,
+                                          McpNotifyCallback on_complete) {
     AppendOutbound(frame);
     FlushOutbound();
     if (peer.Ended()) {
@@ -364,16 +364,17 @@ struct McpStdioClient::Impl {
     }
   }
 
-  [[nodiscard]] McpOperation Start(McpServerConfig new_config,
-                                   StartCallback on_complete) {
-    const pike::OpId op = loop.CreateOp();
-    auto finish_now = [this, op, &on_complete](McpResult<void> result) {
+  [[nodiscard]] pike::AsyncOp Start(McpServerConfig new_config,
+                                    StartCallback on_complete) {
+    pike::EventLoop& loop_ref = loop;
+    const pike::OpId op = loop_ref.CreateOp();
+    auto finish_now = [&loop_ref, op, &on_complete](McpResult<void> result) {
       StartCallback cb = std::move(on_complete);
       if (cb) {
         cb(std::move(result));
       }
-      loop.Complete(op);
-      return McpOperation{.op = op};
+      loop_ref.Complete(op);
+      return pike::AsyncOp{.op = op};
     };
 
     if (server_op != 0 || peer.Running()) {
@@ -455,7 +456,7 @@ struct McpStdioClient::Impl {
       std::shared_ptr<bool> alive{};
       pike::OpId op{0};
       StartCallback on_complete{};
-      McpOperation active{};
+      pike::AsyncOp active{};
       bool done{false};
 
       void Finish(McpResult<void> result) {
@@ -484,7 +485,7 @@ struct McpStdioClient::Impl {
 
   // Helper to keep Start clean without touching lambda captures.
   template <typename StartStatePtr>
-  McpOperation StartHandshakeAndDiscover(pike::OpId op, StartStatePtr state) {
+  pike::AsyncOp StartHandshakeAndDiscover(pike::OpId op, StartStatePtr state) {
     state->active = peer.StartInitializeHandshake(
         MakeExchange(), MakeNotify(), config.initialize_timeout,
         [this, state](McpResult<void> handshake) {
@@ -511,7 +512,7 @@ struct McpStdioClient::Impl {
               });
         });
 
-    return McpOperation{
+    return pike::AsyncOp{
         .op = op,
         .cancel =
             [state]() {
@@ -589,111 +590,32 @@ McpStdioClient::McpStdioClient(pike::EventLoop& loop)
 
 McpStdioClient::~McpStdioClient() = default;
 
-McpOperation McpStdioClient::Start(McpServerConfig config,
-                                   StartCallback on_complete) {
+pike::AsyncOp McpStdioClient::Start(McpServerConfig config,
+                                    StartCallback on_complete) {
   return impl_->Start(std::move(config), std::move(on_complete));
-}
-
-bool McpStdioClient::Running() const noexcept { return impl_->peer.Running(); }
-
-const std::string& McpStdioClient::ServerName() const noexcept {
-  return impl_->peer.ServerName();
-}
-
-const McpServerInfo& McpStdioClient::Info() const noexcept {
-  return impl_->peer.Info();
-}
-
-bool McpStdioClient::HasResources() const noexcept {
-  return impl_->peer.HasResources();
-}
-
-const std::string& McpStdioClient::Instructions() const noexcept {
-  return impl_->peer.Instructions();
-}
-
-const std::vector<McpToolDescriptor>& McpStdioClient::Tools() const noexcept {
-  return impl_->peer.Tools();
 }
 
 const std::vector<std::string>& McpStdioClient::StderrLines() const noexcept {
   return impl_->stderr_lines;
 }
 
-McpOperation McpStdioClient::StartCallTool(
-    std::string_view tool_name, std::string_view arguments_json,
-    CallToolCallback on_complete,
-    std::optional<std::chrono::milliseconds> timeout) {
-  Impl& impl = *impl_;
-  const pike::OpId op = impl.loop.CreateOp();
-  auto inner = impl.peer.StartCallTool(
-      tool_name, arguments_json, timeout.value_or(impl.config.request_timeout),
-      impl.MakeExchange(),
-      [&loop = impl.loop, op,
-       cb = std::move(on_complete)](McpResult<McpCallResult> result) mutable {
-        if (cb) {
-          cb(std::move(result));
-        }
-        loop.Complete(op);
-      });
-  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
-}
-
-McpOperation McpStdioClient::StartListResources(
-    std::string_view cursor, ListResourcesCallback on_complete,
-    std::optional<std::chrono::milliseconds> timeout) {
-  Impl& impl = *impl_;
-  const pike::OpId op = impl.loop.CreateOp();
-  auto inner = impl.peer.StartListResources(
-      cursor, timeout.value_or(impl.config.request_timeout),
-      impl.MakeExchange(),
-      [&loop = impl.loop, op, cb = std::move(on_complete)](
-          McpResult<McpResourcesPage> result) mutable {
-        if (cb) {
-          cb(std::move(result));
-        }
-        loop.Complete(op);
-      });
-  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
-}
-
-McpOperation McpStdioClient::StartListResourceTemplates(
-    std::string_view cursor, ListResourceTemplatesCallback on_complete,
-    std::optional<std::chrono::milliseconds> timeout) {
-  Impl& impl = *impl_;
-  const pike::OpId op = impl.loop.CreateOp();
-  auto inner = impl.peer.StartListResourceTemplates(
-      cursor, timeout.value_or(impl.config.request_timeout),
-      impl.MakeExchange(),
-      [&loop = impl.loop, op, cb = std::move(on_complete)](
-          McpResult<McpResourceTemplatesPage> result) mutable {
-        if (cb) {
-          cb(std::move(result));
-        }
-        loop.Complete(op);
-      });
-  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
-}
-
-McpOperation McpStdioClient::StartReadResource(
-    std::string_view uri, ReadResourceCallback on_complete,
-    std::optional<std::chrono::milliseconds> timeout) {
-  Impl& impl = *impl_;
-  const pike::OpId op = impl.loop.CreateOp();
-  auto inner = impl.peer.StartReadResource(
-      uri, timeout.value_or(impl.config.request_timeout), impl.MakeExchange(),
-      [&loop = impl.loop, op, cb = std::move(on_complete)](
-          McpResult<McpReadResourceResult>&& result) mutable {
-        if (cb) {
-          cb(std::move(result));
-        }
-        loop.Complete(op);
-      });
-  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
-}
-
 void McpStdioClient::Stop(std::chrono::milliseconds grace) {
   impl_->Stop(grace);
 }
+
+pike::EventLoop& McpStdioClient::PeerLoop() const noexcept {
+  return impl_->loop;
+}
+
+McpPeer& McpStdioClient::Peer() noexcept { return impl_->peer; }
+
+const McpPeer& McpStdioClient::Peer() const noexcept { return impl_->peer; }
+
+std::chrono::milliseconds McpStdioClient::DefaultRequestTimeout()
+    const noexcept {
+  return impl_->config.request_timeout;
+}
+
+McpExchange McpStdioClient::MakePeerExchange() { return impl_->MakeExchange(); }
 
 }  // namespace pike::tools

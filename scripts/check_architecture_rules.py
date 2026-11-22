@@ -150,6 +150,7 @@ LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
 }
 
 FRONTEND_ALLOWED_SESSION_HEADERS = frozenset({
+    'pike/session/CompactionConfig.hpp',
     'pike/session/ConversationRecord.hpp',
     'pike/session/PromptQueue.hpp',
     'pike/session/ReadModel.hpp',

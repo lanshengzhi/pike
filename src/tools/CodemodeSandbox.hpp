@@ -1,8 +1,8 @@
 #pragma once
 
-#include "pike/ai/ModelInfo.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -46,37 +46,11 @@ struct CodemodeHostCall {
   std::string arguments{};
 };
 
-// Normalized result of one host-tool invocation. When `has_structured_json` is
-// true (for tools declaring an output schema such as `read` image blocks,
-// `bash`, MCP tools, and resource tools), the guest promise resolves to the
-// parsed JSON value even when `success` is false (matching pi's toScriptValue).
-// Otherwise failures reject with an Error carrying `message`, `code`, and
-// `content`.
-struct CodemodeHostOutcome {
-  bool success{false};
-  std::string content{};
-  std::string structured_json{};
-  bool has_structured_json{false};
-  pike::Error error{};
-};
-
-// Handle for one asynchronous host invocation started on the reactor.
-// `cancel` (when set) stops the in-flight work; implementations may report the
-// cancellation through the completion callback later. Completion callbacks
-// must run on the reactor thread and must be safe to call after the sandbox
-// run has already returned (for example after a timeout cancel).
-struct CodemodeHostOperation {
-  pike::OpId op{0};
-  std::move_only_function<void()> cancel{};
-};
-
-using CodemodeHostCallback = std::move_only_function<void(CodemodeHostOutcome)>;
-
 // Starts an asynchronous host call on the reactor. The invoker must invoke
 // `complete` exactly once, possibly synchronously, when the call resolves.
 // The returned operation identifies the reactor op for nested pumping.
-using CodemodeHostInvoker = std::function<CodemodeHostOperation(
-    const CodemodeHostCall&, CodemodeHostCallback)>;
+using CodemodeHostInvoker =
+    std::function<pike::AsyncOp(const CodemodeHostCall&, CodemodeHostCallback)>;
 
 // Tool metadata exposed inside the sandbox (`tools.*`, `ALL_TOOLS`,
 // `searchTools()`, `describeTool()`, `describeNamespace()`).
@@ -91,22 +65,6 @@ struct CodemodeToolDescriptor {
   std::string namespace_instructions{};
   std::vector<std::string> namespace_aliases{};
   bool has_output_schema{false};
-};
-
-// Optional host bridge for `models.*` inside Codemode scripts when the local
-// Model Gateway advertises classifier or image-generation models.
-struct CodemodeModelBridge {
-  std::vector<pike::ai::ModelInfo> models{};
-  // Async `models.classify(model, context)` -> JSON string result.
-  std::function<CodemodeHostOperation(
-      std::string_view provider, std::string_view model_id,
-      std::string_view context_json, CodemodeHostCallback on_complete)>
-      classify{};
-  // Async `models.generateImages(model, context)` -> JSON string result.
-  std::function<CodemodeHostOperation(
-      std::string_view provider, std::string_view model_id,
-      std::string_view context_json, CodemodeHostCallback on_complete)>
-      generate_images{};
 };
 
 struct CodemodeOutputItem {

@@ -5,11 +5,11 @@
 #include "pike/support/Result.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
-#include "pike/tools/McpHttpClient.hpp"
-#include "pike/tools/McpOAuth.hpp"
-#include "pike/tools/McpPeer.hpp"
-#include "pike/tools/McpStdioClient.hpp"
-#include "pike/tools/McpToolSource.hpp"
+#include "McpHttpClient.hpp"
+#include "McpOAuth.hpp"
+#include "McpPeer.hpp"
+#include "McpStdioClient.hpp"
+#include "McpToolSource.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <chrono>
@@ -109,7 +109,10 @@ inline pike::Result<pike::tools::McpHost> StartMcpHostSync(
       [&result](pike::Result<pike::tools::McpHost> res) {
         result = std::move(res);
       },
-      shared_http, std::move(on_oauth));
+      pike::tools::McpHost::StartOptions{
+          .shared_http = shared_http,
+          .on_oauth = std::move(on_oauth),
+      });
   if (!result.has_value()) {
     (void)loop.RunUntil(op.op, pike::EventLoop::Now() + timeout);
   }

@@ -2,9 +2,9 @@
 
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
-#include "pike/session/ContextCompiler.hpp"
-#include "pike/session/ConversationHistory.hpp"
-#include "pike/session/JournalWriter.hpp"
+#include "ContextCompiler.hpp"
+#include "ConversationHistory.hpp"
+#include "JournalWriter.hpp"
 #include "TempSessionDb.hpp"
 
 #include <absl/container/inlined_vector.h>

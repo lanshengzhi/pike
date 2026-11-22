@@ -4,8 +4,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/tools/McpConfig.hpp"
-#include "pike/tools/McpHttpClient.hpp"
-#include "pike/tools/McpOAuth.hpp"
+#include "pike/tools/McpHost.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -411,27 +410,31 @@ int CmdLogin(std::span<const std::string_view> args, std::string_view cwd,
     EmitErr(pike::FormatError(http.error()), err);
     return 1;
   }
-  pike::tools::McpHttpClient client(
-      loop, *http, [name, out](std::string_view url) {
+  std::optional<pike::Status> result;
+  pike::AsyncOp op = pike::tools::McpHost::StartAuthenticateHttpServer(
+      loop, *http, found->http,
+      [&result](pike::Status r) { result = std::move(r); },
+      [name, out](std::string_view url) {
         EmitOut("Open this URL to authorize MCP server '" + name + "':\n" +
                     std::string{url},
                 out);
       });
-  std::optional<pike::tools::McpResult<void>> result;
-  auto op = client.Start(
-      found->http,
-      [&result](pike::tools::McpResult<void> r) { result = std::move(r); });
   if (!result.has_value()) {
-    (void)loop.RunUntil(op.op,
-                        pike::EventLoop::Now() + std::chrono::minutes{6});
+    const pike::Status pumped =
+        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::minutes{6});
+    if (!pumped.has_value()) {
+      op.Cancel();
+      EmitErr(pike::FormatError(pumped.error()), err);
+      return 1;
+    }
   }
   if (!result.has_value() || !result->has_value()) {
-    EmitErr(result.has_value() ? pike::FormatError(result->error().ToError())
-                               : "Error: OAuth login timed out",
+    op.Cancel();
+    EmitErr(result.has_value() ? pike::FormatError(result->error())
+                               : "Error: OAuth login completed without result",
             err);
     return 1;
   }
-  client.Stop();
   EmitOut("Authenticated MCP server '" + name + "'.", out);
   return 0;
 }
@@ -472,8 +475,8 @@ int CmdLogout(std::span<const std::string_view> args, std::string_view cwd,
   if (cred_path.empty() && !agent_dir.empty()) {
     cred_path = pike::config::McpCredentialsPath(agent_dir);
   }
-  auto removed = pike::tools::McpOAuthSession::RemoveCredential(found->http.url,
-                                                                cred_path);
+  auto removed =
+      pike::tools::McpHost::RemoveOAuthCredential(found->http.url, cred_path);
   if (!removed.has_value()) {
     EmitErr(pike::FormatError(removed.error()), err);
     return 1;

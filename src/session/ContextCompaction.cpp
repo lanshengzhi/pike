@@ -1,4 +1,4 @@
-#include "pike/session/ContextCompaction.hpp"
+#include "ContextCompaction.hpp"
 
 #include "ContextWindow.hpp"
 #include "pike/ai/InferenceRequest.hpp"
@@ -452,7 +452,7 @@ ContextCompaction::ContextCompaction(CompactionConfig config)
   }
 }
 
-CompactionOp ContextCompaction::StartCompact(
+pike::AsyncOp ContextCompaction::StartCompact(
     const ConversationHistory& history, pike::ai::ProviderAdapter& adapter,
     CompactionCallback on_complete, const CompactionRequest& request) const {
   const std::vector<detail::LineageEntry> entries =
@@ -540,7 +540,7 @@ CompactionOp ContextCompaction::StartCompact(
   }
 
   const pike::OpId op = *started;
-  return CompactionOp{
+  return pike::AsyncOp{
       .op = op,
       .cancel =
           [&adapter, op, state]() {

@@ -1,11 +1,11 @@
 #pragma once
 
+#include "ContextCompaction.hpp"
+#include "ConversationHistory.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
-#include "pike/session/ContextCompaction.hpp"
-#include "pike/session/ConversationHistory.hpp"
+#include "pike/session/CompactionConfig.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
-#include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/Result.hpp"
 
 #include <functional>

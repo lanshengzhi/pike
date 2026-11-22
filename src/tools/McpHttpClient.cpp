@@ -1,7 +1,7 @@
-#include "pike/tools/McpHttpClient.hpp"
+#include "McpHttpClient.hpp"
 
 #include "pike/ai/SseParser.hpp"
-#include "pike/tools/McpPeer.hpp"
+#include "McpPeer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -72,7 +72,7 @@ struct McpHttpClient::Impl {
     bool with_protocol_version{false};
     bool auth_retried{false};
     bool done{false};
-    McpOperation active{};
+    pike::AsyncOp active{};
     PostCallback on_complete{};
 
     void Finish(McpResult<pike::HttpResponse> result) {
@@ -162,7 +162,7 @@ struct McpHttpClient::Impl {
     }
   };
 
-  [[nodiscard]] McpOperation StartPostWithAuthRetry(
+  [[nodiscard]] pike::AsyncOp StartPostWithAuthRetry(
       std::string body, std::chrono::milliseconds timeout, bool with_session,
       bool with_protocol_version, PostCallback on_complete) {
     auto state = std::make_shared<AuthPostState>();
@@ -175,7 +175,7 @@ struct McpHttpClient::Impl {
     state->on_complete = std::move(on_complete);
     state->RunAttempt();
 
-    return McpOperation{
+    return pike::AsyncOp{
         .op = state->active.op,
         .cancel =
             [state]() {
@@ -193,11 +193,12 @@ struct McpHttpClient::Impl {
     };
   }
 
-  [[nodiscard]] McpOperation StartExchange(std::int64_t id, McpRequestKind kind,
-                                           std::string_view method,
-                                           std::string_view frame,
-                                           std::chrono::milliseconds timeout,
-                                           McpExchangeCallback on_complete) {
+  [[nodiscard]] pike::AsyncOp StartExchange(std::int64_t id,
+                                            McpRequestKind kind,
+                                            std::string_view method,
+                                            std::string_view frame,
+                                            std::chrono::milliseconds timeout,
+                                            McpExchangeCallback on_complete) {
     struct ExchangeState : std::enable_shared_from_this<ExchangeState> {
       Impl* impl{nullptr};
       std::shared_ptr<bool> alive{};
@@ -208,7 +209,7 @@ struct McpHttpClient::Impl {
       std::chrono::milliseconds timeout{};
       bool session_retried{false};
       bool done{false};
-      McpOperation active{};
+      pike::AsyncOp active{};
       McpExchangeCallback on_complete{};
 
       void Finish(McpResult<McpIncoming> result) {
@@ -287,7 +288,7 @@ struct McpHttpClient::Impl {
     state->on_complete = std::move(on_complete);
     state->RunAttempt();
 
-    return McpOperation{
+    return pike::AsyncOp{
         .op = state->active.op,
         .cancel =
             [state]() {
@@ -314,8 +315,8 @@ struct McpHttpClient::Impl {
     };
   }
 
-  [[nodiscard]] McpOperation StartNotify(std::string_view frame,
-                                         McpNotifyCallback on_complete) {
+  [[nodiscard]] pike::AsyncOp StartNotify(std::string_view frame,
+                                          McpNotifyCallback on_complete) {
     return StartPostWithAuthRetry(
         std::string{frame}, config.request_timeout, true, true,
         [this, cb = std::move(on_complete)](
@@ -373,7 +374,7 @@ struct McpHttpClient::Impl {
     return peer.Error(kind, error.message);
   }
 
-  [[nodiscard]] McpOperation StartPost(
+  [[nodiscard]] pike::AsyncOp StartPost(
       std::string_view body, std::chrono::milliseconds timeout,
       bool with_session, bool with_protocol_version,
       std::string_view authorization_header,
@@ -447,7 +448,7 @@ struct McpHttpClient::Impl {
     }
     const pike::OpId op = *started;
     const std::shared_ptr<bool> alive_ref = alive;
-    return McpOperation{
+    return pike::AsyncOp{
         .op = op,
         .cancel =
             [this, alive_ref, op]() {
@@ -591,7 +592,7 @@ struct McpHttpClient::Impl {
     std::shared_ptr<bool> alive{};
     pike::OpId op{0};
     StartCallback on_complete{};
-    McpOperation active{};
+    pike::AsyncOp active{};
     bool done{false};
 
     void Finish(McpResult<void> result) {
@@ -600,12 +601,13 @@ struct McpHttpClient::Impl {
       }
       done = true;
       active = {};
+      pike::EventLoop* loop_ptr = *alive ? &impl->loop : nullptr;
       StartCallback cb = std::move(on_complete);
       if (cb) {
         cb(std::move(result));
       }
-      if (*alive) {
-        impl->loop.Complete(op);
+      if (loop_ptr != nullptr) {
+        loop_ptr->Complete(op);
       }
     }
 
@@ -674,16 +676,17 @@ struct McpHttpClient::Impl {
     return {};
   }
 
-  [[nodiscard]] McpOperation Start(McpHttpServerConfig server_config,
-                                   StartCallback on_complete) {
-    const pike::OpId op = loop.CreateOp();
-    auto finish_now = [this, op, &on_complete](McpResult<void> result) {
+  [[nodiscard]] pike::AsyncOp Start(McpHttpServerConfig server_config,
+                                    StartCallback on_complete) {
+    pike::EventLoop& loop_ref = loop;
+    const pike::OpId op = loop_ref.CreateOp();
+    auto finish_now = [&loop_ref, op, &on_complete](McpResult<void> result) {
       StartCallback cb = std::move(on_complete);
       if (cb) {
         cb(std::move(result));
       }
-      loop.Complete(op);
-      return McpOperation{.op = op};
+      loop_ref.Complete(op);
+      return pike::AsyncOp{.op = op};
     };
 
     if (auto valid = ValidateStartConfig(server_config); !valid.has_value()) {
@@ -721,7 +724,7 @@ struct McpHttpClient::Impl {
       state->RunHandshake();
     }
 
-    return McpOperation{
+    return pike::AsyncOp{
         .op = op,
         .cancel =
             [state]() {
@@ -773,109 +776,30 @@ McpHttpClient::~McpHttpClient() {
   }
 }
 
-McpOperation McpHttpClient::Start(McpHttpServerConfig config,
-                                  StartCallback on_complete) {
+pike::AsyncOp McpHttpClient::Start(McpHttpServerConfig config,
+                                   StartCallback on_complete) {
   return impl_->Start(std::move(config), std::move(on_complete));
-}
-
-bool McpHttpClient::Running() const noexcept { return impl_->peer.Running(); }
-
-const std::string& McpHttpClient::ServerName() const noexcept {
-  return impl_->peer.ServerName();
-}
-
-const McpServerInfo& McpHttpClient::Info() const noexcept {
-  return impl_->peer.Info();
-}
-
-bool McpHttpClient::HasResources() const noexcept {
-  return impl_->peer.HasResources();
-}
-
-const std::string& McpHttpClient::Instructions() const noexcept {
-  return impl_->peer.Instructions();
-}
-
-const std::vector<McpToolDescriptor>& McpHttpClient::Tools() const noexcept {
-  return impl_->peer.Tools();
 }
 
 const std::string& McpHttpClient::SessionId() const noexcept {
   return impl_->session_id;
 }
 
-McpOperation McpHttpClient::StartCallTool(
-    std::string_view tool_name, std::string_view arguments_json,
-    CallToolCallback on_complete,
-    std::optional<std::chrono::milliseconds> timeout) {
-  Impl& impl = *impl_;
-  const pike::OpId op = impl.loop.CreateOp();
-  auto inner = impl.peer.StartCallTool(
-      tool_name, arguments_json, timeout.value_or(impl.config.request_timeout),
-      impl.MakeExchange(),
-      [&loop = impl.loop, op,
-       cb = std::move(on_complete)](McpResult<McpCallResult> result) mutable {
-        if (cb) {
-          cb(std::move(result));
-        }
-        loop.Complete(op);
-      });
-  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
-}
-
-McpOperation McpHttpClient::StartListResources(
-    std::string_view cursor, ListResourcesCallback on_complete,
-    std::optional<std::chrono::milliseconds> timeout) {
-  Impl& impl = *impl_;
-  const pike::OpId op = impl.loop.CreateOp();
-  auto inner = impl.peer.StartListResources(
-      cursor, timeout.value_or(impl.config.request_timeout),
-      impl.MakeExchange(),
-      [&loop = impl.loop, op, cb = std::move(on_complete)](
-          McpResult<McpResourcesPage> result) mutable {
-        if (cb) {
-          cb(std::move(result));
-        }
-        loop.Complete(op);
-      });
-  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
-}
-
-McpOperation McpHttpClient::StartListResourceTemplates(
-    std::string_view cursor, ListResourceTemplatesCallback on_complete,
-    std::optional<std::chrono::milliseconds> timeout) {
-  Impl& impl = *impl_;
-  const pike::OpId op = impl.loop.CreateOp();
-  auto inner = impl.peer.StartListResourceTemplates(
-      cursor, timeout.value_or(impl.config.request_timeout),
-      impl.MakeExchange(),
-      [&loop = impl.loop, op, cb = std::move(on_complete)](
-          McpResult<McpResourceTemplatesPage> result) mutable {
-        if (cb) {
-          cb(std::move(result));
-        }
-        loop.Complete(op);
-      });
-  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
-}
-
-McpOperation McpHttpClient::StartReadResource(
-    std::string_view uri, ReadResourceCallback on_complete,
-    std::optional<std::chrono::milliseconds> timeout) {
-  Impl& impl = *impl_;
-  const pike::OpId op = impl.loop.CreateOp();
-  auto inner = impl.peer.StartReadResource(
-      uri, timeout.value_or(impl.config.request_timeout), impl.MakeExchange(),
-      [&loop = impl.loop, op, cb = std::move(on_complete)](
-          McpResult<McpReadResourceResult>&& result) mutable {
-        if (cb) {
-          cb(std::move(result));
-        }
-        loop.Complete(op);
-      });
-  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
-}
-
 void McpHttpClient::Stop() { impl_->Stop(); }
+
+pike::EventLoop& McpHttpClient::PeerLoop() const noexcept {
+  return impl_->loop;
+}
+
+McpPeer& McpHttpClient::Peer() noexcept { return impl_->peer; }
+
+const McpPeer& McpHttpClient::Peer() const noexcept { return impl_->peer; }
+
+std::chrono::milliseconds McpHttpClient::DefaultRequestTimeout()
+    const noexcept {
+  return impl_->config.request_timeout;
+}
+
+McpExchange McpHttpClient::MakePeerExchange() { return impl_->MakeExchange(); }
 
 }  // namespace pike::tools

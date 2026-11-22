@@ -42,6 +42,20 @@ struct SessionSnapshot {
   std::vector<StoredRecord> records{};
 };
 
+// Stateless file load & export helpers (no JournalWriter instance needed).
+[[nodiscard]] Result<SessionSnapshot> LoadSessionFile(
+    std::string_view file_path, std::string_view cwd = {});
+
+[[nodiscard]] Result<std::string> ExportBranchToJsonl(
+    const SessionHeader& header,
+    const std::vector<HistoryEntry>& branch_entries, std::string_view cwd = {},
+    std::string_view output_path = {});
+
+[[nodiscard]] Result<std::string> ExportSessionToHtml(
+    const SessionHeader& header, const std::vector<HistoryEntry>& all_entries,
+    std::string_view leaf_id, std::string_view system_prompt = {},
+    std::string_view cwd = {}, std::string_view output_path = {});
+
 // Single-ordered pi JSONL v3 persistence sink (GLOSSARY.md "Journal Writer",
 // ADR-0009). Sessions persist to
 // `<session-dir>/<timestamp>_<session-id>.jsonl` with lazy file creation (no
@@ -86,10 +100,6 @@ class JournalWriter {
       std::string_view session_id, std::string_view parent_record_id,
       const ConversationRecord& record, std::string_view explicit_id = {},
       std::string_view timestamp_override = {});
-
-  // Validates that `record_id` exists in `session_id` (empty resets to root).
-  [[nodiscard]] Status SetActiveCursor(std::string_view session_id,
-                                       std::string_view record_id);
 
   [[nodiscard]] Result<std::vector<SessionSummary>> ListSessions() const;
   [[nodiscard]] Result<SessionSnapshot> LoadSession(
@@ -146,7 +156,6 @@ class JournalWriter {
       const std::vector<StoredRecord>& records, bool flushed);
 
   [[nodiscard]] std::string_view session_dir() const noexcept;
-  [[nodiscard]] std::string_view path() const noexcept;
   [[nodiscard]] std::string_view cwd() const noexcept;
   [[nodiscard]] bool is_persisted() const noexcept;
   [[nodiscard]] std::string SessionFileFor(std::string_view session_id) const;

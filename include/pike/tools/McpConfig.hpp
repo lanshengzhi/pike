@@ -1,10 +1,10 @@
 #pragma once
 
 #include "pike/support/Result.hpp"
-#include "pike/tools/McpHttpClient.hpp"
-#include "pike/tools/McpStdioClient.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -14,11 +14,68 @@
 
 namespace pike::tools {
 
+inline constexpr std::size_t kDefaultMaxMcpFrameBytes = 4u << 20;
+
 // Transport selected for one configured MCP server.
 enum class McpTransport : std::uint8_t { kStdio = 0, kHttp };
 
 // Where an MCP server definition originated.
 enum class McpConfigScope : std::uint8_t { kUser = 0, kProject, kExplicit };
+
+// OAuth 2.0 authorization parameters for one MCP server's resource
+// authorization flow (RFC 8252 loopback redirect + RFC 7636 PKCE S256).
+struct McpOAuthConfig {
+  std::string client_id{};
+  std::string client_secret{};
+  std::string authorization_endpoint{};
+  std::string token_endpoint{};
+  std::string scope{};
+  // RFC 8707 resource indicator; empty borrows the MCP server URL.
+  std::string resource{};
+  std::optional<std::uint16_t> callback_port{};
+  std::string callback_url{};
+  std::string client_name{};
+  std::string client_registration{};
+  std::string auth_server_metadata_url{};
+  // How long the loopback listener waits for the browser redirect.
+  std::chrono::milliseconds authorize_timeout{300000};
+  std::chrono::milliseconds token_timeout{30000};
+};
+
+// Configuration for one MCP server launched over stdio. The name scopes its
+// discovered tools as mcp__<name>__<tool>.
+struct McpServerConfig {
+  std::string name{};  // [A-Za-z0-9_-]{1,64}
+  std::vector<std::string>
+      argv{};  // Command + args; exec'd directly, no shell.
+  std::vector<std::pair<std::string, std::string>> env{};
+  std::string cwd{};
+  std::chrono::milliseconds initialize_timeout{10000};
+  std::chrono::milliseconds request_timeout{60000};
+  std::size_t max_frame_bytes{kDefaultMaxMcpFrameBytes};
+  // Rolling cap on captured stderr diagnostics (oldest lines are dropped).
+  std::size_t max_stderr_bytes{64u << 10};
+  // Opt-in client->server transport recording (JSONL, one line per framed
+  // message; see McpStdioRecorder). Empty (the default) disables recording
+  // entirely: no file is opened and the seam costs one branch per frame.
+  std::string record_path{};
+};
+
+// One MCP server reached over the Streamable-HTTP transport. `name` scopes
+// its discovered tools as mcp__<name>__<tool>; `url` is the single MCP
+// endpoint. OAuth is optional; when configured, the client stores credentials
+// by server URL and runs the RFC 8252 loopback flow on demand.
+struct McpHttpServerConfig {
+  std::string name{};  // [A-Za-z0-9_-]{1,64}
+  std::string url{};   // http(s)://...
+  std::vector<std::pair<std::string, std::string>> headers{};
+  std::chrono::milliseconds initialize_timeout{10000};
+  std::chrono::milliseconds request_timeout{60000};
+  std::size_t max_response_bytes{4u << 20};
+  std::optional<McpOAuthConfig> oauth{};
+  // empty uses the McpOAuthSession default store path.
+  std::string credential_store_path{};
+};
 
 // Parses a ToolExposure string ("codemode", "codemode-deferred", "deferred",
 // "direct", "hidden").

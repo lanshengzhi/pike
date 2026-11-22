@@ -1,38 +1,16 @@
 #pragma once
 
+#include "McpPeer.hpp"
+#include "McpProtocol.hpp"
 #include "pike/support/EventLoop.hpp"
-#include "pike/tools/McpPeer.hpp"
-#include "pike/tools/McpProtocol.hpp"
+#include "pike/tools/McpConfig.hpp"
 
-#include <chrono>
-#include <cstdint>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 
 namespace pike::tools {
-
-// OAuth 2.0 authorization parameters for one MCP server's resource
-// authorization flow (RFC 8252 loopback redirect + RFC 7636 PKCE S256).
-struct McpOAuthConfig {
-  std::string client_id{};
-  std::string client_secret{};
-  std::string authorization_endpoint{};
-  std::string token_endpoint{};
-  std::string scope{};
-  // RFC 8707 resource indicator; empty borrows the MCP server URL.
-  std::string resource{};
-  std::optional<std::uint16_t> callback_port{};
-  std::string callback_url{};
-  std::string client_name{};
-  std::string client_registration{};
-  std::string auth_server_metadata_url{};
-  // How long the loopback listener waits for the browser redirect.
-  std::chrono::milliseconds authorize_timeout{300000};
-  std::chrono::milliseconds token_timeout{30000};
-};
 
 // Deep OAuth 2.0 session for one MCP Streamable-HTTP server.
 //
@@ -62,7 +40,7 @@ class McpOAuthSession {
   using BearerCallback = std::move_only_function<void(McpResult<std::string>)>;
   using RecoverCallback = std::move_only_function<void(McpResult<void>)>;
 
-  [[nodiscard]] static McpOperation StartOpen(
+  [[nodiscard]] static pike::AsyncOp StartOpen(
       pike::EventLoop& loop, std::string server_name, std::string server_url,
       McpOAuthConfig config, OpenCallback on_complete,
       std::string credential_store_path = {},
@@ -77,7 +55,7 @@ class McpOAuthSession {
   // Refreshes the active credential if it is inside the refresh skew window,
   // then delivers the formatted `Authorization` header value (`Bearer ...`), or
   // an empty string when no token is held yet.
-  [[nodiscard]] McpOperation StartPrepareBearerHeader(
+  [[nodiscard]] pike::AsyncOp StartPrepareBearerHeader(
       BearerCallback on_complete);
 
   // Returns the currently held `Authorization` header value without performing
@@ -88,7 +66,7 @@ class McpOAuthSession {
   // when present, or runs one RFC 8252 loopback + PKCE S256 authorization-code
   // flow otherwise, persists the updated credential, and invokes `on_complete`
   // so the caller may retry once.
-  [[nodiscard]] McpOperation StartRecoverFromUnauthorized(
+  [[nodiscard]] pike::AsyncOp StartRecoverFromUnauthorized(
       RecoverCallback on_complete);
 
   // Builds a structured kAuthRequired error carrying the configured

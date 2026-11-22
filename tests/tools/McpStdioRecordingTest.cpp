@@ -11,9 +11,9 @@
 #include <doctest/doctest.h>
 
 #include <pike/support/EventLoop.hpp>
-#include <pike/tools/McpProtocol.hpp>
-#include <pike/tools/McpStdioClient.hpp>
-#include <pike/tools/McpStdioRecorder.hpp>
+#include "McpProtocol.hpp"
+#include "McpStdioClient.hpp"
+#include "McpStdioRecorder.hpp"
 
 #include "ToolsTestHelpers.hpp"
 

@@ -2,7 +2,7 @@
 
 #include "BuiltinSearchTools.hpp"
 #include "ToolSearchRanker.hpp"
-#include "pike/tools/CodemodeSandbox.hpp"
+#include "CodemodeSandbox.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cstddef>
@@ -82,20 +82,6 @@ struct CodemodeArgs {
 using ValidatedArgs =
     std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, GrepParams,
                  FindParams, LsParams, ToolSearchArgs, CodemodeArgs>;
-
-struct DynamicEntry {
-  pike::ai::ToolSchema schema{};
-  ToolExposure exposure{ToolExposure::kDirect};
-  std::optional<ToolNamespace> tool_namespace{};
-  bool read_only{false};
-  std::optional<std::string> output_schema_json{};
-  std::function<AsyncToolOp(const ToolCallRequest&,
-                            DynamicTool::CompletionCallback)>
-      start{};
-  std::function<AsyncToolOp(const ToolCallRequest&,
-                            DynamicTool::RichCompletionCallback)>
-      start_rich{};
-};
 
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
 [[nodiscard]] std::span<const std::string_view>

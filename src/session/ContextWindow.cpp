@@ -1,6 +1,6 @@
 #include "ContextWindow.hpp"
 
-#include "pike/session/ConversationHistory.hpp"
+#include "ConversationHistory.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 
 #include <algorithm>

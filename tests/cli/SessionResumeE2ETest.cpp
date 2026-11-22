@@ -4,8 +4,8 @@
 
 #include "../session/TempSessionDb.hpp"
 #include "PikeE2ERunner.hpp"
-#include "pike/session/ConversationHistory.hpp"
-#include "pike/session/JournalWriter.hpp"
+#include "ConversationHistory.hpp"
+#include "JournalWriter.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
 #include <cstdio>

@@ -1,7 +1,7 @@
 #pragma once
 
+#include "JournalWriter.hpp"
 #include "pike/session/ConversationRecord.hpp"
-#include "pike/session/JournalWriter.hpp"
 #include "pike/support/Result.hpp"
 
 #include <absl/container/inlined_vector.h>

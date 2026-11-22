@@ -1,10 +1,10 @@
-#include "pike/session/JournalWriter.hpp"
+#include "JournalWriter.hpp"
 
 #include "GeneratedId.hpp"
 #include "JournalCodec.hpp"
 #include "JournalInternal.hpp"
 #include "SessionHtmlExport.hpp"
-#include "pike/session/ConversationHistory.hpp"
+#include "ConversationHistory.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -474,37 +474,6 @@ Result<std::string> JournalWriter::Append(std::string_view session_id,
   return id;
 }
 
-Status JournalWriter::SetActiveCursor(std::string_view session_id,
-                                      std::string_view record_id) {
-  if (session_id.empty()) {
-    return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
-  }
-  Impl::TrackedSession* tracked = impl_->FindTracked(session_id);
-  if (tracked == nullptr && impl_->persisted) {
-    auto found = FindSessionByExactId(session_id, {}, impl_->session_dir);
-    if (found.has_value()) {
-      if (const auto& found_path = *found; found_path.has_value()) {
-        PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap,
-                              LoadSessionFile(*found_path));
-        PIKE_TRY(RegisterLoadedSession(snap.header, *found_path, snap.records,
-                                       true));
-        tracked = impl_->FindTracked(session_id);
-      }
-    }
-  }
-  if (tracked == nullptr) {
-    return Fail(ErrorCode::kNotFound,
-                "session '" + std::string{session_id} + "' does not exist");
-  }
-  if (!record_id.empty() &&
-      !tracked->entry_ids.contains(std::string{record_id})) {
-    return Fail(ErrorCode::kNotFound, "record '" + std::string{record_id} +
-                                          "' is not part of session '" +
-                                          std::string{session_id} + "'");
-  }
-  return Ok();
-}
-
 Result<std::vector<SessionSummary>> JournalWriter::ListSessions() const {
   if (!impl_->persisted) {
     std::vector<SessionSummary> out;
@@ -528,11 +497,18 @@ Result<std::vector<SessionSummary>> JournalWriter::ListSessions() const {
   return detail::ScanSessionDirectory(impl_->session_dir);
 }
 
-Result<SessionSnapshot> JournalWriter::LoadSessionFile(
-    std::string_view file_path) const {
-  const std::string resolved = detail::NormalizePath(file_path, impl_->cwd);
+Result<SessionSnapshot> LoadSessionFile(std::string_view file_path,
+                                        std::string_view cwd) {
+  const std::string resolved_cwd =
+      cwd.empty() ? detail::CurrentWorkingDirectory() : std::string{cwd};
+  const std::string resolved = detail::NormalizePath(file_path, resolved_cwd);
   PIKE_ASSIGN_OR_RETURN(std::string content, detail::ReadEntireFile(resolved));
   return detail::ParseSessionFileContent(resolved, content);
+}
+
+Result<SessionSnapshot> JournalWriter::LoadSessionFile(
+    std::string_view file_path) const {
+  return pike::session::LoadSessionFile(file_path, impl_->cwd);
 }
 
 Result<SessionSnapshot> JournalWriter::LoadSession(
@@ -806,10 +782,10 @@ Result<std::string> JournalWriter::ImportSessionFile(
   return dest.string();
 }
 
-Result<std::string> JournalWriter::ExportBranchToJsonl(
+Result<std::string> ExportBranchToJsonl(
     const SessionHeader& header,
-    const std::vector<HistoryEntry>& branch_entries,
-    std::string_view output_path) const {
+    const std::vector<HistoryEntry>& branch_entries, std::string_view cwd,
+    std::string_view output_path) {
   const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
   SessionHeader export_header = header;
   export_header.version = 3;
@@ -828,31 +804,52 @@ Result<std::string> JournalWriter::ExportBranchToJsonl(
     parent_id = entry.id;
   }
 
+  const std::string resolved_cwd =
+      cwd.empty() ? detail::CurrentWorkingDirectory() : std::string{cwd};
   std::string dest =
       output_path.empty()
           ? detail::NormalizePath("session-" + FileTimestamp(ts) + ".jsonl",
-                                  impl_->cwd)
-          : detail::NormalizePath(output_path, impl_->cwd);
+                                  resolved_cwd)
+          : detail::NormalizePath(output_path, resolved_cwd);
   PIKE_TRY(WriteFileTruncate(dest, out));
   return dest;
+}
+
+Result<std::string> ExportSessionToHtml(
+    const SessionHeader& header, const std::vector<HistoryEntry>& all_entries,
+    std::string_view leaf_id, std::string_view system_prompt,
+    std::string_view cwd, std::string_view output_path) {
+  const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
+  const std::string html =
+      detail::RenderHtmlDocument(header, all_entries, leaf_id, system_prompt);
+  const std::string resolved_cwd =
+      cwd.empty() ? detail::CurrentWorkingDirectory() : std::string{cwd};
+  std::string dest;
+  if (!output_path.empty()) {
+    dest = detail::NormalizePath(output_path, resolved_cwd);
+  } else {
+    const std::string base = header.id.empty() ? FileTimestamp(ts) : header.id;
+    dest =
+        detail::NormalizePath("pike-session-" + base + ".html", resolved_cwd);
+  }
+  PIKE_TRY(WriteFileTruncate(dest, html));
+  return dest;
+}
+
+Result<std::string> JournalWriter::ExportBranchToJsonl(
+    const SessionHeader& header,
+    const std::vector<HistoryEntry>& branch_entries,
+    std::string_view output_path) const {
+  return pike::session::ExportBranchToJsonl(header, branch_entries, impl_->cwd,
+                                            output_path);
 }
 
 Result<std::string> JournalWriter::ExportToHtml(
     const SessionHeader& header, const std::vector<HistoryEntry>& all_entries,
     std::string_view leaf_id, std::string_view system_prompt,
     std::string_view output_path) const {
-  const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
-  const std::string html =
-      detail::RenderHtmlDocument(header, all_entries, leaf_id, system_prompt);
-  std::string dest;
-  if (!output_path.empty()) {
-    dest = detail::NormalizePath(output_path, impl_->cwd);
-  } else {
-    const std::string base = header.id.empty() ? FileTimestamp(ts) : header.id;
-    dest = detail::NormalizePath("pike-session-" + base + ".html", impl_->cwd);
-  }
-  PIKE_TRY(WriteFileTruncate(dest, html));
-  return dest;
+  return pike::session::ExportSessionToHtml(
+      header, all_entries, leaf_id, system_prompt, impl_->cwd, output_path);
 }
 
 Status JournalWriter::RegisterLoadedSession(
@@ -880,8 +877,6 @@ Status JournalWriter::RegisterLoadedSession(
 std::string_view JournalWriter::session_dir() const noexcept {
   return impl_ ? std::string_view{impl_->session_dir} : std::string_view{};
 }
-
-std::string_view JournalWriter::path() const noexcept { return session_dir(); }
 
 std::string_view JournalWriter::cwd() const noexcept {
   return impl_ ? std::string_view{impl_->cwd} : std::string_view{};

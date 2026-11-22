@@ -2,6 +2,7 @@
 
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/tools/McpConfig.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -208,7 +209,7 @@ inline constexpr std::string_view kMcpInitializeParams =
 // fast with kProtocolError instead of buffering without bound.
 class McpFrameDecoder {
  public:
-  static constexpr std::size_t kDefaultMaxFrameBytes = 4u << 20;
+  static constexpr std::size_t kDefaultMaxFrameBytes = kDefaultMaxMcpFrameBytes;
 
   using FrameCallback = std::function<void(McpIncoming&&)>;
 

@@ -174,8 +174,8 @@ TEST_CASE(
   };
   preexisting.start =
       [](const ToolCallRequest&,
-         DynamicTool::CompletionCallback done) -> pike::tools::AsyncToolOp {
-    done(std::string{"preexisting"});
+         DynamicTool::CompletionCallback done) -> pike::AsyncOp {
+    done(pike::tools::DynamicToolResult{.content = "preexisting"});
     return {};
   };
   REQUIRE(pipeline.RegisterTool(std::move(preexisting)).has_value());
@@ -303,4 +303,67 @@ TEST_CASE(
   REQUIRE(snaps.size() == 3);
   CHECK(snaps[1].state == McpServerState::kDisabled);
   CHECK(snaps[2].state == McpServerState::kDisabled);
+}
+
+TEST_CASE(
+    "McpHost: fail_fast=false tolerates synchronous validation failure and "
+    "StartAuthenticateHttpServer handles synchronous failure cleanly") {
+  EventLoop loop;
+  ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
+
+  McpServerDefinition broken_stdio;
+  broken_stdio.transport = pike::tools::McpTransport::kStdio;
+  broken_stdio.stdio.name = "broken";
+  broken_stdio.stdio.argv = {};  // Fails synchronously inside Start().
+  broken_stdio.enabled = true;
+
+  McpConfig config;
+  config.servers.push_back(std::move(broken_stdio));
+  config.servers.push_back(StdioServer("healthy", "normal"));
+
+  std::optional<pike::Result<McpHost>> host_result;
+  pike::AsyncOp start_op = McpHost::Start(
+      loop, pipeline, config,
+      [&host_result](pike::Result<McpHost> res) {
+        host_result = std::move(res);
+      },
+      McpHost::StartOptions{.fail_fast = false});
+  if (!host_result.has_value()) {
+    REQUIRE(
+        loop.RunUntil(start_op.op, EventLoop::Now() + std::chrono::seconds{30})
+            .has_value());
+  }
+  REQUIRE(host_result.has_value());
+  REQUIRE(host_result->has_value());
+  if (!host_result->has_value()) {
+    return;
+  }
+  CHECK((*host_result)->ServerCount() == 1);
+  CHECK(pipeline.HasTool("mcp__healthy__echo"));
+  const auto snaps = (*host_result)->ServerSnapshots();
+  REQUIRE(snaps.size() == 2);
+  CHECK(snaps[0].name == "broken");
+  CHECK(snaps[0].state == McpServerState::kFailed);
+  CHECK_FALSE(snaps[0].error_message.empty());
+  CHECK(snaps[1].name == "healthy");
+  CHECK(snaps[1].state == McpServerState::kConnected);
+  (*host_result)->Stop();
+
+  // StartAuthenticateHttpServer with invalid config fails synchronously and
+  // completes its EventLoop op without use-after-free.
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+  if (!http.has_value()) {
+    return;
+  }
+  pike::tools::McpHttpServerConfig bad_http;
+  bad_http.name = "bad";
+  bad_http.url = "";  // Fails ValidateStartConfig synchronously.
+  std::optional<pike::Status> auth_status;
+  pike::AsyncOp auth_op = McpHost::StartAuthenticateHttpServer(
+      loop, *http, std::move(bad_http),
+      [&auth_status](pike::Status st) { auth_status = std::move(st); });
+  REQUIRE(auth_status.has_value());
+  CHECK_FALSE(auth_status->has_value());
+  CHECK(loop.IsComplete(auth_op.op));
 }

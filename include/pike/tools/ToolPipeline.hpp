@@ -1,10 +1,10 @@
 #pragma once
 
 #include "pike/ai/InferenceRequest.hpp"
+#include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
-#include "pike/tools/CodemodeSandbox.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -116,16 +116,40 @@ struct ToolOutcome {
   pike::Error error{};  // Meaningful only when success == false.
 };
 
-// Handle for an in-flight asynchronous tool operation (such as a dynamic MCP
-// tool). Calling `cancel` (when set) aborts the operation on the current
-// reactor tick; its completion callback resolves with ErrorCode::kCancelled.
-struct AsyncToolOp {
-  pike::OpId op{0};
-  std::move_only_function<void()> cancel{};
+// Normalized result of one Codemode host invocation (`tools.*` or `models.*`).
+// When `has_structured_json` is true, the guest promise resolves to the parsed
+// JSON value even when `success` is false (matching pi's toScriptValue).
+// Otherwise failures reject with an Error carrying `message`, `code`, and
+// `content`.
+struct CodemodeHostOutcome {
+  bool success{false};
+  std::string content{};
+  std::string structured_json{};
+  bool has_structured_json{false};
+  pike::Error error{};
 };
 
-// Rich completion payload for dynamic tools that return multimodal content
-// blocks or structured JSON (such as MCP tools and resource tools).
+using CodemodeHostCallback = std::move_only_function<void(CodemodeHostOutcome)>;
+
+// Optional host bridge for `models.*` inside Codemode scripts when the local
+// Model Gateway advertises classifier or image-generation models.
+struct CodemodeModelBridge {
+  std::vector<pike::ai::ModelInfo> models{};
+  // Async `models.classify(model, context)` -> JSON string result.
+  std::function<pike::AsyncOp(
+      std::string_view provider, std::string_view model_id,
+      std::string_view context_json, CodemodeHostCallback on_complete)>
+      classify{};
+  // Async `models.generateImages(model, context)` -> JSON string result.
+  std::function<pike::AsyncOp(
+      std::string_view provider, std::string_view model_id,
+      std::string_view context_json, CodemodeHostCallback on_complete)>
+      generate_images{};
+};
+
+// Completion payload for dynamic tools, supporting text, multimodal content
+// blocks, structured JSON, and tool-declared errors (such as MCP tools and
+// resource tools).
 struct DynamicToolResult {
   std::string content{};
   std::vector<pike::ai::ContentBlock> content_blocks{};
@@ -138,8 +162,6 @@ struct DynamicToolResult {
 // join the same catalog and pipeline as the built-ins (ADR-0012).
 struct DynamicTool {
   using CompletionCallback =
-      std::move_only_function<void(pike::Result<std::string>)>;
-  using RichCompletionCallback =
       std::move_only_function<void(pike::Result<DynamicToolResult>)>;
 
   pike::ai::ToolSchema schema{};
@@ -150,14 +172,9 @@ struct DynamicTool {
   std::optional<std::string> output_schema_json{};
   // Starts the tool asynchronously on the reactor thread without pumping
   // RunUntil. Must invoke `on_complete` exactly once (synchronously or on a
-  // later reactor tick) with the normalized content for the model or a
-  // structured failure.
-  std::function<AsyncToolOp(const ToolCallRequest&, CompletionCallback)>
+  // later reactor tick) with the normalized result or a structured failure.
+  std::function<pike::AsyncOp(const ToolCallRequest&, CompletionCallback)>
       start{};
-  // Optional rich starter returning multimodal blocks and structured JSON.
-  // When set, takes precedence over `start`.
-  std::function<AsyncToolOp(const ToolCallRequest&, RichCompletionCallback)>
-      start_rich{};
 };
 
 enum class ToolOutputStream : std::uint8_t { kStdout = 0, kStderr };

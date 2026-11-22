@@ -1,7 +1,7 @@
 #include "BuiltinFileTools.hpp"
 
 #include "BuiltinSearchTools.hpp"
-#include "ToolImageUtils.hpp"
+#include "pike/support/ImageUtils.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -301,11 +301,12 @@ ToolOutcome FormatReadOutcome(const ToolCallRequest& request,
                               const ReadArgs& args, const std::string& data) {
   const auto bytes = std::span<const std::uint8_t>{
       reinterpret_cast<const std::uint8_t*>(data.data()), data.size()};
-  if (const auto mime = DetectSupportedImageMimeType(bytes); mime.has_value()) {
-    const auto dims = ParseImageDimensions(bytes, *mime);
-    const std::string b64 = Base64Encode(bytes);
+  if (const auto mime = pike::DetectSupportedImageMimeType(bytes);
+      mime.has_value()) {
+    const auto dims = pike::ParseImageDimensions(bytes, *mime);
+    const std::string b64 = pike::Base64Encode(bytes);
     const std::string note =
-        FormatImageReadNote(*mime, dims, data.size(), true);
+        pike::FormatImageReadNote(*mime, dims, data.size(), true);
 
     ToolOutcome outcome = OkOutcome(request, note);
     outcome.content_blocks.push_back(pike::ai::TextBlock{.text = note});
@@ -526,7 +527,7 @@ void StartReadGroupSearchCall(std::shared_ptr<ReadGroupState>& state,
                               StartFn&& start_fn) {
   state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
   auto done_flag = std::make_shared<bool>(false);
-  SearchOpHandle op = std::forward<StartFn>(start_fn)(
+  pike::AsyncOp op = std::forward<StartFn>(start_fn)(
       [state, index, req = call.request,
        done_flag](pike::Result<std::string> res) {
         if (*done_flag || state->finished) {

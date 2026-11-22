@@ -127,8 +127,8 @@ TEST_CASE(
   REQUIRE(fs::is_directory(root));
 
   const std::vector<std::string_view> forbidden_includes{
-      "pike/session/JournalWriter.hpp",
-      "pike/session/ConversationHistory.hpp",
+      "JournalWriter.hpp",
+      "ConversationHistory.hpp",
   };
 
   std::vector<std::string> violations;

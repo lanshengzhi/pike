@@ -2,8 +2,8 @@
 
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
-#include "pike/session/ContextCompiler.hpp"
-#include "pike/session/ConversationHistory.hpp"
+#include "ContextCompiler.hpp"
+#include "ConversationHistory.hpp"
 #include "pike/session/ConversationRecord.hpp"
 
 #include <span>

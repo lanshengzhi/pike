@@ -1,6 +1,6 @@
 #include "BuiltinSearchTools.hpp"
 
-#include "ToolImageUtils.hpp"
+#include "pike/support/ImageUtils.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -320,7 +320,7 @@ std::string DecodeRgTextField(const glz::generic* obj) {
   }
   if (const auto it = map.find("bytes");
       it != map.end() && it->second.is_string()) {
-    auto decoded = Base64Decode(it->second.get_string());
+    auto decoded = pike::Base64Decode(it->second.get_string());
     if (decoded.has_value()) {
       return std::move(*decoded);
     }
@@ -1076,7 +1076,7 @@ pike::Result<std::string> ExecuteLs(const std::string& resolved_dir,
   return output;
 }
 
-SearchOpHandle StartGrep(
+pike::AsyncOp StartGrep(
     pike::EventLoop& loop, pike::ProcDriver& procs, const GrepParams& params,
     const std::string& search_path,
     std::move_only_function<void(pike::Result<std::string>)> on_complete) {
@@ -1104,7 +1104,7 @@ SearchOpHandle StartGrep(
             cb(FallbackGrep(params_copy, search_path, is_directory));
           }
         });
-    return SearchOpHandle{
+    return pike::AsyncOp{
         .op = timer,
         .cancel = [&loop, timer]() { (void)loop.CancelTimer(timer); },
     };
@@ -1181,7 +1181,7 @@ SearchOpHandle StartGrep(
     return {};
   }
   const pike::OpId op = *spawned;
-  return SearchOpHandle{
+  return pike::AsyncOp{
       .op = op,
       .cancel = [&procs, op]() { (void)procs.Cancel(op); },
   };
@@ -1319,7 +1319,7 @@ pike::Result<std::string> FormatFdOutcome(
 
 }  // namespace
 
-SearchOpHandle StartFind(
+pike::AsyncOp StartFind(
     pike::EventLoop& loop, pike::ProcDriver& procs, const FindParams& params,
     const std::string& search_path,
     std::move_only_function<void(pike::Result<std::string>)> on_complete) {
@@ -1346,7 +1346,7 @@ SearchOpHandle StartFind(
             cb(FallbackFind(params_copy, search_path));
           }
         });
-    return SearchOpHandle{
+    return pike::AsyncOp{
         .op = timer,
         .cancel = [&loop, timer]() { (void)loop.CancelTimer(timer); },
     };
@@ -1377,7 +1377,7 @@ SearchOpHandle StartFind(
     return {};
   }
   const pike::OpId op = *spawned;
-  return SearchOpHandle{
+  return pike::AsyncOp{
       .op = op,
       .cancel = [&procs, op]() { (void)procs.Cancel(op); },
   };

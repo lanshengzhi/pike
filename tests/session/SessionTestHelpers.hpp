@@ -1,8 +1,8 @@
 #pragma once
 
 #include "pike/ai/ProviderAdapter.hpp"
-#include "pike/session/ContextCompaction.hpp"
-#include "pike/session/ConversationHistory.hpp"
+#include "ContextCompaction.hpp"
+#include "ConversationHistory.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"

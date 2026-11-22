@@ -2,14 +2,17 @@
 
 #include "BuiltinFileTools.hpp"
 #include "BuiltinSearchTools.hpp"
-#include "ToolImageUtils.hpp"
 #include "ToolSearchRanker.hpp"
 #include "ToolWireSchemas.hpp"
+#include "pike/support/ImageUtils.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <format>
 #include <limits>
@@ -18,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -26,6 +30,42 @@
 namespace pike::tools {
 
 namespace {
+
+pike::Result<std::string> WriteTempOutputFile(std::string_view prefix,
+                                              std::string_view extension,
+                                              std::string_view data) {
+  std::string tmpl = "/tmp/";
+  tmpl.append(prefix.data(), prefix.size());
+  tmpl += "-XXXXXX";
+  tmpl.append(extension.data(), extension.size());
+  std::vector<char> buf(tmpl.begin(), tmpl.end());
+  buf.push_back('\0');
+  const int suffix_len = static_cast<int>(extension.size());
+  const int fd = ::mkstemps(buf.data(), suffix_len);
+  if (fd < 0) {
+    return pike::Fail(
+        pike::ErrorCode::kIoError,
+        std::string{"cannot create temp file: "} + std::strerror(errno));
+  }
+  std::size_t written = 0;
+  while (written < data.size()) {
+    const ssize_t n = ::write(fd, data.data() + written, data.size() - written);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      const int saved = errno;
+      ::close(fd);
+      (void)::unlink(buf.data());
+      return pike::Fail(
+          pike::ErrorCode::kIoError,
+          std::string{"cannot write temp file: "} + std::strerror(saved));
+    }
+    written += static_cast<std::size_t>(n);
+  }
+  ::close(fd);
+  return std::string{buf.data()};
+}
 
 std::string ImageExtensionForMime(std::string_view mime) {
   if (mime == "image/png") return ".png";
@@ -72,7 +112,7 @@ std::string TruncateCodemodeText(const std::string& combined_text,
       tail_chars > 0 ? combined_text.substr(combined_text.size() - tail_chars)
                      : std::string{};
   const auto spilled =
-      detail::WriteTempOutputFile("pike-codemode", ".txt", combined_text);
+      WriteTempOutputFile("pike-codemode", ".txt", combined_text);
   std::string truncated =
       "Warning: truncated output (original token count: " +
       std::to_string(orig_tokens) +
@@ -96,11 +136,10 @@ void AppendCodemodeImages(std::string& full_text,
   outcome.content_blocks.push_back(pike::ai::TextBlock{.text = full_text});
   for (const pike::ai::ImageBlock& img : images) {
     std::string label;
-    const auto decoded = detail::Base64Decode(img.data);
+    const auto decoded = pike::Base64Decode(img.data);
     if (decoded.has_value()) {
       const std::string ext = ImageExtensionForMime(img.mime_type);
-      const auto saved =
-          detail::WriteTempOutputFile("pike-codemode", ext, *decoded);
+      const auto saved = WriteTempOutputFile("pike-codemode", ext, *decoded);
       const std::string kind =
           img.mime_type + ", " + detail::FormatSize(decoded->size());
       if (saved.has_value()) {
@@ -326,7 +365,7 @@ void AppendInlineCatalogGroups(std::string& desc,
 struct ToolPipeline::Impl::HostJob {
   detail::ValidatedCall call;
   CodemodeHostCallback complete{};
-  CodemodeHostOperation operation{};
+  pike::AsyncOp operation{};
   bool concurrent{false};  // bash, grep, find, and dynamic (MCP) tools overlap.
   bool started{false};
   bool cancelled{false};
@@ -363,7 +402,7 @@ ToolPipeline::Impl::BuildCodemodeCallableTools() const {
         .has_output_schema = spec.has_output_schema,
     });
   }
-  for (const std::unique_ptr<detail::DynamicEntry>& entry : dynamic_tools) {
+  for (const std::unique_ptr<DynamicTool>& entry : dynamic_tools) {
     if (entry->exposure == ToolExposure::kHidden ||
         entry->exposure == ToolExposure::kModelOnly) {
       continue;
@@ -424,7 +463,7 @@ std::string ToolPipeline::Impl::BuildCodemodeDescription(
     ToolExposure exp = ToolExposure::kDirect;
     if (const detail::ToolSpec* spec = detail::FindTool(tool.name)) {
       exp = spec->exposure;
-    } else if (const detail::DynamicEntry* dyn = FindDynamic(tool.name)) {
+    } else if (const DynamicTool* dyn = FindDynamic(tool.name)) {
       exp = dyn->exposure;
     }
     if (!mode_only && exp == ToolExposure::kDirect && IsActiveTool(tool.name)) {
@@ -539,17 +578,35 @@ void ToolPipeline::Impl::DrainHostJobs() {
 
 void ToolPipeline::Impl::StartHostJob(const std::shared_ptr<HostJob>& job) {
   job->started = true;
+  pike::AsyncOp op{};
   if (job->call.spec == nullptr) {
-    StartDynamicHostJob(job);
+    const bool prefer_structured =
+        job->call.dynamic != nullptr &&
+        job->call.dynamic->output_schema_json.has_value();
+    op = StartDynamicCall(job->call, [this, job,
+                                      prefer_structured](ToolOutcome outcome) {
+      FinishHostJob(job, ToHostOutcome(std::move(outcome), prefer_structured));
+    });
   } else if (job->call.spec->kind == detail::ToolKind::kBash) {
-    StartShellJob(job);
-  } else if (job->call.spec->kind == detail::ToolKind::kGrep) {
-    StartGrepHostJob(job);
-  } else if (job->call.spec->kind == detail::ToolKind::kFind) {
-    StartFindHostJob(job);
+    op = StartBashCall(job->call, [this, job](ToolOutcome outcome) {
+      FinishHostJob(job, ToHostOutcome(std::move(outcome),
+                                       /*prefer_structured=*/true));
+    });
+  } else if (job->call.spec->kind == detail::ToolKind::kGrep ||
+             job->call.spec->kind == detail::ToolKind::kFind) {
+    op = StartSearchCall(job->call, [this, job](ToolOutcome outcome) {
+      FinishHostJob(job, ToHostOutcome(std::move(outcome),
+                                       /*prefer_structured=*/false));
+    });
   } else {
     StartLocalJob(job);
+    return;
   }
+  if (job->cancelled) {
+    op.Cancel();
+    return;
+  }
+  job->operation = std::move(op);
 }
 
 void ToolPipeline::Impl::StartLocalJob(const std::shared_ptr<HostJob>& job) {
@@ -568,206 +625,12 @@ void ToolPipeline::Impl::StartLocalJob(const std::shared_ptr<HostJob>& job) {
         FinishHostJob(job,
                       ToHostOutcome(std::move(outcome), prefer_structured));
       });
-  job->operation = CodemodeHostOperation{
+  job->operation = pike::AsyncOp{
       .op = timer,
       .cancel =
           [this, is_alive, timer] {
             if (*is_alive) {
               (void)loop.CancelTimer(timer);
-            }
-          },
-  };
-}
-
-void ToolPipeline::Impl::StartGrepHostJob(const std::shared_ptr<HostJob>& job) {
-  Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
-  const auto& args = std::get<detail::GrepParams>(job->call.args);
-  const std::shared_ptr<bool> is_alive = alive;
-  detail::SearchOpHandle op = detail::StartGrep(
-      loop, procs, args, job->call.resolved_path,
-      [this, is_alive, job](pike::Result<std::string> res) {
-        if (!*is_alive) {
-          return;
-        }
-        Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
-        if (!res.has_value()) {
-          FinishHostJob(job,
-                        CodemodeHostOutcome{.success = false,
-                                            .error = std::move(res.error())});
-          return;
-        }
-        FinishHostJob(job, CodemodeHostOutcome{.success = true,
-                                               .content = std::move(*res)});
-      });
-  job->operation = CodemodeHostOperation{
-      .op = op.op,
-      .cancel = std::move(op.cancel),
-  };
-}
-
-void ToolPipeline::Impl::StartFindHostJob(const std::shared_ptr<HostJob>& job) {
-  Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
-  const auto& args = std::get<detail::FindParams>(job->call.args);
-  const std::shared_ptr<bool> is_alive = alive;
-  detail::SearchOpHandle op = detail::StartFind(
-      loop, procs, args, job->call.resolved_path,
-      [this, is_alive, job](pike::Result<std::string> res) {
-        if (!*is_alive) {
-          return;
-        }
-        Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
-        if (!res.has_value()) {
-          FinishHostJob(job,
-                        CodemodeHostOutcome{.success = false,
-                                            .error = std::move(res.error())});
-          return;
-        }
-        FinishHostJob(job, CodemodeHostOutcome{.success = true,
-                                               .content = std::move(*res)});
-      });
-  job->operation = CodemodeHostOperation{
-      .op = op.op,
-      .cancel = std::move(op.cancel),
-  };
-}
-
-void ToolPipeline::Impl::StartDynamicHostJob(
-    const std::shared_ptr<HostJob>& job) {
-  const detail::DynamicEntry* dyn = job->call.dynamic;
-  if (dyn == nullptr || (!dyn->start && !dyn->start_rich)) {
-    FinishHostJob(job, CodemodeHostOutcome{
-                           .success = false,
-                           .content = {},
-                           .error = pike::MakeError(
-                               pike::ErrorCode::kInternal,
-                               "dynamic tool '" + job->call.request.name +
-                                   "' has no registry entry"),
-                       });
-    return;
-  }
-  const bool prefer_structured = dyn->output_schema_json.has_value();
-  const std::shared_ptr<bool> is_alive = alive;
-  Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
-  if (dyn->start_rich) {
-    AsyncToolOp op = dyn->start_rich(
-        job->call.request, [this, is_alive, job, prefer_structured](
-                               pike::Result<DynamicToolResult> res) {
-          if (!*is_alive) {
-            return;
-          }
-          Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
-          if (!res.has_value()) {
-            FinishHostJob(job,
-                          CodemodeHostOutcome{.success = false,
-                                              .error = std::move(res.error())});
-            return;
-          }
-          const bool use_structured =
-              prefer_structured && res->structured_json.has_value();
-          CodemodeHostOutcome out{
-              .success = !res->is_error,
-              .content = std::move(res->content),
-              .structured_json = use_structured
-                                     ? std::move(*res->structured_json)
-                                     : std::string{},
-              .has_structured_json = use_structured,
-          };
-          if (res->is_error) {
-            out.error = pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                                        out.content);
-          }
-          FinishHostJob(job, std::move(out));
-        });
-    job->operation = CodemodeHostOperation{
-        .op = op.op,
-        .cancel = std::move(op.cancel),
-    };
-    return;
-  }
-
-  AsyncToolOp op = dyn->start(
-      job->call.request,
-      [this, is_alive, job](pike::Result<std::string> result) {
-        if (!*is_alive) {
-          return;
-        }
-        Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
-        if (!result.has_value()) {
-          FinishHostJob(
-              job, CodemodeHostOutcome{.success = false,
-                                       .content = {},
-                                       .error = std::move(result.error())});
-          return;
-        }
-        FinishHostJob(job, CodemodeHostOutcome{.success = true,
-                                               .content = std::move(*result),
-                                               .error = {}});
-      });
-  job->operation = CodemodeHostOperation{
-      .op = op.op,
-      .cancel = std::move(op.cancel),
-  };
-}
-
-void ToolPipeline::Impl::StartShellJob(const std::shared_ptr<HostJob>& job) {
-  const auto& args = std::get<detail::BashArgs>(job->call.args);
-  const pike::EventLoop::Milliseconds timeout =
-      detail::BashTimeout(args, config);
-  const auto started_at = pike::EventLoop::Now();
-  pike::ProcDriver::SpawnConfig spawn_cfg{
-      .max_output_bytes = config.max_output_bytes,
-      .deadline = started_at + timeout,
-      .working_directory = config.workspace_root,
-  };
-  detail::ApplyBashSessionEnv(spawn_cfg, bash_session_env);
-  const std::shared_ptr<bool> is_alive = alive;
-  Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
-  auto spawned = procs.Spawn(
-      {"/bin/sh", "-c", args.command}, std::move(spawn_cfg),
-      [this, is_alive, job](pike::ProcDriver::Stream stream,
-                            std::string_view data) {
-        if (!*is_alive) {
-          return;
-        }
-        if (config.output_observer) {
-          config.output_observer(ToolOutputChunk{
-              .tool_call_id = job->call.request.id,
-              .tool_name = job->call.request.name,
-              .stream = stream == pike::ProcDriver::Stream::kStdout
-                            ? ToolOutputStream::kStdout
-                            : ToolOutputStream::kStderr,
-              .text = std::string{data},
-          });
-        }
-      },
-      [this, is_alive, job, timeout, started_at](
-          pike::OpId, const pike::ProcDriver::Outcome& outcome) {
-        if (!*is_alive) {
-          return;
-        }
-        const double wall =
-            std::chrono::duration<double>(pike::EventLoop::Now() - started_at)
-                .count();
-        ToolOutcome tool =
-            detail::BashOutcome(job->call.request, outcome, timeout, wall);
-        Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
-        FinishHostJob(job, ToHostOutcome(std::move(tool),
-                                         /*prefer_structured=*/true));
-      });
-  if (!spawned.has_value()) {
-    Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
-    FinishHostJob(job,
-                  CodemodeHostOutcome{.success = false,
-                                      .content = {},
-                                      .error = std::move(spawned.error())});
-    return;
-  }
-  job->operation = CodemodeHostOperation{
-      .op = *spawned,
-      .cancel =
-          [this, is_alive, op = *spawned] {
-            if (*is_alive) {
-              (void)procs.Cancel(op);
             }
           },
   };
@@ -792,9 +655,8 @@ void ToolPipeline::Impl::CancelHostJob(const std::shared_ptr<HostJob>& job) {
   }
   job->cancelled = true;
   host_jobs.erase(it);
-  if (job->started && job->operation.cancel) {
-    auto cancel = std::move(job->operation.cancel);
-    cancel();
+  if (job->started) {
+    job->operation.Cancel();
   }
 }
 
@@ -811,12 +673,12 @@ std::size_t ToolPipeline::Impl::CancelAllHostJobs() {
   return cancelled;
 }
 
-CodemodeHostOperation ToolPipeline::Impl::StartHostCall(
-    const CodemodeHostCall& call, CodemodeHostCallback complete) {
+pike::AsyncOp ToolPipeline::Impl::StartHostCall(const CodemodeHostCall& call,
+                                                CodemodeHostCallback complete) {
   const auto reject = [&complete](pike::Error error) {
     complete(CodemodeHostOutcome{
         .success = false, .content = {}, .error = std::move(error)});
-    return CodemodeHostOperation{};
+    return pike::AsyncOp{};
   };
   if (config_error.has_value()) {
     return reject(*config_error);
@@ -842,9 +704,15 @@ CodemodeHostOperation ToolPipeline::Impl::StartHostCall(
   job->complete = std::move(complete);
   host_jobs.push_back(job);
   DrainHostJobs();
-  return CodemodeHostOperation{
+  const std::shared_ptr<bool> is_alive = alive;
+  return pike::AsyncOp{
       .op = job->operation.op,
-      .cancel = [this, job] { CancelHostJob(job); },
+      .cancel =
+          [this, is_alive, job] {
+            if (*is_alive) {
+              CancelHostJob(job);
+            }
+          },
   };
 }
 

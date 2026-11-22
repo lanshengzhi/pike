@@ -1,7 +1,7 @@
 #pragma once
 
 #include "pike/session/ConversationRecord.hpp"
-#include "pike/session/JournalWriter.hpp"
+#include "JournalWriter.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/Result.hpp"
 

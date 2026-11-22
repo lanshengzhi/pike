@@ -77,16 +77,12 @@ class ProviderAdapter {
     return {};
   }
 
-  struct ModelCallOp {
-    pike::OpId op{0};
-    std::move_only_function<void()> cancel{};
-  };
   using JsonCompletionCallback =
       std::move_only_function<void(pike::Result<std::string>)>;
 
   // Optional non-blocking Model Gateway capability endpoints for codemode
   // `models.*` forwarding (ADR-0011).
-  [[nodiscard]] virtual ModelCallOp StartClassify(
+  [[nodiscard]] virtual pike::AsyncOp StartClassify(
       std::string_view /*model*/, std::string_view /*request_json*/,
       std::chrono::milliseconds /*timeout*/,
       JsonCompletionCallback on_complete) {
@@ -98,7 +94,7 @@ class ProviderAdapter {
     return {};
   }
 
-  [[nodiscard]] virtual ModelCallOp StartGenerateImages(
+  [[nodiscard]] virtual pike::AsyncOp StartGenerateImages(
       std::string_view /*model*/, std::string_view /*request_json*/,
       std::chrono::milliseconds /*timeout*/,
       JsonCompletionCallback on_complete) {

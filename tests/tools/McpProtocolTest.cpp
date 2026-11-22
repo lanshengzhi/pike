@@ -1,6 +1,6 @@
 #include <doctest/doctest.h>
 
-#include <pike/tools/McpProtocol.hpp>
+#include "McpProtocol.hpp"
 
 #include <cstdio>
 #include <optional>

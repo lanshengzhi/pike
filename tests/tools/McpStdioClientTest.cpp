@@ -2,12 +2,12 @@
 
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
-#include <pike/session/ConversationHistory.hpp>
+#include "ConversationHistory.hpp"
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
 #include <pike/support/EventLoop.hpp>
-#include <pike/tools/McpProtocol.hpp>
-#include <pike/tools/McpStdioClient.hpp>
+#include "McpProtocol.hpp"
+#include "McpStdioClient.hpp"
 #include <pike/tools/ToolPipeline.hpp>
 
 #include "../session/SessionTestHelpers.hpp"

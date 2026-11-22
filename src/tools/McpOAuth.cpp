@@ -1,4 +1,4 @@
-#include "pike/tools/McpOAuth.hpp"
+#include "McpOAuth.hpp"
 
 #include "pike/config/AgentPaths.hpp"
 
@@ -1112,8 +1112,8 @@ struct McpOAuthSession::Impl {
 
   using FormCallback = std::move_only_function<void(Result<FormResponse>)>;
 
-  [[nodiscard]] McpOperation StartPostForm(std::string body,
-                                           FormCallback on_complete) {
+  [[nodiscard]] pike::AsyncOp StartPostForm(std::string body,
+                                            FormCallback on_complete) {
     pike::HttpRequest request;
     request.method = "POST";
     request.url = config.token_endpoint;
@@ -1149,7 +1149,7 @@ struct McpOAuthSession::Impl {
     }
     const pike::OpId op = *started;
     const std::shared_ptr<bool> alive_ref = alive;
-    return McpOperation{
+    return pike::AsyncOp{
         .op = op,
         .cancel =
             [this, alive_ref, op]() {
@@ -1233,7 +1233,7 @@ struct McpOAuthSession::Impl {
     return {};
   }
 
-  [[nodiscard]] McpOperation StartRefreshCredential(
+  [[nodiscard]] pike::AsyncOp StartRefreshCredential(
       RecoverCallback on_complete) {
     if (!credential.has_value()) {
       if (on_complete) {
@@ -1310,7 +1310,7 @@ struct McpOAuthSession::Impl {
     std::string verifier{};
     std::string resource{};
     RecoverCallback on_complete{};
-    McpOperation token_op{};
+    pike::AsyncOp token_op{};
     bool done{false};
 
     void Finish(McpResult<void> result) {
@@ -1385,7 +1385,7 @@ struct McpOAuthSession::Impl {
     }
   };
 
-  [[nodiscard]] McpOperation StartAuthorizeInteractive(
+  [[nodiscard]] pike::AsyncOp StartAuthorizeInteractive(
       RecoverCallback on_complete) {
     const Status valid = Validate(true);
     if (!valid.has_value()) {
@@ -1439,7 +1439,7 @@ struct McpOAuthSession::Impl {
           auth->HandleAuthCode(std::move(code));
         });
 
-    return McpOperation{
+    return pike::AsyncOp{
         .op = 0,
         .cancel =
             [auth]() {
@@ -1468,13 +1468,13 @@ struct McpOAuthSession::Impl {
     return "Bearer " + credential->access_token;
   }
 
-  [[nodiscard]] McpOperation StartPrepareBearerHeader(
+  [[nodiscard]] pike::AsyncOp StartPrepareBearerHeader(
       BearerCallback on_complete) {
     const pike::OpId op = loop.CreateOp();
     if (credential.has_value() && !credential->access_token.empty() &&
         IsCredentialExpired(*credential, NowUnixMillis())) {
       const std::shared_ptr<bool> alive_ref = alive;
-      McpOperation refresh_op = StartRefreshCredential(
+      pike::AsyncOp refresh_op = StartRefreshCredential(
           [this, alive_ref, op,
            cb = std::move(on_complete)](McpResult<void> refreshed) mutable {
             if (cb) {
@@ -1488,16 +1488,16 @@ struct McpOAuthSession::Impl {
               loop.Complete(op);
             }
           });
-      return McpOperation{.op = op, .cancel = std::move(refresh_op.cancel)};
+      return pike::AsyncOp{.op = op, .cancel = std::move(refresh_op.cancel)};
     }
     if (on_complete) {
       on_complete(FormatBearerHeader());
     }
     loop.Complete(op);
-    return McpOperation{.op = op};
+    return pike::AsyncOp{.op = op};
   }
 
-  [[nodiscard]] McpOperation StartRecoverFromUnauthorized(
+  [[nodiscard]] pike::AsyncOp StartRecoverFromUnauthorized(
       RecoverCallback on_complete) {
     const pike::OpId op = loop.CreateOp();
     const std::shared_ptr<bool> alive_ref = alive;
@@ -1511,17 +1511,17 @@ struct McpOAuthSession::Impl {
       }
     };
     if (credential.has_value() && !credential->refresh_token.empty()) {
-      McpOperation inner = StartRefreshCredential(std::move(wrapped));
-      return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
+      pike::AsyncOp inner = StartRefreshCredential(std::move(wrapped));
+      return pike::AsyncOp{.op = op, .cancel = std::move(inner.cancel)};
     }
     if (authorized_once) {
       wrapped(std::unexpected(AuthRequired(
           "stored MCP credentials were rejected and no refresh token is "
           "available")));
-      return McpOperation{.op = op};
+      return pike::AsyncOp{.op = op};
     }
-    McpOperation inner = StartAuthorizeInteractive(std::move(wrapped));
-    return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
+    pike::AsyncOp inner = StartAuthorizeInteractive(std::move(wrapped));
+    return pike::AsyncOp{.op = op, .cancel = std::move(inner.cancel)};
   }
 
   ~Impl() { *alive = false; }
@@ -1538,7 +1538,7 @@ struct McpOAuthSession::Impl {
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
 };
 
-McpOperation McpOAuthSession::StartOpen(
+pike::AsyncOp McpOAuthSession::StartOpen(
     pike::EventLoop& loop, std::string server_name, std::string server_url,
     McpOAuthConfig config, OpenCallback on_complete,
     std::string credential_store_path, AuthorizationPresenter presenter) {
@@ -1550,7 +1550,7 @@ McpOperation McpOAuthSession::StartOpen(
       cb(std::move(result));
     }
     loop.Complete(op);
-    return McpOperation{.op = op};
+    return pike::AsyncOp{.op = op};
   };
 
   auto path = ResolveCredentialStorePath(std::move(credential_store_path));
@@ -1591,7 +1591,7 @@ McpOperation McpOAuthSession::StartOpen(
       auto session = std::unique_ptr<McpOAuthSession>(
           new McpOAuthSession(std::move(impl)));
       Impl* raw_impl = session->impl_.get();
-      McpOperation refresh = raw_impl->StartRefreshCredential(
+      pike::AsyncOp refresh = raw_impl->StartRefreshCredential(
           [&loop, op, session = std::move(session),
            cb = std::move(on_complete)](McpResult<void> refreshed) mutable {
             (void)loop.ScheduleTimerAfter(
@@ -1609,7 +1609,7 @@ McpOperation McpOAuthSession::StartOpen(
                   loop.Complete(op);
                 });
           });
-      return McpOperation{.op = op, .cancel = std::move(refresh.cancel)};
+      return pike::AsyncOp{.op = op, .cancel = std::move(refresh.cancel)};
     }
   }
 
@@ -1622,7 +1622,7 @@ McpOAuthSession::McpOAuthSession(std::unique_ptr<Impl> impl)
 
 McpOAuthSession::~McpOAuthSession() = default;
 
-McpOperation McpOAuthSession::StartPrepareBearerHeader(
+pike::AsyncOp McpOAuthSession::StartPrepareBearerHeader(
     BearerCallback on_complete) {
   return impl_->StartPrepareBearerHeader(std::move(on_complete));
 }
@@ -1631,7 +1631,7 @@ std::string McpOAuthSession::CurrentBearerHeader() const {
   return impl_->FormatBearerHeader();
 }
 
-McpOperation McpOAuthSession::StartRecoverFromUnauthorized(
+pike::AsyncOp McpOAuthSession::StartRecoverFromUnauthorized(
     RecoverCallback on_complete) {
   return impl_->StartRecoverFromUnauthorized(std::move(on_complete));
 }
