@@ -710,6 +710,8 @@ class LoopbackListener {
   ~LoopbackListener() { CloseSockets(); }
   LoopbackListener(const LoopbackListener&) = delete;
   LoopbackListener& operator=(const LoopbackListener&) = delete;
+  LoopbackListener(LoopbackListener&&) = delete;
+  LoopbackListener& operator=(LoopbackListener&&) = delete;
 
   [[nodiscard]] std::string RedirectUri() const {
     return "http://127.0.0.1:" + std::to_string(port_) + "/callback";
@@ -1018,6 +1020,10 @@ struct McpOAuthSession::Impl {
         store_path(std::move(store_path_in)),
         presenter(std::move(authorization_presenter)),
         driver(loop_ref) {}
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
 
   [[nodiscard]] McpProtocolError MakeError(McpErrorKind kind,
                                            std::string message) const {

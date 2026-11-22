@@ -56,6 +56,14 @@ class TrustFileLock {
   TrustFileLock(TrustFileLock&& other) noexcept : fd_(other.fd_) {
     other.fd_ = -1;
   }
+  TrustFileLock& operator=(TrustFileLock&& other) noexcept {
+    if (this != &other) {
+      Release();
+      fd_ = other.fd_;
+      other.fd_ = -1;
+    }
+    return *this;
+  }
 
   static pike::Result<TrustFileLock> Acquire(const std::string& trust_path,
                                              bool exclusive) {

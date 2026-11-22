@@ -317,7 +317,7 @@ Result<McpTransport> ParseServerTransport(const glz::generic* type_node,
       return Fail(ErrorCode::kInvalidArgument,
                   "MCP config server '" + name + "' \"type\" must be a string");
     }
-    const std::string t = type_node->get<std::string>();
+    const std::string& t = type_node->get<std::string>();
     if (t == "sse") {
       return Fail(ErrorCode::kInvalidArgument,
                   "MCP config server '" + name +
@@ -774,7 +774,7 @@ Result<McpConfig> LoadMcpConfigFile(const std::string& path,
 namespace {
 
 Status MergeProjectMcpConfig(McpConfig& merged,
-                             ParsedFileResult&& project_parsed) {
+                             ParsedFileResult project_parsed) {
   if (project_parsed.config.source_path.empty()) {
     return Ok();
   }
@@ -835,14 +835,14 @@ Result<glz::generic> BuildStdioServerJson(const McpServerConfig& stdio) {
     for (std::size_t i = 1; i < stdio.argv.size(); ++i) {
       args.emplace_back(stdio.argv[i]);
     }
-    entry["args"] = std::move(args);
+    entry["args"] = args;
   }
   if (!stdio.env.empty()) {
     glz::generic::object_t env_obj;
     for (const auto& [k, v] : stdio.env) {
       env_obj[k] = v;
     }
-    entry["env"] = std::move(env_obj);
+    entry["env"] = env_obj;
   }
   if (!stdio.cwd.empty()) {
     entry["cwd"] = stdio.cwd;
@@ -870,7 +870,7 @@ Result<glz::generic> BuildHttpServerJson(const McpHttpServerConfig& http) {
     for (const auto& [k, v] : http.headers) {
       hdr_obj[k] = v;
     }
-    entry["headers"] = std::move(hdr_obj);
+    entry["headers"] = hdr_obj;
   }
   if (http.request_timeout != std::chrono::milliseconds{60000}) {
     entry["timeout"] =
@@ -889,7 +889,7 @@ Result<glz::generic> BuildHttpServerJson(const McpHttpServerConfig& http) {
       o_obj["callbackPort"] = static_cast<double>(*o.callback_port);
     }
     if (!o.callback_url.empty()) o_obj["callbackUrl"] = o.callback_url;
-    entry["oauth"] = std::move(o_obj);
+    entry["oauth"] = o_obj;
   }
   return entry;
 }
@@ -951,7 +951,7 @@ Status AddMcpServerConfig(const std::string& path,
     for (const auto& [pat, exp] : server.tool_exposure) {
       te_obj[pat] = std::string{ToolExposureToString(exp)};
     }
-    entry["toolExposure"] = std::move(te_obj);
+    entry["toolExposure"] = te_obj;
   }
   if (!server.description.empty()) {
     entry["description"] = server.description;

@@ -242,25 +242,26 @@ std::string RelativizePath(const std::string& result_path,
   return rel;
 }
 
-void StepGlobSingleStar(const std::vector<bool>& prev, std::string_view text,
-                        std::vector<bool>& curr) {
+void StepGlobSingleStar(const std::vector<std::uint8_t>& prev,
+                        std::string_view text,
+                        std::vector<std::uint8_t>& curr) {
   const std::size_t tlen = text.size();
   for (std::size_t j = 0; j <= tlen; ++j) {
-    if (!prev[j]) {
+    if (prev[j] == 0) {
       continue;
     }
-    curr[j] = true;
+    curr[j] = 1;
     for (std::size_t k = j; k < tlen && text[k] != '/'; ++k) {
-      curr[k + 1] = true;
+      curr[k + 1] = 1;
     }
   }
 }
 
-void StepGlobDoubleStar(const std::vector<bool>& prev,
-                        std::vector<bool>& curr) {
-  bool seen = false;
+void StepGlobDoubleStar(const std::vector<std::uint8_t>& prev,
+                        std::vector<std::uint8_t>& curr) {
+  std::uint8_t seen = 0;
   for (std::size_t j = 0; j < prev.size(); ++j) {
-    seen = seen || prev[j];
+    seen = (seen != 0 || prev[j] != 0) ? 1 : 0;
     curr[j] = seen;
   }
 }
@@ -275,11 +276,14 @@ bool MatchGlobSimple(std::string_view pattern, std::string_view text,
   };
   const std::size_t plen = pattern.size();
   const std::size_t tlen = text.size();
-  std::vector<bool> prev(tlen + 1, false);
-  std::vector<bool> curr(tlen + 1, false);
-  prev[0] = true;
+  if (tlen == std::numeric_limits<std::size_t>::max()) {
+    return false;
+  }
+  std::vector<std::uint8_t> prev(tlen + 1, 0);
+  std::vector<std::uint8_t> curr(tlen + 1, 0);
+  prev[0] = 1;
   for (std::size_t i = 0; i < plen; ++i) {
-    std::fill(curr.begin(), curr.end(), false);
+    std::fill(curr.begin(), curr.end(), std::uint8_t{0});
     if (pattern[i] == '*') {
       if (i + 1 < plen && pattern[i + 1] == '*') {
         ++i;
@@ -289,20 +293,20 @@ bool MatchGlobSimple(std::string_view pattern, std::string_view text,
       }
     } else if (pattern[i] == '?') {
       for (std::size_t j = 0; j < tlen; ++j) {
-        if (prev[j] && text[j] != '/') {
-          curr[j + 1] = true;
+        if (prev[j] != 0 && text[j] != '/') {
+          curr[j + 1] = 1;
         }
       }
     } else {
       for (std::size_t j = 0; j < tlen; ++j) {
-        if (prev[j] && eq(pattern[i], text[j])) {
-          curr[j + 1] = true;
+        if (prev[j] != 0 && eq(pattern[i], text[j])) {
+          curr[j + 1] = 1;
         }
       }
     }
     prev.swap(curr);
   }
-  return prev[tlen];
+  return prev[tlen] != 0;
 }
 
 std::string DecodeRgTextField(const glz::generic* obj) {

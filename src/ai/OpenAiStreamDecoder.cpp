@@ -555,8 +555,8 @@ template <typename ReasoningVec, typename ToolCallVec, typename FlushFn,
 void ApplyChunkDelta(const ChunkDelta& delta,
                      bool& emitted_direct_thinking_signature,
                      ReasoningVec& pending_reasoning_details,
-                     ToolCallVec& pending_tool_calls, FlushFn&& flush_reasoning,
-                     EmitFn&& emit) {
+                     ToolCallVec& pending_tool_calls, FlushFn& flush_reasoning,
+                     EmitFn& emit) {
   if (const auto* r =
           FirstNonEmptyOpt({&delta.reasoning_content, &delta.reasoning,
                             &delta.reasoning_text})) {

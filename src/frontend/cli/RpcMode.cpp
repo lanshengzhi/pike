@@ -330,8 +330,8 @@ class RpcSessionDriver {
 
   void SubmitSimpleCommand(const std::optional<std::string>& id,
                            std::string_view cmd_name,
-                           pike::session::SessionCommand cmd) {
-    auto st = runtime_.Session().Submit(std::move(cmd));
+                           const pike::session::SessionCommand& cmd) {
+    auto st = runtime_.Session().Submit(cmd);
     if (!st.has_value()) {
       WriteStdoutJsonLine(MakeErrorResponse(id, cmd_name, st.error().message));
       return;
@@ -358,8 +358,8 @@ class RpcSessionDriver {
       return;
     }
     JsonObj data;
-    data["steering"] = std::move(steering);
-    data["followUp"] = std::move(follow_up);
+    data["steering"] = steering;
+    data["followUp"] = follow_up;
     WriteStdoutJsonLine(MakeObjectResponse(id, "clear_queue", std::move(data)));
   }
 
@@ -992,7 +992,7 @@ class RpcSessionDriver {
           ParseRawJson(SerializeModelInfoJson(*cur, runtime_.ProviderName())));
     }
     JsonObj data;
-    data["models"] = std::move(models);
+    data["models"] = models;
     WriteStdoutJsonLine(
         MakeObjectResponse(id, "get_available_models", std::move(data)));
   }
@@ -1066,7 +1066,7 @@ class RpcSessionDriver {
       levels.push_back(std::string{pike::ai::ThinkingLevelName(lvl)});
     }
     JsonObj data;
-    data["levels"] = std::move(levels);
+    data["levels"] = levels;
     WriteStdoutJsonLine(MakeObjectResponse(id, "get_available_thinking_levels",
                                            std::move(data)));
   }

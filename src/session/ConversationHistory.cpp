@@ -13,6 +13,9 @@
 
 namespace pike::session {
 
+ConversationHistory::ConversationHistory()
+    : ConversationHistory(std::string{}) {}
+
 ConversationHistory::ConversationHistory(std::string session_id)
     : session_id_(std::move(session_id)) {
   header_.version = 3;

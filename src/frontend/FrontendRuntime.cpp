@@ -233,6 +233,12 @@ std::vector<std::string> SplitCsvTokens(
 }  // namespace
 
 struct FrontendRuntime::Impl {
+  Impl() = default;
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
+
   // Member declaration order enforces the exact safe teardown sequence:
   //   coordinator -> mcp_host -> pipeline -> adapter -> http_client -> loop.
   pike::EventLoop loop{};

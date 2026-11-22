@@ -64,7 +64,7 @@ jobs:
         run: PIKE_CLANG_TIDY=clang-tidy-19 python3 scripts/check_tidy.py -p build/clang
 
   verify:
-    name: ${{ matrix.compiler }} · ${{ matrix.cache }} cache
+    name: ${{ matrix.compiler }} · ${{ matrix.build_type }} · ${{ matrix.cache }} cache
     # Pinned (not ubuntu-latest) so the toolchain legs below stay stable.
     runs-on: ubuntu-24.04
     strategy:
@@ -72,16 +72,24 @@ jobs:
       matrix:
         compiler: [gcc, clang]
         cache: [warm]
+        build_type: [Debug]
         include:
           # One leg simulates a fresh clone: isolate the shared FetchContent
           # cache so third-party sources are downloaded and built from scratch.
           - compiler: gcc
             cache: cold
+            build_type: Debug
+          # Exercise -O2 optimization and NDEBUG (catches -Wmaybe-uninitialized,
+          # unused-var-under-NDEBUG, and optimizer-exposed UB).
+          - compiler: gcc
+            cache: warm
+            build_type: Release
     env:
       # libstdc++ guards <expected> behind __cpp_concepts >= 202002L, which
       # clang only reports from version 19 onward — pin clang-19.
       CC: ${{ matrix.compiler == 'clang' && 'clang-19' || 'gcc' }}
       CXX: ${{ matrix.compiler == 'clang' && 'clang++-19' || 'g++' }}
+      PIKE_BUILD_TYPE: ${{ matrix.build_type }}
       # Formatting is enforced by the dedicated clang-format-19 job above;
       # avoid tripping on Ubuntu's preinstalled clang-format-18 here.
       PIKE_SKIP_FORMAT_CHECK: "1"

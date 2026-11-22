@@ -146,13 +146,17 @@ class TimedReaper : public std::enable_shared_from_this<TimedReaper> {
     entry->Schedule();
   }
   ~TimedReaper() { (void)Reap(); }
+  TimedReaper(const TimedReaper&) = delete;
+  TimedReaper& operator=(const TimedReaper&) = delete;
+  TimedReaper(TimedReaper&&) = delete;
+  TimedReaper& operator=(TimedReaper&&) = delete;
 
  private:
   TimedReaper(EventLoop& loop, pid_t pid) : loop_(loop), pid_(pid) {}
   bool Reap() noexcept {
     if (done_) return true;
     int status = 0;
-    pid_t result;
+    pid_t result = 0;
     do {
       result = waitpid(pid_, &status, WNOHANG);
     } while (result < 0 && errno == EINTR);
@@ -219,6 +223,8 @@ class ReapEntry {
 
   ReapEntry(const ReapEntry&) = delete;
   ReapEntry& operator=(const ReapEntry&) = delete;
+  ReapEntry(ReapEntry&&) = delete;
+  ReapEntry& operator=(ReapEntry&&) = delete;
 
   [[nodiscard]] bool Reaped() const noexcept { return reaped_; }
   [[nodiscard]] int WaitStatus() const noexcept { return wait_status_; }
@@ -270,7 +276,7 @@ class ReapEntry {
       return;
     }
     int status = 0;
-    pid_t reaped;
+    pid_t reaped = 0;
     do {
       reaped = waitpid(pid_, &status, WNOHANG);
     } while (reaped < 0 && errno == EINTR);

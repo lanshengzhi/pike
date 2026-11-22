@@ -97,7 +97,7 @@ glz::generic MakeUsageJson(const std::optional<pike::ai::TokenUsage>& usage) {
     cost["cacheWrite"] = 0.0;
     cost["total"] = 0.0;
   }
-  u["cost"] = std::move(cost);
+  u["cost"] = cost;
   return u;
 }
 
@@ -180,7 +180,7 @@ glz::generic MakeAssistantMessageJson(
     }
     content.push_back(std::move(blk));
   }
-  msg["content"] = std::move(content);
+  msg["content"] = content;
   msg["api"] = rec.api.empty() ? std::string{"openai-completions"} : rec.api;
   msg["provider"] =
       !rec.provider.empty()
@@ -375,7 +375,7 @@ glz::generic MakeModelInfoJsonObj(const pike::ai::ModelInfo& info,
   if (inputs.empty()) {
     inputs.push_back(std::string{"text"});
   }
-  obj["input"] = std::move(inputs);
+  obj["input"] = inputs;
   JsonObj cost;
   if (info.pricing.has_value()) {
     cost["input"] = info.pricing->input_per_million;
@@ -388,7 +388,7 @@ glz::generic MakeModelInfoJsonObj(const pike::ai::ModelInfo& info,
     cost["cacheRead"] = 0.0;
     cost["cacheWrite"] = 0.0;
   }
-  obj["cost"] = std::move(cost);
+  obj["cost"] = cost;
   obj["contextWindow"] = static_cast<double>(info.context_window);
   obj["maxTokens"] = static_cast<double>(info.max_output_tokens);
   return obj;
@@ -573,7 +573,7 @@ std::string SerializeSessionStatsJson(
   tokens["cacheWrite"] = static_cast<double>(c.cache_write);
   tokens["total"] = static_cast<double>(c.input_tokens + c.output_tokens +
                                         c.cache_read + c.cache_write);
-  stats["tokens"] = std::move(tokens);
+  stats["tokens"] = tokens;
   stats["cost"] = c.total_cost;
 
   if (model_info.has_value() && model_info->context_window > 0) {
@@ -589,7 +589,7 @@ std::string SerializeSessionStatsJson(
       ctx["tokens"] = nullptr;
       ctx["percent"] = nullptr;
     }
-    stats["contextUsage"] = std::move(ctx);
+    stats["contextUsage"] = ctx;
   }
 
   return DumpJson(stats);
@@ -625,7 +625,7 @@ std::string SerializeCommandsJson(const pike::session::ReadModelBase& base) {
     src["source"] = std::string{"local"};
     src["scope"] = std::string{"user"};
     src["origin"] = std::string{"top-level"};
-    cmd["sourceInfo"] = std::move(src);
+    cmd["sourceInfo"] = src;
     commands.push_back(std::move(cmd));
   }
   if (base.resources.enable_skill_commands) {
@@ -641,7 +641,7 @@ std::string SerializeCommandsJson(const pike::session::ReadModelBase& base) {
       src["source"] = std::string{"local"};
       src["scope"] = std::string{"user"};
       src["origin"] = std::string{"top-level"};
-      cmd["sourceInfo"] = std::move(src);
+      cmd["sourceInfo"] = src;
       commands.push_back(std::move(cmd));
     }
   }
@@ -744,7 +744,7 @@ struct JsonEventProjector::Impl {
 
     JsonObj ev;
     ev["type"] = std::string{"message_start"};
-    ev["message"] = std::move(msg);
+    ev["message"] = msg;
     Emit(out, ev);
   }
 
@@ -785,7 +785,7 @@ struct JsonEventProjector::Impl {
     JsonObj ev;
     ev["type"] = std::string{"turn_end"};
     ev["message"] = std::move(message);
-    ev["toolResults"] = std::move(tool_results);
+    ev["toolResults"] = tool_results;
     Emit(out, ev);
     turn_open = false;
     pending_assistant.reset();
@@ -848,7 +848,7 @@ struct JsonEventProjector::Impl {
         JsonObj end_ae;
         end_ae["type"] = std::string{"toolcall_end"};
         end_ae["contentIndex"] = static_cast<double>(content_index);
-        end_ae["toolCall"] = std::move(tc_obj);
+        end_ae["toolCall"] = tc_obj;
         EmitMessageUpdate(out, std::move(end_ae), assistant->usage);
       }
 
@@ -976,8 +976,8 @@ struct JsonEventProjector::Impl {
     }
     JsonObj ev;
     ev["type"] = std::string{"queue_update"};
-    ev["steering"] = std::move(steering);
-    ev["followUp"] = std::move(follow_up);
+    ev["steering"] = steering;
+    ev["followUp"] = follow_up;
     Emit(out, ev);
   }
 
@@ -1045,7 +1045,7 @@ struct JsonEventProjector::Impl {
     text["type"] = std::string{"text"};
     text["text"] = payload.text;
     content.push_back(std::move(text));
-    partial["content"] = std::move(content);
+    partial["content"] = content;
     partial["details"] = JsonObj{};
 
     JsonObj ev;
@@ -1056,7 +1056,7 @@ struct JsonEventProjector::Impl {
     ev["args"] = it != active_tools.end()
                      ? ParseJsonOrObject(it->second.args_json)
                      : glz::generic(JsonObj{});
-    ev["partialResult"] = std::move(partial);
+    ev["partialResult"] = partial;
     Emit(out, ev);
   }
 
@@ -1076,7 +1076,7 @@ struct JsonEventProjector::Impl {
     end_ev["type"] = std::string{"tool_execution_end"};
     end_ev["toolCallId"] = tool->tool_call_id;
     end_ev["toolName"] = tool->tool_name;
-    end_ev["result"] = std::move(result_obj);
+    end_ev["result"] = result_obj;
     end_ev["isError"] = !tool->success;
     Emit(out, end_ev);
 
@@ -1140,7 +1140,7 @@ struct JsonEventProjector::Impl {
       if (payload.usage.has_value()) {
         res["usage"] = MakeUsageJson(payload.usage);
       }
-      ev["result"] = std::move(res);
+      ev["result"] = res;
     } else {
       ev["result"] = nullptr;
     }
@@ -1183,7 +1183,7 @@ struct JsonEventProjector::Impl {
     }
     JsonObj end_ev;
     end_ev["type"] = std::string{"agent_end"};
-    end_ev["messages"] = std::move(run_messages);
+    end_ev["messages"] = run_messages;
     end_ev["willRetry"] = false;
     Emit(out, end_ev);
 

@@ -3,6 +3,26 @@ Checks: >
   -*,
   bugprone-*,
   clang-analyzer-*,
+  cppcoreguidelines-avoid-non-const-global-variables,
+  cppcoreguidelines-explicit-constructor,
+  cppcoreguidelines-init-variables,
+  cppcoreguidelines-misleading-capture-default-by-value,
+  cppcoreguidelines-missing-std-forward,
+  cppcoreguidelines-noexcept-destructor,
+  cppcoreguidelines-noexcept-move-operations,
+  cppcoreguidelines-pro-type-const-cast,
+  cppcoreguidelines-pro-type-cstyle-cast,
+  cppcoreguidelines-pro-type-member-init,
+  cppcoreguidelines-rvalue-reference-param-not-moved,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-special-member-functions,
+  cppcoreguidelines-use-enum-class,
+  misc-redundant-expression,
+  misc-unused-using-decls,
+  modernize-use-override,
+  performance-for-range-copy,
+  performance-move-const-arg,
+  performance-unnecessary-copy-initialization,
   readability-function-cognitive-complexity,
   readability-identifier-naming,
   -bugprone-easily-swappable-parameters,
@@ -14,6 +34,10 @@ FormatStyle: file
 CheckOptions:
   - key: bugprone-unused-return-value.AllowCastToVoid
     value: 'true'
+  - key: cppcoreguidelines-special-member-functions.AllowSoleDefaultDtor
+    value: 'true'
+  - key: performance-move-const-arg.CheckTriviallyCopyableMove
+    value: 'false'
   - key: readability-function-cognitive-complexity.Threshold
     value: '60'
   - key: readability-function-cognitive-complexity.IgnoreMacros

@@ -184,7 +184,7 @@ glz::generic DeepMergeJsonObjects(const glz::generic& base,
         for (const std::string& s : *over_tools) {
           combined.emplace_back(s);
         }
-        out_map[key] = std::move(combined);
+        out_map[key] = combined;
       } else {
         out_map[key] = val;
       }
@@ -784,7 +784,7 @@ pike::Status UpdateUserSettings(std::string_view agent_dir,
     for (const std::string& m : *patch.enabled_models) {
       arr.emplace_back(m);
     }
-    obj["enabledModels"] = std::move(arr);
+    obj["enabledModels"] = arr;
   }
 
   std::string serialized;

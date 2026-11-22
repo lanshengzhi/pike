@@ -1505,9 +1505,9 @@ void StartReadGroupSearchCall(std::shared_ptr<ReadGroupState>& state,
                               StartFn&& start_fn) {
   state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
   auto done_flag = std::make_shared<bool>(false);
-  detail::SearchOpHandle op =
-      start_fn([state, index, req = call.request,
-                done_flag](pike::Result<std::string> res) {
+  detail::SearchOpHandle op = std::forward<StartFn>(start_fn)(
+      [state, index, req = call.request,
+       done_flag](pike::Result<std::string> res) {
         if (*done_flag || state->finished) {
           return;
         }
@@ -1930,7 +1930,7 @@ void AppendCodemodeImages(std::string& full_text,
 ToolOutcome FormatCodemodeSuccess(const ToolCallRequest& request,
                                   const CodemodeArgs& args,
                                   const ToolPipeline::Config& config,
-                                  CodemodeResult&& res, double wall_seconds) {
+                                  CodemodeResult res, double wall_seconds) {
   std::vector<CodemodeOutputItem> items = std::move(res.output);
   if (res.has_value) {
     items.push_back(CodemodeOutputItem{
@@ -2066,6 +2066,11 @@ std::string FirstLine(std::string_view text) {
 }  // namespace
 
 struct ToolPipeline::Impl {
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
+
   Impl(pike::EventLoop& loop_ref, Config cfg)
       : loop(loop_ref),
         config(std::move(cfg)),
@@ -3126,8 +3131,13 @@ struct ToolPipeline::Impl {
     }
     host_draining = true;
     struct ResetFlag {
-      bool& flag;
+      explicit ResetFlag(bool& f) : flag(f) {}
       ~ResetFlag() { flag = false; }
+      ResetFlag(const ResetFlag&) = delete;
+      ResetFlag& operator=(const ResetFlag&) = delete;
+      ResetFlag(ResetFlag&&) = delete;
+      ResetFlag& operator=(ResetFlag&&) = delete;
+      bool& flag;
     } reset_flag{host_draining};
 
     for (;;) {
@@ -3556,6 +3566,12 @@ struct ToolPipeline::Impl {
                            }
                            self->Advance();
                          });
+      if (cancelled && active_cancel) {
+        auto cancel_fn = std::move(active_cancel);
+        active_cancel = {};
+        cancel_fn();
+        return true;
+      }
       return sync_done;
     }
 
@@ -3632,6 +3648,14 @@ struct ToolPipeline::Impl {
             }
           }
         };
+        if (cancelled || done || !*alive) {
+          auto cancel_fn = std::move(active_cancel);
+          active_cancel = {};
+          if (cancel_fn) {
+            cancel_fn();
+          }
+          return true;
+        }
         return false;
       }
       return true;
@@ -3689,7 +3713,9 @@ struct ToolPipeline::Impl {
       if (!spawned.has_value()) {
         *step_done = true;
         outcomes[idx] = FailOutcome(call.request, std::move(spawned.error()));
-        impl->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+        if (*alive) {
+          impl->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+        }
         return true;
       }
       const pike::OpId proc_op = *spawned;
@@ -3708,6 +3734,16 @@ struct ToolPipeline::Impl {
           }
         }
       };
+      // ProcDriver::Spawn pumps EventLoop::RunUntil during exec confirmation,
+      // so Cancel() can arrive before Spawn() returns `proc_op`.
+      if (cancelled || done || !*alive) {
+        auto cancel_fn = std::move(active_cancel);
+        active_cancel = {};
+        if (cancel_fn) {
+          cancel_fn();
+        }
+        return true;
+      }
       return false;
     }
 
@@ -3763,8 +3799,13 @@ struct ToolPipeline::Impl {
       }
       advancing = true;
       struct ResetAdvancing {
-        bool& flag;
+        explicit ResetAdvancing(bool& f) : flag(f) {}
         ~ResetAdvancing() { flag = false; }
+        ResetAdvancing(const ResetAdvancing&) = delete;
+        ResetAdvancing& operator=(const ResetAdvancing&) = delete;
+        ResetAdvancing(ResetAdvancing&&) = delete;
+        ResetAdvancing& operator=(ResetAdvancing&&) = delete;
+        bool& flag;
       } reset{advancing};
 
       while (!done && step_index < schedule.size()) {

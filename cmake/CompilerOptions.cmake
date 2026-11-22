@@ -22,5 +22,8 @@ target_compile_options(pike_compile_options
     -Wsign-conversion
     -Wshadow
     -Wnon-virtual-dtor
+    -Woverloaded-virtual
+    -Wnull-dereference
+    -Wformat=2
     -Werror
 )

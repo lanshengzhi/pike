@@ -108,14 +108,17 @@ class ErrorBuilder {
   }
 
   template <typename T>
+  // NOLINTNEXTLINE(cppcoreguidelines-explicit-constructor)
   operator Result<T>() && {
     return std::unexpected<Error>(std::move(err_));
   }
 
+  // NOLINTNEXTLINE(cppcoreguidelines-explicit-constructor)
   operator std::unexpected<Error>() && {
     return std::unexpected<Error>(std::move(err_));
   }
 
+  // NOLINTNEXTLINE(cppcoreguidelines-explicit-constructor)
   operator Error() && { return std::move(err_); }
 
  private:

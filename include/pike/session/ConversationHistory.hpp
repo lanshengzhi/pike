@@ -54,10 +54,9 @@ struct SessionContextSettings {
 // which is exactly what the Context Compiler consumes.
 class ConversationHistory {
  public:
-  // Not explicit: value members (e.g. SessionCoordinator's Impl::Owned)
-  // initialize this via omitted-field copy-initialization, which Clang
-  // rejects for explicit constructors.
-  ConversationHistory(std::string session_id = {});
+  ConversationHistory();
+  explicit ConversationHistory(std::string session_id);
+  ~ConversationHistory() = default;
   ConversationHistory(ConversationHistory&& other) noexcept;
   ConversationHistory& operator=(ConversationHistory&& other) noexcept;
   ConversationHistory(const ConversationHistory&) = delete;

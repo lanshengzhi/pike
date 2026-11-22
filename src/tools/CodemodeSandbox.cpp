@@ -1071,6 +1071,14 @@ void ReleasePending(JSContext* ctx, RunState& state) {
 }
 
 struct JsEvaluationGuard {
+  JsEvaluationGuard(JSContext* ctx_in, JSValue* evaluation_in,
+                    std::shared_ptr<RunState> state_in)
+      : ctx(ctx_in), evaluation(evaluation_in), state(std::move(state_in)) {}
+  JsEvaluationGuard(const JsEvaluationGuard&) = delete;
+  JsEvaluationGuard& operator=(const JsEvaluationGuard&) = delete;
+  JsEvaluationGuard(JsEvaluationGuard&&) = delete;
+  JsEvaluationGuard& operator=(JsEvaluationGuard&&) = delete;
+
   JSContext* ctx{nullptr};
   JSValue* evaluation{nullptr};
   std::shared_ptr<RunState> state{};
@@ -1322,6 +1330,12 @@ int OnJsInterrupt(JSContext* /*ctx*/, void* opaque) {
 }
 
 struct QuickJsRuntime {
+  QuickJsRuntime() = default;
+  QuickJsRuntime(const QuickJsRuntime&) = delete;
+  QuickJsRuntime& operator=(const QuickJsRuntime&) = delete;
+  QuickJsRuntime(QuickJsRuntime&&) = delete;
+  QuickJsRuntime& operator=(QuickJsRuntime&&) = delete;
+
   JSRuntime* runtime{nullptr};
   JSContext* context{nullptr};
   ~QuickJsRuntime() {
@@ -1558,8 +1572,13 @@ struct CodemodeSandbox::Impl {
     state->deadline = EventLoop::Now() + budget;
     active_run = state;
     struct ClearActive {
-      std::weak_ptr<RunState>& slot;
+      explicit ClearActive(std::weak_ptr<RunState>& s) : slot(s) {}
       ~ClearActive() { slot.reset(); }
+      ClearActive(const ClearActive&) = delete;
+      ClearActive& operator=(const ClearActive&) = delete;
+      ClearActive(ClearActive&&) = delete;
+      ClearActive& operator=(ClearActive&&) = delete;
+      std::weak_ptr<RunState>& slot;
     } clear_active{active_run};
 
     QuickJsRuntime quickjs;
@@ -1583,8 +1602,7 @@ struct CodemodeSandbox::Impl {
 
     const std::string source{input.script};
     JSValue evaluation = JS_UNDEFINED;
-    JsEvaluationGuard guard{
-        .ctx = ctx, .evaluation = &evaluation, .state = state};
+    JsEvaluationGuard guard{ctx, &evaluation, state};
     {
       const pike::Status eval_st =
           EvalAsyncScript(ctx, source, *state, evaluation);

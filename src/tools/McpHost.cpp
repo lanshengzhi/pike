@@ -37,6 +37,12 @@ int ExposureRank(ToolExposure exposure) noexcept {
 }  // namespace
 
 struct McpHost::Impl {
+  Impl() = default;
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
+
   struct ServerEntry {
     McpServerDefinition def{};
     std::unique_ptr<McpToolSource> client{};
@@ -220,7 +226,7 @@ struct McpHost::Impl {
         return;
       }
       if (!started.has_value()) {
-        const McpProtocolError proto_err = started.error();
+        const McpProtocolError& proto_err = started.error();
         if (fail_fast) {
           auto self = shared_from_this();
           (void)loop.ScheduleTimerAfter(

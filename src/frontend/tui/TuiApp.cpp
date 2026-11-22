@@ -295,6 +295,8 @@ class ResizeWatcher {
 
   ResizeWatcher(const ResizeWatcher&) = delete;
   ResizeWatcher& operator=(const ResizeWatcher&) = delete;
+  ResizeWatcher(ResizeWatcher&&) = delete;
+  ResizeWatcher& operator=(ResizeWatcher&&) = delete;
 
  private:
   pike::EventLoop& loop_;

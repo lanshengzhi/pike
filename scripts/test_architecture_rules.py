@@ -418,6 +418,111 @@ expect_fail(
     "duplicate TEST_CASE name",
 )
 
+# 10. No blocking wait calls outside EventLoop
+expect_pass(
+    "EventLoop may call epoll_wait",
+    rules.check_no_blocking_wait_calls(
+        "src/support/EventLoop.cpp",
+        'int n = epoll_wait(fd, events, 64, timeout);\n',
+    ),
+)
+expect_pass(
+    "member method named poll or select is allowed",
+    rules.check_no_blocking_wait_calls(
+        "src/frontend/tui/TuiApp.cpp",
+        'driver.poll(); ptr->select(1); // sleep(1)\n',
+    ),
+)
+expect_fail(
+    "sleep outside EventLoop fails",
+    rules.check_no_blocking_wait_calls(
+        "src/tools/ToolPipeline.cpp",
+        'void wait() { ::sleep(1); }\n',
+    ),
+    "forbidden blocking wait call",
+)
+expect_fail(
+    "poll outside EventLoop fails",
+    rules.check_no_blocking_wait_calls(
+        "src/frontend/tui/TerminalInput.cpp",
+        'int r = poll(&pfd, 1, 10);\n',
+    ),
+    "forbidden blocking wait call",
+)
+
+# 11. No throwing stdlib APIs under -fno-exceptions
+expect_pass(
+    "non-throwing filesystem overloads with error_code pass",
+    rules.check_no_throwing_stdlib(
+        "src/config/Settings.cpp",
+        'std::error_code ec;\n'
+        'bool ok = fs::exists(fs::path{p}, ec);\n'
+        'fs::rename(a, b, ec);\n'
+        'auto cwd = std::filesystem::current_path(ec);\n',
+    ),
+)
+expect_fail(
+    "rejects <regex> header",
+    rules.check_no_throwing_stdlib(
+        "src/tools/BuiltinSearchTools.cpp",
+        '#include <regex>\n',
+    ),
+    "<regex>",
+)
+expect_fail(
+    "rejects std::stoi",
+    rules.check_no_throwing_stdlib(
+        "src/config/Settings.cpp",
+        'int n = std::stoi(s);\n',
+    ),
+    "std::stoi",
+)
+expect_fail(
+    "rejects throwing fs::exists(path) without error_code",
+    rules.check_no_throwing_stdlib(
+        "src/config/Settings.cpp",
+        'bool ok = fs::exists(fs::path{p});\n',
+    ),
+    "std::filesystem::exists()",
+)
+expect_fail(
+    "rejects throwing std::filesystem::rename(a, b) without error_code",
+    rules.check_no_throwing_stdlib(
+        "src/config/Settings.cpp",
+        'std::filesystem::rename(a, b);\n',
+    ),
+    "std::filesystem::rename()",
+)
+
+# 12. No bare NOLINT comments without explicit check names
+expect_pass(
+    "explicit NOLINT(check) and NOLINTEND pass",
+    rules.check_no_bare_nolint(
+        "include/pike/support/Result.hpp",
+        '// NOLINT(cppcoreguidelines-explicit-constructor)\n'
+        '// NOLINTNEXTLINE(readability-identifier-naming)\n'
+        '// NOLINTBEGIN(bugprone-foo)\n'
+        '// NOLINTEND\n'
+        'const char* s = "NOLINT";\n',
+    ),
+)
+expect_fail(
+    "rejects bare NOLINT",
+    rules.check_no_bare_nolint(
+        "src/support/Result.cpp",
+        'int x = 0; // NOLINT\n',
+    ),
+    'bare "NOLINT"',
+)
+expect_fail(
+    "rejects bare NOLINTNEXTLINE",
+    rules.check_no_bare_nolint(
+        "src/support/Result.cpp",
+        '// NOLINTNEXTLINE\nint x = 0;\n',
+    ),
+    'bare "NOLINTNEXTLINE"',
+)
+
 if failed:
     sys.exit(1)
 print("PASS: architecture rules tests")

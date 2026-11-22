@@ -60,6 +60,10 @@ struct McpStdioClient::Impl {
   };
 
   explicit Impl(pike::EventLoop& loop_ref) : loop(loop_ref), procs(loop_ref) {}
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
 
   ~Impl() {
     *alive = false;
@@ -679,7 +683,7 @@ McpOperation McpStdioClient::StartReadResource(
   auto inner = impl.peer.StartReadResource(
       uri, timeout.value_or(impl.config.request_timeout), impl.MakeExchange(),
       [&loop = impl.loop, op, cb = std::move(on_complete)](
-          McpResult<McpReadResourceResult> result) mutable {
+          McpResult<McpReadResourceResult>&& result) mutable {
         if (cb) {
           cb(std::move(result));
         }

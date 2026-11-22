@@ -55,6 +55,10 @@ struct McpHttpClient::Impl {
         presenter(std::move(authorization_presenter)) {}
 
   ~Impl() { *alive = false; }
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
 
   // ---- transport seam (what the peer cannot know) ----
 
@@ -862,7 +866,7 @@ McpOperation McpHttpClient::StartReadResource(
   auto inner = impl.peer.StartReadResource(
       uri, timeout.value_or(impl.config.request_timeout), impl.MakeExchange(),
       [&loop = impl.loop, op, cb = std::move(on_complete)](
-          McpResult<McpReadResourceResult> result) mutable {
+          McpResult<McpReadResourceResult>&& result) mutable {
         if (cb) {
           cb(std::move(result));
         }

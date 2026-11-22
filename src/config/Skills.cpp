@@ -162,7 +162,7 @@ void ScanSkillsDir(const std::string& dir, ResourceScope scope,
     if (entry.path().filename() != "SKILL.md") {
       continue;
     }
-    const fs::path full_path = entry.path();
+    const fs::path& full_path = entry.path();
     ec.clear();
     if (!fs::is_regular_file(full_path, ec) || ec) {
       continue;
@@ -184,7 +184,7 @@ void ScanSkillsDir(const std::string& dir, ResourceScope scope,
     if (fname.empty() || fname.front() == '.' || fname == "node_modules") {
       continue;
     }
-    const fs::path full_path = entry.path();
+    const fs::path& full_path = entry.path();
     ec.clear();
     const bool is_dir = fs::is_directory(full_path, ec);
     if (ec) {

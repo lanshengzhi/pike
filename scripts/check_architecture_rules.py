@@ -360,10 +360,95 @@ BLOCKING_PROCESS_EXEMPT_PATHS = frozenset({
     'src/frontend/tui/TuiApp.cpp',
 })
 
+FORBIDDEN_BLOCKING_WAIT_RE = re.compile(
+    r'(?<![.\w>])(?:sleep|usleep|nanosleep|select|pselect|poll|ppoll|epoll_wait|epoll_pwait)\s*\('
+)
+BLOCKING_WAIT_EXEMPT_PATHS = frozenset({
+    'src/support/EventLoop.cpp',
+})
+
+FORBIDDEN_THROWING_STDLIB_RE = re.compile(
+    r'\bstd\s*::\s*(?:stoi|stol|stoll|stoul|stoull|stof|stod|stold|regex|wregex|smatch|cmatch)\b'
+)
+_FS_CALL_RE = re.compile(
+    r'\b(?:std\s*::\s*filesystem|fs)\s*::\s*([a-z_]+)\s*\('
+)
+# Minimum argument count for the non-throwing (std::error_code&) overload of
+# each std::filesystem free function. Calling with fewer arguments invokes the
+# throwing overload, which calls std::terminate() under -fno-exceptions.
+FS_MIN_NONTHROWING_ARGS = {
+    'current_path': 1,
+    'temp_directory_path': 1,
+    'exists': 2,
+    'is_directory': 2,
+    'is_regular_file': 2,
+    'is_symlink': 2,
+    'file_size': 2,
+    'create_directory': 2,
+    'create_directories': 2,
+    'remove': 2,
+    'remove_all': 2,
+    'canonical': 2,
+    'weakly_canonical': 2,
+    'absolute': 2,
+    'relative': 2,
+    'proximate': 2,
+    'status': 2,
+    'symlink_status': 2,
+    'read_symlink': 2,
+    'space': 2,
+    'hard_link_count': 2,
+    'last_write_time': 2,
+    'rename': 3,
+    'equivalent': 3,
+    'resize_file': 3,
+    'copy': 3,
+    'copy_file': 3,
+    'permissions': 3,
+}
+
+_BARE_NOLINT_RE = re.compile(r'\bNOLINT(?:NEXTLINE|BEGIN)?\b(?!\s*\([^)\n]+\))')
+
 _TEST_CASE_RE = re.compile(
     r'\bTEST_CASE\s*\(((?:\s*"(?:\\.|[^"\\])*")+)\s*\)'
 )
 _STRING_PART_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+
+
+def _count_call_args(source, open_paren_index):
+    """Count top-level comma-separated arguments starting at '(' or return None if unbalanced."""
+    depth_paren = 1
+    depth_brace = 0
+    depth_bracket = 0
+    has_token = False
+    commas = 0
+    i = open_paren_index + 1
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == '(':
+            depth_paren += 1
+            has_token = True
+        elif ch == ')':
+            depth_paren -= 1
+            if depth_paren == 0:
+                return (commas + 1) if has_token else 0
+        elif ch == '{':
+            depth_brace += 1
+            has_token = True
+        elif ch == '}':
+            depth_brace = max(0, depth_brace - 1)
+        elif ch == '[':
+            depth_bracket += 1
+            has_token = True
+        elif ch == ']':
+            depth_bracket = max(0, depth_bracket - 1)
+        elif ch == ',' and depth_paren == 1 and depth_brace == 0 and depth_bracket == 0:
+            commas += 1
+        elif not ch.isspace():
+            has_token = True
+        i += 1
+    return None
 
 
 def check_no_blocking_process_calls(rel_path, source):
@@ -378,6 +463,64 @@ def check_no_blocking_process_calls(rel_path, source):
             f'{rel_path}:{line_no}: forbidden blocking process call "{sym}()" outside ProcDriver '
             f'(AGENTS.md rule 3 / ADR-0001: all subprocess I/O runs on the single-threaded EventLoop)'
         )
+    return errors
+
+
+def check_no_blocking_wait_calls(rel_path, source):
+    errors = []
+    if rel_path in BLOCKING_WAIT_EXEMPT_PATHS:
+        return errors
+    code_only = strip_comments_and_literals(source)
+    for m in FORBIDDEN_BLOCKING_WAIT_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        sym = m.group(0).rstrip('(').strip()
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden blocking wait call "{sym}()" outside EventLoop '
+            f'(AGENTS.md rule 3 / ADR-0001: all waits run on the single-threaded EventLoop)'
+        )
+    return errors
+
+
+def check_no_throwing_stdlib(rel_path, source):
+    errors = []
+    for line_no, inc in iter_includes(source):
+        if inc == 'regex':
+            errors.append(
+                f'{rel_path}:{line_no}: forbidden throwing header <regex> under -fno-exceptions '
+                f'(AGENTS.md rule 1: throwing stdlib APIs abort under -fno-exceptions)'
+            )
+    code_only = strip_comments_and_literals(source)
+    for m in FORBIDDEN_THROWING_STDLIB_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden throwing stdlib symbol "{m.group(0)}" under -fno-exceptions '
+            f'(AGENTS.md rule 1: use std::from_chars or explicit parsing instead)'
+        )
+    for m in _FS_CALL_RE.finditer(code_only):
+        fn = m.group(1)
+        min_args = FS_MIN_NONTHROWING_ARGS.get(fn)
+        if min_args is None:
+            continue
+        argc = _count_call_args(code_only, m.end() - 1)
+        if argc is not None and argc < min_args:
+            line_no = code_only.count('\n', 0, m.start()) + 1
+            errors.append(
+                f'{rel_path}:{line_no}: throwing std::filesystem::{fn}() overload without std::error_code '
+                f'(AGENTS.md rule 1: pass std::error_code so filesystem errors do not abort under -fno-exceptions)'
+            )
+    return errors
+
+
+def check_no_bare_nolint(rel_path, source):
+    errors = []
+    for m in _CPP_COMMENT.finditer(source):
+        comment = m.group(0)
+        for nm in _BARE_NOLINT_RE.finditer(comment):
+            line_no = source.count('\n', 0, m.start() + nm.start()) + 1
+            errors.append(
+                f'{rel_path}:{line_no}: bare "{nm.group(0)}" without explicit check name '
+                f'(specify checks explicitly, e.g. NOLINT(check-name))'
+            )
     return errors
 
 
@@ -405,6 +548,9 @@ def check_source_file(rel_path, source):
     errors.extend(check_header_hygiene(rel_path, source))
     errors.extend(check_single_threaded(rel_path, source))
     errors.extend(check_no_blocking_process_calls(rel_path, source))
+    errors.extend(check_no_blocking_wait_calls(rel_path, source))
+    errors.extend(check_no_throwing_stdlib(rel_path, source))
+    errors.extend(check_no_bare_nolint(rel_path, source))
     errors.extend(check_source_layering(rel_path, source))
     errors.extend(check_no_run_until(rel_path, source))
     errors.extend(check_no_terminal_escapes(rel_path, source))

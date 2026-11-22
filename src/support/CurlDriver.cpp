@@ -128,6 +128,11 @@ struct CurlDriver::Impl {
     }
   }
 
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
+
   ~Impl() {
     // In-flight transfers resolve through the same public contract as any
     // other abort: on_complete fires exactly once per started transfer with

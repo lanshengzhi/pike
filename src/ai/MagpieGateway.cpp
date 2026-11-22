@@ -1128,6 +1128,10 @@ const ModelInfo* MagpieCatalog::FindModel(
 struct MagpieGateway::Impl {
   Impl(EventLoop& loop_ref, pike::HttpClient& http_ref, Config cfg)
       : loop(loop_ref), http(http_ref), config(std::move(cfg)) {}
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
 
   ~Impl() {
     *alive = false;
