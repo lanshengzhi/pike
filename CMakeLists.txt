@@ -129,6 +129,9 @@ target_link_libraries(pike_ai
 # ---- Tools Layer (pike_tools): five-stage Tool Pipeline, built-in tools ----
 add_library(pike_tools STATIC
   src/tools/ToolPipeline.cpp
+  src/tools/ToolPipelineCodemode.cpp
+  src/tools/ToolWireSchemas.cpp
+  src/tools/BuiltinFileTools.cpp
   src/tools/ToolSearchRanker.cpp
   src/tools/ToolImageUtils.cpp
   src/tools/BuiltinSearchTools.cpp
