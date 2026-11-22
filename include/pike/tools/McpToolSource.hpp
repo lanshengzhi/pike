@@ -20,13 +20,14 @@ namespace pike::tools {
 // transport.
 class McpToolSource {
  public:
-  using CallToolCallback = std::function<void(McpResult<McpCallResult>)>;
+  using CallToolCallback =
+      std::move_only_function<void(McpResult<McpCallResult>)>;
   using ListResourcesCallback =
-      std::function<void(McpResult<McpResourcesPage>)>;
+      std::move_only_function<void(McpResult<McpResourcesPage>)>;
   using ListResourceTemplatesCallback =
-      std::function<void(McpResult<McpResourceTemplatesPage>)>;
+      std::move_only_function<void(McpResult<McpResourceTemplatesPage>)>;
   using ReadResourceCallback =
-      std::function<void(McpResult<McpReadResourceResult>)>;
+      std::move_only_function<void(McpResult<McpReadResourceResult>)>;
 
   virtual ~McpToolSource() = default;
 

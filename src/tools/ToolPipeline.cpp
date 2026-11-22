@@ -1329,16 +1329,16 @@ struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
   pike::ProcDriver& procs;
   const ToolPipeline::Config& config;
   std::vector<ToolOutcome>& outcomes;
-  std::function<void()> on_done{};
+  std::move_only_function<void()> on_done{};
   std::vector<std::shared_ptr<ReadTask>> tasks{};
-  std::vector<std::function<void()>> search_cancels{};
+  std::vector<std::move_only_function<void()>> search_cancels{};
   std::size_t remaining{0};
   bool finished{false};
 
   ReadGroupState(pike::EventLoop& loop_ref, pike::ProcDriver& procs_ref,
                  const ToolPipeline::Config& cfg,
                  std::vector<ToolOutcome>& outcomes_ref,
-                 std::function<void()> done_cb)
+                 std::move_only_function<void()> done_cb)
       : loop(loop_ref),
         procs(procs_ref),
         config(cfg),
@@ -1583,12 +1583,12 @@ void StartReadGroupEntry(pike::EventLoop& loop, pike::ProcDriver& procs,
   }
 }
 
-std::function<void()> StartReadGroup(
+std::move_only_function<void()> StartReadGroup(
     pike::EventLoop& loop, pike::ProcDriver& procs,
     const ToolPipeline::Config& config,
     const std::vector<std::optional<ValidatedCall>>& validated,
     std::span<const std::size_t> indices, std::vector<ToolOutcome>& outcomes,
-    std::function<void()> on_done) {
+    std::move_only_function<void()> on_done) {
   if (indices.empty()) {
     if (on_done) {
       on_done();
@@ -3483,7 +3483,7 @@ struct ToolPipeline::Impl {
     std::vector<ToolOutcome> outcomes{};
     std::size_t step_index{0};
     BatchCallback on_complete{};
-    std::function<void()> active_cancel{};
+    std::move_only_function<void()> active_cancel{};
     bool cancelled{false};
     bool done{false};
     bool advancing{false};

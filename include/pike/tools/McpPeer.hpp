@@ -21,7 +21,7 @@ namespace pike::tools {
 // McpErrorKind::kCancelled.
 struct McpOperation {
   pike::OpId op{0};
-  std::function<void()> cancel{};
+  std::move_only_function<void()> cancel{};
 };
 
 // What an MCP peer does at a message from its server that the JSON-RPC
@@ -63,14 +63,15 @@ enum class McpRequestKind : std::uint8_t {
 // exactly once with the server's matching response (already validated through
 // McpPeer::MatchResponse) or a structured error. `timeout` bounds the whole
 // wait; `method` is for transport diagnostics.
-using McpExchangeCallback = std::function<void(McpResult<McpIncoming>)>;
+using McpExchangeCallback =
+    std::move_only_function<void(McpResult<McpIncoming>)>;
 using McpExchange = std::function<McpOperation(
     std::int64_t id, McpRequestKind kind, std::string_view method,
     std::string_view frame, std::chrono::milliseconds timeout,
     McpExchangeCallback on_complete)>;
 
 // One non-blocking notification delivery, as the transport performs it.
-using McpNotifyCallback = std::function<void(McpResult<void>)>;
+using McpNotifyCallback = std::move_only_function<void(McpResult<void>)>;
 using McpNotify =
     std::function<McpOperation(std::string_view frame, McpNotifyCallback)>;
 
@@ -100,14 +101,15 @@ using McpNotify =
 // frontends.
 class McpPeer {
  public:
-  using VoidCallback = std::function<void(McpResult<void>)>;
-  using CallToolCallback = std::function<void(McpResult<McpCallResult>)>;
+  using VoidCallback = std::move_only_function<void(McpResult<void>)>;
+  using CallToolCallback =
+      std::move_only_function<void(McpResult<McpCallResult>)>;
   using ListResourcesCallback =
-      std::function<void(McpResult<McpResourcesPage>)>;
+      std::move_only_function<void(McpResult<McpResourcesPage>)>;
   using ListResourceTemplatesCallback =
-      std::function<void(McpResult<McpResourceTemplatesPage>)>;
+      std::move_only_function<void(McpResult<McpResourceTemplatesPage>)>;
   using ReadResourceCallback =
-      std::function<void(McpResult<McpReadResourceResult>)>;
+      std::move_only_function<void(McpResult<McpReadResourceResult>)>;
 
   // `server_name` scopes every error the conversation raises;
   // `policy` decides how far a protocol violation reaches (see the enum).

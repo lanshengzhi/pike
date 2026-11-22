@@ -46,7 +46,7 @@ struct McpHttpServerConfig {
 // initialize without the stale session id and retries once.
 class McpHttpClient final : public McpToolSource {
  public:
-  using StartCallback = std::function<void(McpResult<void>)>;
+  using StartCallback = std::move_only_function<void(McpResult<void>)>;
 
   // `transport` must outlive this client; the presenter is invoked on the
   // reactor thread with the authorization URL the user must open.

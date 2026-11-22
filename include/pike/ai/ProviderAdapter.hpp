@@ -21,7 +21,7 @@ namespace pike::ai {
 class ProviderAdapter {
  public:
   using EventCallback = std::function<void(const StreamEvent&)>;
-  using CompletionCallback = std::function<void(pike::Result<void>)>;
+  using CompletionCallback = std::move_only_function<void(pike::Result<void>)>;
 
   virtual ~ProviderAdapter() = default;
 
@@ -79,9 +79,10 @@ class ProviderAdapter {
 
   struct ModelCallOp {
     pike::OpId op{0};
-    std::function<void()> cancel{};
+    std::move_only_function<void()> cancel{};
   };
-  using JsonCompletionCallback = std::function<void(pike::Result<std::string>)>;
+  using JsonCompletionCallback =
+      std::move_only_function<void(pike::Result<std::string>)>;
 
   // Optional non-blocking Model Gateway capability endpoints for codemode
   // `models.*` forwarding (ADR-0011).

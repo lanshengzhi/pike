@@ -507,28 +507,38 @@ TEST_CASE(
                  if (in_flight > max_in_flight) {
                    max_in_flight = in_flight;
                  }
-                 auto cancelled = std::make_shared<bool>(false);
+                 struct PendingState {
+                   bool cancelled{false};
+                   pike::tools::DynamicTool::CompletionCallback done{};
+                 };
+                 auto state = std::make_shared<PendingState>(
+                     PendingState{.done = std::move(done)});
                  const pike::OpId timer = loop.ScheduleTimerAfter(
-                     std::chrono::milliseconds{40},
-                     [req, done, cancelled, &in_flight]() {
-                       if (*cancelled) {
+                     std::chrono::milliseconds{40}, [req, state, &in_flight]() {
+                       if (state->cancelled) {
                          return;
                        }
                        --in_flight;
-                       done("dyn:" + req.arguments);
+                       auto cb = std::move(state->done);
+                       if (cb) {
+                         cb("dyn:" + req.arguments);
+                       }
                      });
                  return pike::tools::AsyncToolOp{
                      .op = timer,
                      .cancel =
-                         [&loop, timer, cancelled, &in_flight, done]() {
-                           if (*cancelled) {
+                         [&loop, timer, state, &in_flight]() {
+                           if (state->cancelled) {
                              return;
                            }
-                           *cancelled = true;
+                           state->cancelled = true;
                            --in_flight;
                            (void)loop.CancelTimer(timer);
-                           done(pike::Fail(pike::ErrorCode::kCancelled,
+                           auto cb = std::move(state->done);
+                           if (cb) {
+                             cb(pike::Fail(pike::ErrorCode::kCancelled,
                                            "Operation aborted"));
+                           }
                          },
                  };
                }})

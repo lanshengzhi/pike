@@ -60,7 +60,7 @@ struct McpHost::Impl {
   ToolPipeline* pipeline{nullptr};
   std::vector<std::string> resource_tools{};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
-  std::vector<std::pair<std::uint64_t, std::function<void()>>>
+  std::vector<std::pair<std::uint64_t, std::move_only_function<void()>>>
       active_reconnects{};
   std::uint64_t next_reconnect_id{1};
 
@@ -375,14 +375,14 @@ struct McpHost::Impl {
     std::vector<std::size_t> targets{};
     std::size_t pos{0};
     pike::OpId op{0};
-    std::function<void(Status)> on_complete{};
+    std::move_only_function<void(Status)> on_complete{};
     McpOperation active{};
     bool done{false};
 
     ReconnectState(pike::EventLoop& loop_ref, Impl* impl_ptr,
                    std::shared_ptr<bool> alive_flag, std::uint64_t id,
                    std::vector<std::size_t> t, pike::OpId op_id,
-                   std::function<void(Status)> cb)
+                   std::move_only_function<void(Status)> cb)
         : loop(loop_ref),
           impl(impl_ptr),
           alive(std::move(alive_flag)),
@@ -740,10 +740,10 @@ Status McpHost::DisableServer(std::string_view server_name) {
               "unknown MCP server '" + std::string{server_name} + "'");
 }
 
-McpOperation McpHost::StartReconnect(pike::EventLoop& loop,
-                                     std::string_view server_name,
-                                     std::function<void(Status)> on_complete,
-                                     bool enable_if_disabled) {
+McpOperation McpHost::StartReconnect(
+    pike::EventLoop& loop, std::string_view server_name,
+    std::move_only_function<void(Status)> on_complete,
+    bool enable_if_disabled) {
   const pike::OpId op = loop.CreateOp();
   if (!impl_ || impl_->pipeline == nullptr) {
     if (on_complete) {

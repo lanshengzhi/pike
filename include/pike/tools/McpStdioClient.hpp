@@ -55,7 +55,7 @@ struct McpServerConfig {
 // kTransportClosed.
 class McpStdioClient final : public McpToolSource {
  public:
-  using StartCallback = std::function<void(McpResult<void>)>;
+  using StartCallback = std::move_only_function<void(McpResult<void>)>;
 
   explicit McpStdioClient(pike::EventLoop& loop);
   ~McpStdioClient() override;

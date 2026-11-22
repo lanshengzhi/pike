@@ -1052,7 +1052,7 @@ pike::Result<std::string> ExecuteLs(const std::string& resolved_dir,
 SearchOpHandle StartGrep(
     pike::EventLoop& loop, pike::ProcDriver& procs, const GrepParams& params,
     const std::string& search_path,
-    std::function<void(pike::Result<std::string>)> on_complete) {
+    std::move_only_function<void(pike::Result<std::string>)> on_complete) {
   struct stat st{};
   if (::stat(search_path.c_str(), &st) != 0) {
     if (on_complete) {
@@ -1110,9 +1110,9 @@ SearchOpHandle StartGrep(
     spawn_cfg.working_directory = search_path;
   }
 
-  auto cb_ptr =
-      std::make_shared<std::function<void(pike::Result<std::string>)>>(
-          std::move(on_complete));
+  auto cb_ptr = std::make_shared<
+      std::move_only_function<void(pike::Result<std::string>)>>(
+      std::move(on_complete));
   auto spawned = procs.Spawn(
       std::move(argv), std::move(spawn_cfg), {},
       [cb_ptr, search_path, is_directory, effective_limit,
@@ -1295,7 +1295,7 @@ pike::Result<std::string> FormatFdOutcome(
 SearchOpHandle StartFind(
     pike::EventLoop& loop, pike::ProcDriver& procs, const FindParams& params,
     const std::string& search_path,
-    std::function<void(pike::Result<std::string>)> on_complete) {
+    std::move_only_function<void(pike::Result<std::string>)> on_complete) {
   struct stat st{};
   if (::stat(search_path.c_str(), &st) != 0) {
     if (on_complete) {
@@ -1330,9 +1330,9 @@ SearchOpHandle StartFind(
   pike::ProcDriver::SpawnConfig spawn_cfg{};
   spawn_cfg.max_output_bytes = std::size_t{4} << 20;
 
-  auto cb_ptr =
-      std::make_shared<std::function<void(pike::Result<std::string>)>>(
-          std::move(on_complete));
+  auto cb_ptr = std::make_shared<
+      std::move_only_function<void(pike::Result<std::string>)>>(
+      std::move(on_complete));
   auto spawned =
       procs.Spawn(std::move(argv), std::move(spawn_cfg), {},
                   [cb_ptr, search_path, effective_limit](

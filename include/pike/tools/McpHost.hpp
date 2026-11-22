@@ -78,7 +78,7 @@ class McpHost {
   McpHost(const McpHost&) = delete;
   McpHost& operator=(const McpHost&) = delete;
 
-  using StartCallback = std::function<void(Result<McpHost>)>;
+  using StartCallback = std::move_only_function<void(Result<McpHost>)>;
 
   [[nodiscard]] static McpOperation Start(
       pike::EventLoop& loop, ToolPipeline& pipeline, const McpConfig& config,
@@ -124,7 +124,8 @@ class McpHost {
   // single server).
   [[nodiscard]] McpOperation StartReconnect(
       pike::EventLoop& loop, std::string_view server_name,
-      std::function<void(Status)> on_complete, bool enable_if_disabled = false);
+      std::move_only_function<void(Status)> on_complete,
+      bool enable_if_disabled = false);
 
  private:
   struct Impl;

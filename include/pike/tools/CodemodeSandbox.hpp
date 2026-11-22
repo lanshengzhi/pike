@@ -67,10 +67,10 @@ struct CodemodeHostOutcome {
 // run has already returned (for example after a timeout cancel).
 struct CodemodeHostOperation {
   pike::OpId op{0};
-  std::function<void()> cancel{};
+  std::move_only_function<void()> cancel{};
 };
 
-using CodemodeHostCallback = std::function<void(CodemodeHostOutcome)>;
+using CodemodeHostCallback = std::move_only_function<void(CodemodeHostOutcome)>;
 
 // Starts an asynchronous host call on the reactor. The invoker must invoke
 // `complete` exactly once, possibly synchronously, when the call resolves.

@@ -57,10 +57,10 @@ class McpOAuthSession {
   // `server_url`, and refreshes it proactively if inside the refresh skew
   // window. An expired credential without a refresh token is discarded so the
   // server's 401 drives a fresh authorization-code flow.
-  using OpenCallback =
-      std::function<void(McpResult<std::unique_ptr<McpOAuthSession>>)>;
-  using BearerCallback = std::function<void(McpResult<std::string>)>;
-  using RecoverCallback = std::function<void(McpResult<void>)>;
+  using OpenCallback = std::move_only_function<void(
+      McpResult<std::unique_ptr<McpOAuthSession>>)>;
+  using BearerCallback = std::move_only_function<void(McpResult<std::string>)>;
+  using RecoverCallback = std::move_only_function<void(McpResult<void>)>;
 
   [[nodiscard]] static McpOperation StartOpen(
       pike::EventLoop& loop, std::string server_name, std::string server_url,

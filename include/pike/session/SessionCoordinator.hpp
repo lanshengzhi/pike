@@ -228,16 +228,17 @@ using CompactionSummarizer =
 // MCP servers for the refreshed Project Trust state. Invokes `done` with the
 // registered MCP tool count on success or an error on failure.
 using McpReloadHook = std::function<void(
-    bool project_trusted, std::function<void(pike::Result<std::size_t>)> done)>;
+    bool project_trusted,
+    std::move_only_function<void(pike::Result<std::size_t>)> done)>;
 
 // Hooks wired by FrontendRuntime so SessionCoordinator can project `/mcp`
 // state and render the `<mcp_servers>` system-prompt section without owning
 // McpHost directly.
 using McpSnapshotProvider = std::function<std::vector<ReadMcpServer>()>;
 using McpServersSectionProvider = std::function<std::string()>;
-using McpManageHook =
-    std::function<void(const ManageMcp& command,
-                       std::function<void(pike::Result<std::string>)> done)>;
+using McpManageHook = std::function<void(
+    const ManageMcp& command,
+    std::move_only_function<void(pike::Result<std::string>)> done)>;
 
 // Session-lifetime owner of command admission, active branch selection,
 // activity serialization, and coordinated history commits (GLOSSARY.md

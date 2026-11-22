@@ -744,8 +744,8 @@ Status RegisterMcpTools(ToolPipeline& pipeline, McpToolSource& source,
             DynamicTool::RichCompletionCallback on_complete) -> AsyncToolOp {
       McpOperation op = source.StartCallTool(
           tool_name, request.arguments,
-          [server_name, tool_name,
-           cb = std::move(on_complete)](McpResult<McpCallResult> result) {
+          [server_name, tool_name, cb = std::move(on_complete)](
+              McpResult<McpCallResult> result) mutable {
             if (cb) {
               cb(TranslateMcpCallResult(server_name, tool_name,
                                         std::move(result)));

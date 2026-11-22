@@ -500,8 +500,9 @@ struct FrontendRuntime::Impl {
     return pike::Ok();
   }
 
-  void HandleMcpReload(bool project_trusted,
-                       std::function<void(pike::Result<std::size_t>)> done) {
+  void HandleMcpReload(
+      bool project_trusted,
+      std::move_only_function<void(pike::Result<std::size_t>)> done) {
     mcp_host.Stop();
     if (no_mcp) {
       done(std::size_t{0});
@@ -532,8 +533,9 @@ struct FrontendRuntime::Impl {
         http_client.get(), on_oauth, &reload_opts);
   }
 
-  void HandleMcpManage(const pike::session::ManageMcp& cmd,
-                       std::function<void(pike::Result<std::string>)> done) {
+  void HandleMcpManage(
+      const pike::session::ManageMcp& cmd,
+      std::move_only_function<void(pike::Result<std::string>)> done) {
     if (no_mcp) {
       done(pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "MCP is disabled (--no-mcp)"));
@@ -625,12 +627,12 @@ struct FrontendRuntime::Impl {
     };
     session_config.mcp_reload_hook =
         [this](bool project_trusted,
-               std::function<void(pike::Result<std::size_t>)> done) {
+               std::move_only_function<void(pike::Result<std::size_t>)> done) {
           HandleMcpReload(project_trusted, std::move(done));
         };
     session_config.mcp_manage_hook =
         [this](const pike::session::ManageMcp& cmd,
-               std::function<void(pike::Result<std::string>)> done) {
+               std::move_only_function<void(pike::Result<std::string>)> done) {
           HandleMcpManage(cmd, std::move(done));
         };
   }

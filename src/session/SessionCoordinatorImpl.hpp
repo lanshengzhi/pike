@@ -124,8 +124,8 @@ struct SessionCoordinator::Impl {
   std::shared_ptr<PromptRun> active_run{};
   std::optional<pike::Error> last_run_error{};
   std::optional<pike::OpId> active_user_bash_op{};
-  std::function<void()> active_user_bash_cancel{};
-  std::function<void()> active_compact_cancel{};
+  std::move_only_function<void()> active_user_bash_cancel{};
+  std::move_only_function<void()> active_compact_cancel{};
   bool active_reload_in_flight{false};
   bool active_mcp_in_flight{false};
   std::vector<pike::ai::ToolSchema> pending_tools_added{};

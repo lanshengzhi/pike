@@ -36,7 +36,7 @@ struct CompactionRequest {
 // Handle for one asynchronous compaction pass.
 struct CompactionOp {
   pike::OpId op{0};
-  std::function<void()> cancel{};
+  std::move_only_function<void()> cancel{};
 };
 
 // Deep context compaction module (GLOSSARY.md "Context Compaction").
@@ -46,8 +46,8 @@ struct CompactionOp {
 // UTF-8-safe truncation, and CompactionBoundaryRecord construction.
 class ContextCompaction {
  public:
-  using CompactionCallback =
-      std::function<void(Result<std::optional<CompactionBoundaryRecord>>)>;
+  using CompactionCallback = std::move_only_function<void(
+      Result<std::optional<CompactionBoundaryRecord>>)>;
 
   ContextCompaction() = default;
   explicit ContextCompaction(CompactionConfig config);

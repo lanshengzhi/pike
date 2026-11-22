@@ -121,7 +121,7 @@ struct ToolOutcome {
 // reactor tick; its completion callback resolves with ErrorCode::kCancelled.
 struct AsyncToolOp {
   pike::OpId op{0};
-  std::function<void()> cancel{};
+  std::move_only_function<void()> cancel{};
 };
 
 // Rich completion payload for dynamic tools that return multimodal content
@@ -137,9 +137,10 @@ struct DynamicToolResult {
 // starter invoked during the Execute stage. This is how MCP-discovered tools
 // join the same catalog and pipeline as the built-ins (ADR-0012).
 struct DynamicTool {
-  using CompletionCallback = std::function<void(pike::Result<std::string>)>;
+  using CompletionCallback =
+      std::move_only_function<void(pike::Result<std::string>)>;
   using RichCompletionCallback =
-      std::function<void(pike::Result<DynamicToolResult>)>;
+      std::move_only_function<void(pike::Result<DynamicToolResult>)>;
 
   pike::ai::ToolSchema schema{};
   ToolExposure exposure{ToolExposure::kDirect};
@@ -243,7 +244,7 @@ class ToolPipeline {
   ToolPipeline(ToolPipeline&&) = delete;
   ToolPipeline& operator=(ToolPipeline&&) = delete;
 
-  using BatchCallback = std::function<void(std::vector<ToolOutcome>)>;
+  using BatchCallback = std::move_only_function<void(std::vector<ToolOutcome>)>;
 
   // JSON-Schema descriptors of the active model-declared tools, advertised to
   // the model through InferenceRequest::tools.

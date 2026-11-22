@@ -260,14 +260,14 @@ struct SessionCoordinator::Impl::PromptRun
   // Active cancellable operations.
   std::optional<pike::OpId> active_stream_op{};
   std::optional<pike::OpId> active_batch_op{};
-  std::function<void()> active_compact_cancel{};
+  std::move_only_function<void()> active_compact_cancel{};
   pike::OpId active_retry_timer{0};
   pike::Error in_flight_retry_error{};
   bool waiting_retry{false};
 
   // Trampoline for synchronous completions (e.g. MockAdapter) so the C++ call
   // stack stays flat regardless of turn count.
-  std::deque<std::function<void()>> pending_steps{};
+  std::deque<std::move_only_function<void()>> pending_steps{};
   std::optional<SystemMessageRecord> pending_system_delta{};
   bool stepping{false};
   bool finished{false};
@@ -276,7 +276,7 @@ struct SessionCoordinator::Impl::PromptRun
     return host.state.interrupt_requested;
   }
 
-  void EnqueueStep(std::function<void()> step) {
+  void EnqueueStep(std::move_only_function<void()> step) {
     pending_steps.push_back(std::move(step));
     if (stepping) {
       return;
@@ -284,7 +284,7 @@ struct SessionCoordinator::Impl::PromptRun
     stepping = true;
     auto self = shared_from_this();
     while (!pending_steps.empty()) {
-      std::function<void()> next = std::move(pending_steps.front());
+      std::move_only_function<void()> next = std::move(pending_steps.front());
       pending_steps.pop_front();
       if (!*alive || finished) {
         pending_steps.clear();
@@ -704,8 +704,9 @@ struct SessionCoordinator::Impl::PromptRun
         });
   }
 
-  void StartCompaction(bool force, std::string reason,
-                       std::function<void(pike::Result<bool>)> on_done) {
+  void StartCompaction(
+      bool force, std::string reason,
+      std::move_only_function<void(pike::Result<bool>)> on_done) {
     if (const pike::Status st = CommitPrompt(); !st.has_value()) {
       on_done(std::unexpected(st.error()));
       return;
@@ -790,8 +791,9 @@ struct SessionCoordinator::Impl::PromptRun
     }
   }
 
-  void MaybeProactiveCompact(std::string_view prompt,
-                             std::function<void(pike::Status)> on_done) {
+  void MaybeProactiveCompact(
+      std::string_view prompt,
+      std::move_only_function<void(pike::Status)> on_done) {
     if (!compaction.ProactiveEnabled() ||
         proactive_compactions_used >=
             compaction.config().max_proactive_compactions) {

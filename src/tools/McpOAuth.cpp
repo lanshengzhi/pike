@@ -717,7 +717,7 @@ class LoopbackListener {
     return "http://127.0.0.1:" + std::to_string(port_) + "/callback";
   }
 
-  using CodeCallback = std::function<void(Result<std::string>)>;
+  using CodeCallback = std::move_only_function<void(Result<std::string>)>;
 
   void StartWaitForCode(pike::EventLoop::Deadline deadline,
                         std::string_view expected_state,
@@ -1110,7 +1110,7 @@ struct McpOAuthSession::Impl {
     return url;
   }
 
-  using FormCallback = std::function<void(Result<FormResponse>)>;
+  using FormCallback = std::move_only_function<void(Result<FormResponse>)>;
 
   [[nodiscard]] McpOperation StartPostForm(std::string body,
                                            FormCallback on_complete) {
@@ -1588,26 +1588,24 @@ McpOperation McpOAuthSession::StartOpen(
       // Keep the session alive while the proactive refresh is in flight;
       // defer completion onto a 0 ms timer so CurlDriver unwinds before
       // destroying or transferring the session.
-      auto holder = std::make_shared<std::unique_ptr<McpOAuthSession>>(
+      auto session = std::unique_ptr<McpOAuthSession>(
           new McpOAuthSession(std::move(impl)));
-      Impl* raw_impl = (*holder)->impl_.get();
-      auto shared_cb = std::make_shared<OpenCallback>(std::move(on_complete));
+      Impl* raw_impl = session->impl_.get();
       McpOperation refresh = raw_impl->StartRefreshCredential(
-          [&loop, op, holder, shared_cb](McpResult<void> refreshed) mutable {
-            auto result =
-                std::make_shared<McpResult<void>>(std::move(refreshed));
+          [&loop, op, session = std::move(session),
+           cb = std::move(on_complete)](McpResult<void> refreshed) mutable {
             (void)loop.ScheduleTimerAfter(
                 pike::EventLoop::Milliseconds{0},
-                [&loop, op, holder, shared_cb, result]() mutable {
-                  OpenCallback cb = std::move(*shared_cb);
+                [&loop, op, session = std::move(session), cb = std::move(cb),
+                 refreshed = std::move(refreshed)]() mutable {
                   if (cb) {
-                    if (!result->has_value()) {
-                      cb(std::unexpected(std::move(result->error())));
+                    if (!refreshed.has_value()) {
+                      cb(std::unexpected(std::move(refreshed.error())));
                     } else {
-                      cb(std::move(*holder));
+                      cb(std::move(session));
                     }
                   }
-                  holder.reset();
+                  session.reset();
                   loop.Complete(op);
                 });
           });

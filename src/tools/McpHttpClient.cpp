@@ -46,7 +46,8 @@ std::string BodySnippet(std::string_view body) {
 
 // Non-blocking MCP Streamable-HTTP transport adapter (ADR-0012).
 struct McpHttpClient::Impl {
-  using PostCallback = std::function<void(McpResult<pike::HttpResponse>)>;
+  using PostCallback =
+      std::move_only_function<void(McpResult<pike::HttpResponse>)>;
 
   Impl(pike::EventLoop& loop_ref, pike::HttpClient& transport_ref,
        McpOAuthSession::AuthorizationPresenter authorization_presenter)
@@ -376,7 +377,7 @@ struct McpHttpClient::Impl {
       std::string_view body, std::chrono::milliseconds timeout,
       bool with_session, bool with_protocol_version,
       std::string_view authorization_header,
-      std::function<void(Result<pike::HttpResponse>)> on_complete) {
+      std::move_only_function<void(Result<pike::HttpResponse>)> on_complete) {
     pike::HttpRequest request;
     request.method = "POST";
     request.url = config.url;
@@ -426,9 +427,9 @@ struct McpHttpClient::Impl {
     request.connect_timeout = timeout;
     request.total_timeout = timeout;
 
-    auto cb_holder =
-        std::make_shared<std::function<void(Result<pike::HttpResponse>)>>(
-            std::move(on_complete));
+    auto cb_holder = std::make_shared<
+        std::move_only_function<void(Result<pike::HttpResponse>)>>(
+        std::move(on_complete));
     auto started =
         transport.StartBuffered(std::move(request), config.max_response_bytes,
                                 [cb_holder](Result<pike::HttpResponse> resp) {
