@@ -302,18 +302,12 @@ void TuiApp::ApplyScopedModels(bool persist) {
   if (persist && !base_.resources.agent_dir.empty()) {
     pike::config::UserSettingsPatch patch;
     patch.enabled_models = patterns;
-    auto saved =
-        pike::config::UpdateUserSettings(base_.resources.agent_dir, patch);
-    if (!saved.has_value()) {
-      status_message_ = ResultMessage(saved.error());
-    } else {
-      auto reloaded = runtime_.Session().Submit(
-          pike::session::SessionCommand{pike::session::ReloadResources{}});
-      status_message_ =
-          reloaded.has_value()
-              ? "saved " + std::to_string(patterns.size()) + " scoped model(s)"
-              : ResultMessage(reloaded.error());
-    }
+    auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+        pike::session::UpdateUserSettings{.patch = std::move(patch)}});
+    status_message_ =
+        updated.has_value()
+            ? "saved " + std::to_string(patterns.size()) + " scoped model(s)"
+            : ResultMessage(updated.error());
   } else {
     status_message_ =
         std::to_string(patterns.size()) + " scoped model(s) active";
@@ -544,18 +538,12 @@ void TuiApp::CycleSettingItem(const std::string& key) {
   if (need_persist) {
     status_message_ = next_status;
     if (!base_.resources.agent_dir.empty()) {
-      auto saved =
-          pike::config::UpdateUserSettings(base_.resources.agent_dir, patch);
-      if (!saved.has_value()) {
-        status_message_ = ResultMessage(saved.error());
-      } else {
-        auto reloaded = runtime_.Session().Submit(
-            pike::session::SessionCommand{pike::session::ReloadResources{}});
-        if (!reloaded.has_value()) {
-          status_message_ = ResultMessage(reloaded.error());
-        } else if (!next_status.empty()) {
-          status_message_ = next_status;
-        }
+      auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::UpdateUserSettings{.patch = std::move(patch)}});
+      if (!updated.has_value()) {
+        status_message_ = ResultMessage(updated.error());
+      } else if (!next_status.empty()) {
+        status_message_ = next_status;
       }
     }
   }

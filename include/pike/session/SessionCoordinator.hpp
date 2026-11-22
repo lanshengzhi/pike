@@ -234,21 +234,36 @@ struct CompactionPlan {
 using CompactionSummarizer =
     std::function<pike::Result<std::string>(const CompactionPlan&)>;
 
-// Reactor-native async hook invoked during `/reload` and `/trust` to restart
-// MCP servers for the refreshed Project Trust state. Invokes `done` with the
-// registered MCP tool count on success or an error on failure.
-using McpReloadHook = std::function<void(
-    bool project_trusted,
-    std::move_only_function<void(pike::Result<std::size_t>)> done)>;
+// Optional runtime port wired by FrontendRuntime (or a lightweight fake in
+// unit tests) so SessionCoordinator can project `/mcp` state, render the
+// `<mcp_servers>` system-prompt section, and execute cancellable MCP reloads
+// and management commands without owning McpHost or HttpClient directly
+// (ADR-0004, ADR-0012).
+class McpRuntimePort {
+ public:
+  using ReloadCallback =
+      std::move_only_function<void(pike::Result<std::size_t>)>;
+  using ManageCallback =
+      std::move_only_function<void(pike::Result<std::string>)>;
 
-// Hooks wired by FrontendRuntime so SessionCoordinator can project `/mcp`
-// state and render the `<mcp_servers>` system-prompt section without owning
-// McpHost directly.
-using McpSnapshotProvider = std::function<std::vector<ReadMcpServer>()>;
-using McpServersSectionProvider = std::function<std::string()>;
-using McpManageHook = std::function<void(
-    const ManageMcp& command,
-    std::move_only_function<void(pike::Result<std::string>)> done)>;
+  virtual ~McpRuntimePort() = default;
+
+  [[nodiscard]] virtual std::vector<ReadMcpServer> SnapshotServers() const = 0;
+  [[nodiscard]] virtual std::string RenderServersSection() const = 0;
+  [[nodiscard]] virtual bool HasTools() const noexcept = 0;
+
+  // Starts an async MCP reload for `project_trusted`. Returns a cancellation
+  // handle when the reload completes asynchronously, or an empty function when
+  // `done` already ran synchronously.
+  [[nodiscard]] virtual std::move_only_function<void()> StartReload(
+      bool project_trusted, ReloadCallback done) = 0;
+
+  // Starts a `/mcp` management action. Returns a cancellation handle when the
+  // action runs asynchronously, or an empty function when `done` ran
+  // synchronously.
+  [[nodiscard]] virtual std::move_only_function<void()> StartManage(
+      const ManageMcp& command, ManageCallback done) = 0;
+};
 
 // Session-lifetime owner of command admission, active branch selection,
 // activity serialization, and coordinated history commits (GLOSSARY.md
@@ -296,12 +311,9 @@ class SessionCoordinator {
     // Optional pre-loaded initial resource snapshot (avoids duplicate startup
     // disk reads when FrontendRuntime resolves resources before Open()).
     std::optional<pike::config::ResourceSnapshot> initial_resources{};
-    // Optional async MCP reload hook wired by FrontendRuntime.
-    McpReloadHook mcp_reload_hook{};
-    McpSnapshotProvider mcp_snapshot_provider{};
-    McpServersSectionProvider mcp_servers_section_provider{};
-    McpManageHook mcp_manage_hook{};
-    bool has_mcp_tools{false};
+    // Optional non-owning MCP runtime port wired by FrontendRuntime (or a fake
+    // in session unit tests). Must outlive the SessionCoordinator.
+    McpRuntimePort* mcp_runtime{nullptr};
     // Optional explicit retry budget override from PIKE_RECOVERY_MAX_RETRIES
     // (takes precedence over settings.json retry.maxRetries on reload).
     std::optional<std::uint32_t> env_recovery_max_retries{};

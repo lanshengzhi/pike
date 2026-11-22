@@ -343,6 +343,8 @@ struct SessionSettingsChanged {
   std::optional<std::string> follow_up_mode{};
   std::optional<bool> auto_compaction_enabled{};
   std::optional<bool> auto_retry_enabled{};
+  std::optional<std::string> session_file{};
+  std::optional<pike::config::Settings> user_settings{};
   bool operator==(const SessionSettingsChanged&) const = default;
 };
 

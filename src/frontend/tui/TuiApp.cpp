@@ -552,6 +552,14 @@ void TuiApp::OnEvent(const pike::session::ReadModelEvent& event) {
           if (overlay_ == Overlay::kMcp) {
             PopulateMcpItems();
           }
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::SessionSettingsChanged>) {
+          if (payload.user_settings.has_value()) {
+            ApplySettingsAndResources(/*is_reload=*/true);
+            if (overlay_ == Overlay::kSettings) {
+              PopulateSettingsItems();
+            }
+          }
         } else if constexpr (std::is_same_v<T, pike::session::SessionClosed>) {
           status_message_ = "session closed";
         } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
@@ -567,8 +575,7 @@ void TuiApp::OnEvent(const pike::session::ReadModelEvent& event) {
             std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
             std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
             std::is_same_v<T, pike::session::CompactionStarted> ||
-            std::is_same_v<T, pike::session::CompactionFinished> ||
-            std::is_same_v<T, pike::session::SessionSettingsChanged>) {
+            std::is_same_v<T, pike::session::CompactionFinished>) {
           // Projected directly in `base_`.
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled read model patch");

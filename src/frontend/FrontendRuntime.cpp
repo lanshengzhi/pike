@@ -239,16 +239,53 @@ struct FrontendRuntime::Impl {
   Impl(Impl&&) = delete;
   Impl& operator=(Impl&&) = delete;
 
+  // Adapter bridging McpHost into SessionCoordinator::Config::mcp_runtime.
+  // Declared before `coordinator` so `coordinator` always destroys first.
+  class FrontendMcpPort final : public pike::session::McpRuntimePort {
+   public:
+    explicit FrontendMcpPort(Impl& owner) noexcept : owner_(owner) {}
+
+    std::vector<pike::session::ReadMcpServer> SnapshotServers() const override {
+      return ProjectMcpServers(owner_.mcp_host);
+    }
+
+    std::string RenderServersSection() const override {
+      return owner_.mcp_host.RenderMcpServersSection();
+    }
+
+    bool HasTools() const noexcept override {
+      return owner_.mcp_host.HasTools();
+    }
+
+    std::move_only_function<void()> StartReload(bool project_trusted,
+                                                ReloadCallback done) override {
+      return owner_.HandleMcpReload(project_trusted, std::move(done));
+    }
+
+    std::move_only_function<void()> StartManage(
+        const pike::session::ManageMcp& command, ManageCallback done) override {
+      return owner_.HandleMcpManage(command, std::move(done));
+    }
+
+   private:
+    Impl& owner_;
+  };
+
   // Member declaration order enforces the exact safe teardown sequence:
-  //   coordinator -> mcp_host -> pipeline -> adapter -> http_client -> loop.
+  //   coordinator -> mcp_port -> active_mcp_*_op -> mcp_host -> pipeline
+  //   -> adapter -> http_client -> loop.
+  // Declaring `active_mcp_*_op` before `coordinator` ensures
+  // `~SessionCoordinator()` can invoke `FrontendMcpPort` cancellation handles
+  // while those handles are still live.
   pike::EventLoop loop{};
   std::unique_ptr<pike::HttpClient> http_client{};
   std::unique_ptr<pike::ai::ProviderAdapter> adapter{};
   std::unique_ptr<pike::tools::ToolPipeline> pipeline{};
   pike::tools::McpHost mcp_host{};
-  std::unique_ptr<pike::session::SessionCoordinator> coordinator{};
   pike::tools::McpOperation active_mcp_reload_op{};
   pike::tools::McpOperation active_mcp_reconnect_op{};
+  FrontendMcpPort mcp_port{*this};
+  std::unique_ptr<pike::session::SessionCoordinator> coordinator{};
 
   pike::session::SessionCoordinator::Config session_config{};
   std::string session_dir{};
@@ -500,13 +537,13 @@ struct FrontendRuntime::Impl {
     return pike::Ok();
   }
 
-  void HandleMcpReload(
+  std::move_only_function<void()> HandleMcpReload(
       bool project_trusted,
       std::move_only_function<void(pike::Result<std::size_t>)> done) {
     mcp_host.Stop();
     if (no_mcp) {
       done(std::size_t{0});
-      return;
+      return {};
     }
     const pike::tools::LoadMcpConfigOptions reload_opts{
         .cwd = workspace_root,
@@ -518,10 +555,15 @@ struct FrontendRuntime::Impl {
       active_mcp_reload_op = {};
       cancel();
     }
+    auto finished = std::make_shared<bool>(false);
     active_mcp_reload_op = pike::tools::McpHost::StartFromEnv(
         loop, *pipeline,
-        [this, done = std::move(done)](
+        [this, finished, done = std::move(done)](
             pike::Result<pike::tools::McpHost> res) mutable {
+          if (*finished) {
+            return;
+          }
+          *finished = true;
           active_mcp_reload_op = {};
           if (!res.has_value()) {
             done(std::unexpected(std::move(res.error())));
@@ -531,61 +573,75 @@ struct FrontendRuntime::Impl {
           done(mcp_host.ToolCount());
         },
         http_client.get(), on_oauth, &reload_opts);
+    if (*finished || !active_mcp_reload_op.cancel) {
+      return {};
+    }
+    return [this, finished]() {
+      if (*finished) {
+        return;
+      }
+      *finished = true;
+      if (active_mcp_reload_op.cancel) {
+        auto cancel = std::move(active_mcp_reload_op.cancel);
+        active_mcp_reload_op = {};
+        cancel();
+      }
+    };
   }
 
-  void HandleMcpManage(
+  std::move_only_function<void()> HandleMcpManage(
       const pike::session::ManageMcp& cmd,
       std::move_only_function<void(pike::Result<std::string>)> done) {
     if (no_mcp) {
       done(pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "MCP is disabled (--no-mcp)"));
-      return;
+      return {};
     }
     switch (cmd.action) {
       case pike::session::McpAction::kStatus:
         done(std::string{"MCP status refreshed"});
-        return;
+        return {};
       case pike::session::McpAction::kDisable: {
         const pike::Status st = mcp_host.DisableServer(cmd.server);
         if (!st.has_value()) {
           done(std::unexpected(st.error()));
-          return;
+          return {};
         }
         done("MCP server '" + cmd.server + "' disabled");
-        return;
+        return {};
       }
       case pike::session::McpAction::kSetExposure: {
         auto parsed = pike::tools::ParseToolExposure(cmd.exposure);
         if (!parsed.has_value()) {
           done(std::unexpected(parsed.error()));
-          return;
+          return {};
         }
         const pike::Status st = mcp_host.SetServerExposure(cmd.server, *parsed);
         if (!st.has_value()) {
           done(std::unexpected(st.error()));
-          return;
+          return {};
         }
         done("MCP server '" + cmd.server + "' exposure set to " +
              std::string{pike::tools::ToolExposureToString(*parsed)});
-        return;
+        return {};
       }
       case pike::session::McpAction::kLogout: {
         const auto url = mcp_host.ServerHttpUrl(cmd.server);
         if (!url.has_value()) {
           done(pike::Fail(pike::ErrorCode::kNotFound,
                           "MCP HTTP server '" + cmd.server + "' not found"));
-          return;
+          return {};
         }
         auto removed = pike::tools::McpOAuthSession::RemoveCredential(
             *url, pike::config::McpCredentialsPath(agent_dir));
         if (!removed.has_value()) {
           done(std::unexpected(removed.error()));
-          return;
+          return {};
         }
         done(*removed
                  ? ("logged out of MCP server '" + cmd.server + "'")
                  : ("no stored OAuth credentials for '" + cmd.server + "'"));
-        return;
+        return {};
       }
       case pike::session::McpAction::kEnable:
       case pike::session::McpAction::kReconnect: {
@@ -595,10 +651,15 @@ struct FrontendRuntime::Impl {
           active_mcp_reconnect_op = {};
           cancel();
         }
+        auto finished = std::make_shared<bool>(false);
         active_mcp_reconnect_op = mcp_host.StartReconnect(
             loop, cmd.server,
-            [this, server = cmd.server, enable,
+            [this, finished, server = cmd.server, enable,
              done = std::move(done)](pike::Status st) mutable {
+              if (*finished) {
+                return;
+              }
+              *finished = true;
               active_mcp_reconnect_op = {};
               if (!st.has_value()) {
                 done(std::unexpected(st.error()));
@@ -613,29 +674,26 @@ struct FrontendRuntime::Impl {
               }
             },
             enable);
-        return;
+        if (*finished || !active_mcp_reconnect_op.cancel) {
+          return {};
+        }
+        return [this, finished]() {
+          if (*finished) {
+            return;
+          }
+          *finished = true;
+          if (active_mcp_reconnect_op.cancel) {
+            auto cancel = std::move(active_mcp_reconnect_op.cancel);
+            active_mcp_reconnect_op = {};
+            cancel();
+          }
+        };
       }
     }
+    return {};
   }
 
-  void WireMcpSessionHooks() {
-    session_config.mcp_snapshot_provider = [this]() {
-      return ProjectMcpServers(mcp_host);
-    };
-    session_config.mcp_servers_section_provider = [this]() {
-      return mcp_host.RenderMcpServersSection();
-    };
-    session_config.mcp_reload_hook =
-        [this](bool project_trusted,
-               std::move_only_function<void(pike::Result<std::size_t>)> done) {
-          HandleMcpReload(project_trusted, std::move(done));
-        };
-    session_config.mcp_manage_hook =
-        [this](const pike::session::ManageMcp& cmd,
-               std::move_only_function<void(pike::Result<std::string>)> done) {
-          HandleMcpManage(cmd, std::move(done));
-        };
-  }
+  void WireMcpSessionHooks() { session_config.mcp_runtime = &mcp_port; }
 };
 
 FrontendRuntime::FrontendRuntime(std::unique_ptr<Impl> impl) noexcept
@@ -688,7 +746,6 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   impl->ConfigureToolPipeline(options, initial_resources);
   PIKE_TRY(impl->StartInitialMcpHost(initial_resources.trust.trusted));
 
-  impl->session_config.has_mcp_tools = impl->mcp_host.HasTools();
   impl->session_config.resources = options.resources;
   impl->session_config.initial_resources = std::move(initial_resources);
   impl->session_config.provider = impl->provider;

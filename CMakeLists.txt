@@ -172,8 +172,10 @@ add_library(pike_session STATIC
   src/session/ContextWindow.cpp
   src/session/ContextCompiler.cpp
   src/session/ContextCompaction.cpp
+  src/session/CompactionRunner.cpp
   src/session/PromptRun.cpp
   src/session/ReadModel.cpp
+  src/session/ReadModelBroker.cpp
   src/session/SessionCoordinator.cpp
   src/session/RunOutcome.cpp
 )

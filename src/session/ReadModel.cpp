@@ -75,6 +75,9 @@ void AppendRecord(ReadModelBase& base, std::string record_id,
   } else if (const auto* lbl = std::get_if<LabelRecord>(&record)) {
     UpdateLabel(base.labels, lbl->target_id, lbl->label);
   } else if (const auto* mc = std::get_if<ModelChangeRecord>(&record)) {
+    if (!mc->provider.empty()) {
+      base.provider = mc->provider;
+    }
     if (!mc->model_id.empty()) {
       base.model = mc->model_id;
     }
@@ -147,6 +150,12 @@ void ApplySettingsChangedPatch(ReadModelBase& next,
   if (value.auto_retry_enabled.has_value()) {
     next.auto_retry_enabled = *value.auto_retry_enabled;
   }
+  if (value.session_file.has_value()) {
+    next.session_file = *value.session_file;
+  }
+  if (value.user_settings.has_value()) {
+    next.resources.settings = *value.user_settings;
+  }
 }
 
 void ApplyRunFinishedPatch(ReadModelBase& next, const RunFinished& value) {
@@ -211,6 +220,17 @@ void ApplyRecoveryRetryCountdownPatch(ReadModelBase& next,
 void ApplyResourcesReloadedPatch(ReadModelBase& next,
                                  const ResourcesReloaded& value) {
   next.resources = value.resources;
+  const pike::config::Settings& merged = value.resources.settings;
+  next.steering_mode =
+      merged.steering_mode == pike::config::QueueDeliveryMode::kAll
+          ? "all"
+          : "one-at-a-time";
+  next.follow_up_mode =
+      merged.follow_up_mode == pike::config::QueueDeliveryMode::kAll
+          ? "all"
+          : "one-at-a-time";
+  next.auto_compaction_enabled = merged.compaction.enabled;
+  next.auto_retry_enabled = merged.retry.enabled;
   if (value.thinking_level.has_value()) {
     next.thinking_level = *value.thinking_level;
   }

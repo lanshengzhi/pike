@@ -1269,3 +1269,71 @@ TEST_CASE(
   CHECK(outliving.Drain().empty());
   CHECK(!outliving.overflowed());
 }
+
+TEST_CASE(
+    "ApplyReadModelPatch updates provider on ModelChangeRecord, session_file "
+    "and user_settings on SessionSettingsChanged, and settings on "
+    "ResourcesReloaded") {
+  ReadModelBase base;
+  base.provider = "anthropic";
+  base.model = "claude-sonnet";
+  base.revision = 0;
+
+  pike::config::Settings updated_settings;
+  updated_settings.hide_thinking_block = true;
+  updated_settings.fullscreen_scrollbar = "always";
+  updated_settings.steering_mode = pike::config::QueueDeliveryMode::kAll;
+  updated_settings.follow_up_mode = pike::config::QueueDeliveryMode::kAll;
+  updated_settings.compaction.enabled = false;
+  updated_settings.retry.enabled = false;
+
+  pike::session::ReadResources reloaded_resources;
+  reloaded_resources.reload_generation = 2;
+  reloaded_resources.settings = updated_settings;
+
+  const std::vector<ReadModelPatch> patches = {
+      ReadModelPatch{
+          .revision = 1,
+          .payload =
+              pike::session::SessionSettingsChanged{
+                  .session_file = "/tmp/lazy-session.jsonl",
+                  .user_settings = updated_settings,
+              },
+      },
+      ReadModelPatch{
+          .revision = 2,
+          .payload =
+              pike::session::RecordAppended{
+                  .record_id = "r1",
+                  .parent_id = {},
+                  .record =
+                      pike::session::ModelChangeRecord{
+                          .provider = "openai",
+                          .model_id = "gpt-5",
+                      },
+              },
+      },
+      ReadModelPatch{
+          .revision = 3,
+          .payload =
+              pike::session::ResourcesReloaded{
+                  .resources = reloaded_resources,
+                  .thinking_level = "high",
+              },
+      },
+  };
+
+  const auto applied = pike::session::ApplyReadModelPatches(base, patches);
+  REQUIRE(applied.has_value());
+  CHECK(applied->revision == 3);
+  CHECK(applied->session_file == "/tmp/lazy-session.jsonl");
+  CHECK(applied->provider == "openai");
+  CHECK(applied->model == "gpt-5");
+  CHECK(applied->thinking_level == "high");
+  CHECK(applied->resources.settings.hide_thinking_block);
+  CHECK(applied->resources.settings.fullscreen_scrollbar == "always");
+  CHECK(applied->steering_mode == "all");
+  CHECK(applied->follow_up_mode == "all");
+  CHECK(!applied->auto_compaction_enabled);
+  CHECK(!applied->auto_retry_enabled);
+}

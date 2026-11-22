@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <deque>
 #include <fcntl.h>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -1523,4 +1524,325 @@ TEST_CASE(
           std::string::npos);
     CHECK((*forked)->Snapshot().records.size() == 2);
   }
+}
+
+namespace {
+
+class FakeMcpPort final : public pike::session::McpRuntimePort {
+ public:
+  std::vector<pike::session::ReadMcpServer> servers{};
+  std::string section{};
+  bool has_tools{false};
+  int reload_calls{0};
+  int reload_cancels{0};
+  int manage_calls{0};
+  int manage_cancels{0};
+  bool async_reload{false};
+  bool async_manage{false};
+  ReloadCallback pending_reload{};
+  ManageCallback pending_manage{};
+
+  std::vector<pike::session::ReadMcpServer> SnapshotServers() const override {
+    return servers;
+  }
+
+  std::string RenderServersSection() const override { return section; }
+
+  bool HasTools() const noexcept override { return has_tools; }
+
+  std::move_only_function<void()> StartReload(bool /*project_trusted*/,
+                                              ReloadCallback done) override {
+    ++reload_calls;
+    if (!async_reload) {
+      done(has_tools ? std::size_t{1} : std::size_t{0});
+      return {};
+    }
+    pending_reload = std::move(done);
+    return [this]() { ++reload_cancels; };
+  }
+
+  std::move_only_function<void()> StartManage(
+      const pike::session::ManageMcp& command, ManageCallback done) override {
+    ++manage_calls;
+    if (!async_manage) {
+      if (command.action == pike::session::McpAction::kDisable) {
+        for (auto& s : servers) {
+          if (s.name == command.server) {
+            s.enabled = false;
+            s.state = "disabled";
+            s.tool_count = 0;
+          }
+        }
+        has_tools = false;
+        done("disabled " + command.server);
+        return {};
+      }
+      done("managed");
+      return {};
+    }
+    pending_manage = std::move(done);
+    return [this]() { ++manage_cancels; };
+  }
+};
+
+class PausingAdapter final : public pike::ai::ProviderAdapter {
+ public:
+  CompletionCallback pending_done{};
+  int cancel_calls{0};
+
+  pike::Result<pike::OpId> StartStream(
+      const pike::ai::InferenceRequest& /*request*/, EventCallback /*on_event*/,
+      CompletionCallback on_complete) override {
+    pending_done = std::move(on_complete);
+    return pike::OpId{42};
+  }
+
+  bool Cancel(pike::OpId /*op*/) override {
+    ++cancel_calls;
+    return true;
+  }
+
+  bool CancelActive() override {
+    if (pending_done) {
+      auto done = std::move(pending_done);
+      done(pike::Fail(pike::ErrorCode::kCancelled, "aborted"));
+      return true;
+    }
+    return false;
+  }
+};
+
+}  // namespace
+
+TEST_CASE(
+    "SessionCoordinator: ReadModel replay invariant holds across lazy "
+    "session_file creation, cross-provider SwitchModel, UpdateUserSettings, "
+    "and ManageMcp without restarting MCP") {
+  pike::test::TempSessionDb db;
+  TempDir workspace;
+  TempDir agent_dir;
+  pike::EventLoop loop;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+
+  MockScript script;
+  script.models = {
+      pike::ai::ModelInfo{
+          .id = "claude-sonnet",
+          .provider = "anthropic",
+          .context_window = 200000,
+      },
+      pike::ai::ModelInfo{
+          .id = "gpt-5",
+          .provider = "openai",
+          .context_window = 128000,
+      },
+  };
+  script.turns = {MockTurn{
+      .events = {TextDelta{.text = "hello"},
+                 StreamFinished{.reason = FinishReason::kStop}},
+  }};
+  MockAdapter adapter{std::move(script)};
+
+  FakeMcpPort mcp_port;
+  mcp_port.has_tools = true;
+  mcp_port.section = "<mcp_servers>demo</mcp_servers>";
+  mcp_port.servers = {pike::session::ReadMcpServer{
+      .name = "demo",
+      .enabled = true,
+      .state = "connected",
+      .tool_count = 2,
+  }};
+
+  SessionCoordinator::Config cfg;
+  cfg.model = "claude-sonnet";
+  cfg.resources = pike::config::ResourceLoaderOptions{
+      .cwd = workspace.Path(),
+      .agent_dir = agent_dir.Path(),
+  };
+  cfg.mcp_runtime = &mcp_port;
+
+  auto opened = SessionCoordinator::Open(
+      loop, adapter, pipeline, std::move(cfg),
+      pike::session::SessionOpenSpec::New("", db.path()));
+  REQUIRE(opened.has_value());
+  SessionCoordinator& coordinator = **opened;
+
+  CHECK(coordinator.Snapshot().provider == "anthropic");
+  CHECK(!coordinator.Snapshot().session_file.empty());
+  {
+    std::error_code ec;
+    CHECK(!std::filesystem::exists(coordinator.Snapshot().session_file, ec));
+  }
+  CHECK(coordinator.Snapshot().mcp_servers.size() == 1);
+
+  auto stream = coordinator.Subscribe(256);
+
+  // 1. First prompt lazily materializes the `.jsonl` file on disk and keeps
+  //    `session_file` synchronized across the Read Model stream.
+  REQUIRE(
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"first"})
+          .has_value());
+  {
+    std::error_code ec;
+    CHECK(std::filesystem::exists(coordinator.Snapshot().session_file, ec));
+  }
+
+  // 2. Cross-provider SwitchModel commits ModelChangeRecord and updates both
+  //    model and provider in the live snapshot and replayed patches.
+  REQUIRE(
+      coordinator
+          .Submit(SessionCommand{pike::session::SwitchModel{.model = "gpt-5"}})
+          .has_value());
+  CHECK(coordinator.Snapshot().model == "gpt-5");
+  CHECK(coordinator.Snapshot().provider == "openai");
+
+  // 3. UpdateUserSettings persists `<agent-dir>/settings.json` and updates the
+  //    Read Model synchronously with ZERO MCP reloads, without clobbering
+  //    unrelated unpersisted in-memory session toggles.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::SetAutoCompaction{.enabled = false}})
+              .has_value());
+  CHECK(!coordinator.Snapshot().auto_compaction_enabled);
+
+  pike::config::UserSettingsPatch patch;
+  patch.hide_thinking_block = true;
+  patch.fullscreen_scrollbar = "always";
+  patch.steering_mode = pike::config::QueueDeliveryMode::kAll;
+  patch.enabled_models = std::vector<std::string>{"gpt-5"};
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::UpdateUserSettings{.patch = patch}})
+              .has_value());
+  CHECK(mcp_port.reload_calls == 0);
+  CHECK(coordinator.Snapshot().resources.settings.hide_thinking_block);
+  CHECK(coordinator.Snapshot().resources.settings.fullscreen_scrollbar ==
+        "always");
+  CHECK(coordinator.Snapshot().steering_mode == "all");
+  CHECK(!coordinator.Snapshot().auto_compaction_enabled);
+  const pike::config::LoadedSettings on_disk =
+      pike::config::LoadSettings(workspace.Path(), agent_dir.Path(), false);
+  CHECK(on_disk.merged.hide_thinking_block);
+  CHECK(on_disk.merged.fullscreen_scrollbar == "always");
+
+  // 4. ManageMcp updates server state cleanly without bypassing
+  // ReadModelBroker.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{pike::session::ManageMcp{
+                  .action = pike::session::McpAction::kDisable,
+                  .server = "demo",
+              }})
+              .has_value());
+  CHECK(mcp_port.manage_calls == 1);
+  REQUIRE(coordinator.Snapshot().mcp_servers.size() == 1);
+  CHECK(coordinator.Snapshot().mcp_servers[0].state == "disabled");
+
+  // Every single transition replays identically onto the initial Base.
+  const CapturedStream captured = DrainAll(stream);
+  const auto replayed =
+      ApplyReadModelPatches(captured.initial, captured.patches);
+  REQUIRE(replayed.has_value());
+  CHECK(*replayed == coordinator.Snapshot());
+}
+
+TEST_CASE(
+    "SessionCoordinator: admission matches pi while running and InterruptRun "
+    "cancels in-flight MCP reload and manage work") {
+  TempDir workspace;
+  TempDir agent_dir;
+  pike::EventLoop loop;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  PausingAdapter adapter;
+  pike::session::ConversationHistory history{"s-admission"};
+  FakeMcpPort mcp_port;
+  mcp_port.async_reload = true;
+  mcp_port.async_manage = true;
+
+  SessionCoordinator::Config cfg;
+  cfg.model = "mock-model";
+  cfg.resources = pike::config::ResourceLoaderOptions{
+      .cwd = workspace.Path(),
+      .agent_dir = agent_dir.Path(),
+  };
+  cfg.mcp_runtime = &mcp_port;
+
+  // 1. Mid-PromptRun admission: UpdateUserSettings and SetSessionName succeed
+  //    without restarting MCP; idle-only commands are rejected.
+  {
+    SessionCoordinator coordinator{loop, adapter, pipeline, history, cfg};
+    REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"streaming"}})
+                .has_value());
+    CHECK(coordinator.HasActiveWork());
+
+    pike::config::UserSettingsPatch patch;
+    patch.hide_thinking_block = true;
+    CHECK(coordinator
+              .Submit(SessionCommand{
+                  pike::session::UpdateUserSettings{.patch = patch}})
+              .has_value());
+    CHECK(mcp_port.reload_calls == 0);
+    CHECK(coordinator.Snapshot().resources.settings.hide_thinking_block);
+
+    CHECK(coordinator
+              .Submit(SessionCommand{
+                  pike::session::SetSessionName{.name = "live-rename"}})
+              .has_value());
+    CHECK(coordinator.Snapshot().session_name == "live-rename");
+
+    CHECK(!coordinator.Submit(SessionCommand{pike::session::SwitchBranch{}})
+               .has_value());
+    CHECK(!coordinator.Submit(SessionCommand{pike::session::ReloadResources{}})
+               .has_value());
+    CHECK(!coordinator.Submit(SessionCommand{pike::session::CloseSession{}})
+               .has_value());
+
+    REQUIRE(coordinator.Submit(SessionCommand{pike::session::InterruptRun{}})
+                .has_value());
+    CHECK(!coordinator.HasActiveWork());
+
+    // 2. In-flight async ReloadResources blocks idle-only commands (including
+    //    SwitchBranch and CloseSession) and is cancelled by InterruptRun.
+    REQUIRE(coordinator.Submit(SessionCommand{pike::session::ReloadResources{}})
+                .has_value());
+    CHECK(coordinator.HasActiveWork());
+    CHECK(mcp_port.reload_calls == 1);
+    CHECK(!coordinator.Submit(SessionCommand{pike::session::SwitchBranch{}})
+               .has_value());
+    CHECK(!coordinator.Submit(SessionCommand{pike::session::CloseSession{}})
+               .has_value());
+
+    REQUIRE(coordinator.Submit(SessionCommand{pike::session::InterruptRun{}})
+                .has_value());
+    CHECK(mcp_port.reload_cancels == 1);
+    CHECK(!coordinator.HasActiveWork());
+
+    // A stale completion delivered after cancellation is safely ignored.
+    const std::uint64_t rev_before_stale = coordinator.Snapshot().revision;
+    if (mcp_port.pending_reload) {
+      auto stale = std::move(mcp_port.pending_reload);
+      stale(std::size_t{0});
+    }
+    CHECK(coordinator.Snapshot().revision == rev_before_stale);
+
+    // 3. In-flight async ManageMcp is also cancelled by InterruptRun.
+    REQUIRE(coordinator
+                .Submit(SessionCommand{pike::session::ManageMcp{
+                    .action = pike::session::McpAction::kReconnect,
+                    .server = "demo",
+                }})
+                .has_value());
+    CHECK(coordinator.HasActiveWork());
+    REQUIRE(coordinator.Submit(SessionCommand{pike::session::InterruptRun{}})
+                .has_value());
+    CHECK(mcp_port.manage_cancels == 1);
+    CHECK(!coordinator.HasActiveWork());
+
+    // 4. Destroying coordinator while an MCP reload is in flight cancels it.
+    REQUIRE(coordinator.Submit(SessionCommand{pike::session::ReloadResources{}})
+                .has_value());
+    CHECK(coordinator.HasActiveWork());
+  }
+  CHECK(mcp_port.reload_cancels == 2);
 }

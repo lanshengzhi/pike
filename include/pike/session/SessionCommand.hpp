@@ -99,7 +99,7 @@ struct ResumeSession {
 };
 
 // Sets or clears the session display name via a `session_info` entry (`/name`).
-// Idle-only.
+// Allowed while a Prompt Run is active, matching pi.
 struct SetSessionName {
   std::string name{};
 };
@@ -214,6 +214,17 @@ struct SetAutoRetry {
 // Aborts an active retry backoff timer without cancelling unrelated work.
 struct AbortRetry {};
 
+// Persists a partial user settings patch into `<agent-dir>/settings.json`,
+// refreshes the merged settings in the Read Model and runtime coordinator
+// configuration (queue delivery, auto-compaction, auto-retry, codemode), and
+// publishes a lightweight SessionSettingsChanged patch without restarting MCP
+// servers or rescanning skills/context files (matching pi's /settings and
+// /scoped-models behavior, ADR-0004, ADR-0008). Allowed while a Prompt Run is
+// active.
+struct UpdateUserSettings {
+  pike::config::UserSettingsPatch patch{};
+};
+
 struct CloseSession {};
 
 using SessionCommand =
@@ -223,6 +234,6 @@ using SessionCommand =
                  AppendBranchSummary, ClearQueuedPrompts, NewSession,
                  ResumeSession, SetSessionName, SetEntryLabel, ForkSession,
                  CloneSession, ImportSession, ExportSession, SetProjectTrust,
-                 ReloadResources, ManageMcp, CloseSession>;
+                 ReloadResources, ManageMcp, UpdateUserSettings, CloseSession>;
 
 }  // namespace pike::session
