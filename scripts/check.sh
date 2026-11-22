@@ -55,7 +55,11 @@ if [[ "${run_lint}" == "1" ]]; then
 fi
 
 strip_build_noise() {
-  grep -v -E '^(\[[0-9]+/[0-9]+\] (Building|Linking|Generating|Running|Automatic|Re-running)|-- |ninja: no work to do\.|ninja: build stopped:|ninja: Entering directory)' || true
+  local esc
+  esc="$(printf '\033')"
+  sed -E "s/${esc}\[[0-9;]*[mK]//g" \
+    | grep -v -E '^(\[[0-9]+/[0-9]+\] (Building|Linking|Generating|Running|Automatic|Re-running|Creating|Copying|Updating)|-- |(Configuring|Generating) done|Build files have been written to:|ninja: no work to do\.|ninja: nothing to do|ninja: build stopped:|ninja: [Ee]ntering directory)' \
+    || true
 }
 
 # 1. Configure if build directory is clean.
@@ -69,17 +73,20 @@ if [[ ! -f "${BUILD_DIR}/build.ninja" ]]; then
   fi
 fi
 
-# 2. Incremental build (quiet on success, noise-stripped errors on failure).
+# 2. Incremental build (relay warnings on success, noise-stripped errors on failure).
 cmake --build "${BUILD_DIR}" >"${tmp_log}" 2>&1
 build_rc=$?
+build_diag="$(strip_build_noise <"${tmp_log}")"
 if [[ ${build_rc} -ne 0 ]]; then
-  filtered="$(strip_build_noise <"${tmp_log}")"
-  if [[ -n "${filtered}" ]]; then
-    printf '%s\n' "${filtered}" >&2
+  if [[ -n "${build_diag//[[:space:]]/}" ]]; then
+    printf '%s\n' "${build_diag}" >&2
   else
     cat "${tmp_log}" >&2
   fi
   exit "${build_rc}"
+fi
+if [[ -n "${build_diag//[[:space:]]/}" ]]; then
+  printf '%s\n' "${build_diag}"
 fi
 
 # Export compile_commands.json to repo root for editor/agent tooling.
