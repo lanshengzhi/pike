@@ -138,32 +138,6 @@ std::string ApplySelectionHighlight(std::string_view line, int doc_row,
 
 }  // namespace
 
-void Container::AddChild(Component* child) {
-  if (child != nullptr) {
-    children_.push_back(child);
-  }
-}
-
-void Container::Clear() {
-  children_.clear();
-  lines_.clear();
-}
-
-const std::vector<std::string>& Container::Render(int width) {
-  lines_.clear();
-  for (Component* child : children_) {
-    const std::vector<std::string>& part = child->Render(width);
-    lines_.insert(lines_.end(), part.begin(), part.end());
-  }
-  return lines_;
-}
-
-void Container::Invalidate() {
-  for (Component* child : children_) {
-    child->Invalidate();
-  }
-}
-
 void CompositeOverlay(std::vector<std::string>& screen_lines,
                       const OverlaySpec& overlay, int screen_width,
                       int screen_height, int viewport_start) {
@@ -480,6 +454,48 @@ void DifferentialRenderer::RenderFrame(const FrameInput& frame) {
   }
 }
 
+void DifferentialRenderer::RenderFrame(
+    FrameInput frame, const TranscriptRenderCallback& render_transcript) {
+  if (!started_) {
+    Start();
+  }
+  if (!render_transcript) {
+    RenderFrame(frame);
+    return;
+  }
+  if (mode_ == TuiMode::kRegular) {
+    const int regular_w = std::max(1, columns_ - 1);
+    frame.transcript_lines = render_transcript(regular_w);
+    RenderRegular(frame);
+    return;
+  }
+
+  const int width = columns_;
+  const int height = rows_;
+  const int dock_h = std::min(static_cast<int>(frame.dock_lines.size()),
+                              std::max(1, height - 1));
+  const int transcript_h = std::max(0, height - dock_h);
+
+  if (scrollbar_mode_ == ScrollbarMode::kAlways) {
+    frame.transcript_lines = render_transcript(std::max(1, width - 1));
+  } else if (scrollbar_mode_ == ScrollbarMode::kNever || width <= 1) {
+    frame.transcript_lines = render_transcript(width);
+  } else {
+    // Predict scrollbar presence from the previous frame so steady-state
+    // rendering calls `render_transcript` once and hits its width cache.
+    const bool predicted_sb = last_fullscreen_scrollbar_shown_;
+    const int guessed_w = predicted_sb ? (width - 1) : width;
+    frame.transcript_lines = render_transcript(guessed_w);
+    const bool need_sb =
+        transcript_h > 0 &&
+        static_cast<int>(frame.transcript_lines.size()) > transcript_h;
+    if (need_sb != predicted_sb) {
+      frame.transcript_lines = render_transcript(need_sb ? (width - 1) : width);
+    }
+  }
+  RenderFullscreen(frame);
+}
+
 namespace {
 
 struct ScrollbarThumb {
@@ -605,6 +621,7 @@ void DifferentialRenderer::RenderFullscreen(const FrameInput& frame) {
       transcript_h > 0 && (scrollbar_mode_ == ScrollbarMode::kAlways ||
                            (scrollbar_mode_ == ScrollbarMode::kAuto &&
                             total_transcript > transcript_h));
+  last_fullscreen_scrollbar_shown_ = show_scrollbar;
   const int content_width = show_scrollbar ? std::max(1, width - 1) : width;
   const ScrollbarThumb thumb =
       show_scrollbar ? ComputeScrollbarThumb(transcript_h, total_transcript,

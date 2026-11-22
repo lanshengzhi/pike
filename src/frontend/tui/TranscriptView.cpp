@@ -21,15 +21,6 @@ namespace {
 constexpr int kCollapsedToolPreviewLines = 6;
 constexpr std::size_t kCollapsedToolPreviewBytes = 1200;
 
-std::string OneLine(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    out += (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
-  }
-  return out;
-}
-
 std::string TailBytes(std::string_view text, std::size_t max_bytes) {
   if (text.size() <= max_bytes) {
     return std::string{text};
@@ -125,16 +116,6 @@ std::string FormatCompactCount(std::int64_t value) {
   return std::to_string(value);
 }
 
-const std::vector<std::string>& TranscriptView::Render(int width) {
-  rendered_lines_.clear();
-  if (bound_base_ == nullptr || bound_theme_ == nullptr ||
-      bound_options_ == nullptr) {
-    return rendered_lines_;
-  }
-  rendered_lines_ = Render(*bound_base_, width, *bound_theme_, *bound_options_);
-  return rendered_lines_;
-}
-
 std::vector<std::string> TranscriptView::Render(
     const pike::session::ReadModelBase& base, int width, const Theme& theme,
     const TranscriptRenderOptions& options) {
@@ -155,6 +136,7 @@ std::vector<std::string> TranscriptView::Render(
                      cache_it->second.image_protocol == options.caps.images &&
                      cache_it->second.hyperlinks == options.caps.hyperlinks;
     if (!hit) {
+      ++cache_misses_;
       CachedEntry entry;
       entry.width = width;
       entry.generation = generation_;

@@ -18,7 +18,7 @@ FTXUI's cell-grid `Screen` rasterizer does not expose line-level ANSI diffing, s
 
 Supersede [ADR-0003](./0003-ftxui-dom-with-main-screen-scrollback-flow.md) and replace `FTXUI` in `pike_frontend_tui` with an exception-free C++23 **line-buffered differential terminal renderer** modeled directly on `pi-tui`:
 
-- **Line-oriented component model.** Components render width-bounded ANSI lines (`std::vector<std::string>`) with per-component caching and invalidation, reusing `utf8proc` for grapheme/display-width measurement (`visibleWidth`, truncation, column slicing, ANSI-preserving wrapping) and `md4c` for Markdown rendering.
+- **Line-oriented cached views.** Concrete views (such as `TranscriptView`) render width-bounded ANSI lines (`std::vector<std::string>`) with per-record width/generation caching and explicit invalidation directly into `DifferentialRenderer` (no virtual `Component`/`Container` hierarchy), reusing `utf8proc` for grapheme/display-width measurement (`visibleWidth`, truncation, column slicing, ANSI-preserving wrapping) and `md4c` for Markdown rendering.
 - **Synchronized differential output.** Frame updates wrap writes in Synchronized Output Mode (`\x1b[?2026h` ... `\x1b[?2026l`) and emit minimal line diffs.
 - **Dual screen modes matching `pi`.**
   - **Fullscreen Mode (`--tui-mode fullscreen`, default):** renders inside the alternate screen buffer with a scrollable transcript viewport, scrollbar (`fullscreenScrollbar`), mouse-wheel scrolling (`fullscreenWheelScrollLines`), selection copy (`fullscreenCopyOnSelect`), floating overlays, and configurable exit output (`fullscreenExitOutput`: `transcript` or `resume-hint`).

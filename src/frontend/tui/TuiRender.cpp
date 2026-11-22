@@ -1,4 +1,4 @@
-#include "TuiAppInternal.hpp"
+#include "TuiController.hpp"
 
 #include "TextLayout.hpp"
 
@@ -28,13 +28,9 @@ int EditorVisibleLineCap(int terminal_rows) {
   return std::clamp(terminal_rows - 6, 1, 8);
 }
 
-int CompletionVisibleRows(int terminal_rows, int editor_lines) {
-  return std::clamp(terminal_rows - 4 - editor_lines, 1, 6);
-}
-
 }  // namespace
 
-void TuiApp::Render() {
+void TuiController::Render() {
   const int width = renderer_.columns();
   const int rows = renderer_.rows();
   const int content_w =
@@ -52,44 +48,18 @@ void TuiApp::Render() {
 
   FrameInput frame;
   frame.theme = &theme_;
-
-  // Build bottom dock first so fullscreen scrollbar calculation knows the
-  // exact transcript viewport height and wraps cleanly without right-edge
-  // truncation.
   BuildDock(frame.dock_lines, frame.dock_cursor, content_w, rows);
+  frame.overlay = overlays_.BuildModalOverlay(base_, theme_, content_w, rows);
 
-  transcript_.BindFrame(&base_, &theme_, &t_opts);
-  Component& transcript_comp = transcript_;
-  int transcript_w = content_w;
-  if (renderer_.mode() == TuiMode::kFullscreen) {
-    const ScrollbarMode sb_mode = ParseScrollbarMode(s.fullscreen_scrollbar);
-    if (sb_mode == ScrollbarMode::kAlways) {
-      transcript_w = std::max(1, content_w - 1);
-    }
-    frame.transcript_lines = transcript_comp.Render(transcript_w);
-    if (sb_mode == ScrollbarMode::kAuto) {
-      const int dock_h =
-          std::min(static_cast<int>(frame.dock_lines.size()), rows);
-      const int transcript_h = std::max(0, rows - dock_h);
-      if (static_cast<int>(frame.transcript_lines.size()) > transcript_h &&
-          content_w > 1) {
-        frame.transcript_lines = transcript_comp.Render(content_w - 1);
-      }
-    }
-  } else {
-    frame.transcript_lines = transcript_comp.Render(transcript_w);
-  }
-
-  // Build floating overlay if active (except inline completion which sits in
-  // the dock right below the editor).
-  if (overlay_ != Overlay::kNone && overlay_ != Overlay::kComplete) {
-    frame.overlay = BuildModalOverlay(content_w, rows);
-  }
-
-  renderer_.RenderFrame(frame);
+  renderer_.RenderFrame(
+      std::move(frame),
+      [this, &t_opts](int transcript_w) -> std::vector<std::string> {
+        return transcript_.Render(base_, transcript_w, theme_, t_opts);
+      });
 }
 
-void TuiApp::AppendStreamingDock(std::vector<std::string>& dock, int width) {
+void TuiController::AppendStreamingDock(std::vector<std::string>& dock,
+                                        int width) {
   if (base_.status != pike::session::SessionStatus::kRunning &&
       base_.active_tools.empty()) {
     return;
@@ -149,7 +119,8 @@ void TuiApp::AppendStreamingDock(std::vector<std::string>& dock, int width) {
   }
 }
 
-void TuiApp::AppendQueuedDock(std::vector<std::string>& dock, int width) {
+void TuiController::AppendQueuedDock(std::vector<std::string>& dock,
+                                     int width) {
   for (std::size_t i = 0;
        i < std::min<std::size_t>(3, base_.queued_prompts.size()); ++i) {
     const pike::session::QueuedPrompt& qp = base_.queued_prompts[i];
@@ -163,9 +134,9 @@ void TuiApp::AppendQueuedDock(std::vector<std::string>& dock, int width) {
   }
 }
 
-int TuiApp::AppendEditorDock(std::vector<std::string>& dock,
-                             CursorPosition& cursor_out, int wrap_width,
-                             int rows, bool bash_mode) {
+int TuiController::AppendEditorDock(std::vector<std::string>& dock,
+                                    CursorPosition& cursor_out, int wrap_width,
+                                    int rows, bool bash_mode) {
   const EditorLayout layout =
       LayoutEditor(editor_.text(), editor_.cursor(), wrap_width);
   const int total_lines = std::max(1, static_cast<int>(layout.lines.size()));
@@ -217,40 +188,8 @@ int TuiApp::AppendEditorDock(std::vector<std::string>& dock,
   return visible_lines;
 }
 
-void TuiApp::AppendCompletionDock(std::vector<std::string>& dock, int width,
-                                  int rows, int visible_lines) {
-  if (overlay_ != Overlay::kComplete || completion_items_.empty()) {
-    return;
-  }
-  const int comp_rows = CompletionVisibleRows(rows, visible_lines);
-  const std::string hdr =
-      theme_.Bold(completion_request_.kind ==
-                          CompletionRequest::Kind::kSlashCommand
-                      ? "commands"
-                      : "paths") +
-      theme_.Dim("  (up/down, Enter, Esc)");
-  dock.push_back(TruncateToWidth(hdr, width));
-  const int list_rows = std::max(1, comp_rows - 1);
-  const int count = static_cast<int>(completion_items_.size());
-  const int start =
-      count > list_rows
-          ? std::clamp(static_cast<int>(completion_index_) - list_rows / 2, 0,
-                       count - list_rows)
-          : 0;
-  for (int i = start; i < std::min(count, start + list_rows); ++i) {
-    const bool sel = static_cast<std::size_t>(i) == completion_index_;
-    const std::string text_line = TruncateToWidth(
-        std::string{sel ? "> " : "  "} +
-            completion_items_[static_cast<std::size_t>(i)].label,
-        width);
-    dock.push_back(
-        sel ? theme_.Bg(ThemeToken::kSelectedBg, theme_.Inverse(text_line))
-            : text_line);
-  }
-}
-
-void TuiApp::BuildDock(std::vector<std::string>& dock,
-                       CursorPosition& cursor_out, int width, int rows) {
+void TuiController::BuildDock(std::vector<std::string>& dock,
+                              CursorPosition& cursor_out, int width, int rows) {
   const int wrap_width = std::max(1, width - 2);
   editor_wrap_width_ = wrap_width;
 
@@ -271,7 +210,7 @@ void TuiApp::BuildDock(std::vector<std::string>& dock,
 
   const int visible_lines =
       AppendEditorDock(dock, cursor_out, wrap_width, rows, bash_mode);
-  AppendCompletionDock(dock, width, rows, visible_lines);
+  overlays_.AppendCompletionDock(dock, theme_, width, rows, visible_lines);
 
   if (!status_message_.empty()) {
     dock.push_back(theme_.Fg(ThemeToken::kDim,
@@ -280,7 +219,7 @@ void TuiApp::BuildDock(std::vector<std::string>& dock,
   dock.push_back(BuildFooterLine(width));
 }
 
-std::string TuiApp::BuildFooterLine(int width) {
+std::string TuiController::BuildFooterLine(int width) {
   const std::string_view active_model = runtime_.ActiveModel();
   const std::string model =
       active_model.empty()

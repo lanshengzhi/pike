@@ -3,11 +3,27 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace pike::tui {
+
+// Single source of truth for built-in interactive `/` commands: shared by
+// slash completion, `/help`, and running-vs-idle admission in TuiController.
+struct SlashCommandSpec {
+  std::string_view name{};
+  std::string_view description{};
+  bool allow_while_running{false};
+};
+
+[[nodiscard]] std::span<const SlashCommandSpec> BuiltinSlashCommands() noexcept;
+
+[[nodiscard]] const SlashCommandSpec* FindBuiltinSlashCommand(
+    std::string_view name) noexcept;
+
+[[nodiscard]] std::string FormatSlashHelpLine();
 
 struct CompletionItem {
   std::string label{};   // rendered in the selector

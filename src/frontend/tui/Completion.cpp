@@ -8,36 +8,33 @@
 namespace pike::tui {
 namespace {
 
-struct SlashCommand {
-  std::string_view name;
-  std::string_view description;
-};
-
-// Kept in sync with TuiApp::HandleSlash; the completion list is the only
-// discovery surface for commands.
-constexpr SlashCommand kSlashCommands[] = {
-    {"/clone", "clone the current session into a new session"},
-    {"/compact", "record a compaction boundary"},
-    {"/copy", "copy the last assistant message to clipboard"},
-    {"/exit", "leave the TUI"},
-    {"/export", "export the session to HTML or JSONL"},
-    {"/fork", "fork the session into a new session file"},
-    {"/help", "list slash commands"},
-    {"/hotkeys", "show active keybindings"},
-    {"/import", "import a JSONL session file"},
-    {"/mcp", "inspect or manage MCP servers"},
-    {"/model", "switch the active model"},
-    {"/name", "set or show the session display name"},
-    {"/new", "start a new session"},
-    {"/quit", "leave the TUI"},
-    {"/reload", "reload settings, context files, skills, prompts, and MCP"},
-    {"/resume", "switch or resume a persisted session"},
-    {"/scoped-models", "configure models in the quick-cycle list"},
-    {"/session", "show current session statistics"},
-    {"/settings", "open interactive settings"},
-    {"/thinking", "set or pick the thinking level"},
-    {"/tree", "navigate the session branch tree"},
-    {"/trust", "manage project trust for this workspace"},
+// Single source of truth for built-in slash commands: drives completion,
+// `/help`, and running-vs-idle command admission (aligned with pi's
+// BUILTIN_SLASH_COMMANDS and interactive-mode.ts dispatch).
+constexpr SlashCommandSpec kSlashCommands[] = {
+    {"/clone", "clone the current session into a new session", false},
+    {"/compact", "record a compaction boundary", false},
+    {"/copy", "copy the last assistant message to clipboard", true},
+    {"/exit", "leave the TUI", true},
+    {"/export", "export the session to HTML or JSONL", false},
+    {"/fork", "fork the session into a new session file", false},
+    {"/help", "list slash commands", true},
+    {"/hotkeys", "show active keybindings", true},
+    {"/import", "import a JSONL session file", false},
+    {"/mcp", "inspect or manage MCP servers", false},
+    {"/model", "switch the active model", false},
+    {"/name", "set or show the session display name", true},
+    {"/new", "start a new session", false},
+    {"/quit", "leave the TUI", true},
+    {"/reload", "reload settings, context files, skills, prompts, and MCP",
+     false},
+    {"/resume", "switch or resume a persisted session", false},
+    {"/scoped-models", "configure models in the quick-cycle list", true},
+    {"/session", "show current session statistics", true},
+    {"/settings", "open interactive settings", true},
+    {"/thinking", "set or pick the thinking level", true},
+    {"/tree", "navigate the session branch tree", false},
+    {"/trust", "manage project trust for this workspace", false},
 };
 
 bool StartsWith(std::string_view text, std::string_view prefix) {
@@ -52,6 +49,31 @@ bool IsSkippedDirectory(std::string_view name) {
 bool IsTokenBreak(char c) { return c == ' ' || c == '\t' || c == '\n'; }
 
 }  // namespace
+
+std::span<const SlashCommandSpec> BuiltinSlashCommands() noexcept {
+  return kSlashCommands;
+}
+
+const SlashCommandSpec* FindBuiltinSlashCommand(
+    std::string_view name) noexcept {
+  for (const SlashCommandSpec& spec : kSlashCommands) {
+    if (spec.name == name) {
+      return &spec;
+    }
+  }
+  return nullptr;
+}
+
+std::string FormatSlashHelpLine() {
+  std::string out;
+  for (const SlashCommandSpec& spec : kSlashCommands) {
+    if (!out.empty()) {
+      out += ' ';
+    }
+    out += spec.name;
+  }
+  return out;
+}
 
 std::optional<CompletionRequest> DetectCompletion(std::string_view text,
                                                   std::size_t cursor) {
@@ -88,7 +110,7 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
 
 std::vector<CompletionItem> CompleteSlashCommands(std::string_view prefix) {
   std::vector<CompletionItem> items;
-  for (const SlashCommand& command : kSlashCommands) {
+  for (const SlashCommandSpec& command : kSlashCommands) {
     if (!StartsWith(command.name, prefix)) {
       continue;
     }

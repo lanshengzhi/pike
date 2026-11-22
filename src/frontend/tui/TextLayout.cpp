@@ -487,4 +487,13 @@ std::string FormatHyperlink(std::string_view text, std::string_view url,
   return out;
 }
 
+std::string OneLine(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char c : text) {
+    out += (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
+  }
+  return out;
+}
+
 }  // namespace pike::tui

@@ -47,4 +47,8 @@ struct SlicedSegment {
                                           std::string_view link_sgr = {},
                                           std::string_view url_sgr = {});
 
+// Collapses newlines, carriage returns, and tabs into spaces for single-line
+// UI previews.
+[[nodiscard]] std::string OneLine(std::string_view text);
+
 }  // namespace pike::tui

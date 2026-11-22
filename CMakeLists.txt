@@ -243,6 +243,7 @@ add_library(pike_frontend_tui STATIC
   src/frontend/tui/InputHistory.cpp
   src/frontend/tui/Keybindings.cpp
   src/frontend/tui/MarkdownRenderer.cpp
+  src/frontend/tui/OverlayController.cpp
   src/frontend/tui/PromptEditor.cpp
   src/frontend/tui/TerminalCapabilities.cpp
   src/frontend/tui/TerminalInput.cpp
@@ -252,7 +253,7 @@ add_library(pike_frontend_tui STATIC
   src/frontend/tui/TranscriptView.cpp
   src/frontend/tui/TuiApp.cpp
   src/frontend/tui/TuiCommands.cpp
-  src/frontend/tui/TuiOverlays.cpp
+  src/frontend/tui/TuiController.cpp
   src/frontend/tui/TuiRender.cpp
 )
 target_include_directories(pike_frontend_tui
@@ -332,6 +333,7 @@ add_executable(pike_tests
   tests/tui/CompletionTest.cpp
   tests/tui/DifferentialRendererTest.cpp
   tests/tui/ThemeAndKeybindingsTest.cpp
+  tests/tui/TuiControllerTest.cpp
   tests/tui/TuiE2ETest.cpp
   tests/tools/ToolPipelineTest.cpp
   tests/tools/CodemodeSandboxTest.cpp

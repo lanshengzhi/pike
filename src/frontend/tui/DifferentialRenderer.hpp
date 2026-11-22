@@ -30,54 +30,6 @@ enum class ScrollbarMode : std::uint8_t {
   kNever,
 };
 
-// Line-oriented component interface modeled on pi-tui (`-fno-exceptions
-// -fno-rtti`).
-class Component {
- public:
-  virtual ~Component() = default;
-  [[nodiscard]] virtual const std::vector<std::string>& Render(int width) = 0;
-  virtual void Invalidate() = 0;
-};
-
-// Base helper that caches rendered lines by `(width, generation)` until
-// `Invalidate()` is called.
-class CachedComponent : public Component {
- public:
-  const std::vector<std::string>& Render(int width) final {
-    if (!dirty_ && cached_width_ == width) {
-      return cached_lines_;
-    }
-    cached_lines_ = RenderUncached(width);
-    cached_width_ = width;
-    dirty_ = false;
-    return cached_lines_;
-  }
-
-  void Invalidate() override { dirty_ = true; }
-
- protected:
-  [[nodiscard]] virtual std::vector<std::string> RenderUncached(int width) = 0;
-
- private:
-  std::vector<std::string> cached_lines_{};
-  int cached_width_{-1};
-  bool dirty_{true};
-};
-
-// Vertical composition of child components that skips copying when all children
-// return unchanged lines.
-class Container final : public Component {
- public:
-  void AddChild(Component* child);
-  void Clear();
-  const std::vector<std::string>& Render(int width) override;
-  void Invalidate() override;
-
- private:
-  std::vector<Component*> children_{};
-  std::vector<std::string> lines_{};
-};
-
 struct CursorPosition {
   bool visible{false};
   int row{0};  // 0-based within the active frame / dock
@@ -126,6 +78,8 @@ void CompositeOverlay(std::vector<std::string>& screen_lines,
 class DifferentialRenderer {
  public:
   using OutputSink = std::function<void(std::string_view)>;
+  using TranscriptRenderCallback =
+      std::function<std::vector<std::string>(int width)>;
 
   explicit DifferentialRenderer(int out_fd = 1,
                                 TuiMode mode = TuiMode::kFullscreen,
@@ -164,6 +118,12 @@ class DifferentialRenderer {
   // Renders one frame using synchronized output (`\x1b[?2026h`..`\x1b[?2026l`)
   // and minimal line-level diffs.
   void RenderFrame(const FrameInput& frame);
+
+  // Renders one frame using a width-aware transcript callback so
+  // DifferentialRenderer owns fullscreen scrollbar width decisions and avoids
+  // steady-state double rendering in callers.
+  void RenderFrame(FrameInput frame,
+                   const TranscriptRenderCallback& render_transcript);
 
   // Forces a full clear-and-replay (`\x1b[2J\x1b[H\x1b[3J` in regular mode,
   // full screen repaint in fullscreen mode) on the next RenderFrame().
@@ -241,6 +201,7 @@ class DifferentialRenderer {
   int last_transcript_height_{0};
   int scroll_top_{0};
   bool follow_end_{true};
+  bool last_fullscreen_scrollbar_shown_{false};
   TextSelection selection_{};
 };
 

@@ -1,5 +1,16 @@
 #pragma once
 
+#include "Completion.hpp"
+#include "DifferentialRenderer.hpp"
+#include "InputHistory.hpp"
+#include "Keybindings.hpp"
+#include "OverlayController.hpp"
+#include "PromptEditor.hpp"
+#include "TerminalCapabilities.hpp"
+#include "TerminalHost.hpp"
+#include "TerminalInput.hpp"
+#include "Theme.hpp"
+#include "TranscriptView.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
@@ -7,34 +18,19 @@
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
-#include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tui/TuiApp.hpp"
 
-#include "Completion.hpp"
-#include "DifferentialRenderer.hpp"
-#include "InputHistory.hpp"
-#include "Keybindings.hpp"
-#include "PromptEditor.hpp"
-#include "TerminalCapabilities.hpp"
-#include "TerminalInput.hpp"
-#include "TerminalSession.hpp"
-#include "Theme.hpp"
-#include "TranscriptView.hpp"
-
 #include <array>
-#include <cstddef>
-#include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace pike::tui::detail {
 
 [[nodiscard]] std::string TrimAscii(std::string_view text);
-[[nodiscard]] std::string OneLine(std::string_view text);
 [[nodiscard]] std::string ShortSessionId(std::string_view id);
 [[nodiscard]] std::string ShortenHomePath(std::string_view path);
 [[nodiscard]] std::string ResultMessage(const pike::Error& error);
@@ -43,44 +39,82 @@ namespace pike::tui::detail {
 [[nodiscard]] std::optional<pike::session::ProjectTrustAction>
 ParseProjectTrustAction(std::string_view arg);
 
-class TuiApp {
+// Headless interactive TUI controller (zero POSIX/TTY dependency). Drives
+// PromptEditor, OverlayController, TranscriptView, and DifferentialRenderer
+// exclusively through SessionCommand + ReadModel and TerminalHost.
+class TuiController final : public OverlayHost {
  public:
-  TuiApp(pike::frontend::FrontendRuntime& runtime, RawTerminal& raw_terminal,
-         DifferentialRenderer& renderer, const TuiOptions& options);
-  ~TuiApp() = default;
+  TuiController(pike::frontend::FrontendRuntime& runtime,
+                DifferentialRenderer& renderer, TerminalHost& host,
+                const TuiOptions& options);
+  ~TuiController() override;
 
-  TuiApp(const TuiApp&) = delete;
-  TuiApp& operator=(const TuiApp&) = delete;
-  TuiApp(TuiApp&&) = delete;
-  TuiApp& operator=(TuiApp&&) = delete;
+  TuiController(const TuiController&) = delete;
+  TuiController& operator=(const TuiController&) = delete;
+  TuiController(TuiController&&) = delete;
+  TuiController& operator=(TuiController&&) = delete;
 
-  [[nodiscard]] int Run();
+  // Subscribes to ReadModel, applies initial settings/theme, and renders the
+  // initial frame (or opens the resume picker when requested).
+  void Start();
+
+  // Unsubscribes from ReadModel and finalizes the renderer.
+  void Stop();
+
+  // Drives raw terminal byte chunks (e.g. from stdin or unit tests).
+  void HandleInputBytes(std::string_view bytes);
+
+  // Drives one parsed input event (key, mouse, terminal color reply).
+  void HandleInputEvent(const InputEvent& event);
+
+  // Handles terminal size updates.
+  void HandleResize(int columns, int rows);
+
+  // Handles EOF or fatal input error on input stream.
+  void HandleEof(int exit_code = 0);
+
+  // Read-only observability accessors (used by unit tests and thin POSIX
+  // shell).
+  [[nodiscard]] std::string_view StatusMessage() const noexcept {
+    return status_message_;
+  }
+  [[nodiscard]] std::string_view EditorText() const noexcept {
+    return editor_.text();
+  }
+  [[nodiscard]] const pike::session::ReadModelBase& State() const noexcept {
+    return base_;
+  }
+  [[nodiscard]] const OverlayController& Overlays() const noexcept {
+    return overlays_;
+  }
+  [[nodiscard]] bool ExpandTools() const noexcept { return expand_tools_; }
+  [[nodiscard]] bool HideThinking() const noexcept { return hide_thinking_; }
+  [[nodiscard]] bool ExitRequested() const noexcept { return exit_requested_; }
+  [[nodiscard]] int ExitCode() const noexcept { return exit_code_; }
 
  private:
-  struct SelectorItem {
-    std::string label{};
-    std::string value{};
-    std::string detail{};
-    bool checked{false};
-  };
+  // ---- OverlayHost overrides --------------------------------------------
+  void OnSelectModel(const std::string& model) override;
+  void OnSelectThinking(pike::ai::ThinkingLevel level) override;
+  void OnApplyScopedModels(const std::vector<SelectorItem>& items,
+                           bool persist) override;
+  void OnCycleSetting(const std::string& key) override;
+  void OnSwitchBranch(const std::string& record_id) override;
+  void OnSetEntryLabel(const std::string& target_id,
+                       const std::optional<std::string>& label) override;
+  void OnForkSession(const std::string& entry_id) override;
+  void OnSetProjectTrust(const std::string& action) override;
+  void OnMcpSubcommand(const std::string& argument) override;
+  void OnSessionSelected(const std::string& value) override;
+  void OnToggleSessionScope(bool all_dirs) override;
+  void OnDeleteSession(const std::string& path, bool all_dirs) override;
+  void OnAcceptCompletion(const CompletionRequest& request,
+                          const CompletionItem& item) override;
+  void OnRefreshCompletion(bool allow_exact) override;
+  void OnStatusMessage(std::string message) override;
+  void OnRequestRender() override;
 
-  enum class Overlay : std::uint8_t {
-    kNone = 0,
-    kModel,
-    kThinking,
-    kScopedModels,
-    kSettings,
-    kSession,
-    kTree,
-    kTreeLabelInput,
-    kFork,
-    kTrust,
-    kMcp,
-    kHotkeys,
-    kComplete,
-  };
-
-  // ---- Lifecycle, settings, ReadModel & input (TuiApp.cpp) --------------
+  // ---- Lifecycle, settings, ReadModel & input (TuiController.cpp) -------
   void ApplySettingsAndResources(bool is_reload);
   void HandleTerminalColorReply(std::string_view raw_seq);
   void HandleRecordAppended(const pike::session::RecordAppended& payload);
@@ -88,9 +122,6 @@ class TuiApp {
   void HandleSessionReplaced(const pike::session::SessionReplaced& payload);
   void OnEvent(const pike::session::ReadModelEvent& event);
 
-  void OnResize();
-  void OnInput();
-  void OnEventInput(const InputEvent& event);
   void HandleMouse(const MouseEvent& m);
   bool HandleFullscreenScrollKey(const InputEvent& event);
   bool HandleAppShortcutKey(const InputEvent& event);
@@ -99,8 +130,6 @@ class TuiApp {
 
   void AfterEditorEdit();
   void ClearEditor();
-  void CloseOverlay();
-  void CloseCompletion();
 
   void CopySelectionOrLastAssistant();
   void CopyLastAssistantMessage();
@@ -114,13 +143,12 @@ class TuiApp {
   int AppendEditorDock(std::vector<std::string>& dock,
                        CursorPosition& cursor_out, int wrap_width, int rows,
                        bool bash_mode);
-  void AppendCompletionDock(std::vector<std::string>& dock, int width, int rows,
-                            int visible_lines);
   void BuildDock(std::vector<std::string>& dock, CursorPosition& cursor_out,
                  int width, int rows);
   [[nodiscard]] std::string BuildFooterLine(int width);
 
-  // ---- Completion, slash commands & actions (TuiCommands.cpp) -----------
+  // ---- Completion, slash commands, overlay openers & actions
+  // (TuiCommands.cpp) -----------------------------------------------------
   void DequeuePromptsToEditor();
   void SetThinkingLevel(pike::ai::ThinkingLevel level);
   void CycleThinkingLevel();
@@ -129,8 +157,6 @@ class TuiApp {
   void SelectModelByPattern(const std::string& pattern);
 
   void RefreshCompletion(bool allow_exact);
-  void MoveCompletion(int delta);
-  void AcceptCompletion();
 
   void AdmitFollowUp();
   void SubmitEditor();
@@ -155,20 +181,11 @@ class TuiApp {
   void SwitchSession(const std::string& session_path_or_id);
   void StartNewSession();
 
-  // ---- Overlays & selectors (TuiOverlays.cpp) ---------------------------
-  [[nodiscard]] std::pair<std::string, std::string> OverlayHeaderMeta() const;
-  void AppendSelectorBody(std::vector<std::string>& lines, int inner_w,
-                          int max_h);
-  [[nodiscard]] OverlaySpec BuildModalOverlay(int screen_width,
-                                              int screen_height);
-  [[nodiscard]] std::vector<std::size_t> FilteredSelectorIndices() const;
-
   void OpenModelSelector();
   void OpenThinkingSelector();
   void OpenScopedModelsOverlay();
-  void ApplyScopedModels(bool persist);
   void OpenSettingsOverlay();
-  void PopulateSettingsItems();
+  [[nodiscard]] std::vector<SelectorItem> BuildSettingsItems() const;
   bool CycleDisplaySetting(const std::string& key,
                            pike::config::UserSettingsPatch& patch,
                            std::string& next_status);
@@ -180,64 +197,41 @@ class TuiApp {
   void OpenTreeSelector();
   void OpenForkSelector();
   void OpenTrustSelector();
-  void PopulateMcpItems();
+  [[nodiscard]] std::vector<SelectorItem> BuildMcpItems() const;
   void OpenMcpOverlay();
   void OpenHotkeysOverlay();
 
-  bool HandleCompletionOverlayKey(const InputEvent& event);
-  void HandleHotkeysOverlayKey(const InputEvent& event);
-  void HandleTreeLabelOverlayKey(const InputEvent& event);
-  bool HandleSessionOverlayKey(const InputEvent& event,
-                               const std::vector<std::size_t>& visible);
-  bool HandleScopedModelsOverlayKey(const InputEvent& event,
-                                    const std::vector<std::size_t>& visible);
-  bool HandleMcpOverlayKey(const InputEvent& event,
-                           const std::vector<std::size_t>& visible);
-  void ConfirmOverlaySelection(const SelectorItem& selected);
-  bool HandleOverlayKey(const InputEvent& event);
-
   pike::frontend::FrontendRuntime& runtime_;
-  RawTerminal& raw_terminal_;
   DifferentialRenderer& renderer_;
-  std::size_t selector_index_{0};
-  std::size_t completion_index_{0};
-  pike::OpId lifetime_op_{0};
+  TerminalHost& host_;
   pike::session::ReadModelSubscription subscription_{};
   FileSearchLimits completion_limits_{};
   InputHistory history_{};
-  std::vector<SelectorItem> selector_items_{};
-  std::vector<std::string> hotkey_lines_{};
-  std::vector<CompletionItem> completion_items_{};
+  OverlayController overlays_{};
   std::string cli_tui_mode_{};
   std::string cli_use_theme_{};
   TerminalColors terminal_colors_{};
   std::string active_theme_selector_{"system"};
   std::string status_message_{};
   std::string pending_prompt_{};
-  std::string overlay_filter_{};
-  std::string pending_delete_session_{};
-  std::string label_target_id_{};
   TerminalInputParser input_parser_{};
   PromptEditor editor_{};
   HistoryCursor history_cursor_{};
-  CompletionRequest completion_request_{};
   KeybindingsManager keybindings_{};
   TranscriptView transcript_{};
   Theme theme_{};
   pike::session::ReadModelBase base_{};
   int editor_scroll_{0};
   int editor_wrap_width_{78};
-  int hotkey_scroll_{0};
   int interrupt_retries_{0};
   int exit_code_{0};
   TerminalCapabilities caps_{};
   bool expand_tools_{false};
   bool hide_thinking_{false};
-  Overlay overlay_{Overlay::kNone};
-  bool session_all_dirs_{false};
   bool esc_timer_pending_{false};
   bool open_resume_picker_{false};
   bool exit_requested_{false};
+  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
   std::array<std::optional<RgbColor>, 16> pending_palette_{};
 };
 

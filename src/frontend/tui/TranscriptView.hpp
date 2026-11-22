@@ -1,6 +1,5 @@
 #pragma once
 
-#include "DifferentialRenderer.hpp"
 #include "InlineImage.hpp"
 #include "MarkdownRenderer.hpp"
 #include "TerminalCapabilities.hpp"
@@ -40,9 +39,9 @@ struct TranscriptRenderOptions {
   TerminalCapabilities caps{};
 };
 
-// Component-cached renderer for the active lineage of ConversationRecords plus
+// Line-cached renderer for the active lineage of ConversationRecords plus
 // transient run notices (aborted, error, partial assistant, /session card).
-class TranscriptView final : public Component {
+class TranscriptView {
  public:
   void ClearNotices() { notices_.clear(); }
   void AddNotice(TranscriptNotice notice) {
@@ -54,20 +53,13 @@ class TranscriptView final : public Component {
     ++generation_;
   }
 
-  void Invalidate() override { InvalidateAll(); }
-
-  void BindFrame(const pike::session::ReadModelBase* base, const Theme* theme,
-                 const TranscriptRenderOptions* options) {
-    bound_base_ = base;
-    bound_theme_ = theme;
-    bound_options_ = options;
-  }
-
-  [[nodiscard]] const std::vector<std::string>& Render(int width) override;
-
   [[nodiscard]] std::vector<std::string> Render(
       const pike::session::ReadModelBase& base, int width, const Theme& theme,
       const TranscriptRenderOptions& options);
+
+  [[nodiscard]] std::uint64_t cache_misses() const noexcept {
+    return cache_misses_;
+  }
 
  private:
   struct CachedEntry {
@@ -94,10 +86,7 @@ class TranscriptView final : public Component {
   std::uint32_t next_kitty_image_id_{1};
   std::vector<TranscriptNotice> notices_{};
   std::uint64_t generation_{1};
-  const pike::session::ReadModelBase* bound_base_{nullptr};
-  const Theme* bound_theme_{nullptr};
-  const TranscriptRenderOptions* bound_options_{nullptr};
-  std::vector<std::string> rendered_lines_{};
+  std::uint64_t cache_misses_{0};
 };
 
 }  // namespace pike::tui

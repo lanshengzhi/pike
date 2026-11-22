@@ -5,14 +5,15 @@
 #include "MarkdownRenderer.hpp"
 #include "TextLayout.hpp"
 #include "Theme.hpp"
+#include "TranscriptView.hpp"
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace {
 
-using pike::tui::CachedComponent;
 using pike::tui::CompositeOverlay;
 using pike::tui::DeleteKittyImage;
 using pike::tui::DifferentialRenderer;
@@ -36,22 +37,12 @@ using pike::tui::StripAnsi;
 using pike::tui::StripImageSequences;
 using pike::tui::TerminalCapabilities;
 using pike::tui::Theme;
+using pike::tui::TranscriptRenderOptions;
+using pike::tui::TranscriptView;
 using pike::tui::TruncateToWidth;
 using pike::tui::TuiMode;
 using pike::tui::VisibleWidth;
 using pike::tui::WrapAnsiText;
-
-class CounterComponent final : public CachedComponent {
- public:
-  int render_calls{0};
-  std::string label{"hello"};
-
- protected:
-  std::vector<std::string> RenderUncached(int width) override {
-    ++render_calls;
-    return {TruncateToWidth(label, width)};
-  }
-};
 
 }  // namespace
 
@@ -179,18 +170,86 @@ TEST_CASE("InlineImage: Kitty and iTerm2 encoding and overlay clipping") {
   CHECK(fallback[0] == "[image image/png 640x480]");
 }
 
-TEST_CASE("Component: CachedComponent caches by width until invalidated") {
-  CounterComponent comp;
-  CHECK(comp.Render(20)[0] == "hello");
-  CHECK(comp.render_calls == 1);
-  CHECK(comp.Render(20)[0] == "hello");
-  CHECK(comp.render_calls == 1);
-  CHECK(comp.Render(4)[0] == "h...");
-  CHECK(comp.render_calls == 2);
-  comp.label = "world";
-  comp.Invalidate();
-  CHECK(comp.Render(4)[0] == "w...");
-  CHECK(comp.render_calls == 3);
+TEST_CASE(
+    "TranscriptView caches rendered records by width until invalidated and "
+    "DifferentialRenderer avoids steady-state double render in kAuto mode") {
+  pike::session::ReadModelBase base;
+  base.records = {
+      pike::session::ReadRecord{
+          .id = "u1",
+          .parent_id = "",
+          .record = pike::session::UserPromptRecord{.text = "hello world"},
+      },
+      pike::session::ReadRecord{
+          .id = "a1",
+          .parent_id = "u1",
+          .record =
+              pike::session::AssistantTurnRecord{
+                  .text = "line1\n\nline2\n\nline3\n\nline4\n\nline5\n\nline6",
+                  .stop_reason = "stop",
+              },
+      },
+  };
+  base.lineage = {"u1", "a1"};
+
+  const Theme theme = Theme::Dark(true);
+  const TranscriptRenderOptions opts;
+  TranscriptView view;
+
+  const auto lines1 = view.Render(base, 40, theme, opts);
+  CHECK(!lines1.empty());
+  CHECK(view.cache_misses() == 2);
+
+  // Same width and options hits the per-record cache.
+  const auto lines2 = view.Render(base, 40, theme, opts);
+  CHECK(lines2 == lines1);
+  CHECK(view.cache_misses() == 2);
+
+  // Width change invalidates cached entries.
+  (void)view.Render(base, 20, theme, opts);
+  CHECK(view.cache_misses() == 4);
+
+  // Explicit invalidation forces re-render even at the same width.
+  view.InvalidateAll();
+  (void)view.Render(base, 20, theme, opts);
+  CHECK(view.cache_misses() == 6);
+
+  // DifferentialRenderer kAuto callback predicts scrollbar presence so steady-
+  // state frames invoke the transcript callback exactly once.
+  std::vector<std::string> writes;
+  DifferentialRenderer renderer(
+      -1, TuiMode::kFullscreen,
+      [&writes](std::string_view chunk) { writes.emplace_back(chunk); });
+  renderer.SetSize(30, 8);
+  renderer.SetScrollbarMode(ScrollbarMode::kAuto);
+
+  int callback_calls = 0;
+  std::vector<int> widths_seen;
+  auto make_frame = [&theme]() {
+    FrameInput frame;
+    frame.dock_lines = {"────────", "> ", "footer"};
+    frame.theme = &theme;
+    return frame;
+  };
+  auto render_cb = [&](int w) {
+    ++callback_calls;
+    widths_seen.push_back(w);
+    return view.Render(base, w, theme, opts);
+  };
+
+  // First frame transitions from no scrollbar -> scrollbar (at most 2 calls).
+  renderer.RenderFrame(make_frame(), render_cb);
+  CHECK(callback_calls <= 2);
+  CHECK(widths_seen.back() == 29);
+
+  // Steady-state second frame predicts scrollbar and calls callback ONCE with
+  // zero TranscriptView cache misses.
+  callback_calls = 0;
+  const std::uint64_t misses_before = view.cache_misses();
+  renderer.RenderFrame(make_frame(), render_cb);
+  CHECK(callback_calls == 1);
+  CHECK(widths_seen.back() == 29);
+  CHECK(view.cache_misses() == misses_before);
 }
 
 TEST_CASE(
