@@ -2,8 +2,10 @@
 
 #include "pike/support/Result.hpp"
 
+#include <array>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -115,5 +117,63 @@ TEST_CASE("Result and Status diagnostic spine") {
     CHECK(text.find("#0 ") != std::string::npos);
     CHECK(text.find("#6 ") != std::string::npos);
     CHECK(text.find(": step 5") != std::string::npos);
+  }
+}
+
+TEST_CASE("ErrorCodeName and ErrorCodeFromName round-trip") {
+  SUBCASE(
+      "every ErrorCode round-trips through ErrorCodeName and "
+      "ErrorCodeFromName") {
+    constexpr std::array<pike::ErrorCode, 24> kAllCodes = {
+        pike::ErrorCode::kUnknown,
+        pike::ErrorCode::kInvalidArgument,
+        pike::ErrorCode::kNotFound,
+        pike::ErrorCode::kAlreadyExists,
+        pike::ErrorCode::kPermissionDenied,
+        pike::ErrorCode::kIoError,
+        pike::ErrorCode::kTimeout,
+        pike::ErrorCode::kCancelled,
+        pike::ErrorCode::kParseError,
+        pike::ErrorCode::kInternal,
+        pike::ErrorCode::kNetworkError,
+        pike::ErrorCode::kRateLimited,
+        pike::ErrorCode::kContextLengthExceeded,
+        pike::ErrorCode::kAuthError,
+        pike::ErrorCode::kUpstreamServerError,
+        pike::ErrorCode::kUpstreamBadRequest,
+        pike::ErrorCode::kProtocolError,
+        pike::ErrorCode::kSubprocessFailed,
+        pike::ErrorCode::kToolExecutionFailed,
+        pike::ErrorCode::kToolValidationFailed,
+        pike::ErrorCode::kSandboxMemoryLimit,
+        pike::ErrorCode::kSandboxTimeout,
+        pike::ErrorCode::kDatabaseError,
+        pike::ErrorCode::kRecursionLimitExceeded,
+    };
+
+    for (const pike::ErrorCode code : kAllCodes) {
+      const std::string_view name = pike::ErrorCodeName(code);
+      CAPTURE(name);
+      CHECK(!name.empty());
+      if (code != pike::ErrorCode::kUnknown) {
+        CHECK(name != "Unknown");
+      }
+      CHECK(pike::ErrorCodeFromName(name) == code);
+    }
+    CHECK(pike::ErrorCodeName(pike::ErrorCode::kRecursionLimitExceeded) ==
+          "RecursionLimitExceeded");
+    CHECK(pike::ErrorCodeFromName("RecursionLimitExceeded") ==
+          pike::ErrorCode::kRecursionLimitExceeded);
+  }
+
+  SUBCASE("unknown and invalid names map to kUnknown") {
+    constexpr std::array<std::string_view, 6> kInvalidNames = {
+        "",         "NotARealErrorCode",       "unknown",
+        "kIoError", "RecursionLimitExceeded ", " RateLimited",
+    };
+    for (const std::string_view name : kInvalidNames) {
+      CAPTURE(name);
+      CHECK(pike::ErrorCodeFromName(name) == pike::ErrorCode::kUnknown);
+    }
   }
 }

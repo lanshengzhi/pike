@@ -207,6 +207,9 @@ ErrorCode ErrorCodeFromName(std::string_view name) noexcept {
   if (name == "DatabaseError") {
     return ErrorCode::kDatabaseError;
   }
+  if (name == "RecursionLimitExceeded") {
+    return ErrorCode::kRecursionLimitExceeded;
+  }
   return ErrorCode::kUnknown;
 }
 

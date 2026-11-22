@@ -210,6 +210,7 @@ change to the decision itself requires an ADR update.
 
 ## Related documents
 
+- [`ergonomics-baseline.md`](./ergonomics-baseline.md) — empirical baseline metrics, fresh-agent benchmark results, and recorded ergonomics debt.
 - [`GLOSSARY.md`](../../GLOSSARY.md) — authoritative vocabulary.
 - [`docs/adr/0005-agentic-ergonomics.md`](../adr/0005-agentic-ergonomics.md) — the binding decision.
 - [`AGENTS.md`](../../AGENTS.md) — operational rules and verification loop.

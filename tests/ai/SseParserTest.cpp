@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,6 +21,54 @@ struct CapturedEvent {
 bool operator==(const CapturedEvent& lhs, const CapturedEvent& rhs) {
   return lhs.name == rhs.name && lhs.data == rhs.data;
 }
+
+std::string QuoteForDiagnostic(std::string_view text) {
+  std::string out;
+  out.reserve(text.size() + 2);
+  out.push_back('"');
+  for (const char c : text) {
+    switch (c) {
+      case '\\':
+        out += "\\\\";
+        break;
+      case '"':
+        out += "\\\"";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        out.push_back(c);
+        break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+}  // namespace
+
+namespace doctest {
+
+template <>
+struct StringMaker<CapturedEvent> {
+  static String convert(const CapturedEvent& ev) {
+    const std::string formatted =
+        "CapturedEvent{name=" + QuoteForDiagnostic(ev.name) +
+        ", data=" + QuoteForDiagnostic(ev.data) + "}";
+    return String(formatted.c_str(), static_cast<unsigned>(formatted.size()));
+  }
+};
+
+}  // namespace doctest
+
+namespace {
 
 std::vector<CapturedEvent> FeedInChunks(std::string_view input,
                                         std::size_t chunk_size) {
@@ -50,30 +99,52 @@ std::vector<CapturedEvent> FeedInTwoParts(std::string_view input,
   return events;
 }
 
+struct FramingMismatch {
+  std::string boundary;
+  std::vector<CapturedEvent> actual;
+};
+
 // Empty when every chunk size and every two-part split reproduces `expected`;
-// otherwise the first offending boundary, so the sweep stays one assertion
-// with a precise diagnostic instead of thousands of passing checks.
-std::string FirstFramingMismatch(std::string_view doc,
-                                 const std::vector<CapturedEvent>& expected) {
+// otherwise the first offending boundary and its decoded events, so the sweep
+// stays one assertion with a precise diagnostic instead of thousands of passing
+// checks.
+std::optional<FramingMismatch> FirstFramingMismatch(
+    std::string_view doc, const std::vector<CapturedEvent>& expected) {
   for (std::size_t size = 1; size <= doc.size(); ++size) {
-    if (FeedInChunks(doc, size) != expected) {
-      return "chunk size " + std::to_string(size);
+    std::vector<CapturedEvent> actual = FeedInChunks(doc, size);
+    if (actual != expected) {
+      return FramingMismatch{
+          .boundary = "chunk size " + std::to_string(size),
+          .actual = std::move(actual),
+      };
     }
   }
   for (std::size_t split = 1; split < doc.size(); ++split) {
-    if (FeedInTwoParts(doc, split) != expected) {
-      return "two-part split at byte " + std::to_string(split);
+    std::vector<CapturedEvent> actual = FeedInTwoParts(doc, split);
+    if (actual != expected) {
+      return FramingMismatch{
+          .boundary = "two-part split at byte " + std::to_string(split),
+          .actual = std::move(actual),
+      };
     }
   }
-  return {};
+  return std::nullopt;
 }
 
 // Exhaustive, deterministic chunk-boundary sweep: the input set stays fixed
 // and every boundary is visited exactly once (no fuzz framework).
 void CheckFramingInvariant(std::string_view doc,
                            const std::vector<CapturedEvent>& expected) {
-  const std::string mismatch = FirstFramingMismatch(doc, expected);
-  CHECK_MESSAGE(mismatch.empty(), mismatch);
+  const std::optional<FramingMismatch> mismatch =
+      FirstFramingMismatch(doc, expected);
+  if (mismatch.has_value()) {
+    const std::string quoted_doc = QuoteForDiagnostic(doc);
+    CAPTURE(mismatch->boundary);
+    INFO("framing mismatch at ", mismatch->boundary, " for input ", quoted_doc);
+    CHECK(mismatch->actual == expected);
+    return;
+  }
+  CHECK_FALSE(mismatch.has_value());
 }
 
 // One SSE event as it should appear on the wire. `RenderSse` and `Captured`

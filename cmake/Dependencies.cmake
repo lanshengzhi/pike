@@ -1,23 +1,166 @@
-# Share downloads/sources across worktrees, never dependency build outputs.
-# Multiple Ninja processes writing the same *-build directory corrupt archives
-# and invalidate each other's dependency graphs. ccache still shares objects.
+# Share immutable tag-keyed dependency checkouts across worktrees, never
+# dependency build outputs. Multiple Ninja processes writing the same *-build
+# directory corrupt archives and invalidate each other's dependency graphs;
+# mutating an unversioned *-src checkout during a parallel worktree's configure
+# deletes headers out from under active compilers. ccache still shares objects.
 if(NOT DEFINED FETCHCONTENT_BASE_DIR OR "${FETCHCONTENT_BASE_DIR}" STREQUAL "")
   if(DEFINED ENV{XDG_CACHE_HOME} AND NOT "$ENV{XDG_CACHE_HOME}" STREQUAL "")
     set(FETCHCONTENT_BASE_DIR "$ENV{XDG_CACHE_HOME}/pike-fetchcontent" CACHE PATH "Shared FetchContent cache" FORCE)
   elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
     set(FETCHCONTENT_BASE_DIR "$ENV{HOME}/.cache/pike-fetchcontent" CACHE PATH "Shared FetchContent cache" FORCE)
+  else()
+    set(FETCHCONTENT_BASE_DIR "${CMAKE_BINARY_DIR}/_deps" CACHE PATH "Shared FetchContent cache" FORCE)
   endif()
 endif()
 
 include(FetchContent)
 
-# Population can update the shared source checkouts. Serialize configuration
-# per cache, while each top-level build gets private subbuild/binary dirs.
 file(MAKE_DIRECTORY "${FETCHCONTENT_BASE_DIR}")
-file(LOCK "${FETCHCONTENT_BASE_DIR}/.pike-configure.lock"
-     GUARD PROCESS TIMEOUT 600)
+
+# Populate an immutable, tag-keyed source checkout under FETCHCONTENT_BASE_DIR.
+# Once the ready stamp exists, concurrent worktree configures never touch or
+# re-clone the directory, so active compilers in other worktrees never see
+# headers vanish mid-build. Tag updates populate a fresh sibling directory
+# without disturbing checkouts pinned to older tags.
+function(_pike_populate_pinned_git_source name git_repo git_tag git_shallow source_dir)
+  set(ready_stamp "${source_dir}/.pike-fetchcontent-ready")
+  if(EXISTS "${ready_stamp}")
+    return()
+  endif()
+
+  file(LOCK "${FETCHCONTENT_BASE_DIR}/.pike-configure.lock"
+       GUARD FUNCTION TIMEOUT 600)
+
+  if(EXISTS "${ready_stamp}")
+    return()
+  endif()
+
+  if(FETCHCONTENT_FULLY_DISCONNECTED)
+    message(FATAL_ERROR
+      "FETCHCONTENT_FULLY_DISCONNECTED is enabled, but pinned dependency "
+      "'${name}' (${git_tag}) is not populated at '${source_dir}'.")
+  endif()
+
+  find_package(Git REQUIRED)
+
+  get_filename_component(source_dir_name "${source_dir}" NAME)
+  set(staging_dir "${FETCHCONTENT_BASE_DIR}/.${source_dir_name}.staging")
+
+  set(clone_ok FALSE)
+  set(last_out "")
+  set(last_err "")
+  foreach(attempt RANGE 1 3)
+    file(REMOVE_RECURSE "${staging_dir}")
+    if(git_shallow)
+      set(clone_args clone --depth 1 --branch "${git_tag}" --config advice.detachedHead=false)
+    else()
+      set(clone_args clone --branch "${git_tag}" --config advice.detachedHead=false)
+    endif()
+
+    if(attempt EQUAL 1)
+      message(STATUS "Fetching ${name} (${git_tag}) into shared cache ${source_dir}")
+    else()
+      message(STATUS "Retrying fetch of ${name} (${git_tag}), attempt ${attempt}/3")
+    endif()
+
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" ${clone_args} "${git_repo}" "${staging_dir}"
+      RESULT_VARIABLE clone_rc
+      OUTPUT_VARIABLE last_out
+      ERROR_VARIABLE last_err
+    )
+    if(clone_rc EQUAL 0)
+      set(clone_ok TRUE)
+      break()
+    endif()
+
+    # Fallback for pinned commit SHAs (git clone --branch accepts branches/tags only).
+    file(REMOVE_RECURSE "${staging_dir}")
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" clone --no-checkout --config advice.detachedHead=false
+              "${git_repo}" "${staging_dir}"
+      RESULT_VARIABLE fallback_clone_rc
+      OUTPUT_VARIABLE last_out
+      ERROR_VARIABLE last_err
+    )
+    if(fallback_clone_rc EQUAL 0)
+      execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${staging_dir}" checkout --detach "${git_tag}"
+        RESULT_VARIABLE checkout_rc
+        OUTPUT_VARIABLE checkout_out
+        ERROR_VARIABLE checkout_err
+      )
+      if(checkout_rc EQUAL 0)
+        set(clone_ok TRUE)
+        break()
+      endif()
+      set(last_out "${checkout_out}")
+      set(last_err "${checkout_err}")
+    endif()
+  endforeach()
+
+  if(NOT clone_ok)
+    file(REMOVE_RECURSE "${staging_dir}")
+    message(FATAL_ERROR
+      "Failed to fetch dependency '${name}' (${git_repo} @ ${git_tag}):\n"
+      "${last_out}\n${last_err}")
+  endif()
+
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" -C "${staging_dir}" submodule update --recursive --init
+    RESULT_VARIABLE submod_rc
+    OUTPUT_VARIABLE submod_out
+    ERROR_VARIABLE submod_err
+  )
+  if(NOT submod_rc EQUAL 0)
+    file(REMOVE_RECURSE "${staging_dir}")
+    message(FATAL_ERROR
+      "Failed to update submodules for dependency '${name}' (${git_tag}):\n"
+      "${submod_out}\n${submod_err}")
+  endif()
+
+  file(WRITE "${staging_dir}/.pike-fetchcontent-ready"
+       "repo=${git_repo}\ntag=${git_tag}\n")
+
+  if(EXISTS "${source_dir}")
+    file(REMOVE_RECURSE "${source_dir}")
+  endif()
+  file(RENAME "${staging_dir}" "${source_dir}")
+endfunction()
 
 function(pike_declare_dependency name)
+  cmake_parse_arguments(
+    DEP
+    ""
+    "GIT_REPOSITORY;GIT_TAG;GIT_SHALLOW"
+    ""
+    ${ARGN}
+  )
+
+  string(TOUPPER "${name}" upper_name)
+  set(is_user_override FALSE)
+  if(DEFINED FETCHCONTENT_SOURCE_DIR_${upper_name}
+     AND NOT "${FETCHCONTENT_SOURCE_DIR_${upper_name}}" STREQUAL ""
+     AND NOT "${FETCHCONTENT_SOURCE_DIR_${upper_name}}" STREQUAL "${_PIKE_MANAGED_SOURCE_DIR_${upper_name}}")
+    set(is_user_override TRUE)
+  endif()
+
+  if(NOT is_user_override AND DEP_GIT_REPOSITORY AND DEP_GIT_TAG)
+    string(REGEX REPLACE "[^A-Za-z0-9._-]" "_" safe_tag "${DEP_GIT_TAG}")
+    set(pinned_source_dir "${FETCHCONTENT_BASE_DIR}/${name}-${safe_tag}-src")
+    _pike_populate_pinned_git_source(
+      "${name}"
+      "${DEP_GIT_REPOSITORY}"
+      "${DEP_GIT_TAG}"
+      "${DEP_GIT_SHALLOW}"
+      "${pinned_source_dir}"
+    )
+    set(FETCHCONTENT_SOURCE_DIR_${upper_name} "${pinned_source_dir}"
+        CACHE PATH "Pinned shared source checkout for ${name}" FORCE)
+    set(_PIKE_MANAGED_SOURCE_DIR_${upper_name} "${pinned_source_dir}"
+        CACHE INTERNAL "Pike-managed source directory for ${name}" FORCE)
+  endif()
+
   FetchContent_Declare(
     "${name}"
     ${ARGN}
