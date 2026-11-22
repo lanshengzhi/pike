@@ -241,7 +241,7 @@ void TuiApp::OpenThinkingSelector() {
   overlay_filter_.clear();
   selector_items_.clear();
   selector_index_ = 0;
-  const auto levels = AvailableThinkingLevels();
+  const auto levels = runtime_.AvailableThinkingLevels();
   for (const pike::ai::ThinkingLevel lvl : levels) {
     const std::string name{pike::ai::ThinkingLevelName(lvl)};
     selector_items_.push_back(SelectorItem{.label = name, .value = name});
@@ -658,15 +658,13 @@ void TuiApp::OpenForkSelector() {
   overlay_filter_.clear();
   selector_items_.clear();
   selector_index_ = 0;
-  for (const pike::session::ReadRecord& rec : base_.records) {
-    if (const auto* u =
-            std::get_if<pike::session::UserPromptRecord>(&rec.record)) {
-      selector_items_.push_back(SelectorItem{
-          .label = ShortSessionId(rec.id) + "  " +
-                   TruncateToWidth(OneLine(u->text), 60),
-          .value = rec.id,
-      });
-    }
+  for (const pike::session::ForkableUserMessage& msg :
+       pike::session::ListForkableUserMessages(base_)) {
+    selector_items_.push_back(SelectorItem{
+        .label = ShortSessionId(msg.entry_id) + "  " +
+                 TruncateToWidth(OneLine(msg.text), 60),
+        .value = msg.entry_id,
+    });
   }
   if (selector_items_.empty()) {
     overlay_ = Overlay::kNone;

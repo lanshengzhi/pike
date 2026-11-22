@@ -287,8 +287,9 @@ std::string TuiApp::BuildFooterLine(int width) {
           ? (runtime_.ProviderName() == "mock" ? "mock" : "(default)")
           : std::string{active_model};
 
-  const auto model_info = runtime_.Session().CurrentModelInfo();
-  const SessionUsageSummary usage = ComputeSessionUsage(base_, model_info);
+  const auto model_info = runtime_.CurrentModelInfo();
+  const pike::session::SessionStats usage =
+      pike::session::ComputeSessionStats(base_, model_info);
 
   std::string status = "pike";
   status += "  model=" + model;
@@ -312,12 +313,16 @@ std::string TuiApp::BuildFooterLine(int width) {
       std::snprintf(cost_buf, sizeof(cost_buf), " $%.3f", usage.total_cost_usd);
       status += cost_buf;
     }
-    if (usage.context_window > 0 && usage.context_tokens > 0) {
-      const int pct = static_cast<int>(std::min<std::int64_t>(
-          100, (usage.context_tokens * 100) / usage.context_window));
-      status += " ctx " + FormatCompactCount(usage.context_tokens) + "/" +
-                FormatCompactCount(usage.context_window) + "(" +
-                std::to_string(pct) + "%)";
+    if (usage.context_window > 0) {
+      if (usage.context_tokens.has_value() && *usage.context_tokens > 0) {
+        const int pct = static_cast<int>(std::min<std::int64_t>(
+            100, (*usage.context_tokens * 100) / usage.context_window));
+        status += " ctx " + FormatCompactCount(*usage.context_tokens) + "/" +
+                  FormatCompactCount(usage.context_window) + "(" +
+                  std::to_string(pct) + "%)";
+      } else {
+        status += " ctx ?/" + FormatCompactCount(usage.context_window);
+      }
     }
   }
 

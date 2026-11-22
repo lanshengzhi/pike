@@ -222,15 +222,10 @@ class RpcSessionDriver {
 
   std::optional<pike::ai::ModelInfo> ResolveCurrentModelInfo(
       const pike::session::ReadModelBase& base) const {
-    if (auto info = runtime_.Session().CurrentModelInfo(); info.has_value()) {
+    if (auto info = runtime_.CurrentModelInfo(); info.has_value()) {
       return info;
     }
     if (!base.model.empty()) {
-      for (const pike::ai::ModelInfo& m : runtime_.AvailableModels()) {
-        if (m.id == base.model) {
-          return m;
-        }
-      }
       return pike::ai::ModelInfo{
           .id = base.model,
           .name = base.model,
@@ -379,7 +374,7 @@ class RpcSessionDriver {
     }
     if (type == "get_last_assistant_text") {
       const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
-      const auto text = ExtractLastAssistantText(snap);
+      const auto text = pike::session::ExtractLastAssistantText(snap);
       JsonObj data;
       if (text.has_value()) {
         data["text"] = *text;
@@ -901,80 +896,23 @@ class RpcSessionDriver {
     const auto direction = GetOptionalString(obj, "direction");
     const bool backward = direction.has_value() && *direction == "backward";
 
-    const bool is_scoped = !runtime_.ScopedModels().empty();
-    struct Candidate {
-      pike::ai::ModelInfo model;
-      std::optional<pike::ai::ThinkingLevel> thinking;
-    };
-    std::vector<Candidate> list;
-    if (is_scoped) {
-      for (const pike::ai::ScopedModel& sm : runtime_.ScopedModels()) {
-        list.push_back(
-            Candidate{.model = sm.model, .thinking = sm.thinking_level});
-      }
-    } else {
-      for (const pike::ai::ModelInfo& m : runtime_.AvailableModels()) {
-        list.push_back(Candidate{.model = m, .thinking = std::nullopt});
-      }
-    }
-
-    if (list.empty()) {
-      WriteStdoutJsonLine(MakeNullResponse(id, "cycle_model"));
-      return;
-    }
-
-    const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
-    int current_index = -1;
-    for (std::size_t i = 0; i < list.size(); ++i) {
-      if (list[i].model.id == snap.model) {
-        current_index = static_cast<int>(i);
-        break;
-      }
-    }
-
-    std::size_t next_index = 0;
-    if (current_index == -1) {
-      next_index = backward ? (list.size() - 1) : 0;
-    } else if (list.size() == 1) {
-      WriteStdoutJsonLine(MakeNullResponse(id, "cycle_model"));
-      return;
-    } else if (backward) {
-      next_index = (static_cast<std::size_t>(current_index) + list.size() - 1) %
-                   list.size();
-    } else {
-      next_index = (static_cast<std::size_t>(current_index) + 1) % list.size();
-    }
-
-    const Candidate& chosen = list[next_index];
-    auto st = runtime_.SwitchModel(chosen.model.id);
-    if (!st.has_value()) {
+    auto cycled = runtime_.CycleModel(backward);
+    if (!cycled.has_value()) {
       WriteStdoutJsonLine(
-          MakeErrorResponse(id, "cycle_model", st.error().message));
+          MakeErrorResponse(id, "cycle_model", cycled.error().message));
       return;
     }
-    if (chosen.thinking.has_value()) {
-      (void)runtime_.Session().Submit(pike::session::SessionCommand{
-          pike::session::SetThinkingLevel{.level = *chosen.thinking}});
-    } else {
-      // Clamp current thinking level against the newly selected model.
-      if (const auto current_lvl =
-              pike::ai::ParseThinkingLevel(snap.thinking_level);
-          current_lvl.has_value()) {
-        const pike::ai::ThinkingLevel clamped =
-            chosen.model.ClampThinking(*current_lvl);
-        if (clamped != *current_lvl) {
-          (void)runtime_.Session().Submit(pike::session::SessionCommand{
-              pike::session::SetThinkingLevel{.level = clamped}});
-        }
-      }
+    if (!cycled->has_value()) {
+      WriteStdoutJsonLine(MakeNullResponse(id, "cycle_model"));
+      return;
     }
-
-    const pike::session::ReadModelBase after = runtime_.Session().Snapshot();
+    const pike::frontend::FrontendRuntime::ModelCycleResult& res = **cycled;
     JsonObj data;
     data["model"] = ParseRawJson(
-        SerializeModelInfoJson(chosen.model, runtime_.ProviderName()));
-    data["thinkingLevel"] = after.thinking_level;
-    data["isScoped"] = is_scoped;
+        SerializeModelInfoJson(res.model, runtime_.ProviderName()));
+    data["thinkingLevel"] =
+        std::string{pike::ai::ThinkingLevelName(res.thinking_level)};
+    data["isScoped"] = res.is_scoped;
     WriteStdoutJsonLine(MakeObjectResponse(id, "cycle_model", std::move(data)));
   }
 
@@ -1021,48 +959,26 @@ class RpcSessionDriver {
   }
 
   void HandleCycleThinkingLevel(const std::optional<std::string>& id) {
-    const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
-    const auto model_info = ResolveCurrentModelInfo(snap);
-    if (model_info.has_value() && !model_info->SupportsReasoning()) {
-      WriteStdoutJsonLine(MakeNullResponse(id, "cycle_thinking_level"));
+    auto cycled = runtime_.CycleThinkingLevel();
+    if (!cycled.has_value()) {
+      WriteStdoutJsonLine(MakeErrorResponse(id, "cycle_thinking_level",
+                                            cycled.error().message));
       return;
     }
-    const std::vector<pike::ai::ThinkingLevel> levels =
-        pike::ai::AvailableThinkingLevels(model_info);
-    if (levels.size() <= 1) {
+    if (!cycled->has_value()) {
       WriteStdoutJsonLine(MakeNullResponse(id, "cycle_thinking_level"));
-      return;
-    }
-    const pike::ai::ThinkingLevel current =
-        pike::ai::ParseThinkingLevel(snap.thinking_level)
-            .value_or(pike::ai::ThinkingLevel::kOff);
-    std::size_t idx = 0;
-    for (std::size_t i = 0; i < levels.size(); ++i) {
-      if (levels[i] == current) {
-        idx = (i + 1) % levels.size();
-        break;
-      }
-    }
-    const pike::ai::ThinkingLevel next = levels[idx];
-    auto st = runtime_.Session().Submit(pike::session::SessionCommand{
-        pike::session::SetThinkingLevel{.level = next}});
-    if (!st.has_value()) {
-      WriteStdoutJsonLine(
-          MakeErrorResponse(id, "cycle_thinking_level", st.error().message));
       return;
     }
     JsonObj data;
-    data["level"] = std::string{pike::ai::ThinkingLevelName(next)};
+    data["level"] = std::string{pike::ai::ThinkingLevelName(**cycled)};
     WriteStdoutJsonLine(
         MakeObjectResponse(id, "cycle_thinking_level", std::move(data)));
   }
 
   void HandleGetAvailableThinkingLevels(const std::optional<std::string>& id) {
-    const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
-    const auto model_info = ResolveCurrentModelInfo(snap);
     JsonArr levels;
     for (const pike::ai::ThinkingLevel lvl :
-         pike::ai::AvailableThinkingLevels(model_info)) {
+         runtime_.AvailableThinkingLevels()) {
       levels.push_back(std::string{pike::ai::ThinkingLevelName(lvl)});
     }
     JsonObj data;
@@ -1174,22 +1090,12 @@ struct RpcStdinPump {
 
 }  // namespace
 
-int RunRpcMode(const RpcOptions& options) {
+int RunRpcMode(const pike::frontend::FrontendRuntime::Options& options) {
   ::setenv("AI_AGENT", "pike", 1);
   ::setenv("PIKE_CODING_AGENT", "true", 1);
 
   auto runtime = pike::frontend::FrontendRuntime::Open(
-      pike::frontend::FrontendRuntime::Options{
-          .session = options.session,
-          .resources = options.resources,
-          .tools = options.tools,
-          .model_pattern = options.model_pattern,
-          .model_scope_patterns = options.model_scope_patterns,
-          .thinking_level = options.thinking_level,
-          .offline = options.offline,
-          .verbose = options.verbose,
-      },
-      [](std::string_view server_name, std::string_view url) {
+      options, [](std::string_view server_name, std::string_view url) {
         WriteStderrLine("MCP server '" + std::string{server_name} +
                         "' requires OAuth authorization; open:\n" +
                         std::string{url});

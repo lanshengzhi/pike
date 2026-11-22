@@ -157,20 +157,129 @@ TEST_CASE(
   // SwitchModel succeeds on mock and keeps active model empty for mock.
   REQUIRE((*runtime)->SwitchModel("mock").has_value());
   CHECK((*runtime)->ActiveModel().empty());
-
-  // Failed SwitchSession leaves the active session untouched.
-  const auto bad_switch = (*runtime)->SwitchSession(
-      pike::session::SessionOpenSpec::Open("s-does-not-exist"));
-  REQUIRE_FALSE(bad_switch.has_value());
-  CHECK(bad_switch.error().code == pike::ErrorCode::kNotFound);
-  CHECK((*runtime)->Session().Snapshot().session_id == first_session_id);
-
-  // Successful SwitchSession reuses the runtime's session directory override.
-  REQUIRE((*runtime)
-              ->SwitchSession(pike::session::SessionOpenSpec::New("second"))
-              .has_value());
-  CHECK((*runtime)->Session().Snapshot().session_id != first_session_id);
   CHECK((*runtime)->SessionDir() == session_dir);
+  CHECK((*runtime)->Session().Snapshot().session_id == first_session_id);
+}
+
+TEST_CASE(
+    "FrontendRuntime: CycleModel and CycleThinkingLevel align with pi "
+    "semantics") {
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+
+  const std::string catalog_json = R"([
+    {"id":"claude-sonnet-4-5","name":"Claude Sonnet 4.5","provider":"anthropic","context_window":200000,"max_output_tokens":16384,"reasoning_levels":["low","medium","high"],"input_modalities":["text","image"]},
+    {"id":"gpt-4o-mini","name":"GPT-4o mini","provider":"openai","context_window":128000,"max_output_tokens":16384,"input_modalities":["text"]}
+  ])";
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", catalog_json};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+
+  FrontendRuntime::Options opts;
+  opts.session = pike::session::SessionOpenSpec::InMemory();
+  opts.model_scope_patterns = {"anthropic/*:high", "openai/*"};
+  auto runtime = FrontendRuntime::Open(std::move(opts));
+  REQUIRE(runtime.has_value());
+
+  // Starts on claude-sonnet-4-5 with thinking=high from scoped pattern.
+  CHECK((*runtime)->Session().Snapshot().model == "claude-sonnet-4-5");
+  CHECK((*runtime)->Session().Snapshot().thinking_level == "high");
+  CHECK((*runtime)->AvailableThinkingLevels() ==
+        std::vector<pike::ai::ThinkingLevel>{
+            pike::ai::ThinkingLevel::kOff,
+            pike::ai::ThinkingLevel::kLow,
+            pike::ai::ThinkingLevel::kMedium,
+            pike::ai::ThinkingLevel::kHigh,
+        });
+
+  // Cycle thinking wraps from high -> off -> low.
+  auto t1 = (*runtime)->CycleThinkingLevel();
+  REQUIRE(t1.has_value());
+  REQUIRE(t1->has_value());
+  CHECK(**t1 == pike::ai::ThinkingLevel::kOff);
+
+  auto t2 = (*runtime)->CycleThinkingLevel();
+  REQUIRE(t2.has_value());
+  REQUIRE(t2->has_value());
+  CHECK(**t2 == pike::ai::ThinkingLevel::kLow);
+
+  // Cycle forward to non-reasoning gpt-4o-mini clamps thinking to off.
+  auto m1 = (*runtime)->CycleModel(/*backward=*/false);
+  REQUIRE(m1.has_value());
+  REQUIRE(m1->has_value());
+  CHECK((*m1)->model.id == "gpt-4o-mini");
+  CHECK((*m1)->thinking_level == pike::ai::ThinkingLevel::kOff);
+  CHECK((*m1)->is_scoped);
+
+  // Non-reasoning model returns nullopt on CycleThinkingLevel.
+  auto t_none = (*runtime)->CycleThinkingLevel();
+  REQUIRE(t_none.has_value());
+  CHECK(!t_none->has_value());
+
+  // Cycle backward returns to claude-sonnet-4-5 and restores scoped thinking
+  // level (`high`).
+  auto m2 = (*runtime)->CycleModel(/*backward=*/true);
+  REQUIRE(m2.has_value());
+  REQUIRE(m2->has_value());
+  CHECK((*m2)->model.id == "claude-sonnet-4-5");
+  CHECK((*m2)->thinking_level == pike::ai::ThinkingLevel::kHigh);
+
+  // Single scoped model plus an unavailable scoped entry: unavailable entry is
+  // filtered out; when active is NOT in scope, CycleModel switches to the sole
+  // available scoped model; once active IS that model, CycleModel returns
+  // nullopt.
+  std::vector<pike::ai::ScopedModel> filtered_scope;
+  filtered_scope.push_back(pike::ai::ScopedModel{
+      .model = pike::ai::ModelInfo{.id = "unavailable-model",
+                                   .provider = "anthropic"},
+      .thinking_level = pike::ai::ThinkingLevel::kHigh,
+  });
+  filtered_scope.push_back(pike::ai::ScopedModel{
+      .model = (*runtime)->AvailableModels()[1],
+      .thinking_level = std::nullopt,
+  });
+  (*runtime)->SetScopedModels(std::move(filtered_scope));
+
+  auto m_enter_scope = (*runtime)->CycleModel(/*backward=*/false);
+  REQUIRE(m_enter_scope.has_value());
+  REQUIRE(m_enter_scope->has_value());
+  CHECK((*m_enter_scope)->model.id == "gpt-4o-mini");
+
+  auto m_noop = (*runtime)->CycleModel(/*backward=*/false);
+  REQUIRE(m_noop.has_value());
+  CHECK(!m_noop->has_value());
+}
+
+TEST_CASE(
+    "FrontendRuntime: catalogless default mock CycleModel is a no-op and "
+    "preserves thinking level") {
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+
+  FrontendRuntime::Options opts;
+  opts.session = pike::session::SessionOpenSpec::InMemory();
+  opts.thinking_level = pike::ai::ThinkingLevel::kHigh;
+  auto runtime = FrontendRuntime::Open(std::move(opts));
+  REQUIRE(runtime.has_value());
+  CHECK((*runtime)->Session().Snapshot().thinking_level == "high");
+
+  auto cycled = (*runtime)->CycleModel(/*backward=*/false);
+  REQUIRE(cycled.has_value());
+  CHECK(!cycled->has_value());
+  CHECK((*runtime)->Session().Snapshot().thinking_level == "high");
 }
 
 TEST_CASE(

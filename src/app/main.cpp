@@ -287,10 +287,22 @@ bool ValidateModeAndThinking(
   return true;
 }
 
+pike::frontend::FrontendRuntime::Options MakeRuntimeOptions(
+    CliOptions& opts, const pike::session::SessionOpenSpec& session_spec,
+    std::optional<pike::ai::ThinkingLevel> thinking_level) {
+  return pike::frontend::FrontendRuntime::Options{
+      .session = session_spec,
+      .resources = std::move(opts.resources),
+      .tools = std::move(opts.tool_flags),
+      .model_pattern = std::move(opts.model_arg),
+      .model_scope_patterns = std::move(opts.models_args),
+      .thinking_level = thinking_level,
+  };
+}
+
 int DispatchRpc(CliOptions& opts,
                 const pike::session::SessionOpenSpec& session_spec,
-                std::optional<pike::ai::ThinkingLevel> thinking_level,
-                bool offline) {
+                std::optional<pike::ai::ThinkingLevel> thinking_level) {
   for (const std::string& part : opts.prompt_parts) {
     if (!part.empty() && part.front() == '@') {
       std::fprintf(stderr,
@@ -305,22 +317,13 @@ int DispatchRpc(CliOptions& opts,
                  "--session <path|id> or --continue in RPC mode\n");
     return 2;
   }
-  return pike::cli::RunRpcMode(pike::cli::RpcOptions{
-      .session = session_spec,
-      .resources = std::move(opts.resources),
-      .tools = std::move(opts.tool_flags),
-      .model_pattern = std::move(opts.model_arg),
-      .model_scope_patterns = std::move(opts.models_args),
-      .thinking_level = thinking_level,
-      .offline = offline,
-      .verbose = opts.verbose_flag,
-  });
+  return pike::cli::RunRpcMode(
+      MakeRuntimeOptions(opts, session_spec, thinking_level));
 }
 
 int DispatchTui(CliOptions& opts,
                 const pike::session::SessionOpenSpec& session_spec,
-                std::optional<pike::ai::ThinkingLevel> thinking_level,
-                bool offline) {
+                std::optional<pike::ai::ThinkingLevel> thinking_level) {
   std::string prompt;
   for (const auto& part : opts.prompt_parts) {
     if (!prompt.empty()) {
@@ -329,16 +332,9 @@ int DispatchTui(CliOptions& opts,
     prompt += part;
   }
   return pike::tui::RunTui(pike::tui::TuiOptions{
-      .session = session_spec,
-      .resources = std::move(opts.resources),
-      .tools = std::move(opts.tool_flags),
-      .model_pattern = std::move(opts.model_arg),
-      .model_scope_patterns = std::move(opts.models_args),
-      .thinking_level = thinking_level,
+      .runtime = MakeRuntimeOptions(opts, session_spec, thinking_level),
       .tui_mode = std::move(opts.tui_mode_arg),
       .use_theme = std::move(opts.use_theme_arg),
-      .offline = offline,
-      .verbose = opts.verbose_flag,
       .open_resume_picker = opts.resume_picker,
       .initial_prompt = std::move(prompt),
   });
@@ -347,7 +343,7 @@ int DispatchTui(CliOptions& opts,
 int DispatchPrint(CliOptions& opts, const pike::cli::CliApp& app,
                   const pike::session::SessionOpenSpec& session_spec,
                   std::optional<pike::ai::ThinkingLevel> thinking_level,
-                  bool offline, bool json_mode, bool explicit_non_interactive,
+                  bool json_mode, bool explicit_non_interactive,
                   bool stdin_tty) {
   if (opts.resume_picker) {
     std::fprintf(stderr,
@@ -395,14 +391,7 @@ int DispatchPrint(CliOptions& opts, const pike::cli::CliApp& app,
                                : pike::cli::PrintOutputMode::kText,
       .prompts = std::move(built->prompts),
       .initial_images = std::move(built->initial_images),
-      .session = session_spec,
-      .resources = std::move(opts.resources),
-      .tools = std::move(opts.tool_flags),
-      .model_pattern = std::move(opts.model_arg),
-      .model_scope_patterns = std::move(opts.models_args),
-      .thinking_level = thinking_level,
-      .offline = offline,
-      .verbose = opts.verbose_flag,
+      .runtime = MakeRuntimeOptions(opts, session_spec, thinking_level),
   });
 }
 
@@ -462,7 +451,7 @@ int RunCliAction(CliOptions& opts, const pike::cli::CliApp& app,
       opts.session_dir, opts.fork_arg, opts.session_name);
 
   if (opts.mode_arg == "rpc") {
-    return DispatchRpc(opts, session_spec, thinking_level, offline);
+    return DispatchRpc(opts, session_spec, thinking_level);
   }
 
   const bool json_mode = (opts.mode_arg == "json");
@@ -472,11 +461,11 @@ int RunCliAction(CliOptions& opts, const pike::cli::CliApp& app,
   const bool stdin_tty = ::isatty(STDIN_FILENO) != 0;
   const bool stdout_tty = ::isatty(STDOUT_FILENO) != 0;
   if (!explicit_non_interactive && stdin_tty && stdout_tty) {
-    return DispatchTui(opts, session_spec, thinking_level, offline);
+    return DispatchTui(opts, session_spec, thinking_level);
   }
 
-  return DispatchPrint(opts, app, session_spec, thinking_level, offline,
-                       json_mode, explicit_non_interactive, stdin_tty);
+  return DispatchPrint(opts, app, session_spec, thinking_level, json_mode,
+                       explicit_non_interactive, stdin_tty);
 }
 
 }  // namespace

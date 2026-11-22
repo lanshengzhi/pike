@@ -971,31 +971,17 @@ void TuiApp::CopySelectionOrLastAssistant() {
 }
 
 void TuiApp::CopyLastAssistantMessage() {
-  std::string last_text;
-  std::unordered_map<std::string_view, const pike::session::ReadRecord*> by_id;
-  for (const auto& rec : base_.records) {
-    by_id.emplace(rec.id, &rec);
-  }
-  for (auto it = base_.lineage.rbegin(); it != base_.lineage.rend(); ++it) {
-    const auto found = by_id.find(*it);
-    if (found == by_id.end()) continue;
-    if (const auto* a = std::get_if<pike::session::AssistantTurnRecord>(
-            &found->second->record)) {
-      if (!a->text.empty()) {
-        last_text = a->text;
-        break;
-      }
-    }
-  }
-  if (last_text.empty()) {
+  const std::optional<std::string> last_text =
+      pike::session::ExtractLastAssistantText(base_);
+  if (!last_text.has_value()) {
     status_message_ = "no assistant message to copy";
     Render();
     return;
   }
-  auto res = CopyToClipboard(last_text, caps_, STDOUT_FILENO);
+  auto res = CopyToClipboard(*last_text, caps_, STDOUT_FILENO);
   status_message_ = res.has_value()
                         ? "copied last assistant message (" +
-                              std::to_string(last_text.size()) + " bytes)"
+                              std::to_string(last_text->size()) + " bytes)"
                         : ResultMessage(res.error());
   Render();
 }
@@ -1114,10 +1100,10 @@ void TuiApp::RequestExit(int code) {
 
 int RunTui(const TuiOptions& options) {
   auto startup_prompt_allowed = std::make_shared<bool>(true);
-  pike::config::ResourceLoaderOptions resources = options.resources;
-  resources.has_ui = true;
-  if (!resources.trust_prompt) {
-    resources.trust_prompt =
+  pike::frontend::FrontendRuntime::Options runtime_options = options.runtime;
+  runtime_options.resources.has_ui = true;
+  if (!runtime_options.resources.trust_prompt) {
+    runtime_options.resources.trust_prompt =
         [startup_prompt_allowed](
             std::string_view cwd,
             const std::vector<pike::config::ProjectTrustOption>& choices)
@@ -1129,16 +1115,7 @@ int RunTui(const TuiOptions& options) {
     };
   }
   auto runtime = pike::frontend::FrontendRuntime::Open(
-      pike::frontend::FrontendRuntime::Options{
-          .session = options.session,
-          .resources = std::move(resources),
-          .tools = options.tools,
-          .model_pattern = options.model_pattern,
-          .model_scope_patterns = options.model_scope_patterns,
-          .thinking_level = options.thinking_level,
-          .offline = options.offline,
-          .verbose = options.verbose,
-      },
+      std::move(runtime_options),
       [](std::string_view server_name, std::string_view url) {
         std::fprintf(stderr,
                      "MCP server '%.*s' requires OAuth authorization; open:\n"

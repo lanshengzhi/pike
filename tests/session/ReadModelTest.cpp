@@ -1337,3 +1337,243 @@ TEST_CASE(
   CHECK(!applied->auto_compaction_enabled);
   CHECK(!applied->auto_retry_enabled);
 }
+
+TEST_CASE(
+    "ReadModel queries: ComputeSessionStats aggregates all records, resets "
+    "context after compaction, and applies pricing fallback") {
+  ReadModelBase base;
+  base.session_id = "s-stats";
+  base.records = {
+      ReadRecord{
+          .id = "u1",
+          .parent_id = "",
+          .record = pike::session::UserPromptRecord{.text = "old branch"},
+      },
+      ReadRecord{
+          .id = "a1",
+          .parent_id = "u1",
+          .record =
+              pike::session::AssistantTurnRecord{
+                  .text = "old reply",
+                  .tool_calls = {pike::session::ToolCallRecord{
+                      .id = "tc1", .name = "read", .arguments = "{}"}},
+                  .usage =
+                      pike::ai::TokenUsage{
+                          .input = 1000,
+                          .output = 200,
+                          .cache_read = 500,
+                          .cache_write = 100,
+                          .total_tokens = 1800,
+                      },
+                  .stop_reason = "stop",
+              },
+      },
+      ReadRecord{
+          .id = "tr1",
+          .parent_id = "a1",
+          .record =
+              pike::session::ToolExecutionRecord{
+                  .tool_call_id = "tc1", .tool_name = "read", .content = "ok"},
+      },
+      ReadRecord{
+          .id = "b1",
+          .parent_id = "tr1",
+          .record = pike::session::UserBashRecord{.command = "ls"},
+      },
+      ReadRecord{
+          .id = "u2",
+          .parent_id = "",
+          .record = pike::session::UserPromptRecord{.text = "active branch"},
+      },
+      ReadRecord{
+          .id = "c1",
+          .parent_id = "u2",
+          .record =
+              pike::session::CompactionBoundaryRecord{
+                  .summary = "compacted",
+                  .usage =
+                      pike::ai::TokenUsage{
+                          .input = 300,
+                          .output = 50,
+                          .total_tokens = 350,
+                          .cost = pike::ai::TokenCost{.total = 0.02},
+                      },
+              },
+      },
+      ReadRecord{
+          .id = "a_aborted",
+          .parent_id = "c1",
+          .record =
+              pike::session::AssistantTurnRecord{
+                  .text = "",
+                  .usage =
+                      pike::ai::TokenUsage{.input = 999, .total_tokens = 999},
+                  .stop_reason = "aborted",
+              },
+      },
+  };
+  // Active lineage ends right after compaction + an aborted turn.
+  base.lineage = {"u2", "c1", "a_aborted"};
+
+  pike::ai::ModelInfo model{
+      .id = "claude-sonnet",
+      .context_window = 200000,
+      .pricing =
+          pike::ai::ModelPricing{
+              .input_per_million = 3.0,
+              .output_per_million = 15.0,
+              .cache_read_per_million = 0.3,
+              .cache_write_per_million = 3.75,
+          },
+  };
+
+  const pike::session::SessionStats stats =
+      pike::session::ComputeSessionStats(base, model);
+  // Cumulative counts include off-branch records ("u1", "a1", "tr1", "b1").
+  CHECK(stats.user_messages == 2);
+  CHECK(stats.assistant_messages == 2);
+  CHECK(stats.tool_calls == 1);
+  CHECK(stats.tool_results == 1);
+  CHECK(stats.bash_commands == 1);
+  CHECK(stats.total_messages == 6);
+  CHECK(stats.input_tokens == 2299);
+  CHECK(stats.output_tokens == 250);
+  CHECK(stats.cache_read_tokens == 500);
+  CHECK(stats.cache_write_tokens == 100);
+  CHECK(stats.total_tokens == 3149);
+  CHECK(stats.context_window == 200000);
+  // Compaction boundary + aborted turn => active context is unknown (nullopt).
+  CHECK(!stats.context_tokens.has_value());
+  // Cost combines explicit compaction cost (0.02) + pricing fallback on a1 and
+  // a_aborted.
+  CHECK(stats.total_cost_usd > 0.02);
+
+  // Adding a post-compaction completed assistant turn populates context_tokens.
+  base.records.push_back(ReadRecord{
+      .id = "a2",
+      .parent_id = "a_aborted",
+      .record =
+          pike::session::AssistantTurnRecord{
+              .text = "done",
+              .usage =
+                  pike::ai::TokenUsage{
+                      .input = 4000, .output = 500, .total_tokens = 4500},
+              .stop_reason = "stop",
+          },
+  });
+  base.lineage.push_back("a2");
+  const pike::session::SessionStats after =
+      pike::session::ComputeSessionStats(base, model);
+  REQUIRE(after.context_tokens.has_value());
+  CHECK(*after.context_tokens == 4500);
+}
+
+TEST_CASE(
+    "ReadModel queries: ExtractLastAssistantText, ListForkableUserMessages, "
+    "and ListResourceCommands match pi semantics") {
+  ReadModelBase base;
+  base.records = {
+      ReadRecord{
+          .id = "u_off",
+          .parent_id = "",
+          .record =
+              pike::session::UserPromptRecord{.text = "off-branch prompt"},
+      },
+      ReadRecord{
+          .id = "u_empty",
+          .parent_id = "",
+          .record = pike::session::UserPromptRecord{.text = ""},
+      },
+      ReadRecord{
+          .id = "u_main",
+          .parent_id = "",
+          .record = pike::session::UserPromptRecord{.text = "main prompt"},
+      },
+      ReadRecord{
+          .id = "a_prev",
+          .parent_id = "u_main",
+          .record =
+              pike::session::AssistantTurnRecord{
+                  .text = "  trimmed reply \n",
+                  .stop_reason = "stop",
+              },
+      },
+      ReadRecord{
+          .id = "a_tool",
+          .parent_id = "a_prev",
+          .record =
+              pike::session::AssistantTurnRecord{
+                  .text = "   ",
+                  .stop_reason = "toolUse",
+              },
+      },
+      ReadRecord{
+          .id = "a_aborted",
+          .parent_id = "a_tool",
+          .record =
+              pike::session::AssistantTurnRecord{
+                  .text = "",
+                  .stop_reason = "aborted",
+              },
+      },
+  };
+  base.lineage = {"u_main", "a_prev", "a_tool", "a_aborted"};
+
+  // Skips aborted and toolUse turns without substantive text and trims the
+  // prior reply.
+  const auto last = pike::session::ExtractLastAssistantText(base);
+  REQUIRE(last.has_value());
+  CHECK(*last == "trimmed reply");
+
+  // A normal stop turn with whitespace-only text terminates the search and
+  // returns nullopt rather than walking back to an older reply.
+  base.records.push_back(ReadRecord{
+      .id = "a_blank_stop",
+      .parent_id = "a_tool",
+      .record =
+          pike::session::AssistantTurnRecord{
+              .text = "   \t\n",
+              .stop_reason = "stop",
+          },
+  });
+  base.lineage.push_back("a_blank_stop");
+  CHECK(!pike::session::ExtractLastAssistantText(base).has_value());
+
+  // ListForkableUserMessages scans all records (including off-branch) and skips
+  // empty prompts.
+  const auto forkable = pike::session::ListForkableUserMessages(base);
+  REQUIRE(forkable.size() == 2);
+  CHECK(forkable[0].entry_id == "u_off");
+  CHECK(forkable[0].text == "off-branch prompt");
+  CHECK(forkable[1].entry_id == "u_main");
+  CHECK(forkable[1].text == "main prompt");
+
+  // ListResourceCommands returns prompt templates + skill commands gated by
+  // enable_skill_commands.
+  base.resources.prompt_templates = {
+      pike::session::ReadPromptTemplate{
+          .name = "review",
+          .description = "Code review",
+          .file_path = "/p/review.md",
+      },
+  };
+  base.resources.skills = {
+      pike::session::ReadSkill{
+          .name = "debug",
+          .description = "Debug helper",
+          .file_path = "/s/debug/SKILL.md",
+      },
+  };
+  base.resources.enable_skill_commands = true;
+  const auto all_cmds = pike::session::ListResourceCommands(base);
+  REQUIRE(all_cmds.size() == 2);
+  CHECK(all_cmds[0].name == "review");
+  CHECK(all_cmds[0].source == pike::session::ResourceCommandSource::kPrompt);
+  CHECK(all_cmds[1].name == "skill:debug");
+  CHECK(all_cmds[1].source == pike::session::ResourceCommandSource::kSkill);
+
+  base.resources.enable_skill_commands = false;
+  const auto prompt_only = pike::session::ListResourceCommands(base);
+  REQUIRE(prompt_only.size() == 1);
+  CHECK(prompt_only[0].name == "review");
+}

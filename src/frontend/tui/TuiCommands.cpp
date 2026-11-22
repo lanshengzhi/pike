@@ -41,35 +41,6 @@ void TuiApp::DequeuePromptsToEditor() {
   Render();
 }
 
-std::vector<pike::ai::ThinkingLevel> TuiApp::AvailableThinkingLevels() const {
-  std::vector<pike::ai::ThinkingLevel> levels{
-      pike::ai::ThinkingLevel::kOff,
-  };
-  const auto info = runtime_.Session().CurrentModelInfo();
-  if (info.has_value() && !info->reasoning_levels.empty()) {
-    for (const pike::ai::ThinkingLevel lvl : info->reasoning_levels) {
-      if (lvl != pike::ai::ThinkingLevel::kOff) {
-        levels.push_back(lvl);
-      }
-    }
-    return levels;
-  }
-  const pike::ai::ThinkingLevel max_lvl = info.has_value()
-                                              ? info->thinking.max_level
-                                              : pike::ai::ThinkingLevel::kMax;
-  static constexpr pike::ai::ThinkingLevel kAll[] = {
-      pike::ai::ThinkingLevel::kMinimal, pike::ai::ThinkingLevel::kLow,
-      pike::ai::ThinkingLevel::kMedium,  pike::ai::ThinkingLevel::kHigh,
-      pike::ai::ThinkingLevel::kXHigh,   pike::ai::ThinkingLevel::kMax,
-  };
-  for (const pike::ai::ThinkingLevel lvl : kAll) {
-    if (static_cast<int>(lvl) <= static_cast<int>(max_lvl)) {
-      levels.push_back(lvl);
-    }
-  }
-  return levels;
-}
-
 void TuiApp::SetThinkingLevel(pike::ai::ThinkingLevel level) {
   auto res = runtime_.Session().Submit(pike::session::SessionCommand{
       pike::session::SetThinkingLevel{.level = level}});
@@ -83,56 +54,42 @@ void TuiApp::SetThinkingLevel(pike::ai::ThinkingLevel level) {
 }
 
 void TuiApp::CycleThinkingLevel() {
-  const auto levels = AvailableThinkingLevels();
-  if (levels.size() <= 1) {
+  auto cycled = runtime_.CycleThinkingLevel();
+  if (!cycled.has_value()) {
+    status_message_ = ResultMessage(cycled.error());
+  } else if (!cycled->has_value()) {
     status_message_ = "model does not support thinking levels";
-    Render();
-    return;
+  } else {
+    status_message_ =
+        "thinking=" + std::string{pike::ai::ThinkingLevelName(**cycled)};
   }
-  const pike::ai::ThinkingLevel current =
-      pike::ai::ParseThinkingLevel(base_.thinking_level)
-          .value_or(pike::ai::ThinkingLevel::kOff);
-  std::size_t idx = 0;
-  for (std::size_t i = 0; i < levels.size(); ++i) {
-    if (levels[i] == current) {
-      idx = i;
-      break;
-    }
-  }
-  SetThinkingLevel(levels[(idx + 1) % levels.size()]);
+  Render();
 }
 
 void TuiApp::CycleModel(int delta) {
-  if (base_.status == pike::session::SessionStatus::kRunning) {
-    status_message_ = "cannot switch model while a run is active";
+  auto cycled = runtime_.CycleModel(/*backward=*/delta < 0);
+  if (!cycled.has_value()) {
+    status_message_ = ResultMessage(cycled.error());
     Render();
     return;
   }
-  std::vector<std::string> ids;
-  if (!runtime_.ScopedModels().empty()) {
-    for (const auto& sm : runtime_.ScopedModels()) {
-      ids.push_back(sm.model.id);
-    }
-  } else {
-    ids = runtime_.ModelIds();
-  }
-  if (ids.size() <= 1) {
-    status_message_ = "only one model available";
+  if (!cycled->has_value()) {
+    status_message_ = runtime_.ScopedModels().empty()
+                          ? "only one model available"
+                          : "only one model in scope";
     Render();
     return;
   }
-  const std::string_view active = runtime_.ActiveModel();
-  std::size_t idx = 0;
-  for (std::size_t i = 0; i < ids.size(); ++i) {
-    if (ids[i] == active) {
-      idx = i;
-      break;
-    }
+  const pike::frontend::FrontendRuntime::ModelCycleResult& res = **cycled;
+  status_message_ = "model=" + res.model.id;
+  if (res.model.SupportsReasoning() &&
+      res.thinking_level != pike::ai::ThinkingLevel::kOff) {
+    status_message_ +=
+        " (thinking=" +
+        std::string{pike::ai::ThinkingLevelName(res.thinking_level)} + ")";
   }
-  const std::size_t next =
-      (idx + ids.size() + static_cast<std::size_t>(delta >= 0 ? 1 : -1)) %
-      ids.size();
-  SelectModel(ids[next]);
+  CloseOverlay();
+  Render();
 }
 
 void TuiApp::SelectModel(const std::string& model) {
@@ -185,27 +142,15 @@ void TuiApp::RefreshCompletion(bool allow_exact) {
                               std::string{runtime_.WorkspaceRoot()},
                               completion_limits_);
   if (request->kind == CompletionRequest::Kind::kSlashCommand) {
-    for (const pike::session::ReadPromptTemplate& tmpl :
-         base_.resources.prompt_templates) {
-      const std::string cmd = "/" + tmpl.name;
+    for (const pike::session::ResourceCommand& rc :
+         pike::session::ListResourceCommands(base_)) {
+      const std::string cmd = "/" + rc.name;
       if (cmd.starts_with(request->token)) {
         items.push_back(CompletionItem{
-            .label = cmd + "  " + tmpl.description,
+            .label = cmd + "  " + rc.description,
             .insert = cmd,
             .directory = false,
         });
-      }
-    }
-    if (base_.resources.enable_skill_commands) {
-      for (const pike::session::ReadSkill& skill : base_.resources.skills) {
-        const std::string cmd = "/skill:" + skill.name;
-        if (cmd.starts_with(request->token)) {
-          items.push_back(CompletionItem{
-              .label = cmd + "  " + skill.description,
-              .insert = cmd,
-              .directory = false,
-          });
-        }
       }
     }
   }
@@ -273,20 +218,12 @@ void TuiApp::SubmitEditor() {
 bool TuiApp::IsPromptTemplateOrSkillInvocation(std::string_view line) const {
   if (!line.starts_with('/')) return false;
   const std::size_t space = line.find_first_of(" \t\r\n");
-  const std::string_view cmd =
-      space == std::string_view::npos ? line : line.substr(0, space);
-  if (cmd.starts_with("/skill:")) {
-    if (!base_.resources.enable_skill_commands) return false;
-    const std::string_view skill_name = cmd.substr(7);
-    for (const pike::session::ReadSkill& s : base_.resources.skills) {
-      if (s.name == skill_name) return true;
-    }
-    return false;
-  }
-  const std::string_view tmpl_name = cmd.substr(1);
-  for (const pike::session::ReadPromptTemplate& pt :
-       base_.resources.prompt_templates) {
-    if (pt.name == tmpl_name) return true;
+  const std::string_view name =
+      (space == std::string_view::npos ? line : line.substr(0, space))
+          .substr(1);
+  for (const pike::session::ResourceCommand& rc :
+       pike::session::ListResourceCommands(base_)) {
+    if (rc.name == name) return true;
   }
   return false;
 }
@@ -590,8 +527,9 @@ void TuiApp::HandleSlash(const std::string& line,
 }
 
 void TuiApp::ShowSessionStats() {
-  const auto model_info = runtime_.Session().CurrentModelInfo();
-  const SessionUsageSummary u = ComputeSessionUsage(base_, model_info);
+  const auto model_info = runtime_.CurrentModelInfo();
+  const pike::session::SessionStats u =
+      pike::session::ComputeSessionStats(base_, model_info);
   char cost_buf[32];
   std::snprintf(cost_buf, sizeof(cost_buf), "$%.4f", u.total_cost_usd);
 
@@ -616,11 +554,15 @@ void TuiApp::ShowSessionStats() {
           " cacheWrite=" + std::to_string(u.cache_write_tokens) +
           " total=" + std::to_string(u.total_tokens) + "  Cost: " + cost_buf;
   if (u.context_window > 0) {
-    const int pct = static_cast<int>(std::min<std::int64_t>(
-        100, (u.context_tokens * 100) / u.context_window));
-    body += "\nContext: " + FormatCompactCount(u.context_tokens) + " / " +
-            FormatCompactCount(u.context_window) + " (" + std::to_string(pct) +
-            "%)";
+    if (u.context_tokens.has_value()) {
+      const int pct = static_cast<int>(std::min<std::int64_t>(
+          100, (*u.context_tokens * 100) / u.context_window));
+      body += "\nContext: " + FormatCompactCount(*u.context_tokens) + " / " +
+              FormatCompactCount(u.context_window) + " (" +
+              std::to_string(pct) + "%)";
+    } else {
+      body += "\nContext: ? / " + FormatCompactCount(u.context_window);
+    }
   }
   transcript_.AddNotice(TranscriptNotice{
       .kind = TranscriptNotice::Kind::kInfo,

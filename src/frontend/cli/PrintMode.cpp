@@ -314,17 +314,7 @@ int RunPrintMode(const PrintOptions& options) {
   }
 
   auto runtime = pike::frontend::FrontendRuntime::Open(
-      pike::frontend::FrontendRuntime::Options{
-          .session = options.session,
-          .resources = options.resources,
-          .tools = options.tools,
-          .model_pattern = options.model_pattern,
-          .model_scope_patterns = options.model_scope_patterns,
-          .thinking_level = options.thinking_level,
-          .offline = options.offline,
-          .verbose = options.verbose,
-      },
-      [](std::string_view server_name, std::string_view url) {
+      options.runtime, [](std::string_view server_name, std::string_view url) {
         WriteStderr("MCP server '" + std::string{server_name} +
                     "' requires OAuth authorization; open:\n" +
                     std::string{url});

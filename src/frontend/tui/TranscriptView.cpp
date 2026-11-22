@@ -108,37 +108,6 @@ std::vector<std::string> RenderContentImages(
   return out;
 }
 
-void AccumulateTokenUsage(const pike::ai::TokenUsage& u,
-                          SessionUsageSummary& summary,
-                          const std::optional<pike::ai::ModelInfo>& model_info,
-                          bool update_context) {
-  summary.input_tokens += u.input;
-  summary.output_tokens += u.output;
-  summary.cache_read_tokens += u.cache_read;
-  summary.cache_write_tokens += u.cache_write;
-  const std::int64_t turn_total =
-      u.total_tokens > 0 ? u.total_tokens
-                         : (u.input + u.output + u.cache_read + u.cache_write);
-  summary.total_tokens += turn_total;
-  if (update_context) {
-    summary.context_tokens = u.input + u.cache_read + u.cache_write;
-    if (summary.context_tokens == 0) {
-      summary.context_tokens = turn_total;
-    }
-  }
-  if (u.cost.has_value()) {
-    summary.total_cost_usd += u.cost->total;
-  } else if (model_info.has_value() && model_info->pricing.has_value()) {
-    const pike::ai::ModelPricing& p = *model_info->pricing;
-    summary.total_cost_usd +=
-        (static_cast<double>(u.input) * p.input_per_million +
-         static_cast<double>(u.output) * p.output_per_million +
-         static_cast<double>(u.cache_read) * p.cache_read_per_million +
-         static_cast<double>(u.cache_write) * p.cache_write_per_million) /
-        1'000'000.0;
-  }
-}
-
 }  // namespace
 
 std::string FormatCompactCount(std::int64_t value) {
@@ -154,72 +123,6 @@ std::string FormatCompactCount(std::int64_t value) {
     return buf;
   }
   return std::to_string(value);
-}
-
-SessionUsageSummary ComputeSessionUsage(
-    const pike::session::ReadModelBase& base,
-    const std::optional<pike::ai::ModelInfo>& active_model) {
-  SessionUsageSummary out;
-  if (active_model.has_value()) {
-    out.context_window = active_model->context_window;
-  }
-  std::unordered_map<std::string_view, const pike::session::ReadRecord*> by_id;
-  by_id.reserve(base.records.size());
-  for (const pike::session::ReadRecord& rec : base.records) {
-    by_id.emplace(rec.id, &rec);
-  }
-  for (const std::string& id : base.lineage) {
-    const auto it = by_id.find(id);
-    if (it == by_id.end()) {
-      continue;
-    }
-    std::visit(
-        [&](const auto& value) {
-          using T = std::decay_t<decltype(value)>;
-          if constexpr (std::is_same_v<T, pike::session::UserPromptRecord>) {
-            ++out.user_messages;
-          } else if constexpr (std::is_same_v<
-                                   T, pike::session::AssistantTurnRecord>) {
-            ++out.assistant_messages;
-            out.tool_calls += value.tool_calls.size();
-            if (value.usage.has_value()) {
-              AccumulateTokenUsage(*value.usage, out, active_model,
-                                   /*update_context=*/true);
-            }
-          } else if constexpr (std::is_same_v<
-                                   T, pike::session::ToolExecutionRecord>) {
-            ++out.tool_results;
-          } else if constexpr (std::is_same_v<T,
-                                              pike::session::UserBashRecord>) {
-            ++out.bash_commands;
-          } else if constexpr (std::is_same_v<T, pike::session::UsageRecord>) {
-            AccumulateTokenUsage(value.usage, out, active_model,
-                                 /*update_context=*/false);
-          } else if constexpr (
-              std::is_same_v<T, pike::session::CompactionBoundaryRecord> ||
-              std::is_same_v<T, pike::session::BranchSummaryRecord>) {
-            if (value.usage.has_value()) {
-              AccumulateTokenUsage(*value.usage, out, active_model,
-                                   /*update_context=*/false);
-            }
-          } else if constexpr (
-              std::is_same_v<T, pike::session::SystemMessageRecord> ||
-              std::is_same_v<T, pike::session::ModelChangeRecord> ||
-              std::is_same_v<T, pike::session::ThinkingLevelChangeRecord> ||
-              std::is_same_v<T, pike::session::ContextEditRecord> ||
-              std::is_same_v<T, pike::session::LabelRecord> ||
-              std::is_same_v<T, pike::session::SessionInfoRecord> ||
-              std::is_same_v<T, pike::session::CustomEntryRecord> ||
-              std::is_same_v<T, pike::session::CustomMessageRecord> ||
-              std::is_same_v<T, pike::session::UnknownEntryRecord>) {
-            // No usage contribution.
-          } else {
-            static_assert(kAlwaysFalse<T>, "unhandled conversation record");
-          }
-        },
-        it->second->record);
-  }
-  return out;
 }
 
 const std::vector<std::string>& TranscriptView::Render(int width) {
@@ -238,18 +141,10 @@ std::vector<std::string> TranscriptView::Render(
   if (width < 1) {
     width = 1;
   }
-  std::unordered_map<std::string_view, const pike::session::ReadRecord*> by_id;
-  by_id.reserve(base.records.size());
-  for (const pike::session::ReadRecord& rec : base.records) {
-    by_id.emplace(rec.id, &rec);
-  }
-
   std::vector<std::string> lines;
-  for (const std::string& id : base.lineage) {
-    const auto it = by_id.find(id);
-    if (it == by_id.end()) {
-      continue;
-    }
+  for (const pike::session::ReadRecord* rec :
+       pike::session::ActiveLineageRecords(base)) {
+    const std::string& id = rec->id;
     auto cache_it = cache_.find(id);
     const bool hit = cache_it != cache_.end() &&
                      cache_it->second.width == width &&
@@ -268,7 +163,7 @@ std::vector<std::string> TranscriptView::Render(
       entry.show_images = options.show_images;
       entry.image_protocol = options.caps.images;
       entry.hyperlinks = options.caps.hyperlinks;
-      entry.lines = RenderRecord(id, it->second->record, width, theme, options);
+      entry.lines = RenderRecord(id, rec->record, width, theme, options);
       cache_it = cache_.insert_or_assign(id, std::move(entry)).first;
     }
     if (!cache_it->second.lines.empty()) {

@@ -60,10 +60,6 @@ class FrontendRuntime {
     // Explicit `--thinking <level>` override (takes precedence over
     // `:<thinking>` suffixes on `--model` or `--models`).
     std::optional<pike::ai::ThinkingLevel> thinking_level{};
-    // `--offline` or truthy `PIKE_OFFLINE`.
-    bool offline{false};
-    // `--verbose` (overrides quietStartup).
-    bool verbose{false};
   };
 
   ~FrontendRuntime();
@@ -84,19 +80,40 @@ class FrontendRuntime {
   [[nodiscard]] static pike::Result<std::vector<pike::ai::ModelInfo>>
   DiscoverModels(bool offline = false);
 
+  struct ModelCycleResult {
+    pike::ai::ModelInfo model{};
+    pike::ai::ThinkingLevel thinking_level{pike::ai::ThinkingLevel::kOff};
+    bool is_scoped{false};
+  };
+
   [[nodiscard]] pike::EventLoop& Loop() noexcept;
   [[nodiscard]] pike::session::SessionCoordinator& Session() noexcept;
 
-  // Opens a different session (resume, fork, or new) on the owned runtime and
-  // swaps it in on success. If opening fails, the current session remains
-  // active and unchanged. When `spec.session_dir` is empty, the runtime's
-  // active session directory override (if any) is reused.
-  [[nodiscard]] pike::Result<void> SwitchSession(
-      pike::session::SessionOpenSpec spec);
-
-  // Submits SwitchModel to the active session and records the active model so
-  // subsequent SwitchSession() calls inherit it.
+  // Submits SwitchModel to the active session and records the active model.
   [[nodiscard]] pike::Result<void> SwitchModel(std::string_view model);
+
+  // Cycles to the next (or previous when `backward == true`) model in the
+  // active scope (ScopedModels if non-empty, otherwise AvailableModels /
+  // ModelIds), applying any scoped thinking level or clamping the current
+  // thinking level to the chosen model's capabilities (matching pi's
+  // AgentSession.cycleModel()). Returns nullopt when cycling is a no-op.
+  [[nodiscard]] pike::Result<std::optional<ModelCycleResult>> CycleModel(
+      bool backward = false);
+
+  // Resolves catalog metadata for the active session model (falling back from
+  // Session().CurrentModelInfo() to AvailableModels()).
+  [[nodiscard]] std::optional<pike::ai::ModelInfo> CurrentModelInfo() const;
+
+  // Returns the thinking levels supported by the active model (matching pi's
+  // AgentSession.getAvailableThinkingLevels()).
+  [[nodiscard]] std::vector<pike::ai::ThinkingLevel> AvailableThinkingLevels()
+      const;
+
+  // Cycles to the next supported thinking level for the active model (matching
+  // pi's AgentSession.cycleThinkingLevel()). Returns nullopt when the active
+  // model does not support reasoning or exposes at most one level.
+  [[nodiscard]] pike::Result<std::optional<pike::ai::ThinkingLevel>>
+  CycleThinkingLevel();
 
   [[nodiscard]] std::string_view ActiveModel() const noexcept;
   [[nodiscard]] std::string_view ProviderName() const noexcept;
@@ -108,8 +125,6 @@ class FrontendRuntime {
   void SetScopedModels(std::vector<pike::ai::ScopedModel> scoped);
   [[nodiscard]] const std::vector<std::string>& StartupDiagnostics()
       const noexcept;
-  [[nodiscard]] bool IsOffline() const noexcept;
-  [[nodiscard]] bool IsVerbose() const noexcept;
   [[nodiscard]] std::string_view WorkspaceRoot() const noexcept;
   [[nodiscard]] std::string_view SessionDir() const noexcept;
   [[nodiscard]] std::size_t McpToolCount() const noexcept;

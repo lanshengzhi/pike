@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -7,7 +8,9 @@
 #include "pike/session/RunOutcome.hpp"
 #include "pike/support/Result.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <variant>
@@ -453,5 +456,73 @@ void ApplyReadModelPatchInPlace(ReadModelBase& base,
 // never silently diverge.
 [[nodiscard]] Result<ReadModelBase> ApplyReadModelPatches(
     ReadModelBase base, std::span<const ReadModelPatch> patches);
+
+// Returns non-owning pointers to the records along `base.lineage`, in lineage
+// order. Pointers remain valid while `base.records` is not mutated.
+[[nodiscard]] std::vector<const ReadRecord*> ActiveLineageRecords(
+    const ReadModelBase& base);
+
+// Cumulative session statistics aggregated over ALL records in `base.records`
+// (matching pi's AgentSession.getSessionStats() and footer totals) plus active
+// branch context-window usage (stopping at CompactionBoundaryRecord, matching
+// pi's getContextUsage()).
+struct SessionStats {
+  std::int64_t user_messages{0};
+  std::int64_t assistant_messages{0};
+  std::int64_t tool_calls{0};
+  std::int64_t tool_results{0};
+  std::int64_t bash_commands{0};
+  std::int64_t total_messages{0};
+  std::int64_t input_tokens{0};
+  std::int64_t output_tokens{0};
+  std::int64_t cache_read_tokens{0};
+  std::int64_t cache_write_tokens{0};
+  std::int64_t total_tokens{0};
+  double total_cost_usd{0.0};
+  // Active branch's latest post-compaction context tokens (nullopt when no
+  // post-compaction assistant turn with valid usage exists).
+  std::optional<std::int64_t> context_tokens{};
+  std::int64_t context_window{0};
+  bool operator==(const SessionStats&) const = default;
+};
+
+[[nodiscard]] SessionStats ComputeSessionStats(
+    const ReadModelBase& base,
+    const std::optional<pike::ai::ModelInfo>& active_model = std::nullopt);
+
+// Trimmed text of the last substantive assistant turn on the active branch,
+// matching pi's AgentSession.getLastAssistantText().
+[[nodiscard]] std::optional<std::string> ExtractLastAssistantText(
+    const ReadModelBase& base);
+
+// One user prompt entry eligible for `/fork` / RPC `get_fork_messages`,
+// matching pi's AgentSession.getUserMessagesForForking().
+struct ForkableUserMessage {
+  std::string entry_id{};
+  std::string text{};
+  bool operator==(const ForkableUserMessage&) const = default;
+};
+
+[[nodiscard]] std::vector<ForkableUserMessage> ListForkableUserMessages(
+    const ReadModelBase& base);
+
+enum class ResourceCommandSource : std::uint8_t {
+  kPrompt = 0,
+  kSkill,
+};
+
+// One slash-invocable prompt template or skill command derived from
+// ReadModelBase::resources (matching pi's RPC `get_commands` and TUI slash
+// completion/dispatch).
+struct ResourceCommand {
+  std::string name{};
+  std::string description{};
+  std::string file_path{};
+  ResourceCommandSource source{ResourceCommandSource::kPrompt};
+  bool operator==(const ResourceCommand&) const = default;
+};
+
+[[nodiscard]] std::vector<ResourceCommand> ListResourceCommands(
+    const ReadModelBase& base);
 
 }  // namespace pike::session

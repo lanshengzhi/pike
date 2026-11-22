@@ -26,11 +26,6 @@ namespace pike::cli {
 [[nodiscard]] std::string SerializeBranchMessagesJson(
     const pike::session::ReadModelBase& base);
 
-// Extracts the trimmed text of the last substantive assistant message on the
-// active branch, matching pi's AgentSession.getLastAssistantText().
-[[nodiscard]] std::optional<std::string> ExtractLastAssistantText(
-    const pike::session::ReadModelBase& base);
-
 // Serializes pi's SessionStats object from ReadModelBase + optional model info.
 [[nodiscard]] std::string SerializeSessionStatsJson(
     const pike::session::ReadModelBase& base,

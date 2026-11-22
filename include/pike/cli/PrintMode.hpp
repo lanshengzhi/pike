@@ -1,14 +1,10 @@
 #pragma once
 
 #include "pike/ai/ModelMessage.hpp"
-#include "pike/ai/Thinking.hpp"
-#include "pike/config/ResourceLoader.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
-#include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -37,20 +33,8 @@ struct PrintOptions {
   std::vector<std::string> prompts{};
   // Image attachments from `@image` arguments attached to `prompts[0]`.
   std::vector<pike::ai::ImageBlock> initial_images{};
-  // Session opening spec derived from CLI flags (`-c`, `--session`,
-  // `--session-id`, `--session-dir`, `--fork`, `--no-session`, `-n`/`--name`).
-  pike::session::SessionOpenSpec session{};
-  // Configuration, Project Trust, Context Files, Skills, and Prompt Templates
-  // CLI overrides (ADR-0008).
-  pike::config::ResourceLoaderOptions resources{};
-  // Tool selection & MCP CLI overrides.
-  pike::frontend::FrontendRuntime::ToolFlags tools{};
-  // Model / thinking / startup CLI overrides.
-  std::string model_pattern{};
-  std::vector<std::string> model_scope_patterns{};
-  std::optional<pike::ai::ThinkingLevel> thinking_level{};
-  bool offline{false};
-  bool verbose{false};
+  // Shared runtime/session/resource/model CLI options.
+  pike::frontend::FrontendRuntime::Options runtime{};
 };
 
 // Reads piped stdin to EOF. main calls this only when stdin is not a TTY so

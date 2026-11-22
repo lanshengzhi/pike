@@ -298,8 +298,6 @@ struct FrontendRuntime::Impl {
   std::vector<std::string> startup_diagnostics{};
   OAuthPromptCallback on_oauth{};
   bool no_mcp{false};
-  bool offline{false};
-  bool verbose{false};
 
   ~Impl() {
     if (active_mcp_reload_op.cancel) {
@@ -709,8 +707,6 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   auto impl = std::make_unique<Impl>();
   impl->on_oauth = std::move(on_oauth);
   impl->no_mcp = options.tools.no_mcp;
-  impl->offline = options.offline;
-  impl->verbose = options.verbose;
 
   PIKE_TRY(impl->InitProviderAdapter());
 
@@ -822,24 +818,6 @@ pike::session::SessionCoordinator& FrontendRuntime::Session() noexcept {
   return *impl_->coordinator;
 }
 
-pike::Result<void> FrontendRuntime::SwitchSession(
-    pike::session::SessionOpenSpec spec) {
-  if (spec.session_dir.empty()) {
-    spec.session_dir = impl_->session_dir;
-  }
-  if (spec.cwd.empty()) {
-    spec.cwd = impl_->workspace_root;
-  }
-  PIKE_ASSIGN_OR_RETURN(
-      std::unique_ptr<pike::session::SessionCoordinator> opened,
-      pike::session::SessionCoordinator::Open(impl_->loop, *impl_->adapter,
-                                              *impl_->pipeline,
-                                              impl_->session_config, spec));
-  impl_->coordinator = std::move(opened);
-  impl_->session_dir = spec.session_dir;
-  return pike::Ok();
-}
-
 pike::Result<void> FrontendRuntime::SwitchModel(std::string_view model) {
   PIKE_TRY(impl_->coordinator->Submit(pike::session::SessionCommand{
       pike::session::SwitchModel{.model = std::string{model}}}));
@@ -852,6 +830,168 @@ pike::Result<void> FrontendRuntime::SwitchModel(std::string_view model) {
     impl_->session_config.provider = info->provider;
   }
   return pike::Ok();
+}
+
+namespace {
+
+bool MatchesAvailableModel(
+    const pike::ai::ModelInfo& scoped,
+    const std::vector<pike::ai::ModelInfo>& available_models) {
+  for (const pike::ai::ModelInfo& avail : available_models) {
+    if (avail.id == scoped.id &&
+        (scoped.provider.empty() || avail.provider.empty() ||
+         avail.provider == scoped.provider)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+std::optional<pike::ai::ModelInfo> FrontendRuntime::CurrentModelInfo() const {
+  if (auto info = impl_->coordinator->CurrentModelInfo(); info.has_value()) {
+    return info;
+  }
+  const pike::session::ReadModelBase snap = impl_->coordinator->Snapshot();
+  for (const pike::ai::ModelInfo& m : impl_->available_models) {
+    if (m.id == snap.model) {
+      return m;
+    }
+  }
+  return std::nullopt;
+}
+
+pike::Result<std::optional<FrontendRuntime::ModelCycleResult>>
+FrontendRuntime::CycleModel(bool backward) {
+  const bool is_scoped = !impl_->scoped_models.empty();
+  struct Candidate {
+    pike::ai::ModelInfo model;
+    std::optional<pike::ai::ThinkingLevel> thinking;
+    bool has_capabilities{true};
+  };
+  std::vector<Candidate> list;
+  if (is_scoped) {
+    for (const pike::ai::ScopedModel& sm : impl_->scoped_models) {
+      if (impl_->available_models.empty() ||
+          MatchesAvailableModel(sm.model, impl_->available_models)) {
+        list.push_back(
+            Candidate{.model = sm.model,
+                      .thinking = sm.thinking_level,
+                      .has_capabilities = !impl_->available_models.empty() ||
+                                          sm.model.SupportsReasoning()});
+      }
+    }
+  } else if (!impl_->available_models.empty()) {
+    for (const pike::ai::ModelInfo& m : impl_->available_models) {
+      list.push_back(Candidate{
+          .model = m, .thinking = std::nullopt, .has_capabilities = true});
+    }
+  } else {
+    for (const std::string& id : impl_->model_ids) {
+      list.push_back(Candidate{
+          .model =
+              pike::ai::ModelInfo{
+                  .id = id, .name = id, .provider = impl_->provider},
+          .thinking = std::nullopt,
+          .has_capabilities = false,
+      });
+    }
+  }
+
+  if (list.empty()) {
+    return std::optional<ModelCycleResult>{std::nullopt};
+  }
+
+  const pike::session::ReadModelBase snap = impl_->coordinator->Snapshot();
+  std::string_view active_id =
+      !snap.model.empty() ? std::string_view{snap.model} : ActiveModel();
+  if (active_id.empty() && impl_->available_models.empty() &&
+      impl_->provider == "mock") {
+    active_id = "mock";
+  }
+  int current_index = -1;
+  for (std::size_t i = 0; i < list.size(); ++i) {
+    if (list[i].model.id == active_id) {
+      current_index = static_cast<int>(i);
+      break;
+    }
+  }
+
+  std::size_t next_index = 0;
+  if (current_index == -1) {
+    next_index = backward ? (list.size() - 1) : 0;
+  } else if (list.size() == 1) {
+    return std::optional<ModelCycleResult>{std::nullopt};
+  } else if (backward) {
+    next_index = (static_cast<std::size_t>(current_index) + list.size() - 1) %
+                 list.size();
+  } else {
+    next_index = (static_cast<std::size_t>(current_index) + 1) % list.size();
+  }
+
+  const Candidate& chosen = list[next_index];
+  PIKE_TRY(SwitchModel(chosen.model.id));
+
+  const auto current_lvl = pike::ai::ParseThinkingLevel(snap.thinking_level);
+  pike::ai::ThinkingLevel effective_thinking =
+      current_lvl.value_or(pike::ai::ThinkingLevel::kOff);
+
+  if (chosen.thinking.has_value()) {
+    const pike::ai::ThinkingLevel target =
+        chosen.has_capabilities ? chosen.model.ClampThinking(*chosen.thinking)
+                                : *chosen.thinking;
+    PIKE_TRY(impl_->coordinator->Submit(pike::session::SessionCommand{
+        pike::session::SetThinkingLevel{.level = target}}));
+    effective_thinking = target;
+  } else if (chosen.has_capabilities && current_lvl.has_value()) {
+    const pike::ai::ThinkingLevel clamped =
+        chosen.model.ClampThinking(*current_lvl);
+    if (clamped != *current_lvl) {
+      PIKE_TRY(impl_->coordinator->Submit(pike::session::SessionCommand{
+          pike::session::SetThinkingLevel{.level = clamped}}));
+    }
+    effective_thinking = clamped;
+  }
+
+  return std::optional<ModelCycleResult>{ModelCycleResult{
+      .model = chosen.model,
+      .thinking_level = effective_thinking,
+      .is_scoped = is_scoped,
+  }};
+}
+
+std::vector<pike::ai::ThinkingLevel> FrontendRuntime::AvailableThinkingLevels()
+    const {
+  return pike::ai::AvailableThinkingLevels(CurrentModelInfo());
+}
+
+pike::Result<std::optional<pike::ai::ThinkingLevel>>
+FrontendRuntime::CycleThinkingLevel() {
+  const auto model_info = CurrentModelInfo();
+  if (model_info.has_value() && !model_info->SupportsReasoning()) {
+    return std::optional<pike::ai::ThinkingLevel>{std::nullopt};
+  }
+  const std::vector<pike::ai::ThinkingLevel> levels =
+      pike::ai::AvailableThinkingLevels(model_info);
+  if (levels.size() <= 1) {
+    return std::optional<pike::ai::ThinkingLevel>{std::nullopt};
+  }
+  const pike::session::ReadModelBase snap = impl_->coordinator->Snapshot();
+  const pike::ai::ThinkingLevel current =
+      pike::ai::ParseThinkingLevel(snap.thinking_level)
+          .value_or(pike::ai::ThinkingLevel::kOff);
+  std::size_t next_idx = 0;
+  for (std::size_t i = 0; i < levels.size(); ++i) {
+    if (levels[i] == current) {
+      next_idx = (i + 1) % levels.size();
+      break;
+    }
+  }
+  const pike::ai::ThinkingLevel next = levels[next_idx];
+  PIKE_TRY(impl_->coordinator->Submit(pike::session::SessionCommand{
+      pike::session::SetThinkingLevel{.level = next}}));
+  return std::optional<pike::ai::ThinkingLevel>{next};
 }
 
 std::string_view FrontendRuntime::ActiveModel() const noexcept {
@@ -885,10 +1025,6 @@ const std::vector<std::string>& FrontendRuntime::StartupDiagnostics()
     const noexcept {
   return impl_->startup_diagnostics;
 }
-
-bool FrontendRuntime::IsOffline() const noexcept { return impl_->offline; }
-
-bool FrontendRuntime::IsVerbose() const noexcept { return impl_->verbose; }
 
 std::string_view FrontendRuntime::WorkspaceRoot() const noexcept {
   return impl_->workspace_root;

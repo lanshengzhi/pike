@@ -122,8 +122,6 @@ class TuiApp {
 
   // ---- Completion, slash commands & actions (TuiCommands.cpp) -----------
   void DequeuePromptsToEditor();
-  [[nodiscard]] std::vector<pike::ai::ThinkingLevel> AvailableThinkingLevels()
-      const;
   void SetThinkingLevel(pike::ai::ThinkingLevel level);
   void CycleThinkingLevel();
   void CycleModel(int delta);

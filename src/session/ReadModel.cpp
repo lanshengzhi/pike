@@ -3,11 +3,15 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace pike::session {
 namespace {
@@ -348,6 +352,211 @@ Result<ReadModelBase> ApplyReadModelPatches(
     ApplyReadModelPatchInPlace(base, patch);
   }
   return base;
+}
+
+std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
+  std::unordered_map<std::string_view, const ReadRecord*> by_id;
+  by_id.reserve(base.records.size());
+  for (const ReadRecord& rec : base.records) {
+    by_id.emplace(rec.id, &rec);
+  }
+  std::vector<const ReadRecord*> out;
+  out.reserve(base.lineage.size());
+  for (const std::string& id : base.lineage) {
+    if (const auto it = by_id.find(id); it != by_id.end()) {
+      out.push_back(it->second);
+    }
+  }
+  return out;
+}
+
+namespace {
+
+std::string_view TrimAscii(std::string_view s) noexcept {
+  const std::size_t begin = s.find_first_not_of(" \t\r\n\v\f");
+  if (begin == std::string_view::npos) {
+    return {};
+  }
+  const std::size_t end = s.find_last_not_of(" \t\r\n\v\f");
+  return s.substr(begin, end - begin + 1);
+}
+
+std::int64_t CalculateContextTokens(const pike::ai::TokenUsage& u) noexcept {
+  return u.total_tokens > 0
+             ? u.total_tokens
+             : (u.input + u.output + u.cache_read + u.cache_write);
+}
+
+void AccumulateStatsUsage(
+    const pike::ai::TokenUsage& u, SessionStats& stats,
+    const std::optional<pike::ai::ModelInfo>& active_model) noexcept {
+  stats.input_tokens += u.input;
+  stats.output_tokens += u.output;
+  stats.cache_read_tokens += u.cache_read;
+  stats.cache_write_tokens += u.cache_write;
+  const std::int64_t component_sum =
+      u.input + u.output + u.cache_read + u.cache_write;
+  stats.total_tokens += component_sum > 0 ? component_sum : u.total_tokens;
+  if (u.cost.has_value()) {
+    stats.total_cost_usd += u.cost->total;
+  } else if (active_model.has_value() && active_model->pricing.has_value()) {
+    const pike::ai::ModelPricing& p = *active_model->pricing;
+    stats.total_cost_usd +=
+        (static_cast<double>(u.input) * p.input_per_million +
+         static_cast<double>(u.output) * p.output_per_million +
+         static_cast<double>(u.cache_read) * p.cache_read_per_million +
+         static_cast<double>(u.cache_write) * p.cache_write_per_million) /
+        1'000'000.0;
+  }
+}
+
+void AccumulateRecordStats(
+    const ConversationRecord& record, SessionStats& stats,
+    const std::optional<pike::ai::ModelInfo>& active_model) {
+  std::visit(
+      [&stats, &active_model](const auto& rec) {
+        using T = std::decay_t<decltype(rec)>;
+        if constexpr (std::is_same_v<T, UserPromptRecord>) {
+          ++stats.user_messages;
+          ++stats.total_messages;
+        } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
+          ++stats.assistant_messages;
+          ++stats.total_messages;
+          stats.tool_calls += static_cast<std::int64_t>(rec.tool_calls.size());
+          if (rec.usage.has_value()) {
+            AccumulateStatsUsage(*rec.usage, stats, active_model);
+          }
+        } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
+          ++stats.tool_results;
+          ++stats.total_messages;
+        } else if constexpr (std::is_same_v<T, UserBashRecord>) {
+          ++stats.bash_commands;
+          ++stats.total_messages;
+        } else if constexpr (std::is_same_v<T, SystemMessageRecord> ||
+                             std::is_same_v<T, CustomMessageRecord>) {
+          ++stats.total_messages;
+        } else if constexpr (std::is_same_v<T, UsageRecord>) {
+          AccumulateStatsUsage(rec.usage, stats, active_model);
+        } else if constexpr (std::is_same_v<T, BranchSummaryRecord> ||
+                             std::is_same_v<T, CompactionBoundaryRecord>) {
+          if (rec.usage.has_value()) {
+            AccumulateStatsUsage(*rec.usage, stats, active_model);
+          }
+        } else if constexpr (std::is_same_v<T, ModelChangeRecord> ||
+                             std::is_same_v<T, ThinkingLevelChangeRecord> ||
+                             std::is_same_v<T, ContextEditRecord> ||
+                             std::is_same_v<T, LabelRecord> ||
+                             std::is_same_v<T, SessionInfoRecord> ||
+                             std::is_same_v<T, CustomEntryRecord> ||
+                             std::is_same_v<T, UnknownEntryRecord>) {
+          // Non-message bookkeeping.
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+        }
+      },
+      record);
+}
+
+std::optional<std::int64_t> FindLastActiveContextTokens(
+    const ReadModelBase& base) {
+  const auto lineage = ActiveLineageRecords(base);
+  for (auto it = lineage.rbegin(); it != lineage.rend(); ++it) {
+    if (std::holds_alternative<CompactionBoundaryRecord>((*it)->record)) {
+      break;
+    }
+    const auto* asst = std::get_if<AssistantTurnRecord>(&(*it)->record);
+    if (asst == nullptr || !asst->usage.has_value()) {
+      continue;
+    }
+    if (asst->stop_reason == "aborted" || asst->stop_reason == "error") {
+      continue;
+    }
+    const std::int64_t tokens = CalculateContextTokens(*asst->usage);
+    if (tokens > 0) {
+      return tokens;
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+SessionStats ComputeSessionStats(
+    const ReadModelBase& base,
+    const std::optional<pike::ai::ModelInfo>& active_model) {
+  SessionStats stats;
+  if (active_model.has_value()) {
+    stats.context_window = active_model->context_window;
+  }
+  for (const ReadRecord& entry : base.records) {
+    AccumulateRecordStats(entry.record, stats, active_model);
+  }
+  stats.context_tokens = FindLastActiveContextTokens(base);
+  return stats;
+}
+
+std::optional<std::string> ExtractLastAssistantText(const ReadModelBase& base) {
+  const auto records = ActiveLineageRecords(base);
+  for (auto it = records.rbegin(); it != records.rend(); ++it) {
+    const auto* assistant = std::get_if<AssistantTurnRecord>(&(*it)->record);
+    if (assistant == nullptr) {
+      continue;
+    }
+    const std::string_view trimmed = TrimAscii(assistant->text);
+    // Match pi's getLastAssistantText(): skip messages without text from a turn
+    // that did not end normally (aborted, error, or tool-call-only turns).
+    if (assistant->stop_reason != "stop" && trimmed.empty()) {
+      continue;
+    }
+    if (trimmed.empty()) {
+      return std::nullopt;
+    }
+    return std::string{trimmed};
+  }
+  return std::nullopt;
+}
+
+std::vector<ForkableUserMessage> ListForkableUserMessages(
+    const ReadModelBase& base) {
+  std::vector<ForkableUserMessage> out;
+  for (const ReadRecord& rec : base.records) {
+    if (const auto* user = std::get_if<UserPromptRecord>(&rec.record)) {
+      if (!user->text.empty()) {
+        out.push_back(ForkableUserMessage{
+            .entry_id = rec.id,
+            .text = user->text,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<ResourceCommand> ListResourceCommands(const ReadModelBase& base) {
+  std::vector<ResourceCommand> out;
+  out.reserve(base.resources.prompt_templates.size() +
+              (base.resources.enable_skill_commands
+                   ? base.resources.skills.size()
+                   : std::size_t{0}));
+  for (const ReadPromptTemplate& pt : base.resources.prompt_templates) {
+    out.push_back(ResourceCommand{
+        .name = pt.name,
+        .description = pt.description,
+        .file_path = pt.file_path,
+        .source = ResourceCommandSource::kPrompt,
+    });
+  }
+  if (base.resources.enable_skill_commands) {
+    for (const ReadSkill& skill : base.resources.skills) {
+      out.push_back(ResourceCommand{
+          .name = "skill:" + skill.name,
+          .description = skill.description,
+          .file_path = skill.file_path,
+          .source = ResourceCommandSource::kSkill,
+      });
+    }
+  }
+  return out;
 }
 
 }  // namespace pike::session

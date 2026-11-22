@@ -5,40 +5,17 @@
 #include "MarkdownRenderer.hpp"
 #include "TerminalCapabilities.hpp"
 #include "Theme.hpp"
-#include "pike/ai/ModelInfo.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace pike::tui {
-
-struct SessionUsageSummary {
-  std::size_t user_messages{0};
-  std::size_t assistant_messages{0};
-  std::size_t tool_calls{0};
-  std::size_t tool_results{0};
-  std::size_t bash_commands{0};
-  std::int64_t input_tokens{0};
-  std::int64_t output_tokens{0};
-  std::int64_t cache_read_tokens{0};
-  std::int64_t cache_write_tokens{0};
-  std::int64_t total_tokens{0};
-  double total_cost_usd{0.0};
-  // Latest turn's total context tokens (for context-window percentage).
-  std::int64_t context_tokens{0};
-  std::int64_t context_window{0};
-};
-
-[[nodiscard]] SessionUsageSummary ComputeSessionUsage(
-    const pike::session::ReadModelBase& base,
-    const std::optional<pike::ai::ModelInfo>& active_model);
 
 [[nodiscard]] std::string FormatCompactCount(std::int64_t value);
 

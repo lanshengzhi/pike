@@ -333,32 +333,6 @@ std::optional<glz::generic> RecordToAgentMessageJson(
       record);
 }
 
-std::vector<const pike::session::ReadRecord*> ActiveLineageRecords(
-    const pike::session::ReadModelBase& base) {
-  std::unordered_map<std::string_view, const pike::session::ReadRecord*> by_id;
-  by_id.reserve(base.records.size());
-  for (const pike::session::ReadRecord& rec : base.records) {
-    by_id.emplace(rec.id, &rec);
-  }
-  std::vector<const pike::session::ReadRecord*> out;
-  out.reserve(base.lineage.size());
-  for (const std::string& id : base.lineage) {
-    if (const auto it = by_id.find(id); it != by_id.end()) {
-      out.push_back(it->second);
-    }
-  }
-  return out;
-}
-
-std::string_view TrimAscii(std::string_view s) {
-  const std::size_t begin = s.find_first_not_of(" \t\r\n\v\f");
-  if (begin == std::string_view::npos) {
-    return {};
-  }
-  const std::size_t end = s.find_last_not_of(" \t\r\n\v\f");
-  return s.substr(begin, end - begin + 1);
-}
-
 glz::generic MakeModelInfoJsonObj(const pike::ai::ModelInfo& info,
                                   std::string_view fallback_provider) {
   JsonObj obj;
@@ -418,7 +392,8 @@ std::string SerializeModelInfoJson(const pike::ai::ModelInfo& info,
 std::string SerializeBranchMessagesJson(
     const pike::session::ReadModelBase& base) {
   JsonArr messages;
-  for (const pike::session::ReadRecord* rec : ActiveLineageRecords(base)) {
+  for (const pike::session::ReadRecord* rec :
+       pike::session::ActiveLineageRecords(base)) {
     if (auto msg = RecordToAgentMessageJson(rec->record, base);
         msg.has_value()) {
       messages.push_back(std::move(*msg));
@@ -427,134 +402,11 @@ std::string SerializeBranchMessagesJson(
   return DumpJson(messages);
 }
 
-std::optional<std::string> ExtractLastAssistantText(
-    const pike::session::ReadModelBase& base) {
-  const auto records = ActiveLineageRecords(base);
-  for (auto it = records.rbegin(); it != records.rend(); ++it) {
-    const auto* assistant =
-        std::get_if<pike::session::AssistantTurnRecord>(&(*it)->record);
-    if (assistant == nullptr) {
-      continue;
-    }
-    const std::string_view trimmed = TrimAscii(assistant->text);
-    // Match pi's getLastAssistantText(): skip messages without text from a turn
-    // that did not end normally (aborted, error, or tool-call-only turns).
-    if (assistant->stop_reason != "stop" && trimmed.empty()) {
-      continue;
-    }
-    if (trimmed.empty()) {
-      return std::nullopt;
-    }
-    return std::string{trimmed};
-  }
-  return std::nullopt;
-}
-
-namespace {
-
-struct SessionStatsCounters {
-  std::int64_t user_messages = 0;
-  std::int64_t assistant_messages = 0;
-  std::int64_t tool_calls = 0;
-  std::int64_t tool_results = 0;
-  std::int64_t total_messages = 0;
-  std::int64_t input_tokens = 0;
-  std::int64_t output_tokens = 0;
-  std::int64_t cache_read = 0;
-  std::int64_t cache_write = 0;
-  double total_cost = 0.0;
-
-  void AddUsage(const pike::ai::TokenUsage& u) {
-    input_tokens += u.input;
-    output_tokens += u.output;
-    cache_read += u.cache_read;
-    cache_write += u.cache_write;
-    if (u.cost.has_value()) {
-      total_cost += u.cost->total;
-    }
-  }
-};
-
-void AccumulateRecordStats(const pike::session::ConversationRecord& record,
-                           SessionStatsCounters& c) {
-  std::visit(
-      [&c](const auto& rec) {
-        using T = std::decay_t<decltype(rec)>;
-        if constexpr (std::is_same_v<T, pike::session::UserPromptRecord>) {
-          ++c.user_messages;
-          ++c.total_messages;
-        } else if constexpr (std::is_same_v<
-                                 T, pike::session::AssistantTurnRecord>) {
-          ++c.assistant_messages;
-          ++c.total_messages;
-          c.tool_calls += static_cast<std::int64_t>(rec.tool_calls.size());
-          if (rec.usage.has_value()) {
-            c.AddUsage(*rec.usage);
-          }
-        } else if constexpr (std::is_same_v<
-                                 T, pike::session::ToolExecutionRecord>) {
-          ++c.tool_results;
-          ++c.total_messages;
-        } else if constexpr (std::is_same_v<T, pike::session::UserBashRecord> ||
-                             std::is_same_v<
-                                 T, pike::session::SystemMessageRecord> ||
-                             std::is_same_v<
-                                 T, pike::session::CustomMessageRecord>) {
-          ++c.total_messages;
-        } else if constexpr (std::is_same_v<T, pike::session::UsageRecord>) {
-          c.AddUsage(rec.usage);
-        } else if constexpr (std::is_same_v<
-                                 T, pike::session::BranchSummaryRecord> ||
-                             std::is_same_v<
-                                 T, pike::session::CompactionBoundaryRecord>) {
-          if (rec.usage.has_value()) {
-            c.AddUsage(*rec.usage);
-          }
-        } else if constexpr (
-            std::is_same_v<T, pike::session::ModelChangeRecord> ||
-            std::is_same_v<T, pike::session::ThinkingLevelChangeRecord> ||
-            std::is_same_v<T, pike::session::ContextEditRecord> ||
-            std::is_same_v<T, pike::session::LabelRecord> ||
-            std::is_same_v<T, pike::session::SessionInfoRecord> ||
-            std::is_same_v<T, pike::session::CustomEntryRecord> ||
-            std::is_same_v<T, pike::session::UnknownEntryRecord>) {
-          // Non-message bookkeeping.
-        } else {
-          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
-        }
-      },
-      record);
-}
-
-std::optional<std::int64_t> FindLastActiveContextTokens(
-    const pike::session::ReadModelBase& base) {
-  const auto lineage = ActiveLineageRecords(base);
-  for (auto it = lineage.rbegin(); it != lineage.rend(); ++it) {
-    if (std::holds_alternative<pike::session::CompactionBoundaryRecord>(
-            (*it)->record)) {
-      break;
-    }
-    if (const auto* asst =
-            std::get_if<pike::session::AssistantTurnRecord>(&(*it)->record);
-        asst != nullptr && asst->usage.has_value()) {
-      const auto& u = *asst->usage;
-      return u.total_tokens > 0
-                 ? u.total_tokens
-                 : (u.input + u.output + u.cache_read + u.cache_write);
-    }
-  }
-  return std::nullopt;
-}
-
-}  // namespace
-
 std::string SerializeSessionStatsJson(
     const pike::session::ReadModelBase& base,
     const std::optional<pike::ai::ModelInfo>& model_info) {
-  SessionStatsCounters c;
-  for (const pike::session::ReadRecord& entry : base.records) {
-    AccumulateRecordStats(entry.record, c);
-  }
+  const pike::session::SessionStats c =
+      pike::session::ComputeSessionStats(base, model_info);
 
   JsonObj stats;
   if (!base.session_file.empty()) {
@@ -569,21 +421,19 @@ std::string SerializeSessionStatsJson(
   JsonObj tokens;
   tokens["input"] = static_cast<double>(c.input_tokens);
   tokens["output"] = static_cast<double>(c.output_tokens);
-  tokens["cacheRead"] = static_cast<double>(c.cache_read);
-  tokens["cacheWrite"] = static_cast<double>(c.cache_write);
-  tokens["total"] = static_cast<double>(c.input_tokens + c.output_tokens +
-                                        c.cache_read + c.cache_write);
+  tokens["cacheRead"] = static_cast<double>(c.cache_read_tokens);
+  tokens["cacheWrite"] = static_cast<double>(c.cache_write_tokens);
+  tokens["total"] = static_cast<double>(c.total_tokens);
   stats["tokens"] = tokens;
-  stats["cost"] = c.total_cost;
+  stats["cost"] = c.total_cost_usd;
 
-  if (model_info.has_value() && model_info->context_window > 0) {
+  if (c.context_window > 0) {
     JsonObj ctx;
-    ctx["contextWindow"] = static_cast<double>(model_info->context_window);
-    if (const auto last_tokens = FindLastActiveContextTokens(base);
-        last_tokens.has_value()) {
-      ctx["tokens"] = static_cast<double>(*last_tokens);
-      ctx["percent"] = (static_cast<double>(*last_tokens) /
-                        static_cast<double>(model_info->context_window)) *
+    ctx["contextWindow"] = static_cast<double>(c.context_window);
+    if (c.context_tokens.has_value()) {
+      ctx["tokens"] = static_cast<double>(*c.context_tokens);
+      ctx["percent"] = (static_cast<double>(*c.context_tokens) /
+                        static_cast<double>(c.context_window)) *
                        100.0;
     } else {
       ctx["tokens"] = nullptr;
@@ -598,52 +448,35 @@ std::string SerializeSessionStatsJson(
 std::string SerializeForkMessagesJson(
     const pike::session::ReadModelBase& base) {
   JsonArr messages;
-  for (const pike::session::ReadRecord* rec : ActiveLineageRecords(base)) {
-    if (const auto* user =
-            std::get_if<pike::session::UserPromptRecord>(&rec->record)) {
-      JsonObj item;
-      item["entryId"] = rec->id;
-      item["text"] = user->text;
-      messages.push_back(std::move(item));
-    }
+  for (const pike::session::ForkableUserMessage& msg :
+       pike::session::ListForkableUserMessages(base)) {
+    JsonObj item;
+    item["entryId"] = msg.entry_id;
+    item["text"] = msg.text;
+    messages.push_back(std::move(item));
   }
   return DumpJson(messages);
 }
 
 std::string SerializeCommandsJson(const pike::session::ReadModelBase& base) {
   JsonArr commands;
-  for (const pike::session::ReadPromptTemplate& pt :
-       base.resources.prompt_templates) {
+  for (const pike::session::ResourceCommand& rc :
+       pike::session::ListResourceCommands(base)) {
     JsonObj cmd;
-    cmd["name"] = pt.name;
-    if (!pt.description.empty()) {
-      cmd["description"] = pt.description;
+    cmd["name"] = rc.name;
+    if (!rc.description.empty()) {
+      cmd["description"] = rc.description;
     }
-    cmd["source"] = std::string{"prompt"};
+    cmd["source"] = rc.source == pike::session::ResourceCommandSource::kSkill
+                        ? std::string{"skill"}
+                        : std::string{"prompt"};
     JsonObj src;
-    src["path"] = pt.file_path;
+    src["path"] = rc.file_path;
     src["source"] = std::string{"local"};
     src["scope"] = std::string{"user"};
     src["origin"] = std::string{"top-level"};
     cmd["sourceInfo"] = src;
     commands.push_back(std::move(cmd));
-  }
-  if (base.resources.enable_skill_commands) {
-    for (const pike::session::ReadSkill& skill : base.resources.skills) {
-      JsonObj cmd;
-      cmd["name"] = "skill:" + skill.name;
-      if (!skill.description.empty()) {
-        cmd["description"] = skill.description;
-      }
-      cmd["source"] = std::string{"skill"};
-      JsonObj src;
-      src["path"] = skill.file_path;
-      src["source"] = std::string{"local"};
-      src["scope"] = std::string{"user"};
-      src["origin"] = std::string{"top-level"};
-      cmd["sourceInfo"] = src;
-      commands.push_back(std::move(cmd));
-    }
   }
   return DumpJson(commands);
 }
