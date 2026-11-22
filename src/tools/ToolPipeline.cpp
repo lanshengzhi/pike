@@ -1,26 +1,33 @@
 #include "pike/tools/ToolPipeline.hpp"
 
+#include "BuiltinSearchTools.hpp"
+#include "ToolImageUtils.hpp"
+#include "ToolSearchRanker.hpp"
+#include "pike/config/Settings.hpp"
+#include "pike/support/EventLoop.hpp"
+#include "pike/support/ProcDriver.hpp"
+#include "pike/tools/CodemodeSandbox.hpp"
+
 #include <glaze/glaze.hpp>
 
-#include <pike/support/EventLoop.hpp>
-#include <pike/support/ProcDriver.hpp>
-#include <pike/tools/CodemodeSandbox.hpp>
-
+#include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <functional>
-#include <limits.h>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -28,17 +35,14 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace pike::tools {
 
-// ---- Argument structs -------------------------------------------------------
-// Wire structs keep required strings optional so a missing field is distinct
-// from an explicitly empty value (write with no `content` must never
-// truncate a file). Unknown keys are schema violations.
-//
+// ---- Argument wire structs --------------------------------------------------
 // Named (not anonymous): glaze's reflection instantiates cross-TU templates
 // over these types, which requires linkage.
 namespace tool_wire {
@@ -48,23 +52,17 @@ struct ReadWire {
   std::optional<std::uint64_t> offset{};
   std::optional<std::uint64_t> limit{};
 };
+
 struct WriteWire {
   std::optional<std::string> path{};
   std::optional<std::string> content{};
 };
-// One entry of the model-facing `edits` array. CamelCase member names are the
-// wire keys; every other key inside an entry is a schema violation.
+
 struct EditPairWire {
   std::optional<std::string> oldText{};
   std::optional<std::string> newText{};
 };
-// `edits` is the supported shape. The top-level legacy single-edit fields stay
-// parseable for clients written against the original single-edit contract
-// (`oldText` / `newText`) and pike's earlier snake_case spelling (`old_text` /
-// `new_text`).
-// Validation accepts a complete legacy pair only as a one-element edit list and
-// rejects mixing it with `edits`, so the compatibility path cannot weaken the
-// uniqueness, overlap, or no-partial-write checks.
+
 struct EditWire {
   std::optional<std::string> path{};
   std::optional<std::vector<EditPairWire>> edits{};
@@ -73,13 +71,43 @@ struct EditWire {
   std::optional<std::string> old_text{};
   std::optional<std::string> new_text{};
 };
+
+// pi parity: `timeout` is in seconds (no legacy `timeout_ms` alias).
 struct BashWire {
   std::optional<std::string> command{};
-  std::optional<std::uint64_t> timeout_ms{};
+  std::optional<double> timeout{};
 };
+
+struct GrepWire {
+  std::optional<std::string> pattern{};
+  std::optional<std::string> path{};
+  std::optional<std::string> glob{};
+  std::optional<bool> ignoreCase{};
+  std::optional<bool> literal{};
+  std::optional<std::uint64_t> context{};
+  std::optional<std::uint64_t> limit{};
+};
+
+struct FindWire {
+  std::optional<std::string> pattern{};
+  std::optional<std::string> path{};
+  std::optional<std::uint64_t> limit{};
+};
+
+struct LsWire {
+  std::optional<std::string> path{};
+  std::optional<std::uint64_t> limit{};
+};
+
+struct ToolSearchWire {
+  std::optional<std::string> query{};
+  std::optional<std::uint64_t> limit{};
+};
+
+// pi parity: raw JavaScript source (`code`), optional leading `// @options:`.
+// Legacy `{ script, timeout_ms }` schema is retired outright.
 struct CodemodeWire {
-  std::optional<std::string> script{};
-  std::optional<std::uint64_t> timeout_ms{};
+  std::optional<std::string> code{};
 };
 
 }  // namespace tool_wire
@@ -88,86 +116,73 @@ using namespace tool_wire;
 
 namespace {
 
-using namespace tool_wire;
+constexpr std::uint64_t kMaxTimeoutMs = 2'147'483'647ULL;
+constexpr std::size_t kDefaultCodemodeMaxOutputTokens = 10'000;
+constexpr std::size_t kCharsPerToken = 4;
 
-// ---- Built-in tool registry -------------------------------------------------
-
-enum class ToolKind : std::uint8_t { kRead, kWrite, kEdit, kBash, kCodemode };
+enum class ToolKind : std::uint8_t {
+  kRead = 0,
+  kWrite,
+  kEdit,
+  kBash,
+  kGrep,
+  kFind,
+  kLs,
+  kCodemode,
+  kToolSearch,
+};
 
 struct ToolSpec {
   std::string_view name;
   ToolKind kind;
   bool read_only;
+  ToolExposure exposure;
   std::string_view description;
-  // JSON Schema object for `arguments`, generated below from the same wire
-  // struct that ParseArguments reads (see the schema-derivation section).
   std::string_view parameters_schema;
+  std::string_view output_summary;
+  bool has_output_schema;
 };
 
 // ---- Built-in tool schema derivation ---------------------------------------
-//
-// One source of truth for what each built-in tool accepts: the wire struct.
-// glaze parses the wire structs by reflection, so the member names are
-// exactly the keys ParseArguments accepts. The generator below reflects the
-// same structs again (glz::reflect) for names, declaration order, and C++
-// field types, and adds only what reflection cannot know — descriptions,
-// required flags, integer minimums, array minItems — from one constexpr
-// table per struct. The tables are locked to their structs at compile time
-// (same size, same key names, same order), so a wire field cannot be added,
-// renamed, or reordered without the published schema following: what the
-// runtime accepts and what the model is told can no longer drift silently.
-// The migration doctest pins the generated text byte-for-byte to the frozen
-// hand-written literals this section replaced.
-//
-// The one deliberate divergence is the edit legacy spellings: they stay
-// parseable (see EditWire) but are marked unpublished, so the schema still
-// declares only the supported `edits` shape.
-//
-// glz::write_json_schema (also vendored) is not used: it emits $defs/anyOf
-// scaffolding and its own key order, so reproducing pike's frozen compact
-// literals would need a hand-written post-pass — a third declaration to keep
-// in sync, exactly the drift this generator removes.
 
-// Per-field publication metadata for one wire struct, positional: entry i
-// describes reflected field i. Well-formedness is compile-time checked
-// (FieldTableLockedToStruct below).
 struct FieldMeta {
-  std::string_view key{};          // Wire key; must equal the reflected name.
-  std::string_view description{};  // Published description; non-empty when
-                                   // published.
-  bool required{false};            // Listed in the schema's "required" array.
-  bool published{true};            // Legacy-only fields parse but stay
-                                   // undeclared.
-  std::uint64_t minimum{0};        // Integer fields: "minimum"; must be > 0.
-  std::uint64_t min_items{0};      // Array fields: "minItems"; must be > 0.
+  std::string_view key{};
+  std::string_view description{};
+  bool required{false};
+  bool published{true};
+  std::uint64_t minimum{0};
+  bool has_minimum{false};
+  std::uint64_t min_items{0};
 };
 
 constexpr std::array<FieldMeta, 3> kReadFields{{
     {.key = "path",
-     .description = "Path to the file to read (relative or absolute).",
+     .description = "Path to the file to read (relative or absolute)",
      .required = true},
     {.key = "offset",
-     .description = "Line number to start reading from (1-indexed).",
-     .minimum = 1},
+     .description = "Line number to start reading from (1-indexed)",
+     .minimum = 1,
+     .has_minimum = true},
     {.key = "limit",
-     .description = "Maximum number of lines to read.",
-     .minimum = 1},
+     .description = "Maximum number of lines to read",
+     .minimum = 1,
+     .has_minimum = true},
 }};
 
 constexpr std::array<FieldMeta, 2> kWriteFields{{
     {.key = "path",
-     .description = "Path to the file to write (relative or absolute).",
+     .description = "Path to the file to write (relative or absolute)",
      .required = true},
     {.key = "content",
      .description =
          "Content to write to the file; missing parent directories are "
-         "created.",
+         "created",
      .required = true},
 }};
 
 constexpr std::array<FieldMeta, 6> kEditFields{{
     {.key = "path",
-     .description = "Path to the file to edit (relative or absolute).",
+     .description = "Path to the file to edit (relative or absolute)",
      .required = true},
     {.key = "edits",
      .description =
@@ -176,8 +191,6 @@ constexpr std::array<FieldMeta, 6> kEditFields{{
          "another edit; merge nearby changes into one edit.",
      .required = true,
      .min_items = 1},
-    // Legacy single-edit spellings (see EditWire): parseable for old
-    // clients, never declared to the model.
     {.key = "oldText", .published = false},
     {.key = "newText", .published = false},
     {.key = "old_text", .published = false},
@@ -197,31 +210,75 @@ constexpr std::array<FieldMeta, 2> kEditPairFields{{
 
 constexpr std::array<FieldMeta, 2> kBashFields{{
     {.key = "command",
-     .description =
-         "Shell command executed with /bin/sh -c inside the workspace.",
+     .description = "Shell command to execute",
      .required = true},
-    {.key = "timeout_ms",
-     .description = "Per-invocation timeout ceiling in milliseconds.",
-     .minimum = 1},
+    {.key = "timeout",
+     .description = "Timeout in seconds (optional, no default timeout)"},
 }};
 
-constexpr std::array<FieldMeta, 2> kCodemodeFields{{
-    {.key = "script",
-     .description =
-         "JavaScript program executed in an embedded QuickJS sandbox. It "
-         "may use top-level await and return a value. The global tools "
-         "object exposes read, write, edit, bash, and call(name, args); each "
-         "returns a Promise. tools.edit accepts { path, edits: [{ oldText, "
-         "newText }] }.",
+constexpr std::array<FieldMeta, 7> kGrepFields{{
+    {.key = "pattern",
+     .description = "Search pattern (regex or literal string)",
      .required = true},
-    {.key = "timeout_ms",
-     .description = "Per-invocation wall-clock timeout ceiling in "
-                    "milliseconds.",
-     .minimum = 1},
+    {.key = "path",
+     .description = "Directory or file to search (default: current directory)"},
+    {.key = "glob",
+     .description =
+         "Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. "
+         "Without '/', e.g. '*.ts', it matches file names at any depth"},
+    {.key = "ignoreCase",
+     .description = "Case-insensitive search (default: false)"},
+    {.key = "literal",
+     .description =
+         "Treat pattern as literal string instead of regex (default: false)"},
+    {.key = "context",
+     .description =
+         "Number of lines to show before and after each match (default: 0)",
+     .minimum = 0,
+     .has_minimum = true},
+    {.key = "limit",
+     .description = "Maximum number of matches to return (default: 100)",
+     .minimum = 1,
+     .has_minimum = true},
 }};
 
-// The field table for one wire struct. An unknown struct fails the build, so
-// an array-of-struct field cannot smuggle in an undeclared nested object.
+constexpr std::array<FieldMeta, 3> kFindFields{{
+    {.key = "pattern",
+     .description =
+         "Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. "
+         "Without '/', e.g. '*.ts', it matches file names at any depth",
+     .required = true},
+    {.key = "path",
+     .description = "Directory to search in (default: current directory)"},
+    {.key = "limit",
+     .description = "Maximum number of results (default: 1000)",
+     .minimum = 1,
+     .has_minimum = true},
+}};
+
+constexpr std::array<FieldMeta, 2> kLsFields{{
+    {.key = "path",
+     .description = "Directory to list (default: current directory)"},
+    {.key = "limit",
+     .description = "Maximum number of entries to return (default: 500)",
+     .minimum = 1,
+     .has_minimum = true},
+}};
+
+constexpr std::array<FieldMeta, 2> kToolSearchFields{{
+    {.key = "query",
+     .description = "Search query for deferred tools.",
+     .required = true},
+    {.key = "limit",
+     .description = "Maximum number of tools to return. Defaults to 8.",
+     .minimum = 1,
+     .has_minimum = true},
+}};
+
+constexpr std::array<FieldMeta, 1> kCodemodeFields{{
+    {.key = "code", .description = "Raw JavaScript source.", .required = true},
+}};
+
 template <typename W>
 constexpr auto FieldTableFor() {
   if constexpr (std::same_as<W, ReadWire>) {
@@ -234,6 +291,14 @@ constexpr auto FieldTableFor() {
     return kEditPairFields;
   } else if constexpr (std::same_as<W, BashWire>) {
     return kBashFields;
+  } else if constexpr (std::same_as<W, GrepWire>) {
+    return kGrepFields;
+  } else if constexpr (std::same_as<W, FindWire>) {
+    return kFindFields;
+  } else if constexpr (std::same_as<W, LsWire>) {
+    return kLsFields;
+  } else if constexpr (std::same_as<W, ToolSearchWire>) {
+    return kToolSearchFields;
   } else if constexpr (std::same_as<W, CodemodeWire>) {
     return kCodemodeFields;
   } else {
@@ -241,19 +306,24 @@ constexpr auto FieldTableFor() {
   }
 }
 
-// The C++ type of wire struct W's reflected field at index I.
 template <typename W, std::size_t I>
 using WireField =
     std::remove_reference_t<typename glz::reflect<W>::template type<I>>;
 
-// JSON classification of wire field types. The wire structs use exactly
-// these three shapes; a field of any other shape fails the emitter's
-// static_assert, forcing the parser-facing struct and the published schema
-// to grow together.
 template <typename T>
 struct IsWireStringField : std::false_type {};
 template <>
 struct IsWireStringField<std::optional<std::string>> : std::true_type {};
+
+template <typename T>
+struct IsWireBoolField : std::false_type {};
+template <>
+struct IsWireBoolField<std::optional<bool>> : std::true_type {};
+
+template <typename T>
+struct IsWireNumberField : std::false_type {};
+template <>
+struct IsWireNumberField<std::optional<double>> : std::true_type {};
 
 template <typename T>
 struct IsWireIntegerField : std::false_type {};
@@ -268,16 +338,11 @@ struct IsWireStructArrayField<std::optional<std::vector<E>>> : std::true_type {
   using Element = E;
 };
 
-// Emission sink for pass one: counts the exact output length.
 struct SchemaLengthCounter {
   std::size_t length{0};
   constexpr void Append(std::string_view text) { length += text.size(); }
 };
 
-// Emission sink for pass two: fills a buffer of exactly the counted length.
-// Both passes run the same emission code in constant evaluation, so a fill
-// longer than its count is a compile-time array-bounds error, never a
-// silent truncation.
 template <std::size_t N>
 struct SchemaTextBuffer {
   std::array<char, N> chars{};
@@ -293,9 +358,6 @@ constexpr char HexDigit(unsigned value) {
   return static_cast<char>(value < 10 ? '0' + value : 'a' + (value - 10));
 }
 
-// Appends `text` as a JSON string literal. The frozen keys and descriptions
-// contain nothing that needs escaping, so they pass through byte-identical;
-// the escape arms keep any future metadata from producing invalid JSON.
 constexpr void AppendJsonString(auto& out, std::string_view text) {
   out.Append("\"");
   for (const char c : text) {
@@ -336,9 +398,8 @@ constexpr void AppendJsonString(auto& out, std::string_view text) {
   out.Append("\"");
 }
 
-// Decimal text for a schema bound (a small positive number today).
 constexpr void AppendUnsigned(auto& out, std::uint64_t value) {
-  char reversed[20];  // std::uint64_t never needs more than 20 digits.
+  char reversed[20];
   std::size_t count = 0;
   do {
     const unsigned digit = static_cast<unsigned>(value % 10);
@@ -353,8 +414,6 @@ constexpr void AppendUnsigned(auto& out, std::uint64_t value) {
 template <typename W>
 constexpr void EmitObjectSchema(auto& out);
 
-// Emits one field's JSON Schema; the reflected C++ type alone decides the
-// JSON type.
 template <typename W, std::size_t I>
 constexpr void EmitFieldSchema(auto& out) {
   using Field = WireField<W, I>;
@@ -363,9 +422,20 @@ constexpr void EmitFieldSchema(auto& out) {
     out.Append(R"({"type":"string","description":)");
     AppendJsonString(out, field.description);
     out.Append("}");
+  } else if constexpr (IsWireBoolField<Field>::value) {
+    out.Append(R"({"type":"boolean","description":)");
+    AppendJsonString(out, field.description);
+    out.Append("}");
+  } else if constexpr (IsWireNumberField<Field>::value) {
+    out.Append(R"({"type":"number","description":)");
+    AppendJsonString(out, field.description);
+    out.Append("}");
   } else if constexpr (IsWireIntegerField<Field>::value) {
-    out.Append(R"({"type":"integer","minimum":)");
-    AppendUnsigned(out, field.minimum);
+    out.Append(R"({"type":"integer")");
+    if (field.has_minimum) {
+      out.Append(R"(,"minimum":)");
+      AppendUnsigned(out, field.minimum);
+    }
     out.Append(R"(,"description":)");
     AppendJsonString(out, field.description);
     out.Append("}");
@@ -382,7 +452,6 @@ constexpr void EmitFieldSchema(auto& out) {
   }
 }
 
-// Emits `"key":<field schema>` for field I when published, comma-separated.
 template <typename W, std::size_t I>
 constexpr void EmitPublishedProperty(auto& out, bool& first) {
   const FieldMeta field = FieldTableFor<W>()[I];
@@ -404,8 +473,6 @@ constexpr void EmitProperties(auto& out, bool& first,
   (EmitPublishedProperty<W, I>(out, first), ...);
 }
 
-// Emits a key of the "required" array for published required fields, in
-// field order.
 template <typename W, std::size_t I>
 constexpr void EmitRequiredKey(auto& out, bool& first) {
   const FieldMeta field = FieldTableFor<W>()[I];
@@ -425,11 +492,6 @@ constexpr void EmitRequiredKeys(auto& out, bool& first,
   (EmitRequiredKey<W, I>(out, first), ...);
 }
 
-// Emits the JSON Schema object for wire struct W:
-//   {"type":"object","properties":{...},"required":[...],
-//    "additionalProperties":false}
-// Properties and required keys appear in field-declaration order, skipping
-// unpublished legacy fields, which reproduces the frozen literals exactly.
 template <typename W>
 constexpr void EmitObjectSchema(auto& out) {
   constexpr auto kFieldCount = glz::reflect<W>::size;
@@ -442,7 +504,6 @@ constexpr void EmitObjectSchema(auto& out) {
   out.Append("],\"additionalProperties\":false}");
 }
 
-// Well-formedness of one table entry against its reflected field type.
 template <typename W, std::size_t I>
 consteval bool FieldWellFormed() {
   const FieldMeta field = FieldTableFor<W>()[I];
@@ -453,9 +514,7 @@ consteval bool FieldWellFormed() {
     return false;
   }
   using Field = WireField<W, I>;
-  if constexpr (IsWireIntegerField<Field>::value) {
-    return field.minimum > 0;
-  } else if constexpr (IsWireStructArrayField<Field>::value) {
+  if constexpr (IsWireStructArrayField<Field>::value) {
     return field.min_items > 0;
   } else {
     return true;
@@ -467,11 +526,6 @@ consteval bool AllFieldsWellFormed(std::index_sequence<I...>) {
   return (FieldWellFormed<W, I>() && ...);
 }
 
-// Compile-time lockstep between a wire struct and its field table: same
-// size, same key names, same order, well-formed entries. A wire field added,
-// renamed, or reordered without a matching table entry (or vice versa) fails
-// here, so what glaze parses and what the schema declares cannot drift apart
-// silently.
 template <typename W>
 consteval bool FieldTableLockedToStruct() {
   constexpr auto kKeys = glz::reflect<W>::keys;
@@ -487,22 +541,17 @@ consteval bool FieldTableLockedToStruct() {
   return AllFieldsWellFormed<W>(std::make_index_sequence<kKeys.size()>{});
 }
 
-static_assert(FieldTableLockedToStruct<ReadWire>(),
-              "kReadFields must match ReadWire's fields");
-static_assert(FieldTableLockedToStruct<WriteWire>(),
-              "kWriteFields must match WriteWire's fields");
-static_assert(FieldTableLockedToStruct<EditWire>(),
-              "kEditFields must match EditWire's fields");
-static_assert(FieldTableLockedToStruct<EditPairWire>(),
-              "kEditPairFields must match EditPairWire's fields");
-static_assert(FieldTableLockedToStruct<BashWire>(),
-              "kBashFields must match BashWire's fields");
-static_assert(FieldTableLockedToStruct<CodemodeWire>(),
-              "kCodemodeFields must match CodemodeWire's fields");
+static_assert(FieldTableLockedToStruct<ReadWire>());
+static_assert(FieldTableLockedToStruct<WriteWire>());
+static_assert(FieldTableLockedToStruct<EditWire>());
+static_assert(FieldTableLockedToStruct<EditPairWire>());
+static_assert(FieldTableLockedToStruct<BashWire>());
+static_assert(FieldTableLockedToStruct<GrepWire>());
+static_assert(FieldTableLockedToStruct<FindWire>());
+static_assert(FieldTableLockedToStruct<LsWire>());
+static_assert(FieldTableLockedToStruct<ToolSearchWire>());
+static_assert(FieldTableLockedToStruct<CodemodeWire>());
 
-// Exact-length schema text for wire struct W, generated in two constexpr
-// passes (count, then fill) so the buffer cannot overflow and both passes
-// are verified as constant expressions.
 template <typename W>
 constexpr std::size_t SchemaLength() {
   SchemaLengthCounter counter{};
@@ -520,8 +569,6 @@ struct SchemaTextFor {
   }();
 };
 
-// Published built-in schemas: string views over compile-time buffers, the
-// same shape the old hand-written literals held.
 constexpr const auto& kReadSchemaText = SchemaTextFor<ReadWire>::kValue;
 constexpr std::string_view kReadSchema{kReadSchemaText.chars.data(),
                                        kReadSchemaText.length};
@@ -534,47 +581,150 @@ constexpr std::string_view kEditSchema{kEditSchemaText.chars.data(),
 constexpr const auto& kBashSchemaText = SchemaTextFor<BashWire>::kValue;
 constexpr std::string_view kBashSchema{kBashSchemaText.chars.data(),
                                        kBashSchemaText.length};
+constexpr const auto& kGrepSchemaText = SchemaTextFor<GrepWire>::kValue;
+constexpr std::string_view kGrepSchema{kGrepSchemaText.chars.data(),
+                                       kGrepSchemaText.length};
+constexpr const auto& kFindSchemaText = SchemaTextFor<FindWire>::kValue;
+constexpr std::string_view kFindSchema{kFindSchemaText.chars.data(),
+                                       kFindSchemaText.length};
+constexpr const auto& kLsSchemaText = SchemaTextFor<LsWire>::kValue;
+constexpr std::string_view kLsSchema{kLsSchemaText.chars.data(),
+                                     kLsSchemaText.length};
+constexpr const auto& kToolSearchSchemaText =
+    SchemaTextFor<ToolSearchWire>::kValue;
+constexpr std::string_view kToolSearchSchema{kToolSearchSchemaText.chars.data(),
+                                             kToolSearchSchemaText.length};
 constexpr const auto& kCodemodeSchemaText = SchemaTextFor<CodemodeWire>::kValue;
 constexpr std::string_view kCodemodeSchema{kCodemodeSchemaText.chars.data(),
                                            kCodemodeSchemaText.length};
 
+constexpr std::string_view kDefaultActiveTools[] = {"read", "bash", "edit",
+                                                    "write"};
+constexpr std::string_view kBuiltinToolNames[] = {
+    "read", "bash", "edit", "write", "grep", "find", "ls"};
+
 constexpr ToolSpec kToolSpecs[] = {
-    ToolSpec{.name = "read",
-             .kind = ToolKind::kRead,
-             .read_only = true,
-             .description =
-                 "Read a workspace file, optionally by line offset and limit.",
-             .parameters_schema = kReadSchema},
-    ToolSpec{.name = "write",
-             .kind = ToolKind::kWrite,
-             .read_only = false,
-             .description =
-                 "Write content to a workspace file, creating missing parent "
-                 "directories and overwriting an existing file.",
-             .parameters_schema = kWriteSchema},
+    ToolSpec{
+        .name = "read",
+        .kind = ToolKind::kRead,
+        .read_only = true,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Read the contents of a file. Supports text files and images "
+            "(jpg, png, gif, webp, bmp). Images are sent as attachments. For "
+            "text files, output is truncated to 2000 lines or 50KB (whichever "
+            "is hit first). Use offset/limit for large files.",
+        .parameters_schema = kReadSchema,
+        .output_summary =
+            "`string | { type: \"image\", data, mimeType, note }`",
+        .has_output_schema = true,
+    },
+    ToolSpec{
+        .name = "bash",
+        .kind = ToolKind::kBash,
+        .read_only = false,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Execute a bash command in the current working directory. Returns "
+            "stdout and stderr. Optionally provide a timeout in seconds.",
+        .parameters_schema = kBashSchema,
+        .output_summary = "`{ output, truncated, full_output_path?, exit_code, "
+                          "wall_time_seconds }`",
+        .has_output_schema = true,
+    },
     ToolSpec{
         .name = "edit",
         .kind = ToolKind::kEdit,
         .read_only = false,
+        .exposure = ToolExposure::kDirect,
         .description =
-            "Edit a workspace file with one or more unique, non-overlapping "
-            "exact-text replacements, all matched against the original "
-            "content.",
-        .parameters_schema = kEditSchema},
-    ToolSpec{.name = "bash",
-             .kind = ToolKind::kBash,
-             .read_only = false,
-             .description =
-                 "Execute a shell command asynchronously inside the workspace.",
-             .parameters_schema = kBashSchema},
-    ToolSpec{.name = "codemode",
-             .kind = ToolKind::kCodemode,
-             .read_only = false,
-             .description =
-                 "Execute JavaScript in an embedded QuickJS sandbox that can "
-                 "asynchronously call the workspace tools and return a "
-                 "consolidated result.",
-             .parameters_schema = kCodemodeSchema},
+            "Edit a file with one or more unique, non-overlapping exact-text "
+            "replacements, all matched against the original content.",
+        .parameters_schema = kEditSchema,
+        .output_summary = "a string",
+        .has_output_schema = false,
+    },
+    ToolSpec{
+        .name = "write",
+        .kind = ToolKind::kWrite,
+        .read_only = false,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Write content to a file, creating missing parent directories and "
+            "overwriting an existing file.",
+        .parameters_schema = kWriteSchema,
+        .output_summary = "a string",
+        .has_output_schema = false,
+    },
+    ToolSpec{
+        .name = "grep",
+        .kind = ToolKind::kGrep,
+        .read_only = true,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Search file contents for a pattern. Returns matching lines with "
+            "file paths and line numbers. Respects .gitignore. Output is "
+            "truncated to 100 matches or 50KB (whichever is hit first). Long "
+            "lines are truncated to 500 chars.",
+        .parameters_schema = kGrepSchema,
+        .output_summary = "a string",
+        .has_output_schema = false,
+    },
+    ToolSpec{
+        .name = "find",
+        .kind = ToolKind::kFind,
+        .read_only = true,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Search for files by glob pattern. Returns matching file paths "
+            "relative to the search directory. Respects .gitignore. Output is "
+            "truncated to 1000 results or 50KB (whichever is hit first).",
+        .parameters_schema = kFindSchema,
+        .output_summary = "a string",
+        .has_output_schema = false,
+    },
+    ToolSpec{
+        .name = "ls",
+        .kind = ToolKind::kLs,
+        .read_only = true,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "List directory contents. Returns entries sorted alphabetically, "
+            "with '/' suffix for directories. Includes dotfiles. Output is "
+            "truncated to 500 entries or 50KB (whichever is hit first).",
+        .parameters_schema = kLsSchema,
+        .output_summary = "a string",
+        .has_output_schema = false,
+    },
+    ToolSpec{
+        .name = "tool_search",
+        .kind = ToolKind::kToolSearch,
+        .read_only = false,
+        .exposure = ToolExposure::kModelOnly,
+        .description =
+            "# Tool discovery\n\nSearches over deferred tool metadata with "
+            "BM25 and exposes matching tools for the next model call.\n\nSome "
+            "of the tools, such as tools of MCP servers, may not have been "
+            "provided to you upfront, and you should use this tool "
+            "(`tool_search`) to search for the required tools. For MCP tool "
+            "discovery, always use `tool_search`.",
+        .parameters_schema = kToolSearchSchema,
+        .output_summary = "a string",
+        .has_output_schema = false,
+    },
+    ToolSpec{
+        .name = "codemode",
+        .kind = ToolKind::kCodemode,
+        .read_only = false,
+        .exposure = ToolExposure::kModelOnly,
+        .description =
+            "Run JavaScript that calls other tools. The input is raw "
+            "JavaScript (not JSON, no code fence), run as an async function "
+            "body in a QuickJS sandbox: top-level `await` and `return` work.",
+        .parameters_schema = kCodemodeSchema,
+        .output_summary = "a string",
+        .has_output_schema = false,
+    },
 };
 
 const ToolSpec* FindTool(std::string_view name) {
@@ -584,6 +734,20 @@ const ToolSpec* FindTool(std::string_view name) {
     }
   }
   return nullptr;
+}
+
+bool IsCoreBuiltinToolName(std::string_view name) {
+  for (const std::string_view b : kBuiltinToolNames) {
+    if (b == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsMcpToolName(std::string_view name) {
+  return name.starts_with("mcp__") || name == "list_mcp_resources" ||
+         name == "list_mcp_resource_templates" || name == "read_mcp_resource";
 }
 
 struct ReadArgs {
@@ -605,12 +769,21 @@ struct EditArgs {
 };
 struct BashArgs {
   std::string command{};
-  std::optional<std::uint64_t> timeout_ms{};
+  std::optional<double> timeout_seconds{};
+};
+struct ToolSearchArgs {
+  std::string query{};
+  std::uint64_t limit{detail::kDefaultToolSearchLimit};
 };
 struct CodemodeArgs {
-  std::string script{};
-  std::optional<std::uint64_t> timeout_ms{};
+  std::string code{};
+  CodemodeSourceOptions options{};
 };
+
+using ValidatedArgs =
+    std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, detail::GrepParams,
+                 detail::FindParams, detail::LsParams, ToolSearchArgs,
+                 CodemodeArgs>;
 
 template <typename T>
 pike::Result<T> ParseArguments(std::string_view tool,
@@ -635,11 +808,44 @@ pike::Error MissingRequired(std::string_view tool, std::string_view field) {
                              std::string{field} + "'");
 }
 
-// Normalizes the supported `edits` array or a complete legacy single-edit
-// pair into one edit list. The legacy forms are accepted only on their own
-// (never combined with `edits` or with each other) and each entry is still
-// checked for required, non-empty oldText, so compatibility cannot bypass the
-// uniqueness/overlap/no-partial-write contract enforced at execution time.
+void AppendJsonEscaped(std::string& out, std::string_view text) {
+  out.push_back('"');
+  for (const char raw : text) {
+    const auto c = static_cast<unsigned char>(raw);
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\b':
+        out += "\\b";
+        break;
+      case '\f':
+        out += "\\f";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (c < 0x20) {
+          out += std::format("\\u{:04x}", static_cast<unsigned int>(c));
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  out.push_back('"');
+}
+
 pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
   const bool has_legacy_camel =
       wire.oldText.has_value() || wire.newText.has_value();
@@ -648,8 +854,7 @@ pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
   if (wire.edits.has_value() && (has_legacy_camel || has_legacy_snake)) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                       "edit: 'edits' cannot be combined with legacy top-level "
-                      "oldText/newText "
-                      "fields");
+                      "oldText/newText fields");
   }
 
   std::vector<EditPair> edits;
@@ -725,41 +930,8 @@ pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
   return edits;
 }
 
-// ---- Filesystem helpers
-// ------------------------------------------------------
+// ---- Filesystem helpers -----------------------------------------------------
 
-std::string ParentPath(std::string_view absolute) {
-  if (absolute.empty() || absolute == "/") {
-    return "/";
-  }
-  const std::size_t slash = absolute.find_last_of('/');
-  if (slash == std::string_view::npos || slash == 0) {
-    return "/";
-  }
-  return std::string{absolute.substr(0, slash)};
-}
-
-std::string JoinPath(std::string_view parent, std::string_view child) {
-  if (parent == "/") {
-    return "/" + std::string{child};
-  }
-  return std::string{parent} + "/" + std::string{child};
-}
-
-bool IsWithinRoot(std::string_view path, std::string_view root) {
-  if (root == "/") {
-    return !path.empty() && path.front() == '/';
-  }
-  if (path == root) {
-    return true;
-  }
-  return path.size() > root.size() && path.compare(0, root.size(), root) == 0 &&
-         path[root.size()] == '/';
-}
-
-// Identity of the canonical target captured during authorization. Comparing it
-// with the fstat() of an opened descriptor detects a path swapped for another
-// file (for example a symlink planted after the workspace check).
 struct FileIdentity {
   dev_t device{};
   ino_t inode{};
@@ -782,10 +954,6 @@ pike::Error TargetChanged(std::string_view action, std::string_view path) {
           "': target changed after authorization (possible symlink swap)");
 }
 
-// Authorize stage for file tools: stat the already-canonicalized target with
-// lstat (a final symlink means it was swapped after realpath), reject existing
-// non-regular targets, and remember a regular target's identity so Execute can
-// prove it opened the same inode. A missing target is allowed for write.
 pike::Result<std::optional<FileIdentity>> AuthorizeFileTarget(
     const std::string& resolved, std::string_view display_path) {
   struct stat st{};
@@ -805,19 +973,10 @@ pike::Result<std::optional<FileIdentity>> AuthorizeFileTarget(
   return std::optional<FileIdentity>{IdentityOf(st)};
 }
 
-// Open a file for reading without ever blocking the reactor on a special
-// target. The pre-open lstat rejects non-regular files and symlinks; a known
-// expected identity catches a swap before open. O_NONBLOCK/O_NOFOLLOW make the
-// race safe: open cannot sleep on a FIFO and cannot follow a freshly planted
-// final symlink; fstat revalidates the opened inode.
 pike::Result<int> OpenRegularFile(
     const std::string& path, std::string_view display_path,
     std::optional<FileIdentity> expected_identity = std::nullopt,
     FileIdentity* opened_identity = nullptr) {
-  // lstat() before open rejects FIFOs, sockets, devices, directories and
-  // symlinks with a structured error instead of entering the reactor (where a
-  // non-blocking read of, say, a FIFO with a live writer can spin 0ms timers
-  // forever).
   struct stat st{};
   if (::lstat(path.c_str(), &st) != 0) {
     return pike::Fail(pike::ErrorCode::kNotFound,
@@ -846,8 +1005,6 @@ pike::Result<int> OpenRegularFile(
                       "cannot open '" + std::string{display_path} +
                           "': " + std::strerror(errno));
   }
-  // fstat() after open closes the stat/open race: the path could have been
-  // swapped for a special file or another regular file between the two calls.
   struct stat opened{};
   if (::fstat(fd, &opened) != 0) {
     const int saved = errno;
@@ -922,12 +1079,6 @@ pike::Result<FileSnapshot> ReadWholeFile(
   return FileSnapshot{.data = std::move(data), .identity = opened_identity};
 }
 
-// Write a regular file without ever blocking the reactor on a special target.
-// The pre-open lstat rejects existing non-regular files; O_NONBLOCK/O_NOFOLLOW
-// keep a race from sleeping in open() or following a planted symlink. The
-// opened inode must be regular and must match both the pre-open stat and the
-// identity authorized earlier. Truncation happens only after those checks, so
-// a swapped target is never destroyed.
 pike::Status WriteWholeFile(const std::string& path, std::string_view content,
                             mode_t mode,
                             std::optional<FileIdentity> expected_identity) {
@@ -971,8 +1122,6 @@ pike::Status WriteWholeFile(const std::string& path, std::string_view content,
         pike::ErrorCode::kIoError,
         "cannot open '" + path + "' for writing: " + std::strerror(errno));
   }
-  // fstat() after open closes the stat/open race: a path swapped for a FIFO or
-  // another regular file is rejected before truncation.
   struct stat opened{};
   if (::fstat(fd, &opened) != 0) {
     const int saved = errno;
@@ -993,14 +1142,10 @@ pike::Status WriteWholeFile(const std::string& path, std::string_view content,
     return std::unexpected(TargetChanged("write", path));
   }
 
-  // Regular-file writes do not need O_NONBLOCK; restore blocking so the write
-  // loop retains ordinary descriptor semantics.
   const int flags = ::fcntl(fd, F_GETFL);
   if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
     (void)::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
   }
-
-  // Truncate only after the opened inode is proven to be the authorized file.
   if (::ftruncate(fd, 0) != 0) {
     const int saved = errno;
     ::close(fd);
@@ -1030,8 +1175,6 @@ pike::Status WriteWholeFile(const std::string& path, std::string_view content,
   return pike::Ok();
 }
 
-// mkdir -p for the parent of `path` (path components are already verified to
-// live inside the workspace).
 pike::Status CreateParentDirs(const std::string& path) {
   const std::size_t last_slash = path.find_last_of('/');
   if (last_slash == std::string::npos || last_slash == 0) {
@@ -1057,27 +1200,28 @@ pike::Status CreateParentDirs(const std::string& path) {
   return pike::Ok();
 }
 
-// A dynamically registered tool entry. Owned through a unique_ptr in Impl so
-// the pointer stays valid across later registrations.
 struct DynamicEntry {
   pike::ai::ToolSchema schema{};
+  ToolExposure exposure{ToolExposure::kDirect};
+  std::optional<ToolNamespace> tool_namespace{};
+  bool read_only{false};
+  std::optional<std::string> output_schema_json{};
   std::function<AsyncToolOp(const ToolCallRequest&,
                             DynamicTool::CompletionCallback)>
       start{};
+  std::function<AsyncToolOp(const ToolCallRequest&,
+                            DynamicTool::RichCompletionCallback)>
+      start_rich{};
 };
 
 struct ValidatedCall {
   ToolCallRequest request;
-  const ToolSpec* spec;  // nullptr for a dynamic tool.
+  const ToolSpec* spec{nullptr};
   const DynamicEntry* dynamic{nullptr};
-  std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, CodemodeArgs> args;
-  std::string resolved_path{};  // File tools: workspace-absolute target.
-  // File tools: identity of the regular target observed during Authorize.
-  // Executors compare it with the opened descriptor before reading/writing.
+  ValidatedArgs args{ReadArgs{}};
+  std::string resolved_path{};
   std::optional<FileIdentity> authorized_identity{};
 };
-
-// ---- Executors (Execute stage) ----------------------------------------------
 
 ToolOutcome OkOutcome(const ToolCallRequest& request, std::string content) {
   return ToolOutcome{.tool_call_id = request.id,
@@ -1089,17 +1233,14 @@ ToolOutcome OkOutcome(const ToolCallRequest& request, std::string content) {
 
 ToolOutcome FailOutcome(const ToolCallRequest& request, pike::Error error,
                         std::string detail = {}) {
-  ToolOutcome outcome{.tool_call_id = request.id,
-                      .name = request.name,
-                      .success = false,
-                      .content = std::move(detail),
-                      .error = std::move(error)};
-  return outcome;
+  return ToolOutcome{.tool_call_id = request.id,
+                     .name = request.name,
+                     .success = false,
+                     .content = std::move(detail),
+                     .error = std::move(error)};
 }
 
 std::string SelectReadLines(const std::string& data, const ReadArgs& args) {
-  // Locate line boundaries: line i starts at offsets[i]; a line's slice runs
-  // up to and including its terminating newline when one exists.
   std::vector<std::size_t> starts;
   starts.push_back(0);
   for (std::size_t i = 0; i < data.size(); ++i) {
@@ -1108,7 +1249,7 @@ std::string SelectReadLines(const std::string& data, const ReadArgs& args) {
     }
   }
 
-  const std::size_t first = args.offset.value_or(1);  // 1-based.
+  const std::size_t first = args.offset.value_or(1);
   std::string selected;
   if (first <= starts.size()) {
     std::size_t count = starts.size() - first + 1;
@@ -1116,8 +1257,6 @@ std::string SelectReadLines(const std::string& data, const ReadArgs& args) {
       count = std::min(count, static_cast<std::size_t>(*args.limit));
     }
     const std::size_t begin = starts[first - 1];
-    // End just past the last selected line's newline, or at EOF when the
-    // file has no trailing newline.
     const std::size_t last_line = first - 1 + (count - 1);
     const std::size_t newline = data.find('\n', starts[last_line]);
     const std::size_t end =
@@ -1127,6 +1266,41 @@ std::string SelectReadLines(const std::string& data, const ReadArgs& args) {
   return selected;
 }
 
+ToolOutcome FormatReadOutcome(const ToolCallRequest& request,
+                              const ReadArgs& args, const std::string& data) {
+  const auto bytes = std::span<const std::uint8_t>{
+      reinterpret_cast<const std::uint8_t*>(data.data()), data.size()};
+  if (const auto mime = detail::DetectSupportedImageMimeType(bytes);
+      mime.has_value()) {
+    const auto dims = detail::ParseImageDimensions(bytes, *mime);
+    const std::string b64 = detail::Base64Encode(bytes);
+    const std::string note =
+        detail::FormatImageReadNote(*mime, dims, data.size(), true);
+
+    ToolOutcome outcome = OkOutcome(request, note);
+    outcome.content_blocks.push_back(pike::ai::TextBlock{.text = note});
+    outcome.content_blocks.push_back(
+        pike::ai::ImageBlock{.data = b64, .mime_type = *mime});
+
+    std::string structured = "{\"type\":\"image\",\"data\":";
+    AppendJsonEscaped(structured, b64);
+    structured += ",\"mimeType\":";
+    AppendJsonEscaped(structured, *mime);
+    structured += ",\"note\":";
+    AppendJsonEscaped(structured, note);
+    structured.push_back('}');
+    outcome.structured_json = std::move(structured);
+    return outcome;
+  }
+
+  std::string selected = SelectReadLines(data, args);
+  std::string structured;
+  AppendJsonEscaped(structured, selected);
+  ToolOutcome outcome = OkOutcome(request, std::move(selected));
+  outcome.structured_json = std::move(structured);
+  return outcome;
+}
+
 ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
                         const std::string& resolved, std::size_t max_read_bytes,
                         std::optional<FileIdentity> authorized_identity) {
@@ -1134,14 +1308,9 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
   if (!snapshot.has_value()) {
     return FailOutcome(request, std::move(snapshot.error()));
   }
-  return OkOutcome(request, SelectReadLines(snapshot->data, args));
+  return FormatReadOutcome(request, args, snapshot->data);
 }
 
-// Stage 4 for one read-only group: every read is opened and advanced through
-// reactor-scheduled chunk reads before the group completes, so operations
-// overlap on the single reactor thread without blocking it. The large read in
-// tests deliberately finishes after a tiny read requested later, proving the
-// group is genuinely in flight together rather than a sequential loop.
 struct ReadTask {
   const ValidatedCall* call{nullptr};
   std::size_t outcome_index{0};
@@ -1157,17 +1326,21 @@ struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
   static constexpr std::size_t kReadChunkBytes = std::size_t{16} * 1024;
 
   pike::EventLoop& loop;
+  pike::ProcDriver& procs;
   const ToolPipeline::Config& config;
   std::vector<ToolOutcome>& outcomes;
   std::function<void()> on_done{};
   std::vector<std::shared_ptr<ReadTask>> tasks{};
+  std::vector<std::function<void()>> search_cancels{};
   std::size_t remaining{0};
   bool finished{false};
 
-  ReadGroupState(pike::EventLoop& loop_ref, const ToolPipeline::Config& cfg,
+  ReadGroupState(pike::EventLoop& loop_ref, pike::ProcDriver& procs_ref,
+                 const ToolPipeline::Config& cfg,
                  std::vector<ToolOutcome>& outcomes_ref,
                  std::function<void()> done_cb)
       : loop(loop_ref),
+        procs(procs_ref),
         config(cfg),
         outcomes(outcomes_ref),
         on_done(std::move(done_cb)) {}
@@ -1199,6 +1372,13 @@ struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
     }
   }
 
+  void CompleteOne() {
+    if (remaining > 0) {
+      --remaining;
+    }
+    MaybeFinishGroup();
+  }
+
   void Finish(const std::shared_ptr<ReadTask>& task) {
     if (task->done) {
       return;
@@ -1224,13 +1404,10 @@ struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
                                           "' exceeds the readable size limit"));
     } else {
       outcomes[task->outcome_index] =
-          OkOutcome(call.request, SelectReadLines(task->data, args));
+          FormatReadOutcome(call.request, args, task->data);
     }
     Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
-    if (remaining > 0) {
-      --remaining;
-    }
-    MaybeFinishGroup();
+    CompleteOne();
   }
 
   void CancelAll() {
@@ -1238,6 +1415,13 @@ struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
       return;
     }
     finished = true;
+    for (auto& cancel_fn : search_cancels) {
+      if (cancel_fn) {
+        auto fn = std::move(cancel_fn);
+        fn();
+      }
+    }
+    search_cancels.clear();
     for (const auto& task : tasks) {
       if (task->done) {
         continue;
@@ -1316,7 +1500,8 @@ struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
 };
 
 std::function<void()> StartReadGroup(
-    pike::EventLoop& loop, const ToolPipeline::Config& config,
+    pike::EventLoop& loop, pike::ProcDriver& procs,
+    const ToolPipeline::Config& config,
     const std::vector<std::optional<ValidatedCall>>& validated,
     std::span<const std::size_t> indices, std::vector<ToolOutcome>& outcomes,
     std::function<void()> on_done) {
@@ -1327,9 +1512,8 @@ std::function<void()> StartReadGroup(
     return {};
   }
 
-  auto state = std::make_shared<ReadGroupState>(loop, config, outcomes,
+  auto state = std::make_shared<ReadGroupState>(loop, procs, config, outcomes,
                                                 std::move(on_done));
-  state->tasks.reserve(indices.size());
   for (const std::size_t index : indices) {
     if (validated[index].has_value()) {
       ++state->remaining;
@@ -1345,21 +1529,95 @@ std::function<void()> StartReadGroup(
     if (!slot.has_value()) {
       continue;
     }
-    auto task = std::make_shared<ReadTask>();
-    task->call = &*slot;
-    task->outcome_index = index;
-    state->tasks.push_back(task);
-    const ReadArgs& args = std::get<ReadArgs>(task->call->args);
-    state->Notify(task->call->request, ToolPipeline::ExecutionPhase::kStarted);
-    const pike::Result<int> opened = OpenRegularFile(
-        task->call->resolved_path, args.path, task->call->authorized_identity);
-    if (!opened.has_value()) {
-      task->error = opened.error();
-      state->Finish(task);
-      continue;
+    const ValidatedCall& call = *slot;
+    if (call.spec->kind == ToolKind::kRead) {
+      auto task = std::make_shared<ReadTask>();
+      task->call = &call;
+      task->outcome_index = index;
+      state->tasks.push_back(task);
+      const ReadArgs& args = std::get<ReadArgs>(call.args);
+      state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+      const pike::Result<int> opened = OpenRegularFile(
+          call.resolved_path, args.path, call.authorized_identity);
+      if (!opened.has_value()) {
+        task->error = opened.error();
+        state->Finish(task);
+        continue;
+      }
+      task->fd = *opened;
+      state->ScheduleNext(task);
+    } else if (call.spec->kind == ToolKind::kLs) {
+      state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+      const auto& args = std::get<detail::LsParams>(call.args);
+      auto res = detail::ExecuteLs(call.resolved_path, args.limit);
+      outcomes[index] = res.has_value()
+                            ? OkOutcome(call.request, std::move(*res))
+                            : FailOutcome(call.request, std::move(res.error()));
+      state->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+      state->CompleteOne();
+    } else if (call.spec->kind == ToolKind::kGrep) {
+      state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+      const auto& args = std::get<detail::GrepParams>(call.args);
+      auto done_flag = std::make_shared<bool>(false);
+      detail::SearchOpHandle op = detail::StartGrep(
+          loop, procs, args, call.resolved_path,
+          [state, index, req = call.request,
+           done_flag](pike::Result<std::string> res) {
+            if (*done_flag || state->finished) {
+              return;
+            }
+            *done_flag = true;
+            state->outcomes[index] =
+                res.has_value() ? OkOutcome(req, std::move(*res))
+                                : FailOutcome(req, std::move(res.error()));
+            state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
+            state->CompleteOne();
+          });
+      if (!*done_flag) {
+        state->search_cancels.push_back(
+            [state, index, req = call.request, done_flag,
+             cancel = std::move(op.cancel)]() mutable {
+              if (*done_flag) return;
+              *done_flag = true;
+              if (cancel) cancel();
+              state->outcomes[index] =
+                  FailOutcome(req, pike::MakeError(pike::ErrorCode::kCancelled,
+                                                   "Operation aborted"));
+              state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
+            });
+      }
+    } else if (call.spec->kind == ToolKind::kFind) {
+      state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+      const auto& args = std::get<detail::FindParams>(call.args);
+      auto done_flag = std::make_shared<bool>(false);
+      detail::SearchOpHandle op = detail::StartFind(
+          loop, procs, args, call.resolved_path,
+          [state, index, req = call.request,
+           done_flag](pike::Result<std::string> res) {
+            if (*done_flag || state->finished) {
+              return;
+            }
+            *done_flag = true;
+            state->outcomes[index] =
+                res.has_value() ? OkOutcome(req, std::move(*res))
+                                : FailOutcome(req, std::move(res.error()));
+            state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
+            state->CompleteOne();
+          });
+      if (!*done_flag) {
+        state->search_cancels.push_back(
+            [state, index, req = call.request, done_flag,
+             cancel = std::move(op.cancel)]() mutable {
+              if (*done_flag) return;
+              *done_flag = true;
+              if (cancel) cancel();
+              state->outcomes[index] =
+                  FailOutcome(req, pike::MakeError(pike::ErrorCode::kCancelled,
+                                                   "Operation aborted"));
+              state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
+            });
+      }
     }
-    task->fd = *opened;
-    state->ScheduleNext(task);
   }
 
   return [state]() { state->CancelAll(); };
@@ -1389,8 +1647,6 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
   }
   const std::string& data = snapshot->data;
 
-  // Match every edit against the original content, never against the result of
-  // an earlier edit. Each oldText must match exactly one unique location.
   struct Match {
     std::size_t index{0};
     std::size_t length{0};
@@ -1436,8 +1692,6 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
                             .edit = &edit});
   }
 
-  // Reject overlapping or nested ranges before any write. Sorting by start
-  // makes adjacent range comparisons sufficient.
   std::sort(
       matches.begin(), matches.end(),
       [](const Match& lhs, const Match& rhs) { return lhs.index < rhs.index; });
@@ -1456,7 +1710,6 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
     }
   }
 
-  // Apply from the end so offsets stay valid against the original content.
   std::string updated = data;
   for (auto it = matches.rbegin(); it != matches.rend(); ++it) {
     updated.replace(it->index, it->length, it->edit->new_text);
@@ -1473,9 +1726,41 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
                                 std::to_string(matches.size()) + " edits)");
 }
 
+void ApplyBashSessionEnv(pike::ProcDriver::SpawnConfig& spawn,
+                         const BashSessionEnv& env) {
+  spawn.env_unset = {
+      "PIKE_SESSION_ID",      "PIKE_SESSION_FILE", "PIKE_MODEL",
+      "PIKE_REASONING_LEVEL", "PIKE_PROVIDER",
+  };
+  if (!env.session_id.empty()) {
+    spawn.env_set.emplace_back("PIKE_SESSION_ID", env.session_id);
+  }
+  if (!env.session_file.empty()) {
+    spawn.env_set.emplace_back("PIKE_SESSION_FILE", env.session_file);
+  }
+  if (!env.model.empty()) {
+    spawn.env_set.emplace_back("PIKE_MODEL", env.model);
+  }
+  if (!env.reasoning_level.empty()) {
+    spawn.env_set.emplace_back("PIKE_REASONING_LEVEL", env.reasoning_level);
+  }
+  if (!env.provider.empty()) {
+    spawn.env_set.emplace_back("PIKE_PROVIDER", env.provider);
+  }
+}
+
 ToolOutcome BashOutcome(const ToolCallRequest& request,
                         const pike::ProcDriver::Outcome& final,
-                        pike::EventLoop::Milliseconds timeout) {
+                        pike::EventLoop::Milliseconds timeout,
+                        double wall_time_seconds) {
+  std::string combined = final.stdout_data;
+  if (!final.stderr_data.empty()) {
+    if (!combined.empty() && combined.back() != '\n') {
+      combined += '\n';
+    }
+    combined += final.stderr_data;
+  }
+
   std::string content = "exit_code=" + std::to_string(final.exit_code) + "\n";
   content += final.stdout_data;
   if (!final.stderr_data.empty()) {
@@ -1485,21 +1770,40 @@ ToolOutcome BashOutcome(const ToolCallRequest& request,
     content += "[stderr]\n";
     content += final.stderr_data;
   }
-  if (final.stdout_truncated || final.stderr_truncated) {
+  const bool truncated = final.stdout_truncated || final.stderr_truncated;
+  if (truncated) {
     content += "\n[output truncated]\n";
   }
 
+  auto build_structured = [&](int code) -> std::string {
+    std::string j = "{\"output\":";
+    AppendJsonEscaped(j, combined);
+    j += ",\"truncated\":";
+    j += truncated ? "true" : "false";
+    j += ",\"exit_code\":";
+    j += std::to_string(code);
+    j += ",\"wall_time_seconds\":";
+    j += std::format("{:.1f}", wall_time_seconds);
+    j.push_back('}');
+    return j;
+  };
+
   switch (final.reason) {
-    case pike::ProcDriver::ExitReason::kExited:
+    case pike::ProcDriver::ExitReason::kExited: {
       if (final.exit_code == 0) {
-        return OkOutcome(request, std::move(content));
+        ToolOutcome ok = OkOutcome(request, std::move(content));
+        ok.structured_json = build_structured(0);
+        return ok;
       }
-      return FailOutcome(
-          request,
-          pike::MakeError(pike::ErrorCode::kSubprocessFailed,
-                          "bash: command exited with exit_code=" +
-                              std::to_string(final.exit_code)),
-          std::move(content));
+      ToolOutcome fail =
+          FailOutcome(request,
+                      pike::MakeError(pike::ErrorCode::kSubprocessFailed,
+                                      "bash: command exited with exit_code=" +
+                                          std::to_string(final.exit_code)),
+                      std::move(content));
+      fail.structured_json = build_structured(final.exit_code);
+      return fail;
+    }
     case pike::ProcDriver::ExitReason::kSignaled:
       return FailOutcome(request,
                          pike::MakeError(pike::ErrorCode::kSubprocessFailed,
@@ -1509,15 +1813,12 @@ ToolOutcome BashOutcome(const ToolCallRequest& request,
     case pike::ProcDriver::ExitReason::kTimeout:
       return FailOutcome(
           request,
-          pike::MakeError(pike::ErrorCode::kTimeout,
-                          "bash: command timed out after " +
-                              std::to_string(timeout.count()) + "ms"),
+          pike::MakeError(
+              pike::ErrorCode::kTimeout,
+              std::format("bash: command timed out after {:.3g} seconds",
+                          static_cast<double>(timeout.count()) / 1000.0)),
           std::move(content));
     case pike::ProcDriver::ExitReason::kCancelled:
-      // Interrupted in flight: the call records an aborted result with pi's
-      // "Operation aborted" (pi agent-loop.ts:626) and keeps the partial
-      // output in the content, so no call is left without a result and the
-      // record persists like any other tool outcome (ADR-0007).
       return FailOutcome(
           request,
           pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"),
@@ -1529,46 +1830,240 @@ ToolOutcome BashOutcome(const ToolCallRequest& request,
 
 pike::EventLoop::Milliseconds BashTimeout(const BashArgs& args,
                                           const ToolPipeline::Config& config) {
-  return args.timeout_ms.has_value()
-             ? pike::EventLoop::Milliseconds{static_cast<int64_t>(
-                   *args.timeout_ms)}
-             : config.bash_default_timeout;
+  if (args.timeout_seconds.has_value()) {
+    const auto ms =
+        static_cast<std::int64_t>(std::llround(*args.timeout_seconds * 1000.0));
+    return pike::EventLoop::Milliseconds{std::max<std::int64_t>(1, ms)};
+  }
+  return config.bash_default_timeout;
 }
 
-ToolOutcome ExecuteCodemode(const ToolCallRequest& request,
-                            const CodemodeArgs& args,
-                            const ToolPipeline::Config& config,
-                            CodemodeSandbox& sandbox) {
-  const std::chrono::milliseconds timeout =
-      args.timeout_ms.has_value()
-          ? std::chrono::milliseconds{static_cast<int64_t>(*args.timeout_ms)}
-          : std::chrono::milliseconds{0};
-  auto result = sandbox.Run(args.script, timeout);
-  if (!result.has_value()) {
-    return FailOutcome(request, std::move(result.error()));
-  }
-  // Cap the guest-returned value exactly like bash caps captured output:
-  // keep the head and append a deterministic truncation marker, so the guest
-  // can never hand the provider an unbounded tool result.
-  std::string value = std::move(result->value);
-  if (value.size() > config.codemode_max_output_bytes) {
-    value.resize(config.codemode_max_output_bytes);
-    value += "\n[output truncated]\n";
-  }
-  return OkOutcome(request, std::move(value));
+std::string ImageExtensionForMime(std::string_view mime) {
+  if (mime == "image/png") return ".png";
+  if (mime == "image/jpeg") return ".jpg";
+  if (mime == "image/gif") return ".gif";
+  if (mime == "image/webp") return ".webp";
+  return ".bin";
 }
 
-CodemodeHostOutcome ToHostOutcome(ToolOutcome outcome) {
-  return CodemodeHostOutcome{.success = outcome.success,
-                             .content = std::move(outcome.content),
-                             .error = std::move(outcome.error)};
+std::string SerializeStoreDeltaJson(const CodemodeStoreWrites& writes) {
+  std::string out = "{\"set\":{";
+  for (std::size_t i = 0; i < writes.set_json.size(); ++i) {
+    if (i > 0) out.push_back(',');
+    AppendJsonEscaped(out, writes.set_json[i].first);
+    out.push_back(':');
+    out += writes.set_json[i].second;
+  }
+  out += "},\"delete\":[";
+  for (std::size_t i = 0; i < writes.deleted_keys.size(); ++i) {
+    if (i > 0) out.push_back(',');
+    AppendJsonEscaped(out, writes.deleted_keys[i]);
+  }
+  out += "]}";
+  return out;
+}
+
+ToolOutcome FormatCodemodeSuccess(const ToolCallRequest& request,
+                                  const CodemodeArgs& args,
+                                  const ToolPipeline::Config& config,
+                                  CodemodeResult&& res, double wall_seconds) {
+  std::vector<CodemodeOutputItem> items = std::move(res.output);
+  if (res.has_value) {
+    items.push_back(CodemodeOutputItem{
+        .kind = CodemodeOutputItem::Kind::kText,
+        .text = std::move(res.value),
+    });
+  }
+
+  std::size_t total_text_items = 0;
+  for (const CodemodeOutputItem& it : items) {
+    if (it.kind == CodemodeOutputItem::Kind::kText) {
+      ++total_text_items;
+    }
+  }
+
+  std::vector<std::string> text_parts;
+  std::vector<std::string> console_lines;
+  std::vector<pike::ai::ImageBlock> images;
+  std::size_t text_idx = 0;
+  for (const CodemodeOutputItem& it : items) {
+    if (it.kind == CodemodeOutputItem::Kind::kImage) {
+      images.push_back(pike::ai::ImageBlock{
+          .data = it.image_data,
+          .mime_type = it.image_mime_type,
+      });
+    } else if (it.kind == CodemodeOutputItem::Kind::kConsole) {
+      console_lines.push_back(it.text);
+    } else {
+      ++text_idx;
+      if (total_text_items > 1) {
+        text_parts.push_back("==> text " + std::to_string(text_idx) + "/" +
+                             std::to_string(total_text_items) + " <==\n" +
+                             it.text);
+      } else {
+        text_parts.push_back(it.text);
+      }
+    }
+  }
+  if (!console_lines.empty()) {
+    std::string block = "<console_output>\n";
+    for (std::size_t i = 0; i < console_lines.size(); ++i) {
+      if (i > 0) block.push_back('\n');
+      block += console_lines[i];
+    }
+    block += "\n</console_output>";
+    text_parts.push_back(std::move(block));
+  }
+
+  std::string combined_text;
+  for (std::size_t i = 0; i < text_parts.size(); ++i) {
+    if (i > 0 && !combined_text.empty() && combined_text.back() != '\n') {
+      combined_text.push_back('\n');
+    }
+    combined_text += text_parts[i];
+  }
+
+  // Apply max_output_tokens budget (pi default 10,000 tokens -> 40,000 chars)
+  // AND config.codemode_max_output_bytes ceiling.
+  const std::size_t max_tokens =
+      args.options.max_output_tokens.value_or(kDefaultCodemodeMaxOutputTokens);
+  const std::size_t token_budget_chars =
+      max_tokens <= (std::numeric_limits<std::size_t>::max() / kCharsPerToken)
+          ? max_tokens * kCharsPerToken
+          : std::numeric_limits<std::size_t>::max();
+  const std::size_t char_budget =
+      std::min(token_budget_chars, config.codemode_max_output_bytes);
+
+  if (!combined_text.empty() && combined_text.size() > char_budget) {
+    const std::size_t orig_tokens =
+        (combined_text.size() + kCharsPerToken - 1) / kCharsPerToken;
+    const std::size_t line_count =
+        static_cast<std::size_t>(
+            std::count(combined_text.begin(), combined_text.end(), '\n')) +
+        1;
+    const std::size_t head_chars = char_budget / 2;
+    const std::size_t tail_chars = char_budget - head_chars;
+    const std::size_t removed_chars =
+        combined_text.size() - head_chars - tail_chars;
+    const std::size_t removed_tokens =
+        (removed_chars + kCharsPerToken - 1) / kCharsPerToken;
+    const std::string head = combined_text.substr(0, head_chars);
+    const std::string tail =
+        tail_chars > 0 ? combined_text.substr(combined_text.size() - tail_chars)
+                       : std::string{};
+    const auto spilled =
+        detail::WriteTempOutputFile("pike-codemode", ".txt", combined_text);
+    std::string truncated =
+        "Warning: truncated output (original token count: " +
+        std::to_string(orig_tokens) +
+        ")\nTotal output lines: " + std::to_string(line_count) + "\n\n" + head +
+        "..." + std::to_string(removed_tokens) + " tokens truncated..." + tail;
+    if (spilled.has_value()) {
+      truncated += "\n\n[Full output: " + *spilled +
+                   " (read with offset/limit)]\n[output truncated]\n";
+    } else {
+      truncated += "\n\n[output truncated]\n";
+    }
+    combined_text = std::move(truncated);
+  }
+
+  const std::string header = std::format(
+      "Script completed\nWall time {:.1f} seconds\nOutput:\n", wall_seconds);
+  std::string full_text = header + combined_text;
+
+  ToolOutcome outcome = OkOutcome(request, {});
+  if (!images.empty()) {
+    outcome.content_blocks.push_back(pike::ai::TextBlock{.text = full_text});
+    for (const pike::ai::ImageBlock& img : images) {
+      std::string label;
+      const auto decoded = detail::Base64Decode(img.data);
+      if (decoded.has_value()) {
+        const std::string ext = ImageExtensionForMime(img.mime_type);
+        const auto saved =
+            detail::WriteTempOutputFile("pike-codemode", ext, *decoded);
+        const std::string kind =
+            img.mime_type + ", " + detail::FormatSize(decoded->size());
+        if (saved.has_value()) {
+          label = "[Image saved to " + *saved + " (" + kind + ")]";
+        } else {
+          label = "[Image (" + kind +
+                  ") could not be saved: " + saved.error().message + "]";
+        }
+      } else {
+        label = "[Image (" + img.mime_type + ")]";
+      }
+      if (!full_text.empty() && full_text.back() != '\n') {
+        full_text.push_back('\n');
+      }
+      full_text += label;
+      outcome.content_blocks.push_back(pike::ai::TextBlock{.text = label});
+      outcome.content_blocks.push_back(img);
+    }
+  }
+  outcome.content = std::move(full_text);
+  if (!res.store_writes.Empty()) {
+    outcome.codemode_store_delta_json =
+        SerializeStoreDeltaJson(res.store_writes);
+  }
+  return outcome;
+}
+
+CodemodeHostOutcome ToHostOutcome(ToolOutcome outcome, bool prefer_structured) {
+  const bool use_structured =
+      prefer_structured && outcome.structured_json.has_value();
+  return CodemodeHostOutcome{
+      .success = outcome.success,
+      .content = std::move(outcome.content),
+      .structured_json =
+          use_structured ? std::move(*outcome.structured_json) : std::string{},
+      .has_structured_json = use_structured,
+      .error = std::move(outcome.error),
+  };
+}
+
+// Renders a compact tool declaration for Codemode description / ALL_TOOLS /
+// describeTool().
+std::string RenderToolDeclaration(std::string_view name,
+                                  std::string_view description,
+                                  std::string_view parameters_json,
+                                  std::string_view output_summary) {
+  const std::string id = detail::ToCodemodeIdentifier(name);
+  std::string out = "tools." + id + "(args) -> Promise<" +
+                    std::string{output_summary} + ">\n";
+  if (!description.empty()) {
+    out.append(description.data(), description.size());
+    out.push_back('\n');
+  }
+  if (!parameters_json.empty()) {
+    out += "Parameters: ";
+    out.append(parameters_json.data(), parameters_json.size());
+  }
+  return out;
+}
+
+std::string FirstLine(std::string_view text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
+                           text.front() == '\r' || text.front() == '\n')) {
+    text.remove_prefix(1);
+  }
+  const std::size_t nl = text.find('\n');
+  std::string_view line =
+      nl == std::string_view::npos ? text : text.substr(0, nl);
+  if (!line.empty() && line.back() == '\r') {
+    line.remove_suffix(1);
+  }
+  return std::string{line};
 }
 
 }  // namespace
 
 struct ToolPipeline::Impl {
   Impl(pike::EventLoop& loop_ref, Config cfg)
-      : loop(loop_ref), config(std::move(cfg)), procs(loop_ref) {
+      : loop(loop_ref),
+        config(std::move(cfg)),
+        procs(loop_ref),
+        selection(config.selection),
+        bash_session_env(config.bash_session_env) {
     if (config.workspace_root.empty()) {
       config_error = pike::MakeError(pike::ErrorCode::kInvalidArgument,
                                      "tool pipeline requires a workspace_root");
@@ -1584,6 +2079,12 @@ struct ToolPipeline::Impl {
       }
     }
 
+    if (!config.initial_active_tools.empty()) {
+      SetActiveTools(config.initial_active_tools);
+    } else {
+      RecomputeActiveTools();
+    }
+
     CodemodeSandboxConfig sandbox_config;
     sandbox_config.memory_limit_bytes = config.codemode_memory_limit_bytes;
     sandbox_config.wall_clock_timeout = config.codemode_default_timeout;
@@ -1595,88 +2096,14 @@ struct ToolPipeline::Impl {
         std::make_unique<CodemodeSandbox>(loop, std::move(sandbox_config));
   }
 
-  // Resolve a tool-supplied path against the workspace with POSIX symlink
-  // semantics: existing components are canonicalized through realpath while
-  // '..' still applies to the resolved parent, and a missing tail is appended
-  // lexically. The final canonical path must stay inside the workspace.
-  // Authorize stage.
-  pike::Result<std::string> ResolveInWorkspace(const std::string& path) const {
-    const std::string& root = config.workspace_root;
-    std::string current = path.starts_with('/') ? "/" : root;
-    std::string_view rest = path;
-    if (path.starts_with('/')) {
-      const std::size_t first = path.find_first_not_of('/');
-      rest = first == std::string::npos ? std::string_view{}
-                                        : std::string_view{path}.substr(first);
+  ~Impl() {
+    *alive = false;
+    const auto jobs = host_jobs;
+    for (const auto& job : jobs) {
+      CancelHostJob(job);
     }
-
-    std::vector<std::string> pending;
-    bool missing = false;
-    std::size_t pos = 0;
-    while (pos <= rest.size()) {
-      const std::size_t slash = rest.find('/', pos);
-      const std::size_t end =
-          slash == std::string_view::npos ? rest.size() : slash;
-      const std::string_view component = rest.substr(pos, end - pos);
-      pos = slash == std::string_view::npos ? rest.size() + 1 : slash + 1;
-      if (component.empty() || component == ".") {
-        continue;
-      }
-      if (component == "..") {
-        if (missing) {
-          if (!pending.empty()) {
-            pending.pop_back();
-          } else {
-            current = ParentPath(current);
-          }
-        } else {
-          current = ParentPath(current);
-        }
-        continue;
-      }
-      if (missing) {
-        pending.emplace_back(component);
-        continue;
-      }
-
-      const std::string next = JoinPath(current, component);
-      struct stat st{};
-      if (::lstat(next.c_str(), &st) == 0) {
-        if (S_ISLNK(st.st_mode)) {
-          char resolved[PATH_MAX];
-          if (::realpath(next.c_str(), resolved) == nullptr) {
-            return pike::Fail(
-                pike::ErrorCode::kInvalidArgument,
-                "path '" + path +
-                    "' contains a dangling or unresolvable symlink");
-          }
-          current = resolved;
-        } else {
-          current = next;
-        }
-      } else if (errno == ENOENT) {
-        missing = true;
-        pending.emplace_back(component);
-      } else {
-        return pike::Fail(
-            pike::ErrorCode::kInvalidArgument,
-            "cannot resolve path '" + path + "': " + std::strerror(errno));
-      }
-    }
-
-    for (const std::string& component : pending) {
-      current = JoinPath(current, component);
-    }
-    if (!IsWithinRoot(current, root)) {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "path '" + path + "' escapes the workspace root");
-    }
-    return current;
   }
 
-  // Validate one call: parse arguments and check schema constraints. A
-  // missing required field is reported distinctly from an explicit empty
-  // value; write content may be empty but must be present.
   const DynamicEntry* FindDynamic(std::string_view name) const {
     for (const std::unique_ptr<DynamicEntry>& entry : dynamic_tools) {
       if (entry->schema.name == name) {
@@ -1686,11 +2113,500 @@ struct ToolPipeline::Impl {
     return nullptr;
   }
 
+  DynamicEntry* FindDynamicMutable(std::string_view name) {
+    for (const std::unique_ptr<DynamicEntry>& entry : dynamic_tools) {
+      if (entry->schema.name == name) {
+        return entry.get();
+      }
+    }
+    return nullptr;
+  }
+
+  bool IsExcludedBySelection(std::string_view name) const {
+    for (const std::string& pattern : selection.exclude_tools) {
+      if (detail::MatchesToolPattern(pattern, name)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool HasRegisteredTool(std::string_view name) const {
+    return FindTool(name) != nullptr || FindDynamic(name) != nullptr;
+  }
+
+  void SetActiveTools(std::vector<std::string> names) {
+    active_tools.clear();
+    promoted_tools.clear();
+    std::unordered_set<std::string> seen;
+    for (std::string& name : names) {
+      if (!HasRegisteredTool(name)) {
+        continue;
+      }
+      if (const DynamicEntry* dyn = FindDynamic(name);
+          dyn != nullptr && dyn->exposure == ToolExposure::kHidden) {
+        continue;
+      }
+      if (seen.insert(name).second) {
+        active_tools.push_back(std::move(name));
+      }
+    }
+  }
+
+  void SyncPromotedTools(std::span<const std::string> names) {
+    std::unordered_set<std::string> desired(names.begin(), names.end());
+    active_tools.erase(std::remove_if(active_tools.begin(), active_tools.end(),
+                                      [&](const std::string& name) {
+                                        return promoted_tools.contains(name) &&
+                                               !desired.contains(name);
+                                      }),
+                       active_tools.end());
+    std::unordered_set<std::string> next_promoted;
+    for (const std::string& name : promoted_tools) {
+      if (desired.contains(name)) {
+        next_promoted.insert(name);
+      }
+    }
+    std::unordered_set<std::string> existing(active_tools.begin(),
+                                             active_tools.end());
+    for (const std::string& name : names) {
+      if (existing.contains(name)) {
+        continue;
+      }
+      if (FindTool(name) != nullptr) {
+        active_tools.push_back(name);
+        existing.insert(name);
+        next_promoted.insert(name);
+      } else if (const DynamicEntry* dyn = FindDynamic(name);
+                 dyn != nullptr && dyn->exposure != ToolExposure::kHidden) {
+        active_tools.push_back(name);
+        existing.insert(name);
+        next_promoted.insert(name);
+      }
+    }
+    promoted_tools = std::move(next_promoted);
+  }
+
+  std::vector<pike::ai::ToolSchema> ActivateTools(
+      std::span<const std::string> names) {
+    std::vector<pike::ai::ToolSchema> added;
+    std::unordered_set<std::string> existing(active_tools.begin(),
+                                             active_tools.end());
+    for (const std::string& name : names) {
+      if (existing.contains(name)) {
+        continue;
+      }
+      if (const ToolSpec* spec = FindTool(name)) {
+        active_tools.push_back(name);
+        existing.insert(name);
+        added.push_back(pike::ai::ToolSchema{
+            .name = std::string{spec->name},
+            .description = std::string{spec->description},
+            .parameters_json = std::string{spec->parameters_schema},
+        });
+      } else if (const DynamicEntry* dyn = FindDynamic(name)) {
+        if (dyn->exposure == ToolExposure::kHidden) {
+          continue;
+        }
+        active_tools.push_back(name);
+        existing.insert(name);
+        added.push_back(dyn->schema);
+      }
+    }
+    if (!added.empty() && config.tools_activated_observer) {
+      config.tools_activated_observer(added);
+    }
+    return added;
+  }
+
+  void RecomputeActiveTools() {
+    if (selection.no_tools) {
+      active_tools.clear();
+      return;
+    }
+
+    // 1. Base built-in defaults (`read`, `bash`, `edit`, `write`) or
+    // `settings.json` `defaultTools`.
+    std::vector<std::string> base;
+    if (!selection.no_builtin_tools) {
+      if (selection.settings_default_tools.has_value()) {
+        base = pike::config::ResolveDefaultTools(
+            *selection.settings_default_tools);
+      } else {
+        for (const std::string_view name : kDefaultActiveTools) {
+          base.emplace_back(name);
+        }
+      }
+    }
+
+    // 2. Include direct dynamic (MCP) tools by default.
+    std::vector<std::string> direct_dynamic;
+    for (const std::unique_ptr<DynamicEntry>& entry : dynamic_tools) {
+      if (entry->exposure == ToolExposure::kDirect) {
+        direct_dynamic.push_back(entry->schema.name);
+      }
+    }
+
+    std::vector<std::string> result;
+    if (selection.cli_tools.has_value() && !selection.cli_tools->empty()) {
+      const auto& cli = *selection.cli_tools;
+      const bool all_modifiers = std::all_of(
+          cli.begin(), cli.end(),
+          [](const std::string& e) { return pike::config::IsToolModifier(e); });
+      if (all_modifiers) {
+        result = base;
+        for (const std::string& d : direct_dynamic) {
+          result.push_back(d);
+        }
+        result = pike::config::ApplyToolModifiers(result, cli);
+      } else {
+        // Allowlist with `*` glob support. Keeps direct MCP tools unless an
+        // entry starts with `mcp__` (matching pi's --tools help contract).
+        const bool mentions_mcp = std::any_of(
+            cli.begin(), cli.end(),
+            [](const std::string& e) { return e.starts_with("mcp__"); });
+        auto matches_any = [&](std::string_view candidate) {
+          for (const std::string& entry : cli) {
+            if (!pike::config::IsToolModifier(entry) &&
+                detail::MatchesToolPattern(entry, candidate)) {
+              return true;
+            }
+          }
+          return false;
+        };
+        for (const ToolSpec& spec : kToolSpecs) {
+          if (selection.no_builtin_tools && IsCoreBuiltinToolName(spec.name)) {
+            continue;
+          }
+          if (matches_any(spec.name)) {
+            result.emplace_back(spec.name);
+          }
+        }
+        for (const std::unique_ptr<DynamicEntry>& entry : dynamic_tools) {
+          if (entry->exposure == ToolExposure::kHidden) {
+            continue;
+          }
+          if (matches_any(entry->schema.name)) {
+            result.push_back(entry->schema.name);
+          } else if (!mentions_mcp &&
+                     entry->exposure == ToolExposure::kDirect &&
+                     IsMcpToolName(entry->schema.name)) {
+            result.push_back(entry->schema.name);
+          }
+        }
+        result = pike::config::ApplyToolModifiers(result, cli);
+      }
+    } else {
+      result = std::move(base);
+      for (const std::string& d : direct_dynamic) {
+        result.push_back(d);
+      }
+    }
+
+    // 3. Apply `--exclude-tools` denylist across all tools.
+    result.erase(std::remove_if(result.begin(), result.end(),
+                                [this](const std::string& name) {
+                                  return IsExcludedBySelection(name);
+                                }),
+                 result.end());
+
+    SetActiveTools(std::move(result));
+  }
+
+  void ApplyMcpAutoActivation(bool has_codemode_mcp, bool has_deferred_mcp,
+                              bool auto_enable_codemode) {
+    if (selection.no_tools) {
+      return;
+    }
+    std::vector<std::string> to_activate;
+    if (has_codemode_mcp && auto_enable_codemode &&
+        !IsExcludedBySelection("codemode")) {
+      to_activate.push_back("codemode");
+    }
+    if (has_deferred_mcp && !IsExcludedBySelection("tool_search")) {
+      to_activate.push_back("tool_search");
+    }
+    if (!to_activate.empty()) {
+      (void)ActivateTools(to_activate);
+    }
+  }
+
+  bool IsActiveTool(std::string_view name) const {
+    return std::any_of(active_tools.begin(), active_tools.end(),
+                       [name](const std::string& n) { return n == name; });
+  }
+
+  std::vector<CodemodeToolDescriptor> BuildCodemodeCallableTools() const {
+    std::vector<CodemodeToolDescriptor> out;
+    for (const ToolSpec& spec : kToolSpecs) {
+      if (spec.exposure == ToolExposure::kModelOnly ||
+          spec.exposure == ToolExposure::kHidden) {
+        continue;
+      }
+      // Core built-in tools are callable from codemode if active (or when
+      // codemode itself runs directly in tests). Keep active built-ins plus
+      // non-hidden dynamic tools callable; if no built-ins are active due to
+      // --no-builtin-tools, omit them.
+      if (selection.no_builtin_tools && IsCoreBuiltinToolName(spec.name)) {
+        continue;
+      }
+      if (IsExcludedBySelection(spec.name)) {
+        continue;
+      }
+      const std::string id = detail::ToCodemodeIdentifier(spec.name);
+      out.push_back(CodemodeToolDescriptor{
+          .name = std::string{spec.name},
+          .js_name = id,
+          .description = std::string{spec.description},
+          .declaration = RenderToolDeclaration(spec.name, spec.description,
+                                               spec.parameters_schema,
+                                               spec.output_summary),
+          .parameters_json = std::string{spec.parameters_schema},
+          .has_output_schema = spec.has_output_schema,
+      });
+    }
+    for (const std::unique_ptr<DynamicEntry>& entry : dynamic_tools) {
+      if (entry->exposure == ToolExposure::kHidden ||
+          entry->exposure == ToolExposure::kModelOnly) {
+        continue;
+      }
+      if (IsExcludedBySelection(entry->schema.name)) {
+        continue;
+      }
+      const std::string id = detail::ToCodemodeIdentifier(entry->schema.name);
+      const std::string output_summary =
+          entry->output_schema_json.has_value() ? "object" : "a string";
+      CodemodeToolDescriptor desc{
+          .name = entry->schema.name,
+          .js_name = id,
+          .description = entry->schema.description,
+          .declaration = RenderToolDeclaration(
+              entry->schema.name, entry->schema.description,
+              entry->schema.parameters_json, output_summary),
+          .parameters_json = entry->schema.parameters_json,
+          .has_output_schema = entry->output_schema_json.has_value(),
+      };
+      if (entry->tool_namespace.has_value()) {
+        desc.namespace_name = entry->tool_namespace->name;
+        desc.namespace_description = entry->tool_namespace->description;
+        desc.namespace_instructions = entry->tool_namespace->instructions;
+        desc.namespace_aliases = entry->tool_namespace->aliases;
+      }
+      out.push_back(std::move(desc));
+    }
+    return out;
+  }
+
+  std::string BuildCodemodeDescription(
+      const std::vector<CodemodeToolDescriptor>& callable,
+      bool mode_only) const {
+    std::string desc =
+        "Run JavaScript that calls other tools. The input is raw JavaScript "
+        "(not JSON, no code fence), run as an async function body in a QuickJS "
+        "sandbox: top-level `await` and `return` work. No Node, file system, "
+        "network, or timers.\n"
+        "- `await tools.<name>({ ...args })` resolves to a string, or an "
+        "object if the tool's declaration says so, and rejects with an Error "
+        "on failure.\n"
+        "- Optional first line: `// @options: {\"max_output_tokens\": 10000, "
+        "\"timeout_ms\": 60000}`\n\n"
+        "Globals:\n"
+        "- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, "
+        "and top-level `return` add output; `exit()` ends the script.\n"
+        "- `store(key, value)` and `load(key)` keep JSON values across "
+        "codemode calls.\n"
+        "- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, "
+        "`await describeTool(name)`, `await describeNamespace(name)`: find "
+        "unlisted tools, such as MCP tools.";
+    if (codemode_model_bridge.has_value()) {
+      desc += "\n- `models`: classifiers and image generation.";
+    }
+
+    struct CatalogEntry {
+      std::string name{};
+      std::string section{};
+      std::size_t cost{0};
+    };
+    struct CatalogGroup {
+      std::string ns_name{};
+      std::string ns_desc{};
+      std::vector<CatalogEntry> entries{};
+    };
+
+    std::map<std::string, CatalogGroup> groups;
+    for (const CodemodeToolDescriptor& tool : callable) {
+      // Determine exposure of this callable tool.
+      ToolExposure exp = ToolExposure::kDirect;
+      if (const ToolSpec* spec = FindTool(tool.name)) {
+        exp = spec->exposure;
+      } else if (const DynamicEntry* dyn = FindDynamic(tool.name)) {
+        exp = dyn->exposure;
+      }
+      // In `on` mode, active direct tools are already declared at top level.
+      if (!mode_only && exp == ToolExposure::kDirect &&
+          IsActiveTool(tool.name)) {
+        continue;
+      }
+      // `codemode` and `deferred` MCP tools stay out of the inline description
+      // (found via searchTools()), keeping the description stable.
+      if (exp == ToolExposure::kCodemode || exp == ToolExposure::kDeferred) {
+        continue;
+      }
+      const std::string heading =
+          tool.js_name == tool.name
+              ? ("### `" + tool.js_name + "`")
+              : ("### `" + tool.js_name + "` (`" + tool.name + "`)");
+      std::string section = heading + "\n" + tool.declaration;
+      const std::size_t cost =
+          (section.size() + kCharsPerToken - 1) / kCharsPerToken;
+      const std::string key = tool.namespace_name.empty()
+                                  ? std::string{}
+                                  : ("ns:" + tool.namespace_name);
+      auto& grp = groups[key];
+      grp.ns_name = tool.namespace_name;
+      grp.ns_desc = tool.namespace_description;
+      grp.entries.push_back(CatalogEntry{
+          .name = tool.name, .section = std::move(section), .cost = cost});
+    }
+
+    if (groups.empty()) {
+      return desc;
+    }
+
+    // Round-robin cheapest-first selection within inlineBudget (pi's
+    // selectCatalog).
+    std::vector<CatalogGroup*> ordered;
+    ordered.reserve(groups.size());
+    for (auto& [k, grp] : groups) {
+      (void)k;
+      ordered.push_back(&grp);
+    }
+
+    std::vector<std::deque<const CatalogEntry*>> queues;
+    queues.reserve(ordered.size());
+    for (const CatalogGroup* grp : ordered) {
+      std::vector<const CatalogEntry*> sorted;
+      for (const CatalogEntry& e : grp->entries) {
+        sorted.push_back(&e);
+      }
+      std::sort(sorted.begin(), sorted.end(),
+                [](const CatalogEntry* a, const CatalogEntry* b) {
+                  return a->cost < b->cost;
+                });
+      queues.emplace_back(sorted.begin(), sorted.end());
+    }
+
+    std::unordered_set<std::string> shown;
+    std::size_t remaining = selection.codemode_inline_budget;
+    bool progress = true;
+    while (progress) {
+      progress = false;
+      for (auto& q : queues) {
+        if (q.empty()) continue;
+        if (q.front()->cost > remaining) {
+          q.clear();
+          continue;
+        }
+        remaining -= q.front()->cost;
+        shown.insert(q.front()->name);
+        q.pop_front();
+        progress = true;
+      }
+    }
+
+    desc += "\n\nNested tools:";
+    for (const CatalogGroup* grp : ordered) {
+      std::size_t visible_count = 0;
+      for (const CatalogEntry& e : grp->entries) {
+        if (shown.contains(e.name)) ++visible_count;
+      }
+      if (!grp->ns_name.empty()) {
+        std::string listing;
+        if (visible_count == 0) {
+          listing = " (tools not listed)";
+        } else if (visible_count < grp->entries.size()) {
+          listing = " (some tools not listed)";
+        }
+        desc += "\n\n## " + grp->ns_name + listing;
+        if (!grp->ns_desc.empty()) {
+          desc += "\n" + grp->ns_desc;
+        }
+      }
+      for (const CatalogEntry& e : grp->entries) {
+        if (shown.contains(e.name)) {
+          desc += "\n\n" + e.section;
+        }
+      }
+    }
+    return desc;
+  }
+
+  std::vector<pike::ai::ToolSchema> ToolSchemas() const {
+    const bool codemode_active = IsActiveTool("codemode");
+    const bool mode_only = codemode_active && selection.codemode_mode == "only";
+    std::vector<CodemodeToolDescriptor> callable;
+    if (codemode_active) {
+      callable = BuildCodemodeCallableTools();
+    }
+
+    std::vector<pike::ai::ToolSchema> schemas;
+    schemas.reserve(active_tools.size());
+    for (const std::string& name : active_tools) {
+      if (const ToolSpec* spec = FindTool(name)) {
+        if (spec->kind == ToolKind::kCodemode) {
+          schemas.push_back(pike::ai::ToolSchema{
+              .name = std::string{spec->name},
+              .description = BuildCodemodeDescription(callable, mode_only),
+              .parameters_json = std::string{spec->parameters_schema},
+          });
+          continue;
+        }
+        if (mode_only && spec->exposure == ToolExposure::kDirect) {
+          continue;  // Hidden from top-level declarations in `only` mode.
+        }
+        std::string description{spec->description};
+        if (codemode_active && spec->exposure == ToolExposure::kDirect) {
+          description += "\n\nCodemode: `tools." +
+                         detail::ToCodemodeIdentifier(spec->name) +
+                         "(args)` resolves to " +
+                         std::string{spec->output_summary} + ".";
+        }
+        schemas.push_back(pike::ai::ToolSchema{
+            .name = std::string{spec->name},
+            .description = std::move(description),
+            .parameters_json = std::string{spec->parameters_schema},
+        });
+      } else if (const DynamicEntry* dyn = FindDynamic(name)) {
+        if (dyn->exposure == ToolExposure::kHidden) {
+          continue;
+        }
+        if (mode_only && dyn->exposure == ToolExposure::kDirect) {
+          continue;
+        }
+        pike::ai::ToolSchema schema = dyn->schema;
+        if (codemode_active && dyn->exposure == ToolExposure::kDirect) {
+          schema.description +=
+              "\n\nCodemode: `tools." +
+              detail::ToCodemodeIdentifier(schema.name) +
+              "(args)` resolves to " +
+              (dyn->output_schema_json.has_value() ? std::string{"an object"}
+                                                   : std::string{"a string"}) +
+              ".";
+        }
+        schemas.push_back(std::move(schema));
+      }
+    }
+    return schemas;
+  }
+
+  // ---- Stage 1: Validate ----
+
   static pike::Result<ValidatedCall> ValidateDynamic(
       const ToolCallRequest& call, const DynamicEntry* dynamic) {
-    // Stage 1 for dynamic tools: arguments must be a JSON object. The
-    // per-tool schema is the remote server's business (MCP tools/call
-    // validates it), but a non-object payload is already invalid here.
+    if (dynamic->exposure == ToolExposure::kHidden) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "tool '" + call.name + "' is hidden");
+    }
     const std::string empty_object = "{}";
     const std::string_view arguments = call.arguments.empty()
                                            ? std::string_view{empty_object}
@@ -1777,34 +2693,157 @@ struct ToolPipeline::Impl {
       return pike::Fail(pike::ErrorCode::kToolValidationFailed,
                         "bash: command must be a non-empty string");
     }
-    if (wire.timeout_ms.has_value() && *wire.timeout_ms == 0) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "bash: timeout_ms must be >= 1");
+    if (wire.timeout.has_value()) {
+      const double secs = *wire.timeout;
+      if (!std::isfinite(secs) || secs <= 0.0) {
+        return pike::Fail(
+            pike::ErrorCode::kToolValidationFailed,
+            "bash: timeout must be a finite positive number of seconds");
+      }
+      if (secs * 1000.0 > static_cast<double>(kMaxTimeoutMs)) {
+        return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                          "bash: timeout exceeds maximum supported duration");
+      }
     }
     return BashArgs{.command = std::move(*wire.command),
-                    .timeout_ms = wire.timeout_ms};
+                    .timeout_seconds = wire.timeout};
+  }
+
+  static pike::Result<detail::GrepParams> ValidateGrep(
+      const ToolCallRequest& call) {
+    PIKE_ASSIGN_OR_RETURN(
+        auto wire, (ParseArguments<GrepWire>(call.name, call.arguments)));
+    if (!wire.pattern.has_value()) {
+      return std::unexpected(MissingRequired(call.name, "pattern"));
+    }
+    if (wire.pattern->empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "grep: pattern must be a non-empty string");
+    }
+    if (wire.limit.has_value() && *wire.limit == 0) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "grep: limit must be >= 1");
+    }
+    return detail::GrepParams{
+        .pattern = std::move(*wire.pattern),
+        .path = std::move(wire.path),
+        .glob = std::move(wire.glob),
+        .ignore_case = wire.ignoreCase.value_or(false),
+        .literal = wire.literal.value_or(false),
+        .context = wire.context.value_or(0),
+        .limit = wire.limit.value_or(detail::kDefaultGrepLimit),
+    };
+  }
+
+  static pike::Result<detail::FindParams> ValidateFind(
+      const ToolCallRequest& call) {
+    PIKE_ASSIGN_OR_RETURN(
+        auto wire, (ParseArguments<FindWire>(call.name, call.arguments)));
+    if (!wire.pattern.has_value()) {
+      return std::unexpected(MissingRequired(call.name, "pattern"));
+    }
+    if (wire.pattern->empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "find: pattern must be a non-empty string");
+    }
+    if (wire.limit.has_value() && *wire.limit == 0) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "find: limit must be >= 1");
+    }
+    return detail::FindParams{
+        .pattern = std::move(*wire.pattern),
+        .path = std::move(wire.path),
+        .limit = wire.limit.value_or(detail::kDefaultFindLimit),
+    };
+  }
+
+  static pike::Result<detail::LsParams> ValidateLs(
+      const ToolCallRequest& call) {
+    const std::string_view raw = call.arguments.empty()
+                                     ? std::string_view{"{}"}
+                                     : std::string_view{call.arguments};
+    PIKE_ASSIGN_OR_RETURN(auto wire, (ParseArguments<LsWire>(call.name, raw)));
+    if (wire.limit.has_value() && *wire.limit == 0) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "ls: limit must be >= 1");
+    }
+    return detail::LsParams{
+        .path = std::move(wire.path),
+        .limit = wire.limit.value_or(detail::kDefaultLsLimit),
+    };
+  }
+
+  static pike::Result<ToolSearchArgs> ValidateToolSearch(
+      const ToolCallRequest& call) {
+    PIKE_ASSIGN_OR_RETURN(
+        auto wire, (ParseArguments<ToolSearchWire>(call.name, call.arguments)));
+    if (!wire.query.has_value()) {
+      return std::unexpected(MissingRequired(call.name, "query"));
+    }
+    bool has_non_space = false;
+    for (const char c : *wire.query) {
+      if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+        has_non_space = true;
+        break;
+      }
+    }
+    if (!has_non_space) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "tool_search: query must not be empty");
+    }
+    if (wire.limit.has_value() && *wire.limit == 0) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "tool_search: limit must be a positive integer");
+    }
+    return ToolSearchArgs{
+        .query = std::move(*wire.query),
+        .limit = wire.limit.value_or(detail::kDefaultToolSearchLimit),
+    };
   }
 
   static pike::Result<CodemodeArgs> ValidateCodemode(
       const ToolCallRequest& call) {
-    PIKE_ASSIGN_OR_RETURN(
-        auto wire, (ParseArguments<CodemodeWire>(call.name, call.arguments)));
-    if (!wire.script.has_value()) {
-      return std::unexpected(MissingRequired(call.name, "script"));
+    // Accept either `{"code": "..."}` JSON object OR raw JavaScript source
+    // directly (matching pi's raw JS + grammar-constrained codemode input).
+    // Legacy `{"script": ..., "timeout_ms": ...}` is strictly rejected.
+    std::string_view trimmed = call.arguments;
+    while (!trimmed.empty() &&
+           (trimmed.front() == ' ' || trimmed.front() == '\t' ||
+            trimmed.front() == '\r' || trimmed.front() == '\n')) {
+      trimmed.remove_prefix(1);
     }
-    if (wire.script->empty()) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "codemode: script must be a non-empty string");
+
+    std::string raw_code;
+    if (trimmed.starts_with('{')) {
+      // Try parsing as JSON object first. If it is valid JSON, enforce strict
+      // CodemodeWire schema (`code` only; rejects legacy
+      // `script`/`timeout_ms`).
+      glz::generic probe{};
+      if (!glz::read<glz::opts{.error_on_unknown_keys = false}>(
+              probe, call.arguments) &&
+          probe.is_object()) {
+        PIKE_ASSIGN_OR_RETURN(auto wire, (ParseArguments<CodemodeWire>(
+                                             call.name, call.arguments)));
+        if (!wire.code.has_value()) {
+          return std::unexpected(MissingRequired(call.name, "code"));
+        }
+        raw_code = std::move(*wire.code);
+      } else {
+        // Not a valid JSON object — treat as raw JS block `{ ... }`.
+        raw_code = call.arguments;
+      }
+    } else {
+      raw_code = call.arguments;
     }
-    if (wire.timeout_ms.has_value() && *wire.timeout_ms == 0) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "codemode: timeout_ms must be >= 1");
-    }
-    return CodemodeArgs{.script = std::move(*wire.script),
-                        .timeout_ms = wire.timeout_ms};
+
+    PIKE_ASSIGN_OR_RETURN(ParsedCodemodeSource parsed,
+                          ParseCodemodeSource(raw_code));
+    return CodemodeArgs{.code = std::move(parsed.code),
+                        .options = parsed.options};
   }
 
-  pike::Result<ValidatedCall> Validate(const ToolCallRequest& call) const {
+  pike::Result<ValidatedCall> Validate(const ToolCallRequest& call,
+                                       bool from_codemode = false) const {
     const ToolSpec* spec = FindTool(call.name);
     if (spec == nullptr) {
       const DynamicEntry* dynamic = FindDynamic(call.name);
@@ -1813,6 +2852,11 @@ struct ToolPipeline::Impl {
                           "unknown tool '" + call.name + "'");
       }
       return ValidateDynamic(call, dynamic);
+    }
+    if (from_codemode && spec->exposure == ToolExposure::kModelOnly) {
+      return pike::Fail(
+          pike::ErrorCode::kToolValidationFailed,
+          "codemode: host tools cannot invoke '" + call.name + "'");
     }
     ValidatedCall validated{.request = call, .spec = spec, .args = ReadArgs{}};
     switch (spec->kind) {
@@ -1832,12 +2876,146 @@ struct ToolPipeline::Impl {
         PIKE_ASSIGN_OR_RETURN(validated.args, ValidateBash(call));
         break;
       }
+      case ToolKind::kGrep: {
+        PIKE_ASSIGN_OR_RETURN(validated.args, ValidateGrep(call));
+        break;
+      }
+      case ToolKind::kFind: {
+        PIKE_ASSIGN_OR_RETURN(validated.args, ValidateFind(call));
+        break;
+      }
+      case ToolKind::kLs: {
+        PIKE_ASSIGN_OR_RETURN(validated.args, ValidateLs(call));
+        break;
+      }
+      case ToolKind::kToolSearch: {
+        PIKE_ASSIGN_OR_RETURN(validated.args, ValidateToolSearch(call));
+        break;
+      }
       case ToolKind::kCodemode: {
         PIKE_ASSIGN_OR_RETURN(validated.args, ValidateCodemode(call));
         break;
       }
     }
     return validated;
+  }
+
+  // Stage 2: Authorize (unconfined path resolution against cwd + `~`
+  // expansion; regular-file & inode-identity checks for read/write/edit).
+  pike::Status AuthorizeCall(ValidatedCall& call) const {
+    if (call.spec == nullptr) {
+      return pike::Ok();
+    }
+    switch (call.spec->kind) {
+      case ToolKind::kRead:
+      case ToolKind::kWrite:
+      case ToolKind::kEdit: {
+        const std::string& raw_path =
+            call.spec->kind == ToolKind::kRead
+                ? std::get<ReadArgs>(call.args).path
+                : (call.spec->kind == ToolKind::kWrite
+                       ? std::get<WriteArgs>(call.args).path
+                       : std::get<EditArgs>(call.args).path);
+        PIKE_ASSIGN_OR_RETURN(
+            call.resolved_path,
+            detail::ResolveToolPath(raw_path, config.workspace_root));
+        PIKE_ASSIGN_OR_RETURN(
+            call.authorized_identity,
+            AuthorizeFileTarget(call.resolved_path, raw_path));
+        return pike::Ok();
+      }
+      case ToolKind::kGrep: {
+        const auto& g = std::get<detail::GrepParams>(call.args);
+        const std::string_view p = (g.path.has_value() && !g.path->empty())
+                                       ? std::string_view{*g.path}
+                                       : std::string_view{"."};
+        PIKE_ASSIGN_OR_RETURN(
+            call.resolved_path,
+            detail::ResolveToolPath(p, config.workspace_root));
+        return pike::Ok();
+      }
+      case ToolKind::kFind: {
+        const auto& f = std::get<detail::FindParams>(call.args);
+        const std::string_view p = (f.path.has_value() && !f.path->empty())
+                                       ? std::string_view{*f.path}
+                                       : std::string_view{"."};
+        PIKE_ASSIGN_OR_RETURN(
+            call.resolved_path,
+            detail::ResolveToolPath(p, config.workspace_root));
+        return pike::Ok();
+      }
+      case ToolKind::kLs: {
+        const auto& l = std::get<detail::LsParams>(call.args);
+        const std::string_view p = (l.path.has_value() && !l.path->empty())
+                                       ? std::string_view{*l.path}
+                                       : std::string_view{"."};
+        PIKE_ASSIGN_OR_RETURN(
+            call.resolved_path,
+            detail::ResolveToolPath(p, config.workspace_root));
+        return pike::Ok();
+      }
+      case ToolKind::kBash:
+      case ToolKind::kCodemode:
+      case ToolKind::kToolSearch:
+        return pike::Ok();
+    }
+    return pike::Ok();
+  }
+
+  ToolOutcome ExecuteToolSearch(const ToolCallRequest& request,
+                                const ToolSearchArgs& args) {
+    std::unordered_set<std::string> active_set(active_tools.begin(),
+                                               active_tools.end());
+    std::vector<detail::ToolSearchDocument> docs;
+    std::unordered_map<std::string, std::string> descriptions;
+
+    for (const std::unique_ptr<DynamicEntry>& entry : dynamic_tools) {
+      if ((entry->exposure != ToolExposure::kCodemode &&
+           entry->exposure != ToolExposure::kDeferred) ||
+          active_set.contains(entry->schema.name)) {
+        continue;
+      }
+      if (IsExcludedBySelection(entry->schema.name)) {
+        continue;
+      }
+      std::string_view ns_name;
+      std::string_view ns_desc;
+      std::string_view ns_instr;
+      if (entry->tool_namespace.has_value()) {
+        ns_name = entry->tool_namespace->name;
+        ns_desc = entry->tool_namespace->description;
+        ns_instr = entry->tool_namespace->instructions;
+      }
+      docs.push_back(detail::CreateToolSearchDocument(
+          entry->schema.name, entry->schema.description,
+          entry->schema.parameters_json, ns_name, ns_desc, ns_instr));
+      descriptions.emplace(entry->schema.name, entry->schema.description);
+    }
+
+    const std::vector<detail::ToolSearchMatch> matches = detail::RankToolSearch(
+        args.query, docs, static_cast<std::size_t>(args.limit));
+    if (matches.empty()) {
+      return OkOutcome(request, "No matching tools found.");
+    }
+
+    std::vector<std::string> matched_names;
+    matched_names.reserve(matches.size());
+    for (const auto& m : matches) {
+      matched_names.push_back(m.name);
+    }
+    const std::vector<pike::ai::ToolSchema> activated =
+        ActivateTools(matched_names);
+    for (const pike::ai::ToolSchema& schema : activated) {
+      promoted_tools.insert(schema.name);
+    }
+
+    std::string out = "Loaded " + std::to_string(matches.size()) + " tool" +
+                      (matches.size() == 1 ? "" : "s") +
+                      ". They are available from your next call:";
+    for (const auto& m : matches) {
+      out += "\n- " + m.name + ": " + FirstLine(descriptions[m.name]);
+    }
+    return OkOutcome(request, std::move(out));
   }
 
   ToolOutcome ExecuteLocalSync(const ValidatedCall& call) {
@@ -1858,7 +3036,19 @@ struct ToolPipeline::Impl {
         return ExecuteEdit(call.request, std::get<EditArgs>(call.args),
                            call.resolved_path, config.max_read_bytes,
                            call.authorized_identity);
+      case ToolKind::kLs: {
+        auto res = detail::ExecuteLs(
+            call.resolved_path, std::get<detail::LsParams>(call.args).limit);
+        return res.has_value()
+                   ? OkOutcome(call.request, std::move(*res))
+                   : FailOutcome(call.request, std::move(res.error()));
+      }
+      case ToolKind::kToolSearch:
+        return ExecuteToolSearch(call.request,
+                                 std::get<ToolSearchArgs>(call.args));
       case ToolKind::kBash:
+      case ToolKind::kGrep:
+      case ToolKind::kFind:
       case ToolKind::kCodemode:
         return FailOutcome(
             call.request,
@@ -1869,20 +3059,40 @@ struct ToolPipeline::Impl {
                                                      "unreachable tool kind"));
   }
 
+  ToolOutcome ExecuteCodemode(const ToolCallRequest& request,
+                              const CodemodeArgs& args) {
+    const auto started_at = pike::EventLoop::Now();
+    const std::chrono::milliseconds timeout =
+        args.options.timeout_ms.has_value()
+            ? std::chrono::milliseconds{static_cast<std::int64_t>(
+                  *args.options.timeout_ms)}
+            : std::chrono::milliseconds{0};
+
+    CodemodeRunInput run_input{
+        .script = args.code,
+        .timeout = timeout,
+        .tools = BuildCodemodeCallableTools(),
+        .initial_store_json = codemode_store_json,
+        .models = codemode_model_bridge,
+    };
+    auto result = sandbox->Run(run_input);
+    const double wall_seconds =
+        std::chrono::duration<double>(pike::EventLoop::Now() - started_at)
+            .count();
+    if (!result.has_value()) {
+      return FailOutcome(request, std::move(result.error()));
+    }
+    return FormatCodemodeSuccess(request, args, config, std::move(*result),
+                                 wall_seconds);
+  }
+
   // ---- Codemode host-call scheduling ----
-  //
-  // The Schedule stage keeps mutating and shell tools in one serial lane. A
-  // guest script requests the same tools from inside one Promise.allSettled,
-  // so the bridge reproduces that contract for the calls of a single pump:
-  // host tools start in guest request order, a local file tool waits for every
-  // host call the guest requested before it, and consecutive async calls
-  // (shell and dynamic/MCP tools) overlap under the sandbox's shared budget
-  // and cancel handle.
   struct HostJob {
     ValidatedCall call;
     CodemodeHostCallback complete{};
     CodemodeHostOperation operation{};
-    bool concurrent{false};  // bash and dynamic (MCP) tools overlap.
+    bool concurrent{
+        false};  // bash, grep, find, and dynamic (MCP) tools overlap.
     bool started{false};
     bool cancelled{false};
   };
@@ -1894,8 +3104,6 @@ struct ToolPipeline::Impl {
     }
   }
 
-  // Starts queued jobs in request order. A job that completes synchronously
-  // inside StartHostJob re-enters here; the outer loop picks the work up.
   void DrainHostJobs() {
     if (host_draining) {
       return;
@@ -1922,14 +3130,14 @@ struct ToolPipeline::Impl {
         }
       }
       if (next == nullptr || local_in_flight) {
-        return;  // Nothing queued, or a local tool holds the lane.
+        return;
       }
       if (!next->concurrent && concurrent_in_flight) {
-        return;  // A local tool waits for async calls requested before it.
+        return;
       }
       StartHostJob(next);
       if (!next->concurrent) {
-        return;  // Local file tools run one at a time, in request order.
+        return;
       }
     }
   }
@@ -1940,29 +3148,97 @@ struct ToolPipeline::Impl {
       StartDynamicHostJob(job);
     } else if (job->call.spec->kind == ToolKind::kBash) {
       StartShellJob(job);
+    } else if (job->call.spec->kind == ToolKind::kGrep) {
+      StartGrepHostJob(job);
+    } else if (job->call.spec->kind == ToolKind::kFind) {
+      StartFindHostJob(job);
     } else {
       StartLocalJob(job);
     }
   }
 
-  // Local file tools run through a 0 ms timer so their completion lands during
-  // the nested pump instead of on the guest's C call stack.
   void StartLocalJob(const std::shared_ptr<HostJob>& job) {
+    const bool prefer_structured =
+        job->call.spec != nullptr && job->call.spec->has_output_schema;
+    const std::shared_ptr<bool> is_alive = alive;
     const pike::OpId timer = loop.ScheduleTimerAfter(
-        pike::EventLoop::Milliseconds{0}, [this, job]() {
+        pike::EventLoop::Milliseconds{0},
+        [this, is_alive, job, prefer_structured]() {
+          if (!*is_alive) {
+            return;
+          }
           Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
           ToolOutcome outcome = ExecuteLocalSync(job->call);
           Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
-          FinishHostJob(job, ToHostOutcome(std::move(outcome)));
+          FinishHostJob(job,
+                        ToHostOutcome(std::move(outcome), prefer_structured));
         });
     job->operation = CodemodeHostOperation{
         .op = timer,
-        .cancel = [this, timer] { (void)loop.CancelTimer(timer); },
+        .cancel =
+            [this, is_alive, timer] {
+              if (*is_alive) {
+                (void)loop.CancelTimer(timer);
+              }
+            },
+    };
+  }
+
+  void StartGrepHostJob(const std::shared_ptr<HostJob>& job) {
+    Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
+    const auto& args = std::get<detail::GrepParams>(job->call.args);
+    const std::shared_ptr<bool> is_alive = alive;
+    detail::SearchOpHandle op = detail::StartGrep(
+        loop, procs, args, job->call.resolved_path,
+        [this, is_alive, job](pike::Result<std::string> res) {
+          if (!*is_alive) {
+            return;
+          }
+          Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
+          if (!res.has_value()) {
+            FinishHostJob(job,
+                          CodemodeHostOutcome{.success = false,
+                                              .error = std::move(res.error())});
+            return;
+          }
+          FinishHostJob(job, CodemodeHostOutcome{.success = true,
+                                                 .content = std::move(*res)});
+        });
+    job->operation = CodemodeHostOperation{
+        .op = op.op,
+        .cancel = std::move(op.cancel),
+    };
+  }
+
+  void StartFindHostJob(const std::shared_ptr<HostJob>& job) {
+    Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
+    const auto& args = std::get<detail::FindParams>(job->call.args);
+    const std::shared_ptr<bool> is_alive = alive;
+    detail::SearchOpHandle op = detail::StartFind(
+        loop, procs, args, job->call.resolved_path,
+        [this, is_alive, job](pike::Result<std::string> res) {
+          if (!*is_alive) {
+            return;
+          }
+          Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
+          if (!res.has_value()) {
+            FinishHostJob(job,
+                          CodemodeHostOutcome{.success = false,
+                                              .error = std::move(res.error())});
+            return;
+          }
+          FinishHostJob(job, CodemodeHostOutcome{.success = true,
+                                                 .content = std::move(*res)});
+        });
+    job->operation = CodemodeHostOperation{
+        .op = op.op,
+        .cancel = std::move(op.cancel),
     };
   }
 
   void StartDynamicHostJob(const std::shared_ptr<HostJob>& job) {
-    if (job->call.dynamic == nullptr || !job->call.dynamic->start) {
+    const DynamicEntry* dyn = job->call.dynamic;
+    if (dyn == nullptr || (!dyn->start && !dyn->start_rich)) {
       FinishHostJob(job, CodemodeHostOutcome{
                              .success = false,
                              .content = {},
@@ -1973,9 +3249,52 @@ struct ToolPipeline::Impl {
                          });
       return;
     }
+    const bool prefer_structured = dyn->output_schema_json.has_value();
+    const std::shared_ptr<bool> is_alive = alive;
     Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
-    AsyncToolOp op = job->call.dynamic->start(
-        job->call.request, [this, job](pike::Result<std::string> result) {
+    if (dyn->start_rich) {
+      AsyncToolOp op = dyn->start_rich(
+          job->call.request, [this, is_alive, job, prefer_structured](
+                                 pike::Result<DynamicToolResult> res) {
+            if (!*is_alive) {
+              return;
+            }
+            Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
+            if (!res.has_value()) {
+              FinishHostJob(
+                  job, CodemodeHostOutcome{.success = false,
+                                           .error = std::move(res.error())});
+              return;
+            }
+            const bool use_structured =
+                prefer_structured && res->structured_json.has_value();
+            CodemodeHostOutcome out{
+                .success = !res->is_error,
+                .content = std::move(res->content),
+                .structured_json = use_structured
+                                       ? std::move(*res->structured_json)
+                                       : std::string{},
+                .has_structured_json = use_structured,
+            };
+            if (res->is_error) {
+              out.error = pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                                          out.content);
+            }
+            FinishHostJob(job, std::move(out));
+          });
+      job->operation = CodemodeHostOperation{
+          .op = op.op,
+          .cancel = std::move(op.cancel),
+      };
+      return;
+    }
+
+    AsyncToolOp op = dyn->start(
+        job->call.request,
+        [this, is_alive, job](pike::Result<std::string> result) {
+          if (!*is_alive) {
+            return;
+          }
           Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
           if (!result.has_value()) {
             FinishHostJob(
@@ -1997,15 +3316,22 @@ struct ToolPipeline::Impl {
   void StartShellJob(const std::shared_ptr<HostJob>& job) {
     const BashArgs& args = std::get<BashArgs>(job->call.args);
     const pike::EventLoop::Milliseconds timeout = BashTimeout(args, config);
+    const auto started_at = pike::EventLoop::Now();
+    pike::ProcDriver::SpawnConfig spawn_cfg{
+        .max_output_bytes = config.max_output_bytes,
+        .deadline = started_at + timeout,
+        .working_directory = config.workspace_root,
+    };
+    ApplyBashSessionEnv(spawn_cfg, bash_session_env);
+    const std::shared_ptr<bool> is_alive = alive;
     Notify(job->call.request, ToolPipeline::ExecutionPhase::kStarted);
     auto spawned = procs.Spawn(
-        {"/bin/sh", "-c", args.command},
-        pike::ProcDriver::SpawnConfig{
-            .max_output_bytes = config.max_output_bytes,
-            .deadline = pike::EventLoop::Now() + timeout,
-            .working_directory = config.workspace_root,
-        },
-        [this, job](pike::ProcDriver::Stream stream, std::string_view data) {
+        {"/bin/sh", "-c", args.command}, std::move(spawn_cfg),
+        [this, is_alive, job](pike::ProcDriver::Stream stream,
+                              std::string_view data) {
+          if (!*is_alive) {
+            return;
+          }
           if (config.output_observer) {
             config.output_observer(ToolOutputChunk{
                 .tool_call_id = job->call.request.id,
@@ -2017,11 +3343,19 @@ struct ToolPipeline::Impl {
             });
           }
         },
-        [this, job, timeout](pike::OpId,
-                             const pike::ProcDriver::Outcome& outcome) {
-          ToolOutcome tool = BashOutcome(job->call.request, outcome, timeout);
+        [this, is_alive, job, timeout, started_at](
+            pike::OpId, const pike::ProcDriver::Outcome& outcome) {
+          if (!*is_alive) {
+            return;
+          }
+          const double wall =
+              std::chrono::duration<double>(pike::EventLoop::Now() - started_at)
+                  .count();
+          ToolOutcome tool =
+              BashOutcome(job->call.request, outcome, timeout, wall);
           Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
-          FinishHostJob(job, ToHostOutcome(std::move(tool)));
+          FinishHostJob(job, ToHostOutcome(std::move(tool),
+                                           /*prefer_structured=*/true));
         });
     if (!spawned.has_value()) {
       Notify(job->call.request, ToolPipeline::ExecutionPhase::kFinished);
@@ -2033,16 +3367,20 @@ struct ToolPipeline::Impl {
     }
     job->operation = CodemodeHostOperation{
         .op = *spawned,
-        .cancel = [this, op = *spawned] { (void)procs.Cancel(op); },
+        .cancel =
+            [this, is_alive, op = *spawned] {
+              if (*is_alive) {
+                (void)procs.Cancel(op);
+              }
+            },
     };
   }
 
-  // Reports one finished host job exactly once and advances the queue.
   void FinishHostJob(const std::shared_ptr<HostJob>& job,
                      CodemodeHostOutcome outcome) {
     const auto it = std::find(host_jobs.begin(), host_jobs.end(), job);
     if (it == host_jobs.end() || job->cancelled) {
-      return;  // Cancelled by a run that already gave up on the result.
+      return;
     }
     host_jobs.erase(it);
     CodemodeHostCallback complete = std::move(job->complete);
@@ -2050,13 +3388,10 @@ struct ToolPipeline::Impl {
     DrainHostJobs();
   }
 
-  // Drops a queued or in-flight host job when the sandbox run is abandoned
-  // (deadline, memory limit, or script error). Teardown deliberately does not
-  // start the next queued job: the whole run is unwinding.
   void CancelHostJob(const std::shared_ptr<HostJob>& job) {
     const auto it = std::find(host_jobs.begin(), host_jobs.end(), job);
     if (it == host_jobs.end()) {
-      return;  // Already reported.
+      return;
     }
     job->cancelled = true;
     host_jobs.erase(it);
@@ -2066,12 +3401,6 @@ struct ToolPipeline::Impl {
     }
   }
 
-  // Async host bridge used by the Codemode sandbox. Calls are validated and
-  // authorized eagerly, queued in guest request order, and started by
-  // DrainHostJobs on the reactor; each reports exactly once, possibly after the
-  // sandbox run has already been abandoned. Recursive codemode calls and
-  // dynamically registered tools are rejected: a dynamic handler may pump the
-  // reactor on its own deadline, which the sandbox budget cannot bound.
   CodemodeHostOperation StartHostCall(const CodemodeHostCall& call,
                                       CodemodeHostCallback complete) {
     const auto reject = [&complete](pike::Error error) {
@@ -2086,48 +3415,19 @@ struct ToolPipeline::Impl {
     ToolCallRequest request{.id = "codemode:" + call.name,
                             .name = call.name,
                             .arguments = call.arguments};
-    auto checked = Validate(request);
+    auto checked = Validate(request, /*from_codemode=*/true);
     if (!checked.has_value()) {
       return reject(std::move(checked.error()));
     }
-    if (checked->spec != nullptr &&
-        checked->spec->kind == ToolKind::kCodemode) {
-      return reject(pike::MakeError(
-          pike::ErrorCode::kToolValidationFailed,
-          "codemode: host tools cannot invoke codemode recursively"));
-    }
-
-    if (checked->spec != nullptr && checked->spec->kind != ToolKind::kBash) {
-      std::string path;
-      switch (checked->spec->kind) {
-        case ToolKind::kRead:
-          path = std::get<ReadArgs>(checked->args).path;
-          break;
-        case ToolKind::kWrite:
-          path = std::get<WriteArgs>(checked->args).path;
-          break;
-        case ToolKind::kEdit:
-          path = std::get<EditArgs>(checked->args).path;
-          break;
-        case ToolKind::kBash:
-        case ToolKind::kCodemode:
-          break;
-      }
-      auto resolved = ResolveInWorkspace(path);
-      if (!resolved.has_value()) {
-        return reject(std::move(resolved.error()));
-      }
-      checked->resolved_path = std::move(*resolved);
-      auto identity = AuthorizeFileTarget(checked->resolved_path, path);
-      if (!identity.has_value()) {
-        return reject(std::move(identity.error()));
-      }
-      checked->authorized_identity = std::move(*identity);
+    if (const pike::Status auth = AuthorizeCall(*checked); !auth.has_value()) {
+      return reject(auth.error());
     }
 
     auto job = std::make_shared<HostJob>();
-    job->concurrent =
-        checked->spec == nullptr || checked->spec->kind == ToolKind::kBash;
+    job->concurrent = checked->spec == nullptr ||
+                      checked->spec->kind == ToolKind::kBash ||
+                      checked->spec->kind == ToolKind::kGrep ||
+                      checked->spec->kind == ToolKind::kFind;
     job->call = std::move(*checked);
     job->complete = std::move(complete);
     host_jobs.push_back(job);
@@ -2144,7 +3444,7 @@ struct ToolPipeline::Impl {
 
   struct ScheduleStep {
     ScheduleStepKind kind;
-    std::size_t begin;  // kReadGroup: [begin, end) indexes; kSerial: index.
+    std::size_t begin;
     std::size_t end;
   };
 
@@ -2230,17 +3530,18 @@ struct ToolPipeline::Impl {
           }
           auto self = shared_from_this();
           bool sync_done = false;
-          active_cancel = StartReadGroup(impl->loop, impl->config, validated,
-                                         group, outcomes, [self, &sync_done]() {
-                                           self->active_cancel = {};
-                                           if (self->advancing) {
-                                             sync_done = true;
-                                             return;
-                                           }
-                                           self->Advance();
-                                         });
+          active_cancel =
+              StartReadGroup(impl->loop, impl->procs, impl->config, validated,
+                             group, outcomes, [self, &sync_done]() {
+                               self->active_cancel = {};
+                               if (self->advancing) {
+                                 sync_done = true;
+                                 return;
+                               }
+                               self->Advance();
+                             });
           if (!sync_done) {
-            return;  // Async read group in flight on reactor.
+            return;
           }
           continue;
         }
@@ -2253,8 +3554,8 @@ struct ToolPipeline::Impl {
         const ValidatedCall& call = *slot;
 
         if (call.spec == nullptr) {
-          // Dynamic (e.g. MCP) tool: start asynchronously.
-          if (call.dynamic == nullptr || !call.dynamic->start) {
+          if (call.dynamic == nullptr ||
+              (!call.dynamic->start && !call.dynamic->start_rich)) {
             outcomes[idx] = FailOutcome(
                 call.request,
                 pike::MakeError(pike::ErrorCode::kInternal,
@@ -2266,38 +3567,88 @@ struct ToolPipeline::Impl {
           auto self = shared_from_this();
           auto step_done = std::make_shared<bool>(false);
           bool sync_done = false;
-          AsyncToolOp dyn_op = call.dynamic->start(
-              call.request, [self, idx, step_done,
-                             &sync_done](pike::Result<std::string> result) {
-                if (*step_done) {
-                  return;
-                }
-                *step_done = true;
-                self->active_cancel = {};
-                const ValidatedCall& c = *self->validated[idx];
-                if (!result.has_value()) {
-                  if (result.error().code == pike::ErrorCode::kCancelled) {
-                    self->outcomes[idx] = FailOutcome(
-                        c.request, pike::MakeError(pike::ErrorCode::kCancelled,
-                                                   "Operation aborted"));
+          AsyncToolOp dyn_op{};
+          if (call.dynamic->start_rich) {
+            dyn_op = call.dynamic->start_rich(
+                call.request, [self, idx, step_done, &sync_done](
+                                  pike::Result<DynamicToolResult> res) {
+                  if (*step_done) {
+                    return;
+                  }
+                  *step_done = true;
+                  self->active_cancel = {};
+                  const ValidatedCall& c = *self->validated[idx];
+                  if (!res.has_value()) {
+                    if (res.error().code == pike::ErrorCode::kCancelled) {
+                      self->outcomes[idx] = FailOutcome(
+                          c.request,
+                          pike::MakeError(pike::ErrorCode::kCancelled,
+                                          "Operation aborted"));
+                    } else {
+                      self->outcomes[idx] =
+                          FailOutcome(c.request, std::move(res.error()));
+                    }
+                  } else if (res->is_error) {
+                    ToolOutcome fail = FailOutcome(
+                        c.request,
+                        pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                                        res->content),
+                        res->content);
+                    fail.content_blocks = std::move(res->content_blocks);
+                    fail.structured_json = std::move(res->structured_json);
+                    self->outcomes[idx] = std::move(fail);
+                  } else {
+                    ToolOutcome ok =
+                        OkOutcome(c.request, std::move(res->content));
+                    ok.content_blocks = std::move(res->content_blocks);
+                    ok.structured_json = std::move(res->structured_json);
+                    self->outcomes[idx] = std::move(ok);
+                  }
+                  if (*self->alive) {
+                    self->impl->Notify(c.request,
+                                       ToolPipeline::ExecutionPhase::kFinished);
+                  }
+                  if (self->advancing) {
+                    sync_done = true;
+                    return;
+                  }
+                  self->Advance();
+                });
+          } else {
+            dyn_op = call.dynamic->start(
+                call.request, [self, idx, step_done,
+                               &sync_done](pike::Result<std::string> result) {
+                  if (*step_done) {
+                    return;
+                  }
+                  *step_done = true;
+                  self->active_cancel = {};
+                  const ValidatedCall& c = *self->validated[idx];
+                  if (!result.has_value()) {
+                    if (result.error().code == pike::ErrorCode::kCancelled) {
+                      self->outcomes[idx] = FailOutcome(
+                          c.request,
+                          pike::MakeError(pike::ErrorCode::kCancelled,
+                                          "Operation aborted"));
+                    } else {
+                      self->outcomes[idx] =
+                          FailOutcome(c.request, std::move(result.error()));
+                    }
                   } else {
                     self->outcomes[idx] =
-                        FailOutcome(c.request, std::move(result.error()));
+                        OkOutcome(c.request, std::move(*result));
                   }
-                } else {
-                  self->outcomes[idx] =
-                      OkOutcome(c.request, std::move(*result));
-                }
-                if (*self->alive) {
-                  self->impl->Notify(c.request,
-                                     ToolPipeline::ExecutionPhase::kFinished);
-                }
-                if (self->advancing) {
-                  sync_done = true;
-                  return;
-                }
-                self->Advance();
-              });
+                  if (*self->alive) {
+                    self->impl->Notify(c.request,
+                                       ToolPipeline::ExecutionPhase::kFinished);
+                  }
+                  if (self->advancing) {
+                    sync_done = true;
+                    return;
+                  }
+                  self->Advance();
+                });
+          }
           if (!sync_done && !*step_done) {
             active_cancel = [self, idx, step_done,
                              inner_cancel =
@@ -2327,16 +3678,18 @@ struct ToolPipeline::Impl {
           const BashArgs& args = std::get<BashArgs>(call.args);
           const pike::EventLoop::Milliseconds timeout =
               BashTimeout(args, impl->config);
+          const auto started_at = pike::EventLoop::Now();
+          pike::ProcDriver::SpawnConfig spawn_cfg{
+              .max_output_bytes = impl->config.max_output_bytes,
+              .deadline = started_at + timeout,
+              .working_directory = impl->config.workspace_root,
+          };
+          ApplyBashSessionEnv(spawn_cfg, impl->bash_session_env);
           impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
           auto self = shared_from_this();
           auto step_done = std::make_shared<bool>(false);
           auto spawned = impl->procs.Spawn(
-              {"/bin/sh", "-c", args.command},
-              pike::ProcDriver::SpawnConfig{
-                  .max_output_bytes = impl->config.max_output_bytes,
-                  .deadline = pike::EventLoop::Now() + timeout,
-                  .working_directory = impl->config.workspace_root,
-              },
+              {"/bin/sh", "-c", args.command}, std::move(spawn_cfg),
               [self, idx, step_done](pike::ProcDriver::Stream stream,
                                      std::string_view data) {
                 if (*step_done || !*self->alive ||
@@ -2353,15 +3706,18 @@ struct ToolPipeline::Impl {
                     .text = std::string{data},
                 });
               },
-              [self, idx, timeout, step_done](
+              [self, idx, timeout, started_at, step_done](
                   pike::OpId, const pike::ProcDriver::Outcome& outcome) {
                 if (*step_done) {
                   return;
                 }
                 *step_done = true;
                 self->active_cancel = {};
+                const double wall = std::chrono::duration<double>(
+                                        pike::EventLoop::Now() - started_at)
+                                        .count();
                 const ToolCallRequest& req = self->validated[idx]->request;
-                self->outcomes[idx] = BashOutcome(req, outcome, timeout);
+                self->outcomes[idx] = BashOutcome(req, outcome, timeout, wall);
                 if (*self->alive) {
                   self->impl->Notify(req,
                                      ToolPipeline::ExecutionPhase::kFinished);
@@ -2396,9 +3752,6 @@ struct ToolPipeline::Impl {
         }
 
         if (call.spec->kind == ToolKind::kCodemode) {
-          // Run QuickJS on a 0 ms reactor timer so StartBatch returns
-          // immediately and CancelActive() can abort before or during script
-          // execution.
           auto self = shared_from_this();
           auto timer_fired = std::make_shared<bool>(false);
           const pike::OpId timer = impl->loop.ScheduleTimerAfter(
@@ -2423,9 +3776,8 @@ struct ToolPipeline::Impl {
                   }
                 };
                 self->codemode_running = true;
-                self->outcomes[idx] =
-                    ExecuteCodemode(c.request, std::get<CodemodeArgs>(c.args),
-                                    self->impl->config, *self->impl->sandbox);
+                self->outcomes[idx] = self->impl->ExecuteCodemode(
+                    c.request, std::get<CodemodeArgs>(c.args));
                 self->codemode_running = false;
                 self->active_cancel = {};
                 if (*self->alive) {
@@ -2446,7 +3798,6 @@ struct ToolPipeline::Impl {
           return;
         }
 
-        // Synchronous local file tool (write / edit / single read).
         impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
         outcomes[idx] = impl->ExecuteLocalSync(call);
         impl->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
@@ -2456,13 +3807,17 @@ struct ToolPipeline::Impl {
     }
   };
 
-  ~Impl() { *alive = false; }
-
   pike::EventLoop& loop;
   Config config;
   pike::ProcDriver procs;
   std::unique_ptr<CodemodeSandbox> sandbox;
   std::optional<pike::Error> config_error;
+  ToolSelectionOptions selection{};
+  BashSessionEnv bash_session_env{};
+  std::string codemode_store_json{"{}"};
+  std::optional<CodemodeModelBridge> codemode_model_bridge{};
+  std::vector<std::string> active_tools{};
+  std::unordered_set<std::string> promoted_tools{};
   std::deque<std::shared_ptr<HostJob>> host_jobs;
   bool host_draining{false};
   std::vector<std::unique_ptr<DynamicEntry>> dynamic_tools;
@@ -2481,6 +3836,36 @@ void ToolPipeline::SetExecutionObserver(ExecutionObserver observer) {
 
 void ToolPipeline::SetOutputObserver(OutputObserver observer) {
   impl_->config.output_observer = std::move(observer);
+}
+
+void ToolPipeline::SetToolsActivatedObserver(ToolsActivatedObserver observer) {
+  impl_->config.tools_activated_observer = std::move(observer);
+}
+
+void ToolPipeline::SetBashSessionEnv(BashSessionEnv env) {
+  impl_->bash_session_env = std::move(env);
+}
+
+void ToolPipeline::SetCodemodeStoreJson(std::string store_json) {
+  impl_->codemode_store_json =
+      store_json.empty() ? std::string{"{}"} : std::move(store_json);
+}
+
+void ToolPipeline::SetCodemodeModelBridge(
+    std::optional<CodemodeModelBridge> bridge) {
+  impl_->codemode_model_bridge = std::move(bridge);
+}
+
+void ToolPipeline::SetCodemodeConfig(std::string mode,
+                                     std::size_t inline_budget) {
+  const std::string normalized =
+      mode == "only" ? std::string{"only"} : std::string{"on"};
+  impl_->config.selection.codemode_mode = normalized;
+  impl_->selection.codemode_mode = normalized;
+  if (inline_budget > 0) {
+    impl_->config.selection.codemode_inline_budget = inline_budget;
+    impl_->selection.codemode_inline_budget = inline_budget;
+  }
 }
 
 bool ToolPipeline::Cancel(pike::OpId batch_op) {
@@ -2524,19 +3909,48 @@ std::size_t ToolPipeline::CancelActive() {
 }
 
 std::vector<pike::ai::ToolSchema> ToolPipeline::ToolSchemas() const {
-  std::vector<pike::ai::ToolSchema> schemas;
-  schemas.reserve(std::size(kToolSpecs) + impl_->dynamic_tools.size());
+  return impl_->ToolSchemas();
+}
+
+std::vector<std::string> ToolPipeline::ActiveToolNames() const {
+  return impl_->active_tools;
+}
+
+std::vector<std::string> ToolPipeline::AllToolNames() const {
+  std::vector<std::string> names;
+  names.reserve(std::size(kToolSpecs) + impl_->dynamic_tools.size());
   for (const ToolSpec& spec : kToolSpecs) {
-    schemas.push_back(pike::ai::ToolSchema{
-        .name = std::string{spec.name},
-        .description = std::string{spec.description},
-        .parameters_json = std::string{spec.parameters_schema},
-    });
+    names.emplace_back(spec.name);
   }
   for (const std::unique_ptr<DynamicEntry>& entry : impl_->dynamic_tools) {
-    schemas.push_back(entry->schema);
+    names.push_back(entry->schema.name);
   }
-  return schemas;
+  return names;
+}
+
+void ToolPipeline::SetActiveTools(std::vector<std::string> names) {
+  impl_->SetActiveTools(std::move(names));
+}
+
+std::vector<pike::ai::ToolSchema> ToolPipeline::ActivateTools(
+    std::span<const std::string> names) {
+  return impl_->ActivateTools(names);
+}
+
+void ToolPipeline::SyncPromotedTools(std::span<const std::string> names) {
+  impl_->SyncPromotedTools(names);
+}
+
+void ToolPipeline::ConfigureToolSelection(const ToolSelectionOptions& options) {
+  impl_->selection = options;
+  impl_->RecomputeActiveTools();
+}
+
+void ToolPipeline::ApplyMcpAutoActivation(bool has_codemode_mcp,
+                                          bool has_deferred_mcp,
+                                          bool auto_enable_codemode) {
+  impl_->ApplyMcpAutoActivation(has_codemode_mcp, has_deferred_mcp,
+                                auto_enable_codemode);
 }
 
 Status ToolPipeline::RegisterTool(DynamicTool tool) {
@@ -2544,7 +3958,7 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
     return Fail(ErrorCode::kInvalidArgument,
                 "ToolPipeline::RegisterTool requires a non-empty tool name");
   }
-  if (!tool.start) {
+  if (!tool.start && !tool.start_rich) {
     return Fail(ErrorCode::kInvalidArgument,
                 "ToolPipeline::RegisterTool requires a start callback for '" +
                     tool.schema.name + "'");
@@ -2575,10 +3989,59 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
                 "dynamic tool '" + tool.schema.name +
                     "' parameters schema must be a JSON object");
   }
+  const std::string registered_name = tool.schema.name;
+  const ToolExposure exposure = tool.exposure;
   auto entry = std::make_unique<DynamicEntry>();
   entry->schema = std::move(tool.schema);
+  entry->exposure = exposure;
+  entry->tool_namespace = std::move(tool.tool_namespace);
+  entry->read_only = tool.read_only;
+  entry->output_schema_json = std::move(tool.output_schema_json);
   entry->start = std::move(tool.start);
+  entry->start_rich = std::move(tool.start_rich);
   impl_->dynamic_tools.push_back(std::move(entry));
+
+  // Apply active-tool selection rules (direct default, `--tools` allowlist and
+  // `+`/`-` deltas, `--exclude-tools`, `--no-tools`) for tools registered
+  // after ConfigureToolSelection().
+  if (exposure != ToolExposure::kHidden && !impl_->selection.no_tools &&
+      !impl_->IsExcludedBySelection(registered_name)) {
+    bool should_activate = (exposure == ToolExposure::kDirect);
+    if (impl_->selection.cli_tools.has_value() &&
+        !impl_->selection.cli_tools->empty()) {
+      const auto& cli = *impl_->selection.cli_tools;
+      const bool all_modifiers = std::all_of(
+          cli.begin(), cli.end(),
+          [](const std::string& e) { return pike::config::IsToolModifier(e); });
+      if (!all_modifiers) {
+        const bool mentions_mcp = std::any_of(
+            cli.begin(), cli.end(),
+            [](const std::string& e) { return e.starts_with("mcp__"); });
+        const bool matches_allowlist =
+            std::any_of(cli.begin(), cli.end(), [&](const std::string& pat) {
+              return !pike::config::IsToolModifier(pat) &&
+                     detail::MatchesToolPattern(pat, registered_name);
+            });
+        if (matches_allowlist) {
+          should_activate = true;
+        } else if (mentions_mcp || !IsMcpToolName(registered_name)) {
+          should_activate = false;
+        }
+      }
+      for (const std::string& entry_mod : cli) {
+        if (!pike::config::IsToolModifier(entry_mod) || entry_mod.size() <= 1) {
+          continue;
+        }
+        const std::string_view pat = std::string_view{entry_mod}.substr(1);
+        if (detail::MatchesToolPattern(pat, registered_name)) {
+          should_activate = (entry_mod[0] == '+');
+        }
+      }
+    }
+    if (should_activate && !impl_->IsActiveTool(registered_name)) {
+      impl_->active_tools.push_back(registered_name);
+    }
+  }
   return Ok();
 }
 
@@ -2587,34 +4050,39 @@ bool ToolPipeline::UnregisterTool(std::string_view name) {
        ++it) {
     if ((*it)->schema.name == name) {
       impl_->dynamic_tools.erase(it);
+      impl_->active_tools.erase(std::remove(impl_->active_tools.begin(),
+                                            impl_->active_tools.end(), name),
+                                impl_->active_tools.end());
+      impl_->promoted_tools.erase(std::string{name});
       return true;
     }
   }
   return false;
 }
 
+bool ToolPipeline::UpdateToolExposure(std::string_view name,
+                                      ToolExposure exposure) {
+  DynamicEntry* entry = impl_->FindDynamicMutable(name);
+  if (entry == nullptr) {
+    return false;
+  }
+  entry->exposure = exposure;
+  if (exposure == ToolExposure::kDirect && !impl_->selection.no_tools &&
+      !impl_->IsExcludedBySelection(name)) {
+    if (!impl_->IsActiveTool(name)) {
+      impl_->active_tools.emplace_back(name);
+    }
+  } else {
+    impl_->active_tools.erase(std::remove(impl_->active_tools.begin(),
+                                          impl_->active_tools.end(), name),
+                              impl_->active_tools.end());
+  }
+  return true;
+}
+
 bool ToolPipeline::HasTool(std::string_view name) const {
   return FindTool(name) != nullptr || impl_->FindDynamic(name) != nullptr;
 }
-
-namespace {
-
-std::string PathForFileTool(const ValidatedCall& call) {
-  switch (call.spec->kind) {
-    case ToolKind::kRead:
-      return std::get<ReadArgs>(call.args).path;
-    case ToolKind::kWrite:
-      return std::get<WriteArgs>(call.args).path;
-    case ToolKind::kEdit:
-      return std::get<EditArgs>(call.args).path;
-    case ToolKind::kBash:
-    case ToolKind::kCodemode:
-      return {};
-  }
-  return {};
-}
-
-}  // namespace
 
 pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
                                     BatchCallback on_complete) {
@@ -2635,36 +4103,24 @@ pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
     return op;
   }
 
-  // Stage 1 (Validate) and Stage 2 (Authorize). Failures become outcomes but
-  // never abort the batch.
+  // Stage 1 (Validate) and Stage 2 (Authorize).
   batch->validated.resize(calls.size());
   for (std::size_t i = 0; i < calls.size(); ++i) {
-    auto checked = impl_->Validate(calls[i]);
+    auto checked = impl_->Validate(calls[i], /*from_codemode=*/false);
     if (!checked.has_value()) {
       batch->outcomes[i] = FailOutcome(calls[i], std::move(checked.error()));
       continue;
     }
-    if (checked->spec != nullptr && checked->spec->kind != ToolKind::kBash &&
-        checked->spec->kind != ToolKind::kCodemode) {
-      const std::string path = PathForFileTool(*checked);
-      auto resolved = impl_->ResolveInWorkspace(path);
-      if (!resolved.has_value()) {
-        batch->outcomes[i] = FailOutcome(calls[i], std::move(resolved.error()));
-        continue;
-      }
-      checked->resolved_path = std::move(*resolved);
-      auto identity = AuthorizeFileTarget(checked->resolved_path, path);
-      if (!identity.has_value()) {
-        batch->outcomes[i] = FailOutcome(calls[i], std::move(identity.error()));
-        continue;
-      }
-      checked->authorized_identity = std::move(*identity);
+    if (const pike::Status auth = impl_->AuthorizeCall(*checked);
+        !auth.has_value()) {
+      batch->outcomes[i] = FailOutcome(calls[i], auth.error());
+      continue;
     }
     batch->validated[i] = std::move(*checked);
   }
 
-  // Stage 3 (Schedule): maximal read-only groups run concurrently at their
-  // stream position; write/shell/dynamic/codemode tools keep strict order.
+  // Stage 3 (Schedule): maximal read-only built-in groups run concurrently;
+  // write/edit/bash/dynamic/codemode/tool_search keep strict serial order.
   for (std::size_t i = 0; i < batch->validated.size();) {
     const std::optional<ValidatedCall>& current = batch->validated[i];
     if (!current.has_value()) {

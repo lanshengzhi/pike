@@ -5,8 +5,10 @@
 #include "pike/tools/McpProtocol.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -14,16 +16,19 @@ namespace pike::tools {
 
 // OAuth 2.0 authorization parameters for one MCP server's resource
 // authorization flow (RFC 8252 loopback redirect + RFC 7636 PKCE S256).
-// Discovery and dynamic client registration are intentionally out of scope:
-// deployments supply the authorization server endpoints and a static client
-// id in mcp.json.
 struct McpOAuthConfig {
   std::string client_id{};
+  std::string client_secret{};
   std::string authorization_endpoint{};
   std::string token_endpoint{};
   std::string scope{};
   // RFC 8707 resource indicator; empty borrows the MCP server URL.
   std::string resource{};
+  std::optional<std::uint16_t> callback_port{};
+  std::string callback_url{};
+  std::string client_name{};
+  std::string client_registration{};
+  std::string auth_server_metadata_url{};
   // How long the loopback listener waits for the browser redirect.
   std::chrono::milliseconds authorize_timeout{300000};
   std::chrono::milliseconds token_timeout{30000};
@@ -91,6 +96,15 @@ class McpOAuthSession {
   [[nodiscard]] McpProtocolError AuthRequiredError(std::string message) const;
 
   [[nodiscard]] const McpOAuthConfig& config() const noexcept;
+
+  // Removes any stored credential for `server_url` from the credential store.
+  // Returns true if a credential was removed, false if none was stored.
+  [[nodiscard]] static Result<bool> RemoveCredential(
+      std::string_view server_url, std::string credential_store_path = {});
+
+  // Returns true if a credential for `server_url` exists in the store.
+  [[nodiscard]] static Result<bool> HasCredential(
+      std::string_view server_url, std::string credential_store_path = {});
 
  private:
   struct Impl;

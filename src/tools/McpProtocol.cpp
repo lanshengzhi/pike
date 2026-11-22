@@ -3,6 +3,7 @@
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <format>
 #include <limits>
@@ -128,6 +129,14 @@ bool IsPortableToolName(std::string_view name) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
            (c >= '0' && c <= '9') || c == '_' || c == '-';
   });
+}
+
+std::string AsciiLower(std::string_view text) {
+  std::string out(text);
+  for (char& c : out) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return out;
 }
 
 McpResult<void> ParseFrameId(const glz::generic& doc, McpIncoming& frame) {
@@ -280,6 +289,27 @@ McpResult<McpIncoming> DecodeEnvelope(const glz::generic& doc) {
 
 }  // namespace
 
+bool IsMcpUiResource(std::string_view uri,
+                     std::string_view mime_type) noexcept {
+  if (uri.size() >= 5) {
+    std::string prefix(uri.substr(0, 5));
+    for (char& c : prefix) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (prefix == "ui://") {
+      return true;
+    }
+  }
+  if (!mime_type.empty()) {
+    const std::string lower = AsciiLower(mime_type);
+    if (lower.find("profile=mcp-app") != std::string::npos ||
+        lower.find("profile=\"mcp-app\"") != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
 pike::Error McpProtocolError::ToError() const {
   pike::ErrorCode code = pike::ErrorCode::kProtocolError;
   switch (kind) {
@@ -328,6 +358,13 @@ std::string EncodeMcpToolsListParams(std::string_view next_cursor) {
   }
   std::string params = R"({"cursor":)";
   AppendEscapedJsonString(params, next_cursor);
+  params.push_back('}');
+  return params;
+}
+
+std::string EncodeMcpReadResourceParams(std::string_view uri) {
+  std::string params = R"({"uri":)";
+  AppendEscapedJsonString(params, uri);
   params.push_back('}');
   return params;
 }
@@ -511,6 +548,17 @@ McpResult<McpServerInfo> ParseInitializeResult(std::string_view result_json) {
       parsed.version = info_version->get<std::string>();
     }
   }
+  if (const auto* instructions = FindField(doc, "instructions");
+      instructions != nullptr && instructions->is_string()) {
+    parsed.instructions = instructions->get<std::string>();
+  }
+  if (const auto* caps = FindField(doc, "capabilities");
+      caps != nullptr && caps->is_object()) {
+    if (const auto* resources = FindField(*caps, "resources");
+        resources != nullptr && !resources->is_null()) {
+      parsed.has_resources = true;
+    }
+  }
   return parsed;
 }
 
@@ -577,6 +625,13 @@ McpResult<McpToolsPage> ParseToolsListResult(std::string_view result_json) {
       }
       descriptor.input_schema_json = std::move(*dumped);
     }
+    if (const auto* out_schema = FindField(entry, "outputSchema");
+        out_schema != nullptr && out_schema->is_object()) {
+      auto dumped = DumpNode(*out_schema, "outputSchema");
+      if (dumped.has_value()) {
+        descriptor.output_schema_json = std::move(*dumped);
+      }
+    }
     page.tools.push_back(std::move(descriptor));
   }
 
@@ -628,23 +683,62 @@ McpResult<McpCallResult> ParseCallToolResult(std::string_view result_json) {
         return std::unexpected(
             ProtocolError("tools/call content block is missing \"type\""));
       }
-      if (type->get<std::string>() != "text") {
-        continue;  // Non-text blocks stay visible through raw_result_json.
+      const std::string block_type = type->get<std::string>();
+      if (block_type == "text") {
+        const auto* text = FindField(block, "text");
+        if (text == nullptr) {
+          return std::unexpected(
+              ProtocolError("tools/call text block is missing \"text\""));
+        }
+        auto parsed = NodeAsString(*text, "tools/call text");
+        if (!parsed.has_value()) {
+          return std::unexpected(parsed.error());
+        }
+        if (!first) {
+          result.content_text.push_back('\n');
+        }
+        result.content_text += *parsed;
+        result.content_blocks.push_back(
+            pike::ai::TextBlock{.text = std::move(*parsed)});
+        first = false;
+      } else if (block_type == "image") {
+        const auto* data = FindField(block, "data");
+        const auto* mime = FindField(block, "mimeType");
+        if (data != nullptr && data->is_string() && mime != nullptr &&
+            mime->is_string() && !data->get<std::string>().empty() &&
+            !mime->get<std::string>().empty()) {
+          result.content_blocks.push_back(pike::ai::ImageBlock{
+              .data = data->get<std::string>(),
+              .mime_type = mime->get<std::string>(),
+          });
+        }
+      } else if (block_type == "resource") {
+        const auto* res = FindField(block, "resource");
+        if (res != nullptr && res->is_object()) {
+          const auto* text = FindField(*res, "text");
+          if (text != nullptr && text->is_string()) {
+            std::string t = text->get<std::string>();
+            if (!first) {
+              result.content_text.push_back('\n');
+            }
+            result.content_text += t;
+            result.content_blocks.push_back(
+                pike::ai::TextBlock{.text = std::move(t)});
+            first = false;
+          } else {
+            const auto* blob = FindField(*res, "blob");
+            const auto* mime = FindField(*res, "mimeType");
+            if (blob != nullptr && blob->is_string() && mime != nullptr &&
+                mime->is_string() &&
+                mime->get<std::string>().starts_with("image/")) {
+              result.content_blocks.push_back(pike::ai::ImageBlock{
+                  .data = blob->get<std::string>(),
+                  .mime_type = mime->get<std::string>(),
+              });
+            }
+          }
+        }
       }
-      const auto* text = FindField(block, "text");
-      if (text == nullptr) {
-        return std::unexpected(
-            ProtocolError("tools/call text block is missing \"text\""));
-      }
-      auto parsed = NodeAsString(*text, "tools/call text");
-      if (!parsed.has_value()) {
-        return std::unexpected(parsed.error());
-      }
-      if (!first) {
-        result.content_text.push_back('\n');
-      }
-      result.content_text += *parsed;
-      first = false;
     }
   }
   if (const auto* structured = FindField(doc, "structuredContent")) {
@@ -655,6 +749,158 @@ McpResult<McpCallResult> ParseCallToolResult(std::string_view result_json) {
       }
       result.structured_json = std::move(*dumped);
     }
+  }
+  {
+    glz::generic stripped = doc;
+    if (stripped.is_object()) {
+      stripped.get_object().erase("_meta");
+    }
+    if (auto dumped = DumpNode(stripped, "result"); dumped.has_value()) {
+      result.result_without_meta_json = std::move(*dumped);
+    }
+  }
+  return result;
+}
+
+McpResult<McpResourcesPage> ParseResourcesListResult(
+    std::string_view result_json) {
+  glz::generic doc{};
+  if (const auto ec = glz::read<kJsonOpts>(doc, result_json); ec) {
+    return std::unexpected(
+        ProtocolError(std::string{"resources/list result is not valid JSON: "} +
+                      glz::format_error(ec, result_json)));
+  }
+  if (!doc.is_object()) {
+    return std::unexpected(
+        ProtocolError("resources/list result must be an object"));
+  }
+  const auto* resources = FindField(doc, "resources");
+  if (resources == nullptr || !resources->is_array()) {
+    return std::unexpected(
+        ProtocolError("resources/list result is missing \"resources\""));
+  }
+  McpResourcesPage page;
+  for (const glz::generic& entry : resources->get_array()) {
+    if (!entry.is_object()) {
+      continue;
+    }
+    const auto* uri = FindField(entry, "uri");
+    if (uri == nullptr || !uri->is_string()) {
+      continue;
+    }
+    McpResourceDescriptor desc;
+    desc.uri = uri->get<std::string>();
+    if (const auto* n = FindField(entry, "name");
+        n != nullptr && n->is_string())
+      desc.name = n->get<std::string>();
+    if (const auto* t = FindField(entry, "title");
+        t != nullptr && t->is_string())
+      desc.title = t->get<std::string>();
+    if (const auto* d = FindField(entry, "description");
+        d != nullptr && d->is_string())
+      desc.description = d->get<std::string>();
+    if (const auto* m = FindField(entry, "mimeType");
+        m != nullptr && m->is_string())
+      desc.mime_type = m->get<std::string>();
+    if (const auto* s = FindField(entry, "size");
+        s != nullptr && s->is_number())
+      desc.size = static_cast<std::int64_t>(s->get<double>());
+    page.resources.push_back(std::move(desc));
+  }
+  if (const auto* next = FindField(doc, "nextCursor");
+      next != nullptr && next->is_string()) {
+    page.next_cursor = next->get<std::string>();
+  }
+  return page;
+}
+
+McpResult<McpResourceTemplatesPage> ParseResourceTemplatesListResult(
+    std::string_view result_json) {
+  glz::generic doc{};
+  if (const auto ec = glz::read<kJsonOpts>(doc, result_json); ec) {
+    return std::unexpected(ProtocolError(
+        std::string{"resources/templates/list result is not valid JSON: "} +
+        glz::format_error(ec, result_json)));
+  }
+  if (!doc.is_object()) {
+    return std::unexpected(
+        ProtocolError("resources/templates/list result must be an object"));
+  }
+  const auto* templates = FindField(doc, "resourceTemplates");
+  if (templates == nullptr || !templates->is_array()) {
+    return std::unexpected(ProtocolError(
+        "resources/templates/list result is missing \"resourceTemplates\""));
+  }
+  McpResourceTemplatesPage page;
+  for (const glz::generic& entry : templates->get_array()) {
+    if (!entry.is_object()) {
+      continue;
+    }
+    const auto* uri_tpl = FindField(entry, "uriTemplate");
+    if (uri_tpl == nullptr || !uri_tpl->is_string()) {
+      continue;
+    }
+    McpResourceTemplateDescriptor desc;
+    desc.uri_template = uri_tpl->get<std::string>();
+    if (const auto* n = FindField(entry, "name");
+        n != nullptr && n->is_string())
+      desc.name = n->get<std::string>();
+    if (const auto* t = FindField(entry, "title");
+        t != nullptr && t->is_string())
+      desc.title = t->get<std::string>();
+    if (const auto* d = FindField(entry, "description");
+        d != nullptr && d->is_string())
+      desc.description = d->get<std::string>();
+    if (const auto* m = FindField(entry, "mimeType");
+        m != nullptr && m->is_string())
+      desc.mime_type = m->get<std::string>();
+    page.templates.push_back(std::move(desc));
+  }
+  if (const auto* next = FindField(doc, "nextCursor");
+      next != nullptr && next->is_string()) {
+    page.next_cursor = next->get<std::string>();
+  }
+  return page;
+}
+
+McpResult<McpReadResourceResult> ParseReadResourceResult(
+    std::string_view result_json) {
+  glz::generic doc{};
+  if (const auto ec = glz::read<kJsonOpts>(doc, result_json); ec) {
+    return std::unexpected(
+        ProtocolError(std::string{"resources/read result is not valid JSON: "} +
+                      glz::format_error(ec, result_json)));
+  }
+  if (!doc.is_object()) {
+    return std::unexpected(
+        ProtocolError("resources/read result must be an object"));
+  }
+  const auto* contents = FindField(doc, "contents");
+  if (contents == nullptr || !contents->is_array()) {
+    return std::unexpected(
+        ProtocolError("resources/read result is missing \"contents\""));
+  }
+  McpReadResourceResult result;
+  for (const glz::generic& entry : contents->get_array()) {
+    if (!entry.is_object()) {
+      continue;
+    }
+    McpResourceContent item;
+    if (const auto* u = FindField(entry, "uri"); u != nullptr && u->is_string())
+      item.uri = u->get<std::string>();
+    if (const auto* m = FindField(entry, "mimeType");
+        m != nullptr && m->is_string())
+      item.mime_type = m->get<std::string>();
+    if (const auto* t = FindField(entry, "text");
+        t != nullptr && t->is_string()) {
+      item.text = t->get<std::string>();
+      item.is_blob = false;
+    } else if (const auto* b = FindField(entry, "blob");
+               b != nullptr && b->is_string()) {
+      item.blob = b->get<std::string>();
+      item.is_blob = true;
+    }
+    result.contents.push_back(std::move(item));
   }
   return result;
 }

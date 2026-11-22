@@ -102,6 +102,12 @@ class McpPeer {
  public:
   using VoidCallback = std::function<void(McpResult<void>)>;
   using CallToolCallback = std::function<void(McpResult<McpCallResult>)>;
+  using ListResourcesCallback =
+      std::function<void(McpResult<McpResourcesPage>)>;
+  using ListResourceTemplatesCallback =
+      std::function<void(McpResult<McpResourceTemplatesPage>)>;
+  using ReadResourceCallback =
+      std::function<void(McpResult<McpReadResourceResult>)>;
 
   // `server_name` scopes every error the conversation raises;
   // `policy` decides how far a protocol violation reaches (see the enum).
@@ -121,6 +127,12 @@ class McpPeer {
   // message from the server is taken anymore.
   [[nodiscard]] bool Ended() const noexcept;
   [[nodiscard]] const McpServerInfo& Info() const noexcept;
+  [[nodiscard]] bool HasResources() const noexcept {
+    return info_.has_resources;
+  }
+  [[nodiscard]] const std::string& Instructions() const noexcept {
+    return info_.instructions;
+  }
   [[nodiscard]] const std::vector<McpToolDescriptor>& Tools() const noexcept;
   // The first terminal failure, once one ended the conversation.
   [[nodiscard]] const std::optional<McpProtocolError>& TerminalError()
@@ -159,6 +171,18 @@ class McpPeer {
                                            std::chrono::milliseconds timeout,
                                            McpExchange exchange,
                                            CallToolCallback on_complete);
+
+  [[nodiscard]] McpOperation StartListResources(
+      std::string_view cursor, std::chrono::milliseconds timeout,
+      McpExchange exchange, ListResourcesCallback on_complete);
+
+  [[nodiscard]] McpOperation StartListResourceTemplates(
+      std::string_view cursor, std::chrono::milliseconds timeout,
+      McpExchange exchange, ListResourceTemplatesCallback on_complete);
+
+  [[nodiscard]] McpOperation StartReadResource(
+      std::string_view uri, std::chrono::milliseconds timeout,
+      McpExchange exchange, ReadResourceCallback on_complete);
 
   // ---- ingest (the transport feeds the conversation here) ----
 

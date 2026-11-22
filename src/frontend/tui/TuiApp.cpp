@@ -509,6 +509,11 @@ class TuiApp {
                 ", prompts=" +
                 std::to_string(payload.resources.prompt_templates.size()) + ")";
           } else if constexpr (std::is_same_v<T,
+                                              pike::session::McpStateUpdated>) {
+            if (!payload.status_message.empty()) {
+              status_message_ = payload.status_message;
+            }
+          } else if constexpr (std::is_same_v<T,
                                               pike::session::SessionClosed>) {
             status_message_ = "session closed";
           } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
@@ -1398,7 +1403,7 @@ class TuiApp {
     if (command == "/help") {
       status_message_ =
           "/new /resume /name /session /tree /fork /clone /import /export "
-          "/model /compact /trust /reload /exit  |  !cmd  !!cmd";
+          "/model /compact /mcp /trust /reload /exit  |  !cmd  !!cmd";
       ClearEditor();
       RenderActive();
       return;
@@ -1406,7 +1411,7 @@ class TuiApp {
     static constexpr std::string_view kIdleBuiltins[] = {
         "/model",   "/new",    "/resume", "/name",   "/session",
         "/tree",    "/fork",   "/clone",  "/import", "/export",
-        "/compact", "/reload", "/trust",
+        "/compact", "/reload", "/trust",  "/mcp",
     };
     const bool is_idle_builtin =
         std::find(std::begin(kIdleBuiltins), std::end(kIdleBuiltins),
@@ -1578,6 +1583,58 @@ class TuiApp {
       }
       auto res = runtime_.Session().Submit(pike::session::SessionCommand{
           pike::session::SetProjectTrust{.action = *action}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+      }
+      RenderActive();
+      return;
+    }
+    if (command == "/mcp") {
+      ClearEditor();
+      pike::session::ManageMcp mcp_cmd;
+      if (argument.empty() || argument == "status") {
+        mcp_cmd.action = pike::session::McpAction::kStatus;
+      } else {
+        const std::size_t sp1 = argument.find_first_of(" \t");
+        const std::string sub =
+            sp1 == std::string::npos ? argument : argument.substr(0, sp1);
+        const std::string rest = sp1 == std::string::npos
+                                     ? std::string{}
+                                     : TrimAscii(argument.substr(sp1 + 1));
+        if (sub == "reconnect") {
+          mcp_cmd.action = pike::session::McpAction::kReconnect;
+          mcp_cmd.server = rest;
+        } else if (sub == "enable" && !rest.empty()) {
+          mcp_cmd.action = pike::session::McpAction::kEnable;
+          mcp_cmd.server = rest;
+        } else if (sub == "disable" && !rest.empty()) {
+          mcp_cmd.action = pike::session::McpAction::kDisable;
+          mcp_cmd.server = rest;
+        } else if (sub == "logout" && !rest.empty()) {
+          mcp_cmd.action = pike::session::McpAction::kLogout;
+          mcp_cmd.server = rest;
+        } else if (sub == "exposure") {
+          const std::size_t sp2 = rest.find_first_of(" \t");
+          if (sp2 == std::string::npos) {
+            status_message_ =
+                "usage: /mcp exposure <server> "
+                "<codemode|deferred|direct|hidden>";
+            RenderActive();
+            return;
+          }
+          mcp_cmd.action = pike::session::McpAction::kSetExposure;
+          mcp_cmd.server = rest.substr(0, sp2);
+          mcp_cmd.exposure = TrimAscii(rest.substr(sp2 + 1));
+        } else {
+          status_message_ =
+              "usage: /mcp [status|reconnect [srv]|enable <srv>|disable "
+              "<srv>|exposure <srv> <mode>|logout <srv>]";
+          RenderActive();
+          return;
+        }
+      }
+      auto res = runtime_.Session().Submit(
+          pike::session::SessionCommand{std::move(mcp_cmd)});
       if (!res.has_value()) {
         status_message_ = ResultMessage(res.error());
       }
@@ -1958,6 +2015,7 @@ int RunTui(const TuiOptions& options) {
       pike::frontend::FrontendRuntime::Options{
           .session = options.session,
           .resources = std::move(resources),
+          .tools = options.tools,
       },
       [](std::string_view server_name, std::string_view url) {
         std::fprintf(stderr,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/config/ResourceLoader.hpp"
+#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/Result.hpp"
 
@@ -23,6 +24,8 @@ struct PrintOptions {
   // Configuration, Project Trust, Context Files, Skills, and Prompt Templates
   // CLI overrides (ADR-0008).
   pike::config::ResourceLoaderOptions resources{};
+  // Tool selection & MCP CLI overrides.
+  pike::frontend::FrontendRuntime::ToolFlags tools{};
 };
 
 // Reads piped stdin to EOF. main calls this only when stdin is not a TTY so

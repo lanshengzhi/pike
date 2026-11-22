@@ -3,9 +3,13 @@
 #include "pike/support/Result.hpp"
 #include "pike/tools/McpHttpClient.hpp"
 #include "pike/tools/McpStdioClient.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace pike::tools {
@@ -13,22 +17,45 @@ namespace pike::tools {
 // Transport selected for one configured MCP server.
 enum class McpTransport : std::uint8_t { kStdio = 0, kHttp };
 
-// One mcp.json server entry: the transport discriminator plus the matching
-// transport configuration. Exactly one payload is meaningful.
+// Where an MCP server definition originated.
+enum class McpConfigScope : std::uint8_t { kUser = 0, kProject, kExplicit };
+
+// Parses a ToolExposure string ("codemode", "codemode-deferred", "deferred",
+// "direct", "hidden").
+[[nodiscard]] Result<ToolExposure> ParseToolExposure(std::string_view text);
+
+// Canonical wire string for a ToolExposure value.
+[[nodiscard]] std::string_view ToolExposureToString(
+    ToolExposure exposure) noexcept;
+
+// Expands `${VAR}` and `${VAR:-default}` references using process environment.
+[[nodiscard]] std::string ExpandMcpEnvVars(std::string_view text);
+
+// One mcp.json server entry: transport discriminator, transport config,
+// exposure/policy fields, and provenance metadata.
 struct McpServerDefinition {
   McpTransport transport{McpTransport::kStdio};
   McpServerConfig stdio{};     // transport == kStdio
   McpHttpServerConfig http{};  // transport == kHttp
+  bool enabled{true};
+  ToolExposure exposure{ToolExposure::kCodemode};
+  std::vector<std::pair<std::string, ToolExposure>> tool_exposure{};
+  std::string description{};
+  McpConfigScope scope{McpConfigScope::kUser};
+  std::string source_path{};
+  // Non-empty when a trusted project mcp.json overrode a user server's policy.
+  std::string override_path{};
 
   [[nodiscard]] const std::string& Name() const noexcept {
     return transport == McpTransport::kStdio ? stdio.name : http.name;
   }
 };
 
-// MCP servers configured for this runtime, in file order (registration order).
+// MCP servers configured for this runtime, in registration order.
 struct McpConfig {
   std::vector<McpServerDefinition> servers{};
-  // Path the configuration was read from; empty when no file exists.
+  bool auto_enable_codemode{true};
+  // Primary path read from; empty when no file existed.
   std::string source_path{};
 };
 
@@ -43,42 +70,36 @@ struct LoadMcpConfigOptions {
   bool project_trusted{false};
 };
 
-// Loads MCP server definitions. Resolution order:
-//   1. $PIKE_MCP_CONFIG (an explicitly named file; missing is an error)
+// Loads MCP server definitions in pi's `mcpServers` camelCase wire format.
+// Resolution order:
+//   1. $PIKE_MCP_CONFIG (explicitly named file; missing is an error)
 //   2. `<agent-dir>/mcp.json` (user scope; missing is empty)
 //      merged with `<cwd>/.pike/mcp.json` when `options.project_trusted` is
-//      true (project entries override user entries of the same name).
-// A missing implicit file is an empty configuration, not an error.
-//
-// Wire shape:
-//   {
-//     "servers": [
-//       {"name": "files", "transport": "stdio", "command": "mcp-server-files",
-//        "args": ["--root", "."], "initialize_timeout_ms": 10000,
-//        "request_timeout_ms": 30000, "max_frame_bytes": 4194304,
-//        "max_stderr_bytes": 65536, "record_path": "/tmp/files-session.jsonl"},
-//       {"name": "remote", "transport": "http", "url": "https://host/mcp",
-//        "initialize_timeout_ms": 10000, "request_timeout_ms": 30000,
-//        "max_response_bytes": 4194304,
-//        "oauth": {"client_id": "pike",
-//                  "authorization_endpoint": "https://auth/authorize",
-//                  "token_endpoint": "https://auth/token",
-//                  "scope": "tools.read", "resource": "https://host/mcp",
-//                  "authorize_timeout_ms": 300000,
-//                  "token_timeout_ms": 30000}}
-//     ]
-//   }
-//
-// `transport` defaults to "stdio" when omitted. "record_path" (stdio only)
-// opts a server into client->server transport recording: every framed
-// JSON-RPC message is appended to the JSONL file as one
-// {"ts":<ms>,"msg":"<frame>"} line (steady_clock-relative ts); unset or
-// empty disables it and a recording failure never disturbs the session.
-// Malformed JSON is kParseError. An invalid entry is kInvalidArgument:
-// missing/duplicated name, stdio without command, http without an http(s)
-// url, http carrying stdio fields or a non-empty "record_path", a
-// non-positive timeout/size, or incomplete OAuth endpoints.
+//      true. Project entries may either define/replace a full server or carry
+//      override-only policy fields (`enabled`, `exposure`, `toolExposure`,
+//      `description`) for a matching user-level server.
 [[nodiscard]] Result<McpConfig> LoadMcpConfig(
     const LoadMcpConfigOptions& options = {});
+
+// Loads a single explicit mcp.json file directly (useful for CLI/tests).
+[[nodiscard]] Result<McpConfig> LoadMcpConfigFile(
+    const std::string& path, McpConfigScope scope = McpConfigScope::kExplicit);
+
+// Adds or updates a server entry in `path` (creating parent dirs as needed).
+[[nodiscard]] Status AddMcpServerConfig(const std::string& path,
+                                        const McpServerDefinition& server);
+
+// Removes a server entry from `path`. Returns true if removed, false if absent.
+[[nodiscard]] Result<bool> RemoveMcpServerConfig(const std::string& path,
+                                                 std::string_view server_name);
+
+// Updates `enabled` and/or `exposure` for `server_name` in `path`. When
+// `allow_override_entry` is true and `server_name` does not exist in `path`,
+// writes an override-only entry containing just the updated policy fields.
+[[nodiscard]] Status UpdateMcpServerConfig(const std::string& path,
+                                           std::string_view server_name,
+                                           std::optional<bool> enabled,
+                                           std::optional<ToolExposure> exposure,
+                                           bool allow_override_entry = false);
 
 }  // namespace pike::tools

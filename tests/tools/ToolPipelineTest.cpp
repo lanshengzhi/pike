@@ -259,22 +259,30 @@ TEST_CASE(
     CHECK(outcome.error.message.find("limit") != std::string::npos);
   }
 
-  SUBCASE("bash timeout_ms must be >= 1") {
+  SUBCASE("bash timeout must be positive") {
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "c_zero_bash_timeout", "bash",
-               R"({"command":"true","timeout_ms":0})");
+               R"({"command":"true","timeout":0})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
+    CHECK(outcome.error.message.find("timeout") != std::string::npos);
+  }
+
+  SUBCASE("bash rejects legacy timeout_ms key") {
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "c_legacy_bash_timeout_ms", "bash",
+               R"({"command":"true","timeout_ms":1000})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
     CHECK(outcome.error.message.find("timeout_ms") != std::string::npos);
   }
 
-  SUBCASE("codemode timeout_ms must be >= 1") {
+  SUBCASE("codemode rejects legacy {script, timeout_ms} schema") {
     const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c_zero_codemode_timeout", "codemode",
-               R"({"script":"return 1","timeout_ms":0})");
+        RunOne(loop, pipeline, "c_legacy_codemode", "codemode",
+               R"({"script":"return 1","timeout_ms":1000})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
-    CHECK(outcome.error.message.find("timeout_ms") != std::string::npos);
   }
 }
 
@@ -493,25 +501,29 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ToolPipeline authorization: paths escaping the workspace are rejected") {
+    "ToolPipeline path resolution: unconfined paths and tilde expansion work") {
   pike::EventLoop loop;
   TempDir workspace;
+  TempDir outside;
+  WriteFile(JoinPath(outside.Path(), "secret.txt"), "outside text\n");
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
 
-  SUBCASE("relative traversal is rejected") {
+  SUBCASE("relative traversal to outside file is permitted") {
+    const std::string rel =
+        "../" + outside.Path().substr(outside.Path().find_last_of('/') + 1) +
+        "/secret.txt";
     const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c1", "read", R"({"path":"../outside.txt"})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
-    CHECK(outcome.error.message.find("escapes the workspace") !=
-          std::string::npos);
+        RunOne(loop, pipeline, "c1", "read", R"({"path":")" + rel + R"("})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "outside text\n");
   }
 
-  SUBCASE("absolute paths outside the workspace are rejected") {
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c2", "read", R"({"path":"/etc/hostname"})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+  SUBCASE("absolute paths outside the workspace are permitted") {
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "c2", "read",
+        R"({"path":")" + JoinPath(outside.Path(), "secret.txt") + R"("})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "outside text\n");
   }
 
   SUBCASE("absolute paths inside the workspace are allowed") {
@@ -523,16 +535,33 @@ TEST_CASE(
     CHECK(outcome.content == "in\n");
   }
 
-  SUBCASE("a dot-dot that stays inside the workspace is allowed") {
+  SUBCASE("leading @ prefix is stripped and dot-dot resolves cleanly") {
     WriteFile(JoinPath(workspace.Path(), "ok2.txt"), "in\n");
     const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c4", "read", R"({"path":"sub/../ok2.txt"})");
+        RunOne(loop, pipeline, "c4", "read", R"({"path":"@sub/../ok2.txt"})");
     CHECK(outcome.success == true);
     CHECK(outcome.content == "in\n");
   }
+
+  SUBCASE("tilde expands against HOME") {
+    const char* prev_home = std::getenv("HOME");
+    std::string saved = prev_home ? prev_home : "";
+    ::setenv("HOME", outside.Path().c_str(), 1);
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "c5", "read", R"({"path":"~/secret.txt"})");
+    if (prev_home) {
+      ::setenv("HOME", saved.c_str(), 1);
+    } else {
+      ::unsetenv("HOME");
+    }
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "outside text\n");
+  }
 }
 
-TEST_CASE("ToolPipeline authorization: symlinks cannot escape the workspace") {
+TEST_CASE(
+    "ToolPipeline path resolution: symlinks follow OS permissions while "
+    "dangling symlinks fail on write") {
   pike::EventLoop loop;
   TempDir workspace;
   TempDir outside;
@@ -540,68 +569,40 @@ TEST_CASE("ToolPipeline authorization: symlinks cannot escape the workspace") {
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
 
   REQUIRE(::symlink(JoinPath(outside.Path(), "secret.txt").c_str(),
-                    JoinPath(workspace.Path(), "leak.txt").c_str()) == 0);
+                    JoinPath(workspace.Path(), "link.txt").c_str()) == 0);
   REQUIRE(::symlink(outside.Path().c_str(),
-                    JoinPath(workspace.Path(), "leakdir").c_str()) == 0);
-  REQUIRE(::symlink(JoinPath(outside.Path(), "planted.txt").c_str(),
+                    JoinPath(workspace.Path(), "linkdir").c_str()) == 0);
+  REQUIRE(::symlink(JoinPath(outside.Path(), "dangling_target.txt").c_str(),
                     JoinPath(workspace.Path(), "dangling.txt").c_str()) == 0);
 
-  SUBCASE("reading through a symlinked file is rejected") {
+  SUBCASE("reading through a symlinked file succeeds") {
     const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c1", "read", R"({"path":"leak.txt"})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
-    CHECK(outcome.error.message.find("escapes the workspace") !=
-          std::string::npos);
+        RunOne(loop, pipeline, "c1", "read", R"({"path":"link.txt"})");
+    CHECK(outcome.success == true);
+    CHECK(outcome.content == "outside secret\n");
   }
 
-  SUBCASE("reading through a symlinked directory is rejected") {
-    const ToolOutcome outcome = RunOne(loop, pipeline, "c2", "read",
-                                       R"({"path":"leakdir/secret.txt"})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
+  SUBCASE("reading and editing through a symlinked directory succeeds") {
+    const ToolOutcome r = RunOne(loop, pipeline, "c2", "read",
+                                 R"({"path":"linkdir/secret.txt"})");
+    CHECK(r.success == true);
+    CHECK(r.content == "outside secret\n");
+
+    const ToolOutcome e = RunOne(
+        loop, pipeline, "c3", "edit",
+        R"({"path":"linkdir/secret.txt","edits":[{"oldText":"outside","newText":"updated"}]})");
+    CHECK(e.success == true);
+    CHECK(ReadFileText(outside.Path(), "secret.txt") == "updated secret\n");
   }
 
-  SUBCASE("writing through a symlinked directory is rejected") {
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c3", "write",
-               R"({"path":"leakdir/planted.txt","content":"pwned\n"})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
-    CHECK(::access(JoinPath(outside.Path(), "planted.txt").c_str(), F_OK) != 0);
-  }
-
-  SUBCASE("writing through a dangling symlink is rejected") {
+  SUBCASE("writing through a dangling symlink is still rejected") {
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "c4", "write",
-               R"({"path":"dangling.txt","content":"pwned\n"})");
+               R"({"path":"dangling.txt","content":"nope\n"})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
-    CHECK(::access(JoinPath(outside.Path(), "planted.txt").c_str(), F_OK) != 0);
-  }
-
-  SUBCASE("a symlink to a file inside the workspace remains usable") {
-    WriteFile(JoinPath(workspace.Path(), "inside.txt"), "inside\n");
-    REQUIRE(::symlink(JoinPath(workspace.Path(), "inside.txt").c_str(),
-                      JoinPath(workspace.Path(), "alias.txt").c_str()) == 0);
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c5", "read", R"({"path":"alias.txt"})");
-    CHECK(outcome.success == true);
-    CHECK(outcome.content == "inside\n");
-  }
-
-  SUBCASE(
-      "writing through a symlink to a file inside the workspace remains "
-      "usable") {
-    WriteFile(JoinPath(workspace.Path(), "inside.txt"), "inside\n");
-    REQUIRE(::symlink(JoinPath(workspace.Path(), "inside.txt").c_str(),
-                      JoinPath(workspace.Path(), "write-alias.txt").c_str()) ==
-            0);
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c6", "write",
-               R"({"path":"write-alias.txt","content":"updated\n"})");
-    CHECK(outcome.success == true);
-    CHECK(ReadFileText(workspace.Path(), "inside.txt") == "updated\n");
+    CHECK(::access(JoinPath(outside.Path(), "dangling_target.txt").c_str(),
+                   F_OK) != 0);
   }
 }
 
@@ -934,62 +935,34 @@ TEST_CASE(
   CHECK(ReadFileText(workspace.Path(), "code.txt") == "alpha\n");
 }
 
-TEST_CASE("ToolPipeline edit: symlink escapes are rejected before any write") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  TempDir outside;
-  WriteFile(JoinPath(outside.Path(), "secret.txt"), "outside text\n");
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
-
-  REQUIRE(::symlink(JoinPath(outside.Path(), "secret.txt").c_str(),
-                    JoinPath(workspace.Path(), "leak.txt").c_str()) == 0);
-  REQUIRE(::symlink(outside.Path().c_str(),
-                    JoinPath(workspace.Path(), "leakdir").c_str()) == 0);
-
-  SUBCASE("editing through a symlinked file is rejected") {
-    const ToolOutcome outcome = RunOne(
-        loop, pipeline, "leak_file", "edit",
-        R"({"path":"leak.txt","edits":[{"oldText":"outside","newText":"pwned"}]})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
-    CHECK(outcome.error.message.find("escapes the workspace") !=
-          std::string::npos);
-    CHECK(ReadFileText(outside.Path(), "secret.txt") == "outside text\n");
-  }
-
-  SUBCASE("editing inside a symlinked directory is rejected") {
-    WriteFile(JoinPath(outside.Path(), "secret.txt"), "outside text\n");
-    const ToolOutcome outcome = RunOne(
-        loop, pipeline, "leak_dir", "edit",
-        R"({"path":"leakdir/secret.txt","edits":[{"oldText":"outside","newText":"pwned"}]})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
-    CHECK(ReadFileText(outside.Path(), "secret.txt") == "outside text\n");
-  }
-}
-
 TEST_CASE(
-    "ToolPipeline schema: the model sees read/write/edit and no legacy names") {
+    "ToolPipeline schema: default active tools match pi and no legacy names") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
 
   const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 5);
+  REQUIRE(schemas.size() == 4);
   CHECK(schemas[0].name == "read");
-  CHECK(schemas[1].name == "write");
+  CHECK(schemas[1].name == "bash");
   CHECK(schemas[2].name == "edit");
-  CHECK(schemas[3].name == "bash");
-  CHECK(schemas[4].name == "codemode");
+  CHECK(schemas[3].name == "write");
 
   CHECK(schemas[0].parameters_json.find("\"offset\"") != std::string::npos);
   CHECK(schemas[0].parameters_json.find("\"limit\"") != std::string::npos);
+  CHECK(schemas[1].parameters_json.find("\"timeout\"") != std::string::npos);
+  CHECK(schemas[1].parameters_json.find("timeout_ms") == std::string::npos);
   CHECK(schemas[2].description.find("non-overlapping") != std::string::npos);
   CHECK(schemas[2].parameters_json.find("\"edits\"") != std::string::npos);
   CHECK(schemas[2].parameters_json.find("\"oldText\"") != std::string::npos);
   CHECK(schemas[2].parameters_json.find("\"newText\"") != std::string::npos);
   CHECK(schemas[2].parameters_json.find("old_text") == std::string::npos);
-  CHECK(schemas[4].parameters_json.find("tools.edit") != std::string::npos);
+
+  CHECK(pipeline.HasTool("grep"));
+  CHECK(pipeline.HasTool("find"));
+  CHECK(pipeline.HasTool("ls"));
+  CHECK(pipeline.HasTool("codemode"));
+  CHECK(pipeline.HasTool("tool_search"));
 
   CHECK(!pipeline.HasTool("read_file"));
   CHECK(!pipeline.HasTool("write_file"));
@@ -1000,46 +973,6 @@ TEST_CASE(
   CHECK(legacy.success == false);
   CHECK(legacy.error.code == pike::ErrorCode::kToolValidationFailed);
   CHECK(legacy.error.message.find("unknown tool") != std::string::npos);
-}
-
-namespace {
-
-// The hand-written schema literals the derivation in ToolPipeline.cpp
-// replaced, copied verbatim before the change. Byte-identity against them is
-// the migration guarantee: deriving the published schemas from the wire
-// structs must not change a single byte the model sees.
-constexpr std::string_view kFrozenReadSchema =
-    R"({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)."},"offset":{"type":"integer","minimum":1,"description":"Line number to start reading from (1-indexed)."},"limit":{"type":"integer","minimum":1,"description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false})";
-constexpr std::string_view kFrozenWriteSchema =
-    R"({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to write (relative or absolute)."},"content":{"type":"string","description":"Content to write to the file; missing parent directories are created."}},"required":["path","content"],"additionalProperties":false})";
-constexpr std::string_view kFrozenEditSchema =
-    R"({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to edit (relative or absolute)."},"edits":{"type":"array","minItems":1,"description":"One or more targeted replacements, each matched against the original file. Every oldText must be unique and must not overlap another edit; merge nearby changes into one edit.","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text for one targeted replacement. Must occur exactly once in the original file and must not overlap another edits[].oldText."},"newText":{"type":"string","description":"Replacement text for this targeted edit."}},"required":["oldText","newText"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false})";
-constexpr std::string_view kFrozenBashSchema =
-    R"({"type":"object","properties":{"command":{"type":"string","description":"Shell command executed with /bin/sh -c inside the workspace."},"timeout_ms":{"type":"integer","minimum":1,"description":"Per-invocation timeout ceiling in milliseconds."}},"required":["command"],"additionalProperties":false})";
-constexpr std::string_view kFrozenCodemodeSchema =
-    R"({"type":"object","properties":{"script":{"type":"string","description":"JavaScript program executed in an embedded QuickJS sandbox. It may use top-level await and return a value. The global tools object exposes read, write, edit, bash, and call(name, args); each returns a Promise. tools.edit accepts { path, edits: [{ oldText, newText }] }."},"timeout_ms":{"type":"integer","minimum":1,"description":"Per-invocation wall-clock timeout ceiling in milliseconds."}},"required":["script"],"additionalProperties":false})";
-
-}  // namespace
-
-TEST_CASE(
-    "ToolPipeline schema: generated schemas are byte-identical to the frozen "
-    "literals") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
-
-  const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 5);
-  CHECK(schemas[0].name == "read");
-  CHECK(schemas[0].parameters_json == kFrozenReadSchema);
-  CHECK(schemas[1].name == "write");
-  CHECK(schemas[1].parameters_json == kFrozenWriteSchema);
-  CHECK(schemas[2].name == "edit");
-  CHECK(schemas[2].parameters_json == kFrozenEditSchema);
-  CHECK(schemas[3].name == "bash");
-  CHECK(schemas[3].parameters_json == kFrozenBashSchema);
-  CHECK(schemas[4].name == "codemode");
-  CHECK(schemas[4].parameters_json == kFrozenCodemodeSchema);
 }
 
 TEST_CASE(
@@ -1115,12 +1048,21 @@ TEST_CASE(
     CHECK(outcome.content.find("[stderr]") != std::string::npos);
   }
 
-  SUBCASE("a per-call timeout kills the command with a kTimeout outcome") {
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c4", "bash",
-               R"({"command":"sleep 5","timeout_ms":100})");
+  SUBCASE(
+      "a per-call timeout (seconds) kills the command with a kTimeout "
+      "outcome") {
+    const ToolOutcome outcome = RunOne(
+        loop, pipeline, "c4", "bash", R"({"command":"sleep 5","timeout":0.1})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kTimeout);
+  }
+
+  SUBCASE("retired timeout_ms parameter is rejected by schema validation") {
+    const ToolOutcome outcome =
+        RunOne(loop, pipeline, "c4b", "bash",
+               R"({"command":"echo hi","timeout_ms":100})");
+    CHECK(outcome.success == false);
+    CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
   }
 
   SUBCASE("a failing command does not block the batch") {
@@ -1152,33 +1094,32 @@ TEST_CASE(
       loop,
       {.workspace_root = workspace.Path(), .codemode_max_output_bytes = kCap}};
 
-  SUBCASE("an oversized completion value keeps the head and marks truncation") {
+  SUBCASE(
+      "an oversized completion value spills to temp file and marks "
+      "truncation") {
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "c_big", "codemode",
-               R"({"script":"return 'x'.repeat(100000);"})");
+               R"({"code":"return 'x'.repeat(100000);"})");
     CHECK(outcome.success == true);
-    // Head-truncated at the configured cap, exactly like bash output, with
-    // the same deterministic marker.
-    CHECK(outcome.content.size() ==
-          kCap + std::string{"\n[output truncated]\n"}.size());
-    CHECK(outcome.content.find_first_not_of('x') == kCap);
-    CHECK(outcome.content.substr(kCap) == "\n[output truncated]\n");
+    CHECK(outcome.content.find("Script completed") != std::string::npos);
+    CHECK(outcome.content.find("[Full output:") != std::string::npos);
+    CHECK(outcome.content.find("[output truncated]") != std::string::npos);
   }
 
-  SUBCASE("a small completion value passes through unchanged") {
+  SUBCASE("a small completion value passes through without truncation") {
     const ToolOutcome outcome =
         RunOne(loop, pipeline, "c_small", "codemode",
-               R"({"script":"return 'short and sweet';"})");
+               R"({"code":"return 'short and sweet';"})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content == "short and sweet");
+    CHECK(outcome.content.find("Output:\nshort and sweet") !=
+          std::string::npos);
+    CHECK(outcome.content.find("[output truncated]") == std::string::npos);
   }
 
-  SUBCASE("a value exactly at the cap is not marked truncated") {
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c_exact", "codemode",
-               R"({"script":"return 'x'.repeat(1024);"})");
+  SUBCASE("a value within the cap is not marked truncated") {
+    const ToolOutcome outcome = RunOne(loop, pipeline, "c_exact", "codemode",
+                                       R"({"code":"return 'x'.repeat(512);"})");
     CHECK(outcome.success == true);
-    CHECK(outcome.content.size() == kCap);
     CHECK(outcome.content.find("[output truncated]") == std::string::npos);
   }
 }
@@ -1195,10 +1136,10 @@ TEST_CASE("ToolPipeline: CancelActive stops the in-flight bash child") {
       pike::EventLoop::Milliseconds{50},
       [&] { cancel_reported = pipeline.CancelActive() == 1; });
 
-  const std::vector<ToolCallRequest> calls{ToolCallRequest{
-      .id = "c_cancel",
-      .name = "bash",
-      .arguments = R"({"command":"sleep 30","timeout_ms":3000})"}};
+  const std::vector<ToolCallRequest> calls{
+      ToolCallRequest{.id = "c_cancel",
+                      .name = "bash",
+                      .arguments = R"({"command":"sleep 30","timeout":3})"}};
   const std::vector<ToolOutcome> outcomes =
       pike::test::ExecuteBatchSync(loop, pipeline, calls);
   (void)loop.CancelTimer(timer);
@@ -1463,7 +1404,7 @@ TEST_CASE(
   CHECK(!pipeline.HasTool("mcp__fake__missing"));
 
   const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 6);  // five built-ins + one dynamic tool.
+  REQUIRE(schemas.size() == 5);  // four default built-ins + one dynamic tool.
   CHECK(schemas.back().name == "mcp__fake__echo");
   CHECK(schemas.back().description == "Echo text through an MCP server.");
   CHECK(schemas.back().parameters_json.find("\"text\"") != std::string::npos);
@@ -1709,4 +1650,254 @@ TEST_CASE("ToolPipeline stops dispatching an unregistered dynamic tool") {
   REQUIRE(outcomes.size() == 1);
   CHECK(!outcomes[0].success);
   CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
+}
+
+TEST_CASE(
+    "ToolPipeline read: detects PNG/JPEG/GIF/WebP/BMP images and returns "
+    "ImageBlock") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  // Minimal valid 1x1 PNG header + IHDR chunk (24 bytes).
+  const std::string png_bytes{
+      "\x89PNG\r\n\x1a\n"
+      "\x00\x00\x00\x0dIHDR"
+      "\x00\x00\x00\x04\x00\x00\x00\x02\x08\x02\x00\x00\x00",
+      29};
+  WriteFile(JoinPath(workspace.Path(), "sample.png"), png_bytes);
+
+  // Minimal GIF89a 3x5 header.
+  const std::string gif_bytes{"GIF89a\x03\x00\x05\x00\x00\x00\x00", 13};
+  WriteFile(JoinPath(workspace.Path(), "anim.gif"), gif_bytes);
+
+  // Minimal valid BMP (BITMAPINFOHEADER, 2x3, 24bpp).
+  std::string bmp_bytes(58, '\0');
+  bmp_bytes[0] = 'B';
+  bmp_bytes[1] = 'M';
+  bmp_bytes[2] = 58;   // file_size
+  bmp_bytes[10] = 54;  // pixel_off
+  bmp_bytes[14] = 40;  // dib_size (BITMAPINFOHEADER)
+  bmp_bytes[18] = 2;   // width
+  bmp_bytes[22] = 3;   // height
+  bmp_bytes[26] = 1;   // planes
+  bmp_bytes[28] = 24;  // bpp
+  WriteFile(JoinPath(workspace.Path(), "icon.bmp"), bmp_bytes);
+
+  // Minimal valid JPEG (SOI + SOF0 6x4 + EOI).
+  const std::string jpeg_bytes{
+      "\xFF\xD8\xFF\xC0\x00\x0B\x08\x00\x04\x00\x06\x01\x01\x11\x00\xFF\xD9",
+      17};
+  WriteFile(JoinPath(workspace.Path(), "photo.jpg"), jpeg_bytes);
+
+  // Minimal valid WebP (VP8X 8x5).
+  std::string webp_bytes(30, '\0');
+  webp_bytes.replace(0, 4, "RIFF");
+  webp_bytes[4] = 22;
+  webp_bytes.replace(8, 4, "WEBP");
+  webp_bytes.replace(12, 4, "VP8X");
+  webp_bytes[16] = 10;
+  webp_bytes[24] = 7;  // width - 1 = 7 -> 8
+  webp_bytes[27] = 4;  // height - 1 = 4 -> 5
+  WriteFile(JoinPath(workspace.Path(), "banner.webp"), webp_bytes);
+
+  const ToolOutcome png =
+      RunOne(loop, pipeline, "r_png", "read", R"({"path":"sample.png"})");
+  REQUIRE(png.success);
+  CHECK(png.content.find("image/png") != std::string::npos);
+  CHECK(png.content.find("4x2") != std::string::npos);
+  REQUIRE(png.content_blocks.size() == 2);
+  const auto* png_img =
+      std::get_if<pike::ai::ImageBlock>(&png.content_blocks[1]);
+  REQUIRE(png_img != nullptr);
+  CHECK(png_img->mime_type == "image/png");
+  CHECK_FALSE(png_img->data.empty());
+  REQUIRE(png.structured_json.has_value());
+  CHECK(png.structured_json->find(R"("type":"image")") != std::string::npos);
+
+  const ToolOutcome gif =
+      RunOne(loop, pipeline, "r_gif", "read", R"({"path":"anim.gif"})");
+  REQUIRE(gif.success);
+  CHECK(gif.content.find("image/gif") != std::string::npos);
+  CHECK(gif.content.find("3x5") != std::string::npos);
+
+  const ToolOutcome bmp =
+      RunOne(loop, pipeline, "r_bmp", "read", R"({"path":"icon.bmp"})");
+  REQUIRE(bmp.success);
+  CHECK(bmp.content.find("image/bmp") != std::string::npos);
+  CHECK(bmp.content.find("2x3") != std::string::npos);
+
+  const ToolOutcome jpg =
+      RunOne(loop, pipeline, "r_jpg", "read", R"({"path":"photo.jpg"})");
+  REQUIRE(jpg.success);
+  CHECK(jpg.content.find("image/jpeg") != std::string::npos);
+  CHECK(jpg.content.find("6x4") != std::string::npos);
+
+  const ToolOutcome webp =
+      RunOne(loop, pipeline, "r_webp", "read", R"({"path":"banner.webp"})");
+  REQUIRE(webp.success);
+  CHECK(webp.content.find("image/webp") != std::string::npos);
+  CHECK(webp.content.find("8x5") != std::string::npos);
+}
+
+TEST_CASE("ToolPipeline bash: injects PIKE_* session env vars") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  pipeline.SetBashSessionEnv(pike::tools::BashSessionEnv{
+      .session_id = "sess-123",
+      .session_file = "/tmp/sess-123.jsonl",
+      .model = "claude-sonnet",
+      .reasoning_level = "high",
+      .provider = "anthropic",
+  });
+
+  const ToolOutcome outcome = RunOne(
+      loop, pipeline, "env_check", "bash",
+      R"({"command":"printf '%s|%s|%s|%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_SESSION_FILE\" \"$PIKE_MODEL\" \"$PIKE_REASONING_LEVEL\" \"$PIKE_PROVIDER\""})");
+  REQUIRE(outcome.success);
+  CHECK(outcome.content.find(
+            "sess-123|/tmp/sess-123.jsonl|claude-sonnet|high|anthropic") !=
+        std::string::npos);
+}
+
+TEST_CASE("ToolPipeline built-in search tools: grep, find, and ls") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  REQUIRE(::mkdir(JoinPath(workspace.Path(), "src").c_str(), 0755) == 0);
+  WriteFile(JoinPath(workspace.Path(), "src/alpha.cpp"),
+            "int alpha = 1;\nint needle_value = 42;\nint omega = 9;\n");
+  WriteFile(JoinPath(workspace.Path(), "src/beta.txt"),
+            "hello world\nNEEDLE_VALUE here\n");
+  WriteFile(JoinPath(workspace.Path(), ".hidden"), "secret\n");
+
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  const ToolOutcome ls_out =
+      RunOne(loop, pipeline, "c_ls", "ls", R"({"path":"."})");
+  REQUIRE(ls_out.success);
+  CHECK(ls_out.content.find(".hidden") != std::string::npos);
+  CHECK(ls_out.content.find("src/") != std::string::npos);
+
+  const ToolOutcome find_out =
+      RunOne(loop, pipeline, "c_find", "find", R"({"pattern":"*.cpp"})");
+  REQUIRE(find_out.success);
+  CHECK(find_out.content.find("src/alpha.cpp") != std::string::npos);
+  CHECK(find_out.content.find("beta.txt") == std::string::npos);
+
+  const ToolOutcome grep_out =
+      RunOne(loop, pipeline, "c_grep", "grep",
+             R"({"pattern":"needle_value","ignoreCase":true,"context":1})");
+  REQUIRE(grep_out.success);
+  CHECK(grep_out.content.find("alpha.cpp:2:") != std::string::npos);
+  CHECK(grep_out.content.find("beta.txt:2:") != std::string::npos);
+  CHECK(grep_out.content.find("int alpha = 1;") != std::string::npos);
+}
+
+TEST_CASE(
+    "ToolPipeline selection, tool_search BM25 promotion, and codemode.mode") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  // Register a deferred dynamic tool.
+  REQUIRE(
+      pipeline
+          .RegisterTool(pike::tools::DynamicTool{
+              .schema = {.name = "mcp__billing__create_invoice",
+                         .description = "Create a customer invoice for billing",
+                         .parameters_json = R"({"type":"object"})"},
+              .exposure = pike::tools::ToolExposure::kDeferred,
+              .start = [](const ToolCallRequest&,
+                          pike::tools::DynamicTool::CompletionCallback done)
+                  -> pike::tools::AsyncToolOp {
+                done(std::string{"inv_001"});
+                return {};
+              },
+          })
+          .has_value());
+
+  // Deferred tool is not initially declared in ToolSchemas().
+  auto has_schema = [&](std::string_view name) {
+    for (const auto& s : pipeline.ToolSchemas()) {
+      if (s.name == name) return true;
+    }
+    return false;
+  };
+  CHECK_FALSE(has_schema("mcp__billing__create_invoice"));
+
+  // Apply --tools modifier (+grep,+tool_search,-write).
+  pike::tools::ToolSelectionOptions sel;
+  sel.cli_tools = std::vector<std::string>{"+grep", "+tool_search", "-write"};
+  pipeline.ConfigureToolSelection(sel);
+  CHECK(has_schema("read"));
+  CHECK(has_schema("grep"));
+  CHECK(has_schema("tool_search"));
+  CHECK_FALSE(has_schema("write"));
+
+  // tool_search finds and activates mcp__billing__create_invoice, notifying the
+  // observer.
+  std::vector<std::string> observed_added;
+  pipeline.SetToolsActivatedObserver(
+      [&observed_added](std::vector<pike::ai::ToolSchema> added) {
+        for (const auto& s : added) observed_added.push_back(s.name);
+      });
+  const ToolOutcome search_out = RunOne(loop, pipeline, "ts1", "tool_search",
+                                        R"({"query":"customer invoice"})");
+  REQUIRE(search_out.success);
+  CHECK(search_out.content.find("mcp__billing__create_invoice") !=
+        std::string::npos);
+  CHECK(has_schema("mcp__billing__create_invoice"));
+  REQUIRE(observed_added.size() == 1);
+  CHECK(observed_added[0] == "mcp__billing__create_invoice");
+
+  // codemode.mode = "only" via SetCodemodeConfig() hides individual tools live.
+  sel.cli_tools = std::vector<std::string>{"+codemode"};
+  sel.codemode_mode = "on";
+  pipeline.ConfigureToolSelection(sel);
+  CHECK(pipeline.ToolSchemas().size() > 1);
+  pipeline.SetCodemodeConfig("only", 4096);
+  const auto only_schemas = pipeline.ToolSchemas();
+  REQUIRE(only_schemas.size() == 1);
+  CHECK(only_schemas[0].name == "codemode");
+  pipeline.SetCodemodeConfig("on", 4096);
+  CHECK(pipeline.ToolSchemas().size() > 1);
+
+  // `--tools` +/- deltas apply to dynamic MCP tools registered later.
+  pike::tools::ToolSelectionOptions late_sel;
+  late_sel.cli_tools =
+      std::vector<std::string>{"-mcp__late__direct", "+mcp__late__deferred"};
+  pipeline.ConfigureToolSelection(late_sel);
+  auto noop_start = [](const ToolCallRequest&,
+                       pike::tools::DynamicTool::CompletionCallback done)
+      -> pike::tools::AsyncToolOp {
+    done(std::string{"ok"});
+    return {};
+  };
+  REQUIRE(pipeline
+              .RegisterTool(pike::tools::DynamicTool{
+                  .schema = {.name = "mcp__late__direct",
+                             .description = "Direct tool excluded by -name",
+                             .parameters_json = R"({"type":"object"})"},
+                  .exposure = pike::tools::ToolExposure::kDirect,
+                  .start = noop_start,
+              })
+              .has_value());
+  REQUIRE(pipeline
+              .RegisterTool(pike::tools::DynamicTool{
+                  .schema = {.name = "mcp__late__deferred",
+                             .description = "Deferred tool enabled by +name",
+                             .parameters_json = R"({"type":"object"})"},
+                  .exposure = pike::tools::ToolExposure::kDeferred,
+                  .start = noop_start,
+              })
+              .has_value());
+  CHECK_FALSE(has_schema("mcp__late__direct"));
+  CHECK(has_schema("mcp__late__deferred"));
+
+  // --no-tools yields empty declared tool set.
+  pike::tools::ToolSelectionOptions no_tools_sel;
+  no_tools_sel.no_tools = true;
+  pipeline.ConfigureToolSelection(no_tools_sel);
+  CHECK(pipeline.ToolSchemas().empty());
 }

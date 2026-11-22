@@ -50,6 +50,9 @@ struct SessionCoordinator::Impl {
   void AttachPipelineObservers();
   void ApplyModelMetadata(const pike::ai::ModelInfo& info);
   void RefreshModelMetadata();
+  void RefreshBashSessionEnv();
+  void SyncActiveToolsFromHistory();
+  [[nodiscard]] std::string BuildCodemodeStoreJson() const;
   void EnsureResourceLoader();
   void InitResources();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot,
@@ -86,6 +89,7 @@ struct SessionCoordinator::Impl {
   Result<void> SubmitExportSession(const ExportSession& command);
   Result<void> SubmitSetProjectTrust(const SetProjectTrust& command);
   Result<void> SubmitReloadResources(const ReloadResources& command);
+  Result<void> SubmitManageMcp(const ManageMcp& command);
   Result<void> Submit(const SessionCommand& command);
   [[nodiscard]] bool HasActiveWork() const noexcept;
 
@@ -110,6 +114,8 @@ struct SessionCoordinator::Impl {
   std::function<void()> active_user_bash_cancel{};
   std::function<void()> active_compact_cancel{};
   bool active_reload_in_flight{false};
+  bool active_mcp_in_flight{false};
+  std::vector<pike::ai::ToolSchema> pending_tools_added{};
   std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
   std::optional<pike::config::ResourceSnapshot> current_resources{};
   std::uint64_t reload_generation{0};

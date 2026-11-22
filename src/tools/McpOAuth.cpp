@@ -1634,4 +1634,38 @@ const McpOAuthConfig& McpOAuthSession::config() const noexcept {
   return impl_->config;
 }
 
+Result<bool> McpOAuthSession::RemoveCredential(
+    std::string_view server_url, std::string credential_store_path) {
+  PIKE_ASSIGN_OR_RETURN(
+      const std::string path,
+      ResolveCredentialStorePath(std::move(credential_store_path)));
+  PIKE_ASSIGN_OR_RETURN(std::vector<CredentialRecord> credentials,
+                        ReadCredentialStore(path));
+  const std::size_t before = credentials.size();
+  credentials.erase(std::remove_if(credentials.begin(), credentials.end(),
+                                   [server_url](const CredentialRecord& entry) {
+                                     return entry.server_url == server_url;
+                                   }),
+                    credentials.end());
+  if (credentials.size() == before) {
+    return false;
+  }
+  PIKE_TRY(WriteCredentialStore(path, credentials));
+  return true;
+}
+
+Result<bool> McpOAuthSession::HasCredential(std::string_view server_url,
+                                            std::string credential_store_path) {
+  PIKE_ASSIGN_OR_RETURN(
+      const std::string path,
+      ResolveCredentialStorePath(std::move(credential_store_path)));
+  PIKE_ASSIGN_OR_RETURN(const std::vector<CredentialRecord> credentials,
+                        ReadCredentialStore(path));
+  return std::any_of(credentials.begin(), credentials.end(),
+                     [server_url](const CredentialRecord& entry) {
+                       return entry.server_url == server_url &&
+                              !entry.access_token.empty();
+                     });
+}
+
 }  // namespace pike::tools

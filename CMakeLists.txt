@@ -127,6 +127,9 @@ target_link_libraries(pike_ai
 # ---- Tools Layer (pike_tools): five-stage Tool Pipeline, built-in tools ----
 add_library(pike_tools STATIC
   src/tools/ToolPipeline.cpp
+  src/tools/ToolSearchRanker.cpp
+  src/tools/ToolImageUtils.cpp
+  src/tools/BuiltinSearchTools.cpp
   src/tools/CodemodeSandbox.cpp
   src/tools/McpProtocol.cpp
   src/tools/McpPeer.cpp
@@ -196,6 +199,7 @@ target_link_libraries(pike_frontend_runtime
 # ---- Frontend CLI Library (pike_frontend_cli) ----
 add_library(pike_frontend_cli STATIC
   src/frontend/cli/CliApp.cpp
+  src/frontend/cli/McpCommand.cpp
   src/frontend/cli/ModelsCommand.cpp
   src/frontend/cli/PrintMode.cpp
   src/frontend/cli/SessionsCommand.cpp

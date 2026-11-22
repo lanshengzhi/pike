@@ -23,8 +23,10 @@ struct McpServerConfig {
   std::string name{};  // [A-Za-z0-9_-]{1,64}
   std::vector<std::string>
       argv{};  // Command + args; exec'd directly, no shell.
+  std::vector<std::pair<std::string, std::string>> env{};
+  std::string cwd{};
   std::chrono::milliseconds initialize_timeout{10000};
-  std::chrono::milliseconds request_timeout{30000};
+  std::chrono::milliseconds request_timeout{60000};
   std::size_t max_frame_bytes{McpFrameDecoder::kDefaultMaxFrameBytes};
   // Rolling cap on captured stderr diagnostics (oldest lines are dropped).
   std::size_t max_stderr_bytes{64u << 10};
@@ -72,6 +74,8 @@ class McpStdioClient final : public McpToolSource {
   [[nodiscard]] bool Running() const noexcept override;
   [[nodiscard]] const std::string& ServerName() const noexcept override;
   [[nodiscard]] const McpServerInfo& Info() const noexcept;
+  [[nodiscard]] bool HasResources() const noexcept override;
+  [[nodiscard]] const std::string& Instructions() const noexcept override;
   [[nodiscard]] const std::vector<McpToolDescriptor>& Tools()
       const noexcept override;
   // Captured stderr lines (bounded rolling tail, in arrival order).
@@ -83,6 +87,18 @@ class McpStdioClient final : public McpToolSource {
   [[nodiscard]] McpOperation StartCallTool(
       std::string_view tool_name, std::string_view arguments_json,
       CallToolCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
+
+  [[nodiscard]] McpOperation StartListResources(
+      std::string_view cursor, ListResourcesCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
+
+  [[nodiscard]] McpOperation StartListResourceTemplates(
+      std::string_view cursor, ListResourceTemplatesCallback on_complete,
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
+
+  [[nodiscard]] McpOperation StartReadResource(
+      std::string_view uri, ReadResourceCallback on_complete,
       std::optional<std::chrono::milliseconds> timeout = std::nullopt) override;
 
   // Non-blocking orderly shutdown: closes stdin and schedules a grace timer

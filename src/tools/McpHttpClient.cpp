@@ -376,7 +376,31 @@ struct McpHttpClient::Impl {
     pike::HttpRequest request;
     request.method = "POST";
     request.url = config.url;
-    request.headers.reserve(6);
+    request.headers.reserve(6 + config.headers.size());
+    for (const auto& [name, value] : config.headers) {
+      if (name.empty()) {
+        continue;
+      }
+      auto equals_ci = [](std::string_view a, std::string_view b) {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+          if (std::tolower(static_cast<unsigned char>(a[i])) !=
+              std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (equals_ci(name, "Content-Type") || equals_ci(name, "Accept") ||
+          equals_ci(name, kSessionHeader) ||
+          equals_ci(name, kProtocolVersionHeader)) {
+        continue;
+      }
+      if (!authorization_header.empty() && equals_ci(name, "Authorization")) {
+        continue;
+      }
+      request.headers.push_back(pike::HttpHeader{.name = name, .value = value});
+    }
     request.headers.push_back(
         pike::HttpHeader{.name = "Content-Type", .value = "application/json"});
     request.headers.push_back(pike::HttpHeader{
@@ -506,17 +530,39 @@ struct McpHttpClient::Impl {
     pike::HttpRequest request;
     request.method = "DELETE";
     request.url = config.url;
+    std::string oauth_auth;
+    if (oauth_session != nullptr) {
+      oauth_auth = oauth_session->CurrentBearerHeader();
+    }
+    for (const auto& [name, value] : config.headers) {
+      if (name.empty()) continue;
+      auto equals_ci = [](std::string_view a, std::string_view b) {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+          if (std::tolower(static_cast<unsigned char>(a[i])) !=
+              std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (equals_ci(name, kSessionHeader) ||
+          equals_ci(name, kProtocolVersionHeader)) {
+        continue;
+      }
+      if (!oauth_auth.empty() && equals_ci(name, "Authorization")) {
+        continue;
+      }
+      request.headers.push_back(pike::HttpHeader{.name = name, .value = value});
+    }
     request.headers.push_back(pike::HttpHeader{
         .name = std::string{kSessionHeader}, .value = session_id});
     request.headers.push_back(
         pike::HttpHeader{.name = std::string{kProtocolVersionHeader},
                          .value = std::string{kProtocolVersion}});
-    if (oauth_session != nullptr) {
-      if (std::string auth = oauth_session->CurrentBearerHeader();
-          !auth.empty()) {
-        request.headers.push_back(pike::HttpHeader{.name = "Authorization",
-                                                   .value = std::move(auth)});
-      }
+    if (!oauth_auth.empty()) {
+      request.headers.push_back(pike::HttpHeader{
+          .name = "Authorization", .value = std::move(oauth_auth)});
     }
     const std::chrono::milliseconds timeout =
         std::min(config.request_timeout, std::chrono::milliseconds{5000});
@@ -731,6 +777,14 @@ const McpServerInfo& McpHttpClient::Info() const noexcept {
   return impl_->peer.Info();
 }
 
+bool McpHttpClient::HasResources() const noexcept {
+  return impl_->peer.HasResources();
+}
+
+const std::string& McpHttpClient::Instructions() const noexcept {
+  return impl_->peer.Instructions();
+}
+
 const std::vector<McpToolDescriptor>& McpHttpClient::Tools() const noexcept {
   return impl_->peer.Tools();
 }
@@ -750,6 +804,59 @@ McpOperation McpHttpClient::StartCallTool(
       impl.MakeExchange(),
       [&loop = impl.loop, op,
        cb = std::move(on_complete)](McpResult<McpCallResult> result) mutable {
+        if (cb) {
+          cb(std::move(result));
+        }
+        loop.Complete(op);
+      });
+  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
+}
+
+McpOperation McpHttpClient::StartListResources(
+    std::string_view cursor, ListResourcesCallback on_complete,
+    std::optional<std::chrono::milliseconds> timeout) {
+  Impl& impl = *impl_;
+  const pike::OpId op = impl.loop.CreateOp();
+  auto inner = impl.peer.StartListResources(
+      cursor, timeout.value_or(impl.config.request_timeout),
+      impl.MakeExchange(),
+      [&loop = impl.loop, op, cb = std::move(on_complete)](
+          McpResult<McpResourcesPage> result) mutable {
+        if (cb) {
+          cb(std::move(result));
+        }
+        loop.Complete(op);
+      });
+  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
+}
+
+McpOperation McpHttpClient::StartListResourceTemplates(
+    std::string_view cursor, ListResourceTemplatesCallback on_complete,
+    std::optional<std::chrono::milliseconds> timeout) {
+  Impl& impl = *impl_;
+  const pike::OpId op = impl.loop.CreateOp();
+  auto inner = impl.peer.StartListResourceTemplates(
+      cursor, timeout.value_or(impl.config.request_timeout),
+      impl.MakeExchange(),
+      [&loop = impl.loop, op, cb = std::move(on_complete)](
+          McpResult<McpResourceTemplatesPage> result) mutable {
+        if (cb) {
+          cb(std::move(result));
+        }
+        loop.Complete(op);
+      });
+  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
+}
+
+McpOperation McpHttpClient::StartReadResource(
+    std::string_view uri, ReadResourceCallback on_complete,
+    std::optional<std::chrono::milliseconds> timeout) {
+  Impl& impl = *impl_;
+  const pike::OpId op = impl.loop.CreateOp();
+  auto inner = impl.peer.StartReadResource(
+      uri, timeout.value_or(impl.config.request_timeout), impl.MakeExchange(),
+      [&loop = impl.loop, op, cb = std::move(on_complete)](
+          McpResult<McpReadResourceResult> result) mutable {
         if (cb) {
           cb(std::move(result));
         }

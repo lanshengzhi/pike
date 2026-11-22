@@ -1,14 +1,18 @@
 #include "pike/cli/CliApp.hpp"
+#include "pike/cli/McpCommand.hpp"
 #include "pike/cli/ModelsCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
 #include "pike/cli/SessionsCommand.hpp"
 #include "pike/config/ResourceLoader.hpp"
+#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/tui/TuiApp.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 #include <vector>
 
@@ -99,6 +103,20 @@ pike::session::SessionOpenSpec BuildSessionOpenSpec(
 }  // namespace
 
 int main(int argc, char** argv) {
+  // Advertise Pike coding-agent process identity (matching pi's AI_AGENT /
+  // PI_CODING_AGENT conventions).
+  ::setenv("AI_AGENT", "pike", 1);
+  ::setenv("PIKE_CODING_AGENT", "true", 1);
+
+  if (argc >= 2 && std::string_view{argv[1]} == "mcp") {
+    std::vector<std::string_view> mcp_args;
+    mcp_args.reserve(static_cast<std::size_t>(argc - 2));
+    for (int i = 2; i < argc; ++i) {
+      mcp_args.emplace_back(argv[i]);
+    }
+    return pike::cli::RunMcpCommand(mcp_args);
+  }
+
   auto app = pike::cli::MakeDefaultPikeCli();
 
   bool print_mode = false;
@@ -112,6 +130,7 @@ int main(int argc, char** argv) {
   std::string session_name;
   std::string system_prompt_arg;
   pike::config::ResourceLoaderOptions resources;
+  pike::frontend::FrontendRuntime::ToolFlags tool_flags;
   std::vector<std::string> prompt_parts;
   app.AddFlag("--print", "-p", "Run prompts in text print mode and exit",
               &print_mode)
@@ -135,6 +154,19 @@ int main(int argc, char** argv) {
                  &fork_arg)
       .AddOption("--name", "-n", "NAME", "Set session display name",
                  &session_name)
+      .AddMultiOption("--tools", "-t", "LIST",
+                      "Select active tools (comma-separated allowlist or "
+                      "+name/-name modifiers)",
+                      &tool_flags.tools)
+      .AddMultiOption("--exclude-tools", "-xt", "LIST",
+                      "Exclude tools from the active set (comma-separated)",
+                      &tool_flags.exclude_tools)
+      .AddFlag("--no-builtin-tools", "-nbt",
+               "Disable built-in tools while keeping MCP/dynamic tools",
+               &tool_flags.no_builtin_tools)
+      .AddFlag("--no-tools", "-nt", "Disable all tools", &tool_flags.no_tools)
+      .AddFlag("--no-mcp", "", "Disable MCP server loading and tools",
+               &tool_flags.no_mcp)
       .AddOption("--system-prompt", "", "TEXT|FILE",
                  "Override default system prompt with text or file contents",
                  &system_prompt_arg)
@@ -167,6 +199,7 @@ int main(int argc, char** argv) {
                            &prompt_parts);
   app.AddSubcommand("models", "List magpie chat models");
   app.AddSubcommand("sessions", "List persisted sessions");
+  app.AddSubcommand("mcp", "Manage MCP servers (add|remove|list|login|logout)");
 
   auto parsed = app.Parse(argc, argv);
   if (!parsed.has_value()) {
@@ -186,6 +219,9 @@ int main(int argc, char** argv) {
       }
       if (parsed->matched_subcommand == "sessions") {
         return pike::cli::RunSessionsCommand(session_dir);
+      }
+      if (parsed->matched_subcommand == "mcp") {
+        return pike::cli::RunMcpCommand({});
       }
 
       std::string flag_error;
@@ -219,6 +255,7 @@ int main(int argc, char** argv) {
         return pike::tui::RunTui(pike::tui::TuiOptions{
             .session = session_spec,
             .resources = std::move(resources),
+            .tools = std::move(tool_flags),
             .open_resume_picker = resume_picker,
             .initial_prompt = std::move(prompt),
         });
@@ -268,6 +305,7 @@ int main(int argc, char** argv) {
           .prompts = std::move(*prompts),
           .session = session_spec,
           .resources = std::move(resources),
+          .tools = std::move(tool_flags),
       });
     }
   }

@@ -158,6 +158,22 @@ struct SetProjectTrust {
 // metadata and diagnostics via ReadModel (`/reload`, ADR-0008). Idle-only.
 struct ReloadResources {};
 
+// Runtime MCP server management (`/mcp`, ADR-0008). Idle-only.
+enum class McpAction : std::uint8_t {
+  kStatus = 0,
+  kReconnect,
+  kEnable,
+  kDisable,
+  kSetExposure,
+  kLogout,
+};
+
+struct ManageMcp {
+  McpAction action{McpAction::kStatus};
+  std::string server{};
+  std::string exposure{};
+};
+
 struct CloseSession {};
 
 using SessionCommand =
@@ -165,6 +181,7 @@ using SessionCommand =
                  SwitchModel, CompactSession, AppendBranchSummary,
                  ClearQueuedPrompts, NewSession, ResumeSession, SetSessionName,
                  SetEntryLabel, ForkSession, CloneSession, ImportSession,
-                 ExportSession, SetProjectTrust, ReloadResources, CloseSession>;
+                 ExportSession, SetProjectTrust, ReloadResources, ManageMcp,
+                 CloseSession>;
 
 }  // namespace pike::session

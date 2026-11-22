@@ -105,8 +105,8 @@ TEST_CASE("Completion: slash candidates filter by prefix") {
   const std::vector<std::string> all = Inserts(CompleteSlashCommands("/"));
   CHECK(all == std::vector<std::string>{
                    "/clone", "/compact", "/exit", "/export", "/fork", "/help",
-                   "/import", "/model", "/name", "/new", "/quit", "/reload",
-                   "/resume", "/session", "/tree", "/trust"});
+                   "/import", "/mcp", "/model", "/name", "/new", "/quit",
+                   "/reload", "/resume", "/session", "/tree", "/trust"});
 
   const std::vector<std::string> model = Inserts(CompleteSlashCommands("/mo"));
   CHECK(model == std::vector<std::string>{"/model"});

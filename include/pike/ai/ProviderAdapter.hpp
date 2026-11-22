@@ -6,9 +6,12 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
+#include <chrono>
 #include <functional>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace pike::ai {
 
@@ -66,6 +69,44 @@ class ProviderAdapter {
   [[nodiscard]] virtual std::optional<ModelInfo> ResolveModel(
       std::string_view /*model*/) const {
     return std::nullopt;
+  }
+
+  // Returns the catalog of models advertised by this adapter (empty for
+  // unmanaged adapters).
+  [[nodiscard]] virtual std::vector<ModelInfo> CatalogModels() const {
+    return {};
+  }
+
+  struct ModelCallOp {
+    pike::OpId op{0};
+    std::function<void()> cancel{};
+  };
+  using JsonCompletionCallback = std::function<void(pike::Result<std::string>)>;
+
+  // Optional non-blocking Model Gateway capability endpoints for codemode
+  // `models.*` forwarding (ADR-0011).
+  [[nodiscard]] virtual ModelCallOp StartClassify(
+      std::string_view /*model*/, std::string_view /*request_json*/,
+      std::chrono::milliseconds /*timeout*/,
+      JsonCompletionCallback on_complete) {
+    if (on_complete) {
+      on_complete(pike::Fail(pike::ErrorCode::kInvalidArgument,
+                             "classify endpoint is not supported by this "
+                             "provider adapter"));
+    }
+    return {};
+  }
+
+  [[nodiscard]] virtual ModelCallOp StartGenerateImages(
+      std::string_view /*model*/, std::string_view /*request_json*/,
+      std::chrono::milliseconds /*timeout*/,
+      JsonCompletionCallback on_complete) {
+    if (on_complete) {
+      on_complete(pike::Fail(pike::ErrorCode::kInvalidArgument,
+                             "image generation endpoint is not supported by "
+                             "this provider adapter"));
+    }
+    return {};
   }
 };
 

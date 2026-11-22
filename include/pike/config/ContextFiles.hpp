@@ -82,6 +82,8 @@ struct BuildSystemPromptOptions {
   std::vector<std::string> prompt_guidelines{};
   // True when MCP server tools are registered.
   bool has_mcp_tools{false};
+  // Optional pre-rendered MCP servers summary section for `<mcp_servers>`.
+  std::string mcp_servers_section{};
   std::string cwd{};
   std::vector<ContextFile> context_files{};
   std::vector<Skill> skills{};

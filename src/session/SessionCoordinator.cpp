@@ -16,6 +16,8 @@
 #include "pike/support/ProcDriver.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
+#include <glaze/glaze.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -175,6 +177,11 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
   AttachPipelineObservers();
   RefreshModelMetadata();
   InitResources();
+  SyncActiveToolsFromHistory();
+  RefreshBashSessionEnv();
+  if (config.mcp_snapshot_provider) {
+    state.mcp_servers = config.mcp_snapshot_provider();
+  }
 }
 
 SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
@@ -192,6 +199,11 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
   AttachPipelineObservers();
   RefreshModelMetadata();
   InitResources();
+  SyncActiveToolsFromHistory();
+  RefreshBashSessionEnv();
+  if (config.mcp_snapshot_provider) {
+    state.mcp_servers = config.mcp_snapshot_provider();
+  }
 }
 
 void SessionCoordinator::Impl::EnsureResourceLoader() {
@@ -255,23 +267,32 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
     }
   }
 
+  // Apply codemode settings from settings.json to the ToolPipeline.
+  pipeline.SetCodemodeConfig(merged.codemode.mode,
+                             merged.codemode.inline_budget);
+
   // Rebuild structured system prompt sections from current resources.
   std::vector<std::string> selected_tools;
   for (const pike::ai::ToolSchema& schema : pipeline.ToolSchemas()) {
     selected_tools.push_back(schema.name);
   }
+  const std::string mcp_section = config.mcp_servers_section_provider
+                                      ? config.mcp_servers_section_provider()
+                                      : std::string{};
   config.system_prompt_sections = pike::config::BuildSystemPromptSections({
       .custom_prompt = snapshot.system_prompt,
       .append_system_prompt =
           JoinAppendSystemPrompts(snapshot.append_system_prompt),
       .selected_tools = std::move(selected_tools),
       .has_mcp_tools = config.has_mcp_tools,
+      .mcp_servers_section = mcp_section,
       .cwd = snapshot.cwd,
       .context_files = snapshot.context_files,
       .skills = snapshot.skills,
   });
   config.system_prompt =
       pike::config::RenderSystemPromptSections(config.system_prompt_sections);
+  RefreshBashSessionEnv();
 
   if (publish_patch) {
     ++reload_generation;
@@ -342,6 +363,101 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
             .text = chunk.text,
         });
       });
+  pipeline.SetToolsActivatedObserver(
+      [gate_ref](const std::vector<pike::ai::ToolSchema>& added) {
+        Impl* self = gate_ref->owner;
+        if (self == nullptr || added.empty()) {
+          return;
+        }
+        for (const pike::ai::ToolSchema& schema : added) {
+          self->pending_tools_added.push_back(schema);
+        }
+      });
+}
+
+void SessionCoordinator::Impl::RefreshBashSessionEnv() {
+  const std::optional<pike::ai::ModelInfo> info =
+      adapter.ResolveModel(config.model);
+  pike::tools::BashSessionEnv env;
+  env.session_id = std::string{history.session_id()};
+  env.session_file = std::string{history.session_file()};
+  env.model = config.model;
+  env.reasoning_level =
+      std::string{pike::ai::ThinkingLevelName(config.thinking)};
+  if (info.has_value() && !info->provider.empty()) {
+    env.provider = info->provider;
+  }
+  pipeline.SetBashSessionEnv(std::move(env));
+}
+
+void SessionCoordinator::Impl::SyncActiveToolsFromHistory() {
+  std::vector<std::string> to_activate;
+  for (const HistoryEntry* entry : history.ActiveLineage()) {
+    if (entry == nullptr) {
+      continue;
+    }
+    const auto* sys = std::get_if<SystemMessageRecord>(&entry->record);
+    if (sys == nullptr || sys->tools_added.empty()) {
+      continue;
+    }
+    for (const pike::ai::ToolSchema& schema : sys->tools_added) {
+      if (!schema.name.empty()) {
+        to_activate.push_back(schema.name);
+      }
+    }
+  }
+  pipeline.SyncPromotedTools(to_activate);
+}
+
+std::string SessionCoordinator::Impl::BuildCodemodeStoreJson() const {
+  glz::generic merged = glz::generic::object_t{};
+  constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
+  for (const HistoryEntry* entry : history.ActiveLineage()) {
+    if (entry == nullptr) {
+      continue;
+    }
+    const auto* custom = std::get_if<CustomEntryRecord>(&entry->record);
+    if (custom == nullptr || custom->custom_type != "codemode-store" ||
+        custom->data_json.empty()) {
+      continue;
+    }
+    glz::generic parsed{};
+    if (glz::read<kReadOpts>(parsed, custom->data_json) ||
+        !parsed.is_object()) {
+      continue;
+    }
+    const auto& obj = parsed.get_object();
+    const auto set_it = obj.find("set");
+    const auto del_it = obj.find("delete");
+    if ((set_it != obj.end() && set_it->second.is_object()) ||
+        (del_it != obj.end() && del_it->second.is_array())) {
+      if (set_it != obj.end() && set_it->second.is_object()) {
+        for (const auto& [k, v] : set_it->second.get_object()) {
+          merged.get_object()[k] = v;
+        }
+      }
+      if (del_it != obj.end() && del_it->second.is_array()) {
+        for (const glz::generic& item : del_it->second.get_array()) {
+          if (item.is_string()) {
+            merged.get_object().erase(item.get<std::string>());
+          }
+        }
+      }
+    } else {
+      for (const auto& [k, v] : obj) {
+        if (v.is_null()) {
+          merged.get_object().erase(k);
+        } else {
+          merged.get_object()[k] = v;
+        }
+      }
+    }
+  }
+  if (merged.get_object().empty()) {
+    return "{}";
+  }
+  auto dumped = merged.dump();
+  return dumped.has_value() ? std::move(*dumped) : std::string{"{}"};
 }
 
 void SessionCoordinator::Impl::ApplyModelMetadata(
@@ -420,6 +536,8 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .labels = ProjectLabels(history),
       .forked_editor_text = std::move(forked_editor_text),
   });
+  SyncActiveToolsFromHistory();
+  RefreshBashSessionEnv();
 }
 
 void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
@@ -464,7 +582,13 @@ void SessionCoordinator::Impl::Notify(const ReadModelPatch& patch) {
 Result<std::string> SessionCoordinator::Impl::CommitRecord(
     const ConversationRecord& record) {
   const std::size_t before_count = history.entries().size();
+  const std::string before_file = state.session_file;
   PIKE_ASSIGN_OR_RETURN(const std::string id, history.Append(record));
+  const std::string after_file{history.session_file()};
+  if (after_file != before_file) {
+    state.session_file = after_file;
+    RefreshBashSessionEnv();
+  }
   // If a pending explicit session name was auto-flushed as an extra preceding
   // SessionInfoRecord, publish every newly appended entry in order.
   for (std::size_t idx = before_count; idx < history.entries().size(); ++idx) {
@@ -567,6 +691,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
   } else {
     state.model = config.model;
   }
+  RefreshBashSessionEnv();
   return Ok();
 }
 
@@ -648,6 +773,9 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
   pike::ProcDriver::SpawnConfig spawn{
       .deadline = pike::EventLoop::Now() + timeout,
   };
+  // Operator `!` / `!!` shell commands never receive LLM bash session env vars.
+  spawn.env_unset = {"PIKE_SESSION_ID", "PIKE_SESSION_FILE", "PIKE_MODEL",
+                     "PIKE_REASONING_LEVEL", "PIKE_PROVIDER"};
   if (!config.user_bash_working_directory.empty()) {
     spawn.working_directory = config.user_bash_working_directory;
   }
@@ -1062,14 +1190,87 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
           config.has_mcp_tools = (*mcp_res > 0);
         }
         ApplyResourceSnapshot(std::move(*next_ptr), /*publish_patch=*/true);
+        if (config.mcp_snapshot_provider) {
+          Publish(McpStateUpdated{
+              .servers = config.mcp_snapshot_provider(),
+              .status_message = {},
+          });
+        }
       });
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitManageMcp(
+    const ManageMcp& command) {
+  if (state.status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  if (HasActiveWork()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot manage MCP servers while work is active");
+  }
+  if (command.action == McpAction::kStatus) {
+    std::vector<ReadMcpServer> servers = config.mcp_snapshot_provider
+                                             ? config.mcp_snapshot_provider()
+                                             : state.mcp_servers;
+    std::string msg;
+    if (servers.empty()) {
+      msg = "no MCP servers configured";
+    } else {
+      std::size_t connected = 0;
+      for (const ReadMcpServer& s : servers) {
+        if (s.state == "connected") {
+          ++connected;
+        }
+      }
+      msg = "MCP: " + std::to_string(connected) + "/" +
+            std::to_string(servers.size()) + " connected";
+    }
+    Publish(McpStateUpdated{
+        .servers = std::move(servers),
+        .status_message = std::move(msg),
+    });
+    return Ok();
+  }
+  if (!config.mcp_manage_hook) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP management is not configured on this runtime");
+  }
+  active_mcp_in_flight = true;
+  const std::shared_ptr<bool> alive_ref = alive;
+  config.mcp_manage_hook(command, [this,
+                                   alive_ref](pike::Result<std::string> res) {
+    if (!*alive_ref) {
+      return;
+    }
+    active_mcp_in_flight = false;
+    std::vector<ReadMcpServer> servers = config.mcp_snapshot_provider
+                                             ? config.mcp_snapshot_provider()
+                                             : std::vector<ReadMcpServer>{};
+    std::size_t tools = 0;
+    for (const ReadMcpServer& s : servers) {
+      if (s.state == "connected") {
+        tools += s.tool_count;
+      }
+    }
+    config.has_mcp_tools = (tools > 0);
+    if (current_resources.has_value()) {
+      ApplyResourceSnapshot(*current_resources, /*publish_patch=*/false);
+    }
+    std::string msg = res.has_value() ? *res : pike::FormatError(res.error());
+    Publish(McpStateUpdated{
+        .servers = std::move(servers),
+        .status_message = std::move(msg),
+    });
+  });
   return Ok();
 }
 
 bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
   return state.status == SessionStatus::kRunning ||
          active_user_bash_op.has_value() ||
-         static_cast<bool>(active_compact_cancel) || active_reload_in_flight;
+         static_cast<bool>(active_compact_cancel) || active_reload_in_flight ||
+         active_mcp_in_flight;
 }
 
 Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
@@ -1119,6 +1320,7 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
               .active_cursor = std::string{history.active_cursor()},
               .lineage = ProjectLineage(history.LineageIds()),
           });
+          SyncActiveToolsFromHistory();
           if (!value.summary.empty()) {
             BranchSummaryRecord rec{
                 .summary = value.summary,
@@ -1202,6 +1404,8 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           return SubmitSetProjectTrust(value);
         } else if constexpr (std::is_same_v<T, ReloadResources>) {
           return SubmitReloadResources(value);
+        } else if constexpr (std::is_same_v<T, ManageMcp>) {
+          return SubmitManageMcp(value);
         } else if constexpr (std::is_same_v<T, CloseSession>) {
           if (state.status == SessionStatus::kRunning) {
             return Fail(ErrorCode::kInvalidArgument,

@@ -1,11 +1,13 @@
 #pragma once
 
+#include "pike/ai/ModelMessage.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -70,6 +72,7 @@ struct McpToolDescriptor {
   std::string name{};
   std::string description{};
   std::string input_schema_json{R"({"type":"object"})"};
+  std::string output_schema_json{};
 };
 
 // Handshake result of the initialize exchange.
@@ -77,6 +80,8 @@ struct McpServerInfo {
   std::string name{};
   std::string version{};
   std::string protocol_version{};
+  std::string instructions{};
+  bool has_resources{false};
 };
 
 // One parsed tools/list page.
@@ -88,10 +93,59 @@ struct McpToolsPage {
 // Result payload of one tools/call.
 struct McpCallResult {
   bool is_error{false};
-  std::string content_text{};     // Text blocks joined with '\n'.
-  std::string structured_json{};  // result.structuredContent, raw JSON text.
-  std::string raw_result_json{};  // Full result object text.
+  std::string content_text{};  // Text blocks joined with '\n'.
+  std::vector<pike::ai::ContentBlock> content_blocks{};
+  std::string structured_json{};  // result.structuredContent, raw JSON.
+  std::string result_without_meta_json{};  // Full result object without _meta.
+  std::string raw_result_json{};           // Full result object text.
 };
+
+// One resource advertised by resources/list.
+struct McpResourceDescriptor {
+  std::string uri{};
+  std::string name{};
+  std::string title{};
+  std::string description{};
+  std::string mime_type{};
+  std::optional<std::int64_t> size{};
+};
+
+// One resource template advertised by resources/templates/list.
+struct McpResourceTemplateDescriptor {
+  std::string uri_template{};
+  std::string name{};
+  std::string title{};
+  std::string description{};
+  std::string mime_type{};
+};
+
+// One item returned by resources/read.
+struct McpResourceContent {
+  std::string uri{};
+  std::string mime_type{};
+  std::string text{};
+  std::string blob{};
+  bool is_blob{false};
+};
+
+struct McpResourcesPage {
+  std::vector<McpResourceDescriptor> resources{};
+  std::string next_cursor{};
+};
+
+struct McpResourceTemplatesPage {
+  std::vector<McpResourceTemplateDescriptor> templates{};
+  std::string next_cursor{};
+};
+
+struct McpReadResourceResult {
+  std::vector<McpResourceContent> contents{};
+};
+
+// True for MCP App UI resources (`ui://` scheme or `profile=mcp-app` MIME type)
+// that are excluded from model-facing MCP resource listings and reads.
+[[nodiscard]] bool IsMcpUiResource(std::string_view uri,
+                                   std::string_view mime_type = {}) noexcept;
 
 // One decoded newline-delimited JSON-RPC 2.0 message.
 struct McpIncoming {
@@ -122,10 +176,13 @@ inline constexpr std::string_view kMcpInitializeParams =
 // the member order and string escaping live, so both transports put the
 // same bytes on the wire. Empty text means the params member is absent.
 
-// A tools/list page request: `{"cursor":...}` from the second page on,
-// nothing for the first.
+// A tools/list (or resources/list) page request: `{"cursor":...}` from the
+// second page on, nothing for the first.
 [[nodiscard]] std::string EncodeMcpToolsListParams(
     std::string_view next_cursor);
+
+// A resources/read request: `{"uri":...}`.
+[[nodiscard]] std::string EncodeMcpReadResourceParams(std::string_view uri);
 
 // A tools/call request: `arguments_json` follows ValidateMcpArguments (empty
 // text means "{}"); `tool_name` is escaped as one JSON string.
@@ -188,6 +245,14 @@ class McpFrameDecoder {
 // Parses a tools/call result payload. A result whose `isError` is true is a
 // successful JSON-RPC exchange carrying a server-declared tool failure.
 [[nodiscard]] McpResult<McpCallResult> ParseCallToolResult(
+    std::string_view result_json);
+
+// Parses resources/list, resources/templates/list, and resources/read payloads.
+[[nodiscard]] McpResult<McpResourcesPage> ParseResourcesListResult(
+    std::string_view result_json);
+[[nodiscard]] McpResult<McpResourceTemplatesPage>
+ParseResourceTemplatesListResult(std::string_view result_json);
+[[nodiscard]] McpResult<McpReadResourceResult> ParseReadResourceResult(
     std::string_view result_json);
 
 // True for the kinds that mean the transport must be torn down.

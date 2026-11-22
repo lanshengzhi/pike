@@ -230,6 +230,15 @@ using CompactionSummarizer =
 using McpReloadHook = std::function<void(
     bool project_trusted, std::function<void(pike::Result<std::size_t>)> done)>;
 
+// Hooks wired by FrontendRuntime so SessionCoordinator can project `/mcp`
+// state and render the `<mcp_servers>` system-prompt section without owning
+// McpHost directly.
+using McpSnapshotProvider = std::function<std::vector<ReadMcpServer>()>;
+using McpServersSectionProvider = std::function<std::string()>;
+using McpManageHook =
+    std::function<void(const ManageMcp& command,
+                       std::function<void(pike::Result<std::string>)> done)>;
+
 // Session-lifetime owner of command admission, active branch selection,
 // activity serialization, and coordinated history commits (GLOSSARY.md
 // "Session Coordinator"). All frontend interaction goes through Submit()
@@ -272,6 +281,9 @@ class SessionCoordinator {
     std::optional<pike::config::ResourceSnapshot> initial_resources{};
     // Optional async MCP reload hook wired by FrontendRuntime.
     McpReloadHook mcp_reload_hook{};
+    McpSnapshotProvider mcp_snapshot_provider{};
+    McpServersSectionProvider mcp_servers_section_provider{};
+    McpManageHook mcp_manage_hook{};
     bool has_mcp_tools{false};
     // Optional explicit retry budget override from PIKE_RECOVERY_MAX_RETRIES
     // (takes precedence over settings.json retry.maxRetries on reload).

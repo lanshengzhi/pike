@@ -243,6 +243,8 @@ void SleepForever() {
 
 constexpr const char* kInitializeResult =
     R"({"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"}}})";
+constexpr const char* kResourcesInitializeResult =
+    R"({"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true},"resources":{"subscribe":false,"listChanged":false}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"},"instructions":"Fake MCP server with resources\nSecond line ignored in summary"}})";
 constexpr const char* kBadVersionResult =
     R"({"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"1999-01-01","capabilities":{"tools":{}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"}}})";
 
@@ -389,7 +391,10 @@ int main(int argc, char** argv) {
         }
         const std::string id = ExtractNumericId(line);
         std::string frame =
-            mode == "bad-version" ? kBadVersionResult : kInitializeResult;
+            mode == "bad-version"
+                ? kBadVersionResult
+                : (mode == "resources" ? kResourcesInitializeResult
+                                       : kInitializeResult);
         const std::size_t placeholder = frame.find("%s");
         if (placeholder != std::string::npos) {
           frame.replace(placeholder, 2, id);
@@ -428,6 +433,27 @@ int main(int argc, char** argv) {
           continue;
         }
         Respond(CallToolResponse(id, mode, line));
+        continue;
+      }
+      if (Contains(line, "\"method\":\"resources/list\"")) {
+        const std::string id = ExtractNumericId(line);
+        Respond(
+            R"({"jsonrpc":"2.0","id":)" + id +
+            R"(,"result":{"resources":[{"uri":"file:///docs/readme.txt","name":"readme","description":"Project readme","mimeType":"text/plain"},{"uri":"ui://widget/panel","name":"ui-panel","mimeType":"text/html"},{"uri":"file:///app/view.html","name":"mcp-app","mimeType":"text/html; profile=mcp-app"}]}})");
+        continue;
+      }
+      if (Contains(line, "\"method\":\"resources/templates/list\"")) {
+        const std::string id = ExtractNumericId(line);
+        Respond(
+            R"({"jsonrpc":"2.0","id":)" + id +
+            R"(,"result":{"resourceTemplates":[{"uriTemplate":"file:///docs/{name}","name":"doc-template","description":"Docs by name","mimeType":"text/plain"},{"uriTemplate":"ui://app/{id}","name":"ui-tpl","mimeType":"text/html"}]}})");
+        continue;
+      }
+      if (Contains(line, "\"method\":\"resources/read\"")) {
+        const std::string id = ExtractNumericId(line);
+        Respond(
+            R"({"jsonrpc":"2.0","id":)" + id +
+            R"(,"result":{"contents":[{"uri":"file:///docs/readme.txt","mimeType":"text/plain","text":"Hello from MCP resource!"}]}})");
         continue;
       }
       if (Contains(line, "\"error\":{\"code\":-32601")) {

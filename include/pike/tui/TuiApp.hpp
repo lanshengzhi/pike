@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/config/ResourceLoader.hpp"
+#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 
 #include <string>
@@ -16,6 +17,8 @@ struct TuiOptions {
   // Configuration, Project Trust, Context Files, Skills, and Prompt Templates
   // CLI overrides (ADR-0008).
   pike::config::ResourceLoaderOptions resources{};
+  // Tool selection & MCP CLI overrides.
+  pike::frontend::FrontendRuntime::ToolFlags tools{};
   // When true (`-r`/`--resume`), open the interactive session selector on
   // startup.
   bool open_resume_picker{false};

@@ -1470,6 +1470,117 @@ std::optional<ModelInfo> MagpieGateway::ResolveModel(
   return info != nullptr ? std::optional<ModelInfo>{*info} : std::nullopt;
 }
 
+std::vector<ModelInfo> MagpieGateway::CatalogModels() const {
+  return impl_->config.models;
+}
+
+namespace {
+
+std::string InjectModelField(std::string_view model,
+                             std::string_view request_json) {
+  if (model.empty()) {
+    return std::string{request_json};
+  }
+  glz::generic doc{};
+  if (request_json.empty()) {
+    doc = glz::generic::object_t{};
+  } else if (glz::read<glz::opts{.error_on_unknown_keys = false}>(
+                 doc, request_json) ||
+             !doc.is_object()) {
+    return std::string{request_json};
+  }
+  doc.get_object()["model"] = std::string{model};
+  auto dumped = doc.dump();
+  return dumped.has_value() ? std::move(*dumped) : std::string{request_json};
+}
+
+ProviderAdapter::ModelCallOp StartModelJsonPost(
+    const MagpieGateway::Config& config, pike::HttpClient& http,
+    const std::shared_ptr<bool>& alive, std::string_view endpoint_path,
+    std::string_view model, std::string_view request_json,
+    std::size_t max_response_bytes, std::chrono::milliseconds timeout,
+    ProviderAdapter::JsonCompletionCallback on_complete) {
+  pike::HttpRequest http_req{
+      .method = "POST",
+      .url = StripTrailingSlashes(config.base_url) + std::string{endpoint_path},
+      .body = InjectModelField(model, request_json),
+      .connect_timeout = timeout,
+      .total_timeout = timeout,
+  };
+  http_req.headers.push_back(
+      pike::HttpHeader{.name = "User-Agent", .value = "pike/0.1"});
+  http_req.headers.push_back(
+      pike::HttpHeader{.name = "Content-Type", .value = "application/json"});
+  if (!config.api_key.empty()) {
+    http_req.headers.push_back(pike::HttpHeader{
+        .name = "Authorization",
+        .value = "Bearer " + config.api_key,
+    });
+  }
+  if (!config.session_affinity.empty()) {
+    const std::string_view header_name =
+        config.session_affinity_header.empty()
+            ? kDefaultSessionAffinityHeader
+            : std::string_view{config.session_affinity_header};
+    http_req.headers.push_back(pike::HttpHeader{
+        .name = std::string{header_name},
+        .value = config.session_affinity,
+    });
+  }
+  auto cb_holder = std::make_shared<ProviderAdapter::JsonCompletionCallback>(
+      std::move(on_complete));
+  auto started = http.StartBuffered(
+      std::move(http_req), max_response_bytes,
+      [cb_holder](Result<pike::HttpResponse> resp) {
+        auto cb = std::move(*cb_holder);
+        if (!cb) return;
+        if (!resp.has_value()) {
+          cb(std::unexpected(std::move(resp.error())));
+          return;
+        }
+        if (resp->http_status < 200 || resp->http_status >= 300) {
+          cb(std::unexpected(
+              ClassifyHttpFailure(resp->http_status, resp->headers)));
+          return;
+        }
+        cb(std::move(resp->body));
+      });
+  if (!started.has_value()) {
+    auto cb = std::move(*cb_holder);
+    if (cb) cb(std::unexpected(std::move(started.error())));
+    return {};
+  }
+  const pike::OpId op = *started;
+  pike::HttpClient* raw_http = &http;
+  return ProviderAdapter::ModelCallOp{
+      .op = op,
+      .cancel =
+          [raw_http, alive, op]() {
+            if (*alive) {
+              (void)raw_http->Cancel(op);
+            }
+          },
+  };
+}
+
+}  // namespace
+
+ProviderAdapter::ModelCallOp MagpieGateway::StartClassify(
+    std::string_view model, std::string_view request_json,
+    std::chrono::milliseconds timeout, JsonCompletionCallback on_complete) {
+  return StartModelJsonPost(impl_->config, impl_->http, impl_->alive,
+                            "/classify", model, request_json, 8u << 20, timeout,
+                            std::move(on_complete));
+}
+
+ProviderAdapter::ModelCallOp MagpieGateway::StartGenerateImages(
+    std::string_view model, std::string_view request_json,
+    std::chrono::milliseconds timeout, JsonCompletionCallback on_complete) {
+  return StartModelJsonPost(impl_->config, impl_->http, impl_->alive,
+                            "/images/generations", model, request_json,
+                            32u << 20, timeout, std::move(on_complete));
+}
+
 const std::vector<ModelInfo>& MagpieGateway::Models() const noexcept {
   return impl_->config.models;
 }

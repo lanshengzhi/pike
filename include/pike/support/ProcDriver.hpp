@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace pike {
@@ -82,6 +83,11 @@ class ProcDriver {
     // failure surfaces exactly like an exec failure (kSubprocessFailed with
     // the errno in sys_or_http_code).
     std::optional<std::string> working_directory{};
+    // Environment variable overrides applied to the child's inherited
+    // environment before exec. `env_unset` removes named keys first; `env_set`
+    // then inserts or replaces each (key, value) pair.
+    std::vector<std::pair<std::string, std::string>> env_set{};
+    std::vector<std::string> env_unset{};
   };
 
   // Invoked on the reactor thread with each captured chunk as it arrives.

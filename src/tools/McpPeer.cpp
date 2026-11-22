@@ -381,4 +381,85 @@ McpOperation McpPeer::StartCallTool(std::string_view tool_name,
       });
 }
 
+McpOperation McpPeer::StartListResources(std::string_view cursor,
+                                         std::chrono::milliseconds timeout,
+                                         McpExchange exchange,
+                                         ListResourcesCallback on_complete) {
+  return StartRequest(
+      "resources/list", EncodeMcpToolsListParams(cursor),
+      McpRequestKind::kNormal, timeout, exchange,
+      [this,
+       cb = std::move(on_complete)](McpResult<McpIncoming> reply) mutable {
+        if (!cb) {
+          return;
+        }
+        if (!reply.has_value()) {
+          cb(std::unexpected(std::move(reply.error())));
+          return;
+        }
+        auto parsed = ParseResourcesListResult(reply->result_json);
+        if (!parsed.has_value()) {
+          cb(std::unexpected(Attribute(std::move(parsed.error()))));
+          return;
+        }
+        cb(std::move(*parsed));
+      });
+}
+
+McpOperation McpPeer::StartListResourceTemplates(
+    std::string_view cursor, std::chrono::milliseconds timeout,
+    McpExchange exchange, ListResourceTemplatesCallback on_complete) {
+  return StartRequest(
+      "resources/templates/list", EncodeMcpToolsListParams(cursor),
+      McpRequestKind::kNormal, timeout, exchange,
+      [this,
+       cb = std::move(on_complete)](McpResult<McpIncoming> reply) mutable {
+        if (!cb) {
+          return;
+        }
+        if (!reply.has_value()) {
+          cb(std::unexpected(std::move(reply.error())));
+          return;
+        }
+        auto parsed = ParseResourceTemplatesListResult(reply->result_json);
+        if (!parsed.has_value()) {
+          cb(std::unexpected(Attribute(std::move(parsed.error()))));
+          return;
+        }
+        cb(std::move(*parsed));
+      });
+}
+
+McpOperation McpPeer::StartReadResource(std::string_view uri,
+                                        std::chrono::milliseconds timeout,
+                                        McpExchange exchange,
+                                        ReadResourceCallback on_complete) {
+  if (uri.empty()) {
+    if (on_complete) {
+      on_complete(std::unexpected(Error(McpErrorKind::kProtocolError,
+                                        "resource uri must be non-empty")));
+    }
+    return {};
+  }
+  return StartRequest(
+      "resources/read", EncodeMcpReadResourceParams(uri),
+      McpRequestKind::kNormal, timeout, exchange,
+      [this,
+       cb = std::move(on_complete)](McpResult<McpIncoming> reply) mutable {
+        if (!cb) {
+          return;
+        }
+        if (!reply.has_value()) {
+          cb(std::unexpected(std::move(reply.error())));
+          return;
+        }
+        auto parsed = ParseReadResourceResult(reply->result_json);
+        if (!parsed.has_value()) {
+          cb(std::unexpected(Attribute(std::move(parsed.error()))));
+          return;
+        }
+        cb(std::move(*parsed));
+      });
+}
+
 }  // namespace pike::tools

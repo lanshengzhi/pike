@@ -412,6 +412,10 @@ struct McpStdioClient::Impl {
     ProcDriver::SpawnConfig spawn;
     spawn.retain_output = false;
     spawn.stdin_pipe = true;
+    if (!config.cwd.empty()) {
+      spawn.working_directory = config.cwd;
+    }
+    spawn.env_set = config.env;
     auto spawned = procs.Spawn(
         config.argv, spawn,
         [this](ProcDriver::Stream stream, std::string_view data) {
@@ -596,6 +600,14 @@ const McpServerInfo& McpStdioClient::Info() const noexcept {
   return impl_->peer.Info();
 }
 
+bool McpStdioClient::HasResources() const noexcept {
+  return impl_->peer.HasResources();
+}
+
+const std::string& McpStdioClient::Instructions() const noexcept {
+  return impl_->peer.Instructions();
+}
+
 const std::vector<McpToolDescriptor>& McpStdioClient::Tools() const noexcept {
   return impl_->peer.Tools();
 }
@@ -615,6 +627,59 @@ McpOperation McpStdioClient::StartCallTool(
       impl.MakeExchange(),
       [&loop = impl.loop, op,
        cb = std::move(on_complete)](McpResult<McpCallResult> result) mutable {
+        if (cb) {
+          cb(std::move(result));
+        }
+        loop.Complete(op);
+      });
+  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
+}
+
+McpOperation McpStdioClient::StartListResources(
+    std::string_view cursor, ListResourcesCallback on_complete,
+    std::optional<std::chrono::milliseconds> timeout) {
+  Impl& impl = *impl_;
+  const pike::OpId op = impl.loop.CreateOp();
+  auto inner = impl.peer.StartListResources(
+      cursor, timeout.value_or(impl.config.request_timeout),
+      impl.MakeExchange(),
+      [&loop = impl.loop, op, cb = std::move(on_complete)](
+          McpResult<McpResourcesPage> result) mutable {
+        if (cb) {
+          cb(std::move(result));
+        }
+        loop.Complete(op);
+      });
+  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
+}
+
+McpOperation McpStdioClient::StartListResourceTemplates(
+    std::string_view cursor, ListResourceTemplatesCallback on_complete,
+    std::optional<std::chrono::milliseconds> timeout) {
+  Impl& impl = *impl_;
+  const pike::OpId op = impl.loop.CreateOp();
+  auto inner = impl.peer.StartListResourceTemplates(
+      cursor, timeout.value_or(impl.config.request_timeout),
+      impl.MakeExchange(),
+      [&loop = impl.loop, op, cb = std::move(on_complete)](
+          McpResult<McpResourceTemplatesPage> result) mutable {
+        if (cb) {
+          cb(std::move(result));
+        }
+        loop.Complete(op);
+      });
+  return McpOperation{.op = op, .cancel = std::move(inner.cancel)};
+}
+
+McpOperation McpStdioClient::StartReadResource(
+    std::string_view uri, ReadResourceCallback on_complete,
+    std::optional<std::chrono::milliseconds> timeout) {
+  Impl& impl = *impl_;
+  const pike::OpId op = impl.loop.CreateOp();
+  auto inner = impl.peer.StartReadResource(
+      uri, timeout.value_or(impl.config.request_timeout), impl.MakeExchange(),
+      [&loop = impl.loop, op, cb = std::move(on_complete)](
+          McpResult<McpReadResourceResult> result) mutable {
         if (cb) {
           cb(std::move(result));
         }

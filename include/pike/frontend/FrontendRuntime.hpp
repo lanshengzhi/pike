@@ -32,9 +32,23 @@ class FrontendRuntime {
   using OAuthPromptCallback =
       std::function<void(std::string_view server_name, std::string_view url)>;
 
+  struct ToolFlags {
+    // `--tools` / `-t` values (comma-separated allowlist or `+name`/`-name`).
+    std::vector<std::string> tools{};
+    // `--exclude-tools` / `-xt` values (comma-separated exclusions).
+    std::vector<std::string> exclude_tools{};
+    // `--no-builtin-tools` / `-nbt`.
+    bool no_builtin_tools{false};
+    // `--no-tools` / `-nt`.
+    bool no_tools{false};
+    // `--no-mcp`.
+    bool no_mcp{false};
+  };
+
   struct Options {
     pike::session::SessionOpenSpec session{};
     pike::config::ResourceLoaderOptions resources{};
+    ToolFlags tools{};
   };
 
   ~FrontendRuntime();
@@ -70,6 +84,7 @@ class FrontendRuntime {
   [[nodiscard]] std::string_view SessionDir() const noexcept;
   [[nodiscard]] std::size_t McpToolCount() const noexcept;
   [[nodiscard]] std::uint32_t RecoveryMaxRetries() const noexcept;
+  [[nodiscard]] std::vector<std::string> ActiveToolNames() const;
 
  private:
   struct Impl;

@@ -174,7 +174,7 @@ TEST_CASE(
   for (const auto& request : adapter.Requests()) {
     CHECK(request.model == "mock-model");
     CHECK(request.system == "system");
-    CHECK(request.tools.size() == 5);
+    CHECK(request.tools.size() == 4);
   }
   const auto& second_messages = adapter.Requests()[1].messages;
   REQUIRE(second_messages.size() == 4);
@@ -201,6 +201,7 @@ TEST_CASE(
   WriteFile(workspace.Path(), "greeting.txt", "alpha\n");
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
+  pipeline.SetActiveTools({"read", "bash", "edit", "write", "codemode"});
 
   MockScript script;
   script.turns = {
@@ -208,7 +209,7 @@ TEST_CASE(
           .events =
               {Call(
                    "c_codemode", "codemode",
-                   R"({"script":"const text = await tools.read({ path: 'greeting.txt' }); return text.trim().toUpperCase();"})"),
+                   R"({"code":"const text = await tools.read({ path: 'greeting.txt' }); return text.trim().toUpperCase();"})"),
                StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events = {TextDelta{.text = "Sandbox result received."},
                           StreamFinished{.reason = FinishReason::kStop}}},
@@ -234,7 +235,9 @@ TEST_CASE(
   REQUIRE(second_messages.size() == 3);
   CHECK(second_messages[2].role == MessageRole::kTool);
   CHECK(second_messages[2].tool_call_id == "c_codemode");
-  CHECK(second_messages[2].content == "ALPHA");
+  CHECK(second_messages[2].content.find("Script completed") !=
+        std::string::npos);
+  CHECK(second_messages[2].content.find("ALPHA") != std::string::npos);
 }
 
 TEST_CASE("PromptRun: tool failures are fed back without aborting the run") {
@@ -708,4 +711,264 @@ TEST_CASE(
   REQUIRE(result.has_value());
   CHECK(adapter.Requests().size() == kToolTurns + 1);
   CHECK(LastAssistantText(history) == "chain complete");
+}
+
+TEST_CASE(
+    "PromptRun: tool_search commits JSONL v3 toolsAdded delta and activates "
+    "tools on next turn and resume") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  REQUIRE(pipeline
+              .RegisterTool(pike::tools::DynamicTool{
+                  .schema = {.name = "mcp__crm__lookup_order",
+                             .description = "Look up a customer order by ID",
+                             .parameters_json = R"({"type":"object"})"},
+                  .exposure = pike::tools::ToolExposure::kDeferred,
+                  .start = [](const pike::tools::ToolCallRequest&,
+                              pike::tools::DynamicTool::CompletionCallback done)
+                      -> pike::tools::AsyncToolOp {
+                    done(std::string{"order #42"});
+                    return {};
+                  },
+              })
+              .has_value());
+  pipeline.SetActiveTools({"read", "bash", "edit", "write", "tool_search"});
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {Call("ts_1", "tool_search",
+                               R"({"query":"customer order"})"),
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {Call("ord_1", "mcp__crm__lookup_order", "{}"),
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "found order #42"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-tool-search"};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
+
+  const auto result = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"find order"});
+  REQUIRE(result.has_value());
+  REQUIRE(adapter.Requests().size() == 3);
+
+  auto has_tool = [](const std::vector<pike::ai::ToolSchema>& tools,
+                     std::string_view name) {
+    for (const auto& t : tools) {
+      if (t.name == name) return true;
+    }
+    return false;
+  };
+  CHECK_FALSE(has_tool(adapter.Requests()[0].tools, "mcp__crm__lookup_order"));
+  CHECK(has_tool(adapter.Requests()[1].tools, "mcp__crm__lookup_order"));
+
+  // A SystemMessageRecord with tools_added was committed to history.
+  bool saw_tools_added = false;
+  for (const ConversationRecord& rec : history.ActiveRecords()) {
+    if (const auto* sys =
+            std::get_if<pike::session::SystemMessageRecord>(&rec)) {
+      if (has_tool(sys->tools_added, "mcp__crm__lookup_order")) {
+        saw_tools_added = true;
+      }
+    }
+  }
+  CHECK(saw_tools_added);
+
+  // Reopening a fresh pipeline against the same history restores the
+  // discovered tool into active declared tools automatically.
+  pike::tools::ToolPipeline resumed_pipeline{
+      loop, {.workspace_root = workspace.Path()}};
+  REQUIRE(resumed_pipeline
+              .RegisterTool(pike::tools::DynamicTool{
+                  .schema = {.name = "mcp__crm__lookup_order",
+                             .description = "Look up a customer order by ID",
+                             .parameters_json = R"({"type":"object"})"},
+                  .exposure = pike::tools::ToolExposure::kDeferred,
+                  .start = [](const pike::tools::ToolCallRequest&,
+                              pike::tools::DynamicTool::CompletionCallback done)
+                      -> pike::tools::AsyncToolOp {
+                    done(std::string{"order #42"});
+                    return {};
+                  },
+              })
+              .has_value());
+  CHECK_FALSE(
+      has_tool(resumed_pipeline.ToolSchemas(), "mcp__crm__lookup_order"));
+  MockAdapter adapter2{MockScript{}};
+  SessionCoordinator resumed_coord{
+      loop, adapter2, resumed_pipeline, history, {}};
+  CHECK(has_tool(resumed_pipeline.ToolSchemas(), "mcp__crm__lookup_order"));
+
+  // Switching to root branch clears promoted tools so they don't leak across
+  // branches; switching back restores them.
+  const std::string promoted_tip{history.active_cursor()};
+  REQUIRE(
+      resumed_coord
+          .Submit(SessionCommand{pike::session::SwitchBranch{.record_id = ""}})
+          .has_value());
+  CHECK_FALSE(
+      has_tool(resumed_pipeline.ToolSchemas(), "mcp__crm__lookup_order"));
+  REQUIRE(resumed_coord
+              .Submit(SessionCommand{
+                  pike::session::SwitchBranch{.record_id = promoted_tip}})
+              .has_value());
+  CHECK(has_tool(resumed_pipeline.ToolSchemas(), "mcp__crm__lookup_order"));
+}
+
+TEST_CASE(
+    "PromptRun: branch-scoped codemode-store persists across turns and "
+    "isolates branches") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  pipeline.SetActiveTools({"read", "bash", "edit", "write", "codemode"});
+
+  MockScript script;
+  script.turns = {
+      // Run 1: store("counter", 7)
+      MockTurn{
+          .events = {Call("cm1", "codemode",
+                          R"({"code":"store('counter', 7); return 'saved';"})"),
+                     StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "stored"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+      // Run 2: load("counter") on same branch -> 7
+      MockTurn{.events = {Call("cm2", "codemode",
+                               R"({"code":"return String(load('counter'));"})"),
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "loaded"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+      // Run 3: after switching branch to root, load("counter") -> undefined
+      MockTurn{.events = {Call("cm3", "codemode",
+                               R"({"code":"return String(load('counter'));"})"),
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "isolated"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-cm-store"};
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"r1"})
+              .has_value());
+  // CustomEntryRecord("codemode-store") was committed.
+  bool saw_store_entry = false;
+  for (const ConversationRecord& rec : history.ActiveRecords()) {
+    if (const auto* custom =
+            std::get_if<pike::session::CustomEntryRecord>(&rec)) {
+      if (custom->custom_type == "codemode-store" &&
+          custom->data_json.find("counter") != std::string::npos) {
+        saw_store_entry = true;
+      }
+    }
+  }
+  CHECK(saw_store_entry);
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"r2"})
+              .has_value());
+  CHECK(adapter.Requests()[3].messages.back().content.find("Output:\n7") !=
+        std::string::npos);
+
+  // Switch branch back to root: store must be empty on the new branch.
+  REQUIRE(
+      coordinator
+          .Submit(SessionCommand{pike::session::SwitchBranch{.record_id = ""}})
+          .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"r3"})
+              .has_value());
+  CHECK(adapter.Requests()[5].messages.back().content.find(
+            "Output:\nundefined") != std::string::npos);
+}
+
+TEST_CASE(
+    "PromptRun: read image propagates ImageBlock and user bash strips PIKE_* "
+    "session env vars") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  const std::string png_bytes{
+      "\x89PNG\r\n\x1a\n"
+      "\x00\x00\x00\x0dIHDR"
+      "\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00",
+      29};
+  WriteFile(workspace.Path(), "pic.png", png_bytes);
+
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  MockScript script;
+  script.turns = {
+      MockTurn{
+          .events =
+              {Call("img_1", "read", R"({"path":"pic.png"})"),
+               Call(
+                   "env_1", "bash",
+                   R"({"command":"printf '%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_MODEL\""})"),
+               StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "ok"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-img-env"};
+  SessionCoordinator coordinator{
+      loop,
+      adapter,
+      pipeline,
+      history,
+      {.model = "test-model", .user_bash_working_directory = workspace.Path()}};
+
+  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                          SubmitPrompt{"inspect"})
+              .has_value());
+  REQUIRE(adapter.Requests().size() == 2);
+  const auto& msgs = adapter.Requests()[1].messages;
+  REQUIRE(msgs.size() >= 4);
+  // First tool result (read on pic.png) carries ImageBlock.
+  bool saw_img = false;
+  for (const auto& blk : msgs[2].content_blocks) {
+    if (const auto* img = std::get_if<pike::ai::ImageBlock>(&blk)) {
+      saw_img = (img->mime_type == "image/png" && !img->data.empty());
+    }
+  }
+  CHECK(saw_img);
+  // Second tool result (LLM bash) received PIKE_SESSION_ID and PIKE_MODEL.
+  CHECK(msgs[3].content.find("s-img-env|test-model") != std::string::npos);
+
+  // Operator user bash (`!` / `!!`) must NEVER receive PIKE_SESSION_ID /
+  // PIKE_MODEL even if present in parent environment.
+  ::setenv("PIKE_SESSION_ID", "leaked-parent", 1);
+  ::setenv("PIKE_MODEL", "leaked-model", 1);
+  const pike::OpId done_op = loop.CreateOp();
+  std::string user_bash_out;
+  bool user_bash_excluded = false;
+  [[maybe_unused]] auto sub =
+      coordinator.Subscribe(0, [&](const pike::session::ReadModelEvent& ev) {
+        if (const auto* patch =
+                std::get_if<pike::session::ReadModelPatch>(&ev)) {
+          if (const auto* app =
+                  std::get_if<pike::session::RecordAppended>(&patch->payload)) {
+            if (const auto* ub =
+                    std::get_if<pike::session::UserBashRecord>(&app->record)) {
+              user_bash_out = ub->output;
+              user_bash_excluded = ub->exclude_from_context;
+              loop.Complete(done_op);
+            }
+          }
+        }
+      });
+  REQUIRE(
+      coordinator
+          .Submit(SessionCommand{pike::session::RunUserBash{
+              .command = R"(printf '[%s|%s]' "$PIKE_SESSION_ID" "$PIKE_MODEL")",
+              .exclude_from_context = true}})
+          .has_value());
+  REQUIRE(
+      loop.RunUntil(done_op, pike::EventLoop::Now() + std::chrono::seconds{5})
+          .has_value());
+  ::unsetenv("PIKE_SESSION_ID");
+  ::unsetenv("PIKE_MODEL");
+  CHECK(user_bash_out == "[|]");
+  CHECK(user_bash_excluded == true);
 }

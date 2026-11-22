@@ -456,8 +456,7 @@ struct SessionCoordinator::Impl::PromptRun
     current_request.system =
         !compiled_system.empty() ? compiled_system : host.config.system_prompt;
     current_request.messages = transcript;
-    current_request.tools =
-        !compiled_tools.empty() ? compiled_tools : host.pipeline.ToolSchemas();
+    current_request.tools = host.pipeline.ToolSchemas();
     current_request.thinking = host.config.thinking;
     StartModelStream();
   }
@@ -819,6 +818,10 @@ struct SessionCoordinator::Impl::PromptRun
   }
 
   void StartToolBatch(const std::vector<pike::ai::ToolCall>& tool_calls) {
+    host.RefreshBashSessionEnv();
+    host.pipeline.SetCodemodeStoreJson(host.BuildCodemodeStoreJson());
+    host.pending_tools_added.clear();
+
     std::vector<pike::tools::ToolCallRequest> batch;
     batch.reserve(tool_calls.size());
     for (const pike::ai::ToolCall& call : tool_calls) {
@@ -838,41 +841,68 @@ struct SessionCoordinator::Impl::PromptRun
           }
           *batch_done = true;
           self->active_batch_op.reset();
-          self->EnqueueStep(
-              [self, batch_copy, out = std::move(outcomes)]() mutable {
-                for (std::size_t i = 0; i < out.size(); ++i) {
-                  const pike::tools::ToolOutcome& outcome = out[i];
-                  const std::string normalized = NormalizeOutcome(outcome);
-                  self->transcript.push_back(pike::ai::ModelMessage{
-                      .role = pike::ai::MessageRole::kTool,
-                      .content = normalized,
-                      .tool_use_id = outcome.tool_call_id,
-                      .tool_call_id = outcome.tool_call_id,
-                  });
-                  ToolExecutionRecord record{
-                      .tool_call_id = outcome.tool_call_id,
-                      .tool_name = outcome.name,
-                      .arguments_json = i < batch_copy.size()
-                                            ? batch_copy[i].arguments
-                                            : std::string{},
-                      .success = outcome.success,
-                      .content = normalized,
-                  };
-                  if (!outcome.success) {
-                    record.error_code =
-                        std::string{pike::ErrorCodeName(outcome.error.code)};
-                    record.error_message = outcome.error.message;
-                  }
-                  if (const pike::Status st = self->Commit(std::move(record));
-                      !st.has_value()) {
-                    self->Finish(std::unexpected(st.error()));
-                    return;
-                  }
-                }
-                self->steering_boundary = true;
-                ++self->turn;
-                self->BeginTurn();
+          self->EnqueueStep([self, batch_copy,
+                             out = std::move(outcomes)]() mutable {
+            for (std::size_t i = 0; i < out.size(); ++i) {
+              const pike::tools::ToolOutcome& outcome = out[i];
+              const std::string normalized = NormalizeOutcome(outcome);
+              self->transcript.push_back(pike::ai::ModelMessage{
+                  .role = pike::ai::MessageRole::kTool,
+                  .content = normalized,
+                  .tool_use_id = outcome.tool_call_id,
+                  .tool_call_id = outcome.tool_call_id,
+                  .content_blocks = outcome.content_blocks,
               });
+              ToolExecutionRecord record{
+                  .tool_call_id = outcome.tool_call_id,
+                  .tool_name = outcome.name,
+                  .arguments_json = i < batch_copy.size()
+                                        ? batch_copy[i].arguments
+                                        : std::string{},
+                  .success = outcome.success,
+                  .content = normalized,
+                  .content_blocks = outcome.content_blocks,
+              };
+              if (!outcome.success) {
+                record.error_code =
+                    std::string{pike::ErrorCodeName(outcome.error.code)};
+                record.error_message = outcome.error.message;
+              }
+              if (const pike::Status st = self->Commit(std::move(record));
+                  !st.has_value()) {
+                self->Finish(std::unexpected(st.error()));
+                return;
+              }
+              if (outcome.codemode_store_delta_json.has_value() &&
+                  !outcome.codemode_store_delta_json->empty()) {
+                CustomEntryRecord store_entry{
+                    .custom_type = "codemode-store",
+                    .data_json = *outcome.codemode_store_delta_json,
+                };
+                if (const pike::Status st =
+                        self->Commit(std::move(store_entry));
+                    !st.has_value()) {
+                  self->Finish(std::unexpected(st.error()));
+                  return;
+                }
+              }
+            }
+            if (!self->host.pending_tools_added.empty()) {
+              SystemMessageRecord tools_delta{
+                  .tools_added = std::move(self->host.pending_tools_added),
+                  .timestamp_ms = detail::NowMs(),
+              };
+              self->host.pending_tools_added.clear();
+              if (const pike::Status st = self->Commit(std::move(tools_delta));
+                  !st.has_value()) {
+                self->Finish(std::unexpected(st.error()));
+                return;
+              }
+            }
+            self->steering_boundary = true;
+            ++self->turn;
+            self->BeginTurn();
+          });
         });
     if (!*batch_done && !finished) {
       active_batch_op = op;

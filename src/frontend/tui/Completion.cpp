@@ -23,6 +23,7 @@ constexpr SlashCommand kSlashCommands[] = {
     {"/fork", "fork the session into a new session file"},
     {"/help", "list slash commands"},
     {"/import", "import a JSONL session file"},
+    {"/mcp", "inspect or manage MCP servers"},
     {"/model", "switch the active model"},
     {"/name", "set or show the session display name"},
     {"/new", "start a new session"},

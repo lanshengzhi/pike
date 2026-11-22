@@ -105,12 +105,13 @@ std::string JsonEscape(std::string_view value) {
 
 std::string CodemodeArguments(std::string_view script,
                               std::optional<std::uint64_t> timeout_ms = {}) {
-  std::string json = "{\"script\":\"" + JsonEscape(script) + "\"";
+  std::string full;
   if (timeout_ms.has_value()) {
-    json += ",\"timeout_ms\":" + std::to_string(*timeout_ms);
+    full =
+        "// @options: {\"timeout_ms\": " + std::to_string(*timeout_ms) + "}\n";
   }
-  json += "}";
-  return json;
+  full += script;
+  return "{\"code\":\"" + JsonEscape(full) + "\"}";
 }
 
 ToolOutcome RunCodemode(pike::EventLoop& loop, ToolPipeline& pipeline,
@@ -142,13 +143,17 @@ TEST_CASE(
     const second = await tools.bash({ command: "printf 'from-bash'" });
     return JSON.stringify({
       first: first.trim(),
-      second: second.split("\n").pop().trim(),
+      second: second.output.trim(),
+      exit_code: second.exit_code,
     });
   )");
 
   CAPTURE(outcome.error.message);
   CHECK(outcome.success == true);
-  CHECK(outcome.content == R"({"first":"alpha","second":"from-bash"})");
+  CHECK(outcome.content.find("Script completed") != std::string::npos);
+  CHECK(outcome.content.find(
+            R"({"first":"alpha","second":"from-bash","exit_code":0})") !=
+        std::string::npos);
 }
 TEST_CASE(
     "ToolPipeline codemode: tools.edit applies multiple edits and call() "
@@ -200,8 +205,14 @@ TEST_CASE("ToolPipeline codemode: legacy tool names are not exposed") {
   const ToolOutcome outcome = RunCodemode(loop, pipeline, R"(
     const current = ["read", "write", "edit", "bash", "call"]
       .map((name) => typeof tools[name]);
-    const legacy = ["read_file", "write_file", "edit_file"]
-      .map((name) => typeof tools[name]);
+    const legacy = ["read_file", "write_file", "edit_file"].map((name) => {
+      try {
+        void tools[name];
+        return "present";
+      } catch (e) {
+        return e.name;
+      }
+    });
     let code = "none";
     try {
       await tools.call("read_file", { path: "note.txt" });
@@ -218,7 +229,7 @@ TEST_CASE("ToolPipeline codemode: legacy tool names are not exposed") {
           R"("current":["function","function","function","function","function"])") !=
       std::string::npos);
   CHECK(outcome.content.find(
-            R"("legacy":["undefined","undefined","undefined"])") !=
+            R"("legacy":["TypeError","TypeError","TypeError"])") !=
         std::string::npos);
   CHECK(outcome.content.find(R"("code":"ToolValidationFailed")") !=
         std::string::npos);
@@ -270,7 +281,9 @@ TEST_CASE(
     ]);
     const values = settled
       .filter((entry) => entry.status === "fulfilled")
-      .map((entry) => entry.value.trim());
+      .map((entry) => typeof entry.value === "string"
+        ? entry.value.trim()
+        : entry.value.exit_code + ":" + entry.value.output.trim());
     const failures = settled
       .filter((entry) => entry.status === "rejected")
       .map((entry) => entry.reason.code);
@@ -279,7 +292,7 @@ TEST_CASE(
 
   CHECK(outcome.success == true);
   CHECK(outcome.content.find(R"("alpha")") != std::string::npos);
-  CHECK(outcome.content.find(R"("exit_code=0\nok")") != std::string::npos);
+  CHECK(outcome.content.find(R"("0:ok")") != std::string::npos);
   CHECK(outcome.content.find(R"("failures":["NotFound"])") !=
         std::string::npos);
 }
@@ -299,7 +312,7 @@ TEST_CASE(
     ]);
     return JSON.stringify({
       elapsed_ms: Date.now() - started,
-      values: settled.map((entry) => entry.value.split("\n").pop()),
+      values: settled.map((entry) => entry.value.output.trim()),
     });
   )");
 
@@ -317,19 +330,23 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ToolPipeline codemode: a trailing expression is the completion value") {
+    "ToolPipeline codemode: raw JS input and return value emit pi envelope") {
   pike::EventLoop loop;
   TempDir workspace;
   WriteFile(workspace.Path() + "/note.txt", "alpha\n");
   ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
 
-  const ToolOutcome outcome = RunCodemode(loop, pipeline, R"(
-    const text = await tools.read({ path: "note.txt" });
-    text.trim();
-  )");
-
-  CHECK(outcome.success == true);
-  CHECK(outcome.content == "alpha");
+  const std::vector<ToolCallRequest> calls{ToolCallRequest{
+      .id = "raw_js",
+      .name = "codemode",
+      .arguments =
+          "const t = await tools.read({ path: 'note.txt' }); return t.trim();",
+  }};
+  const auto outcomes = pike::test::ExecuteBatchSync(loop, pipeline, calls);
+  REQUIRE(outcomes.size() == 1);
+  CHECK(outcomes[0].success == true);
+  CHECK(outcomes[0].content.find("Script completed") != std::string::npos);
+  CHECK(outcomes[0].content.find("Output:\nalpha") != std::string::npos);
 }
 
 TEST_CASE(
@@ -410,28 +427,34 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ToolPipeline codemode: validation rejects missing scripts and bad "
-    "timeouts") {
+    "ToolPipeline codemode: validation rejects empty code and invalid "
+    "@options") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
 
   const std::vector<ToolCallRequest> calls{
       ToolCallRequest{.id = "missing", .name = "codemode", .arguments = "{}"},
-      ToolCallRequest{.id = "zero_timeout",
+      ToolCallRequest{
+          .id = "zero_timeout",
+          .name = "codemode",
+          .arguments =
+              R"({"code":"// @options: {\"timeout_ms\": 0}\nreturn 1;"})"},
+      ToolCallRequest{.id = "legacy_script",
                       .name = "codemode",
-                      .arguments = R"({"script":"1","timeout_ms":0})"},
+                      .arguments = R"({"script":"return 1;"})"},
   };
   const std::vector<ToolOutcome> outcomes =
       pike::test::ExecuteBatchSync(loop, pipeline, calls);
 
-  REQUIRE(outcomes.size() == 2);
+  REQUIRE(outcomes.size() == 3);
   CHECK(outcomes[0].success == false);
   CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
-  CHECK(outcomes[0].error.message.find("script") != std::string::npos);
   CHECK(outcomes[1].success == false);
   CHECK(outcomes[1].error.code == pike::ErrorCode::kToolValidationFailed);
   CHECK(outcomes[1].error.message.find("timeout_ms") != std::string::npos);
+  CHECK(outcomes[2].success == false);
+  CHECK(outcomes[2].error.code == pike::ErrorCode::kToolValidationFailed);
 }
 
 // The pipeline's Schedule stage keeps mutating and shell tools in one serial
@@ -452,12 +475,12 @@ TEST_CASE("ToolPipeline codemode: host calls keep strict guest request order") {
     ]);
     const rejected = settled.filter((entry) => entry.status === "rejected");
     if (rejected.length > 0) throw rejected[0].reason;
-    return settled[2].value.split("\n").pop();
+    return settled[2].value.output.trim();
   )");
 
   CAPTURE(outcome.error.message);
   CHECK(outcome.success == true);
-  CHECK(outcome.content == "second");
+  CHECK(outcome.content.find("Output:\nsecond") != std::string::npos);
   CHECK(ReadFileText(workspace.Path(), "race.txt") == "third");
 }
 
@@ -553,7 +576,7 @@ TEST_CASE(
   )");
   CAPTURE(next_run.error.message);
   CHECK(next_run.success == true);
-  CHECK(next_run.content == "kept");
+  CHECK(next_run.content.find("Output:\nkept") != std::string::npos);
   CHECK(ReadFileText(workspace.Path(), "kept.txt") == "kept");
 }
 
@@ -576,5 +599,147 @@ TEST_CASE(
 
   CAPTURE(outcome.error.message);
   CHECK(outcome.success == true);
-  CHECK(outcome.content == "second");
+  CHECK(outcome.content.find("Output:\nsecond") != std::string::npos);
+}
+
+TEST_CASE(
+    "ToolPipeline codemode: text(), image(), console.*, exit(), store/load, "
+    "introspection helpers, and models.* forwarding") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop, {.workspace_root = workspace.Path()}};
+
+  // Register a dynamic tool in an MCP namespace for describeNamespace().
+  REQUIRE(
+      pipeline
+          .RegisterTool(pike::tools::DynamicTool{
+              .schema =
+                  {.name = "mcp__demo__ping",
+                   .description = "Ping remote demo service",
+                   .parameters_json =
+                       R"({"type":"object","properties":{"msg":{"type":"string"}}})"},
+              .exposure = pike::tools::ToolExposure::kCodemode,
+              .tool_namespace =
+                  pike::tools::ToolNamespace{
+                      .name = "mcp__demo",
+                      .description = "Demo MCP namespace",
+                  },
+              .start = [](const ToolCallRequest& req,
+                          pike::tools::DynamicTool::CompletionCallback done)
+                  -> pike::tools::AsyncToolOp {
+                done("pong:" + req.arguments);
+                return {};
+              },
+          })
+          .has_value());
+
+  // Wire a mock CodemodeModelBridge for classifier + image models.
+  pike::tools::CodemodeModelBridge bridge;
+  bridge.models.push_back(pike::ai::ModelInfo{
+      .id = "clf-1",
+      .name = "Classifier 1",
+      .provider = "mock",
+      .kind = pike::ai::ModelKind::kClassifier,
+  });
+  bridge.models.push_back(pike::ai::ModelInfo{
+      .id = "img-1",
+      .name = "Image Gen 1",
+      .provider = "mock",
+      .kind = pike::ai::ModelKind::kImage,
+  });
+  bridge.classify = [](std::string_view, std::string_view model_id,
+                       std::string_view, pike::tools::CodemodeHostCallback cb)
+      -> pike::tools::CodemodeHostOperation {
+    cb(pike::tools::CodemodeHostOutcome{
+        .success = true,
+        .structured_json = R"({"model":")" + std::string{model_id} +
+                           R"(","label":"positive","score":0.99})",
+        .has_structured_json = true,
+    });
+    return {};
+  };
+  bridge.generate_images = [](std::string_view, std::string_view model_id,
+                              std::string_view,
+                              pike::tools::CodemodeHostCallback cb)
+      -> pike::tools::CodemodeHostOperation {
+    cb(pike::tools::CodemodeHostOutcome{
+        .success = true,
+        .structured_json =
+            R"({"model":")" + std::string{model_id} +
+            R"(","images":[{"data":"iVBORw==","mimeType":"image/png"}]})",
+        .has_structured_json = true,
+    });
+    return {};
+  };
+  pipeline.SetCodemodeModelBridge(std::move(bridge));
+
+  pipeline.SetCodemodeStoreJson(R"({"seeded":42})");
+
+  const ToolOutcome outcome = RunCodemode(loop, pipeline, R"(
+    text("hello text");
+    console.log("console line");
+    image("data:image/png;base64,iVBORw0KGgo=");
+    const seeded = load("seeded");
+    store("saved", { v: seeded + 1 });
+    store("seeded", undefined);
+    const hits = await searchTools("ping demo");
+    const bigLimitHits = await searchTools("ping demo", { limit: 1e30 });
+    const desc = await describeTool("mcp__demo__ping");
+    const ns = await describeNamespace("mcp__demo");
+    const hasAll = Array.isArray(ALL_TOOLS) && ALL_TOOLS.some((t) => t.name === "read");
+    const clf = await models.classify(
+      { provider: "mock", id: "clf-1" },
+      { state: { text: "great" }, questions: { sentiment: "positive?" } }
+    );
+    const gen = await models.generateImages(
+      { provider: "mock", id: "img-1" },
+      { input: [{ type: "text", text: "cat" }] }
+    );
+    text(JSON.stringify({
+      seeded,
+      hit0: hits[0]?.name,
+      bigLimitOk: bigLimitHits.length >= 1,
+      hasDesc: typeof desc === "string" && desc.includes("Ping remote"),
+      hasNs: typeof ns === "object" && ns !== null && JSON.stringify(ns).includes("mcp__demo__ping"),
+      hasAll,
+      clfLabel: clf.label,
+      genMime: gen.images[0].mimeType,
+    }));
+    exit();
+    text("unreachable after exit");
+  )");
+
+  CAPTURE(outcome.error.message);
+  REQUIRE(outcome.success == true);
+  CHECK(outcome.content.find("hello text") != std::string::npos);
+  CHECK(outcome.content.find("console line") != std::string::npos);
+  CHECK(outcome.content.find("unreachable after exit") == std::string::npos);
+  CHECK(outcome.content.find(R"("seeded":42)") != std::string::npos);
+  CHECK(outcome.content.find(R"("hit0":"mcp__demo__ping")") !=
+        std::string::npos);
+  CHECK(outcome.content.find(R"("hasDesc":true)") != std::string::npos);
+  CHECK(outcome.content.find(R"("hasNs":true)") != std::string::npos);
+  CHECK(outcome.content.find(R"("hasAll":true)") != std::string::npos);
+  CHECK(outcome.content.find(R"("clfLabel":"positive")") != std::string::npos);
+  CHECK(outcome.content.find(R"("genMime":"image/png")") != std::string::npos);
+
+  // Image emitted via image() is attached as an ImageBlock.
+  bool saw_image_block = false;
+  for (const auto& block : outcome.content_blocks) {
+    if (const auto* img = std::get_if<pike::ai::ImageBlock>(&block)) {
+      saw_image_block = true;
+      CHECK(img->mime_type == "image/png");
+      CHECK(img->data == "iVBORw0KGgo=");
+    }
+  }
+  CHECK(saw_image_block);
+
+  // Branch-scoped store delta records both set and delete.
+  REQUIRE(outcome.codemode_store_delta_json.has_value());
+  if (outcome.codemode_store_delta_json.has_value()) {
+    CHECK(outcome.codemode_store_delta_json->find(R"("saved":{"v":43})") !=
+          std::string::npos);
+    CHECK(outcome.codemode_store_delta_json->find(R"("seeded")") !=
+          std::string::npos);
+  }
 }

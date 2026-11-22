@@ -226,6 +226,9 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           if (value.thinking_level.has_value()) {
             next.thinking_level = *value.thinking_level;
           }
+        } else if constexpr (std::is_same_v<T, McpStateUpdated>) {
+          next.mcp_servers = value.servers;
+          next.last_mcp_status = value.status_message;
         } else if constexpr (std::is_same_v<T, SessionClosed>) {
           next.status = SessionStatus::kClosed;
           next.streaming_text.clear();

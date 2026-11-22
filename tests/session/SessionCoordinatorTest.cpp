@@ -1229,7 +1229,7 @@ TEST_CASE(
             .events = {ToolCall{.index = 0,
                                 .id = "c_js_loop",
                                 .name = "codemode",
-                                .arguments = R"({"script":"while (true) {}"})"},
+                                .arguments = R"({"code":"while (true) {}"})"},
                        StreamFinished{.reason = FinishReason::kToolCalls}}},
     };
     MockAdapter adapter{std::move(script)};
@@ -1278,7 +1278,7 @@ TEST_CASE(
                      .id = "c_cm_nested",
                      .name = "codemode",
                      .arguments =
-                         R"({"script":"await tools.bash({command: 'sleep 30'});"})"},
+                         R"({"code":"await tools.bash({command: 'sleep 30'});"})"},
                  StreamFinished{.reason = FinishReason::kToolCalls}}},
     };
     MockAdapter adapter{std::move(script)};

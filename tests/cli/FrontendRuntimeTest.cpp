@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include "pike/cli/McpCommand.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
@@ -101,9 +102,9 @@ TEST_CASE(
 
   const std::string mcp_path = dir.Path() + "/mcp.json";
   const std::string mcp_json =
-      std::string{R"({"servers":[{"name":"demo","transport":"stdio",)"
-                  R"("command":")"} +
-      PIKE_FAKE_MCP_SERVER_BIN + R"(","args":["normal"]}]})";
+      std::string{R"({"mcpServers":{"demo":{"command":")"} +
+      PIKE_FAKE_MCP_SERVER_BIN +
+      R"(","args":["normal"],"exposure":"direct"}}})";
   REQUIRE(WriteFile(mcp_path, mcp_json));
 
   const std::string session_dir = dir.Path() + "/sessions";
@@ -233,9 +234,9 @@ TEST_CASE(
              std::string{R"({"sessionDir":")"} + custom_sessions +
                  R"(","retry":{"maxRetries":9}})");
   write_path(workspace + "/.pike/mcp.json",
-             std::string{R"({"servers":[{"name":"proj","transport":"stdio",)"
-                         R"("command":")"} +
-                 PIKE_FAKE_MCP_SERVER_BIN + R"(","args":["normal"]}]})");
+             std::string{R"({"mcpServers":{"proj":{"command":")"} +
+                 PIKE_FAKE_MCP_SERVER_BIN +
+                 R"(","args":["normal"],"exposure":"direct"}}})");
   write_path(workspace + "/.pike/APPEND_SYSTEM.md", "project append v1");
   write_path(workspace + "/.pike/skills/proj-skill/SKILL.md",
              "---\ndescription: Project skill\n---\nSkill instructions body.");
@@ -498,4 +499,112 @@ TEST_CASE(
       pike::session::ApplyReadModelPatches(initial_base, patches);
   REQUIRE(replayed.has_value());
   CHECK(*replayed == live);
+}
+
+TEST_CASE(
+    "FrontendRuntime: tool flags, --no-mcp, /mcp SessionCommand, and pike mcp "
+    "CLI subcommands") {
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string agent_dir = dir.Path() + "/agent";
+  const std::string workspace = dir.Path() + "/workspace";
+  REQUIRE(std::system(
+              ("mkdir -p '" + agent_dir + "' '" + workspace + "'").c_str()) ==
+          0);
+
+  // 1. Test `pike mcp add / list / remove` CLI subcommands.
+  {
+    std::string out;
+    std::string err;
+    const std::vector<std::string_view> add_args{
+        "add",           "demo",     "--exposure", "codemode",
+        "--description", "Demo MCP", "--",         PIKE_FAKE_MCP_SERVER_BIN,
+        "normal"};
+    CHECK(pike::cli::RunMcpCommand(add_args, workspace, agent_dir, &out,
+                                   &err) == 0);
+    CHECK(out.find("Added MCP server 'demo'") != std::string::npos);
+
+    out.clear();
+    err.clear();
+    const std::vector<std::string_view> list_args{"list"};
+    CHECK(pike::cli::RunMcpCommand(list_args, workspace, agent_dir, &out,
+                                   &err) == 0);
+    CHECK(out.find("demo") != std::string::npos);
+    CHECK(out.find("exposure=codemode") != std::string::npos);
+  }
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", workspace};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+
+  // 2. --no-mcp skips MCP startup completely; --tools selects exact tools.
+  {
+    FrontendRuntime::Options opts;
+    opts.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tools.no_mcp = true;
+    opts.tools.tools = {"read,grep"};
+    auto rt = FrontendRuntime::Open(std::move(opts));
+    REQUIRE(rt.has_value());
+    CHECK((*rt)->McpToolCount() == 0);
+    CHECK((*rt)->ActiveToolNames() == std::vector<std::string>{"read", "grep"});
+  }
+
+  // 3. Normal startup connects `demo`, auto-activates `codemode`, and supports
+  //    `/mcp` SessionCommand (`kStatus`, `kSetExposure`, `kDisable`,
+  //    `kEnable`).
+  {
+    FrontendRuntime::Options opts;
+    opts.session = pike::session::SessionOpenSpec::InMemory();
+    auto rt = FrontendRuntime::Open(std::move(opts));
+    REQUIRE(rt.has_value());
+    CHECK((*rt)->McpToolCount() == 2);
+    const auto active = (*rt)->ActiveToolNames();
+    CHECK(std::find(active.begin(), active.end(), "codemode") != active.end());
+
+    // /mcp status
+    REQUIRE((*rt)
+                ->Session()
+                .Submit(pike::session::SessionCommand{pike::session::ManageMcp{
+                    .action = pike::session::McpAction::kStatus}})
+                .has_value());
+    auto snap = (*rt)->Session().Snapshot();
+    REQUIRE(snap.mcp_servers.size() == 1);
+    CHECK(snap.mcp_servers[0].name == "demo");
+    CHECK(snap.mcp_servers[0].state == "connected");
+    CHECK(snap.mcp_servers[0].exposure == "codemode");
+
+    // /mcp exposure demo direct
+    REQUIRE((*rt)
+                ->Session()
+                .Submit(pike::session::SessionCommand{pike::session::ManageMcp{
+                    .action = pike::session::McpAction::kSetExposure,
+                    .server = "demo",
+                    .exposure = "direct"}})
+                .has_value());
+    snap = (*rt)->Session().Snapshot();
+    CHECK(snap.mcp_servers[0].exposure == "direct");
+
+    // /mcp disable demo
+    REQUIRE((*rt)
+                ->Session()
+                .Submit(pike::session::SessionCommand{pike::session::ManageMcp{
+                    .action = pike::session::McpAction::kDisable,
+                    .server = "demo"}})
+                .has_value());
+    CHECK((*rt)->McpToolCount() == 0);
+    CHECK((*rt)->Session().Snapshot().mcp_servers[0].state == "disabled");
+  }
+
+  // 4. `pike mcp remove demo` removes server cleanly.
+  {
+    std::string out;
+    std::string err;
+    const std::vector<std::string_view> rm_args{"remove", "demo"};
+    CHECK(pike::cli::RunMcpCommand(rm_args, workspace, agent_dir, &out, &err) ==
+          0);
+    CHECK(out.find("Removed MCP server 'demo'") != std::string::npos);
+  }
 }

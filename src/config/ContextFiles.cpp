@@ -176,6 +176,9 @@ std::string DefaultToolSnippet(std::string_view name) {
   if (name == "codemode") {
     return "Execute JavaScript calling tools asynchronously via tools.*";
   }
+  if (name == "tool_search") {
+    return "Search deferred tools and activate matching tools";
+  }
   return {};
 }
 
@@ -326,7 +329,7 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
     const BuildSystemPromptOptions& options) {
   std::vector<std::string> selected_tools = options.selected_tools;
   if (selected_tools.empty()) {
-    selected_tools = {"read", "bash", "edit", "write", "codemode"};
+    selected_tools = {"read", "bash", "edit", "write"};
   }
 
   std::vector<SystemPromptSection> sections;
@@ -409,6 +412,9 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
     }
   }
 
+  if (!options.mcp_servers_section.empty()) {
+    push_tagged("mcp_servers", options.mcp_servers_section);
+  }
   if (!options.cwd.empty()) {
     push_tagged("cwd", ResolvePath(options.cwd));
   }

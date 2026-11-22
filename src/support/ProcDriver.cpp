@@ -408,8 +408,8 @@ namespace {
 
 [[noreturn]] void ExecInChild(
     int in_read_fd, int out_write_fd, int err_write_fd, int exec_write_fd,
-    const std::optional<std::string>& working_directory,
-    char* const* argv_ptrs) {
+    const std::optional<std::string>& working_directory, char* const* argv_ptrs,
+    char** envp_ptrs) {
   // Child: only async-signal-safe setup, no allocation, then exec.
   if (in_read_fd >= 0) {
     dup2(in_read_fd, STDIN_FILENO);
@@ -453,11 +453,60 @@ namespace {
       _exit(127);
     }
   }
+  if (envp_ptrs != nullptr) {
+    ::environ = envp_ptrs;
+  }
   execvp(argv_ptrs[0], argv_ptrs);
   const int exec_errno = errno;
   const ssize_t ignored = write(exec_write_fd, &exec_errno, sizeof(exec_errno));
   (void)ignored;
   _exit(127);
+}
+
+bool BuildChildEnvironment(
+    const std::vector<std::pair<std::string, std::string>>& env_set,
+    const std::vector<std::string>& env_unset,
+    std::vector<std::string>& storage, std::vector<char*>& ptrs) {
+  if (env_set.empty() && env_unset.empty()) {
+    return false;
+  }
+  auto matches_key = [](std::string_view entry, std::string_view key) {
+    return entry.size() > key.size() && entry.starts_with(key) &&
+           entry[key.size()] == '=';
+  };
+  if (::environ != nullptr) {
+    for (char** it = ::environ; *it != nullptr; ++it) {
+      const std::string_view entry{*it};
+      bool drop = false;
+      for (const std::string& key : env_unset) {
+        if (matches_key(entry, key)) {
+          drop = true;
+          break;
+        }
+      }
+      if (!drop) {
+        for (const auto& [key, val] : env_set) {
+          (void)val;
+          if (matches_key(entry, key)) {
+            drop = true;
+            break;
+          }
+        }
+      }
+      if (!drop) {
+        storage.emplace_back(entry);
+      }
+    }
+  }
+  for (const auto& [key, val] : env_set) {
+    storage.push_back(key + "=" + val);
+  }
+  ptrs.reserve(storage.size() + 1);
+  for (std::string& entry : storage) {
+    ptrs.push_back(entry.data());
+  }
+  ptrs.push_back(nullptr);
+  return true;
 }
 
 }  // namespace
@@ -473,6 +522,19 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
     if (ContainsNul(arg)) {
       return Fail(ErrorCode::kInvalidArgument,
                   "ProcDriver::Spawn argv contains an embedded NUL");
+    }
+  }
+  for (const auto& [key, val] : config.env_set) {
+    if (key.empty() || key.find('=') != std::string::npos || ContainsNul(key) ||
+        ContainsNul(val)) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "ProcDriver::Spawn env_set contains an invalid entry");
+    }
+  }
+  for (const std::string& key : config.env_unset) {
+    if (key.empty() || key.find('=') != std::string::npos || ContainsNul(key)) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "ProcDriver::Spawn env_unset contains an invalid key");
     }
   }
 
@@ -497,6 +559,11 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   }
   argv_ptrs.push_back(nullptr);
 
+  std::vector<std::string> env_storage;
+  std::vector<char*> envp_ptrs;
+  const bool has_custom_env = BuildChildEnvironment(
+      config.env_set, config.env_unset, env_storage, envp_ptrs);
+
   const pid_t pid = fork();
   if (pid < 0) {
     const int err = errno;
@@ -504,7 +571,8 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   }
   if (pid == 0) {
     ExecInChild(in_pipe.read_fd, out_pipe.write_fd, err_pipe.write_fd,
-                exec_pipe.write_fd, config.working_directory, argv_ptrs.data());
+                exec_pipe.write_fd, config.working_directory, argv_ptrs.data(),
+                has_custom_env ? envp_ptrs.data() : nullptr);
   }
 
   // The child holds its own copies; the parent only reads.

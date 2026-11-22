@@ -81,6 +81,23 @@ struct ReadResourceDiagnostic {
   bool operator==(const ReadResourceDiagnostic&) const = default;
 };
 
+struct ReadMcpServer {
+  std::string name{};
+  std::string scope{};  // "user" | "project" | "explicit"
+  std::string source_path{};
+  std::string override_path{};
+  std::string transport{};  // "stdio" | "http"
+  bool enabled{true};
+  std::string exposure{};  // "codemode" | "deferred" | "direct" | "hidden"
+  std::string state{};     // "connected" | "disabled" | "failed" | "needs-auth"
+  std::size_t tool_count{0};
+  bool has_resources{false};
+  std::string summary{};
+  std::string error_message{};
+  std::string authorization_url{};
+  bool operator==(const ReadMcpServer&) const = default;
+};
+
 // Projected configuration, Project Trust, and resource metadata owned by
 // SessionCoordinator and published atomically via ReadModelBase and
 // ResourcesReloaded (ADR-0008).
@@ -185,6 +202,9 @@ struct ReadModelBase {
   std::string forked_editor_text{};
   // Resolved configuration, Project Trust, and resource metadata (ADR-0008).
   ReadResources resources{};
+  // Connected/configured MCP server statuses projected for `/mcp`.
+  std::vector<ReadMcpServer> mcp_servers{};
+  std::string last_mcp_status{};
 
   // True when no Prompt Run is active and no queued message remains. A run
   // that merely stopped (interrupt, provider failure) can leave queued work
@@ -345,18 +365,24 @@ struct ResourcesReloaded {
   bool operator==(const ResourcesReloaded&) const = default;
 };
 
+// Published when `/mcp` queries or mutates runtime MCP server state.
+struct McpStateUpdated {
+  std::vector<ReadMcpServer> servers{};
+  std::string status_message{};
+  bool operator==(const McpStateUpdated&) const = default;
+};
+
 struct SessionClosed {
   bool operator==(const SessionClosed&) const = default;
 };
 
-using ReadModelPatchPayload =
-    std::variant<PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
-                 AssistantReasoningDelta, RecordAppended, ToolStarted,
-                 ToolOutputDelta, ToolPhaseChanged, ToolCompleted,
-                 BranchSwitched, InterruptRequested, RecoveryRetryScheduled,
-                 RecoveryRetryCountdown, RecoveryRetryStarted,
-                 CompactionStarted, RunFinished, SessionReplaced,
-                 SessionExported, ResourcesReloaded, SessionClosed>;
+using ReadModelPatchPayload = std::variant<
+    PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
+    AssistantReasoningDelta, RecordAppended, ToolStarted, ToolOutputDelta,
+    ToolPhaseChanged, ToolCompleted, BranchSwitched, InterruptRequested,
+    RecoveryRetryScheduled, RecoveryRetryCountdown, RecoveryRetryStarted,
+    CompactionStarted, RunFinished, SessionReplaced, SessionExported,
+    ResourcesReloaded, McpStateUpdated, SessionClosed>;
 
 // Ordered, versioned delta. `revision` is the Base revision produced by
 // applying this patch (always previous revision + 1).

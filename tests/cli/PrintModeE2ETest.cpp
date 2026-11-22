@@ -299,13 +299,13 @@ TEST_CASE(
   REQUIRE(request1.has_value());
   REQUIRE(request3.has_value());
 
-  CHECK((*request0)["tools"].get_array().size() == 5);
+  CHECK((*request0)["tools"].get_array().size() == 4);
   std::vector<std::string> advertised_tools;
   for (const auto& tool : (*request0)["tools"].get_array()) {
     advertised_tools.push_back(tool.get_string());
   }
   CHECK(advertised_tools ==
-        std::vector<std::string>{"read", "write", "edit", "bash", "codemode"});
+        std::vector<std::string>{"read", "bash", "edit", "write"});
   const std::string system_prompt = (*request0)["system"].get_string();
   CHECK(system_prompt.find("- read:") != std::string::npos);
   CHECK(system_prompt.find("- write:") != std::string::npos);
@@ -754,10 +754,9 @@ TEST_CASE(
   const std::string config_path = mcp_dir.Path() + "/mcp.json";
   WriteFile(
       config_path,
-      std::string{"{\"servers\":[{\"name\":\"demo\",\"transport\":\"stdio\","
-                  "\"command\":\""} +
+      std::string{"{\"mcpServers\":{\"demo\":{\"command\":\""} +
           JsonEscape(PIKE_FAKE_MCP_SERVER_BIN) +
-          "\",\"args\":[\"normal\"],\"request_timeout_ms\":5000}]}");
+          "\",\"args\":[\"normal\"],\"exposure\":\"direct\",\"timeout\":5}}}");
 
   // Turn 0 asks for the MCP-discovered tool; the fake server echoes the
   // params payload back as the tool result. Turn 1 answers with plain text.
@@ -789,9 +788,9 @@ TEST_CASE(
   REQUIRE(request1.has_value());
 
   // MockAdapter captures the model-facing InferenceRequest: the tool catalog
-  // is the list of advertised tool names, including both MCP tools.
+  // is the list of advertised tool names, including both direct MCP tools.
   const auto& tools = (*request0)["tools"].get_array();
-  CHECK(tools.size() == 7);  // five built-ins + two MCP tools.
+  CHECK(tools.size() == 6);  // four default built-ins + two direct MCP tools.
   bool advertised = false;
   for (const auto& tool : tools) {
     if (tool.get_string() == "mcp__demo__echo") {
@@ -821,7 +820,7 @@ TEST_CASE(
   const std::string config_path = mcp_dir.Path() + "/mcp.json";
   WriteFile(
       config_path,
-      R"({"servers":[{"name":"broken","command":"/nonexistent/pike-mcp-server"}]})");
+      R"({"mcpServers":{"broken":{"command":"/nonexistent/pike-mcp-server"}}})");
 
   const RunResult result =
       RunPike({"--print", "hello"},
@@ -906,10 +905,10 @@ TEST_CASE(
   REQUIRE(!server.Url().empty());
 
   const std::string config_path = mcp_dir.Path() + "/mcp.json";
-  WriteFile(
-      config_path,
-      std::string{R"({"servers":[{"name":"demo","transport":"http","url":")"} +
-          JsonEscape(server.Url()) + R"(","request_timeout_ms":5000}]})");
+  WriteFile(config_path,
+            std::string{R"({"mcpServers":{"demo":{"type":"http","url":")"} +
+                JsonEscape(server.Url()) +
+                R"(","exposure":"direct","timeout":5}}})");
 
   WriteFile(
       script_dir.Path() + "/turn-0.sse",
@@ -973,12 +972,12 @@ TEST_CASE(
   const std::string config_path = mcp_dir.Path() + "/mcp.json";
   WriteFile(
       config_path,
-      std::string{R"({"servers":[{"name":"demo","transport":"http","url":")"} +
+      std::string{R"({"mcpServers":{"demo":{"type":"http","url":")"} +
           JsonEscape(server.Url()) +
-          R"(","request_timeout_ms":5000,"oauth":{"client_id":"e2e-client",)" +
-          R"("authorization_endpoint":")" + JsonEscape(base_url) +
-          R"(/authorize","token_endpoint":")" + JsonEscape(base_url) +
-          R"(/token","scope":"tools.read"}}]})");
+          R"(","exposure":"direct","timeout":5,"oauth":{"clientId":"e2e-client",)" +
+          R"("authorizationEndpoint":")" + JsonEscape(base_url) +
+          R"(/authorize","tokenEndpoint":")" + JsonEscape(base_url) +
+          R"(/token","scope":"tools.read"}}}})");
 
   WriteFile(script_dir.Path() + "/turn-0.sse",
             MakeTurnSse(
@@ -1114,4 +1113,47 @@ TEST_CASE(
     REQUIRE(msgs.size() == 1);
     CHECK(msgs[0]["content"].get_string() == "EXTRA_TMPL:value");
   }
+}
+
+TEST_CASE(
+    "Print mode E2E: startup exports AI_AGENT/PIKE_CODING_AGENT and honors "
+    "--tools and --no-mcp") {
+  TempDir workspace{"/tmp/pike-e2e-p5-ws-XXXXXX"};
+  TempDir script_dir{"/tmp/pike-e2e-p5-script-XXXXXX"};
+  TempDir capture_dir{"/tmp/pike-e2e-p5-cap-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+
+  WriteFile(
+      script_dir.Path() + "/turn-0.sse",
+      MakeTurnSse(
+          "",
+          {ScriptedToolCall{
+              .id = "c_env",
+              .name = "bash",
+              .arguments =
+                  R"({"command":"printf '%s|%s' \"$AI_AGENT\" \"$PIKE_CODING_AGENT\""})"}},
+          "tool_calls"));
+  WriteFile(script_dir.Path() + "/turn-1.sse",
+            MakeTurnSse("Env checked.", {}, "stop"));
+
+  const RunResult res =
+      RunPike({"--print", "--no-mcp", "--tools", "+grep,-write", "check env"},
+              {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE_DIR=" + script_dir.Path(),
+               "PIKE_MOCK_CAPTURE_DIR=" + capture_dir.Path()},
+              workspace.Path());
+
+  CHECK(res.exit_code == 0);
+  CHECK(res.stdout_text == "Env checked.\n");
+  const auto req0 = ReadJsonFile(capture_dir.Path() + "/request-0.json");
+  const auto req1 = ReadJsonFile(capture_dir.Path() + "/request-1.json");
+  REQUIRE(req0.has_value());
+  REQUIRE(req1.has_value());
+
+  std::vector<std::string> tools;
+  for (const auto& t : (*req0)["tools"].get_array()) {
+    tools.push_back(t.get_string());
+  }
+  CHECK(tools == std::vector<std::string>{"read", "bash", "edit", "grep"});
+  CHECK((*req1)["messages"].get_array()[2]["content"].get_string().find(
+            "pike|true") != std::string::npos);
 }
