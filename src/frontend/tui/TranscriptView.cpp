@@ -195,15 +195,9 @@ SessionUsageSummary ComputeSessionUsage(
           } else if constexpr (std::is_same_v<T, pike::session::UsageRecord>) {
             AccumulateTokenUsage(value.usage, out, active_model,
                                  /*update_context=*/false);
-          } else if constexpr (std::is_same_v<
-                                   T,
-                                   pike::session::CompactionBoundaryRecord>) {
-            if (value.usage.has_value()) {
-              AccumulateTokenUsage(*value.usage, out, active_model,
-                                   /*update_context=*/false);
-            }
-          } else if constexpr (std::is_same_v<
-                                   T, pike::session::BranchSummaryRecord>) {
+          } else if constexpr (
+              std::is_same_v<T, pike::session::CompactionBoundaryRecord> ||
+              std::is_same_v<T, pike::session::BranchSummaryRecord>) {
             if (value.usage.has_value()) {
               AccumulateTokenUsage(*value.usage, out, active_model,
                                    /*update_context=*/false);
@@ -300,6 +294,186 @@ std::vector<std::string> TranscriptView::Render(
   return lines;
 }
 
+namespace {
+
+std::vector<std::string> RenderPrefixedLines(const std::string& prefix,
+                                             int indent_cols,
+                                             const std::string& styled_text,
+                                             int width) {
+  std::vector<std::string> out;
+  const int body_w = std::max(1, width - indent_cols);
+  const std::vector<std::string> wrapped = WrapAnsiText(styled_text, body_w);
+  const std::string pad(static_cast<std::size_t>(std::max(0, indent_cols)),
+                        ' ');
+  for (std::size_t i = 0; i < wrapped.size(); ++i) {
+    out.push_back((i == 0 ? prefix : pad) + wrapped[i]);
+  }
+  return out;
+}
+
+std::vector<std::string> RenderUserRecord(
+    const std::string& record_id, const pike::session::UserPromptRecord& value,
+    int width, const Theme& theme, const TranscriptRenderOptions& options,
+    std::unordered_map<std::string, std::uint32_t>& image_ids,
+    std::uint32_t& next_kitty_image_id) {
+  const std::string prefix = theme.Bold(theme.Fg(ThemeToken::kAccent, "you> "));
+  std::vector<std::string> out = RenderPrefixedLines(
+      prefix, 5, theme.Fg(ThemeToken::kUserMessageText, value.text), width);
+  if (!value.content_blocks.empty()) {
+    auto imgs =
+        RenderContentImages(value.content_blocks, "user:" + record_id, width,
+                            options, image_ids, next_kitty_image_id);
+    out.insert(out.end(), std::make_move_iterator(imgs.begin()),
+               std::make_move_iterator(imgs.end()));
+  }
+  return out;
+}
+
+std::vector<std::string> RenderAssistantRecord(
+    const pike::session::AssistantTurnRecord& value, int width,
+    const Theme& theme, const TranscriptRenderOptions& options) {
+  if ((value.stop_reason == "aborted" || value.stop_reason == "error") &&
+      value.text.empty() && value.reasoning.empty()) {
+    return {};
+  }
+  std::vector<std::string> out;
+  if (!value.reasoning.empty()) {
+    if (options.hide_thinking) {
+      out.push_back(theme.Dim(theme.Fg(
+          ThemeToken::kThinkingText, "thinking> [hidden — Ctrl+T to expand]")));
+    } else {
+      const std::string tprefix =
+          theme.Dim(theme.Fg(ThemeToken::kThinkingText, "thinking> "));
+      auto tlines = RenderPrefixedLines(
+          tprefix, 10,
+          theme.Dim(theme.Fg(ThemeToken::kThinkingText, value.reasoning)),
+          width);
+      out.insert(out.end(), std::make_move_iterator(tlines.begin()),
+                 std::make_move_iterator(tlines.end()));
+    }
+  }
+  if (!value.text.empty() || value.reasoning.empty()) {
+    const std::string aprefix =
+        theme.Bold(theme.Fg(ThemeToken::kSuccess, "assistant> "));
+    const MarkdownRenderOptions md_opts{
+        .hyperlinks = options.caps.hyperlinks,
+        .code_block_indent = options.code_block_indent,
+    };
+    const std::vector<std::string> md_lines =
+        RenderMarkdownLines(value.text, std::max(1, width - 2), theme, md_opts);
+    if (md_lines.empty()) {
+      out.push_back(aprefix);
+    } else {
+      out.push_back(aprefix + md_lines[0]);
+      for (std::size_t i = 1; i < md_lines.size(); ++i) {
+        out.push_back("  " + md_lines[i]);
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<std::string> SelectToolDisplayLines(const std::string& content,
+                                                bool expand_tools,
+                                                const Theme& theme) {
+  const std::string clipped =
+      expand_tools ? content : TailBytes(content, kCollapsedToolPreviewBytes);
+  const std::vector<std::string> raw_lines = SplitRawLines(clipped);
+  if (expand_tools ||
+      static_cast<int>(raw_lines.size()) <= kCollapsedToolPreviewLines) {
+    return raw_lines;
+  }
+  const std::size_t keep = static_cast<std::size_t>(kCollapsedToolPreviewLines);
+  const std::size_t hidden = raw_lines.size() - keep;
+  std::vector<std::string> display;
+  display.reserve(keep + 1);
+  display.push_back(theme.Dim("... (" + std::to_string(hidden) +
+                              " more lines — Ctrl+O to expand)"));
+  for (std::size_t i = raw_lines.size() - keep; i < raw_lines.size(); ++i) {
+    display.push_back(raw_lines[i]);
+  }
+  return display;
+}
+
+std::vector<std::string> RenderToolRecord(
+    const pike::session::ToolExecutionRecord& value, int width,
+    const Theme& theme, const TranscriptRenderOptions& options,
+    std::unordered_map<std::string, std::uint32_t>& image_ids,
+    std::uint32_t& next_kitty_image_id) {
+  std::vector<std::string> out;
+  const ThemeToken border_tok =
+      value.success ? ThemeToken::kBorderMuted : ThemeToken::kError;
+  const std::string bar = theme.Fg(border_tok, "│ ");
+  std::string header =
+      theme.Bold(theme.Fg(ThemeToken::kToolTitle, "tool> " + value.tool_name)) +
+      " " +
+      theme.Fg(value.success ? ThemeToken::kSuccess : ThemeToken::kError,
+               value.success ? "[ok]" : "[failed]");
+  if (!options.expand_tools && !value.content.empty()) {
+    header += theme.Dim("  (Ctrl+O expand)");
+  }
+  out.push_back(bar + TruncateToWidth(header, std::max(1, width - 2)));
+
+  if (!value.arguments_json.empty()) {
+    const std::string args =
+        "  " +
+        TruncateToWidth(OneLine(value.arguments_json), std::max(1, width - 4));
+    out.push_back(bar + theme.Fg(ThemeToken::kMuted, args));
+  }
+  if (!value.content.empty()) {
+    const int body_w = std::max(1, width - 2);
+    for (const std::string& raw :
+         SelectToolDisplayLines(value.content, options.expand_tools, theme)) {
+      ThemeToken tok = ThemeToken::kToolOutput;
+      if (value.tool_name == "edit" && raw.starts_with('+')) {
+        tok = ThemeToken::kToolDiffAdded;
+      } else if (value.tool_name == "edit" && raw.starts_with('-')) {
+        tok = ThemeToken::kToolDiffRemoved;
+      }
+      for (const std::string& wline :
+           WrapAnsiText(theme.Fg(tok, raw), body_w)) {
+        out.push_back(bar + wline);
+      }
+    }
+  }
+  if (!value.content_blocks.empty()) {
+    auto imgs =
+        RenderContentImages(value.content_blocks, "tool:" + value.tool_call_id,
+                            width, options, image_ids, next_kitty_image_id);
+    out.insert(out.end(), std::make_move_iterator(imgs.begin()),
+               std::make_move_iterator(imgs.end()));
+  }
+  return out;
+}
+
+std::vector<std::string> RenderUserBashRecord(
+    const pike::session::UserBashRecord& value, int width, const Theme& theme,
+    const TranscriptRenderOptions& options) {
+  std::vector<std::string> out;
+  std::string hdr = theme.Bold(theme.Fg(value.success ? ThemeToken::kBashMode
+                                                      : ThemeToken::kError,
+                                        "shell> ")) +
+                    OneLine(value.command) + "  " +
+                    theme.Dim("[exit " + std::to_string(value.exit_code) + "]");
+  if (value.exclude_from_context) {
+    hdr += " " + theme.Fg(ThemeToken::kMuted, "[excluded from context]");
+  }
+  out.push_back(TruncateToWidth(hdr, width));
+  if (!value.output.empty()) {
+    const std::string body =
+        options.expand_tools
+            ? value.output
+            : TailBytes(value.output, kCollapsedToolPreviewBytes);
+    for (const std::string& wline : WrapAnsiText(
+             theme.Fg(ThemeToken::kMuted, body), std::max(1, width - 2))) {
+      out.push_back("  " + wline);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
 std::vector<std::string> TranscriptView::RenderRecord(
     const std::string& record_id,
     const pike::session::ConversationRecord& record, int width,
@@ -308,196 +482,27 @@ std::vector<std::string> TranscriptView::RenderRecord(
       [&](const auto& value) -> std::vector<std::string> {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, pike::session::UserPromptRecord>) {
-          std::vector<std::string> out;
-          const std::string prefix =
-              theme.Bold(theme.Fg(ThemeToken::kAccent, "you> "));
-          const int body_w = std::max(1, width - 5);
-          const std::vector<std::string> wrapped = WrapAnsiText(
-              theme.Fg(ThemeToken::kUserMessageText, value.text), body_w);
-          for (std::size_t i = 0; i < wrapped.size(); ++i) {
-            out.push_back((i == 0 ? prefix : std::string{"     "}) +
-                          wrapped[i]);
-          }
-          if (!value.content_blocks.empty()) {
-            auto imgs = RenderContentImages(value.content_blocks,
-                                            "user:" + record_id, width, options,
-                                            image_ids_, next_kitty_image_id_);
-            out.insert(out.end(), std::make_move_iterator(imgs.begin()),
-                       std::make_move_iterator(imgs.end()));
-          }
-          return out;
+          return RenderUserRecord(record_id, value, width, theme, options,
+                                  image_ids_, next_kitty_image_id_);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::AssistantTurnRecord>) {
-          if ((value.stop_reason == "aborted" ||
-               value.stop_reason == "error") &&
-              value.text.empty() && value.reasoning.empty()) {
-            return {};
-          }
-          std::vector<std::string> out;
-          if (!value.reasoning.empty()) {
-            if (options.hide_thinking) {
-              out.push_back(
-                  theme.Dim(theme.Fg(ThemeToken::kThinkingText,
-                                     "thinking> [hidden — Ctrl+T to expand]")));
-            } else {
-              const std::string tprefix =
-                  theme.Dim(theme.Fg(ThemeToken::kThinkingText, "thinking> "));
-              const int body_w = std::max(1, width - 10);
-              const std::vector<std::string> wrapped =
-                  WrapAnsiText(theme.Dim(theme.Fg(ThemeToken::kThinkingText,
-                                                  value.reasoning)),
-                               body_w);
-              for (std::size_t i = 0; i < wrapped.size(); ++i) {
-                out.push_back((i == 0 ? tprefix : std::string{"          "}) +
-                              wrapped[i]);
-              }
-            }
-          }
-          if (!value.text.empty() || value.reasoning.empty()) {
-            const std::string aprefix =
-                theme.Bold(theme.Fg(ThemeToken::kSuccess, "assistant> "));
-            const MarkdownRenderOptions md_opts{
-                .hyperlinks = options.caps.hyperlinks,
-                .code_block_indent = options.code_block_indent,
-            };
-            const int body_w = std::max(1, width - 2);
-            const std::vector<std::string> md_lines =
-                RenderMarkdownLines(value.text, body_w, theme, md_opts);
-            if (md_lines.empty()) {
-              out.push_back(aprefix);
-            } else if (md_lines.size() == 1 &&
-                       VisibleWidth(md_lines[0]) + 11 <= width) {
-              out.push_back(aprefix + md_lines[0]);
-            } else {
-              out.push_back(aprefix + md_lines[0]);
-              for (std::size_t i = 1; i < md_lines.size(); ++i) {
-                out.push_back("  " + md_lines[i]);
-              }
-            }
-          }
-          return out;
+          return RenderAssistantRecord(value, width, theme, options);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::ToolExecutionRecord>) {
-          std::vector<std::string> out;
-          const ThemeToken border_tok =
-              value.success ? ThemeToken::kBorderMuted : ThemeToken::kError;
-          const std::string bar = theme.Fg(border_tok, "│ ");
-          std::string header =
-              theme.Bold(theme.Fg(ThemeToken::kToolTitle,
-                                  "tool> " + value.tool_name)) +
-              " " +
-              theme.Fg(
-                  value.success ? ThemeToken::kSuccess : ThemeToken::kError,
-                  value.success ? "[ok]" : "[failed]");
-          if (!options.expand_tools && !value.content.empty()) {
-            header += theme.Dim("  (Ctrl+O expand)");
-          }
-          out.push_back(bar + TruncateToWidth(header, std::max(1, width - 2)));
-
-          if (!value.arguments_json.empty()) {
-            const std::string args =
-                "  " + TruncateToWidth(OneLine(value.arguments_json),
-                                       std::max(1, width - 4));
-            out.push_back(bar + theme.Fg(ThemeToken::kMuted, args));
-          }
-
-          if (!value.content.empty()) {
-            const std::string content =
-                options.expand_tools
-                    ? value.content
-                    : TailBytes(value.content, kCollapsedToolPreviewBytes);
-            const std::vector<std::string> raw_lines = SplitRawLines(content);
-            std::vector<std::string> display_lines;
-            if (!options.expand_tools && static_cast<int>(raw_lines.size()) >
-                                             kCollapsedToolPreviewLines) {
-              const std::size_t hidden =
-                  raw_lines.size() -
-                  static_cast<std::size_t>(kCollapsedToolPreviewLines);
-              display_lines.push_back(
-                  theme.Dim("... (" + std::to_string(hidden) +
-                            " more lines — Ctrl+O to expand)"));
-              for (std::size_t i =
-                       raw_lines.size() -
-                       static_cast<std::size_t>(kCollapsedToolPreviewLines);
-                   i < raw_lines.size(); ++i) {
-                display_lines.push_back(raw_lines[i]);
-              }
-            } else {
-              display_lines = raw_lines;
-            }
-            const int body_w = std::max(1, width - 2);
-            for (const std::string& raw : display_lines) {
-              std::string styled;
-              if (value.tool_name == "edit" && raw.starts_with('+')) {
-                styled = theme.Fg(ThemeToken::kToolDiffAdded, raw);
-              } else if (value.tool_name == "edit" && raw.starts_with('-')) {
-                styled = theme.Fg(ThemeToken::kToolDiffRemoved, raw);
-              } else {
-                styled = theme.Fg(ThemeToken::kToolOutput, raw);
-              }
-              for (const std::string& wline : WrapAnsiText(styled, body_w)) {
-                out.push_back(bar + wline);
-              }
-            }
-          }
-
-          if (!value.content_blocks.empty()) {
-            auto imgs = RenderContentImages(
-                value.content_blocks, "tool:" + value.tool_call_id, width,
-                options, image_ids_, next_kitty_image_id_);
-            out.insert(out.end(), std::make_move_iterator(imgs.begin()),
-                       std::make_move_iterator(imgs.end()));
-          }
-          return out;
+          return RenderToolRecord(value, width, theme, options, image_ids_,
+                                  next_kitty_image_id_);
         } else if constexpr (std::is_same_v<T, pike::session::UserBashRecord>) {
-          std::vector<std::string> out;
-          std::string hdr =
-              theme.Bold(theme.Fg(
-                  value.success ? ThemeToken::kBashMode : ThemeToken::kError,
-                  "shell> ")) +
-              OneLine(value.command) + "  " +
-              theme.Dim("[exit " + std::to_string(value.exit_code) + "]");
-          if (value.exclude_from_context) {
-            hdr +=
-                " " + theme.Fg(ThemeToken::kMuted, "[excluded from context]");
-          }
-          out.push_back(TruncateToWidth(hdr, width));
-          if (!value.output.empty()) {
-            const std::string body =
-                options.expand_tools
-                    ? value.output
-                    : TailBytes(value.output, kCollapsedToolPreviewBytes);
-            for (const std::string& wline :
-                 WrapAnsiText(theme.Fg(ThemeToken::kMuted, body),
-                              std::max(1, width - 2))) {
-              out.push_back("  " + wline);
-            }
-          }
-          return out;
+          return RenderUserBashRecord(value, width, theme, options);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::BranchSummaryRecord>) {
-          const std::string prefix =
-              theme.Bold(theme.Fg(ThemeToken::kAccent, "branch> "));
-          std::vector<std::string> out;
-          const auto wrapped =
-              WrapAnsiText(value.summary, std::max(1, width - 8));
-          for (std::size_t i = 0; i < wrapped.size(); ++i) {
-            out.push_back((i == 0 ? prefix : std::string{"        "}) +
-                          wrapped[i]);
-          }
-          return out;
+          return RenderPrefixedLines(
+              theme.Bold(theme.Fg(ThemeToken::kAccent, "branch> ")), 8,
+              value.summary, width);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::CompactionBoundaryRecord>) {
-          const std::string prefix =
-              theme.Bold(theme.Fg(ThemeToken::kAccent, "compact> "));
-          std::vector<std::string> out;
-          const auto wrapped =
-              WrapAnsiText(value.summary, std::max(1, width - 9));
-          for (std::size_t i = 0; i < wrapped.size(); ++i) {
-            out.push_back((i == 0 ? prefix : std::string{"         "}) +
-                          wrapped[i]);
-          }
-          return out;
+          return RenderPrefixedLines(
+              theme.Bold(theme.Fg(ThemeToken::kAccent, "compact> ")), 9,
+              value.summary, width);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::CustomMessageRecord>) {
           if (!value.display) {
@@ -505,20 +510,11 @@ std::vector<std::string> TranscriptView::RenderRecord(
           }
           const std::string label =
               (value.custom_type.empty() ? "custom" : value.custom_type) + "> ";
-          const std::string prefix =
-              theme.Bold(theme.Fg(ThemeToken::kCustomMessageLabel, label));
-          const int pad = VisibleWidth(label);
-          std::vector<std::string> out;
-          const auto wrapped = WrapAnsiText(
+          return RenderPrefixedLines(
+              theme.Bold(theme.Fg(ThemeToken::kCustomMessageLabel, label)),
+              VisibleWidth(label),
               theme.Fg(ThemeToken::kCustomMessageText, value.content_text),
-              std::max(1, width - pad));
-          for (std::size_t i = 0; i < wrapped.size(); ++i) {
-            out.push_back(
-                (i == 0 ? prefix
-                        : std::string(static_cast<std::size_t>(pad), ' ')) +
-                wrapped[i]);
-          }
-          return out;
+              width);
         } else if constexpr (
             std::is_same_v<T, pike::session::SystemMessageRecord> ||
             std::is_same_v<T, pike::session::ModelChangeRecord> ||

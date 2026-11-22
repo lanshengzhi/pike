@@ -1177,8 +1177,8 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
                          command.output_path.ends_with(".jsonl"));
 
   JournalWriter fallback_writer = JournalWriter::InMemory(history.cwd());
-  const JournalWriter& writer =
-      owned != nullptr ? owned->journal : fallback_writer;
+  const JournalWriter* writer =
+      owned != nullptr ? &owned->journal : &fallback_writer;
 
   if (as_jsonl) {
     std::vector<HistoryEntry> branch;
@@ -1186,17 +1186,17 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
       branch.push_back(*e);
     }
     PIKE_ASSIGN_OR_RETURN(std::string written,
-                          writer.ExportBranchToJsonl(history.header(), branch,
-                                                     command.output_path));
+                          writer->ExportBranchToJsonl(history.header(), branch,
+                                                      command.output_path));
     Publish(SessionExported{.format = "jsonl", .output_path = written});
     return Ok();
   }
 
   PIKE_ASSIGN_OR_RETURN(
       std::string written,
-      writer.ExportToHtml(history.header(), history.entries(),
-                          history.active_cursor(), config.system_prompt,
-                          command.output_path));
+      writer->ExportToHtml(history.header(), history.entries(),
+                           history.active_cursor(), config.system_prompt,
+                           command.output_path));
   Publish(SessionExported{.format = "html", .output_path = written});
   return Ok();
 }

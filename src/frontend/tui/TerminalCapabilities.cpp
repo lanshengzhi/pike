@@ -99,12 +99,37 @@ void WriteAll(int fd, std::string_view text) {
   }
 }
 
-}  // namespace
+bool IsKittyCapableTerminal(const EnvLookup& env_lookup,
+                            std::string_view term_program,
+                            std::string_view term) {
+  if (term_program == "rex" || term_program == "kitty" ||
+      term_program == "ghostty" || term_program == "wezterm" ||
+      term_program == "warpterminal") {
+    return true;
+  }
+  if (term_program == "orca" &&
+      ReadEnvLower(env_lookup, "ORCA_IMAGE_PROTOCOL") == "kitty") {
+    return true;
+  }
+  return HasNonEmptyEnv(env_lookup, "KITTY_WINDOW_ID") ||
+         term.find("ghostty") != std::string_view::npos ||
+         HasNonEmptyEnv(env_lookup, "GHOSTTY_RESOURCES_DIR") ||
+         HasNonEmptyEnv(env_lookup, "WEZTERM_PANE") ||
+         HasNonEmptyEnv(env_lookup, "WARP_SESSION_ID") ||
+         HasNonEmptyEnv(env_lookup, "WARP_TERMINAL_SESSION_UUID");
+}
 
-TerminalCapabilities DetectTerminalCapabilities(
-    const pike::config::Settings& settings, EnvLookup env_lookup) {
-  TerminalCapabilities caps;
+bool IsModernHyperlinkTerminal(const EnvLookup& env_lookup,
+                               std::string_view term_program,
+                               std::string_view term) {
+  return HasNonEmptyEnv(env_lookup, "WT_SESSION") ||
+         term_program == "alacritty" || term.starts_with("alacritty") ||
+         HasNonEmptyEnv(env_lookup, "ALACRITTY_WINDOW_ID") ||
+         term_program == "vscode" || term_program == "zed";
+}
 
+void DetectBaseCapabilities(const EnvLookup& env_lookup,
+                            TerminalCapabilities& caps) {
   const std::string term_program = ReadEnvLower(env_lookup, "TERM_PROGRAM");
   const std::string term_emulator =
       ReadEnvLower(env_lookup, "TERMINAL_EMULATOR");
@@ -115,46 +140,20 @@ TerminalCapabilities DetectTerminalCapabilities(
       (term.size() >= 7 && term.ends_with("-direct"));
 
   // Auto-detect base capabilities matching pi's terminal-image.ts.
-  if (HasNonEmptyEnv(env_lookup, "TMUX") || term.starts_with("tmux")) {
+  // Multiplexers (`tmux` / `screen`) disable images and hyperlinks cleanly,
+  // matching the conservative default fallback.
+  if (HasNonEmptyEnv(env_lookup, "TMUX") || term.starts_with("tmux") ||
+      term.starts_with("screen")) {
     caps.images = ImageProtocol::kNone;
     caps.true_color = has_truecolor_hint;
     caps.hyperlinks = false;
-  } else if (term.starts_with("screen")) {
-    caps.images = ImageProtocol::kNone;
-    caps.true_color = has_truecolor_hint;
-    caps.hyperlinks = false;
-  } else if (term_program == "herdr") {
+    return;
+  }
+  if (term_program == "herdr") {
     caps.images = ImageProtocol::kKitty;
     caps.true_color = has_truecolor_hint;
     caps.hyperlinks = true;
-  } else if (term_program == "rex") {
-    caps.images = ImageProtocol::kKitty;
-    caps.true_color = true;
-    caps.hyperlinks = true;
-  } else if (term_program == "orca" &&
-             ReadEnvLower(env_lookup, "ORCA_IMAGE_PROTOCOL") == "kitty") {
-    caps.images = ImageProtocol::kKitty;
-    caps.true_color = true;
-    caps.hyperlinks = true;
-  } else if (HasNonEmptyEnv(env_lookup, "KITTY_WINDOW_ID") ||
-             term_program == "kitty") {
-    caps.images = ImageProtocol::kKitty;
-    caps.true_color = true;
-    caps.hyperlinks = true;
-  } else if (term_program == "ghostty" ||
-             term.find("ghostty") != std::string::npos ||
-             HasNonEmptyEnv(env_lookup, "GHOSTTY_RESOURCES_DIR")) {
-    caps.images = ImageProtocol::kKitty;
-    caps.true_color = true;
-    caps.hyperlinks = true;
-  } else if (HasNonEmptyEnv(env_lookup, "WEZTERM_PANE") ||
-             term_program == "wezterm") {
-    caps.images = ImageProtocol::kKitty;
-    caps.true_color = true;
-    caps.hyperlinks = true;
-  } else if (term_program == "warpterminal" ||
-             HasNonEmptyEnv(env_lookup, "WARP_SESSION_ID") ||
-             HasNonEmptyEnv(env_lookup, "WARP_TERMINAL_SESSION_UUID")) {
+  } else if (IsKittyCapableTerminal(env_lookup, term_program, term)) {
     caps.images = ImageProtocol::kKitty;
     caps.true_color = true;
     caps.hyperlinks = true;
@@ -163,10 +162,7 @@ TerminalCapabilities DetectTerminalCapabilities(
     caps.images = ImageProtocol::kITerm2;
     caps.true_color = true;
     caps.hyperlinks = true;
-  } else if (HasNonEmptyEnv(env_lookup, "WT_SESSION") ||
-             term_program == "alacritty" || term.starts_with("alacritty") ||
-             HasNonEmptyEnv(env_lookup, "ALACRITTY_WINDOW_ID") ||
-             term_program == "vscode" || term_program == "zed") {
+  } else if (IsModernHyperlinkTerminal(env_lookup, term_program, term)) {
     caps.images = ImageProtocol::kNone;
     caps.true_color = true;
     caps.hyperlinks = true;
@@ -179,6 +175,14 @@ TerminalCapabilities DetectTerminalCapabilities(
     caps.true_color = has_truecolor_hint;
     caps.hyperlinks = false;
   }
+}
+
+}  // namespace
+
+TerminalCapabilities DetectTerminalCapabilities(
+    const pike::config::Settings& settings, EnvLookup env_lookup) {
+  TerminalCapabilities caps;
+  DetectBaseCapabilities(env_lookup, caps);
 
   // Apply settings.json overrides (when not "auto").
   if (settings.terminal.images.has_value() &&

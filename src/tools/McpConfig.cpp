@@ -773,15 +773,13 @@ Result<McpConfig> LoadMcpConfig(const LoadMcpConfigOptions& options) {
             *project_parsed.explicit_auto_enable_codemode;
       }
       for (McpServerDefinition& server : project_parsed.config.servers) {
-        bool replaced = false;
-        for (McpServerDefinition& existing : merged.servers) {
-          if (existing.Name() == server.Name()) {
-            existing = std::move(server);
-            replaced = true;
-            break;
-          }
-        }
-        if (!replaced) {
+        auto it = std::find_if(merged.servers.begin(), merged.servers.end(),
+                               [&](const McpServerDefinition& existing) {
+                                 return existing.Name() == server.Name();
+                               });
+        if (it != merged.servers.end()) {
+          *it = std::move(server);
+        } else {
           merged.servers.push_back(std::move(server));
         }
       }

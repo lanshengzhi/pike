@@ -468,7 +468,8 @@ class TuiApp {
       if (all_present) {
         terminal_colors_.palette.resize(16);
         for (std::size_t i = 0; i < 16; ++i) {
-          terminal_colors_.palette[i] = *pending_palette_[i];
+          terminal_colors_.palette[i] =
+              pending_palette_[i].value_or(RgbColor{});
         }
       }
     }
@@ -484,6 +485,67 @@ class TuiApp {
 
   // ---- ReadModel event handling -----------------------------------------
 
+  void HandleRecordAppended(const pike::session::RecordAppended& payload) {
+    if (std::holds_alternative<pike::session::UserPromptRecord>(
+            payload.record)) {
+      pending_prompt_.clear();
+    } else if (std::holds_alternative<pike::session::UserBashRecord>(
+                   payload.record)) {
+      status_message_ = "shell command finished";
+    } else if (std::holds_alternative<pike::session::CompactionBoundaryRecord>(
+                   payload.record)) {
+      status_message_ = "compaction boundary recorded";
+    }
+  }
+
+  void HandleRunFinished(const pike::session::RunFinished& payload) {
+    interrupt_retries_ = 0;
+    switch (payload.outcome) {
+      case pike::session::RunOutcome::kCompleted:
+        status_message_ = "ready";
+        break;
+      case pike::session::RunOutcome::kAborted:
+        status_message_ = "aborted";
+        transcript_.AddNotice(TranscriptNotice{
+            .kind = TranscriptNotice::Kind::kAborted,
+            .body = payload.error_message,
+        });
+        break;
+      case pike::session::RunOutcome::kError:
+        status_message_ = payload.error_code + ": " + payload.error_message;
+        transcript_.AddNotice(TranscriptNotice{
+            .kind = TranscriptNotice::Kind::kError,
+            .title = payload.error_code,
+            .body = payload.error_message,
+        });
+        break;
+    }
+  }
+
+  void HandleSessionReplaced(const pike::session::SessionReplaced& payload) {
+    pending_prompt_.clear();
+    interrupt_retries_ = 0;
+    transcript_.ClearNotices();
+    transcript_.Invalidate();
+    renderer_.ClearSelection();
+    renderer_.RequestFullRedraw();
+    if (!payload.forked_editor_text.empty()) {
+      editor_.SetText(payload.forked_editor_text, kEditorEnd);
+    }
+    if (payload.reason == "new") {
+      status_message_ = "new session";
+    } else if (payload.reason == "fork") {
+      status_message_ = "forked session " + ShortSessionId(payload.session_id);
+    } else if (payload.reason == "clone") {
+      status_message_ = "cloned session " + ShortSessionId(payload.session_id);
+    } else if (payload.reason == "import") {
+      status_message_ =
+          "imported session " + ShortSessionId(payload.session_id);
+    } else {
+      status_message_ = "session " + ShortSessionId(payload.session_id);
+    }
+  }
+
   void OnEvent(const pike::session::ReadModelEvent& event) {
     if (const auto* base = std::get_if<pike::session::ReadModelBase>(&event)) {
       base_ = *base;
@@ -496,25 +558,23 @@ class TuiApp {
       return;
     }
 
-    const auto* finished =
-        std::get_if<pike::session::RunFinished>(&patch->payload);
-    if (finished != nullptr && !pending_prompt_.empty()) {
-      // A run that failed before committing its user prompt record still shows
-      // the user prompt cleanly in the transcript.
-      transcript_.AddNotice(TranscriptNotice{
-          .kind = TranscriptNotice::Kind::kInfo,
-          .title = "",
-          .body = "you> " + pending_prompt_,
-      });
-      pending_prompt_.clear();
-    }
-    if (finished != nullptr &&
-        finished->outcome != pike::session::RunOutcome::kCompleted &&
-        !base_.streaming_text.empty()) {
-      transcript_.AddNotice(TranscriptNotice{
-          .kind = TranscriptNotice::Kind::kPartialAssistant,
-          .body = base_.streaming_text,
-      });
+    if (const auto* finished =
+            std::get_if<pike::session::RunFinished>(&patch->payload)) {
+      if (!pending_prompt_.empty()) {
+        transcript_.AddNotice(TranscriptNotice{
+            .kind = TranscriptNotice::Kind::kInfo,
+            .title = "",
+            .body = "you> " + pending_prompt_,
+        });
+        pending_prompt_.clear();
+      }
+      if (finished->outcome != pike::session::RunOutcome::kCompleted &&
+          !base_.streaming_text.empty()) {
+        transcript_.AddNotice(TranscriptNotice{
+            .kind = TranscriptNotice::Kind::kPartialAssistant,
+            .body = base_.streaming_text,
+        });
+      }
     }
 
     pike::session::ApplyReadModelPatchInPlace(base_, *patch);
@@ -523,21 +583,11 @@ class TuiApp {
         [this](const auto& payload) {
           using T = std::decay_t<decltype(payload)>;
           if constexpr (std::is_same_v<T, pike::session::RecordAppended>) {
-            if (std::holds_alternative<pike::session::UserPromptRecord>(
-                    payload.record)) {
-              pending_prompt_.clear();
-            } else if (std::holds_alternative<pike::session::UserBashRecord>(
-                           payload.record)) {
-              status_message_ = "shell command finished";
-            } else if (std::holds_alternative<
-                           pike::session::CompactionBoundaryRecord>(
-                           payload.record)) {
-              status_message_ = "compaction boundary recorded";
-            }
+            HandleRecordAppended(payload);
           } else if constexpr (std::is_same_v<T,
                                               pike::session::BranchSwitched>) {
             transcript_.ClearNotices();
-            transcript_.InvalidateAll();
+            transcript_.Invalidate();
             renderer_.RequestFullRedraw();
             status_message_ =
                 payload.active_cursor.empty()
@@ -552,53 +602,10 @@ class TuiApp {
                                    T, pike::session::InterruptRequested>) {
             status_message_ = "stopping";
           } else if constexpr (std::is_same_v<T, pike::session::RunFinished>) {
-            interrupt_retries_ = 0;
-            switch (payload.outcome) {
-              case pike::session::RunOutcome::kCompleted:
-                status_message_ = "ready";
-                break;
-              case pike::session::RunOutcome::kAborted:
-                status_message_ = "aborted";
-                transcript_.AddNotice(TranscriptNotice{
-                    .kind = TranscriptNotice::Kind::kAborted,
-                    .body = payload.error_message,
-                });
-                break;
-              case pike::session::RunOutcome::kError:
-                status_message_ =
-                    payload.error_code + ": " + payload.error_message;
-                transcript_.AddNotice(TranscriptNotice{
-                    .kind = TranscriptNotice::Kind::kError,
-                    .title = payload.error_code,
-                    .body = payload.error_message,
-                });
-                break;
-            }
+            HandleRunFinished(payload);
           } else if constexpr (std::is_same_v<T,
                                               pike::session::SessionReplaced>) {
-            pending_prompt_.clear();
-            interrupt_retries_ = 0;
-            transcript_.ClearNotices();
-            transcript_.InvalidateAll();
-            renderer_.ClearSelection();
-            renderer_.RequestFullRedraw();
-            if (!payload.forked_editor_text.empty()) {
-              editor_.SetText(payload.forked_editor_text, kEditorEnd);
-            }
-            if (payload.reason == "new") {
-              status_message_ = "new session";
-            } else if (payload.reason == "fork") {
-              status_message_ =
-                  "forked session " + ShortSessionId(payload.session_id);
-            } else if (payload.reason == "clone") {
-              status_message_ =
-                  "cloned session " + ShortSessionId(payload.session_id);
-            } else if (payload.reason == "import") {
-              status_message_ =
-                  "imported session " + ShortSessionId(payload.session_id);
-            } else {
-              status_message_ = "session " + ShortSessionId(payload.session_id);
-            }
+            HandleSessionReplaced(payload);
           } else if constexpr (std::is_same_v<T,
                                               pike::session::SessionExported>) {
             status_message_ =
@@ -709,102 +716,87 @@ class TuiApp {
     renderer_.RenderFrame(frame);
   }
 
-  void BuildDock(std::vector<std::string>& dock, CursorPosition& cursor_out,
-                 int width, int rows) {
-    const int wrap_width = std::max(1, width - 2);
-    editor_wrap_width_ = wrap_width;
-
-    // 1. Live streaming & active tools.
-    if (base_.status == pike::session::SessionStatus::kRunning ||
-        !base_.active_tools.empty()) {
-      if (!base_.prompt.empty()) {
+  void AppendStreamingDock(std::vector<std::string>& dock, int width) {
+    if (base_.status != pike::session::SessionStatus::kRunning &&
+        base_.active_tools.empty()) {
+      return;
+    }
+    if (!base_.prompt.empty()) {
+      dock.push_back(
+          theme_.Dim("run> " + TruncateToWidth(OneLine(base_.prompt),
+                                               std::max(1, width - 6))));
+    }
+    if (!base_.streaming_reasoning.empty() && !hide_thinking_) {
+      const auto wrapped =
+          WrapAnsiText(theme_.Dim(theme_.Fg(ThemeToken::kThinkingText,
+                                            base_.streaming_reasoning)),
+                       std::max(1, width - 10));
+      const std::size_t keep = std::min<std::size_t>(2, wrapped.size());
+      for (std::size_t i = wrapped.size() - keep; i < wrapped.size(); ++i) {
+        dock.push_back((i == wrapped.size() - keep
+                            ? theme_.Dim("thinking> ")
+                            : std::string{"          "}) +
+                       wrapped[i]);
+      }
+    }
+    if (!base_.streaming_text.empty()) {
+      const auto wrapped =
+          WrapAnsiText(base_.streaming_text, std::max(1, width - 11));
+      const std::size_t keep = std::min<std::size_t>(6, wrapped.size());
+      for (std::size_t i = wrapped.size() - keep; i < wrapped.size(); ++i) {
+        dock.push_back((i == wrapped.size() - keep
+                            ? theme_.Dim("streaming> ")
+                            : std::string{"           "}) +
+                       wrapped[i]);
+      }
+    }
+    const std::size_t max_cards =
+        std::min<std::size_t>(2, base_.active_tools.size());
+    for (std::size_t i = 0; i < max_cards; ++i) {
+      const pike::session::ActiveToolExecution& tool =
+          base_.active_tools[base_.active_tools.size() - 1 - i];
+      dock.push_back(theme_.Fg(ThemeToken::kBorderAccent, "│ ") +
+                     theme_.Bold(theme_.Fg(ThemeToken::kWarning,
+                                           "tool " + tool.tool_name)) +
+                     theme_.Dim(tool.running ? " [running]" : " [done]"));
+      if (!tool.arguments_json.empty()) {
         dock.push_back(
-            theme_.Dim("run> " + TruncateToWidth(OneLine(base_.prompt),
-                                                 std::max(1, width - 6))));
+            theme_.Fg(ThemeToken::kBorderAccent, "│ ") +
+            theme_.Dim("  " + TruncateToWidth(OneLine(tool.arguments_json),
+                                              std::max(1, width - 5))));
       }
-      if (!base_.streaming_reasoning.empty() && !hide_thinking_) {
+      const std::string& stream =
+          !tool.stdout_tail.empty() ? tool.stdout_tail : tool.stderr_tail;
+      if (!stream.empty()) {
         const auto wrapped =
-            WrapAnsiText(theme_.Dim(theme_.Fg(ThemeToken::kThinkingText,
-                                              base_.streaming_reasoning)),
-                         std::max(1, width - 10));
+            WrapAnsiText(theme_.Dim(stream), std::max(1, width - 4));
         const std::size_t keep = std::min<std::size_t>(2, wrapped.size());
-        for (std::size_t i = wrapped.size() - keep; i < wrapped.size(); ++i) {
-          dock.push_back((i == wrapped.size() - keep
-                              ? theme_.Dim("thinking> ")
-                              : std::string{"          "}) +
-                         wrapped[i]);
-        }
-      }
-      if (!base_.streaming_text.empty()) {
-        const auto wrapped =
-            WrapAnsiText(base_.streaming_text, std::max(1, width - 11));
-        const std::size_t keep = std::min<std::size_t>(6, wrapped.size());
-        for (std::size_t i = wrapped.size() - keep; i < wrapped.size(); ++i) {
-          dock.push_back((i == wrapped.size() - keep
-                              ? theme_.Dim("streaming> ")
-                              : std::string{"           "}) +
-                         wrapped[i]);
-        }
-      }
-      const std::size_t max_cards =
-          std::min<std::size_t>(2, base_.active_tools.size());
-      for (std::size_t i = 0; i < max_cards; ++i) {
-        const pike::session::ActiveToolExecution& tool =
-            base_.active_tools[base_.active_tools.size() - 1 - i];
-        dock.push_back(theme_.Fg(ThemeToken::kBorderAccent, "│ ") +
-                       theme_.Bold(theme_.Fg(ThemeToken::kWarning,
-                                             "tool " + tool.tool_name)) +
-                       theme_.Dim(tool.running ? " [running]" : " [done]"));
-        if (!tool.arguments_json.empty()) {
-          dock.push_back(
-              theme_.Fg(ThemeToken::kBorderAccent, "│ ") +
-              theme_.Dim("  " + TruncateToWidth(OneLine(tool.arguments_json),
-                                                std::max(1, width - 5))));
-        }
-        const std::string& stream =
-            !tool.stdout_tail.empty() ? tool.stdout_tail : tool.stderr_tail;
-        if (!stream.empty()) {
-          const auto wrapped =
-              WrapAnsiText(theme_.Dim(stream), std::max(1, width - 4));
-          const std::size_t keep = std::min<std::size_t>(2, wrapped.size());
-          for (std::size_t k = wrapped.size() - keep; k < wrapped.size(); ++k) {
-            dock.push_back(theme_.Fg(ThemeToken::kBorderAccent, "│ ") +
-                           wrapped[k]);
-          }
+        for (std::size_t k = wrapped.size() - keep; k < wrapped.size(); ++k) {
+          dock.push_back(theme_.Fg(ThemeToken::kBorderAccent, "│ ") +
+                         wrapped[k]);
         }
       }
     }
+  }
 
-    // 2. Queued Steering / Follow-Up messages preview (`Alt+Up` to restore).
-    if (!base_.queued_prompts.empty()) {
-      for (std::size_t i = 0;
-           i < std::min<std::size_t>(3, base_.queued_prompts.size()); ++i) {
-        const pike::session::QueuedPrompt& qp = base_.queued_prompts[i];
-        const std::string tag =
-            qp.delivery == pike::session::PromptDelivery::kFollowUp
-                ? "[follow-up] "
-                : "[steer] ";
-        dock.push_back(theme_.Dim(
-            theme_.Fg(ThemeToken::kAccent, tag) +
-            TruncateToWidth(OneLine(qp.text), std::max(1, width - 28)) +
-            "  (Alt+Up restore)"));
-      }
+  void AppendQueuedDock(std::vector<std::string>& dock, int width) {
+    for (std::size_t i = 0;
+         i < std::min<std::size_t>(3, base_.queued_prompts.size()); ++i) {
+      const pike::session::QueuedPrompt& qp = base_.queued_prompts[i];
+      const std::string tag =
+          qp.delivery == pike::session::PromptDelivery::kFollowUp
+              ? "[follow-up] "
+              : "[steer] ";
+      dock.push_back(theme_.Dim(
+          theme_.Fg(ThemeToken::kAccent, tag) +
+          TruncateToWidth(OneLine(qp.text), std::max(1, width - 28)) +
+          "  (Alt+Up restore)"));
     }
+  }
 
-    // 3. Editor separator tinted by thinking level or bash mode.
-    const bool bash_mode =
-        !editor_.text().empty() && editor_.text().front() == '!';
-    const ThemeToken rule_token =
-        bash_mode ? ThemeToken::kBashMode
-                  : theme_.ThinkingBorderToken(base_.thinking_level);
-    std::string rule;
-    rule.reserve(static_cast<std::size_t>(width) * 3);
-    for (int i = 0; i < width; ++i) {
-      rule += "─";
-    }
-    dock.push_back(theme_.Fg(rule_token, rule));
-
-    // 4. Multi-line editor.
+  int AppendEditorDock(std::vector<std::string>& dock,
+                       CursorPosition& cursor_out, int wrap_width, int rows,
+                       bool bash_mode) {
     const EditorLayout layout =
         LayoutEditor(editor_.text(), editor_.cursor(), wrap_width);
     const int total_lines = std::max(1, static_cast<int>(layout.lines.size()));
@@ -854,37 +846,65 @@ class TuiApp {
       }
       dock.push_back(std::move(row_str));
     }
+    return visible_lines;
+  }
 
-    // 5. Inline completion popup directly below editor.
-    if (overlay_ == Overlay::kComplete && !completion_items_.empty()) {
-      const int comp_rows = CompletionVisibleRows(rows, visible_lines);
-      const std::string hdr =
-          theme_.Bold(completion_request_.kind ==
-                              CompletionRequest::Kind::kSlashCommand
-                          ? "commands"
-                          : "paths") +
-          theme_.Dim("  (up/down, Enter, Esc)");
-      dock.push_back(TruncateToWidth(hdr, width));
-      const int list_rows = std::max(1, comp_rows - 1);
-      const int count = static_cast<int>(completion_items_.size());
-      int start = 0;
-      if (count > list_rows) {
-        start = std::clamp(static_cast<int>(completion_index_) - list_rows / 2,
-                           0, count - list_rows);
-      }
-      for (int i = start; i < std::min(count, start + list_rows); ++i) {
-        const bool sel = static_cast<std::size_t>(i) == completion_index_;
-        const std::string text_line = TruncateToWidth(
-            std::string{sel ? "> " : "  "} +
-                completion_items_[static_cast<std::size_t>(i)].label,
-            width);
-        dock.push_back(
-            sel ? theme_.Bg(ThemeToken::kSelectedBg, theme_.Inverse(text_line))
-                : text_line);
-      }
+  void AppendCompletionDock(std::vector<std::string>& dock, int width, int rows,
+                            int visible_lines) {
+    if (overlay_ != Overlay::kComplete || completion_items_.empty()) {
+      return;
     }
+    const int comp_rows = CompletionVisibleRows(rows, visible_lines);
+    const std::string hdr =
+        theme_.Bold(completion_request_.kind ==
+                            CompletionRequest::Kind::kSlashCommand
+                        ? "commands"
+                        : "paths") +
+        theme_.Dim("  (up/down, Enter, Esc)");
+    dock.push_back(TruncateToWidth(hdr, width));
+    const int list_rows = std::max(1, comp_rows - 1);
+    const int count = static_cast<int>(completion_items_.size());
+    const int start =
+        count > list_rows
+            ? std::clamp(static_cast<int>(completion_index_) - list_rows / 2, 0,
+                         count - list_rows)
+            : 0;
+    for (int i = start; i < std::min(count, start + list_rows); ++i) {
+      const bool sel = static_cast<std::size_t>(i) == completion_index_;
+      const std::string text_line = TruncateToWidth(
+          std::string{sel ? "> " : "  "} +
+              completion_items_[static_cast<std::size_t>(i)].label,
+          width);
+      dock.push_back(
+          sel ? theme_.Bg(ThemeToken::kSelectedBg, theme_.Inverse(text_line))
+              : text_line);
+    }
+  }
 
-    // 6. Status message line (when present) + metadata footer bar.
+  void BuildDock(std::vector<std::string>& dock, CursorPosition& cursor_out,
+                 int width, int rows) {
+    const int wrap_width = std::max(1, width - 2);
+    editor_wrap_width_ = wrap_width;
+
+    AppendStreamingDock(dock, width);
+    AppendQueuedDock(dock, width);
+
+    const bool bash_mode =
+        !editor_.text().empty() && editor_.text().front() == '!';
+    const ThemeToken rule_token =
+        bash_mode ? ThemeToken::kBashMode
+                  : theme_.ThinkingBorderToken(base_.thinking_level);
+    std::string rule;
+    rule.reserve(static_cast<std::size_t>(width) * 3);
+    for (int i = 0; i < width; ++i) {
+      rule += "─";
+    }
+    dock.push_back(theme_.Fg(rule_token, rule));
+
+    const int visible_lines =
+        AppendEditorDock(dock, cursor_out, wrap_width, rows, bash_mode);
+    AppendCompletionDock(dock, width, rows, visible_lines);
+
     if (!status_message_.empty()) {
       dock.push_back(theme_.Fg(
           ThemeToken::kDim, TruncateToWidth(OneLine(status_message_), width)));
@@ -953,59 +973,98 @@ class TuiApp {
                      TruncateToWidth(OneLine(status), width));
   }
 
+  std::pair<std::string, std::string> OverlayHeaderMeta() const {
+    switch (overlay_) {
+      case Overlay::kModel:
+        return {"Select model", "type to filter, up/down, Enter, Esc"};
+      case Overlay::kThinking:
+        return {"Thinking level (current: " + base_.thinking_level + ")",
+                "up/down, Enter, Esc"};
+      case Overlay::kScopedModels:
+        return {
+            "Scoped models",
+            "Enter/Space toggle, Ctrl+A all, Ctrl+X clear, Ctrl+S save, Esc"};
+      case Overlay::kSettings:
+        return {"Settings", "up/down, Enter change, Esc close"};
+      case Overlay::kSession:
+        return {session_all_dirs_ ? "Select session (all directories)"
+                                  : "Select session",
+                "Tab scope, Ctrl+D delete, type filter, Enter, Esc"};
+      case Overlay::kTree:
+        return {"Session tree", "up/down, Enter switch, Shift+L label, Esc"};
+      case Overlay::kTreeLabelInput:
+        return {"Edit bookmark label", "Enter save (empty clears), Esc cancel"};
+      case Overlay::kFork:
+        return {"Fork from message", "up/down, Enter, Esc"};
+      case Overlay::kTrust:
+        return {"Project trust (" +
+                    std::string{base_.resources.project_trusted ? "trusted"
+                                                                : "untrusted"} +
+                    ")",
+                "up/down, Enter, Esc"};
+      case Overlay::kMcp:
+        return {"MCP servers", "Enter toggle, r reconnect, e exposure, Esc"};
+      case Overlay::kHotkeys:
+        return {"Hotkeys", "up/down scroll, Esc close"};
+      case Overlay::kNone:
+      case Overlay::kComplete:
+        return {"", ""};
+    }
+    return {"", ""};
+  }
+
+  void AppendSelectorBody(std::vector<std::string>& lines, int inner_w,
+                          int max_h) {
+    const std::vector<std::size_t> visible_indices = FilteredSelectorIndices();
+    const int body_rows =
+        std::max(1, max_h - (overlay_filter_.empty() ? 4 : 5));
+    if (visible_indices.empty()) {
+      const std::string fitted =
+          PadToWidth(TruncateToWidth(theme_.Dim("(none)"), inner_w), inner_w);
+      lines.push_back(theme_.Fg(ThemeToken::kBorderAccent, "│ ") + fitted +
+                      theme_.Fg(ThemeToken::kBorderAccent, " │"));
+      return;
+    }
+    const int count = static_cast<int>(visible_indices.size());
+    selector_index_ =
+        std::min(selector_index_, static_cast<std::size_t>(count - 1));
+    const int start =
+        count > body_rows
+            ? std::clamp(static_cast<int>(selector_index_) - body_rows / 2, 0,
+                         count - body_rows)
+            : 0;
+    for (int i = start; i < std::min(count, start + body_rows); ++i) {
+      const bool sel = static_cast<std::size_t>(i) == selector_index_;
+      const SelectorItem& item =
+          selector_items_[visible_indices[static_cast<std::size_t>(i)]];
+      std::string row_text = std::string{sel ? "> " : "  "};
+      if (overlay_ == Overlay::kScopedModels) {
+        row_text += item.checked ? "[x] " : "[ ] ";
+      }
+      row_text += item.label;
+      if (!item.detail.empty()) {
+        row_text += "  " + item.detail;
+      }
+      const std::string fitted =
+          PadToWidth(TruncateToWidth(row_text, inner_w), inner_w);
+      lines.push_back(
+          theme_.Fg(ThemeToken::kBorderAccent, "│ ") +
+          (sel ? theme_.Bg(ThemeToken::kSelectedBg, theme_.Inverse(fitted))
+               : fitted) +
+          theme_.Fg(ThemeToken::kBorderAccent, " │"));
+    }
+  }
+
   OverlaySpec BuildModalOverlay(int screen_width, int screen_height) {
     const int box_w = std::clamp(screen_width - 4, 24, 92);
     const int inner_w = std::max(10, box_w - 4);
     const int max_h = std::clamp(screen_height - 4, 6, 24);
+    const auto [title, hint] = OverlayHeaderMeta();
 
-    std::string title;
-    std::string hint = "up/down, Enter, Esc";
-    if (overlay_ == Overlay::kModel) {
-      title = "Select model";
-      hint = "type to filter, up/down, Enter, Esc";
-    } else if (overlay_ == Overlay::kThinking) {
-      title = "Thinking level (current: " + base_.thinking_level + ")";
-    } else if (overlay_ == Overlay::kScopedModels) {
-      title = "Scoped models";
-      hint = "Enter/Space toggle, Ctrl+A all, Ctrl+X clear, Ctrl+S save, Esc";
-    } else if (overlay_ == Overlay::kSettings) {
-      title = "Settings";
-      hint = "up/down, Enter change, Esc close";
-    } else if (overlay_ == Overlay::kSession) {
-      title = session_all_dirs_ ? "Select session (all directories)"
-                                : "Select session";
-      hint = "Tab scope, Ctrl+D delete, type filter, Enter, Esc";
-    } else if (overlay_ == Overlay::kTree) {
-      title = "Session tree";
-      hint = "up/down, Enter switch, Shift+L label, Esc";
-    } else if (overlay_ == Overlay::kTreeLabelInput) {
-      title = "Edit bookmark label";
-      hint = "Enter save (empty clears), Esc cancel";
-    } else if (overlay_ == Overlay::kFork) {
-      title = "Fork from message";
-    } else if (overlay_ == Overlay::kTrust) {
-      title = "Project trust (" +
-              std::string{base_.resources.project_trusted ? "trusted"
-                                                          : "untrusted"} +
-              ")";
-    } else if (overlay_ == Overlay::kMcp) {
-      title = "MCP servers";
-      hint = "Enter toggle, r reconnect, e exposure, Esc";
-    } else if (overlay_ == Overlay::kHotkeys) {
-      title = "Hotkeys";
-      hint = "up/down scroll, Esc close";
-    }
-
-    auto border_top = [&]() {
-      std::string s = "┌";
+    auto border_line = [&](const char* left, const char* right) {
+      std::string s = left;
       for (int i = 0; i < box_w - 2; ++i) s += "─";
-      s += "┐";
-      return theme_.Fg(ThemeToken::kBorderAccent, s);
-    };
-    auto border_bot = [&]() {
-      std::string s = "└";
-      for (int i = 0; i < box_w - 2; ++i) s += "─";
-      s += "┘";
+      s += right;
       return theme_.Fg(ThemeToken::kBorderAccent, s);
     };
     auto wrap_row = [&](std::string_view content) {
@@ -1016,7 +1075,7 @@ class TuiApp {
     };
 
     std::vector<std::string> lines;
-    lines.push_back(border_top());
+    lines.push_back(border_line("┌", "┐"));
     lines.push_back(
         wrap_row(theme_.Bold(theme_.Fg(ThemeToken::kAccent, title))));
     if (!overlay_filter_.empty() || overlay_ == Overlay::kTreeLabelInput) {
@@ -1031,53 +1090,18 @@ class TuiApp {
     } else if (overlay_ == Overlay::kHotkeys) {
       const int body_rows = std::max(1, max_h - 4);
       const int total = static_cast<int>(hotkey_lines_.size());
-      const int max_scroll = std::max(0, total - body_rows);
-      hotkey_scroll_ = std::clamp(hotkey_scroll_, 0, max_scroll);
+      hotkey_scroll_ =
+          std::clamp(hotkey_scroll_, 0, std::max(0, total - body_rows));
       for (int i = hotkey_scroll_;
            i < std::min(total, hotkey_scroll_ + body_rows); ++i) {
         lines.push_back(wrap_row(hotkey_lines_[static_cast<std::size_t>(i)]));
       }
     } else {
-      const std::vector<std::size_t> visible_indices =
-          FilteredSelectorIndices();
-      const int body_rows =
-          std::max(1, max_h - (overlay_filter_.empty() ? 4 : 5));
-      if (visible_indices.empty()) {
-        lines.push_back(wrap_row(theme_.Dim("(none)")));
-      } else {
-        const int count = static_cast<int>(visible_indices.size());
-        selector_index_ =
-            std::min(selector_index_, static_cast<std::size_t>(count - 1));
-        int start = 0;
-        if (count > body_rows) {
-          start = std::clamp(static_cast<int>(selector_index_) - body_rows / 2,
-                             0, count - body_rows);
-        }
-        for (int i = start; i < std::min(count, start + body_rows); ++i) {
-          const bool sel = static_cast<std::size_t>(i) == selector_index_;
-          const SelectorItem& item =
-              selector_items_[visible_indices[static_cast<std::size_t>(i)]];
-          std::string row_text = std::string{sel ? "> " : "  "};
-          if (overlay_ == Overlay::kScopedModels) {
-            row_text += item.checked ? "[x] " : "[ ] ";
-          }
-          row_text += item.label;
-          if (!item.detail.empty()) {
-            row_text += "  " + item.detail;
-          }
-          const std::string fitted =
-              PadToWidth(TruncateToWidth(row_text, inner_w), inner_w);
-          lines.push_back(
-              theme_.Fg(ThemeToken::kBorderAccent, "│ ") +
-              (sel ? theme_.Bg(ThemeToken::kSelectedBg, theme_.Inverse(fitted))
-                   : fitted) +
-              theme_.Fg(ThemeToken::kBorderAccent, " │"));
-        }
-      }
+      AppendSelectorBody(lines, inner_w, max_h);
     }
 
     lines.push_back(wrap_row(theme_.Dim(hint)));
-    lines.push_back(border_bot());
+    lines.push_back(border_line("└", "┘"));
 
     return OverlaySpec{
         .lines = std::move(lines),
@@ -1214,55 +1238,26 @@ class TuiApp {
     }
   }
 
-  void OnKey(const InputEvent& event) {
-    // Ctrl+C / app.clear always interrupts running work or dismisses overlays.
-    if (keybindings_.Matches(event, "app.clear") || event.key == Key::kCtrlC) {
-      if (base_.status == pike::session::SessionStatus::kRunning ||
-          runtime_.Session().HasActiveWork()) {
-        InterruptRun();
-      } else if (overlay_ != Overlay::kNone) {
-        CloseOverlay();
-        Render();
-      } else if (!editor_.empty()) {
-        ClearEditor();
-        status_message_ = "input cleared";
-        Render();
-      } else {
-        status_message_ = "Ctrl+D exits";
-        Render();
-      }
-      return;
+  bool HandleFullscreenScrollKey(const InputEvent& event) {
+    if (renderer_.mode() != TuiMode::kFullscreen) {
+      return false;
     }
-
-    if (overlay_ != Overlay::kNone && HandleOverlayKey(event)) {
-      return;
+    if (keybindings_.Matches(event, "tui.altScreen.pageUp")) {
+      renderer_.ScrollPage(-1);
+    } else if (keybindings_.Matches(event, "tui.altScreen.pageDown")) {
+      renderer_.ScrollPage(1);
+    } else if (keybindings_.Matches(event, "tui.altScreen.top")) {
+      renderer_.ScrollToTop();
+    } else if (keybindings_.Matches(event, "tui.altScreen.bottom")) {
+      renderer_.ScrollToBottom();
+    } else {
+      return false;
     }
+    Render();
+    return true;
+  }
 
-    // Fullscreen transcript scroll keys.
-    if (renderer_.mode() == TuiMode::kFullscreen) {
-      if (keybindings_.Matches(event, "tui.altScreen.pageUp")) {
-        renderer_.ScrollPage(-1);
-        Render();
-        return;
-      }
-      if (keybindings_.Matches(event, "tui.altScreen.pageDown")) {
-        renderer_.ScrollPage(1);
-        Render();
-        return;
-      }
-      if (keybindings_.Matches(event, "tui.altScreen.top")) {
-        renderer_.ScrollToTop();
-        Render();
-        return;
-      }
-      if (keybindings_.Matches(event, "tui.altScreen.bottom")) {
-        renderer_.ScrollToBottom();
-        Render();
-        return;
-      }
-    }
-
-    // Global interactive app shortcuts (keybindings.json aware).
+  bool HandleAppShortcutKey(const InputEvent& event) {
     if (keybindings_.Matches(event, "app.interrupt")) {
       if (base_.status == pike::session::SessionStatus::kRunning ||
           runtime_.Session().HasActiveWork()) {
@@ -1271,73 +1266,73 @@ class TuiApp {
         renderer_.ClearSelection();
         Render();
       }
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.thinking.cycle")) {
       CycleThinkingLevel();
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.model.cycleForward")) {
       CycleModel(+1);
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.model.cycleBackward")) {
       CycleModel(-1);
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.model.select")) {
       OpenModelSelector();
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.tools.expand")) {
       expand_tools_ = !expand_tools_;
-      transcript_.InvalidateAll();
+      transcript_.Invalidate();
       renderer_.RequestFullRedraw();
       status_message_ =
           expand_tools_ ? "tool outputs expanded" : "tool outputs collapsed";
       Render();
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.thinking.toggle")) {
       hide_thinking_ = !hide_thinking_;
-      transcript_.InvalidateAll();
+      transcript_.Invalidate();
       renderer_.RequestFullRedraw();
       status_message_ =
           hide_thinking_ ? "thinking blocks hidden" : "thinking blocks shown";
       Render();
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.editor.external")) {
       OpenExternalEditor();
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.message.copy")) {
       CopySelectionOrLastAssistant();
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.message.followUp")) {
       AdmitFollowUp();
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.message.dequeue")) {
       DequeuePromptsToEditor();
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.session.new")) {
       StartNewSession();
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.session.tree")) {
       OpenTreeSelector();
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.session.fork")) {
       OpenForkSelector();
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.session.resume")) {
       OpenSessionSelector(/*all_dirs=*/false);
-      return;
+      return true;
     }
     if (keybindings_.Matches(event, "app.exit")) {
       if (editor_.empty()) {
@@ -1346,10 +1341,12 @@ class TuiApp {
         editor_.DeleteAtCursor();
         AfterEditorEdit();
       }
-      return;
+      return true;
     }
+    return false;
+  }
 
-    // Editor & input bindings.
+  void HandleEditorKey(const InputEvent& event) {
     if (keybindings_.Matches(event, "tui.input.submit")) {
       SubmitEditor();
       return;
@@ -1437,11 +1434,38 @@ class TuiApp {
       AfterEditorEdit();
       return;
     }
-
     if (event.key == Key::kText) {
       editor_.InsertText(event.text);
       AfterEditorEdit();
     }
+  }
+
+  void OnKey(const InputEvent& event) {
+    if (keybindings_.Matches(event, "app.clear") || event.key == Key::kCtrlC) {
+      if (base_.status == pike::session::SessionStatus::kRunning ||
+          runtime_.Session().HasActiveWork()) {
+        InterruptRun();
+      } else if (overlay_ != Overlay::kNone) {
+        CloseOverlay();
+        Render();
+      } else if (!editor_.empty()) {
+        ClearEditor();
+        status_message_ = "input cleared";
+        Render();
+      } else {
+        status_message_ = "Ctrl+D exits";
+        Render();
+      }
+      return;
+    }
+
+    if (overlay_ != Overlay::kNone && HandleOverlayKey(event)) {
+      return;
+    }
+    if (HandleFullscreenScrollKey(event) || HandleAppShortcutKey(event)) {
+      return;
+    }
+    HandleEditorKey(event);
   }
 
   void AfterEditorEdit() {
@@ -1910,6 +1934,219 @@ class TuiApp {
     SubmitPromptLine(line, delivery);
   }
 
+  bool HandleImmediateSlash(const std::string& command,
+                            const std::string& argument) {
+    if (command == "/exit" || command == "/quit") {
+      RequestExit(0);
+      return true;
+    }
+    if (command == "/help") {
+      status_message_ =
+          "/new /resume /model /thinking /scoped-models /settings /tree /fork "
+          "/clone /name /session /compact /copy /export /import /trust /mcp "
+          "/reload /hotkeys /quit";
+      ClearEditor();
+      Render();
+      return true;
+    }
+    if (command == "/hotkeys") {
+      ClearEditor();
+      OpenHotkeysOverlay();
+      return true;
+    }
+    if (command == "/copy") {
+      ClearEditor();
+      CopyLastAssistantMessage();
+      return true;
+    }
+    if (command == "/settings") {
+      ClearEditor();
+      OpenSettingsOverlay();
+      return true;
+    }
+    if (command == "/scoped-models") {
+      ClearEditor();
+      OpenScopedModelsOverlay();
+      return true;
+    }
+    if (command == "/thinking") {
+      ClearEditor();
+      if (argument.empty()) {
+        OpenThinkingSelector();
+      } else if (const auto parsed = pike::ai::ParseThinkingLevel(argument)) {
+        SetThinkingLevel(*parsed);
+      } else {
+        status_message_ =
+            "usage: /thinking [off|minimal|low|medium|high|xhigh|max]";
+        Render();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  bool HandleSessionSlash(const std::string& command,
+                          const std::string& argument) {
+    if (command == "/model") {
+      ClearEditor();
+      argument.empty() ? OpenModelSelector() : SelectModelByPattern(argument);
+      return true;
+    }
+    if (command == "/new") {
+      ClearEditor();
+      StartNewSession();
+      return true;
+    }
+    if (command == "/resume") {
+      ClearEditor();
+      argument.empty() ? OpenSessionSelector(/*all_dirs=*/false)
+                       : SwitchSession(argument);
+      return true;
+    }
+    if (command == "/name") {
+      ClearEditor();
+      if (argument.empty()) {
+        status_message_ = base_.session_name.empty()
+                              ? "session has no name (use /name <name>)"
+                              : "session name: " + base_.session_name;
+      } else {
+        auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+            pike::session::SetSessionName{.name = argument}});
+        status_message_ = res.has_value() ? "session named: " + argument
+                                          : ResultMessage(res.error());
+      }
+      Render();
+      return true;
+    }
+    if (command == "/session") {
+      ClearEditor();
+      ShowSessionStats();
+      return true;
+    }
+    if (command == "/tree") {
+      ClearEditor();
+      if (argument.empty()) {
+        OpenTreeSelector();
+      } else {
+        const std::string target =
+            argument == "root" ? std::string{} : argument;
+        auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+            pike::session::SwitchBranch{.record_id = target}});
+        if (!res.has_value()) {
+          status_message_ = ResultMessage(res.error());
+        }
+        Render();
+      }
+      return true;
+    }
+    if (command == "/fork") {
+      ClearEditor();
+      if (argument.empty()) {
+        OpenForkSelector();
+      } else {
+        auto res = runtime_.Session().Submit(
+            pike::session::SessionCommand{pike::session::ForkSession{
+                .entry_id = argument, .at_entry = false}});
+        if (!res.has_value()) {
+          status_message_ = ResultMessage(res.error());
+          Render();
+        }
+      }
+      return true;
+    }
+    if (command == "/clone") {
+      ClearEditor();
+      auto res = runtime_.Session().Submit(
+          pike::session::SessionCommand{pike::session::CloneSession{}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+        Render();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  bool HandleWorkspaceSlash(const std::string& command,
+                            const std::string& argument) {
+    if (command == "/import") {
+      ClearEditor();
+      if (argument.empty()) {
+        status_message_ = "usage: /import <path.jsonl>";
+        Render();
+        return true;
+      }
+      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::ImportSession{.input_path = argument}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+        Render();
+      }
+      return true;
+    }
+    if (command == "/export") {
+      ClearEditor();
+      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::ExportSession{.output_path = argument}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+      }
+      Render();
+      return true;
+    }
+    if (command == "/compact") {
+      ClearEditor();
+      auto submitted = runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::CompactSession{.instructions = argument}});
+      status_message_ = submitted.has_value()
+                            ? "compaction boundary recorded"
+                            : ResultMessage(submitted.error());
+      Render();
+      return true;
+    }
+    if (command == "/reload") {
+      ClearEditor();
+      auto res = runtime_.Session().Submit(
+          pike::session::SessionCommand{pike::session::ReloadResources{}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+      }
+      Render();
+      return true;
+    }
+    if (command == "/trust") {
+      ClearEditor();
+      if (argument.empty()) {
+        OpenTrustSelector();
+        return true;
+      }
+      const auto action = ParseProjectTrustAction(argument);
+      if (!action.has_value()) {
+        status_message_ =
+            "usage: /trust [approve|parent|session|deny|deny-session|clear]";
+        Render();
+        return true;
+      }
+      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::SetProjectTrust{.action = *action}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+      }
+      Render();
+      return true;
+    }
+    if (command == "/mcp") {
+      ClearEditor();
+      if (argument.empty()) {
+        OpenMcpOverlay();
+      } else {
+        HandleMcpSubcommand(argument);
+      }
+      return true;
+    }
+    return false;
+  }
+
   void HandleSlash(const std::string& line,
                    pike::session::PromptDelivery delivery) {
     const std::size_t space = line.find_first_of(" \t\r\n");
@@ -1919,53 +2156,7 @@ class TuiApp {
                                      ? std::string{}
                                      : TrimAscii(line.substr(space + 1));
 
-    if (command == "/exit" || command == "/quit") {
-      RequestExit(0);
-      return;
-    }
-    if (command == "/help") {
-      status_message_ =
-          "/new /resume /model /thinking /scoped-models /settings /tree /fork "
-          "/clone /name /session /compact /copy /export /import /trust /mcp "
-          "/reload /hotkeys /quit";
-      ClearEditor();
-      Render();
-      return;
-    }
-    if (command == "/hotkeys") {
-      ClearEditor();
-      OpenHotkeysOverlay();
-      return;
-    }
-    if (command == "/copy") {
-      ClearEditor();
-      CopyLastAssistantMessage();
-      return;
-    }
-    if (command == "/settings") {
-      ClearEditor();
-      OpenSettingsOverlay();
-      return;
-    }
-    if (command == "/scoped-models") {
-      ClearEditor();
-      OpenScopedModelsOverlay();
-      return;
-    }
-    if (command == "/thinking") {
-      ClearEditor();
-      if (argument.empty()) {
-        OpenThinkingSelector();
-      } else {
-        const auto parsed = pike::ai::ParseThinkingLevel(argument);
-        if (!parsed.has_value()) {
-          status_message_ =
-              "usage: /thinking [off|minimal|low|medium|high|xhigh|max]";
-          Render();
-          return;
-        }
-        SetThinkingLevel(*parsed);
-      }
+    if (HandleImmediateSlash(command, argument)) {
       return;
     }
 
@@ -1984,165 +2175,8 @@ class TuiApp {
       return;
     }
 
-    if (command == "/model") {
-      ClearEditor();
-      if (argument.empty()) {
-        OpenModelSelector();
-      } else {
-        SelectModelByPattern(argument);
-      }
-      return;
-    }
-    if (command == "/new") {
-      ClearEditor();
-      StartNewSession();
-      return;
-    }
-    if (command == "/resume") {
-      ClearEditor();
-      if (argument.empty()) {
-        OpenSessionSelector(/*all_dirs=*/false);
-      } else {
-        SwitchSession(argument);
-      }
-      return;
-    }
-    if (command == "/name") {
-      ClearEditor();
-      if (argument.empty()) {
-        status_message_ = base_.session_name.empty()
-                              ? "session has no name (use /name <name>)"
-                              : "session name: " + base_.session_name;
-      } else {
-        auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-            pike::session::SetSessionName{.name = argument}});
-        status_message_ = res.has_value() ? "session named: " + argument
-                                          : ResultMessage(res.error());
-      }
-      Render();
-      return;
-    }
-    if (command == "/session") {
-      ClearEditor();
-      ShowSessionStats();
-      return;
-    }
-    if (command == "/tree") {
-      ClearEditor();
-      if (argument.empty()) {
-        OpenTreeSelector();
-      } else {
-        const std::string target =
-            argument == "root" ? std::string{} : argument;
-        auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-            pike::session::SwitchBranch{.record_id = target}});
-        if (!res.has_value()) {
-          status_message_ = ResultMessage(res.error());
-        }
-        Render();
-      }
-      return;
-    }
-    if (command == "/fork") {
-      ClearEditor();
-      if (argument.empty()) {
-        OpenForkSelector();
-      } else {
-        auto res = runtime_.Session().Submit(
-            pike::session::SessionCommand{pike::session::ForkSession{
-                .entry_id = argument, .at_entry = false}});
-        if (!res.has_value()) {
-          status_message_ = ResultMessage(res.error());
-          Render();
-        }
-      }
-      return;
-    }
-    if (command == "/clone") {
-      ClearEditor();
-      auto res = runtime_.Session().Submit(
-          pike::session::SessionCommand{pike::session::CloneSession{}});
-      if (!res.has_value()) {
-        status_message_ = ResultMessage(res.error());
-        Render();
-      }
-      return;
-    }
-    if (command == "/import") {
-      ClearEditor();
-      if (argument.empty()) {
-        status_message_ = "usage: /import <path.jsonl>";
-        Render();
-        return;
-      }
-      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-          pike::session::ImportSession{.input_path = argument}});
-      if (!res.has_value()) {
-        status_message_ = ResultMessage(res.error());
-        Render();
-      }
-      return;
-    }
-    if (command == "/export") {
-      ClearEditor();
-      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-          pike::session::ExportSession{.output_path = argument}});
-      if (!res.has_value()) {
-        status_message_ = ResultMessage(res.error());
-      }
-      Render();
-      return;
-    }
-    if (command == "/compact") {
-      ClearEditor();
-      auto submitted = runtime_.Session().Submit(pike::session::SessionCommand{
-          pike::session::CompactSession{.instructions = argument}});
-      if (!submitted.has_value()) {
-        status_message_ = ResultMessage(submitted.error());
-      } else {
-        status_message_ = "compaction boundary recorded";
-      }
-      Render();
-      return;
-    }
-    if (command == "/reload") {
-      ClearEditor();
-      auto res = runtime_.Session().Submit(
-          pike::session::SessionCommand{pike::session::ReloadResources{}});
-      if (!res.has_value()) {
-        status_message_ = ResultMessage(res.error());
-      }
-      Render();
-      return;
-    }
-    if (command == "/trust") {
-      ClearEditor();
-      if (argument.empty()) {
-        OpenTrustSelector();
-        return;
-      }
-      const auto action = ParseProjectTrustAction(argument);
-      if (!action.has_value()) {
-        status_message_ =
-            "usage: /trust [approve|parent|session|deny|deny-session|clear]";
-        Render();
-        return;
-      }
-      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-          pike::session::SetProjectTrust{.action = *action}});
-      if (!res.has_value()) {
-        status_message_ = ResultMessage(res.error());
-      }
-      Render();
-      return;
-    }
-    if (command == "/mcp") {
-      ClearEditor();
-      if (argument.empty()) {
-        OpenMcpOverlay();
-        return;
-      }
-      HandleMcpSubcommand(argument);
+    if (HandleSessionSlash(command, argument) ||
+        HandleWorkspaceSlash(command, argument)) {
       return;
     }
 
@@ -2507,12 +2541,10 @@ class TuiApp {
         caps_.clear_on_shrink ? "true" : "false");
   }
 
-  void CycleSettingItem(const std::string& key) {
-    pike::config::UserSettingsPatch patch;
+  bool CycleDisplaySetting(const std::string& key,
+                           pike::config::UserSettingsPatch& patch,
+                           std::string& next_status) {
     const pike::config::Settings& s = base_.resources.settings;
-    bool need_persist = true;
-    std::string next_status;
-
     if (key == "theme") {
       std::vector<std::string> names{"system", "dark", "light"};
       for (const auto& t : base_.resources.themes) {
@@ -2534,11 +2566,9 @@ class TuiApp {
       transcript_.Invalidate();
       renderer_.RequestFullRedraw();
       next_status = "theme=" + active_theme_selector_;
-    } else if (key == "thinking") {
-      CycleThinkingLevel();
-      patch.default_thinking_level = base_.thinking_level;
-      next_status = status_message_;
-    } else if (key == "tuiMode") {
+      return true;
+    }
+    if (key == "tuiMode") {
       const TuiMode next = renderer_.mode() == TuiMode::kFullscreen
                                ? TuiMode::kRegular
                                : TuiMode::kFullscreen;
@@ -2547,14 +2577,18 @@ class TuiApp {
           next == TuiMode::kFullscreen ? "fullscreen" : "regular";
       patch.tui_mode = mode_str;
       next_status = "tuiMode=" + mode_str;
-    } else if (key == "fullscreenExitOutput") {
+      return true;
+    }
+    if (key == "fullscreenExitOutput") {
       const std::string next_out = s.fullscreen_exit_output == "transcript"
                                        ? "resume-hint"
                                        : "transcript";
       renderer_.SetExitOutput(ParseExitOutput(next_out));
       patch.fullscreen_exit_output = next_out;
       next_status = "fullscreenExitOutput=" + next_out;
-    } else if (key == "fullscreenScrollbar") {
+      return true;
+    }
+    if (key == "fullscreenScrollbar") {
       std::string next_sb = "auto";
       if (s.fullscreen_scrollbar == "auto") {
         next_sb = "always";
@@ -2564,20 +2598,62 @@ class TuiApp {
       renderer_.SetScrollbarMode(ParseScrollbarMode(next_sb));
       patch.fullscreen_scrollbar = next_sb;
       next_status = "fullscreenScrollbar=" + next_sb;
-    } else if (key == "fullscreenCopyOnSelect") {
+      return true;
+    }
+    if (key == "fullscreenCopyOnSelect") {
       const bool next = !renderer_.copy_on_select();
       renderer_.SetCopyOnSelect(next);
       patch.fullscreen_copy_on_select = next;
       next_status =
           std::string{"fullscreenCopyOnSelect="} + (next ? "true" : "false");
-    } else if (key == "hideThinkingBlock") {
+      return true;
+    }
+    if (key == "hideThinkingBlock") {
       hide_thinking_ = !hide_thinking_;
       patch.hide_thinking_block = hide_thinking_;
       transcript_.Invalidate();
       renderer_.RequestFullRedraw();
       next_status = std::string{"hideThinkingBlock="} +
                     (hide_thinking_ ? "true" : "false");
-    } else if (key == "steeringMode") {
+      return true;
+    }
+    if (key == "showImages") {
+      const bool next = !s.terminal.show_images;
+      patch.show_images = next;
+      transcript_.Invalidate();
+      renderer_.RequestFullRedraw();
+      next_status = std::string{"showImages="} + (next ? "true" : "false");
+      return true;
+    }
+    if (key == "showHardwareCursor") {
+      caps_.hardware_cursor = !caps_.hardware_cursor;
+      renderer_.SetCapabilities(caps_);
+      patch.show_hardware_cursor = caps_.hardware_cursor;
+      next_status = std::string{"showHardwareCursor="} +
+                    (caps_.hardware_cursor ? "true" : "false");
+      return true;
+    }
+    if (key == "clearOnShrink") {
+      caps_.clear_on_shrink = !caps_.clear_on_shrink;
+      renderer_.SetCapabilities(caps_);
+      patch.clear_on_shrink = caps_.clear_on_shrink;
+      next_status = std::string{"clearOnShrink="} +
+                    (caps_.clear_on_shrink ? "true" : "false");
+      return true;
+    }
+    return false;
+  }
+
+  bool CycleSessionSetting(const std::string& key,
+                           pike::config::UserSettingsPatch& patch,
+                           std::string& next_status) {
+    if (key == "thinking") {
+      CycleThinkingLevel();
+      patch.default_thinking_level = base_.thinking_level;
+      next_status = status_message_;
+      return true;
+    }
+    if (key == "steeringMode") {
       const auto next = base_.steering_mode == "all"
                             ? pike::config::QueueDeliveryMode::kOneAtATime
                             : pike::config::QueueDeliveryMode::kAll;
@@ -2585,15 +2661,16 @@ class TuiApp {
           pike::session::SetQueueMode{.steering_mode = next}});
       if (!res.has_value()) {
         status_message_ = ResultMessage(res.error());
-        need_persist = false;
-      } else {
-        patch.steering_mode = next;
-        next_status =
-            std::string{"steeringMode="} +
-            (next == pike::config::QueueDeliveryMode::kAll ? "all"
-                                                           : "one-at-a-time");
+        return false;
       }
-    } else if (key == "followUpMode") {
+      patch.steering_mode = next;
+      next_status =
+          std::string{"steeringMode="} +
+          (next == pike::config::QueueDeliveryMode::kAll ? "all"
+                                                         : "one-at-a-time");
+      return true;
+    }
+    if (key == "followUpMode") {
       const auto next = base_.follow_up_mode == "all"
                             ? pike::config::QueueDeliveryMode::kOneAtATime
                             : pike::config::QueueDeliveryMode::kAll;
@@ -2601,56 +2678,47 @@ class TuiApp {
           pike::session::SetQueueMode{.follow_up_mode = next}});
       if (!res.has_value()) {
         status_message_ = ResultMessage(res.error());
-        need_persist = false;
-      } else {
-        patch.follow_up_mode = next;
-        next_status =
-            std::string{"followUpMode="} +
-            (next == pike::config::QueueDeliveryMode::kAll ? "all"
-                                                           : "one-at-a-time");
+        return false;
       }
-    } else if (key == "autoCompaction") {
+      patch.follow_up_mode = next;
+      next_status =
+          std::string{"followUpMode="} +
+          (next == pike::config::QueueDeliveryMode::kAll ? "all"
+                                                         : "one-at-a-time");
+      return true;
+    }
+    if (key == "autoCompaction") {
       const bool next = !base_.auto_compaction_enabled;
       auto res = runtime_.Session().Submit(pike::session::SessionCommand{
           pike::session::SetAutoCompaction{.enabled = next}});
       if (!res.has_value()) {
         status_message_ = ResultMessage(res.error());
-        need_persist = false;
-      } else {
-        patch.auto_compaction_enabled = next;
-        next_status =
-            std::string{"autoCompaction="} + (next ? "true" : "false");
+        return false;
       }
-    } else if (key == "autoRetry") {
+      patch.auto_compaction_enabled = next;
+      next_status = std::string{"autoCompaction="} + (next ? "true" : "false");
+      return true;
+    }
+    if (key == "autoRetry") {
       const bool next = !base_.auto_retry_enabled;
       auto res = runtime_.Session().Submit(pike::session::SessionCommand{
           pike::session::SetAutoRetry{.enabled = next}});
       if (!res.has_value()) {
         status_message_ = ResultMessage(res.error());
-        need_persist = false;
-      } else {
-        patch.auto_retry_enabled = next;
-        next_status = std::string{"autoRetry="} + (next ? "true" : "false");
+        return false;
       }
-    } else if (key == "showImages") {
-      const bool next = !s.terminal.show_images;
-      patch.show_images = next;
-      transcript_.Invalidate();
-      renderer_.RequestFullRedraw();
-      next_status = std::string{"showImages="} + (next ? "true" : "false");
-    } else if (key == "showHardwareCursor") {
-      caps_.hardware_cursor = !caps_.hardware_cursor;
-      renderer_.SetCapabilities(caps_);
-      patch.show_hardware_cursor = caps_.hardware_cursor;
-      next_status = std::string{"showHardwareCursor="} +
-                    (caps_.hardware_cursor ? "true" : "false");
-    } else if (key == "clearOnShrink") {
-      caps_.clear_on_shrink = !caps_.clear_on_shrink;
-      renderer_.SetCapabilities(caps_);
-      patch.clear_on_shrink = caps_.clear_on_shrink;
-      next_status = std::string{"clearOnShrink="} +
-                    (caps_.clear_on_shrink ? "true" : "false");
+      patch.auto_retry_enabled = next;
+      next_status = std::string{"autoRetry="} + (next ? "true" : "false");
+      return true;
     }
+    return false;
+  }
+
+  void CycleSettingItem(const std::string& key) {
+    pike::config::UserSettingsPatch patch;
+    std::string next_status;
+    const bool need_persist = CycleDisplaySetting(key, patch, next_status) ||
+                              CycleSessionSetting(key, patch, next_status);
 
     if (need_persist) {
       status_message_ = next_status;
@@ -2847,98 +2915,245 @@ class TuiApp {
     Render();
   }
 
-  bool HandleOverlayKey(const InputEvent& event) {
-    if (overlay_ == Overlay::kComplete) {
-      if (keybindings_.Matches(event, "tui.select.up")) {
-        MoveCompletion(-1);
-        return true;
-      }
-      if (keybindings_.Matches(event, "tui.select.down")) {
-        MoveCompletion(1);
-        return true;
-      }
-      if (keybindings_.Matches(event, "tui.select.confirm")) {
-        AcceptCompletion();
-        return true;
-      }
-      if (keybindings_.Matches(event, "tui.select.cancel")) {
-        CloseCompletion();
-        Render();
-        return true;
-      }
-      if (keybindings_.Matches(event, "tui.input.tab")) {
-        RefreshCompletion(/*allow_exact=*/true);
-        Render();
-        return true;
-      }
+  bool HandleCompletionOverlayKey(const InputEvent& event) {
+    if (keybindings_.Matches(event, "tui.select.up")) {
+      MoveCompletion(-1);
+      return true;
+    }
+    if (keybindings_.Matches(event, "tui.select.down")) {
+      MoveCompletion(1);
+      return true;
+    }
+    if (keybindings_.Matches(event, "tui.select.confirm")) {
+      AcceptCompletion();
+      return true;
+    }
+    if (keybindings_.Matches(event, "tui.select.cancel")) {
+      CloseCompletion();
+      Render();
+      return true;
+    }
+    if (keybindings_.Matches(event, "tui.input.tab")) {
+      RefreshCompletion(/*allow_exact=*/true);
+      Render();
+      return true;
+    }
+    return false;
+  }
+
+  void HandleHotkeysOverlayKey(const InputEvent& event) {
+    if (keybindings_.Matches(event, "tui.select.cancel")) {
+      CloseOverlay();
+    } else if (keybindings_.Matches(event, "tui.select.up")) {
+      hotkey_scroll_ = std::max(0, hotkey_scroll_ - 1);
+    } else if (keybindings_.Matches(event, "tui.select.down")) {
+      ++hotkey_scroll_;
+    } else if (keybindings_.Matches(event, "tui.select.pageUp")) {
+      hotkey_scroll_ = std::max(0, hotkey_scroll_ - 10);
+    } else if (keybindings_.Matches(event, "tui.select.pageDown")) {
+      hotkey_scroll_ += 10;
+    } else {
+      return;
+    }
+    Render();
+  }
+
+  void HandleTreeLabelOverlayKey(const InputEvent& event) {
+    if (keybindings_.Matches(event, "tui.select.cancel")) {
+      overlay_ = Overlay::kTree;
+      overlay_filter_.clear();
+      Render();
+      return;
+    }
+    if (keybindings_.Matches(event, "tui.select.confirm")) {
+      const std::optional<std::string> lbl =
+          overlay_filter_.empty() ? std::nullopt
+                                  : std::optional<std::string>{overlay_filter_};
+      auto res = runtime_.Session().Submit(
+          pike::session::SessionCommand{pike::session::SetEntryLabel{
+              .target_id = label_target_id_, .label = lbl}});
+      status_message_ =
+          res.has_value()
+              ? (lbl.has_value() ? "label set: " + *lbl : "label cleared")
+              : ResultMessage(res.error());
+      OpenTreeSelector();
+      return;
+    }
+    if (event.key == Key::kBackspace && !overlay_filter_.empty()) {
+      overlay_filter_.resize(
+          PreviousCodepoint(overlay_filter_, overlay_filter_.size()));
+      Render();
+    } else if (event.key == Key::kText) {
+      overlay_filter_ += event.text;
+      Render();
+    }
+  }
+
+  bool HandleSessionOverlayKey(const InputEvent& event,
+                               const std::vector<std::size_t>& visible) {
+    if (keybindings_.Matches(event, "tui.input.tab")) {
+      OpenSessionSelector(!session_all_dirs_);
+      status_message_ = session_all_dirs_ ? "showing sessions from all dirs"
+                                          : "showing current-dir sessions";
+      Render();
+      return true;
+    }
+    if (!keybindings_.Matches(event, "app.session.delete") &&
+        event.key != Key::kCtrlD) {
       return false;
     }
+    if (visible.empty()) {
+      return true;
+    }
+    const SelectorItem& item = selector_items_[visible[selector_index_]];
+    if (item.value == "@new" || !item.value.ends_with(".jsonl")) {
+      return true;
+    }
+    if (!base_.session_file.empty() && item.value == base_.session_file) {
+      status_message_ = "cannot delete active session";
+      Render();
+    } else if (pending_delete_session_ == item.value) {
+      auto del = pike::session::DeletePersistedSession(item.value);
+      pending_delete_session_.clear();
+      status_message_ =
+          del.has_value() ? "deleted session" : ResultMessage(del.error());
+      OpenSessionSelector(session_all_dirs_);
+    } else {
+      pending_delete_session_ = item.value;
+      status_message_ = "press Ctrl+D again to delete session";
+      Render();
+    }
+    return true;
+  }
 
+  bool HandleScopedModelsOverlayKey(const InputEvent& event,
+                                    const std::vector<std::size_t>& visible) {
+    if (keybindings_.Matches(event, "app.models.enableAll")) {
+      for (auto& item : selector_items_) item.checked = true;
+      ApplyScopedModels(/*persist=*/false);
+      Render();
+      return true;
+    }
+    if (keybindings_.Matches(event, "app.models.clearAll")) {
+      for (auto& item : selector_items_) item.checked = false;
+      ApplyScopedModels(/*persist=*/false);
+      Render();
+      return true;
+    }
+    if (keybindings_.Matches(event, "app.models.save")) {
+      ApplyScopedModels(/*persist=*/true);
+      CloseOverlay();
+      Render();
+      return true;
+    }
+    if (keybindings_.Matches(event, "tui.select.confirm") ||
+        (event.key == Key::kText && event.text == " ")) {
+      if (!visible.empty()) {
+        auto& item = selector_items_[visible[selector_index_]];
+        item.checked = !item.checked;
+        ApplyScopedModels(/*persist=*/false);
+        Render();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  bool HandleMcpOverlayKey(const InputEvent& event,
+                           const std::vector<std::size_t>& visible) {
+    if (visible.empty() || event.key != Key::kText) {
+      return false;
+    }
+    const SelectorItem& item = selector_items_[visible[selector_index_]];
+    if (event.text == "r") {
+      HandleMcpSubcommand("reconnect " + item.value);
+      return true;
+    }
+    if (event.text == "e") {
+      std::string cur_exp = "codemode";
+      for (const auto& s : base_.mcp_servers) {
+        if (s.name == item.value) cur_exp = s.exposure;
+      }
+      std::string next_exp = "codemode";
+      if (cur_exp == "codemode")
+        next_exp = "deferred";
+      else if (cur_exp == "deferred")
+        next_exp = "direct";
+      else if (cur_exp == "direct")
+        next_exp = "hidden";
+      HandleMcpSubcommand("exposure " + item.value + " " + next_exp);
+      return true;
+    }
+    return false;
+  }
+
+  void ConfirmOverlaySelection(const SelectorItem& selected) {
+    if (overlay_ == Overlay::kModel) {
+      SelectModel(selected.value);
+    } else if (overlay_ == Overlay::kThinking) {
+      CloseOverlay();
+      if (auto lvl = pike::ai::ParseThinkingLevel(selected.value)) {
+        SetThinkingLevel(*lvl);
+      }
+    } else if (overlay_ == Overlay::kSettings) {
+      CycleSettingItem(selected.value);
+    } else if (overlay_ == Overlay::kTree) {
+      CloseOverlay();
+      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::SwitchBranch{.record_id = selected.value}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+      }
+      Render();
+    } else if (overlay_ == Overlay::kFork) {
+      CloseOverlay();
+      auto res = runtime_.Session().Submit(
+          pike::session::SessionCommand{pike::session::ForkSession{
+              .entry_id = selected.value, .at_entry = false}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+        Render();
+      }
+    } else if (overlay_ == Overlay::kTrust) {
+      CloseOverlay();
+      const pike::session::ProjectTrustAction action =
+          ParseProjectTrustAction(selected.value)
+              .value_or(pike::session::ProjectTrustAction::kTrust);
+      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::SetProjectTrust{.action = action}});
+      if (!res.has_value()) {
+        status_message_ = ResultMessage(res.error());
+        Render();
+      }
+    } else if (overlay_ == Overlay::kMcp) {
+      HandleMcpSubcommand((selected.checked ? "disable " : "enable ") +
+                          selected.value);
+    } else if (overlay_ == Overlay::kSession) {
+      CloseOverlay();
+      if (selected.value == "@new") {
+        StartNewSession();
+      } else if (selected.value != base_.session_file &&
+                 selected.value != base_.session_id) {
+        SwitchSession(selected.value);
+      } else {
+        status_message_ = "session unchanged";
+        Render();
+      }
+    }
+  }
+
+  bool HandleOverlayKey(const InputEvent& event) {
+    if (overlay_ == Overlay::kComplete) {
+      return HandleCompletionOverlayKey(event);
+    }
     if (overlay_ == Overlay::kHotkeys) {
-      if (keybindings_.Matches(event, "tui.select.cancel")) {
-        CloseOverlay();
-        Render();
-        return true;
-      }
-      if (keybindings_.Matches(event, "tui.select.up")) {
-        hotkey_scroll_ = std::max(0, hotkey_scroll_ - 1);
-        Render();
-        return true;
-      }
-      if (keybindings_.Matches(event, "tui.select.down")) {
-        ++hotkey_scroll_;
-        Render();
-        return true;
-      }
-      if (keybindings_.Matches(event, "tui.select.pageUp")) {
-        hotkey_scroll_ = std::max(0, hotkey_scroll_ - 10);
-        Render();
-        return true;
-      }
-      if (keybindings_.Matches(event, "tui.select.pageDown")) {
-        hotkey_scroll_ += 10;
-        Render();
-        return true;
-      }
+      HandleHotkeysOverlayKey(event);
       return true;
     }
-
     if (overlay_ == Overlay::kTreeLabelInput) {
-      if (keybindings_.Matches(event, "tui.select.cancel")) {
-        overlay_ = Overlay::kTree;
-        overlay_filter_.clear();
-        Render();
-        return true;
-      }
-      if (keybindings_.Matches(event, "tui.select.confirm")) {
-        const std::optional<std::string> lbl =
-            overlay_filter_.empty()
-                ? std::nullopt
-                : std::optional<std::string>{overlay_filter_};
-        auto res = runtime_.Session().Submit(
-            pike::session::SessionCommand{pike::session::SetEntryLabel{
-                .target_id = label_target_id_, .label = lbl}});
-        status_message_ =
-            res.has_value()
-                ? (lbl.has_value() ? "label set: " + *lbl : "label cleared")
-                : ResultMessage(res.error());
-        OpenTreeSelector();
-        return true;
-      }
-      if (event.key == Key::kBackspace && !overlay_filter_.empty()) {
-        overlay_filter_.resize(
-            PreviousCodepoint(overlay_filter_, overlay_filter_.size()));
-        Render();
-        return true;
-      }
-      if (event.key == Key::kText) {
-        overlay_filter_ += event.text;
-        Render();
-        return true;
-      }
+      HandleTreeLabelOverlayKey(event);
       return true;
     }
-
     if (keybindings_.Matches(event, "tui.select.cancel")) {
       CloseOverlay();
       Render();
@@ -2964,115 +3179,29 @@ class TuiApp {
       return true;
     }
 
-    // `/resume` specific controls: `Tab` toggles local vs all-directory scope,
-    // `Ctrl+D` deletes the selected session (with confirmation).
-    if (overlay_ == Overlay::kSession) {
-      if (keybindings_.Matches(event, "tui.input.tab")) {
-        OpenSessionSelector(!session_all_dirs_);
-        status_message_ = session_all_dirs_ ? "showing sessions from all dirs"
-                                            : "showing current-dir sessions";
-        Render();
-        return true;
-      }
-      if (keybindings_.Matches(event, "app.session.delete") ||
-          event.key == Key::kCtrlD) {
-        if (!visible.empty()) {
-          const SelectorItem& item = selector_items_[visible[selector_index_]];
-          if (item.value != "@new" && item.value.ends_with(".jsonl")) {
-            if (!base_.session_file.empty() &&
-                item.value == base_.session_file) {
-              status_message_ = "cannot delete active session";
-              Render();
-            } else if (pending_delete_session_ == item.value) {
-              auto del = pike::session::DeletePersistedSession(item.value);
-              pending_delete_session_.clear();
-              status_message_ = del.has_value() ? "deleted session"
-                                                : ResultMessage(del.error());
-              OpenSessionSelector(session_all_dirs_);
-            } else {
-              pending_delete_session_ = item.value;
-              status_message_ = "press Ctrl+D again to delete session";
-              Render();
-            }
-          }
-        }
-        return true;
-      }
+    if (overlay_ == Overlay::kSession &&
+        HandleSessionOverlayKey(event, visible)) {
+      return true;
     }
-
-    // `/scoped-models` specific controls: Space/Enter toggles, Ctrl+A enables
-    // all, Ctrl+X clears all, Ctrl+S saves.
-    if (overlay_ == Overlay::kScopedModels) {
-      if (keybindings_.Matches(event, "app.models.enableAll")) {
-        for (auto& item : selector_items_) item.checked = true;
-        ApplyScopedModels(/*persist=*/false);
-        Render();
-        return true;
-      }
-      if (keybindings_.Matches(event, "app.models.clearAll")) {
-        for (auto& item : selector_items_) item.checked = false;
-        ApplyScopedModels(/*persist=*/false);
-        Render();
-        return true;
-      }
-      if (keybindings_.Matches(event, "app.models.save")) {
-        ApplyScopedModels(/*persist=*/true);
-        CloseOverlay();
-        Render();
-        return true;
-      }
-      if (keybindings_.Matches(event, "tui.select.confirm") ||
-          (event.key == Key::kText && event.text == " ")) {
-        if (!visible.empty()) {
-          auto& item = selector_items_[visible[selector_index_]];
-          item.checked = !item.checked;
-          ApplyScopedModels(/*persist=*/false);
-          Render();
-        }
-        return true;
-      }
+    if (overlay_ == Overlay::kScopedModels &&
+        HandleScopedModelsOverlayKey(event, visible)) {
+      return true;
     }
-
-    // `/tree` bookmark label editing (`Shift+L`).
     if (overlay_ == Overlay::kTree &&
         keybindings_.Matches(event, "app.tree.editLabel")) {
-      if (!visible.empty()) {
-        const SelectorItem& item = selector_items_[visible[selector_index_]];
-        if (!item.value.empty()) {
-          label_target_id_ = item.value;
-          overlay_filter_.clear();
-          overlay_ = Overlay::kTreeLabelInput;
-          Render();
-        }
+      if (!visible.empty() &&
+          !selector_items_[visible[selector_index_]].value.empty()) {
+        label_target_id_ = selector_items_[visible[selector_index_]].value;
+        overlay_filter_.clear();
+        overlay_ = Overlay::kTreeLabelInput;
+        Render();
       }
       return true;
     }
-
-    // `/mcp` interactive actions.
-    if (overlay_ == Overlay::kMcp && !visible.empty()) {
-      const SelectorItem& item = selector_items_[visible[selector_index_]];
-      if (event.key == Key::kText && event.text == "r") {
-        HandleMcpSubcommand("reconnect " + item.value);
-        return true;
-      }
-      if (event.key == Key::kText && event.text == "e") {
-        std::string cur_exp = "codemode";
-        for (const auto& s : base_.mcp_servers) {
-          if (s.name == item.value) cur_exp = s.exposure;
-        }
-        std::string next_exp = "codemode";
-        if (cur_exp == "codemode")
-          next_exp = "deferred";
-        else if (cur_exp == "deferred")
-          next_exp = "direct";
-        else if (cur_exp == "direct")
-          next_exp = "hidden";
-        HandleMcpSubcommand("exposure " + item.value + " " + next_exp);
-        return true;
-      }
+    if (overlay_ == Overlay::kMcp && HandleMcpOverlayKey(event, visible)) {
+      return true;
     }
 
-    // Live filter typing for filterable selectors (`/model`, `/resume`).
     if (overlay_ == Overlay::kModel || overlay_ == Overlay::kSession) {
       if (event.key == Key::kBackspace && !overlay_filter_.empty()) {
         overlay_filter_.resize(
@@ -3093,64 +3222,10 @@ class TuiApp {
       if (visible.empty()) {
         CloseOverlay();
         Render();
-        return true;
+      } else {
+        ConfirmOverlaySelection(selector_items_[visible[selector_index_]]);
       }
-      const SelectorItem selected = selector_items_[visible[selector_index_]];
-      if (overlay_ == Overlay::kModel) {
-        SelectModel(selected.value);
-      } else if (overlay_ == Overlay::kThinking) {
-        CloseOverlay();
-        if (auto lvl = pike::ai::ParseThinkingLevel(selected.value)) {
-          SetThinkingLevel(*lvl);
-        }
-      } else if (overlay_ == Overlay::kSettings) {
-        CycleSettingItem(selected.value);
-      } else if (overlay_ == Overlay::kTree) {
-        CloseOverlay();
-        auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-            pike::session::SwitchBranch{.record_id = selected.value}});
-        if (!res.has_value()) {
-          status_message_ = ResultMessage(res.error());
-        }
-        Render();
-      } else if (overlay_ == Overlay::kFork) {
-        CloseOverlay();
-        auto res = runtime_.Session().Submit(
-            pike::session::SessionCommand{pike::session::ForkSession{
-                .entry_id = selected.value, .at_entry = false}});
-        if (!res.has_value()) {
-          status_message_ = ResultMessage(res.error());
-          Render();
-        }
-      } else if (overlay_ == Overlay::kTrust) {
-        CloseOverlay();
-        const pike::session::ProjectTrustAction action =
-            ParseProjectTrustAction(selected.value)
-                .value_or(pike::session::ProjectTrustAction::kTrust);
-        auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-            pike::session::SetProjectTrust{.action = action}});
-        if (!res.has_value()) {
-          status_message_ = ResultMessage(res.error());
-          Render();
-        }
-      } else if (overlay_ == Overlay::kMcp) {
-        HandleMcpSubcommand((selected.checked ? "disable " : "enable ") +
-                            selected.value);
-      } else if (overlay_ == Overlay::kSession) {
-        CloseOverlay();
-        if (selected.value == "@new") {
-          StartNewSession();
-        } else if (selected.value != base_.session_file &&
-                   selected.value != base_.session_id) {
-          SwitchSession(selected.value);
-        } else {
-          status_message_ = "session unchanged";
-          Render();
-        }
-      }
-      return true;
     }
-
     return true;
   }
 
@@ -3185,52 +3260,46 @@ class TuiApp {
   pike::frontend::FrontendRuntime& runtime_;
   RawTerminal& raw_terminal_;
   DifferentialRenderer& renderer_;
+  std::size_t selector_index_{0};
+  std::size_t completion_index_{0};
+  pike::OpId lifetime_op_{0};
+  pike::session::ReadModelSubscription subscription_{};
+  FileSearchLimits completion_limits_{};
+  InputHistory history_{};
+  std::vector<SelectorItem> selector_items_{};
+  std::vector<std::string> hotkey_lines_{};
+  std::vector<CompletionItem> completion_items_{};
   std::string cli_tui_mode_{};
   std::string cli_use_theme_{};
-
-  TerminalCapabilities caps_{};
   TerminalColors terminal_colors_{};
-  std::array<std::optional<RgbColor>, 16> pending_palette_{};
   std::string active_theme_selector_{"system"};
-  Theme theme_{};
-  KeybindingsManager keybindings_{};
-  TranscriptView transcript_{};
-
-  pike::session::ReadModelSubscription subscription_{};
-  pike::session::ReadModelBase base_{};
-
-  PromptEditor editor_{};
-  InputHistory history_{};
-  HistoryCursor history_cursor_{};
-  int editor_scroll_{0};
-  int editor_wrap_width_{78};
   std::string status_message_{};
   std::string pending_prompt_{};
-  bool expand_tools_{false};
-  bool hide_thinking_{false};
-
-  Overlay overlay_{Overlay::kNone};
   std::string overlay_filter_{};
-  bool session_all_dirs_{false};
   std::string pending_delete_session_{};
   std::string label_target_id_{};
-  std::vector<SelectorItem> selector_items_{};
-  std::size_t selector_index_{0};
-  std::vector<std::string> hotkey_lines_{};
-  int hotkey_scroll_{0};
-
-  CompletionRequest completion_request_{};
-  std::vector<CompletionItem> completion_items_{};
-  std::size_t completion_index_{0};
-  FileSearchLimits completion_limits_{};
-
   TerminalInputParser input_parser_{};
-  bool esc_timer_pending_{false};
-  pike::OpId lifetime_op_{0};
+  PromptEditor editor_{};
+  HistoryCursor history_cursor_{};
+  CompletionRequest completion_request_{};
+  KeybindingsManager keybindings_{};
+  TranscriptView transcript_{};
+  Theme theme_{};
+  pike::session::ReadModelBase base_{};
+  int editor_scroll_{0};
+  int editor_wrap_width_{78};
+  int hotkey_scroll_{0};
   int interrupt_retries_{0};
+  int exit_code_{0};
+  TerminalCapabilities caps_{};
+  bool expand_tools_{false};
+  bool hide_thinking_{false};
+  Overlay overlay_{Overlay::kNone};
+  bool session_all_dirs_{false};
+  bool esc_timer_pending_{false};
   bool open_resume_picker_{false};
   bool exit_requested_{false};
-  int exit_code_{0};
+  std::array<std::optional<RgbColor>, 16> pending_palette_{};
 };
 
 }  // namespace

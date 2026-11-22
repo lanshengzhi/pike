@@ -43,7 +43,8 @@ std::string_view ConversationRecordKind(
         } else if constexpr (std::is_same_v<T, CustomMessageRecord>) {
           return "custom_message";
         } else if constexpr (std::is_same_v<T, UnknownEntryRecord>) {
-          return value.entry_type.empty() ? "unknown" : value.entry_type;
+          return value.entry_type.empty() ? std::string_view{"unknown"}
+                                          : std::string_view{value.entry_type};
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");
         }

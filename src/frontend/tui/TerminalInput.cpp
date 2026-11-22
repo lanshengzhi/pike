@@ -261,6 +261,69 @@ std::optional<InputEvent> DecodeControlByte(unsigned char byte) {
   }
 }
 
+std::optional<InputEvent> DecodeTildeCsi(std::string_view sequence,
+                                         std::string_view body, bool shift,
+                                         bool ctrl, bool alt) {
+  if (sequence == "\x1B[200~" || sequence == "\x1B[201~") {
+    return std::nullopt;
+  }
+  if (sequence == "\x1B[3~") {
+    return InputEvent{.key = Key::kDelete};
+  }
+  const std::vector<std::string_view> fields = CsiFields(body);
+  if (!fields.empty()) {
+    const int code = CsiFieldValue(fields[0]);
+    if (code == 5) {
+      return InputEvent{
+          .key = Key::kPageUp, .shift = shift, .ctrl = ctrl, .alt = alt};
+    }
+    if (code == 6) {
+      return InputEvent{
+          .key = Key::kPageDown, .shift = shift, .ctrl = ctrl, .alt = alt};
+    }
+    if (code == 1 || code == 7) {
+      return InputEvent{
+          .key = Key::kHome, .shift = shift, .ctrl = ctrl, .alt = alt};
+    }
+    if (code == 4 || code == 8) {
+      return InputEvent{
+          .key = Key::kEnd, .shift = shift, .ctrl = ctrl, .alt = alt};
+    }
+  }
+  return DecodeModifyOtherKeys(body);
+}
+
+bool ConsumeOscSequence(std::string_view pending, std::size_t& index,
+                        std::vector<InputEvent>& events) {
+  auto record_color_reply = [&](std::string_view seq) {
+    if (seq.starts_with("\x1b]10;") || seq.starts_with("\x1b]11;") ||
+        seq.starts_with("\x1b]4;")) {
+      events.push_back(InputEvent{.key = Key::kTerminalColorReply,
+                                  .text = std::string{seq}});
+    }
+  };
+  std::size_t pos = index + 2;
+  while (pos < pending.size()) {
+    if (pending[pos] == '\x07') {
+      record_color_reply(pending.substr(index, pos - index + 1));
+      index = pos + 1;
+      return true;
+    }
+    if (pending[pos] == '\x1b') {
+      if (pos + 1 >= pending.size()) {
+        return false;
+      }
+      if (pending[pos + 1] == '\\') {
+        record_color_reply(pending.substr(index, pos - index + 2));
+        index = pos + 2;
+        return true;
+      }
+    }
+    ++pos;
+  }
+  return false;
+}
+
 std::optional<InputEvent> DecodeCsiSequence(std::string_view sequence,
                                             std::string_view body,
                                             char final_byte) {
@@ -282,7 +345,6 @@ std::optional<InputEvent> DecodeCsiSequence(std::string_view sequence,
     return DecodeCsiU(body);
   }
 
-  // Extract optional xterm modifier parameter (second CSI field).
   bool shift = false;
   bool alt = false;
   bool ctrl = false;
@@ -312,42 +374,8 @@ std::optional<InputEvent> DecodeCsiSequence(std::string_view sequence,
     case 'F':
       return InputEvent{
           .key = Key::kEnd, .shift = shift, .ctrl = ctrl, .alt = alt};
-    case '~': {
-      if (sequence == "\x1B[200~" || sequence == "\x1B[201~") {
-        // Bracketed paste start/end markers: consumed cleanly.
-        return std::nullopt;
-      }
-      if (sequence == "\x1B[3~") {
-        return InputEvent{.key = Key::kDelete};
-      }
-      if (sequence == "\x1B[1~" || sequence == "\x1B[7~") {
-        return InputEvent{.key = Key::kHome};
-      }
-      if (sequence == "\x1B[4~" || sequence == "\x1B[8~") {
-        return InputEvent{.key = Key::kEnd};
-      }
-      const std::vector<std::string_view> fields = CsiFields(body);
-      if (!fields.empty()) {
-        const int code = CsiFieldValue(fields[0]);
-        if (code == 5) {
-          return InputEvent{
-              .key = Key::kPageUp, .shift = shift, .ctrl = ctrl, .alt = alt};
-        }
-        if (code == 6) {
-          return InputEvent{
-              .key = Key::kPageDown, .shift = shift, .ctrl = ctrl, .alt = alt};
-        }
-        if (code == 1 || code == 7) {
-          return InputEvent{
-              .key = Key::kHome, .shift = shift, .ctrl = ctrl, .alt = alt};
-        }
-        if (code == 4 || code == 8) {
-          return InputEvent{
-              .key = Key::kEnd, .shift = shift, .ctrl = ctrl, .alt = alt};
-        }
-      }
-      return DecodeModifyOtherKeys(body);
-    }
+    case '~':
+      return DecodeTildeCsi(sequence, body, shift, ctrl, alt);
     default:
       return std::nullopt;
   }
@@ -367,7 +395,6 @@ bool ConsumeEscapeSequence(std::string_view pending, std::size_t& index,
   }
   const char second = pending[index + 1];
   if (second == '\r') {
-    // Kitty's "map shift+enter send_text all \e\r" mapping.
     events.push_back(InputEvent{.key = Key::kNewline, .shift = true});
     index += 2;
     return true;
@@ -377,39 +404,8 @@ bool ConsumeEscapeSequence(std::string_view pending, std::size_t& index,
     index += 2;
     return true;
   }
-  // OSC sequence: ESC ] ... (BEL or ST) — handles OSC 10/11/4 terminal color
-  // replies without leaking bytes into the editor.
   if (second == ']') {
-    std::size_t pos = index + 2;
-    while (pos < pending.size()) {
-      if (pending[pos] == '\x07') {
-        const std::string_view seq = pending.substr(index, pos - index + 1);
-        if (seq.starts_with("\x1b]10;") || seq.starts_with("\x1b]11;") ||
-            seq.starts_with("\x1b]4;")) {
-          events.push_back(InputEvent{.key = Key::kTerminalColorReply,
-                                      .text = std::string{seq}});
-        }
-        index = pos + 1;
-        return true;
-      }
-      if (pending[pos] == '\x1b') {
-        if (pos + 1 >= pending.size()) {
-          return false;
-        }
-        if (pending[pos + 1] == '\\') {
-          const std::string_view seq = pending.substr(index, pos - index + 2);
-          if (seq.starts_with("\x1b]10;") || seq.starts_with("\x1b]11;") ||
-              seq.starts_with("\x1b]4;")) {
-            events.push_back(InputEvent{.key = Key::kTerminalColorReply,
-                                        .text = std::string{seq}});
-          }
-          index = pos + 2;
-          return true;
-        }
-      }
-      ++pos;
-    }
-    return false;  // Incomplete OSC sequence; wait for terminator.
+    return ConsumeOscSequence(pending, index, events);
   }
 
   if (second != '[' && second != 'O') {

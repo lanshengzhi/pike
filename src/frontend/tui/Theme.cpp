@@ -790,81 +790,90 @@ RgbColor OkhslToRgb(double hue, double saturation, double lightness) {
   return LinearSrgbToRgb(OklabToLinearSrgb(lab));
 }
 
+namespace {
+
+std::optional<RgbColor> ParseHexColor(std::string_view hex) {
+  if (hex.size() == 3) {
+    const int r = HexDigit(hex[0]);
+    const int g = HexDigit(hex[1]);
+    const int b = HexDigit(hex[2]);
+    if (r < 0 || g < 0 || b < 0) return std::nullopt;
+    return RgbColor{.r = static_cast<std::uint8_t>(r * 17),
+                    .g = static_cast<std::uint8_t>(g * 17),
+                    .b = static_cast<std::uint8_t>(b * 17)};
+  }
+  if (hex.size() == 6) {
+    const int r1 = HexDigit(hex[0]);
+    const int r2 = HexDigit(hex[1]);
+    const int g1 = HexDigit(hex[2]);
+    const int g2 = HexDigit(hex[3]);
+    const int b1 = HexDigit(hex[4]);
+    const int b2 = HexDigit(hex[5]);
+    if (r1 < 0 || r2 < 0 || g1 < 0 || g2 < 0 || b1 < 0 || b2 < 0) {
+      return std::nullopt;
+    }
+    return RgbColor{.r = static_cast<std::uint8_t>((r1 << 4) | r2),
+                    .g = static_cast<std::uint8_t>((g1 << 4) | g2),
+                    .b = static_cast<std::uint8_t>((b1 << 4) | b2)};
+  }
+  return std::nullopt;
+}
+
+bool ParseColorNumber(std::string_view tok, double& out, bool& pct) {
+  pct = false;
+  if (tok.ends_with('%')) {
+    pct = true;
+    tok.remove_suffix(1);
+  } else if (tok.ends_with("deg")) {
+    tok.remove_suffix(3);
+  }
+  if (tok.empty()) return false;
+  std::string owned{tok};
+  char* end = nullptr;
+  out = std::strtod(owned.c_str(), &end);
+  return end != owned.c_str() && *end == '\0' && std::isfinite(out);
+}
+
+bool ParseThreeColorArgs(std::string_view body, double& a, bool& a_pct,
+                         double& b, bool& b_pct, double& c, bool& c_pct) {
+  std::vector<std::string_view> parts;
+  std::size_t pos = 0;
+  while (pos < body.size()) {
+    while (pos < body.size() &&
+           (body[pos] == ' ' || body[pos] == '\t' || body[pos] == ',')) {
+      ++pos;
+    }
+    if (pos >= body.size()) break;
+    std::size_t end = pos;
+    while (end < body.size() && body[end] != ' ' && body[end] != '\t' &&
+           body[end] != ',') {
+      ++end;
+    }
+    parts.push_back(body.substr(pos, end - pos));
+    pos = end;
+  }
+  if (parts.size() != 3) return false;
+  return ParseColorNumber(parts[0], a, a_pct) &&
+         ParseColorNumber(parts[1], b, b_pct) &&
+         ParseColorNumber(parts[2], c, c_pct);
+}
+
+}  // namespace
+
 std::optional<RgbColor> ParseColorString(std::string_view spec) {
   spec = TrimWs(spec);
   if (spec.empty()) {
     return std::nullopt;
   }
   if (spec.front() == '#') {
-    const std::string_view hex = spec.substr(1);
-    if (hex.size() == 3) {
-      const int r = HexDigit(hex[0]);
-      const int g = HexDigit(hex[1]);
-      const int b = HexDigit(hex[2]);
-      if (r < 0 || g < 0 || b < 0) return std::nullopt;
-      return RgbColor{.r = static_cast<std::uint8_t>(r * 17),
-                      .g = static_cast<std::uint8_t>(g * 17),
-                      .b = static_cast<std::uint8_t>(b * 17)};
-    }
-    if (hex.size() == 6) {
-      const int r1 = HexDigit(hex[0]);
-      const int r2 = HexDigit(hex[1]);
-      const int g1 = HexDigit(hex[2]);
-      const int g2 = HexDigit(hex[3]);
-      const int b1 = HexDigit(hex[4]);
-      const int b2 = HexDigit(hex[5]);
-      if (r1 < 0 || r2 < 0 || g1 < 0 || g2 < 0 || b1 < 0 || b2 < 0) {
-        return std::nullopt;
-      }
-      return RgbColor{.r = static_cast<std::uint8_t>((r1 << 4) | r2),
-                      .g = static_cast<std::uint8_t>((g1 << 4) | g2),
-                      .b = static_cast<std::uint8_t>((b1 << 4) | b2)};
-    }
-    return std::nullopt;
+    return ParseHexColor(spec.substr(1));
   }
-
-  auto parse_3_args = [](std::string_view body, double& a, bool& a_pct,
-                         double& b, bool& b_pct, double& c,
-                         bool& c_pct) -> bool {
-    std::vector<std::string_view> parts;
-    std::size_t pos = 0;
-    while (pos < body.size()) {
-      while (pos < body.size() &&
-             (body[pos] == ' ' || body[pos] == '\t' || body[pos] == ',')) {
-        ++pos;
-      }
-      if (pos >= body.size()) break;
-      std::size_t end = pos;
-      while (end < body.size() && body[end] != ' ' && body[end] != '\t' &&
-             body[end] != ',') {
-        ++end;
-      }
-      parts.push_back(body.substr(pos, end - pos));
-      pos = end;
-    }
-    if (parts.size() != 3) return false;
-    auto parse_one = [](std::string_view tok, double& out, bool& pct) -> bool {
-      pct = false;
-      if (tok.ends_with('%')) {
-        pct = true;
-        tok.remove_suffix(1);
-      } else if (tok.ends_with("deg")) {
-        tok.remove_suffix(3);
-      }
-      if (tok.empty()) return false;
-      std::string owned{tok};
-      char* end = nullptr;
-      out = std::strtod(owned.c_str(), &end);
-      return end != owned.c_str() && *end == '\0' && std::isfinite(out);
-    };
-    return parse_one(parts[0], a, a_pct) && parse_one(parts[1], b, b_pct) &&
-           parse_one(parts[2], c, c_pct);
-  };
 
   if (spec.starts_with("okhsl(") && spec.ends_with(')')) {
     double h = 0, s = 0, l = 0;
     bool hp = false, sp = false, lp = false;
-    if (!parse_3_args(spec.substr(6, spec.size() - 7), h, hp, s, sp, l, lp)) {
+    if (!ParseThreeColorArgs(spec.substr(6, spec.size() - 7), h, hp, s, sp, l,
+                             lp)) {
       return std::nullopt;
     }
     if (sp) s /= 100.0;
@@ -875,7 +884,8 @@ std::optional<RgbColor> ParseColorString(std::string_view spec) {
   if (spec.starts_with("oklch(") && spec.ends_with(')')) {
     double l = 0, c = 0, h = 0;
     bool lp = false, cp = false, hp = false;
-    if (!parse_3_args(spec.substr(6, spec.size() - 7), l, lp, c, cp, h, hp)) {
+    if (!ParseThreeColorArgs(spec.substr(6, spec.size() - 7), l, lp, c, cp, h,
+                             hp)) {
       return std::nullopt;
     }
     if (lp) l /= 100.0;

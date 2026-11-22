@@ -203,8 +203,9 @@ void CompositeOverlay(std::vector<std::string>& screen_lines,
   }
 
   for (int i = 0; i < ov_height; ++i) {
-    const std::size_t idx =
-        static_cast<std::size_t>(viewport_start + start_row + i);
+    const std::size_t idx = static_cast<std::size_t>(viewport_start) +
+                            static_cast<std::size_t>(start_row) +
+                            static_cast<std::size_t>(i);
     screen_lines[idx] = CompositeLine(
         screen_lines[idx], overlay.lines[static_cast<std::size_t>(i)],
         start_col, ov_width, screen_width);
@@ -479,6 +480,103 @@ void DifferentialRenderer::RenderFrame(const FrameInput& frame) {
   }
 }
 
+namespace {
+
+struct ScrollbarThumb {
+  int top{0};
+  int height{0};
+};
+
+ScrollbarThumb ComputeScrollbarThumb(int transcript_h, int total_transcript,
+                                     int scroll_top, int max_top) {
+  ScrollbarThumb thumb{.top = 0, .height = transcript_h};
+  if (total_transcript <= transcript_h || transcript_h <= 0 || max_top <= 0) {
+    return thumb;
+  }
+  thumb.height = std::max(
+      1, static_cast<int>(
+             std::lround((static_cast<double>(transcript_h) * transcript_h) /
+                         static_cast<double>(total_transcript))));
+  const int track_range = std::max(1, transcript_h - thumb.height);
+  thumb.top = static_cast<int>(std::lround(
+      (static_cast<double>(scroll_top) / static_cast<double>(max_top)) *
+      static_cast<double>(track_range)));
+  return thumb;
+}
+
+std::string FormatScrollbarCell(const Theme* theme, bool on_thumb) {
+  const char* glyph = on_thumb ? "┃" : "│";
+  if (theme == nullptr) {
+    return glyph;
+  }
+  return theme->Fg(
+      on_thumb ? ThemeToken::kScrollbarThumb : ThemeToken::kScrollbarTrack,
+      glyph);
+}
+
+void AppendClippedRegularLines(const std::vector<std::string>& src, int width,
+                               std::vector<std::string>& dst) {
+  for (const std::string& l : src) {
+    if (!IsImageLine(l) && VisibleWidth(l) > width) {
+      dst.push_back(SliceByColumn(l, 0, width).text + "\x1b[0m");
+    } else if (!IsImageLine(l) && !l.empty()) {
+      dst.push_back(l + "\x1b[0m");
+    } else {
+      dst.push_back(l);
+    }
+  }
+}
+
+std::string DeleteRemovedKittyIds(const std::set<std::uint32_t>& prev_ids,
+                                  const std::set<std::uint32_t>& next_ids) {
+  std::set<std::uint32_t> removed;
+  for (const std::uint32_t id : prev_ids) {
+    if (!next_ids.contains(id)) {
+      removed.insert(id);
+    }
+  }
+  std::string out;
+  for (const std::uint32_t id : removed) {
+    out += DeleteKittyImage(id);
+  }
+  return out;
+}
+
+int FindFirstChangedLine(const std::vector<std::string>& prev,
+                         const std::vector<std::string>& next) {
+  const int prev_count = static_cast<int>(prev.size());
+  const int next_count = static_cast<int>(next.size());
+  const int common = std::min(prev_count, next_count);
+  for (int i = 0; i < common; ++i) {
+    if (prev[static_cast<std::size_t>(i)] !=
+        next[static_cast<std::size_t>(i)]) {
+      return i;
+    }
+  }
+  return prev_count != next_count ? common : -1;
+}
+
+void EmitRegularPartialDiff(const std::vector<std::string>& new_lines,
+                            int prev_count, int first_changed,
+                            int& hardware_cursor_row, std::string& out) {
+  const int next_count = static_cast<int>(new_lines.size());
+  out += '\r';
+  out += MoveCursorVertical(first_changed - hardware_cursor_row);
+  const int max_rows = std::max(prev_count, next_count);
+  for (int i = first_changed; i < max_rows; ++i) {
+    if (i > first_changed) {
+      out += "\r\n";
+    }
+    out += "\r\x1b[2K";
+    if (i < next_count) {
+      out += new_lines[static_cast<std::size_t>(i)];
+    }
+  }
+  hardware_cursor_row = max_rows - 1;
+}
+
+}  // namespace
+
 void DifferentialRenderer::RenderFullscreen(const FrameInput& frame) {
   const int width = columns_;
   const int height = rows_;
@@ -500,9 +598,7 @@ void DifferentialRenderer::RenderFullscreen(const FrameInput& frame) {
     scroll_top_ = max_top;
   } else {
     scroll_top_ = std::clamp(scroll_top_, 0, max_top);
-    if (scroll_top_ >= max_top) {
-      follow_end_ = true;
-    }
+    follow_end_ = (scroll_top_ >= max_top);
   }
 
   const bool show_scrollbar =
@@ -510,19 +606,10 @@ void DifferentialRenderer::RenderFullscreen(const FrameInput& frame) {
                            (scrollbar_mode_ == ScrollbarMode::kAuto &&
                             total_transcript > transcript_h));
   const int content_width = show_scrollbar ? std::max(1, width - 1) : width;
-
-  int thumb_top = 0;
-  int thumb_height = transcript_h;
-  if (show_scrollbar && total_transcript > transcript_h && transcript_h > 0) {
-    thumb_height = std::max(
-        1, static_cast<int>(
-               std::lround((static_cast<double>(transcript_h) * transcript_h) /
-                           static_cast<double>(total_transcript))));
-    const int track_range = std::max(1, transcript_h - thumb_height);
-    thumb_top = static_cast<int>(std::lround(
-        (static_cast<double>(scroll_top_) / static_cast<double>(max_top)) *
-        static_cast<double>(track_range)));
-  }
+  const ScrollbarThumb thumb =
+      show_scrollbar ? ComputeScrollbarThumb(transcript_h, total_transcript,
+                                             scroll_top_, max_top)
+                     : ScrollbarThumb{};
 
   std::vector<std::string> screen;
   screen.reserve(static_cast<std::size_t>(height));
@@ -540,15 +627,9 @@ void DifferentialRenderer::RenderFullscreen(const FrameInput& frame) {
       }
     }
     if (show_scrollbar && !IsImageLine(line)) {
-      line = PadToWidth(line, content_width);
-      const bool on_thumb = (y >= thumb_top && y < thumb_top + thumb_height);
-      if (frame.theme != nullptr) {
-        line += frame.theme->Fg(on_thumb ? ThemeToken::kScrollbarThumb
-                                         : ThemeToken::kScrollbarTrack,
-                                on_thumb ? "┃" : "│");
-      } else {
-        line += on_thumb ? "┃" : "│";
-      }
+      const bool on_thumb = (y >= thumb.top && y < thumb.top + thumb.height);
+      line = PadToWidth(line, content_width) +
+             FormatScrollbarCell(frame.theme, on_thumb);
     }
     screen.push_back(std::move(line));
   }
@@ -556,8 +637,9 @@ void DifferentialRenderer::RenderFullscreen(const FrameInput& frame) {
   const int dock_start =
       std::max(0, static_cast<int>(frame.dock_lines.size()) - dock_h);
   for (int y = 0; y < dock_h; ++y) {
-    std::string line =
-        frame.dock_lines[static_cast<std::size_t>(dock_start + y)];
+    const std::size_t dock_idx =
+        static_cast<std::size_t>(dock_start) + static_cast<std::size_t>(y);
+    std::string line = frame.dock_lines[dock_idx];
     if (!IsImageLine(line) && VisibleWidth(line) > width) {
       line = SliceByColumn(line, 0, width).text;
     }
@@ -567,8 +649,6 @@ void DifferentialRenderer::RenderFullscreen(const FrameInput& frame) {
   if (frame.overlay.has_value()) {
     CompositeOverlay(screen, *frame.overlay, width, height, 0);
   }
-
-  // Ensure exact `height` rows and trailing SGR reset on non-image lines.
   screen.resize(static_cast<std::size_t>(height));
   for (std::string& line : screen) {
     if (!IsImageLine(line) && !line.empty()) {
@@ -584,18 +664,7 @@ void DifferentialRenderer::RenderFullscreen(const FrameInput& frame) {
                   static_cast<std::size_t>(height) * 2 +
               256);
   out += kBeginSync;
-
-  // Delete any Kitty image IDs that disappeared (e.g. clipped by an overlay or
-  // scrolled off-screen).
-  std::set<std::uint32_t> removed_ids;
-  for (const std::uint32_t prev_id : previous_kitty_ids_) {
-    if (!next_kitty_ids.contains(prev_id)) {
-      removed_ids.insert(prev_id);
-    }
-  }
-  if (!removed_ids.empty()) {
-    out += DeleteKittyImagesForIds(removed_ids);
-  }
+  out += DeleteRemovedKittyIds(previous_kitty_ids_, next_kitty_ids);
 
   if (full) {
     ++full_redraw_count_;
@@ -604,9 +673,8 @@ void DifferentialRenderer::RenderFullscreen(const FrameInput& frame) {
 
   for (int y = 0; y < height; ++y) {
     const std::size_t idx = static_cast<std::size_t>(y);
-    const bool changed = full || idx >= previous_lines_.size() ||
-                         screen[idx] != previous_lines_[idx];
-    if (!changed) {
+    if (!full && idx < previous_lines_.size() &&
+        screen[idx] == previous_lines_[idx]) {
       continue;
     }
     out += "\x1b[" + std::to_string(y + 1) + ";1H\x1b[2K";
@@ -646,25 +714,9 @@ void DifferentialRenderer::RenderRegular(const FrameInput& frame) {
   std::vector<std::string> new_lines;
   new_lines.reserve(frame.transcript_lines.size() + frame.dock_lines.size() +
                     1);
-  for (const std::string& l : frame.transcript_lines) {
-    if (!IsImageLine(l) && VisibleWidth(l) > width) {
-      new_lines.push_back(SliceByColumn(l, 0, width).text + "\x1b[0m");
-    } else if (!IsImageLine(l) && !l.empty()) {
-      new_lines.push_back(l + "\x1b[0m");
-    } else {
-      new_lines.push_back(l);
-    }
-  }
+  AppendClippedRegularLines(frame.transcript_lines, width, new_lines);
   const int dock_offset = static_cast<int>(new_lines.size());
-  for (const std::string& l : frame.dock_lines) {
-    if (!IsImageLine(l) && VisibleWidth(l) > width) {
-      new_lines.push_back(SliceByColumn(l, 0, width).text + "\x1b[0m");
-    } else if (!IsImageLine(l) && !l.empty()) {
-      new_lines.push_back(l + "\x1b[0m");
-    } else {
-      new_lines.push_back(l);
-    }
-  }
+  AppendClippedRegularLines(frame.dock_lines, width, new_lines);
   if (new_lines.empty()) {
     new_lines.emplace_back();
   }
@@ -680,24 +732,8 @@ void DifferentialRenderer::RenderRegular(const FrameInput& frame) {
 
   const int prev_count = static_cast<int>(previous_lines_.size());
   const int next_count = static_cast<int>(new_lines.size());
+  const int first_changed = FindFirstChangedLine(previous_lines_, new_lines);
 
-  // Determine first changed line.
-  int first_changed = -1;
-  const int common = std::min(prev_count, next_count);
-  for (int i = 0; i < common; ++i) {
-    if (previous_lines_[static_cast<std::size_t>(i)] !=
-        new_lines[static_cast<std::size_t>(i)]) {
-      first_changed = i;
-      break;
-    }
-  }
-  if (first_changed < 0 && prev_count != next_count) {
-    first_changed = common;
-  }
-
-  // If a change occurred above the visible terminal viewport (or on explicit
-  // clear-and-replay / width change), perform deterministic clear-and-replay
-  // (`\x1b[2J\x1b[H\x1b[3J`) per ADR-0010.
   const int prev_viewport_top = std::max(0, prev_count - height);
   const bool change_above_viewport =
       (first_changed >= 0 && first_changed < prev_viewport_top);
@@ -707,17 +743,15 @@ void DifferentialRenderer::RenderRegular(const FrameInput& frame) {
   const bool first_render = previous_lines_.empty();
   force_full_redraw_ = false;
 
-  const bool show_hw_cursor = caps_.hardware_cursor &&
-                              frame.dock_cursor.visible &&
-                              !frame.overlay.has_value();
+  const bool dock_focused =
+      frame.dock_cursor.visible && !frame.overlay.has_value();
+  const bool show_hw_cursor = caps_.hardware_cursor && dock_focused;
   const int target_cursor_row =
-      frame.dock_cursor.visible && !frame.overlay.has_value()
+      dock_focused
           ? std::clamp(dock_offset + frame.dock_cursor.row, 0, next_count - 1)
           : (next_count - 1);
   const int target_cursor_col =
-      frame.dock_cursor.visible && !frame.overlay.has_value()
-          ? std::clamp(frame.dock_cursor.col, 0, width - 1)
-          : 0;
+      dock_focused ? std::clamp(frame.dock_cursor.col, 0, width - 1) : 0;
 
   std::string out;
   out.reserve(static_cast<std::size_t>(width) * 16 + 256);
@@ -726,9 +760,7 @@ void DifferentialRenderer::RenderRegular(const FrameInput& frame) {
   if (first_render || need_clear_replay) {
     ++full_redraw_count_;
     if (need_clear_replay) {
-      if (!previous_kitty_ids_.empty()) {
-        out += DeleteKittyImagesForIds(previous_kitty_ids_);
-      }
+      out += DeleteKittyImagesForIds(previous_kitty_ids_);
       out += "\x1b[2J\x1b[H\x1b[3J";
     }
     for (int i = 0; i < next_count; ++i) {
@@ -737,36 +769,11 @@ void DifferentialRenderer::RenderRegular(const FrameInput& frame) {
     }
     hardware_cursor_row_ = next_count - 1;
   } else if (first_changed >= 0) {
-    // Delete any Kitty images that were removed.
-    std::set<std::uint32_t> removed_ids;
-    for (const std::uint32_t id : previous_kitty_ids_) {
-      if (!next_kitty_ids.contains(id)) {
-        removed_ids.insert(id);
-      }
-    }
-    if (!removed_ids.empty()) {
-      out += DeleteKittyImagesForIds(removed_ids);
-    }
-
-    // Move from current hardware cursor row to `first_changed`.
-    out += '\r';
-    out += MoveCursorVertical(first_changed - hardware_cursor_row_);
-    const int max_rows = std::max(prev_count, next_count);
-    for (int i = first_changed; i < max_rows; ++i) {
-      if (i > first_changed) {
-        out += "\r\n";
-      }
-      if (i < next_count) {
-        out += "\r\x1b[2K";
-        out += new_lines[static_cast<std::size_t>(i)];
-      } else {
-        out += "\r\x1b[2K";
-      }
-    }
-    hardware_cursor_row_ = max_rows - 1;
+    out += DeleteRemovedKittyIds(previous_kitty_ids_, next_kitty_ids);
+    EmitRegularPartialDiff(new_lines, prev_count, first_changed,
+                           hardware_cursor_row_, out);
   }
 
-  // Position cursor at editor caret (or end of frame).
   out += '\r';
   out += MoveCursorVertical(target_cursor_row - hardware_cursor_row_);
   if (target_cursor_col > 0) {

@@ -184,6 +184,41 @@ std::string NormalizeKeyId(std::string_view key_id) {
   return out;
 }
 
+namespace {
+
+std::string CanonicalVerticalNavId(std::string_view dir,
+                                   const InputEvent& event) {
+  if (event.alt) return "alt+" + std::string{dir};
+  if (event.ctrl && event.shift) return "shift+ctrl+" + std::string{dir};
+  if (event.ctrl) return "ctrl+" + std::string{dir};
+  return std::string{dir};
+}
+
+std::string CanonicalHorizontalNavId(std::string_view dir,
+                                     const InputEvent& event) {
+  if (event.ctrl) return "ctrl+" + std::string{dir};
+  if (event.alt) return "alt+" + std::string{dir};
+  return std::string{dir};
+}
+
+std::string CanonicalTextKeyId(const InputEvent& event) {
+  if (event.text.size() != 1) {
+    return {};
+  }
+  const char ch = event.text[0];
+  const char lower =
+      static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (event.alt) {
+    return std::string{"alt+"} + lower;
+  }
+  if (ch >= 'A' && ch <= 'Z') {
+    return std::string{"shift+"} + lower;
+  }
+  return std::string{1, ch};
+}
+
+}  // namespace
+
 std::string CanonicalKeyId(const InputEvent& event) {
   switch (event.key) {
     case Key::kEnter:
@@ -201,19 +236,13 @@ std::string CanonicalKeyId(const InputEvent& event) {
     case Key::kDelete:
       return "delete";
     case Key::kLeft:
-      return event.ctrl ? "ctrl+left" : (event.alt ? "alt+left" : "left");
+      return CanonicalHorizontalNavId("left", event);
     case Key::kRight:
-      return event.ctrl ? "ctrl+right" : (event.alt ? "alt+right" : "right");
+      return CanonicalHorizontalNavId("right", event);
     case Key::kUp:
-      if (event.alt) return "alt+up";
-      if (event.ctrl && event.shift) return "shift+ctrl+up";
-      if (event.ctrl) return "ctrl+up";
-      return "up";
+      return CanonicalVerticalNavId("up", event);
     case Key::kDown:
-      if (event.alt) return "alt+down";
-      if (event.ctrl && event.shift) return "shift+ctrl+down";
-      if (event.ctrl) return "ctrl+down";
-      return "down";
+      return CanonicalVerticalNavId("down", event);
     case Key::kHome:
       return event.ctrl ? "ctrl+home" : "home";
     case Key::kEnd:
@@ -259,19 +288,7 @@ std::string CanonicalKeyId(const InputEvent& event) {
     case Key::kCtrlX:
       return "ctrl+x";
     case Key::kText:
-      if (event.text.size() == 1) {
-        const char ch = event.text[0];
-        if (event.alt) {
-          return std::string{"alt+"} + static_cast<char>(std::tolower(
-                                           static_cast<unsigned char>(ch)));
-        }
-        if (ch >= 'A' && ch <= 'Z') {
-          return std::string{"shift+"} + static_cast<char>(std::tolower(
-                                             static_cast<unsigned char>(ch)));
-        }
-        return std::string{1, ch};
-      }
-      return {};
+      return CanonicalTextKeyId(event);
     case Key::kMouse:
     case Key::kTerminalColorReply:
     case Key::kTerminalDeviceAttributes:

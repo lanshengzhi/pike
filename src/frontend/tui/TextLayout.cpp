@@ -246,6 +246,33 @@ std::string StripAnsi(std::string_view text) {
   return out;
 }
 
+namespace {
+
+void SplitLineAtLastSpace(std::vector<std::string>& lines, std::string& current,
+                          int& current_width, std::size_t& last_space_pos,
+                          int& width_at_last_space,
+                          const AnsiStyleTracker& style_at_last_space) {
+  std::string tail = current.substr(last_space_pos);
+  current.resize(last_space_pos);
+  while (!current.empty() && current.back() == ' ') {
+    current.pop_back();
+  }
+  current += style_at_last_space.CloseSuffix();
+  lines.push_back(std::move(current));
+
+  current = style_at_last_space.RestorePrefix();
+  std::size_t tail_start = 0;
+  while (tail_start < tail.size() && tail[tail_start] == ' ') {
+    ++tail_start;
+  }
+  current.append(tail.substr(tail_start));
+  current_width = VisibleWidth(current);
+  last_space_pos = std::string::npos;
+  width_at_last_space = 0;
+}
+
+}  // namespace
+
 std::vector<std::string> WrapAnsiText(std::string_view text, int width) {
   if (width < 1) {
     width = 1;
@@ -254,25 +281,17 @@ std::vector<std::string> WrapAnsiText(std::string_view text, int width) {
   AnsiStyleTracker style;
   std::string current;
   int current_width = 0;
-
-  // Track last whitespace break opportunity inside `current` for clean word
-  // wrapping.
   std::size_t last_space_pos = std::string::npos;
   int width_at_last_space = 0;
   AnsiStyleTracker style_at_last_space;
 
-  const auto push_line = [&](bool preserve_style) {
-    if (preserve_style) {
-      current += style.CloseSuffix();
-    }
+  const auto push_line = [&]() {
+    current += style.CloseSuffix();
     lines.push_back(std::move(current));
-    current.clear();
+    current = style.RestorePrefix();
     current_width = 0;
     last_space_pos = std::string::npos;
     width_at_last_space = 0;
-    if (preserve_style) {
-      current = style.RestorePrefix();
-    }
   };
 
   std::size_t pos = 0;
@@ -280,13 +299,13 @@ std::vector<std::string> WrapAnsiText(std::string_view text, int width) {
     if (text[pos] == '\r') {
       ++pos;
       if (pos < text.size() && text[pos] == '\n') {
-        push_line(/*preserve_style=*/true);
+        push_line();
         ++pos;
       }
       continue;
     }
     if (text[pos] == '\n') {
-      push_line(/*preserve_style=*/true);
+      push_line();
       ++pos;
       continue;
     }
@@ -304,38 +323,18 @@ std::vector<std::string> WrapAnsiText(std::string_view text, int width) {
 
     if (current_width > 0 && current_width + g.width > width) {
       if (cluster == " ") {
-        // Consume the breaking space at the line boundary.
-        push_line(/*preserve_style=*/true);
+        push_line();
         pos = g.end;
         continue;
       }
       if (last_space_pos != std::string::npos && width_at_last_space > 0) {
-        // Split cleanly after the last space in `current`.
-        std::string tail = current.substr(last_space_pos);
-        current.resize(last_space_pos);
-        // Trim trailing space character(s) before closing styles.
-        while (!current.empty() && current.back() == ' ') {
-          current.pop_back();
-        }
-        current += style_at_last_space.CloseSuffix();
-        lines.push_back(std::move(current));
-
-        current = style_at_last_space.RestorePrefix();
-        // Trim leading spaces from tail.
-        std::size_t tail_start = 0;
-        while (tail_start < tail.size() && tail[tail_start] == ' ') {
-          ++tail_start;
-        }
-        current.append(tail.substr(tail_start));
-        current_width = VisibleWidth(current);
-        last_space_pos = std::string::npos;
-        width_at_last_space = 0;
-
+        SplitLineAtLastSpace(lines, current, current_width, last_space_pos,
+                             width_at_last_space, style_at_last_space);
         if (current_width > 0 && current_width + g.width > width) {
-          push_line(/*preserve_style=*/true);
+          push_line();
         }
       } else {
-        push_line(/*preserve_style=*/true);
+        push_line();
       }
     }
 

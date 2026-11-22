@@ -115,54 +115,55 @@ struct CodemodeSettings {
 // pi-compatible camelCase settings.json model (ADR-0008). Unknown JSON keys are
 // tolerated without failing and preserved in the merged JSON representation.
 struct Settings {
-  std::optional<std::string> default_provider{};
-  std::optional<std::string> default_model{};
-  std::optional<std::string> default_thinking_level{};
-  std::map<std::string, std::string> model_thinking_levels{};
-  std::string transport{"auto"};
-  QueueDeliveryMode steering_mode{QueueDeliveryMode::kOneAtATime};
-  QueueDeliveryMode follow_up_mode{QueueDeliveryMode::kOneAtATime};
-  std::optional<std::string> theme{};
-  CompactionSettings compaction{};
+  // Ordered by alignment/size to minimize struct padding.
   BranchSummarySettings branch_summary{};
-  RetrySettings retry{};
-  bool hide_thinking_block{false};
-  bool show_cache_miss_notices{false};
-  std::optional<std::string> external_editor{};
-  std::optional<std::string> shell_path{};
-  std::optional<std::string> shell_command_prefix{};
-  std::string quiet_startup{"false"};  // "false" | "true" | "header"
-  // Global setting only: ignored in project `.pike/settings.json`.
-  DefaultProjectTrust default_project_trust{DefaultProjectTrust::kAsk};
+  std::optional<std::uint64_t> http_idle_timeout_ms{};
   std::vector<std::string> skills{};
   std::vector<std::string> prompts{};
   std::vector<std::string> themes{};
-  bool enable_skill_commands{true};
-  TerminalSettings terminal{};
-  ImageSettings images{};
   std::vector<std::string> enabled_models{};
+  std::string transport{"auto"};
+  std::string quiet_startup{"false"};  // "false" | "true" | "header"
   std::optional<std::vector<std::string>> default_tools{};
   std::string double_escape_action{"tree"};
   std::string tree_filter_mode{"default"};
-  ThinkingBudgetsSettings thinking_budgets{};
-  std::uint32_t editor_padding_x{0};
-  std::uint32_t output_pad{1};
-  std::uint32_t autocomplete_max_visible{5};
-  std::optional<bool> show_hardware_cursor{};
-  MarkdownSettings markdown{};
-  CodemodeSettings codemode{};
-  // Normalized custom session storage directory (read before trust gating for
-  // startup session selection, matching pi).
-  std::optional<std::string> session_dir{};
-  std::optional<std::string> http_proxy{};
-  std::optional<std::uint64_t> http_idle_timeout_ms{};
   // Global setting only.
   std::string cache_warming{"idle"};
   std::string tui_mode{"fullscreen"};
   std::string fullscreen_exit_output{"transcript"};
   std::string fullscreen_scrollbar{"auto"};
-  bool fullscreen_copy_on_select{true};
   std::string fullscreen_wheel_scroll_lines{"auto"};
+  std::optional<std::string> default_provider{};
+  std::optional<std::string> default_model{};
+  std::optional<std::string> default_thinking_level{};
+  std::optional<std::string> theme{};
+  std::optional<std::string> external_editor{};
+  std::optional<std::string> shell_path{};
+  std::optional<std::string> shell_command_prefix{};
+  CodemodeSettings codemode{};
+  // Normalized custom session storage directory (read before trust gating for
+  // startup session selection, matching pi).
+  std::optional<std::string> session_dir{};
+  std::optional<std::string> http_proxy{};
+  std::map<std::string, std::string> model_thinking_levels{};
+  RetrySettings retry{};
+  ThinkingBudgetsSettings thinking_budgets{};
+  MarkdownSettings markdown{};
+  CompactionSettings compaction{};
+  TerminalSettings terminal{};
+  std::uint32_t editor_padding_x{0};
+  std::uint32_t output_pad{1};
+  std::uint32_t autocomplete_max_visible{5};
+  QueueDeliveryMode steering_mode{QueueDeliveryMode::kOneAtATime};
+  QueueDeliveryMode follow_up_mode{QueueDeliveryMode::kOneAtATime};
+  bool hide_thinking_block{false};
+  bool show_cache_miss_notices{false};
+  // Global setting only: ignored in project `.pike/settings.json`.
+  DefaultProjectTrust default_project_trust{DefaultProjectTrust::kAsk};
+  bool enable_skill_commands{true};
+  bool fullscreen_copy_on_select{true};
+  ImageSettings images{};
+  std::optional<bool> show_hardware_cursor{};
 
   bool operator==(const Settings&) const = default;
 };

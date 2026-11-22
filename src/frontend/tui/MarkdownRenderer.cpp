@@ -40,67 +40,81 @@ bool IsKeyword(std::string_view word) {
   return kKeywords.contains(word);
 }
 
+std::size_t ScanQuotedString(std::string_view line, std::size_t start) {
+  const char quote = line[start];
+  std::size_t end = start + 1;
+  while (end < line.size()) {
+    if (line[end] == '\\' && end + 1 < line.size()) {
+      end += 2;
+      continue;
+    }
+    if (line[end] == quote) {
+      return end + 1;
+    }
+    ++end;
+  }
+  return end;
+}
+
+std::size_t ScanNumberToken(std::string_view line, std::size_t start) {
+  std::size_t end = start + 1;
+  while (end < line.size() &&
+         (std::isalnum(static_cast<unsigned char>(line[end])) != 0 ||
+          line[end] == '.' || line[end] == '_')) {
+    ++end;
+  }
+  return end;
+}
+
+ThemeToken ClassifyWordToken(std::string_view word, bool followed_by_paren) {
+  if (IsKeyword(word)) {
+    return ThemeToken::kSyntaxKeyword;
+  }
+  if (followed_by_paren) {
+    return ThemeToken::kSyntaxFunction;
+  }
+  if (!word.empty() &&
+      std::isupper(static_cast<unsigned char>(word.front())) != 0) {
+    return ThemeToken::kSyntaxType;
+  }
+  return ThemeToken::kMdCodeBlock;
+}
+
 std::string HighlightCodeLine(std::string_view line, const Theme& theme) {
   std::string out;
   out.reserve(line.size() * 2);
   std::size_t i = 0;
   while (i < line.size()) {
-    // Line comments (`//` or `#`).
-    if ((line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/') ||
+    const bool line_comment =
+        (line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/') ||
         (line[i] == '#' &&
-         (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t'))) {
+         (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t'));
+    if (line_comment) {
       out += theme.Fg(ThemeToken::kSyntaxComment, line.substr(i));
       break;
     }
-    // Quoted strings.
     if (line[i] == '"' || line[i] == '\'' || line[i] == '`') {
-      const char quote = line[i];
-      std::size_t end = i + 1;
-      while (end < line.size()) {
-        if (line[end] == '\\' && end + 1 < line.size()) {
-          end += 2;
-          continue;
-        }
-        if (line[end] == quote) {
-          ++end;
-          break;
-        }
-        ++end;
-      }
+      const std::size_t end = ScanQuotedString(line, i);
       out += theme.Fg(ThemeToken::kSyntaxString, line.substr(i, end - i));
       i = end;
       continue;
     }
-    // Numeric literals.
     if (std::isdigit(static_cast<unsigned char>(line[i])) != 0 &&
         (i == 0 || !IsIdentChar(line[i - 1]))) {
-      std::size_t end = i + 1;
-      while (end < line.size() &&
-             (std::isalnum(static_cast<unsigned char>(line[end])) != 0 ||
-              line[end] == '.' || line[end] == '_')) {
-        ++end;
-      }
+      const std::size_t end = ScanNumberToken(line, i);
       out += theme.Fg(ThemeToken::kSyntaxNumber, line.substr(i, end - i));
       i = end;
       continue;
     }
-    // Identifiers / keywords.
     if (IsIdentStart(line[i])) {
       std::size_t end = i + 1;
       while (end < line.size() && IsIdentChar(line[end])) {
         ++end;
       }
       const std::string_view word = line.substr(i, end - i);
-      if (IsKeyword(word)) {
-        out += theme.Fg(ThemeToken::kSyntaxKeyword, word);
-      } else if (end < line.size() && line[end] == '(') {
-        out += theme.Fg(ThemeToken::kSyntaxFunction, word);
-      } else if (!word.empty() &&
-                 std::isupper(static_cast<unsigned char>(word.front())) != 0) {
-        out += theme.Fg(ThemeToken::kSyntaxType, word);
-      } else {
-        out += theme.Fg(ThemeToken::kMdCodeBlock, word);
-      }
+      const ThemeToken tok =
+          ClassifyWordToken(word, end < line.size() && line[end] == '(');
+      out += theme.Fg(tok, word);
       i = end;
       continue;
     }
@@ -116,35 +130,30 @@ struct ListState {
 };
 
 struct MdRenderContext {
-  int width{80};
   const Theme* theme{nullptr};
   const MarkdownRenderOptions* options{nullptr};
-
   std::vector<std::string> lines{};
+  std::vector<ListState> list_stack{};
+  std::vector<std::vector<std::string>> table_rows{};
+  std::vector<std::string> current_table_row{};
   std::string current_block{};
-  int quote_depth{0};
-  int heading_level{0};
-  bool in_code_block{false};
   std::string code_lang{};
   std::string code_buffer{};
-  std::vector<ListState> list_stack{};
-  bool pending_list_marker{false};
   std::string list_marker{};
-
-  // Inline formatting stack.
+  std::string link_url{};
+  std::string link_label{};
+  std::string current_cell{};
+  int width{80};
+  int quote_depth{0};
+  int heading_level{0};
   int bold_depth{0};
   int italic_depth{0};
   int strike_depth{0};
   int inline_code_depth{0};
+  bool in_code_block{false};
+  bool pending_list_marker{false};
   bool in_link{false};
-  std::string link_url{};
-  std::string link_label{};
-
-  // Table state.
   bool in_table{false};
-  std::vector<std::vector<std::string>> table_rows{};
-  std::vector<std::string> current_table_row{};
-  std::string current_cell{};
   bool in_table_cell{false};
 
   void EnsureBlankSeparator() {

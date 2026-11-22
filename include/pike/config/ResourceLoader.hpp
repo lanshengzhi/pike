@@ -31,28 +31,25 @@ struct KeybindingsResource {
 };
 
 struct ResourceLoaderOptions {
+  // Ordered by alignment/size to minimize struct padding.
+  std::vector<std::string> append_system_prompt{};
+  std::vector<std::string> additional_skill_paths{};
+  std::vector<std::string> additional_prompt_template_paths{};
+  std::vector<std::string> additional_theme_paths{};
   std::string cwd{};
   std::string agent_dir{};
-  // CLI trust override (`--approve`/`-a` -> true, `--no-approve`/`-na` ->
-  // false).
-  std::optional<bool> project_trust_override{};
-  bool has_ui{false};
   std::function<std::optional<ProjectTrustOption>(
       std::string_view cwd, const std::vector<ProjectTrustOption>& options)>
       trust_prompt{};
-  // Context & system prompt CLI flags.
-  bool no_context_files{false};
   std::optional<std::string> system_prompt{};
-  std::vector<std::string> append_system_prompt{};
-  // Skills CLI flags.
+  bool has_ui{false};
+  bool no_context_files{false};
   bool no_skills{false};
-  std::vector<std::string> additional_skill_paths{};
-  // Prompt Templates CLI flags.
   bool no_prompt_templates{false};
-  std::vector<std::string> additional_prompt_template_paths{};
-  // Themes CLI flags.
   bool no_themes{false};
-  std::vector<std::string> additional_theme_paths{};
+  // CLI trust override (`--approve`/`-a` -> true, `--no-approve`/`-na` ->
+  // false).
+  std::optional<bool> project_trust_override{};
 };
 
 struct ResourceSnapshot {
