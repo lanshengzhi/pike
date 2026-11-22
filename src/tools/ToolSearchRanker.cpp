@@ -226,10 +226,7 @@ IndexedDoc IndexDocument(const ToolSearchDocument& doc,
   return idx;
 }
 
-}  // namespace
-
-std::vector<std::string> TokenizeToolSearch(std::string_view text) {
-  // Split camelCase / PascalCase boundaries and non-alphanumeric separators.
+std::string NormalizeSearchText(std::string_view text) {
   std::string spaced;
   spaced.reserve(text.size() + 16);
   for (std::size_t i = 0; i < text.size(); ++i) {
@@ -260,7 +257,87 @@ std::vector<std::string> TokenizeToolSearch(std::string_view text) {
       spaced.push_back(' ');
     }
   }
+  return spaced;
+}
 
+struct ScoredMatch {
+  std::string name{};
+  double score{0.0};
+  std::size_t covered{0};
+  bool exact{false};
+  std::size_t original_index{0};
+};
+
+std::unordered_map<std::string, double> ComputeTermIdf(
+    const std::vector<std::string>& query_terms,
+    const std::vector<IndexedDoc>& indexed, double& full_name_bonus) {
+  std::unordered_map<std::string, double> idf;
+  const double n_docs = static_cast<double>(indexed.size());
+  for (const std::string& term : query_terms) {
+    std::size_t freq = 0;
+    for (const IndexedDoc& doc : indexed) {
+      if (doc.name_terms.contains(term) || doc.text_counts.contains(term) ||
+          doc.namespace_terms.contains(term)) {
+        ++freq;
+      }
+    }
+    const double df = static_cast<double>(freq);
+    const double value = std::log(1.0 + (n_docs - df + 0.5) / (df + 0.5));
+    idf.emplace(term, value);
+    full_name_bonus += value;
+  }
+  return idf;
+}
+
+std::optional<ScoredMatch> ScoreIndexedDocument(
+    const IndexedDoc& doc, const std::vector<std::string>& query_terms,
+    const std::unordered_set<std::string>& query_set,
+    const std::unordered_map<std::string, double>& idf,
+    const std::string& exact_query, double avg_len, double full_name_bonus,
+    double k1, double b) {
+  constexpr double kNameWeight = 3.0;
+  constexpr double kNamespaceWeight = 0.5;
+  const double norm =
+      k1 * (1.0 - b + (b * static_cast<double>(doc.text_length)) / avg_len);
+  double score = 0.0;
+  std::size_t covered = 0;
+  for (const std::string& term : query_terms) {
+    const auto it = doc.text_counts.find(term);
+    const double count =
+        it == doc.text_counts.end() ? 0.0 : static_cast<double>(it->second);
+    const double weight =
+        (doc.name_terms.contains(term) ? kNameWeight : 0.0) +
+        (doc.namespace_terms.contains(term) ? kNamespaceWeight : 0.0) +
+        (count > 0.0 ? (count * (k1 + 1.0)) / (count + norm) : 0.0);
+    if (weight > 0.0) {
+      ++covered;
+    }
+    score += idf.at(term) * weight;
+  }
+  if (score == 0.0) {
+    return std::nullopt;
+  }
+  if (!doc.local_name_terms.empty()) {
+    const bool all_local = std::all_of(
+        doc.local_name_terms.begin(), doc.local_name_terms.end(),
+        [&](const std::string& t) { return query_set.contains(t); });
+    if (all_local) {
+      score += full_name_bonus;
+    }
+  }
+  return ScoredMatch{
+      .name = doc.name,
+      .score = score,
+      .covered = covered,
+      .exact = IsExactNameQuery(exact_query, doc.name),
+      .original_index = doc.original_index,
+  };
+}
+
+}  // namespace
+
+std::vector<std::string> TokenizeToolSearch(std::string_view text) {
+  const std::string spaced = NormalizeSearchText(text);
   std::vector<std::string> tokens;
   std::size_t pos = 0;
   while (pos < spaced.size()) {
@@ -369,75 +446,23 @@ std::vector<ToolSearchMatch> RankToolSearch(
       total_length > 0.0 ? total_length / static_cast<double>(indexed.size())
                          : 1.0;
 
-  std::unordered_map<std::string, double> idf;
   double full_name_bonus = 0.0;
-  const double n_docs = static_cast<double>(indexed.size());
-  for (const std::string& term : query_terms) {
-    std::size_t freq = 0;
-    for (const IndexedDoc& doc : indexed) {
-      if (doc.name_terms.contains(term) || doc.text_counts.contains(term) ||
-          doc.namespace_terms.contains(term)) {
-        ++freq;
-      }
-    }
-    const double df = static_cast<double>(freq);
-    const double value = std::log(1.0 + (n_docs - df + 0.5) / (df + 0.5));
-    idf.emplace(term, value);
-    full_name_bonus += value;
-  }
-
-  constexpr double kNameWeight = 3.0;
-  constexpr double kNamespaceWeight = 0.5;
+  const std::unordered_map<std::string, double> idf =
+      ComputeTermIdf(query_terms, indexed, full_name_bonus);
   const std::string exact_query = NormalizeExactName(query);
 
-  struct Scored {
-    std::string name{};
-    double score{0.0};
-    std::size_t covered{0};
-    bool exact{false};
-    std::size_t original_index{0};
-  };
-  std::vector<Scored> matches;
+  std::vector<ScoredMatch> matches;
   for (const IndexedDoc& doc : indexed) {
-    const double norm =
-        k1 * (1.0 - b + (b * static_cast<double>(doc.text_length)) / avg_len);
-    double score = 0.0;
-    std::size_t covered = 0;
-    for (const std::string& term : query_terms) {
-      const auto it = doc.text_counts.find(term);
-      const double count =
-          it == doc.text_counts.end() ? 0.0 : static_cast<double>(it->second);
-      const double weight =
-          (doc.name_terms.contains(term) ? kNameWeight : 0.0) +
-          (doc.namespace_terms.contains(term) ? kNamespaceWeight : 0.0) +
-          (count > 0.0 ? (count * (k1 + 1.0)) / (count + norm) : 0.0);
-      if (weight > 0.0) {
-        ++covered;
-      }
-      score += idf[term] * weight;
+    if (auto scored =
+            ScoreIndexedDocument(doc, query_terms, query_set, idf, exact_query,
+                                 avg_len, full_name_bonus, k1, b);
+        scored.has_value()) {
+      matches.push_back(std::move(*scored));
     }
-    if (score == 0.0) {
-      continue;
-    }
-    if (!doc.local_name_terms.empty()) {
-      const bool all_local = std::all_of(
-          doc.local_name_terms.begin(), doc.local_name_terms.end(),
-          [&](const std::string& t) { return query_set.contains(t); });
-      if (all_local) {
-        score += full_name_bonus;
-      }
-    }
-    matches.push_back(Scored{
-        .name = doc.name,
-        .score = score,
-        .covered = covered,
-        .exact = IsExactNameQuery(exact_query, doc.name),
-        .original_index = doc.original_index,
-    });
   }
 
   std::stable_sort(matches.begin(), matches.end(),
-                   [](const Scored& a, const Scored& b_item) {
+                   [](const ScoredMatch& a, const ScoredMatch& b_item) {
                      if (a.exact != b_item.exact) {
                        return a.exact > b_item.exact;
                      }

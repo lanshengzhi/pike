@@ -58,108 +58,108 @@ struct McpHttpClient::Impl {
 
   // ---- transport seam (what the peer cannot know) ----
 
-  [[nodiscard]] McpOperation StartPostWithAuthRetry(
-      std::string body, std::chrono::milliseconds timeout, bool with_session,
-      bool with_protocol_version, PostCallback on_complete) {
-    struct AuthPostState : std::enable_shared_from_this<AuthPostState> {
-      Impl* impl{nullptr};
-      std::shared_ptr<bool> alive{};
-      std::string body{};
-      std::chrono::milliseconds timeout{};
-      bool with_session{false};
-      bool with_protocol_version{false};
-      bool auth_retried{false};
-      bool done{false};
-      McpOperation active{};
-      PostCallback on_complete{};
+  struct AuthPostState : std::enable_shared_from_this<AuthPostState> {
+    Impl* impl{nullptr};
+    std::shared_ptr<bool> alive{};
+    std::string body{};
+    std::chrono::milliseconds timeout{};
+    bool with_session{false};
+    bool with_protocol_version{false};
+    bool auth_retried{false};
+    bool done{false};
+    McpOperation active{};
+    PostCallback on_complete{};
 
-      void Finish(McpResult<pike::HttpResponse> result) {
-        if (done) {
-          return;
-        }
-        done = true;
-        active = {};
-        PostCallback cb = std::move(on_complete);
-        if (cb) {
-          cb(std::move(result));
-        }
+    void Finish(McpResult<pike::HttpResponse> result) {
+      if (done) {
+        return;
       }
-
-      void RunAttempt() {
-        if (!*alive || done) {
-          return;
-        }
-        auto self = shared_from_this();
-        if (impl->oauth_session != nullptr) {
-          active = impl->oauth_session->StartPrepareBearerHeader(
-              [self](McpResult<std::string> header) {
-                if (!*self->alive || self->done) {
-                  return;
-                }
-                if (!header.has_value()) {
-                  self->Finish(std::unexpected(std::move(header.error())));
-                  return;
-                }
-                self->SendPost(*header);
-              });
-        } else {
-          SendPost({});
-        }
+      done = true;
+      active = {};
+      PostCallback cb = std::move(on_complete);
+      if (cb) {
+        cb(std::move(result));
       }
+    }
 
-      void SendPost(std::string_view authorization_header) {
-        if (!*alive || done) {
-          return;
-        }
-        auto self = shared_from_this();
-        active = impl->StartPost(
-            body, timeout, with_session, with_protocol_version,
-            authorization_header, [self](Result<pike::HttpResponse> response) {
+    void RunAttempt() {
+      if (!*alive || done) {
+        return;
+      }
+      auto self = shared_from_this();
+      if (impl->oauth_session != nullptr) {
+        active = impl->oauth_session->StartPrepareBearerHeader(
+            [self](McpResult<std::string> header) {
               if (!*self->alive || self->done) {
                 return;
               }
-              if (!response.has_value()) {
-                self->Finish(std::unexpected(
-                    self->impl->MapTransportError(response.error())));
+              if (!header.has_value()) {
+                self->Finish(std::unexpected(std::move(header.error())));
                 return;
               }
-              if (response->http_status == 401 ||
-                  response->http_status == 403) {
-                if (self->impl->oauth_session == nullptr) {
-                  self->Finish(std::unexpected(self->impl->peer.Error(
-                      McpErrorKind::kAuthRequired,
-                      "MCP server requires OAuth authorization but no OAuth "
-                      "endpoints are configured")));
-                  return;
-                }
-                if (self->auth_retried) {
-                  self->Finish(std::unexpected(
-                      self->impl->oauth_session->AuthRequiredError(
-                          "MCP server rejected the access token after "
-                          "re-authentication")));
-                  return;
-                }
-                self->auth_retried = true;
-                self->active =
-                    self->impl->oauth_session->StartRecoverFromUnauthorized(
-                        [self](McpResult<void> recovered) {
-                          if (!*self->alive || self->done) {
-                            return;
-                          }
-                          if (!recovered.has_value()) {
-                            self->Finish(
-                                std::unexpected(std::move(recovered.error())));
-                            return;
-                          }
-                          self->RunAttempt();
-                        });
-                return;
-              }
-              self->Finish(std::move(*response));
+              self->SendPost(*header);
             });
+      } else {
+        SendPost({});
       }
-    };
+    }
 
+    void HandleUnauthorized() {
+      if (impl->oauth_session == nullptr) {
+        Finish(std::unexpected(
+            impl->peer.Error(McpErrorKind::kAuthRequired,
+                             "MCP server requires OAuth authorization but no "
+                             "OAuth endpoints are configured")));
+        return;
+      }
+      if (auth_retried) {
+        Finish(std::unexpected(impl->oauth_session->AuthRequiredError(
+            "MCP server rejected the access token after re-authentication")));
+        return;
+      }
+      auth_retried = true;
+      auto self = shared_from_this();
+      active = impl->oauth_session->StartRecoverFromUnauthorized(
+          [self](McpResult<void> recovered) {
+            if (!*self->alive || self->done) {
+              return;
+            }
+            if (!recovered.has_value()) {
+              self->Finish(std::unexpected(std::move(recovered.error())));
+              return;
+            }
+            self->RunAttempt();
+          });
+    }
+
+    void SendPost(std::string_view authorization_header) {
+      if (!*alive || done) {
+        return;
+      }
+      auto self = shared_from_this();
+      active = impl->StartPost(
+          body, timeout, with_session, with_protocol_version,
+          authorization_header, [self](Result<pike::HttpResponse> response) {
+            if (!*self->alive || self->done) {
+              return;
+            }
+            if (!response.has_value()) {
+              self->Finish(std::unexpected(
+                  self->impl->MapTransportError(response.error())));
+              return;
+            }
+            if (response->http_status == 401 || response->http_status == 403) {
+              self->HandleUnauthorized();
+              return;
+            }
+            self->Finish(std::move(*response));
+          });
+    }
+  };
+
+  [[nodiscard]] McpOperation StartPostWithAuthRetry(
+      std::string body, std::chrono::milliseconds timeout, bool with_session,
+      bool with_protocol_version, PostCallback on_complete) {
     auto state = std::make_shared<AuthPostState>();
     state->impl = this;
     state->alive = alive;
@@ -581,6 +581,94 @@ struct McpHttpClient::Impl {
     session_id.clear();
   }
 
+  struct StartState : std::enable_shared_from_this<StartState> {
+    Impl* impl{nullptr};
+    std::shared_ptr<bool> alive{};
+    pike::OpId op{0};
+    StartCallback on_complete{};
+    McpOperation active{};
+    bool done{false};
+
+    void Finish(McpResult<void> result) {
+      if (done) {
+        return;
+      }
+      done = true;
+      active = {};
+      StartCallback cb = std::move(on_complete);
+      if (cb) {
+        cb(std::move(result));
+      }
+      if (*alive) {
+        impl->loop.Complete(op);
+      }
+    }
+
+    void RunHandshake() {
+      auto self = shared_from_this();
+      active = impl->peer.StartInitializeHandshake(
+          impl->MakeExchange(), impl->MakeNotify(),
+          impl->config.initialize_timeout, [self](McpResult<void> handshake) {
+            if (!*self->alive || self->done) {
+              return;
+            }
+            if (!handshake.has_value()) {
+              McpProtocolError error = std::move(handshake.error());
+              self->impl->FailClient(error);
+              self->Finish(std::unexpected(std::move(error)));
+              return;
+            }
+            self->impl->peer.MarkRunning();
+            self->active = self->impl->peer.StartDiscoverTools(
+                self->impl->MakeExchange(), self->impl->config.request_timeout,
+                [self](McpResult<void> discovered) {
+                  if (!*self->alive || self->done) {
+                    return;
+                  }
+                  if (!discovered.has_value()) {
+                    McpProtocolError error = std::move(discovered.error());
+                    self->impl->FailClient(error);
+                    self->Finish(std::unexpected(std::move(error)));
+                    return;
+                  }
+                  self->Finish({});
+                });
+          });
+    }
+  };
+
+  McpResult<void> ValidateStartConfig(
+      const McpHttpServerConfig& server_config) {
+    if (peer.Running()) {
+      return std::unexpected(peer.Error(McpErrorKind::kProtocolError,
+                                        "MCP client is already started"));
+    }
+    if (!IsPortableMcpServerName(server_config.name)) {
+      return std::unexpected(
+          peer.Error(McpErrorKind::kProtocolError,
+                     "MCP server name '" + server_config.name +
+                         "' must match [A-Za-z0-9_-]{1,64}"));
+    }
+    if (server_config.url.empty() ||
+        (!server_config.url.starts_with("http://") &&
+         !server_config.url.starts_with("https://"))) {
+      return std::unexpected(
+          peer.Error(McpErrorKind::kProtocolError,
+                     "MCP HTTP server '" + server_config.name +
+                         "' needs an http:// or https:// url"));
+    }
+    auto valid_timeouts = ValidateMcpTimeouts(server_config.initialize_timeout,
+                                              server_config.request_timeout);
+    if (!valid_timeouts.has_value()) {
+      return std::unexpected(std::move(valid_timeouts.error()));
+    }
+    if (server_config.max_response_bytes == 0) {
+      return std::unexpected(peer.Error(McpErrorKind::kProtocolError,
+                                        "max_response_bytes must be positive"));
+    }
+    return {};
+  }
+
   [[nodiscard]] McpOperation Start(McpHttpServerConfig server_config,
                                    StartCallback on_complete) {
     const pike::OpId op = loop.CreateOp();
@@ -593,33 +681,8 @@ struct McpHttpClient::Impl {
       return McpOperation{.op = op};
     };
 
-    if (peer.Running()) {
-      return finish_now(std::unexpected(peer.Error(
-          McpErrorKind::kProtocolError, "MCP client is already started")));
-    }
-    if (!IsPortableMcpServerName(server_config.name)) {
-      return finish_now(
-          std::unexpected(peer.Error(McpErrorKind::kProtocolError,
-                                     "MCP server name '" + server_config.name +
-                                         "' must match [A-Za-z0-9_-]{1,64}")));
-    }
-    if (server_config.url.empty() ||
-        (!server_config.url.starts_with("http://") &&
-         !server_config.url.starts_with("https://"))) {
-      return finish_now(std::unexpected(
-          peer.Error(McpErrorKind::kProtocolError,
-                     "MCP HTTP server '" + server_config.name +
-                         "' needs an http:// or https:// url")));
-    }
-    auto valid_timeouts = ValidateMcpTimeouts(server_config.initialize_timeout,
-                                              server_config.request_timeout);
-    if (!valid_timeouts.has_value()) {
-      return finish_now(std::unexpected(std::move(valid_timeouts.error())));
-    }
-    if (server_config.max_response_bytes == 0) {
-      return finish_now(
-          std::unexpected(peer.Error(McpErrorKind::kProtocolError,
-                                     "max_response_bytes must be positive")));
+    if (auto valid = ValidateStartConfig(server_config); !valid.has_value()) {
+      return finish_now(std::unexpected(std::move(valid.error())));
     }
 
     config = std::move(server_config);
@@ -627,63 +690,6 @@ struct McpHttpClient::Impl {
     session_id.clear();
     oauth_session.reset();
     initialized = false;
-
-    struct StartState : std::enable_shared_from_this<StartState> {
-      Impl* impl{nullptr};
-      std::shared_ptr<bool> alive{};
-      pike::OpId op{0};
-      StartCallback on_complete{};
-      McpOperation active{};
-      bool done{false};
-
-      void Finish(McpResult<void> result) {
-        if (done) {
-          return;
-        }
-        done = true;
-        active = {};
-        StartCallback cb = std::move(on_complete);
-        if (cb) {
-          cb(std::move(result));
-        }
-        if (*alive) {
-          impl->loop.Complete(op);
-        }
-      }
-
-      void RunHandshake() {
-        auto self = shared_from_this();
-        active = impl->peer.StartInitializeHandshake(
-            impl->MakeExchange(), impl->MakeNotify(),
-            impl->config.initialize_timeout, [self](McpResult<void> handshake) {
-              if (!*self->alive || self->done) {
-                return;
-              }
-              if (!handshake.has_value()) {
-                McpProtocolError error = std::move(handshake.error());
-                self->impl->FailClient(error);
-                self->Finish(std::unexpected(std::move(error)));
-                return;
-              }
-              self->impl->peer.MarkRunning();
-              self->active = self->impl->peer.StartDiscoverTools(
-                  self->impl->MakeExchange(),
-                  self->impl->config.request_timeout,
-                  [self](McpResult<void> discovered) {
-                    if (!*self->alive || self->done) {
-                      return;
-                    }
-                    if (!discovered.has_value()) {
-                      McpProtocolError error = std::move(discovered.error());
-                      self->impl->FailClient(error);
-                      self->Finish(std::unexpected(std::move(error)));
-                      return;
-                    }
-                    self->Finish({});
-                  });
-            });
-      }
-    };
 
     auto state = std::make_shared<StartState>();
     state->impl = this;

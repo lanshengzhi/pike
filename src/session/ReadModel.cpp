@@ -91,6 +91,131 @@ void AppendRecord(ReadModelBase& base, std::string record_id,
   });
 }
 
+void ApplyRecordAppendedPatch(ReadModelBase& next,
+                              const RecordAppended& value) {
+  next.active_cursor = value.record_id;
+  AppendRecord(next, value.record_id, value.parent_id, value.record);
+  if (std::holds_alternative<CompactionBoundaryRecord>(value.record)) {
+    next.recovery.phase = RecoveryPhase::kIdle;
+    next.recovery.retry_remaining_ms = 0;
+    next.recovery.error_code.clear();
+    ++next.recovery.compaction_count;
+  }
+}
+
+void ApplyToolOutputDeltaPatch(ReadModelBase& next,
+                               const ToolOutputDelta& value) {
+  ActiveToolExecution* tool = FindActiveTool(next, value.tool_call_id);
+  if (tool == nullptr) {
+    return;
+  }
+  if (value.stream == ReadToolStream::kStdout) {
+    AppendTail(tool->stdout_tail, value.text);
+  } else {
+    AppendTail(tool->stderr_tail, value.text);
+  }
+}
+
+void ApplyToolPhaseChangedPatch(ReadModelBase& next,
+                                const ToolPhaseChanged& value) {
+  if (ActiveToolExecution* tool = FindActiveTool(next, value.tool_call_id);
+      tool != nullptr) {
+    tool->running = value.running;
+  }
+}
+
+void ApplySettingsChangedPatch(ReadModelBase& next,
+                               const SessionSettingsChanged& value) {
+  if (value.provider.has_value()) {
+    next.provider = *value.provider;
+  }
+  if (value.model.has_value()) {
+    next.model = *value.model;
+  }
+  if (value.thinking_level.has_value()) {
+    next.thinking_level = *value.thinking_level;
+  }
+  if (value.steering_mode.has_value()) {
+    next.steering_mode = *value.steering_mode;
+  }
+  if (value.follow_up_mode.has_value()) {
+    next.follow_up_mode = *value.follow_up_mode;
+  }
+  if (value.auto_compaction_enabled.has_value()) {
+    next.auto_compaction_enabled = *value.auto_compaction_enabled;
+  }
+  if (value.auto_retry_enabled.has_value()) {
+    next.auto_retry_enabled = *value.auto_retry_enabled;
+  }
+}
+
+void ApplyRunFinishedPatch(ReadModelBase& next, const RunFinished& value) {
+  next.status = SessionStatus::kIdle;
+  next.streaming_text.clear();
+  next.streaming_reasoning.clear();
+  next.active_tools.clear();
+  next.interrupt_requested = false;
+  next.recovery.phase = RecoveryPhase::kIdle;
+  next.recovery.retry_remaining_ms = 0;
+  next.last_outcome = value.outcome;
+  if (value.outcome == RunOutcome::kError) {
+    next.last_error_code = value.error_code;
+    next.last_error_message = value.error_message;
+    next.recovery.error_code = value.error_code;
+  } else {
+    next.last_error_code.clear();
+    next.last_error_message.clear();
+    next.recovery.error_code.clear();
+  }
+}
+
+void ApplySessionReplacedPatch(ReadModelBase& next,
+                               const SessionReplaced& value) {
+  next.session_id = value.session_id;
+  next.session_timestamp = value.session_timestamp;
+  next.session_file = value.session_file;
+  next.session_dir = value.session_dir;
+  next.cwd = value.cwd;
+  next.parent_session = value.parent_session;
+  next.session_name = value.session_name;
+  next.provider = value.provider;
+  next.model = value.model;
+  next.thinking_level = value.thinking_level;
+  next.persisted = value.persisted;
+  next.status = SessionStatus::kIdle;
+  next.active_cursor = value.active_cursor;
+  next.lineage = value.lineage;
+  next.records = value.records;
+  next.labels = value.labels;
+  next.prompt.clear();
+  next.streaming_text.clear();
+  next.streaming_reasoning.clear();
+  next.active_tools.clear();
+  next.recovery = ReadRecoveryState{};
+  next.queued_prompts.clear();
+  next.interrupt_requested = false;
+  next.last_outcome = RunOutcome::kCompleted;
+  next.last_error_code.clear();
+  next.last_error_message.clear();
+  next.forked_editor_text = value.forked_editor_text;
+}
+
+void ApplyRecoveryRetryCountdownPatch(ReadModelBase& next,
+                                      const RecoveryRetryCountdown& value) {
+  if (next.recovery.phase == RecoveryPhase::kRetryScheduled) {
+    next.recovery.retry_attempt = value.attempt;
+    next.recovery.retry_remaining_ms = value.remaining_ms;
+  }
+}
+
+void ApplyResourcesReloadedPatch(ReadModelBase& next,
+                                 const ResourcesReloaded& value) {
+  next.resources = value.resources;
+  if (value.thinking_level.has_value()) {
+    next.thinking_level = *value.thinking_level;
+  }
+}
+
 }  // namespace
 
 void ApplyReadModelPatchInPlace(ReadModelBase& next,
@@ -117,33 +242,14 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
         } else if constexpr (std::is_same_v<T, AssistantReasoningDelta>) {
           next.streaming_reasoning += value.text;
         } else if constexpr (std::is_same_v<T, RecordAppended>) {
-          next.active_cursor = value.record_id;
-          AppendRecord(next, value.record_id, value.parent_id, value.record);
-          if (std::holds_alternative<CompactionBoundaryRecord>(value.record)) {
-            next.recovery.phase = RecoveryPhase::kIdle;
-            next.recovery.retry_remaining_ms = 0;
-            next.recovery.error_code.clear();
-            ++next.recovery.compaction_count;
-          }
+          ApplyRecordAppendedPatch(next, value);
         } else if constexpr (std::is_same_v<T, ToolStarted>) {
           RemoveActiveTool(next, value.tool.tool_call_id);
           next.active_tools.push_back(value.tool);
         } else if constexpr (std::is_same_v<T, ToolOutputDelta>) {
-          if (ActiveToolExecution* tool =
-                  FindActiveTool(next, value.tool_call_id);
-              tool != nullptr) {
-            if (value.stream == ReadToolStream::kStdout) {
-              AppendTail(tool->stdout_tail, value.text);
-            } else {
-              AppendTail(tool->stderr_tail, value.text);
-            }
-          }
+          ApplyToolOutputDeltaPatch(next, value);
         } else if constexpr (std::is_same_v<T, ToolPhaseChanged>) {
-          if (ActiveToolExecution* tool =
-                  FindActiveTool(next, value.tool_call_id);
-              tool != nullptr) {
-            tool->running = value.running;
-          }
+          ApplyToolPhaseChangedPatch(next, value);
         } else if constexpr (std::is_same_v<T, ToolCompleted>) {
           RemoveActiveTool(next, value.tool_call_id);
           next.active_cursor = value.record_id;
@@ -164,10 +270,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           next.streaming_text.clear();
           next.streaming_reasoning.clear();
         } else if constexpr (std::is_same_v<T, RecoveryRetryCountdown>) {
-          if (next.recovery.phase == RecoveryPhase::kRetryScheduled) {
-            next.recovery.retry_attempt = value.attempt;
-            next.recovery.retry_remaining_ms = value.remaining_ms;
-          }
+          ApplyRecoveryRetryCountdownPatch(next, value);
         } else if constexpr (std::is_same_v<T, RecoveryRetryStarted>) {
           next.recovery.phase = RecoveryPhase::kIdle;
           next.recovery.retry_remaining_ms = 0;
@@ -180,80 +283,15 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           next.recovery.retry_remaining_ms = 0;
           next.recovery.error_code.clear();
         } else if constexpr (std::is_same_v<T, SessionSettingsChanged>) {
-          if (value.provider.has_value()) {
-            next.provider = *value.provider;
-          }
-          if (value.model.has_value()) {
-            next.model = *value.model;
-          }
-          if (value.thinking_level.has_value()) {
-            next.thinking_level = *value.thinking_level;
-          }
-          if (value.steering_mode.has_value()) {
-            next.steering_mode = *value.steering_mode;
-          }
-          if (value.follow_up_mode.has_value()) {
-            next.follow_up_mode = *value.follow_up_mode;
-          }
-          if (value.auto_compaction_enabled.has_value()) {
-            next.auto_compaction_enabled = *value.auto_compaction_enabled;
-          }
-          if (value.auto_retry_enabled.has_value()) {
-            next.auto_retry_enabled = *value.auto_retry_enabled;
-          }
+          ApplySettingsChangedPatch(next, value);
         } else if constexpr (std::is_same_v<T, RunFinished>) {
-          next.status = SessionStatus::kIdle;
-          next.streaming_text.clear();
-          next.streaming_reasoning.clear();
-          next.active_tools.clear();
-          next.interrupt_requested = false;
-          next.recovery.phase = RecoveryPhase::kIdle;
-          next.recovery.retry_remaining_ms = 0;
-          next.last_outcome = value.outcome;
-          if (value.outcome == RunOutcome::kError) {
-            next.last_error_code = value.error_code;
-            next.last_error_message = value.error_message;
-            next.recovery.error_code = value.error_code;
-          } else {
-            next.last_error_code.clear();
-            next.last_error_message.clear();
-            next.recovery.error_code.clear();
-          }
+          ApplyRunFinishedPatch(next, value);
         } else if constexpr (std::is_same_v<T, SessionReplaced>) {
-          next.session_id = value.session_id;
-          next.session_timestamp = value.session_timestamp;
-          next.session_file = value.session_file;
-          next.session_dir = value.session_dir;
-          next.cwd = value.cwd;
-          next.parent_session = value.parent_session;
-          next.session_name = value.session_name;
-          next.provider = value.provider;
-          next.model = value.model;
-          next.thinking_level = value.thinking_level;
-          next.persisted = value.persisted;
-          next.status = SessionStatus::kIdle;
-          next.active_cursor = value.active_cursor;
-          next.lineage = value.lineage;
-          next.records = value.records;
-          next.labels = value.labels;
-          next.prompt.clear();
-          next.streaming_text.clear();
-          next.streaming_reasoning.clear();
-          next.active_tools.clear();
-          next.recovery = ReadRecoveryState{};
-          next.queued_prompts.clear();
-          next.interrupt_requested = false;
-          next.last_outcome = RunOutcome::kCompleted;
-          next.last_error_code.clear();
-          next.last_error_message.clear();
-          next.forked_editor_text = value.forked_editor_text;
+          ApplySessionReplacedPatch(next, value);
         } else if constexpr (std::is_same_v<T, SessionExported>) {
           next.last_export_path = value.output_path;
         } else if constexpr (std::is_same_v<T, ResourcesReloaded>) {
-          next.resources = value.resources;
-          if (value.thinking_level.has_value()) {
-            next.thinking_level = *value.thinking_level;
-          }
+          ApplyResourcesReloadedPatch(next, value);
         } else if constexpr (std::is_same_v<T, McpStateUpdated>) {
           next.mcp_servers = value.servers;
           next.last_mcp_status = value.status_message;

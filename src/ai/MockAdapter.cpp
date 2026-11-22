@@ -150,6 +150,75 @@ std::string_view CaptureRoleName(MessageRole role) {
   return "user";
 }
 
+CaptureMessage BuildCaptureMessage(const ModelMessage& message) {
+  CaptureMessage wire{
+      .role = std::string{CaptureRoleName(message.role)},
+      .content = message.content,
+      .tool_use_id = message.tool_use_id,
+      .tool_call_id = message.tool_call_id,
+  };
+  wire.tool_calls.reserve(message.tool_calls.size());
+  for (const ToolCallRef& call : message.tool_calls) {
+    wire.tool_calls.push_back(CaptureToolCall{
+        .id = call.id, .name = call.name, .arguments = call.arguments});
+  }
+  wire.content_blocks.reserve(message.content_blocks.size());
+  for (const ContentBlock& block : message.content_blocks) {
+    std::visit(
+        [&wire](const auto& item) {
+          using T = std::decay_t<decltype(item)>;
+          if constexpr (std::is_same_v<T, TextBlock>) {
+            CaptureContentBlock entry{.type = "text", .text = item.text};
+            if (!item.signature.empty()) {
+              entry.signature = item.signature;
+            }
+            wire.content_blocks.push_back(std::move(entry));
+          } else if constexpr (std::is_same_v<T, ImageBlock>) {
+            wire.content_blocks.push_back(CaptureContentBlock{
+                .type = "image",
+                .mime_type = item.mime_type,
+                .data = item.data,
+            });
+          } else {
+            static_assert(kAlwaysFalse<T>, "unhandled content block");
+          }
+        },
+        block);
+  }
+  wire.blocks.reserve(message.blocks.size());
+  for (const AssistantBlock& block : message.blocks) {
+    std::visit(
+        [&wire](const auto& item) {
+          using T = std::decay_t<decltype(item)>;
+          if constexpr (std::is_same_v<T, TextBlock>) {
+            CaptureAssistantBlock entry{.type = "text", .text = item.text};
+            if (!item.signature.empty()) {
+              entry.signature = item.signature;
+            }
+            wire.blocks.push_back(std::move(entry));
+          } else if constexpr (std::is_same_v<T, ThinkingBlock>) {
+            CaptureAssistantBlock entry{.type = "thinking",
+                                        .thinking = item.thinking};
+            if (!item.signature.empty()) {
+              entry.signature = item.signature;
+            }
+            wire.blocks.push_back(std::move(entry));
+          } else if constexpr (std::is_same_v<T, ToolUseBlock>) {
+            wire.blocks.push_back(CaptureAssistantBlock{
+                .type = "tool_use",
+                .id = item.id,
+                .name = item.name,
+                .input_json = item.input_json,
+            });
+          } else {
+            static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+          }
+        },
+        block);
+  }
+  return wire;
+}
+
 Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
                                  const InferenceRequest& request) {
   CaptureRequest capture;
@@ -166,72 +235,7 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
   }
   capture.messages.reserve(request.messages.size());
   for (const ModelMessage& message : request.messages) {
-    CaptureMessage wire{
-        .role = std::string{CaptureRoleName(message.role)},
-        .content = message.content,
-        .tool_use_id = message.tool_use_id,
-        .tool_call_id = message.tool_call_id,
-    };
-    wire.tool_calls.reserve(message.tool_calls.size());
-    for (const ToolCallRef& call : message.tool_calls) {
-      wire.tool_calls.push_back(CaptureToolCall{
-          .id = call.id, .name = call.name, .arguments = call.arguments});
-    }
-    wire.content_blocks.reserve(message.content_blocks.size());
-    for (const ContentBlock& block : message.content_blocks) {
-      std::visit(
-          [&wire](const auto& item) {
-            using T = std::decay_t<decltype(item)>;
-            if constexpr (std::is_same_v<T, TextBlock>) {
-              CaptureContentBlock entry{.type = "text", .text = item.text};
-              if (!item.signature.empty()) {
-                entry.signature = item.signature;
-              }
-              wire.content_blocks.push_back(std::move(entry));
-            } else if constexpr (std::is_same_v<T, ImageBlock>) {
-              wire.content_blocks.push_back(CaptureContentBlock{
-                  .type = "image",
-                  .mime_type = item.mime_type,
-                  .data = item.data,
-              });
-            } else {
-              static_assert(kAlwaysFalse<T>, "unhandled content block");
-            }
-          },
-          block);
-    }
-    wire.blocks.reserve(message.blocks.size());
-    for (const AssistantBlock& block : message.blocks) {
-      std::visit(
-          [&wire](const auto& item) {
-            using T = std::decay_t<decltype(item)>;
-            if constexpr (std::is_same_v<T, TextBlock>) {
-              CaptureAssistantBlock entry{.type = "text", .text = item.text};
-              if (!item.signature.empty()) {
-                entry.signature = item.signature;
-              }
-              wire.blocks.push_back(std::move(entry));
-            } else if constexpr (std::is_same_v<T, ThinkingBlock>) {
-              CaptureAssistantBlock entry{.type = "thinking",
-                                          .thinking = item.thinking};
-              if (!item.signature.empty()) {
-                entry.signature = item.signature;
-              }
-              wire.blocks.push_back(std::move(entry));
-            } else if constexpr (std::is_same_v<T, ToolUseBlock>) {
-              wire.blocks.push_back(CaptureAssistantBlock{
-                  .type = "tool_use",
-                  .id = item.id,
-                  .name = item.name,
-                  .input_json = item.input_json,
-              });
-            } else {
-              static_assert(kAlwaysFalse<T>, "unhandled assistant block");
-            }
-          },
-          block);
-    }
-    capture.messages.push_back(std::move(wire));
+    capture.messages.push_back(BuildCaptureMessage(message));
   }
 
   std::string text;
@@ -387,6 +391,88 @@ Result<void> MockAdapter::StreamOne(const MockTurn& turn,
 
 namespace {
 
+void ParseMockModalities(const glz::generic::object_t& obj, ModelInfo& info) {
+  const auto it = obj.find("input_modalities");
+  if (it == obj.end() || !it->second.is_array()) {
+    return;
+  }
+  info.input_modalities.clear();
+  for (const glz::generic& mod : it->second.get_array()) {
+    if (!mod.is_string()) continue;
+    if (const auto parsed_mod = ParseInputModality(mod.get<std::string>());
+        parsed_mod.has_value()) {
+      info.input_modalities.push_back(*parsed_mod);
+    }
+  }
+  if (info.input_modalities.empty()) {
+    info.input_modalities.push_back(InputModality::kText);
+  }
+}
+
+void ParseMockReasoningLevels(const glz::generic::object_t& obj,
+                              ModelInfo& info) {
+  if (auto it = obj.find("reasoning_levels");
+      it != obj.end() && it->second.is_array()) {
+    for (const glz::generic& lvl : it->second.get_array()) {
+      if (!lvl.is_string()) continue;
+      const auto parsed_lvl = ParseThinkingLevel(lvl.get<std::string>());
+      if (!parsed_lvl.has_value() || *parsed_lvl == ThinkingLevel::kOff) {
+        continue;
+      }
+      info.reasoning_levels.push_back(*parsed_lvl);
+      if (static_cast<std::uint8_t>(*parsed_lvl) >
+          static_cast<std::uint8_t>(info.thinking.max_level)) {
+        info.thinking.max_level = *parsed_lvl;
+      }
+    }
+  }
+  if (auto it = obj.find("reasoning");
+      it != obj.end() && it->second.is_boolean() && it->second.get<bool>() &&
+      info.reasoning_levels.empty()) {
+    info.reasoning_levels = {ThinkingLevel::kMinimal, ThinkingLevel::kLow,
+                             ThinkingLevel::kMedium,  ThinkingLevel::kHigh,
+                             ThinkingLevel::kXHigh,   ThinkingLevel::kMax};
+    info.thinking.max_level = ThinkingLevel::kMax;
+  }
+}
+
+std::optional<ModelInfo> ParseSingleMockModel(const glz::generic& item) {
+  if (!item.is_object()) {
+    return std::nullopt;
+  }
+  const auto& obj = item.get_object();
+  ModelInfo info;
+  if (auto it = obj.find("id"); it != obj.end() && it->second.is_string()) {
+    info.id = it->second.get<std::string>();
+  }
+  if (info.id.empty()) {
+    return std::nullopt;
+  }
+  if (auto it = obj.find("name"); it != obj.end() && it->second.is_string()) {
+    info.name = it->second.get<std::string>();
+  } else {
+    info.name = info.id;
+  }
+  if (auto it = obj.find("provider");
+      it != obj.end() && it->second.is_string()) {
+    info.provider = it->second.get<std::string>();
+  } else {
+    info.provider = "mock";
+  }
+  if (auto it = obj.find("context_window");
+      it != obj.end() && it->second.is_number()) {
+    info.context_window = static_cast<std::int64_t>(it->second.get<double>());
+  }
+  if (auto it = obj.find("max_output_tokens");
+      it != obj.end() && it->second.is_number()) {
+    info.max_output_tokens =
+        static_cast<std::int64_t>(it->second.get<double>());
+  }
+  ParseMockModalities(obj, info);
+  ParseMockReasoningLevels(obj, info);
+  return info;
+}
+
 Result<std::vector<ModelInfo>> ParseMockModelsFromEnv() {
   const char* raw = std::getenv("PIKE_MOCK_MODELS");
   if (raw == nullptr || raw[0] == '\0') {
@@ -405,78 +491,9 @@ Result<std::vector<ModelInfo>> ParseMockModelsFromEnv() {
   }
   std::vector<ModelInfo> out;
   for (const glz::generic& item : parsed.get_array()) {
-    if (!item.is_object()) {
-      continue;
+    if (auto model = ParseSingleMockModel(item); model.has_value()) {
+      out.push_back(std::move(*model));
     }
-    const auto& obj = item.get_object();
-    ModelInfo info;
-    if (auto it = obj.find("id"); it != obj.end() && it->second.is_string()) {
-      info.id = it->second.get<std::string>();
-    }
-    if (info.id.empty()) {
-      continue;
-    }
-    if (auto it = obj.find("name"); it != obj.end() && it->second.is_string()) {
-      info.name = it->second.get<std::string>();
-    } else {
-      info.name = info.id;
-    }
-    if (auto it = obj.find("provider");
-        it != obj.end() && it->second.is_string()) {
-      info.provider = it->second.get<std::string>();
-    } else {
-      info.provider = "mock";
-    }
-    if (auto it = obj.find("context_window");
-        it != obj.end() && it->second.is_number()) {
-      info.context_window = static_cast<std::int64_t>(it->second.get<double>());
-    }
-    if (auto it = obj.find("max_output_tokens");
-        it != obj.end() && it->second.is_number()) {
-      info.max_output_tokens =
-          static_cast<std::int64_t>(it->second.get<double>());
-    }
-    if (auto it = obj.find("input_modalities");
-        it != obj.end() && it->second.is_array()) {
-      info.input_modalities.clear();
-      for (const glz::generic& mod : it->second.get_array()) {
-        if (mod.is_string()) {
-          if (const auto parsed_mod =
-                  ParseInputModality(mod.get<std::string>());
-              parsed_mod.has_value()) {
-            info.input_modalities.push_back(*parsed_mod);
-          }
-        }
-      }
-      if (info.input_modalities.empty()) {
-        info.input_modalities.push_back(InputModality::kText);
-      }
-    }
-    if (auto it = obj.find("reasoning_levels");
-        it != obj.end() && it->second.is_array()) {
-      for (const glz::generic& lvl : it->second.get_array()) {
-        if (lvl.is_string()) {
-          if (const auto parsed_lvl =
-                  ParseThinkingLevel(lvl.get<std::string>());
-              parsed_lvl.has_value() && *parsed_lvl != ThinkingLevel::kOff) {
-            info.reasoning_levels.push_back(*parsed_lvl);
-            if (static_cast<std::uint8_t>(*parsed_lvl) >
-                static_cast<std::uint8_t>(info.thinking.max_level)) {
-              info.thinking.max_level = *parsed_lvl;
-            }
-          }
-        }
-      }
-    }
-    if (auto it = obj.find("reasoning");
-        it != obj.end() && it->second.is_boolean() && it->second.get<bool>() &&
-        info.reasoning_levels.empty()) {
-      info.reasoning_levels = {ThinkingLevel::kMinimal, ThinkingLevel::kLow,
-                               ThinkingLevel::kMedium,  ThinkingLevel::kHigh,
-                               ThinkingLevel::kXHigh,   ThinkingLevel::kMax};
-      info.thinking.max_level = ThinkingLevel::kMax;
-    }
-    out.push_back(std::move(info));
   }
   return out;
 }

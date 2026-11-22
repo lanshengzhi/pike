@@ -354,10 +354,10 @@ TokenUsage DecodeUsage(const ChunkUsage& raw) {
     // cache_write).
     bool prompt_includes_cache = true;
     if (split_cache_fields_only && (cache_read > 0 || cache_write > 0)) {
-      if (prompt < cache_read + cache_write) {
-        prompt_includes_cache = false;
-      } else if (wire_total.has_value() &&
-                 *wire_total == prompt + output + cache_read + cache_write) {
+      const bool total_excludes_cache =
+          wire_total.has_value() &&
+          *wire_total == prompt + output + cache_read + cache_write;
+      if (prompt < cache_read + cache_write || total_excludes_cache) {
         prompt_includes_cache = false;
       }
     }
@@ -475,6 +475,119 @@ void OpenAiStreamDecoder::FlushPendingReasoningDetails() {
   }
 }
 
+namespace {
+
+const std::string* FirstNonEmptyOpt(
+    std::initializer_list<const std::optional<std::string>*> candidates) {
+  for (const std::optional<std::string>* opt : candidates) {
+    if (opt->has_value() && !(*opt)->empty()) {
+      return &(**opt);
+    }
+  }
+  return nullptr;
+}
+
+void AppendOptField(std::optional<std::string>& dst,
+                    const std::optional<std::string>& src,
+                    bool skip_empty = false) {
+  if (!src.has_value() || (skip_empty && src->empty())) {
+    return;
+  }
+  if (!dst.has_value()) {
+    dst.emplace();
+  }
+  *dst += *src;
+}
+
+template <typename PendingList>
+void MergeWireReasoningDetails(const std::vector<WireReasoningDetail>& details,
+                               PendingList& pending) {
+  for (const WireReasoningDetail& detail : details) {
+    if (!detail.type.has_value()) {
+      continue;
+    }
+    const std::string& type = *detail.type;
+    if (type == "reasoning.text" &&
+        (detail.text.has_value() || detail.signature.has_value())) {
+      if (!pending.empty() && pending.back().type == "reasoning.text") {
+        auto& last = pending.back();
+        AppendOptField(last.text, detail.text);
+        AppendOptField(last.signature, detail.signature, /*skip_empty=*/true);
+        MergeReasoningDetailCommon(last, detail);
+      } else {
+        pending.push_back({
+            .type = type,
+            .id = detail.id,
+            .format = detail.format,
+            .index = detail.index,
+            .text = detail.text.value_or(std::string{}),
+            .signature = detail.signature,
+        });
+      }
+    } else if (type == "reasoning.summary" && detail.summary.has_value()) {
+      if (!pending.empty() && pending.back().type == "reasoning.summary") {
+        auto& last = pending.back();
+        AppendOptField(last.summary, detail.summary);
+        MergeReasoningDetailCommon(last, detail);
+      } else {
+        pending.push_back({
+            .type = type,
+            .id = detail.id,
+            .format = detail.format,
+            .index = detail.index,
+            .summary = detail.summary,
+        });
+      }
+    } else if (type == "reasoning.encrypted" && detail.data.has_value()) {
+      pending.push_back({
+          .type = type,
+          .id = detail.id,
+          .format = detail.format,
+          .index = detail.index,
+          .data = detail.data,
+      });
+    }
+  }
+}
+
+template <typename ReasoningVec, typename ToolCallVec, typename FlushFn,
+          typename EmitFn>
+void ApplyChunkDelta(const ChunkDelta& delta,
+                     bool& emitted_direct_thinking_signature,
+                     ReasoningVec& pending_reasoning_details,
+                     ToolCallVec& pending_tool_calls, FlushFn&& flush_reasoning,
+                     EmitFn&& emit) {
+  if (const auto* r =
+          FirstNonEmptyOpt({&delta.reasoning_content, &delta.reasoning,
+                            &delta.reasoning_text})) {
+    emit(ReasoningDelta{.text = *r});
+  }
+  if (const auto* sig =
+          FirstNonEmptyOpt({&delta.reasoning_signature,
+                            &delta.thinking_signature, &delta.signature})) {
+    emitted_direct_thinking_signature = true;
+    emit(ThinkingSignature{.signature = *sig});
+  }
+  if (delta.reasoning_details.has_value()) {
+    MergeWireReasoningDetails(*delta.reasoning_details,
+                              pending_reasoning_details);
+  }
+  if (delta.content.has_value()) {
+    flush_reasoning();
+    emit(TextDelta{.text = *delta.content});
+  }
+  if (delta.text_signature.has_value() && !delta.text_signature->empty()) {
+    flush_reasoning();
+    emit(TextSignature{.signature = *delta.text_signature});
+  }
+  if (delta.tool_calls.has_value()) {
+    flush_reasoning();
+    ApplyToolCallDeltas(*delta.tool_calls, pending_tool_calls, emit);
+  }
+}
+
+}  // namespace
+
 Result<void> OpenAiStreamDecoder::FeedSseEvent(const SseParser::Event& event) {
   if (event.data.empty()) {
     return Ok();
@@ -500,124 +613,22 @@ Result<void> OpenAiStreamDecoder::FeedSseEvent(const SseParser::Event& event) {
   }
 
   const auto emit = [this](const StreamEvent& ev) { Emit(ev); };
+  const auto flush_reasoning = [this]() { FlushPendingReasoningDetails(); };
   bool emitted_usage = false;
   if (body.choices) {
     for (const auto& choice : *body.choices) {
       if (choice.delta) {
-        const ChunkDelta& delta = *choice.delta;
-        // Process reasoning fields before content/tool calls so thinking blocks
-        // and their signatures stay grouped ahead of answer blocks.
-        if (delta.reasoning_content.has_value() &&
-            !delta.reasoning_content->empty()) {
-          Emit(ReasoningDelta{.text = *delta.reasoning_content});
-        } else if (delta.reasoning.has_value() && !delta.reasoning->empty()) {
-          Emit(ReasoningDelta{.text = *delta.reasoning});
-        } else if (delta.reasoning_text.has_value() &&
-                   !delta.reasoning_text->empty()) {
-          Emit(ReasoningDelta{.text = *delta.reasoning_text});
-        }
-        if (delta.reasoning_signature.has_value() &&
-            !delta.reasoning_signature->empty()) {
-          emitted_direct_thinking_signature_ = true;
-          Emit(ThinkingSignature{.signature = *delta.reasoning_signature});
-        } else if (delta.thinking_signature.has_value() &&
-                   !delta.thinking_signature->empty()) {
-          emitted_direct_thinking_signature_ = true;
-          Emit(ThinkingSignature{.signature = *delta.thinking_signature});
-        } else if (delta.signature.has_value() && !delta.signature->empty()) {
-          emitted_direct_thinking_signature_ = true;
-          Emit(ThinkingSignature{.signature = *delta.signature});
-        }
-        if (delta.reasoning_details.has_value()) {
-          for (const WireReasoningDetail& detail : *delta.reasoning_details) {
-            if (!detail.type.has_value()) {
-              continue;
-            }
-            const std::string& type = *detail.type;
-            if (type == "reasoning.text" &&
-                (detail.text.has_value() || detail.signature.has_value())) {
-              if (!pending_reasoning_details_.empty() &&
-                  pending_reasoning_details_.back().type == "reasoning.text") {
-                auto& last = pending_reasoning_details_.back();
-                if (detail.text.has_value()) {
-                  if (!last.text.has_value()) {
-                    last.text.emplace();
-                  }
-                  *last.text += *detail.text;
-                }
-                if (detail.signature.has_value() &&
-                    !detail.signature->empty()) {
-                  if (!last.signature.has_value()) {
-                    last.signature.emplace();
-                  }
-                  *last.signature += *detail.signature;
-                }
-                MergeReasoningDetailCommon(last, detail);
-              } else {
-                pending_reasoning_details_.push_back(PendingReasoningDetail{
-                    .type = type,
-                    .id = detail.id,
-                    .format = detail.format,
-                    .index = detail.index,
-                    .text = detail.text.value_or(std::string{}),
-                    .signature = detail.signature,
-                });
-              }
-            } else if (type == "reasoning.summary" &&
-                       detail.summary.has_value()) {
-              if (!pending_reasoning_details_.empty() &&
-                  pending_reasoning_details_.back().type ==
-                      "reasoning.summary") {
-                auto& last = pending_reasoning_details_.back();
-                if (!last.summary.has_value()) {
-                  last.summary.emplace();
-                }
-                *last.summary += *detail.summary;
-                MergeReasoningDetailCommon(last, detail);
-              } else {
-                pending_reasoning_details_.push_back(PendingReasoningDetail{
-                    .type = type,
-                    .id = detail.id,
-                    .format = detail.format,
-                    .index = detail.index,
-                    .summary = detail.summary,
-                });
-              }
-            } else if (type == "reasoning.encrypted" &&
-                       detail.data.has_value()) {
-              pending_reasoning_details_.push_back(PendingReasoningDetail{
-                  .type = type,
-                  .id = detail.id,
-                  .format = detail.format,
-                  .index = detail.index,
-                  .data = detail.data,
-              });
-            }
-          }
-        }
-        if (delta.content.has_value()) {
-          FlushPendingReasoningDetails();
-          Emit(TextDelta{.text = *delta.content});
-        }
-        if (delta.text_signature.has_value() &&
-            !delta.text_signature->empty()) {
-          FlushPendingReasoningDetails();
-          Emit(TextSignature{.signature = *delta.text_signature});
-        }
-        if (delta.tool_calls.has_value()) {
-          FlushPendingReasoningDetails();
-          ApplyToolCallDeltas(*delta.tool_calls, pending_tool_calls_, emit);
-        }
+        ApplyChunkDelta(*choice.delta, emitted_direct_thinking_signature_,
+                        pending_reasoning_details_, pending_tool_calls_,
+                        flush_reasoning, emit);
       }
       if (!body.usage.has_value() && choice.usage.has_value()) {
         Emit(DecodeUsage(*choice.usage));
         emitted_usage = true;
       }
-      if (const std::optional<std::string>& finish_reason =
-              choice.finish_reason;
-          finish_reason.has_value()) {
+      if (choice.finish_reason.has_value()) {
         PIKE_ASSIGN_OR_RETURN(FinishReason reason,
-                              MapFinishReason(*finish_reason));
+                              MapFinishReason(*choice.finish_reason));
         FlushPendingReasoningDetails();
         PIKE_TRY(FlushPendingToolCalls(pending_tool_calls_, emit));
         Emit(StreamFinished{.reason = reason});

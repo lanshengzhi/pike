@@ -522,62 +522,23 @@ struct SessionCoordinator::Impl::PromptRun
     }
   }
 
-  void OnStreamComplete(pike::Result<void> status) {
-    if (finished) {
-      return;
+  bool TryStartQueuedPrompts(PromptDelivery delivery) {
+    const std::vector<QueuedPrompt> queued = host.TakeQueuedPrompts(delivery);
+    if (queued.empty()) {
+      return false;
     }
-    if (status.has_value()) {
-      retries_used = 0;
-      if (const pike::Status committed = CommitAssistantTurn(streamed);
-          !committed.has_value()) {
-        Finish(std::unexpected(committed.error()));
-        return;
+    for (const QueuedPrompt& item : queued) {
+      if (const pike::Status st = InjectQueued(item); !st.has_value()) {
+        Finish(std::unexpected(st.error()));
+        return true;
       }
-
-      if (streamed.tool_calls.empty()) {
-        if (const std::vector<QueuedPrompt> queued =
-                host.TakeQueuedPrompts(PromptDelivery::kSteer);
-            !queued.empty()) {
-          for (const QueuedPrompt& item : queued) {
-            if (const pike::Status st = InjectQueued(item); !st.has_value()) {
-              Finish(std::unexpected(st.error()));
-              return;
-            }
-          }
-          ++turn;
-          EnqueueStep([self = shared_from_this()]() { self->BeginTurn(); });
-          return;
-        }
-        if (const std::vector<QueuedPrompt> queued =
-                host.TakeQueuedPrompts(PromptDelivery::kFollowUp);
-            !queued.empty()) {
-          for (const QueuedPrompt& item : queued) {
-            if (const pike::Status st = InjectQueued(item); !st.has_value()) {
-              Finish(std::unexpected(st.error()));
-              return;
-            }
-          }
-          ++turn;
-          EnqueueStep([self = shared_from_this()]() { self->BeginTurn(); });
-          return;
-        }
-        if (const pike::Status st = CommitPrompt(); !st.has_value()) {
-          Finish(std::unexpected(st.error()));
-          return;
-        }
-        const pike::ai::FinishReason fr = streamed.finish_reason;
-        streamed.Reset();
-        Finish(fr);
-        return;
-      }
-
-      std::vector<pike::ai::ToolCall> calls = std::move(streamed.tool_calls);
-      streamed.Reset();
-      StartToolBatch(calls);
-      return;
     }
+    ++turn;
+    EnqueueStep([self = shared_from_this()]() { self->BeginTurn(); });
+    return true;
+  }
 
-    const pike::Error error = std::move(status.error());
+  void HandleStreamFailure(const pike::Error& error) {
     const RecoveryDecision decision = DecideRecovery(error);
 
     if (decision.action == RecoveryAction::kRetry) {
@@ -614,6 +575,42 @@ struct SessionCoordinator::Impl::PromptRun
     }
 
     Finish(std::unexpected(error));
+  }
+
+  void OnStreamComplete(pike::Result<void> status) {
+    if (finished) {
+      return;
+    }
+    if (!status.has_value()) {
+      HandleStreamFailure(status.error());
+      return;
+    }
+
+    retries_used = 0;
+    if (const pike::Status committed = CommitAssistantTurn(streamed);
+        !committed.has_value()) {
+      Finish(std::unexpected(committed.error()));
+      return;
+    }
+
+    if (streamed.tool_calls.empty()) {
+      if (TryStartQueuedPrompts(PromptDelivery::kSteer) ||
+          TryStartQueuedPrompts(PromptDelivery::kFollowUp)) {
+        return;
+      }
+      if (const pike::Status st = CommitPrompt(); !st.has_value()) {
+        Finish(std::unexpected(st.error()));
+        return;
+      }
+      const pike::ai::FinishReason fr = streamed.finish_reason;
+      streamed.Reset();
+      Finish(fr);
+      return;
+    }
+
+    std::vector<pike::ai::ToolCall> calls = std::move(streamed.tool_calls);
+    streamed.Reset();
+    StartToolBatch(calls);
   }
 
   void StartRetryBackoff(const RecoveryDecision& decision,

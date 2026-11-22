@@ -210,6 +210,100 @@ Result<std::vector<std::string>> BuildPrintPrompts(
   return std::move(built.prompts);
 }
 
+namespace {
+
+struct PrintRunView {
+  std::string final_text{};
+  pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
+  pike::session::RunOutcome outcome{pike::session::RunOutcome::kCompleted};
+  std::string error_code{};
+  std::string outcome_detail{};
+  bool finished{false};
+};
+
+void ApplyPrintPatch(const pike::session::ReadModelPatch& patch,
+                     PrintRunView& current, pike::OpId run_done_op,
+                     pike::EventLoop& loop) {
+  std::visit(
+      [&current, run_done_op, &loop](const auto& payload) {
+        using T = std::decay_t<decltype(payload)>;
+        if constexpr (std::is_same_v<T, pike::session::PromptAdmitted>) {
+          current = PrintRunView{};
+        } else if constexpr (std::is_same_v<T, pike::session::RecordAppended>) {
+          if (const auto* assistant =
+                  std::get_if<pike::session::AssistantTurnRecord>(
+                      &payload.record)) {
+            current.final_text = assistant->text;
+          }
+        } else if constexpr (std::is_same_v<T, pike::session::RunFinished>) {
+          current.finish_reason = payload.finish_reason;
+          current.outcome = payload.outcome;
+          current.error_code = payload.error_code;
+          current.outcome_detail = payload.error_message;
+          current.finished = true;
+          if (run_done_op != 0) {
+            loop.Complete(run_done_op);
+          }
+        } else if constexpr (
+            std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
+            std::is_same_v<T, pike::session::AssistantTextDelta> ||
+            std::is_same_v<T, pike::session::AssistantReasoningDelta> ||
+            std::is_same_v<T, pike::session::ToolStarted> ||
+            std::is_same_v<T, pike::session::ToolOutputDelta> ||
+            std::is_same_v<T, pike::session::ToolPhaseChanged> ||
+            std::is_same_v<T, pike::session::ToolCompleted> ||
+            std::is_same_v<T, pike::session::BranchSwitched> ||
+            std::is_same_v<T, pike::session::InterruptRequested> ||
+            std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
+            std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
+            std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
+            std::is_same_v<T, pike::session::CompactionStarted> ||
+            std::is_same_v<T, pike::session::CompactionFinished> ||
+            std::is_same_v<T, pike::session::SessionSettingsChanged> ||
+            std::is_same_v<T, pike::session::SessionReplaced> ||
+            std::is_same_v<T, pike::session::SessionExported> ||
+            std::is_same_v<T, pike::session::ResourcesReloaded> ||
+            std::is_same_v<T, pike::session::McpStateUpdated> ||
+            std::is_same_v<T, pike::session::SessionClosed>) {
+          // Handled by JsonEventProjector (when json_mode) or irrelevant
+          // to the final print outcome.
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled read model patch");
+        }
+      },
+      patch.payload);
+}
+
+bool ReportPrintRunOutcome(const PrintRunView& current, bool json_mode,
+                           pike::frontend::FrontendRuntime& runtime) {
+  if (!current.finished) {
+    WriteStderr("Error[Internal]: prompt run finished without RunFinished");
+    return false;
+  }
+  if (current.outcome == pike::session::RunOutcome::kAborted) {
+    if (!json_mode) {
+      WriteStderr(current.outcome_detail.empty()
+                      ? std::string{"Request aborted"}
+                      : current.outcome_detail);
+    }
+    return false;
+  }
+  if (current.outcome == pike::session::RunOutcome::kError) {
+    if (!json_mode) {
+      if (const auto err = runtime.Session().LastRunError(); err.has_value()) {
+        WriteStderr(pike::FormatError(*err));
+      } else {
+        WriteStderr("Error[" + current.error_code +
+                    "]: " + current.outcome_detail);
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 int RunPrintMode(const PrintOptions& options) {
   ::setenv("AI_AGENT", "pike", 1);
   ::setenv("PIKE_CODING_AGENT", "true", 1);
@@ -252,18 +346,7 @@ int RunPrintMode(const PrintOptions& options) {
   }
 
   // Print Mode observes the single Read Model stream (ADR-0004).
-  // In text mode it ignores deltas and prints only the final committed
-  // AssistantTurnRecord text; in JSON mode it projects every ReadModel patch
-  // through JsonEventProjector into strict LF-delimited pi JSONL events.
-  struct RunView {
-    std::string final_text{};
-    pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
-    pike::session::RunOutcome outcome{pike::session::RunOutcome::kCompleted};
-    std::string error_code{};
-    std::string outcome_detail{};
-    bool finished{false};
-  };
-  RunView current;
+  PrintRunView current;
   pike::OpId run_done_op{0};
   [[maybe_unused]] auto stream = (*runtime)->Session().Subscribe(
       0, [&current, &run_done_op, &loop = (*runtime)->Loop(), json_mode,
@@ -273,65 +356,15 @@ int RunPrintMode(const PrintOptions& options) {
             WriteStdoutLine(line);
           }
         }
-        const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
-        if (patch == nullptr) {
-          return;
+        if (const auto* patch =
+                std::get_if<pike::session::ReadModelPatch>(&event)) {
+          ApplyPrintPatch(*patch, current, run_done_op, loop);
         }
-        std::visit(
-            [&current, &run_done_op, &loop](const auto& payload) {
-              using T = std::decay_t<decltype(payload)>;
-              if constexpr (std::is_same_v<T, pike::session::PromptAdmitted>) {
-                current = RunView{};
-              } else if constexpr (std::is_same_v<
-                                       T, pike::session::RecordAppended>) {
-                if (const auto* assistant =
-                        std::get_if<pike::session::AssistantTurnRecord>(
-                            &payload.record)) {
-                  current.final_text = assistant->text;
-                }
-              } else if constexpr (std::is_same_v<T,
-                                                  pike::session::RunFinished>) {
-                current.finish_reason = payload.finish_reason;
-                current.outcome = payload.outcome;
-                current.error_code = payload.error_code;
-                current.outcome_detail = payload.error_message;
-                current.finished = true;
-                if (run_done_op != 0) {
-                  loop.Complete(run_done_op);
-                }
-              } else if constexpr (
-                  std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
-                  std::is_same_v<T, pike::session::AssistantTextDelta> ||
-                  std::is_same_v<T, pike::session::AssistantReasoningDelta> ||
-                  std::is_same_v<T, pike::session::ToolStarted> ||
-                  std::is_same_v<T, pike::session::ToolOutputDelta> ||
-                  std::is_same_v<T, pike::session::ToolPhaseChanged> ||
-                  std::is_same_v<T, pike::session::ToolCompleted> ||
-                  std::is_same_v<T, pike::session::BranchSwitched> ||
-                  std::is_same_v<T, pike::session::InterruptRequested> ||
-                  std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
-                  std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
-                  std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
-                  std::is_same_v<T, pike::session::CompactionStarted> ||
-                  std::is_same_v<T, pike::session::CompactionFinished> ||
-                  std::is_same_v<T, pike::session::SessionSettingsChanged> ||
-                  std::is_same_v<T, pike::session::SessionReplaced> ||
-                  std::is_same_v<T, pike::session::SessionExported> ||
-                  std::is_same_v<T, pike::session::ResourcesReloaded> ||
-                  std::is_same_v<T, pike::session::McpStateUpdated> ||
-                  std::is_same_v<T, pike::session::SessionClosed>) {
-                // Handled by JsonEventProjector (when json_mode) or irrelevant
-                // to the final print outcome.
-              } else {
-                static_assert(kAlwaysFalse<T>, "unhandled read model patch");
-              }
-            },
-            patch->payload);
       });
 
-  RunView final_view;
+  PrintRunView final_view;
   for (std::size_t i = 0; i < options.prompts.size(); ++i) {
-    current = RunView{};
+    current = PrintRunView{};
     run_done_op = (*runtime)->Loop().CreateOp();
     pike::session::SubmitPrompt cmd{.prompt = options.prompts[i]};
     if (i == 0 && !options.initial_images.empty()) {
@@ -354,28 +387,7 @@ int RunPrintMode(const PrintOptions& options) {
       }
     }
     run_done_op = 0;
-    if (!current.finished) {
-      WriteStderr("Error[Internal]: prompt run finished without RunFinished");
-      return 1;
-    }
-    if (current.outcome == pike::session::RunOutcome::kAborted) {
-      if (!json_mode) {
-        WriteStderr(current.outcome_detail.empty()
-                        ? std::string{"Request aborted"}
-                        : current.outcome_detail);
-      }
-      return 1;
-    }
-    if (current.outcome == pike::session::RunOutcome::kError) {
-      if (!json_mode) {
-        if (const auto err = (*runtime)->Session().LastRunError();
-            err.has_value()) {
-          WriteStderr(pike::FormatError(*err));
-        } else {
-          WriteStderr("Error[" + current.error_code +
-                      "]: " + current.outcome_detail);
-        }
-      }
+    if (!ReportPrintRunOutcome(current, json_mode, **runtime)) {
       return 1;
     }
     final_view = current;

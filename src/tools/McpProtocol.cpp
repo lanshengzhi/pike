@@ -647,6 +647,85 @@ McpResult<McpToolsPage> ParseToolsListResult(std::string_view result_json) {
   return page;
 }
 
+namespace {
+
+void AppendResultText(McpCallResult& result, std::string text, bool& first) {
+  if (!first) {
+    result.content_text.push_back('\n');
+  }
+  result.content_text += text;
+  result.content_blocks.push_back(pike::ai::TextBlock{.text = std::move(text)});
+  first = false;
+}
+
+void ParseResourceContentBlock(const glz::generic& block, McpCallResult& result,
+                               bool& first) {
+  const auto* res = FindField(block, "resource");
+  if (res == nullptr || !res->is_object()) {
+    return;
+  }
+  const auto* text = FindField(*res, "text");
+  if (text != nullptr && text->is_string()) {
+    AppendResultText(result, text->get<std::string>(), first);
+    return;
+  }
+  const auto* blob = FindField(*res, "blob");
+  const auto* mime = FindField(*res, "mimeType");
+  if (blob != nullptr && blob->is_string() && mime != nullptr &&
+      mime->is_string() && mime->get<std::string>().starts_with("image/")) {
+    result.content_blocks.push_back(pike::ai::ImageBlock{
+        .data = blob->get<std::string>(),
+        .mime_type = mime->get<std::string>(),
+    });
+  }
+}
+
+McpResult<void> ParseCallContentBlock(const glz::generic& block,
+                                      McpCallResult& result, bool& first) {
+  if (!block.is_object()) {
+    return std::unexpected(
+        ProtocolError("tools/call content block must be an object"));
+  }
+  const auto* type = FindField(block, "type");
+  if (type == nullptr || !type->is_string()) {
+    return std::unexpected(
+        ProtocolError("tools/call content block is missing \"type\""));
+  }
+  const std::string block_type = type->get<std::string>();
+  if (block_type == "text") {
+    const auto* text = FindField(block, "text");
+    if (text == nullptr) {
+      return std::unexpected(
+          ProtocolError("tools/call text block is missing \"text\""));
+    }
+    auto parsed = NodeAsString(*text, "tools/call text");
+    if (!parsed.has_value()) {
+      return std::unexpected(parsed.error());
+    }
+    AppendResultText(result, std::move(*parsed), first);
+    return {};
+  }
+  if (block_type == "image") {
+    const auto* data = FindField(block, "data");
+    const auto* mime = FindField(block, "mimeType");
+    if (data != nullptr && data->is_string() && mime != nullptr &&
+        mime->is_string() && !data->get<std::string>().empty() &&
+        !mime->get<std::string>().empty()) {
+      result.content_blocks.push_back(pike::ai::ImageBlock{
+          .data = data->get<std::string>(),
+          .mime_type = mime->get<std::string>(),
+      });
+    }
+    return {};
+  }
+  if (block_type == "resource") {
+    ParseResourceContentBlock(block, result, first);
+  }
+  return {};
+}
+
+}  // namespace
+
 McpResult<McpCallResult> ParseCallToolResult(std::string_view result_json) {
   glz::generic doc{};
   if (const auto ec = glz::read<kJsonOpts>(doc, result_json); ec) {
@@ -674,70 +753,9 @@ McpResult<McpCallResult> ParseCallToolResult(std::string_view result_json) {
     }
     bool first = true;
     for (const glz::generic& block : content->get_array()) {
-      if (!block.is_object()) {
-        return std::unexpected(
-            ProtocolError("tools/call content block must be an object"));
-      }
-      const auto* type = FindField(block, "type");
-      if (type == nullptr || !type->is_string()) {
-        return std::unexpected(
-            ProtocolError("tools/call content block is missing \"type\""));
-      }
-      const std::string block_type = type->get<std::string>();
-      if (block_type == "text") {
-        const auto* text = FindField(block, "text");
-        if (text == nullptr) {
-          return std::unexpected(
-              ProtocolError("tools/call text block is missing \"text\""));
-        }
-        auto parsed = NodeAsString(*text, "tools/call text");
-        if (!parsed.has_value()) {
-          return std::unexpected(parsed.error());
-        }
-        if (!first) {
-          result.content_text.push_back('\n');
-        }
-        result.content_text += *parsed;
-        result.content_blocks.push_back(
-            pike::ai::TextBlock{.text = std::move(*parsed)});
-        first = false;
-      } else if (block_type == "image") {
-        const auto* data = FindField(block, "data");
-        const auto* mime = FindField(block, "mimeType");
-        if (data != nullptr && data->is_string() && mime != nullptr &&
-            mime->is_string() && !data->get<std::string>().empty() &&
-            !mime->get<std::string>().empty()) {
-          result.content_blocks.push_back(pike::ai::ImageBlock{
-              .data = data->get<std::string>(),
-              .mime_type = mime->get<std::string>(),
-          });
-        }
-      } else if (block_type == "resource") {
-        const auto* res = FindField(block, "resource");
-        if (res != nullptr && res->is_object()) {
-          const auto* text = FindField(*res, "text");
-          if (text != nullptr && text->is_string()) {
-            std::string t = text->get<std::string>();
-            if (!first) {
-              result.content_text.push_back('\n');
-            }
-            result.content_text += t;
-            result.content_blocks.push_back(
-                pike::ai::TextBlock{.text = std::move(t)});
-            first = false;
-          } else {
-            const auto* blob = FindField(*res, "blob");
-            const auto* mime = FindField(*res, "mimeType");
-            if (blob != nullptr && blob->is_string() && mime != nullptr &&
-                mime->is_string() &&
-                mime->get<std::string>().starts_with("image/")) {
-              result.content_blocks.push_back(pike::ai::ImageBlock{
-                  .data = blob->get<std::string>(),
-                  .mime_type = mime->get<std::string>(),
-              });
-            }
-          }
-        }
+      auto parsed_block = ParseCallContentBlock(block, result, first);
+      if (!parsed_block.has_value()) {
+        return std::unexpected(parsed_block.error());
       }
     }
   }

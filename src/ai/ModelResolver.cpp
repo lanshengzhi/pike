@@ -147,6 +147,26 @@ std::vector<const ModelInfo*> FuzzySubstringMatches(
   return out;
 }
 
+bool MatchBracketClass(std::string_view spec, char tc) {
+  bool negate = false;
+  std::size_t idx = 0;
+  if (idx < spec.size() && (spec[idx] == '!' || spec[idx] == '^')) {
+    negate = true;
+    ++idx;
+  }
+  bool matched = false;
+  while (idx < spec.size()) {
+    if (idx + 2 < spec.size() && spec[idx + 1] == '-') {
+      matched = matched || (tc >= spec[idx] && tc <= spec[idx + 2]);
+      idx += 3;
+    } else {
+      matched = matched || (tc == spec[idx]);
+      ++idx;
+    }
+  }
+  return negate ? !matched : matched;
+}
+
 // Simple case-insensitive glob matcher supporting `*`, `?`, and `[abc]`.
 bool GlobMatchImpl(std::string_view pattern, std::size_t pi,
                    std::string_view text, std::size_t ti) {
@@ -175,33 +195,10 @@ bool GlobMatchImpl(std::string_view pattern, std::size_t pi,
       continue;
     }
     if (pc == '[') {
-      const std::size_t close = pattern.find(']', pi + 1);
-      if (close != std::string_view::npos) {
-        bool negate = false;
-        std::size_t idx = pi + 1;
-        if (idx < close && (pattern[idx] == '!' || pattern[idx] == '^')) {
-          negate = true;
-          ++idx;
-        }
-        bool matched = false;
-        const char tc = text[ti];
-        while (idx < close) {
-          if (idx + 2 < close && pattern[idx + 1] == '-') {
-            if (tc >= pattern[idx] && tc <= pattern[idx + 2]) {
-              matched = true;
-            }
-            idx += 3;
-          } else {
-            if (tc == pattern[idx]) {
-              matched = true;
-            }
-            ++idx;
-          }
-        }
-        if (negate) {
-          matched = !matched;
-        }
-        if (!matched) {
+      if (const std::size_t close = pattern.find(']', pi + 1);
+          close != std::string_view::npos) {
+        if (!MatchBracketClass(pattern.substr(pi + 1, close - pi - 1),
+                               text[ti])) {
           return false;
         }
         pi = close + 1;
@@ -237,6 +234,41 @@ struct RefMatch {
   std::string warning{};
 };
 
+const ModelInfo* MatchWithinProvider(const SplitProvider& split,
+                                     std::span<const ModelInfo> models,
+                                     const std::vector<const ModelInfo*>& raw,
+                                     bool fuzzy) {
+  std::vector<const ModelInfo*> provider_models;
+  for (const ModelInfo& m : models) {
+    if (m.provider == split.provider) {
+      provider_models.push_back(&m);
+    }
+  }
+  const std::string lower_model_text = ToLowerAscii(split.model_text);
+  for (const ModelInfo* m : provider_models) {
+    if (ToLowerAscii(m->id) == lower_model_text) {
+      return m;
+    }
+  }
+  for (const ModelInfo* m : raw) {
+    if (m->provider == split.provider) {
+      return m;
+    }
+  }
+  if (!fuzzy) {
+    return nullptr;
+  }
+  std::vector<const ModelInfo*> sub;
+  for (const ModelInfo* m : provider_models) {
+    if (ToLowerAscii(m->id).find(lower_model_text) != std::string::npos ||
+        (!m->name.empty() &&
+         ToLowerAscii(m->name).find(lower_model_text) != std::string::npos)) {
+      sub.push_back(m);
+    }
+  }
+  return BestFuzzyMatch(sub);
+}
+
 RefMatch MatchDirectReference(std::string_view text,
                               std::span<const ModelInfo> models, bool fuzzy) {
   const std::string lower_text = ToLowerAscii(text);
@@ -247,46 +279,14 @@ RefMatch MatchDirectReference(std::string_view text,
     }
   }
 
-  const auto split = SplitProviderPrefix(text, models);
-  const ModelInfo* named = nullptr;
-  if (split.has_value()) {
-    std::vector<const ModelInfo*> provider_models;
-    for (const ModelInfo& m : models) {
-      if (m.provider == split->provider) {
-        provider_models.push_back(&m);
-      }
-    }
-    const std::string lower_model_text = ToLowerAscii(split->model_text);
-    for (const ModelInfo* m : provider_models) {
-      if (ToLowerAscii(m->id) == lower_model_text) {
-        named = m;
-        break;
-      }
-    }
-    if (named == nullptr) {
-      for (const ModelInfo* m : raw) {
-        if (m->provider == split->provider) {
-          named = m;
-          break;
-        }
-      }
-    }
-    if (named == nullptr && fuzzy) {
-      std::vector<const ModelInfo*> sub;
-      for (const ModelInfo* m : provider_models) {
-        if (ToLowerAscii(m->id).find(lower_model_text) != std::string::npos ||
-            (!m->name.empty() && ToLowerAscii(m->name).find(lower_model_text) !=
-                                     std::string::npos)) {
-          sub.push_back(m);
-        }
-      }
-      named = BestFuzzyMatch(sub);
+  if (const auto split = SplitProviderPrefix(text, models); split.has_value()) {
+    if (const ModelInfo* named =
+            MatchWithinProvider(*split, models, raw, fuzzy);
+        named != nullptr) {
+      return RefMatch{.status = RefStatus::kResolved, .candidates = {named}};
     }
   }
 
-  if (named != nullptr) {
-    return RefMatch{.status = RefStatus::kResolved, .candidates = {named}};
-  }
   if (!raw.empty()) {
     std::set<std::string> providers;
     for (const ModelInfo* m : raw) {
@@ -450,21 +450,55 @@ CliModelResolution ResolveCliModel(
   return out;
 }
 
+namespace {
+
+void AddScopedModelUnique(ModelScopeResolution& out, const ModelInfo& m,
+                          std::optional<ThinkingLevel> thinking) {
+  const std::string key = QualifiedModelKey(m);
+  for (const ScopedModel& existing : out.scoped_models) {
+    if (QualifiedModelKey(existing.model) == key) {
+      return;
+    }
+  }
+  out.scoped_models.push_back(
+      ScopedModel{.model = m, .thinking_level = thinking});
+}
+
+void ResolveGlobScopePattern(std::string_view pattern,
+                             std::span<const ModelInfo> models,
+                             ModelScopeResolution& out) {
+  const auto thinking = SplitThinkingSuffix(pattern);
+  const std::string_view glob = thinking.has_value() ? thinking->base : pattern;
+  const std::optional<ThinkingLevel> level =
+      thinking.has_value() ? std::optional<ThinkingLevel>{thinking->level}
+                           : std::nullopt;
+  const RefMatch exact = MatchDirectReference(glob, models, /*fuzzy=*/false);
+  std::vector<const ModelInfo*> matches;
+  if (exact.status == RefStatus::kResolved ||
+      exact.status == RefStatus::kAmbiguous) {
+    matches = exact.candidates;
+  } else {
+    for (const ModelInfo& m : models) {
+      if (GlobMatchNoCase(QualifiedModelKey(m), glob) ||
+          GlobMatchNoCase(m.id, glob)) {
+        matches.push_back(&m);
+      }
+    }
+  }
+  if (matches.empty()) {
+    out.warnings.push_back(
+        std::format("No models match pattern \"{}\"", pattern));
+  }
+  for (const ModelInfo* m : matches) {
+    AddScopedModelUnique(out, *m, level);
+  }
+}
+
+}  // namespace
+
 ModelScopeResolution ResolveModelScope(std::span<const std::string> patterns,
                                        std::span<const ModelInfo> models) {
   ModelScopeResolution out;
-  auto add_model = [&](const ModelInfo& m,
-                       std::optional<ThinkingLevel> thinking) {
-    const std::string key = QualifiedModelKey(m);
-    for (const ScopedModel& existing : out.scoped_models) {
-      if (QualifiedModelKey(existing.model) == key) {
-        return;
-      }
-    }
-    out.scoped_models.push_back(
-        ScopedModel{.model = m, .thinking_level = thinking});
-  };
-
   for (const std::string& raw_pattern : patterns) {
     const std::string_view pattern = TrimAscii(raw_pattern);
     if (pattern.empty()) {
@@ -474,34 +508,7 @@ ModelScopeResolution ResolveModelScope(std::span<const std::string> patterns,
                           pattern.find('?') != std::string_view::npos ||
                           pattern.find('[') != std::string_view::npos;
     if (has_glob) {
-      const auto thinking = SplitThinkingSuffix(pattern);
-      const std::string_view glob =
-          thinking.has_value() ? thinking->base : pattern;
-      const std::optional<ThinkingLevel> level =
-          thinking.has_value() ? std::optional<ThinkingLevel>{thinking->level}
-                               : std::nullopt;
-      const RefMatch exact =
-          MatchDirectReference(glob, models, /*fuzzy=*/false);
-      std::vector<const ModelInfo*> matches;
-      if (exact.status == RefStatus::kResolved) {
-        matches = exact.candidates;
-      } else if (exact.status == RefStatus::kAmbiguous) {
-        matches = exact.candidates;
-      } else {
-        for (const ModelInfo& m : models) {
-          if (GlobMatchNoCase(QualifiedModelKey(m), glob) ||
-              GlobMatchNoCase(m.id, glob)) {
-            matches.push_back(&m);
-          }
-        }
-      }
-      if (matches.empty()) {
-        out.warnings.push_back(
-            std::format("No models match pattern \"{}\"", pattern));
-      }
-      for (const ModelInfo* m : matches) {
-        add_model(*m, level);
-      }
+      ResolveGlobScopePattern(pattern, models, out);
       continue;
     }
 
@@ -531,7 +538,7 @@ ModelScopeResolution ResolveModelScope(std::span<const std::string> patterns,
           pattern, joined));
     }
     for (const ModelInfo* m : matched.candidates) {
-      add_model(*m, matched.thinking_level);
+      AddScopedModelUnique(out, *m, matched.thinking_level);
     }
   }
 

@@ -32,18 +32,16 @@ bool IsVisibleContent(const ConversationRecord& record) noexcept {
   return std::visit(
       [](const auto& value) -> bool {
         using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, UserPromptRecord>) {
+        if constexpr (std::is_same_v<T, UserPromptRecord> ||
+                      std::is_same_v<T, ToolExecutionRecord> ||
+                      std::is_same_v<T, CustomMessageRecord>) {
           return true;
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
           return value.stop_reason != "aborted" && value.stop_reason != "error";
-        } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
-          return true;
         } else if constexpr (std::is_same_v<T, UserBashRecord>) {
           return !value.exclude_from_context;
         } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
           return !value.summary.empty();
-        } else if constexpr (std::is_same_v<T, CustomMessageRecord>) {
-          return true;
         } else if constexpr (std::is_same_v<T, SystemMessageRecord> ||
                              std::is_same_v<T, ModelChangeRecord> ||
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||
@@ -135,15 +133,44 @@ ActiveWindow ResolveActiveWindow(
   return window;
 }
 
-std::optional<SystemMessageRecord> ReplayActiveSystemMessage(
-    std::span<const LineageEntry> entries, const ActiveWindow& window) {
+namespace {
+
+struct SystemMessageAccumulator {
   std::vector<std::string> content_parts;
   std::vector<std::pair<std::string, std::string>> ordered_sections;
   std::vector<pike::ai::ToolSchema> ordered_tools;
   std::int64_t first_timestamp = 0;
   bool saw_any = false;
 
-  auto apply_system = [&](const SystemMessageRecord& msg) {
+  void ApplySectionDelta(const SystemSectionDelta& delta) {
+    if (!delta.value.has_value()) {
+      ordered_sections.erase(
+          std::remove_if(
+              ordered_sections.begin(), ordered_sections.end(),
+              [&](const auto& kv) { return kv.first == delta.name; }),
+          ordered_sections.end());
+      return;
+    }
+    for (auto& kv : ordered_sections) {
+      if (kv.first == delta.name) {
+        kv.second = *delta.value;
+        return;
+      }
+    }
+    ordered_sections.emplace_back(delta.name, *delta.value);
+  }
+
+  void ApplyToolAdded(const pike::ai::ToolSchema& added) {
+    for (auto& existing : ordered_tools) {
+      if (existing.name == added.name) {
+        existing = added;
+        return;
+      }
+    }
+    ordered_tools.push_back(added);
+  }
+
+  void Apply(const SystemMessageRecord& msg) {
     if (!saw_any) {
       saw_any = true;
       first_timestamp = msg.timestamp_ms;
@@ -152,25 +179,7 @@ std::optional<SystemMessageRecord> ReplayActiveSystemMessage(
       content_parts.push_back(msg.content);
     }
     for (const SystemSectionDelta& delta : msg.sections) {
-      if (!delta.value.has_value()) {
-        ordered_sections.erase(
-            std::remove_if(
-                ordered_sections.begin(), ordered_sections.end(),
-                [&](const auto& kv) { return kv.first == delta.name; }),
-            ordered_sections.end());
-      } else {
-        bool updated = false;
-        for (auto& kv : ordered_sections) {
-          if (kv.first == delta.name) {
-            kv.second = *delta.value;
-            updated = true;
-            break;
-          }
-        }
-        if (!updated) {
-          ordered_sections.emplace_back(delta.name, *delta.value);
-        }
-      }
+      ApplySectionDelta(delta);
     }
     for (const std::string& removed : msg.tools_removed) {
       ordered_tools.erase(
@@ -180,71 +189,54 @@ std::optional<SystemMessageRecord> ReplayActiveSystemMessage(
           ordered_tools.end());
     }
     for (const pike::ai::ToolSchema& added : msg.tools_added) {
-      bool replaced = false;
-      for (auto& existing : ordered_tools) {
-        if (existing.name == added.name) {
-          existing = added;
-          replaced = true;
-          break;
-        }
-      }
-      if (!replaced) {
-        ordered_tools.push_back(added);
-      }
+      ApplyToolAdded(added);
     }
-  };
+  }
+};
 
+}  // namespace
+
+std::optional<SystemMessageRecord> ReplayActiveSystemMessage(
+    std::span<const LineageEntry> entries, const ActiveWindow& window) {
+  SystemMessageAccumulator acc;
   const std::size_t count = entries.size();
+  std::size_t start_index = 0;
+
   if (window.last_boundary < count) {
     const auto& boundary = std::get<CompactionBoundaryRecord>(
         *entries[window.last_boundary].record);
     if (boundary.system_message.has_value()) {
-      apply_system(*boundary.system_message);
+      acc.Apply(*boundary.system_message);
       // Pre-compaction system messages are already folded into
       // boundary.system_message; replay post-compaction deltas only.
-      for (std::size_t i = window.last_boundary + 1; i < count; ++i) {
-        if (const auto* sys =
-                std::get_if<SystemMessageRecord>(entries[i].record)) {
-          apply_system(*sys);
-        }
-      }
-    } else {
-      // Compaction without an embedded systemMessage snapshot preserves prior
-      // incremental system deltas across the full branch lineage.
-      for (std::size_t i = 0; i < count; ++i) {
-        if (const auto* sys =
-                std::get_if<SystemMessageRecord>(entries[i].record)) {
-          apply_system(*sys);
-        }
-      }
-    }
-  } else {
-    for (std::size_t i = 0; i < count; ++i) {
-      if (const auto* sys =
-              std::get_if<SystemMessageRecord>(entries[i].record)) {
-        apply_system(*sys);
-      }
+      start_index = window.last_boundary + 1;
     }
   }
 
-  if (!saw_any) {
+  for (std::size_t i = start_index; i < count; ++i) {
+    if (const auto* sys = std::get_if<SystemMessageRecord>(entries[i].record)) {
+      acc.Apply(*sys);
+    }
+  }
+
+  if (!acc.saw_any) {
     return std::nullopt;
   }
 
   SystemMessageRecord result;
-  for (std::size_t i = 0; i < content_parts.size(); ++i) {
+  for (std::size_t i = 0; i < acc.content_parts.size(); ++i) {
     if (i > 0) {
       result.content += "\n\n";
     }
-    result.content += content_parts[i];
+    result.content += acc.content_parts[i];
   }
-  result.sections.reserve(ordered_sections.size());
-  for (auto& [name, val] : ordered_sections) {
+  result.sections.reserve(acc.ordered_sections.size());
+  for (auto& [name, val] : acc.ordered_sections) {
     result.sections.push_back(
         SystemSectionDelta{.name = std::move(name), .value = std::move(val)});
   }
-  result.tools_added = std::move(ordered_tools);
-  result.timestamp_ms = first_timestamp;
+  result.tools_added = std::move(acc.ordered_tools);
+  result.timestamp_ms = acc.first_timestamp;
   return result;
 }
 

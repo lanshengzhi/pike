@@ -429,6 +429,40 @@ void SessionCoordinator::Impl::SyncActiveToolsFromHistory() {
   pipeline.SyncPromotedTools(to_activate);
 }
 
+namespace {
+
+void MergeCodemodeStoreObject(const glz::generic::object_t& obj,
+                              glz::generic::object_t& merged_obj) {
+  const auto set_it = obj.find("set");
+  const auto del_it = obj.find("delete");
+  const bool has_set = set_it != obj.end() && set_it->second.is_object();
+  const bool has_del = del_it != obj.end() && del_it->second.is_array();
+  if (has_set || has_del) {
+    if (has_set) {
+      for (const auto& [k, v] : set_it->second.get_object()) {
+        merged_obj[k] = v;
+      }
+    }
+    if (has_del) {
+      for (const glz::generic& item : del_it->second.get_array()) {
+        if (item.is_string()) {
+          merged_obj.erase(item.get<std::string>());
+        }
+      }
+    }
+    return;
+  }
+  for (const auto& [k, v] : obj) {
+    if (v.is_null()) {
+      merged_obj.erase(k);
+    } else {
+      merged_obj[k] = v;
+    }
+  }
+}
+
+}  // namespace
+
 std::string SessionCoordinator::Impl::BuildCodemodeStoreJson() const {
   glz::generic merged = glz::generic::object_t{};
   constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
@@ -446,32 +480,7 @@ std::string SessionCoordinator::Impl::BuildCodemodeStoreJson() const {
         !parsed.is_object()) {
       continue;
     }
-    const auto& obj = parsed.get_object();
-    const auto set_it = obj.find("set");
-    const auto del_it = obj.find("delete");
-    if ((set_it != obj.end() && set_it->second.is_object()) ||
-        (del_it != obj.end() && del_it->second.is_array())) {
-      if (set_it != obj.end() && set_it->second.is_object()) {
-        for (const auto& [k, v] : set_it->second.get_object()) {
-          merged.get_object()[k] = v;
-        }
-      }
-      if (del_it != obj.end() && del_it->second.is_array()) {
-        for (const glz::generic& item : del_it->second.get_array()) {
-          if (item.is_string()) {
-            merged.get_object().erase(item.get<std::string>());
-          }
-        }
-      }
-    } else {
-      for (const auto& [k, v] : obj) {
-        if (v.is_null()) {
-          merged.get_object().erase(k);
-        } else {
-          merged.get_object()[k] = v;
-        }
-      }
-    }
+    MergeCodemodeStoreObject(parsed.get_object(), merged.get_object());
   }
   if (merged.get_object().empty()) {
     return "{}";
@@ -849,7 +858,8 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
       });
 
   if (*done) {
-    return sync_result->has_value() ? std::move(**sync_result) : Ok();
+    auto& res = *sync_result;
+    return res.has_value() ? std::move(*res) : Ok();
   }
   active_compact_cancel = std::move(op.cancel);
   return Ok();
@@ -1391,6 +1401,168 @@ bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
          active_mcp_in_flight;
 }
 
+Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
+  if (active_user_bash_cancel) {
+    auto cancel_fn = std::move(active_user_bash_cancel);
+    active_user_bash_cancel = {};
+    cancel_fn();
+  } else if (active_user_bash_op.has_value()) {
+    const pike::OpId op = *active_user_bash_op;
+    active_user_bash_op.reset();
+    (void)user_bash_procs.Cancel(op);
+  }
+  if (active_compact_cancel) {
+    auto cancel_fn = std::move(active_compact_cancel);
+    active_compact_cancel = {};
+    cancel_fn();
+  }
+  if (state.status != SessionStatus::kRunning) {
+    return Ok();
+  }
+  Publish(InterruptRequested{});
+  CancelActiveRun();
+  (void)adapter.CancelActive();
+  (void)pipeline.CancelActive();
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
+    const SwitchBranch& value) {
+  if (state.status == SessionStatus::kRunning) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot switch branches during a prompt run");
+  }
+  if (state.status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  const std::string previous_leaf{history.active_cursor()};
+  if (value.record_id.empty()) {
+    history.ResetCursor();
+  } else {
+    PIKE_TRY(history.Fork(value.record_id));
+  }
+  Publish(BranchSwitched{
+      .active_cursor = std::string{history.active_cursor()},
+      .lineage = ProjectLineage(history.LineageIds()),
+  });
+  SyncActiveToolsFromHistory();
+  if (!value.summary.empty()) {
+    BranchSummaryRecord rec{
+        .summary = value.summary,
+        .source_branch_id = std::string{history.session_id()},
+        .source_record_id =
+            previous_leaf.empty() ? std::string{"root"} : previous_leaf,
+    };
+    PIKE_TRY(CommitRecord(ConversationRecord{std::move(rec)}));
+  }
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitSetAutoCompaction(
+    const SetAutoCompaction& value) {
+  if (state.status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  config.compaction.enabled = value.enabled;
+  Publish(SessionSettingsChanged{
+      .auto_compaction_enabled = value.enabled,
+  });
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitSetQueueMode(
+    const SetQueueMode& value) {
+  if (state.status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  SessionSettingsChanged patch;
+  if (value.steering_mode.has_value()) {
+    config.steering_mode = *value.steering_mode;
+    patch.steering_mode = QueueDeliveryModeName(config.steering_mode);
+  }
+  if (value.follow_up_mode.has_value()) {
+    config.follow_up_mode = *value.follow_up_mode;
+    patch.follow_up_mode = QueueDeliveryModeName(config.follow_up_mode);
+  }
+  Publish(std::move(patch));
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitSetAutoRetry(
+    const SetAutoRetry& value) {
+  if (state.status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  config.auto_retry_enabled = value.enabled;
+  Publish(SessionSettingsChanged{
+      .auto_retry_enabled = value.enabled,
+  });
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitAppendBranchSummary(
+    const AppendBranchSummary& value) {
+  if (state.status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  if (state.status == SessionStatus::kRunning) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot summarize a branch during a prompt run");
+  }
+  BranchSummaryRecord record{
+      .summary = value.summary,
+      .source_branch_id = value.source_branch_id.empty()
+                              ? std::string{history.session_id()}
+                              : value.source_branch_id,
+      .source_record_id = value.source_record_id.empty()
+                              ? std::string{history.active_cursor()}
+                              : value.source_record_id,
+  };
+  PIKE_TRY(CommitRecord(ConversationRecord{std::move(record)}));
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitSetSessionName(
+    const SetSessionName& value) {
+  if (state.status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  if (state.status == SessionStatus::kRunning) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot rename a session during a prompt run");
+  }
+  PIKE_TRY(
+      CommitRecord(ConversationRecord{SessionInfoRecord{.name = value.name}}));
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitSetEntryLabel(
+    const SetEntryLabel& value) {
+  if (state.status == SessionStatus::kClosed) {
+    return Fail(ErrorCode::kInvalidArgument, "session is closed");
+  }
+  if (state.status == SessionStatus::kRunning) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot label entries during a prompt run");
+  }
+  if (history.Find(value.target_id) == nullptr) {
+    return Fail(ErrorCode::kNotFound,
+                "entry '" + value.target_id + "' not found");
+  }
+  PIKE_TRY(CommitRecord(ConversationRecord{
+      LabelRecord{.target_id = value.target_id, .label = value.label}}));
+  return Ok();
+}
+
+Result<void> SessionCoordinator::Impl::SubmitCloseSession() {
+  if (state.status == SessionStatus::kRunning) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "cannot close a session during a prompt run");
+  }
+  Publish(SessionClosed{});
+  return Ok();
+}
+
 Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
   return std::visit(
       [this](const auto& value) -> Result<void> {
@@ -1398,57 +1570,9 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
         if constexpr (std::is_same_v<T, SubmitPrompt>) {
           return SubmitPromptRun(value);
         } else if constexpr (std::is_same_v<T, InterruptRun>) {
-          if (active_user_bash_cancel) {
-            auto cancel_fn = std::move(active_user_bash_cancel);
-            active_user_bash_cancel = {};
-            cancel_fn();
-          } else if (active_user_bash_op.has_value()) {
-            const pike::OpId op = *active_user_bash_op;
-            active_user_bash_op.reset();
-            (void)user_bash_procs.Cancel(op);
-          }
-          if (active_compact_cancel) {
-            auto cancel_fn = std::move(active_compact_cancel);
-            active_compact_cancel = {};
-            cancel_fn();
-          }
-          if (state.status != SessionStatus::kRunning) {
-            return Ok();
-          }
-          Publish(InterruptRequested{});
-          CancelActiveRun();
-          (void)adapter.CancelActive();
-          (void)pipeline.CancelActive();
-          return Ok();
+          return SubmitInterruptRun();
         } else if constexpr (std::is_same_v<T, SwitchBranch>) {
-          if (state.status == SessionStatus::kRunning) {
-            return Fail(ErrorCode::kInvalidArgument,
-                        "cannot switch branches during a prompt run");
-          }
-          if (state.status == SessionStatus::kClosed) {
-            return Fail(ErrorCode::kInvalidArgument, "session is closed");
-          }
-          const std::string previous_leaf{history.active_cursor()};
-          if (value.record_id.empty()) {
-            history.ResetCursor();
-          } else {
-            PIKE_TRY(history.Fork(value.record_id));
-          }
-          Publish(BranchSwitched{
-              .active_cursor = std::string{history.active_cursor()},
-              .lineage = ProjectLineage(history.LineageIds()),
-          });
-          SyncActiveToolsFromHistory();
-          if (!value.summary.empty()) {
-            BranchSummaryRecord rec{
-                .summary = value.summary,
-                .source_branch_id = std::string{history.session_id()},
-                .source_record_id =
-                    previous_leaf.empty() ? std::string{"root"} : previous_leaf,
-            };
-            PIKE_TRY(CommitRecord(ConversationRecord{std::move(rec)}));
-          }
-          return Ok();
+          return SubmitSwitchBranch(value);
         } else if constexpr (std::is_same_v<T, RunUserBash>) {
           return SubmitUserBash(value);
         } else if constexpr (std::is_same_v<T, AbortUserBash>) {
@@ -1460,96 +1584,29 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
         } else if constexpr (std::is_same_v<T, CompactSession>) {
           return SubmitCompact(value);
         } else if constexpr (std::is_same_v<T, SetAutoCompaction>) {
-          if (state.status == SessionStatus::kClosed) {
-            return Fail(ErrorCode::kInvalidArgument, "session is closed");
-          }
-          config.compaction.enabled = value.enabled;
-          Publish(SessionSettingsChanged{
-              .auto_compaction_enabled = value.enabled,
-          });
-          return Ok();
+          return SubmitSetAutoCompaction(value);
         } else if constexpr (std::is_same_v<T, SetQueueMode>) {
-          if (state.status == SessionStatus::kClosed) {
-            return Fail(ErrorCode::kInvalidArgument, "session is closed");
-          }
-          SessionSettingsChanged patch;
-          if (value.steering_mode.has_value()) {
-            config.steering_mode = *value.steering_mode;
-            patch.steering_mode = QueueDeliveryModeName(config.steering_mode);
-          }
-          if (value.follow_up_mode.has_value()) {
-            config.follow_up_mode = *value.follow_up_mode;
-            patch.follow_up_mode = QueueDeliveryModeName(config.follow_up_mode);
-          }
-          Publish(std::move(patch));
-          return Ok();
+          return SubmitSetQueueMode(value);
         } else if constexpr (std::is_same_v<T, SetAutoRetry>) {
-          if (state.status == SessionStatus::kClosed) {
-            return Fail(ErrorCode::kInvalidArgument, "session is closed");
-          }
-          config.auto_retry_enabled = value.enabled;
-          Publish(SessionSettingsChanged{
-              .auto_retry_enabled = value.enabled,
-          });
-          return Ok();
+          return SubmitSetAutoRetry(value);
         } else if constexpr (std::is_same_v<T, AbortRetry>) {
           AbortActiveRetry();
           return Ok();
         } else if constexpr (std::is_same_v<T, ClearQueuedPrompts>) {
-          if (state.queued_prompts.empty()) {
-            return Ok();
+          if (!state.queued_prompts.empty()) {
+            PublishQueue({});
           }
-          PublishQueue({});
           return Ok();
         } else if constexpr (std::is_same_v<T, AppendBranchSummary>) {
-          if (state.status == SessionStatus::kClosed) {
-            return Fail(ErrorCode::kInvalidArgument, "session is closed");
-          }
-          if (state.status == SessionStatus::kRunning) {
-            return Fail(ErrorCode::kInvalidArgument,
-                        "cannot summarize a branch during a prompt run");
-          }
-          BranchSummaryRecord record{
-              .summary = value.summary,
-              .source_branch_id = value.source_branch_id.empty()
-                                      ? std::string{history.session_id()}
-                                      : value.source_branch_id,
-              .source_record_id = value.source_record_id.empty()
-                                      ? std::string{history.active_cursor()}
-                                      : value.source_record_id,
-          };
-          PIKE_TRY(CommitRecord(ConversationRecord{std::move(record)}));
-          return Ok();
+          return SubmitAppendBranchSummary(value);
         } else if constexpr (std::is_same_v<T, NewSession>) {
           return SubmitNewSession(value);
         } else if constexpr (std::is_same_v<T, ResumeSession>) {
           return SubmitResumeSession(value);
         } else if constexpr (std::is_same_v<T, SetSessionName>) {
-          if (state.status == SessionStatus::kClosed) {
-            return Fail(ErrorCode::kInvalidArgument, "session is closed");
-          }
-          if (state.status == SessionStatus::kRunning) {
-            return Fail(ErrorCode::kInvalidArgument,
-                        "cannot rename a session during a prompt run");
-          }
-          PIKE_TRY(CommitRecord(
-              ConversationRecord{SessionInfoRecord{.name = value.name}}));
-          return Ok();
+          return SubmitSetSessionName(value);
         } else if constexpr (std::is_same_v<T, SetEntryLabel>) {
-          if (state.status == SessionStatus::kClosed) {
-            return Fail(ErrorCode::kInvalidArgument, "session is closed");
-          }
-          if (state.status == SessionStatus::kRunning) {
-            return Fail(ErrorCode::kInvalidArgument,
-                        "cannot label entries during a prompt run");
-          }
-          if (history.Find(value.target_id) == nullptr) {
-            return Fail(ErrorCode::kNotFound,
-                        "entry '" + value.target_id + "' not found");
-          }
-          PIKE_TRY(CommitRecord(ConversationRecord{LabelRecord{
-              .target_id = value.target_id, .label = value.label}}));
-          return Ok();
+          return SubmitSetEntryLabel(value);
         } else if constexpr (std::is_same_v<T, ForkSession>) {
           return SubmitForkSession(value);
         } else if constexpr (std::is_same_v<T, CloneSession>) {
@@ -1565,12 +1622,7 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
         } else if constexpr (std::is_same_v<T, ManageMcp>) {
           return SubmitManageMcp(value);
         } else if constexpr (std::is_same_v<T, CloseSession>) {
-          if (state.status == SessionStatus::kRunning) {
-            return Fail(ErrorCode::kInvalidArgument,
-                        "cannot close a session during a prompt run");
-          }
-          Publish(SessionClosed{});
-          return Ok();
+          return SubmitCloseSession();
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled session command variant");
         }
@@ -1643,6 +1695,123 @@ SessionCoordinator::SessionCoordinator(std::unique_ptr<Impl> impl)
   impl_->this_owner = this;
 }
 
+namespace {
+
+Result<ConversationHistory> OpenSessionModeOpen(JournalWriter& journal,
+                                                const SessionOpenSpec& spec) {
+  if (spec.session_arg.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "session path or id must not be empty");
+  }
+  PIKE_ASSIGN_OR_RETURN(
+      ResolvedSessionPath resolved,
+      ResolveSessionPath(spec.session_arg, spec.cwd, journal.session_dir()));
+  if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
+    return Fail(ErrorCode::kNotFound,
+                "session '" + spec.session_arg + "' does not exist");
+  }
+  std::error_code ec;
+  const bool exists = std::filesystem::exists(resolved.path, ec) && !ec;
+  const bool empty_file =
+      exists && std::filesystem::file_size(resolved.path, ec) == 0 && !ec;
+  if (resolved.kind == ResolvedSessionPath::Kind::kPath &&
+      (!exists || empty_file)) {
+    return ConversationHistory::Create(journal, spec.name, spec.session_id, {},
+                                       resolved.path);
+  }
+  PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
+                        ConversationHistory::Load(journal, resolved.path));
+  if (!spec.fork_record_id.empty()) {
+    PIKE_TRY(history.Fork(spec.fork_record_id));
+  }
+  if (!spec.name.empty()) {
+    PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
+  }
+  return history;
+}
+
+Result<ConversationHistory> OpenSessionModeFork(JournalWriter& journal,
+                                                const SessionOpenSpec& spec) {
+  if (spec.session_arg.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "--fork requires a session path or id");
+  }
+  if (!spec.session_id.empty()) {
+    PIKE_ASSIGN_OR_RETURN(
+        auto existing,
+        FindSessionByExactId(spec.session_id, spec.cwd, journal.session_dir()));
+    if (existing.has_value()) {
+      return Fail(ErrorCode::kAlreadyExists,
+                  "session already exists with id '" + spec.session_id + "'");
+    }
+  }
+  PIKE_ASSIGN_OR_RETURN(
+      ResolvedSessionPath resolved,
+      ResolveSessionPath(spec.session_arg, spec.cwd, journal.session_dir()));
+  if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
+    return Fail(ErrorCode::kNotFound,
+                "no session found matching '" + spec.session_arg + "'");
+  }
+  PIKE_ASSIGN_OR_RETURN(
+      std::string forked_file,
+      journal.ForkSessionFile(resolved.path, spec.cwd, spec.session_id));
+  PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
+                        ConversationHistory::Load(journal, forked_file));
+  if (!spec.name.empty()) {
+    PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
+  }
+  return history;
+}
+
+Result<ConversationHistory> OpenSessionHistory(JournalWriter& journal,
+                                               const SessionOpenSpec& spec) {
+  switch (spec.mode) {
+    case SessionOpenSpec::Mode::kNew:
+      return ConversationHistory::Create(journal, spec.name, spec.session_id);
+    case SessionOpenSpec::Mode::kContinue: {
+      PIKE_ASSIGN_OR_RETURN(
+          auto most_recent,
+          FindMostRecentSession(spec.cwd, journal.session_dir()));
+      if (!most_recent.has_value()) {
+        return ConversationHistory::Create(journal, spec.name, spec.session_id);
+      }
+      PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
+                            ConversationHistory::Load(journal, *most_recent));
+      if (!spec.name.empty()) {
+        PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
+      }
+      return history;
+    }
+    case SessionOpenSpec::Mode::kOpen:
+      return OpenSessionModeOpen(journal, spec);
+    case SessionOpenSpec::Mode::kFork:
+      return OpenSessionModeFork(journal, spec);
+    case SessionOpenSpec::Mode::kSessionId: {
+      if (spec.session_id.empty()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "--session-id requires a valid session id");
+      }
+      PIKE_ASSIGN_OR_RETURN(auto existing,
+                            FindSessionByExactId(spec.session_id, spec.cwd,
+                                                 journal.session_dir()));
+      if (!existing.has_value()) {
+        return ConversationHistory::Create(journal, spec.name, spec.session_id);
+      }
+      PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
+                            ConversationHistory::Load(journal, *existing));
+      if (!spec.name.empty()) {
+        PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
+      }
+      return history;
+    }
+    case SessionOpenSpec::Mode::kInMemory:
+      return ConversationHistory::Create(journal, spec.name, spec.session_id);
+  }
+  return ConversationHistory::Create(journal, spec.name, spec.session_id);
+}
+
+}  // namespace
+
 Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
     pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
     pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec) {
@@ -1668,127 +1837,8 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
                           JournalWriter::Open(dir, spec.cwd));
     owned = std::make_unique<Impl::Owned>(
         Impl::Owned{.journal = std::move(journal)});
-
-    switch (spec.mode) {
-      case SessionOpenSpec::Mode::kNew: {
-        PIKE_ASSIGN_OR_RETURN(owned->history,
-                              ConversationHistory::Create(
-                                  owned->journal, spec.name, spec.session_id));
-        break;
-      }
-      case SessionOpenSpec::Mode::kContinue: {
-        PIKE_ASSIGN_OR_RETURN(
-            auto most_recent,
-            FindMostRecentSession(spec.cwd, owned->journal.session_dir()));
-        if (most_recent.has_value()) {
-          PIKE_ASSIGN_OR_RETURN(
-              owned->history,
-              ConversationHistory::Load(owned->journal, *most_recent));
-          if (!spec.name.empty()) {
-            PIKE_TRY(
-                owned->history.Append(SessionInfoRecord{.name = spec.name}));
-          }
-        } else {
-          PIKE_ASSIGN_OR_RETURN(
-              owned->history, ConversationHistory::Create(
-                                  owned->journal, spec.name, spec.session_id));
-        }
-        break;
-      }
-      case SessionOpenSpec::Mode::kOpen: {
-        if (spec.session_arg.empty()) {
-          return Fail(ErrorCode::kInvalidArgument,
-                      "session path or id must not be empty");
-        }
-        PIKE_ASSIGN_OR_RETURN(ResolvedSessionPath resolved,
-                              ResolveSessionPath(spec.session_arg, spec.cwd,
-                                                 owned->journal.session_dir()));
-        if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
-          return Fail(ErrorCode::kNotFound,
-                      "session '" + spec.session_arg + "' does not exist");
-        }
-        std::error_code ec;
-        const bool exists = std::filesystem::exists(resolved.path, ec) && !ec;
-        const bool empty_file =
-            exists && std::filesystem::file_size(resolved.path, ec) == 0 && !ec;
-        if (resolved.kind == ResolvedSessionPath::Kind::kPath &&
-            (!exists || empty_file)) {
-          PIKE_ASSIGN_OR_RETURN(
-              owned->history,
-              ConversationHistory::Create(owned->journal, spec.name,
-                                          spec.session_id, {}, resolved.path));
-        } else {
-          PIKE_ASSIGN_OR_RETURN(
-              owned->history,
-              ConversationHistory::Load(owned->journal, resolved.path));
-          if (!spec.fork_record_id.empty()) {
-            PIKE_TRY(owned->history.Fork(spec.fork_record_id));
-          }
-          if (!spec.name.empty()) {
-            PIKE_TRY(
-                owned->history.Append(SessionInfoRecord{.name = spec.name}));
-          }
-        }
-        break;
-      }
-      case SessionOpenSpec::Mode::kFork: {
-        if (spec.session_arg.empty()) {
-          return Fail(ErrorCode::kInvalidArgument,
-                      "--fork requires a session path or id");
-        }
-        if (!spec.session_id.empty()) {
-          PIKE_ASSIGN_OR_RETURN(
-              auto existing,
-              FindSessionByExactId(spec.session_id, spec.cwd,
-                                   owned->journal.session_dir()));
-          if (existing.has_value()) {
-            return Fail(
-                ErrorCode::kAlreadyExists,
-                "session already exists with id '" + spec.session_id + "'");
-          }
-        }
-        PIKE_ASSIGN_OR_RETURN(ResolvedSessionPath resolved,
-                              ResolveSessionPath(spec.session_arg, spec.cwd,
-                                                 owned->journal.session_dir()));
-        if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
-          return Fail(ErrorCode::kNotFound,
-                      "no session found matching '" + spec.session_arg + "'");
-        }
-        PIKE_ASSIGN_OR_RETURN(std::string forked_file,
-                              owned->journal.ForkSessionFile(
-                                  resolved.path, spec.cwd, spec.session_id));
-        PIKE_ASSIGN_OR_RETURN(owned->history, ConversationHistory::Load(
-                                                  owned->journal, forked_file));
-        if (!spec.name.empty()) {
-          PIKE_TRY(owned->history.Append(SessionInfoRecord{.name = spec.name}));
-        }
-        break;
-      }
-      case SessionOpenSpec::Mode::kSessionId: {
-        if (spec.session_id.empty()) {
-          return Fail(ErrorCode::kInvalidArgument,
-                      "--session-id requires a valid session id");
-        }
-        PIKE_ASSIGN_OR_RETURN(
-            auto existing, FindSessionByExactId(spec.session_id, spec.cwd,
-                                                owned->journal.session_dir()));
-        if (existing.has_value()) {
-          PIKE_ASSIGN_OR_RETURN(owned->history, ConversationHistory::Load(
-                                                    owned->journal, *existing));
-          if (!spec.name.empty()) {
-            PIKE_TRY(
-                owned->history.Append(SessionInfoRecord{.name = spec.name}));
-          }
-        } else {
-          PIKE_ASSIGN_OR_RETURN(
-              owned->history, ConversationHistory::Create(
-                                  owned->journal, spec.name, spec.session_id));
-        }
-        break;
-      }
-      case SessionOpenSpec::Mode::kInMemory:
-        break;
-    }
+    PIKE_ASSIGN_OR_RETURN(owned->history,
+                          OpenSessionHistory(owned->journal, spec));
   }
 
   auto impl = std::make_unique<Impl>(loop, adapter, pipeline, std::move(owned),

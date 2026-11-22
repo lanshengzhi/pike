@@ -156,37 +156,13 @@ struct McpHost::Impl {
   }
 
   ~Impl() { Stop(); }
-};
-
-McpHost::McpHost() noexcept = default;
-
-McpHost::McpHost(std::unique_ptr<Impl> impl) noexcept
-    : impl_(std::move(impl)) {}
-
-McpHost::~McpHost() = default;
-
-McpHost::McpHost(McpHost&&) noexcept = default;
-
-McpHost& McpHost::operator=(McpHost&& other) noexcept {
-  if (this != &other) {
-    Stop();
-    impl_ = std::move(other.impl_);
-  }
-  return *this;
-}
-
-McpOperation McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
-                            const McpConfig& config, StartCallback on_complete,
-                            pike::HttpClient* shared_http,
-                            OAuthPromptCallback on_oauth, bool fail_fast) {
-  const pike::OpId op = loop.CreateOp();
 
   struct HostStartState : std::enable_shared_from_this<HostStartState> {
     pike::EventLoop& loop;
     ToolPipeline& pipeline;
     McpConfig config;
     bool fail_fast{true};
-    StartCallback on_complete{};
+    McpHost::StartCallback on_complete{};
     pike::OpId op{0};
     std::unique_ptr<Impl> impl{std::make_unique<Impl>()};
     std::size_t index{0};
@@ -195,7 +171,7 @@ McpOperation McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
 
     HostStartState(pike::EventLoop& loop_ref, ToolPipeline& pipeline_ref,
                    McpConfig cfg, pike::HttpClient* http,
-                   OAuthPromptCallback oauth, bool fast)
+                   McpHost::OAuthPromptCallback oauth, bool fast)
         : loop(loop_ref),
           pipeline(pipeline_ref),
           config(std::move(cfg)),
@@ -216,14 +192,14 @@ McpOperation McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
         impl->Stop();
         impl.reset();
       }
-      StartCallback cb = std::move(on_complete);
+      McpHost::StartCallback cb = std::move(on_complete);
       if (cb) {
         cb(std::move(result));
       }
       loop.Complete(op);
     }
 
-    McpServerSnapshot MakeBaseSnapshot(const McpServerDefinition& def) {
+    static McpServerSnapshot MakeBaseSnapshot(const McpServerDefinition& def) {
       return McpServerSnapshot{
           .name = def.Name(),
           .scope = def.scope,
@@ -238,8 +214,64 @@ McpOperation McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
       };
     }
 
+    void HandleServerStarted(std::size_t entry_idx, McpResult<void> started,
+                             bool is_http) {
+      if (done) {
+        return;
+      }
+      if (!started.has_value()) {
+        const McpProtocolError proto_err = started.error();
+        if (fail_fast) {
+          auto self = shared_from_this();
+          (void)loop.ScheduleTimerAfter(
+              pike::EventLoop::Milliseconds{0},
+              [self, err = proto_err.ToError()]() mutable {
+                self->Finish(std::unexpected(std::move(err)));
+              });
+          return;
+        }
+        auto& e = impl->entries[entry_idx];
+        e.snapshot.state =
+            (is_http && proto_err.kind == McpErrorKind::kAuthRequired)
+                ? McpServerState::kNeedsAuth
+                : McpServerState::kFailed;
+        e.snapshot.error_message = proto_err.ToError().message;
+        if (is_http) {
+          e.snapshot.authorization_url = proto_err.authorization_url;
+        }
+        e.client.reset();
+      } else {
+        impl->entries[entry_idx].snapshot.state = McpServerState::kConnected;
+      }
+      auto self = shared_from_this();
+      (void)loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{0},
+                                    [self]() { self->StartNext(); });
+    }
+
+    pike::HttpClient* EnsureHttpClient(std::size_t entry_idx) {
+      if (impl->shared_http != nullptr) {
+        return impl->shared_http;
+      }
+      if (!impl->owned_http) {
+        auto created = pike::HttpClient::Create(loop);
+        if (!created.has_value()) {
+          if (fail_fast) {
+            Finish(std::unexpected(std::move(created.error())));
+            return nullptr;
+          }
+          impl->entries[entry_idx].snapshot.state = McpServerState::kFailed;
+          impl->entries[entry_idx].snapshot.error_message =
+              created.error().message;
+          return nullptr;
+        }
+        impl->owned_http =
+            std::make_unique<pike::HttpClient>(std::move(*created));
+      }
+      return impl->owned_http.get();
+    }
+
     void RegisterAndFinish() {
-      for (Impl::ServerEntry& entry : impl->entries) {
+      for (ServerEntry& entry : impl->entries) {
         if (entry.snapshot.state != McpServerState::kConnected ||
             entry.client == nullptr) {
           continue;
@@ -277,7 +309,7 @@ McpOperation McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
       }
       while (index < config.servers.size()) {
         const McpServerDefinition& server = config.servers[index++];
-        Impl::ServerEntry entry;
+        ServerEntry entry;
         entry.def = server;
         entry.snapshot = MakeBaseSnapshot(server);
         if (!server.enabled) {
@@ -295,52 +327,17 @@ McpOperation McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
           impl->entries[entry_idx].client = std::move(client);
           active = raw->Start(
               server.stdio, [self, entry_idx](McpResult<void> started) {
-                if (self->done) {
-                  return;
-                }
-                if (!started.has_value()) {
-                  const McpProtocolError proto_err = started.error();
-                  if (self->fail_fast) {
-                    (void)self->loop.ScheduleTimerAfter(
-                        pike::EventLoop::Milliseconds{0},
-                        [self, err = proto_err.ToError()]() mutable {
-                          self->Finish(std::unexpected(std::move(err)));
-                        });
-                    return;
-                  }
-                  auto& e = self->impl->entries[entry_idx];
-                  e.snapshot.state = McpServerState::kFailed;
-                  e.snapshot.error_message = proto_err.ToError().message;
-                  e.client.reset();
-                } else {
-                  self->impl->entries[entry_idx].snapshot.state =
-                      McpServerState::kConnected;
-                }
-                (void)self->loop.ScheduleTimerAfter(
-                    pike::EventLoop::Milliseconds{0},
-                    [self]() { self->StartNext(); });
+                self->HandleServerStarted(entry_idx, std::move(started), false);
               });
           return;
         }
 
-        pike::HttpClient* http = impl->shared_http;
+        pike::HttpClient* http = EnsureHttpClient(entry_idx);
         if (http == nullptr) {
-          if (!impl->owned_http) {
-            auto created = pike::HttpClient::Create(loop);
-            if (!created.has_value()) {
-              if (fail_fast) {
-                Finish(std::unexpected(std::move(created.error())));
-                return;
-              }
-              impl->entries[entry_idx].snapshot.state = McpServerState::kFailed;
-              impl->entries[entry_idx].snapshot.error_message =
-                  created.error().message;
-              continue;
-            }
-            impl->owned_http =
-                std::make_unique<pike::HttpClient>(std::move(*created));
+          if (done) {
+            return;
           }
-          http = impl->owned_http.get();
+          continue;
         }
 
         const std::string server_name = server.http.name;
@@ -353,35 +350,10 @@ McpOperation McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
             });
         McpHttpClient* raw = client.get();
         impl->entries[entry_idx].client = std::move(client);
-        active = raw->Start(server.http, [self,
-                                          entry_idx](McpResult<void> started) {
-          if (self->done) {
-            return;
-          }
-          if (!started.has_value()) {
-            const McpProtocolError proto_err = started.error();
-            if (self->fail_fast) {
-              (void)self->loop.ScheduleTimerAfter(
-                  pike::EventLoop::Milliseconds{0},
-                  [self, err = proto_err.ToError()]() mutable {
-                    self->Finish(std::unexpected(std::move(err)));
-                  });
-              return;
-            }
-            auto& e = self->impl->entries[entry_idx];
-            e.snapshot.state = proto_err.kind == McpErrorKind::kAuthRequired
-                                   ? McpServerState::kNeedsAuth
-                                   : McpServerState::kFailed;
-            e.snapshot.error_message = proto_err.ToError().message;
-            e.snapshot.authorization_url = proto_err.authorization_url;
-            e.client.reset();
-          } else {
-            self->impl->entries[entry_idx].snapshot.state =
-                McpServerState::kConnected;
-          }
-          (void)self->loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{0},
-                                              [self]() { self->StartNext(); });
-        });
+        active =
+            raw->Start(server.http, [self, entry_idx](McpResult<void> started) {
+              self->HandleServerStarted(entry_idx, std::move(started), true);
+            });
         return;
       }
 
@@ -389,7 +361,192 @@ McpOperation McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
     }
   };
 
-  auto state = std::make_shared<HostStartState>(
+  struct ReconnectState : std::enable_shared_from_this<ReconnectState> {
+    pike::EventLoop& loop;
+    Impl* impl{nullptr};
+    std::shared_ptr<bool> alive{};
+    std::uint64_t reconnect_id{0};
+    std::vector<std::size_t> targets{};
+    std::size_t pos{0};
+    pike::OpId op{0};
+    std::function<void(Status)> on_complete{};
+    McpOperation active{};
+    bool done{false};
+
+    ReconnectState(pike::EventLoop& loop_ref, Impl* impl_ptr,
+                   std::shared_ptr<bool> alive_flag, std::uint64_t id,
+                   std::vector<std::size_t> t, pike::OpId op_id,
+                   std::function<void(Status)> cb)
+        : loop(loop_ref),
+          impl(impl_ptr),
+          alive(std::move(alive_flag)),
+          reconnect_id(id),
+          targets(std::move(t)),
+          op(op_id),
+          on_complete(std::move(cb)) {}
+
+    void Finish(Status status) {
+      if (done) {
+        return;
+      }
+      done = true;
+      active = {};
+      if (*alive) {
+        impl->active_reconnects.erase(
+            std::remove_if(impl->active_reconnects.begin(),
+                           impl->active_reconnects.end(),
+                           [id = reconnect_id](const auto& pair) {
+                             return pair.first == id;
+                           }),
+            impl->active_reconnects.end());
+        impl->RebuildResourceToolsAndAutoActivation();
+      }
+      auto cb = std::move(on_complete);
+      if (cb) {
+        cb(std::move(status));
+      }
+      loop.Complete(op);
+    }
+
+    void HandleReconnectStarted(std::size_t idx, McpResult<void> started) {
+      if (done) {
+        return;
+      }
+      if (!*alive || idx >= impl->entries.size()) {
+        Finish(Fail(ErrorCode::kCancelled, "Operation aborted"));
+        return;
+      }
+      ServerEntry& e = impl->entries[idx];
+      if (!started.has_value()) {
+        e.snapshot.state = started.error().kind == McpErrorKind::kAuthRequired
+                               ? McpServerState::kNeedsAuth
+                               : McpServerState::kFailed;
+        e.snapshot.error_message = started.error().ToError().message;
+        e.snapshot.authorization_url = started.error().authorization_url;
+        e.client.reset();
+      } else {
+        McpToolRegistrationOptions opts;
+        opts.default_exposure = e.def.exposure;
+        opts.tool_exposure = e.def.tool_exposure;
+        opts.server_description = e.def.description;
+        opts.registered_names_out = &e.registered_tools;
+        const Status reg = RegisterMcpTools(*impl->pipeline, *e.client, opts);
+        if (!reg.has_value()) {
+          e.snapshot.state = McpServerState::kFailed;
+          e.snapshot.error_message = reg.error().message;
+          e.client.reset();
+        } else {
+          e.snapshot.state = McpServerState::kConnected;
+          e.snapshot.tool_names = e.registered_tools;
+          e.snapshot.tool_count = e.registered_tools.size();
+          e.snapshot.has_resources = e.client->HasResources();
+          e.snapshot.summary =
+              McpServerSummary(e.def.description, e.client->Instructions());
+        }
+      }
+      auto self = shared_from_this();
+      (void)loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{0},
+                                    [self]() { self->RunNext(); });
+    }
+
+    pike::HttpClient* EnsureHttpClient(ServerEntry& entry) {
+      if (impl->shared_http != nullptr) {
+        return impl->shared_http;
+      }
+      if (!impl->owned_http) {
+        auto created = pike::HttpClient::Create(loop);
+        if (!created.has_value()) {
+          entry.snapshot.state = McpServerState::kFailed;
+          entry.snapshot.error_message = created.error().message;
+          return nullptr;
+        }
+        impl->owned_http =
+            std::make_unique<pike::HttpClient>(std::move(*created));
+      }
+      return impl->owned_http.get();
+    }
+
+    void RunNext() {
+      if (done) {
+        return;
+      }
+      if (!*alive) {
+        Finish(Fail(ErrorCode::kCancelled, "Operation aborted"));
+        return;
+      }
+      while (pos < targets.size()) {
+        const std::size_t idx = targets[pos++];
+        if (idx >= impl->entries.size()) {
+          continue;
+        }
+        ServerEntry& entry = impl->entries[idx];
+        impl->UnregisterServerTools(entry);
+        entry.client.reset();
+        entry.snapshot.error_message.clear();
+        entry.snapshot.authorization_url.clear();
+        if (!entry.def.enabled) {
+          entry.snapshot.state = McpServerState::kDisabled;
+          continue;
+        }
+
+        auto self = shared_from_this();
+        auto on_started = [self, idx](McpResult<void> started) {
+          self->HandleReconnectStarted(idx, std::move(started));
+        };
+
+        if (entry.def.transport == McpTransport::kStdio) {
+          auto client = std::make_unique<McpStdioClient>(loop);
+          McpStdioClient* raw = client.get();
+          entry.client = std::move(client);
+          active = raw->Start(entry.def.stdio, std::move(on_started));
+          return;
+        }
+
+        pike::HttpClient* http = EnsureHttpClient(entry);
+        if (http == nullptr) {
+          continue;
+        }
+        const std::string srv = entry.def.http.name;
+        auto client = std::make_unique<McpHttpClient>(
+            loop, *http, [srv, cb = impl->on_oauth](std::string_view url) {
+              if (cb) {
+                cb(srv, url);
+              }
+            });
+        McpHttpClient* raw = client.get();
+        entry.client = std::move(client);
+        active = raw->Start(entry.def.http, std::move(on_started));
+        return;
+      }
+      Finish(Ok());
+    }
+  };
+};
+
+McpHost::McpHost() noexcept = default;
+
+McpHost::McpHost(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+McpHost::~McpHost() = default;
+
+McpHost::McpHost(McpHost&&) noexcept = default;
+
+McpHost& McpHost::operator=(McpHost&& other) noexcept {
+  if (this != &other) {
+    Stop();
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
+
+McpOperation McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
+                            const McpConfig& config, StartCallback on_complete,
+                            pike::HttpClient* shared_http,
+                            OAuthPromptCallback on_oauth, bool fail_fast) {
+  const pike::OpId op = loop.CreateOp();
+
+  auto state = std::make_shared<Impl::HostStartState>(
       loop, pipeline, config, shared_http, std::move(on_oauth), fail_fast);
   state->on_complete = std::move(on_complete);
   state->op = op;
@@ -617,159 +774,8 @@ McpOperation McpHost::StartReconnect(pike::EventLoop& loop,
     return McpOperation{.op = op};
   }
 
-  struct ReconnectState : std::enable_shared_from_this<ReconnectState> {
-    pike::EventLoop& loop;
-    Impl* impl{nullptr};
-    std::shared_ptr<bool> alive{};
-    std::uint64_t reconnect_id{0};
-    std::vector<std::size_t> targets{};
-    std::size_t pos{0};
-    pike::OpId op{0};
-    std::function<void(Status)> on_complete{};
-    McpOperation active{};
-    bool done{false};
-
-    ReconnectState(pike::EventLoop& loop_ref, Impl* impl_ptr,
-                   std::shared_ptr<bool> alive_flag, std::uint64_t id,
-                   std::vector<std::size_t> t, pike::OpId op_id,
-                   std::function<void(Status)> cb)
-        : loop(loop_ref),
-          impl(impl_ptr),
-          alive(std::move(alive_flag)),
-          reconnect_id(id),
-          targets(std::move(t)),
-          op(op_id),
-          on_complete(std::move(cb)) {}
-
-    void Finish(Status status) {
-      if (done) {
-        return;
-      }
-      done = true;
-      active = {};
-      if (*alive) {
-        impl->active_reconnects.erase(
-            std::remove_if(impl->active_reconnects.begin(),
-                           impl->active_reconnects.end(),
-                           [id = reconnect_id](const auto& pair) {
-                             return pair.first == id;
-                           }),
-            impl->active_reconnects.end());
-        impl->RebuildResourceToolsAndAutoActivation();
-      }
-      auto cb = std::move(on_complete);
-      if (cb) {
-        cb(std::move(status));
-      }
-      loop.Complete(op);
-    }
-
-    void RunNext() {
-      if (done) {
-        return;
-      }
-      if (!*alive) {
-        Finish(Fail(ErrorCode::kCancelled, "Operation aborted"));
-        return;
-      }
-      while (pos < targets.size()) {
-        const std::size_t idx = targets[pos++];
-        if (idx >= impl->entries.size()) {
-          continue;
-        }
-        Impl::ServerEntry& entry = impl->entries[idx];
-        impl->UnregisterServerTools(entry);
-        entry.client.reset();
-        entry.snapshot.error_message.clear();
-        entry.snapshot.authorization_url.clear();
-        if (!entry.def.enabled) {
-          entry.snapshot.state = McpServerState::kDisabled;
-          continue;
-        }
-
-        auto self = shared_from_this();
-        auto on_started = [self, idx](McpResult<void> started) {
-          if (self->done) {
-            return;
-          }
-          if (!*self->alive || idx >= self->impl->entries.size()) {
-            self->Finish(Fail(ErrorCode::kCancelled, "Operation aborted"));
-            return;
-          }
-          Impl::ServerEntry& e = self->impl->entries[idx];
-          if (!started.has_value()) {
-            e.snapshot.state =
-                started.error().kind == McpErrorKind::kAuthRequired
-                    ? McpServerState::kNeedsAuth
-                    : McpServerState::kFailed;
-            e.snapshot.error_message = started.error().ToError().message;
-            e.snapshot.authorization_url = started.error().authorization_url;
-            e.client.reset();
-          } else {
-            McpToolRegistrationOptions opts;
-            opts.default_exposure = e.def.exposure;
-            opts.tool_exposure = e.def.tool_exposure;
-            opts.server_description = e.def.description;
-            opts.registered_names_out = &e.registered_tools;
-            const Status reg =
-                RegisterMcpTools(*self->impl->pipeline, *e.client, opts);
-            if (!reg.has_value()) {
-              e.snapshot.state = McpServerState::kFailed;
-              e.snapshot.error_message = reg.error().message;
-              e.client.reset();
-            } else {
-              e.snapshot.state = McpServerState::kConnected;
-              e.snapshot.tool_names = e.registered_tools;
-              e.snapshot.tool_count = e.registered_tools.size();
-              e.snapshot.has_resources = e.client->HasResources();
-              e.snapshot.summary =
-                  McpServerSummary(e.def.description, e.client->Instructions());
-            }
-          }
-          (void)self->loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{0},
-                                              [self]() { self->RunNext(); });
-        };
-
-        if (entry.def.transport == McpTransport::kStdio) {
-          auto client = std::make_unique<McpStdioClient>(loop);
-          McpStdioClient* raw = client.get();
-          entry.client = std::move(client);
-          active = raw->Start(entry.def.stdio, std::move(on_started));
-          return;
-        }
-
-        pike::HttpClient* http = impl->shared_http;
-        if (http == nullptr) {
-          if (!impl->owned_http) {
-            auto created = pike::HttpClient::Create(loop);
-            if (!created.has_value()) {
-              entry.snapshot.state = McpServerState::kFailed;
-              entry.snapshot.error_message = created.error().message;
-              continue;
-            }
-            impl->owned_http =
-                std::make_unique<pike::HttpClient>(std::move(*created));
-          }
-          http = impl->owned_http.get();
-        }
-        const std::string srv = entry.def.http.name;
-        auto client = std::make_unique<McpHttpClient>(
-            loop, *http, [srv, cb = impl->on_oauth](std::string_view url) {
-              if (cb) {
-                cb(srv, url);
-              }
-            });
-        McpHttpClient* raw = client.get();
-        entry.client = std::move(client);
-        active = raw->Start(entry.def.http, std::move(on_started));
-        return;
-      }
-      Finish(Ok());
-    }
-  };
-
   const std::uint64_t reconnect_id = impl_->next_reconnect_id++;
-  auto state = std::make_shared<ReconnectState>(
+  auto state = std::make_shared<Impl::ReconnectState>(
       loop, impl_.get(), impl_->alive, reconnect_id, std::move(targets), op,
       std::move(on_complete));
   auto cancel_fn = [state]() {

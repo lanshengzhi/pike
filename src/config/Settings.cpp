@@ -201,11 +201,7 @@ glz::generic DeepMergeJsonObjects(const glz::generic& base,
   return result;
 }
 
-Settings ProjectSettingsFromJson(const glz::generic& obj) {
-  Settings s;
-  if (!obj.is_object()) {
-    return s;
-  }
+void ProjectModelAndQueueSettings(const glz::generic& obj, Settings& s) {
   if (auto v = AsString(FindField(obj, "defaultProvider"))) {
     s.default_provider = std::move(*v);
   }
@@ -242,6 +238,30 @@ Settings ProjectSettingsFromJson(const glz::generic& obj) {
   if (auto v = AsString(FindField(obj, "theme"))) {
     s.theme = std::move(*v);
   }
+  if (auto v = AsStringArray(FindField(obj, "enabledModels"))) {
+    s.enabled_models = std::move(*v);
+  }
+  if (auto v = AsStringArray(FindField(obj, "defaultTools"))) {
+    s.default_tools = std::move(*v);
+  }
+  if (const auto* tb = FindField(obj, "thinkingBudgets");
+      tb != nullptr && tb->is_object()) {
+    if (auto v = AsNonNegUint(FindField(*tb, "minimal"))) {
+      s.thinking_budgets.minimal = static_cast<std::size_t>(*v);
+    }
+    if (auto v = AsNonNegUint(FindField(*tb, "low"))) {
+      s.thinking_budgets.low = static_cast<std::size_t>(*v);
+    }
+    if (auto v = AsNonNegUint(FindField(*tb, "medium"))) {
+      s.thinking_budgets.medium = static_cast<std::size_t>(*v);
+    }
+    if (auto v = AsNonNegUint(FindField(*tb, "high"))) {
+      s.thinking_budgets.high = static_cast<std::size_t>(*v);
+    }
+  }
+}
+
+void ProjectCompactionSettings(const glz::generic& obj, Settings& s) {
   if (const auto* comp = FindField(obj, "compaction");
       comp != nullptr && comp->is_object()) {
     if (auto v = AsBool(FindField(*comp, "enabled"))) {
@@ -279,33 +299,40 @@ Settings ProjectSettingsFromJson(const glz::generic& obj) {
       s.branch_summary.skip_prompt = *v;
     }
   }
-  if (const auto* retry = FindField(obj, "retry");
-      retry != nullptr && retry->is_object()) {
-    if (auto v = AsBool(FindField(*retry, "enabled"))) {
-      s.retry.enabled = *v;
+}
+
+void ProjectRetrySettings(const glz::generic& obj, Settings& s) {
+  const auto* retry = FindField(obj, "retry");
+  if (retry == nullptr || !retry->is_object()) {
+    return;
+  }
+  if (auto v = AsBool(FindField(*retry, "enabled"))) {
+    s.retry.enabled = *v;
+  }
+  if (auto v = AsNonNegUint(FindField(*retry, "maxRetries"))) {
+    s.retry.max_retries = static_cast<std::uint32_t>(*v);
+  }
+  if (auto v = AsNonNegUint(FindField(*retry, "baseDelayMs"))) {
+    s.retry.base_delay_ms = *v;
+  }
+  if (auto v = AsNonNegUint(FindField(*retry, "maxAgentDelayMs"))) {
+    s.retry.max_agent_delay_ms = *v;
+  }
+  if (const auto* prov = FindField(*retry, "provider");
+      prov != nullptr && prov->is_object()) {
+    if (auto v = AsNonNegUint(FindField(*prov, "timeoutMs"))) {
+      s.retry.provider.timeout_ms = v;
     }
-    if (auto v = AsNonNegUint(FindField(*retry, "maxRetries"))) {
-      s.retry.max_retries = static_cast<std::uint32_t>(*v);
+    if (auto v = AsNonNegUint(FindField(*prov, "maxRetries"))) {
+      s.retry.provider.max_retries = static_cast<std::uint32_t>(*v);
     }
-    if (auto v = AsNonNegUint(FindField(*retry, "baseDelayMs"))) {
-      s.retry.base_delay_ms = *v;
-    }
-    if (auto v = AsNonNegUint(FindField(*retry, "maxAgentDelayMs"))) {
-      s.retry.max_agent_delay_ms = *v;
-    }
-    if (const auto* prov = FindField(*retry, "provider");
-        prov != nullptr && prov->is_object()) {
-      if (auto v = AsNonNegUint(FindField(*prov, "timeoutMs"))) {
-        s.retry.provider.timeout_ms = *v;
-      }
-      if (auto v = AsNonNegUint(FindField(*prov, "maxRetries"))) {
-        s.retry.provider.max_retries = static_cast<std::uint32_t>(*v);
-      }
-      if (auto v = AsNonNegUint(FindField(*prov, "maxRetryDelayMs"))) {
-        s.retry.provider.max_retry_delay_ms = *v;
-      }
+    if (auto v = AsNonNegUint(FindField(*prov, "maxRetryDelayMs"))) {
+      s.retry.provider.max_retry_delay_ms = *v;
     }
   }
+}
+
+void ProjectResourceAndShellSettings(const glz::generic& obj, Settings& s) {
   if (auto v = AsBool(FindField(obj, "hideThinkingBlock"))) {
     s.hide_thinking_block = *v;
   }
@@ -345,6 +372,22 @@ Settings ProjectSettingsFromJson(const glz::generic& obj) {
   if (auto v = AsBool(FindField(obj, "enableSkillCommands"))) {
     s.enable_skill_commands = *v;
   }
+}
+
+std::optional<std::string> AsBoolOrString(const glz::generic* node) {
+  if (node == nullptr) {
+    return std::nullopt;
+  }
+  if (node->is_boolean()) {
+    return node->get_boolean() ? std::string{"true"} : std::string{"false"};
+  }
+  if (node->is_string()) {
+    return node->get_string();
+  }
+  return std::nullopt;
+}
+
+void ProjectTerminalAndImageSettings(const glz::generic& obj, Settings& s) {
   if (const auto* term = FindField(obj, "terminal");
       term != nullptr && term->is_object()) {
     if (auto v = AsBool(FindField(*term, "showImages"))) {
@@ -359,12 +402,8 @@ Settings ProjectSettingsFromJson(const glz::generic& obj) {
     if (auto v = AsBool(FindField(*term, "showTerminalProgress"))) {
       s.terminal.show_terminal_progress = *v;
     }
-    if (const auto* hl = FindField(*term, "hyperlinks")) {
-      if (hl->is_boolean()) {
-        s.terminal.hyperlinks = hl->get_boolean() ? "true" : "false";
-      } else if (hl->is_string()) {
-        s.terminal.hyperlinks = hl->get_string();
-      }
+    if (auto v = AsBoolOrString(FindField(*term, "hyperlinks"))) {
+      s.terminal.hyperlinks = std::move(*v);
     }
     if (const auto* img = FindField(*term, "images")) {
       if (img->is_boolean() && !img->get_boolean()) {
@@ -373,12 +412,8 @@ Settings ProjectSettingsFromJson(const glz::generic& obj) {
         s.terminal.images = img->get_string();
       }
     }
-    if (const auto* tc = FindField(*term, "trueColor")) {
-      if (tc->is_boolean()) {
-        s.terminal.true_color = tc->get_boolean() ? "true" : "false";
-      } else if (tc->is_string()) {
-        s.terminal.true_color = tc->get_string();
-      }
+    if (auto v = AsBoolOrString(FindField(*term, "trueColor"))) {
+      s.terminal.true_color = std::move(*v);
     }
   }
   if (const auto* imgs = FindField(obj, "images");
@@ -390,32 +425,14 @@ Settings ProjectSettingsFromJson(const glz::generic& obj) {
       s.images.block_images = *v;
     }
   }
-  if (auto v = AsStringArray(FindField(obj, "enabledModels"))) {
-    s.enabled_models = std::move(*v);
-  }
-  if (auto v = AsStringArray(FindField(obj, "defaultTools"))) {
-    s.default_tools = std::move(*v);
-  }
+}
+
+void ProjectUiSettings(const glz::generic& obj, Settings& s) {
   if (auto v = AsString(FindField(obj, "doubleEscapeAction"))) {
     s.double_escape_action = std::move(*v);
   }
   if (auto v = AsString(FindField(obj, "treeFilterMode"))) {
     s.tree_filter_mode = std::move(*v);
-  }
-  if (const auto* tb = FindField(obj, "thinkingBudgets");
-      tb != nullptr && tb->is_object()) {
-    if (auto v = AsNonNegUint(FindField(*tb, "minimal"))) {
-      s.thinking_budgets.minimal = static_cast<std::size_t>(*v);
-    }
-    if (auto v = AsNonNegUint(FindField(*tb, "low"))) {
-      s.thinking_budgets.low = static_cast<std::size_t>(*v);
-    }
-    if (auto v = AsNonNegUint(FindField(*tb, "medium"))) {
-      s.thinking_budgets.medium = static_cast<std::size_t>(*v);
-    }
-    if (auto v = AsNonNegUint(FindField(*tb, "high"))) {
-      s.thinking_budgets.high = static_cast<std::size_t>(*v);
-    }
   }
   if (auto v = AsNonNegUint(FindField(obj, "editorPaddingX"))) {
     s.editor_padding_x = static_cast<std::uint32_t>(*v);
@@ -427,7 +444,7 @@ Settings ProjectSettingsFromJson(const glz::generic& obj) {
     s.autocomplete_max_visible = static_cast<std::uint32_t>(*v);
   }
   if (auto v = AsBool(FindField(obj, "showHardwareCursor"))) {
-    s.show_hardware_cursor = *v;
+    s.show_hardware_cursor = v;
   }
   if (const auto* md = FindField(obj, "markdown");
       md != nullptr && md->is_object()) {
@@ -449,6 +466,9 @@ Settings ProjectSettingsFromJson(const glz::generic& obj) {
       s.codemode.inline_budget = static_cast<std::size_t>(*v);
     }
   }
+}
+
+void ProjectNetworkAndFullscreenSettings(const glz::generic& obj, Settings& s) {
   if (auto v = AsString(FindField(obj, "sessionDir"))) {
     if (!v->empty()) {
       s.session_dir = ExpandTilde(*v);
@@ -461,7 +481,7 @@ Settings ProjectSettingsFromJson(const glz::generic& obj) {
     if (idle->is_string() && idle->get_string() == "disabled") {
       s.http_idle_timeout_ms = 0;
     } else if (auto v = AsNonNegUint(idle)) {
-      s.http_idle_timeout_ms = *v;
+      s.http_idle_timeout_ms = v;
     }
   }
   if (auto v = AsString(FindField(obj, "cacheWarming"))) {
@@ -489,7 +509,20 @@ Settings ProjectSettingsFromJson(const glz::generic& obj) {
       s.fullscreen_wheel_scroll_lines = std::to_string(clamped);
     }
   }
+}
 
+Settings ProjectSettingsFromJson(const glz::generic& obj) {
+  Settings s;
+  if (!obj.is_object()) {
+    return s;
+  }
+  ProjectModelAndQueueSettings(obj, s);
+  ProjectCompactionSettings(obj, s);
+  ProjectRetrySettings(obj, s);
+  ProjectResourceAndShellSettings(obj, s);
+  ProjectTerminalAndImageSettings(obj, s);
+  ProjectUiSettings(obj, s);
+  ProjectNetworkAndFullscreenSettings(obj, s);
   return s;
 }
 

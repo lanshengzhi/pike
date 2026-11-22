@@ -328,6 +328,288 @@ class RpcSessionDriver {
     }
   }
 
+  void SubmitSimpleCommand(const std::optional<std::string>& id,
+                           std::string_view cmd_name,
+                           pike::session::SessionCommand cmd) {
+    auto st = runtime_.Session().Submit(std::move(cmd));
+    if (!st.has_value()) {
+      WriteStdoutJsonLine(MakeErrorResponse(id, cmd_name, st.error().message));
+      return;
+    }
+    WriteStdoutJsonLine(MakeSuccessResponse(id, cmd_name));
+  }
+
+  void HandleClearQueue(const std::optional<std::string>& id) {
+    const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
+    JsonArr steering;
+    JsonArr follow_up;
+    for (const pike::session::QueuedPrompt& qp : snap.queued_prompts) {
+      if (qp.delivery == pike::session::PromptDelivery::kSteer) {
+        steering.push_back(qp.text);
+      } else {
+        follow_up.push_back(qp.text);
+      }
+    }
+    auto st = runtime_.Session().Submit(
+        pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
+    if (!st.has_value()) {
+      WriteStdoutJsonLine(
+          MakeErrorResponse(id, "clear_queue", st.error().message));
+      return;
+    }
+    JsonObj data;
+    data["steering"] = std::move(steering);
+    data["followUp"] = std::move(follow_up);
+    WriteStdoutJsonLine(MakeObjectResponse(id, "clear_queue", std::move(data)));
+  }
+
+  bool TryDispatchQueryCommand(const std::optional<std::string>& id,
+                               const std::string& type) {
+    if (type == "get_state") {
+      HandleGetState(id);
+      return true;
+    }
+    if (type == "get_messages") {
+      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
+      JsonObj data;
+      data["messages"] = ParseRawJson(SerializeBranchMessagesJson(snap));
+      WriteStdoutJsonLine(
+          MakeObjectResponse(id, "get_messages", std::move(data)));
+      return true;
+    }
+    if (type == "get_last_assistant_text") {
+      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
+      const auto text = ExtractLastAssistantText(snap);
+      JsonObj data;
+      if (text.has_value()) {
+        data["text"] = *text;
+      } else {
+        data["text"] = nullptr;
+      }
+      WriteStdoutJsonLine(
+          MakeObjectResponse(id, "get_last_assistant_text", std::move(data)));
+      return true;
+    }
+    if (type == "get_session_stats") {
+      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
+      const auto model_info = ResolveCurrentModelInfo(snap);
+      WriteStdoutJsonLine(MakeSuccessResponse(
+          id, "get_session_stats",
+          ParseRawJson(SerializeSessionStatsJson(snap, model_info))));
+      return true;
+    }
+    if (type == "get_commands") {
+      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
+      JsonObj data;
+      data["commands"] = ParseRawJson(SerializeCommandsJson(snap));
+      WriteStdoutJsonLine(
+          MakeObjectResponse(id, "get_commands", std::move(data)));
+      return true;
+    }
+    if (type == "get_fork_messages") {
+      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
+      JsonObj data;
+      data["messages"] = ParseRawJson(SerializeForkMessagesJson(snap));
+      WriteStdoutJsonLine(
+          MakeObjectResponse(id, "get_fork_messages", std::move(data)));
+      return true;
+    }
+    if (type == "get_available_models") {
+      HandleGetAvailableModels(id);
+      return true;
+    }
+    if (type == "get_available_thinking_levels") {
+      HandleGetAvailableThinkingLevels(id);
+      return true;
+    }
+    return false;
+  }
+
+  bool TryDispatchSettingsCommand(const std::optional<std::string>& id,
+                                  const std::string& type, const JsonObj& obj) {
+    if (type == "set_model") {
+      HandleSetModel(id, obj);
+      return true;
+    }
+    if (type == "cycle_model") {
+      HandleCycleModel(id, obj);
+      return true;
+    }
+    if (type == "set_thinking_level") {
+      HandleSetThinkingLevel(id, obj);
+      return true;
+    }
+    if (type == "cycle_thinking_level") {
+      HandleCycleThinkingLevel(id);
+      return true;
+    }
+    if (type == "set_auto_compaction") {
+      const auto enabled = GetOptionalBool(obj, "enabled");
+      if (!enabled.has_value()) {
+        WriteStdoutJsonLine(MakeErrorResponse(
+            id, "set_auto_compaction", "Missing boolean `enabled` field"));
+        return true;
+      }
+      SubmitSimpleCommand(id, "set_auto_compaction",
+                          pike::session::SessionCommand{
+                              pike::session::SetAutoCompaction{*enabled}});
+      return true;
+    }
+    if (type == "set_steering_mode") {
+      const auto mode_str = GetOptionalString(obj, "mode");
+      const auto parsed =
+          mode_str.has_value() ? ParseQueueMode(*mode_str) : std::nullopt;
+      if (!parsed.has_value()) {
+        WriteStdoutJsonLine(MakeErrorResponse(
+            id, "set_steering_mode",
+            "Invalid steering mode; expected \"all\" or \"one-at-a-time\""));
+        return true;
+      }
+      SubmitSimpleCommand(
+          id, "set_steering_mode",
+          pike::session::SessionCommand{
+              pike::session::SetQueueMode{.steering_mode = parsed}});
+      return true;
+    }
+    if (type == "set_follow_up_mode") {
+      const auto mode_str = GetOptionalString(obj, "mode");
+      const auto parsed =
+          mode_str.has_value() ? ParseQueueMode(*mode_str) : std::nullopt;
+      if (!parsed.has_value()) {
+        WriteStdoutJsonLine(MakeErrorResponse(
+            id, "set_follow_up_mode",
+            "Invalid follow-up mode; expected \"all\" or \"one-at-a-time\""));
+        return true;
+      }
+      SubmitSimpleCommand(
+          id, "set_follow_up_mode",
+          pike::session::SessionCommand{
+              pike::session::SetQueueMode{.follow_up_mode = parsed}});
+      return true;
+    }
+    if (type == "set_auto_retry") {
+      const auto enabled = GetOptionalBool(obj, "enabled");
+      if (!enabled.has_value()) {
+        WriteStdoutJsonLine(MakeErrorResponse(
+            id, "set_auto_retry", "Missing boolean `enabled` field"));
+        return true;
+      }
+      SubmitSimpleCommand(
+          id, "set_auto_retry",
+          pike::session::SessionCommand{pike::session::SetAutoRetry{*enabled}});
+      return true;
+    }
+    return false;
+  }
+
+  bool TryDispatchSessionCommand(const std::optional<std::string>& id,
+                                 const std::string& type, const JsonObj& obj) {
+    if (type == "new_session") {
+      const auto parent = GetOptionalString(obj, "parentSession");
+      auto st = runtime_.Session().Submit(
+          pike::session::SessionCommand{pike::session::NewSession{
+              .parent_session = parent.value_or(std::string{}),
+          }});
+      if (!st.has_value()) {
+        WriteStdoutJsonLine(
+            MakeErrorResponse(id, "new_session", st.error().message));
+        return true;
+      }
+      JsonObj data;
+      data["cancelled"] = false;
+      WriteStdoutJsonLine(
+          MakeObjectResponse(id, "new_session", std::move(data)));
+      return true;
+    }
+    if (type == "switch_session") {
+      const auto path = GetOptionalString(obj, "sessionPath");
+      if (!path.has_value() || path->empty()) {
+        WriteStdoutJsonLine(MakeErrorResponse(id, "switch_session",
+                                              "Missing `sessionPath` field"));
+        return true;
+      }
+      auto st = runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::ResumeSession{.session_path_or_id = *path}});
+      if (!st.has_value()) {
+        WriteStdoutJsonLine(
+            MakeErrorResponse(id, "switch_session", st.error().message));
+        return true;
+      }
+      JsonObj data;
+      data["cancelled"] = false;
+      WriteStdoutJsonLine(
+          MakeObjectResponse(id, "switch_session", std::move(data)));
+      return true;
+    }
+    if (type == "fork") {
+      const auto entry_id = GetOptionalString(obj, "entryId");
+      if (!entry_id.has_value() || entry_id->empty()) {
+        WriteStdoutJsonLine(
+            MakeErrorResponse(id, "fork", "Missing `entryId` field"));
+        return true;
+      }
+      auto st = runtime_.Session().Submit(
+          pike::session::SessionCommand{pike::session::ForkSession{
+              .entry_id = *entry_id, .at_entry = false}});
+      if (!st.has_value()) {
+        WriteStdoutJsonLine(MakeErrorResponse(id, "fork", st.error().message));
+        return true;
+      }
+      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
+      JsonObj data;
+      data["text"] = snap.forked_editor_text;
+      data["cancelled"] = false;
+      WriteStdoutJsonLine(MakeObjectResponse(id, "fork", std::move(data)));
+      return true;
+    }
+    if (type == "clone") {
+      auto st = runtime_.Session().Submit(
+          pike::session::SessionCommand{pike::session::CloneSession{}});
+      if (!st.has_value()) {
+        WriteStdoutJsonLine(MakeErrorResponse(id, "clone", st.error().message));
+        return true;
+      }
+      JsonObj data;
+      data["cancelled"] = false;
+      WriteStdoutJsonLine(MakeObjectResponse(id, "clone", std::move(data)));
+      return true;
+    }
+    if (type == "set_session_name") {
+      const auto raw_name = GetOptionalString(obj, "name");
+      const std::string name =
+          raw_name.has_value() ? TrimWhitespace(*raw_name) : std::string{};
+      if (name.empty()) {
+        WriteStdoutJsonLine(MakeErrorResponse(id, "set_session_name",
+                                              "Session name cannot be empty"));
+        return true;
+      }
+      SubmitSimpleCommand(
+          id, "set_session_name",
+          pike::session::SessionCommand{pike::session::SetSessionName{name}});
+      return true;
+    }
+    if (type == "export_html") {
+      const auto output_path = GetOptionalString(obj, "outputPath");
+      auto st = runtime_.Session().Submit(
+          pike::session::SessionCommand{pike::session::ExportSession{
+              .output_path = output_path.value_or(std::string{}),
+              .format = pike::session::SessionExportFormat::kHtml,
+          }});
+      if (!st.has_value()) {
+        WriteStdoutJsonLine(
+            MakeErrorResponse(id, "export_html", st.error().message));
+        return true;
+      }
+      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
+      JsonObj data;
+      data["path"] = snap.last_export_path;
+      WriteStdoutJsonLine(
+          MakeObjectResponse(id, "export_html", std::move(data)));
+      return true;
+    }
+    return false;
+  }
+
   void DispatchCommand(const std::optional<std::string>& id,
                        const std::string& type, const JsonObj& obj) {
     if (type == "prompt") {
@@ -345,38 +627,13 @@ class RpcSessionDriver {
       return;
     }
     if (type == "abort") {
-      auto st = runtime_.Session().Submit(
+      SubmitSimpleCommand(
+          id, "abort",
           pike::session::SessionCommand{pike::session::InterruptRun{}});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(MakeErrorResponse(id, "abort", st.error().message));
-        return;
-      }
-      WriteStdoutJsonLine(MakeSuccessResponse(id, "abort"));
       return;
     }
     if (type == "clear_queue") {
-      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
-      JsonArr steering;
-      JsonArr follow_up;
-      for (const pike::session::QueuedPrompt& qp : snap.queued_prompts) {
-        if (qp.delivery == pike::session::PromptDelivery::kSteer) {
-          steering.push_back(qp.text);
-        } else {
-          follow_up.push_back(qp.text);
-        }
-      }
-      auto st = runtime_.Session().Submit(
-          pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(
-            MakeErrorResponse(id, "clear_queue", st.error().message));
-        return;
-      }
-      JsonObj data;
-      data["steering"] = std::move(steering);
-      data["followUp"] = std::move(follow_up);
-      WriteStdoutJsonLine(
-          MakeObjectResponse(id, "clear_queue", std::move(data)));
+      HandleClearQueue(id);
       return;
     }
     if (type == "bash") {
@@ -384,284 +641,24 @@ class RpcSessionDriver {
       return;
     }
     if (type == "abort_bash") {
-      auto st = runtime_.Session().Submit(
+      SubmitSimpleCommand(
+          id, "abort_bash",
           pike::session::SessionCommand{pike::session::AbortUserBash{}});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(
-            MakeErrorResponse(id, "abort_bash", st.error().message));
-        return;
-      }
-      WriteStdoutJsonLine(MakeSuccessResponse(id, "abort_bash"));
-      return;
-    }
-    if (type == "get_state") {
-      HandleGetState(id);
-      return;
-    }
-    if (type == "get_messages") {
-      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
-      JsonObj data;
-      data["messages"] = ParseRawJson(SerializeBranchMessagesJson(snap));
-      WriteStdoutJsonLine(
-          MakeObjectResponse(id, "get_messages", std::move(data)));
-      return;
-    }
-    if (type == "get_last_assistant_text") {
-      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
-      const auto text = ExtractLastAssistantText(snap);
-      JsonObj data;
-      if (text.has_value()) {
-        data["text"] = *text;
-      } else {
-        data["text"] = nullptr;
-      }
-      WriteStdoutJsonLine(
-          MakeObjectResponse(id, "get_last_assistant_text", std::move(data)));
-      return;
-    }
-    if (type == "get_session_stats") {
-      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
-      const auto model_info = ResolveCurrentModelInfo(snap);
-      WriteStdoutJsonLine(MakeSuccessResponse(
-          id, "get_session_stats",
-          ParseRawJson(SerializeSessionStatsJson(snap, model_info))));
-      return;
-    }
-    if (type == "get_commands") {
-      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
-      JsonObj data;
-      data["commands"] = ParseRawJson(SerializeCommandsJson(snap));
-      WriteStdoutJsonLine(
-          MakeObjectResponse(id, "get_commands", std::move(data)));
-      return;
-    }
-    if (type == "get_fork_messages") {
-      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
-      JsonObj data;
-      data["messages"] = ParseRawJson(SerializeForkMessagesJson(snap));
-      WriteStdoutJsonLine(
-          MakeObjectResponse(id, "get_fork_messages", std::move(data)));
-      return;
-    }
-    if (type == "set_model") {
-      HandleSetModel(id, obj);
-      return;
-    }
-    if (type == "cycle_model") {
-      HandleCycleModel(id, obj);
-      return;
-    }
-    if (type == "get_available_models") {
-      HandleGetAvailableModels(id);
-      return;
-    }
-    if (type == "set_thinking_level") {
-      HandleSetThinkingLevel(id, obj);
-      return;
-    }
-    if (type == "cycle_thinking_level") {
-      HandleCycleThinkingLevel(id);
-      return;
-    }
-    if (type == "get_available_thinking_levels") {
-      HandleGetAvailableThinkingLevels(id);
       return;
     }
     if (type == "compact") {
       HandleCompact(id, obj);
       return;
     }
-    if (type == "set_auto_compaction") {
-      const auto enabled = GetOptionalBool(obj, "enabled");
-      if (!enabled.has_value()) {
-        WriteStdoutJsonLine(MakeErrorResponse(
-            id, "set_auto_compaction", "Missing boolean `enabled` field"));
-        return;
-      }
-      auto st = runtime_.Session().Submit(pike::session::SessionCommand{
-          pike::session::SetAutoCompaction{.enabled = *enabled}});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(
-            MakeErrorResponse(id, "set_auto_compaction", st.error().message));
-        return;
-      }
-      WriteStdoutJsonLine(MakeSuccessResponse(id, "set_auto_compaction"));
-      return;
-    }
-    if (type == "set_steering_mode") {
-      const auto mode_str = GetOptionalString(obj, "mode");
-      const auto parsed =
-          mode_str.has_value() ? ParseQueueMode(*mode_str) : std::nullopt;
-      if (!parsed.has_value()) {
-        WriteStdoutJsonLine(MakeErrorResponse(
-            id, "set_steering_mode",
-            "Invalid steering mode; expected \"all\" or \"one-at-a-time\""));
-        return;
-      }
-      auto st = runtime_.Session().Submit(pike::session::SessionCommand{
-          pike::session::SetQueueMode{.steering_mode = *parsed}});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(
-            MakeErrorResponse(id, "set_steering_mode", st.error().message));
-        return;
-      }
-      WriteStdoutJsonLine(MakeSuccessResponse(id, "set_steering_mode"));
-      return;
-    }
-    if (type == "set_follow_up_mode") {
-      const auto mode_str = GetOptionalString(obj, "mode");
-      const auto parsed =
-          mode_str.has_value() ? ParseQueueMode(*mode_str) : std::nullopt;
-      if (!parsed.has_value()) {
-        WriteStdoutJsonLine(MakeErrorResponse(
-            id, "set_follow_up_mode",
-            "Invalid follow-up mode; expected \"all\" or \"one-at-a-time\""));
-        return;
-      }
-      auto st = runtime_.Session().Submit(pike::session::SessionCommand{
-          pike::session::SetQueueMode{.follow_up_mode = *parsed}});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(
-            MakeErrorResponse(id, "set_follow_up_mode", st.error().message));
-        return;
-      }
-      WriteStdoutJsonLine(MakeSuccessResponse(id, "set_follow_up_mode"));
-      return;
-    }
-    if (type == "set_auto_retry") {
-      const auto enabled = GetOptionalBool(obj, "enabled");
-      if (!enabled.has_value()) {
-        WriteStdoutJsonLine(MakeErrorResponse(
-            id, "set_auto_retry", "Missing boolean `enabled` field"));
-        return;
-      }
-      auto st = runtime_.Session().Submit(pike::session::SessionCommand{
-          pike::session::SetAutoRetry{.enabled = *enabled}});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(
-            MakeErrorResponse(id, "set_auto_retry", st.error().message));
-        return;
-      }
-      WriteStdoutJsonLine(MakeSuccessResponse(id, "set_auto_retry"));
-      return;
-    }
     if (type == "abort_retry") {
-      auto st = runtime_.Session().Submit(
+      SubmitSimpleCommand(
+          id, "abort_retry",
           pike::session::SessionCommand{pike::session::AbortRetry{}});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(
-            MakeErrorResponse(id, "abort_retry", st.error().message));
-        return;
-      }
-      WriteStdoutJsonLine(MakeSuccessResponse(id, "abort_retry"));
       return;
     }
-    if (type == "new_session") {
-      const auto parent = GetOptionalString(obj, "parentSession");
-      auto st = runtime_.Session().Submit(
-          pike::session::SessionCommand{pike::session::NewSession{
-              .parent_session = parent.value_or(std::string{}),
-          }});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(
-            MakeErrorResponse(id, "new_session", st.error().message));
-        return;
-      }
-      JsonObj data;
-      data["cancelled"] = false;
-      WriteStdoutJsonLine(
-          MakeObjectResponse(id, "new_session", std::move(data)));
-      return;
-    }
-    if (type == "switch_session") {
-      const auto path = GetOptionalString(obj, "sessionPath");
-      if (!path.has_value() || path->empty()) {
-        WriteStdoutJsonLine(MakeErrorResponse(id, "switch_session",
-                                              "Missing `sessionPath` field"));
-        return;
-      }
-      auto st = runtime_.Session().Submit(pike::session::SessionCommand{
-          pike::session::ResumeSession{.session_path_or_id = *path}});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(
-            MakeErrorResponse(id, "switch_session", st.error().message));
-        return;
-      }
-      JsonObj data;
-      data["cancelled"] = false;
-      WriteStdoutJsonLine(
-          MakeObjectResponse(id, "switch_session", std::move(data)));
-      return;
-    }
-    if (type == "fork") {
-      const auto entry_id = GetOptionalString(obj, "entryId");
-      if (!entry_id.has_value() || entry_id->empty()) {
-        WriteStdoutJsonLine(
-            MakeErrorResponse(id, "fork", "Missing `entryId` field"));
-        return;
-      }
-      auto st = runtime_.Session().Submit(
-          pike::session::SessionCommand{pike::session::ForkSession{
-              .entry_id = *entry_id, .at_entry = false}});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(MakeErrorResponse(id, "fork", st.error().message));
-        return;
-      }
-      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
-      JsonObj data;
-      data["text"] = snap.forked_editor_text;
-      data["cancelled"] = false;
-      WriteStdoutJsonLine(MakeObjectResponse(id, "fork", std::move(data)));
-      return;
-    }
-    if (type == "clone") {
-      auto st = runtime_.Session().Submit(
-          pike::session::SessionCommand{pike::session::CloneSession{}});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(MakeErrorResponse(id, "clone", st.error().message));
-        return;
-      }
-      JsonObj data;
-      data["cancelled"] = false;
-      WriteStdoutJsonLine(MakeObjectResponse(id, "clone", std::move(data)));
-      return;
-    }
-    if (type == "set_session_name") {
-      const auto raw_name = GetOptionalString(obj, "name");
-      const std::string name =
-          raw_name.has_value() ? TrimWhitespace(*raw_name) : std::string{};
-      if (name.empty()) {
-        WriteStdoutJsonLine(MakeErrorResponse(id, "set_session_name",
-                                              "Session name cannot be empty"));
-        return;
-      }
-      auto st = runtime_.Session().Submit(pike::session::SessionCommand{
-          pike::session::SetSessionName{.name = name}});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(
-            MakeErrorResponse(id, "set_session_name", st.error().message));
-        return;
-      }
-      WriteStdoutJsonLine(MakeSuccessResponse(id, "set_session_name"));
-      return;
-    }
-    if (type == "export_html") {
-      const auto output_path = GetOptionalString(obj, "outputPath");
-      auto st = runtime_.Session().Submit(
-          pike::session::SessionCommand{pike::session::ExportSession{
-              .output_path = output_path.value_or(std::string{}),
-              .format = pike::session::SessionExportFormat::kHtml,
-          }});
-      if (!st.has_value()) {
-        WriteStdoutJsonLine(
-            MakeErrorResponse(id, "export_html", st.error().message));
-        return;
-      }
-      const pike::session::ReadModelBase snap = runtime_.Session().Snapshot();
-      JsonObj data;
-      data["path"] = snap.last_export_path;
-      WriteStdoutJsonLine(
-          MakeObjectResponse(id, "export_html", std::move(data)));
+    if (TryDispatchQueryCommand(id, type) ||
+        TryDispatchSettingsCommand(id, type, obj) ||
+        TryDispatchSessionCommand(id, type, obj)) {
       return;
     }
 
@@ -1100,6 +1097,81 @@ class RpcSessionDriver {
   pike::session::ReadModelSubscription subscription_;
 };
 
+struct RpcStdinPump {
+  pike::frontend::FrontendRuntime& runtime;
+  RpcSessionDriver& driver;
+  pike::EventLoop& loop;
+  pike::OpId shutdown_op{0};
+  std::string read_buffer{};
+  bool fd_registered{false};
+  bool closed{false};
+
+  void FlushLines() {
+    while (true) {
+      const std::size_t nl = read_buffer.find('\n');
+      if (nl == std::string::npos) {
+        break;
+      }
+      std::string line = read_buffer.substr(0, nl);
+      read_buffer.erase(0, nl + 1);
+      if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+      }
+      driver.HandleLine(line);
+    }
+  }
+
+  void HandleEof() {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    if (!read_buffer.empty()) {
+      if (read_buffer.back() == '\r') {
+        read_buffer.pop_back();
+      }
+      std::string trailing = std::move(read_buffer);
+      read_buffer.clear();
+      if (!trailing.empty()) {
+        driver.HandleLine(trailing);
+      }
+    }
+    if (fd_registered) {
+      (void)loop.RemoveFd(STDIN_FILENO);
+      fd_registered = false;
+    }
+    if (runtime.Session().HasActiveWork()) {
+      (void)runtime.Session().Submit(
+          pike::session::SessionCommand{pike::session::InterruptRun{}});
+    }
+    loop.Complete(shutdown_op);
+  }
+
+  void DrainStdin() {
+    char chunk[8192];
+    while (!closed) {
+      const ssize_t n = ::read(STDIN_FILENO, chunk, sizeof(chunk));
+      if (n > 0) {
+        read_buffer.append(chunk, static_cast<std::size_t>(n));
+        FlushLines();
+        continue;
+      }
+      if (n == 0) {
+        HandleEof();
+        return;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        return;
+      }
+      HandleEof();
+      return;
+    }
+  }
+};
+
 }  // namespace
 
 int RunRpcMode(const RpcOptions& options) {
@@ -1133,7 +1205,12 @@ int RunRpcMode(const RpcOptions& options) {
 
   RpcSessionDriver driver{**runtime};
   pike::EventLoop& loop = (*runtime)->Loop();
-  const pike::OpId shutdown_op = loop.CreateOp();
+  RpcStdinPump pump{
+      .runtime = **runtime,
+      .driver = driver,
+      .loop = loop,
+      .shutdown_op = loop.CreateOp(),
+  };
 
   // Configure stdin non-blocking so the single-threaded EventLoop drives
   // incoming JSONL commands concurrently with active streams and tool calls.
@@ -1142,124 +1219,50 @@ int RunRpcMode(const RpcOptions& options) {
     (void)::fcntl(STDIN_FILENO, F_SETFL, orig_flags | O_NONBLOCK);
   }
 
-  std::string read_buffer;
-  bool fd_registered = false;
-  bool closed = false;
-
-  auto flush_lines = [&]() {
-    while (true) {
-      const std::size_t nl = read_buffer.find('\n');
-      if (nl == std::string::npos) {
-        break;
-      }
-      std::string line = read_buffer.substr(0, nl);
-      read_buffer.erase(0, nl + 1);
-      if (!line.empty() && line.back() == '\r') {
-        line.pop_back();
-      }
-      driver.HandleLine(line);
-    }
-  };
-
-  auto handle_eof = [&]() {
-    if (closed) {
-      return;
-    }
-    closed = true;
-    if (!read_buffer.empty()) {
-      if (read_buffer.back() == '\r') {
-        read_buffer.pop_back();
-      }
-      std::string trailing = std::move(read_buffer);
-      read_buffer.clear();
-      if (!trailing.empty()) {
-        driver.HandleLine(trailing);
-      }
-    }
-    if (fd_registered) {
-      (void)loop.RemoveFd(STDIN_FILENO);
-      fd_registered = false;
-    }
-    if ((*runtime)->Session().HasActiveWork()) {
-      (void)(*runtime)->Session().Submit(
-          pike::session::SessionCommand{pike::session::InterruptRun{}});
-    }
-    loop.Complete(shutdown_op);
-  };
-
-  auto drain_stdin = [&]() {
-    char chunk[8192];
-    while (!closed) {
-      const ssize_t n = ::read(STDIN_FILENO, chunk, sizeof(chunk));
-      if (n > 0) {
-        read_buffer.append(chunk, static_cast<std::size_t>(n));
-        flush_lines();
-        continue;
-      }
-      if (n == 0) {
-        handle_eof();
-        return;
-      }
-      if (errno == EINTR) {
-        continue;
-      }
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        return;
-      }
-      handle_eof();
-      return;
-    }
-  };
-
   const pike::Status reg = loop.RegisterFd(
       STDIN_FILENO, EPOLLIN | EPOLLRDHUP | EPOLLHUP,
-      [&drain_stdin, &handle_eof](std::uint32_t events) {
+      [&pump](std::uint32_t events) {
         if ((events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP | EPOLLERR)) != 0U) {
-          drain_stdin();
+          pump.DrainStdin();
           if ((events & (EPOLLHUP | EPOLLRDHUP | EPOLLERR)) != 0U) {
-            handle_eof();
+            pump.HandleEof();
           }
         }
       });
 
   if (reg.has_value()) {
-    fd_registered = true;
+    pump.fd_registered = true;
   } else {
     // Regular files and /dev/null return EPERM from epoll_ctl; drain them on
     // the reactor's first tick instead.
-    (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{0},
-                                  [&drain_stdin, &handle_eof]() {
-                                    drain_stdin();
-                                    handle_eof();
-                                  });
+    (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{0}, [&pump]() {
+      pump.DrainStdin();
+      pump.HandleEof();
+    });
   }
 
   // Top-level CLI driver pump (permitted outer boundary per ADR-0012).
-  while (!closed) {
+  int exit_code = 0;
+  while (!pump.closed) {
     const pike::Status st = loop.RunUntil(
-        shutdown_op, pike::EventLoop::Now() + std::chrono::hours{24});
+        pump.shutdown_op, pike::EventLoop::Now() + std::chrono::hours{24});
     if (st.has_value()) {
       break;
     }
     if (st.error().code != pike::ErrorCode::kTimeout) {
       WriteStderrLine(pike::FormatError(st.error()));
-      if (fd_registered) {
-        (void)loop.RemoveFd(STDIN_FILENO);
-      }
-      if (orig_flags >= 0) {
-        (void)::fcntl(STDIN_FILENO, F_SETFL, orig_flags);
-      }
-      return 1;
+      exit_code = 1;
+      break;
     }
   }
 
-  if (fd_registered) {
+  if (pump.fd_registered) {
     (void)loop.RemoveFd(STDIN_FILENO);
   }
   if (orig_flags >= 0) {
     (void)::fcntl(STDIN_FILENO, F_SETFL, orig_flags);
   }
-  return 0;
+  return exit_code;
 }
 
 }  // namespace pike::cli

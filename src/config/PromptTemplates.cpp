@@ -211,6 +211,81 @@ std::vector<std::string> ParseCommandArgs(std::string_view args_string) {
   return args;
 }
 
+namespace {
+
+bool TrySubstituteDefaultExpr(std::string_view inner,
+                              const std::vector<std::string>& args,
+                              std::string_view all_args, std::string& out) {
+  const std::size_t sep = inner.find(":-");
+  if (sep == std::string_view::npos) {
+    return false;
+  }
+  const std::string_view target = inner.substr(0, sep);
+  const std::string_view default_val = inner.substr(sep + 2);
+  if (target == "@" || target == "ARGUMENTS") {
+    out += all_args.empty() ? default_val : all_args;
+    return true;
+  }
+  const auto idx = ParseDecimal(target);
+  if (!idx.has_value()) {
+    return false;
+  }
+  std::string_view val;
+  if (*idx >= 1 && *idx - 1 < args.size()) {
+    val = args[*idx - 1];
+  }
+  out += val.empty() ? default_val : val;
+  return true;
+}
+
+bool TrySubstituteSliceExpr(std::string_view inner,
+                            const std::vector<std::string>& args,
+                            std::string& out) {
+  if (!inner.starts_with("@:")) {
+    return false;
+  }
+  const std::string_view rest = inner.substr(2);
+  const std::size_t second_colon = rest.find(':');
+  if (second_colon == std::string_view::npos) {
+    const auto start_1 = ParseDecimal(rest);
+    if (!start_1.has_value()) {
+      return false;
+    }
+    const std::size_t start = *start_1 == 0 ? 0 : *start_1 - 1;
+    out += JoinArgs(args, start);
+    return true;
+  }
+  const auto start_1 = ParseDecimal(rest.substr(0, second_colon));
+  const auto len = ParseDecimal(rest.substr(second_colon + 1));
+  if (!start_1.has_value() || !len.has_value()) {
+    return false;
+  }
+  const std::size_t start = *start_1 == 0 ? 0 : *start_1 - 1;
+  out += JoinArgs(args, start, len);
+  return true;
+}
+
+bool TrySubstituteBracedExpr(std::string_view content, std::size_t& i,
+                             const std::vector<std::string>& args,
+                             std::string_view all_args, std::string& out) {
+  if (i + 1 >= content.size() || content[i + 1] != '{') {
+    return false;
+  }
+  const std::size_t close = content.find('}', i + 2);
+  if (close == std::string_view::npos) {
+    return false;
+  }
+  const std::string_view inner = content.substr(i + 2, close - (i + 2));
+  if (TrySubstituteDefaultExpr(inner, args, all_args, out) ||
+      TrySubstituteSliceExpr(inner, args, out)) {
+    i = close + 1;
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
 std::string SubstituteTemplateArgs(std::string_view content,
                                    const std::vector<std::string>& args) {
   const std::string all_args = JoinArgs(args, 0);
@@ -225,55 +300,8 @@ std::string SubstituteTemplateArgs(std::string_view content,
     }
 
     // Form 1 & 2: ${...}
-    if (i + 1 < content.size() && content[i + 1] == '{') {
-      const std::size_t close = content.find('}', i + 2);
-      if (close != std::string_view::npos) {
-        const std::string_view inner = content.substr(i + 2, close - (i + 2));
-
-        // Form 1: ${(\d+|ARGUMENTS|@):-([^}]*)}
-        if (const std::size_t sep = inner.find(":-");
-            sep != std::string_view::npos) {
-          const std::string_view target = inner.substr(0, sep);
-          const std::string_view default_val = inner.substr(sep + 2);
-          if (target == "@" || target == "ARGUMENTS") {
-            out += all_args.empty() ? std::string{default_val} : all_args;
-            i = close + 1;
-            continue;
-          }
-          if (const auto idx = ParseDecimal(target); idx.has_value()) {
-            std::string val;
-            if (*idx >= 1 && *idx - 1 < args.size()) {
-              val = args[*idx - 1];
-            }
-            out += val.empty() ? std::string{default_val} : val;
-            i = close + 1;
-            continue;
-          }
-        }
-
-        // Form 2: ${@:(\d+)(?::(\d+))?}
-        if (inner.starts_with("@:")) {
-          const std::string_view rest = inner.substr(2);
-          const std::size_t second_colon = rest.find(':');
-          if (second_colon == std::string_view::npos) {
-            if (const auto start_1 = ParseDecimal(rest); start_1.has_value()) {
-              const std::size_t start = *start_1 == 0 ? 0 : *start_1 - 1;
-              out += JoinArgs(args, start);
-              i = close + 1;
-              continue;
-            }
-          } else {
-            const auto start_1 = ParseDecimal(rest.substr(0, second_colon));
-            const auto len = ParseDecimal(rest.substr(second_colon + 1));
-            if (start_1.has_value() && len.has_value()) {
-              const std::size_t start = *start_1 == 0 ? 0 : *start_1 - 1;
-              out += JoinArgs(args, start, *len);
-              i = close + 1;
-              continue;
-            }
-          }
-        }
-      }
+    if (TrySubstituteBracedExpr(content, i, args, all_args, out)) {
+      continue;
     }
 
     // Form 3: $ARGUMENTS

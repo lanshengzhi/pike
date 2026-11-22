@@ -1296,6 +1296,89 @@ struct McpOAuthSession::Impl {
         });
   }
 
+  struct AuthState : std::enable_shared_from_this<AuthState> {
+    Impl* impl{nullptr};
+    std::shared_ptr<bool> alive{};
+    std::unique_ptr<LoopbackListener> listener{};
+    std::string redirect_uri{};
+    std::string verifier{};
+    std::string resource{};
+    RecoverCallback on_complete{};
+    McpOperation token_op{};
+    bool done{false};
+
+    void Finish(McpResult<void> result) {
+      if (done) {
+        return;
+      }
+      done = true;
+      listener.reset();
+      token_op = {};
+      RecoverCallback cb = std::move(on_complete);
+      if (cb) {
+        cb(std::move(result));
+      }
+    }
+
+    void HandleTokenResponse(Result<FormResponse> response) {
+      if (!*alive || done) {
+        return;
+      }
+      if (!response.has_value()) {
+        Finish(std::unexpected(impl->MapTokenError(response.error())));
+        return;
+      }
+      auto parsed = impl->ParseTokenResponse(*response, {});
+      if (!parsed.has_value()) {
+        const pike::Error& error = parsed.error();
+        if (error.code == ErrorCode::kAuthError ||
+            error.code == ErrorCode::kUpstreamBadRequest) {
+          Finish(std::unexpected(impl->AuthRequired(
+              "MCP OAuth authorization failed: " + error.message,
+              static_cast<long>(error.sys_or_http_code))));
+          return;
+        }
+        Finish(std::unexpected(impl->MapTokenError(error)));
+        return;
+      }
+      impl->authorized_once = true;
+      Finish(impl->PersistCredential(std::move(*parsed)));
+    }
+
+    void HandleAuthCode(Result<std::string> code) {
+      if (!*alive || done) {
+        return;
+      }
+      listener.reset();
+      if (!code.has_value()) {
+        const pike::Error& error = code.error();
+        if (error.code == ErrorCode::kAuthError) {
+          Finish(std::unexpected(impl->AuthRequired(
+              "MCP OAuth authorization failed: " + error.message)));
+          return;
+        }
+        Finish(std::unexpected(impl->MapTokenError(error)));
+        return;
+      }
+
+      std::string form;
+      AppendFormField(form, "grant_type", "authorization_code", true);
+      AppendFormField(form, "code", *code, false);
+      AppendFormField(form, "redirect_uri", redirect_uri, false);
+      AppendFormField(form, "client_id", impl->config.client_id, false);
+      AppendFormField(form, "code_verifier", verifier, false);
+      if (!resource.empty()) {
+        AppendFormField(form, "resource", resource, false);
+      }
+
+      auto self = shared_from_this();
+      token_op = impl->StartPostForm(
+          std::move(form), [self](Result<FormResponse> response) {
+            self->HandleTokenResponse(std::move(response));
+          });
+    }
+  };
+
   [[nodiscard]] McpOperation StartAuthorizeInteractive(
       RecoverCallback on_complete) {
     const Status valid = Validate(true);
@@ -1328,31 +1411,6 @@ struct McpOAuthSession::Impl {
       return {};
     }
 
-    struct AuthState {
-      Impl* impl{nullptr};
-      std::shared_ptr<bool> alive{};
-      std::unique_ptr<LoopbackListener> listener{};
-      std::string redirect_uri{};
-      std::string verifier{};
-      std::string resource{};
-      RecoverCallback on_complete{};
-      McpOperation token_op{};
-      bool done{false};
-
-      void Finish(McpResult<void> result) {
-        if (done) {
-          return;
-        }
-        done = true;
-        listener.reset();
-        token_op = {};
-        RecoverCallback cb = std::move(on_complete);
-        if (cb) {
-          cb(std::move(result));
-        }
-      }
-    };
-
     auto auth = std::make_shared<AuthState>();
     auth->impl = this;
     auth->alive = alive;
@@ -1372,59 +1430,7 @@ struct McpOAuthSession::Impl {
     auth->listener->StartWaitForCode(
         pike::EventLoop::Now() + config.authorize_timeout, *state_token,
         [auth](Result<std::string> code) {
-          if (!*auth->alive || auth->done) {
-            return;
-          }
-          auth->listener.reset();
-          if (!code.has_value()) {
-            const pike::Error& error = code.error();
-            if (error.code == ErrorCode::kAuthError) {
-              auth->Finish(std::unexpected(auth->impl->AuthRequired(
-                  "MCP OAuth authorization failed: " + error.message)));
-              return;
-            }
-            auth->Finish(std::unexpected(auth->impl->MapTokenError(error)));
-            return;
-          }
-
-          std::string form;
-          AppendFormField(form, "grant_type", "authorization_code", true);
-          AppendFormField(form, "code", *code, false);
-          AppendFormField(form, "redirect_uri", auth->redirect_uri, false);
-          AppendFormField(form, "client_id", auth->impl->config.client_id,
-                          false);
-          AppendFormField(form, "code_verifier", auth->verifier, false);
-          if (!auth->resource.empty()) {
-            AppendFormField(form, "resource", auth->resource, false);
-          }
-
-          auth->token_op = auth->impl->StartPostForm(
-              std::move(form), [auth](Result<FormResponse> response) {
-                if (!*auth->alive || auth->done) {
-                  return;
-                }
-                if (!response.has_value()) {
-                  auth->Finish(std::unexpected(
-                      auth->impl->MapTokenError(response.error())));
-                  return;
-                }
-                auto parsed = auth->impl->ParseTokenResponse(*response, {});
-                if (!parsed.has_value()) {
-                  const pike::Error& error = parsed.error();
-                  if (error.code == ErrorCode::kAuthError ||
-                      error.code == ErrorCode::kUpstreamBadRequest) {
-                    auth->Finish(std::unexpected(auth->impl->AuthRequired(
-                        "MCP OAuth authorization failed: " + error.message,
-                        static_cast<long>(error.sys_or_http_code))));
-                    return;
-                  }
-                  auth->Finish(
-                      std::unexpected(auth->impl->MapTokenError(error)));
-                  return;
-                }
-                auth->impl->authorized_once = true;
-                auth->Finish(auth->impl->PersistCredential(std::move(*parsed)));
-              });
+          auth->HandleAuthCode(std::move(code));
         });
 
     return McpOperation{

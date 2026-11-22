@@ -27,9 +27,12 @@ using pike::EventLoop;
 constexpr const char* kScriptFilename = "codemode.js";
 constexpr std::string_view kOptionsPrefix = "// @options:";
 constexpr std::uint64_t kMaxTimeoutMs = 2'147'483'647ULL;
-constexpr std::size_t kMaxStoreValueChars = 256u * 1024u;
-constexpr std::size_t kMaxStoreTotalChars = 1024u * 1024u;
-constexpr std::size_t kMaxOutputChars = 16u * 1024u * 1024u;
+constexpr std::size_t kMaxStoreValueChars =
+    std::size_t{256} * std::size_t{1024};
+constexpr std::size_t kMaxStoreTotalChars =
+    std::size_t{1024} * std::size_t{1024};
+constexpr std::size_t kMaxOutputChars =
+    std::size_t{16} * std::size_t{1024} * std::size_t{1024};
 constexpr std::size_t kMaxOutputItems = 100'000u;
 
 std::string_view TrimLeftSpaces(std::string_view s) {
@@ -1127,6 +1130,68 @@ pike::Status SettleCall(JSContext* ctx, PendingCall& call) {
   return pike::Ok();
 }
 
+void DispatchPendingCall(RunState& state, PendingCall& call,
+                         CodemodeHostCallback complete) {
+  if (call.kind == PendingKind::kModelClassify) {
+    if (!state.models.has_value() || !state.models->classify) {
+      complete(CodemodeHostOutcome{
+          .success = false,
+          .error = pike::MakeError(
+              pike::ErrorCode::kToolExecutionFailed,
+              "models.classify() is not supported by the active gateway"),
+      });
+      return;
+    }
+    call.operation = state.models->classify(
+        call.provider, call.model_id, call.arguments, std::move(complete));
+    return;
+  }
+
+  if (call.kind == PendingKind::kModelGenerateImages) {
+    if (!state.models.has_value() || !state.models->generate_images) {
+      complete(CodemodeHostOutcome{
+          .success = false,
+          .error = pike::MakeError(
+              pike::ErrorCode::kToolExecutionFailed,
+              "models.generateImages() is not supported by the active gateway"),
+      });
+      return;
+    }
+    call.operation = state.models->generate_images(
+        call.provider, call.model_id, call.arguments, std::move(complete));
+    return;
+  }
+
+  if (!state.invoker) {
+    complete(CodemodeHostOutcome{
+        .success = false,
+        .content = {},
+        .error =
+            pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                            "codemode: the host tool bridge is not configured"),
+    });
+    return;
+  }
+
+  call.operation = state.invoker(
+      CodemodeHostCall{.name = call.name, .arguments = call.arguments},
+      std::move(complete));
+}
+
+void CancelPendingCalls(std::vector<std::shared_ptr<PendingCall>>& pending) {
+  for (const std::shared_ptr<PendingCall>& call : pending) {
+    if (call->done) {
+      continue;
+    }
+    call->done = true;
+    call->cancelled = true;
+    if (call->operation.cancel) {
+      auto cancel = std::move(call->operation.cancel);
+      cancel();
+    }
+  }
+}
+
 pike::Status PumpHostCalls(JSContext* ctx,
                            const std::shared_ptr<RunState>& state) {
   if (state->pending.empty()) {
@@ -1158,52 +1223,7 @@ pike::Status PumpHostCalls(JSContext* ctx,
         }
       }
     };
-
-    if (call->kind == PendingKind::kModelClassify) {
-      if (!state->models.has_value() || !state->models->classify) {
-        complete(CodemodeHostOutcome{
-            .success = false,
-            .error = pike::MakeError(
-                pike::ErrorCode::kToolExecutionFailed,
-                "models.classify() is not supported by the active gateway"),
-        });
-        continue;
-      }
-      call->operation = state->models->classify(
-          call->provider, call->model_id, call->arguments, std::move(complete));
-      continue;
-    }
-
-    if (call->kind == PendingKind::kModelGenerateImages) {
-      if (!state->models.has_value() || !state->models->generate_images) {
-        complete(CodemodeHostOutcome{
-            .success = false,
-            .error = pike::MakeError(
-                pike::ErrorCode::kToolExecutionFailed,
-                "models.generateImages() is not supported by the active "
-                "gateway"),
-        });
-        continue;
-      }
-      call->operation = state->models->generate_images(
-          call->provider, call->model_id, call->arguments, std::move(complete));
-      continue;
-    }
-
-    if (!state->invoker) {
-      complete(CodemodeHostOutcome{
-          .success = false,
-          .content = {},
-          .error = pike::MakeError(
-              pike::ErrorCode::kToolExecutionFailed,
-              "codemode: the host tool bridge is not configured"),
-      });
-      continue;
-    }
-
-    call->operation = state->invoker(
-        CodemodeHostCall{.name = call->name, .arguments = call->arguments},
-        std::move(complete));
+    DispatchPendingCall(*state, *call, std::move(complete));
   }
 
   state->active_pump_group = dispatch->group;
@@ -1212,32 +1232,12 @@ pike::Status PumpHostCalls(JSContext* ctx,
   state->active_pump_group = 0;
 
   if (state->cancelled) {
-    for (const std::shared_ptr<PendingCall>& call : state->pending) {
-      if (call->done) {
-        continue;
-      }
-      call->done = true;
-      call->cancelled = true;
-      if (call->operation.cancel) {
-        auto cancel = std::move(call->operation.cancel);
-        cancel();
-      }
-    }
+    CancelPendingCalls(state->pending);
     ReleasePending(ctx, *state);
     return CancelledStatus();
   }
   if (!pumped.has_value()) {
-    for (const std::shared_ptr<PendingCall>& call : state->pending) {
-      if (call->done) {
-        continue;
-      }
-      call->done = true;
-      call->cancelled = true;
-      if (call->operation.cancel) {
-        auto cancel = std::move(call->operation.cancel);
-        cancel();
-      }
-    }
+    CancelPendingCalls(state->pending);
     ReleasePending(ctx, *state);
     if (pumped.error().code == pike::ErrorCode::kTimeout) {
       state->timed_out = true;

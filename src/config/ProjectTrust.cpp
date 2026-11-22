@@ -214,12 +214,13 @@ std::optional<ProjectTrustEntry> FindNearestEntry(
     std::string_view cwd) {
   std::string current = NormalizeCwd(cwd);
   while (true) {
-    if (const auto it = data.find(current);
-        it != data.end() && it->second.has_value()) {
-      return ProjectTrustEntry{
-          .path = it->first,
-          .decision = *it->second,
-      };
+    if (const auto it = data.find(current); it != data.end()) {
+      if (const std::optional<bool> dec = it->second; dec.has_value()) {
+        return ProjectTrustEntry{
+            .path = it->first,
+            .decision = *dec,
+        };
+      }
     }
     const std::string parent = ParentDir(current);
     if (parent == current) {
@@ -294,7 +295,7 @@ std::vector<ProjectTrustOption> GetProjectTrustOptions(
                 ProjectTrustUpdate{.path = trust_path,
                                    .decision = TrustDecision::kUndecided},
             },
-        .saved_path = *parent,
+        .saved_path = parent,
     });
   }
   if (include_session_only) {

@@ -115,25 +115,7 @@ pike::session::SessionOpenSpec BuildSessionOpenSpec(
   return spec;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-  // Advertise Pike coding-agent process identity (matching pi's AI_AGENT /
-  // PI_CODING_AGENT conventions, ADR-0008).
-  ::setenv("AI_AGENT", "pike", 1);
-  ::setenv("PIKE_CODING_AGENT", "true", 1);
-
-  if (argc >= 2 && std::string_view{argv[1]} == "mcp") {
-    std::vector<std::string_view> mcp_args;
-    mcp_args.reserve(static_cast<std::size_t>(argc - 2));
-    for (int i = 2; i < argc; ++i) {
-      mcp_args.emplace_back(argv[i]);
-    }
-    return pike::cli::RunMcpCommand(mcp_args);
-  }
-
-  auto app = pike::cli::MakeDefaultPikeCli();
-
+struct CliOptions {
   bool print_mode = false;
   std::string mode_arg;
   std::string model_arg;
@@ -158,111 +140,365 @@ int main(int argc, char** argv) {
   pike::config::ResourceLoaderOptions resources;
   pike::frontend::FrontendRuntime::ToolFlags tool_flags;
   std::vector<std::string> prompt_parts;
+};
+
+void RegisterCliOptions(pike::cli::CliApp& app, CliOptions& opts) {
   app.AddOption("--model", "", "PATTERN",
                 "Model pattern or ID (supports provider/id and :thinking)",
-                &model_arg)
+                &opts.model_arg)
       .AddMultiOption("--models", "", "PATTERNS",
                       "Comma-separated model patterns for cycling (supports "
                       "globs and :thinking)",
-                      &models_args)
+                      &opts.models_args)
       .AddOptionalOption("--list-models", "", "SEARCH",
                          "List available models (with optional fuzzy search)",
-                         &list_models, &list_models_search)
+                         &opts.list_models, &opts.list_models_search)
       .AddOption("--thinking", "", "LEVEL",
                  "Set thinking level: off, minimal, low, medium, high, xhigh, "
                  "max",
-                 &thinking_arg)
+                 &opts.thinking_arg)
       .AddOption("--mode", "", "MODE",
-                 "Output mode: text (default), json, or rpc", &mode_arg)
+                 "Output mode: text (default), json, or rpc", &opts.mode_arg)
       .AddOption("--tui-mode", "", "MODE",
                  "Interactive TUI mode: fullscreen (default) or regular",
-                 &tui_mode_arg)
+                 &opts.tui_mode_arg)
       .AddFlag("--print", "-p", "Non-interactive mode: process prompt and exit",
-               &print_mode)
+               &opts.print_mode)
       .AddOption("--export", "", "FILE",
                  "Export session JSONL file to HTML and exit (optional "
                  "[output] positional)",
-                 &export_arg)
+                 &opts.export_arg)
       .AddFlag("--offline", "",
                "Disable startup network operations (same as PIKE_OFFLINE=1)",
-               &offline_flag)
+               &opts.offline_flag)
       .AddFlag("--verbose", "",
                "Force verbose startup (overrides quietStartup setting)",
-               &verbose_flag)
+               &opts.verbose_flag)
       .AddFlag("--continue", "-c",
                "Continue the most recent session for the current directory",
-               &continue_session)
-      .AddFlag("--resume", "-r", "Pick a session to resume", &resume_picker)
+               &opts.continue_session)
+      .AddFlag("--resume", "-r", "Pick a session to resume",
+               &opts.resume_picker)
       .AddFlag("--no-session", "", "Don't save session (ephemeral)",
-               &no_session)
+               &opts.no_session)
       .AddOption("--session", "", "PATH|ID",
-                 "Open a session by file path or full/partial ID", &session_arg)
+                 "Open a session by file path or full/partial ID",
+                 &opts.session_arg)
       .AddOption("--session-id", "", "ID",
                  "Use current directory's existing session with ID, creating "
                  "it otherwise",
-                 &session_id)
+                 &opts.session_id)
       .AddOption("--session-dir", "", "DIR",
-                 "Directory for session storage and lookup", &session_dir)
+                 "Directory for session storage and lookup", &opts.session_dir)
       .AddOption("--fork", "", "PATH|ID",
                  "Fork a session by file path or full/partial ID into the "
                  "current directory",
-                 &fork_arg)
+                 &opts.fork_arg)
       .AddOption("--name", "-n", "NAME", "Set session display name",
-                 &session_name)
+                 &opts.session_name)
       .AddMultiOption("--tools", "-t", "LIST",
                       "Select active tools (comma-separated allowlist or "
                       "+name/-name modifiers)",
-                      &tool_flags.tools)
+                      &opts.tool_flags.tools)
       .AddMultiOption("--exclude-tools", "-xt", "LIST",
                       "Exclude tools from the active set (comma-separated)",
-                      &tool_flags.exclude_tools)
+                      &opts.tool_flags.exclude_tools)
       .AddFlag("--no-builtin-tools", "-nbt",
                "Disable built-in tools while keeping MCP/dynamic tools",
-               &tool_flags.no_builtin_tools)
-      .AddFlag("--no-tools", "-nt", "Disable all tools", &tool_flags.no_tools)
+               &opts.tool_flags.no_builtin_tools)
+      .AddFlag("--no-tools", "-nt", "Disable all tools",
+               &opts.tool_flags.no_tools)
       .AddFlag("--no-mcp", "", "Disable MCP server loading and tools",
-               &tool_flags.no_mcp)
+               &opts.tool_flags.no_mcp)
       .AddOption("--system-prompt", "", "TEXT|FILE",
                  "Override default system prompt with text or file contents",
-                 &system_prompt_arg)
+                 &opts.system_prompt_arg)
       .AddMultiOption("--append-system-prompt", "", "TEXT|FILE",
                       "Append text or file contents to the system prompt "
                       "(repeatable)",
-                      &resources.append_system_prompt)
+                      &opts.resources.append_system_prompt)
       .AddFlag("--no-context-files", "-nc",
                "Disable AGENTS.md and CLAUDE.md discovery and loading",
-               &resources.no_context_files)
+               &opts.resources.no_context_files)
       .AddMultiOption("--skill", "", "PATH",
                       "Load a skill file or directory (repeatable)",
-                      &resources.additional_skill_paths)
+                      &opts.resources.additional_skill_paths)
       .AddFlag("--no-skills", "-ns", "Disable skills discovery and loading",
-               &resources.no_skills)
+               &opts.resources.no_skills)
       .AddMultiOption("--prompt-template", "", "PATH",
                       "Load a prompt template file or directory (repeatable)",
-                      &resources.additional_prompt_template_paths)
+                      &opts.resources.additional_prompt_template_paths)
       .AddFlag("--no-prompt-templates", "-np",
                "Disable prompt template discovery and loading",
-               &resources.no_prompt_templates)
+               &opts.resources.no_prompt_templates)
       .AddMultiOption("--theme", "", "PATH",
                       "Load a theme file or directory (repeatable)",
-                      &resources.additional_theme_paths)
+                      &opts.resources.additional_theme_paths)
       .AddOption("--use-theme", "", "NAME",
                  "Set the initial interactive theme for this run",
-                 &use_theme_arg)
+                 &opts.use_theme_arg)
       .AddFlag("--no-themes", "", "Disable theme discovery and loading",
-               &resources.no_themes)
+               &opts.resources.no_themes)
       .AddFlagCallback(
           "--approve", "-a", "Trust project-local files for this run",
-          [&resources]() { resources.project_trust_override = true; })
+          [&opts]() { opts.resources.project_trust_override = true; })
       .AddFlagCallback(
           "--no-approve", "-na", "Ignore project-local files for this run",
-          [&resources]() { resources.project_trust_override = false; })
+          [&opts]() { opts.resources.project_trust_override = false; })
       .SetPositionalTarget(
           "prompt",
           "Prompt text (repeatable; @path adds a text or image file; -- ends "
           "options)",
-          &prompt_parts);
+          &opts.prompt_parts);
   app.AddSubcommand("mcp", "Manage MCP servers (add|remove|list|login|logout)");
+}
+
+bool ValidateModeAndThinking(
+    const CliOptions& opts,
+    std::optional<pike::ai::ThinkingLevel>& thinking_level) {
+  if (!opts.mode_arg.empty() && opts.mode_arg != "text" &&
+      opts.mode_arg != "json" && opts.mode_arg != "rpc") {
+    std::fprintf(stderr,
+                 "Error: Invalid mode \"%s\". Valid values: text, json, "
+                 "rpc\n",
+                 opts.mode_arg.c_str());
+    return false;
+  }
+
+  if (!opts.tui_mode_arg.empty() && opts.tui_mode_arg != "fullscreen" &&
+      opts.tui_mode_arg != "regular") {
+    std::fprintf(stderr,
+                 "Error: Invalid --tui-mode \"%s\". Valid values: "
+                 "fullscreen, regular\n",
+                 opts.tui_mode_arg.c_str());
+    return false;
+  }
+
+  if (!opts.thinking_arg.empty()) {
+    thinking_level = pike::ai::ParseThinkingLevel(opts.thinking_arg);
+    if (!thinking_level.has_value()) {
+      std::fprintf(stderr,
+                   "Error: Invalid thinking level \"%s\". Valid values: off, "
+                   "minimal, low, medium, high, xhigh, max\n",
+                   opts.thinking_arg.c_str());
+      return false;
+    }
+  }
+  return true;
+}
+
+int DispatchRpc(CliOptions& opts,
+                const pike::session::SessionOpenSpec& session_spec,
+                std::optional<pike::ai::ThinkingLevel> thinking_level,
+                bool offline) {
+  for (const std::string& part : opts.prompt_parts) {
+    if (!part.empty() && part.front() == '@') {
+      std::fprintf(stderr,
+                   "Error: @file arguments are not supported in RPC "
+                   "mode\n");
+      return 2;
+    }
+  }
+  if (opts.resume_picker) {
+    std::fprintf(stderr,
+                 "Error: --resume requires an interactive terminal; use "
+                 "--session <path|id> or --continue in RPC mode\n");
+    return 2;
+  }
+  return pike::cli::RunRpcMode(pike::cli::RpcOptions{
+      .session = session_spec,
+      .resources = std::move(opts.resources),
+      .tools = std::move(opts.tool_flags),
+      .model_pattern = std::move(opts.model_arg),
+      .model_scope_patterns = std::move(opts.models_args),
+      .thinking_level = thinking_level,
+      .offline = offline,
+      .verbose = opts.verbose_flag,
+  });
+}
+
+int DispatchTui(CliOptions& opts,
+                const pike::session::SessionOpenSpec& session_spec,
+                std::optional<pike::ai::ThinkingLevel> thinking_level,
+                bool offline) {
+  std::string prompt;
+  for (const auto& part : opts.prompt_parts) {
+    if (!prompt.empty()) {
+      prompt += ' ';
+    }
+    prompt += part;
+  }
+  return pike::tui::RunTui(pike::tui::TuiOptions{
+      .session = session_spec,
+      .resources = std::move(opts.resources),
+      .tools = std::move(opts.tool_flags),
+      .model_pattern = std::move(opts.model_arg),
+      .model_scope_patterns = std::move(opts.models_args),
+      .thinking_level = thinking_level,
+      .tui_mode = std::move(opts.tui_mode_arg),
+      .use_theme = std::move(opts.use_theme_arg),
+      .offline = offline,
+      .verbose = opts.verbose_flag,
+      .open_resume_picker = opts.resume_picker,
+      .initial_prompt = std::move(prompt),
+  });
+}
+
+int DispatchPrint(CliOptions& opts, const pike::cli::CliApp& app,
+                  const pike::session::SessionOpenSpec& session_spec,
+                  std::optional<pike::ai::ThinkingLevel> thinking_level,
+                  bool offline, bool json_mode, bool explicit_non_interactive,
+                  bool stdin_tty) {
+  if (opts.resume_picker) {
+    std::fprintf(stderr,
+                 "Error: --resume requires an interactive terminal; use "
+                 "--session <path|id> or --continue in print mode\n");
+    return 2;
+  }
+
+  std::string stdin_content;
+  if (!stdin_tty) {
+    auto piped = pike::cli::ReadPipedStdin();
+    if (!piped.has_value()) {
+      std::fprintf(stderr, "%s\n", piped.error().Format().c_str());
+      return 2;
+    }
+    stdin_content = std::move(*piped);
+  }
+
+  auto built = pike::cli::BuildPrintInput(opts.prompt_parts, stdin_content);
+  if (!built.has_value()) {
+    std::fprintf(stderr, "%s\n", built.error().Format().c_str());
+    return 2;
+  }
+
+  if (built->prompts.empty()) {
+    if (explicit_non_interactive) {
+      std::fprintf(stderr,
+                   "Error: no prompt provided; pass prompt text, pipe "
+                   "stdin, or use --help\n");
+      return 2;
+    }
+    if (!opts.session_arg.empty() || !opts.fork_arg.empty() ||
+        opts.continue_session) {
+      std::fprintf(stderr,
+                   "Error: session flag requires --print or a prompt in "
+                   "non-interactive mode\n");
+      return 2;
+    }
+    std::fprintf(stdout, "%s", app.FormatHelp().c_str());
+    return 0;
+  }
+
+  return pike::cli::RunPrintMode(pike::cli::PrintOptions{
+      .output_mode = json_mode ? pike::cli::PrintOutputMode::kJson
+                               : pike::cli::PrintOutputMode::kText,
+      .prompts = std::move(built->prompts),
+      .initial_images = std::move(built->initial_images),
+      .session = session_spec,
+      .resources = std::move(opts.resources),
+      .tools = std::move(opts.tool_flags),
+      .model_pattern = std::move(opts.model_arg),
+      .model_scope_patterns = std::move(opts.models_args),
+      .thinking_level = thinking_level,
+      .offline = offline,
+      .verbose = opts.verbose_flag,
+  });
+}
+
+int RunCliAction(CliOptions& opts, const pike::cli::CliApp& app,
+                 std::string_view matched_subcommand) {
+  if (matched_subcommand == "mcp") {
+    return pike::cli::RunMcpCommand({});
+  }
+
+  const bool offline =
+      opts.offline_flag || IsTruthyEnvFlag(std::getenv("PIKE_OFFLINE"));
+  if (offline) {
+    ::setenv("PIKE_OFFLINE", "1", 1);
+  }
+
+  std::optional<pike::ai::ThinkingLevel> thinking_level;
+  if (!ValidateModeAndThinking(opts, thinking_level)) {
+    return 2;
+  }
+
+  if (!opts.export_arg.empty()) {
+    const std::string_view output_path =
+        !opts.prompt_parts.empty() ? std::string_view{opts.prompt_parts.front()}
+                                   : std::string_view{};
+    auto exported =
+        pike::session::ExportSessionFileToHtml(opts.export_arg, output_path);
+    if (!exported.has_value()) {
+      std::fprintf(stderr, "%s\n", pike::FormatError(exported.error()).c_str());
+      return 1;
+    }
+    std::fprintf(stdout, "Exported to: %s\n", exported->c_str());
+    return 0;
+  }
+
+  if (opts.list_models) {
+    const std::optional<std::string_view> search =
+        opts.list_models_search.empty()
+            ? std::nullopt
+            : std::optional<std::string_view>{opts.list_models_search};
+    return pike::cli::RunListModels(search, offline);
+  }
+
+  std::string flag_error;
+  if (!ValidateSessionFlags(opts.continue_session, opts.resume_picker,
+                            opts.no_session, opts.session_arg, opts.session_id,
+                            opts.fork_arg, flag_error)) {
+    std::fprintf(stderr, "%s\n", flag_error.c_str());
+    return 2;
+  }
+
+  if (!opts.system_prompt_arg.empty()) {
+    opts.resources.system_prompt = opts.system_prompt_arg;
+  }
+
+  const pike::session::SessionOpenSpec session_spec = BuildSessionOpenSpec(
+      opts.continue_session, opts.no_session, opts.session_arg, opts.session_id,
+      opts.session_dir, opts.fork_arg, opts.session_name);
+
+  if (opts.mode_arg == "rpc") {
+    return DispatchRpc(opts, session_spec, thinking_level, offline);
+  }
+
+  const bool json_mode = (opts.mode_arg == "json");
+  const bool explicit_non_interactive =
+      opts.print_mode || json_mode || (opts.mode_arg == "text");
+
+  const bool stdin_tty = ::isatty(STDIN_FILENO) != 0;
+  const bool stdout_tty = ::isatty(STDOUT_FILENO) != 0;
+  if (!explicit_non_interactive && stdin_tty && stdout_tty) {
+    return DispatchTui(opts, session_spec, thinking_level, offline);
+  }
+
+  return DispatchPrint(opts, app, session_spec, thinking_level, offline,
+                       json_mode, explicit_non_interactive, stdin_tty);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  // Advertise Pike coding-agent process identity (matching pi's AI_AGENT /
+  // PI_CODING_AGENT conventions, ADR-0008).
+  ::setenv("AI_AGENT", "pike", 1);
+  ::setenv("PIKE_CODING_AGENT", "true", 1);
+
+  if (argc >= 2 && std::string_view{argv[1]} == "mcp") {
+    std::vector<std::string_view> mcp_args;
+    mcp_args.reserve(static_cast<std::size_t>(argc - 2));
+    for (int i = 2; i < argc; ++i) {
+      mcp_args.emplace_back(argv[i]);
+    }
+    return pike::cli::RunMcpCommand(mcp_args);
+  }
+
+  auto app = pike::cli::MakeDefaultPikeCli();
+  CliOptions opts;
+  RegisterCliOptions(app, opts);
 
   auto parsed = app.Parse(argc, argv);
   if (!parsed.has_value()) {
@@ -276,201 +512,8 @@ int main(int argc, char** argv) {
     case pike::cli::CliParseAction::kVersion:
       std::fprintf(stdout, "%s\n", parsed->output.c_str());
       return 0;
-    case pike::cli::CliParseAction::kRun: {
-      if (parsed->matched_subcommand == "mcp") {
-        return pike::cli::RunMcpCommand({});
-      }
-
-      const bool offline =
-          offline_flag || IsTruthyEnvFlag(std::getenv("PIKE_OFFLINE"));
-      if (offline) {
-        ::setenv("PIKE_OFFLINE", "1", 1);
-      }
-
-      if (!mode_arg.empty() && mode_arg != "text" && mode_arg != "json" &&
-          mode_arg != "rpc") {
-        std::fprintf(stderr,
-                     "Error: Invalid mode \"%s\". Valid values: text, json, "
-                     "rpc\n",
-                     mode_arg.c_str());
-        return 2;
-      }
-
-      if (!tui_mode_arg.empty() && tui_mode_arg != "fullscreen" &&
-          tui_mode_arg != "regular") {
-        std::fprintf(stderr,
-                     "Error: Invalid --tui-mode \"%s\". Valid values: "
-                     "fullscreen, regular\n",
-                     tui_mode_arg.c_str());
-        return 2;
-      }
-
-      std::optional<pike::ai::ThinkingLevel> thinking_level;
-      if (!thinking_arg.empty()) {
-        thinking_level = pike::ai::ParseThinkingLevel(thinking_arg);
-        if (!thinking_level.has_value()) {
-          std::fprintf(
-              stderr,
-              "Error: Invalid thinking level \"%s\". Valid values: off, "
-              "minimal, low, medium, high, xhigh, max\n",
-              thinking_arg.c_str());
-          return 2;
-        }
-      }
-
-      if (!export_arg.empty()) {
-        const std::string_view output_path =
-            !prompt_parts.empty() ? std::string_view{prompt_parts.front()}
-                                  : std::string_view{};
-        auto exported =
-            pike::session::ExportSessionFileToHtml(export_arg, output_path);
-        if (!exported.has_value()) {
-          std::fprintf(stderr, "%s\n",
-                       pike::FormatError(exported.error()).c_str());
-          return 1;
-        }
-        std::fprintf(stdout, "Exported to: %s\n", exported->c_str());
-        return 0;
-      }
-
-      if (list_models) {
-        const std::optional<std::string_view> search =
-            list_models_search.empty()
-                ? std::nullopt
-                : std::optional<std::string_view>{list_models_search};
-        return pike::cli::RunListModels(search, offline);
-      }
-
-      std::string flag_error;
-      if (!ValidateSessionFlags(continue_session, resume_picker, no_session,
-                                session_arg, session_id, fork_arg,
-                                flag_error)) {
-        std::fprintf(stderr, "%s\n", flag_error.c_str());
-        return 2;
-      }
-
-      if (!system_prompt_arg.empty()) {
-        resources.system_prompt = system_prompt_arg;
-      }
-
-      const pike::session::SessionOpenSpec session_spec =
-          BuildSessionOpenSpec(continue_session, no_session, session_arg,
-                               session_id, session_dir, fork_arg, session_name);
-
-      if (mode_arg == "rpc") {
-        for (const std::string& part : prompt_parts) {
-          if (!part.empty() && part.front() == '@') {
-            std::fprintf(stderr,
-                         "Error: @file arguments are not supported in RPC "
-                         "mode\n");
-            return 2;
-          }
-        }
-        if (resume_picker) {
-          std::fprintf(stderr,
-                       "Error: --resume requires an interactive terminal; use "
-                       "--session <path|id> or --continue in RPC mode\n");
-          return 2;
-        }
-        return pike::cli::RunRpcMode(pike::cli::RpcOptions{
-            .session = session_spec,
-            .resources = std::move(resources),
-            .tools = std::move(tool_flags),
-            .model_pattern = std::move(model_arg),
-            .model_scope_patterns = std::move(models_args),
-            .thinking_level = thinking_level,
-            .offline = offline,
-            .verbose = verbose_flag,
-        });
-      }
-
-      const bool json_mode = (mode_arg == "json");
-      const bool explicit_non_interactive =
-          print_mode || json_mode || (mode_arg == "text");
-
-      const bool stdin_tty = ::isatty(STDIN_FILENO) != 0;
-      const bool stdout_tty = ::isatty(STDOUT_FILENO) != 0;
-      const bool interactive = stdin_tty && stdout_tty;
-
-      if (!explicit_non_interactive && interactive) {
-        std::string prompt;
-        for (const auto& part : prompt_parts) {
-          if (!prompt.empty()) {
-            prompt += ' ';
-          }
-          prompt += part;
-        }
-        return pike::tui::RunTui(pike::tui::TuiOptions{
-            .session = session_spec,
-            .resources = std::move(resources),
-            .tools = std::move(tool_flags),
-            .model_pattern = std::move(model_arg),
-            .model_scope_patterns = std::move(models_args),
-            .thinking_level = thinking_level,
-            .tui_mode = std::move(tui_mode_arg),
-            .use_theme = std::move(use_theme_arg),
-            .offline = offline,
-            .verbose = verbose_flag,
-            .open_resume_picker = resume_picker,
-            .initial_prompt = std::move(prompt),
-        });
-      }
-
-      if (resume_picker) {
-        std::fprintf(stderr,
-                     "Error: --resume requires an interactive terminal; use "
-                     "--session <path|id> or --continue in print mode\n");
-        return 2;
-      }
-
-      std::string stdin_content;
-      if (!stdin_tty) {
-        auto piped = pike::cli::ReadPipedStdin();
-        if (!piped.has_value()) {
-          std::fprintf(stderr, "%s\n", piped.error().Format().c_str());
-          return 2;
-        }
-        stdin_content = std::move(*piped);
-      }
-
-      auto built = pike::cli::BuildPrintInput(prompt_parts, stdin_content);
-      if (!built.has_value()) {
-        std::fprintf(stderr, "%s\n", built.error().Format().c_str());
-        return 2;
-      }
-
-      if (built->prompts.empty()) {
-        if (explicit_non_interactive) {
-          std::fprintf(stderr,
-                       "Error: no prompt provided; pass prompt text, pipe "
-                       "stdin, or use --help\n");
-          return 2;
-        }
-        if (!session_arg.empty() || !fork_arg.empty() || continue_session) {
-          std::fprintf(stderr,
-                       "Error: session flag requires --print or a prompt in "
-                       "non-interactive mode\n");
-          return 2;
-        }
-        std::fprintf(stdout, "%s", app.FormatHelp().c_str());
-        return 0;
-      }
-
-      return pike::cli::RunPrintMode(pike::cli::PrintOptions{
-          .output_mode = json_mode ? pike::cli::PrintOutputMode::kJson
-                                   : pike::cli::PrintOutputMode::kText,
-          .prompts = std::move(built->prompts),
-          .initial_images = std::move(built->initial_images),
-          .session = session_spec,
-          .resources = std::move(resources),
-          .tools = std::move(tool_flags),
-          .model_pattern = std::move(model_arg),
-          .model_scope_patterns = std::move(models_args),
-          .thinking_level = thinking_level,
-          .offline = offline,
-          .verbose = verbose_flag,
-      });
-    }
+    case pike::cli::CliParseAction::kRun:
+      return RunCliAction(opts, app, parsed->matched_subcommand);
   }
   return 0;
 }

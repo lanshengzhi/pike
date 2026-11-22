@@ -38,7 +38,8 @@ namespace pike::session {
 namespace {
 
 constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
-constexpr std::size_t kMaxHeaderScanBytes = 1024 * 1024;
+constexpr std::size_t kMaxHeaderScanBytes =
+    std::size_t{1024} * std::size_t{1024};
 
 // ---- Path & string utilities ---------------------------------------------
 
@@ -439,8 +440,8 @@ void AppendSystemMessageObjectJson(std::string& out,
       }
       AppendJsonString(out, sys.sections[i].name);
       out.push_back(':');
-      if (sys.sections[i].value.has_value()) {
-        AppendJsonString(out, *sys.sections[i].value);
+      if (const auto& val = sys.sections[i].value; val.has_value()) {
+        AppendJsonString(out, *val);
       } else {
         out += "null";
       }
@@ -480,67 +481,89 @@ void AppendSystemMessageObjectJson(std::string& out,
   out.push_back('}');
 }
 
+std::string ParseSystemContent(const glz::generic* content) {
+  if (content == nullptr) {
+    return {};
+  }
+  if (content->is_string()) {
+    return content->get<std::string>();
+  }
+  if (!content->is_array()) {
+    return {};
+  }
+  std::string out;
+  bool first = true;
+  for (const glz::generic& block : content->get_array()) {
+    if (block.is_object() && GetString(block, "type") == "text") {
+      if (!first) {
+        out += '\n';
+      }
+      out += GetString(block, "text").value_or("");
+      first = false;
+    }
+  }
+  return out;
+}
+
+void ParseSystemSections(const glz::generic* sections,
+                         std::vector<SystemSectionDelta>& out) {
+  if (sections == nullptr || !sections->is_object()) {
+    return;
+  }
+  for (const auto& [name, val] : sections->get_object()) {
+    if (val.is_null()) {
+      out.push_back(SystemSectionDelta{.name = name, .value = std::nullopt});
+    } else if (val.is_string()) {
+      out.push_back(
+          SystemSectionDelta{.name = name, .value = val.get<std::string>()});
+    }
+  }
+}
+
+void ParseSystemToolsAdded(const glz::generic* added,
+                           std::vector<pike::ai::ToolSchema>& out) {
+  if (added == nullptr || !added->is_array()) {
+    return;
+  }
+  for (const glz::generic& item : added->get_array()) {
+    if (!item.is_object()) {
+      continue;
+    }
+    pike::ai::ToolSchema schema;
+    schema.name = GetString(item, "name").value_or("");
+    schema.description = GetString(item, "description").value_or("");
+    if (const auto* params = FindField(item, "parameters")) {
+      schema.parameters_json = DumpGeneric(*params);
+    }
+    if (!schema.name.empty()) {
+      out.push_back(std::move(schema));
+    }
+  }
+}
+
+void ParseSystemToolsRemoved(const glz::generic* removed,
+                             std::vector<std::string>& out) {
+  if (removed == nullptr || !removed->is_array()) {
+    return;
+  }
+  for (const glz::generic& item : removed->get_array()) {
+    if (item.is_object()) {
+      if (auto name = GetString(item, "name");
+          name.has_value() && !name->empty()) {
+        out.push_back(std::move(*name));
+      }
+    } else if (item.is_string() && !item.get<std::string>().empty()) {
+      out.push_back(item.get<std::string>());
+    }
+  }
+}
+
 SystemMessageRecord ParseSystemMessageObject(const glz::generic& msg) {
   SystemMessageRecord sys;
-  const auto* content = FindField(msg, "content");
-  if (content != nullptr) {
-    if (content->is_string()) {
-      sys.content = content->get<std::string>();
-    } else if (content->is_array()) {
-      bool first = true;
-      for (const glz::generic& block : content->get_array()) {
-        if (block.is_object() && GetString(block, "type") == "text") {
-          if (!first) {
-            sys.content += '\n';
-          }
-          sys.content += GetString(block, "text").value_or("");
-          first = false;
-        }
-      }
-    }
-  }
-  if (const auto* sections = FindField(msg, "sections");
-      sections != nullptr && sections->is_object()) {
-    for (const auto& [name, val] : sections->get_object()) {
-      if (val.is_null()) {
-        sys.sections.push_back(
-            SystemSectionDelta{.name = name, .value = std::nullopt});
-      } else if (val.is_string()) {
-        sys.sections.push_back(
-            SystemSectionDelta{.name = name, .value = val.get<std::string>()});
-      }
-    }
-  }
-  if (const auto* added = FindField(msg, "toolsAdded");
-      added != nullptr && added->is_array()) {
-    for (const glz::generic& item : added->get_array()) {
-      if (!item.is_object()) {
-        continue;
-      }
-      pike::ai::ToolSchema schema;
-      schema.name = GetString(item, "name").value_or("");
-      schema.description = GetString(item, "description").value_or("");
-      if (const auto* params = FindField(item, "parameters")) {
-        schema.parameters_json = DumpGeneric(*params);
-      }
-      if (!schema.name.empty()) {
-        sys.tools_added.push_back(std::move(schema));
-      }
-    }
-  }
-  if (const auto* removed = FindField(msg, "toolsRemoved");
-      removed != nullptr && removed->is_array()) {
-    for (const glz::generic& item : removed->get_array()) {
-      if (item.is_object()) {
-        if (auto name = GetString(item, "name");
-            name.has_value() && !name->empty()) {
-          sys.tools_removed.push_back(std::move(*name));
-        }
-      } else if (item.is_string() && !item.get<std::string>().empty()) {
-        sys.tools_removed.push_back(item.get<std::string>());
-      }
-    }
-  }
+  sys.content = ParseSystemContent(FindField(msg, "content"));
+  ParseSystemSections(FindField(msg, "sections"), sys.sections);
+  ParseSystemToolsAdded(FindField(msg, "toolsAdded"), sys.tools_added);
+  ParseSystemToolsRemoved(FindField(msg, "toolsRemoved"), sys.tools_removed);
   sys.timestamp_ms = GetInt64(msg, "timestamp").value_or(0);
   return sys;
 }
@@ -583,6 +606,331 @@ void AppendEntryEnvelope(std::string& out, std::string_view type,
   AppendJsonString(out, timestamp);
 }
 
+void SerializeAssistantTurnBody(std::string& out,
+                                const AssistantTurnRecord& value,
+                                std::int64_t fallback_ms) {
+  out += ",\"message\":{\"role\":\"assistant\",\"content\":[";
+  bool first_block = true;
+  auto emit_comma = [&]() {
+    if (!first_block) {
+      out.push_back(',');
+    }
+    first_block = false;
+  };
+  if (!value.reasoning.empty() || !value.reasoning_signature.empty()) {
+    emit_comma();
+    out += "{\"type\":\"thinking\",\"thinking\":";
+    AppendJsonString(out, value.reasoning);
+    if (!value.reasoning_signature.empty()) {
+      out += ",\"thinkingSignature\":";
+      AppendJsonString(out, value.reasoning_signature);
+    }
+    out.push_back('}');
+  }
+  if (!value.text.empty() || !value.text_signature.empty()) {
+    emit_comma();
+    out += "{\"type\":\"text\",\"text\":";
+    AppendJsonString(out, value.text);
+    if (!value.text_signature.empty()) {
+      out += ",\"textSignature\":";
+      AppendJsonString(out, value.text_signature);
+    }
+    out.push_back('}');
+  }
+  for (const ToolCallRecord& call : value.tool_calls) {
+    emit_comma();
+    out += "{\"type\":\"toolCall\",\"id\":";
+    AppendJsonString(out, call.id);
+    out += ",\"name\":";
+    AppendJsonString(out, call.name);
+    out += ",\"arguments\":";
+    AppendJsonRawObjectOrEmpty(out, call.arguments);
+    if (!call.thought_signature.empty()) {
+      out += ",\"thoughtSignature\":";
+      AppendJsonString(out, call.thought_signature);
+    }
+    if (!call.tool_namespace.empty()) {
+      out += ",\"namespace\":";
+      AppendJsonString(out, call.tool_namespace);
+    }
+    out.push_back('}');
+  }
+  out += "],\"api\":";
+  AppendJsonString(out, value.api.empty() ? "openai-completions" : value.api);
+  out += ",\"provider\":";
+  AppendJsonString(out, value.provider);
+  out += ",\"model\":";
+  AppendJsonString(out, value.model);
+  out += ",\"usage\":";
+  AppendUsageJson(out, value.usage.value_or(pike::ai::TokenUsage{}));
+  out += ",\"stopReason\":";
+  AppendJsonString(out, value.stop_reason.empty() ? "stop" : value.stop_reason);
+  if (!value.error_message.empty()) {
+    out += ",\"errorMessage\":";
+    AppendJsonString(out, value.error_message);
+  }
+  out += ",\"timestamp\":";
+  out += std::to_string(value.timestamp_ms != 0 ? value.timestamp_ms
+                                                : fallback_ms);
+  out += "}}";
+}
+
+void SerializeToolExecutionBody(std::string& out,
+                                const ToolExecutionRecord& value,
+                                std::int64_t fallback_ms) {
+  out += ",\"message\":{\"role\":\"toolResult\",\"toolCallId\":";
+  AppendJsonString(out, value.tool_call_id);
+  out += ",\"toolName\":";
+  AppendJsonString(out, value.tool_name);
+  out += ",\"content\":";
+  if (!value.content_blocks.empty()) {
+    AppendContentBlocksJson(out, value.content_blocks);
+  } else {
+    out += "[{\"type\":\"text\",\"text\":";
+    AppendJsonString(out, value.content);
+    out += "}]";
+  }
+  if (!value.details_json.empty()) {
+    out += ",\"details\":";
+    AppendJsonRawOrNull(out, value.details_json);
+  } else if (!value.arguments_json.empty() || !value.error_code.empty() ||
+             !value.error_message.empty()) {
+    out += ",\"details\":{\"pike\":{";
+    bool first = true;
+    if (!value.arguments_json.empty()) {
+      out += "\"argumentsJson\":";
+      AppendJsonString(out, value.arguments_json);
+      first = false;
+    }
+    if (!value.error_code.empty()) {
+      if (!first) out.push_back(',');
+      out += "\"errorCode\":";
+      AppendJsonString(out, value.error_code);
+      first = false;
+    }
+    if (!value.error_message.empty()) {
+      if (!first) out.push_back(',');
+      out += "\"errorMessage\":";
+      AppendJsonString(out, value.error_message);
+    }
+    out += "}}";
+  }
+  out += ",\"isError\":";
+  out += value.success ? "false" : "true";
+  out += ",\"timestamp\":";
+  out += std::to_string(value.timestamp_ms != 0 ? value.timestamp_ms
+                                                : fallback_ms);
+  out += "}}";
+}
+
+void SerializeUserBashBody(std::string& out, const UserBashRecord& value,
+                           std::int64_t fallback_ms) {
+  out += ",\"message\":{\"role\":\"bashExecution\",\"command\":";
+  AppendJsonString(out, value.command);
+  out += ",\"output\":";
+  AppendJsonString(out, value.output);
+  out += ",\"exitCode\":";
+  out += std::to_string(value.exit_code);
+  out += ",\"cancelled\":";
+  out += value.cancelled ? "true" : "false";
+  out += ",\"truncated\":";
+  out += value.truncated ? "true" : "false";
+  if (!value.full_output_path.empty()) {
+    out += ",\"fullOutputPath\":";
+    AppendJsonString(out, value.full_output_path);
+  }
+  out += ",\"timestamp\":";
+  out += std::to_string(value.timestamp_ms != 0 ? value.timestamp_ms
+                                                : fallback_ms);
+  if (value.exclude_from_context) {
+    out += ",\"excludeFromContext\":true";
+  }
+  out += "}}";
+}
+
+void SerializeCompactionBody(std::string& out, std::string_view id,
+                             const CompactionBoundaryRecord& value,
+                             std::int64_t fallback_ms) {
+  out += ",\"summary\":";
+  AppendJsonString(out, value.summary);
+  out += ",\"firstKeptEntryId\":";
+  AppendJsonString(out, value.first_kept_record_id.empty()
+                            ? id
+                            : std::string_view{value.first_kept_record_id});
+  out += ",\"tokensBefore\":";
+  out += std::to_string(value.tokens_before);
+  if (!value.details_json.empty()) {
+    out += ",\"details\":";
+    AppendJsonRawOrNull(out, value.details_json);
+  }
+  if (value.usage.has_value()) {
+    out += ",\"usage\":";
+    AppendUsageJson(out, *value.usage);
+  }
+  if (value.from_hook) {
+    out += ",\"fromHook\":true";
+  }
+  if (value.system_message.has_value()) {
+    out += ",\"systemMessage\":";
+    SystemMessageRecord sys = *value.system_message;
+    if (sys.timestamp_ms == 0) {
+      sys.timestamp_ms = fallback_ms;
+    }
+    AppendSystemMessageObjectJson(out, sys);
+  }
+  out.push_back('}');
+}
+
+void SerializeContextEditBody(std::string& out,
+                              const ContextEditRecord& value) {
+  out += ",\"targetId\":";
+  AppendJsonString(out, value.target_id);
+  out += ",\"replacement\":";
+  if (value.omit) {
+    out += "null";
+  } else {
+    out += "{\"content\":";
+    if (!value.replacement_raw_json.empty()) {
+      AppendJsonRawOrNull(out, value.replacement_raw_json, "\"\"");
+    } else if (value.replacement_is_array ||
+               !value.replacement_blocks.empty()) {
+      AppendContentBlocksJson(out, value.replacement_blocks);
+    } else {
+      AppendJsonString(out, value.replacement_text);
+    }
+    out.push_back('}');
+  }
+  out.push_back('}');
+}
+
+void SerializeUnknownEntry(std::string& out, std::string_view id,
+                           std::string_view parent_id,
+                           std::string_view timestamp,
+                           const UnknownEntryRecord& value) {
+  glz::generic parsed{};
+  if (!value.raw_json.empty() &&
+      !glz::read<kReadOpts>(parsed, value.raw_json) && parsed.is_object()) {
+    auto& obj = parsed.get_object();
+    obj["id"] = std::string{id};
+    if (parent_id.empty()) {
+      obj["parentId"] = nullptr;
+    } else {
+      obj["parentId"] = std::string{parent_id};
+    }
+    if (!timestamp.empty()) {
+      obj["timestamp"] = std::string{timestamp};
+    }
+    out = DumpGeneric(parsed);
+    return;
+  }
+  AppendEntryEnvelope(out,
+                      value.entry_type.empty() ? "unknown" : value.entry_type,
+                      id, parent_id, timestamp);
+  out.push_back('}');
+}
+
+void SerializeBranchSummaryBody(std::string& out,
+                                const BranchSummaryRecord& value) {
+  out += ",\"fromId\":";
+  AppendJsonString(
+      out, value.source_record_id.empty() ? "root" : value.source_record_id);
+  out += ",\"summary\":";
+  AppendJsonString(out, value.summary);
+  if (!value.details_json.empty()) {
+    out += ",\"details\":";
+    AppendJsonRawOrNull(out, value.details_json);
+  }
+  if (value.usage.has_value()) {
+    out += ",\"usage\":";
+    AppendUsageJson(out, *value.usage);
+  }
+  if (value.from_hook) {
+    out += ",\"fromHook\":true";
+  }
+  out.push_back('}');
+}
+
+void SerializeCustomMessageBody(std::string& out,
+                                const CustomMessageRecord& value) {
+  out += ",\"customType\":";
+  AppendJsonString(out, value.custom_type);
+  out += ",\"content\":";
+  if (value.content_is_array || !value.content_blocks.empty()) {
+    AppendContentBlocksJson(out, value.content_blocks);
+  } else {
+    AppendJsonString(out, value.content_text);
+  }
+  if (!value.details_json.empty()) {
+    out += ",\"details\":";
+    AppendJsonRawOrNull(out, value.details_json);
+  }
+  out += ",\"display\":";
+  out += value.display ? "true" : "false";
+  out.push_back('}');
+}
+
+void SerializeUserPromptBody(std::string& out, const UserPromptRecord& value,
+                             std::int64_t fallback_ms) {
+  out += ",\"message\":{\"role\":\"user\",\"content\":";
+  if (!value.content_blocks.empty()) {
+    AppendContentBlocksJson(out, value.content_blocks);
+  } else {
+    AppendJsonString(out, value.text);
+  }
+  out += ",\"timestamp\":";
+  out += std::to_string(value.timestamp_ms != 0 ? value.timestamp_ms
+                                                : fallback_ms);
+  out += "}}";
+}
+
+void SerializeUsageBody(std::string& out, const UsageRecord& value) {
+  out += ",\"kind\":";
+  AppendJsonString(out, value.kind);
+  out += ",\"provider\":";
+  AppendJsonString(out, value.provider);
+  out += ",\"model\":";
+  AppendJsonString(out, value.model);
+  out += ",\"usage\":";
+  AppendUsageJson(out, value.usage);
+  if (!value.note.empty()) {
+    out += ",\"note\":";
+    AppendJsonString(out, value.note);
+  }
+  out.push_back('}');
+}
+
+void SerializeLabelBody(std::string& out, const LabelRecord& value) {
+  out += ",\"targetId\":";
+  AppendJsonString(out, value.target_id);
+  if (value.label.has_value()) {
+    out += ",\"label\":";
+    AppendJsonString(out, *value.label);
+  } else {
+    out += ",\"label\":null";
+  }
+  out.push_back('}');
+}
+
+void SerializeSessionInfoBody(std::string& out,
+                              const SessionInfoRecord& value) {
+  if (value.name.has_value()) {
+    out += ",\"name\":";
+    AppendJsonString(out, SanitizeSessionName(*value.name));
+  }
+  out.push_back('}');
+}
+
+void SerializeCustomEntryBody(std::string& out,
+                              const CustomEntryRecord& value) {
+  out += ",\"customType\":";
+  AppendJsonString(out, value.custom_type);
+  if (!value.data_json.empty()) {
+    out += ",\"data\":";
+    AppendJsonRawOrNull(out, value.data_json);
+  }
+  out.push_back('}');
+}
+
 std::string SerializeEntryLine(std::string_view id, std::string_view parent_id,
                                std::string_view timestamp,
                                const ConversationRecord& record) {
@@ -605,153 +953,16 @@ std::string SerializeEntryLine(std::string_view id, std::string_view parent_id,
           out.push_back('}');
         } else if constexpr (std::is_same_v<T, UserPromptRecord>) {
           AppendEntryEnvelope(out, "message", id, parent_id, timestamp);
-          out += ",\"message\":{\"role\":\"user\",\"content\":";
-          if (!value.content_blocks.empty()) {
-            AppendContentBlocksJson(out, value.content_blocks);
-          } else {
-            AppendJsonString(out, value.text);
-          }
-          out += ",\"timestamp\":";
-          out += std::to_string(value.timestamp_ms != 0 ? value.timestamp_ms
-                                                        : fallback_ms);
-          out += "}}";
+          SerializeUserPromptBody(out, value, fallback_ms);
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
           AppendEntryEnvelope(out, "message", id, parent_id, timestamp);
-          out += ",\"message\":{\"role\":\"assistant\",\"content\":[";
-          bool first_block = true;
-          auto emit_comma = [&]() {
-            if (!first_block) {
-              out.push_back(',');
-            }
-            first_block = false;
-          };
-          if (!value.reasoning.empty() || !value.reasoning_signature.empty()) {
-            emit_comma();
-            out += "{\"type\":\"thinking\",\"thinking\":";
-            AppendJsonString(out, value.reasoning);
-            if (!value.reasoning_signature.empty()) {
-              out += ",\"thinkingSignature\":";
-              AppendJsonString(out, value.reasoning_signature);
-            }
-            out.push_back('}');
-          }
-          if (!value.text.empty() || !value.text_signature.empty()) {
-            emit_comma();
-            out += "{\"type\":\"text\",\"text\":";
-            AppendJsonString(out, value.text);
-            if (!value.text_signature.empty()) {
-              out += ",\"textSignature\":";
-              AppendJsonString(out, value.text_signature);
-            }
-            out.push_back('}');
-          }
-          for (const ToolCallRecord& call : value.tool_calls) {
-            emit_comma();
-            out += "{\"type\":\"toolCall\",\"id\":";
-            AppendJsonString(out, call.id);
-            out += ",\"name\":";
-            AppendJsonString(out, call.name);
-            out += ",\"arguments\":";
-            AppendJsonRawObjectOrEmpty(out, call.arguments);
-            if (!call.thought_signature.empty()) {
-              out += ",\"thoughtSignature\":";
-              AppendJsonString(out, call.thought_signature);
-            }
-            if (!call.tool_namespace.empty()) {
-              out += ",\"namespace\":";
-              AppendJsonString(out, call.tool_namespace);
-            }
-            out.push_back('}');
-          }
-          out += "],\"api\":";
-          AppendJsonString(
-              out, value.api.empty() ? "openai-completions" : value.api);
-          out += ",\"provider\":";
-          AppendJsonString(out, value.provider);
-          out += ",\"model\":";
-          AppendJsonString(out, value.model);
-          out += ",\"usage\":";
-          AppendUsageJson(out, value.usage.value_or(pike::ai::TokenUsage{}));
-          out += ",\"stopReason\":";
-          AppendJsonString(
-              out, value.stop_reason.empty() ? "stop" : value.stop_reason);
-          if (!value.error_message.empty()) {
-            out += ",\"errorMessage\":";
-            AppendJsonString(out, value.error_message);
-          }
-          out += ",\"timestamp\":";
-          out += std::to_string(value.timestamp_ms != 0 ? value.timestamp_ms
-                                                        : fallback_ms);
-          out += "}}";
+          SerializeAssistantTurnBody(out, value, fallback_ms);
         } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
           AppendEntryEnvelope(out, "message", id, parent_id, timestamp);
-          out += ",\"message\":{\"role\":\"toolResult\",\"toolCallId\":";
-          AppendJsonString(out, value.tool_call_id);
-          out += ",\"toolName\":";
-          AppendJsonString(out, value.tool_name);
-          out += ",\"content\":";
-          if (!value.content_blocks.empty()) {
-            AppendContentBlocksJson(out, value.content_blocks);
-          } else {
-            out += "[{\"type\":\"text\",\"text\":";
-            AppendJsonString(out, value.content);
-            out += "}]";
-          }
-          if (!value.details_json.empty()) {
-            out += ",\"details\":";
-            AppendJsonRawOrNull(out, value.details_json);
-          } else if (!value.arguments_json.empty() ||
-                     !value.error_code.empty() ||
-                     !value.error_message.empty()) {
-            out += ",\"details\":{\"pike\":{";
-            bool first = true;
-            if (!value.arguments_json.empty()) {
-              out += "\"argumentsJson\":";
-              AppendJsonString(out, value.arguments_json);
-              first = false;
-            }
-            if (!value.error_code.empty()) {
-              if (!first) out.push_back(',');
-              out += "\"errorCode\":";
-              AppendJsonString(out, value.error_code);
-              first = false;
-            }
-            if (!value.error_message.empty()) {
-              if (!first) out.push_back(',');
-              out += "\"errorMessage\":";
-              AppendJsonString(out, value.error_message);
-            }
-            out += "}}";
-          }
-          out += ",\"isError\":";
-          out += value.success ? "false" : "true";
-          out += ",\"timestamp\":";
-          out += std::to_string(value.timestamp_ms != 0 ? value.timestamp_ms
-                                                        : fallback_ms);
-          out += "}}";
+          SerializeToolExecutionBody(out, value, fallback_ms);
         } else if constexpr (std::is_same_v<T, UserBashRecord>) {
           AppendEntryEnvelope(out, "message", id, parent_id, timestamp);
-          out += ",\"message\":{\"role\":\"bashExecution\",\"command\":";
-          AppendJsonString(out, value.command);
-          out += ",\"output\":";
-          AppendJsonString(out, value.output);
-          out += ",\"exitCode\":";
-          out += std::to_string(value.exit_code);
-          out += ",\"cancelled\":";
-          out += value.cancelled ? "true" : "false";
-          out += ",\"truncated\":";
-          out += value.truncated ? "true" : "false";
-          if (!value.full_output_path.empty()) {
-            out += ",\"fullOutputPath\":";
-            AppendJsonString(out, value.full_output_path);
-          }
-          out += ",\"timestamp\":";
-          out += std::to_string(value.timestamp_ms != 0 ? value.timestamp_ms
-                                                        : fallback_ms);
-          if (value.exclude_from_context) {
-            out += ",\"excludeFromContext\":true";
-          }
-          out += "}}";
+          SerializeUserBashBody(out, value, fallback_ms);
         } else if constexpr (std::is_same_v<T, ModelChangeRecord>) {
           AppendEntryEnvelope(out, "model_change", id, parent_id, timestamp);
           out += ",\"provider\":";
@@ -767,156 +978,30 @@ std::string SerializeEntryLine(std::string_view id, std::string_view parent_id,
           out.push_back('}');
         } else if constexpr (std::is_same_v<T, UsageRecord>) {
           AppendEntryEnvelope(out, "usage", id, parent_id, timestamp);
-          out += ",\"kind\":";
-          AppendJsonString(out, value.kind);
-          out += ",\"provider\":";
-          AppendJsonString(out, value.provider);
-          out += ",\"model\":";
-          AppendJsonString(out, value.model);
-          out += ",\"usage\":";
-          AppendUsageJson(out, value.usage);
-          if (!value.note.empty()) {
-            out += ",\"note\":";
-            AppendJsonString(out, value.note);
-          }
-          out.push_back('}');
+          SerializeUsageBody(out, value);
         } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
           AppendEntryEnvelope(out, "branch_summary", id, parent_id, timestamp);
-          out += ",\"fromId\":";
-          AppendJsonString(out, value.source_record_id.empty()
-                                    ? "root"
-                                    : value.source_record_id);
-          out += ",\"summary\":";
-          AppendJsonString(out, value.summary);
-          if (!value.details_json.empty()) {
-            out += ",\"details\":";
-            AppendJsonRawOrNull(out, value.details_json);
-          }
-          if (value.usage.has_value()) {
-            out += ",\"usage\":";
-            AppendUsageJson(out, *value.usage);
-          }
-          if (value.from_hook) {
-            out += ",\"fromHook\":true";
-          }
-          out.push_back('}');
+          SerializeBranchSummaryBody(out, value);
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
           AppendEntryEnvelope(out, "compaction", id, parent_id, timestamp);
-          out += ",\"summary\":";
-          AppendJsonString(out, value.summary);
-          out += ",\"firstKeptEntryId\":";
-          AppendJsonString(out,
-                           value.first_kept_record_id.empty()
-                               ? id
-                               : std::string_view{value.first_kept_record_id});
-          out += ",\"tokensBefore\":";
-          out += std::to_string(value.tokens_before);
-          if (!value.details_json.empty()) {
-            out += ",\"details\":";
-            AppendJsonRawOrNull(out, value.details_json);
-          }
-          if (value.usage.has_value()) {
-            out += ",\"usage\":";
-            AppendUsageJson(out, *value.usage);
-          }
-          if (value.from_hook) {
-            out += ",\"fromHook\":true";
-          }
-          if (value.system_message.has_value()) {
-            out += ",\"systemMessage\":";
-            SystemMessageRecord sys = *value.system_message;
-            if (sys.timestamp_ms == 0) {
-              sys.timestamp_ms = fallback_ms;
-            }
-            AppendSystemMessageObjectJson(out, sys);
-          }
-          out.push_back('}');
+          SerializeCompactionBody(out, id, value, fallback_ms);
         } else if constexpr (std::is_same_v<T, ContextEditRecord>) {
           AppendEntryEnvelope(out, "context_edit", id, parent_id, timestamp);
-          out += ",\"targetId\":";
-          AppendJsonString(out, value.target_id);
-          out += ",\"replacement\":";
-          if (value.omit) {
-            out += "null";
-          } else {
-            out += "{\"content\":";
-            if (!value.replacement_raw_json.empty()) {
-              AppendJsonRawOrNull(out, value.replacement_raw_json, "\"\"");
-            } else if (value.replacement_is_array ||
-                       !value.replacement_blocks.empty()) {
-              AppendContentBlocksJson(out, value.replacement_blocks);
-            } else {
-              AppendJsonString(out, value.replacement_text);
-            }
-            out.push_back('}');
-          }
-          out.push_back('}');
+          SerializeContextEditBody(out, value);
         } else if constexpr (std::is_same_v<T, LabelRecord>) {
           AppendEntryEnvelope(out, "label", id, parent_id, timestamp);
-          out += ",\"targetId\":";
-          AppendJsonString(out, value.target_id);
-          if (value.label.has_value()) {
-            out += ",\"label\":";
-            AppendJsonString(out, *value.label);
-          } else {
-            out += ",\"label\":null";
-          }
-          out.push_back('}');
+          SerializeLabelBody(out, value);
         } else if constexpr (std::is_same_v<T, SessionInfoRecord>) {
           AppendEntryEnvelope(out, "session_info", id, parent_id, timestamp);
-          if (value.name.has_value()) {
-            out += ",\"name\":";
-            AppendJsonString(out, SanitizeSessionName(*value.name));
-          }
-          out.push_back('}');
+          SerializeSessionInfoBody(out, value);
         } else if constexpr (std::is_same_v<T, CustomEntryRecord>) {
           AppendEntryEnvelope(out, "custom", id, parent_id, timestamp);
-          out += ",\"customType\":";
-          AppendJsonString(out, value.custom_type);
-          if (!value.data_json.empty()) {
-            out += ",\"data\":";
-            AppendJsonRawOrNull(out, value.data_json);
-          }
-          out.push_back('}');
+          SerializeCustomEntryBody(out, value);
         } else if constexpr (std::is_same_v<T, CustomMessageRecord>) {
           AppendEntryEnvelope(out, "custom_message", id, parent_id, timestamp);
-          out += ",\"customType\":";
-          AppendJsonString(out, value.custom_type);
-          out += ",\"content\":";
-          if (value.content_is_array || !value.content_blocks.empty()) {
-            AppendContentBlocksJson(out, value.content_blocks);
-          } else {
-            AppendJsonString(out, value.content_text);
-          }
-          if (!value.details_json.empty()) {
-            out += ",\"details\":";
-            AppendJsonRawOrNull(out, value.details_json);
-          }
-          out += ",\"display\":";
-          out += value.display ? "true" : "false";
-          out.push_back('}');
+          SerializeCustomMessageBody(out, value);
         } else if constexpr (std::is_same_v<T, UnknownEntryRecord>) {
-          glz::generic parsed{};
-          if (!value.raw_json.empty() &&
-              !glz::read<kReadOpts>(parsed, value.raw_json) &&
-              parsed.is_object()) {
-            auto& obj = parsed.get_object();
-            obj["id"] = std::string{id};
-            if (parent_id.empty()) {
-              obj["parentId"] = nullptr;
-            } else {
-              obj["parentId"] = std::string{parent_id};
-            }
-            if (!timestamp.empty()) {
-              obj["timestamp"] = std::string{timestamp};
-            }
-            out = DumpGeneric(parsed);
-          } else {
-            AppendEntryEnvelope(
-                out, value.entry_type.empty() ? "unknown" : value.entry_type,
-                id, parent_id, timestamp);
-            out.push_back('}');
-          }
+          SerializeUnknownEntry(out, id, parent_id, timestamp, value);
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");
         }
@@ -947,173 +1032,254 @@ std::optional<SessionHeader> ParseHeaderObject(const glz::generic& doc) {
   return header;
 }
 
+AssistantTurnRecord ParseAssistantMessage(const glz::generic& msg,
+                                          std::int64_t entry_created_ms) {
+  AssistantTurnRecord rec;
+  if (const auto* content = FindField(msg, "content");
+      content != nullptr && content->is_array()) {
+    for (const glz::generic& block : content->get_array()) {
+      if (!block.is_object()) {
+        continue;
+      }
+      const std::string btype = GetString(block, "type").value_or("");
+      if (btype == "text") {
+        rec.text += GetString(block, "text").value_or("");
+        if (auto sig = GetString(block, "textSignature");
+            sig.has_value() && !sig->empty()) {
+          rec.text_signature += *sig;
+        }
+      } else if (btype == "thinking") {
+        rec.reasoning += GetString(block, "thinking").value_or("");
+        if (auto sig = GetString(block, "thinkingSignature");
+            sig.has_value() && !sig->empty()) {
+          rec.reasoning_signature += *sig;
+        }
+      } else if (btype == "toolCall") {
+        ToolCallRecord call;
+        call.id = GetString(block, "id").value_or("");
+        call.name = GetString(block, "name").value_or("");
+        if (const auto* args = FindField(block, "arguments")) {
+          call.arguments =
+              args->is_string() ? args->get<std::string>() : DumpGeneric(*args);
+        }
+        call.thought_signature =
+            GetString(block, "thoughtSignature").value_or("");
+        call.tool_namespace = GetString(block, "namespace").value_or("");
+        rec.tool_calls.push_back(std::move(call));
+      }
+    }
+  } else if (content != nullptr && content->is_string()) {
+    rec.text = content->get<std::string>();
+  }
+  rec.api = GetString(msg, "api").value_or("");
+  rec.provider = GetString(msg, "provider").value_or("");
+  rec.model = GetString(msg, "model").value_or("");
+  rec.usage = ParseUsageJson(FindField(msg, "usage"));
+  rec.stop_reason = GetString(msg, "stopReason").value_or("stop");
+  rec.error_message = GetString(msg, "errorMessage").value_or("");
+  rec.timestamp_ms = GetInt64(msg, "timestamp").value_or(entry_created_ms);
+  return rec;
+}
+
+ToolExecutionRecord ParseToolResultMessage(const glz::generic& msg,
+                                           std::int64_t entry_created_ms) {
+  ToolExecutionRecord rec;
+  rec.tool_call_id = GetString(msg, "toolCallId").value_or("");
+  rec.tool_name = GetString(msg, "toolName").value_or("");
+  bool is_array = false;
+  ParseContentField(FindField(msg, "content"), rec.content, rec.content_blocks,
+                    is_array);
+  const bool has_image =
+      std::any_of(rec.content_blocks.begin(), rec.content_blocks.end(),
+                  [](const pike::ai::ContentBlock& b) {
+                    return std::holds_alternative<pike::ai::ImageBlock>(b);
+                  });
+  if (!has_image) {
+    rec.content_blocks.clear();
+  }
+  rec.success = !GetBool(msg, "isError").value_or(false);
+  rec.timestamp_ms = GetInt64(msg, "timestamp").value_or(entry_created_ms);
+  if (const auto* details = FindField(msg, "details");
+      details != nullptr && !details->is_null()) {
+    bool pike_only_details = false;
+    if (details->is_object()) {
+      if (const auto* pike_meta = FindField(*details, "pike");
+          pike_meta != nullptr && pike_meta->is_object()) {
+        rec.arguments_json =
+            GetString(*pike_meta, "argumentsJson").value_or("");
+        rec.error_code = GetString(*pike_meta, "errorCode").value_or("");
+        rec.error_message = GetString(*pike_meta, "errorMessage").value_or("");
+        if (details->get_object().size() == 1) {
+          pike_only_details = true;
+        }
+      }
+    }
+    if (!pike_only_details) {
+      rec.details_json = DumpGeneric(*details);
+    }
+  }
+  return rec;
+}
+
+UserBashRecord ParseBashExecutionMessage(const glz::generic& msg,
+                                         std::int64_t entry_created_ms) {
+  UserBashRecord rec;
+  rec.command = GetString(msg, "command").value_or("");
+  rec.output = GetString(msg, "output").value_or("");
+  if (const auto code = GetInt64(msg, "exitCode"); code.has_value()) {
+    rec.exit_code = static_cast<std::int32_t>(*code);
+  } else {
+    rec.exit_code = -1;
+  }
+  rec.cancelled = GetBool(msg, "cancelled").value_or(false);
+  rec.truncated = GetBool(msg, "truncated").value_or(false);
+  rec.full_output_path = GetString(msg, "fullOutputPath").value_or("");
+  rec.exclude_from_context = GetBool(msg, "excludeFromContext").value_or(false);
+  rec.success = !rec.cancelled && rec.exit_code == 0;
+  rec.timestamp_ms = GetInt64(msg, "timestamp").value_or(entry_created_ms);
+  return rec;
+}
+
+CustomMessageRecord ParseCustomMessageFields(const glz::generic& obj) {
+  CustomMessageRecord rec;
+  rec.custom_type = GetString(obj, "customType").value_or("");
+  ParseContentField(FindField(obj, "content"), rec.content_text,
+                    rec.content_blocks, rec.content_is_array);
+  rec.display = GetBool(obj, "display").value_or(true);
+  if (const auto* details = FindField(obj, "details");
+      details != nullptr && !details->is_null()) {
+    rec.details_json = DumpGeneric(*details);
+  }
+  return rec;
+}
+
+ConversationRecord ParseMessageEntry(const glz::generic& doc,
+                                     std::string_view raw_line,
+                                     std::int64_t entry_created_ms) {
+  const auto* msg = FindField(doc, "message");
+  if (msg == nullptr || !msg->is_object()) {
+    return UnknownEntryRecord{.entry_type = "message",
+                              .raw_json = std::string{raw_line}};
+  }
+  std::string role = GetString(*msg, "role").value_or("");
+  if (role == "hookMessage") {
+    role = "custom";  // v2 -> v3 migration
+  }
+  if (role == "system") {
+    SystemMessageRecord sys = ParseSystemMessageObject(*msg);
+    if (sys.timestamp_ms == 0) {
+      sys.timestamp_ms = entry_created_ms;
+    }
+    return sys;
+  }
+  if (role == "user") {
+    UserPromptRecord rec;
+    bool is_array = false;
+    ParseContentField(FindField(*msg, "content"), rec.text, rec.content_blocks,
+                      is_array);
+    const bool has_structured = std::any_of(
+        rec.content_blocks.begin(), rec.content_blocks.end(),
+        [](const pike::ai::ContentBlock& b) {
+          if (std::holds_alternative<pike::ai::ImageBlock>(b)) {
+            return true;
+          }
+          return !std::get<pike::ai::TextBlock>(b).signature.empty();
+        });
+    if (!has_structured) {
+      rec.content_blocks.clear();
+    }
+    rec.timestamp_ms = GetInt64(*msg, "timestamp").value_or(entry_created_ms);
+    return rec;
+  }
+  if (role == "assistant") {
+    return ParseAssistantMessage(*msg, entry_created_ms);
+  }
+  if (role == "toolResult") {
+    return ParseToolResultMessage(*msg, entry_created_ms);
+  }
+  if (role == "bashExecution") {
+    return ParseBashExecutionMessage(*msg, entry_created_ms);
+  }
+  if (role == "custom") {
+    return ParseCustomMessageFields(*msg);
+  }
+  return UnknownEntryRecord{.entry_type = "message:" + role,
+                            .raw_json = std::string{raw_line}};
+}
+
+ContextEditRecord ParseContextEditEntry(const glz::generic& doc) {
+  ContextEditRecord rec;
+  rec.target_id = GetString(doc, "targetId").value_or("");
+  const auto* repl = FindField(doc, "replacement");
+  if (repl == nullptr || repl->is_null()) {
+    rec.omit = true;
+    return rec;
+  }
+  if (!repl->is_object()) {
+    return rec;
+  }
+  rec.omit = false;
+  const auto* content = FindField(*repl, "content");
+  if (content == nullptr) {
+    return rec;
+  }
+  ParseContentField(content, rec.replacement_text, rec.replacement_blocks,
+                    rec.replacement_is_array);
+  rec.replacement_raw_json = DumpGeneric(*content);
+  if (!content->is_array()) {
+    return rec;
+  }
+  bool has_assistant_specific = false;
+  std::vector<pike::ai::AssistantBlock> ablocks;
+  for (const glz::generic& item : content->get_array()) {
+    if (!item.is_object()) {
+      continue;
+    }
+    const std::string btype = GetString(item, "type").value_or("");
+    if (btype == "text") {
+      ablocks.push_back(pike::ai::TextBlock{
+          .text = GetString(item, "text").value_or(""),
+          .signature = GetString(item, "textSignature").value_or(""),
+      });
+    } else if (btype == "thinking") {
+      has_assistant_specific = true;
+      ablocks.push_back(pike::ai::ThinkingBlock{
+          .thinking = GetString(item, "thinking").value_or(""),
+          .signature = GetString(item, "thinkingSignature").value_or(""),
+      });
+    } else if (btype == "toolCall") {
+      has_assistant_specific = true;
+      ToolCallRecord call;
+      call.id = GetString(item, "id").value_or("");
+      call.name = GetString(item, "name").value_or("");
+      if (const auto* args = FindField(item, "arguments")) {
+        call.arguments =
+            args->is_string() ? args->get<std::string>() : DumpGeneric(*args);
+      }
+      call.thought_signature = GetString(item, "thoughtSignature").value_or("");
+      call.tool_namespace = GetString(item, "namespace").value_or("");
+      ablocks.push_back(pike::ai::ToolUseBlock{
+          .id = call.id,
+          .name = call.name,
+          .input_json = call.arguments,
+      });
+      rec.replacement_tool_calls.push_back(std::move(call));
+    }
+  }
+  if (has_assistant_specific) {
+    rec.replacement_assistant_blocks = std::move(ablocks);
+  }
+  return rec;
+}
+
 ConversationRecord ParseEntryObject(const glz::generic& doc,
                                     std::string_view raw_line,
                                     std::int64_t entry_created_ms) {
   const std::string type = GetString(doc, "type").value_or("");
 
   if (type == "message") {
-    const auto* msg = FindField(doc, "message");
-    if (msg == nullptr || !msg->is_object()) {
-      return UnknownEntryRecord{.entry_type = type,
-                                .raw_json = std::string{raw_line}};
-    }
-    std::string role = GetString(*msg, "role").value_or("");
-    if (role == "hookMessage") {
-      role = "custom";  // v2 -> v3 migration
-    }
-    if (role == "system") {
-      SystemMessageRecord sys = ParseSystemMessageObject(*msg);
-      if (sys.timestamp_ms == 0) {
-        sys.timestamp_ms = entry_created_ms;
-      }
-      return sys;
-    }
-    if (role == "user") {
-      UserPromptRecord rec;
-      bool is_array = false;
-      ParseContentField(FindField(*msg, "content"), rec.text,
-                        rec.content_blocks, is_array);
-      // Keep content_blocks only when images or signatures are present (or
-      // multiple blocks) so plain text prompts compare cleanly.
-      const bool has_structured = std::any_of(
-          rec.content_blocks.begin(), rec.content_blocks.end(),
-          [](const pike::ai::ContentBlock& b) {
-            if (std::holds_alternative<pike::ai::ImageBlock>(b)) {
-              return true;
-            }
-            return !std::get<pike::ai::TextBlock>(b).signature.empty();
-          });
-      if (!has_structured) {
-        rec.content_blocks.clear();
-      }
-      rec.timestamp_ms = GetInt64(*msg, "timestamp").value_or(entry_created_ms);
-      return rec;
-    }
-    if (role == "assistant") {
-      AssistantTurnRecord rec;
-      if (const auto* content = FindField(*msg, "content");
-          content != nullptr && content->is_array()) {
-        for (const glz::generic& block : content->get_array()) {
-          if (!block.is_object()) {
-            continue;
-          }
-          const std::string btype = GetString(block, "type").value_or("");
-          if (btype == "text") {
-            rec.text += GetString(block, "text").value_or("");
-            if (auto sig = GetString(block, "textSignature");
-                sig.has_value() && !sig->empty()) {
-              rec.text_signature += *sig;
-            }
-          } else if (btype == "thinking") {
-            rec.reasoning += GetString(block, "thinking").value_or("");
-            if (auto sig = GetString(block, "thinkingSignature");
-                sig.has_value() && !sig->empty()) {
-              rec.reasoning_signature += *sig;
-            }
-          } else if (btype == "toolCall") {
-            ToolCallRecord call;
-            call.id = GetString(block, "id").value_or("");
-            call.name = GetString(block, "name").value_or("");
-            if (const auto* args = FindField(block, "arguments")) {
-              if (args->is_string()) {
-                call.arguments = args->get<std::string>();
-              } else {
-                call.arguments = DumpGeneric(*args);
-              }
-            }
-            call.thought_signature =
-                GetString(block, "thoughtSignature").value_or("");
-            call.tool_namespace = GetString(block, "namespace").value_or("");
-            rec.tool_calls.push_back(std::move(call));
-          }
-        }
-      } else if (content != nullptr && content->is_string()) {
-        rec.text = content->get<std::string>();
-      }
-      rec.api = GetString(*msg, "api").value_or("");
-      rec.provider = GetString(*msg, "provider").value_or("");
-      rec.model = GetString(*msg, "model").value_or("");
-      rec.usage = ParseUsageJson(FindField(*msg, "usage"));
-      rec.stop_reason = GetString(*msg, "stopReason").value_or("stop");
-      rec.error_message = GetString(*msg, "errorMessage").value_or("");
-      rec.timestamp_ms = GetInt64(*msg, "timestamp").value_or(entry_created_ms);
-      return rec;
-    }
-    if (role == "toolResult") {
-      ToolExecutionRecord rec;
-      rec.tool_call_id = GetString(*msg, "toolCallId").value_or("");
-      rec.tool_name = GetString(*msg, "toolName").value_or("");
-      bool is_array = false;
-      ParseContentField(FindField(*msg, "content"), rec.content,
-                        rec.content_blocks, is_array);
-      const bool has_image =
-          std::any_of(rec.content_blocks.begin(), rec.content_blocks.end(),
-                      [](const pike::ai::ContentBlock& b) {
-                        return std::holds_alternative<pike::ai::ImageBlock>(b);
-                      });
-      if (!has_image) {
-        rec.content_blocks.clear();
-      }
-      rec.success = !GetBool(*msg, "isError").value_or(false);
-      rec.timestamp_ms = GetInt64(*msg, "timestamp").value_or(entry_created_ms);
-      if (const auto* details = FindField(*msg, "details");
-          details != nullptr && !details->is_null()) {
-        bool pike_only_details = false;
-        if (details->is_object()) {
-          if (const auto* pike_meta = FindField(*details, "pike");
-              pike_meta != nullptr && pike_meta->is_object()) {
-            rec.arguments_json =
-                GetString(*pike_meta, "argumentsJson").value_or("");
-            rec.error_code = GetString(*pike_meta, "errorCode").value_or("");
-            rec.error_message =
-                GetString(*pike_meta, "errorMessage").value_or("");
-            if (details->get_object().size() == 1) {
-              pike_only_details = true;
-            }
-          }
-        }
-        if (!pike_only_details) {
-          rec.details_json = DumpGeneric(*details);
-        }
-      }
-      return rec;
-    }
-    if (role == "bashExecution") {
-      UserBashRecord rec;
-      rec.command = GetString(*msg, "command").value_or("");
-      rec.output = GetString(*msg, "output").value_or("");
-      if (const auto code = GetInt64(*msg, "exitCode"); code.has_value()) {
-        rec.exit_code = static_cast<std::int32_t>(*code);
-      } else {
-        rec.exit_code = -1;
-      }
-      rec.cancelled = GetBool(*msg, "cancelled").value_or(false);
-      rec.truncated = GetBool(*msg, "truncated").value_or(false);
-      rec.full_output_path = GetString(*msg, "fullOutputPath").value_or("");
-      rec.exclude_from_context =
-          GetBool(*msg, "excludeFromContext").value_or(false);
-      rec.success = !rec.cancelled && rec.exit_code == 0;
-      rec.timestamp_ms = GetInt64(*msg, "timestamp").value_or(entry_created_ms);
-      return rec;
-    }
-    if (role == "custom") {
-      // Migrated v2 hookMessage or direct custom message entry.
-      CustomMessageRecord rec;
-      rec.custom_type = GetString(*msg, "customType").value_or("");
-      ParseContentField(FindField(*msg, "content"), rec.content_text,
-                        rec.content_blocks, rec.content_is_array);
-      rec.display = GetBool(*msg, "display").value_or(true);
-      if (const auto* details = FindField(*msg, "details");
-          details != nullptr && !details->is_null()) {
-        rec.details_json = DumpGeneric(*details);
-      }
-      return rec;
-    }
-    return UnknownEntryRecord{.entry_type = "message:" + role,
-                              .raw_json = std::string{raw_line}};
+    return ParseMessageEntry(doc, raw_line, entry_created_ms);
   }
-
   if (type == "model_change") {
     return ModelChangeRecord{
         .provider = GetString(doc, "provider").value_or(""),
@@ -1153,65 +1319,7 @@ ConversationRecord ParseEntryObject(const glz::generic& doc,
     return rec;
   }
   if (type == "context_edit") {
-    ContextEditRecord rec;
-    rec.target_id = GetString(doc, "targetId").value_or("");
-    const auto* repl = FindField(doc, "replacement");
-    if (repl == nullptr || repl->is_null()) {
-      rec.omit = true;
-    } else if (repl->is_object()) {
-      rec.omit = false;
-      const auto* content = FindField(*repl, "content");
-      if (content != nullptr) {
-        ParseContentField(content, rec.replacement_text, rec.replacement_blocks,
-                          rec.replacement_is_array);
-        rec.replacement_raw_json = DumpGeneric(*content);
-        if (content->is_array()) {
-          bool has_assistant_specific = false;
-          std::vector<pike::ai::AssistantBlock> ablocks;
-          for (const glz::generic& item : content->get_array()) {
-            if (!item.is_object()) {
-              continue;
-            }
-            const std::string btype = GetString(item, "type").value_or("");
-            if (btype == "text") {
-              ablocks.push_back(pike::ai::TextBlock{
-                  .text = GetString(item, "text").value_or(""),
-                  .signature = GetString(item, "textSignature").value_or(""),
-              });
-            } else if (btype == "thinking") {
-              has_assistant_specific = true;
-              ablocks.push_back(pike::ai::ThinkingBlock{
-                  .thinking = GetString(item, "thinking").value_or(""),
-                  .signature =
-                      GetString(item, "thinkingSignature").value_or(""),
-              });
-            } else if (btype == "toolCall") {
-              has_assistant_specific = true;
-              ToolCallRecord call;
-              call.id = GetString(item, "id").value_or("");
-              call.name = GetString(item, "name").value_or("");
-              if (const auto* args = FindField(item, "arguments")) {
-                call.arguments = args->is_string() ? args->get<std::string>()
-                                                   : DumpGeneric(*args);
-              }
-              call.thought_signature =
-                  GetString(item, "thoughtSignature").value_or("");
-              call.tool_namespace = GetString(item, "namespace").value_or("");
-              ablocks.push_back(pike::ai::ToolUseBlock{
-                  .id = call.id,
-                  .name = call.name,
-                  .input_json = call.arguments,
-              });
-              rec.replacement_tool_calls.push_back(std::move(call));
-            }
-          }
-          if (has_assistant_specific) {
-            rec.replacement_assistant_blocks = std::move(ablocks);
-          }
-        }
-      }
-    }
-    return rec;
+    return ParseContextEditEntry(doc);
   }
   if (type == "branch_summary") {
     BranchSummaryRecord rec;
@@ -1252,16 +1360,7 @@ ConversationRecord ParseEntryObject(const glz::generic& doc,
     return rec;
   }
   if (type == "custom_message") {
-    CustomMessageRecord rec;
-    rec.custom_type = GetString(doc, "customType").value_or("");
-    ParseContentField(FindField(doc, "content"), rec.content_text,
-                      rec.content_blocks, rec.content_is_array);
-    rec.display = GetBool(doc, "display").value_or(true);
-    if (const auto* details = FindField(doc, "details");
-        details != nullptr && !details->is_null()) {
-      rec.details_json = DumpGeneric(*details);
-    }
-    return rec;
+    return ParseCustomMessageFields(doc);
   }
 
   return UnknownEntryRecord{.entry_type = type,
@@ -1500,184 +1599,91 @@ Status ValidateNoParentCycle(std::string_view session_id,
   return Ok();
 }
 
-Result<SessionSnapshot> ParseSessionFileContent(const std::string& file_path,
-                                                std::string_view content) {
-  std::optional<SessionHeader> header;
-  std::vector<StoredRecord> records;
-  std::unordered_set<std::string> seen_ids;
-  // Track v1 firstKeptEntryIndex fixups when migrating v1 -> v3 in memory.
-  std::vector<std::pair<std::size_t, std::int64_t>> v1_compaction_indices;
+std::size_t FindAncestorIndex(const std::vector<StoredRecord>& records,
+                              const std::vector<std::size_t>& ancestors,
+                              std::size_t limit, std::string_view target_id,
+                              std::size_t fallback) {
+  if (target_id.empty()) {
+    return fallback;
+  }
+  for (std::size_t j = 0; j < limit; ++j) {
+    if (records[ancestors[j]].id == target_id) {
+      return j;
+    }
+  }
+  return fallback;
+}
 
-  std::size_t pos = 0;
-  std::int64_t seq = 0;
-  std::string prev_v1_id;
-  bool seen_any_json = false;
+void PopulateCompactionEntry(
+    std::vector<StoredRecord>& records, std::size_t idx,
+    const std::unordered_map<std::string_view, std::size_t>& by_id) {
+  auto* comp = std::get_if<CompactionBoundaryRecord>(&records[idx].record);
+  if (comp == nullptr) {
+    return;
+  }
+  std::vector<std::size_t> ancestors;
+  std::string_view cur = records[idx].parent_id;
+  while (!cur.empty() && ancestors.size() < records.size()) {
+    const auto it = by_id.find(cur);
+    if (it == by_id.end()) {
+      break;
+    }
+    ancestors.push_back(it->second);
+    cur = records[it->second].parent_id;
+  }
+  std::reverse(ancestors.begin(), ancestors.end());
 
-  while (pos <= content.size()) {
-    const std::size_t nl = content.find('\n', pos);
-    const std::string_view raw_slice = nl == std::string_view::npos
-                                           ? content.substr(pos)
-                                           : content.substr(pos, nl - pos);
-    pos = nl == std::string_view::npos ? content.size() + 1 : nl + 1;
-
-    const std::string trimmed = TrimWhitespace(raw_slice);
-    if (trimmed.empty()) {
+  std::size_t span_start = 0;
+  for (std::size_t a = ancestors.size(); a > 0; --a) {
+    const auto* prev = std::get_if<CompactionBoundaryRecord>(
+        &records[ancestors[a - 1]].record);
+    if (prev == nullptr) {
       continue;
     }
-    glz::generic doc{};
-    if (glz::read<kReadOpts>(doc, trimmed) || !doc.is_object()) {
-      // Malformed lines are skipped unless the entire file has no header.
-      continue;
-    }
-    seen_any_json = true;
-    if (!header.has_value()) {
-      header = ParseHeaderObject(doc);
-      if (!header.has_value()) {
-        return Fail(ErrorCode::kParseError,
-                    "session file is not a valid pi session: " + file_path);
-      }
-      continue;
-    }
-
-    const std::string ts = GetString(doc, "timestamp").value_or("");
-    const std::int64_t created_ms = detail::ParseIsoTimestampMs(ts).value_or(0);
-
-    std::string id = GetString(doc, "id").value_or("");
-    std::string parent_id;
-    if (const auto* pid = FindField(doc, "parentId");
-        pid != nullptr && pid->is_string()) {
-      parent_id = pid->get<std::string>();
-    }
-
-    // In-memory v1 -> v2 migration when loading legacy pi v1 files.
-    if (header->version < 2) {
-      if (id.empty()) {
-        id = AllocateShortId(seen_ids);
-      }
-      parent_id = prev_v1_id;
-      prev_v1_id = id;
-      if (GetString(doc, "type") == "compaction") {
-        if (const auto idx = GetInt64(doc, "firstKeptEntryIndex");
-            idx.has_value()) {
-          v1_compaction_indices.emplace_back(records.size(), *idx);
-        }
-      }
-    } else if (id.empty()) {
-      id = AllocateShortId(seen_ids);
-    }
-    seen_ids.insert(id);
-
-    StoredRecord stored;
-    stored.id = std::move(id);
-    stored.parent_id = std::move(parent_id);
-    stored.seq = ++seq;
-    stored.created_ms = created_ms;
-    stored.timestamp = ts;
-    stored.record = ParseEntryObject(doc, trimmed, created_ms);
-    records.push_back(std::move(stored));
+    const std::size_t prev_idx = a - 1;
+    span_start = prev->first_kept_record_id == records[ancestors[prev_idx]].id
+                     ? prev_idx
+                     : FindAncestorIndex(records, ancestors, prev_idx,
+                                         prev->first_kept_record_id, prev_idx);
+    break;
   }
 
-  if (!header.has_value()) {
-    if (!seen_any_json &&
-        content.find_first_not_of(" \t\r\n") == std::string_view::npos) {
-      return Fail(ErrorCode::kParseError,
-                  "session file is empty: " + file_path);
-    }
-    return Fail(ErrorCode::kParseError,
-                "session file is not a valid pi session: " + file_path);
-  }
-
-  for (const auto& [rec_idx, entry_idx] : v1_compaction_indices) {
-    // Entry index 0 is the header, so record index is entry_idx - 1.
-    if (entry_idx > 0 &&
-        static_cast<std::size_t>(entry_idx - 1) < records.size()) {
-      if (auto* comp =
-              std::get_if<CompactionBoundaryRecord>(&records[rec_idx].record)) {
-        comp->first_kept_record_id =
-            records[static_cast<std::size_t>(entry_idx - 1)].id;
-      }
+  const std::size_t cut =
+      comp->first_kept_record_id == records[idx].id
+          ? ancestors.size()
+          : FindAncestorIndex(records, ancestors, ancestors.size(),
+                              comp->first_kept_record_id, ancestors.size());
+  comp->kept_record_count = ancestors.size() - cut;
+  std::size_t compacted = 0;
+  for (std::size_t j = span_start; j < cut; ++j) {
+    if (detail::IsVisibleContent(records[ancestors[j]].record)) {
+      ++compacted;
     }
   }
-  if (header->version < 3) {
-    header->version = 3;
+  comp->compacted_record_count = compacted;
+}
+
+void PopulateCompactionCounts(std::vector<StoredRecord>& records) {
+  std::unordered_map<std::string_view, std::size_t> by_id;
+  by_id.reserve(records.size());
+  for (std::size_t i = 0; i < records.size(); ++i) {
+    by_id.emplace(records[i].id, i);
   }
-
-  PIKE_TRY(ValidateNoParentCycle(header->id, records));
-
-  // Derive kept_record_count and compacted_record_count for reloaded
-  // CompactionBoundaryRecords purely from pi's firstKeptEntryId + parent chain.
-  {
-    std::unordered_map<std::string_view, std::size_t> by_id;
-    by_id.reserve(records.size());
-    for (std::size_t i = 0; i < records.size(); ++i) {
-      by_id.emplace(records[i].id, i);
-    }
-    for (std::size_t idx = 0; idx < records.size(); ++idx) {
-      auto* comp = std::get_if<CompactionBoundaryRecord>(&records[idx].record);
-      if (comp == nullptr) {
-        continue;
-      }
-      // Walk ancestors of records[idx] from root to immediate parent.
-      std::vector<std::size_t> ancestors;
-      std::string_view cur = records[idx].parent_id;
-      while (!cur.empty() && ancestors.size() < records.size()) {
-        const auto it = by_id.find(cur);
-        if (it == by_id.end()) {
-          break;
-        }
-        ancestors.push_back(it->second);
-        cur = records[it->second].parent_id;
-      }
-      std::reverse(ancestors.begin(), ancestors.end());
-
-      // Resolve previous compaction boundary's span start on this branch.
-      std::size_t span_start = 0;
-      for (std::size_t a = ancestors.size(); a > 0; --a) {
-        if (const auto* prev = std::get_if<CompactionBoundaryRecord>(
-                &records[ancestors[a - 1]].record)) {
-          const std::size_t prev_idx = a - 1;
-          span_start = prev_idx;
-          if (!prev->first_kept_record_id.empty() &&
-              prev->first_kept_record_id != records[ancestors[prev_idx]].id) {
-            for (std::size_t j = 0; j < prev_idx; ++j) {
-              if (records[ancestors[j]].id == prev->first_kept_record_id) {
-                span_start = j;
-                break;
-              }
-            }
-          }
-          break;
-        }
-      }
-
-      std::size_t cut = ancestors.size();
-      if (!comp->first_kept_record_id.empty() &&
-          comp->first_kept_record_id != records[idx].id) {
-        for (std::size_t j = 0; j < ancestors.size(); ++j) {
-          if (records[ancestors[j]].id == comp->first_kept_record_id) {
-            cut = j;
-            break;
-          }
-        }
-      }
-      comp->kept_record_count = ancestors.size() - cut;
-      std::size_t compacted = 0;
-      for (std::size_t j = span_start; j < cut; ++j) {
-        if (detail::IsVisibleContent(records[ancestors[j]].record)) {
-          ++compacted;
-        }
-      }
-      comp->compacted_record_count = compacted;
-    }
+  for (std::size_t idx = 0; idx < records.size(); ++idx) {
+    PopulateCompactionEntry(records, idx, by_id);
   }
+}
 
+SessionSummary BuildSessionSummary(const SessionHeader& header,
+                                   const std::string& file_path,
+                                   const std::vector<StoredRecord>& records) {
   SessionSummary summary;
-  summary.session_id = header->id;
+  summary.session_id = header.id;
   summary.path = file_path;
-  summary.cwd = header->cwd;
-  summary.parent_session_path = header->parent_session;
+  summary.cwd = header.cwd;
+  summary.parent_session_path = header.parent_session;
   summary.created_ms =
-      detail::ParseIsoTimestampMs(header->timestamp).value_or(0);
+      detail::ParseIsoTimestampMs(header.timestamp).value_or(0);
   summary.record_count = records.size();
   if (!records.empty()) {
     summary.active_record_id = records.back().id;
@@ -1722,6 +1728,114 @@ Result<SessionSnapshot> ParseSessionFileContent(const std::string& file_path,
                            : (summary.created_ms > 0 ? summary.created_ms
                                                      : FileMtimeMs(file_path));
   summary.title = !summary.name.empty() ? summary.name : summary.first_message;
+  return summary;
+}
+
+void ApplyV1CompactionIndices(
+    const std::vector<std::pair<std::size_t, std::int64_t>>& indices,
+    std::vector<StoredRecord>& records) {
+  for (const auto& [rec_idx, entry_idx] : indices) {
+    // Entry index 0 is the header, so record index is entry_idx - 1.
+    if (entry_idx > 0 &&
+        static_cast<std::size_t>(entry_idx - 1) < records.size()) {
+      if (auto* comp =
+              std::get_if<CompactionBoundaryRecord>(&records[rec_idx].record)) {
+        comp->first_kept_record_id =
+            records[static_cast<std::size_t>(entry_idx - 1)].id;
+      }
+    }
+  }
+}
+
+Result<SessionSnapshot> ParseSessionFileContent(const std::string& file_path,
+                                                std::string_view content) {
+  std::optional<SessionHeader> header;
+  std::vector<StoredRecord> records;
+  std::unordered_set<std::string> seen_ids;
+  // Track v1 firstKeptEntryIndex fixups when migrating v1 -> v3 in memory.
+  std::vector<std::pair<std::size_t, std::int64_t>> v1_compaction_indices;
+
+  std::size_t pos = 0;
+  std::int64_t seq = 0;
+  std::string prev_v1_id;
+  bool seen_any_json = false;
+
+  while (pos <= content.size()) {
+    const std::size_t nl = content.find('\n', pos);
+    const std::string_view raw_slice = nl == std::string_view::npos
+                                           ? content.substr(pos)
+                                           : content.substr(pos, nl - pos);
+    pos = nl == std::string_view::npos ? content.size() + 1 : nl + 1;
+
+    const std::string trimmed = TrimWhitespace(raw_slice);
+    if (trimmed.empty()) {
+      continue;
+    }
+    glz::generic doc{};
+    if (glz::read<kReadOpts>(doc, trimmed) || !doc.is_object()) {
+      // Malformed lines are skipped unless the entire file has no header.
+      continue;
+    }
+    seen_any_json = true;
+    if (!header.has_value()) {
+      header = ParseHeaderObject(doc);
+      if (!header.has_value()) {
+        return Fail(ErrorCode::kParseError,
+                    "session file is not a valid pi session: " + file_path);
+      }
+      continue;
+    }
+
+    const std::string ts = GetString(doc, "timestamp").value_or("");
+    const std::int64_t created_ms = detail::ParseIsoTimestampMs(ts).value_or(0);
+
+    std::string id = GetString(doc, "id").value_or("");
+    if (id.empty()) {
+      id = AllocateShortId(seen_ids);
+    }
+    std::string parent_id = GetString(doc, "parentId").value_or("");
+
+    // In-memory v1 -> v2 migration when loading legacy pi v1 files.
+    if (header->version < 2) {
+      parent_id = prev_v1_id;
+      prev_v1_id = id;
+      if (GetString(doc, "type") == "compaction") {
+        if (const auto idx = GetInt64(doc, "firstKeptEntryIndex");
+            idx.has_value()) {
+          v1_compaction_indices.emplace_back(records.size(), *idx);
+        }
+      }
+    }
+    seen_ids.insert(id);
+
+    StoredRecord stored;
+    stored.id = std::move(id);
+    stored.parent_id = std::move(parent_id);
+    stored.seq = ++seq;
+    stored.created_ms = created_ms;
+    stored.timestamp = ts;
+    stored.record = ParseEntryObject(doc, trimmed, created_ms);
+    records.push_back(std::move(stored));
+  }
+
+  if (!header.has_value()) {
+    if (!seen_any_json &&
+        content.find_first_not_of(" \t\r\n") == std::string_view::npos) {
+      return Fail(ErrorCode::kParseError,
+                  "session file is empty: " + file_path);
+    }
+    return Fail(ErrorCode::kParseError,
+                "session file is not a valid pi session: " + file_path);
+  }
+
+  ApplyV1CompactionIndices(v1_compaction_indices, records);
+  if (header->version < 3) {
+    header->version = 3;
+  }
+
+  PIKE_TRY(ValidateNoParentCycle(header->id, records));
+  PopulateCompactionCounts(records);
+  SessionSummary summary = BuildSessionSummary(*header, file_path, records);
 
   return SessionSnapshot{
       .header = std::move(*header),
@@ -1862,6 +1976,85 @@ std::string Base64Encode(std::string_view input) {
   return out;
 }
 
+void AppendAssistantHtml(std::string& html, const AssistantTurnRecord& rec) {
+  html += "<div class=\"entry\"><div class=\"role role-assistant\">Assistant";
+  if (!rec.model.empty()) {
+    html += " (" + EscapeHtml(rec.model) + ")";
+  }
+  if (rec.stop_reason == "aborted" || rec.stop_reason == "error") {
+    html += " [" + EscapeHtml(rec.stop_reason) + "]";
+  }
+  html += "</div>";
+  if (!rec.reasoning.empty()) {
+    html += "<details><summary>Thinking</summary><pre>";
+    html += EscapeHtml(rec.reasoning);
+    html += "</pre></details>";
+  }
+  if (!rec.text.empty()) {
+    html += "<pre>" + EscapeHtml(rec.text) + "</pre>";
+  }
+  for (const ToolCallRecord& call : rec.tool_calls) {
+    html += "<pre>toolCall: " + EscapeHtml(call.name) + "(" +
+            EscapeHtml(call.arguments) + ")</pre>";
+  }
+  if (!rec.error_message.empty()) {
+    html += "<pre>Error: " + EscapeHtml(rec.error_message) + "</pre>";
+  }
+  html += "</div>\n";
+}
+
+void AppendEntryHtml(std::string& html, const ConversationRecord& record) {
+  std::visit(
+      [&html](const auto& rec) {
+        using T = std::decay_t<decltype(rec)>;
+        if constexpr (std::is_same_v<T, UserPromptRecord>) {
+          html += "<div class=\"entry\"><div class=\"role\">User</div><pre>";
+          html += EscapeHtml(rec.text);
+          html += "</pre></div>\n";
+        } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
+          AppendAssistantHtml(html, rec);
+        } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
+          html += "<div class=\"entry\"><div class=\"role role-tool\">Tool: " +
+                  EscapeHtml(rec.tool_name) +
+                  (rec.success ? " (ok)" : " (error)") + "</div><pre>" +
+                  EscapeHtml(rec.content) + "</pre></div>\n";
+        } else if constexpr (std::is_same_v<T, UserBashRecord>) {
+          html += "<div class=\"entry\"><div class=\"role role-bash\">Bash: " +
+                  EscapeHtml(rec.command) + "</div><pre>" +
+                  EscapeHtml(rec.output) + "</pre></div>\n";
+        } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
+          html +=
+              "<div class=\"entry\"><div class=\"role "
+              "role-summary\">Compaction Summary</div><pre>" +
+              EscapeHtml(rec.summary) + "</pre></div>\n";
+        } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
+          html +=
+              "<div class=\"entry\"><div class=\"role "
+              "role-summary\">Branch Summary</div><pre>" +
+              EscapeHtml(rec.summary) + "</pre></div>\n";
+        } else if constexpr (std::is_same_v<T, CustomMessageRecord>) {
+          if (rec.display) {
+            html += "<div class=\"entry\"><div class=\"role\">" +
+                    EscapeHtml(rec.custom_type) + "</div><pre>" +
+                    EscapeHtml(rec.content_text) + "</pre></div>\n";
+          }
+        } else if constexpr (std::is_same_v<T, SystemMessageRecord> ||
+                             std::is_same_v<T, ModelChangeRecord> ||
+                             std::is_same_v<T, ThinkingLevelChangeRecord> ||
+                             std::is_same_v<T, UsageRecord> ||
+                             std::is_same_v<T, ContextEditRecord> ||
+                             std::is_same_v<T, LabelRecord> ||
+                             std::is_same_v<T, SessionInfoRecord> ||
+                             std::is_same_v<T, CustomEntryRecord> ||
+                             std::is_same_v<T, UnknownEntryRecord>) {
+          // Metadata/state entries stay embedded in session-data payload.
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+        }
+      },
+      record);
+}
+
 std::string RenderHtmlDocument(const SessionHeader& header,
                                const std::vector<HistoryEntry>& entries,
                                std::string_view leaf_id,
@@ -1946,82 +2139,7 @@ std::string RenderHtmlDocument(const SessionHeader& header,
   html += "</div>\n</div>\n";
 
   for (const HistoryEntry& entry : entries) {
-    std::visit(
-        [&](const auto& rec) {
-          using T = std::decay_t<decltype(rec)>;
-          if constexpr (std::is_same_v<T, UserPromptRecord>) {
-            html += "<div class=\"entry\"><div class=\"role\">User</div><pre>";
-            html += EscapeHtml(rec.text);
-            html += "</pre></div>\n";
-          } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
-            html +=
-                "<div class=\"entry\"><div class=\"role "
-                "role-assistant\">Assistant";
-            if (!rec.model.empty()) {
-              html += " (" + EscapeHtml(rec.model) + ")";
-            }
-            if (rec.stop_reason == "aborted" || rec.stop_reason == "error") {
-              html += " [" + EscapeHtml(rec.stop_reason) + "]";
-            }
-            html += "</div>";
-            if (!rec.reasoning.empty()) {
-              html += "<details><summary>Thinking</summary><pre>";
-              html += EscapeHtml(rec.reasoning);
-              html += "</pre></details>";
-            }
-            if (!rec.text.empty()) {
-              html += "<pre>" + EscapeHtml(rec.text) + "</pre>";
-            }
-            for (const ToolCallRecord& call : rec.tool_calls) {
-              html += "<pre>toolCall: " + EscapeHtml(call.name) + "(" +
-                      EscapeHtml(call.arguments) + ")</pre>";
-            }
-            if (!rec.error_message.empty()) {
-              html += "<pre>Error: " + EscapeHtml(rec.error_message) + "</pre>";
-            }
-            html += "</div>\n";
-          } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
-            html +=
-                "<div class=\"entry\"><div class=\"role role-tool\">Tool: " +
-                EscapeHtml(rec.tool_name) +
-                (rec.success ? " (ok)" : " (error)") + "</div><pre>" +
-                EscapeHtml(rec.content) + "</pre></div>\n";
-          } else if constexpr (std::is_same_v<T, UserBashRecord>) {
-            html +=
-                "<div class=\"entry\"><div class=\"role role-bash\">Bash: " +
-                EscapeHtml(rec.command) + "</div><pre>" +
-                EscapeHtml(rec.output) + "</pre></div>\n";
-          } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
-            html +=
-                "<div class=\"entry\"><div class=\"role "
-                "role-summary\">Compaction Summary</div><pre>" +
-                EscapeHtml(rec.summary) + "</pre></div>\n";
-          } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
-            html +=
-                "<div class=\"entry\"><div class=\"role "
-                "role-summary\">Branch Summary</div><pre>" +
-                EscapeHtml(rec.summary) + "</pre></div>\n";
-          } else if constexpr (std::is_same_v<T, CustomMessageRecord>) {
-            if (rec.display) {
-              html += "<div class=\"entry\"><div class=\"role\">" +
-                      EscapeHtml(rec.custom_type) + "</div><pre>" +
-                      EscapeHtml(rec.content_text) + "</pre></div>\n";
-            }
-          } else if constexpr (std::is_same_v<T, SystemMessageRecord> ||
-                               std::is_same_v<T, ModelChangeRecord> ||
-                               std::is_same_v<T, ThinkingLevelChangeRecord> ||
-                               std::is_same_v<T, UsageRecord> ||
-                               std::is_same_v<T, ContextEditRecord> ||
-                               std::is_same_v<T, LabelRecord> ||
-                               std::is_same_v<T, SessionInfoRecord> ||
-                               std::is_same_v<T, CustomEntryRecord> ||
-                               std::is_same_v<T, UnknownEntryRecord>) {
-            // Metadata/state entries stay embedded in session-data payload.
-          } else {
-            static_assert(kAlwaysFalse<T>, "unhandled conversation record");
-          }
-        },
-        entry.record);
+    AppendEntryHtml(html, entry.record);
   }
 
   html += "</div>\n<script id=\"session-data\" type=\"application/base64\">";

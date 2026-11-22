@@ -134,12 +134,12 @@ enum class ToolKind : std::uint8_t {
 
 struct ToolSpec {
   std::string_view name;
-  ToolKind kind;
-  bool read_only;
-  ToolExposure exposure;
   std::string_view description;
   std::string_view parameters_schema;
   std::string_view output_summary;
+  ToolKind kind;
+  ToolExposure exposure;
+  bool read_only;
   bool has_output_schema;
 };
 
@@ -606,9 +606,6 @@ constexpr std::string_view kBuiltinToolNames[] = {
 constexpr ToolSpec kToolSpecs[] = {
     ToolSpec{
         .name = "read",
-        .kind = ToolKind::kRead,
-        .read_only = true,
-        .exposure = ToolExposure::kDirect,
         .description =
             "Read the contents of a file. Supports text files and images "
             "(jpg, png, gif, webp, bmp). Images are sent as attachments. For "
@@ -617,50 +614,50 @@ constexpr ToolSpec kToolSpecs[] = {
         .parameters_schema = kReadSchema,
         .output_summary =
             "`string | { type: \"image\", data, mimeType, note }`",
+        .kind = ToolKind::kRead,
+        .exposure = ToolExposure::kDirect,
+        .read_only = true,
         .has_output_schema = true,
     },
     ToolSpec{
         .name = "bash",
-        .kind = ToolKind::kBash,
-        .read_only = false,
-        .exposure = ToolExposure::kDirect,
         .description =
             "Execute a bash command in the current working directory. Returns "
             "stdout and stderr. Optionally provide a timeout in seconds.",
         .parameters_schema = kBashSchema,
         .output_summary = "`{ output, truncated, full_output_path?, exit_code, "
                           "wall_time_seconds }`",
+        .kind = ToolKind::kBash,
+        .exposure = ToolExposure::kDirect,
+        .read_only = false,
         .has_output_schema = true,
     },
     ToolSpec{
         .name = "edit",
-        .kind = ToolKind::kEdit,
-        .read_only = false,
-        .exposure = ToolExposure::kDirect,
         .description =
             "Edit a file with one or more unique, non-overlapping exact-text "
             "replacements, all matched against the original content.",
         .parameters_schema = kEditSchema,
         .output_summary = "a string",
+        .kind = ToolKind::kEdit,
+        .exposure = ToolExposure::kDirect,
+        .read_only = false,
         .has_output_schema = false,
     },
     ToolSpec{
         .name = "write",
-        .kind = ToolKind::kWrite,
-        .read_only = false,
-        .exposure = ToolExposure::kDirect,
         .description =
             "Write content to a file, creating missing parent directories and "
             "overwriting an existing file.",
         .parameters_schema = kWriteSchema,
         .output_summary = "a string",
+        .kind = ToolKind::kWrite,
+        .exposure = ToolExposure::kDirect,
+        .read_only = false,
         .has_output_schema = false,
     },
     ToolSpec{
         .name = "grep",
-        .kind = ToolKind::kGrep,
-        .read_only = true,
-        .exposure = ToolExposure::kDirect,
         .description =
             "Search file contents for a pattern. Returns matching lines with "
             "file paths and line numbers. Respects .gitignore. Output is "
@@ -668,39 +665,39 @@ constexpr ToolSpec kToolSpecs[] = {
             "lines are truncated to 500 chars.",
         .parameters_schema = kGrepSchema,
         .output_summary = "a string",
+        .kind = ToolKind::kGrep,
+        .exposure = ToolExposure::kDirect,
+        .read_only = true,
         .has_output_schema = false,
     },
     ToolSpec{
         .name = "find",
-        .kind = ToolKind::kFind,
-        .read_only = true,
-        .exposure = ToolExposure::kDirect,
         .description =
             "Search for files by glob pattern. Returns matching file paths "
             "relative to the search directory. Respects .gitignore. Output is "
             "truncated to 1000 results or 50KB (whichever is hit first).",
         .parameters_schema = kFindSchema,
         .output_summary = "a string",
+        .kind = ToolKind::kFind,
+        .exposure = ToolExposure::kDirect,
+        .read_only = true,
         .has_output_schema = false,
     },
     ToolSpec{
         .name = "ls",
-        .kind = ToolKind::kLs,
-        .read_only = true,
-        .exposure = ToolExposure::kDirect,
         .description =
             "List directory contents. Returns entries sorted alphabetically, "
             "with '/' suffix for directories. Includes dotfiles. Output is "
             "truncated to 500 entries or 50KB (whichever is hit first).",
         .parameters_schema = kLsSchema,
         .output_summary = "a string",
+        .kind = ToolKind::kLs,
+        .exposure = ToolExposure::kDirect,
+        .read_only = true,
         .has_output_schema = false,
     },
     ToolSpec{
         .name = "tool_search",
-        .kind = ToolKind::kToolSearch,
-        .read_only = false,
-        .exposure = ToolExposure::kModelOnly,
         .description =
             "# Tool discovery\n\nSearches over deferred tool metadata with "
             "BM25 and exposes matching tools for the next model call.\n\nSome "
@@ -710,19 +707,22 @@ constexpr ToolSpec kToolSpecs[] = {
             "discovery, always use `tool_search`.",
         .parameters_schema = kToolSearchSchema,
         .output_summary = "a string",
+        .kind = ToolKind::kToolSearch,
+        .exposure = ToolExposure::kModelOnly,
+        .read_only = false,
         .has_output_schema = false,
     },
     ToolSpec{
         .name = "codemode",
-        .kind = ToolKind::kCodemode,
-        .read_only = false,
-        .exposure = ToolExposure::kModelOnly,
         .description =
             "Run JavaScript that calls other tools. The input is raw "
             "JavaScript (not JSON, no code fence), run as an async function "
             "body in a QuickJS sandbox: top-level `await` and `return` work.",
         .parameters_schema = kCodemodeSchema,
         .output_summary = "a string",
+        .kind = ToolKind::kCodemode,
+        .exposure = ToolExposure::kModelOnly,
+        .read_only = false,
         .has_output_schema = false,
     },
 };
@@ -1499,6 +1499,90 @@ struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
   }
 };
 
+template <typename StartFn>
+void StartReadGroupSearchCall(std::shared_ptr<ReadGroupState>& state,
+                              std::size_t index, const ValidatedCall& call,
+                              StartFn&& start_fn) {
+  state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+  auto done_flag = std::make_shared<bool>(false);
+  detail::SearchOpHandle op =
+      start_fn([state, index, req = call.request,
+                done_flag](pike::Result<std::string> res) {
+        if (*done_flag || state->finished) {
+          return;
+        }
+        *done_flag = true;
+        state->outcomes[index] = res.has_value()
+                                     ? OkOutcome(req, std::move(*res))
+                                     : FailOutcome(req, std::move(res.error()));
+        state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
+        state->CompleteOne();
+      });
+  if (!*done_flag) {
+    state->search_cancels.push_back([state, index, req = call.request,
+                                     done_flag,
+                                     cancel = std::move(op.cancel)]() mutable {
+      if (*done_flag) return;
+      *done_flag = true;
+      if (cancel) cancel();
+      state->outcomes[index] = FailOutcome(
+          req,
+          pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
+      state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
+    });
+  }
+}
+
+void StartReadGroupEntry(pike::EventLoop& loop, pike::ProcDriver& procs,
+                         std::shared_ptr<ReadGroupState>& state,
+                         std::size_t index, const ValidatedCall& call,
+                         std::vector<ToolOutcome>& outcomes) {
+  if (call.spec->kind == ToolKind::kRead) {
+    auto task = std::make_shared<ReadTask>();
+    task->call = &call;
+    task->outcome_index = index;
+    state->tasks.push_back(task);
+    const ReadArgs& args = std::get<ReadArgs>(call.args);
+    state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+    const pike::Result<int> opened = OpenRegularFile(
+        call.resolved_path, args.path, call.authorized_identity);
+    if (!opened.has_value()) {
+      task->error = opened.error();
+      state->Finish(task);
+      return;
+    }
+    task->fd = *opened;
+    state->ScheduleNext(task);
+    return;
+  }
+  if (call.spec->kind == ToolKind::kLs) {
+    state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+    const auto& args = std::get<detail::LsParams>(call.args);
+    auto res = detail::ExecuteLs(call.resolved_path, args.limit);
+    outcomes[index] = res.has_value()
+                          ? OkOutcome(call.request, std::move(*res))
+                          : FailOutcome(call.request, std::move(res.error()));
+    state->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+    state->CompleteOne();
+    return;
+  }
+  if (call.spec->kind == ToolKind::kGrep) {
+    const auto& args = std::get<detail::GrepParams>(call.args);
+    StartReadGroupSearchCall(state, index, call, [&](auto cb) {
+      return detail::StartGrep(loop, procs, args, call.resolved_path,
+                               std::move(cb));
+    });
+    return;
+  }
+  if (call.spec->kind == ToolKind::kFind) {
+    const auto& args = std::get<detail::FindParams>(call.args);
+    StartReadGroupSearchCall(state, index, call, [&](auto cb) {
+      return detail::StartFind(loop, procs, args, call.resolved_path,
+                               std::move(cb));
+    });
+  }
+}
+
 std::function<void()> StartReadGroup(
     pike::EventLoop& loop, pike::ProcDriver& procs,
     const ToolPipeline::Config& config,
@@ -1529,95 +1613,7 @@ std::function<void()> StartReadGroup(
     if (!slot.has_value()) {
       continue;
     }
-    const ValidatedCall& call = *slot;
-    if (call.spec->kind == ToolKind::kRead) {
-      auto task = std::make_shared<ReadTask>();
-      task->call = &call;
-      task->outcome_index = index;
-      state->tasks.push_back(task);
-      const ReadArgs& args = std::get<ReadArgs>(call.args);
-      state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
-      const pike::Result<int> opened = OpenRegularFile(
-          call.resolved_path, args.path, call.authorized_identity);
-      if (!opened.has_value()) {
-        task->error = opened.error();
-        state->Finish(task);
-        continue;
-      }
-      task->fd = *opened;
-      state->ScheduleNext(task);
-    } else if (call.spec->kind == ToolKind::kLs) {
-      state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
-      const auto& args = std::get<detail::LsParams>(call.args);
-      auto res = detail::ExecuteLs(call.resolved_path, args.limit);
-      outcomes[index] = res.has_value()
-                            ? OkOutcome(call.request, std::move(*res))
-                            : FailOutcome(call.request, std::move(res.error()));
-      state->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
-      state->CompleteOne();
-    } else if (call.spec->kind == ToolKind::kGrep) {
-      state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
-      const auto& args = std::get<detail::GrepParams>(call.args);
-      auto done_flag = std::make_shared<bool>(false);
-      detail::SearchOpHandle op = detail::StartGrep(
-          loop, procs, args, call.resolved_path,
-          [state, index, req = call.request,
-           done_flag](pike::Result<std::string> res) {
-            if (*done_flag || state->finished) {
-              return;
-            }
-            *done_flag = true;
-            state->outcomes[index] =
-                res.has_value() ? OkOutcome(req, std::move(*res))
-                                : FailOutcome(req, std::move(res.error()));
-            state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
-            state->CompleteOne();
-          });
-      if (!*done_flag) {
-        state->search_cancels.push_back(
-            [state, index, req = call.request, done_flag,
-             cancel = std::move(op.cancel)]() mutable {
-              if (*done_flag) return;
-              *done_flag = true;
-              if (cancel) cancel();
-              state->outcomes[index] =
-                  FailOutcome(req, pike::MakeError(pike::ErrorCode::kCancelled,
-                                                   "Operation aborted"));
-              state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
-            });
-      }
-    } else if (call.spec->kind == ToolKind::kFind) {
-      state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
-      const auto& args = std::get<detail::FindParams>(call.args);
-      auto done_flag = std::make_shared<bool>(false);
-      detail::SearchOpHandle op = detail::StartFind(
-          loop, procs, args, call.resolved_path,
-          [state, index, req = call.request,
-           done_flag](pike::Result<std::string> res) {
-            if (*done_flag || state->finished) {
-              return;
-            }
-            *done_flag = true;
-            state->outcomes[index] =
-                res.has_value() ? OkOutcome(req, std::move(*res))
-                                : FailOutcome(req, std::move(res.error()));
-            state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
-            state->CompleteOne();
-          });
-      if (!*done_flag) {
-        state->search_cancels.push_back(
-            [state, index, req = call.request, done_flag,
-             cancel = std::move(op.cancel)]() mutable {
-              if (*done_flag) return;
-              *done_flag = true;
-              if (cancel) cancel();
-              state->outcomes[index] =
-                  FailOutcome(req, pike::MakeError(pike::ErrorCode::kCancelled,
-                                                   "Operation aborted"));
-              state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
-            });
-      }
-    }
+    StartReadGroupEntry(loop, procs, state, index, *slot, outcomes);
   }
 
   return [state]() { state->CancelAll(); };
@@ -1863,6 +1859,74 @@ std::string SerializeStoreDeltaJson(const CodemodeStoreWrites& writes) {
   return out;
 }
 
+std::string TruncateCodemodeText(const std::string& combined_text,
+                                 std::size_t char_budget) {
+  const std::size_t orig_tokens =
+      (combined_text.size() + kCharsPerToken - 1) / kCharsPerToken;
+  const std::size_t line_count =
+      static_cast<std::size_t>(
+          std::count(combined_text.begin(), combined_text.end(), '\n')) +
+      1;
+  const std::size_t head_chars = char_budget / 2;
+  const std::size_t tail_chars = char_budget - head_chars;
+  const std::size_t removed_chars =
+      combined_text.size() - head_chars - tail_chars;
+  const std::size_t removed_tokens =
+      (removed_chars + kCharsPerToken - 1) / kCharsPerToken;
+  const std::string head = combined_text.substr(0, head_chars);
+  const std::string tail =
+      tail_chars > 0 ? combined_text.substr(combined_text.size() - tail_chars)
+                     : std::string{};
+  const auto spilled =
+      detail::WriteTempOutputFile("pike-codemode", ".txt", combined_text);
+  std::string truncated =
+      "Warning: truncated output (original token count: " +
+      std::to_string(orig_tokens) +
+      ")\nTotal output lines: " + std::to_string(line_count) + "\n\n" + head +
+      "..." + std::to_string(removed_tokens) + " tokens truncated..." + tail;
+  if (spilled.has_value()) {
+    truncated += "\n\n[Full output: " + *spilled +
+                 " (read with offset/limit)]\n[output truncated]\n";
+  } else {
+    truncated += "\n\n[output truncated]\n";
+  }
+  return truncated;
+}
+
+void AppendCodemodeImages(std::string& full_text,
+                          const std::vector<pike::ai::ImageBlock>& images,
+                          ToolOutcome& outcome) {
+  if (images.empty()) {
+    return;
+  }
+  outcome.content_blocks.push_back(pike::ai::TextBlock{.text = full_text});
+  for (const pike::ai::ImageBlock& img : images) {
+    std::string label;
+    const auto decoded = detail::Base64Decode(img.data);
+    if (decoded.has_value()) {
+      const std::string ext = ImageExtensionForMime(img.mime_type);
+      const auto saved =
+          detail::WriteTempOutputFile("pike-codemode", ext, *decoded);
+      const std::string kind =
+          img.mime_type + ", " + detail::FormatSize(decoded->size());
+      if (saved.has_value()) {
+        label = "[Image saved to " + *saved + " (" + kind + ")]";
+      } else {
+        label = "[Image (" + kind +
+                ") could not be saved: " + saved.error().message + "]";
+      }
+    } else {
+      label = "[Image (" + img.mime_type + ")]";
+    }
+    if (!full_text.empty() && full_text.back() != '\n') {
+      full_text.push_back('\n');
+    }
+    full_text += label;
+    outcome.content_blocks.push_back(pike::ai::TextBlock{.text = label});
+    outcome.content_blocks.push_back(img);
+  }
+}
+
 ToolOutcome FormatCodemodeSuccess(const ToolCallRequest& request,
                                   const CodemodeArgs& args,
                                   const ToolPipeline::Config& config,
@@ -1935,36 +1999,7 @@ ToolOutcome FormatCodemodeSuccess(const ToolCallRequest& request,
       std::min(token_budget_chars, config.codemode_max_output_bytes);
 
   if (!combined_text.empty() && combined_text.size() > char_budget) {
-    const std::size_t orig_tokens =
-        (combined_text.size() + kCharsPerToken - 1) / kCharsPerToken;
-    const std::size_t line_count =
-        static_cast<std::size_t>(
-            std::count(combined_text.begin(), combined_text.end(), '\n')) +
-        1;
-    const std::size_t head_chars = char_budget / 2;
-    const std::size_t tail_chars = char_budget - head_chars;
-    const std::size_t removed_chars =
-        combined_text.size() - head_chars - tail_chars;
-    const std::size_t removed_tokens =
-        (removed_chars + kCharsPerToken - 1) / kCharsPerToken;
-    const std::string head = combined_text.substr(0, head_chars);
-    const std::string tail =
-        tail_chars > 0 ? combined_text.substr(combined_text.size() - tail_chars)
-                       : std::string{};
-    const auto spilled =
-        detail::WriteTempOutputFile("pike-codemode", ".txt", combined_text);
-    std::string truncated =
-        "Warning: truncated output (original token count: " +
-        std::to_string(orig_tokens) +
-        ")\nTotal output lines: " + std::to_string(line_count) + "\n\n" + head +
-        "..." + std::to_string(removed_tokens) + " tokens truncated..." + tail;
-    if (spilled.has_value()) {
-      truncated += "\n\n[Full output: " + *spilled +
-                   " (read with offset/limit)]\n[output truncated]\n";
-    } else {
-      truncated += "\n\n[output truncated]\n";
-    }
-    combined_text = std::move(truncated);
+    combined_text = TruncateCodemodeText(combined_text, char_budget);
   }
 
   const std::string header = std::format(
@@ -1972,34 +2007,7 @@ ToolOutcome FormatCodemodeSuccess(const ToolCallRequest& request,
   std::string full_text = header + combined_text;
 
   ToolOutcome outcome = OkOutcome(request, {});
-  if (!images.empty()) {
-    outcome.content_blocks.push_back(pike::ai::TextBlock{.text = full_text});
-    for (const pike::ai::ImageBlock& img : images) {
-      std::string label;
-      const auto decoded = detail::Base64Decode(img.data);
-      if (decoded.has_value()) {
-        const std::string ext = ImageExtensionForMime(img.mime_type);
-        const auto saved =
-            detail::WriteTempOutputFile("pike-codemode", ext, *decoded);
-        const std::string kind =
-            img.mime_type + ", " + detail::FormatSize(decoded->size());
-        if (saved.has_value()) {
-          label = "[Image saved to " + *saved + " (" + kind + ")]";
-        } else {
-          label = "[Image (" + kind +
-                  ") could not be saved: " + saved.error().message + "]";
-        }
-      } else {
-        label = "[Image (" + img.mime_type + ")]";
-      }
-      if (!full_text.empty() && full_text.back() != '\n') {
-        full_text.push_back('\n');
-      }
-      full_text += label;
-      outcome.content_blocks.push_back(pike::ai::TextBlock{.text = label});
-      outcome.content_blocks.push_back(img);
-    }
-  }
+  AppendCodemodeImages(full_text, images, outcome);
   outcome.content = std::move(full_text);
   if (!res.store_writes.Empty()) {
     outcome.codemode_store_delta_json =
@@ -2173,12 +2181,9 @@ struct ToolPipeline::Impl {
       if (existing.contains(name)) {
         continue;
       }
-      if (FindTool(name) != nullptr) {
-        active_tools.push_back(name);
-        existing.insert(name);
-        next_promoted.insert(name);
-      } else if (const DynamicEntry* dyn = FindDynamic(name);
-                 dyn != nullptr && dyn->exposure != ToolExposure::kHidden) {
+      const DynamicEntry* dyn = FindDynamic(name);
+      if (FindTool(name) != nullptr ||
+          (dyn != nullptr && dyn->exposure != ToolExposure::kHidden)) {
         active_tools.push_back(name);
         existing.insert(name);
         next_promoted.insert(name);
@@ -2219,6 +2224,45 @@ struct ToolPipeline::Impl {
     return added;
   }
 
+  std::vector<std::string> ResolveCliToolsAllowlist(
+      const std::vector<std::string>& cli) const {
+    // Allowlist with `*` glob support. Keeps direct MCP tools unless an
+    // entry starts with `mcp__` (matching pi's --tools help contract).
+    const bool mentions_mcp = std::any_of(
+        cli.begin(), cli.end(),
+        [](const std::string& e) { return e.starts_with("mcp__"); });
+    auto matches_any = [&](std::string_view candidate) {
+      for (const std::string& entry : cli) {
+        if (!pike::config::IsToolModifier(entry) &&
+            detail::MatchesToolPattern(entry, candidate)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    std::vector<std::string> result;
+    for (const ToolSpec& spec : kToolSpecs) {
+      if (selection.no_builtin_tools && IsCoreBuiltinToolName(spec.name)) {
+        continue;
+      }
+      if (matches_any(spec.name)) {
+        result.emplace_back(spec.name);
+      }
+    }
+    for (const std::unique_ptr<DynamicEntry>& entry : dynamic_tools) {
+      if (entry->exposure == ToolExposure::kHidden) {
+        continue;
+      }
+      const bool keep_direct_mcp = !mentions_mcp &&
+                                   entry->exposure == ToolExposure::kDirect &&
+                                   IsMcpToolName(entry->schema.name);
+      if (matches_any(entry->schema.name) || keep_direct_mcp) {
+        result.push_back(entry->schema.name);
+      }
+    }
+    return pike::config::ApplyToolModifiers(result, cli);
+  }
+
   void RecomputeActiveTools() {
     if (selection.no_tools) {
       active_tools.clear();
@@ -2254,47 +2298,13 @@ struct ToolPipeline::Impl {
           cli.begin(), cli.end(),
           [](const std::string& e) { return pike::config::IsToolModifier(e); });
       if (all_modifiers) {
-        result = base;
+        result = std::move(base);
         for (const std::string& d : direct_dynamic) {
           result.push_back(d);
         }
         result = pike::config::ApplyToolModifiers(result, cli);
       } else {
-        // Allowlist with `*` glob support. Keeps direct MCP tools unless an
-        // entry starts with `mcp__` (matching pi's --tools help contract).
-        const bool mentions_mcp = std::any_of(
-            cli.begin(), cli.end(),
-            [](const std::string& e) { return e.starts_with("mcp__"); });
-        auto matches_any = [&](std::string_view candidate) {
-          for (const std::string& entry : cli) {
-            if (!pike::config::IsToolModifier(entry) &&
-                detail::MatchesToolPattern(entry, candidate)) {
-              return true;
-            }
-          }
-          return false;
-        };
-        for (const ToolSpec& spec : kToolSpecs) {
-          if (selection.no_builtin_tools && IsCoreBuiltinToolName(spec.name)) {
-            continue;
-          }
-          if (matches_any(spec.name)) {
-            result.emplace_back(spec.name);
-          }
-        }
-        for (const std::unique_ptr<DynamicEntry>& entry : dynamic_tools) {
-          if (entry->exposure == ToolExposure::kHidden) {
-            continue;
-          }
-          if (matches_any(entry->schema.name)) {
-            result.push_back(entry->schema.name);
-          } else if (!mentions_mcp &&
-                     entry->exposure == ToolExposure::kDirect &&
-                     IsMcpToolName(entry->schema.name)) {
-            result.push_back(entry->schema.name);
-          }
-        }
-        result = pike::config::ApplyToolModifiers(result, cli);
+        result = ResolveCliToolsAllowlist(cli);
       }
     } else {
       result = std::move(base);
@@ -2397,6 +2407,82 @@ struct ToolPipeline::Impl {
     return out;
   }
 
+  struct CatalogEntry {
+    std::string name{};
+    std::string section{};
+    std::size_t cost{0};
+  };
+  struct CatalogGroup {
+    std::string ns_name{};
+    std::string ns_desc{};
+    std::vector<CatalogEntry> entries{};
+  };
+
+  static std::unordered_set<std::string> SelectInlineCatalogTools(
+      const std::vector<CatalogGroup*>& ordered, std::size_t budget) {
+    std::vector<std::deque<const CatalogEntry*>> queues;
+    queues.reserve(ordered.size());
+    for (const CatalogGroup* grp : ordered) {
+      std::vector<const CatalogEntry*> sorted;
+      for (const CatalogEntry& e : grp->entries) {
+        sorted.push_back(&e);
+      }
+      std::sort(sorted.begin(), sorted.end(),
+                [](const CatalogEntry* a, const CatalogEntry* b) {
+                  return a->cost < b->cost;
+                });
+      queues.emplace_back(sorted.begin(), sorted.end());
+    }
+
+    std::unordered_set<std::string> shown;
+    std::size_t remaining = budget;
+    bool progress = true;
+    while (progress) {
+      progress = false;
+      for (auto& q : queues) {
+        if (q.empty()) continue;
+        if (q.front()->cost > remaining) {
+          q.clear();
+          continue;
+        }
+        remaining -= q.front()->cost;
+        shown.insert(q.front()->name);
+        q.pop_front();
+        progress = true;
+      }
+    }
+    return shown;
+  }
+
+  static void AppendInlineCatalogGroups(
+      std::string& desc, const std::vector<CatalogGroup*>& ordered,
+      const std::unordered_set<std::string>& shown) {
+    desc += "\n\nNested tools:";
+    for (const CatalogGroup* grp : ordered) {
+      std::size_t visible_count = 0;
+      for (const CatalogEntry& e : grp->entries) {
+        if (shown.contains(e.name)) ++visible_count;
+      }
+      if (!grp->ns_name.empty()) {
+        std::string listing;
+        if (visible_count == 0) {
+          listing = " (tools not listed)";
+        } else if (visible_count < grp->entries.size()) {
+          listing = " (some tools not listed)";
+        }
+        desc += "\n\n## " + grp->ns_name + listing;
+        if (!grp->ns_desc.empty()) {
+          desc += "\n" + grp->ns_desc;
+        }
+      }
+      for (const CatalogEntry& e : grp->entries) {
+        if (shown.contains(e.name)) {
+          desc += "\n\n" + e.section;
+        }
+      }
+    }
+  }
+
   std::string BuildCodemodeDescription(
       const std::vector<CodemodeToolDescriptor>& callable,
       bool mode_only) const {
@@ -2422,33 +2508,18 @@ struct ToolPipeline::Impl {
       desc += "\n- `models`: classifiers and image generation.";
     }
 
-    struct CatalogEntry {
-      std::string name{};
-      std::string section{};
-      std::size_t cost{0};
-    };
-    struct CatalogGroup {
-      std::string ns_name{};
-      std::string ns_desc{};
-      std::vector<CatalogEntry> entries{};
-    };
-
     std::map<std::string, CatalogGroup> groups;
     for (const CodemodeToolDescriptor& tool : callable) {
-      // Determine exposure of this callable tool.
       ToolExposure exp = ToolExposure::kDirect;
       if (const ToolSpec* spec = FindTool(tool.name)) {
         exp = spec->exposure;
       } else if (const DynamicEntry* dyn = FindDynamic(tool.name)) {
         exp = dyn->exposure;
       }
-      // In `on` mode, active direct tools are already declared at top level.
       if (!mode_only && exp == ToolExposure::kDirect &&
           IsActiveTool(tool.name)) {
         continue;
       }
-      // `codemode` and `deferred` MCP tools stay out of the inline description
-      // (found via searchTools()), keeping the description stable.
       if (exp == ToolExposure::kCodemode || exp == ToolExposure::kDeferred) {
         continue;
       }
@@ -2473,8 +2544,6 @@ struct ToolPipeline::Impl {
       return desc;
     }
 
-    // Round-robin cheapest-first selection within inlineBudget (pi's
-    // selectCatalog).
     std::vector<CatalogGroup*> ordered;
     ordered.reserve(groups.size());
     for (auto& [k, grp] : groups) {
@@ -2482,62 +2551,9 @@ struct ToolPipeline::Impl {
       ordered.push_back(&grp);
     }
 
-    std::vector<std::deque<const CatalogEntry*>> queues;
-    queues.reserve(ordered.size());
-    for (const CatalogGroup* grp : ordered) {
-      std::vector<const CatalogEntry*> sorted;
-      for (const CatalogEntry& e : grp->entries) {
-        sorted.push_back(&e);
-      }
-      std::sort(sorted.begin(), sorted.end(),
-                [](const CatalogEntry* a, const CatalogEntry* b) {
-                  return a->cost < b->cost;
-                });
-      queues.emplace_back(sorted.begin(), sorted.end());
-    }
-
-    std::unordered_set<std::string> shown;
-    std::size_t remaining = selection.codemode_inline_budget;
-    bool progress = true;
-    while (progress) {
-      progress = false;
-      for (auto& q : queues) {
-        if (q.empty()) continue;
-        if (q.front()->cost > remaining) {
-          q.clear();
-          continue;
-        }
-        remaining -= q.front()->cost;
-        shown.insert(q.front()->name);
-        q.pop_front();
-        progress = true;
-      }
-    }
-
-    desc += "\n\nNested tools:";
-    for (const CatalogGroup* grp : ordered) {
-      std::size_t visible_count = 0;
-      for (const CatalogEntry& e : grp->entries) {
-        if (shown.contains(e.name)) ++visible_count;
-      }
-      if (!grp->ns_name.empty()) {
-        std::string listing;
-        if (visible_count == 0) {
-          listing = " (tools not listed)";
-        } else if (visible_count < grp->entries.size()) {
-          listing = " (some tools not listed)";
-        }
-        desc += "\n\n## " + grp->ns_name + listing;
-        if (!grp->ns_desc.empty()) {
-          desc += "\n" + grp->ns_desc;
-        }
-      }
-      for (const CatalogEntry& e : grp->entries) {
-        if (shown.contains(e.name)) {
-          desc += "\n\n" + e.section;
-        }
-      }
-    }
+    const std::unordered_set<std::string> shown =
+        SelectInlineCatalogTools(ordered, selection.codemode_inline_budget);
+    AppendInlineCatalogGroups(desc, ordered, shown);
     return desc;
   }
 
@@ -3497,6 +3513,250 @@ struct ToolPipeline::Impl {
       }
     }
 
+    static ToolOutcome DynamicResultToOutcome(
+        const ToolCallRequest& req, pike::Result<DynamicToolResult> res) {
+      if (!res.has_value()) {
+        if (res.error().code == pike::ErrorCode::kCancelled) {
+          return FailOutcome(req, pike::MakeError(pike::ErrorCode::kCancelled,
+                                                  "Operation aborted"));
+        }
+        return FailOutcome(req, std::move(res.error()));
+      }
+      if (res->is_error) {
+        ToolOutcome fail =
+            FailOutcome(req,
+                        pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                                        res->content),
+                        res->content);
+        fail.content_blocks = std::move(res->content_blocks);
+        fail.structured_json = std::move(res->structured_json);
+        return fail;
+      }
+      ToolOutcome ok = OkOutcome(req, std::move(res->content));
+      ok.content_blocks = std::move(res->content_blocks);
+      ok.structured_json = std::move(res->structured_json);
+      return ok;
+    }
+
+    bool StartReadGroupStep(const ScheduleStep& step) {
+      std::vector<std::size_t> group;
+      group.reserve(step.end - step.begin);
+      for (std::size_t i = step.begin; i < step.end; ++i) {
+        group.push_back(i);
+      }
+      auto self = shared_from_this();
+      bool sync_done = false;
+      active_cancel =
+          StartReadGroup(impl->loop, impl->procs, impl->config, validated,
+                         group, outcomes, [self, &sync_done]() {
+                           self->active_cancel = {};
+                           if (self->advancing) {
+                             sync_done = true;
+                             return;
+                           }
+                           self->Advance();
+                         });
+      return sync_done;
+    }
+
+    bool StartDynamicStep(std::size_t idx, const ValidatedCall& call) {
+      if (call.dynamic == nullptr ||
+          (!call.dynamic->start && !call.dynamic->start_rich)) {
+        outcomes[idx] = FailOutcome(
+            call.request, pike::MakeError(pike::ErrorCode::kInternal,
+                                          "dynamic tool '" + call.request.name +
+                                              "' has no registry entry"));
+        return true;
+      }
+      impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+      auto self = shared_from_this();
+      auto step_done = std::make_shared<bool>(false);
+      bool sync_done = false;
+      auto finish_dynamic = [self, idx, step_done,
+                             &sync_done](ToolOutcome outcome) {
+        if (*step_done) {
+          return;
+        }
+        *step_done = true;
+        self->active_cancel = {};
+        const ValidatedCall& c = *self->validated[idx];
+        self->outcomes[idx] = std::move(outcome);
+        if (*self->alive) {
+          self->impl->Notify(c.request,
+                             ToolPipeline::ExecutionPhase::kFinished);
+        }
+        if (self->advancing) {
+          sync_done = true;
+          return;
+        }
+        self->Advance();
+      };
+
+      AsyncToolOp dyn_op{};
+      if (call.dynamic->start_rich) {
+        dyn_op = call.dynamic->start_rich(
+            call.request,
+            [self, idx, finish_dynamic](pike::Result<DynamicToolResult> res) {
+              const ValidatedCall& c = *self->validated[idx];
+              finish_dynamic(DynamicResultToOutcome(c.request, std::move(res)));
+            });
+      } else {
+        dyn_op = call.dynamic->start(
+            call.request,
+            [self, idx, finish_dynamic](pike::Result<std::string> result) {
+              const ValidatedCall& c = *self->validated[idx];
+              if (!result.has_value()) {
+                finish_dynamic(DynamicResultToOutcome(
+                    c.request, std::unexpected(std::move(result.error()))));
+                return;
+              }
+              finish_dynamic(OkOutcome(c.request, std::move(*result)));
+            });
+      }
+      if (!sync_done && !*step_done) {
+        active_cancel = [self, idx, step_done,
+                         inner_cancel = std::move(dyn_op.cancel)]() mutable {
+          if (inner_cancel) {
+            auto fn = std::move(inner_cancel);
+            fn();
+          }
+          if (!*step_done) {
+            *step_done = true;
+            const ValidatedCall& c = *self->validated[idx];
+            self->outcomes[idx] = FailOutcome(
+                c.request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                           "Operation aborted"));
+            if (*self->alive) {
+              self->impl->Notify(c.request,
+                                 ToolPipeline::ExecutionPhase::kFinished);
+            }
+          }
+        };
+        return false;
+      }
+      return true;
+    }
+
+    bool StartBashStep(std::size_t idx, const ValidatedCall& call) {
+      const BashArgs& args = std::get<BashArgs>(call.args);
+      const pike::EventLoop::Milliseconds timeout =
+          BashTimeout(args, impl->config);
+      const auto started_at = pike::EventLoop::Now();
+      pike::ProcDriver::SpawnConfig spawn_cfg{
+          .max_output_bytes = impl->config.max_output_bytes,
+          .deadline = started_at + timeout,
+          .working_directory = impl->config.workspace_root,
+      };
+      ApplyBashSessionEnv(spawn_cfg, impl->bash_session_env);
+      impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+      auto self = shared_from_this();
+      auto step_done = std::make_shared<bool>(false);
+      auto spawned = impl->procs.Spawn(
+          {"/bin/sh", "-c", args.command}, std::move(spawn_cfg),
+          [self, idx, step_done](pike::ProcDriver::Stream stream,
+                                 std::string_view data) {
+            if (*step_done || !*self->alive ||
+                !self->impl->config.output_observer) {
+              return;
+            }
+            const ToolCallRequest& req = self->validated[idx]->request;
+            self->impl->config.output_observer(ToolOutputChunk{
+                .tool_call_id = req.id,
+                .tool_name = req.name,
+                .stream = stream == pike::ProcDriver::Stream::kStdout
+                              ? ToolOutputStream::kStdout
+                              : ToolOutputStream::kStderr,
+                .text = std::string{data},
+            });
+          },
+          [self, idx, timeout, started_at, step_done](
+              pike::OpId, const pike::ProcDriver::Outcome& outcome) {
+            if (*step_done) {
+              return;
+            }
+            *step_done = true;
+            self->active_cancel = {};
+            const double wall = std::chrono::duration<double>(
+                                    pike::EventLoop::Now() - started_at)
+                                    .count();
+            const ToolCallRequest& req = self->validated[idx]->request;
+            self->outcomes[idx] = BashOutcome(req, outcome, timeout, wall);
+            if (*self->alive) {
+              self->impl->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
+            }
+            self->Advance();
+          });
+      if (!spawned.has_value()) {
+        *step_done = true;
+        outcomes[idx] = FailOutcome(call.request, std::move(spawned.error()));
+        impl->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+        return true;
+      }
+      const pike::OpId proc_op = *spawned;
+      active_cancel = [self, idx, proc_op, step_done]() {
+        if (*self->alive) {
+          (void)self->impl->procs.Cancel(proc_op);
+        }
+        if (!*step_done) {
+          *step_done = true;
+          const ToolCallRequest& req = self->validated[idx]->request;
+          self->outcomes[idx] =
+              FailOutcome(req, pike::MakeError(pike::ErrorCode::kCancelled,
+                                               "Operation aborted"));
+          if (*self->alive) {
+            self->impl->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
+          }
+        }
+      };
+      return false;
+    }
+
+    void StartCodemodeStep(std::size_t idx) {
+      auto self = shared_from_this();
+      auto timer_fired = std::make_shared<bool>(false);
+      const pike::OpId timer = impl->loop.ScheduleTimerAfter(
+          pike::EventLoop::Milliseconds{0}, [self, idx, timer_fired]() {
+            if (!*self->alive || self->done) {
+              return;
+            }
+            *timer_fired = true;
+            const ValidatedCall& c = *self->validated[idx];
+            if (self->cancelled) {
+              self->outcomes[idx] = FailOutcome(
+                  c.request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                             "Operation aborted"));
+              self->Advance();
+              return;
+            }
+            self->impl->Notify(c.request,
+                               ToolPipeline::ExecutionPhase::kStarted);
+            self->active_cancel = [self]() {
+              if (*self->alive) {
+                (void)self->impl->sandbox->CancelActive();
+              }
+            };
+            self->codemode_running = true;
+            self->outcomes[idx] = self->impl->ExecuteCodemode(
+                c.request, std::get<CodemodeArgs>(c.args));
+            self->codemode_running = false;
+            self->active_cancel = {};
+            if (*self->alive) {
+              self->impl->Notify(c.request,
+                                 ToolPipeline::ExecutionPhase::kFinished);
+            }
+            self->Advance();
+          });
+      active_cancel = [self, idx, timer, timer_fired]() {
+        if (!*timer_fired && *self->alive) {
+          (void)self->impl->loop.CancelTimer(timer);
+          const ValidatedCall& c = *self->validated[idx];
+          self->outcomes[idx] = FailOutcome(
+              c.request, pike::MakeError(pike::ErrorCode::kCancelled,
+                                         "Operation aborted"));
+        }
+      };
+    }
+
     void Advance() {
       if (done || advancing) {
         return;
@@ -3523,24 +3783,7 @@ struct ToolPipeline::Impl {
         }
 
         if (step.kind == ScheduleStepKind::kReadGroup) {
-          std::vector<std::size_t> group;
-          group.reserve(step.end - step.begin);
-          for (std::size_t i = step.begin; i < step.end; ++i) {
-            group.push_back(i);
-          }
-          auto self = shared_from_this();
-          bool sync_done = false;
-          active_cancel =
-              StartReadGroup(impl->loop, impl->procs, impl->config, validated,
-                             group, outcomes, [self, &sync_done]() {
-                               self->active_cancel = {};
-                               if (self->advancing) {
-                                 sync_done = true;
-                                 return;
-                               }
-                               self->Advance();
-                             });
-          if (!sync_done) {
+          if (!StartReadGroupStep(step)) {
             return;
           }
           continue;
@@ -3554,247 +3797,19 @@ struct ToolPipeline::Impl {
         const ValidatedCall& call = *slot;
 
         if (call.spec == nullptr) {
-          if (call.dynamic == nullptr ||
-              (!call.dynamic->start && !call.dynamic->start_rich)) {
-            outcomes[idx] = FailOutcome(
-                call.request,
-                pike::MakeError(pike::ErrorCode::kInternal,
-                                "dynamic tool '" + call.request.name +
-                                    "' has no registry entry"));
-            continue;
-          }
-          impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
-          auto self = shared_from_this();
-          auto step_done = std::make_shared<bool>(false);
-          bool sync_done = false;
-          AsyncToolOp dyn_op{};
-          if (call.dynamic->start_rich) {
-            dyn_op = call.dynamic->start_rich(
-                call.request, [self, idx, step_done, &sync_done](
-                                  pike::Result<DynamicToolResult> res) {
-                  if (*step_done) {
-                    return;
-                  }
-                  *step_done = true;
-                  self->active_cancel = {};
-                  const ValidatedCall& c = *self->validated[idx];
-                  if (!res.has_value()) {
-                    if (res.error().code == pike::ErrorCode::kCancelled) {
-                      self->outcomes[idx] = FailOutcome(
-                          c.request,
-                          pike::MakeError(pike::ErrorCode::kCancelled,
-                                          "Operation aborted"));
-                    } else {
-                      self->outcomes[idx] =
-                          FailOutcome(c.request, std::move(res.error()));
-                    }
-                  } else if (res->is_error) {
-                    ToolOutcome fail = FailOutcome(
-                        c.request,
-                        pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
-                                        res->content),
-                        res->content);
-                    fail.content_blocks = std::move(res->content_blocks);
-                    fail.structured_json = std::move(res->structured_json);
-                    self->outcomes[idx] = std::move(fail);
-                  } else {
-                    ToolOutcome ok =
-                        OkOutcome(c.request, std::move(res->content));
-                    ok.content_blocks = std::move(res->content_blocks);
-                    ok.structured_json = std::move(res->structured_json);
-                    self->outcomes[idx] = std::move(ok);
-                  }
-                  if (*self->alive) {
-                    self->impl->Notify(c.request,
-                                       ToolPipeline::ExecutionPhase::kFinished);
-                  }
-                  if (self->advancing) {
-                    sync_done = true;
-                    return;
-                  }
-                  self->Advance();
-                });
-          } else {
-            dyn_op = call.dynamic->start(
-                call.request, [self, idx, step_done,
-                               &sync_done](pike::Result<std::string> result) {
-                  if (*step_done) {
-                    return;
-                  }
-                  *step_done = true;
-                  self->active_cancel = {};
-                  const ValidatedCall& c = *self->validated[idx];
-                  if (!result.has_value()) {
-                    if (result.error().code == pike::ErrorCode::kCancelled) {
-                      self->outcomes[idx] = FailOutcome(
-                          c.request,
-                          pike::MakeError(pike::ErrorCode::kCancelled,
-                                          "Operation aborted"));
-                    } else {
-                      self->outcomes[idx] =
-                          FailOutcome(c.request, std::move(result.error()));
-                    }
-                  } else {
-                    self->outcomes[idx] =
-                        OkOutcome(c.request, std::move(*result));
-                  }
-                  if (*self->alive) {
-                    self->impl->Notify(c.request,
-                                       ToolPipeline::ExecutionPhase::kFinished);
-                  }
-                  if (self->advancing) {
-                    sync_done = true;
-                    return;
-                  }
-                  self->Advance();
-                });
-          }
-          if (!sync_done && !*step_done) {
-            active_cancel = [self, idx, step_done,
-                             inner_cancel =
-                                 std::move(dyn_op.cancel)]() mutable {
-              if (inner_cancel) {
-                auto fn = std::move(inner_cancel);
-                fn();
-              }
-              if (!*step_done) {
-                *step_done = true;
-                const ValidatedCall& c = *self->validated[idx];
-                self->outcomes[idx] = FailOutcome(
-                    c.request, pike::MakeError(pike::ErrorCode::kCancelled,
-                                               "Operation aborted"));
-                if (*self->alive) {
-                  self->impl->Notify(c.request,
-                                     ToolPipeline::ExecutionPhase::kFinished);
-                }
-              }
-            };
+          if (!StartDynamicStep(idx, call)) {
             return;
           }
           continue;
         }
-
         if (call.spec->kind == ToolKind::kBash) {
-          const BashArgs& args = std::get<BashArgs>(call.args);
-          const pike::EventLoop::Milliseconds timeout =
-              BashTimeout(args, impl->config);
-          const auto started_at = pike::EventLoop::Now();
-          pike::ProcDriver::SpawnConfig spawn_cfg{
-              .max_output_bytes = impl->config.max_output_bytes,
-              .deadline = started_at + timeout,
-              .working_directory = impl->config.workspace_root,
-          };
-          ApplyBashSessionEnv(spawn_cfg, impl->bash_session_env);
-          impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
-          auto self = shared_from_this();
-          auto step_done = std::make_shared<bool>(false);
-          auto spawned = impl->procs.Spawn(
-              {"/bin/sh", "-c", args.command}, std::move(spawn_cfg),
-              [self, idx, step_done](pike::ProcDriver::Stream stream,
-                                     std::string_view data) {
-                if (*step_done || !*self->alive ||
-                    !self->impl->config.output_observer) {
-                  return;
-                }
-                const ToolCallRequest& req = self->validated[idx]->request;
-                self->impl->config.output_observer(ToolOutputChunk{
-                    .tool_call_id = req.id,
-                    .tool_name = req.name,
-                    .stream = stream == pike::ProcDriver::Stream::kStdout
-                                  ? ToolOutputStream::kStdout
-                                  : ToolOutputStream::kStderr,
-                    .text = std::string{data},
-                });
-              },
-              [self, idx, timeout, started_at, step_done](
-                  pike::OpId, const pike::ProcDriver::Outcome& outcome) {
-                if (*step_done) {
-                  return;
-                }
-                *step_done = true;
-                self->active_cancel = {};
-                const double wall = std::chrono::duration<double>(
-                                        pike::EventLoop::Now() - started_at)
-                                        .count();
-                const ToolCallRequest& req = self->validated[idx]->request;
-                self->outcomes[idx] = BashOutcome(req, outcome, timeout, wall);
-                if (*self->alive) {
-                  self->impl->Notify(req,
-                                     ToolPipeline::ExecutionPhase::kFinished);
-                }
-                self->Advance();
-              });
-          if (!spawned.has_value()) {
-            *step_done = true;
-            outcomes[idx] =
-                FailOutcome(call.request, std::move(spawned.error()));
-            impl->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
-            continue;
+          if (!StartBashStep(idx, call)) {
+            return;
           }
-          const pike::OpId proc_op = *spawned;
-          active_cancel = [self, idx, proc_op, step_done]() {
-            if (*self->alive) {
-              (void)self->impl->procs.Cancel(proc_op);
-            }
-            if (!*step_done) {
-              *step_done = true;
-              const ToolCallRequest& req = self->validated[idx]->request;
-              self->outcomes[idx] =
-                  FailOutcome(req, pike::MakeError(pike::ErrorCode::kCancelled,
-                                                   "Operation aborted"));
-              if (*self->alive) {
-                self->impl->Notify(req,
-                                   ToolPipeline::ExecutionPhase::kFinished);
-              }
-            }
-          };
-          return;
+          continue;
         }
-
         if (call.spec->kind == ToolKind::kCodemode) {
-          auto self = shared_from_this();
-          auto timer_fired = std::make_shared<bool>(false);
-          const pike::OpId timer = impl->loop.ScheduleTimerAfter(
-              pike::EventLoop::Milliseconds{0}, [self, idx, timer_fired]() {
-                if (!*self->alive || self->done) {
-                  return;
-                }
-                *timer_fired = true;
-                const ValidatedCall& c = *self->validated[idx];
-                if (self->cancelled) {
-                  self->outcomes[idx] = FailOutcome(
-                      c.request, pike::MakeError(pike::ErrorCode::kCancelled,
-                                                 "Operation aborted"));
-                  self->Advance();
-                  return;
-                }
-                self->impl->Notify(c.request,
-                                   ToolPipeline::ExecutionPhase::kStarted);
-                self->active_cancel = [self]() {
-                  if (*self->alive) {
-                    (void)self->impl->sandbox->CancelActive();
-                  }
-                };
-                self->codemode_running = true;
-                self->outcomes[idx] = self->impl->ExecuteCodemode(
-                    c.request, std::get<CodemodeArgs>(c.args));
-                self->codemode_running = false;
-                self->active_cancel = {};
-                if (*self->alive) {
-                  self->impl->Notify(c.request,
-                                     ToolPipeline::ExecutionPhase::kFinished);
-                }
-                self->Advance();
-              });
-          active_cancel = [self, idx, timer, timer_fired]() {
-            if (!*timer_fired && *self->alive) {
-              (void)self->impl->loop.CancelTimer(timer);
-              const ValidatedCall& c = *self->validated[idx];
-              self->outcomes[idx] = FailOutcome(
-                  c.request, pike::MakeError(pike::ErrorCode::kCancelled,
-                                             "Operation aborted"));
-            }
-          };
+          StartCodemodeStep(idx);
           return;
         }
 

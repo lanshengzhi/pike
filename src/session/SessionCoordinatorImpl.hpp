@@ -80,9 +80,18 @@ struct SessionCoordinator::Impl {
   void AbortActiveRetry();
 
   Result<void> SubmitPromptRun(const SubmitPrompt& command);
+  Result<void> SubmitInterruptRun();
+  Result<void> SubmitSwitchBranch(const SwitchBranch& command);
   Result<void> SubmitSwitchModel(const SwitchModel& command);
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
   Result<void> SubmitCompact(const CompactSession& command);
+  Result<void> SubmitSetAutoCompaction(const SetAutoCompaction& command);
+  Result<void> SubmitSetQueueMode(const SetQueueMode& command);
+  Result<void> SubmitSetAutoRetry(const SetAutoRetry& command);
+  Result<void> SubmitAppendBranchSummary(const AppendBranchSummary& command);
+  Result<void> SubmitSetSessionName(const SetSessionName& command);
+  Result<void> SubmitSetEntryLabel(const SetEntryLabel& command);
+  Result<void> SubmitCloseSession();
   Result<void> SubmitUserBash(const RunUserBash& command);
   Result<void> SubmitAbortUserBash();
   Result<void> SubmitNewSession(const NewSession& command);

@@ -121,12 +121,7 @@ int CmdList(std::string_view cwd, std::string_view agent_dir, std::string* out,
   return 0;
 }
 
-int CmdAdd(std::span<const std::string_view> args, std::string_view cwd,
-           std::string_view agent_dir, std::string* out, std::string* err) {
-  if (args.empty()) {
-    EmitErr("Error: pike mcp add requires a server name", err);
-    return 2;
-  }
+struct AddArgs {
   std::string name;
   bool project_scope = false;
   std::string transport_opt;
@@ -138,6 +133,150 @@ int CmdAdd(std::span<const std::string_view> args, std::string_view cwd,
   std::vector<std::pair<std::string, std::string>> headers;
   std::optional<double> timeout_sec;
   std::vector<std::string> positionals;
+};
+
+std::optional<std::string> TakeFlagValue(std::span<const std::string_view> args,
+                                         std::size_t& i, std::string_view flag,
+                                         std::string* err) {
+  if (i + 1 >= args.size()) {
+    EmitErr("Error: missing value for " + std::string{flag}, err);
+    return std::nullopt;
+  }
+  return std::string{args[++i]};
+}
+
+bool ParseAddFlag(std::span<const std::string_view> args, std::size_t& i,
+                  AddArgs& parsed_args, std::string* err) {
+  const std::string_view arg = args[i];
+  if (arg == "--project") {
+    parsed_args.project_scope = true;
+    return true;
+  }
+  if (arg == "--disabled") {
+    parsed_args.enabled = false;
+    return true;
+  }
+  if (arg == "--transport") {
+    auto v = TakeFlagValue(args, i, arg, err);
+    if (!v) return false;
+    parsed_args.transport_opt = std::move(*v);
+    return true;
+  }
+  if (arg == "--exposure") {
+    auto v = TakeFlagValue(args, i, arg, err);
+    if (!v) return false;
+    auto parsed = pike::tools::ParseToolExposure(*v);
+    if (!parsed.has_value()) {
+      EmitErr(pike::FormatError(parsed.error()), err);
+      return false;
+    }
+    parsed_args.exposure = *parsed;
+    return true;
+  }
+  if (arg == "--description") {
+    auto v = TakeFlagValue(args, i, arg, err);
+    if (!v) return false;
+    parsed_args.description = std::move(*v);
+    return true;
+  }
+  if (arg == "--cwd") {
+    auto v = TakeFlagValue(args, i, arg, err);
+    if (!v) return false;
+    parsed_args.server_cwd = std::move(*v);
+    return true;
+  }
+  if (arg == "--env") {
+    auto v = TakeFlagValue(args, i, arg, err);
+    if (!v) return false;
+    const std::size_t eq = v->find('=');
+    if (eq == std::string::npos || eq == 0) {
+      EmitErr("Error: --env expects KEY=VALUE", err);
+      return false;
+    }
+    parsed_args.env.emplace_back(v->substr(0, eq), v->substr(eq + 1));
+    return true;
+  }
+  if (arg == "--header") {
+    auto v = TakeFlagValue(args, i, arg, err);
+    if (!v) return false;
+    const std::size_t sep = v->find_first_of(":=");
+    if (sep == std::string::npos || sep == 0) {
+      EmitErr("Error: --header expects KEY:VALUE", err);
+      return false;
+    }
+    std::string val = v->substr(sep + 1);
+    while (!val.empty() && val.front() == ' ') val.erase(val.begin());
+    parsed_args.headers.emplace_back(v->substr(0, sep), std::move(val));
+    return true;
+  }
+  if (arg == "--timeout") {
+    auto v = TakeFlagValue(args, i, arg, err);
+    if (!v) return false;
+    char* end = nullptr;
+    const double parsed = std::strtod(v->c_str(), &end);
+    if (end == v->c_str() || *end != '\0' || parsed <= 0.0) {
+      EmitErr("Error: --timeout must be a positive number of seconds", err);
+      return false;
+    }
+    parsed_args.timeout_sec = parsed;
+    return true;
+  }
+  EmitErr("Error: unknown option '" + std::string{arg} + "'", err);
+  return false;
+}
+
+std::optional<pike::tools::McpServerDefinition> BuildMcpServerDef(
+    AddArgs& a, std::string* err) {
+  if (a.name.empty() || a.positionals.empty()) {
+    EmitErr("Error: pike mcp add requires <name> and either a URL or command",
+            err);
+    return std::nullopt;
+  }
+  if (!a.transport_opt.empty() && a.transport_opt != "http" &&
+      a.transport_opt != "stdio") {
+    EmitErr("Error: --transport must be 'stdio' or 'http'", err);
+    return std::nullopt;
+  }
+
+  pike::tools::McpServerDefinition def;
+  def.enabled = a.enabled;
+  def.exposure = a.exposure;
+  def.description = a.description;
+
+  const bool is_http =
+      a.transport_opt == "http" ||
+      (a.transport_opt.empty() && (a.positionals[0].starts_with("http://") ||
+                                   a.positionals[0].starts_with("https://")));
+  if (is_http) {
+    def.transport = pike::tools::McpTransport::kHttp;
+    def.http.name = a.name;
+    def.http.url = a.positionals[0];
+    def.http.headers = std::move(a.headers);
+    if (a.timeout_sec.has_value()) {
+      def.http.request_timeout = std::chrono::milliseconds{
+          static_cast<std::int64_t>(*a.timeout_sec * 1000.0)};
+    }
+  } else {
+    def.transport = pike::tools::McpTransport::kStdio;
+    def.stdio.name = a.name;
+    def.stdio.argv = std::move(a.positionals);
+    def.stdio.env = std::move(a.env);
+    def.stdio.cwd = std::move(a.server_cwd);
+    if (a.timeout_sec.has_value()) {
+      def.stdio.request_timeout = std::chrono::milliseconds{
+          static_cast<std::int64_t>(*a.timeout_sec * 1000.0)};
+    }
+  }
+  return def;
+}
+
+int CmdAdd(std::span<const std::string_view> args, std::string_view cwd,
+           std::string_view agent_dir, std::string* out, std::string* err) {
+  if (args.empty()) {
+    EmitErr("Error: pike mcp add requires a server name", err);
+    return 2;
+  }
+  AddArgs parsed_args;
   bool after_dashdash = false;
 
   for (std::size_t i = 0; i < args.size(); ++i) {
@@ -147,126 +286,25 @@ int CmdAdd(std::span<const std::string_view> args, std::string_view cwd,
       continue;
     }
     if (!after_dashdash && arg.starts_with('-')) {
-      auto need_value =
-          [&](std::string_view flag) -> std::optional<std::string> {
-        if (i + 1 >= args.size()) {
-          EmitErr("Error: missing value for " + std::string{flag}, err);
-          return std::nullopt;
-        }
-        return std::string{args[++i]};
-      };
-      if (arg == "--project") {
-        project_scope = true;
-      } else if (arg == "--disabled") {
-        enabled = false;
-      } else if (arg == "--transport") {
-        auto v = need_value(arg);
-        if (!v) return 2;
-        transport_opt = *v;
-      } else if (arg == "--exposure") {
-        auto v = need_value(arg);
-        if (!v) return 2;
-        auto parsed = pike::tools::ParseToolExposure(*v);
-        if (!parsed.has_value()) {
-          EmitErr(pike::FormatError(parsed.error()), err);
-          return 2;
-        }
-        exposure = *parsed;
-      } else if (arg == "--description") {
-        auto v = need_value(arg);
-        if (!v) return 2;
-        description = *v;
-      } else if (arg == "--cwd") {
-        auto v = need_value(arg);
-        if (!v) return 2;
-        server_cwd = *v;
-      } else if (arg == "--env") {
-        auto v = need_value(arg);
-        if (!v) return 2;
-        const std::size_t eq = v->find('=');
-        if (eq == std::string::npos || eq == 0) {
-          EmitErr("Error: --env expects KEY=VALUE", err);
-          return 2;
-        }
-        env.emplace_back(v->substr(0, eq), v->substr(eq + 1));
-      } else if (arg == "--header") {
-        auto v = need_value(arg);
-        if (!v) return 2;
-        const std::size_t sep = v->find_first_of(":=");
-        if (sep == std::string::npos || sep == 0) {
-          EmitErr("Error: --header expects KEY:VALUE", err);
-          return 2;
-        }
-        std::string val = v->substr(sep + 1);
-        while (!val.empty() && val.front() == ' ') val.erase(val.begin());
-        headers.emplace_back(v->substr(0, sep), std::move(val));
-      } else if (arg == "--timeout") {
-        auto v = need_value(arg);
-        if (!v) return 2;
-        char* end = nullptr;
-        const double parsed = std::strtod(v->c_str(), &end);
-        if (end == v->c_str() || *end != '\0' || parsed <= 0.0) {
-          EmitErr("Error: --timeout must be a positive number of seconds", err);
-          return 2;
-        }
-        timeout_sec = parsed;
-      } else {
-        EmitErr("Error: unknown option '" + std::string{arg} + "'", err);
+      if (!ParseAddFlag(args, i, parsed_args, err)) {
         return 2;
       }
       continue;
     }
-    if (name.empty()) {
-      name = std::string{arg};
+    if (parsed_args.name.empty()) {
+      parsed_args.name = std::string{arg};
     } else {
-      positionals.emplace_back(arg);
+      parsed_args.positionals.emplace_back(arg);
     }
   }
 
-  if (name.empty() || positionals.empty()) {
-    EmitErr("Error: pike mcp add requires <name> and either a URL or command",
-            err);
+  auto def = BuildMcpServerDef(parsed_args, err);
+  if (!def.has_value()) {
     return 2;
-  }
-
-  pike::tools::McpServerDefinition def;
-  def.enabled = enabled;
-  def.exposure = exposure;
-  def.description = description;
-
-  const bool is_http =
-      transport_opt == "http" ||
-      (transport_opt.empty() && (positionals[0].starts_with("http://") ||
-                                 positionals[0].starts_with("https://")));
-  if (!transport_opt.empty() && transport_opt != "http" &&
-      transport_opt != "stdio") {
-    EmitErr("Error: --transport must be 'stdio' or 'http'", err);
-    return 2;
-  }
-
-  if (is_http) {
-    def.transport = pike::tools::McpTransport::kHttp;
-    def.http.name = name;
-    def.http.url = positionals[0];
-    def.http.headers = std::move(headers);
-    if (timeout_sec.has_value()) {
-      def.http.request_timeout = std::chrono::milliseconds{
-          static_cast<std::int64_t>(*timeout_sec * 1000.0)};
-    }
-  } else {
-    def.transport = pike::tools::McpTransport::kStdio;
-    def.stdio.name = name;
-    def.stdio.argv = std::move(positionals);
-    def.stdio.env = std::move(env);
-    def.stdio.cwd = std::move(server_cwd);
-    if (timeout_sec.has_value()) {
-      def.stdio.request_timeout = std::chrono::milliseconds{
-          static_cast<std::int64_t>(*timeout_sec * 1000.0)};
-    }
   }
 
   std::string target_path;
-  if (project_scope) {
+  if (parsed_args.project_scope) {
     target_path = pike::config::ProjectMcpConfigPath(ResolveCwd(cwd));
   } else {
     auto resolved_agent = pike::config::ResolveAgentDir(agent_dir);
@@ -277,12 +315,12 @@ int CmdAdd(std::span<const std::string_view> args, std::string_view cwd,
     target_path = pike::config::UserMcpConfigPath(*resolved_agent);
   }
 
-  const pike::Status st = pike::tools::AddMcpServerConfig(target_path, def);
+  const pike::Status st = pike::tools::AddMcpServerConfig(target_path, *def);
   if (!st.has_value()) {
     EmitErr(pike::FormatError(st.error()), err);
     return 1;
   }
-  EmitOut("Added MCP server '" + name + "' to " + target_path, out);
+  EmitOut("Added MCP server '" + parsed_args.name + "' to " + target_path, out);
   return 0;
 }
 

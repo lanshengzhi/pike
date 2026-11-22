@@ -252,6 +252,440 @@ ToolExposure ResolveMcpToolExposure(
   return server_exposure;
 }
 
+namespace {
+
+Result<DynamicToolResult> TranslateMcpCallResult(
+    const std::string& server_name, const std::string& tool_name,
+    McpResult<McpCallResult> result) {
+  if (!result.has_value()) {
+    return std::unexpected(result.error().ToError());
+  }
+  if (result->is_error) {
+    std::string message =
+        "MCP tool '" + server_name + "__" + tool_name + "' reported an error";
+    if (!result->content_text.empty()) {
+      message += ": ";
+      message += result->content_text;
+    }
+    return std::unexpected(
+        MakeError(ErrorCode::kToolExecutionFailed, std::move(message)));
+  }
+  DynamicToolResult out;
+  if (!result->content_text.empty()) {
+    out.content = std::move(result->content_text);
+  } else if (!result->structured_json.empty()) {
+    out.content = result->structured_json;
+  }
+  out.content_blocks = std::move(result->content_blocks);
+  if (!result->result_without_meta_json.empty()) {
+    out.structured_json = std::move(result->result_without_meta_json);
+  } else if (!result->structured_json.empty()) {
+    out.structured_json = std::move(result->structured_json);
+  }
+  return out;
+}
+
+Result<std::vector<McpToolSource*>> CollectResourceTargets(
+    const std::vector<McpToolSource*>& sources, const std::string& server) {
+  std::vector<McpToolSource*> targets;
+  if (!server.empty()) {
+    McpToolSource* src = FindResourceSource(sources, server);
+    if (src == nullptr) {
+      return Fail(ErrorCode::kNotFound,
+                  "MCP server '" + server +
+                      "' is not connected or does not expose resources");
+    }
+    targets.push_back(src);
+    return targets;
+  }
+  for (McpToolSource* src : sources) {
+    if (src != nullptr && src->Running() && src->HasResources()) {
+      targets.push_back(src);
+    }
+  }
+  return targets;
+}
+
+void AppendResourceItemJsonAndText(const std::string& srv,
+                                   const McpResourceDescriptor& r,
+                                   std::string& json, std::string& text) {
+  json += R"({"server":)" + JsonString(srv) + R"(,"uri":)" + JsonString(r.uri);
+  if (!r.name.empty()) {
+    json += R"(,"name":)" + JsonString(r.name);
+  }
+  if (!r.title.empty()) {
+    json += R"(,"title":)" + JsonString(r.title);
+  }
+  if (!r.description.empty()) {
+    json += R"(,"description":)" + JsonString(r.description);
+  }
+  if (!r.mime_type.empty()) {
+    json += R"(,"mimeType":)" + JsonString(r.mime_type);
+  }
+  if (r.size.has_value()) {
+    json += R"(,"size":)" + std::to_string(*r.size);
+  }
+  json.push_back('}');
+
+  text += srv + ": " + r.uri;
+  if (!r.name.empty()) {
+    text += " (" + r.name + ")";
+  }
+  if (!r.mime_type.empty()) {
+    text += " [" + r.mime_type + "]";
+  }
+  if (!r.description.empty()) {
+    text += " — " + r.description;
+  }
+}
+
+void AppendTemplateItemJsonAndText(const std::string& srv,
+                                   const McpResourceTemplateDescriptor& t,
+                                   std::string& json, std::string& text) {
+  json += R"({"server":)" + JsonString(srv) + R"(,"uriTemplate":)" +
+          JsonString(t.uri_template);
+  if (!t.name.empty()) {
+    json += R"(,"name":)" + JsonString(t.name);
+  }
+  if (!t.title.empty()) {
+    json += R"(,"title":)" + JsonString(t.title);
+  }
+  if (!t.description.empty()) {
+    json += R"(,"description":)" + JsonString(t.description);
+  }
+  if (!t.mime_type.empty()) {
+    json += R"(,"mimeType":)" + JsonString(t.mime_type);
+  }
+  json.push_back('}');
+
+  text += srv + ": " + t.uri_template;
+  if (!t.name.empty()) {
+    text += " (" + t.name + ")";
+  }
+  if (!t.description.empty()) {
+    text += " — " + t.description;
+  }
+}
+
+struct ResourceListState {
+  std::size_t remaining{0};
+  bool cancelled{false};
+  bool finished{false};
+  std::vector<std::pair<std::string, McpResourceDescriptor>> items{};
+  std::string next_cursor{};
+  std::vector<std::string> errors{};
+  std::vector<McpOperation> ops{};
+  DynamicTool::RichCompletionCallback cb{};
+
+  void CompleteIfDone() {
+    if (finished || remaining > 0) {
+      return;
+    }
+    finished = true;
+    std::string json = R"({"resources":[)";
+    std::string text;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      if (i > 0) {
+        json.push_back(',');
+        text.push_back('\n');
+      }
+      AppendResourceItemJsonAndText(items[i].first, items[i].second, json,
+                                    text);
+    }
+    json += "]";
+    if (!next_cursor.empty()) {
+      json += R"(,"nextCursor":)" + JsonString(next_cursor);
+    }
+    json.push_back('}');
+    if (text.empty()) {
+      text = "No MCP resources found.";
+    } else if (!next_cursor.empty()) {
+      text += "\n\nNext cursor: " + next_cursor;
+    }
+    for (const std::string& e : errors) {
+      text += "\n[error] " + e;
+    }
+    if (auto done = std::move(cb)) {
+      done(DynamicToolResult{
+          .content = std::move(text),
+          .structured_json = std::move(json),
+      });
+    }
+  }
+};
+
+struct TemplateListState {
+  std::size_t remaining{0};
+  bool cancelled{false};
+  bool finished{false};
+  std::vector<std::pair<std::string, McpResourceTemplateDescriptor>> items{};
+  std::string next_cursor{};
+  std::vector<std::string> errors{};
+  std::vector<McpOperation> ops{};
+  DynamicTool::RichCompletionCallback cb{};
+
+  void CompleteIfDone() {
+    if (finished || remaining > 0) {
+      return;
+    }
+    finished = true;
+    std::string json = R"({"resourceTemplates":[)";
+    std::string text;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      if (i > 0) {
+        json.push_back(',');
+        text.push_back('\n');
+      }
+      AppendTemplateItemJsonAndText(items[i].first, items[i].second, json,
+                                    text);
+    }
+    json += "]";
+    if (!next_cursor.empty()) {
+      json += R"(,"nextCursor":)" + JsonString(next_cursor);
+    }
+    json.push_back('}');
+    if (text.empty()) {
+      text = "No MCP resource templates found.";
+    } else if (!next_cursor.empty()) {
+      text += "\n\nNext cursor: " + next_cursor;
+    }
+    for (const std::string& e : errors) {
+      text += "\n[error] " + e;
+    }
+    if (auto done = std::move(cb)) {
+      done(DynamicToolResult{
+          .content = std::move(text),
+          .structured_json = std::move(json),
+      });
+    }
+  }
+};
+
+template <typename StateT>
+AsyncToolOp MakeCancelableListOp(std::shared_ptr<StateT> state) {
+  return AsyncToolOp{
+      .op = state->ops.empty() ? 0 : state->ops.front().op,
+      .cancel =
+          [state = std::move(state)]() {
+            if (state->finished || state->cancelled) {
+              return;
+            }
+            state->cancelled = true;
+            state->finished = true;
+            for (McpOperation& op : state->ops) {
+              if (op.cancel) {
+                op.cancel();
+              }
+            }
+            if (auto done = std::move(state->cb)) {
+              done(Fail(ErrorCode::kCancelled, "Operation aborted"));
+            }
+          },
+  };
+}
+
+AsyncToolOp StartListResourcesTool(
+    const std::vector<McpToolSource*>& sources, const ToolCallRequest& request,
+    DynamicTool::RichCompletionCallback on_complete) {
+  auto parsed = ParseObjectArgs(request.arguments);
+  if (!parsed.has_value()) {
+    on_complete(std::unexpected(parsed.error()));
+    return {};
+  }
+  const std::string server = OptionalStringArg(*parsed, "server");
+  const std::string cursor = OptionalStringArg(*parsed, "cursor");
+
+  auto targets = CollectResourceTargets(sources, server);
+  if (!targets.has_value()) {
+    on_complete(std::unexpected(targets.error()));
+    return {};
+  }
+  if (targets->empty()) {
+    on_complete(DynamicToolResult{
+        .content = "No MCP resources found.",
+        .structured_json = R"({"resources":[]})",
+    });
+    return {};
+  }
+
+  auto state = std::make_shared<ResourceListState>();
+  state->remaining = targets->size();
+  state->cb = std::move(on_complete);
+
+  const bool single_server = targets->size() == 1;
+  for (McpToolSource* src : *targets) {
+    std::string srv = src->ServerName();
+    McpOperation op = src->StartListResources(
+        single_server ? cursor : std::string_view{},
+        [state, srv, single_server](McpResult<McpResourcesPage> page) {
+          if (state->cancelled) {
+            return;
+          }
+          if (!page.has_value()) {
+            state->errors.push_back(page.error().ToError().message);
+          } else {
+            for (McpResourceDescriptor& r : page->resources) {
+              if (!IsMcpUiResource(r.uri, r.mime_type)) {
+                state->items.emplace_back(srv, std::move(r));
+              }
+            }
+            if (single_server && !page->next_cursor.empty()) {
+              state->next_cursor = std::move(page->next_cursor);
+            }
+          }
+          --state->remaining;
+          state->CompleteIfDone();
+        });
+    state->ops.push_back(std::move(op));
+  }
+  return MakeCancelableListOp(std::move(state));
+}
+
+AsyncToolOp StartListResourceTemplatesTool(
+    const std::vector<McpToolSource*>& sources, const ToolCallRequest& request,
+    DynamicTool::RichCompletionCallback on_complete) {
+  auto parsed = ParseObjectArgs(request.arguments);
+  if (!parsed.has_value()) {
+    on_complete(std::unexpected(parsed.error()));
+    return {};
+  }
+  const std::string server = OptionalStringArg(*parsed, "server");
+  const std::string cursor = OptionalStringArg(*parsed, "cursor");
+
+  auto targets = CollectResourceTargets(sources, server);
+  if (!targets.has_value()) {
+    on_complete(std::unexpected(targets.error()));
+    return {};
+  }
+  if (targets->empty()) {
+    on_complete(DynamicToolResult{
+        .content = "No MCP resource templates found.",
+        .structured_json = R"({"resourceTemplates":[]})",
+    });
+    return {};
+  }
+
+  auto state = std::make_shared<TemplateListState>();
+  state->remaining = targets->size();
+  state->cb = std::move(on_complete);
+
+  const bool single_server = targets->size() == 1;
+  for (McpToolSource* src : *targets) {
+    std::string srv = src->ServerName();
+    McpOperation op = src->StartListResourceTemplates(
+        single_server ? cursor : std::string_view{},
+        [state, srv, single_server](McpResult<McpResourceTemplatesPage> page) {
+          if (state->cancelled) {
+            return;
+          }
+          if (!page.has_value()) {
+            state->errors.push_back(page.error().ToError().message);
+          } else {
+            for (McpResourceTemplateDescriptor& t : page->templates) {
+              if (!IsMcpUiResource(t.uri_template, t.mime_type)) {
+                state->items.emplace_back(srv, std::move(t));
+              }
+            }
+            if (single_server && !page->next_cursor.empty()) {
+              state->next_cursor = std::move(page->next_cursor);
+            }
+          }
+          --state->remaining;
+          state->CompleteIfDone();
+        });
+    state->ops.push_back(std::move(op));
+  }
+  return MakeCancelableListOp(std::move(state));
+}
+
+DynamicToolResult FormatReadResourceResult(const McpReadResourceResult& res) {
+  DynamicToolResult out;
+  std::string json = R"({"contents":[)";
+  bool first_json = true;
+  for (const McpResourceContent& item : res.contents) {
+    if (IsMcpUiResource(item.uri, item.mime_type)) {
+      continue;
+    }
+    if (!first_json) {
+      json.push_back(',');
+    }
+    first_json = false;
+    json += R"({"uri":)" + JsonString(item.uri);
+    if (!item.mime_type.empty()) {
+      json += R"(,"mimeType":)" + JsonString(item.mime_type);
+    }
+    if (item.is_blob) {
+      json += R"(,"blob":)" + JsonString(item.blob);
+      if (item.mime_type.starts_with("image/")) {
+        out.content_blocks.push_back(pike::ai::ImageBlock{
+            .data = item.blob,
+            .mime_type = item.mime_type,
+        });
+      } else {
+        if (!out.content.empty()) out.content.push_back('\n');
+        out.content += "[binary resource " + item.uri + " (" +
+                       (item.mime_type.empty() ? "application/octet-stream"
+                                               : item.mime_type) +
+                       ", " + std::to_string(item.blob.size()) +
+                       " base64 chars)]";
+      }
+    } else {
+      json += R"(,"text":)" + JsonString(item.text);
+      if (!out.content.empty()) out.content.push_back('\n');
+      out.content += item.text;
+      out.content_blocks.push_back(pike::ai::TextBlock{.text = item.text});
+    }
+    json.push_back('}');
+  }
+  json += "]}";
+  out.structured_json = std::move(json);
+  return out;
+}
+
+AsyncToolOp StartReadResourceTool(
+    const std::vector<McpToolSource*>& sources, const ToolCallRequest& request,
+    DynamicTool::RichCompletionCallback on_complete) {
+  auto parsed = ParseObjectArgs(request.arguments);
+  if (!parsed.has_value()) {
+    on_complete(std::unexpected(parsed.error()));
+    return {};
+  }
+  const std::string server = OptionalStringArg(*parsed, "server");
+  const std::string uri = OptionalStringArg(*parsed, "uri");
+  if (server.empty() || uri.empty()) {
+    on_complete(Fail(ErrorCode::kInvalidArgument,
+                     "read_mcp_resource requires both 'server' and 'uri'"));
+    return {};
+  }
+  if (IsMcpUiResource(uri)) {
+    on_complete(Fail(ErrorCode::kInvalidArgument,
+                     "UI resources (ui://) are not readable by tools"));
+    return {};
+  }
+  McpToolSource* src = FindResourceSource(sources, server);
+  if (src == nullptr) {
+    on_complete(Fail(ErrorCode::kNotFound,
+                     "MCP server '" + server +
+                         "' is not connected or does not expose resources"));
+    return {};
+  }
+  McpOperation op = src->StartReadResource(
+      uri, [cb = std::move(on_complete)](
+               McpResult<McpReadResourceResult> res) mutable {
+        if (!cb) {
+          return;
+        }
+        if (!res.has_value()) {
+          cb(std::unexpected(res.error().ToError()));
+          return;
+        }
+        cb(FormatReadResourceResult(*res));
+      });
+  return AsyncToolOp{.op = op.op, .cancel = std::move(op.cancel)};
+}
+
+}  // namespace
+
 Status RegisterMcpTools(ToolPipeline& pipeline, McpToolSource& source,
                         const McpToolRegistrationOptions& options) {
   if (!source.Running()) {
@@ -312,37 +746,10 @@ Status RegisterMcpTools(ToolPipeline& pipeline, McpToolSource& source,
           tool_name, request.arguments,
           [server_name, tool_name,
            cb = std::move(on_complete)](McpResult<McpCallResult> result) {
-            if (!cb) {
-              return;
+            if (cb) {
+              cb(TranslateMcpCallResult(server_name, tool_name,
+                                        std::move(result)));
             }
-            if (!result.has_value()) {
-              cb(std::unexpected(result.error().ToError()));
-              return;
-            }
-            if (result->is_error) {
-              std::string message = "MCP tool '" + server_name + "__" +
-                                    tool_name + "' reported an error";
-              if (!result->content_text.empty()) {
-                message += ": ";
-                message += result->content_text;
-              }
-              cb(std::unexpected(MakeError(ErrorCode::kToolExecutionFailed,
-                                           std::move(message))));
-              return;
-            }
-            DynamicToolResult out;
-            if (!result->content_text.empty()) {
-              out.content = std::move(result->content_text);
-            } else if (!result->structured_json.empty()) {
-              out.content = result->structured_json;
-            }
-            out.content_blocks = std::move(result->content_blocks);
-            if (!result->result_without_meta_json.empty()) {
-              out.structured_json = std::move(result->result_without_meta_json);
-            } else if (!result->structured_json.empty()) {
-              out.structured_json = std::move(result->structured_json);
-            }
-            cb(std::move(out));
           });
       return AsyncToolOp{.op = op.op, .cancel = std::move(op.cancel)};
     };
@@ -372,486 +779,72 @@ Result<std::vector<std::string>> RegisterMcpResourceTools(
   auto shared_sources = std::make_shared<std::vector<McpToolSource*>>(
       std::move(resource_sources));
   std::vector<std::string> registered;
-
-  // 1. list_mcp_resources
-  {
-    DynamicTool tool;
-    tool.schema = pike::ai::ToolSchema{
-        .name = "list_mcp_resources",
-        .description =
-            "List available MCP resources from connected MCP servers. "
-            "Optionally filter by server name and paginate with cursor.",
-        .parameters_json =
-            R"json({"type":"object","properties":{"server":{"type":"string","description":"Optional MCP server name"},"cursor":{"type":"string","description":"Pagination cursor (requires server)"}},"additionalProperties":false})json",
-    };
-    tool.exposure = exposure;
-    tool.start_rich =
-        [shared_sources](
-            const ToolCallRequest& request,
-            DynamicTool::RichCompletionCallback on_complete) -> AsyncToolOp {
-      auto parsed = ParseObjectArgs(request.arguments);
-      if (!parsed.has_value()) {
-        on_complete(std::unexpected(parsed.error()));
-        return {};
-      }
-      const std::string server = OptionalStringArg(*parsed, "server");
-      const std::string cursor = OptionalStringArg(*parsed, "cursor");
-
-      std::vector<McpToolSource*> targets;
-      if (!server.empty()) {
-        McpToolSource* src = FindResourceSource(*shared_sources, server);
-        if (src == nullptr) {
-          on_complete(
-              Fail(ErrorCode::kNotFound,
-                   "MCP server '" + server +
-                       "' is not connected or does not expose resources"));
-          return {};
-        }
-        targets.push_back(src);
-      } else {
-        for (McpToolSource* src : *shared_sources) {
-          if (src != nullptr && src->Running() && src->HasResources()) {
-            targets.push_back(src);
-          }
-        }
-      }
-
-      if (targets.empty()) {
-        on_complete(DynamicToolResult{
-            .content = "No MCP resources found.",
-            .structured_json = R"({"resources":[]})",
-        });
-        return {};
-      }
-
-      struct ListState {
-        std::size_t remaining{0};
-        bool cancelled{false};
-        bool finished{false};
-        std::vector<std::pair<std::string, McpResourceDescriptor>> items{};
-        std::string next_cursor{};
-        std::vector<std::string> errors{};
-        std::vector<McpOperation> ops{};
-        DynamicTool::RichCompletionCallback cb{};
-
-        void CompleteIfDone() {
-          if (finished || remaining > 0) {
-            return;
-          }
-          finished = true;
-          std::string json = R"({"resources":[)";
-          std::string text;
-          for (std::size_t i = 0; i < items.size(); ++i) {
-            const auto& [srv, r] = items[i];
-            if (i > 0) {
-              json.push_back(',');
-              text.push_back('\n');
-            }
-            json += R"({"server":)" + JsonString(srv) + R"(,"uri":)" +
-                    JsonString(r.uri);
-            if (!r.name.empty()) {
-              json += R"(,"name":)" + JsonString(r.name);
-            }
-            if (!r.title.empty()) {
-              json += R"(,"title":)" + JsonString(r.title);
-            }
-            if (!r.description.empty()) {
-              json += R"(,"description":)" + JsonString(r.description);
-            }
-            if (!r.mime_type.empty()) {
-              json += R"(,"mimeType":)" + JsonString(r.mime_type);
-            }
-            if (r.size.has_value()) {
-              json += R"(,"size":)" + std::to_string(*r.size);
-            }
-            json.push_back('}');
-
-            text += srv + ": " + r.uri;
-            if (!r.name.empty()) {
-              text += " (" + r.name + ")";
-            }
-            if (!r.mime_type.empty()) {
-              text += " [" + r.mime_type + "]";
-            }
-            if (!r.description.empty()) {
-              text += " — " + r.description;
-            }
-          }
-          json += "]";
-          if (!next_cursor.empty()) {
-            json += R"(,"nextCursor":)" + JsonString(next_cursor);
-          }
-          json.push_back('}');
-          if (text.empty()) {
-            text = "No MCP resources found.";
-          } else if (!next_cursor.empty()) {
-            text += "\n\nNext cursor: " + next_cursor;
-          }
-          if (!errors.empty()) {
-            for (const std::string& e : errors) {
-              text += "\n[error] " + e;
-            }
-          }
-          auto done = std::move(cb);
-          if (done) {
-            done(DynamicToolResult{
-                .content = std::move(text),
-                .structured_json = std::move(json),
-            });
-          }
-        }
-      };
-
-      auto state = std::make_shared<ListState>();
-      state->remaining = targets.size();
-      state->cb = std::move(on_complete);
-
-      const bool single_server = targets.size() == 1;
-      for (McpToolSource* src : targets) {
-        std::string srv = src->ServerName();
-        McpOperation op = src->StartListResources(
-            single_server ? cursor : std::string_view{},
-            [state, srv, single_server](McpResult<McpResourcesPage> page) {
-              if (state->cancelled) {
-                return;
-              }
-              if (!page.has_value()) {
-                state->errors.push_back(page.error().ToError().message);
-              } else {
-                for (McpResourceDescriptor& r : page->resources) {
-                  if (IsMcpUiResource(r.uri, r.mime_type)) {
-                    continue;
-                  }
-                  state->items.emplace_back(srv, std::move(r));
-                }
-                if (single_server && !page->next_cursor.empty()) {
-                  state->next_cursor = std::move(page->next_cursor);
-                }
-              }
-              --state->remaining;
-              state->CompleteIfDone();
-            });
-        state->ops.push_back(std::move(op));
-      }
-
-      return AsyncToolOp{
-          .op = state->ops.empty() ? 0 : state->ops.front().op,
-          .cancel =
-              [state]() {
-                if (state->finished || state->cancelled) {
-                  return;
-                }
-                state->cancelled = true;
-                state->finished = true;
-                for (McpOperation& op : state->ops) {
-                  if (op.cancel) {
-                    op.cancel();
-                  }
-                }
-                auto done = std::move(state->cb);
-                if (done) {
-                  done(Fail(ErrorCode::kCancelled, "Operation aborted"));
-                }
-              },
-      };
-    };
-    PIKE_TRY(pipeline.RegisterTool(std::move(tool)));
-    registered.push_back("list_mcp_resources");
-  }
-
-  // 2. list_mcp_resource_templates
-  {
-    DynamicTool tool;
-    tool.schema = pike::ai::ToolSchema{
-        .name = "list_mcp_resource_templates",
-        .description =
-            "List available MCP resource URI templates from connected MCP "
-            "servers.",
-        .parameters_json =
-            R"json({"type":"object","properties":{"server":{"type":"string","description":"Optional MCP server name"},"cursor":{"type":"string","description":"Pagination cursor (requires server)"}},"additionalProperties":false})json",
-    };
-    tool.exposure = exposure;
-    tool.start_rich =
-        [shared_sources](
-            const ToolCallRequest& request,
-            DynamicTool::RichCompletionCallback on_complete) -> AsyncToolOp {
-      auto parsed = ParseObjectArgs(request.arguments);
-      if (!parsed.has_value()) {
-        on_complete(std::unexpected(parsed.error()));
-        return {};
-      }
-      const std::string server = OptionalStringArg(*parsed, "server");
-      const std::string cursor = OptionalStringArg(*parsed, "cursor");
-
-      std::vector<McpToolSource*> targets;
-      if (!server.empty()) {
-        McpToolSource* src = FindResourceSource(*shared_sources, server);
-        if (src == nullptr) {
-          on_complete(
-              Fail(ErrorCode::kNotFound,
-                   "MCP server '" + server +
-                       "' is not connected or does not expose resources"));
-          return {};
-        }
-        targets.push_back(src);
-      } else {
-        for (McpToolSource* src : *shared_sources) {
-          if (src != nullptr && src->Running() && src->HasResources()) {
-            targets.push_back(src);
-          }
-        }
-      }
-
-      if (targets.empty()) {
-        on_complete(DynamicToolResult{
-            .content = "No MCP resource templates found.",
-            .structured_json = R"({"resourceTemplates":[]})",
-        });
-        return {};
-      }
-
-      struct ListState {
-        std::size_t remaining{0};
-        bool cancelled{false};
-        bool finished{false};
-        std::vector<std::pair<std::string, McpResourceTemplateDescriptor>>
-            items{};
-        std::string next_cursor{};
-        std::vector<std::string> errors{};
-        std::vector<McpOperation> ops{};
-        DynamicTool::RichCompletionCallback cb{};
-
-        void CompleteIfDone() {
-          if (finished || remaining > 0) {
-            return;
-          }
-          finished = true;
-          std::string json = R"({"resourceTemplates":[)";
-          std::string text;
-          for (std::size_t i = 0; i < items.size(); ++i) {
-            const auto& [srv, t] = items[i];
-            if (i > 0) {
-              json.push_back(',');
-              text.push_back('\n');
-            }
-            json += R"({"server":)" + JsonString(srv) + R"(,"uriTemplate":)" +
-                    JsonString(t.uri_template);
-            if (!t.name.empty()) {
-              json += R"(,"name":)" + JsonString(t.name);
-            }
-            if (!t.title.empty()) {
-              json += R"(,"title":)" + JsonString(t.title);
-            }
-            if (!t.description.empty()) {
-              json += R"(,"description":)" + JsonString(t.description);
-            }
-            if (!t.mime_type.empty()) {
-              json += R"(,"mimeType":)" + JsonString(t.mime_type);
-            }
-            json.push_back('}');
-
-            text += srv + ": " + t.uri_template;
-            if (!t.name.empty()) {
-              text += " (" + t.name + ")";
-            }
-            if (!t.description.empty()) {
-              text += " — " + t.description;
-            }
-          }
-          json += "]";
-          if (!next_cursor.empty()) {
-            json += R"(,"nextCursor":)" + JsonString(next_cursor);
-          }
-          json.push_back('}');
-          if (text.empty()) {
-            text = "No MCP resource templates found.";
-          } else if (!next_cursor.empty()) {
-            text += "\n\nNext cursor: " + next_cursor;
-          }
-          if (!errors.empty()) {
-            for (const std::string& e : errors) {
-              text += "\n[error] " + e;
-            }
-          }
-          auto done = std::move(cb);
-          if (done) {
-            done(DynamicToolResult{
-                .content = std::move(text),
-                .structured_json = std::move(json),
-            });
-          }
-        }
-      };
-
-      auto state = std::make_shared<ListState>();
-      state->remaining = targets.size();
-      state->cb = std::move(on_complete);
-
-      const bool single_server = targets.size() == 1;
-      for (McpToolSource* src : targets) {
-        std::string srv = src->ServerName();
-        McpOperation op = src->StartListResourceTemplates(
-            single_server ? cursor : std::string_view{},
-            [state, srv,
-             single_server](McpResult<McpResourceTemplatesPage> page) {
-              if (state->cancelled) {
-                return;
-              }
-              if (!page.has_value()) {
-                state->errors.push_back(page.error().ToError().message);
-              } else {
-                for (McpResourceTemplateDescriptor& t : page->templates) {
-                  if (IsMcpUiResource(t.uri_template, t.mime_type)) {
-                    continue;
-                  }
-                  state->items.emplace_back(srv, std::move(t));
-                }
-                if (single_server && !page->next_cursor.empty()) {
-                  state->next_cursor = std::move(page->next_cursor);
-                }
-              }
-              --state->remaining;
-              state->CompleteIfDone();
-            });
-        state->ops.push_back(std::move(op));
-      }
-
-      return AsyncToolOp{
-          .op = state->ops.empty() ? 0 : state->ops.front().op,
-          .cancel =
-              [state]() {
-                if (state->finished || state->cancelled) {
-                  return;
-                }
-                state->cancelled = true;
-                state->finished = true;
-                for (McpOperation& op : state->ops) {
-                  if (op.cancel) {
-                    op.cancel();
-                  }
-                }
-                auto done = std::move(state->cb);
-                if (done) {
-                  done(Fail(ErrorCode::kCancelled, "Operation aborted"));
-                }
-              },
-      };
-    };
-    const Status st = pipeline.RegisterTool(std::move(tool));
-    if (!st.has_value()) {
-      for (const std::string& name : registered) {
-        (void)pipeline.UnregisterTool(name);
-      }
-      return std::unexpected(st.error());
+  auto rollback = [&]() {
+    for (const std::string& name : registered) {
+      (void)pipeline.UnregisterTool(name);
     }
-    registered.push_back("list_mcp_resource_templates");
-  }
+  };
 
-  // 3. read_mcp_resource
-  {
-    DynamicTool tool;
-    tool.schema = pike::ai::ToolSchema{
-        .name = "read_mcp_resource",
-        .description =
-            "Read a specific MCP resource by server name and resource URI.",
-        .parameters_json =
-            R"({"type":"object","properties":{"server":{"type":"string","description":"MCP server name"},"uri":{"type":"string","description":"Resource URI to read"}},"required":["server","uri"],"additionalProperties":false})",
-    };
-    tool.exposure = exposure;
-    tool.start_rich =
-        [shared_sources](
-            const ToolCallRequest& request,
-            DynamicTool::RichCompletionCallback on_complete) -> AsyncToolOp {
-      auto parsed = ParseObjectArgs(request.arguments);
-      if (!parsed.has_value()) {
-        on_complete(std::unexpected(parsed.error()));
-        return {};
-      }
-      const std::string server = OptionalStringArg(*parsed, "server");
-      const std::string uri = OptionalStringArg(*parsed, "uri");
-      if (server.empty() || uri.empty()) {
-        on_complete(Fail(ErrorCode::kInvalidArgument,
-                         "read_mcp_resource requires both 'server' and 'uri'"));
-        return {};
-      }
-      if (IsMcpUiResource(uri)) {
-        on_complete(Fail(ErrorCode::kInvalidArgument,
-                         "UI resources (ui://) are not readable by tools"));
-        return {};
-      }
-      McpToolSource* src = FindResourceSource(*shared_sources, server);
-      if (src == nullptr) {
-        on_complete(
-            Fail(ErrorCode::kNotFound,
-                 "MCP server '" + server +
-                     "' is not connected or does not expose resources"));
-        return {};
-      }
-      McpOperation op = src->StartReadResource(
-          uri, [cb = std::move(on_complete)](
-                   McpResult<McpReadResourceResult> res) mutable {
-            if (!cb) {
-              return;
-            }
-            if (!res.has_value()) {
-              cb(std::unexpected(res.error().ToError()));
-              return;
-            }
-            DynamicToolResult out;
-            std::string json = R"({"contents":[)";
-            bool first_json = true;
-            for (const McpResourceContent& item : res->contents) {
-              if (IsMcpUiResource(item.uri, item.mime_type)) {
-                continue;
-              }
-              if (!first_json) {
-                json.push_back(',');
-              }
-              first_json = false;
-              json += R"({"uri":)" + JsonString(item.uri);
-              if (!item.mime_type.empty()) {
-                json += R"(,"mimeType":)" + JsonString(item.mime_type);
-              }
-              if (item.is_blob) {
-                json += R"(,"blob":)" + JsonString(item.blob);
-                if (item.mime_type.starts_with("image/")) {
-                  out.content_blocks.push_back(pike::ai::ImageBlock{
-                      .data = item.blob,
-                      .mime_type = item.mime_type,
-                  });
-                } else {
-                  if (!out.content.empty()) out.content.push_back('\n');
-                  out.content +=
-                      "[binary resource " + item.uri + " (" +
-                      (item.mime_type.empty() ? "application/octet-stream"
-                                              : item.mime_type) +
-                      ", " + std::to_string(item.blob.size()) +
-                      " base64 chars)]";
-                }
-              } else {
-                json += R"(,"text":)" + JsonString(item.text);
-                if (!out.content.empty()) out.content.push_back('\n');
-                out.content += item.text;
-                out.content_blocks.push_back(
-                    pike::ai::TextBlock{.text = item.text});
-              }
-              json.push_back('}');
-            }
-            json += "]}";
-            out.structured_json = std::move(json);
-            cb(std::move(out));
-          });
-      return AsyncToolOp{.op = op.op, .cancel = std::move(op.cancel)};
-    };
-    const Status st = pipeline.RegisterTool(std::move(tool));
-    if (!st.has_value()) {
-      for (const std::string& name : registered) {
-        (void)pipeline.UnregisterTool(name);
-      }
-      return std::unexpected(st.error());
-    }
-    registered.push_back("read_mcp_resource");
+  DynamicTool list_res;
+  list_res.schema = pike::ai::ToolSchema{
+      .name = "list_mcp_resources",
+      .description =
+          "List available MCP resources from connected MCP servers. "
+          "Optionally filter by server name and paginate with cursor.",
+      .parameters_json =
+          R"json({"type":"object","properties":{"server":{"type":"string","description":"Optional MCP server name"},"cursor":{"type":"string","description":"Pagination cursor (requires server)"}},"additionalProperties":false})json",
+  };
+  list_res.exposure = exposure;
+  list_res.start_rich = [shared_sources](
+                            const ToolCallRequest& req,
+                            DynamicTool::RichCompletionCallback cb) {
+    return StartListResourcesTool(*shared_sources, req, std::move(cb));
+  };
+  PIKE_TRY(pipeline.RegisterTool(std::move(list_res)));
+  registered.push_back("list_mcp_resources");
+
+  DynamicTool list_tpl;
+  list_tpl.schema = pike::ai::ToolSchema{
+      .name = "list_mcp_resource_templates",
+      .description =
+          "List available MCP resource URI templates from connected MCP "
+          "servers.",
+      .parameters_json =
+          R"json({"type":"object","properties":{"server":{"type":"string","description":"Optional MCP server name"},"cursor":{"type":"string","description":"Pagination cursor (requires server)"}},"additionalProperties":false})json",
+  };
+  list_tpl.exposure = exposure;
+  list_tpl.start_rich = [shared_sources](
+                            const ToolCallRequest& req,
+                            DynamicTool::RichCompletionCallback cb) {
+    return StartListResourceTemplatesTool(*shared_sources, req, std::move(cb));
+  };
+  if (const Status st = pipeline.RegisterTool(std::move(list_tpl));
+      !st.has_value()) {
+    rollback();
+    return std::unexpected(st.error());
   }
+  registered.push_back("list_mcp_resource_templates");
+
+  DynamicTool read_res;
+  read_res.schema = pike::ai::ToolSchema{
+      .name = "read_mcp_resource",
+      .description =
+          "Read a specific MCP resource by server name and resource URI.",
+      .parameters_json =
+          R"({"type":"object","properties":{"server":{"type":"string","description":"MCP server name"},"uri":{"type":"string","description":"Resource URI to read"}},"required":["server","uri"],"additionalProperties":false})",
+  };
+  read_res.exposure = exposure;
+  read_res.start_rich = [shared_sources](
+                            const ToolCallRequest& req,
+                            DynamicTool::RichCompletionCallback cb) {
+    return StartReadResourceTool(*shared_sources, req, std::move(cb));
+  };
+  if (const Status st = pipeline.RegisterTool(std::move(read_res));
+      !st.has_value()) {
+    rollback();
+    return std::unexpected(st.error());
+  }
+  registered.push_back("read_mcp_resource");
 
   return registered;
 }

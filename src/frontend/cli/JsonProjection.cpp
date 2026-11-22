@@ -450,9 +450,9 @@ std::optional<std::string> ExtractLastAssistantText(
   return std::nullopt;
 }
 
-std::string SerializeSessionStatsJson(
-    const pike::session::ReadModelBase& base,
-    const std::optional<pike::ai::ModelInfo>& model_info) {
+namespace {
+
+struct SessionStatsCounters {
   std::int64_t user_messages = 0;
   std::int64_t assistant_messages = 0;
   std::int64_t tool_calls = 0;
@@ -464,7 +464,7 @@ std::string SerializeSessionStatsJson(
   std::int64_t cache_write = 0;
   double total_cost = 0.0;
 
-  auto add_usage = [&](const pike::ai::TokenUsage& u) {
+  void AddUsage(const pike::ai::TokenUsage& u) {
     input_tokens += u.input;
     output_tokens += u.output;
     cache_read += u.cache_read;
@@ -472,54 +472,88 @@ std::string SerializeSessionStatsJson(
     if (u.cost.has_value()) {
       total_cost += u.cost->total;
     }
-  };
+  }
+};
 
-  for (const pike::session::ReadRecord& entry : base.records) {
-    std::visit(
-        [&](const auto& rec) {
-          using T = std::decay_t<decltype(rec)>;
-          if constexpr (std::is_same_v<T, pike::session::UserPromptRecord>) {
-            ++user_messages;
-            ++total_messages;
-          } else if constexpr (std::is_same_v<
-                                   T, pike::session::AssistantTurnRecord>) {
-            ++assistant_messages;
-            ++total_messages;
-            tool_calls += static_cast<std::int64_t>(rec.tool_calls.size());
-            if (rec.usage.has_value()) {
-              add_usage(*rec.usage);
-            }
-          } else if constexpr (std::is_same_v<
-                                   T, pike::session::ToolExecutionRecord>) {
-            ++tool_results;
-            ++total_messages;
-          } else if constexpr (
-              std::is_same_v<T, pike::session::UserBashRecord> ||
-              std::is_same_v<T, pike::session::SystemMessageRecord> ||
-              std::is_same_v<T, pike::session::CustomMessageRecord>) {
-            ++total_messages;
-          } else if constexpr (std::is_same_v<T, pike::session::UsageRecord>) {
-            add_usage(rec.usage);
-          } else if constexpr (
-              std::is_same_v<T, pike::session::BranchSummaryRecord> ||
-              std::is_same_v<T, pike::session::CompactionBoundaryRecord>) {
-            if (rec.usage.has_value()) {
-              add_usage(*rec.usage);
-            }
-          } else if constexpr (
-              std::is_same_v<T, pike::session::ModelChangeRecord> ||
-              std::is_same_v<T, pike::session::ThinkingLevelChangeRecord> ||
-              std::is_same_v<T, pike::session::ContextEditRecord> ||
-              std::is_same_v<T, pike::session::LabelRecord> ||
-              std::is_same_v<T, pike::session::SessionInfoRecord> ||
-              std::is_same_v<T, pike::session::CustomEntryRecord> ||
-              std::is_same_v<T, pike::session::UnknownEntryRecord>) {
-            // Non-message bookkeeping.
-          } else {
-            static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+void AccumulateRecordStats(const pike::session::ConversationRecord& record,
+                           SessionStatsCounters& c) {
+  std::visit(
+      [&c](const auto& rec) {
+        using T = std::decay_t<decltype(rec)>;
+        if constexpr (std::is_same_v<T, pike::session::UserPromptRecord>) {
+          ++c.user_messages;
+          ++c.total_messages;
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::AssistantTurnRecord>) {
+          ++c.assistant_messages;
+          ++c.total_messages;
+          c.tool_calls += static_cast<std::int64_t>(rec.tool_calls.size());
+          if (rec.usage.has_value()) {
+            c.AddUsage(*rec.usage);
           }
-        },
-        entry.record);
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::ToolExecutionRecord>) {
+          ++c.tool_results;
+          ++c.total_messages;
+        } else if constexpr (std::is_same_v<T, pike::session::UserBashRecord> ||
+                             std::is_same_v<
+                                 T, pike::session::SystemMessageRecord> ||
+                             std::is_same_v<
+                                 T, pike::session::CustomMessageRecord>) {
+          ++c.total_messages;
+        } else if constexpr (std::is_same_v<T, pike::session::UsageRecord>) {
+          c.AddUsage(rec.usage);
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::BranchSummaryRecord> ||
+                             std::is_same_v<
+                                 T, pike::session::CompactionBoundaryRecord>) {
+          if (rec.usage.has_value()) {
+            c.AddUsage(*rec.usage);
+          }
+        } else if constexpr (
+            std::is_same_v<T, pike::session::ModelChangeRecord> ||
+            std::is_same_v<T, pike::session::ThinkingLevelChangeRecord> ||
+            std::is_same_v<T, pike::session::ContextEditRecord> ||
+            std::is_same_v<T, pike::session::LabelRecord> ||
+            std::is_same_v<T, pike::session::SessionInfoRecord> ||
+            std::is_same_v<T, pike::session::CustomEntryRecord> ||
+            std::is_same_v<T, pike::session::UnknownEntryRecord>) {
+          // Non-message bookkeeping.
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+        }
+      },
+      record);
+}
+
+std::optional<std::int64_t> FindLastActiveContextTokens(
+    const pike::session::ReadModelBase& base) {
+  const auto lineage = ActiveLineageRecords(base);
+  for (auto it = lineage.rbegin(); it != lineage.rend(); ++it) {
+    if (std::holds_alternative<pike::session::CompactionBoundaryRecord>(
+            (*it)->record)) {
+      break;
+    }
+    if (const auto* asst =
+            std::get_if<pike::session::AssistantTurnRecord>(&(*it)->record);
+        asst != nullptr && asst->usage.has_value()) {
+      const auto& u = *asst->usage;
+      return u.total_tokens > 0
+                 ? u.total_tokens
+                 : (u.input + u.output + u.cache_read + u.cache_write);
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::string SerializeSessionStatsJson(
+    const pike::session::ReadModelBase& base,
+    const std::optional<pike::ai::ModelInfo>& model_info) {
+  SessionStatsCounters c;
+  for (const pike::session::ReadRecord& entry : base.records) {
+    AccumulateRecordStats(entry.record, c);
   }
 
   JsonObj stats;
@@ -527,42 +561,26 @@ std::string SerializeSessionStatsJson(
     stats["sessionFile"] = base.session_file;
   }
   stats["sessionId"] = base.session_id;
-  stats["userMessages"] = static_cast<double>(user_messages);
-  stats["assistantMessages"] = static_cast<double>(assistant_messages);
-  stats["toolCalls"] = static_cast<double>(tool_calls);
-  stats["toolResults"] = static_cast<double>(tool_results);
-  stats["totalMessages"] = static_cast<double>(total_messages);
+  stats["userMessages"] = static_cast<double>(c.user_messages);
+  stats["assistantMessages"] = static_cast<double>(c.assistant_messages);
+  stats["toolCalls"] = static_cast<double>(c.tool_calls);
+  stats["toolResults"] = static_cast<double>(c.tool_results);
+  stats["totalMessages"] = static_cast<double>(c.total_messages);
   JsonObj tokens;
-  tokens["input"] = static_cast<double>(input_tokens);
-  tokens["output"] = static_cast<double>(output_tokens);
-  tokens["cacheRead"] = static_cast<double>(cache_read);
-  tokens["cacheWrite"] = static_cast<double>(cache_write);
-  tokens["total"] = static_cast<double>(input_tokens + output_tokens +
-                                        cache_read + cache_write);
+  tokens["input"] = static_cast<double>(c.input_tokens);
+  tokens["output"] = static_cast<double>(c.output_tokens);
+  tokens["cacheRead"] = static_cast<double>(c.cache_read);
+  tokens["cacheWrite"] = static_cast<double>(c.cache_write);
+  tokens["total"] = static_cast<double>(c.input_tokens + c.output_tokens +
+                                        c.cache_read + c.cache_write);
   stats["tokens"] = std::move(tokens);
-  stats["cost"] = total_cost;
+  stats["cost"] = c.total_cost;
 
   if (model_info.has_value() && model_info->context_window > 0) {
     JsonObj ctx;
     ctx["contextWindow"] = static_cast<double>(model_info->context_window);
-    std::optional<std::int64_t> last_tokens;
-    const auto lineage = ActiveLineageRecords(base);
-    for (auto it = lineage.rbegin(); it != lineage.rend(); ++it) {
-      if (std::holds_alternative<pike::session::CompactionBoundaryRecord>(
-              (*it)->record)) {
-        break;
-      }
-      if (const auto* asst =
-              std::get_if<pike::session::AssistantTurnRecord>(&(*it)->record);
-          asst != nullptr && asst->usage.has_value()) {
-        const auto& u = *asst->usage;
-        last_tokens = u.total_tokens > 0
-                          ? u.total_tokens
-                          : (u.input + u.output + u.cache_read + u.cache_write);
-        break;
-      }
-    }
-    if (last_tokens.has_value()) {
+    if (const auto last_tokens = FindLastActiveContextTokens(base);
+        last_tokens.has_value()) {
       ctx["tokens"] = static_cast<double>(*last_tokens);
       ctx["percent"] = (static_cast<double>(*last_tokens) /
                         static_cast<double>(model_info->context_window)) *
@@ -923,6 +941,266 @@ struct JsonEventProjector::Impl {
     }
   }
 
+  void HandlePromptAdmitted(std::vector<std::string>& out) {
+    run_active = true;
+    turn_open = false;
+    assistant_started = false;
+    open_block = OpenBlock::kNone;
+    content_index = -1;
+    current_thinking.clear();
+    current_text.clear();
+    pending_assistant.reset();
+    expected_tool_calls = 0;
+    pending_tool_results.clear();
+    run_messages.clear();
+    active_tools.clear();
+    in_retry = false;
+    retry_attempt = 0;
+
+    JsonObj ev;
+    ev["type"] = std::string{"agent_start"};
+    Emit(out, ev);
+  }
+
+  void HandleQueuedPromptsChanged(
+      const pike::session::QueuedPromptsChanged& payload,
+      std::vector<std::string>& out) {
+    JsonArr steering;
+    JsonArr follow_up;
+    for (const pike::session::QueuedPrompt& qp : payload.prompts) {
+      if (qp.delivery == pike::session::PromptDelivery::kSteer) {
+        steering.push_back(qp.text);
+      } else {
+        follow_up.push_back(qp.text);
+      }
+    }
+    JsonObj ev;
+    ev["type"] = std::string{"queue_update"};
+    ev["steering"] = std::move(steering);
+    ev["followUp"] = std::move(follow_up);
+    Emit(out, ev);
+  }
+
+  void HandleReasoningDelta(
+      const pike::session::AssistantReasoningDelta& payload,
+      std::vector<std::string>& out) {
+    EnsureAssistantStarted(out);
+    if (open_block != OpenBlock::kThinking) {
+      CloseOpenBlock(out);
+      open_block = OpenBlock::kThinking;
+      ++content_index;
+      JsonObj start_ae;
+      start_ae["type"] = std::string{"thinking_start"};
+      start_ae["contentIndex"] = static_cast<double>(content_index);
+      EmitMessageUpdate(out, std::move(start_ae));
+    }
+    current_thinking += payload.text;
+    JsonObj delta_ae;
+    delta_ae["type"] = std::string{"thinking_delta"};
+    delta_ae["contentIndex"] = static_cast<double>(content_index);
+    delta_ae["delta"] = payload.text;
+    EmitMessageUpdate(out, std::move(delta_ae));
+  }
+
+  void HandleTextDelta(const pike::session::AssistantTextDelta& payload,
+                       std::vector<std::string>& out) {
+    EnsureAssistantStarted(out);
+    if (open_block != OpenBlock::kText) {
+      CloseOpenBlock(out);
+      open_block = OpenBlock::kText;
+      ++content_index;
+      JsonObj start_ae;
+      start_ae["type"] = std::string{"text_start"};
+      start_ae["contentIndex"] = static_cast<double>(content_index);
+      EmitMessageUpdate(out, std::move(start_ae));
+    }
+    current_text += payload.text;
+    JsonObj delta_ae;
+    delta_ae["type"] = std::string{"text_delta"};
+    delta_ae["contentIndex"] = static_cast<double>(content_index);
+    delta_ae["delta"] = payload.text;
+    EmitMessageUpdate(out, std::move(delta_ae));
+  }
+
+  void HandleToolStarted(const pike::session::ToolStarted& payload,
+                         std::vector<std::string>& out) {
+    active_tools[payload.tool.tool_call_id] = TrackedTool{
+        .tool_name = payload.tool.tool_name,
+        .args_json = payload.tool.arguments_json,
+    };
+    JsonObj ev;
+    ev["type"] = std::string{"tool_execution_start"};
+    ev["toolCallId"] = payload.tool.tool_call_id;
+    ev["toolName"] = payload.tool.tool_name;
+    ev["args"] = ParseJsonOrObject(payload.tool.arguments_json);
+    Emit(out, ev);
+  }
+
+  void HandleToolOutputDelta(const pike::session::ToolOutputDelta& payload,
+                             std::vector<std::string>& out) {
+    const auto it = active_tools.find(payload.tool_call_id);
+    JsonObj partial;
+    JsonArr content;
+    JsonObj text;
+    text["type"] = std::string{"text"};
+    text["text"] = payload.text;
+    content.push_back(std::move(text));
+    partial["content"] = std::move(content);
+    partial["details"] = JsonObj{};
+
+    JsonObj ev;
+    ev["type"] = std::string{"tool_execution_update"};
+    ev["toolCallId"] = payload.tool_call_id;
+    ev["toolName"] =
+        it != active_tools.end() ? it->second.tool_name : std::string{};
+    ev["args"] = it != active_tools.end()
+                     ? ParseJsonOrObject(it->second.args_json)
+                     : glz::generic(JsonObj{});
+    ev["partialResult"] = std::move(partial);
+    Emit(out, ev);
+  }
+
+  void HandleToolCompleted(const pike::session::ToolCompleted& payload,
+                           std::vector<std::string>& out) {
+    active_tools.erase(payload.tool_call_id);
+    const auto* tool =
+        std::get_if<pike::session::ToolExecutionRecord>(&payload.record);
+    if (tool == nullptr) {
+      return;
+    }
+    JsonObj result_obj;
+    result_obj["content"] = MakeToolResultContentJson(*tool);
+    result_obj["details"] = ParseJsonOrObject(tool->details_json);
+
+    JsonObj end_ev;
+    end_ev["type"] = std::string{"tool_execution_end"};
+    end_ev["toolCallId"] = tool->tool_call_id;
+    end_ev["toolName"] = tool->tool_name;
+    end_ev["result"] = std::move(result_obj);
+    end_ev["isError"] = !tool->success;
+    Emit(out, end_ev);
+
+    glz::generic tr_msg = MakeToolResultMessageJson(*tool);
+    if (run_active) {
+      run_messages.push_back(tr_msg);
+    }
+    JsonObj msg_start;
+    msg_start["type"] = std::string{"message_start"};
+    msg_start["message"] = tr_msg;
+    Emit(out, msg_start);
+    JsonObj msg_end;
+    msg_end["type"] = std::string{"message_end"};
+    msg_end["message"] = tr_msg;
+    Emit(out, msg_end);
+
+    if (pending_assistant.has_value()) {
+      pending_tool_results.push_back(std::move(tr_msg));
+      if (pending_tool_results.size() >= expected_tool_calls) {
+        EmitTurnEnd(out, std::move(*pending_assistant),
+                    std::move(pending_tool_results));
+      }
+    }
+  }
+
+  void HandleRecoveryRetryScheduled(
+      const pike::session::RecoveryRetryScheduled& payload,
+      std::vector<std::string>& out) {
+    in_retry = true;
+    retry_attempt = payload.attempt;
+    JsonObj ev;
+    ev["type"] = std::string{"auto_retry_start"};
+    ev["attempt"] = static_cast<double>(payload.attempt);
+    ev["maxAttempts"] = static_cast<double>(payload.budget);
+    ev["delayMs"] = static_cast<double>(payload.delay_ms);
+    ev["errorMessage"] = payload.error_code;
+    Emit(out, ev);
+  }
+
+  void HandleCompactionStarted(const pike::session::CompactionStarted& payload,
+                               std::vector<std::string>& out) {
+    JsonObj ev;
+    ev["type"] = std::string{"compaction_start"};
+    ev["reason"] =
+        payload.reason.empty() ? std::string{"overflow"} : payload.reason;
+    Emit(out, ev);
+  }
+
+  void HandleCompactionFinished(
+      const pike::session::CompactionFinished& payload,
+      std::vector<std::string>& out) {
+    JsonObj ev;
+    ev["type"] = std::string{"compaction_end"};
+    ev["reason"] =
+        payload.reason.empty() ? std::string{"manual"} : payload.reason;
+    if (payload.success) {
+      JsonObj res;
+      res["summary"] = payload.summary;
+      res["firstKeptEntryId"] = payload.first_kept_record_id;
+      res["tokensBefore"] = static_cast<double>(payload.tokens_before);
+      if (payload.usage.has_value()) {
+        res["usage"] = MakeUsageJson(payload.usage);
+      }
+      ev["result"] = std::move(res);
+    } else {
+      ev["result"] = nullptr;
+    }
+    ev["aborted"] = payload.aborted;
+    ev["willRetry"] = payload.will_retry;
+    if (!payload.error_message.empty()) {
+      ev["errorMessage"] = payload.error_message;
+    }
+    Emit(out, ev);
+  }
+
+  void HandleSettingsChanged(
+      const pike::session::SessionSettingsChanged& payload,
+      std::vector<std::string>& out) {
+    if (payload.thinking_level.has_value()) {
+      JsonObj ev;
+      ev["type"] = std::string{"thinking_level_changed"};
+      ev["level"] = *payload.thinking_level;
+      Emit(out, ev);
+    }
+  }
+
+  void HandleRunFinished(const pike::session::RunFinished& payload,
+                         std::vector<std::string>& out) {
+    if (in_retry) {
+      JsonObj re;
+      re["type"] = std::string{"auto_retry_end"};
+      re["success"] = payload.outcome == pike::session::RunOutcome::kCompleted;
+      re["attempt"] = static_cast<double>(retry_attempt);
+      if (payload.outcome != pike::session::RunOutcome::kCompleted &&
+          !payload.error_message.empty()) {
+        re["finalError"] = payload.error_message;
+      }
+      Emit(out, re);
+      in_retry = false;
+    }
+    if (turn_open && pending_assistant.has_value()) {
+      EmitTurnEnd(out, std::move(*pending_assistant),
+                  std::move(pending_tool_results));
+    }
+    JsonObj end_ev;
+    end_ev["type"] = std::string{"agent_end"};
+    end_ev["messages"] = std::move(run_messages);
+    end_ev["willRetry"] = false;
+    Emit(out, end_ev);
+
+    JsonObj settled_ev;
+    settled_ev["type"] = std::string{"agent_settled"};
+    settled_ev["aborted"] =
+        payload.outcome == pike::session::RunOutcome::kAborted;
+    Emit(out, settled_ev);
+
+    run_active = false;
+    turn_open = false;
+    assistant_started = false;
+    open_block = OpenBlock::kNone;
+    content_index = -1;
+    active_tools.clear();
+  }
+
   std::vector<std::string> OnEvent(const pike::session::ReadModelEvent& event) {
     std::vector<std::string> out;
     if (const auto* snap = std::get_if<pike::session::ReadModelBase>(&event)) {
@@ -937,238 +1215,41 @@ struct JsonEventProjector::Impl {
         [&](const auto& payload) {
           using T = std::decay_t<decltype(payload)>;
           if constexpr (std::is_same_v<T, pike::session::PromptAdmitted>) {
-            run_active = true;
-            turn_open = false;
-            assistant_started = false;
-            open_block = OpenBlock::kNone;
-            content_index = -1;
-            current_thinking.clear();
-            current_text.clear();
-            pending_assistant.reset();
-            expected_tool_calls = 0;
-            pending_tool_results.clear();
-            run_messages.clear();
-            active_tools.clear();
-            in_retry = false;
-            retry_attempt = 0;
-
-            JsonObj ev;
-            ev["type"] = std::string{"agent_start"};
-            Emit(out, ev);
+            HandlePromptAdmitted(out);
           } else if constexpr (std::is_same_v<
                                    T, pike::session::QueuedPromptsChanged>) {
-            JsonArr steering;
-            JsonArr follow_up;
-            for (const pike::session::QueuedPrompt& qp : payload.prompts) {
-              if (qp.delivery == pike::session::PromptDelivery::kSteer) {
-                steering.push_back(qp.text);
-              } else {
-                follow_up.push_back(qp.text);
-              }
-            }
-            JsonObj ev;
-            ev["type"] = std::string{"queue_update"};
-            ev["steering"] = std::move(steering);
-            ev["followUp"] = std::move(follow_up);
-            Emit(out, ev);
+            HandleQueuedPromptsChanged(payload, out);
           } else if constexpr (std::is_same_v<
                                    T, pike::session::AssistantReasoningDelta>) {
-            EnsureAssistantStarted(out);
-            if (open_block != OpenBlock::kThinking) {
-              CloseOpenBlock(out);
-              open_block = OpenBlock::kThinking;
-              ++content_index;
-              JsonObj start_ae;
-              start_ae["type"] = std::string{"thinking_start"};
-              start_ae["contentIndex"] = static_cast<double>(content_index);
-              EmitMessageUpdate(out, std::move(start_ae));
-            }
-            current_thinking += payload.text;
-            JsonObj delta_ae;
-            delta_ae["type"] = std::string{"thinking_delta"};
-            delta_ae["contentIndex"] = static_cast<double>(content_index);
-            delta_ae["delta"] = payload.text;
-            EmitMessageUpdate(out, std::move(delta_ae));
+            HandleReasoningDelta(payload, out);
           } else if constexpr (std::is_same_v<
                                    T, pike::session::AssistantTextDelta>) {
-            EnsureAssistantStarted(out);
-            if (open_block != OpenBlock::kText) {
-              CloseOpenBlock(out);
-              open_block = OpenBlock::kText;
-              ++content_index;
-              JsonObj start_ae;
-              start_ae["type"] = std::string{"text_start"};
-              start_ae["contentIndex"] = static_cast<double>(content_index);
-              EmitMessageUpdate(out, std::move(start_ae));
-            }
-            current_text += payload.text;
-            JsonObj delta_ae;
-            delta_ae["type"] = std::string{"text_delta"};
-            delta_ae["contentIndex"] = static_cast<double>(content_index);
-            delta_ae["delta"] = payload.text;
-            EmitMessageUpdate(out, std::move(delta_ae));
+            HandleTextDelta(payload, out);
           } else if constexpr (std::is_same_v<T,
                                               pike::session::RecordAppended>) {
             HandleRecordAppended(payload, out);
           } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
-            active_tools[payload.tool.tool_call_id] = TrackedTool{
-                .tool_name = payload.tool.tool_name,
-                .args_json = payload.tool.arguments_json,
-            };
-            JsonObj ev;
-            ev["type"] = std::string{"tool_execution_start"};
-            ev["toolCallId"] = payload.tool.tool_call_id;
-            ev["toolName"] = payload.tool.tool_name;
-            ev["args"] = ParseJsonOrObject(payload.tool.arguments_json);
-            Emit(out, ev);
+            HandleToolStarted(payload, out);
           } else if constexpr (std::is_same_v<T,
                                               pike::session::ToolOutputDelta>) {
-            const auto it = active_tools.find(payload.tool_call_id);
-            JsonObj partial;
-            JsonArr content;
-            JsonObj text;
-            text["type"] = std::string{"text"};
-            text["text"] = payload.text;
-            content.push_back(std::move(text));
-            partial["content"] = std::move(content);
-            partial["details"] = JsonObj{};
-
-            JsonObj ev;
-            ev["type"] = std::string{"tool_execution_update"};
-            ev["toolCallId"] = payload.tool_call_id;
-            ev["toolName"] =
-                it != active_tools.end() ? it->second.tool_name : std::string{};
-            ev["args"] = it != active_tools.end()
-                             ? ParseJsonOrObject(it->second.args_json)
-                             : glz::generic(JsonObj{});
-            ev["partialResult"] = std::move(partial);
-            Emit(out, ev);
+            HandleToolOutputDelta(payload, out);
           } else if constexpr (std::is_same_v<T,
                                               pike::session::ToolCompleted>) {
-            active_tools.erase(payload.tool_call_id);
-            const auto* tool = std::get_if<pike::session::ToolExecutionRecord>(
-                &payload.record);
-            if (tool == nullptr) {
-              return;
-            }
-            JsonObj result_obj;
-            result_obj["content"] = MakeToolResultContentJson(*tool);
-            result_obj["details"] = ParseJsonOrObject(tool->details_json);
-
-            JsonObj end_ev;
-            end_ev["type"] = std::string{"tool_execution_end"};
-            end_ev["toolCallId"] = tool->tool_call_id;
-            end_ev["toolName"] = tool->tool_name;
-            end_ev["result"] = std::move(result_obj);
-            end_ev["isError"] = !tool->success;
-            Emit(out, end_ev);
-
-            glz::generic tr_msg = MakeToolResultMessageJson(*tool);
-            if (run_active) {
-              run_messages.push_back(tr_msg);
-            }
-            JsonObj msg_start;
-            msg_start["type"] = std::string{"message_start"};
-            msg_start["message"] = tr_msg;
-            Emit(out, msg_start);
-            JsonObj msg_end;
-            msg_end["type"] = std::string{"message_end"};
-            msg_end["message"] = tr_msg;
-            Emit(out, msg_end);
-
-            if (pending_assistant.has_value()) {
-              pending_tool_results.push_back(std::move(tr_msg));
-              if (pending_tool_results.size() >= expected_tool_calls) {
-                EmitTurnEnd(out, std::move(*pending_assistant),
-                            std::move(pending_tool_results));
-              }
-            }
+            HandleToolCompleted(payload, out);
           } else if constexpr (std::is_same_v<
                                    T, pike::session::RecoveryRetryScheduled>) {
-            in_retry = true;
-            retry_attempt = payload.attempt;
-            JsonObj ev;
-            ev["type"] = std::string{"auto_retry_start"};
-            ev["attempt"] = static_cast<double>(payload.attempt);
-            ev["maxAttempts"] = static_cast<double>(payload.budget);
-            ev["delayMs"] = static_cast<double>(payload.delay_ms);
-            ev["errorMessage"] = payload.error_code;
-            Emit(out, ev);
+            HandleRecoveryRetryScheduled(payload, out);
           } else if constexpr (std::is_same_v<
                                    T, pike::session::CompactionStarted>) {
-            JsonObj ev;
-            ev["type"] = std::string{"compaction_start"};
-            ev["reason"] = payload.reason.empty() ? std::string{"overflow"}
-                                                  : payload.reason;
-            Emit(out, ev);
+            HandleCompactionStarted(payload, out);
           } else if constexpr (std::is_same_v<
                                    T, pike::session::CompactionFinished>) {
-            JsonObj ev;
-            ev["type"] = std::string{"compaction_end"};
-            ev["reason"] =
-                payload.reason.empty() ? std::string{"manual"} : payload.reason;
-            if (payload.success) {
-              JsonObj res;
-              res["summary"] = payload.summary;
-              res["firstKeptEntryId"] = payload.first_kept_record_id;
-              res["tokensBefore"] = static_cast<double>(payload.tokens_before);
-              if (payload.usage.has_value()) {
-                res["usage"] = MakeUsageJson(payload.usage);
-              }
-              ev["result"] = std::move(res);
-            } else {
-              ev["result"] = nullptr;
-            }
-            ev["aborted"] = payload.aborted;
-            ev["willRetry"] = payload.will_retry;
-            if (!payload.error_message.empty()) {
-              ev["errorMessage"] = payload.error_message;
-            }
-            Emit(out, ev);
+            HandleCompactionFinished(payload, out);
           } else if constexpr (std::is_same_v<
                                    T, pike::session::SessionSettingsChanged>) {
-            if (payload.thinking_level.has_value()) {
-              JsonObj ev;
-              ev["type"] = std::string{"thinking_level_changed"};
-              ev["level"] = *payload.thinking_level;
-              Emit(out, ev);
-            }
+            HandleSettingsChanged(payload, out);
           } else if constexpr (std::is_same_v<T, pike::session::RunFinished>) {
-            if (in_retry) {
-              JsonObj re;
-              re["type"] = std::string{"auto_retry_end"};
-              re["success"] =
-                  payload.outcome == pike::session::RunOutcome::kCompleted;
-              re["attempt"] = static_cast<double>(retry_attempt);
-              if (payload.outcome != pike::session::RunOutcome::kCompleted &&
-                  !payload.error_message.empty()) {
-                re["finalError"] = payload.error_message;
-              }
-              Emit(out, re);
-              in_retry = false;
-            }
-            if (turn_open && pending_assistant.has_value()) {
-              EmitTurnEnd(out, std::move(*pending_assistant),
-                          std::move(pending_tool_results));
-            }
-            JsonObj end_ev;
-            end_ev["type"] = std::string{"agent_end"};
-            end_ev["messages"] = std::move(run_messages);
-            end_ev["willRetry"] = false;
-            Emit(out, end_ev);
-
-            JsonObj settled_ev;
-            settled_ev["type"] = std::string{"agent_settled"};
-            settled_ev["aborted"] =
-                payload.outcome == pike::session::RunOutcome::kAborted;
-            Emit(out, settled_ev);
-
-            run_active = false;
-            turn_open = false;
-            assistant_started = false;
-            open_block = OpenBlock::kNone;
-            content_index = -1;
-            active_tools.clear();
+            HandleRunFinished(payload, out);
           } else if constexpr (
               std::is_same_v<T, pike::session::ToolPhaseChanged> ||
               std::is_same_v<T, pike::session::BranchSwitched> ||

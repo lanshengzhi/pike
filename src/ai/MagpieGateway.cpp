@@ -373,76 +373,78 @@ std::optional<double> ParseNonNegativeDouble(std::string_view text) {
   return value;
 }
 
-std::optional<ModelPricing> ParseCatalogPricing(const CatalogModelWire& model) {
-  auto parse_pricing_wire =
-      [](const CatalogPricingWire& wire) -> std::optional<ModelPricing> {
-    const bool has_numeric =
-        wire.input.has_value() || wire.output.has_value() ||
-        wire.cache_read.has_value() || wire.cacheRead.has_value() ||
-        wire.cache_write.has_value() || wire.cacheWrite.has_value() ||
-        wire.cache_write_1h.has_value() || wire.cacheWrite1h.has_value();
-    if (has_numeric) {
-      ModelPricing pricing{};
-      pricing.input_per_million = wire.input.value_or(0.0);
-      pricing.output_per_million = wire.output.value_or(0.0);
-      pricing.cache_read_per_million = wire.cache_read.has_value()
-                                           ? *wire.cache_read
-                                           : wire.cacheRead.value_or(0.0);
-      pricing.cache_write_per_million = wire.cache_write.has_value()
-                                            ? *wire.cache_write
-                                            : wire.cacheWrite.value_or(0.0);
-      if (wire.cache_write_1h.has_value()) {
-        pricing.cache_write_1h_per_million = *wire.cache_write_1h;
-      } else if (wire.cacheWrite1h.has_value()) {
-        pricing.cache_write_1h_per_million = *wire.cacheWrite1h;
-      }
-      return pricing;
-    }
-
-    const bool has_per_token = wire.prompt.has_value() ||
-                               wire.completion.has_value() ||
-                               wire.input_cache_read.has_value() ||
-                               wire.input_cache_write.has_value() ||
-                               wire.input_cache_write_1h.has_value();
-    if (has_per_token) {
-      ModelPricing pricing{};
-      if (wire.prompt.has_value()) {
-        if (const auto v = ParseNonNegativeDouble(*wire.prompt)) {
-          pricing.input_per_million = *v * 1'000'000.0;
-        }
-      }
-      if (wire.completion.has_value()) {
-        if (const auto v = ParseNonNegativeDouble(*wire.completion)) {
-          pricing.output_per_million = *v * 1'000'000.0;
-        }
-      }
-      if (wire.input_cache_read.has_value()) {
-        if (const auto v = ParseNonNegativeDouble(*wire.input_cache_read)) {
-          pricing.cache_read_per_million = *v * 1'000'000.0;
-        }
-      }
-      if (wire.input_cache_write.has_value()) {
-        if (const auto v = ParseNonNegativeDouble(*wire.input_cache_write)) {
-          pricing.cache_write_per_million = *v * 1'000'000.0;
-        }
-      }
-      if (wire.input_cache_write_1h.has_value()) {
-        if (const auto v = ParseNonNegativeDouble(*wire.input_cache_write_1h)) {
-          pricing.cache_write_1h_per_million = *v * 1'000'000.0;
-        }
-      }
-      return pricing;
-    }
+std::optional<ModelPricing> ParseNumericPricingWire(
+    const CatalogPricingWire& wire) {
+  const bool has_numeric =
+      wire.input.has_value() || wire.output.has_value() ||
+      wire.cache_read.has_value() || wire.cacheRead.has_value() ||
+      wire.cache_write.has_value() || wire.cacheWrite.has_value() ||
+      wire.cache_write_1h.has_value() || wire.cacheWrite1h.has_value();
+  if (!has_numeric) {
     return std::nullopt;
-  };
+  }
+  ModelPricing pricing{};
+  pricing.input_per_million = wire.input.value_or(0.0);
+  pricing.output_per_million = wire.output.value_or(0.0);
+  pricing.cache_read_per_million = wire.cache_read.has_value()
+                                       ? *wire.cache_read
+                                       : wire.cacheRead.value_or(0.0);
+  pricing.cache_write_per_million = wire.cache_write.has_value()
+                                        ? *wire.cache_write
+                                        : wire.cacheWrite.value_or(0.0);
+  if (wire.cache_write_1h.has_value()) {
+    pricing.cache_write_1h_per_million = wire.cache_write_1h;
+  } else if (wire.cacheWrite1h.has_value()) {
+    pricing.cache_write_1h_per_million = wire.cacheWrite1h;
+  }
+  return pricing;
+}
 
+void ApplyPerTokenRate(const std::optional<std::string>& raw, double& target) {
+  if (raw.has_value()) {
+    if (const auto v = ParseNonNegativeDouble(*raw)) {
+      target = *v * 1'000'000.0;
+    }
+  }
+}
+
+std::optional<ModelPricing> ParsePerTokenPricingWire(
+    const CatalogPricingWire& wire) {
+  const bool has_per_token =
+      wire.prompt.has_value() || wire.completion.has_value() ||
+      wire.input_cache_read.has_value() || wire.input_cache_write.has_value() ||
+      wire.input_cache_write_1h.has_value();
+  if (!has_per_token) {
+    return std::nullopt;
+  }
+  ModelPricing pricing{};
+  ApplyPerTokenRate(wire.prompt, pricing.input_per_million);
+  ApplyPerTokenRate(wire.completion, pricing.output_per_million);
+  ApplyPerTokenRate(wire.input_cache_read, pricing.cache_read_per_million);
+  ApplyPerTokenRate(wire.input_cache_write, pricing.cache_write_per_million);
+  if (wire.input_cache_write_1h.has_value()) {
+    if (const auto v = ParseNonNegativeDouble(*wire.input_cache_write_1h)) {
+      pricing.cache_write_1h_per_million = *v * 1'000'000.0;
+    }
+  }
+  return pricing;
+}
+
+std::optional<ModelPricing> ParsePricingWire(const CatalogPricingWire& wire) {
+  if (auto numeric = ParseNumericPricingWire(wire); numeric.has_value()) {
+    return numeric;
+  }
+  return ParsePerTokenPricingWire(wire);
+}
+
+std::optional<ModelPricing> ParseCatalogPricing(const CatalogModelWire& model) {
   if (model.cost.has_value()) {
-    if (auto parsed = parse_pricing_wire(*model.cost); parsed.has_value()) {
+    if (auto parsed = ParsePricingWire(*model.cost); parsed.has_value()) {
       return parsed;
     }
   }
   if (model.pricing.has_value()) {
-    if (auto parsed = parse_pricing_wire(*model.pricing); parsed.has_value()) {
+    if (auto parsed = ParsePricingWire(*model.pricing); parsed.has_value()) {
       return parsed;
     }
   }
@@ -480,56 +482,8 @@ std::optional<PromptCacheMetadata> ParsePromptCacheMetadata(
   return meta;
 }
 
-ModelInfo ParseCatalogModel(const CatalogModelWire& wire) {
-  ModelInfo info;
-  info.id = wire.id;
-
-  if (wire.display_name.has_value() && !wire.display_name->empty()) {
-    info.name = *wire.display_name;
-  } else if (wire.name.has_value() && !wire.name->empty()) {
-    info.name = *wire.name;
-  } else if (wire.magpie_label.has_value() && !wire.magpie_label->empty()) {
-    info.name = *wire.magpie_label;
-  } else {
-    info.name = wire.id;
-  }
-
-  if (wire.provider.has_value() && !wire.provider->empty()) {
-    info.provider = *wire.provider;
-  } else if (wire.owned_by.has_value() && !wire.owned_by->empty()) {
-    info.provider = *wire.owned_by;
-  } else if (wire.group.has_value() && !wire.group->empty()) {
-    info.provider = *wire.group;
-  } else if (const auto slash = wire.id.find('/');
-             slash != std::string::npos && slash > 0) {
-    info.provider = wire.id.substr(0, slash);
-  }
-
-  if (wire.kind.has_value()) {
-    if (const auto parsed = ParseModelKind(*wire.kind); parsed.has_value()) {
-      info.kind = *parsed;
-    }
-  } else if (wire.type.has_value()) {
-    if (const auto parsed = ParseModelKind(*wire.type); parsed.has_value()) {
-      info.kind = *parsed;
-    }
-  }
-
-  if (wire.context_window.has_value()) {
-    info.context_window = *wire.context_window;
-  } else if (wire.context_length.has_value()) {
-    info.context_window = *wire.context_length;
-  } else if (wire.max_input_tokens.has_value()) {
-    info.context_window = *wire.max_input_tokens;
-  }
-
-  if (wire.max_output_tokens.has_value()) {
-    info.max_output_tokens = *wire.max_output_tokens;
-  } else if (wire.max_tokens.has_value()) {
-    info.max_output_tokens = *wire.max_tokens;
-  }
-
-  // Parse input modalities with text-only fallback when omitted.
+std::vector<InputModality> ParseCatalogModalities(
+    const CatalogModelWire& wire) {
   std::vector<InputModality> modalities;
   auto add_modality = [&modalities](InputModality modality) {
     if (std::find(modalities.begin(), modalities.end(), modality) ==
@@ -561,9 +515,10 @@ ModelInfo ParseCatalogModel(const CatalogModelWire& wire) {
   if (modalities.empty()) {
     modalities.push_back(InputModality::kText);
   }
-  info.input_modalities = std::move(modalities);
+  return modalities;
+}
 
-  // Parse supported reasoning levels losslessly (preserving xhigh/max).
+void ParseCatalogReasoning(const CatalogModelWire& wire, ModelInfo& info) {
   auto add_level = [&info](std::string_view name) {
     const auto parsed = ParseThinkingLevel(name);
     if (!parsed.has_value() || *parsed == ThinkingLevel::kOff) {
@@ -591,7 +546,6 @@ ModelInfo ParseCatalogModel(const CatalogModelWire& wire) {
       add_level(name);
     }
   }
-
   std::sort(info.reasoning_levels.begin(), info.reasoning_levels.end(),
             [](ThinkingLevel lhs, ThinkingLevel rhs) {
               return static_cast<std::uint8_t>(lhs) <
@@ -604,7 +558,57 @@ ModelInfo ParseCatalogModel(const CatalogModelWire& wire) {
               wire.capabilities->supports_reasoning.value_or(false))) {
     info.thinking.max_level = ThinkingLevel::kHigh;
   }
+}
 
+ModelInfo ParseCatalogModel(const CatalogModelWire& wire) {
+  ModelInfo info;
+  info.id = wire.id;
+
+  if (wire.display_name.has_value() && !wire.display_name->empty()) {
+    info.name = *wire.display_name;
+  } else if (wire.name.has_value() && !wire.name->empty()) {
+    info.name = *wire.name;
+  } else if (wire.magpie_label.has_value() && !wire.magpie_label->empty()) {
+    info.name = *wire.magpie_label;
+  } else {
+    info.name = wire.id;
+  }
+
+  if (wire.provider.has_value() && !wire.provider->empty()) {
+    info.provider = *wire.provider;
+  } else if (wire.owned_by.has_value() && !wire.owned_by->empty()) {
+    info.provider = *wire.owned_by;
+  } else if (wire.group.has_value() && !wire.group->empty()) {
+    info.provider = *wire.group;
+  } else if (const auto slash = wire.id.find('/');
+             slash != std::string::npos && slash > 0) {
+    info.provider = wire.id.substr(0, slash);
+  }
+
+  const std::optional<std::string>& raw_kind =
+      wire.kind.has_value() ? wire.kind : wire.type;
+  if (raw_kind.has_value()) {
+    if (const auto parsed = ParseModelKind(*raw_kind); parsed.has_value()) {
+      info.kind = *parsed;
+    }
+  }
+
+  if (wire.context_window.has_value()) {
+    info.context_window = *wire.context_window;
+  } else if (wire.context_length.has_value()) {
+    info.context_window = *wire.context_length;
+  } else if (wire.max_input_tokens.has_value()) {
+    info.context_window = *wire.max_input_tokens;
+  }
+
+  if (wire.max_output_tokens.has_value()) {
+    info.max_output_tokens = *wire.max_output_tokens;
+  } else if (wire.max_tokens.has_value()) {
+    info.max_output_tokens = *wire.max_tokens;
+  }
+
+  info.input_modalities = ParseCatalogModalities(wire);
+  ParseCatalogReasoning(wire, info);
   info.pricing = ParseCatalogPricing(wire);
   info.prompt_cache = ParsePromptCacheMetadata(wire);
   return info;
@@ -749,6 +753,116 @@ Result<std::optional<glz::raw_json>> EncodeUserOrToolContent(
   return std::optional<glz::raw_json>{std::move(encoded)};
 }
 
+void AppendOptionalString(std::optional<std::string>& target,
+                          std::string_view chunk) {
+  if (chunk.empty()) {
+    return;
+  }
+  if (!target.has_value()) {
+    target.emplace();
+  }
+  *target += chunk;
+}
+
+void ApplyAssistantBlockToWire(const AssistantBlock& block, WireMessage& wire,
+                               std::string& block_text) {
+  std::visit(
+      [&wire, &block_text](const auto& item) {
+        using T = std::decay_t<decltype(item)>;
+        if constexpr (std::is_same_v<T, ThinkingBlock>) {
+          AppendOptionalString(wire.reasoning_content, item.thinking);
+          if (!item.signature.empty()) {
+            if (IsJsonArray(item.signature)) {
+              wire.reasoning_details = glz::raw_json{item.signature};
+            } else {
+              AppendOptionalString(wire.reasoning_signature, item.signature);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, TextBlock>) {
+          block_text += item.text;
+          AppendOptionalString(wire.text_signature, item.signature);
+        } else if constexpr (std::is_same_v<T, ToolUseBlock>) {
+          // Tool calls are serialized via message.tool_calls below.
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+        }
+      },
+      block);
+}
+
+Result<WireMessage> EncodeWireMessage(const ModelMessage& message) {
+  WireMessage wire{.role = std::string{RoleName(message.role)}};
+  if (message.role == MessageRole::kAssistant) {
+    std::string assistant_text = message.content;
+    std::string block_text;
+    for (const AssistantBlock& block : message.blocks) {
+      ApplyAssistantBlockToWire(block, wire, block_text);
+    }
+    if (assistant_text.empty() && !block_text.empty()) {
+      assistant_text = std::move(block_text);
+    }
+    if (!assistant_text.empty() || message.tool_calls.empty()) {
+      PIKE_ASSIGN_OR_RETURN(glz::raw_json encoded,
+                            EncodeJsonString(assistant_text));
+      wire.content = std::move(encoded);
+    }
+  } else if (message.role == MessageRole::kUser ||
+             message.role == MessageRole::kTool) {
+    PIKE_ASSIGN_OR_RETURN(wire.content, EncodeUserOrToolContent(message));
+  } else {
+    PIKE_ASSIGN_OR_RETURN(glz::raw_json encoded,
+                          EncodeJsonString(message.content));
+    wire.content = std::move(encoded);
+  }
+
+  if (!message.tool_calls.empty()) {
+    std::vector<WireToolCall> calls;
+    calls.reserve(message.tool_calls.size());
+    for (const ToolCallRef& call : message.tool_calls) {
+      calls.push_back(WireToolCall{
+          .id = call.id,
+          .function = WireToolCallFunction{.name = call.name,
+                                           .arguments = call.arguments},
+      });
+    }
+    wire.tool_calls = std::move(calls);
+  }
+  if (!message.tool_call_id.empty()) {
+    wire.tool_call_id = message.tool_call_id;
+  } else if (!message.tool_use_id.empty()) {
+    wire.tool_call_id = message.tool_use_id;
+  }
+  return wire;
+}
+
+Result<void> EncodeWireTools(const std::vector<ToolSchema>& tools,
+                             WireRequestBody& body) {
+  if (tools.empty()) {
+    return Ok();
+  }
+  body.tools.emplace();
+  body.tools->reserve(tools.size());
+  for (const ToolSchema& schema : tools) {
+    glz::generic parameters;
+    if (const auto ec = glz::read_json(parameters, schema.parameters_json);
+        ec) {
+      return Fail(ErrorCode::kInternal,
+                  "Tool '" + schema.name +
+                      "' parameters_json is not valid JSON: " +
+                      glz::format_error(ec, schema.parameters_json));
+    }
+    body.tools->push_back(WireTool{
+        .function =
+            WireToolFunction{
+                .name = schema.name,
+                .description = schema.description,
+                .parameters = glz::raw_json{schema.parameters_json},
+            },
+    });
+  }
+  return Ok();
+}
+
 Result<std::string> BuildRequestBody(
     const InferenceRequest& request, std::string_view session_affinity,
     std::optional<CacheRetention> cache_retention) {
@@ -761,127 +875,25 @@ Result<std::string> BuildRequestBody(
   }
   body.messages.reserve(body.messages.size() + request.messages.size());
   for (const ModelMessage& message : request.messages) {
-    WireMessage wire{.role = std::string{RoleName(message.role)}};
-    if (message.role == MessageRole::kAssistant) {
-      std::string assistant_text = message.content;
-      std::string block_text;
-      for (const AssistantBlock& block : message.blocks) {
-        std::visit(
-            [&wire, &block_text](const auto& item) {
-              using T = std::decay_t<decltype(item)>;
-              if constexpr (std::is_same_v<T, ThinkingBlock>) {
-                if (!item.thinking.empty()) {
-                  if (!wire.reasoning_content.has_value()) {
-                    wire.reasoning_content.emplace();
-                  }
-                  *wire.reasoning_content += item.thinking;
-                }
-                if (!item.signature.empty()) {
-                  if (IsJsonArray(item.signature)) {
-                    wire.reasoning_details = glz::raw_json{item.signature};
-                  } else {
-                    if (!wire.reasoning_signature.has_value()) {
-                      wire.reasoning_signature.emplace();
-                    }
-                    *wire.reasoning_signature += item.signature;
-                  }
-                }
-              } else if constexpr (std::is_same_v<T, TextBlock>) {
-                block_text += item.text;
-                if (!item.signature.empty()) {
-                  if (!wire.text_signature.has_value()) {
-                    wire.text_signature.emplace();
-                  }
-                  *wire.text_signature += item.signature;
-                }
-              } else if constexpr (std::is_same_v<T, ToolUseBlock>) {
-                // Tool calls are serialized via message.tool_calls below.
-              } else {
-                static_assert(kAlwaysFalse<T>, "unhandled assistant block");
-              }
-            },
-            block);
-      }
-      if (assistant_text.empty() && !block_text.empty()) {
-        assistant_text = std::move(block_text);
-      }
-      if (!assistant_text.empty() || message.tool_calls.empty()) {
-        PIKE_ASSIGN_OR_RETURN(glz::raw_json encoded,
-                              EncodeJsonString(assistant_text));
-        wire.content = std::move(encoded);
-      }
-    } else if (message.role == MessageRole::kUser ||
-               message.role == MessageRole::kTool) {
-      PIKE_ASSIGN_OR_RETURN(wire.content, EncodeUserOrToolContent(message));
-    } else {
-      PIKE_ASSIGN_OR_RETURN(glz::raw_json encoded,
-                            EncodeJsonString(message.content));
-      wire.content = std::move(encoded);
-    }
-
-    if (!message.tool_calls.empty()) {
-      std::vector<WireToolCall> calls;
-      calls.reserve(message.tool_calls.size());
-      for (const ToolCallRef& call : message.tool_calls) {
-        calls.push_back(WireToolCall{
-            .id = call.id,
-            .function = WireToolCallFunction{.name = call.name,
-                                             .arguments = call.arguments},
-        });
-      }
-      wire.tool_calls = std::move(calls);
-    }
-    if (!message.tool_call_id.empty()) {
-      wire.tool_call_id = message.tool_call_id;
-    } else if (!message.tool_use_id.empty()) {
-      wire.tool_call_id = message.tool_use_id;
-    }
+    PIKE_ASSIGN_OR_RETURN(WireMessage wire, EncodeWireMessage(message));
     body.messages.push_back(std::move(wire));
   }
   body.temperature = request.sampling.temperature;
   body.max_tokens = request.sampling.max_tokens;
-  const std::string_view effort = ReasoningEffortName(request.thinking);
-  if (!effort.empty()) {
+  if (const std::string_view effort = ReasoningEffortName(request.thinking);
+      !effort.empty()) {
     body.reasoning_effort = std::string{effort};
   }
-
-  if (cache_retention.has_value()) {
+  if (cache_retention.has_value() &&
+      *cache_retention != CacheRetention::kNone) {
     if (*cache_retention == CacheRetention::kLong) {
       body.prompt_cache_retention = "24h";
-      if (!session_affinity.empty()) {
-        body.prompt_cache_key = ClampPromptCacheKey(session_affinity);
-      }
-    } else if (*cache_retention == CacheRetention::kShort) {
-      if (!session_affinity.empty()) {
-        body.prompt_cache_key = ClampPromptCacheKey(session_affinity);
-      }
     }
-    // CacheRetention::kNone intentionally omits prompt_cache_retention and
-    // prompt_cache_key.
-  }
-
-  if (!request.tools.empty()) {
-    body.tools.emplace();
-    body.tools->reserve(request.tools.size());
-    for (const ToolSchema& schema : request.tools) {
-      glz::generic parameters;
-      if (const auto ec = glz::read_json(parameters, schema.parameters_json);
-          ec) {
-        return Fail(ErrorCode::kInternal,
-                    "Tool '" + schema.name +
-                        "' parameters_json is not valid JSON: " +
-                        glz::format_error(ec, schema.parameters_json));
-      }
-      body.tools->push_back(WireTool{
-          .function =
-              WireToolFunction{
-                  .name = schema.name,
-                  .description = schema.description,
-                  .parameters = glz::raw_json{schema.parameters_json},
-              },
-      });
+    if (!session_affinity.empty()) {
+      body.prompt_cache_key = ClampPromptCacheKey(session_affinity);
     }
   }
+  PIKE_TRY(EncodeWireTools(request.tools, body));
 
   const auto text = glz::write_json(body);
   if (!text.has_value()) {

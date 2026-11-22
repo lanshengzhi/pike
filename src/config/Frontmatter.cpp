@@ -100,6 +100,66 @@ std::size_t LeadingSpaces(std::string_view line) {
   return count;
 }
 
+struct ClosingDelimiter {
+  std::size_t end_index = std::string::npos;
+  std::size_t after_delim = std::string::npos;
+};
+
+std::optional<ClosingDelimiter> FindClosingDelimiter(
+    std::string_view normalized, std::size_t first_nl) {
+  std::size_t search = first_nl;
+  while (search < normalized.size()) {
+    const std::size_t found = normalized.find("\n---", search);
+    if (found == std::string::npos) {
+      return std::nullopt;
+    }
+    const std::size_t delim_end = found + 4;
+    const std::size_t line_end = normalized.find('\n', delim_end);
+    const std::string_view trailing =
+        line_end == std::string::npos
+            ? normalized.substr(delim_end)
+            : normalized.substr(delim_end, line_end - delim_end);
+    if (TrimAscii(trailing).empty()) {
+      return ClosingDelimiter{
+          .end_index = found,
+          .after_delim =
+              line_end == std::string::npos ? normalized.size() : line_end + 1,
+      };
+    }
+    search = delim_end;
+  }
+  return std::nullopt;
+}
+
+std::string ConsumeYamlBlockScalar(const std::vector<std::string_view>& lines,
+                                   std::size_t& i, bool folded) {
+  std::string block;
+  std::optional<std::size_t> block_indent;
+  while (i + 1 < lines.size()) {
+    const std::string_view next_line = lines[i + 1];
+    if (TrimAscii(next_line).empty()) {
+      block.push_back('\n');
+      ++i;
+      continue;
+    }
+    const std::size_t indent = LeadingSpaces(next_line);
+    if (indent == 0) {
+      break;
+    }
+    if (!block_indent.has_value()) {
+      block_indent = indent;
+    }
+    const std::size_t strip = std::min(indent, *block_indent);
+    const std::string_view content_part = next_line.substr(strip);
+    if (!block.empty() && block.back() != '\n') {
+      block.push_back(folded ? ' ' : '\n');
+    }
+    block.append(content_part.data(), content_part.size());
+    ++i;
+  }
+  return std::string{TrimAscii(block)};
+}
+
 }  // namespace
 
 std::string StripUtf8Bom(std::string_view input) {
@@ -172,49 +232,22 @@ ParsedFrontmatter ParseFrontmatter(std::string_view content) {
   }
 
   // Locate closing `\n---` delimiter on its own line.
-  std::size_t search = first_nl;
-  std::size_t end_index = std::string::npos;
-  std::size_t after_delim = std::string::npos;
-  while (search < normalized.size()) {
-    const std::size_t found = normalized.find("\n---", search);
-    if (found == std::string::npos) {
-      break;
-    }
-    const std::size_t delim_end = found + 4;
-    const std::size_t line_end = normalized.find('\n', delim_end);
-    const std::string_view trailing =
-        line_end == std::string::npos
-            ? std::string_view{normalized}.substr(delim_end)
-            : std::string_view{normalized}.substr(delim_end,
-                                                  line_end - delim_end);
-    if (TrimAscii(trailing).empty()) {
-      end_index = found;
-      after_delim =
-          line_end == std::string::npos ? normalized.size() : line_end + 1;
-      break;
-    }
-    search = delim_end;
-  }
-
-  if (end_index == std::string::npos) {
+  const auto closing = FindClosingDelimiter(normalized, first_nl);
+  if (!closing.has_value()) {
     result.body = normalized;
     return result;
   }
 
   const std::string_view yaml_block = std::string_view{normalized}.substr(
-      first_nl + 1, end_index - (first_nl + 1));
-  result.body =
-      std::string{TrimAscii(std::string_view{normalized}.substr(after_delim))};
+      first_nl + 1, closing->end_index - (first_nl + 1));
+  result.body = std::string{
+      TrimAscii(std::string_view{normalized}.substr(closing->after_delim))};
 
   const std::vector<std::string_view> lines = SplitLines(yaml_block);
   for (std::size_t i = 0; i < lines.size(); ++i) {
     const std::string_view line = lines[i];
     const std::string_view trimmed = TrimAscii(line);
-    if (trimmed.empty() || trimmed.front() == '#') {
-      continue;
-    }
-    // Skip indented continuation lines that don't start a top-level key.
-    if (LeadingSpaces(line) > 0) {
+    if (trimmed.empty() || trimmed.front() == '#' || LeadingSpaces(line) > 0) {
       continue;
     }
     const std::size_t colon = line.find(':');
@@ -230,32 +263,8 @@ ParsedFrontmatter ParseFrontmatter(std::string_view content) {
     // Support YAML folded (`>`, `>-`) and literal (`|`, `|-`) block scalars.
     if (raw_val == "|" || raw_val == "|-" || raw_val == ">" ||
         raw_val == ">-") {
-      const bool folded = raw_val.front() == '>';
-      std::string block;
-      std::optional<std::size_t> block_indent;
-      while (i + 1 < lines.size()) {
-        const std::string_view next_line = lines[i + 1];
-        if (TrimAscii(next_line).empty()) {
-          block.push_back('\n');
-          ++i;
-          continue;
-        }
-        const std::size_t indent = LeadingSpaces(next_line);
-        if (indent == 0) {
-          break;
-        }
-        if (!block_indent.has_value()) {
-          block_indent = indent;
-        }
-        const std::size_t strip = std::min(indent, *block_indent);
-        const std::string_view content_part = next_line.substr(strip);
-        if (!block.empty() && block.back() != '\n') {
-          block.push_back(folded ? ' ' : '\n');
-        }
-        block.append(content_part.data(), content_part.size());
-        ++i;
-      }
-      result.fields[key] = std::string{TrimAscii(block)};
+      result.fields[key] =
+          ConsumeYamlBlockScalar(lines, i, raw_val.front() == '>');
       continue;
     }
 
