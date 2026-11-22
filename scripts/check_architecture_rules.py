@@ -350,10 +350,61 @@ def check_no_run_until(rel_path, source):
     return errors
 
 
+FORBIDDEN_BLOCKING_PROCESS_RE = re.compile(
+    r'\b(?:fork|vfork|waitpid|waitid|popen|system)\s*\('
+)
+# Only ProcDriver (reactor-owned child spawning) and TuiApp (Ctrl+G interactive
+# external editor while RawTerminal is suspended) may invoke fork/waitpid.
+BLOCKING_PROCESS_EXEMPT_PATHS = frozenset({
+    'src/support/ProcDriver.cpp',
+    'src/frontend/tui/TuiApp.cpp',
+})
+
+_TEST_CASE_RE = re.compile(
+    r'\bTEST_CASE\s*\(((?:\s*"(?:\\.|[^"\\])*")+)\s*\)'
+)
+_STRING_PART_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+
+
+def check_no_blocking_process_calls(rel_path, source):
+    errors = []
+    if rel_path in BLOCKING_PROCESS_EXEMPT_PATHS:
+        return errors
+    code_only = strip_comments_and_literals(source)
+    for m in FORBIDDEN_BLOCKING_PROCESS_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        sym = m.group(0).rstrip('(').strip()
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden blocking process call "{sym}()" outside ProcDriver '
+            f'(AGENTS.md rule 3 / ADR-0001: all subprocess I/O runs on the single-threaded EventLoop)'
+        )
+    return errors
+
+
+def check_duplicate_test_cases(test_sources):
+    """Detect duplicate doctest TEST_CASE names across tests/**/*.cpp."""
+    errors = []
+    seen = {}
+    for rel_path, source in test_sources:
+        cleaned = strip_comments(source)
+        for m in _TEST_CASE_RE.finditer(cleaned):
+            name = ''.join(_STRING_PART_RE.findall(m.group(1)))
+            line_no = cleaned.count('\n', 0, m.start()) + 1
+            loc = f'{rel_path}:{line_no}'
+            if name in seen:
+                errors.append(
+                    f'{loc}: duplicate TEST_CASE name "{name}" (first defined at {seen[name]})'
+                )
+            else:
+                seen[name] = loc
+    return errors
+
+
 def check_source_file(rel_path, source):
     errors = []
     errors.extend(check_header_hygiene(rel_path, source))
     errors.extend(check_single_threaded(rel_path, source))
+    errors.extend(check_no_blocking_process_calls(rel_path, source))
     errors.extend(check_source_layering(rel_path, source))
     errors.extend(check_no_run_until(rel_path, source))
     errors.extend(check_no_terminal_escapes(rel_path, source))
@@ -577,12 +628,25 @@ def main():
             continue
         errors.extend(check_markdown_links(rel_md, md_text, ROOT))
 
+    test_paths = sorted(
+        p for p in (ROOT / 'tests').rglob('*.cpp')
+    ) if (ROOT / 'tests').exists() else []
+    test_sources = []
+    for test_path in test_paths:
+        rel_test = test_path.relative_to(ROOT).as_posix()
+        try:
+            test_sources.append((rel_test, test_path.read_text(encoding='utf-8')))
+        except (OSError, UnicodeError) as exc:
+            errors.append(f'{rel_test}: {exc}')
+    errors.extend(check_duplicate_test_cases(test_sources))
+
     if errors:
         for err in errors:
             print(err, file=sys.stderr)
         return 1
     print(
         f'PASS: architecture rules ({len(source_paths)} source files + '
+        f'{len(test_sources)} test files + '
         f'module dependency table + {len(markdown_paths)} markdown docs)'
     )
     return 0

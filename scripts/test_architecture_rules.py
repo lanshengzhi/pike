@@ -320,7 +320,7 @@ expect_fail(
 expect_pass(
     "frontend tui may emit terminal escape sequences",
     rules.check_no_terminal_escapes(
-        "src/frontend/tui/TerminalRenderer.cpp",
+        "src/frontend/tui/DifferentialRenderer.cpp",
         'const char* sync = "\\x1b[?2026h";\n',
     ),
 )
@@ -367,6 +367,55 @@ expect_fail(
         'See [missing](./docs/does-not-exist.md).\n',
     ),
     "broken relative link",
+)
+
+# 8. No blocking process calls outside ProcDriver / TuiApp external editor
+expect_pass(
+    "ProcDriver may call fork and waitpid",
+    rules.check_no_blocking_process_calls(
+        "src/support/ProcDriver.cpp",
+        'pid_t p = fork(); waitpid(p, nullptr, WNOHANG);\n',
+    ),
+)
+expect_pass(
+    "comments and literals mentioning fork/system are allowed",
+    rules.check_no_blocking_process_calls(
+        "src/frontend/tui/TerminalCapabilities.cpp",
+        '// Never call fork() or waitpid()\nconst char* s = "popen() banned";\n',
+    ),
+)
+expect_fail(
+    "frontend helper must not call fork or waitpid",
+    rules.check_no_blocking_process_calls(
+        "src/frontend/tui/TerminalCapabilities.cpp",
+        'void copy() { pid_t p = ::fork(); ::waitpid(p, nullptr, 0); }\n',
+    ),
+    "forbidden blocking process call",
+)
+expect_fail(
+    "core layer must not call popen or system",
+    rules.check_no_blocking_process_calls(
+        "src/tools/ToolPipeline.cpp",
+        'int run() { return std::system("ls"); }\n',
+    ),
+    "forbidden blocking process call",
+)
+
+# 9. No duplicate doctest TEST_CASE names
+expect_pass(
+    "unique TEST_CASE names including concatenated literals pass",
+    rules.check_duplicate_test_cases([
+        ("tests/a.cpp", 'TEST_CASE("first test") {}\nTEST_CASE("second " "test") {}\n'),
+        ("tests/b.cpp", '// TEST_CASE("first test") {}\nTEST_CASE("third test") {}\n'),
+    ]),
+)
+expect_fail(
+    "duplicate TEST_CASE across files fails",
+    rules.check_duplicate_test_cases([
+        ("tests/a.cpp", 'TEST_CASE("same " "name") {}\n'),
+        ("tests/b.cpp", 'TEST_CASE("same name") {}\n'),
+    ]),
+    "duplicate TEST_CASE name",
 )
 
 if failed:

@@ -34,9 +34,39 @@ def resolve_build_dir(explicit):
     return None
 
 
-def collect_files(explicit_files):
+def collect_changed_files(base_ref):
+    files = set()
+    diff_cmd = ['git', '-C', str(ROOT), 'diff', '--name-only', '--diff-filter=ACMR']
+    if base_ref:
+        diff_cmd.append(base_ref)
+    res = subprocess.run(diff_cmd, capture_output=True, text=True)
+    if res.returncode == 0:
+        for line in res.stdout.splitlines():
+            p = ROOT / line.strip()
+            if p.suffix == '.cpp' and 'src' in p.parts and p.is_file():
+                files.add(p)
+    # Include staged and untracked src/**/*.cpp files too.
+    status = subprocess.run(
+        ['git', '-C', str(ROOT), 'status', '--porcelain'],
+        capture_output=True,
+        text=True,
+    )
+    if status.returncode == 0:
+        for line in status.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            rel = line[3:].split(' -> ')[-1].strip()
+            p = ROOT / rel
+            if p.suffix == '.cpp' and rel.startswith('src/') and p.is_file():
+                files.add(p)
+    return sorted(files)
+
+
+def collect_files(explicit_files, changed, base_ref):
     if explicit_files:
         return [pathlib.Path(f) for f in explicit_files]
+    if changed:
+        return collect_changed_files(base_ref)
     return sorted((ROOT / 'src').rglob('*.cpp'))
 
 
@@ -53,6 +83,16 @@ def main():
         type=int,
         default=min(8, os.cpu_count() or 4),
         help='Parallel clang-tidy workers.',
+    )
+    parser.add_argument(
+        '--changed',
+        action='store_true',
+        help='Only check modified/untracked src/**/*.cpp files (use --base to diff against a ref).',
+    )
+    parser.add_argument(
+        '--base',
+        default='HEAD',
+        help='Git ref for --changed diff (default: HEAD).',
     )
     parser.add_argument('files', nargs='*', help='Optional specific .cpp files to check.')
     args = parser.parse_args()
@@ -73,7 +113,7 @@ def main():
         )
         return 1
 
-    files = collect_files(args.files)
+    files = collect_files(args.files, args.changed, args.base)
     if not files:
         print('PASS: clang-tidy (0 files)')
         return 0

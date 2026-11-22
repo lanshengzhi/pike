@@ -13,8 +13,9 @@ Pike is a single-threaded C++23 coding-agent runtime designed for [Agentic Ergon
 
 ## Verification
 
-- For code or build changes, finish with `./scripts/check.sh` (incremental build and full doctest suite).
+- For code or build changes, finish with `./scripts/check.sh` (incremental build, architecture/variant/format checks, and full doctest suite).
 - During iteration, use `./scripts/check.sh "<test-pattern>"` or run an already-built test binary directly, for example `./build/dev/pike_tests -tc="*Result*"`. A second positional pattern filters subcases.
+- **CI static analysis (`clang-tidy`, `-Werror`, cognitive complexity ≤ 40):** before finishing C++ changes, run `python3 scripts/check_tidy.py --changed` (or pass changed `src/**/*.cpp` files) against a Clang build (`CC=clang CXX=clang++ cmake -S . -B build/clang -G Ninja -DCMAKE_BUILD_TYPE=Debug`). For sanitizer coverage, run `PIKE_BUILD_DIR=build/sanitize ./scripts/check.sh` with `-DPIKE_SANITIZE_ADDRESS=ON -DPIKE_SANITIZE_UNDEFINED=ON`.
 - For documentation-only changes, check the affected content and links.
 - If a required check cannot run, report what was skipped and why.
 
@@ -22,10 +23,7 @@ Pike is a single-threaded C++23 coding-agent runtime designed for [Agentic Ergon
 
 1. **No Exceptions / No RTTI:** All targets compile with `-fno-exceptions -fno-rtti`. Return `pike::Result<T>` or `pike::Status` and propagate with `PIKE_TRY` / `PIKE_ASSIGN_OR_RETURN`.
 2. **Header Hygiene:** Keep third-party headers confined to `.cpp` translation units; public `.hpp` files may include only C++/POSIX standard headers, `pike/` headers, and explicitly allowlisted public types (enforced by `scripts/check_architecture_rules.py`).
-3. **Single-Threaded Determinism:** All I/O runs on the single-threaded `epoll` `EventLoop`. Never introduce worker thread pools, mutexes, or condition variables into `pike_support`, `pike_ai`, `pike_tools`, or `pike_session`.
-4. **Strict Layering:**
-   - `pike_ai` knows nothing about `ConversationRecord`, branches, compaction, or `UserBash`.
-   - `pike_session` (Headless Core) knows nothing about terminal UI libraries or terminal escape codes.
-   - Frontends (`pike_frontend_cli`, `pike_frontend_tui`) communicate with `pike_session` solely via `SessionCommand` and `ReadModel` (`Base` + `Patch`).
+3. **Single-Threaded Determinism:** All I/O runs on the single-threaded `epoll` `EventLoop`. Never introduce worker threads, mutexes, condition variables, or blocking subprocess calls outside `ProcDriver` (enforced by `scripts/check_architecture_rules.py`).
+4. **Strict Layering:** Follow the module graph and protocol rules in [module-dependencies.md](./docs/module-dependencies.md) (enforced by `scripts/check_architecture_rules.py` and `cmake/ArchitectureBoundary.cmake`).
 5. **Offline Deterministic Testing:** Drive unit and E2E tests via `MockAdapter` (`PIKE_PROVIDER=mock`) and recorded `.sse` fixtures—never require live API keys or external daemon processes in automated tests.
 6. **Agentic Ergonomics:** Follow the [standard](./docs/agents/agentic-ergonomics.md). New domain terms update `GLOSSARY.md`; hard-to-reverse decisions get an ADR; PR evidence covers all six dimensions. Never turn an emergent, cross-module property into a local coding-style rule.
