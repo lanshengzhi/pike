@@ -18,14 +18,17 @@ run_quiet_on_pass() {
   fi
 }
 
+# Full verification mode (no filter args, including CI): run all self-tests and
+# full-repo variant, architecture, and formatting gates. Targeted filter runs
+# skip full-repo lint sweeps to keep edit-build-test latency sub-second.
 if [[ $# -eq 0 ]]; then
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_variant_visitors.py"
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_architecture_rules.py"
-fi
-run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_variant_visitors.py"
-run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_architecture_rules.py"
-if [[ "${PIKE_SKIP_FORMAT_CHECK:-0}" != "1" ]] && (command -v clang-format-19 >/dev/null 2>&1 || command -v clang-format >/dev/null 2>&1); then
-  run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py"
+  run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_variant_visitors.py"
+  run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_architecture_rules.py"
+  if [[ "${PIKE_SKIP_FORMAT_CHECK:-0}" != "1" ]] && (command -v clang-format-19 >/dev/null 2>&1 || command -v clang-format >/dev/null 2>&1); then
+    run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py"
+  fi
 fi
 
 strip_build_noise() {

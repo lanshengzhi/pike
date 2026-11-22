@@ -2,22 +2,22 @@
 
 [![verification](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml/badge.svg)](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml)
 
-**pike** is a deterministic, single-threaded C++23 coding-agent runtime for Linux. It streams replies through the local magpie LLM gateway, executes workspace and MCP tools, and persists every conversation record to a branched `pi` JSONL v3 session file.
+**pike** is a deterministic, single-threaded C++23 coding-agent runtime for Linux. It streams replies through a local Model Gateway (`magpie` by default), executes built-in and MCP tools, and persists every conversation record to a branched `pi` JSONL v3 session file.
 
 It is built around [**Agentic Ergonomics**](docs/agents/agentic-ergonomics.md): interfaces narrow enough that an agent cannot misread them, sub-second incremental builds, pinpoint test filtering, and failure output that names the exact `file:line` frame instead of burying it in a log.
 
-> **Status:** `0.1.0`. The full tracer-bullet graph (spec [#16](https://github.com/lanshengzhi/pike/issues/16), tickets #1–#15) is implemented, and CI runs the complete suite on GCC and Clang 19 plus an ASan + UBSan leg. CLI flags and on-disk formats may still change before 1.0.
+> **Status:** `0.1.0`. Both the initial tracer-bullet graph (spec [#16](https://github.com/lanshengzhi/pike/issues/16), tickets #1–#15) and the `pi`-alignment phases ([#21](https://github.com/lanshengzhi/pike/issues/21), phases #22–#28) are implemented. CI runs GCC and Clang 19 Debug, GCC Release, ASan + UBSan, `clang-format`, `clang-tidy`, and mechanical architecture/variant checks. CLI flags and on-disk formats may still change before 1.0.
 
 ## Highlights
 
 - **One thread, one reactor.** HTTP/SSE (`libcurl` `CURLM`), child processes (`pipe2` + `pidfd`), timers (`timerfd`), TTY input, and the nested QuickJS bridge all run on a single `epoll` `EventLoop`. No worker pools, mutexes, or condition variables in the core.
 - **Exception-free error spine.** Every target compiles with `-fno-exceptions -fno-rtti`; fallible operations return `pike::Result<T>` / `pike::Status` (`std::expected`) carrying a structured `ErrorCode`, optional `retry_after_ms`, and a captured source-location frame chain.
 - **Deterministic provider I/O.** An incremental, byte-boundary-invariant SSE parser feeds the Chat Completions decoder. Recorded streams replay through the same parser in the `MockAdapter`, so a production edge case becomes a regression test without live credentials.
-- **Workspace tools with real guards.** `read`, `write`, `edit`, `bash`, and an embedded QuickJS-ng `codemode` sandbox. `edit` applies one or more `oldText`/`newText` replacements per call, each matched against the original file and required to be unique and non-overlapping before anything is written. Paths are confined to the workspace (including symlink escapes), authorization is re-checked before every mutation, read-only tool groups run concurrently, and mutating tools stay in strict request order.
-- **MCP on both transports.** `stdio` JSON-RPC servers and Streamable-HTTP servers register their tools as `mcp__<server>__<tool>`, with a POSIX loopback OAuth flow and a credential store.
+- **Built-in tools and five-stage pipeline.** `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, an embedded QuickJS-ng `codemode` sandbox, and `tool_search` (with `read`, `bash`, `edit`, `write` active by default, matching `pi`). `edit` applies one or more `oldText`/`newText` replacements per call, each matched against the original file and required to be unique and non-overlapping before anything is written. Paths resolve relative to `cwd` with `~` expansion and symlink-aware canonicalization without a default workspace jail, preserving regular-file and inode-identity checks for `read`/`write`/`edit`; read-only tool groups run concurrently, and mutating tools stay in strict request order.
+- **MCP on both transports.** `stdio` JSON-RPC servers and Streamable-HTTP servers register their tools as `mcp__<server>__<tool>` with configurable Tool Exposure (`codemode` default, `deferred`, `direct`, `hidden`), resource tools, a POSIX loopback OAuth flow, and a credential store.
 - **Durable, branched sessions.** Sessions persist as append-only `pi`-compatible JSONL v3 trees under `<agent-dir>/sessions/--<encoded-cwd>--/<timestamp>_<session-id>.jsonl` with lazy creation, `--no-session` ephemeral mode, and `--continue` / `--session` / `--fork` / `/tree` without leaking sibling branches into the model context.
 - **Structured recovery.** Each Prompt Run's Recovery Policy retries transient failures with bounded exponential backoff (honoring `retry_after_ms`). `ContextCompaction` runs LLM summarization on context overflow or when a configured context-window threshold is crossed, replaces only the old prefix, and keeps recent records (including complete tool-call/tool-result pairs).
-- **Two frontends, one state stream.** Print mode and the interactive TUI both consume only `SessionCommand` input and a versioned `ReadModel` (`Base` + `Patch`) output. The TUI uses a line-buffered differential renderer supporting Fullscreen Mode (`--tui-mode fullscreen`, default) and Main-Screen Mode (`--tui-mode regular`).
+- **All frontends, one state stream.** All CLI/machine modes (`text`, `json`, `rpc`) and the interactive TUI (`--tui-mode fullscreen` default and `--tui-mode regular` main-screen mode) consume only `SessionCommand` input and a versioned `ReadModel` (`Base` + `Patch`) output. The TUI uses a line-buffered differential renderer (`utf8proc` + `md4c`).
 - **Offline verification loop.** A single `doctest` binary covers unit, protocol-replay, PTY, and end-to-end CLI/TUI seams with no API keys or external daemons.
 
 ## Requirements
@@ -103,6 +103,18 @@ PIKE_PROVIDER=mock ./build/dev/pike -p "hello"
 | `--fork <PATH\|ID>` | Fork an existing session into a new session file linked via `parentSession` |
 | `--no-session` | Run ephemerally in memory without writing any session file |
 | `-n, --name <NAME>` | Set session display name |
+| `-t, --tools <LIST>` | Select active tools (allowlist or `+name`/`-name` deltas) |
+| `-xt, --exclude-tools <LIST>` | Exclude tools from the active set (comma-separated) |
+| `-nbt, --no-builtin-tools` | Disable built-in tools while keeping MCP/dynamic tools |
+| `-nt, --no-tools` | Disable all tools |
+| `--no-mcp` | Disable MCP server loading and tools |
+| `--system-prompt <TEXT\|FILE>` | Override default system prompt with text or file contents |
+| `--append-system-prompt <TEXT\|FILE>` | Append text or file contents to the system prompt (repeatable) |
+| `-nc, --no-context-files` | Disable `AGENTS.md` / `CLAUDE.md` discovery and loading |
+| `--skill <PATH>` / `-ns, --no-skills` | Load extra skill path (repeatable) / disable skills discovery |
+| `--prompt-template <PATH>` / `-np, --no-prompt-templates` | Load extra prompt template path (repeatable) / disable discovery |
+| `-a, --approve` / `-na, --no-approve` | Trust or ignore project-local `.pike/` files for this run |
+| `pike mcp <add\|remove\|list\|login\|logout>` | Manage configured MCP servers and OAuth credentials |
 | `--` | End option parsing, so a prompt may start with `-` |
 
 ```bash
@@ -201,74 +213,78 @@ before the next model request. Reactive `ContextLengthExceeded` recovery still
 runs afterwards and forces progress when the heuristic considers everything
 recent. Unknown windows never trigger proactive compaction.
 
-### Magpie gateway
+### Model Gateway (`magpie`)
 
-pike discovers magpie on `127.0.0.1:3425`, using the port in
+pike discovers `magpie` on `127.0.0.1:3425`, using the port in
 `$XDG_CONFIG_HOME/magpie/settings.json` when configured. It verifies
-`/api/hello` and reads the chat models and their capabilities from
-`/v1/models` when the process starts. Set `PIKE_MODEL` to select an available
-model; otherwise the first model is selected. The TUI `/model` selector uses
-that startup catalog. Restart pike after changing magpie's model list. Pike
-uses the highest recognized reasoning level as a ceiling; it does not check
-whether intermediate levels appear in the model's advertised list.
+`/api/hello` (for `magpie`) and reads the chat models and their capabilities
+from `/v1/models` when the process starts. Set `PIKE_MODEL` (or `--model`) to
+select an available model; otherwise the first model is selected. The TUI
+`/model` selector uses that startup catalog. Restart pike after changing
+gateway models. Pike uses the highest recognized reasoning level as a ceiling;
+it does not check whether intermediate levels appear in the model's advertised
+list.
 
-`PIKE_MAGPIE_URL` overrides the gateway origin (without `/v1`). For a remote
-magpie gateway, set `PIKE_MAGPIE_KEY` to a gateway key. The default local key
-is `magpie-pike`; pike sends its session ID to magpie for routing affinity.
-The offline `PIKE_PROVIDER=mock` remains available for tests.
+`PIKE_GATEWAY_URL` (alias: `PIKE_MAGPIE_URL`) overrides the gateway origin
+(without `/v1`). For a gateway requiring authentication, set
+`PIKE_GATEWAY_KEY` (alias: `PIKE_MAGPIE_KEY`). The default local `magpie` key
+is `magpie-pike`; pike sends its session ID to the gateway for routing
+affinity. The offline `PIKE_PROVIDER=mock` remains available for tests.
 
 ### `mcp.json`
 
-Location: `$XDG_CONFIG_HOME/pike/mcp.json`, or the path in `PIKE_MCP_CONFIG` (a missing explicit path is an error). Every server name must match `[A-Za-z0-9_-]{1,64}` and be unique.
+Location: `<agent-dir>/mcp.json` (default `~/.pike/agent/mcp.json`), merged
+with trusted `<cwd>/.pike/mcp.json` (gated by Project Trust), or an explicit
+path in `PIKE_MCP_CONFIG` (a missing explicit path is an error). Every server
+name must match `[A-Za-z0-9_-]{1,64}` and be unique. String values support
+`${VAR}` and `${VAR:-default}` environment expansion.
 
 ```json
 {
-  "servers": [
-    {
-      "name": "files",
-      "transport": "stdio",
+  "mcpServers": {
+    "files": {
       "command": "/usr/local/bin/mcp-files",
-      "args": ["--root", "."]
+      "args": ["--root", "."],
+      "exposure": "codemode"
     },
-    {
-      "name": "remote",
-      "transport": "http",
-      "url": "https://example.com/mcp"
+    "remote": {
+      "url": "https://example.com/mcp",
+      "exposure": "deferred"
     },
-    {
-      "name": "oauth",
-      "transport": "http",
+    "oauth": {
       "url": "https://example.com/protected-mcp",
       "oauth": {
-        "client_id": "pike-cli",
-        "authorization_endpoint": "https://example.com/oauth/authorize",
-        "token_endpoint": "https://example.com/oauth/token",
+        "clientId": "pike-cli",
+        "authorizationEndpoint": "https://example.com/oauth/authorize",
+        "tokenEndpoint": "https://example.com/oauth/token",
         "scope": "mcp:tools"
       }
     }
-  ]
+  }
 }
 ```
 
-- `stdio` servers require `command`; `http` servers require an `http(s)` `url` and no `command`.
-- Optional limits: `initialize_timeout_ms`, `request_timeout_ms`, `max_frame_bytes`, `max_stderr_bytes` (stdio), `max_response_bytes` (http).
-- Optional stdio-only `record_path`: record every client-to-server JSON-RPC frame to a JSONL file as one `{"ts":<ms since session start>,"msg":"<frame>"}` line per message. Recordings replay as deterministic offline regression tests (the stdio counterpart of `PIKE_TRACE`); unset means no recording, and a recording failure never disturbs the session.
-- OAuth uses an ephemeral loopback listener at `http://127.0.0.1:<port>/callback`; the frontend surfaces the authorization URL. Tokens are refreshed as needed and stored in the credential file with owner-only permissions.
-- Discovered tools are advertised to the model as `mcp__<server>__<tool>`.
+- `stdio` servers require `command` (and no `url`/`oauth`); Streamable-HTTP servers require an `http(s)` `url` (and no `command`).
+- Tool Exposure defaults to `codemode` (`codemode`, `codemode-deferred`, `deferred`, `direct`, `hidden`) and can be overridden per tool via `toolExposure` or per project via trusted `.pike/mcp.json` override entries.
+- Optional stdio-only `recordPath`: record every client-to-server JSON-RPC frame to a JSONL file as one `{"ts":<ms since session start>,"msg":"<frame>"}` line per message for offline replay (the stdio counterpart of `PIKE_TRACE`).
+- OAuth uses an ephemeral loopback listener at `http://127.0.0.1:<port>/callback`; the frontend surfaces the authorization URL. Tokens are refreshed as needed and stored in `<agent-dir>/mcp-credentials.json` (`PIKE_MCP_CREDENTIALS`) with owner-only permissions.
+- Discovered tools are registered as `mcp__<server>__<tool>` (and can be managed with `pike mcp <add|remove|list|login|logout>` or `/mcp`).
 
 ### Environment variables
 
 | Variable | Purpose |
 | --- | --- |
 | `PIKE_PROVIDER` | `magpie` (default) or `mock` |
-| `PIKE_MODEL` | Default magpie model ID |
-| `PIKE_MAGPIE_URL` | Gateway origin override, without `/v1` |
-| `PIKE_MAGPIE_KEY` | Gateway key (default: `magpie-pike`) |
-| `PIKE_WORKSPACE` | Workspace root for tools (default: current directory) |
-| `PIKE_MCP_CONFIG` | Explicit `mcp.json` path |
-| `PIKE_MCP_CREDENTIALS` | MCP credential store path |
-| `PIKE_AGENT_DIR` | Agent directory root (default: `~/.pike/agent`) |
+| `PIKE_MODEL` | Default gateway model ID |
+| `PIKE_GATEWAY_URL`, `PIKE_MAGPIE_URL` | Gateway origin override, without `/v1` |
+| `PIKE_GATEWAY_KEY`, `PIKE_MAGPIE_KEY` | Gateway key (default local `magpie` key: `magpie-pike`) |
+| `PIKE_OFFLINE` | Disable startup network operations (`1`/`true`/`yes`, same as `--offline`) |
+| `PIKE_CACHE_RETENTION` | Prompt cache retention hint (`none`, `short`, `long`) |
+| `PIKE_WORKSPACE` | Working directory override for tools (default: current directory) |
+| `PIKE_AGENT_DIR` | Agent Directory root (default: `~/.pike/agent`) |
 | `PIKE_SESSION_DIR` | Explicit session storage directory override |
+| `PIKE_MCP_CONFIG` | Explicit `mcp.json` path |
+| `PIKE_MCP_CREDENTIALS` | MCP credential store path (default: `<agent-dir>/mcp-credentials.json`) |
 | `PIKE_TRACE` | Record provider HTTP/SSE traffic to a replayable file |
 | `PIKE_RECOVERY_MAX_RETRIES` | Print mode: retry budget after the first attempt (default `4`; `0` disables retries) |
 | `PIKE_MOCK_SSE` | Replay one recorded `.sse` file |
@@ -281,9 +297,12 @@ Location: `$XDG_CONFIG_HOME/pike/mcp.json`, or the path in `PIKE_MCP_CONFIG` (a 
 
 | Path | Contents |
 | --- | --- |
-| `$XDG_CONFIG_HOME/pike/mcp.json` | MCP server definitions |
+| `~/.pike/agent/settings.json` | User settings (`camelCase`; merged with trusted `.pike/settings.json`) |
+| `~/.pike/agent/trust.json` | Saved Project Trust decisions |
+| `~/.pike/agent/mcp.json` | MCP server definitions (merged with trusted `.pike/mcp.json`) |
+| `~/.pike/agent/mcp-credentials.json` | OAuth tokens for MCP servers |
 | `~/.pike/agent/sessions/--<encoded-cwd>--/*.jsonl` | `pi` JSONL v3 session files |
-| `$XDG_STATE_HOME/pike/mcp-credentials.json` | OAuth tokens for MCP servers |
+| `~/.pike/agent/{keybindings.json,themes/,skills/,prompts/}` | Keybindings, custom themes, Skills, and Prompt Templates |
 | `$XDG_CACHE_HOME/pike-fetchcontent/` | Shared FetchContent downloads and source checkouts; build outputs are local |
 | `build/dev/` | Default local build tree (`pike`, `pike_tests`, fixture servers) |
 
@@ -291,27 +310,29 @@ Location: `$XDG_CONFIG_HOME/pike/mcp.json`, or the path in `PIKE_MCP_CONFIG` (a 
 
 ## Architecture
 
-pike is a strict acyclic DAG. The Headless Core knows nothing about terminals, and the frontends touch session state only through commands and the Read Model.
+pike is a strict acyclic DAG (see [docs/module-dependencies.md](docs/module-dependencies.md)). The Headless Core knows nothing about terminals, and the frontends touch session state only through commands and the Read Model.
 
 | Target | Responsibility |
 | --- | --- |
-| `pike_support` | `Result<T>` / `Status` error spine, `epoll` `EventLoop`, timers, subprocesses, `libcurl` multi-socket transport |
-| `pike_ai` | Product-neutral inference types, SSE parser, magpie gateway client, model catalog, mock adapter, trace recorder |
-| `pike_tools` | Five-stage Tool Pipeline, built-in workspace tools, QuickJS codemode sandbox, MCP clients and OAuth |
+| `pike_support` | `Result<T>` / `Status` error spine, `epoll` `EventLoop`, timers, subprocesses, `libcurl` multi-socket transport, image utilities |
+| `pike_config` | Agent Directory paths, `settings.json`, Project Trust, Context Files, Skills, Prompt Templates, resource loader |
+| `pike_ai` | Product-neutral inference types, SSE parser, Model Gateway client (`magpie`), model resolver, mock adapter, trace recorder |
+| `pike_tools` | Five-stage Tool Pipeline, built-in tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `codemode`, `tool_search`), QuickJS sandbox, MCP clients and OAuth |
 | `pike_session` | Conversation records, branched history, context compiler, prompt run, recovery and compaction, JSONL v3 journal, session coordinator, Read Model |
-| `pike_frontend_cli` | Argument parsing, `models` / `sessions` commands, print mode |
+| `pike_frontend_runtime` | Compiled RAII composition root wiring `pike_ai` and `pike_tools` into `SessionCoordinator::Open` |
+| `pike_frontend_cli` | Argument parsing, `--list-models`, `mcp` subcommand, print (`text`/`json`) and `rpc` modes |
 | `pike_frontend_tui` | Line-buffered differential terminal renderer (`utf8proc` + `md4c`), fullscreen & main-screen modes, themes, keybindings, inline images, multi-line editor, completion, overlays, and slash commands |
 | `pike` | Composition root and entry point |
 | `pike_tests` | Single `doctest` binary spanning unit, protocol replay, PTY, and E2E seams |
 
-Invariants enforced by the build:
+Invariants enforced by the build and `scripts/check_architecture_rules.py`:
 
-- All targets compile with `-fno-exceptions -fno-rtti` and `-Wall -Wextra -Wconversion -Werror=return-type`.
-- `<curl/curl.h>` and `<quickjs.h>` never appear in public headers.
-- `pike_support` → `pike_ai` → `pike_tools` → `pike_session`; lower layers never depend on higher ones, and the core never links a terminal UI library or frontend.
+- All targets compile with `-fno-exceptions -fno-rtti` and strict warnings with `-Werror` (`-Wall -Wextra -Wconversion -Wsign-conversion -Wshadow -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wformat=2 -Werror`).
+- Private third-party headers (`libcurl`, `glaze`, `quickjs`, `md4c`, `utf8proc`) stay confined to `.cpp` translation units via a public-header allowlist on `include/`.
+- `pike_support` → `pike_config` / `pike_ai` → `pike_tools` → `pike_session` → `pike_frontend_runtime` → `pike_frontend_cli` / `pike_frontend_tui`; lower layers never depend on higher ones, and the core never links a terminal UI library or frontend.
 - `CMakeLists.txt` runs an automated boundary check at configure time and writes the verified target graph to `build/dev/pike_target_graph.txt`.
 
-Read [GLOSSARY.md](GLOSSARY.md) for the domain vocabulary and [docs/adr/](docs/adr/) for the decisions behind the reactor, dependency strategy, scrollback flow, and single read model.
+Read [GLOSSARY.md](GLOSSARY.md) for the domain vocabulary and [docs/adr/](docs/adr/) for the decisions behind the reactor, dependency strategy, JSONL v3 sessions, differential renderer, model gateway, and single read model.
 
 ### Run lifecycle and message queue
 
@@ -332,14 +353,14 @@ One message is delivered per boundary (steering first). Injected messages become
 ## Development
 
 ```bash
-./scripts/check.sh                        # Incremental build + full suite, one-line summary
-./scripts/check.sh "*SseParser*"          # Build + only matching doctest cases
+./scripts/check.sh                        # Full verification gate: lint/format/architecture/variant checks + build + full suite
+./scripts/check.sh "*SseParser*"          # Fast targeted loop: incremental build + matching doctest cases only
 ./scripts/check.sh "*Session*" "*chunk*"  # Filter by test case and subcase pattern
 ./build/dev/pike_tests -tc="*Result*"     # Direct binary for sub-10ms iteration
 ./build/dev/pike_tests --list-test-cases  # Discover case names
 ```
 
-`check.sh` configures the build if needed, builds quietly, runs tests, and prints only a summary on success or the filtered diagnostic chain on failure. Use `PIKE_BUILD_DIR` and `PIKE_BUILD_TYPE` to target another tree.
+`check.sh` configures the build if needed, builds quietly, runs tests, and prints only a summary on success or the filtered diagnostic chain on failure. Passing no arguments runs the complete verification gate (variant-visitor, architecture-rule, and `clang-format` checks plus the full test suite); passing test-filter arguments skips full-repo lint sweeps for sub-second iteration. Use `PIKE_BUILD_DIR` and `PIKE_BUILD_TYPE` to target another tree.
 
 Sanitizer coverage: configure a separate tree with `-DPIKE_SANITIZE_ADDRESS=ON -DPIKE_SANITIZE_UNDEFINED=ON` (both default OFF) and run the same loop in it — every target, including the test binary, then compiles and links with ASan and UBSan, and any finding aborts the run instead of passing unseen:
 
@@ -349,7 +370,7 @@ cmake -S . -B build/sanitize -G Ninja -DCMAKE_BUILD_TYPE=Debug \
 PIKE_BUILD_DIR=build/sanitize ./scripts/check.sh
 ```
 
-The suite is fully offline. It uses the mock adapter, recorded SSE fixtures, real POSIX pipes/processes, loopback sockets, a headless PTY, and deterministic fake MCP servers (`pike_fake_mcp_server`, `pike_fake_mcp_http_server`). CI runs the complete suite three times in a row on GCC and Clang 19, plus a cold-cache leg that simulates a fresh clone and an ASan + UBSan leg on GCC.
+The suite is fully offline. It uses the mock adapter, recorded SSE fixtures, real POSIX pipes/processes, loopback sockets, a headless PTY, and deterministic fake MCP servers (`pike_fake_mcp_server`, `pike_fake_mcp_http_server`). CI runs GCC and Clang 19 Debug (three runs in a row as a flake sentinel, plus a cold-cache GCC leg), GCC Release, ASan + UBSan on GCC, `clang-format`, `clang-tidy`, and architecture/variant checks.
 
 Live magpie gateway checks are separate and optional: they may spend real quota and are never part of `check.sh`. Use print mode with a temporary `PIKE_SESSION_DIR` (or `--no-session`) and workspace to exercise real streaming, tools, resume, and compaction without touching normal sessions; set a gateway key if the gateway requires one.
 
@@ -368,36 +389,40 @@ Credential headers are redacted in traces (`Authorization`, `Proxy-Authorization
 
 ```text
 src/app/               entry point
-src/support/           reactor, drivers, Result diagnostics
+src/support/           reactor, drivers, Result diagnostics, image utilities
+src/config/            Agent Directory, settings, Project Trust, context files, skills, prompts
 src/ai/                SSE parsing, adapters, catalog, tracing
-src/tools/             tool pipeline, codemode, MCP
+src/tools/             tool pipeline, built-ins, codemode, MCP
 src/session/           records, history, compiler, journal, coordinator
-src/frontend/cli/      print mode and CLI commands
+src/frontend/          FrontendRuntime composition root
+src/frontend/cli/      CLI parsing, print/json/rpc modes, mcp subcommand
 src/frontend/tui/      terminal input/renderer, editor, history, completion, TUI app
 include/pike/          public headers, mirrored by layer
 tests/                 doctest suites, fixtures, fake MCP servers
 cmake/                 compiler options, dependencies, boundary check
-scripts/check.sh       verification loop runner
-docs/                  ADRs and agent-facing process docs
+scripts/               verification loop, architecture/variant/format/tidy checks
+docs/                  ADRs, module map, alignment roadmap, and agent-facing docs
 ```
 
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — operational playbook: verification commands, engineering rules, layering.
 - [GLOSSARY.md](GLOSSARY.md) — authoritative domain vocabulary.
+- [docs/module-dependencies.md](docs/module-dependencies.md) — CMake layer map and protocol boundaries.
+- [docs/pi-alignment-roadmap.md](docs/pi-alignment-roadmap.md) — `pi`-alignment boundaries and phased migration plan ([#21](https://github.com/lanshengzhi/pike/issues/21)).
 - [Agentic Ergonomics standard](docs/agents/agentic-ergonomics.md) — six dimensions, review evidence, lifecycle gates.
 - [docs/adr/](docs/adr/) — architecture decision records.
 - [docs/agents/](docs/agents/) — issue tracker, triage conventions, and the ergonomics standard.
-- [Spec issue #16](https://github.com/lanshengzhi/pike/issues/16) — full architecture spec and task graph.
+- [Spec issue #16](https://github.com/lanshengzhi/pike/issues/16) — historical clean-slate architecture spec and tracer-bullet graph.
 
 ## Limitations and non-goals
 
 - **Linux only.** Windows and macOS are out of scope; the core targets `epoll` and POSIX primitives directly.
 - **No packaging.** No `install` rules, containers, or release artifacts yet.
-- **Startup model snapshot.** `/model` uses magpie's catalog as it stood when pike started; restart after changing available models.
-- **Proactive compaction needs model metadata.** Model Runtime populates `context_window_tokens` when magpie's catalog supplies a window for the selected model; unknown windows fall back to `ContextLengthExceeded` recovery. `reserve_tokens`, `keep_recent_tokens`, and the token estimator remain configurable through `CompactionConfig`.
+- **Startup model snapshot.** `/model` uses the gateway's catalog as it stood when pike started; restart after changing available models.
+- **Proactive compaction needs model metadata.** Model Runtime populates `context_window_tokens` when the gateway catalog supplies a window for the selected model; unknown windows fall back to `ContextLengthExceeded` recovery. `reserve_tokens`, `keep_recent_tokens`, and the token estimator remain configurable through `CompactionConfig`.
 - **Process-local input history.** `↑`/`↓` walk the prompts submitted in the current process; history is not persisted across restarts.
-- **No subagents or plugin system.** Tools are the five built-ins plus configured MCP servers.
+- **No subagents or in-process TypeScript runtime.** Tools are the nine built-ins (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `codemode`, `tool_search`) plus configured MCP servers; extensibility uses `--mode rpc`, MCP, Skills, Prompt Templates, Themes, and Codemode.
 
 ## License
 

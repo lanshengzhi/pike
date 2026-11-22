@@ -10,9 +10,17 @@ TOKEN = re.compile(r'''\s+|//[^\n]*|/\*[\s\S]*?\*/|(?:u8|u|U|L)?R"([^\s()\\]{0,1
 
 
 def tokens(source):
-    return [(m.group(), source.count('\n', 0, m.start()) + 1)
-            for m in TOKEN.finditer(source)
-            if not m.group().isspace() and not m.group().startswith(('//', '/*'))]
+    out = []
+    line = 1
+    pos = 0
+    for m in TOKEN.finditer(source):
+        tok = m.group()
+        if not tok.isspace() and not tok.startswith(('//', '/*')):
+            start = m.start()
+            line += source.count('\n', pos, start)
+            pos = start
+            out.append((tok, line))
+    return out
 
 
 class Invalid(Exception):
@@ -20,6 +28,8 @@ class Invalid(Exception):
 
 
 def check(source):
+    if 'visit' not in source:
+        return []
     ts = tokens(source)
     t = [x[0] for x in ts]
     errors = []

@@ -13,8 +13,8 @@ Pike is a single-threaded C++23 coding-agent runtime designed for [Agentic Ergon
 
 ## Verification
 
-- For code or build changes, finish with `./scripts/check.sh` (incremental build, architecture/variant/format checks, and full doctest suite).
-- During iteration, use `./scripts/check.sh "<test-pattern>"` or run an already-built test binary directly, for example `./build/dev/pike_tests -tc="*Result*"`. A second positional pattern filters subcases.
+- For code or build changes, finish with `./scripts/check.sh` (no args: incremental build, full-repo architecture/variant/format gates, and full doctest suite).
+- During iteration, use `./scripts/check.sh "<test-pattern>"` (fast targeted build + filtered doctest run; skips full-repo architecture/variant/format sweeps) or run an already-built test binary directly, for example `./build/dev/pike_tests -tc="*Result*"`. A second positional pattern filters subcases.
 - **CI static analysis (`clang-tidy`, `-Werror`, cognitive complexity ≤ 60):** before finishing C++ changes, run `python3 scripts/check_tidy.py --changed` (or pass changed `src/**/*.cpp` files) against a Clang build (`CC=clang CXX=clang++ cmake -S . -B build/clang -G Ninja -DCMAKE_BUILD_TYPE=Debug`). For sanitizer coverage, run `PIKE_BUILD_DIR=build/sanitize ./scripts/check.sh` with `-DPIKE_SANITIZE_ADDRESS=ON -DPIKE_SANITIZE_UNDEFINED=ON`.
 - For documentation-only changes, check the affected content and links.
 - If a required check cannot run, report what was skipped and why.

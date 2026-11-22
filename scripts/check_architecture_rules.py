@@ -11,9 +11,14 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 _CPP_NON_CODE = re.compile(
     r'//[^\n]*'
     r'|/\*[\s\S]*?\*/'
-    r'|(?:u8|u|U|L)?R"([^\s()\\]{0,16})\([\s\S]*?\)\1"'
-    r'|(?:u8|u|U|L)?"(?:\\[\s\S]|[^"\\])*"'
-    r'|(?:u8|u|U|L)?\'(?:\\[\s\S]|[^\'\\])*\''
+    r'|R"([^\s()\\]{0,16})\([\s\S]*?\)\1"'
+    r'|"[^"\\]*(?:\\[\s\S][^"\\]*)*"'
+    r'|\'[^\'\\]*(?:\\[\s\S][^\'\\]*)*\''
+    r'|(?:u8|[uUL])(?:'
+    r'R"([^\s()\\]{0,16})\([\s\S]*?\)\2"'
+    r'|"[^"\\]*(?:\\[\s\S][^"\\]*)*"'
+    r'|\'[^\'\\]*(?:\\[\s\S][^\'\\]*)*\''
+    r')'
 )
 _CPP_COMMENT = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/')
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
@@ -187,11 +192,15 @@ def strip_comments_and_literals(source):
     return _CPP_NON_CODE.sub(_preserve_newlines, source)
 
 
-def iter_includes(source):
+def iter_includes(source, *, _cleaned=None):
     """Yield (line_number, include_path) for every #include outside comments."""
-    cleaned = strip_comments(source)
+    cleaned = strip_comments(source) if _cleaned is None else _cleaned
+    line_no = 1
+    pos = 0
     for m in _INCLUDE_RE.finditer(cleaned):
-        line_no = cleaned.count('\n', 0, m.start()) + 1
+        start = m.start()
+        line_no += cleaned.count('\n', pos, start)
+        pos = start
         yield line_no, m.group(1)
 
 
@@ -238,12 +247,13 @@ def _is_allowed_public_include(inc):
     return False
 
 
-def check_header_hygiene(rel_path, source):
+def check_header_hygiene(rel_path, source, *, _includes=None):
     errors = []
     p = pathlib.PurePosixPath(rel_path)
     if not (p.parts and p.parts[0] == 'include' and p.suffix == '.hpp'):
         return errors
-    for line_no, inc in iter_includes(source):
+    includes = iter_includes(source) if _includes is None else _includes
+    for line_no, inc in includes:
         if not _is_allowed_public_include(inc):
             errors.append(
                 f'{rel_path}:{line_no}: third-party header <{inc}> is not allowed in public header '
@@ -252,11 +262,11 @@ def check_header_hygiene(rel_path, source):
     return errors
 
 
-def check_no_terminal_escapes(rel_path, source):
+def check_no_terminal_escapes(rel_path, source, *, _cleaned=None):
     errors = []
     if not any(rel_path.startswith(prefix) for prefix in SESSION_NO_ESCAPE_PREFIXES):
         return errors
-    cleaned = strip_comments(source)
+    cleaned = strip_comments(source) if _cleaned is None else _cleaned
     for m in TERMINAL_ESCAPE_RE.finditer(cleaned):
         line_no = cleaned.count('\n', 0, m.start()) + 1
         errors.append(
@@ -266,15 +276,16 @@ def check_no_terminal_escapes(rel_path, source):
     return errors
 
 
-def check_single_threaded(rel_path, source):
+def check_single_threaded(rel_path, source, *, _includes=None, _code_only=None):
     errors = []
-    for line_no, inc in iter_includes(source):
+    includes = iter_includes(source) if _includes is None else _includes
+    for line_no, inc in includes:
         if inc in FORBIDDEN_THREAD_HEADERS:
             errors.append(
                 f'{rel_path}:{line_no}: forbidden threading header <{inc}> '
                 f'(AGENTS.md rule 3 / ADR-0001: all I/O runs on the single-threaded EventLoop)'
             )
-    code_only = strip_comments_and_literals(source)
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
     for m in FORBIDDEN_THREAD_SYMBOLS.finditer(code_only):
         line_no = code_only.count('\n', 0, m.start()) + 1
         errors.append(
@@ -284,14 +295,15 @@ def check_single_threaded(rel_path, source):
     return errors
 
 
-def check_source_layering(rel_path, source):
+def check_source_layering(rel_path, source, *, _includes=None):
     errors = []
     layer = classify_layer(rel_path)
     if layer is None:
         return errors
+    includes = iter_includes(source) if _includes is None else _includes
     if layer in ('frontend', 'frontend_cli', 'frontend_tui'):
         forbidden_sub = FRONTEND_SUBLAYER_FORBIDDEN_PREFIXES.get(layer, ())
-        for line_no, inc in iter_includes(source):
+        for line_no, inc in includes:
             if inc.startswith('pike/session/') and inc not in FRONTEND_ALLOWED_SESSION_HEADERS:
                 errors.append(
                     f'{rel_path}:{line_no}: frontend must not include session-internal header "{inc}" '
@@ -307,7 +319,7 @@ def check_source_layering(rel_path, source):
         return errors
 
     forbidden_prefixes = LAYER_FORBIDDEN_INCLUDE_PREFIXES[layer]
-    for line_no, inc in iter_includes(source):
+    for line_no, inc in includes:
         for prefix in forbidden_prefixes:
             if inc.startswith(prefix):
                 errors.append(
@@ -334,13 +346,13 @@ RUN_UNTIL_BANNED_PREFIXES = (
 )
 
 
-def check_no_run_until(rel_path, source):
+def check_no_run_until(rel_path, source, *, _code_only=None):
     errors = []
     if rel_path in RUN_UNTIL_EXEMPT_PATHS:
         return errors
     if not any(rel_path.startswith(prefix) for prefix in RUN_UNTIL_BANNED_PREFIXES):
         return errors
-    code_only = strip_comments_and_literals(source)
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
     for m in FORBIDDEN_RUN_UNTIL_RE.finditer(code_only):
         line_no = code_only.count('\n', 0, m.start()) + 1
         errors.append(
@@ -451,11 +463,11 @@ def _count_call_args(source, open_paren_index):
     return None
 
 
-def check_no_blocking_process_calls(rel_path, source):
+def check_no_blocking_process_calls(rel_path, source, *, _code_only=None):
     errors = []
     if rel_path in BLOCKING_PROCESS_EXEMPT_PATHS:
         return errors
-    code_only = strip_comments_and_literals(source)
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
     for m in FORBIDDEN_BLOCKING_PROCESS_RE.finditer(code_only):
         line_no = code_only.count('\n', 0, m.start()) + 1
         sym = m.group(0).rstrip('(').strip()
@@ -466,11 +478,11 @@ def check_no_blocking_process_calls(rel_path, source):
     return errors
 
 
-def check_no_blocking_wait_calls(rel_path, source):
+def check_no_blocking_wait_calls(rel_path, source, *, _code_only=None):
     errors = []
     if rel_path in BLOCKING_WAIT_EXEMPT_PATHS:
         return errors
-    code_only = strip_comments_and_literals(source)
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
     for m in FORBIDDEN_BLOCKING_WAIT_RE.finditer(code_only):
         line_no = code_only.count('\n', 0, m.start()) + 1
         sym = m.group(0).rstrip('(').strip()
@@ -481,15 +493,16 @@ def check_no_blocking_wait_calls(rel_path, source):
     return errors
 
 
-def check_no_throwing_stdlib(rel_path, source):
+def check_no_throwing_stdlib(rel_path, source, *, _includes=None, _code_only=None):
     errors = []
-    for line_no, inc in iter_includes(source):
+    includes = iter_includes(source) if _includes is None else _includes
+    for line_no, inc in includes:
         if inc == 'regex':
             errors.append(
                 f'{rel_path}:{line_no}: forbidden throwing header <regex> under -fno-exceptions '
                 f'(AGENTS.md rule 1: throwing stdlib APIs abort under -fno-exceptions)'
             )
-    code_only = strip_comments_and_literals(source)
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
     for m in FORBIDDEN_THROWING_STDLIB_RE.finditer(code_only):
         line_no = code_only.count('\n', 0, m.start()) + 1
         errors.append(
@@ -513,6 +526,8 @@ def check_no_throwing_stdlib(rel_path, source):
 
 def check_no_bare_nolint(rel_path, source):
     errors = []
+    if 'NOLINT' not in source:
+        return errors
     for m in _CPP_COMMENT.finditer(source):
         comment = m.group(0)
         for nm in _BARE_NOLINT_RE.finditer(comment):
@@ -529,10 +544,16 @@ def check_duplicate_test_cases(test_sources):
     errors = []
     seen = {}
     for rel_path, source in test_sources:
+        if 'TEST_CASE' not in source:
+            continue
         cleaned = strip_comments(source)
+        line_no = 1
+        pos = 0
         for m in _TEST_CASE_RE.finditer(cleaned):
+            start = m.start()
+            line_no += cleaned.count('\n', pos, start)
+            pos = start
             name = ''.join(_STRING_PART_RE.findall(m.group(1)))
-            line_no = cleaned.count('\n', 0, m.start()) + 1
             loc = f'{rel_path}:{line_no}'
             if name in seen:
                 errors.append(
@@ -544,16 +565,19 @@ def check_duplicate_test_cases(test_sources):
 
 
 def check_source_file(rel_path, source):
+    cleaned = strip_comments(source)
+    includes = list(iter_includes(source, _cleaned=cleaned))
+    code_only = strip_comments_and_literals(source)
     errors = []
-    errors.extend(check_header_hygiene(rel_path, source))
-    errors.extend(check_single_threaded(rel_path, source))
-    errors.extend(check_no_blocking_process_calls(rel_path, source))
-    errors.extend(check_no_blocking_wait_calls(rel_path, source))
-    errors.extend(check_no_throwing_stdlib(rel_path, source))
+    errors.extend(check_header_hygiene(rel_path, source, _includes=includes))
+    errors.extend(check_single_threaded(rel_path, source, _includes=includes, _code_only=code_only))
+    errors.extend(check_no_blocking_process_calls(rel_path, source, _code_only=code_only))
+    errors.extend(check_no_blocking_wait_calls(rel_path, source, _code_only=code_only))
+    errors.extend(check_no_throwing_stdlib(rel_path, source, _includes=includes, _code_only=code_only))
     errors.extend(check_no_bare_nolint(rel_path, source))
-    errors.extend(check_source_layering(rel_path, source))
-    errors.extend(check_no_run_until(rel_path, source))
-    errors.extend(check_no_terminal_escapes(rel_path, source))
+    errors.extend(check_source_layering(rel_path, source, _includes=includes))
+    errors.extend(check_no_run_until(rel_path, source, _code_only=code_only))
+    errors.extend(check_no_terminal_escapes(rel_path, source, _cleaned=cleaned))
     return errors
 
 
