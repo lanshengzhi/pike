@@ -523,6 +523,134 @@ expect_fail(
     'bare "NOLINTNEXTLINE"',
 )
 
+# 13. God-file line-count ceiling on src/**/*.cpp
+expect_pass(
+    "src/**/*.cpp at 2000 lines passes",
+    rules.check_max_file_lines("src/session/SessionCoordinator.cpp", "int x = 0;\n" * 2000),
+)
+expect_pass(
+    "non-src/.cpp files are unaffected by implementation line ceiling",
+    rules.check_max_file_lines("tests/BigTest.cpp", "int x = 0;\n" * 2500)
+    + rules.check_max_file_lines("include/pike/session/Big.hpp", "int x = 0;\n" * 2500),
+)
+expect_fail(
+    "src/**/*.cpp exceeding 2000 lines fails",
+    rules.check_max_file_lines("src/session/GodFile.cpp", "int x = 0;\n" * 2001),
+    "exceeds maximum allowed 2000 lines",
+)
+
+# 14. No C assert() or <cassert>/<assert.h> in src/ or include/
+expect_pass(
+    "static_assert, custom assert helpers, comments, and literals pass",
+    rules.check_no_c_assert(
+        "src/support/Result.cpp",
+        'static_assert(sizeof(int) >= 4);\n'
+        'void check() { my_assert(true); obj.assert(1); ptr->assert(2); }\n'
+        '// assert(false) and #include <cassert>\n'
+        'const char* msg = "assert(false)";\n',
+    ),
+)
+expect_fail(
+    "rejects #include <cassert>",
+    rules.check_no_c_assert(
+        "src/session/PromptRun.cpp",
+        '#include <cassert>\n',
+    ),
+    "<cassert>",
+)
+expect_fail(
+    "rejects #include <assert.h>",
+    rules.check_no_c_assert(
+        "include/pike/support/Result.hpp",
+        '#include <assert.h>\n',
+    ),
+    "<assert.h>",
+)
+expect_fail(
+    "rejects bare assert(false)",
+    rules.check_no_c_assert(
+        "src/tools/ToolPipeline.cpp",
+        'void f(bool ok) { assert(ok); }\n',
+    ),
+    "forbidden bare assert() call",
+)
+
+# 15. README.md CLI --flag drift guard
+SAMPLE_README_CLI = """
+# pike
+
+## CLI reference
+
+| Command | Description |
+| --- | --- |
+| `pike -p, --print "prompt"` | Run prompt |
+| `--model <PATTERN>` | Select model |
+| `-h, --help` | Help |
+| `-v, --version` | Version |
+| `--` | End options |
+
+## Interactive TUI
+"""
+SAMPLE_CLI_SOURCES_OK = [
+    (
+        "src/app/main.cpp",
+        'app.AddOption("--model", "", "PATTERN", "Model", &m)\n'
+        '   .AddFlag("--print", "-p", "Print", &p);\n',
+    ),
+    (
+        "src/frontend/cli/CliApp.cpp",
+        'if (arg == "-h" || arg == "--help") {}\n'
+        'if (arg == "-v" || arg == "--version") {}\n',
+    ),
+    (
+        "src/frontend/cli/McpCommand.cpp",
+        'if (arg == "--project") {}\n',
+    ),
+]
+expect_pass(
+    "matching README CLI table and CLI sources pass (subcommand flags do not trigger false positives)",
+    rules.check_readme_cli_flags(SAMPLE_README_CLI, SAMPLE_CLI_SOURCES_OK),
+)
+expect_fail(
+    "ghost/stale CLI flag in README.md fails",
+    rules.check_readme_cli_flags(
+        SAMPLE_README_CLI.replace("| `--` | End options |", "| `--ghost-flag` | Stale |\n| `--` | End options |"),
+        SAMPLE_CLI_SOURCES_OK,
+    ),
+    'documented CLI flag "--ghost-flag"',
+)
+expect_fail(
+    "undocumented top-level CLI flag in main.cpp fails",
+    rules.check_readme_cli_flags(
+        SAMPLE_README_CLI,
+        [
+            (
+                "src/app/main.cpp",
+                'app.AddOption("--model", "", "PATTERN", "Model", &m)\n'
+                '   .AddFlag("--print", "-p", "Print", &p)\n'
+                '   .AddFlag("--undocumented-flag", "", "Oops", &u);\n',
+            ),
+            SAMPLE_CLI_SOURCES_OK[1],
+        ],
+    ),
+    'top-level CLI flag "--undocumented-flag"',
+)
+expect_fail(
+    "commented-out flag in main.cpp does not satisfy README.md",
+    rules.check_readme_cli_flags(
+        SAMPLE_README_CLI,
+        [
+            (
+                "src/app/main.cpp",
+                'app.AddOption("--model", "", "PATTERN", "Model", &m);\n'
+                '// .AddFlag("--print", "-p", "Print", &p);\n',
+            ),
+            SAMPLE_CLI_SOURCES_OK[1],
+        ],
+    ),
+    'documented CLI flag "--print"',
+)
+
 if failed:
     sys.exit(1)
 print("PASS: architecture rules tests")

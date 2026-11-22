@@ -60,6 +60,8 @@ jobs:
             ninja-build ccache lld libcurl4-openssl-dev clang-19 clang-tidy-19
       - name: Configure compile_commands.json
         run: cmake -S . -B build/clang -G Ninja -DCMAKE_BUILD_TYPE=Debug
+      - name: Check public header self-containment (Clang)
+        run: python3 scripts/check_headers.py -p build/clang
       - name: Run clang-tidy
         run: PIKE_CLANG_TIDY=clang-tidy-19 python3 scripts/check_tidy.py -p build/clang
 
@@ -119,6 +121,10 @@ jobs:
       - name: Verification loop
         # Flake sentinel: the full suite must pass three times in a row.
         run: ./scripts/check.sh && ./scripts/check.sh && ./scripts/check.sh
+
+      - name: Check public header self-containment (GCC)
+        if: matrix.compiler == 'gcc' && matrix.cache == 'warm' && matrix.build_type == 'Debug'
+        run: python3 scripts/check_headers.py -p build/dev
 
   sanitize:
     # ASan + UBSan leg of the verification loop: the same full suite, with every

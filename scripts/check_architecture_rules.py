@@ -421,6 +421,21 @@ FS_MIN_NONTHROWING_ARGS = {
 
 _BARE_NOLINT_RE = re.compile(r'\bNOLINT(?:NEXTLINE|BEGIN)?\b(?!\s*\([^)\n]+\))')
 
+MAX_IMPL_FILE_LINES = 2000
+
+FORBIDDEN_C_ASSERT_HEADERS = frozenset({'cassert', 'assert.h'})
+FORBIDDEN_C_ASSERT_RE = re.compile(r'(?<![.\w>])assert\s*\(')
+
+_CLI_LONG_FLAG_RE = re.compile(r'(?<![a-zA-Z0-9_-])--[a-z][a-z0-9-]*')
+_CLI_REGISTERED_FLAG_RE = re.compile(
+    r'\bAdd(?:Flag|FlagCallback|Option|MultiOption|OptionalOption)\s*\(\s*"(--[a-z][a-z0-9-]*)"'
+)
+_CLI_COMPARED_FLAG_RE = re.compile(r'==\s*"(--[a-z][a-z0-9-]*)"')
+TOP_LEVEL_CLI_PATHS = frozenset({
+    'src/app/main.cpp',
+    'src/frontend/cli/CliApp.cpp',
+})
+
 _TEST_CASE_RE = re.compile(
     r'\bTEST_CASE\s*\(((?:\s*"(?:\\.|[^"\\])*")+)\s*\)'
 )
@@ -539,6 +554,114 @@ def check_no_bare_nolint(rel_path, source):
     return errors
 
 
+def check_max_file_lines(rel_path, source, max_lines=MAX_IMPL_FILE_LINES):
+    """Enforce the implementation-file line-count ceiling on src/**/*.cpp."""
+    p = pathlib.PurePosixPath(rel_path)
+    if not (p.parts and p.parts[0] == 'src' and p.suffix == '.cpp'):
+        return []
+    line_count = len(source.splitlines())
+    if line_count > max_lines:
+        return [
+            f'{rel_path}: {line_count} lines exceeds maximum allowed {max_lines} lines '
+            f'for implementation files (split cohesive helpers into dedicated translation units)'
+        ]
+    return []
+
+
+def check_no_c_assert(rel_path, source, *, _includes=None, _code_only=None):
+    """Ban <cassert>/<assert.h> and bare assert() calls in src/ and include/."""
+    errors = []
+    includes = iter_includes(source) if _includes is None else _includes
+    for line_no, inc in includes:
+        if inc in FORBIDDEN_C_ASSERT_HEADERS:
+            errors.append(
+                f'{rel_path}:{line_no}: forbidden C assert header <{inc}> '
+                f'(High-SNR Diagnostics / -fno-exceptions: return pike::Fail / pike::Status instead of assert)'
+            )
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
+    for m in FORBIDDEN_C_ASSERT_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden bare assert() call '
+            f'(High-SNR Diagnostics / -fno-exceptions: assert() vanishes under -DNDEBUG or aborts '
+            f'without structured ErrorCode/frames; return pike::Fail instead)'
+        )
+    return errors
+
+
+def parse_readme_cli_flags(readme_text):
+    """Parse long CLI flags from the Markdown table under '## CLI reference' in README.md.
+
+    Returns a dict mapping flag -> line_no, or None if the section/table is missing.
+    """
+    lines = readme_text.splitlines()
+    section_start = None
+    for idx, line in enumerate(lines):
+        if line.strip() == '## CLI reference':
+            section_start = idx + 1
+            break
+    if section_start is None:
+        return None
+
+    in_table = False
+    found_header = False
+    flags = {}
+    for idx in range(section_start, len(lines)):
+        stripped = lines[idx].strip()
+        if stripped.startswith('## '):
+            break
+        if not stripped.startswith('|'):
+            if in_table:
+                break
+            continue
+        cells = [c.strip() for c in stripped.strip('|').split('|')]
+        if len(cells) < 2:
+            continue
+        if not found_header:
+            in_table = True
+            found_header = True
+            continue
+        if all(set(c) <= {'-', ':', ' '} for c in cells):
+            continue
+        for flag in _CLI_LONG_FLAG_RE.findall(cells[0]):
+            flags.setdefault(flag, idx + 1)
+
+    if not in_table:
+        return None
+    return flags
+
+
+def check_readme_cli_flags(readme_text, cli_sources):
+    """Ensure README.md's '## CLI reference' table stays in sync with CLI parsing code."""
+    errors = []
+    documented = parse_readme_cli_flags(readme_text)
+    if documented is None:
+        return ['README.md: missing "## CLI reference" Markdown table']
+
+    top_level_implemented = set()
+    all_implemented = set()
+    for rel_path, source in cli_sources:
+        cleaned = strip_comments(source)
+        found = set(_CLI_REGISTERED_FLAG_RE.findall(cleaned))
+        found.update(_CLI_COMPARED_FLAG_RE.findall(cleaned))
+        all_implemented.update(found)
+        if rel_path in TOP_LEVEL_CLI_PATHS:
+            top_level_implemented.update(found)
+
+    for flag in sorted(set(documented) - all_implemented):
+        line_no = documented[flag]
+        errors.append(
+            f'README.md:{line_no}: documented CLI flag "{flag}" is not parsed in CLI sources '
+            f'(remove stale flag from README.md or wire it in src/app/main.cpp)'
+        )
+    for flag in sorted(top_level_implemented - set(documented)):
+        errors.append(
+            f'README.md: top-level CLI flag "{flag}" is parsed in CLI sources '
+            f'but missing from "## CLI reference" table'
+        )
+    return errors
+
+
 def check_duplicate_test_cases(test_sources):
     """Detect duplicate doctest TEST_CASE names across tests/**/*.cpp."""
     errors = []
@@ -569,11 +692,13 @@ def check_source_file(rel_path, source):
     includes = list(iter_includes(source, _cleaned=cleaned))
     code_only = strip_comments_and_literals(source)
     errors = []
+    errors.extend(check_max_file_lines(rel_path, source))
     errors.extend(check_header_hygiene(rel_path, source, _includes=includes))
     errors.extend(check_single_threaded(rel_path, source, _includes=includes, _code_only=code_only))
     errors.extend(check_no_blocking_process_calls(rel_path, source, _code_only=code_only))
     errors.extend(check_no_blocking_wait_calls(rel_path, source, _code_only=code_only))
     errors.extend(check_no_throwing_stdlib(rel_path, source, _includes=includes, _code_only=code_only))
+    errors.extend(check_no_c_assert(rel_path, source, _includes=includes, _code_only=code_only))
     errors.extend(check_no_bare_nolint(rel_path, source))
     errors.extend(check_source_layering(rel_path, source, _includes=includes))
     errors.extend(check_no_run_until(rel_path, source, _code_only=code_only))
@@ -767,6 +892,7 @@ def main():
         for p in (ROOT / directory).rglob('*')
         if p.suffix in ('.cpp', '.hpp')
     )
+    cli_sources = []
     for path in source_paths:
         rel_path = path.relative_to(ROOT).as_posix()
         try:
@@ -775,6 +901,10 @@ def main():
             errors.append(f'{rel_path}: {exc}')
             continue
         errors.extend(check_source_file(rel_path, content))
+        if rel_path == 'src/app/main.cpp' or (
+            rel_path.startswith('src/frontend/cli/') and rel_path.endswith('.cpp')
+        ):
+            cli_sources.append((rel_path, content))
 
     cmake_path = ROOT / 'CMakeLists.txt'
     doc_path = ROOT / 'docs' / 'module-dependencies.md'
@@ -789,6 +919,7 @@ def main():
         p for p in (ROOT / 'AGENTS.md', ROOT / 'README.md', ROOT / 'GLOSSARY.md')
         if p.exists()
     ] + sorted((ROOT / 'docs').rglob('*.md'))
+    readme_text = None
     for md_path in markdown_paths:
         rel_md = md_path.relative_to(ROOT).as_posix()
         try:
@@ -796,7 +927,12 @@ def main():
         except (OSError, UnicodeError) as exc:
             errors.append(f'{rel_md}: {exc}')
             continue
+        if rel_md == 'README.md':
+            readme_text = md_text
         errors.extend(check_markdown_links(rel_md, md_text, ROOT))
+
+    if readme_text is not None:
+        errors.extend(check_readme_cli_flags(readme_text, cli_sources))
 
     test_paths = sorted(
         p for p in (ROOT / 'tests').rglob('*.cpp')
