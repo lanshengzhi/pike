@@ -133,21 +133,31 @@ struct SessionOpenSpec {
 // Handle to one Read Model subscription. Drain() returns the initial Base
 // snapshot followed by ordered Patches. When the bounded queue overflows,
 // overflowed() becomes true and Drain() returns one fresh Base snapshot
-// instead, so a recovering observer always converges. The coordinator must
-// outlive its subscriptions.
+// instead, so a recovering observer always converges. Destroying or resetting
+// the handle unsubscribes immediately (safe even if the coordinator has already
+// been destroyed).
 class ReadModelSubscription {
  public:
   ReadModelSubscription() = default;
+  ~ReadModelSubscription();
 
+  ReadModelSubscription(const ReadModelSubscription&) = delete;
+  ReadModelSubscription& operator=(const ReadModelSubscription&) = delete;
+  ReadModelSubscription(ReadModelSubscription&& other) noexcept;
+  ReadModelSubscription& operator=(ReadModelSubscription&& other) noexcept;
+
+  void Reset() noexcept;
   [[nodiscard]] std::vector<ReadModelEvent> Drain();
   [[nodiscard]] bool overflowed() const;
 
  private:
   friend class SessionCoordinator;
-  ReadModelSubscription(SessionCoordinator* owner, std::uint64_t id)
-      : owner_(owner), id_(id) {}
+  ReadModelSubscription(SessionCoordinator* owner, std::weak_ptr<bool> alive,
+                        std::uint64_t id) noexcept
+      : owner_(owner), alive_(std::move(alive)), id_(id) {}
 
   SessionCoordinator* owner_{nullptr};
+  std::weak_ptr<bool> alive_{};
   std::uint64_t id_{0};
 };
 

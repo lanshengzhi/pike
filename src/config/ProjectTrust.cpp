@@ -402,10 +402,10 @@ ResolvedProjectTrust ResolveProjectTrust(
         .path = store.path(),
         .message = entry_res.error().message,
     });
-  } else if (entry_res->has_value()) {
-    result.saved_decision = (*entry_res)->decision ? TrustDecision::kTrusted
-                                                   : TrustDecision::kUntrusted;
-    result.matched_trust_path = (*entry_res)->path;
+  } else if (const auto& saved = *entry_res; saved.has_value()) {
+    result.saved_decision =
+        saved->decision ? TrustDecision::kTrusted : TrustDecision::kUntrusted;
+    result.matched_trust_path = saved->path;
   }
 
   if (options.trust_override.has_value()) {

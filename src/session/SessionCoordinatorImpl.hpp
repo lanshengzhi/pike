@@ -24,6 +24,7 @@ struct SessionCoordinator::Impl {
     std::uint64_t notified_revision{0};
     std::vector<ReadModelEvent> pending{};
     bool overflowed{false};
+    bool unsubscribed{false};
     std::function<void(const ReadModelEvent&)> live{};
   };
 
@@ -108,6 +109,7 @@ struct SessionCoordinator::Impl {
 
   ReadModelSubscription Subscribe(
       std::size_t capacity, std::function<void(const ReadModelEvent&)> live);
+  void Unsubscribe(std::uint64_t id) noexcept;
   std::vector<ReadModelEvent> Drain(std::uint64_t id);
   bool Overflowed(std::uint64_t id) const;
 

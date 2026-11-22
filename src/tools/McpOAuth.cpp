@@ -1580,9 +1580,9 @@ McpOperation McpOAuthSession::StartOpen(
     }
   }
 
-  if (impl->credential.has_value() &&
-      IsCredentialExpired(*impl->credential, NowUnixMillis())) {
-    if (impl->credential->refresh_token.empty()) {
+  if (const auto& cred = impl->credential;
+      cred.has_value() && IsCredentialExpired(*cred, NowUnixMillis())) {
+    if (cred->refresh_token.empty()) {
       impl->credential.reset();
     } else {
       // Keep the session alive while the proactive refresh is in flight;

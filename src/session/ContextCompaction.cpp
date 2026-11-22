@@ -465,15 +465,17 @@ CompactionOp ContextCompaction::StartCompact(
     }
     return {};
   }
-  if (!plan->has_value()) {
+  auto& maybe_plan = *plan;
+  if (!maybe_plan.has_value()) {
     if (on_complete) {
       on_complete(std::optional<CompactionBoundaryRecord>{std::nullopt});
     }
     return {};
   }
+  CompactionPlan plan_value = std::move(*maybe_plan);
 
   if (request.summarizer) {
-    auto summary = request.summarizer(**plan);
+    auto summary = request.summarizer(plan_value);
     if (!summary.has_value()) {
       if (on_complete) {
         on_complete(std::unexpected(std::move(summary.error())));
@@ -481,8 +483,9 @@ CompactionOp ContextCompaction::StartCompact(
       return {};
     }
     if (on_complete) {
-      on_complete(FinalizeCompactionBoundary(
-          std::move(**plan), std::move(*summary), config_.max_summary_bytes));
+      on_complete(FinalizeCompactionBoundary(std::move(plan_value),
+                                             std::move(*summary),
+                                             config_.max_summary_bytes));
     }
     return {};
   }
@@ -496,7 +499,7 @@ CompactionOp ContextCompaction::StartCompact(
   };
 
   auto state = std::make_shared<CompactState>(CompactState{
-      .plan = std::move(**plan),
+      .plan = std::move(plan_value),
       .max_summary_bytes = config_.max_summary_bytes,
       .on_complete = std::move(on_complete),
   });

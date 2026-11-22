@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -152,8 +153,9 @@ TEST_CASE("MagpieGateway: discovers catalog and metadata over the reactor") {
   // gateway key redacted).
   std::ifstream hello_trace(trace_path);
   REQUIRE(hello_trace.good());
-  const std::string hello_content{std::istreambuf_iterator<char>(hello_trace),
-                                  {}};
+  std::ostringstream hello_buf;
+  hello_buf << hello_trace.rdbuf();
+  const std::string hello_content = hello_buf.str();
   CHECK(hello_content.find("/api/hello") != std::string::npos);
   CHECK(hello_content.find("magpie-test") == std::string::npos);
   CHECK(hello_content.find("<redacted>") != std::string::npos);
@@ -683,7 +685,9 @@ TEST_CASE("MagpieGateway: PIKE_TRACE records a replayable live exchange") {
 
   std::ifstream trace_file(trace_path);
   REQUIRE(trace_file.good());
-  const std::string trace_text{std::istreambuf_iterator<char>(trace_file), {}};
+  std::ostringstream trace_buf;
+  trace_buf << trace_file.rdbuf();
+  const std::string trace_text = trace_buf.str();
   CHECK(trace_text.find("sk-secret") == std::string::npos);
 
   pike::ai::MockAdapter mock{pike::ai::MockScript{.sse_replay = trace_text}};

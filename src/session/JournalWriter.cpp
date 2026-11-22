@@ -416,10 +416,14 @@ Result<std::string> JournalWriter::Append(std::string_view session_id,
   if (tracked == nullptr && impl_->persisted) {
     // Allow appending to an existing session on disk opened in another writer.
     auto found = FindSessionByExactId(session_id, {}, impl_->session_dir);
-    if (found.has_value() && found->has_value()) {
-      PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap, LoadSessionFile(**found));
-      PIKE_TRY(RegisterLoadedSession(snap.header, **found, snap.records, true));
-      tracked = impl_->FindTracked(session_id);
+    if (found.has_value()) {
+      if (const auto& found_path = *found; found_path.has_value()) {
+        PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap,
+                              LoadSessionFile(*found_path));
+        PIKE_TRY(RegisterLoadedSession(snap.header, *found_path, snap.records,
+                                       true));
+        tracked = impl_->FindTracked(session_id);
+      }
     }
   }
   if (tracked == nullptr) {
@@ -478,10 +482,14 @@ Status JournalWriter::SetActiveCursor(std::string_view session_id,
   Impl::TrackedSession* tracked = impl_->FindTracked(session_id);
   if (tracked == nullptr && impl_->persisted) {
     auto found = FindSessionByExactId(session_id, {}, impl_->session_dir);
-    if (found.has_value() && found->has_value()) {
-      PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap, LoadSessionFile(**found));
-      PIKE_TRY(RegisterLoadedSession(snap.header, **found, snap.records, true));
-      tracked = impl_->FindTracked(session_id);
+    if (found.has_value()) {
+      if (const auto& found_path = *found; found_path.has_value()) {
+        PIKE_ASSIGN_OR_RETURN(SessionSnapshot snap,
+                              LoadSessionFile(*found_path));
+        PIKE_TRY(RegisterLoadedSession(snap.header, *found_path, snap.records,
+                                       true));
+        tracked = impl_->FindTracked(session_id);
+      }
     }
   }
   if (tracked == nullptr) {
@@ -565,8 +573,10 @@ Result<SessionSnapshot> JournalWriter::LoadSession(
   }
 
   auto found = FindSessionByExactId(session_id_or_path, {}, impl_->session_dir);
-  if (found.has_value() && found->has_value()) {
-    return LoadSessionFile(**found);
+  if (found.has_value()) {
+    if (const auto& found_path = *found; found_path.has_value()) {
+      return LoadSessionFile(*found_path);
+    }
   }
 
   // Prefix match fallback inside session_dir.

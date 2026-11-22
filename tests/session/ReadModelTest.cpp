@@ -1218,3 +1218,54 @@ TEST_CASE(
         pike::session::kToolTailBytes);
   CHECK(state.active_tools[0].stdout_tail.ends_with("TAIL+END"));
 }
+
+TEST_CASE(
+    "ReadModelSubscription unsubscribes on destruction and survives "
+    "coordinator teardown") {
+  pike::EventLoop loop;
+  pike::tools::ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
+  pike::ai::MockScript script;
+  script.turns = {
+      pike::ai::MockTurn{
+          .events = {pike::ai::TextDelta{.text = "one"},
+                     pike::ai::StreamFinished{
+                         .reason = pike::ai::FinishReason::kStop}}},
+      pike::ai::MockTurn{
+          .events = {pike::ai::TextDelta{.text = "two"},
+                     pike::ai::StreamFinished{
+                         .reason = pike::ai::FinishReason::kStop}}},
+  };
+  pike::ai::MockAdapter adapter{std::move(script)};
+  pike::session::ConversationHistory history{"s-unsub"};
+
+  pike::session::ReadModelSubscription outliving;
+  {
+    pike::session::SessionCoordinator coordinator{
+        loop, adapter, pipeline, history, {.model = "mock-model"}};
+
+    int scoped_events = 0;
+    {
+      auto scoped = coordinator.Subscribe(
+          64, [&scoped_events](const pike::session::ReadModelEvent&) {
+            ++scoped_events;
+          });
+      CHECK(scoped_events == 1);  // Initial Base event.
+    }
+    // `scoped` is destroyed; subsequent runs must never invoke its callback.
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                            pike::session::SubmitPrompt{"hi"})
+                .has_value());
+    CHECK(scoped_events == 1);
+
+    // Move-assignment transfers ownership and unsubscribes cleanly.
+    outliving = coordinator.Subscribe(64);
+    REQUIRE(pike::test::SubmitPromptAndWait(
+                loop, coordinator, pike::session::SubmitPrompt{"again"})
+                .has_value());
+    CHECK(!outliving.Drain().empty());
+  }
+  // Coordinator is destroyed before `outliving`: Drain/overflowed/dtor are
+  // safe no-ops.
+  CHECK(outliving.Drain().empty());
+  CHECK(!outliving.overflowed());
+}

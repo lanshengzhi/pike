@@ -892,10 +892,10 @@ ToolOutcome ToolPipeline::Impl::ExecuteToolSearch(
     std::string_view ns_name;
     std::string_view ns_desc;
     std::string_view ns_instr;
-    if (entry->tool_namespace.has_value()) {
-      ns_name = entry->tool_namespace->name;
-      ns_desc = entry->tool_namespace->description;
-      ns_instr = entry->tool_namespace->instructions;
+    if (const auto& ns = entry->tool_namespace; ns.has_value()) {
+      ns_name = ns->name;
+      ns_desc = ns->description;
+      ns_instr = ns->instructions;
     }
     docs.push_back(detail::CreateToolSearchDocument(
         entry->schema.name, entry->schema.description,
@@ -1149,9 +1149,9 @@ Status ToolPipeline::RegisterTool(DynamicTool tool) {
   if (exposure != ToolExposure::kHidden && !impl_->selection.no_tools &&
       !impl_->IsExcludedBySelection(registered_name)) {
     bool should_activate = (exposure == ToolExposure::kDirect);
-    if (impl_->selection.cli_tools.has_value() &&
-        !impl_->selection.cli_tools->empty()) {
-      const auto& cli = *impl_->selection.cli_tools;
+    if (const auto& cli_tools = impl_->selection.cli_tools;
+        cli_tools.has_value() && !cli_tools->empty()) {
+      const auto& cli = *cli_tools;
       const bool all_modifiers = std::all_of(
           cli.begin(), cli.end(),
           [](const std::string& e) { return pike::config::IsToolModifier(e); });

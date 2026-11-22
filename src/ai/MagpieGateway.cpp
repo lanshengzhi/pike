@@ -14,11 +14,11 @@
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -284,7 +284,9 @@ Result<ResolvedGatewayEndpoint> ResolveGatewayEndpoint(
     if (!home.empty()) {
       std::ifstream file(home + "/magpie/settings.json");
       if (file) {
-        const std::string text{std::istreambuf_iterator<char>{file}, {}};
+        std::ostringstream buffer;
+        buffer << file.rdbuf();
+        const std::string text = buffer.str();
         SettingsWire settings;
         if (const auto ec = glz::read<kReadOpts>(settings, text); ec) {
           return Fail(ErrorCode::kParseError, "Invalid magpie settings.json: " +

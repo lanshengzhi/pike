@@ -585,19 +585,23 @@ pike::Result<std::string> FallbackGrep(const GrepParams& params,
   for (const std::string& file_path : files) {
     std::ifstream in(file_path, std::ios::binary);
     if (!in) continue;
+    std::vector<std::string> file_lines;
     std::string line;
-    std::uint64_t line_no = 0;
-    const std::string rel =
-        FormatGrepPath(file_path, search_path, is_directory);
     while (std::getline(in, line)) {
-      ++line_no;
       if (!line.empty() && line.back() == '\r') {
         line.pop_back();
       }
+      file_lines.push_back(std::move(line));
+      line.clear();
+    }
+    const std::string rel =
+        FormatGrepPath(file_path, search_path, is_directory);
+    std::vector<std::size_t> matched_indices;
+    for (std::size_t idx = 0; idx < file_lines.size(); ++idx) {
       const bool matched =
           params.ignore_case
-              ? (ToLowerCopy(line).find(needle) != std::string::npos)
-              : (line.find(needle) != std::string::npos);
+              ? (ToLowerCopy(file_lines[idx]).find(needle) != std::string::npos)
+              : (file_lines[idx].find(needle) != std::string::npos);
       if (!matched) {
         continue;
       }
@@ -606,12 +610,35 @@ pike::Result<std::string> FallbackGrep(const GrepParams& params,
         break;
       }
       ++match_count;
-      const LineTruncation trunc = TruncateLine(line);
-      if (trunc.was_truncated) {
-        lines_truncated = true;
+      matched_indices.push_back(idx);
+    }
+    if (!matched_indices.empty()) {
+      const std::size_t ctx = static_cast<std::size_t>(params.context);
+      std::vector<std::uint8_t> is_match_line(file_lines.size(), 0);
+      std::vector<std::uint8_t> emit_line(file_lines.size(), 0);
+      for (const std::size_t idx : matched_indices) {
+        is_match_line[idx] = 1;
+        const std::size_t start = idx > ctx ? idx - ctx : 0;
+        const std::size_t end = std::min(file_lines.size() - 1, idx + ctx);
+        for (std::size_t j = start; j <= end; ++j) {
+          emit_line[j] = 1;
+        }
       }
-      output_lines.push_back(rel + ":" + std::to_string(line_no) + ": " +
-                             trunc.text);
+      for (std::size_t idx = 0; idx < file_lines.size(); ++idx) {
+        if (emit_line[idx] == 0) {
+          continue;
+        }
+        const LineTruncation trunc = TruncateLine(file_lines[idx]);
+        if (trunc.was_truncated) {
+          lines_truncated = true;
+        }
+        const std::string line_num = std::to_string(idx + 1);
+        if (is_match_line[idx] != 0) {
+          output_lines.push_back(rel + ":" + line_num + ": " + trunc.text);
+        } else {
+          output_lines.push_back(rel + "-" + line_num + "- " + trunc.text);
+        }
+      }
     }
     if (match_limit_reached) {
       break;

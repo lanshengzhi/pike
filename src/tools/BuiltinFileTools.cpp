@@ -386,6 +386,7 @@ struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
       return;
     }
     finished = true;
+    search_cancels.clear();
     auto cb = std::move(on_done);
     if (cb) {
       cb();
@@ -414,8 +415,8 @@ struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
     }
     const ValidatedCall& call = *task->call;
     const ReadArgs& args = std::get<ReadArgs>(call.args);
-    if (task->error.has_value()) {
-      outcomes[task->outcome_index] = FailOutcome(call.request, *task->error);
+    if (const auto& err = task->error; err.has_value()) {
+      outcomes[task->outcome_index] = FailOutcome(call.request, *err);
     } else if (task->truncated) {
       outcomes[task->outcome_index] =
           FailOutcome(call.request,
@@ -539,16 +540,19 @@ void StartReadGroupSearchCall(std::shared_ptr<ReadGroupState>& state,
         state->CompleteOne();
       });
   if (!*done_flag) {
-    state->search_cancels.push_back([state, index, req = call.request,
-                                     done_flag,
+    std::weak_ptr<ReadGroupState> weak_state = state;
+    state->search_cancels.push_back([weak_state = std::move(weak_state), index,
+                                     req = call.request, done_flag,
                                      cancel = std::move(op.cancel)]() mutable {
       if (*done_flag) return;
       *done_flag = true;
       if (cancel) cancel();
-      state->outcomes[index] = FailOutcome(
-          req,
-          pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
-      state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
+      if (auto locked = weak_state.lock()) {
+        locked->outcomes[index] = FailOutcome(
+            req,
+            pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
+        locked->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
+      }
     });
   }
 }

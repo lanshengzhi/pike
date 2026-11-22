@@ -418,12 +418,14 @@ Result<ResolvedSessionPath> ResolveSessionPath(std::string_view arg,
 
   // Exact local match (header scan only).
   if (auto exact = FindSessionByExactId(arg, effective_cwd, session_dir);
-      exact.has_value() && exact->has_value()) {
-    return ResolvedSessionPath{
-        .kind = ResolvedSessionPath::Kind::kLocal,
-        .path = **exact,
-        .cwd = effective_cwd,
-    };
+      exact.has_value()) {
+    if (const auto& exact_path = *exact; exact_path.has_value()) {
+      return ResolvedSessionPath{
+          .kind = ResolvedSessionPath::Kind::kLocal,
+          .path = *exact_path,
+          .cwd = effective_cwd,
+      };
+    }
   }
 
   // Prefix match in local directory.

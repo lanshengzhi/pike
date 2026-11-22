@@ -299,9 +299,9 @@ TEST_CASE("PromptRun: a single-turn answer completes without tools") {
   CHECK(adapter.Requests().size() == 1);
   CHECK(LastAssistantText(history) == "plain answer");
   // UserPrompt + AssistantTurn (stopReason rides on the assistant entry).
-  REQUIRE(history.ActiveRecords().size() == 2);
-  const auto* assistant =
-      std::get_if<AssistantTurnRecord>(&history.ActiveRecords()[1]);
+  const auto records = history.ActiveRecords();
+  REQUIRE(records.size() == 2);
+  const auto* assistant = std::get_if<AssistantTurnRecord>(&records[1]);
   REQUIRE(assistant != nullptr);
   CHECK(assistant->stop_reason == "stop");
 }

@@ -384,11 +384,11 @@ ToolPipeline::Impl::BuildCodemodeCallableTools() const {
         .parameters_json = entry->schema.parameters_json,
         .has_output_schema = entry->output_schema_json.has_value(),
     };
-    if (entry->tool_namespace.has_value()) {
-      desc.namespace_name = entry->tool_namespace->name;
-      desc.namespace_description = entry->tool_namespace->description;
-      desc.namespace_instructions = entry->tool_namespace->instructions;
-      desc.namespace_aliases = entry->tool_namespace->aliases;
+    if (const auto& ns = entry->tool_namespace; ns.has_value()) {
+      desc.namespace_name = ns->name;
+      desc.namespace_description = ns->description;
+      desc.namespace_instructions = ns->instructions;
+      desc.namespace_aliases = ns->aliases;
     }
     out.push_back(std::move(desc));
   }

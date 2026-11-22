@@ -595,17 +595,24 @@ void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
     Notify(next);
   }
   notifying = false;
+  std::erase_if(subscribers, [](const std::unique_ptr<Subscriber>& sub) {
+    return sub->unsubscribed;
+  });
 }
 
 void SessionCoordinator::Impl::Notify(const ReadModelPatch& patch) {
   for (std::size_t i = 0; i < subscribers.size(); ++i) {
     Subscriber* subscriber = subscribers[i].get();
-    if (patch.revision <= subscriber->notified_revision) {
+    if (subscriber->unsubscribed ||
+        patch.revision <= subscriber->notified_revision) {
       continue;
     }
     subscriber->notified_revision = patch.revision;
     if (subscriber->live) {
       subscriber->live(ReadModelEvent{patch});
+      if (subscriber->unsubscribed) {
+        continue;
+      }
     }
     if (subscriber->overflowed) {
       continue;
@@ -1649,7 +1656,22 @@ ReadModelSubscription SessionCoordinator::Impl::Subscribe(
   if (registered.live) {
     registered.live(initial);
   }
-  return ReadModelSubscription{this_owner, id};
+  return ReadModelSubscription{this_owner, alive, id};
+}
+
+void SessionCoordinator::Impl::Unsubscribe(std::uint64_t id) noexcept {
+  for (auto it = subscribers.begin(); it != subscribers.end(); ++it) {
+    if ((*it)->id != id) {
+      continue;
+    }
+    (*it)->unsubscribed = true;
+    (*it)->live = {};
+    (*it)->pending.clear();
+    if (!notifying) {
+      subscribers.erase(it);
+    }
+    return;
+  }
 }
 
 std::vector<ReadModelEvent> SessionCoordinator::Impl::Drain(std::uint64_t id) {
@@ -1884,8 +1906,44 @@ ReadModelSubscription SessionCoordinator::Subscribe(
   return impl_->Subscribe(queue_capacity, std::move(live));
 }
 
+ReadModelSubscription::~ReadModelSubscription() { Reset(); }
+
+ReadModelSubscription::ReadModelSubscription(
+    ReadModelSubscription&& other) noexcept
+    : owner_(std::exchange(other.owner_, nullptr)),
+      alive_(std::move(other.alive_)),
+      id_(std::exchange(other.id_, 0)) {}
+
+ReadModelSubscription& ReadModelSubscription::operator=(
+    ReadModelSubscription&& other) noexcept {
+  if (this != &other) {
+    Reset();
+    owner_ = std::exchange(other.owner_, nullptr);
+    alive_ = std::move(other.alive_);
+    id_ = std::exchange(other.id_, 0);
+  }
+  return *this;
+}
+
+void ReadModelSubscription::Reset() noexcept {
+  if (owner_ != nullptr) {
+    if (const auto live_flag = alive_.lock(); live_flag && *live_flag) {
+      owner_->impl_->Unsubscribe(id_);
+    }
+  }
+  owner_ = nullptr;
+  alive_.reset();
+  id_ = 0;
+}
+
 std::vector<ReadModelEvent> ReadModelSubscription::Drain() {
   if (owner_ == nullptr) {
+    return {};
+  }
+  const auto live_flag = alive_.lock();
+  if (!live_flag || !*live_flag) {
+    owner_ = nullptr;
+    id_ = 0;
     return {};
   }
   return owner_->impl_->Drain(id_);
@@ -1893,6 +1951,10 @@ std::vector<ReadModelEvent> ReadModelSubscription::Drain() {
 
 bool ReadModelSubscription::overflowed() const {
   if (owner_ == nullptr) {
+    return false;
+  }
+  const auto live_flag = alive_.lock();
+  if (!live_flag || !*live_flag) {
     return false;
   }
   return owner_->impl_->Overflowed(id_);
