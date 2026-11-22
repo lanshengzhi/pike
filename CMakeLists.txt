@@ -249,12 +249,14 @@ add_library(pike_frontend_tui STATIC
   src/frontend/tui/DifferentialRenderer.cpp
   src/frontend/tui/InlineImage.cpp
   src/frontend/tui/InputHistory.cpp
+  src/frontend/tui/KeepAwake.cpp
   src/frontend/tui/Keybindings.cpp
   src/frontend/tui/MarkdownRenderer.cpp
   src/frontend/tui/OverlayController.cpp
   src/frontend/tui/PromptEditor.cpp
   src/frontend/tui/TerminalCapabilities.cpp
   src/frontend/tui/TerminalInput.cpp
+  src/frontend/tui/TerminalSanitize.cpp
   src/frontend/tui/TerminalSession.cpp
   src/frontend/tui/TextLayout.cpp
   src/frontend/tui/Theme.cpp
@@ -337,10 +339,12 @@ add_executable(pike_tests
   tests/session/QueueCompactionIntegrationTest.cpp
   tests/cli/SessionResumeE2ETest.cpp
   tests/tui/TerminalInputTest.cpp
+  tests/tui/TerminalSanitizeTest.cpp
   tests/tui/PromptEditorTest.cpp
   tests/tui/InputHistoryTest.cpp
   tests/tui/CompletionTest.cpp
   tests/tui/DifferentialRendererTest.cpp
+  tests/tui/KeepAwakeAndNotifyTest.cpp
   tests/tui/ThemeAndKeybindingsTest.cpp
   tests/tui/TuiControllerTest.cpp
   tests/tui/TuiE2ETest.cpp

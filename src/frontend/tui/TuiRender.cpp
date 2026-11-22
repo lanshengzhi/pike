@@ -1,5 +1,6 @@
 #include "TuiController.hpp"
 
+#include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 
 #include <algorithm>
@@ -96,21 +97,24 @@ void TuiController::AppendStreamingDock(std::vector<std::string>& dock,
   for (std::size_t i = 0; i < max_cards; ++i) {
     const pike::session::ActiveToolExecution& tool =
         base_.active_tools[base_.active_tools.size() - 1 - i];
+    const std::string safe_name = SanitizeUntrustedOneLine(tool.tool_name);
     dock.push_back(
         theme_.Fg(ThemeToken::kBorderAccent, "│ ") +
-        theme_.Bold(theme_.Fg(ThemeToken::kWarning, "tool " + tool.tool_name)) +
+        theme_.Bold(theme_.Fg(ThemeToken::kWarning, "tool " + safe_name)) +
         theme_.Dim(tool.running ? " [running]" : " [done]"));
     if (!tool.arguments_json.empty()) {
-      dock.push_back(
-          theme_.Fg(ThemeToken::kBorderAccent, "│ ") +
-          theme_.Dim("  " + TruncateToWidth(OneLine(tool.arguments_json),
-                                            std::max(1, width - 5))));
+      const std::string safe_args =
+          SanitizeUntrustedOneLine(tool.arguments_json);
+      dock.push_back(theme_.Fg(ThemeToken::kBorderAccent, "│ ") +
+                     theme_.Dim("  " + TruncateToWidth(
+                                           safe_args, std::max(1, width - 5))));
     }
     const std::string& stream =
         !tool.stdout_tail.empty() ? tool.stdout_tail : tool.stderr_tail;
     if (!stream.empty()) {
+      const std::string safe_stream = SanitizeUntrustedOutput(stream);
       const auto wrapped =
-          WrapAnsiText(theme_.Dim(stream), std::max(1, width - 4));
+          WrapAnsiText(theme_.Dim(safe_stream), std::max(1, width - 4));
       const std::size_t keep = std::min<std::size_t>(2, wrapped.size());
       for (std::size_t k = wrapped.size() - keep; k < wrapped.size(); ++k) {
         dock.push_back(theme_.Fg(ThemeToken::kBorderAccent, "│ ") + wrapped[k]);

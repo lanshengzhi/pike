@@ -51,4 +51,11 @@ using EnvLookup = std::function<std::optional<std::string>(std::string_view)>;
                                            int out_fd,
                                            EnvLookup env_lookup = {});
 
+// Builds the terminal completion notification sequence (`\x07`, OSC 9, or
+// tmux DCS-wrapped OSC 9), or an empty string when notifications are disabled
+// (non-TTY, `TERM=dumb`, or `PIKE_NOTIFY=off`). Honors `PIKE_NOTIFY` (`auto`,
+// `bel`, `osc9`, `off`).
+[[nodiscard]] std::string FormatCompletionNotification(
+    bool is_tty, EnvLookup env_lookup = {});
+
 }  // namespace pike::tui

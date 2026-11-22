@@ -1,5 +1,6 @@
 #include "TranscriptView.hpp"
 
+#include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/ImageUtils.hpp"
@@ -281,8 +282,9 @@ std::vector<std::string> RenderToolRecord(
   const ThemeToken border_tok =
       value.success ? ThemeToken::kBorderMuted : ThemeToken::kError;
   const std::string bar = theme.Fg(border_tok, "│ ");
+  const std::string safe_tool_name = SanitizeUntrustedOneLine(value.tool_name);
   std::string header =
-      theme.Bold(theme.Fg(ThemeToken::kToolTitle, "tool> " + value.tool_name)) +
+      theme.Bold(theme.Fg(ThemeToken::kToolTitle, "tool> " + safe_tool_name)) +
       " " +
       theme.Fg(value.success ? ThemeToken::kSuccess : ThemeToken::kError,
                value.success ? "[ok]" : "[failed]");
@@ -292,15 +294,17 @@ std::vector<std::string> RenderToolRecord(
   out.push_back(bar + TruncateToWidth(header, std::max(1, width - 2)));
 
   if (!value.arguments_json.empty()) {
+    const std::string safe_args =
+        SanitizeUntrustedOneLine(value.arguments_json);
     const std::string args =
-        "  " +
-        TruncateToWidth(OneLine(value.arguments_json), std::max(1, width - 4));
+        "  " + TruncateToWidth(safe_args, std::max(1, width - 4));
     out.push_back(bar + theme.Fg(ThemeToken::kMuted, args));
   }
   if (!value.content.empty()) {
     const int body_w = std::max(1, width - 2);
+    const std::string safe_content = SanitizeUntrustedOutput(value.content);
     for (const std::string& raw :
-         SelectToolDisplayLines(value.content, options.expand_tools, theme)) {
+         SelectToolDisplayLines(safe_content, options.expand_tools, theme)) {
       ThemeToken tok = ThemeToken::kToolOutput;
       if (value.tool_name == "edit" && raw.starts_with('+')) {
         tok = ThemeToken::kToolDiffAdded;
@@ -327,20 +331,22 @@ std::vector<std::string> RenderUserBashRecord(
     const pike::session::UserBashRecord& value, int width, const Theme& theme,
     const TranscriptRenderOptions& options) {
   std::vector<std::string> out;
+  const std::string safe_command = SanitizeUntrustedOneLine(value.command);
   std::string hdr = theme.Bold(theme.Fg(value.success ? ThemeToken::kBashMode
                                                       : ThemeToken::kError,
                                         "shell> ")) +
-                    OneLine(value.command) + "  " +
+                    safe_command + "  " +
                     theme.Dim("[exit " + std::to_string(value.exit_code) + "]");
   if (value.exclude_from_context) {
     hdr += " " + theme.Fg(ThemeToken::kMuted, "[excluded from context]");
   }
   out.push_back(TruncateToWidth(hdr, width));
   if (!value.output.empty()) {
+    const std::string safe_output = SanitizeUntrustedOutput(value.output);
     const std::string body =
         options.expand_tools
-            ? value.output
-            : TailBytes(value.output, kCollapsedToolPreviewBytes);
+            ? safe_output
+            : TailBytes(safe_output, kCollapsedToolPreviewBytes);
     for (const std::string& wline : WrapAnsiText(
              theme.Fg(ThemeToken::kMuted, body), std::max(1, width - 2))) {
       out.push_back("  " + wline);

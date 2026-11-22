@@ -1,6 +1,7 @@
 #include "pike/tui/TuiApp.hpp"
 
 #include "DifferentialRenderer.hpp"
+#include "KeepAwake.hpp"
 #include "TerminalCapabilities.hpp"
 #include "TerminalHost.hpp"
 #include "TerminalSession.hpp"
@@ -159,6 +160,7 @@ class PosixTerminalHost final : public detail::TerminalHost {
       : loop_(loop),
         raw_terminal_(raw_terminal),
         renderer_(renderer),
+        keep_awake_(loop, MakeKeepAwakeConfig()),
         lifetime_op_(lifetime_op) {}
 
   pike::Status CopyToClipboard(std::string_view text,
@@ -255,16 +257,40 @@ class PosixTerminalHost final : public detail::TerminalHost {
     return updated;
   }
 
+  void SetKeepAwake(bool active) override {
+    if (active) {
+      keep_awake_.Acquire();
+    } else {
+      keep_awake_.Release();
+    }
+  }
+
+  void NotifyTurnComplete() override {
+    const std::string notify =
+        FormatCompletionNotification(::isatty(STDOUT_FILENO) == 1);
+    if (!notify.empty()) {
+      renderer_.WriteRaw(notify);
+    }
+  }
+
   void RequestExit(int /*code*/) override {
+    keep_awake_.Release();
     if (lifetime_op_ != 0) {
       loop_.Complete(lifetime_op_);
     }
   }
 
  private:
+  static KeepAwakeConfig MakeKeepAwakeConfig() {
+    KeepAwakeConfig cfg;
+    cfg.is_tty = (::isatty(STDOUT_FILENO) == 1);
+    return cfg;
+  }
+
   pike::EventLoop& loop_;
   RawTerminal& raw_terminal_;
   DifferentialRenderer& renderer_;
+  KeepAwake keep_awake_;
   pike::OpId lifetime_op_{0};
 };
 

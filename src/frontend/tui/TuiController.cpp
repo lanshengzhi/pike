@@ -157,6 +157,7 @@ void TuiController::Start() {
 
 void TuiController::Stop() {
   *alive_ = false;
+  host_.SetKeepAwake(false);
   subscription_ = {};
   renderer_.Finish(base_.persisted ? base_.session_id : std::string_view{});
 }
@@ -263,6 +264,7 @@ void TuiController::HandleRecordAppended(
 
 void TuiController::HandleRunFinished(
     const pike::session::RunFinished& payload) {
+  host_.SetKeepAwake(false);
   interrupt_retries_ = 0;
   switch (payload.outcome) {
     case pike::session::RunOutcome::kCompleted:
@@ -284,10 +286,14 @@ void TuiController::HandleRunFinished(
       });
       break;
   }
+  if (!exit_requested_) {
+    host_.NotifyTurnComplete();
+  }
 }
 
 void TuiController::HandleSessionReplaced(
     const pike::session::SessionReplaced& payload) {
+  host_.SetKeepAwake(false);
   pending_prompt_.clear();
   interrupt_retries_ = 0;
   transcript_.ClearNotices();
@@ -313,6 +319,7 @@ void TuiController::HandleSessionReplaced(
 void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
   if (const auto* base = std::get_if<pike::session::ReadModelBase>(&event)) {
     base_ = *base;
+    host_.SetKeepAwake(base_.status == pike::session::SessionStatus::kRunning);
     Render();
     return;
   }
@@ -360,6 +367,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           interrupt_retries_ = 0;
           pending_prompt_ = payload.prompt;
           status_message_ = "running";
+          host_.SetKeepAwake(true);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::InterruptRequested>) {
           status_message_ = "stopping";
@@ -402,6 +410,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             }
           }
         } else if constexpr (std::is_same_v<T, pike::session::SessionClosed>) {
+          host_.SetKeepAwake(false);
           status_message_ = "session closed";
         } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
           status_message_ = "tool " + payload.tool.tool_name + " running";
@@ -838,6 +847,7 @@ void TuiController::RequestExit(int code) {
   if (exit_requested_) return;
   exit_requested_ = true;
   exit_code_ = code;
+  host_.SetKeepAwake(false);
   host_.RequestExit(code);
 }
 

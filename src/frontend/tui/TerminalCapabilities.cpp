@@ -177,6 +177,20 @@ void DetectBaseCapabilities(const EnvLookup& env_lookup,
   }
 }
 
+bool TerminalSupportsOsc9(const EnvLookup& env_lookup) {
+  // Kitty consumes unsupported OSC 9 including its BEL terminator, so detect
+  // OSC 9 support positively instead of assuming every modern terminal has it.
+  const std::string term_program = ReadEnvLower(env_lookup, "TERM_PROGRAM");
+  if (term_program == "iterm.app" || term_program == "ghostty" ||
+      term_program == "wezterm" || term_program == "warpterminal") {
+    return true;
+  }
+  return HasNonEmptyEnv(env_lookup, "GHOSTTY_RESOURCES_DIR") ||
+         HasNonEmptyEnv(env_lookup, "GHOSTTY_BIN_DIR") ||
+         HasNonEmptyEnv(env_lookup, "WEZTERM_EXECUTABLE") ||
+         HasNonEmptyEnv(env_lookup, "WEZTERM_PANE");
+}
+
 }  // namespace
 
 TerminalCapabilities DetectTerminalCapabilities(
@@ -287,6 +301,38 @@ pike::Status CopyToClipboard(std::string_view text,
     WriteAll(out_fd, seq);
   }
   return pike::Ok();
+}
+
+std::string FormatCompletionNotification(bool is_tty, EnvLookup env_lookup) {
+  if (!is_tty) {
+    return {};
+  }
+  if (ReadEnvLower(env_lookup, "TERM") == "dumb") {
+    return {};
+  }
+  const std::string configured = ReadEnvLower(env_lookup, "PIKE_NOTIFY");
+  if (configured == "off") {
+    return {};
+  }
+
+  constexpr std::string_view kBel = "\x07";
+  constexpr std::string_view kOsc9 = "\x1b]9;pike: ready\x07";
+  // In tmux DCS passthrough, the inner leading ESC is doubled.
+  constexpr std::string_view kTmuxOsc9 =
+      "\x1bPtmux;\x1b\x1b]9;pike: ready\x07\x1b\\";
+  const bool in_tmux = HasNonEmptyEnv(env_lookup, "TMUX");
+
+  if (configured == "bel") {
+    return std::string{kBel};
+  }
+  if (configured == "osc9") {
+    return std::string{in_tmux ? kTmuxOsc9 : kOsc9};
+  }
+  // Auto mode: tmux may drop DCS passthrough, so use BEL under tmux.
+  if (in_tmux) {
+    return std::string{kBel};
+  }
+  return std::string{TerminalSupportsOsc9(env_lookup) ? kOsc9 : kBel};
 }
 
 }  // namespace pike::tui

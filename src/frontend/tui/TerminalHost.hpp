@@ -9,7 +9,8 @@
 namespace pike::tui::detail {
 
 // Narrow port isolating headless TuiController from POSIX terminal and
-// subprocess operations (clipboard, external editor, and event-loop exit).
+// subprocess operations (clipboard, external editor, keep-awake, completion
+// notifications, and event-loop exit).
 class TerminalHost {
  public:
   virtual ~TerminalHost() = default;
@@ -19,6 +20,10 @@ class TerminalHost {
 
   [[nodiscard]] virtual pike::Result<std::string> EditExternally(
       std::string_view editor_cmd, std::string_view initial_text) = 0;
+
+  virtual void SetKeepAwake(bool active) = 0;
+
+  virtual void NotifyTurnComplete() = 0;
 
   virtual void RequestExit(int code) = 0;
 };

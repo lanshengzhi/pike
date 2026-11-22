@@ -9,6 +9,7 @@
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/tui/TuiApp.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -99,6 +100,9 @@ class FakeTerminalHost final : public TerminalHost {
   std::string external_editor_initial{};
   pike::Result<std::string> external_editor_result{
       std::string{"edited prompt"}};
+  std::vector<bool> keep_awake_calls{};
+  bool keep_awake_active{false};
+  int notify_turn_complete_count{0};
   std::optional<int> exit_code{};
 
   pike::Status CopyToClipboard(std::string_view text,
@@ -113,6 +117,13 @@ class FakeTerminalHost final : public TerminalHost {
     external_editor_initial = std::string{initial_text};
     return external_editor_result;
   }
+
+  void SetKeepAwake(bool active) override {
+    keep_awake_active = active;
+    keep_awake_calls.push_back(active);
+  }
+
+  void NotifyTurnComplete() override { ++notify_turn_complete_count; }
 
   void RequestExit(int code) override { exit_code = code; }
 };
@@ -359,4 +370,120 @@ TEST_CASE(
   // interrupt retry timer safely).
   PressKey(ctrl, Key::kEscape);
   ctrl.Stop();
+}
+
+TEST_CASE(
+    "TuiController: drives TerminalHost SetKeepAwake and NotifyTurnComplete "
+    "across turn lifecycle") {
+  using namespace std::chrono_literals;
+
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+
+  const std::string sse_dir = dir.Path() + "/sse";
+  std::filesystem::create_directories(sse_dir);
+  // Turn 0 completes immediately.
+  const std::string turn0 =
+      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n"
+      "data: [DONE]\n\n";
+  // Turn 1 invokes a slow bash tool so we can observe active keep-awake and
+  // test abort via Esc.
+  const std::string turn1 =
+      "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
+      "\"function\":{\"name\":\"bash\","
+      "\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}]},"
+      "\"finish_reason\":null}]}\n\n"
+      "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+      "\"tool_calls\"}]}\n\n"
+      "data: [DONE]\n\n";
+  REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+  REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn1));
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+
+  TuiOptions opts;
+  opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "dark";
+
+  auto runtime = FrontendRuntime::Open(opts.runtime);
+  REQUIRE(runtime.has_value());
+  if (!runtime.has_value()) {
+    return;
+  }
+
+  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                [](std::string_view) {});
+  renderer.SetSize(100, 24);
+  FakeTerminalHost host;
+  TuiController ctrl{**runtime, renderer, host, opts};
+  ctrl.Start();
+  CHECK_FALSE(host.keep_awake_active);
+  CHECK(host.notify_turn_complete_count == 0);
+
+  // 1. Completed turn: SetKeepAwake(true) -> SetKeepAwake(false) + notify.
+  host.keep_awake_calls.clear();
+  TypeText(ctrl, "quick turn");
+  PressKey(ctrl, Key::kEnter);
+  CHECK(ctrl.State().status == pike::session::SessionStatus::kIdle);
+  CHECK_FALSE(host.keep_awake_active);
+  CHECK(host.notify_turn_complete_count == 1);
+  REQUIRE(host.keep_awake_calls.size() >= 2);
+  CHECK(host.keep_awake_calls.front() == true);
+  CHECK(host.keep_awake_calls.back() == false);
+
+  // 2. Running turn -> abort via Esc: SetKeepAwake(true) while running, then
+  // SetKeepAwake(false) + notify when abort finishes.
+  host.keep_awake_calls.clear();
+  TypeText(ctrl, "slow turn");
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.State().status == pike::session::SessionStatus::kRunning);
+  CHECK(host.keep_awake_active);
+  CHECK(host.notify_turn_complete_count == 1);
+
+  PressKey(ctrl, Key::kEscape);
+  const auto deadline = pike::EventLoop::Now() + 2s;
+  while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
+         pike::EventLoop::Now() < deadline) {
+    const pike::OpId tick = (*runtime)->Loop().CreateOp();
+    (void)(*runtime)->Loop().ScheduleTimerAfter(
+        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+    (void)(*runtime)->Loop().RunUntil(tick, deadline);
+  }
+  REQUIRE(ctrl.State().status == pike::session::SessionStatus::kIdle);
+  CHECK_FALSE(host.keep_awake_active);
+  CHECK(host.notify_turn_complete_count == 2);
+  REQUIRE(host.keep_awake_calls.size() >= 2);
+  CHECK(host.keep_awake_calls.front() == true);
+  CHECK(host.keep_awake_calls.back() == false);
+
+  // 3. Session replacement (/new) invokes SetKeepAwake(false) without notify.
+  host.keep_awake_calls.clear();
+  TypeText(ctrl, "/new");
+  PressKey(ctrl, Key::kEnter);
+  CHECK_FALSE(host.keep_awake_active);
+  CHECK(host.notify_turn_complete_count == 2);
+  REQUIRE(!host.keep_awake_calls.empty());
+  CHECK(host.keep_awake_calls.back() == false);
+
+  // 4. Stop() always releases keep-awake.
+  host.keep_awake_calls.clear();
+  host.keep_awake_active = true;
+  ctrl.Stop();
+  CHECK_FALSE(host.keep_awake_active);
+  REQUIRE(!host.keep_awake_calls.empty());
+  CHECK(host.keep_awake_calls.back() == false);
+  CHECK(host.notify_turn_complete_count == 2);
 }
