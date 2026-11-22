@@ -6,9 +6,11 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -28,8 +30,8 @@ class TempDir {
   }
   ~TempDir() {
     if (!path_.empty()) {
-      const std::string command = "rm -rf '" + path_ + "'";
-      (void)std::system(command.c_str());
+      std::error_code ec;
+      std::filesystem::remove_all(path_, ec);
     }
   }
   TempDir(const TempDir&) = delete;

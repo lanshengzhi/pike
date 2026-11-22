@@ -3,10 +3,12 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <filesystem>
 #include <pty.h>
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
+#include <system_error>
 #include <termios.h>
 #include <unistd.h>
 #include <vector>
@@ -111,8 +113,8 @@ inline RunResult RunPikeWithStreams(const std::vector<std::string>& args,
 
   const pid_t pid = ::fork();
   if (pid == 0) {
-    if (!options.cwd.empty()) {
-      ::chdir(options.cwd.c_str());
+    if (!options.cwd.empty() && ::chdir(options.cwd.c_str()) != 0) {
+      ::_exit(127);
     }
     ::dup2(options.stdin_tty ? stdin_slave : in_pipe[0], STDIN_FILENO);
     ::dup2(options.stdout_tty ? stdout_slave : out_pipe[1], STDOUT_FILENO);
@@ -205,8 +207,8 @@ inline RunResult RunPikeWithStreams(const std::vector<std::string>& args,
     stdin_master = -1;
   }
   if (!auto_session_dir.empty()) {
-    const std::string cmd = "rm -rf '" + auto_session_dir + "'";
-    (void)std::system(cmd.c_str());
+    std::error_code ec;
+    std::filesystem::remove_all(auto_session_dir, ec);
   }
   return result;
 }

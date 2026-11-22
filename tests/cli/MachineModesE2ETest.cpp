@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
+#include <system_error>
 #include <unistd.h>
 #include <vector>
 
@@ -35,8 +36,8 @@ class TempDir {
   }
   ~TempDir() {
     if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      (void)std::system(cmd.c_str());
+      std::error_code ec;
+      std::filesystem::remove_all(path_, ec);
     }
   }
   TempDir(const TempDir&) = delete;
@@ -210,8 +211,8 @@ class RpcPipeClient {
       return false;
     }
     if (child == 0) {
-      if (!cwd.empty()) {
-        (void)::chdir(cwd.c_str());
+      if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
+        ::_exit(127);
       }
       ::dup2(in_p[0], STDIN_FILENO);
       ::dup2(out_p[1], STDOUT_FILENO);

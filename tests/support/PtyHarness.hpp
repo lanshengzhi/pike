@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <optional>
 #include <poll.h>
 #include <pty.h>
@@ -13,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
+#include <system_error>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -55,8 +57,8 @@ class PtyProcess {
       return std::nullopt;
     }
     if (pid == 0) {
-      if (!cwd.empty()) {
-        (void)::chdir(cwd.c_str());
+      if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
+        ::_exit(127);
       }
       std::vector<std::string> argv_storage;
       argv_storage.push_back(PIKE_E2E_PIKE_BIN);
@@ -276,8 +278,8 @@ class PtyProcess {
     if (session_dir_.empty()) {
       return;
     }
-    const std::string cmd = "rm -rf '" + session_dir_ + "'";
-    (void)std::system(cmd.c_str());
+    std::error_code ec;
+    std::filesystem::remove_all(session_dir_, ec);
     session_dir_.clear();
   }
 

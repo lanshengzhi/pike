@@ -1035,7 +1035,8 @@ void TuiApp::OpenExternalEditor() {
       return;
     }
     const std::string& content = editor_.text();
-    (void)std::fwrite(content.data(), 1, content.size(), f);
+    [[maybe_unused]] const std::size_t written =
+        std::fwrite(content.data(), 1, content.size(), f);
     std::fclose(f);
   }
 
