@@ -164,7 +164,11 @@ target_link_libraries(pike_tools
 add_library(pike_session STATIC
   src/session/ConversationRecord.cpp
   src/session/ConversationHistory.cpp
+  src/session/JournalParser.cpp
+  src/session/JournalSerializer.cpp
   src/session/JournalWriter.cpp
+  src/session/SessionDirectory.cpp
+  src/session/SessionHtmlExport.cpp
   src/session/ContextWindow.cpp
   src/session/ContextCompiler.cpp
   src/session/ContextCompaction.cpp
