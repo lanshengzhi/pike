@@ -245,6 +245,9 @@ add_library(pike_frontend_tui STATIC
   src/frontend/tui/Theme.cpp
   src/frontend/tui/TranscriptView.cpp
   src/frontend/tui/TuiApp.cpp
+  src/frontend/tui/TuiCommands.cpp
+  src/frontend/tui/TuiOverlays.cpp
+  src/frontend/tui/TuiRender.cpp
 )
 target_include_directories(pike_frontend_tui
   PUBLIC
