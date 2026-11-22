@@ -10,27 +10,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  variant-visitors:
-    name: Variant visitor convention
+  lint:
+    name: Lint & format
     runs-on: ubuntu-24.04
     env:
       CXX: g++
     steps:
       - uses: actions/checkout@v4
-      - run: python3 scripts/test_variant_visitors.py && python3 scripts/check_variant_visitors.py
-
-  architecture-rules:
-    name: Architecture rules
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - run: python3 scripts/test_architecture_rules.py && python3 scripts/check_architecture_rules.py
-
-  format:
-    name: Formatting (clang-format)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
+      - name: Variant visitor convention
+        run: python3 scripts/test_variant_visitors.py && python3 scripts/check_variant_visitors.py
+      - name: Architecture rules
+        run: python3 scripts/test_architecture_rules.py && python3 scripts/check_architecture_rules.py
       - name: Install clang-format-19
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
@@ -39,10 +29,11 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-19.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-format-19
-      - run: PIKE_CLANG_FORMAT=clang-format-19 python3 scripts/check_format.py
+      - name: Formatting (clang-format-19)
+        run: PIKE_CLANG_FORMAT=clang-format-19 python3 scripts/check_format.py
 
-  clang-tidy:
-    name: Static analysis (clang-tidy)
+  static-analysis:
+    name: Static analysis (Clang 19)
     runs-on: ubuntu-24.04
     env:
       CC: clang-19
@@ -81,7 +72,7 @@ jobs:
           - compiler: gcc
             cache: cold
             build_type: Debug
-          # Exercise -O2 optimization and NDEBUG (catches -Wmaybe-uninitialized,
+          # Exercise -O3 optimization and NDEBUG (catches -Wmaybe-uninitialized,
           # unused-var-under-NDEBUG, and optimizer-exposed UB).
           - compiler: gcc
             cache: warm
@@ -92,9 +83,10 @@ jobs:
       CC: ${{ matrix.compiler == 'clang' && 'clang-19' || 'gcc' }}
       CXX: ${{ matrix.compiler == 'clang' && 'clang++-19' || 'g++' }}
       PIKE_BUILD_TYPE: ${{ matrix.build_type }}
-      # Formatting is enforced by the dedicated clang-format-19 job above;
-      # avoid tripping on Ubuntu's preinstalled clang-format-18 here.
-      PIKE_SKIP_FORMAT_CHECK: "1"
+      # Static lint/format/tidy checks run once in the dedicated jobs above.
+      PIKE_SKIP_LINT: "1"
+      # Flake sentinel: build once, then run the full doctest suite 3x in a row.
+      PIKE_TEST_REPEAT: "3"
     steps:
       - uses: actions/checkout@v4
 
@@ -118,9 +110,8 @@ jobs:
         if: matrix.cache == 'cold'
         run: echo "XDG_CACHE_HOME=${RUNNER_TEMP}/fresh-xdg-cache" >> "$GITHUB_ENV"
 
-      - name: Verification loop
-        # Flake sentinel: the full suite must pass three times in a row.
-        run: ./scripts/check.sh && ./scripts/check.sh && ./scripts/check.sh
+      - name: Build and verify (3x flake sentinel)
+        run: ./scripts/check.sh
 
       - name: Check public header self-containment (GCC)
         if: matrix.compiler == 'gcc' && matrix.cache == 'warm' && matrix.build_type == 'Debug'
@@ -136,7 +127,7 @@ jobs:
     env:
       CC: gcc
       CXX: g++
-      PIKE_SKIP_FORMAT_CHECK: "1"
+      PIKE_SKIP_LINT: "1"
     steps:
       - uses: actions/checkout@v4
 

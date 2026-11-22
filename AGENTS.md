@@ -13,11 +13,11 @@ Pike is a single-threaded C++23 coding-agent runtime designed for [Agentic Ergon
 
 ## Verification
 
-- For code or build changes, finish with `./scripts/check.sh` (no args: incremental build, full-repo architecture/variant/format gates, and full doctest suite).
-- During iteration, use `./scripts/check.sh "<test-pattern>"` (fast targeted build + filtered doctest run; skips full-repo architecture/variant/format sweeps) or run an already-built test binary directly, for example `./build/dev/pike_tests -tc="*Result*"`. A second positional pattern filters subcases.
-- **CI static analysis (`clang-tidy`, `-Werror`, cognitive complexity ≤ 60):** before finishing C++ changes, run `python3 scripts/check_tidy.py --changed` (or pass changed `src/**/*.cpp` files) against a Clang build (`CC=clang CXX=clang++ cmake -S . -B build/clang -G Ninja -DCMAKE_BUILD_TYPE=Debug`). For sanitizer coverage, run `PIKE_BUILD_DIR=build/sanitize ./scripts/check.sh` with `-DPIKE_SANITIZE_ADDRESS=ON -DPIKE_SANITIZE_UNDEFINED=ON`.
+- **Finish gate (single command):** For code or build changes, finish with `./scripts/check.sh` (no args). It runs fail-fast static checks (`check_variant_visitors.py`, `check_architecture_rules.py`, `check_format.py`, plus rule self-tests when `scripts/` changed), incremental build + full doctest suite, and changed-file `check_headers.py --changed` + `check_tidy.py --changed`.
+- **Inner loop (sub-second):** During iteration, use `./scripts/check.sh "<test-pattern>"` (fast targeted build + filtered doctest run; skips full-repo lint sweeps) or run `./build/dev/pike_tests -tc="*Result*"` directly. A second positional pattern filters subcases.
+- **One-time Clang / sanitizer setup:** `check.sh` automatically runs `clang-tidy --changed` when `build/clang/compile_commands.json` exists (configure once with `CC=clang CXX=clang++ cmake -S . -B build/clang -G Ninja -DCMAKE_BUILD_TYPE=Debug`). For sanitizer coverage, run `PIKE_BUILD_DIR=build/sanitize PIKE_SKIP_LINT=1 ./scripts/check.sh` after configuring `-DPIKE_SANITIZE_ADDRESS=ON -DPIKE_SANITIZE_UNDEFINED=ON`.
 - For documentation-only changes, check the affected content and links.
-- If a required check cannot run, report what was skipped and why.
+- If a required check cannot run (or `check.sh` prints a `NOTE:` about a skipped check), report what was skipped and why.
 
 ## Engineering Rules
 

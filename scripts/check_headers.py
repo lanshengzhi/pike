@@ -141,7 +141,35 @@ def resolve_compiler_and_includes(build_dir, explicit_cxx):
     return cxx, include_flags
 
 
-def collect_headers(explicit_headers):
+def collect_changed_headers(base_ref):
+    files = set()
+    diff_cmd = ['git', '-C', str(ROOT), 'diff', '--name-only', '--diff-filter=ACMR']
+    if base_ref:
+        diff_cmd.append(base_ref)
+    res = subprocess.run(diff_cmd, capture_output=True, text=True)
+    if res.returncode == 0:
+        for line in res.stdout.splitlines():
+            rel = line.strip()
+            p = ROOT / rel
+            if rel.startswith('include/pike/') and p.suffix == '.hpp' and p.is_file():
+                files.add(p.resolve())
+    status = subprocess.run(
+        ['git', '-C', str(ROOT), 'status', '--porcelain'],
+        capture_output=True,
+        text=True,
+    )
+    if status.returncode == 0:
+        for line in status.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            rel = line[3:].split(' -> ')[-1].strip()
+            p = ROOT / rel
+            if rel.startswith('include/pike/') and p.suffix == '.hpp' and p.is_file():
+                files.add(p.resolve())
+    return sorted(files)
+
+
+def collect_headers(explicit_headers, changed, base_ref):
     if explicit_headers:
         result = []
         for raw in explicit_headers:
@@ -150,6 +178,8 @@ def collect_headers(explicit_headers):
                 p = (ROOT / p).resolve()
             result.append(p)
         return result
+    if changed:
+        return collect_changed_headers(base_ref)
     return sorted(PIKE_INCLUDE_DIR.rglob('*.hpp'))
 
 
@@ -171,8 +201,26 @@ def main():
         default=os.cpu_count() or 4,
         help='Parallel compiler workers.',
     )
+    parser.add_argument(
+        '--changed',
+        action='store_true',
+        help='Only check modified/untracked include/pike/**/*.hpp files (use --base to diff against a ref).',
+    )
+    parser.add_argument(
+        '--base',
+        default='HEAD',
+        help='Git ref for --changed diff (default: HEAD).',
+    )
     parser.add_argument('headers', nargs='*', help='Optional specific public header files to check.')
     args = parser.parse_args()
+
+    headers = collect_headers(args.headers, args.changed, args.base)
+    if not headers:
+        if args.changed:
+            print('PASS: public headers self-contained (0 headers)')
+            return 0
+        print('FAIL: no public headers found under include/pike/', file=sys.stderr)
+        return 1
 
     build_dir = resolve_build_dir(args.build_dir)
     if args.build_dir and (build_dir is None or not (build_dir / 'compile_commands.json').is_file()):
@@ -185,11 +233,6 @@ def main():
     cxx, include_flags = resolve_compiler_and_includes(build_dir, args.cxx)
     if not cxx:
         print('FAIL: no C++ compiler found (pass --cxx or configure a build directory)', file=sys.stderr)
-        return 1
-
-    headers = collect_headers(args.headers)
-    if not headers:
-        print('FAIL: no public headers found under include/pike/', file=sys.stderr)
         return 1
 
     base_cmd = [
