@@ -89,7 +89,9 @@ class LoopbackHttpServer {
       ::close(listen_fd_);
     }
     for (const auto& [fd, conn] : conns_) {
-      (void)conn;
+      if (conn.chunk_timer != 0) {
+        (void)loop_.CancelTimer(conn.chunk_timer);
+      }
       (void)loop_.RemoveFd(fd);
       ::close(fd);
     }
@@ -111,7 +113,9 @@ class LoopbackHttpServer {
     std::string received{};
     bool responded{false};
     bool closing{false};
+    bool watching_out{false};
     bool chunk_timer_armed{false};
+    OpId chunk_timer{0};
     HttpResponseScript script{};
     std::size_t next_chunk{0};
     int elapsed_delay_ms{0};
@@ -167,6 +171,7 @@ class LoopbackHttpServer {
     }
 
     bool peer_eof = false;
+    bool recv_error = false;
     if ((events & EPOLLIN) != 0) {
       char buf[4096];
       while (true) {
@@ -175,8 +180,13 @@ class LoopbackHttpServer {
           conn.received.append(buf, static_cast<std::size_t>(n));
           continue;
         }
+        if (n < 0 && errno == EINTR) {
+          continue;
+        }
         if (n == 0) {
           peer_eof = true;
+        } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+          recv_error = true;
         }
         break;
       }
@@ -192,17 +202,20 @@ class LoopbackHttpServer {
           return;  // Deliberately keep the connection open and silent.
         }
         BeginResponse(it);
-        if (!conns_.contains(fd)) {
-          return;
-        }
+        return;
       }
     }
 
-    if (peer_eof) {
+    if (peer_eof || recv_error) {
       CloseConn(it);
       return;
     }
-    PumpWrite(it);
+    if (!conn.responded || conn.script.hang) {
+      return;
+    }
+    if ((events & EPOLLOUT) != 0) {
+      PumpWrite(it);
+    }
   }
 
   void BeginResponse(ConnIt it) {
@@ -241,12 +254,22 @@ class LoopbackHttpServer {
         conn.pending_write.erase(0, static_cast<std::size_t>(n));
         continue;
       }
-      if (n < 0 && errno == EAGAIN) {
-        (void)loop_.ModifyFd(conn.fd, EPOLLIN | EPOLLOUT);
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (!conn.watching_out) {
+          (void)loop_.ModifyFd(conn.fd, EPOLLIN | EPOLLOUT);
+          conn.watching_out = true;
+        }
         return;
       }
       CloseConn(it);
       return;
+    }
+    if (conn.watching_out) {
+      (void)loop_.ModifyFd(conn.fd, EPOLLIN);
+      conn.watching_out = false;
     }
     if (conn.closing) {
       CloseConn(it);
@@ -272,8 +295,8 @@ class LoopbackHttpServer {
     const int delay = conn.elapsed_delay_ms;
     conn.next_chunk += 1;
     conn.chunk_timer_armed = true;
-    (void)loop_.ScheduleTimerAfter(EventLoop::Milliseconds{delay},
-                                   [this, fd, i] { SendChunk(fd, i); });
+    conn.chunk_timer = loop_.ScheduleTimerAfter(
+        EventLoop::Milliseconds{delay}, [this, fd, i] { SendChunk(fd, i); });
   }
 
   void SendChunk(int fd, std::size_t chunk_index) {
@@ -283,6 +306,7 @@ class LoopbackHttpServer {
     }
     Connection& conn = it->second;
     conn.chunk_timer_armed = false;
+    conn.chunk_timer = 0;
     if (chunk_index < conn.script.chunks.size()) {
       conn.pending_write += conn.script.chunks[chunk_index];
     }
@@ -290,6 +314,10 @@ class LoopbackHttpServer {
   }
 
   void CloseConn(ConnIt it) {
+    if (it->second.chunk_timer != 0) {
+      (void)loop_.CancelTimer(it->second.chunk_timer);
+      it->second.chunk_timer = 0;
+    }
     (void)loop_.RemoveFd(it->first);
     ::close(it->first);
     conns_.erase(it);

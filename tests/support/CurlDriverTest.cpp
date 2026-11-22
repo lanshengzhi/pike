@@ -2,8 +2,12 @@
 
 #include "pike/support/CurlDriver.hpp"
 
+#include <netinet/in.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <string>
 #include <string_view>
@@ -448,4 +452,74 @@ TEST_CASE("CurlDriver explicit cancellation aborts an in-flight transfer") {
   CHECK(!driver.Cancel(*op));
 
   CHECK(PumpUntil(loop, [&] { return server.ConnectionCount() == 0; }, 5s));
+}
+
+TEST_CASE(
+    "LoopbackHttpServer waits for split HTTP requests without prematurely "
+    "closing") {
+  EventLoop loop;
+  std::string seen_request;
+  LoopbackHttpServer server{loop, [&](std::string_view request) {
+                              seen_request.assign(request.data(),
+                                                  request.size());
+                              HttpResponseScript script;
+                              script.chunks = {"split-ok"};
+                              return script;
+                            }};
+  REQUIRE(server.ok());
+
+  const int client_fd =
+      ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  REQUIRE(client_fd >= 0);
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(server.port());
+  const int rc =
+      ::connect(client_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+  REQUIRE((rc == 0 || errno == EINPROGRESS));
+
+  std::string response;
+  const OpId done = loop.CreateOp();
+  REQUIRE(loop.RegisterFd(
+                  client_fd, EPOLLIN,
+                  [&](std::uint32_t) {
+                    char buf[1024];
+                    while (true) {
+                      const ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
+                      if (n > 0) {
+                        response.append(buf, static_cast<std::size_t>(n));
+                        continue;
+                      }
+                      if (n == 0) {
+                        loop.Complete(done);
+                      }
+                      break;
+                    }
+                  })
+              .has_value());
+
+  // Send only the request-line prefix first; the server must not close the
+  // socket before the terminating CRLFCRLF arrives.
+  const std::string_view part1 = "GET /stream ";
+  const std::string_view part2 = "HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+  REQUIRE(::send(client_fd, part1.data(), part1.size(), MSG_NOSIGNAL) ==
+          static_cast<ssize_t>(part1.size()));
+
+  const OpId pause = loop.CreateOp();
+  (void)loop.ScheduleTimerAfter(15ms, [&] { loop.Complete(pause); });
+  REQUIRE(loop.RunUntil(pause, EventLoop::Now() + 2s).has_value());
+  CHECK(!loop.IsComplete(done));
+  CHECK(seen_request.empty());
+
+  REQUIRE(::send(client_fd, part2.data(), part2.size(), MSG_NOSIGNAL) ==
+          static_cast<ssize_t>(part2.size()));
+  REQUIRE(loop.RunUntil(done, EventLoop::Now() + 2s).has_value());
+
+  (void)loop.RemoveFd(client_fd);
+  ::close(client_fd);
+
+  CHECK(seen_request.starts_with("GET /stream HTTP/1.1\r\n"));
+  CHECK(response.find("split-ok") != std::string::npos);
 }
