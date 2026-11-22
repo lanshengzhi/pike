@@ -1070,3 +1070,367 @@ TEST_CASE("ProcDriver delivers uncapped chunks when output is not retained") {
   CHECK(captured.outcome.stdout_data.empty());
   CHECK(!captured.outcome.stdout_truncated);
 }
+
+namespace {
+
+volatile sig_atomic_t g_test_usr1_hits = 0;
+
+void TestUsr1Handler(int) { g_test_usr1_hits = g_test_usr1_hits + 1; }
+
+struct SignalStateGuard {
+  struct sigaction old_usr1{};
+  struct sigaction old_usr2{};
+  sigset_t old_mask{};
+  bool armed{false};
+
+  void Save() {
+    sigaction(SIGUSR1, nullptr, &old_usr1);
+    sigaction(SIGUSR2, nullptr, &old_usr2);
+    pthread_sigmask(SIG_SETMASK, nullptr, &old_mask);
+    armed = true;
+  }
+
+  ~SignalStateGuard() {
+    if (armed) {
+      sigaction(SIGUSR1, &old_usr1, nullptr);
+      sigaction(SIGUSR2, &old_usr2, nullptr);
+      pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+    }
+  }
+};
+
+}  // namespace
+
+TEST_CASE(
+    "ProcDriver resets caught parent signal handlers while preserving SIG_IGN "
+    "and parent mask") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+
+  SignalStateGuard guard;
+  guard.Save();
+
+  g_test_usr1_hits = 0;
+  sigset_t unblock_usr1{};
+  sigemptyset(&unblock_usr1);
+  sigaddset(&unblock_usr1, SIGUSR1);
+  REQUIRE(pthread_sigmask(SIG_UNBLOCK, &unblock_usr1, nullptr) == 0);
+
+  struct sigaction caught{};
+  caught.sa_handler = TestUsr1Handler;
+  sigemptyset(&caught.sa_mask);
+  REQUIRE(sigaction(SIGUSR1, &caught, nullptr) == 0);
+
+  struct sigaction ignored{};
+  ignored.sa_handler = SIG_IGN;
+  sigemptyset(&ignored.sa_mask);
+  REQUIRE(sigaction(SIGUSR2, &ignored, nullptr) == 0);
+
+  // SIGUSR2 (SIG_IGN) must stay ignored in the child so it prints "survived";
+  // SIGUSR1 (caught in parent) must be reset to SIG_DFL and unblocked so the
+  // child terminates with SIGUSR1.
+  Captured captured;
+  const auto spawn = procs.Spawn(
+      {"/bin/sh", "-c", "kill -USR2 $$; printf survived; kill -USR1 $$"}, {},
+      {}, CaptureExit(captured));
+  REQUIRE(spawn.has_value());
+
+  // Parent signal mask must be restored immediately after fork().
+  sigset_t after_spawn_mask{};
+  REQUIRE(pthread_sigmask(SIG_SETMASK, nullptr, &after_spawn_mask) == 0);
+  CHECK(sigismember(&after_spawn_mask, SIGUSR1) == 0);
+
+  const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+  REQUIRE(st.has_value());
+  REQUIRE(captured.finished);
+  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kSignaled);
+  CHECK(captured.outcome.term_signal == SIGUSR1);
+  CHECK(captured.outcome.stdout_data == "survived");
+
+  // Parent's own caught handler and unblocked mask must remain intact.
+  REQUIRE(::raise(SIGUSR1) == 0);
+  CHECK(g_test_usr1_hits == 1);
+
+  // A failed spawn must also leave the parent's signal mask restored.
+  const auto missing =
+      procs.Spawn({"/nonexistent/pike-no-such-binary"}, {}, {}, {});
+  REQUIRE(!missing.has_value());
+  sigset_t after_fail_mask{};
+  REQUIRE(pthread_sigmask(SIG_SETMASK, nullptr, &after_fail_mask) == 0);
+  CHECK(sigismember(&after_fail_mask, SIGUSR1) == 0);
+  PumpUntilChildrenReaped(loop);
+}
+
+TEST_CASE(
+    "ProcDriver graceful shutdown lets a SIGTERM-trapping child exit "
+    "promptly") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const long fds_before = CountOpenFds();
+
+  // Case 1: Cancel() with a long grace window; child traps SIGTERM and exits
+  // cleanly right away without waiting for the full grace period.
+  {
+    ProcDriver::SpawnConfig config;
+    config.termination_grace = 3000ms;
+
+    pike::OpId op = 0;
+    bool cancelled = false;
+    std::string seen;
+    EventLoop::Deadline cancel_at{};
+    Captured captured;
+    const auto spawn = procs.Spawn(
+        {"/bin/sh", "-c",
+         "trap 'printf cleaned; exit 0' TERM; printf armed; "
+         "sleep 60 >/dev/null 2>&1 & wait"},
+        config,
+        [&](ProcDriver::Stream stream, std::string_view data) {
+          if (stream == ProcDriver::Stream::kStdout && !cancelled) {
+            seen.append(data);
+            if (seen.find("armed") != std::string::npos) {
+              cancel_at = EventLoop::Now();
+              cancelled = procs.Cancel(op);
+            }
+          }
+        },
+        CaptureExit(captured));
+    REQUIRE(spawn.has_value());
+    op = *spawn;
+
+    const pike::Status st = loop.RunUntil(op, EventLoop::Now() + 5s);
+    REQUIRE(st.has_value());
+    const auto elapsed = EventLoop::Now() - cancel_at;
+    CHECK(cancelled);
+    CHECK(elapsed < 1500ms);
+    REQUIRE(captured.finished);
+    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kCancelled);
+    CHECK(captured.outcome.exit_code == -1);
+    CHECK(captured.outcome.stdout_data.find("cleaned") != std::string::npos);
+    CHECK(CountOpenFds() == fds_before);
+  }
+
+  // Case 2: Deadline expiry with a long grace window; child traps SIGTERM,
+  // emits cleanup output, exits cleanly, and still reports kTimeout.
+  {
+    const auto start = EventLoop::Now();
+    ProcDriver::SpawnConfig config;
+    config.deadline = start + 200ms;
+    config.termination_grace = 3000ms;
+
+    Captured captured;
+    const auto spawn =
+        procs.Spawn({"/bin/sh", "-c",
+                     "trap 'printf cleaned; exit 0' TERM; printf armed; "
+                     "sleep 60 >/dev/null 2>&1 & wait"},
+                    config, {}, CaptureExit(captured));
+    REQUIRE(spawn.has_value());
+
+    const pike::Status st = loop.RunUntil(*spawn, start + 5s);
+    REQUIRE(st.has_value());
+    const auto elapsed = EventLoop::Now() - start;
+    CHECK(elapsed < 1500ms);
+    REQUIRE(captured.finished);
+    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kTimeout);
+    CHECK(captured.outcome.exit_code == -1);
+    CHECK(captured.outcome.stdout_data.find("cleaned") != std::string::npos);
+    CHECK(CountOpenFds() == fds_before);
+  }
+}
+
+TEST_CASE(
+    "ProcDriver graceful shutdown escalates to SIGKILL when child ignores "
+    "SIGTERM") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const long fds_before = CountOpenFds();
+
+  // Case 1: Cancel() escalation after grace window.
+  {
+    ProcDriver::SpawnConfig config;
+    config.termination_grace = 80ms;
+
+    pike::OpId op = 0;
+    bool cancelled = false;
+    bool second_cancel = true;
+    std::string seen;
+    EventLoop::Deadline cancel_at{};
+    Captured captured;
+    const auto spawn = procs.Spawn(
+        {"/bin/sh", "-c", "trap '' TERM; printf '%s\n' $$; exec sleep 60"},
+        config,
+        [&](ProcDriver::Stream stream, std::string_view data) {
+          if (stream == ProcDriver::Stream::kStdout && !cancelled) {
+            seen.append(data);
+            if (seen.find('\n') != std::string::npos) {
+              cancel_at = EventLoop::Now();
+              cancelled = procs.Cancel(op);
+              second_cancel = procs.Cancel(op);
+            }
+          }
+        },
+        CaptureExit(captured));
+    REQUIRE(spawn.has_value());
+    op = *spawn;
+
+    const pike::Status st = loop.RunUntil(op, EventLoop::Now() + 5s);
+    REQUIRE(st.has_value());
+    const auto elapsed = EventLoop::Now() - cancel_at;
+    CHECK(cancelled);
+    CHECK(!second_cancel);
+    CHECK(elapsed >= 50ms);
+    CHECK(elapsed < 2s);
+    REQUIRE(captured.finished);
+    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kCancelled);
+    CHECK(captured.outcome.exit_code == -1);
+
+    const long child_pid = std::atol(captured.outcome.stdout_data.c_str());
+    REQUIRE(child_pid > 1);
+    errno = 0;
+    CHECK(kill(static_cast<pid_t>(child_pid), 0) == -1);
+    CHECK(errno == ESRCH);
+    CHECK(CountOpenFds() == fds_before);
+  }
+
+  // Case 2: Deadline expiry escalation after grace window.
+  {
+    const auto start = EventLoop::Now();
+    ProcDriver::SpawnConfig config;
+    config.deadline = start + 100ms;
+    config.termination_grace = 80ms;
+
+    Captured captured;
+    const auto spawn = procs.Spawn(
+        {"/bin/sh", "-c", "trap '' TERM; printf '%s\n' $$; exec sleep 60"},
+        config, {}, CaptureExit(captured));
+    REQUIRE(spawn.has_value());
+
+    const pike::Status st = loop.RunUntil(*spawn, start + 5s);
+    REQUIRE(st.has_value());
+    const auto elapsed = EventLoop::Now() - start;
+    CHECK(elapsed >= 140ms);
+    CHECK(elapsed < 2s);
+    REQUIRE(captured.finished);
+    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kTimeout);
+    CHECK(captured.outcome.exit_code == -1);
+
+    const long child_pid = std::atol(captured.outcome.stdout_data.c_str());
+    REQUIRE(child_pid > 1);
+    errno = 0;
+    CHECK(kill(static_cast<pid_t>(child_pid), 0) == -1);
+    CHECK(errno == ESRCH);
+    CHECK(CountOpenFds() == fds_before);
+  }
+
+  // Case 3: ~ProcDriver() kills immediately with SIGKILL even when a child is
+  // mid-grace with a long grace window, and cancels the pending grace timer.
+  {
+    const auto start = EventLoop::Now();
+    {
+      ProcDriver doomed(loop);
+      ProcDriver::SpawnConfig config;
+      config.termination_grace = 30000ms;
+
+      const pike::OpId ready = loop.CreateOp();
+      std::string seen;
+      const auto spawn = doomed.Spawn(
+          {"/bin/sh", "-c", "trap '' TERM; printf '%s\n' $$; exec sleep 60"},
+          config,
+          [&](ProcDriver::Stream stream, std::string_view data) {
+            if (stream == ProcDriver::Stream::kStdout &&
+                !loop.IsComplete(ready)) {
+              seen.append(data);
+              if (seen.find('\n') != std::string::npos) {
+                loop.Complete(ready);
+              }
+            }
+          },
+          {});
+      REQUIRE(spawn.has_value());
+      REQUIRE(loop.RunUntil(ready, EventLoop::Now() + 5s).has_value());
+      CHECK(doomed.Cancel(*spawn));
+      // `doomed` dies here while the 30s grace timer is pending.
+    }
+    const auto destroy_elapsed = EventLoop::Now() - start;
+    CHECK(destroy_elapsed < 1500ms);
+
+    PumpUntilChildrenReaped(loop);
+    int status = 0;
+    errno = 0;
+    CHECK(waitpid(-1, &status, WNOHANG) == -1);
+    CHECK(errno == ECHILD);
+    CHECK(CountOpenFds() == fds_before);
+  }
+}
+
+#ifdef __linux__
+TEST_CASE(
+    "ProcDriver arms PR_SET_PDEATHSIG so abrupt parent death kills the child") {
+  int pid_pipe[2] = {-1, -1};
+  REQUIRE(pipe2(pid_pipe, O_CLOEXEC) == 0);
+
+  const pid_t mid = fork();
+  REQUIRE(mid >= 0);
+  if (mid == 0) {
+    close(pid_pipe[0]);
+    EventLoop loop;
+    ProcDriver procs(loop);
+
+    std::string seen;
+    const auto spawn = procs.Spawn(
+        {"/bin/sh", "-c", "echo $$; exec sleep 60"}, {},
+        [&](ProcDriver::Stream stream, std::string_view data) {
+          if (stream != ProcDriver::Stream::kStdout) {
+            return;
+          }
+          seen.append(data);
+          if (seen.find('\n') != std::string::npos) {
+            const pid_t child_pid = static_cast<pid_t>(std::atol(seen.c_str()));
+            const ssize_t ignored =
+                write(pid_pipe[1], &child_pid, sizeof(child_pid));
+            (void)ignored;
+            close(pid_pipe[1]);
+            // Exit abruptly without running ~ProcDriver(): only
+            // PR_SET_PDEATHSIG can terminate `sleep 60`.
+            _exit(0);
+          }
+        },
+        {});
+    if (!spawn.has_value()) {
+      _exit(2);
+    }
+    (void)loop.RunUntil(*spawn, EventLoop::Now() + 5s);
+    _exit(3);
+  }
+
+  close(pid_pipe[1]);
+  pid_t child_pid = -1;
+  ssize_t total = 0;
+  char* dst = reinterpret_cast<char*>(&child_pid);
+  while (total < static_cast<ssize_t>(sizeof(child_pid))) {
+    const ssize_t n = read(pid_pipe[0], dst + total,
+                           sizeof(child_pid) - static_cast<std::size_t>(total));
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n <= 0) {
+      break;
+    }
+    total += n;
+  }
+  close(pid_pipe[0]);
+
+  int status = 0;
+  REQUIRE(waitpid(mid, &status, 0) == mid);
+  REQUIRE(WIFEXITED(status));
+  REQUIRE(WEXITSTATUS(status) == 0);
+  REQUIRE(total == static_cast<ssize_t>(sizeof(child_pid)));
+  REQUIRE(child_pid > 1);
+
+  const bool dead = WaitProcessNotAlive(child_pid, 2s);
+  if (!dead) {
+    (void)kill(-child_pid, SIGKILL);
+    (void)kill(child_pid, SIGKILL);
+  }
+  CHECK(dead);
+}
+#endif

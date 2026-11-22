@@ -1,6 +1,9 @@
 #include "pike/support/ProcDriver.hpp"
 
 #include <sys/epoll.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -10,6 +13,7 @@
 #include <pthread.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -132,9 +136,54 @@ int OpenPidfd(pid_t pid) noexcept {
 // so the group signal misses with ESRCH and the direct signal to the
 // leader must finish the job; it is a harmless no-op once the child is
 // already gone.
-void KillProcessGroup(pid_t pid) noexcept {
-  if (::kill(-pid, SIGKILL) != 0) {
-    (void)::kill(pid, SIGKILL);
+void SignalProcessGroup(pid_t pid, int sig) noexcept {
+  if (::kill(-pid, sig) != 0 && errno == ESRCH) {
+    (void)::kill(pid, sig);
+  }
+}
+
+void KillProcessGroup(pid_t pid) noexcept { SignalProcessGroup(pid, SIGKILL); }
+
+struct CaughtSignals {
+  std::array<int, 128> signals{};
+  std::size_t count{0};
+};
+
+// Scans current signal dispositions while all signals are blocked before
+// fork(), keeping the post-fork pre-exec window minimal: the child only calls
+// sigaction() for signals that actually have custom handlers, leaving SIG_DFL
+// and SIG_IGN dispositions untouched.
+CaughtSignals CollectCaughtSignals() noexcept {
+  CaughtSignals caught{};
+#ifdef NSIG
+  const int signal_limit = NSIG;
+#else
+  const int signal_limit = SIGRTMAX + 1;
+#endif
+  for (int sig = 1; sig < signal_limit; ++sig) {
+    struct sigaction current{};
+    if (::sigaction(sig, nullptr, &current) != 0) {
+      continue;
+    }
+    const bool is_caught =
+        (current.sa_flags & SA_SIGINFO) != 0 ||
+        (current.sa_handler != SIG_DFL && current.sa_handler != SIG_IGN);
+    if (is_caught && caught.count < caught.signals.size()) {
+      caught.signals[caught.count++] = sig;
+    }
+  }
+  return caught;
+}
+
+// Async-signal-safe reset of every caught signal handler to SIG_DFL while
+// keeping SIG_IGN dispositions intact. Called in the child while all signals
+// are blocked across fork() so parent handlers can never run before exec.
+void ResetCaughtSignalsToDefault(const CaughtSignals& caught) noexcept {
+  struct sigaction default_action{};
+  default_action.sa_handler = SIG_DFL;
+  sigemptyset(&default_action.sa_mask);
+  for (std::size_t i = 0; i < caught.count; ++i) {
+    (void)::sigaction(caught.signals[i], &default_action, nullptr);
   }
 }
 
@@ -347,6 +396,7 @@ struct ProcDriver::Child {
   int in_write{-1};
   OpId op{0};
   OpId timer_op{0};
+  OpId grace_timer_op{0};
   SpawnConfig config{};
   OutputCallback on_output{};
   ExitCallback on_exit{};
@@ -359,6 +409,7 @@ struct ProcDriver::Child {
   bool out_eof{false};
   bool err_eof{false};
   bool kill_requested{false};
+  bool sigkill_sent{false};
   bool stdin_write_registered{false};
   ExitReason pending_reason{ExitReason::kExited};
 };
@@ -370,11 +421,15 @@ ProcDriver::~ProcDriver() {
     (void)op;
     // Hand the pipe registrations and timers back to the loop before
     // closing descriptors: a stale entry would shadow its reused fd number
-    // for a later driver on this loop, and a live deadline timer would
-    // fire into a dead one.
+    // for a later driver on this loop, and a live deadline or grace timer
+    // would fire into a dead one.
     if (child->timer_op != 0) {
       (void)loop_.CancelTimer(child->timer_op);
       child->timer_op = 0;
+    }
+    if (child->grace_timer_op != 0) {
+      (void)loop_.CancelTimer(child->grace_timer_op);
+      child->grace_timer_op = 0;
     }
     if (child->out_read >= 0) {
       (void)loop_.RemoveFd(child->out_read);
@@ -397,7 +452,8 @@ ProcDriver::~ProcDriver() {
       // the hook so the reap can never call back into the dead driver.
       child->reaper->ClearHook();
     }
-    if (!child->kill_requested) {
+    if (!child->sigkill_sent) {
+      child->sigkill_sent = true;
       KillProcessGroup(child->pid);
     }
   }
@@ -414,6 +470,8 @@ namespace {
 
 [[noreturn]] void ExecInChild(
     int in_read_fd, int out_write_fd, int err_write_fd, int exec_write_fd,
+    pid_t parent_pid, const CaughtSignals& caught_signals,
+    const sigset_t* saved_sigmask,
     const std::optional<std::string>& working_directory, char* const* argv_ptrs,
     char** envp_ptrs) {
   // Child: only async-signal-safe setup, no allocation, then exec.
@@ -450,6 +508,17 @@ namespace {
     fcntl(STDERR_FILENO, F_SETFL, err_flags & ~O_NONBLOCK);
   }
   setsid();
+#ifdef __linux__
+  // Orphan backstop for abrupt parent death (SIGKILL, OOM, crash): pdeathsig
+  // survives execve for normal binaries. Check getppid() after arming to close
+  // the fork-to-prctl race window.
+  (void)::prctl(PR_SET_PDEATHSIG, SIGKILL);
+  if (::getppid() != parent_pid) {
+    _exit(127);
+  }
+#else
+  (void)parent_pid;
+#endif
   if (working_directory.has_value()) {
     if (chdir(working_directory->c_str()) != 0) {
       const int chdir_errno = errno;
@@ -461,6 +530,10 @@ namespace {
   }
   if (envp_ptrs != nullptr) {
     ::environ = envp_ptrs;
+  }
+  ResetCaughtSignalsToDefault(caught_signals);
+  if (saved_sigmask != nullptr) {
+    (void)::sigprocmask(SIG_SETMASK, saved_sigmask, nullptr);
   }
   execvp(argv_ptrs[0], argv_ptrs);
   const int exec_errno = errno;
@@ -570,15 +643,33 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   const bool has_custom_env = BuildChildEnvironment(
       config.env_set, config.env_unset, env_storage, envp_ptrs);
 
+  const pid_t parent_pid = ::getpid();
+
+  // Block all signals across fork() so no parent signal handler can execute
+  // in the child before ExecInChild resets caught handlers to SIG_DFL.
+  sigset_t all_signals{};
+  sigset_t saved_signals{};
+  sigfillset(&all_signals);
+  const bool sigmask_saved =
+      ::pthread_sigmask(SIG_BLOCK, &all_signals, &saved_signals) == 0;
+  const CaughtSignals caught_signals = CollectCaughtSignals();
+
   const pid_t pid = fork();
-  if (pid < 0) {
-    const int err = errno;
-    return Fail(ErrorCode::kIoError, std::strerror(err)).WithSysOrHttpCode(err);
-  }
   if (pid == 0) {
     ExecInChild(in_pipe.read_fd, out_pipe.write_fd, err_pipe.write_fd,
-                exec_pipe.write_fd, config.working_directory, argv_ptrs.data(),
+                exec_pipe.write_fd, parent_pid, caught_signals,
+                sigmask_saved ? &saved_signals : nullptr,
+                config.working_directory, argv_ptrs.data(),
                 has_custom_env ? envp_ptrs.data() : nullptr);
+  }
+  const int fork_errno = errno;
+  if (sigmask_saved) {
+    (void)::pthread_sigmask(SIG_SETMASK, &saved_signals, nullptr);
+  }
+  errno = fork_errno;
+  if (pid < 0) {
+    return Fail(ErrorCode::kIoError, std::strerror(fork_errno))
+        .WithSysOrHttpCode(fork_errno);
   }
 
   // The child holds its own copies; the parent only reads.
@@ -844,24 +935,53 @@ std::size_t ProcDriver::CancelAll() noexcept {
 
 bool ProcDriver::Cancel(OpId op) noexcept {
   const auto it = children_.find(op);
-  if (it == children_.end()) {
+  if (it == children_.end() || it->second->kill_requested) {
     return false;
+  }
+  BeginTermination(op, ExitReason::kCancelled);
+  return true;
+}
+
+void ProcDriver::BeginTermination(OpId op, ExitReason reason) noexcept {
+  const auto it = children_.find(op);
+  if (it == children_.end()) {
+    return;
   }
   Child& child = *it->second;
   if (child.kill_requested) {
-    return false;
+    return;
   }
   child.kill_requested = true;
-  child.pending_reason = ExitReason::kCancelled;
+  child.pending_reason = reason;
   if (child.timer_op != 0) {
     (void)loop_.CancelTimer(child.timer_op);
     child.timer_op = 0;
   }
-  // Kill even when the leader was already reaped: orphaned group members
+  // Signal even when the leader was already reaped: orphaned group members
   // (which inherited the pipes) stay alive and must not outlive the op.
-  KillProcessGroup(child.pid);
+  if (child.config.termination_grace > EventLoop::Milliseconds{0}) {
+    SignalProcessGroup(child.pid, SIGTERM);
+    child.grace_timer_op = loop_.ScheduleTimerAfter(
+        child.config.termination_grace, [this, op] { OnGraceExpired(op); });
+  } else {
+    child.sigkill_sent = true;
+    KillProcessGroup(child.pid);
+  }
   TryFinish(op);
-  return true;
+}
+
+void ProcDriver::OnGraceExpired(OpId op) {
+  const auto it = children_.find(op);
+  if (it == children_.end()) {
+    return;
+  }
+  Child& child = *it->second;
+  child.grace_timer_op = 0;
+  if (!child.sigkill_sent) {
+    child.sigkill_sent = true;
+    KillProcessGroup(child.pid);
+  }
+  TryFinish(op);
 }
 
 Result<int> ProcDriver::AwaitExecConfirmation(pid_t pid, int exec_read_fd,
@@ -999,12 +1119,7 @@ void ProcDriver::OnDeadline(OpId op) {
     TryFinish(op);
     return;
   }
-  child.kill_requested = true;
-  child.pending_reason = ExitReason::kTimeout;
-  // Same as Cancel(): the group must die even when the leader is already
-  // reaped, or orphaned descendants keep the pipes open forever.
-  KillProcessGroup(child.pid);
-  TryFinish(op);
+  BeginTermination(op, ExitReason::kTimeout);
 }
 
 void ProcDriver::TryFinish(OpId op) {
@@ -1034,6 +1149,10 @@ void ProcDriver::Finalize(OpId op) {
   if (child->timer_op != 0) {
     (void)loop.CancelTimer(child->timer_op);
     child->timer_op = 0;
+  }
+  if (child->grace_timer_op != 0) {
+    (void)loop.CancelTimer(child->grace_timer_op);
+    child->grace_timer_op = 0;
   }
   if (child->in_write >= 0) {
     if (child->stdin_write_registered) {

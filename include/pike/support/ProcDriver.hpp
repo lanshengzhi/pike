@@ -40,10 +40,10 @@ class ProcDriver {
  public:
   enum class Stream : std::uint8_t { kStdout = 0, kStderr = 1 };
 
-  // kExited:   child reaped normally; `exit_code` is valid.
-  // kSignaled: child died from a signal; `term_signal` is valid.
-  // kTimeout:  deadline expired; the process group was SIGKILLed and reaped.
-  // kCancelled: Cancel() was requested; the process group was SIGKILLed and
+  // kExited:    child reaped normally; `exit_code` is valid.
+  // kSignaled:  child died from a signal; `term_signal` is valid.
+  // kTimeout:   deadline expired; the process group was terminated and reaped.
+  // kCancelled: Cancel() was requested; the process group was terminated and
   //             reaped.
   enum class ExitReason : std::uint8_t {
     kExited = 0,
@@ -76,9 +76,15 @@ class ProcDriver {
     // non-blocking pipe instead of /dev/null. Frames are written with
     // WriteStdin() and EOF is delivered with CloseStdin().
     bool stdin_pipe{false};
-    // When set, the child exceeding this monotonic deadline is SIGKILLed
-    // along with its process group and resolves with ExitReason::kTimeout.
+    // When set, the child exceeding this monotonic deadline is terminated
+    // along with its process group (immediately with SIGKILL when
+    // termination_grace <= 0ms, or with SIGTERM followed by SIGKILL after
+    // termination_grace) and resolves with ExitReason::kTimeout.
     std::optional<EventLoop::Deadline> deadline{};
+    // Optional grace window between SIGTERM and SIGKILL escalation when a
+    // child times out or is cancelled. Default 0ms preserves immediate
+    // SIGKILL semantics.
+    EventLoop::Milliseconds termination_grace{0};
     // When set, the child chdirs into this directory before exec; a chdir
     // failure surfaces exactly like an exec failure (kSubprocessFailed with
     // the errno in sys_or_http_code).
@@ -135,11 +141,12 @@ class ProcDriver {
                                    SpawnConfig config, OutputCallback on_output,
                                    ExitCallback on_exit);
 
-  // Requests immediate termination of an in-flight child: SIGKILLs its
-  // process group (including orphaned group members that survived the
-  // leader) and resolves the operation with ExitReason::kCancelled once the
-  // child is reaped and its pipes drained. Returns false when the operation
-  // is unknown or already finished.
+  // Requests termination of an in-flight child: signals its process group
+  // (including orphaned group members that survived the leader) with SIGKILL
+  // immediately when termination_grace <= 0ms, or SIGTERM followed by SIGKILL
+  // escalation after termination_grace, and resolves the operation with
+  // ExitReason::kCancelled once the child is reaped and its pipes drained.
+  // Returns false when the operation is unknown or already terminating.
   [[nodiscard]] bool Cancel(OpId op) noexcept;
 
   // ---- stdin (spawned with SpawnConfig::stdin_pipe) ----
@@ -162,9 +169,9 @@ class ProcDriver {
   // absent stdin pipe is a no-op. Unknown operations fail with kNotFound.
   [[nodiscard]] Status CloseStdin(OpId op);
 
-  // Cancels every in-flight child (SIGKILL to each process group). Returns
-  // how many operations were cancelled. Completions arrive through the
-  // normal exit callbacks as the reactor reaps them.
+  // Cancels every in-flight child (honoring each child's termination_grace).
+  // Returns how many operations were cancelled. Completions arrive through
+  // the normal exit callbacks as the reactor reaps them.
   [[nodiscard]] std::size_t CancelAll() noexcept;
 
  private:
@@ -178,6 +185,8 @@ class ProcDriver {
   [[nodiscard]] Status ArmStdinWritable(OpId op);
   void CloseChildStdin(OpId op);
   void OnDeadline(OpId op);
+  void BeginTermination(OpId op, ExitReason reason) noexcept;
+  void OnGraceExpired(OpId op);
   void TryFinish(OpId op);
   void Finalize(OpId op);
   // Waits for the child's exec-status pipe to resolve: returns the child's
