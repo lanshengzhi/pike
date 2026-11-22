@@ -134,12 +134,12 @@ enum class ToolKind : std::uint8_t {
 
 struct ToolSpec {
   std::string_view name;
+  ToolKind kind;
+  bool read_only;
+  ToolExposure exposure;
   std::string_view description;
   std::string_view parameters_schema;
   std::string_view output_summary;
-  ToolKind kind;
-  ToolExposure exposure;
-  bool read_only;
   bool has_output_schema;
 };
 
@@ -606,6 +606,9 @@ constexpr std::string_view kBuiltinToolNames[] = {
 constexpr ToolSpec kToolSpecs[] = {
     ToolSpec{
         .name = "read",
+        .kind = ToolKind::kRead,
+        .read_only = true,
+        .exposure = ToolExposure::kDirect,
         .description =
             "Read the contents of a file. Supports text files and images "
             "(jpg, png, gif, webp, bmp). Images are sent as attachments. For "
@@ -614,50 +617,50 @@ constexpr ToolSpec kToolSpecs[] = {
         .parameters_schema = kReadSchema,
         .output_summary =
             "`string | { type: \"image\", data, mimeType, note }`",
-        .kind = ToolKind::kRead,
-        .exposure = ToolExposure::kDirect,
-        .read_only = true,
         .has_output_schema = true,
     },
     ToolSpec{
         .name = "bash",
+        .kind = ToolKind::kBash,
+        .read_only = false,
+        .exposure = ToolExposure::kDirect,
         .description =
             "Execute a bash command in the current working directory. Returns "
             "stdout and stderr. Optionally provide a timeout in seconds.",
         .parameters_schema = kBashSchema,
         .output_summary = "`{ output, truncated, full_output_path?, exit_code, "
                           "wall_time_seconds }`",
-        .kind = ToolKind::kBash,
-        .exposure = ToolExposure::kDirect,
-        .read_only = false,
         .has_output_schema = true,
     },
     ToolSpec{
         .name = "edit",
+        .kind = ToolKind::kEdit,
+        .read_only = false,
+        .exposure = ToolExposure::kDirect,
         .description =
             "Edit a file with one or more unique, non-overlapping exact-text "
             "replacements, all matched against the original content.",
         .parameters_schema = kEditSchema,
         .output_summary = "a string",
-        .kind = ToolKind::kEdit,
-        .exposure = ToolExposure::kDirect,
-        .read_only = false,
         .has_output_schema = false,
     },
     ToolSpec{
         .name = "write",
+        .kind = ToolKind::kWrite,
+        .read_only = false,
+        .exposure = ToolExposure::kDirect,
         .description =
             "Write content to a file, creating missing parent directories and "
             "overwriting an existing file.",
         .parameters_schema = kWriteSchema,
         .output_summary = "a string",
-        .kind = ToolKind::kWrite,
-        .exposure = ToolExposure::kDirect,
-        .read_only = false,
         .has_output_schema = false,
     },
     ToolSpec{
         .name = "grep",
+        .kind = ToolKind::kGrep,
+        .read_only = true,
+        .exposure = ToolExposure::kDirect,
         .description =
             "Search file contents for a pattern. Returns matching lines with "
             "file paths and line numbers. Respects .gitignore. Output is "
@@ -665,39 +668,39 @@ constexpr ToolSpec kToolSpecs[] = {
             "lines are truncated to 500 chars.",
         .parameters_schema = kGrepSchema,
         .output_summary = "a string",
-        .kind = ToolKind::kGrep,
-        .exposure = ToolExposure::kDirect,
-        .read_only = true,
         .has_output_schema = false,
     },
     ToolSpec{
         .name = "find",
+        .kind = ToolKind::kFind,
+        .read_only = true,
+        .exposure = ToolExposure::kDirect,
         .description =
             "Search for files by glob pattern. Returns matching file paths "
             "relative to the search directory. Respects .gitignore. Output is "
             "truncated to 1000 results or 50KB (whichever is hit first).",
         .parameters_schema = kFindSchema,
         .output_summary = "a string",
-        .kind = ToolKind::kFind,
-        .exposure = ToolExposure::kDirect,
-        .read_only = true,
         .has_output_schema = false,
     },
     ToolSpec{
         .name = "ls",
+        .kind = ToolKind::kLs,
+        .read_only = true,
+        .exposure = ToolExposure::kDirect,
         .description =
             "List directory contents. Returns entries sorted alphabetically, "
             "with '/' suffix for directories. Includes dotfiles. Output is "
             "truncated to 500 entries or 50KB (whichever is hit first).",
         .parameters_schema = kLsSchema,
         .output_summary = "a string",
-        .kind = ToolKind::kLs,
-        .exposure = ToolExposure::kDirect,
-        .read_only = true,
         .has_output_schema = false,
     },
     ToolSpec{
         .name = "tool_search",
+        .kind = ToolKind::kToolSearch,
+        .read_only = false,
+        .exposure = ToolExposure::kModelOnly,
         .description =
             "# Tool discovery\n\nSearches over deferred tool metadata with "
             "BM25 and exposes matching tools for the next model call.\n\nSome "
@@ -707,22 +710,19 @@ constexpr ToolSpec kToolSpecs[] = {
             "discovery, always use `tool_search`.",
         .parameters_schema = kToolSearchSchema,
         .output_summary = "a string",
-        .kind = ToolKind::kToolSearch,
-        .exposure = ToolExposure::kModelOnly,
-        .read_only = false,
         .has_output_schema = false,
     },
     ToolSpec{
         .name = "codemode",
+        .kind = ToolKind::kCodemode,
+        .read_only = false,
+        .exposure = ToolExposure::kModelOnly,
         .description =
             "Run JavaScript that calls other tools. The input is raw "
             "JavaScript (not JSON, no code fence), run as an async function "
             "body in a QuickJS sandbox: top-level `await` and `return` work.",
         .parameters_schema = kCodemodeSchema,
         .output_summary = "a string",
-        .kind = ToolKind::kCodemode,
-        .exposure = ToolExposure::kModelOnly,
-        .read_only = false,
         .has_output_schema = false,
     },
 };

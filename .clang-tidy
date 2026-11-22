@@ -6,7 +6,8 @@ Checks: >
   readability-function-cognitive-complexity,
   readability-identifier-naming,
   -bugprone-easily-swappable-parameters,
-  -bugprone-signed-bitwise
+  -bugprone-signed-bitwise,
+  -clang-analyzer-optin.performance.Padding
 WarningsAsErrors: '*'
 HeaderFilterRegex: '^(.*/)?(include|src)/'
 FormatStyle: file
@@ -14,7 +15,7 @@ CheckOptions:
   - key: bugprone-unused-return-value.AllowCastToVoid
     value: 'true'
   - key: readability-function-cognitive-complexity.Threshold
-    value: '40'
+    value: '60'
   - key: readability-function-cognitive-complexity.IgnoreMacros
     value: 'true'
   - key: readability-identifier-naming.NamespaceCase

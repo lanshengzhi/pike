@@ -130,30 +130,35 @@ struct ListState {
 };
 
 struct MdRenderContext {
+  int width{80};
   const Theme* theme{nullptr};
   const MarkdownRenderOptions* options{nullptr};
+
   std::vector<std::string> lines{};
-  std::vector<ListState> list_stack{};
-  std::vector<std::vector<std::string>> table_rows{};
-  std::vector<std::string> current_table_row{};
   std::string current_block{};
-  std::string code_lang{};
-  std::string code_buffer{};
-  std::string list_marker{};
-  std::string link_url{};
-  std::string link_label{};
-  std::string current_cell{};
-  int width{80};
   int quote_depth{0};
   int heading_level{0};
+  bool in_code_block{false};
+  std::string code_lang{};
+  std::string code_buffer{};
+  std::vector<ListState> list_stack{};
+  bool pending_list_marker{false};
+  std::string list_marker{};
+
+  // Inline formatting stack.
   int bold_depth{0};
   int italic_depth{0};
   int strike_depth{0};
   int inline_code_depth{0};
-  bool in_code_block{false};
-  bool pending_list_marker{false};
   bool in_link{false};
+  std::string link_url{};
+  std::string link_label{};
+
+  // Table state.
   bool in_table{false};
+  std::vector<std::vector<std::string>> table_rows{};
+  std::vector<std::string> current_table_row{};
+  std::string current_cell{};
   bool in_table_cell{false};
 
   void EnsureBlankSeparator() {
