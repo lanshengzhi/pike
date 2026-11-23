@@ -156,16 +156,6 @@ struct ToolPipeline::Impl::BatchState
       return true;
     }
     active_cancel = [op = std::move(async_op)]() mutable { op.Cancel(); };
-    // ProcDriver::Spawn pumps EventLoop::RunUntil during exec confirmation,
-    // so Cancel() can arrive before start_fn returns.
-    if (cancelled || done || !*alive) {
-      auto cancel_fn = std::move(active_cancel);
-      active_cancel = {};
-      if (cancel_fn) {
-        cancel_fn();
-      }
-      return true;
-    }
     return false;
   }
 

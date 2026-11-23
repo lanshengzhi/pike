@@ -601,23 +601,33 @@ TEST_CASE("ProcDriver destruction hands in-flight children to the reactor") {
   CHECK(CountOpenFds() == fds_before);
 }
 
-TEST_CASE(
-    "ProcDriver Spawn keeps the reactor responsive while confirming exec") {
+TEST_CASE("ProcDriver Spawn returns non-blockingly without pumping RunUntil") {
   EventLoop loop;
   ProcDriver procs(loop);
 
-  // A Spawn that awaited exec confirmation with a raw blocking read would
-  // freeze every pending reactor event for the duration. The confirmation
-  // must be driven through the reactor instead: an already-expired timer
-  // scheduled before Spawn fires before Spawn returns.
+  // ADR-0012: Spawn must never pump EventLoop::RunUntil internally. An
+  // already-expired timer scheduled before Spawn must NOT fire until the
+  // caller pumps the reactor.
   bool failure_timer_fired = false;
   (void)loop.ScheduleTimer(EventLoop::Now(),
                            [&] { failure_timer_fired = true; });
-  const auto missing =
-      procs.Spawn({"/nonexistent/pike-no-such-binary"}, {}, {}, {});
-  REQUIRE(!missing.has_value());
-  CHECK(missing.error().code == pike::ErrorCode::kSubprocessFailed);
+  Captured failed_capture;
+  const auto missing = procs.Spawn({"/nonexistent/pike-no-such-binary"}, {}, {},
+                                   CaptureExit(failed_capture));
+  REQUIRE(missing.has_value());
+  CHECK(!failure_timer_fired);
+  CHECK(!failed_capture.finished);
+
+  REQUIRE(loop.RunUntil(*missing, EventLoop::Now() + 5s).has_value());
   CHECK(failure_timer_fired);
+  REQUIRE(failed_capture.finished);
+  CHECK(failed_capture.exit_callback_count == 1);
+  CHECK(failed_capture.outcome.reason == ProcDriver::ExitReason::kSpawnFailed);
+  CHECK(failed_capture.outcome.exec_errno == ENOENT);
+  REQUIRE(failed_capture.outcome.spawn_error.has_value());
+  CHECK(failed_capture.outcome.spawn_error->code ==
+        pike::ErrorCode::kSubprocessFailed);
+  CHECK(failed_capture.outcome.spawn_error->sys_or_http_code == ENOENT);
 
   bool success_timer_fired = false;
   (void)loop.ScheduleTimer(EventLoop::Now(),
@@ -626,37 +636,78 @@ TEST_CASE(
   const auto spawn =
       procs.Spawn({"/bin/sh", "-c", "exit 0"}, {}, {}, CaptureExit(captured));
   REQUIRE(spawn.has_value());
-  CHECK(success_timer_fired);
+  CHECK(!success_timer_fired);
+  CHECK(!captured.finished);
 
   const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
   REQUIRE(st.has_value());
+  CHECK(success_timer_fired);
   CHECK(captured.finished);
+  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
   CHECK(captured.outcome.exit_code == 0);
 }
 
-TEST_CASE("ProcDriver failed exec reaps the abandoned child on the reactor") {
+TEST_CASE(
+    "ProcDriver failed exec reports kSpawnFailed asynchronously and reaps the "
+    "child") {
   EventLoop loop;
   ProcDriver procs(loop);
   const long fds_before = CountOpenFds();
 
-  const auto missing =
-      procs.Spawn({"/nonexistent/pike-no-such-binary"}, {}, {}, {});
-  REQUIRE(!missing.has_value());
-  CHECK(missing.error().code == pike::ErrorCode::kSubprocessFailed);
+  // Case 1: missing executable (ENOENT).
+  {
+    Captured captured;
+    const auto missing = procs.Spawn({"/nonexistent/pike-no-such-binary"}, {},
+                                     {}, CaptureExit(captured));
+    REQUIRE(missing.has_value());
+    REQUIRE(loop.RunUntil(*missing, EventLoop::Now() + 5s).has_value());
+    REQUIRE(captured.finished);
+    CHECK(captured.exit_callback_count == 1);
+    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kSpawnFailed);
+    CHECK(captured.outcome.exec_errno == ENOENT);
+    REQUIRE(captured.outcome.spawn_error.has_value());
+    CHECK(captured.outcome.spawn_error->code ==
+          pike::ErrorCode::kSubprocessFailed);
+    CHECK(captured.outcome.spawn_error->sys_or_http_code == ENOENT);
+    CHECK(!procs.Cancel(*missing));
 
-  // The child that failed to exec is reaped by the reactor on a later
-  // dispatch rather than by a Spawn that waits for it: after pumping there
-  // must be no zombie, no survivor, and no leaked descriptors, and the
-  // driver must remain fully usable.
-  PumpUntilChildrenReaped(loop);
-  int status = 0;
-  errno = 0;
-  const pid_t reaped = waitpid(-1, &status, WNOHANG);
-  const int reap_errno = errno;
-  CHECK(reaped == -1);
-  CHECK(reap_errno == ECHILD);
-  CHECK(CountOpenFds() == fds_before);
+    int status = 0;
+    errno = 0;
+    const pid_t reaped = waitpid(-1, &status, WNOHANG);
+    const int reap_errno = errno;
+    CHECK(reaped == -1);
+    CHECK(reap_errno == ECHILD);
+    CHECK(CountOpenFds() == fds_before);
+  }
 
+  // Case 2: nonexistent working_directory (chdir fails with ENOENT).
+  {
+    ProcDriver::SpawnConfig config;
+    config.working_directory = "/nonexistent/pike-no-such-directory";
+    Captured captured;
+    const auto bad_cwd = procs.Spawn({"/bin/sh", "-c", "exit 0"}, config, {},
+                                     CaptureExit(captured));
+    REQUIRE(bad_cwd.has_value());
+    REQUIRE(loop.RunUntil(*bad_cwd, EventLoop::Now() + 5s).has_value());
+    REQUIRE(captured.finished);
+    CHECK(captured.exit_callback_count == 1);
+    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kSpawnFailed);
+    CHECK(captured.outcome.exec_errno == ENOENT);
+    REQUIRE(captured.outcome.spawn_error.has_value());
+    CHECK(captured.outcome.spawn_error->code ==
+          pike::ErrorCode::kSubprocessFailed);
+    CHECK(captured.outcome.spawn_error->sys_or_http_code == ENOENT);
+
+    int status = 0;
+    errno = 0;
+    const pid_t reaped = waitpid(-1, &status, WNOHANG);
+    const int reap_errno = errno;
+    CHECK(reaped == -1);
+    CHECK(reap_errno == ECHILD);
+    CHECK(CountOpenFds() == fds_before);
+  }
+
+  // Driver remains fully usable after failed spawns.
   Captured captured;
   const auto spawn =
       procs.Spawn({"/bin/sh", "-c", "exit 0"}, {}, {}, CaptureExit(captured));
@@ -664,33 +715,36 @@ TEST_CASE("ProcDriver failed exec reaps the abandoned child on the reactor") {
   const pike::Status st = loop.RunUntil(*spawn, EventLoop::Now() + 5s);
   REQUIRE(st.has_value());
   CHECK(captured.finished);
+  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
   CHECK(captured.outcome.exit_code == 0);
   CHECK(CountOpenFds() == fds_before);
 }
 
 TEST_CASE(
-    "ProcDriver spawn fails fast at the nested-pump depth limit and reaps the "
-    "child") {
+    "ProcDriver Spawn succeeds at max nested-pump depth without pumping "
+    "RunUntil") {
   EventLoop loop;
   ProcDriver procs(loop);
   const long fds_before = CountOpenFds();
 
-  // Descend kMaxPumpDepth nested RunUntil pumps (the ADR-0001 host-bridge
-  // shape). At the bottom the reactor refuses to nest another pump, and a
-  // Spawn attempted there must fail fast with kRecursionLimitExceeded
-  // instead of falling back to a poll that blocks the reactor thread for
-  // up to the exec-confirmation bound.
+  // Descend kMaxPumpDepth nested RunUntil pumps. At the bottom the reactor
+  // refuses any additional RunUntil call with kRecursionLimitExceeded, so
+  // Spawn succeeding proves it never pumps RunUntil internally.
+  std::optional<pike::OpId> spawned_op;
+  Captured captured;
   std::function<void(int)> descend = [&](int remaining) {
     if (remaining == 0) {
-      const auto spawn =
-          procs.Spawn({"/bin/sh", "-c", "sleep 0.2"}, {}, {}, {});
-      REQUIRE(!spawn.has_value());
-      CHECK(spawn.error().code == pike::ErrorCode::kRecursionLimitExceeded);
+      const auto probe = loop.CreateOp();
+      const pike::Status blocked = loop.RunUntil(probe, EventLoop::Now() + 1s);
+      REQUIRE(!blocked.has_value());
+      CHECK(blocked.error().code == pike::ErrorCode::kRecursionLimitExceeded);
+      loop.Complete(probe);
 
-      // Spawn must fail fast: it abandons the child to the reactor and
-      // returns without waiting for the kill or the reap. If it had
-      // blocked on either, the still-nested pumps below could not make
-      // progress. The reap itself is asserted once back at pump depth 0.
+      const auto spawn = procs.Spawn({"/bin/sh", "-c", "printf ok; exit 0"}, {},
+                                     {}, CaptureExit(captured));
+      REQUIRE(spawn.has_value());
+      spawned_op = *spawn;
+      CHECK(!captured.finished);
       return;
     }
     const pike::OpId op = loop.CreateOp();
@@ -703,32 +757,92 @@ TEST_CASE(
   };
   descend(pike::EventLoop::kMaxPumpDepth);
 
-  // The abandoned child was SIGKILLed and is reaped by the reactor, not by
-  // Spawn: after pumping, this process has no children left. If the
-  // pre-setsid kill had missed its window, the child would still be running
-  // and PumpUntilChildrenReaped would exhaust its beats.
-  PumpUntilChildrenReaped(loop);
+  REQUIRE(spawned_op.has_value());
+  REQUIRE(loop.RunUntil(*spawned_op, EventLoop::Now() + 5s).has_value());
+  REQUIRE(captured.finished);
+  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kExited);
+  CHECK(captured.outcome.exit_code == 0);
+  CHECK(captured.outcome.stdout_data == "ok");
+
   int status = 0;
   errno = 0;
   const pid_t reaped = waitpid(-1, &status, WNOHANG);
   const int reap_errno = errno;
   CHECK(reaped == -1);
   CHECK(reap_errno == ECHILD);
-
-  // The failed spawn leaked no pipe descriptors and no exec-pipe
-  // registration: a stale entry would shadow a reused fd number and make
-  // the next Spawn fail with kAlreadyExists.
   CHECK(CountOpenFds() == fds_before);
+}
 
-  Captured captured;
-  const auto respawn =
-      procs.Spawn({"/bin/sh", "-c", "exit 0"}, {}, {}, CaptureExit(captured));
-  REQUIRE(respawn.has_value());
-  const pike::Status st = loop.RunUntil(*respawn, EventLoop::Now() + 5s);
-  REQUIRE(st.has_value());
-  CHECK(captured.finished);
-  CHECK(captured.outcome.exit_code == 0);
-  CHECK(CountOpenFds() == fds_before);
+TEST_CASE(
+    "ProcDriver Cancel during exec-confirmation resolves cleanly as "
+    "kCancelled") {
+  EventLoop loop;
+  ProcDriver procs(loop);
+  const long fds_before = CountOpenFds();
+
+  // Case 1: Immediate Cancel() right after Spawn(), before pumping the loop.
+  {
+    bool timer_fired = false;
+    (void)loop.ScheduleTimer(EventLoop::Now(), [&] { timer_fired = true; });
+    Captured captured;
+    const auto spawn = procs.Spawn({"/bin/sh", "-c", "sleep 60"}, {}, {},
+                                   CaptureExit(captured));
+    REQUIRE(spawn.has_value());
+    CHECK(procs.Cancel(*spawn));
+    CHECK(!procs.Cancel(*spawn));
+    // Neither Spawn() nor Cancel() pumped the reactor.
+    CHECK(!timer_fired);
+
+    REQUIRE(loop.RunUntil(*spawn, EventLoop::Now() + 5s).has_value());
+    CHECK(timer_fired);
+    REQUIRE(captured.finished);
+    CHECK(captured.exit_callback_count == 1);
+    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kCancelled);
+    CHECK(captured.outcome.exit_code == -1);
+
+    int status = 0;
+    errno = 0;
+    CHECK(waitpid(-1, &status, WNOHANG) == -1);
+    CHECK(errno == ECHILD);
+    CHECK(CountOpenFds() == fds_before);
+  }
+
+  // Case 2: Cancel() during exec-confirmation even with a long
+  // termination_grace immediately terminates the unconfirmed child.
+  {
+    const auto start = EventLoop::Now();
+    ProcDriver::SpawnConfig config;
+    config.termination_grace = 5000ms;
+    Captured captured;
+    const auto spawn = procs.Spawn({"/bin/sh", "-c", "sleep 60"}, config, {},
+                                   CaptureExit(captured));
+    REQUIRE(spawn.has_value());
+    CHECK(procs.Cancel(*spawn));
+
+    REQUIRE(loop.RunUntil(*spawn, EventLoop::Now() + 5s).has_value());
+    CHECK(EventLoop::Now() - start < 2s);
+    REQUIRE(captured.finished);
+    CHECK(captured.exit_callback_count == 1);
+    CHECK(captured.outcome.reason == ProcDriver::ExitReason::kCancelled);
+    CHECK(CountOpenFds() == fds_before);
+  }
+
+  // Case 3: Destroying ProcDriver while a child is still confirming exec
+  // cleanly removes the exec watch/timer and hands reaping to the reactor.
+  {
+    {
+      ProcDriver doomed(loop);
+      const auto spawn =
+          doomed.Spawn({"/bin/sh", "-c", "sleep 60"}, {}, {}, {});
+      REQUIRE(spawn.has_value());
+    }
+    PumpUntilChildrenReaped(loop);
+    int status = 0;
+    errno = 0;
+    CHECK(waitpid(-1, &status, WNOHANG) == -1);
+    CHECK(errno == ECHILD);
+    CHECK(CountOpenFds() == fds_before);
+  }
 }
 
 TEST_CASE(
@@ -736,32 +850,24 @@ TEST_CASE(
   EventLoop loop;
   ProcDriver procs(loop);
   const long before = CountOpenFds();
-  int occupied = -1;
-  (void)loop.ScheduleTimer(EventLoop::Now(), [&] {
-    DIR* dir = opendir("/proc/self/fd");
-    REQUIRE(dir != nullptr);
-    while (dirent* entry = readdir(dir)) {
-      const int fd = std::atoi(entry->d_name);
-      if (fd <= 2) continue;
-      const std::string path = std::string("/proc/self/fd/") + entry->d_name;
-      char target[128]{};
-      const ssize_t n = readlink(path.c_str(), target, sizeof(target) - 1);
-      if (n > 0 && std::string_view(target, static_cast<std::size_t>(n)) ==
-                       "anon_inode:[pidfd]") {
-        occupied = fd;
-        break;
-      }
-    }
-    closedir(dir);
-    REQUIRE(occupied >= 0);
-    REQUIRE(
-        loop.RegisterFd(occupied, EPOLLIN, [](std::uint32_t) {}).has_value());
-  });
+
+  // Linux allocates the lowest unused fd numbers. Spawn opens out/err/exec
+  // pipes (6 fds), closes the 3 write ends (including the second lowest free
+  // fd), then opens pidfd which reuses that exact fd number. Pre-registering
+  // a stale watch on that fd forces ReapEntry::Start() to fail with
+  // kAlreadyExists without needing any nested pump inside Spawn().
+  int probe_pipe[2] = {-1, -1};
+  REQUIRE(pipe2(probe_pipe, O_NONBLOCK | O_CLOEXEC) == 0);
+  const int occupied = probe_pipe[1];
+  REQUIRE(loop.RegisterFd(occupied, EPOLLIN, [](std::uint32_t) {}).has_value());
+  close(probe_pipe[0]);
+  close(probe_pipe[1]);
+
   const auto spawn = procs.Spawn({"/bin/sh", "-c", "sleep 60"}, {}, {}, {});
-  REQUIRE(occupied >= 0);
   REQUIRE(!spawn.has_value());
-  // The test's registration owns no descriptor and must be removed even
-  // though the failed spawn closed its pidfd.
+  CHECK(spawn.error().code == pike::ErrorCode::kAlreadyExists);
+  // The test's stale registration must be removed even though the failed spawn
+  // closed its pidfd.
   (void)loop.RemoveFd(occupied);
   const auto marker = loop.CreateOp();
   (void)loop.ScheduleTimerAfter(200ms, [&] { loop.Complete(marker); });
@@ -899,10 +1005,18 @@ TEST_CASE("ProcDriver surfaces structured spawn errors") {
   REQUIRE(!empty.has_value());
   CHECK(empty.error().code == pike::ErrorCode::kInvalidArgument);
 
-  const auto missing =
-      procs.Spawn({"/nonexistent/pike-no-such-binary"}, {}, {}, {});
-  REQUIRE(!missing.has_value());
-  CHECK(missing.error().code == pike::ErrorCode::kSubprocessFailed);
+  Captured captured;
+  const auto missing = procs.Spawn({"/nonexistent/pike-no-such-binary"}, {}, {},
+                                   CaptureExit(captured));
+  REQUIRE(missing.has_value());
+  REQUIRE(loop.RunUntil(*missing, EventLoop::Now() + 5s).has_value());
+  REQUIRE(captured.finished);
+  CHECK(captured.outcome.reason == ProcDriver::ExitReason::kSpawnFailed);
+  CHECK(captured.outcome.exec_errno == ENOENT);
+  REQUIRE(captured.outcome.spawn_error.has_value());
+  CHECK(captured.outcome.spawn_error->code ==
+        pike::ErrorCode::kSubprocessFailed);
+  CHECK(captured.outcome.spawn_error->sys_or_http_code == ENOENT);
 }
 
 TEST_CASE(
@@ -1151,13 +1265,17 @@ TEST_CASE(
   REQUIRE(::raise(SIGUSR1) == 0);
   CHECK(g_test_usr1_hits == 1);
 
-  // A failed spawn must also leave the parent's signal mask restored.
-  const auto missing =
-      procs.Spawn({"/nonexistent/pike-no-such-binary"}, {}, {}, {});
-  REQUIRE(!missing.has_value());
+  // A failed exec must also leave the parent's signal mask restored.
+  Captured missing_captured;
+  const auto missing = procs.Spawn({"/nonexistent/pike-no-such-binary"}, {}, {},
+                                   CaptureExit(missing_captured));
+  REQUIRE(missing.has_value());
   sigset_t after_fail_mask{};
   REQUIRE(pthread_sigmask(SIG_SETMASK, nullptr, &after_fail_mask) == 0);
   CHECK(sigismember(&after_fail_mask, SIGUSR1) == 0);
+  REQUIRE(loop.RunUntil(*missing, EventLoop::Now() + 5s).has_value());
+  CHECK(missing_captured.outcome.reason ==
+        ProcDriver::ExitReason::kSpawnFailed);
   PumpUntilChildrenReaped(loop);
 }
 

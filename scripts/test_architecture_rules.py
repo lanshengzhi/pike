@@ -266,7 +266,8 @@ expect_fail(
     "Third-party kept private mismatch",
 )
 
-# 5. Reactor-native async core: no RunUntil in src/ai, src/session, src/tools (except CodemodeSandbox.cpp)
+# 5. Reactor-native async core: no RunUntil in src/support, src/config, src/ai, src/session, src/tools
+#    (except CodemodeSandbox.cpp, EventLoop.{hpp,cpp}, and HttpClient.cpp)
 expect_pass(
     "CodemodeSandbox.cpp may call RunUntil",
     rules.check_no_run_until(
@@ -275,13 +276,19 @@ expect_pass(
     ),
 )
 expect_pass(
-    "frontend and support may call RunUntil",
+    "frontend, EventLoop, and HttpClient::Send may call RunUntil",
     rules.check_no_run_until(
         "src/frontend/cli/PrintMode.cpp",
         'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
     ) + rules.check_no_run_until(
         "src/support/HttpClient.cpp",
         'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
+    ) + rules.check_no_run_until(
+        "src/support/EventLoop.cpp",
+        'Status EventLoop::RunUntil(OpId op, Deadline d) { return Ok(); }\n',
+    ) + rules.check_no_run_until(
+        "include/pike/support/EventLoop.hpp",
+        'Status RunUntil(OpId target, Deadline deadline);\n',
     ),
 )
 expect_pass(
@@ -290,6 +297,22 @@ expect_pass(
         "src/ai/MagpieGateway.cpp",
         '// Never call RunUntil here\nconst char* msg = "RunUntil banned";\n',
     ),
+)
+expect_fail(
+    "src/support/ProcDriver.cpp must not call RunUntil",
+    rules.check_no_run_until(
+        "src/support/ProcDriver.cpp",
+        'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
+    ),
+    "forbidden EventLoop::RunUntil",
+)
+expect_fail(
+    "include/pike/support (non-EventLoop) must not call RunUntil",
+    rules.check_no_run_until(
+        "include/pike/support/ProcDriver.hpp",
+        'inline void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
+    ),
+    "forbidden EventLoop::RunUntil",
 )
 expect_fail(
     "src/ai must not call RunUntil",

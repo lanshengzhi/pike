@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -75,6 +76,17 @@ std::string QueueDeliveryModeName(pike::config::QueueDeliveryMode mode) {
 namespace {
 
 std::string UserBashOutput(const pike::ProcDriver::Outcome& outcome) {
+  if (outcome.reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
+    if (outcome.spawn_error.has_value() &&
+        !outcome.spawn_error->message.empty()) {
+      return outcome.spawn_error->message;
+    }
+    if (outcome.exec_errno != 0) {
+      return std::string{"failed to exec subprocess: "} +
+             std::strerror(outcome.exec_errno);
+    }
+    return "failed to spawn subprocess";
+  }
   std::string output = outcome.stdout_data;
   if (!outcome.stderr_data.empty()) {
     if (!output.empty() && output.back() != '\n') {

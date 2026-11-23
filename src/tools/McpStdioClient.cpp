@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstring>
 #include <format>
 #include <memory>
 #include <unordered_map>
@@ -26,6 +27,16 @@ std::string ExitDescription(const ProcDriver::Outcome& outcome) {
       return "server exceeded its deadline";
     case ProcDriver::ExitReason::kCancelled:
       return "server was cancelled";
+    case ProcDriver::ExitReason::kSpawnFailed:
+      if (outcome.spawn_error.has_value() &&
+          !outcome.spawn_error->message.empty()) {
+        return outcome.spawn_error->message;
+      }
+      if (outcome.exec_errno != 0) {
+        return std::string{"failed to exec server: "} +
+               std::strerror(outcome.exec_errno);
+      }
+      return "failed to spawn server";
   }
   return "server stopped";
 }
@@ -221,9 +232,13 @@ struct McpStdioClient::Impl {
     while (!outbound.empty()) {
       auto written = procs.WriteStdin(server_op, outbound);
       if (!written.has_value()) {
-        FailClient(peer.Error(
-            McpErrorKind::kTransportClosed,
-            "cannot write to server stdin: " + written.error().message));
+        std::string message =
+            written.error().code == pike::ErrorCode::kSubprocessFailed
+                ? "failed to spawn MCP server '" + config.name +
+                      "': " + written.error().message
+                : "cannot write to server stdin: " + written.error().message;
+        FailClient(
+            peer.Error(McpErrorKind::kTransportClosed, std::move(message)));
         return;
       }
       if (*written == 0) {
@@ -275,7 +290,10 @@ struct McpStdioClient::Impl {
       stop_timer = 0;
     }
     peer.MarkEnded();
-    std::string message = ExitDescription(outcome);
+    std::string message = outcome.reason == ProcDriver::ExitReason::kSpawnFailed
+                              ? "failed to spawn MCP server '" + config.name +
+                                    "': " + ExitDescription(outcome)
+                              : ExitDescription(outcome);
     if (!stderr_lines.empty()) {
       message += " (last stderr: " + stderr_lines.back() + ")";
     }

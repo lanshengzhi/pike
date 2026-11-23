@@ -40,22 +40,30 @@ class ProcDriver {
  public:
   enum class Stream : std::uint8_t { kStdout = 0, kStderr = 1 };
 
-  // kExited:    child reaped normally; `exit_code` is valid.
-  // kSignaled:  child died from a signal; `term_signal` is valid.
-  // kTimeout:   deadline expired; the process group was terminated and reaped.
-  // kCancelled: Cancel() was requested; the process group was terminated and
-  //             reaped.
+  // kExited:      child reaped normally; `exit_code` is valid.
+  // kSignaled:    child died from a signal; `term_signal` is valid.
+  // kTimeout:     deadline expired; the process group was terminated and
+  //               reaped.
+  // kCancelled:   Cancel() was requested; the process group was terminated and
+  //               reaped.
+  // kSpawnFailed: child failed before exec completed (chdir/exec error or
+  //               exec-confirmation timeout); `exec_errno` carries the errno
+  //               (when non-zero) and `spawn_error` carries the structured
+  //               Error.
   enum class ExitReason : std::uint8_t {
     kExited = 0,
     kSignaled,
     kTimeout,
     kCancelled,
+    kSpawnFailed,
   };
 
   struct Outcome {
     ExitReason reason{ExitReason::kExited};
     int exit_code{-1};   // WEXITSTATUS when reason == kExited, -1 otherwise.
     int term_signal{0};  // WTERMSIG when reason == kSignaled, 0 otherwise.
+    int exec_errno{0};   // Child chdir/exec errno when reason == kSpawnFailed.
+    std::optional<Error> spawn_error{};  // Set when reason == kSpawnFailed.
     std::string stdout_data{};
     std::string stderr_data{};
     bool stdout_truncated{false};
@@ -86,8 +94,9 @@ class ProcDriver {
     // SIGKILL semantics.
     EventLoop::Milliseconds termination_grace{0};
     // When set, the child chdirs into this directory before exec; a chdir
-    // failure surfaces exactly like an exec failure (kSubprocessFailed with
-    // the errno in sys_or_http_code).
+    // failure surfaces asynchronously through ExitCallback with
+    // ExitReason::kSpawnFailed (`exec_errno` and `spawn_error` carrying
+    // kSubprocessFailed with the errno in sys_or_http_code).
     std::optional<std::string> working_directory{};
     // Environment variable overrides applied to the child's inherited
     // environment before exec. `env_unset` removes named keys first; `env_set`
@@ -129,14 +138,12 @@ class ProcDriver {
   // Spawns argv[0] with argv as its argument vector (no shell). The child's
   // stdin is connected to /dev/null unless SpawnConfig::stdin_pipe is set;
   // stdout/stderr are always streamed back.
-  // Returns the reactor operation id, or a structured error (the child
-  // failing to exec surfaces as ErrorCode::kSubprocessFailed). While
-  // confirming the exec, Spawn drives the reactor through a nested pump so
-  // timers and in-flight children stay responsive even if the kernel is slow
-  // to load the child. Exceeding the internal bound abandons the child and
-  // fails the spawn with ErrorCode::kTimeout; an exhausted nested-pump depth
-  // (or a registration failure) propagates that error after killing the child
-  // and handing reaping to the reactor.
+  // Returns the reactor operation id immediately without pumping the
+  // EventLoop (ADR-0012). Synchronous errors cover argument validation,
+  // pipe/fork/pidfd setup, and initial fd registration. Child chdir/exec
+  // failures and exec-confirmation timeouts are reported asynchronously
+  // through ExitCallback with ExitReason::kSpawnFailed (`exec_errno` and
+  // `spawn_error` populated).
   [[nodiscard]] Result<OpId> Spawn(std::vector<std::string> argv,
                                    SpawnConfig config, OutputCallback on_output,
                                    ExitCallback on_exit);
@@ -189,12 +196,9 @@ class ProcDriver {
   void OnGraceExpired(OpId op);
   void TryFinish(OpId op);
   void Finalize(OpId op);
-  // Waits for the child's exec-status pipe to resolve: returns the child's
-  // exec errno (0 when exec succeeded). Kills the child, abandons it to the
-  // reactor for reaping, and returns an error if confirmation never
-  // arrives.
-  [[nodiscard]] Result<int> AwaitExecConfirmation(pid_t pid, int exec_read_fd,
-                                                  int pidfd);
+  void OnExecReadable(OpId op);
+  void OnExecConfirmTimeout(OpId op);
+  void FailExecConfirmation(OpId op, int err_no, Error error);
 
   EventLoop& loop_;
   // Owns the registered pipe/pidfd descriptors; keyed by reactor OpId.

@@ -334,12 +334,17 @@ def check_source_layering(rel_path, source, *, _includes=None):
 FORBIDDEN_RUN_UNTIL_RE = re.compile(r'\bRunUntil\b')
 RUN_UNTIL_EXEMPT_PATHS = frozenset({
     'src/tools/CodemodeSandbox.cpp',
+    'src/support/EventLoop.cpp',
+    'include/pike/support/EventLoop.hpp',
+    'src/support/HttpClient.cpp',
 })
 RUN_UNTIL_BANNED_PREFIXES = (
+    'src/support/',
     'src/config/',
     'src/ai/',
     'src/session/',
     'src/tools/',
+    'include/pike/support/',
     'include/pike/config/',
     'include/pike/ai/',
     'include/pike/session/',

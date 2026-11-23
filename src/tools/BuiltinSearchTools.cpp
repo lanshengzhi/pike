@@ -1149,6 +1149,19 @@ pike::AsyncOp StartGrep(
           return;
         }
         auto cb = std::move(*cb_ptr);
+        if (outcome.reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
+          pike::Error err = outcome.spawn_error.value_or(
+              pike::MakeError(pike::ErrorCode::kSubprocessFailed,
+                              outcome.exec_errno != 0
+                                  ? std::string("grep failed to spawn rg: ") +
+                                        std::strerror(outcome.exec_errno)
+                                  : std::string("grep failed to spawn rg")));
+          if (err.sys_or_http_code == 0 && outcome.exec_errno != 0) {
+            err.WithSysOrHttpCode(outcome.exec_errno);
+          }
+          cb(std::unexpected(std::move(err)));
+          return;
+        }
         if (outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
           cb(pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted"));
           return;
@@ -1242,6 +1255,17 @@ std::vector<std::string> BuildFdArgv(const std::string& fd_path,
 pike::Result<std::string> FormatFdOutcome(
     const pike::ProcDriver::Outcome& outcome, const std::string& search_path,
     std::uint64_t effective_limit) {
+  if (outcome.reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
+    pike::Error err = outcome.spawn_error.value_or(pike::MakeError(
+        pike::ErrorCode::kSubprocessFailed,
+        outcome.exec_errno != 0 ? std::string("find failed to spawn fd: ") +
+                                      std::strerror(outcome.exec_errno)
+                                : std::string("find failed to spawn fd")));
+    if (err.sys_or_http_code == 0 && outcome.exec_errno != 0) {
+      err.WithSysOrHttpCode(outcome.exec_errno);
+    }
+    return std::unexpected(std::move(err));
+  }
   if (outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
     return pike::Fail(pike::ErrorCode::kCancelled, "Operation aborted");
   }
