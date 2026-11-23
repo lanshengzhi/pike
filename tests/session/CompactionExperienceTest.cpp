@@ -737,3 +737,51 @@ TEST_CASE(
   CHECK(resumed.messages[0].content == "[Compaction summary] UPDATED SUMMARY");
   CHECK(resumed.messages[1].content == "new work");
 }
+
+TEST_CASE(
+    "SessionCoordinator: manual compaction populates estimated_tokens_after "
+    "and details_json") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+
+  ConversationHistory history{"s-compact-estimate"};
+  const std::string filler(2000, 'x');
+  Append(history, ConversationRecord{UserPromptRecord{.text = filler}});
+  Append(history, ConversationRecord{AssistantTurnRecord{.text = filler}});
+  Append(history, ConversationRecord{UserPromptRecord{.text = "recent"}});
+
+  MockAdapter adapter{MockScript{}};
+  SessionCoordinator::Config config;
+  config.model = "mock-model";
+  config.compaction.keep_recent_tokens = 20;
+  config.summarizer =
+      [](const pike::session::CompactionPlan&) -> pike::Result<std::string> {
+    return std::string{"Short summary."};
+  };
+  SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
+
+  std::vector<pike::session::CompactionFinished> finished_patches;
+  const auto sub =
+      coordinator.Subscribe(0, [&](const pike::session::ReadModelEvent& ev) {
+        if (const auto* patch =
+                std::get_if<pike::session::ReadModelPatch>(&ev)) {
+          if (const auto* fin = std::get_if<pike::session::CompactionFinished>(
+                  &patch->payload)) {
+            finished_patches.push_back(*fin);
+          }
+        }
+      });
+  (void)sub;
+
+  REQUIRE(coordinator.Submit(SessionCommand{CompactSession{}}).has_value());
+  REQUIRE(finished_patches.size() == 1);
+  const auto& fin = finished_patches[0];
+  CHECK(fin.success);
+  CHECK(fin.summary == "Short summary.");
+  REQUIRE(fin.estimated_tokens_after.has_value());
+  CHECK(*fin.estimated_tokens_after > 0);
+  CHECK(*fin.estimated_tokens_after < fin.tokens_before);
+  CHECK(fin.details_json.empty());
+}

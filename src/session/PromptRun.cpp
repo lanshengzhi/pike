@@ -7,6 +7,7 @@
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/StreamEvent.hpp"
+#include "pike/ai/Thinking.hpp"
 #include "pike/config/ContextFiles.hpp"
 #include "ContextCompaction.hpp"
 #include "ContextCompiler.hpp"
@@ -834,6 +835,8 @@ struct SessionCoordinator::Impl::PromptRun
         .api = "openai-completions",
         .provider = host.Config().provider,
         .model = host.Config().model,
+        .thinking_level =
+            std::string{pike::ai::ThinkingLevelName(current_request.thinking)},
         .usage = turn_data.usage,
         .stop_reason = std::string{PiStopReason(turn_data.finish_reason,
                                                 RunOutcome::kCompleted)},
@@ -1023,6 +1026,9 @@ struct SessionCoordinator::Impl::PromptRun
                                !streamed.tool_calls.empty();
       if (committed_records > 0 || has_partial ||
           !host.History().entries().empty()) {
+        const pike::ai::ThinkingLevel effective_thinking =
+            !current_request.messages.empty() ? current_request.thinking
+                                              : host.Config().thinking;
         AssistantTurnRecord failed_turn{
             .text = streamed.text,
             .text_signature = streamed.text_signature,
@@ -1031,6 +1037,8 @@ struct SessionCoordinator::Impl::PromptRun
             .api = "openai-completions",
             .provider = host.Config().provider,
             .model = host.Config().model,
+            .thinking_level =
+                std::string{pike::ai::ThinkingLevelName(effective_thinking)},
             .usage = streamed.usage,
             .stop_reason = std::string{PiStopReason(finish_patch.finish_reason,
                                                     finish_patch.outcome)},

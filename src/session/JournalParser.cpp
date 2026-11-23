@@ -235,6 +235,7 @@ AssistantTurnRecord FromAssistantMessageWire(const AssistantMessageWire& wire,
   rec.api = wire.api;
   rec.provider = wire.provider;
   rec.model = wire.model;
+  rec.thinking_level = wire.thinkingLevel.value_or("");
   if (wire.usage.has_value()) {
     rec.usage = FromTokenUsageWire(*wire.usage);
   }

@@ -60,6 +60,7 @@ struct RunUserBash {
   std::optional<std::int32_t> timeout_ms{};
   // When true (`!!` prefix), recorded with `excludeFromContext: true`.
   bool exclude_from_context{false};
+  std::optional<std::string> request_id{};
 };
 
 // Replaces the model id used for subsequent Prompt Runs. Idle-only; frontend

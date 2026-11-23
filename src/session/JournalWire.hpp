@@ -155,6 +155,7 @@ struct AssistantMessageWire {
   std::string api{};
   std::string provider{};
   std::string model{};
+  std::optional<std::string> thinkingLevel{};
   std::optional<TokenUsageWire> usage{};
   std::optional<std::string> stopReason{};
   std::optional<std::string> errorMessage{};

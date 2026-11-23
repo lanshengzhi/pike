@@ -4,12 +4,19 @@
 
 #include "TempSessionDb.hpp"
 #include "pike/ai/InferenceRequest.hpp"
+#include "pike/ai/MockAdapter.hpp"
 #include "pike/ai/ModelMessage.hpp"
+#include "pike/ai/Thinking.hpp"
 #include "pike/session/RunOutcome.hpp"
+#include "pike/session/SessionCommand.hpp"
+#include "pike/session/SessionCoordinator.hpp"
+#include "pike/support/EventLoop.hpp"
+#include "pike/tools/ToolPipeline.hpp"
 #include "ContextCompiler.hpp"
 #include "ConversationHistory.hpp"
 #include "JournalCodec.hpp"
 #include "JournalWriter.hpp"
+#include "SessionTestHelpers.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
 #include <cstdio>
@@ -878,5 +885,124 @@ TEST_CASE(
     const std::string p = temp.dir() + "/bad_" + std::to_string(i) + ".jsonl";
     WriteFile(p, invalid_headers[i] + "\n");
     CHECK(!pike::session::detail::ReadSessionHeaderFast(p).has_value());
+  }
+}
+
+TEST_CASE(
+    "JournalCodec: AssistantTurnRecord thinkingLevel round-trips cleanly") {
+  AssistantTurnRecord with_thinking;
+  with_thinking.text = "reasoned reply";
+  with_thinking.provider = "anthropic";
+  with_thinking.model = "claude-sonnet-4-5";
+  with_thinking.thinking_level = "high";
+  with_thinking.stop_reason = "stop";
+  with_thinking.timestamp_ms = 1700000000123;
+
+  const std::string line_with = pike::session::detail::SerializeEntryLine(
+      "asst-1", "u-1", "2026-02-03T01:10:00.000Z", with_thinking);
+  glz::generic doc_with{};
+  REQUIRE(!glz::read_json(doc_with, line_with));
+  CHECK(doc_with["message"]["thinkingLevel"].get_string() == "high");
+
+  AssistantTurnRecord legacy_turn;
+  legacy_turn.text = "legacy reply";
+  legacy_turn.provider = "openai";
+  legacy_turn.model = "gpt-4o-mini";
+  legacy_turn.stop_reason = "stop";
+  legacy_turn.timestamp_ms = 1700000000456;
+
+  const std::string line_without = pike::session::detail::SerializeEntryLine(
+      "asst-2", "asst-1", "2026-02-03T01:11:00.000Z", legacy_turn);
+  glz::generic doc_without{};
+  REQUIRE(!glz::read_json(doc_without, line_without));
+  CHECK(!doc_without["message"].get_object().contains("thinkingLevel"));
+
+  const std::string jsonl =
+      R"({"type":"session","version":3,"id":"sess-thk","timestamp":"2026-02-03T01:00:00.000Z","cwd":"/tmp/thk"})"
+      "\n" +
+      line_with + "\n" + line_without + "\n";
+  auto parsed = pike::session::detail::ParseSessionFileContent(
+      "/tmp/thk/session.jsonl", jsonl);
+  REQUIRE(parsed.has_value());
+  REQUIRE(parsed->records.size() == 2);
+
+  const auto* r0 = std::get_if<AssistantTurnRecord>(&parsed->records[0].record);
+  const auto* r1 = std::get_if<AssistantTurnRecord>(&parsed->records[1].record);
+  REQUIRE(r0 != nullptr);
+  REQUIRE(r1 != nullptr);
+  CHECK(r0->thinking_level == "high");
+  CHECK(r1->thinking_level.empty());
+}
+
+TEST_CASE(
+    "PromptRun: records configured thinking_level on committed assistant "
+    "turns") {
+  pike::test::TempSessionDb temp;
+  pike::EventLoop loop;
+  pike::tools::ToolPipeline pipeline{loop, {.workspace_root = temp.dir()}};
+
+  SUBCASE("completed turn records high thinking level") {
+    pike::ai::MockTurn turn;
+    turn.events.push_back(pike::ai::TextDelta{.text = "done"});
+    turn.events.push_back(
+        pike::ai::StreamFinished{.reason = pike::ai::FinishReason::kStop});
+    pike::ai::MockScript script;
+    script.turns = {std::move(turn)};
+    pike::ai::MockAdapter adapter{std::move(script)};
+
+    pike::session::SessionCoordinator::Config cfg;
+    cfg.model = "claude-sonnet-4-5";
+    cfg.provider = "anthropic";
+    cfg.thinking = pike::ai::ThinkingLevel::kHigh;
+
+    ConversationHistory history{"s-think-ok"};
+    pike::session::SessionCoordinator coordinator{loop, adapter, pipeline,
+                                                  history, std::move(cfg)};
+    const auto st = pike::test::SubmitPromptAndWait(
+        loop, coordinator, pike::session::SubmitPrompt{"think carefully"});
+    REQUIRE(st.has_value());
+
+    const auto snap = coordinator.Snapshot();
+    const AssistantTurnRecord* committed = nullptr;
+    for (const auto& rec : snap.records) {
+      if (const auto* asst = std::get_if<AssistantTurnRecord>(&rec.record)) {
+        committed = asst;
+      }
+    }
+    REQUIRE(committed != nullptr);
+    CHECK(committed->thinking_level == "high");
+  }
+
+  SUBCASE("failed turn with partial output records medium thinking level") {
+    pike::ai::MockTurn turn;
+    turn.events.push_back(pike::ai::TextDelta{.text = "partial"});
+    turn.terminal_error =
+        pike::MakeError(pike::ErrorCode::kUpstreamServerError, "upstream down");
+    pike::ai::MockScript script;
+    script.turns = {std::move(turn)};
+    pike::ai::MockAdapter adapter{std::move(script)};
+
+    pike::session::SessionCoordinator::Config cfg;
+    cfg.model = "claude-sonnet-4-5";
+    cfg.provider = "anthropic";
+    cfg.thinking = pike::ai::ThinkingLevel::kMedium;
+
+    ConversationHistory history{"s-think-err"};
+    pike::session::SessionCoordinator coordinator{loop, adapter, pipeline,
+                                                  history, std::move(cfg)};
+    const auto st = pike::test::SubmitPromptAndWait(
+        loop, coordinator, pike::session::SubmitPrompt{"fail partway"});
+    CHECK(!st.has_value());
+
+    const auto snap = coordinator.Snapshot();
+    const AssistantTurnRecord* committed = nullptr;
+    for (const auto& rec : snap.records) {
+      if (const auto* asst = std::get_if<AssistantTurnRecord>(&rec.record)) {
+        committed = asst;
+      }
+    }
+    REQUIRE(committed != nullptr);
+    CHECK(committed->stop_reason == "error");
+    CHECK(committed->thinking_level == "medium");
   }
 }

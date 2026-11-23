@@ -400,6 +400,26 @@ struct RpcSessionDriver::Impl {
                             }));
       return true;
     }
+    if (type == "get_entries") {
+      auto cmd = ParseCommandWire<wire::RpcGetEntriesCommandWire>(line);
+      if (!cmd.has_value()) {
+        Emit(MakeErrorResponse(id, "get_entries", cmd.error().message));
+        return true;
+      }
+      const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
+      auto entries = BuildEntriesWire(snap, cmd->since);
+      if (!entries.has_value()) {
+        Emit(MakeErrorResponse(id, "get_entries", entries.error().message));
+        return true;
+      }
+      Emit(MakeDataResponse(id, "get_entries", std::move(*entries)));
+      return true;
+    }
+    if (type == "get_tree") {
+      const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
+      Emit(MakeDataResponse(id, "get_tree", BuildTreeWire(snap)));
+      return true;
+    }
     if (type == "get_available_models") {
       auto cmd = ParseCommandWire<wire::RpcGetAvailableModelsCommandWire>(line);
       if (!cmd.has_value()) {
@@ -777,6 +797,7 @@ struct RpcSessionDriver::Impl {
         pike::session::SessionCommand{pike::session::RunUserBash{
             .command = *cmd->command,
             .exclude_from_context = cmd->excludeFromContext.value_or(false),
+            .request_id = id,
         }});
     if (!st.has_value()) {
       pending_bash.reset();

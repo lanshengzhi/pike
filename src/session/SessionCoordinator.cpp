@@ -40,7 +40,8 @@ std::vector<ReadLabel> ProjectLabels(const ConversationHistory& history) {
   std::vector<ReadLabel> labels;
   labels.reserve(history.ResolvedLabels().size());
   for (const auto& [target_id, pair] : history.ResolvedLabels()) {
-    labels.push_back(ReadLabel{.target_id = target_id, .label = pair.first});
+    labels.push_back(ReadLabel{
+        .target_id = target_id, .label = pair.first, .timestamp = pair.second});
   }
   std::sort(labels.begin(), labels.end(),
             [](const ReadLabel& a, const ReadLabel& b) {
@@ -57,6 +58,7 @@ std::vector<ReadRecord> ProjectRecords(const ConversationHistory& history) {
         .id = entry.id,
         .parent_id = entry.parent_id,
         .record = entry.record,
+        .timestamp = entry.timestamp,
     });
   }
   return records;
@@ -381,12 +383,14 @@ Result<std::string> SessionCoordinator::Impl::CommitRecord(
           .record_id = entry.id,
           .parent_id = entry.parent_id,
           .record = entry.record,
+          .timestamp = entry.timestamp,
       });
     } else {
       Publish(RecordAppended{
           .record_id = entry.id,
           .parent_id = entry.parent_id,
           .record = entry.record,
+          .timestamp = entry.timestamp,
       });
     }
   }
@@ -590,8 +594,22 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
   auto done = std::make_shared<bool>(false);
   std::string cmd_copy = command.command;
   const bool exclude_from_context = command.exclude_from_context;
+  std::optional<std::string> req_id = command.request_id;
   auto spawned = user_bash_procs.Spawn(
-      {"/bin/sh", "-c", command.command}, std::move(spawn), {},
+      {"/bin/sh", "-c", command.command}, std::move(spawn),
+      [this, alive_ref, done, req_id = std::move(req_id)](
+          pike::ProcDriver::Stream stream, std::string_view data) {
+        if (!*alive_ref || *done || data.empty()) {
+          return;
+        }
+        Publish(UserBashOutputDelta{
+            .request_id = req_id,
+            .stream = stream == pike::ProcDriver::Stream::kStderr
+                          ? ReadToolStream::kStderr
+                          : ReadToolStream::kStdout,
+            .text = std::string{data},
+        });
+      },
       [this, alive_ref, done, cmd = cmd_copy, exclude_from_context](
           pike::OpId op, const pike::ProcDriver::Outcome& outcome) {
         if (!*alive_ref || *done) {

@@ -1,5 +1,7 @@
 #include <doctest/doctest.h>
 
+#include <glaze/glaze.hpp>
+
 #include "LoopbackHttpServer.hpp"
 #include "pike/cli/McpCommand.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
@@ -1181,4 +1183,235 @@ TEST_CASE(
     CHECK((*runtime)->ModelIds() == std::vector<std::string>{"mock/a"});
     (void)op;
   }
+}
+
+TEST_CASE("McpCommand: add/list/remove/logout parity flags and JSON output") {
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string agent_dir = dir.Path() + "/agent";
+  const std::string workspace = dir.Path() + "/workspace";
+  REQUIRE(std::system(
+              ("mkdir -p '" + agent_dir + "' '" + workspace + "'").c_str()) ==
+          0);
+  auto run_mcp = [&](std::vector<std::string_view> args, std::string* out,
+                     std::string* err) {
+    return pike::cli::RunMcpCommand(args, workspace, agent_dir, out, err);
+  };
+
+  // 1. Empty `list --json` and `help` exit cleanly with valid JSON/usage.
+  {
+    std::string out;
+    std::string err;
+    CHECK(run_mcp({"list", "--json"}, &out, &err) == 0);
+    glz::generic doc{};
+    REQUIRE(!glz::read_json(doc, out));
+    CHECK(doc["servers"].get_array().empty());
+
+    out.clear();
+    err.clear();
+    CHECK(run_mcp({"help"}, &out, &err) == 0);
+    CHECK(out.find("--bearer-token-env-var") != std::string::npos);
+  }
+
+  // 2. `add` with `-l` / `--url` / `--header KEY=VALUE` /
+  // `--bearer-token-env-var` / `--oauth-*` writes .pike/mcp.json.
+  {
+    std::string out;
+    std::string err;
+    CHECK(run_mcp({"add",
+                   "remote_oauth",
+                   "-l",
+                   "--url",
+                   "https://mcp.example.com/mcp",
+                   "--header",
+                   "X-Alpha=one=two",
+                   "--header",
+                   "X-Beta: three",
+                   "--bearer-token-env-var",
+                   "MCP_API_TOKEN",
+                   "--oauth-client-id",
+                   "cid-1",
+                   "--oauth-client-secret",
+                   "sec-1",
+                   "--oauth-callback-port",
+                   "8765",
+                   "--oauth-client-name",
+                   "PikeClient",
+                   "--oauth-client-registration",
+                   "dcr",
+                   "--description",
+                   "OAuth remote"},
+                  &out, &err) == 0);
+    const std::string proj_cfg_path = workspace + "/.pike/mcp.json";
+    std::ifstream ifs(proj_cfg_path);
+    REQUIRE(ifs.good());
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    glz::generic cfg_doc{};
+    REQUIRE(!glz::read_json(cfg_doc, ss.str()));
+    const auto& srv = cfg_doc["mcpServers"]["remote_oauth"];
+    CHECK(srv["type"].get_string() == "http");
+    CHECK(srv["url"].get_string() == "https://mcp.example.com/mcp");
+    CHECK(srv["headers"]["X-Alpha"].get_string() == "one=two");
+    CHECK(srv["headers"]["X-Beta"].get_string() == "three");
+    CHECK(srv["headers"]["Authorization"].get_string() ==
+          "Bearer ${MCP_API_TOKEN}");
+    CHECK(srv["oauth"]["clientId"].get_string() == "cid-1");
+    CHECK(srv["oauth"]["clientSecret"].get_string() == "sec-1");
+    CHECK(srv["oauth"]["callbackPort"].get_number() == 8765);
+    CHECK(srv["oauth"]["clientName"].get_string() == "PikeClient");
+    CHECK(srv["oauth"]["clientRegistration"].get_string() == "dcr");
+
+    // Clean up project entry before `list --json` (since DecodeOAuthWire
+    // requires authorizationEndpoint/tokenEndpoint for runtime loading).
+    out.clear();
+    err.clear();
+    CHECK(run_mcp({"remove", "-l", "remote_oauth"}, &out, &err) == 0);
+  }
+
+  // 3. `list --json` reports enabled/disabled HTTP + stdio servers and scopes;
+  // `logout` & `remove` honor `--local` / `-l`.
+  {
+    std::string out;
+    std::string err;
+    CHECK(run_mcp({"add", "local_http", "--local", "--url",
+                   "https://local.example/mcp", "--header", "X-Key=val"},
+                  &out, &err) == 0);
+    CHECK(run_mcp({"add", "user_http", "https://user.example/mcp"}, &out,
+                  &err) == 0);
+    CHECK(run_mcp({"add", "user_stdio", "--disabled", "--", "/bin/echo", "hi"},
+                  &out, &err) == 0);
+
+    out.clear();
+    err.clear();
+    CHECK(run_mcp({"list", "--json"}, &out, &err) == 0);
+    glz::generic doc{};
+    REQUIRE(!glz::read_json(doc, out));
+    const auto& servers = doc["servers"].get_array();
+    REQUIRE(servers.size() == 3);
+
+    bool saw_local_http = false;
+    bool saw_user_stdio = false;
+    for (const auto& s : servers) {
+      if (s["name"].get_string() == "local_http") {
+        saw_local_http = true;
+        CHECK(s["scope"].get_string() == "project");
+        CHECK(s["transport"].get_string() == "http");
+        CHECK(s["enabled"].get_boolean() == true);
+        CHECK(s["state"].get_string() == "configured");
+        CHECK(s["url"].get_string() == "https://local.example/mcp");
+      } else if (s["name"].get_string() == "user_stdio") {
+        saw_user_stdio = true;
+        CHECK(s["scope"].get_string() == "user");
+        CHECK(s["transport"].get_string() == "stdio");
+        CHECK(s["enabled"].get_boolean() == false);
+        CHECK(s["state"].get_string() == "disabled");
+        CHECK(s["command"].get_string() == "/bin/echo");
+        REQUIRE(s["args"].get_array().size() == 1);
+        CHECK(s["args"].get_array()[0].get_string() == "hi");
+      }
+    }
+    CHECK(saw_local_http);
+    CHECK(saw_user_stdio);
+
+    out.clear();
+    err.clear();
+    CHECK(run_mcp({"logout", "local_http", "-l"}, &out, &err) == 0);
+    CHECK(run_mcp({"logout", "user_http", "-l"}, &out, &err) == 1);
+    CHECK(err.find("not defined in local .pike/mcp.json") != std::string::npos);
+
+    out.clear();
+    err.clear();
+    CHECK(run_mcp({"remove", "--local", "local_http"}, &out, &err) == 0);
+  }
+
+  // 4. Flag validation errors return exit code 2.
+  const std::vector<std::vector<std::string_view>> invalid_calls{
+      {"list", "--bogus"},
+      {"add", "s", "--url", "https://x.test/mcp", "--oauth-callback-port", "0"},
+      {"add", "s", "--url", "https://x.test/mcp", "--oauth-callback-port",
+       "70000"},
+      {"add", "s", "--url", "https://x.test/mcp", "--oauth-client-registration",
+       "bogus"},
+      {"add", "s", "--url", "https://x.test/mcp", "--bearer-token-env-var",
+       "1BAD"},
+      {"add", "s", "--url", "https://x.test/mcp", "https://other.test/mcp"},
+      {"add", "s", "--transport", "stdio", "--url", "https://x.test/mcp"},
+      {"add", "s", "--header", "A=B", "--", "/bin/true"},
+      {"add", "s", "--oauth-client-id", "c1", "--", "/bin/true"},
+      {"add", "s", "--env", "K=V", "--url", "https://x.test/mcp"},
+  };
+  for (const auto& args : invalid_calls) {
+    std::string out;
+    std::string err;
+    CHECK(pike::cli::RunMcpCommand(args, workspace, agent_dir, &out, &err) ==
+          2);
+  }
+}
+
+TEST_CASE("McpCommand: login enforces -l local scope and --timeout deadline") {
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string agent_dir = dir.Path() + "/agent";
+  const std::string workspace = dir.Path() + "/workspace";
+  REQUIRE(std::system(("mkdir -p '" + agent_dir + "' '" + workspace + "/.pike'")
+                          .c_str()) == 0);
+  auto run_mcp = [&](std::vector<std::string_view> args, std::string* out,
+                     std::string* err) {
+    return pike::cli::RunMcpCommand(args, workspace, agent_dir, out, err);
+  };
+
+  auto write_text = [](const std::string& p, const std::string& body) {
+    std::ofstream ofs(p);
+    REQUIRE(ofs.good());
+    ofs << body;
+    REQUIRE(ofs.good());
+  };
+  write_text(agent_dir + "/mcp.json", R"({
+    "mcpServers": {
+      "user_oauth": {
+        "type": "http",
+        "url": "https://user.example/mcp",
+        "oauth": {
+          "clientId": "u-cid",
+          "authorizationEndpoint": "https://user.example/authorize",
+          "tokenEndpoint": "https://user.example/token"
+        }
+      }
+    }
+  })");
+  write_text(workspace + "/.pike/mcp.json", R"({
+    "mcpServers": {
+      "proj_oauth": {
+        "type": "http",
+        "url": "http://127.0.0.1:1/mcp",
+        "oauth": {
+          "clientId": "p-cid",
+          "authorizationEndpoint": "http://127.0.0.1:1/authorize",
+          "tokenEndpoint": "http://127.0.0.1:1/token"
+        }
+      }
+    }
+  })");
+
+  std::string out;
+  std::string err;
+  CHECK(run_mcp({"login", "user_oauth", "-l"}, &out, &err) == 1);
+  CHECK(err.find("not defined in local .pike/mcp.json") != std::string::npos);
+
+  out.clear();
+  err.clear();
+  CHECK(run_mcp({"login", "proj_oauth", "--timeout", "bad"}, &out, &err) == 2);
+
+  out.clear();
+  err.clear();
+  const auto start = std::chrono::steady_clock::now();
+  const int rc =
+      run_mcp({"login", "-l", "proj_oauth", "--timeout", "0.05"}, &out, &err);
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+  CHECK(rc == 1);
+  CHECK_FALSE(err.empty());
+  CHECK(elapsed_ms < 5000);
 }
