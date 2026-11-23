@@ -304,7 +304,7 @@ name must match `[A-Za-z0-9_-]{1,64}` and be unique. String values support
 | `~/.pike/agent/mcp.json` | MCP server definitions (merged with trusted `.pike/mcp.json`) |
 | `~/.pike/agent/mcp-credentials.json` | OAuth tokens for MCP servers |
 | `~/.pike/agent/sessions/--<encoded-cwd>--/*.jsonl` | `pi` JSONL v3 session files |
-| `~/.pike/agent/{keybindings.json,themes/,skills/,prompts/}` | Keybindings, custom themes, Skills, and Prompt Templates |
+| `~/.pike/agent/{keybindings.json,themes/,skills/,prompts/}` | Keybindings ([docs/keybindings.md](docs/keybindings.md)), custom themes ([docs/themes.md](docs/themes.md)), Skills, and Prompt Templates |
 | `$XDG_CACHE_HOME/pike-fetchcontent/` | Shared FetchContent downloads and source checkouts; build outputs are local |
 | `build/dev/` | Default local build tree (`pike`, `pike_tests`, fixture servers) |
 
@@ -412,6 +412,8 @@ docs/                  ADRs, settings reference, module map, alignment roadmap, 
 - [AGENTS.md](AGENTS.md) — operational playbook: verification commands, engineering rules, layering.
 - [GLOSSARY.md](GLOSSARY.md) — authoritative domain vocabulary.
 - [docs/settings.md](docs/settings.md) — `settings.json` field reference (anchored to `pi v1.6.0`).
+- [docs/keybindings.md](docs/keybindings.md) — `keybindings.json` action reference (anchored to `pi v1.6.0`).
+- [docs/themes.md](docs/themes.md) — `theme.json` schema and color token reference (anchored to `pi v1.6.0`).
 - [docs/module-dependencies.md](docs/module-dependencies.md) — CMake layer map and protocol boundaries.
 - [docs/pi-alignment-roadmap.md](docs/pi-alignment-roadmap.md) — `pi`-alignment boundaries and phased migration plan ([#21](https://github.com/lanshengzhi/pike/issues/21)).
 - [Agentic Ergonomics standard](docs/agents/agentic-ergonomics.md) — six dimensions, review evidence, lifecycle gates.

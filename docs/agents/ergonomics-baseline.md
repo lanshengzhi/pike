@@ -57,16 +57,12 @@ Overall: **4/4 (100%) success, 0 human navigation or rescue**.
 
 Low-priority backlog items tracked against the baseline (refreshed 2026-11-23):
 
-1. **Completed decompositions (cleared):** `SessionCoordinator.cpp` (1,901 → 947 LOC), `CodemodeSandbox.cpp` (1,739 → 527 LOC), `McpOAuth.cpp` (1,681 → 704 LOC), and `MagpieGateway.cpp` (split into `MagpieGateway.cpp`, `MagpieCatalog.cpp`, `MagpieRequestEncoding.cpp`). Largest remaining `.cpp` file is `src/tools/BuiltinSearchTools.cpp` (`1,410` LOC); **0 files exceed 1,500 LOC**.
-2. **Completed settings schema governance (cleared):** Pinned `pi v1.6.0` `Spec Snapshot` + `Parity Manifest` (`spec/pi/`), declarative `SettingsWire`, [`docs/settings.md`](../settings.md) mechanical coverage check (`scripts/check_pi_parity.py`), and direct `UpdateUserSettings` unit tests in `tests/config/ConfigModuleTest.cpp` ([ADR-0013](../adr/0013-pi-schema-snapshot-and-parity-manifest.md)).
-3. **Next parity slices:** Extend `Spec Snapshot` + `Parity Manifest` + `Wire Struct` governance to `keybindings.schema.json`, `theme.schema.json`, `--mode json`/`rpc`, and JSONL v3.
-4. **Targeted `check.sh` relink optimization:** Explore `--target pike_tests` /
-   `--checks-only` modes when relinking `pike` is unnecessary for unit-only
-   tests (note: E2E tests depend on the `pike` binary via
-   `add_dependencies(pike_tests pike ...)`).
-5. **Second agent family benchmark run:** Run the fixed 4-task benchmark with a
-   second agent family per [`agentic-ergonomics.md`](./agentic-ergonomics.md)
-   ("at least two agent families when available").
+1. **Completed decompositions (cleared):** `SessionCoordinator.cpp` (1,901 → 947 LOC), `CodemodeSandbox.cpp` (1,739 → 527 LOC), `McpOAuth.cpp` (1,681 → 704 LOC), and `MagpieGateway.cpp` (split into `MagpieGateway.cpp`, `MagpieCatalog.cpp`, `MagpieRequestEncoding.cpp`).
+2. **Completed `pi v1.6.0` Schema-Driven / `Wire Struct` governance (cleared):** Pinned `Spec Snapshot` + `Parity Manifest` + mechanical 4-way checks (`scripts/check_pi_parity.py`) for `settings.schema.json` ([`docs/settings.md`](../settings.md)), `keybindings.schema.json` ([`docs/keybindings.md`](../keybindings.md)), and `theme.schema.json` ([`docs/themes.md`](../themes.md)); migrated `--mode json`/`rpc`, JSONL v3 journal codec, and `mcp.json` onto declarative `glaze` `Wire Struct`s with zero legacy migration debt ([ADR-0013](../adr/0013-pi-schema-snapshot-and-parity-manifest.md)).
+3. **Completed L1 `check.sh` targeted relink optimization (cleared):** Decoupled `pike_tests` build dependencies in `CMakeLists.txt` and added exact fail-closed doctest XML + transitive macro scanning in `scripts/check.sh` (`scripts/test_check_sh.py`), avoiding `pike` relinks on unit-only targeted filters (up to 1.87× faster warm loop) while guaranteeing E2E/PTY binaries stay fresh.
+4. **Remaining backlog:**
+   - Second agent family run of the fixed 4-task fresh-agent benchmark per [`agentic-ergonomics.md`](./agentic-ergonomics.md) ("at least two agent families when available").
+   - Track remaining deferred `keybindings` (44 actions) and `theme.export` parity items under `#28`.
 
 ## Related documents
 
