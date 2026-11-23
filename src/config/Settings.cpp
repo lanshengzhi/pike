@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -810,6 +811,173 @@ glz::generic LoadRawSettingsFile(const std::string& path,
   return parsed;
 }
 
+template <typename EnsureFn>
+void ApplyModelAndNetworkPatch(glz::generic::object_t& obj,
+                               const UserSettingsPatch& patch,
+                               EnsureFn& ensure_subobject) {
+  if (patch.default_provider.has_value()) {
+    obj["defaultProvider"] = *patch.default_provider;
+  }
+  if (patch.default_model.has_value()) {
+    obj["defaultModel"] = *patch.default_model;
+  }
+  if (patch.default_thinking_level.has_value()) {
+    obj["defaultThinkingLevel"] = *patch.default_thinking_level;
+  }
+  if (!patch.model_thinking_levels.empty()) {
+    auto& levels_obj = ensure_subobject("modelThinkingLevels");
+    for (const auto& [model_key, level_opt] : patch.model_thinking_levels) {
+      if (level_opt.has_value() && !level_opt->empty()) {
+        levels_obj[model_key] = *level_opt;
+      } else {
+        levels_obj.erase(model_key);
+      }
+    }
+    if (levels_obj.empty()) {
+      obj.erase("modelThinkingLevels");
+    }
+  }
+  if (patch.transport.has_value()) {
+    obj["transport"] = *patch.transport;
+  }
+  if (patch.http_idle_timeout_ms.has_value()) {
+    if (*patch.http_idle_timeout_ms == 0) {
+      obj["httpIdleTimeoutMs"] = std::string{"disabled"};
+    } else {
+      obj["httpIdleTimeoutMs"] =
+          static_cast<double>(*patch.http_idle_timeout_ms);
+    }
+  }
+  if (patch.cache_warming.has_value()) {
+    obj["cacheWarming"] = *patch.cache_warming;
+  }
+  if (patch.clear_enabled_models) {
+    obj.erase("enabledModels");
+  } else if (patch.enabled_models.has_value()) {
+    glz::generic::array_t arr;
+    arr.reserve(patch.enabled_models->size());
+    for (const std::string& m : *patch.enabled_models) {
+      arr.emplace_back(m);
+    }
+    obj["enabledModels"] = arr;
+  }
+}
+
+void ApplyDisplayAndBehaviorPatch(glz::generic::object_t& obj,
+                                  const UserSettingsPatch& patch) {
+  if (patch.theme.has_value()) {
+    obj["theme"] = *patch.theme;
+  }
+  if (patch.tui_mode.has_value()) {
+    obj["tuiMode"] = *patch.tui_mode;
+  }
+  if (patch.fullscreen_exit_output.has_value()) {
+    obj["fullscreenExitOutput"] = *patch.fullscreen_exit_output;
+  }
+  if (patch.fullscreen_scrollbar.has_value()) {
+    obj["fullscreenScrollbar"] = *patch.fullscreen_scrollbar;
+  }
+  if (patch.fullscreen_copy_on_select.has_value()) {
+    obj["fullscreenCopyOnSelect"] = *patch.fullscreen_copy_on_select;
+  }
+  if (patch.fullscreen_wheel_scroll_lines.has_value()) {
+    const std::string& raw_val = *patch.fullscreen_wheel_scroll_lines;
+    std::uint64_t numeric = 0;
+    const char* const begin = raw_val.data();
+    const char* const end = begin + raw_val.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, numeric);
+    if (raw_val != "auto" && ec == std::errc{} && ptr == end) {
+      obj["fullscreenWheelScrollLines"] = static_cast<double>(numeric);
+    } else {
+      obj["fullscreenWheelScrollLines"] = raw_val;
+    }
+  }
+  if (patch.hide_thinking_block.has_value()) {
+    obj["hideThinkingBlock"] = *patch.hide_thinking_block;
+  }
+  if (patch.show_cache_miss_notices.has_value()) {
+    obj["showCacheMissNotices"] = *patch.show_cache_miss_notices;
+  }
+  if (patch.quiet_startup.has_value()) {
+    if (*patch.quiet_startup == "header") {
+      obj["quietStartup"] = std::string{"header"};
+    } else {
+      obj["quietStartup"] = (*patch.quiet_startup == "true");
+    }
+  }
+  if (patch.default_project_trust.has_value()) {
+    obj["defaultProjectTrust"] =
+        std::string{DefaultProjectTrustName(*patch.default_project_trust)};
+  }
+  if (patch.double_escape_action.has_value()) {
+    obj["doubleEscapeAction"] = *patch.double_escape_action;
+  }
+  if (patch.tree_filter_mode.has_value()) {
+    obj["treeFilterMode"] = *patch.tree_filter_mode;
+  }
+  if (patch.enable_skill_commands.has_value()) {
+    obj["enableSkillCommands"] = *patch.enable_skill_commands;
+  }
+  if (patch.editor_padding_x.has_value()) {
+    obj["editorPaddingX"] = static_cast<double>(*patch.editor_padding_x);
+  }
+  if (patch.output_pad.has_value()) {
+    obj["outputPad"] = static_cast<double>(*patch.output_pad);
+  }
+  if (patch.autocomplete_max_visible.has_value()) {
+    obj["autocompleteMaxVisible"] =
+        static_cast<double>(*patch.autocomplete_max_visible);
+  }
+  if (patch.show_hardware_cursor.has_value()) {
+    obj["showHardwareCursor"] = *patch.show_hardware_cursor;
+  }
+}
+
+template <typename EnsureFn>
+void ApplyNestedSettingsPatch(glz::generic::object_t& obj,
+                              const UserSettingsPatch& patch,
+                              EnsureFn& ensure_subobject) {
+  if (patch.steering_mode.has_value()) {
+    obj["steeringMode"] = *patch.steering_mode == QueueDeliveryMode::kAll
+                              ? std::string{"all"}
+                              : std::string{"one-at-a-time"};
+  }
+  if (patch.follow_up_mode.has_value()) {
+    obj["followUpMode"] = *patch.follow_up_mode == QueueDeliveryMode::kAll
+                              ? std::string{"all"}
+                              : std::string{"one-at-a-time"};
+  }
+  if (patch.auto_compaction_enabled.has_value()) {
+    ensure_subobject("compaction")["enabled"] = *patch.auto_compaction_enabled;
+  }
+  if (patch.auto_retry_enabled.has_value()) {
+    ensure_subobject("retry")["enabled"] = *patch.auto_retry_enabled;
+  }
+  if (patch.show_images.has_value()) {
+    ensure_subobject("terminal")["showImages"] = *patch.show_images;
+  }
+  if (patch.image_width_cells.has_value()) {
+    ensure_subobject("terminal")["imageWidthCells"] =
+        static_cast<double>(*patch.image_width_cells);
+  }
+  if (patch.clear_on_shrink.has_value()) {
+    ensure_subobject("terminal")["clearOnShrink"] = *patch.clear_on_shrink;
+  }
+  if (patch.show_terminal_progress.has_value()) {
+    ensure_subobject("terminal")["showTerminalProgress"] =
+        *patch.show_terminal_progress;
+  }
+  if (patch.auto_resize_images.has_value()) {
+    ensure_subobject("images")["autoResize"] = *patch.auto_resize_images;
+  }
+  if (patch.block_images.has_value()) {
+    ensure_subobject("images")["blockImages"] = *patch.block_images;
+  }
+  if (patch.markdown_mermaid.has_value()) {
+    ensure_subobject("markdown")["mermaid"] = *patch.markdown_mermaid;
+  }
+}
+
 }  // namespace
 
 std::string_view DefaultProjectTrustName(DefaultProjectTrust trust) noexcept {
@@ -953,11 +1121,23 @@ pike::Status UpdateUserSettings(std::string_view agent_dir,
 
   glz::generic root = glz::generic::object_t{};
   std::string read_err;
-  if (auto raw = ReadFileIfExists(path, read_err); raw.has_value()) {
+  const auto raw = ReadFileIfExists(path, read_err);
+  if (!read_err.empty()) {
+    return pike::Fail(pike::ErrorCode::kIoError,
+                      "failed to read settings.json: " + read_err);
+  }
+  if (raw.has_value()) {
     glz::generic parsed{};
-    if (!glz::read_json(parsed, *raw) && parsed.is_object()) {
-      root = std::move(parsed);
+    if (const auto parse_ec = glz::read_json(parsed, *raw); parse_ec) {
+      return pike::Fail(pike::ErrorCode::kParseError,
+                        "failed to parse existing settings.json: " +
+                            glz::format_error(parse_ec, *raw));
     }
+    if (!parsed.is_object()) {
+      return pike::Fail(pike::ErrorCode::kParseError,
+                        "invalid existing settings.json: expected JSON object");
+    }
+    root = std::move(parsed);
   }
   auto& obj = root.get_object();
 
@@ -969,63 +1149,9 @@ pike::Status UpdateUserSettings(std::string_view agent_dir,
     return obj[key].get_object();
   };
 
-  if (patch.theme.has_value()) {
-    obj["theme"] = *patch.theme;
-  }
-  if (patch.default_thinking_level.has_value()) {
-    obj["defaultThinkingLevel"] = *patch.default_thinking_level;
-  }
-  if (patch.tui_mode.has_value()) {
-    obj["tuiMode"] = *patch.tui_mode;
-  }
-  if (patch.fullscreen_exit_output.has_value()) {
-    obj["fullscreenExitOutput"] = *patch.fullscreen_exit_output;
-  }
-  if (patch.fullscreen_scrollbar.has_value()) {
-    obj["fullscreenScrollbar"] = *patch.fullscreen_scrollbar;
-  }
-  if (patch.fullscreen_copy_on_select.has_value()) {
-    obj["fullscreenCopyOnSelect"] = *patch.fullscreen_copy_on_select;
-  }
-  if (patch.fullscreen_wheel_scroll_lines.has_value()) {
-    obj["fullscreenWheelScrollLines"] = *patch.fullscreen_wheel_scroll_lines;
-  }
-  if (patch.hide_thinking_block.has_value()) {
-    obj["hideThinkingBlock"] = *patch.hide_thinking_block;
-  }
-  if (patch.steering_mode.has_value()) {
-    obj["steeringMode"] = *patch.steering_mode == QueueDeliveryMode::kAll
-                              ? std::string{"all"}
-                              : std::string{"one-at-a-time"};
-  }
-  if (patch.follow_up_mode.has_value()) {
-    obj["followUpMode"] = *patch.follow_up_mode == QueueDeliveryMode::kAll
-                              ? std::string{"all"}
-                              : std::string{"one-at-a-time"};
-  }
-  if (patch.auto_compaction_enabled.has_value()) {
-    ensure_subobject("compaction")["enabled"] = *patch.auto_compaction_enabled;
-  }
-  if (patch.auto_retry_enabled.has_value()) {
-    ensure_subobject("retry")["enabled"] = *patch.auto_retry_enabled;
-  }
-  if (patch.show_images.has_value()) {
-    ensure_subobject("terminal")["showImages"] = *patch.show_images;
-  }
-  if (patch.clear_on_shrink.has_value()) {
-    ensure_subobject("terminal")["clearOnShrink"] = *patch.clear_on_shrink;
-  }
-  if (patch.show_hardware_cursor.has_value()) {
-    obj["showHardwareCursor"] = *patch.show_hardware_cursor;
-  }
-  if (patch.enabled_models.has_value()) {
-    glz::generic::array_t arr;
-    arr.reserve(patch.enabled_models->size());
-    for (const std::string& m : *patch.enabled_models) {
-      arr.emplace_back(m);
-    }
-    obj["enabledModels"] = arr;
-  }
+  ApplyModelAndNetworkPatch(obj, patch, ensure_subobject);
+  ApplyDisplayAndBehaviorPatch(obj, patch);
+  ApplyNestedSettingsPatch(obj, patch, ensure_subobject);
 
   std::string serialized;
   if (const auto write_ec =

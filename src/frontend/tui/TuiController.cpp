@@ -80,8 +80,21 @@ FullscreenExitOutput ParseExitOutput(std::string_view value) {
 
 ScrollbarMode ParseScrollbarMode(std::string_view value) {
   if (value == "always") return ScrollbarMode::kAlways;
-  if (value == "never") return ScrollbarMode::kNever;
+  if (value == "never" || value == "hidden") return ScrollbarMode::kNever;
   return ScrollbarMode::kAuto;
+}
+
+int ParseWheelScrollLines(std::string_view value) {
+  if (value.empty() || value == "auto") {
+    return 0;
+  }
+  char* end = nullptr;
+  const std::string owned{value};
+  const long v = std::strtol(owned.c_str(), &end, 10);
+  if (end != owned.c_str() && *end == '\0' && v > 0 && v <= 50) {
+    return static_cast<int>(v);
+  }
+  return 0;
 }
 
 std::optional<pike::session::ProjectTrustAction> ParseProjectTrustAction(
@@ -127,19 +140,6 @@ std::string FirstLineOrError(std::string_view text,
 
 TuiMode ParseTuiMode(std::string_view value) {
   return value == "regular" ? TuiMode::kRegular : TuiMode::kFullscreen;
-}
-
-int ParseWheelScrollLines(std::string_view value) {
-  if (value.empty() || value == "auto") {
-    return 0;
-  }
-  char* end = nullptr;
-  const std::string owned{value};
-  const long v = std::strtol(owned.c_str(), &end, 10);
-  if (end != owned.c_str() && *end == '\0' && v > 0 && v <= 50) {
-    return static_cast<int>(v);
-  }
-  return 0;
 }
 
 bool HasTrailingTerminalAssistantRecord(
@@ -190,16 +190,16 @@ TuiController::~TuiController() {
 }
 
 void TuiController::RefreshStartupHeader() {
+  const pike::config::Settings& eff = EffectiveSettings();
   const int width = renderer_.columns();
-  const bool reserve_scrollbar =
-      renderer_.mode() == TuiMode::kRegular ||
-      (renderer_.mode() == TuiMode::kFullscreen &&
-       base_.resources.settings.fullscreen_scrollbar == "always");
+  const bool reserve_scrollbar = renderer_.mode() == TuiMode::kRegular ||
+                                 (renderer_.mode() == TuiMode::kFullscreen &&
+                                  eff.fullscreen_scrollbar == "always");
   const int content_w = reserve_scrollbar ? std::max(1, width - 1) : width;
   const StartupHeaderOptions header_opts{
       .verbose = verbose_startup_,
       .expanded = expand_tools_,
-      .output_pad = static_cast<int>(base_.resources.settings.output_pad),
+      .output_pad = static_cast<int>(eff.output_pad),
       .startup_diagnostics = &runtime_.StartupDiagnostics(),
       .scoped_models = &runtime_.ScopedModels(),
   };
@@ -305,8 +305,23 @@ void TuiController::ShowOAuthPrompt(std::string_view server_name,
   Render();
 }
 
+const pike::config::Settings& TuiController::EffectiveSettings()
+    const noexcept {
+  return base_.resources.agent_dir.empty() ? local_settings_
+                                           : base_.resources.settings;
+}
+
+ThemeAppearance TuiController::CurrentTerminalAppearance() const noexcept {
+  if (terminal_colors_.background.has_value()) {
+    return DetectTerminalAppearance(*terminal_colors_.background,
+                                    terminal_colors_.foreground);
+  }
+  return terminal_appearance_hint_.value_or(ThemeAppearance::kDark);
+}
+
 void TuiController::ApplySettingsAndResources(bool is_reload) {
-  const pike::config::Settings& s = base_.resources.settings;
+  local_settings_ = base_.resources.settings;
+  const pike::config::Settings& s = EffectiveSettings();
   caps_ = DetectTerminalCapabilities(s);
   renderer_.SetCapabilities(caps_);
   if (is_reload ||
@@ -356,7 +371,8 @@ void TuiController::ApplySettingsAndResources(bool is_reload) {
 
   std::string theme_diag;
   theme_ = Theme::Resolve(active_theme_selector_, base_.resources.themes,
-                          terminal_colors_, caps_.true_color, &theme_diag);
+                          terminal_colors_, caps_.true_color, &theme_diag,
+                          terminal_appearance_hint_);
   transcript_.InvalidateAll();
   RefreshStartupHeader();
   if (!kb_err.empty()) {
@@ -394,7 +410,8 @@ void TuiController::HandleTerminalColorReply(std::string_view raw_seq) {
   if (active_theme_selector_ == "system" ||
       active_theme_selector_.find('/') != std::string::npos) {
     theme_ = Theme::Resolve(active_theme_selector_, base_.resources.themes,
-                            terminal_colors_, caps_.true_color);
+                            terminal_colors_, caps_.true_color, nullptr,
+                            terminal_appearance_hint_);
     transcript_.InvalidateAll();
     RefreshStartupHeader();
     renderer_.RequestFullRedraw();
@@ -530,7 +547,7 @@ void TuiController::HandleMcpStateUpdated(
     }
   }
   if (overlays_.Kind() == OverlayKind::kMcp) {
-    overlays_.UpdateSelectorItems(BuildMcpItems());
+    overlays_.RefreshMcpOverlay(base_.mcp_servers);
   }
   RefreshStartupHeader();
 }
@@ -656,9 +673,13 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
         } else if constexpr (std::is_same_v<
                                  T, pike::session::SessionSettingsChanged>) {
           if (payload.user_settings.has_value()) {
+            hide_thinking_ = payload.user_settings->hide_thinking_block;
             ApplySettingsAndResources(/*is_reload=*/true);
             if (overlays_.Kind() == OverlayKind::kSettings) {
-              overlays_.UpdateSelectorItems(BuildSettingsItems());
+              const pike::config::Settings& eff = EffectiveSettings();
+              overlays_.RefreshSettingsOverlay(
+                  BuildSettingsItems(), eff.model_thinking_levels,
+                  eff.default_thinking_level.value_or("off"));
             }
           }
         } else if constexpr (std::is_same_v<T, pike::session::SessionClosed>) {
@@ -768,12 +789,15 @@ void TuiController::HandleInputEvent(const InputEvent& event) {
     return;
   }
   if (event.key == Key::kTerminalColorScheme) {
-    if (active_theme_selector_ == "system" &&
+    const ThemeAppearance hint = event.text == "light" ? ThemeAppearance::kLight
+                                                       : ThemeAppearance::kDark;
+    terminal_appearance_hint_ = hint;
+    if ((active_theme_selector_ == "system" ||
+         active_theme_selector_.find('/') != std::string::npos) &&
         !terminal_colors_.background.has_value()) {
-      const ThemeAppearance hint = event.text == "light"
-                                       ? ThemeAppearance::kLight
-                                       : ThemeAppearance::kDark;
-      theme_ = Theme::System(terminal_colors_, caps_.true_color, hint);
+      theme_ = Theme::Resolve(active_theme_selector_, base_.resources.themes,
+                              terminal_colors_, caps_.true_color, nullptr,
+                              terminal_appearance_hint_);
       transcript_.InvalidateAll();
       RefreshStartupHeader();
       renderer_.RequestFullRedraw();
@@ -1121,6 +1145,15 @@ void TuiController::OnKey(const InputEvent& event) {
   if (!is_clear) {
     last_ctrl_c_at_.reset();
   }
+  if (is_clear && overlays_.IsModalOpen() &&
+      base_.status != pike::session::SessionStatus::kRunning &&
+      !runtime_.Session().HasActiveWork()) {
+    if (overlays_.HandleKey(event, keybindings_, base_, *this)) {
+      last_escape_at_.reset();
+      last_ctrl_c_at_.reset();
+      return;
+    }
+  }
   if (is_clear) {
     last_escape_at_.reset();
     HandleCtrlC();
@@ -1203,9 +1236,10 @@ void TuiController::StartClipboardPaste() {
 }
 
 void TuiController::HandleClipboardReadResult(ClipboardReadResult result) {
+  const pike::config::Settings& eff = EffectiveSettings();
   switch (result.kind) {
     case ClipboardReadResult::Kind::kImage: {
-      if (base_.resources.settings.images.block_images) {
+      if (eff.images.block_images) {
         status_message_ =
             "clipboard image blocked by settings (images.blockImages=true)";
         Render();
@@ -1232,8 +1266,7 @@ void TuiController::HandleClipboardReadResult(ClipboardReadResult result) {
       };
       AppendPendingImage(std::move(block), meta);
       const std::string read_note = pike::FormatImageReadNote(
-          *detected_mime, dims, bytes.size(),
-          base_.resources.settings.images.auto_resize);
+          *detected_mime, dims, bytes.size(), eff.images.auto_resize);
       status_message_ = "attached image #" +
                         std::to_string(pending_images_.size()) + " (" +
                         *detected_mime + ")";
@@ -1308,9 +1341,9 @@ void TuiController::CopyLastAssistantMessage() {
 
 void TuiController::OpenExternalEditor() {
   std::string editor_cmd;
-  if (base_.resources.settings.external_editor.has_value() &&
-      !base_.resources.settings.external_editor->empty()) {
-    editor_cmd = *base_.resources.settings.external_editor;
+  const pike::config::Settings& eff = EffectiveSettings();
+  if (eff.external_editor.has_value() && !eff.external_editor->empty()) {
+    editor_cmd = *eff.external_editor;
   } else if (const char* visual = std::getenv("VISUAL");
              visual != nullptr && visual[0] != '\0') {
     editor_cmd = visual;
@@ -1382,8 +1415,7 @@ void TuiController::UpdateWindowTitle() {
 
 void TuiController::SyncTerminalProgress() {
   const bool want_active =
-      !exit_requested_ &&
-      base_.resources.settings.terminal.show_terminal_progress &&
+      !exit_requested_ && EffectiveSettings().terminal.show_terminal_progress &&
       (base_.status == pike::session::SessionStatus::kRunning ||
        base_.recovery.phase == pike::session::RecoveryPhase::kCompacting);
   if (want_active) {
@@ -1413,7 +1445,7 @@ void TuiController::ScheduleTerminalProgressKeepalive() {
         terminal_progress_timer_active_ = false;
         terminal_progress_timer_id_ = 0;
         if (exit_requested_ ||
-            !base_.resources.settings.terminal.show_terminal_progress ||
+            !EffectiveSettings().terminal.show_terminal_progress ||
             (base_.status != pike::session::SessionStatus::kRunning &&
              base_.recovery.phase !=
                  pike::session::RecoveryPhase::kCompacting)) {
@@ -1525,7 +1557,7 @@ void TuiController::HandleEscape() {
     last_escape_at_.reset();
     return;
   }
-  const std::string& action = base_.resources.settings.double_escape_action;
+  const std::string& action = EffectiveSettings().double_escape_action;
   if (action == "none") {
     last_escape_at_.reset();
     return;
@@ -1545,51 +1577,6 @@ void TuiController::HandleEscape() {
 }
 
 // ---- OverlayHost overrides -----------------------------------------------
-
-void TuiController::OnSelectModel(const std::string& model) {
-  SelectModel(model);
-}
-
-void TuiController::OnSelectThinking(pike::ai::ThinkingLevel level) {
-  SetThinkingLevel(level);
-}
-
-void TuiController::OnApplyScopedModels(const std::vector<SelectorItem>& items,
-                                        bool persist) {
-  std::vector<pike::ai::ScopedModel> scoped;
-  std::vector<std::string> patterns;
-  for (const SelectorItem& item : items) {
-    if (!item.checked) continue;
-    patterns.push_back(item.value);
-    pike::ai::ModelInfo info{.id = item.value};
-    for (const auto& m : runtime_.AvailableModels()) {
-      if (m.id == item.value) {
-        info = m;
-        break;
-      }
-    }
-    scoped.push_back(pike::ai::ScopedModel{.model = std::move(info)});
-  }
-  runtime_.SetScopedModels(std::move(scoped));
-  RefreshStartupHeader();
-  if (persist && !base_.resources.agent_dir.empty()) {
-    pike::config::UserSettingsPatch patch;
-    patch.enabled_models = patterns;
-    auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
-        pike::session::UpdateUserSettings{.patch = std::move(patch)}});
-    status_message_ =
-        updated.has_value()
-            ? "saved " + std::to_string(patterns.size()) + " scoped model(s)"
-            : ResultMessage(updated.error());
-  } else {
-    status_message_ =
-        std::to_string(patterns.size()) + " scoped model(s) active";
-  }
-}
-
-void TuiController::OnCycleSetting(const std::string& key) {
-  CycleSettingItem(key);
-}
 
 void TuiController::OnSwitchBranch(const BranchSwitchRequest& request) {
   auto res = runtime_.Session().Submit(

@@ -704,12 +704,14 @@ TEST_CASE(
   CHECK(process->WaitFor("Scoped models", 5000));
   CHECK(process->Write("\x1b"));
 
-  // /settings opens interactive settings modal and toggles a display setting
-  // via UpdateUserSettings without triggering a full resource/MCP reload.
+  // /settings opens interactive settings modal and applies a theme via the
+  // live Theme submenu without triggering a full resource/MCP reload.
   CHECK(process->Write("/settings\r"));
   CHECK(process->WaitFor("Settings", 5000));
   CHECK(process->Write("\r"));
-  CHECK(process->WaitFor("theme=", 5000));
+  CHECK(process->WaitFor("Theme", 5000));
+  CHECK(process->Write("light\r"));
+  CHECK(process->WaitFor("theme=light", 5000));
   CHECK(process->Write("\x1b"));
 
   // /hotkeys opens keybindings reference modal; PageDown scrolls to app.*.

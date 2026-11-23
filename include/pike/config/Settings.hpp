@@ -207,10 +207,24 @@ struct LoadedSettings {
 
 // Partial update written to `<agent-dir>/settings.json` while preserving any
 // existing user settings and unknown keys (used by `/settings`,
-// `/scoped-models`, etc.).
+// `/scoped-models`, `/model`, `/thinking`, etc.).
 struct UserSettingsPatch {
+  std::optional<std::string> default_provider{};
+  std::optional<std::string> default_model{};
   std::optional<std::string> theme{};
   std::optional<std::string> default_thinking_level{};
+  // Maps `"provider/modelId"` -> level string to set, or std::nullopt to
+  // erase that model's override from `modelThinkingLevels`.
+  std::map<std::string, std::optional<std::string>> model_thinking_levels{};
+  std::optional<std::string> transport{};
+  std::optional<std::uint64_t> http_idle_timeout_ms{};
+  std::optional<std::string> cache_warming{};
+  std::optional<bool> show_cache_miss_notices{};
+  std::optional<std::string> quiet_startup{};
+  std::optional<DefaultProjectTrust> default_project_trust{};
+  std::optional<std::string> double_escape_action{};
+  std::optional<std::string> tree_filter_mode{};
+  std::optional<bool> enable_skill_commands{};
   std::optional<std::string> tui_mode{};
   std::optional<std::string> fullscreen_exit_output{};
   std::optional<std::string> fullscreen_scrollbar{};
@@ -222,9 +236,18 @@ struct UserSettingsPatch {
   std::optional<bool> auto_compaction_enabled{};
   std::optional<bool> auto_retry_enabled{};
   std::optional<bool> show_images{};
+  std::optional<std::uint32_t> image_width_cells{};
+  std::optional<bool> auto_resize_images{};
+  std::optional<bool> block_images{};
+  std::optional<std::uint32_t> editor_padding_x{};
+  std::optional<std::uint32_t> output_pad{};
+  std::optional<std::uint32_t> autocomplete_max_visible{};
   std::optional<bool> show_hardware_cursor{};
   std::optional<bool> clear_on_shrink{};
+  std::optional<bool> show_terminal_progress{};
+  std::optional<std::string> markdown_mermaid{};
   std::optional<std::vector<std::string>> enabled_models{};
+  bool clear_enabled_models{false};
 };
 
 [[nodiscard]] pike::Status UpdateUserSettings(std::string_view agent_dir,

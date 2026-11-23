@@ -171,9 +171,17 @@ std::string WriteSampleSession(const std::string& dir, const std::string& id,
 class RecordingOverlayHost final : public OverlayHost {
  public:
   void OnSelectModel(const std::string&) override {}
+  void OnSelectDefaultModel(const std::string&, const std::string&) override {}
   void OnSelectThinking(pike::ai::ThinkingLevel) override {}
-  void OnApplyScopedModels(const std::vector<SelectorItem>&, bool) override {}
+  void OnSaveDefaultThinking(pike::ai::ThinkingLevel) override {}
+  void OnApplyScopedModels(const std::optional<std::vector<std::string>>&,
+                           bool) override {}
   void OnCycleSetting(const std::string&) override {}
+  void OnPreviewTheme(const std::string&) override {}
+  void OnApplyTheme(const std::string&) override {}
+  void OnSetModelThinkingLevel(
+      const std::string&, const std::string&,
+      const std::optional<pike::ai::ThinkingLevel>&) override {}
   void OnSwitchBranch(const pike::tui::detail::BranchSwitchRequest&) override {}
   void OnSetEntryLabel(const std::string&,
                        const std::optional<std::string>&) override {}

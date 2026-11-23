@@ -23,7 +23,10 @@
     "app.model.select": {},
     "app.models.clearAll": {},
     "app.models.enableAll": {},
+    "app.models.reorderDown": {},
+    "app.models.reorderUp": {},
     "app.models.save": {},
+    "app.models.toggleProvider": {},
     "app.session.delete": {},
     "app.session.deleteNoninvasive": {},
     "app.session.fork": {},
@@ -36,6 +39,7 @@
     "app.session.tree": {},
     "app.suspend": {},
     "app.thinking.cycle": {},
+    "app.thinking.save": {},
     "app.thinking.toggle": {},
     "app.tools.expand": {},
     "app.tree.editLabel": {},
@@ -98,22 +102,5 @@
     "tui.select.up": {}
   },
   "excluded": {},
-  "deferred": {
-    "app.models.reorderDown": {
-      "issue": "#28",
-      "reason": "Reordering scoped models in /scoped-models is planned for Phase 7 TUI parity."
-    },
-    "app.models.reorderUp": {
-      "issue": "#28",
-      "reason": "Reordering scoped models in /scoped-models is planned for Phase 7 TUI parity."
-    },
-    "app.models.toggleProvider": {
-      "issue": "#28",
-      "reason": "Toggling all models for a provider group in /scoped-models is planned for Phase 7 TUI parity."
-    },
-    "app.thinking.save": {
-      "issue": "#28",
-      "reason": "Persisting per-model thinking level via hotkey is planned for Phase 7 TUI parity."
-    }
-  }
+  "deferred": {}
 }

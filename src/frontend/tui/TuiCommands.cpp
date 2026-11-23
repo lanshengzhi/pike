@@ -5,18 +5,114 @@
 #include "pike/session/SessionDirectory.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstdio>
 #include <functional>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace pike::tui::detail {
+namespace {
+
+template <std::size_t N>
+std::string NextCycleValue(std::string_view current,
+                           const std::array<std::string_view, N>& values,
+                           std::string_view legacy_last_alias = {}) {
+  for (std::size_t i = 0; i < N; ++i) {
+    if (current == values[i] || (!legacy_last_alias.empty() && i + 1 == N &&
+                                 current == legacy_last_alias)) {
+      return std::string{values[(i + 1) % N]};
+    }
+  }
+  return std::string{values[0]};
+}
+
+template <typename T, std::size_t N>
+T NextCycleEnumOrInt(const T& current, const std::array<T, N>& values) {
+  for (std::size_t i = 0; i < N; ++i) {
+    if (current == values[i]) {
+      return values[(i + 1) % N];
+    }
+  }
+  return values[0];
+}
+
+std::string MakeModelKey(std::string_view provider, std::string_view model_id) {
+  if (provider.empty()) {
+    return std::string{model_id};
+  }
+  return std::string{provider} + "/" + std::string{model_id};
+}
+
+std::string FormatHttpIdleTimeoutLabel(std::optional<std::uint64_t> ms) {
+  if (ms.has_value()) {
+    switch (*ms) {
+      case 0:
+        return "disabled";
+      case 30000:
+        return "30 sec";
+      case 60000:
+        return "1 min";
+      case 120000:
+        return "2 min";
+      case 300000:
+        return "5 min";
+      default:
+        return std::to_string(*ms / 1000) + " sec";
+    }
+  }
+  return "5 min";
+}
+
+std::string DefaultProjectTrustLabel(
+    pike::config::DefaultProjectTrust trust) noexcept {
+  switch (trust) {
+    case pike::config::DefaultProjectTrust::kAsk:
+      return "Ask";
+    case pike::config::DefaultProjectTrust::kAlways:
+      return "Always trust";
+    case pike::config::DefaultProjectTrust::kNever:
+      return "Never trust";
+  }
+  return "Ask";
+}
+
+std::string BoolStr(bool value) { return value ? "true" : "false"; }
+
+std::string ModelThinkingSummary(
+    const std::map<std::string, std::string>& overrides) {
+  if (overrides.empty()) {
+    return "none";
+  }
+  return std::to_string(overrides.size()) + " configured";
+}
+
+std::vector<std::string> CollectAvailableThemeNames(
+    const std::vector<pike::session::ReadTheme>& custom_themes) {
+  std::vector<std::string> names{"system", "dark", "light"};
+  std::vector<std::string> extras;
+  for (const pike::session::ReadTheme& t : custom_themes) {
+    if (!t.name.empty() && t.name != "system" && t.name != "dark" &&
+        t.name != "light" &&
+        std::find(extras.begin(), extras.end(), t.name) == extras.end()) {
+      extras.push_back(t.name);
+    }
+  }
+  std::sort(extras.begin(), extras.end());
+  names.insert(names.end(), extras.begin(), extras.end());
+  return names;
+}
+
+}  // namespace
 
 // ---- Interactive Actions --------------------------------------------------
 
@@ -97,14 +193,301 @@ void TuiController::CycleModel(int delta) {
   Render();
 }
 
+void TuiController::ApplyModelThinkingOverrideAfterSwitch(
+    std::string_view chosen_provider, const std::string& model_id,
+    const std::optional<pike::ai::ModelInfo>& chosen_info) {
+  if (chosen_provider.empty()) {
+    return;
+  }
+  const std::string key = MakeModelKey(chosen_provider, model_id);
+  const auto& overrides = EffectiveSettings().model_thinking_levels;
+  const auto ov = overrides.find(key);
+  if (ov == overrides.end()) {
+    return;
+  }
+  const auto parsed = pike::ai::ParseThinkingLevel(ov->second);
+  if (!parsed.has_value()) {
+    return;
+  }
+  const pike::ai::ThinkingLevel effective =
+      chosen_info.has_value() ? chosen_info->ClampThinking(*parsed) : *parsed;
+  auto th_res = runtime_.Session().Submit(pike::session::SessionCommand{
+      pike::session::SetThinkingLevel{.level = effective}});
+  if (th_res.has_value()) {
+    status_message_ +=
+        " (thinking=" + std::string{pike::ai::ThinkingLevelName(effective)} +
+        ")";
+  }
+}
+
 void TuiController::SelectModel(const std::string& model) {
   auto submitted = runtime_.SwitchModel(model);
   if (!submitted.has_value()) {
     status_message_ = ResultMessage(submitted.error());
   } else {
     status_message_ = "model=" + model;
+    std::optional<pike::ai::ModelInfo> chosen_info =
+        runtime_.CurrentModelInfo();
+    std::string chosen_provider;
+    if (chosen_info.has_value() && chosen_info->id == model) {
+      chosen_provider = chosen_info->provider;
+    } else {
+      for (const pike::ai::ModelInfo& m : runtime_.AvailableModels()) {
+        if (m.id == model) {
+          chosen_info = m;
+          chosen_provider = m.provider;
+          break;
+        }
+      }
+    }
+    ApplyModelThinkingOverrideAfterSwitch(chosen_provider, model, chosen_info);
   }
   overlays_.Close();
+  Render();
+}
+
+void TuiController::OnSelectModel(const std::string& model) {
+  SelectModel(model);
+}
+
+void TuiController::OnSelectDefaultModel(const std::string& provider,
+                                         const std::string& model_id) {
+  auto submitted = runtime_.SwitchModel(model_id);
+  if (!submitted.has_value()) {
+    status_message_ = ResultMessage(submitted.error());
+    overlays_.Close();
+    Render();
+    return;
+  }
+  const std::string eff_provider =
+      provider.empty() ? std::string{runtime_.ProviderName()} : provider;
+  std::optional<pike::ai::ModelInfo> chosen_info = runtime_.CurrentModelInfo();
+  if (!chosen_info.has_value() || chosen_info->id != model_id) {
+    for (const pike::ai::ModelInfo& m : runtime_.AvailableModels()) {
+      if (m.id == model_id &&
+          (eff_provider.empty() || m.provider == eff_provider)) {
+        chosen_info = m;
+        break;
+      }
+    }
+  }
+  pike::config::UserSettingsPatch patch;
+  patch.default_provider = eff_provider;
+  patch.default_model = model_id;
+  status_message_ = "model=" + model_id + " (saved as default)";
+  ApplyModelThinkingOverrideAfterSwitch(eff_provider, model_id, chosen_info);
+
+  if (!base_.resources.agent_dir.empty()) {
+    auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+        pike::session::UpdateUserSettings{.patch = std::move(patch)}});
+    if (!updated.has_value()) {
+      status_message_ = ResultMessage(updated.error());
+    }
+  } else {
+    local_settings_.default_provider = eff_provider;
+    local_settings_.default_model = model_id;
+  }
+  overlays_.Close();
+  Render();
+}
+
+void TuiController::OnSelectThinking(pike::ai::ThinkingLevel level) {
+  SetThinkingLevel(level);
+}
+
+void TuiController::OnSaveDefaultThinking(pike::ai::ThinkingLevel level) {
+  auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+      pike::session::SetThinkingLevel{.level = level}});
+  if (!res.has_value()) {
+    status_message_ = ResultMessage(res.error());
+    Render();
+    return;
+  }
+  const std::string level_name{pike::ai::ThinkingLevelName(level)};
+  std::string current_provider{runtime_.ProviderName()};
+  std::string current_id{runtime_.ActiveModel()};
+  if (const auto info = runtime_.CurrentModelInfo(); info.has_value()) {
+    current_provider = info->provider;
+    current_id = info->id;
+  } else if (current_id.empty()) {
+    current_id = base_.model;
+  }
+  const std::string model_key = MakeModelKey(current_provider, current_id);
+  const bool has_model_override =
+      !model_key.empty() &&
+      EffectiveSettings().model_thinking_levels.contains(model_key);
+
+  pike::config::UserSettingsPatch patch;
+  if (has_model_override) {
+    patch.model_thinking_levels.emplace(model_key, level_name);
+  } else {
+    patch.default_thinking_level = level_name;
+  }
+  status_message_ = "thinking=" + level_name + " (saved as default)";
+  if (!base_.resources.agent_dir.empty()) {
+    auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+        pike::session::UpdateUserSettings{.patch = std::move(patch)}});
+    if (!updated.has_value()) {
+      status_message_ = ResultMessage(updated.error());
+    }
+  } else if (has_model_override) {
+    local_settings_.model_thinking_levels[model_key] = level_name;
+  } else {
+    local_settings_.default_thinking_level = level_name;
+  }
+  Render();
+}
+
+void TuiController::OnApplyScopedModels(
+    const std::optional<std::vector<std::string>>& enabled_model_ids,
+    bool persist) {
+  const std::vector<pike::ai::ModelInfo> available = BuildAvailableModelsList();
+  std::vector<pike::ai::ScopedModel> scoped;
+  if (enabled_model_ids.has_value()) {
+    user_cleared_scoped_models_ = enabled_model_ids->empty();
+    for (const std::string& pattern : *enabled_model_ids) {
+      for (const pike::ai::ModelInfo& m : available) {
+        if (MakeModelKey(m.provider, m.id) == pattern || m.id == pattern) {
+          scoped.push_back(pike::ai::ScopedModel{.model = m});
+          break;
+        }
+      }
+    }
+  } else {
+    user_cleared_scoped_models_ = false;
+  }
+  runtime_.SetScopedModels(std::move(scoped));
+  RefreshStartupHeader();
+
+  if (persist) {
+    pike::config::UserSettingsPatch patch;
+    if (!enabled_model_ids.has_value()) {
+      patch.clear_enabled_models = true;
+      status_message_ = "saved scoped models: all enabled";
+    } else {
+      patch.enabled_models = *enabled_model_ids;
+      status_message_ = "saved " + std::to_string(enabled_model_ids->size()) +
+                        " scoped model(s)";
+    }
+    if (!base_.resources.agent_dir.empty()) {
+      auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::UpdateUserSettings{.patch = std::move(patch)}});
+      if (!updated.has_value()) {
+        status_message_ = ResultMessage(updated.error());
+      }
+    } else {
+      local_settings_.enabled_models = enabled_model_ids.has_value()
+                                           ? *enabled_model_ids
+                                           : std::vector<std::string>{};
+    }
+  } else {
+    status_message_ = enabled_model_ids.has_value()
+                          ? std::to_string(enabled_model_ids->size()) +
+                                " scoped model(s) active"
+                          : std::string{"all models enabled"};
+  }
+  Render();
+}
+
+void TuiController::OnCycleSetting(const std::string& key) {
+  CycleSettingItem(key);
+}
+
+void TuiController::OnPreviewTheme(const std::string& theme_selector) {
+  theme_ =
+      Theme::Resolve(theme_selector, base_.resources.themes, terminal_colors_,
+                     caps_.true_color, nullptr, terminal_appearance_hint_);
+  transcript_.InvalidateAll();
+  RefreshStartupHeader();
+  renderer_.RequestFullRedraw();
+  Render();
+}
+
+void TuiController::OnApplyTheme(const std::string& theme_selector) {
+  if (!base_.resources.agent_dir.empty()) {
+    pike::config::UserSettingsPatch patch;
+    patch.theme = theme_selector;
+    auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+        pike::session::UpdateUserSettings{.patch = std::move(patch)}});
+    if (!updated.has_value()) {
+      status_message_ = ResultMessage(updated.error());
+      Render();
+      return;
+    }
+  } else {
+    local_settings_.theme = theme_selector;
+  }
+
+  cli_use_theme_.clear();
+  active_theme_selector_ = theme_selector;
+  theme_ = Theme::Resolve(active_theme_selector_, base_.resources.themes,
+                          terminal_colors_, caps_.true_color, nullptr,
+                          terminal_appearance_hint_);
+  transcript_.InvalidateAll();
+  RefreshStartupHeader();
+  renderer_.RequestFullRedraw();
+  status_message_ = "theme=" + active_theme_selector_;
+
+  if (overlays_.Kind() == OverlayKind::kSettings) {
+    const pike::config::Settings& eff = EffectiveSettings();
+    overlays_.RefreshSettingsOverlay(
+        BuildSettingsItems(), eff.model_thinking_levels,
+        eff.default_thinking_level.value_or("off"));
+  }
+  Render();
+}
+
+void TuiController::OnSetModelThinkingLevel(
+    const std::string& provider, const std::string& model_id,
+    const std::optional<pike::ai::ThinkingLevel>& level) {
+  const std::string key = MakeModelKey(provider, model_id);
+  pike::config::UserSettingsPatch patch;
+  if (level.has_value()) {
+    patch.model_thinking_levels.emplace(
+        key, std::string{pike::ai::ThinkingLevelName(*level)});
+  } else {
+    patch.model_thinking_levels.emplace(key, std::nullopt);
+  }
+
+  if (!base_.resources.agent_dir.empty()) {
+    auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+        pike::session::UpdateUserSettings{.patch = std::move(patch)}});
+    if (!updated.has_value()) {
+      status_message_ = ResultMessage(updated.error());
+      Render();
+      return;
+    }
+  } else if (level.has_value()) {
+    local_settings_.model_thinking_levels[key] =
+        std::string{pike::ai::ThinkingLevelName(*level)};
+  } else {
+    local_settings_.model_thinking_levels.erase(key);
+  }
+
+  if (level.has_value()) {
+    const std::string level_name{pike::ai::ThinkingLevelName(*level)};
+    status_message_ = key + " thinking=" + level_name;
+    std::string cur_provider{runtime_.ProviderName()};
+    std::string cur_id{runtime_.ActiveModel()};
+    if (const auto info = runtime_.CurrentModelInfo(); info.has_value()) {
+      cur_provider = info->provider;
+      cur_id = info->id;
+    }
+    if (cur_id == model_id && (provider.empty() || cur_provider.empty() ||
+                               cur_provider == provider)) {
+      (void)runtime_.Session().Submit(pike::session::SessionCommand{
+          pike::session::SetThinkingLevel{.level = *level}});
+    }
+  } else {
+    status_message_ = "cleared thinking override for " + key;
+  }
+
+  if (overlays_.Kind() == OverlayKind::kSettings) {
+    const pike::config::Settings& eff = EffectiveSettings();
+    overlays_.RefreshSettingsOverlay(
+        BuildSettingsItems(), eff.model_thinking_levels,
+        eff.default_thinking_level.value_or("off"));
+  }
   Render();
 }
 
@@ -677,70 +1060,29 @@ void TuiController::StartNewSession() {
 
 // ---- Overlay Openers & Settings / MCP State -------------------------------
 
-std::vector<SelectorItem> TuiController::BuildModelSelectorItems() const {
-  std::vector<SelectorItem> items;
-  std::set<std::string> scoped_ids;
-  for (const auto& sm : runtime_.ScopedModels()) {
-    scoped_ids.insert(sm.model.id);
-  }
-
+std::vector<pike::ai::ModelInfo> TuiController::BuildAvailableModelsList()
+    const {
   if (!runtime_.AvailableModels().empty()) {
-    for (const pike::ai::ModelInfo& m : runtime_.AvailableModels()) {
-      std::string detail;
-      if (!m.provider.empty()) detail += m.provider;
-      if (m.context_window > 0) {
-        if (!detail.empty()) detail += " ";
-        detail += FormatCompactCount(m.context_window);
-      }
-      if (m.SupportsReasoning()) {
-        if (!detail.empty()) detail += " ";
-        detail += "[thinking]";
-      }
-      if (scoped_ids.contains(m.id)) {
-        if (!detail.empty()) detail += " ";
-        detail += "*";
-      }
-      items.push_back(SelectorItem{
-          .label = m.id, .value = m.id, .detail = std::move(detail)});
-    }
-  } else {
-    for (const std::string& id : runtime_.ModelIds()) {
-      if (!id.empty()) {
-        items.push_back(SelectorItem{.label = id, .value = id});
-      }
-    }
+    return runtime_.AvailableModels();
   }
-  if (items.empty()) {
-    items.push_back(SelectorItem{.label = "mock (built-in)", .value = "mock"});
-  }
-  return items;
-}
-
-std::vector<SelectorItem> TuiController::BuildScopedModelSelectorItems() const {
-  std::vector<SelectorItem> items;
-  std::set<std::string> enabled;
-  for (const auto& sm : runtime_.ScopedModels()) {
-    enabled.insert(sm.model.id);
-  }
-  if (!runtime_.AvailableModels().empty()) {
-    for (const pike::ai::ModelInfo& m : runtime_.AvailableModels()) {
-      items.push_back(SelectorItem{
-          .label = m.id,
-          .value = m.id,
-          .detail = m.provider,
-          .checked = enabled.contains(m.id),
-      });
-    }
-  } else {
-    for (const std::string& id : runtime_.ModelIds()) {
-      items.push_back(SelectorItem{
-          .label = id,
-          .value = id,
-          .checked = enabled.contains(id),
+  std::vector<pike::ai::ModelInfo> out;
+  for (const std::string& id : runtime_.ModelIds()) {
+    if (!id.empty()) {
+      out.push_back(pike::ai::ModelInfo{
+          .id = id,
+          .name = id,
+          .provider = std::string{runtime_.ProviderName()},
       });
     }
   }
-  return items;
+  if (out.empty()) {
+    out.push_back(pike::ai::ModelInfo{
+        .id = "mock",
+        .name = "Mock Model",
+        .provider = "mock",
+    });
+  }
+  return out;
 }
 
 void TuiController::RefreshModelsAsync() {
@@ -758,6 +1100,20 @@ void TuiController::RefreshModelsAsync() {
         if (!res.has_value()) {
           status_message_ = "model refresh failed: " + res.error().message;
           if (!*in_sync) {
+            std::vector<pike::ai::ModelInfo> avail = BuildAvailableModelsList();
+            if (overlays_.Kind() == OverlayKind::kModel) {
+              std::vector<pike::ai::ModelInfo> scoped;
+              for (const auto& sm : runtime_.ScopedModels()) {
+                scoped.push_back(sm.model);
+              }
+              overlays_.RefreshModelOverlay(
+                  std::move(avail), std::move(scoped), "", false,
+                  "Could not refresh model catalogs: " + res.error().message);
+            } else if (overlays_.Kind() == OverlayKind::kScopedModels) {
+              overlays_.RefreshScopedModelsOverlay(
+                  std::move(avail),
+                  "Model refresh failed; showing cached models.", false, true);
+            }
             Render();
           }
           return;
@@ -765,11 +1121,18 @@ void TuiController::RefreshModelsAsync() {
         if (*in_sync) {
           return;
         }
+        std::vector<pike::ai::ModelInfo> avail = BuildAvailableModelsList();
         if (overlays_.Kind() == OverlayKind::kModel) {
-          overlays_.UpdateSelectorItems(BuildModelSelectorItems());
+          std::vector<pike::ai::ModelInfo> scoped;
+          for (const auto& sm : runtime_.ScopedModels()) {
+            scoped.push_back(sm.model);
+          }
+          overlays_.RefreshModelOverlay(std::move(avail), std::move(scoped), "",
+                                        true, "");
           Render();
         } else if (overlays_.Kind() == OverlayKind::kScopedModels) {
-          overlays_.UpdateSelectorItems(BuildScopedModelSelectorItems());
+          overlays_.RefreshScopedModelsOverlay(std::move(avail), "", true,
+                                               false);
           Render();
         }
       });
@@ -777,272 +1140,612 @@ void TuiController::RefreshModelsAsync() {
 }
 
 void TuiController::OpenModelSelector() {
-  std::vector<SelectorItem> items = BuildModelSelectorItems();
-  std::size_t initial_idx = 0;
-  const std::string_view active = runtime_.ActiveModel();
-  for (std::size_t i = 0; i < items.size(); ++i) {
-    if (items[i].value == active) {
-      initial_idx = i;
-      break;
-    }
+  ModelOverlayState state;
+  const pike::config::Settings& eff = EffectiveSettings();
+  state.all_models = BuildAvailableModelsList();
+  for (const pike::ai::ScopedModel& sm : runtime_.ScopedModels()) {
+    state.scoped_models.push_back(sm.model);
   }
-  overlays_.OpenSelector(OverlayKind::kModel, std::move(items), initial_idx);
+  state.current_provider = std::string{runtime_.ProviderName()};
+  state.current_model_id = !runtime_.ActiveModel().empty()
+                               ? std::string{runtime_.ActiveModel()}
+                               : base_.model;
+  if (const auto info = runtime_.CurrentModelInfo(); info.has_value()) {
+    state.current_provider = info->provider;
+    state.current_model_id = info->id;
+  }
+  state.default_provider = eff.default_provider.value_or("");
+  state.default_model_id = eff.default_model.value_or("");
+  overlays_.OpenModelOverlay(std::move(state));
   Render();
   RefreshModelsAsync();
 }
 
 void TuiController::OpenThinkingSelector() {
-  std::vector<SelectorItem> items;
-  std::size_t initial_idx = 0;
-  for (const pike::ai::ThinkingLevel lvl : runtime_.AvailableThinkingLevels()) {
-    const std::string name{pike::ai::ThinkingLevelName(lvl)};
-    items.push_back(SelectorItem{.label = name, .value = name});
-    if (name == base_.thinking_level) {
-      initial_idx = items.size() - 1;
-    }
+  ThinkingOverlayState state;
+  const pike::config::Settings& eff = EffectiveSettings();
+  state.levels = runtime_.AvailableThinkingLevels();
+  state.current_level = base_.thinking_level;
+
+  std::string cur_provider{runtime_.ProviderName()};
+  std::string cur_id{runtime_.ActiveModel()};
+  if (const auto info = runtime_.CurrentModelInfo(); info.has_value()) {
+    cur_provider = info->provider;
+    cur_id = info->id;
   }
-  overlays_.OpenSelector(OverlayKind::kThinking, std::move(items), initial_idx);
+  const std::string key = MakeModelKey(cur_provider, cur_id);
+  if (const auto ov = eff.model_thinking_levels.find(key);
+      ov != eff.model_thinking_levels.end()) {
+    state.default_level = ov->second;
+  } else {
+    state.default_level = eff.default_thinking_level;
+  }
+  overlays_.OpenThinkingOverlay(std::move(state));
   Render();
 }
 
 void TuiController::OpenScopedModelsOverlay() {
-  overlays_.OpenSelector(OverlayKind::kScopedModels,
-                         BuildScopedModelSelectorItems());
+  ScopedModelsOverlayState state;
+  state.all_models = BuildAvailableModelsList();
+
+  std::unordered_map<std::string, std::string> by_short_id;
+  for (const pike::ai::ModelInfo& m : state.all_models) {
+    by_short_id.try_emplace(m.id, MakeModelKey(m.provider, m.id));
+  }
+
+  const auto& cfg_enabled = EffectiveSettings().enabled_models;
+  const auto& runtime_scoped = runtime_.ScopedModels();
+  if (!runtime_scoped.empty()) {
+    std::vector<std::string> ids;
+    for (const pike::ai::ScopedModel& sm : runtime_scoped) {
+      ids.push_back(MakeModelKey(sm.model.provider, sm.model.id));
+    }
+    state.enabled_ids = std::move(ids);
+  } else if (!cfg_enabled.empty()) {
+    std::vector<std::string> ids;
+    for (const std::string& pat : cfg_enabled) {
+      if (pat.find('/') != std::string::npos) {
+        ids.push_back(pat);
+      } else if (const auto it = by_short_id.find(pat);
+                 it != by_short_id.end()) {
+        ids.push_back(it->second);
+      } else {
+        ids.push_back(pat);
+      }
+    }
+    state.enabled_ids = std::move(ids);
+  } else if (user_cleared_scoped_models_) {
+    state.enabled_ids = std::vector<std::string>{};
+  }
+
+  overlays_.OpenScopedModelsOverlay(std::move(state));
   Render();
   RefreshModelsAsync();
 }
 
-std::vector<SelectorItem> TuiController::BuildSettingsItems() const {
-  std::vector<SelectorItem> items;
-  const pike::config::Settings& s = base_.resources.settings;
-  auto add = [&](std::string key, std::string label, std::string value) {
-    items.push_back(SelectorItem{
-        .label = std::move(label),
-        .value = std::move(key),
-        .detail = "[" + value + "]",
-    });
+std::vector<SettingsItemSpec> TuiController::BuildSettingsItems() const {
+  const pike::config::Settings& s = EffectiveSettings();
+  const std::string scrollbar_display =
+      s.fullscreen_scrollbar == "never" ? "hidden" : s.fullscreen_scrollbar;
+  return {
+      {"theme", "Theme", active_theme_selector_,
+       "Color theme for the interface", true},
+      {"model-thinking", "Default thinking level per model",
+       ModelThinkingSummary(s.model_thinking_levels),
+       "Override the default thinking level for specific models", true},
+      {"thinking", "Thinking level", base_.thinking_level,
+       "Reasoning level for models that support extended thinking", false},
+      {"autoCompaction", "Auto-compact", BoolStr(base_.auto_compaction_enabled),
+       "Automatically compact context when it gets too large", false},
+      {"autoRetry", "Auto retry", BoolStr(base_.auto_retry_enabled),
+       "Automatically retry transient provider errors with backoff", false},
+      {"steeringMode", "Steering mode", base_.steering_mode,
+       "Enter while streaming queues steering messages ('one-at-a-time' or "
+       "'all')",
+       false},
+      {"followUpMode", "Follow-up mode", base_.follow_up_mode,
+       "Alt+Enter queues follow-up messages until agent stops "
+       "('one-at-a-time' or 'all')",
+       false},
+      {"transport", "Transport", s.transport,
+       "Preferred transport for providers that support multiple transports",
+       false},
+      {"httpIdleTimeoutMs", "HTTP idle timeout",
+       FormatHttpIdleTimeoutLabel(s.http_idle_timeout_ms),
+       "Maximum idle gap while waiting for HTTP headers or body chunks", false},
+      {"cacheWarming", "Cache warming", s.cache_warming,
+       "off; streaming while the agent runs; idle also between runs", false},
+      {"hideThinkingBlock", "Hide thinking", BoolStr(hide_thinking_),
+       "Hide thinking blocks in assistant responses", false},
+      {"markdownMermaid", "Mermaid diagrams", s.markdown.mermaid,
+       "Render Mermaid code blocks as Unicode diagrams", false},
+      {"showCacheMissNotices", "Cache miss notices",
+       BoolStr(s.show_cache_miss_notices),
+       "Show transcript notices for cache costs and recovery diagnostics",
+       false},
+      {"quietStartup", "Quiet startup", s.quiet_startup,
+       "Disable verbose printing at startup (header: keep startup header)",
+       false},
+      {"defaultProjectTrust", "Default project trust",
+       DefaultProjectTrustLabel(s.default_project_trust),
+       "Fallback behavior when no extension or saved trust decision applies",
+       false},
+      {"doubleEscapeAction", "Double-escape action", s.double_escape_action,
+       "Action when pressing Escape twice with empty editor", false},
+      {"treeFilterMode", "Tree filter mode", s.tree_filter_mode,
+       "Default filter when opening /tree", false},
+      {"enableSkillCommands", "Skill commands",
+       BoolStr(s.enable_skill_commands),
+       "Register skills as /skill:name commands", false},
+      {"showImages", "Show images", BoolStr(s.terminal.show_images),
+       "Render images inline in terminal", false},
+      {"imageWidthCells", "Image width",
+       std::to_string(s.terminal.image_width_cells),
+       "Preferred inline image width in terminal cells", false},
+      {"autoResizeImages", "Auto-resize images", BoolStr(s.images.auto_resize),
+       "Resize large images to 2000x2000 max for model compatibility", false},
+      {"blockImages", "Block images", BoolStr(s.images.block_images),
+       "Prevent images from being sent to LLM providers", false},
+      {"showHardwareCursor", "Show hardware cursor",
+       BoolStr(caps_.hardware_cursor),
+       "Use the terminal cursor instead of Pike's drawn cursor", false},
+      {"editorPaddingX", "Editor padding", std::to_string(s.editor_padding_x),
+       "Horizontal padding for input editor (0-3)", false},
+      {"outputPad", "Output padding", std::to_string(s.output_pad),
+       "Horizontal padding for messages, tool output, and command output",
+       false},
+      {"autocompleteMaxVisible", "Autocomplete max items",
+       std::to_string(overlays_.AutocompleteMaxVisible()),
+       "Max visible items in autocomplete dropdown (3-20)", false},
+      {"clearOnShrink", "Clear on shrink", BoolStr(caps_.clear_on_shrink),
+       "Clear empty rows when content shrinks (may cause flicker)", false},
+      {"showTerminalProgress", "Terminal progress",
+       BoolStr(s.terminal.show_terminal_progress),
+       "Show OSC 9;4 progress indicators in the terminal tab bar", false},
+      {"tuiMode", "TUI mode",
+       renderer_.mode() == TuiMode::kFullscreen ? "fullscreen" : "regular",
+       "Interface layout; regular mode uses the terminal's normal scrollback",
+       false},
+      {"fullscreenExitOutput", "Fullscreen exit output",
+       s.fullscreen_exit_output,
+       "Print the transcript or resume hint when exiting fullscreen mode",
+       false},
+      {"fullscreenScrollbar", "Fullscreen scrollbar", scrollbar_display,
+       "Scrollbar behavior in fullscreen mode", false},
+      {"fullscreenCopyOnSelect", "Fullscreen copy on select",
+       BoolStr(renderer_.copy_on_select()),
+       "Automatically copy selected text in fullscreen mode", false},
+      {"fullscreenWheelScrollLines", "Fullscreen wheel scrolling",
+       s.fullscreen_wheel_scroll_lines,
+       "Lines per mouse-wheel event in fullscreen mode; 'auto' scales velocity",
+       false},
   };
-  add("theme", "Theme", active_theme_selector_);
-  add("thinking", "Thinking level", base_.thinking_level);
-  add("tuiMode", "TUI mode",
-      renderer_.mode() == TuiMode::kFullscreen ? "fullscreen" : "regular");
-  add("fullscreenExitOutput", "Fullscreen exit output",
-      s.fullscreen_exit_output);
-  add("fullscreenScrollbar", "Fullscreen scrollbar", s.fullscreen_scrollbar);
-  add("fullscreenCopyOnSelect", "Copy on select",
-      renderer_.copy_on_select() ? "true" : "false");
-  add("hideThinkingBlock", "Hide thinking blocks",
-      hide_thinking_ ? "true" : "false");
-  add("steeringMode", "Steering queue mode", base_.steering_mode);
-  add("followUpMode", "Follow-up queue mode", base_.follow_up_mode);
-  add("autoCompaction", "Auto compaction",
-      base_.auto_compaction_enabled ? "true" : "false");
-  add("autoRetry", "Auto retry", base_.auto_retry_enabled ? "true" : "false");
-  add("showImages", "Inline images", s.terminal.show_images ? "true" : "false");
-  add("showHardwareCursor", "Hardware cursor",
-      caps_.hardware_cursor ? "true" : "false");
-  add("clearOnShrink", "Clear on shrink",
-      caps_.clear_on_shrink ? "true" : "false");
-  return items;
+}
+
+SettingsOverlayState TuiController::BuildSettingsOverlayState() const {
+  const pike::config::Settings& s = EffectiveSettings();
+  SettingsOverlayState state;
+  state.items = BuildSettingsItems();
+  state.available_themes = CollectAvailableThemeNames(base_.resources.themes);
+  state.available_models = BuildAvailableModelsList();
+  state.current_provider = std::string{runtime_.ProviderName()};
+  state.current_model_id = !runtime_.ActiveModel().empty()
+                               ? std::string{runtime_.ActiveModel()}
+                               : base_.model;
+  if (const auto info = runtime_.CurrentModelInfo(); info.has_value()) {
+    state.current_provider = info->provider;
+    state.current_model_id = info->id;
+  }
+  state.default_provider = s.default_provider.value_or("");
+  state.default_model_id = s.default_model.value_or("");
+  state.global_default_thinking = s.default_thinking_level.value_or("off");
+  state.model_thinking_levels = s.model_thinking_levels;
+  state.terminal_appearance = CurrentTerminalAppearance();
+  return state;
 }
 
 void TuiController::OpenSettingsOverlay() {
-  overlays_.OpenSelector(OverlayKind::kSettings, BuildSettingsItems(), 0);
+  overlays_.OpenSettingsOverlay(BuildSettingsOverlayState());
   Render();
 }
 
-bool TuiController::CycleDisplaySetting(const std::string& key,
-                                        pike::config::UserSettingsPatch& patch,
-                                        std::string& next_status) {
-  const pike::config::Settings& s = base_.resources.settings;
-  if (key == "theme") {
-    std::vector<std::string> names{"system", "dark", "light"};
-    for (const auto& t : base_.resources.themes) {
-      if (std::find(names.begin(), names.end(), t.name) == names.end()) {
-        names.push_back(t.name);
-      }
-    }
-    std::size_t idx = 0;
-    for (std::size_t i = 0; i < names.size(); ++i) {
-      if (names[i] == active_theme_selector_) {
-        idx = i;
-        break;
-      }
-    }
-    active_theme_selector_ = names[(idx + 1) % names.size()];
-    patch.theme = active_theme_selector_;
-    theme_ = Theme::Resolve(active_theme_selector_, base_.resources.themes,
-                            terminal_colors_, caps_.true_color);
-    transcript_.InvalidateAll();
-    RefreshStartupHeader();
-    renderer_.RequestFullRedraw();
-    next_status = "theme=" + active_theme_selector_;
-    return true;
-  }
+namespace {
+
+struct SettingCyclePlan {
+  pike::config::UserSettingsPatch patch{};
+  std::string next_status{};
+  bool redraw_transcript{false};
+  bool refresh_header{false};
+  std::optional<TuiMode> new_tui_mode{};
+  std::optional<bool> new_hide_thinking{};
+  std::optional<bool> new_hw_cursor{};
+  std::optional<bool> new_clear_on_shrink{};
+  std::optional<int> new_autocomplete_max{};
+};
+
+bool BuildDisplayCyclePlan(std::string_view key,
+                           const pike::config::Settings& s, TuiMode cur_mode,
+                           bool cur_copy_on_select, bool cur_hide_thinking,
+                           const TerminalCapabilities& caps,
+                           int cur_autocomplete_max, SettingCyclePlan& out) {
   if (key == "tuiMode") {
-    const TuiMode next = renderer_.mode() == TuiMode::kFullscreen
+    const TuiMode next = cur_mode == TuiMode::kFullscreen
                              ? TuiMode::kRegular
                              : TuiMode::kFullscreen;
-    renderer_.SetMode(next);
     const std::string mode_str =
         next == TuiMode::kFullscreen ? "fullscreen" : "regular";
-    patch.tui_mode = mode_str;
-    next_status = "tuiMode=" + mode_str;
+    out.new_tui_mode = next;
+    out.patch.tui_mode = mode_str;
+    out.next_status = "tuiMode=" + mode_str;
     return true;
   }
   if (key == "fullscreenExitOutput") {
-    const std::string next_out =
+    const std::string next =
         s.fullscreen_exit_output == "transcript" ? "resume-hint" : "transcript";
-    renderer_.SetExitOutput(ParseExitOutput(next_out));
-    patch.fullscreen_exit_output = next_out;
-    next_status = "fullscreenExitOutput=" + next_out;
+    out.patch.fullscreen_exit_output = next;
+    out.next_status = "fullscreenExitOutput=" + next;
     return true;
   }
   if (key == "fullscreenScrollbar") {
-    std::string next_sb = "auto";
-    if (s.fullscreen_scrollbar == "auto") {
-      next_sb = "always";
-    } else if (s.fullscreen_scrollbar == "always") {
-      next_sb = "never";
-    }
-    renderer_.SetScrollbarMode(ParseScrollbarMode(next_sb));
-    patch.fullscreen_scrollbar = next_sb;
-    next_status = "fullscreenScrollbar=" + next_sb;
+    static constexpr std::array<std::string_view, 3> kModes = {"auto", "always",
+                                                               "hidden"};
+    const std::string next =
+        NextCycleValue(s.fullscreen_scrollbar, kModes, "never");
+    out.patch.fullscreen_scrollbar = next;
+    out.next_status = "fullscreenScrollbar=" + next;
     return true;
   }
   if (key == "fullscreenCopyOnSelect") {
-    const bool next = !renderer_.copy_on_select();
-    renderer_.SetCopyOnSelect(next);
-    patch.fullscreen_copy_on_select = next;
-    next_status =
-        std::string{"fullscreenCopyOnSelect="} + (next ? "true" : "false");
+    const bool next = !cur_copy_on_select;
+    out.patch.fullscreen_copy_on_select = next;
+    out.next_status = "fullscreenCopyOnSelect=" + BoolStr(next);
+    return true;
+  }
+  if (key == "fullscreenWheelScrollLines") {
+    static constexpr std::array<std::string_view, 6> kLines = {
+        "auto", "1", "2", "3", "5", "10"};
+    const std::string next =
+        NextCycleValue(s.fullscreen_wheel_scroll_lines, kLines);
+    out.patch.fullscreen_wheel_scroll_lines = next;
+    out.next_status = "fullscreenWheelScrollLines=" + next;
     return true;
   }
   if (key == "hideThinkingBlock") {
-    hide_thinking_ = !hide_thinking_;
-    patch.hide_thinking_block = hide_thinking_;
-    transcript_.InvalidateAll();
-    renderer_.RequestFullRedraw();
-    next_status =
-        std::string{"hideThinkingBlock="} + (hide_thinking_ ? "true" : "false");
+    out.new_hide_thinking = !cur_hide_thinking;
+    out.patch.hide_thinking_block = *out.new_hide_thinking;
+    out.redraw_transcript = true;
+    out.next_status = "hideThinkingBlock=" + BoolStr(*out.new_hide_thinking);
+    return true;
+  }
+  if (key == "markdownMermaid") {
+    static constexpr std::array<std::string_view, 3> kMermaid = {"off", "final",
+                                                                 "streaming"};
+    const std::string next = NextCycleValue(s.markdown.mermaid, kMermaid);
+    out.patch.markdown_mermaid = next;
+    out.redraw_transcript = true;
+    out.next_status = "markdownMermaid=" + next;
     return true;
   }
   if (key == "showImages") {
     const bool next = !s.terminal.show_images;
-    patch.show_images = next;
-    transcript_.InvalidateAll();
-    renderer_.RequestFullRedraw();
-    next_status = std::string{"showImages="} + (next ? "true" : "false");
+    out.patch.show_images = next;
+    out.redraw_transcript = true;
+    out.next_status = "showImages=" + BoolStr(next);
+    return true;
+  }
+  if (key == "imageWidthCells") {
+    static constexpr std::array<std::uint32_t, 3> kWidths = {60u, 80u, 120u};
+    const std::uint32_t next =
+        NextCycleEnumOrInt(s.terminal.image_width_cells, kWidths);
+    out.patch.image_width_cells = next;
+    out.redraw_transcript = true;
+    out.next_status = "imageWidthCells=" + std::to_string(next);
+    return true;
+  }
+  if (key == "autoResizeImages") {
+    const bool next = !s.images.auto_resize;
+    out.patch.auto_resize_images = next;
+    out.next_status = "autoResizeImages=" + BoolStr(next);
+    return true;
+  }
+  if (key == "blockImages") {
+    const bool next = !s.images.block_images;
+    out.patch.block_images = next;
+    out.next_status = "blockImages=" + BoolStr(next);
     return true;
   }
   if (key == "showHardwareCursor") {
-    caps_.hardware_cursor = !caps_.hardware_cursor;
-    renderer_.SetCapabilities(caps_);
-    patch.show_hardware_cursor = caps_.hardware_cursor;
-    next_status = std::string{"showHardwareCursor="} +
-                  (caps_.hardware_cursor ? "true" : "false");
+    out.new_hw_cursor = !caps.hardware_cursor;
+    out.patch.show_hardware_cursor = *out.new_hw_cursor;
+    out.next_status = "showHardwareCursor=" + BoolStr(*out.new_hw_cursor);
+    return true;
+  }
+  if (key == "editorPaddingX") {
+    static constexpr std::array<std::uint32_t, 4> kPads = {0u, 1u, 2u, 3u};
+    const std::uint32_t next = NextCycleEnumOrInt(s.editor_padding_x, kPads);
+    out.patch.editor_padding_x = next;
+    out.next_status = "editorPaddingX=" + std::to_string(next);
+    return true;
+  }
+  if (key == "outputPad") {
+    const std::uint32_t next = s.output_pad == 0 ? 1u : 0u;
+    out.patch.output_pad = next;
+    out.redraw_transcript = true;
+    out.next_status = "outputPad=" + std::to_string(next);
+    return true;
+  }
+  if (key == "autocompleteMaxVisible") {
+    static constexpr std::array<std::uint32_t, 6> kMaxItems = {3u,  5u,  7u,
+                                                               10u, 15u, 20u};
+    const std::uint32_t next = NextCycleEnumOrInt(
+        static_cast<std::uint32_t>(cur_autocomplete_max), kMaxItems);
+    out.new_autocomplete_max = static_cast<int>(next);
+    out.patch.autocomplete_max_visible = next;
+    out.next_status = "autocompleteMaxVisible=" + std::to_string(next);
     return true;
   }
   if (key == "clearOnShrink") {
-    caps_.clear_on_shrink = !caps_.clear_on_shrink;
-    renderer_.SetCapabilities(caps_);
-    patch.clear_on_shrink = caps_.clear_on_shrink;
-    next_status = std::string{"clearOnShrink="} +
-                  (caps_.clear_on_shrink ? "true" : "false");
+    out.new_clear_on_shrink = !caps.clear_on_shrink;
+    out.patch.clear_on_shrink = *out.new_clear_on_shrink;
+    out.next_status = "clearOnShrink=" + BoolStr(*out.new_clear_on_shrink);
+    return true;
+  }
+  if (key == "showTerminalProgress") {
+    const bool next = !s.terminal.show_terminal_progress;
+    out.patch.show_terminal_progress = next;
+    out.next_status = "showTerminalProgress=" + BoolStr(next);
     return true;
   }
   return false;
 }
 
-bool TuiController::CycleSessionSetting(const std::string& key,
-                                        pike::config::UserSettingsPatch& patch,
-                                        std::string& next_status) {
-  if (key == "thinking") {
-    CycleThinkingLevel();
-    patch.default_thinking_level = base_.thinking_level;
-    next_status = status_message_;
+bool BuildBehaviorCyclePlan(std::string_view key,
+                            const pike::config::Settings& s,
+                            const pike::session::ReadModelBase& base,
+                            SettingCyclePlan& out) {
+  if (key == "transport") {
+    static constexpr std::array<std::string_view, 4> kTransports = {
+        "sse", "websocket", "websocket-cached", "auto"};
+    const std::string next = NextCycleValue(s.transport, kTransports);
+    out.patch.transport = next;
+    out.next_status = "transport=" + next;
+    return true;
+  }
+  if (key == "httpIdleTimeoutMs") {
+    static constexpr std::array<std::uint64_t, 5> kTimeouts = {
+        30000ULL, 60000ULL, 120000ULL, 300000ULL, 0ULL};
+    const std::uint64_t next = NextCycleEnumOrInt(
+        s.http_idle_timeout_ms.value_or(300000ULL), kTimeouts);
+    out.patch.http_idle_timeout_ms = next;
+    out.next_status = "httpIdleTimeoutMs=" + FormatHttpIdleTimeoutLabel(next);
+    return true;
+  }
+  if (key == "cacheWarming") {
+    static constexpr std::array<std::string_view, 3> kWarm = {
+        "off", "streaming", "idle"};
+    const std::string next = NextCycleValue(s.cache_warming, kWarm);
+    out.patch.cache_warming = next;
+    out.next_status = "cacheWarming=" + next;
+    return true;
+  }
+  if (key == "showCacheMissNotices") {
+    const bool next = !s.show_cache_miss_notices;
+    out.patch.show_cache_miss_notices = next;
+    out.next_status = "showCacheMissNotices=" + BoolStr(next);
+    return true;
+  }
+  if (key == "quietStartup") {
+    static constexpr std::array<std::string_view, 3> kQuiet = {"false", "true",
+                                                               "header"};
+    const std::string next = NextCycleValue(s.quiet_startup, kQuiet);
+    out.patch.quiet_startup = next;
+    out.refresh_header = true;
+    out.next_status = "quietStartup=" + next;
+    return true;
+  }
+  if (key == "defaultProjectTrust") {
+    static constexpr std::array<pike::config::DefaultProjectTrust, 3> kTrust = {
+        pike::config::DefaultProjectTrust::kAsk,
+        pike::config::DefaultProjectTrust::kAlways,
+        pike::config::DefaultProjectTrust::kNever};
+    const auto next = NextCycleEnumOrInt(s.default_project_trust, kTrust);
+    out.patch.default_project_trust = next;
+    out.next_status = "defaultProjectTrust=" + DefaultProjectTrustLabel(next);
+    return true;
+  }
+  if (key == "doubleEscapeAction") {
+    static constexpr std::array<std::string_view, 3> kActions = {"tree", "fork",
+                                                                 "none"};
+    const std::string next = NextCycleValue(s.double_escape_action, kActions);
+    out.patch.double_escape_action = next;
+    out.next_status = "doubleEscapeAction=" + next;
+    return true;
+  }
+  if (key == "treeFilterMode") {
+    static constexpr std::array<std::string_view, 5> kFilters = {
+        "default", "no-tools", "user-only", "labeled-only", "all"};
+    const std::string next = NextCycleValue(s.tree_filter_mode, kFilters);
+    out.patch.tree_filter_mode = next;
+    out.next_status = "treeFilterMode=" + next;
+    return true;
+  }
+  if (key == "enableSkillCommands") {
+    const bool next = !s.enable_skill_commands;
+    out.patch.enable_skill_commands = next;
+    out.next_status = "enableSkillCommands=" + BoolStr(next);
     return true;
   }
   if (key == "steeringMode") {
-    const auto next = base_.steering_mode == "all"
+    const auto next = base.steering_mode == "all"
                           ? pike::config::QueueDeliveryMode::kOneAtATime
                           : pike::config::QueueDeliveryMode::kAll;
-    auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-        pike::session::SetQueueMode{.steering_mode = next}});
-    if (!res.has_value()) {
-      status_message_ = ResultMessage(res.error());
-      return false;
-    }
-    patch.steering_mode = next;
-    next_status =
+    out.patch.steering_mode = next;
+    out.next_status =
         std::string{"steeringMode="} +
         (next == pike::config::QueueDeliveryMode::kAll ? "all"
                                                        : "one-at-a-time");
     return true;
   }
   if (key == "followUpMode") {
-    const auto next = base_.follow_up_mode == "all"
+    const auto next = base.follow_up_mode == "all"
                           ? pike::config::QueueDeliveryMode::kOneAtATime
                           : pike::config::QueueDeliveryMode::kAll;
-    auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-        pike::session::SetQueueMode{.follow_up_mode = next}});
-    if (!res.has_value()) {
-      status_message_ = ResultMessage(res.error());
-      return false;
-    }
-    patch.follow_up_mode = next;
-    next_status =
+    out.patch.follow_up_mode = next;
+    out.next_status =
         std::string{"followUpMode="} +
         (next == pike::config::QueueDeliveryMode::kAll ? "all"
                                                        : "one-at-a-time");
     return true;
   }
   if (key == "autoCompaction") {
-    const bool next = !base_.auto_compaction_enabled;
-    auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-        pike::session::SetAutoCompaction{.enabled = next}});
-    if (!res.has_value()) {
-      status_message_ = ResultMessage(res.error());
-      return false;
-    }
-    patch.auto_compaction_enabled = next;
-    next_status = std::string{"autoCompaction="} + (next ? "true" : "false");
+    const bool next = !base.auto_compaction_enabled;
+    out.patch.auto_compaction_enabled = next;
+    out.next_status = "autoCompaction=" + BoolStr(next);
     return true;
   }
   if (key == "autoRetry") {
-    const bool next = !base_.auto_retry_enabled;
-    auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-        pike::session::SetAutoRetry{.enabled = next}});
-    if (!res.has_value()) {
-      status_message_ = ResultMessage(res.error());
-      return false;
-    }
-    patch.auto_retry_enabled = next;
-    next_status = std::string{"autoRetry="} + (next ? "true" : "false");
+    const bool next = !base.auto_retry_enabled;
+    out.patch.auto_retry_enabled = next;
+    out.next_status = "autoRetry=" + BoolStr(next);
     return true;
   }
   return false;
 }
 
-void TuiController::CycleSettingItem(const std::string& key) {
-  pike::config::UserSettingsPatch patch;
-  std::string next_status;
-  const bool need_persist = CycleDisplaySetting(key, patch, next_status) ||
-                            CycleSessionSetting(key, patch, next_status);
+void ApplyPatchToLocalSettings(const pike::config::UserSettingsPatch& patch,
+                               pike::config::Settings& local,
+                               DifferentialRenderer& renderer,
+                               pike::session::SessionCoordinator& session) {
+  if (patch.tui_mode.has_value()) local.tui_mode = *patch.tui_mode;
+  if (patch.fullscreen_exit_output.has_value()) {
+    local.fullscreen_exit_output = *patch.fullscreen_exit_output;
+    renderer.SetExitOutput(ParseExitOutput(*patch.fullscreen_exit_output));
+  }
+  if (patch.fullscreen_scrollbar.has_value()) {
+    local.fullscreen_scrollbar = *patch.fullscreen_scrollbar;
+    renderer.SetScrollbarMode(ParseScrollbarMode(*patch.fullscreen_scrollbar));
+  }
+  if (patch.fullscreen_copy_on_select.has_value()) {
+    local.fullscreen_copy_on_select = *patch.fullscreen_copy_on_select;
+    renderer.SetCopyOnSelect(*patch.fullscreen_copy_on_select);
+  }
+  if (patch.fullscreen_wheel_scroll_lines.has_value()) {
+    local.fullscreen_wheel_scroll_lines = *patch.fullscreen_wheel_scroll_lines;
+    renderer.SetWheelScrollLines(
+        ParseWheelScrollLines(*patch.fullscreen_wheel_scroll_lines));
+  }
+  if (patch.markdown_mermaid.has_value())
+    local.markdown.mermaid = *patch.markdown_mermaid;
+  if (patch.show_images.has_value())
+    local.terminal.show_images = *patch.show_images;
+  if (patch.image_width_cells.has_value())
+    local.terminal.image_width_cells = *patch.image_width_cells;
+  if (patch.auto_resize_images.has_value())
+    local.images.auto_resize = *patch.auto_resize_images;
+  if (patch.block_images.has_value())
+    local.images.block_images = *patch.block_images;
+  if (patch.editor_padding_x.has_value())
+    local.editor_padding_x = *patch.editor_padding_x;
+  if (patch.output_pad.has_value()) local.output_pad = *patch.output_pad;
+  if (patch.show_terminal_progress.has_value())
+    local.terminal.show_terminal_progress = *patch.show_terminal_progress;
+  if (patch.transport.has_value()) local.transport = *patch.transport;
+  if (patch.http_idle_timeout_ms.has_value())
+    local.http_idle_timeout_ms = *patch.http_idle_timeout_ms;
+  if (patch.cache_warming.has_value())
+    local.cache_warming = *patch.cache_warming;
+  if (patch.show_cache_miss_notices.has_value())
+    local.show_cache_miss_notices = *patch.show_cache_miss_notices;
+  if (patch.quiet_startup.has_value())
+    local.quiet_startup = *patch.quiet_startup;
+  if (patch.default_project_trust.has_value())
+    local.default_project_trust = *patch.default_project_trust;
+  if (patch.double_escape_action.has_value())
+    local.double_escape_action = *patch.double_escape_action;
+  if (patch.tree_filter_mode.has_value())
+    local.tree_filter_mode = *patch.tree_filter_mode;
+  if (patch.enable_skill_commands.has_value())
+    local.enable_skill_commands = *patch.enable_skill_commands;
+  if (patch.default_thinking_level.has_value())
+    local.default_thinking_level = *patch.default_thinking_level;
+  if (patch.steering_mode.has_value() || patch.follow_up_mode.has_value()) {
+    (void)session.Submit(pike::session::SessionCommand{
+        pike::session::SetQueueMode{.steering_mode = patch.steering_mode,
+                                    .follow_up_mode = patch.follow_up_mode}});
+  }
+  if (patch.auto_compaction_enabled.has_value()) {
+    (void)session.Submit(
+        pike::session::SessionCommand{pike::session::SetAutoCompaction{
+            .enabled = *patch.auto_compaction_enabled}});
+  }
+  if (patch.auto_retry_enabled.has_value()) {
+    (void)session.Submit(pike::session::SessionCommand{
+        pike::session::SetAutoRetry{.enabled = *patch.auto_retry_enabled}});
+  }
+}
 
-  if (need_persist) {
-    status_message_ = next_status;
-    if (!base_.resources.agent_dir.empty()) {
-      auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
-          pike::session::UpdateUserSettings{.patch = std::move(patch)}});
-      if (!updated.has_value()) {
-        status_message_ = ResultMessage(updated.error());
-      } else if (!next_status.empty()) {
-        status_message_ = next_status;
-      }
+}  // namespace
+
+void TuiController::CycleSettingItem(const std::string& key) {
+  SettingCyclePlan plan;
+  const pike::config::Settings& s = EffectiveSettings();
+  bool matched = false;
+  if (key == "thinking") {
+    CycleThinkingLevel();
+    plan.patch.default_thinking_level = base_.thinking_level;
+    plan.next_status = status_message_;
+    matched = true;
+  } else {
+    matched =
+        BuildDisplayCyclePlan(key, s, renderer_.mode(),
+                              renderer_.copy_on_select(), hide_thinking_, caps_,
+                              overlays_.AutocompleteMaxVisible(), plan) ||
+        BuildBehaviorCyclePlan(key, s, base_, plan);
+  }
+  if (!matched) {
+    return;
+  }
+
+  if (!base_.resources.agent_dir.empty()) {
+    auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+        pike::session::UpdateUserSettings{.patch = plan.patch}});
+    if (!updated.has_value()) {
+      status_message_ = ResultMessage(updated.error());
+      Render();
+      return;
+    }
+  } else {
+    ApplyPatchToLocalSettings(plan.patch, local_settings_, renderer_,
+                              runtime_.Session());
+    if (plan.patch.show_terminal_progress.has_value()) {
+      SyncTerminalProgress();
     }
   }
-  overlays_.UpdateSelectorItems(BuildSettingsItems());
+
+  if (plan.new_tui_mode.has_value()) renderer_.SetMode(*plan.new_tui_mode);
+  if (plan.new_hide_thinking.has_value())
+    hide_thinking_ = *plan.new_hide_thinking;
+  if (plan.new_hw_cursor.has_value() || plan.new_clear_on_shrink.has_value()) {
+    if (plan.new_hw_cursor.has_value())
+      caps_.hardware_cursor = *plan.new_hw_cursor;
+    if (plan.new_clear_on_shrink.has_value())
+      caps_.clear_on_shrink = *plan.new_clear_on_shrink;
+    renderer_.SetCapabilities(caps_);
+  }
+  if (plan.new_autocomplete_max.has_value()) {
+    overlays_.SetAutocompleteMaxVisible(*plan.new_autocomplete_max);
+  }
+  if (plan.patch.show_terminal_progress.has_value()) UpdateProgramStatus();
+  if (plan.refresh_header) RefreshStartupHeader();
+  if (plan.redraw_transcript) {
+    transcript_.InvalidateAll();
+    renderer_.RequestFullRedraw();
+  }
+  status_message_ = plan.next_status;
+  const pike::config::Settings& eff = EffectiveSettings();
+  overlays_.RefreshSettingsOverlay(BuildSettingsItems(),
+                                   eff.model_thinking_levels,
+                                   eff.default_thinking_level.value_or("off"));
   Render();
 }
 
@@ -1070,7 +1773,7 @@ void TuiController::OpenSessionSelector(bool all_dirs, bool preserve_view) {
 void TuiController::OpenTreeSelector(std::string_view initial_selected_id) {
   std::vector<TreeNode> nodes = BuildTreeNodes(base_);
   const TreeFilterMode initial_mode =
-      ParseTreeFilterMode(base_.resources.settings.tree_filter_mode);
+      ParseTreeFilterMode(EffectiveSettings().tree_filter_mode);
   overlays_.OpenTreeOverlay(std::move(nodes), base_.active_cursor, initial_mode,
                             initial_selected_id);
   Render();
@@ -1111,21 +1814,8 @@ void TuiController::OpenTrustSelector() {
   Render();
 }
 
-std::vector<SelectorItem> TuiController::BuildMcpItems() const {
-  std::vector<SelectorItem> items;
-  for (const pike::session::ReadMcpServer& srv : base_.mcp_servers) {
-    items.push_back(SelectorItem{
-        .label = srv.name + " (" + srv.state + ")",
-        .value = srv.name,
-        .detail = srv.exposure + " tools=" + std::to_string(srv.tool_count),
-        .checked = srv.enabled,
-    });
-  }
-  return items;
-}
-
 void TuiController::OpenMcpOverlay() {
-  overlays_.OpenSelector(OverlayKind::kMcp, BuildMcpItems());
+  overlays_.OpenMcpOverlay(base_.mcp_servers);
   Render();
 }
 

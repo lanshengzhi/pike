@@ -150,10 +150,17 @@ class RecordingOverlayHost final : public OverlayHost {
   int render_requests{0};
 
   void OnSelectModel(const std::string&) override {}
+  void OnSelectDefaultModel(const std::string&, const std::string&) override {}
   void OnSelectThinking(pike::ai::ThinkingLevel) override {}
-  void OnApplyScopedModels(const std::vector<pike::tui::detail::SelectorItem>&,
+  void OnSaveDefaultThinking(pike::ai::ThinkingLevel) override {}
+  void OnApplyScopedModels(const std::optional<std::vector<std::string>>&,
                            bool) override {}
   void OnCycleSetting(const std::string&) override {}
+  void OnPreviewTheme(const std::string&) override {}
+  void OnApplyTheme(const std::string&) override {}
+  void OnSetModelThinkingLevel(
+      const std::string&, const std::string&,
+      const std::optional<pike::ai::ThinkingLevel>&) override {}
   void OnSwitchBranch(const BranchSwitchRequest& request) override {
     switch_requests.push_back(request);
   }

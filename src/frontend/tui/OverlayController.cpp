@@ -14,6 +14,29 @@
 
 namespace pike::tui::detail {
 
+std::string ApplySelectedBg(std::string_view fitted, const Theme& theme) {
+  const std::string bg = theme.BgSgr(ThemeToken::kSelectedBg);
+  if (bg.empty()) {
+    return std::string{fitted};
+  }
+  std::string out = bg;
+  out.reserve(bg.size() * 2 + fitted.size() + 8);
+  std::size_t pos = 0;
+  while (pos < fitted.size()) {
+    const std::size_t reset = fitted.find("\x1b[0m", pos);
+    if (reset == std::string_view::npos) {
+      out.append(fitted.substr(pos));
+      break;
+    }
+    out.append(fitted.substr(pos, reset - pos));
+    out += "\x1b[0m";
+    out += bg;
+    pos = reset + 4;
+  }
+  out += "\x1b[0m";
+  return out;
+}
+
 std::string WrapModalRow(std::string_view content, const Theme& theme,
                          int inner_w) {
   const std::string fitted =
@@ -22,7 +45,29 @@ std::string WrapModalRow(std::string_view content, const Theme& theme,
          theme.Fg(ThemeToken::kBorderAccent, " │");
 }
 
-namespace {
+std::string StyleModalSelectedRow(std::string_view content, const Theme& theme,
+                                  int inner_w) {
+  const std::string fitted =
+      PadToWidth(TruncateToWidth(content, inner_w), inner_w);
+  return theme.Fg(ThemeToken::kBorderAccent, "│ ") +
+         ApplySelectedBg(fitted, theme) +
+         theme.Fg(ThemeToken::kBorderAccent, " │");
+}
+
+std::string FormatOverlayKeyLabel(const KeybindingsManager* keybindings,
+                                  std::string_view action_id,
+                                  std::string_view fallback) {
+  if (keybindings == nullptr) {
+    return std::string{fallback};
+  }
+  const std::vector<std::string> keys = keybindings->KeysFor(action_id);
+  for (const std::string& k : keys) {
+    if (!k.empty()) {
+      return k;
+    }
+  }
+  return std::string{fallback};
+}
 
 std::string ToLowerAscii(std::string_view text) {
   std::string out;
@@ -33,6 +78,175 @@ std::string ToLowerAscii(std::string_view text) {
   }
   return out;
 }
+
+std::string_view TrimAsciiView(std::string_view text) {
+  while (!text.empty() &&
+         std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() &&
+         std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
+std::size_t StepOverlayIndex(std::size_t current, std::size_t count,
+                             int delta) {
+  if (count == 0) {
+    return 0;
+  }
+  if (delta < 0) {
+    return (current + count - 1) % count;
+  }
+  return (current + 1) % count;
+}
+
+std::size_t PageOverlayIndex(std::size_t current, std::size_t count,
+                             int direction, int step) {
+  if (count == 0) {
+    return 0;
+  }
+  const int safe_step = std::max(1, step);
+  const int cur = static_cast<int>(std::min(current, count - 1));
+  const int max_idx = static_cast<int>(count - 1);
+  return static_cast<std::size_t>(
+      std::clamp(cur + direction * safe_step, 0, max_idx));
+}
+
+bool HandleOverlayListNavKey(const InputEvent& event,
+                             const KeybindingsManager& keybindings,
+                             std::size_t& index, std::size_t count) {
+  if (keybindings.Matches(event, "tui.select.up")) {
+    index = StepOverlayIndex(index, count, -1);
+    return true;
+  }
+  if (keybindings.Matches(event, "tui.select.down")) {
+    index = StepOverlayIndex(index, count, 1);
+    return true;
+  }
+  if (keybindings.Matches(event, "tui.select.pageUp")) {
+    index = PageOverlayIndex(index, count, -1, kDefaultOverlayPageStep);
+    return true;
+  }
+  if (keybindings.Matches(event, "tui.select.pageDown")) {
+    index = PageOverlayIndex(index, count, 1, kDefaultOverlayPageStep);
+    return true;
+  }
+  return false;
+}
+
+bool ApplyOverlayFilterKey(const InputEvent& event, std::string& filter) {
+  if (event.key == Key::kBackspace) {
+    if (filter.empty()) {
+      return false;
+    }
+    filter.resize(PreviousCodepoint(filter, filter.size()));
+    return true;
+  }
+  if (event.key == Key::kText && !event.ctrl && !event.alt &&
+      !event.text.empty()) {
+    filter += event.text;
+    return true;
+  }
+  return false;
+}
+
+void AppendOverlayFilterRow(std::vector<std::string>& lines,
+                            std::string_view query, const Theme& theme,
+                            int inner_w, std::string_view placeholder) {
+  std::string content;
+  if (query.empty()) {
+    content = theme.Fg(ThemeToken::kAccent, "search: ") +
+              theme.Fg(ThemeToken::kMuted, placeholder);
+  } else {
+    content = theme.Fg(ThemeToken::kAccent, "search: ") +
+              theme.Fg(ThemeToken::kText, query) +
+              theme.Fg(ThemeToken::kAccent, "_");
+  }
+  lines.push_back(WrapModalRow(content, theme, inner_w));
+}
+
+void AppendOverlayScrollIndicator(std::vector<std::string>& lines,
+                                  std::size_t selected, int start, int end,
+                                  int count, const Theme& theme, int inner_w) {
+  if (start > 0 || end < count) {
+    lines.push_back(WrapModalRow(
+        theme.Fg(ThemeToken::kMuted, "  (" + std::to_string(selected + 1) +
+                                         "/" + std::to_string(count) + ")"),
+        theme, inner_w));
+  }
+}
+
+std::pair<int, int> ComputeOverlayWindow(int count, std::size_t selected,
+                                         int visible_rows) {
+  if (count <= visible_rows || visible_rows <= 0) {
+    return {0, count};
+  }
+  const int start = std::clamp(static_cast<int>(selected) - visible_rows / 2, 0,
+                               count - visible_rows);
+  return {start, std::min(count, start + visible_rows)};
+}
+
+std::string MakeFullModelId(std::string_view provider, std::string_view id) {
+  if (provider.empty()) {
+    return std::string{id};
+  }
+  return std::string{provider} + "/" + std::string{id};
+}
+
+bool ModelsMatch(const pike::ai::ModelInfo& m, std::string_view provider,
+                 std::string_view id) {
+  if (m.id != id) {
+    return false;
+  }
+  return provider.empty() || m.provider.empty() || m.provider == provider;
+}
+
+void SortModelsByPriority(std::vector<pike::ai::ModelInfo>& models,
+                          std::string_view current_provider,
+                          std::string_view current_id,
+                          std::string_view default_provider,
+                          std::string_view default_id) {
+  std::stable_sort(
+      models.begin(), models.end(),
+      [&](const pike::ai::ModelInfo& a, const pike::ai::ModelInfo& b) {
+        const bool a_cur = ModelsMatch(a, current_provider, current_id);
+        const bool b_cur = ModelsMatch(b, current_provider, current_id);
+        if (a_cur != b_cur) {
+          return a_cur;
+        }
+        const bool a_def = ModelsMatch(a, default_provider, default_id);
+        const bool b_def = ModelsMatch(b, default_provider, default_id);
+        if (a_def != b_def) {
+          return a_def;
+        }
+        return a.provider < b.provider;
+      });
+}
+
+std::string_view ThinkingLevelDescription(
+    pike::ai::ThinkingLevel level) noexcept {
+  switch (level) {
+    case pike::ai::ThinkingLevel::kOff:
+      return "No reasoning";
+    case pike::ai::ThinkingLevel::kMinimal:
+      return "Very brief reasoning (~1k tokens)";
+    case pike::ai::ThinkingLevel::kLow:
+      return "Light reasoning (~2k tokens)";
+    case pike::ai::ThinkingLevel::kMedium:
+      return "Moderate reasoning (~8k tokens)";
+    case pike::ai::ThinkingLevel::kHigh:
+      return "Deep reasoning (~16k tokens)";
+    case pike::ai::ThinkingLevel::kXHigh:
+      return "Extra-high reasoning (~32k tokens)";
+    case pike::ai::ThinkingLevel::kMax:
+      return "Maximum reasoning";
+  }
+  return "";
+}
+
+namespace {
 
 struct TrustOverlayMeta {
   std::string trust_path{};
@@ -127,11 +341,13 @@ void AppendTrustOverlayBody(std::vector<std::string>& lines,
   lines.push_back(WrapModalRow(
       theme.Fg(ThemeToken::kText, "Trust this project?"), theme, inner_w));
 
-  const int list_rows = std::max(1, avail_rows - (include_spacers ? 7 : 4));
+  const int raw_list_rows = std::max(1, avail_rows - (include_spacers ? 7 : 4));
+  const int count = static_cast<int>(items.size());
+  const int list_rows =
+      count > raw_list_rows ? std::max(1, raw_list_rows - 1) : raw_list_rows;
   if (items.empty()) {
     lines.push_back(WrapModalRow(theme.Dim("(none)"), theme, inner_w));
   } else {
-    const int count = static_cast<int>(items.size());
     selector_index =
         std::min(selector_index, static_cast<std::size_t>(count - 1));
     const int start =
@@ -147,9 +363,19 @@ void AppendTrustOverlayBody(std::vector<std::string>& lines,
           sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
       const std::string marker =
           current ? theme.Fg(ThemeToken::kAccent, "✓ ") : std::string{"  "};
-      const std::string label = sel ? theme.Fg(ThemeToken::kAccent, item.label)
-                                    : theme.Fg(ThemeToken::kText, item.label);
-      lines.push_back(WrapModalRow(prefix + marker + label, theme, inner_w));
+      const std::string label =
+          sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, item.label))
+              : theme.Fg(ThemeToken::kText, item.label);
+      const std::string content = prefix + marker + label;
+      lines.push_back(sel ? StyleModalSelectedRow(content, theme, inner_w)
+                          : WrapModalRow(content, theme, inner_w));
+    }
+    if (start > 0 || std::min(count, start + list_rows) < count) {
+      lines.push_back(WrapModalRow(
+          theme.Fg(ThemeToken::kMuted, "  (" +
+                                           std::to_string(selector_index + 1) +
+                                           "/" + std::to_string(count) + ")"),
+          theme, inner_w));
     }
   }
   if (include_spacers) {
@@ -171,6 +397,7 @@ std::string FormatTrustOverlayHint(const Theme& theme) {
 void OverlayController::Close() {
   kind_ = OverlayKind::kNone;
   ResetTreeState();
+  ResetSelectorOverlayStates();
   selector_items_.clear();
   selector_index_ = 0;
   filter_.clear();
@@ -192,6 +419,7 @@ void OverlayController::OpenSelector(OverlayKind kind,
                                      std::size_t initial_index,
                                      bool session_all_dirs) {
   ResetSessionState();
+  ResetSelectorOverlayStates();
   kind_ = kind;
   filter_.clear();
   session_.all_dirs = session_all_dirs;
@@ -235,15 +463,13 @@ std::pair<std::string, std::string> OverlayController::OverlayHeaderMeta(
     const pike::session::ReadModelBase& base) const {
   switch (kind_) {
     case OverlayKind::kModel:
-      return {"Select model", "type to filter, up/down, Enter, Esc"};
+      return {BuildModelTitle(), ""};
     case OverlayKind::kThinking:
-      return {"Thinking level (current: " + base.thinking_level + ")",
-              "up/down, Enter, Esc"};
+      return {"Thinking Level (current: " + base.thinking_level + ")", ""};
     case OverlayKind::kScopedModels:
-      return {"Scoped models",
-              "Enter/Space toggle, Ctrl+A all, Ctrl+X clear, Ctrl+S save, Esc"};
+      return {"Scoped models", ""};
     case OverlayKind::kSettings:
-      return {"Settings", "up/down, Enter change, Esc close"};
+      return {BuildSettingsTitle(), ""};
     case OverlayKind::kSession:
       return SessionHeaderMeta();
     case OverlayKind::kTree:
@@ -251,13 +477,14 @@ std::pair<std::string, std::string> OverlayController::OverlayHeaderMeta(
     case OverlayKind::kTreeLabelInput:
       return {"Edit bookmark label", "Enter save (empty clears), Esc cancel"};
     case OverlayKind::kFork:
-      return {"Fork from message", "up/down, Enter, Esc"};
+      return {"Fork from message", "up/down, PageUp/PageDown, Enter, Esc"};
     case OverlayKind::kTrust:
       // BuildModalOverlay renders the styled footer hint via
       // FormatTrustOverlayHint(theme).
       return {"Project trust", ""};
     case OverlayKind::kMcp:
-      return {"MCP servers", "Enter toggle, r reconnect, e exposure, Esc"};
+      return {"MCP servers",
+              "Enter toggle, r reconnect, e exposure, / search, Esc"};
     case OverlayKind::kHotkeys:
       return {"Hotkeys", "up/down scroll, Esc close"};
     case OverlayKind::kNone:
@@ -286,15 +513,15 @@ void OverlayController::AppendSelectorBody(std::vector<std::string>& lines,
                                            const Theme& theme, int inner_w,
                                            int max_h) {
   const std::vector<std::size_t> visible_indices = FilteredSelectorIndices();
-  const int body_rows = std::max(1, max_h - (filter_.empty() ? 4 : 5));
   if (visible_indices.empty()) {
-    const std::string fitted =
-        PadToWidth(TruncateToWidth(theme.Dim("(none)"), inner_w), inner_w);
-    lines.push_back(theme.Fg(ThemeToken::kBorderAccent, "│ ") + fitted +
-                    theme.Fg(ThemeToken::kBorderAccent, " │"));
+    lines.push_back(WrapModalRow(theme.Dim("(none)"), theme, inner_w));
     return;
   }
   const int count = static_cast<int>(visible_indices.size());
+  const int raw_body_rows = std::max(1, max_h - (filter_.empty() ? 4 : 5));
+  const bool needs_scroll = count > raw_body_rows;
+  const int body_rows =
+      needs_scroll ? std::max(1, raw_body_rows - 1) : raw_body_rows;
   selector_index_ =
       std::min(selector_index_, static_cast<std::size_t>(count - 1));
   const int start =
@@ -302,31 +529,36 @@ void OverlayController::AppendSelectorBody(std::vector<std::string>& lines,
           ? std::clamp(static_cast<int>(selector_index_) - body_rows / 2, 0,
                        count - body_rows)
           : 0;
-  for (int i = start; i < std::min(count, start + body_rows); ++i) {
+  const int end = std::min(count, start + body_rows);
+  for (int i = start; i < end; ++i) {
     const bool sel = static_cast<std::size_t>(i) == selector_index_;
     const SelectorItem& item =
         selector_items_[visible_indices[static_cast<std::size_t>(i)]];
-    std::string row_text = std::string{sel ? "> " : "  "};
-    if (kind_ == OverlayKind::kScopedModels) {
-      row_text += item.checked ? "[x] " : "[ ] ";
-    }
-    row_text += item.label;
+    const std::string prefix =
+        sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
+    const std::string label =
+        sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, item.label))
+            : theme.Fg(ThemeToken::kText, item.label);
+    std::string content = prefix + label;
     if (!item.detail.empty()) {
-      row_text += "  " + item.detail;
+      content += "  " + theme.Fg(ThemeToken::kMuted, item.detail);
     }
-    const std::string fitted =
-        PadToWidth(TruncateToWidth(row_text, inner_w), inner_w);
-    lines.push_back(
-        theme.Fg(ThemeToken::kBorderAccent, "│ ") +
-        (sel ? theme.Bg(ThemeToken::kSelectedBg, theme.Inverse(fitted))
-             : fitted) +
-        theme.Fg(ThemeToken::kBorderAccent, " │"));
+    lines.push_back(sel ? StyleModalSelectedRow(content, theme, inner_w)
+                        : WrapModalRow(content, theme, inner_w));
+  }
+  if (start > 0 || end < count) {
+    lines.push_back(WrapModalRow(
+        theme.Fg(ThemeToken::kMuted, "  (" +
+                                         std::to_string(selector_index_ + 1) +
+                                         "/" + std::to_string(count) + ")"),
+        theme, inner_w));
   }
 }
 
 std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
     const pike::session::ReadModelBase& base, const Theme& theme,
-    int screen_width, int screen_height) {
+    int screen_width, int screen_height,
+    const KeybindingsManager* keybindings) {
   if (!IsModalOpen()) {
     return std::nullopt;
   }
@@ -348,7 +580,12 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
   std::vector<std::string> lines;
   lines.push_back(border_line("┌", "┐"));
   lines.push_back(wrap_row(theme.Bold(theme.Fg(ThemeToken::kAccent, title))));
-  if (kind_ != OverlayKind::kTree && kind_ != OverlayKind::kSession &&
+  const bool self_managed_filter =
+      kind_ == OverlayKind::kTree || kind_ == OverlayKind::kSession ||
+      kind_ == OverlayKind::kSettings || kind_ == OverlayKind::kModel ||
+      kind_ == OverlayKind::kScopedModels || kind_ == OverlayKind::kThinking ||
+      kind_ == OverlayKind::kMcp;
+  if (!self_managed_filter &&
       (!filter_.empty() || kind_ == OverlayKind::kTreeLabelInput)) {
     const std::string prefix =
         kind_ == OverlayKind::kTreeLabelInput ? "label: " : "filter: ";
@@ -356,6 +593,8 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
         wrap_row(theme.Fg(ThemeToken::kWarning, prefix + filter_ + "_")));
   }
 
+  std::string custom_footer;
+  bool custom_footer_wrapped = false;
   if (kind_ == OverlayKind::kTreeLabelInput) {
     lines.push_back(wrap_row(theme.Dim("Target: " + label_target_id_)));
   } else if (kind_ == OverlayKind::kTree) {
@@ -365,6 +604,25 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
   } else if (kind_ == OverlayKind::kTrust) {
     AppendTrustOverlayBody(lines, base, selector_items_, selector_index_, theme,
                            inner_w, max_h);
+  } else if (kind_ == OverlayKind::kSettings) {
+    AppendSettingsOverlayBody(lines, theme, inner_w, max_h);
+    custom_footer = BuildSettingsFooter(keybindings);
+  } else if (kind_ == OverlayKind::kModel) {
+    AppendModelOverlayBody(lines, theme, inner_w, max_h, keybindings);
+    custom_footer = BuildModelFooter(keybindings);
+  } else if (kind_ == OverlayKind::kScopedModels) {
+    custom_footer = BuildScopedModelsFooter(keybindings, theme, inner_w);
+    custom_footer_wrapped = true;
+    const int footer_rows =
+        static_cast<int>(WrapAnsiText(custom_footer, inner_w).size());
+    AppendScopedModelsOverlayBody(lines, theme, inner_w,
+                                  std::max(4, max_h - (footer_rows - 1)),
+                                  keybindings);
+  } else if (kind_ == OverlayKind::kThinking) {
+    AppendThinkingOverlayBody(lines, theme, inner_w, max_h, keybindings);
+    custom_footer = BuildThinkingFooter(keybindings);
+  } else if (kind_ == OverlayKind::kMcp) {
+    AppendMcpOverlayBody(lines, theme, inner_w, max_h);
   } else if (kind_ == OverlayKind::kHotkeys) {
     const int body_rows = std::max(1, max_h - 4);
     const int total = static_cast<int>(hotkey_lines_.size());
@@ -378,9 +636,17 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
     AppendSelectorBody(lines, theme, inner_w, max_h);
   }
 
-  lines.push_back(wrap_row(kind_ == OverlayKind::kTrust
-                               ? FormatTrustOverlayHint(theme)
-                               : theme.Dim(hint)));
+  if (kind_ == OverlayKind::kTrust) {
+    lines.push_back(wrap_row(FormatTrustOverlayHint(theme)));
+  } else if (custom_footer_wrapped) {
+    for (const std::string& f : WrapAnsiText(custom_footer, inner_w)) {
+      lines.push_back(wrap_row(f));
+    }
+  } else if (!custom_footer.empty()) {
+    lines.push_back(wrap_row(theme.Dim(custom_footer)));
+  } else {
+    lines.push_back(wrap_row(theme.Dim(hint)));
+  }
   lines.push_back(border_line("└", "┘"));
 
   return OverlaySpec{
@@ -417,13 +683,16 @@ void OverlayController::AppendCompletionDock(std::vector<std::string>& dock,
           : 0;
   for (int i = start; i < std::min(count, start + list_rows); ++i) {
     const bool sel = static_cast<std::size_t>(i) == completion_index_;
-    const std::string text_line = TruncateToWidth(
-        std::string{sel ? "> " : "  "} +
-            completion_items_[static_cast<std::size_t>(i)].label,
-        width);
-    dock.push_back(
-        sel ? theme.Bg(ThemeToken::kSelectedBg, theme.Inverse(text_line))
-            : text_line);
+    const std::string& raw_label =
+        completion_items_[static_cast<std::size_t>(i)].label;
+    const std::string prefix =
+        sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
+    const std::string styled_label =
+        sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, raw_label))
+            : theme.Fg(ThemeToken::kText, raw_label);
+    const std::string fitted =
+        PadToWidth(TruncateToWidth(prefix + styled_label, width), width);
+    dock.push_back(sel ? ApplySelectedBg(fitted, theme) : fitted);
   }
 }
 
@@ -532,89 +801,9 @@ void OverlayController::HandleTreeLabelKey(
   }
 }
 
-bool OverlayController::HandleScopedModelsKey(
-    const InputEvent& event, const KeybindingsManager& keybindings,
-    const std::vector<std::size_t>& visible, OverlayHost& host) {
-  if (keybindings.Matches(event, "app.models.enableAll")) {
-    for (auto& item : selector_items_) item.checked = true;
-    host.OnApplyScopedModels(selector_items_, /*persist=*/false);
-    host.OnRequestRender();
-    return true;
-  }
-  if (keybindings.Matches(event, "app.models.clearAll")) {
-    for (auto& item : selector_items_) item.checked = false;
-    host.OnApplyScopedModels(selector_items_, /*persist=*/false);
-    host.OnRequestRender();
-    return true;
-  }
-  if (keybindings.Matches(event, "app.models.save")) {
-    const auto items_copy = selector_items_;
-    Close();
-    host.OnApplyScopedModels(items_copy, /*persist=*/true);
-    host.OnRequestRender();
-    return true;
-  }
-  if (keybindings.Matches(event, "tui.select.confirm") ||
-      (event.key == Key::kText && event.text == " ")) {
-    if (!visible.empty()) {
-      auto& item = selector_items_[visible[selector_index_]];
-      item.checked = !item.checked;
-      host.OnApplyScopedModels(selector_items_, /*persist=*/false);
-      host.OnRequestRender();
-    }
-    return true;
-  }
-  return false;
-}
-
-bool OverlayController::HandleMcpKey(const InputEvent& event,
-                                     const pike::session::ReadModelBase& base,
-                                     const std::vector<std::size_t>& visible,
-                                     OverlayHost& host) {
-  if (visible.empty() || event.key != Key::kText) {
-    return false;
-  }
-  const SelectorItem& item = selector_items_[visible[selector_index_]];
-  if (event.text == "r") {
-    host.OnMcpSubcommand("reconnect " + item.value);
-    return true;
-  }
-  if (event.text == "e") {
-    std::string cur_exp = "codemode";
-    for (const auto& s : base.mcp_servers) {
-      if (s.name == item.value) cur_exp = s.exposure;
-    }
-    std::string next_exp = "codemode";
-    if (cur_exp == "codemode")
-      next_exp = "deferred";
-    else if (cur_exp == "deferred")
-      next_exp = "direct";
-    else if (cur_exp == "direct")
-      next_exp = "hidden";
-    host.OnMcpSubcommand("exposure " + item.value + " " + next_exp);
-    return true;
-  }
-  return false;
-}
-
 void OverlayController::ConfirmSelection(const SelectorItem& selected,
                                          OverlayHost& host) {
   switch (kind_) {
-    case OverlayKind::kModel:
-      Close();
-      host.OnSelectModel(selected.value);
-      return;
-    case OverlayKind::kThinking:
-      Close();
-      if (auto lvl = pike::ai::ParseThinkingLevel(selected.value)) {
-        host.OnSelectThinking(*lvl);
-      } else {
-        host.OnRequestRender();
-      }
-      return;
-    case OverlayKind::kSettings:
-      host.OnCycleSetting(selected.value);
-      return;
     case OverlayKind::kFork:
       Close();
       host.OnForkSession(selected.value);
@@ -623,10 +812,10 @@ void OverlayController::ConfirmSelection(const SelectorItem& selected,
       Close();
       host.OnSetProjectTrust(selected.value);
       return;
+    case OverlayKind::kModel:
+    case OverlayKind::kThinking:
+    case OverlayKind::kSettings:
     case OverlayKind::kMcp:
-      host.OnMcpSubcommand((selected.checked ? "disable " : "enable ") +
-                           selected.value);
-      return;
     case OverlayKind::kSession:
     case OverlayKind::kNone:
     case OverlayKind::kTree:
@@ -664,6 +853,27 @@ bool OverlayController::HandleKey(const InputEvent& event,
     HandleSessionOverlayKey(event, keybindings, base, host);
     return true;
   }
+  if (kind_ == OverlayKind::kSettings) {
+    HandleSettingsKey(event, keybindings, host);
+    return true;
+  }
+  if (kind_ == OverlayKind::kModel) {
+    HandleModelKey(event, keybindings, host);
+    return true;
+  }
+  if (kind_ == OverlayKind::kScopedModels) {
+    HandleScopedModelsOverlayKey(event, keybindings, host);
+    return true;
+  }
+  if (kind_ == OverlayKind::kThinking) {
+    HandleThinkingKey(event, keybindings, host);
+    return true;
+  }
+  if (kind_ == OverlayKind::kMcp) {
+    HandleMcpOverlayKey(event, keybindings, base, host);
+    return true;
+  }
+
   if (keybindings.Matches(event, "tui.select.cancel")) {
     Close();
     host.OnRequestRender();
@@ -685,14 +895,31 @@ bool OverlayController::HandleKey(const InputEvent& event,
     }
     return true;
   }
+  if (keybindings.Matches(event, "tui.select.pageUp")) {
+    if (!visible.empty()) {
+      constexpr std::size_t kPageStep = 10;
+      const std::size_t next =
+          selector_index_ > kPageStep ? selector_index_ - kPageStep : 0;
+      if (next != selector_index_) {
+        selector_index_ = next;
+        host.OnRequestRender();
+      }
+    }
+    return true;
+  }
+  if (keybindings.Matches(event, "tui.select.pageDown")) {
+    if (!visible.empty()) {
+      constexpr std::size_t kPageStep = 10;
+      const std::size_t next =
+          std::min(visible.size() - 1, selector_index_ + kPageStep);
+      if (next != selector_index_) {
+        selector_index_ = next;
+        host.OnRequestRender();
+      }
+    }
+    return true;
+  }
 
-  if (kind_ == OverlayKind::kScopedModels &&
-      HandleScopedModelsKey(event, keybindings, visible, host)) {
-    return true;
-  }
-  if (kind_ == OverlayKind::kMcp && HandleMcpKey(event, base, visible, host)) {
-    return true;
-  }
   if (kind_ == OverlayKind::kTrust && event.key == Key::kText && !event.ctrl &&
       !event.alt && !visible.empty()) {
     if (event.text == "k") {
@@ -702,21 +929,6 @@ bool OverlayController::HandleKey(const InputEvent& event,
     }
     if (event.text == "j") {
       selector_index_ = (selector_index_ + 1) % visible.size();
-      host.OnRequestRender();
-      return true;
-    }
-  }
-
-  if (kind_ == OverlayKind::kModel) {
-    if (event.key == Key::kBackspace && !filter_.empty()) {
-      filter_.resize(PreviousCodepoint(filter_, filter_.size()));
-      selector_index_ = 0;
-      host.OnRequestRender();
-      return true;
-    }
-    if (event.key == Key::kText && !event.alt && !event.ctrl) {
-      filter_ += event.text;
-      selector_index_ = 0;
       host.OnRequestRender();
       return true;
     }

@@ -44,6 +44,7 @@ namespace pike::tui::detail {
 [[nodiscard]] std::string ResultMessage(const pike::Error& error);
 [[nodiscard]] FullscreenExitOutput ParseExitOutput(std::string_view value);
 [[nodiscard]] ScrollbarMode ParseScrollbarMode(std::string_view value);
+[[nodiscard]] int ParseWheelScrollLines(std::string_view value);
 [[nodiscard]] std::optional<pike::session::ProjectTrustAction>
 ParseProjectTrustAction(std::string_view arg);
 [[nodiscard]] int EditorVisibleLineCap(int terminal_rows);
@@ -122,9 +123,11 @@ class TuiController final : public OverlayHost {
   [[nodiscard]] const OverlayController& Overlays() const noexcept {
     return overlays_;
   }
+  [[nodiscard]] OverlayController& Overlays() noexcept { return overlays_; }
   [[nodiscard]] const TranscriptView& Transcript() const noexcept {
     return transcript_;
   }
+  [[nodiscard]] const Theme& ActiveTheme() const noexcept { return theme_; }
   [[nodiscard]] bool ExpandTools() const noexcept { return expand_tools_; }
   [[nodiscard]] bool HideThinking() const noexcept { return hide_thinking_; }
   [[nodiscard]] const std::vector<pike::ai::ImageBlock>& PendingImages()
@@ -140,10 +143,19 @@ class TuiController final : public OverlayHost {
  private:
   // ---- OverlayHost overrides --------------------------------------------
   void OnSelectModel(const std::string& model) override;
+  void OnSelectDefaultModel(const std::string& provider,
+                            const std::string& model_id) override;
   void OnSelectThinking(pike::ai::ThinkingLevel level) override;
-  void OnApplyScopedModels(const std::vector<SelectorItem>& items,
-                           bool persist) override;
+  void OnSaveDefaultThinking(pike::ai::ThinkingLevel level) override;
+  void OnApplyScopedModels(
+      const std::optional<std::vector<std::string>>& enabled_model_ids,
+      bool persist) override;
   void OnCycleSetting(const std::string& key) override;
+  void OnPreviewTheme(const std::string& theme_selector) override;
+  void OnApplyTheme(const std::string& theme_selector) override;
+  void OnSetModelThinkingLevel(
+      const std::string& provider, const std::string& model_id,
+      const std::optional<pike::ai::ThinkingLevel>& level) override;
   void OnSwitchBranch(const BranchSwitchRequest& request) override;
   void OnSetEntryLabel(const std::string& target_id,
                        const std::optional<std::string>& label) override;
@@ -163,6 +175,9 @@ class TuiController final : public OverlayHost {
   void OnRequestRender() override;
 
   // ---- Lifecycle, settings, ReadModel & input (TuiController.cpp) -------
+  [[nodiscard]] const pike::config::Settings& EffectiveSettings()
+      const noexcept;
+  [[nodiscard]] ThemeAppearance CurrentTerminalAppearance() const noexcept;
   void ApplySettingsAndResources(bool is_reload);
   void HandleTerminalColorReply(std::string_view raw_seq);
   void HandleRecordAppended(const pike::session::RecordAppended& payload);
@@ -263,20 +278,18 @@ class TuiController final : public OverlayHost {
   void SwitchSession(const std::string& session_path_or_id);
   void StartNewSession();
 
-  [[nodiscard]] std::vector<SelectorItem> BuildModelSelectorItems() const;
-  [[nodiscard]] std::vector<SelectorItem> BuildScopedModelSelectorItems() const;
+  [[nodiscard]] std::vector<pike::ai::ModelInfo> BuildAvailableModelsList()
+      const;
+  void ApplyModelThinkingOverrideAfterSwitch(
+      std::string_view chosen_provider, const std::string& model_id,
+      const std::optional<pike::ai::ModelInfo>& chosen_info);
+  [[nodiscard]] std::vector<SettingsItemSpec> BuildSettingsItems() const;
+  [[nodiscard]] SettingsOverlayState BuildSettingsOverlayState() const;
   void RefreshModelsAsync();
   void OpenModelSelector();
   void OpenThinkingSelector();
   void OpenScopedModelsOverlay();
   void OpenSettingsOverlay();
-  [[nodiscard]] std::vector<SelectorItem> BuildSettingsItems() const;
-  bool CycleDisplaySetting(const std::string& key,
-                           pike::config::UserSettingsPatch& patch,
-                           std::string& next_status);
-  bool CycleSessionSetting(const std::string& key,
-                           pike::config::UserSettingsPatch& patch,
-                           std::string& next_status);
   void CycleSettingItem(const std::string& key);
   void OpenSessionSelector(bool all_dirs, bool preserve_view = false);
   void RefreshSessionOverlayOrRender();
@@ -286,7 +299,6 @@ class TuiController final : public OverlayHost {
   void OpenTreeSelector(std::string_view initial_selected_id = {});
   void OpenForkSelector();
   void OpenTrustSelector();
-  [[nodiscard]] std::vector<SelectorItem> BuildMcpItems() const;
   void OpenMcpOverlay();
   void OpenHotkeysOverlay();
 
@@ -315,8 +327,11 @@ class TuiController final : public OverlayHost {
   OverlayController overlays_{};
   std::string cli_tui_mode_{};
   std::string cli_use_theme_{};
+  pike::config::Settings local_settings_{};
   TerminalColors terminal_colors_{};
+  std::optional<ThemeAppearance> terminal_appearance_hint_{};
   std::string active_theme_selector_{"system"};
+  bool user_cleared_scoped_models_{false};
   std::string status_message_{};
   std::string pending_prompt_{};
   TerminalInputParser input_parser_{};

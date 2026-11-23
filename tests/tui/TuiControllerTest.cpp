@@ -236,6 +236,11 @@ TEST_CASE("TuiController: headless commands, overlays, shortcuts, and host") {
     PressKey(ctrl, Key::kEnter);
     CHECK(ctrl.Overlays().Kind() == OverlayKind::kSettings);
     PressKey(ctrl, Key::kEnter);
+    CHECK(ctrl.Overlays().IsSettingsSubmenuOpen());
+    PressKey(ctrl, Key::kDown);
+    PressKey(ctrl, Key::kDown);
+    PressKey(ctrl, Key::kEnter);
+    CHECK_FALSE(ctrl.Overlays().IsSettingsSubmenuOpen());
     CHECK(ctrl.StatusMessage().starts_with("theme="));
     PressKey(ctrl, Key::kEscape);
     CHECK(!ctrl.Overlays().IsOpen());

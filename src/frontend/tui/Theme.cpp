@@ -385,6 +385,8 @@ double WcagContrast(RgbColor a, RgbColor b) {
   return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
 }
 
+}  // namespace
+
 ThemeAppearance DetectTerminalAppearance(RgbColor bg,
                                          std::optional<RgbColor> fg) {
   const double white_c = WcagContrast({255, 255, 255}, bg);
@@ -403,6 +405,8 @@ ThemeAppearance DetectTerminalAppearance(RgbColor bg,
   }
   return white_c >= black_c ? ThemeAppearance::kDark : ThemeAppearance::kLight;
 }
+
+namespace {
 
 RgbColor Ansi256ToRgb(std::uint8_t index) {
   static constexpr std::array<RgbColor, 16> kAnsi16 = {{
@@ -1736,7 +1740,8 @@ Theme Theme::Resolve(
     std::string_view selector,
     const std::vector<pike::session::ReadTheme>& available_themes,
     const TerminalColors& terminal_colors, bool true_color,
-    std::string* diagnostic_out) {
+    std::string* diagnostic_out,
+    std::optional<ThemeAppearance> appearance_hint) {
   std::string_view target = TrimWs(selector);
   if (target.empty()) {
     target = "system";
@@ -1749,14 +1754,14 @@ Theme Theme::Resolve(
         terminal_colors.background.has_value()
             ? DetectTerminalAppearance(*terminal_colors.background,
                                        terminal_colors.foreground)
-            : ThemeAppearance::kDark;
+            : appearance_hint.value_or(ThemeAppearance::kDark);
     target = app == ThemeAppearance::kLight ? target.substr(0, slash)
                                             : target.substr(slash + 1);
     target = TrimWs(target);
   }
 
   if (target == "system") {
-    return System(terminal_colors, true_color);
+    return System(terminal_colors, true_color, appearance_hint);
   }
   if (target == "dark") {
     return Dark(true_color);
@@ -1778,7 +1783,7 @@ Theme Theme::Resolve(
       if (diagnostic_out != nullptr) {
         *diagnostic_out = loaded.error().message;
       }
-      return System(terminal_colors, true_color);
+      return System(terminal_colors, true_color, appearance_hint);
     }
   }
 
@@ -1786,7 +1791,7 @@ Theme Theme::Resolve(
     *diagnostic_out =
         "unknown theme \"" + std::string{target} + "\"; falling back to system";
   }
-  return System(terminal_colors, true_color);
+  return System(terminal_colors, true_color, appearance_hint);
 }
 
 std::string Theme::FgSgr(ThemeToken token) const {

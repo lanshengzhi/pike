@@ -96,6 +96,7 @@ Pike loads user keybinding overrides from `~/.pike/agent/keybindings.json` (over
 | `app.exit` | `ctrl+d` | Exit Pike when the prompt editor is empty. |
 | `app.suspend` | `ctrl+z` | Suspend Pike to the background (`SIGTSTP`). |
 | `app.thinking.cycle` | `shift+tab` | Cycle through available thinking levels. |
+| `app.thinking.save` | `ctrl+s` | Save the selected thinking level as default in `/thinking`. |
 | `app.model.cycleForward` | `ctrl+p` | Cycle to the next scoped model. |
 | `app.model.cycleBackward` | `shift+ctrl+p` | Cycle to the previous scoped model. |
 | `app.model.select` | `ctrl+l` | Open the `/model` selector overlay. |
@@ -127,10 +128,13 @@ Pike loads user keybinding overrides from `~/.pike/agent/keybindings.json` (over
 | `app.tree.filter.all` | `ctrl+a` | Toggle showing all entries (including metadata) in `/tree`. |
 | `app.tree.filter.cycleForward` | `ctrl+o` | Cycle `/tree` filter mode forward. |
 | `app.tree.filter.cycleBackward` | `shift+ctrl+o` | Cycle `/tree` filter mode backward. |
-| `app.models.save` | `ctrl+s` | Save scoped model selections in `/scoped-models`. |
+| `app.models.save` | `ctrl+s` | Save default model in `/model` or scoped model selections in `/scoped-models`. |
 | `app.models.enableAll` | `ctrl+a` | Enable all models in `/scoped-models`. |
 | `app.models.clearAll` | `ctrl+x` | Clear all scoped models in `/scoped-models`. |
+| `app.models.toggleProvider` | `ctrl+p` | Toggle all models for the highlighted provider in `/scoped-models`. |
+| `app.models.reorderUp` | `alt+up` | Move highlighted enabled model up in `/scoped-models` cycle order. |
+| `app.models.reorderDown` | `alt+down` | Move highlighted enabled model down in `/scoped-models` cycle order. |
 
 ## Deferred Upstream `pi` Actions
 
-Upstream `pi v1.6.0` actions not yet wired in Pike (planned for Phase 7 TUI parity) are enumerated with tracking issues in [`spec/pi/parity/keybindings.parity.json`](../spec/pi/parity/keybindings.parity.json) and silently ignored when present in `keybindings.json`.
+All 90 upstream `pi v1.6.0` keybinding actions are supported (0 deferred; see [`spec/pi/parity/keybindings.parity.json`](../spec/pi/parity/keybindings.parity.json)).
