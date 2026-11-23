@@ -96,15 +96,17 @@ std::vector<std::string> SplitShellArgs(std::string_view cmd) {
   return out;
 }
 
-// SIGWINCH via signalfd keeps resize handling on the single-threaded epoll
-// EventLoop (ADR-0001).
-class ResizeWatcher {
+// SIGWINCH and SIGTSTP via signalfd keep resize and background-suspend
+// handling on the single-threaded epoll EventLoop (ADR-0001).
+class TerminalSignalWatcher {
  public:
-  ResizeWatcher(pike::EventLoop& loop,
-                std::move_only_function<void()> on_resize)
+  TerminalSignalWatcher(pike::EventLoop& loop,
+                        std::move_only_function<void()> on_resize,
+                        std::move_only_function<void()> on_suspend)
       : loop_(loop) {
     sigemptyset(&mask_);
     sigaddset(&mask_, SIGWINCH);
+    sigaddset(&mask_, SIGTSTP);
     if (::sigprocmask(SIG_BLOCK, &mask_, &previous_) != 0) {
       return;
     }
@@ -115,12 +117,24 @@ class ResizeWatcher {
     }
     const pike::Status registered = loop.RegisterFd(
         fd_, EPOLLIN,
-        [fd = fd_, callback = std::move(on_resize)](std::uint32_t) mutable {
+        [fd = fd_, on_resize = std::move(on_resize),
+         on_suspend = std::move(on_suspend)](std::uint32_t) mutable {
+          bool saw_winch = false;
+          bool saw_tstp = false;
           signalfd_siginfo info{};
           while (::read(fd, &info, sizeof(info)) ==
                  static_cast<ssize_t>(sizeof(info))) {
+            if (info.ssi_signo == SIGTSTP) {
+              saw_tstp = true;
+            } else if (info.ssi_signo == SIGWINCH) {
+              saw_winch = true;
+            }
           }
-          callback();
+          if (saw_tstp) {
+            if (on_suspend) on_suspend();
+          } else if (saw_winch) {
+            if (on_resize) on_resize();
+          }
         });
     if (!registered.has_value()) {
       (void)::close(fd_);
@@ -128,7 +142,7 @@ class ResizeWatcher {
     }
   }
 
-  ~ResizeWatcher() {
+  ~TerminalSignalWatcher() {
     if (fd_ >= 0) {
       (void)loop_.RemoveFd(fd_);
       (void)::close(fd_);
@@ -139,10 +153,20 @@ class ResizeWatcher {
     }
   }
 
-  ResizeWatcher(const ResizeWatcher&) = delete;
-  ResizeWatcher& operator=(const ResizeWatcher&) = delete;
-  ResizeWatcher(ResizeWatcher&&) = delete;
-  ResizeWatcher& operator=(ResizeWatcher&&) = delete;
+  void DrainPending() const noexcept {
+    if (fd_ < 0) {
+      return;
+    }
+    signalfd_siginfo info{};
+    while (::read(fd_, &info, sizeof(info)) ==
+           static_cast<ssize_t>(sizeof(info))) {
+    }
+  }
+
+  TerminalSignalWatcher(const TerminalSignalWatcher&) = delete;
+  TerminalSignalWatcher& operator=(const TerminalSignalWatcher&) = delete;
+  TerminalSignalWatcher(TerminalSignalWatcher&&) = delete;
+  TerminalSignalWatcher& operator=(TerminalSignalWatcher&&) = delete;
 
  private:
   pike::EventLoop& loop_;
@@ -273,6 +297,68 @@ class PosixTerminalHost final : public detail::TerminalHost {
     }
   }
 
+  void SetDrainSignals(std::function<void()> fn) {
+    drain_signals_ = std::move(fn);
+  }
+  void SetOnResume(std::function<void()> fn) { on_resume_ = std::move(fn); }
+
+  void SuspendProcess() override {
+    if (suspending_) {
+      return;
+    }
+    suspending_ = true;
+
+    const bool was_keep_awake = keep_awake_.held();
+    keep_awake_.Release();
+    renderer_.Suspend();
+    raw_terminal_.Suspend();
+
+    struct sigaction ignore_int{};
+    ignore_int.sa_handler = SIG_IGN;
+    sigemptyset(&ignore_int.sa_mask);
+    struct sigaction prev_int{};
+    const bool saved_int = (::sigaction(SIGINT, &ignore_int, &prev_int) == 0);
+
+    struct sigaction default_tstp{};
+    default_tstp.sa_handler = SIG_DFL;
+    sigemptyset(&default_tstp.sa_mask);
+    struct sigaction prev_tstp{};
+    const bool saved_tstp =
+        (::sigaction(SIGTSTP, &default_tstp, &prev_tstp) == 0);
+
+    sigset_t tstp_set{};
+    sigemptyset(&tstp_set);
+    sigaddset(&tstp_set, SIGTSTP);
+    sigset_t prev_mask{};
+    const bool changed_mask =
+        (::sigprocmask(SIG_UNBLOCK, &tstp_set, &prev_mask) == 0);
+
+    (void)::kill(0, SIGTSTP);
+
+    if (changed_mask) {
+      (void)::sigprocmask(SIG_SETMASK, &prev_mask, nullptr);
+    }
+    if (saved_tstp) {
+      (void)::sigaction(SIGTSTP, &prev_tstp, nullptr);
+    }
+    if (saved_int) {
+      (void)::sigaction(SIGINT, &prev_int, nullptr);
+    }
+    if (drain_signals_) {
+      drain_signals_();
+    }
+
+    (void)raw_terminal_.Resume();
+    renderer_.Resume();
+    if (was_keep_awake) {
+      keep_awake_.Acquire();
+    }
+    suspending_ = false;
+    if (on_resume_) {
+      on_resume_();
+    }
+  }
+
   void RequestExit(int /*code*/) override {
     keep_awake_.Release();
     if (lifetime_op_ != 0) {
@@ -292,6 +378,9 @@ class PosixTerminalHost final : public detail::TerminalHost {
   DifferentialRenderer& renderer_;
   KeepAwake keep_awake_;
   pike::OpId lifetime_op_{0};
+  std::function<void()> drain_signals_{};
+  std::function<void()> on_resume_{};
+  bool suspending_{false};
 };
 
 }  // namespace
@@ -369,13 +458,25 @@ int RunTui(const TuiOptions& options) {
     return 2;
   }
 
-  ResizeWatcher resize_watcher{loop, [&controller]() {
-                                 controller.HandleResize(
-                                     TerminalColumns(STDOUT_FILENO),
-                                     TerminalRows(STDOUT_FILENO));
-                               }};
-  const pike::Status pumped =
-      loop.RunUntil(lifetime_op, pike::EventLoop::Now() + kLifetime);
+  pike::Status pumped;
+  {
+    TerminalSignalWatcher signal_watcher{loop,
+                                         [&controller]() {
+                                           controller.HandleResize(
+                                               TerminalColumns(STDOUT_FILENO),
+                                               TerminalRows(STDOUT_FILENO));
+                                         },
+                                         [&host]() { host.SuspendProcess(); }};
+    host.SetDrainSignals(
+        [&signal_watcher]() { signal_watcher.DrainPending(); });
+    host.SetOnResume([&controller]() {
+      controller.HandleResumeAfterSuspend(TerminalColumns(STDOUT_FILENO),
+                                          TerminalRows(STDOUT_FILENO));
+    });
+    pumped = loop.RunUntil(lifetime_op, pike::EventLoop::Now() + kLifetime);
+    host.SetDrainSignals({});
+    host.SetOnResume({});
+  }
   (void)loop.RemoveFd(STDIN_FILENO);
   *active_controller = nullptr;
   controller.Stop();

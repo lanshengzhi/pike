@@ -25,6 +25,8 @@ class TerminalHost {
 
   virtual void NotifyTurnComplete() = 0;
 
+  virtual void SuspendProcess() = 0;
+
   virtual void RequestExit(int code) = 0;
 };
 

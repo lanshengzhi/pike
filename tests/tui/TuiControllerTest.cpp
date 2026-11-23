@@ -107,6 +107,7 @@ class FakeTerminalHost final : public TerminalHost {
   std::vector<bool> keep_awake_calls{};
   bool keep_awake_active{false};
   int notify_turn_complete_count{0};
+  int suspend_process_count{0};
   std::optional<int> exit_code{};
 
   pike::Status CopyToClipboard(std::string_view text,
@@ -128,6 +129,8 @@ class FakeTerminalHost final : public TerminalHost {
   }
 
   void NotifyTurnComplete() override { ++notify_turn_complete_count; }
+
+  void SuspendProcess() override { ++suspend_process_count; }
 
   void RequestExit(int code) override { exit_code = code; }
 };
@@ -1487,6 +1490,406 @@ TEST_CASE(
           10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
       (void)(*runtime)->Loop().RunUntil(tick, deadline);
     }
+    ctrl.Stop();
+  }
+}
+
+TEST_CASE(
+    "TuiController: OSC 0 title, OSC 9;4 progress, and OSC 7501 status "
+    "transitions") {
+  using namespace std::chrono_literals;
+
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  const std::string ws = dir.Path() + "/proj-alpha";
+  const std::string agent = dir.Path() + "/agent";
+  std::filesystem::create_directories(ws);
+  std::filesystem::create_directories(agent);
+  REQUIRE(WriteFile(agent + "/settings.json",
+                    R"({"terminal":{"showTerminalProgress":true}})"));
+
+  const std::string sse_dir = dir.Path() + "/sse";
+  std::filesystem::create_directories(sse_dir);
+  const std::string turn_ok =
+      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n"
+      "data: [DONE]\n\n";
+  const std::string turn_slow =
+      "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
+      "\"function\":{\"name\":\"bash\","
+      "\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}]},"
+      "\"finish_reason\":null}]}\n\n"
+      "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+      "\"tool_calls\"}]}\n\n"
+      "data: [DONE]\n\n";
+  REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn_ok));
+  REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn_ok));
+  REQUIRE(WriteFile(sse_dir + "/turn-2.sse", turn_slow));
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", ws};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent};
+  ScopedEnv env_ps{"PIKE_PROGRAM_STATUS", std::nullopt};
+
+  TuiOptions opts;
+  opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "dark";
+
+  auto runtime = FrontendRuntime::Open(opts.runtime);
+  REQUIRE(runtime.has_value());
+  if (!runtime.has_value()) return;
+
+  std::string output;
+  DifferentialRenderer renderer(
+      -1, TuiMode::kFullscreen,
+      [&output](std::string_view chunk) { output += chunk; });
+  renderer.SetSize(100, 24);
+  FakeTerminalHost host;
+  TuiController ctrl{**runtime, renderer, host, opts};
+  ctrl.SetProgressKeepaliveIntervalForTest(15ms);
+  ctrl.Start();
+
+  // Start emits OSC 0 window title and OSC 7501 query.
+  CHECK(output.find("\x1b]0;pike - proj-alpha\x07") != std::string::npos);
+  CHECK(output.find(pike::tui::kProgramStatusQuery) != std::string::npos);
+  CHECK_FALSE(renderer.program_status_supported());
+
+  // Confirm OSC 7501 support via input bytes -> flushes stored idle status.
+  output.clear();
+  ctrl.HandleInputBytes("\x1b]7501;?\x1b\\");
+  CHECK(renderer.program_status_supported());
+  CHECK(output.find("\x1b]7501;state=idle:app=pike\x1b\\") !=
+        std::string::npos);
+
+  // SetSessionName with control chars sanitizes OSC 0 window title.
+  output.clear();
+  REQUIRE((*runtime)
+              ->Session()
+              .Submit(pike::session::SessionCommand{
+                  pike::session::SetSessionName{.name = "alpha\x07"
+                                                        "beta"}})
+              .has_value());
+  CHECK(output.find("\x1b]0;pike - alpha beta - proj-alpha\x07") !=
+        std::string::npos);
+
+  // Completed turn emits working -> done (with session name in msg=) and
+  // OSC 9;4 start/clear when showTerminalProgress=true.
+  output.clear();
+  TypeText(ctrl, "hi");
+  PressKey(ctrl, Key::kEnter);
+  const std::string expected_done = pike::tui::FormatProgramStatus(
+      {.state = pike::tui::ProgramStatusState::kDone,
+       .app = "pike",
+       .message = "alpha beta"});
+  CHECK(output.find("\x1b]7501;state=working:app=pike:") != std::string::npos);
+  CHECK(output.find(expected_done) != std::string::npos);
+  CHECK(output.find("\x1b]9;4;3\x07") != std::string::npos);
+  CHECK(output.find("\x1b]9;4;0\x07") != std::string::npos);
+  CHECK_FALSE(renderer.terminal_progress_active());
+
+  // Settings reload disabling showTerminalProgress suppresses OSC 9;4 on
+  // subsequent runs.
+  REQUIRE(WriteFile(agent + "/settings.json",
+                    R"({"terminal":{"showTerminalProgress":false}})"));
+  TypeText(ctrl, "/reload");
+  PressKey(ctrl, Key::kEnter);
+  CHECK(ctrl.StatusMessage().starts_with("reloaded resources"));
+  output.clear();
+  TypeText(ctrl, "after-reload");
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.State().status == pike::session::SessionStatus::kIdle);
+  CHECK(ctrl.State().last_outcome == pike::session::RunOutcome::kCompleted);
+  CHECK_FALSE(renderer.terminal_progress_active());
+  CHECK(output.find("\x1b]9;4;3\x07") == std::string::npos);
+
+  // OAuth prompt sets blocked/kind=auth; Escape dismisses back to resting
+  // status (done).
+  output.clear();
+  ctrl.ShowOAuthPrompt("github", "https://example.com/auth");
+  CHECK(output.find("state=blocked:app=pike:kind=auth:") != std::string::npos);
+  output.clear();
+  PressKey(ctrl, Key::kEscape);
+  CHECK(output.find(expected_done) != std::string::npos);
+
+  // Re-enable showTerminalProgress and run slow turn to exercise keepalive +
+  // abort cleanup.
+  REQUIRE(WriteFile(agent + "/settings.json",
+                    R"({"terminal":{"showTerminalProgress":true}})"));
+  TypeText(ctrl, "/reload");
+  PressKey(ctrl, Key::kEnter);
+  output.clear();
+  TypeText(ctrl, "slow");
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.State().status == pike::session::SessionStatus::kRunning);
+  CHECK(renderer.terminal_progress_active());
+  CHECK(output.find("\x1b]9;4;3\x07") != std::string::npos);
+
+  const std::size_t before_ka = output.size();
+  const auto ka_deadline = pike::EventLoop::Now() + 500ms;
+  while (output.find("\x1b]9;4;3\x07", before_ka) == std::string::npos &&
+         pike::EventLoop::Now() < ka_deadline) {
+    const pike::OpId tick = (*runtime)->Loop().CreateOp();
+    (void)(*runtime)->Loop().ScheduleTimerAfter(
+        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+    (void)(*runtime)->Loop().RunUntil(tick, ka_deadline);
+  }
+  CHECK(output.find("\x1b]9;4;3\x07", before_ka) != std::string::npos);
+
+  PressKey(ctrl, Key::kEscape);
+  const auto abort_deadline = pike::EventLoop::Now() + 2s;
+  while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
+         pike::EventLoop::Now() < abort_deadline) {
+    const pike::OpId tick = (*runtime)->Loop().CreateOp();
+    (void)(*runtime)->Loop().ScheduleTimerAfter(
+        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+    (void)(*runtime)->Loop().RunUntil(tick, abort_deadline);
+  }
+  CHECK_FALSE(renderer.terminal_progress_active());
+  CHECK(output.find("\x1b]9;4;0\x07") != std::string::npos);
+  CHECK(output.find("\x1b]7501;state=idle:app=pike\x1b\\") !=
+        std::string::npos);
+
+  // OAuth prompt followed by /new resets title (unnamed) and program status to
+  // idle.
+  ctrl.ShowOAuthPrompt("github", "https://example.com/auth");
+  output.clear();
+  TypeText(ctrl, "/new");
+  PressKey(ctrl, Key::kEnter);
+  CHECK(output.find("\x1b]0;pike - proj-alpha\x07") != std::string::npos);
+  CHECK(output.find("\x1b]7501;state=idle:app=pike\x1b\\") !=
+        std::string::npos);
+
+  output.clear();
+  ctrl.Stop();
+  CHECK(output.find("\x1b]7501;state=clear\x1b\\") != std::string::npos);
+
+  // PIKE_PROGRAM_STATUS=0 suppresses OSC 7501 query and replies.
+  {
+    ScopedEnv env_ps_off{"PIKE_PROGRAM_STATUS", std::string{"0"}};
+    std::string off_output;
+    DifferentialRenderer off_renderer(
+        -1, TuiMode::kFullscreen,
+        [&off_output](std::string_view chunk) { off_output += chunk; });
+    off_renderer.SetSize(100, 24);
+    FakeTerminalHost off_host;
+    TuiController off_ctrl{**runtime, off_renderer, off_host, opts};
+    off_ctrl.Start();
+    CHECK_FALSE(off_renderer.program_status_supported());
+    CHECK(off_output.find(pike::tui::kProgramStatusQuery) == std::string::npos);
+    off_output.clear();
+    off_ctrl.HandleInputBytes("\x1b]7501;?\x1b\\");
+    CHECK_FALSE(off_renderer.program_status_supported());
+    CHECK(off_output.find("\x1b]7501;") == std::string::npos);
+    off_ctrl.Stop();
+  }
+
+  // Error run reports first line of error_message when PIKE_PROGRAM_STATUS=1.
+  {
+    ScopedEnv env_sse_none{"PIKE_MOCK_SSE_DIR", std::nullopt};
+    ScopedEnv env_sse_hello{"PIKE_MOCK_SSE", HelloFixturePath()};
+    ScopedEnv env_fail{"PIKE_MOCK_ERROR",
+                       std::string{"RateLimited:line1\nline2"}};
+    ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"0"}};
+    ScopedEnv env_ps_on{"PIKE_PROGRAM_STATUS", std::string{"1"}};
+
+    auto err_runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(err_runtime.has_value());
+    std::string err_output;
+    DifferentialRenderer err_renderer(
+        -1, TuiMode::kFullscreen,
+        [&err_output](std::string_view chunk) { err_output += chunk; });
+    err_renderer.SetSize(100, 24);
+    FakeTerminalHost err_host;
+    TuiController err_ctrl{**err_runtime, err_renderer, err_host, opts};
+    err_ctrl.Start();
+    CHECK(err_renderer.program_status_supported());
+
+    err_output.clear();
+    TypeText(err_ctrl, "fail");
+    PressKey(err_ctrl, Key::kEnter);
+    const std::string expected_err = pike::tui::FormatProgramStatus(
+        {.state = pike::tui::ProgramStatusState::kError,
+         .app = "pike",
+         .message = "line1"});
+    CHECK(err_output.find(expected_err) != std::string::npos);
+    err_ctrl.Stop();
+  }
+}
+
+TEST_CASE(
+    "TuiController: app.suspend, double Ctrl+C exit, and doubleEscapeAction") {
+  using namespace std::chrono_literals;
+
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  const std::string agent = dir.Path() + "/agent";
+  std::filesystem::create_directories(agent);
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent};
+
+  auto now = pike::EventLoop::Deadline{pike::EventLoop::Milliseconds{10000}};
+
+  SUBCASE("Ctrl+Z suspends and HandleResumeAfterSuspend redraws") {
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+
+    std::string output;
+    DifferentialRenderer renderer(
+        -1, TuiMode::kFullscreen,
+        [&output](std::string_view chunk) { output += chunk; });
+    renderer.SetSize(100, 24);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.Start();
+
+    PressKey(ctrl, Key::kCtrlZ);
+    CHECK(host.suspend_process_count == 1);
+
+    output.clear();
+    ctrl.HandleResumeAfterSuspend(90, 20);
+    CHECK(renderer.columns() == 90);
+    CHECK(renderer.rows() == 20);
+    CHECK(output.find("\x1b]0;pike - ") != std::string::npos);
+    ctrl.Stop();
+  }
+
+  SUBCASE("double Ctrl+C exits within 500ms window and resets outside") {
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [](std::string_view) {});
+    renderer.SetSize(100, 24);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.SetClockForTest([&now]() { return now; });
+    ctrl.Start();
+
+    // First Ctrl+C clears non-empty editor and shows double-press hint.
+    TypeText(ctrl, "draft");
+    PressKey(ctrl, Key::kCtrlC);
+    CHECK(ctrl.EditorText().empty());
+    CHECK(ctrl.StatusMessage() == "Press Ctrl+C again to exit");
+    CHECK_FALSE(ctrl.ExitRequested());
+
+    // After >= 500ms, second Ctrl+C does NOT exit (only arms new window).
+    now += 500ms;
+    PressKey(ctrl, Key::kCtrlC);
+    CHECK_FALSE(ctrl.ExitRequested());
+    CHECK(ctrl.StatusMessage() == "Press Ctrl+C again to exit");
+
+    // Intervening key resets the window even within < 500ms.
+    now += 100ms;
+    TypeText(ctrl, "x");
+    now += 100ms;
+    PressKey(ctrl, Key::kCtrlC);
+    CHECK_FALSE(ctrl.ExitRequested());
+    CHECK(ctrl.EditorText().empty());
+
+    // Second Ctrl+C at +499ms exits with code 0.
+    now += 499ms;
+    PressKey(ctrl, Key::kCtrlC);
+    CHECK(ctrl.ExitRequested());
+    CHECK(ctrl.ExitCode() == 0);
+    CHECK(host.exit_code == std::optional<int>{0});
+    ctrl.Stop();
+  }
+
+  SUBCASE("doubleEscapeAction supports tree, fork, none, and bash clear") {
+    REQUIRE(WriteFile(agent + "/settings.json",
+                      R"({"doubleEscapeAction":"fork"})"));
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [](std::string_view) {});
+    renderer.SetSize(100, 24);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.SetClockForTest([&now]() { return now; });
+    ctrl.Start();
+
+    // Submit one prompt so /fork has a forkable message.
+    TypeText(ctrl, "first prompt");
+    PressKey(ctrl, Key::kEnter);
+
+    // Bash mode clear consumes Escape without arming double-escape.
+    TypeText(ctrl, "!echo hi");
+    PressKey(ctrl, Key::kEscape);
+    CHECK(ctrl.EditorText().empty());
+    now += 100ms;
+    PressKey(ctrl, Key::kEscape);
+    CHECK_FALSE(ctrl.Overlays().IsOpen());
+
+    // >= 500ms does not trigger double-escape.
+    now += 500ms;
+    PressKey(ctrl, Key::kEscape);
+    CHECK_FALSE(ctrl.Overlays().IsOpen());
+
+    // < 500ms opens fork selector when doubleEscapeAction == "fork".
+    now += 400ms;
+    PressKey(ctrl, Key::kEscape);
+    CHECK(ctrl.Overlays().Kind() == OverlayKind::kFork);
+
+    // Closing overlay via Escape does not arm double-escape for next Escape.
+    now += 50ms;
+    PressKey(ctrl, Key::kEscape);
+    CHECK_FALSE(ctrl.Overlays().IsOpen());
+    now += 50ms;
+    PressKey(ctrl, Key::kEscape);
+    CHECK_FALSE(ctrl.Overlays().IsOpen());
+
+    // Reload to "tree" -> double Escape opens tree selector.
+    REQUIRE(WriteFile(agent + "/settings.json",
+                      R"({"doubleEscapeAction":"tree"})"));
+    TypeText(ctrl, "/reload");
+    PressKey(ctrl, Key::kEnter);
+    now += 1000ms;
+    PressKey(ctrl, Key::kEscape);
+    now += 200ms;
+    PressKey(ctrl, Key::kEscape);
+    CHECK(ctrl.Overlays().Kind() == OverlayKind::kTree);
+    PressKey(ctrl, Key::kEscape);
+
+    // Reload to "none" -> double Escape is a no-op.
+    REQUIRE(WriteFile(agent + "/settings.json",
+                      R"({"doubleEscapeAction":"none"})"));
+    TypeText(ctrl, "/reload");
+    PressKey(ctrl, Key::kEnter);
+    now += 1000ms;
+    PressKey(ctrl, Key::kEscape);
+    now += 100ms;
+    PressKey(ctrl, Key::kEscape);
+    CHECK_FALSE(ctrl.Overlays().IsOpen());
+
     ctrl.Stop();
   }
 }

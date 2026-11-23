@@ -1,5 +1,7 @@
 #include "TerminalInput.hpp"
 
+#include "TerminalCapabilities.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -717,17 +719,20 @@ std::optional<InputEvent> DecodeControlByte(unsigned char byte) {
 
 bool ConsumeOscSequence(std::string_view pending, std::size_t& index,
                         std::vector<InputEvent>& events) {
-  auto record_color_reply = [&](std::string_view seq) {
+  auto record_osc_reply = [&](std::string_view seq) {
     if (seq.starts_with("\x1b]10;") || seq.starts_with("\x1b]11;") ||
         seq.starts_with("\x1b]4;")) {
       events.push_back(InputEvent{.key = Key::kTerminalColorReply,
+                                  .text = std::string{seq}});
+    } else if (IsProgramStatusReply(seq)) {
+      events.push_back(InputEvent{.key = Key::kTerminalProgramStatusReply,
                                   .text = std::string{seq}});
     }
   };
   std::size_t pos = index + 2;
   while (pos < pending.size()) {
     if (pending[pos] == '\x07') {
-      record_color_reply(pending.substr(index, pos - index + 1));
+      record_osc_reply(pending.substr(index, pos - index + 1));
       index = pos + 1;
       return true;
     }
@@ -736,7 +741,7 @@ bool ConsumeOscSequence(std::string_view pending, std::size_t& index,
         return false;
       }
       if (pending[pos + 1] == '\\') {
-        record_color_reply(pending.substr(index, pos - index + 2));
+        record_osc_reply(pending.substr(index, pos - index + 2));
         index = pos + 2;
         return true;
       }

@@ -1124,3 +1124,56 @@ TEST_CASE(
     }
   }
 }
+
+TEST_CASE(
+    "TerminalInput: OSC 7501 program status reply and chunk-split safety") {
+  TerminalInputParser parser;
+
+  const auto bel_reply = parser.Feed("\x1b]7501;?\x07");
+  REQUIRE(bel_reply.size() == 1);
+  CHECK(bel_reply[0].key == Key::kTerminalProgramStatusReply);
+  CHECK(bel_reply[0].text == "\x1b]7501;?\x07");
+  CHECK(CanonicalKeyId(bel_reply[0]).empty());
+
+  const auto st_reply = parser.Feed("\x1b]7501;?v=1\x1b\\");
+  REQUIRE(st_reply.size() == 1);
+  CHECK(st_reply[0].key == Key::kTerminalProgramStatusReply);
+  CHECK(st_reply[0].text == "\x1b]7501;?v=1\x1b\\");
+
+  // Non-query OSC 7501 is consumed silently without leaking text.
+  CHECK(parser.Feed("\x1b]7501;state=idle\x1b\\").empty());
+
+  // Mixed stream across every 1-byte and 2-part split with hold_trailing_esc.
+  const std::string stream =
+      "\x1b[?7u"
+      "\x1b]7501;?\x1b\\"
+      "\x1b[?62;c"
+      "\x1b]7501;?extra=1\x07"
+      "ok";
+  const CanonicalEvents expected{
+      {Key::kTerminalKeyboardProtocol, "\x1b[?7u"},
+      {Key::kTerminalProgramStatusReply, "\x1b]7501;?\x1b\\"},
+      {Key::kTerminalDeviceAttributes, "\x1b[?62;c"},
+      {Key::kTerminalProgramStatusReply, "\x1b]7501;?extra=1\x07"},
+      {Key::kText, "ok"},
+  };
+  for (std::size_t split = 1; split < stream.size(); ++split) {
+    TerminalInputParser split_parser;
+    std::vector<InputEvent> events;
+    for (InputEvent& ev :
+         split_parser.Feed(std::string_view{stream}.substr(0, split),
+                           /*hold_trailing_esc=*/true)) {
+      events.push_back(std::move(ev));
+    }
+    for (InputEvent& ev :
+         split_parser.Feed(std::string_view{stream}.substr(split),
+                           /*hold_trailing_esc=*/true)) {
+      events.push_back(std::move(ev));
+    }
+    for (InputEvent& ev : split_parser.FlushPendingEscape()) {
+      events.push_back(std::move(ev));
+    }
+    CAPTURE(split);
+    CHECK(Canonical(events) == expected);
+  }
+}

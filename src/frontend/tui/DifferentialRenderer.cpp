@@ -284,6 +284,10 @@ void DifferentialRenderer::Start() {
   started_ = true;
   kitty_keyboard_pushed_ = true;
   ++pending_keyboard_da_queries_;
+  program_status_supported_ =
+      (program_status_override_ == ProgramStatusOverride::kForceEnable);
+  program_status_query_pending_ =
+      (program_status_override_ == ProgramStatusOverride::kAuto);
   std::string seq;
   if (mode_ == TuiMode::kFullscreen) {
     seq += kEnterAltScreen;
@@ -291,12 +295,21 @@ void DifferentialRenderer::Start() {
     seq += kEnableMouse;
     seq += kEnablePaste;
     seq += kPushKittyKeyboard;
+    if (program_status_query_pending_) {
+      seq += kProgramStatusQuery;
+    }
     seq += kDeviceAttributesQuery;
     seq += "\x1b[2J\x1b[H";
   } else {
     seq += kEnablePaste;
     seq += kPushKittyKeyboard;
+    if (program_status_query_pending_) {
+      seq += kProgramStatusQuery;
+    }
     seq += kDeviceAttributesQuery;
+  }
+  if (program_status_supported_ && last_program_status_.has_value()) {
+    seq += FormatProgramStatus(*last_program_status_);
   }
   Write(seq);
 }
@@ -310,6 +323,7 @@ void DifferentialRenderer::Suspend() {
   if (!previous_kitty_ids_.empty()) {
     seq += DeleteKittyImagesForIds(previous_kitty_ids_);
   }
+  AppendStatusTeardown(seq);
   seq += kDisablePaste;
   AppendKeyboardProtocolTeardown(seq);
   if (mode_ == TuiMode::kFullscreen) {
@@ -345,6 +359,19 @@ void DifferentialRenderer::AppendKeyboardProtocolTeardown(std::string& out) {
   pending_keyboard_da_queries_ = 0;
 }
 
+void DifferentialRenderer::AppendStatusTeardown(std::string& out) {
+  if (terminal_progress_active_) {
+    out += FormatTerminalProgress(false);
+    terminal_progress_active_ = false;
+  }
+  if (program_status_supported_ && last_program_status_.has_value()) {
+    out +=
+        FormatProgramStatus(ProgramStatus{.state = ProgramStatusState::kClear});
+  }
+  program_status_supported_ = false;
+  program_status_query_pending_ = false;
+}
+
 void DifferentialRenderer::EnableModifyOtherKeysIfNeeded() {
   if (!kitty_keyboard_active_ && !modify_other_keys_active_) {
     Write(kEnableModifyOtherKeys);
@@ -369,7 +396,41 @@ void DifferentialRenderer::OnDeviceAttributesReply() {
     return;
   }
   --pending_keyboard_da_queries_;
+  if (pending_keyboard_da_queries_ == 0) {
+    program_status_query_pending_ = false;
+  }
   EnableModifyOtherKeysIfNeeded();
+}
+
+void DifferentialRenderer::OnProgramStatusReply() {
+  if (!program_status_query_pending_) {
+    return;
+  }
+  program_status_query_pending_ = false;
+  program_status_supported_ = true;
+  if (last_program_status_.has_value()) {
+    Write(FormatProgramStatus(*last_program_status_));
+  }
+}
+
+void DifferentialRenderer::SetProgramStatus(const ProgramStatus& status) {
+  if (status.state == ProgramStatusState::kClear) {
+    last_program_status_.reset();
+  } else {
+    last_program_status_ = status;
+  }
+  if (program_status_supported_) {
+    Write(FormatProgramStatus(status));
+  }
+}
+
+void DifferentialRenderer::SetWindowTitle(std::string_view title) {
+  Write(FormatWindowTitle(title));
+}
+
+void DifferentialRenderer::SetTerminalProgress(bool active) {
+  terminal_progress_active_ = active;
+  Write(FormatTerminalProgress(active));
 }
 
 void DifferentialRenderer::RequestFullRedraw() { force_full_redraw_ = true; }
@@ -865,6 +926,7 @@ void DifferentialRenderer::Finish(std::string_view resume_hint_session_id) {
   if (!previous_kitty_ids_.empty()) {
     out += DeleteKittyImagesForIds(previous_kitty_ids_);
   }
+  AppendStatusTeardown(out);
   out += kDisablePaste;
   AppendKeyboardProtocolTeardown(out);
   if (mode_ == TuiMode::kFullscreen) {

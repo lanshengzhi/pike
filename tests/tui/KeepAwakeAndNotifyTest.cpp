@@ -3,6 +3,7 @@
 #include "KeepAwake.hpp"
 #include "TerminalCapabilities.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/ImageUtils.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -310,4 +311,94 @@ TEST_CASE(
   const pike::OpId third_op = ka.active_op();
   ka.Release();
   REQUIRE(loop.RunUntil(third_op, EventLoop::Now() + 2s).has_value());
+}
+
+TEST_CASE(
+    "TerminalStatus: OSC 0 title, OSC 9;4 progress, and PIKE_PROGRAM_STATUS") {
+  using pike::tui::FormatProgramStatus;
+  using pike::tui::FormatTerminalProgress;
+  using pike::tui::FormatWindowTitle;
+  using pike::tui::IsProgramStatusReply;
+  using pike::tui::ParseProgramStatusOverride;
+  using pike::tui::ProgramStatus;
+  using pike::tui::ProgramStatusBlockedKind;
+  using pike::tui::ProgramStatusOverride;
+  using pike::tui::ProgramStatusState;
+
+  // OSC 0 sanitizes C0/DEL/C1 control sequences while preserving UTF-8.
+  CHECK(FormatWindowTitle("pike - demo") == "\x1b]0;pike - demo\x07");
+  CHECK(FormatWindowTitle("evil\x1b]52;c;xx\x07\r\n\t\x7f"
+                          "ok") == "\x1b]0;evil ]52;c;xx ok\x07");
+  CHECK(FormatWindowTitle("a\xC2\x9B"
+                          "b\x9B"
+                          "c") == "\x1b]0;a b c\x07");
+  // "世界" (U+4E16 U+754C) contains continuation bytes in 0x80..0x9F; must
+  // survive intact.
+  CHECK(FormatWindowTitle("pike - \xE4\xB8\x96\xE7\x95\x8C\x07!") ==
+        "\x1b]0;pike - \xE4\xB8\x96\xE7\x95\x8C !\x07");
+
+  // OSC 9;4 progress sequences.
+  CHECK(FormatTerminalProgress(true) == "\x1b]9;4;3\x07");
+  CHECK(FormatTerminalProgress(false) == "\x1b]9;4;0\x07");
+
+  // PIKE_PROGRAM_STATUS override parsing.
+  CHECK(ParseProgramStatusOverride(MakeEnvLookup({})) ==
+        ProgramStatusOverride::kAuto);
+  CHECK(ParseProgramStatusOverride(
+            MakeEnvLookup({{"PIKE_PROGRAM_STATUS", "1"}})) ==
+        ProgramStatusOverride::kForceEnable);
+  CHECK(ParseProgramStatusOverride(
+            MakeEnvLookup({{"PIKE_PROGRAM_STATUS", "0"}})) ==
+        ProgramStatusOverride::kForceDisable);
+  CHECK(ParseProgramStatusOverride(
+            MakeEnvLookup({{"PIKE_PROGRAM_STATUS", "auto"}})) ==
+        ProgramStatusOverride::kAuto);
+
+  // OSC 7501 reply matcher.
+  CHECK(IsProgramStatusReply("\x1b]7501;?\x07"));
+  CHECK(IsProgramStatusReply("\x1b]7501;?\x1b\\"));
+  CHECK(IsProgramStatusReply("\x1b]7501;?v=2:caps=ok\x1b\\"));
+  CHECK_FALSE(IsProgramStatusReply("\x1b]7501;state=idle\x1b\\"));
+  CHECK_FALSE(IsProgramStatusReply("\x1b]7501;?\x1b"));
+  CHECK_FALSE(
+      IsProgramStatusReply("\x1b]7501;?bad\x1b"
+                           "x\x07"));
+
+  // OSC 7501 formatting: app validation, kind gating, control sanitization,
+  // UTF-8 byte boundary truncation (<= 2048 bytes), and base64 msg=.
+  CHECK(FormatProgramStatus({.state = ProgramStatusState::kIdle,
+                             .app = "pike",
+                             .kind = ProgramStatusBlockedKind::kAuth}) ==
+        "\x1b]7501;state=idle:app=pike\x1b\\");
+  CHECK(FormatProgramStatus({.state = ProgramStatusState::kWorking,
+                             .app = "bad app!",
+                             .message = "  \x1b[31mhello\n\tworld\x7f  "}) ==
+        "\x1b]7501;state=working:msg=WzMxbWhlbGxvIHdvcmxk\x1b\\");
+  CHECK(FormatProgramStatus({.state = ProgramStatusState::kBlocked,
+                             .app = "pike_1.0+dev-a",
+                             .kind = ProgramStatusBlockedKind::kAuth,
+                             .message = "Auth needed"}) ==
+        "\x1b]7501;state=blocked:app=pike_1.0+dev-a:kind=auth:"
+        "msg=QXV0aCBuZWVkZWQ=\x1b\\");
+  CHECK(FormatProgramStatus({.state = ProgramStatusState::kClear}) ==
+        "\x1b]7501;state=clear\x1b\\");
+
+  // 683 x 3-byte CJK chars = 2049 bytes -> truncates cleanly to 682 chars
+  // (2046 bytes) without splitting the 683rd UTF-8 codepoint.
+  std::string long_utf8;
+  for (int i = 0; i < 683; ++i) {
+    long_utf8 += "\xE4\xB8\x96";
+  }
+  const std::string encoded =
+      FormatProgramStatus({.state = ProgramStatusState::kError,
+                           .app = "pike",
+                           .message = long_utf8});
+  const std::size_t msg_pos = encoded.find(":msg=");
+  REQUIRE(msg_pos != std::string::npos);
+  const std::string b64 =
+      encoded.substr(msg_pos + 5, encoded.size() - (msg_pos + 5) - 2);
+  const auto decoded = pike::Base64Decode(b64);
+  REQUIRE(decoded.has_value());
+  CHECK(decoded->size() == 2046);
+  CHECK(decoded->size() % 3 == 0);
 }

@@ -39,7 +39,7 @@ struct KeybindingSpec {
 
 // Supported pi v1.6.0 keybinding actions. Mechanically checked against
 // `spec/pi/parity/keybindings.parity.json` by `scripts/check_pi_parity.py`.
-constexpr std::array<KeybindingSpec, 46> kSupportedKeybindings = {{
+constexpr std::array<KeybindingSpec, 47> kSupportedKeybindings = {{
     // Editor
     {.id = "tui.editor.cursorUp",
      .description = "Move cursor up",
@@ -126,6 +126,9 @@ constexpr std::array<KeybindingSpec, 46> kSupportedKeybindings = {{
     {.id = "app.exit",
      .description = "Exit when editor is empty",
      .default_keys = {"ctrl+d", ""}},
+    {.id = "app.suspend",
+     .description = "Suspend to background",
+     .default_keys = {"ctrl+z", ""}},
     {.id = "app.thinking.cycle",
      .description = "Cycle thinking level",
      .default_keys = {"shift+tab", ""}},
@@ -194,7 +197,7 @@ constexpr std::array<std::string_view, 0> kExcludedPiKeybindings = {};
 // Silently ignored on load so shared pi keybindings.json files interoperate
 // without false warnings. Mechanically verified against
 // `spec/pi/parity/keybindings.parity.json`.
-constexpr std::array<std::string_view, 44> kDeferredPiKeybindings = {
+constexpr std::array<std::string_view, 43> kDeferredPiKeybindings = {
     "app.clipboard.pasteImage",
     "app.models.reorderDown",
     "app.models.reorderUp",
@@ -204,7 +207,6 @@ constexpr std::array<std::string_view, 44> kDeferredPiKeybindings = {
     "app.session.toggleNamedFilter",
     "app.session.togglePath",
     "app.session.toggleSort",
-    "app.suspend",
     "app.thinking.save",
     "app.tree.filter.all",
     "app.tree.filter.cycleBackward",
@@ -544,6 +546,7 @@ std::string CanonicalKeyId(const InputEvent& event) {
     case Key::kTerminalDeviceAttributes:
     case Key::kTerminalColorScheme:
     case Key::kTerminalKeyboardProtocol:
+    case Key::kTerminalProgramStatusReply:
     case Key::kPaste:
       return {};
   }
