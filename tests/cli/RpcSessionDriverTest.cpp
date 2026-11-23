@@ -1,10 +1,14 @@
 #include <doctest/doctest.h>
 
 #include "JsonProjection.hpp"
+#include "JsonRpcWire.hpp"
 #include "RpcSessionDriver.hpp"
+#include "pike/ai/ModelInfo.hpp"
+#include "pike/ai/ModelMessage.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
+#include "pike/session/RunOutcome.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -199,7 +203,7 @@ FrontendRuntime::Options MakeTestRuntimeOptions(const std::string& workspace,
 }  // namespace
 
 TEST_CASE(
-    "JsonProjection: CountBranchMessages matches BuildBranchMessagesJson "
+    "JsonProjection: CountBranchMessages matches BuildBranchMessagesWire "
     "across mixed records") {
   pike::session::ReadModelBase base;
   base.session_id = "s-count";
@@ -238,12 +242,8 @@ TEST_CASE(
       .record = pike::session::AssistantTurnRecord{.text = "sibling"},
   });
 
-  const glz::generic built = pike::cli::BuildBranchMessagesJson(base);
-  REQUIRE(built.is_array());
-  if (!built.is_array()) {
-    return;
-  }
-  CHECK(built.get_array().size() == 2);
+  const auto built = pike::cli::BuildBranchMessagesWire(base);
+  CHECK(built.size() == 2);
   CHECK(pike::cli::CountBranchMessages(base) == 2);
 }
 
@@ -639,4 +639,454 @@ TEST_CASE(
       ArrField(Field(FindResponse(docs, "rm1"), "data"), "models");
   REQUIRE(rm1_models != nullptr);
   CHECK_FALSE(rm1_models->empty());
+}
+
+TEST_CASE(
+    "JsonProjection wire contract: session header, event frames, nullable "
+    "fields, and dynamic JSON compaction") {
+  pike::session::ReadModelBase base;
+  base.session_id = "sess-wire-1";
+  base.session_timestamp = "2026-11-23T00:00:00.000Z";
+  base.cwd = "/tmp/ws";
+  base.provider = "anthropic";
+  base.model = "claude-sonnet-4-5";
+
+  // 1. Session header without and with parentSession.
+  {
+    const std::string raw = pike::cli::SerializeSessionHeaderJson(base);
+    pike::cli::wire::SessionHeaderWire decoded{};
+    REQUIRE_FALSE(glz::read_json(decoded, raw));
+    CHECK(decoded.type == "session");
+    CHECK(decoded.version == 3);
+    CHECK(decoded.id == "sess-wire-1");
+    CHECK(decoded.timestamp == "2026-11-23T00:00:00.000Z");
+    CHECK(decoded.cwd == "/tmp/ws");
+    CHECK_FALSE(decoded.parentSession.has_value());
+
+    const auto doc = ParseJson(raw);
+    REQUIRE(doc.has_value());
+    CHECK(Field(&*doc, "parentSession") == nullptr);
+  }
+  {
+    base.parent_session = "/tmp/parent.jsonl";
+    const std::string raw = pike::cli::SerializeSessionHeaderJson(base);
+    pike::cli::wire::SessionHeaderWire decoded{};
+    REQUIRE_FALSE(glz::read_json(decoded, raw));
+    CHECK(decoded.parentSession == "/tmp/parent.jsonl");
+  }
+
+  // 2. JsonEventProjector emits pi v1.6.0-shaped single-line JSONL frames.
+  pike::cli::JsonEventProjector projector;
+  CHECK(projector.OnEvent(pike::session::ReadModelEvent{base}).empty());
+
+  auto emit_patch = [&](pike::session::ReadModelPatchPayload payload) {
+    return projector.OnEvent(
+        pike::session::ReadModelEvent{pike::session::ReadModelPatch{
+            .revision = 1,
+            .payload = std::move(payload),
+        }});
+  };
+
+  // Agent start -> thinking/text deltas -> tool calls -> tool execution ->
+  // retry -> compaction -> session info -> run finished.
+  const auto ev_start = emit_patch(pike::session::PromptAdmitted{});
+  REQUIRE(ev_start.size() == 1);
+  {
+    pike::cli::wire::AgentStartEventWire decoded{};
+    REQUIRE_FALSE(glz::read_json(decoded, ev_start[0]));
+    CHECK(decoded.type == "agent_start");
+  }
+
+  const auto ev_think =
+      emit_patch(pike::session::AssistantReasoningDelta{.text = "step 1"});
+  REQUIRE(ev_think.size() == 4);  // turn_start, message_start, thinking_start,
+                                  // thinking_delta
+  {
+    const auto delta_doc = ParseJson(ev_think[3]);
+    REQUIRE(delta_doc.has_value());
+    CHECK(StrField(&*delta_doc, "type") == "message_update");
+    CHECK(Field(&*delta_doc, "message") == nullptr);
+    CHECK(Field(&*delta_doc, "usage") != nullptr);
+    const glz::generic* ame = Field(&*delta_doc, "assistantMessageEvent");
+    REQUIRE(ame != nullptr);
+    CHECK(Field(ame, "partial") == nullptr);
+    CHECK(StrField(ame, "type") == "thinking_delta");
+    CHECK(NumField(ame, "contentIndex") == 0.0);
+    CHECK(StrField(ame, "delta") == "step 1");
+  }
+
+  const auto ev_text =
+      emit_patch(pike::session::AssistantTextDelta{.text = "hello"});
+  REQUIRE(ev_text.size() == 3);  // thinking_end, text_start, text_delta
+  {
+    const auto end_doc = ParseJson(ev_text[0]);
+    REQUIRE(end_doc.has_value());
+    const glz::generic* ame = Field(&*end_doc, "assistantMessageEvent");
+    CHECK(StrField(ame, "type") == "thinking_end");
+    CHECK(StrField(ame, "content") == "step 1");
+  }
+
+  pike::ai::TokenUsage usage;
+  usage.input = 100;
+  usage.output = 40;
+  usage.cache_read = 20;
+  usage.cache_write = 10;
+  usage.cache_write_1h = 5;
+  usage.reasoning = 12;
+  usage.total_tokens = 170;
+  usage.cost = pike::ai::TokenCost{
+      .input = 0.01,
+      .output = 0.02,
+      .cache_read = 0.001,
+      .cache_write = 0.002,
+      .total = 0.033,
+      .total_from_provider = true,
+  };
+
+  pike::session::AssistantTurnRecord assistant_rec;
+  assistant_rec.reasoning = "step 1";
+  assistant_rec.reasoning_signature = "sig-r";
+  assistant_rec.text = "hello";
+  assistant_rec.text_signature = "sig-t";
+  assistant_rec.tool_calls.push_back(pike::session::ToolCallRecord{
+      .id = "tc-1",
+      .name = "bash",
+      // Pretty-printed JSON must be compacted to single-line for JSONL framing.
+      .arguments = "{\n  \"command\": \"echo hi\"\n}",
+      .thought_signature = "sig-tc",
+  });
+  assistant_rec.usage = usage;
+  assistant_rec.stop_reason = "toolUse";
+  assistant_rec.timestamp_ms = 1700000001000;
+
+  const auto ev_asst = emit_patch(pike::session::RecordAppended{
+      .record_id = "r-asst",
+      .parent_id = "",
+      .record = assistant_rec,
+  });
+  REQUIRE(ev_asst.size() == 4);  // text_end, toolcall_start, toolcall_end,
+                                 // message_end
+  for (const std::string& line : ev_asst) {
+    CHECK(line.find('\n') == std::string::npos);
+  }
+  {
+    const auto msg_end_doc = ParseJson(ev_asst[3]);
+    REQUIRE(msg_end_doc.has_value());
+    CHECK(StrField(&*msg_end_doc, "type") == "message_end");
+    const glz::generic* msg = Field(&*msg_end_doc, "message");
+    CHECK(StrField(msg, "role") == "assistant");
+    CHECK(StrField(msg, "stopReason") == "toolUse");
+    const glz::generic* u = Field(msg, "usage");
+    CHECK(NumField(u, "totalTokens") == 170.0);
+    CHECK(NumField(u, "cacheWrite1h") == 5.0);
+    CHECK(NumField(u, "reasoning") == 12.0);
+    CHECK(BoolField(Field(u, "cost"), "totalFromProvider") == true);
+  }
+
+  // Tool execution start / update / end with dynamic details JSON.
+  const auto ev_ts = emit_patch(pike::session::ToolStarted{
+      .tool =
+          pike::session::ActiveToolExecution{
+              .tool_call_id = "tc-1",
+              .tool_name = "bash",
+              .arguments_json = "{\n  \"command\": \"echo hi\"\n}",
+          },
+  });
+  REQUIRE(ev_ts.size() == 1);
+  CHECK(ev_ts[0].find('\n') == std::string::npos);
+  {
+    pike::cli::wire::ToolExecutionStartEventWire decoded{};
+    REQUIRE_FALSE(glz::read_json(decoded, ev_ts[0]));
+    CHECK(decoded.type == "tool_execution_start");
+    CHECK(decoded.toolCallId == "tc-1");
+    CHECK(decoded.toolName == "bash");
+    CHECK(decoded.args.str == R"({"command":"echo hi"})");
+  }
+
+  const auto ev_tu = emit_patch(pike::session::ToolOutputDelta{
+      .tool_call_id = "tc-1",
+      .text = "hi\n",
+  });
+  REQUIRE(ev_tu.size() == 1);
+  {
+    const auto tu_doc = ParseJson(ev_tu[0]);
+    REQUIRE(tu_doc.has_value());
+    CHECK(StrField(&*tu_doc, "type") == "tool_execution_update");
+    CHECK(StrField(&*tu_doc, "toolName") == "bash");
+  }
+
+  const auto ev_te = emit_patch(pike::session::ToolCompleted{
+      .tool_call_id = "tc-1",
+      .record =
+          pike::session::ToolExecutionRecord{
+              .tool_call_id = "tc-1",
+              .tool_name = "bash",
+              .success = true,
+              .content = "hi\n",
+              .details_json = "{\n  \"exitCode\": 0\n}",
+              .timestamp_ms = 1700000002000,
+          },
+  });
+  // tool_execution_end, message_start, message_end, turn_end
+  REQUIRE(ev_te.size() == 4);
+  for (const std::string& line : ev_te) {
+    CHECK(line.find('\n') == std::string::npos);
+  }
+  {
+    const auto te_doc = ParseJson(ev_te[0]);
+    REQUIRE(te_doc.has_value());
+    CHECK(StrField(&*te_doc, "type") == "tool_execution_end");
+    CHECK(BoolField(&*te_doc, "isError") == false);
+    const glz::generic* details = Field(Field(&*te_doc, "result"), "details");
+    CHECK(NumField(details, "exitCode") == 0.0);
+  }
+
+  // Session info cleared emits explicit `"name":null`.
+  const auto ev_info_null = emit_patch(pike::session::RecordAppended{
+      .record_id = "r-info",
+      .parent_id = "r-asst",
+      .record = pike::session::SessionInfoRecord{.name = std::nullopt},
+  });
+  REQUIRE(ev_info_null.size() == 1);
+  {
+    const auto doc = ParseJson(ev_info_null[0]);
+    REQUIRE(doc.has_value());
+    CHECK(StrField(&*doc, "type") == "session_info_changed");
+    const glz::generic* name = Field(&*doc, "name");
+    REQUIRE(name != nullptr);
+    CHECK(name->is_null());
+  }
+
+  // Compaction failure emits explicit `"result":null` + errorMessage.
+  const auto ev_cmp_fail = emit_patch(pike::session::CompactionFinished{
+      .reason = "manual",
+      .success = false,
+      .aborted = false,
+      .will_retry = false,
+      .error_message = "nothing to compact",
+  });
+  REQUIRE(ev_cmp_fail.size() == 1);
+  {
+    const auto doc = ParseJson(ev_cmp_fail[0]);
+    REQUIRE(doc.has_value());
+    CHECK(StrField(&*doc, "type") == "compaction_end");
+    const glz::generic* res = Field(&*doc, "result");
+    REQUIRE(res != nullptr);
+    CHECK(res->is_null());
+    CHECK(StrField(&*doc, "errorMessage") == "nothing to compact");
+  }
+
+  // Cancelled user bash emits explicit `"exitCode":null`.
+  {
+    const auto wire_bash =
+        pike::cli::BuildBashResultWire(pike::session::UserBashRecord{
+            .command = "sleep 10",
+            .output = "",
+            .exit_code = -1,
+            .cancelled = true,
+            .truncated = false,
+        });
+    const std::string raw = pike::cli::wire::WriteWireJson(wire_bash);
+    const auto doc = ParseJson(raw);
+    REQUIRE(doc.has_value());
+    const glz::generic* ec_field = Field(&*doc, "exitCode");
+    REQUIRE(ec_field != nullptr);
+    CHECK(ec_field->is_null());
+    CHECK(BoolField(&*doc, "cancelled") == true);
+    CHECK(Field(&*doc, "fullOutputPath") == nullptr);
+  }
+
+  // Post-compaction SessionStats emits `"tokens":null` and `"percent":null`
+  // inside `contextUsage` when context_window > 0 and no fresh usage exists.
+  {
+    pike::ai::ModelInfo mi;
+    mi.id = "claude-sonnet-4-5";
+    mi.context_window = 200000;
+    const auto stats = pike::cli::BuildSessionStatsWire(base, mi);
+    const std::string raw = pike::cli::wire::WriteWireJson(stats);
+    const auto doc = ParseJson(raw);
+    REQUIRE(doc.has_value());
+    const glz::generic* ctx = Field(&*doc, "contextUsage");
+    REQUIRE(ctx != nullptr);
+    CHECK(NumField(ctx, "contextWindow") == 200000.0);
+    const glz::generic* tok = Field(ctx, "tokens");
+    const glz::generic* pct = Field(ctx, "percent");
+    REQUIRE(tok != nullptr);
+    REQUIRE(pct != nullptr);
+    CHECK(tok->is_null());
+    CHECK(pct->is_null());
+  }
+
+  // Retry scheduled + aborted RunFinished emits auto_retry_end, agent_end,
+  // agent_settled(aborted=true).
+  const auto ev_retry = emit_patch(pike::session::RecoveryRetryScheduled{
+      .attempt = 1,
+      .budget = 3,
+      .delay_ms = 1000,
+      .error_code = "RateLimited",
+  });
+  REQUIRE(ev_retry.size() == 1);
+  {
+    pike::cli::wire::AutoRetryStartEventWire decoded{};
+    REQUIRE_FALSE(glz::read_json(decoded, ev_retry[0]));
+    CHECK(decoded.attempt == 1);
+    CHECK(decoded.maxAttempts == 3);
+    CHECK(decoded.delayMs == 1000);
+    CHECK(decoded.errorMessage == "RateLimited");
+  }
+
+  const auto ev_fin = emit_patch(pike::session::RunFinished{
+      .outcome = pike::session::RunOutcome::kAborted,
+      .error_message = "aborted by user",
+  });
+  REQUIRE(ev_fin.size() == 3);  // auto_retry_end, agent_end, agent_settled
+  {
+    pike::cli::wire::AutoRetryEndEventWire re{};
+    REQUIRE_FALSE(glz::read_json(re, ev_fin[0]));
+    CHECK(re.success == false);
+    CHECK(re.attempt == 1);
+    CHECK(re.finalError == "aborted by user");
+
+    pike::cli::wire::AgentSettledEventWire settled{};
+    REQUIRE_FALSE(glz::read_json(settled, ev_fin[2]));
+    CHECK(settled.aborted == true);
+  }
+}
+
+TEST_CASE(
+    "RpcSessionDriver wire contract: malformed payloads and round-trip "
+    "response shapes") {
+  TempDir tmp;
+  const std::string workspace = tmp.Path() + "/ws";
+  const std::string agent_dir = tmp.Path() + "/agent";
+  std::error_code ec;
+  std::filesystem::create_directories(workspace, ec);
+  std::filesystem::create_directories(agent_dir, ec);
+
+  const std::string fixture =
+      std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
+  ScopedEnv env_provider{"PIKE_PROVIDER", "mock"};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", fixture.c_str()};
+  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", nullptr};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", nullptr};
+
+  auto rt = FrontendRuntime::Open(MakeTestRuntimeOptions(workspace, agent_dir));
+  REQUIRE(rt.has_value());
+  if (!rt.has_value()) {
+    return;
+  }
+
+  std::vector<std::string> lines;
+  RpcSessionDriver driver{
+      **rt, [&](std::string_view line) { lines.emplace_back(line); }};
+
+  // Malformed field types and missing required fields must all produce clean
+  // structured RpcErrorResponseWire responses.
+  driver.HandleLine(R"({"id":123,"type":"get_state"})");
+  driver.HandleLine(R"({"id":"bad-type","type":99})");
+  driver.HandleLine(R"({"id":"e1","type":"prompt","message":42})");
+  driver.HandleLine(R"({"id":"e2","type":"prompt"})");
+  driver.HandleLine(
+      R"({"id":"e3","type":"prompt","message":"hi","images":"not-array"})");
+  driver.HandleLine(
+      R"({"id":"e4","type":"prompt","message":"hi","images":[{"type":"text","data":"AAAA","mimeType":"image/png"}]})");
+  driver.HandleLine(
+      R"({"id":"e5","type":"prompt","message":"hi","images":[{"type":"image","data":"","mimeType":"image/png"}]})");
+  driver.HandleLine(
+      R"({"id":"e6","type":"set_auto_compaction","enabled":"yes"})");
+  driver.HandleLine(R"({"id":"e7","type":"set_auto_compaction"})");
+  driver.HandleLine(R"({"id":"e8","type":"set_auto_retry","enabled":1})");
+  driver.HandleLine(
+      R"({"id":"e9","type":"set_steering_mode","mode":"invalid"})");
+  driver.HandleLine(R"({"id":"e10","type":"set_follow_up_mode","mode":false})");
+  driver.HandleLine(R"({"id":"e11","type":"set_model"})");
+  driver.HandleLine(R"({"id":"e12","type":"switch_session"})");
+  driver.HandleLine(R"({"id":"e13","type":"fork"})");
+  driver.HandleLine(R"({"id":"e14","type":"bash","command":""})");
+  driver.HandleLine(
+      R"({"id":"e15","type":"bash","command":"echo hi","excludeFromContext":"no"})");
+  driver.HandleLine(
+      R"({"id":"e16","type":"get_available_models","refresh":"yes"})");
+
+  REQUIRE(lines.size() == 18);
+  for (const std::string& line : lines) {
+    pike::cli::wire::RpcErrorResponseWire err{};
+    REQUIRE_FALSE(glz::read_json(err, line));
+    CHECK(err.type == "response");
+    CHECK(err.success == false);
+    CHECK_FALSE(err.error.empty());
+  }
+
+  // Verify specific error command/id correlations.
+  {
+    pike::cli::wire::RpcErrorResponseWire err0{};
+    REQUIRE_FALSE(glz::read_json(err0, lines[0]));
+    CHECK(err0.command == "parse");
+    CHECK_FALSE(err0.id.has_value());
+
+    pike::cli::wire::RpcErrorResponseWire err3{};
+    REQUIRE_FALSE(glz::read_json(err3, lines[3]));
+    CHECK(err3.id == "e2");
+    CHECK(err3.command == "prompt");
+
+    pike::cli::wire::RpcErrorResponseWire err5{};
+    REQUIRE_FALSE(glz::read_json(err5, lines[5]));
+    CHECK(err5.id == "e4");
+    CHECK(err5.command == "prompt");
+    CHECK(err5.error.find("image") != std::string::npos);
+
+    pike::cli::wire::RpcErrorResponseWire err7{};
+    REQUIRE_FALSE(glz::read_json(err7, lines[7]));
+    CHECK(err7.id == "e6");
+    CHECK(err7.command == "set_auto_compaction");
+  }
+
+  // Valid round-trip deserialization of RpcSuccessResponseWire envelopes.
+  lines.clear();
+  driver.HandleLine(R"({"id":"ok_state","type":"get_state"})");
+  driver.HandleLine(R"({"id":"ok_last","type":"get_last_assistant_text"})");
+  driver.HandleLine(
+      R"({"id":"ok_levels","type":"get_available_thinking_levels"})");
+  driver.HandleLine(
+      R"({"id":"ok_void","type":"set_auto_retry","enabled":true})");
+
+  REQUIRE(lines.size() == 4);
+  {
+    pike::cli::wire::RpcSuccessResponseWire<
+        pike::cli::wire::RpcSessionStateWire>
+        resp{};
+    REQUIRE_FALSE(glz::read_json(resp, lines[0]));
+    CHECK(resp.id == "ok_state");
+    CHECK(resp.type == "response");
+    CHECK(resp.command == "get_state");
+    CHECK(resp.success == true);
+    CHECK(resp.data.isStreaming == false);
+    CHECK(resp.data.messageCount == 0);
+  }
+  {
+    pike::cli::wire::RpcSuccessResponseWire<
+        pike::cli::wire::RpcLastAssistantTextDataWire>
+        resp{};
+    REQUIRE_FALSE(glz::read_json(resp, lines[1]));
+    CHECK(resp.id == "ok_last");
+    CHECK(std::holds_alternative<std::nullptr_t>(resp.data.text));
+  }
+  {
+    pike::cli::wire::RpcSuccessResponseWire<
+        pike::cli::wire::RpcThinkingLevelsDataWire>
+        resp{};
+    REQUIRE_FALSE(glz::read_json(resp, lines[2]));
+    CHECK(resp.id == "ok_levels");
+    CHECK_FALSE(resp.data.levels.empty());
+  }
+  {
+    pike::cli::wire::RpcVoidSuccessResponseWire resp{};
+    REQUIRE_FALSE(glz::read_json(resp, lines[3]));
+    CHECK(resp.id == "ok_void");
+    CHECK(resp.command == "set_auto_retry");
+    CHECK(resp.success == true);
+    const auto doc = ParseJson(lines[3]);
+    REQUIRE(doc.has_value());
+    CHECK(Field(&*doc, "data") == nullptr);
+  }
 }

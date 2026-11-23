@@ -1,9 +1,8 @@
 #pragma once
 
+#include "JsonRpcWire.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/session/ReadModel.hpp"
-
-#include <glaze/glaze.hpp>
 
 #include <cstddef>
 #include <memory>
@@ -19,42 +18,43 @@ namespace pike::cli {
 [[nodiscard]] std::string SerializeSessionHeaderJson(
     const pike::session::ReadModelBase& base);
 
-// Builds a ModelInfo entry in pi's RPC/JSON Model object shape.
-[[nodiscard]] glz::generic BuildModelInfoJson(
+// Builds a ModelInfo entry in pi's RPC/JSON Model wire shape.
+[[nodiscard]] wire::ModelWire BuildModelInfoWire(
     const pike::ai::ModelInfo& info,
     std::string_view fallback_provider = "gateway");
 
-// Builds the active branch's messages from ReadModelBase as a JSON array of
-// pi AgentMessage objects (for RPC `get_messages`).
-[[nodiscard]] glz::generic BuildBranchMessagesJson(
+// Builds the active branch's messages from ReadModelBase as pi AgentMessage
+// wire objects (for RPC `get_messages`).
+[[nodiscard]] std::vector<wire::AgentMessageWire> BuildBranchMessagesWire(
     const pike::session::ReadModelBase& base);
 
 // Counts how many records on the active branch project to pi AgentMessage
-// objects (for RPC `get_state` `messageCount`) without allocating JSON.
+// objects (for RPC `get_state` `messageCount`) without allocating wire objects.
 [[nodiscard]] std::size_t CountBranchMessages(
     const pike::session::ReadModelBase& base);
 
-// Builds pi's SessionStats object from ReadModelBase + optional model info.
-[[nodiscard]] glz::generic BuildSessionStatsJson(
+// Builds pi's SessionStats wire object from ReadModelBase + optional model
+// info.
+[[nodiscard]] wire::SessionStatsWire BuildSessionStatsWire(
     const pike::session::ReadModelBase& base,
     const std::optional<pike::ai::ModelInfo>& model_info);
 
-// Builds pi's `get_fork_messages` array (`[{entryId, text}, ...]`) from
+// Builds pi's `get_fork_messages` wire array (`[{entryId, text}, ...]`) from
 // ReadModelBase.
-[[nodiscard]] glz::generic BuildForkMessagesJson(
+[[nodiscard]] std::vector<wire::ForkMessageWire> BuildForkMessagesWire(
     const pike::session::ReadModelBase& base);
 
-// Builds pi's `get_commands` array (prompt templates + skill commands) from
-// ReadModelBase::resources.
-[[nodiscard]] glz::generic BuildCommandsJson(
+// Builds pi's `get_commands` wire array (prompt templates + skill commands)
+// from ReadModelBase::resources.
+[[nodiscard]] std::vector<wire::RpcSlashCommandWire> BuildCommandsWire(
     const pike::session::ReadModelBase& base);
 
-// Builds a UserBashRecord in pi's BashResult object shape.
-[[nodiscard]] glz::generic BuildBashResultJson(
+// Builds a UserBashRecord in pi's BashResult wire shape.
+[[nodiscard]] wire::BashResultWire BuildBashResultWire(
     const pike::session::UserBashRecord& record);
 
-// Builds a CompactionFinished patch in pi's CompactionResult object shape.
-[[nodiscard]] glz::generic BuildCompactionResultJson(
+// Builds a CompactionFinished patch in pi's CompactionResult wire shape.
+[[nodiscard]] wire::CompactionResultWire BuildCompactionResultWire(
     const pike::session::CompactionFinished& finished);
 
 // Pure, stateful ReadModel -> pi JSONL event projector shared by `--mode json`

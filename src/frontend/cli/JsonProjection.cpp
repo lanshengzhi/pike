@@ -1,5 +1,6 @@
 #include "JsonProjection.hpp"
 
+#include "JsonRpcWire.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -25,104 +26,76 @@
 namespace pike::cli {
 namespace {
 
-using JsonObj = glz::generic::object_t;
-using JsonArr = glz::generic::array_t;
-
 std::int64_t NowEpochMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
 }
 
-std::string DumpJson(const glz::generic& value) {
-  auto dumped = value.dump();
-  return dumped.has_value() ? std::move(*dumped) : std::string{"{}"};
-}
-
-glz::generic ParseJsonOrObject(std::string_view raw) {
+// Validates and compacts genuinely dynamic JSON payloads (arbitrary tool
+// arguments and passthrough `details`) into single-line JSON for JSONL framing.
+glz::raw_json NormalizeDynamicJsonOrObject(std::string_view raw) {
   if (raw.empty()) {
-    return JsonObj{};
+    return glz::raw_json{"{}"};
   }
   glz::generic parsed{};
   if (glz::read_json(parsed, raw)) {
-    return JsonObj{};
+    return glz::raw_json{"{}"};
   }
-  return parsed;
+  auto dumped = parsed.dump();
+  return dumped.has_value() ? glz::raw_json{std::move(*dumped)}
+                            : glz::raw_json{"{}"};
 }
 
-glz::generic MakeUsageJson(const std::optional<pike::ai::TokenUsage>& usage) {
-  JsonObj u;
-  JsonObj cost;
-  if (usage.has_value()) {
-    u["input"] = static_cast<double>(usage->input);
-    u["output"] = static_cast<double>(usage->output);
-    u["cacheRead"] = static_cast<double>(usage->cache_read);
-    u["cacheWrite"] = static_cast<double>(usage->cache_write);
-    if (usage->cache_write_1h.has_value()) {
-      u["cacheWrite1h"] = static_cast<double>(*usage->cache_write_1h);
-    }
-    if (usage->reasoning.has_value()) {
-      u["reasoning"] = static_cast<double>(*usage->reasoning);
-    }
-    const std::int64_t total = usage->total_tokens > 0
-                                   ? usage->total_tokens
-                                   : (usage->input + usage->output +
-                                      usage->cache_read + usage->cache_write);
-    u["totalTokens"] = static_cast<double>(total);
-    if (usage->cost.has_value()) {
-      cost["input"] = usage->cost->input;
-      cost["output"] = usage->cost->output;
-      cost["cacheRead"] = usage->cost->cache_read;
-      cost["cacheWrite"] = usage->cost->cache_write;
-      cost["total"] = usage->cost->total;
-      if (usage->cost->total_from_provider) {
-        cost["totalFromProvider"] = true;
-      }
-    } else {
-      cost["input"] = 0.0;
-      cost["output"] = 0.0;
-      cost["cacheRead"] = 0.0;
-      cost["cacheWrite"] = 0.0;
-      cost["total"] = 0.0;
-    }
-  } else {
-    u["input"] = 0.0;
-    u["output"] = 0.0;
-    u["cacheRead"] = 0.0;
-    u["cacheWrite"] = 0.0;
-    u["totalTokens"] = 0.0;
-    cost["input"] = 0.0;
-    cost["output"] = 0.0;
-    cost["cacheRead"] = 0.0;
-    cost["cacheWrite"] = 0.0;
-    cost["total"] = 0.0;
+wire::UsageWire MakeUsageWire(
+    const std::optional<pike::ai::TokenUsage>& usage) {
+  wire::UsageWire u;
+  if (!usage.has_value()) {
+    return u;
   }
-  u["cost"] = cost;
+  u.input = usage->input;
+  u.output = usage->output;
+  u.cacheRead = usage->cache_read;
+  u.cacheWrite = usage->cache_write;
+  u.cacheWrite1h = usage->cache_write_1h;
+  u.reasoning = usage->reasoning;
+  u.totalTokens = usage->total_tokens > 0
+                      ? usage->total_tokens
+                      : (usage->input + usage->output + usage->cache_read +
+                         usage->cache_write);
+  if (usage->cost.has_value()) {
+    u.cost.input = usage->cost->input;
+    u.cost.output = usage->cost->output;
+    u.cost.cacheRead = usage->cost->cache_read;
+    u.cost.cacheWrite = usage->cost->cache_write;
+    u.cost.total = usage->cost->total;
+    if (usage->cost->total_from_provider) {
+      u.cost.totalFromProvider = true;
+    }
+  }
   return u;
 }
 
-glz::generic MakeContentBlocksJson(
+std::vector<wire::UserContentBlockWire> MakeContentBlocksWire(
     const std::vector<pike::ai::ContentBlock>& blocks) {
-  JsonArr arr;
+  std::vector<wire::UserContentBlockWire> arr;
   arr.reserve(blocks.size());
   for (const pike::ai::ContentBlock& blk : blocks) {
     std::visit(
         [&arr](const auto& item) {
           using T = std::decay_t<decltype(item)>;
           if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
-            JsonObj obj;
-            obj["type"] = std::string{"text"};
-            obj["text"] = item.text;
+            wire::TextContentWire w;
+            w.text = item.text;
             if (!item.signature.empty()) {
-              obj["textSignature"] = item.signature;
+              w.textSignature = item.signature;
             }
-            arr.push_back(std::move(obj));
+            arr.emplace_back(std::move(w));
           } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
-            JsonObj obj;
-            obj["type"] = std::string{"image"};
-            obj["data"] = item.data;
-            obj["mimeType"] = item.mime_type;
-            arr.push_back(std::move(obj));
+            arr.emplace_back(wire::ImageContentWire{
+                .data = item.data,
+                .mimeType = item.mime_type,
+            });
           } else {
             static_assert(kAlwaysFalse<T>, "unhandled content block");
           }
@@ -132,161 +105,147 @@ glz::generic MakeContentBlocksJson(
   return arr;
 }
 
-glz::generic MakeUserMessageJson(const pike::session::UserPromptRecord& rec) {
-  JsonObj msg;
-  msg["role"] = std::string{"user"};
-  if (!rec.content_blocks.empty()) {
-    msg["content"] = MakeContentBlocksJson(rec.content_blocks);
-  } else {
-    msg["content"] = rec.text;
+wire::ToolCallBlockWire MakeToolCallBlockWire(
+    const pike::session::ToolCallRecord& tc) {
+  wire::ToolCallBlockWire blk;
+  blk.id = tc.id;
+  blk.name = tc.name;
+  blk.arguments = NormalizeDynamicJsonOrObject(tc.arguments);
+  if (!tc.thought_signature.empty()) {
+    blk.thoughtSignature = tc.thought_signature;
   }
-  msg["timestamp"] = static_cast<double>(rec.timestamp_ms > 0 ? rec.timestamp_ms
-                                                              : NowEpochMs());
+  return blk;
+}
+
+wire::UserMessageWire MakeUserMessageWire(
+    const pike::session::UserPromptRecord& rec) {
+  wire::UserMessageWire msg;
+  if (!rec.content_blocks.empty()) {
+    msg.content = MakeContentBlocksWire(rec.content_blocks);
+  } else {
+    msg.content = rec.text;
+  }
+  msg.timestamp = rec.timestamp_ms > 0 ? rec.timestamp_ms : NowEpochMs();
   return msg;
 }
 
-glz::generic MakeAssistantMessageJson(
+wire::AssistantMessageWire MakeAssistantMessageWire(
     const pike::session::AssistantTurnRecord& rec,
     const pike::session::ReadModelBase& base) {
-  JsonObj msg;
-  msg["role"] = std::string{"assistant"};
-  JsonArr content;
+  wire::AssistantMessageWire msg;
   if (!rec.reasoning.empty() || !rec.reasoning_signature.empty()) {
-    JsonObj blk;
-    blk["type"] = std::string{"thinking"};
-    blk["thinking"] = rec.reasoning;
+    wire::ThinkingContentWire blk;
+    blk.thinking = rec.reasoning;
     if (!rec.reasoning_signature.empty()) {
-      blk["thinkingSignature"] = rec.reasoning_signature;
+      blk.thinkingSignature = rec.reasoning_signature;
     }
-    content.push_back(std::move(blk));
+    msg.content.emplace_back(std::move(blk));
   }
   if (!rec.text.empty() || !rec.text_signature.empty()) {
-    JsonObj blk;
-    blk["type"] = std::string{"text"};
-    blk["text"] = rec.text;
+    wire::TextContentWire blk;
+    blk.text = rec.text;
     if (!rec.text_signature.empty()) {
-      blk["textSignature"] = rec.text_signature;
+      blk.textSignature = rec.text_signature;
     }
-    content.push_back(std::move(blk));
+    msg.content.emplace_back(std::move(blk));
   }
   for (const pike::session::ToolCallRecord& tc : rec.tool_calls) {
-    JsonObj blk;
-    blk["type"] = std::string{"toolCall"};
-    blk["id"] = tc.id;
-    blk["name"] = tc.name;
-    blk["arguments"] = ParseJsonOrObject(tc.arguments);
-    if (!tc.thought_signature.empty()) {
-      blk["thoughtSignature"] = tc.thought_signature;
-    }
-    content.push_back(std::move(blk));
+    msg.content.emplace_back(MakeToolCallBlockWire(tc));
   }
-  msg["content"] = content;
-  msg["api"] = rec.api.empty() ? std::string{"openai-completions"} : rec.api;
-  msg["provider"] =
+  msg.api = rec.api.empty() ? std::string{"openai-completions"} : rec.api;
+  msg.provider =
       !rec.provider.empty()
           ? rec.provider
           : (!base.provider.empty() ? base.provider : std::string{"gateway"});
-  msg["model"] = !rec.model.empty() ? rec.model : base.model;
-  msg["usage"] = MakeUsageJson(rec.usage);
-  msg["stopReason"] =
+  msg.model = !rec.model.empty() ? rec.model : base.model;
+  msg.usage = MakeUsageWire(rec.usage);
+  msg.stopReason =
       rec.stop_reason.empty() ? std::string{"stop"} : rec.stop_reason;
   if (!rec.error_message.empty()) {
-    msg["errorMessage"] = rec.error_message;
+    msg.errorMessage = rec.error_message;
   }
-  msg["timestamp"] = static_cast<double>(rec.timestamp_ms > 0 ? rec.timestamp_ms
-                                                              : NowEpochMs());
+  msg.timestamp = rec.timestamp_ms > 0 ? rec.timestamp_ms : NowEpochMs();
   return msg;
 }
 
-glz::generic MakeToolResultContentJson(
+std::vector<wire::UserContentBlockWire> MakeToolResultContentWire(
     const pike::session::ToolExecutionRecord& rec) {
   if (!rec.content_blocks.empty()) {
-    return MakeContentBlocksJson(rec.content_blocks);
+    return MakeContentBlocksWire(rec.content_blocks);
   }
-  JsonArr arr;
-  JsonObj text;
-  text["type"] = std::string{"text"};
-  text["text"] = rec.content;
-  arr.push_back(std::move(text));
-  return arr;
+  return {wire::TextContentWire{.text = rec.content}};
 }
 
-glz::generic MakeToolResultMessageJson(
+wire::ToolResultMessageWire MakeToolResultMessageWire(
     const pike::session::ToolExecutionRecord& rec) {
-  JsonObj msg;
-  msg["role"] = std::string{"toolResult"};
-  msg["toolCallId"] = rec.tool_call_id;
-  msg["toolName"] = rec.tool_name;
-  msg["content"] = MakeToolResultContentJson(rec);
-  msg["details"] = ParseJsonOrObject(rec.details_json);
-  msg["isError"] = !rec.success;
-  msg["timestamp"] = static_cast<double>(rec.timestamp_ms > 0 ? rec.timestamp_ms
-                                                              : NowEpochMs());
+  wire::ToolResultMessageWire msg;
+  msg.toolCallId = rec.tool_call_id;
+  msg.toolName = rec.tool_name;
+  msg.content = MakeToolResultContentWire(rec);
+  msg.details = NormalizeDynamicJsonOrObject(rec.details_json);
+  msg.isError = !rec.success;
+  msg.timestamp = rec.timestamp_ms > 0 ? rec.timestamp_ms : NowEpochMs();
   return msg;
 }
 
-glz::generic MakeBashMessageJson(const pike::session::UserBashRecord& rec) {
-  JsonObj msg;
-  msg["role"] = std::string{"bashExecution"};
-  msg["command"] = rec.command;
-  msg["output"] = rec.output;
+wire::BashExecutionMessageWire MakeBashMessageWire(
+    const pike::session::UserBashRecord& rec) {
+  wire::BashExecutionMessageWire msg;
+  msg.command = rec.command;
+  msg.output = rec.output;
   if (!rec.cancelled && rec.exit_code >= 0) {
-    msg["exitCode"] = static_cast<double>(rec.exit_code);
+    msg.exitCode = rec.exit_code;
   } else {
-    msg["exitCode"] = nullptr;
+    msg.exitCode = nullptr;
   }
-  msg["cancelled"] = rec.cancelled;
-  msg["truncated"] = rec.truncated;
+  msg.cancelled = rec.cancelled;
+  msg.truncated = rec.truncated;
   if (!rec.full_output_path.empty()) {
-    msg["fullOutputPath"] = rec.full_output_path;
+    msg.fullOutputPath = rec.full_output_path;
   }
   if (rec.exclude_from_context) {
-    msg["excludeFromContext"] = true;
+    msg.excludeFromContext = true;
   }
-  msg["timestamp"] = static_cast<double>(rec.timestamp_ms > 0 ? rec.timestamp_ms
-                                                              : NowEpochMs());
+  msg.timestamp = rec.timestamp_ms > 0 ? rec.timestamp_ms : NowEpochMs();
   return msg;
 }
 
-glz::generic MakeBranchSummaryMessageJson(
+wire::BranchSummaryMessageWire MakeBranchSummaryMessageWire(
     const pike::session::BranchSummaryRecord& rec) {
-  JsonObj msg;
-  msg["role"] = std::string{"branchSummary"};
-  msg["summary"] = rec.summary;
+  wire::BranchSummaryMessageWire msg;
+  msg.summary = rec.summary;
   if (rec.source_record_id.empty()) {
-    msg["fromId"] = nullptr;
+    msg.fromId = nullptr;
   } else {
-    msg["fromId"] = rec.source_record_id;
+    msg.fromId = rec.source_record_id;
   }
-  msg["timestamp"] = static_cast<double>(NowEpochMs());
+  msg.timestamp = NowEpochMs();
   return msg;
 }
 
-glz::generic MakeCompactionSummaryMessageJson(
+wire::CompactionSummaryMessageWire MakeCompactionSummaryMessageWire(
     const pike::session::CompactionBoundaryRecord& rec) {
-  JsonObj msg;
-  msg["role"] = std::string{"compactionSummary"};
-  msg["summary"] = rec.summary;
-  msg["tokensBefore"] = static_cast<double>(rec.tokens_before);
-  msg["timestamp"] = static_cast<double>(NowEpochMs());
-  return msg;
+  return wire::CompactionSummaryMessageWire{
+      .summary = rec.summary,
+      .tokensBefore = rec.tokens_before,
+      .timestamp = NowEpochMs(),
+  };
 }
 
-glz::generic MakeCustomMessageJson(
+wire::CustomMessageWire MakeCustomMessageWire(
     const pike::session::CustomMessageRecord& rec) {
-  JsonObj msg;
-  msg["role"] = std::string{"custom"};
-  msg["customType"] = rec.custom_type;
+  wire::CustomMessageWire msg;
+  msg.customType = rec.custom_type;
   if (rec.content_is_array && !rec.content_blocks.empty()) {
-    msg["content"] = MakeContentBlocksJson(rec.content_blocks);
+    msg.content = MakeContentBlocksWire(rec.content_blocks);
   } else {
-    msg["content"] = rec.content_text;
+    msg.content = rec.content_text;
   }
-  msg["display"] = rec.display;
+  msg.display = rec.display;
   if (!rec.details_json.empty()) {
-    msg["details"] = ParseJsonOrObject(rec.details_json);
+    msg.details = NormalizeDynamicJsonOrObject(rec.details_json);
   }
-  msg["timestamp"] = static_cast<double>(NowEpochMs());
+  msg.timestamp = NowEpochMs();
   return msg;
 }
 
@@ -321,31 +280,31 @@ bool IsAgentMessageRecord(const pike::session::ConversationRecord& record) {
       record);
 }
 
-std::optional<glz::generic> RecordToAgentMessageJson(
+std::optional<wire::AgentMessageWire> RecordToAgentMessageWire(
     const pike::session::ConversationRecord& record,
     const pike::session::ReadModelBase& base) {
   return std::visit(
-      [&base](const auto& rec) -> std::optional<glz::generic> {
+      [&base](const auto& rec) -> std::optional<wire::AgentMessageWire> {
         using T = std::decay_t<decltype(rec)>;
         if constexpr (std::is_same_v<T, pike::session::UserPromptRecord>) {
-          return MakeUserMessageJson(rec);
+          return MakeUserMessageWire(rec);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::AssistantTurnRecord>) {
-          return MakeAssistantMessageJson(rec, base);
+          return MakeAssistantMessageWire(rec, base);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::ToolExecutionRecord>) {
-          return MakeToolResultMessageJson(rec);
+          return MakeToolResultMessageWire(rec);
         } else if constexpr (std::is_same_v<T, pike::session::UserBashRecord>) {
-          return MakeBashMessageJson(rec);
+          return MakeBashMessageWire(rec);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::BranchSummaryRecord>) {
-          return MakeBranchSummaryMessageJson(rec);
+          return MakeBranchSummaryMessageWire(rec);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::CompactionBoundaryRecord>) {
-          return MakeCompactionSummaryMessageJson(rec);
+          return MakeCompactionSummaryMessageWire(rec);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::CustomMessageRecord>) {
-          return MakeCustomMessageJson(rec);
+          return MakeCustomMessageWire(rec);
         } else if constexpr (
             std::is_same_v<T, pike::session::SystemMessageRecord> ||
             std::is_same_v<T, pike::session::ModelChangeRecord> ||
@@ -368,58 +327,47 @@ std::optional<glz::generic> RecordToAgentMessageJson(
 
 std::string SerializeSessionHeaderJson(
     const pike::session::ReadModelBase& base) {
-  JsonObj header;
-  header["type"] = std::string{"session"};
-  header["version"] = 3.0;
-  header["id"] = base.session_id;
-  header["timestamp"] = base.session_timestamp;
-  header["cwd"] = base.cwd;
+  wire::SessionHeaderWire header;
+  header.id = base.session_id;
+  header.timestamp = base.session_timestamp;
+  header.cwd = base.cwd;
   if (!base.parent_session.empty()) {
-    header["parentSession"] = base.parent_session;
+    header.parentSession = base.parent_session;
   }
-  return DumpJson(header);
+  return wire::WriteWireJson(header);
 }
 
-glz::generic BuildModelInfoJson(const pike::ai::ModelInfo& info,
-                                std::string_view fallback_provider) {
-  JsonObj obj;
-  obj["id"] = info.id;
-  obj["name"] = info.name.empty() ? info.id : info.name;
-  obj["api"] = std::string{"openai-completions"};
-  obj["provider"] =
+wire::ModelWire BuildModelInfoWire(const pike::ai::ModelInfo& info,
+                                   std::string_view fallback_provider) {
+  wire::ModelWire model;
+  model.id = info.id;
+  model.name = info.name.empty() ? info.id : info.name;
+  model.provider =
       !info.provider.empty() ? info.provider : std::string{fallback_provider};
-  obj["reasoning"] = info.SupportsReasoning();
-  JsonArr inputs;
+  model.reasoning = info.SupportsReasoning();
   for (const pike::ai::InputModality mod : info.input_modalities) {
-    inputs.push_back(std::string{pike::ai::InputModalityName(mod)});
+    model.input.emplace_back(pike::ai::InputModalityName(mod));
   }
-  if (inputs.empty()) {
-    inputs.push_back(std::string{"text"});
+  if (model.input.empty()) {
+    model.input.emplace_back("text");
   }
-  obj["input"] = inputs;
-  JsonObj cost;
   if (info.pricing.has_value()) {
-    cost["input"] = info.pricing->input_per_million;
-    cost["output"] = info.pricing->output_per_million;
-    cost["cacheRead"] = info.pricing->cache_read_per_million;
-    cost["cacheWrite"] = info.pricing->cache_write_per_million;
-  } else {
-    cost["input"] = 0.0;
-    cost["output"] = 0.0;
-    cost["cacheRead"] = 0.0;
-    cost["cacheWrite"] = 0.0;
+    model.cost.input = info.pricing->input_per_million;
+    model.cost.output = info.pricing->output_per_million;
+    model.cost.cacheRead = info.pricing->cache_read_per_million;
+    model.cost.cacheWrite = info.pricing->cache_write_per_million;
   }
-  obj["cost"] = cost;
-  obj["contextWindow"] = static_cast<double>(info.context_window);
-  obj["maxTokens"] = static_cast<double>(info.max_output_tokens);
-  return obj;
+  model.contextWindow = info.context_window;
+  model.maxTokens = info.max_output_tokens;
+  return model;
 }
 
-glz::generic BuildBranchMessagesJson(const pike::session::ReadModelBase& base) {
-  JsonArr messages;
+std::vector<wire::AgentMessageWire> BuildBranchMessagesWire(
+    const pike::session::ReadModelBase& base) {
+  std::vector<wire::AgentMessageWire> messages;
   for (const pike::session::ReadRecord* rec :
        pike::session::ActiveLineageRecords(base)) {
-    if (auto msg = RecordToAgentMessageJson(rec->record, base);
+    if (auto msg = RecordToAgentMessageWire(rec->record, base);
         msg.has_value()) {
       messages.push_back(std::move(*msg));
     }
@@ -438,110 +386,105 @@ std::size_t CountBranchMessages(const pike::session::ReadModelBase& base) {
   return count;
 }
 
-glz::generic BuildSessionStatsJson(
+wire::SessionStatsWire BuildSessionStatsWire(
     const pike::session::ReadModelBase& base,
     const std::optional<pike::ai::ModelInfo>& model_info) {
   const pike::session::SessionStats c =
       pike::session::ComputeSessionStats(base, model_info);
 
-  JsonObj stats;
+  wire::SessionStatsWire stats;
   if (!base.session_file.empty()) {
-    stats["sessionFile"] = base.session_file;
+    stats.sessionFile = base.session_file;
   }
-  stats["sessionId"] = base.session_id;
-  stats["userMessages"] = static_cast<double>(c.user_messages);
-  stats["assistantMessages"] = static_cast<double>(c.assistant_messages);
-  stats["toolCalls"] = static_cast<double>(c.tool_calls);
-  stats["toolResults"] = static_cast<double>(c.tool_results);
-  stats["totalMessages"] = static_cast<double>(c.total_messages);
-  JsonObj tokens;
-  tokens["input"] = static_cast<double>(c.input_tokens);
-  tokens["output"] = static_cast<double>(c.output_tokens);
-  tokens["cacheRead"] = static_cast<double>(c.cache_read_tokens);
-  tokens["cacheWrite"] = static_cast<double>(c.cache_write_tokens);
-  tokens["total"] = static_cast<double>(c.total_tokens);
-  stats["tokens"] = tokens;
-  stats["cost"] = c.total_cost_usd;
+  stats.sessionId = base.session_id;
+  stats.userMessages = c.user_messages;
+  stats.assistantMessages = c.assistant_messages;
+  stats.toolCalls = c.tool_calls;
+  stats.toolResults = c.tool_results;
+  stats.totalMessages = c.total_messages;
+  stats.tokens = wire::TokenStatsWire{
+      .input = c.input_tokens,
+      .output = c.output_tokens,
+      .cacheRead = c.cache_read_tokens,
+      .cacheWrite = c.cache_write_tokens,
+      .total = c.total_tokens,
+  };
+  stats.cost = c.total_cost_usd;
 
   if (c.context_window > 0) {
-    JsonObj ctx;
-    ctx["contextWindow"] = static_cast<double>(c.context_window);
+    wire::ContextUsageWire ctx;
+    ctx.contextWindow = c.context_window;
     if (c.context_tokens.has_value()) {
-      ctx["tokens"] = static_cast<double>(*c.context_tokens);
-      ctx["percent"] = (static_cast<double>(*c.context_tokens) /
-                        static_cast<double>(c.context_window)) *
-                       100.0;
-    } else {
-      ctx["tokens"] = nullptr;
-      ctx["percent"] = nullptr;
+      ctx.tokens = *c.context_tokens;
+      ctx.percent = (static_cast<double>(*c.context_tokens) /
+                     static_cast<double>(c.context_window)) *
+                    100.0;
     }
-    stats["contextUsage"] = ctx;
+    stats.contextUsage = std::move(ctx);
   }
 
   return stats;
 }
 
-glz::generic BuildForkMessagesJson(const pike::session::ReadModelBase& base) {
-  JsonArr messages;
+std::vector<wire::ForkMessageWire> BuildForkMessagesWire(
+    const pike::session::ReadModelBase& base) {
+  std::vector<wire::ForkMessageWire> messages;
   for (const pike::session::ForkableUserMessage& msg :
        pike::session::ListForkableUserMessages(base)) {
-    JsonObj item;
-    item["entryId"] = msg.entry_id;
-    item["text"] = msg.text;
-    messages.push_back(std::move(item));
+    messages.push_back(wire::ForkMessageWire{
+        .entryId = msg.entry_id,
+        .text = msg.text,
+    });
   }
   return messages;
 }
 
-glz::generic BuildCommandsJson(const pike::session::ReadModelBase& base) {
-  JsonArr commands;
+std::vector<wire::RpcSlashCommandWire> BuildCommandsWire(
+    const pike::session::ReadModelBase& base) {
+  std::vector<wire::RpcSlashCommandWire> commands;
   for (const pike::session::ResourceCommand& rc :
        pike::session::ListResourceCommands(base)) {
-    JsonObj cmd;
-    cmd["name"] = rc.name;
+    wire::RpcSlashCommandWire cmd;
+    cmd.name = rc.name;
     if (!rc.description.empty()) {
-      cmd["description"] = rc.description;
+      cmd.description = rc.description;
     }
-    cmd["source"] = rc.source == pike::session::ResourceCommandSource::kSkill
-                        ? std::string{"skill"}
-                        : std::string{"prompt"};
-    JsonObj src;
-    src["path"] = rc.file_path;
-    src["source"] = std::string{"local"};
-    src["scope"] = std::string{"user"};
-    src["origin"] = std::string{"top-level"};
-    cmd["sourceInfo"] = src;
+    cmd.source = rc.source == pike::session::ResourceCommandSource::kSkill
+                     ? std::string{"skill"}
+                     : std::string{"prompt"};
+    cmd.sourceInfo.path = rc.file_path;
     commands.push_back(std::move(cmd));
   }
   return commands;
 }
 
-glz::generic BuildBashResultJson(const pike::session::UserBashRecord& record) {
-  JsonObj obj;
-  obj["output"] = record.output;
+wire::BashResultWire BuildBashResultWire(
+    const pike::session::UserBashRecord& record) {
+  wire::BashResultWire result;
+  result.output = record.output;
   if (!record.cancelled && record.exit_code >= 0) {
-    obj["exitCode"] = static_cast<double>(record.exit_code);
+    result.exitCode = record.exit_code;
   } else {
-    obj["exitCode"] = nullptr;
+    result.exitCode = nullptr;
   }
-  obj["cancelled"] = record.cancelled;
-  obj["truncated"] = record.truncated;
+  result.cancelled = record.cancelled;
+  result.truncated = record.truncated;
   if (!record.full_output_path.empty()) {
-    obj["fullOutputPath"] = record.full_output_path;
+    result.fullOutputPath = record.full_output_path;
   }
-  return obj;
+  return result;
 }
 
-glz::generic BuildCompactionResultJson(
+wire::CompactionResultWire BuildCompactionResultWire(
     const pike::session::CompactionFinished& finished) {
-  JsonObj obj;
-  obj["summary"] = finished.summary;
-  obj["firstKeptEntryId"] = finished.first_kept_record_id;
-  obj["tokensBefore"] = static_cast<double>(finished.tokens_before);
+  wire::CompactionResultWire result;
+  result.summary = finished.summary;
+  result.firstKeptEntryId = finished.first_kept_record_id;
+  result.tokensBefore = finished.tokens_before;
   if (finished.usage.has_value()) {
-    obj["usage"] = MakeUsageJson(finished.usage);
+    result.usage = MakeUsageWire(finished.usage);
   }
-  return obj;
+  return result;
 }
 
 struct JsonEventProjector::Impl {
@@ -565,25 +508,30 @@ struct JsonEventProjector::Impl {
   std::string current_thinking{};
   std::string current_text{};
 
-  std::optional<glz::generic> pending_assistant{};
+  std::optional<wire::AgentMessageWire> pending_assistant{};
   std::size_t expected_tool_calls{0};
-  JsonArr pending_tool_results{};
-  JsonArr run_messages{};
+  std::vector<wire::ToolResultMessageWire> pending_tool_results{};
+  std::vector<wire::AgentMessageWire> run_messages{};
   std::unordered_map<std::string, TrackedTool> active_tools{};
 
   bool in_retry{false};
   std::uint32_t retry_attempt{0};
 
-  void Emit(std::vector<std::string>& out, const glz::generic& obj) {
-    out.push_back(DumpJson(obj));
+  template <typename EventWireT>
+  static void Emit(std::vector<std::string>& out, const EventWireT& event) {
+    out.push_back(wire::WriteWireJson(event));
+  }
+
+  void EmitMessageStartEnd(std::vector<std::string>& out,
+                           wire::AgentMessageWire msg) {
+    Emit(out, wire::MessageStartEventWire{.message = msg});
+    Emit(out, wire::MessageEndEventWire{.message = std::move(msg)});
   }
 
   void EnsureTurnOpen(std::vector<std::string>& out) {
     if (!turn_open) {
       turn_open = true;
-      JsonObj ev;
-      ev["type"] = std::string{"turn_start"};
-      Emit(out, ev);
+      Emit(out, wire::TurnStartEventWire{});
     }
   }
 
@@ -598,66 +546,114 @@ struct JsonEventProjector::Impl {
     current_thinking.clear();
     current_text.clear();
 
-    JsonObj msg;
-    msg["role"] = std::string{"assistant"};
-    msg["content"] = JsonArr{};
-    msg["api"] = std::string{"openai-completions"};
-    msg["provider"] =
+    wire::AssistantMessageWire msg;
+    msg.provider =
         base.provider.empty() ? std::string{"gateway"} : base.provider;
-    msg["model"] = base.model;
-    msg["usage"] = MakeUsageJson(std::nullopt);
-    msg["stopReason"] = std::string{"stop"};
-    msg["timestamp"] = static_cast<double>(NowEpochMs());
+    msg.model = base.model;
+    msg.usage = MakeUsageWire(std::nullopt);
+    msg.timestamp = NowEpochMs();
 
-    JsonObj ev;
-    ev["type"] = std::string{"message_start"};
-    ev["message"] = msg;
-    Emit(out, ev);
+    Emit(out, wire::MessageStartEventWire{.message = std::move(msg)});
   }
 
   void EmitMessageUpdate(
-      std::vector<std::string>& out, glz::generic assistant_event,
+      std::vector<std::string>& out,
+      wire::AssistantMessageEventWire assistant_event,
       const std::optional<pike::ai::TokenUsage>& usage = std::nullopt) {
-    JsonObj ev;
-    ev["type"] = std::string{"message_update"};
-    ev["usage"] = MakeUsageJson(usage);
-    ev["assistantMessageEvent"] = std::move(assistant_event);
-    Emit(out, ev);
+    Emit(out, wire::MessageUpdateEventWire{
+                  .usage = MakeUsageWire(usage),
+                  .assistantMessageEvent = std::move(assistant_event),
+              });
   }
 
   void CloseOpenBlock(
       std::vector<std::string>& out,
       const std::optional<pike::ai::TokenUsage>& usage = std::nullopt) {
     if (open_block == OpenBlock::kThinking) {
-      JsonObj ae;
-      ae["type"] = std::string{"thinking_end"};
-      ae["contentIndex"] = static_cast<double>(content_index);
-      ae["content"] = current_thinking;
-      EmitMessageUpdate(out, std::move(ae), usage);
+      EmitMessageUpdate(out,
+                        wire::ThinkingEndEventWire{
+                            .contentIndex = content_index,
+                            .content = current_thinking,
+                        },
+                        usage);
       current_thinking.clear();
       open_block = OpenBlock::kNone;
     } else if (open_block == OpenBlock::kText) {
-      JsonObj ae;
-      ae["type"] = std::string{"text_end"};
-      ae["contentIndex"] = static_cast<double>(content_index);
-      ae["content"] = current_text;
-      EmitMessageUpdate(out, std::move(ae), usage);
+      EmitMessageUpdate(out,
+                        wire::TextEndEventWire{
+                            .contentIndex = content_index,
+                            .content = current_text,
+                        },
+                        usage);
       current_text.clear();
       open_block = OpenBlock::kNone;
     }
   }
 
-  void EmitTurnEnd(std::vector<std::string>& out, glz::generic message,
-                   JsonArr tool_results) {
-    JsonObj ev;
-    ev["type"] = std::string{"turn_end"};
-    ev["message"] = std::move(message);
-    ev["toolResults"] = tool_results;
-    Emit(out, ev);
+  void EmitTurnEnd(std::vector<std::string>& out,
+                   wire::AgentMessageWire message,
+                   std::vector<wire::ToolResultMessageWire> tool_results) {
+    Emit(out, wire::TurnEndEventWire{
+                  .message = std::move(message),
+                  .toolResults = std::move(tool_results),
+              });
     turn_open = false;
     pending_assistant.reset();
     expected_tool_calls = 0;
     pending_tool_results.clear();
+  }
+
+  void HandleAssistantRecord(
+      const pike::session::AssistantTurnRecord& assistant,
+      std::vector<std::string>& out) {
+    if (in_retry && assistant.stop_reason != "error" &&
+        assistant.stop_reason != "aborted") {
+      Emit(out, wire::AutoRetryEndEventWire{
+                    .success = true,
+                    .attempt = retry_attempt,
+                });
+      in_retry = false;
+    }
+
+    EnsureAssistantStarted(out);
+    CloseOpenBlock(out, assistant.usage);
+
+    for (const pike::session::ToolCallRecord& tc : assistant.tool_calls) {
+      ++content_index;
+      EmitMessageUpdate(out,
+                        wire::ToolCallStartEventWire{
+                            .contentIndex = content_index,
+                            .id = tc.id,
+                            .toolName = tc.name,
+                        },
+                        assistant.usage);
+      EmitMessageUpdate(out,
+                        wire::ToolCallEndEventWire{
+                            .contentIndex = content_index,
+                            .toolCall = MakeToolCallBlockWire(tc),
+                        },
+                        assistant.usage);
+    }
+
+    wire::AgentMessageWire msg = MakeAssistantMessageWire(assistant, base);
+    if (run_active) {
+      run_messages.push_back(msg);
+    }
+    Emit(out, wire::MessageEndEventWire{.message = msg});
+
+    assistant_started = false;
+    open_block = OpenBlock::kNone;
+    content_index = -1;
+    current_thinking.clear();
+    current_text.clear();
+
+    if (assistant.tool_calls.empty()) {
+      EmitTurnEnd(out, std::move(msg), {});
+    } else {
+      pending_assistant = std::move(msg);
+      expected_tool_calls = assistant.tool_calls.size();
+      pending_tool_results.clear();
+    }
   }
 
   void HandleRecordAppended(const pike::session::RecordAppended& payload,
@@ -667,105 +663,33 @@ struct JsonEventProjector::Impl {
       if (run_active) {
         EnsureTurnOpen(out);
       }
-      glz::generic msg = MakeUserMessageJson(*user);
+      wire::AgentMessageWire msg = MakeUserMessageWire(*user);
       if (run_active) {
         run_messages.push_back(msg);
       }
-      JsonObj start;
-      start["type"] = std::string{"message_start"};
-      start["message"] = msg;
-      Emit(out, start);
-      JsonObj end;
-      end["type"] = std::string{"message_end"};
-      end["message"] = std::move(msg);
-      Emit(out, end);
+      EmitMessageStartEnd(out, std::move(msg));
       return;
     }
 
     if (const auto* assistant =
             std::get_if<pike::session::AssistantTurnRecord>(&payload.record)) {
-      if (in_retry && assistant->stop_reason != "error" &&
-          assistant->stop_reason != "aborted") {
-        JsonObj re;
-        re["type"] = std::string{"auto_retry_end"};
-        re["success"] = true;
-        re["attempt"] = static_cast<double>(retry_attempt);
-        Emit(out, re);
-        in_retry = false;
-      }
-
-      EnsureAssistantStarted(out);
-      CloseOpenBlock(out, assistant->usage);
-
-      for (const pike::session::ToolCallRecord& tc : assistant->tool_calls) {
-        ++content_index;
-        JsonObj start_ae;
-        start_ae["type"] = std::string{"toolcall_start"};
-        start_ae["contentIndex"] = static_cast<double>(content_index);
-        start_ae["id"] = tc.id;
-        start_ae["toolName"] = tc.name;
-        EmitMessageUpdate(out, std::move(start_ae), assistant->usage);
-
-        JsonObj tc_obj;
-        tc_obj["type"] = std::string{"toolCall"};
-        tc_obj["id"] = tc.id;
-        tc_obj["name"] = tc.name;
-        tc_obj["arguments"] = ParseJsonOrObject(tc.arguments);
-
-        JsonObj end_ae;
-        end_ae["type"] = std::string{"toolcall_end"};
-        end_ae["contentIndex"] = static_cast<double>(content_index);
-        end_ae["toolCall"] = tc_obj;
-        EmitMessageUpdate(out, std::move(end_ae), assistant->usage);
-      }
-
-      glz::generic msg = MakeAssistantMessageJson(*assistant, base);
-      if (run_active) {
-        run_messages.push_back(msg);
-      }
-      JsonObj end_ev;
-      end_ev["type"] = std::string{"message_end"};
-      end_ev["message"] = msg;
-      Emit(out, end_ev);
-
-      assistant_started = false;
-      open_block = OpenBlock::kNone;
-      content_index = -1;
-      current_thinking.clear();
-      current_text.clear();
-
-      if (assistant->tool_calls.empty()) {
-        EmitTurnEnd(out, std::move(msg), JsonArr{});
-      } else {
-        pending_assistant = std::move(msg);
-        expected_tool_calls = assistant->tool_calls.size();
-        pending_tool_results.clear();
-      }
+      HandleAssistantRecord(*assistant, out);
       return;
     }
 
     if (const auto* bash =
             std::get_if<pike::session::UserBashRecord>(&payload.record)) {
-      glz::generic msg = MakeBashMessageJson(*bash);
-      JsonObj start;
-      start["type"] = std::string{"message_start"};
-      start["message"] = msg;
-      Emit(out, start);
-      JsonObj end;
-      end["type"] = std::string{"message_end"};
-      end["message"] = std::move(msg);
-      Emit(out, end);
+      EmitMessageStartEnd(out, MakeBashMessageWire(*bash));
       return;
     }
 
     if (const auto* info =
             std::get_if<pike::session::SessionInfoRecord>(&payload.record)) {
-      JsonObj ev;
-      ev["type"] = std::string{"session_info_changed"};
+      wire::SessionInfoChangedEventWire ev;
       if (info->name.has_value() && !info->name->empty()) {
-        ev["name"] = *info->name;
+        ev.name = *info->name;
       } else {
-        ev["name"] = nullptr;
+        ev.name = nullptr;
       }
       Emit(out, ev);
       return;
@@ -773,38 +697,21 @@ struct JsonEventProjector::Impl {
 
     if (const auto* tc = std::get_if<pike::session::ThinkingLevelChangeRecord>(
             &payload.record)) {
-      JsonObj ev;
-      ev["type"] = std::string{"thinking_level_changed"};
-      ev["level"] = tc->thinking_level;
-      Emit(out, ev);
+      Emit(out, wire::ThinkingLevelChangedEventWire{
+                    .level = tc->thinking_level,
+                });
       return;
     }
 
     if (const auto* bs =
             std::get_if<pike::session::BranchSummaryRecord>(&payload.record)) {
-      glz::generic msg = MakeBranchSummaryMessageJson(*bs);
-      JsonObj start;
-      start["type"] = std::string{"message_start"};
-      start["message"] = msg;
-      Emit(out, start);
-      JsonObj end;
-      end["type"] = std::string{"message_end"};
-      end["message"] = std::move(msg);
-      Emit(out, end);
+      EmitMessageStartEnd(out, MakeBranchSummaryMessageWire(*bs));
       return;
     }
 
     if (const auto* cm =
             std::get_if<pike::session::CustomMessageRecord>(&payload.record)) {
-      glz::generic msg = MakeCustomMessageJson(*cm);
-      JsonObj start;
-      start["type"] = std::string{"message_start"};
-      start["message"] = msg;
-      Emit(out, start);
-      JsonObj end;
-      end["type"] = std::string{"message_end"};
-      end["message"] = std::move(msg);
-      Emit(out, end);
+      EmitMessageStartEnd(out, MakeCustomMessageWire(*cm));
     }
   }
 
@@ -824,27 +731,20 @@ struct JsonEventProjector::Impl {
     in_retry = false;
     retry_attempt = 0;
 
-    JsonObj ev;
-    ev["type"] = std::string{"agent_start"};
-    Emit(out, ev);
+    Emit(out, wire::AgentStartEventWire{});
   }
 
   void HandleQueuedPromptsChanged(
       const pike::session::QueuedPromptsChanged& payload,
       std::vector<std::string>& out) {
-    JsonArr steering;
-    JsonArr follow_up;
+    wire::QueueUpdateEventWire ev;
     for (const pike::session::QueuedPrompt& qp : payload.prompts) {
       if (qp.delivery == pike::session::PromptDelivery::kSteer) {
-        steering.push_back(qp.text);
+        ev.steering.push_back(qp.text);
       } else {
-        follow_up.push_back(qp.text);
+        ev.followUp.push_back(qp.text);
       }
     }
-    JsonObj ev;
-    ev["type"] = std::string{"queue_update"};
-    ev["steering"] = steering;
-    ev["followUp"] = follow_up;
     Emit(out, ev);
   }
 
@@ -856,17 +756,14 @@ struct JsonEventProjector::Impl {
       CloseOpenBlock(out);
       open_block = OpenBlock::kThinking;
       ++content_index;
-      JsonObj start_ae;
-      start_ae["type"] = std::string{"thinking_start"};
-      start_ae["contentIndex"] = static_cast<double>(content_index);
-      EmitMessageUpdate(out, std::move(start_ae));
+      EmitMessageUpdate(
+          out, wire::ThinkingStartEventWire{.contentIndex = content_index});
     }
     current_thinking += payload.text;
-    JsonObj delta_ae;
-    delta_ae["type"] = std::string{"thinking_delta"};
-    delta_ae["contentIndex"] = static_cast<double>(content_index);
-    delta_ae["delta"] = payload.text;
-    EmitMessageUpdate(out, std::move(delta_ae));
+    EmitMessageUpdate(out, wire::ThinkingDeltaEventWire{
+                               .contentIndex = content_index,
+                               .delta = payload.text,
+                           });
   }
 
   void HandleTextDelta(const pike::session::AssistantTextDelta& payload,
@@ -876,17 +773,14 @@ struct JsonEventProjector::Impl {
       CloseOpenBlock(out);
       open_block = OpenBlock::kText;
       ++content_index;
-      JsonObj start_ae;
-      start_ae["type"] = std::string{"text_start"};
-      start_ae["contentIndex"] = static_cast<double>(content_index);
-      EmitMessageUpdate(out, std::move(start_ae));
+      EmitMessageUpdate(
+          out, wire::TextStartEventWire{.contentIndex = content_index});
     }
     current_text += payload.text;
-    JsonObj delta_ae;
-    delta_ae["type"] = std::string{"text_delta"};
-    delta_ae["contentIndex"] = static_cast<double>(content_index);
-    delta_ae["delta"] = payload.text;
-    EmitMessageUpdate(out, std::move(delta_ae));
+    EmitMessageUpdate(out, wire::TextDeltaEventWire{
+                               .contentIndex = content_index,
+                               .delta = payload.text,
+                           });
   }
 
   void HandleToolStarted(const pike::session::ToolStarted& payload,
@@ -895,36 +789,31 @@ struct JsonEventProjector::Impl {
         .tool_name = payload.tool.tool_name,
         .args_json = payload.tool.arguments_json,
     };
-    JsonObj ev;
-    ev["type"] = std::string{"tool_execution_start"};
-    ev["toolCallId"] = payload.tool.tool_call_id;
-    ev["toolName"] = payload.tool.tool_name;
-    ev["args"] = ParseJsonOrObject(payload.tool.arguments_json);
-    Emit(out, ev);
+    Emit(out,
+         wire::ToolExecutionStartEventWire{
+             .toolCallId = payload.tool.tool_call_id,
+             .toolName = payload.tool.tool_name,
+             .args = NormalizeDynamicJsonOrObject(payload.tool.arguments_json),
+         });
   }
 
   void HandleToolOutputDelta(const pike::session::ToolOutputDelta& payload,
                              std::vector<std::string>& out) {
     const auto it = active_tools.find(payload.tool_call_id);
-    JsonObj partial;
-    JsonArr content;
-    JsonObj text;
-    text["type"] = std::string{"text"};
-    text["text"] = payload.text;
-    content.push_back(std::move(text));
-    partial["content"] = content;
-    partial["details"] = JsonObj{};
-
-    JsonObj ev;
-    ev["type"] = std::string{"tool_execution_update"};
-    ev["toolCallId"] = payload.tool_call_id;
-    ev["toolName"] =
-        it != active_tools.end() ? it->second.tool_name : std::string{};
-    ev["args"] = it != active_tools.end()
-                     ? ParseJsonOrObject(it->second.args_json)
-                     : glz::generic(JsonObj{});
-    ev["partialResult"] = partial;
-    Emit(out, ev);
+    Emit(out,
+         wire::ToolExecutionUpdateEventWire{
+             .toolCallId = payload.tool_call_id,
+             .toolName = it != active_tools.end() ? it->second.tool_name
+                                                  : std::string{},
+             .args = it != active_tools.end()
+                         ? NormalizeDynamicJsonOrObject(it->second.args_json)
+                         : glz::raw_json{"{}"},
+             .partialResult =
+                 wire::ToolExecutionPayloadWire{
+                     .content = {wire::TextContentWire{.text = payload.text}},
+                     .details = glz::raw_json{"{}"},
+                 },
+         });
   }
 
   void HandleToolCompleted(const pike::session::ToolCompleted& payload,
@@ -935,30 +824,24 @@ struct JsonEventProjector::Impl {
     if (tool == nullptr) {
       return;
     }
-    JsonObj result_obj;
-    result_obj["content"] = MakeToolResultContentJson(*tool);
-    result_obj["details"] = ParseJsonOrObject(tool->details_json);
 
-    JsonObj end_ev;
-    end_ev["type"] = std::string{"tool_execution_end"};
-    end_ev["toolCallId"] = tool->tool_call_id;
-    end_ev["toolName"] = tool->tool_name;
-    end_ev["result"] = result_obj;
-    end_ev["isError"] = !tool->success;
-    Emit(out, end_ev);
+    Emit(out, wire::ToolExecutionEndEventWire{
+                  .toolCallId = tool->tool_call_id,
+                  .toolName = tool->tool_name,
+                  .result =
+                      wire::ToolExecutionPayloadWire{
+                          .content = MakeToolResultContentWire(*tool),
+                          .details =
+                              NormalizeDynamicJsonOrObject(tool->details_json),
+                      },
+                  .isError = !tool->success,
+              });
 
-    glz::generic tr_msg = MakeToolResultMessageJson(*tool);
+    wire::ToolResultMessageWire tr_msg = MakeToolResultMessageWire(*tool);
     if (run_active) {
-      run_messages.push_back(tr_msg);
+      run_messages.emplace_back(tr_msg);
     }
-    JsonObj msg_start;
-    msg_start["type"] = std::string{"message_start"};
-    msg_start["message"] = tr_msg;
-    Emit(out, msg_start);
-    JsonObj msg_end;
-    msg_end["type"] = std::string{"message_end"};
-    msg_end["message"] = tr_msg;
-    Emit(out, msg_end);
+    EmitMessageStartEnd(out, tr_msg);
 
     if (pending_assistant.has_value()) {
       pending_tool_results.push_back(std::move(tr_msg));
@@ -974,47 +857,36 @@ struct JsonEventProjector::Impl {
       std::vector<std::string>& out) {
     in_retry = true;
     retry_attempt = payload.attempt;
-    JsonObj ev;
-    ev["type"] = std::string{"auto_retry_start"};
-    ev["attempt"] = static_cast<double>(payload.attempt);
-    ev["maxAttempts"] = static_cast<double>(payload.budget);
-    ev["delayMs"] = static_cast<double>(payload.delay_ms);
-    ev["errorMessage"] = payload.error_code;
-    Emit(out, ev);
+    Emit(out, wire::AutoRetryStartEventWire{
+                  .attempt = payload.attempt,
+                  .maxAttempts = payload.budget,
+                  .delayMs = payload.delay_ms,
+                  .errorMessage = payload.error_code,
+              });
   }
 
   void HandleCompactionStarted(const pike::session::CompactionStarted& payload,
                                std::vector<std::string>& out) {
-    JsonObj ev;
-    ev["type"] = std::string{"compaction_start"};
-    ev["reason"] =
-        payload.reason.empty() ? std::string{"overflow"} : payload.reason;
-    Emit(out, ev);
+    Emit(out, wire::CompactionStartEventWire{
+                  .reason = payload.reason.empty() ? std::string{"overflow"}
+                                                   : payload.reason,
+              });
   }
 
   void HandleCompactionFinished(
       const pike::session::CompactionFinished& payload,
       std::vector<std::string>& out) {
-    JsonObj ev;
-    ev["type"] = std::string{"compaction_end"};
-    ev["reason"] =
-        payload.reason.empty() ? std::string{"manual"} : payload.reason;
+    wire::CompactionEndEventWire ev;
+    ev.reason = payload.reason.empty() ? std::string{"manual"} : payload.reason;
     if (payload.success) {
-      JsonObj res;
-      res["summary"] = payload.summary;
-      res["firstKeptEntryId"] = payload.first_kept_record_id;
-      res["tokensBefore"] = static_cast<double>(payload.tokens_before);
-      if (payload.usage.has_value()) {
-        res["usage"] = MakeUsageJson(payload.usage);
-      }
-      ev["result"] = res;
+      ev.result = BuildCompactionResultWire(payload);
     } else {
-      ev["result"] = nullptr;
+      ev.result = nullptr;
     }
-    ev["aborted"] = payload.aborted;
-    ev["willRetry"] = payload.will_retry;
+    ev.aborted = payload.aborted;
+    ev.willRetry = payload.will_retry;
     if (!payload.error_message.empty()) {
-      ev["errorMessage"] = payload.error_message;
+      ev.errorMessage = payload.error_message;
     }
     Emit(out, ev);
   }
@@ -1023,23 +895,21 @@ struct JsonEventProjector::Impl {
       const pike::session::SessionSettingsChanged& payload,
       std::vector<std::string>& out) {
     if (payload.thinking_level.has_value()) {
-      JsonObj ev;
-      ev["type"] = std::string{"thinking_level_changed"};
-      ev["level"] = *payload.thinking_level;
-      Emit(out, ev);
+      Emit(out, wire::ThinkingLevelChangedEventWire{
+                    .level = *payload.thinking_level,
+                });
     }
   }
 
   void HandleRunFinished(const pike::session::RunFinished& payload,
                          std::vector<std::string>& out) {
     if (in_retry) {
-      JsonObj re;
-      re["type"] = std::string{"auto_retry_end"};
-      re["success"] = payload.outcome == pike::session::RunOutcome::kCompleted;
-      re["attempt"] = static_cast<double>(retry_attempt);
+      wire::AutoRetryEndEventWire re;
+      re.success = payload.outcome == pike::session::RunOutcome::kCompleted;
+      re.attempt = retry_attempt;
       if (payload.outcome != pike::session::RunOutcome::kCompleted &&
           !payload.error_message.empty()) {
-        re["finalError"] = payload.error_message;
+        re.finalError = payload.error_message;
       }
       Emit(out, re);
       in_retry = false;
@@ -1048,17 +918,15 @@ struct JsonEventProjector::Impl {
       EmitTurnEnd(out, std::move(*pending_assistant),
                   std::move(pending_tool_results));
     }
-    JsonObj end_ev;
-    end_ev["type"] = std::string{"agent_end"};
-    end_ev["messages"] = run_messages;
-    end_ev["willRetry"] = false;
-    Emit(out, end_ev);
 
-    JsonObj settled_ev;
-    settled_ev["type"] = std::string{"agent_settled"};
-    settled_ev["aborted"] =
-        payload.outcome == pike::session::RunOutcome::kAborted;
-    Emit(out, settled_ev);
+    Emit(out, wire::AgentEndEventWire{
+                  .messages = run_messages,
+                  .willRetry = false,
+              });
+    Emit(out,
+         wire::AgentSettledEventWire{
+             .aborted = payload.outcome == pike::session::RunOutcome::kAborted,
+         });
 
     run_active = false;
     turn_open = false;

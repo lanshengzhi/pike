@@ -1,6 +1,7 @@
 #include "RpcSessionDriver.hpp"
 
 #include "JsonProjection.hpp"
+#include "JsonRpcWire.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
@@ -26,57 +27,38 @@
 namespace pike::cli {
 namespace {
 
-using JsonObj = glz::generic::object_t;
-using JsonArr = glz::generic::array_t;
+constexpr glz::opts kCommandReadOpts{.error_on_unknown_keys = false};
 
-std::string DumpJson(const glz::generic& value) {
-  auto dumped = value.dump();
-  return dumped.has_value() ? std::move(*dumped) : std::string{"{}"};
-}
-
-std::optional<std::string> GetOptionalString(const JsonObj& obj,
-                                             std::string_view key) {
-  const auto it = obj.find(std::string{key});
-  if (it == obj.end() || !it->second.is_string()) {
-    return std::nullopt;
+template <typename WireT>
+Result<WireT> ParseCommandWire(std::string_view line) {
+  WireT cmd{};
+  if (const auto ec = glz::read<kCommandReadOpts>(cmd, line); ec) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Invalid command payload: " + glz::format_error(ec, line));
   }
-  return it->second.get<std::string>();
+  return cmd;
 }
 
-std::optional<bool> GetOptionalBool(const JsonObj& obj, std::string_view key) {
-  const auto it = obj.find(std::string{key});
-  if (it == obj.end() || !it->second.is_boolean()) {
-    return std::nullopt;
-  }
-  return it->second.get<bool>();
-}
-
-Result<std::vector<pike::ai::ImageBlock>> ParseOptionalImages(
-    const JsonObj& obj) {
+Result<std::vector<pike::ai::ImageBlock>> ConvertOptionalImages(
+    const std::optional<std::vector<wire::RpcImageInputWire>>& raw_images) {
   std::vector<pike::ai::ImageBlock> images;
-  const auto it = obj.find("images");
-  if (it == obj.end() || it->second.is_null()) {
+  if (!raw_images.has_value()) {
     return images;
   }
-  if (!it->second.is_array()) {
-    return Fail(ErrorCode::kInvalidArgument, "`images` must be an array");
-  }
-  for (const glz::generic& elem : it->second.get_array()) {
-    if (!elem.is_object()) {
+  images.reserve(raw_images->size());
+  for (const wire::RpcImageInputWire& img : *raw_images) {
+    if (img.type.has_value() && *img.type != "image") {
       return Fail(ErrorCode::kInvalidArgument,
-                  "each image attachment must be an object");
+                  "image attachment `type` must be \"image\"");
     }
-    const auto& img_obj = elem.get_object();
-    const auto data = GetOptionalString(img_obj, "data");
-    const auto mime = GetOptionalString(img_obj, "mimeType");
-    if (!data.has_value() || data->empty() || !mime.has_value() ||
-        mime->empty()) {
+    if (!img.data.has_value() || img.data->empty() ||
+        !img.mimeType.has_value() || img.mimeType->empty()) {
       return Fail(ErrorCode::kInvalidArgument,
                   "image attachment requires non-empty `data` and `mimeType`");
     }
     images.push_back(pike::ai::ImageBlock{
-        .data = *data,
-        .mime_type = *mime,
+        .data = *img.data,
+        .mime_type = *img.mimeType,
     });
   }
   return images;
@@ -102,44 +84,32 @@ std::optional<pike::config::QueueDeliveryMode> ParseQueueMode(
   return std::nullopt;
 }
 
-std::string MakeSuccessResponse(
-    const std::optional<std::string>& id, std::string_view command,
-    std::optional<glz::generic> data = std::nullopt) {
-  JsonObj resp;
-  if (id.has_value()) {
-    resp["id"] = *id;
-  }
-  resp["type"] = std::string{"response"};
-  resp["command"] = std::string{command};
-  resp["success"] = true;
-  if (data.has_value()) {
-    resp["data"] = std::move(*data);
-  }
-  return DumpJson(resp);
-}
-
-std::string MakeObjectResponse(const std::optional<std::string>& id,
-                               std::string_view command, JsonObj data) {
-  return MakeSuccessResponse(id, command, glz::generic(std::move(data)));
-}
-
-std::string MakeNullResponse(const std::optional<std::string>& id,
+std::string MakeVoidResponse(const std::optional<std::string>& id,
                              std::string_view command) {
-  return MakeSuccessResponse(id, command, glz::generic(nullptr));
+  return wire::WriteWireJson(wire::RpcVoidSuccessResponseWire{
+      .id = id,
+      .command = std::string{command},
+  });
+}
+
+template <typename DataT>
+std::string MakeDataResponse(const std::optional<std::string>& id,
+                             std::string_view command, DataT data) {
+  return wire::WriteWireJson(wire::RpcSuccessResponseWire<DataT>{
+      .id = id,
+      .command = std::string{command},
+      .data = std::move(data),
+  });
 }
 
 std::string MakeErrorResponse(const std::optional<std::string>& id,
                               std::string_view command,
                               std::string_view message) {
-  JsonObj resp;
-  if (id.has_value()) {
-    resp["id"] = *id;
-  }
-  resp["type"] = std::string{"response"};
-  resp["command"] = std::string{command};
-  resp["success"] = false;
-  resp["error"] = std::string{message};
-  return DumpJson(resp);
+  return wire::WriteWireJson(wire::RpcErrorResponseWire{
+      .id = id,
+      .command = std::string{command},
+      .error = std::string{message},
+  });
 }
 
 }  // namespace
@@ -162,6 +132,10 @@ struct RpcSessionDriver::Impl {
     *alive = false;
     active_model_refresh_op.Cancel();
   }
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
 
   void Emit(std::string_view line) const {
     if (emit_line) {
@@ -170,31 +144,26 @@ struct RpcSessionDriver::Impl {
   }
 
   void HandleLine(std::string_view line) {
-    glz::generic parsed{};
-    if (const auto ec = glz::read_json(parsed, line);
-        ec || !parsed.is_object()) {
-      const std::string detail = ec ? glz::format_error(ec, line)
-                                    : std::string{"expected JSON object"};
-      Emit(MakeErrorResponse(std::nullopt, "parse",
-                             "Failed to parse command: " + detail));
+    wire::RpcCommandEnvelopeWire env{};
+    if (const auto ec = glz::read<kCommandReadOpts>(env, line); ec) {
+      Emit(MakeErrorResponse(
+          std::nullopt, "parse",
+          "Failed to parse command: " + glz::format_error(ec, line)));
       return;
     }
 
-    const JsonObj& obj = parsed.get_object();
-    const std::optional<std::string> id = GetOptionalString(obj, "id");
-    const std::optional<std::string> type = GetOptionalString(obj, "type");
-    if (!type.has_value() || type->empty()) {
-      Emit(MakeErrorResponse(id, "parse",
+    if (!env.type.has_value() || env.type->empty()) {
+      Emit(MakeErrorResponse(env.id, "parse",
                              "Failed to parse command: missing `type` field"));
       return;
     }
 
     // Ignore extension_ui_response cleanly (no in-process TS extensions).
-    if (*type == "extension_ui_response") {
+    if (*env.type == "extension_ui_response") {
       return;
     }
 
-    DispatchCommand(id, *type, obj);
+    DispatchCommand(env.id, *env.type, line);
   }
 
   std::optional<pike::ai::ModelInfo> ResolveCurrentModelInfo(
@@ -242,9 +211,9 @@ struct RpcSessionDriver::Impl {
           pending_prompt_ack.has_value()) {
         PendingRpc ack = std::move(*pending_prompt_ack);
         pending_prompt_ack.reset();
-        JsonObj data;
-        data["disposition"] = std::string{"started"};
-        Emit(MakeObjectResponse(ack.id, ack.command, std::move(data)));
+        Emit(MakeDataResponse(
+            ack.id, ack.command,
+            wire::RpcDispositionDataWire{.disposition = "started"}));
       }
     }
 
@@ -264,8 +233,7 @@ struct RpcSessionDriver::Impl {
           bash != nullptr && pending_bash.has_value()) {
         PendingRpc req = std::move(*pending_bash);
         pending_bash.reset();
-        Emit(MakeSuccessResponse(req.id, req.command,
-                                 BuildBashResultJson(*bash)));
+        Emit(MakeDataResponse(req.id, req.command, BuildBashResultWire(*bash)));
       }
     } else if (const auto* compact =
                    std::get_if<pike::session::CompactionFinished>(
@@ -274,8 +242,8 @@ struct RpcSessionDriver::Impl {
         PendingRpc req = std::move(*pending_compact);
         pending_compact.reset();
         if (compact->success) {
-          Emit(MakeSuccessResponse(req.id, req.command,
-                                   BuildCompactionResultJson(*compact)));
+          Emit(MakeDataResponse(req.id, req.command,
+                                BuildCompactionResultWire(*compact)));
         } else {
           const std::string err =
               compact->error_message.empty()
@@ -296,18 +264,17 @@ struct RpcSessionDriver::Impl {
       Emit(MakeErrorResponse(id, cmd_name, st.error().message));
       return;
     }
-    Emit(MakeSuccessResponse(id, cmd_name));
+    Emit(MakeVoidResponse(id, cmd_name));
   }
 
   void HandleClearQueue(const std::optional<std::string>& id) {
     const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
-    JsonArr steering;
-    JsonArr follow_up;
+    wire::RpcClearQueueDataWire data;
     for (const pike::session::QueuedPrompt& qp : snap.queued_prompts) {
       if (qp.delivery == pike::session::PromptDelivery::kSteer) {
-        steering.push_back(qp.text);
+        data.steering.push_back(qp.text);
       } else {
-        follow_up.push_back(qp.text);
+        data.followUp.push_back(qp.text);
       }
     }
     auto st = runtime.Session().Submit(
@@ -316,60 +283,66 @@ struct RpcSessionDriver::Impl {
       Emit(MakeErrorResponse(id, "clear_queue", st.error().message));
       return;
     }
-    JsonObj data;
-    data["steering"] = steering;
-    data["followUp"] = follow_up;
-    Emit(MakeObjectResponse(id, "clear_queue", std::move(data)));
+    Emit(MakeDataResponse(id, "clear_queue", std::move(data)));
   }
 
   bool TryDispatchQueryCommand(const std::optional<std::string>& id,
-                               const std::string& type, const JsonObj& obj) {
+                               const std::string& type, std::string_view line) {
     if (type == "get_state") {
       HandleGetState(id);
       return true;
     }
     if (type == "get_messages") {
       const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
-      JsonObj data;
-      data["messages"] = BuildBranchMessagesJson(snap);
-      Emit(MakeObjectResponse(id, "get_messages", std::move(data)));
+      Emit(MakeDataResponse(id, "get_messages",
+                            wire::RpcMessagesDataWire{
+                                .messages = BuildBranchMessagesWire(snap),
+                            }));
       return true;
     }
     if (type == "get_last_assistant_text") {
       const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
       const auto text = pike::session::ExtractLastAssistantText(snap);
-      JsonObj data;
+      wire::RpcLastAssistantTextDataWire data;
       if (text.has_value()) {
-        data["text"] = *text;
+        data.text = *text;
       } else {
-        data["text"] = nullptr;
+        data.text = nullptr;
       }
-      Emit(MakeObjectResponse(id, "get_last_assistant_text", std::move(data)));
+      Emit(MakeDataResponse(id, "get_last_assistant_text", std::move(data)));
       return true;
     }
     if (type == "get_session_stats") {
       const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
       const auto model_info = ResolveCurrentModelInfo(snap);
-      Emit(MakeSuccessResponse(id, "get_session_stats",
-                               BuildSessionStatsJson(snap, model_info)));
+      Emit(MakeDataResponse(id, "get_session_stats",
+                            BuildSessionStatsWire(snap, model_info)));
       return true;
     }
     if (type == "get_commands") {
       const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
-      JsonObj data;
-      data["commands"] = BuildCommandsJson(snap);
-      Emit(MakeObjectResponse(id, "get_commands", std::move(data)));
+      Emit(MakeDataResponse(id, "get_commands",
+                            wire::RpcCommandsDataWire{
+                                .commands = BuildCommandsWire(snap),
+                            }));
       return true;
     }
     if (type == "get_fork_messages") {
       const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
-      JsonObj data;
-      data["messages"] = BuildForkMessagesJson(snap);
-      Emit(MakeObjectResponse(id, "get_fork_messages", std::move(data)));
+      Emit(MakeDataResponse(id, "get_fork_messages",
+                            wire::RpcForkMessagesDataWire{
+                                .messages = BuildForkMessagesWire(snap),
+                            }));
       return true;
     }
     if (type == "get_available_models") {
-      if (GetOptionalBool(obj, "refresh").value_or(false)) {
+      auto cmd = ParseCommandWire<wire::RpcGetAvailableModelsCommandWire>(line);
+      if (!cmd.has_value()) {
+        Emit(
+            MakeErrorResponse(id, "get_available_models", cmd.error().message));
+        return true;
+      }
+      if (cmd->refresh.value_or(false)) {
         HandleRefreshModels(id, "get_available_models");
       } else {
         HandleGetAvailableModels(id);
@@ -388,17 +361,18 @@ struct RpcSessionDriver::Impl {
   }
 
   bool TryDispatchSettingsCommand(const std::optional<std::string>& id,
-                                  const std::string& type, const JsonObj& obj) {
+                                  const std::string& type,
+                                  std::string_view line) {
     if (type == "set_model") {
-      HandleSetModel(id, obj);
+      HandleSetModel(id, line);
       return true;
     }
     if (type == "cycle_model") {
-      HandleCycleModel(id, obj);
+      HandleCycleModel(id, line);
       return true;
     }
     if (type == "set_thinking_level") {
-      HandleSetThinkingLevel(id, obj);
+      HandleSetThinkingLevel(id, line);
       return true;
     }
     if (type == "cycle_thinking_level") {
@@ -406,21 +380,29 @@ struct RpcSessionDriver::Impl {
       return true;
     }
     if (type == "set_auto_compaction") {
-      const auto enabled = GetOptionalBool(obj, "enabled");
-      if (!enabled.has_value()) {
+      auto cmd = ParseCommandWire<wire::RpcSetBoolEnabledCommandWire>(line);
+      if (!cmd.has_value()) {
+        Emit(MakeErrorResponse(id, "set_auto_compaction", cmd.error().message));
+        return true;
+      }
+      if (!cmd->enabled.has_value()) {
         Emit(MakeErrorResponse(id, "set_auto_compaction",
                                "Missing boolean `enabled` field"));
         return true;
       }
       SubmitSimpleCommand(id, "set_auto_compaction",
                           pike::session::SessionCommand{
-                              pike::session::SetAutoCompaction{*enabled}});
+                              pike::session::SetAutoCompaction{*cmd->enabled}});
       return true;
     }
     if (type == "set_steering_mode") {
-      const auto mode_str = GetOptionalString(obj, "mode");
+      auto cmd = ParseCommandWire<wire::RpcSetQueueModeCommandWire>(line);
+      if (!cmd.has_value()) {
+        Emit(MakeErrorResponse(id, "set_steering_mode", cmd.error().message));
+        return true;
+      }
       const auto parsed =
-          mode_str.has_value() ? ParseQueueMode(*mode_str) : std::nullopt;
+          cmd->mode.has_value() ? ParseQueueMode(*cmd->mode) : std::nullopt;
       if (!parsed.has_value()) {
         Emit(MakeErrorResponse(
             id, "set_steering_mode",
@@ -434,9 +416,13 @@ struct RpcSessionDriver::Impl {
       return true;
     }
     if (type == "set_follow_up_mode") {
-      const auto mode_str = GetOptionalString(obj, "mode");
+      auto cmd = ParseCommandWire<wire::RpcSetQueueModeCommandWire>(line);
+      if (!cmd.has_value()) {
+        Emit(MakeErrorResponse(id, "set_follow_up_mode", cmd.error().message));
+        return true;
+      }
       const auto parsed =
-          mode_str.has_value() ? ParseQueueMode(*mode_str) : std::nullopt;
+          cmd->mode.has_value() ? ParseQueueMode(*cmd->mode) : std::nullopt;
       if (!parsed.has_value()) {
         Emit(MakeErrorResponse(
             id, "set_follow_up_mode",
@@ -450,73 +436,90 @@ struct RpcSessionDriver::Impl {
       return true;
     }
     if (type == "set_auto_retry") {
-      const auto enabled = GetOptionalBool(obj, "enabled");
-      if (!enabled.has_value()) {
+      auto cmd = ParseCommandWire<wire::RpcSetBoolEnabledCommandWire>(line);
+      if (!cmd.has_value()) {
+        Emit(MakeErrorResponse(id, "set_auto_retry", cmd.error().message));
+        return true;
+      }
+      if (!cmd->enabled.has_value()) {
         Emit(MakeErrorResponse(id, "set_auto_retry",
                                "Missing boolean `enabled` field"));
         return true;
       }
-      SubmitSimpleCommand(
-          id, "set_auto_retry",
-          pike::session::SessionCommand{pike::session::SetAutoRetry{*enabled}});
+      SubmitSimpleCommand(id, "set_auto_retry",
+                          pike::session::SessionCommand{
+                              pike::session::SetAutoRetry{*cmd->enabled}});
       return true;
     }
     return false;
   }
 
   bool TryDispatchSessionCommand(const std::optional<std::string>& id,
-                                 const std::string& type, const JsonObj& obj) {
+                                 const std::string& type,
+                                 std::string_view line) {
     if (type == "new_session") {
-      const auto parent = GetOptionalString(obj, "parentSession");
+      auto cmd = ParseCommandWire<wire::RpcNewSessionCommandWire>(line);
+      if (!cmd.has_value()) {
+        Emit(MakeErrorResponse(id, "new_session", cmd.error().message));
+        return true;
+      }
       auto st = runtime.Session().Submit(
           pike::session::SessionCommand{pike::session::NewSession{
-              .parent_session = parent.value_or(std::string{}),
+              .parent_session = cmd->parentSession.value_or(std::string{}),
           }});
       if (!st.has_value()) {
         Emit(MakeErrorResponse(id, "new_session", st.error().message));
         return true;
       }
-      JsonObj data;
-      data["cancelled"] = false;
-      Emit(MakeObjectResponse(id, "new_session", std::move(data)));
+      Emit(MakeDataResponse(id, "new_session",
+                            wire::RpcCancelledDataWire{.cancelled = false}));
       return true;
     }
     if (type == "switch_session") {
-      const auto path = GetOptionalString(obj, "sessionPath");
-      if (!path.has_value() || path->empty()) {
+      auto cmd = ParseCommandWire<wire::RpcSwitchSessionCommandWire>(line);
+      if (!cmd.has_value()) {
+        Emit(MakeErrorResponse(id, "switch_session", cmd.error().message));
+        return true;
+      }
+      if (!cmd->sessionPath.has_value() || cmd->sessionPath->empty()) {
         Emit(MakeErrorResponse(id, "switch_session",
                                "Missing `sessionPath` field"));
         return true;
       }
-      auto st = runtime.Session().Submit(pike::session::SessionCommand{
-          pike::session::ResumeSession{.session_path_or_id = *path}});
+      auto st = runtime.Session().Submit(
+          pike::session::SessionCommand{pike::session::ResumeSession{
+              .session_path_or_id = *cmd->sessionPath}});
       if (!st.has_value()) {
         Emit(MakeErrorResponse(id, "switch_session", st.error().message));
         return true;
       }
-      JsonObj data;
-      data["cancelled"] = false;
-      Emit(MakeObjectResponse(id, "switch_session", std::move(data)));
+      Emit(MakeDataResponse(id, "switch_session",
+                            wire::RpcCancelledDataWire{.cancelled = false}));
       return true;
     }
     if (type == "fork") {
-      const auto entry_id = GetOptionalString(obj, "entryId");
-      if (!entry_id.has_value() || entry_id->empty()) {
+      auto cmd = ParseCommandWire<wire::RpcForkCommandWire>(line);
+      if (!cmd.has_value()) {
+        Emit(MakeErrorResponse(id, "fork", cmd.error().message));
+        return true;
+      }
+      if (!cmd->entryId.has_value() || cmd->entryId->empty()) {
         Emit(MakeErrorResponse(id, "fork", "Missing `entryId` field"));
         return true;
       }
       auto st = runtime.Session().Submit(
           pike::session::SessionCommand{pike::session::ForkSession{
-              .entry_id = *entry_id, .at_entry = false}});
+              .entry_id = *cmd->entryId, .at_entry = false}});
       if (!st.has_value()) {
         Emit(MakeErrorResponse(id, "fork", st.error().message));
         return true;
       }
       const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
-      JsonObj data;
-      data["text"] = snap.forked_editor_text;
-      data["cancelled"] = false;
-      Emit(MakeObjectResponse(id, "fork", std::move(data)));
+      Emit(MakeDataResponse(id, "fork",
+                            wire::RpcForkDataWire{
+                                .text = snap.forked_editor_text,
+                                .cancelled = false,
+                            }));
       return true;
     }
     if (type == "clone") {
@@ -526,15 +529,18 @@ struct RpcSessionDriver::Impl {
         Emit(MakeErrorResponse(id, "clone", st.error().message));
         return true;
       }
-      JsonObj data;
-      data["cancelled"] = false;
-      Emit(MakeObjectResponse(id, "clone", std::move(data)));
+      Emit(MakeDataResponse(id, "clone",
+                            wire::RpcCancelledDataWire{.cancelled = false}));
       return true;
     }
     if (type == "set_session_name") {
-      const auto raw_name = GetOptionalString(obj, "name");
+      auto cmd = ParseCommandWire<wire::RpcSetSessionNameCommandWire>(line);
+      if (!cmd.has_value()) {
+        Emit(MakeErrorResponse(id, "set_session_name", cmd.error().message));
+        return true;
+      }
       const std::string name =
-          raw_name.has_value() ? TrimWhitespace(*raw_name) : std::string{};
+          cmd->name.has_value() ? TrimWhitespace(*cmd->name) : std::string{};
       if (name.empty()) {
         Emit(MakeErrorResponse(id, "set_session_name",
                                "Session name cannot be empty"));
@@ -546,10 +552,14 @@ struct RpcSessionDriver::Impl {
       return true;
     }
     if (type == "export_html") {
-      const auto output_path = GetOptionalString(obj, "outputPath");
+      auto cmd = ParseCommandWire<wire::RpcExportHtmlCommandWire>(line);
+      if (!cmd.has_value()) {
+        Emit(MakeErrorResponse(id, "export_html", cmd.error().message));
+        return true;
+      }
       auto st = runtime.Session().Submit(
           pike::session::SessionCommand{pike::session::ExportSession{
-              .output_path = output_path.value_or(std::string{}),
+              .output_path = cmd->outputPath.value_or(std::string{}),
               .format = pike::session::SessionExportFormat::kHtml,
           }});
       if (!st.has_value()) {
@@ -557,28 +567,29 @@ struct RpcSessionDriver::Impl {
         return true;
       }
       const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
-      JsonObj data;
-      data["path"] = snap.last_export_path;
-      Emit(MakeObjectResponse(id, "export_html", std::move(data)));
+      Emit(MakeDataResponse(id, "export_html",
+                            wire::RpcExportHtmlDataWire{
+                                .path = snap.last_export_path,
+                            }));
       return true;
     }
     return false;
   }
 
   void DispatchCommand(const std::optional<std::string>& id,
-                       const std::string& type, const JsonObj& obj) {
+                       const std::string& type, std::string_view line) {
     if (type == "prompt") {
-      HandlePrompt(id, obj);
+      HandlePrompt(id, line);
       return;
     }
     if (type == "steer") {
       HandleQueuedInput(id, "steer", pike::session::PromptDelivery::kSteer,
-                        obj);
+                        line);
       return;
     }
     if (type == "follow_up") {
       HandleQueuedInput(id, "follow_up",
-                        pike::session::PromptDelivery::kFollowUp, obj);
+                        pike::session::PromptDelivery::kFollowUp, line);
       return;
     }
     if (type == "abort") {
@@ -592,7 +603,7 @@ struct RpcSessionDriver::Impl {
       return;
     }
     if (type == "bash") {
-      HandleBash(id, obj);
+      HandleBash(id, line);
       return;
     }
     if (type == "abort_bash") {
@@ -602,7 +613,7 @@ struct RpcSessionDriver::Impl {
       return;
     }
     if (type == "compact") {
-      HandleCompact(id, obj);
+      HandleCompact(id, line);
       return;
     }
     if (type == "abort_retry") {
@@ -611,22 +622,27 @@ struct RpcSessionDriver::Impl {
           pike::session::SessionCommand{pike::session::AbortRetry{}});
       return;
     }
-    if (TryDispatchQueryCommand(id, type, obj) ||
-        TryDispatchSettingsCommand(id, type, obj) ||
-        TryDispatchSessionCommand(id, type, obj)) {
+    if (TryDispatchQueryCommand(id, type, line) ||
+        TryDispatchSettingsCommand(id, type, line) ||
+        TryDispatchSessionCommand(id, type, line)) {
       return;
     }
 
     Emit(MakeErrorResponse(id, type, "Unknown command: " + type));
   }
 
-  void HandlePrompt(const std::optional<std::string>& id, const JsonObj& obj) {
-    const auto message = GetOptionalString(obj, "message");
-    if (!message.has_value()) {
+  void HandlePrompt(const std::optional<std::string>& id,
+                    std::string_view line) {
+    auto cmd = ParseCommandWire<wire::RpcPromptCommandWire>(line);
+    if (!cmd.has_value()) {
+      Emit(MakeErrorResponse(id, "prompt", cmd.error().message));
+      return;
+    }
+    if (!cmd->message.has_value()) {
       Emit(MakeErrorResponse(id, "prompt", "Missing string `message` field"));
       return;
     }
-    auto images = ParseOptionalImages(obj);
+    auto images = ConvertOptionalImages(cmd->images);
     if (!images.has_value()) {
       Emit(MakeErrorResponse(id, "prompt", images.error().message));
       return;
@@ -635,10 +651,9 @@ struct RpcSessionDriver::Impl {
     const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
     const bool is_streaming =
         snap.status == pike::session::SessionStatus::kRunning;
-    const auto behavior = GetOptionalString(obj, "streamingBehavior");
 
     if (is_streaming) {
-      if (!behavior.has_value()) {
+      if (!cmd->streamingBehavior.has_value()) {
         Emit(MakeErrorResponse(
             id, "prompt",
             "Agent is already processing. Specify streamingBehavior ('steer' "
@@ -647,9 +662,9 @@ struct RpcSessionDriver::Impl {
       }
       pike::session::PromptDelivery delivery =
           pike::session::PromptDelivery::kSteer;
-      if (*behavior == "steer") {
+      if (*cmd->streamingBehavior == "steer") {
         delivery = pike::session::PromptDelivery::kSteer;
-      } else if (*behavior == "followUp") {
+      } else if (*cmd->streamingBehavior == "followUp") {
         delivery = pike::session::PromptDelivery::kFollowUp;
       } else {
         Emit(MakeErrorResponse(
@@ -657,14 +672,15 @@ struct RpcSessionDriver::Impl {
             "Invalid streamingBehavior; expected \"steer\" or \"followUp\""));
         return;
       }
-      SubmitQueuedPrompt(id, "prompt", *message, std::move(*images), delivery);
+      SubmitQueuedPrompt(id, "prompt", std::move(*cmd->message),
+                         std::move(*images), delivery);
       return;
     }
 
     pending_prompt_ack = PendingRpc{.id = id, .command = "prompt"};
     auto st = runtime.Session().Submit(
         pike::session::SessionCommand{pike::session::SubmitPrompt{
-            .prompt = *message,
+            .prompt = std::move(*cmd->message),
             .images = std::move(*images),
             .delivery = pike::session::PromptDelivery::kSteer,
             .queue_only = false,
@@ -679,9 +695,9 @@ struct RpcSessionDriver::Impl {
     if (pending_prompt_ack.has_value()) {
       PendingRpc ack = std::move(*pending_prompt_ack);
       pending_prompt_ack.reset();
-      JsonObj data;
-      data["disposition"] = std::string{"started"};
-      Emit(MakeObjectResponse(ack.id, ack.command, std::move(data)));
+      Emit(MakeDataResponse(
+          ack.id, ack.command,
+          wire::RpcDispositionDataWire{.disposition = "started"}));
     }
   }
 
@@ -700,33 +716,41 @@ struct RpcSessionDriver::Impl {
       Emit(MakeErrorResponse(id, command_name, st.error().message));
       return;
     }
-    JsonObj data;
-    data["disposition"] = std::string{"queued"};
-    Emit(MakeObjectResponse(id, command_name, std::move(data)));
+    Emit(MakeDataResponse(
+        id, command_name,
+        wire::RpcDispositionDataWire{.disposition = "queued"}));
   }
 
   void HandleQueuedInput(const std::optional<std::string>& id,
                          std::string_view command_name,
                          pike::session::PromptDelivery delivery,
-                         const JsonObj& obj) {
-    const auto message = GetOptionalString(obj, "message");
-    if (!message.has_value()) {
+                         std::string_view line) {
+    auto cmd = ParseCommandWire<wire::RpcQueuedInputCommandWire>(line);
+    if (!cmd.has_value()) {
+      Emit(MakeErrorResponse(id, command_name, cmd.error().message));
+      return;
+    }
+    if (!cmd->message.has_value()) {
       Emit(MakeErrorResponse(id, command_name,
                              "Missing string `message` field"));
       return;
     }
-    auto images = ParseOptionalImages(obj);
+    auto images = ConvertOptionalImages(cmd->images);
     if (!images.has_value()) {
       Emit(MakeErrorResponse(id, command_name, images.error().message));
       return;
     }
-    SubmitQueuedPrompt(id, command_name, *message, std::move(*images),
-                       delivery);
+    SubmitQueuedPrompt(id, command_name, std::move(*cmd->message),
+                       std::move(*images), delivery);
   }
 
-  void HandleBash(const std::optional<std::string>& id, const JsonObj& obj) {
-    const auto command = GetOptionalString(obj, "command");
-    if (!command.has_value() || command->empty()) {
+  void HandleBash(const std::optional<std::string>& id, std::string_view line) {
+    auto cmd = ParseCommandWire<wire::RpcBashCommandWire>(line);
+    if (!cmd.has_value()) {
+      Emit(MakeErrorResponse(id, "bash", cmd.error().message));
+      return;
+    }
+    if (!cmd->command.has_value() || cmd->command->empty()) {
       Emit(MakeErrorResponse(id, "bash", "Missing non-empty `command` field"));
       return;
     }
@@ -735,13 +759,11 @@ struct RpcSessionDriver::Impl {
                              "a user bash command is already running"));
       return;
     }
-    const bool exclude_from_context =
-        GetOptionalBool(obj, "excludeFromContext").value_or(false);
     pending_bash = PendingRpc{.id = id, .command = "bash"};
     auto st = runtime.Session().Submit(
         pike::session::SessionCommand{pike::session::RunUserBash{
-            .command = *command,
-            .exclude_from_context = exclude_from_context,
+            .command = *cmd->command,
+            .exclude_from_context = cmd->excludeFromContext.value_or(false),
         }});
     if (!st.has_value()) {
       pending_bash.reset();
@@ -753,37 +775,38 @@ struct RpcSessionDriver::Impl {
     const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
     const auto model_info = ResolveCurrentModelInfo(snap);
 
-    JsonObj state;
+    wire::RpcSessionStateWire state;
     if (model_info.has_value()) {
-      state["model"] = BuildModelInfoJson(*model_info, runtime.ProviderName());
+      state.model = BuildModelInfoWire(*model_info, runtime.ProviderName());
     }
-    state["thinkingLevel"] = snap.thinking_level;
-    state["isStreaming"] =
-        snap.status == pike::session::SessionStatus::kRunning;
-    state["isCompacting"] =
+    state.thinkingLevel = snap.thinking_level;
+    state.isStreaming = snap.status == pike::session::SessionStatus::kRunning;
+    state.isCompacting =
         snap.recovery.phase == pike::session::RecoveryPhase::kCompacting;
-    state["steeringMode"] = snap.steering_mode;
-    state["followUpMode"] = snap.follow_up_mode;
+    state.steeringMode = snap.steering_mode;
+    state.followUpMode = snap.follow_up_mode;
     if (!snap.session_file.empty()) {
-      state["sessionFile"] = snap.session_file;
+      state.sessionFile = snap.session_file;
     }
-    state["sessionId"] = snap.session_id;
+    state.sessionId = snap.session_id;
     if (!snap.session_name.empty()) {
-      state["sessionName"] = snap.session_name;
+      state.sessionName = snap.session_name;
     }
-    state["autoCompactionEnabled"] = snap.auto_compaction_enabled;
-    state["messageCount"] = static_cast<double>(CountBranchMessages(snap));
-    state["pendingMessageCount"] =
-        static_cast<double>(snap.queued_prompts.size());
+    state.autoCompactionEnabled = snap.auto_compaction_enabled;
+    state.messageCount = CountBranchMessages(snap);
+    state.pendingMessageCount = snap.queued_prompts.size();
 
-    Emit(MakeObjectResponse(id, "get_state", std::move(state)));
+    Emit(MakeDataResponse(id, "get_state", std::move(state)));
   }
 
   void HandleSetModel(const std::optional<std::string>& id,
-                      const JsonObj& obj) {
-    const auto model_id = GetOptionalString(obj, "modelId");
-    const auto provider = GetOptionalString(obj, "provider");
-    if (!model_id.has_value() || model_id->empty()) {
+                      std::string_view line) {
+    auto cmd = ParseCommandWire<wire::RpcSetModelCommandWire>(line);
+    if (!cmd.has_value()) {
+      Emit(MakeErrorResponse(id, "set_model", cmd.error().message));
+      return;
+    }
+    if (!cmd->modelId.has_value() || cmd->modelId->empty()) {
       Emit(MakeErrorResponse(id, "set_model", "Missing `modelId` field"));
       return;
     }
@@ -791,16 +814,18 @@ struct RpcSessionDriver::Impl {
     if (!available.empty()) {
       const pike::ai::ModelInfo* found = nullptr;
       for (const pike::ai::ModelInfo& m : available) {
-        if (m.id == *model_id && (!provider.has_value() || provider->empty() ||
-                                  m.provider == *provider)) {
+        if (m.id == *cmd->modelId &&
+            (!cmd->provider.has_value() || cmd->provider->empty() ||
+             m.provider == *cmd->provider)) {
           found = &m;
           break;
         }
       }
       if (found == nullptr) {
-        const std::string ref = (provider.has_value() && !provider->empty())
-                                    ? (*provider + "/" + *model_id)
-                                    : *model_id;
+        const std::string ref =
+            (cmd->provider.has_value() && !cmd->provider->empty())
+                ? (*cmd->provider + "/" + *cmd->modelId)
+                : *cmd->modelId;
         Emit(MakeErrorResponse(id, "set_model", "Model not found: " + ref));
         return;
       }
@@ -809,29 +834,34 @@ struct RpcSessionDriver::Impl {
         Emit(MakeErrorResponse(id, "set_model", st.error().message));
         return;
       }
-      Emit(MakeSuccessResponse(
-          id, "set_model", BuildModelInfoJson(*found, runtime.ProviderName())));
+      Emit(MakeDataResponse(
+          id, "set_model", BuildModelInfoWire(*found, runtime.ProviderName())));
       return;
     }
 
     // Unmanaged mock adapter fallback.
-    auto st = runtime.SwitchModel(*model_id);
+    auto st = runtime.SwitchModel(*cmd->modelId);
     if (!st.has_value()) {
       Emit(MakeErrorResponse(id, "set_model", st.error().message));
       return;
     }
     const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
     const auto info = ResolveCurrentModelInfo(snap);
-    pike::ai::ModelInfo fallback =
-        info.value_or(pike::ai::ModelInfo{.id = *model_id, .name = *model_id});
-    Emit(MakeSuccessResponse(
-        id, "set_model", BuildModelInfoJson(fallback, runtime.ProviderName())));
+    pike::ai::ModelInfo fallback = info.value_or(
+        pike::ai::ModelInfo{.id = *cmd->modelId, .name = *cmd->modelId});
+    Emit(MakeDataResponse(
+        id, "set_model", BuildModelInfoWire(fallback, runtime.ProviderName())));
   }
 
   void HandleCycleModel(const std::optional<std::string>& id,
-                        const JsonObj& obj) {
-    const auto direction = GetOptionalString(obj, "direction");
-    const bool backward = direction.has_value() && *direction == "backward";
+                        std::string_view line) {
+    auto cmd = ParseCommandWire<wire::RpcCycleModelCommandWire>(line);
+    if (!cmd.has_value()) {
+      Emit(MakeErrorResponse(id, "cycle_model", cmd.error().message));
+      return;
+    }
+    const bool backward =
+        cmd->direction.has_value() && *cmd->direction == "backward";
 
     auto cycled = runtime.CycleModel(backward);
     if (!cycled.has_value()) {
@@ -839,37 +869,40 @@ struct RpcSessionDriver::Impl {
       return;
     }
     if (!cycled->has_value()) {
-      Emit(MakeNullResponse(id, "cycle_model"));
+      Emit(MakeDataResponse(
+          id, "cycle_model",
+          wire::Nullable<wire::RpcCycleModelDataWire>{nullptr}));
       return;
     }
     const pike::frontend::FrontendRuntime::ModelCycleResult& res = **cycled;
-    JsonObj data;
-    data["model"] = BuildModelInfoJson(res.model, runtime.ProviderName());
-    data["thinkingLevel"] =
-        std::string{pike::ai::ThinkingLevelName(res.thinking_level)};
-    data["isScoped"] = res.is_scoped;
-    Emit(MakeObjectResponse(id, "cycle_model", std::move(data)));
+    Emit(MakeDataResponse(
+        id, "cycle_model",
+        wire::Nullable<wire::RpcCycleModelDataWire>{wire::RpcCycleModelDataWire{
+            .model = BuildModelInfoWire(res.model, runtime.ProviderName()),
+            .thinkingLevel =
+                std::string{pike::ai::ThinkingLevelName(res.thinking_level)},
+            .isScoped = res.is_scoped,
+        }}));
   }
 
-  JsonObj BuildAvailableModelsData() const {
-    JsonArr models;
+  wire::RpcModelsDataWire BuildAvailableModelsData() const {
+    wire::RpcModelsDataWire data;
     if (!runtime.AvailableModels().empty()) {
+      data.models.reserve(runtime.AvailableModels().size());
       for (const pike::ai::ModelInfo& m : runtime.AvailableModels()) {
-        models.push_back(BuildModelInfoJson(m, runtime.ProviderName()));
+        data.models.push_back(BuildModelInfoWire(m, runtime.ProviderName()));
       }
     } else if (const auto cur =
                    ResolveCurrentModelInfo(runtime.Session().Snapshot());
                cur.has_value()) {
-      models.push_back(BuildModelInfoJson(*cur, runtime.ProviderName()));
+      data.models.push_back(BuildModelInfoWire(*cur, runtime.ProviderName()));
     }
-    JsonObj data;
-    data["models"] = std::move(models);
     return data;
   }
 
   void HandleGetAvailableModels(const std::optional<std::string>& id) {
-    Emit(MakeObjectResponse(id, "get_available_models",
-                            BuildAvailableModelsData()));
+    Emit(MakeDataResponse(id, "get_available_models",
+                          BuildAvailableModelsData()));
   }
 
   void HandleRefreshModels(const std::optional<std::string>& id,
@@ -893,16 +926,20 @@ struct RpcSessionDriver::Impl {
             Emit(MakeErrorResponse(req.id, req.command, res.error().message));
             return;
           }
-          Emit(MakeObjectResponse(req.id, req.command,
-                                  BuildAvailableModelsData()));
+          Emit(MakeDataResponse(req.id, req.command,
+                                BuildAvailableModelsData()));
         });
   }
 
   void HandleSetThinkingLevel(const std::optional<std::string>& id,
-                              const JsonObj& obj) {
-    const auto level_str = GetOptionalString(obj, "level");
-    const auto parsed = level_str.has_value()
-                            ? pike::ai::ParseThinkingLevel(*level_str)
+                              std::string_view line) {
+    auto cmd = ParseCommandWire<wire::RpcSetThinkingLevelCommandWire>(line);
+    if (!cmd.has_value()) {
+      Emit(MakeErrorResponse(id, "set_thinking_level", cmd.error().message));
+      return;
+    }
+    const auto parsed = cmd->level.has_value()
+                            ? pike::ai::ParseThinkingLevel(*cmd->level)
                             : std::nullopt;
     if (!parsed.has_value()) {
       Emit(MakeErrorResponse(
@@ -924,36 +961,44 @@ struct RpcSessionDriver::Impl {
       return;
     }
     if (!cycled->has_value()) {
-      Emit(MakeNullResponse(id, "cycle_thinking_level"));
+      Emit(MakeDataResponse(
+          id, "cycle_thinking_level",
+          wire::Nullable<wire::RpcCycleThinkingLevelDataWire>{nullptr}));
       return;
     }
-    JsonObj data;
-    data["level"] = std::string{pike::ai::ThinkingLevelName(**cycled)};
-    Emit(MakeObjectResponse(id, "cycle_thinking_level", std::move(data)));
+    Emit(MakeDataResponse(
+        id, "cycle_thinking_level",
+        wire::Nullable<wire::RpcCycleThinkingLevelDataWire>{
+            wire::RpcCycleThinkingLevelDataWire{
+                .level = std::string{pike::ai::ThinkingLevelName(**cycled)},
+            }}));
   }
 
   void HandleGetAvailableThinkingLevels(const std::optional<std::string>& id) {
-    JsonArr levels;
+    wire::RpcThinkingLevelsDataWire data;
     for (const pike::ai::ThinkingLevel lvl :
          runtime.AvailableThinkingLevels()) {
-      levels.push_back(std::string{pike::ai::ThinkingLevelName(lvl)});
+      data.levels.emplace_back(pike::ai::ThinkingLevelName(lvl));
     }
-    JsonObj data;
-    data["levels"] = levels;
-    Emit(MakeObjectResponse(id, "get_available_thinking_levels",
-                            std::move(data)));
+    Emit(
+        MakeDataResponse(id, "get_available_thinking_levels", std::move(data)));
   }
 
-  void HandleCompact(const std::optional<std::string>& id, const JsonObj& obj) {
+  void HandleCompact(const std::optional<std::string>& id,
+                     std::string_view line) {
+    auto cmd = ParseCommandWire<wire::RpcCompactCommandWire>(line);
+    if (!cmd.has_value()) {
+      Emit(MakeErrorResponse(id, "compact", cmd.error().message));
+      return;
+    }
     if (pending_compact.has_value()) {
       Emit(MakeErrorResponse(id, "compact", "compaction is already running"));
       return;
     }
-    const auto instructions = GetOptionalString(obj, "customInstructions");
     pending_compact = PendingRpc{.id = id, .command = "compact"};
     auto st = runtime.Session().Submit(
         pike::session::SessionCommand{pike::session::CompactSession{
-            .instructions = instructions.value_or(std::string{}),
+            .instructions = cmd->customInstructions.value_or(std::string{}),
         }});
     if (!st.has_value() && pending_compact.has_value()) {
       pending_compact.reset();
