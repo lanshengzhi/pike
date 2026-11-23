@@ -5,8 +5,10 @@
 #include "TempSessionDb.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
+#include "pike/session/RunOutcome.hpp"
 #include "ContextCompiler.hpp"
 #include "ConversationHistory.hpp"
+#include "JournalCodec.hpp"
 #include "JournalWriter.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
@@ -541,4 +543,323 @@ TEST_CASE("JournalWriter: lists sessions inside a read-only directory") {
   REQUIRE(listed.has_value());
   REQUIRE(listed->size() == 1);
   CHECK((*listed)[0].title == "read only session");
+}
+
+TEST_CASE(
+    "JournalCodec: stopReason wire encoding covers every PiStopReason pair "
+    "and empty aborted/error turns") {
+  struct Case {
+    pike::ai::FinishReason finish;
+    pike::session::RunOutcome outcome;
+    std::string expected_stop_reason;
+    std::string error_message;
+    bool empty_content;
+  };
+  const std::vector<Case> cases{
+      {pike::ai::FinishReason::kStop, pike::session::RunOutcome::kCompleted,
+       "stop", "", false},
+      {pike::ai::FinishReason::kLength, pike::session::RunOutcome::kCompleted,
+       "length", "", false},
+      {pike::ai::FinishReason::kToolCalls,
+       pike::session::RunOutcome::kCompleted, "toolUse", "", false},
+      {pike::ai::FinishReason::kContentFilter,
+       pike::session::RunOutcome::kCompleted, "error", "content filtered",
+       true},
+      {pike::ai::FinishReason::kStop, pike::session::RunOutcome::kError,
+       "error", "upstream 503", true},
+      {pike::ai::FinishReason::kStop, pike::session::RunOutcome::kAborted,
+       "aborted", "operator interrupt", true},
+      {pike::ai::FinishReason::kToolCalls, pike::session::RunOutcome::kAborted,
+       "aborted", "", true},
+  };
+
+  const pike::session::SessionHeader header{
+      .version = 3,
+      .id = "sess-stop-reasons",
+      .timestamp = "2026-02-01T00:00:00.000Z",
+      .cwd = "/tmp/stop",
+  };
+  std::string jsonl = pike::session::detail::SerializeHeaderLine(header) + "\n";
+  std::string parent_id;
+
+  for (std::size_t i = 0; i < cases.size(); ++i) {
+    const Case& c = cases[i];
+    const std::string stop_reason{
+        pike::session::PiStopReason(c.finish, c.outcome)};
+    CHECK(stop_reason == c.expected_stop_reason);
+
+    AssistantTurnRecord rec{
+        .text = c.empty_content ? "" : ("turn-" + std::to_string(i)),
+        .api = "openai-completions",
+        .provider = "magpie",
+        .model = "test-model",
+        .usage = pike::ai::TokenUsage{.cost = pike::ai::TokenCost{}},
+        .stop_reason = stop_reason,
+        .error_message = c.error_message,
+        .timestamp_ms = 1770000000000 + static_cast<std::int64_t>(i),
+    };
+    if (c.expected_stop_reason == "toolUse") {
+      rec.tool_calls.push_back(ToolCallRecord{
+          .id = "tc-1",
+          .name = "read",
+          .arguments = R"({"path":"README.md"})",
+          .thought_signature = "tsig-ns",
+          .tool_namespace = "fs_tools",
+      });
+    }
+
+    const std::string id = "r" + std::to_string(i);
+    const std::string line = pike::session::detail::SerializeEntryLine(
+        id, parent_id, "2026-02-01T00:00:01.000Z", rec);
+
+    // Verify wire JSON directly against pi v1.6.0 contract.
+    glz::generic doc{};
+    REQUIRE(!glz::read_json(doc, line));
+    CHECK(doc["type"].get_string() == "message");
+    CHECK(doc["message"]["role"].get_string() == "assistant");
+    CHECK(doc["message"]["stopReason"].get_string() == c.expected_stop_reason);
+    CHECK(doc["message"]["content"].is_array());
+    if (c.empty_content) {
+      CHECK(doc["message"]["content"].get_array().empty());
+    }
+    if (c.error_message.empty()) {
+      CHECK(!doc["message"].get_object().contains("errorMessage"));
+    } else {
+      CHECK(doc["message"]["errorMessage"].get_string() == c.error_message);
+    }
+    if (c.expected_stop_reason == "toolUse") {
+      const auto& blocks = doc["message"]["content"].get_array();
+      REQUIRE(blocks.size() == 2);
+      CHECK(blocks[1]["type"].get_string() == "toolCall");
+      CHECK(blocks[1]["namespace"].get_string() == "fs_tools");
+      CHECK(blocks[1]["thoughtSignature"].get_string() == "tsig-ns");
+      CHECK(blocks[1]["arguments"]["path"].get_string() == "README.md");
+    }
+
+    jsonl += line + "\n";
+    parent_id = id;
+  }
+
+  auto parsed = pike::session::detail::ParseSessionFileContent(
+      "/tmp/stop/session.jsonl", jsonl);
+  REQUIRE(parsed.has_value());
+  REQUIRE(parsed->records.size() == cases.size());
+  for (std::size_t i = 0; i < cases.size(); ++i) {
+    const auto* asst =
+        std::get_if<AssistantTurnRecord>(&parsed->records[i].record);
+    REQUIRE(asst != nullptr);
+    CHECK(asst->stop_reason == cases[i].expected_stop_reason);
+    CHECK(asst->error_message == cases[i].error_message);
+    if (cases[i].empty_content) {
+      CHECK(asst->text.empty());
+      CHECK(asst->tool_calls.empty());
+    }
+    if (cases[i].expected_stop_reason == "toolUse") {
+      REQUIRE(asst->tool_calls.size() == 1);
+      CHECK(asst->tool_calls[0].tool_namespace == "fs_tools");
+      CHECK(asst->tool_calls[0].thought_signature == "tsig-ns");
+      CHECK(asst->tool_calls[0].arguments == R"({"path":"README.md"})");
+    }
+  }
+}
+
+TEST_CASE(
+    "JournalCodec: wire edge cases for all v3 entries (sections order, "
+    "context_edit assistant blocks, details, labels, custom messages)") {
+  const std::string jsonl =
+      R"({"type":"session","version":3,"id":"sess-edge","timestamp":"2026-02-02T00:00:00.000Z","cwd":"/tmp/edge"})"
+      "\n"
+      // System message with array content (pi v1.6.0 supports string |
+      // TextContent[]) and ordered sections with explicit null deletion.
+      R"({"type":"message","id":"e1","parentId":null,"timestamp":"2026-02-02T00:00:01.000Z","message":{"role":"system","content":[{"type":"text","text":"Line A"},{"type":"text","text":"Line B"}],"sections":{"z_first":"one","a_removed":null,"m_last":"two"},"toolsAdded":[{"name":"grep","description":"Search","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}],"toolsRemoved":[{"name":"old_tool"}],"timestamp":1770000001000}})"
+      "\n"
+      // ToolResult with mixed pike + external details and image content.
+      R"({"type":"message","id":"e2","parentId":"e1","timestamp":"2026-02-02T00:00:02.000Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"view","content":[{"type":"text","text":"img"},{"type":"image","data":"AAAA","mimeType":"image/png"}],"details":{"pike":{"argumentsJson":"{\"p\":\"x\"}","errorCode":"Warn"},"lines":9},"isError":false,"timestamp":1770000002000}})"
+      "\n"
+      // BashExecution with omitted exitCode and fullOutputPath.
+      R"({"type":"message","id":"e3","parentId":"e2","timestamp":"2026-02-02T00:00:03.000Z","message":{"role":"bashExecution","command":"sleep 99","output":"partial","cancelled":true,"truncated":true,"fullOutputPath":"/tmp/out.log","timestamp":1770000003000}})"
+      "\n"
+      // Message entry with role "custom" (pi CustomMessage).
+      R"({"type":"message","id":"e4","parentId":"e3","timestamp":"2026-02-02T00:00:04.000Z","message":{"role":"custom","customType":"ext-inline","content":[{"type":"text","text":"inline"},{"type":"image","data":"BBBB","mimeType":"image/jpeg"}],"details":{"v":2},"display":false,"timestamp":1770000004000}})"
+      "\n"
+      // ContextEdit with structured assistant blocks (thinking + text +
+      // toolCall).
+      R"({"type":"context_edit","id":"e5","parentId":"e4","timestamp":"2026-02-02T00:00:05.000Z","targetId":"e1","replacement":{"content":[{"type":"thinking","thinking":"plan","thinkingSignature":"sig-t"},{"type":"text","text":"answer","textSignature":"sig-x"},{"type":"toolCall","id":"tc-9","name":"read","arguments":{"path":"f.cpp"}}]}})"
+      "\n"
+      // Label cleared via omitted label (pi undefined) and explicit null.
+      R"({"type":"label","id":"e6","parentId":"e5","timestamp":"2026-02-02T00:00:06.000Z","targetId":"e1"})"
+      "\n"
+      R"({"type":"label","id":"e7","parentId":"e6","timestamp":"2026-02-02T00:00:07.000Z","targetId":"e2","label":null})"
+      "\n"
+      // SessionInfo with no name and CustomEntry with null data.
+      R"({"type":"session_info","id":"e8","parentId":"e7","timestamp":"2026-02-02T00:00:08.000Z"})"
+      "\n"
+      R"({"type":"custom","id":"e9","parentId":"e8","timestamp":"2026-02-02T00:00:09.000Z","customType":"state-reset","data":null})"
+      "\n";
+
+  auto parsed = pike::session::detail::ParseSessionFileContent(
+      "/tmp/edge/session.jsonl", jsonl);
+  REQUIRE(parsed.has_value());
+  REQUIRE(parsed->records.size() == 9);
+
+  // e1: SystemMessage with ordered sections + null deletion.
+  const auto* sys =
+      std::get_if<SystemMessageRecord>(&parsed->records[0].record);
+  REQUIRE(sys != nullptr);
+  CHECK(sys->content == "Line A\nLine B");
+  REQUIRE(sys->sections.size() == 3);
+  CHECK(sys->sections[0] ==
+        SystemSectionDelta{.name = "z_first", .value = "one"});
+  CHECK(sys->sections[1] ==
+        SystemSectionDelta{.name = "a_removed", .value = std::nullopt});
+  CHECK(sys->sections[2] ==
+        SystemSectionDelta{.name = "m_last", .value = "two"});
+  REQUIRE(sys->tools_added.size() == 1);
+  CHECK(sys->tools_added[0].name == "grep");
+  REQUIRE(sys->tools_removed.size() == 1);
+  CHECK(sys->tools_removed[0] == "old_tool");
+
+  // Re-serialize e1 and verify JSON wire preserves section order + null value.
+  const std::string sys_line = pike::session::detail::SerializeEntryLine(
+      "e1", "", "2026-02-02T00:00:01.000Z", *sys);
+  CHECK(
+      sys_line.find(
+          R"("sections":{"z_first":"one","a_removed":null,"m_last":"two"})") !=
+      std::string::npos);
+  CHECK(sys_line.find(R"("toolsRemoved":[{"name":"old_tool"}])") !=
+        std::string::npos);
+
+  // e2: Mixed details preserves external details_json AND pike metadata.
+  const auto* tool =
+      std::get_if<ToolExecutionRecord>(&parsed->records[1].record);
+  REQUIRE(tool != nullptr);
+  CHECK(tool->arguments_json == R"({"p":"x"})");
+  CHECK(tool->error_code == "Warn");
+  CHECK(tool->details_json.find("\"lines\":9") != std::string::npos);
+  CHECK(tool->content_blocks.size() == 2);
+
+  // e3: BashExecution with omitted exitCode -> -1 and cancelled -> !success.
+  const auto* bash = std::get_if<UserBashRecord>(&parsed->records[2].record);
+  REQUIRE(bash != nullptr);
+  CHECK(bash->exit_code == -1);
+  CHECK(bash->cancelled);
+  CHECK(!bash->success);
+  CHECK(bash->truncated);
+  CHECK(bash->full_output_path == "/tmp/out.log");
+
+  // e4: role: "custom" -> CustomMessageRecord with array content &
+  // display=false.
+  const auto* cm = std::get_if<CustomMessageRecord>(&parsed->records[3].record);
+  REQUIRE(cm != nullptr);
+  CHECK(cm->custom_type == "ext-inline");
+  CHECK(cm->content_is_array);
+  CHECK(cm->content_blocks.size() == 2);
+  CHECK(!cm->display);
+  CHECK(cm->details_json == R"({"v":2})");
+
+  // e5: ContextEdit with assistant blocks round-trips raw JSON and blocks.
+  const auto* edit = std::get_if<ContextEditRecord>(&parsed->records[4].record);
+  REQUIRE(edit != nullptr);
+  CHECK(!edit->omit);
+  REQUIRE(edit->replacement_assistant_blocks.size() == 3);
+  CHECK(std::holds_alternative<pike::ai::ThinkingBlock>(
+      edit->replacement_assistant_blocks[0]));
+  CHECK(std::holds_alternative<pike::ai::TextBlock>(
+      edit->replacement_assistant_blocks[1]));
+  const auto* tu = std::get_if<pike::ai::ToolUseBlock>(
+      &edit->replacement_assistant_blocks[2]);
+  REQUIRE(tu != nullptr);
+  CHECK(tu->id == "tc-9");
+  CHECK(tu->name == "read");
+  CHECK(tu->input_json == R"({"path":"f.cpp"})");
+  const std::string edit_line = pike::session::detail::SerializeEntryLine(
+      "e5", "e4", "2026-02-02T00:00:05.000Z", *edit);
+  CHECK(edit_line.find(R"("type":"thinking")") != std::string::npos);
+  CHECK(edit_line.find(R"("type":"toolCall")") != std::string::npos);
+
+  // e6, e7: Labels cleared -> std::nullopt, serialize with "label":null.
+  const auto* l6 = std::get_if<LabelRecord>(&parsed->records[5].record);
+  const auto* l7 = std::get_if<LabelRecord>(&parsed->records[6].record);
+  REQUIRE(l6 != nullptr);
+  REQUIRE(l7 != nullptr);
+  CHECK(!l6->label.has_value());
+  CHECK(!l7->label.has_value());
+  const std::string l6_line = pike::session::detail::SerializeEntryLine(
+      "e6", "e5", "2026-02-02T00:00:06.000Z", *l6);
+  CHECK(l6_line.find(R"("label":null)") != std::string::npos);
+
+  // e8: SessionInfo without name; e9: CustomEntry with null data -> empty.
+  const auto* info = std::get_if<SessionInfoRecord>(&parsed->records[7].record);
+  REQUIRE(info != nullptr);
+  CHECK(!info->name.has_value());
+  const auto* cust = std::get_if<CustomEntryRecord>(&parsed->records[8].record);
+  REQUIRE(cust != nullptr);
+  CHECK(cust->custom_type == "state-reset");
+  CHECK(cust->data_json.empty());
+}
+
+TEST_CASE(
+    "JournalCodec: lossless unknown pi entries/roles and strict v3 header "
+    "validation (zero legacy debt)") {
+  // Unknown top-level entry type, unknown message role, and legacy hookMessage
+  // role (zero v2->v3 legacy fallback) all survive losslessly as
+  // UnknownEntryRecord across parse + re-serialize + re-parse.
+  const std::string jsonl =
+      R"({"type":"session","version":3,"id":"sess-unk","timestamp":"2026-02-03T00:00:00.000Z","cwd":"/tmp/unk"})"
+      "\n"
+      R"({"type":"future_pi_checkpoint","id":"u1","parentId":null,"timestamp":"2026-02-03T00:00:01.000Z","opaque":{"arr":[1,true,null,"z"],"nested":{"k":42}}})"
+      "\n"
+      R"({"type":"message","id":"u2","parentId":"u1","timestamp":"2026-02-03T00:00:02.000Z","message":{"role":"future_agent_role","customPayload":[10,20]}})"
+      "\n"
+      R"({"type":"message","id":"u3","parentId":"u2","timestamp":"2026-02-03T00:00:03.000Z","message":{"role":"hookMessage","customType":"legacy","content":"old"}})"
+      "\n";
+
+  auto parsed = pike::session::detail::ParseSessionFileContent(
+      "/tmp/unk/session.jsonl", jsonl);
+  REQUIRE(parsed.has_value());
+  REQUIRE(parsed->records.size() == 3);
+
+  const auto* u1 = std::get_if<UnknownEntryRecord>(&parsed->records[0].record);
+  const auto* u2 = std::get_if<UnknownEntryRecord>(&parsed->records[1].record);
+  const auto* u3 = std::get_if<UnknownEntryRecord>(&parsed->records[2].record);
+  REQUIRE(u1 != nullptr);
+  REQUIRE(u2 != nullptr);
+  REQUIRE(u3 != nullptr);
+  CHECK(u1->entry_type == "future_pi_checkpoint");
+  CHECK(u2->entry_type == "message:future_agent_role");
+  CHECK(u3->entry_type == "message:hookMessage");
+
+  // Re-serialize u1 with a new id/parentId/timestamp and verify opaque payload
+  // stays intact while tree-linking fields update cleanly.
+  const std::string reencoded = pike::session::detail::SerializeEntryLine(
+      "new-u1", "parent-x", "2026-02-03T01:00:00.000Z", *u1);
+  CHECK(reencoded.find('\n') == std::string::npos);
+  glz::generic doc{};
+  REQUIRE(!glz::read_json(doc, reencoded));
+  CHECK(doc["type"].get_string() == "future_pi_checkpoint");
+  CHECK(doc["id"].get_string() == "new-u1");
+  CHECK(doc["parentId"].get_string() == "parent-x");
+  CHECK(doc["timestamp"].get_string() == "2026-02-03T01:00:00.000Z");
+  CHECK(doc["opaque"]["nested"]["k"].get_number() == 42);
+  CHECK(doc["opaque"]["arr"].get_array().size() == 4);
+
+  // Zero legacy debt: pre-v3 session headers (v1, v2, missing version) are
+  // rejected by both ParseSessionFileContent and ReadSessionHeaderFast.
+  const std::vector<std::string> invalid_headers{
+      R"({"type":"session","version":1,"id":"legacy-v1","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"})",
+      R"({"type":"session","version":2,"id":"legacy-v2","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"})",
+      R"({"type":"session","id":"legacy-no-ver","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"})",
+      R"({"type":"not_session","version":3,"id":"wrong-type","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"})",
+      R"({"type":"session","version":3,"id":"","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"})",
+  };
+  pike::test::TempSessionDb temp;
+  for (std::size_t i = 0; i < invalid_headers.size(); ++i) {
+    CAPTURE(i);
+    auto res = pike::session::detail::ParseSessionFileContent(
+        "/tmp/bad.jsonl", invalid_headers[i] + "\n");
+    CHECK(!res.has_value());
+    const std::string p = temp.dir() + "/bad_" + std::to_string(i) + ".jsonl";
+    WriteFile(p, invalid_headers[i] + "\n");
+    CHECK(!pike::session::detail::ReadSessionHeaderFast(p).has_value());
+  }
 }
