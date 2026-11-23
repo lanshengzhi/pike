@@ -26,6 +26,21 @@
 #include <vector>
 
 namespace pike::tui::detail {
+namespace tree_overlay_wire {
+
+struct ToolArgsWire {
+  std::optional<std::string> path{};
+  std::optional<std::string> file_path{};
+  std::optional<std::string> command{};
+  std::optional<std::string> pattern{};
+  std::optional<std::int64_t> offset{};
+  std::optional<std::int64_t> limit{};
+};
+
+constexpr glz::opts kToolArgsReadOpts{.error_on_unknown_keys = false};
+
+}  // namespace tree_overlay_wire
+
 namespace {
 
 constexpr int kTreeGutterWidth = 2;
@@ -40,17 +55,6 @@ struct ToolCallSummary {
   std::string name{};
   std::string arguments{};
 };
-
-struct ToolArgsWire {
-  std::optional<std::string> path{};
-  std::optional<std::string> file_path{};
-  std::optional<std::string> command{};
-  std::optional<std::string> pattern{};
-  std::optional<std::int64_t> offset{};
-  std::optional<std::int64_t> limit{};
-};
-
-constexpr glz::opts kToolArgsReadOpts{.error_on_unknown_keys = false};
 
 bool HasNonWhitespace(std::string_view text) noexcept {
   for (const char ch : text) {
@@ -110,9 +114,9 @@ std::string FormatLineRangeSuffix(const std::optional<std::int64_t>& offset,
 
 std::string FormatToolCallPreview(std::string_view tool_name,
                                   std::string_view arguments_json) {
-  ToolArgsWire args{};
+  tree_overlay_wire::ToolArgsWire args{};
   if (!arguments_json.empty()) {
-    (void)glz::read<kToolArgsReadOpts>(args, arguments_json);
+    (void)glz::read<tree_overlay_wire::kToolArgsReadOpts>(args, arguments_json);
   }
   const std::string path = SanitizeUntrustedOneLine(
       args.path.value_or(args.file_path.value_or(std::string{})));
@@ -825,7 +829,7 @@ void OverlayController::OpenTreeOverlay(std::vector<TreeNode> nodes,
   ResetTreeState();
   kind_ = OverlayKind::kTree;
   filter_.clear();
-  pending_delete_session_.clear();
+  session_.pending_delete_path.clear();
 
   tree_.filter_mode = initial_filter_mode;
   PopulateTreeGraph(std::move(nodes), std::move(active_leaf_id));
@@ -846,7 +850,7 @@ void OverlayController::RefreshTreeNodes(std::vector<TreeNode> nodes,
                                          std::string_view focus_id) {
   kind_ = OverlayKind::kTree;
   filter_.clear();
-  pending_delete_session_.clear();
+  session_.pending_delete_path.clear();
   tree_.sub_mode = TreeSubMode::kBrowse;
   tree_.pending_target_id.clear();
   tree_.summary_instructions.clear();

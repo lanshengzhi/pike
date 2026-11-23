@@ -174,9 +174,8 @@ void OverlayController::Close() {
   selector_items_.clear();
   selector_index_ = 0;
   filter_.clear();
-  pending_delete_session_.clear();
   label_target_id_.clear();
-  session_all_dirs_ = false;
+  ResetSessionState();
   completion_items_.clear();
   completion_index_ = 0;
   completion_request_ = CompletionRequest{};
@@ -192,10 +191,10 @@ void OverlayController::OpenSelector(OverlayKind kind,
                                      std::vector<SelectorItem> items,
                                      std::size_t initial_index,
                                      bool session_all_dirs) {
+  ResetSessionState();
   kind_ = kind;
   filter_.clear();
-  pending_delete_session_.clear();
-  session_all_dirs_ = session_all_dirs;
+  session_.all_dirs = session_all_dirs;
   selector_items_ = std::move(items);
   selector_index_ = selector_items_.empty()
                         ? 0
@@ -210,6 +209,7 @@ void OverlayController::UpdateSelectorItems(std::vector<SelectorItem> items) {
 }
 
 void OverlayController::OpenHotkeys(std::vector<std::string> lines) {
+  ResetSessionState();
   kind_ = OverlayKind::kHotkeys;
   filter_.clear();
   hotkey_lines_ = std::move(lines);
@@ -245,9 +245,7 @@ std::pair<std::string, std::string> OverlayController::OverlayHeaderMeta(
     case OverlayKind::kSettings:
       return {"Settings", "up/down, Enter change, Esc close"};
     case OverlayKind::kSession:
-      return {session_all_dirs_ ? "Select session (all directories)"
-                                : "Select session",
-              "Tab scope, Ctrl+D delete, type filter, Enter, Esc"};
+      return SessionHeaderMeta();
     case OverlayKind::kTree:
       return TreeOverlayHeaderMeta();
     case OverlayKind::kTreeLabelInput:
@@ -350,7 +348,7 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
   std::vector<std::string> lines;
   lines.push_back(border_line("┌", "┐"));
   lines.push_back(wrap_row(theme.Bold(theme.Fg(ThemeToken::kAccent, title))));
-  if (kind_ != OverlayKind::kTree &&
+  if (kind_ != OverlayKind::kTree && kind_ != OverlayKind::kSession &&
       (!filter_.empty() || kind_ == OverlayKind::kTreeLabelInput)) {
     const std::string prefix =
         kind_ == OverlayKind::kTreeLabelInput ? "label: " : "filter: ";
@@ -362,6 +360,8 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
     lines.push_back(wrap_row(theme.Dim("Target: " + label_target_id_)));
   } else if (kind_ == OverlayKind::kTree) {
     AppendTreeOverlayBody(lines, base, theme, inner_w, max_h);
+  } else if (kind_ == OverlayKind::kSession) {
+    AppendSessionOverlayBody(lines, base, theme, inner_w, max_h);
   } else if (kind_ == OverlayKind::kTrust) {
     AppendTrustOverlayBody(lines, base, selector_items_, selector_index_, theme,
                            inner_w, max_h);
@@ -532,41 +532,6 @@ void OverlayController::HandleTreeLabelKey(
   }
 }
 
-bool OverlayController::HandleSessionKey(
-    const InputEvent& event, const KeybindingsManager& keybindings,
-    const pike::session::ReadModelBase& base,
-    const std::vector<std::size_t>& visible, OverlayHost& host) {
-  if (keybindings.Matches(event, "tui.input.tab")) {
-    host.OnToggleSessionScope(!session_all_dirs_);
-    return true;
-  }
-  if (!keybindings.Matches(event, "app.session.delete") &&
-      event.key != Key::kCtrlD) {
-    return false;
-  }
-  if (visible.empty()) {
-    return true;
-  }
-  const SelectorItem& item = selector_items_[visible[selector_index_]];
-  if (item.value == "@new" || !item.value.ends_with(".jsonl")) {
-    return true;
-  }
-  if (!base.session_file.empty() && item.value == base.session_file) {
-    host.OnStatusMessage("cannot delete active session");
-    host.OnRequestRender();
-  } else if (pending_delete_session_ == item.value) {
-    const std::string path = item.value;
-    const bool all_dirs = session_all_dirs_;
-    pending_delete_session_.clear();
-    host.OnDeleteSession(path, all_dirs);
-  } else {
-    pending_delete_session_ = item.value;
-    host.OnStatusMessage("press Ctrl+D again to delete session");
-    host.OnRequestRender();
-  }
-  return true;
-}
-
 bool OverlayController::HandleScopedModelsKey(
     const InputEvent& event, const KeybindingsManager& keybindings,
     const std::vector<std::size_t>& visible, OverlayHost& host) {
@@ -663,9 +628,6 @@ void OverlayController::ConfirmSelection(const SelectorItem& selected,
                            selected.value);
       return;
     case OverlayKind::kSession:
-      Close();
-      host.OnSessionSelected(selected.value);
-      return;
     case OverlayKind::kNone:
     case OverlayKind::kTree:
     case OverlayKind::kScopedModels:
@@ -698,6 +660,10 @@ bool OverlayController::HandleKey(const InputEvent& event,
     HandleTreeKey(event, keybindings, base, host);
     return true;
   }
+  if (kind_ == OverlayKind::kSession) {
+    HandleSessionOverlayKey(event, keybindings, base, host);
+    return true;
+  }
   if (keybindings.Matches(event, "tui.select.cancel")) {
     Close();
     host.OnRequestRender();
@@ -708,7 +674,6 @@ bool OverlayController::HandleKey(const InputEvent& event,
   if (keybindings.Matches(event, "tui.select.up")) {
     if (!visible.empty()) {
       selector_index_ = (selector_index_ + visible.size() - 1) % visible.size();
-      pending_delete_session_.clear();
       host.OnRequestRender();
     }
     return true;
@@ -716,16 +681,11 @@ bool OverlayController::HandleKey(const InputEvent& event,
   if (keybindings.Matches(event, "tui.select.down")) {
     if (!visible.empty()) {
       selector_index_ = (selector_index_ + 1) % visible.size();
-      pending_delete_session_.clear();
       host.OnRequestRender();
     }
     return true;
   }
 
-  if (kind_ == OverlayKind::kSession &&
-      HandleSessionKey(event, keybindings, base, visible, host)) {
-    return true;
-  }
   if (kind_ == OverlayKind::kScopedModels &&
       HandleScopedModelsKey(event, keybindings, visible, host)) {
     return true;
@@ -747,7 +707,7 @@ bool OverlayController::HandleKey(const InputEvent& event,
     }
   }
 
-  if (kind_ == OverlayKind::kModel || kind_ == OverlayKind::kSession) {
+  if (kind_ == OverlayKind::kModel) {
     if (event.key == Key::kBackspace && !filter_.empty()) {
       filter_.resize(PreviousCodepoint(filter_, filter_.size()));
       selector_index_ = 0;

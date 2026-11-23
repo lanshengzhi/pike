@@ -1046,10 +1046,8 @@ void TuiController::CycleSettingItem(const std::string& key) {
   Render();
 }
 
-void TuiController::OpenSessionSelector(bool all_dirs) {
-  std::vector<SelectorItem> items;
-  std::size_t initial_idx = 0;
-  items.push_back(SelectorItem{.label = "+ new session", .value = "@new"});
+void TuiController::OpenSessionSelector(bool all_dirs, bool preserve_view) {
+  std::vector<pike::session::SessionSummary> list;
   auto sessions = all_dirs ? pike::session::ListAllPersistedSessions(
                                  std::string{runtime_.SessionDir()})
                            : pike::session::ListPersistedSessions(
@@ -1058,27 +1056,14 @@ void TuiController::OpenSessionSelector(bool all_dirs) {
   if (!sessions.has_value()) {
     status_message_ = ResultMessage(sessions.error());
   } else {
-    for (const pike::session::SessionSummary& session : *sessions) {
-      const std::string title =
-          session.title.empty() ? "(untitled)" : session.title;
-      std::string label = ShortSessionId(session.session_id) + "  " + title +
-                          "  [" + std::to_string(session.record_count) + "]";
-      std::string detail;
-      if (all_dirs && !session.cwd.empty()) {
-        detail = ShortenHomePath(session.cwd);
-      }
-      items.push_back(SelectorItem{
-          .label = std::move(label),
-          .value = session.path.empty() ? session.session_id : session.path,
-          .detail = std::move(detail),
-      });
-      if (session.session_id == base_.session_id) {
-        initial_idx = items.size() - 1;
-      }
-    }
+    list = std::move(*sessions);
   }
-  overlays_.OpenSelector(OverlayKind::kSession, std::move(items), initial_idx,
-                         all_dirs);
+  if (preserve_view && overlays_.Kind() == OverlayKind::kSession) {
+    overlays_.RefreshSessionOverlay(std::move(list), all_dirs);
+  } else {
+    overlays_.OpenSessionOverlay(std::move(list), all_dirs, base_.session_file,
+                                 base_.session_id);
+  }
   Render();
 }
 

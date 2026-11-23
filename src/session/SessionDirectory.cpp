@@ -1,20 +1,26 @@
 #include "pike/session/SessionDirectory.hpp"
 
+#include "GeneratedId.hpp"
 #include "JournalCodec.hpp"
 #include "JournalInternal.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/Settings.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unistd.h>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -487,6 +493,82 @@ Result<void> DeletePersistedSession(std::string_view session_path) {
     return Fail(ErrorCode::kIoError,
                 "failed to delete session file: " + ec.message());
   }
+  return Ok();
+}
+
+Result<void> RenamePersistedSession(std::string_view session_path,
+                                    std::string_view new_name) {
+  if (session_path.empty() || !session_path.ends_with(".jsonl")) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "session path must refer to a .jsonl session file");
+  }
+  const std::string sanitized = detail::SanitizeSessionName(new_name);
+  if (sanitized.empty()) {
+    return Fail(ErrorCode::kInvalidArgument, "session name must not be empty");
+  }
+
+  std::error_code ec;
+  const std::filesystem::path target{session_path};
+  if (!std::filesystem::exists(target, ec) || ec) {
+    return Fail(ErrorCode::kNotFound,
+                "session file not found: " + std::string{session_path});
+  }
+  if (!std::filesystem::is_regular_file(target, ec) || ec) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "session path is not a regular file");
+  }
+
+  const std::string owned_path{session_path};
+  PIKE_ASSIGN_OR_RETURN(std::string content,
+                        detail::ReadEntireFile(owned_path));
+  PIKE_ASSIGN_OR_RETURN(SessionSnapshot snapshot,
+                        detail::ParseSessionFileContent(owned_path, content));
+
+  std::unordered_set<std::string> existing_ids;
+  existing_ids.reserve(snapshot.records.size());
+  for (const StoredRecord& rec : snapshot.records) {
+    existing_ids.insert(rec.id);
+  }
+  const std::string parent_id =
+      snapshot.records.empty() ? std::string{} : snapshot.records.back().id;
+  const std::string id = detail::AllocateShortId(existing_ids);
+  const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
+  const std::string line = detail::SerializeEntryLine(
+      id, parent_id, ts,
+      ConversationRecord{SessionInfoRecord{.name = sanitized}});
+
+  std::string payload;
+  payload.reserve(line.size() + 2);
+  if (!content.empty() && content.back() != '\n') {
+    payload.push_back('\n');
+  }
+  payload.append(line);
+  payload.push_back('\n');
+
+  const int fd =
+      ::open(owned_path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    return Fail(ErrorCode::kIoError, "cannot append to session file '" +
+                                         owned_path +
+                                         "': " + std::strerror(errno));
+  }
+  std::size_t written = 0;
+  while (written < payload.size()) {
+    const ssize_t n =
+        ::write(fd, payload.data() + written, payload.size() - written);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      const int err = errno;
+      ::close(fd);
+      return Fail(ErrorCode::kIoError, "failed writing session rename '" +
+                                           owned_path +
+                                           "': " + std::strerror(err));
+    }
+    written += static_cast<std::size_t>(n);
+  }
+  ::close(fd);
   return Ok();
 }
 

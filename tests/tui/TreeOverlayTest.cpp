@@ -169,6 +169,7 @@ class RecordingOverlayHost final : public OverlayHost {
   void OnMcpSubcommand(const std::string&) override {}
   void OnSessionSelected(const std::string&) override {}
   void OnToggleSessionScope(bool) override {}
+  void OnRenameSession(const std::string&, const std::string&, bool) override {}
   void OnDeleteSession(const std::string&, bool) override {}
   void OnAcceptCompletion(const pike::tui::CompletionRequest&,
                           const pike::tui::CompletionItem&) override {}

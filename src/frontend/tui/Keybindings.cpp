@@ -39,7 +39,7 @@ struct KeybindingSpec {
 
 // Supported pi v1.6.0 keybinding actions. Mechanically checked against
 // `spec/pi/parity/keybindings.parity.json` by `scripts/check_pi_parity.py`.
-constexpr std::array<KeybindingSpec, 81> kSupportedKeybindings = {{
+constexpr std::array<KeybindingSpec, 86> kSupportedKeybindings = {{
     // Editor
     {.id = "tui.editor.cursorUp",
      .description = "Move cursor up",
@@ -243,9 +243,24 @@ constexpr std::array<KeybindingSpec, 81> kSupportedKeybindings = {{
     {.id = "app.session.resume",
      .description = "Resume a session",
      .default_keys = {"", "", ""}},
+    {.id = "app.session.togglePath",
+     .description = "Toggle session path display",
+     .default_keys = {"ctrl+p", "", ""}},
+    {.id = "app.session.toggleSort",
+     .description = "Toggle session sort mode",
+     .default_keys = {"ctrl+s", "", ""}},
+    {.id = "app.session.toggleNamedFilter",
+     .description = "Toggle named session filter",
+     .default_keys = {"ctrl+n", "", ""}},
+    {.id = "app.session.rename",
+     .description = "Rename session",
+     .default_keys = {"ctrl+r", "", ""}},
     {.id = "app.session.delete",
      .description = "Delete session in /resume",
      .default_keys = {"ctrl+d", "", ""}},
+    {.id = "app.session.deleteNoninvasive",
+     .description = "Delete session when query is empty",
+     .default_keys = {"ctrl+backspace", "", ""}},
     {.id = "app.tree.foldOrUp",
      .description = "Fold tree branch or move up",
      .default_keys = {"ctrl+left", "alt+left", ""}},
@@ -299,15 +314,10 @@ constexpr std::array<std::string_view, 0> kExcludedPiKeybindings = {};
 // Silently ignored on load so shared pi keybindings.json files interoperate
 // without false warnings. Mechanically verified against
 // `spec/pi/parity/keybindings.parity.json`.
-constexpr std::array<std::string_view, 9> kDeferredPiKeybindings = {
+constexpr std::array<std::string_view, 4> kDeferredPiKeybindings = {
     "app.models.reorderDown",
     "app.models.reorderUp",
     "app.models.toggleProvider",
-    "app.session.deleteNoninvasive",
-    "app.session.rename",
-    "app.session.toggleNamedFilter",
-    "app.session.togglePath",
-    "app.session.toggleSort",
     "app.thinking.save",
 };
 

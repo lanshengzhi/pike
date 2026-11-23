@@ -7,6 +7,7 @@
 #include "Theme.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/session/ReadModel.hpp"
+#include "pike/session/SessionDirectory.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -96,6 +97,40 @@ struct SelectorItem {
   bool checked{false};
 };
 
+enum class SessionSortMode : std::uint8_t {
+  kThreaded = 0,
+  kRecent,
+  kMessages,
+};
+
+struct SessionRow {
+  bool is_new_session{false};
+  std::size_t summary_index{0};
+  int depth{0};
+  bool is_last{true};
+  std::vector<bool> ancestor_continues{};
+};
+
+struct SessionSelectionTarget {
+  bool preserve_new_session{false};
+  std::string preserve_path{};
+  std::string preserve_id{};
+};
+
+struct SessionOverlayState {
+  bool all_dirs{false};
+  std::vector<pike::session::SessionSummary> summaries{};
+  std::vector<SessionRow> rows{};
+  SessionSortMode sort_mode{SessionSortMode::kThreaded};
+  bool named_only{false};
+  bool show_path{false};
+  bool renaming{false};
+  std::string rename_target_path{};
+  std::string rename_buffer{};
+  std::string pending_delete_path{};
+  std::string search_error{};
+};
+
 // Narrow callback interface through which OverlayController emits high-level
 // user intentions back to TuiController without exposing controller internals.
 class OverlayHost {
@@ -116,6 +151,8 @@ class OverlayHost {
   virtual void OnMcpSubcommand(const std::string& argument) = 0;
   virtual void OnSessionSelected(const std::string& value) = 0;
   virtual void OnToggleSessionScope(bool all_dirs) = 0;
+  virtual void OnRenameSession(const std::string& path,
+                               const std::string& new_name, bool all_dirs) = 0;
   virtual void OnDeleteSession(const std::string& path, bool all_dirs) = 0;
   virtual void OnAcceptCompletion(const CompletionRequest& request,
                                   const CompletionItem& item) = 0;
@@ -166,6 +203,37 @@ class OverlayController {
     return kind_ == OverlayKind::kTree &&
            tree_.sub_mode != TreeSubMode::kBrowse;
   }
+  [[nodiscard]] bool SessionAllDirs() const noexcept {
+    return session_.all_dirs;
+  }
+  [[nodiscard]] SessionSortMode SessionSort() const noexcept {
+    return session_.sort_mode;
+  }
+  [[nodiscard]] bool SessionNamedOnly() const noexcept {
+    return session_.named_only;
+  }
+  [[nodiscard]] bool SessionShowPath() const noexcept {
+    return session_.show_path;
+  }
+  [[nodiscard]] bool IsSessionRenaming() const noexcept {
+    return session_.renaming;
+  }
+  [[nodiscard]] std::string_view SessionRenameBuffer() const noexcept {
+    return session_.rename_buffer;
+  }
+  [[nodiscard]] std::string_view PendingDeleteSession() const noexcept {
+    return session_.pending_delete_path;
+  }
+  [[nodiscard]] const std::vector<SessionRow>& SessionRows() const noexcept {
+    return session_.rows;
+  }
+  [[nodiscard]] const std::vector<pike::session::SessionSummary>&
+  SessionSummaries() const noexcept {
+    return session_.summaries;
+  }
+  [[nodiscard]] std::size_t SelectorIndex() const noexcept {
+    return selector_index_;
+  }
   void SetAutocompleteMaxVisible(int max_visible) noexcept {
     autocomplete_max_visible_ = std::max(1, max_visible);
   }
@@ -192,6 +260,12 @@ class OverlayController {
       std::string_view initial_selected_id = {});
   void RefreshTreeNodes(std::vector<TreeNode> nodes, std::string active_leaf_id,
                         std::string_view focus_id = {});
+  void OpenSessionOverlay(std::vector<pike::session::SessionSummary> sessions,
+                          bool all_dirs,
+                          std::string_view current_session_path = {},
+                          std::string_view current_session_id = {});
+  void RefreshSessionOverlay(
+      std::vector<pike::session::SessionSummary> sessions, bool all_dirs);
   void UpdateSelectorItems(std::vector<SelectorItem> items);
   void OpenHotkeys(std::vector<std::string> lines);
   void OpenCompletion(CompletionRequest request,
@@ -214,6 +288,21 @@ class OverlayController {
   void AppendSelectorBody(std::vector<std::string>& lines, const Theme& theme,
                           int inner_w, int max_h);
 
+  // ---- /resume session selector (SessionOverlay.cpp) ---------------------
+  void ResetSessionState();
+  [[nodiscard]] SessionSelectionTarget CaptureSessionSelection() const;
+  void RebuildSessionRows(const SessionSelectionTarget& target = {});
+  [[nodiscard]] std::pair<std::string, std::string> SessionHeaderMeta() const;
+  void AppendSessionOverlayBody(std::vector<std::string>& lines,
+                                const pike::session::ReadModelBase& base,
+                                const Theme& theme, int inner_w, int max_h);
+  void HandleSessionOverlayKey(const InputEvent& event,
+                               const KeybindingsManager& keybindings,
+                               const pike::session::ReadModelBase& base,
+                               OverlayHost& host);
+  void StartSessionDeleteConfirmation(const pike::session::ReadModelBase& base,
+                                      OverlayHost& host);
+
   void MoveCompletion(int delta, OverlayHost& host);
   void PageCompletion(int direction, OverlayHost& host);
   bool HandleCompletionKey(const InputEvent& event,
@@ -225,11 +314,6 @@ class OverlayController {
   void HandleTreeLabelKey(const InputEvent& event,
                           const KeybindingsManager& keybindings,
                           OverlayHost& host);
-  bool HandleSessionKey(const InputEvent& event,
-                        const KeybindingsManager& keybindings,
-                        const pike::session::ReadModelBase& base,
-                        const std::vector<std::size_t>& visible,
-                        OverlayHost& host);
   bool HandleScopedModelsKey(const InputEvent& event,
                              const KeybindingsManager& keybindings,
                              const std::vector<std::size_t>& visible,
@@ -341,9 +425,8 @@ class OverlayController {
   std::vector<SelectorItem> selector_items_{};
   std::size_t selector_index_{0};
   std::string filter_{};
-  std::string pending_delete_session_{};
   std::string label_target_id_{};
-  bool session_all_dirs_{false};
+  SessionOverlayState session_{};
   std::vector<std::string> hotkey_lines_{};
   int hotkey_scroll_{0};
   CompletionRequest completion_request_{};

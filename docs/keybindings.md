@@ -110,7 +110,12 @@ Pike loads user keybinding overrides from `~/.pike/agent/keybindings.json` (over
 | `app.session.tree` | *(unbound)* | Open the session tree overlay (`/tree`). |
 | `app.session.fork` | *(unbound)* | Fork the current session (`/fork`). |
 | `app.session.resume` | *(unbound)* | Open the session resume overlay (`/resume`). |
+| `app.session.togglePath` | `ctrl+p` | Toggle session file path display in `/resume`. |
+| `app.session.toggleSort` | `ctrl+s` | Toggle session sort mode in `/resume`. |
+| `app.session.toggleNamedFilter` | `ctrl+n` | Toggle named-session filter in `/resume`. |
+| `app.session.rename` | `ctrl+r` | Rename the highlighted session in `/resume`. |
 | `app.session.delete` | `ctrl+d` | Delete the highlighted session in `/resume`. |
+| `app.session.deleteNoninvasive` | `ctrl+backspace` | Delete the highlighted session in `/resume` when search query is empty. |
 | `app.tree.foldOrUp` | `ctrl+left`, `alt+left` | Fold the highlighted subtree or move selection up to its parent in `/tree`. |
 | `app.tree.unfoldOrDown` | `ctrl+right`, `alt+right` | Unfold the highlighted subtree or move selection down to its first visible child in `/tree`. |
 | `app.tree.editLabel` | `shift+l` | Edit a bookmark label on the highlighted entry in `/tree`. |

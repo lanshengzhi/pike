@@ -21,6 +21,7 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tui/TuiApp.hpp"
 
@@ -31,6 +32,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace pike::tui::detail {
@@ -93,6 +95,12 @@ class TuiController final : public OverlayHost {
   void SetProgressKeepaliveIntervalForTest(
       pike::EventLoop::Milliseconds interval);
   void SetFlashDurationForTest(pike::EventLoop::Milliseconds duration);
+  void SetTrashCommandForTest(std::string command) {
+    trash_command_ = std::move(command);
+  }
+  void SetTrashTimeoutForTest(pike::EventLoop::Milliseconds timeout) {
+    trash_timeout_ = timeout;
+  }
 
   // Read-only observability accessors (used by unit tests and thin POSIX
   // shell).
@@ -145,6 +153,8 @@ class TuiController final : public OverlayHost {
   void OnMcpSubcommand(const std::string& argument) override;
   void OnSessionSelected(const std::string& value) override;
   void OnToggleSessionScope(bool all_dirs) override;
+  void OnRenameSession(const std::string& path, const std::string& new_name,
+                       bool all_dirs) override;
   void OnDeleteSession(const std::string& path, bool all_dirs) override;
   void OnAcceptCompletion(const CompletionRequest& request,
                           const CompletionItem& item) override;
@@ -268,7 +278,11 @@ class TuiController final : public OverlayHost {
                            pike::config::UserSettingsPatch& patch,
                            std::string& next_status);
   void CycleSettingItem(const std::string& key);
-  void OpenSessionSelector(bool all_dirs);
+  void OpenSessionSelector(bool all_dirs, bool preserve_view = false);
+  void RefreshSessionOverlayOrRender();
+  void CancelPendingSessionDeletes() noexcept;
+  void FinishDeleteSessionFallback(const std::string& path,
+                                   std::string_view trash_hint);
   void OpenTreeSelector(std::string_view initial_selected_id = {});
   void OpenForkSelector();
   void OpenTrustSelector();
@@ -385,6 +399,13 @@ class TuiController final : public OverlayHost {
   std::vector<PendingImageMeta> pending_image_meta_{};
   bool clipboard_read_in_flight_{false};
   std::uint64_t clipboard_paste_generation_{0};
+
+  // ---- Async `/resume` trash subprocess state ---------------------------
+  pike::ProcDriver session_trash_procs_;
+  std::string trash_command_{"trash"};
+  pike::EventLoop::Milliseconds trash_timeout_{5000};
+  std::uint64_t session_delete_generation_{0};
+  std::unordered_set<std::string> in_flight_delete_paths_{};
 };
 
 }  // namespace pike::tui::detail

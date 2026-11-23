@@ -25,9 +25,14 @@
     "app.models.enableAll": {},
     "app.models.save": {},
     "app.session.delete": {},
+    "app.session.deleteNoninvasive": {},
     "app.session.fork": {},
     "app.session.new": {},
+    "app.session.rename": {},
     "app.session.resume": {},
+    "app.session.toggleNamedFilter": {},
+    "app.session.togglePath": {},
+    "app.session.toggleSort": {},
     "app.session.tree": {},
     "app.suspend": {},
     "app.thinking.cycle": {},
@@ -105,26 +110,6 @@
     "app.models.toggleProvider": {
       "issue": "#28",
       "reason": "Toggling all models for a provider group in /scoped-models is planned for Phase 7 TUI parity."
-    },
-    "app.session.deleteNoninvasive": {
-      "issue": "#28",
-      "reason": "Empty-query session delete shortcut in /resume is planned for Phase 7 TUI parity."
-    },
-    "app.session.rename": {
-      "issue": "#28",
-      "reason": "Inline session rename shortcut in /resume is planned for Phase 7 TUI parity."
-    },
-    "app.session.toggleNamedFilter": {
-      "issue": "#28",
-      "reason": "Named-session filter toggle in /resume is planned for Phase 7 TUI parity."
-    },
-    "app.session.togglePath": {
-      "issue": "#28",
-      "reason": "Session path display toggle in /resume is planned for Phase 7 TUI parity."
-    },
-    "app.session.toggleSort": {
-      "issue": "#28",
-      "reason": "Session sort mode toggle in /resume is planned for Phase 7 TUI parity."
     },
     "app.thinking.save": {
       "issue": "#28",
