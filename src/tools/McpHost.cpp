@@ -261,6 +261,7 @@ struct McpHost::Impl {
     std::unique_ptr<Impl> impl{std::make_unique<Impl>()};
     std::size_t index{0};
     pike::AsyncOp active{};
+    bool cancelling{false};
     bool done{false};
 
     HostStartState(pike::EventLoop& loop_ref, ToolPipeline& pipeline_ref,
@@ -290,7 +291,7 @@ struct McpHost::Impl {
     }
 
     void HandleServerStarted(std::size_t entry_idx, McpResult<void> started) {
-      if (done) {
+      if (done || cancelling) {
         return;
       }
       if (!started.has_value()) {
@@ -380,6 +381,7 @@ struct McpHost::Impl {
     pike::OpId op{0};
     std::move_only_function<void(Status)> on_complete{};
     pike::AsyncOp active{};
+    bool cancelling{false};
     bool done{false};
 
     ReconnectState(pike::EventLoop& loop_ref, Impl* impl_ptr,
@@ -418,7 +420,7 @@ struct McpHost::Impl {
     }
 
     void HandleReconnectStarted(std::size_t idx, McpResult<void> started) {
-      if (done) {
+      if (done || cancelling) {
         return;
       }
       if (!*alive || idx >= impl->entries.size()) {
@@ -509,9 +511,10 @@ pike::AsyncOp McpHost::Start(pike::EventLoop& loop, ToolPipeline& pipeline,
       .op = op,
       .cancel =
           [state]() {
-            if (state->done) {
+            if (state->done || state->cancelling) {
               return;
             }
+            state->cancelling = true;
             state->active.Cancel();
             state->Finish(Fail(ErrorCode::kCancelled, "Operation aborted"));
           },
@@ -549,6 +552,7 @@ pike::AsyncOp McpHost::StartAuthenticateHttpServer(
     std::unique_ptr<McpHttpClient> client{};
     pike::AsyncOp active{};
     std::move_only_function<void(Status)> on_complete{};
+    bool cancelling{false};
     bool done{false};
 
     void Finish(Status status) {
@@ -577,6 +581,9 @@ pike::AsyncOp McpHost::StartAuthenticateHttpServer(
   McpHttpClient* raw_client = state->client.get();
   pike::AsyncOp started =
       raw_client->Start(std::move(config), [state](McpResult<void> result) {
+        if (state->cancelling) {
+          return;
+        }
         if (!result.has_value()) {
           state->Finish(std::unexpected(result.error().ToError()));
           return;
@@ -590,9 +597,10 @@ pike::AsyncOp McpHost::StartAuthenticateHttpServer(
       .op = op,
       .cancel =
           [state]() {
-            if (state->done) {
+            if (state->done || state->cancelling) {
               return;
             }
+            state->cancelling = true;
             state->active.Cancel();
             state->Finish(Fail(ErrorCode::kCancelled, "Operation aborted"));
           },
@@ -797,9 +805,10 @@ pike::AsyncOp McpHost::StartReconnect(
       loop, impl_.get(), impl_->alive, reconnect_id, std::move(targets), op,
       std::move(on_complete));
   auto cancel_fn = [state]() {
-    if (state->done) {
+    if (state->done || state->cancelling) {
       return;
     }
+    state->cancelling = true;
     state->active.Cancel();
     state->Finish(Fail(ErrorCode::kCancelled, "Operation aborted"));
   };

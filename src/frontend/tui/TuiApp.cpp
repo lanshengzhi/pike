@@ -300,6 +300,7 @@ int RunTui(const TuiOptions& options) {
   auto startup_prompt_allowed = std::make_shared<bool>(true);
   pike::frontend::FrontendRuntime::Options runtime_options = options.runtime;
   runtime_options.resources.has_ui = true;
+  runtime_options.async_mcp_startup = true;
   if (!runtime_options.resources.trust_prompt) {
     runtime_options.resources.trust_prompt =
         [startup_prompt_allowed](

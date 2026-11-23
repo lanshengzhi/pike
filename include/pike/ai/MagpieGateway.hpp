@@ -90,6 +90,8 @@ class MagpieGateway final : public ProviderAdapter {
     std::chrono::milliseconds idle_timeout{30'000};
   };
 
+  using CatalogCallback = std::move_only_function<void(Result<MagpieCatalog>)>;
+
   // Discovers the local Model Gateway (PIKE_GATEWAY_URL / PIKE_MAGPIE_URL,
   // settings hooks, or ~/.config/magpie/settings.json auto-discovery) and
   // reads its model catalog. Reusing a caller's HttpClient includes discovery
@@ -98,6 +100,13 @@ class MagpieGateway final : public ProviderAdapter {
       pike::HttpClient& http, GatewayDiscoveryOptions options = {});
   [[nodiscard]] static Result<MagpieCatalog> DiscoverCatalog(
       EventLoop& loop, GatewayDiscoveryOptions options = {});
+
+  // Non-blocking reactor-native catalog discovery on `loop` using `http`
+  // (ADR-0011, ADR-0012). Delivers the refreshed catalog to `on_complete`
+  // without pumping EventLoop::RunUntil. `http` must outlive the operation.
+  [[nodiscard]] static pike::AsyncOp StartDiscoverCatalog(
+      EventLoop& loop, pike::HttpClient& http, CatalogCallback on_complete,
+      GatewayDiscoveryOptions options = {});
 
   // Discovers the gateway catalog and builds a ready-to-stream MagpieGateway.
   // Fails with kNotFound when the gateway has no chat models or when
@@ -132,6 +141,8 @@ class MagpieGateway final : public ProviderAdapter {
   [[nodiscard]] std::optional<ModelInfo> ResolveModel(
       std::string_view model) const override;
   [[nodiscard]] std::vector<ModelInfo> CatalogModels() const override;
+  [[nodiscard]] pike::AsyncOp StartRefreshCatalog(
+      CatalogRefreshCallback on_complete) override;
   [[nodiscard]] pike::AsyncOp StartClassify(
       std::string_view model, std::string_view request_json,
       std::chrono::milliseconds timeout,
@@ -140,6 +151,12 @@ class MagpieGateway final : public ProviderAdapter {
       std::string_view model, std::string_view request_json,
       std::chrono::milliseconds timeout,
       JsonCompletionCallback on_complete) override;
+
+  // Atomically replaces the gateway's model catalog snapshot and connection
+  // metadata without disrupting in-flight streams. Preserves ActiveModel() when
+  // still present in `catalog`, otherwise selects the catalog's default/first
+  // chat model.
+  [[nodiscard]] Result<void> UpdateCatalog(const MagpieCatalog& catalog);
 
   [[nodiscard]] const std::vector<ModelInfo>& Models() const noexcept;
   [[nodiscard]] std::string_view ActiveModel() const noexcept;

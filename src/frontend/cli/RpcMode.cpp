@@ -115,8 +115,12 @@ int RunRpcMode(const pike::frontend::FrontendRuntime::Options& options) {
   ::setenv("AI_AGENT", "pike", 1);
   ::setenv("PIKE_CODING_AGENT", "true", 1);
 
+  pike::frontend::FrontendRuntime::Options runtime_options = options;
+  runtime_options.async_mcp_startup = true;
+
   auto runtime = pike::frontend::FrontendRuntime::Open(
-      options, [](std::string_view server_name, std::string_view url) {
+      std::move(runtime_options),
+      [](std::string_view server_name, std::string_view url) {
         WriteStderrLine("MCP server '" + std::string{server_name} +
                         "' requires OAuth authorization; open:\n" +
                         std::string{url});

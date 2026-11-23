@@ -414,6 +414,8 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
         pike::session::SessionCommand{pike::session::ReloadResources{}});
     if (!res.has_value()) {
       status_message_ = ResultMessage(res.error());
+    } else {
+      RefreshModelsAsync();
     }
     Render();
     return true;
@@ -649,7 +651,7 @@ void TuiController::StartNewSession() {
 
 // ---- Overlay Openers & Settings / MCP State -------------------------------
 
-void TuiController::OpenModelSelector() {
+std::vector<SelectorItem> TuiController::BuildModelSelectorItems() const {
   std::vector<SelectorItem> items;
   std::set<std::string> scoped_ids;
   for (const auto& sm : runtime_.ScopedModels()) {
@@ -685,33 +687,10 @@ void TuiController::OpenModelSelector() {
   if (items.empty()) {
     items.push_back(SelectorItem{.label = "mock (built-in)", .value = "mock"});
   }
-  std::size_t initial_idx = 0;
-  const std::string_view active = runtime_.ActiveModel();
-  for (std::size_t i = 0; i < items.size(); ++i) {
-    if (items[i].value == active) {
-      initial_idx = i;
-      break;
-    }
-  }
-  overlays_.OpenSelector(OverlayKind::kModel, std::move(items), initial_idx);
-  Render();
+  return items;
 }
 
-void TuiController::OpenThinkingSelector() {
-  std::vector<SelectorItem> items;
-  std::size_t initial_idx = 0;
-  for (const pike::ai::ThinkingLevel lvl : runtime_.AvailableThinkingLevels()) {
-    const std::string name{pike::ai::ThinkingLevelName(lvl)};
-    items.push_back(SelectorItem{.label = name, .value = name});
-    if (name == base_.thinking_level) {
-      initial_idx = items.size() - 1;
-    }
-  }
-  overlays_.OpenSelector(OverlayKind::kThinking, std::move(items), initial_idx);
-  Render();
-}
-
-void TuiController::OpenScopedModelsOverlay() {
+std::vector<SelectorItem> TuiController::BuildScopedModelSelectorItems() const {
   std::vector<SelectorItem> items;
   std::set<std::string> enabled;
   for (const auto& sm : runtime_.ScopedModels()) {
@@ -735,8 +714,76 @@ void TuiController::OpenScopedModelsOverlay() {
       });
     }
   }
-  overlays_.OpenSelector(OverlayKind::kScopedModels, std::move(items));
+  return items;
+}
+
+void TuiController::RefreshModelsAsync() {
+  active_model_refresh_op_.Cancel();
+  active_model_refresh_op_ = {};
+  auto in_sync = std::make_shared<bool>(true);
+  active_model_refresh_op_ = runtime_.RefreshModels(
+      [this, alive = alive_, in_sync](pike::Result<std::size_t> res) {
+        if (!*alive) {
+          return;
+        }
+        if (!*in_sync) {
+          active_model_refresh_op_ = {};
+        }
+        if (!res.has_value()) {
+          status_message_ = "model refresh failed: " + res.error().message;
+          if (!*in_sync) {
+            Render();
+          }
+          return;
+        }
+        if (*in_sync) {
+          return;
+        }
+        if (overlays_.Kind() == OverlayKind::kModel) {
+          overlays_.UpdateSelectorItems(BuildModelSelectorItems());
+          Render();
+        } else if (overlays_.Kind() == OverlayKind::kScopedModels) {
+          overlays_.UpdateSelectorItems(BuildScopedModelSelectorItems());
+          Render();
+        }
+      });
+  *in_sync = false;
+}
+
+void TuiController::OpenModelSelector() {
+  std::vector<SelectorItem> items = BuildModelSelectorItems();
+  std::size_t initial_idx = 0;
+  const std::string_view active = runtime_.ActiveModel();
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (items[i].value == active) {
+      initial_idx = i;
+      break;
+    }
+  }
+  overlays_.OpenSelector(OverlayKind::kModel, std::move(items), initial_idx);
   Render();
+  RefreshModelsAsync();
+}
+
+void TuiController::OpenThinkingSelector() {
+  std::vector<SelectorItem> items;
+  std::size_t initial_idx = 0;
+  for (const pike::ai::ThinkingLevel lvl : runtime_.AvailableThinkingLevels()) {
+    const std::string name{pike::ai::ThinkingLevelName(lvl)};
+    items.push_back(SelectorItem{.label = name, .value = name});
+    if (name == base_.thinking_level) {
+      initial_idx = items.size() - 1;
+    }
+  }
+  overlays_.OpenSelector(OverlayKind::kThinking, std::move(items), initial_idx);
+  Render();
+}
+
+void TuiController::OpenScopedModelsOverlay() {
+  overlays_.OpenSelector(OverlayKind::kScopedModels,
+                         BuildScopedModelSelectorItems());
+  Render();
+  RefreshModelsAsync();
 }
 
 std::vector<SelectorItem> TuiController::BuildSettingsItems() const {

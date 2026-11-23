@@ -528,7 +528,8 @@ pike::session::SessionOpenSpec BuildSessionOpenSpec(const RawCliOptions& opts) {
 
 pike::frontend::FrontendRuntime::Options MakeRuntimeOptions(
     RawCliOptions& opts, pike::session::SessionOpenSpec session_spec,
-    std::optional<pike::ai::ThinkingLevel> thinking_level) {
+    std::optional<pike::ai::ThinkingLevel> thinking_level, bool offline,
+    bool async_mcp_startup) {
   if (opts.system_prompt_arg.has_value()) {
     opts.resources.system_prompt = std::move(*opts.system_prompt_arg);
   }
@@ -539,6 +540,8 @@ pike::frontend::FrontendRuntime::Options MakeRuntimeOptions(
       .model_pattern = opts.model_arg.value_or(""),
       .model_scope_patterns = std::move(opts.models_args),
       .thinking_level = thinking_level,
+      .async_mcp_startup = async_mcp_startup,
+      .offline = offline,
   };
 }
 
@@ -707,8 +710,9 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     }
     CliPlan plan;
     plan.action = CliAction::kRpc;
-    plan.runtime =
-        MakeRuntimeOptions(opts, std::move(session_spec), thinking_level);
+    plan.runtime = MakeRuntimeOptions(opts, std::move(session_spec),
+                                      thinking_level, offline,
+                                      /*async_mcp_startup=*/true);
     plan.offline = offline;
     return plan;
   }
@@ -720,8 +724,9 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   if (!explicit_non_interactive && env.stdin_tty && env.stdout_tty) {
     CliPlan plan;
     plan.action = CliAction::kTui;
-    plan.runtime =
-        MakeRuntimeOptions(opts, std::move(session_spec), thinking_level);
+    plan.runtime = MakeRuntimeOptions(opts, std::move(session_spec),
+                                      thinking_level, offline,
+                                      /*async_mcp_startup=*/true);
     plan.prompt_parts = std::move(opts.prompt_parts);
     plan.tui_mode = opts.tui_mode_arg.value_or("");
     plan.use_theme = opts.use_theme_arg.value_or("");
@@ -737,7 +742,8 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   CliPlan plan;
   plan.action = CliAction::kPrint;
   plan.runtime =
-      MakeRuntimeOptions(opts, std::move(session_spec), thinking_level);
+      MakeRuntimeOptions(opts, std::move(session_spec), thinking_level, offline,
+                         /*async_mcp_startup=*/false);
   plan.prompt_parts = std::move(opts.prompt_parts);
   plan.json_mode = json_mode;
   plan.explicit_non_interactive = explicit_non_interactive;

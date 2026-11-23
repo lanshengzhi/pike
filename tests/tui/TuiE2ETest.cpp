@@ -895,3 +895,27 @@ TEST_CASE(
   CHECK(process->WaitExit(5000));
   CHECK(process->exit_code() == 0);
 }
+
+TEST_CASE(
+    "TUI E2E: slow MCP startup does not block initial frame render or clean "
+    "exit") {
+  TempDir config{"/tmp/pike-tui-async-mcp-XXXXXX"};
+  REQUIRE(!config.Path().empty());
+  const std::string mcp_path = config.Path() + "/mcp.json";
+  const std::string mcp_json =
+      std::string{R"({"mcpServers":{"slow":{"command":")"} +
+      PIKE_FAKE_MCP_SERVER_BIN +
+      R"(","args":["slow-init"],"exposure":"direct"}}})";
+  WriteFile(mcp_path, mcp_json);
+
+  std::vector<std::string> env = TuiEnv(config);
+  env.push_back("PIKE_MCP_CONFIG=" + mcp_path);
+
+  auto process = PtyProcess::Spawn({}, env);
+  REQUIRE(process.has_value());
+  CHECK(process->WaitFor("pike", 2500));
+  CHECK(process->WaitFor("idle", 2500));
+  CHECK(process->Write("\x04"));
+  CHECK(process->WaitExit(5000));
+  CHECK(process->exit_code() == 0);
+}

@@ -203,9 +203,12 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                              std::is_same_v<T, ExportSession> ||
                              std::is_same_v<T, SetProjectTrust> ||
                              std::is_same_v<T, ReloadResources> ||
-                             std::is_same_v<T, ManageMcp> ||
                              std::is_same_v<T, CloseSession>) {
           return CommandAdmission::kIdleOnly;
+        } else if constexpr (std::is_same_v<T, ManageMcp>) {
+          return value.action == McpAction::kSync
+                     ? CommandAdmission::kOpenSession
+                     : CommandAdmission::kIdleOnly;
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled session command admission");
         }

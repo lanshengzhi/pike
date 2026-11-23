@@ -127,7 +127,10 @@ TuiController::TuiController(pike::frontend::FrontendRuntime& runtime,
   }
 }
 
-TuiController::~TuiController() { *alive_ = false; }
+TuiController::~TuiController() {
+  *alive_ = false;
+  active_model_refresh_op_.Cancel();
+}
 
 void TuiController::Start() {
   *alive_ = true;
@@ -157,6 +160,8 @@ void TuiController::Start() {
 
 void TuiController::Stop() {
   *alive_ = false;
+  active_model_refresh_op_.Cancel();
+  active_model_refresh_op_ = {};
   host_.SetKeepAwake(false);
   subscription_ = {};
   renderer_.Finish(base_.persisted ? base_.session_id : std::string_view{});

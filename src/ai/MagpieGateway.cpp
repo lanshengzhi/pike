@@ -332,8 +332,8 @@ Result<ResolvedGatewayEndpoint> ResolveGatewayEndpoint(
   return endpoint;
 }
 
-Result<std::string> GetFromGateway(pike::HttpClient& http, std::string url,
-                                   std::string_view api_key) {
+pike::HttpRequest BuildGatewayGetRequest(std::string url,
+                                         std::string_view api_key) {
   pike::HttpRequest request{
       .method = "GET",
       .url = std::move(url),
@@ -345,8 +345,11 @@ Result<std::string> GetFromGateway(pike::HttpClient& http, std::string url,
         {.name = "Authorization", .value = "Bearer " + std::string{api_key}});
   }
   request.headers.push_back({.name = "User-Agent", .value = "pike/0.1"});
+  return request;
+}
 
-  auto response = http.Send(std::move(request));
+Result<std::string> ExtractGatewayResponseBody(
+    Result<pike::HttpResponse> response) {
   if (!response.has_value()) {
     return Fail(
         response.error().code,
@@ -359,6 +362,41 @@ Result<std::string> GetFromGateway(pike::HttpClient& http, std::string url,
         "Model gateway returned HTTP " + std::to_string(response->http_status));
   }
   return std::move(response->body);
+}
+
+Result<std::string> GetFromGateway(pike::HttpClient& http, std::string url,
+                                   std::string_view api_key) {
+  return ExtractGatewayResponseBody(
+      http.Send(BuildGatewayGetRequest(std::move(url), api_key)));
+}
+
+Status ValidateMagpieHello(std::string_view root_base_url,
+                           std::string_view hello_text) {
+  HelloWire hello;
+  if (glz::read<kReadOpts>(hello, hello_text) || hello.name != "magpie") {
+    return Fail(ErrorCode::kParseError,
+                "Gateway at " + std::string{root_base_url} + " is not magpie");
+  }
+  return Ok();
+}
+
+Result<std::vector<ModelInfo>> ValidateGatewayModelList(
+    const std::vector<ModelInfo>& models) {
+  std::vector<ModelInfo> validated;
+  validated.reserve(models.size());
+  for (const ModelInfo& model : models) {
+    if (model.id.empty()) {
+      return Fail(ErrorCode::kInvalidArgument, "gateway model id is empty");
+    }
+    for (const ModelInfo& existing : validated) {
+      if (existing.id == model.id) {
+        return Fail(ErrorCode::kAlreadyExists,
+                    "duplicate gateway model id '" + model.id + "'");
+      }
+    }
+    validated.push_back(model);
+  }
+  return validated;
 }
 
 std::optional<double> ParseNonNegativeDouble(std::string_view text) {
@@ -613,6 +651,38 @@ ModelInfo ParseCatalogModel(const CatalogModelWire& wire) {
   info.pricing = ParseCatalogPricing(wire);
   info.prompt_cache = ParsePromptCacheMetadata(wire);
   return info;
+}
+
+Result<MagpieCatalog> ParseMagpieCatalogPayload(
+    ResolvedGatewayEndpoint endpoint, std::string_view models_text) {
+  CatalogWire wire;
+  if (const auto ec = glz::read<kReadOpts>(wire, models_text); ec) {
+    return Fail(ErrorCode::kParseError, "Invalid gateway model catalog: " +
+                                            glz::format_error(ec, models_text));
+  }
+
+  MagpieCatalog catalog;
+  catalog.base_url = std::move(endpoint.api_base_url);
+  catalog.api_key = std::move(endpoint.api_key);
+  catalog.session_affinity_header = std::move(endpoint.session_affinity_header);
+  catalog.cache_retention = endpoint.cache_retention;
+  catalog.models.reserve(wire.data.size());
+  for (const CatalogModelWire& model : wire.data) {
+    if (model.id.empty()) {
+      return Fail(ErrorCode::kParseError,
+                  "Gateway returned a model without an id");
+    }
+    catalog.models.push_back(ParseCatalogModel(model));
+  }
+
+  if (const char* model = std::getenv("PIKE_MODEL");
+      model != nullptr && *model != '\0') {
+    catalog.default_model = model;
+  } else if (const ModelInfo* first = FirstChatOrAnyModel(catalog.models);
+             first != nullptr) {
+    catalog.default_model = first->id;
+  }
+  return catalog;
 }
 
 // ---- Chat Completions wire helpers ----
@@ -1131,6 +1201,14 @@ struct MagpieGateway::Impl {
 
   ~Impl() {
     *alive = false;
+    auto refreshes = std::move(active_refreshes);
+    active_refreshes.clear();
+    for (auto& [id, cancel] : refreshes) {
+      (void)id;
+      if (cancel) {
+        cancel();
+      }
+    }
     const std::vector<OpId> ops = active_ops;
     active_ops.clear();
     for (const OpId op : ops) {
@@ -1158,11 +1236,61 @@ struct MagpieGateway::Impl {
     }
   }
 
+  void EraseActiveRefresh(std::uint64_t id) {
+    active_refreshes.erase(
+        std::remove_if(active_refreshes.begin(), active_refreshes.end(),
+                       [id](const auto& pair) { return pair.first == id; }),
+        active_refreshes.end());
+  }
+
+  Result<void> UpdateCatalog(const MagpieCatalog& catalog) {
+    if (catalog.models.empty()) {
+      return Fail(ErrorCode::kInvalidArgument, "gateway catalog is empty");
+    }
+    const bool has_chat = std::any_of(
+        catalog.models.begin(), catalog.models.end(),
+        [](const ModelInfo& model) { return model.kind == ModelKind::kChat; });
+    if (!has_chat) {
+      return Fail(
+          ErrorCode::kNotFound,
+          "Model gateway has no chat models; add a provider in gateway");
+    }
+    PIKE_ASSIGN_OR_RETURN(std::vector<ModelInfo> validated,
+                          ValidateGatewayModelList(catalog.models));
+
+    config.models = std::move(validated);
+    if (!catalog.base_url.empty()) {
+      config.base_url = catalog.base_url;
+    }
+    config.api_key = catalog.api_key;
+    if (!catalog.session_affinity_header.empty()) {
+      config.session_affinity_header = catalog.session_affinity_header;
+    }
+    if (catalog.cache_retention.has_value()) {
+      config.cache_retention = catalog.cache_retention;
+    }
+    config.default_model = catalog.default_model;
+
+    if (active_model.empty() || FindModel(active_model) == nullptr) {
+      if (const ModelInfo* selected = catalog.FindModel(catalog.default_model);
+          selected != nullptr && selected->kind == ModelKind::kChat) {
+        active_model = selected->id;
+      } else if (const ModelInfo* first = FirstChatOrAnyModel(config.models);
+                 first != nullptr) {
+        active_model = first->id;
+      }
+    }
+    return Ok();
+  }
+
   EventLoop& loop;
   pike::HttpClient& http;
   Config config;
   std::string active_model{};
   std::vector<OpId> active_ops{};
+  std::vector<std::pair<std::uint64_t, std::move_only_function<void()>>>
+      active_refreshes{};
+  std::uint64_t next_refresh_id{1};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
 };
 
@@ -1176,50 +1304,153 @@ Result<MagpieCatalog> MagpieGateway::DiscoverCatalog(
         std::string hello_text,
         GetFromGateway(http, endpoint.root_base_url + "/api/hello",
                        endpoint.api_key));
-    HelloWire hello;
-    if (glz::read<kReadOpts>(hello, hello_text) || hello.name != "magpie") {
-      return Fail(ErrorCode::kParseError,
-                  "Gateway at " + endpoint.root_base_url + " is not magpie");
-    }
+    PIKE_TRY(ValidateMagpieHello(endpoint.root_base_url, hello_text));
   }
 
   PIKE_ASSIGN_OR_RETURN(std::string models_text,
                         GetFromGateway(http, endpoint.api_base_url + "/models",
                                        endpoint.api_key));
-  CatalogWire wire;
-  if (const auto ec = glz::read<kReadOpts>(wire, models_text); ec) {
-    return Fail(ErrorCode::kParseError, "Invalid gateway model catalog: " +
-                                            glz::format_error(ec, models_text));
-  }
-
-  MagpieCatalog catalog;
-  catalog.base_url = std::move(endpoint.api_base_url);
-  catalog.api_key = std::move(endpoint.api_key);
-  catalog.session_affinity_header = std::move(endpoint.session_affinity_header);
-  catalog.cache_retention = endpoint.cache_retention;
-  catalog.models.reserve(wire.data.size());
-  for (const CatalogModelWire& model : wire.data) {
-    if (model.id.empty()) {
-      return Fail(ErrorCode::kParseError,
-                  "Gateway returned a model without an id");
-    }
-    catalog.models.push_back(ParseCatalogModel(model));
-  }
-
-  if (const char* model = std::getenv("PIKE_MODEL");
-      model != nullptr && *model != '\0') {
-    catalog.default_model = model;
-  } else if (const ModelInfo* first = FirstChatOrAnyModel(catalog.models);
-             first != nullptr) {
-    catalog.default_model = first->id;
-  }
-  return catalog;
+  return ParseMagpieCatalogPayload(std::move(endpoint), models_text);
 }
 
 Result<MagpieCatalog> MagpieGateway::DiscoverCatalog(
     EventLoop& loop, GatewayDiscoveryOptions options) {
   PIKE_ASSIGN_OR_RETURN(pike::HttpClient http, pike::HttpClient::Create(loop));
   return DiscoverCatalog(http, std::move(options));
+}
+
+pike::AsyncOp MagpieGateway::StartDiscoverCatalog(
+    EventLoop& loop, pike::HttpClient& http, CatalogCallback on_complete,
+    GatewayDiscoveryOptions options) {
+  const pike::OpId op = loop.CreateOp();
+  auto resolved = ResolveGatewayEndpoint(options);
+  if (!resolved.has_value()) {
+    if (on_complete) {
+      on_complete(std::unexpected(std::move(resolved.error())));
+    }
+    loop.Complete(op);
+    return pike::AsyncOp{.op = op};
+  }
+
+  struct DiscoverState : std::enable_shared_from_this<DiscoverState> {
+    EventLoop& loop;
+    pike::HttpClient& http;
+    ResolvedGatewayEndpoint endpoint;
+    CatalogCallback on_complete;
+    pike::OpId op{0};
+    std::optional<pike::OpId> active_http_op{};
+    bool done{false};
+
+    DiscoverState(EventLoop& loop_ref, pike::HttpClient& http_ref,
+                  ResolvedGatewayEndpoint ep, CatalogCallback cb,
+                  pike::OpId op_id)
+        : loop(loop_ref),
+          http(http_ref),
+          endpoint(std::move(ep)),
+          on_complete(std::move(cb)),
+          op(op_id) {}
+
+    void Finish(Result<MagpieCatalog> result) {
+      if (done) {
+        return;
+      }
+      done = true;
+      active_http_op.reset();
+      CatalogCallback cb = std::move(on_complete);
+      if (cb) {
+        cb(std::move(result));
+      }
+      loop.Complete(op);
+    }
+
+    void StartModelsRequest() {
+      if (done) {
+        return;
+      }
+      auto self = shared_from_this();
+      auto started = http.StartBuffered(
+          BuildGatewayGetRequest(endpoint.api_base_url + "/models",
+                                 endpoint.api_key),
+          16u << 20, [self](Result<pike::HttpResponse> response) mutable {
+            if (self->done) {
+              return;
+            }
+            self->active_http_op.reset();
+            auto body = ExtractGatewayResponseBody(std::move(response));
+            if (!body.has_value()) {
+              self->Finish(std::unexpected(std::move(body.error())));
+              return;
+            }
+            self->Finish(
+                ParseMagpieCatalogPayload(std::move(self->endpoint), *body));
+          });
+      if (!started.has_value()) {
+        Finish(std::unexpected(std::move(started.error())));
+        return;
+      }
+      if (!done) {
+        active_http_op = *started;
+      }
+    }
+
+    void Start() {
+      if (!endpoint.verify_magpie_hello) {
+        StartModelsRequest();
+        return;
+      }
+      auto self = shared_from_this();
+      auto started = http.StartBuffered(
+          BuildGatewayGetRequest(endpoint.root_base_url + "/api/hello",
+                                 endpoint.api_key),
+          1u << 20, [self](Result<pike::HttpResponse> response) mutable {
+            if (self->done) {
+              return;
+            }
+            self->active_http_op.reset();
+            auto body = ExtractGatewayResponseBody(std::move(response));
+            if (!body.has_value()) {
+              self->Finish(std::unexpected(std::move(body.error())));
+              return;
+            }
+            if (const Status st =
+                    ValidateMagpieHello(self->endpoint.root_base_url, *body);
+                !st.has_value()) {
+              self->Finish(std::unexpected(st.error()));
+              return;
+            }
+            self->StartModelsRequest();
+          });
+      if (!started.has_value()) {
+        Finish(std::unexpected(std::move(started.error())));
+        return;
+      }
+      if (!done) {
+        active_http_op = *started;
+      }
+    }
+  };
+
+  auto state = std::make_shared<DiscoverState>(loop, http, std::move(*resolved),
+                                               std::move(on_complete), op);
+  state->Start();
+
+  return pike::AsyncOp{
+      .op = op,
+      .cancel =
+          [state]() {
+            if (state->done) {
+              return;
+            }
+            state->done = true;
+            if (state->active_http_op.has_value()) {
+              const pike::OpId http_op = *state->active_http_op;
+              state->active_http_op.reset();
+              (void)state->http.Cancel(http_op);
+            }
+            state->on_complete = {};
+            state->loop.Complete(state->op);
+          },
+  };
 }
 
 Result<MagpieGateway> MagpieGateway::Connect(EventLoop& loop,
@@ -1260,21 +1491,7 @@ Result<MagpieGateway> MagpieGateway::Create(EventLoop& loop,
     config.session_affinity_header = std::string{kDefaultSessionAffinityHeader};
   }
 
-  std::vector<ModelInfo> validated;
-  validated.reserve(config.models.size());
-  for (const ModelInfo& model : config.models) {
-    if (model.id.empty()) {
-      return Fail(ErrorCode::kInvalidArgument, "gateway model id is empty");
-    }
-    for (const ModelInfo& existing : validated) {
-      if (existing.id == model.id) {
-        return Fail(ErrorCode::kAlreadyExists,
-                    "duplicate gateway model id '" + model.id + "'");
-      }
-    }
-    validated.push_back(model);
-  }
-  config.models = std::move(validated);
+  PIKE_ASSIGN_OR_RETURN(config.models, ValidateGatewayModelList(config.models));
 
   MagpieGateway gateway;
   gateway.impl_ = std::make_unique<Impl>(loop, http, std::move(config));
@@ -1484,6 +1701,85 @@ std::optional<ModelInfo> MagpieGateway::ResolveModel(
 
 std::vector<ModelInfo> MagpieGateway::CatalogModels() const {
   return impl_->config.models;
+}
+
+Result<void> MagpieGateway::UpdateCatalog(const MagpieCatalog& catalog) {
+  return impl_->UpdateCatalog(catalog);
+}
+
+pike::AsyncOp MagpieGateway::StartRefreshCatalog(
+    CatalogRefreshCallback on_complete) {
+  Impl* raw_impl = impl_.get();
+  const std::shared_ptr<bool> alive = impl_->alive;
+  const std::uint64_t refresh_id = impl_->next_refresh_id++;
+
+  struct RefreshState {
+    CatalogRefreshCallback on_complete{};
+    pike::AsyncOp discover_op{};
+    bool done{false};
+  };
+  auto state = std::make_shared<RefreshState>();
+  state->on_complete = std::move(on_complete);
+
+  GatewayDiscoveryOptions opts;
+  opts.base_url = impl_->config.base_url;
+  opts.api_key = impl_->config.api_key;
+  opts.session_affinity_header = impl_->config.session_affinity_header;
+  opts.cache_retention = impl_->config.cache_retention;
+
+  pike::AsyncOp discover_op = StartDiscoverCatalog(
+      impl_->loop, impl_->http,
+      [raw_impl, alive, refresh_id,
+       state](Result<MagpieCatalog> catalog) mutable {
+        if (state->done) {
+          return;
+        }
+        state->done = true;
+        if (!*alive) {
+          return;
+        }
+        raw_impl->EraseActiveRefresh(refresh_id);
+        CatalogRefreshCallback cb = std::move(state->on_complete);
+        if (!catalog.has_value()) {
+          if (cb) {
+            cb(std::unexpected(std::move(catalog.error())));
+          }
+          return;
+        }
+        const Result<void> updated = raw_impl->UpdateCatalog(*catalog);
+        if (!updated.has_value()) {
+          if (cb) {
+            cb(std::unexpected(updated.error()));
+          }
+          return;
+        }
+        if (cb) {
+          cb(raw_impl->config.models);
+        }
+      },
+      std::move(opts));
+
+  const pike::OpId op = discover_op.op;
+  if (state->done) {
+    return pike::AsyncOp{.op = op};
+  }
+  state->discover_op = std::move(discover_op);
+  auto cancel_fn = [raw_impl, alive, refresh_id, state]() {
+    if (state->done) {
+      return;
+    }
+    state->done = true;
+    state->on_complete = {};
+    if (*alive) {
+      raw_impl->EraseActiveRefresh(refresh_id);
+    }
+    state->discover_op.Cancel();
+  };
+  impl_->active_refreshes.emplace_back(refresh_id, cancel_fn);
+  return pike::AsyncOp{
+      .op = op,
+      .cancel = std::move(cancel_fn),
+  };
 }
 
 namespace {

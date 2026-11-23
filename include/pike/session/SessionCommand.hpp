@@ -167,7 +167,9 @@ struct SetProjectTrust {
 // metadata and diagnostics via ReadModel (`/reload`, ADR-0008). Idle-only.
 struct ReloadResources {};
 
-// Runtime MCP server management (`/mcp`, ADR-0008). Idle-only.
+// Runtime MCP server management (`/mcp`, ADR-0008). Idle-only except `kSync`
+// (which projects async MCP startup completion and refreshes system-prompt
+// sections without rejecting an active Prompt Run).
 enum class McpAction : std::uint8_t {
   kStatus = 0,
   kReconnect,
@@ -175,12 +177,15 @@ enum class McpAction : std::uint8_t {
   kDisable,
   kSetExposure,
   kLogout,
+  kSync,
 };
 
 struct ManageMcp {
   McpAction action{McpAction::kStatus};
   std::string server{};
   std::string exposure{};
+  // Optional status/diagnostic message carried by `kSync`.
+  std::string status_message{};
 };
 
 // Cancels an active user shell command (`!`/`!!` / RPC `abort_bash`) without

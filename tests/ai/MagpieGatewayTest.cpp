@@ -1105,3 +1105,84 @@ TEST_CASE("MagpieGateway: Connect rejects non-chat PIKE_MODEL selection") {
   REQUIRE_FALSE(res.has_value());
   CHECK(res.error().code == pike::ErrorCode::kInvalidArgument);
 }
+
+TEST_CASE(
+    "MagpieGateway: StartDiscoverCatalog and StartRefreshCatalog refresh "
+    "models asynchronously and support cancellation") {
+  pike::EventLoop loop;
+  bool served_v2 = false;
+  bool hang_models = false;
+  int models_requests = 0;
+
+  LoopbackHttpServer server(loop, [&](std::string_view request) {
+    HttpResponseScript response;
+    if (request.starts_with("GET /api/hello ")) {
+      response.chunks = {R"({"name":"magpie","version":"1"})"};
+      return response;
+    }
+    ++models_requests;
+    if (hang_models) {
+      response.hang = true;
+      return response;
+    }
+    if (!served_v2) {
+      response.chunks = {
+          R"({"data":[{"id":"anthropic/claude-v1","provider":"anthropic","context_window":100000,"reasoning_levels":["low","high"]}]})"};
+    } else {
+      response.chunks = {
+          R"({"data":[{"id":"anthropic/claude-v1","provider":"anthropic","context_window":200000,"reasoning_levels":["low","high","max"]},{"id":"openai/gpt-new","provider":"openai","context_window":128000},{"id":"classifier/guard","kind":"classifier"}]})"};
+    }
+    return response;
+  });
+  REQUIRE(server.ok());
+
+  EnvGuard gw_url("PIKE_GATEWAY_URL");
+  EnvGuard gw_key("PIKE_GATEWAY_KEY");
+  EnvGuard magpie_url("PIKE_MAGPIE_URL", server.BaseUrl());
+  EnvGuard magpie_key("PIKE_MAGPIE_KEY", "magpie-refresh-test");
+  EnvGuard model_env("PIKE_MODEL");
+  EnvGuard retention("PIKE_CACHE_RETENTION");
+
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+  auto gateway = MagpieGateway::Connect(loop, *http);
+  REQUIRE(gateway.has_value());
+  CHECK(gateway->Models().size() == 1);
+  CHECK(gateway->ActiveModel() == "anthropic/claude-v1");
+  CHECK_FALSE(gateway->ValidateModel("openai/gpt-new").has_value());
+
+  // Switch gateway response to v2 and trigger non-blocking refresh.
+  served_v2 = true;
+  std::optional<pike::Result<std::vector<ModelInfo>>> refreshed;
+  pike::AsyncOp refresh_op = gateway->StartRefreshCatalog(
+      [&refreshed](pike::Result<std::vector<ModelInfo>> res) {
+        refreshed = std::move(res);
+      });
+  REQUIRE_FALSE(refreshed.has_value());
+  const auto deadline = pike::EventLoop::Now() + std::chrono::seconds{5};
+  REQUIRE(loop.RunUntil(refresh_op.op, deadline).has_value());
+  REQUIRE(refreshed.has_value());
+  REQUIRE(refreshed->has_value());
+  CHECK(refreshed->value().size() == 3);
+  CHECK(gateway->Models().size() == 3);
+  CHECK(gateway->ActiveModel() == "anthropic/claude-v1");
+
+  const auto updated_v1 = gateway->ResolveModel("anthropic/claude-v1");
+  REQUIRE(updated_v1.has_value());
+  CHECK(updated_v1->context_window == 200000);
+  CHECK(updated_v1->MaxThinkingLevel() == ThinkingLevel::kMax);
+  CHECK(gateway->SelectModel("openai/gpt-new").has_value());
+  CHECK(gateway->ActiveModel() == "openai/gpt-new");
+
+  // Cancelling an in-flight refresh against a hanging server completes cleanly
+  // without invoking the callback.
+  hang_models = true;
+  bool cancelled_cb_invoked = false;
+  pike::AsyncOp hanging_op = gateway->StartRefreshCatalog(
+      [&cancelled_cb_invoked](pike::Result<std::vector<ModelInfo>>) {
+        cancelled_cb_invoked = true;
+      });
+  hanging_op.Cancel();
+  CHECK_FALSE(cancelled_cb_invoked);
+  CHECK(models_requests >= 2);
+}

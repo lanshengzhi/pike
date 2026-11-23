@@ -181,6 +181,9 @@ class TuiController final : public OverlayHost {
   void SwitchSession(const std::string& session_path_or_id);
   void StartNewSession();
 
+  [[nodiscard]] std::vector<SelectorItem> BuildModelSelectorItems() const;
+  [[nodiscard]] std::vector<SelectorItem> BuildScopedModelSelectorItems() const;
+  void RefreshModelsAsync();
   void OpenModelSelector();
   void OpenThinkingSelector();
   void OpenScopedModelsOverlay();
@@ -232,6 +235,7 @@ class TuiController final : public OverlayHost {
   bool open_resume_picker_{false};
   bool exit_requested_{false};
   std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  pike::AsyncOp active_model_refresh_op_{};
   std::array<std::optional<RgbColor>, 16> pending_palette_{};
 };
 

@@ -77,6 +77,20 @@ class ProviderAdapter {
     return {};
   }
 
+  using CatalogRefreshCallback =
+      std::move_only_function<void(pike::Result<std::vector<ModelInfo>>)>;
+
+  // Re-fetches the model catalog from the backing provider without blocking
+  // the EventLoop (ADR-0011, ADR-0012). Default implementation (e.g.
+  // MockAdapter) is a deterministic no-op returning CatalogModels().
+  [[nodiscard]] virtual pike::AsyncOp StartRefreshCatalog(
+      CatalogRefreshCallback on_complete) {
+    if (on_complete) {
+      on_complete(CatalogModels());
+    }
+    return {};
+  }
+
   using JsonCompletionCallback =
       std::move_only_function<void(pike::Result<std::string>)>;
 

@@ -218,8 +218,12 @@ struct McpStdioClient::Impl {
   }
 
   void FailClient(McpProtocolError error) {
+    const std::shared_ptr<bool> alive_ref = alive;
     peer.Fail(std::move(error));
     FailAllPending(TerminalErrorOrFallback());
+    if (!*alive_ref) {
+      return;
+    }
     if (server_op != 0 && !server_exited) {
       (void)procs.Cancel(server_op);
     }
@@ -542,8 +546,14 @@ struct McpStdioClient::Impl {
               if (cancel) {
                 cancel();
               }
+              if (!*state->alive || state->done) {
+                return;
+              }
               state->impl->FailClient(state->impl->peer.Error(
                   McpErrorKind::kCancelled, "Operation aborted"));
+              if (!*state->alive || state->done) {
+                return;
+              }
               state->Finish(
                   std::unexpected(state->impl->TerminalErrorOrFallback()));
             },

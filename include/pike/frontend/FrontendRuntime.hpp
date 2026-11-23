@@ -35,6 +35,8 @@ class FrontendRuntime {
  public:
   using OAuthPromptCallback =
       std::function<void(std::string_view server_name, std::string_view url)>;
+  using ModelRefreshCallback =
+      std::move_only_function<void(pike::Result<std::size_t>)>;
 
   struct ToolFlags {
     // `--tools` / `-t` values (comma-separated allowlist or `+name`/`-name`).
@@ -60,6 +62,13 @@ class FrontendRuntime {
     // Explicit `--thinking <level>` override (takes precedence over
     // `:<thinking>` suffixes on `--model` or `--models`).
     std::optional<pike::ai::ThinkingLevel> thinking_level{};
+    // When true (interactive TUI and `--mode rpc`), Open() returns immediately
+    // without blocking on MCP server initialization and projects MCP
+    // readiness/diagnostics into the active session ReadModel once complete.
+    bool async_mcp_startup{false};
+    // Offline mode (`--offline` / `PIKE_OFFLINE=1`): disables network catalog
+    // refresh operations and keeps startup/refresh deterministic.
+    bool offline{false};
   };
 
   ~FrontendRuntime();
@@ -115,6 +124,14 @@ class FrontendRuntime {
   [[nodiscard]] pike::Result<std::optional<pike::ai::ThinkingLevel>>
   CycleThinkingLevel();
 
+  // Re-fetches the model catalog asynchronously on the EventLoop without
+  // blocking (ADR-0011, ADR-0012), updating AvailableModels(), ModelIds(),
+  // ScopedModels(), adapter routing metadata, and the codemode model bridge.
+  // In offline mode or with MockAdapter, completes synchronously as a no-op
+  // without performing network I/O.
+  [[nodiscard]] pike::AsyncOp RefreshModels(
+      ModelRefreshCallback on_complete = {});
+
   [[nodiscard]] std::string_view ActiveModel() const noexcept;
   [[nodiscard]] std::string_view ProviderName() const noexcept;
   [[nodiscard]] const std::vector<std::string>& ModelIds() const noexcept;
@@ -128,6 +145,7 @@ class FrontendRuntime {
   [[nodiscard]] std::string_view WorkspaceRoot() const noexcept;
   [[nodiscard]] std::string_view SessionDir() const noexcept;
   [[nodiscard]] std::size_t McpToolCount() const noexcept;
+  [[nodiscard]] bool McpStartupPending() const noexcept;
   [[nodiscard]] std::uint32_t RecoveryMaxRetries() const noexcept;
   [[nodiscard]] std::vector<std::string> ActiveToolNames() const;
 

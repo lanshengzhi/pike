@@ -483,4 +483,36 @@ TEST_CASE("ParsePikeCli rejects invalid flags, enum values, and conflicts") {
       CHECK(r3.error().message.find("in print mode") != std::string::npos);
     }
   }
+
+  SUBCASE("async_mcp_startup and offline flags propagate by mode") {
+    const std::array<std::string_view, 4> rpc_args{"pike", "--mode", "rpc",
+                                                   "--offline"};
+    auto rpc = ParsePikeCli(rpc_args);
+    REQUIRE(rpc.has_value());
+    if (rpc.has_value()) {
+      CHECK(rpc->action == CliAction::kRpc);
+      CHECK(rpc->runtime.async_mcp_startup);
+      CHECK(rpc->runtime.offline);
+    }
+
+    const std::array<std::string_view, 1> tui_args{"pike"};
+    auto tui = ParsePikeCli(tui_args, CliEnvironment{.stdin_tty = true,
+                                                     .stdout_tty = true,
+                                                     .env_offline = "1"});
+    REQUIRE(tui.has_value());
+    if (tui.has_value()) {
+      CHECK(tui->action == CliAction::kTui);
+      CHECK(tui->runtime.async_mcp_startup);
+      CHECK(tui->runtime.offline);
+    }
+
+    const std::array<std::string_view, 3> print_args{"pike", "-p", "hi"};
+    auto print = ParsePikeCli(print_args);
+    REQUIRE(print.has_value());
+    if (print.has_value()) {
+      CHECK(print->action == CliAction::kPrint);
+      CHECK_FALSE(print->runtime.async_mcp_startup);
+      CHECK_FALSE(print->runtime.offline);
+    }
+  }
 }

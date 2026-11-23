@@ -1011,3 +1011,37 @@ TEST_CASE(
 
   CHECK(rpc.CloseAndWait() == 0);
 }
+
+TEST_CASE(
+    "RPC E2E: slow MCP server does not block stdin command admission or clean "
+    "shutdown") {
+  TempDir work{"/tmp/pike-rpc-async-mcp-XXXXXX"};
+  REQUIRE(!work.Path().empty());
+
+  const std::string mcp_path = work.Path() + "/mcp.json";
+  const std::string mcp_json =
+      std::string{R"({"mcpServers":{"slow":{"command":")"} +
+      PIKE_FAKE_MCP_SERVER_BIN +
+      R"(","args":["slow-init"],"exposure":"direct"}}})";
+  WriteFile(mcp_path, mcp_json);
+
+  const std::vector<std::string> env{
+      "PATH=/usr/local/bin:/usr/bin:/bin",
+      "HOME=" + work.Path(),
+      "PIKE_PROVIDER=mock",
+      "PIKE_WORKSPACE=" + work.Path(),
+      "PIKE_AGENT_DIR=" + work.Path() + "/agent",
+      "PIKE_MCP_CONFIG=" + mcp_path,
+  };
+
+  RpcPipeClient rpc;
+  REQUIRE(rpc.Spawn({"--mode", "rpc", "--no-session"}, env, work.Path()));
+
+  rpc.SendLine(R"({"id":"st_fast","type":"get_state"})");
+  auto resp = rpc.WaitResponse("st_fast", nullptr, /*timeout_ms=*/2000);
+  REQUIRE(resp.has_value());
+  CHECK((*resp)["success"].get<bool>() == true);
+  CHECK((*resp)["data"]["isStreaming"].get<bool>() == false);
+
+  CHECK(rpc.CloseAndWait() == 0);
+}

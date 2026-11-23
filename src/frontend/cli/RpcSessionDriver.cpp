@@ -158,6 +158,11 @@ struct RpcSessionDriver::Impl {
               OnReadModelEvent(event);
             })) {}
 
+  ~Impl() {
+    *alive = false;
+    active_model_refresh_op.Cancel();
+  }
+
   void Emit(std::string_view line) const {
     if (emit_line) {
       emit_line(line);
@@ -318,7 +323,7 @@ struct RpcSessionDriver::Impl {
   }
 
   bool TryDispatchQueryCommand(const std::optional<std::string>& id,
-                               const std::string& type) {
+                               const std::string& type, const JsonObj& obj) {
     if (type == "get_state") {
       HandleGetState(id);
       return true;
@@ -364,7 +369,15 @@ struct RpcSessionDriver::Impl {
       return true;
     }
     if (type == "get_available_models") {
-      HandleGetAvailableModels(id);
+      if (GetOptionalBool(obj, "refresh").value_or(false)) {
+        HandleRefreshModels(id, "get_available_models");
+      } else {
+        HandleGetAvailableModels(id);
+      }
+      return true;
+    }
+    if (type == "refresh_models") {
+      HandleRefreshModels(id, "refresh_models");
       return true;
     }
     if (type == "get_available_thinking_levels") {
@@ -598,7 +611,7 @@ struct RpcSessionDriver::Impl {
           pike::session::SessionCommand{pike::session::AbortRetry{}});
       return;
     }
-    if (TryDispatchQueryCommand(id, type) ||
+    if (TryDispatchQueryCommand(id, type, obj) ||
         TryDispatchSettingsCommand(id, type, obj) ||
         TryDispatchSessionCommand(id, type, obj)) {
       return;
@@ -838,7 +851,7 @@ struct RpcSessionDriver::Impl {
     Emit(MakeObjectResponse(id, "cycle_model", std::move(data)));
   }
 
-  void HandleGetAvailableModels(const std::optional<std::string>& id) {
+  JsonObj BuildAvailableModelsData() const {
     JsonArr models;
     if (!runtime.AvailableModels().empty()) {
       for (const pike::ai::ModelInfo& m : runtime.AvailableModels()) {
@@ -850,8 +863,39 @@ struct RpcSessionDriver::Impl {
       models.push_back(BuildModelInfoJson(*cur, runtime.ProviderName()));
     }
     JsonObj data;
-    data["models"] = models;
-    Emit(MakeObjectResponse(id, "get_available_models", std::move(data)));
+    data["models"] = std::move(models);
+    return data;
+  }
+
+  void HandleGetAvailableModels(const std::optional<std::string>& id) {
+    Emit(MakeObjectResponse(id, "get_available_models",
+                            BuildAvailableModelsData()));
+  }
+
+  void HandleRefreshModels(const std::optional<std::string>& id,
+                           std::string_view command_name) {
+    if (pending_model_refresh.has_value()) {
+      Emit(MakeErrorResponse(id, command_name,
+                             "model catalog refresh is already running"));
+      return;
+    }
+    pending_model_refresh =
+        PendingRpc{.id = id, .command = std::string{command_name}};
+    active_model_refresh_op = runtime.RefreshModels(
+        [this, alive_ref = alive](pike::Result<std::size_t> res) {
+          if (!*alive_ref || !pending_model_refresh.has_value()) {
+            return;
+          }
+          PendingRpc req = std::move(*pending_model_refresh);
+          pending_model_refresh.reset();
+          active_model_refresh_op = {};
+          if (!res.has_value()) {
+            Emit(MakeErrorResponse(req.id, req.command, res.error().message));
+            return;
+          }
+          Emit(MakeObjectResponse(req.id, req.command,
+                                  BuildAvailableModelsData()));
+        });
   }
 
   void HandleSetThinkingLevel(const std::optional<std::string>& id,
@@ -923,6 +967,9 @@ struct RpcSessionDriver::Impl {
   std::optional<PendingRpc> pending_prompt_ack{};
   std::optional<PendingRpc> pending_bash{};
   std::optional<PendingRpc> pending_compact{};
+  std::optional<PendingRpc> pending_model_refresh{};
+  pike::AsyncOp active_model_refresh_op{};
+  std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
   pike::session::ReadModelSubscription subscription;
 };
 

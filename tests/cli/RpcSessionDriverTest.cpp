@@ -625,4 +625,18 @@ TEST_CASE(
   }
 
   CHECK(RespSucceeded(docs, "ab1"));
+
+  // 3. refresh_models and get_available_models with refresh:true return models
+  // deterministically in mock/offline mode.
+  lines.clear();
+  driver.HandleLine(R"({"id":"rm1","type":"refresh_models"})");
+  driver.HandleLine(
+      R"({"id":"rm2","type":"get_available_models","refresh":true})");
+  docs = ParseAll(lines);
+  CHECK(RespSucceeded(docs, "rm1"));
+  CHECK(RespSucceeded(docs, "rm2"));
+  const auto* rm1_models =
+      ArrField(Field(FindResponse(docs, "rm1"), "data"), "models");
+  REQUIRE(rm1_models != nullptr);
+  CHECK_FALSE(rm1_models->empty());
 }

@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include "LoopbackHttpServer.hpp"
 #include "pike/cli/McpCommand.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -8,11 +9,18 @@
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/Result.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -90,6 +98,105 @@ bool WriteFile(const std::string& path, std::string_view content) {
 
 std::string HelloFixturePath() {
   return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
+}
+
+// Single-threaded forked loopback HTTP server serving /api/hello and reading
+// /v1/models dynamically from `catalog_path` on disk (and counting hits in
+// `counter_path`), so FrontendRuntime::Open + RefreshModels can exercise real
+// loopback MagpieGateway HTTP refreshes without worker threads.
+class ForkedLoopbackGateway {
+ public:
+  ForkedLoopbackGateway(std::string catalog_path, std::string counter_path)
+      : catalog_path_(std::move(catalog_path)),
+        counter_path_(std::move(counter_path)) {
+    int port_pipe[2]{-1, -1};
+    if (::pipe(port_pipe) != 0) {
+      return;
+    }
+    const pid_t child = ::fork();
+    if (child < 0) {
+      ::close(port_pipe[0]);
+      ::close(port_pipe[1]);
+      return;
+    }
+    if (child == 0) {
+      ::close(port_pipe[0]);
+      pike::EventLoop loop;
+      int models_hits = 0;
+      pike::testing::LoopbackHttpServer server(
+          loop, [&](std::string_view request) {
+            pike::testing::HttpResponseScript response;
+            if (request.starts_with("GET /api/hello ")) {
+              response.chunks = {R"({"name":"magpie","version":"1"})"};
+              return response;
+            }
+            if (request.starts_with("GET /v1/models ")) {
+              ++models_hits;
+              (void)WriteFile(counter_path_, std::to_string(models_hits));
+              std::ifstream in(catalog_path_);
+              std::ostringstream buf;
+              buf << in.rdbuf();
+              response.chunks = {buf.str()};
+              return response;
+            }
+            response.status = 404;
+            response.status_text = "Not Found";
+            response.chunks = {R"({"error":"not found"})"};
+            return response;
+          });
+      const std::uint16_t port = server.ok() ? server.port() : 0;
+      [[maybe_unused]] const ssize_t n =
+          ::write(port_pipe[1], &port, sizeof(port));
+      ::close(port_pipe[1]);
+      if (!server.ok()) {
+        ::_exit(1);
+      }
+      const pike::OpId forever = loop.CreateOp();
+      (void)loop.RunUntil(forever,
+                          pike::EventLoop::Now() + std::chrono::seconds{60});
+      ::_exit(0);
+    }
+
+    ::close(port_pipe[1]);
+    pid_ = child;
+    std::uint16_t port = 0;
+    if (::read(port_pipe[0], &port, sizeof(port)) ==
+        static_cast<ssize_t>(sizeof(port))) {
+      port_ = port;
+    }
+    ::close(port_pipe[0]);
+  }
+
+  ~ForkedLoopbackGateway() {
+    if (pid_ > 0) {
+      (void)::kill(pid_, SIGTERM);
+      int status = 0;
+      while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
+      }
+      pid_ = -1;
+    }
+  }
+
+  ForkedLoopbackGateway(const ForkedLoopbackGateway&) = delete;
+  ForkedLoopbackGateway& operator=(const ForkedLoopbackGateway&) = delete;
+
+  [[nodiscard]] bool ok() const noexcept { return pid_ > 0 && port_ != 0; }
+  [[nodiscard]] std::string BaseUrl() const {
+    return "http://127.0.0.1:" + std::to_string(port_);
+  }
+
+ private:
+  std::string catalog_path_{};
+  std::string counter_path_{};
+  pid_t pid_{-1};
+  std::uint16_t port_{0};
+};
+
+int ReadIntFile(const std::string& path) {
+  std::ifstream in(path);
+  int val = 0;
+  in >> val;
+  return val;
 }
 
 }  // namespace
@@ -715,5 +822,305 @@ TEST_CASE(
     CHECK(pike::cli::RunMcpCommand(rm_args, workspace, agent_dir, &out, &err) ==
           0);
     CHECK(out.find("Removed MCP server 'demo'") != std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "FrontendRuntime: async_mcp_startup returns immediately, delivers MCP "
+    "tools/state once ready, and handles early shutdown and /reload "
+    "cancellation") {
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string mcp_path = dir.Path() + "/mcp.json";
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", mcp_path};
+
+  SUBCASE("delayed MCP server completes asynchronously and updates ReadModel") {
+    const std::string mcp_json =
+        std::string{R"({"mcpServers":{"demo":{"command":")"} +
+        PIKE_FAKE_MCP_SERVER_BIN +
+        R"(","args":["delayed-init","150"],"exposure":"codemode"}}})";
+    REQUIRE(WriteFile(mcp_path, mcp_json));
+
+    FrontendRuntime::Options opts;
+    opts.session = pike::session::SessionOpenSpec::InMemory();
+    opts.async_mcp_startup = true;
+
+    const auto start = std::chrono::steady_clock::now();
+    auto runtime = FrontendRuntime::Open(std::move(opts));
+    const auto open_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+    REQUIRE(runtime.has_value());
+    CHECK(open_ms < 120);
+    CHECK((*runtime)->McpStartupPending());
+    CHECK((*runtime)->McpToolCount() == 0);
+    CHECK((*runtime)->Session().Snapshot().mcp_servers.empty());
+
+    pike::OpId ready_op = (*runtime)->Loop().CreateOp();
+    bool saw_mcp_update = false;
+    auto sub = (*runtime)->Session().Subscribe(
+        0, [&](const pike::session::ReadModelEvent& ev) {
+          if (const auto* patch =
+                  std::get_if<pike::session::ReadModelPatch>(&ev)) {
+            if (std::holds_alternative<pike::session::McpStateUpdated>(
+                    patch->payload)) {
+              saw_mcp_update = true;
+              (*runtime)->Loop().Complete(ready_op);
+            }
+          }
+        });
+    (void)sub.Drain();
+
+    REQUIRE((*runtime)
+                ->Loop()
+                .RunUntil(ready_op,
+                          pike::EventLoop::Now() + std::chrono::seconds{5})
+                .has_value());
+    CHECK(saw_mcp_update);
+    CHECK_FALSE((*runtime)->McpStartupPending());
+    CHECK((*runtime)->McpToolCount() == 2);
+
+    const auto active = (*runtime)->ActiveToolNames();
+    CHECK(std::find(active.begin(), active.end(), "codemode") != active.end());
+
+    const pike::session::ReadModelBase snap = (*runtime)->Session().Snapshot();
+    REQUIRE(snap.mcp_servers.size() == 1);
+    CHECK(snap.mcp_servers[0].name == "demo");
+    CHECK(snap.mcp_servers[0].state == "connected");
+    CHECK(snap.mcp_servers[0].tool_count == 2);
+
+    // Subsequent prompt commits a SystemMessageRecord including MCP Servers.
+    REQUIRE((*runtime)
+                ->Session()
+                .Submit(pike::session::SessionCommand{
+                    pike::session::SubmitPrompt{.prompt = "hello"}})
+                .has_value());
+    const auto after_turn = (*runtime)->Session().Snapshot();
+    bool saw_mcp_section = false;
+    for (const auto& rec : after_turn.records) {
+      if (const auto* sys =
+              std::get_if<pike::session::SystemMessageRecord>(&rec.record)) {
+        for (const auto& sec : sys->sections) {
+          if (sec.value.has_value() &&
+              sec.value->find("MCP Servers:") != std::string::npos &&
+              sec.value->find("demo") != std::string::npos) {
+            saw_mcp_section = true;
+          }
+        }
+      }
+    }
+    CHECK(saw_mcp_section);
+  }
+
+  SUBCASE("early close and destruction cancels hanging MCP startup cleanly") {
+    const std::string mcp_json =
+        std::string{R"({"mcpServers":{"hang":{"command":")"} +
+        PIKE_FAKE_MCP_SERVER_BIN +
+        R"(","args":["slow-init"],"exposure":"direct"}}})";
+    REQUIRE(WriteFile(mcp_path, mcp_json));
+
+    FrontendRuntime::Options opts;
+    opts.session = pike::session::SessionOpenSpec::InMemory();
+    opts.async_mcp_startup = true;
+
+    auto runtime = FrontendRuntime::Open(std::move(opts));
+    REQUIRE(runtime.has_value());
+    CHECK((*runtime)->McpStartupPending());
+    REQUIRE((*runtime)
+                ->Session()
+                .Submit(pike::session::SessionCommand{
+                    pike::session::CloseSession{}})
+                .has_value());
+    runtime->reset();
+  }
+
+  SUBCASE("/reload cancels pending async MCP startup and loads new config") {
+    const std::string slow_json =
+        std::string{R"({"mcpServers":{"hang":{"command":")"} +
+        PIKE_FAKE_MCP_SERVER_BIN +
+        R"(","args":["slow-init"],"exposure":"direct"}}})";
+    REQUIRE(WriteFile(mcp_path, slow_json));
+
+    FrontendRuntime::Options opts;
+    opts.session = pike::session::SessionOpenSpec::InMemory();
+    opts.async_mcp_startup = true;
+    auto runtime = FrontendRuntime::Open(std::move(opts));
+    REQUIRE(runtime.has_value());
+    CHECK((*runtime)->McpStartupPending());
+
+    const std::string fast_json =
+        std::string{R"({"mcpServers":{"fast":{"command":")"} +
+        PIKE_FAKE_MCP_SERVER_BIN +
+        R"(","args":["normal"],"exposure":"direct"}}})";
+    REQUIRE(WriteFile(mcp_path, fast_json));
+
+    pike::OpId reload_op = (*runtime)->Loop().CreateOp();
+    auto sub = (*runtime)->Session().Subscribe(
+        0, [&](const pike::session::ReadModelEvent& ev) {
+          if (const auto* patch =
+                  std::get_if<pike::session::ReadModelPatch>(&ev)) {
+            if (std::holds_alternative<pike::session::ResourcesReloaded>(
+                    patch->payload)) {
+              (*runtime)->Loop().Complete(reload_op);
+            }
+          }
+        });
+    (void)sub.Drain();
+
+    REQUIRE((*runtime)
+                ->Session()
+                .Submit(pike::session::SessionCommand{
+                    pike::session::ReloadResources{}})
+                .has_value());
+    if ((*runtime)->Session().HasActiveWork()) {
+      REQUIRE((*runtime)
+                  ->Loop()
+                  .RunUntil(reload_op,
+                            pike::EventLoop::Now() + std::chrono::seconds{5})
+                  .has_value());
+    } else {
+      (*runtime)->Loop().Complete(reload_op);
+    }
+
+    CHECK_FALSE((*runtime)->McpStartupPending());
+    CHECK((*runtime)->McpToolCount() == 2);
+    const auto snap = (*runtime)->Session().Snapshot();
+    REQUIRE(snap.mcp_servers.size() == 1);
+    CHECK(snap.mcp_servers[0].name == "fast");
+    CHECK(snap.mcp_servers[0].state == "connected");
+  }
+}
+
+TEST_CASE(
+    "FrontendRuntime: RefreshModels updates catalog, scoped models, and "
+    "adapter routing while respecting offline mode") {
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string catalog_path = dir.Path() + "/models.json";
+  const std::string counter_path = dir.Path() + "/hits.txt";
+
+  const std::string catalog_v1 = R"({"data":[
+    {"id":"anthropic/claude-v1","provider":"anthropic","context_window":200000,"reasoning_levels":["low","high"]}
+  ]})";
+  const std::string catalog_v2 = R"({"data":[
+    {"id":"anthropic/claude-v1","provider":"anthropic","context_window":200000,"reasoning_levels":["low","high"]},
+    {"id":"anthropic/claude-v2","provider":"anthropic","context_window":256000,"reasoning_levels":["medium","high","max"]},
+    {"id":"openai/gpt-new","provider":"openai","context_window":128000}
+  ]})";
+  REQUIRE(WriteFile(catalog_path, catalog_v1));
+
+  ForkedLoopbackGateway gateway{catalog_path, counter_path};
+  REQUIRE(gateway.ok());
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::nullopt};
+  ScopedEnv env_gw_url{"PIKE_GATEWAY_URL", std::nullopt};
+  ScopedEnv env_gw_key{"PIKE_GATEWAY_KEY", std::nullopt};
+  ScopedEnv env_magpie_url{"PIKE_MAGPIE_URL", gateway.BaseUrl()};
+  ScopedEnv env_magpie_key{"PIKE_MAGPIE_KEY", std::string{"test-key"}};
+  ScopedEnv env_model{"PIKE_MODEL", std::nullopt};
+  ScopedEnv env_offline{"PIKE_OFFLINE", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+
+  SUBCASE("online refresh discovers newly added gateway models") {
+    FrontendRuntime::Options opts;
+    opts.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tools.no_mcp = true;
+    opts.model_scope_patterns = {"anthropic/*"};
+    auto runtime = FrontendRuntime::Open(std::move(opts));
+    REQUIRE(runtime.has_value());
+
+    REQUIRE((*runtime)->AvailableModels().size() == 1);
+    CHECK((*runtime)->ModelIds() ==
+          std::vector<std::string>{"anthropic/claude-v1"});
+    REQUIRE((*runtime)->ScopedModels().size() == 1);
+    CHECK_FALSE((*runtime)->SwitchModel("anthropic/claude-v2").has_value());
+    const int hits_before = ReadIntFile(counter_path);
+    CHECK(hits_before == 1);
+
+    REQUIRE(WriteFile(catalog_path, catalog_v2));
+
+    std::optional<pike::Result<std::size_t>> refresh_res;
+    pike::AsyncOp op =
+        (*runtime)->RefreshModels([&refresh_res](pike::Result<std::size_t> r) {
+          refresh_res = std::move(r);
+        });
+    REQUIRE(
+        (*runtime)
+            ->Loop()
+            .RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
+            .has_value());
+    REQUIRE(refresh_res.has_value());
+    REQUIRE(refresh_res->has_value());
+    CHECK(**refresh_res == 3);
+    CHECK(ReadIntFile(counter_path) == hits_before + 1);
+
+    REQUIRE((*runtime)->AvailableModels().size() == 3);
+    CHECK((*runtime)->ModelIds().size() == 3);
+    REQUIRE((*runtime)->ScopedModels().size() == 2);
+    CHECK((*runtime)->ScopedModels()[0].model.id == "anthropic/claude-v1");
+    CHECK((*runtime)->ScopedModels()[1].model.id == "anthropic/claude-v2");
+
+    // Routing adapter metadata was updated so switching to the new model works.
+    REQUIRE((*runtime)->SwitchModel("anthropic/claude-v2").has_value());
+    CHECK((*runtime)->ActiveModel() == "anthropic/claude-v2");
+    const auto info = (*runtime)->CurrentModelInfo();
+    REQUIRE(info.has_value());
+    CHECK(info->context_window == 256000);
+  }
+
+  SUBCASE("offline mode skips network refresh and preserves cached snapshot") {
+    REQUIRE(WriteFile(catalog_path, catalog_v1));
+    FrontendRuntime::Options opts;
+    opts.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tools.no_mcp = true;
+    opts.offline = true;
+    auto runtime = FrontendRuntime::Open(std::move(opts));
+    REQUIRE(runtime.has_value());
+    const int hits_before = ReadIntFile(counter_path);
+
+    REQUIRE(WriteFile(catalog_path, catalog_v2));
+
+    std::optional<pike::Result<std::size_t>> refresh_res;
+    pike::AsyncOp op =
+        (*runtime)->RefreshModels([&refresh_res](pike::Result<std::size_t> r) {
+          refresh_res = std::move(r);
+        });
+    REQUIRE(refresh_res.has_value());
+    REQUIRE(refresh_res->has_value());
+    CHECK(**refresh_res == 1);
+    CHECK(ReadIntFile(counter_path) == hits_before);
+    CHECK((*runtime)->AvailableModels().size() == 1);
+    (void)op;
+  }
+
+  SUBCASE("MockAdapter refresh is a deterministic synchronous no-op") {
+    ScopedEnv mock_provider{"PIKE_PROVIDER", std::string{"mock"}};
+    ScopedEnv mock_models{
+        "PIKE_MOCK_MODELS",
+        std::string{R"([{"id":"mock/a","provider":"mock"}])"}};
+    FrontendRuntime::Options opts;
+    opts.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tools.no_mcp = true;
+    auto runtime = FrontendRuntime::Open(std::move(opts));
+    REQUIRE(runtime.has_value());
+
+    std::optional<pike::Result<std::size_t>> refresh_res;
+    pike::AsyncOp op =
+        (*runtime)->RefreshModels([&refresh_res](pike::Result<std::size_t> r) {
+          refresh_res = std::move(r);
+        });
+    REQUIRE(refresh_res.has_value());
+    REQUIRE(refresh_res->has_value());
+    CHECK(**refresh_res == 1);
+    CHECK((*runtime)->ModelIds() == std::vector<std::string>{"mock/a"});
+    (void)op;
   }
 }

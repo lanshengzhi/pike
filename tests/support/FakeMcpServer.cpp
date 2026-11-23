@@ -241,6 +241,18 @@ void SleepForever() {
   }
 }
 
+void SleepMillis(long delay_ms) {
+  if (delay_ms <= 0) {
+    return;
+  }
+  timespec ts{
+      .tv_sec = delay_ms / 1000,
+      .tv_nsec = (delay_ms % 1000) * 1'000'000L,
+  };
+  while (::nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+  }
+}
+
 constexpr const char* kInitializeResult =
     R"({"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fake-mcp","version":"1.0.0"}}})";
 constexpr const char* kResourcesInitializeResult =
@@ -299,6 +311,9 @@ int main(int argc, char** argv) {
   }
   (void)std::signal(SIGPIPE, SIG_IGN);
   const std::string mode = argv[1];
+  const long init_delay_ms = (mode == "delayed-init" && argc >= 3)
+                                 ? std::strtol(argv[2], nullptr, 10)
+                                 : 150;
   if (mode == "replay" && argc < 3) {
     std::fprintf(stderr, "usage: %s replay <transcript.jsonl>\n", argv[0]);
     return 2;
@@ -388,6 +403,9 @@ int main(int argc, char** argv) {
         Log("fake-mcp: request initialize");
         if (mode == "slow-init") {
           SleepForever();
+        }
+        if (mode == "delayed-init") {
+          SleepMillis(init_delay_ms);
         }
         const std::string id = ExtractNumericId(line);
         std::string frame =

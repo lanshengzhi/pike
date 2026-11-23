@@ -407,6 +407,17 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
 
 Result<void> SessionCoordinator::Impl::SubmitManageMcp(
     const ManageMcp& command) {
+  if (command.action == McpAction::kSync) {
+    RebuildSystemPromptSections();
+    std::vector<ReadMcpServer> servers =
+        config.mcp_runtime != nullptr ? config.mcp_runtime->SnapshotServers()
+                                      : broker.State().mcp_servers;
+    Publish(McpStateUpdated{
+        .servers = std::move(servers),
+        .status_message = command.status_message,
+    });
+    return Ok();
+  }
   if (command.action == McpAction::kStatus) {
     std::vector<ReadMcpServer> servers =
         config.mcp_runtime != nullptr ? config.mcp_runtime->SnapshotServers()
