@@ -1,10 +1,10 @@
 #pragma once
 
+#include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
-#include <functional>
-#include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -12,94 +12,76 @@
 
 namespace pike::cli {
 
-enum class CliParseAction : std::uint8_t {
-  kRun = 0,
-  kHelp,
+enum class CliAction : std::uint8_t {
+  kHelp = 0,
   kVersion,
+  kMcp,
+  kExport,
+  kListModels,
+  kRpc,
+  kTui,
+  kPrint,
 };
 
-struct CliParseResult {
-  CliParseAction action{CliParseAction::kRun};
+// Host environment facts supplied by main() (or faked in unit tests) so CLI
+// parsing and mode selection stay pure without calling getenv/isatty.
+struct CliEnvironment {
+  bool stdin_tty{false};
+  bool stdout_tty{false};
+  std::string_view env_offline{};
+};
+
+// Parsed and validated execution plan for one `pike` invocation.
+struct CliPlan {
+  CliAction action{CliAction::kPrint};
+
+  // kHelp / kVersion: formatted text to print on stdout.
   std::string output{};
-  std::string matched_subcommand{};
+
+  // kMcp: arguments following the leading `mcp` subcommand, forwarded verbatim
+  // to RunMcpCommand (matching pi's `args[0] === "mcp"` routing).
+  std::vector<std::string> mcp_args{};
+
+  // kExport: source JSONL path and optional HTML output path.
+  std::string export_input_path{};
+  std::string export_output_path{};
+
+  // kListModels: optional fuzzy search query.
+  std::optional<std::string> list_models_search{};
+
+  // kRpc / kTui / kPrint: validated runtime and session configuration.
+  pike::frontend::FrontendRuntime::Options runtime{};
+
+  // kTui / kPrint: positional prompt tokens (including `@path` arguments).
+  std::vector<std::string> prompt_parts{};
+
+  // kTui: interactive TUI options.
+  std::string tui_mode{};
+  std::string use_theme{};
+  bool open_resume_picker{false};
+
+  // kPrint: print-mode output format and explicitness flags.
+  bool json_mode{false};
+  bool explicit_non_interactive{false};
+  bool has_session_selection_flag{false};
+
+  // Process-wide flags.
+  bool offline{false};
 };
 
-class CliApp {
- public:
-  CliApp(std::string name, std::string description, std::string version);
+// Parses and validates a `pike` command line (`args[0]` is `argv[0]`).
+//
+// Returns `kInvalidArgument` with user-facing `Error: ...` text on unknown
+// flags, missing option values, invalid enum values (`--mode`, `--tui-mode`,
+// `--thinking`), conflicting session flags (`--fork`, `--session-id`), invalid
+// session IDs, or mode-incompatible flags (`--resume` in non-interactive
+// modes, `@file` arguments in RPC mode).
+[[nodiscard]] Result<CliPlan> ParsePikeCli(
+    std::span<const std::string_view> args, const CliEnvironment& env = {});
+[[nodiscard]] Result<CliPlan> ParsePikeCli(int argc, const char* const* argv,
+                                           const CliEnvironment& env = {});
 
-  CliApp& AddFlag(std::string long_name, std::string short_name,
-                  std::string description, bool* target);
-
-  CliApp& AddFlagCallback(std::string long_name, std::string short_name,
-                          std::string description,
-                          std::function<void()> callback);
-
-  CliApp& AddOption(std::string long_name, std::string short_name,
-                    std::string value_name, std::string description,
-                    std::string* target);
-
-  CliApp& AddMultiOption(std::string long_name, std::string short_name,
-                         std::string value_name, std::string description,
-                         std::vector<std::string>* target);
-
-  // Registers an option that takes an optional value (e.g.
-  // `--list-models [search]`). Sets `*present_target = true` whenever matched;
-  // consumes the following argument as `*value_target` only when it does not
-  // start with '-' or '@' (or when supplied via `--opt=value`).
-  CliApp& AddOptionalOption(std::string long_name, std::string short_name,
-                            std::string value_name, std::string description,
-                            bool* present_target, std::string* value_target);
-
-  CliApp& AddSubcommand(std::string name, std::string description);
-
-  void SetPositionalTarget(std::string value_name, std::string description,
-                           std::vector<std::string>* target);
-
-  [[nodiscard]] Result<CliParseResult> Parse(int argc,
-                                             const char* const* argv) const;
-  [[nodiscard]] Result<CliParseResult> Parse(
-      std::span<const std::string_view> args) const;
-
-  [[nodiscard]] std::string FormatHelp() const;
-  [[nodiscard]] std::string FormatVersion() const;
-
- private:
-  struct FlagDef {
-    std::string long_name;
-    std::string short_name;
-    std::string description;
-    bool* target{nullptr};
-    std::function<void()> callback{};
-  };
-
-  struct OptionDef {
-    std::string long_name;
-    std::string short_name;
-    std::string value_name;
-    std::string description;
-    std::string* target{nullptr};
-    std::vector<std::string>* multi_target{nullptr};
-    bool* optional_present{nullptr};
-  };
-
-  struct SubcommandDef {
-    std::string name;
-    std::string description;
-    std::unique_ptr<CliApp> app;
-  };
-
-  std::string name_;
-  std::string description_;
-  std::string version_;
-  std::vector<FlagDef> flags_;
-  std::vector<OptionDef> options_;
-  std::vector<SubcommandDef> subcommands_;
-  std::string positional_name_;
-  std::string positional_description_;
-  std::vector<std::string>* positional_target_{nullptr};
-};
-
-[[nodiscard]] CliApp MakeDefaultPikeCli();
+[[nodiscard]] std::string FormatPikeHelp();
+[[nodiscard]] std::string FormatPikeVersion();
 
 }  // namespace pike::cli

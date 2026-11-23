@@ -3,184 +3,484 @@
 #include "pike/cli/CliApp.hpp"
 
 #include <array>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-TEST_CASE(
-    "CliApp parses --version, --help, flags, options, subcommands, and "
-    "errors") {
-  SUBCASE("--version and -v return version output") {
-    auto app = pike::cli::MakeDefaultPikeCli();
+namespace {
+
+using pike::cli::CliAction;
+using pike::cli::CliEnvironment;
+using pike::cli::ParsePikeCli;
+
+}  // namespace
+
+TEST_CASE("ParsePikeCli handles --version, --help, and mcp subcommand") {
+  SUBCASE("--version and -v return formatted version") {
     const std::array<std::string_view, 2> args{"pike", "--version"};
-    auto res = app.Parse(args);
+    auto res = ParsePikeCli(args);
     REQUIRE(res.has_value());
-    CHECK(res->action == pike::cli::CliParseAction::kVersion);
-    CHECK(res->output.find("pike ") == 0);
+    if (res.has_value()) {
+      CHECK(res->action == CliAction::kVersion);
+      CHECK(res->output.find("pike ") == 0);
+    }
 
     const std::array<std::string_view, 2> short_args{"pike", "-v"};
-    auto short_res = app.Parse(short_args);
+    auto short_res = ParsePikeCli(short_args);
     REQUIRE(short_res.has_value());
-    CHECK(short_res->action == pike::cli::CliParseAction::kVersion);
-    CHECK(short_res->output == res->output);
+    if (short_res.has_value() && res.has_value()) {
+      CHECK(short_res->action == CliAction::kVersion);
+      CHECK(short_res->output == res->output);
+    }
   }
 
-  SUBCASE("--help and -h return formatted usage") {
-    auto app = pike::cli::MakeDefaultPikeCli();
+  SUBCASE("--help and -h include real options and mcp subcommand") {
     const std::array<std::string_view, 2> args{"pike", "--help"};
-    auto res = app.Parse(args);
+    auto res = ParsePikeCli(args);
     REQUIRE(res.has_value());
-    CHECK(res->action == pike::cli::CliParseAction::kHelp);
-    CHECK(res->output.find("Usage:") != std::string::npos);
-    CHECK(res->output.find("--version") != std::string::npos);
-    CHECK(res->output.find("--help") != std::string::npos);
+    if (res.has_value()) {
+      CHECK(res->action == CliAction::kHelp);
+      CHECK(res->output.find("Usage:") != std::string::npos);
+      CHECK(res->output.find("--version") != std::string::npos);
+      CHECK(res->output.find("--model") != std::string::npos);
+      CHECK(res->output.find("--list-models [SEARCH]") != std::string::npos);
+      CHECK(res->output.find("--mode") != std::string::npos);
+      CHECK(res->output.find("--fork") != std::string::npos);
+      CHECK(res->output.find("--approve") != std::string::npos);
+      CHECK(res->output.find("Subcommands:") != std::string::npos);
+      CHECK(res->output.find("mcp") != std::string::npos);
+    }
   }
 
-  SUBCASE("custom flags, options, positionals, and subcommands") {
-    pike::cli::CliApp app{"pike", "Pike coding-agent runtime", "0.1.0"};
-    bool print_mode = false;
-    std::string model;
-    std::vector<std::string> positionals;
-    app.AddFlag("--print", "-p", "Run in non-interactive print mode",
-                &print_mode);
-    app.AddOption("--model", "-m", "MODEL", "Model identifier", &model);
-    app.SetPositionalTarget("PROMPT", "Prompt text", &positionals);
-    auto& sessions = app.AddSubcommand("sessions", "Manage sessions");
-    bool json = false;
-    sessions.AddFlag("--json", "", "JSON output", &json);
+  SUBCASE("leading mcp token forwards all arguments verbatim") {
+    const std::array<std::string_view, 6> args{
+        "pike", "mcp", "add", "--project", "demo", "https://example.com"};
+    auto res = ParsePikeCli(args);
+    REQUIRE(res.has_value());
+    if (res.has_value()) {
+      CHECK(res->action == CliAction::kMcp);
+      CHECK(res->mcp_args == std::vector<std::string>{"add", "--project",
+                                                      "demo",
+                                                      "https://example.com"});
+    }
 
-    const std::array<std::string_view, 5> args{"pike", "-p", "--model=gpt-5",
-                                               "hello", "world"};
-    auto res = app.Parse(args);
+    const std::array<std::string_view, 3> help_args{"pike", "mcp", "--help"};
+    auto help_res = ParsePikeCli(help_args);
+    REQUIRE(help_res.has_value());
+    if (help_res.has_value()) {
+      CHECK(help_res->action == CliAction::kMcp);
+      CHECK(help_res->mcp_args == std::vector<std::string>{"--help"});
+    }
+  }
+
+  SUBCASE("non-leading mcp token stays a normal prompt argument (pi parity)") {
+    const std::array<std::string_view, 3> print_mcp{"pike", "-p", "mcp"};
+    auto res = ParsePikeCli(print_mcp);
+    REQUIRE(res.has_value());
+    if (res.has_value()) {
+      CHECK(res->action == CliAction::kPrint);
+      CHECK(res->explicit_non_interactive);
+      CHECK(res->prompt_parts == std::vector<std::string>{"mcp"});
+    }
+
+    const std::array<std::string_view, 4> verbose_mcp{"pike", "--verbose",
+                                                      "mcp", "status"};
+    auto res2 = ParsePikeCli(verbose_mcp);
+    REQUIRE(res2.has_value());
+    if (res2.has_value()) {
+      CHECK(res2->action == CliAction::kPrint);
+      CHECK(res2->prompt_parts == std::vector<std::string>{"mcp", "status"});
+    }
+  }
+}
+
+TEST_CASE("ParsePikeCli parses flags, repeatable options, --, and env") {
+  SUBCASE("core flags, repeatable options, --approve precedence, and --") {
+    const std::array<std::string_view, 22> args{
+        "pike",
+        "-p",
+        "--model=anthropic/sonnet:high",
+        "--models",
+        "anthropic/*,openai/*",
+        "--thinking",
+        "xhigh",
+        "--skill",
+        "a",
+        "--skill=b",
+        "--tools",
+        "read,bash",
+        "--exclude-tools=write",
+        "--no-mcp",
+        "--no-context-files",
+        "-a",
+        "-na",
+        "--approve",
+        "--system-prompt",
+        "custom sys",
+        "--",
+        "-leading-dash",
+    };
+    auto res = ParsePikeCli(args);
     REQUIRE(res.has_value());
     if (!res.has_value()) {
       return;
     }
-    CHECK(res->action == pike::cli::CliParseAction::kRun);
-    CHECK(print_mode == true);
-    CHECK(model == "gpt-5");
-    REQUIRE(positionals.size() == 2);
-    if (positionals.size() == 2) {
-      CHECK(positionals[0] == "hello");
-      CHECK(positionals[1] == "world");
-    }
-
-    const std::array<std::string_view, 3> sub_args{"pike", "sessions",
-                                                   "--json"};
-    auto sub_res = app.Parse(sub_args);
-    REQUIRE(sub_res.has_value());
-    CHECK(sub_res->action == pike::cli::CliParseAction::kRun);
-    CHECK(sub_res->matched_subcommand == "sessions");
-    CHECK(json == true);
+    CHECK(res->action == CliAction::kPrint);
+    CHECK(res->explicit_non_interactive);
+    CHECK(res->runtime.model_pattern == "anthropic/sonnet:high");
+    CHECK(res->runtime.model_scope_patterns ==
+          std::vector<std::string>{"anthropic/*,openai/*"});
+    CHECK(res->runtime.thinking_level == pike::ai::ThinkingLevel::kXHigh);
+    CHECK(res->runtime.resources.additional_skill_paths ==
+          std::vector<std::string>{"a", "b"});
+    CHECK(res->runtime.tools.tools == std::vector<std::string>{"read,bash"});
+    CHECK(res->runtime.tools.exclude_tools ==
+          std::vector<std::string>{"write"});
+    CHECK(res->runtime.tools.no_mcp);
+    CHECK(res->runtime.resources.no_context_files);
+    CHECK(res->runtime.resources.project_trust_override ==
+          std::optional<bool>{true});
+    CHECK(res->runtime.resources.system_prompt ==
+          std::optional<std::string>{"custom sys"});
+    CHECK(res->prompt_parts == std::vector<std::string>{"-leading-dash"});
   }
 
-  SUBCASE("-- stops option parsing and keeps ordered prompt positionals") {
-    pike::cli::CliApp app{"pike", "Pike coding-agent runtime", "0.1.0"};
-    bool print_mode = false;
-    std::vector<std::string> positionals;
-    app.AddFlag("--print", "-p", "Print mode", &print_mode);
-    app.SetPositionalTarget("prompt", "Prompt text", &positionals);
-
-    const std::array<std::string_view, 6> args{"pike", "--print", "first",
-                                               "--",   "-second", "third"};
-    auto res = app.Parse(args);
-    REQUIRE(res.has_value());
-    CHECK(print_mode == true);
-    REQUIRE(positionals.size() == 3);
-    CHECK(positionals[0] == "first");
-    CHECK(positionals[1] == "-second");
-    CHECK(positionals[2] == "third");
-  }
-
-  SUBCASE(
-      "unknown flag and missing option value return InvalidArgument error") {
-    auto app = pike::cli::MakeDefaultPikeCli();
-    const std::array<std::string_view, 2> unknown_args{"pike",
-                                                       "--does-not-exist"};
-    auto res = app.Parse(unknown_args);
-    REQUIRE(!res.has_value());
-    CHECK(res.error().code == pike::ErrorCode::kInvalidArgument);
-    CHECK(res.error().Format().find("Error[InvalidArgument]") == 0);
-
-    pike::cli::CliApp opt_app{"pike", "desc", "0.1.0"};
-    std::string model;
-    opt_app.AddOption("--model", "-m", "MODEL", "Model", &model);
-    const std::array<std::string_view, 2> missing_val{"pike", "--model"};
-    auto res2 = opt_app.Parse(missing_val);
-    REQUIRE(!res2.has_value());
-    CHECK(res2.error().code == pike::ErrorCode::kInvalidArgument);
-  }
-
-  SUBCASE("repeatable multi-options and flag callbacks preserve order") {
-    pike::cli::CliApp app{"pike", "desc", "0.1.0"};
-    std::vector<std::string> skills;
-    std::optional<bool> approved;
-    app.AddMultiOption("--skill", "", "PATH", "Skill path", &skills)
-        .AddFlagCallback("--approve", "-a", "Trust project",
-                         [&approved]() { approved = true; })
-        .AddFlagCallback("--no-approve", "-na", "Untrust project",
-                         [&approved]() { approved = false; });
-
-    const std::array<std::string_view, 7> args{
-        "pike", "--skill", "a", "--skill=b", "-a", "-na", "--skill",
-    };
-    // Missing trailing value fails cleanly.
-    CHECK_FALSE(app.Parse(args).has_value());
-
-    skills.clear();
-    approved.reset();
-    const std::array<std::string_view, 7> ok_args{
-        "pike", "--skill", "a", "--skill=b", "-a", "-na", "--approve",
-    };
-    auto ok = app.Parse(ok_args);
-    REQUIRE(ok.has_value());
-    CHECK(skills == std::vector<std::string>{"a", "b"});
-    CHECK(approved == std::optional<bool>{true});
-  }
-
-  SUBCASE("optional-value options handle bare, spaced, and = forms") {
-    pike::cli::CliApp app{"pike", "desc", "0.1.0"};
-    bool list_models = false;
-    std::string search;
-    bool offline = false;
-    app.AddOptionalOption("--list-models", "", "SEARCH", "List models",
-                          &list_models, &search)
-        .AddFlag("--offline", "", "Offline mode", &offline);
-
-    // Bare flag followed by another flag does not consume the flag.
+  SUBCASE("--list-models handles bare, spaced, =value, and PIKE_OFFLINE") {
     {
       const std::array<std::string_view, 3> args{"pike", "--list-models",
                                                  "--offline"};
-      auto res = app.Parse(args);
+      auto res = ParsePikeCli(args);
       REQUIRE(res.has_value());
-      CHECK(list_models == true);
-      CHECK(search.empty());
-      CHECK(offline == true);
+      if (res.has_value()) {
+        CHECK(res->action == CliAction::kListModels);
+        CHECK_FALSE(res->list_models_search.has_value());
+        CHECK(res->offline);
+      }
     }
-
-    // Spaced search value.
-    list_models = false;
-    search.clear();
-    offline = false;
     {
       const std::array<std::string_view, 3> args{"pike", "--list-models",
                                                  "sonnet"};
-      auto res = app.Parse(args);
+      auto res = ParsePikeCli(args, CliEnvironment{.env_offline = "TRUE"});
       REQUIRE(res.has_value());
-      CHECK(list_models == true);
-      CHECK(search == "sonnet");
+      if (res.has_value()) {
+        CHECK(res->action == CliAction::kListModels);
+        CHECK(res->list_models_search == std::optional<std::string>{"sonnet"});
+        CHECK(res->offline);
+      }
     }
-
-    // `=value` form.
-    list_models = false;
-    search.clear();
     {
       const std::array<std::string_view, 2> args{"pike",
                                                  "--list-models=claude"};
-      auto res = app.Parse(args);
+      auto res = ParsePikeCli(args);
       REQUIRE(res.has_value());
-      CHECK(list_models == true);
-      CHECK(search == "claude");
+      if (res.has_value()) {
+        CHECK(res->action == CliAction::kListModels);
+        CHECK(res->list_models_search == std::optional<std::string>{"claude"});
+        CHECK_FALSE(res->offline);
+      }
+    }
+  }
+
+  SUBCASE("--export captures input and optional output path") {
+    const std::array<std::string_view, 4> args{"pike", "--export",
+                                               "session.jsonl", "out.html"};
+    auto res = ParsePikeCli(args);
+    REQUIRE(res.has_value());
+    if (res.has_value()) {
+      CHECK(res->action == CliAction::kExport);
+      CHECK(res->export_input_path == "session.jsonl");
+      CHECK(res->export_output_path == "out.html");
+    }
+  }
+}
+
+TEST_CASE("ParsePikeCli resolves session specs and runtime modes") {
+  using Mode = pike::session::SessionOpenSpec::Mode;
+
+  SUBCASE("TTY defaults to interactive TUI with --resume and theme flags") {
+    const std::array<std::string_view, 7> args{
+        "pike",        "--resume", "--tui-mode", "regular",
+        "--use-theme", "nord",     "hello"};
+    auto res = ParsePikeCli(
+        args, CliEnvironment{.stdin_tty = true, .stdout_tty = true});
+    REQUIRE(res.has_value());
+    if (res.has_value()) {
+      CHECK(res->action == CliAction::kTui);
+      CHECK(res->open_resume_picker);
+      CHECK(res->tui_mode == "regular");
+      CHECK(res->use_theme == "nord");
+      CHECK(res->prompt_parts == std::vector<std::string>{"hello"});
+    }
+  }
+
+  SUBCASE("mode json and rpc override TTY") {
+    const CliEnvironment tty{.stdin_tty = true, .stdout_tty = true};
+
+    const std::array<std::string_view, 4> json_args{"pike", "--mode", "json",
+                                                    "hi"};
+    auto json_res = ParsePikeCli(json_args, tty);
+    REQUIRE(json_res.has_value());
+    if (json_res.has_value()) {
+      CHECK(json_res->action == CliAction::kPrint);
+      CHECK(json_res->json_mode);
+      CHECK(json_res->explicit_non_interactive);
+    }
+
+    const std::array<std::string_view, 3> rpc_args{"pike", "--mode", "rpc"};
+    auto rpc_res = ParsePikeCli(rpc_args, tty);
+    REQUIRE(rpc_res.has_value());
+    if (rpc_res.has_value()) {
+      CHECK(rpc_res->action == CliAction::kRpc);
+    }
+  }
+
+  SUBCASE(
+      "SessionOpenSpec maps --no-session, --fork, --session, -c, "
+      "--session-id") {
+    {
+      const std::array<std::string_view, 3> args{"pike", "--no-session",
+                                                 "--session-id=id1"};
+      auto res = ParsePikeCli(args);
+      REQUIRE(res.has_value());
+      if (res.has_value()) {
+        CHECK(res->runtime.session.mode == Mode::kInMemory);
+        CHECK(res->runtime.session.session_id == "id1");
+      }
+    }
+    {
+      const std::array<std::string_view, 5> args{
+          "pike", "--fork", "src-id", "--session-dir", "/tmp/sessions"};
+      auto res = ParsePikeCli(args);
+      REQUIRE(res.has_value());
+      if (res.has_value()) {
+        CHECK(res->runtime.session.mode == Mode::kFork);
+        CHECK(res->runtime.session.session_arg == "src-id");
+        CHECK(res->runtime.session.session_dir == "/tmp/sessions");
+        CHECK(res->has_session_selection_flag);
+      }
+    }
+    {
+      const std::array<std::string_view, 5> args{"pike", "--session", "abc",
+                                                 "-n", "my-session"};
+      auto res = ParsePikeCli(args);
+      REQUIRE(res.has_value());
+      if (res.has_value()) {
+        CHECK(res->runtime.session.mode == Mode::kOpen);
+        CHECK(res->runtime.session.session_arg == "abc");
+        CHECK(res->runtime.session.name == "my-session");
+        CHECK(res->has_session_selection_flag);
+      }
+    }
+    {
+      const std::array<std::string_view, 2> args{"pike", "-c"};
+      auto res = ParsePikeCli(args);
+      REQUIRE(res.has_value());
+      if (res.has_value()) {
+        CHECK(res->runtime.session.mode == Mode::kContinue);
+        CHECK(res->has_session_selection_flag);
+      }
+    }
+    {
+      const std::array<std::string_view, 3> args{"pike", "--session-id",
+                                                 "custom.id_1"};
+      auto res = ParsePikeCli(args);
+      REQUIRE(res.has_value());
+      if (res.has_value()) {
+        CHECK(res->runtime.session.mode == Mode::kSessionId);
+        CHECK(res->runtime.session.session_id == "custom.id_1");
+        CHECK(res->has_session_selection_flag);
+      }
+    }
+    {
+      const std::array<std::string_view, 3> args{"pike", "-n",
+                                                 "  trimmed name  "};
+      auto res = ParsePikeCli(args);
+      REQUIRE(res.has_value());
+      if (res.has_value()) {
+        CHECK(res->runtime.session.name == "trimmed name");
+      }
+    }
+    {
+      const std::array<std::string_view, 2> args{"pike", "--system-prompt="};
+      auto res = ParsePikeCli(args);
+      REQUIRE(res.has_value());
+      if (res.has_value()) {
+        CHECK(res->runtime.resources.system_prompt ==
+              std::optional<std::string>{""});
+      }
+    }
+  }
+}
+
+TEST_CASE("ParsePikeCli rejects invalid flags, enum values, and conflicts") {
+  SUBCASE("unknown option and missing option value") {
+    const std::array<std::string_view, 2> unknown{"pike", "--does-not-exist"};
+    auto res = ParsePikeCli(unknown);
+    REQUIRE_FALSE(res.has_value());
+    if (!res.has_value()) {
+      CHECK(res.error().code == pike::ErrorCode::kInvalidArgument);
+      CHECK(res.error().message == "Error: Unknown option: '--does-not-exist'");
+    }
+
+    const std::array<std::string_view, 2> missing{"pike", "--model"};
+    auto res2 = ParsePikeCli(missing);
+    REQUIRE_FALSE(res2.has_value());
+    if (!res2.has_value()) {
+      CHECK(res2.error().code == pike::ErrorCode::kInvalidArgument);
+      CHECK(res2.error().message == "Error: Option '--model' requires a value");
+    }
+  }
+
+  SUBCASE("invalid --mode, --tui-mode, and --thinking") {
+    const std::array<std::string_view, 3> bad_mode{"pike", "--mode", "bogus"};
+    auto r1 = ParsePikeCli(bad_mode);
+    REQUIRE_FALSE(r1.has_value());
+    if (!r1.has_value()) {
+      CHECK(r1.error().message.find("Invalid mode") != std::string::npos);
+    }
+
+    const std::array<std::string_view, 3> bad_tui{"pike", "--tui-mode", "mini"};
+    auto r2 = ParsePikeCli(bad_tui);
+    REQUIRE_FALSE(r2.has_value());
+    if (!r2.has_value()) {
+      CHECK(r2.error().message.find("Invalid --tui-mode") != std::string::npos);
+    }
+
+    const std::array<std::string_view, 3> bad_think{"pike", "--thinking",
+                                                    "ultra"};
+    auto r3 = ParsePikeCli(bad_think);
+    REQUIRE_FALSE(r3.has_value());
+    if (!r3.has_value()) {
+      CHECK(r3.error().message.find("Invalid thinking level") !=
+            std::string::npos);
+    }
+  }
+
+  SUBCASE("conflicting --fork and --session-id flags and invalid IDs") {
+    const std::array<std::string_view, 5> fork_session{"pike", "--fork", "s-a",
+                                                       "--session", "s-b"};
+    auto r1 = ParsePikeCli(fork_session);
+    REQUIRE_FALSE(r1.has_value());
+    if (!r1.has_value()) {
+      CHECK(r1.error().message ==
+            "Error: --fork cannot be combined with --session");
+    }
+
+    const std::array<std::string_view, 5> fork_multi{
+        "pike", "--fork", "s-a", "--continue", "--no-session"};
+    auto r2 = ParsePikeCli(fork_multi);
+    REQUIRE_FALSE(r2.has_value());
+    if (!r2.has_value()) {
+      CHECK(r2.error().message ==
+            "Error: --fork cannot be combined with --continue, --no-session");
+    }
+
+    const std::array<std::string_view, 5> sid_conflict{
+        "pike", "--session-id", "id1", "--resume", "--continue"};
+    auto r3 = ParsePikeCli(sid_conflict);
+    REQUIRE_FALSE(r3.has_value());
+    if (!r3.has_value()) {
+      CHECK(r3.error().message ==
+            "Error: --session-id cannot be combined with --continue, --resume");
+    }
+
+    const std::array<std::string_view, 3> bad_sid{"pike", "--session-id",
+                                                  "../escape"};
+    auto r4 = ParsePikeCli(bad_sid);
+    REQUIRE_FALSE(r4.has_value());
+    if (!r4.has_value()) {
+      CHECK(r4.error().message.find("Session id must be non-empty") !=
+            std::string::npos);
+    }
+  }
+
+  SUBCASE("explicit empty option values do not bypass validation") {
+    const std::array<std::string_view, 2> empty_sid{"pike", "--session-id="};
+    auto r1 = ParsePikeCli(empty_sid);
+    REQUIRE_FALSE(r1.has_value());
+    if (!r1.has_value()) {
+      CHECK(r1.error().message.find("Session id must be non-empty") !=
+            std::string::npos);
+    }
+
+    const std::array<std::string_view, 3> empty_fork_conflict{
+        "pike", "--fork=", "--continue"};
+    auto r2 = ParsePikeCli(empty_fork_conflict);
+    REQUIRE_FALSE(r2.has_value());
+    if (!r2.has_value()) {
+      CHECK(r2.error().message ==
+            "Error: --fork cannot be combined with --continue");
+    }
+
+    const std::array<std::string_view, 2> empty_fork{"pike", "--fork="};
+    auto r3 = ParsePikeCli(empty_fork);
+    REQUIRE_FALSE(r3.has_value());
+    if (!r3.has_value()) {
+      CHECK(r3.error().message == "Error: Option '--fork' requires a value");
+    }
+
+    const std::array<std::string_view, 2> empty_mode{"pike", "--mode="};
+    auto r4 = ParsePikeCli(empty_mode);
+    REQUIRE_FALSE(r4.has_value());
+    if (!r4.has_value()) {
+      CHECK(r4.error().message.find("Invalid mode") != std::string::npos);
+    }
+
+    const std::array<std::string_view, 2> empty_tui{"pike", "--tui-mode="};
+    auto r5 = ParsePikeCli(empty_tui);
+    REQUIRE_FALSE(r5.has_value());
+    if (!r5.has_value()) {
+      CHECK(r5.error().message.find("Invalid --tui-mode") != std::string::npos);
+    }
+
+    const std::array<std::string_view, 2> empty_think{"pike", "--thinking="};
+    auto r6 = ParsePikeCli(empty_think);
+    REQUIRE_FALSE(r6.has_value());
+    if (!r6.has_value()) {
+      CHECK(r6.error().message.find("Invalid thinking level") !=
+            std::string::npos);
+    }
+
+    const std::array<std::string_view, 2> empty_export{"pike", "--export="};
+    auto r7 = ParsePikeCli(empty_export);
+    REQUIRE_FALSE(r7.has_value());
+    if (!r7.has_value()) {
+      CHECK(r7.error().message == "Error: Option '--export' requires a value");
+    }
+
+    const std::array<std::string_view, 3> blank_name{"pike", "-n", "   "};
+    auto r8 = ParsePikeCli(blank_name);
+    REQUIRE_FALSE(r8.has_value());
+    if (!r8.has_value()) {
+      CHECK(r8.error().message == "Error: --name requires a non-empty value");
+    }
+  }
+
+  SUBCASE("mode-specific rejections: @file in RPC, --resume in print/RPC") {
+    const std::array<std::string_view, 4> rpc_file{"pike", "--mode", "rpc",
+                                                   "@notes.txt"};
+    auto r1 = ParsePikeCli(rpc_file);
+    REQUIRE_FALSE(r1.has_value());
+    if (!r1.has_value()) {
+      CHECK(r1.error().message ==
+            "Error: @file arguments are not supported in RPC mode");
+    }
+
+    const std::array<std::string_view, 4> rpc_resume{"pike", "--mode", "rpc",
+                                                     "--resume"};
+    auto r2 = ParsePikeCli(rpc_resume);
+    REQUIRE_FALSE(r2.has_value());
+    if (!r2.has_value()) {
+      CHECK(r2.error().message.find("in RPC mode") != std::string::npos);
+    }
+
+    const std::array<std::string_view, 3> print_resume{"pike", "--print",
+                                                       "--resume"};
+    auto r3 = ParsePikeCli(print_resume);
+    REQUIRE_FALSE(r3.has_value());
+    if (!r3.has_value()) {
+      CHECK(r3.error().message.find("in print mode") != std::string::npos);
     }
   }
 }
