@@ -47,6 +47,7 @@ if [[ "${run_lint}" == "1" ]]; then
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_variant_visitors.py"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_architecture_rules.py"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_pi_parity.py"
+    run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_check_sh.py"
   fi
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_variant_visitors.py"
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_architecture_rules.py"
@@ -64,6 +65,232 @@ strip_build_noise() {
     || true
 }
 
+ALL_RUNTIME_TARGETS=(pike pike_fake_mcp_server pike_fake_mcp_http_server)
+
+run_cmake_build() {
+  cmake --build "${BUILD_DIR}" "$@" >"${tmp_log}" 2>&1
+  local build_rc=$?
+  local build_diag
+  build_diag="$(strip_build_noise <"${tmp_log}")"
+  if [[ ${build_rc} -ne 0 ]]; then
+    if [[ -n "${build_diag//[[:space:]]/}" ]]; then
+      printf '%s\n' "${build_diag}" >&2
+    else
+      cat "${tmp_log}" >&2
+    fi
+    exit "${build_rc}"
+  fi
+  if [[ -n "${build_diag//[[:space:]]/}" ]]; then
+    printf '%s\n' "${build_diag}"
+  fi
+}
+
+file_stamp() {
+  stat -c '%i:%s:%y' "$1" 2>/dev/null || true
+}
+
+is_doctest_query_only() {
+  local arg flag val
+  for arg in "$@"; do
+    flag="${arg%%=*}"
+    val="${arg#*=}"
+    case "${flag}" in
+      --dt-*) flag="${flag#--dt-}" ;;
+      -dt-*)  flag="${flag#-dt-}" ;;
+      --*)    flag="${flag#--}" ;;
+      -*)     flag="${flag#-}" ;;
+      *)      continue ;;
+    esac
+    case "${flag}" in
+      \?|h|help|v|version|c|count|ltc|list-test-cases|lts|list-test-suites|lr|list-reporters|nr|no-run)
+        if [[ "${arg}" != *=* ]]; then
+          return 0
+        fi
+        case "${val}" in
+          1|[Tt][Rr][Uu][Ee]|[Oo][Nn]|[Yy][Ee][Ss]) return 0 ;;
+        esac
+        ;;
+    esac
+  done
+  return 1
+}
+
+# Inspect which runtime binaries (pike, pike_fake_mcp_server,
+# pike_fake_mcp_http_server) are needed by the test cases matched by "$@".
+# Fails closed (returns all three targets) on any probe error or ambiguity.
+detect_runtime_targets() {
+  local bin="${BUILD_DIR}/pike_tests"
+  if [[ ! -x "${bin}" ]]; then
+    return 1
+  fi
+  if is_doctest_query_only "$@"; then
+    return 0
+  fi
+
+  local probe_args=()
+  local arg flag
+  for arg in "$@"; do
+    flag="${arg%%=*}"
+    case "${flag}" in
+      --dt-*) flag="${flag#--dt-}" ;;
+      -dt-*)  flag="${flag#-dt-}" ;;
+      --*)    flag="${flag#--}" ;;
+      -*)     flag="${flag#-}" ;;
+      *)      probe_args+=("${arg}"); continue ;;
+    esac
+    case "${flag}" in
+      o|out|r|reporters) continue ;;
+      *) probe_args+=("${arg}") ;;
+    esac
+  done
+  probe_args+=(--list-test-cases --reporters=xml)
+
+  local xml_out
+  if ! xml_out="$("${bin}" "${probe_args[@]}" 2>/dev/null)"; then
+    printf '%s\n' "${ALL_RUNTIME_TARGETS[*]}"
+    return 0
+  fi
+  if [[ "${xml_out}" != *"<doctest "* ]]; then
+    printf '%s\n' "${ALL_RUNTIME_TARGETS[*]}"
+    return 0
+  fi
+
+  local test_headers=""
+  if [[ -d "${REPO_ROOT}/tests" ]]; then
+    test_headers="$(find "${REPO_ROOT}/tests" -type f \( -name '*.hpp' -o -name '*.h' \) 2>/dev/null || true)"
+  fi
+
+  PIKE_REPO_ROOT="${REPO_ROOT}" PIKE_TEST_HEADERS="${test_headers}" awk '
+    function try_enqueue(cand,    dummy, rc) {
+      if (cand in visited) return 1
+      rc = (getline dummy < cand)
+      if (rc >= 0) {
+        close(cand)
+        visited[cand] = 1
+        queue[++q_tail] = cand
+        return 1
+      }
+      return 0
+    }
+    function resolve_include(cur, inc,    dir, i, h) {
+      dir = cur
+      if (dir ~ /\//) {
+        sub(/\/[^\/]*$/, "", dir)
+      } else {
+        dir = "."
+      }
+      if (try_enqueue(dir "/" inc)) return
+      if (try_enqueue(repo_root "/tests/support/" inc)) return
+      if (try_enqueue(repo_root "/tests/cli/" inc)) return
+      if (try_enqueue(repo_root "/tests/" inc)) return
+      for (i = 1; i <= header_count; i++) {
+        h = headers[i]
+        if (length(h) > length(inc) && substr(h, length(h) - length(inc)) == ("/" inc)) {
+          try_enqueue(h)
+        }
+      }
+    }
+    function enqueue_cmake_helpers(cmake_path,    line, in_tests, n, i, tok, full, rc) {
+      rc = (getline line < cmake_path)
+      if (rc < 0) return
+      in_tests = 0
+      while (rc > 0) {
+        sub(/#.*/, "", line)
+        if (!in_tests && line ~ /add_executable[ \t]*\([ \t]*pike_tests([ \t]|$)/) {
+          in_tests = 1
+          sub(/.*add_executable[ \t]*\([ \t]*pike_tests/, "", line)
+        }
+        if (in_tests) {
+          if (index(line, ")") > 0) {
+            sub(/\).*/, "", line)
+            in_tests = 0
+          }
+          n = split(line, toks, /[ \t]+/)
+          for (i = 1; i <= n; i++) {
+            tok = toks[i]
+            if (tok ~ /\.cpp$/ && tok !~ /Test\.cpp$/) {
+              full = (tok ~ /^\//) ? tok : (repo_root "/" tok)
+              if (!(full in visited)) {
+                visited[full] = 1
+                queue[++q_tail] = full
+              }
+            }
+          }
+        }
+        rc = (getline line < cmake_path)
+      }
+      close(cmake_path)
+    }
+    BEGIN {
+      repo_root = ENVIRON["PIKE_REPO_ROOT"]
+      header_count = split(ENVIRON["PIKE_TEST_HEADERS"], headers, /\n/)
+      apos = sprintf("%c", 39)
+      q_tail = 0
+      fail_closed = 0
+    }
+    /<TestCase / {
+      if (match($0, /filename="[^"]*"/)) {
+        f = substr($0, RSTART + 10, RLENGTH - 11)
+        gsub(/&quot;/, "\"", f)
+        gsub(/&apos;/, apos, f)
+        gsub(/&lt;/, "<", f)
+        gsub(/&gt;/, ">", f)
+        gsub(/&amp;/, "\\&", f)
+        if (!(f in visited)) {
+          visited[f] = 1
+          queue[++q_tail] = f
+        }
+      } else {
+        fail_closed = 1
+      }
+    }
+    END {
+      if (fail_closed) {
+        print "pike pike_fake_mcp_server pike_fake_mcp_http_server"
+        exit 0
+      }
+      if (q_tail == 0) {
+        exit 0
+      }
+      enqueue_cmake_helpers(repo_root "/CMakeLists.txt")
+      need_pike = 0
+      need_mcp = 0
+      need_mcp_http = 0
+      for (q_head = 1; q_head <= q_tail; q_head++) {
+        cur = queue[q_head]
+        rc = (getline line < cur)
+        if (rc < 0) {
+          fail_closed = 1
+          break
+        }
+        while (rc > 0) {
+          if (index(line, "PIKE_E2E_PIKE_BIN") > 0) need_pike = 1
+          if (index(line, "PIKE_FAKE_MCP_SERVER_BIN") > 0) need_mcp = 1
+          if (index(line, "PIKE_FAKE_MCP_HTTP_SERVER_BIN") > 0) need_mcp_http = 1
+          if (line ~ /^[ \t]*#[ \t]*include[ \t]*"[^"]+"/) {
+            inc = line
+            sub(/^[ \t]*#[ \t]*include[ \t]*"/, "", inc)
+            sub(/".*/, "", inc)
+            resolve_include(cur, inc)
+          }
+          rc = (getline line < cur)
+        }
+        close(cur)
+        if (need_pike && need_mcp && need_mcp_http) break
+      }
+      if (fail_closed) {
+        print "pike pike_fake_mcp_server pike_fake_mcp_http_server"
+        exit 0
+      }
+      out = ""
+      if (need_pike) out = (out == "" ? "pike" : out " pike")
+      if (need_mcp) out = (out == "" ? "pike_fake_mcp_server" : out " pike_fake_mcp_server")
+      if (need_mcp_http) out = (out == "" ? "pike_fake_mcp_http_server" : out " pike_fake_mcp_http_server")
+      if (out != "") print out
+    }
+  ' <<<"${xml_out}"
+}
+
 # 1. Configure if build directory is clean.
 if [[ ! -f "${BUILD_DIR}/build.ninja" ]]; then
   cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" -G Ninja \
@@ -75,28 +302,8 @@ if [[ ! -f "${BUILD_DIR}/build.ninja" ]]; then
   fi
 fi
 
-# 2. Incremental build (relay warnings on success, noise-stripped errors on failure).
-cmake --build "${BUILD_DIR}" >"${tmp_log}" 2>&1
-build_rc=$?
-build_diag="$(strip_build_noise <"${tmp_log}")"
-if [[ ${build_rc} -ne 0 ]]; then
-  if [[ -n "${build_diag//[[:space:]]/}" ]]; then
-    printf '%s\n' "${build_diag}" >&2
-  else
-    cat "${tmp_log}" >&2
-  fi
-  exit "${build_rc}"
-fi
-if [[ -n "${build_diag//[[:space:]]/}" ]]; then
-  printf '%s\n' "${build_diag}"
-fi
-
-# Export compile_commands.json to repo root for editor/agent tooling.
-if [[ -f "${BUILD_DIR}/compile_commands.json" ]]; then
-  ln -sfn "${BUILD_DIR}/compile_commands.json" "${REPO_ROOT}/compile_commands.json"
-fi
-
-# 3. Map positional filter args to doctest -tc / -sc flags.
+# 2. Map positional filter args to doctest -tc / -sc flags before building so
+#    targeted runs can avoid relinking `pike` when matched tests are unit-only.
 test_args=()
 if [[ $# -gt 0 ]]; then
   if [[ "$1" == -* ]]; then
@@ -106,6 +313,66 @@ if [[ $# -gt 0 ]]; then
   else
     test_args=("-tc=$1" "-sc=$2" "${@:3}")
   fi
+fi
+
+# 3. Incremental build (relay warnings on success, noise-stripped errors on failure).
+if [[ $# -eq 0 ]]; then
+  # Full finish gate / CI: build all targets (pike, pike_tests, fixture servers) in parallel.
+  run_cmake_build
+else
+  pre_targets=()
+  pre_detected=0
+  pre_stamp=""
+  if [[ -x "${BUILD_DIR}/pike_tests" ]]; then
+    pre_stamp="$(file_stamp "${BUILD_DIR}/pike_tests")"
+    if pre_out="$(detect_runtime_targets "${test_args[@]}")"; then
+      pre_detected=1
+      if [[ -n "${pre_out}" ]]; then
+        read -r -a pre_targets <<<"${pre_out}"
+      fi
+    fi
+  fi
+
+  build_targets=(pike_tests)
+  if [[ ${#pre_targets[@]} -gt 0 ]]; then
+    build_targets+=("${pre_targets[@]}")
+  fi
+  run_cmake_build --target "${build_targets[@]}"
+
+  # Re-check against the freshly built pike_tests whenever it was created or
+  # rebuilt and not all runtime targets were already built, so newly added or
+  # renamed E2E/MCP tests never run against a stale binary.
+  post_stamp="$(file_stamp "${BUILD_DIR}/pike_tests")"
+  if [[ "${pre_detected}" != "1" || "${post_stamp}" != "${pre_stamp}" ]] \
+     && [[ ${#pre_targets[@]} -lt ${#ALL_RUNTIME_TARGETS[@]} ]]; then
+    post_out="$(detect_runtime_targets "${test_args[@]}" || printf '%s\n' "${ALL_RUNTIME_TARGETS[*]}")"
+    missing_targets=()
+    if [[ -n "${post_out}" ]]; then
+      read -r -a post_targets <<<"${post_out}"
+      for target in "${post_targets[@]}"; do
+        already=0
+        if [[ ${#pre_targets[@]} -gt 0 ]]; then
+          for prev in "${pre_targets[@]}"; do
+            if [[ "${target}" == "${prev}" ]]; then
+              already=1
+              break
+            fi
+          done
+        fi
+        if [[ "${already}" == "0" ]]; then
+          missing_targets+=("${target}")
+        fi
+      done
+    fi
+    if [[ ${#missing_targets[@]} -gt 0 ]]; then
+      run_cmake_build --target "${missing_targets[@]}"
+    fi
+  fi
+fi
+
+# Export compile_commands.json to repo root for editor/agent tooling.
+if [[ -f "${BUILD_DIR}/compile_commands.json" ]]; then
+  ln -sfn "${BUILD_DIR}/compile_commands.json" "${REPO_ROOT}/compile_commands.json"
 fi
 
 # 4. Run single doctest executable (repeated PIKE_TEST_REPEAT times when set).

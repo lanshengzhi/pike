@@ -418,4 +418,9 @@ target_compile_definitions(pike_tests
     PIKE_FAKE_MCP_SERVER_BIN="$<TARGET_FILE:pike_fake_mcp_server>"
     PIKE_FAKE_MCP_HTTP_SERVER_BIN="$<TARGET_FILE:pike_fake_mcp_http_server>"
 )
-add_dependencies(pike_tests pike pike_fake_mcp_server pike_fake_mcp_http_server)
+# Note: Keep pike_tests decoupled from pike and the fake MCP fixture servers
+# (no add_dependencies(pike_tests ...)). That lets `--target pike_tests` skip
+# relinking `pike` during unit-only L1 runs (scripts/check.sh builds the needed
+# runtime binaries whenever matched test cases reference PIKE_E2E_PIKE_BIN or
+# PIKE_FAKE_MCP_*_BIN), and allows default `cmake --build` to link `pike` and
+# `pike_tests` in parallel.
