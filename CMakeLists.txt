@@ -218,10 +218,13 @@ add_library(pike_frontend_cli STATIC
   src/frontend/cli/McpCommand.cpp
   src/frontend/cli/PrintMode.cpp
   src/frontend/cli/RpcMode.cpp
+  src/frontend/cli/RpcSessionDriver.cpp
 )
 target_include_directories(pike_frontend_cli
   PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/cli
 )
 target_link_libraries(pike_frontend_cli
   PUBLIC
@@ -309,6 +312,7 @@ add_executable(pike_tests
   tests/config/ConfigModuleTest.cpp
   tests/cli/CliAppTest.cpp
   tests/cli/FrontendRuntimeTest.cpp
+  tests/cli/RpcSessionDriverTest.cpp
   tests/cli/MachineModesE2ETest.cpp
   tests/cli/PrintModeE2ETest.cpp
   tests/cli/ModelsCommandE2ETest.cpp
@@ -355,6 +359,7 @@ target_include_directories(pike_tests
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli
     ${CMAKE_CURRENT_SOURCE_DIR}/src/session
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tools
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/cli
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tui
 )
 find_library(PIKE_UTIL_LIBRARY util REQUIRED)

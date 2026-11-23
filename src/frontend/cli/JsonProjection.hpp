@@ -3,10 +3,13 @@
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/session/ReadModel.hpp"
 
+#include <glaze/glaze.hpp>
+
+#include <cstddef>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pike::cli {
@@ -16,38 +19,42 @@ namespace pike::cli {
 [[nodiscard]] std::string SerializeSessionHeaderJson(
     const pike::session::ReadModelBase& base);
 
-// Serializes a ModelInfo entry into pi's RPC/JSON Model object shape.
-[[nodiscard]] std::string SerializeModelInfoJson(
+// Builds a ModelInfo entry in pi's RPC/JSON Model object shape.
+[[nodiscard]] glz::generic BuildModelInfoJson(
     const pike::ai::ModelInfo& info,
     std::string_view fallback_provider = "gateway");
 
-// Serializes the active branch's messages from ReadModelBase into a JSON array
-// of pi AgentMessage objects (for RPC `get_messages`).
-[[nodiscard]] std::string SerializeBranchMessagesJson(
+// Builds the active branch's messages from ReadModelBase as a JSON array of
+// pi AgentMessage objects (for RPC `get_messages`).
+[[nodiscard]] glz::generic BuildBranchMessagesJson(
     const pike::session::ReadModelBase& base);
 
-// Serializes pi's SessionStats object from ReadModelBase + optional model info.
-[[nodiscard]] std::string SerializeSessionStatsJson(
+// Counts how many records on the active branch project to pi AgentMessage
+// objects (for RPC `get_state` `messageCount`) without allocating JSON.
+[[nodiscard]] std::size_t CountBranchMessages(
+    const pike::session::ReadModelBase& base);
+
+// Builds pi's SessionStats object from ReadModelBase + optional model info.
+[[nodiscard]] glz::generic BuildSessionStatsJson(
     const pike::session::ReadModelBase& base,
     const std::optional<pike::ai::ModelInfo>& model_info);
 
-// Serializes pi's `get_fork_messages` array (`[{entryId, text}, ...]`) from
+// Builds pi's `get_fork_messages` array (`[{entryId, text}, ...]`) from
 // ReadModelBase.
-[[nodiscard]] std::string SerializeForkMessagesJson(
+[[nodiscard]] glz::generic BuildForkMessagesJson(
     const pike::session::ReadModelBase& base);
 
-// Serializes pi's `get_commands` array (prompt templates + skill commands) from
+// Builds pi's `get_commands` array (prompt templates + skill commands) from
 // ReadModelBase::resources.
-[[nodiscard]] std::string SerializeCommandsJson(
+[[nodiscard]] glz::generic BuildCommandsJson(
     const pike::session::ReadModelBase& base);
 
-// Serializes a UserBashRecord into pi's BashResult object shape.
-[[nodiscard]] std::string SerializeBashResultJson(
+// Builds a UserBashRecord in pi's BashResult object shape.
+[[nodiscard]] glz::generic BuildBashResultJson(
     const pike::session::UserBashRecord& record);
 
-// Serializes a CompactionFinished patch into pi's CompactionResult object
-// shape.
-[[nodiscard]] std::string SerializeCompactionResultJson(
+// Builds a CompactionFinished patch in pi's CompactionResult object shape.
+[[nodiscard]] glz::generic BuildCompactionResultJson(
     const pike::session::CompactionFinished& finished);
 
 // Pure, stateful ReadModel -> pi JSONL event projector shared by `--mode json`

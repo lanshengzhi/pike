@@ -1,4 +1,4 @@
-#include "pike/cli/JsonProjection.hpp"
+#include "JsonProjection.hpp"
 
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/StreamEvent.hpp"
@@ -290,6 +290,37 @@ glz::generic MakeCustomMessageJson(
   return msg;
 }
 
+bool IsAgentMessageRecord(const pike::session::ConversationRecord& record) {
+  return std::visit(
+      [](const auto& rec) -> bool {
+        using T = std::decay_t<decltype(rec)>;
+        if constexpr (std::is_same_v<T, pike::session::UserPromptRecord> ||
+                      std::is_same_v<T, pike::session::AssistantTurnRecord> ||
+                      std::is_same_v<T, pike::session::ToolExecutionRecord> ||
+                      std::is_same_v<T, pike::session::UserBashRecord> ||
+                      std::is_same_v<T, pike::session::BranchSummaryRecord> ||
+                      std::is_same_v<T,
+                                     pike::session::CompactionBoundaryRecord> ||
+                      std::is_same_v<T, pike::session::CustomMessageRecord>) {
+          return true;
+        } else if constexpr (
+            std::is_same_v<T, pike::session::SystemMessageRecord> ||
+            std::is_same_v<T, pike::session::ModelChangeRecord> ||
+            std::is_same_v<T, pike::session::ThinkingLevelChangeRecord> ||
+            std::is_same_v<T, pike::session::UsageRecord> ||
+            std::is_same_v<T, pike::session::ContextEditRecord> ||
+            std::is_same_v<T, pike::session::LabelRecord> ||
+            std::is_same_v<T, pike::session::SessionInfoRecord> ||
+            std::is_same_v<T, pike::session::CustomEntryRecord> ||
+            std::is_same_v<T, pike::session::UnknownEntryRecord>) {
+          return false;
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+        }
+      },
+      record);
+}
+
 std::optional<glz::generic> RecordToAgentMessageJson(
     const pike::session::ConversationRecord& record,
     const pike::session::ReadModelBase& base) {
@@ -333,8 +364,24 @@ std::optional<glz::generic> RecordToAgentMessageJson(
       record);
 }
 
-glz::generic MakeModelInfoJsonObj(const pike::ai::ModelInfo& info,
-                                  std::string_view fallback_provider) {
+}  // namespace
+
+std::string SerializeSessionHeaderJson(
+    const pike::session::ReadModelBase& base) {
+  JsonObj header;
+  header["type"] = std::string{"session"};
+  header["version"] = 3.0;
+  header["id"] = base.session_id;
+  header["timestamp"] = base.session_timestamp;
+  header["cwd"] = base.cwd;
+  if (!base.parent_session.empty()) {
+    header["parentSession"] = base.parent_session;
+  }
+  return DumpJson(header);
+}
+
+glz::generic BuildModelInfoJson(const pike::ai::ModelInfo& info,
+                                std::string_view fallback_provider) {
   JsonObj obj;
   obj["id"] = info.id;
   obj["name"] = info.name.empty() ? info.id : info.name;
@@ -368,29 +415,7 @@ glz::generic MakeModelInfoJsonObj(const pike::ai::ModelInfo& info,
   return obj;
 }
 
-}  // namespace
-
-std::string SerializeSessionHeaderJson(
-    const pike::session::ReadModelBase& base) {
-  JsonObj header;
-  header["type"] = std::string{"session"};
-  header["version"] = 3.0;
-  header["id"] = base.session_id;
-  header["timestamp"] = base.session_timestamp;
-  header["cwd"] = base.cwd;
-  if (!base.parent_session.empty()) {
-    header["parentSession"] = base.parent_session;
-  }
-  return DumpJson(header);
-}
-
-std::string SerializeModelInfoJson(const pike::ai::ModelInfo& info,
-                                   std::string_view fallback_provider) {
-  return DumpJson(MakeModelInfoJsonObj(info, fallback_provider));
-}
-
-std::string SerializeBranchMessagesJson(
-    const pike::session::ReadModelBase& base) {
+glz::generic BuildBranchMessagesJson(const pike::session::ReadModelBase& base) {
   JsonArr messages;
   for (const pike::session::ReadRecord* rec :
        pike::session::ActiveLineageRecords(base)) {
@@ -399,10 +424,21 @@ std::string SerializeBranchMessagesJson(
       messages.push_back(std::move(*msg));
     }
   }
-  return DumpJson(messages);
+  return messages;
 }
 
-std::string SerializeSessionStatsJson(
+std::size_t CountBranchMessages(const pike::session::ReadModelBase& base) {
+  std::size_t count = 0;
+  for (const pike::session::ReadRecord* rec :
+       pike::session::ActiveLineageRecords(base)) {
+    if (IsAgentMessageRecord(rec->record)) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+glz::generic BuildSessionStatsJson(
     const pike::session::ReadModelBase& base,
     const std::optional<pike::ai::ModelInfo>& model_info) {
   const pike::session::SessionStats c =
@@ -442,11 +478,10 @@ std::string SerializeSessionStatsJson(
     stats["contextUsage"] = ctx;
   }
 
-  return DumpJson(stats);
+  return stats;
 }
 
-std::string SerializeForkMessagesJson(
-    const pike::session::ReadModelBase& base) {
+glz::generic BuildForkMessagesJson(const pike::session::ReadModelBase& base) {
   JsonArr messages;
   for (const pike::session::ForkableUserMessage& msg :
        pike::session::ListForkableUserMessages(base)) {
@@ -455,10 +490,10 @@ std::string SerializeForkMessagesJson(
     item["text"] = msg.text;
     messages.push_back(std::move(item));
   }
-  return DumpJson(messages);
+  return messages;
 }
 
-std::string SerializeCommandsJson(const pike::session::ReadModelBase& base) {
+glz::generic BuildCommandsJson(const pike::session::ReadModelBase& base) {
   JsonArr commands;
   for (const pike::session::ResourceCommand& rc :
        pike::session::ListResourceCommands(base)) {
@@ -478,11 +513,10 @@ std::string SerializeCommandsJson(const pike::session::ReadModelBase& base) {
     cmd["sourceInfo"] = src;
     commands.push_back(std::move(cmd));
   }
-  return DumpJson(commands);
+  return commands;
 }
 
-std::string SerializeBashResultJson(
-    const pike::session::UserBashRecord& record) {
+glz::generic BuildBashResultJson(const pike::session::UserBashRecord& record) {
   JsonObj obj;
   obj["output"] = record.output;
   if (!record.cancelled && record.exit_code >= 0) {
@@ -495,10 +529,10 @@ std::string SerializeBashResultJson(
   if (!record.full_output_path.empty()) {
     obj["fullOutputPath"] = record.full_output_path;
   }
-  return DumpJson(obj);
+  return obj;
 }
 
-std::string SerializeCompactionResultJson(
+glz::generic BuildCompactionResultJson(
     const pike::session::CompactionFinished& finished) {
   JsonObj obj;
   obj["summary"] = finished.summary;
@@ -507,7 +541,7 @@ std::string SerializeCompactionResultJson(
   if (finished.usage.has_value()) {
     obj["usage"] = MakeUsageJson(finished.usage);
   }
-  return DumpJson(obj);
+  return obj;
 }
 
 struct JsonEventProjector::Impl {

@@ -1,7 +1,7 @@
 #include "pike/cli/PrintMode.hpp"
 
+#include "JsonProjection.hpp"
 #include "pike/ai/StreamEvent.hpp"
-#include "pike/cli/JsonProjection.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
