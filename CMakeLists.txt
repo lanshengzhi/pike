@@ -273,6 +273,7 @@ add_library(pike_frontend_tui STATIC
   src/frontend/tui/MarkdownRenderer.cpp
   src/frontend/tui/OverlayController.cpp
   src/frontend/tui/PromptEditor.cpp
+  src/frontend/tui/StartupHeader.cpp
   src/frontend/tui/TerminalCapabilities.cpp
   src/frontend/tui/TerminalInput.cpp
   src/frontend/tui/TerminalSanitize.cpp
@@ -302,6 +303,10 @@ target_link_libraries(pike_frontend_tui
     glaze::glaze
     md4c
     utf8proc
+)
+target_compile_definitions(pike_frontend_tui
+  PRIVATE
+    PIKE_VERSION_STRING="${PROJECT_VERSION}"
 )
 
 # ---- Runtime Executable (pike) ----
@@ -368,6 +373,7 @@ add_executable(pike_tests
   tests/tui/ThemeAndKeybindingsTest.cpp
   tests/tui/ToolRenderersTest.cpp
   tests/tui/GitStatusTest.cpp
+  tests/tui/StartupHeaderTest.cpp
   tests/tui/TuiControllerTest.cpp
   tests/tui/TuiE2ETest.cpp
   tests/tools/BashOutputTest.cpp

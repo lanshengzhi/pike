@@ -1,5 +1,7 @@
 #include "TuiController.hpp"
 
+#include "StartupHeader.hpp"
+#include "pike/config/ProjectTrust.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 
@@ -161,7 +163,11 @@ TuiController::TuiController(pike::frontend::FrontendRuntime& runtime,
       host_(host),
       cli_tui_mode_(options.tui_mode),
       cli_use_theme_(options.use_theme),
-      open_resume_picker_(options.open_resume_picker) {
+      open_resume_picker_(options.open_resume_picker),
+      verbose_startup_(options.verbose),
+      prompt_project_trust_on_startup_(options.prompt_project_trust_on_startup),
+      has_cli_trust_override_(
+          options.runtime.resources.project_trust_override.has_value()) {
   if (!options.initial_prompt.empty()) {
     editor_.SetText(options.initial_prompt, kEditorEnd);
     ResetHistoryCursor(history_cursor_, history_);
@@ -175,6 +181,24 @@ TuiController::~TuiController() {
   active_model_refresh_op_.Cancel();
 }
 
+void TuiController::RefreshStartupHeader() {
+  const int width = renderer_.columns();
+  const bool reserve_scrollbar =
+      renderer_.mode() == TuiMode::kRegular ||
+      (renderer_.mode() == TuiMode::kFullscreen &&
+       base_.resources.settings.fullscreen_scrollbar == "always");
+  const int content_w = reserve_scrollbar ? std::max(1, width - 1) : width;
+  const StartupHeaderOptions header_opts{
+      .verbose = verbose_startup_,
+      .expanded = expand_tools_,
+      .output_pad = static_cast<int>(base_.resources.settings.output_pad),
+      .startup_diagnostics = &runtime_.StartupDiagnostics(),
+      .scoped_models = &runtime_.ScopedModels(),
+  };
+  transcript_.SetStartupHeaderLines(RenderStartupHeaderLines(
+      base_, keybindings_, theme_, content_w, header_opts));
+}
+
 void TuiController::Start() {
   *alive_ = true;
   StopTerminalProgressKeepalive();
@@ -185,9 +209,7 @@ void TuiController::Start() {
   last_ctrl_c_at_.reset();
   last_escape_at_.reset();
 
-  status_message_ =
-      "type a prompt  |  Enter sends, Ctrl+J newline  |  !shell  |  "
-      "/hotkeys  |  Ctrl+D exits";
+  status_message_.clear();
   base_ = runtime_.Session().Snapshot();
   history_.SeedFromRecords(base_);
   ResetHistoryCursor(history_cursor_, history_);
@@ -210,7 +232,22 @@ void TuiController::Start() {
       0,
       [this](const pike::session::ReadModelEvent& event) { OnEvent(event); });
 
-  if (open_resume_picker_) {
+  bool should_prompt_trust = prompt_project_trust_on_startup_;
+  if (!should_prompt_trust && !has_cli_trust_override_ &&
+      base_.resources.has_trust_requiring_resources &&
+      !base_.resources.project_trusted &&
+      base_.resources.settings.default_project_trust ==
+          pike::config::DefaultProjectTrust::kAsk) {
+    const pike::config::ProjectTrustStore store{base_.resources.agent_dir};
+    const auto saved = store.GetEntry(base_.cwd);
+    if (saved.has_value() && !saved->has_value()) {
+      should_prompt_trust = true;
+    }
+  }
+
+  if (should_prompt_trust) {
+    OpenTrustSelector();
+  } else if (open_resume_picker_) {
     OpenSessionSelector(/*all_dirs=*/false);
   } else {
     Render();
@@ -296,6 +333,7 @@ void TuiController::ApplySettingsAndResources(bool is_reload) {
   theme_ = Theme::Resolve(active_theme_selector_, base_.resources.themes,
                           terminal_colors_, caps_.true_color, &theme_diag);
   transcript_.InvalidateAll();
+  RefreshStartupHeader();
   if (!kb_err.empty()) {
     status_message_ = kb_err;
   } else if (!theme_diag.empty() && !is_reload) {
@@ -333,6 +371,7 @@ void TuiController::HandleTerminalColorReply(std::string_view raw_seq) {
     theme_ = Theme::Resolve(active_theme_selector_, base_.resources.themes,
                             terminal_colors_, caps_.true_color);
     transcript_.InvalidateAll();
+    RefreshStartupHeader();
     renderer_.RequestFullRedraw();
     Render();
   }
@@ -412,6 +451,7 @@ void TuiController::HandleSessionReplaced(
   last_escape_at_.reset();
   transcript_.ClearNotices();
   transcript_.InvalidateAll();
+  RefreshStartupHeader();
   renderer_.ClearSelection();
   renderer_.RequestFullRedraw();
   history_.SeedFromRecords(base_);
@@ -456,6 +496,7 @@ void TuiController::HandleMcpStateUpdated(
   if (overlays_.Kind() == OverlayKind::kMcp) {
     overlays_.UpdateSelectorItems(BuildMcpItems());
   }
+  RefreshStartupHeader();
 }
 
 void TuiController::HandleCompactionFinished(
@@ -485,6 +526,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
     base_ = *base;
     host_.SetKeepAwake(base_.status == pike::session::SessionStatus::kRunning);
     OnLiveStateSessionChanged();
+    RefreshStartupHeader();
     UpdateWindowTitle();
     SyncTerminalProgress();
     UpdateProgramStatus();
@@ -625,6 +667,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
 void TuiController::HandleResize(int columns, int rows) {
   renderer_.SetSize(columns, rows);
   transcript_.InvalidateAll();
+  RefreshStartupHeader();
   Render();
 }
 
@@ -694,6 +737,7 @@ void TuiController::HandleInputEvent(const InputEvent& event) {
                                        : ThemeAppearance::kDark;
       theme_ = Theme::System(terminal_colors_, caps_.true_color, hint);
       transcript_.InvalidateAll();
+      RefreshStartupHeader();
       renderer_.RequestFullRedraw();
       Render();
     }
@@ -789,6 +833,7 @@ bool TuiController::HandleAppShortcutKey(const InputEvent& event) {
   if (keybindings_.Matches(event, "app.tools.expand")) {
     expand_tools_ = !expand_tools_;
     transcript_.InvalidateAll();
+    RefreshStartupHeader();
     renderer_.RequestFullRedraw();
     status_message_ =
         expand_tools_ ? "tool outputs expanded" : "tool outputs collapsed";
@@ -1282,6 +1327,7 @@ void TuiController::OnApplyScopedModels(const std::vector<SelectorItem>& items,
     scoped.push_back(pike::ai::ScopedModel{.model = std::move(info)});
   }
   runtime_.SetScopedModels(std::move(scoped));
+  RefreshStartupHeader();
   if (persist && !base_.resources.agent_dir.empty()) {
     pike::config::UserSettingsPatch patch;
     patch.enabled_models = patterns;
@@ -1338,8 +1384,8 @@ void TuiController::OnSetProjectTrust(const std::string& action) {
       pike::session::SetProjectTrust{.action = parsed}});
   if (!res.has_value()) {
     status_message_ = ResultMessage(res.error());
-    Render();
   }
+  Render();
 }
 
 void TuiController::OnMcpSubcommand(const std::string& argument) {

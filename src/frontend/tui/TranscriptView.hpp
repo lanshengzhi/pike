@@ -58,6 +58,9 @@ class TranscriptView {
   void AddNotice(TranscriptNotice notice) {
     notices_.push_back(std::move(notice));
   }
+  void SetStartupHeaderLines(std::vector<std::string> lines) {
+    startup_header_lines_ = std::move(lines);
+  }
 
   void InvalidateAll() {
     cache_.clear();
@@ -111,6 +114,7 @@ class TranscriptView {
   std::unordered_map<std::string, std::uint32_t> image_ids_{};
   std::uint32_t next_kitty_image_id_{1};
   std::vector<TranscriptNotice> notices_{};
+  std::vector<std::string> startup_header_lines_{};
   std::uint64_t generation_{1};
   std::uint64_t cache_misses_{0};
 };

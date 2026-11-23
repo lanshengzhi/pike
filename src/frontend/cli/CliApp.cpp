@@ -714,6 +714,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
                                       thinking_level, offline,
                                       /*async_mcp_startup=*/true);
     plan.offline = offline;
+    plan.verbose = opts.verbose_flag;
     return plan;
   }
 
@@ -732,6 +733,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     plan.use_theme = opts.use_theme_arg.value_or("");
     plan.open_resume_picker = opts.resume_picker;
     plan.offline = offline;
+    plan.verbose = opts.verbose_flag;
     return plan;
   }
 
@@ -749,6 +751,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   plan.explicit_non_interactive = explicit_non_interactive;
   plan.has_session_selection_flag = has_session_selection_flag;
   plan.offline = offline;
+  plan.verbose = opts.verbose_flag;
   return plan;
 }
 

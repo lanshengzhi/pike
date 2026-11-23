@@ -67,6 +67,7 @@ struct CliPlan {
 
   // Process-wide flags.
   bool offline{false};
+  bool verbose{false};
 };
 
 // Parses and validates a `pike` command line (`args[0]` is `argv[0]`).

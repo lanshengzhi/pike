@@ -10,7 +10,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -29,41 +28,6 @@ namespace pike::tui {
 namespace {
 
 constexpr std::chrono::hours kLifetime{24 * 365};
-
-std::optional<pike::config::ProjectTrustOption> PromptProjectTrustOnTty(
-    std::string_view cwd,
-    const std::vector<pike::config::ProjectTrustOption>& options) {
-  if (options.empty()) {
-    return std::nullopt;
-  }
-  std::fprintf(
-      stderr,
-      "Project %.*s contains project-local configuration or resources.\n"
-      "Trust this project?\n",
-      static_cast<int>(cwd.size()), cwd.data());
-  for (std::size_t i = 0; i < options.size(); ++i) {
-    std::fprintf(stderr, "  %zu) %s\n", i + 1, options[i].label.c_str());
-  }
-  std::fprintf(stderr, "Select [1-%zu] (Ctrl+D to decline): ", options.size());
-  std::fflush(stderr);
-
-  char line[64];
-  if (std::fgets(line, sizeof(line), stdin) == nullptr) {
-    std::fprintf(stderr, "\n");
-    return std::nullopt;
-  }
-  const std::string trimmed = detail::TrimAscii(line);
-  if (trimmed.empty()) {
-    return std::nullopt;
-  }
-  char* end = nullptr;
-  const unsigned long choice = std::strtoul(trimmed.c_str(), &end, 10);
-  if (end == trimmed.c_str() || *end != '\0' || choice < 1 ||
-      choice > options.size()) {
-    return std::nullopt;
-  }
-  return options[static_cast<std::size_t>(choice - 1)];
-}
 
 std::vector<std::string> SplitShellArgs(std::string_view cmd) {
   std::vector<std::string> out;
@@ -386,20 +350,21 @@ class PosixTerminalHost final : public detail::TerminalHost {
 }  // namespace
 
 int RunTui(const TuiOptions& options) {
-  auto startup_prompt_allowed = std::make_shared<bool>(true);
+  auto needs_trust_prompt = std::make_shared<bool>(false);
+  auto startup_trust_check = std::make_shared<bool>(true);
   pike::frontend::FrontendRuntime::Options runtime_options = options.runtime;
   runtime_options.resources.has_ui = true;
   runtime_options.async_mcp_startup = true;
   if (!runtime_options.resources.trust_prompt) {
     runtime_options.resources.trust_prompt =
-        [startup_prompt_allowed](
-            std::string_view cwd,
-            const std::vector<pike::config::ProjectTrustOption>& choices)
+        [needs_trust_prompt, startup_trust_check](
+            std::string_view /*cwd*/,
+            const std::vector<pike::config::ProjectTrustOption>& /*choices*/)
         -> std::optional<pike::config::ProjectTrustOption> {
-      if (!*startup_prompt_allowed) {
-        return std::nullopt;
+      if (*startup_trust_check) {
+        *needs_trust_prompt = true;
       }
-      return PromptProjectTrustOnTty(cwd, choices);
+      return std::nullopt;
     };
   }
   auto active_controller = std::make_shared<detail::TuiController*>(nullptr);
@@ -416,7 +381,7 @@ int RunTui(const TuiOptions& options) {
                      static_cast<int>(server_name.size()), server_name.data(),
                      static_cast<int>(url.size()), url.data());
       });
-  *startup_prompt_allowed = false;
+  *startup_trust_check = false;
   if (!runtime.has_value()) {
     std::fprintf(stderr, "%s\n", pike::FormatError(runtime.error()).c_str());
     return 2;
@@ -434,7 +399,12 @@ int RunTui(const TuiOptions& options) {
   pike::EventLoop& loop = (*runtime)->Loop();
   const pike::OpId lifetime_op = loop.CreateOp();
   PosixTerminalHost host{loop, *raw, renderer, lifetime_op};
-  detail::TuiController controller{**runtime, renderer, host, options};
+  TuiOptions controller_options = options;
+  if (*needs_trust_prompt) {
+    controller_options.prompt_project_trust_on_startup = true;
+  }
+  detail::TuiController controller{**runtime, renderer, host,
+                                   controller_options};
   controller.Start();
   *active_controller = &controller;
 

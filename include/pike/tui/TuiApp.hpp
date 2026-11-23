@@ -23,6 +23,11 @@ struct TuiOptions {
   // positional CLI prompt without --print). It is not submitted
   // automatically.
   std::string initial_prompt{};
+  // Force verbose startup header and loaded resources (overrides quietStartup).
+  bool verbose{false};
+  // When true, open the in-TUI Project Trust selector immediately on startup
+  // instead of using a blocking pre-TUI stdin prompt.
+  bool prompt_project_trust_on_startup{false};
 };
 
 // Runs the interactive TUI on the current TTY. Returns a process exit code:

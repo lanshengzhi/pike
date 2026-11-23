@@ -74,6 +74,7 @@ int DispatchTui(pike::cli::CliPlan& plan) {
       .use_theme = std::move(plan.use_theme),
       .open_resume_picker = plan.open_resume_picker,
       .initial_prompt = std::move(prompt),
+      .verbose = plan.verbose,
   });
 }
 

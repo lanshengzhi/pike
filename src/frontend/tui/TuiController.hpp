@@ -168,6 +168,7 @@ class TuiController final : public OverlayHost {
   void HandleEscape();
 
   // ---- Frame & dock rendering (TuiRender.cpp) ---------------------------
+  void RefreshStartupHeader();
   void Render();
   void AppendQueuedDock(std::vector<std::string>& dock, int width);
   int AppendEditorDock(std::vector<std::string>& dock,
@@ -271,6 +272,9 @@ class TuiController final : public OverlayHost {
   bool hide_thinking_{false};
   bool esc_timer_pending_{false};
   bool open_resume_picker_{false};
+  bool verbose_startup_{false};
+  bool prompt_project_trust_on_startup_{false};
+  bool has_cli_trust_override_{false};
   bool exit_requested_{false};
   bool pending_model_refresh_after_reload_{false};
   std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
