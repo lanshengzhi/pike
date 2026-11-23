@@ -207,6 +207,8 @@ bool TuiController::IsPromptTemplateOrSkillInvocation(
 void TuiController::SubmitPromptLine(const std::string& line,
                                      pike::session::PromptDelivery delivery) {
   const bool queued = base_.status == pike::session::SessionStatus::kRunning;
+  std::vector<pike::ai::ImageBlock> images = std::move(pending_images_);
+  std::vector<PendingImageMeta> image_meta = std::move(pending_image_meta_);
   ClearEditor();
   status_message_ = queued
                         ? (delivery == pike::session::PromptDelivery::kFollowUp
@@ -214,33 +216,39 @@ void TuiController::SubmitPromptLine(const std::string& line,
                                : "steering queued")
                         : std::string{};
   const std::uint64_t prompt_runs_before = base_.prompt_runs;
-  auto submitted = runtime_.Session().Submit(pike::session::SessionCommand{
-      pike::session::SubmitPrompt{.prompt = line, .delivery = delivery}});
+  pike::session::SessionCommand submit_command{pike::session::SubmitPrompt{
+      .prompt = line, .images = std::move(images), .delivery = delivery}};
+  auto submitted = runtime_.Session().Submit(submit_command);
   if (!submitted.has_value()) {
     editor_.SetText(line, kEditorEnd);
     const bool run_ended_aborted =
         base_.prompt_runs == prompt_runs_before + 1 &&
         base_.last_outcome == pike::session::RunOutcome::kAborted;
     if (!run_ended_aborted) {
+      pending_images_ = std::move(
+          std::get<pike::session::SubmitPrompt>(submit_command).images);
+      pending_image_meta_ = std::move(image_meta);
       status_message_ = ResultMessage(submitted.error());
     }
     RefreshCompletion(/*allow_exact=*/false);
     Render();
     return;
   }
-  history_.Add(line);
+  if (!line.empty()) {
+    history_.Add(line);
+  }
   ResetHistoryCursor(history_cursor_, history_);
   Render();
 }
 
 void TuiController::SubmitEditorPrompt(pike::session::PromptDelivery delivery) {
   const std::string line = TrimAscii(editor_.ExpandedText());
-  if (line.empty()) return;
-  if (line.front() == '/') {
+  if (line.empty() && pending_images_.empty()) return;
+  if (!line.empty() && line.front() == '/') {
     HandleSlash(line, delivery);
     return;
   }
-  if (line.front() == '!') {
+  if (!line.empty() && line.front() == '!') {
     if (line.size() >= 2 && line[1] == '!') {
       HandleShell(line.substr(2), /*exclude_from_context=*/true);
     } else {
