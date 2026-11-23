@@ -2586,3 +2586,327 @@ TEST_CASE(
 
   ctrl.Stop();
 }
+
+TEST_CASE(
+    "TuiController: tui.input.copy copies active selection before app.clear") {
+  using namespace std::chrono_literals;
+
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  const std::string agent = dir.Path() + "/agent";
+  std::filesystem::create_directories(agent);
+  REQUIRE(WriteFile(agent + "/settings.json",
+                    R"({"fullscreenCopyOnSelect":false})"));
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent};
+
+  TuiOptions opts;
+  opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "dark";
+
+  auto runtime = FrontendRuntime::Open(opts.runtime);
+  REQUIRE(runtime.has_value());
+
+  auto now = pike::EventLoop::Deadline{pike::EventLoop::Milliseconds{1000}};
+  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                [](std::string_view) {});
+  renderer.SetSize(100, 24);
+  FakeTerminalHost host;
+  TuiController ctrl{**runtime, renderer, host, opts};
+  ctrl.SetClockForTest([&now]() { return now; });
+  ctrl.Start();
+
+  // Populate transcript with a response so fullscreen text selection exists.
+  TypeText(ctrl, "hi");
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.State().status == pike::session::SessionStatus::kIdle);
+
+  // Drag across visible transcript area; copyOnSelect=false keeps selection.
+  renderer.BeginSelection(0, 0);
+  renderer.UpdateSelection(40, 15);
+  const auto finished_sel = renderer.FinishSelection();
+  REQUIRE(finished_sel.has_value());
+  REQUIRE(!finished_sel->empty());
+  REQUIRE(renderer.SelectedText().has_value());
+
+  TypeText(ctrl, "keep draft");
+  PressKey(ctrl, Key::kCtrlC);
+  REQUIRE(host.clipboard_writes.size() == 1);
+  CHECK(host.clipboard_writes[0] == *finished_sel);
+  CHECK_FALSE(renderer.SelectedText().has_value());
+  CHECK(ctrl.EditorText() == "keep draft");
+  CHECK(ctrl.StatusMessage().find("copied selection") !=
+        std::string_view::npos);
+  CHECK_FALSE(ctrl.ExitRequested());
+
+  // Next Ctrl+C (with no active selection) must clear editor and only arm exit,
+  // proving the selection copy did not arm the double-Ctrl+C window.
+  now += 100ms;
+  PressKey(ctrl, Key::kCtrlC);
+  CHECK(ctrl.EditorText().empty());
+  CHECK(ctrl.StatusMessage() == "Press Ctrl+C again to exit");
+  CHECK_FALSE(ctrl.ExitRequested());
+
+  now += 100ms;
+  PressKey(ctrl, Key::kCtrlC);
+  CHECK(ctrl.ExitRequested());
+  ctrl.Stop();
+}
+
+TEST_CASE(
+    "TuiController: jump mode, Emacs word/kill/yank/undo, page motion, and "
+    "history bindings") {
+  using namespace std::chrono_literals;
+
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  const std::string agent = dir.Path() + "/agent";
+  std::filesystem::create_directories(agent);
+  REQUIRE(WriteFile(agent + "/keybindings.json", R"json({
+    "tui.editor.historyPrevious": "ctrl+p",
+    "tui.editor.historyNext": "ctrl+n"
+  })json"));
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kTwoModelCatalogJson}};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent};
+
+  TuiOptions opts;
+  opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+  opts.runtime.model_scope_patterns = {"anthropic/*:high", "openai/*"};
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "dark";
+
+  auto runtime = FrontendRuntime::Open(opts.runtime);
+  REQUIRE(runtime.has_value());
+
+  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                [](std::string_view) {});
+  renderer.SetSize(100, 24);
+  FakeTerminalHost host;
+  TuiController ctrl{**runtime, renderer, host, opts};
+  ctrl.Start();
+
+  // Submit two prompts to populate history; verify user-bound ctrl+p/ctrl+n
+  // recall history on multi-line draft without cycling models.
+  TypeText(ctrl, "hist-one");
+  PressKey(ctrl, Key::kEnter);
+  TypeText(ctrl, "hist-two");
+  PressKey(ctrl, Key::kEnter);
+  const std::string initial_model = ctrl.State().model;
+
+  TypeText(ctrl, "line1");
+  PressKey(ctrl, Key::kNewline);
+  TypeText(ctrl, "line2");
+  PressKey(ctrl, Key::kCtrlP);
+  CHECK(ctrl.EditorText() == "hist-two");
+  CHECK(ctrl.State().model == initial_model);
+  PressKey(ctrl, Key::kCtrlP);
+  CHECK(ctrl.EditorText() == "hist-one");
+  PressKey(ctrl, Key::kCtrlN);
+  CHECK(ctrl.EditorText() == "hist-two");
+  PressKey(ctrl, Key::kCtrlN);
+  CHECK(ctrl.EditorText() == "line1\nline2");
+
+  // Clear editor and exercise Emacs word motion, deleteWordForward, kill-ring
+  // yank / yankPop, and undo (with paste marker expansion).
+  PressKey(ctrl, Key::kCtrlC);
+  TypeText(ctrl, "alpha beta gamma");
+  ctrl.HandleInputBytes(
+      "\x1b"
+      "b\x1b"
+      "b");  // Alt+B twice -> before "beta"
+  ctrl.HandleInputBytes(
+      "\x1b"
+      "d");  // Alt+D -> kills "beta"
+  CHECK(ctrl.EditorText() == "alpha  gamma");
+  // Break kill accumulation so Ctrl+U pushes a distinct entry onto kill ring.
+  PressKey(ctrl, Key::kLeft);
+  PressKey(ctrl, Key::kRight);
+  PressKey(ctrl, Key::kCtrlU);  // kills "alpha "
+  CHECK(ctrl.EditorText() == " gamma");
+  PressKey(ctrl, Key::kCtrlY);  // yanks "alpha "
+  CHECK(ctrl.EditorText() == "alpha  gamma");
+  ctrl.HandleInputBytes("\x1by");  // Alt+Y -> yankPop to "beta"
+  CHECK(ctrl.EditorText() == "beta gamma");
+  ctrl.HandleInputBytes("\x1f");  // Ctrl+- -> undo yankPop
+  CHECK(ctrl.EditorText() == "alpha  gamma");
+
+  // Jump forward (Ctrl+]), jump backward (Ctrl+Alt+]), Escape cancellation,
+  // and coalesced bytes.
+  PressKey(ctrl, Key::kCtrlC);
+  TypeText(ctrl, "abracadabra");
+  PressKey(ctrl, Key::kHome);
+  CHECK(ctrl.EditorCursor() == 0);
+  ctrl.HandleInputBytes(
+      "\x1d"
+      "c");  // Ctrl+] then 'c'
+  CHECK(ctrl.EditorCursor() == 4);
+  ctrl.HandleInputBytes(
+      "\x1b\x1d"
+      "b");  // Ctrl+Alt+] then 'b'
+  CHECK(ctrl.EditorCursor() == 1);
+  // Escape cancels pending jump mode without arming double-escape or aborting.
+  ctrl.HandleInputBytes("\x1d");
+  PressKey(ctrl, Key::kEscape);
+  PressKey(ctrl, Key::kEscape);
+  CHECK_FALSE(ctrl.Overlays().IsOpen());
+  CHECK(ctrl.EditorText() == "abracadabra");
+
+  // Ctrl+PageUp / Ctrl+PageDown moves cursor in fullscreen mode without
+  // scrolling transcript.
+  PressKey(ctrl, Key::kCtrlC);
+  TypeText(ctrl, "L0\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8");
+  CHECK(ctrl.EditorCursor() == ctrl.EditorText().size());
+  ctrl.HandleInputBytes("\x1b[5;5~");  // Ctrl+PageUp
+  CHECK(ctrl.EditorCursor() < 12);
+  ctrl.HandleInputBytes("\x1b[6;5~");  // Ctrl+PageDown
+  CHECK(ctrl.EditorCursor() > 20);
+
+  // Undo restores large paste payload.
+  PressKey(ctrl, Key::kCtrlC);
+  std::string big_paste;
+  for (int i = 0; i < 12; ++i) {
+    if (i > 0) big_paste.push_back('\n');
+    big_paste += "item" + std::to_string(i);
+  }
+  ctrl.HandleInputBytes("\x1b[200~" + big_paste + "\x1b[201~");
+  REQUIRE(ctrl.EditorText() == "[paste #1 +12 lines]");
+  PressKey(ctrl, Key::kCtrlU);
+  CHECK(ctrl.EditorText().empty());
+  ctrl.HandleInputBytes("\x1f");  // Ctrl+-
+  CHECK(ctrl.EditorText() == "[paste #1 +12 lines]");
+  CHECK(ctrl.EditorExpandedText() == big_paste);
+
+  ctrl.Stop();
+
+  // In regular mode, bare PageUp/PageDown reaches
+  // PromptEditor::MovePageUp/Down.
+  TuiOptions reg_opts = opts;
+  reg_opts.tui_mode = "regular";
+  DifferentialRenderer reg_renderer(-1, TuiMode::kRegular,
+                                    [](std::string_view) {});
+  reg_renderer.SetSize(100, 24);
+  FakeTerminalHost reg_host;
+  TuiController reg_ctrl{**runtime, reg_renderer, reg_host, reg_opts};
+  reg_ctrl.Start();
+  TypeText(reg_ctrl, "r0\nr1\nr2\nr3\nr4\nr5\nr6\nr7\nr8");
+  const std::size_t end_pos = reg_ctrl.EditorCursor();
+  PressKey(reg_ctrl, Key::kPageUp);
+  CHECK(reg_ctrl.EditorCursor() < end_pos);
+  PressKey(reg_ctrl, Key::kPageDown);
+  CHECK(reg_ctrl.EditorCursor() == end_pos);
+  reg_ctrl.Stop();
+}
+
+TEST_CASE(
+    "TuiController: autocompleteMaxVisible, PageUp/PageDown, fuzzy resource "
+    "slash, and quoted paths") {
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  const std::string agent = dir.Path() + "/agent";
+  std::filesystem::create_directories(agent + "/prompts");
+  REQUIRE(
+      WriteFile(agent + "/settings.json", R"({"autocompleteMaxVisible":3})"));
+  REQUIRE(WriteFile(agent + "/prompts/quick-review.md",
+                    "---\ndescription: Quick code review\n---\nReview $1\n"));
+  for (int i = 1; i <= 8; ++i) {
+    REQUIRE(WriteFile(dir.Path() + "/item0" + std::to_string(i) + ".txt", "x"));
+  }
+  REQUIRE(WriteFile(dir.Path() + "/my file.txt", "hello"));
+  std::filesystem::create_directories(dir.Path() + "/dir with space");
+  REQUIRE(WriteFile(dir.Path() + "/dir with space/nested doc.md", "nested"));
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent};
+
+  TuiOptions opts;
+  opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "dark";
+
+  auto runtime = FrontendRuntime::Open(opts.runtime);
+  REQUIRE(runtime.has_value());
+
+  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                [](std::string_view) {});
+  renderer.SetSize(100, 24);
+  FakeTerminalHost host;
+  TuiController ctrl{**runtime, renderer, host, opts};
+  ctrl.Start();
+
+  CHECK(ctrl.Overlays().AutocompleteMaxVisible() == 3);
+
+  // Open @ completion and verify rendered dock shows at most 3 items.
+  TypeText(ctrl, "@item0");
+  REQUIRE(ctrl.Overlays().IsCompletionOpen());
+  REQUIRE(ctrl.Overlays().CompletionItems().size() == 8);
+  std::vector<std::string> dock_rows;
+  ctrl.Overlays().AppendCompletionDock(dock_rows, pike::tui::Theme::Dark(false),
+                                       80, 24, 1);
+  CHECK(dock_rows.size() == 4);  // 1 header + 3 visible items
+
+  // PageDown jumps by autocompleteMaxVisible (3), PageUp jumps back.
+  CHECK(ctrl.Overlays().CompletionIndex() == 0);
+  PressKey(ctrl, Key::kPageDown);
+  CHECK(ctrl.Overlays().CompletionIndex() == 3);
+  PressKey(ctrl, Key::kPageDown);
+  CHECK(ctrl.Overlays().CompletionIndex() == 6);
+  PressKey(ctrl, Key::kPageDown);
+  CHECK(ctrl.Overlays().CompletionIndex() == 7);
+  PressKey(ctrl, Key::kPageUp);
+  CHECK(ctrl.Overlays().CompletionIndex() == 4);
+  PressKey(ctrl, Key::kEscape);
+
+  // /reload dynamically updates autocompleteMaxVisible.
+  REQUIRE(
+      WriteFile(agent + "/settings.json", R"({"autocompleteMaxVisible":2})"));
+  PressKey(ctrl, Key::kCtrlC);
+  TypeText(ctrl, "/reload");
+  PressKey(ctrl, Key::kEnter);
+  CHECK(ctrl.Overlays().AutocompleteMaxVisible() == 2);
+
+  // Fuzzy resource slash command completion finds /quick-review.
+  TypeText(ctrl, "/qrev");
+  REQUIRE(ctrl.Overlays().IsCompletionOpen());
+  REQUIRE(!ctrl.Overlays().CompletionItems().empty());
+  CHECK(ctrl.Overlays().CompletionItems()[0].insert == "/quick-review");
+  PressKey(ctrl, Key::kEnter);
+  CHECK(ctrl.EditorText() == "/quick-review");
+
+  // Quoted @"dir with space/" keeps caret inside closing quote so nested file
+  // completion triggers, then accepting "@\"dir with space/nested doc.md\"".
+  PressKey(ctrl, Key::kCtrlC);
+  TypeText(ctrl, "read @\"dir sp");
+  REQUIRE(ctrl.Overlays().IsCompletionOpen());
+  REQUIRE(!ctrl.Overlays().CompletionItems().empty());
+  CHECK(ctrl.Overlays().CompletionItems()[0].insert == "dir with space/");
+  PressKey(ctrl, Key::kEnter);
+  CHECK(ctrl.EditorText() == "read @\"dir with space/\"");
+  CHECK(ctrl.EditorCursor() == ctrl.EditorText().size() - 1);
+  REQUIRE(ctrl.Overlays().IsCompletionOpen());
+  REQUIRE(!ctrl.Overlays().CompletionItems().empty());
+  CHECK(ctrl.Overlays().CompletionItems()[0].insert ==
+        "dir with space/nested doc.md");
+  PressKey(ctrl, Key::kEnter);
+  CHECK(ctrl.EditorText() == "read @\"dir with space/nested doc.md\"");
+  CHECK(ctrl.EditorCursor() == ctrl.EditorText().size());
+
+  ctrl.Stop();
+}

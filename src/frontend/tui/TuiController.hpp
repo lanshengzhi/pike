@@ -97,6 +97,12 @@ class TuiController final : public OverlayHost {
   [[nodiscard]] std::string_view EditorText() const noexcept {
     return editor_.text();
   }
+  [[nodiscard]] std::size_t EditorCursor() const noexcept {
+    return editor_.cursor();
+  }
+  [[nodiscard]] std::string EditorExpandedText() const {
+    return editor_.ExpandedText();
+  }
   [[nodiscard]] const pike::session::ReadModelBase& State() const noexcept {
     return base_;
   }
@@ -143,6 +149,7 @@ class TuiController final : public OverlayHost {
 
   void HandleMouse(const MouseEvent& m);
   bool HandleFullscreenScrollKey(const InputEvent& event);
+  bool HandleHistoryNavigationKey(const InputEvent& event);
   bool HandleAppShortcutKey(const InputEvent& event);
   void HandleEditorKey(const InputEvent& event);
   void OnKey(const InputEvent& event);
@@ -242,6 +249,12 @@ class TuiController final : public OverlayHost {
   void OpenMcpOverlay();
   void OpenHotkeysOverlay();
 
+  enum class JumpMode : std::uint8_t {
+    kNone = 0,
+    kForward,
+    kBackward,
+  };
+
   pike::frontend::FrontendRuntime& runtime_;
   DifferentialRenderer& renderer_;
   TerminalHost& host_;
@@ -266,6 +279,7 @@ class TuiController final : public OverlayHost {
   int editor_wrap_width_{78};
   int interrupt_retries_{0};
   int exit_code_{0};
+  JumpMode jump_mode_{JumpMode::kNone};
   TerminalCapabilities caps_{};
   bool expand_tools_{false};
   bool hide_thinking_{false};

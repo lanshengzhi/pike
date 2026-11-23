@@ -2,6 +2,8 @@
 
 #include "TextLayout.hpp"
 
+#include <utf8proc.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <limits>
@@ -20,7 +22,74 @@ constexpr std::size_t kLargePasteCharThreshold = 1000;
 
 bool IsContinuation(unsigned char byte) { return (byte & 0xC0) == 0x80; }
 
-bool IsBlank(char c) { return c == ' ' || c == '\t' || c == '\n'; }
+bool IsHorizontalWhitespaceByte(char c) {
+  return c == ' ' || c == '\t' || c == '\r';
+}
+
+enum class WordCharClass : std::uint8_t {
+  kWhitespace = 0,
+  kWord,
+  kPunctuation,
+};
+
+bool IsPiAsciiPunctuation(char c) {
+  constexpr std::string_view kPunctuation = "(){}[]<>.,;:'\"!?+-=*/\\|&%^$#@~`";
+  return kPunctuation.find(c) != std::string_view::npos;
+}
+
+WordCharClass ClassifyCodepointAt(std::string_view text, std::size_t index,
+                                  std::size_t* next_out = nullptr) {
+  const std::size_t next = NextCodepoint(text, index);
+  if (next_out != nullptr) {
+    *next_out = next;
+  }
+  const std::size_t len = next - index;
+  if (len == 1 && static_cast<unsigned char>(text[index]) < 0x80) {
+    const char c = text[index];
+    if (IsHorizontalWhitespaceByte(c) || c == '\n') {
+      return WordCharClass::kWhitespace;
+    }
+    if (IsPiAsciiPunctuation(c)) {
+      return WordCharClass::kPunctuation;
+    }
+    return WordCharClass::kWord;
+  }
+  utf8proc_int32_t cp = -1;
+  const utf8proc_ssize_t decoded = utf8proc_iterate(
+      reinterpret_cast<const utf8proc_uint8_t*>(text.data() + index),
+      static_cast<utf8proc_ssize_t>(len), &cp);
+  if (decoded <= 0 || cp < 0) {
+    return WordCharClass::kWord;
+  }
+  switch (utf8proc_category(cp)) {
+    case UTF8PROC_CATEGORY_ZS:
+      return WordCharClass::kWhitespace;
+    case UTF8PROC_CATEGORY_PD:
+    case UTF8PROC_CATEGORY_PS:
+    case UTF8PROC_CATEGORY_PE:
+    case UTF8PROC_CATEGORY_PI:
+    case UTF8PROC_CATEGORY_PF:
+    case UTF8PROC_CATEGORY_PO:
+    case UTF8PROC_CATEGORY_SM:
+    case UTF8PROC_CATEGORY_SC:
+    case UTF8PROC_CATEGORY_SK:
+    case UTF8PROC_CATEGORY_SO:
+      return WordCharClass::kPunctuation;
+    default:
+      return WordCharClass::kWord;
+  }
+}
+
+bool ContainsHorizontalWhitespace(std::string_view text) {
+  for (std::size_t i = 0; i < text.size();) {
+    std::size_t next = i;
+    if (ClassifyCodepointAt(text, i, &next) == WordCharClass::kWhitespace) {
+      return true;
+    }
+    i = next;
+  }
+  return false;
+}
 
 std::string NormalizeEditorText(std::string_view text) {
   std::string normalized;
@@ -215,6 +284,104 @@ std::size_t OffsetForColumn(std::string_view text, const EditorLine& line,
   return index;
 }
 
+std::size_t WordBoundaryBackward(std::string_view text, std::size_t cursor,
+                                 const std::vector<PasteMarkerSpan>& markers) {
+  if (cursor == 0) {
+    return 0;
+  }
+  const std::size_t line_start = LineStartFor(text, cursor);
+  if (cursor == line_start) {
+    // Caret sits immediately after '\n'; step onto the end of the previous
+    // line.
+    return cursor - 1;
+  }
+  std::size_t pos = cursor;
+  while (
+      pos > line_start &&
+      !FindMarkerInSpans(markers, pos, MarkerBoundary::kEndingAt).has_value()) {
+    const std::size_t prev = PreviousCodepoint(text, pos);
+    if (ClassifyCodepointAt(text, prev) != WordCharClass::kWhitespace) {
+      break;
+    }
+    pos = prev;
+  }
+  if (pos == line_start) {
+    return line_start;
+  }
+  if (const auto marker =
+          FindMarkerInSpans(markers, pos, MarkerBoundary::kEndingAt);
+      marker.has_value()) {
+    return marker->begin;
+  }
+  const std::size_t first_prev = PreviousCodepoint(text, pos);
+  const WordCharClass target_class = ClassifyCodepointAt(text, first_prev);
+  pos = first_prev;
+  while (
+      pos > line_start &&
+      !FindMarkerInSpans(markers, pos, MarkerBoundary::kEndingAt).has_value()) {
+    const std::size_t prev = PreviousCodepoint(text, pos);
+    if (ClassifyCodepointAt(text, prev) != target_class) {
+      break;
+    }
+    pos = prev;
+  }
+  return pos;
+}
+
+std::size_t WordBoundaryForward(std::string_view text, std::size_t cursor,
+                                const std::vector<PasteMarkerSpan>& markers) {
+  if (cursor >= text.size()) {
+    return text.size();
+  }
+  const std::size_t line_end = LineEndFor(text, cursor);
+  if (cursor == line_end) {
+    // Caret sits on '\n'; step onto the start of the next line.
+    return cursor + 1;
+  }
+  std::size_t pos = cursor;
+  while (pos < line_end &&
+         !FindMarkerInSpans(markers, pos, MarkerBoundary::kStartingAt)
+              .has_value()) {
+    std::size_t next = pos;
+    if (ClassifyCodepointAt(text, pos, &next) != WordCharClass::kWhitespace) {
+      break;
+    }
+    pos = next;
+  }
+  if (pos >= line_end) {
+    return line_end;
+  }
+  if (const auto marker =
+          FindMarkerInSpans(markers, pos, MarkerBoundary::kStartingAt);
+      marker.has_value()) {
+    return marker->end;
+  }
+  std::size_t first_next = pos;
+  const WordCharClass target_class =
+      ClassifyCodepointAt(text, pos, &first_next);
+  pos = first_next;
+  while (pos < line_end &&
+         !FindMarkerInSpans(markers, pos, MarkerBoundary::kStartingAt)
+              .has_value()) {
+    std::size_t next = pos;
+    if (ClassifyCodepointAt(text, pos, &next) != target_class) {
+      break;
+    }
+    pos = next;
+  }
+  return pos;
+}
+
+bool MarkerContainsPosition(const std::vector<PasteMarkerSpan>& markers,
+                            std::size_t pos) {
+  for (const PasteMarkerSpan& m : markers) {
+    if (pos >= m.begin && pos < m.end) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 std::size_t PreviousCodepoint(std::string_view text, std::size_t index) {
@@ -358,7 +525,49 @@ std::string PromptEditor::ExpandedText() const {
   return expanded;
 }
 
+void PromptEditor::PushUndoSnapshot() {
+  if (undo_stack_.size() >= kMaxUndoSnapshots) {
+    undo_stack_.erase(undo_stack_.begin());
+  }
+  undo_stack_.push_back(UndoSnapshot{
+      .text = text_,
+      .cursor = cursor_,
+      .pastes = pastes_,
+      .paste_counter = paste_counter_,
+  });
+}
+
+void PromptEditor::PushKill(std::string deleted, bool prepend,
+                            bool accumulate) {
+  if (deleted.empty()) {
+    return;
+  }
+  if (accumulate && !kill_ring_.empty()) {
+    if (prepend) {
+      kill_ring_.back() = std::move(deleted) + kill_ring_.back();
+    } else {
+      kill_ring_.back() += deleted;
+    }
+    return;
+  }
+  if (kill_ring_.size() >= kMaxKillRingEntries) {
+    kill_ring_.erase(kill_ring_.begin());
+  }
+  kill_ring_.push_back(std::move(deleted));
+}
+
+void PromptEditor::ResetActionState(LastAction next) {
+  last_action_ = next;
+  if (next != LastAction::kYank) {
+    yank_range_.reset();
+  }
+}
+
 void PromptEditor::SetText(std::string text, std::size_t cursor) {
+  if (text != text_) {
+    PushUndoSnapshot();
+  }
+  ResetActionState();
   pastes_.clear();
   paste_counter_ = 0;
   text_ = std::move(text);
@@ -371,12 +580,34 @@ void PromptEditor::Clear() {
   cursor_ = 0;
   pastes_.clear();
   paste_counter_ = 0;
+  undo_stack_.clear();
+  ResetActionState();
 }
 
 void PromptEditor::InsertText(std::string_view text) {
   const std::string normalized = NormalizeEditorText(text);
   if (normalized.empty()) {
     return;
+  }
+  const bool has_newline = normalized.find('\n') != std::string::npos;
+  const bool is_single_cp = NextCodepoint(normalized, 0) == normalized.size();
+  const bool has_ws = ContainsHorizontalWhitespace(normalized);
+  if (has_newline) {
+    PushUndoSnapshot();
+    ResetActionState(LastAction::kNone);
+  } else if (is_single_cp) {
+    if (has_ws || last_action_ != LastAction::kTypeWord) {
+      PushUndoSnapshot();
+    }
+    ResetActionState(LastAction::kTypeWord);
+  } else if (has_ws) {
+    PushUndoSnapshot();
+    ResetActionState(LastAction::kNone);
+  } else {
+    if (last_action_ != LastAction::kTypeWord) {
+      PushUndoSnapshot();
+    }
+    ResetActionState(LastAction::kTypeWord);
   }
   text_.insert(cursor_, normalized);
   cursor_ += normalized.size();
@@ -387,6 +618,8 @@ void PromptEditor::InsertPaste(std::string_view text) {
   if (normalized.empty()) {
     return;
   }
+  PushUndoSnapshot();
+  ResetActionState();
   const std::size_t lines = CountLines(normalized);
   const std::size_t chars = CountCodepoints(normalized);
   if (lines <= kLargePasteLineThreshold && chars <= kLargePasteCharThreshold) {
@@ -408,9 +641,11 @@ void PromptEditor::InsertPaste(std::string_view text) {
 void PromptEditor::InsertNewline() { InsertText("\n"); }
 
 bool PromptEditor::Backspace() {
+  ResetActionState();
   if (cursor_ == 0) {
     return false;
   }
+  PushUndoSnapshot();
   if (const auto marker = FindValidPasteMarker(
           text_, cursor_, MarkerBoundary::kEndingAt, pastes_);
       marker.has_value()) {
@@ -426,9 +661,11 @@ bool PromptEditor::Backspace() {
 }
 
 bool PromptEditor::DeleteAtCursor() {
+  ResetActionState();
   if (cursor_ >= text_.size()) {
     return false;
   }
+  PushUndoSnapshot();
   if (const auto marker = FindValidPasteMarker(
           text_, cursor_, MarkerBoundary::kStartingAt, pastes_);
       marker.has_value()) {
@@ -444,57 +681,150 @@ bool PromptEditor::DeleteAtCursor() {
 bool PromptEditor::EraseToLineStart() {
   const std::size_t start = LineStartFor(text_, cursor_);
   if (start == cursor_) {
+    ResetActionState();
     return false;
   }
+  const bool accumulate = last_action_ == LastAction::kKill;
+  PushUndoSnapshot();
+  std::string deleted = text_.substr(start, cursor_ - start);
+  PushKill(std::move(deleted), /*prepend=*/true, accumulate);
   text_.erase(start, cursor_ - start);
   cursor_ = start;
   PruneOrphanedPastes();
+  ResetActionState(LastAction::kKill);
   return true;
 }
 
 bool PromptEditor::EraseToLineEnd() {
   const std::size_t end = LineEndFor(text_, cursor_);
   if (end == cursor_) {
+    ResetActionState();
     return false;
   }
+  const bool accumulate = last_action_ == LastAction::kKill;
+  PushUndoSnapshot();
+  std::string deleted = text_.substr(cursor_, end - cursor_);
+  PushKill(std::move(deleted), /*prepend=*/false, accumulate);
   text_.erase(cursor_, end - cursor_);
   PruneOrphanedPastes();
+  ResetActionState(LastAction::kKill);
   return true;
 }
 
 bool PromptEditor::ErasePreviousWord() {
   if (cursor_ == 0) {
+    ResetActionState();
     return false;
-  }
-  std::size_t begin = cursor_;
-  while (begin > 0 && IsBlank(text_[begin - 1])) {
-    --begin;
   }
   const std::vector<PasteMarkerSpan> markers =
       FindValidPasteMarkers(text_, pastes_);
-  if (const auto marker =
-          FindMarkerInSpans(markers, begin, MarkerBoundary::kEndingAt);
-      marker.has_value()) {
-    begin = marker->begin;
-  } else {
-    while (begin > 0 && !IsBlank(text_[begin - 1])) {
-      if (FindMarkerInSpans(markers, begin, MarkerBoundary::kEndingAt)
-              .has_value()) {
-        break;
-      }
-      begin = PreviousCodepoint(text_, begin);
-    }
-  }
+  const std::size_t begin = WordBoundaryBackward(text_, cursor_, markers);
   if (begin == cursor_) {
+    ResetActionState();
     return false;
   }
+  const bool accumulate = last_action_ == LastAction::kKill;
+  PushUndoSnapshot();
+  std::string deleted = text_.substr(begin, cursor_ - begin);
+  PushKill(std::move(deleted), /*prepend=*/true, accumulate);
   text_.erase(begin, cursor_ - begin);
   cursor_ = begin;
   PruneOrphanedPastes();
+  ResetActionState(LastAction::kKill);
   return true;
 }
 
+bool PromptEditor::EraseNextWord() {
+  if (cursor_ >= text_.size()) {
+    ResetActionState();
+    return false;
+  }
+  const std::vector<PasteMarkerSpan> markers =
+      FindValidPasteMarkers(text_, pastes_);
+  const std::size_t end = WordBoundaryForward(text_, cursor_, markers);
+  if (end == cursor_) {
+    ResetActionState();
+    return false;
+  }
+  const bool accumulate = last_action_ == LastAction::kKill;
+  PushUndoSnapshot();
+  std::string deleted = text_.substr(cursor_, end - cursor_);
+  PushKill(std::move(deleted), /*prepend=*/false, accumulate);
+  text_.erase(cursor_, end - cursor_);
+  PruneOrphanedPastes();
+  ResetActionState(LastAction::kKill);
+  return true;
+}
+
+bool PromptEditor::Yank() {
+  if (kill_ring_.empty()) {
+    ResetActionState();
+    return false;
+  }
+  PushUndoSnapshot();
+  const std::string& entry = kill_ring_.back();
+  const std::size_t begin = cursor_;
+  text_.insert(begin, entry);
+  cursor_ = begin + entry.size();
+  yank_range_ = YankRange{.begin = begin, .end = cursor_};
+  ResetActionState(LastAction::kYank);
+  return true;
+}
+
+bool PromptEditor::YankPop() {
+  if (last_action_ != LastAction::kYank || kill_ring_.size() <= 1 ||
+      !yank_range_.has_value() || yank_range_->begin > yank_range_->end ||
+      yank_range_->end > text_.size()) {
+    return false;
+  }
+  PushUndoSnapshot();
+  text_.erase(yank_range_->begin, yank_range_->end - yank_range_->begin);
+  cursor_ = yank_range_->begin;
+  std::rotate(kill_ring_.begin(), kill_ring_.end() - 1, kill_ring_.end());
+  const std::string& entry = kill_ring_.back();
+  const std::size_t begin = cursor_;
+  text_.insert(begin, entry);
+  cursor_ = begin + entry.size();
+  yank_range_ = YankRange{.begin = begin, .end = cursor_};
+  PruneOrphanedPastes();
+  SnapCursor();
+  last_action_ = LastAction::kYank;
+  return true;
+}
+
+bool PromptEditor::Undo() {
+  ResetActionState();
+  if (undo_stack_.empty()) {
+    return false;
+  }
+  UndoSnapshot snap = std::move(undo_stack_.back());
+  undo_stack_.pop_back();
+  text_ = std::move(snap.text);
+  cursor_ = snap.cursor;
+  pastes_ = std::move(snap.pastes);
+  paste_counter_ = snap.paste_counter;
+  SnapCursor();
+  return true;
+}
+
+void PromptEditor::ReplaceRange(std::size_t begin, std::size_t end,
+                                std::string_view replacement,
+                                std::size_t cursor_offset) {
+  begin = std::min(begin, text_.size());
+  end = std::min(std::max(end, begin), text_.size());
+  PushUndoSnapshot();
+  ResetActionState();
+  text_.replace(begin, end - begin, replacement);
+  const std::size_t clamped_offset =
+      cursor_offset == kEditorEnd ? replacement.size()
+                                  : std::min(cursor_offset, replacement.size());
+  cursor_ = begin + clamped_offset;
+  PruneOrphanedPastes();
+  SnapCursor();
+}
+
 bool PromptEditor::MoveLeft() {
+  ResetActionState();
   if (cursor_ == 0) {
     return false;
   }
@@ -509,6 +839,7 @@ bool PromptEditor::MoveLeft() {
 }
 
 bool PromptEditor::MoveRight() {
+  ResetActionState();
   if (cursor_ >= text_.size()) {
     return false;
   }
@@ -522,31 +853,30 @@ bool PromptEditor::MoveRight() {
   return true;
 }
 
-bool PromptEditor::MoveUp(int wrap_width) {
+bool PromptEditor::MoveVisualLines(int wrap_width, int delta_lines) {
+  ResetActionState();
+  if (delta_lines == 0) {
+    return false;
+  }
   const EditorLayout layout = LayoutEditor(text_, cursor_, wrap_width);
-  if (layout.cursor_line == 0) {
+  if (layout.lines.empty()) {
+    return false;
+  }
+  const int current = static_cast<int>(layout.cursor_line);
+  const int max_line = static_cast<int>(layout.lines.size()) - 1;
+  const int target_idx_signed = std::clamp(current + delta_lines, 0, max_line);
+  if (target_idx_signed == current) {
     return false;
   }
   const std::size_t prev_cursor = cursor_;
-  const EditorLine& target = layout.lines[layout.cursor_line - 1];
-  cursor_ = OffsetForColumn(text_, target, layout.cursor_column);
-  SnapCursor();
-  return cursor_ != prev_cursor;
-}
-
-bool PromptEditor::MoveDown(int wrap_width) {
-  const EditorLayout layout = LayoutEditor(text_, cursor_, wrap_width);
-  if (layout.cursor_line + 1 >= layout.lines.size()) {
-    return false;
-  }
-  const std::size_t prev_cursor = cursor_;
-  std::size_t target_line_idx = layout.cursor_line + 1;
+  const std::size_t target_line_idx =
+      static_cast<std::size_t>(target_idx_signed);
   const EditorLine& target = layout.lines[target_line_idx];
   std::size_t candidate = OffsetForColumn(text_, target, layout.cursor_column);
   if (const auto marker = FindValidPasteMarker(
           text_, candidate, MarkerBoundary::kContaining, pastes_);
       marker.has_value()) {
-    if (marker->begin < target.begin) {
+    if (delta_lines > 0 && marker->begin < target.begin) {
       std::size_t next_line = target_line_idx + 1;
       while (next_line < layout.lines.size() &&
              layout.lines[next_line].begin < marker->end) {
@@ -567,7 +897,52 @@ bool PromptEditor::MoveDown(int wrap_width) {
   return cursor_ != prev_cursor;
 }
 
+bool PromptEditor::MoveUp(int wrap_width) {
+  return MoveVisualLines(wrap_width, -1);
+}
+
+bool PromptEditor::MoveDown(int wrap_width) {
+  return MoveVisualLines(wrap_width, 1);
+}
+
+bool PromptEditor::MovePageUp(int wrap_width, int page_lines) {
+  return MoveVisualLines(wrap_width, -std::max(1, page_lines));
+}
+
+bool PromptEditor::MovePageDown(int wrap_width, int page_lines) {
+  return MoveVisualLines(wrap_width, std::max(1, page_lines));
+}
+
+bool PromptEditor::MoveWordLeft() {
+  ResetActionState();
+  if (cursor_ == 0) {
+    return false;
+  }
+  const std::size_t next = WordBoundaryBackward(
+      text_, cursor_, FindValidPasteMarkers(text_, pastes_));
+  if (next == cursor_) {
+    return false;
+  }
+  cursor_ = next;
+  return true;
+}
+
+bool PromptEditor::MoveWordRight() {
+  ResetActionState();
+  if (cursor_ >= text_.size()) {
+    return false;
+  }
+  const std::size_t next = WordBoundaryForward(
+      text_, cursor_, FindValidPasteMarkers(text_, pastes_));
+  if (next == cursor_) {
+    return false;
+  }
+  cursor_ = next;
+  return true;
+}
+
 bool PromptEditor::MoveHome() {
+  ResetActionState();
   const std::size_t start = LineStartFor(text_, cursor_);
   if (start == cursor_) {
     return false;
@@ -577,12 +952,78 @@ bool PromptEditor::MoveHome() {
 }
 
 bool PromptEditor::MoveEnd() {
+  ResetActionState();
   const std::size_t end = LineEndFor(text_, cursor_);
   if (end == cursor_) {
     return false;
   }
   cursor_ = end;
   return true;
+}
+
+bool PromptEditor::JumpForward(std::string_view ch) {
+  ResetActionState();
+  if (ch.empty() || cursor_ >= text_.size()) {
+    return false;
+  }
+  const std::string_view needle = ch.substr(0, NextCodepoint(ch, 0));
+  const std::vector<PasteMarkerSpan> markers =
+      FindValidPasteMarkers(text_, pastes_);
+  std::size_t search_from = NextCodepoint(text_, cursor_);
+  if (const auto marker =
+          FindMarkerInSpans(markers, cursor_, MarkerBoundary::kStartingAt);
+      marker.has_value()) {
+    search_from = marker->end;
+  }
+  while (search_from < text_.size()) {
+    const std::size_t hit = text_.find(needle, search_from);
+    if (hit == std::string::npos) {
+      return false;
+    }
+    if (MarkerContainsPosition(markers, hit)) {
+      const auto it = std::find_if(markers.begin(), markers.end(),
+                                   [hit](const PasteMarkerSpan& m) {
+                                     return hit >= m.begin && hit < m.end;
+                                   });
+      search_from = it != markers.end() ? it->end : hit + 1;
+      continue;
+    }
+    cursor_ = hit;
+    SnapCursor();
+    return true;
+  }
+  return false;
+}
+
+bool PromptEditor::JumpBackward(std::string_view ch) {
+  ResetActionState();
+  if (ch.empty() || cursor_ == 0) {
+    return false;
+  }
+  const std::string_view needle = ch.substr(0, NextCodepoint(ch, 0));
+  const std::vector<PasteMarkerSpan> markers =
+      FindValidPasteMarkers(text_, pastes_);
+  std::size_t search_from = cursor_ - 1;
+  while (true) {
+    const std::size_t hit = text_.rfind(needle, search_from);
+    if (hit == std::string::npos) {
+      return false;
+    }
+    if (MarkerContainsPosition(markers, hit)) {
+      const auto it = std::find_if(markers.begin(), markers.end(),
+                                   [hit](const PasteMarkerSpan& m) {
+                                     return hit >= m.begin && hit < m.end;
+                                   });
+      if (it == markers.end() || it->begin == 0) {
+        return false;
+      }
+      search_from = it->begin - 1;
+      continue;
+    }
+    cursor_ = hit;
+    SnapCursor();
+    return true;
+  }
 }
 
 bool PromptEditor::AtFirstVisualLine(int wrap_width) const {

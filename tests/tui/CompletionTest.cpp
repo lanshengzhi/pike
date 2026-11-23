@@ -14,10 +14,14 @@ namespace {
 
 using pike::tui::CompleteFilePaths;
 using pike::tui::CompleteSlashCommands;
+using pike::tui::CompletionInsertion;
 using pike::tui::CompletionItem;
 using pike::tui::CompletionRequest;
 using pike::tui::DetectCompletion;
 using pike::tui::FileSearchLimits;
+using pike::tui::FormatCompletionInsertion;
+using pike::tui::FuzzyMatch;
+using pike::tui::FuzzyMatchResult;
 
 class TempDir {
  public:
@@ -112,7 +116,8 @@ TEST_CASE("Completion: slash candidates filter by prefix") {
                    "/tree",          "/trust"});
 
   const std::vector<std::string> model = Inserts(CompleteSlashCommands("/mo"));
-  CHECK(model == std::vector<std::string>{"/model"});
+  CHECK(model ==
+        std::vector<std::string>{"/model", "/scoped-models", "/import"});
 
   const std::vector<std::string> none = Inserts(CompleteSlashCommands("/zz"));
   CHECK(none.empty());
@@ -190,4 +195,135 @@ TEST_CASE("Completion: a missing workspace yields no candidates") {
   FileSearchLimits limits;
   CHECK(CompleteFilePaths("", workspace.Path() + "/missing", limits).empty());
   CHECK(CompleteFilePaths("", "", limits).empty());
+}
+
+TEST_CASE(
+    "Completion: FuzzyMatch scoring, contiguous alignment, alphanumeric swap, "
+    "and multi-token") {
+  const FuzzyMatchResult empty_q = FuzzyMatch("", "src/main.cpp");
+  CHECK(empty_q.matches);
+  CHECK(empty_q.score == doctest::Approx(0.0));
+
+  const FuzzyMatchResult exact = FuzzyMatch("model", "model");
+  const FuzzyMatchResult prefix = FuzzyMatch("model", "model-name");
+  CHECK(exact.matches);
+  CHECK(prefix.matches);
+  CHECK(exact.score < prefix.score);  // -100 exact match bonus
+
+  // Contiguous alignment inside a later segment beats scattered greedy match.
+  const FuzzyMatchResult opus_scattered =
+      FuzzyMatch("opus", "openrouter openrouter/anthropic/claude-opus");
+  const FuzzyMatchResult opus_early = FuzzyMatch("opus", "openrouter");
+  CHECK(opus_scattered.matches);
+  CHECK_FALSE(opus_early.matches);
+  CHECK(opus_scattered.score < 0.0);
+
+  // Word boundary match scores lower (better) than mid-word match.
+  const FuzzyMatchResult boundary = FuzzyMatch("md", "notes/second.md");
+  const FuzzyMatchResult midword = FuzzyMatch("md", "amodern");
+  CHECK(boundary.matches);
+  CHECK(midword.matches);
+  CHECK(boundary.score < midword.score);
+
+  // Alphanumeric swap fallback carries a +5.0 penalty over direct match.
+  const FuzzyMatchResult swapped = FuzzyMatch("45sonnet", "claude-sonnet45");
+  const FuzzyMatchResult direct = FuzzyMatch("sonnet45", "claude-sonnet45");
+  CHECK(swapped.matches);
+  CHECK(direct.matches);
+  CHECK(swapped.score == doctest::Approx(direct.score + 5.0));
+
+  // Multi-token split on whitespace and '/'.
+  const FuzzyMatchResult multi =
+      FuzzyMatch("src/tui cpp", "src/frontend/tui/a.cpp");
+  CHECK(multi.matches);
+  CHECK_FALSE(FuzzyMatch("src/xyz", "src/main.cpp").matches);
+}
+
+TEST_CASE("Completion: fuzzy slash command and file path ranking") {
+  const std::vector<std::string> scm = Inserts(CompleteSlashCommands("/scm"));
+  REQUIRE(!scm.empty());
+  CHECK(scm[0] == "/scoped-models");
+
+  TempDir workspace{"/tmp/pike-completion-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+  WriteFile(workspace.Path() + "/docs/alpha_readme.txt");
+  WriteFile(workspace.Path() + "/src/frontend/PromptEditor.cpp");
+  WriteFile(workspace.Path() + "/src/other_pe_util.cpp");
+  WriteFile(workspace.Path() + "/PromptEditor.cpp");
+
+  FileSearchLimits limits;
+  const std::vector<std::string> pe =
+      Inserts(CompleteFilePaths("PromptEd", workspace.Path(), limits));
+  REQUIRE(pe.size() == 2);
+  // Root exact-boundary match beats nested match.
+  CHECK(pe[0] == "PromptEditor.cpp");
+  CHECK(pe[1] == "src/frontend/PromptEditor.cpp");
+
+  const std::vector<std::string> multi =
+      Inserts(CompleteFilePaths("src/fe", workspace.Path(), limits));
+  CHECK(std::find(multi.begin(), multi.end(),
+                  "src/frontend/PromptEditor.cpp") != multi.end());
+}
+
+TEST_CASE(
+    "Completion: quoted @\"path with spaces\" detection and insertion "
+    "formatting") {
+  // Unclosed @"... detects spaced file prefix.
+  const auto unclosed = DetectCompletion("open @\"my fi", 12);
+  REQUIRE(unclosed.has_value());
+  CHECK(unclosed->kind == CompletionRequest::Kind::kFilePath);
+  CHECK(unclosed->token == "my fi");
+  CHECK(unclosed->replace_begin == 5);
+  CHECK(unclosed->replace_end == 12);
+  CHECK(unclosed->quoted);
+
+  // Caret inside existing closing quote replaces through closing quote.
+  const auto inside_quotes = DetectCompletion("open @\"my fi\" now", 12);
+  REQUIRE(inside_quotes.has_value());
+  CHECK(inside_quotes->token == "my fi");
+  CHECK(inside_quotes->replace_begin == 5);
+  CHECK(inside_quotes->replace_end == 13);
+  CHECK(inside_quotes->quoted);
+
+  // Closed quote is ignored when caret sits after it.
+  CHECK_FALSE(DetectCompletion("open @\"my file.txt\"", 19).has_value());
+  CHECK_FALSE(DetectCompletion("open @\"foo\"", 11).has_value());
+
+  // Formatting wraps spaced files/dirs in @"..." and keeps caret inside quote
+  // for directories.
+  const CompletionInsertion file_ins = FormatCompletionInsertion(
+      *unclosed,
+      CompletionItem{
+          .label = "my file.txt", .insert = "my file.txt", .directory = false});
+  CHECK(file_ins.text == "@\"my file.txt\"");
+  CHECK(file_ins.cursor_offset == file_ins.text.size());
+
+  const CompletionInsertion dir_ins =
+      FormatCompletionInsertion(*unclosed, CompletionItem{.label = "my dir/",
+                                                          .insert = "my dir/",
+                                                          .directory = true});
+  CHECK(dir_ins.text == "@\"my dir/\"");
+  CHECK(dir_ins.cursor_offset == dir_ins.text.size() - 1);
+
+  // Unquoted path without spaces stays unquoted.
+  const CompletionRequest plain_req{
+      .kind = CompletionRequest::Kind::kFilePath,
+      .token = "note",
+      .replace_begin = 0,
+      .replace_end = 5,
+      .quoted = false,
+  };
+  const CompletionInsertion plain_ins =
+      FormatCompletionInsertion(plain_req, CompletionItem{.label = "note.txt",
+                                                          .insert = "note.txt",
+                                                          .directory = false});
+  CHECK(plain_ins.text == "@note.txt");
+  CHECK(plain_ins.cursor_offset == plain_ins.text.size());
+
+  // Unquoted query matching a filename with spaces still quotes on accept.
+  const CompletionInsertion auto_quoted = FormatCompletionInsertion(
+      plain_req,
+      CompletionItem{
+          .label = "my note.txt", .insert = "my note.txt", .directory = false});
+  CHECK(auto_quoted.text == "@\"my note.txt\"");
 }

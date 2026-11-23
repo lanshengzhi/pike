@@ -26,15 +26,27 @@ Pike loads user keybinding overrides from `~/.pike/agent/keybindings.json` (over
 | --- | --- | --- |
 | `tui.editor.cursorUp` | `up` | Move cursor up (or previous history entry at top line). |
 | `tui.editor.cursorDown` | `down` | Move cursor down (or next history entry at bottom line). |
+| `tui.editor.historyPrevious` | *(unbound)* | Select previous prompt history entry directly. |
+| `tui.editor.historyNext` | *(unbound)* | Select next prompt history entry directly. |
 | `tui.editor.cursorLeft` | `left`, `ctrl+b` | Move cursor left one character. |
 | `tui.editor.cursorRight` | `right`, `ctrl+f` | Move cursor right one character. |
+| `tui.editor.cursorWordLeft` | `alt+left`, `ctrl+left`, `alt+b` | Move cursor word left. |
+| `tui.editor.cursorWordRight` | `alt+right`, `ctrl+right`, `alt+f` | Move cursor word right. |
 | `tui.editor.cursorLineStart` | `home`, `ctrl+a` | Move cursor to start of line. |
 | `tui.editor.cursorLineEnd` | `end`, `ctrl+e` | Move cursor to end of line. |
+| `tui.editor.jumpForward` | `ctrl+]` | Jump forward to the next typed character. |
+| `tui.editor.jumpBackward` | `ctrl+alt+]` | Jump backward to the previous typed character. |
+| `tui.editor.pageUp` | `pageUp`, `ctrl+pageUp` | Move cursor up one visible editor page. |
+| `tui.editor.pageDown` | `pageDown`, `ctrl+pageDown` | Move cursor down one visible editor page. |
 | `tui.editor.deleteCharBackward` | `backspace` | Delete character before cursor. |
 | `tui.editor.deleteCharForward` | `delete`, `ctrl+d` | Delete character after cursor. |
 | `tui.editor.deleteWordBackward` | `ctrl+w`, `alt+backspace` | Delete word before cursor. |
+| `tui.editor.deleteWordForward` | `alt+d`, `alt+delete` | Delete word after cursor. |
 | `tui.editor.deleteToLineStart` | `ctrl+u` | Delete from cursor to start of line. |
 | `tui.editor.deleteToLineEnd` | `ctrl+k` | Delete from cursor to end of line. |
+| `tui.editor.yank` | `ctrl+y` | Yank most recent kill-ring entry at cursor. |
+| `tui.editor.yankPop` | `alt+y` | Cycle through earlier kill-ring entries after yank. |
+| `tui.editor.undo` | `ctrl+-` | Undo the last editor change. |
 
 ### Input
 
@@ -43,6 +55,7 @@ Pike loads user keybinding overrides from `~/.pike/agent/keybindings.json` (over
 | `tui.input.newLine` | `shift+enter`, `ctrl+j` | Insert a literal newline in the prompt editor. |
 | `tui.input.submit` | `enter` | Submit the current prompt or slash command. |
 | `tui.input.tab` | `tab` | Trigger autocomplete or toggle overlay scope. |
+| `tui.input.copy` | `ctrl+c` | Copy active text selection when present (before `app.clear`). |
 
 ### Selection Overlays
 

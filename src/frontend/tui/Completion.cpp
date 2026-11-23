@@ -1,7 +1,10 @@
 #include "Completion.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <system_error>
 #include <utility>
 
@@ -37,18 +40,218 @@ constexpr SlashCommandSpec kSlashCommands[] = {
     {"/trust", "manage project trust for this workspace", false},
 };
 
-bool StartsWith(std::string_view text, std::string_view prefix) {
-  return text.size() >= prefix.size() &&
-         text.substr(0, prefix.size()) == prefix;
-}
-
 bool IsSkippedDirectory(std::string_view name) {
   return name == ".git" || name == "node_modules";
 }
 
 bool IsTokenBreak(char c) { return c == ' ' || c == '\t' || c == '\n'; }
 
+bool IsQuerySeparator(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+         c == '\v' || c == '/';
+}
+
+bool IsOpeningWrapper(char c) {
+  return c == '(' || c == '[' || c == '{' || c == '<' || c == '`';
+}
+
+bool IsFuzzyBoundaryPrev(char c) {
+  return IsQuerySeparator(c) || c == '-' || c == '_' || c == '.' || c == ':';
+}
+
+std::string ToLowerAscii(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char c : text) {
+    out.push_back(
+        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  return out;
+}
+
+std::int64_t ScorePositionsTenths(std::string_view text_lower,
+                                  const std::vector<std::size_t>& positions) {
+  std::int64_t score = 0;
+  std::size_t last_match = 0;
+  bool has_last = false;
+  std::int64_t consecutive = 0;
+
+  for (const std::size_t idx : positions) {
+    if (has_last && last_match + 1 == idx) {
+      ++consecutive;
+      score -= consecutive * 50;
+    } else {
+      consecutive = 0;
+      if (has_last) {
+        score += static_cast<std::int64_t>(idx - last_match - 1) * 20;
+      }
+    }
+    if (idx == 0 || IsFuzzyBoundaryPrev(text_lower[idx - 1])) {
+      score -= 100;
+    }
+    score += static_cast<std::int64_t>(idx);
+    last_match = idx;
+    has_last = true;
+  }
+  return score;
+}
+
+std::optional<std::int64_t> MatchTokenTenths(std::string_view query_lower,
+                                             std::string_view text_lower) {
+  if (query_lower.empty()) {
+    return 0;
+  }
+  if (query_lower.size() > text_lower.size()) {
+    return std::nullopt;
+  }
+
+  std::vector<std::size_t> positions;
+  positions.reserve(query_lower.size());
+  std::size_t search_from = 0;
+  for (const char qch : query_lower) {
+    const std::size_t found = text_lower.find(qch, search_from);
+    if (found == std::string_view::npos) {
+      return std::nullopt;
+    }
+    positions.push_back(found);
+    search_from = found + 1;
+  }
+
+  std::int64_t best = ScorePositionsTenths(text_lower, positions);
+
+  // Also test every contiguous substring occurrence and keep the lowest score.
+  std::size_t start = text_lower.find(query_lower);
+  while (start != std::string_view::npos) {
+    for (std::size_t k = 0; k < positions.size(); ++k) {
+      positions[k] = start + k;
+    }
+    best = std::min(best, ScorePositionsTenths(text_lower, positions));
+    start = text_lower.find(query_lower, start + 1);
+  }
+
+  if (query_lower == text_lower) {
+    best -= 1000;
+  }
+  return best;
+}
+
+std::string SwapAlphaNumeric(std::string_view token_lower) {
+  if (token_lower.size() < 2) {
+    return {};
+  }
+  const auto is_letter = [](char c) { return c >= 'a' && c <= 'z'; };
+  const auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+
+  std::size_t split = 0;
+  if (is_letter(token_lower.front())) {
+    while (split < token_lower.size() && is_letter(token_lower[split])) {
+      ++split;
+    }
+    if (split == 0 || split == token_lower.size()) {
+      return {};
+    }
+    for (std::size_t i = split; i < token_lower.size(); ++i) {
+      if (!is_digit(token_lower[i])) {
+        return {};
+      }
+    }
+    return std::string{token_lower.substr(split)} +
+           std::string{token_lower.substr(0, split)};
+  }
+  if (is_digit(token_lower.front())) {
+    while (split < token_lower.size() && is_digit(token_lower[split])) {
+      ++split;
+    }
+    if (split == 0 || split == token_lower.size()) {
+      return {};
+    }
+    for (std::size_t i = split; i < token_lower.size(); ++i) {
+      if (!is_letter(token_lower[i])) {
+        return {};
+      }
+    }
+    return std::string{token_lower.substr(split)} +
+           std::string{token_lower.substr(0, split)};
+  }
+  return {};
+}
+
+std::optional<std::int64_t> MatchSingleTokenWithSwap(
+    std::string_view token_lower, std::string_view text_lower) {
+  if (const auto primary = MatchTokenTenths(token_lower, text_lower);
+      primary.has_value()) {
+    return primary;
+  }
+  const std::string swapped = SwapAlphaNumeric(token_lower);
+  if (swapped.empty()) {
+    return std::nullopt;
+  }
+  if (const auto swapped_match = MatchTokenTenths(swapped, text_lower);
+      swapped_match.has_value()) {
+    return *swapped_match + 50;
+  }
+  return std::nullopt;
+}
+
+struct ScoredItem {
+  CompletionItem item{};
+  double score{0.0};
+};
+
 }  // namespace
+
+FuzzyMatchResult FuzzyMatch(std::string_view query, std::string_view text) {
+  const std::string query_lower = ToLowerAscii(query);
+  const std::string text_lower = ToLowerAscii(text);
+
+  std::vector<std::string_view> tokens;
+  std::size_t i = 0;
+  while (i < query_lower.size()) {
+    while (i < query_lower.size() && IsQuerySeparator(query_lower[i])) {
+      ++i;
+    }
+    const std::size_t start = i;
+    while (i < query_lower.size() && !IsQuerySeparator(query_lower[i])) {
+      ++i;
+    }
+    if (i > start) {
+      tokens.push_back(std::string_view{query_lower}.substr(start, i - start));
+    }
+  }
+
+  if (tokens.empty()) {
+    return FuzzyMatchResult{.matches = true, .score = 0.0};
+  }
+
+  std::int64_t total_tenths = 0;
+  for (const std::string_view token : tokens) {
+    const auto matched = MatchSingleTokenWithSwap(token, text_lower);
+    if (!matched.has_value()) {
+      return FuzzyMatchResult{.matches = false, .score = 0.0};
+    }
+    total_tenths += *matched;
+  }
+  return FuzzyMatchResult{.matches = true,
+                          .score = static_cast<double>(total_tenths) / 10.0};
+}
+
+CompletionInsertion FormatCompletionInsertion(const CompletionRequest& request,
+                                              const CompletionItem& item) {
+  if (request.kind == CompletionRequest::Kind::kSlashCommand) {
+    return CompletionInsertion{.text = item.insert,
+                               .cursor_offset = item.insert.size()};
+  }
+  const bool needs_quotes =
+      request.quoted || item.insert.find_first_of(" \t") != std::string::npos;
+  if (!needs_quotes) {
+    std::string out = "@" + item.insert;
+    const std::size_t offset = out.size();
+    return CompletionInsertion{.text = std::move(out), .cursor_offset = offset};
+  }
+  std::string out = "@\"" + item.insert + "\"";
+  const std::size_t offset = item.directory ? out.size() - 1 : out.size();
+  return CompletionInsertion{.text = std::move(out), .cursor_offset = offset};
+}
 
 std::span<const SlashCommandSpec> BuiltinSlashCommands() noexcept {
   return kSlashCommands;
@@ -78,6 +281,52 @@ std::string FormatSlashHelpLine() {
 std::optional<CompletionRequest> DetectCompletion(std::string_view text,
                                                   std::size_t cursor) {
   cursor = std::min(cursor, text.size());
+
+  const std::size_t line_start = [&]() -> std::size_t {
+    if (cursor == 0) return 0;
+    const std::size_t nl = text.rfind('\n', cursor - 1);
+    return nl == std::string_view::npos ? 0 : nl + 1;
+  }();
+  const std::size_t nl_after = text.find('\n', cursor);
+  const std::size_t line_end =
+      nl_after == std::string_view::npos ? text.size() : nl_after;
+
+  bool in_quotes = false;
+  std::size_t quote_start = 0;
+  for (std::size_t i = line_start; i < cursor; ++i) {
+    if (text[i] == '"') {
+      in_quotes = !in_quotes;
+      if (in_quotes) {
+        quote_start = i;
+      }
+    }
+  }
+  if (in_quotes && quote_start > line_start && text[quote_start - 1] == '@') {
+    const std::size_t at_pos = quote_start - 1;
+    const bool valid_start = at_pos == line_start ||
+                             IsTokenBreak(text[at_pos - 1]) ||
+                             IsOpeningWrapper(text[at_pos - 1]);
+    if (valid_start) {
+      std::size_t replace_end = cursor;
+      const std::size_t close_quote = text.find('"', cursor);
+      if (close_quote != std::string_view::npos && close_quote < line_end) {
+        replace_end = close_quote + 1;
+      } else {
+        while (replace_end < line_end && !IsTokenBreak(text[replace_end])) {
+          ++replace_end;
+        }
+      }
+      return CompletionRequest{
+          .kind = CompletionRequest::Kind::kFilePath,
+          .token = std::string{text.substr(quote_start + 1,
+                                           cursor - (quote_start + 1))},
+          .replace_begin = at_pos,
+          .replace_end = replace_end,
+          .quoted = true,
+      };
+    }
+  }
+
   std::size_t begin = cursor;
   while (begin > 0 && !IsTokenBreak(text[begin - 1])) {
     --begin;
@@ -90,11 +339,15 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
 
   const std::size_t at = token.rfind('@');
   if (at != std::string_view::npos) {
+    if (at + 1 < token.size() && token[at + 1] == '"') {
+      return std::nullopt;
+    }
     return CompletionRequest{
         .kind = CompletionRequest::Kind::kFilePath,
         .token = std::string{token.substr(at + 1)},
         .replace_begin = begin + at,
         .replace_end = end,
+        .quoted = false,
     };
   }
   if (begin == 0 && !token.empty() && token.front() == '/') {
@@ -103,23 +356,45 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
         .token = std::string{token},
         .replace_begin = 0,
         .replace_end = end,
+        .quoted = false,
     };
   }
   return std::nullopt;
 }
 
 std::vector<CompletionItem> CompleteSlashCommands(std::string_view prefix) {
-  std::vector<CompletionItem> items;
+  const std::string_view query =
+      prefix.starts_with('/') ? prefix.substr(1) : prefix;
+  std::vector<ScoredItem> scored;
   for (const SlashCommandSpec& command : kSlashCommands) {
-    if (!StartsWith(command.name, prefix)) {
+    const std::string_view name =
+        command.name.starts_with('/') ? command.name.substr(1) : command.name;
+    const FuzzyMatchResult match = FuzzyMatch(query, name);
+    if (!match.matches) {
       continue;
     }
-    items.push_back(CompletionItem{
-        .label =
-            std::string{command.name} + "  " + std::string{command.description},
-        .insert = std::string{command.name},
-        .directory = false,
+    scored.push_back(ScoredItem{
+        .item =
+            CompletionItem{
+                .label = std::string{command.name} + "  " +
+                         std::string{command.description},
+                .insert = std::string{command.name},
+                .directory = false,
+            },
+        .score = match.score,
     });
+  }
+  std::sort(scored.begin(), scored.end(),
+            [](const ScoredItem& a, const ScoredItem& b) {
+              if (a.score != b.score) {
+                return a.score < b.score;
+              }
+              return a.item.insert < b.item.insert;
+            });
+  std::vector<CompletionItem> items;
+  items.reserve(scored.size());
+  for (ScoredItem& entry : scored) {
+    items.push_back(std::move(entry.item));
   }
   return items;
 }
@@ -133,7 +408,7 @@ struct PendingDirectory {
 void ProcessDirectoryEntry(const std::filesystem::directory_entry& entry,
                            const PendingDirectory& current,
                            std::string_view prefix,
-                           std::vector<CompletionItem>& items,
+                           std::vector<ScoredItem>& scored,
                            std::vector<PendingDirectory>& stack) {
   std::error_code ec;
   const std::string name = entry.path().filename().string();
@@ -149,13 +424,22 @@ void ProcessDirectoryEntry(const std::filesystem::directory_entry& entry,
   }
   const std::string relative =
       current.relative.empty() ? name : current.relative + "/" + name;
-  if (StartsWith(relative, prefix)) {
-    const std::string insert = is_directory ? relative + "/" : relative;
-    items.push_back(CompletionItem{
-        .label = insert,
-        .insert = insert,
-        .directory = is_directory,
-    });
+  const std::string insert = is_directory ? relative + "/" : relative;
+  const bool skip_self_dir = is_directory && !prefix.empty() &&
+                             prefix.back() == '/' && insert == prefix;
+  if (!skip_self_dir) {
+    const FuzzyMatchResult match = FuzzyMatch(prefix, relative);
+    if (match.matches) {
+      scored.push_back(ScoredItem{
+          .item =
+              CompletionItem{
+                  .label = insert,
+                  .insert = insert,
+                  .directory = is_directory,
+              },
+          .score = match.score,
+      });
+    }
   }
   if (!is_directory) {
     return;
@@ -183,6 +467,7 @@ std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
     return items;
   }
 
+  std::vector<ScoredItem> scored;
   std::vector<PendingDirectory> stack;
   stack.push_back(
       PendingDirectory{.path = root, .relative = std::string{}, .depth = 0});
@@ -210,16 +495,23 @@ std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
       if (++visited > limits.max_entries) {
         break;
       }
-      ProcessDirectoryEntry(*iterator, current, prefix, items, stack);
+      ProcessDirectoryEntry(*iterator, current, prefix, scored, stack);
     }
   }
 
-  std::sort(items.begin(), items.end(),
-            [](const CompletionItem& a, const CompletionItem& b) {
-              return a.insert < b.insert;
+  std::sort(scored.begin(), scored.end(),
+            [](const ScoredItem& a, const ScoredItem& b) {
+              if (a.score != b.score) {
+                return a.score < b.score;
+              }
+              return a.item.insert < b.item.insert;
             });
-  if (items.size() > limits.max_results) {
-    items.resize(limits.max_results);
+  if (scored.size() > limits.max_results) {
+    scored.resize(limits.max_results);
+  }
+  items.reserve(scored.size());
+  for (ScoredItem& entry : scored) {
+    items.push_back(std::move(entry.item));
   }
   return items;
 }

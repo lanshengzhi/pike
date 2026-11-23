@@ -84,6 +84,19 @@ class OverlayController {
     return kind_ == OverlayKind::kComplete;
   }
   [[nodiscard]] std::string_view Filter() const noexcept { return filter_; }
+  void SetAutocompleteMaxVisible(int max_visible) noexcept {
+    autocomplete_max_visible_ = std::max(1, max_visible);
+  }
+  [[nodiscard]] int AutocompleteMaxVisible() const noexcept {
+    return autocomplete_max_visible_;
+  }
+  [[nodiscard]] std::size_t CompletionIndex() const noexcept {
+    return completion_index_;
+  }
+  [[nodiscard]] const std::vector<CompletionItem>& CompletionItems()
+      const noexcept {
+    return completion_items_;
+  }
 
   void Close();
   void CloseCompletion();
@@ -114,6 +127,7 @@ class OverlayController {
                           int inner_w, int max_h);
 
   void MoveCompletion(int delta, OverlayHost& host);
+  void PageCompletion(int direction, OverlayHost& host);
   bool HandleCompletionKey(const InputEvent& event,
                            const KeybindingsManager& keybindings,
                            OverlayHost& host);
@@ -149,6 +163,7 @@ class OverlayController {
   CompletionRequest completion_request_{};
   std::vector<CompletionItem> completion_items_{};
   std::size_t completion_index_{0};
+  int autocomplete_max_visible_{5};
 };
 
 }  // namespace pike::tui::detail
