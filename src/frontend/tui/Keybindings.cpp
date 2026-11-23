@@ -39,7 +39,7 @@ struct KeybindingSpec {
 
 // Supported pi v1.6.0 keybinding actions. Mechanically checked against
 // `spec/pi/parity/keybindings.parity.json` by `scripts/check_pi_parity.py`.
-constexpr std::array<KeybindingSpec, 47> kSupportedKeybindings = {{
+constexpr std::array<KeybindingSpec, 57> kSupportedKeybindings = {{
     // Editor
     {.id = "tui.editor.cursorUp",
      .description = "Move cursor up",
@@ -110,6 +110,36 @@ constexpr std::array<KeybindingSpec, 47> kSupportedKeybindings = {{
     {.id = "tui.altScreen.pageDown",
      .description = "Scroll transcript down a page",
      .default_keys = {"pageDown", ""}},
+    {.id = "tui.altScreen.halfPageUp",
+     .description = "Scroll transcript up half a page",
+     .default_keys = {"", ""}},
+    {.id = "tui.altScreen.halfPageDown",
+     .description = "Scroll transcript down half a page",
+     .default_keys = {"", ""}},
+    {.id = "tui.altScreen.lineUp",
+     .description = "Scroll transcript up one line",
+     .default_keys = {"", ""}},
+    {.id = "tui.altScreen.lineDown",
+     .description = "Scroll transcript down one line",
+     .default_keys = {"", ""}},
+    {.id = "tui.altScreen.previousPrompt",
+     .description = "Jump to previous prompt",
+     .default_keys = {"shift+ctrl+up", "ctrl+up"}},
+    {.id = "tui.altScreen.nextPrompt",
+     .description = "Jump to next prompt",
+     .default_keys = {"shift+ctrl+down", "ctrl+down"}},
+    {.id = "tui.altScreen.search",
+     .description = "Search transcript",
+     .default_keys = {"shift+ctrl+f", ""}},
+    {.id = "tui.altScreen.searchNext",
+     .description = "Select next search match",
+     .default_keys = {"enter", "ctrl+g"}},
+    {.id = "tui.altScreen.searchPrevious",
+     .description = "Select previous search match",
+     .default_keys = {"shift+enter", "shift+ctrl+g"}},
+    {.id = "tui.altScreen.searchClose",
+     .description = "Close transcript search",
+     .default_keys = {"escape", ""}},
     {.id = "tui.altScreen.top",
      .description = "Scroll transcript to top",
      .default_keys = {"ctrl+home", ""}},
@@ -197,7 +227,7 @@ constexpr std::array<std::string_view, 0> kExcludedPiKeybindings = {};
 // Silently ignored on load so shared pi keybindings.json files interoperate
 // without false warnings. Mechanically verified against
 // `spec/pi/parity/keybindings.parity.json`.
-constexpr std::array<std::string_view, 43> kDeferredPiKeybindings = {
+constexpr std::array<std::string_view, 33> kDeferredPiKeybindings = {
     "app.clipboard.pasteImage",
     "app.models.reorderDown",
     "app.models.reorderUp",
@@ -218,16 +248,6 @@ constexpr std::array<std::string_view, 43> kDeferredPiKeybindings = {
     "app.tree.foldOrUp",
     "app.tree.toggleLabelTimestamp",
     "app.tree.unfoldOrDown",
-    "tui.altScreen.halfPageDown",
-    "tui.altScreen.halfPageUp",
-    "tui.altScreen.lineDown",
-    "tui.altScreen.lineUp",
-    "tui.altScreen.nextPrompt",
-    "tui.altScreen.previousPrompt",
-    "tui.altScreen.search",
-    "tui.altScreen.searchClose",
-    "tui.altScreen.searchNext",
-    "tui.altScreen.searchPrevious",
     "tui.editor.cursorWordLeft",
     "tui.editor.cursorWordRight",
     "tui.editor.deleteWordForward",

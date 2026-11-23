@@ -92,6 +92,77 @@ std::optional<pike::session::ProjectTrustAction> ParseProjectTrustAction(
 namespace {
 
 constexpr pike::EventLoop::Milliseconds kDoublePressWindow{500};
+constexpr pike::EventLoop::Milliseconds kMultiClickWindow{400};
+
+std::string FormatSearchHintKey(const KeybindingsManager& keybindings,
+                                std::string_view action_id) {
+  const std::vector<std::string> keys = keybindings.KeysFor(action_id);
+  if (keys.empty() || keys.front().empty()) {
+    return "Unbound";
+  }
+  const std::string& raw = keys.front();
+  std::string out;
+  std::size_t pos = 0;
+  while (pos <= raw.size()) {
+    const std::size_t plus = raw.find('+', pos);
+    const std::string_view part =
+        (plus == std::string_view::npos)
+            ? std::string_view{raw}.substr(pos)
+            : std::string_view{raw}.substr(pos, plus - pos);
+    if (!out.empty()) {
+      out.push_back('+');
+    }
+    if (part == "escape") {
+      out += "Esc";
+    } else if (!part.empty()) {
+      out.push_back(static_cast<char>(
+          std::toupper(static_cast<unsigned char>(part.front()))));
+      out.append(part.substr(1));
+    }
+    if (plus == std::string_view::npos) {
+      break;
+    }
+    pos = plus + 1;
+  }
+  return out.empty() ? std::string{"Unbound"} : out;
+}
+
+std::string PopLastUtf8Codepoint(std::string_view text) {
+  if (text.empty()) {
+    return {};
+  }
+  std::size_t end = text.size();
+  --end;
+  while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0u) == 0x80u) {
+    --end;
+  }
+  return std::string{text.substr(0, end)};
+}
+
+std::string EraseLastSearchWord(std::string_view text) {
+  std::size_t end = text.size();
+  while (end > 0 && text[end - 1] == ' ') {
+    --end;
+  }
+  while (end > 0 && text[end - 1] != ' ') {
+    --end;
+  }
+  return std::string{text.substr(0, end)};
+}
+
+bool IsFullscreenScrollAction(const InputEvent& event,
+                              const KeybindingsManager& keybindings) {
+  return keybindings.Matches(event, "tui.altScreen.pageUp") ||
+         keybindings.Matches(event, "tui.altScreen.pageDown") ||
+         keybindings.Matches(event, "tui.altScreen.halfPageUp") ||
+         keybindings.Matches(event, "tui.altScreen.halfPageDown") ||
+         keybindings.Matches(event, "tui.altScreen.lineUp") ||
+         keybindings.Matches(event, "tui.altScreen.lineDown") ||
+         keybindings.Matches(event, "tui.altScreen.top") ||
+         keybindings.Matches(event, "tui.altScreen.bottom") ||
+         keybindings.Matches(event, "tui.altScreen.previousPrompt") ||
+         keybindings.Matches(event, "tui.altScreen.nextPrompt");
+}
 
 std::string_view PathBasename(std::string_view path) noexcept {
   while (!path.empty() && path.back() == '/') {
@@ -171,6 +242,7 @@ TuiController::TuiController(pike::frontend::FrontendRuntime& runtime,
 TuiController::~TuiController() {
   OnLiveStateStop();
   *alive_ = false;
+  CancelFlashTimer();
   StopTerminalProgressKeepalive();
   active_model_refresh_op_.Cancel();
 }
@@ -220,12 +292,17 @@ void TuiController::Start() {
 void TuiController::Stop() {
   *alive_ = false;
   OnLiveStateStop();
+  CancelFlashTimer();
   StopTerminalProgressKeepalive();
   pending_model_refresh_after_reload_ = false;
   active_model_refresh_op_.Cancel();
   active_model_refresh_op_ = {};
   host_.SetKeepAwake(false);
   subscription_ = {};
+  renderer_.CloseSearch();
+  renderer_.EndScrollbarDrag();
+  last_left_click_.reset();
+  left_mouse_pressed_ = false;
   renderer_.Finish(base_.persisted ? base_.session_id : std::string_view{});
   input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
 }
@@ -408,10 +485,16 @@ void TuiController::HandleSessionReplaced(
   interrupt_retries_ = 0;
   ClearOAuthBlocked();
   resting_program_status_ = ProgramStatus{.state = ProgramStatusState::kIdle};
+  CancelFlashTimer();
   last_ctrl_c_at_.reset();
   last_escape_at_.reset();
+  last_left_click_.reset();
+  left_mouse_pressed_ = false;
   transcript_.ClearNotices();
+  transcript_.ClearRecordOverrides();
   transcript_.InvalidateAll();
+  renderer_.CloseSearch();
+  renderer_.EndScrollbarDrag();
   renderer_.ClearSelection();
   renderer_.RequestFullRedraw();
   history_.SeedFromRecords(base_);
@@ -525,7 +608,9 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           HandleRecordAppended(payload);
         } else if constexpr (std::is_same_v<T, pike::session::BranchSwitched>) {
           ClearOAuthBlocked();
+          renderer_.CloseSearch();
           transcript_.ClearNotices();
+          transcript_.ClearRecordOverrides();
           transcript_.InvalidateAll();
           renderer_.RequestFullRedraw();
           status_message_ =
@@ -719,38 +804,289 @@ void TuiController::HandleMouse(const MouseEvent& m) {
   if (overlays_.IsModalOpen()) {
     return;
   }
+  if (renderer_.scrollbar_dragging()) {
+    if (m.kind == MouseEventKind::kDrag) {
+      renderer_.UpdateScrollbarDrag(m.y);
+      Render();
+    } else if (m.kind == MouseEventKind::kRelease) {
+      renderer_.EndScrollbarDrag();
+      Render();
+    }
+    return;
+  }
+  if (renderer_.search_active() && m.kind == MouseEventKind::kPress &&
+      m.button == 0) {
+    const int nav = renderer_.SearchNavDirectionAt(m.x, m.y);
+    if (nav != 0) {
+      last_left_click_.reset();
+      left_mouse_pressed_ = false;
+      if (nav < 0) {
+        renderer_.PreviousSearchMatch();
+      } else {
+        renderer_.NextSearchMatch();
+      }
+      Render();
+      return;
+    }
+    if (renderer_.IsPointInSearchBox(m.x, m.y)) {
+      last_left_click_.reset();
+      left_mouse_pressed_ = false;
+      return;
+    }
+  }
   if (m.kind == MouseEventKind::kPress && m.button == 0) {
-    renderer_.BeginSelection(m.x, m.y);
+    if (renderer_.BeginScrollbarDrag(m.x, m.y)) {
+      last_left_click_.reset();
+      left_mouse_pressed_ = false;
+      Render();
+      return;
+    }
+    const pike::EventLoop::Deadline now = Now();
+    int click_count = 1;
+    if (last_left_click_.has_value() &&
+        (now - last_left_click_->timestamp) <= kMultiClickWindow &&
+        last_left_click_->x == m.x && last_left_click_->y == m.y) {
+      click_count = (last_left_click_->click_count % 3) + 1;
+    }
+    last_left_click_ = MouseClickState{
+        .timestamp = now, .x = m.x, .y = m.y, .click_count = click_count};
+    left_mouse_pressed_ = true;
+    left_press_x_ = m.x;
+    left_press_y_ = m.y;
+    left_press_click_count_ = click_count;
+    left_mouse_dragged_ = false;
+
+    if (click_count == 1) {
+      renderer_.BeginSelection(m.x, m.y);
+    } else if (click_count == 2) {
+      (void)renderer_.SelectWordAt(m.x, m.y);
+    } else {
+      (void)renderer_.SelectLineAt(m.y);
+    }
     Render();
   } else if (m.kind == MouseEventKind::kDrag && m.button == 0) {
-    renderer_.UpdateSelection(m.x, m.y);
-    Render();
-  } else if (m.kind == MouseEventKind::kRelease && m.button == 0) {
-    const auto selected = renderer_.FinishSelection();
-    if (selected.has_value() && !selected->empty() &&
-        renderer_.copy_on_select()) {
-      auto copied = host_.CopyToClipboard(*selected, caps_);
-      status_message_ = copied.has_value()
-                            ? "copied selection (" +
-                                  std::to_string(selected->size()) + " bytes)"
-                            : ResultMessage(copied.error());
+    if (!left_mouse_pressed_) {
+      return;
     }
+    if (m.x != left_press_x_ || m.y != left_press_y_) {
+      left_mouse_dragged_ = true;
+      last_left_click_.reset();
+    }
+    if (left_press_click_count_ == 1) {
+      renderer_.UpdateSelection(m.x, m.y);
+      Render();
+    }
+  } else if (m.kind == MouseEventKind::kRelease && m.button == 0) {
+    if (!left_mouse_pressed_) {
+      return;
+    }
+    left_mouse_pressed_ = false;
+    const bool single_clean_click =
+        (left_press_click_count_ == 1 && !left_mouse_dragged_ &&
+         m.x == left_press_x_ && m.y == left_press_y_);
+    if (single_clean_click) {
+      renderer_.ClearSelection();
+      if (TryToggleCardAt(m.x, m.y)) {
+        last_left_click_.reset();
+      }
+      Render();
+      return;
+    }
+    CopySelectedTextIfEnabled();
     Render();
   }
 }
 
-bool TuiController::HandleFullscreenScrollKey(const InputEvent& event) {
-  if (renderer_.mode() != TuiMode::kFullscreen) {
+void TuiController::CopySelectedTextIfEnabled() {
+  const auto selected = renderer_.FinishSelection();
+  if (selected.has_value() && !selected->empty() &&
+      renderer_.copy_on_select()) {
+    auto copied = host_.CopyToClipboard(*selected, caps_);
+    status_message_ = copied.has_value()
+                          ? "copied selection (" +
+                                std::to_string(selected->size()) + " bytes)"
+                          : ResultMessage(copied.error());
+  }
+}
+
+bool TuiController::TryToggleCardAt(int screen_x, int screen_y) {
+  if (renderer_.IsOnScrollbar(screen_x, screen_y) ||
+      renderer_.IsPointInSearchBox(screen_x, screen_y)) {
     return false;
+  }
+  const std::optional<int> doc_row = renderer_.DocumentRowAt(screen_y);
+  if (!doc_row.has_value()) {
+    return false;
+  }
+  for (const CardSpan& span : transcript_.LastLayoutMeta().card_spans) {
+    if (*doc_row >= span.start_row && *doc_row < span.end_row) {
+      transcript_.ToggleRecordExpanded(span.record_id);
+      return true;
+    }
+  }
+  return false;
+}
+
+void TuiController::OpenFullscreenSearch() {
+  overlays_.CloseCompletion();
+  renderer_.OpenSearch(
+      FormatSearchHintKey(keybindings_, "tui.altScreen.searchPrevious"),
+      FormatSearchHintKey(keybindings_, "tui.altScreen.searchNext"));
+}
+
+bool TuiController::HandleFullscreenSearchKey(const InputEvent& event) {
+  if (keybindings_.Matches(event, "tui.altScreen.searchNext")) {
+    renderer_.NextSearchMatch();
+    Render();
+    return true;
+  }
+  if (keybindings_.Matches(event, "tui.altScreen.searchPrevious")) {
+    renderer_.PreviousSearchMatch();
+    Render();
+    return true;
+  }
+  if (keybindings_.Matches(event, "tui.altScreen.searchClose")) {
+    last_escape_at_.reset();
+    renderer_.CloseSearch();
+    Render();
+    return true;
+  }
+  if (IsFullscreenScrollAction(event, keybindings_)) {
+    return false;
+  }
+  if (event.key == Key::kBackspace && !event.ctrl && !event.alt &&
+      !event.super) {
+    renderer_.SetSearchQuery(PopLastUtf8Codepoint(renderer_.search_query()));
+    Render();
+    return true;
+  }
+  if (keybindings_.Matches(event, "tui.editor.deleteToLineStart") ||
+      event.key == Key::kCtrlU) {
+    renderer_.SetSearchQuery({});
+    Render();
+    return true;
+  }
+  if (keybindings_.Matches(event, "tui.editor.deleteWordBackward") ||
+      event.key == Key::kCtrlW) {
+    renderer_.SetSearchQuery(EraseLastSearchWord(renderer_.search_query()));
+    Render();
+    return true;
+  }
+  if (event.key == Key::kText && !event.text.empty()) {
+    renderer_.SetSearchQuery(renderer_.search_query() + event.text);
+    Render();
+    return true;
+  }
+  if (event.key == Key::kPaste && !event.text.empty()) {
+    std::string sanitized;
+    sanitized.reserve(event.text.size());
+    for (const char ch : event.text) {
+      sanitized.push_back((ch == '\n' || ch == '\r' || ch == '\t') ? ' ' : ch);
+    }
+    renderer_.SetSearchQuery(renderer_.search_query() + sanitized);
+    Render();
+    return true;
+  }
+  return true;
+}
+
+void TuiController::JumpToPrompt(int direction) {
+  const std::vector<int>& rows = transcript_.LastLayoutMeta().prompt_rows;
+  if (rows.empty()) {
+    ShowFlash(direction < 0 ? "No previous prompt" : "No next prompt");
+    return;
+  }
+  const int cur = renderer_.scroll_top();
+  const int max_top = renderer_.max_scroll_top();
+  int found_idx = -1;
+  if (direction < 0) {
+    for (int i = static_cast<int>(rows.size()) - 1; i >= 0; --i) {
+      const int clamped = std::min(rows[static_cast<std::size_t>(i)], max_top);
+      if (clamped < cur) {
+        found_idx = i;
+        break;
+      }
+    }
+  } else {
+    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+      const int clamped = std::min(rows[static_cast<std::size_t>(i)], max_top);
+      if (clamped > cur) {
+        found_idx = i;
+        break;
+      }
+    }
+  }
+  if (found_idx < 0) {
+    ShowFlash(direction < 0 ? "No previous prompt" : "No next prompt");
+    return;
+  }
+  renderer_.ScrollTo(rows[static_cast<std::size_t>(found_idx)]);
+  ShowFlash("Prompt " + std::to_string(found_idx + 1) + "/" +
+            std::to_string(rows.size()));
+}
+
+void TuiController::ShowFlash(std::string message) {
+  CancelFlashTimer();
+  renderer_.SetFlashMessage(std::move(message));
+  const std::uint64_t generation = flash_generation_;
+  flash_timer_id_ = runtime_.Loop().ScheduleTimerAfter(
+      flash_duration_, [this, alive = alive_, generation]() {
+        if (!*alive || generation != flash_generation_) {
+          return;
+        }
+        flash_timer_id_ = 0;
+        renderer_.ClearFlashMessage();
+        if (!exit_requested_) {
+          Render();
+        }
+      });
+}
+
+void TuiController::CancelFlashTimer() {
+  ++flash_generation_;
+  if (flash_timer_id_ != 0) {
+    (void)runtime_.Loop().CancelTimer(flash_timer_id_);
+    flash_timer_id_ = 0;
+  }
+  renderer_.ClearFlashMessage();
+}
+
+bool TuiController::HandleFullscreenScrollKey(const InputEvent& event) {
+  if (renderer_.mode() != TuiMode::kFullscreen || overlays_.IsModalOpen()) {
+    return false;
+  }
+  if (keybindings_.Matches(event, "tui.altScreen.search")) {
+    if (renderer_.search_active()) {
+      renderer_.CloseSearch();
+    } else {
+      OpenFullscreenSearch();
+    }
+    Render();
+    return true;
+  }
+  if (renderer_.search_active() && HandleFullscreenSearchKey(event)) {
+    return true;
   }
   if (keybindings_.Matches(event, "tui.altScreen.pageUp")) {
     renderer_.ScrollPage(-1);
   } else if (keybindings_.Matches(event, "tui.altScreen.pageDown")) {
     renderer_.ScrollPage(1);
+  } else if (keybindings_.Matches(event, "tui.altScreen.halfPageUp")) {
+    renderer_.ScrollHalfPage(-1);
+  } else if (keybindings_.Matches(event, "tui.altScreen.halfPageDown")) {
+    renderer_.ScrollHalfPage(1);
+  } else if (keybindings_.Matches(event, "tui.altScreen.lineUp")) {
+    renderer_.ScrollBy(-1);
+  } else if (keybindings_.Matches(event, "tui.altScreen.lineDown")) {
+    renderer_.ScrollBy(1);
   } else if (keybindings_.Matches(event, "tui.altScreen.top")) {
     renderer_.ScrollToTop();
   } else if (keybindings_.Matches(event, "tui.altScreen.bottom")) {
     renderer_.ScrollToBottom();
+  } else if (keybindings_.Matches(event, "tui.altScreen.previousPrompt")) {
+    JumpToPrompt(-1);
+  } else if (keybindings_.Matches(event, "tui.altScreen.nextPrompt")) {
+    JumpToPrompt(1);
   } else {
     return false;
   }
@@ -788,6 +1124,7 @@ bool TuiController::HandleAppShortcutKey(const InputEvent& event) {
   }
   if (keybindings_.Matches(event, "app.tools.expand")) {
     expand_tools_ = !expand_tools_;
+    transcript_.ClearToolOverrides();
     transcript_.InvalidateAll();
     renderer_.RequestFullRedraw();
     status_message_ =
@@ -797,6 +1134,7 @@ bool TuiController::HandleAppShortcutKey(const InputEvent& event) {
   }
   if (keybindings_.Matches(event, "app.thinking.toggle")) {
     hide_thinking_ = !hide_thinking_;
+    transcript_.ClearThinkingOverrides();
     transcript_.InvalidateAll();
     renderer_.RequestFullRedraw();
     status_message_ =
@@ -1074,6 +1412,12 @@ void TuiController::SetProgressKeepaliveIntervalForTest(
       interval.count() > 0 ? interval : pike::EventLoop::Milliseconds{1};
 }
 
+void TuiController::SetFlashDurationForTest(
+    pike::EventLoop::Milliseconds duration) {
+  flash_duration_ =
+      duration.count() > 0 ? duration : pike::EventLoop::Milliseconds{1};
+}
+
 pike::EventLoop::Deadline TuiController::Now() const {
   return clock_ ? clock_() : pike::EventLoop::Now();
 }
@@ -1195,6 +1539,12 @@ void TuiController::HandleCtrlC() {
   if (overlays_.IsOpen()) {
     last_ctrl_c_at_.reset();
     overlays_.Close();
+    Render();
+    return;
+  }
+  if (renderer_.search_active()) {
+    last_ctrl_c_at_.reset();
+    renderer_.CloseSearch();
     Render();
     return;
   }

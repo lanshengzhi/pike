@@ -2586,3 +2586,465 @@ TEST_CASE(
 
   ctrl.Stop();
 }
+
+TEST_CASE(
+    "TuiController: fullscreen search (Ctrl+Shift+F), prompt jump + flash, "
+    "half-page/line scroll, scrollbar drag, multi-click, and card click "
+    "toggle") {
+  using namespace std::chrono_literals;
+
+  auto send_mouse = [](TuiController& ctrl, pike::tui::MouseEventKind kind,
+                       int button, int x, int y) {
+    ctrl.HandleInputEvent(InputEvent{
+        .key = Key::kMouse,
+        .mouse =
+            pike::tui::MouseEvent{
+                .kind = kind,
+                .button = button,
+                .x = x,
+                .y = y,
+            },
+    });
+  };
+
+  SUBCASE(
+      "fullscreen search lifecycle, button clicks, prompt jump + flash, and "
+      "scroll keybindings") {
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
+    const std::string agent_dir = dir.Path() + "/agent";
+    std::filesystem::create_directories(agent_dir);
+    REQUIRE(WriteFile(agent_dir + "/keybindings.json",
+                      R"json({
+                        "tui.altScreen.halfPageUp": "alt+u",
+                        "tui.altScreen.halfPageDown": "alt+d",
+                        "tui.altScreen.lineUp": "alt+k",
+                        "tui.altScreen.lineDown": "alt+j"
+                      })json"));
+
+    const std::string sse_dir = dir.Path() + "/sse";
+    std::filesystem::create_directories(sse_dir);
+    auto make_long_turn = [](int idx, std::string_view tag) {
+      std::string content;
+      for (int line = 0; line < 10; ++line) {
+        if (line > 0) content += "\\n";
+        content += std::string{tag} + " line " + std::to_string(line);
+        if (line == 4) {
+          content += " needle_target";
+        }
+      }
+      return "data: {\"id\":\"c" + std::to_string(idx) +
+             "\",\"object\":\"chat.completion.chunk\","
+             "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+             "\"content\":\"" +
+             content +
+             "\"},\"finish_reason\":\"stop\"}]}\n\n"
+             "data: [DONE]\n\n";
+    };
+    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", make_long_turn(0, "alpha")));
+    REQUIRE(WriteFile(sse_dir + "/turn-1.sse", make_long_turn(1, "beta")));
+    REQUIRE(WriteFile(sse_dir + "/turn-2.sse", make_long_turn(2, "gamma")));
+
+    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+    ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+    ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
+
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+    if (!runtime.has_value()) return;
+
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [](std::string_view) {});
+    renderer.SetSize(90, 14);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.SetFlashDurationForTest(25ms);
+    ctrl.Start();
+
+    for (const std::string_view p :
+         {"first prompt_word", "second prompt_word", "third prompt_word"}) {
+      TypeText(ctrl, p);
+      PressKey(ctrl, Key::kEnter);
+    }
+
+    // Half-page / line scroll via custom keybindings.
+    PressKey(ctrl, Key::kHome, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.scroll_top() == 0);
+    ctrl.HandleInputEvent(
+        InputEvent{.key = Key::kModifiedChar, .text = "d", .alt = true});
+    CHECK(renderer.scroll_top() > 0);
+    const int after_half_down = renderer.scroll_top();
+    ctrl.HandleInputEvent(
+        InputEvent{.key = Key::kModifiedChar, .text = "j", .alt = true});
+    CHECK(renderer.scroll_top() == after_half_down + 1);
+    ctrl.HandleInputEvent(
+        InputEvent{.key = Key::kModifiedChar, .text = "k", .alt = true});
+    CHECK(renderer.scroll_top() == after_half_down);
+    ctrl.HandleInputEvent(
+        InputEvent{.key = Key::kModifiedChar, .text = "u", .alt = true});
+    CHECK(renderer.scroll_top() == 0);
+
+    // Jump to next/previous prompt with Ctrl+Down / Ctrl+Shift+Up & flash.
+    PressKey(ctrl, Key::kDown, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.scroll_top() > 0);
+    CHECK(renderer.flash_message() == "Prompt 2/3");
+    CHECK(pike::tui::StripAnsi(renderer.last_screen()[0]).find("Prompt 2/3") !=
+          std::string::npos);
+
+    PressKey(ctrl, Key::kDown, /*shift=*/true, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "Prompt 3/3");
+
+    PressKey(ctrl, Key::kDown, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "No next prompt");
+
+    PressKey(ctrl, Key::kUp, /*shift=*/true, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "Prompt 2/3");
+    PressKey(ctrl, Key::kUp, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "Prompt 1/3");
+    PressKey(ctrl, Key::kUp, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "No previous prompt");
+
+    // Auto-dismiss flash after timer expires.
+    const pike::OpId flash_wait = (*runtime)->Loop().CreateOp();
+    (void)(*runtime)->Loop().ScheduleTimerAfter(60ms, [&runtime, flash_wait]() {
+      (*runtime)->Loop().Complete(flash_wait);
+    });
+    (void)(*runtime)->Loop().RunUntil(flash_wait, pike::EventLoop::Now() + 2s);
+    CHECK(renderer.flash_message().empty());
+
+    // Open fullscreen search (Ctrl+Shift+F) and verify placeholder & editor
+    // isolation.
+    PressKey(ctrl, Key::kCtrlF, /*shift=*/true, /*ctrl=*/true);
+    CHECK(renderer.search_active());
+    CHECK(pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()))
+              .find("Find in transcript") != std::string::npos);
+
+    TypeText(ctrl, "NEEDLE_TARGET");
+    CHECK(ctrl.EditorText().empty());
+    CHECK(renderer.search_match_count() == 3);
+    CHECK(renderer.search_selected_index() == 0);
+
+    const pike::tui::Theme dark = pike::tui::Theme::Dark(/*true_color=*/true);
+    const std::string raw_search_screen =
+        JoinTranscriptLines(renderer.last_screen());
+    CHECK(raw_search_screen.find(dark.BgSgr(
+              pike::tui::ThemeToken::kSearchMatchBg)) != std::string::npos);
+    CHECK(raw_search_screen.find(dark.FgSgr(
+              pike::tui::ThemeToken::kSearchMatchText)) != std::string::npos);
+
+    // Cycle next / previous via Enter, Ctrl+G, Shift+Enter, Shift+Ctrl+G.
+    PressKey(ctrl, Key::kEnter);
+    CHECK(renderer.search_selected_index() == 1);
+    PressKey(ctrl, Key::kCtrlG);
+    CHECK(renderer.search_selected_index() == 2);
+    PressKey(ctrl, Key::kNewline, /*shift=*/true);
+    CHECK(renderer.search_selected_index() == 1);
+    PressKey(ctrl, Key::kCtrlG, /*shift=*/true, /*ctrl=*/true);
+    CHECK(renderer.search_selected_index() == 0);
+
+    // Click ↑ and ↓ navigation buttons on the search box bottom border.
+    int prev_x = -1, prev_y = -1, next_x = -1, next_y = -1;
+    const auto& scr = renderer.last_screen();
+    for (int y = 0; y < static_cast<int>(scr.size()); ++y) {
+      for (int x = 0; x < renderer.columns(); ++x) {
+        const int nav_dir = renderer.SearchNavDirectionAt(x, y);
+        if (nav_dir < 0 && prev_x < 0) {
+          prev_x = x;
+          prev_y = y;
+        } else if (nav_dir > 0 && next_x < 0) {
+          next_x = x;
+          next_y = y;
+        }
+      }
+    }
+    REQUIRE(prev_x >= 0);
+    REQUIRE(next_x >= 0);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kPress, 0, next_x, next_y);
+    CHECK(renderer.search_selected_index() == 1);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kPress, 0, prev_x, prev_y);
+    CHECK(renderer.search_selected_index() == 0);
+
+    // Escape closes search and returns keyboard focus to PromptEditor.
+    PressKey(ctrl, Key::kEscape);
+    CHECK_FALSE(renderer.search_active());
+    TypeText(ctrl, "editor_ok");
+    CHECK(ctrl.EditorText() == "editor_ok");
+
+    ctrl.Stop();
+  }
+
+  SUBCASE("scrollbar drag and double/triple-click selection copy") {
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
+    const std::string sse_dir = dir.Path() + "/sse";
+    std::filesystem::create_directories(sse_dir);
+    std::string body;
+    for (int i = 0; i < 25; ++i) {
+      if (i > 0) body += "\\n";
+      body += "row_" + std::to_string(i) + " alpha_token beta_token";
+    }
+    const std::string turn0 =
+        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+        "\"content\":\"" +
+        body +
+        "\"},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n";
+    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+
+    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+    if (!runtime.has_value()) return;
+
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [](std::string_view) {});
+    renderer.SetSize(80, 14);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    auto fake_now = pike::EventLoop::Deadline{};
+    ctrl.SetClockForTest([&fake_now]() { return fake_now; });
+    ctrl.Start();
+
+    TypeText(ctrl, "go");
+    PressKey(ctrl, Key::kEnter);
+    REQUIRE(renderer.scrollbar_shown());
+    const int sb_x = renderer.columns() - 1;
+    const int bottom_scroll = renderer.scroll_top();
+    REQUIRE(bottom_scroll > 0);
+
+    // Drag scrollbar to top without modifying clipboard.
+    send_mouse(ctrl, pike::tui::MouseEventKind::kPress, 0, sb_x, 0);
+    CHECK(renderer.scrollbar_dragging());
+    send_mouse(ctrl, pike::tui::MouseEventKind::kDrag, 0, sb_x, 0);
+    CHECK(renderer.scroll_top() < bottom_scroll);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kRelease, 0, sb_x, 0);
+    CHECK_FALSE(renderer.scrollbar_dragging());
+    CHECK(host.clipboard_writes.empty());
+
+    // Find a screen row containing "alpha_token" and locate its column.
+    int target_y = -1;
+    int target_x = -1;
+    std::string target_plain;
+    for (int y = 0; y < renderer.transcript_viewport_height(); ++y) {
+      const std::string p = pike::tui::StripAnsi(
+          renderer.last_screen()[static_cast<std::size_t>(y)]);
+      const std::size_t pos = p.find("alpha_token");
+      if (pos != std::string::npos) {
+        target_y = y;
+        target_x = static_cast<int>(pos) + 2;
+        target_plain =
+            p.substr(0, static_cast<std::size_t>(renderer.columns() - 1));
+        break;
+      }
+    }
+    REQUIRE(target_y >= 0);
+    REQUIRE(target_x >= 0);
+
+    // Click 1 at t=1000ms (single clean click -> clears selection, no copy).
+    fake_now += 1000ms;
+    send_mouse(ctrl, pike::tui::MouseEventKind::kPress, 0, target_x, target_y);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kRelease, 0, target_x,
+               target_y);
+    CHECK(host.clipboard_writes.empty());
+
+    // Click 2 at t+150ms -> double-click selects word "alpha_token".
+    fake_now += 150ms;
+    send_mouse(ctrl, pike::tui::MouseEventKind::kPress, 0, target_x, target_y);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kRelease, 0, target_x,
+               target_y);
+    REQUIRE(host.clipboard_writes.size() == 1);
+    CHECK(host.clipboard_writes.back() == "alpha_token");
+
+    // Click 3 at t+150ms -> triple-click selects entire document line.
+    fake_now += 150ms;
+    send_mouse(ctrl, pike::tui::MouseEventKind::kPress, 0, target_x, target_y);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kRelease, 0, target_x,
+               target_y);
+    REQUIRE(host.clipboard_writes.size() == 2);
+    CHECK(host.clipboard_writes.back().find("alpha_token beta_token") !=
+          std::string::npos);
+
+    // Click after >400ms resets to click_count == 1 (does not copy).
+    fake_now += 500ms;
+    send_mouse(ctrl, pike::tui::MouseEventKind::kPress, 0, target_x, target_y);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kRelease, 0, target_x,
+               target_y);
+    CHECK(host.clipboard_writes.size() == 2);
+
+    ctrl.Stop();
+  }
+
+  SUBCASE(
+      "single-click toggles single tool or thinking card without toggling "
+      "siblings; Ctrl+O/Ctrl+T clears category overrides") {
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
+    const std::string agent_dir = dir.Path() + "/agent";
+    std::filesystem::create_directories(agent_dir);
+    REQUIRE(WriteFile(agent_dir + "/settings.json",
+                      R"({"hideThinkingBlock": true})"));
+
+    std::string alpha_body;
+    std::string beta_body;
+    for (int i = 1; i <= 18; ++i) {
+      alpha_body += "alpha_line_" + std::to_string(i) + "\n";
+      beta_body += "beta_line_" + std::to_string(i) + "\n";
+    }
+    REQUIRE(WriteFile(dir.Path() + "/alpha.txt", alpha_body));
+    REQUIRE(WriteFile(dir.Path() + "/beta.txt", beta_body));
+
+    const std::string sse_dir = dir.Path() + "/sse";
+    std::filesystem::create_directories(sse_dir);
+    const std::string turn0 =
+        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+        "\"tool_calls\":["
+        "{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":"
+        "{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"alpha.txt\\\"}\"}"
+        "},"
+        "{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":"
+        "{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"beta.txt\\\"}\"}}"
+        "]},\"finish_reason\":null}]}\n\n"
+        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+        "\"tool_calls\"}]}\n\n"
+        "data: [DONE]\n\n";
+    const std::string turn1 =
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+        "\"reasoning_content\":\"secret_reasoning_line\","
+        "\"content\":\"done reading\"},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n";
+    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+    REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn1));
+
+    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+    ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+    if (!runtime.has_value()) return;
+
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [](std::string_view) {});
+    renderer.SetSize(90, 80);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.Start();
+
+    TypeText(ctrl, "read both");
+    PressKey(ctrl, Key::kEnter);
+    const auto run_deadline = pike::EventLoop::Now() + 2s;
+    while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
+           pike::EventLoop::Now() < run_deadline) {
+      const pike::OpId tick = (*runtime)->Loop().CreateOp();
+      (void)(*runtime)->Loop().ScheduleTimerAfter(
+          5ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+      (void)(*runtime)->Loop().RunUntil(tick, run_deadline);
+    }
+    REQUIRE(ctrl.State().status == pike::session::SessionStatus::kIdle);
+
+    const auto& meta = ctrl.Transcript().LastLayoutMeta();
+    REQUIRE(meta.card_spans.size() == 3);
+    if (meta.card_spans.size() != 3) {
+      ctrl.Stop();
+      return;
+    }
+    CHECK(meta.card_spans[0].is_tool);
+    CHECK(meta.card_spans[1].is_tool);
+    CHECK(meta.card_spans[2].is_thinking);
+
+    auto screen_plain = [&]() {
+      return pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
+    };
+    CHECK(screen_plain().find("alpha_line_18") == std::string::npos);
+    CHECK(screen_plain().find("beta_line_18") == std::string::npos);
+    CHECK(screen_plain().find("secret_reasoning_line") == std::string::npos);
+    CHECK(screen_plain().find("Thinking...") != std::string::npos);
+
+    // Click first tool card only -> alpha expands while beta stays collapsed!
+    const int card1_y = meta.card_spans[0].start_row - renderer.scroll_top();
+    REQUIRE(card1_y >= 0);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kPress, 0, 2, card1_y);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kRelease, 0, 2, card1_y);
+    CHECK(screen_plain().find("alpha_line_18") != std::string::npos);
+    CHECK(screen_plain().find("beta_line_18") == std::string::npos);
+
+    // Click first tool card again -> collapses back.
+    send_mouse(ctrl, pike::tui::MouseEventKind::kPress, 0, 2, card1_y);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kRelease, 0, 2, card1_y);
+    CHECK(screen_plain().find("alpha_line_18") == std::string::npos);
+
+    // Re-expand first tool card, and expand thinking card by clicking it.
+    send_mouse(ctrl, pike::tui::MouseEventKind::kPress, 0, 2, card1_y);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kRelease, 0, 2, card1_y);
+    const int think_y =
+        ctrl.Transcript().LastLayoutMeta().card_spans[2].start_row -
+        renderer.scroll_top();
+    REQUIRE(think_y >= 0);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kPress, 0, 2, think_y);
+    send_mouse(ctrl, pike::tui::MouseEventKind::kRelease, 0, 2, think_y);
+    CHECK(screen_plain().find("alpha_line_18") != std::string::npos);
+    CHECK(screen_plain().find("secret_reasoning_line") != std::string::npos);
+
+    // Ctrl+O toggles global tools and clears per-tool overrides, leaving the
+    // thinking card override intact.
+    PressKey(ctrl, Key::kCtrlO);
+    CHECK(ctrl.ExpandTools());
+    CHECK(screen_plain().find("alpha_line_18") != std::string::npos);
+    CHECK(screen_plain().find("beta_line_18") != std::string::npos);
+    CHECK(screen_plain().find("secret_reasoning_line") != std::string::npos);
+
+    PressKey(ctrl, Key::kCtrlO);
+    CHECK_FALSE(ctrl.ExpandTools());
+    CHECK(screen_plain().find("alpha_line_18") == std::string::npos);
+    CHECK(screen_plain().find("beta_line_18") == std::string::npos);
+    CHECK(screen_plain().find("secret_reasoning_line") != std::string::npos);
+
+    // Ctrl+T clears thinking override and resets global thinking visibility.
+    PressKey(ctrl, Key::kCtrlT);
+    CHECK_FALSE(ctrl.HideThinking());
+    CHECK(screen_plain().find("secret_reasoning_line") != std::string::npos);
+    PressKey(ctrl, Key::kCtrlT);
+    CHECK(ctrl.HideThinking());
+    CHECK(screen_plain().find("secret_reasoning_line") == std::string::npos);
+
+    ctrl.Stop();
+  }
+}
