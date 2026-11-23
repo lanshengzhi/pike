@@ -299,7 +299,7 @@ name must match `[A-Za-z0-9_-]{1,64}` and be unique. String values support
 
 | Path | Contents |
 | --- | --- |
-| `~/.pike/agent/settings.json` | User settings (`camelCase`; merged with trusted `.pike/settings.json`) |
+| `~/.pike/agent/settings.json` | User settings (`camelCase`; merged with trusted `.pike/settings.json`, see [docs/settings.md](docs/settings.md)) |
 | `~/.pike/agent/trust.json` | Saved Project Trust decisions |
 | `~/.pike/agent/mcp.json` | MCP server definitions (merged with trusted `.pike/mcp.json`) |
 | `~/.pike/agent/mcp-credentials.json` | OAuth tokens for MCP servers |
@@ -402,14 +402,16 @@ src/frontend/tui/      terminal input/renderer, editor, history, completion, TUI
 include/pike/          public headers, mirrored by layer
 tests/                 doctest suites, fixtures, fake MCP servers
 cmake/                 compiler options, dependencies, boundary check
-scripts/               verification loop, architecture/variant/format/tidy checks
-docs/                  ADRs, module map, alignment roadmap, and agent-facing docs
+spec/                  pinned upstream pi Spec Snapshots and Parity Manifests
+scripts/               verification loop, parity/architecture/variant/format/tidy checks
+docs/                  ADRs, settings reference, module map, alignment roadmap, and agent-facing docs
 ```
 
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — operational playbook: verification commands, engineering rules, layering.
 - [GLOSSARY.md](GLOSSARY.md) — authoritative domain vocabulary.
+- [docs/settings.md](docs/settings.md) — `settings.json` field reference (anchored to `pi v1.6.0`).
 - [docs/module-dependencies.md](docs/module-dependencies.md) — CMake layer map and protocol boundaries.
 - [docs/pi-alignment-roadmap.md](docs/pi-alignment-roadmap.md) — `pi`-alignment boundaries and phased migration plan ([#21](https://github.com/lanshengzhi/pike/issues/21)).
 - [Agentic Ergonomics standard](docs/agents/agentic-ergonomics.md) — six dimensions, review evidence, lifecycle gates.

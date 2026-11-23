@@ -2,26 +2,189 @@
 
 #include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
-#include "pike/config/Frontmatter.hpp"
+#include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace pike::config {
+
+// ---- Declarative settings Wire Structs (ADR-0013) ---------------------------
+// Named (not anonymous) so glaze reflection instantiates cleanly across TUs.
+// Field names mirror `spec/pi/schemas/settings.schema.json` (pi v1.6.0) and are
+// mechanically checked against `spec/pi/parity/settings.parity.json` by
+// `scripts/check_pi_parity.py`.
+namespace settings_wire {
+
+struct CompactionModelOverrideWire {
+  std::optional<double> reserveTokens{};
+  std::optional<double> keepRecentTokens{};
+};
+
+struct CompactionWire {
+  std::optional<bool> enabled{};
+  std::optional<double> reserveTokens{};
+  std::optional<double> keepRecentTokens{};
+  std::optional<std::map<std::string, CompactionModelOverrideWire>>
+      modelOverrides{};
+};
+
+struct BranchSummaryWire {
+  std::optional<double> reserveTokens{};
+  std::optional<bool> skipPrompt{};
+};
+
+struct ProviderRetryWire {
+  std::optional<double> timeoutMs{};
+  std::optional<double> maxRetries{};
+  std::optional<double> maxRetryDelayMs{};
+};
+
+struct RetryWire {
+  std::optional<bool> enabled{};
+  std::optional<double> maxRetries{};
+  std::optional<double> baseDelayMs{};
+  std::optional<double> maxAgentDelayMs{};
+  std::optional<ProviderRetryWire> provider{};
+};
+
+struct TerminalWire {
+  std::optional<bool> showImages{};
+  std::optional<double> imageWidthCells{};
+  std::optional<bool> clearOnShrink{};
+  std::optional<bool> showTerminalProgress{};
+  std::optional<std::variant<bool, std::string>> hyperlinks{};
+  std::optional<std::variant<bool, std::string>> images{};
+  std::optional<std::variant<bool, std::string>> trueColor{};
+};
+
+struct ImageWire {
+  std::optional<bool> autoResize{};
+  std::optional<bool> blockImages{};
+};
+
+struct ThinkingBudgetsWire {
+  std::optional<double> minimal{};
+  std::optional<double> low{};
+  std::optional<double> medium{};
+  std::optional<double> high{};
+};
+
+struct MarkdownWire {
+  std::optional<std::string> codeBlockIndent{};
+  std::optional<std::string> mermaid{};
+};
+
+struct CodemodeWire {
+  std::optional<std::string> mode{};
+  std::optional<double> inlineBudget{};
+};
+
+struct SettingsWire {
+  std::optional<std::string> defaultProvider{};
+  std::optional<std::string> defaultModel{};
+  std::optional<std::string> defaultThinkingLevel{};
+  std::optional<std::map<std::string, std::string>> modelThinkingLevels{};
+  std::optional<std::string> transport{};
+  std::optional<std::string> steeringMode{};
+  std::optional<std::string> followUpMode{};
+  std::optional<std::string> theme{};
+  std::optional<CompactionWire> compaction{};
+  std::optional<BranchSummaryWire> branchSummary{};
+  std::optional<RetryWire> retry{};
+  std::optional<bool> hideThinkingBlock{};
+  std::optional<bool> showCacheMissNotices{};
+  std::optional<std::string> externalEditor{};
+  std::optional<std::string> shellPath{};
+  std::optional<std::string> shellCommandPrefix{};
+  std::optional<std::variant<bool, std::string>> quietStartup{};
+  std::optional<std::string> defaultProjectTrust{};
+  std::optional<std::vector<std::string>> skills{};
+  std::optional<std::vector<std::string>> prompts{};
+  std::optional<std::vector<std::string>> themes{};
+  std::optional<bool> enableSkillCommands{};
+  std::optional<TerminalWire> terminal{};
+  std::optional<ImageWire> images{};
+  std::optional<std::vector<std::string>> enabledModels{};
+  std::optional<std::vector<std::string>> defaultTools{};
+  std::optional<std::string> doubleEscapeAction{};
+  std::optional<std::string> treeFilterMode{};
+  std::optional<ThinkingBudgetsWire> thinkingBudgets{};
+  std::optional<double> editorPaddingX{};
+  std::optional<double> outputPad{};
+  std::optional<double> autocompleteMaxVisible{};
+  std::optional<bool> showHardwareCursor{};
+  std::optional<MarkdownWire> markdown{};
+  std::optional<CodemodeWire> codemode{};
+  std::optional<std::string> sessionDir{};
+  std::optional<std::string> httpProxy{};
+  std::optional<std::variant<double, std::string>> httpIdleTimeoutMs{};
+  std::optional<std::string> cacheWarming{};
+  std::optional<std::string> tuiMode{};
+  std::optional<std::string> fullscreenExitOutput{};
+  std::optional<std::string> fullscreenScrollbar{};
+  std::optional<bool> fullscreenCopyOnSelect{};
+  std::optional<std::variant<double, std::string>> fullscreenWheelScrollLines{};
+};
+
+}  // namespace settings_wire
+
 namespace {
 
 namespace fs = std::filesystem;
 
 constexpr std::string_view kDefaultTools[] = {"read", "bash", "edit", "write"};
+constexpr glz::opts kWireReadOpts{.error_on_unknown_keys = false};
+
+// Valid upstream pi v1.6.0 keys intentionally excluded from Pike (ADR-0008,
+// ADR-0011, ADR-0013). Mechanically verified against
+// `spec/pi/parity/settings.parity.json` by `scripts/check_pi_parity.py`.
+constexpr std::array<std::string_view, 16> kExcludedPiSettingsKeys = {
+    "collapseChangelog",
+    "deviceId",
+    "enableAnalytics",
+    "enableInstallTelemetry",
+    "extensionChangelogVersions",
+    "extensions",
+    "lastChangelogVersion",
+    "npmCommand",
+    "packages",
+    "queueMode",
+    "selfUpdateCommand",
+    "sessionShareDestination",
+    "trackingId",
+    "warnings",
+    "websocketConnectTimeoutMs",
+    "websockets",
+};
+
+[[nodiscard]] bool IsSupportedSettingsKey(std::string_view key) noexcept {
+  if (key == "$schema") {
+    return true;
+  }
+  constexpr auto kWireKeys = glz::reflect<settings_wire::SettingsWire>::keys;
+  return std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end();
+}
+
+[[nodiscard]] bool IsExcludedPiSettingsKey(std::string_view key) noexcept {
+  return std::find(kExcludedPiSettingsKeys.begin(),
+                   kExcludedPiSettingsKeys.end(),
+                   key) != kExcludedPiSettingsKeys.end();
+}
 
 std::optional<std::string> ReadFileIfExists(const std::string& path,
                                             std::string& error_out) {
@@ -32,55 +195,11 @@ std::optional<std::string> ReadFileIfExists(const std::string& path,
   return detail::ReadTextFile(path, error_out, /*strip_bom=*/true);
 }
 
-const glz::generic* FindField(const glz::generic& obj, std::string_view key) {
-  if (!obj.is_object()) {
-    return nullptr;
-  }
-  const auto& map = obj.get_object();
-  const auto it = map.find(std::string{key});
-  if (it == map.end()) {
-    return nullptr;
-  }
-  return &it->second;
-}
-
-std::optional<std::string> AsString(const glz::generic* node) {
-  if (node == nullptr || !node->is_string()) {
-    return std::nullopt;
-  }
-  return node->get_string();
-}
-
-std::optional<bool> AsBool(const glz::generic* node) {
-  if (node == nullptr || !node->is_boolean()) {
-    return std::nullopt;
-  }
-  return node->get_boolean();
-}
-
-std::optional<std::uint64_t> AsNonNegUint(const glz::generic* node) {
-  if (node == nullptr || !node->is_number()) {
-    return std::nullopt;
-  }
-  const double d = node->get_number();
+std::optional<std::uint64_t> AsNonNegUint(double d) noexcept {
   if (!std::isfinite(d) || d < 0.0) {
     return std::nullopt;
   }
   return static_cast<std::uint64_t>(d);
-}
-
-std::optional<std::vector<std::string>> AsStringArray(
-    const glz::generic* node) {
-  if (node == nullptr || !node->is_array()) {
-    return std::nullopt;
-  }
-  std::vector<std::string> out;
-  for (const glz::generic& elem : node->get_array()) {
-    if (elem.is_string()) {
-      out.push_back(elem.get_string());
-    }
-  }
-  return out;
 }
 
 std::optional<QueueDeliveryMode> ParseQueueMode(std::string_view value) {
@@ -93,69 +212,23 @@ std::optional<QueueDeliveryMode> ParseQueueMode(std::string_view value) {
   return std::nullopt;
 }
 
-void MigrateRawSettingsObject(glz::generic& obj) {
-  if (!obj.is_object()) {
-    return;
-  }
-  auto& map = obj.get_object();
-
-  // queueMode -> steeringMode
-  if (map.contains("queueMode") && !map.contains("steeringMode")) {
-    map["steeringMode"] = map["queueMode"];
-    map.erase("queueMode");
-  }
-
-  // legacy websockets boolean -> transport enum
-  if (!map.contains("transport")) {
-    if (const auto it = map.find("websockets");
-        it != map.end() && it->second.is_boolean()) {
-      map["transport"] = it->second.get_boolean() ? std::string{"websocket"}
-                                                  : std::string{"sse"};
-      map.erase(it);
-    }
-  }
-
-  // legacy skills object -> enableSkillCommands + skills array
-  if (const auto it = map.find("skills");
-      it != map.end() && it->second.is_object()) {
-    const auto skills_obj = it->second;
-    if (const auto enable =
-            AsBool(FindField(skills_obj, "enableSkillCommands"));
-        enable.has_value() && !map.contains("enableSkillCommands")) {
-      map["enableSkillCommands"] = *enable;
-    }
-    if (const auto* custom_dirs = FindField(skills_obj, "customDirectories");
-        custom_dirs != nullptr && custom_dirs->is_array() &&
-        !custom_dirs->get_array().empty()) {
-      map["skills"] = *custom_dirs;
-    } else {
-      map.erase("skills");
-    }
-  }
-
-  // retry.maxDelayMs -> retry.provider.maxRetryDelayMs
-  if (const auto retry_it = map.find("retry");
-      retry_it != map.end() && retry_it->second.is_object()) {
-    auto& retry_map = retry_it->second.get_object();
-    if (const auto max_delay_it = retry_map.find("maxDelayMs");
-        max_delay_it != retry_map.end() && max_delay_it->second.is_number()) {
-      if (!retry_map.contains("provider") ||
-          !retry_map["provider"].is_object()) {
-        retry_map["provider"] = glz::generic::object_t{};
-      }
-      auto& provider_map = retry_map["provider"].get_object();
-      if (!provider_map.contains("maxRetryDelayMs") ||
-          provider_map["maxRetryDelayMs"].is_null()) {
-        provider_map["maxRetryDelayMs"] = max_delay_it->second;
-      }
-      retry_map.erase(max_delay_it);
-    }
-  }
-}
-
 bool IsGlobalOnlyKey(std::string_view key) noexcept {
   return key == "defaultProjectTrust" || key == "cacheWarming" ||
          key == "deviceId" || key == "selfUpdateCommand";
+}
+
+std::optional<std::vector<std::string>> AsRawStringArray(
+    const glz::generic* node) {
+  if (node == nullptr || !node->is_array()) {
+    return std::nullopt;
+  }
+  std::vector<std::string> out;
+  for (const glz::generic& elem : node->get_array()) {
+    if (elem.is_string()) {
+      out.push_back(elem.get_string());
+    }
+  }
+  return out;
 }
 
 glz::generic DeepMergeJsonObjects(const glz::generic& base,
@@ -171,8 +244,11 @@ glz::generic DeepMergeJsonObjects(const glz::generic& base,
       continue;
     }
     if (key == "defaultTools") {
-      const auto base_tools = AsStringArray(FindField(result, "defaultTools"));
-      const auto over_tools = AsStringArray(&val);
+      const auto base_it = out_map.find(key);
+      const auto base_tools = base_it != out_map.end()
+                                  ? AsRawStringArray(&base_it->second)
+                                  : std::nullopt;
+      const auto over_tools = AsRawStringArray(&val);
       if (base_tools.has_value() && over_tools.has_value() &&
           !over_tools->empty() &&
           std::all_of(over_tools->begin(), over_tools->end(),
@@ -201,329 +277,414 @@ glz::generic DeepMergeJsonObjects(const glz::generic& base,
   return result;
 }
 
-void ProjectModelAndQueueSettings(const glz::generic& obj, Settings& s) {
-  if (auto v = AsString(FindField(obj, "defaultProvider"))) {
-    s.default_provider = std::move(*v);
+void TriageTopLevelKeys(const glz::generic& obj, const std::string& path,
+                        std::string_view scope_label,
+                        std::vector<ResourceDiagnostic>& diagnostics) {
+  if (!obj.is_object()) {
+    return;
   }
-  if (auto v = AsString(FindField(obj, "defaultModel"))) {
-    s.default_model = std::move(*v);
-  }
-  if (auto v = AsString(FindField(obj, "defaultThinkingLevel"))) {
-    s.default_thinking_level = std::move(*v);
-  }
-  if (const auto* mtl = FindField(obj, "modelThinkingLevels");
-      mtl != nullptr && mtl->is_object()) {
-    for (const auto& [k, v] : mtl->get_object()) {
-      if (v.is_string()) {
-        s.model_thinking_levels[k] = v.get_string();
-      }
+  std::vector<std::string> unknown_keys;
+  for (const auto& [key, unused_value] : obj.get_object()) {
+    (void)unused_value;
+    if (IsSupportedSettingsKey(key) || IsExcludedPiSettingsKey(key)) {
+      continue;
     }
+    unknown_keys.push_back(key);
   }
-  if (auto v = AsString(FindField(obj, "transport"))) {
-    if (*v == "auto" || *v == "sse" || *v == "websocket" ||
-        *v == "websocket-cached") {
-      s.transport = std::move(*v);
-    }
-  }
-  if (auto v = AsString(FindField(obj, "steeringMode"))) {
-    if (auto parsed = ParseQueueMode(*v)) {
-      s.steering_mode = *parsed;
-    }
-  }
-  if (auto v = AsString(FindField(obj, "followUpMode"))) {
-    if (auto parsed = ParseQueueMode(*v)) {
-      s.follow_up_mode = *parsed;
-    }
-  }
-  if (auto v = AsString(FindField(obj, "theme"))) {
-    s.theme = std::move(*v);
-  }
-  if (auto v = AsStringArray(FindField(obj, "enabledModels"))) {
-    s.enabled_models = std::move(*v);
-  }
-  if (auto v = AsStringArray(FindField(obj, "defaultTools"))) {
-    s.default_tools = std::move(*v);
-  }
-  if (const auto* tb = FindField(obj, "thinkingBudgets");
-      tb != nullptr && tb->is_object()) {
-    if (auto v = AsNonNegUint(FindField(*tb, "minimal"))) {
-      s.thinking_budgets.minimal = static_cast<std::size_t>(*v);
-    }
-    if (auto v = AsNonNegUint(FindField(*tb, "low"))) {
-      s.thinking_budgets.low = static_cast<std::size_t>(*v);
-    }
-    if (auto v = AsNonNegUint(FindField(*tb, "medium"))) {
-      s.thinking_budgets.medium = static_cast<std::size_t>(*v);
-    }
-    if (auto v = AsNonNegUint(FindField(*tb, "high"))) {
-      s.thinking_budgets.high = static_cast<std::size_t>(*v);
-    }
+  std::sort(unknown_keys.begin(), unknown_keys.end());
+  for (const std::string& key : unknown_keys) {
+    diagnostics.push_back(ResourceDiagnostic{
+        .severity = DiagnosticSeverity::kWarning,
+        .scope = "settings",
+        .path = path,
+        .message = "unknown " + std::string{scope_label} +
+                   " settings.json key '" + key +
+                   "' (not in pi v1.6.0 settings schema; check spelling)",
+    });
   }
 }
 
-void ProjectCompactionSettings(const glz::generic& obj, Settings& s) {
-  if (const auto* comp = FindField(obj, "compaction");
-      comp != nullptr && comp->is_object()) {
-    if (auto v = AsBool(FindField(*comp, "enabled"))) {
-      s.compaction.enabled = *v;
+settings_wire::SettingsWire DecodeSettingsWire(
+    const glz::generic& obj, const std::string& path,
+    std::string_view scope_label,
+    std::vector<ResourceDiagnostic>* diagnostics) {
+  settings_wire::SettingsWire wire{};
+  if (!obj.is_object() || obj.get_object().empty()) {
+    return wire;
+  }
+  auto dumped = obj.dump();
+  if (!dumped.has_value()) {
+    return wire;
+  }
+  if (!glz::read<kWireReadOpts>(wire, *dumped)) {
+    return wire;
+  }
+
+  // Fallback: isolate per-key type mismatches so one invalid field emits a
+  // diagnostic warning instead of discarding the rest of settings.json.
+  wire = settings_wire::SettingsWire{};
+  for (const auto& [key, val] : obj.get_object()) {
+    if (!IsSupportedSettingsKey(key) || key == "$schema") {
+      continue;
     }
-    if (auto v = AsNonNegUint(FindField(*comp, "reserveTokens"))) {
-      s.compaction.reserve_tokens = static_cast<std::size_t>(*v);
+    glz::generic single = glz::generic::object_t{};
+    single.get_object()[key] = val;
+    auto single_json = single.dump();
+    if (!single_json.has_value()) {
+      continue;
     }
-    if (auto v = AsNonNegUint(FindField(*comp, "keepRecentTokens"))) {
-      s.compaction.keep_recent_tokens = static_cast<std::size_t>(*v);
+    if (const auto ec = glz::read<kWireReadOpts>(wire, *single_json); ec) {
+      if (diagnostics != nullptr) {
+        diagnostics->push_back(ResourceDiagnostic{
+            .severity = DiagnosticSeverity::kWarning,
+            .scope = "settings",
+            .path = path,
+            .message = "invalid value for " + std::string{scope_label} +
+                       " settings.json key '" + key +
+                       "': " + glz::format_error(ec, *single_json),
+        });
+      }
     }
-    if (const auto* ov = FindField(*comp, "modelOverrides");
-        ov != nullptr && ov->is_object()) {
-      for (const auto& [k, val] : ov->get_object()) {
-        if (!val.is_object()) {
-          continue;
-        }
+  }
+  return wire;
+}
+
+template <typename Int>
+void AssignNonNeg(const std::optional<double>& src, Int& dst) noexcept {
+  if (!src.has_value()) {
+    return;
+  }
+  if (auto v = AsNonNegUint(*src)) {
+    dst = static_cast<Int>(*v);
+  }
+}
+
+template <typename Int>
+void AssignOptionalNonNeg(const std::optional<double>& src,
+                          std::optional<Int>& dst) noexcept {
+  if (!src.has_value()) {
+    return;
+  }
+  if (auto v = AsNonNegUint(*src)) {
+    dst = static_cast<Int>(*v);
+  }
+}
+
+void ProjectModelAndQueueWire(const settings_wire::SettingsWire& w,
+                              Settings& s) {
+  if (w.defaultProvider.has_value()) {
+    s.default_provider = w.defaultProvider;
+  }
+  if (w.defaultModel.has_value()) {
+    s.default_model = w.defaultModel;
+  }
+  if (w.defaultThinkingLevel.has_value()) {
+    s.default_thinking_level = w.defaultThinkingLevel;
+  }
+  if (w.modelThinkingLevels.has_value()) {
+    s.model_thinking_levels = *w.modelThinkingLevels;
+  }
+  if (w.transport.has_value() &&
+      (*w.transport == "auto" || *w.transport == "sse" ||
+       *w.transport == "websocket" || *w.transport == "websocket-cached")) {
+    s.transport = *w.transport;
+  }
+  if (w.steeringMode.has_value()) {
+    if (auto parsed = ParseQueueMode(*w.steeringMode)) {
+      s.steering_mode = *parsed;
+    }
+  }
+  if (w.followUpMode.has_value()) {
+    if (auto parsed = ParseQueueMode(*w.followUpMode)) {
+      s.follow_up_mode = *parsed;
+    }
+  }
+  if (w.theme.has_value()) {
+    s.theme = w.theme;
+  }
+  if (w.enabledModels.has_value()) {
+    s.enabled_models = *w.enabledModels;
+  }
+  if (w.defaultTools.has_value()) {
+    s.default_tools = w.defaultTools;
+  }
+  if (w.thinkingBudgets.has_value()) {
+    const auto& tb = *w.thinkingBudgets;
+    AssignOptionalNonNeg(tb.minimal, s.thinking_budgets.minimal);
+    AssignOptionalNonNeg(tb.low, s.thinking_budgets.low);
+    AssignOptionalNonNeg(tb.medium, s.thinking_budgets.medium);
+    AssignOptionalNonNeg(tb.high, s.thinking_budgets.high);
+  }
+}
+
+void ProjectCompactionWire(const settings_wire::SettingsWire& w, Settings& s) {
+  if (w.compaction.has_value()) {
+    const auto& comp = *w.compaction;
+    if (comp.enabled.has_value()) {
+      s.compaction.enabled = *comp.enabled;
+    }
+    AssignNonNeg(comp.reserveTokens, s.compaction.reserve_tokens);
+    AssignNonNeg(comp.keepRecentTokens, s.compaction.keep_recent_tokens);
+    if (comp.modelOverrides.has_value()) {
+      for (const auto& [k, val] : *comp.modelOverrides) {
         CompactionModelOverride entry;
-        if (auto r = AsNonNegUint(FindField(val, "reserveTokens"))) {
-          entry.reserve_tokens = static_cast<std::size_t>(*r);
-        }
-        if (auto kr = AsNonNegUint(FindField(val, "keepRecentTokens"))) {
-          entry.keep_recent_tokens = static_cast<std::size_t>(*kr);
-        }
+        AssignOptionalNonNeg(val.reserveTokens, entry.reserve_tokens);
+        AssignOptionalNonNeg(val.keepRecentTokens, entry.keep_recent_tokens);
         s.compaction.model_overrides[k] = entry;
       }
     }
   }
-  if (const auto* bs = FindField(obj, "branchSummary");
-      bs != nullptr && bs->is_object()) {
-    if (auto v = AsNonNegUint(FindField(*bs, "reserveTokens"))) {
-      s.branch_summary.reserve_tokens = static_cast<std::size_t>(*v);
-    }
-    if (auto v = AsBool(FindField(*bs, "skipPrompt"))) {
-      s.branch_summary.skip_prompt = *v;
+  if (w.branchSummary.has_value()) {
+    const auto& bs = *w.branchSummary;
+    AssignNonNeg(bs.reserveTokens, s.branch_summary.reserve_tokens);
+    if (bs.skipPrompt.has_value()) {
+      s.branch_summary.skip_prompt = *bs.skipPrompt;
     }
   }
 }
 
-void ProjectRetrySettings(const glz::generic& obj, Settings& s) {
-  const auto* retry = FindField(obj, "retry");
-  if (retry == nullptr || !retry->is_object()) {
+void ProjectRetryWire(const settings_wire::SettingsWire& w, Settings& s) {
+  if (!w.retry.has_value()) {
     return;
   }
-  if (auto v = AsBool(FindField(*retry, "enabled"))) {
-    s.retry.enabled = *v;
+  const auto& retry = *w.retry;
+  if (retry.enabled.has_value()) {
+    s.retry.enabled = *retry.enabled;
   }
-  if (auto v = AsNonNegUint(FindField(*retry, "maxRetries"))) {
-    s.retry.max_retries = static_cast<std::uint32_t>(*v);
-  }
-  if (auto v = AsNonNegUint(FindField(*retry, "baseDelayMs"))) {
-    s.retry.base_delay_ms = *v;
-  }
-  if (auto v = AsNonNegUint(FindField(*retry, "maxAgentDelayMs"))) {
-    s.retry.max_agent_delay_ms = *v;
-  }
-  if (const auto* prov = FindField(*retry, "provider");
-      prov != nullptr && prov->is_object()) {
-    if (auto v = AsNonNegUint(FindField(*prov, "timeoutMs"))) {
-      s.retry.provider.timeout_ms = v;
-    }
-    if (auto v = AsNonNegUint(FindField(*prov, "maxRetries"))) {
-      s.retry.provider.max_retries = static_cast<std::uint32_t>(*v);
-    }
-    if (auto v = AsNonNegUint(FindField(*prov, "maxRetryDelayMs"))) {
-      s.retry.provider.max_retry_delay_ms = *v;
-    }
+  AssignNonNeg(retry.maxRetries, s.retry.max_retries);
+  AssignNonNeg(retry.baseDelayMs, s.retry.base_delay_ms);
+  AssignNonNeg(retry.maxAgentDelayMs, s.retry.max_agent_delay_ms);
+  if (retry.provider.has_value()) {
+    const auto& prov = *retry.provider;
+    AssignOptionalNonNeg(prov.timeoutMs, s.retry.provider.timeout_ms);
+    AssignOptionalNonNeg(prov.maxRetries, s.retry.provider.max_retries);
+    AssignNonNeg(prov.maxRetryDelayMs, s.retry.provider.max_retry_delay_ms);
   }
 }
 
-void ProjectResourceAndShellSettings(const glz::generic& obj, Settings& s) {
-  if (auto v = AsBool(FindField(obj, "hideThinkingBlock"))) {
-    s.hide_thinking_block = *v;
+void ProjectResourceAndShellWire(const settings_wire::SettingsWire& w,
+                                 Settings& s) {
+  if (w.hideThinkingBlock.has_value()) {
+    s.hide_thinking_block = *w.hideThinkingBlock;
   }
-  if (auto v = AsBool(FindField(obj, "showCacheMissNotices"))) {
-    s.show_cache_miss_notices = *v;
+  if (w.showCacheMissNotices.has_value()) {
+    s.show_cache_miss_notices = *w.showCacheMissNotices;
   }
-  if (auto v = AsString(FindField(obj, "externalEditor"))) {
-    s.external_editor = std::move(*v);
+  if (w.externalEditor.has_value()) {
+    s.external_editor = w.externalEditor;
   }
-  if (auto v = AsString(FindField(obj, "shellPath"))) {
-    s.shell_path = ExpandTilde(*v);
+  if (w.shellPath.has_value()) {
+    s.shell_path = ExpandTilde(*w.shellPath);
   }
-  if (auto v = AsString(FindField(obj, "shellCommandPrefix"))) {
-    s.shell_command_prefix = std::move(*v);
+  if (w.shellCommandPrefix.has_value()) {
+    s.shell_command_prefix = w.shellCommandPrefix;
   }
-  if (const auto* qs = FindField(obj, "quietStartup")) {
-    if (qs->is_boolean()) {
-      s.quiet_startup = qs->get_boolean() ? "true" : "false";
-    } else if (qs->is_string() && qs->get_string() == "header") {
-      s.quiet_startup = "header";
-    }
+  if (w.quietStartup.has_value()) {
+    std::visit(
+        [&s](const auto& v) {
+          using T = std::decay_t<decltype(v)>;
+          if constexpr (std::is_same_v<T, bool>) {
+            s.quiet_startup = v ? "true" : "false";
+          } else if constexpr (std::is_same_v<T, std::string>) {
+            if (v == "header") {
+              s.quiet_startup = "header";
+            }
+          } else {
+            static_assert(kAlwaysFalse<T>,
+                          "unhandled quietStartup alternative");
+          }
+        },
+        *w.quietStartup);
   }
-  if (auto v = AsString(FindField(obj, "defaultProjectTrust"))) {
-    if (auto parsed = ParseDefaultProjectTrust(*v)) {
+  if (w.defaultProjectTrust.has_value()) {
+    if (auto parsed = ParseDefaultProjectTrust(*w.defaultProjectTrust)) {
       s.default_project_trust = *parsed;
     }
   }
-  if (auto v = AsStringArray(FindField(obj, "skills"))) {
-    s.skills = std::move(*v);
+  if (w.skills.has_value()) {
+    s.skills = *w.skills;
   }
-  if (auto v = AsStringArray(FindField(obj, "prompts"))) {
-    s.prompts = std::move(*v);
+  if (w.prompts.has_value()) {
+    s.prompts = *w.prompts;
   }
-  if (auto v = AsStringArray(FindField(obj, "themes"))) {
-    s.themes = std::move(*v);
+  if (w.themes.has_value()) {
+    s.themes = *w.themes;
   }
-  if (auto v = AsBool(FindField(obj, "enableSkillCommands"))) {
-    s.enable_skill_commands = *v;
-  }
-}
-
-std::optional<std::string> AsBoolOrString(const glz::generic* node) {
-  if (node == nullptr) {
-    return std::nullopt;
-  }
-  if (node->is_boolean()) {
-    return node->get_boolean() ? std::string{"true"} : std::string{"false"};
-  }
-  if (node->is_string()) {
-    return node->get_string();
-  }
-  return std::nullopt;
-}
-
-void ProjectTerminalAndImageSettings(const glz::generic& obj, Settings& s) {
-  if (const auto* term = FindField(obj, "terminal");
-      term != nullptr && term->is_object()) {
-    if (auto v = AsBool(FindField(*term, "showImages"))) {
-      s.terminal.show_images = *v;
-    }
-    if (auto v = AsNonNegUint(FindField(*term, "imageWidthCells"))) {
-      s.terminal.image_width_cells = static_cast<std::uint32_t>(*v);
-    }
-    if (auto v = AsBool(FindField(*term, "clearOnShrink"))) {
-      s.terminal.clear_on_shrink = *v;
-    }
-    if (auto v = AsBool(FindField(*term, "showTerminalProgress"))) {
-      s.terminal.show_terminal_progress = *v;
-    }
-    if (auto v = AsBoolOrString(FindField(*term, "hyperlinks"))) {
-      s.terminal.hyperlinks = std::move(*v);
-    }
-    if (const auto* img = FindField(*term, "images")) {
-      if (img->is_boolean() && !img->get_boolean()) {
-        s.terminal.images = "false";
-      } else if (img->is_string()) {
-        s.terminal.images = img->get_string();
-      }
-    }
-    if (auto v = AsBoolOrString(FindField(*term, "trueColor"))) {
-      s.terminal.true_color = std::move(*v);
-    }
-  }
-  if (const auto* imgs = FindField(obj, "images");
-      imgs != nullptr && imgs->is_object()) {
-    if (auto v = AsBool(FindField(*imgs, "autoResize"))) {
-      s.images.auto_resize = *v;
-    }
-    if (auto v = AsBool(FindField(*imgs, "blockImages"))) {
-      s.images.block_images = *v;
-    }
+  if (w.enableSkillCommands.has_value()) {
+    s.enable_skill_commands = *w.enableSkillCommands;
   }
 }
 
-void ProjectUiSettings(const glz::generic& obj, Settings& s) {
-  if (auto v = AsString(FindField(obj, "doubleEscapeAction"))) {
-    s.double_escape_action = std::move(*v);
+void ProjectBoolOrString(
+    const std::optional<std::variant<bool, std::string>>& src,
+    std::optional<std::string>& dst, bool allow_true_bool) {
+  if (!src.has_value()) {
+    return;
   }
-  if (auto v = AsString(FindField(obj, "treeFilterMode"))) {
-    s.tree_filter_mode = std::move(*v);
-  }
-  if (auto v = AsNonNegUint(FindField(obj, "editorPaddingX"))) {
-    s.editor_padding_x = static_cast<std::uint32_t>(*v);
-  }
-  if (auto v = AsNonNegUint(FindField(obj, "outputPad"))) {
-    s.output_pad = static_cast<std::uint32_t>(*v);
-  }
-  if (auto v = AsNonNegUint(FindField(obj, "autocompleteMaxVisible"))) {
-    s.autocomplete_max_visible = static_cast<std::uint32_t>(*v);
-  }
-  if (auto v = AsBool(FindField(obj, "showHardwareCursor"))) {
-    s.show_hardware_cursor = v;
-  }
-  if (const auto* md = FindField(obj, "markdown");
-      md != nullptr && md->is_object()) {
-    if (auto v = AsString(FindField(*md, "codeBlockIndent"))) {
-      s.markdown.code_block_indent = std::move(*v);
+  std::visit(
+      [&dst, allow_true_bool](const auto& v) {
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (std::is_same_v<T, bool>) {
+          if (allow_true_bool) {
+            dst = v ? "true" : "false";
+          } else if (!v) {
+            dst = "false";
+          }
+        } else if constexpr (std::is_same_v<T, std::string>) {
+          dst = v;
+        } else {
+          static_assert(kAlwaysFalse<T>,
+                        "unhandled bool-or-string alternative");
+        }
+      },
+      *src);
+}
+
+void ProjectTerminalAndImageWire(const settings_wire::SettingsWire& w,
+                                 Settings& s) {
+  if (w.terminal.has_value()) {
+    const auto& term = *w.terminal;
+    if (term.showImages.has_value()) {
+      s.terminal.show_images = *term.showImages;
     }
-    if (auto v = AsString(FindField(*md, "mermaid"))) {
-      s.markdown.mermaid = std::move(*v);
+    AssignNonNeg(term.imageWidthCells, s.terminal.image_width_cells);
+    if (term.clearOnShrink.has_value()) {
+      s.terminal.clear_on_shrink = *term.clearOnShrink;
     }
+    if (term.showTerminalProgress.has_value()) {
+      s.terminal.show_terminal_progress = *term.showTerminalProgress;
+    }
+    ProjectBoolOrString(term.hyperlinks, s.terminal.hyperlinks,
+                        /*allow_true_bool=*/true);
+    ProjectBoolOrString(term.images, s.terminal.images,
+                        /*allow_true_bool=*/false);
+    ProjectBoolOrString(term.trueColor, s.terminal.true_color,
+                        /*allow_true_bool=*/true);
   }
-  if (const auto* cm = FindField(obj, "codemode");
-      cm != nullptr && cm->is_object()) {
-    if (auto v = AsString(FindField(*cm, "mode"))) {
-      if (*v == "on" || *v == "only") {
-        s.codemode.mode = std::move(*v);
-      }
+  if (w.images.has_value()) {
+    const auto& imgs = *w.images;
+    if (imgs.autoResize.has_value()) {
+      s.images.auto_resize = *imgs.autoResize;
     }
-    if (auto v = AsNonNegUint(FindField(*cm, "inlineBudget"))) {
-      s.codemode.inline_budget = static_cast<std::size_t>(*v);
+    if (imgs.blockImages.has_value()) {
+      s.images.block_images = *imgs.blockImages;
     }
   }
 }
 
-void ProjectNetworkAndFullscreenSettings(const glz::generic& obj, Settings& s) {
-  if (auto v = AsString(FindField(obj, "sessionDir"))) {
-    if (!v->empty()) {
-      s.session_dir = ExpandTilde(*v);
+void ProjectUiWire(const settings_wire::SettingsWire& w, Settings& s) {
+  if (w.doubleEscapeAction.has_value()) {
+    s.double_escape_action = *w.doubleEscapeAction;
+  }
+  if (w.treeFilterMode.has_value()) {
+    s.tree_filter_mode = *w.treeFilterMode;
+  }
+  AssignNonNeg(w.editorPaddingX, s.editor_padding_x);
+  AssignNonNeg(w.outputPad, s.output_pad);
+  AssignNonNeg(w.autocompleteMaxVisible, s.autocomplete_max_visible);
+  if (w.showHardwareCursor.has_value()) {
+    s.show_hardware_cursor = w.showHardwareCursor;
+  }
+  if (w.markdown.has_value()) {
+    const auto& md = *w.markdown;
+    if (md.codeBlockIndent.has_value()) {
+      s.markdown.code_block_indent = *md.codeBlockIndent;
+    }
+    if (md.mermaid.has_value()) {
+      s.markdown.mermaid = *md.mermaid;
     }
   }
-  if (auto v = AsString(FindField(obj, "httpProxy"))) {
-    s.http_proxy = std::move(*v);
-  }
-  if (const auto* idle = FindField(obj, "httpIdleTimeoutMs")) {
-    if (idle->is_string() && idle->get_string() == "disabled") {
-      s.http_idle_timeout_ms = 0;
-    } else if (auto v = AsNonNegUint(idle)) {
-      s.http_idle_timeout_ms = v;
+  if (w.codemode.has_value()) {
+    const auto& cm = *w.codemode;
+    if (cm.mode.has_value() && (*cm.mode == "on" || *cm.mode == "only")) {
+      s.codemode.mode = *cm.mode;
     }
-  }
-  if (auto v = AsString(FindField(obj, "cacheWarming"))) {
-    s.cache_warming = std::move(*v);
-  }
-  if (auto v = AsString(FindField(obj, "tuiMode"))) {
-    if (*v == "regular" || *v == "fullscreen") {
-      s.tui_mode = std::move(*v);
-    }
-  }
-  if (auto v = AsString(FindField(obj, "fullscreenExitOutput"))) {
-    s.fullscreen_exit_output = std::move(*v);
-  }
-  if (auto v = AsString(FindField(obj, "fullscreenScrollbar"))) {
-    s.fullscreen_scrollbar = std::move(*v);
-  }
-  if (auto v = AsBool(FindField(obj, "fullscreenCopyOnSelect"))) {
-    s.fullscreen_copy_on_select = *v;
-  }
-  if (const auto* wsl = FindField(obj, "fullscreenWheelScrollLines")) {
-    if (wsl->is_string()) {
-      s.fullscreen_wheel_scroll_lines = wsl->get_string();
-    } else if (auto v = AsNonNegUint(wsl)) {
-      const std::uint64_t clamped = std::clamp<std::uint64_t>(*v, 1, 100);
-      s.fullscreen_wheel_scroll_lines = std::to_string(clamped);
-    }
+    AssignNonNeg(cm.inlineBudget, s.codemode.inline_budget);
   }
 }
 
-Settings ProjectSettingsFromJson(const glz::generic& obj) {
+void ProjectNetworkAndFullscreenWire(const settings_wire::SettingsWire& w,
+                                     Settings& s) {
+  if (w.sessionDir.has_value() && !w.sessionDir->empty()) {
+    s.session_dir = ExpandTilde(*w.sessionDir);
+  }
+  if (w.httpProxy.has_value()) {
+    s.http_proxy = w.httpProxy;
+  }
+  if (w.httpIdleTimeoutMs.has_value()) {
+    std::visit(
+        [&s](const auto& v) {
+          using T = std::decay_t<decltype(v)>;
+          if constexpr (std::is_same_v<T, double>) {
+            if (auto ms = AsNonNegUint(v)) {
+              s.http_idle_timeout_ms = ms;
+            }
+          } else if constexpr (std::is_same_v<T, std::string>) {
+            if (v == "disabled") {
+              s.http_idle_timeout_ms = 0;
+            }
+          } else {
+            static_assert(kAlwaysFalse<T>,
+                          "unhandled httpIdleTimeoutMs alternative");
+          }
+        },
+        *w.httpIdleTimeoutMs);
+  }
+  if (w.cacheWarming.has_value()) {
+    s.cache_warming = *w.cacheWarming;
+  }
+  if (w.tuiMode.has_value() &&
+      (*w.tuiMode == "regular" || *w.tuiMode == "fullscreen")) {
+    s.tui_mode = *w.tuiMode;
+  }
+  if (w.fullscreenExitOutput.has_value()) {
+    s.fullscreen_exit_output = *w.fullscreenExitOutput;
+  }
+  if (w.fullscreenScrollbar.has_value()) {
+    s.fullscreen_scrollbar = *w.fullscreenScrollbar;
+  }
+  if (w.fullscreenCopyOnSelect.has_value()) {
+    s.fullscreen_copy_on_select = *w.fullscreenCopyOnSelect;
+  }
+  if (w.fullscreenWheelScrollLines.has_value()) {
+    std::visit(
+        [&s](const auto& v) {
+          using T = std::decay_t<decltype(v)>;
+          if constexpr (std::is_same_v<T, double>) {
+            if (auto lines = AsNonNegUint(v)) {
+              const std::uint64_t clamped =
+                  std::clamp<std::uint64_t>(*lines, 1, 100);
+              s.fullscreen_wheel_scroll_lines = std::to_string(clamped);
+            }
+          } else if constexpr (std::is_same_v<T, std::string>) {
+            s.fullscreen_wheel_scroll_lines = v;
+          } else {
+            static_assert(kAlwaysFalse<T>,
+                          "unhandled fullscreenWheelScrollLines alternative");
+          }
+        },
+        *w.fullscreenWheelScrollLines);
+  }
+}
+
+Settings ProjectSettingsFromWire(const settings_wire::SettingsWire& w) {
   Settings s;
-  if (!obj.is_object()) {
-    return s;
-  }
-  ProjectModelAndQueueSettings(obj, s);
-  ProjectCompactionSettings(obj, s);
-  ProjectRetrySettings(obj, s);
-  ProjectResourceAndShellSettings(obj, s);
-  ProjectTerminalAndImageSettings(obj, s);
-  ProjectUiSettings(obj, s);
-  ProjectNetworkAndFullscreenSettings(obj, s);
+  ProjectModelAndQueueWire(w, s);
+  ProjectCompactionWire(w, s);
+  ProjectRetryWire(w, s);
+  ProjectResourceAndShellWire(w, s);
+  ProjectTerminalAndImageWire(w, s);
+  ProjectUiWire(w, s);
+  ProjectNetworkAndFullscreenWire(w, s);
   return s;
+}
+
+Settings ProjectSettingsFromJson(
+    const glz::generic& obj, const std::string& path = {},
+    std::string_view scope_label = {},
+    std::vector<ResourceDiagnostic>* diagnostics = nullptr) {
+  return ProjectSettingsFromWire(
+      DecodeSettingsWire(obj, path, scope_label, diagnostics));
 }
 
 glz::generic LoadRawSettingsFile(const std::string& path,
@@ -567,7 +728,7 @@ glz::generic LoadRawSettingsFile(const std::string& path,
     });
     return glz::generic::object_t{};
   }
-  MigrateRawSettingsObject(parsed);
+  TriageTopLevelKeys(parsed, path, scope_label, diagnostics);
   loaded_out = true;
   return parsed;
 }
@@ -657,13 +818,15 @@ LoadedSettings LoadSettings(std::string_view cwd, std::string_view agent_dir,
       out.user_path.empty() ? glz::generic{glz::generic::object_t{}}
                             : LoadRawSettingsFile(out.user_path, "user",
                                                   out.diagnostics, user_loaded);
-  out.user = ProjectSettingsFromJson(user_json);
+  out.user = ProjectSettingsFromJson(user_json, out.user_path, "user",
+                                     &out.diagnostics);
 
   glz::generic project_json = glz::generic::object_t{};
   if (project_trusted) {
     project_json = LoadRawSettingsFile(out.project_path, "project",
                                        out.diagnostics, out.project_loaded);
-    out.project = ProjectSettingsFromJson(project_json);
+    out.project = ProjectSettingsFromJson(project_json, out.project_path,
+                                          "project", &out.diagnostics);
   }
 
   const glz::generic merged_json =
@@ -681,17 +844,17 @@ std::optional<std::string> ReadPreTrustSessionDir(std::string_view cwd,
   if (!cwd.empty()) {
     const glz::generic project_json = LoadRawSettingsFile(
         ProjectSettingsPath(cwd), "project", ignored, loaded);
-    if (auto dir = AsString(FindField(project_json, "sessionDir"));
-        dir.has_value() && !dir->empty()) {
-      return ExpandTilde(*dir);
+    if (auto s = ProjectSettingsFromJson(project_json);
+        s.session_dir.has_value() && !s.session_dir->empty()) {
+      return s.session_dir;
     }
   }
   if (!agent_dir.empty()) {
     const glz::generic user_json = LoadRawSettingsFile(
         UserSettingsPath(agent_dir), "user", ignored, loaded);
-    if (auto dir = AsString(FindField(user_json, "sessionDir"));
-        dir.has_value() && !dir->empty()) {
-      return ExpandTilde(*dir);
+    if (auto s = ProjectSettingsFromJson(user_json);
+        s.session_dir.has_value() && !s.session_dir->empty()) {
+      return s.session_dir;
     }
   }
   return std::nullopt;

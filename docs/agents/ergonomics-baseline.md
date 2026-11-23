@@ -55,19 +55,16 @@ Overall: **4/4 (100%) success, 0 human navigation or rescue**.
 
 ## Recorded Ergonomics Debt
 
-Low-priority backlog items deferred from the initial remediation:
+Low-priority backlog items tracked against the baseline (refreshed 2026-11-23):
 
-1. **Second-tier large files:** `src/session/SessionCoordinator.cpp` (1,901
-   LOC), `src/tools/CodemodeSandbox.cpp` (1,739 LOC), `src/tools/McpOAuth.cpp`
-   (1,681 LOC), and `src/ai/MagpieGateway.cpp` (1,610 LOC).
-2. **Settings docs & tests:** Add a `### settings.json` field reference in
-   [`README.md`](../../README.md) and direct unit tests for `UpdateUserSettings`
-   in `tests/config/ConfigModuleTest.cpp`.
-3. **Targeted `check.sh` relink optimization:** Explore `--target pike_tests` /
+1. **Completed decompositions (cleared):** `SessionCoordinator.cpp` (1,901 → 947 LOC), `CodemodeSandbox.cpp` (1,739 → 527 LOC), `McpOAuth.cpp` (1,681 → 704 LOC), and `MagpieGateway.cpp` (split into `MagpieGateway.cpp`, `MagpieCatalog.cpp`, `MagpieRequestEncoding.cpp`). Largest remaining `.cpp` file is `src/tools/BuiltinSearchTools.cpp` (`1,410` LOC); **0 files exceed 1,500 LOC**.
+2. **Completed settings schema governance (cleared):** Pinned `pi v1.6.0` `Spec Snapshot` + `Parity Manifest` (`spec/pi/`), declarative `SettingsWire`, [`docs/settings.md`](../settings.md) mechanical coverage check (`scripts/check_pi_parity.py`), and direct `UpdateUserSettings` unit tests in `tests/config/ConfigModuleTest.cpp` ([ADR-0013](../adr/0013-pi-schema-snapshot-and-parity-manifest.md)).
+3. **Next parity slices:** Extend `Spec Snapshot` + `Parity Manifest` + `Wire Struct` governance to `keybindings.schema.json`, `theme.schema.json`, `--mode json`/`rpc`, and JSONL v3.
+4. **Targeted `check.sh` relink optimization:** Explore `--target pike_tests` /
    `--checks-only` modes when relinking `pike` is unnecessary for unit-only
    tests (note: E2E tests depend on the `pike` binary via
    `add_dependencies(pike_tests pike ...)`).
-4. **Second agent family benchmark run:** Run the fixed 4-task benchmark with a
+5. **Second agent family benchmark run:** Run the fixed 4-task benchmark with a
    second agent family per [`agentic-ergonomics.md`](./agentic-ergonomics.md)
    ("at least two agent families when available").
 

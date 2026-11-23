@@ -5,7 +5,7 @@ Pike is a single-threaded C++23 coding-agent runtime designed for [Agentic Ergon
 ## References
 
 - **Domain:** Before changing domain terms, read [GLOSSARY.md](./GLOSSARY.md), the vocabulary authority. Keep implementation details out of the glossary.
-- **Architecture:** Before changing a boundary, read the relevant [ADRs](./docs/adr/). For `pi` parity boundaries, read [ADR-0008](./docs/adr/0008-pi-external-parity-and-runtime-boundaries.md); for model gateway changes, read [ADR-0011](./docs/adr/0011-local-model-gateway-contract.md); for the sequenced migration plan, read [pi-alignment-roadmap.md](./docs/pi-alignment-roadmap.md).
+- **Architecture:** Before changing a boundary, read the relevant [ADRs](./docs/adr/). For `pi` parity boundaries, read [ADR-0008](./docs/adr/0008-pi-external-parity-and-runtime-boundaries.md) and [ADR-0013](./docs/adr/0013-pi-schema-snapshot-and-parity-manifest.md); for model gateway changes, read [ADR-0011](./docs/adr/0011-local-model-gateway-contract.md); for the sequenced migration plan, read [pi-alignment-roadmap.md](./docs/pi-alignment-roadmap.md).
 - **Module boundaries:** For the human-readable layer map and the protocol rules the build cannot express, read [module-dependencies.md](./docs/module-dependencies.md).
 - **Spec:** For active `pi`-alignment tracking, read GitHub issue #21 (`gh issue view 21`) and child phase issues #22–#28; clean-slate spec #16 and tracer-bullet tickets #1–#15 are historical.
 - **Issues:** For tracker operations, read [issue-tracker.md](./docs/agents/issue-tracker.md); for triage, also read [triage-labels.md](./docs/agents/triage-labels.md).

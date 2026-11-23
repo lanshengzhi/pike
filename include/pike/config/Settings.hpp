@@ -112,8 +112,9 @@ struct CodemodeSettings {
   bool operator==(const CodemodeSettings&) const = default;
 };
 
-// pi-compatible camelCase settings.json model (ADR-0008). Unknown JSON keys are
-// tolerated without failing and preserved in the merged JSON representation.
+// pi-compatible camelCase settings.json model (ADR-0008, ADR-0013). Valid
+// pi-only excluded keys are ignored without warning; unknown keys outside the
+// pinned pi schema emit a ResourceDiagnostic warning without failing load.
 struct Settings {
   std::optional<std::string> default_provider{};
   std::optional<std::string> default_model{};
@@ -183,7 +184,8 @@ struct LoadedSettings {
 //   - global-only keys (`defaultProjectTrust`, `cacheWarming`, `deviceId`) are
 //     never overridden by project settings
 //   - `defaultTools` modifier lists (`+name`/`-name`) append to inherited lists
-//   - unknown keys are tolerated cleanly without error
+//   - valid pi-only excluded keys are ignored cleanly without diagnostics
+//   - unknown keys outside the pinned pi schema emit a warning diagnostic
 //   - malformed files produce a ResourceDiagnostic error rather than aborting
 [[nodiscard]] LoadedSettings LoadSettings(std::string_view cwd,
                                           std::string_view agent_dir,

@@ -14,6 +14,14 @@ _Avoid_: CI pipeline, parity gate, test suite
 The degree to which a repository lets a coding agent with only general engineering priors and the repository's public docs and tools discover its contracts, make a local and controlled change, run targeted deterministic checks, and act on structured feedback within bounded time and context, without human navigation, translation, or rescue.
 _Avoid_: agent-friendly, LLM-friendly, developer experience
 
+**Spec Snapshot**:
+A read-only copy of an upstream `pi` contract artifact pinned to an explicit release tag and commit in this repository so parity checks run offline and deterministically.
+_Avoid_: vendored copy, reference dump, local checkout link
+
+**Parity Manifest**:
+An exhaustive partition of a Spec Snapshot into `supported`, `excluded`, and `deferred` entries that makes Pike's functional subset boundary explicit and fails closed on unclassified upstream changes.
+_Avoid_: allowlist, feature matrix, skip list
+
 **Headless Core**:
 The conversation, tool orchestration, and session-state capability independent of any user interface or terminal presentation.
 _Avoid_: UI-driven runtime, mixed controller-view engine, owner facade
@@ -121,8 +129,8 @@ The visibility policy governing whether a registered tool is declared directly t
 _Avoid_: Tool filter, MCP visibility
 
 **Wire Struct**:
-The single declarative source of a built-in tool's argument surface, from which both the accepted keys and the published Tool Schema derive; a key may parse without being published, so acceptance can be a strict superset of advertisement for legacy compatibility, never the reverse.
-_Avoid_: Hand-synced schema literal, argument DTO
+The single declarative source of an external boundary contract (such as a built-in tool's arguments, a configuration file, a machine protocol frame, or a session record), from which parsing, serialization, and schema or parity verification derive without code generation.
+_Avoid_: Hand-synced schema literal, argument DTO, dynamic JSON bag
 
 **MCP Peer**:
 The client half of one MCP server conversation — request identity, response matching, the initialize-then-discover sequence, and the handling of messages that break the protocol — written once and shared by every MCP transport.

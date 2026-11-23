@@ -122,12 +122,13 @@ TEST_CASE(
 
 TEST_CASE(
     "Config Settings: merges user and trusted project camelCase settings.json "
-    "with unknown-key tolerance and global-only enforcement") {
+    "with pi parity key triage and global-only enforcement") {
   TempDir tmp;
   const std::string agent_dir = tmp.Path() + "/agent";
   const std::string project_dir = tmp.Path() + "/project";
 
   WriteFile(agent_dir + "/settings.json", R"({
+    "$schema": "https://pi.dev/schemas/settings.schema.json",
     "defaultModel": "claude-sonnet",
     "defaultThinkingLevel": "medium",
     "defaultProjectTrust": "never",
@@ -144,7 +145,9 @@ TEST_CASE(
       "baseDelayMs": 500
     },
     "defaultTools": ["read", "bash", "edit", "write"],
-    "unknownFutureKey": {"nested": [1, 2, 3]}
+    "extensions": ["./my-ext.ts"],
+    "packages": ["npm:demo"],
+    "enableAnalytics": true
   })");
 
   WriteFile(project_dir + "/.pike/settings.json", R"({
@@ -156,7 +159,7 @@ TEST_CASE(
       "reserveTokens": 8000
     },
     "defaultTools": ["+codemode", "-write"],
-    "anotherUnknownKey": true
+    "warnings": {"anthropicExtraUsage": false}
   })");
 
   ScopedEnv home_env{"HOME", tmp.Path()};
@@ -208,6 +211,73 @@ TEST_CASE(
     CHECK(session_dir == std::optional<std::string>{"/tmp/project-sessions"});
   }
 
+  SUBCASE(
+      "three-state key triage warns on typos, silently ignores excluded pi "
+      "keys, and rejects legacy migration aliases") {
+    WriteFile(agent_dir + "/settings.json", R"({
+      "defaultModel": "claude-sonnet",
+      "queueMode": "all",
+      "websockets": true,
+      "defaultModle": "typo-value",
+      "unknownFutureKey": {"nested": [1, 2, 3]}
+    })");
+    const auto loaded =
+        pike::config::LoadSettings(project_dir, agent_dir, false);
+    CHECK(loaded.merged.default_model ==
+          std::optional<std::string>{"claude-sonnet"});
+    // Deprecated pi aliases (queueMode, websockets) are excluded with zero
+    // migration debt — defaults remain untouched and no warning is emitted.
+    CHECK(loaded.merged.steering_mode ==
+          pike::config::QueueDeliveryMode::kOneAtATime);
+    CHECK(loaded.merged.transport == "auto");
+    // Truly unknown keys emit high-SNR warnings without aborting load.
+    REQUIRE(loaded.diagnostics.size() == 2);
+    CHECK(loaded.diagnostics[0].severity ==
+          pike::config::DiagnosticSeverity::kWarning);
+    CHECK(loaded.diagnostics[0].scope == "settings");
+    CHECK(loaded.diagnostics[0].message.find("defaultModle") !=
+          std::string::npos);
+    CHECK(loaded.diagnostics[1].severity ==
+          pike::config::DiagnosticSeverity::kWarning);
+    CHECK(loaded.diagnostics[1].message.find("unknownFutureKey") !=
+          std::string::npos);
+  }
+
+  SUBCASE(
+      "polymorphic union fields decode cleanly and invalid field types "
+      "isolate with warnings") {
+    WriteFile(agent_dir + "/settings.json", R"({
+      "defaultModel": "gpt-5",
+      "quietStartup": "header",
+      "httpIdleTimeoutMs": "disabled",
+      "fullscreenWheelScrollLines": 250,
+      "terminal": {
+        "hyperlinks": true,
+        "images": false,
+        "trueColor": "auto"
+      },
+      "editorPaddingX": "not-a-number"
+    })");
+    const auto loaded =
+        pike::config::LoadSettings(project_dir, agent_dir, false);
+    CHECK(loaded.merged.default_model == std::optional<std::string>{"gpt-5"});
+    CHECK(loaded.merged.quiet_startup == "header");
+    CHECK(loaded.merged.http_idle_timeout_ms ==
+          std::optional<std::uint64_t>{0});
+    CHECK(loaded.merged.fullscreen_wheel_scroll_lines == "100");
+    CHECK(loaded.merged.terminal.hyperlinks ==
+          std::optional<std::string>{"true"});
+    CHECK(loaded.merged.terminal.images == std::optional<std::string>{"false"});
+    CHECK(loaded.merged.terminal.true_color ==
+          std::optional<std::string>{"auto"});
+    CHECK(loaded.merged.editor_padding_x == 0);
+    REQUIRE(loaded.diagnostics.size() == 1);
+    CHECK(loaded.diagnostics[0].severity ==
+          pike::config::DiagnosticSeverity::kWarning);
+    CHECK(loaded.diagnostics[0].message.find("editorPaddingX") !=
+          std::string::npos);
+  }
+
   SUBCASE("malformed settings.json emits diagnostic without failing") {
     WriteFile(agent_dir + "/settings.json", "{ broken json");
     const auto loaded =
@@ -217,6 +287,78 @@ TEST_CASE(
           pike::config::DiagnosticSeverity::kError);
     CHECK(loaded.diagnostics[0].scope == "settings");
   }
+}
+
+TEST_CASE(
+    "Config UpdateUserSettings: creates, patches, and preserves untouched "
+    "user, excluded pi, and unknown keys") {
+  TempDir tmp;
+  const std::string agent_dir = tmp.Path() + "/agent";
+  const std::string project_dir = tmp.Path() + "/project";
+
+  // Empty agent_dir is rejected with kInvalidArgument.
+  const auto bad = pike::config::UpdateUserSettings("", {});
+  CHECK_FALSE(bad.has_value());
+  CHECK(bad.error().code == pike::ErrorCode::kInvalidArgument);
+
+  // Seed existing user settings with supported, excluded pi, and unknown keys.
+  WriteFile(agent_dir + "/settings.json", R"({
+    "defaultModel": "claude-sonnet",
+    "compaction": {"reserveTokens": 12000},
+    "extensions": ["./ext.ts"],
+    "customUserNote": "keep-me"
+  })");
+
+  pike::config::UserSettingsPatch patch;
+  patch.theme = "dark";
+  patch.default_thinking_level = "high";
+  patch.tui_mode = "regular";
+  patch.hide_thinking_block = true;
+  patch.steering_mode = pike::config::QueueDeliveryMode::kAll;
+  patch.follow_up_mode = pike::config::QueueDeliveryMode::kAll;
+  patch.auto_compaction_enabled = false;
+  patch.auto_retry_enabled = false;
+  patch.show_images = false;
+  patch.clear_on_shrink = true;
+  patch.show_hardware_cursor = true;
+  patch.enabled_models = std::vector<std::string>{"anthropic/*", "openai/*"};
+
+  const auto st = pike::config::UpdateUserSettings(agent_dir, patch);
+  REQUIRE(st.has_value());
+
+  const auto loaded = pike::config::LoadSettings(project_dir, agent_dir, false);
+  CHECK(loaded.merged.default_model ==
+        std::optional<std::string>{"claude-sonnet"});
+  CHECK(loaded.merged.theme == std::optional<std::string>{"dark"});
+  CHECK(loaded.merged.default_thinking_level ==
+        std::optional<std::string>{"high"});
+  CHECK(loaded.merged.tui_mode == "regular");
+  CHECK(loaded.merged.hide_thinking_block);
+  CHECK(loaded.merged.steering_mode == pike::config::QueueDeliveryMode::kAll);
+  CHECK(loaded.merged.follow_up_mode == pike::config::QueueDeliveryMode::kAll);
+  CHECK_FALSE(loaded.merged.compaction.enabled);
+  CHECK(loaded.merged.compaction.reserve_tokens == 12000);
+  CHECK_FALSE(loaded.merged.retry.enabled);
+  CHECK_FALSE(loaded.merged.terminal.show_images);
+  CHECK(loaded.merged.terminal.clear_on_shrink);
+  CHECK(loaded.merged.show_hardware_cursor == std::optional<bool>{true});
+  CHECK(loaded.merged.enabled_models ==
+        std::vector<std::string>{"anthropic/*", "openai/*"});
+  // Excluded `extensions` produces no warning; preserved `customUserNote`
+  // remains on disk and surfaces cleanly as the lone warning.
+  REQUIRE(loaded.diagnostics.size() == 1);
+  CHECK(loaded.diagnostics[0].message.find("customUserNote") !=
+        std::string::npos);
+
+  // Verify raw file preserved `extensions` and `customUserNote`.
+  std::FILE* f = std::fopen((agent_dir + "/settings.json").c_str(), "rb");
+  REQUIRE(f != nullptr);
+  std::string raw(4096, '\0');
+  const std::size_t n = std::fread(raw.data(), 1, raw.size(), f);
+  REQUIRE(std::fclose(f) == 0);
+  raw.resize(n);
+  CHECK(raw.find("\"extensions\"") != std::string::npos);
+  CHECK(raw.find("\"customUserNote\"") != std::string::npos);
 }
 
 TEST_CASE(
