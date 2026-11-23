@@ -103,6 +103,10 @@ std::vector<std::string> TranscriptView::Render(
       .hyperlinks = options.caps.hyperlinks,
   };
   std::vector<std::string> lines;
+  if (!startup_header_lines_.empty()) {
+    lines.insert(lines.end(), startup_header_lines_.begin(),
+                 startup_header_lines_.end());
+  }
   for (const pike::session::ReadRecord* rec :
        pike::session::ActiveLineageRecords(base)) {
     const std::string& id = rec->id;

@@ -636,14 +636,32 @@ TEST_CASE(
       PtyProcess::Spawn({}, TuiEnv(config, workspace.Path()), workspace.Path());
   REQUIRE(process.has_value());
 
-  // Startup prompts interactively on TTY when untrusted .pike resources exist.
+  // Startup opens the in-TUI Project Trust selector when untrusted .pike
+  // resources exist (without blocking pre-TUI stdin).
+  REQUIRE(process->WaitFor("Project trust", 5000));
   REQUIRE(process->WaitFor("Trust this project?", 5000));
-  CHECK(process->Write("1\r"));
-  REQUIRE(process->WaitFor("type a prompt", 5000));
+  REQUIRE(process->WaitFor("Current session: untrusted", 5000));
+  const std::string modal_plain = pike::tui::StripAnsi(process->output());
+  CHECK(process->output().find(kEnterAltScreen) != std::string::npos);
+  CHECK(modal_plain.find("↑↓ navigate  enter save  esc cancel") !=
+        std::string::npos);
 
-  // /trust with no args opens the selector overlay showing "(trusted)".
+  // Confirm default option ("Trust (save to trust.json)") inside the TUI.
+  CHECK(process->Write("\r"));
+  REQUIRE(process->WaitFor("reloaded resources (trust=trusted", 5000));
+  REQUIRE(process->WaitFor("medium", 5000));
+
+  const std::string after_trust_plain = pike::tui::StripAnsi(process->output());
+  CHECK(after_trust_plain.find("pike v") != std::string::npos);
+  CHECK(after_trust_plain.find("type a prompt") != std::string::npos);
+
+  // /trust with no args reopens the selector showing saved decision and ✓.
+  const std::size_t before_reopen = process->output().size();
   CHECK(process->Write("/trust\r"));
-  CHECK(process->WaitFor("Project trust (trusted)", 5000));
+  CHECK(process->WaitFor("Saved decision: trusted", 5000));
+  CHECK(process->WaitFor("Current session: trusted", 5000));
+  CHECK(pike::tui::StripAnsi(process->output().substr(before_reopen))
+            .find("✓ ") != std::string::npos);
   CHECK(process->Write("\x1b"));
 
   CHECK(process->Write("\x04"));

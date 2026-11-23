@@ -1,7 +1,9 @@
 #include "OverlayController.hpp"
 
 #include "PromptEditor.hpp"
+#include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
+#include "pike/config/ProjectTrust.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -25,6 +27,146 @@ std::string ToLowerAscii(std::string_view text) {
 
 int CompletionVisibleRows(int terminal_rows, int editor_lines) {
   return std::clamp(terminal_rows - 4 - editor_lines, 1, 6);
+}
+
+std::string WrapModalRow(std::string_view content, const Theme& theme,
+                         int inner_w) {
+  const std::string fitted =
+      PadToWidth(TruncateToWidth(content, inner_w), inner_w);
+  return theme.Fg(ThemeToken::kBorderAccent, "│ ") + fitted +
+         theme.Fg(ThemeToken::kBorderAccent, " │");
+}
+
+struct TrustOverlayMeta {
+  std::string trust_path{};
+  std::optional<std::string> parent_path{};
+  std::optional<pike::config::ProjectTrustEntry> saved_entry{};
+  std::string saved_decision_text{"none"};
+};
+
+TrustOverlayMeta ResolveTrustOverlayMeta(
+    const pike::session::ReadModelBase& base) {
+  TrustOverlayMeta meta;
+  const std::vector<pike::config::ProjectTrustOption> trust_opts =
+      pike::config::GetProjectTrustOptions(base.cwd,
+                                           /*include_session_only=*/false);
+  if (!trust_opts.empty() && trust_opts.front().saved_path.has_value()) {
+    meta.trust_path = *trust_opts.front().saved_path;
+  }
+  meta.parent_path = pike::config::GetProjectTrustParentPath(base.cwd);
+  std::optional<std::string> entry_error;
+  if (!base.resources.agent_dir.empty()) {
+    const pike::config::ProjectTrustStore store{base.resources.agent_dir};
+    auto entry_res = store.GetEntry(base.cwd);
+    if (!entry_res.has_value()) {
+      entry_error = SanitizeUntrustedOneLine(entry_res.error().message);
+    } else if (entry_res->has_value()) {
+      meta.saved_entry = *entry_res;
+    }
+  }
+  if (entry_error.has_value()) {
+    meta.saved_decision_text = "unavailable (" + *entry_error + ")";
+  } else if (meta.saved_entry.has_value()) {
+    const std::string label =
+        meta.saved_entry->decision ? "trusted" : "untrusted";
+    const std::string safe_path =
+        SanitizeUntrustedOneLine(meta.saved_entry->path);
+    if (!meta.trust_path.empty() && meta.saved_entry->path != meta.trust_path) {
+      meta.saved_decision_text = label + " (inherited from " + safe_path + ")";
+    } else {
+      meta.saved_decision_text = label + " (" + safe_path + ")";
+    }
+  }
+  return meta;
+}
+
+bool IsSavedTrustOption(const SelectorItem& item,
+                        const TrustOverlayMeta& meta) {
+  if (!meta.saved_entry.has_value()) {
+    return false;
+  }
+  if (item.value == "trust") {
+    return meta.saved_entry->decision && !meta.trust_path.empty() &&
+           meta.saved_entry->path == meta.trust_path;
+  }
+  if (item.value == "parent") {
+    return meta.saved_entry->decision && meta.parent_path.has_value() &&
+           meta.saved_entry->path == *meta.parent_path;
+  }
+  if (item.value == "untrust") {
+    return !meta.saved_entry->decision && !meta.trust_path.empty() &&
+           meta.saved_entry->path == meta.trust_path;
+  }
+  return false;
+}
+
+void AppendTrustOverlayBody(std::vector<std::string>& lines,
+                            const pike::session::ReadModelBase& base,
+                            const std::vector<SelectorItem>& items,
+                            std::size_t& selector_index, const Theme& theme,
+                            int inner_w, int max_h) {
+  const TrustOverlayMeta meta = ResolveTrustOverlayMeta(base);
+  const int avail_rows = std::max(1, max_h - 4);
+  const bool include_spacers = avail_rows >= static_cast<int>(items.size()) + 7;
+
+  lines.push_back(WrapModalRow(
+      theme.Fg(ThemeToken::kMuted, SanitizeUntrustedOneLine(base.cwd)), theme,
+      inner_w));
+  if (include_spacers) {
+    lines.push_back(WrapModalRow("", theme, inner_w));
+  }
+  lines.push_back(
+      WrapModalRow(theme.Fg(ThemeToken::kMuted,
+                            "Saved decision: " + meta.saved_decision_text),
+                   theme, inner_w));
+  lines.push_back(WrapModalRow(
+      theme.Fg(ThemeToken::kMuted,
+               std::string{"Current session: "} +
+                   (base.resources.project_trusted ? "trusted" : "untrusted")),
+      theme, inner_w));
+  if (include_spacers) {
+    lines.push_back(WrapModalRow("", theme, inner_w));
+  }
+  lines.push_back(WrapModalRow(
+      theme.Fg(ThemeToken::kText, "Trust this project?"), theme, inner_w));
+
+  const int list_rows = std::max(1, avail_rows - (include_spacers ? 7 : 4));
+  if (items.empty()) {
+    lines.push_back(WrapModalRow(theme.Dim("(none)"), theme, inner_w));
+  } else {
+    const int count = static_cast<int>(items.size());
+    selector_index =
+        std::min(selector_index, static_cast<std::size_t>(count - 1));
+    const int start =
+        count > list_rows
+            ? std::clamp(static_cast<int>(selector_index) - list_rows / 2, 0,
+                         count - list_rows)
+            : 0;
+    for (int i = start; i < std::min(count, start + list_rows); ++i) {
+      const SelectorItem& item = items[static_cast<std::size_t>(i)];
+      const bool sel = static_cast<std::size_t>(i) == selector_index;
+      const bool current = IsSavedTrustOption(item, meta);
+      const std::string prefix =
+          sel ? theme.Fg(ThemeToken::kAccent, "→ ") : std::string{"  "};
+      const std::string marker =
+          current ? theme.Fg(ThemeToken::kAccent, "✓ ") : std::string{"  "};
+      const std::string label = sel ? theme.Fg(ThemeToken::kAccent, item.label)
+                                    : theme.Fg(ThemeToken::kText, item.label);
+      lines.push_back(WrapModalRow(prefix + marker + label, theme, inner_w));
+    }
+  }
+  if (include_spacers) {
+    lines.push_back(WrapModalRow("", theme, inner_w));
+  }
+}
+
+std::string FormatTrustOverlayHint(const Theme& theme) {
+  return theme.Fg(ThemeToken::kDim, "↑↓") +
+         theme.Fg(ThemeToken::kMuted, " navigate  ") +
+         theme.Fg(ThemeToken::kDim, "enter") +
+         theme.Fg(ThemeToken::kMuted, " save  ") +
+         theme.Fg(ThemeToken::kDim, "esc") +
+         theme.Fg(ThemeToken::kMuted, " cancel");
 }
 
 }  // namespace
@@ -115,11 +257,9 @@ std::pair<std::string, std::string> OverlayController::OverlayHeaderMeta(
     case OverlayKind::kFork:
       return {"Fork from message", "up/down, Enter, Esc"};
     case OverlayKind::kTrust:
-      return {"Project trust (" +
-                  std::string{base.resources.project_trusted ? "trusted"
-                                                             : "untrusted"} +
-                  ")",
-              "up/down, Enter, Esc"};
+      // BuildModalOverlay renders the styled footer hint via
+      // FormatTrustOverlayHint(theme).
+      return {"Project trust", ""};
     case OverlayKind::kMcp:
       return {"MCP servers", "Enter toggle, r reconnect, e exposure, Esc"};
     case OverlayKind::kHotkeys:
@@ -206,10 +346,7 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
     return theme.Fg(ThemeToken::kBorderAccent, s);
   };
   auto wrap_row = [&](std::string_view content) {
-    const std::string fitted =
-        PadToWidth(TruncateToWidth(content, inner_w), inner_w);
-    return theme.Fg(ThemeToken::kBorderAccent, "│ ") + fitted +
-           theme.Fg(ThemeToken::kBorderAccent, " │");
+    return WrapModalRow(content, theme, inner_w);
   };
 
   std::vector<std::string> lines;
@@ -224,6 +361,9 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
 
   if (kind_ == OverlayKind::kTreeLabelInput) {
     lines.push_back(wrap_row(theme.Dim("Target: " + label_target_id_)));
+  } else if (kind_ == OverlayKind::kTrust) {
+    AppendTrustOverlayBody(lines, base, selector_items_, selector_index_, theme,
+                           inner_w, max_h);
   } else if (kind_ == OverlayKind::kHotkeys) {
     const int body_rows = std::max(1, max_h - 4);
     const int total = static_cast<int>(hotkey_lines_.size());
@@ -237,7 +377,9 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
     AppendSelectorBody(lines, theme, inner_w, max_h);
   }
 
-  lines.push_back(wrap_row(theme.Dim(hint)));
+  lines.push_back(wrap_row(kind_ == OverlayKind::kTrust
+                               ? FormatTrustOverlayHint(theme)
+                               : theme.Dim(hint)));
   lines.push_back(border_line("└", "┘"));
 
   return OverlaySpec{
@@ -578,6 +720,19 @@ bool OverlayController::HandleKey(const InputEvent& event,
   }
   if (kind_ == OverlayKind::kMcp && HandleMcpKey(event, base, visible, host)) {
     return true;
+  }
+  if (kind_ == OverlayKind::kTrust && event.key == Key::kText && !event.ctrl &&
+      !event.alt && !visible.empty()) {
+    if (event.text == "k") {
+      selector_index_ = (selector_index_ + visible.size() - 1) % visible.size();
+      host.OnRequestRender();
+      return true;
+    }
+    if (event.text == "j") {
+      selector_index_ = (selector_index_ + 1) % visible.size();
+      host.OnRequestRender();
+      return true;
+    }
   }
 
   if (kind_ == OverlayKind::kModel || kind_ == OverlayKind::kSession) {
