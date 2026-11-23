@@ -81,6 +81,8 @@ enum class Key : std::uint8_t {
   // Kitty keyboard protocol query reply (`\x1b[?<flags>u`, raw sequence in
   // `text`).
   kTerminalKeyboardProtocol,
+  // Bracketed paste payload (`\x1b[200~` .. `\x1b[201~`, raw bytes in `text`).
+  kPaste,
 };
 
 enum class MouseEventKind : std::uint8_t {
@@ -103,7 +105,8 @@ struct MouseEvent {
 
 struct InputEvent {
   Key key{Key::kText};
-  std::string text{};  // UTF-8 text for kText / kModifiedChar, or raw reply.
+  std::string text{};  // UTF-8 text for kText / kModifiedChar, raw paste
+                       // payload for kPaste, or raw reply.
   bool shift{false};
   bool ctrl{false};
   bool alt{false};
@@ -139,7 +142,7 @@ class TerminalInputParser {
                                              bool hold_trailing_esc = false);
 
   [[nodiscard]] bool HasPendingEscape() const noexcept {
-    return pending_ == "\x1b";
+    return !in_paste_ && pending_ == "\x1b";
   }
 
   [[nodiscard]] std::vector<InputEvent> FlushPendingEscape();
@@ -147,6 +150,8 @@ class TerminalInputParser {
  private:
   std::string pending_{};
   bool kitty_protocol_active_{false};
+  bool in_paste_{false};
+  std::string paste_buffer_{};
 };
 
 }  // namespace pike::tui

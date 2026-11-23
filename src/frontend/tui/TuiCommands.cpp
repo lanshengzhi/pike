@@ -32,7 +32,7 @@ void TuiController::DequeuePromptsToEditor() {
     combined += qp.text;
   }
   if (!editor_.empty()) {
-    combined += "\n\n" + editor_.text();
+    combined += "\n\n" + editor_.ExpandedText();
   }
   auto cleared = runtime_.Session().Submit(
       pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
@@ -227,7 +227,7 @@ void TuiController::SubmitPromptLine(const std::string& line,
 }
 
 void TuiController::SubmitEditorPrompt(pike::session::PromptDelivery delivery) {
-  const std::string line = TrimAscii(editor_.text());
+  const std::string line = TrimAscii(editor_.ExpandedText());
   if (line.empty()) return;
   if (line.front() == '/') {
     HandleSlash(line, delivery);

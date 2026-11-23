@@ -791,6 +791,11 @@ void TuiController::HandleEditorKey(const InputEvent& event) {
     AfterEditorEdit();
     return;
   }
+  if (event.key == Key::kPaste) {
+    editor_.InsertPaste(event.text);
+    AfterEditorEdit();
+    return;
+  }
   if (event.key == Key::kText) {
     editor_.InsertText(event.text);
     AfterEditorEdit();
@@ -887,7 +892,7 @@ void TuiController::OpenExternalEditor() {
     return;
   }
 
-  auto edited = host_.EditExternally(editor_cmd, editor_.text());
+  auto edited = host_.EditExternally(editor_cmd, editor_.ExpandedText());
   input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
   if (!edited.has_value()) {
     status_message_ = ResultMessage(edited.error());

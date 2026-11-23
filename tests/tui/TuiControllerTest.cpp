@@ -1326,3 +1326,167 @@ TEST_CASE(
     ctrl.Stop();
   }
 }
+
+TEST_CASE(
+    "TuiController: bracketed paste markers expand on submit, dequeue, and "
+    "external editor") {
+  using namespace std::chrono_literals;
+
+  std::string big_payload;
+  for (int i = 1; i <= 12; ++i) {
+    if (i > 1) big_payload.push_back('\n');
+    big_payload += "item-" + std::to_string(i);
+  }
+  const std::string framed = "\x1b[200~" + big_payload + "\x1b[201~";
+
+  SUBCASE("small paste, external editor, and submit expand markers") {
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
+
+    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+    ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
+    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+    ScopedEnv env_editor{"EDITOR", std::string{"fake-vim"}};
+
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+    if (!runtime.has_value()) {
+      return;
+    }
+
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [](std::string_view) {});
+    renderer.SetSize(100, 24);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.Start();
+
+    // Small multi-line bracketed paste inserts directly without
+    // auto-submitting.
+    const std::size_t initial_records = ctrl.State().records.size();
+    ctrl.HandleInputBytes("\x1b[200~line1\r\nline2\x1b[201~");
+    CHECK(ctrl.EditorText() == "line1\nline2");
+    CHECK(ctrl.State().records.size() == initial_records);
+
+    PressKey(ctrl, Key::kCtrlC);
+    CHECK(ctrl.EditorText().empty());
+
+    // Split paste across arbitrary chunks with surrounding typed text.
+    TypeText(ctrl, "Check:\n");
+    ctrl.HandleInputBytes(std::string_view{framed}.substr(0, 4));
+    ctrl.HandleInputBytes(std::string_view{framed}.substr(4, 20));
+    ctrl.HandleInputBytes(std::string_view{framed}.substr(24));
+    TypeText(ctrl, "\nThanks");
+
+    CHECK(ctrl.EditorText() == "Check:\n[paste #1 +12 lines]\nThanks");
+    CHECK(ctrl.State().records.size() == initial_records);
+
+    // External editor receives expanded text instead of the marker.
+    PressKey(ctrl, Key::kCtrlG);
+    CHECK(host.external_editor_cmd == "fake-vim");
+    CHECK(host.external_editor_initial ==
+          "Check:\n" + big_payload + "\nThanks");
+    CHECK(ctrl.EditorText() == "edited prompt");
+
+    // Clear and paste again, then submit: UserPromptRecord stores full payload.
+    PressKey(ctrl, Key::kCtrlC);
+    TypeText(ctrl, "Submit:\n");
+    ctrl.HandleInputBytes(framed);
+    REQUIRE(ctrl.EditorText() == "Submit:\n[paste #1 +12 lines]");
+    PressKey(ctrl, Key::kEnter);
+    CHECK(ctrl.EditorText().empty());
+
+    std::string recorded_prompt;
+    for (const auto& rec : ctrl.State().records) {
+      if (const auto* up =
+              std::get_if<pike::session::UserPromptRecord>(&rec.record)) {
+        recorded_prompt = up->text;
+      }
+    }
+    CHECK(recorded_prompt == "Submit:\n" + big_payload);
+
+    ctrl.Stop();
+  }
+
+  SUBCASE("Alt+Up dequeue preserves expanded paste draft alongside queued") {
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
+    const std::string sse_dir = dir.Path() + "/sse";
+    std::filesystem::create_directories(sse_dir);
+    const std::string turn0 =
+        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+        "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
+        "\"function\":{\"name\":\"bash\","
+        "\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}]},"
+        "\"finish_reason\":null}]}\n\n"
+        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+        "\"tool_calls\"}]}\n\n"
+        "data: [DONE]\n\n";
+    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+
+    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+    if (!runtime.has_value()) {
+      return;
+    }
+
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [](std::string_view) {});
+    renderer.SetSize(100, 24);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.Start();
+
+    TypeText(ctrl, "initial run");
+    PressKey(ctrl, Key::kEnter);
+    REQUIRE(ctrl.State().status == pike::session::SessionStatus::kRunning);
+
+    TypeText(ctrl, "queued follow-up");
+    PressKey(ctrl, Key::kAltEnter);
+    REQUIRE(ctrl.State().queued_prompts.size() == 1);
+
+    ctrl.HandleInputBytes(framed);
+    REQUIRE(ctrl.EditorText() == "[paste #1 +12 lines]");
+
+    // Alt+Up restores queued prompt alongside expanded editor paste content.
+    PressKey(ctrl, Key::kUp, /*shift_mod=*/false, /*ctrl_mod=*/false,
+             /*alt_mod=*/true);
+    CHECK(ctrl.EditorText() == "queued follow-up\n\n" + big_payload);
+
+    PressKey(ctrl, Key::kEscape);
+    const auto deadline = pike::EventLoop::Now() + 2s;
+    while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
+           pike::EventLoop::Now() < deadline) {
+      const pike::OpId tick = (*runtime)->Loop().CreateOp();
+      (void)(*runtime)->Loop().ScheduleTimerAfter(
+          10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+      (void)(*runtime)->Loop().RunUntil(tick, deadline);
+    }
+    ctrl.Stop();
+  }
+}
