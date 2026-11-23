@@ -391,6 +391,18 @@ UserBashOutputPreview AppendUserBashOutputLines(std::vector<std::string>& out,
   return preview;
 }
 
+void BeginUserBashCard(std::vector<std::string>& out, std::string_view command,
+                       ThemeToken color_tok, const OutputLayout& layout,
+                       const std::string& border, const Theme& theme) {
+  out.push_back(border);
+  const std::string safe_command = SanitizeUntrustedOneLine(command);
+  const std::string header =
+      theme.Fg(color_tok, theme.Bold("$ " + safe_command));
+  for (const std::string& wline : WrapAnsiText(header, layout.content_w)) {
+    out.push_back(layout.left_pad + wline);
+  }
+}
+
 std::vector<std::string> RenderUserBashRecord(
     const pike::session::UserBashRecord& value, int width, const Theme& theme,
     const TranscriptRenderOptions& options) {
@@ -400,14 +412,7 @@ std::vector<std::string> RenderUserBashRecord(
   const std::string border = theme.Fg(color_tok, HorizontalRule(width));
 
   std::vector<std::string> out;
-  out.push_back(border);
-
-  const std::string safe_command = SanitizeUntrustedOneLine(value.command);
-  const std::string header =
-      theme.Fg(color_tok, theme.Bold("$ " + safe_command));
-  for (const std::string& wline : WrapAnsiText(header, layout.content_w)) {
-    out.push_back(layout.left_pad + wline);
-  }
+  BeginUserBashCard(out, value.command, color_tok, layout, border, theme);
 
   const UserBashOutputPreview preview = AppendUserBashOutputLines(
       out, value.output, layout, theme, options.expand_tools);
@@ -494,17 +499,10 @@ std::vector<std::string> RenderLiveUserBash(
   const std::string border = theme.Fg(color_tok, HorizontalRule(width));
 
   std::vector<std::string> out;
-  out.push_back(border);
-
-  const std::string safe_command = SanitizeUntrustedOneLine(bash.command);
-  const std::string header =
-      theme.Fg(color_tok, theme.Bold("$ " + safe_command));
-  for (const std::string& wline : WrapAnsiText(header, layout.content_w)) {
-    out.push_back(layout.left_pad + wline);
-  }
+  BeginUserBashCard(out, bash.command, color_tok, layout, border, theme);
 
   (void)AppendUserBashOutputLines(out, bash.output, layout, theme,
-                                  options.expand_tools);
+                                  /*expand_tools=*/false);
 
   out.emplace_back();
   const std::string frame =

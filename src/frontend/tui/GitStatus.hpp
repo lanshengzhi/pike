@@ -72,12 +72,13 @@ class GitStatusWatcher {
 
  private:
   void ApplyCwd(std::string_view cwd);
+  void ResetWatchAndPendingWork() noexcept;
   void ClearWatches() noexcept;
   void SetupWatches();
   void OnInotifyReadable();
   void ScheduleRefresh();
   void RefreshNow(bool notify_on_change);
-  void SpawnGitFallback(bool notify_on_change);
+  void SpawnGitFallback();
   void UpdateBranch(std::optional<std::string> next_branch,
                     bool notify_on_change);
 

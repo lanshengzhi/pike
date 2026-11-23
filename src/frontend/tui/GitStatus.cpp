@@ -24,6 +24,7 @@ constexpr auto kWatchDebounceDelay = pike::EventLoop::Milliseconds{500};
 constexpr auto kGitFallbackTimeout = std::chrono::seconds{5};
 constexpr std::string_view kRefsHeadsPrefix = "ref: refs/heads/";
 constexpr std::string_view kGitDirPrefix = "gitdir: ";
+constexpr std::string_view kDetachedBranch = "detached";
 
 std::string TrimAsciiCopy(std::string_view text) {
   std::size_t begin = 0;
@@ -181,7 +182,7 @@ GitHeadRead InspectGitHead(const GitPaths& paths) {
     if (branch.empty()) {
       return GitHeadRead{
           .kind = GitHeadReadKind::kResolved,
-          .branch = std::string{"detached"},
+          .branch = std::string{kDetachedBranch},
       };
     }
     return GitHeadRead{
@@ -191,7 +192,7 @@ GitHeadRead InspectGitHead(const GitPaths& paths) {
   }
   return GitHeadRead{
       .kind = GitHeadReadKind::kResolved,
-      .branch = std::string{"detached"},
+      .branch = std::string{kDetachedBranch},
   };
 }
 
@@ -216,6 +217,20 @@ void GitStatusWatcher::Start(std::string_view cwd, ChangeCallback on_change) {
   ApplyCwd(cwd);
 }
 
+void GitStatusWatcher::ResetWatchAndPendingWork() noexcept {
+  ++epoch_;
+  refresh_pending_ = false;
+  if (debounce_timer_.has_value()) {
+    (void)loop_.CancelTimer(*debounce_timer_);
+    debounce_timer_.reset();
+  }
+  if (fallback_proc_op_.has_value()) {
+    (void)proc_driver_.Cancel(*fallback_proc_op_);
+    fallback_proc_op_.reset();
+  }
+  ClearWatches();
+}
+
 void GitStatusWatcher::SetCwd(std::string_view cwd) {
   if (started_ && cwd == cwd_) {
     return;
@@ -224,17 +239,7 @@ void GitStatusWatcher::SetCwd(std::string_view cwd) {
     cwd_ = std::string{cwd};
     return;
   }
-  ++epoch_;
-  refresh_pending_ = false;
-  if (debounce_timer_.has_value()) {
-    (void)loop_.CancelTimer(*debounce_timer_);
-    debounce_timer_.reset();
-  }
-  if (fallback_proc_op_.has_value()) {
-    (void)proc_driver_.Cancel(*fallback_proc_op_);
-    fallback_proc_op_.reset();
-  }
-  ClearWatches();
+  ResetWatchAndPendingWork();
   ApplyCwd(cwd);
 }
 
@@ -242,18 +247,8 @@ void GitStatusWatcher::Stop() noexcept {
   if (alive_) {
     *alive_ = false;
   }
-  ++epoch_;
   started_ = false;
-  refresh_pending_ = false;
-  if (debounce_timer_.has_value()) {
-    (void)loop_.CancelTimer(*debounce_timer_);
-    debounce_timer_.reset();
-  }
-  if (fallback_proc_op_.has_value()) {
-    (void)proc_driver_.Cancel(*fallback_proc_op_);
-    fallback_proc_op_.reset();
-  }
-  ClearWatches();
+  ResetWatchAndPendingWork();
   on_change_ = {};
 }
 
@@ -368,15 +363,12 @@ void GitStatusWatcher::OnInotifyReadable() {
             raw_name, nul != nullptr ? static_cast<std::size_t>(nul - raw_name)
                                      : max_len};
       }
-      if ((ev.mask & IN_Q_OVERFLOW) != 0) {
+      if ((ev.mask & IN_Q_OVERFLOW) != 0 ||
+          (reftable_wd_ >= 0 && ev.wd == reftable_wd_) ||
+          (head_wd_ >= 0 && ev.wd == head_wd_ &&
+           (name.empty() || name == "HEAD" ||
+            (ev.mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) != 0))) {
         should_refresh = true;
-      } else if (reftable_wd_ >= 0 && ev.wd == reftable_wd_) {
-        should_refresh = true;
-      } else if (head_wd_ >= 0 && ev.wd == head_wd_) {
-        if (name.empty() || name == "HEAD" ||
-            (ev.mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) != 0) {
-          should_refresh = true;
-        }
       }
       offset += static_cast<ssize_t>(sizeof(ev) + ev.len);
     }
@@ -387,12 +379,16 @@ void GitStatusWatcher::OnInotifyReadable() {
 }
 
 void GitStatusWatcher::ScheduleRefresh() {
-  if (!started_ || debounce_timer_.has_value()) {
+  if (!started_) {
     return;
   }
   if (fallback_proc_op_.has_value()) {
     refresh_pending_ = true;
     return;
+  }
+  if (debounce_timer_.has_value()) {
+    (void)loop_.CancelTimer(*debounce_timer_);
+    debounce_timer_.reset();
   }
   debounce_timer_ = loop_.ScheduleTimerAfter(
       kWatchDebounceDelay, [this, alive = alive_, expected_epoch = epoch_]() {
@@ -418,10 +414,10 @@ void GitStatusWatcher::RefreshNow(bool notify_on_change) {
     UpdateBranch(std::nullopt, notify_on_change);
     return;
   }
-  SpawnGitFallback(notify_on_change);
+  SpawnGitFallback();
 }
 
-void GitStatusWatcher::SpawnGitFallback(bool notify_on_change) {
+void GitStatusWatcher::SpawnGitFallback() {
   if (!started_ || !git_paths_.has_value()) {
     return;
   }
@@ -440,7 +436,7 @@ void GitStatusWatcher::SpawnGitFallback(bool notify_on_change) {
       {"git", "--no-optional-locks", "symbolic-ref", "--quiet", "--short",
        "HEAD"},
       std::move(cfg), [](pike::ProcDriver::Stream, std::string_view) {},
-      [this, alive = alive_, expected_epoch, notify_on_change](
+      [this, alive = alive_, expected_epoch](
           pike::OpId op, const pike::ProcDriver::Outcome& outcome) {
         if (!*alive || !started_ || expected_epoch != epoch_) {
           return;
@@ -452,13 +448,13 @@ void GitStatusWatcher::SpawnGitFallback(bool notify_on_change) {
         if (outcome.reason == pike::ProcDriver::ExitReason::kExited) {
           if (outcome.exit_code == 0) {
             std::string trimmed = TrimAsciiCopy(outcome.stdout_data);
-            resolved =
-                trimmed.empty() ? std::string{"detached"} : std::move(trimmed);
+            resolved = trimmed.empty() ? std::string{kDetachedBranch}
+                                       : std::move(trimmed);
           } else {
-            resolved = std::string{"detached"};
+            resolved = std::string{kDetachedBranch};
           }
         }
-        UpdateBranch(std::move(resolved), notify_on_change);
+        UpdateBranch(std::move(resolved), /*notify_on_change=*/true);
         if (refresh_pending_ && started_) {
           refresh_pending_ = false;
           ScheduleRefresh();

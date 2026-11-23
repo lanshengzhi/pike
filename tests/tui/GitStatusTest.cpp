@@ -3,6 +3,9 @@
 #include "GitStatus.hpp"
 #include "pike/support/EventLoop.hpp"
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12,10 +15,37 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <unistd.h>
 #include <vector>
 
 namespace {
+
+class ScopedEnv {
+ public:
+  ScopedEnv(std::string name, std::optional<std::string> value)
+      : name_(std::move(name)) {
+    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
+      previous_ = prev;
+    }
+    if (value.has_value()) {
+      ::setenv(name_.c_str(), value->c_str(), 1);
+    } else {
+      ::unsetenv(name_.c_str());
+    }
+  }
+  ~ScopedEnv() {
+    if (previous_.has_value()) {
+      ::setenv(name_.c_str(), previous_->c_str(), 1);
+    } else {
+      ::unsetenv(name_.c_str());
+    }
+  }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+ private:
+  std::string name_;
+  std::optional<std::string> previous_;
+};
 
 class TempDir {
  public:
@@ -176,19 +206,9 @@ TEST_CASE(
                               "ref: refs/heads/topic/watch\n"));
 
     const auto deadline = pike::EventLoop::Now() + 3s;
-    const pike::OpId done_op = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(1500ms, [&]() {
-      if (!loop.IsComplete(done_op)) {
-        loop.Complete(done_op);
-      }
-    });
-    const pike::OpId poll_op = loop.CreateOp();
-    (void)loop.ScheduleTimerAfter(650ms, [&]() { loop.Complete(poll_op); });
-    (void)loop.RunUntil(poll_op, deadline);
-    // Pump briefly more if the 500ms debounce fired slightly after 650ms.
-    while (notifications == 0 && pike::EventLoop::Now() < deadline) {
+    while (notifications < 1 && pike::EventLoop::Now() < deadline) {
       const pike::OpId step = loop.CreateOp();
-      (void)loop.ScheduleTimerAfter(50ms, [&]() { loop.Complete(step); });
+      (void)loop.ScheduleTimerAfter(20ms, [&]() { loop.Complete(step); });
       (void)loop.RunUntil(step, deadline);
     }
 
@@ -207,7 +227,84 @@ TEST_CASE(
     watcher.Stop();
   }
 
-  // Drain any pending test deadline timer before inspecting reactor state.
   const std::string pending = loop.DescribePending();
   CHECK(pending.find("watched fds (0)") != std::string::npos);
+  CHECK(pending.find("timers (0)") != std::string::npos);
+}
+
+TEST_CASE(
+    "GitStatusWatcher: resolves reftable branches asynchronously via "
+    "ProcDriver and watches reftable dir") {
+  using namespace std::chrono_literals;
+
+  TempDir root;
+  REQUIRE(!root.Path().empty());
+  const std::string bin_dir = root.Path() + "/bin";
+  const std::string repo = root.Path() + "/reftable-repo";
+  const std::string reftable_dir = repo + "/.git/reftable";
+  std::error_code ec;
+  REQUIRE(std::filesystem::create_directories(bin_dir, ec));
+  REQUIRE(std::filesystem::create_directories(reftable_dir, ec));
+  REQUIRE(WriteFile(repo + "/.git/HEAD", "ref: refs/heads/.invalid\n"));
+  REQUIRE(WriteFile(reftable_dir + "/branch.txt", "reftable-main\n"));
+
+  const std::string fake_git = bin_dir + "/git";
+  const std::string script =
+      "#!/bin/sh\n"
+      "if [ \"$*\" != \"--no-optional-locks symbolic-ref --quiet --short "
+      "HEAD\" ]; then\n"
+      "  exit 2\n"
+      "fi\n"
+      "branch=$(cat \"" +
+      reftable_dir +
+      "/branch.txt\" 2>/dev/null || true)\n"
+      "if [ -n \"$branch\" ]; then\n"
+      "  printf '%s\\n' \"$branch\"\n"
+      "  exit 0\n"
+      "fi\n"
+      "exit 1\n";
+  REQUIRE(WriteFile(fake_git, script));
+  REQUIRE(::chmod(fake_git.c_str(), 0755) == 0);
+
+  const char* prev_path_env = std::getenv("PATH");
+  const std::string new_path =
+      bin_dir + (prev_path_env != nullptr ? (std::string{":"} + prev_path_env)
+                                          : std::string{});
+  ScopedEnv env_path{"PATH", new_path};
+
+  pike::EventLoop loop;
+  int notifications = 0;
+  {
+    pike::tui::GitStatusWatcher watcher(loop);
+    watcher.Start(repo, [&notifications]() { ++notifications; });
+    CHECK_FALSE(watcher.Branch().has_value());
+
+    const auto deadline = pike::EventLoop::Now() + 3s;
+    while (notifications < 1 && pike::EventLoop::Now() < deadline) {
+      const pike::OpId step = loop.CreateOp();
+      (void)loop.ScheduleTimerAfter(20ms, [&]() { loop.Complete(step); });
+      (void)loop.RunUntil(step, deadline);
+    }
+    CHECK(notifications == 1);
+    REQUIRE(watcher.Branch().has_value());
+    CHECK(*watcher.Branch() == "reftable-main");
+
+    REQUIRE(
+        AtomicReplaceHead(reftable_dir + "/branch.txt", "reftable-topic\n"));
+    const auto deadline2 = pike::EventLoop::Now() + 3s;
+    while (notifications < 2 && pike::EventLoop::Now() < deadline2) {
+      const pike::OpId step = loop.CreateOp();
+      (void)loop.ScheduleTimerAfter(20ms, [&]() { loop.Complete(step); });
+      (void)loop.RunUntil(step, deadline2);
+    }
+    CHECK(notifications == 2);
+    REQUIRE(watcher.Branch().has_value());
+    CHECK(*watcher.Branch() == "reftable-topic");
+
+    watcher.Stop();
+  }
+
+  const std::string pending = loop.DescribePending();
+  CHECK(pending.find("watched fds (0)") != std::string::npos);
+  CHECK(pending.find("timers (0)") != std::string::npos);
 }

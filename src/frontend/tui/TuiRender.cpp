@@ -22,7 +22,8 @@ namespace pike::tui::detail {
 namespace {
 
 constexpr auto kSpinnerInterval = pike::EventLoop::Milliseconds{80};
-constexpr std::size_t kMaxLiveUserBashOutputBytes = 64u * 1024u;
+constexpr std::size_t kMaxLiveUserBashOutputBytes =
+    std::size_t{64} * std::size_t{1024};
 constexpr std::array<std::string_view, 10> kSpinnerFrames = {
     "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
 
@@ -186,7 +187,7 @@ struct EmbeddedStatusSpec {
 };
 
 EmbeddedStatusSpec BuildEmbeddedStatusSpec(
-    const pike::session::ReadModelBase& base, bool live_user_bash_active,
+    const pike::session::ReadModelBase& base,
     std::string_view compaction_reason, std::string_view interrupt_key) {
   if (base.recovery.phase == pike::session::RecoveryPhase::kRetryScheduled) {
     const std::uint64_t rem_ms = base.recovery.retry_remaining_ms > 0
@@ -218,8 +219,7 @@ EmbeddedStatusSpec BuildEmbeddedStatusSpec(
         .text = std::move(label),
     };
   }
-  if (base.status == pike::session::SessionStatus::kRunning ||
-      live_user_bash_active) {
+  if (base.status == pike::session::SessionStatus::kRunning) {
     return EmbeddedStatusSpec{
         .active = true,
         .spinner_token = ThemeToken::kAccent,
@@ -227,6 +227,14 @@ EmbeddedStatusSpec BuildEmbeddedStatusSpec(
     };
   }
   return {};
+}
+
+std::string BuildIdleTopBorder(const Theme& theme, ThemeToken border_token,
+                               int width, int hidden_above) {
+  const std::string border =
+      hidden_above > 0 ? CreateScrollBorderText("↑", hidden_above, width)
+                       : RepeatRule(width);
+  return theme.Fg(border_token, border);
 }
 
 std::string BuildTopBorder(const Theme& theme, ThemeToken border_token,
@@ -237,10 +245,7 @@ std::string BuildTopBorder(const Theme& theme, ThemeToken border_token,
     return {};
   }
   if (!status_spec.active) {
-    const std::string border =
-        hidden_above > 0 ? CreateScrollBorderText("↑", hidden_above, width)
-                         : RepeatRule(width);
-    return theme.Fg(border_token, border);
+    return BuildIdleTopBorder(theme, border_token, width, hidden_above);
   }
 
   const std::string spinner_only = TruncateToWidth(
@@ -252,36 +257,31 @@ std::string BuildTopBorder(const Theme& theme, ThemeToken border_token,
   status = TruncateToWidth(status, std::max(1, width - 5), "");
   int status_w = VisibleWidth(status);
   if (status_w == 0) {
-    const std::string border =
-        hidden_above > 0 ? CreateScrollBorderText("↑", hidden_above, width)
-                         : RepeatRule(width);
-    return theme.Fg(border_token, border);
+    return BuildIdleTopBorder(theme, border_token, width, hidden_above);
   }
 
-  const std::optional<std::string> overflow_label =
-      hidden_above > 0
-          ? std::optional<std::string>{" ↑ " + std::to_string(hidden_above) +
-                                       " more "}
-          : std::nullopt;
+  const std::string overflow_label =
+      hidden_above > 0 ? (" ↑ " + std::to_string(hidden_above) + " more ")
+                       : std::string{};
   const int overflow_w =
-      overflow_label.has_value() ? VisibleWidth(*overflow_label) : 0;
+      overflow_label.empty() ? 0 : VisibleWidth(overflow_label);
   const int overflow_start = (width - overflow_w) / 2;
   const auto can_fit_overflow = [&](int cur_status_w) {
-    return overflow_label.has_value() && overflow_w + 2 <= width &&
+    return !overflow_label.empty() && overflow_w + 2 <= width &&
            overflow_start - (3 + cur_status_w + 1) >= 1;
   };
 
-  if (overflow_label.has_value() && !can_fit_overflow(status_w)) {
+  if (!overflow_label.empty() && !can_fit_overflow(status_w)) {
     status = spinner_only;
     status_w = VisibleWidth(status);
   }
 
-  if (can_fit_overflow(status_w)) {
+  if (!overflow_label.empty() && can_fit_overflow(status_w)) {
     const int left_block_w = 3 + status_w + 1;
     return theme.Fg(border_token, "── ") + status +
            theme.Fg(border_token,
                     " " + RepeatRule(overflow_start - left_block_w) +
-                        *overflow_label +
+                        overflow_label +
                         RepeatRule(width - overflow_start - overflow_w));
   }
 
@@ -296,6 +296,201 @@ std::string BuildTopBorder(const Theme& theme, ThemeToken border_token,
   const int suffix_w = std::max(0, width - prefix_w - status_w);
   return theme.Fg(border_token, RepeatRule(prefix_w)) + status +
          theme.Fg(border_token, RepeatRule(suffix_w));
+}
+
+std::string BuildFooterLine1(const pike::session::ReadModelBase& base,
+                             const std::optional<GitStatusWatcher>& git_watcher,
+                             int width, const Theme& theme) {
+  std::string pwd =
+      base.cwd.empty() ? std::string{} : ShortenHomePath(base.cwd);
+  if (git_watcher.has_value() && git_watcher->Branch().has_value() &&
+      !git_watcher->Branch()->empty()) {
+    const std::string safe_branch =
+        SanitizeUntrustedOneLine(*git_watcher->Branch());
+    pwd += pwd.empty() ? ("(" + safe_branch + ")") : (" (" + safe_branch + ")");
+  }
+  if (!base.session_name.empty()) {
+    const std::string safe_name = SanitizeUntrustedOneLine(base.session_name);
+    if (!pwd.empty()) {
+      pwd += " • ";
+    }
+    pwd += safe_name;
+  }
+  return theme.Fg(ThemeToken::kDim,
+                  TruncateToWidth(OneLine(pwd), width, "..."));
+}
+
+std::string BuildFooterPreContextStats(
+    const pike::session::ReadModelBase& base,
+    const pike::session::SessionStats& usage) {
+  const std::optional<double> latest_cache_hit =
+      ComputeLatestCacheHitRate(base);
+  std::vector<std::string> parts;
+  if (usage.input_tokens > 0) {
+    parts.push_back("↑" + FormatFooterTokens(usage.input_tokens));
+  }
+  if (usage.output_tokens > 0) {
+    parts.push_back("↓" + FormatFooterTokens(usage.output_tokens));
+  }
+  if (usage.cache_read_tokens > 0) {
+    parts.push_back("R" + FormatFooterTokens(usage.cache_read_tokens));
+  }
+  if (usage.cache_write_tokens > 0) {
+    parts.push_back("W" + FormatFooterTokens(usage.cache_write_tokens));
+  }
+  if ((usage.cache_read_tokens > 0 || usage.cache_write_tokens > 0) &&
+      latest_cache_hit.has_value()) {
+    char ch_buf[32];
+    std::snprintf(ch_buf, sizeof(ch_buf), "CH%.1f%%", *latest_cache_hit);
+    parts.emplace_back(ch_buf);
+  }
+  if (usage.total_cost_usd > 0.0) {
+    char cost_buf[32];
+    std::snprintf(cost_buf, sizeof(cost_buf), "$%.3f", usage.total_cost_usd);
+    parts.emplace_back(cost_buf);
+  }
+
+  std::string joined;
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    if (i > 0) {
+      joined.push_back(' ');
+    }
+    joined += parts[i];
+  }
+  return joined;
+}
+
+std::string BuildFooterLeftStats(const pike::session::ReadModelBase& base,
+                                 const pike::session::SessionStats& usage,
+                                 int width, const Theme& theme) {
+  const std::string pre_ctx = BuildFooterPreContextStats(base, usage);
+  std::string ctx_display;
+  ThemeToken ctx_token = ThemeToken::kDim;
+  if (usage.context_window > 0) {
+    const std::string auto_suffix =
+        base.auto_compaction_enabled ? " (auto)" : "";
+    if (usage.context_tokens.has_value()) {
+      const double pct = (static_cast<double>(*usage.context_tokens) * 100.0) /
+                         static_cast<double>(usage.context_window);
+      char pct_buf[32];
+      std::snprintf(pct_buf, sizeof(pct_buf), "%.1f%%", pct);
+      ctx_display = std::string{pct_buf} + "/" +
+                    FormatFooterTokens(usage.context_window) + auto_suffix;
+      if (pct > 90.0) {
+        ctx_token = ThemeToken::kError;
+      } else if (pct > 70.0) {
+        ctx_token = ThemeToken::kWarning;
+      }
+    } else {
+      ctx_display =
+          "?/" + FormatFooterTokens(usage.context_window) + auto_suffix;
+    }
+  }
+
+  std::string styled_left;
+  if (!pre_ctx.empty() && !ctx_display.empty()) {
+    if (ctx_token == ThemeToken::kDim) {
+      styled_left = theme.Fg(ThemeToken::kDim, pre_ctx + " " + ctx_display);
+    } else {
+      styled_left = theme.Fg(ThemeToken::kDim, pre_ctx + " ") +
+                    theme.Fg(ctx_token, ctx_display);
+    }
+  } else if (!pre_ctx.empty()) {
+    styled_left = theme.Fg(ThemeToken::kDim, pre_ctx);
+  } else if (!ctx_display.empty()) {
+    styled_left = theme.Fg(ctx_token, ctx_display);
+  }
+
+  if (VisibleWidth(styled_left) > width) {
+    styled_left =
+        TruncateToWidth(styled_left, width, theme.Fg(ThemeToken::kDim, "..."));
+  }
+  return styled_left;
+}
+
+std::string BuildFooterRightModelText(
+    const pike::session::ReadModelBase& base,
+    const pike::frontend::FrontendRuntime& runtime,
+    const std::optional<pike::ai::ModelInfo>& model_info) {
+  std::string model_name;
+  if (model_info.has_value() && !model_info->id.empty()) {
+    model_name = model_info->id;
+  } else if (!runtime.ActiveModel().empty()) {
+    model_name = std::string{runtime.ActiveModel()};
+  } else if (!base.model.empty()) {
+    model_name = base.model;
+  } else if (runtime.ProviderName() == "mock") {
+    model_name = "mock";
+  } else {
+    model_name = "no-model";
+  }
+
+  const bool show_thinking =
+      (model_info.has_value() && model_info->SupportsReasoning()) ||
+      (!base.thinking_level.empty() && base.thinking_level != "off");
+  if (!show_thinking) {
+    return model_name;
+  }
+  const std::string level =
+      base.thinking_level.empty() ? std::string{"off"} : base.thinking_level;
+  return model_name + (level == "off" ? " • thinking off" : (" • " + level));
+}
+
+bool HasMultipleProviders(const pike::frontend::FrontendRuntime& runtime) {
+  std::set<std::string_view> distinct_providers;
+  for (const pike::ai::ModelInfo& m : runtime.AvailableModels()) {
+    if (!m.provider.empty()) {
+      distinct_providers.insert(m.provider);
+    }
+  }
+  return distinct_providers.size() > 1;
+}
+
+std::string_view ResolveFooterProvider(
+    const pike::session::ReadModelBase& base,
+    const pike::frontend::FrontendRuntime& runtime,
+    const std::optional<pike::ai::ModelInfo>& model_info) {
+  if (model_info.has_value() && !model_info->provider.empty()) {
+    return model_info->provider;
+  }
+  if (!base.provider.empty()) {
+    return base.provider;
+  }
+  return runtime.ProviderName();
+}
+
+std::string ComposeFooterLine2(std::string styled_left,
+                               const std::string& right_no_provider,
+                               std::string_view current_provider,
+                               bool multi_provider, int width,
+                               const Theme& theme) {
+  const int left_w = VisibleWidth(styled_left);
+  const int min_padding = left_w > 0 ? 2 : 0;
+  std::string right_side = right_no_provider;
+  if (multi_provider && !current_provider.empty()) {
+    const std::string with_provider =
+        "(" + std::string{current_provider} + ") " + right_no_provider;
+    if (left_w + min_padding + VisibleWidth(with_provider) <= width) {
+      right_side = with_provider;
+    }
+  }
+
+  const int right_w = VisibleWidth(right_side);
+  if (left_w + min_padding + right_w <= width) {
+    const int pad = std::max(0, width - left_w - right_w);
+    return styled_left + std::string(static_cast<std::size_t>(pad), ' ') +
+           theme.Fg(ThemeToken::kDim, right_side);
+  }
+  const int available_for_right = width - left_w - min_padding;
+  if (available_for_right > 0) {
+    const std::string trunc_right =
+        TruncateToWidth(right_side, available_for_right, "");
+    const int trunc_w = VisibleWidth(trunc_right);
+    const int pad = std::max(0, width - left_w - trunc_w);
+    return styled_left + std::string(static_cast<std::size_t>(pad), ' ') +
+           theme.Fg(ThemeToken::kDim, trunc_right);
+  }
+  return styled_left;
 }
 
 }  // namespace
@@ -496,8 +691,8 @@ int TuiController::AppendEditorDock(std::vector<std::string>& dock,
   const int hidden_above = editor_scroll_;
   const std::string interrupt_key = FormatActionKeyLabel(
       keybindings_, "app.interrupt", "esc", /*capitalize=*/false);
-  const EmbeddedStatusSpec status_spec = BuildEmbeddedStatusSpec(
-      base_, live_user_bash_.active, compaction_reason_, interrupt_key);
+  const EmbeddedStatusSpec status_spec =
+      BuildEmbeddedStatusSpec(base_, compaction_reason_, interrupt_key);
   dock.push_back(BuildTopBorder(theme_, border_token, width, hidden_above,
                                 status_spec,
                                 kSpinnerFrames[spinner_frame_index_]));
@@ -590,178 +785,22 @@ std::vector<std::string> TuiController::BuildFooterLines(int width) const {
   }
 
   // Line 1: <cwd> (<git branch>) • <sessionName>
-  std::string pwd =
-      base_.cwd.empty() ? std::string{} : ShortenHomePath(base_.cwd);
-  if (git_watcher_.has_value() && git_watcher_->Branch().has_value() &&
-      !git_watcher_->Branch()->empty()) {
-    const std::string safe_branch =
-        SanitizeUntrustedOneLine(*git_watcher_->Branch());
-    if (!pwd.empty()) {
-      pwd += " (" + safe_branch + ")";
-    } else {
-      pwd = "(" + safe_branch + ")";
-    }
-  }
-  if (!base_.session_name.empty()) {
-    const std::string safe_name = SanitizeUntrustedOneLine(base_.session_name);
-    if (!pwd.empty()) {
-      pwd += " • ";
-    }
-    pwd += safe_name;
-  }
   const std::string line1 =
-      theme_.Fg(ThemeToken::kDim, TruncateToWidth(OneLine(pwd), width, "..."));
+      BuildFooterLine1(base_, git_watcher_, width, theme_);
 
   // Line 2: stats left, (<provider>) <model> • <thinking> right
   const auto model_info = runtime_.CurrentModelInfo();
   const pike::session::SessionStats usage =
       pike::session::ComputeSessionStats(base_, model_info);
-  const std::optional<double> latest_cache_hit =
-      ComputeLatestCacheHitRate(base_);
-
-  std::vector<std::string> pre_ctx_parts;
-  if (usage.input_tokens > 0) {
-    pre_ctx_parts.push_back("↑" + FormatFooterTokens(usage.input_tokens));
-  }
-  if (usage.output_tokens > 0) {
-    pre_ctx_parts.push_back("↓" + FormatFooterTokens(usage.output_tokens));
-  }
-  if (usage.cache_read_tokens > 0) {
-    pre_ctx_parts.push_back("R" + FormatFooterTokens(usage.cache_read_tokens));
-  }
-  if (usage.cache_write_tokens > 0) {
-    pre_ctx_parts.push_back("W" + FormatFooterTokens(usage.cache_write_tokens));
-  }
-  if ((usage.cache_read_tokens > 0 || usage.cache_write_tokens > 0) &&
-      latest_cache_hit.has_value()) {
-    char ch_buf[32];
-    std::snprintf(ch_buf, sizeof(ch_buf), "CH%.1f%%", *latest_cache_hit);
-    pre_ctx_parts.emplace_back(ch_buf);
-  }
-  if (usage.total_cost_usd > 0.0) {
-    char cost_buf[32];
-    std::snprintf(cost_buf, sizeof(cost_buf), "$%.3f", usage.total_cost_usd);
-    pre_ctx_parts.emplace_back(cost_buf);
-  }
-
-  std::string pre_ctx;
-  for (std::size_t i = 0; i < pre_ctx_parts.size(); ++i) {
-    if (i > 0) {
-      pre_ctx.push_back(' ');
-    }
-    pre_ctx += pre_ctx_parts[i];
-  }
-
-  std::string ctx_display;
-  ThemeToken ctx_token = ThemeToken::kDim;
-  if (usage.context_window > 0) {
-    const std::string auto_suffix =
-        base_.auto_compaction_enabled ? " (auto)" : "";
-    if (usage.context_tokens.has_value()) {
-      const double pct = (static_cast<double>(*usage.context_tokens) * 100.0) /
-                         static_cast<double>(usage.context_window);
-      char pct_buf[32];
-      std::snprintf(pct_buf, sizeof(pct_buf), "%.1f%%", pct);
-      ctx_display = std::string{pct_buf} + "/" +
-                    FormatFooterTokens(usage.context_window) + auto_suffix;
-      if (pct > 90.0) {
-        ctx_token = ThemeToken::kError;
-      } else if (pct > 70.0) {
-        ctx_token = ThemeToken::kWarning;
-      }
-    } else {
-      ctx_display =
-          "?/" + FormatFooterTokens(usage.context_window) + auto_suffix;
-    }
-  }
-
-  std::string styled_left;
-  if (!pre_ctx.empty() && !ctx_display.empty()) {
-    if (ctx_token == ThemeToken::kDim) {
-      styled_left = theme_.Fg(ThemeToken::kDim, pre_ctx + " " + ctx_display);
-    } else {
-      styled_left = theme_.Fg(ThemeToken::kDim, pre_ctx + " ") +
-                    theme_.Fg(ctx_token, ctx_display);
-    }
-  } else if (!pre_ctx.empty()) {
-    styled_left = theme_.Fg(ThemeToken::kDim, pre_ctx);
-  } else if (!ctx_display.empty()) {
-    styled_left = theme_.Fg(ctx_token, ctx_display);
-  }
-
-  int left_w = VisibleWidth(styled_left);
-  if (left_w > width) {
-    styled_left =
-        TruncateToWidth(styled_left, width, theme_.Fg(ThemeToken::kDim, "..."));
-    left_w = VisibleWidth(styled_left);
-  }
-
-  std::string model_name;
-  if (model_info.has_value() && !model_info->id.empty()) {
-    model_name = model_info->id;
-  } else if (!runtime_.ActiveModel().empty()) {
-    model_name = std::string{runtime_.ActiveModel()};
-  } else if (!base_.model.empty()) {
-    model_name = base_.model;
-  } else if (runtime_.ProviderName() == "mock") {
-    model_name = "mock";
-  } else {
-    model_name = "no-model";
-  }
-
-  std::string right_no_provider = model_name;
-  const bool show_thinking =
-      (model_info.has_value() && model_info->SupportsReasoning()) ||
-      (!base_.thinking_level.empty() && base_.thinking_level != "off");
-  if (show_thinking) {
-    const std::string level = base_.thinking_level.empty()
-                                  ? std::string{"off"}
-                                  : base_.thinking_level;
-    right_no_provider += level == "off" ? " • thinking off" : (" • " + level);
-  }
-
-  std::set<std::string_view> distinct_providers;
-  for (const pike::ai::ModelInfo& m : runtime_.AvailableModels()) {
-    if (!m.provider.empty()) {
-      distinct_providers.insert(m.provider);
-    }
-  }
+  std::string styled_left = BuildFooterLeftStats(base_, usage, width, theme_);
+  const std::string right_no_provider =
+      BuildFooterRightModelText(base_, runtime_, model_info);
+  const bool multi_provider = HasMultipleProviders(runtime_);
   const std::string_view current_provider =
-      (model_info.has_value() && !model_info->provider.empty())
-          ? std::string_view{model_info->provider}
-          : (!base_.provider.empty() ? std::string_view{base_.provider}
-                                     : runtime_.ProviderName());
-
-  const int min_padding = left_w > 0 ? 2 : 0;
-  std::string right_side = right_no_provider;
-  if (distinct_providers.size() > 1 && !current_provider.empty()) {
-    const std::string with_provider =
-        "(" + std::string{current_provider} + ") " + right_no_provider;
-    if (left_w + min_padding + VisibleWidth(with_provider) <= width) {
-      right_side = with_provider;
-    }
-  }
-
-  const int right_w = VisibleWidth(right_side);
-  std::string line2;
-  if (left_w + min_padding + right_w <= width) {
-    const int pad = std::max(0, width - left_w - right_w);
-    line2 = styled_left + std::string(static_cast<std::size_t>(pad), ' ') +
-            theme_.Fg(ThemeToken::kDim, right_side);
-  } else {
-    const int available_for_right = width - left_w - min_padding;
-    if (available_for_right > 0) {
-      const std::string trunc_right =
-          TruncateToWidth(right_side, available_for_right, "");
-      const int trunc_w = VisibleWidth(trunc_right);
-      const int pad = std::max(0, width - left_w - trunc_w);
-      line2 = styled_left + std::string(static_cast<std::size_t>(pad), ' ') +
-              theme_.Fg(ThemeToken::kDim, trunc_right);
-    } else {
-      line2 = styled_left;
-    }
-  }
-
+      ResolveFooterProvider(base_, runtime_, model_info);
+  std::string line2 =
+      ComposeFooterLine2(std::move(styled_left), right_no_provider,
+                         current_provider, multi_provider, width, theme_);
   return {line1, line2};
 }
 

@@ -1592,6 +1592,15 @@ TEST_CASE(
   const std::string hidden_plain = pike::tui::StripAnsi(hidden_joined);
   CHECK(hidden_plain.find("ponder deeply") == std::string::npos);
   CHECK(hidden_joined.find(dim_fg) != std::string::npos);
+
+  // Live user bash keeps the 20-line preview cap even when expand_tools is on
+  // (26 lines total after extra-line -> last 20 lines start at bash-line-7).
+  opts.expand_tools = true;
+  const std::string expanded_plain = pike::tui::StripAnsi(
+      JoinTranscriptLines(view.Render(base, 72, theme, opts)));
+  CHECK(expanded_plain.find("bash-line-6\n") == std::string::npos);
+  CHECK(expanded_plain.find("bash-line-7\n") != std::string::npos);
+  CHECK(expanded_plain.find("extra-line") != std::string::npos);
 }
 
 TEST_CASE(
@@ -1654,6 +1663,7 @@ TEST_CASE(
   CHECK(live_plain.find("$ sh " + script_path) != std::string::npos);
   CHECK(live_plain.find("live-bash-out") != std::string::npos);
   CHECK(live_plain.find("Running... (esc to cancel)") != std::string::npos);
+  CHECK(live_plain.find("Working...") == std::string::npos);
   CHECK(JoinTranscriptLines(renderer.last_screen()).find(bash_fg) !=
         std::string::npos);
 
@@ -1831,26 +1841,89 @@ TEST_CASE(
         pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
     CHECK(initial_running.find("⠋ Working...") != std::string::npos);
 
-    const auto deadline = pike::EventLoop::Now() + 1s;
-    const pike::OpId wait_tick = (*runtime)->Loop().CreateOp();
-    (void)(*runtime)->Loop().ScheduleTimerAfter(190ms, [&runtime, wait_tick]() {
-      (*runtime)->Loop().Complete(wait_tick);
-    });
-    (void)(*runtime)->Loop().RunUntil(wait_tick, deadline);
-    const std::string after_ticks =
-        pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
-    CHECK((after_ticks.find("⠙ Working...") != std::string::npos ||
-           after_ticks.find("⠹ Working...") != std::string::npos ||
-           after_ticks.find("⠸ Working...") != std::string::npos));
+    const auto find_spinner_top_border = [&]() -> std::optional<std::string> {
+      for (const std::string& row : renderer.last_screen()) {
+        const std::string p = pike::tui::StripAnsi(row);
+        for (const std::string_view frame :
+             {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}) {
+          if (p.find(frame) != std::string::npos) {
+            return p;
+          }
+        }
+      }
+      return std::nullopt;
+    };
 
+    const auto deadline = pike::EventLoop::Now() + 2s;
+    bool saw_advanced_frame = false;
+    while (!saw_advanced_frame && pike::EventLoop::Now() < deadline) {
+      const std::string screen =
+          pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
+      for (const std::string_view frame :
+           {"⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}) {
+        if (screen.find(std::string{frame} + " Working...") !=
+            std::string::npos) {
+          saw_advanced_frame = true;
+          break;
+        }
+      }
+      if (!saw_advanced_frame) {
+        const pike::OpId tick = (*runtime)->Loop().CreateOp();
+        (void)(*runtime)->Loop().ScheduleTimerAfter(
+            20ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+        (void)(*runtime)->Loop().RunUntil(tick, deadline);
+      }
+    }
+    CHECK(saw_advanced_frame);
+
+    // Insert 12 short lines while running so the top border carries ↑ 5 more.
+    for (int i = 1; i <= 12; ++i) {
+      if (i > 1) {
+        PressKey(ctrl, Key::kEnter, /*shift_mod=*/true);
+      }
+      TypeText(ctrl, "l" + std::to_string(i));
+    }
+
+    // Narrow top-border fallback with overflow drops "Working..." to keep
+    // spinner + ↑ 5 more within 24 columns.
+    ctrl.HandleResize(24, 24);
+    if (const auto narrow_top = find_spinner_top_border();
+        narrow_top.has_value()) {
+      CHECK(pike::tui::VisibleWidth(*narrow_top) <= 24);
+      CHECK(narrow_top->find("Working...") == std::string::npos);
+      CHECK(narrow_top->find("↑ 5 more") != std::string::npos);
+    } else {
+      FAIL("expected spinner in narrow top border");
+    }
+
+    // Wide running spinner + scrolled editor overflow fit both Working... and
+    // ↑ 5 more in the top border.
+    ctrl.HandleResize(80, 24);
+    if (const auto overflow_top = find_spinner_top_border();
+        overflow_top.has_value()) {
+      CHECK(overflow_top->find("Working...") != std::string::npos);
+      CHECK(overflow_top->find("↑ 5 more") != std::string::npos);
+    } else {
+      FAIL("expected spinner alongside scroll overflow in top border");
+    }
+
+    rendered_stream.clear();
     PressKey(ctrl, Key::kEscape);
+    bool saw_stopping =
+        pike::tui::StripAnsi(rendered_stream).find("Stopping...") !=
+        std::string::npos;
     while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
            pike::EventLoop::Now() < deadline) {
+      if (pike::tui::StripAnsi(rendered_stream).find("Stopping...") !=
+          std::string::npos) {
+        saw_stopping = true;
+      }
       const pike::OpId tick = (*runtime)->Loop().CreateOp();
       (void)(*runtime)->Loop().ScheduleTimerAfter(
           10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
       (void)(*runtime)->Loop().RunUntil(tick, deadline);
     }
+    CHECK(saw_stopping);
     ctrl.Stop();
   }
 
