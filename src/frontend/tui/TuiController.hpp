@@ -2,6 +2,7 @@
 
 #include "Completion.hpp"
 #include "DifferentialRenderer.hpp"
+#include "GitStatus.hpp"
 #include "InputHistory.hpp"
 #include "Keybindings.hpp"
 #include "OverlayController.hpp"
@@ -165,14 +166,21 @@ class TuiController final : public OverlayHost {
 
   // ---- Frame & dock rendering (TuiRender.cpp) ---------------------------
   void Render();
-  void AppendStreamingDock(std::vector<std::string>& dock, int width);
   void AppendQueuedDock(std::vector<std::string>& dock, int width);
   int AppendEditorDock(std::vector<std::string>& dock,
-                       CursorPosition& cursor_out, int wrap_width, int rows,
-                       bool bash_mode);
+                       CursorPosition& cursor_out, int width, int rows,
+                       bool bash_mode, int padding_x, int layout_width);
   void BuildDock(std::vector<std::string>& dock, CursorPosition& cursor_out,
                  int width, int rows);
-  [[nodiscard]] std::string BuildFooterLine(int width);
+  [[nodiscard]] std::vector<std::string> BuildFooterLines(int width) const;
+  void OnLiveStateStart();
+  void OnLiveStateStop() noexcept;
+  void OnLiveStateSessionChanged();
+  void OnLiveStateEvent(const pike::session::ReadModelPatch& patch);
+  void OnUserBashStarted(std::string command, bool exclude_from_context);
+  [[nodiscard]] bool HasActiveSpinnerWork() const noexcept;
+  void SyncSpinnerTimer();
+  void ScheduleNextSpinnerTick();
 
   // ---- Completion, slash commands, overlay openers & actions
   // (TuiCommands.cpp) -----------------------------------------------------
@@ -278,6 +286,13 @@ class TuiController final : public OverlayHost {
   std::optional<std::string> oauth_blocked_message_{};
   std::optional<pike::EventLoop::Deadline> last_ctrl_c_at_{};
   std::optional<pike::EventLoop::Deadline> last_escape_at_{};
+
+  // ---- Live streaming, spinner & git watcher state (TuiRender.cpp) ------
+  std::optional<GitStatusWatcher> git_watcher_{};
+  LiveUserBashState live_user_bash_{};
+  std::string compaction_reason_{};
+  std::optional<pike::OpId> spinner_timer_{};
+  std::size_t spinner_frame_index_{0};
 };
 
 }  // namespace pike::tui::detail

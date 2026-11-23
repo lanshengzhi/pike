@@ -137,8 +137,8 @@ TEST_CASE(
   auto process = PtyProcess::Spawn({}, TuiEnv(config));
   REQUIRE(process.has_value());
 
-  CHECK(process->WaitFor("pike", 5000));
-  CHECK(process->WaitFor("idle", 5000));
+  CHECK(process->WaitFor("mock", 5000));
+  CHECK(process->WaitFor("type a prompt", 5000));
   CHECK(process->Write("\x04"));  // Ctrl+D on the empty editor.
   CHECK(process->WaitExit(5000));
 
@@ -156,7 +156,7 @@ TEST_CASE(
   auto process =
       PtyProcess::Spawn({"--tui-mode", "regular"}, TuiEnv(config), {}, 100, 30);
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   CHECK(process->Write("first turn\r"));
   CHECK(process->WaitFor("first turn", 5000));
@@ -198,7 +198,7 @@ TEST_CASE(
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process = PtyProcess::Spawn({}, TuiEnv(config));
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   CHECK(process->Write("first turn\r"));
   CHECK(process->WaitFor("first turn", 5000));
@@ -241,13 +241,13 @@ TEST_CASE("TUI E2E: live tool cards render tail previews into scrollback") {
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
   auto process = PtyProcess::Spawn({}, env, workspace.Path());
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   CHECK(process->Write("read the note\r"));
   CHECK(process->WaitFor("note.txt", 5000));
   CHECK(process->WaitFor("hello from the tool", 5000));
   CHECK(process->WaitFor("Tool result received.", 5000));
-  CHECK(process->WaitForCount("idle", 2, 5000));
+  CHECK(process->WaitFor("ready", 5000));
   CHECK(process->output().find("tool> ") == std::string::npos);
   CHECK(pike::tui::StripAnsi(process->output()).find("read note.txt") !=
         std::string::npos);
@@ -262,12 +262,12 @@ TEST_CASE(
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process = PtyProcess::Spawn({}, TuiEnv(config));
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   CHECK(process->Write("/model\r"));
   CHECK(process->WaitFor("Select model", 5000));
   CHECK(process->Write("\x1b"));
-  CHECK(process->WaitFor("model=mock", 5000));
+  CHECK(process->WaitFor("mock", 5000));
 
   CHECK(process->Write("/resume\r"));
   CHECK(process->WaitFor("Select session", 5000));
@@ -318,10 +318,10 @@ TEST_CASE("TUI E2E: Enter steers and Alt+Enter queues follow-up work") {
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
   auto process = PtyProcess::Spawn({}, env, workspace.Path());
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   CHECK(process->Write("start the task\r"));
-  CHECK(process->WaitFor("tool bash", 5000));
+  CHECK(process->WaitFor("$ sleep 1", 5000));
   CHECK(process->Write("steer now\r"));
   CHECK(process->WaitFor("steering queued", 5000));
   CHECK(process->Write("follow later\x1b[13;3u"));
@@ -358,7 +358,7 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
   auto process = PtyProcess::Spawn({}, env, workspace.Path());
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   CHECK(process->Write("run the slow tool\r"));
   CHECK(process->WaitFor("sleep 10", 5000));
@@ -367,7 +367,7 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
   // The aborted run renders its preserved detail without an Error: prefix
   // (ADR-0007).
   CHECK(process->WaitFor("prompt run interrupted", 5000));
-  CHECK(process->WaitForCount("idle", 2, 5000));
+  CHECK(process->WaitFor("aborted", 5000));
   CHECK(process->output().find("Error:") == std::string::npos);
   CHECK(process->output().find("aborted> ") == std::string::npos);
 
@@ -385,11 +385,11 @@ TEST_CASE(
   env.push_back("PIKE_RECOVERY_MAX_RETRIES=0");
   auto process = PtyProcess::Spawn({}, env);
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   CHECK(process->Write("please fail\r"));
   CHECK(process->WaitFor("Error: RateLimited: mock rate limit", 5000));
-  CHECK(process->WaitForCount("idle", 2, 5000));
+  CHECK(process->WaitForCount("RateLimited: mock rate limit", 2, 5000));
   CHECK(process->output().find("please fail") != std::string::npos);
   CHECK(process->output().find("you> ") == std::string::npos);
   CHECK(process->output().find("error> ") == std::string::npos);
@@ -453,7 +453,7 @@ TEST_CASE(
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process = PtyProcess::Spawn({}, TuiEnv(config));
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   // Ctrl+J (0x0A) inserts a line break instead of submitting.
   CHECK(process->Write("line one\nline two"));
@@ -473,7 +473,7 @@ TEST_CASE("TUI E2E: UTF-8 prompts survive editing and commit intact") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process = PtyProcess::Spawn({}, TuiEnv(config));
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   CHECK(process->Write("h\xC3\xA9llo \xE4\xB8\x96\xE7\x95\x8C\r"));
   CHECK(process->WaitFor("\xE4\xB8\x96\xE7\x95\x8C", 5000));
@@ -494,7 +494,7 @@ TEST_CASE("TUI E2E: Up recalls history and Down restores the draft") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   auto process = PtyProcess::Spawn({}, TuiEnv(config));
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   CHECK(process->Write("alpha prompt\r"));
   CHECK(process->WaitFor("alpha prompt", 5000));
@@ -530,7 +530,7 @@ TEST_CASE(
   std::vector<std::string> env = TuiEnv(config, workspace.Path());
   auto process = PtyProcess::Spawn({}, env, workspace.Path());
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   // Typing '/' opens the command list; typing narrows it.
   CHECK(process->Write("/"));
@@ -545,7 +545,7 @@ TEST_CASE(
   CHECK(process->Write("\r"));
   CHECK(process->WaitFor("Select model", 5000));
   CHECK(process->Write("\x1b"));
-  CHECK(process->WaitFor("model=mock", 5000));
+  CHECK(process->WaitFor("mock", 5000));
   CHECK(process->Write("\x15"));  // Clear the completed command.
 
   // @path completion lists workspace files and completes without submitting.
@@ -569,7 +569,7 @@ TEST_CASE("TUI E2E: resize keeps the caret line visible in a long prompt") {
   env.push_back("PIKE_HARDWARE_CURSOR=1");
   auto process = PtyProcess::Spawn({}, env, {}, 100, 30);
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   // Ten visual lines exceed the editor window, so it scrolls with the caret.
   for (int i = 1; i <= 9; ++i) {
@@ -639,7 +639,7 @@ TEST_CASE(
   // Startup prompts interactively on TTY when untrusted .pike resources exist.
   REQUIRE(process->WaitFor("Trust this project?", 5000));
   CHECK(process->Write("1\r"));
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   // /trust with no args opens the selector overlay showing "(trusted)".
   CHECK(process->Write("/trust\r"));
@@ -664,7 +664,7 @@ TEST_CASE(
   env.push_back("PIKE_CLIPBOARD_OSC52=1");
   auto process = PtyProcess::Spawn({"--use-theme", "dark"}, env);
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   // Submit one turn so /copy and /session have real content.
   CHECK(process->Write("hello copy\r"));
@@ -731,10 +731,10 @@ TEST_CASE("TUI E2E: Alt+Up restores queued prompts into the editor") {
   env.push_back("PIKE_MOCK_SSE_DIR=" + script_dir.Path());
   auto process = PtyProcess::Spawn({}, env, workspace.Path());
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   CHECK(process->Write("launch slow\r"));
-  CHECK(process->WaitFor("tool bash", 5000));
+  CHECK(process->WaitFor("$ sleep 5", 5000));
   CHECK(process->Write("queued-restore-text\r"));
   CHECK(process->WaitFor("steering queued", 5000));
 
@@ -760,7 +760,7 @@ TEST_CASE("TUI E2E: Ctrl+G invokes external editor and reloads prompt") {
   env.push_back("EDITOR=" + editor_script);
   auto process = PtyProcess::Spawn({}, env);
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   CHECK(process->Write("\x07"));  // Ctrl+G
   CHECK(process->WaitFor("loaded prompt from external editor", 5000));
@@ -875,14 +875,14 @@ TEST_CASE(
       {"--theme", custom_theme, "--use-theme", "custom-solar"}, env,
       workspace.Path(), 100, 30);
   REQUIRE(process.has_value());
-  REQUIRE(process->WaitFor("idle", 5000));
-  // Custom theme truecolor accent (#123456 -> 18;52;86) is applied.
-  CHECK(process->output().find("38;2;18;52;86") != std::string::npos);
+  REQUIRE(process->WaitFor("type a prompt", 5000));
 
   CHECK(process->Write("show dot\r"));
   CHECK(process->WaitFor("dot.png", 5000));
   CHECK(process->WaitFor("for details.", 5000));
   CHECK(process->WaitFor("ready", 5000));
+  // Custom theme truecolor accent (#123456 -> 18;52;86) is applied.
+  CHECK(process->output().find("38;2;18;52;86") != std::string::npos);
   CHECK(process->output().find("tool> ") == std::string::npos);
   CHECK(pike::tui::StripAnsi(process->output()).find("read dot.png") !=
         std::string::npos);
@@ -926,8 +926,8 @@ TEST_CASE(
 
   auto process = PtyProcess::Spawn({}, env);
   REQUIRE(process.has_value());
-  CHECK(process->WaitFor("pike", 2500));
-  CHECK(process->WaitFor("idle", 2500));
+  CHECK(process->WaitFor("mock", 2500));
+  CHECK(process->WaitFor("type a prompt", 2500));
   CHECK(process->Write("\x04"));
   CHECK(process->WaitExit(5000));
   CHECK(process->exit_code() == 0);

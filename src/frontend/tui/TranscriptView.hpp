@@ -30,6 +30,15 @@ struct TranscriptNotice {
   std::string body{};
 };
 
+struct LiveUserBashState {
+  bool active{false};
+  std::string command{};
+  bool exclude_from_context{false};
+  std::string output{};
+  std::string spinner_frame{};
+  std::string cancel_key{"esc"};
+};
+
 struct TranscriptRenderOptions {
   bool expand_tools{false};
   bool hide_thinking{false};
@@ -38,6 +47,7 @@ struct TranscriptRenderOptions {
   int output_pad{1};
   std::string code_block_indent{"  "};
   TerminalCapabilities caps{};
+  const LiveUserBashState* live_user_bash{nullptr};
 };
 
 // Line-cached renderer for the active lineage of ConversationRecords plus
@@ -91,6 +101,11 @@ class TranscriptView {
   std::vector<std::string> RenderNotice(const TranscriptNotice& notice,
                                         int width, const Theme& theme,
                                         const TranscriptRenderOptions& options);
+
+  void AppendLiveTail(const pike::session::ReadModelBase& base, int width,
+                      const Theme& theme,
+                      const TranscriptRenderOptions& options,
+                      std::vector<std::string>& lines) const;
 
   std::unordered_map<std::string, CachedEntry> cache_{};
   std::unordered_map<std::string, std::uint32_t> image_ids_{};

@@ -265,6 +265,7 @@ target_compile_definitions(pike_frontend_cli
 add_library(pike_frontend_tui STATIC
   src/frontend/tui/Completion.cpp
   src/frontend/tui/DifferentialRenderer.cpp
+  src/frontend/tui/GitStatus.cpp
   src/frontend/tui/InlineImage.cpp
   src/frontend/tui/InputHistory.cpp
   src/frontend/tui/KeepAwake.cpp
@@ -366,6 +367,7 @@ add_executable(pike_tests
   tests/tui/KeepAwakeAndNotifyTest.cpp
   tests/tui/ThemeAndKeybindingsTest.cpp
   tests/tui/ToolRenderersTest.cpp
+  tests/tui/GitStatusTest.cpp
   tests/tui/TuiControllerTest.cpp
   tests/tui/TuiE2ETest.cpp
   tests/tools/BashOutputTest.cpp

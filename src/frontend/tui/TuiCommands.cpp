@@ -608,12 +608,15 @@ void TuiController::HandleShell(std::string command,
   }
   ClearEditor();
   status_message_ = "running shell command";
+  const std::string cmd_copy = command;
   auto submitted = runtime_.Session().Submit(
       pike::session::SessionCommand{pike::session::RunUserBash{
           .command = std::move(command),
           .exclude_from_context = exclude_from_context}});
   if (!submitted.has_value()) {
     status_message_ = ResultMessage(submitted.error());
+  } else {
+    OnUserBashStarted(cmd_copy, exclude_from_context);
   }
   Render();
 }

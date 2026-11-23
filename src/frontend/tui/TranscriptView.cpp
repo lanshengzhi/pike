@@ -136,6 +136,8 @@ std::vector<std::string> TranscriptView::Render(
     }
   }
 
+  AppendLiveTail(base, width, theme, options, lines);
+
   return lines;
 }
 
@@ -223,21 +225,25 @@ std::vector<std::string> RenderUserRecord(
   return out;
 }
 
-std::vector<std::string> RenderAssistantRecord(
-    const pike::session::AssistantTurnRecord& value, int width,
-    const Theme& theme, const TranscriptRenderOptions& options) {
-  std::vector<std::string> out;
+void AppendAssistantThinkingAndText(std::string_view reasoning,
+                                    std::string_view text, int width,
+                                    const Theme& theme,
+                                    const TranscriptRenderOptions& options,
+                                    bool collapse_hidden_thinking,
+                                    std::vector<std::string>& out) {
   const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
   const MarkdownRenderOptions md_opts = MakeMarkdownOptions(options);
 
-  const std::string_view trimmed_reasoning = TrimAscii(value.reasoning);
+  const std::string_view trimmed_reasoning = TrimAscii(reasoning);
   if (!trimmed_reasoning.empty()) {
     const std::string thinking_fg = theme.FgSgr(ThemeToken::kThinkingText);
     if (options.hide_thinking) {
-      for (const std::string& wline :
-           WrapAnsiText("Thinking...", layout.content_w)) {
-        out.push_back(layout.left_pad +
-                      ApplyBaseStyle(wline, thinking_fg, "", /*italic=*/true));
+      if (collapse_hidden_thinking) {
+        for (const std::string& wline :
+             WrapAnsiText("Thinking...", layout.content_w)) {
+          out.push_back(layout.left_pad + ApplyBaseStyle(wline, thinking_fg, "",
+                                                         /*italic=*/true));
+        }
       }
     } else {
       const std::vector<std::string> t_lines = RenderMarkdownLines(
@@ -253,7 +259,7 @@ std::vector<std::string> RenderAssistantRecord(
     }
   }
 
-  const std::string_view trimmed_text = TrimAscii(value.text);
+  const std::string_view trimmed_text = TrimAscii(text);
   if (!trimmed_text.empty()) {
     if (!out.empty()) {
       out.emplace_back();
@@ -264,6 +270,16 @@ std::vector<std::string> RenderAssistantRecord(
       out.push_back(line.empty() ? std::string{} : (layout.left_pad + line));
     }
   }
+}
+
+std::vector<std::string> RenderAssistantRecord(
+    const pike::session::AssistantTurnRecord& value, int width,
+    const Theme& theme, const TranscriptRenderOptions& options) {
+  std::vector<std::string> out;
+  const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
+  AppendAssistantThinkingAndText(value.reasoning, value.text, width, theme,
+                                 options, /*collapse_hidden_thinking=*/true,
+                                 out);
 
   const bool has_tool_calls = !value.tool_calls.empty();
   std::string footer_msg;
@@ -326,6 +342,67 @@ std::vector<std::string> RenderToolRecord(
   return out;
 }
 
+struct UserBashOutputPreview {
+  std::size_t hidden_lines{0};
+  bool exceeded_preview{false};
+};
+
+UserBashOutputPreview AppendUserBashOutputLines(std::vector<std::string>& out,
+                                                std::string_view raw_output,
+                                                const OutputLayout& layout,
+                                                const Theme& theme,
+                                                bool expand_tools) {
+  UserBashOutputPreview preview;
+  std::string safe_output = SanitizeUntrustedOutput(raw_output);
+  if (safe_output.ends_with("\r\n")) {
+    safe_output.resize(safe_output.size() - 2);
+  } else if (!safe_output.empty() && safe_output.back() == '\n') {
+    safe_output.pop_back();
+  }
+  if (safe_output.empty()) {
+    return preview;
+  }
+
+  const std::vector<std::string> raw_lines = SplitLines(safe_output);
+  std::vector<std::string> visual_lines;
+  visual_lines.reserve(raw_lines.size());
+  for (const std::string& raw_line : raw_lines) {
+    const std::string styled = theme.Fg(ThemeToken::kMuted, raw_line);
+    std::vector<std::string> wrapped = WrapAnsiText(styled, layout.content_w);
+    visual_lines.insert(visual_lines.end(),
+                        std::make_move_iterator(wrapped.begin()),
+                        std::make_move_iterator(wrapped.end()));
+  }
+
+  preview.exceeded_preview =
+      visual_lines.size() > static_cast<std::size_t>(kBashPreviewLines);
+  const std::size_t visual_start =
+      (!expand_tools && preview.exceeded_preview)
+          ? (visual_lines.size() - static_cast<std::size_t>(kBashPreviewLines))
+          : 0;
+  preview.hidden_lines = visual_start;
+
+  out.emplace_back();
+  for (std::size_t i = visual_start; i < visual_lines.size(); ++i) {
+    out.push_back(visual_lines[i].empty()
+                      ? std::string{}
+                      : (layout.left_pad + visual_lines[i]));
+  }
+  return preview;
+}
+
+void BeginUserBashCard(std::vector<std::string>& out, std::string_view command,
+                       ThemeToken color_tok, const OutputLayout& layout,
+                       const std::string& border, const Theme& theme) {
+  out.push_back(border);
+  const std::string safe_command = SanitizeUntrustedOneLine(command);
+  const std::string header =
+      theme.Fg(color_tok, theme.Bold("$ " + safe_command));
+  for (const std::string& wline : WrapAnsiText(header, layout.content_w)) {
+    out.push_back(layout.left_pad + wline);
+  }
+}
+
 std::vector<std::string> RenderUserBashRecord(
     const pike::session::UserBashRecord& value, int width, const Theme& theme,
     const TranscriptRenderOptions& options) {
@@ -335,61 +412,20 @@ std::vector<std::string> RenderUserBashRecord(
   const std::string border = theme.Fg(color_tok, HorizontalRule(width));
 
   std::vector<std::string> out;
-  out.push_back(border);
+  BeginUserBashCard(out, value.command, color_tok, layout, border, theme);
 
-  const std::string safe_command = SanitizeUntrustedOneLine(value.command);
-  const std::string header =
-      theme.Fg(color_tok, theme.Bold("$ " + safe_command));
-  for (const std::string& wline : WrapAnsiText(header, layout.content_w)) {
-    out.push_back(layout.left_pad + wline);
-  }
-
-  std::string safe_output = SanitizeUntrustedOutput(value.output);
-  if (safe_output.ends_with("\r\n")) {
-    safe_output.resize(safe_output.size() - 2);
-  } else if (!safe_output.empty() && safe_output.back() == '\n') {
-    safe_output.pop_back();
-  }
-
-  std::size_t hidden_lines = 0;
-  bool exceeded_preview = false;
-  if (!safe_output.empty()) {
-    const std::vector<std::string> raw_lines = SplitLines(safe_output);
-    std::vector<std::string> visual_lines;
-    visual_lines.reserve(raw_lines.size());
-    for (const std::string& raw_line : raw_lines) {
-      const std::string styled = theme.Fg(ThemeToken::kMuted, raw_line);
-      std::vector<std::string> wrapped = WrapAnsiText(styled, layout.content_w);
-      visual_lines.insert(visual_lines.end(),
-                          std::make_move_iterator(wrapped.begin()),
-                          std::make_move_iterator(wrapped.end()));
-    }
-
-    exceeded_preview =
-        visual_lines.size() > static_cast<std::size_t>(kBashPreviewLines);
-    const std::size_t visual_start =
-        (!options.expand_tools && exceeded_preview)
-            ? (visual_lines.size() -
-               static_cast<std::size_t>(kBashPreviewLines))
-            : 0;
-    hidden_lines = visual_start;
-
-    out.emplace_back();
-    for (std::size_t i = visual_start; i < visual_lines.size(); ++i) {
-      out.push_back(visual_lines[i].empty()
-                        ? std::string{}
-                        : (layout.left_pad + visual_lines[i]));
-    }
-  }
+  const UserBashOutputPreview preview = AppendUserBashOutputLines(
+      out, value.output, layout, theme, options.expand_tools);
 
   std::vector<std::string> status_lines;
-  if (!options.expand_tools && hidden_lines > 0) {
+  if (!options.expand_tools && preview.hidden_lines > 0) {
     status_lines.push_back(
-        theme.Fg(ThemeToken::kMuted,
-                 "... " + std::to_string(hidden_lines) + " more lines (") +
+        theme.Fg(
+            ThemeToken::kMuted,
+            "... " + std::to_string(preview.hidden_lines) + " more lines (") +
         theme.Fg(ThemeToken::kDim, "Ctrl+O") +
         theme.Fg(ThemeToken::kMuted, " to expand)"));
-  } else if (options.expand_tools && exceeded_preview) {
+  } else if (options.expand_tools && preview.exceeded_preview) {
     status_lines.push_back(theme.Fg(ThemeToken::kMuted, "(") +
                            theme.Fg(ThemeToken::kDim, "Ctrl+O") +
                            theme.Fg(ThemeToken::kMuted, " to collapse)"));
@@ -418,6 +454,83 @@ std::vector<std::string> RenderUserBashRecord(
 
   out.push_back(border);
   return out;
+}
+
+std::string CombineLiveToolOutput(std::string_view stdout_tail,
+                                  std::string_view stderr_tail) {
+  if (stdout_tail.empty()) {
+    return std::string{stderr_tail};
+  }
+  if (stderr_tail.empty()) {
+    return std::string{stdout_tail};
+  }
+  std::string combined{stdout_tail};
+  if (combined.back() != '\n') {
+    combined.push_back('\n');
+  }
+  combined.append(stderr_tail);
+  return combined;
+}
+
+std::vector<std::string> RenderLiveActiveTool(
+    const pike::session::ActiveToolExecution& tool, int width,
+    const Theme& theme, const TranscriptRenderOptions& options) {
+  const std::string combined =
+      CombineLiveToolOutput(tool.stdout_tail, tool.stderr_tail);
+  const ToolCardInput card_input{
+      .tool_name = tool.tool_name,
+      .arguments_json = tool.arguments_json,
+      .content = combined,
+      .state = ToolCardState::kPending,
+  };
+  const ToolCardOptions card_options{
+      .expanded = options.expand_tools,
+      .output_pad = options.output_pad,
+  };
+  return RenderToolExecutionCard(card_input, width, theme, card_options);
+}
+
+std::vector<std::string> RenderLiveUserBash(
+    const LiveUserBashState& bash, int width, const Theme& theme,
+    const TranscriptRenderOptions& options) {
+  const ThemeToken color_tok =
+      bash.exclude_from_context ? ThemeToken::kDim : ThemeToken::kBashMode;
+  const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
+  const std::string border = theme.Fg(color_tok, HorizontalRule(width));
+
+  std::vector<std::string> out;
+  BeginUserBashCard(out, bash.command, color_tok, layout, border, theme);
+
+  (void)AppendUserBashOutputLines(out, bash.output, layout, theme,
+                                  /*expand_tools=*/false);
+
+  out.emplace_back();
+  const std::string frame =
+      bash.spinner_frame.empty() ? std::string{"⠋"} : bash.spinner_frame;
+  const std::string cancel_key =
+      bash.cancel_key.empty() ? std::string{"esc"} : bash.cancel_key;
+  const std::string spinner_line =
+      theme.Fg(color_tok, frame) + " " +
+      theme.Fg(ThemeToken::kMuted, "Running... (" + cancel_key + " to cancel)");
+  for (const std::string& wline :
+       WrapAnsiText(spinner_line, layout.content_w)) {
+    out.push_back(layout.left_pad + wline);
+  }
+
+  out.push_back(border);
+  return out;
+}
+
+void AppendLiveBlock(std::vector<std::string>& lines,
+                     std::vector<std::string> block) {
+  if (block.empty()) {
+    return;
+  }
+  if (!lines.empty()) {
+    lines.emplace_back();
+  }
+  lines.insert(lines.end(), std::make_move_iterator(block.begin()),
+               std::make_move_iterator(block.end()));
 }
 
 std::vector<std::string> RenderSummaryCard(
@@ -631,6 +744,26 @@ std::vector<std::string> TranscriptView::RenderNotice(
     }
   }
   return out;
+}
+
+void TranscriptView::AppendLiveTail(const pike::session::ReadModelBase& base,
+                                    int width, const Theme& theme,
+                                    const TranscriptRenderOptions& options,
+                                    std::vector<std::string>& lines) const {
+  std::vector<std::string> assistant_tail;
+  AppendAssistantThinkingAndText(
+      base.streaming_reasoning, base.streaming_text, width, theme, options,
+      /*collapse_hidden_thinking=*/false, assistant_tail);
+  AppendLiveBlock(lines, std::move(assistant_tail));
+
+  for (const pike::session::ActiveToolExecution& tool : base.active_tools) {
+    AppendLiveBlock(lines, RenderLiveActiveTool(tool, width, theme, options));
+  }
+
+  if (options.live_user_bash != nullptr && options.live_user_bash->active) {
+    AppendLiveBlock(lines, RenderLiveUserBash(*options.live_user_bash, width,
+                                              theme, options));
+  }
 }
 
 }  // namespace pike::tui
