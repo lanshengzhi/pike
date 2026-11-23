@@ -80,7 +80,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   }
   Result<std::string> CommitRecord(const ConversationRecord& record) override;
   std::vector<QueuedPrompt> TakeQueuedPrompts(PromptDelivery delivery) override;
-  void PrepareToolBatch() override;
+  pike::tools::ToolBatchContext BeginToolBatch() override;
   std::vector<pike::ai::ToolSchema> TakePendingToolsAdded() override;
   void OnPromptRunFinished(const void* run_ptr,
                            std::optional<pike::Error> error) override;
@@ -88,7 +88,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   // ---- Coordinator lifecycle & helpers ----------------------------------
   void FinishConstruction();
   void AttachPipelineObservers();
-  void RefreshBashSessionEnv();
+  [[nodiscard]] pike::tools::BashSessionEnv BuildBashSessionEnv() const;
   void SyncActiveToolsFromHistory();
 
   // Implemented in src/session/SessionResourceSync.cpp.

@@ -257,13 +257,14 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
 void SessionCoordinator::Impl::FinishConstruction() {
   AttachPipelineObservers();
   SyncActiveToolsFromHistory();
-  RefreshBashSessionEnv();
 }
 
-void SessionCoordinator::Impl::PrepareToolBatch() {
-  RefreshBashSessionEnv();
-  pipeline.SetCodemodeStoreJson(BuildCodemodeStoreJson(history));
+pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
   pending_tools_added.clear();
+  return pike::tools::ToolBatchContext{
+      .bash_session_env = BuildBashSessionEnv(),
+      .codemode_store_json = BuildCodemodeStoreJson(history),
+  };
 }
 
 std::vector<pike::ai::ToolSchema>
@@ -333,7 +334,8 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
       });
 }
 
-void SessionCoordinator::Impl::RefreshBashSessionEnv() {
+pike::tools::BashSessionEnv SessionCoordinator::Impl::BuildBashSessionEnv()
+    const {
   const std::optional<pike::ai::ModelInfo> info =
       adapter.ResolveModel(config.model);
   pike::tools::BashSessionEnv env;
@@ -345,7 +347,7 @@ void SessionCoordinator::Impl::RefreshBashSessionEnv() {
   if (info.has_value() && !info->provider.empty()) {
     env.provider = info->provider;
   }
-  pipeline.SetBashSessionEnv(std::move(env));
+  return env;
 }
 
 void SessionCoordinator::Impl::SyncActiveToolsFromHistory() {
@@ -375,7 +377,6 @@ Result<std::string> SessionCoordinator::Impl::CommitRecord(
   const std::string after_file{history.session_file()};
   if (after_file != before_file) {
     Publish(SessionSettingsChanged{.session_file = after_file});
-    RefreshBashSessionEnv();
   }
   // If a pending explicit session name was auto-flushed as an extra preceding
   // SessionInfoRecord, publish every newly appended entry in order.
@@ -480,7 +481,6 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
         .model = config.model,
     });
   }
-  RefreshBashSessionEnv();
   return Ok();
 }
 
@@ -498,7 +498,6 @@ Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
   } else {
     Publish(SessionSettingsChanged{.thinking_level = level_name});
   }
-  RefreshBashSessionEnv();
   return Ok();
 }
 

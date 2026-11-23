@@ -25,6 +25,24 @@ namespace pike::test {
 inline std::vector<pike::tools::ToolOutcome> ExecuteBatchSync(
     pike::EventLoop& loop, pike::tools::ToolPipeline& pipeline,
     std::span<const pike::tools::ToolCallRequest> calls,
+    pike::tools::ToolBatchContext context,
+    std::chrono::milliseconds timeout = std::chrono::seconds{60}) {
+  std::optional<std::vector<pike::tools::ToolOutcome>> outcomes{};
+  const pike::OpId op = pipeline.StartBatch(
+      calls, std::move(context),
+      [&outcomes](std::vector<pike::tools::ToolOutcome> res) {
+        outcomes = std::move(res);
+      });
+  if (!outcomes.has_value()) {
+    (void)loop.RunUntil(op, pike::EventLoop::Now() + timeout);
+  }
+  return outcomes.has_value() ? std::move(*outcomes)
+                              : std::vector<pike::tools::ToolOutcome>{};
+}
+
+inline std::vector<pike::tools::ToolOutcome> ExecuteBatchSync(
+    pike::EventLoop& loop, pike::tools::ToolPipeline& pipeline,
+    std::span<const pike::tools::ToolCallRequest> calls,
     std::chrono::milliseconds timeout = std::chrono::seconds{60}) {
   std::optional<std::vector<pike::tools::ToolOutcome>> outcomes{};
   const pike::OpId op = pipeline.StartBatch(

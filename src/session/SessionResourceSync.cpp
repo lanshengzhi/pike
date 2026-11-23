@@ -226,7 +226,6 @@ void SessionCoordinator::Impl::RebuildSystemPromptSections() {
     return;
   }
   RebuildSystemPromptForSnapshot(config, pipeline, *current_resources);
-  RefreshBashSessionEnv();
 }
 
 void SessionCoordinator::Impl::ApplyResourceSnapshot(
@@ -248,7 +247,6 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
   }
 
   RebuildSystemPromptForSnapshot(config, pipeline, snapshot);
-  RefreshBashSessionEnv();
 
   ++reload_generation;
   ReadResources projected =

@@ -58,6 +58,7 @@ struct ToolPipeline::Impl::BatchState
   Impl* impl{nullptr};
   std::shared_ptr<bool> alive{};
   pike::OpId op{0};
+  ToolBatchContext context{};
   std::vector<std::optional<detail::ValidatedCall>> validated{};
   std::vector<ScheduleStep> schedule{};
   std::vector<ToolOutcome> outcomes{};
@@ -184,7 +185,7 @@ struct ToolPipeline::Impl::BatchState
           };
           self->codemode_running = true;
           self->outcomes[idx] = self->impl->ExecuteCodemode(
-              c.request, std::get<detail::CodemodeArgs>(c.args));
+              c.request, std::get<detail::CodemodeArgs>(c.args), self->context);
           self->codemode_running = false;
           self->active_cancel = {};
           if (*self->alive) {
@@ -258,7 +259,9 @@ struct ToolPipeline::Impl::BatchState
       }
       if (call.spec->kind == detail::ToolKind::kBash) {
         if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
-              return impl->StartBashCall(call, std::move(done_cb));
+              return impl->StartBashCall(call,
+                                         impl->ResolveBashSessionEnv(context),
+                                         std::move(done_cb));
             })) {
           return;
         }
@@ -284,8 +287,7 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
     : loop(loop_ref),
       config(std::move(cfg)),
       procs(loop_ref),
-      selection(config.selection),
-      bash_session_env(config.bash_session_env) {
+      selection(config.selection) {
   if (config.workspace_root.empty()) {
     config_error = pike::MakeError(pike::ErrorCode::kInvalidArgument,
                                    "tool pipeline requires a workspace_root");
@@ -312,7 +314,7 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
   sandbox_config.wall_clock_timeout = config.codemode_default_timeout;
   sandbox_config.host_invoker = [this](const CodemodeHostCall& call,
                                        CodemodeHostCallback complete) {
-    return StartHostCall(call, std::move(complete));
+    return StartHostCall(call, config.bash_session_env, std::move(complete));
   };
   sandbox = std::make_unique<CodemodeSandbox>(loop, std::move(sandbox_config));
 }
@@ -919,8 +921,24 @@ pike::AsyncOp ToolPipeline::Impl::StartDynamicCall(
                                std::move(dyn_op.cancel));
 }
 
+const BashSessionEnv& ToolPipeline::Impl::ResolveBashSessionEnv(
+    const ToolBatchContext& context) const noexcept {
+  return context.bash_session_env.has_value() ? *context.bash_session_env
+                                              : config.bash_session_env;
+}
+
+std::string ToolPipeline::Impl::ResolveCodemodeStoreJson(
+    const ToolBatchContext& context) const {
+  if (context.codemode_store_json.has_value() &&
+      !context.codemode_store_json->empty()) {
+    return *context.codemode_store_json;
+  }
+  return "{}";
+}
+
 pike::AsyncOp ToolPipeline::Impl::StartBashCall(
-    const detail::ValidatedCall& call, SingleToolCallback on_complete) {
+    const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
+    SingleToolCallback on_complete) {
   const auto& args = std::get<detail::BashArgs>(call.args);
   const pike::EventLoop::Milliseconds timeout =
       detail::BashTimeout(args, config);
@@ -931,7 +949,7 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
       .deadline = started_at + timeout,
       .working_directory = config.workspace_root,
   };
-  detail::ApplyBashSessionEnv(spawn_cfg, bash_session_env);
+  detail::ApplyBashSessionEnv(spawn_cfg, bash_env);
   Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
 
   struct BashCallState {
@@ -1072,15 +1090,6 @@ void ToolPipeline::SetOutputObserver(OutputObserver observer) {
 
 void ToolPipeline::SetToolsActivatedObserver(ToolsActivatedObserver observer) {
   impl_->config.tools_activated_observer = std::move(observer);
-}
-
-void ToolPipeline::SetBashSessionEnv(BashSessionEnv env) {
-  impl_->bash_session_env = std::move(env);
-}
-
-void ToolPipeline::SetCodemodeStoreJson(std::string store_json) {
-  impl_->codemode_store_json =
-      store_json.empty() ? std::string{"{}"} : std::move(store_json);
 }
 
 void ToolPipeline::SetCodemodeModelBridge(
@@ -1296,11 +1305,18 @@ bool ToolPipeline::HasTool(std::string_view name) const {
 
 pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
                                     BatchCallback on_complete) {
+  return StartBatch(calls, ToolBatchContext{}, std::move(on_complete));
+}
+
+pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
+                                    ToolBatchContext context,
+                                    BatchCallback on_complete) {
   const pike::OpId op = impl_->loop.CreateOp();
   auto batch = std::make_shared<Impl::BatchState>();
   batch->impl = impl_.get();
   batch->alive = impl_->alive;
   batch->op = op;
+  batch->context = std::move(context);
   batch->on_complete = std::move(on_complete);
   batch->outcomes.resize(calls.size());
 

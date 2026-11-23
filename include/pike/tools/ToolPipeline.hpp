@@ -59,6 +59,20 @@ struct BashSessionEnv {
   bool operator==(const BashSessionEnv&) const = default;
 };
 
+// Immutable per-batch session context supplied to ToolPipeline::StartBatch().
+// Carries batch-scoped session environment and Codemode store snapshots so
+// consecutive or overlapping batches never share mutable pipeline state.
+struct ToolBatchContext {
+  // Optional per-command session env vars injected into LLM `bash` calls
+  // (including `tools.bash()` invoked from Codemode). When unset, falls back
+  // to `ToolPipeline::Config::bash_session_env`.
+  std::optional<BashSessionEnv> bash_session_env{};
+  // Optional branch-scoped initial JSON object for Codemode `load()` /
+  // `store()`. When unset or empty, defaults to `"{}"`.
+  std::optional<std::string> codemode_store_json{};
+  bool operator==(const ToolBatchContext&) const = default;
+};
+
 // Active tool selection policy derived from CLI flags (`--tools`,
 // `--exclude-tools`, `--no-builtin-tools`, `--no-tools`), `settings.json`
 // (`defaultTools`, `codemode.mode`, `codemode.inlineBudget`), and MCP
@@ -300,9 +314,15 @@ class ToolPipeline {
                               bool auto_enable_codemode = true);
 
   // Starts all five stages over one batch asynchronously on the EventLoop
-  // without blocking. Returns a non-zero OpId completed when the batch
-  // finishes; `on_complete` is invoked exactly once with outcomes in the
-  // original request order, one per request, including failures.
+  // without blocking, using an explicit immutable per-batch context. Returns a
+  // non-zero OpId completed when the batch finishes; `on_complete` is invoked
+  // exactly once with outcomes in the original request order, one per request,
+  // including failures.
+  [[nodiscard]] pike::OpId StartBatch(std::span<const ToolCallRequest> calls,
+                                      ToolBatchContext context,
+                                      BatchCallback on_complete);
+
+  // Convenience overload forwarding a default ToolBatchContext{}.
   [[nodiscard]] pike::OpId StartBatch(std::span<const ToolCallRequest> calls,
                                       BatchCallback on_complete);
 
@@ -327,8 +347,6 @@ class ToolPipeline {
   void SetExecutionObserver(ExecutionObserver observer);
   void SetOutputObserver(OutputObserver observer);
   void SetToolsActivatedObserver(ToolsActivatedObserver observer);
-  void SetBashSessionEnv(BashSessionEnv env);
-  void SetCodemodeStoreJson(std::string store_json);
   void SetCodemodeModelBridge(std::optional<CodemodeModelBridge> bridge);
   void SetCodemodeConfig(std::string mode, std::size_t inline_budget);
 

@@ -40,9 +40,10 @@ class PromptRunHost {
   [[nodiscard]] virtual std::vector<QueuedPrompt> TakeQueuedPrompts(
       PromptDelivery delivery) = 0;
 
-  // Prepares pipeline runtime context (bash session env, codemode store, and
-  // deferred-tool activation buffer) immediately before starting a tool batch.
-  virtual void PrepareToolBatch() = 0;
+  // Resets the deferred-tool activation buffer and snapshots a fresh immutable
+  // ToolBatchContext (bash session env and branch-scoped codemode store JSON)
+  // immediately before starting a tool batch.
+  [[nodiscard]] virtual pike::tools::ToolBatchContext BeginToolBatch() = 0;
   [[nodiscard]] virtual std::vector<pike::ai::ToolSchema>
   TakePendingToolsAdded() = 0;
 

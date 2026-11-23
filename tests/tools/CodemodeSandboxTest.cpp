@@ -116,14 +116,15 @@ std::string CodemodeArguments(std::string_view script,
 
 ToolOutcome RunCodemode(pike::EventLoop& loop, ToolPipeline& pipeline,
                         std::string_view script,
-                        std::optional<std::uint64_t> timeout_ms = {}) {
+                        std::optional<std::uint64_t> timeout_ms = {},
+                        pike::tools::ToolBatchContext context = {}) {
   const std::vector<ToolCallRequest> calls{ToolCallRequest{
       .id = "call_codemode",
       .name = "codemode",
       .arguments = CodemodeArguments(script, timeout_ms),
   }};
   const std::vector<ToolOutcome> outcomes =
-      pike::test::ExecuteBatchSync(loop, pipeline, calls);
+      pike::test::ExecuteBatchSync(loop, pipeline, calls, std::move(context));
   REQUIRE(outcomes.size() == 1);
   return outcomes[0];
 }
@@ -684,9 +685,8 @@ TEST_CASE(
   };
   pipeline.SetCodemodeModelBridge(std::move(bridge));
 
-  pipeline.SetCodemodeStoreJson(R"({"seeded":42})");
-
-  const ToolOutcome outcome = RunCodemode(loop, pipeline, R"(
+  const ToolOutcome outcome = RunCodemode(
+      loop, pipeline, R"(
     text("hello text");
     console.log("console line");
     image("data:image/png;base64,iVBORw0KGgo=");
@@ -718,7 +718,9 @@ TEST_CASE(
     }));
     exit();
     text("unreachable after exit");
-  )");
+  )",
+      /*timeout_ms=*/std::nullopt,
+      pike::tools::ToolBatchContext{.codemode_store_json = R"({"seeded":42})"});
 
   CAPTURE(outcome.error.message);
   REQUIRE(outcome.success == true);

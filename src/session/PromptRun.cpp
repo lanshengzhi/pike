@@ -864,7 +864,7 @@ struct SessionCoordinator::Impl::PromptRun
   }
 
   void StartToolBatch(const std::vector<pike::ai::ToolCall>& tool_calls) {
-    host.PrepareToolBatch();
+    pike::tools::ToolBatchContext batch_ctx = host.BeginToolBatch();
 
     std::vector<pike::tools::ToolCallRequest> batch;
     batch.reserve(tool_calls.size());
@@ -878,8 +878,9 @@ struct SessionCoordinator::Impl::PromptRun
     auto self = shared_from_this();
     auto batch_done = std::make_shared<bool>(false);
     const pike::OpId op = host.Pipeline().StartBatch(
-        batch, [self, batch_done, batch_copy = batch](
-                   std::vector<pike::tools::ToolOutcome> outcomes) {
+        batch, std::move(batch_ctx),
+        [self, batch_done,
+         batch_copy = batch](std::vector<pike::tools::ToolOutcome> outcomes) {
           if (!*self->alive || self->finished || *batch_done) {
             return;
           }

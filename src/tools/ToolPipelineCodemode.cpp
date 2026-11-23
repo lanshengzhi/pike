@@ -359,6 +359,7 @@ void AppendInlineCatalogGroups(std::string& desc,
 
 struct ToolPipeline::Impl::HostJob {
   detail::ValidatedCall call;
+  BashSessionEnv bash_session_env{};
   CodemodeHostCallback complete{};
   pike::AsyncOp operation{};
   bool concurrent{false};  // bash, grep, find, and dynamic (MCP) tools overlap.
@@ -502,7 +503,8 @@ std::string ToolPipeline::Impl::BuildCodemodeDescription(
 }
 
 ToolOutcome ToolPipeline::Impl::ExecuteCodemode(
-    const ToolCallRequest& request, const detail::CodemodeArgs& args) {
+    const ToolCallRequest& request, const detail::CodemodeArgs& args,
+    const ToolBatchContext& context) {
   const auto started_at = pike::EventLoop::Now();
   const std::chrono::milliseconds timeout =
       args.options.timeout_ms.has_value()
@@ -514,8 +516,13 @@ ToolOutcome ToolPipeline::Impl::ExecuteCodemode(
       .script = args.code,
       .timeout = timeout,
       .tools = BuildCodemodeCallableTools(),
-      .initial_store_json = codemode_store_json,
+      .initial_store_json = ResolveCodemodeStoreJson(context),
       .models = codemode_model_bridge,
+      .host_invoker =
+          [this, bash_env = ResolveBashSessionEnv(context)](
+              const CodemodeHostCall& call, CodemodeHostCallback complete) {
+            return StartHostCall(call, bash_env, std::move(complete));
+          },
   };
   auto result = sandbox->Run(run_input);
   const double wall_seconds =
@@ -583,10 +590,11 @@ void ToolPipeline::Impl::StartHostJob(const std::shared_ptr<HostJob>& job) {
       FinishHostJob(job, ToHostOutcome(std::move(outcome), prefer_structured));
     });
   } else if (job->call.spec->kind == detail::ToolKind::kBash) {
-    op = StartBashCall(job->call, [this, job](ToolOutcome outcome) {
-      FinishHostJob(job, ToHostOutcome(std::move(outcome),
-                                       /*prefer_structured=*/true));
-    });
+    op = StartBashCall(
+        job->call, job->bash_session_env, [this, job](ToolOutcome outcome) {
+          FinishHostJob(job, ToHostOutcome(std::move(outcome),
+                                           /*prefer_structured=*/true));
+        });
   } else if (job->call.spec->kind == detail::ToolKind::kGrep ||
              job->call.spec->kind == detail::ToolKind::kFind) {
     op = StartSearchCall(job->call, [this, job](ToolOutcome outcome) {
@@ -669,6 +677,7 @@ std::size_t ToolPipeline::Impl::CancelAllHostJobs() {
 }
 
 pike::AsyncOp ToolPipeline::Impl::StartHostCall(const CodemodeHostCall& call,
+                                                const BashSessionEnv& bash_env,
                                                 CodemodeHostCallback complete) {
   const auto reject = [&complete](pike::Error error) {
     complete(CodemodeHostOutcome{
@@ -696,6 +705,7 @@ pike::AsyncOp ToolPipeline::Impl::StartHostCall(const CodemodeHostCall& call,
                     checked->spec->kind == detail::ToolKind::kGrep ||
                     checked->spec->kind == detail::ToolKind::kFind;
   job->call = std::move(*checked);
+  job->bash_session_env = bash_env;
   job->complete = std::move(complete);
   host_jobs.push_back(job);
   DrainHostJobs();

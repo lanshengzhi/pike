@@ -167,7 +167,6 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .forked_editor_text = std::move(forked_editor_text),
   });
   SyncActiveToolsFromHistory();
-  RefreshBashSessionEnv();
 }
 
 Result<void> SessionCoordinator::Impl::SubmitNewSession(

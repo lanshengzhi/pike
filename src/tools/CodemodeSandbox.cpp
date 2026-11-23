@@ -352,7 +352,8 @@ struct CodemodeSandbox::Impl {
 
     auto state = std::make_shared<detail::RunState>();
     state->loop = &loop;
-    state->invoker = config.host_invoker;
+    state->invoker =
+        input.host_invoker ? input.host_invoker : config.host_invoker;
     state->tools = input.tools.empty() ? DefaultToolDescriptors() : input.tools;
     state->models = input.models;
     state->budget = budget;

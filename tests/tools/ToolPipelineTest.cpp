@@ -1758,21 +1758,201 @@ TEST_CASE("ToolPipeline bash: injects PIKE_* session env vars") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
-  pipeline.SetBashSessionEnv(pike::tools::BashSessionEnv{
-      .session_id = "sess-123",
-      .session_file = "/tmp/sess-123.jsonl",
-      .model = "claude-sonnet",
-      .reasoning_level = "high",
-      .provider = "anthropic",
-  });
-
-  const ToolOutcome outcome = RunOne(
-      loop, pipeline, "env_check", "bash",
-      R"({"command":"printf '%s|%s|%s|%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_SESSION_FILE\" \"$PIKE_MODEL\" \"$PIKE_REASONING_LEVEL\" \"$PIKE_PROVIDER\""})");
-  REQUIRE(outcome.success);
-  CHECK(outcome.content.find(
+  const std::vector<ToolCallRequest> calls{ToolCallRequest{
+      .id = "env_check",
+      .name = "bash",
+      .arguments =
+          R"({"command":"printf '%s|%s|%s|%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_SESSION_FILE\" \"$PIKE_MODEL\" \"$PIKE_REASONING_LEVEL\" \"$PIKE_PROVIDER\""})",
+  }};
+  const std::vector<ToolOutcome> outcomes = pike::test::ExecuteBatchSync(
+      loop, pipeline, calls,
+      pike::tools::ToolBatchContext{
+          .bash_session_env =
+              pike::tools::BashSessionEnv{
+                  .session_id = "sess-123",
+                  .session_file = "/tmp/sess-123.jsonl",
+                  .model = "claude-sonnet",
+                  .reasoning_level = "high",
+                  .provider = "anthropic",
+              },
+      });
+  REQUIRE(outcomes.size() == 1);
+  REQUIRE(outcomes[0].success);
+  CHECK(outcomes[0].content.find(
             "sess-123|/tmp/sess-123.jsonl|claude-sonnet|high|anthropic") !=
         std::string::npos);
+}
+
+TEST_CASE(
+    "ToolPipeline ToolBatchContext: isolates bash_session_env and "
+    "codemode_store_json across batches") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline{loop,
+                        {
+                            .workspace_root = workspace.Path(),
+                            .bash_session_env =
+                                pike::tools::BashSessionEnv{
+                                    .session_id = "default-sess",
+                                    .session_file = "/tmp/default.jsonl",
+                                    .model = "default-model",
+                                    .reasoning_level = "low",
+                                    .provider = "default-provider",
+                                },
+                        }};
+
+  const ToolCallRequest env_bash{
+      .id = "b_env",
+      .name = "bash",
+      .arguments =
+          R"({"command":"printf '[%s|%s|%s|%s|%s]' \"$PIKE_SESSION_ID\" \"$PIKE_SESSION_FILE\" \"$PIKE_MODEL\" \"$PIKE_REASONING_LEVEL\" \"$PIKE_PROVIDER\""})",
+  };
+  const ToolCallRequest cm_probe{
+      .id = "cm_probe",
+      .name = "codemode",
+      .arguments =
+          R"({"code":"const prev_mutated = load(\"mutated\") ?? null; const nested = await tools.bash({ command: \"printf '<%s|%s>' \\\"$PIKE_SESSION_ID\\\" \\\"$PIKE_MODEL\\\"\" }); store(\"mutated\", 99); return JSON.stringify({ token: load(\"token\") ?? null, only_a: load(\"only_a\") ?? null, prev_mutated, nested: nested.output });"})",
+  };
+
+  SUBCASE("consecutive batches do not leak context and default falls back") {
+    const std::vector<ToolCallRequest> calls{env_bash, cm_probe};
+
+    const std::vector<ToolOutcome> batch_a = pike::test::ExecuteBatchSync(
+        loop, pipeline, calls,
+        pike::tools::ToolBatchContext{
+            .bash_session_env =
+                pike::tools::BashSessionEnv{
+                    .session_id = "sess-alpha",
+                    .session_file = "/tmp/alpha.jsonl",
+                    .model = "model-a",
+                    .reasoning_level = "high",
+                    .provider = "prov-a",
+                },
+            .codemode_store_json = R"({"token":"alpha","only_a":1})",
+        });
+    REQUIRE(batch_a.size() == 2);
+    REQUIRE(batch_a[0].success);
+    CHECK(batch_a[0].content.find(
+              "[sess-alpha|/tmp/alpha.jsonl|model-a|high|prov-a]") !=
+          std::string::npos);
+    REQUIRE(batch_a[1].success);
+    CHECK(batch_a[1].content.find(R"("token":"alpha")") != std::string::npos);
+    CHECK(batch_a[1].content.find(R"("only_a":1)") != std::string::npos);
+    CHECK(batch_a[1].content.find(R"("prev_mutated":null)") !=
+          std::string::npos);
+    CHECK(batch_a[1].content.find("<sess-alpha|model-a>") != std::string::npos);
+    REQUIRE(batch_a[1].codemode_store_delta_json.has_value());
+
+    const std::vector<ToolOutcome> batch_b = pike::test::ExecuteBatchSync(
+        loop, pipeline, calls,
+        pike::tools::ToolBatchContext{
+            .bash_session_env =
+                pike::tools::BashSessionEnv{
+                    .session_id = "sess-beta",
+                    .session_file = "/tmp/beta.jsonl",
+                    .model = "model-b",
+                    .reasoning_level = "medium",
+                    .provider = "prov-b",
+                },
+            .codemode_store_json = R"({"token":"beta"})",
+        });
+    REQUIRE(batch_b.size() == 2);
+    REQUIRE(batch_b[0].success);
+    CHECK(batch_b[0].content.find(
+              "[sess-beta|/tmp/beta.jsonl|model-b|medium|prov-b]") !=
+          std::string::npos);
+    REQUIRE(batch_b[1].success);
+    CHECK(batch_b[1].content.find(R"("token":"beta")") != std::string::npos);
+    CHECK(batch_b[1].content.find(R"("only_a":null)") != std::string::npos);
+    CHECK(batch_b[1].content.find(R"("prev_mutated":null)") !=
+          std::string::npos);
+    CHECK(batch_b[1].content.find("<sess-beta|model-b>") != std::string::npos);
+
+    // Default overload (ToolBatchContext{}) falls back to
+    // Config::bash_session_env and empty "{}" codemode store without any leaked
+    // state from batch_a/batch_b.
+    const std::vector<ToolOutcome> batch_default =
+        pike::test::ExecuteBatchSync(loop, pipeline, calls);
+    REQUIRE(batch_default.size() == 2);
+    REQUIRE(batch_default[0].success);
+    CHECK(batch_default[0].content.find(
+              "[default-sess|/tmp/default.jsonl|default-model|low|"
+              "default-provider]") != std::string::npos);
+    REQUIRE(batch_default[1].success);
+    CHECK(batch_default[1].content.find(R"("token":null)") !=
+          std::string::npos);
+    CHECK(batch_default[1].content.find(R"("prev_mutated":null)") !=
+          std::string::npos);
+    CHECK(batch_default[1].content.find("<default-sess|default-model>") !=
+          std::string::npos);
+
+    // Explicit empty BashSessionEnv overrides Config::bash_session_env cleanly.
+    const std::vector<ToolCallRequest> bash_only{env_bash};
+    const std::vector<ToolOutcome> batch_cleared = pike::test::ExecuteBatchSync(
+        loop, pipeline, bash_only,
+        pike::tools::ToolBatchContext{
+            .bash_session_env = pike::tools::BashSessionEnv{},
+        });
+    REQUIRE(batch_cleared.size() == 1);
+    REQUIRE(batch_cleared[0].success);
+    CHECK(batch_cleared[0].content.find("[||||]") != std::string::npos);
+  }
+
+  SUBCASE("overlapping concurrent batches retain independent bash contexts") {
+    const std::vector<ToolCallRequest> slow_call{ToolCallRequest{
+        .id = "b_slow",
+        .name = "bash",
+        .arguments =
+            R"({"command":"sleep 0.03; printf '[%s|%s]' \"$PIKE_SESSION_ID\" \"$PIKE_MODEL\""})",
+    }};
+    const std::vector<ToolCallRequest> fast_call{ToolCallRequest{
+        .id = "b_fast",
+        .name = "bash",
+        .arguments =
+            R"({"command":"printf '[%s|%s]' \"$PIKE_SESSION_ID\" \"$PIKE_MODEL\""})",
+    }};
+
+    std::optional<std::vector<ToolOutcome>> out1;
+    std::optional<std::vector<ToolOutcome>> out2;
+    const pike::OpId op1 = pipeline.StartBatch(
+        slow_call,
+        pike::tools::ToolBatchContext{
+            .bash_session_env =
+                pike::tools::BashSessionEnv{
+                    .session_id = "overlap-1",
+                    .model = "model-1",
+                },
+        },
+        [&out1](std::vector<ToolOutcome> res) { out1 = std::move(res); });
+    const pike::OpId op2 = pipeline.StartBatch(
+        fast_call,
+        pike::tools::ToolBatchContext{
+            .bash_session_env =
+                pike::tools::BashSessionEnv{
+                    .session_id = "overlap-2",
+                    .model = "model-2",
+                },
+        },
+        [&out2](std::vector<ToolOutcome> res) { out2 = std::move(res); });
+
+    const auto deadline = pike::EventLoop::Now() + std::chrono::seconds{10};
+    if (!out2.has_value()) {
+      (void)loop.RunUntil(op2, deadline);
+    }
+    if (!out1.has_value()) {
+      (void)loop.RunUntil(op1, deadline);
+    }
+
+    REQUIRE(out1.has_value());
+    REQUIRE(out1->size() == 1);
+    REQUIRE((*out1)[0].success);
+    CHECK((*out1)[0].content.find("[overlap-1|model-1]") != std::string::npos);
+
+    REQUIRE(out2.has_value());
+    REQUIRE(out2->size() == 1);
+    REQUIRE((*out2)[0].success);
+    CHECK((*out2)[0].content.find("[overlap-2|model-2]") != std::string::npos);
+  }
 }
 
 TEST_CASE("ToolPipeline built-in search tools: grep, find, and ls") {

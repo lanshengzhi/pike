@@ -108,6 +108,9 @@ struct CodemodeRunInput {
   std::string initial_store_json{"{}"};
   // Optional `models.*` runtime when classifier or image models are available.
   std::optional<CodemodeModelBridge> models{};
+  // Optional per-run host invoker override; falls back to
+  // `CodemodeSandboxConfig::host_invoker` when empty.
+  CodemodeHostInvoker host_invoker{};
 };
 
 struct CodemodeResult {
