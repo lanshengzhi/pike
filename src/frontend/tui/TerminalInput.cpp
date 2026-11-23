@@ -13,6 +13,8 @@ namespace {
 
 constexpr int kKittyFunctionalPuaStart = 57344;
 constexpr int kKittyFunctionalPuaEnd = 63743;
+constexpr std::string_view kBracketedPasteStart = "\x1b[200~";
+constexpr std::string_view kBracketedPasteEnd = "\x1b[201~";
 
 std::size_t Utf8SequenceLength(unsigned char lead) {
   if (lead < 0x80) return 1;
@@ -969,7 +971,9 @@ bool ConsumeLegacyEscAfter(std::string_view pending, std::size_t& index,
 
 bool ConsumeEscapeSequence(std::string_view pending, std::size_t& index,
                            bool hold_trailing_esc, bool kitty_protocol_active,
-                           std::vector<InputEvent>& events) {
+                           std::vector<InputEvent>& events,
+                           bool& entered_paste) {
+  entered_paste = false;
   const std::size_t remaining = pending.size() - index;
   if (remaining == 1) {
     if (hold_trailing_esc) {
@@ -1017,6 +1021,11 @@ bool ConsumeEscapeSequence(std::string_view pending, std::size_t& index,
   }
   const std::string_view sequence =
       pending.substr(index, final_index - index + 1);
+  if (second == '[' && sequence == kBracketedPasteStart) {
+    entered_paste = true;
+    index = final_index + 1;
+    return true;
+  }
   const std::string_view body =
       pending.substr(index + 2, final_index - index - 2);
   const char final_byte = pending[final_index];
@@ -1074,13 +1083,44 @@ std::vector<InputEvent> TerminalInputParser::Feed(std::string_view bytes,
 
   std::size_t index = 0;
   while (index < pending_.size()) {
+    if (in_paste_) {
+      const std::size_t prev_size = paste_buffer_.size();
+      paste_buffer_.append(pending_.data() + index, pending_.size() - index);
+      const std::size_t overlap = kBracketedPasteEnd.size() - 1;
+      const std::size_t search_from =
+          prev_size > overlap ? prev_size - overlap : 0;
+      const std::size_t end_pos =
+          paste_buffer_.find(kBracketedPasteEnd, search_from);
+      if (end_pos == std::string::npos) {
+        index = pending_.size();
+        break;
+      }
+      const std::size_t consumed_from_pending =
+          (end_pos + kBracketedPasteEnd.size()) - prev_size;
+      paste_buffer_.resize(end_pos);
+      events.push_back(InputEvent{
+          .key = Key::kPaste,
+          .text = std::move(paste_buffer_),
+      });
+      paste_buffer_.clear();
+      in_paste_ = false;
+      index += consumed_from_pending;
+      continue;
+    }
+
     const unsigned char byte = static_cast<unsigned char>(pending_[index]);
 
     if (byte == 0x1B) {
       flush_text();
+      bool entered_paste = false;
       if (!ConsumeEscapeSequence(pending_, index, hold_trailing_esc,
-                                 kitty_protocol_active_, events)) {
+                                 kitty_protocol_active_, events,
+                                 entered_paste)) {
         break;
+      }
+      if (entered_paste) {
+        in_paste_ = true;
+        paste_buffer_.clear();
       }
       continue;
     }
@@ -1119,7 +1159,7 @@ std::vector<InputEvent> TerminalInputParser::Feed(std::string_view bytes,
 
 std::vector<InputEvent> TerminalInputParser::FlushPendingEscape() {
   std::vector<InputEvent> events;
-  if (pending_ == "\x1b") {
+  if (!in_paste_ && pending_ == "\x1b") {
     pending_.clear();
     events.push_back(InputEvent{.key = Key::kEscape});
   }

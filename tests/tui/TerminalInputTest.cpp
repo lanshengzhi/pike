@@ -223,10 +223,15 @@ TEST_CASE("TerminalInput: an incomplete escape sequence waits for more bytes") {
 TEST_CASE("TerminalInput: a lone Escape is reported immediately") {
   TerminalInputParser parser;
   CHECK(Keys(parser.Feed("\x1b")) == std::vector<Key>{Key::kEscape});
-  // And an unknown CSI sequence keeps the parser in sync without emitting a
+  // An unknown CSI sequence keeps the parser in sync without emitting a
   // bogus key.
-  CHECK(parser.Feed("\x1b[200~").empty());
+  CHECK(parser.Feed("\x1b[999~").empty());
   CHECK(Keys(parser.Feed("x")) == std::vector<Key>{Key::kText});
+  // A bracketed paste sequence emits Key::kPaste with its buffered payload.
+  const std::vector<InputEvent> pasted = parser.Feed("\x1b[200~abc\x1b[201~");
+  REQUIRE(pasted.size() == 1);
+  CHECK(pasted[0].key == Key::kPaste);
+  CHECK(pasted[0].text == "abc");
 }
 
 TEST_CASE("TerminalInput: text and line keys are invariant under every split") {
@@ -536,7 +541,7 @@ TEST_CASE(
 
   SUBCASE("an unknown CSI sequence is consumed without desync") {
     TerminalInputParser parser;
-    CHECK(parser.Feed("\x1b[200~").empty());
+    CHECK(parser.Feed("\x1b[999~").empty());
     CHECK(Keys(parser.Feed("x")) == std::vector<Key>{Key::kText});
   }
 }
@@ -980,5 +985,142 @@ TEST_CASE(
     }
     CAPTURE(split);
     CHECK(project(events) == expected);
+  }
+}
+
+TEST_CASE(
+    "TerminalInput: bracketed paste buffering and chunk-split invariance") {
+  SUBCASE("complete, empty, and stray end marker handling") {
+    TerminalInputParser parser;
+    const auto ev = parser.Feed("\x1b[200~hello world\x1b[201~");
+    REQUIRE(ev.size() == 1);
+    CHECK(ev[0].key == Key::kPaste);
+    CHECK(ev[0].text == "hello world");
+    CHECK(CanonicalKeyId(ev[0]).empty());
+
+    const auto empty_paste = parser.Feed("\x1b[200~\x1b[201~");
+    REQUIRE(empty_paste.size() == 1);
+    CHECK(empty_paste[0].key == Key::kPaste);
+    CHECK(empty_paste[0].text.empty());
+
+    // Stray end marker outside paste mode is ignored without desyncing.
+    CHECK(parser.Feed("\x1b[201~").empty());
+    const auto after = parser.Feed("ok");
+    REQUIRE(after.size() == 1);
+    CHECK(after[0].key == Key::kText);
+    CHECK(after[0].text == "ok");
+  }
+
+  SUBCASE("paste preserves inner escapes, CRLF, :3u, NUL, Ctrl, and UTF-8") {
+    std::string payload = "line1\r\nline2\rline3\n";
+    payload += "\x1b[13;2:3u";
+    payload += "\x1b[31mred\x1b[0m";
+    payload.push_back('\0');
+    payload.push_back('\x03');
+    payload += "\xE4\xB8\x96\xF0\x9F\x8E\x89";
+    payload += "\x1b[200~nested";
+
+    std::string stream = "pre";
+    stream += "\x1b[200~";
+    stream += payload;
+    stream += "\x1b[201~";
+    stream += "post\r";
+
+    TerminalInputParser parser;
+    const auto events = parser.Feed(stream);
+    REQUIRE(events.size() == 4);
+    CHECK(events[0].key == Key::kText);
+    CHECK(events[0].text == "pre");
+    CHECK(events[1].key == Key::kPaste);
+    CHECK(events[1].text == payload);
+    CHECK(events[2].key == Key::kText);
+    CHECK(events[2].text == "post");
+    CHECK(events[3].key == Key::kEnter);
+  }
+
+  SUBCASE("trailing ESC inside paste mode does not trigger escape timeout") {
+    TerminalInputParser parser;
+    CHECK(parser.Feed("\x1b[200~abc\x1b", /*hold_trailing_esc=*/true).empty());
+    CHECK_FALSE(parser.HasPendingEscape());
+    CHECK(parser.FlushPendingEscape().empty());
+    const auto done = parser.Feed("[201~z", /*hold_trailing_esc=*/true);
+    REQUIRE(done.size() == 2);
+    CHECK(done[0].key == Key::kPaste);
+    CHECK(done[0].text == "abc");
+    CHECK(done[1].key == Key::kText);
+    CHECK(done[1].text == "z");
+
+    // Trailing ESC that is literal payload before a complete end marker.
+    CHECK(parser.Feed("\x1b[200~def\x1b", /*hold_trailing_esc=*/true).empty());
+    CHECK_FALSE(parser.HasPendingEscape());
+    CHECK(parser.FlushPendingEscape().empty());
+    const auto literal_esc =
+        parser.Feed("\x1b[201~w", /*hold_trailing_esc=*/true);
+    REQUIRE(literal_esc.size() == 2);
+    CHECK(literal_esc[0].key == Key::kPaste);
+    CHECK(literal_esc[0].text == "def\x1b");
+    CHECK(literal_esc[1].key == Key::kText);
+    CHECK(literal_esc[1].text == "w");
+  }
+
+  SUBCASE(
+      "arbitrary chunk splits with hold_trailing_esc preserve paste order") {
+    const std::string p1 = "a\r\n\x1b[13;2:3u\x1b[31mhi\x1b[0m\x03\xE4\xB8\x96";
+    const std::string p2 = "second\npaste";
+    std::string stream = "hi";
+    stream += "\x1b[200~";
+    stream += p1;
+    stream += "\x1b[201~";
+    stream += "\x1b[D";
+    stream += "\x1b[200~";
+    stream += p2;
+    stream += "\x1b[201~";
+    stream += "\r";
+
+    const CanonicalEvents expected{
+        {Key::kText, "hi"}, {Key::kPaste, p1}, {Key::kLeft, ""},
+        {Key::kPaste, p2},  {Key::kEnter, ""},
+    };
+
+    {
+      TerminalInputParser oneshot;
+      CHECK(Canonical(oneshot.Feed(stream, /*hold_trailing_esc=*/true)) ==
+            expected);
+    }
+    for (std::size_t chunk = 1; chunk <= stream.size(); ++chunk) {
+      TerminalInputParser parser;
+      std::vector<InputEvent> events;
+      for (std::size_t off = 0; off < stream.size(); off += chunk) {
+        const std::size_t len = std::min(chunk, stream.size() - off);
+        for (InputEvent& ev :
+             parser.Feed(std::string_view{stream}.substr(off, len),
+                         /*hold_trailing_esc=*/true)) {
+          events.push_back(std::move(ev));
+        }
+      }
+      for (InputEvent& ev : parser.FlushPendingEscape()) {
+        events.push_back(std::move(ev));
+      }
+      CAPTURE(chunk);
+      CHECK(Canonical(events) == expected);
+    }
+    for (std::size_t split = 1; split < stream.size(); ++split) {
+      TerminalInputParser parser;
+      std::vector<InputEvent> events;
+      for (InputEvent& ev :
+           parser.Feed(std::string_view{stream}.substr(0, split),
+                       /*hold_trailing_esc=*/true)) {
+        events.push_back(std::move(ev));
+      }
+      for (InputEvent& ev : parser.Feed(std::string_view{stream}.substr(split),
+                                        /*hold_trailing_esc=*/true)) {
+        events.push_back(std::move(ev));
+      }
+      for (InputEvent& ev : parser.FlushPendingEscape()) {
+        events.push_back(std::move(ev));
+      }
+      CAPTURE(split);
+      CHECK(Canonical(events) == expected);
+    }
   }
 }

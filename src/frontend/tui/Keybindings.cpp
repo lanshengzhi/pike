@@ -544,6 +544,7 @@ std::string CanonicalKeyId(const InputEvent& event) {
     case Key::kTerminalDeviceAttributes:
     case Key::kTerminalColorScheme:
     case Key::kTerminalKeyboardProtocol:
+    case Key::kPaste:
       return {};
   }
   return {};

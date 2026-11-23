@@ -257,3 +257,245 @@ TEST_CASE("PromptEditor: SetText snaps an interior caret to a boundary") {
   editor.SetText("abc", 99);
   CHECK(editor.cursor() == 3);
 }
+
+TEST_CASE("PromptEditor: small and large paste marker thresholds") {
+  SUBCASE("empty or control-only paste is a no-op") {
+    PromptEditor editor;
+    std::string ctrl_only;
+    ctrl_only.push_back('\x00');
+    ctrl_only.push_back('\x1b');
+    ctrl_only.push_back('\x7f');
+    editor.InsertPaste("");
+    editor.InsertPaste(ctrl_only);
+    CHECK(editor.empty());
+    CHECK(editor.ExpandedText().empty());
+
+    // Subsequent large paste still receives #1.
+    std::string eleven_lines;
+    for (int i = 0; i < 11; ++i) {
+      if (i > 0) eleven_lines.push_back('\n');
+      eleven_lines += "line";
+    }
+    editor.InsertPaste(eleven_lines);
+    CHECK(editor.text() == "[paste #1 +11 lines]");
+    CHECK(editor.ExpandedText() == eleven_lines);
+  }
+
+  SUBCASE("boundary 10 lines and 1000 chars inserts directly without marker") {
+    PromptEditor editor;
+    std::string ten_lines;
+    for (int i = 0; i < 10; ++i) {
+      if (i > 0) ten_lines += "\r\n";
+      ten_lines += "row\tval";
+    }
+    ten_lines.push_back('\x07');
+    ten_lines.push_back('\x7f');
+    editor.InsertPaste(ten_lines);
+    CHECK(editor.text().find("[paste #") == std::string::npos);
+    CHECK(editor.ExpandedText() == editor.text());
+    CHECK(editor.text().find('\r') == std::string::npos);
+    CHECK(editor.text().find('\t') == std::string::npos);
+    CHECK(editor.text().find('\x07') == std::string::npos);
+    CHECK(editor.text().find('\x7f') == std::string::npos);
+
+    editor.Clear();
+    const std::string exact_1000(1000, 'a');
+    editor.InsertPaste(exact_1000);
+    CHECK(editor.text() == exact_1000);
+    CHECK(editor.ExpandedText() == exact_1000);
+  }
+
+  SUBCASE("UTF-8 multi-byte code point count drives char threshold") {
+    PromptEditor editor;
+    // 500 x 3-byte code points = 1500 bytes, but 500 code points <= 1000.
+    std::string utf8_500;
+    for (int i = 0; i < 500; ++i) {
+      utf8_500 += "\xE4\xB8\x96";
+    }
+    editor.InsertPaste(utf8_500);
+    CHECK(editor.text() == utf8_500);
+
+    editor.Clear();
+    // 1001 x 2-byte code points > 1000 chars -> char marker.
+    std::string utf8_1001;
+    for (int i = 0; i < 1001; ++i) {
+      utf8_1001 += "\xC3\xA9";
+    }
+    editor.InsertPaste(utf8_1001);
+    CHECK(editor.text() == "[paste #1 1001 chars]");
+    CHECK(editor.ExpandedText() == utf8_1001);
+  }
+
+  SUBCASE("lines threshold takes precedence over chars threshold") {
+    PromptEditor editor;
+    std::string eleven_long_lines;
+    for (int i = 0; i < 11; ++i) {
+      if (i > 0) eleven_long_lines.push_back('\n');
+      eleven_long_lines.append(120, 'x');
+    }
+    editor.InsertPaste(eleven_long_lines);
+    CHECK(editor.text() == "[paste #1 +11 lines]");
+    CHECK(editor.ExpandedText() == eleven_long_lines);
+  }
+}
+
+TEST_CASE(
+    "PromptEditor: ExpandedText is linear, non-recursive, and ignores literal "
+    "markers") {
+  PromptEditor editor;
+  std::string payload1 = "header\n[paste #2 +12 lines]\n";
+  for (int i = 0; i < 10; ++i) {
+    payload1 += "p1_" + std::to_string(i) + "\n";
+  }
+  std::string payload2;
+  for (int i = 0; i < 12; ++i) {
+    if (i > 0) payload2.push_back('\n');
+    payload2 += "p2_" + std::to_string(i);
+  }
+
+  editor.InsertText("start ");
+  editor.InsertPaste(payload1);
+  editor.InsertText(" [paste #99 +5 lines] [paste #");
+  editor.InsertPaste(payload2);
+  editor.InsertText(" end");
+
+  CHECK(editor.text() ==
+        "start [paste #1 +13 lines] [paste #99 +5 lines] [paste #[paste #2 "
+        "+12 lines] end");
+  CHECK(editor.ExpandedText() == "start " + payload1 +
+                                     " [paste #99 +5 lines] [paste #" +
+                                     payload2 + " end");
+}
+
+TEST_CASE("PromptEditor: atomic paste marker navigation, deletion, and reset") {
+  std::string p1;
+  for (int i = 0; i < 11; ++i) {
+    if (i > 0) p1.push_back('\n');
+    p1 += "alpha" + std::to_string(i);
+  }
+  const std::string p2(1005, 'z');
+
+  SUBCASE("MoveLeft and MoveRight jump over valid markers atomically") {
+    PromptEditor editor;
+    editor.InsertText("A");
+    editor.InsertPaste(p1);
+    editor.InsertText("B");
+    const std::string marker = "[paste #1 +11 lines]";
+    REQUIRE(editor.text() == "A" + marker + "B");
+    CHECK(editor.cursor() == editor.text().size());
+
+    CHECK(editor.MoveLeft());
+    CHECK(editor.cursor() == 1 + marker.size());
+    CHECK(editor.MoveLeft());
+    CHECK(editor.cursor() == 1);
+    CHECK(editor.MoveLeft());
+    CHECK(editor.cursor() == 0);
+
+    CHECK(editor.MoveRight());
+    CHECK(editor.cursor() == 1);
+    CHECK(editor.MoveRight());
+    CHECK(editor.cursor() == 1 + marker.size());
+    CHECK(editor.MoveRight());
+    CHECK(editor.cursor() == editor.text().size());
+  }
+
+  SUBCASE("manually typed marker-like text is not atomic") {
+    PromptEditor editor;
+    editor.InsertText("[paste #99 +5 lines]");
+    CHECK(editor.MoveHome());
+    CHECK(editor.MoveRight());
+    CHECK(editor.cursor() == 1);
+  }
+
+  SUBCASE("MoveUp and MoveDown snap out of wrapped markers without trapping") {
+    PromptEditor editor;
+    editor.InsertText("ab");
+    editor.InsertPaste(p1);
+    editor.InsertText("cd\nef");
+    // Caret starts at end of "ef".
+    CHECK(editor.MoveUp(10));
+    CHECK(editor.cursor() < editor.text().find("ef"));
+    // Caret must not sit inside the marker body.
+    const std::size_t m_start = editor.text().find("[paste #1 +11 lines]");
+    const std::size_t m_end =
+        m_start + std::string("[paste #1 +11 lines]").size();
+    CHECK((editor.cursor() <= m_start || editor.cursor() >= m_end));
+
+    // From line start, MoveDown past a wrapped marker reaches line "ef".
+    PromptEditor wrapped;
+    wrapped.InsertText("ab");
+    wrapped.InsertPaste(p1);
+    wrapped.InsertText("cd\nef");
+    while (wrapped.MoveLeft()) {
+    }
+    CHECK(wrapped.cursor() == 0);
+    CHECK(wrapped.MoveDown(10));
+    CHECK(wrapped.cursor() >= wrapped.text().find("ef"));
+  }
+
+  SUBCASE(
+      "Backspace, DeleteAtCursor, and ErasePreviousWord remove whole marker "
+      "and prune orphan") {
+    PromptEditor editor;
+    editor.InsertText("A");
+    editor.InsertPaste(p1);
+    editor.InsertText("B");
+    CHECK(editor.MoveLeft());  // before B, after marker
+    CHECK(editor.Backspace());
+    CHECK(editor.text() == "AB");
+    CHECK(editor.cursor() == 1);
+    // Re-typing the old marker text must stay literal because #1 was pruned.
+    editor.InsertText("[paste #1 +11 lines]");
+    CHECK(editor.ExpandedText() == editor.text());
+
+    editor.Clear();
+    editor.InsertText("A");
+    editor.InsertPaste(p2);  // now #1 again after Clear()
+    editor.InsertText("B");
+    CHECK(editor.text() == "A[paste #1 1005 chars]B");
+    CHECK(editor.MoveHome());
+    CHECK(editor.MoveRight());  // before marker
+    CHECK(editor.DeleteAtCursor());
+    CHECK(editor.text() == "AB");
+    editor.InsertText("[paste #1 1005 chars]");
+    CHECK(editor.ExpandedText() == editor.text());
+
+    // ErasePreviousWord deletes trailing word without eating marker, then
+    // deletes marker atomically.
+    editor.Clear();
+    editor.InsertText("pre ");
+    editor.InsertPaste(p1);
+    editor.InsertText("tail");
+    CHECK(editor.ErasePreviousWord());
+    CHECK(editor.text() == "pre [paste #1 +11 lines]");
+    CHECK(editor.ErasePreviousWord());
+    CHECK(editor.text() == "pre ");
+    editor.InsertText("[paste #1 +11 lines]");
+    CHECK(editor.ExpandedText() == editor.text());
+  }
+
+  SUBCASE("EraseToLineStart, EraseToLineEnd, and SetText clean marker state") {
+    PromptEditor editor;
+    editor.InsertText("keep\n");
+    editor.InsertPaste(p1);
+    editor.InsertText(" ");
+    editor.InsertPaste(p2);
+    CHECK(editor.EraseToLineStart());
+    CHECK(editor.text() == "keep\n");
+    editor.InsertText("[paste #1 +11 lines] [paste #2 1005 chars]");
+    CHECK(editor.ExpandedText() == editor.text());
+
+    editor.Clear();
+    editor.InsertPaste(p1);
+    CHECK(editor.MoveHome());
+    CHECK(editor.EraseToLineEnd());
+    CHECK(editor.empty());
+    editor.InsertText("[paste #1 +11 lines]");
+    CHECK(editor.ExpandedText() == editor.text());
+
+    editor.SetText("fresh");
+    editor.InsertPaste(p2);
+    CHECK(editor.text() == "fresh[paste #1 1005 chars]");
+    CHECK(editor.ExpandedText() == "fresh" + p2);
+  }
+}

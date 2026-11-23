@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,6 +54,7 @@ struct EditorLayout {
 class PromptEditor {
  public:
   [[nodiscard]] const std::string& text() const { return text_; }
+  [[nodiscard]] std::string ExpandedText() const;
   [[nodiscard]] std::size_t cursor() const { return cursor_; }
   [[nodiscard]] bool empty() const { return text_.empty(); }
 
@@ -62,9 +64,17 @@ class PromptEditor {
   void Clear();
 
   // Inserts text at the caret. CRLF and lone CR become '\n', tabs become a
-  // space, and other control bytes are dropped so the layout stays 1:1 with
-  // displayable columns.
+  // space, and other control bytes (< 0x20 except '\n', plus 0x7F) are dropped
+  // so the layout stays 1:1 with displayable columns.
   void InsertText(std::string_view text);
+  // Inserts a bracketed paste at the caret. Normalizes CRLF/CR to '\n', tabs
+  // to a single space (matching InsertText; pi editor.ts expands tabs to 4
+  // spaces), and strips non-printable control bytes (< 0x20 except '\n', plus
+  // 0x7F). Small pastes (<= 10 lines AND <= 1000 UTF-8 code points) insert
+  // directly; larger pastes store the payload under a monotonically increasing
+  // ID (#1, #2, ...) and insert an atomic `[paste #<id> +<N> lines]` or
+  // `[paste #<id> <M> chars]` marker expanded by ExpandedText().
+  void InsertPaste(std::string_view text);
   void InsertNewline();
 
   // Editing. Each returns true when the buffer changed.
@@ -87,9 +97,12 @@ class PromptEditor {
 
  private:
   void SnapCursor();
+  void PruneOrphanedPastes();
 
   std::string text_{};
   std::size_t cursor_{0};
+  std::map<std::size_t, std::string> pastes_{};
+  std::size_t paste_counter_{0};
 };
 
 }  // namespace pike::tui
