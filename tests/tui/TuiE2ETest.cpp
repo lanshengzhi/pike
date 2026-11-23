@@ -2,6 +2,7 @@
 
 #include "PtyHarness.hpp"
 #include "PikeE2ERunner.hpp"
+#include "TextLayout.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
 #include <cstdio>
@@ -243,10 +244,13 @@ TEST_CASE("TUI E2E: live tool cards render tail previews into scrollback") {
   REQUIRE(process->WaitFor("idle", 5000));
 
   CHECK(process->Write("read the note\r"));
-  CHECK(process->WaitFor("tool> read", 5000));
+  CHECK(process->WaitFor("note.txt", 5000));
   CHECK(process->WaitFor("hello from the tool", 5000));
   CHECK(process->WaitFor("Tool result received.", 5000));
   CHECK(process->WaitForCount("idle", 2, 5000));
+  CHECK(process->output().find("tool> ") == std::string::npos);
+  CHECK(pike::tui::StripAnsi(process->output()).find("read note.txt") !=
+        std::string::npos);
 
   CHECK(process->Write("\x04"));
   CHECK(process->WaitExit(5000));
@@ -876,9 +880,12 @@ TEST_CASE(
   CHECK(process->output().find("38;2;18;52;86") != std::string::npos);
 
   CHECK(process->Write("show dot\r"));
-  CHECK(process->WaitFor("tool> read", 5000));
+  CHECK(process->WaitFor("dot.png", 5000));
   CHECK(process->WaitFor("for details.", 5000));
   CHECK(process->WaitFor("ready", 5000));
+  CHECK(process->output().find("tool> ") == std::string::npos);
+  CHECK(pike::tui::StripAnsi(process->output()).find("read dot.png") !=
+        std::string::npos);
 
   // OSC 8 hyperlink sequence emitted for markdown link.
   CHECK(process->output().find("\x1b]8;;https://example.com/pike\x07") !=
