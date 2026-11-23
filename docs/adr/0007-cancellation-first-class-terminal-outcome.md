@@ -1,6 +1,6 @@
 # Cancellation as a First-Class Terminal Outcome
 
-Status: accepted (on-disk journal encoding superseded by [ADR-0009](./0009-pi-jsonl-v3-session-format.md); contract-layer `RunOutcome`, `PiStopReason`, recovery, in-flight tool, and frontend rules remain binding)
+Status: accepted (on-disk journal encoding superseded by [ADR-0009](./0009-pi-jsonl-v3-session-format.md); TUI abort presentation amended under [ADR-0008](./0008-pi-external-parity-and-runtime-boundaries.md); contract-layer `RunOutcome`, `PiStopReason`, recovery, in-flight tool, and print-mode rules remain binding)
 
 Pike's external behavior must remain a subset of pi's (`/home/lansy/Work/github/pi`). pi models an
 interrupted run as a distinct terminal outcome — `aborted`, a peer of `error` — while pike encoded
@@ -114,10 +114,7 @@ committed through the ordinary journal-first path, so no call is left without a 
 
 ### Frontends
 
-The TUI renders an aborted run as one dim `aborted> <detail>` scrollback line plus the
-single-word `aborted` status — never an error status line or an `ErrorBlock` (an aborted run is
-not a failure). Print mode matches pi's print mode: aborted exits non-zero with the outcome
-detail on stderr rather than an `Error[..]` failure report.
+Under [ADR-0008](./0008-pi-external-parity-and-runtime-boundaries.md) (Pi TUI visual parity), the TUI retires the legacy `aborted> ` scrollback prefix and renders an aborted assistant turn (and fallback aborted notice when no terminal assistant record was committed) with `"Operation aborted"` (or the preserved custom detail) styled in `ThemeToken::kError` alongside the single-word `aborted` status — while keeping `RunOutcome::kAborted` / `stopReason: "aborted"` distinct from `error` in the session contract and without prepending `"Error: "`. Print mode matches pi's print mode: aborted exits non-zero with the outcome detail on stderr rather than an `Error[..]` failure report.
 
 ### `RecoveryPolicy`
 

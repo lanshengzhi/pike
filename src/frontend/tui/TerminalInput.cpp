@@ -110,12 +110,14 @@ struct Modifiers {
 };
 
 Modifiers DecodeXtermModifiers(int mod_param) {
+  constexpr int kKittyLockModifierMask = 64 | 128;
+  constexpr int kSupportedModifierMask = 1 | 2 | 4 | 8;
   Modifiers mods;
   if (mod_param <= 1) {
     return mods;
   }
-  const int effective = (mod_param - 1) & ~(64 | 128);
-  if ((effective & ~15) != 0) {
+  const int effective = (mod_param - 1) & ~kKittyLockModifierMask;
+  if ((effective & ~kSupportedModifierMask) != 0) {
     mods.unsupported = true;
     return mods;
   }
@@ -649,6 +651,8 @@ std::optional<InputEvent> DecodeSgrMouse(std::string_view body,
 
 std::optional<InputEvent> DecodeControlByte(unsigned char byte) {
   switch (byte) {
+    case 0x00:
+      return InputEvent{.key = Key::kModifiedChar, .text = " ", .ctrl = true};
     case 0x01:
       return InputEvent{.key = Key::kCtrlA, .ctrl = true};
     case 0x02:
@@ -698,6 +702,8 @@ std::optional<InputEvent> DecodeControlByte(unsigned char byte) {
       return InputEvent{.key = Key::kCtrlY, .ctrl = true};
     case 0x1A:
       return InputEvent{.key = Key::kCtrlZ, .ctrl = true};
+    case 0x1C:
+      return InputEvent{.key = Key::kModifiedChar, .text = "\\", .ctrl = true};
     case 0x1D:
       return InputEvent{.key = Key::kCtrlRightBracket, .ctrl = true};
     case 0x1F:
@@ -896,16 +902,20 @@ bool ConsumeDoubleBracketCsi(std::string_view pending, std::size_t& index,
 }
 
 bool ConsumeLegacyEscAfter(std::string_view pending, std::size_t& index,
+                           bool kitty_protocol_active,
                            std::vector<InputEvent>& events) {
-  // Only fold unambiguous legacy ESC pairs (`\r`, Backspace, `Ctrl+]`,
-  // `Ctrl+-`, and `Alt+<alnum/space>`). Leaving other control bytes (such as
-  // Ctrl+C / Ctrl+D) and punctuation (such as `/command`) un-folded prevents
-  // rapid `Esc` + command/exit sequences from misfiring during the escape
-  // timeout window; `Alt+<symbol>` and `Ctrl+Alt+<letter>` still decode via
-  // Kitty CSI-u and xterm modifyOtherKeys.
+  // Only fold unambiguous legacy ESC pairs (`\r` -> shift+enter when Kitty is
+  // active, alt+enter otherwise, Backspace, `Ctrl+]`, `Ctrl+-`, and
+  // `Alt+<alnum/space>`). Leaving other control bytes (such as Ctrl+C /
+  // Ctrl+D) and punctuation (such as `/command`) un-folded prevents rapid
+  // `Esc` + command/exit sequences from misfiring during the escape timeout
+  // window; `Alt+<symbol>` and `Ctrl+Alt+<letter>` still decode via Kitty
+  // CSI-u and xterm modifyOtherKeys.
   const unsigned char second = static_cast<unsigned char>(pending[index + 1]);
   if (second == '\r') {
-    events.push_back(InputEvent{.key = Key::kNewline, .shift = true});
+    events.push_back(kitty_protocol_active
+                         ? InputEvent{.key = Key::kNewline, .shift = true}
+                         : InputEvent{.key = Key::kAltEnter, .alt = true});
     index += 2;
     return true;
   }
@@ -958,7 +968,7 @@ bool ConsumeLegacyEscAfter(std::string_view pending, std::size_t& index,
 }
 
 bool ConsumeEscapeSequence(std::string_view pending, std::size_t& index,
-                           bool hold_trailing_esc,
+                           bool hold_trailing_esc, bool kitty_protocol_active,
                            std::vector<InputEvent>& events) {
   const std::size_t remaining = pending.size() - index;
   if (remaining == 1) {
@@ -974,7 +984,7 @@ bool ConsumeEscapeSequence(std::string_view pending, std::size_t& index,
     return ConsumeOscSequence(pending, index, events);
   }
   if (second != '[' && second != 'O') {
-    return ConsumeLegacyEscAfter(pending, index, events);
+    return ConsumeLegacyEscAfter(pending, index, kitty_protocol_active, events);
   }
   if (second == '[' && index + 2 < pending.size() &&
       pending[index + 2] == '[') {
@@ -1068,7 +1078,8 @@ std::vector<InputEvent> TerminalInputParser::Feed(std::string_view bytes,
 
     if (byte == 0x1B) {
       flush_text();
-      if (!ConsumeEscapeSequence(pending_, index, hold_trailing_esc, events)) {
+      if (!ConsumeEscapeSequence(pending_, index, hold_trailing_esc,
+                                 kitty_protocol_active_, events)) {
         break;
       }
       continue;

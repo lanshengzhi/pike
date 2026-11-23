@@ -882,6 +882,31 @@ TEST_CASE(
       pike::tui::StripAnsi(JoinTranscriptLines(bang_bang));
   CHECK(bb_plain.find("$ echo hidden") != std::string::npos);
   CHECK(bb_plain.find("(cancelled)") != std::string::npos);
+
+  // Wrapped earlier line increments exact visual hidden count (`... N more
+  // lines`), rather than slicing raw lines before wrapping.
+  std::string wrapped_first = std::string(130, 'w') + "\n";
+  for (int i = 1; i <= 20; ++i) {
+    wrapped_first += "short-" + std::to_string(i) + "\n";
+  }
+  base.records.push_back(pike::session::ReadRecord{
+      .id = "b_wrap",
+      .record =
+          pike::session::UserBashRecord{
+              .command = "wrap-test",
+              .output = wrapped_first,
+              .exit_code = 0,
+              .success = true,
+          },
+  });
+  base.lineage = {"b_wrap"};
+  opts.expand_tools = false;
+  const std::string wrapped_plain = pike::tui::StripAnsi(
+      JoinTranscriptLines(view.Render(base, 60, theme, opts)));
+  CHECK(wrapped_plain.find("... 3 more lines (Ctrl+O to expand)") !=
+        std::string::npos);
+  CHECK(wrapped_plain.find("short-1\n") != std::string::npos);
+  CHECK(wrapped_plain.find("short-20") != std::string::npos);
 }
 
 TEST_CASE(
@@ -975,8 +1000,20 @@ TEST_CASE(
   CHECK(e_plain.find("Branch Summary") != std::string::npos);
   CHECK(e_plain.find("Explored branch option") != std::string::npos);
 
-  // Notices render cleanly without legacy raw prefixes.
+  // Notices render cleanly without legacy raw prefixes; kAborted uses kError.
   pike::session::ReadModelBase empty_base;
+  pike::tui::TranscriptView aborted_only;
+  aborted_only.AddNotice(pike::tui::TranscriptNotice{
+      .kind = pike::tui::TranscriptNotice::Kind::kAborted,
+      .body = "Interrupted by user",
+  });
+  const std::string aborted_joined =
+      JoinTranscriptLines(aborted_only.Render(empty_base, 60, theme, opts));
+  CHECK(aborted_joined.find(theme.FgSgr(pike::tui::ThemeToken::kError)) !=
+        std::string::npos);
+  CHECK(aborted_joined.find(theme.FgSgr(pike::tui::ThemeToken::kWarning)) ==
+        std::string::npos);
+
   view.AddNotice(pike::tui::TranscriptNotice{
       .kind = pike::tui::TranscriptNotice::Kind::kAborted,
       .body = "Interrupted by user",
@@ -1007,8 +1044,6 @@ TEST_CASE(
   CHECK(n_plain.find(" Error: RateLimited: Slow down") != std::string::npos);
   CHECK(n_plain.find(" Partial output") != std::string::npos);
   CHECK(n_plain.find(" Session statistics") != std::string::npos);
-  CHECK(n_joined.find(theme.FgSgr(pike::tui::ThemeToken::kWarning)) !=
-        std::string::npos);
   CHECK(n_joined.find(theme.FgSgr(pike::tui::ThemeToken::kError)) !=
         std::string::npos);
   CHECK(n_joined.find(theme.FgSgr(pike::tui::ThemeToken::kAccent)) !=
@@ -1061,4 +1096,233 @@ TEST_CASE("TuiController: wires settings.outputPad into transcript rendering") {
   CHECK(plain.find("assistant> ") == std::string::npos);
 
   ctrl.Stop();
+}
+
+TEST_CASE(
+    "TuiController: wires Kitty keyboard protocol and DA1 negotiation to "
+    "renderer and parser") {
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+
+  TuiOptions opts;
+  opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "system";
+
+  auto runtime = FrontendRuntime::Open(opts.runtime);
+  REQUIRE(runtime.has_value());
+  if (!runtime.has_value()) {
+    return;
+  }
+
+  SUBCASE("Kitty reply precedes color DA1 and switches ESC+CR to newline") {
+    std::string written;
+    DifferentialRenderer renderer(
+        -1, TuiMode::kFullscreen,
+        [&written](std::string_view chunk) { written += chunk; });
+    renderer.SetSize(100, 24);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.Start();
+
+    // Renderer startup (Kitty push/query + DA1 sentinel) is emitted before the
+    // system-theme OSC color query sequence.
+    const std::size_t kitty_pos = written.find("\x1b[>7u\x1b[?u");
+    const std::size_t osc_pos = written.find("\x1b]10;?");
+    REQUIRE(kitty_pos != std::string::npos);
+    REQUIRE(osc_pos != std::string::npos);
+    CHECK(kitty_pos < osc_pos);
+
+    // Before Kitty reply, \x1b\r decodes as Alt+Enter (not newline).
+    ctrl.HandleInputBytes("\x1b\r");
+    CHECK(ctrl.EditorText().empty());
+
+    // Receiving Kitty protocol reply enables Kitty mode without
+    // modifyOtherKeys; subsequent DA1 sentinel replies remain no-ops.
+    ctrl.HandleInputBytes("\x1b[?7u");
+    CHECK(renderer.kitty_keyboard_active());
+    CHECK_FALSE(renderer.modify_other_keys_active());
+    ctrl.HandleInputBytes("\x1b[?64;1c");
+    ctrl.HandleInputBytes("\x1b[?64;1c");
+    CHECK(renderer.kitty_keyboard_active());
+    CHECK_FALSE(renderer.modify_other_keys_active());
+
+    // With Kitty active, \x1b\r decodes as Shift+Enter newline.
+    ctrl.HandleInputBytes("\x1b\r");
+    CHECK(ctrl.EditorText() == "\n");
+
+    ctrl.Stop();
+    CHECK_FALSE(renderer.kitty_keyboard_active());
+  }
+
+  SUBCASE("DA1 fallback activates modifyOtherKeys unless cleared by Suspend") {
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [](std::string_view) {});
+    renderer.SetSize(100, 24);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.Start();
+
+    renderer.Suspend();
+    ctrl.HandleInputBytes("\x1b[?64;1c");
+    CHECK_FALSE(renderer.modify_other_keys_active());
+
+    renderer.Resume();
+    ctrl.HandleInputBytes("\x1b[?64;1c");
+    CHECK(renderer.modify_other_keys_active());
+    CHECK_FALSE(renderer.kitty_keyboard_active());
+
+    ctrl.Stop();
+  }
+}
+
+TEST_CASE(
+    "TuiController: live aborted and error runs with committed history do not "
+    "duplicate terminal footers") {
+  using namespace std::chrono_literals;
+
+  auto count_occurrences = [](std::string_view haystack,
+                              std::string_view needle) {
+    std::size_t count = 0;
+    std::size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string_view::npos) {
+      ++count;
+      pos += needle.size();
+    }
+    return count;
+  };
+
+  SUBCASE("aborted live run with committed records renders abort footer once") {
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
+    const std::string sse_dir = dir.Path() + "/sse";
+    std::filesystem::create_directories(sse_dir);
+    const std::string turn0 =
+        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+        "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
+        "\"function\":{\"name\":\"bash\","
+        "\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}]},"
+        "\"finish_reason\":null}]}\n\n"
+        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+        "\"tool_calls\"}]}\n\n"
+        "data: [DONE]\n\n";
+    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+
+    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+    if (!runtime.has_value()) {
+      return;
+    }
+
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [](std::string_view) {});
+    renderer.SetSize(100, 30);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.Start();
+
+    TypeText(ctrl, "abort check");
+    PressKey(ctrl, Key::kEnter);
+    REQUIRE(ctrl.State().status == pike::session::SessionStatus::kRunning);
+
+    PressKey(ctrl, Key::kEscape);
+    const auto deadline = pike::EventLoop::Now() + 2s;
+    while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
+           pike::EventLoop::Now() < deadline) {
+      const pike::OpId tick = (*runtime)->Loop().CreateOp();
+      (void)(*runtime)->Loop().ScheduleTimerAfter(
+          10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+      (void)(*runtime)->Loop().RunUntil(tick, deadline);
+    }
+    REQUIRE(ctrl.State().last_outcome == pike::session::RunOutcome::kAborted);
+
+    const std::string screen =
+        pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
+    CHECK(count_occurrences(screen, "prompt run interrupted") == 1);
+    ctrl.Stop();
+  }
+
+  SUBCASE("errored live run with committed history renders error footer once") {
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
+    const std::string sse_dir = dir.Path() + "/sse";
+    std::filesystem::create_directories(sse_dir);
+    const std::string turn_ok =
+        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+        "\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n";
+    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn_ok));
+    REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn_ok));
+
+    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+    ScopedEnv env_err{"PIKE_MOCK_ERROR",
+                      std::string{"RateLimited:mock rate limit"}};
+    ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"0"}};
+    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+    if (!runtime.has_value()) {
+      return;
+    }
+
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [](std::string_view) {});
+    renderer.SetSize(100, 30);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.Start();
+
+    TypeText(ctrl, "first ok turn");
+    PressKey(ctrl, Key::kEnter);
+    REQUIRE(ctrl.State().status == pike::session::SessionStatus::kIdle);
+    REQUIRE(!ctrl.State().records.empty());
+
+    TypeText(ctrl, "second failing turn");
+    PressKey(ctrl, Key::kEnter);
+    REQUIRE(ctrl.State().status == pike::session::SessionStatus::kIdle);
+    REQUIRE(ctrl.State().last_outcome == pike::session::RunOutcome::kError);
+
+    const std::string screen =
+        pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
+    CHECK(count_occurrences(screen, "Error: mock rate limit") == 1);
+    CHECK(screen.find("Error: RateLimited: mock rate limit") ==
+          std::string::npos);
+    ctrl.Stop();
+  }
 }

@@ -106,7 +106,8 @@ class DifferentialRenderer {
   [[nodiscard]] bool copy_on_select() const noexcept { return copy_on_select_; }
 
   // Enters terminal modes (alt-screen + mouse + bracketed paste for fullscreen,
-  // bracketed paste for regular).
+  // bracketed paste for regular) and sends Kitty keyboard protocol push/query
+  // plus DA1 sentinel.
   void Start();
 
   // Suspends terminal modes temporarily (e.g. before spawning external editor).
@@ -185,6 +186,8 @@ class DifferentialRenderer {
   std::string DeleteKittyImagesForIds(const std::set<std::uint32_t>& ids);
   void CollectKittyIds(const std::vector<std::string>& lines,
                        std::set<std::uint32_t>& out) const;
+  void AppendKeyboardProtocolTeardown(std::string& out);
+  void EnableModifyOtherKeysIfNeeded();
 
   int out_fd_{-1};
   OutputSink custom_sink_{};

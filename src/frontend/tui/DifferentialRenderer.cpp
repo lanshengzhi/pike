@@ -311,15 +311,7 @@ void DifferentialRenderer::Suspend() {
     seq += DeleteKittyImagesForIds(previous_kitty_ids_);
   }
   seq += kDisablePaste;
-  if (kitty_keyboard_pushed_ || kitty_keyboard_active_) {
-    seq += kPopKittyKeyboard;
-    kitty_keyboard_pushed_ = false;
-    kitty_keyboard_active_ = false;
-  }
-  if (modify_other_keys_active_) {
-    seq += kDisableModifyOtherKeys;
-    modify_other_keys_active_ = false;
-  }
+  AppendKeyboardProtocolTeardown(seq);
   if (mode_ == TuiMode::kFullscreen) {
     seq += kDisableMouse;
     seq += kEnableAutowrap;
@@ -340,6 +332,26 @@ void DifferentialRenderer::Resume() {
   Start();
 }
 
+void DifferentialRenderer::AppendKeyboardProtocolTeardown(std::string& out) {
+  if (kitty_keyboard_pushed_ || kitty_keyboard_active_) {
+    out += kPopKittyKeyboard;
+  }
+  if (modify_other_keys_active_) {
+    out += kDisableModifyOtherKeys;
+  }
+  kitty_keyboard_pushed_ = false;
+  kitty_keyboard_active_ = false;
+  modify_other_keys_active_ = false;
+  pending_keyboard_da_queries_ = 0;
+}
+
+void DifferentialRenderer::EnableModifyOtherKeysIfNeeded() {
+  if (!kitty_keyboard_active_ && !modify_other_keys_active_) {
+    Write(kEnableModifyOtherKeys);
+    modify_other_keys_active_ = true;
+  }
+}
+
 void DifferentialRenderer::OnKittyKeyboardProtocolReply(int flags) {
   if (flags != 0) {
     if (modify_other_keys_active_) {
@@ -349,10 +361,7 @@ void DifferentialRenderer::OnKittyKeyboardProtocolReply(int flags) {
     kitty_keyboard_active_ = true;
     return;
   }
-  if (!kitty_keyboard_active_ && !modify_other_keys_active_) {
-    Write(kEnableModifyOtherKeys);
-    modify_other_keys_active_ = true;
-  }
+  EnableModifyOtherKeysIfNeeded();
 }
 
 void DifferentialRenderer::OnDeviceAttributesReply() {
@@ -360,10 +369,7 @@ void DifferentialRenderer::OnDeviceAttributesReply() {
     return;
   }
   --pending_keyboard_da_queries_;
-  if (!kitty_keyboard_active_ && !modify_other_keys_active_) {
-    Write(kEnableModifyOtherKeys);
-    modify_other_keys_active_ = true;
-  }
+  EnableModifyOtherKeysIfNeeded();
 }
 
 void DifferentialRenderer::RequestFullRedraw() { force_full_redraw_ = true; }
@@ -860,16 +866,7 @@ void DifferentialRenderer::Finish(std::string_view resume_hint_session_id) {
     out += DeleteKittyImagesForIds(previous_kitty_ids_);
   }
   out += kDisablePaste;
-  if (kitty_keyboard_pushed_ || kitty_keyboard_active_) {
-    out += kPopKittyKeyboard;
-  }
-  if (modify_other_keys_active_) {
-    out += kDisableModifyOtherKeys;
-  }
-  kitty_keyboard_pushed_ = false;
-  kitty_keyboard_active_ = false;
-  modify_other_keys_active_ = false;
-  pending_keyboard_da_queries_ = 0;
+  AppendKeyboardProtocolTeardown(out);
   if (mode_ == TuiMode::kFullscreen) {
     out += kDisableMouse;
     out += kEnableAutowrap;

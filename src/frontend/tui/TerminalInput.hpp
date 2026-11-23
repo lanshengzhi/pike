@@ -122,6 +122,15 @@ struct InputEvent {
 // points may straddle reads.
 class TerminalInputParser {
  public:
+  // Configures whether Kitty keyboard protocol mode is active (affects
+  // ambiguous legacy ESC+CR interpretation between Alt+Enter and Shift+Enter).
+  void SetKittyProtocolActive(bool active) noexcept {
+    kitty_protocol_active_ = active;
+  }
+  [[nodiscard]] bool kitty_protocol_active() const noexcept {
+    return kitty_protocol_active_;
+  }
+
   // When `hold_trailing_esc` is false (default), a lone trailing ESC is
   // reported immediately as `Key::kEscape`. When true, a lone trailing ESC is
   // buffered until the next read or `FlushPendingEscape()` (driven by
@@ -137,6 +146,7 @@ class TerminalInputParser {
 
  private:
   std::string pending_{};
+  bool kitty_protocol_active_{false};
 };
 
 }  // namespace pike::tui

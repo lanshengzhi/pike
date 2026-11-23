@@ -108,6 +108,20 @@ int ParseWheelScrollLines(std::string_view value) {
   return 0;
 }
 
+bool HasTrailingTerminalAssistantRecord(
+    const pike::session::ReadModelBase& base,
+    std::string_view expected_stop_reason) {
+  const std::vector<const pike::session::ReadRecord*> lineage =
+      pike::session::ActiveLineageRecords(base);
+  if (lineage.empty()) {
+    return false;
+  }
+  const auto* assistant =
+      std::get_if<pike::session::AssistantTurnRecord>(&lineage.back()->record);
+  return assistant != nullptr && assistant->tool_calls.empty() &&
+         assistant->stop_reason == expected_stop_reason;
+}
+
 }  // namespace
 
 // ---- TuiController lifecycle, settings & ReadModel -----------------------
@@ -139,6 +153,8 @@ void TuiController::Start() {
       "/hotkeys  |  Ctrl+D exits";
   base_ = runtime_.Session().Snapshot();
   ApplySettingsAndResources(/*is_reload=*/false);
+  renderer_.Start();
+  input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
 
   // Query terminal colors for `system` theme (non-blocking; replies arrive
   // through stdin and update the theme live if supported by the terminal).
@@ -166,6 +182,7 @@ void TuiController::Stop() {
   host_.SetKeepAwake(false);
   subscription_ = {};
   renderer_.Finish(base_.persisted ? base_.session_id : std::string_view{});
+  input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
 }
 
 void TuiController::ShowOAuthPrompt(std::string_view server_name,
@@ -290,18 +307,22 @@ void TuiController::HandleRunFinished(
       break;
     case pike::session::RunOutcome::kAborted:
       status_message_ = "aborted";
-      transcript_.AddNotice(TranscriptNotice{
-          .kind = TranscriptNotice::Kind::kAborted,
-          .body = payload.error_message,
-      });
+      if (!HasTrailingTerminalAssistantRecord(base_, "aborted")) {
+        transcript_.AddNotice(TranscriptNotice{
+            .kind = TranscriptNotice::Kind::kAborted,
+            .body = payload.error_message,
+        });
+      }
       break;
     case pike::session::RunOutcome::kError:
       status_message_ = payload.error_code + ": " + payload.error_message;
-      transcript_.AddNotice(TranscriptNotice{
-          .kind = TranscriptNotice::Kind::kError,
-          .title = payload.error_code,
-          .body = payload.error_message,
-      });
+      if (!HasTrailingTerminalAssistantRecord(base_, "error")) {
+        transcript_.AddNotice(TranscriptNotice{
+            .kind = TranscriptNotice::Kind::kError,
+            .title = payload.error_code,
+            .body = payload.error_message,
+        });
+      }
       break;
   }
   if (!exit_requested_) {
@@ -507,7 +528,17 @@ void TuiController::HandleInputEvent(const InputEvent& event) {
     HandleTerminalColorReply(event.text);
     return;
   }
+  if (event.key == Key::kTerminalKeyboardProtocol) {
+    if (const auto flags = ParseKittyKeyboardProtocolReply(event.text);
+        flags.has_value()) {
+      renderer_.OnKittyKeyboardProtocolReply(*flags);
+      input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
+    }
+    return;
+  }
   if (event.key == Key::kTerminalDeviceAttributes) {
+    renderer_.OnDeviceAttributesReply();
+    input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
     return;
   }
   if (event.key == Key::kTerminalColorScheme) {
@@ -856,6 +887,7 @@ void TuiController::OpenExternalEditor() {
   }
 
   auto edited = host_.EditExternally(editor_cmd, editor_.text());
+  input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
   if (!edited.has_value()) {
     status_message_ = ResultMessage(edited.error());
   } else {

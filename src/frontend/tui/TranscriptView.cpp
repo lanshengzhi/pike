@@ -123,35 +123,28 @@ std::vector<std::string> TranscriptView::Render(
   if (width < 1) {
     width = 1;
   }
+  const CacheKey key{
+      .width = width,
+      .generation = generation_,
+      .expand_tools = options.expand_tools,
+      .hide_thinking = options.hide_thinking,
+      .show_images = options.show_images,
+      .image_width_cells = options.image_width_cells,
+      .output_pad = options.output_pad,
+      .code_block_indent = options.code_block_indent,
+      .image_protocol = options.caps.images,
+      .hyperlinks = options.caps.hyperlinks,
+  };
   std::vector<std::string> lines;
   for (const pike::session::ReadRecord* rec :
        pike::session::ActiveLineageRecords(base)) {
     const std::string& id = rec->id;
     auto cache_it = cache_.find(id);
-    const bool hit =
-        cache_it != cache_.end() && cache_it->second.width == width &&
-        cache_it->second.generation == generation_ &&
-        cache_it->second.expand_tools == options.expand_tools &&
-        cache_it->second.hide_thinking == options.hide_thinking &&
-        cache_it->second.show_images == options.show_images &&
-        cache_it->second.image_width_cells == options.image_width_cells &&
-        cache_it->second.output_pad == options.output_pad &&
-        cache_it->second.code_block_indent == options.code_block_indent &&
-        cache_it->second.image_protocol == options.caps.images &&
-        cache_it->second.hyperlinks == options.caps.hyperlinks;
+    const bool hit = cache_it != cache_.end() && cache_it->second.key == key;
     if (!hit) {
       ++cache_misses_;
       CachedEntry entry;
-      entry.width = width;
-      entry.generation = generation_;
-      entry.expand_tools = options.expand_tools;
-      entry.hide_thinking = options.hide_thinking;
-      entry.show_images = options.show_images;
-      entry.image_width_cells = options.image_width_cells;
-      entry.output_pad = options.output_pad;
-      entry.code_block_indent = options.code_block_indent;
-      entry.image_protocol = options.caps.images;
-      entry.hyperlinks = options.caps.hyperlinks;
+      entry.key = key;
       entry.lines = RenderRecord(id, rec->record, width, theme, options);
       cache_it = cache_.insert_or_assign(id, std::move(entry)).first;
     }
@@ -186,8 +179,19 @@ constexpr std::string_view kOsc133ZoneStart = "\x1b]133;A\x07";
 constexpr std::string_view kOsc133ZoneEnd = "\x1b]133;B\x07";
 constexpr std::string_view kOsc133ZoneFinal = "\x1b]133;C\x07";
 
-int EffectiveOutputPad(int requested_pad, int width) {
-  return std::clamp(requested_pad, 0, std::max(0, (width - 1) / 2));
+struct OutputLayout {
+  int pad{0};
+  int content_w{1};
+  std::string left_pad{};
+};
+
+OutputLayout ComputeOutputLayout(int requested_pad, int width) {
+  const int pad = std::clamp(requested_pad, 0, std::max(0, (width - 1) / 2));
+  return OutputLayout{
+      .pad = pad,
+      .content_w = std::max(1, width - pad * 2),
+      .left_pad = std::string(static_cast<std::size_t>(pad), ' '),
+  };
 }
 
 std::string_view TrimWhitespace(std::string_view text) {
@@ -256,58 +260,30 @@ std::string ApplyBaseStyle(std::string_view text, std::string_view fg_sgr,
 
   std::size_t i = 0;
   while (i < text.size()) {
-    if (text[i] == '\x1b' && i + 1 < text.size()) {
-      const char next = text[i + 1];
-      if (next == '[') {
-        std::size_t j = i + 2;
-        while (j < text.size() &&
-               !(static_cast<unsigned char>(text[j]) >= 0x40 &&
-                 static_cast<unsigned char>(text[j]) <= 0x7E)) {
-          ++j;
-        }
-        if (j >= text.size()) {
-          out.append(text.substr(i));
-          break;
-        }
-        if (text[j] == 'm') {
-          const std::string_view params = text.substr(i + 2, j - (i + 2));
-          if (params.empty() || params == "0") {
-            out.append(text.substr(i, j + 1 - i));
-            if (j + 1 < text.size()) {
-              out += base_sgr;
-            }
-          } else if (params == "23" && italic) {
-            // Keep outer italic active across nested emphasis spans.
-          } else if (params == "39" && !fg_sgr.empty()) {
-            out += fg_sgr;
-          } else if (params == "49" && !bg_sgr.empty()) {
-            out += bg_sgr;
-          } else {
-            out.append(text.substr(i, j + 1 - i));
+    if (text[i] == '\x1b') {
+      const std::size_t seq_len = MatchAnsiSequence(text, i);
+      const std::string_view seq = text.substr(i, seq_len);
+      if (seq_len >= 3 && seq[1] == '[' && seq.back() == 'm') {
+        const std::string_view params = seq.substr(2, seq_len - 3);
+        if (params.empty() || params == "0") {
+          out.append(seq);
+          if (i + seq_len < text.size()) {
+            out += base_sgr;
           }
+        } else if (params == "23" && italic) {
+          // Keep outer italic active across nested emphasis spans.
+        } else if (params == "39" && !fg_sgr.empty()) {
+          out += fg_sgr;
+        } else if (params == "49" && !bg_sgr.empty()) {
+          out += bg_sgr;
         } else {
-          out.append(text.substr(i, j + 1 - i));
+          out.append(seq);
         }
-        i = j + 1;
-        continue;
+      } else {
+        out.append(seq);
       }
-      if (next == ']' || next == '_' || next == 'P') {
-        std::size_t j = i + 2;
-        while (j < text.size()) {
-          if (text[j] == '\x07') {
-            ++j;
-            break;
-          }
-          if (text[j] == '\x1b' && j + 1 < text.size() && text[j + 1] == '\\') {
-            j += 2;
-            break;
-          }
-          ++j;
-        }
-        out.append(text.substr(i, j - i));
-        i = j;
-        continue;
-      }
+      i += seq_len;
+      continue;
     }
     out.push_back(text[i]);
     ++i;
@@ -363,14 +339,14 @@ std::vector<std::string> RenderUserRecord(
     std::unordered_map<std::string, std::uint32_t>& image_ids,
     std::uint32_t& next_kitty_image_id) {
   std::vector<std::string> out;
-  const int pad = EffectiveOutputPad(options.output_pad, width);
-  const int content_w = std::max(1, width - pad * 2);
+  const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
 
   if (!TrimWhitespace(value.text).empty()) {
     const std::vector<std::string> md_lines = RenderMarkdownLines(
-        value.text, content_w, theme, MakeMarkdownOptions(options));
+        value.text, layout.content_w, theme, MakeMarkdownOptions(options));
     if (!md_lines.empty()) {
-      out = RenderBoxedLines(md_lines, width, pad, ThemeToken::kUserMessageBg,
+      out = RenderBoxedLines(md_lines, width, layout.pad,
+                             ThemeToken::kUserMessageBg,
                              theme.FgSgr(ThemeToken::kUserMessageText), theme);
       ApplyOsc133Zone(out);
     }
@@ -390,27 +366,26 @@ std::vector<std::string> RenderAssistantRecord(
     const pike::session::AssistantTurnRecord& value, int width,
     const Theme& theme, const TranscriptRenderOptions& options) {
   std::vector<std::string> out;
-  const int pad = EffectiveOutputPad(options.output_pad, width);
-  const int content_w = std::max(1, width - pad * 2);
-  const std::string left_pad(static_cast<std::size_t>(pad), ' ');
+  const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
   const MarkdownRenderOptions md_opts = MakeMarkdownOptions(options);
 
   const std::string_view trimmed_reasoning = TrimWhitespace(value.reasoning);
   if (!trimmed_reasoning.empty()) {
     const std::string thinking_fg = theme.FgSgr(ThemeToken::kThinkingText);
     if (options.hide_thinking) {
-      for (const std::string& wline : WrapAnsiText("Thinking...", content_w)) {
-        out.push_back(left_pad +
+      for (const std::string& wline :
+           WrapAnsiText("Thinking...", layout.content_w)) {
+        out.push_back(layout.left_pad +
                       ApplyBaseStyle(wline, thinking_fg, "", /*italic=*/true));
       }
     } else {
-      const std::vector<std::string> t_lines =
-          RenderMarkdownLines(trimmed_reasoning, content_w, theme, md_opts);
+      const std::vector<std::string> t_lines = RenderMarkdownLines(
+          trimmed_reasoning, layout.content_w, theme, md_opts);
       for (const std::string& line : t_lines) {
         if (line.empty()) {
           out.emplace_back();
         } else {
-          out.push_back(left_pad +
+          out.push_back(layout.left_pad +
                         ApplyBaseStyle(line, thinking_fg, "", /*italic=*/true));
         }
       }
@@ -423,9 +398,9 @@ std::vector<std::string> RenderAssistantRecord(
       out.emplace_back();
     }
     const std::vector<std::string> md_lines =
-        RenderMarkdownLines(trimmed_text, content_w, theme, md_opts);
+        RenderMarkdownLines(trimmed_text, layout.content_w, theme, md_opts);
     for (const std::string& line : md_lines) {
-      out.push_back(line.empty() ? std::string{} : (left_pad + line));
+      out.push_back(line.empty() ? std::string{} : (layout.left_pad + line));
     }
   }
 
@@ -449,9 +424,9 @@ std::vector<std::string> RenderAssistantRecord(
     if (!out.empty()) {
       out.emplace_back();
     }
-    for (const std::string& wline :
-         WrapAnsiText(theme.Fg(ThemeToken::kError, footer_msg), content_w)) {
-      out.push_back(left_pad + wline);
+    for (const std::string& wline : WrapAnsiText(
+             theme.Fg(ThemeToken::kError, footer_msg), layout.content_w)) {
+      out.push_back(layout.left_pad + wline);
     }
   }
 
@@ -542,9 +517,7 @@ std::vector<std::string> RenderUserBashRecord(
     const TranscriptRenderOptions& options) {
   const ThemeToken color_tok =
       value.exclude_from_context ? ThemeToken::kDim : ThemeToken::kBashMode;
-  const int pad = EffectiveOutputPad(options.output_pad, width);
-  const int content_w = std::max(1, width - pad * 2);
-  const std::string left_pad(static_cast<std::size_t>(pad), ' ');
+  const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
   const std::string border = theme.Fg(color_tok, HorizontalRule(width));
 
   std::vector<std::string> out;
@@ -553,8 +526,8 @@ std::vector<std::string> RenderUserBashRecord(
   const std::string safe_command = SanitizeUntrustedOneLine(value.command);
   const std::string header =
       theme.Fg(color_tok, theme.Bold("$ " + safe_command));
-  for (const std::string& wline : WrapAnsiText(header, content_w)) {
-    out.push_back(left_pad + wline);
+  for (const std::string& wline : WrapAnsiText(header, layout.content_w)) {
+    out.push_back(layout.left_pad + wline);
   }
 
   std::string safe_output = SanitizeUntrustedOutput(value.output);
@@ -568,33 +541,30 @@ std::vector<std::string> RenderUserBashRecord(
   bool exceeded_preview = false;
   if (!safe_output.empty()) {
     const std::vector<std::string> raw_lines = SplitRawLines(safe_output);
-    const std::size_t preview_count = std::min<std::size_t>(
-        raw_lines.size(), static_cast<std::size_t>(kBashPreviewLines));
-    const std::size_t hidden_logical = raw_lines.size() - preview_count;
-    const std::size_t start_idx = options.expand_tools ? 0 : hidden_logical;
-
     std::vector<std::string> visual_lines;
-    for (std::size_t i = start_idx; i < raw_lines.size(); ++i) {
-      const std::string styled = theme.Fg(ThemeToken::kMuted, raw_lines[i]);
-      const std::vector<std::string> wrapped = WrapAnsiText(styled, content_w);
-      visual_lines.insert(visual_lines.end(), wrapped.begin(), wrapped.end());
+    visual_lines.reserve(raw_lines.size());
+    for (const std::string& raw_line : raw_lines) {
+      const std::string styled = theme.Fg(ThemeToken::kMuted, raw_line);
+      std::vector<std::string> wrapped = WrapAnsiText(styled, layout.content_w);
+      visual_lines.insert(visual_lines.end(),
+                          std::make_move_iterator(wrapped.begin()),
+                          std::make_move_iterator(wrapped.end()));
     }
 
     exceeded_preview =
-        raw_lines.size() > static_cast<std::size_t>(kBashPreviewLines) ||
         visual_lines.size() > static_cast<std::size_t>(kBashPreviewLines);
-    std::size_t visual_start = 0;
-    if (!options.expand_tools &&
-        visual_lines.size() > static_cast<std::size_t>(kBashPreviewLines)) {
-      visual_start =
-          visual_lines.size() - static_cast<std::size_t>(kBashPreviewLines);
-    }
-    hidden_lines = hidden_logical + visual_start;
+    const std::size_t visual_start =
+        (!options.expand_tools && exceeded_preview)
+            ? (visual_lines.size() -
+               static_cast<std::size_t>(kBashPreviewLines))
+            : 0;
+    hidden_lines = visual_start;
 
     out.emplace_back();
     for (std::size_t i = visual_start; i < visual_lines.size(); ++i) {
-      out.push_back(visual_lines[i].empty() ? std::string{}
-                                            : (left_pad + visual_lines[i]));
+      out.push_back(visual_lines[i].empty()
+                        ? std::string{}
+                        : (layout.left_pad + visual_lines[i]));
     }
   }
 
@@ -626,8 +596,8 @@ std::vector<std::string> RenderUserBashRecord(
   if (!status_lines.empty()) {
     out.emplace_back();
     for (const std::string& status : status_lines) {
-      for (const std::string& wline : WrapAnsiText(status, content_w)) {
-        out.push_back(left_pad + wline);
+      for (const std::string& wline : WrapAnsiText(status, layout.content_w)) {
+        out.push_back(layout.left_pad + wline);
       }
     }
   }
@@ -640,20 +610,20 @@ std::vector<std::string> RenderSummaryCard(
     std::string_view label, std::string_view collapsed_text,
     std::string_view expanded_markdown, int width, const Theme& theme,
     const TranscriptRenderOptions& options) {
-  const int pad = EffectiveOutputPad(options.output_pad, width);
-  const int content_w = std::max(1, width - pad * 2);
+  const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
   std::vector<std::string> content;
 
   const std::string label_line =
       theme.Fg(ThemeToken::kCustomMessageLabel, theme.Bold(label));
-  for (const std::string& wline : WrapAnsiText(label_line, content_w)) {
+  for (const std::string& wline : WrapAnsiText(label_line, layout.content_w)) {
     content.push_back(wline);
   }
   content.emplace_back();
 
   if (options.expand_tools) {
-    const std::vector<std::string> md_lines = RenderMarkdownLines(
-        expanded_markdown, content_w, theme, MakeMarkdownOptions(options));
+    const std::vector<std::string> md_lines =
+        RenderMarkdownLines(expanded_markdown, layout.content_w, theme,
+                            MakeMarkdownOptions(options));
     content.insert(content.end(), md_lines.begin(), md_lines.end());
   } else {
     const std::string hint =
@@ -661,12 +631,13 @@ std::vector<std::string> RenderSummaryCard(
                  std::string{collapsed_text} + " (") +
         theme.Fg(ThemeToken::kDim, "Ctrl+O") +
         theme.Fg(ThemeToken::kCustomMessageText, " to expand)");
-    for (const std::string& wline : WrapAnsiText(hint, content_w)) {
+    for (const std::string& wline : WrapAnsiText(hint, layout.content_w)) {
       content.push_back(wline);
     }
   }
 
-  return RenderBoxedLines(content, width, pad, ThemeToken::kCustomMessageBg,
+  return RenderBoxedLines(content, width, layout.pad,
+                          ThemeToken::kCustomMessageBg,
                           theme.FgSgr(ThemeToken::kCustomMessageText), theme);
 }
 
@@ -694,8 +665,7 @@ std::vector<std::string> RenderCustomMessageRecord(
   if (!value.display) {
     return {};
   }
-  const int pad = EffectiveOutputPad(options.output_pad, width);
-  const int content_w = std::max(1, width - pad * 2);
+  const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
 
   const std::string type_name =
       value.custom_type.empty() ? std::string{"custom"}
@@ -703,7 +673,7 @@ std::vector<std::string> RenderCustomMessageRecord(
   std::vector<std::string> content;
   const std::string label_line = theme.Fg(ThemeToken::kCustomMessageLabel,
                                           theme.Bold("[" + type_name + "]"));
-  for (const std::string& wline : WrapAnsiText(label_line, content_w)) {
+  for (const std::string& wline : WrapAnsiText(label_line, layout.content_w)) {
     content.push_back(wline);
   }
 
@@ -721,11 +691,12 @@ std::vector<std::string> RenderCustomMessageRecord(
   if (!TrimWhitespace(body_text).empty()) {
     content.emplace_back();
     const std::vector<std::string> md_lines = RenderMarkdownLines(
-        body_text, content_w, theme, MakeMarkdownOptions(options));
+        body_text, layout.content_w, theme, MakeMarkdownOptions(options));
     content.insert(content.end(), md_lines.begin(), md_lines.end());
   }
 
-  return RenderBoxedLines(content, width, pad, ThemeToken::kCustomMessageBg,
+  return RenderBoxedLines(content, width, layout.pad,
+                          ThemeToken::kCustomMessageBg,
                           theme.FgSgr(ThemeToken::kCustomMessageText), theme);
 }
 
@@ -780,9 +751,7 @@ std::vector<std::string> TranscriptView::RenderRecord(
 std::vector<std::string> TranscriptView::RenderNotice(
     const TranscriptNotice& notice, int width, const Theme& theme,
     const TranscriptRenderOptions& options) {
-  const int pad = EffectiveOutputPad(options.output_pad, width);
-  const int content_w = std::max(1, width - pad * 2);
-  const std::string left_pad(static_cast<std::size_t>(pad), ' ');
+  const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
   std::vector<std::string> out;
 
   switch (notice.kind) {
@@ -791,8 +760,8 @@ std::vector<std::string> TranscriptView::RenderNotice(
                                    ? std::string{"Operation aborted"}
                                    : SanitizeUntrustedOutput(notice.body);
       for (const std::string& wline :
-           WrapAnsiText(theme.Fg(ThemeToken::kWarning, text), content_w)) {
-        out.push_back(left_pad + wline);
+           WrapAnsiText(theme.Fg(ThemeToken::kError, text), layout.content_w)) {
+        out.push_back(layout.left_pad + wline);
       }
       break;
     }
@@ -809,17 +778,18 @@ std::vector<std::string> TranscriptView::RenderNotice(
       }
       const std::string styled =
           theme.Fg(ThemeToken::kError, "Error: " + detail);
-      for (const std::string& wline : WrapAnsiText(styled, content_w)) {
-        out.push_back(left_pad + wline);
+      for (const std::string& wline : WrapAnsiText(styled, layout.content_w)) {
+        out.push_back(layout.left_pad + wline);
       }
       break;
     }
     case TranscriptNotice::Kind::kPartialAssistant: {
       if (!TrimWhitespace(notice.body).empty()) {
         const std::vector<std::string> md_lines = RenderMarkdownLines(
-            notice.body, content_w, theme, MakeMarkdownOptions(options));
+            notice.body, layout.content_w, theme, MakeMarkdownOptions(options));
         for (const std::string& line : md_lines) {
-          out.push_back(line.empty() ? std::string{} : (left_pad + line));
+          out.push_back(line.empty() ? std::string{}
+                                     : (layout.left_pad + line));
         }
       }
       break;
@@ -828,8 +798,8 @@ std::vector<std::string> TranscriptView::RenderNotice(
       if (!notice.title.empty()) {
         const std::string hdr =
             theme.Fg(ThemeToken::kAccent, theme.Bold(notice.title));
-        for (const std::string& wline : WrapAnsiText(hdr, content_w)) {
-          out.push_back(left_pad + wline);
+        for (const std::string& wline : WrapAnsiText(hdr, layout.content_w)) {
+          out.push_back(layout.left_pad + wline);
         }
       }
       if (!notice.body.empty()) {
@@ -838,8 +808,8 @@ std::vector<std::string> TranscriptView::RenderNotice(
             out.emplace_back();
             continue;
           }
-          for (const std::string& wline : WrapAnsiText(raw, content_w)) {
-            out.push_back(left_pad + wline);
+          for (const std::string& wline : WrapAnsiText(raw, layout.content_w)) {
+            out.push_back(layout.left_pad + wline);
           }
         }
       }

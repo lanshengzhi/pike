@@ -322,6 +322,17 @@ std::vector<std::string> NormalizeWireValue(
   return keys;
 }
 
+std::string FormatKeyWithModifiers(std::string_view base, bool shift, bool ctrl,
+                                   bool alt, bool super) {
+  std::string out;
+  if (shift) out += "shift+";
+  if (ctrl) out += "ctrl+";
+  if (alt) out += "alt+";
+  if (super) out += "super+";
+  out += base;
+  return out;
+}
+
 }  // namespace
 
 std::string NormalizeKeyId(std::string_view key_id) {
@@ -375,27 +386,10 @@ std::string NormalizeKeyId(std::string_view key_id) {
     base = std::move(rest);
   }
 
-  std::string out;
-  if (shift) out += "shift+";
-  if (ctrl) out += "ctrl+";
-  if (alt) out += "alt+";
-  if (super) out += "super+";
-  out += base;
-  return out;
+  return FormatKeyWithModifiers(base, shift, ctrl, alt, super);
 }
 
 namespace {
-
-std::string FormatKeyWithModifiers(std::string_view base, bool shift, bool ctrl,
-                                   bool alt, bool super) {
-  std::string out;
-  if (shift) out += "shift+";
-  if (ctrl) out += "ctrl+";
-  if (alt) out += "alt+";
-  if (super) out += "super+";
-  out += base;
-  return out;
-}
 
 std::string FormatKeyWithEventModifiers(std::string_view base,
                                         const InputEvent& event) {

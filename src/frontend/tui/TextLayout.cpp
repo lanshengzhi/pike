@@ -10,7 +10,6 @@
 #include <vector>
 
 namespace pike::tui {
-namespace {
 
 // Returns the byte length of an ANSI escape sequence starting at `text[pos]`,
 // or 0 if `text[pos]` does not begin a recognized escape sequence.
@@ -56,6 +55,8 @@ std::size_t MatchAnsiSequence(std::string_view text, std::size_t pos) {
   }
   return 2;
 }
+
+namespace {
 
 bool IsEmojiModifierOrPresentation(utf8proc_int32_t cp) {
   return cp == 0xFE0F || (cp >= 0x1F3FB && cp <= 0x1F3FF);

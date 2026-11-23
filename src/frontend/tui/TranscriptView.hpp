@@ -63,7 +63,7 @@ class TranscriptView {
   }
 
  private:
-  struct CachedEntry {
+  struct CacheKey {
     int width{0};
     std::uint64_t generation{0};
     bool expand_tools{false};
@@ -74,6 +74,12 @@ class TranscriptView {
     std::string code_block_indent{"  "};
     ImageProtocol image_protocol{ImageProtocol::kNone};
     bool hyperlinks{false};
+
+    bool operator==(const CacheKey&) const = default;
+  };
+
+  struct CachedEntry {
+    CacheKey key{};
     std::vector<std::string> lines{};
   };
 

@@ -10,7 +10,7 @@ Pike loads user keybinding overrides from `~/.pike/agent/keybindings.json` (over
 
 - Bind an action to one key with a string (e.g. `"ctrl+o"`) or to multiple keys with a string array (e.g. `["shift+enter", "ctrl+j"]`).
 - Pass an empty array `[]` to unbind an action.
-- Modifiers normalize case-insensitively to canonical order `shift+ctrl+alt+<key>` (`control` -> `ctrl`, `meta`/`option` -> `alt`, `esc` -> `escape`, `return` -> `enter`, `pgup` -> `pageUp`, `pgdn` -> `pageDown`).
+- Modifiers normalize case-insensitively to canonical order `shift+ctrl+alt+super+<key>` (`control` -> `ctrl`, `meta`/`option` -> `alt`, `esc` -> `escape`, `return` -> `enter`, `pgup` -> `pageUp`, `pgdn` -> `pageDown`).
 
 ## Supported Actions
 

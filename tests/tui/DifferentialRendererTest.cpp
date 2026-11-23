@@ -487,11 +487,16 @@ TEST_CASE(
     CHECK_FALSE(renderer.modify_other_keys_active());
     CHECK(renderer.kitty_keyboard_active());
 
-    // Suspend pops Kitty protocol in regular mode too.
+    // Suspend pops Kitty protocol and resets pending DA1 count cleanly.
     writes.clear();
     renderer.Suspend();
     REQUIRE(writes.size() == 1);
     CHECK(writes[0].find("\x1b[<u") != std::string::npos);
+
+    writes.clear();
+    renderer.OnDeviceAttributesReply();
+    CHECK(writes.empty());
+    CHECK_FALSE(renderer.modify_other_keys_active());
 
     // Zero Kitty flags also enables modifyOtherKeys fallback and Finish cleans
     // both up.

@@ -123,8 +123,12 @@ TEST_CASE("TerminalInput: Enter submits while newline keys insert") {
   CHECK(Keys(parser.Feed("\r")) == std::vector<Key>{Key::kEnter});
   // Ctrl+J is 0x0A; Shift+Enter arrives as LF on Ghostty-style terminals.
   CHECK(Keys(parser.Feed("\n")) == std::vector<Key>{Key::kNewline});
-  // Kitty's "map shift+enter send_text all \e\r".
+  // Kitty's "map shift+enter send_text all \e\r" requires Kitty mode active;
+  // when Kitty mode is inactive, legacy \e\r is Alt+Enter (follow-up queue).
+  CHECK(Keys(parser.Feed("\x1b\r")) == std::vector<Key>{Key::kAltEnter});
+  parser.SetKittyProtocolActive(true);
   CHECK(Keys(parser.Feed("\x1b\r")) == std::vector<Key>{Key::kNewline});
+  parser.SetKittyProtocolActive(false);
   // Kitty CSI-u shift+enter, including the event-type sub-parameter.
   CHECK(Keys(parser.Feed("\x1b[13;2u")) == std::vector<Key>{Key::kNewline});
   CHECK(Keys(parser.Feed("\x1b[13;2:1u")) == std::vector<Key>{Key::kNewline});
@@ -448,27 +452,47 @@ TEST_CASE("TerminalInput: Enter, Ctrl+J and CRLF semantics") {
 }
 
 TEST_CASE(
-    "TerminalInput: the ESC CR shift+enter mapping applies only within one "
-    "read") {
-  SUBCASE("ESC CR in one read is a line break") {
-    // Kitty's "map shift+enter send_text all \e\r" form.
+    "TerminalInput: ESC CR maps to Alt+Enter when Kitty is inactive and "
+    "Shift+Enter when Kitty is active within one read") {
+  SUBCASE("ESC CR in one read honors kitty_protocol_active") {
     TerminalInputParser parser;
-    CHECK(Keys(parser.Feed("\x1b\r")) == std::vector<Key>{Key::kNewline});
+    const auto legacy_ev = parser.Feed("\x1b\r");
+    REQUIRE(legacy_ev.size() == 1);
+    CHECK(legacy_ev[0].key == Key::kAltEnter);
+    CHECK(CanonicalKeyId(legacy_ev[0]) == "alt+enter");
+
+    // Kitty's "map shift+enter send_text all \e\r" form.
+    parser.SetKittyProtocolActive(true);
+    const auto kitty_ev = parser.Feed("\x1b\r");
+    REQUIRE(kitty_ev.size() == 1);
+    CHECK(kitty_ev[0].key == Key::kNewline);
+    CHECK(CanonicalKeyId(kitty_ev[0]) == "shift+enter");
   }
 
   SUBCASE("ESC CR inside text keeps the order") {
     TerminalInputParser parser;
-    const std::vector<InputEvent> events = parser.Feed("a\x1b\rb");
-    REQUIRE(events.size() == 3);
-    CHECK(events[0].text == "a");
-    CHECK(events[1].key == Key::kNewline);
-    CHECK(events[2].text == "b");
+    const std::vector<InputEvent> legacy_events = parser.Feed("a\x1b\rb");
+    REQUIRE(legacy_events.size() == 3);
+    CHECK(legacy_events[0].text == "a");
+    CHECK(legacy_events[1].key == Key::kAltEnter);
+    CHECK(legacy_events[2].text == "b");
+
+    parser.SetKittyProtocolActive(true);
+    const std::vector<InputEvent> kitty_events = parser.Feed("a\x1b\rb");
+    REQUIRE(kitty_events.size() == 3);
+    CHECK(kitty_events[0].text == "a");
+    CHECK(kitty_events[1].key == Key::kNewline);
+    CHECK(kitty_events[2].text == "b");
   }
 
-  SUBCASE("ESC CR LF is two line breaks, not one") {
-    // Pinned current semantics: only the CR after ESC is folded. Terminals that
-    // implement the Kitty mapping send exactly ESC CR, never ESC CR LF.
+  SUBCASE("ESC CR LF keeps distinct events") {
+    // Only the CR after ESC is folded. Terminals implementing the Kitty
+    // mapping send exactly ESC CR, never ESC CR LF.
     TerminalInputParser parser;
+    CHECK(Keys(parser.Feed("\x1b\r\n")) ==
+          std::vector<Key>{Key::kAltEnter, Key::kNewline});
+
+    parser.SetKittyProtocolActive(true);
     CHECK(Keys(parser.Feed("\x1b\r\n")) ==
           std::vector<Key>{Key::kNewline, Key::kNewline});
   }
@@ -557,21 +581,30 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "TerminalInput: NUL and unmapped control bytes are dropped, not typed") {
-  SUBCASE("NUL splits surrounding text and is not forwarded") {
+    "TerminalInput: NUL decodes as ctrl+space and unmapped control bytes are "
+    "dropped") {
+  SUBCASE("NUL splits surrounding text and decodes as ctrl+space") {
     TerminalInputParser parser;
     const std::vector<InputEvent> events =
         parser.Feed(std::string_view{"a\x00"
                                      "b",
                                      3});
-    REQUIRE(events.size() == 2);
+    REQUIRE(events.size() == 3);
+    CHECK(events[0].key == Key::kText);
     CHECK(events[0].text == "a");
-    CHECK(events[1].text == "b");
+    CHECK(events[1].key == Key::kModifiedChar);
+    CHECK(CanonicalKeyId(events[1]) == "ctrl+space");
+    CHECK(events[2].key == Key::kText);
+    CHECK(events[2].text == "b");
   }
 
-  SUBCASE("an unmapped control byte is dropped") {
+  SUBCASE("Ctrl+backslash decodes and an unmapped control byte is dropped") {
     TerminalInputParser parser;
-    CHECK(parser.Feed("\x1c").empty());
+    const auto ctrl_backslash = parser.Feed("\x1c");
+    REQUIRE(ctrl_backslash.size() == 1);
+    CHECK(ctrl_backslash[0].key == Key::kModifiedChar);
+    CHECK(CanonicalKeyId(ctrl_backslash[0]) == "ctrl+\\");
+    CHECK(parser.Feed("\x1e").empty());
     CHECK(Keys(parser.Feed("\x03")) == std::vector<Key>{Key::kCtrlC});
   }
 
@@ -750,11 +783,13 @@ TEST_CASE("TerminalInput: new control bytes and legacy ESC Alt sequences") {
     std::string_view expected_id;
   };
   const std::vector<LegacyCase> cases{
+      {std::string_view{"\x00", 1}, Key::kModifiedChar, "ctrl+space"},
       {"\x11", Key::kModifiedChar, "ctrl+q"},
       {"\x12", Key::kCtrlR, "ctrl+r"},
       {"\x16", Key::kCtrlV, "ctrl+v"},
       {"\x19", Key::kCtrlY, "ctrl+y"},
       {"\x1a", Key::kCtrlZ, "ctrl+z"},
+      {"\x1c", Key::kModifiedChar, "ctrl+\\"},
       {"\x1d", Key::kCtrlRightBracket, "ctrl+]"},
       {"\x1f", Key::kCtrlMinus, "ctrl+-"},
       {"\033b", Key::kModifiedChar, "alt+b"},
