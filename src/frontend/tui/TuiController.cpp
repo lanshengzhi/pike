@@ -353,7 +353,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
       transcript_.AddNotice(TranscriptNotice{
           .kind = TranscriptNotice::Kind::kInfo,
           .title = "",
-          .body = "you> " + pending_prompt_,
+          .body = pending_prompt_,
       });
       pending_prompt_.clear();
     }
