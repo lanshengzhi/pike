@@ -128,9 +128,10 @@ class TuiController final : public OverlayHost {
   void OnApplyScopedModels(const std::vector<SelectorItem>& items,
                            bool persist) override;
   void OnCycleSetting(const std::string& key) override;
-  void OnSwitchBranch(const std::string& record_id) override;
+  void OnSwitchBranch(const BranchSwitchRequest& request) override;
   void OnSetEntryLabel(const std::string& target_id,
                        const std::optional<std::string>& label) override;
+  void OnCopyTreeNode(const std::string& text) override;
   void OnForkSession(const std::string& entry_id) override;
   void OnSetProjectTrust(const std::string& action) override;
   void OnMcpSubcommand(const std::string& argument) override;
@@ -257,7 +258,7 @@ class TuiController final : public OverlayHost {
                            std::string& next_status);
   void CycleSettingItem(const std::string& key);
   void OpenSessionSelector(bool all_dirs);
-  void OpenTreeSelector();
+  void OpenTreeSelector(std::string_view initial_selected_id = {});
   void OpenForkSelector();
   void OpenTrustSelector();
   [[nodiscard]] std::vector<SelectorItem> BuildMcpItems() const;

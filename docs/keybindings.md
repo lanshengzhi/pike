@@ -110,7 +110,17 @@ Pike loads user keybinding overrides from `~/.pike/agent/keybindings.json` (over
 | `app.session.fork` | *(unbound)* | Fork the current session (`/fork`). |
 | `app.session.resume` | *(unbound)* | Open the session resume overlay (`/resume`). |
 | `app.session.delete` | `ctrl+d` | Delete the highlighted session in `/resume`. |
+| `app.tree.foldOrUp` | `ctrl+left`, `alt+left` | Fold the highlighted subtree or move selection up to its parent in `/tree`. |
+| `app.tree.unfoldOrDown` | `ctrl+right`, `alt+right` | Unfold the highlighted subtree or move selection down to its first visible child in `/tree`. |
 | `app.tree.editLabel` | `shift+l` | Edit a bookmark label on the highlighted entry in `/tree`. |
+| `app.tree.toggleLabelTimestamp` | `shift+t` | Toggle label/entry timestamps in `/tree`. |
+| `app.tree.filter.default` | `ctrl+d` | Switch `/tree` to default filter mode. |
+| `app.tree.filter.noTools` | `ctrl+t` | Toggle hiding tool results in `/tree`. |
+| `app.tree.filter.userOnly` | `ctrl+u` | Toggle showing user messages only in `/tree`. |
+| `app.tree.filter.labeledOnly` | `ctrl+l` | Toggle showing labeled entries only in `/tree`. |
+| `app.tree.filter.all` | `ctrl+a` | Toggle showing all entries (including metadata) in `/tree`. |
+| `app.tree.filter.cycleForward` | `ctrl+o` | Cycle `/tree` filter mode forward. |
+| `app.tree.filter.cycleBackward` | `shift+ctrl+o` | Cycle `/tree` filter mode backward. |
 | `app.models.save` | `ctrl+s` | Save scoped model selections in `/scoped-models`. |
 | `app.models.enableAll` | `ctrl+a` | Enable all models in `/scoped-models`. |
 | `app.models.clearAll` | `ctrl+x` | Clear all scoped models in `/scoped-models`. |

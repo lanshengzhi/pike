@@ -282,6 +282,7 @@ add_library(pike_frontend_tui STATIC
   src/frontend/tui/Theme.cpp
   src/frontend/tui/ToolRenderers.cpp
   src/frontend/tui/TranscriptView.cpp
+  src/frontend/tui/TreeOverlay.cpp
   src/frontend/tui/TuiApp.cpp
   src/frontend/tui/TuiCommands.cpp
   src/frontend/tui/TuiController.cpp
@@ -375,6 +376,7 @@ add_executable(pike_tests
   tests/tui/ToolRenderersTest.cpp
   tests/tui/GitStatusTest.cpp
   tests/tui/StartupHeaderTest.cpp
+  tests/tui/TreeOverlayTest.cpp
   tests/tui/TuiControllerTest.cpp
   tests/tui/TuiE2ETest.cpp
   tests/tools/BashOutputTest.cpp

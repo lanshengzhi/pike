@@ -208,7 +208,7 @@ TEST_CASE(
         "app.interrupt": "ctrl+q",
         "app.suspend": "ctrl+z",
         "tui.altScreen.search": ["ctrl+f", "/"],
-        "app.tree.filter.all": "a"
+        "app.session.rename": "ctrl+r"
       })json",
       &err);
   CHECK(err.empty());
@@ -585,7 +585,7 @@ TEST_CASE(
   KeybindingsManager kb;
   TerminalInputParser parser;
 
-  CHECK(kb.Definitions().size() == 70);
+  CHECK(kb.Definitions().size() == 80);
 
   CHECK(kb.KeysFor("tui.editor.cursorWordLeft") ==
         std::vector<std::string>{"alt+left", "ctrl+left", "alt+b"});
@@ -745,4 +745,94 @@ TEST_CASE(
         std::vector<std::string>{"alt+k"});
   CHECK(kb.KeysFor("tui.altScreen.lineDown") ==
         std::vector<std::string>{"alt+j"});
+}
+
+TEST_CASE(
+    "Keybindings: 10 promoted app.tree.* defaults, parsing, and JSON "
+    "overrides") {
+  KeybindingsManager kb;
+  TerminalInputParser parser;
+
+  CHECK(kb.Definitions().size() == 80);
+
+  // 1. Default bindings match pi v1.6.0.
+  CHECK(kb.KeysFor("app.tree.foldOrUp") ==
+        std::vector<std::string>{"ctrl+left", "alt+left"});
+  CHECK(kb.KeysFor("app.tree.unfoldOrDown") ==
+        std::vector<std::string>{"ctrl+right", "alt+right"});
+  CHECK(kb.KeysFor("app.tree.toggleLabelTimestamp") ==
+        std::vector<std::string>{"shift+t"});
+  CHECK(kb.KeysFor("app.tree.filter.default") ==
+        std::vector<std::string>{"ctrl+d"});
+  CHECK(kb.KeysFor("app.tree.filter.noTools") ==
+        std::vector<std::string>{"ctrl+t"});
+  CHECK(kb.KeysFor("app.tree.filter.userOnly") ==
+        std::vector<std::string>{"ctrl+u"});
+  CHECK(kb.KeysFor("app.tree.filter.labeledOnly") ==
+        std::vector<std::string>{"ctrl+l"});
+  CHECK(kb.KeysFor("app.tree.filter.all") ==
+        std::vector<std::string>{"ctrl+a"});
+  CHECK(kb.KeysFor("app.tree.filter.cycleForward") ==
+        std::vector<std::string>{"ctrl+o"});
+  CHECK(kb.KeysFor("app.tree.filter.cycleBackward") ==
+        std::vector<std::string>{"shift+ctrl+o"});
+
+  // 2. TerminalInputParser events match default bindings.
+  const auto check_match = [&](std::string_view bytes,
+                               std::string_view action) {
+    const auto evs = parser.Feed(bytes);
+    REQUIRE(evs.size() == 1);
+    CHECK(kb.Matches(evs[0], action));
+  };
+  check_match("\x1b[1;5D", "app.tree.foldOrUp");
+  check_match("\x1b[1;3D", "app.tree.foldOrUp");
+  check_match("\x1b[1;5C", "app.tree.unfoldOrDown");
+  check_match("\x1b[1;3C", "app.tree.unfoldOrDown");
+  check_match("T", "app.tree.toggleLabelTimestamp");
+  check_match("\x1b[116;2u", "app.tree.toggleLabelTimestamp");
+  check_match("\x04", "app.tree.filter.default");
+  check_match("\x14", "app.tree.filter.noTools");
+  check_match("\x15", "app.tree.filter.userOnly");
+  check_match("\x0c", "app.tree.filter.labeledOnly");
+  check_match("\x01", "app.tree.filter.all");
+  check_match("\x0f", "app.tree.filter.cycleForward");
+  check_match("\x1b[111;6u", "app.tree.filter.cycleBackward");
+
+  // 3. Custom overrides via keybindings.json apply with zero warnings.
+  std::string err;
+  kb.LoadFromJsonString(
+      R"json({
+        "app.tree.foldOrUp": "alt+h",
+        "app.tree.unfoldOrDown": "alt+l",
+        "app.tree.toggleLabelTimestamp": "alt+t",
+        "app.tree.filter.default": "ctrl+0",
+        "app.tree.filter.noTools": "ctrl+1",
+        "app.tree.filter.userOnly": "ctrl+2",
+        "app.tree.filter.labeledOnly": "ctrl+3",
+        "app.tree.filter.all": "ctrl+4",
+        "app.tree.filter.cycleForward": "tab",
+        "app.tree.filter.cycleBackward": "shift+tab"
+      })json",
+      &err);
+  CHECK(err.empty());
+  CHECK(kb.Warnings().empty());
+  CHECK(kb.KeysFor("app.tree.foldOrUp") == std::vector<std::string>{"alt+h"});
+  CHECK(kb.KeysFor("app.tree.unfoldOrDown") ==
+        std::vector<std::string>{"alt+l"});
+  CHECK(kb.KeysFor("app.tree.toggleLabelTimestamp") ==
+        std::vector<std::string>{"alt+t"});
+  CHECK(kb.KeysFor("app.tree.filter.default") ==
+        std::vector<std::string>{"ctrl+0"});
+  CHECK(kb.KeysFor("app.tree.filter.noTools") ==
+        std::vector<std::string>{"ctrl+1"});
+  CHECK(kb.KeysFor("app.tree.filter.userOnly") ==
+        std::vector<std::string>{"ctrl+2"});
+  CHECK(kb.KeysFor("app.tree.filter.labeledOnly") ==
+        std::vector<std::string>{"ctrl+3"});
+  CHECK(kb.KeysFor("app.tree.filter.all") ==
+        std::vector<std::string>{"ctrl+4"});
+  CHECK(kb.KeysFor("app.tree.filter.cycleForward") ==
+        std::vector<std::string>{"tab"});
+  CHECK(kb.KeysFor("app.tree.filter.cycleBackward") ==
+        std::vector<std::string>{"shift+tab"});
 }

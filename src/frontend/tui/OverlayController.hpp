@@ -13,6 +13,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -34,6 +36,59 @@ enum class OverlayKind : std::uint8_t {
   kComplete,
 };
 
+enum class TreeFilterMode : std::uint8_t {
+  kDefault = 0,
+  kNoTools,
+  kUserOnly,
+  kLabeledOnly,
+  kAll,
+};
+
+[[nodiscard]] TreeFilterMode ParseTreeFilterMode(
+    std::string_view value) noexcept;
+[[nodiscard]] std::string_view TreeFilterModeName(TreeFilterMode mode) noexcept;
+
+enum class TreeNodeKind : std::uint8_t {
+  kRoot = 0,
+  kUser,
+  kAssistant,
+  kToolResult,
+  kBashExecution,
+  kCustomMessage,
+  kCompaction,
+  kBranchSummary,
+  kMetadata,
+  kUsage,
+};
+
+struct TreeNode {
+  std::string id{};
+  std::string parent_id{};
+  TreeNodeKind kind{TreeNodeKind::kMetadata};
+  std::string role_tag{};
+  std::string display_text{};
+  std::string raw_copy_text{};
+  std::string searchable_text{};
+  std::optional<std::string> label{};
+  std::string label_timestamp{};
+  std::string timestamp{};
+  std::int64_t timestamp_ms{0};
+  bool is_active_leaf{false};
+  bool on_active_branch{false};
+  bool hide_in_default_unless_leaf{false};
+};
+
+struct BranchSwitchRequest {
+  std::string record_id{};
+  bool generate_summary{false};
+  std::string summary_instructions{};
+};
+
+[[nodiscard]] std::vector<TreeNode> BuildTreeNodes(
+    const pike::session::ReadModelBase& base);
+[[nodiscard]] std::string WrapModalRow(std::string_view content,
+                                       const Theme& theme, int inner_w);
+
 struct SelectorItem {
   std::string label{};
   std::string value{};
@@ -52,9 +107,10 @@ class OverlayHost {
   virtual void OnApplyScopedModels(const std::vector<SelectorItem>& items,
                                    bool persist) = 0;
   virtual void OnCycleSetting(const std::string& key) = 0;
-  virtual void OnSwitchBranch(const std::string& record_id) = 0;
+  virtual void OnSwitchBranch(const BranchSwitchRequest& request) = 0;
   virtual void OnSetEntryLabel(const std::string& target_id,
                                const std::optional<std::string>& label) = 0;
+  virtual void OnCopyTreeNode(const std::string& text) = 0;
   virtual void OnForkSession(const std::string& entry_id) = 0;
   virtual void OnSetProjectTrust(const std::string& action) = 0;
   virtual void OnMcpSubcommand(const std::string& argument) = 0;
@@ -83,7 +139,33 @@ class OverlayController {
   [[nodiscard]] bool IsCompletionOpen() const noexcept {
     return kind_ == OverlayKind::kComplete;
   }
-  [[nodiscard]] std::string_view Filter() const noexcept { return filter_; }
+  [[nodiscard]] std::string_view Filter() const noexcept {
+    return kind_ == OverlayKind::kTree ? std::string_view{tree_.search_query}
+                                       : std::string_view{filter_};
+  }
+  [[nodiscard]] TreeFilterMode ActiveTreeFilterMode() const noexcept {
+    return tree_.filter_mode;
+  }
+  [[nodiscard]] bool TreeShowTimestamps() const noexcept {
+    return tree_.show_timestamps;
+  }
+  [[nodiscard]] std::size_t TreeVisibleCount() const noexcept {
+    return tree_.visible_rows.size();
+  }
+  [[nodiscard]] std::string_view TreeSelectedId() const noexcept {
+    if (tree_.visible_rows.empty() ||
+        tree_.selected_index >= tree_.visible_rows.size()) {
+      return {};
+    }
+    return tree_.nodes[tree_.visible_rows[tree_.selected_index].node_index].id;
+  }
+  [[nodiscard]] bool IsTreeNodeFolded(std::string_view id) const {
+    return tree_.folded_ids.contains(std::string{id});
+  }
+  [[nodiscard]] bool IsTreeSummaryPromptOpen() const noexcept {
+    return kind_ == OverlayKind::kTree &&
+           tree_.sub_mode != TreeSubMode::kBrowse;
+  }
   void SetAutocompleteMaxVisible(int max_visible) noexcept {
     autocomplete_max_visible_ = std::max(1, max_visible);
   }
@@ -104,6 +186,12 @@ class OverlayController {
   void OpenSelector(OverlayKind kind, std::vector<SelectorItem> items,
                     std::size_t initial_index = 0,
                     bool session_all_dirs = false);
+  void OpenTreeOverlay(
+      std::vector<TreeNode> nodes, std::string active_leaf_id,
+      TreeFilterMode initial_filter_mode = TreeFilterMode::kDefault,
+      std::string_view initial_selected_id = {});
+  void RefreshTreeNodes(std::vector<TreeNode> nodes, std::string active_leaf_id,
+                        std::string_view focus_id = {});
   void UpdateSelectorItems(std::vector<SelectorItem> items);
   void OpenHotkeys(std::vector<std::string> lines);
   void OpenCompletion(CompletionRequest request,
@@ -151,7 +239,105 @@ class OverlayController {
                     const std::vector<std::size_t>& visible, OverlayHost& host);
   void ConfirmSelection(const SelectorItem& selected, OverlayHost& host);
 
+  // Implemented in src/frontend/tui/TreeOverlay.cpp.
+  void ResetTreeState();
+  void PopulateTreeGraph(std::vector<TreeNode> nodes,
+                         std::string active_leaf_id);
+  [[nodiscard]] std::pair<std::string, std::string> TreeOverlayHeaderMeta()
+      const;
+  void AppendTreeSummaryChoiceBody(std::vector<std::string>& lines,
+                                   const Theme& theme, int inner_w) const;
+  void AppendTreeSummaryInputBody(std::vector<std::string>& lines,
+                                  const Theme& theme, int inner_w) const;
+  void AppendTreeOverlayBody(std::vector<std::string>& lines,
+                             const pike::session::ReadModelBase& base,
+                             const Theme& theme, int inner_w, int max_h);
+  void HandleTreeKey(const InputEvent& event,
+                     const KeybindingsManager& keybindings,
+                     const pike::session::ReadModelBase& base,
+                     OverlayHost& host);
+  void RebuildTreeView();
+  [[nodiscard]] std::pair<std::vector<std::size_t>,
+                          std::unordered_map<std::string, std::size_t>>
+  CollectVisibleTreeIndices() const;
+  void LayoutVisibleTreeRows(
+      const std::vector<std::size_t>& visible_indices,
+      const std::unordered_map<std::string, std::size_t>& hidden_counts);
+  [[nodiscard]] std::size_t FindNearestVisibleTreeIndex(
+      std::string_view entry_id) const;
+  [[nodiscard]] bool HasAbandonedBranchRecords(
+      std::string_view target_id) const;
+  void SelectVisibleTreeIndex(std::size_t index, OverlayHost& host);
+  void ApplyTreeFilterMode(TreeFilterMode mode, OverlayHost& host);
+  bool HandleTreeNavigationKey(const InputEvent& event,
+                               const KeybindingsManager& keybindings,
+                               OverlayHost& host);
+  bool HandleTreeFilterKey(const InputEvent& event,
+                           const KeybindingsManager& keybindings,
+                           OverlayHost& host);
+  bool HandleTreeActionKey(const InputEvent& event,
+                           const KeybindingsManager& keybindings,
+                           const pike::session::ReadModelBase& base,
+                           OverlayHost& host);
+  void HandleTreeBrowseKey(const InputEvent& event,
+                           const KeybindingsManager& keybindings,
+                           const pike::session::ReadModelBase& base,
+                           OverlayHost& host);
+  void HandleTreeSummaryChoiceKey(const InputEvent& event,
+                                  const KeybindingsManager& keybindings,
+                                  OverlayHost& host);
+  void HandleTreeSummaryInputKey(const InputEvent& event,
+                                 const KeybindingsManager& keybindings,
+                                 OverlayHost& host);
+
+  enum class TreeSubMode : std::uint8_t {
+    kBrowse = 0,
+    kSummaryChoice,
+    kSummaryCustomInput,
+  };
+
+  struct TreeGutterInfo {
+    int position{0};
+    bool show{false};
+  };
+
+  struct TreeFlatRow {
+    std::size_t node_index{0};
+    int indent{0};
+    bool show_connector{false};
+    bool is_last{false};
+    std::vector<TreeGutterInfo> gutters{};
+    bool is_virtual_root_child{false};
+    std::size_t hidden_descendants{0};
+  };
+  [[nodiscard]] static std::string BuildTreePrefix(const TreeFlatRow& row,
+                                                   bool multiple_roots);
+
+  struct TreeState {
+    std::vector<TreeNode> nodes{};
+    std::unordered_map<std::string, std::size_t> id_to_index{};
+    std::unordered_set<std::string> active_path_ids{};
+    std::string active_leaf_id{};
+    std::vector<std::size_t> flat_order{};
+    std::vector<TreeFlatRow> visible_rows{};
+    std::unordered_map<std::string, std::string> visible_parent{};
+    std::unordered_map<std::string, std::vector<std::string>>
+        visible_children{};
+    std::unordered_set<std::string> folded_ids{};
+    TreeFilterMode filter_mode{TreeFilterMode::kDefault};
+    std::string search_query{};
+    std::size_t selected_index{0};
+    std::string last_selected_id{};
+    bool multiple_roots{false};
+    bool show_timestamps{false};
+    TreeSubMode sub_mode{TreeSubMode::kBrowse};
+    std::string pending_target_id{};
+    std::size_t summary_choice_index{0};
+    std::string summary_instructions{};
+  };
+
   OverlayKind kind_{OverlayKind::kNone};
+  TreeState tree_{};
   std::vector<SelectorItem> selector_items_{};
   std::size_t selector_index_{0};
   std::string filter_{};

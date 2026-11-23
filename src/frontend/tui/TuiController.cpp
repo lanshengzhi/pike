@@ -1443,9 +1443,13 @@ void TuiController::OnCycleSetting(const std::string& key) {
   CycleSettingItem(key);
 }
 
-void TuiController::OnSwitchBranch(const std::string& record_id) {
-  auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-      pike::session::SwitchBranch{.record_id = record_id}});
+void TuiController::OnSwitchBranch(const BranchSwitchRequest& request) {
+  auto res = runtime_.Session().Submit(
+      pike::session::SessionCommand{pike::session::SwitchBranch{
+          .record_id = request.record_id,
+          .generate_summary = request.generate_summary,
+          .summary_instructions = request.summary_instructions,
+      }});
   if (!res.has_value()) {
     status_message_ = ResultMessage(res.error());
   }
@@ -1460,7 +1464,23 @@ void TuiController::OnSetEntryLabel(const std::string& target_id,
       res.has_value()
           ? (label.has_value() ? "label set: " + *label : "label cleared")
           : ResultMessage(res.error());
-  OpenTreeSelector();
+  overlays_.RefreshTreeNodes(BuildTreeNodes(base_), base_.active_cursor,
+                             target_id);
+  Render();
+}
+
+void TuiController::OnCopyTreeNode(const std::string& text) {
+  if (text.empty()) {
+    status_message_ = "selected entry has no text to copy";
+    Render();
+    return;
+  }
+  auto res = host_.CopyToClipboard(text, caps_);
+  status_message_ =
+      res.has_value()
+          ? "copied tree entry (" + std::to_string(text.size()) + " bytes)"
+          : ResultMessage(res.error());
+  Render();
 }
 
 void TuiController::OnForkSession(const std::string& entry_id) {

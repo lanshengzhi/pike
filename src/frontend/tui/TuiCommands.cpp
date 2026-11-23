@@ -1074,63 +1074,12 @@ void TuiController::OpenSessionSelector(bool all_dirs) {
   Render();
 }
 
-void TuiController::OpenTreeSelector() {
-  std::vector<SelectorItem> items;
-  std::size_t initial_idx = 0;
-
-  std::unordered_map<std::string_view, std::string_view> labels_by_id;
-  for (const auto& lbl : base_.labels) {
-    labels_by_id.emplace(lbl.target_id, lbl.label);
-  }
-
-  std::unordered_map<std::string, std::vector<const pike::session::ReadRecord*>>
-      children;
-  for (const pike::session::ReadRecord& rec : base_.records) {
-    children[rec.parent_id].push_back(&rec);
-  }
-
-  items.push_back(SelectorItem{
-      .label = base_.active_cursor.empty() ? "* (root)" : "  (root)",
-      .value = "",
-  });
-
-  std::function<void(const std::string&, int)> visit =
-      [&](const std::string& parent_id, int depth) {
-        const auto it = children.find(parent_id);
-        if (it == children.end()) return;
-        for (const pike::session::ReadRecord* rec : it->second) {
-          std::string preview{
-              pike::session::ConversationRecordKind(rec->record)};
-          if (const auto* u =
-                  std::get_if<pike::session::UserPromptRecord>(&rec->record)) {
-            preview += ": " + TruncateToWidth(OneLine(u->text), 46);
-          } else if (const auto* a =
-                         std::get_if<pike::session::AssistantTurnRecord>(
-                             &rec->record)) {
-            preview += ": " + TruncateToWidth(OneLine(a->text), 46);
-          }
-          const bool is_cur = (rec->id == base_.active_cursor);
-          std::string indent(static_cast<std::size_t>(std::min(depth, 8) * 2),
-                             ' ');
-          std::string detail;
-          if (const auto lit = labels_by_id.find(rec->id);
-              lit != labels_by_id.end()) {
-            detail = "[" + std::string{lit->second} + "]";
-          }
-          items.push_back(SelectorItem{
-              .label = std::string{is_cur ? "* " : "  "} + indent +
-                       ShortSessionId(rec->id) + "  " + preview,
-              .value = rec->id,
-              .detail = std::move(detail),
-          });
-          if (is_cur) {
-            initial_idx = items.size() - 1;
-          }
-          visit(rec->id, depth + 1);
-        }
-      };
-  visit("", 0);
-  overlays_.OpenSelector(OverlayKind::kTree, std::move(items), initial_idx);
+void TuiController::OpenTreeSelector(std::string_view initial_selected_id) {
+  std::vector<TreeNode> nodes = BuildTreeNodes(base_);
+  const TreeFilterMode initial_mode =
+      ParseTreeFilterMode(base_.resources.settings.tree_filter_mode);
+  overlays_.OpenTreeOverlay(std::move(nodes), base_.active_cursor, initial_mode,
+                            initial_selected_id);
   Render();
 }
 

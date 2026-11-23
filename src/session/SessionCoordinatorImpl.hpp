@@ -162,6 +162,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   std::optional<pike::OpId> active_user_bash_op{};
   std::move_only_function<void()> active_user_bash_cancel{};
   std::move_only_function<void()> active_compact_cancel{};
+  std::move_only_function<void()> active_branch_summary_cancel{};
   bool active_reload_in_flight{false};
   std::move_only_function<void()> active_reload_cancel{};
   std::shared_ptr<bool> active_reload_cancelled{};
