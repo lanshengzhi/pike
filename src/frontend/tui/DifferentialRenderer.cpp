@@ -1049,156 +1049,6 @@ void EmitRegularPartialDiff(const std::vector<std::string>& new_lines,
   hardware_cursor_row = max_rows - 1;
 }
 
-struct SearchSourceSpanView {
-  std::size_t text_start{0};
-  std::size_t text_end{0};
-  int row{0};
-  int start_col{0};
-  int end_col{0};
-  bool linear_columns{true};
-};
-
-template <typename Corpus>
-void AppendSearchSeparator(Corpus& corpus, bool& pending_separator) {
-  if (!pending_separator) {
-    return;
-  }
-  corpus.text.push_back(' ');
-  pending_separator = false;
-}
-
-template <typename Corpus, typename Span>
-void IndexAsciiSearchLine(std::string_view plain, int row, Corpus& corpus,
-                          bool& pending_separator) {
-  std::size_t idx = 0;
-  int col = 0;
-  while (idx < plain.size()) {
-    if (plain[idx] == ' ') {
-      if (!corpus.text.empty()) {
-        pending_separator = true;
-      }
-      ++col;
-      ++idx;
-      continue;
-    }
-    std::size_t end = idx + 1;
-    while (end < plain.size() && plain[end] != ' ') {
-      ++end;
-    }
-    AppendSearchSeparator(corpus, pending_separator);
-    const std::size_t text_start = corpus.text.size();
-    for (std::size_t k = idx; k < end; ++k) {
-      corpus.text.push_back(static_cast<char>(
-          std::tolower(static_cast<unsigned char>(plain[k]))));
-    }
-    const std::size_t text_end = corpus.text.size();
-    const int len = static_cast<int>(end - idx);
-    corpus.spans.push_back(Span{
-        .text_start = text_start,
-        .text_end = text_end,
-        .row = row,
-        .start_col = col,
-        .end_col = col + len,
-        .linear_columns = true,
-    });
-    col += len;
-    idx = end;
-  }
-}
-
-template <typename Corpus, typename Span>
-void IndexUtf8SearchLine(std::string_view plain, int row, Corpus& corpus,
-                         bool& pending_separator) {
-  std::size_t pos = 0;
-  int col = 0;
-  while (pos < plain.size()) {
-    const DisplayGrapheme g = NextDisplayGrapheme(plain, pos);
-    const std::string_view cluster = plain.substr(g.begin, g.end - g.begin);
-    if (IsUtf8SpaceCodepoint(g.first_cp)) {
-      if (!corpus.text.empty()) {
-        pending_separator = true;
-      }
-      col += g.width;
-      pos = g.end;
-      continue;
-    }
-    AppendSearchSeparator(corpus, pending_separator);
-    const std::size_t text_start = corpus.text.size();
-    AppendLowercaseUtf8(cluster, corpus.text);
-    const std::size_t text_end = corpus.text.size();
-    corpus.spans.push_back(Span{
-        .text_start = text_start,
-        .text_end = text_end,
-        .row = row,
-        .start_col = col,
-        .end_col = col + g.width,
-        .linear_columns = false,
-    });
-    col += g.width;
-    pos = g.end;
-  }
-}
-
-template <typename Corpus>
-std::vector<SearchMatch> FindCorpusMatches(const Corpus& corpus,
-                                           std::string_view norm_query) {
-  std::vector<SearchMatch> matches;
-  if (norm_query.empty() || corpus.text.empty()) {
-    return matches;
-  }
-  std::size_t span_idx = 0;
-  std::size_t pos = 0;
-  while (pos <= corpus.text.size()) {
-    const std::size_t found = corpus.text.find(norm_query, pos);
-    if (found == std::string::npos) {
-      break;
-    }
-    const std::size_t match_end = found + norm_query.size();
-    while (span_idx < corpus.spans.size() &&
-           corpus.spans[span_idx].text_end <= found) {
-      ++span_idx;
-    }
-    SearchMatch m;
-    for (std::size_t idx = span_idx; idx < corpus.spans.size(); ++idx) {
-      const auto& sp = corpus.spans[idx];
-      if (sp.text_start >= match_end) {
-        break;
-      }
-      if (sp.text_end <= found) {
-        continue;
-      }
-      const int start_col =
-          sp.linear_columns
-              ? sp.start_col + static_cast<int>(std::max(found, sp.text_start) -
-                                                sp.text_start)
-              : sp.start_col;
-      const int end_col =
-          sp.linear_columns
-              ? sp.start_col +
-                    static_cast<int>(std::min(match_end, sp.text_end) -
-                                     sp.text_start)
-              : sp.end_col;
-      if (!m.segments.empty() && m.segments.back().row == sp.row &&
-          start_col <= m.segments.back().end_col) {
-        m.segments.back().end_col =
-            std::max(m.segments.back().end_col, end_col);
-      } else {
-        m.segments.push_back(SearchSegment{
-            .row = sp.row, .start_col = start_col, .end_col = end_col});
-      }
-    }
-    while (span_idx < corpus.spans.size() &&
-           corpus.spans[span_idx].text_end <= match_end) {
-      ++span_idx;
-    }
-    if (!m.segments.empty()) {
-      matches.push_back(std::move(m));
-    }
-    pos = match_end;
-  }
-  return matches;
-}
-
 std::string MatchKey(const SearchMatch& match) {
   if (match.segments.empty()) {
     return {};
@@ -1286,6 +1136,146 @@ std::string ApplySearchHighlightsForRow(std::string_view line, int doc_row,
 }
 
 }  // namespace
+
+void DifferentialRenderer::AppendSearchSeparator(SearchCorpus& corpus,
+                                                 bool& pending_separator) {
+  if (!pending_separator) {
+    return;
+  }
+  corpus.text.push_back(' ');
+  pending_separator = false;
+}
+
+void DifferentialRenderer::IndexAsciiSearchLine(std::string_view plain, int row,
+                                                SearchCorpus& corpus,
+                                                bool& pending_separator) {
+  std::size_t idx = 0;
+  int col = 0;
+  while (idx < plain.size()) {
+    if (plain[idx] == ' ') {
+      if (!corpus.text.empty()) {
+        pending_separator = true;
+      }
+      ++col;
+      ++idx;
+      continue;
+    }
+    std::size_t end = idx + 1;
+    while (end < plain.size() && plain[end] != ' ') {
+      ++end;
+    }
+    AppendSearchSeparator(corpus, pending_separator);
+    const std::size_t text_start = corpus.text.size();
+    for (std::size_t k = idx; k < end; ++k) {
+      corpus.text.push_back(static_cast<char>(
+          std::tolower(static_cast<unsigned char>(plain[k]))));
+    }
+    const std::size_t text_end = corpus.text.size();
+    const int len = static_cast<int>(end - idx);
+    corpus.spans.push_back(SearchSourceSpan{
+        .text_start = text_start,
+        .text_end = text_end,
+        .row = row,
+        .start_col = col,
+        .end_col = col + len,
+        .linear_columns = true,
+    });
+    col += len;
+    idx = end;
+  }
+}
+
+void DifferentialRenderer::IndexUtf8SearchLine(std::string_view plain, int row,
+                                               SearchCorpus& corpus,
+                                               bool& pending_separator) {
+  std::size_t pos = 0;
+  int col = 0;
+  while (pos < plain.size()) {
+    const DisplayGrapheme g = NextDisplayGrapheme(plain, pos);
+    const std::string_view cluster = plain.substr(g.begin, g.end - g.begin);
+    if (IsUtf8SpaceCodepoint(g.first_cp)) {
+      if (!corpus.text.empty()) {
+        pending_separator = true;
+      }
+      col += g.width;
+      pos = g.end;
+      continue;
+    }
+    AppendSearchSeparator(corpus, pending_separator);
+    const std::size_t text_start = corpus.text.size();
+    AppendLowercaseUtf8(cluster, corpus.text);
+    const std::size_t text_end = corpus.text.size();
+    corpus.spans.push_back(SearchSourceSpan{
+        .text_start = text_start,
+        .text_end = text_end,
+        .row = row,
+        .start_col = col,
+        .end_col = col + g.width,
+        .linear_columns = false,
+    });
+    col += g.width;
+    pos = g.end;
+  }
+}
+
+std::vector<SearchMatch> DifferentialRenderer::FindCorpusMatches(
+    const SearchCorpus& corpus, std::string_view norm_query) {
+  std::vector<SearchMatch> matches;
+  if (norm_query.empty() || corpus.text.empty()) {
+    return matches;
+  }
+  std::size_t span_idx = 0;
+  std::size_t pos = 0;
+  while (pos <= corpus.text.size()) {
+    const std::size_t found = corpus.text.find(norm_query, pos);
+    if (found == std::string::npos) {
+      break;
+    }
+    const std::size_t match_end = found + norm_query.size();
+    while (span_idx < corpus.spans.size() &&
+           corpus.spans[span_idx].text_end <= found) {
+      ++span_idx;
+    }
+    SearchMatch m;
+    for (std::size_t idx = span_idx; idx < corpus.spans.size(); ++idx) {
+      const auto& sp = corpus.spans[idx];
+      if (sp.text_start >= match_end) {
+        break;
+      }
+      if (sp.text_end <= found) {
+        continue;
+      }
+      const int start_col =
+          sp.linear_columns
+              ? sp.start_col + static_cast<int>(std::max(found, sp.text_start) -
+                                                sp.text_start)
+              : sp.start_col;
+      const int end_col =
+          sp.linear_columns
+              ? sp.start_col +
+                    static_cast<int>(std::min(match_end, sp.text_end) -
+                                     sp.text_start)
+              : sp.end_col;
+      if (!m.segments.empty() && m.segments.back().row == sp.row &&
+          start_col <= m.segments.back().end_col) {
+        m.segments.back().end_col =
+            std::max(m.segments.back().end_col, end_col);
+      } else {
+        m.segments.push_back(SearchSegment{
+            .row = sp.row, .start_col = start_col, .end_col = end_col});
+      }
+    }
+    while (span_idx < corpus.spans.size() &&
+           corpus.spans[span_idx].text_end <= match_end) {
+      ++span_idx;
+    }
+    if (!m.segments.empty()) {
+      matches.push_back(std::move(m));
+    }
+    pos = match_end;
+  }
+  return matches;
+}
 
 void DifferentialRenderer::ScrollScrollbarToPointer(int screen_y) {
   const int total = static_cast<int>(last_transcript_lines_.size());
@@ -1435,11 +1425,9 @@ void DifferentialRenderer::RefreshSearch() {
       if (!IsImageLine(raw)) {
         const std::string plain = StripAnsi(raw);
         if (IsPrintableAsciiLine(plain)) {
-          IndexAsciiSearchLine<SearchCorpus, SearchSourceSpan>(
-              plain, row, search_.corpus, pending_separator);
+          IndexAsciiSearchLine(plain, row, search_.corpus, pending_separator);
         } else {
-          IndexUtf8SearchLine<SearchCorpus, SearchSourceSpan>(
-              plain, row, search_.corpus, pending_separator);
+          IndexUtf8SearchLine(plain, row, search_.corpus, pending_separator);
         }
       }
       if (!search_.corpus.text.empty()) {
@@ -1642,17 +1630,19 @@ void DifferentialRenderer::CompositeSearchBoxAndFlash(
   }
 
   if (!flash_message_.empty() && width > 0 && height > 0) {
+    const int flash_row =
+        search_.box_rect.visible
+            ? std::min(search_.box_rect.row + search_.box_rect.height,
+                       height - 1)
+            : 0;
+    const int flash_right =
+        (flash_row < transcript_h && content_width > 0) ? content_width : width;
     const std::string msg =
-        TruncateToWidth(" " + flash_message_ + " ", width, "");
+        TruncateToWidth(" " + flash_message_ + " ", flash_right, "");
     if (!msg.empty()) {
       const std::string styled = "\x1b[7m" + msg + "\x1b[27m";
       const int flash_w = VisibleWidth(styled);
-      const int flash_row =
-          search_.box_rect.visible
-              ? std::min(search_.box_rect.row + search_.box_rect.height,
-                         height - 1)
-              : 0;
-      const int flash_col = std::max(0, width - flash_w);
+      const int flash_col = std::max(0, flash_right - flash_w);
       OverlaySpec flash_ov{
           .lines = {styled},
           .width = flash_w,

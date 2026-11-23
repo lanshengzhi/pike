@@ -3047,4 +3047,105 @@ TEST_CASE(
 
     ctrl.Stop();
   }
+
+  SUBCASE(
+      "prompt jump steps through multiple prompts clamped to the final "
+      "screenful") {
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
+    const std::string sse_dir = dir.Path() + "/sse";
+    std::filesystem::create_directories(sse_dir);
+    auto make_turn = [](int idx, int extra_paragraphs) {
+      std::string content = "reply_" + std::to_string(idx);
+      for (int i = 0; i < extra_paragraphs; ++i) {
+        content += "\\n\\nparagraph_" + std::to_string(i);
+      }
+      return "data: {\"id\":\"c" + std::to_string(idx) +
+             "\",\"object\":\"chat.completion.chunk\","
+             "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+             "\"content\":\"" +
+             content +
+             "\"},\"finish_reason\":\"stop\"}]}\n\n"
+             "data: [DONE]\n\n";
+    };
+    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", make_turn(0, 12)));
+    REQUIRE(WriteFile(sse_dir + "/turn-1.sse", make_turn(1, 0)));
+    REQUIRE(WriteFile(sse_dir + "/turn-2.sse", make_turn(2, 0)));
+
+    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+    if (!runtime.has_value()) return;
+
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [](std::string_view) {});
+    renderer.SetSize(80, 20);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.Start();
+
+    for (const std::string_view p :
+         {"prompt_one", "prompt_two", "prompt_three"}) {
+      TypeText(ctrl, p);
+      PressKey(ctrl, Key::kEnter);
+      const auto run_deadline = pike::EventLoop::Now() + 2s;
+      while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
+             pike::EventLoop::Now() < run_deadline) {
+        const pike::OpId tick = (*runtime)->Loop().CreateOp();
+        (void)(*runtime)->Loop().ScheduleTimerAfter(
+            5ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+        (void)(*runtime)->Loop().RunUntil(tick, run_deadline);
+      }
+      REQUIRE(ctrl.State().status == pike::session::SessionStatus::kIdle);
+    }
+
+    const auto& rows = ctrl.Transcript().LastLayoutMeta().prompt_rows;
+    REQUIRE(rows.size() == 3);
+    const int max_top = renderer.max_scroll_top();
+    REQUIRE(max_top > 0);
+    // Prompts 2 and 3 both start at >= max_top inside the bottom screenful.
+    REQUIRE(rows[1] >= max_top);
+    REQUIRE(rows[2] > rows[1]);
+
+    // Stepping forward from top advances through all prompts without stopping
+    // early when prompts clamp to max_top.
+    PressKey(ctrl, Key::kHome, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.scroll_top() == 0);
+    PressKey(ctrl, Key::kDown, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "Prompt 2/3");
+    PressKey(ctrl, Key::kDown, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "Prompt 3/3");
+    PressKey(ctrl, Key::kDown, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "No next prompt");
+
+    // Stepping backward from bottom (End / max_top) visits trailing prompts
+    // without skipping them.
+    PressKey(ctrl, Key::kEnd, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.scroll_top() == max_top);
+    PressKey(ctrl, Key::kDown, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "No next prompt");
+    PressKey(ctrl, Key::kUp, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "Prompt 3/3");
+    PressKey(ctrl, Key::kUp, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "Prompt 2/3");
+    PressKey(ctrl, Key::kUp, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "Prompt 1/3");
+    PressKey(ctrl, Key::kUp, /*shift=*/false, /*ctrl=*/true);
+    CHECK(renderer.flash_message() == "No previous prompt");
+
+    ctrl.Stop();
+  }
 }

@@ -333,6 +333,16 @@ class DifferentialRenderer {
   void CompositeSearchBoxAndFlash(std::vector<std::string>& screen, int width,
                                   int height, int transcript_h,
                                   int content_width, bool overlay_active);
+  static void AppendSearchSeparator(SearchCorpus& corpus,
+                                    bool& pending_separator);
+  static void IndexAsciiSearchLine(std::string_view plain, int row,
+                                   SearchCorpus& corpus,
+                                   bool& pending_separator);
+  static void IndexUtf8SearchLine(std::string_view plain, int row,
+                                  SearchCorpus& corpus,
+                                  bool& pending_separator);
+  static std::vector<SearchMatch> FindCorpusMatches(
+      const SearchCorpus& corpus, std::string_view norm_query);
 
   int out_fd_{-1};
   OutputSink custom_sink_{};

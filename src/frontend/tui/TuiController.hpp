@@ -309,15 +309,27 @@ class TuiController final : public OverlayHost {
     int y{-1};
     int click_count{0};
   };
+  struct LeftPressState {
+    bool active{false};
+    int x{-1};
+    int y{-1};
+    int click_count{0};
+    bool dragged{false};
+
+    void Reset() noexcept { *this = {}; }
+  };
+  struct PromptJumpCursor {
+    int scroll_top{-1};
+    std::size_t prompt_index{0};
+    std::size_t prompt_count{0};
+    int target_row{0};
+  };
   pike::EventLoop::Milliseconds flash_duration_{1000};
   pike::OpId flash_timer_id_{0};
   std::uint64_t flash_generation_{0};
   std::optional<MouseClickState> last_left_click_{};
-  bool left_mouse_pressed_{false};
-  int left_press_x_{-1};
-  int left_press_y_{-1};
-  int left_press_click_count_{0};
-  bool left_mouse_dragged_{false};
+  LeftPressState left_press_{};
+  std::optional<PromptJumpCursor> prompt_jump_cursor_{};
 
   // ---- Live streaming, spinner & git watcher state (TuiRender.cpp) ------
   std::optional<GitStatusWatcher> git_watcher_{};

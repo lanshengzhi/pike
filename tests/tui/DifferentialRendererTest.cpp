@@ -913,6 +913,18 @@ TEST_CASE(
     const auto full_line = renderer.SelectedText();
     REQUIRE(full_line.has_value());
     CHECK(*full_line == "row 3 alpha_word beta");
+
+    // Top-right flash stops before the rightmost scrollbar column when shown.
+    renderer.SetFlashMessage("Prompt 1/2");
+    renderer.RenderFrame(frame);
+    const std::string& row0 = renderer.last_screen()[0];
+    CHECK(StripAnsi(row0).find("Prompt 1/2") != std::string::npos);
+    CHECK(VisibleWidth(row0) == 40);
+    const pike::tui::SlicedSegment last_col =
+        pike::tui::SliceByColumn(row0, 39, 40);
+    CHECK(last_col.text.find("\x1b[7m") == std::string::npos);
+    CHECK(last_col.text.find("Prompt") == std::string::npos);
+    renderer.ClearFlashMessage();
   }
 
   SUBCASE(
