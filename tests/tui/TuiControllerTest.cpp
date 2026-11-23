@@ -1612,14 +1612,14 @@ TEST_CASE(
   CHECK_FALSE(renderer.terminal_progress_active());
   CHECK(output.find("\x1b]9;4;3\x07") == std::string::npos);
 
-  // OAuth prompt sets blocked/kind=auth; Escape dismisses back to resting
-  // status (done).
+  // OAuth prompt sets blocked/kind=auth; Escape leaves it active until a turn
+  // starts or session changes (never swallowing double-Escape).
   output.clear();
   ctrl.ShowOAuthPrompt("github", "https://example.com/auth");
   CHECK(output.find("state=blocked:app=pike:kind=auth:") != std::string::npos);
   output.clear();
   PressKey(ctrl, Key::kEscape);
-  CHECK(output.find(expected_done) != std::string::npos);
+  CHECK(output.find(expected_done) == std::string::npos);
 
   // Re-enable showTerminalProgress and run slow turn to exercise keepalive +
   // abort cleanup.
@@ -1867,7 +1867,9 @@ TEST_CASE(
     PressKey(ctrl, Key::kEscape);
     CHECK_FALSE(ctrl.Overlays().IsOpen());
 
-    // Reload to "tree" -> double Escape opens tree selector.
+    // Reload to "tree" -> double Escape opens tree selector, even if an
+    // OAuth notice was posted.
+    ctrl.ShowOAuthPrompt("github", "https://example.com/auth");
     REQUIRE(WriteFile(agent + "/settings.json",
                       R"({"doubleEscapeAction":"tree"})"));
     TypeText(ctrl, "/reload");

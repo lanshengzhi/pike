@@ -175,9 +175,10 @@ The TUI uses a self-contained line-buffered differential terminal renderer (`utf
 | `Ctrl+J`, `Shift+Enter` | Insert a line break (`Ctrl+J` works on every terminal) |
 | `↑` / `↓` | Move between visual lines; on the first/last line they walk input history |
 | `Tab` | Open or refresh slash-command / `@path` completion |
-| `Esc` | Cancel a completion or selector; otherwise interrupt the running turn |
-| `Ctrl+C` | Interrupt a running turn; close an overlay; clear non-empty input; hint to exit |
+| `Esc` | Cancel a completion or selector; interrupt a running turn; clear `!` bash mode; double-press on empty editor runs `doubleEscapeAction` (`tree` / `fork` / `none`) |
+| `Ctrl+C` | Interrupt a running turn; close an overlay; clear input and press again within 500ms to exit |
 | `Ctrl+D` | Exit when the editor is empty, otherwise delete at cursor |
+| `Ctrl+Z` | Suspend Pike to the background (`SIGTSTP`) |
 | `Ctrl+L` | Clear/redraw the screen (or open the model selector per `keybindings.json`) |
 | `Ctrl+U` / `Ctrl+K` / `Ctrl+W` | Erase to start of line / end of line / previous word |
 | `←` `→`, `Home`, `End`, `Backspace`, `Delete` | UTF-8 aware cursor editing |
@@ -288,6 +289,7 @@ name must match `[A-Za-z0-9_-]{1,64}` and be unique. String values support
 | `PIKE_TRACE` | Record provider HTTP/SSE traffic to a replayable file |
 | `PIKE_NOTIFY` | TUI turn-completion notification mode (`auto`, `bel`, `osc9`, `off`) |
 | `PIKE_KEEP_AWAKE` | Inhibit Linux idle sleep during active TUI turns via `systemd-inhibit` (`0`/`false`/`off` disables) |
+| `PIKE_PROGRAM_STATUS` | Override OSC 7501 program-status reporting (`1` force enable, `0` force disable, unset auto-detect) |
 | `PIKE_RECOVERY_MAX_RETRIES` | Print mode: retry budget after the first attempt (default `4`; `0` disables retries) |
 | `PIKE_MOCK_SSE` | Replay one recorded `.sse` file |
 | `PIKE_MOCK_SSE_DIR` | Replay `turn-0.sse`, `turn-1.sse`, … as successive model turns |

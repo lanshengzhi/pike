@@ -136,6 +136,9 @@ class TuiController final : public OverlayHost {
   void HandleRecordAppended(const pike::session::RecordAppended& payload);
   void HandleRunFinished(const pike::session::RunFinished& payload);
   void HandleSessionReplaced(const pike::session::SessionReplaced& payload);
+  void HandleMcpStateUpdated(const pike::session::McpStateUpdated& payload);
+  void HandleCompactionFinished(
+      const pike::session::CompactionFinished& payload);
   void OnEvent(const pike::session::ReadModelEvent& event);
 
   void HandleMouse(const MouseEvent& m);

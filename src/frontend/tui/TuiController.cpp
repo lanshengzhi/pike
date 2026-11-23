@@ -249,7 +249,7 @@ void TuiController::ApplySettingsAndResources(bool is_reload) {
   const pike::config::Settings& s = base_.resources.settings;
   caps_ = DetectTerminalCapabilities(s);
   renderer_.SetCapabilities(caps_);
-  if (!is_reload &&
+  if (is_reload ||
       caps_.program_status_override != ProgramStatusOverride::kAuto) {
     renderer_.SetProgramStatusOverride(caps_.program_status_override);
   }
@@ -436,6 +436,50 @@ void TuiController::HandleSessionReplaced(
   UpdateProgramStatus();
 }
 
+void TuiController::HandleMcpStateUpdated(
+    const pike::session::McpStateUpdated& payload) {
+  if (!payload.status_message.empty()) {
+    status_message_ = payload.status_message;
+  }
+  if (oauth_blocked_server_.has_value()) {
+    const bool still_needs_auth =
+        std::any_of(base_.mcp_servers.begin(), base_.mcp_servers.end(),
+                    [this](const pike::session::ReadMcpServer& srv) {
+                      return srv.name == *oauth_blocked_server_ &&
+                             srv.state == "needs-auth";
+                    });
+    if (!still_needs_auth) {
+      ClearOAuthBlocked();
+      UpdateProgramStatus();
+    }
+  }
+  if (overlays_.Kind() == OverlayKind::kMcp) {
+    overlays_.UpdateSelectorItems(BuildMcpItems());
+  }
+}
+
+void TuiController::HandleCompactionFinished(
+    const pike::session::CompactionFinished& payload) {
+  if (base_.status != pike::session::SessionStatus::kRunning) {
+    if (payload.aborted) {
+      resting_program_status_ =
+          ProgramStatus{.state = ProgramStatusState::kIdle};
+    } else if (payload.reason == "manual") {
+      if (!payload.success || !payload.error_message.empty()) {
+        resting_program_status_ = ProgramStatus{
+            .state = ProgramStatusState::kError,
+            .message = FirstLineOrError(payload.error_message),
+        };
+      } else {
+        resting_program_status_ =
+            ProgramStatus{.state = ProgramStatusState::kDone};
+      }
+    }
+  }
+  SyncTerminalProgress();
+  UpdateProgramStatus();
+}
+
 void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
   if (const auto* base = std::get_if<pike::session::ReadModelBase>(&event)) {
     base_ = *base;
@@ -528,24 +572,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           }
         } else if constexpr (std::is_same_v<T,
                                             pike::session::McpStateUpdated>) {
-          if (!payload.status_message.empty()) {
-            status_message_ = payload.status_message;
-          }
-          if (oauth_blocked_server_.has_value()) {
-            const bool still_needs_auth =
-                std::any_of(base_.mcp_servers.begin(), base_.mcp_servers.end(),
-                            [this](const pike::session::ReadMcpServer& srv) {
-                              return srv.name == *oauth_blocked_server_ &&
-                                     srv.state == "needs-auth";
-                            });
-            if (!still_needs_auth) {
-              ClearOAuthBlocked();
-              UpdateProgramStatus();
-            }
-          }
-          if (overlays_.Kind() == OverlayKind::kMcp) {
-            overlays_.UpdateSelectorItems(BuildMcpItems());
-          }
+          HandleMcpStateUpdated(payload);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::SessionSettingsChanged>) {
           if (payload.user_settings.has_value()) {
@@ -568,24 +595,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           UpdateProgramStatus();
         } else if constexpr (std::is_same_v<
                                  T, pike::session::CompactionFinished>) {
-          if (base_.status != pike::session::SessionStatus::kRunning) {
-            if (payload.aborted) {
-              resting_program_status_ =
-                  ProgramStatus{.state = ProgramStatusState::kIdle};
-            } else if (payload.reason == "manual") {
-              if (!payload.success || !payload.error_message.empty()) {
-                resting_program_status_ = ProgramStatus{
-                    .state = ProgramStatusState::kError,
-                    .message = FirstLineOrError(payload.error_message),
-                };
-              } else {
-                resting_program_status_ =
-                    ProgramStatus{.state = ProgramStatusState::kDone};
-              }
-            }
-          }
-          SyncTerminalProgress();
-          UpdateProgramStatus();
+          HandleCompactionFinished(payload);
         } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
           status_message_ = "tool " + payload.tool.tool_name + " running";
         } else if constexpr (
@@ -1198,10 +1208,6 @@ void TuiController::HandleCtrlC() {
   if (!editor_.empty()) {
     ClearEditor();
   }
-  if (oauth_blocked_message_.has_value()) {
-    ClearOAuthBlocked();
-    UpdateProgramStatus();
-  }
   last_ctrl_c_at_ = now;
   status_message_ = "Press Ctrl+C again to exit";
   Render();
@@ -1223,14 +1229,6 @@ void TuiController::HandleEscape() {
   if (!editor_.empty() && editor_.text().front() == '!') {
     last_escape_at_.reset();
     ClearEditor();
-    Render();
-    return;
-  }
-  if (oauth_blocked_message_.has_value()) {
-    last_escape_at_.reset();
-    ClearOAuthBlocked();
-    UpdateProgramStatus();
-    status_message_ = "OAuth prompt dismissed";
     Render();
     return;
   }
