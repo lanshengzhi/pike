@@ -74,6 +74,7 @@ struct AssistantTurnRecord {
   std::string api{};
   std::string provider{};
   std::string model{};
+  std::string thinking_level{};
   std::optional<pike::ai::TokenUsage> usage{};
   // Derived via PiStopReason(finish_reason, outcome): "stop", "length",
   // "toolUse", "error", "aborted" (or preserved verbatim when loaded from pi).

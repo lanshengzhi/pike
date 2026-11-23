@@ -459,6 +459,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           status_message_ = "tool " + payload.tool.tool_name + " running";
         } else if constexpr (
             std::is_same_v<T, pike::session::ToolCompleted> ||
+            std::is_same_v<T, pike::session::UserBashOutputDelta> ||
             std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
             std::is_same_v<T, pike::session::AssistantTextDelta> ||
             std::is_same_v<T, pike::session::AssistantReasoningDelta> ||

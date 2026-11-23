@@ -1045,3 +1045,132 @@ TEST_CASE(
 
   CHECK(rpc.CloseAndWait() == 0);
 }
+
+TEST_CASE(
+    "RPC E2E: thinkingLevel, get_entries, get_tree, bash_execution_update, "
+    "and compact metadata") {
+  TempDir work{"/tmp/pike-rpc-slice15-XXXXXX"};
+  TempDir agent_dir{"/tmp/pike-rpc-slice15-agent-XXXXXX"};
+  TempDir sessions{"/tmp/pike-rpc-slice15-sessions-XXXXXX"};
+  REQUIRE(!work.Path().empty());
+
+  WriteFile(agent_dir.Path() + "/settings.json",
+            R"({"compaction":{"keepRecentTokens":0}})");
+
+  RpcPipeClient rpc;
+  REQUIRE(
+      rpc.Spawn({"--mode", "rpc", "--thinking", "high"},
+                {"PIKE_PROVIDER=mock", "PIKE_MOCK_MODELS=" + MockCatalogJson(),
+                 "PIKE_AGENT_DIR=" + agent_dir.Path(),
+                 "PIKE_SESSION_DIR=" + sessions.Path()},
+                work.Path()));
+
+  // 1. Run two turns so manual compaction can summarize the older turn while
+  // checking live `message_start` / `message_end` `thinkingLevel`.
+  rpc.SendLine(R"({"id":"p1","type":"prompt","message":"first turn prompt"})");
+  REQUIRE((*rpc.WaitResponse("p1"))["success"].get<bool>() == true);
+  bool saw_msg_start_thk = false;
+  bool saw_msg_end_thk = false;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto ev = rpc.ReadNextJson(2000);
+    REQUIRE(ev.has_value());
+    if ((*ev)["type"].get<std::string>() == "message_start" &&
+        (*ev)["message"]["role"].get<std::string>() == "assistant" &&
+        (*ev)["message"].get_object().contains("thinkingLevel") &&
+        (*ev)["message"]["thinkingLevel"].get<std::string>() == "high") {
+      saw_msg_start_thk = true;
+    }
+    if ((*ev)["type"].get<std::string>() == "message_end" &&
+        (*ev)["message"]["role"].get<std::string>() == "assistant" &&
+        (*ev)["message"].get_object().contains("thinkingLevel") &&
+        (*ev)["message"]["thinkingLevel"].get<std::string>() == "high") {
+      saw_msg_end_thk = true;
+    }
+    if ((*ev)["type"].get<std::string>() == "agent_settled") {
+      break;
+    }
+  }
+  CHECK(saw_msg_start_thk);
+  CHECK(saw_msg_end_thk);
+
+  rpc.SendLine(R"({"id":"p2","type":"prompt","message":"second turn prompt"})");
+  REQUIRE((*rpc.WaitResponse("p2"))["success"].get<bool>() == true);
+  REQUIRE(rpc.WaitEventType("agent_settled").has_value());
+
+  // 2. get_entries (full, since cursor, and missing cursor) + get_tree.
+  rpc.SendLine(R"({"id":"ge_all","type":"get_entries"})");
+  auto ge_all = rpc.WaitResponse("ge_all");
+  REQUIRE(ge_all.has_value());
+  CHECK((*ge_all)["success"].get<bool>() == true);
+  const auto& all_entries =
+      (*ge_all)["data"]["entries"].get<glz::generic::array_t>();
+  REQUIRE(all_entries.size() >= 4);
+  const std::string first_id = all_entries[0]["id"].get<std::string>();
+  const std::string leaf_id = (*ge_all)["data"]["leafId"].get<std::string>();
+  CHECK(!leaf_id.empty());
+
+  rpc.SendLine(R"({"id":"ge_since","type":"get_entries","since":")" + first_id +
+               R"("})");
+  auto ge_since = rpc.WaitResponse("ge_since");
+  REQUIRE(ge_since.has_value());
+  CHECK((*ge_since)["success"].get<bool>() == true);
+  CHECK((*ge_since)["data"]["entries"].get<glz::generic::array_t>().size() ==
+        all_entries.size() - 1);
+
+  rpc.SendLine(R"({"id":"ge_bad","type":"get_entries","since":"no_such_id"})");
+  auto ge_bad = rpc.WaitResponse("ge_bad");
+  REQUIRE(ge_bad.has_value());
+  CHECK((*ge_bad)["success"].get<bool>() == false);
+
+  rpc.SendLine(R"({"id":"gt","type":"get_tree"})");
+  auto gt = rpc.WaitResponse("gt");
+  REQUIRE(gt.has_value());
+  CHECK((*gt)["success"].get<bool>() == true);
+  CHECK((*gt)["data"]["leafId"].get<std::string>() == leaf_id);
+  REQUIRE(!(*gt)["data"]["tree"].get<glz::generic::array_t>().empty());
+
+  // 3. bash emits bash_execution_update events with id + delta before response.
+  rpc.SendLine(
+      R"({"id":"b_stream","type":"bash","command":"printf 'alpha\\n'; printf 'beta\\n' >&2"})");
+  std::vector<glz::generic> bash_events;
+  auto b_resp = rpc.WaitResponse("b_stream", &bash_events);
+  REQUIRE(b_resp.has_value());
+  CHECK((*b_resp)["success"].get<bool>() == true);
+  std::string joined_deltas;
+  std::size_t update_count = 0;
+  for (const auto& ev : bash_events) {
+    if (ev.is_object() && ev.get_object().contains("type") &&
+        ev["type"].get<std::string>() == "bash_execution_update") {
+      ++update_count;
+      CHECK(ev["id"].get<std::string>() == "b_stream");
+      joined_deltas += ev["delta"].get<std::string>();
+    }
+  }
+  CHECK(update_count >= 1);
+  CHECK(joined_deltas.find("alpha") != std::string::npos);
+  CHECK(joined_deltas.find("beta") != std::string::npos);
+
+  // 4. compact emits estimatedTokensAfter & details on both event & response.
+  rpc.SendLine(R"({"id":"cmp","type":"compact"})");
+  std::vector<glz::generic> cmp_events;
+  auto cmp = rpc.WaitResponse("cmp", &cmp_events);
+  REQUIRE(cmp.has_value());
+  CHECK((*cmp)["success"].get<bool>() == true);
+  CHECK((*cmp)["data"]["estimatedTokensAfter"].get<double>() > 0.0);
+  CHECK((*cmp)["data"]["details"].is_object());
+
+  bool saw_compaction_end = false;
+  for (const auto& ev : cmp_events) {
+    if (ev.is_object() && ev.get_object().contains("type") &&
+        ev["type"].get<std::string>() == "compaction_end") {
+      saw_compaction_end = true;
+      CHECK(ev["result"]["estimatedTokensAfter"].get<double>() > 0.0);
+      CHECK(ev["result"]["details"].is_object());
+    }
+  }
+  CHECK(saw_compaction_end);
+
+  CHECK(rpc.CloseAndWait() == 0);
+}

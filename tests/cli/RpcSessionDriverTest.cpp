@@ -1090,3 +1090,280 @@ TEST_CASE(
     CHECK(Field(&*doc, "data") == nullptr);
   }
 }
+
+TEST_CASE(
+    "JsonProjection: BuildEntriesWire, BuildTreeWire, UserBashOutputDelta, "
+    "and CompactionResultWire") {
+  pike::session::ReadModelBase empty;
+  {
+    const auto entries = pike::cli::BuildEntriesWire(empty);
+    REQUIRE(entries.has_value());
+    CHECK(entries->entries.empty());
+    CHECK(std::holds_alternative<std::nullptr_t>(entries->leafId));
+
+    const auto bad = pike::cli::BuildEntriesWire(empty, "missing");
+    CHECK(!bad.has_value());
+    CHECK(bad.error().message.find("Entry not found: missing") !=
+          std::string::npos);
+
+    const auto tree = pike::cli::BuildTreeWire(empty);
+    CHECK(tree.tree.empty());
+    CHECK(std::holds_alternative<std::nullptr_t>(tree.leafId));
+  }
+
+  pike::session::ReadModelBase base;
+  base.active_cursor = "r2";
+  base.thinking_level = "high";
+  base.records = {
+      pike::session::ReadRecord{
+          .id = "r1",
+          .parent_id = "",
+          .record = pike::session::UserPromptRecord{.text = "root",
+                                                    .timestamp_ms = 1000},
+          .timestamp = "2026-03-01T10:00:01.000Z",
+      },
+      pike::session::ReadRecord{
+          .id = "r2",
+          .parent_id = "r1",
+          .record = pike::session::AssistantTurnRecord{.text = "branch B",
+                                                       .thinking_level = "high",
+                                                       .stop_reason = "stop",
+                                                       .timestamp_ms = 3000},
+          .timestamp = "2026-03-01T10:00:03.000Z",
+      },
+      pike::session::ReadRecord{
+          .id = "r3",
+          .parent_id = "r1",
+          .record = pike::session::AssistantTurnRecord{.text = "branch A",
+                                                       .stop_reason = "stop",
+                                                       .timestamp_ms = 2000},
+          .timestamp = "2026-03-01T10:00:02.000Z",
+      },
+      pike::session::ReadRecord{
+          .id = "orphan",
+          .parent_id = "missing_parent",
+          .record = pike::session::UserPromptRecord{.text = "orphan prompt",
+                                                    .timestamp_ms = 4000},
+          .timestamp = "2026-03-01T10:00:04.000Z",
+      },
+      pike::session::ReadRecord{
+          .id = "cyc1",
+          .parent_id = "cyc2",
+          .record = pike::session::UserPromptRecord{.text = "c1",
+                                                    .timestamp_ms = 5000},
+          .timestamp = "2026-03-01T10:00:05.000Z",
+      },
+      pike::session::ReadRecord{
+          .id = "cyc2",
+          .parent_id = "cyc1",
+          .record = pike::session::UserPromptRecord{.text = "c2",
+                                                    .timestamp_ms = 6000},
+          .timestamp = "2026-03-01T10:00:06.000Z",
+      },
+  };
+  base.labels = {
+      pike::session::ReadLabel{
+          .target_id = "r2",
+          .label = "checkpoint",
+          .timestamp = "2026-03-01T10:00:07.000Z",
+      },
+  };
+
+  {
+    const auto all = pike::cli::BuildEntriesWire(base);
+    REQUIRE(all.has_value());
+    REQUIRE(all->entries.size() == 6);
+    CHECK(std::get<std::string>(all->leafId) == "r2");
+
+    const auto after_r2 = pike::cli::BuildEntriesWire(base, "r2");
+    REQUIRE(after_r2.has_value());
+    REQUIRE(after_r2->entries.size() == 4);
+
+    const auto at_tail = pike::cli::BuildEntriesWire(base, "cyc2");
+    REQUIRE(at_tail.has_value());
+    CHECK(at_tail->entries.empty());
+  }
+
+  {
+    const auto tree = pike::cli::BuildTreeWire(base);
+    CHECK(std::get<std::string>(tree.leafId) == "r2");
+    const std::string encoded = pike::cli::wire::WriteWireJson(tree);
+    const auto doc = ParseJson(encoded);
+    REQUIRE(doc.has_value());
+    const auto* roots = Field(&*doc, "tree");
+    REQUIRE(roots != nullptr);
+    REQUIRE(roots->is_array());
+    // Roots: r1, orphan, and cycle fallback (cyc1).
+    REQUIRE(roots->get_array().size() == 3);
+    const auto& r1_node = roots->get_array()[0];
+    CHECK(r1_node["entry"]["id"].get_string() == "r1");
+    REQUIRE(r1_node["children"].get_array().size() == 2);
+    // r3 (timestamp ...02Z) precedes r2 (timestamp ...03Z).
+    CHECK(r1_node["children"].get_array()[0]["entry"]["id"].get_string() ==
+          "r3");
+    CHECK(!r1_node["children"].get_array()[0].get_object().contains("label"));
+    CHECK(!r1_node["children"]
+               .get_array()[0]["entry"]["message"]
+               .get_object()
+               .contains("thinkingLevel"));
+    const auto& r2_node = r1_node["children"].get_array()[1];
+    CHECK(r2_node["entry"]["id"].get_string() == "r2");
+    CHECK(r2_node["label"].get_string() == "checkpoint");
+    CHECK(r2_node["labelTimestamp"].get_string() == "2026-03-01T10:00:07.000Z");
+    CHECK(r2_node["entry"]["message"]["thinkingLevel"].get_string() == "high");
+    CHECK(roots->get_array()[1]["entry"]["id"].get_string() == "orphan");
+  }
+
+  {
+    pike::cli::JsonEventProjector projector;
+    const auto init_events = projector.OnEvent(base);
+    CHECK(init_events.empty());
+
+    const auto chunk_with_id = projector.OnEvent(pike::session::ReadModelPatch{
+        .revision = 1,
+        .payload =
+            pike::session::UserBashOutputDelta{
+                .request_id = "req-1",
+                .stream = pike::session::ReadToolStream::kStdout,
+                .text = "line1\n",
+            },
+    });
+    REQUIRE(chunk_with_id.size() == 1);
+    const auto d1 = ParseJson(chunk_with_id[0]);
+    REQUIRE(d1.has_value());
+    CHECK(StrField(&*d1, "type") == "bash_execution_update");
+    CHECK(StrField(&*d1, "id") == "req-1");
+    CHECK(StrField(&*d1, "delta") == "line1\n");
+
+    const auto chunk_no_id = projector.OnEvent(pike::session::ReadModelPatch{
+        .revision = 2,
+        .payload =
+            pike::session::UserBashOutputDelta{
+                .request_id = std::nullopt,
+                .stream = pike::session::ReadToolStream::kStderr,
+                .text = "warn\n",
+            },
+    });
+    REQUIRE(chunk_no_id.size() == 1);
+    const auto d2 = ParseJson(chunk_no_id[0]);
+    REQUIRE(d2.has_value());
+    CHECK(StrField(&*d2, "type") == "bash_execution_update");
+    CHECK(Field(&*d2, "id") == nullptr);
+    CHECK(StrField(&*d2, "delta") == "warn\n");
+  }
+
+  {
+    pike::session::CompactionFinished finished;
+    finished.summary = "sum";
+    finished.first_kept_record_id = "r2";
+    finished.tokens_before = 1000;
+    finished.estimated_tokens_after = 250;
+    const auto wire_default = pike::cli::BuildCompactionResultWire(finished);
+    const auto j1 = ParseJson(pike::cli::wire::WriteWireJson(wire_default));
+    REQUIRE(j1.has_value());
+    CHECK((*j1)["estimatedTokensAfter"].get_number() == 250);
+    CHECK((*j1)["details"].is_object());
+    CHECK((*j1)["details"].get_object().empty());
+
+    finished.details_json = R"({"modifiedFiles":["a.cpp"]})";
+    const auto wire_custom = pike::cli::BuildCompactionResultWire(finished);
+    const auto j2 = ParseJson(pike::cli::wire::WriteWireJson(wire_custom));
+    REQUIRE(j2.has_value());
+    CHECK((*j2)["details"]["modifiedFiles"].get_array()[0].get_string() ==
+          "a.cpp");
+  }
+}
+
+TEST_CASE(
+    "RpcSessionDriver: get_entries, get_tree, and AssistantMessage "
+    "thinkingLevel") {
+  TempDir tmp;
+  const std::string workspace = tmp.Path() + "/ws";
+  const std::string agent_dir = tmp.Path() + "/agent";
+  std::error_code ec;
+  std::filesystem::create_directories(workspace, ec);
+  std::filesystem::create_directories(agent_dir, ec);
+
+  const std::string fixture =
+      std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
+  ScopedEnv env_provider{"PIKE_PROVIDER", "mock"};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", fixture.c_str()};
+  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", nullptr};
+  ScopedEnv env_models{
+      "PIKE_MOCK_MODELS",
+      R"([{"id":"claude-sonnet-4-5","provider":"anthropic","reasoning":true}])"};
+
+  auto rt = FrontendRuntime::Open(MakeTestRuntimeOptions(workspace, agent_dir));
+  REQUIRE(rt.has_value());
+
+  std::vector<std::string> lines;
+  RpcSessionDriver driver{
+      **rt, [&](std::string_view line) { lines.emplace_back(line); }};
+
+  const pike::OpId settle_op = (*rt)->Loop().CreateOp();
+  bool settled = false;
+  const auto sub = (*rt)->Session().Subscribe(
+      0, [&](const pike::session::ReadModelEvent& ev) {
+        if (const auto* p = std::get_if<pike::session::ReadModelPatch>(&ev)) {
+          if (std::holds_alternative<pike::session::RunFinished>(p->payload)) {
+            settled = true;
+            (*rt)->Loop().Complete(settle_op);
+          }
+        }
+      });
+  (void)sub;
+
+  driver.HandleLine(
+      R"({"id":"thk","type":"set_thinking_level","level":"high"})");
+  driver.HandleLine(R"({"id":"p1","type":"prompt","message":"hi"})");
+  if (!settled) {
+    REQUIRE((*rt)
+                ->Loop()
+                .RunUntil(settle_op,
+                          pike::EventLoop::Now() + std::chrono::seconds{2})
+                .has_value());
+  }
+
+  lines.clear();
+  driver.HandleLine(R"({"id":"ge_all","type":"get_entries"})");
+  driver.HandleLine(R"({"id":"ge_bad","type":"get_entries","since":"none"})");
+  driver.HandleLine(R"({"id":"gt","type":"get_tree"})");
+  driver.HandleLine(R"({"id":"gm","type":"get_messages"})");
+  REQUIRE(lines.size() == 4);
+
+  const auto ge_all = ParseJson(lines[0]);
+  REQUIRE(ge_all.has_value());
+  CHECK((*ge_all)["success"].get_boolean() == true);
+  const auto& entries_arr = (*ge_all)["data"]["entries"].get_array();
+  REQUIRE(entries_arr.size() >= 2);
+  const std::string first_id = entries_arr[0]["id"].get_string();
+  const std::string leaf_id = (*ge_all)["data"]["leafId"].get_string();
+  CHECK(!leaf_id.empty());
+
+  const auto ge_bad = ParseJson(lines[1]);
+  REQUIRE(ge_bad.has_value());
+  CHECK((*ge_bad)["success"].get_boolean() == false);
+
+  const auto gt = ParseJson(lines[2]);
+  REQUIRE(gt.has_value());
+  CHECK((*gt)["success"].get_boolean() == true);
+  CHECK((*gt)["data"]["leafId"].get_string() == leaf_id);
+  REQUIRE(!(*gt)["data"]["tree"].get_array().empty());
+
+  const auto gm = ParseJson(lines[3]);
+  REQUIRE(gm.has_value());
+  const auto& msgs = (*gm)["data"]["messages"].get_array();
+  REQUIRE(msgs.size() == 2);
+  CHECK(msgs[1]["role"].get_string() == "assistant");
+  CHECK(msgs[1]["thinkingLevel"].get_string() == "high");
+
+  lines.clear();
+  driver.HandleLine(R"({"id":"ge_since","type":"get_entries","since":")" +
+                    first_id + R"("})");
+  REQUIRE(lines.size() == 1);
+  const auto ge_since = ParseJson(lines[0]);
+  REQUIRE(ge_since.has_value());
+  CHECK((*ge_since)["success"].get_boolean() == true);
+  CHECK((*ge_since)["data"]["entries"].get_array().size() ==
+        entries_arr.size() - 1);
+}

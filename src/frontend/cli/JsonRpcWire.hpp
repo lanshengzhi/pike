@@ -101,6 +101,7 @@ struct AssistantMessageWire {
   std::string api{"openai-completions"};
   std::string provider{"gateway"};
   std::string model{};
+  std::optional<std::string> thinkingLevel{};
   UsageWire usage{};
   std::string stopReason{"stop"};
   std::optional<std::string> errorMessage{};
@@ -234,7 +235,9 @@ struct CompactionResultWire {
   std::string summary{};
   std::string firstKeptEntryId{};
   std::int64_t tokensBefore{0};
+  std::optional<std::int64_t> estimatedTokensAfter{};
   std::optional<UsageWire> usage{};
+  glz::raw_json details{"{}"};
 };
 
 // ============================================================================
@@ -379,6 +382,12 @@ struct ThinkingLevelChangedEventWire {
   std::string level{};
 };
 
+struct BashExecutionUpdateEventWire {
+  std::string type{"bash_execution_update"};
+  std::optional<std::string> id{};
+  std::string delta{};
+};
+
 struct AutoRetryStartEventWire {
   std::string type{"auto_retry_start"};
   std::uint32_t attempt{0};
@@ -518,6 +527,12 @@ struct RpcSetSessionNameCommandWire {
   std::optional<std::string> name{};
 };
 
+struct RpcGetEntriesCommandWire {
+  std::optional<std::string> id{};
+  std::string type{};
+  std::optional<std::string> since{};
+};
+
 // ============================================================================
 // RPC Response Wire Structs (`--mode rpc` stdout)
 // ============================================================================
@@ -615,6 +630,23 @@ struct RpcCycleThinkingLevelDataWire {
 
 struct RpcThinkingLevelsDataWire {
   std::vector<std::string> levels{};
+};
+
+struct RpcEntriesDataWire {
+  std::vector<glz::raw_json> entries{};
+  Nullable<std::string> leafId{nullptr};
+};
+
+struct RpcTreeNodeWire {
+  glz::raw_json entry{"{}"};
+  std::vector<glz::raw_json> children{};
+  std::optional<std::string> label{};
+  std::optional<std::string> labelTimestamp{};
+};
+
+struct RpcTreeDataWire {
+  std::vector<glz::raw_json> tree{};
+  Nullable<std::string> leafId{nullptr};
 };
 
 }  // namespace pike::cli::wire

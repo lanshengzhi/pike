@@ -33,6 +33,7 @@ struct ReadRecord {
   std::string id{};
   std::string parent_id{};
   ConversationRecord record{};
+  std::string timestamp{};
   bool operator==(const ReadRecord&) const = default;
 };
 
@@ -40,6 +41,7 @@ struct ReadRecord {
 struct ReadLabel {
   std::string target_id{};
   std::string label{};
+  std::string timestamp{};
   bool operator==(const ReadLabel&) const = default;
 };
 
@@ -256,6 +258,7 @@ struct RecordAppended {
   std::string record_id{};
   std::string parent_id{};
   ConversationRecord record{};
+  std::string timestamp{};
   bool operator==(const RecordAppended&) const = default;
 };
 
@@ -282,7 +285,16 @@ struct ToolCompleted {
   std::string record_id{};
   std::string parent_id{};
   ConversationRecord record{};
+  std::string timestamp{};
   bool operator==(const ToolCompleted&) const = default;
+};
+
+// Incremental output chunk from an active RunUserBash command.
+struct UserBashOutputDelta {
+  std::optional<std::string> request_id{};
+  ReadToolStream stream{ReadToolStream::kStdout};
+  std::string text{};
+  bool operator==(const UserBashOutputDelta&) const = default;
 };
 
 struct BranchSwitched {
@@ -331,7 +343,9 @@ struct CompactionFinished {
   std::string summary{};
   std::string first_kept_record_id{};
   std::int64_t tokens_before{0};
+  std::optional<std::int64_t> estimated_tokens_after{};
   std::optional<pike::ai::TokenUsage> usage{};
+  std::string details_json{};
   bool operator==(const CompactionFinished&) const = default;
 };
 
@@ -420,15 +434,14 @@ struct SessionClosed {
   bool operator==(const SessionClosed&) const = default;
 };
 
-using ReadModelPatchPayload =
-    std::variant<PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
-                 AssistantReasoningDelta, RecordAppended, ToolStarted,
-                 ToolOutputDelta, ToolPhaseChanged, ToolCompleted,
-                 BranchSwitched, InterruptRequested, RecoveryRetryScheduled,
-                 RecoveryRetryCountdown, RecoveryRetryStarted,
-                 CompactionStarted, CompactionFinished, SessionSettingsChanged,
-                 RunFinished, SessionReplaced, SessionExported,
-                 ResourcesReloaded, McpStateUpdated, SessionClosed>;
+using ReadModelPatchPayload = std::variant<
+    PromptAdmitted, QueuedPromptsChanged, AssistantTextDelta,
+    AssistantReasoningDelta, RecordAppended, ToolStarted, ToolOutputDelta,
+    ToolPhaseChanged, ToolCompleted, UserBashOutputDelta, BranchSwitched,
+    InterruptRequested, RecoveryRetryScheduled, RecoveryRetryCountdown,
+    RecoveryRetryStarted, CompactionStarted, CompactionFinished,
+    SessionSettingsChanged, RunFinished, SessionReplaced, SessionExported,
+    ResourcesReloaded, McpStateUpdated, SessionClosed>;
 
 // Ordered, versioned delta. `revision` is the Base revision produced by
 // applying this patch (always previous revision + 1).
@@ -461,6 +474,10 @@ void ApplyReadModelPatchInPlace(ReadModelBase& base,
 // order. Pointers remain valid while `base.records` is not mutated.
 [[nodiscard]] std::vector<const ReadRecord*> ActiveLineageRecords(
     const ReadModelBase& base);
+
+// Serializes a ReadRecord as a single pi JSONL v3 entry object (no trailing
+// newline). Uses `record.timestamp` when present, falling back to epoch 0.
+[[nodiscard]] std::string SerializeReadRecordJson(const ReadRecord& record);
 
 // Cumulative session statistics aggregated over ALL records in `base.records`
 // (matching pi's AgentSession.getSessionStats() and footer totals) plus active

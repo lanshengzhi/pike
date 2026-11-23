@@ -1,5 +1,7 @@
 #include <doctest/doctest.h>
 
+#include <glaze/glaze.hpp>
+
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include "ConversationHistory.hpp"
@@ -1576,4 +1578,108 @@ TEST_CASE(
   const auto prompt_only = pike::session::ListResourceCommands(base);
   REQUIRE(prompt_only.size() == 1);
   CHECK(prompt_only[0].name == "review");
+}
+
+TEST_CASE(
+    "ReadModel: entry timestamps, UserBashOutputDelta, and "
+    "SerializeReadRecordJson") {
+  ReadModelBase base;
+  base.session_id = "s-ts";
+
+  const std::vector<ReadModelPatch> patches{
+      {.revision = 1,
+       .payload =
+           RecordAppended{
+               .record_id = "r1",
+               .parent_id = "",
+               .record = pike::session::UserPromptRecord{.text = "hello"},
+               .timestamp = "2026-03-01T10:00:01.000Z",
+           }},
+      {.revision = 2,
+       .payload =
+           pike::session::UserBashOutputDelta{
+               .request_id = "req-1",
+               .stream = pike::session::ReadToolStream::kStdout,
+               .text = "chunk\n",
+           }},
+      {.revision = 3,
+       .payload =
+           pike::session::ToolCompleted{
+               .tool_call_id = "tc-1",
+               .record_id = "r2",
+               .parent_id = "r1",
+               .record =
+                   pike::session::ToolExecutionRecord{
+                       .tool_call_id = "tc-1",
+                       .tool_name = "bash",
+                       .success = true,
+                       .content = "ok",
+                   },
+               .timestamp = "2026-03-01T10:00:02.000Z",
+           }},
+      {.revision = 4,
+       .payload =
+           RecordAppended{
+               .record_id = "l1",
+               .parent_id = "r2",
+               .record =
+                   pike::session::LabelRecord{.target_id = "r1", .label = "v1"},
+               .timestamp = "2026-03-01T10:00:03.000Z",
+           }},
+      {.revision = 5,
+       .payload =
+           RecordAppended{
+               .record_id = "l2",
+               .parent_id = "l1",
+               .record =
+                   pike::session::LabelRecord{.target_id = "r1", .label = "v2"},
+               .timestamp = "2026-03-01T10:00:04.000Z",
+           }},
+  };
+
+  const auto applied = ApplyReadModelPatches(base, patches);
+  REQUIRE(applied.has_value());
+  CHECK(applied->revision == 5);
+  REQUIRE(applied->records.size() == 4);
+  CHECK(applied->records[0].timestamp == "2026-03-01T10:00:01.000Z");
+  CHECK(applied->records[1].timestamp == "2026-03-01T10:00:02.000Z");
+  REQUIRE(applied->labels.size() == 1);
+  CHECK(applied->labels[0].target_id == "r1");
+  CHECK(applied->labels[0].label == "v2");
+  CHECK(applied->labels[0].timestamp == "2026-03-01T10:00:04.000Z");
+
+  const ReadModelBase cleared = ApplyReadModelPatch(
+      *applied,
+      ReadModelPatch{
+          .revision = 6,
+          .payload =
+              RecordAppended{
+                  .record_id = "l3",
+                  .parent_id = "l2",
+                  .record = pike::session::LabelRecord{.target_id = "r1",
+                                                       .label = std::nullopt},
+                  .timestamp = "2026-03-01T10:00:05.000Z",
+              },
+      });
+  CHECK(cleared.labels.empty());
+
+  const std::string encoded =
+      pike::session::SerializeReadRecordJson(applied->records[0]);
+  glz::generic doc{};
+  REQUIRE(!glz::read_json(doc, encoded));
+  CHECK(doc["type"].get_string() == "message");
+  CHECK(doc["id"].get_string() == "r1");
+  CHECK(doc["parentId"].is_null());
+  CHECK(doc["timestamp"].get_string() == "2026-03-01T10:00:01.000Z");
+
+  const std::string fallback_encoded =
+      pike::session::SerializeReadRecordJson(pike::session::ReadRecord{
+          .id = "r-epoch",
+          .parent_id = "r1",
+          .record = pike::session::UserPromptRecord{.text = "fallback"},
+      });
+  glz::generic fallback_doc{};
+  REQUIRE(!glz::read_json(fallback_doc, fallback_encoded));
+  CHECK(fallback_doc["timestamp"].get_string() == "1970-01-01T00:00:00.000Z");
+  CHECK(fallback_doc["parentId"].get_string() == "r1");
 }

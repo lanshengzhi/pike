@@ -3,6 +3,7 @@
 #include "JsonRpcWire.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/session/ReadModel.hpp"
+#include "pike/support/Result.hpp"
 
 #include <cstddef>
 #include <memory>
@@ -56,6 +57,18 @@ namespace pike::cli {
 // Builds a CompactionFinished patch in pi's CompactionResult wire shape.
 [[nodiscard]] wire::CompactionResultWire BuildCompactionResultWire(
     const pike::session::CompactionFinished& finished);
+
+// Builds pi's `get_entries` response payload (`{entries, leafId}`) from
+// ReadModelBase, optionally starting strictly after `since`. Returns
+// `kInvalidArgument` when `since` does not match any entry id.
+[[nodiscard]] pike::Result<wire::RpcEntriesDataWire> BuildEntriesWire(
+    const pike::session::ReadModelBase& base,
+    const std::optional<std::string>& since = std::nullopt);
+
+// Builds pi's `get_tree` response payload (`{tree, leafId}`) from
+// ReadModelBase, supporting multiple roots, orphaned entries, and labels.
+[[nodiscard]] wire::RpcTreeDataWire BuildTreeWire(
+    const pike::session::ReadModelBase& base);
 
 // Pure, stateful ReadModel -> pi JSONL event projector shared by `--mode json`
 // and `--mode rpc` (ADR-0004). Consumes ReadModelEvent values and produces

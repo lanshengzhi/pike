@@ -8,9 +8,11 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/RunOutcome.hpp"
 #include "pike/support/AlwaysFalse.hpp"
+#include "pike/support/Result.hpp"
 
 #include <glaze/glaze.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -158,6 +160,9 @@ wire::AssistantMessageWire MakeAssistantMessageWire(
           ? rec.provider
           : (!base.provider.empty() ? base.provider : std::string{"gateway"});
   msg.model = !rec.model.empty() ? rec.model : base.model;
+  if (!rec.thinking_level.empty()) {
+    msg.thinkingLevel = rec.thinking_level;
+  }
   msg.usage = MakeUsageWire(rec.usage);
   msg.stopReason =
       rec.stop_reason.empty() ? std::string{"stop"} : rec.stop_reason;
@@ -481,10 +486,165 @@ wire::CompactionResultWire BuildCompactionResultWire(
   result.summary = finished.summary;
   result.firstKeptEntryId = finished.first_kept_record_id;
   result.tokensBefore = finished.tokens_before;
+  result.estimatedTokensAfter = finished.estimated_tokens_after;
   if (finished.usage.has_value()) {
     result.usage = MakeUsageWire(finished.usage);
   }
+  result.details = NormalizeDynamicJsonOrObject(finished.details_json);
   return result;
+}
+
+pike::Result<wire::RpcEntriesDataWire> BuildEntriesWire(
+    const pike::session::ReadModelBase& base,
+    const std::optional<std::string>& since) {
+  std::size_t start_index = 0;
+  if (since.has_value()) {
+    bool found = false;
+    for (std::size_t i = 0; i < base.records.size(); ++i) {
+      if (base.records[i].id == *since) {
+        start_index = i + 1;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "Entry not found: " + *since);
+    }
+  }
+  wire::RpcEntriesDataWire data;
+  if (!base.active_cursor.empty()) {
+    data.leafId = base.active_cursor;
+  }
+  if (start_index < base.records.size()) {
+    data.entries.reserve(base.records.size() - start_index);
+    for (std::size_t i = start_index; i < base.records.size(); ++i) {
+      std::string line =
+          pike::session::SerializeReadRecordJson(base.records[i]);
+      if (!line.empty()) {
+        data.entries.emplace_back(std::move(line));
+      }
+    }
+  }
+  return data;
+}
+
+wire::RpcTreeDataWire BuildTreeWire(const pike::session::ReadModelBase& base) {
+  wire::RpcTreeDataWire data;
+  if (!base.active_cursor.empty()) {
+    data.leafId = base.active_cursor;
+  }
+  const std::size_t count = base.records.size();
+  if (count == 0) {
+    return data;
+  }
+
+  std::unordered_map<std::string_view, std::size_t> index_by_id;
+  index_by_id.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    index_by_id.emplace(base.records[i].id, i);
+  }
+
+  std::unordered_map<std::string_view, const pike::session::ReadLabel*>
+      label_by_id;
+  label_by_id.reserve(base.labels.size());
+  for (const pike::session::ReadLabel& lbl : base.labels) {
+    if (!lbl.label.empty()) {
+      label_by_id.emplace(lbl.target_id, &lbl);
+    }
+  }
+
+  std::vector<std::size_t> root_indices;
+  std::vector<std::vector<std::size_t>> children_by_parent(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    const pike::session::ReadRecord& rec = base.records[i];
+    if (rec.parent_id.empty() || rec.parent_id == rec.id) {
+      root_indices.push_back(i);
+    } else if (const auto it = index_by_id.find(rec.parent_id);
+               it == index_by_id.end()) {
+      root_indices.push_back(i);
+    } else {
+      children_by_parent[it->second].push_back(i);
+    }
+  }
+
+  for (std::vector<std::size_t>& kids : children_by_parent) {
+    if (kids.size() > 1) {
+      std::stable_sort(
+          kids.begin(), kids.end(), [&](std::size_t a, std::size_t b) {
+            return base.records[a].timestamp < base.records[b].timestamp;
+          });
+    }
+  }
+
+  struct StackFrame {
+    std::size_t idx{0};
+    bool expanded{false};
+  };
+  std::vector<bool> visited(count, false);
+  std::vector<std::vector<std::size_t>> chosen_children(count);
+  std::vector<glz::raw_json> built_nodes(count);
+  std::vector<std::size_t> final_roots;
+  std::vector<StackFrame> stack;
+
+  auto build_from_root = [&](std::size_t root_idx) {
+    if (visited[root_idx]) {
+      return;
+    }
+    visited[root_idx] = true;
+    final_roots.push_back(root_idx);
+    stack.push_back(StackFrame{.idx = root_idx, .expanded = false});
+    while (!stack.empty()) {
+      const StackFrame frame = stack.back();
+      stack.pop_back();
+      if (!frame.expanded) {
+        stack.push_back(StackFrame{.idx = frame.idx, .expanded = true});
+        std::vector<std::size_t>& kids = chosen_children[frame.idx];
+        for (const std::size_t kid : children_by_parent[frame.idx]) {
+          if (!visited[kid]) {
+            visited[kid] = true;
+            kids.push_back(kid);
+            stack.push_back(StackFrame{.idx = kid, .expanded = false});
+          }
+        }
+        continue;
+      }
+
+      const pike::session::ReadRecord& rec = base.records[frame.idx];
+      wire::RpcTreeNodeWire node;
+      std::string serialized = pike::session::SerializeReadRecordJson(rec);
+      node.entry = glz::raw_json{serialized.empty() ? std::string{"{}"}
+                                                    : std::move(serialized)};
+      if (const auto lbl_it = label_by_id.find(rec.id);
+          lbl_it != label_by_id.end()) {
+        node.label = lbl_it->second->label;
+        if (!lbl_it->second->timestamp.empty()) {
+          node.labelTimestamp = lbl_it->second->timestamp;
+        }
+      }
+      const std::vector<std::size_t>& kids = chosen_children[frame.idx];
+      node.children.reserve(kids.size());
+      for (const std::size_t kid : kids) {
+        node.children.push_back(std::move(built_nodes[kid]));
+      }
+      built_nodes[frame.idx] = glz::raw_json{wire::WriteWireJson(node)};
+    }
+  };
+
+  for (const std::size_t root_idx : root_indices) {
+    build_from_root(root_idx);
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    if (!visited[i]) {
+      build_from_root(i);
+    }
+  }
+
+  data.tree.reserve(final_roots.size());
+  for (const std::size_t root_idx : final_roots) {
+    data.tree.push_back(std::move(built_nodes[root_idx]));
+  }
+  return data;
 }
 
 struct JsonEventProjector::Impl {
@@ -550,6 +710,9 @@ struct JsonEventProjector::Impl {
     msg.provider =
         base.provider.empty() ? std::string{"gateway"} : base.provider;
     msg.model = base.model;
+    if (!base.thinking_level.empty()) {
+      msg.thinkingLevel = base.thinking_level;
+    }
     msg.usage = MakeUsageWire(std::nullopt);
     msg.timestamp = NowEpochMs();
 
@@ -971,6 +1134,12 @@ struct JsonEventProjector::Impl {
           } else if constexpr (std::is_same_v<T,
                                               pike::session::ToolCompleted>) {
             HandleToolCompleted(payload, out);
+          } else if constexpr (std::is_same_v<
+                                   T, pike::session::UserBashOutputDelta>) {
+            Emit(out, wire::BashExecutionUpdateEventWire{
+                          .id = payload.request_id,
+                          .delta = payload.text,
+                      });
           } else if constexpr (std::is_same_v<
                                    T, pike::session::RecoveryRetryScheduled>) {
             HandleRecoveryRetryScheduled(payload, out);

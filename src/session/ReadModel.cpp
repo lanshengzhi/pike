@@ -1,4 +1,6 @@
 #include "pike/session/ReadModel.hpp"
+#include "GeneratedId.hpp"
+#include "JournalCodec.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 
 #include <algorithm>
@@ -51,7 +53,8 @@ void RemoveActiveTool(ReadModelBase& base, std::string_view tool_call_id) {
 }
 
 void UpdateLabel(std::vector<ReadLabel>& labels, std::string_view target_id,
-                 const std::optional<std::string>& label) {
+                 const std::optional<std::string>& label,
+                 std::string_view timestamp = {}) {
   const auto it = std::find_if(
       labels.begin(), labels.end(),
       [&](const ReadLabel& item) { return item.target_id == target_id; });
@@ -63,21 +66,24 @@ void UpdateLabel(std::vector<ReadLabel>& labels, std::string_view target_id,
   }
   if (it != labels.end()) {
     it->label = *label;
+    it->timestamp = std::string{timestamp};
   } else {
-    labels.push_back(
-        ReadLabel{.target_id = std::string{target_id}, .label = *label});
+    labels.push_back(ReadLabel{.target_id = std::string{target_id},
+                               .label = *label,
+                               .timestamp = std::string{timestamp}});
   }
 }
 
 void AppendRecord(ReadModelBase& base, std::string record_id,
-                  std::string parent_id, ConversationRecord record) {
+                  std::string parent_id, ConversationRecord record,
+                  std::string timestamp = {}) {
   if (std::holds_alternative<AssistantTurnRecord>(record)) {
     base.streaming_text.clear();
     base.streaming_reasoning.clear();
   } else if (const auto* info = std::get_if<SessionInfoRecord>(&record)) {
     base.session_name = info->name.value_or("");
   } else if (const auto* lbl = std::get_if<LabelRecord>(&record)) {
-    UpdateLabel(base.labels, lbl->target_id, lbl->label);
+    UpdateLabel(base.labels, lbl->target_id, lbl->label, timestamp);
   } else if (const auto* mc = std::get_if<ModelChangeRecord>(&record)) {
     if (!mc->provider.empty()) {
       base.provider = mc->provider;
@@ -95,13 +101,15 @@ void AppendRecord(ReadModelBase& base, std::string record_id,
       .id = std::move(record_id),
       .parent_id = std::move(parent_id),
       .record = std::move(record),
+      .timestamp = std::move(timestamp),
   });
 }
 
 void ApplyRecordAppendedPatch(ReadModelBase& next,
                               const RecordAppended& value) {
   next.active_cursor = value.record_id;
-  AppendRecord(next, value.record_id, value.parent_id, value.record);
+  AppendRecord(next, value.record_id, value.parent_id, value.record,
+               value.timestamp);
   if (std::holds_alternative<CompactionBoundaryRecord>(value.record)) {
     next.recovery.phase = RecoveryPhase::kIdle;
     next.recovery.retry_remaining_ms = 0;
@@ -277,7 +285,11 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
         } else if constexpr (std::is_same_v<T, ToolCompleted>) {
           RemoveActiveTool(next, value.tool_call_id);
           next.active_cursor = value.record_id;
-          AppendRecord(next, value.record_id, value.parent_id, value.record);
+          AppendRecord(next, value.record_id, value.parent_id, value.record,
+                       value.timestamp);
+        } else if constexpr (std::is_same_v<T, UserBashOutputDelta>) {
+          // Transient output chunk streamed to live observers; no durable
+          // state change in ReadModelBase.
         } else if constexpr (std::is_same_v<T, BranchSwitched>) {
           next.active_cursor = value.active_cursor;
           next.lineage = value.lineage;
@@ -368,6 +380,14 @@ std::vector<const ReadRecord*> ActiveLineageRecords(const ReadModelBase& base) {
     }
   }
   return out;
+}
+
+std::string SerializeReadRecordJson(const ReadRecord& record) {
+  const std::string timestamp = record.timestamp.empty()
+                                    ? detail::FormatIsoTimestampMs(0)
+                                    : record.timestamp;
+  return detail::SerializeEntryLine(record.id, record.parent_id, timestamp,
+                                    record.record);
 }
 
 namespace {

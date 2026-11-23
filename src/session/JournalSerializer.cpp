@@ -180,6 +180,7 @@ AssistantMessageWire ToAssistantMessageWire(const AssistantTurnRecord& value,
   wire.api = value.api.empty() ? "openai-completions" : value.api;
   wire.provider = value.provider;
   wire.model = value.model;
+  wire.thinkingLevel = NonEmptyOpt(value.thinking_level);
   wire.usage = ToTokenUsageWire(value.usage.value_or(pike::ai::TokenUsage{}));
   wire.stopReason = value.stop_reason.empty() ? "stop" : value.stop_reason;
   wire.errorMessage = NonEmptyOpt(value.error_message);
