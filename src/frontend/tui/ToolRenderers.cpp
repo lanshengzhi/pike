@@ -284,16 +284,20 @@ std::optional<double> GetDoubleArg(const JsonObject& obj,
   return value;
 }
 
+std::string FormatSafePath(const std::optional<std::string>& raw_path,
+                           std::string_view empty_fallback = ".") {
+  if (raw_path.has_value() && !raw_path->empty()) {
+    return ShortenHomePath(SanitizeUntrustedOneLine(*raw_path));
+  }
+  return std::string{empty_fallback};
+}
+
 std::string FormatToolPath(const std::optional<std::string>& raw_path,
                            const Theme& theme,
                            std::string_view empty_fallback = {}) {
-  if (raw_path.has_value() && !raw_path->empty()) {
-    const std::string safe =
-        ShortenHomePath(SanitizeUntrustedOneLine(*raw_path));
-    return theme.Fg(ThemeToken::kAccent, safe);
-  }
-  if (!empty_fallback.empty()) {
-    return theme.Fg(ThemeToken::kAccent, empty_fallback);
+  if ((raw_path.has_value() && !raw_path->empty()) || !empty_fallback.empty()) {
+    return theme.Fg(ThemeToken::kAccent,
+                    FormatSafePath(raw_path, empty_fallback));
   }
   return theme.Fg(ThemeToken::kToolOutput, "...");
 }
@@ -319,16 +323,17 @@ void AppendWrapped(std::vector<std::string>& out, std::string_view styled_line,
 
 void AppendWrappedLines(std::vector<std::string>& out,
                         const std::vector<std::string>& lines, ThemeToken token,
-                        int content_w, const Theme& theme) {
+                        const CardRenderCtx& ctx) {
   for (const std::string& line : lines) {
-    AppendWrapped(out, line.empty() ? std::string{} : theme.Fg(token, line),
-                  content_w);
+    AppendWrapped(out, line.empty() ? std::string{} : ctx.theme.Fg(token, line),
+                  ctx.content_w);
   }
 }
 
 void AppendPreviewLines(std::vector<std::string>& out,
                         const std::vector<std::string>& lines,
-                        std::size_t preview_limit, ThemeToken token,
+                        std::size_t preview_limit,
+                        std::optional<ThemeToken> token,
                         const CardRenderCtx& ctx) {
   if (lines.empty()) {
     return;
@@ -337,9 +342,11 @@ void AppendPreviewLines(std::vector<std::string>& out,
   const std::size_t shown =
       ctx.expanded ? lines.size() : std::min(lines.size(), preview_limit);
   for (std::size_t i = 0; i < shown; ++i) {
-    AppendWrapped(
-        out, lines[i].empty() ? std::string{} : ctx.theme.Fg(token, lines[i]),
-        ctx.content_w);
+    const std::string styled =
+        lines[i].empty()
+            ? std::string{}
+            : (token.has_value() ? ctx.theme.Fg(*token, lines[i]) : lines[i]);
+    AppendWrapped(out, styled, ctx.content_w);
   }
   if (!ctx.expanded && lines.size() > preview_limit) {
     AppendWrapped(
@@ -368,7 +375,7 @@ void AppendErrorBody(std::vector<std::string>& out, const ToolCardInput& input,
     return;
   }
   out.emplace_back();
-  AppendWrappedLines(out, lines, ThemeToken::kError, ctx.content_w, ctx.theme);
+  AppendWrappedLines(out, lines, ThemeToken::kError, ctx);
 }
 
 void AppendResultBody(std::vector<std::string>& out, const ToolCardInput& input,
@@ -1078,21 +1085,7 @@ std::vector<std::string> RenderEditCard(const ToolCardInput& input,
 
   const std::vector<std::string> diff_lines =
       RenderParsedDiff(parsed, ctx.theme);
-  if (!diff_lines.empty()) {
-    out.emplace_back();
-    const std::size_t shown =
-        ctx.expanded ? diff_lines.size()
-                     : std::min(diff_lines.size(), kEditPreviewLines);
-    for (std::size_t i = 0; i < shown; ++i) {
-      AppendWrapped(out, diff_lines[i], ctx.content_w);
-    }
-    if (!ctx.expanded && diff_lines.size() > kEditPreviewLines) {
-      AppendWrapped(out,
-                    FormatExpandHint(diff_lines.size() - kEditPreviewLines,
-                                     "more lines", ctx.theme),
-                    ctx.content_w);
-    }
-  }
+  AppendPreviewLines(out, diff_lines, kEditPreviewLines, std::nullopt, ctx);
   return out;
 }
 
@@ -1125,6 +1118,20 @@ std::vector<std::string> RenderWriteCard(const ToolCardInput& input,
   return out;
 }
 
+std::string_view PeekFirstLine(std::string_view text) noexcept {
+  const std::size_t nl = text.find('\n');
+  return nl == std::string_view::npos ? text : text.substr(0, nl);
+}
+
+void EraseFirstLine(std::string& text) {
+  const std::size_t nl = text.find('\n');
+  if (nl == std::string_view::npos) {
+    text.clear();
+  } else {
+    text.erase(0, nl + 1);
+  }
+}
+
 // Strips PromptRun's leading `"Error[...]: <msg>\n"` line (when present) and
 // returns the embedded error message if any.
 std::optional<std::string> StripPromptRunErrorPrefix(
@@ -1132,21 +1139,13 @@ std::optional<std::string> StripPromptRunErrorPrefix(
   if (!sanitized_text.starts_with("Error[")) {
     return std::nullopt;
   }
-  const std::size_t nl = sanitized_text.find('\n');
-  const std::string_view first_line =
-      nl == std::string_view::npos
-          ? std::string_view{sanitized_text}
-          : std::string_view{sanitized_text}.substr(0, nl);
+  const std::string_view first_line = PeekFirstLine(sanitized_text);
   const std::size_t marker = first_line.find("]: ");
   if (marker == std::string_view::npos) {
     return std::nullopt;
   }
   std::string msg{first_line.substr(marker + 3)};
-  if (nl == std::string_view::npos) {
-    sanitized_text.clear();
-  } else {
-    sanitized_text.erase(0, nl + 1);
-  }
+  EraseFirstLine(sanitized_text);
   return msg;
 }
 
@@ -1155,22 +1154,14 @@ std::optional<int> StripBashExitCodePrefix(std::string& sanitized_text) {
   if (!sanitized_text.starts_with(kPrefix)) {
     return std::nullopt;
   }
-  const std::size_t nl = sanitized_text.find('\n');
-  const std::string_view first_line =
-      nl == std::string_view::npos
-          ? std::string_view{sanitized_text}
-          : std::string_view{sanitized_text}.substr(0, nl);
+  const std::string_view first_line = PeekFirstLine(sanitized_text);
   const std::optional<std::int64_t> parsed =
       ParseInteger<std::int64_t>(first_line.substr(kPrefix.size()));
   if (!parsed.has_value() || *parsed < std::numeric_limits<int>::min() ||
       *parsed > std::numeric_limits<int>::max()) {
     return std::nullopt;
   }
-  if (nl == std::string_view::npos) {
-    sanitized_text.clear();
-  } else {
-    sanitized_text.erase(0, nl + 1);
-  }
+  EraseFirstLine(sanitized_text);
   return static_cast<int>(*parsed);
 }
 
@@ -1271,10 +1262,7 @@ std::vector<std::string> RenderGrepCard(const ToolCardInput& input,
 
   const std::string safe_pattern =
       pattern.has_value() ? SanitizeUntrustedOneLine(*pattern) : std::string{};
-  const std::string safe_path =
-      (path.has_value() && !path->empty())
-          ? ShortenHomePath(SanitizeUntrustedOneLine(*path))
-          : std::string{"."};
+  const std::string safe_path = FormatSafePath(path, ".");
 
   std::string header =
       ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("grep")) + " " +
@@ -1307,10 +1295,7 @@ std::vector<std::string> RenderFindCard(const ToolCardInput& input,
 
   const std::string safe_pattern =
       pattern.has_value() ? SanitizeUntrustedOneLine(*pattern) : std::string{};
-  const std::string safe_path =
-      (path.has_value() && !path->empty())
-          ? ShortenHomePath(SanitizeUntrustedOneLine(*path))
-          : std::string{"."};
+  const std::string safe_path = FormatSafePath(path, ".");
 
   std::string header =
       ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("find")) + " " +
@@ -1391,8 +1376,7 @@ std::vector<std::string> RenderCodemodeCard(
   AppendWrapped(out, header, ctx.content_w);
   if (ctx.expanded && !code_lines.empty()) {
     out.emplace_back();
-    AppendWrappedLines(out, code_lines, ThemeToken::kMuted, ctx.content_w,
-                       ctx.theme);
+    AppendWrappedLines(out, code_lines, ThemeToken::kMuted, ctx);
   }
   AppendResultBody(out, input, kCodemodePreviewLines, ctx);
   return out;
@@ -1487,8 +1471,7 @@ std::vector<std::string> RenderGenericToolCard(
         AppendWrapped(out, header, ctx.content_w);
         const std::vector<std::string> arg_lines =
             PrepareOutputLines(trimmed_args);
-        AppendWrappedLines(out, arg_lines, ThemeToken::kMuted, ctx.content_w,
-                           ctx.theme);
+        AppendWrappedLines(out, arg_lines, ThemeToken::kMuted, ctx);
       }
     } else {
       AppendWrapped(out, header, ctx.content_w);
