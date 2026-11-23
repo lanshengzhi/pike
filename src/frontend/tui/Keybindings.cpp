@@ -329,40 +329,50 @@ std::string NormalizeKeyId(std::string_view key_id) {
   bool ctrl = false;
   bool alt = false;
   bool super = false;
-  std::string base;
+  std::string rest = ToLowerAscii(key_id);
 
-  std::size_t pos = 0;
-  while (pos <= key_id.size()) {
-    const std::size_t plus = key_id.find('+', pos);
-    const std::string_view part = plus == std::string_view::npos
-                                      ? key_id.substr(pos)
-                                      : key_id.substr(pos, plus - pos);
-    const std::string lower = ToLowerAscii(part);
-    if (lower == "shift") {
+  while (true) {
+    if (rest.starts_with("shift+")) {
       shift = true;
-    } else if (lower == "ctrl" || lower == "control") {
+      rest.erase(0, 6);
+    } else if (rest.starts_with("ctrl+")) {
       ctrl = true;
-    } else if (lower == "alt" || lower == "meta" || lower == "option") {
+      rest.erase(0, 5);
+    } else if (rest.starts_with("control+")) {
+      ctrl = true;
+      rest.erase(0, 8);
+    } else if (rest.starts_with("alt+")) {
       alt = true;
-    } else if (lower == "super") {
+      rest.erase(0, 4);
+    } else if (rest.starts_with("meta+")) {
+      alt = true;
+      rest.erase(0, 5);
+    } else if (rest.starts_with("option+")) {
+      alt = true;
+      rest.erase(0, 7);
+    } else if (rest.starts_with("super+")) {
       super = true;
-    } else if (!lower.empty()) {
-      if (lower == "esc") {
-        base = "escape";
-      } else if (lower == "return") {
-        base = "enter";
-      } else if (lower == "pageup" || lower == "pgup") {
-        base = "pageUp";
-      } else if (lower == "pagedown" || lower == "pgdn") {
-        base = "pageDown";
-      } else {
-        base = lower;
-      }
-    }
-    if (plus == std::string_view::npos) {
+      rest.erase(0, 6);
+    } else {
       break;
     }
-    pos = plus + 1;
+  }
+
+  if (rest.empty()) {
+    return {};
+  }
+
+  std::string base;
+  if (rest == "esc") {
+    base = "escape";
+  } else if (rest == "return") {
+    base = "enter";
+  } else if (rest == "pageup" || rest == "pgup") {
+    base = "pageUp";
+  } else if (rest == "pagedown" || rest == "pgdn") {
+    base = "pageDown";
+  } else {
+    base = std::move(rest);
   }
 
   std::string out;
@@ -376,35 +386,45 @@ std::string NormalizeKeyId(std::string_view key_id) {
 
 namespace {
 
-std::string CanonicalVerticalNavId(std::string_view dir,
-                                   const InputEvent& event) {
-  if (event.alt) return "alt+" + std::string{dir};
-  if (event.ctrl && event.shift) return "shift+ctrl+" + std::string{dir};
-  if (event.ctrl) return "ctrl+" + std::string{dir};
-  return std::string{dir};
+std::string FormatKeyWithModifiers(std::string_view base, bool shift, bool ctrl,
+                                   bool alt, bool super) {
+  std::string out;
+  if (shift) out += "shift+";
+  if (ctrl) out += "ctrl+";
+  if (alt) out += "alt+";
+  if (super) out += "super+";
+  out += base;
+  return out;
 }
 
-std::string CanonicalHorizontalNavId(std::string_view dir,
-                                     const InputEvent& event) {
-  if (event.ctrl) return "ctrl+" + std::string{dir};
-  if (event.alt) return "alt+" + std::string{dir};
-  return std::string{dir};
+std::string FormatKeyWithEventModifiers(std::string_view base,
+                                        const InputEvent& event) {
+  return FormatKeyWithModifiers(base, event.shift, event.ctrl, event.alt,
+                                event.super);
 }
 
-std::string CanonicalTextKeyId(const InputEvent& event) {
+std::string FormatCtrlKey(std::string_view base, const InputEvent& event) {
+  return FormatKeyWithModifiers(base, event.shift, /*ctrl=*/true, event.alt,
+                                event.super);
+}
+
+std::string CanonicalAsciiCharKeyId(const InputEvent& event) {
   if (event.text.size() != 1) {
     return {};
   }
-  const char ch = event.text[0];
-  const char lower =
-      static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  if (event.alt) {
-    return std::string{"alt+"} + lower;
+  const unsigned char raw = static_cast<unsigned char>(event.text[0]);
+  if (raw < 0x20 || raw > 0x7E) {
+    return {};
   }
-  if (ch >= 'A' && ch <= 'Z') {
-    return std::string{"shift+"} + lower;
+  const char ch = static_cast<char>(raw);
+  const bool shift = event.shift || (ch >= 'A' && ch <= 'Z');
+  if (ch == ' ') {
+    return FormatKeyWithModifiers("space", shift, event.ctrl, event.alt,
+                                  event.super);
   }
-  return std::string{1, ch};
+  const char lower = static_cast<char>(std::tolower(raw));
+  return FormatKeyWithModifiers(std::string_view{&lower, 1}, shift, event.ctrl,
+                                event.alt, event.super);
 }
 
 }  // namespace
@@ -412,77 +432,124 @@ std::string CanonicalTextKeyId(const InputEvent& event) {
 std::string CanonicalKeyId(const InputEvent& event) {
   switch (event.key) {
     case Key::kEnter:
-      return "enter";
+      return FormatKeyWithEventModifiers("enter", event);
     case Key::kNewline:
-      return event.from_ctrl_j ? "ctrl+j" : "shift+enter";
+      return event.from_ctrl_j
+                 ? FormatCtrlKey("j", event)
+                 : FormatKeyWithModifiers("enter", /*shift=*/true, event.ctrl,
+                                          event.alt, event.super);
     case Key::kAltEnter:
-      return "alt+enter";
+      return FormatKeyWithModifiers("enter", event.shift, event.ctrl,
+                                    /*alt=*/true, event.super);
     case Key::kTab:
-      return "tab";
+      return FormatKeyWithEventModifiers("tab", event);
     case Key::kShiftTab:
-      return "shift+tab";
+      return FormatKeyWithModifiers("tab", /*shift=*/true, event.ctrl,
+                                    event.alt, event.super);
     case Key::kBackspace:
-      return event.alt ? "alt+backspace" : "backspace";
+      return FormatKeyWithEventModifiers("backspace", event);
     case Key::kDelete:
-      return "delete";
+      return FormatKeyWithEventModifiers("delete", event);
+    case Key::kInsert:
+      return FormatKeyWithEventModifiers("insert", event);
+    case Key::kClear:
+      return FormatKeyWithEventModifiers("clear", event);
     case Key::kLeft:
-      return CanonicalHorizontalNavId("left", event);
+      return FormatKeyWithEventModifiers("left", event);
     case Key::kRight:
-      return CanonicalHorizontalNavId("right", event);
+      return FormatKeyWithEventModifiers("right", event);
     case Key::kUp:
-      return CanonicalVerticalNavId("up", event);
+      return FormatKeyWithEventModifiers("up", event);
     case Key::kDown:
-      return CanonicalVerticalNavId("down", event);
+      return FormatKeyWithEventModifiers("down", event);
     case Key::kHome:
-      return event.ctrl ? "ctrl+home" : "home";
+      return FormatKeyWithEventModifiers("home", event);
     case Key::kEnd:
-      return event.ctrl ? "ctrl+end" : "end";
+      return FormatKeyWithEventModifiers("end", event);
     case Key::kPageUp:
-      return event.ctrl ? "ctrl+pageUp" : "pageUp";
+      return FormatKeyWithEventModifiers("pageUp", event);
     case Key::kPageDown:
-      return event.ctrl ? "ctrl+pageDown" : "pageDown";
+      return FormatKeyWithEventModifiers("pageDown", event);
     case Key::kEscape:
-      return "escape";
+      return FormatKeyWithEventModifiers("escape", event);
+    case Key::kF1:
+      return FormatKeyWithEventModifiers("f1", event);
+    case Key::kF2:
+      return FormatKeyWithEventModifiers("f2", event);
+    case Key::kF3:
+      return FormatKeyWithEventModifiers("f3", event);
+    case Key::kF4:
+      return FormatKeyWithEventModifiers("f4", event);
+    case Key::kF5:
+      return FormatKeyWithEventModifiers("f5", event);
+    case Key::kF6:
+      return FormatKeyWithEventModifiers("f6", event);
+    case Key::kF7:
+      return FormatKeyWithEventModifiers("f7", event);
+    case Key::kF8:
+      return FormatKeyWithEventModifiers("f8", event);
+    case Key::kF9:
+      return FormatKeyWithEventModifiers("f9", event);
+    case Key::kF10:
+      return FormatKeyWithEventModifiers("f10", event);
+    case Key::kF11:
+      return FormatKeyWithEventModifiers("f11", event);
+    case Key::kF12:
+      return FormatKeyWithEventModifiers("f12", event);
     case Key::kCtrlA:
-      return "ctrl+a";
+      return FormatCtrlKey("a", event);
     case Key::kCtrlB:
-      return "ctrl+b";
+      return FormatCtrlKey("b", event);
     case Key::kCtrlC:
-      return "ctrl+c";
+      return FormatCtrlKey("c", event);
     case Key::kCtrlD:
-      return "ctrl+d";
+      return FormatCtrlKey("d", event);
     case Key::kCtrlE:
-      return "ctrl+e";
+      return FormatCtrlKey("e", event);
     case Key::kCtrlF:
-      return "ctrl+f";
+      return FormatCtrlKey("f", event);
     case Key::kCtrlG:
-      return "ctrl+g";
+      return FormatCtrlKey("g", event);
     case Key::kCtrlK:
-      return "ctrl+k";
+      return FormatCtrlKey("k", event);
     case Key::kCtrlL:
-      return "ctrl+l";
+      return FormatCtrlKey("l", event);
     case Key::kCtrlN:
-      return "ctrl+n";
+      return FormatCtrlKey("n", event);
     case Key::kCtrlO:
-      return "ctrl+o";
+      return FormatCtrlKey("o", event);
     case Key::kCtrlP:
-      return event.shift ? "shift+ctrl+p" : "ctrl+p";
+      return FormatCtrlKey("p", event);
+    case Key::kCtrlR:
+      return FormatCtrlKey("r", event);
     case Key::kCtrlS:
-      return "ctrl+s";
+      return FormatCtrlKey("s", event);
     case Key::kCtrlT:
-      return "ctrl+t";
+      return FormatCtrlKey("t", event);
     case Key::kCtrlU:
-      return "ctrl+u";
+      return FormatCtrlKey("u", event);
+    case Key::kCtrlV:
+      return FormatCtrlKey("v", event);
     case Key::kCtrlW:
-      return "ctrl+w";
+      return FormatCtrlKey("w", event);
     case Key::kCtrlX:
-      return "ctrl+x";
+      return FormatCtrlKey("x", event);
+    case Key::kCtrlY:
+      return FormatCtrlKey("y", event);
+    case Key::kCtrlZ:
+      return FormatCtrlKey("z", event);
+    case Key::kCtrlMinus:
+      return FormatCtrlKey("-", event);
+    case Key::kCtrlRightBracket:
+      return FormatCtrlKey("]", event);
     case Key::kText:
-      return CanonicalTextKeyId(event);
+    case Key::kModifiedChar:
+      return CanonicalAsciiCharKeyId(event);
     case Key::kMouse:
     case Key::kTerminalColorReply:
     case Key::kTerminalDeviceAttributes:
     case Key::kTerminalColorScheme:
+    case Key::kTerminalKeyboardProtocol:
       return {};
   }
   return {};

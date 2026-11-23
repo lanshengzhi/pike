@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,6 +19,8 @@ enum class Key : std::uint8_t {
   kShiftTab,
   kBackspace,
   kDelete,
+  kInsert,
+  kClear,
   kLeft,
   kRight,
   kUp,
@@ -27,6 +30,18 @@ enum class Key : std::uint8_t {
   kPageUp,
   kPageDown,
   kEscape,
+  kF1,
+  kF2,
+  kF3,
+  kF4,
+  kF5,
+  kF6,
+  kF7,
+  kF8,
+  kF9,
+  kF10,
+  kF11,
+  kF12,
   kCtrlA,
   kCtrlB,
   kCtrlC,
@@ -39,13 +54,22 @@ enum class Key : std::uint8_t {
   kCtrlN,
   kCtrlO,
   kCtrlP,
+  kCtrlR,
   kCtrlS,
   kCtrlT,
   kCtrlU,
+  kCtrlV,
   kCtrlW,
   kCtrlX,
+  kCtrlY,
+  kCtrlZ,
+  kCtrlMinus,
+  kCtrlRightBracket,
   // Alt+Enter (CSI-u / modifyOtherKeys). Reserved for the follow-up queue.
   kAltEnter,
+  // Generalized modified ASCII key (letter, digit, space, or symbol in `text`
+  // with one or more modifiers). Never used for plain unmodified text.
+  kModifiedChar,
   // SGR mouse event (`\x1b[<btn;x;yM` / `m`).
   kMouse,
   // Terminal OSC 10/11/4 color query response (raw sequence in `text`).
@@ -54,6 +78,9 @@ enum class Key : std::uint8_t {
   kTerminalDeviceAttributes,
   // Terminal color scheme notification (`\x1b[?997;1n` dark / `2n` light).
   kTerminalColorScheme,
+  // Kitty keyboard protocol query reply (`\x1b[?<flags>u`, raw sequence in
+  // `text`).
+  kTerminalKeyboardProtocol,
 };
 
 enum class MouseEventKind : std::uint8_t {
@@ -76,13 +103,19 @@ struct MouseEvent {
 
 struct InputEvent {
   Key key{Key::kText};
-  std::string text{};  // UTF-8 text for kText, raw sequence for color replies.
+  std::string text{};  // UTF-8 text for kText / kModifiedChar, or raw reply.
   bool shift{false};
   bool ctrl{false};
   bool alt{false};
+  bool super{false};
   bool from_ctrl_j{false};
   MouseEvent mouse{};
 };
+
+// Parses a Kitty keyboard protocol query reply (`\x1b[?<flags>u`) and returns
+// the reported flags bitmask, or std::nullopt if malformed.
+[[nodiscard]] std::optional<int> ParseKittyKeyboardProtocolReply(
+    std::string_view sequence);
 
 // Incremental TTY byte parser. Raw-mode input arrives in arbitrary chunks;
 // escape sequences, OSC color replies, SGR mouse sequences, and UTF-8 code

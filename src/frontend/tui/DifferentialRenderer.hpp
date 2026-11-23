@@ -115,6 +115,19 @@ class DifferentialRenderer {
   // Resumes terminal modes after external editor and triggers a clean redraw.
   void Resume();
 
+  // Handles a Kitty keyboard protocol query reply (`\x1b[?<flags>u`).
+  void OnKittyKeyboardProtocolReply(int flags);
+
+  // Handles a primary device attributes (`\x1b[?...c`) sentinel reply.
+  void OnDeviceAttributesReply();
+
+  [[nodiscard]] bool kitty_keyboard_active() const noexcept {
+    return kitty_keyboard_active_;
+  }
+  [[nodiscard]] bool modify_other_keys_active() const noexcept {
+    return modify_other_keys_active_;
+  }
+
   // Renders one frame using synchronized output (`\x1b[?2026h`..`\x1b[?2026l`)
   // and minimal line-level diffs.
   void RenderFrame(const FrameInput& frame);
@@ -188,6 +201,10 @@ class DifferentialRenderer {
   int previous_height_{0};
   bool started_{false};
   bool force_full_redraw_{false};
+  bool kitty_keyboard_pushed_{false};
+  bool kitty_keyboard_active_{false};
+  bool modify_other_keys_active_{false};
+  int pending_keyboard_da_queries_{0};
   std::uint64_t full_redraw_count_{0};
 
   // Differential state.

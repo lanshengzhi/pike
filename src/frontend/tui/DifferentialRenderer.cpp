@@ -31,6 +31,11 @@ constexpr std::string_view kEnableMouse = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 constexpr std::string_view kDisableMouse = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 constexpr std::string_view kEnablePaste = "\x1b[?2004h";
 constexpr std::string_view kDisablePaste = "\x1b[?2004l";
+constexpr std::string_view kPushKittyKeyboard = "\x1b[>7u\x1b[?u";
+constexpr std::string_view kPopKittyKeyboard = "\x1b[<u";
+constexpr std::string_view kDeviceAttributesQuery = "\x1b[c";
+constexpr std::string_view kEnableModifyOtherKeys = "\x1b[>4;2m";
+constexpr std::string_view kDisableModifyOtherKeys = "\x1b[>4;0m";
 
 int ParsePositiveEnvInt(const char* value) {
   if (value == nullptr || value[0] == '\0') {
@@ -277,17 +282,23 @@ void DifferentialRenderer::Start() {
     return;
   }
   started_ = true;
+  kitty_keyboard_pushed_ = true;
+  ++pending_keyboard_da_queries_;
+  std::string seq;
   if (mode_ == TuiMode::kFullscreen) {
-    std::string seq;
     seq += kEnterAltScreen;
     seq += kDisableAutowrap;
     seq += kEnableMouse;
     seq += kEnablePaste;
+    seq += kPushKittyKeyboard;
+    seq += kDeviceAttributesQuery;
     seq += "\x1b[2J\x1b[H";
-    Write(seq);
   } else {
-    Write(kEnablePaste);
+    seq += kEnablePaste;
+    seq += kPushKittyKeyboard;
+    seq += kDeviceAttributesQuery;
   }
+  Write(seq);
 }
 
 void DifferentialRenderer::Suspend() {
@@ -300,6 +311,15 @@ void DifferentialRenderer::Suspend() {
     seq += DeleteKittyImagesForIds(previous_kitty_ids_);
   }
   seq += kDisablePaste;
+  if (kitty_keyboard_pushed_ || kitty_keyboard_active_) {
+    seq += kPopKittyKeyboard;
+    kitty_keyboard_pushed_ = false;
+    kitty_keyboard_active_ = false;
+  }
+  if (modify_other_keys_active_) {
+    seq += kDisableModifyOtherKeys;
+    modify_other_keys_active_ = false;
+  }
   if (mode_ == TuiMode::kFullscreen) {
     seq += kDisableMouse;
     seq += kEnableAutowrap;
@@ -318,6 +338,32 @@ void DifferentialRenderer::Resume() {
   hardware_cursor_col_ = 0;
   force_full_redraw_ = true;
   Start();
+}
+
+void DifferentialRenderer::OnKittyKeyboardProtocolReply(int flags) {
+  if (flags != 0) {
+    if (modify_other_keys_active_) {
+      Write(kDisableModifyOtherKeys);
+      modify_other_keys_active_ = false;
+    }
+    kitty_keyboard_active_ = true;
+    return;
+  }
+  if (!kitty_keyboard_active_ && !modify_other_keys_active_) {
+    Write(kEnableModifyOtherKeys);
+    modify_other_keys_active_ = true;
+  }
+}
+
+void DifferentialRenderer::OnDeviceAttributesReply() {
+  if (pending_keyboard_da_queries_ == 0) {
+    return;
+  }
+  --pending_keyboard_da_queries_;
+  if (!kitty_keyboard_active_ && !modify_other_keys_active_) {
+    Write(kEnableModifyOtherKeys);
+    modify_other_keys_active_ = true;
+  }
 }
 
 void DifferentialRenderer::RequestFullRedraw() { force_full_redraw_ = true; }
@@ -813,8 +859,18 @@ void DifferentialRenderer::Finish(std::string_view resume_hint_session_id) {
   if (!previous_kitty_ids_.empty()) {
     out += DeleteKittyImagesForIds(previous_kitty_ids_);
   }
+  out += kDisablePaste;
+  if (kitty_keyboard_pushed_ || kitty_keyboard_active_) {
+    out += kPopKittyKeyboard;
+  }
+  if (modify_other_keys_active_) {
+    out += kDisableModifyOtherKeys;
+  }
+  kitty_keyboard_pushed_ = false;
+  kitty_keyboard_active_ = false;
+  modify_other_keys_active_ = false;
+  pending_keyboard_da_queries_ = 0;
   if (mode_ == TuiMode::kFullscreen) {
-    out += kDisablePaste;
     out += kDisableMouse;
     out += kEnableAutowrap;
     out += "\x1b[?25h\x1b[0m";
@@ -830,7 +886,6 @@ void DifferentialRenderer::Finish(std::string_view resume_hint_session_id) {
       out += "\r\n";
     }
   } else {
-    out += kDisablePaste;
     if (!previous_lines_.empty()) {
       const int bottom = static_cast<int>(previous_lines_.size()) - 1;
       out += MoveCursorVertical(bottom - hardware_cursor_row_);

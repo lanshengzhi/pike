@@ -1,18 +1,23 @@
 #include <doctest/doctest.h>
 
+#include "Keybindings.hpp"
 #include "TerminalInput.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 namespace {
 
+using pike::tui::CanonicalKeyId;
 using pike::tui::InputEvent;
 using pike::tui::Key;
+using pike::tui::NormalizeKeyId;
+using pike::tui::ParseKittyKeyboardProtocolReply;
 using pike::tui::TerminalInputParser;
 
 std::vector<Key> Keys(const std::vector<InputEvent>& events) {
@@ -368,10 +373,21 @@ TEST_CASE("TerminalInput: CSI sequences survive every split point") {
       {"\x1b[13;1u", Key::kEnter},
       {"\x1b[13;2u", Key::kNewline},
       {"\x1b[13;2:1u", Key::kNewline},
-      {"\x1b[13;2:3u", Key::kNewline},
+      {"\x1b[13;2:2u", Key::kNewline},
       {"\x1b[13;3u", Key::kAltEnter},
       {"\x1b[27;2;13~", Key::kNewline},
       {"\x1b[27;3;13~", Key::kAltEnter},
+      {"\x1b[2~", Key::kInsert},
+      {"\x1b[5~", Key::kPageUp},
+      {"\x1b[6~", Key::kPageDown},
+      {"\x1b[[5~", Key::kPageUp},
+      {"\x1b[[6~", Key::kPageDown},
+      {"\x1b[[A", Key::kF1},
+      {"\x1bOP", Key::kF1},
+      {"\x1b[1;5P", Key::kF1},
+      {"\x1b[13~", Key::kF3},
+      {"\x1b[24;3~", Key::kF12},
+      {"\x1b[?7u", Key::kTerminalKeyboardProtocol},
   };
   for (const Sequence& sequence : sequences) {
     CAPTURE(sequence.bytes);
@@ -465,12 +481,16 @@ TEST_CASE(
     CHECK(Keys(parser.Feed("\r")) == std::vector<Key>{Key::kEnter});
   }
 
-  SUBCASE("ESC followed by anything else stays a lone Escape") {
+  SUBCASE("ESC followed by printable ASCII decodes as Alt+key") {
     TerminalInputParser parser;
     const std::vector<InputEvent> alt_x = parser.Feed("\x1bx");
-    REQUIRE(alt_x.size() == 2);
-    CHECK(alt_x[0].key == Key::kEscape);
-    CHECK(alt_x[1].text == "x");
+    REQUIRE(alt_x.size() == 1);
+    CHECK(alt_x[0].key == Key::kModifiedChar);
+    CHECK(alt_x[0].text == "x");
+    CHECK(alt_x[0].alt);
+    CHECK_FALSE(alt_x[0].shift);
+    CHECK_FALSE(alt_x[0].ctrl);
+    CHECK(CanonicalKeyId(alt_x[0]) == "alt+x");
 
     // Escape then a multi-byte code point: the UTF-8 sequence is not consumed
     // by the escape path.
@@ -498,13 +518,30 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "TerminalInput: unsupported Enter encodings are swallowed, never typed") {
-  SUBCASE("CSI-u modifiers other than Shift/Alt produce no event") {
-    // Ctrl+Shift+Enter (5) is not bound: it must not fall through as text or
-    // as a submit, so a frontend cannot accidentally submit.
+    "TerminalInput: modified Enter encodings preserve modifiers and reject "
+    "unsupported masks") {
+  SUBCASE("Ctrl+Enter and Super+Enter decode distinctly without plain Enter") {
     TerminalInputParser parser;
-    CHECK(parser.Feed("\x1b[13;5u").empty());
-    CHECK(parser.Feed("\x1b[27;5;13~").empty());
+    const auto ctrl_u = parser.Feed("\x1b[13;5u");
+    REQUIRE(ctrl_u.size() == 1);
+    CHECK(ctrl_u[0].key == Key::kEnter);
+    CHECK(ctrl_u[0].ctrl);
+    CHECK(CanonicalKeyId(ctrl_u[0]) == "ctrl+enter");
+
+    const auto ctrl_mok = parser.Feed("\x1b[27;5;13~");
+    REQUIRE(ctrl_mok.size() == 1);
+    CHECK(ctrl_mok[0].key == Key::kEnter);
+    CHECK(ctrl_mok[0].ctrl);
+    CHECK(CanonicalKeyId(ctrl_mok[0]) == "ctrl+enter");
+
+    const auto super_u = parser.Feed("\x1b[13;9u");
+    REQUIRE(super_u.size() == 1);
+    CHECK(super_u[0].key == Key::kEnter);
+    CHECK(super_u[0].super);
+    CHECK(CanonicalKeyId(super_u[0]) == "super+enter");
+
+    CHECK(parser.Feed("\x1b[13;17u").empty());
+    CHECK(parser.Feed("\x1b[27;17;13~").empty());
     CHECK(parser.Feed("\x1b[13;2u\r").size() == 2);
   }
 
@@ -540,7 +577,373 @@ TEST_CASE(
 
   SUBCASE("an unknown tilde sequence is consumed") {
     TerminalInputParser parser;
-    CHECK(parser.Feed("\x1b[3;5~").empty());
+    CHECK(parser.Feed("\x1b[99~").empty());
     CHECK(Keys(parser.Feed("z")) == std::vector<Key>{Key::kText});
+  }
+}
+
+TEST_CASE("TerminalInput: Kitty keyboard protocol query replies") {
+  CHECK(ParseKittyKeyboardProtocolReply("\x1b[?7u") == 7);
+  CHECK(ParseKittyKeyboardProtocolReply("\x1b[?0u") == 0);
+  CHECK(ParseKittyKeyboardProtocolReply("\x1b[?1u") == 1);
+  CHECK_FALSE(ParseKittyKeyboardProtocolReply("\x1b[?u").has_value());
+  CHECK_FALSE(ParseKittyKeyboardProtocolReply("\x1b[7u").has_value());
+
+  TerminalInputParser parser;
+  const auto reply7 = parser.Feed("\x1b[?7u");
+  REQUIRE(reply7.size() == 1);
+  CHECK(reply7[0].key == Key::kTerminalKeyboardProtocol);
+  CHECK(reply7[0].text == "\x1b[?7u");
+  CHECK(CanonicalKeyId(reply7[0]).empty());
+
+  const auto reply0 = parser.Feed("\x1b[?0u");
+  REQUIRE(reply0.size() == 1);
+  CHECK(reply0[0].key == Key::kTerminalKeyboardProtocol);
+  CHECK(reply0[0].text == "\x1b[?0u");
+  CHECK(CanonicalKeyId(reply0[0]).empty());
+
+  // Malformed query reply is swallowed cleanly.
+  CHECK(parser.Feed("\x1b[?u").empty());
+
+  // Split across reads.
+  CHECK(parser.Feed("\x1b[?").empty());
+  const auto split = parser.Feed("7u");
+  REQUIRE(split.size() == 1);
+  CHECK(split[0].key == Key::kTerminalKeyboardProtocol);
+  CHECK(split[0].text == "\x1b[?7u");
+}
+
+TEST_CASE(
+    "TerminalInput: Kitty key-release events are filtered while repeats pass") {
+  TerminalInputParser parser;
+  // Release events (:3) across CSI-u, CSI-letter, CSI-Fkey, CSI-tilde.
+  CHECK(parser.Feed("\x1b[13;2:3u").empty());
+  CHECK(parser.Feed("\x1b[13;1:3u").empty());
+  CHECK(parser.Feed("\x1b[97;1:3u").empty());
+  CHECK(parser.Feed("\x1b[1089::99;5:3u").empty());
+  CHECK(parser.Feed("\x1b[1;1:3A").empty());
+  CHECK(parser.Feed("\x1b[1;1:3H").empty());
+  CHECK(parser.Feed("\x1b[1;1:3P").empty());
+  CHECK(parser.Feed("\x1b[3;1:3~").empty());
+  CHECK(parser.Feed("\x1b[15;1:3~").empty());
+
+  // Repeat events (:2) pass through identically to presses.
+  const auto enter_repeat = parser.Feed("\x1b[13;2:2u");
+  REQUIRE(enter_repeat.size() == 1);
+  CHECK(enter_repeat[0].key == Key::kNewline);
+  CHECK(CanonicalKeyId(enter_repeat[0]) == "shift+enter");
+
+  const auto f5_repeat = parser.Feed("\x1b[15;1:2~");
+  REQUIRE(f5_repeat.size() == 1);
+  CHECK(f5_repeat[0].key == Key::kF5);
+  CHECK(CanonicalKeyId(f5_repeat[0]) == "f5");
+
+  const auto up_repeat = parser.Feed("\x1b[1;3:2A");
+  REQUIRE(up_repeat.size() == 1);
+  CHECK(up_repeat[0].key == Key::kUp);
+  CHECK(up_repeat[0].alt);
+  CHECK(CanonicalKeyId(up_repeat[0]) == "alt+up");
+}
+
+TEST_CASE(
+    "TerminalInput: full xterm/Kitty modifiers, F1-F12, and navigation keys") {
+  struct SeqCase {
+    std::string_view bytes;
+    Key expected_key;
+    std::string_view expected_id;
+  };
+  const std::vector<SeqCase> cases{
+      // Function keys F1-F12 (SS3, CSI, CSI-tilde, Linux console)
+      {"\x1bOP", Key::kF1, "f1"},
+      {"\x1bOQ", Key::kF2, "f2"},
+      {"\x1bOR", Key::kF3, "f3"},
+      {"\x1bOS", Key::kF4, "f4"},
+      {"\x1b[P", Key::kF1, "f1"},
+      {"\x1b[Q", Key::kF2, "f2"},
+      {"\x1b[S", Key::kF4, "f4"},
+      {"\x1b[11~", Key::kF1, "f1"},
+      {"\x1b[12~", Key::kF2, "f2"},
+      {"\x1b[13~", Key::kF3, "f3"},
+      {"\x1b[14~", Key::kF4, "f4"},
+      {"\x1b[15~", Key::kF5, "f5"},
+      {"\x1b[17~", Key::kF6, "f6"},
+      {"\x1b[18~", Key::kF7, "f7"},
+      {"\x1b[19~", Key::kF8, "f8"},
+      {"\x1b[20~", Key::kF9, "f9"},
+      {"\x1b[21~", Key::kF10, "f10"},
+      {"\x1b[23~", Key::kF11, "f11"},
+      {"\x1b[24~", Key::kF12, "f12"},
+      {"\x1b[[A", Key::kF1, "f1"},
+      {"\x1b[[B", Key::kF2, "f2"},
+      {"\x1b[[C", Key::kF3, "f3"},
+      {"\x1b[[D", Key::kF4, "f4"},
+      {"\x1b[[E", Key::kF5, "f5"},
+      {"\x1b[1;5P", Key::kF1, "ctrl+f1"},
+      {"\x1b[1;2S", Key::kF4, "shift+f4"},
+      {"\x1b[15;5~", Key::kF5, "ctrl+f5"},
+      {"\x1b[21;2~", Key::kF10, "shift+f10"},
+      {"\x1b[24;3~", Key::kF12, "alt+f12"},
+      // Insert, Clear, Delete, Backspace, Nav with modifiers
+      {"\x1b[2~", Key::kInsert, "insert"},
+      {"\x1b[2$", Key::kInsert, "shift+insert"},
+      {"\x1b[2^", Key::kInsert, "ctrl+insert"},
+      {"\x1b[E", Key::kClear, "clear"},
+      {"\x1bOE", Key::kClear, "clear"},
+      {"\x1b[3;3~", Key::kDelete, "alt+delete"},
+      {"\x1b[3;5~", Key::kDelete, "ctrl+delete"},
+      {"\x1b[127;5u", Key::kBackspace, "ctrl+backspace"},
+      {"\x1b[27;5;127~", Key::kBackspace, "ctrl+backspace"},
+      {"\x1b[127;3u", Key::kBackspace, "alt+backspace"},
+      {"\x1b[27;3;127~", Key::kBackspace, "alt+backspace"},
+      {"\x1b[1;6A", Key::kUp, "shift+ctrl+up"},
+      {"\x1b[1;6B", Key::kDown, "shift+ctrl+down"},
+      {"\x1b[1;5H", Key::kHome, "ctrl+home"},
+      {"\x1b[1;5F", Key::kEnd, "ctrl+end"},
+      {"\x1b[5;5~", Key::kPageUp, "ctrl+pageUp"},
+      {"\x1b[6;5~", Key::kPageDown, "ctrl+pageDown"},
+      {"\x1b[a", Key::kUp, "shift+up"},
+      {"\x1bOa", Key::kUp, "ctrl+up"},
+      {"\x1b[[5~", Key::kPageUp, "pageUp"},
+      {"\x1b[[6~", Key::kPageDown, "pageDown"},
+      // Ctrl+Shift+letter and Super combos
+      {"\x1b[102;6u", Key::kCtrlF, "shift+ctrl+f"},
+      {"\x1b[103;6u", Key::kCtrlG, "shift+ctrl+g"},
+      {"\x1b[111;6u", Key::kCtrlO, "shift+ctrl+o"},
+      {"\x1b[112;6u", Key::kCtrlP, "shift+ctrl+p"},
+      {"\x1b[99;6u", Key::kModifiedChar, "shift+ctrl+c"},
+      {"\x1b[100;6u", Key::kModifiedChar, "shift+ctrl+d"},
+      {"\x1b[27;6;69~", Key::kCtrlE, "shift+ctrl+e"},
+      {"\x1b[107;9u", Key::kModifiedChar, "super+k"},
+      {"\x1b[107;13u", Key::kModifiedChar, "ctrl+super+k"},
+      {"\x1b[107;14u", Key::kModifiedChar, "shift+ctrl+super+k"},
+      {"\x1b[49;5u", Key::kModifiedChar, "ctrl+1"},
+      {"\x1b[27;5;47~", Key::kModifiedChar, "ctrl+/"},
+      {"\x1b[27;7;104~", Key::kModifiedChar, "ctrl+alt+h"},
+      {"\x1b[104;7u", Key::kModifiedChar, "ctrl+alt+h"},
+      // Lock bits (64=CapsLock, 128=NumLock) are stripped
+      {"\x1b[97;133u", Key::kCtrlA, "ctrl+a"},
+  };
+
+  for (const SeqCase& item : cases) {
+    CAPTURE(item.bytes);
+    TerminalInputParser parser;
+    const auto events = parser.Feed(item.bytes);
+    REQUIRE(events.size() == 1);
+    CHECK(events[0].key == item.expected_key);
+    CHECK(CanonicalKeyId(events[0]) == item.expected_id);
+    CHECK(NormalizeKeyId(CanonicalKeyId(events[0])) == item.expected_id);
+  }
+
+  // Cursor Position Report (\x1b[1;5R) must never be misread as F3.
+  TerminalInputParser cpr_parser;
+  CHECK(cpr_parser.Feed("\x1b[1;5R").empty());
+
+  // Unsupported modifier bits (e.g. 16 -> mod=17) are rejected cleanly.
+  TerminalInputParser bad_mod_parser;
+  CHECK(bad_mod_parser.Feed("\x1b[99;17u").empty());
+}
+
+TEST_CASE("TerminalInput: new control bytes and legacy ESC Alt sequences") {
+  struct LegacyCase {
+    std::string_view bytes;
+    Key expected_key;
+    std::string_view expected_id;
+  };
+  const std::vector<LegacyCase> cases{
+      {"\x11", Key::kModifiedChar, "ctrl+q"},
+      {"\x12", Key::kCtrlR, "ctrl+r"},
+      {"\x16", Key::kCtrlV, "ctrl+v"},
+      {"\x19", Key::kCtrlY, "ctrl+y"},
+      {"\x1a", Key::kCtrlZ, "ctrl+z"},
+      {"\x1d", Key::kCtrlRightBracket, "ctrl+]"},
+      {"\x1f", Key::kCtrlMinus, "ctrl+-"},
+      {"\033b", Key::kModifiedChar, "alt+b"},
+      {"\033f", Key::kModifiedChar, "alt+f"},
+      {"\033d", Key::kModifiedChar, "alt+d"},
+      {"\033y", Key::kModifiedChar, "alt+y"},
+      {"\0331", Key::kModifiedChar, "alt+1"},
+      {"\x1b ", Key::kModifiedChar, "alt+space"},
+      {"\x1b\x1d", Key::kCtrlRightBracket, "ctrl+alt+]"},
+      {"\x1b\x1f", Key::kCtrlMinus, "ctrl+alt+-"},
+      {"\033B", Key::kModifiedChar, "shift+alt+b"},
+      {"\x1b\x7f", Key::kBackspace, "alt+backspace"},
+      {"\x1b[47;3u", Key::kModifiedChar, "alt+/"},
+      {"\x1b[27;3;47~", Key::kModifiedChar, "alt+/"},
+      {"\x1b[99;7u", Key::kModifiedChar, "ctrl+alt+c"},
+      {"\x1b[27;7;99~", Key::kModifiedChar, "ctrl+alt+c"},
+  };
+  for (const LegacyCase& item : cases) {
+    CAPTURE(item.bytes);
+    TerminalInputParser parser;
+    const auto events = parser.Feed(item.bytes);
+    REQUIRE(events.size() == 1);
+    CHECK(events[0].key == item.expected_key);
+    CHECK(CanonicalKeyId(events[0]) == item.expected_id);
+  }
+
+  // Rapid Esc followed by Ctrl+D or a slash command must preserve Esc rather
+  // than folding into ctrl+alt+d or alt+/.
+  {
+    TerminalInputParser parser;
+    CHECK(Keys(parser.Feed("\x1b\x04")) ==
+          std::vector<Key>{Key::kEscape, Key::kCtrlD});
+
+    const auto esc_cmd = parser.Feed("\x1b/settings\r");
+    REQUIRE(esc_cmd.size() == 3);
+    CHECK(esc_cmd[0].key == Key::kEscape);
+    CHECK(esc_cmd[1].key == Key::kText);
+    CHECK(esc_cmd[1].text == "/settings");
+    CHECK(esc_cmd[2].key == Key::kEnter);
+  }
+}
+
+TEST_CASE(
+    "TerminalInput: Kitty alternate keys, shifted symbols, and keypad PUA") {
+  TerminalInputParser parser;
+
+  // Non-Latin layout falls back to base_layout_key (Cyrillic Ctrl+c -> ctrl+c).
+  const auto cyr_c = parser.Feed("\x1b[1089::99;5u");
+  REQUIRE(cyr_c.size() == 1);
+  CHECK(cyr_c[0].key == Key::kCtrlC);
+  CHECK(CanonicalKeyId(cyr_c[0]) == "ctrl+c");
+
+  // Cyrillic Ctrl+Shift+c repeat -> shift+ctrl+c (distinct from kCtrlC).
+  const auto cyr_shift_c = parser.Feed("\x1b[1089:1057:99;6:2u");
+  REQUIRE(cyr_shift_c.size() == 1);
+  CHECK(cyr_shift_c[0].key == Key::kModifiedChar);
+  CHECK(CanonicalKeyId(cyr_shift_c[0]) == "shift+ctrl+c");
+
+  // Recognized Latin/symbol keys ignore base_layout_key (Dvorak safety).
+  const auto dvorak_k = parser.Feed("\x1b[107::118;5u");
+  REQUIRE(dvorak_k.size() == 1);
+  CHECK(dvorak_k[0].key == Key::kCtrlK);
+  CHECK(CanonicalKeyId(dvorak_k[0]) == "ctrl+k");
+
+  const auto dvorak_slash = parser.Feed("\x1b[47::91;5u");
+  REQUIRE(dvorak_slash.size() == 1);
+  CHECK(dvorak_slash[0].key == Key::kModifiedChar);
+  CHECK(CanonicalKeyId(dvorak_slash[0]) == "ctrl+/");
+
+  // Logical shifted symbols (e.g. '+' reported as Shift + '=').
+  const auto plus = parser.Feed("\x1b[61:43;2u");
+  REQUIRE(plus.size() == 1);
+  CHECK(plus[0].key == Key::kText);
+  CHECK(plus[0].text == "+");
+  CHECK_FALSE(plus[0].shift);
+  CHECK(CanonicalKeyId(plus[0]) == "+");
+
+  const auto ctrl_plus = parser.Feed("\x1b[61:43;6u");
+  REQUIRE(ctrl_plus.size() == 1);
+  CHECK(ctrl_plus[0].key == Key::kModifiedChar);
+  CHECK(ctrl_plus[0].text == "+");
+  CHECK(ctrl_plus[0].ctrl);
+  CHECK_FALSE(ctrl_plus[0].shift);
+  CHECK(CanonicalKeyId(ctrl_plus[0]) == "ctrl++");
+  CHECK(NormalizeKeyId("Control++") == "ctrl++");
+  CHECK(NormalizeKeyId("+") == "+");
+
+  const auto mok_ctrl_plus = parser.Feed("\x1b[27;6;43~");
+  REQUIRE(mok_ctrl_plus.size() == 1);
+  CHECK(CanonicalKeyId(mok_ctrl_plus[0]) == "ctrl++");
+
+  // Keypad functional PUA normalization.
+  const auto kp_0 = parser.Feed("\x1b[57399u");
+  REQUIRE(kp_0.size() == 1);
+  CHECK(kp_0[0].key == Key::kText);
+  CHECK(kp_0[0].text == "0");
+
+  const auto kp_enter_shift = parser.Feed("\x1b[57414;2u");
+  REQUIRE(kp_enter_shift.size() == 1);
+  CHECK(kp_enter_shift[0].key == Key::kNewline);
+
+  const auto kp_left = parser.Feed("\x1b[57417;5u");
+  REQUIRE(kp_left.size() == 1);
+  CHECK(kp_left[0].key == Key::kLeft);
+  CHECK(kp_left[0].ctrl);
+  CHECK(CanonicalKeyId(kp_left[0]) == "ctrl+left");
+
+  // Unmapped Kitty functional PUA (F13-F35, modifier keys) are ignored.
+  CHECK(parser.Feed("\x1b[57376u").empty());
+  CHECK(parser.Feed("\x1b[57441u").empty());
+}
+
+TEST_CASE(
+    "TerminalInput: mixed sequences are invariant across every split with "
+    "hold_trailing_esc") {
+  const std::string stream =
+      "\x1b[?7u"
+      "\x1b"
+      "b"
+      "\x1b[107;9u"
+      "\x1b[13;2:3u"
+      "\x1b[1;6A"
+      "\x1b[[A"
+      "\x1b\x1d"
+      "ok";
+
+  using FullProjection = std::vector<std::tuple<Key, std::string, std::string>>;
+  auto project = [](const std::vector<InputEvent>& evs) {
+    FullProjection out;
+    for (const InputEvent& ev : evs) {
+      if (ev.key == Key::kText && !out.empty() &&
+          std::get<0>(out.back()) == Key::kText) {
+        std::get<1>(out.back()) += ev.text;
+        std::get<2>(out.back()) = CanonicalKeyId(
+            InputEvent{.key = Key::kText, .text = std::get<1>(out.back())});
+        continue;
+      }
+      out.emplace_back(ev.key, ev.text, CanonicalKeyId(ev));
+    }
+    return out;
+  };
+
+  const FullProjection expected{
+      {Key::kTerminalKeyboardProtocol, "\x1b[?7u", ""},
+      {Key::kModifiedChar, "b", "alt+b"},
+      {Key::kModifiedChar, "k", "super+k"},
+      {Key::kUp, "", "shift+ctrl+up"},
+      {Key::kF1, "", "f1"},
+      {Key::kCtrlRightBracket, "", "ctrl+alt+]"},
+      {Key::kText, "ok", ""},
+  };
+
+  {
+    TerminalInputParser oneshot;
+    CHECK(project(oneshot.Feed(stream, /*hold_trailing_esc=*/true)) ==
+          expected);
+  }
+  for (std::size_t chunk = 1; chunk <= stream.size(); ++chunk) {
+    TerminalInputParser parser;
+    std::vector<InputEvent> events;
+    for (std::size_t off = 0; off < stream.size(); off += chunk) {
+      const std::size_t len = std::min(chunk, stream.size() - off);
+      for (InputEvent& ev :
+           parser.Feed(std::string_view{stream}.substr(off, len),
+                       /*hold_trailing_esc=*/true)) {
+        events.push_back(std::move(ev));
+      }
+    }
+    for (InputEvent& ev : parser.FlushPendingEscape()) {
+      events.push_back(std::move(ev));
+    }
+    CAPTURE(chunk);
+    CHECK(project(events) == expected);
+  }
+  for (std::size_t split = 1; split < stream.size(); ++split) {
+    TerminalInputParser parser;
+    std::vector<InputEvent> events;
+    for (InputEvent& ev : parser.Feed(std::string_view{stream}.substr(0, split),
+                                      /*hold_trailing_esc=*/true)) {
+      events.push_back(std::move(ev));
+    }
+    for (InputEvent& ev : parser.Feed(std::string_view{stream}.substr(split),
+                                      /*hold_trailing_esc=*/true)) {
+      events.push_back(std::move(ev));
+    }
+    for (InputEvent& ev : parser.FlushPendingEscape()) {
+      events.push_back(std::move(ev));
+    }
+    CAPTURE(split);
+    CHECK(project(events) == expected);
   }
 }

@@ -414,3 +414,100 @@ TEST_CASE(
   CHECK(screen[1].find("\x1b_G") != std::string::npos);
   CHECK(screen[1].find("[right-overlay]") != std::string::npos);
 }
+
+TEST_CASE(
+    "DifferentialRenderer: Kitty keyboard protocol negotiation and teardown") {
+  SUBCASE("fullscreen Start/Suspend/Resume/Finish with Kitty protocol reply") {
+    std::vector<std::string> writes;
+    DifferentialRenderer renderer(
+        -1, TuiMode::kFullscreen,
+        [&writes](std::string_view chunk) { writes.emplace_back(chunk); });
+
+    renderer.Start();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0].find("\x1b[>7u\x1b[?u") != std::string::npos);
+    CHECK(writes[0].find("\x1b[c") != std::string::npos);
+    CHECK_FALSE(renderer.kitty_keyboard_active());
+    CHECK_FALSE(renderer.modify_other_keys_active());
+
+    writes.clear();
+    renderer.OnKittyKeyboardProtocolReply(7);
+    CHECK(renderer.kitty_keyboard_active());
+    CHECK_FALSE(renderer.modify_other_keys_active());
+    CHECK(writes.empty());
+
+    // Subsequent DA1 sentinel must not enable modifyOtherKeys once Kitty won.
+    renderer.OnDeviceAttributesReply();
+    CHECK(renderer.kitty_keyboard_active());
+    CHECK_FALSE(renderer.modify_other_keys_active());
+    CHECK(writes.empty());
+
+    renderer.Suspend();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0].find("\x1b[<u") != std::string::npos);
+    CHECK(writes[0].find("\x1b[>4;0m") == std::string::npos);
+    CHECK_FALSE(renderer.kitty_keyboard_active());
+
+    writes.clear();
+    renderer.Resume();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0].find("\x1b[>7u\x1b[?u") != std::string::npos);
+    CHECK(writes[0].find("\x1b[c") != std::string::npos);
+
+    writes.clear();
+    renderer.Finish();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0].find("\x1b[<u") != std::string::npos);
+  }
+
+  SUBCASE("regular mode DA1 fallback enables and tears down modifyOtherKeys") {
+    std::vector<std::string> writes;
+    DifferentialRenderer renderer(
+        -1, TuiMode::kRegular,
+        [&writes](std::string_view chunk) { writes.emplace_back(chunk); });
+
+    renderer.Start();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0].find("\x1b[>7u\x1b[?u") != std::string::npos);
+    CHECK(writes[0].find("\x1b[c") != std::string::npos);
+
+    // DA1 arrives without Kitty reply -> enables modifyOtherKeys fallback.
+    writes.clear();
+    renderer.OnDeviceAttributesReply();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0] == "\x1b[>4;2m");
+    CHECK(renderer.modify_other_keys_active());
+    CHECK_FALSE(renderer.kitty_keyboard_active());
+
+    // Late non-zero Kitty reply disables modifyOtherKeys and activates Kitty.
+    writes.clear();
+    renderer.OnKittyKeyboardProtocolReply(7);
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0] == "\x1b[>4;0m");
+    CHECK_FALSE(renderer.modify_other_keys_active());
+    CHECK(renderer.kitty_keyboard_active());
+
+    // Suspend pops Kitty protocol in regular mode too.
+    writes.clear();
+    renderer.Suspend();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0].find("\x1b[<u") != std::string::npos);
+
+    // Zero Kitty flags also enables modifyOtherKeys fallback and Finish cleans
+    // both up.
+    writes.clear();
+    renderer.Resume();
+    writes.clear();
+    renderer.OnKittyKeyboardProtocolReply(0);
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0] == "\x1b[>4;2m");
+    CHECK(renderer.modify_other_keys_active());
+
+    writes.clear();
+    renderer.Finish();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0].find("\x1b[<u") != std::string::npos);
+    CHECK(writes[0].find("\x1b[>4;0m") != std::string::npos);
+    CHECK_FALSE(renderer.modify_other_keys_active());
+  }
+}
