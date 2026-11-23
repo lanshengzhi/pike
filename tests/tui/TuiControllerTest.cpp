@@ -1490,3 +1490,621 @@ TEST_CASE(
     ctrl.Stop();
   }
 }
+
+TEST_CASE(
+    "TranscriptView: live streaming reasoning, text, pending tools, and user "
+    "bash tail") {
+  const pike::tui::Theme theme = pike::tui::Theme::Dark(/*true_color=*/true);
+  const std::string thinking_fg =
+      theme.FgSgr(pike::tui::ThemeToken::kThinkingText);
+  const std::string pending_bg =
+      theme.BgSgr(pike::tui::ThemeToken::kToolPendingBg);
+  const std::string bash_fg = theme.FgSgr(pike::tui::ThemeToken::kBashMode);
+  const std::string dim_fg = theme.FgSgr(pike::tui::ThemeToken::kDim);
+  REQUIRE(!thinking_fg.empty());
+  REQUIRE(!pending_bg.empty());
+  REQUIRE(!bash_fg.empty());
+
+  pike::session::ReadModelBase base;
+  base.records.push_back(pike::session::ReadRecord{
+      .id = "u1",
+      .record =
+          pike::session::ConversationRecord{
+              pike::session::UserPromptRecord{.text = "hello"}},
+  });
+  base.lineage = {"u1"};
+
+  pike::tui::TranscriptView view;
+  pike::tui::TranscriptRenderOptions opts;
+  opts.output_pad = 1;
+  opts.hide_thinking = false;
+
+  // Prime committed-record cache.
+  (void)view.Render(base, 72, theme, opts);
+  const std::uint64_t cached_misses = view.cache_misses();
+
+  std::string bash_out;
+  for (int i = 1; i <= 25; ++i) {
+    bash_out += "bash-line-" + std::to_string(i) + "\n";
+  }
+  pike::tui::LiveUserBashState live_bash{
+      .active = true,
+      .command = "seq 1 25",
+      .exclude_from_context = false,
+      .output = bash_out,
+      .spinner_frame = "⠙",
+      .cancel_key = "esc",
+  };
+  opts.live_user_bash = &live_bash;
+
+  base.status = pike::session::SessionStatus::kRunning;
+  base.prompt = "hello";
+  base.streaming_reasoning = "ponder *deeply*";
+  base.streaming_text = "answer **soon**";
+  base.active_tools = {pike::session::ActiveToolExecution{
+      .tool_call_id = "tc_live",
+      .tool_name = "bash",
+      .arguments_json = R"({"command":"echo hi"})",
+      .running = true,
+      .stdout_tail = "live-stdout\n",
+      .stderr_tail = "live-stderr\n",
+  }};
+
+  const std::vector<std::string> lines = view.Render(base, 72, theme, opts);
+  CHECK(view.cache_misses() == cached_misses);
+
+  const std::string joined = JoinTranscriptLines(lines);
+  const std::string plain = pike::tui::StripAnsi(joined);
+  CHECK(joined.find("streaming> ") == std::string::npos);
+  CHECK(joined.find("thinking> ") == std::string::npos);
+  CHECK(joined.find("run> ") == std::string::npos);
+  CHECK(plain.find("tool bash") == std::string::npos);
+
+  CHECK(plain.find(" ponder deeply") != std::string::npos);
+  CHECK(joined.find(thinking_fg) != std::string::npos);
+  CHECK(joined.find("\x1b[3m") != std::string::npos);
+  CHECK(plain.find(" answer soon") != std::string::npos);
+
+  CHECK(joined.find(pending_bg) != std::string::npos);
+  CHECK(plain.find("$ echo hi") != std::string::npos);
+  CHECK(plain.find("live-stdout") != std::string::npos);
+  CHECK(plain.find("live-stderr") != std::string::npos);
+
+  CHECK(joined.find(bash_fg) != std::string::npos);
+  CHECK(plain.find("$ seq 1 25") != std::string::npos);
+  CHECK(plain.find("bash-line-5\n") == std::string::npos);
+  CHECK(plain.find("bash-line-6\n") != std::string::npos);
+  CHECK(plain.find("bash-line-25") != std::string::npos);
+  CHECK(plain.find("⠙ Running... (esc to cancel)") != std::string::npos);
+
+  // `!!` live user bash uses kDim border and hide_thinking suppresses live
+  // reasoning. Changing hide_thinking invalidates the committed CacheKey once,
+  // then further live updates preserve it.
+  live_bash.exclude_from_context = true;
+  opts.hide_thinking = true;
+  const std::vector<std::string> hidden_lines =
+      view.Render(base, 72, theme, opts);
+  CHECK(view.cache_misses() == cached_misses + 1);
+  live_bash.output += "extra-line\n";
+  (void)view.Render(base, 72, theme, opts);
+  CHECK(view.cache_misses() == cached_misses + 1);
+  const std::string hidden_joined = JoinTranscriptLines(hidden_lines);
+  const std::string hidden_plain = pike::tui::StripAnsi(hidden_joined);
+  CHECK(hidden_plain.find("ponder deeply") == std::string::npos);
+  CHECK(hidden_joined.find(dim_fg) != std::string::npos);
+}
+
+TEST_CASE(
+    "TuiController: live ! and !! bash streaming via UserBashOutputDelta") {
+  using namespace std::chrono_literals;
+
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  const std::string script_path = dir.Path() + "/live_bash.sh";
+  REQUIRE(WriteFile(script_path, "printf 'live-bash-out\\n'\nsleep 1\n"));
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
+
+  TuiOptions opts;
+  opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "dark";
+
+  auto runtime = FrontendRuntime::Open(opts.runtime);
+  REQUIRE(runtime.has_value());
+  if (!runtime.has_value()) {
+    return;
+  }
+
+  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                [](std::string_view) {});
+  renderer.SetSize(100, 26);
+  FakeTerminalHost host;
+  TuiController ctrl{**runtime, renderer, host, opts};
+  ctrl.Start();
+
+  const pike::tui::Theme dark = pike::tui::Theme::Dark(/*true_color=*/true);
+  const std::string bash_fg = dark.FgSgr(pike::tui::ThemeToken::kBashMode);
+  const std::string dim_fg = dark.FgSgr(pike::tui::ThemeToken::kDim);
+
+  TypeText(ctrl, "!sh " + script_path);
+  PressKey(ctrl, Key::kEnter);
+
+  const auto deadline = pike::EventLoop::Now() + 2s;
+  std::string live_plain;
+  while (pike::EventLoop::Now() < deadline) {
+    live_plain =
+        pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
+    if (live_plain.find("live-bash-out") != std::string::npos &&
+        live_plain.find("Running... (esc to cancel)") != std::string::npos) {
+      break;
+    }
+    const pike::OpId tick = (*runtime)->Loop().CreateOp();
+    (void)(*runtime)->Loop().ScheduleTimerAfter(
+        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+    (void)(*runtime)->Loop().RunUntil(tick, deadline);
+  }
+  CHECK(live_plain.find("$ sh " + script_path) != std::string::npos);
+  CHECK(live_plain.find("live-bash-out") != std::string::npos);
+  CHECK(live_plain.find("Running... (esc to cancel)") != std::string::npos);
+  CHECK(JoinTranscriptLines(renderer.last_screen()).find(bash_fg) !=
+        std::string::npos);
+
+  // Abort and verify transition to committed UserBashRecord.
+  PressKey(ctrl, Key::kEscape);
+  while (ctrl.State().records.empty() && pike::EventLoop::Now() < deadline) {
+    const pike::OpId tick = (*runtime)->Loop().CreateOp();
+    (void)(*runtime)->Loop().ScheduleTimerAfter(
+        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+    (void)(*runtime)->Loop().RunUntil(tick, deadline);
+  }
+  REQUIRE(ctrl.State().records.size() == 1);
+  const std::string after_abort =
+      pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
+  CHECK(after_abort.find("Running... (esc to cancel)") == std::string::npos);
+  CHECK(after_abort.find("(cancelled)") != std::string::npos);
+
+  // `!!` command renders with dim border while live.
+  TypeText(ctrl, "!!sh " + script_path);
+  PressKey(ctrl, Key::kEnter);
+  std::string bang2_raw;
+  std::string bang2_plain;
+  while (pike::EventLoop::Now() < deadline) {
+    bang2_raw = JoinTranscriptLines(renderer.last_screen());
+    bang2_plain = pike::tui::StripAnsi(bang2_raw);
+    if (bang2_plain.find("live-bash-out") != std::string::npos &&
+        bang2_plain.find("Running... (esc to cancel)") != std::string::npos) {
+      break;
+    }
+    const pike::OpId tick = (*runtime)->Loop().CreateOp();
+    (void)(*runtime)->Loop().ScheduleTimerAfter(
+        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+    (void)(*runtime)->Loop().RunUntil(tick, deadline);
+  }
+  CHECK(bang2_plain.find("Running... (esc to cancel)") != std::string::npos);
+  CHECK(bang2_raw.find(dim_fg) != std::string::npos);
+
+  PressKey(ctrl, Key::kEscape);
+  ctrl.Stop();
+}
+
+TEST_CASE(
+    "TuiController: double-bordered editor, scroll indicators, editorPaddingX, "
+    "border tokens, and embedded spinner") {
+  using namespace std::chrono_literals;
+
+  SUBCASE(
+      "double borders, paddingX, border tokens, scroll indicators, and "
+      "spinner") {
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
+    const std::string agent_dir = dir.Path() + "/agent";
+    std::filesystem::create_directories(agent_dir);
+    REQUIRE(
+        WriteFile(agent_dir + "/settings.json",
+                  R"({"editorPaddingX": 2, "defaultThinkingLevel": "high"})"));
+
+    const std::string sse_dir = dir.Path() + "/sse";
+    std::filesystem::create_directories(sse_dir);
+    const std::string turn0 =
+        "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+        "\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n";
+    const std::string turn1 =
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+        "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
+        "\"function\":{\"name\":\"bash\","
+        "\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}]},"
+        "\"finish_reason\":null}]}\n\n"
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
+        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+        "\"tool_calls\"}]}\n\n"
+        "data: [DONE]\n\n";
+    REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+    REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn1));
+
+    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kTwoModelCatalogJson}};
+    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+    ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+    ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+    ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+    ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
+
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+    if (!runtime.has_value()) {
+      return;
+    }
+
+    std::string rendered_stream;
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [&rendered_stream](std::string_view chunk) {
+                                    rendered_stream += chunk;
+                                  });
+    renderer.SetSize(80, 24);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.Start();
+
+    const pike::tui::Theme dark = pike::tui::Theme::Dark(/*true_color=*/true);
+    const std::string high_fg =
+        dark.FgSgr(pike::tui::ThemeToken::kThinkingHigh);
+    const std::string bash_fg = dark.FgSgr(pike::tui::ThemeToken::kBashMode);
+
+    // Double borders with thinkingHigh color, editorPaddingX=2, no "> " gutter.
+    TypeText(ctrl, "hello");
+    const std::string screen_hello =
+        JoinTranscriptLines(renderer.last_screen());
+    const std::string plain_hello = pike::tui::StripAnsi(screen_hello);
+    CHECK(screen_hello.find(high_fg) != std::string::npos);
+    CHECK(plain_hello.find("> hello") == std::string::npos);
+    CHECK(plain_hello.find("\n  hello") != std::string::npos);
+    int border_rows = 0;
+    for (const std::string& row : renderer.last_screen()) {
+      const std::string p = pike::tui::StripAnsi(row);
+      if (p.find("──────────") != std::string::npos) {
+        ++border_rows;
+      }
+    }
+    CHECK(border_rows >= 2);
+
+    // Leading '!' switches border token to kBashMode and omits "! " gutter.
+    PressKey(ctrl, Key::kCtrlC);
+    TypeText(ctrl, "!ls");
+    const std::string screen_bash = JoinTranscriptLines(renderer.last_screen());
+    CHECK(screen_bash.find(bash_fg) != std::string::npos);
+    CHECK(pike::tui::StripAnsi(screen_bash).find("\n  !ls") !=
+          std::string::npos);
+
+    // Scroll indicators `↑ N more` and `↓ N more` when content exceeds cap (7).
+    PressKey(ctrl, Key::kCtrlC);
+    for (int i = 1; i <= 12; ++i) {
+      if (i > 1) {
+        PressKey(ctrl, Key::kEnter, /*shift_mod=*/true);
+      }
+      TypeText(ctrl, "l" + std::to_string(i));
+    }
+    const std::string scrolled_bottom =
+        pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
+    CHECK(scrolled_bottom.find("↑ 5 more") != std::string::npos);
+
+    for (int i = 0; i < 11; ++i) {
+      PressKey(ctrl, Key::kUp);
+    }
+    const std::string scrolled_top =
+        pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
+    CHECK(scrolled_top.find("↓ 5 more") != std::string::npos);
+
+    // Compacting embedded spinner (from /compact after turn 0).
+    PressKey(ctrl, Key::kCtrlC);
+    TypeText(ctrl, "first");
+    PressKey(ctrl, Key::kEnter);
+    REQUIRE(ctrl.State().status == pike::session::SessionStatus::kIdle);
+    rendered_stream.clear();
+    TypeText(ctrl, "/compact");
+    PressKey(ctrl, Key::kEnter);
+    CHECK(pike::tui::StripAnsi(rendered_stream).find("Compacting context...") !=
+          std::string::npos);
+
+    // Running embedded spinner advances Braille frames on 80ms EventLoop timer.
+    TypeText(ctrl, "slow run");
+    PressKey(ctrl, Key::kEnter);
+    REQUIRE(ctrl.State().status == pike::session::SessionStatus::kRunning);
+    const std::string initial_running =
+        pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
+    CHECK(initial_running.find("⠋ Working...") != std::string::npos);
+
+    const auto deadline = pike::EventLoop::Now() + 1s;
+    const pike::OpId wait_tick = (*runtime)->Loop().CreateOp();
+    (void)(*runtime)->Loop().ScheduleTimerAfter(190ms, [&runtime, wait_tick]() {
+      (*runtime)->Loop().Complete(wait_tick);
+    });
+    (void)(*runtime)->Loop().RunUntil(wait_tick, deadline);
+    const std::string after_ticks =
+        pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
+    CHECK((after_ticks.find("⠙ Working...") != std::string::npos ||
+           after_ticks.find("⠹ Working...") != std::string::npos ||
+           after_ticks.find("⠸ Working...") != std::string::npos));
+
+    PressKey(ctrl, Key::kEscape);
+    while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
+           pike::EventLoop::Now() < deadline) {
+      const pike::OpId tick = (*runtime)->Loop().CreateOp();
+      (void)(*runtime)->Loop().ScheduleTimerAfter(
+          10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+      (void)(*runtime)->Loop().RunUntil(tick, deadline);
+    }
+    ctrl.Stop();
+  }
+
+  SUBCASE(
+      "retry scheduled embeds warning spinner and countdown in top border") {
+    TempDir dir;
+    REQUIRE(!dir.Path().empty());
+
+    ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+    ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+    ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+    ScopedEnv env_err{"PIKE_MOCK_ERROR",
+                      std::string{"RateLimited:transient rate limit"}};
+    ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"2"}};
+    ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+    ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+    ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
+
+    TuiOptions opts;
+    opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tui_mode = "fullscreen";
+    opts.use_theme = "dark";
+
+    auto runtime = FrontendRuntime::Open(opts.runtime);
+    REQUIRE(runtime.has_value());
+    if (!runtime.has_value()) {
+      return;
+    }
+
+    DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                  [](std::string_view) {});
+    renderer.SetSize(100, 24);
+    FakeTerminalHost host;
+    TuiController ctrl{**runtime, renderer, host, opts};
+    ctrl.Start();
+
+    TypeText(ctrl, "trigger retry");
+    PressKey(ctrl, Key::kEnter);
+    REQUIRE(ctrl.State().recovery.phase ==
+            pike::session::RecoveryPhase::kRetryScheduled);
+
+    const pike::tui::Theme dark = pike::tui::Theme::Dark(/*true_color=*/true);
+    const std::string raw = JoinTranscriptLines(renderer.last_screen());
+    const std::string plain = pike::tui::StripAnsi(raw);
+    CHECK(raw.find(dark.FgSgr(pike::tui::ThemeToken::kWarning)) !=
+          std::string::npos);
+    CHECK(plain.find("Retrying (1/2) in ") != std::string::npos);
+    CHECK(plain.find("(esc to cancel)") != std::string::npos);
+
+    PressKey(ctrl, Key::kEscape);
+    ctrl.Stop();
+  }
+}
+
+TEST_CASE("TuiController: Pi queued messages display format") {
+  using namespace std::chrono_literals;
+
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  const std::string sse_dir = dir.Path() + "/sse";
+  std::filesystem::create_directories(sse_dir);
+  const std::string turn0 =
+      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
+      "\"function\":{\"name\":\"bash\","
+      "\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}]},"
+      "\"finish_reason\":null}]}\n\n"
+      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+      "\"tool_calls\"}]}\n\n"
+      "data: [DONE]\n\n";
+  REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+
+  TuiOptions opts;
+  opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "dark";
+
+  auto runtime = FrontendRuntime::Open(opts.runtime);
+  REQUIRE(runtime.has_value());
+  if (!runtime.has_value()) {
+    return;
+  }
+
+  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                [](std::string_view) {});
+  renderer.SetSize(100, 24);
+  FakeTerminalHost host;
+  TuiController ctrl{**runtime, renderer, host, opts};
+  ctrl.Start();
+
+  TypeText(ctrl, "start work");
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.State().status == pike::session::SessionStatus::kRunning);
+
+  TypeText(ctrl, "steer-msg");
+  PressKey(ctrl, Key::kEnter);
+  TypeText(ctrl, "follow-msg");
+  PressKey(ctrl, Key::kEnter, /*shift_mod=*/false, /*ctrl_mod=*/false,
+           /*alt_mod=*/true);
+
+  const std::string plain =
+      pike::tui::StripAnsi(JoinTranscriptLines(renderer.last_screen()));
+  CHECK(plain.find(" Steering: steer-msg") != std::string::npos);
+  CHECK(plain.find(" Follow-up: follow-msg") != std::string::npos);
+  CHECK(plain.find(" ↳ Alt+Up to edit all queued messages") !=
+        std::string::npos);
+  CHECK(plain.find("[steer]") == std::string::npos);
+  CHECK(plain.find("[follow-up]") == std::string::npos);
+  CHECK(plain.find("(Alt+Up restore)") == std::string::npos);
+
+  PressKey(ctrl, Key::kEscape);
+  const auto deadline = pike::EventLoop::Now() + 2s;
+  while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
+         pike::EventLoop::Now() < deadline) {
+    const pike::OpId tick = (*runtime)->Loop().CreateOp();
+    (void)(*runtime)->Loop().ScheduleTimerAfter(
+        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+    (void)(*runtime)->Loop().RunUntil(tick, deadline);
+  }
+  ctrl.Stop();
+}
+
+TEST_CASE(
+    "TuiController: two-line aligned Pi footer with git branch, stats, cache "
+    "hit rate, cost, context coloring, and provider fallback") {
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  const std::string repo = dir.Path() + "/repo";
+  std::filesystem::create_directories(repo + "/.git");
+  REQUIRE(WriteFile(repo + "/.git/HEAD", "ref: refs/heads/feat/footer\n"));
+
+  const std::string sse_dir = dir.Path() + "/sse";
+  std::filesystem::create_directories(sse_dir);
+  const std::string turn0 =
+      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"content\":\"warn\"},\"finish_reason\":\"stop\"}],"
+      "\"usage\":{\"prompt_tokens\":149000,\"completion_tokens\":1000,"
+      "\"total_tokens\":150000,"
+      "\"prompt_tokens_details\":{\"cached_tokens\":120000,"
+      "\"cache_write_tokens\":10000},\"cost\":0.123}}\n\n"
+      "data: [DONE]\n\n";
+  const std::string turn1 =
+      "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"content\":\"crit\"},\"finish_reason\":\"stop\"}],"
+      "\"usage\":{\"prompt_tokens\":188000,\"completion_tokens\":2000,"
+      "\"total_tokens\":190000,"
+      "\"prompt_tokens_details\":{\"cached_tokens\":150000,"
+      "\"cache_write_tokens\":0},\"cost\":0.050}}\n\n"
+      "data: [DONE]\n\n";
+  REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+  REQUIRE(WriteFile(sse_dir + "/turn-1.sse", turn1));
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kTwoModelCatalogJson}};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", repo};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
+
+  TuiOptions opts;
+  opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+  opts.runtime.model_pattern = "claude-sonnet-4-5:high";
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "dark";
+
+  auto runtime = FrontendRuntime::Open(opts.runtime);
+  REQUIRE(runtime.has_value());
+  if (!runtime.has_value()) {
+    return;
+  }
+
+  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                [](std::string_view) {});
+  renderer.SetSize(120, 24);
+  FakeTerminalHost host;
+  TuiController ctrl{**runtime, renderer, host, opts};
+  ctrl.Start();
+
+  TypeText(ctrl, "/name demo-session");
+  PressKey(ctrl, Key::kEnter);
+
+  const pike::tui::Theme dark = pike::tui::Theme::Dark(/*true_color=*/true);
+  const std::string dim_fg = dark.FgSgr(pike::tui::ThemeToken::kDim);
+  const std::string warn_fg = dark.FgSgr(pike::tui::ThemeToken::kWarning);
+  const std::string err_fg = dark.FgSgr(pike::tui::ThemeToken::kError);
+
+  {
+    const auto& screen = renderer.last_screen();
+    REQUIRE(screen.size() >= 2);
+    const std::string l1 = pike::tui::StripAnsi(screen[screen.size() - 2]);
+    const std::string l2_raw = screen[screen.size() - 1];
+    const std::string l2 = pike::tui::StripAnsi(l2_raw);
+    CHECK(l1.find("(feat/footer) • demo-session") != std::string::npos);
+    CHECK(l2.find("?/200k (auto)") != std::string::npos);
+    CHECK(l2.find("(anthropic) claude-sonnet-4-5 • high") != std::string::npos);
+    CHECK(pike::tui::VisibleWidth(l2_raw) == 120);
+  }
+
+  TypeText(ctrl, "turn0");
+  PressKey(ctrl, Key::kEnter);
+  {
+    const auto& screen = renderer.last_screen();
+    REQUIRE(screen.size() >= 2);
+    const std::string l2_raw = screen[screen.size() - 1];
+    const std::string l2 = pike::tui::StripAnsi(l2_raw);
+    CHECK(l2.find("↑19k") != std::string::npos);
+    CHECK(l2.find("↓1.0k") != std::string::npos);
+    CHECK(l2.find("R120k") != std::string::npos);
+    CHECK(l2.find("W10k") != std::string::npos);
+    CHECK(l2.find("CH80.5%") != std::string::npos);
+    CHECK(l2.find("$0.123") != std::string::npos);
+    CHECK(l2.find("75.0%/200k (auto)") != std::string::npos);
+    CHECK(l2_raw.find(warn_fg + "75.0%/200k (auto)") != std::string::npos);
+    CHECK(l2_raw.find(dim_fg + "(anthropic) claude-sonnet-4-5") !=
+          std::string::npos);
+  }
+
+  TypeText(ctrl, "turn1");
+  PressKey(ctrl, Key::kEnter);
+  {
+    const auto& screen = renderer.last_screen();
+    REQUIRE(screen.size() >= 2);
+    const std::string l2_raw = screen[screen.size() - 1];
+    const std::string l2 = pike::tui::StripAnsi(l2_raw);
+    CHECK(l2.find("95.0%/200k (auto)") != std::string::npos);
+    CHECK(l2_raw.find(err_fg + "95.0%/200k (auto)") != std::string::npos);
+  }
+
+  ctrl.HandleResize(88, 24);
+  {
+    const auto& screen = renderer.last_screen();
+    REQUIRE(screen.size() >= 2);
+    const std::string l2 = pike::tui::StripAnsi(screen[screen.size() - 1]);
+    CHECK(l2.find("(anthropic)") == std::string::npos);
+    CHECK(l2.find("claude-sonnet-4-5 • high") != std::string::npos);
+    CHECK(pike::tui::VisibleWidth(screen[screen.size() - 1]) <= 88);
+  }
+
+  ctrl.Stop();
+}

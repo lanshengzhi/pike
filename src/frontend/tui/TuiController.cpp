@@ -142,6 +142,7 @@ TuiController::TuiController(pike::frontend::FrontendRuntime& runtime,
 }
 
 TuiController::~TuiController() {
+  OnLiveStateStop();
   *alive_ = false;
   active_model_refresh_op_.Cancel();
 }
@@ -155,6 +156,7 @@ void TuiController::Start() {
   history_.SeedFromRecords(base_);
   ResetHistoryCursor(history_cursor_, history_);
   ApplySettingsAndResources(/*is_reload=*/false);
+  OnLiveStateStart();
   renderer_.Start();
   input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
 
@@ -178,6 +180,7 @@ void TuiController::Start() {
 
 void TuiController::Stop() {
   *alive_ = false;
+  OnLiveStateStop();
   pending_model_refresh_after_reload_ = false;
   active_model_refresh_op_.Cancel();
   active_model_refresh_op_ = {};
@@ -346,6 +349,7 @@ void TuiController::HandleSessionReplaced(
   if (!payload.forked_editor_text.empty()) {
     editor_.SetText(payload.forked_editor_text, kEditorEnd);
   }
+  OnLiveStateSessionChanged();
   if (payload.reason == "new") {
     status_message_ = "new session";
   } else if (payload.reason == "fork") {
@@ -363,6 +367,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
   if (const auto* base = std::get_if<pike::session::ReadModelBase>(&event)) {
     base_ = *base;
     host_.SetKeepAwake(base_.status == pike::session::SessionStatus::kRunning);
+    OnLiveStateSessionChanged();
     Render();
     return;
   }
@@ -481,6 +486,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
       },
       patch->payload);
 
+  OnLiveStateEvent(*patch);
   Render();
 }
 
