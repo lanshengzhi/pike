@@ -47,8 +47,9 @@ struct BashOutputResult {
     std::string_view input,
     std::size_t max_line_bytes = kDefaultBashMaxLineBytes);
 
-// Applies line-width capping followed by RFC 3629 UTF-8 sanitization so output
-// is always valid UTF-8 and safe for downstream JSON serialization.
+// Applies RFC 3629 UTF-8 sanitization followed by line-width capping so output
+// is always valid UTF-8, strictly bounded per line, and safe for downstream
+// JSON serialization.
 [[nodiscard]] std::string SanitizeBashText(
     std::string_view input,
     std::size_t max_line_bytes = kDefaultBashMaxLineBytes);
@@ -108,13 +109,16 @@ class BashOutputAccumulator {
   void CloseSpillFd() noexcept;
 
   [[nodiscard]] std::string BuildSpilledBody(std::optional<std::string>& path);
+  [[nodiscard]] std::size_t MemoryLineCount() const noexcept;
 
   BashOutputLimits limits_{};
   std::size_t memory_cap_bytes_{0};
   std::string stdout_memory_{};
   std::string stderr_memory_{};
-  std::size_t memory_newlines_{0};
-  bool memory_has_partial_line_{false};
+  std::size_t stdout_newlines_{0};
+  bool stdout_has_partial_line_{false};
+  std::size_t stderr_newlines_{0};
+  bool stderr_has_partial_line_{false};
 
   bool spilled_{false};
   int spill_fd_{-1};

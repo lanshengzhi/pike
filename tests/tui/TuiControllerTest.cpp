@@ -487,3 +487,94 @@ TEST_CASE(
   CHECK(host.keep_awake_calls.back() == false);
   CHECK(host.notify_turn_complete_count == 2);
 }
+
+TEST_CASE(
+    "TuiController: streaming dock sanitizes untrusted active tool args and "
+    "stdout tail") {
+  using namespace std::chrono_literals;
+
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+
+  const std::string script_path = dir.Path() + "/emit.sh";
+  REQUIRE(WriteFile(script_path,
+                    "printf '\\033[2J\\033]52;c;ZXZpbA==\\007safe-stream"
+                    "\\342\\200\\256\\n'\nsleep 1\n"));
+
+  const std::string sse_dir = dir.Path() + "/sse";
+  std::filesystem::create_directories(sse_dir);
+  // Emit a bash tool call whose arguments contain an OSC title injection and
+  // whose stdout emits CSI clear-screen + OSC 52 + BiDi override before
+  // sleeping briefly so AppendStreamingDock renders the active tool card.
+  const std::string turn0 =
+      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\","
+      "\"tool_calls\":[{\"index\":0,\"id\":\"call_s\",\"type\":\"function\","
+      "\"function\":{\"name\":\"bash\","
+      "\"arguments\":\"{\\\"command\\\":\\\"sh emit.sh # "
+      "\\\\u001b]0;arg-pwn\\\\u0007\\\"}\"}}"
+      "]},\"finish_reason\":null}]}\n\n"
+      "data: {\"id\":\"c0\",\"object\":\"chat.completion.chunk\","
+      "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
+      "\"tool_calls\"}]}\n\n"
+      "data: [DONE]\n\n";
+  REQUIRE(WriteFile(sse_dir + "/turn-0.sse", turn0));
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", std::nullopt};
+  ScopedEnv env_sse_dir{"PIKE_MOCK_SSE_DIR", sse_dir};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+
+  TuiOptions opts;
+  opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "dark";
+
+  auto runtime = FrontendRuntime::Open(opts.runtime);
+  REQUIRE(runtime.has_value());
+  if (!runtime.has_value()) {
+    return;
+  }
+
+  std::string rendered_frames;
+  DifferentialRenderer renderer(
+      -1, TuiMode::kFullscreen,
+      [&rendered_frames](std::string_view chunk) { rendered_frames += chunk; });
+  renderer.SetSize(120, 24);
+  FakeTerminalHost host;
+  TuiController ctrl{**runtime, renderer, host, opts};
+  ctrl.Start();
+
+  TypeText(ctrl, "stream sanitize");
+  PressKey(ctrl, Key::kEnter);
+
+  // Pump until the streaming tool stdout tail reaches the rendered dock.
+  const auto deadline = pike::EventLoop::Now() + 2s;
+  while (rendered_frames.find("safe-stream?") == std::string::npos &&
+         pike::EventLoop::Now() < deadline) {
+    const pike::OpId tick = (*runtime)->Loop().CreateOp();
+    (void)(*runtime)->Loop().ScheduleTimerAfter(
+        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+    (void)(*runtime)->Loop().RunUntil(tick, deadline);
+  }
+
+  CHECK(rendered_frames.find("safe-stream?") != std::string::npos);
+  CHECK(rendered_frames.find("\x1b]52;") == std::string::npos);
+  CHECK(rendered_frames.find("\x1b]0;arg-pwn") == std::string::npos);
+  CHECK(rendered_frames.find("\xE2\x80\xAE") == std::string::npos);
+
+  PressKey(ctrl, Key::kEscape);
+  const auto abort_deadline = pike::EventLoop::Now() + 2s;
+  while (ctrl.State().status == pike::session::SessionStatus::kRunning &&
+         pike::EventLoop::Now() < abort_deadline) {
+    const pike::OpId tick = (*runtime)->Loop().CreateOp();
+    (void)(*runtime)->Loop().ScheduleTimerAfter(
+        10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
+    (void)(*runtime)->Loop().RunUntil(tick, abort_deadline);
+  }
+  ctrl.Stop();
+}

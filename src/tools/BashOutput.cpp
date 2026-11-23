@@ -305,6 +305,17 @@ std::optional<SliceResult> ReadTailSlice(int fd, std::size_t total_file_bytes,
     const std::size_t nl = res.data.find('\n');
     if (nl != std::string::npos && nl + 1 < res.data.size()) {
       res.data.erase(0, nl + 1);
+    } else {
+      // Mid-line slice on a single giant line: advance past up to 3 leading
+      // UTF-8 continuation bytes so we start on a clean codepoint boundary.
+      std::size_t skip = 0;
+      while (skip < res.data.size() && skip < 3u &&
+             IsContinuationByte(static_cast<unsigned char>(res.data[skip]))) {
+        ++skip;
+      }
+      if (skip > 0 && skip < res.data.size()) {
+        res.data.erase(0, skip);
+      }
     }
   }
 
@@ -412,7 +423,7 @@ std::string CapLineLengths(std::string_view input, std::size_t max_line_bytes) {
 
 std::string SanitizeBashText(std::string_view input,
                              std::size_t max_line_bytes) {
-  return SanitizeUtf8(CapLineLengths(input, max_line_bytes));
+  return CapLineLengths(SanitizeUtf8(input), max_line_bytes);
 }
 
 std::string FormatByteSize(std::size_t bytes) {
@@ -497,6 +508,11 @@ void BashOutputAccumulator::WriteAllToSpill(std::string_view data) {
   spill_has_partial_line_ = (data.back() != '\n');
 }
 
+std::size_t BashOutputAccumulator::MemoryLineCount() const noexcept {
+  return LineCountOf(stdout_newlines_, stdout_has_partial_line_) +
+         LineCountOf(stderr_newlines_, stderr_has_partial_line_);
+}
+
 void BashOutputAccumulator::SpillToDisk() {
   // Mark the attempt before opening so a failure is not retried on every chunk.
   spilled_ = true;
@@ -507,6 +523,9 @@ void BashOutputAccumulator::SpillToDisk() {
   }
   if (!stdout_memory_.empty()) {
     WriteAllToSpill(stdout_memory_);
+    if (!stderr_memory_.empty() && stdout_memory_.back() != '\n') {
+      WriteAllToSpill("\n");
+    }
   }
   if (!stderr_memory_.empty()) {
     WriteAllToSpill(stderr_memory_);
@@ -562,18 +581,33 @@ void BashOutputAccumulator::Append(pike::ProcDriver::Stream stream,
   const std::size_t next_bytes =
       stdout_memory_.size() + stderr_memory_.size() + accepted.size();
   const std::size_t chunk_newlines = CountNewlines(accepted);
-  const std::size_t next_newlines = memory_newlines_ + chunk_newlines;
-  const bool next_partial = (accepted.back() != '\n');
-  const std::size_t next_lines = LineCountOf(next_newlines, next_partial);
+  const bool chunk_partial = (accepted.back() != '\n');
+  const std::size_t next_stdout_nl = stream == pike::ProcDriver::Stream::kStdout
+                                         ? stdout_newlines_ + chunk_newlines
+                                         : stdout_newlines_;
+  const bool next_stdout_partial = stream == pike::ProcDriver::Stream::kStdout
+                                       ? chunk_partial
+                                       : stdout_has_partial_line_;
+  const std::size_t next_stderr_nl = stream == pike::ProcDriver::Stream::kStderr
+                                         ? stderr_newlines_ + chunk_newlines
+                                         : stderr_newlines_;
+  const bool next_stderr_partial = stream == pike::ProcDriver::Stream::kStderr
+                                       ? chunk_partial
+                                       : stderr_has_partial_line_;
+  const std::size_t next_lines =
+      LineCountOf(next_stdout_nl, next_stdout_partial) +
+      LineCountOf(next_stderr_nl, next_stderr_partial);
 
   if (next_bytes <= memory_cap_bytes_ && next_lines <= limits_.max_lines) {
     if (stream == pike::ProcDriver::Stream::kStdout) {
       stdout_memory_.append(accepted.data(), accepted.size());
+      stdout_newlines_ = next_stdout_nl;
+      stdout_has_partial_line_ = next_stdout_partial;
     } else {
       stderr_memory_.append(accepted.data(), accepted.size());
+      stderr_newlines_ = next_stderr_nl;
+      stderr_has_partial_line_ = next_stderr_partial;
     }
-    memory_newlines_ = next_newlines;
-    memory_has_partial_line_ = next_partial;
     return;
   }
 
@@ -589,13 +623,16 @@ std::string BashOutputAccumulator::BuildSpilledBody(
   const std::size_t total_lines =
       spill_fd_ >= 0 && !spill_write_failed_
           ? LineCountOf(spill_newlines_, spill_has_partial_line_)
-          : LineCountOf(memory_newlines_, memory_has_partial_line_);
+          : MemoryLineCount();
 
   if (spill_fd_ < 0 || spill_write_failed_) {
     std::size_t kept_bytes = 0;
     std::size_t kept_lines = 0;
     std::string prefix = stdout_memory_;
     if (!stderr_memory_.empty()) {
+      if (!prefix.empty() && prefix.back() != '\n') {
+        prefix.push_back('\n');
+      }
       prefix += stderr_memory_;
     }
     if (!prefix.empty()) {
@@ -672,7 +709,31 @@ std::string BashOutputAccumulator::BuildSpilledBody(
       UnlinkAndCloseSpill();
       return body;
     }
-    body += SanitizeBashText(full_tail->data, limits_.max_line_bytes);
+    if (full_tail->kept_lines == 1 && limits_.max_line_bytes > 0) {
+      // Single giant line: preserve the actual trailing bytes rather than the
+      // leading prefix of the tail slice.
+      const std::string clean = SanitizeUtf8(full_tail->data);
+      const bool has_nl = !clean.empty() && clean.back() == '\n';
+      const std::string_view line =
+          has_nl ? std::string_view{clean}.substr(0, clean.size() - 1)
+                 : std::string_view{clean};
+      if (line.size() > limits_.max_line_bytes) {
+        std::size_t start = line.size() - limits_.max_line_bytes;
+        while (start < line.size() &&
+               IsContinuationByte(static_cast<unsigned char>(line[start]))) {
+          ++start;
+        }
+        body += "... [line truncated] ";
+        body.append(line.substr(start));
+        if (has_nl) {
+          body.push_back('\n');
+        }
+      } else {
+        body += clean;
+      }
+    } else {
+      body += SanitizeBashText(full_tail->data, limits_.max_line_bytes);
+    }
     body += SanitizeUtf8(std::format(
         "\n[output truncated: last {} of {} lines, {} of {}; full output saved "
         "to {}]",

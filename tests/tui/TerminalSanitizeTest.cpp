@@ -177,6 +177,11 @@ TEST_CASE("SanitizeForDisplay and FlattenForDisplay: BiDi, C1, UTF-8, Zalgo") {
 
   // FlattenForDisplay collapses ASCII whitespace/controls and trims edges.
   CHECK(FlattenForDisplay("  \t hello \r\n\x01  world \x7f ") == "hello world");
+  // Space after a leading combining mark is preserved (not dropped as leading).
+  CHECK(FlattenForDisplay("\xCC\x81  world") == "\xCC\x81 world");
+  // Nested ESC inside CSI or escape-intermediate restarts a fresh sequence.
+  CHECK(StripTerminalControls("\x1b[31\x1b]0;pwn\x07ok") == "ok");
+  CHECK(StripTerminalControls("\x1b(\x1b]0;pwn\x07ok") == "ok");
   CHECK(SanitizeUntrustedOneLine("  \x1b[31mfoo\x1b[0m\n\tbar  ") == "foo bar");
   CHECK(SanitizeUntrustedOutput("\x1b[31mfoo\x1b[0m\n\xE2\x80\xAE"
                                 "bar") == "foo\n?bar");

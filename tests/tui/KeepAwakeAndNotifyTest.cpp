@@ -4,11 +4,13 @@
 #include "TerminalCapabilities.hpp"
 #include "pike/support/EventLoop.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/wait.h>
 #include <vector>
 
 namespace {
@@ -29,11 +31,22 @@ EnvLookup MakeEnvLookup(const std::map<std::string, std::string>& env) {
   };
 }
 
-void PumpBriefly(EventLoop& loop, std::chrono::milliseconds duration) {
+void PumpUntilChildrenReaped(EventLoop& loop) {
+  int status = 0;
+  for (int beat = 0; beat < 100; ++beat) {
+    errno = 0;
+    const pid_t reaped = ::waitpid(-1, &status, WNOHANG);
+    if (reaped == -1 && errno == ECHILD) {
+      break;
+    }
+    const pike::OpId done = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(5ms,
+                                  [&loop, done]() { loop.Complete(done); });
+    (void)loop.RunUntil(done, EventLoop::Now() + 1s);
+  }
   const pike::OpId done = loop.CreateOp();
-  (void)loop.ScheduleTimerAfter(duration,
-                                [&loop, done]() { loop.Complete(done); });
-  (void)loop.RunUntil(done, EventLoop::Now() + 2s);
+  (void)loop.ScheduleTimerAfter(5ms, [&loop, done]() { loop.Complete(done); });
+  (void)loop.RunUntil(done, EventLoop::Now() + 1s);
 }
 
 }  // namespace
@@ -232,9 +245,13 @@ TEST_CASE("KeepAwake: idempotent acquire/release and destruction cleanup") {
     CHECK(ka.spawn_count() == 2);
   }
 
-  // Pump briefly so the reactor finishes reaping the child cancelled by
-  // ~KeepAwake().
-  PumpBriefly(loop, 50ms);
+  // Pump deterministically until the reactor finishes reaping the child
+  // cancelled by ~KeepAwake().
+  PumpUntilChildrenReaped(loop);
+  int status = 0;
+  errno = 0;
+  CHECK(::waitpid(-1, &status, WNOHANG) == -1);
+  CHECK(errno == ECHILD);
 }
 
 TEST_CASE(

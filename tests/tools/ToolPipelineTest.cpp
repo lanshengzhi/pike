@@ -3,6 +3,7 @@
 #include <pike/support/EventLoop.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
+#include "BashOutput.hpp"
 #include "ToolsTestHelpers.hpp"
 
 #include <cstdlib>
@@ -1973,7 +1974,7 @@ TEST_CASE(
                R"({"path":")" + spill_path + R"(","offset":60,"limit":1})");
     REQUIRE(read_back.success);
     CHECK(read_back.content == "item-60-abcdef\n");
-    (void)::unlink(spill_path.c_str());
+    pike::tools::detail::RemoveTrackedSpillFile(spill_path);
   }
 
   SUBCASE("oversized output by lines spills even when under max_output_bytes") {
@@ -1994,7 +1995,7 @@ TEST_CASE(
                R"({"path":")" + spill_path + R"(","offset":1100,"limit":1})");
     REQUIRE(read_mid.success);
     CHECK(read_mid.content == "L1100\n");
-    (void)::unlink(spill_path.c_str());
+    pike::tools::detail::RemoveTrackedSpillFile(spill_path);
   }
 
   SUBCASE("caps overly long lines and sanitizes invalid UTF-8 bytes") {

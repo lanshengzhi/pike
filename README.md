@@ -286,6 +286,8 @@ name must match `[A-Za-z0-9_-]{1,64}` and be unique. String values support
 | `PIKE_MCP_CONFIG` | Explicit `mcp.json` path |
 | `PIKE_MCP_CREDENTIALS` | MCP credential store path (default: `<agent-dir>/mcp-credentials.json`) |
 | `PIKE_TRACE` | Record provider HTTP/SSE traffic to a replayable file |
+| `PIKE_NOTIFY` | TUI turn-completion notification mode (`auto`, `bel`, `osc9`, `off`) |
+| `PIKE_KEEP_AWAKE` | Inhibit Linux idle sleep during active TUI turns via `systemd-inhibit` (`0`/`false`/`off` disables) |
 | `PIKE_RECOVERY_MAX_RETRIES` | Print mode: retry budget after the first attempt (default `4`; `0` disables retries) |
 | `PIKE_MOCK_SSE` | Replay one recorded `.sse` file |
 | `PIKE_MOCK_SSE_DIR` | Replay `turn-0.sse`, `turn-1.sse`, … as successive model turns |

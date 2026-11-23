@@ -944,27 +944,31 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
   detail::ApplyBashSessionEnv(spawn_cfg, bash_session_env);
   Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
 
+  struct BashCallState {
+    explicit BashCallState(detail::BashOutputLimits limits)
+        : accumulator(limits) {}
+    detail::BashOutputAccumulator accumulator;
+    pike::OpId proc_op{0};
+    bool drain_killed{false};
+  };
   auto state = std::make_shared<AsyncToolCallState>(AsyncToolCallState{
       .on_complete = std::move(on_complete),
       .request = call.request,
   });
-  auto accumulator =
-      std::make_shared<detail::BashOutputAccumulator>(detail::BashOutputLimits{
-          .max_bytes = config.max_output_bytes,
-      });
-  auto proc_op_holder = std::make_shared<pike::OpId>(0);
-  auto drain_killed = std::make_shared<bool>(false);
+  auto bash = std::make_shared<BashCallState>(detail::BashOutputLimits{
+      .max_bytes = config.max_output_bytes,
+  });
   const std::shared_ptr<bool> is_alive = alive;
   auto spawned = procs.Spawn(
       {"/bin/sh", "-c", args.command}, std::move(spawn_cfg),
-      [this, is_alive, state, accumulator, proc_op_holder, drain_killed](
-          pike::ProcDriver::Stream stream, std::string_view data) {
+      [this, is_alive, state, bash](pike::ProcDriver::Stream stream,
+                                    std::string_view data) {
         if (state->done || !*is_alive) {
           return;
         }
-        accumulator->Append(stream, data);
-        if (config.output_observer && !accumulator->IsBinary() &&
-            !accumulator->DrainLimitReached()) {
+        bash->accumulator.Append(stream, data);
+        if (config.output_observer && !bash->accumulator.IsBinary() &&
+            !bash->accumulator.DrainLimitReached()) {
           config.output_observer(ToolOutputChunk{
               .tool_call_id = state->request.id,
               .tool_name = state->request.name,
@@ -974,14 +978,14 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
               .text = std::string{data},
           });
         }
-        if (accumulator->DrainLimitReached() && !*drain_killed) {
-          *drain_killed = true;
-          if (*proc_op_holder != 0) {
-            (void)procs.Cancel(*proc_op_holder);
+        if (bash->accumulator.DrainLimitReached() && !bash->drain_killed) {
+          bash->drain_killed = true;
+          if (bash->proc_op != 0) {
+            (void)procs.Cancel(bash->proc_op);
           }
         }
       },
-      [this, is_alive, state, timeout, started_at, accumulator](
+      [this, is_alive, state, timeout, started_at, bash](
           pike::OpId, const pike::ProcDriver::Outcome& outcome) {
         if (state->done || !*is_alive) {
           return;
@@ -990,7 +994,7 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
         const double wall =
             std::chrono::duration<double>(pike::EventLoop::Now() - started_at)
                 .count();
-        const detail::BashOutputResult governed = accumulator->Finish();
+        const detail::BashOutputResult governed = bash->accumulator.Finish();
         ToolOutcome tool = detail::BashOutcome(state->request, outcome,
                                                governed, timeout, wall);
         Notify(state->request, ToolPipeline::ExecutionPhase::kFinished);
@@ -1011,9 +1015,9 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
     return {};
   }
   const pike::OpId proc_op = *spawned;
-  *proc_op_holder = proc_op;
-  if (accumulator->DrainLimitReached() && !state->done) {
-    *drain_killed = true;
+  bash->proc_op = proc_op;
+  if (bash->accumulator.DrainLimitReached() && !state->done) {
+    bash->drain_killed = true;
     (void)procs.Cancel(proc_op);
   }
   return MakeCancellableToolOp(*this, is_alive, state, proc_op,

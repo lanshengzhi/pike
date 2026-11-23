@@ -127,6 +127,22 @@ TEST_CASE(
     CHECK(diff.find("+new-line-199\n") != std::string::npos);
   }
 
+  SUBCASE("max_output_bytes bounds large-window fallback emission") {
+    const std::string diff =
+        MakeUnifiedDiff(old_text, new_text, "a/huge.txt", "b/huge.txt",
+                        UnifiedDiffOptions{
+                            .context_lines = 3,
+                            .max_window_bytes = 128,
+                            .max_output_bytes = 200,
+                        });
+    CHECK(diff.starts_with(
+        "--- a/huge.txt\n+++ b/huge.txt\n@@ -1,200 +1,200 @@\n"));
+    CHECK(diff.find("-old-line-0\n") != std::string::npos);
+    CHECK(diff.find("+new-line-0\n") != std::string::npos);
+    CHECK(diff.find("[diff truncated: omitted ") != std::string::npos);
+    CHECK(diff.size() < 600);
+  }
+
   SUBCASE("small work_limit degrades gracefully without losing lines") {
     const std::string diff = MakeUnifiedDiff(
         old_text, new_text, "a/work.txt", "b/work.txt",

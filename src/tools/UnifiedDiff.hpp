@@ -8,9 +8,12 @@ namespace pike::tools::detail {
 
 struct UnifiedDiffOptions {
   std::size_t context_lines{3};
-  // Windows larger than this fall back to a single whole-window replacement
-  // hunk so memory and time stay strictly bounded.
+  // Windows larger than this fall back to a bounded single replacement hunk so
+  // memory and time stay strictly bounded.
   std::size_t max_window_bytes{std::size_t{4} << 20};
+  // Maximum bytes emitted by the large-window fallback path (split evenly
+  // across removed and added sides; 0 disables fallback output capping).
+  std::size_t max_output_bytes{std::size_t{256} << 10};
   // Maximum line comparisons across the Myers divide-and-conquer search before
   // remaining regions degrade to delete-then-insert replacements.
   std::size_t work_limit{std::size_t{1} << 24};

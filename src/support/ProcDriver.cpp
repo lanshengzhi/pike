@@ -408,7 +408,7 @@ struct ProcDriver::Child {
   bool err_truncated{false};
   bool out_eof{false};
   bool err_eof{false};
-  bool kill_requested{false};
+  bool termination_started{false};
   bool sigkill_sent{false};
   bool stdin_write_registered{false};
   ExitReason pending_reason{ExitReason::kExited};
@@ -935,7 +935,7 @@ std::size_t ProcDriver::CancelAll() noexcept {
 
 bool ProcDriver::Cancel(OpId op) noexcept {
   const auto it = children_.find(op);
-  if (it == children_.end() || it->second->kill_requested) {
+  if (it == children_.end() || it->second->termination_started) {
     return false;
   }
   BeginTermination(op, ExitReason::kCancelled);
@@ -948,10 +948,10 @@ void ProcDriver::BeginTermination(OpId op, ExitReason reason) noexcept {
     return;
   }
   Child& child = *it->second;
-  if (child.kill_requested) {
+  if (child.termination_started) {
     return;
   }
-  child.kill_requested = true;
+  child.termination_started = true;
   child.pending_reason = reason;
   if (child.timer_op != 0) {
     (void)loop_.CancelTimer(child.timer_op);
@@ -1115,7 +1115,7 @@ void ProcDriver::OnDeadline(OpId op) {
   }
   Child& child = *it->second;
   child.timer_op = 0;
-  if (child.kill_requested) {
+  if (child.termination_started) {
     TryFinish(op);
     return;
   }
@@ -1169,7 +1169,7 @@ void ProcDriver::Finalize(OpId op) {
   outcome.stderr_truncated = child->err_truncated;
   // The reaper already released the pidfd when it stored the status.
   const int wait_status = child->reaper ? child->reaper->WaitStatus() : -1;
-  if (child->kill_requested) {
+  if (child->termination_started) {
     outcome.reason = child->pending_reason;
   } else if (wait_status >= 0 && WIFEXITED(wait_status)) {
     outcome.reason = ExitReason::kExited;

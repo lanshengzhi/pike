@@ -30,10 +30,7 @@ struct DiffSide {
   }
 };
 
-DiffSide BuildSide(std::string_view data) {
-  DiffSide side;
-  side.data = data;
-
+std::size_t CountRegionLines(std::string_view data) noexcept {
   std::size_t count = 0;
   for (const char ch : data) {
     if (ch == '\n') {
@@ -43,6 +40,14 @@ DiffSide BuildSide(std::string_view data) {
   if (!data.empty() && data.back() != '\n') {
     ++count;
   }
+  return count;
+}
+
+DiffSide BuildSide(std::string_view data) {
+  DiffSide side;
+  side.data = data;
+
+  const std::size_t count = CountRegionLines(data);
 
   side.count = count;
   side.offsets.resize(count + 1, 0);
@@ -514,26 +519,26 @@ void AppendHunks(std::string& out, const DiffSide& a, const DiffSide& b,
   }
 }
 
-std::size_t CountRegionLines(std::string_view data) noexcept {
-  std::size_t count = 0;
-  for (const char ch : data) {
-    if (ch == '\n') {
-      ++count;
-    }
-  }
-  if (!data.empty() && data.back() != '\n') {
-    ++count;
-  }
-  return count;
-}
-
-void AppendRegionLines(std::string& out, char marker, std::string_view data) {
+void AppendRegionLinesBounded(std::string& out, char marker,
+                              std::string_view data, std::size_t max_bytes) {
+  const std::size_t before = out.size();
   std::size_t start = 0;
+  std::size_t omitted_lines = 0;
   while (start < data.size()) {
     const std::size_t nl = data.find('\n', start);
     const std::size_t end = nl == std::string_view::npos ? data.size() : nl + 1;
-    AppendDiffLine(out, marker, data.substr(start, end - start));
+    const std::string_view line = data.substr(start, end - start);
+    if (max_bytes > 0 && out.size() - before > 0 &&
+        (out.size() - before) + line.size() + 2u > max_bytes) {
+      omitted_lines = CountRegionLines(data.substr(start));
+      break;
+    }
+    AppendDiffLine(out, marker, line);
     start = end;
+  }
+  if (omitted_lines > 0) {
+    out += "... [diff truncated: omitted " + std::to_string(omitted_lines) +
+           " lines]\n";
   }
 }
 
@@ -567,8 +572,12 @@ std::string MakeUnifiedDiff(std::string_view old_text,
     out += " +";
     AppendRange(out, w.base, CountRegionLines(b_slice));
     out += " @@\n";
-    AppendRegionLines(out, '-', a_slice);
-    AppendRegionLines(out, '+', b_slice);
+    const std::size_t side_budget =
+        options.max_output_bytes > 0
+            ? std::max<std::size_t>(1u, options.max_output_bytes / 2u)
+            : 0u;
+    AppendRegionLinesBounded(out, '-', a_slice, side_budget);
+    AppendRegionLinesBounded(out, '+', b_slice, side_budget);
     return SanitizeUtf8(out);
   }
 

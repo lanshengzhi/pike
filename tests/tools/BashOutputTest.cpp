@@ -263,11 +263,64 @@ TEST_CASE(
   CHECK(ReadWholePath(*res.spill_path) == giant);
 
   CHECK(res.body.find("[line truncated]") != std::string::npos);
+  CHECK(res.body.find("_TAIL") != std::string::npos);
+  CHECK(res.body.find("HEAD_") == std::string::npos);
   CHECK(res.body.find("[output truncated: last 1 of 1 lines") !=
         std::string::npos);
   CHECK(res.body.find(*res.spill_path) != std::string::npos);
 
   RemoveTrackedSpillFile(*res.spill_path);
+}
+
+TEST_CASE(
+    "BashOutputAccumulator giant-line UTF-8 tail preserves valid codepoints "
+    "and SanitizeBashText bounds invalid-byte expansion") {
+  SUBCASE("multi-byte UTF-8 giant line tail produces no spurious U+FFFD") {
+    BashOutputAccumulator acc(BashOutputLimits{
+        .max_bytes = 128,
+        .max_lines = 100,
+        .max_line_bytes = 60,
+    });
+    std::string utf8_giant;
+    for (int i = 0; i < 120; ++i) {
+      utf8_giant += "\xE4\xB8\xAD";  // 3-byte '中'
+    }
+    utf8_giant += "END";
+    acc.Append(ProcDriver::Stream::kStdout, utf8_giant);
+    REQUIRE(acc.HasSpilled());
+    const BashOutputResult res = acc.Finish();
+    REQUIRE(res.spill_path.has_value());
+    CHECK(res.body.find("\xEF\xBF\xBD") == std::string::npos);
+    CHECK(res.body.find("END") != std::string::npos);
+    RemoveTrackedSpillFile(*res.spill_path);
+  }
+
+  SUBCASE("invalid UTF-8 bytes do not expand past max_line_bytes") {
+    const std::string bad(30, '\xFF');
+    const std::string out = SanitizeBashText(bad, /*max_line_bytes=*/12);
+    const std::size_t marker = out.find("... [line truncated]");
+    REQUIRE(marker != std::string::npos);
+    CHECK(marker <= 12);
+    CHECK(marker % 3 == 0);
+  }
+
+  SUBCASE("unterminated stdout and stderr do not fuse on spill") {
+    BashOutputAccumulator acc(BashOutputLimits{
+        .max_bytes = 64,
+        .max_lines = 100,
+        .max_line_bytes = 500,
+    });
+    acc.Append(ProcDriver::Stream::kStdout, "stdout-no-nl");
+    acc.Append(ProcDriver::Stream::kStderr, "stderr-no-nl");
+    acc.Append(ProcDriver::Stream::kStdout,
+               "\n" + std::string(100, 'z') + "\n");
+    REQUIRE(acc.HasSpilled());
+    const BashOutputResult res = acc.Finish();
+    REQUIRE(res.spill_path.has_value());
+    const std::string full = ReadWholePath(*res.spill_path);
+    CHECK(full.find("stdout-no-nl\nstderr-no-nl") != std::string::npos);
+    RemoveTrackedSpillFile(*res.spill_path);
+  }
 }
 
 TEST_CASE(

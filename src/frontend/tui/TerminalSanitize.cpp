@@ -109,7 +109,9 @@ CtrlStrip::ByteAction CtrlStrip::Step(unsigned char byte) noexcept {
         state_ = State::kText;
         return ByteAction::kReprocess;
       }
-      if (IsCsiFinal(byte)) {
+      if (byte == kAsciiEsc) {
+        state_ = State::kEscape;
+      } else if (IsCsiFinal(byte)) {
         state_ = State::kText;
       }
       return ByteAction::kConsume;
@@ -165,7 +167,9 @@ CtrlStrip::ByteAction CtrlStrip::Step(unsigned char byte) noexcept {
         state_ = State::kText;
         return ByteAction::kReprocess;
       }
-      if (IsEscapeFinal(byte)) {
+      if (byte == kAsciiEsc) {
+        state_ = State::kEscape;
+      } else if (IsEscapeFinal(byte)) {
         state_ = State::kText;
       }
       return ByteAction::kConsume;
@@ -208,57 +212,9 @@ std::string StripTerminalControlsOneLine(std::string_view input) {
   return out;
 }
 
-std::string SanitizeForDisplay(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  int zero_width_run = 0;
-  std::size_t offset = 0;
-  while (offset < text.size()) {
-    const auto byte = static_cast<unsigned char>(text[offset]);
-    if (byte < 0x80) {
-      if (IsTextByte(byte)) {
-        out.push_back(static_cast<char>(byte));
-      } else {
-        out.push_back('?');
-      }
-      zero_width_run = 0;
-      ++offset;
-      continue;
-    }
+namespace {
 
-    utf8proc_int32_t cp = -1;
-    const utf8proc_ssize_t decoded = utf8proc_iterate(
-        reinterpret_cast<const utf8proc_uint8_t*>(text.data() + offset),
-        static_cast<utf8proc_ssize_t>(text.size() - offset), &cp);
-    if (decoded <= 0 || cp < 0) {
-      out.push_back('?');
-      zero_width_run = 0;
-      ++offset;
-      continue;
-    }
-
-    const auto cp_len = static_cast<std::size_t>(decoded);
-    if (CodepointRequiresSubstitution(cp)) {
-      out.push_back('?');
-      zero_width_run = 0;
-    } else {
-      const int cells = utf8proc_charwidth(cp);
-      if (cells <= 0) {
-        if (zero_width_run < kMaxZeroWidthPerBase) {
-          out.append(text.data() + offset, cp_len);
-          ++zero_width_run;
-        }
-      } else {
-        out.append(text.data() + offset, cp_len);
-        zero_width_run = 0;
-      }
-    }
-    offset += cp_len;
-  }
-  return out;
-}
-
-std::string FlattenForDisplay(std::string_view text) {
+std::string SanitizeDisplayImpl(std::string_view text, bool flatten) {
   std::string out;
   out.reserve(text.size());
   bool previous_was_space = true;
@@ -267,16 +223,20 @@ std::string FlattenForDisplay(std::string_view text) {
   while (offset < text.size()) {
     const auto byte = static_cast<unsigned char>(text[offset]);
     if (byte < 0x80) {
-      const bool is_space = byte == ' ' || byte == '\t' || byte == '\n' ||
-                            byte == '\r' || byte < 0x20 || byte == kAsciiDel;
-      if (is_space) {
-        if (!previous_was_space) {
-          out.push_back(' ');
-          previous_was_space = true;
+      if (flatten) {
+        const bool is_space = byte == ' ' || byte == '\t' || byte == '\n' ||
+                              byte == '\r' || byte < 0x20 || byte == kAsciiDel;
+        if (is_space) {
+          if (!previous_was_space) {
+            out.push_back(' ');
+            previous_was_space = true;
+          }
+        } else {
+          out.push_back(static_cast<char>(byte));
+          previous_was_space = false;
         }
       } else {
-        out.push_back(static_cast<char>(byte));
-        previous_was_space = false;
+        out.push_back(IsTextByte(byte) ? static_cast<char>(byte) : '?');
       }
       zero_width_run = 0;
       ++offset;
@@ -306,6 +266,7 @@ std::string FlattenForDisplay(std::string_view text) {
         if (zero_width_run < kMaxZeroWidthPerBase) {
           out.append(text.data() + offset, cp_len);
           ++zero_width_run;
+          previous_was_space = false;
         }
       } else {
         out.append(text.data() + offset, cp_len);
@@ -316,10 +277,20 @@ std::string FlattenForDisplay(std::string_view text) {
     offset += cp_len;
   }
 
-  if (!out.empty() && out.back() == ' ') {
+  if (flatten && !out.empty() && out.back() == ' ') {
     out.pop_back();
   }
   return out;
+}
+
+}  // namespace
+
+std::string SanitizeForDisplay(std::string_view text) {
+  return SanitizeDisplayImpl(text, /*flatten=*/false);
+}
+
+std::string FlattenForDisplay(std::string_view text) {
+  return SanitizeDisplayImpl(text, /*flatten=*/true);
 }
 
 std::string SanitizeUntrustedOutput(std::string_view text) {
