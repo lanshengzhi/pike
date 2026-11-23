@@ -585,7 +585,7 @@ TEST_CASE(
   KeybindingsManager kb;
   TerminalInputParser parser;
 
-  CHECK(kb.Definitions().size() == 60);
+  CHECK(kb.Definitions().size() == 70);
 
   CHECK(kb.KeysFor("tui.editor.cursorWordLeft") ==
         std::vector<std::string>{"alt+left", "ctrl+left", "alt+b"});
@@ -658,4 +658,91 @@ TEST_CASE(
         std::vector<std::string>{"ctrl+n"});
   CHECK(kb.KeysFor("tui.input.copy") ==
         std::vector<std::string>{"ctrl+c", "alt+c"});
+}
+
+TEST_CASE(
+    "Keybindings: 10 promoted tui.altScreen.* defaults, parsing, and JSON "
+    "overrides") {
+  KeybindingsManager kb;
+  TerminalInputParser parser;
+
+  // 1. Default bindings match pi v1.6.0.
+  CHECK(kb.KeysFor("tui.altScreen.halfPageUp").empty());
+  CHECK(kb.KeysFor("tui.altScreen.halfPageDown").empty());
+  CHECK(kb.KeysFor("tui.altScreen.lineUp").empty());
+  CHECK(kb.KeysFor("tui.altScreen.lineDown").empty());
+  CHECK(kb.KeysFor("tui.altScreen.previousPrompt") ==
+        std::vector<std::string>{"shift+ctrl+up", "ctrl+up"});
+  CHECK(kb.KeysFor("tui.altScreen.nextPrompt") ==
+        std::vector<std::string>{"shift+ctrl+down", "ctrl+down"});
+  CHECK(kb.KeysFor("tui.altScreen.search") ==
+        std::vector<std::string>{"shift+ctrl+f"});
+  CHECK(kb.KeysFor("tui.altScreen.searchNext") ==
+        std::vector<std::string>{"enter", "ctrl+g"});
+  CHECK(kb.KeysFor("tui.altScreen.searchPrevious") ==
+        std::vector<std::string>{"shift+enter", "shift+ctrl+g"});
+  CHECK(kb.KeysFor("tui.altScreen.searchClose") ==
+        std::vector<std::string>{"escape"});
+
+  // 2. TerminalInputParser events match default bindings.
+  const auto ctrl_shift_f = parser.Feed("\x1b[102;6u");
+  REQUIRE(ctrl_shift_f.size() == 1);
+  CHECK(kb.Matches(ctrl_shift_f[0], "tui.altScreen.search"));
+
+  const auto ctrl_g = parser.Feed("\x07");
+  REQUIRE(ctrl_g.size() == 1);
+  CHECK(kb.Matches(ctrl_g[0], "tui.altScreen.searchNext"));
+
+  const auto enter = parser.Feed("\r");
+  REQUIRE(enter.size() == 1);
+  CHECK(kb.Matches(enter[0], "tui.altScreen.searchNext"));
+
+  const auto shift_enter = parser.Feed("\x1b[13;2u");
+  REQUIRE(shift_enter.size() == 1);
+  CHECK(kb.Matches(shift_enter[0], "tui.altScreen.searchPrevious"));
+
+  const auto ctrl_shift_g = parser.Feed("\x1b[103;6u");
+  REQUIRE(ctrl_shift_g.size() == 1);
+  CHECK(kb.Matches(ctrl_shift_g[0], "tui.altScreen.searchPrevious"));
+
+  const auto esc = parser.Feed("\x1b");
+  REQUIRE(esc.size() == 1);
+  CHECK(kb.Matches(esc[0], "tui.altScreen.searchClose"));
+
+  const auto ctrl_up = parser.Feed("\x1b[1;5A");
+  REQUIRE(ctrl_up.size() == 1);
+  CHECK(kb.Matches(ctrl_up[0], "tui.altScreen.previousPrompt"));
+
+  const auto ctrl_shift_up = parser.Feed("\x1b[1;6A");
+  REQUIRE(ctrl_shift_up.size() == 1);
+  CHECK(kb.Matches(ctrl_shift_up[0], "tui.altScreen.previousPrompt"));
+
+  const auto ctrl_down = parser.Feed("\x1b[1;5B");
+  REQUIRE(ctrl_down.size() == 1);
+  CHECK(kb.Matches(ctrl_down[0], "tui.altScreen.nextPrompt"));
+
+  const auto ctrl_shift_down = parser.Feed("\x1b[1;6B");
+  REQUIRE(ctrl_shift_down.size() == 1);
+  CHECK(kb.Matches(ctrl_shift_down[0], "tui.altScreen.nextPrompt"));
+
+  // 3. Unbound scroll actions accept user overrides with zero warnings.
+  std::string err;
+  kb.LoadFromJsonString(
+      R"json({
+        "tui.altScreen.halfPageUp": "ctrl+u",
+        "tui.altScreen.halfPageDown": "ctrl+d",
+        "tui.altScreen.lineUp": "alt+k",
+        "tui.altScreen.lineDown": "alt+j"
+      })json",
+      &err);
+  CHECK(err.empty());
+  CHECK(kb.Warnings().empty());
+  CHECK(kb.KeysFor("tui.altScreen.halfPageUp") ==
+        std::vector<std::string>{"ctrl+u"});
+  CHECK(kb.KeysFor("tui.altScreen.halfPageDown") ==
+        std::vector<std::string>{"ctrl+d"});
+  CHECK(kb.KeysFor("tui.altScreen.lineUp") ==
+        std::vector<std::string>{"alt+k"});
+  CHECK(kb.KeysFor("tui.altScreen.lineDown") ==
+        std::vector<std::string>{"alt+j"});
 }

@@ -84,13 +84,50 @@ std::string FormatCompactCount(std::int64_t value) {
   return std::to_string(value);
 }
 
+void TranscriptView::ToggleRecordExpanded(const std::string& record_id) {
+  if (record_id.empty()) {
+    return;
+  }
+  if (const auto it = record_overrides_.find(record_id);
+      it != record_overrides_.end()) {
+    record_overrides_.erase(it);
+    return;
+  }
+  OverrideKind kind = OverrideKind::kUnknown;
+  for (const CardSpan& span : last_layout_meta_.card_spans) {
+    if (span.record_id == record_id) {
+      if (span.is_tool) {
+        kind = OverrideKind::kTool;
+      } else if (span.is_thinking) {
+        kind = OverrideKind::kThinking;
+      }
+      break;
+    }
+  }
+  record_overrides_.emplace(record_id, kind);
+}
+
+void TranscriptView::ClearRecordOverrides() { record_overrides_.clear(); }
+
+void TranscriptView::ClearToolOverrides() {
+  std::erase_if(record_overrides_, [](const auto& item) {
+    return item.second == OverrideKind::kTool;
+  });
+}
+
+void TranscriptView::ClearThinkingOverrides() {
+  std::erase_if(record_overrides_, [](const auto& item) {
+    return item.second == OverrideKind::kThinking;
+  });
+}
+
 std::vector<std::string> TranscriptView::Render(
     const pike::session::ReadModelBase& base, int width, const Theme& theme,
     const TranscriptRenderOptions& options) {
   if (width < 1) {
     width = 1;
   }
-  const CacheKey key{
+  const CacheKey base_key{
       .width = width,
       .generation = generation_,
       .expand_tools = options.expand_tools,
@@ -102,6 +139,7 @@ std::vector<std::string> TranscriptView::Render(
       .image_protocol = options.caps.images,
       .hyperlinks = options.caps.hyperlinks,
   };
+  last_layout_meta_ = {};
   std::vector<std::string> lines;
   if (!startup_header_lines_.empty()) {
     lines.insert(lines.end(), startup_header_lines_.begin(),
@@ -110,21 +148,71 @@ std::vector<std::string> TranscriptView::Render(
   for (const pike::session::ReadRecord* rec :
        pike::session::ActiveLineageRecords(base)) {
     const std::string& id = rec->id;
+    TranscriptRenderOptions rec_options = options;
+    CacheKey rec_key = base_key;
+    const auto ov_it = record_overrides_.find(id);
+    const bool toggled = (ov_it != record_overrides_.end());
+    if (std::holds_alternative<pike::session::ToolExecutionRecord>(
+            rec->record)) {
+      if (toggled && ov_it->second == OverrideKind::kUnknown) {
+        ov_it->second = OverrideKind::kTool;
+      }
+      rec_options.expand_tools = (options.expand_tools != toggled);
+      rec_key.expand_tools = rec_options.expand_tools;
+    } else if (std::holds_alternative<pike::session::AssistantTurnRecord>(
+                   rec->record)) {
+      if (toggled && ov_it->second == OverrideKind::kUnknown) {
+        ov_it->second = OverrideKind::kThinking;
+      }
+      rec_options.hide_thinking = (options.hide_thinking != toggled);
+      rec_key.hide_thinking = rec_options.hide_thinking;
+    }
+
     auto cache_it = cache_.find(id);
-    const bool hit = cache_it != cache_.end() && cache_it->second.key == key;
+    const bool hit =
+        cache_it != cache_.end() && cache_it->second.key == rec_key;
     if (!hit) {
       ++cache_misses_;
       CachedEntry entry;
-      entry.key = key;
-      entry.lines = RenderRecord(id, rec->record, width, theme, options);
+      entry.key = rec_key;
+      int thinking_lines = 0;
+      entry.lines = RenderRecord(id, rec->record, width, theme, rec_options,
+                                 &thinking_lines);
+      entry.thinking_line_count = thinking_lines;
       cache_it = cache_.insert_or_assign(id, std::move(entry)).first;
     }
     if (!cache_it->second.lines.empty()) {
       if (!lines.empty()) {
         lines.emplace_back();
       }
+      const int start_row = static_cast<int>(lines.size());
       lines.insert(lines.end(), cache_it->second.lines.begin(),
                    cache_it->second.lines.end());
+      const int end_row = static_cast<int>(lines.size());
+      if (std::holds_alternative<pike::session::UserPromptRecord>(
+              rec->record)) {
+        last_layout_meta_.prompt_rows.push_back(start_row);
+      } else if (std::holds_alternative<pike::session::ToolExecutionRecord>(
+                     rec->record)) {
+        last_layout_meta_.card_spans.push_back(CardSpan{
+            .record_id = id,
+            .start_row = start_row,
+            .end_row = end_row,
+            .is_tool = true,
+            .is_thinking = false,
+        });
+      } else if (std::holds_alternative<pike::session::AssistantTurnRecord>(
+                     rec->record) &&
+                 cache_it->second.thinking_line_count > 0) {
+        last_layout_meta_.card_spans.push_back(CardSpan{
+            .record_id = id,
+            .start_row = start_row,
+            .end_row = std::min(
+                end_row, start_row + cache_it->second.thinking_line_count),
+            .is_tool = false,
+            .is_thinking = true,
+        });
+      }
     }
   }
 
@@ -234,7 +322,11 @@ void AppendAssistantThinkingAndText(std::string_view reasoning,
                                     const Theme& theme,
                                     const TranscriptRenderOptions& options,
                                     bool collapse_hidden_thinking,
-                                    std::vector<std::string>& out) {
+                                    std::vector<std::string>& out,
+                                    int* thinking_lines_out = nullptr) {
+  if (thinking_lines_out != nullptr) {
+    *thinking_lines_out = 0;
+  }
   const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
   const MarkdownRenderOptions md_opts = MakeMarkdownOptions(options);
 
@@ -261,6 +353,9 @@ void AppendAssistantThinkingAndText(std::string_view reasoning,
         }
       }
     }
+    if (thinking_lines_out != nullptr) {
+      *thinking_lines_out = static_cast<int>(out.size());
+    }
   }
 
   const std::string_view trimmed_text = TrimAscii(text);
@@ -278,12 +373,13 @@ void AppendAssistantThinkingAndText(std::string_view reasoning,
 
 std::vector<std::string> RenderAssistantRecord(
     const pike::session::AssistantTurnRecord& value, int width,
-    const Theme& theme, const TranscriptRenderOptions& options) {
+    const Theme& theme, const TranscriptRenderOptions& options,
+    int* thinking_lines_out) {
   std::vector<std::string> out;
   const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
   AppendAssistantThinkingAndText(value.reasoning, value.text, width, theme,
                                  options, /*collapse_hidden_thinking=*/true,
-                                 out);
+                                 out, thinking_lines_out);
 
   const bool has_tool_calls = !value.tool_calls.empty();
   std::string footer_msg;
@@ -636,7 +732,11 @@ std::vector<std::string> RenderCustomMessageRecord(
 std::vector<std::string> TranscriptView::RenderRecord(
     const std::string& record_id,
     const pike::session::ConversationRecord& record, int width,
-    const Theme& theme, const TranscriptRenderOptions& options) {
+    const Theme& theme, const TranscriptRenderOptions& options,
+    int* thinking_lines_out) {
+  if (thinking_lines_out != nullptr) {
+    *thinking_lines_out = 0;
+  }
   return std::visit(
       [&](const auto& value) -> std::vector<std::string> {
         using T = std::decay_t<decltype(value)>;
@@ -645,7 +745,8 @@ std::vector<std::string> TranscriptView::RenderRecord(
                                   image_ids_, next_kitty_image_id_);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::AssistantTurnRecord>) {
-          return RenderAssistantRecord(value, width, theme, options);
+          return RenderAssistantRecord(value, width, theme, options,
+                                       thinking_lines_out);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::ToolExecutionRecord>) {
           return RenderToolRecord(value, width, theme, options, image_ids_,

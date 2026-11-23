@@ -542,18 +542,79 @@ void PromptEditor::PushKill(std::string deleted, bool prepend,
   if (deleted.empty()) {
     return;
   }
+  std::map<std::size_t, std::string> entry_pastes;
+  for (const PasteMarkerSpan& m : FindValidPasteMarkers(deleted, pastes_)) {
+    if (const auto it = pastes_.find(m.id); it != pastes_.end()) {
+      entry_pastes.emplace(it->first, it->second);
+    }
+  }
   if (accumulate && !kill_ring_.empty()) {
+    KillEntry& top = kill_ring_.back();
+    for (const auto& [id, payload] : entry_pastes) {
+      top.pastes.insert_or_assign(id, payload);
+    }
     if (prepend) {
-      kill_ring_.back() = std::move(deleted) + kill_ring_.back();
+      top.text = std::move(deleted) + top.text;
     } else {
-      kill_ring_.back() += deleted;
+      top.text += deleted;
     }
     return;
   }
   if (kill_ring_.size() >= kMaxKillRingEntries) {
     kill_ring_.erase(kill_ring_.begin());
   }
-  kill_ring_.push_back(std::move(deleted));
+  kill_ring_.push_back(KillEntry{
+      .text = std::move(deleted),
+      .pastes = std::move(entry_pastes),
+  });
+}
+
+std::string PromptEditor::MaterializeKillEntry(const KillEntry& entry) {
+  if (entry.pastes.empty()) {
+    return entry.text;
+  }
+  const std::vector<PasteMarkerSpan> markers =
+      FindValidPasteMarkers(entry.text, entry.pastes);
+  if (markers.empty()) {
+    return entry.text;
+  }
+  std::map<std::size_t, std::size_t> remapped_ids;
+  std::string out;
+  out.reserve(entry.text.size());
+  std::size_t pos = 0;
+  for (const PasteMarkerSpan& m : markers) {
+    out.append(entry.text, pos, m.begin - pos);
+    const std::string& payload = entry.pastes.at(m.id);
+    std::size_t resolved_id = m.id;
+    if (const auto mapped = remapped_ids.find(m.id);
+        mapped != remapped_ids.end()) {
+      resolved_id = mapped->second;
+    } else if (const auto existing = pastes_.find(m.id);
+               existing == pastes_.end()) {
+      pastes_.emplace(m.id, payload);
+      paste_counter_ = std::max(paste_counter_, m.id);
+    } else if (existing->second != payload) {
+      resolved_id = ++paste_counter_;
+      pastes_.emplace(resolved_id, payload);
+      remapped_ids.emplace(m.id, resolved_id);
+    }
+    if (resolved_id == m.id) {
+      out.append(entry.text, m.begin, m.end - m.begin);
+    } else {
+      const std::string old_prefix = "[paste #" + std::to_string(m.id);
+      const std::string_view marker_sv =
+          std::string_view{entry.text}.substr(m.begin, m.end - m.begin);
+      if (marker_sv.starts_with(old_prefix)) {
+        out += "[paste #" + std::to_string(resolved_id);
+        out.append(marker_sv.substr(old_prefix.size()));
+      } else {
+        out.append(marker_sv);
+      }
+    }
+    pos = m.end;
+  }
+  out.append(entry.text, pos, entry.text.size() - pos);
+  return out;
 }
 
 void PromptEditor::ResetActionState(LastAction next) {
@@ -576,11 +637,13 @@ void PromptEditor::SetText(std::string text, std::size_t cursor) {
 }
 
 void PromptEditor::Clear() {
+  if (!text_.empty()) {
+    PushUndoSnapshot();
+  }
   text_.clear();
   cursor_ = 0;
   pastes_.clear();
   paste_counter_ = 0;
-  undo_stack_.clear();
   ResetActionState();
 }
 
@@ -592,19 +655,11 @@ void PromptEditor::InsertText(std::string_view text) {
   const bool has_newline = normalized.find('\n') != std::string::npos;
   const bool is_single_cp = NextCodepoint(normalized, 0) == normalized.size();
   const bool has_ws = ContainsHorizontalWhitespace(normalized);
-  if (has_newline) {
-    PushUndoSnapshot();
-    ResetActionState(LastAction::kNone);
-  } else if (is_single_cp) {
-    if (has_ws || last_action_ != LastAction::kTypeWord) {
-      PushUndoSnapshot();
-    }
-    ResetActionState(LastAction::kTypeWord);
-  } else if (has_ws) {
+  if (has_newline || (!is_single_cp && has_ws)) {
     PushUndoSnapshot();
     ResetActionState(LastAction::kNone);
   } else {
-    if (last_action_ != LastAction::kTypeWord) {
+    if (has_ws || last_action_ != LastAction::kTypeWord) {
       PushUndoSnapshot();
     }
     ResetActionState(LastAction::kTypeWord);
@@ -762,7 +817,7 @@ bool PromptEditor::Yank() {
     return false;
   }
   PushUndoSnapshot();
-  const std::string& entry = kill_ring_.back();
+  const std::string entry = MaterializeKillEntry(kill_ring_.back());
   const std::size_t begin = cursor_;
   text_.insert(begin, entry);
   cursor_ = begin + entry.size();
@@ -773,20 +828,23 @@ bool PromptEditor::Yank() {
 
 bool PromptEditor::YankPop() {
   if (last_action_ != LastAction::kYank || kill_ring_.size() <= 1 ||
-      !yank_range_.has_value() || yank_range_->begin > yank_range_->end ||
-      yank_range_->end > text_.size()) {
+      !yank_range_.has_value()) {
+    return false;
+  }
+  const YankRange prev_range = *yank_range_;
+  if (prev_range.begin > prev_range.end || prev_range.end > text_.size()) {
     return false;
   }
   PushUndoSnapshot();
-  text_.erase(yank_range_->begin, yank_range_->end - yank_range_->begin);
-  cursor_ = yank_range_->begin;
+  text_.erase(prev_range.begin, prev_range.end - prev_range.begin);
+  cursor_ = prev_range.begin;
+  PruneOrphanedPastes();
   std::rotate(kill_ring_.begin(), kill_ring_.end() - 1, kill_ring_.end());
-  const std::string& entry = kill_ring_.back();
+  const std::string entry = MaterializeKillEntry(kill_ring_.back());
   const std::size_t begin = cursor_;
   text_.insert(begin, entry);
   cursor_ = begin + entry.size();
   yank_range_ = YankRange{.begin = begin, .end = cursor_};
-  PruneOrphanedPastes();
   SnapCursor();
   last_action_ = LastAction::kYank;
   return true;

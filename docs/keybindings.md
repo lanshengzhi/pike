@@ -74,6 +74,16 @@ Pike loads user keybinding overrides from `~/.pike/agent/keybindings.json` (over
 | --- | --- | --- |
 | `tui.altScreen.pageUp` | `pageUp` | Scroll transcript viewport up one page in Fullscreen Mode. |
 | `tui.altScreen.pageDown` | `pageDown` | Scroll transcript viewport down one page in Fullscreen Mode. |
+| `tui.altScreen.halfPageUp` | *(unbound)* | Scroll transcript viewport up half a page in Fullscreen Mode. |
+| `tui.altScreen.halfPageDown` | *(unbound)* | Scroll transcript viewport down half a page in Fullscreen Mode. |
+| `tui.altScreen.lineUp` | *(unbound)* | Scroll transcript viewport up one line in Fullscreen Mode. |
+| `tui.altScreen.lineDown` | *(unbound)* | Scroll transcript viewport down one line in Fullscreen Mode. |
+| `tui.altScreen.previousPrompt` | `shift+ctrl+up`, `ctrl+up` | Jump to the previous user prompt in Fullscreen Mode. |
+| `tui.altScreen.nextPrompt` | `shift+ctrl+down`, `ctrl+down` | Jump to the next user prompt in Fullscreen Mode. |
+| `tui.altScreen.search` | `shift+ctrl+f` | Open or toggle transcript search in Fullscreen Mode. |
+| `tui.altScreen.searchNext` | `enter`, `ctrl+g` | Jump to the next transcript search match. |
+| `tui.altScreen.searchPrevious` | `shift+enter`, `shift+ctrl+g` | Jump to the previous transcript search match. |
+| `tui.altScreen.searchClose` | `escape` | Close transcript search in Fullscreen Mode. |
 | `tui.altScreen.top` | `ctrl+home` | Scroll transcript viewport to the top. |
 | `tui.altScreen.bottom` | `ctrl+end` | Scroll transcript viewport to the bottom. |
 

@@ -43,6 +43,7 @@ namespace pike::tui::detail {
 [[nodiscard]] ScrollbarMode ParseScrollbarMode(std::string_view value);
 [[nodiscard]] std::optional<pike::session::ProjectTrustAction>
 ParseProjectTrustAction(std::string_view arg);
+[[nodiscard]] int EditorVisibleLineCap(int terminal_rows);
 
 // Headless interactive TUI controller (zero POSIX/TTY dependency). Drives
 // PromptEditor, OverlayController, TranscriptView, and DifferentialRenderer
@@ -85,10 +86,12 @@ class TuiController final : public OverlayHost {
   // writing raw lines to stderr while RawTerminal is active.
   void ShowOAuthPrompt(std::string_view server_name, std::string_view url);
 
-  // Deterministic test hooks for double-press windows and keepalive interval.
+  // Deterministic test hooks for double-press windows, keepalive interval, and
+  // fullscreen flash auto-dismiss duration.
   void SetClockForTest(std::function<pike::EventLoop::Deadline()> clock);
   void SetProgressKeepaliveIntervalForTest(
       pike::EventLoop::Milliseconds interval);
+  void SetFlashDurationForTest(pike::EventLoop::Milliseconds duration);
 
   // Read-only observability accessors (used by unit tests and thin POSIX
   // shell).
@@ -109,6 +112,9 @@ class TuiController final : public OverlayHost {
   }
   [[nodiscard]] const OverlayController& Overlays() const noexcept {
     return overlays_;
+  }
+  [[nodiscard]] const TranscriptView& Transcript() const noexcept {
+    return transcript_;
   }
   [[nodiscard]] bool ExpandTools() const noexcept { return expand_tools_; }
   [[nodiscard]] bool HideThinking() const noexcept { return hide_thinking_; }
@@ -151,6 +157,13 @@ class TuiController final : public OverlayHost {
   void HandleMouse(const MouseEvent& m);
   bool HandleFullscreenScrollKey(const InputEvent& event);
   bool HandleHistoryNavigationKey(const InputEvent& event);
+  bool HandleFullscreenSearchKey(const InputEvent& event);
+  void OpenFullscreenSearch();
+  void JumpToPrompt(int direction);
+  void ShowFlash(std::string message);
+  void CancelFlashTimer();
+  bool TryToggleCardAt(int screen_x, int screen_y);
+  void CopySelectedTextIfEnabled();
   bool HandleAppShortcutKey(const InputEvent& event);
   void HandleEditorKey(const InputEvent& event);
   void OnKey(const InputEvent& event);
@@ -308,6 +321,35 @@ class TuiController final : public OverlayHost {
   std::optional<std::string> oauth_blocked_message_{};
   std::optional<pike::EventLoop::Deadline> last_ctrl_c_at_{};
   std::optional<pike::EventLoop::Deadline> last_escape_at_{};
+
+  // ---- Fullscreen search, flash & rich mouse state ---------------------
+  struct MouseClickState {
+    pike::EventLoop::Deadline timestamp{};
+    int x{-1};
+    int y{-1};
+    int click_count{0};
+  };
+  struct LeftPressState {
+    bool active{false};
+    int x{-1};
+    int y{-1};
+    int click_count{0};
+    bool dragged{false};
+
+    void Reset() noexcept { *this = {}; }
+  };
+  struct PromptJumpCursor {
+    int scroll_top{-1};
+    std::size_t prompt_index{0};
+    std::size_t prompt_count{0};
+    int target_row{0};
+  };
+  pike::EventLoop::Milliseconds flash_duration_{1000};
+  pike::OpId flash_timer_id_{0};
+  std::uint64_t flash_generation_{0};
+  std::optional<MouseClickState> last_left_click_{};
+  LeftPressState left_press_{};
+  std::optional<PromptJumpCursor> prompt_jump_cursor_{};
 
   // ---- Live streaming, spinner & git watcher state (TuiRender.cpp) ------
   std::optional<GitStatusWatcher> git_watcher_{};

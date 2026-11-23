@@ -34,8 +34,18 @@
     "app.tools.expand": {},
     "app.tree.editLabel": {},
     "tui.altScreen.bottom": {},
+    "tui.altScreen.halfPageDown": {},
+    "tui.altScreen.halfPageUp": {},
+    "tui.altScreen.lineDown": {},
+    "tui.altScreen.lineUp": {},
+    "tui.altScreen.nextPrompt": {},
     "tui.altScreen.pageDown": {},
     "tui.altScreen.pageUp": {},
+    "tui.altScreen.previousPrompt": {},
+    "tui.altScreen.search": {},
+    "tui.altScreen.searchClose": {},
+    "tui.altScreen.searchNext": {},
+    "tui.altScreen.searchPrevious": {},
     "tui.altScreen.top": {},
     "tui.editor.cursorDown": {},
     "tui.editor.cursorLeft": {},
@@ -152,46 +162,6 @@
     "app.tree.unfoldOrDown": {
       "issue": "#28",
       "reason": "Tree branch unfolding shortcut in /tree is planned for Phase 7 TUI parity."
-    },
-    "tui.altScreen.halfPageDown": {
-      "issue": "#28",
-      "reason": "Fullscreen half-page scroll down action is planned for Phase 7 TUI parity."
-    },
-    "tui.altScreen.halfPageUp": {
-      "issue": "#28",
-      "reason": "Fullscreen half-page scroll up action is planned for Phase 7 TUI parity."
-    },
-    "tui.altScreen.lineDown": {
-      "issue": "#28",
-      "reason": "Fullscreen single-line scroll down action is planned for Phase 7 TUI parity."
-    },
-    "tui.altScreen.lineUp": {
-      "issue": "#28",
-      "reason": "Fullscreen single-line scroll up action is planned for Phase 7 TUI parity."
-    },
-    "tui.altScreen.nextPrompt": {
-      "issue": "#28",
-      "reason": "Semantic next-prompt jump in Fullscreen Mode is planned for Phase 7 TUI parity."
-    },
-    "tui.altScreen.previousPrompt": {
-      "issue": "#28",
-      "reason": "Semantic previous-prompt jump in Fullscreen Mode is planned for Phase 7 TUI parity."
-    },
-    "tui.altScreen.search": {
-      "issue": "#28",
-      "reason": "Interactive transcript search in Fullscreen Mode is planned for Phase 7 TUI parity."
-    },
-    "tui.altScreen.searchClose": {
-      "issue": "#28",
-      "reason": "Close transcript search in Fullscreen Mode is planned for Phase 7 TUI parity."
-    },
-    "tui.altScreen.searchNext": {
-      "issue": "#28",
-      "reason": "Next transcript search match in Fullscreen Mode is planned for Phase 7 TUI parity."
-    },
-    "tui.altScreen.searchPrevious": {
-      "issue": "#28",
-      "reason": "Previous transcript search match in Fullscreen Mode is planned for Phase 7 TUI parity."
     }
   }
 }

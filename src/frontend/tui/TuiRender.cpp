@@ -19,6 +19,12 @@
 #include <vector>
 
 namespace pike::tui::detail {
+
+int EditorVisibleLineCap(int terminal_rows) {
+  const int thirty_pct = std::max(5, (terminal_rows * 3) / 10);
+  return std::clamp(thirty_pct, 1, std::max(1, terminal_rows - 6));
+}
+
 namespace {
 
 constexpr auto kSpinnerInterval = pike::EventLoop::Milliseconds{80};
@@ -26,11 +32,6 @@ constexpr std::size_t kMaxLiveUserBashOutputBytes =
     std::size_t{64} * std::size_t{1024};
 constexpr std::array<std::string_view, 10> kSpinnerFrames = {
     "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
-
-int EditorVisibleLineCap(int terminal_rows) {
-  const int thirty_pct = std::max(5, (terminal_rows * 3) / 10);
-  return std::clamp(thirty_pct, 1, std::max(1, terminal_rows - 6));
-}
 
 std::string RepeatRule(int count) {
   if (count <= 0) {

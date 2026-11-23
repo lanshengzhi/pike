@@ -142,80 +142,17 @@ void TuiController::RefreshCompletion(bool allow_exact) {
   }
   std::vector<CompletionItem> items;
   if (request->kind == CompletionRequest::Kind::kSlashCommand) {
-    const std::string_view query =
-        request->token.starts_with('/')
-            ? std::string_view{request->token}.substr(1)
-            : std::string_view{request->token};
-    struct ScoredSlashItem {
-      CompletionItem item{};
-      double score{0.0};
-      bool from_bare_skill{false};
-    };
-    std::vector<ScoredSlashItem> scored;
-    std::set<std::string> seen_inserts;
-    for (const SlashCommandSpec& command : BuiltinSlashCommands()) {
-      const std::string_view name =
-          command.name.starts_with('/') ? command.name.substr(1) : command.name;
-      const FuzzyMatchResult match = FuzzyMatch(query, name);
-      if (!match.matches) {
-        continue;
-      }
-      std::string insert{command.name};
-      seen_inserts.insert(insert);
-      scored.push_back(ScoredSlashItem{
-          .item =
-              CompletionItem{
-                  .label = insert + "  " + std::string{command.description},
-                  .insert = std::move(insert),
-                  .directory = false,
-              },
-          .score = match.score,
-          .from_bare_skill = false,
+    const std::vector<pike::session::ResourceCommand> resource_commands =
+        pike::session::ListResourceCommands(base_);
+    std::vector<ExtraSlashCommand> extras;
+    extras.reserve(resource_commands.size());
+    for (const pike::session::ResourceCommand& rc : resource_commands) {
+      extras.push_back(ExtraSlashCommand{
+          .name = rc.name,
+          .description = rc.description,
       });
     }
-    for (const pike::session::ResourceCommand& rc :
-         pike::session::ListResourceCommands(base_)) {
-      const std::string cmd = "/" + rc.name;
-      if (seen_inserts.contains(cmd)) {
-        continue;
-      }
-      const std::string_view rc_view{rc.name};
-      const bool is_skill = rc_view.starts_with("skill:");
-      const std::string_view bare = is_skill ? rc_view.substr(6) : rc_view;
-      const FuzzyMatchResult bare_match = FuzzyMatch(query, bare);
-      const FuzzyMatchResult full_match =
-          is_skill ? FuzzyMatch(query, rc_view) : FuzzyMatchResult{};
-      if (!bare_match.matches && !full_match.matches) {
-        continue;
-      }
-      const bool matched_bare = bare_match.matches;
-      const double score = matched_bare ? bare_match.score : full_match.score;
-      seen_inserts.insert(cmd);
-      scored.push_back(ScoredSlashItem{
-          .item =
-              CompletionItem{
-                  .label = cmd + "  " + rc.description,
-                  .insert = cmd,
-                  .directory = false,
-              },
-          .score = score,
-          .from_bare_skill = is_skill && !matched_bare,
-      });
-    }
-    std::sort(scored.begin(), scored.end(),
-              [](const ScoredSlashItem& a, const ScoredSlashItem& b) {
-                if (a.from_bare_skill != b.from_bare_skill) {
-                  return !a.from_bare_skill;
-                }
-                if (a.score != b.score) {
-                  return a.score < b.score;
-                }
-                return a.item.insert < b.item.insert;
-              });
-    items.reserve(scored.size());
-    for (ScoredSlashItem& entry : scored) {
-      items.push_back(std::move(entry.item));
-    }
+    items = CompleteSlashCommands(request->token, extras);
   } else {
     items =
         CompleteFilePaths(request->token, std::string{runtime_.WorkspaceRoot()},
@@ -227,7 +164,11 @@ void TuiController::RefreshCompletion(bool allow_exact) {
   }
   const bool exact_slash_match =
       request->kind == CompletionRequest::Kind::kSlashCommand &&
-      items.front().insert == request->token;
+      items.front().insert == request->token &&
+      std::none_of(items.begin() + 1, items.end(),
+                   [&request](const CompletionItem& item) {
+                     return item.insert.starts_with(request->token);
+                   });
   if (!allow_exact && (exact_slash_match ||
                        std::none_of(items.begin(), items.end(),
                                     [&request](const CompletionItem& item) {
@@ -925,6 +866,7 @@ bool TuiController::CycleDisplaySetting(const std::string& key,
     theme_ = Theme::Resolve(active_theme_selector_, base_.resources.themes,
                             terminal_colors_, caps_.true_color);
     transcript_.InvalidateAll();
+    RefreshStartupHeader();
     renderer_.RequestFullRedraw();
     next_status = "theme=" + active_theme_selector_;
     return true;

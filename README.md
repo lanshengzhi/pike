@@ -176,20 +176,25 @@ The TUI uses a self-contained line-buffered differential terminal renderer (`utf
 | `↑` / `↓` | Move between visual lines; on the first/last line they walk input history |
 | `Tab` | Open or refresh slash-command / `@path` completion |
 | `Esc` | Cancel a completion or selector; interrupt a running turn; clear `!` bash mode; double-press on empty editor runs `doubleEscapeAction` (`tree` / `fork` / `none`) |
-| `Ctrl+C` | Interrupt a running turn; close an overlay; clear input and press again within 500ms to exit |
+| `Ctrl+C` | Copy selection if active (`tui.input.copy`); interrupt a running turn; close an overlay; clear input (undoable via `Ctrl+-`) and press again within 500ms to exit |
 | `Ctrl+D` | Exit when the editor is empty, otherwise delete at cursor |
 | `Ctrl+Z` | Suspend Pike to the background (`SIGTSTP`) |
 | `Ctrl+L` | Clear/redraw the screen (or open the model selector per `keybindings.json`) |
-| `Ctrl+U` / `Ctrl+K` / `Ctrl+W` | Erase to start of line / end of line / previous word |
-| `←` `→`, `Home`, `End`, `Backspace`, `Delete` | UTF-8 aware cursor editing |
+| `Ctrl+U` / `Ctrl+K` / `Ctrl+W` / `Alt+D` | Kill to start of line / end of line / previous word / next word into the kill ring |
+| `Ctrl+Y` / `Alt+Y` | Yank most recent kill-ring entry / cycle earlier kill-ring entries after yank |
+| `Ctrl+-` | Undo the last editor change |
+| `Ctrl+]` / `Ctrl+Alt+]` | Jump forward / backward to the next typed character |
+| `Ctrl+PageUp` / `Ctrl+PageDown` | Page up / down within a tall prompt (`PageUp` / `PageDown` in regular mode) |
+| `←` `→`, `Alt+B`/`Alt+F`, `Home`, `End`, `Backspace`, `Delete` | UTF-8 aware character and word cursor editing |
+| `Shift+Ctrl+F`, `Ctrl+Up` / `Ctrl+Down` | Open fullscreen transcript search (`Enter` / `Shift+Enter` or `Ctrl+G` / `Shift+Ctrl+G` next/prev) and jump between user prompts |
 
 The editor is multi-line and scrolls with the caret, so long prompts stay editable inside a fixed bottom region. When idle, `Enter` submits the whole buffer; `Ctrl+J` (and `Shift+Enter` on terminals that report it) inserts a line break instead. While a run is active, `Enter` queues a Steering message and `Alt+Enter` queues a Follow-Up message; queued messages appear above the editor and can be restored into the editor with `Alt+Up`. Keybindings are customizable via `<agent-dir>/keybindings.json` and inspectable with `/hotkeys`.
 
 ### Input history and completion
 
-Submitted prompts are kept in a process-local history: `↑` on the first line recalls the previous prompt, `↓` on the last line walks back to the draft you were typing. Nothing is written to disk, and blank or repeated prompts are not recorded.
+Submitted prompts are kept in process memory (and seeded with recent persisted user prompts): `↑` on the first line recalls the previous prompt, `↓` on the last line walks back to the draft you were typing (dedicated `historyPrevious`/`historyNext` bindings are also configurable). Blank and adjacent duplicate entries are deduplicated.
 
-Typing `/` at the start of the editor lists the slash commands; typing `@` anywhere lists workspace files. Both use the same inline selector: `↑`/`↓` to choose, `Enter` to accept, `Esc` to cancel. Accepting only edits the prompt, so a stray `Enter` never starts a run. File completion walks at most 2000 entries, 8 levels deep and 50 results, never follows directory symlinks, and skips `.git` and `node_modules`, so it stays inside the workspace. A fully typed command or path closes the list and leaves `Enter` to submit.
+Typing `/` at the start of the editor lists built-in and resource slash commands; typing `@` anywhere lists workspace files (including quoted `@"path with spaces"` tokens). Both use fuzzy scoring and the inline selector (`autocompleteMaxVisible`, `↑`/`↓` or `PageUp`/`PageDown` to navigate, `Enter` to accept, `Esc` to cancel). Accepting only edits the prompt, so a stray `Enter` never starts a run. File completion walks at most 2000 entries, 8 levels deep and 50 results, never follows directory symlinks, and skips `.git` and `node_modules`, so it stays inside the workspace. A uniquely typed command closes the list and leaves `Enter` to submit.
 
 ## Configuration
 

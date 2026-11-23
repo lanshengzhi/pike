@@ -39,6 +39,19 @@ struct LiveUserBashState {
   std::string cancel_key{"esc"};
 };
 
+struct CardSpan {
+  std::string record_id{};
+  int start_row{0};  // 0-based inclusive starting document row
+  int end_row{0};    // 0-based exclusive ending document row
+  bool is_tool{false};
+  bool is_thinking{false};
+};
+
+struct TranscriptLayoutMeta {
+  std::vector<int> prompt_rows{};
+  std::vector<CardSpan> card_spans{};
+};
+
 struct TranscriptRenderOptions {
   bool expand_tools{false};
   bool hide_thinking{false};
@@ -67,15 +80,30 @@ class TranscriptView {
     ++generation_;
   }
 
+  void ToggleRecordExpanded(const std::string& record_id);
+  void ClearRecordOverrides();
+  void ClearToolOverrides();
+  void ClearThinkingOverrides();
+
   [[nodiscard]] std::vector<std::string> Render(
       const pike::session::ReadModelBase& base, int width, const Theme& theme,
       const TranscriptRenderOptions& options);
+
+  [[nodiscard]] const TranscriptLayoutMeta& LastLayoutMeta() const noexcept {
+    return last_layout_meta_;
+  }
 
   [[nodiscard]] std::uint64_t cache_misses() const noexcept {
     return cache_misses_;
   }
 
  private:
+  enum class OverrideKind : std::uint8_t {
+    kUnknown = 0,
+    kTool,
+    kThinking,
+  };
+
   struct CacheKey {
     int width{0};
     std::uint64_t generation{0};
@@ -94,12 +122,14 @@ class TranscriptView {
   struct CachedEntry {
     CacheKey key{};
     std::vector<std::string> lines{};
+    int thinking_line_count{0};
   };
 
   std::vector<std::string> RenderRecord(
       const std::string& record_id,
       const pike::session::ConversationRecord& record, int width,
-      const Theme& theme, const TranscriptRenderOptions& options);
+      const Theme& theme, const TranscriptRenderOptions& options,
+      int* thinking_lines_out = nullptr);
 
   std::vector<std::string> RenderNotice(const TranscriptNotice& notice,
                                         int width, const Theme& theme,
@@ -111,10 +141,12 @@ class TranscriptView {
                       std::vector<std::string>& lines) const;
 
   std::unordered_map<std::string, CachedEntry> cache_{};
+  std::unordered_map<std::string, OverrideKind> record_overrides_{};
   std::unordered_map<std::string, std::uint32_t> image_ids_{};
   std::uint32_t next_kitty_image_id_{1};
   std::vector<TranscriptNotice> notices_{};
   std::vector<std::string> startup_header_lines_{};
+  TranscriptLayoutMeta last_layout_meta_{};
   std::uint64_t generation_{1};
   std::uint64_t cache_misses_{0};
 };

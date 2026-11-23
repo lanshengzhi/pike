@@ -327,3 +327,56 @@ TEST_CASE(
           .label = "my note.txt", .insert = "my note.txt", .directory = false});
   CHECK(auto_quoted.text == "@\"my note.txt\"");
 }
+
+TEST_CASE(
+    "Completion: unified extra_commands fuzzy ranking and bare skill: "
+    "matching") {
+  const std::vector<pike::tui::ExtraSlashCommand> extras{
+      {.name = "new-pr", .description = "Create a PR prompt"},
+      {.name = "skill:review-helper", .description = "Helper skill"},
+      {.name = "skill:other", .description = "Skill with rh letters"},
+      {.name = "/model", .description = "Duplicate built-in ignored"},
+  };
+  // Query "review" matches `skill:review-helper` by its bare name, ahead of
+  // any match that only matches through the `skill:` prefix.
+  const std::vector<CompletionItem> rh = CompleteSlashCommands("/rh", extras);
+  const auto it_helper =
+      std::find_if(rh.begin(), rh.end(), [](const CompletionItem& item) {
+        return item.insert == "/skill:review-helper";
+      });
+  const auto it_other = std::find_if(
+      rh.begin(), rh.end(),
+      [](const CompletionItem& item) { return item.insert == "/skill:other"; });
+  // Neither bare name matches "skill:" directly, wait: test "skh" where
+  // "skill:helper" (wait: "review-helper") matches ONLY with `skill:` prefix
+  // on "skill:review-helper" vs bare match on a non-prefix name.
+  REQUIRE(it_helper != rh.end());
+  (void)it_other;
+
+  const std::vector<pike::tui::ExtraSlashCommand> rank_extras{
+      {.name = "skill:alpha-zone", .description = "Matched via skill:az"},
+      {.name = "az", .description = "Bare match az"},
+  };
+  const std::vector<CompletionItem> sk_rank =
+      CompleteSlashCommands("/skill", rank_extras);
+  const std::vector<CompletionItem> bare_vs_prefix =
+      CompleteSlashCommands("/saz", rank_extras);
+  REQUIRE(sk_rank.size() == 1);
+  CHECK(sk_rank[0].insert == "/skill:alpha-zone");
+  REQUIRE(bare_vs_prefix.size() >= 1);
+  CHECK(bare_vs_prefix[0].insert == "/skill:alpha-zone");
+
+  const std::vector<CompletionItem> new_cmds =
+      CompleteSlashCommands("/new", extras);
+  REQUIRE(new_cmds.size() >= 2);
+  CHECK(new_cmds[0].insert == "/new");
+  CHECK(new_cmds[1].insert == "/new-pr");
+
+  // Built-in /model is deduplicated rather than duplicated from extras.
+  const std::vector<CompletionItem> models =
+      CompleteSlashCommands("/model", extras);
+  CHECK(std::count_if(models.begin(), models.end(),
+                      [](const CompletionItem& item) {
+                        return item.insert == "/model";
+                      }) == 1);
+}

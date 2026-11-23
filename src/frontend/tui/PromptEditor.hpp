@@ -137,10 +137,16 @@ class PromptEditor {
     std::size_t paste_counter{0};
   };
 
+  struct KillEntry {
+    std::string text{};
+    std::map<std::size_t, std::string> pastes{};
+  };
+
   void SnapCursor();
   void PruneOrphanedPastes();
   void PushUndoSnapshot();
   void PushKill(std::string deleted, bool prepend, bool accumulate);
+  [[nodiscard]] std::string MaterializeKillEntry(const KillEntry& entry);
   void ResetActionState(LastAction next = LastAction::kNone);
   bool MoveVisualLines(int wrap_width, int delta_lines);
 
@@ -148,7 +154,7 @@ class PromptEditor {
   std::size_t cursor_{0};
   std::map<std::size_t, std::string> pastes_{};
   std::size_t paste_counter_{0};
-  std::vector<std::string> kill_ring_{};
+  std::vector<KillEntry> kill_ring_{};
   std::vector<UndoSnapshot> undo_stack_{};
   LastAction last_action_{LastAction::kNone};
   std::optional<YankRange> yank_range_{};

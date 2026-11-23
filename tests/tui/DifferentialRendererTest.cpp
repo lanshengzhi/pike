@@ -839,3 +839,313 @@ TEST_CASE(
     CHECK(writes.empty());
   }
 }
+
+TEST_CASE(
+    "DifferentialRenderer: half-page/line scroll, search corpus & "
+    "highlighting, "
+    "search box, flash, scrollbar drag, and word/line selection") {
+  const Theme theme = Theme::Dark(true);
+  const std::string match_bg =
+      theme.BgSgr(pike::tui::ThemeToken::kSearchMatchBg);
+  const std::string match_fg =
+      theme.FgSgr(pike::tui::ThemeToken::kSearchMatchText);
+
+  SUBCASE(
+      "scroll half-page, line, ScrollTo, DocumentRowAt, and scrollbar drag") {
+    std::vector<std::string> writes;
+    DifferentialRenderer renderer(
+        -1, TuiMode::kFullscreen,
+        [&writes](std::string_view chunk) { writes.emplace_back(chunk); });
+    renderer.SetSize(40, 10);
+    renderer.SetScrollbarMode(ScrollbarMode::kAlways);
+
+    FrameInput frame;
+    for (int i = 0; i < 30; ++i) {
+      frame.transcript_lines.push_back("row " + std::to_string(i) +
+                                       " alpha_word beta");
+    }
+    frame.dock_lines = {"> ", "footer"};
+    frame.theme = &theme;
+
+    renderer.RenderFrame(frame);
+    REQUIRE(renderer.transcript_viewport_height() == 8);
+    CHECK(renderer.scrollbar_shown());
+    CHECK(renderer.scroll_top() == 22);
+    CHECK(renderer.max_scroll_top() == 22);
+
+    renderer.ScrollToTop();
+    CHECK(renderer.scroll_top() == 0);
+    renderer.ScrollHalfPage(1);
+    CHECK(renderer.scroll_top() == 4);
+    renderer.ScrollBy(1);
+    CHECK(renderer.scroll_top() == 5);
+    renderer.ScrollHalfPage(-1);
+    CHECK(renderer.scroll_top() == 1);
+    renderer.ScrollTo(10, /*disable_follow=*/true);
+    CHECK(renderer.scroll_top() == 10);
+    CHECK_FALSE(renderer.following_end());
+
+    const auto doc_row = renderer.DocumentRowAt(2);
+    REQUIRE(doc_row.has_value());
+    CHECK(*doc_row == 12);
+    CHECK_FALSE(renderer.DocumentRowAt(8).has_value());
+
+    // Scrollbar click/drag maps y proportionally without starting selection.
+    CHECK(renderer.IsOnScrollbar(39, 0));
+    CHECK_FALSE(renderer.IsOnScrollbar(38, 0));
+    CHECK(renderer.BeginScrollbarDrag(39, 0));
+    CHECK(renderer.scrollbar_dragging());
+    CHECK_FALSE(renderer.SelectedText().has_value());
+    renderer.UpdateScrollbarDrag(7);
+    CHECK(renderer.scroll_top() > 10);
+    renderer.EndScrollbarDrag();
+    CHECK_FALSE(renderer.scrollbar_dragging());
+
+    // Double-click word selection & triple-click line selection.
+    renderer.ScrollTo(0, /*disable_follow=*/true);
+    renderer.RenderFrame(frame);
+    CHECK(renderer.SelectWordAt(7, 0));
+    const auto word = renderer.SelectedText();
+    REQUIRE(word.has_value());
+    CHECK(*word == "alpha_word");
+
+    CHECK(renderer.SelectLineAt(3));
+    const auto full_line = renderer.SelectedText();
+    REQUIRE(full_line.has_value());
+    CHECK(*full_line == "row 3 alpha_word beta");
+
+    // Top-right flash stops before the rightmost scrollbar column when shown.
+    renderer.SetFlashMessage("Prompt 1/2");
+    renderer.RenderFrame(frame);
+    const std::string& row0 = renderer.last_screen()[0];
+    CHECK(StripAnsi(row0).find("Prompt 1/2") != std::string::npos);
+    CHECK(VisibleWidth(row0) == 40);
+    const pike::tui::SlicedSegment last_col =
+        pike::tui::SliceByColumn(row0, 39, 40);
+    CHECK(last_col.text.find("\x1b[7m") == std::string::npos);
+    CHECK(last_col.text.find("Prompt") == std::string::npos);
+    renderer.ClearFlashMessage();
+  }
+
+  SUBCASE(
+      "fullscreen search corpus, wrapped match, theme highlights, box, and "
+      "flash") {
+    std::vector<std::string> writes;
+    DifferentialRenderer renderer(
+        -1, TuiMode::kFullscreen,
+        [&writes](std::string_view chunk) { writes.emplace_back(chunk); });
+    renderer.SetSize(80, 14);
+    renderer.SetScrollbarMode(ScrollbarMode::kAuto);
+
+    FrameInput frame;
+    frame.transcript_lines = {
+        "\x1b[32mFirst wrapped needle\x1b[0m",
+        "   ACROSS   lines here",
+        "line two",
+        "line three",
+        "line four",
+        "line five",
+        "line six",
+        "line seven",
+        "line eight",
+        "line nine",
+        "line ten",
+        "Second NEEDLE across\x1b[1m lines\x1b[0m",
+        "line twelve",
+        "line thirteen",
+    };
+    frame.dock_lines = {"> ", "footer"};
+    frame.theme = &theme;
+
+    renderer.RenderFrame(frame);
+    renderer.ScrollToTop();
+    renderer.OpenSearch("Shift+Enter", "Enter");
+    renderer.RenderFrame(frame);
+    {
+      std::string empty_box;
+      for (const auto& s : renderer.last_screen()) {
+        empty_box += StripAnsi(s) + "\n";
+      }
+      CHECK(empty_box.find("Find in transcript") != std::string::npos);
+      CHECK(empty_box.find("Shift+Enter") != std::string::npos);
+      CHECK(empty_box.find("Enter") != std::string::npos);
+    }
+
+    // Search spans wrapped lines case-insensitively with whitespace folding.
+    renderer.SetSearchQuery("needle   across lines");
+    CHECK(renderer.search_match_count() == 2);
+    CHECK(renderer.search_selected_index() == 0);
+    REQUIRE(renderer.search_matches()[0].segments.size() == 3);
+    CHECK(renderer.search_matches()[0].segments[0].row == 0);
+    CHECK(renderer.search_matches()[0].segments[1].row == 1);
+    CHECK(renderer.search_matches()[0].segments[2].row == 1);
+
+    // NextSearchMatch cycles to match 2/2 and scrolls down; Previous wraps.
+    renderer.NextSearchMatch();
+    CHECK(renderer.search_selected_index() == 1);
+    renderer.NextSearchMatch();
+    CHECK(renderer.search_selected_index() == 0);
+    renderer.PreviousSearchMatch();
+    CHECK(renderer.search_selected_index() == 1);
+    renderer.PreviousSearchMatch();
+    CHECK(renderer.search_selected_index() == 0);
+
+    renderer.RenderFrame(frame);
+    const auto& screen = renderer.last_screen();
+    // Active match highlights with kSearchMatchBg + kSearchMatchText +
+    // bold/inv.
+    CHECK(screen[0].find(match_bg) != std::string::npos);
+    CHECK(screen[0].find(match_fg) != std::string::npos);
+    CHECK(screen[0].find("\x1b[1;7m") != std::string::npos);
+
+    std::string screen_plain;
+    for (const auto& s : screen) {
+      screen_plain += StripAnsi(s) + "\n";
+    }
+    CHECK(screen_plain.find("1/2") != std::string::npos);
+
+    // Hit-test navigation arrows on bottom border of search box.
+    int prev_x = -1;
+    int prev_y = -1;
+    int next_x = -1;
+    int next_y = -1;
+    for (int y = 0; y < static_cast<int>(screen.size()); ++y) {
+      const std::string p = StripAnsi(screen[static_cast<std::size_t>(y)]);
+      for (int x = 0; x < static_cast<int>(p.size()); ++x) {
+        const int dir = renderer.SearchNavDirectionAt(x, y);
+        if (dir < 0 && prev_x < 0) {
+          prev_x = x;
+          prev_y = y;
+        } else if (dir > 0 && next_x < 0) {
+          next_x = x;
+          next_y = y;
+        }
+      }
+    }
+    CHECK(prev_x >= 0);
+    CHECK(next_x >= 0);
+    CHECK(renderer.IsPointInSearchBox(prev_x, prev_y));
+    CHECK(renderer.IsPointInSearchBox(next_x, next_y));
+
+    // Flash renders below search box when search is open, and at row 0 when
+    // search is closed.
+    renderer.SetFlashMessage("Prompt 1/2");
+    renderer.RenderFrame(frame);
+    CHECK(StripAnsi(renderer.last_screen()[4]).find("Prompt 1/2") !=
+          std::string::npos);
+    CHECK(renderer.last_screen()[4].find("\x1b[7m") != std::string::npos);
+
+    // Unmatched query displays "No matches".
+    renderer.SetSearchQuery("doesnotexist");
+    renderer.RenderFrame(frame);
+    CHECK(renderer.search_match_count() == 0);
+    std::string nomatch_plain;
+    for (const auto& s : renderer.last_screen()) {
+      nomatch_plain += StripAnsi(s) + "\n";
+    }
+    CHECK(nomatch_plain.find("No matches") != std::string::npos);
+
+    renderer.CloseSearch();
+    renderer.RenderFrame(frame);
+    CHECK(StripAnsi(renderer.last_screen()[0]).find("Prompt 1/2") !=
+          std::string::npos);
+    renderer.ClearFlashMessage();
+    renderer.RenderFrame(frame);
+    CHECK(StripAnsi(renderer.last_screen()[0]).find("Prompt 1/2") ==
+          std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "TranscriptView: tracks prompt_rows/card_spans and toggles single cards "
+    "without invalidating siblings") {
+  const Theme theme = Theme::Dark(true);
+  pike::session::ReadModelBase base;
+  base.records = {
+      pike::session::ReadRecord{
+          .id = "u1",
+          .record = pike::session::UserPromptRecord{.text = "first prompt"},
+      },
+      pike::session::ReadRecord{
+          .id = "a1",
+          .record =
+              pike::session::AssistantTurnRecord{
+                  .text = "reply body",
+                  .reasoning = "thought line 1\nthought line 2",
+              },
+      },
+      pike::session::ReadRecord{
+          .id = "t1",
+          .record =
+              pike::session::ToolExecutionRecord{
+                  .tool_call_id = "c1",
+                  .tool_name = "read",
+                  .arguments_json = R"({"path":"a.txt"})",
+                  .success = true,
+                  .content = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12",
+              },
+      },
+      pike::session::ReadRecord{
+          .id = "t2",
+          .record =
+              pike::session::ToolExecutionRecord{
+                  .tool_call_id = "c2",
+                  .tool_name = "read",
+                  .arguments_json = R"({"path":"b.txt"})",
+                  .success = true,
+                  .content = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12",
+              },
+      },
+      pike::session::ReadRecord{
+          .id = "u2",
+          .record = pike::session::UserPromptRecord{.text = "second prompt"},
+      },
+  };
+  base.lineage = {"u1", "a1", "t1", "t2", "u2"};
+
+  TranscriptView view;
+  TranscriptRenderOptions opts;
+  opts.expand_tools = false;
+  opts.hide_thinking = true;
+
+  const auto initial_lines = view.Render(base, 60, theme, opts);
+  CHECK(view.cache_misses() == 5);
+  const auto& meta = view.LastLayoutMeta();
+  REQUIRE(meta.prompt_rows.size() == 2);
+  CHECK(meta.prompt_rows[0] == 0);
+  CHECK(meta.prompt_rows[1] > meta.prompt_rows[0]);
+  REQUIRE(meta.card_spans.size() == 3);
+  CHECK(meta.card_spans[0].record_id == "a1");
+  CHECK(meta.card_spans[0].is_thinking);
+  CHECK_FALSE(meta.card_spans[0].is_tool);
+  CHECK(meta.card_spans[1].record_id == "t1");
+  CHECK(meta.card_spans[1].is_tool);
+  CHECK(meta.card_spans[2].record_id == "t2");
+  CHECK(meta.card_spans[2].is_tool);
+
+  // Toggling t1 misses cache ONLY for t1 (+1), leaving u1, a1, t2, u2 cached.
+  view.ToggleRecordExpanded("t1");
+  const auto expanded_t1 = view.Render(base, 60, theme, opts);
+  CHECK(view.cache_misses() == 6);
+  CHECK(expanded_t1.size() > initial_lines.size());
+
+  // Toggling thinking card a1 misses cache ONLY for a1 (+1).
+  view.ToggleRecordExpanded("a1");
+  const auto expanded_a1 = view.Render(base, 60, theme, opts);
+  CHECK(view.cache_misses() == 7);
+  CHECK(StripAnsi(
+            expanded_a1[static_cast<std::size_t>(meta.card_spans[0].start_row)])
+            .find("thought line 1") != std::string::npos);
+
+  // ClearToolOverrides resets t1 without disturbing a1's thinking override.
+  view.ClearToolOverrides();
+  const auto after_clear_tools = view.Render(base, 60, theme, opts);
+  CHECK(after_clear_tools.size() < expanded_a1.size());
+  CHECK(StripAnsi(after_clear_tools[static_cast<std::size_t>(
+                      meta.card_spans[0].start_row)])
+            .find("thought line 1") != std::string::npos);
+
+  view.ClearThinkingOverrides();
+  const auto after_clear_all = view.Render(base, 60, theme, opts);
+  CHECK(after_clear_all == initial_lines);
+}

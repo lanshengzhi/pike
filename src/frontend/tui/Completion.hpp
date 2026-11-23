@@ -87,9 +87,18 @@ struct FileSearchLimits {
     std::string_view text, std::size_t cursor);
 
 // Existing interactive slash commands matching `prefix` (which includes the
-// leading '/'), ranked by FuzzyMatch score (ties broken lexicographically).
+// leading '/'), including any optional resource prompt/skill commands in
+// `extra_commands`, ranked by FuzzyMatch score (with bare `skill:` matches
+// ordered alongside non-skill commands before `skill:`-prefix-only matches;
+// ties broken lexicographically).
+struct ExtraSlashCommand {
+  std::string_view name{};
+  std::string_view description{};
+};
+
 [[nodiscard]] std::vector<CompletionItem> CompleteSlashCommands(
-    std::string_view prefix);
+    std::string_view prefix,
+    std::span<const ExtraSlashCommand> extra_commands = {});
 
 // Bounded, workspace-confined relative path completion. Directory symlinks are
 // listed but never followed, `.git` and `node_modules` are skipped, and the

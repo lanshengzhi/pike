@@ -448,33 +448,36 @@ TEST_CASE("PromptEditor: atomic paste marker navigation, deletion, and reset") {
     editor.InsertText("[paste #1 +11 lines]");
     CHECK(editor.ExpandedText() == editor.text());
 
-    editor.Clear();
-    editor.InsertText("A");
-    editor.InsertPaste(p2);  // now #1 again after Clear()
-    editor.InsertText("B");
-    CHECK(editor.text() == "A[paste #1 1005 chars]B");
-    CHECK(editor.MoveHome());
-    CHECK(editor.MoveRight());  // before marker
-    CHECK(editor.DeleteAtCursor());
-    CHECK(editor.text() == "AB");
-    editor.InsertText("[paste #1 1005 chars]");
-    CHECK(editor.ExpandedText() == editor.text());
+    PromptEditor del_editor;
+    del_editor.InsertText("A");
+    del_editor.InsertPaste(p2);
+    del_editor.InsertText("B");
+    CHECK(del_editor.text() == "A[paste #1 1005 chars]B");
+    CHECK(del_editor.MoveHome());
+    CHECK(del_editor.MoveRight());  // before marker
+    CHECK(del_editor.DeleteAtCursor());
+    CHECK(del_editor.text() == "AB");
+    del_editor.InsertText("[paste #1 1005 chars]");
+    CHECK(del_editor.ExpandedText() == del_editor.text());
 
     // ErasePreviousWord deletes trailing word without eating marker, then
-    // deletes marker atomically.
-    editor.Clear();
-    editor.InsertText("pre ");
-    editor.InsertPaste(p1);
-    editor.InsertText("tail");
-    CHECK(editor.ErasePreviousWord());
-    CHECK(editor.text() == "pre [paste #1 +11 lines]");
-    CHECK(editor.ErasePreviousWord());
-    CHECK(editor.text() == "pre ");
-    editor.InsertText("[paste #1 +11 lines]");
-    CHECK(editor.ExpandedText() == editor.text());
+    // kills the marker atomically while preserving its payload for Yank().
+    PromptEditor word_editor;
+    word_editor.InsertText("pre ");
+    word_editor.InsertPaste(p1);
+    word_editor.InsertText("tail");
+    CHECK(word_editor.ErasePreviousWord());
+    CHECK(word_editor.text() == "pre [paste #1 +11 lines]");
+    CHECK(word_editor.ErasePreviousWord());
+    CHECK(word_editor.text() == "pre ");
+    CHECK(word_editor.Yank());
+    CHECK(word_editor.text() == "pre [paste #1 +11 lines]tail");
+    CHECK(word_editor.ExpandedText() == "pre " + p1 + "tail");
   }
 
-  SUBCASE("EraseToLineStart, EraseToLineEnd, and SetText clean marker state") {
+  SUBCASE(
+      "EraseToLineStart and EraseToLineEnd retain kill-ring paste payloads "
+      "for Yank while SetText prunes unused orphans") {
     PromptEditor editor;
     editor.InsertText("keep\n");
     editor.InsertPaste(p1);
@@ -482,21 +485,24 @@ TEST_CASE("PromptEditor: atomic paste marker navigation, deletion, and reset") {
     editor.InsertPaste(p2);
     CHECK(editor.EraseToLineStart());
     CHECK(editor.text() == "keep\n");
-    editor.InsertText("[paste #1 +11 lines] [paste #2 1005 chars]");
-    CHECK(editor.ExpandedText() == editor.text());
+    CHECK(editor.Yank());
+    CHECK(editor.text() == "keep\n[paste #1 +11 lines] [paste #2 1005 chars]");
+    CHECK(editor.ExpandedText() == "keep\n" + p1 + " " + p2);
 
-    editor.Clear();
-    editor.InsertPaste(p1);
-    CHECK(editor.MoveHome());
-    CHECK(editor.EraseToLineEnd());
-    CHECK(editor.empty());
-    editor.InsertText("[paste #1 +11 lines]");
-    CHECK(editor.ExpandedText() == editor.text());
+    PromptEditor line_end_editor;
+    line_end_editor.InsertPaste(p1);
+    CHECK(line_end_editor.MoveHome());
+    CHECK(line_end_editor.EraseToLineEnd());
+    CHECK(line_end_editor.empty());
+    CHECK(line_end_editor.Yank());
+    CHECK(line_end_editor.text() == "[paste #1 +11 lines]");
+    CHECK(line_end_editor.ExpandedText() == p1);
 
-    editor.SetText("fresh");
-    editor.InsertPaste(p2);
-    CHECK(editor.text() == "fresh[paste #1 1005 chars]");
-    CHECK(editor.ExpandedText() == "fresh" + p2);
+    PromptEditor set_text_editor;
+    set_text_editor.SetText("fresh");
+    set_text_editor.InsertPaste(p2);
+    CHECK(set_text_editor.text() == "fresh[paste #1 1005 chars]");
+    CHECK(set_text_editor.ExpandedText() == "fresh" + p2);
   }
 }
 
@@ -555,21 +561,22 @@ TEST_CASE(
     if (i > 0) big_paste.push_back('\n');
     big_paste += "line";
   }
-  editor.Clear();
-  editor.InsertText("pre ");
-  editor.InsertPaste(big_paste);
-  editor.InsertText(" post");
-  const std::size_t marker_pos = editor.text().find("[paste #1 +12 lines]");
-  const std::size_t post_pos = editor.text().find("post");
-  CHECK(editor.MoveWordLeft());  // before "post"
-  CHECK(editor.cursor() == post_pos);
-  CHECK(editor.MoveWordLeft());  // jumps over entire atomic marker
-  CHECK(editor.cursor() == marker_pos);
-  CHECK(editor.MoveWordRight());  // jumps over entire atomic marker
-  CHECK(editor.cursor() == marker_pos + 20);
-  CHECK(editor.MoveWordLeft());
-  CHECK(editor.EraseNextWord());
-  CHECK(editor.text() == "pre  post");
+  PromptEditor paste_word_editor;
+  paste_word_editor.InsertText("pre ");
+  paste_word_editor.InsertPaste(big_paste);
+  paste_word_editor.InsertText(" post");
+  const std::size_t marker_pos =
+      paste_word_editor.text().find("[paste #1 +12 lines]");
+  const std::size_t post_pos = paste_word_editor.text().find("post");
+  CHECK(paste_word_editor.MoveWordLeft());  // before "post"
+  CHECK(paste_word_editor.cursor() == post_pos);
+  CHECK(paste_word_editor.MoveWordLeft());  // jumps over entire atomic marker
+  CHECK(paste_word_editor.cursor() == marker_pos);
+  CHECK(paste_word_editor.MoveWordRight());  // jumps over entire atomic marker
+  CHECK(paste_word_editor.cursor() == marker_pos + 20);
+  CHECK(paste_word_editor.MoveWordLeft());
+  CHECK(paste_word_editor.EraseNextWord());
+  CHECK(paste_word_editor.text() == "pre  post");
 }
 
 TEST_CASE(
@@ -655,15 +662,15 @@ TEST_CASE(
     if (i > 0) big_paste.push_back('\n');
     big_paste += "row";
   }
-  editor.Clear();
-  editor.InsertText("x ");
-  editor.InsertPaste(big_paste);
-  editor.InsertText(" pack");
-  editor.MoveHome();
-  CHECK(editor.JumpForward("p"));
-  CHECK(editor.cursor() == editor.text().find("pack"));
-  CHECK(editor.JumpBackward("x"));
-  CHECK(editor.cursor() == 0);
+  PromptEditor jump_paste_editor;
+  jump_paste_editor.InsertText("x ");
+  jump_paste_editor.InsertPaste(big_paste);
+  jump_paste_editor.InsertText(" pack");
+  jump_paste_editor.MoveHome();
+  CHECK(jump_paste_editor.JumpForward("p"));
+  CHECK(jump_paste_editor.cursor() == jump_paste_editor.text().find("pack"));
+  CHECK(jump_paste_editor.JumpBackward("x"));
+  CHECK(jump_paste_editor.cursor() == 0);
 }
 
 TEST_CASE(
@@ -689,15 +696,17 @@ TEST_CASE(
     if (i > 0) big_paste.push_back('\n');
     big_paste += "row";
   }
-  editor.Clear();
-  editor.InsertText("top1\ntop2\n");
-  editor.InsertPaste(big_paste);
-  editor.InsertText("\nbottom1\nbottom2");
-  editor.MoveHome();  // row 0 of bottom2
-  CHECK(editor.MovePageUp(10, 2));
-  const std::size_t m_begin = editor.text().find("[paste #1 +12 lines]");
+  PromptEditor page_paste_editor;
+  page_paste_editor.InsertText("top1\ntop2\n");
+  page_paste_editor.InsertPaste(big_paste);
+  page_paste_editor.InsertText("\nbottom1\nbottom2");
+  page_paste_editor.MoveHome();  // row 0 of bottom2
+  CHECK(page_paste_editor.MovePageUp(10, 2));
+  const std::size_t m_begin =
+      page_paste_editor.text().find("[paste #1 +12 lines]");
   const std::size_t m_end = m_begin + 20;
-  CHECK((editor.cursor() <= m_begin || editor.cursor() >= m_end));
+  CHECK((page_paste_editor.cursor() <= m_begin ||
+         page_paste_editor.cursor() >= m_end));
 }
 
 TEST_CASE(
@@ -750,4 +759,40 @@ TEST_CASE(
   CHECK(editor.Undo());
   CHECK(editor.text() == "prefix [paste #1 +12 lines]");
   CHECK(editor.ExpandedText() == "prefix " + big_paste);
+
+  // Killing a paste marker and yanking directly (without Undo first) expands
+  // to the full original payload, and Clear() is undoable with paste payloads
+  // intact.
+  PromptEditor kill_clear_editor;
+  kill_clear_editor.InsertText("lead ");
+  kill_clear_editor.InsertPaste(big_paste);
+  CHECK(kill_clear_editor.EraseToLineStart());
+  CHECK(kill_clear_editor.empty());
+  CHECK(kill_clear_editor.Yank());
+  CHECK(kill_clear_editor.text() == "lead [paste #1 +12 lines]");
+  CHECK(kill_clear_editor.ExpandedText() == "lead " + big_paste);
+
+  kill_clear_editor.Clear();
+  CHECK(kill_clear_editor.empty());
+  CHECK(kill_clear_editor.Undo());
+  CHECK(kill_clear_editor.text() == "lead [paste #1 +12 lines]");
+  CHECK(kill_clear_editor.ExpandedText() == "lead " + big_paste);
+
+  // Killing [paste #1], Clear() (resets paste_counter_ to 0), inserting a
+  // distinct paste (#1), and Yanking the killed paste renumbers on collision so
+  // both expand to their respective payloads.
+  std::string other_paste;
+  for (int i = 0; i < 12; ++i) {
+    if (i > 0) other_paste.push_back('\n');
+    other_paste += "other-" + std::to_string(i);
+  }
+  PromptEditor renumber_editor;
+  renumber_editor.InsertPaste(big_paste);
+  CHECK(renumber_editor.EraseToLineStart());
+  renumber_editor.Clear();
+  renumber_editor.InsertPaste(other_paste);
+  REQUIRE(renumber_editor.text() == "[paste #1 +12 lines]");
+  CHECK(renumber_editor.Yank());
+  CHECK(renumber_editor.text() == "[paste #1 +12 lines][paste #2 +12 lines]");
+  CHECK(renumber_editor.ExpandedText() == other_paste + big_paste);
 }

@@ -715,7 +715,7 @@ TEST_CASE(
   // /hotkeys opens keybindings reference modal; PageDown scrolls to app.*.
   CHECK(process->Write("/hotkeys\r"));
   CHECK(process->WaitFor("Hotkeys", 5000));
-  CHECK(process->Write("\x1b[6~\x1b[6~"));
+  CHECK(process->Write("\x1b[6~\x1b[6~\x1b[6~\x1b[6~"));
   CHECK(process->WaitFor("shift+tab", 5000));
   CHECK(process->Write("\x1b"));
 

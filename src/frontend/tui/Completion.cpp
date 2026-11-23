@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <set>
 #include <system_error>
 #include <utility>
 
@@ -362,10 +363,18 @@ std::optional<CompletionRequest> DetectCompletion(std::string_view text,
   return std::nullopt;
 }
 
-std::vector<CompletionItem> CompleteSlashCommands(std::string_view prefix) {
+std::vector<CompletionItem> CompleteSlashCommands(
+    std::string_view prefix,
+    std::span<const ExtraSlashCommand> extra_commands) {
   const std::string_view query =
       prefix.starts_with('/') ? prefix.substr(1) : prefix;
-  std::vector<ScoredItem> scored;
+  struct ScoredSlashItem {
+    CompletionItem item{};
+    double score{0.0};
+    bool matched_only_with_skill_prefix{false};
+  };
+  std::vector<ScoredSlashItem> scored;
+  std::set<std::string> seen_inserts;
   for (const SlashCommandSpec& command : kSlashCommands) {
     const std::string_view name =
         command.name.starts_with('/') ? command.name.substr(1) : command.name;
@@ -373,19 +382,58 @@ std::vector<CompletionItem> CompleteSlashCommands(std::string_view prefix) {
     if (!match.matches) {
       continue;
     }
-    scored.push_back(ScoredItem{
+    std::string insert{command.name};
+    seen_inserts.insert(insert);
+    scored.push_back(ScoredSlashItem{
         .item =
             CompletionItem{
-                .label = std::string{command.name} + "  " +
-                         std::string{command.description},
-                .insert = std::string{command.name},
+                .label = insert + "  " + std::string{command.description},
+                .insert = std::move(insert),
                 .directory = false,
             },
         .score = match.score,
+        .matched_only_with_skill_prefix = false,
+    });
+  }
+  for (const ExtraSlashCommand& extra : extra_commands) {
+    const std::string_view raw =
+        extra.name.starts_with('/') ? extra.name.substr(1) : extra.name;
+    if (raw.empty()) {
+      continue;
+    }
+    std::string cmd = "/" + std::string{raw};
+    if (seen_inserts.contains(cmd)) {
+      continue;
+    }
+    const bool is_skill = raw.starts_with("skill:");
+    const std::string_view bare = is_skill ? raw.substr(6) : raw;
+    const FuzzyMatchResult bare_match = FuzzyMatch(query, bare);
+    const FuzzyMatchResult full_match =
+        is_skill ? FuzzyMatch(query, raw) : FuzzyMatchResult{};
+    if (!bare_match.matches && !full_match.matches) {
+      continue;
+    }
+    const bool matched_bare_skill = bare_match.matches;
+    const double score =
+        matched_bare_skill ? bare_match.score : full_match.score;
+    seen_inserts.insert(cmd);
+    scored.push_back(ScoredSlashItem{
+        .item =
+            CompletionItem{
+                .label = cmd + "  " + std::string{extra.description},
+                .insert = std::move(cmd),
+                .directory = false,
+            },
+        .score = score,
+        .matched_only_with_skill_prefix = is_skill && !matched_bare_skill,
     });
   }
   std::sort(scored.begin(), scored.end(),
-            [](const ScoredItem& a, const ScoredItem& b) {
+            [](const ScoredSlashItem& a, const ScoredSlashItem& b) {
+              if (a.matched_only_with_skill_prefix !=
+                  b.matched_only_with_skill_prefix) {
+                return !a.matched_only_with_skill_prefix;
+              }
               if (a.score != b.score) {
                 return a.score < b.score;
               }
@@ -393,7 +441,7 @@ std::vector<CompletionItem> CompleteSlashCommands(std::string_view prefix) {
             });
   std::vector<CompletionItem> items;
   items.reserve(scored.size());
-  for (ScoredItem& entry : scored) {
+  for (ScoredSlashItem& entry : scored) {
     items.push_back(std::move(entry.item));
   }
   return items;

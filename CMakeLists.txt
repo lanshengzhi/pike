@@ -285,6 +285,7 @@ add_library(pike_frontend_tui STATIC
   src/frontend/tui/TuiApp.cpp
   src/frontend/tui/TuiCommands.cpp
   src/frontend/tui/TuiController.cpp
+  src/frontend/tui/TuiNavigation.cpp
   src/frontend/tui/TuiRender.cpp
 )
 target_include_directories(pike_frontend_tui
