@@ -160,11 +160,24 @@ void TuiController::Start() {
 
 void TuiController::Stop() {
   *alive_ = false;
+  pending_model_refresh_after_reload_ = false;
   active_model_refresh_op_.Cancel();
   active_model_refresh_op_ = {};
   host_.SetKeepAwake(false);
   subscription_ = {};
   renderer_.Finish(base_.persisted ? base_.session_id : std::string_view{});
+}
+
+void TuiController::ShowOAuthPrompt(std::string_view server_name,
+                                    std::string_view url) {
+  transcript_.AddNotice(TranscriptNotice{
+      .kind = TranscriptNotice::Kind::kInfo,
+      .title = "MCP OAuth (" + std::string{server_name} + ")",
+      .body = "Open to authorize: " + std::string{url},
+  });
+  status_message_ = "MCP OAuth required for '" + std::string{server_name} +
+                    "': " + std::string{url};
+  Render();
 }
 
 void TuiController::ApplySettingsAndResources(bool is_reload) {
@@ -398,6 +411,10 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
               ", skills=" + std::to_string(payload.resources.skills.size()) +
               ", prompts=" +
               std::to_string(payload.resources.prompt_templates.size()) + ")";
+          if (pending_model_refresh_after_reload_) {
+            pending_model_refresh_after_reload_ = false;
+            RefreshModelsAsync();
+          }
         } else if constexpr (std::is_same_v<T,
                                             pike::session::McpStateUpdated>) {
           if (!payload.status_message.empty()) {

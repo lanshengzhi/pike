@@ -28,15 +28,7 @@ std::string ExitDescription(const ProcDriver::Outcome& outcome) {
     case ProcDriver::ExitReason::kCancelled:
       return "server was cancelled";
     case ProcDriver::ExitReason::kSpawnFailed:
-      if (outcome.spawn_error.has_value() &&
-          !outcome.spawn_error->message.empty()) {
-        return outcome.spawn_error->message;
-      }
-      if (outcome.exec_errno != 0) {
-        return std::string{"failed to exec server: "} +
-               std::strerror(outcome.exec_errno);
-      }
-      return "failed to spawn server";
+      return outcome.SpawnError("failed to exec server").message;
   }
   return "server stopped";
 }

@@ -313,9 +313,14 @@ int RunTui(const TuiOptions& options) {
       return PromptProjectTrustOnTty(cwd, choices);
     };
   }
+  auto active_controller = std::make_shared<detail::TuiController*>(nullptr);
   auto runtime = pike::frontend::FrontendRuntime::Open(
       std::move(runtime_options),
-      [](std::string_view server_name, std::string_view url) {
+      [active_controller](std::string_view server_name, std::string_view url) {
+        if (*active_controller != nullptr) {
+          (*active_controller)->ShowOAuthPrompt(server_name, url);
+          return;
+        }
         std::fprintf(stderr,
                      "MCP server '%.*s' requires OAuth authorization; open:\n"
                      "%.*s\n",
@@ -342,6 +347,7 @@ int RunTui(const TuiOptions& options) {
   PosixTerminalHost host{loop, *raw, renderer, lifetime_op};
   detail::TuiController controller{**runtime, renderer, host, options};
   controller.Start();
+  *active_controller = &controller;
 
   const pike::Status registered = loop.RegisterFd(
       STDIN_FILENO, EPOLLIN, [&controller](std::uint32_t /*events*/) {
@@ -357,6 +363,7 @@ int RunTui(const TuiOptions& options) {
         }
       });
   if (!registered.has_value()) {
+    *active_controller = nullptr;
     controller.Stop();
     std::fprintf(stderr, "%s\n", pike::FormatError(registered.error()).c_str());
     return 2;
@@ -370,6 +377,7 @@ int RunTui(const TuiOptions& options) {
   const pike::Status pumped =
       loop.RunUntil(lifetime_op, pike::EventLoop::Now() + kLifetime);
   (void)loop.RemoveFd(STDIN_FILENO);
+  *active_controller = nullptr;
   controller.Stop();
   if (!pumped.has_value() && !controller.ExitRequested()) {
     std::fprintf(stderr, "%s\n", pike::FormatError(pumped.error()).c_str());

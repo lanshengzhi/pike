@@ -410,12 +410,12 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
   }
   if (command == "/reload") {
     ClearEditor();
+    pending_model_refresh_after_reload_ = true;
     auto res = runtime_.Session().Submit(
         pike::session::SessionCommand{pike::session::ReloadResources{}});
     if (!res.has_value()) {
+      pending_model_refresh_after_reload_ = false;
       status_message_ = ResultMessage(res.error());
-    } else {
-      RefreshModelsAsync();
     }
     Render();
     return true;

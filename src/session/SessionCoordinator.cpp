@@ -14,10 +14,11 @@
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -77,15 +78,7 @@ namespace {
 
 std::string UserBashOutput(const pike::ProcDriver::Outcome& outcome) {
   if (outcome.reason == pike::ProcDriver::ExitReason::kSpawnFailed) {
-    if (outcome.spawn_error.has_value() &&
-        !outcome.spawn_error->message.empty()) {
-      return outcome.spawn_error->message;
-    }
-    if (outcome.exec_errno != 0) {
-      return std::string{"failed to exec subprocess: "} +
-             std::strerror(outcome.exec_errno);
-    }
-    return "failed to spawn subprocess";
+    return outcome.SpawnError("failed to exec subprocess").message;
   }
   std::string output = outcome.stdout_data;
   if (!outcome.stderr_data.empty()) {
@@ -581,6 +574,16 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
   spawn.env_unset = {"PIKE_SESSION_ID", "PIKE_SESSION_FILE", "PIKE_MODEL",
                      "PIKE_REASONING_LEVEL", "PIKE_PROVIDER"};
   if (!config.user_bash_working_directory.empty()) {
+    std::error_code ec;
+    const std::filesystem::file_status st =
+        std::filesystem::status(config.user_bash_working_directory, ec);
+    if (ec || st.type() != std::filesystem::file_type::directory) {
+      return Fail(ErrorCode::kSubprocessFailed,
+                  "user bash working directory '" +
+                      config.user_bash_working_directory +
+                      "' does not exist or is not a directory")
+          .WithSysOrHttpCode(ec ? ec.value() : ENOTDIR);
+    }
     spawn.working_directory = config.user_bash_working_directory;
   }
   const std::shared_ptr<bool> alive_ref = alive;

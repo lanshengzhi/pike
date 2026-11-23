@@ -685,15 +685,16 @@ pike::AsyncOp MagpieGateway::StartDiscoverCatalog(
       loop.Complete(op);
     }
 
-    void StartModelsRequest() {
+    void StartGet(std::string url, std::size_t max_bytes,
+                  std::move_only_function<void(std::string)> on_body) {
       if (done) {
         return;
       }
       auto self = shared_from_this();
       auto started = http.StartBuffered(
-          BuildGatewayGetRequest(endpoint.api_base_url + "/models",
-                                 endpoint.api_key),
-          16u << 20, [self](Result<pike::HttpResponse> response) mutable {
+          BuildGatewayGetRequest(std::move(url), endpoint.api_key), max_bytes,
+          [self, on_body = std::move(on_body)](
+              Result<pike::HttpResponse> response) mutable {
             if (self->done) {
               return;
             }
@@ -703,8 +704,7 @@ pike::AsyncOp MagpieGateway::StartDiscoverCatalog(
               self->Finish(std::unexpected(std::move(body.error())));
               return;
             }
-            self->Finish(
-                ParseMagpieCatalogPayload(std::move(self->endpoint), *body));
+            on_body(std::move(*body));
           });
       if (!started.has_value()) {
         Finish(std::unexpected(std::move(started.error())));
@@ -715,40 +715,31 @@ pike::AsyncOp MagpieGateway::StartDiscoverCatalog(
       }
     }
 
+    void StartModelsRequest() {
+      auto self = shared_from_this();
+      StartGet(endpoint.api_base_url + "/models", 16u << 20,
+               [self](std::string body) {
+                 self->Finish(ParseMagpieCatalogPayload(
+                     std::move(self->endpoint), body));
+               });
+    }
+
     void Start() {
       if (!endpoint.verify_magpie_hello) {
         StartModelsRequest();
         return;
       }
       auto self = shared_from_this();
-      auto started = http.StartBuffered(
-          BuildGatewayGetRequest(endpoint.root_base_url + "/api/hello",
-                                 endpoint.api_key),
-          1u << 20, [self](Result<pike::HttpResponse> response) mutable {
-            if (self->done) {
-              return;
-            }
-            self->active_http_op.reset();
-            auto body = ExtractGatewayResponseBody(std::move(response));
-            if (!body.has_value()) {
-              self->Finish(std::unexpected(std::move(body.error())));
-              return;
-            }
-            if (const Status st =
-                    ValidateMagpieHello(self->endpoint.root_base_url, *body);
-                !st.has_value()) {
-              self->Finish(std::unexpected(st.error()));
-              return;
-            }
-            self->StartModelsRequest();
-          });
-      if (!started.has_value()) {
-        Finish(std::unexpected(std::move(started.error())));
-        return;
-      }
-      if (!done) {
-        active_http_op = *started;
-      }
+      StartGet(endpoint.root_base_url + "/api/hello", 1u << 20,
+               [self](std::string body) {
+                 if (const Status st = ValidateMagpieHello(
+                         self->endpoint.root_base_url, body);
+                     !st.has_value()) {
+                   self->Finish(std::unexpected(st.error()));
+                   return;
+                 }
+                 self->StartModelsRequest();
+               });
     }
   };
 

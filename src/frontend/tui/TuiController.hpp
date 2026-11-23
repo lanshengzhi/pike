@@ -73,6 +73,10 @@ class TuiController final : public OverlayHost {
   // Handles EOF or fatal input error on input stream.
   void HandleEof(int exit_code = 0);
 
+  // Surfaces an MCP OAuth authorization URL cleanly inside the TUI instead of
+  // writing raw lines to stderr while RawTerminal is active.
+  void ShowOAuthPrompt(std::string_view server_name, std::string_view url);
+
   // Read-only observability accessors (used by unit tests and thin POSIX
   // shell).
   [[nodiscard]] std::string_view StatusMessage() const noexcept {
@@ -234,6 +238,7 @@ class TuiController final : public OverlayHost {
   bool esc_timer_pending_{false};
   bool open_resume_picker_{false};
   bool exit_requested_{false};
+  bool pending_model_refresh_after_reload_{false};
   std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
   pike::AsyncOp active_model_refresh_op_{};
   std::array<std::optional<RgbColor>, 16> pending_palette_{};

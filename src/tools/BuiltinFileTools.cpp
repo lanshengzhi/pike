@@ -876,18 +876,9 @@ ToolOutcome BashOutcome(const ToolCallRequest& request,
           pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"),
           std::move(content));
     }
-    case pike::ProcDriver::ExitReason::kSpawnFailed: {
-      pike::Error err = final.spawn_error.value_or(pike::MakeError(
-          pike::ErrorCode::kSubprocessFailed,
-          final.exec_errno != 0
-              ? std::string("bash: failed to exec subprocess: ") +
-                    std::strerror(final.exec_errno)
-              : std::string("bash: failed to spawn subprocess")));
-      if (err.sys_or_http_code == 0 && final.exec_errno != 0) {
-        err.WithSysOrHttpCode(final.exec_errno);
-      }
-      return FailOutcome(request, std::move(err));
-    }
+    case pike::ProcDriver::ExitReason::kSpawnFailed:
+      return FailOutcome(request,
+                         final.SpawnError("bash: failed to exec subprocess"));
   }
   return FailOutcome(request, pike::MakeError(pike::ErrorCode::kInternal,
                                               "bash: unreachable exit reason"));

@@ -840,27 +840,54 @@ TEST_CASE(
   ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", mcp_path};
 
-  SUBCASE("delayed MCP server completes asynchronously and updates ReadModel") {
+  SUBCASE("gated MCP server completes asynchronously and updates ReadModel") {
+    const std::string gate_path = dir.Path() + "/mcp-init.gate";
     const std::string mcp_json =
         std::string{R"({"mcpServers":{"demo":{"command":")"} +
-        PIKE_FAKE_MCP_SERVER_BIN +
-        R"(","args":["delayed-init","150"],"exposure":"codemode"}}})";
+        PIKE_FAKE_MCP_SERVER_BIN + R"(","args":["gate-init",")" + gate_path +
+        R"("],"exposure":"codemode"}}})";
     REQUIRE(WriteFile(mcp_path, mcp_json));
 
     FrontendRuntime::Options opts;
     opts.session = pike::session::SessionOpenSpec::InMemory();
     opts.async_mcp_startup = true;
 
-    const auto start = std::chrono::steady_clock::now();
     auto runtime = FrontendRuntime::Open(std::move(opts));
-    const auto open_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - start)
-                             .count();
     REQUIRE(runtime.has_value());
-    CHECK(open_ms < 120);
     CHECK((*runtime)->McpStartupPending());
     CHECK((*runtime)->McpToolCount() == 0);
     CHECK((*runtime)->Session().Snapshot().mcp_servers.empty());
+
+    // Server-specific /mcp actions fail cleanly while startup is pending.
+    pike::OpId pending_err_op = (*runtime)->Loop().CreateOp();
+    std::string pending_status;
+    auto err_sub = (*runtime)->Session().Subscribe(
+        0, [&](const pike::session::ReadModelEvent& ev) {
+          if (const auto* patch =
+                  std::get_if<pike::session::ReadModelPatch>(&ev)) {
+            if (const auto* mcp = std::get_if<pike::session::McpStateUpdated>(
+                    &patch->payload)) {
+              pending_status = mcp->status_message;
+              (*runtime)->Loop().Complete(pending_err_op);
+            }
+          }
+        });
+    (void)err_sub.Drain();
+    REQUIRE((*runtime)
+                ->Session()
+                .Submit(pike::session::SessionCommand{pike::session::ManageMcp{
+                    .action = pike::session::McpAction::kDisable,
+                    .server = "demo",
+                }})
+                .has_value());
+    REQUIRE((*runtime)
+                ->Loop()
+                .RunUntil(pending_err_op,
+                          pike::EventLoop::Now() + std::chrono::seconds{5})
+                .has_value());
+    CHECK(pending_status.find("still starting up") != std::string::npos);
+    CHECK((*runtime)->McpStartupPending());
+    err_sub.Reset();
 
     pike::OpId ready_op = (*runtime)->Loop().CreateOp();
     bool saw_mcp_update = false;
@@ -877,6 +904,8 @@ TEST_CASE(
         });
     (void)sub.Drain();
 
+    // Release the gated fake server deterministically (no wall-clock race).
+    REQUIRE(WriteFile(gate_path, "go\n"));
     REQUIRE((*runtime)
                 ->Loop()
                 .RunUntil(ready_op,
@@ -1074,6 +1103,35 @@ TEST_CASE(
     const auto info = (*runtime)->CurrentModelInfo();
     REQUIRE(info.has_value());
     CHECK(info->context_window == 256000);
+
+    // Superseding an in-flight RefreshModels completes the first OpId cleanly.
+    const std::string catalog_v3 = R"({"data":[
+      {"id":"openai/gpt-new","provider":"openai","context_window":128000}
+    ]})";
+    REQUIRE(WriteFile(catalog_path, catalog_v3));
+    pike::AsyncOp first_op = (*runtime)->RefreshModels({});
+    std::optional<pike::Result<std::size_t>> second_res;
+    pike::AsyncOp second_op =
+        (*runtime)->RefreshModels([&second_res](pike::Result<std::size_t> r) {
+          second_res = std::move(r);
+        });
+    REQUIRE((*runtime)
+                ->Loop()
+                .RunUntil(first_op.op,
+                          pike::EventLoop::Now() + std::chrono::seconds{2})
+                .has_value());
+    REQUIRE((*runtime)
+                ->Loop()
+                .RunUntil(second_op.op,
+                          pike::EventLoop::Now() + std::chrono::seconds{5})
+                .has_value());
+    REQUIRE(second_res.has_value());
+    REQUIRE(second_res->has_value());
+    CHECK(**second_res == 1);
+    // Removed active model ("anthropic/claude-v2") falls back and syncs both
+    // FrontendRuntime and SessionCoordinator.
+    CHECK((*runtime)->ActiveModel() == "openai/gpt-new");
+    CHECK((*runtime)->Session().Snapshot().model == "openai/gpt-new");
   }
 
   SUBCASE("offline mode skips network refresh and preserves cached snapshot") {

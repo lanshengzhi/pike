@@ -314,6 +314,12 @@ int main(int argc, char** argv) {
   const long init_delay_ms = (mode == "delayed-init" && argc >= 3)
                                  ? std::strtol(argv[2], nullptr, 10)
                                  : 150;
+  const std::string init_gate_path =
+      (mode == "gate-init" && argc >= 3) ? std::string{argv[2]} : std::string{};
+  if (mode == "gate-init" && init_gate_path.empty()) {
+    std::fprintf(stderr, "usage: %s gate-init <gate-file>\n", argv[0]);
+    return 2;
+  }
   if (mode == "replay" && argc < 3) {
     std::fprintf(stderr, "usage: %s replay <transcript.jsonl>\n", argv[0]);
     return 2;
@@ -406,6 +412,11 @@ int main(int argc, char** argv) {
         }
         if (mode == "delayed-init") {
           SleepMillis(init_delay_ms);
+        }
+        if (mode == "gate-init") {
+          while (::access(init_gate_path.c_str(), F_OK) != 0) {
+            SleepMillis(5);
+          }
         }
         const std::string id = ExtractNumericId(line);
         std::string frame =

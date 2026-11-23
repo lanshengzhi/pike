@@ -68,6 +68,11 @@ class ProcDriver {
     std::string stderr_data{};
     bool stdout_truncated{false};
     bool stderr_truncated{false};
+
+    // Normalizes a kSpawnFailed outcome into a structured Error, filling in
+    // `sys_or_http_code` from `exec_errno` when absent.
+    [[nodiscard]] Error SpawnError(
+        std::string_view fallback_prefix = "failed to spawn subprocess") const;
   };
 
   struct SpawnConfig {
@@ -198,6 +203,8 @@ class ProcDriver {
   void Finalize(OpId op);
   void OnExecReadable(OpId op);
   void OnExecConfirmTimeout(OpId op);
+  void AbortConfirmingPipesAndTimers(OpId op, Child& child) noexcept;
+  void ScheduleDeferredFinish(OpId op, Child& child) noexcept;
   void FailExecConfirmation(OpId op, int err_no, Error error);
 
   EventLoop& loop_;

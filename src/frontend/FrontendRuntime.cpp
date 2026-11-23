@@ -320,10 +320,41 @@ struct FrontendRuntime::Impl {
     Impl& owner_;
   };
 
+  struct PendingAsyncTask {
+    pike::AsyncOp op{};
+    std::shared_ptr<bool> finished{};
+    std::optional<pike::OpId> outer_op{};
+
+    [[nodiscard]] bool IsPending() const noexcept {
+      return finished != nullptr && !*finished;
+    }
+
+    void Clear() {
+      op = {};
+      finished.reset();
+      outer_op.reset();
+    }
+
+    void Cancel(pike::EventLoop& loop_ref) {
+      if (finished != nullptr) {
+        *finished = true;
+        finished.reset();
+      }
+      pike::AsyncOp pending_op = std::move(op);
+      const std::optional<pike::OpId> pending_outer = outer_op;
+      op = {};
+      outer_op.reset();
+      pending_op.Cancel();
+      if (pending_outer.has_value()) {
+        loop_ref.Complete(*pending_outer);
+      }
+    }
+  };
+
   // Member declaration order enforces the exact safe teardown sequence:
-  //   coordinator -> mcp_port -> active_*_op -> mcp_host -> pipeline
+  //   coordinator -> mcp_port -> active_* / pending_* -> mcp_host -> pipeline
   //   -> adapter -> http_client -> loop.
-  // Declaring `active_*_op` before `coordinator` ensures
+  // Declaring async handles before `coordinator` ensures
   // `~SessionCoordinator()` can invoke `FrontendMcpPort` cancellation handles
   // while those handles are still live.
   pike::EventLoop loop{};
@@ -331,16 +362,14 @@ struct FrontendRuntime::Impl {
   std::unique_ptr<pike::ai::ProviderAdapter> adapter{};
   std::unique_ptr<pike::tools::ToolPipeline> pipeline{};
   pike::tools::McpHost mcp_host{};
-  pike::AsyncOp active_mcp_startup_op{};
+  PendingAsyncTask mcp_startup{};
   pike::AsyncOp active_mcp_reload_op{};
   pike::AsyncOp active_mcp_reconnect_op{};
-  pike::AsyncOp active_model_refresh_op{};
+  PendingAsyncTask model_refresh{};
   FrontendMcpPort mcp_port{*this};
   std::unique_ptr<pike::session::SessionCoordinator> coordinator{};
 
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
-  std::shared_ptr<bool> mcp_startup_finished{};
-  std::shared_ptr<bool> model_refresh_finished{};
   pike::session::SessionCoordinator::Config session_config{};
   std::string session_dir{};
   std::string workspace_root{};
@@ -357,23 +386,9 @@ struct FrontendRuntime::Impl {
   bool using_mock_adapter{false};
   bool user_overrode_scoped_models{false};
 
-  void CancelPendingMcpStartup() {
-    if (mcp_startup_finished != nullptr) {
-      *mcp_startup_finished = true;
-      mcp_startup_finished.reset();
-    }
-    active_mcp_startup_op.Cancel();
-    active_mcp_startup_op = {};
-  }
+  void CancelPendingMcpStartup() { mcp_startup.Cancel(loop); }
 
-  void CancelPendingModelRefresh() {
-    if (model_refresh_finished != nullptr) {
-      *model_refresh_finished = true;
-      model_refresh_finished.reset();
-    }
-    active_model_refresh_op.Cancel();
-    active_model_refresh_op = {};
-  }
+  void CancelPendingModelRefresh() { model_refresh.Cancel(loop); }
 
   ~Impl() {
     *alive = false;
@@ -621,9 +636,9 @@ struct FrontendRuntime::Impl {
     };
     auto finished = std::make_shared<bool>(false);
     auto in_sync_call = std::make_shared<bool>(true);
-    mcp_startup_finished = finished;
+    mcp_startup.finished = finished;
     const std::shared_ptr<bool> alive_ref = alive;
-    active_mcp_startup_op = pike::tools::McpHost::StartFromEnv(
+    mcp_startup.op = pike::tools::McpHost::StartFromEnv(
         loop, *pipeline,
         [this, alive_ref, finished,
          in_sync_call](pike::Result<pike::tools::McpHost> res) mutable {
@@ -634,8 +649,7 @@ struct FrontendRuntime::Impl {
             return;
           }
           *finished = true;
-          active_mcp_startup_op = {};
-          mcp_startup_finished.reset();
+          mcp_startup.Clear();
 
           if (!coordinator || coordinator->Snapshot().status ==
                                   pike::session::SessionStatus::kClosed) {
@@ -675,8 +689,7 @@ struct FrontendRuntime::Impl {
         });
     *in_sync_call = false;
     if (*finished) {
-      active_mcp_startup_op = {};
-      mcp_startup_finished.reset();
+      mcp_startup.Clear();
     }
   }
 
@@ -722,9 +735,29 @@ struct FrontendRuntime::Impl {
       ConfigureCodemodeModelBridge(*adapter, *pipeline);
     }
 
-    if (adapter && !session_config.model.empty()) {
-      if (const auto info = adapter->ResolveModel(session_config.model);
-          info.has_value() && !info->provider.empty()) {
+    if (adapter && !available_models.empty()) {
+      const bool active_still_exists =
+          !session_config.model.empty() &&
+          adapter->ResolveModel(session_config.model).has_value();
+      if (!active_still_exists) {
+        const pike::ai::ModelInfo& fallback = !scoped_models.empty()
+                                                  ? scoped_models.front().model
+                                                  : available_models.front();
+        if (adapter->SelectModel(fallback.id).has_value()) {
+          session_config.model = fallback.id;
+          if (!fallback.provider.empty()) {
+            provider = fallback.provider;
+            session_config.provider = fallback.provider;
+          }
+          if (coordinator && !coordinator->HasActiveWork() &&
+              coordinator->Snapshot().status !=
+                  pike::session::SessionStatus::kClosed) {
+            (void)coordinator->Submit(pike::session::SessionCommand{
+                pike::session::SwitchModel{.model = fallback.id}});
+          }
+        }
+      } else if (const auto info = adapter->ResolveModel(session_config.model);
+                 info.has_value() && !info->provider.empty()) {
         provider = info->provider;
         session_config.provider = info->provider;
       }
@@ -786,6 +819,30 @@ struct FrontendRuntime::Impl {
     if (no_mcp) {
       done(pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "MCP is disabled (--no-mcp)"));
+      return {};
+    }
+    if (mcp_startup.IsPending() &&
+        cmd.action != pike::session::McpAction::kSync &&
+        cmd.action != pike::session::McpAction::kStatus) {
+      if (cmd.action == pike::session::McpAction::kReconnect &&
+          cmd.server.empty()) {
+        const bool trusted =
+            coordinator ? coordinator->Snapshot().resources.project_trusted
+                        : false;
+        return HandleMcpReload(
+            trusted, [done = std::move(done)](
+                         pike::Result<std::size_t> reloaded) mutable {
+              if (!reloaded.has_value()) {
+                done(std::unexpected(std::move(reloaded.error())));
+                return;
+              }
+              done(std::string{"reconnected all enabled MCP servers"});
+            });
+      }
+      done(pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "MCP servers are still starting up; retry once startup finishes or "
+          "run /reload"));
       return {};
     }
     switch (cmd.action) {
@@ -1191,8 +1248,7 @@ FrontendRuntime::CycleThinkingLevel() {
 pike::AsyncOp FrontendRuntime::RefreshModels(ModelRefreshCallback on_complete) {
   impl_->CancelPendingModelRefresh();
 
-  if (impl_->offline || IsOfflineEnv() || impl_->using_mock_adapter ||
-      !impl_->adapter) {
+  if (impl_->offline || impl_->using_mock_adapter || !impl_->adapter) {
     const pike::OpId op = impl_->loop.CreateOp();
     if (on_complete) {
       on_complete(impl_->available_models.size());
@@ -1203,7 +1259,8 @@ pike::AsyncOp FrontendRuntime::RefreshModels(ModelRefreshCallback on_complete) {
 
   const pike::OpId op = impl_->loop.CreateOp();
   auto finished = std::make_shared<bool>(false);
-  impl_->model_refresh_finished = finished;
+  impl_->model_refresh.finished = finished;
+  impl_->model_refresh.outer_op = op;
   const std::shared_ptr<bool> alive_ref = impl_->alive;
   Impl* raw_impl = impl_.get();
 
@@ -1214,8 +1271,7 @@ pike::AsyncOp FrontendRuntime::RefreshModels(ModelRefreshCallback on_complete) {
           return;
         }
         *finished = true;
-        raw_impl->active_model_refresh_op = {};
-        raw_impl->model_refresh_finished.reset();
+        raw_impl->model_refresh.Clear();
 
         if (!res.has_value()) {
           if (cb) {
@@ -1232,26 +1288,19 @@ pike::AsyncOp FrontendRuntime::RefreshModels(ModelRefreshCallback on_complete) {
       });
 
   if (*finished) {
-    impl_->active_model_refresh_op = {};
-    impl_->model_refresh_finished.reset();
+    impl_->model_refresh.Clear();
     return pike::AsyncOp{.op = op};
   }
 
-  impl_->active_model_refresh_op = std::move(adapter_op);
+  impl_->model_refresh.op = std::move(adapter_op);
   return pike::AsyncOp{
       .op = op,
       .cancel =
-          [raw_impl, alive_ref, finished, op]() {
+          [raw_impl, alive_ref, finished]() {
             if (!*alive_ref || *finished) {
               return;
             }
-            *finished = true;
-            raw_impl->model_refresh_finished.reset();
-            pike::AsyncOp pending =
-                std::move(raw_impl->active_model_refresh_op);
-            raw_impl->active_model_refresh_op = {};
-            pending.Cancel();
-            raw_impl->loop.Complete(op);
+            raw_impl->CancelPendingModelRefresh();
           },
   };
 }
@@ -1302,8 +1351,7 @@ std::size_t FrontendRuntime::McpToolCount() const noexcept {
 }
 
 bool FrontendRuntime::McpStartupPending() const noexcept {
-  return impl_->mcp_startup_finished != nullptr &&
-         !*impl_->mcp_startup_finished;
+  return impl_->mcp_startup.IsPending();
 }
 
 std::uint32_t FrontendRuntime::RecoveryMaxRetries() const noexcept {
