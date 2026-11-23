@@ -843,6 +843,23 @@ TEST_CASE(
   CHECK(doc["opaque"]["nested"]["k"].get_number() == 42);
   CHECK(doc["opaque"]["arr"].get_array().size() == 4);
 
+  // Cancelled bashExecution omits `exitCode` instead of serializing `-1`.
+  {
+    UserBashRecord cancelled_bash;
+    cancelled_bash.command = "sleep 30";
+    cancelled_bash.output = "interrupted";
+    cancelled_bash.exit_code = -1;
+    cancelled_bash.cancelled = true;
+    cancelled_bash.timestamp_ms = 1700000000000;
+    const std::string encoded = pike::session::detail::SerializeEntryLine(
+        "bash-c1", "u1", "2026-02-03T01:05:00.000Z", cancelled_bash);
+    glz::generic bash_doc{};
+    REQUIRE(!glz::read_json(bash_doc, encoded));
+    const auto& msg = bash_doc["message"].get_object();
+    CHECK(msg.find("exitCode") == msg.end());
+    CHECK(msg.at("cancelled").get_boolean() == true);
+  }
+
   // Zero legacy debt: pre-v3 session headers (v1, v2, missing version) are
   // rejected by both ParseSessionFileContent and ReadSessionHeaderFast.
   const std::vector<std::string> invalid_headers{

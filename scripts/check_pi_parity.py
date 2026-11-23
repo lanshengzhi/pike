@@ -206,6 +206,17 @@ def _check_nested_object(
             if extra_in_cpp:
                 errors.append(f'{scope}: `{wire_struct}` has undeclared fields not in manifest: {extra_in_cpp}')
 
+    excluded_symbol = manifest_obj.get('excluded_keys_symbol')
+    if excluded_symbol:
+        _check_cpp_key_set(
+            scope,
+            'excluded',
+            excluded_symbol,
+            extract_cpp_string_array(cpp_text, excluded_symbol),
+            set(excluded_map.keys()),
+            errors,
+        )
+
     nested = manifest_obj.get('nested', {})
     if isinstance(nested, dict):
         for child_key, child_manifest in sorted(nested.items()):

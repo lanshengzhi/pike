@@ -389,6 +389,10 @@ TEST_CASE(
   CHECK(!Theme::LoadFromJsonString(R"json({"name": "no-colors"})json", "x")
              .has_value());
   CHECK(!Theme::LoadFromJsonString(R"json([1, 2, 3])json", "x").has_value());
+
+  // 6. `super+` modifier in keybindings.json is preserved (never stripped).
+  CHECK(pike::tui::NormalizeKeyId("super+k") == "super+k");
+  CHECK(pike::tui::NormalizeKeyId("Super+Ctrl+Enter") == "ctrl+super+enter");
 }
 
 TEST_CASE("TerminalInput: SGR mouse, OSC color replies, and escape timeout") {

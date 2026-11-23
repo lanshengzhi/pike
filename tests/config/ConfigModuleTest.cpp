@@ -219,28 +219,40 @@ TEST_CASE(
       "queueMode": "all",
       "websockets": true,
       "defaultModle": "typo-value",
-      "unknownFutureKey": {"nested": [1, 2, 3]}
+      "unknownFutureKey": {"nested": [1, 2, 3]},
+      "retry": {
+        "maxDelayMs": 5000,
+        "provider": {"badProviderField": 1}
+      },
+      "compaction": {
+        "reserveToknes": 1000
+      }
     })");
     const auto loaded =
         pike::config::LoadSettings(project_dir, agent_dir, false);
     CHECK(loaded.merged.default_model ==
           std::optional<std::string>{"claude-sonnet"});
-    // Deprecated pi aliases (queueMode, websockets) are excluded with zero
-    // migration debt — defaults remain untouched and no warning is emitted.
+    // Deprecated pi aliases (queueMode, websockets, retry.maxDelayMs) are
+    // excluded with zero migration debt — defaults remain untouched and no
+    // warning is emitted.
     CHECK(loaded.merged.steering_mode ==
           pike::config::QueueDeliveryMode::kOneAtATime);
     CHECK(loaded.merged.transport == "auto");
-    // Truly unknown keys emit high-SNR warnings without aborting load.
-    REQUIRE(loaded.diagnostics.size() == 2);
+    CHECK(loaded.merged.retry.provider.max_retry_delay_ms == 60000);
+    // Truly unknown top-level and nested keys emit high-SNR warnings without
+    // aborting load.
+    REQUIRE(loaded.diagnostics.size() == 4);
     CHECK(loaded.diagnostics[0].severity ==
           pike::config::DiagnosticSeverity::kWarning);
     CHECK(loaded.diagnostics[0].scope == "settings");
     CHECK(loaded.diagnostics[0].message.find("defaultModle") !=
           std::string::npos);
-    CHECK(loaded.diagnostics[1].severity ==
-          pike::config::DiagnosticSeverity::kWarning);
     CHECK(loaded.diagnostics[1].message.find("unknownFutureKey") !=
           std::string::npos);
+    CHECK(loaded.diagnostics[2].message.find("compaction.reserveToknes") !=
+          std::string::npos);
+    CHECK(loaded.diagnostics[3].message.find(
+              "retry.provider.badProviderField") != std::string::npos);
   }
 
   SUBCASE(

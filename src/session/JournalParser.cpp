@@ -115,29 +115,11 @@ void DecodeContentValue(const std::optional<ContentValueWire>& wire_content,
 
 std::string DecodeSystemContent(
     const std::optional<ContentValueWire>& wire_content) {
-  if (!wire_content.has_value()) {
-    return {};
-  }
-  if (const auto* text = std::get_if<std::string>(&*wire_content)) {
-    return *text;
-  }
-  const auto* blocks =
-      std::get_if<std::vector<ContentBlockWire>>(&*wire_content);
-  if (blocks == nullptr) {
-    return {};
-  }
-  std::string out;
-  bool first = true;
-  for (const ContentBlockWire& block : *blocks) {
-    if (block.type == "text") {
-      if (!first) {
-        out += '\n';
-      }
-      out += block.text.value_or("");
-      first = false;
-    }
-  }
-  return out;
+  std::string text;
+  std::vector<pike::ai::ContentBlock> ignored_blocks;
+  bool ignored_is_array = false;
+  DecodeContentValue(wire_content, text, ignored_blocks, ignored_is_array);
+  return text;
 }
 
 SystemMessageRecord FromSystemMessageWire(const SystemMessageWire& wire) {

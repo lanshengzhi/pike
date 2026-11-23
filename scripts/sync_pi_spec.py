@@ -2,7 +2,7 @@
 """Sync or preview upstream pi Spec Snapshots from a local pi git checkout.
 
 Usage:
-  # Refresh vendored snapshots at the pinned tag in spec/pi/upstream.json (e.g. v1.6.0):
+  # Refresh pinned Spec Snapshots at the anchor tag in spec/pi/upstream.json:
   python3 scripts/sync_pi_spec.py
 
   # Preview drift against local pi HEAD without modifying repository files:
@@ -13,12 +13,15 @@ Usage:
 """
 import argparse
 import json
+import os
 import pathlib
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-DEFAULT_PI_REPO = pathlib.Path('/home/lansy/Work/github/pi')
+DEFAULT_PI_REPO = pathlib.Path(
+    os.environ.get('PIKE_PI_REPO') or (ROOT.parent.parent / 'pi')
+)
 
 
 def _git_show(pi_repo: pathlib.Path, ref: str, rel_path: str) -> bytes:

@@ -89,18 +89,25 @@ file_stamp() {
   stat -c '%i:%s:%y' "$1" 2>/dev/null || true
 }
 
+strip_doctest_flag_prefix() {
+  local flag="$1"
+  case "${flag}" in
+    --dt-*) printf '%s\n' "${flag#--dt-}" ;;
+    -dt-*)  printf '%s\n' "${flag#-dt-}" ;;
+    --*)    printf '%s\n' "${flag#--}" ;;
+    -*)     printf '%s\n' "${flag#-}" ;;
+    *)      return 1 ;;
+  esac
+}
+
 is_doctest_query_only() {
   local arg flag val
   for arg in "$@"; do
     flag="${arg%%=*}"
     val="${arg#*=}"
-    case "${flag}" in
-      --dt-*) flag="${flag#--dt-}" ;;
-      -dt-*)  flag="${flag#-dt-}" ;;
-      --*)    flag="${flag#--}" ;;
-      -*)     flag="${flag#-}" ;;
-      *)      continue ;;
-    esac
+    if ! flag="$(strip_doctest_flag_prefix "${flag}")"; then
+      continue
+    fi
     case "${flag}" in
       \?|h|help|v|version|c|count|ltc|list-test-cases|lts|list-test-suites|lr|list-reporters|nr|no-run)
         if [[ "${arg}" != *=* ]]; then
@@ -131,13 +138,10 @@ detect_runtime_targets() {
   local arg flag
   for arg in "$@"; do
     flag="${arg%%=*}"
-    case "${flag}" in
-      --dt-*) flag="${flag#--dt-}" ;;
-      -dt-*)  flag="${flag#-dt-}" ;;
-      --*)    flag="${flag#--}" ;;
-      -*)     flag="${flag#-}" ;;
-      *)      probe_args+=("${arg}"); continue ;;
-    esac
+    if ! flag="$(strip_doctest_flag_prefix "${flag}")"; then
+      probe_args+=("${arg}")
+      continue
+    fi
     case "${flag}" in
       o|out|r|reporters) continue ;;
       *) probe_args+=("${arg}") ;;

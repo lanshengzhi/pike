@@ -671,15 +671,38 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "MCP config: structured diagnostics on unknown fields, wrong types, "
-    "cross-transport fields, invalid OAuth, and malformed JSON") {
+    "MCP config: pi v1.6.0 unknown-field tolerance and structured diagnostics "
+    "on wrong types, cross-transport fields, invalid OAuth, and malformed "
+    "JSON") {
+  // Match pi v1.6.0 (`packages/mcp/src/config.ts`): unknown extra fields at
+  // top, server, and oauth levels are tolerated cleanly for cross-tool interop.
+  {
+    const std::string path = FixturePathForTest("interop-extra-fields.json");
+    WriteFile(path,
+              R"({
+          "bogusTopLevel": true,
+          "mcpServers": {
+            "x": {
+              "url": "https://x.example/mcp",
+              "extraServerField": {"nested": [1, 2]},
+              "oauth": {
+                "clientId": "c",
+                "authorizationEndpoint": "https://auth.example/authorize",
+                "tokenEndpoint": "https://auth.example/token",
+                "extraOAuthField": 1
+              }
+            }
+          }
+        })");
+    const auto loaded = pike::tools::LoadMcpConfigFile(path);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->servers.size() == 1);
+    CHECK(loaded->servers[0].http.url == "https://x.example/mcp");
+    REQUIRE(loaded->servers[0].http.oauth.has_value());
+    CHECK(loaded->servers[0].http.oauth->client_id == "c");
+  }
+
   const std::vector<std::pair<std::string, std::string>> invalid_cases{
-      // Unknown fields at top, server, and oauth levels.
-      {R"({"mcpServers":{},"bogusTopLevel":true})", "unknown field"},
-      {R"({"mcpServers":{"x":{"command":"y","commnad":"typo"}}})",
-       "unknown field"},
-      {R"({"mcpServers":{"x":{"url":"http://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","bogusOAuth":1}}}})",
-       "unknown field"},
       // Wrong field types caught by Wire Struct decoding.
       {R"({"autoEnableCodemode":"no"})", "invalid MCP config"},
       {R"({"mcpServers":[]})", "invalid MCP config"},
@@ -707,6 +730,12 @@ TEST_CASE(
       {R"({"mcpServers":{"x":{"url":"http://x","maxStderrBytes":1024}}})",
        "only supported on stdio"},
       // OAuth field validation (pi v1.6.0 parity).
+      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientRegistration":"cimd","clientId":"c"}}}})",
+       "cannot be combined with oauth.clientId or oauth.clientName"},
+      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientRegistration":"cimd","clientName":"Pike"}}}})",
+       "cannot be combined with oauth.clientId or oauth.clientName"},
+      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientRegistration":"cimd"}}}})",
+       "no Client ID Metadata Documents"},
       {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","callbackPort":0}}}})",
        "1..65535"},
       {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","callbackPort":8080.5}}}})",

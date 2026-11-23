@@ -328,6 +328,7 @@ std::string NormalizeKeyId(std::string_view key_id) {
   bool shift = false;
   bool ctrl = false;
   bool alt = false;
+  bool super = false;
   std::string base;
 
   std::size_t pos = 0;
@@ -343,6 +344,8 @@ std::string NormalizeKeyId(std::string_view key_id) {
       ctrl = true;
     } else if (lower == "alt" || lower == "meta" || lower == "option") {
       alt = true;
+    } else if (lower == "super") {
+      super = true;
     } else if (!lower.empty()) {
       if (lower == "esc") {
         base = "escape";
@@ -366,6 +369,7 @@ std::string NormalizeKeyId(std::string_view key_id) {
   if (shift) out += "shift+";
   if (ctrl) out += "ctrl+";
   if (alt) out += "alt+";
+  if (super) out += "super+";
   out += base;
   return out;
 }

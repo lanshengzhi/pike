@@ -226,7 +226,9 @@ BashExecutionMessageWire ToBashExecutionMessageWire(const UserBashRecord& value,
   wire.role = "bashExecution";
   wire.command = value.command;
   wire.output = value.output;
-  wire.exitCode = value.exit_code;
+  if (!value.cancelled && value.exit_code >= 0) {
+    wire.exitCode = value.exit_code;
+  }
   wire.cancelled = value.cancelled;
   wire.truncated = value.truncated;
   wire.fullOutputPath = NonEmptyOpt(value.full_output_path);

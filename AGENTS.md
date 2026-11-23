@@ -13,7 +13,7 @@ Pike is a single-threaded C++23 coding-agent runtime designed for [Agentic Ergon
 
 ## Verification
 
-- **Finish gate (single command):** For code or build changes, finish with `./scripts/check.sh` (no args). It runs fail-fast static checks (`check_variant_visitors.py`, `check_architecture_rules.py`, `check_format.py`, plus rule self-tests when `scripts/` changed), incremental build + full doctest suite, and changed-file `check_headers.py --changed` + `check_tidy.py --changed`.
+- **Finish gate (single command):** For code or build changes, finish with `./scripts/check.sh` (no args). It runs fail-fast static checks (`check_variant_visitors.py`, `check_architecture_rules.py`, `check_pi_parity.py`, `check_format.py`, plus rule self-tests `test_variant_visitors.py`, `test_architecture_rules.py`, `test_pi_parity.py`, `test_check_sh.py` when `scripts/` changed), incremental build + full doctest suite, and changed-file `check_headers.py --changed` + `check_tidy.py --changed`.
 - **Inner loop (sub-second):** During iteration, use `./scripts/check.sh "<test-pattern>"` (fast targeted build + filtered doctest run; skips full-repo lint sweeps) or run `./build/dev/pike_tests -tc="*Result*"` directly. A second positional pattern filters subcases.
 - **One-time Clang / sanitizer setup:** `check.sh` automatically runs `clang-tidy --changed` when `build/clang/compile_commands.json` exists (configure once with `CC=clang CXX=clang++ cmake -S . -B build/clang -G Ninja -DCMAKE_BUILD_TYPE=Debug`). For sanitizer coverage, run `PIKE_BUILD_DIR=build/sanitize PIKE_SKIP_LINT=1 ./scripts/check.sh` after configuring `-DPIKE_SANITIZE_ADDRESS=ON -DPIKE_SANITIZE_UNDEFINED=ON`.
 - For documentation-only changes, check the affected content and links.

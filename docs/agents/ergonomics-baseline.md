@@ -63,6 +63,7 @@ Low-priority backlog items tracked against the baseline (refreshed 2026-11-23):
 4. **Remaining backlog:**
    - Second agent family run of the fixed 4-task fresh-agent benchmark per [`agentic-ergonomics.md`](./agentic-ergonomics.md) ("at least two agent families when available").
    - Track remaining deferred `keybindings` (44 actions) and `theme.export` parity items under `#28`.
+   - Add `Spec Snapshot` + `Parity Manifest` coverage for `--mode json`/`rpc` (including tracking `pi v1.6.0` `get_entries` / `get_tree` commands) and JSONL v3 once upstream or derived schema artifacts are pinned.
 
 ## Related documents
 

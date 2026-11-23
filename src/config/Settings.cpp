@@ -172,6 +172,10 @@ constexpr std::array<std::string_view, 16> kExcludedPiSettingsKeys = {
     "websockets",
 };
 
+constexpr std::array<std::string_view, 1> kExcludedPiRetryKeys = {
+    "maxDelayMs",
+};
+
 [[nodiscard]] bool IsSupportedSettingsKey(std::string_view key) noexcept {
   if (key == "$schema") {
     return true;
@@ -180,10 +184,62 @@ constexpr std::array<std::string_view, 16> kExcludedPiSettingsKeys = {
   return std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end();
 }
 
-[[nodiscard]] bool IsExcludedPiSettingsKey(std::string_view key) noexcept {
-  return std::find(kExcludedPiSettingsKeys.begin(),
-                   kExcludedPiSettingsKeys.end(),
-                   key) != kExcludedPiSettingsKeys.end();
+template <typename Wire, std::size_t ExcludedN>
+void TriageWireObjectKeys(
+    const glz::generic& obj, std::string_view prefix,
+    const std::array<std::string_view, ExcludedN>& excluded,
+    std::string_view extra_supported, const std::string& path,
+    std::string_view scope_label,
+    std::vector<ResourceDiagnostic>& diagnostics) {
+  if (!obj.is_object()) {
+    return;
+  }
+  constexpr auto kWireKeys = glz::reflect<Wire>::keys;
+  std::vector<std::string> unknown_keys;
+  for (const auto& [key, unused_value] : obj.get_object()) {
+    (void)unused_value;
+    if (!extra_supported.empty() && key == extra_supported) {
+      continue;
+    }
+    if (std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end()) {
+      continue;
+    }
+    if (std::find(excluded.begin(), excluded.end(), key) != excluded.end()) {
+      continue;
+    }
+    unknown_keys.push_back(key);
+  }
+  std::sort(unknown_keys.begin(), unknown_keys.end());
+  for (const std::string& key : unknown_keys) {
+    const std::string full_key =
+        prefix.empty() ? key : (std::string{prefix} + "." + key);
+    diagnostics.push_back(ResourceDiagnostic{
+        .severity = DiagnosticSeverity::kWarning,
+        .scope = "settings",
+        .path = path,
+        .message = "unknown " + std::string{scope_label} +
+                   " settings.json key '" + full_key +
+                   "' (not in pi v1.6.0 settings schema; check spelling)",
+    });
+  }
+}
+
+template <typename Wire, std::size_t ExcludedN = 0>
+void TriageChildObject(
+    const glz::generic& parent, std::string_view child_key,
+    std::string_view prefix, const std::string& path,
+    std::string_view scope_label, std::vector<ResourceDiagnostic>& diagnostics,
+    const std::array<std::string_view, ExcludedN>& excluded = {}) {
+  if (!parent.is_object()) {
+    return;
+  }
+  const auto& map = parent.get_object();
+  const auto it = map.find(std::string{child_key});
+  if (it == map.end() || !it->second.is_object()) {
+    return;
+  }
+  TriageWireObjectKeys<Wire>(it->second, prefix, excluded, {}, path,
+                             scope_label, diagnostics);
 }
 
 std::optional<std::string> ReadFileIfExists(const std::string& path,
@@ -277,31 +333,52 @@ glz::generic DeepMergeJsonObjects(const glz::generic& base,
   return result;
 }
 
-void TriageTopLevelKeys(const glz::generic& obj, const std::string& path,
+void TriageSettingsKeys(const glz::generic& obj, const std::string& path,
                         std::string_view scope_label,
                         std::vector<ResourceDiagnostic>& diagnostics) {
   if (!obj.is_object()) {
     return;
   }
-  std::vector<std::string> unknown_keys;
-  for (const auto& [key, unused_value] : obj.get_object()) {
-    (void)unused_value;
-    if (IsSupportedSettingsKey(key) || IsExcludedPiSettingsKey(key)) {
-      continue;
+  TriageWireObjectKeys<settings_wire::SettingsWire>(
+      obj, {}, kExcludedPiSettingsKeys, "$schema", path, scope_label,
+      diagnostics);
+  TriageChildObject<settings_wire::CompactionWire>(
+      obj, "compaction", "compaction", path, scope_label, diagnostics);
+  if (const auto comp_it = obj.get_object().find("compaction");
+      comp_it != obj.get_object().end() && comp_it->second.is_object()) {
+    const auto& comp_map = comp_it->second.get_object();
+    if (const auto ov_it = comp_map.find("modelOverrides");
+        ov_it != comp_map.end() && ov_it->second.is_object()) {
+      for (const auto& [model_key, model_val] : ov_it->second.get_object()) {
+        TriageWireObjectKeys<settings_wire::CompactionModelOverrideWire>(
+            model_val, "compaction.modelOverrides." + model_key,
+            std::array<std::string_view, 0>{}, {}, path, scope_label,
+            diagnostics);
+      }
     }
-    unknown_keys.push_back(key);
   }
-  std::sort(unknown_keys.begin(), unknown_keys.end());
-  for (const std::string& key : unknown_keys) {
-    diagnostics.push_back(ResourceDiagnostic{
-        .severity = DiagnosticSeverity::kWarning,
-        .scope = "settings",
-        .path = path,
-        .message = "unknown " + std::string{scope_label} +
-                   " settings.json key '" + key +
-                   "' (not in pi v1.6.0 settings schema; check spelling)",
-    });
+  TriageChildObject<settings_wire::BranchSummaryWire>(
+      obj, "branchSummary", "branchSummary", path, scope_label, diagnostics);
+  TriageChildObject<settings_wire::RetryWire>(obj, "retry", "retry", path,
+                                              scope_label, diagnostics,
+                                              kExcludedPiRetryKeys);
+  if (const auto retry_it = obj.get_object().find("retry");
+      retry_it != obj.get_object().end() && retry_it->second.is_object()) {
+    TriageChildObject<settings_wire::ProviderRetryWire>(
+        retry_it->second, "provider", "retry.provider", path, scope_label,
+        diagnostics);
   }
+  TriageChildObject<settings_wire::TerminalWire>(
+      obj, "terminal", "terminal", path, scope_label, diagnostics);
+  TriageChildObject<settings_wire::ImageWire>(obj, "images", "images", path,
+                                              scope_label, diagnostics);
+  TriageChildObject<settings_wire::ThinkingBudgetsWire>(
+      obj, "thinkingBudgets", "thinkingBudgets", path, scope_label,
+      diagnostics);
+  TriageChildObject<settings_wire::MarkdownWire>(
+      obj, "markdown", "markdown", path, scope_label, diagnostics);
+  TriageChildObject<settings_wire::CodemodeWire>(
+      obj, "codemode", "codemode", path, scope_label, diagnostics);
 }
 
 settings_wire::SettingsWire DecodeSettingsWire(
@@ -728,7 +805,7 @@ glz::generic LoadRawSettingsFile(const std::string& path,
     });
     return glz::generic::object_t{};
   }
-  TriageTopLevelKeys(parsed, path, scope_label, diagnostics);
+  TriageSettingsKeys(parsed, path, scope_label, diagnostics);
   loaded_out = true;
   return parsed;
 }

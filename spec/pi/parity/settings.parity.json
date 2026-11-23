@@ -81,6 +81,7 @@
     "quietStartup": {},
     "retry": {
       "wire_struct": "RetryWire",
+      "excluded_keys_symbol": "kExcludedPiRetryKeys",
       "supported": [
         "baseDelayMs",
         "enabled",

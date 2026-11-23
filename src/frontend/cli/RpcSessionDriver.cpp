@@ -200,6 +200,71 @@ struct RpcSessionDriver::Impl {
     return std::nullopt;
   }
 
+  template <typename T>
+  std::optional<T> ParseOrEmitCommand(const std::optional<std::string>& id,
+                                      std::string_view command_name,
+                                      std::string_view line) {
+    auto cmd = ParseCommandWire<T>(line);
+    if (!cmd.has_value()) {
+      Emit(MakeErrorResponse(id, command_name, cmd.error().message));
+      return std::nullopt;
+    }
+    return std::move(*cmd);
+  }
+
+  void HandleBoolSettingCommand(const std::optional<std::string>& id,
+                                std::string_view command_name,
+                                std::string_view line, bool is_compaction) {
+    const auto cmd = ParseOrEmitCommand<wire::RpcSetBoolEnabledCommandWire>(
+        id, command_name, line);
+    if (!cmd.has_value()) {
+      return;
+    }
+    if (!cmd->enabled.has_value()) {
+      Emit(MakeErrorResponse(id, command_name,
+                             "Missing boolean `enabled` field"));
+      return;
+    }
+    if (is_compaction) {
+      SubmitSimpleCommand(id, command_name,
+                          pike::session::SessionCommand{
+                              pike::session::SetAutoCompaction{*cmd->enabled}});
+    } else {
+      SubmitSimpleCommand(id, command_name,
+                          pike::session::SessionCommand{
+                              pike::session::SetAutoRetry{*cmd->enabled}});
+    }
+  }
+
+  void HandleQueueModeCommand(const std::optional<std::string>& id,
+                              std::string_view command_name,
+                              std::string_view line, bool is_steering) {
+    const auto cmd = ParseOrEmitCommand<wire::RpcSetQueueModeCommandWire>(
+        id, command_name, line);
+    if (!cmd.has_value()) {
+      return;
+    }
+    const auto parsed =
+        cmd->mode.has_value() ? ParseQueueMode(*cmd->mode) : std::nullopt;
+    if (!parsed.has_value()) {
+      Emit(MakeErrorResponse(
+          id, command_name,
+          is_steering
+              ? "Invalid steering mode; expected \"all\" or \"one-at-a-time\""
+              : "Invalid follow-up mode; expected \"all\" or "
+                "\"one-at-a-time\""));
+      return;
+    }
+    pike::session::SetQueueMode mode_cmd{};
+    if (is_steering) {
+      mode_cmd.steering_mode = parsed;
+    } else {
+      mode_cmd.follow_up_mode = parsed;
+    }
+    SubmitSimpleCommand(id, command_name,
+                        pike::session::SessionCommand{mode_cmd});
+  }
+
   void OnReadModelEvent(const pike::session::ReadModelEvent& event) {
     // Emit prompt acknowledgement BEFORE `agent_start` so RPC clients always
     // observe the `prompt` response before run events (even with synchronous
@@ -380,75 +445,23 @@ struct RpcSessionDriver::Impl {
       return true;
     }
     if (type == "set_auto_compaction") {
-      auto cmd = ParseCommandWire<wire::RpcSetBoolEnabledCommandWire>(line);
-      if (!cmd.has_value()) {
-        Emit(MakeErrorResponse(id, "set_auto_compaction", cmd.error().message));
-        return true;
-      }
-      if (!cmd->enabled.has_value()) {
-        Emit(MakeErrorResponse(id, "set_auto_compaction",
-                               "Missing boolean `enabled` field"));
-        return true;
-      }
-      SubmitSimpleCommand(id, "set_auto_compaction",
-                          pike::session::SessionCommand{
-                              pike::session::SetAutoCompaction{*cmd->enabled}});
+      HandleBoolSettingCommand(id, "set_auto_compaction", line,
+                               /*is_compaction=*/true);
       return true;
     }
     if (type == "set_steering_mode") {
-      auto cmd = ParseCommandWire<wire::RpcSetQueueModeCommandWire>(line);
-      if (!cmd.has_value()) {
-        Emit(MakeErrorResponse(id, "set_steering_mode", cmd.error().message));
-        return true;
-      }
-      const auto parsed =
-          cmd->mode.has_value() ? ParseQueueMode(*cmd->mode) : std::nullopt;
-      if (!parsed.has_value()) {
-        Emit(MakeErrorResponse(
-            id, "set_steering_mode",
-            "Invalid steering mode; expected \"all\" or \"one-at-a-time\""));
-        return true;
-      }
-      SubmitSimpleCommand(
-          id, "set_steering_mode",
-          pike::session::SessionCommand{
-              pike::session::SetQueueMode{.steering_mode = parsed}});
+      HandleQueueModeCommand(id, "set_steering_mode", line,
+                             /*is_steering=*/true);
       return true;
     }
     if (type == "set_follow_up_mode") {
-      auto cmd = ParseCommandWire<wire::RpcSetQueueModeCommandWire>(line);
-      if (!cmd.has_value()) {
-        Emit(MakeErrorResponse(id, "set_follow_up_mode", cmd.error().message));
-        return true;
-      }
-      const auto parsed =
-          cmd->mode.has_value() ? ParseQueueMode(*cmd->mode) : std::nullopt;
-      if (!parsed.has_value()) {
-        Emit(MakeErrorResponse(
-            id, "set_follow_up_mode",
-            "Invalid follow-up mode; expected \"all\" or \"one-at-a-time\""));
-        return true;
-      }
-      SubmitSimpleCommand(
-          id, "set_follow_up_mode",
-          pike::session::SessionCommand{
-              pike::session::SetQueueMode{.follow_up_mode = parsed}});
+      HandleQueueModeCommand(id, "set_follow_up_mode", line,
+                             /*is_steering=*/false);
       return true;
     }
     if (type == "set_auto_retry") {
-      auto cmd = ParseCommandWire<wire::RpcSetBoolEnabledCommandWire>(line);
-      if (!cmd.has_value()) {
-        Emit(MakeErrorResponse(id, "set_auto_retry", cmd.error().message));
-        return true;
-      }
-      if (!cmd->enabled.has_value()) {
-        Emit(MakeErrorResponse(id, "set_auto_retry",
-                               "Missing boolean `enabled` field"));
-        return true;
-      }
-      SubmitSimpleCommand(id, "set_auto_retry",
-                          pike::session::SessionCommand{
-                              pike::session::SetAutoRetry{*cmd->enabled}});
+      HandleBoolSettingCommand(id, "set_auto_retry", line,
+                               /*is_compaction=*/false);
       return true;
     }
     return false;

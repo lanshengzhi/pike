@@ -23,6 +23,8 @@ jobs:
         run: python3 scripts/test_architecture_rules.py && python3 scripts/check_architecture_rules.py
       - name: pi spec parity
         run: python3 scripts/test_pi_parity.py && python3 scripts/check_pi_parity.py
+      - name: check.sh self-tests
+        run: python3 scripts/test_check_sh.py
       - name: Install clang-format-19
         run: |
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \

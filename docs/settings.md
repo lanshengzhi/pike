@@ -16,14 +16,14 @@ Pike loads user settings from `~/.pike/agent/settings.json` (overridable via `PI
 | `$schema` | `string` | — | Optional JSON Schema editor metadata; accepted without effect. |
 | `defaultProvider` | `string` | — | Default provider prefix used when resolving unqualified model names through the Model Gateway. |
 | `defaultModel` | `string` | — | Default model pattern or ID at startup. |
-| `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh"` | — | Default reasoning level when the selected model supports thinking. |
+| `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | — | Default reasoning level when the selected model supports thinking. |
 | `modelThinkingLevels` | `Record<string, thinkingLevel>` | `{}` | Per-model thinking level overrides keyed by model ID or `provider/id`. |
 | `enabledModels` | `string[]` | `[]` | Model patterns for interactive model cycling (`Ctrl+P`), matching `--models`. |
 | `thinkingBudgets` | `object` | `{}` | Custom token budgets for thinking levels: `minimal`, `low`, `medium`, `high` (`number`). |
 | `transport` | `"auto" \| "sse" \| "websocket" \| "websocket-cached"` | `"auto"` | Preferred transport hint. |
 | `httpProxy` | `string` | — | HTTP/HTTPS proxy URL for outbound requests. |
 | `httpIdleTimeoutMs` | `number \| "disabled"` | — | Idle HTTP timeout in milliseconds, or `"disabled"` (`0`). |
-| `cacheWarming` | `"off" \| "active" \| "idle"` | `"idle"` | Global-only prompt cache warming profile. |
+| `cacheWarming` | `"off" \| "streaming" \| "idle"` | `"idle"` | Global-only prompt cache warming profile. |
 
 ### Queueing, Tools, and Codemode
 
@@ -68,11 +68,11 @@ Pike loads user settings from `~/.pike/agent/settings.json` (overridable via `PI
 | `doubleEscapeAction` | `"tree" \| "fork" \| "none"` | `"tree"` | Action bound to double-Escape on an empty input editor. |
 | `treeFilterMode` | `"default" \| "no-tools" \| "user-only" \| "labeled-only" \| "all"` | `"default"` | Default filter mode when opening `/tree`. |
 | `editorPaddingX` | `number` | `0` | Horizontal padding (columns) inside the input editor. |
-| `outputPad` | `number` | `1` | Horizontal padding (columns) around rendered transcript output. |
+| `outputPad` | `0 \| 1` | `1` | Horizontal padding (columns) around rendered transcript output. |
 | `autocompleteMaxVisible` | `number` | `5` | Maximum visible rows in the autocomplete popup. |
 | `showHardwareCursor` | `boolean` | — | Show the terminal hardware cursor for IME positioning. |
-| `fullscreenExitOutput` | `"transcript" \| "none"` | `"transcript"` | Output printed to the primary screen when leaving Fullscreen Mode. |
-| `fullscreenScrollbar` | `"auto" \| "always" \| "never"` | `"auto"` | Scrollbar visibility policy in Fullscreen Mode. |
+| `fullscreenExitOutput` | `"transcript" \| "resume-hint"` | `"transcript"` | Output printed to the primary screen when leaving Fullscreen Mode. |
+| `fullscreenScrollbar` | `"auto" \| "always" \| "hidden"` | `"auto"` | Scrollbar visibility policy in Fullscreen Mode. |
 | `fullscreenCopyOnSelect` | `boolean` | `true` | Copy selected transcript text to clipboard automatically in Fullscreen Mode. |
 | `fullscreenWheelScrollLines` | `number \| "auto"` | `"auto"` | Lines scrolled per mouse-wheel tick in Fullscreen Mode (`1`–`100` or `"auto"`). |
 | `markdown` | `object` | `{codeBlockIndent: "  ", mermaid: "streaming"}` | Markdown rendering: `codeBlockIndent` (`string`), `mermaid` (`"off" \| "final" \| "streaming"`). |

@@ -105,8 +105,7 @@ struct glz::meta<pike::tools::mcp_config_wire::McpConfigFileWire> {
 namespace pike::tools {
 namespace {
 
-constexpr glz::opts kStrictReadOpts{.error_on_unknown_keys = true};
-constexpr glz::opts kProbeReadOpts{.error_on_unknown_keys = false};
+constexpr glz::opts kWireReadOpts{.error_on_unknown_keys = false};
 constexpr glz::opts kPrettyWriteOpts{.skip_null_members = true,
                                      .prettify = true};
 
@@ -302,15 +301,6 @@ Status WriteConfigFileAtomic(const std::string& path,
 Result<mcp_config_wire::McpConfigFileWire> DecodeMcpConfigWire(
     std::string_view raw_content, const std::string& path) {
   const std::string_view content = StripUtf8Bom(raw_content);
-  mcp_config_wire::McpConfigFileWire wire{};
-  const auto ec = glz::read<kStrictReadOpts>(wire, content);
-  if (!ec) {
-    return wire;
-  }
-
-  // Classify failures cleanly: JSON syntax errors and non-object roots report
-  // kParseError; valid JSON objects violating the mcp.json wire contract
-  // report kInvalidArgument with targeted migration or field diagnostics.
   if (const auto syntax_ec = glz::validate_json(content); syntax_ec) {
     return Fail(ErrorCode::kParseError,
                 "failed to parse MCP config " + path + ": " +
@@ -323,7 +313,7 @@ Result<mcp_config_wire::McpConfigFileWire> DecodeMcpConfigWire(
   }
 
   mcp_config_wire::LegacyServersProbeWire probe{};
-  if (!glz::read<kProbeReadOpts>(probe, content) && probe.servers.has_value() &&
+  if (!glz::read<kWireReadOpts>(probe, content) && probe.servers.has_value() &&
       !probe.mcpServers.has_value()) {
     return Fail(
         ErrorCode::kInvalidArgument,
@@ -332,13 +322,16 @@ Result<mcp_config_wire::McpConfigFileWire> DecodeMcpConfigWire(
             "\"mcpServers\" object map format");
   }
 
-  if (ec.ec == glz::error_code::unknown_key) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP config " + path + " contains unknown field: " +
-                    glz::format_error(ec, content));
+  // Match pi v1.6.0 (`packages/mcp/src/config.ts`): unknown extra fields are
+  // tolerated for cross-tool interop while known field types are strictly
+  // validated by declarative Wire Struct decoding.
+  mcp_config_wire::McpConfigFileWire wire{};
+  if (const auto ec = glz::read<kWireReadOpts>(wire, content); ec) {
+    return Fail(
+        ErrorCode::kInvalidArgument,
+        "invalid MCP config " + path + ": " + glz::format_error(ec, content));
   }
-  return Fail(ErrorCode::kInvalidArgument, "invalid MCP config " + path + ": " +
-                                               glz::format_error(ec, content));
+  return wire;
 }
 
 Result<std::chrono::milliseconds> ParsePositiveMs(double raw,
@@ -390,6 +383,26 @@ Result<McpOAuthConfig> DecodeOAuthWire(const mcp_config_wire::McpOAuthWire& w,
   oauth.client_registration = ExpandOptional(w.clientRegistration);
   oauth.auth_server_metadata_url = ExpandOptional(w.authServerMetadataUrl);
 
+  if (w.clientRegistration.has_value() && oauth.client_registration != "auto" &&
+      oauth.client_registration != "dcr") {
+    if (oauth.client_registration != "cimd") {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "MCP config server '" + std::string{server_name} +
+                      "' oauth \"clientRegistration\" must be \"auto\", "
+                      "\"dcr\", or \"cimd\"");
+    }
+    if (w.clientId.has_value() || w.clientName.has_value()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "MCP config server '" + std::string{server_name} +
+                      "' oauth.clientRegistration \"cimd\" cannot be combined "
+                      "with oauth.clientId or oauth.clientName");
+    }
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + std::string{server_name} +
+                    "' oauth.clientRegistration \"cimd\" is not supported: "
+                    "there are no Client ID Metadata Documents");
+  }
+
   if (oauth.client_id.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP config server '" + std::string{server_name} +
@@ -440,14 +453,6 @@ Result<McpOAuthConfig> DecodeOAuthWire(const mcp_config_wire::McpOAuthWire& w,
                 "MCP config server '" + std::string{server_name} +
                     "' oauth \"clientName\" must be a non-empty string");
   }
-  if (w.clientRegistration.has_value() && oauth.client_registration != "auto" &&
-      oauth.client_registration != "dcr" &&
-      oauth.client_registration != "cimd") {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP config server '" + std::string{server_name} +
-                    "' oauth \"clientRegistration\" must be \"auto\", \"dcr\", "
-                    "or \"cimd\"");
-  }
   if (w.authServerMetadataUrl.has_value()) {
     const auto parsed = ParseHttpUrl(oauth.auth_server_metadata_url);
     const bool valid_meta =
@@ -486,13 +491,17 @@ Result<std::vector<std::pair<std::string, ToolExposure>>> DecodeToolExposureMap(
   return entries;
 }
 
-struct ParsedPolicyOverride {
-  std::string name{};
+struct ParsedServerPolicy {
   std::optional<bool> enabled{};
   std::optional<ToolExposure> exposure{};
   std::optional<std::vector<std::pair<std::string, ToolExposure>>>
       tool_exposure{};
   std::optional<std::string> description{};
+};
+
+struct ParsedPolicyOverride {
+  std::string name{};
+  ParsedServerPolicy policy{};
   std::string source_path{};
 };
 
@@ -500,14 +509,6 @@ struct ParsedFileResult {
   McpConfig config{};
   std::optional<bool> explicit_auto_enable_codemode{};
   std::vector<ParsedPolicyOverride> overrides{};
-};
-
-struct ParsedServerPolicy {
-  std::optional<bool> enabled{};
-  std::optional<ToolExposure> exposure{};
-  std::optional<std::vector<std::pair<std::string, ToolExposure>>>
-      tool_exposure{};
-  std::optional<std::string> description{};
 };
 
 bool IsOverrideOnlyEntry(
@@ -764,10 +765,7 @@ Status DecodeSingleServerEntry(const std::string& name,
       }
       result.overrides.push_back(ParsedPolicyOverride{
           .name = name,
-          .enabled = policy.enabled,
-          .exposure = policy.exposure,
-          .tool_exposure = std::move(policy.tool_exposure),
-          .description = std::move(policy.description),
+          .policy = std::move(policy),
           .source_path = path,
       });
       return Ok();
@@ -916,16 +914,16 @@ Status MergeProjectMcpConfig(McpConfig& merged,
                   "project MCP override '" + ov.name +
                       "' does not match any user-level MCP server");
     }
-    if (const auto en = ov.enabled; en.has_value()) {
+    if (const auto en = ov.policy.enabled; en.has_value()) {
       it->enabled = *en;
     }
-    if (const auto exp = ov.exposure; exp.has_value()) {
+    if (const auto exp = ov.policy.exposure; exp.has_value()) {
       it->exposure = *exp;
     }
-    if (auto& te = ov.tool_exposure; te.has_value()) {
+    if (auto& te = ov.policy.tool_exposure; te.has_value()) {
       it->tool_exposure = std::move(*te);
     }
-    if (auto& desc = ov.description; desc.has_value()) {
+    if (auto& desc = ov.policy.description; desc.has_value()) {
       it->description = std::move(*desc);
     }
     it->override_path = ov.source_path;

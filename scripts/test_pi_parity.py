@@ -293,6 +293,16 @@ class PiParityCheckerTest(unittest.TestCase):
         self.assertEqual(extract_cpp_string_array(kb_cpp, 'kExcludedPiKeybindings'), set())
         self.assertEqual(extract_cpp_string_array(kb_cpp, 'kDeferredPiKeybindings'), {'app.suspend'})
 
+    def test_nested_excluded_table_drift_is_caught(self):
+        schema, manifest, cpp, docs = _sample_fixtures()
+        manifest['supported']['retry']['excluded_keys_symbol'] = 'kExcludedPiRetryKeys'
+        cpp_with_nested_ex = cpp + '\nconstexpr std::array<std::string_view, 1> kExcludedPiRetryKeys = {"maxDelayMs"};\n'
+        self.assertEqual(check_schema_parity(schema, manifest, cpp_with_nested_ex, docs), [])
+
+        cpp_missing_nested_ex = cpp + '\nconstexpr std::array<std::string_view, 0> kExcludedPiRetryKeys = {};\n'
+        errors = check_schema_parity(schema, manifest, cpp_missing_nested_ex, docs)
+        self.assertTrue(any('kExcludedPiRetryKeys' in e and 'maxDelayMs' in e for e in errors), errors)
+
     def test_live_repository_passes(self):
         self.assertEqual(check_repo(), [])
 

@@ -17,7 +17,7 @@ At the same time, Pike's engineering rules require 100% offline deterministic CI
 
 Adopt a three-layer, zero-codegen Schema-First / Schema-Driven contract governance model anchored to pinned `pi` releases:
 
-1. **Pinned `Spec Snapshot` (`spec/pi/`):** Vendor read-only upstream `pi` schemas under `spec/pi/schemas/` alongside `spec/pi/upstream.json` recording `upstream_repo`, the pinned release tag (starting at `v1.6.0`), and exact `upstream_commit`. A local sync helper (`scripts/sync_pi_spec.py`) refreshes snapshots from an explicit tag and supports `--check --ref HEAD` previewing against a local `pi` checkout without mutating the repository. All tests and CI run 100% offline against the vendored snapshot.
+1. **Pinned `Spec Snapshot` (`spec/pi/`):** Pin read-only upstream `pi` schemas under `spec/pi/schemas/` alongside `spec/pi/upstream.json` recording `upstream_repo`, the pinned release tag (starting at `v1.6.0`), and exact `upstream_commit`. A local sync helper (`scripts/sync_pi_spec.py`) refreshes snapshots from an explicit tag and supports `--check --ref HEAD` previewing against a local `pi` checkout without mutating the repository. All tests and CI run 100% offline against the pinned `Spec Snapshot`.
 2. **Exhaustive `Parity Manifest` (`spec/pi/parity/`):** For each `Spec Snapshot`, maintain a `Parity Manifest` that exhaustively partitions every upstream field/capability into disjoint sets:
    - `supported` — implemented in Pike, bound to a declarative C++ `Wire Struct`, and documented;
    - `excluded` — intentionally outside Pike's scope with an explicit boundary reference (`ADR-0008`, `ADR-0011`, or `ADR-0013`) and reason;
