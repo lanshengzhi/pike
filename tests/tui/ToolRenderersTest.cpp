@@ -8,6 +8,7 @@
 #include "pike/session/ReadModel.hpp"
 
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +48,30 @@ std::string MakeNumberedLines(std::string_view prefix, int count) {
   }
   return out;
 }
+
+class ScopedHomeEnv {
+ public:
+  explicit ScopedHomeEnv(const char* value) {
+    if (const char* old = std::getenv("HOME"); old != nullptr) {
+      had_old_ = true;
+      old_value_ = old;
+    }
+    ::setenv("HOME", value, 1);
+  }
+  ~ScopedHomeEnv() {
+    if (had_old_) {
+      ::setenv("HOME", old_value_.c_str(), 1);
+    } else {
+      ::unsetenv("HOME");
+    }
+  }
+  ScopedHomeEnv(const ScopedHomeEnv&) = delete;
+  ScopedHomeEnv& operator=(const ScopedHomeEnv&) = delete;
+
+ private:
+  bool had_old_{false};
+  std::string old_value_{};
+};
 
 }  // namespace
 
@@ -108,11 +133,8 @@ TEST_CASE(
   const std::string warning = theme.FgSgr(ThemeToken::kWarning);
   const std::string err_fg = theme.FgSgr(ThemeToken::kError);
 
-  std::string path = "src/app.cpp";
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && home[0] != '\0') {
-    path = std::string{home} + "/work/src/app.cpp";
-  }
+  ScopedHomeEnv home_guard("/tmp/pike-test-home");
+  const std::string path = "/tmp/pike-test-home/work/src/app.cpp";
 
   const std::string read_args =
       "{\"path\":\"" + path + "\",\"offset\":5,\"limit\":10}";
@@ -128,12 +150,7 @@ TEST_CASE(
       input, 80, theme, ToolCardOptions{.expanded = false, .output_pad = 1});
   const std::string c_joined = JoinLines(collapsed);
   const std::string c_plain = StripAnsi(c_joined);
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && home[0] != '\0') {
-    CHECK(c_plain.find("~/work/src/app.cpp:5-14") != std::string::npos);
-  } else {
-    CHECK(c_plain.find("src/app.cpp:5-14") != std::string::npos);
-  }
+  CHECK(c_plain.find("~/work/src/app.cpp:5-14") != std::string::npos);
   CHECK(c_joined.find(accent) != std::string::npos);
   CHECK(c_joined.find(warning + ":5-14") != std::string::npos);
   CHECK(c_plain.find(" row-1 ") != std::string::npos);
@@ -321,6 +338,30 @@ TEST_CASE(
           std::string::npos);
   }
 
+  SUBCASE("hunks keep deleted -- and added ++ lines instead of ending hunk") {
+    const ToolCardInput marker_lines{
+        .tool_name = "edit",
+        .arguments_json = R"({"path":"query.sql"})",
+        .content =
+            "--- a/query.sql\n"
+            "+++ b/query.sql\n"
+            "@@ -1,3 +1,3 @@\n"
+            " SELECT 1;\n"
+            "--- old comment\n"
+            "+-- new comment\n"
+            " SELECT 2;\n",
+        .state = ToolCardState::kSuccess,
+    };
+    const std::string sql_joined =
+        JoinLines(RenderToolExecutionCard(marker_lines, 90, theme));
+    const std::string sql_plain = StripAnsi(sql_joined);
+    CHECK(sql_plain.find("-2 -- old comment") != std::string::npos);
+    CHECK(sql_plain.find("+2 -- new comment") != std::string::npos);
+    CHECK(sql_plain.find(" 3 SELECT 2;") != std::string::npos);
+    CHECK(sql_joined.find("\x1b[7mold\x1b[27m") != std::string::npos);
+    CHECK(sql_joined.find("\x1b[7mnew\x1b[27m") != std::string::npos);
+  }
+
   SUBCASE("long diff collapses to 15 lines with expand hint") {
     std::string body = "--- a/big.txt\n+++ b/big.txt\n@@ -1,20 +1,20 @@\n";
     for (int i = 1; i <= 20; ++i) {
@@ -401,11 +442,14 @@ TEST_CASE(
   CHECK(b_expanded.find("xxxxxx") != std::string::npos);
   CHECK(b_expanded.find("Ctrl+O to expand") == std::string::npos);
 
-  // Non-zero bash exit renders kToolErrorBg and "(exit 2)" in kError.
+  // Non-zero bash exit (including PromptRun's Error[...] normalization) renders
+  // kToolErrorBg and "(exit 2)" in kError without leaking error/exit_code text.
   const ToolCardInput bash_fail{
       .tool_name = "bash",
       .arguments_json = R"({"command":"false"})",
-      .content = "exit_code=2\nboom\n",
+      .content =
+          "Error[SubprocessFailed]: bash: command exited with exit_code=2\n"
+          "exit_code=2\nboom\n",
       .error_message = "bash: command exited with exit_code=2",
       .state = ToolCardState::kError,
   };
@@ -418,6 +462,7 @@ TEST_CASE(
         std::string::npos);
   CHECK(bf_plain.find("boom") != std::string::npos);
   CHECK(bf_plain.find("exit_code=2") == std::string::npos);
+  CHECK(bf_plain.find("Error[SubprocessFailed]") == std::string::npos);
 }
 
 TEST_CASE(
@@ -480,6 +525,22 @@ TEST_CASE(
   const std::string cm_expanded = StripAnsi(JoinLines(RenderToolExecutionCard(
       codemode_in, 90, theme, ToolCardOptions{.expanded = true})));
   CHECK(cm_expanded.find("return a;") != std::string::npos);
+
+  const ToolCardInput codemode_raw_js{
+      .tool_name = "codemode",
+      .arguments_json = "{ const x = 40;\nreturn x + 2; }",
+      .content = "42",
+      .state = ToolCardState::kSuccess,
+  };
+  const std::string cm_raw_collapsed =
+      StripAnsi(JoinLines(RenderToolExecutionCard(
+          codemode_raw_js, 90, theme, ToolCardOptions{.expanded = false})));
+  CHECK(cm_raw_collapsed.find("codemode { const x = 40; (+1 lines)") !=
+        std::string::npos);
+  const std::string cm_raw_expanded =
+      StripAnsi(JoinLines(RenderToolExecutionCard(
+          codemode_raw_js, 90, theme, ToolCardOptions{.expanded = true})));
+  CHECK(cm_raw_expanded.find("return x + 2; }") != std::string::npos);
 
   const ToolCardInput ts_in{
       .tool_name = "tool_search",

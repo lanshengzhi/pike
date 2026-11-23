@@ -9,6 +9,7 @@
 
 namespace pike::tui {
 
+// Horizontal padding and usable inner line width computed for a card.
 struct OutputLayout {
   int pad{0};
   int content_w{1};
@@ -18,6 +19,12 @@ struct OutputLayout {
 // Clamps `requested_pad` to fit within `width` and returns the usable inner
 // content width and left padding string.
 [[nodiscard]] OutputLayout ComputeOutputLayout(int requested_pad, int width);
+
+// Trims leading and trailing ASCII whitespace (` `, `\t`, `\r`, `\n`).
+[[nodiscard]] std::string_view TrimAscii(std::string_view text);
+
+// Splits `text` on `\n`, stripping any trailing `\r` from each line.
+[[nodiscard]] std::vector<std::string> SplitLines(std::string_view text);
 
 // Applies outer foreground, background, and italic SGR styling to `text`,
 // restoring the outer base style after inner SGR resets.
@@ -31,12 +38,14 @@ struct OutputLayout {
     const std::vector<std::string>& content_lines, int width, int pad,
     ThemeToken bg_token, std::string_view default_fg_sgr, const Theme& theme);
 
+// Execution lifecycle state governing the tool card background token.
 enum class ToolCardState : std::uint8_t {
   kPending = 0,
   kSuccess,
   kError,
 };
 
+// Non-owning view of one tool invocation and its captured output/metadata.
 struct ToolCardInput {
   std::string_view tool_name{};
   std::string_view arguments_json{};
@@ -46,6 +55,7 @@ struct ToolCardInput {
   ToolCardState state{ToolCardState::kSuccess};
 };
 
+// Display options controlling collapsed/expanded view and horizontal padding.
 struct ToolCardOptions {
   bool expanded{false};
   int output_pad{1};

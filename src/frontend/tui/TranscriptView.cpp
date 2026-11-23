@@ -20,25 +20,6 @@
 namespace pike::tui {
 namespace {
 
-std::vector<std::string> SplitRawLines(std::string_view text) {
-  std::vector<std::string> out;
-  std::size_t start = 0;
-  while (start <= text.size()) {
-    const std::size_t nl = text.find('\n', start);
-    if (nl == std::string_view::npos) {
-      out.emplace_back(text.substr(start));
-      break;
-    }
-    std::string_view seg = text.substr(start, nl - start);
-    if (!seg.empty() && seg.back() == '\r') {
-      seg.remove_suffix(1);
-    }
-    out.emplace_back(seg);
-    start = nl + 1;
-  }
-  return out;
-}
-
 std::vector<std::string> RenderContentImages(
     const std::vector<pike::ai::ContentBlock>& blocks,
     const std::string& key_prefix, int width,
@@ -165,18 +146,6 @@ constexpr std::string_view kOsc133ZoneStart = "\x1b]133;A\x07";
 constexpr std::string_view kOsc133ZoneEnd = "\x1b]133;B\x07";
 constexpr std::string_view kOsc133ZoneFinal = "\x1b]133;C\x07";
 
-std::string_view TrimWhitespace(std::string_view text) {
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
-                           text.front() == '\r' || text.front() == '\n')) {
-    text.remove_prefix(1);
-  }
-  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' ||
-                           text.back() == '\r' || text.back() == '\n')) {
-    text.remove_suffix(1);
-  }
-  return text;
-}
-
 std::string FormatGroupedInteger(std::int64_t value) {
   const bool neg = value < 0;
   std::string digits = std::to_string(neg ? -value : value);
@@ -233,7 +202,7 @@ std::vector<std::string> RenderUserRecord(
   std::vector<std::string> out;
   const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
 
-  if (!TrimWhitespace(value.text).empty()) {
+  if (!TrimAscii(value.text).empty()) {
     const std::vector<std::string> md_lines = RenderMarkdownLines(
         value.text, layout.content_w, theme, MakeMarkdownOptions(options));
     if (!md_lines.empty()) {
@@ -261,7 +230,7 @@ std::vector<std::string> RenderAssistantRecord(
   const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
   const MarkdownRenderOptions md_opts = MakeMarkdownOptions(options);
 
-  const std::string_view trimmed_reasoning = TrimWhitespace(value.reasoning);
+  const std::string_view trimmed_reasoning = TrimAscii(value.reasoning);
   if (!trimmed_reasoning.empty()) {
     const std::string thinking_fg = theme.FgSgr(ThemeToken::kThinkingText);
     if (options.hide_thinking) {
@@ -284,7 +253,7 @@ std::vector<std::string> RenderAssistantRecord(
     }
   }
 
-  const std::string_view trimmed_text = TrimWhitespace(value.text);
+  const std::string_view trimmed_text = TrimAscii(value.text);
   if (!trimmed_text.empty()) {
     if (!out.empty()) {
       out.emplace_back();
@@ -385,7 +354,7 @@ std::vector<std::string> RenderUserBashRecord(
   std::size_t hidden_lines = 0;
   bool exceeded_preview = false;
   if (!safe_output.empty()) {
-    const std::vector<std::string> raw_lines = SplitRawLines(safe_output);
+    const std::vector<std::string> raw_lines = SplitLines(safe_output);
     std::vector<std::string> visual_lines;
     visual_lines.reserve(raw_lines.size());
     for (const std::string& raw_line : raw_lines) {
@@ -533,7 +502,7 @@ std::vector<std::string> RenderCustomMessageRecord(
       }
     }
   }
-  if (!TrimWhitespace(body_text).empty()) {
+  if (!TrimAscii(body_text).empty()) {
     content.emplace_back();
     const std::vector<std::string> md_lines = RenderMarkdownLines(
         body_text, layout.content_w, theme, MakeMarkdownOptions(options));
@@ -629,7 +598,7 @@ std::vector<std::string> TranscriptView::RenderNotice(
       break;
     }
     case TranscriptNotice::Kind::kPartialAssistant: {
-      if (!TrimWhitespace(notice.body).empty()) {
+      if (!TrimAscii(notice.body).empty()) {
         const std::vector<std::string> md_lines = RenderMarkdownLines(
             notice.body, layout.content_w, theme, MakeMarkdownOptions(options));
         for (const std::string& line : md_lines) {
@@ -648,7 +617,7 @@ std::vector<std::string> TranscriptView::RenderNotice(
         }
       }
       if (!notice.body.empty()) {
-        for (const std::string& raw : SplitRawLines(notice.body)) {
+        for (const std::string& raw : SplitLines(notice.body)) {
           if (raw.empty()) {
             out.emplace_back();
             continue;

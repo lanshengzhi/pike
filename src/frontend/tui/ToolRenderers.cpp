@@ -34,6 +34,37 @@ OutputLayout ComputeOutputLayout(int requested_pad, int width) {
   };
 }
 
+std::string_view TrimAscii(std::string_view text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
+                           text.front() == '\r' || text.front() == '\n')) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' ||
+                           text.back() == '\r' || text.back() == '\n')) {
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
+std::vector<std::string> SplitLines(std::string_view text) {
+  std::vector<std::string> out;
+  std::size_t start = 0;
+  while (start <= text.size()) {
+    const std::size_t nl = text.find('\n', start);
+    if (nl == std::string_view::npos) {
+      out.emplace_back(text.substr(start));
+      break;
+    }
+    std::string_view seg = text.substr(start, nl - start);
+    if (!seg.empty() && seg.back() == '\r') {
+      seg.remove_suffix(1);
+    }
+    out.emplace_back(seg);
+    start = nl + 1;
+  }
+  return out;
+}
+
 std::string ApplyBaseStyle(std::string_view text, std::string_view fg_sgr,
                            std::string_view bg_sgr, bool italic) {
   const std::string base_sgr =
@@ -131,6 +162,12 @@ constexpr std::size_t kMaxLcsDpCells = 4096;
 
 using JsonObject = std::map<std::string, glz::raw_json, std::less<>>;
 
+struct CardRenderCtx {
+  int content_w{1};
+  const Theme& theme;
+  bool expanded{false};
+};
+
 std::string ReplaceTabs(std::string_view text) {
   std::string out;
   out.reserve(text.size());
@@ -159,62 +196,18 @@ std::string ShortenHomePath(std::string_view path) {
   return std::string{path};
 }
 
-std::vector<std::string> SplitLines(std::string_view text) {
-  std::vector<std::string> out;
-  std::size_t start = 0;
-  while (start <= text.size()) {
-    const std::size_t nl = text.find('\n', start);
-    if (nl == std::string_view::npos) {
-      out.emplace_back(text.substr(start));
-      break;
-    }
-    std::string_view seg = text.substr(start, nl - start);
-    if (!seg.empty() && seg.back() == '\r') {
-      seg.remove_suffix(1);
-    }
-    out.emplace_back(seg);
-    start = nl + 1;
-  }
-  return out;
-}
-
 void TrimTrailingEmptyLines(std::vector<std::string>& lines) {
   while (!lines.empty() && lines.back().empty()) {
     lines.pop_back();
   }
 }
 
-std::string_view TrimAscii(std::string_view text) {
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
-                           text.front() == '\r' || text.front() == '\n')) {
-    text.remove_prefix(1);
-  }
-  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' ||
-                           text.back() == '\r' || text.back() == '\n')) {
-    text.remove_suffix(1);
-  }
-  return text;
-}
-
-std::optional<std::int64_t> ParseInt64(std::string_view text) {
+template <typename Int>
+std::optional<Int> ParseInteger(std::string_view text) {
   if (text.empty()) {
     return std::nullopt;
   }
-  std::int64_t value = 0;
-  const char* begin = text.data();
-  const char* end = begin + text.size();
-  const auto [ptr, ec] = std::from_chars(begin, end, value);
-  if (ec != std::errc{} || ptr != end) {
-    return std::nullopt;
-  }
-  return value;
-}
-
-std::optional<std::size_t> ParseSize(std::string_view text) {
-  if (text.empty()) {
-    return std::nullopt;
-  }
-  std::size_t value = 0;
+  Int value = 0;
   const char* begin = text.data();
   const char* end = begin + text.size();
   const auto [ptr, ec] = std::from_chars(begin, end, value);
@@ -273,7 +266,7 @@ std::optional<std::int64_t> GetIntArg(const JsonObject& obj,
   }
   std::string str_val;
   if (!glz::read_json(str_val, it->second.str)) {
-    return ParseInt64(TrimAscii(str_val));
+    return ParseInteger<std::int64_t>(TrimAscii(str_val));
   }
   return std::nullopt;
 }
@@ -335,24 +328,24 @@ void AppendWrappedLines(std::vector<std::string>& out,
 
 void AppendPreviewLines(std::vector<std::string>& out,
                         const std::vector<std::string>& lines,
-                        std::size_t preview_limit, bool expanded,
-                        ThemeToken token, int content_w, const Theme& theme) {
+                        std::size_t preview_limit, ThemeToken token,
+                        const CardRenderCtx& ctx) {
   if (lines.empty()) {
     return;
   }
   out.emplace_back();
   const std::size_t shown =
-      expanded ? lines.size() : std::min(lines.size(), preview_limit);
+      ctx.expanded ? lines.size() : std::min(lines.size(), preview_limit);
   for (std::size_t i = 0; i < shown; ++i) {
-    AppendWrapped(out,
-                  lines[i].empty() ? std::string{} : theme.Fg(token, lines[i]),
-                  content_w);
+    AppendWrapped(
+        out, lines[i].empty() ? std::string{} : ctx.theme.Fg(token, lines[i]),
+        ctx.content_w);
   }
-  if (!expanded && lines.size() > preview_limit) {
+  if (!ctx.expanded && lines.size() > preview_limit) {
     AppendWrapped(
         out,
-        FormatExpandHint(lines.size() - preview_limit, "more lines", theme),
-        content_w);
+        FormatExpandHint(lines.size() - preview_limit, "more lines", ctx.theme),
+        ctx.content_w);
   }
 }
 
@@ -367,7 +360,7 @@ std::vector<std::string> PrepareOutputLines(std::string_view raw) {
 }
 
 void AppendErrorBody(std::vector<std::string>& out, const ToolCardInput& input,
-                     int content_w, const Theme& theme) {
+                     const CardRenderCtx& ctx) {
   const std::string_view raw =
       !input.content.empty() ? input.content : input.error_message;
   const std::vector<std::string> lines = PrepareOutputLines(raw);
@@ -375,7 +368,17 @@ void AppendErrorBody(std::vector<std::string>& out, const ToolCardInput& input,
     return;
   }
   out.emplace_back();
-  AppendWrappedLines(out, lines, ThemeToken::kError, content_w, theme);
+  AppendWrappedLines(out, lines, ThemeToken::kError, ctx.content_w, ctx.theme);
+}
+
+void AppendResultBody(std::vector<std::string>& out, const ToolCardInput& input,
+                      std::size_t preview_limit, const CardRenderCtx& ctx) {
+  if (input.state == ToolCardState::kError) {
+    AppendErrorBody(out, input, ctx);
+    return;
+  }
+  const std::vector<std::string> lines = PrepareOutputLines(input.content);
+  AppendPreviewLines(out, lines, preview_limit, ThemeToken::kToolOutput, ctx);
 }
 
 // ---- Word-level intra-line diff & structured edit rendering ----------------
@@ -414,6 +417,73 @@ struct IntraLineResult {
   std::string added{};
 };
 
+struct DiffOp {
+  enum class Kind : std::uint8_t { kEqual = 0, kRemoved, kAdded };
+  Kind kind{Kind::kEqual};
+  std::string_view token{};
+};
+
+std::vector<DiffOp> ComputeMiddleDiffOps(
+    const std::vector<std::string_view>& old_tokens,
+    const std::vector<std::string_view>& new_tokens, std::size_t prefix_count,
+    std::size_t suffix_count) {
+  const std::size_t old_len = old_tokens.size() - prefix_count - suffix_count;
+  const std::size_t new_len = new_tokens.size() - prefix_count - suffix_count;
+  std::vector<DiffOp> ops;
+
+  if (old_len == 0 || new_len == 0 || old_len > kMaxLcsDpCells / new_len) {
+    ops.reserve(old_len + new_len);
+    for (std::size_t i = 0; i < old_len; ++i) {
+      ops.push_back(
+          DiffOp{DiffOp::Kind::kRemoved, old_tokens[prefix_count + i]});
+    }
+    for (std::size_t j = 0; j < new_len; ++j) {
+      ops.push_back(DiffOp{DiffOp::Kind::kAdded, new_tokens[prefix_count + j]});
+    }
+    return ops;
+  }
+
+  const std::size_t cols = new_len + 1;
+  std::vector<std::uint16_t> dp((old_len + 1) * cols, 0);
+  for (std::size_t i = old_len; i > 0; --i) {
+    for (std::size_t j = new_len; j > 0; --j) {
+      if (old_tokens[prefix_count + i - 1] ==
+          new_tokens[prefix_count + j - 1]) {
+        dp[(i - 1) * cols + (j - 1)] =
+            static_cast<std::uint16_t>(dp[i * cols + j] + 1);
+      } else {
+        dp[(i - 1) * cols + (j - 1)] =
+            std::max(dp[i * cols + (j - 1)], dp[(i - 1) * cols + j]);
+      }
+    }
+  }
+
+  std::size_t i = 0;
+  std::size_t j = 0;
+  while (i < old_len && j < new_len) {
+    if (old_tokens[prefix_count + i] == new_tokens[prefix_count + j]) {
+      ops.push_back(DiffOp{DiffOp::Kind::kEqual, old_tokens[prefix_count + i]});
+      ++i;
+      ++j;
+    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+      ops.push_back(
+          DiffOp{DiffOp::Kind::kRemoved, old_tokens[prefix_count + i]});
+      ++i;
+    } else {
+      ops.push_back(DiffOp{DiffOp::Kind::kAdded, new_tokens[prefix_count + j]});
+      ++j;
+    }
+  }
+  while (i < old_len) {
+    ops.push_back(
+        DiffOp{DiffOp::Kind::kRemoved, old_tokens[prefix_count + i++]});
+  }
+  while (j < new_len) {
+    ops.push_back(DiffOp{DiffOp::Kind::kAdded, new_tokens[prefix_count + j++]});
+  }
+  return ops;
+}
+
 void AppendInverseSpan(std::string& out, std::string_view span,
                        bool& is_first_changed, const Theme& theme) {
   if (span.empty()) {
@@ -433,115 +503,11 @@ void AppendInverseSpan(std::string& out, std::string_view span,
   }
 }
 
-IntraLineResult RenderIntraLineDiff(std::string_view old_content,
-                                    std::string_view new_content,
-                                    const Theme& theme) {
-  std::size_t common_indent_len = 0;
-  while (common_indent_len < old_content.size() &&
-         common_indent_len < new_content.size() &&
-         old_content[common_indent_len] == new_content[common_indent_len] &&
-         IsHorizontalSpace(old_content[common_indent_len])) {
-    ++common_indent_len;
-  }
-  const std::string_view common_indent =
-      old_content.substr(0, common_indent_len);
-  const std::vector<std::string_view> old_tokens =
-      TokenizeForWordDiff(old_content.substr(common_indent_len));
-  const std::vector<std::string_view> new_tokens =
-      TokenizeForWordDiff(new_content.substr(common_indent_len));
-
-  std::size_t prefix_count = 0;
-  while (prefix_count < old_tokens.size() && prefix_count < new_tokens.size() &&
-         old_tokens[prefix_count] == new_tokens[prefix_count]) {
-    ++prefix_count;
-  }
-
-  std::size_t suffix_count = 0;
-  const std::size_t old_rem = old_tokens.size() - prefix_count;
-  const std::size_t new_rem = new_tokens.size() - prefix_count;
-  while (suffix_count < old_rem && suffix_count < new_rem &&
-         old_tokens[old_tokens.size() - 1 - suffix_count] ==
-             new_tokens[new_tokens.size() - 1 - suffix_count]) {
-    ++suffix_count;
-  }
-
-  std::string prefix_str;
-  for (std::size_t i = 0; i < prefix_count; ++i) {
-    prefix_str.append(old_tokens[i]);
-  }
-  std::string suffix_str;
-  for (std::size_t i = old_tokens.size() - suffix_count; i < old_tokens.size();
-       ++i) {
-    suffix_str.append(old_tokens[i]);
-  }
-
-  const std::size_t mid_old_begin = prefix_count;
-  const std::size_t mid_old_len =
-      old_tokens.size() - prefix_count - suffix_count;
-  const std::size_t mid_new_begin = prefix_count;
-  const std::size_t mid_new_len =
-      new_tokens.size() - prefix_count - suffix_count;
-
-  struct DiffOp {
-    enum class Kind : std::uint8_t { kEqual = 0, kRemoved, kAdded };
-    Kind kind{Kind::kEqual};
-    std::string_view token{};
-  };
-  std::vector<DiffOp> ops;
-
-  if (mid_old_len > 0 && mid_new_len > 0 &&
-      mid_old_len <= kMaxLcsDpCells / mid_new_len) {
-    const std::size_t cols = mid_new_len + 1;
-    std::vector<std::uint16_t> dp((mid_old_len + 1) * cols, 0);
-    for (std::size_t i = mid_old_len; i > 0; --i) {
-      for (std::size_t j = mid_new_len; j > 0; --j) {
-        if (old_tokens[mid_old_begin + i - 1] ==
-            new_tokens[mid_new_begin + j - 1]) {
-          dp[(i - 1) * cols + (j - 1)] =
-              static_cast<std::uint16_t>(dp[i * cols + j] + 1);
-        } else {
-          dp[(i - 1) * cols + (j - 1)] =
-              std::max(dp[i * cols + (j - 1)], dp[(i - 1) * cols + j]);
-        }
-      }
-    }
-    std::size_t i = 0;
-    std::size_t j = 0;
-    while (i < mid_old_len && j < mid_new_len) {
-      if (old_tokens[mid_old_begin + i] == new_tokens[mid_new_begin + j]) {
-        ops.push_back(
-            DiffOp{DiffOp::Kind::kEqual, old_tokens[mid_old_begin + i]});
-        ++i;
-        ++j;
-      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
-        ops.push_back(
-            DiffOp{DiffOp::Kind::kRemoved, old_tokens[mid_old_begin + i]});
-        ++i;
-      } else {
-        ops.push_back(
-            DiffOp{DiffOp::Kind::kAdded, new_tokens[mid_new_begin + j]});
-        ++j;
-      }
-    }
-    while (i < mid_old_len) {
-      ops.push_back(
-          DiffOp{DiffOp::Kind::kRemoved, old_tokens[mid_old_begin + i++]});
-    }
-    while (j < mid_new_len) {
-      ops.push_back(
-          DiffOp{DiffOp::Kind::kAdded, new_tokens[mid_new_begin + j++]});
-    }
-  } else {
-    for (std::size_t i = 0; i < mid_old_len; ++i) {
-      ops.push_back(
-          DiffOp{DiffOp::Kind::kRemoved, old_tokens[mid_old_begin + i]});
-    }
-    for (std::size_t j = 0; j < mid_new_len; ++j) {
-      ops.push_back(
-          DiffOp{DiffOp::Kind::kAdded, new_tokens[mid_new_begin + j]});
-    }
-  }
-
+IntraLineResult AssembleIntraLine(std::string_view common_indent,
+                                  std::string_view prefix_str,
+                                  std::string_view suffix_str,
+                                  const std::vector<DiffOp>& ops,
+                                  const Theme& theme) {
   std::string removed_line{common_indent};
   removed_line += prefix_str;
   std::string added_line{common_indent};
@@ -586,6 +552,53 @@ IntraLineResult RenderIntraLineDiff(std::string_view old_content,
                          .added = std::move(added_line)};
 }
 
+IntraLineResult RenderIntraLineDiff(std::string_view old_content,
+                                    std::string_view new_content,
+                                    const Theme& theme) {
+  std::size_t common_indent_len = 0;
+  while (common_indent_len < old_content.size() &&
+         common_indent_len < new_content.size() &&
+         old_content[common_indent_len] == new_content[common_indent_len] &&
+         IsHorizontalSpace(old_content[common_indent_len])) {
+    ++common_indent_len;
+  }
+  const std::string_view common_indent =
+      old_content.substr(0, common_indent_len);
+  const std::vector<std::string_view> old_tokens =
+      TokenizeForWordDiff(old_content.substr(common_indent_len));
+  const std::vector<std::string_view> new_tokens =
+      TokenizeForWordDiff(new_content.substr(common_indent_len));
+
+  std::size_t prefix_count = 0;
+  while (prefix_count < old_tokens.size() && prefix_count < new_tokens.size() &&
+         old_tokens[prefix_count] == new_tokens[prefix_count]) {
+    ++prefix_count;
+  }
+
+  std::size_t suffix_count = 0;
+  const std::size_t old_rem = old_tokens.size() - prefix_count;
+  const std::size_t new_rem = new_tokens.size() - prefix_count;
+  while (suffix_count < old_rem && suffix_count < new_rem &&
+         old_tokens[old_tokens.size() - 1 - suffix_count] ==
+             new_tokens[new_tokens.size() - 1 - suffix_count]) {
+    ++suffix_count;
+  }
+
+  std::string prefix_str;
+  for (std::size_t i = 0; i < prefix_count; ++i) {
+    prefix_str.append(old_tokens[i]);
+  }
+  std::string suffix_str;
+  for (std::size_t i = old_tokens.size() - suffix_count; i < old_tokens.size();
+       ++i) {
+    suffix_str.append(old_tokens[i]);
+  }
+
+  const std::vector<DiffOp> ops =
+      ComputeMiddleDiffOps(old_tokens, new_tokens, prefix_count, suffix_count);
+  return AssembleIntraLine(common_indent, prefix_str, suffix_str, ops, theme);
+}
+
 struct ParsedDiffLine {
   enum class Kind : std::uint8_t { kContext = 0, kRemoved, kAdded, kMeta };
   Kind kind{Kind::kContext};
@@ -595,8 +608,28 @@ struct ParsedDiffLine {
 
 struct UnifiedHunkHeader {
   std::size_t old_start{0};
+  std::size_t old_count{1};
   std::size_t new_start{0};
+  std::size_t new_count{1};
 };
+
+std::optional<std::pair<std::size_t, std::size_t>> ParseHunkRange(
+    std::string_view part) {
+  const std::size_t comma = part.find(',');
+  if (comma == std::string_view::npos) {
+    const auto start = ParseInteger<std::size_t>(part);
+    if (!start.has_value()) {
+      return std::nullopt;
+    }
+    return std::pair<std::size_t, std::size_t>{*start, 1};
+  }
+  const auto start = ParseInteger<std::size_t>(part.substr(0, comma));
+  const auto count = ParseInteger<std::size_t>(part.substr(comma + 1));
+  if (!start.has_value() || !count.has_value()) {
+    return std::nullopt;
+  }
+  return std::pair<std::size_t, std::size_t>{*start, *count};
+}
 
 std::optional<UnifiedHunkHeader> ParseUnifiedHunkHeader(std::string_view line) {
   if (!line.starts_with("@@ -")) {
@@ -611,16 +644,17 @@ std::optional<UnifiedHunkHeader> ParseUnifiedHunkHeader(std::string_view line) {
   if (plus == std::string_view::npos) {
     return std::nullopt;
   }
-  const std::string_view old_part = header.substr(0, plus);
-  const std::string_view new_part = header.substr(plus + 2);
-  const std::size_t old_comma = old_part.find(',');
-  const std::size_t new_comma = new_part.find(',');
-  const auto old_s = ParseSize(old_part.substr(0, old_comma));
-  const auto new_s = ParseSize(new_part.substr(0, new_comma));
-  if (!old_s.has_value() || !new_s.has_value()) {
+  const auto old_range = ParseHunkRange(header.substr(0, plus));
+  const auto new_range = ParseHunkRange(header.substr(plus + 2));
+  if (!old_range.has_value() || !new_range.has_value()) {
     return std::nullopt;
   }
-  return UnifiedHunkHeader{.old_start = *old_s, .new_start = *new_s};
+  return UnifiedHunkHeader{
+      .old_start = old_range->first,
+      .old_count = old_range->second,
+      .new_start = new_range->first,
+      .new_count = new_range->second,
+  };
 }
 
 std::optional<ParsedDiffLine> ParseNumberedDiffLine(std::string_view line) {
@@ -651,7 +685,8 @@ std::optional<ParsedDiffLine> ParseNumberedDiffLine(std::string_view line) {
   if (pos == num_start || pos >= line.size() || line[pos] != ' ') {
     return std::nullopt;
   }
-  const auto num = ParseSize(line.substr(num_start, pos - num_start));
+  const auto num =
+      ParseInteger<std::size_t>(line.substr(num_start, pos - num_start));
   if (!num.has_value()) {
     return std::nullopt;
   }
@@ -675,6 +710,8 @@ ParsedDiff ParseUnifiedDiff(const std::vector<std::string>& raw_lines) {
   bool saw_hunk = false;
   std::size_t old_line = 0;
   std::size_t new_line = 0;
+  std::size_t old_rem = 0;
+  std::size_t new_rem = 0;
 
   for (const std::string& line : raw_lines) {
     if (const auto hunk = ParseUnifiedHunkHeader(line); hunk.has_value()) {
@@ -689,24 +726,20 @@ ParsedDiff ParseUnifiedDiff(const std::vector<std::string>& raw_lines) {
       in_hunk = true;
       old_line = hunk->old_start;
       new_line = hunk->new_start;
+      old_rem = hunk->old_count;
+      new_rem = hunk->new_count;
       continue;
     }
     if (!in_hunk) {
       continue;
     }
-    if (line.starts_with("--- ") || line.starts_with("+++ ")) {
+    if (old_rem == 0 && new_rem == 0 &&
+        (line.starts_with("--- ") || line.starts_with("+++ "))) {
       in_hunk = false;
       continue;
     }
-    if (line.starts_with("\\ No newline")) {
-      parsed.lines.push_back(ParsedDiffLine{
-          .kind = ParsedDiffLine::Kind::kMeta,
-          .line_num = 0,
-          .content = line,
-      });
-      continue;
-    }
-    if (line.starts_with("... [diff truncated")) {
+    if (line.starts_with("\\ No newline") ||
+        line.starts_with("... [diff truncated")) {
       parsed.lines.push_back(ParsedDiffLine{
           .kind = ParsedDiffLine::Kind::kMeta,
           .line_num = 0,
@@ -728,6 +761,8 @@ ParsedDiff ParseUnifiedDiff(const std::vector<std::string>& raw_lines) {
       });
       if (old_line > 0) ++old_line;
       if (new_line > 0) ++new_line;
+      if (old_rem > 0) --old_rem;
+      if (new_rem > 0) --new_rem;
     } else if (prefix == '-') {
       const std::size_t ln = old_line > 0 ? old_line : new_line;
       if (!parsed.first_changed_line.has_value()) {
@@ -742,6 +777,7 @@ ParsedDiff ParseUnifiedDiff(const std::vector<std::string>& raw_lines) {
           .content = body,
       });
       if (old_line > 0) ++old_line;
+      if (old_rem > 0) --old_rem;
     } else if (prefix == '+') {
       const std::size_t ln = new_line > 0 ? new_line : old_line;
       if (!parsed.first_changed_line.has_value() && ln > 0) {
@@ -753,6 +789,7 @@ ParsedDiff ParseUnifiedDiff(const std::vector<std::string>& raw_lines) {
           .content = body,
       });
       if (new_line > 0) ++new_line;
+      if (new_rem > 0) --new_rem;
     } else {
       parsed.lines.push_back(ParsedDiffLine{
           .kind = ParsedDiffLine::Kind::kMeta,
@@ -844,6 +881,47 @@ std::string FormatLineNum(std::size_t line_num, std::size_t num_width) {
   return s;
 }
 
+void AppendDiffRun(std::vector<std::string>& rendered,
+                   const std::vector<ParsedDiffLine>& lines,
+                   std::size_t rem_start, std::size_t rem_end,
+                   std::size_t add_start, std::size_t add_end,
+                   std::size_t num_width, const Theme& theme) {
+  const std::size_t rem_count = rem_end - rem_start;
+  const std::size_t add_count = add_end - add_start;
+  if (rem_count > 0 && rem_count == add_count &&
+      rem_count <= kMaxPairedIntraLineDiffRun) {
+    std::vector<std::string> added_out;
+    added_out.reserve(add_count);
+    for (std::size_t k = 0; k < rem_count; ++k) {
+      const ParsedDiffLine& rem = lines[rem_start + k];
+      const ParsedDiffLine& add = lines[add_start + k];
+      const IntraLineResult intra =
+          RenderIntraLineDiff(rem.content, add.content, theme);
+      rendered.push_back(theme.Fg(
+          ThemeToken::kToolDiffRemoved,
+          "-" + FormatLineNum(rem.line_num, num_width) + " " + intra.removed));
+      added_out.push_back(theme.Fg(
+          ThemeToken::kToolDiffAdded,
+          "+" + FormatLineNum(add.line_num, num_width) + " " + intra.added));
+    }
+    rendered.insert(rendered.end(), std::make_move_iterator(added_out.begin()),
+                    std::make_move_iterator(added_out.end()));
+    return;
+  }
+  for (std::size_t k = rem_start; k < rem_end; ++k) {
+    const ParsedDiffLine& rem = lines[k];
+    rendered.push_back(theme.Fg(
+        ThemeToken::kToolDiffRemoved,
+        "-" + FormatLineNum(rem.line_num, num_width) + " " + rem.content));
+  }
+  for (std::size_t k = add_start; k < add_end; ++k) {
+    const ParsedDiffLine& add = lines[k];
+    rendered.push_back(theme.Fg(
+        ThemeToken::kToolDiffAdded,
+        "+" + FormatLineNum(add.line_num, num_width) + " " + add.content));
+  }
+}
+
 std::vector<std::string> RenderParsedDiff(const ParsedDiff& parsed,
                                           const Theme& theme) {
   std::vector<std::string> rendered;
@@ -885,47 +963,8 @@ std::vector<std::string> RenderParsedDiff(const ParsedDiff& parsed,
              parsed.lines[i].kind == ParsedDiffLine::Kind::kAdded) {
         ++i;
       }
-      const std::size_t add_end = i;
-
-      const std::size_t rem_count = rem_end - rem_start;
-      const std::size_t add_count = add_end - add_start;
-      if (rem_count > 0 && rem_count == add_count &&
-          rem_count <= kMaxPairedIntraLineDiffRun) {
-        std::vector<std::string> added_out;
-        added_out.reserve(add_count);
-        for (std::size_t k = 0; k < rem_count; ++k) {
-          const ParsedDiffLine& rem = parsed.lines[rem_start + k];
-          const ParsedDiffLine& add = parsed.lines[add_start + k];
-          const IntraLineResult intra =
-              RenderIntraLineDiff(rem.content, add.content, theme);
-          rendered.push_back(
-              theme.Fg(ThemeToken::kToolDiffRemoved,
-                       "-" + FormatLineNum(rem.line_num, num_width) + " " +
-                           intra.removed));
-          added_out.push_back(
-              theme.Fg(ThemeToken::kToolDiffAdded,
-                       "+" + FormatLineNum(add.line_num, num_width) + " " +
-                           intra.added));
-        }
-        for (std::string& a : added_out) {
-          rendered.push_back(std::move(a));
-        }
-      } else {
-        for (std::size_t k = rem_start; k < rem_end; ++k) {
-          const ParsedDiffLine& rem = parsed.lines[k];
-          rendered.push_back(
-              theme.Fg(ThemeToken::kToolDiffRemoved,
-                       "-" + FormatLineNum(rem.line_num, num_width) + " " +
-                           rem.content));
-        }
-        for (std::size_t k = add_start; k < add_end; ++k) {
-          const ParsedDiffLine& add = parsed.lines[k];
-          rendered.push_back(
-              theme.Fg(ThemeToken::kToolDiffAdded,
-                       "+" + FormatLineNum(add.line_num, num_width) + " " +
-                           add.content));
-        }
-      }
+      AppendDiffRun(rendered, parsed.lines, rem_start, rem_end, add_start, i,
+                    num_width, theme);
       continue;
     }
     if (cur.kind == ParsedDiffLine::Kind::kAdded) {
@@ -944,7 +983,6 @@ std::vector<std::string> RenderParsedDiff(const ParsedDiff& parsed,
     }
     ++i;
   }
-
   return rendered;
 }
 
@@ -975,34 +1013,27 @@ std::string FormatReadLineRange(const JsonObject& args) {
 
 std::vector<std::string> RenderReadCard(const ToolCardInput& input,
                                         const std::optional<JsonObject>& args,
-                                        int content_w, const Theme& theme,
-                                        bool expanded) {
+                                        const CardRenderCtx& ctx) {
   const std::optional<std::string> path =
       args.has_value() ? GetPathArg(*args) : std::nullopt;
   const std::string range =
       args.has_value() ? FormatReadLineRange(*args) : std::string{};
-  std::string header = theme.Fg(ThemeToken::kToolTitle, theme.Bold("read")) +
-                       " " + FormatToolPath(path, theme);
+  std::string header =
+      ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("read")) + " " +
+      FormatToolPath(path, ctx.theme);
   if (!range.empty()) {
-    header += theme.Fg(ThemeToken::kWarning, range);
+    header += ctx.theme.Fg(ThemeToken::kWarning, range);
   }
 
   std::vector<std::string> out;
-  AppendWrapped(out, header, content_w);
-  if (input.state == ToolCardState::kError) {
-    AppendErrorBody(out, input, content_w, theme);
-  } else {
-    const std::vector<std::string> lines = PrepareOutputLines(input.content);
-    AppendPreviewLines(out, lines, kReadPreviewLines, expanded,
-                       ThemeToken::kToolOutput, content_w, theme);
-  }
+  AppendWrapped(out, header, ctx.content_w);
+  AppendResultBody(out, input, kReadPreviewLines, ctx);
   return out;
 }
 
 std::vector<std::string> RenderEditCard(const ToolCardInput& input,
                                         const std::optional<JsonObject>& args,
-                                        int content_w, const Theme& theme,
-                                        bool expanded) {
+                                        const CardRenderCtx& ctx) {
   const std::optional<std::string> path =
       args.has_value() ? GetPathArg(*args) : std::nullopt;
 
@@ -1030,34 +1061,36 @@ std::vector<std::string> RenderEditCard(const ToolCardInput& input,
     }
   }
 
-  std::string header = theme.Fg(ThemeToken::kToolTitle, theme.Bold("edit")) +
-                       " " + FormatToolPath(path, theme);
+  std::string header =
+      ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("edit")) + " " +
+      FormatToolPath(path, ctx.theme);
   if (parsed.first_changed_line.has_value()) {
-    header += theme.Fg(ThemeToken::kWarning,
-                       ":" + std::to_string(*parsed.first_changed_line));
+    header += ctx.theme.Fg(ThemeToken::kWarning,
+                           ":" + std::to_string(*parsed.first_changed_line));
   }
 
   std::vector<std::string> out;
-  AppendWrapped(out, header, content_w);
+  AppendWrapped(out, header, ctx.content_w);
   if (input.state == ToolCardState::kError) {
-    AppendErrorBody(out, input, content_w, theme);
+    AppendErrorBody(out, input, ctx);
     return out;
   }
 
-  const std::vector<std::string> diff_lines = RenderParsedDiff(parsed, theme);
+  const std::vector<std::string> diff_lines =
+      RenderParsedDiff(parsed, ctx.theme);
   if (!diff_lines.empty()) {
     out.emplace_back();
     const std::size_t shown =
-        expanded ? diff_lines.size()
-                 : std::min(diff_lines.size(), kEditPreviewLines);
+        ctx.expanded ? diff_lines.size()
+                     : std::min(diff_lines.size(), kEditPreviewLines);
     for (std::size_t i = 0; i < shown; ++i) {
-      AppendWrapped(out, diff_lines[i], content_w);
+      AppendWrapped(out, diff_lines[i], ctx.content_w);
     }
-    if (!expanded && diff_lines.size() > kEditPreviewLines) {
+    if (!ctx.expanded && diff_lines.size() > kEditPreviewLines) {
       AppendWrapped(out,
                     FormatExpandHint(diff_lines.size() - kEditPreviewLines,
-                                     "more lines", theme),
-                    content_w);
+                                     "more lines", ctx.theme),
+                    ctx.content_w);
     }
   }
   return out;
@@ -1065,18 +1098,17 @@ std::vector<std::string> RenderEditCard(const ToolCardInput& input,
 
 std::vector<std::string> RenderWriteCard(const ToolCardInput& input,
                                          const std::optional<JsonObject>& args,
-                                         int content_w, const Theme& theme,
-                                         bool expanded) {
+                                         const CardRenderCtx& ctx) {
   const std::optional<std::string> path =
       args.has_value() ? GetPathArg(*args) : std::nullopt;
   const std::optional<std::string> arg_content =
       args.has_value() ? GetStringArg(*args, "content") : std::nullopt;
 
   const std::string header =
-      theme.Fg(ThemeToken::kToolTitle, theme.Bold("write")) + " " +
-      FormatToolPath(path, theme);
+      ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("write")) + " " +
+      FormatToolPath(path, ctx.theme);
   std::vector<std::string> out;
-  AppendWrapped(out, header, content_w);
+  AppendWrapped(out, header, ctx.content_w);
 
   std::vector<std::string> preview;
   if (arg_content.has_value() && !arg_content->empty()) {
@@ -1084,13 +1116,38 @@ std::vector<std::string> RenderWriteCard(const ToolCardInput& input,
   } else if (input.state != ToolCardState::kError && !input.content.empty()) {
     preview = PrepareOutputLines(input.content);
   }
-  AppendPreviewLines(out, preview, kWritePreviewLines, expanded,
-                     ThemeToken::kToolOutput, content_w, theme);
+  AppendPreviewLines(out, preview, kWritePreviewLines, ThemeToken::kToolOutput,
+                     ctx);
 
   if (input.state == ToolCardState::kError) {
-    AppendErrorBody(out, input, content_w, theme);
+    AppendErrorBody(out, input, ctx);
   }
   return out;
+}
+
+// Strips PromptRun's leading `"Error[...]: <msg>\n"` line (when present) and
+// returns the embedded error message if any.
+std::optional<std::string> StripPromptRunErrorPrefix(
+    std::string& sanitized_text) {
+  if (!sanitized_text.starts_with("Error[")) {
+    return std::nullopt;
+  }
+  const std::size_t nl = sanitized_text.find('\n');
+  const std::string_view first_line =
+      nl == std::string_view::npos
+          ? std::string_view{sanitized_text}
+          : std::string_view{sanitized_text}.substr(0, nl);
+  const std::size_t marker = first_line.find("]: ");
+  if (marker == std::string_view::npos) {
+    return std::nullopt;
+  }
+  std::string msg{first_line.substr(marker + 3)};
+  if (nl == std::string_view::npos) {
+    sanitized_text.clear();
+  } else {
+    sanitized_text.erase(0, nl + 1);
+  }
+  return msg;
 }
 
 std::optional<int> StripBashExitCodePrefix(std::string& sanitized_text) {
@@ -1104,7 +1161,7 @@ std::optional<int> StripBashExitCodePrefix(std::string& sanitized_text) {
           ? std::string_view{sanitized_text}
           : std::string_view{sanitized_text}.substr(0, nl);
   const std::optional<std::int64_t> parsed =
-      ParseInt64(first_line.substr(kPrefix.size()));
+      ParseInteger<std::int64_t>(first_line.substr(kPrefix.size()));
   if (!parsed.has_value() || *parsed < std::numeric_limits<int>::min() ||
       *parsed > std::numeric_limits<int>::max()) {
     return std::nullopt;
@@ -1119,29 +1176,32 @@ std::optional<int> StripBashExitCodePrefix(std::string& sanitized_text) {
 
 std::vector<std::string> RenderBashCard(const ToolCardInput& input,
                                         const std::optional<JsonObject>& args,
-                                        int content_w, const Theme& theme,
-                                        bool expanded) {
+                                        const CardRenderCtx& ctx) {
   const std::optional<std::string> command =
       args.has_value() ? GetStringArg(*args, "command") : std::nullopt;
   const std::optional<double> timeout =
       args.has_value() ? GetDoubleArg(*args, "timeout") : std::nullopt;
 
-  const std::string cmd_display =
+  std::string header =
       (command.has_value() && !command->empty())
-          ? theme.Fg(ThemeToken::kToolTitle,
-                     theme.Bold("$ " + SanitizeUntrustedOneLine(*command)))
-          : theme.Fg(ThemeToken::kToolTitle, theme.Bold("$ ")) +
-                theme.Fg(ThemeToken::kToolOutput, "...");
-  std::string header = cmd_display;
+          ? ctx.theme.Fg(
+                ThemeToken::kToolTitle,
+                ctx.theme.Bold("$ " + SanitizeUntrustedOneLine(*command)))
+          : ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("$ ")) +
+                ctx.theme.Fg(ThemeToken::kToolOutput, "...");
   if (timeout.has_value() && *timeout > 0.0) {
-    header +=
-        theme.Fg(ThemeToken::kMuted, std::format(" (timeout {:g}s)", *timeout));
+    header += ctx.theme.Fg(ThemeToken::kMuted,
+                           std::format(" (timeout {:g}s)", *timeout));
   }
 
   std::vector<std::string> out;
-  AppendWrapped(out, header, content_w);
+  AppendWrapped(out, header, ctx.content_w);
 
   std::string body_text = ReplaceTabs(SanitizeUntrustedOutput(input.content));
+  std::optional<std::string> normalized_error;
+  if (input.state == ToolCardState::kError) {
+    normalized_error = StripPromptRunErrorPrefix(body_text);
+  }
   const std::optional<int> parsed_exit = StripBashExitCodePrefix(body_text);
   std::vector<std::string> raw_lines = SplitLines(body_text);
   TrimTrailingEmptyLines(raw_lines);
@@ -1150,19 +1210,20 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
     std::vector<std::string> visual_lines;
     visual_lines.reserve(raw_lines.size());
     for (const std::string& raw : raw_lines) {
-      std::vector<std::string> wrapped = WrapAnsiText(
-          raw.empty() ? std::string{} : theme.Fg(ThemeToken::kToolOutput, raw),
-          content_w);
+      std::vector<std::string> wrapped =
+          WrapAnsiText(raw.empty() ? std::string{}
+                                   : ctx.theme.Fg(ThemeToken::kToolOutput, raw),
+                       ctx.content_w);
       visual_lines.insert(visual_lines.end(),
                           std::make_move_iterator(wrapped.begin()),
                           std::make_move_iterator(wrapped.end()));
     }
 
     out.emplace_back();
-    if (!expanded && visual_lines.size() > kBashPreviewLines) {
+    if (!ctx.expanded && visual_lines.size() > kBashPreviewLines) {
       const std::size_t hidden = visual_lines.size() - kBashPreviewLines;
       out.push_back(TruncateToWidth(
-          FormatExpandHint(hidden, "earlier lines", theme), content_w));
+          FormatExpandHint(hidden, "earlier lines", ctx.theme), ctx.content_w));
       for (std::size_t i = hidden; i < visual_lines.size(); ++i) {
         out.push_back(std::move(visual_lines[i]));
       }
@@ -1176,27 +1237,29 @@ std::vector<std::string> RenderBashCard(const ToolCardInput& input,
   const bool failed = input.state == ToolCardState::kError ||
                       (parsed_exit.has_value() && *parsed_exit != 0);
   if (failed) {
+    const std::string effective_err =
+        !input.error_message.empty()
+            ? SanitizeUntrustedOutput(input.error_message)
+            : normalized_error.value_or(std::string{});
     std::string status;
     if (parsed_exit.has_value() && *parsed_exit != 0 &&
-        (input.error_message.empty() ||
-         input.error_message.starts_with(
-             "bash: command exited with exit_code="))) {
+        (effective_err.empty() ||
+         effective_err.starts_with("bash: command exited with exit_code="))) {
       status = "(exit " + std::to_string(*parsed_exit) + ")";
-    } else if (!input.error_message.empty()) {
-      status = SanitizeUntrustedOutput(input.error_message);
+    } else if (!effective_err.empty()) {
+      status = effective_err;
     } else {
       status = "(failed)";
     }
     out.emplace_back();
-    AppendWrapped(out, theme.Fg(ThemeToken::kError, status), content_w);
+    AppendWrapped(out, ctx.theme.Fg(ThemeToken::kError, status), ctx.content_w);
   }
   return out;
 }
 
 std::vector<std::string> RenderGrepCard(const ToolCardInput& input,
                                         const std::optional<JsonObject>& args,
-                                        int content_w, const Theme& theme,
-                                        bool expanded) {
+                                        const CardRenderCtx& ctx) {
   const std::optional<std::string> pattern =
       args.has_value() ? GetStringArg(*args, "pattern") : std::nullopt;
   const std::optional<std::string> path =
@@ -1213,35 +1276,28 @@ std::vector<std::string> RenderGrepCard(const ToolCardInput& input,
           ? ShortenHomePath(SanitizeUntrustedOneLine(*path))
           : std::string{"."};
 
-  std::string header = theme.Fg(ThemeToken::kToolTitle, theme.Bold("grep")) +
-                       " " +
-                       theme.Fg(ThemeToken::kAccent, "/" + safe_pattern + "/") +
-                       theme.Fg(ThemeToken::kToolOutput, " in " + safe_path);
+  std::string header =
+      ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("grep")) + " " +
+      ctx.theme.Fg(ThemeToken::kAccent, "/" + safe_pattern + "/") +
+      ctx.theme.Fg(ThemeToken::kToolOutput, " in " + safe_path);
   if (glob.has_value() && !glob->empty()) {
-    header += theme.Fg(ThemeToken::kToolOutput,
-                       " (" + SanitizeUntrustedOneLine(*glob) + ")");
+    header += ctx.theme.Fg(ThemeToken::kToolOutput,
+                           " (" + SanitizeUntrustedOneLine(*glob) + ")");
   }
   if (limit.has_value()) {
-    header +=
-        theme.Fg(ThemeToken::kToolOutput, " limit " + std::to_string(*limit));
+    header += ctx.theme.Fg(ThemeToken::kToolOutput,
+                           " limit " + std::to_string(*limit));
   }
 
   std::vector<std::string> out;
-  AppendWrapped(out, header, content_w);
-  if (input.state == ToolCardState::kError) {
-    AppendErrorBody(out, input, content_w, theme);
-  } else {
-    const std::vector<std::string> lines = PrepareOutputLines(input.content);
-    AppendPreviewLines(out, lines, kGrepPreviewLines, expanded,
-                       ThemeToken::kToolOutput, content_w, theme);
-  }
+  AppendWrapped(out, header, ctx.content_w);
+  AppendResultBody(out, input, kGrepPreviewLines, ctx);
   return out;
 }
 
 std::vector<std::string> RenderFindCard(const ToolCardInput& input,
                                         const std::optional<JsonObject>& args,
-                                        int content_w, const Theme& theme,
-                                        bool expanded) {
+                                        const CardRenderCtx& ctx) {
   const std::optional<std::string> pattern =
       args.has_value() ? GetStringArg(*args, "pattern") : std::nullopt;
   const std::optional<std::string> path =
@@ -1256,65 +1312,63 @@ std::vector<std::string> RenderFindCard(const ToolCardInput& input,
           ? ShortenHomePath(SanitizeUntrustedOneLine(*path))
           : std::string{"."};
 
-  std::string header = theme.Fg(ThemeToken::kToolTitle, theme.Bold("find")) +
-                       " " + theme.Fg(ThemeToken::kAccent, safe_pattern) +
-                       theme.Fg(ThemeToken::kToolOutput, " in " + safe_path);
+  std::string header =
+      ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("find")) + " " +
+      ctx.theme.Fg(ThemeToken::kAccent, safe_pattern) +
+      ctx.theme.Fg(ThemeToken::kToolOutput, " in " + safe_path);
   if (limit.has_value()) {
-    header += theme.Fg(ThemeToken::kToolOutput,
-                       " (limit " + std::to_string(*limit) + ")");
+    header += ctx.theme.Fg(ThemeToken::kToolOutput,
+                           " (limit " + std::to_string(*limit) + ")");
   }
 
   std::vector<std::string> out;
-  AppendWrapped(out, header, content_w);
-  if (input.state == ToolCardState::kError) {
-    AppendErrorBody(out, input, content_w, theme);
-  } else {
-    const std::vector<std::string> lines = PrepareOutputLines(input.content);
-    AppendPreviewLines(out, lines, kFindPreviewLines, expanded,
-                       ThemeToken::kToolOutput, content_w, theme);
-  }
+  AppendWrapped(out, header, ctx.content_w);
+  AppendResultBody(out, input, kFindPreviewLines, ctx);
   return out;
 }
 
 std::vector<std::string> RenderLsCard(const ToolCardInput& input,
                                       const std::optional<JsonObject>& args,
-                                      int content_w, const Theme& theme,
-                                      bool expanded) {
+                                      const CardRenderCtx& ctx) {
   const std::optional<std::string> path =
       args.has_value() ? GetPathArg(*args) : std::nullopt;
   const std::optional<std::int64_t> limit =
       args.has_value() ? GetIntArg(*args, "limit") : std::nullopt;
 
-  std::string header = theme.Fg(ThemeToken::kToolTitle, theme.Bold("ls")) +
-                       " " + FormatToolPath(path, theme, ".");
+  std::string header =
+      ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("ls")) + " " +
+      FormatToolPath(path, ctx.theme, ".");
   if (limit.has_value()) {
-    header += theme.Fg(ThemeToken::kToolOutput,
-                       " (limit " + std::to_string(*limit) + ")");
+    header += ctx.theme.Fg(ThemeToken::kToolOutput,
+                           " (limit " + std::to_string(*limit) + ")");
   }
 
   std::vector<std::string> out;
-  AppendWrapped(out, header, content_w);
-  if (input.state == ToolCardState::kError) {
-    AppendErrorBody(out, input, content_w, theme);
-  } else {
-    const std::vector<std::string> lines = PrepareOutputLines(input.content);
-    AppendPreviewLines(out, lines, kLsPreviewLines, expanded,
-                       ThemeToken::kToolOutput, content_w, theme);
-  }
+  AppendWrapped(out, header, ctx.content_w);
+  AppendResultBody(out, input, kLsPreviewLines, ctx);
   return out;
 }
 
 std::vector<std::string> RenderCodemodeCard(
     const ToolCardInput& input, const std::optional<JsonObject>& args,
-    int content_w, const Theme& theme, bool expanded) {
-  const std::optional<std::string> code =
+    const CardRenderCtx& ctx) {
+  std::optional<std::string> code =
       args.has_value() ? GetStringArg(*args, "code") : std::nullopt;
+  // Pike's codemode tool accepts either `{"code": "..."}` JSON or raw JS text
+  // directly (including JS blocks starting with `{`).
+  if (!code.has_value() && !args.has_value()) {
+    const std::string_view raw = TrimAscii(input.arguments_json);
+    if (!raw.empty() && raw != "{}") {
+      code = std::string{raw};
+    }
+  }
 
-  std::string header = theme.Fg(ThemeToken::kToolTitle, theme.Bold("codemode"));
+  std::string header =
+      ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("codemode"));
   std::vector<std::string> code_lines;
   if (code.has_value() && !code->empty()) {
     code_lines = PrepareOutputLines(*code);
-    if (!expanded && !code_lines.empty()) {
+    if (!ctx.expanded && !code_lines.empty()) {
       std::string first_non_empty;
       for (const std::string& l : code_lines) {
         const std::string_view trimmed = TrimAscii(l);
@@ -1328,69 +1382,58 @@ std::vector<std::string> RenderCodemodeCard(
         if (code_lines.size() > 1) {
           preview += " (+" + std::to_string(code_lines.size() - 1) + " lines)";
         }
-        header += " " + theme.Fg(ThemeToken::kMuted, preview);
+        header += " " + ctx.theme.Fg(ThemeToken::kMuted, preview);
       }
     }
   }
 
   std::vector<std::string> out;
-  AppendWrapped(out, header, content_w);
-  if (expanded && !code_lines.empty()) {
+  AppendWrapped(out, header, ctx.content_w);
+  if (ctx.expanded && !code_lines.empty()) {
     out.emplace_back();
-    AppendWrappedLines(out, code_lines, ThemeToken::kMuted, content_w, theme);
+    AppendWrappedLines(out, code_lines, ThemeToken::kMuted, ctx.content_w,
+                       ctx.theme);
   }
-  if (input.state == ToolCardState::kError) {
-    AppendErrorBody(out, input, content_w, theme);
-  } else {
-    const std::vector<std::string> lines = PrepareOutputLines(input.content);
-    AppendPreviewLines(out, lines, kCodemodePreviewLines, expanded,
-                       ThemeToken::kToolOutput, content_w, theme);
-  }
+  AppendResultBody(out, input, kCodemodePreviewLines, ctx);
   return out;
 }
 
 std::vector<std::string> RenderToolSearchCard(
     const ToolCardInput& input, const std::optional<JsonObject>& args,
-    int content_w, const Theme& theme, bool expanded) {
+    const CardRenderCtx& ctx) {
   const std::optional<std::string> query =
       args.has_value() ? GetStringArg(*args, "query") : std::nullopt;
   const std::optional<std::int64_t> limit =
       args.has_value() ? GetIntArg(*args, "limit") : std::nullopt;
 
   std::string header =
-      theme.Fg(ThemeToken::kToolTitle, theme.Bold("tool_search"));
+      ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("tool_search"));
   if (query.has_value() && !query->empty()) {
-    header +=
-        " " + theme.Fg(ThemeToken::kAccent, SanitizeUntrustedOneLine(*query));
+    header += " " + ctx.theme.Fg(ThemeToken::kAccent,
+                                 SanitizeUntrustedOneLine(*query));
   }
   if (limit.has_value()) {
-    header += theme.Fg(ThemeToken::kToolOutput,
-                       " (limit " + std::to_string(*limit) + ")");
+    header += ctx.theme.Fg(ThemeToken::kToolOutput,
+                           " (limit " + std::to_string(*limit) + ")");
   }
 
   std::vector<std::string> out;
-  AppendWrapped(out, header, content_w);
-  if (input.state == ToolCardState::kError) {
-    AppendErrorBody(out, input, content_w, theme);
-  } else {
-    const std::vector<std::string> lines = PrepareOutputLines(input.content);
-    AppendPreviewLines(out, lines, kToolSearchPreviewLines, expanded,
-                       ThemeToken::kToolOutput, content_w, theme);
-  }
+  AppendWrapped(out, header, ctx.content_w);
+  AppendResultBody(out, input, kToolSearchPreviewLines, ctx);
   return out;
 }
 
 std::vector<std::string> RenderGenericToolCard(
     const ToolCardInput& input, const std::optional<JsonObject>& args,
-    int content_w, const Theme& theme, bool expanded) {
+    const CardRenderCtx& ctx) {
   const std::string safe_name = SanitizeUntrustedOneLine(input.tool_name);
-  std::string header =
-      theme.Fg(ThemeToken::kToolTitle,
-               theme.Bold(safe_name.empty() ? std::string{"tool"} : safe_name));
+  std::string header = ctx.theme.Fg(
+      ThemeToken::kToolTitle,
+      ctx.theme.Bold(safe_name.empty() ? std::string{"tool"} : safe_name));
 
   std::vector<std::string> out;
   if (args.has_value() && !args->empty()) {
-    if (!expanded) {
+    if (!ctx.expanded) {
       std::string pairs;
       for (const auto& [k, v] : *args) {
         if (!pairs.empty()) {
@@ -1399,11 +1442,12 @@ std::vector<std::string> RenderGenericToolCard(
         pairs +=
             SanitizeUntrustedOneLine(k) + "=" + SanitizeUntrustedOneLine(v.str);
       }
-      header += " " + theme.Fg(ThemeToken::kMuted,
-                               TruncateToWidth(pairs, kCollapsedArgsMaxChars));
-      AppendWrapped(out, header, content_w);
+      header +=
+          " " + ctx.theme.Fg(ThemeToken::kMuted,
+                             TruncateToWidth(pairs, kCollapsedArgsMaxChars));
+      AppendWrapped(out, header, ctx.content_w);
     } else {
-      AppendWrapped(out, header, content_w);
+      AppendWrapped(out, header, ctx.content_w);
       for (const auto& [k, v] : *args) {
         const std::string safe_key = SanitizeUntrustedOneLine(k);
         std::string decoded_str;
@@ -1415,49 +1459,43 @@ std::vector<std::string> RenderGenericToolCard(
         TrimTrailingEmptyLines(val_lines);
         if (val_lines.empty()) {
           AppendWrapped(out,
-                        theme.Fg(ThemeToken::kMuted, "  " + safe_key + ":"),
-                        content_w);
+                        ctx.theme.Fg(ThemeToken::kMuted, "  " + safe_key + ":"),
+                        ctx.content_w);
           continue;
         }
-        AppendWrapped(
-            out,
-            theme.Fg(ThemeToken::kMuted, "  " + safe_key + ": " + val_lines[0]),
-            content_w);
+        AppendWrapped(out,
+                      ctx.theme.Fg(ThemeToken::kMuted,
+                                   "  " + safe_key + ": " + val_lines[0]),
+                      ctx.content_w);
         for (std::size_t li = 1; li < val_lines.size(); ++li) {
-          AppendWrapped(out,
-                        theme.Fg(ThemeToken::kMuted, "    " + val_lines[li]),
-                        content_w);
+          AppendWrapped(
+              out, ctx.theme.Fg(ThemeToken::kMuted, "    " + val_lines[li]),
+              ctx.content_w);
         }
       }
     }
   } else {
     const std::string_view trimmed_args = TrimAscii(input.arguments_json);
     if (!trimmed_args.empty() && trimmed_args != "{}") {
-      if (!expanded) {
-        header += " " + theme.Fg(ThemeToken::kMuted,
-                                 TruncateToWidth(
-                                     SanitizeUntrustedOneLine(trimmed_args),
-                                     kCollapsedArgsMaxChars));
-        AppendWrapped(out, header, content_w);
+      if (!ctx.expanded) {
+        header += " " + ctx.theme.Fg(ThemeToken::kMuted,
+                                     TruncateToWidth(
+                                         SanitizeUntrustedOneLine(trimmed_args),
+                                         kCollapsedArgsMaxChars));
+        AppendWrapped(out, header, ctx.content_w);
       } else {
-        AppendWrapped(out, header, content_w);
+        AppendWrapped(out, header, ctx.content_w);
         const std::vector<std::string> arg_lines =
             PrepareOutputLines(trimmed_args);
-        AppendWrappedLines(out, arg_lines, ThemeToken::kMuted, content_w,
-                           theme);
+        AppendWrappedLines(out, arg_lines, ThemeToken::kMuted, ctx.content_w,
+                           ctx.theme);
       }
     } else {
-      AppendWrapped(out, header, content_w);
+      AppendWrapped(out, header, ctx.content_w);
     }
   }
 
-  if (input.state == ToolCardState::kError) {
-    AppendErrorBody(out, input, content_w, theme);
-  } else {
-    const std::vector<std::string> lines = PrepareOutputLines(input.content);
-    AppendPreviewLines(out, lines, kFallbackPreviewLines, expanded,
-                       ThemeToken::kToolOutput, content_w, theme);
-  }
+  AppendResultBody(out, input, kFallbackPreviewLines, ctx);
   return out;
 }
 
@@ -1483,38 +1521,33 @@ std::vector<std::string> RenderToolExecutionCard(
   }
   const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
   const std::optional<JsonObject> args = ParseJsonObject(input.arguments_json);
+  const CardRenderCtx ctx{
+      .content_w = layout.content_w,
+      .theme = theme,
+      .expanded = options.expanded,
+  };
 
   std::vector<std::string> content_lines;
   if (input.tool_name == "read") {
-    content_lines =
-        RenderReadCard(input, args, layout.content_w, theme, options.expanded);
+    content_lines = RenderReadCard(input, args, ctx);
   } else if (input.tool_name == "edit") {
-    content_lines =
-        RenderEditCard(input, args, layout.content_w, theme, options.expanded);
+    content_lines = RenderEditCard(input, args, ctx);
   } else if (input.tool_name == "write") {
-    content_lines =
-        RenderWriteCard(input, args, layout.content_w, theme, options.expanded);
+    content_lines = RenderWriteCard(input, args, ctx);
   } else if (input.tool_name == "bash") {
-    content_lines =
-        RenderBashCard(input, args, layout.content_w, theme, options.expanded);
+    content_lines = RenderBashCard(input, args, ctx);
   } else if (input.tool_name == "grep") {
-    content_lines =
-        RenderGrepCard(input, args, layout.content_w, theme, options.expanded);
+    content_lines = RenderGrepCard(input, args, ctx);
   } else if (input.tool_name == "find") {
-    content_lines =
-        RenderFindCard(input, args, layout.content_w, theme, options.expanded);
+    content_lines = RenderFindCard(input, args, ctx);
   } else if (input.tool_name == "ls") {
-    content_lines =
-        RenderLsCard(input, args, layout.content_w, theme, options.expanded);
+    content_lines = RenderLsCard(input, args, ctx);
   } else if (input.tool_name == "codemode") {
-    content_lines = RenderCodemodeCard(input, args, layout.content_w, theme,
-                                       options.expanded);
+    content_lines = RenderCodemodeCard(input, args, ctx);
   } else if (input.tool_name == "tool_search") {
-    content_lines = RenderToolSearchCard(input, args, layout.content_w, theme,
-                                         options.expanded);
+    content_lines = RenderToolSearchCard(input, args, ctx);
   } else {
-    content_lines = RenderGenericToolCard(input, args, layout.content_w, theme,
-                                          options.expanded);
+    content_lines = RenderGenericToolCard(input, args, ctx);
   }
 
   return RenderBoxedLines(content_lines, width, layout.pad,
