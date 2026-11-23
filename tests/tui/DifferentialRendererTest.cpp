@@ -108,11 +108,14 @@ TEST_CASE(
     CHECK(VisibleWidth(l) <= 60);
     joined += StripAnsi(l) + "\n";
   }
-  CHECK(joined.find("# Title") != std::string::npos);
+  CHECK(joined.find("Title") != std::string::npos);
+  CHECK(joined.find("# Title") == std::string::npos);
+  CHECK(lines.front().find("\x1b[1m") != std::string::npos);
+  CHECK(lines.front().find("\x1b[4m") != std::string::npos);
   CHECK(joined.find("Paragraph with bold, code, and link.") !=
         std::string::npos);
-  CHECK(joined.find("item one") != std::string::npos);
-  CHECK(joined.find("[x] done task") != std::string::npos);
+  CHECK(joined.find("- item one") != std::string::npos);
+  CHECK(joined.find("- [x] done task") != std::string::npos);
   CHECK(joined.find("```cpp") != std::string::npos);
   CHECK(joined.find("int main()") != std::string::npos);
   CHECK(joined.find("ColA") != std::string::npos);
@@ -125,6 +128,185 @@ TEST_CASE(
     }
   }
   CHECK(saw_osc8);
+}
+
+TEST_CASE(
+    "MarkdownRenderer: Pi visual polish for headings, quotes, lists, hr, "
+    "code, tables, and links") {
+  const Theme theme = Theme::Dark(true);
+  const std::string heading_sgr =
+      theme.FgSgr(pike::tui::ThemeToken::kMdHeading);
+  const std::string quote_border_sgr =
+      theme.FgSgr(pike::tui::ThemeToken::kMdQuoteBorder);
+  const std::string quote_sgr = theme.FgSgr(pike::tui::ThemeToken::kMdQuote);
+  const std::string code_border_sgr =
+      theme.FgSgr(pike::tui::ThemeToken::kMdCodeBlockBorder);
+  const std::string code_block_sgr =
+      theme.FgSgr(pike::tui::ThemeToken::kMdCodeBlock);
+  const std::string list_sgr =
+      theme.FgSgr(pike::tui::ThemeToken::kMdListBullet);
+  const std::string hr_sgr = theme.FgSgr(pike::tui::ThemeToken::kMdHr);
+
+  SUBCASE("headings H1/H2/H3 and inline reset restoration") {
+    const auto lines = RenderMarkdownLines(
+        "# Main `code` End\n\n## Sub\n\n### Third", 80, theme);
+    REQUIRE(lines.size() >= 5);
+    CHECK(StripAnsi(lines[0]) == "Main code End");
+    CHECK(lines[0].find(heading_sgr) != std::string::npos);
+    CHECK(lines[0].find("\x1b[1m") != std::string::npos);
+    CHECK(lines[0].find("\x1b[4m") != std::string::npos);
+    // Heading style restored after inline code's \x1b[0m reset.
+    const std::size_t code_reset = lines[0].find("\x1b[0m");
+    REQUIRE(code_reset != std::string::npos);
+    CHECK(lines[0].find(heading_sgr, code_reset + 1) != std::string::npos);
+
+    CHECK(StripAnsi(lines[2]) == "Sub");
+    CHECK(lines[2].find("\x1b[1m") != std::string::npos);
+    CHECK(lines[2].find("\x1b[4m") == std::string::npos);
+
+    CHECK(StripAnsi(lines[4]) == "### Third");
+    CHECK(lines[4].find(heading_sgr) != std::string::npos);
+    CHECK(lines[4].find("\x1b[1m") != std::string::npos);
+  }
+
+  SUBCASE("blockquotes border, italic styling, separators, and narrow width") {
+    const auto lines = RenderMarkdownLines(
+        "> First **bold** quote\n>\n> Second quote", 60, theme);
+    REQUIRE(lines.size() == 3);
+    CHECK(StripAnsi(lines[0]) == "│ First bold quote");
+    CHECK(StripAnsi(lines[1]) == "│ ");
+    CHECK(StripAnsi(lines[2]) == "│ Second quote");
+    CHECK(lines[0].find(quote_border_sgr) != std::string::npos);
+    CHECK(lines[0].find(quote_sgr) != std::string::npos);
+    CHECK(lines[0].find("\x1b[3m") != std::string::npos);
+
+    // Extremely narrow width never overflows or explodes on nested quotes.
+    const auto narrow = RenderMarkdownLines("> > nested text", 2, theme);
+    REQUIRE(!narrow.empty());
+    for (const std::string& l : narrow) {
+      CHECK(VisibleWidth(l) <= 2);
+    }
+
+    // Nested quote followed by outer quote paragraph preserves outer separator.
+    const auto nested_sep =
+        RenderMarkdownLines("> > inner\n>\n> outer", 60, theme);
+    REQUIRE(nested_sep.size() == 3);
+    CHECK(StripAnsi(nested_sep[0]) == "│ │ inner");
+    CHECK(StripAnsi(nested_sep[1]) == "│ ");
+    CHECK(StripAnsi(nested_sep[2]) == "│ outer");
+  }
+
+  SUBCASE("lists indentation, bullets, task markers, and ordered alignment") {
+    const auto lines = RenderMarkdownLines(
+        "- parent item\n  - nested\n- [x] done\n- [ ] todo\n\n10. tenth item "
+        "wraps neatly",
+        20, theme);
+    REQUIRE(!lines.empty());
+    bool saw_nested = false;
+    bool saw_todo = false;
+    bool saw_wrapped_tenth = false;
+    for (const std::string& l : lines) {
+      CHECK(VisibleWidth(l) <= 20);
+      const std::string plain = StripAnsi(l);
+      if (plain == "  - nested") saw_nested = true;
+      if (plain == "- [ ] todo") saw_todo = true;
+      if (plain.starts_with("    neatly") || plain.starts_with("    wraps")) {
+        saw_wrapped_tenth = true;
+      }
+    }
+    CHECK(saw_nested);
+    CHECK(saw_todo);
+    CHECK(saw_wrapped_tenth);
+    CHECK(lines[0].find(list_sgr) != std::string::npos);
+  }
+
+  SUBCASE("horizontal rule capped at 80 and safe at tiny width") {
+    const auto wide = RenderMarkdownLines("---", 120, theme);
+    REQUIRE(wide.size() == 1);
+    CHECK(VisibleWidth(wide[0]) == 80);
+    CHECK(wide[0].find(hr_sgr) != std::string::npos);
+
+    const auto tiny = RenderMarkdownLines("---", 2, theme);
+    REQUIRE(tiny.size() == 1);
+    CHECK(VisibleWidth(tiny[0]) == 2);
+  }
+
+  SUBCASE("fenced code blocks flush fences, indent, and plain vs highlighted") {
+    const auto plain_code =
+        RenderMarkdownLines("```\nif return\n```", 40, theme);
+    REQUIRE(plain_code.size() == 3);
+    CHECK(StripAnsi(plain_code[0]) == "```");
+    CHECK(plain_code[0].find(code_border_sgr) != std::string::npos);
+    CHECK(StripAnsi(plain_code[1]) == "  if return");
+    CHECK(plain_code[1].find(code_block_sgr) != std::string::npos);
+    // Unlanguaged blocks do not apply syntaxKeyword highlighting.
+    CHECK(plain_code[1].find(theme.FgSgr(
+              pike::tui::ThemeToken::kSyntaxKeyword)) == std::string::npos);
+    CHECK(StripAnsi(plain_code[2]) == "```");
+
+    const auto lang_code =
+        RenderMarkdownLines("```cpp\nreturn 0;\n```", 40, theme);
+    REQUIRE(lang_code.size() == 3);
+    CHECK(StripAnsi(lang_code[0]) == "```cpp");
+    CHECK(lang_code[1].find(theme.FgSgr(
+              pike::tui::ThemeToken::kSyntaxKeyword)) != std::string::npos);
+
+    // List item starting directly with a fenced code block places bullet on
+    // top.
+    const auto list_code =
+        RenderMarkdownLines("- ```cpp\n  int x = 1;\n  ```", 40, theme);
+    REQUIRE(list_code.size() == 3);
+    CHECK(StripAnsi(list_code[0]) == "- ```cpp");
+    CHECK(StripAnsi(list_code[1]) == "    int x = 1;");
+    CHECK(StripAnsi(list_code[2]) == "  ```");
+  }
+
+  SUBCASE("tables alignment, borders, wrapping, and narrow fallback") {
+    const std::string table_md =
+        "| Left | Center | Right |\n"
+        "| :--- | :---: | ---: |\n"
+        "| a | mid | 42 |\n"
+        "| long cell text | x | 7 |\n";
+    const auto table_lines = RenderMarkdownLines(table_md, 40, theme);
+    REQUIRE(table_lines.size() >= 7);
+    for (const std::string& l : table_lines) {
+      CHECK(VisibleWidth(l) <= 40);
+    }
+    CHECK(StripAnsi(table_lines.front()).starts_with("┌"));
+    CHECK(StripAnsi(table_lines.back()).starts_with("└"));
+    // Header row is bold.
+    CHECK(table_lines[1].find("\x1b[1m") != std::string::npos);
+    // Right-aligned column has leading spaces before 42.
+    bool saw_right_aligned = false;
+    for (const std::string& l : table_lines) {
+      if (StripAnsi(l).find("   42 │") != std::string::npos) {
+        saw_right_aligned = true;
+      }
+    }
+    CHECK(saw_right_aligned);
+
+    // Narrow fallback never overflows width.
+    const auto narrow_table = RenderMarkdownLines(table_md, 10, theme);
+    REQUIRE(!narrow_table.empty());
+    for (const std::string& l : narrow_table) {
+      CHECK(VisibleWidth(l) <= 10);
+    }
+  }
+
+  SUBCASE("links avoid duplicate URL when label matches href or mailto") {
+    const auto plain_links = RenderMarkdownLines(
+        "[https://pike.dev](https://pike.dev) "
+        "[**https://bold.dev**](https://bold.dev) "
+        "user@example.com "
+        "[docs](https://docs.pike.dev)",
+        120, theme, MarkdownRenderOptions{.hyperlinks = false});
+    REQUIRE(plain_links.size() == 1);
+    const std::string stripped = StripAnsi(plain_links[0]);
+    CHECK(stripped.find("(https://pike.dev)") == std::string::npos);
+    CHECK(stripped.find("(https://bold.dev)") == std::string::npos);
+    CHECK(stripped.find("(mailto:user@example.com)") == std::string::npos);
+    CHECK(stripped.find("docs (https://docs.pike.dev)") != std::string::npos);
+  }
 }
 
 TEST_CASE("InlineImage: Kitty and iTerm2 encoding and overlay clipping") {

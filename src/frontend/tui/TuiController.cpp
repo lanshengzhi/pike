@@ -152,6 +152,8 @@ void TuiController::Start() {
       "type a prompt  |  Enter sends, Ctrl+J newline  |  !shell  |  "
       "/hotkeys  |  Ctrl+D exits";
   base_ = runtime_.Session().Snapshot();
+  history_.SeedFromRecords(base_);
+  ResetHistoryCursor(history_cursor_, history_);
   ApplySettingsAndResources(/*is_reload=*/false);
   renderer_.Start();
   input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
@@ -339,6 +341,8 @@ void TuiController::HandleSessionReplaced(
   transcript_.InvalidateAll();
   renderer_.ClearSelection();
   renderer_.RequestFullRedraw();
+  history_.SeedFromRecords(base_);
+  ResetHistoryCursor(history_cursor_, history_);
   if (!payload.forked_editor_text.empty()) {
     editor_.SetText(payload.forked_editor_text, kEditorEnd);
   }

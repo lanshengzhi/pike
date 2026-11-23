@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pike/session/ReadModel.hpp"
+
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -15,9 +17,15 @@ class InputHistory {
   static constexpr std::size_t kMaxEntries = 100;
   static constexpr std::size_t kMaxEntryBytes = 8192;
 
-  // Appends a submitted prompt. Blank entries and exact repeats of the newest
-  // entry are ignored; the oldest entry is dropped past kMaxEntries.
+  // Appends a trimmed prompt. Blank entries are ignored; an already-present
+  // entry is moved to the newest position; the oldest entry is dropped past
+  // kMaxEntries.
   void Add(std::string_view entry);
+
+  // Seeds history with non-empty UserPromptRecord texts from the active session
+  // lineage (or all chronological records when lineage is empty), keeping
+  // existing process-local history and deduplicating via Add().
+  void SeedFromRecords(const pike::session::ReadModelBase& base);
 
   [[nodiscard]] std::size_t size() const { return entries_.size(); }
   [[nodiscard]] const std::string& at(std::size_t index) const {

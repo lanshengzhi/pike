@@ -310,6 +310,9 @@ TEST_CASE(
         loaded->Entry(ThemeToken::kMuted));
   CHECK(loaded->Entry(ThemeToken::kThinkingMax) ==
         loaded->Entry(ThemeToken::kThinkingXhigh));
+  CHECK(loaded->ExportHtmlColors().page_bg == "#2e3440");
+  CHECK(loaded->ExportHtmlColors().card_bg == "#3b4252");
+  CHECK(loaded->ExportHtmlColors().info_bg == "#434c5e");
 
   // 2. Three-state key triage: unknown top-level key and unknown colors token
   //    emit warnings without aborting load; valid deferred `export` stays
@@ -331,6 +334,7 @@ TEST_CASE(
   CHECK(with_unknowns->appearance() == ThemeAppearance::kLight);
   CHECK(with_unknowns->Entry(ThemeToken::kAccent).rgb ==
         RgbColor{0x11, 0x22, 0x33});
+  CHECK(with_unknowns->ExportHtmlColors().page_bg == "#ffffff");
   REQUIRE(warnings.size() == 2);
   CHECK(warnings[0].find("exprot") != std::string::npos);
   CHECK(warnings[1].find("acccent") != std::string::npos);
@@ -424,4 +428,121 @@ TEST_CASE("TerminalInput: SGR mouse, OSC color replies, and escape timeout") {
   const auto flushed = parser.FlushPendingEscape();
   REQUIRE(flushed.size() == 1);
   CHECK(flushed[0].key == Key::kEscape);
+}
+
+TEST_CASE(
+    "Theme: export colors defaults, var resolution, and error isolation") {
+  // 1. Built-in dark, light, and system themes populate #rrggbb export colors.
+  const Theme dark = Theme::Dark(true);
+  const Theme light = Theme::Light(true);
+  CHECK(dark.ExportHtmlColors().page_bg.size() == 7);
+  CHECK(dark.ExportHtmlColors().page_bg.front() == '#');
+  CHECK(light.ExportHtmlColors().page_bg.size() == 7);
+  CHECK(light.ExportHtmlColors().page_bg.front() == '#');
+  CHECK(dark.ExportHtmlColors() != light.ExportHtmlColors());
+
+  const Theme sys_tier3 = Theme::System(TerminalColors{}, true);
+  CHECK(sys_tier3.ExportHtmlColors().page_bg.size() == 7);
+  CHECK(sys_tier3.ExportHtmlColors().card_bg.size() == 7);
+  CHECK(sys_tier3.ExportHtmlColors().info_bg.size() == 7);
+
+  TerminalColors reported;
+  reported.background = RgbColor{24, 24, 30};
+  reported.foreground = RgbColor{230, 230, 235};
+  const Theme sys_tier2 = Theme::System(reported, true);
+  CHECK(sys_tier2.ExportHtmlColors().page_bg.front() == '#');
+  CHECK(sys_tier2.ExportHtmlColors().card_bg.front() == '#');
+  CHECK(sys_tier2.ExportHtmlColors().info_bg.front() == '#');
+
+  // 2. Variable references (bare and $var), oklch/okhsl, and ANSI-256
+  //    resolution in `export`, plus empty "" deriving from userMessageBg.
+  std::vector<std::string> warnings;
+  auto resolved = Theme::LoadFromJsonString(
+      R"json({
+        "name": "export-vars",
+        "appearance": "dark",
+        "vars": {
+          "bg": "#102030",
+          "card": "okhsl(240 20% 20%)",
+          "cardAlias": "$card"
+        },
+        "colors": {
+          "accent": "#88c0d0",
+          "userMessageBg": "#202020"
+        },
+        "export": {
+          "pageBg": "bg",
+          "cardBg": "$cardAlias",
+          "infoBg": 235
+        }
+      })json",
+      "export-vars.json", /*true_color=*/true, &warnings);
+  REQUIRE(resolved.has_value());
+  CHECK(warnings.empty());
+  CHECK(resolved->ExportHtmlColors().page_bg == "#102030");
+  CHECK(resolved->ExportHtmlColors().card_bg.size() == 7);
+  CHECK(resolved->ExportHtmlColors().card_bg.front() == '#');
+  CHECK(resolved->ExportHtmlColors().info_bg == "#262626");
+
+  // Omitted `export` and empty `""` derive from `userMessageBg`.
+  warnings.clear();
+  auto derived = Theme::LoadFromJsonString(
+      R"json({
+        "name": "export-derived",
+        "appearance": "dark",
+        "colors": {
+          "accent": "#88c0d0",
+          "userMessageBg": "#202030"
+        },
+        "export": {
+          "pageBg": ""
+        }
+      })json",
+      "export-derived.json", /*true_color=*/true, &warnings);
+  REQUIRE(derived.has_value());
+  CHECK(warnings.empty());
+  // 0x20*0.7=22 (0x16), 0x20*0.7=22 (0x16), 0x30*0.7=34 (0x22)
+  CHECK(derived->ExportHtmlColors().page_bg == "#161622");
+  CHECK(derived->ExportHtmlColors().card_bg == "#1b1b29");
+  CHECK(derived->ExportHtmlColors().info_bg == "#342f30");
+
+  // 3. Unknown export key, wrong-type export field, and invalid export color
+  //    emit warnings without aborting load and fall back to derived defaults.
+  warnings.clear();
+  auto bad_export_fields = Theme::LoadFromJsonString(
+      R"json({
+        "name": "export-bad-fields",
+        "colors": {
+          "accent": "#112233",
+          "userMessageBg": "#202030"
+        },
+        "export": {
+          "pageBg": "#123456",
+          "cardBg": true,
+          "infoBg": "notacolor",
+          "extraBg": "#abcdef"
+        }
+      })json",
+      "export-bad.json", /*true_color=*/true, &warnings);
+  REQUIRE(bad_export_fields.has_value());
+  CHECK(bad_export_fields->ExportHtmlColors().page_bg == "#123456");
+  CHECK(bad_export_fields->ExportHtmlColors().card_bg == "#1b1b29");
+  CHECK(bad_export_fields->ExportHtmlColors().info_bg == "#342f30");
+  CHECK(warnings.size() == 3);
+
+  warnings.clear();
+  auto non_object_export = Theme::LoadFromJsonString(
+      R"json({
+        "name": "export-non-object",
+        "colors": {
+          "accent": "#112233",
+          "userMessageBg": "#202030"
+        },
+        "export": 42
+      })json",
+      "export-non-obj.json", /*true_color=*/true, &warnings);
+  REQUIRE(non_object_export.has_value());
+  CHECK(non_object_export->ExportHtmlColors().page_bg == "#161622");
+  REQUIRE(warnings.size() == 1);
+  CHECK(warnings[0].find("export") != std::string::npos);
 }

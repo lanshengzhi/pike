@@ -90,29 +90,66 @@ struct ThemeColorsWire {
   std::optional<ColorValueWire> bashMode{};
 };
 
+struct ThemeExportWire {
+  std::optional<ColorValueWire> pageBg{};
+  std::optional<ColorValueWire> cardBg{};
+  std::optional<ColorValueWire> infoBg{};
+};
+
 struct ThemeWire {
   std::optional<std::string> name{};
   std::optional<std::string> appearance{};
   std::optional<std::map<std::string, ColorValueWire>> vars{};
   std::optional<ThemeColorsWire> colors{};
+  // Maps to JSON key `"export"` (a C++ keyword) via glz::meta below.
+  std::optional<ThemeExportWire> export_colors{};
 };
 
 }  // namespace theme_wire
+}  // namespace pike::tui
 
+template <>
+struct glz::meta<pike::tui::theme_wire::ThemeWire> {
+  using T = pike::tui::theme_wire::ThemeWire;
+  static constexpr auto value =  // NOLINT(readability-identifier-naming)
+      glz::object("name", &T::name, "appearance", &T::appearance, "vars",
+                  &T::vars, "colors", &T::colors, "export", &T::export_colors);
+};
+
+namespace pike::tui {
 namespace {
 
 constexpr glz::opts kWireReadOpts{.error_on_unknown_keys = false};
+
+// Upstream pi v1.6.0 top-level theme keys supported by ThemeWire
+// (ADR-0013). Mechanically verified against `spec/pi/parity/theme.parity.json`.
+constexpr std::array<std::string_view, 5> kSupportedPiThemeKeys = {
+    "name", "appearance", "vars", "colors", "export",
+};
 
 // Upstream pi v1.6.0 top-level theme keys intentionally excluded from Pike
 // (ADR-0013). Mechanically verified against `spec/pi/parity/theme.parity.json`.
 constexpr std::array<std::string_view, 0> kExcludedPiThemeKeys = {};
 
-// Valid upstream pi v1.6.0 top-level theme keys deferred to #28. Silently
-// ignored on load so shared pi themes interoperate without false warnings.
+// Valid upstream pi v1.6.0 top-level theme keys deferred to future work.
 // Mechanically verified against `spec/pi/parity/theme.parity.json`.
-constexpr std::array<std::string_view, 1> kDeferredPiThemeKeys = {
-    "export",
-};
+constexpr std::array<std::string_view, 0> kDeferredPiThemeKeys = {};
+
+consteval bool ThemeWireKeysMatchSupported() {
+  constexpr auto kWireKeys = glz::reflect<theme_wire::ThemeWire>::keys;
+  if (kWireKeys.size() != kSupportedPiThemeKeys.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < kSupportedPiThemeKeys.size(); ++i) {
+    if (kWireKeys[i] != kSupportedPiThemeKeys[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static_assert(ThemeWireKeysMatchSupported(),
+              "kSupportedPiThemeKeys must match ThemeWire reflected keys 1:1");
 
 using Vec3 = std::array<double, 3>;
 using Mat3 = std::array<Vec3, 3>;
@@ -367,6 +404,99 @@ ThemeAppearance DetectTerminalAppearance(RgbColor bg,
   return white_c >= black_c ? ThemeAppearance::kDark : ThemeAppearance::kLight;
 }
 
+RgbColor Ansi256ToRgb(std::uint8_t index) {
+  static constexpr std::array<RgbColor, 16> kAnsi16 = {{
+      {.r = 0, .g = 0, .b = 0},
+      {.r = 128, .g = 0, .b = 0},
+      {.r = 0, .g = 128, .b = 0},
+      {.r = 128, .g = 128, .b = 0},
+      {.r = 0, .g = 0, .b = 128},
+      {.r = 128, .g = 0, .b = 128},
+      {.r = 0, .g = 128, .b = 128},
+      {.r = 192, .g = 192, .b = 192},
+      {.r = 128, .g = 128, .b = 128},
+      {.r = 255, .g = 0, .b = 0},
+      {.r = 0, .g = 255, .b = 0},
+      {.r = 255, .g = 255, .b = 0},
+      {.r = 0, .g = 0, .b = 255},
+      {.r = 255, .g = 0, .b = 255},
+      {.r = 0, .g = 255, .b = 255},
+      {.r = 255, .g = 255, .b = 255},
+  }};
+  if (index < 16) {
+    return kAnsi16[index];
+  }
+  if (index < 232) {
+    static constexpr std::array<std::uint8_t, 6> kLevels = {0,   95,  135,
+                                                            175, 215, 255};
+    const int c = static_cast<int>(index) - 16;
+    return RgbColor{
+        .r = kLevels[static_cast<std::size_t>(c / 36)],
+        .g = kLevels[static_cast<std::size_t>((c / 6) % 6)],
+        .b = kLevels[static_cast<std::size_t>(c % 6)],
+    };
+  }
+  const auto gray = static_cast<std::uint8_t>(8 + (index - 232) * 10);
+  return RgbColor{.r = gray, .g = gray, .b = gray};
+}
+
+std::string FormatHexColor(RgbColor c) {
+  char buf[8];
+  std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", c.r, c.g, c.b);
+  return std::string{buf};
+}
+
+RgbColor AdjustRgbBrightness(RgbColor c, double factor) {
+  const auto adj = [factor](std::uint8_t ch) -> std::uint8_t {
+    return static_cast<std::uint8_t>(
+        std::clamp(std::lround(static_cast<double>(ch) * factor), 0L, 255L));
+  };
+  return RgbColor{.r = adj(c.r), .g = adj(c.g), .b = adj(c.b)};
+}
+
+ThemeExportColors DeriveExportColors(const ThemeColorEntry& user_msg_bg,
+                                     ThemeAppearance appearance) {
+  if (user_msg_bg.kind == ThemeColorEntry::Kind::kDefault) {
+    if (appearance == ThemeAppearance::kLight) {
+      return ThemeExportColors{
+          .page_bg = FormatHexColor(OkhslToRgb(17.0, 0.03, 0.94)),
+          .card_bg = FormatHexColor(OkhslToRgb(17.0, 0.05, 0.97)),
+          .info_bg = FormatHexColor(OkhslToRgb(56.0, 0.22, 0.91)),
+      };
+    }
+    return ThemeExportColors{
+        .page_bg = FormatHexColor(OkhslToRgb(262.0, 0.14, 0.16)),
+        .card_bg = FormatHexColor(OkhslToRgb(264.0, 0.13, 0.19)),
+        .info_bg = FormatHexColor(OkhslToRgb(53.0, 0.51, 0.24)),
+    };
+  }
+
+  const RgbColor base = user_msg_bg.kind == ThemeColorEntry::Kind::kRgb
+                            ? user_msg_bg.rgb
+                            : Ansi256ToRgb(user_msg_bg.index);
+  const bool is_light = RelativeLuminance(base) > 0.5;
+  if (is_light) {
+    return ThemeExportColors{
+        .page_bg = FormatHexColor(AdjustRgbBrightness(base, 0.96)),
+        .card_bg = FormatHexColor(base),
+        .info_bg = FormatHexColor(RgbColor{
+            .r = static_cast<std::uint8_t>(std::min(255, base.r + 10)),
+            .g = static_cast<std::uint8_t>(std::min(255, base.g + 5)),
+            .b = static_cast<std::uint8_t>(std::max(0, base.b - 20)),
+        }),
+    };
+  }
+  return ThemeExportColors{
+      .page_bg = FormatHexColor(AdjustRgbBrightness(base, 0.7)),
+      .card_bg = FormatHexColor(AdjustRgbBrightness(base, 0.85)),
+      .info_bg = FormatHexColor(RgbColor{
+          .r = static_cast<std::uint8_t>(std::min(255, base.r + 20)),
+          .g = static_cast<std::uint8_t>(std::min(255, base.g + 15)),
+          .b = base.b,
+      }),
+  };
+}
+
 std::string_view TrimWs(std::string_view s) {
   while (!s.empty() &&
          std::isspace(static_cast<unsigned char>(s.front())) != 0) {
@@ -570,6 +700,27 @@ static_assert(TokenMetaMatchesWire(),
   return std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end();
 }
 
+[[nodiscard]] bool IsSupportedThemeExportKey(std::string_view key) noexcept {
+  constexpr auto kWireKeys = glz::reflect<theme_wire::ThemeExportWire>::keys;
+  return std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end();
+}
+
+struct ExportFieldMeta {
+  std::string_view name;
+  std::optional<theme_wire::ColorValueWire> theme_wire::ThemeExportWire::*
+      wire_field;
+  std::string ThemeExportColors::* out_field;
+};
+
+constexpr std::array<ExportFieldMeta, 3> kExportFieldMeta = {{
+    {"pageBg", &theme_wire::ThemeExportWire::pageBg,
+     &ThemeExportColors::page_bg},
+    {"cardBg", &theme_wire::ThemeExportWire::cardBg,
+     &ThemeExportColors::card_bg},
+    {"infoBg", &theme_wire::ThemeExportWire::infoBg,
+     &ThemeExportColors::info_bg},
+}};
+
 void AppendWarning(std::vector<std::string>* warnings_out, std::string msg) {
   if (warnings_out != nullptr) {
     warnings_out->push_back(std::move(msg));
@@ -657,6 +808,11 @@ constexpr const char* kDarkThemeJson = R"json({
     "thinkingXhigh": "okhsl(337 81% 61%)",
     "thinkingMax": "okhsl(20 99% 63%)",
     "bashMode": "okhsl(159 64% 65%)"
+  },
+  "export": {
+    "pageBg": "okhsl(262 14% 16%)",
+    "cardBg": "okhsl(264 13% 19%)",
+    "infoBg": "okhsl(53 51% 24%)"
   }
 })json";
 
@@ -730,6 +886,11 @@ constexpr const char* kLightThemeJson = R"json({
     "thinkingXhigh": "okhsl(337 74% 70%)",
     "thinkingMax": "okhsl(20 98% 68%)",
     "bashMode": "okhsl(159 74% 55%)"
+  },
+  "export": {
+    "pageBg": "okhsl(17 3% 94%)",
+    "cardBg": "okhsl(17 5% 97%)",
+    "infoBg": "okhsl(56 22% 91%)"
   }
 })json";
 
@@ -754,12 +915,18 @@ std::optional<ThemeColorEntry> ResolveColorValue(
           const std::string_view str = TrimWs(v);
           if (str.empty()) {
             result = ThemeColorEntry{.kind = ThemeColorEntry::Kind::kDefault};
-          } else if (const auto it = vars.find(std::string{str});
-                     it != vars.end()) {
-            result = ResolveColorValue(it->second, vars, depth + 1);
-          } else if (const auto rgb = ParseColorString(str); rgb.has_value()) {
-            result = ThemeColorEntry{.kind = ThemeColorEntry::Kind::kRgb,
-                                     .rgb = *rgb};
+          } else {
+            auto var_it = vars.find(std::string{str});
+            if (var_it == vars.end() && str.size() > 1 && str.front() == '$') {
+              var_it = vars.find(std::string{str.substr(1)});
+            }
+            if (var_it != vars.end()) {
+              result = ResolveColorValue(var_it->second, vars, depth + 1);
+            } else if (const auto rgb = ParseColorString(str);
+                       rgb.has_value()) {
+              result = ThemeColorEntry{.kind = ThemeColorEntry::Kind::kRgb,
+                                       .rgb = *rgb};
+            }
           }
         } else {
           static_assert(kAlwaysFalse<T>,
@@ -1180,6 +1347,9 @@ Theme Theme::System(const TerminalColors& colors, bool true_color,
         };
       }
     }
+    theme.export_colors_ = DeriveExportColors(
+        theme.colors_[static_cast<std::size_t>(ThemeToken::kUserMessageBg)],
+        theme.appearance_);
     return theme;
   }
 
@@ -1228,6 +1398,9 @@ Theme Theme::System(const TerminalColors& colors, bool true_color,
       theme.colors_[idx] = ref.colors_[idx];
     }
   }
+  theme.export_colors_ = DeriveExportColors(
+      theme.colors_[static_cast<std::size_t>(ThemeToken::kUserMessageBg)],
+      theme.appearance_);
   return theme;
 }
 
@@ -1253,6 +1426,21 @@ void TriageThemeKeys(const std::map<std::string, glz::raw_json>& raw_root,
                     "unknown theme colors token '" + key + "' in theme \"" +
                         theme_name +
                         "\" (not in pi v1.6.0 theme schema; check spelling)");
+    }
+  }
+  if (const auto export_it = raw_root.find("export");
+      export_it != raw_root.end()) {
+    std::map<std::string, glz::raw_json> raw_export{};
+    if (!glz::read_json(raw_export, export_it->second.str)) {
+      for (const auto& [key, unused_raw] : raw_export) {
+        (void)unused_raw;
+        if (!IsSupportedThemeExportKey(key)) {
+          AppendWarning(warnings_out,
+                        "unknown theme export key '" + key + "' in theme \"" +
+                            theme_name +
+                            "\" (expected pageBg, cardBg, or infoBg)");
+        }
+      }
     }
   }
 }
@@ -1300,6 +1488,33 @@ void DecodeOptionalTopLevelFields(
         }
       }
       wire.vars = std::move(decoded_vars);
+    }
+  }
+  if (const auto it = raw_root.find("export"); it != raw_root.end()) {
+    std::map<std::string, glz::raw_json> raw_export{};
+    if (glz::read_json(raw_export, it->second.str)) {
+      AppendWarning(warnings_out,
+                    "invalid value for theme key 'export' in theme \"" +
+                        theme_name + "\": expected object");
+    } else {
+      theme_wire::ThemeExportWire decoded_export{};
+      for (const ExportFieldMeta& meta : kExportFieldMeta) {
+        const auto fit = raw_export.find(std::string{meta.name});
+        if (fit == raw_export.end()) {
+          continue;
+        }
+        theme_wire::ColorValueWire val{};
+        if (glz::read_json(val, fit->second.str)) {
+          AppendWarning(warnings_out,
+                        "invalid value for theme export." +
+                            std::string{meta.name} + " in theme \"" +
+                            theme_name +
+                            "\": expected color string or ANSI-256 index");
+        } else {
+          decoded_export.*meta.wire_field = std::move(val);
+        }
+      }
+      wire.export_colors = std::move(decoded_export);
     }
   }
 }
@@ -1462,6 +1677,31 @@ pike::Result<Theme> Theme::LoadFromJsonString(
 
   PIKE_TRY(ApplyThemeFallbacks(json_text, theme.appearance_, true_color,
                                theme.colors_, resolved));
+
+  theme.export_colors_ = DeriveExportColors(
+      theme.colors_[static_cast<std::size_t>(ThemeToken::kUserMessageBg)],
+      theme.appearance_);
+  if (wire.export_colors.has_value()) {
+    for (const ExportFieldMeta& meta : kExportFieldMeta) {
+      const auto& opt_val = (*wire.export_colors).*meta.wire_field;
+      if (!opt_val.has_value()) {
+        continue;
+      }
+      const auto entry = ResolveColorValue(*opt_val, vars);
+      if (!entry.has_value()) {
+        AppendWarning(warnings_out, "invalid color for theme export." +
+                                        std::string{meta.name} +
+                                        " in theme \"" + theme.name_ + "\"");
+        continue;
+      }
+      if (entry->kind == ThemeColorEntry::Kind::kRgb) {
+        theme.export_colors_.*meta.out_field = FormatHexColor(entry->rgb);
+      } else if (entry->kind == ThemeColorEntry::Kind::kAnsi256) {
+        theme.export_colors_.*meta.out_field =
+            FormatHexColor(Ansi256ToRgb(entry->index));
+      }
+    }
+  }
   return theme;
 }
 
