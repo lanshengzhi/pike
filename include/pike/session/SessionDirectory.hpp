@@ -122,4 +122,9 @@ struct ResolvedSessionPath {
 [[nodiscard]] Result<void> DeletePersistedSession(
     std::string_view session_path);
 
+// Appends a JSONL v3 `session_info` record to rename a persisted `.jsonl`
+// session file on disk (used by `/resume` Ctrl+R).
+[[nodiscard]] Result<void> RenamePersistedSession(std::string_view session_path,
+                                                  std::string_view new_name);
+
 }  // namespace pike::session

@@ -109,7 +109,12 @@ Pike loads user keybinding overrides from `~/.pike/agent/keybindings.json` (over
 | `app.session.tree` | *(unbound)* | Open the session tree overlay (`/tree`). |
 | `app.session.fork` | *(unbound)* | Fork the current session (`/fork`). |
 | `app.session.resume` | *(unbound)* | Open the session resume overlay (`/resume`). |
+| `app.session.togglePath` | `ctrl+p` | Toggle session file path display in `/resume`. |
+| `app.session.toggleSort` | `ctrl+s` | Toggle session sort mode in `/resume`. |
+| `app.session.toggleNamedFilter` | `ctrl+n` | Toggle named-session filter in `/resume`. |
+| `app.session.rename` | `ctrl+r` | Rename the highlighted session in `/resume`. |
 | `app.session.delete` | `ctrl+d` | Delete the highlighted session in `/resume`. |
+| `app.session.deleteNoninvasive` | `ctrl+backspace` | Delete the highlighted session in `/resume` when search query is empty. |
 | `app.tree.editLabel` | `shift+l` | Edit a bookmark label on the highlighted entry in `/tree`. |
 | `app.models.save` | `ctrl+s` | Save scoped model selections in `/scoped-models`. |
 | `app.models.enableAll` | `ctrl+a` | Enable all models in `/scoped-models`. |

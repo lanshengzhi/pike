@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -168,7 +170,8 @@ TuiController::TuiController(pike::frontend::FrontendRuntime& runtime,
       verbose_startup_(options.verbose),
       prompt_project_trust_on_startup_(options.prompt_project_trust_on_startup),
       has_cli_trust_override_(
-          options.runtime.resources.project_trust_override.has_value()) {
+          options.runtime.resources.project_trust_override.has_value()),
+      session_trash_procs_(runtime_.Loop()) {
   if (!options.initial_prompt.empty()) {
     editor_.SetText(options.initial_prompt, kEditorEnd);
     ResetHistoryCursor(history_cursor_, history_);
@@ -178,6 +181,7 @@ TuiController::TuiController(pike::frontend::FrontendRuntime& runtime,
 TuiController::~TuiController() {
   OnLiveStateStop();
   *alive_ = false;
+  CancelPendingSessionDeletes();
   CancelFlashTimer();
   StopTerminalProgressKeepalive();
   active_model_refresh_op_.Cancel();
@@ -262,6 +266,7 @@ void TuiController::Start() {
 void TuiController::Stop() {
   *alive_ = false;
   OnLiveStateStop();
+  CancelPendingSessionDeletes();
   CancelFlashTimer();
   StopTerminalProgressKeepalive();
   pending_model_refresh_after_reload_ = false;
@@ -1500,17 +1505,174 @@ void TuiController::OnSessionSelected(const std::string& value) {
 }
 
 void TuiController::OnToggleSessionScope(bool all_dirs) {
-  OpenSessionSelector(all_dirs);
   status_message_ = all_dirs ? "showing sessions from all dirs"
                              : "showing current-dir sessions";
-  Render();
+  OpenSessionSelector(all_dirs, /*preserve_view=*/true);
 }
 
-void TuiController::OnDeleteSession(const std::string& path, bool all_dirs) {
+namespace {
+
+bool SameSessionFile(std::string_view a, std::string_view b) {
+  if (a.empty() || b.empty()) {
+    return false;
+  }
+  if (a == b) {
+    return true;
+  }
+  std::error_code ec_a;
+  std::error_code ec_b;
+  const std::filesystem::path ca =
+      std::filesystem::weakly_canonical(std::filesystem::path{a}, ec_a);
+  const std::filesystem::path cb =
+      std::filesystem::weakly_canonical(std::filesystem::path{b}, ec_b);
+  if (!ec_a && !ec_b) {
+    return ca == cb;
+  }
+  return std::filesystem::path{a}.lexically_normal() ==
+         std::filesystem::path{b}.lexically_normal();
+}
+
+std::string FormatTrashOutcomeHint(const pike::ProcDriver::Outcome& outcome) {
+  std::string hint;
+  if (outcome.spawn_error.has_value() &&
+      !outcome.spawn_error->message.empty()) {
+    hint = outcome.spawn_error->message;
+  } else if (!outcome.stderr_data.empty()) {
+    const std::size_t nl = outcome.stderr_data.find('\n');
+    hint =
+        TrimAscii(nl == std::string::npos ? outcome.stderr_data
+                                          : outcome.stderr_data.substr(0, nl));
+  } else if (outcome.reason == pike::ProcDriver::ExitReason::kTimeout) {
+    hint = "trash timed out";
+  } else if (outcome.reason == pike::ProcDriver::ExitReason::kSignaled) {
+    hint = "trash killed by signal " + std::to_string(outcome.term_signal);
+  } else if (outcome.exit_code != 0) {
+    hint = "trash exited with status " + std::to_string(outcome.exit_code);
+  }
+  if (hint.size() > 160) {
+    hint.resize(160);
+  }
+  return hint;
+}
+
+}  // namespace
+
+void TuiController::RefreshSessionOverlayOrRender() {
+  if (overlays_.Kind() == OverlayKind::kSession) {
+    OpenSessionSelector(overlays_.SessionAllDirs(), /*preserve_view=*/true);
+  } else {
+    Render();
+  }
+}
+
+void TuiController::CancelPendingSessionDeletes() noexcept {
+  ++session_delete_generation_;
+  in_flight_delete_paths_.clear();
+  std::ignore = session_trash_procs_.CancelAll();
+}
+
+void TuiController::FinishDeleteSessionFallback(const std::string& path,
+                                                std::string_view trash_hint) {
   auto del = pike::session::DeletePersistedSession(path);
-  status_message_ =
-      del.has_value() ? "deleted session" : ResultMessage(del.error());
-  OpenSessionSelector(all_dirs);
+  if (del.has_value()) {
+    status_message_ = "deleted session";
+  } else {
+    status_message_ = ResultMessage(del.error());
+    if (!trash_hint.empty()) {
+      status_message_ += " (trash: " + std::string{trash_hint} + ")";
+    }
+  }
+  RefreshSessionOverlayOrRender();
+}
+
+void TuiController::OnRenameSession(const std::string& path,
+                                    const std::string& new_name,
+                                    bool all_dirs) {
+  const std::string trimmed = TrimAscii(new_name);
+  if (trimmed.empty()) {
+    status_message_ = "session name cannot be empty";
+    Render();
+    return;
+  }
+  Result<void> res = Ok();
+  if (SameSessionFile(path, base_.session_file)) {
+    res = runtime_.Session().Submit(pike::session::SessionCommand{
+        pike::session::SetSessionName{.name = trimmed}});
+    if (res.has_value()) {
+      RefreshStartupHeader();
+    }
+  } else {
+    res = pike::session::RenamePersistedSession(path, trimmed);
+  }
+  status_message_ = res.has_value() ? "session named: " + trimmed
+                                    : ResultMessage(res.error());
+  if (overlays_.Kind() == OverlayKind::kSession) {
+    OpenSessionSelector(all_dirs, /*preserve_view=*/true);
+  } else {
+    Render();
+  }
+}
+
+void TuiController::OnDeleteSession(const std::string& path,
+                                    bool /*all_dirs*/) {
+  if (path.empty() || SameSessionFile(path, base_.session_file)) {
+    status_message_ = "cannot delete active session";
+    Render();
+    return;
+  }
+  if (in_flight_delete_paths_.contains(path)) {
+    status_message_ = "delete already in progress";
+    Render();
+    return;
+  }
+  if (trash_command_.empty()) {
+    FinishDeleteSessionFallback(path, {});
+    return;
+  }
+
+  std::vector<std::string> argv;
+  argv.push_back(trash_command_);
+  if (path.starts_with('-')) {
+    argv.emplace_back("--");
+  }
+  argv.push_back(path);
+
+  pike::ProcDriver::SpawnConfig cfg;
+  cfg.max_output_bytes = 4096;
+  cfg.retain_output = true;
+  cfg.deadline = pike::EventLoop::Now() + trash_timeout_;
+  cfg.termination_grace = pike::EventLoop::Milliseconds{250};
+
+  in_flight_delete_paths_.insert(path);
+  const std::uint64_t expected_gen = session_delete_generation_;
+  auto spawned = session_trash_procs_.Spawn(
+      std::move(argv), std::move(cfg),
+      [](pike::ProcDriver::Stream, std::string_view) {},
+      [this, alive = alive_, expected_gen, path](
+          pike::OpId /*op*/, const pike::ProcDriver::Outcome& outcome) {
+        if (!*alive || expected_gen != session_delete_generation_) {
+          return;
+        }
+        in_flight_delete_paths_.erase(path);
+        if (outcome.reason == pike::ProcDriver::ExitReason::kCancelled) {
+          return;
+        }
+        std::error_code ec;
+        const bool removed_by_trash =
+            (outcome.reason == pike::ProcDriver::ExitReason::kExited &&
+             outcome.exit_code == 0) ||
+            (!std::filesystem::exists(std::filesystem::path{path}, ec) && !ec);
+        if (removed_by_trash) {
+          status_message_ = "deleted session (moved to trash)";
+          RefreshSessionOverlayOrRender();
+          return;
+        }
+        FinishDeleteSessionFallback(path, FormatTrashOutcomeHint(outcome));
+      });
+  if (!spawned.has_value()) {
+    in_flight_delete_paths_.erase(path);
+    FinishDeleteSessionFallback(path, spawned.error().message);
+  }
 }
 
 void TuiController::OnAcceptCompletion(const CompletionRequest& request,

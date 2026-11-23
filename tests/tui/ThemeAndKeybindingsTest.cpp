@@ -585,7 +585,7 @@ TEST_CASE(
   KeybindingsManager kb;
   TerminalInputParser parser;
 
-  CHECK(kb.Definitions().size() == 70);
+  CHECK(kb.Definitions().size() == 75);
 
   CHECK(kb.KeysFor("tui.editor.cursorWordLeft") ==
         std::vector<std::string>{"alt+left", "ctrl+left", "alt+b"});
@@ -745,4 +745,56 @@ TEST_CASE(
         std::vector<std::string>{"alt+k"});
   CHECK(kb.KeysFor("tui.altScreen.lineDown") ==
         std::vector<std::string>{"alt+j"});
+}
+
+TEST_CASE(
+    "Keybindings: 5 promoted app.session.* defaults, parsing, and JSON "
+    "overrides") {
+  KeybindingsManager kb;
+  TerminalInputParser parser;
+
+  CHECK(kb.KeysFor("app.session.togglePath") ==
+        std::vector<std::string>{"ctrl+p"});
+  CHECK(kb.KeysFor("app.session.toggleSort") ==
+        std::vector<std::string>{"ctrl+s"});
+  CHECK(kb.KeysFor("app.session.toggleNamedFilter") ==
+        std::vector<std::string>{"ctrl+n"});
+  CHECK(kb.KeysFor("app.session.rename") == std::vector<std::string>{"ctrl+r"});
+  CHECK(kb.KeysFor("app.session.deleteNoninvasive") ==
+        std::vector<std::string>{"ctrl+backspace"});
+
+  const auto check_match = [&](std::string_view bytes,
+                               std::string_view action) {
+    const auto evs = parser.Feed(bytes);
+    REQUIRE(evs.size() == 1);
+    CHECK(kb.Matches(evs[0], action));
+  };
+  check_match("\x10", "app.session.togglePath");
+  check_match("\x13", "app.session.toggleSort");
+  check_match("\x0e", "app.session.toggleNamedFilter");
+  check_match("\x12", "app.session.rename");
+  check_match("\x1b[127;5u", "app.session.deleteNoninvasive");
+  check_match("\x1b[27;5;127~", "app.session.deleteNoninvasive");
+
+  std::string err;
+  kb.LoadFromJsonString(
+      R"json({
+        "app.session.togglePath": "alt+p",
+        "app.session.toggleSort": "alt+s",
+        "app.session.toggleNamedFilter": "alt+n",
+        "app.session.rename": ["f2", "ctrl+r"],
+        "app.session.deleteNoninvasive": []
+      })json",
+      &err);
+  CHECK(err.empty());
+  CHECK(kb.Warnings().empty());
+  CHECK(kb.KeysFor("app.session.togglePath") ==
+        std::vector<std::string>{"alt+p"});
+  CHECK(kb.KeysFor("app.session.toggleSort") ==
+        std::vector<std::string>{"alt+s"});
+  CHECK(kb.KeysFor("app.session.toggleNamedFilter") ==
+        std::vector<std::string>{"alt+n"});
+  CHECK(kb.KeysFor("app.session.rename") ==
+        std::vector<std::string>{"f2", "ctrl+r"});
+  CHECK(kb.KeysFor("app.session.deleteNoninvasive").empty());
 }

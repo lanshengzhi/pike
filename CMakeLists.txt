@@ -273,6 +273,7 @@ add_library(pike_frontend_tui STATIC
   src/frontend/tui/MarkdownRenderer.cpp
   src/frontend/tui/OverlayController.cpp
   src/frontend/tui/PromptEditor.cpp
+  src/frontend/tui/SessionOverlay.cpp
   src/frontend/tui/StartupHeader.cpp
   src/frontend/tui/TerminalCapabilities.cpp
   src/frontend/tui/TerminalInput.cpp
@@ -371,6 +372,7 @@ add_executable(pike_tests
   tests/tui/CompletionTest.cpp
   tests/tui/DifferentialRendererTest.cpp
   tests/tui/KeepAwakeAndNotifyTest.cpp
+  tests/tui/SessionOverlayTest.cpp
   tests/tui/ThemeAndKeybindingsTest.cpp
   tests/tui/ToolRenderersTest.cpp
   tests/tui/GitStatusTest.cpp
