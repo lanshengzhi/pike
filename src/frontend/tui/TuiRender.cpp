@@ -43,6 +43,7 @@ void TuiController::Render() {
       .hide_thinking = hide_thinking_,
       .show_images = s.terminal.show_images,
       .image_width_cells = static_cast<int>(s.terminal.image_width_cells),
+      .output_pad = static_cast<int>(s.output_pad),
       .code_block_indent = s.markdown.code_block_indent,
       .caps = caps_,
   };

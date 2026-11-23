@@ -35,6 +35,7 @@ struct TranscriptRenderOptions {
   bool hide_thinking{false};
   bool show_images{true};
   int image_width_cells{60};
+  int output_pad{1};
   std::string code_block_indent{"  "};
   TerminalCapabilities caps{};
 };
@@ -68,6 +69,9 @@ class TranscriptView {
     bool expand_tools{false};
     bool hide_thinking{false};
     bool show_images{true};
+    int image_width_cells{60};
+    int output_pad{1};
+    std::string code_block_indent{"  "};
     ImageProtocol image_protocol{ImageProtocol::kNone};
     bool hyperlinks{false};
     std::vector<std::string> lines{};
@@ -79,7 +83,8 @@ class TranscriptView {
       const Theme& theme, const TranscriptRenderOptions& options);
 
   std::vector<std::string> RenderNotice(const TranscriptNotice& notice,
-                                        int width, const Theme& theme);
+                                        int width, const Theme& theme,
+                                        const TranscriptRenderOptions& options);
 
   std::unordered_map<std::string, CachedEntry> cache_{};
   std::unordered_map<std::string, std::uint32_t> image_ids_{};

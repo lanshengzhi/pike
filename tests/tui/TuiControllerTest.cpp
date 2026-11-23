@@ -5,8 +5,12 @@
 #include "OverlayController.hpp"
 #include "TerminalHost.hpp"
 #include "TerminalInput.hpp"
+#include "TextLayout.hpp"
+#include "Theme.hpp"
+#include "TranscriptView.hpp"
 #include "TuiController.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
+#include "pike/session/ConversationRecord.hpp"
 #include "pike/tui/TuiApp.hpp"
 
 #include <chrono>
@@ -576,5 +580,485 @@ TEST_CASE(
         10ms, [&runtime, tick]() { (*runtime)->Loop().Complete(tick); });
     (void)(*runtime)->Loop().RunUntil(tick, abort_deadline);
   }
+  ctrl.Stop();
+}
+
+namespace {
+
+std::string JoinTranscriptLines(const std::vector<std::string>& lines) {
+  std::string out;
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    if (i > 0) {
+      out.push_back('\n');
+    }
+    out += lines[i];
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE(
+    "TranscriptView: UserPromptRecord renders Pi-aligned background card, "
+    "OSC 133, output_pad cache key, and inline images") {
+  const pike::tui::Theme theme = pike::tui::Theme::Dark(/*true_color=*/true);
+  const std::string user_bg =
+      theme.BgSgr(pike::tui::ThemeToken::kUserMessageBg);
+  const std::string user_fg =
+      theme.FgSgr(pike::tui::ThemeToken::kUserMessageText);
+  REQUIRE(!user_bg.empty());
+  REQUIRE(!user_fg.empty());
+
+  pike::session::ReadModelBase base;
+  pike::session::UserPromptRecord user_rec;
+  user_rec.text = "hello `code` world";
+  user_rec.content_blocks = {
+      pike::ai::ImageBlock{.data = "AAAA", .mime_type = "image/png"},
+  };
+  base.records.push_back(pike::session::ReadRecord{
+      .id = "u1",
+      .record = pike::session::ConversationRecord{user_rec},
+  });
+  base.lineage.push_back("u1");
+
+  pike::tui::TranscriptView view;
+  pike::tui::TranscriptRenderOptions opts;
+  opts.output_pad = 1;
+  opts.caps.images = pike::tui::ImageProtocol::kNone;
+
+  const std::vector<std::string> lines = view.Render(base, 40, theme, opts);
+  // 1 top bg line + 1 content line + 1 bottom bg line + 1 image fallback line.
+  REQUIRE(lines.size() == 4);
+  const std::string joined = JoinTranscriptLines(lines);
+  CHECK(joined.find("you> ") == std::string::npos);
+
+  // Top/content/bottom box lines all span full width with userMessageBg.
+  for (std::size_t i = 0; i < 3; ++i) {
+    CHECK(pike::tui::VisibleWidth(lines[i]) == 40);
+    CHECK(lines[i].find(user_bg) != std::string::npos);
+  }
+  // OSC 133 zone wraps the full box (starts on line 0, ends on line 2).
+  CHECK(lines[0].find("\x1b]133;A\x07") != std::string::npos);
+  CHECK(lines[0].find("\x1b]133;B\x07") == std::string::npos);
+  CHECK(lines[2].starts_with("\x1b]133;B\x07\x1b]133;C\x07"));
+  // Content line preserves userMessageBg and userMessageText after `code`.
+  CHECK(pike::tui::StripAnsi(lines[1]).starts_with(" hello code world"));
+  const std::size_t code_pos = lines[1].find("code");
+  REQUIRE(code_pos != std::string::npos);
+  CHECK(lines[1].find(user_bg, code_pos) != std::string::npos);
+  CHECK(lines[1].find(user_fg, code_pos) != std::string::npos);
+  // Inline image renders below the text box.
+  CHECK(lines[3].find("[image image/png") != std::string::npos);
+
+  // Changing output_pad invalidates the cache and updates horizontal padding.
+  const std::uint64_t misses_before = view.cache_misses();
+  opts.output_pad = 3;
+  const std::vector<std::string> padded3 = view.Render(base, 40, theme, opts);
+  CHECK(view.cache_misses() == misses_before + 1);
+  CHECK(pike::tui::StripAnsi(padded3[1]).starts_with("   hello code world"));
+
+  opts.output_pad = 0;
+  const std::vector<std::string> padded0 = view.Render(base, 40, theme, opts);
+  CHECK(pike::tui::StripAnsi(padded0[1]).starts_with("hello code world"));
+}
+
+TEST_CASE(
+    "TranscriptView: AssistantTurnRecord retires prefixes, styles thinking, "
+    "gates OSC 133, and renders error/aborted/length footers") {
+  const pike::tui::Theme theme = pike::tui::Theme::Dark(/*true_color=*/true);
+  const std::string thinking_fg =
+      theme.FgSgr(pike::tui::ThemeToken::kThinkingText);
+  const std::string error_fg = theme.FgSgr(pike::tui::ThemeToken::kError);
+
+  pike::session::ReadModelBase base;
+  base.records.push_back(pike::session::ReadRecord{
+      .id = "a1",
+      .record =
+          pike::session::ConversationRecord{pike::session::AssistantTurnRecord{
+              .text = "final answer",
+              .reasoning = "step *one* and `two` end",
+              .stop_reason = "stop",
+          }},
+  });
+  base.lineage.push_back("a1");
+
+  pike::tui::TranscriptView view;
+  pike::tui::TranscriptRenderOptions opts;
+  opts.output_pad = 2;
+  opts.hide_thinking = true;
+
+  // Collapsed thinking + text, no tool calls -> OSC 133 markers present.
+  const std::vector<std::string> hidden = view.Render(base, 60, theme, opts);
+  REQUIRE(hidden.size() == 3);
+  CHECK(pike::tui::StripAnsi(hidden[0]) == "  Thinking...");
+  CHECK(hidden[0].find("\x1b]133;A\x07") != std::string::npos);
+  CHECK(hidden[0].find("\x1b[3m") != std::string::npos);
+  CHECK(hidden[0].find(thinking_fg) != std::string::npos);
+  CHECK(hidden[1].empty());
+  CHECK(pike::tui::StripAnsi(hidden[2]) == "  final answer");
+  CHECK(hidden[2].find("\x1b]133;B\x07\x1b]133;C\x07") != std::string::npos);
+  const std::string hidden_joined = JoinTranscriptLines(hidden);
+  CHECK(hidden_joined.find("assistant> ") == std::string::npos);
+  CHECK(hidden_joined.find("thinking> ") == std::string::npos);
+
+  // Expanded thinking preserves italic and kThinkingText across inner resets.
+  opts.hide_thinking = false;
+  const std::vector<std::string> expanded = view.Render(base, 60, theme, opts);
+  REQUIRE(expanded.size() == 3);
+  CHECK(pike::tui::StripAnsi(expanded[0]) == "  step one and two end");
+  CHECK(expanded[0].find("\x1b[3m") != std::string::npos);
+  CHECK(expanded[0].find("\x1b[23m") == std::string::npos);
+  const std::size_t two_pos = expanded[0].find("two");
+  REQUIRE(two_pos != std::string::npos);
+  CHECK(expanded[0].find(thinking_fg, two_pos) != std::string::npos);
+
+  // Single-line assistant turn without tool calls puts A before B+C.
+  pike::session::ReadModelBase single_base;
+  single_base.records.push_back(pike::session::ReadRecord{
+      .id = "a_single",
+      .record =
+          pike::session::ConversationRecord{pike::session::AssistantTurnRecord{
+              .text = "ok",
+              .stop_reason = "stop",
+          }},
+  });
+  single_base.lineage.push_back("a_single");
+  const std::vector<std::string> single_lines =
+      view.Render(single_base, 60, theme, opts);
+  REQUIRE(single_lines.size() == 1);
+  const std::size_t a_pos = single_lines[0].find("\x1b]133;A\x07");
+  const std::size_t bc_pos =
+      single_lines[0].find("\x1b]133;B\x07\x1b]133;C\x07");
+  REQUIRE(a_pos != std::string::npos);
+  REQUIRE(bc_pos != std::string::npos);
+  CHECK(a_pos < bc_pos);
+
+  // Turn with tool calls suppresses OSC 133 and suppresses aborted/error
+  // footer, while still showing length truncation.
+  pike::session::ReadModelBase tool_base;
+  tool_base.records.push_back(pike::session::ReadRecord{
+      .id = "a_tool",
+      .record =
+          pike::session::ConversationRecord{pike::session::AssistantTurnRecord{
+              .text = "calling tool",
+              .tool_calls = {pike::session::ToolCallRecord{
+                  .id = "tc1", .name = "read", .arguments = "{}"}},
+              .stop_reason = "length",
+          }},
+  });
+  tool_base.lineage.push_back("a_tool");
+  const std::string len_joined =
+      JoinTranscriptLines(view.Render(tool_base, 80, theme, opts));
+  CHECK(len_joined.find("\x1b]133;") == std::string::npos);
+  CHECK(len_joined.find(error_fg) != std::string::npos);
+  CHECK(pike::tui::StripAnsi(len_joined)
+            .find("Response was truncated before completion.") !=
+        std::string::npos);
+
+  tool_base.records[0].record = pike::session::AssistantTurnRecord{
+      .text = "calling tool",
+      .tool_calls = {pike::session::ToolCallRecord{
+          .id = "tc1", .name = "read", .arguments = "{}"}},
+      .stop_reason = "error",
+      .error_message = "ignored when tool call exists",
+  };
+  view.InvalidateAll();
+  const std::string tool_err_joined =
+      JoinTranscriptLines(view.Render(tool_base, 80, theme, opts));
+  CHECK(tool_err_joined.find("Error:") == std::string::npos);
+
+  // Aborted & error footers when there are no tool calls.
+  pike::session::ReadModelBase end_base;
+  end_base.records = {
+      pike::session::ReadRecord{
+          .id = "ab1",
+          .record =
+              pike::session::AssistantTurnRecord{
+                  .stop_reason = "aborted",
+                  .error_message = "Request was aborted"},
+      },
+      pike::session::ReadRecord{
+          .id = "ab2",
+          .record =
+              pike::session::AssistantTurnRecord{
+                  .stop_reason = "aborted",
+                  .error_message = "Custom abort detail"},
+      },
+      pike::session::ReadRecord{
+          .id = "err1",
+          .record =
+              pike::session::AssistantTurnRecord{
+                  .stop_reason = "error", .error_message = "backend down"},
+      },
+  };
+  end_base.lineage = {"ab1", "ab2", "err1"};
+  const std::string end_plain = pike::tui::StripAnsi(
+      JoinTranscriptLines(view.Render(end_base, 80, theme, opts)));
+  CHECK(end_plain.find("Operation aborted") != std::string::npos);
+  CHECK(end_plain.find("Custom abort detail") != std::string::npos);
+  CHECK(end_plain.find("Error: backend down") != std::string::npos);
+}
+
+TEST_CASE(
+    "TranscriptView: UserBashRecord renders Pi-aligned borders, $ header, "
+    "20-line preview, and status lines") {
+  const pike::tui::Theme theme = pike::tui::Theme::Dark(/*true_color=*/true);
+  const std::string bash_fg = theme.FgSgr(pike::tui::ThemeToken::kBashMode);
+  const std::string dim_fg = theme.FgSgr(pike::tui::ThemeToken::kDim);
+  const std::string muted_fg = theme.FgSgr(pike::tui::ThemeToken::kMuted);
+
+  std::string output25;
+  for (int i = 1; i <= 25; ++i) {
+    output25 += "line-" + std::to_string(i) + "\n";
+  }
+
+  pike::session::ReadModelBase base;
+  base.records = {
+      pike::session::ReadRecord{
+          .id = "b1",
+          .record =
+              pike::session::UserBashRecord{
+                  .command = "seq 1 25",
+                  .output = output25,
+                  .exit_code = 2,
+                  .success = false,
+                  .cancelled = false,
+                  .truncated = true,
+                  .full_output_path = "/tmp/full.log",
+                  .exclude_from_context = false,
+              },
+      },
+      pike::session::ReadRecord{
+          .id = "b2",
+          .record =
+              pike::session::UserBashRecord{
+                  .command = "echo hidden",
+                  .output = "ok\n",
+                  .exit_code = 0,
+                  .success = true,
+                  .cancelled = true,
+                  .exclude_from_context = true,
+              },
+      },
+  };
+  base.lineage = {"b1"};
+
+  pike::tui::TranscriptView view;
+  pike::tui::TranscriptRenderOptions opts;
+  opts.output_pad = 1;
+  opts.expand_tools = false;
+
+  const std::vector<std::string> collapsed = view.Render(base, 60, theme, opts);
+  const std::string c_joined = JoinTranscriptLines(collapsed);
+  const std::string c_plain = pike::tui::StripAnsi(c_joined);
+  CHECK(c_joined.find("shell> ") == std::string::npos);
+  CHECK(pike::tui::VisibleWidth(collapsed.front()) == 60);
+  CHECK(collapsed.front().find(bash_fg) != std::string::npos);
+  CHECK(collapsed.front() == collapsed.back());
+  CHECK(pike::tui::StripAnsi(collapsed[1]) == " $ seq 1 25");
+  CHECK(collapsed[1].find("\x1b[1m") != std::string::npos);
+  CHECK(c_joined.find(muted_fg) != std::string::npos);
+  CHECK(c_plain.find("line-1\n") == std::string::npos);
+  CHECK(c_plain.find("line-5\n") == std::string::npos);
+  CHECK(c_plain.find("line-6\n") != std::string::npos);
+  CHECK(c_plain.find("line-25") != std::string::npos);
+  CHECK(c_plain.find("... 5 more lines (Ctrl+O to expand)") !=
+        std::string::npos);
+  CHECK(c_plain.find("(exit 2)") != std::string::npos);
+  CHECK(c_plain.find("Output truncated. Full output: /tmp/full.log") !=
+        std::string::npos);
+
+  opts.expand_tools = true;
+  const std::string expanded_plain = pike::tui::StripAnsi(
+      JoinTranscriptLines(view.Render(base, 60, theme, opts)));
+  CHECK(expanded_plain.find("line-1\n") != std::string::npos);
+  CHECK(expanded_plain.find("line-25") != std::string::npos);
+  CHECK(expanded_plain.find("(Ctrl+O to collapse)") != std::string::npos);
+
+  base.lineage = {"b2"};
+  const std::vector<std::string> bang_bang = view.Render(base, 60, theme, opts);
+  CHECK(bang_bang.front().find(dim_fg) != std::string::npos);
+  const std::string bb_plain =
+      pike::tui::StripAnsi(JoinTranscriptLines(bang_bang));
+  CHECK(bb_plain.find("$ echo hidden") != std::string::npos);
+  CHECK(bb_plain.find("(cancelled)") != std::string::npos);
+}
+
+TEST_CASE(
+    "TranscriptView: Compaction, BranchSummary, CustomMessage, and "
+    "TranscriptNotice render Pi-aligned cards without legacy prefixes") {
+  const pike::tui::Theme theme = pike::tui::Theme::Dark(/*true_color=*/true);
+  const std::string custom_bg =
+      theme.BgSgr(pike::tui::ThemeToken::kCustomMessageBg);
+  const std::string custom_lbl =
+      theme.FgSgr(pike::tui::ThemeToken::kCustomMessageLabel);
+  REQUIRE(!custom_bg.empty());
+  REQUIRE(!custom_lbl.empty());
+
+  pike::session::ReadModelBase base;
+  base.records = {
+      pike::session::ReadRecord{
+          .id = "c1",
+          .record =
+              pike::session::CompactionBoundaryRecord{
+                  .summary = "Compacted **context** here",
+                  .tokens_before = 12345,
+              },
+      },
+      pike::session::ReadRecord{
+          .id = "br1",
+          .record =
+              pike::session::BranchSummaryRecord{
+                  .summary = "Explored *branch* option",
+              },
+      },
+      pike::session::ReadRecord{
+          .id = "cm1",
+          .record =
+              pike::session::CustomMessageRecord{
+                  .custom_type = "ext-note",
+                  .content_text = "Custom **markdown** body",
+                  .display = true,
+              },
+      },
+      pike::session::ReadRecord{
+          .id = "cm_hidden",
+          .record =
+              pike::session::CustomMessageRecord{
+                  .custom_type = "secret",
+                  .content_text = "Should not show",
+                  .display = false,
+              },
+      },
+  };
+  base.lineage = {"c1", "br1", "cm1", "cm_hidden"};
+
+  pike::tui::TranscriptView view;
+  pike::tui::TranscriptRenderOptions opts;
+  opts.output_pad = 1;
+  opts.expand_tools = false;
+
+  const std::vector<std::string> collapsed = view.Render(base, 60, theme, opts);
+  const std::string c_joined = JoinTranscriptLines(collapsed);
+  const std::string c_plain = pike::tui::StripAnsi(c_joined);
+  CHECK(c_joined.find("compact> ") == std::string::npos);
+  CHECK(c_joined.find("branch> ") == std::string::npos);
+  CHECK(c_joined.find("ext-note> ") == std::string::npos);
+  CHECK(c_plain.find("Should not show") == std::string::npos);
+
+  CHECK(c_joined.find(custom_bg) != std::string::npos);
+  CHECK(c_joined.find(custom_lbl) != std::string::npos);
+  CHECK(c_plain.find("[compaction]") != std::string::npos);
+  CHECK(c_plain.find("Compacted from 12,345 tokens (Ctrl+O to expand)") !=
+        std::string::npos);
+  CHECK(c_plain.find("Compacted context here") == std::string::npos);
+
+  CHECK(c_plain.find("[branch]") != std::string::npos);
+  CHECK(c_plain.find("Branch summary (Ctrl+O to expand)") != std::string::npos);
+  CHECK(c_plain.find("Explored branch option") == std::string::npos);
+
+  CHECK(c_plain.find("[ext-note]") != std::string::npos);
+  CHECK(c_plain.find("Custom markdown body") != std::string::npos);
+
+  for (const std::string& line : collapsed) {
+    if (!line.empty()) {
+      CHECK(pike::tui::VisibleWidth(line) == 60);
+    }
+  }
+
+  // Expanded state reveals compaction and branch Markdown summaries.
+  opts.expand_tools = true;
+  const std::string e_plain = pike::tui::StripAnsi(
+      JoinTranscriptLines(view.Render(base, 60, theme, opts)));
+  CHECK(e_plain.find("Compacted from 12,345 tokens") != std::string::npos);
+  CHECK(e_plain.find("Compacted context here") != std::string::npos);
+  CHECK(e_plain.find("Branch Summary") != std::string::npos);
+  CHECK(e_plain.find("Explored branch option") != std::string::npos);
+
+  // Notices render cleanly without legacy raw prefixes.
+  pike::session::ReadModelBase empty_base;
+  view.AddNotice(pike::tui::TranscriptNotice{
+      .kind = pike::tui::TranscriptNotice::Kind::kAborted,
+      .body = "Interrupted by user",
+  });
+  view.AddNotice(pike::tui::TranscriptNotice{
+      .kind = pike::tui::TranscriptNotice::Kind::kError,
+      .title = "RateLimited",
+      .body = "Slow down",
+  });
+  view.AddNotice(pike::tui::TranscriptNotice{
+      .kind = pike::tui::TranscriptNotice::Kind::kPartialAssistant,
+      .body = "Partial **output**",
+  });
+  view.AddNotice(pike::tui::TranscriptNotice{
+      .kind = pike::tui::TranscriptNotice::Kind::kInfo,
+      .title = "Session statistics",
+      .body = "line one",
+  });
+  const std::vector<std::string> n_lines =
+      view.Render(empty_base, 60, theme, opts);
+  const std::string n_joined = JoinTranscriptLines(n_lines);
+  const std::string n_plain = pike::tui::StripAnsi(n_joined);
+  CHECK(n_joined.find("aborted> ") == std::string::npos);
+  CHECK(n_joined.find("error> ") == std::string::npos);
+  CHECK(n_joined.find("assistant> [partial]") == std::string::npos);
+  CHECK(n_joined.find("you> ") == std::string::npos);
+  CHECK(n_plain.find(" Interrupted by user") != std::string::npos);
+  CHECK(n_plain.find(" Error: RateLimited: Slow down") != std::string::npos);
+  CHECK(n_plain.find(" Partial output") != std::string::npos);
+  CHECK(n_plain.find(" Session statistics") != std::string::npos);
+  CHECK(n_joined.find(theme.FgSgr(pike::tui::ThemeToken::kWarning)) !=
+        std::string::npos);
+  CHECK(n_joined.find(theme.FgSgr(pike::tui::ThemeToken::kError)) !=
+        std::string::npos);
+  CHECK(n_joined.find(theme.FgSgr(pike::tui::ThemeToken::kAccent)) !=
+        std::string::npos);
+}
+
+TEST_CASE("TuiController: wires settings.outputPad into transcript rendering") {
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  const std::string agent_dir = dir.Path() + "/agent";
+  std::filesystem::create_directories(agent_dir);
+  REQUIRE(WriteFile(agent_dir + "/settings.json", R"({"outputPad": 3})"));
+
+  ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
+  ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
+  ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
+  ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+
+  TuiOptions opts;
+  opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "dark";
+
+  auto runtime = FrontendRuntime::Open(opts.runtime);
+  REQUIRE(runtime.has_value());
+  if (!runtime.has_value()) {
+    return;
+  }
+
+  std::string rendered_frames;
+  DifferentialRenderer renderer(
+      -1, TuiMode::kFullscreen,
+      [&rendered_frames](std::string_view chunk) { rendered_frames += chunk; });
+  renderer.SetSize(100, 24);
+  FakeTerminalHost host;
+  TuiController ctrl{**runtime, renderer, host, opts};
+  ctrl.Start();
+
+  rendered_frames.clear();
+  TypeText(ctrl, "pad3check");
+  PressKey(ctrl, Key::kEnter);
+
+  const std::string plain = pike::tui::StripAnsi(rendered_frames);
+  CHECK(plain.find("   pad3check") != std::string::npos);
+  CHECK(plain.find("   Hello, world") != std::string::npos);
+  CHECK(plain.find("you> ") == std::string::npos);
+  CHECK(plain.find("assistant> ") == std::string::npos);
+
   ctrl.Stop();
 }

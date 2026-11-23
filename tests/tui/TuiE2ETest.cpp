@@ -158,9 +158,14 @@ TEST_CASE(
   REQUIRE(process->WaitFor("idle", 5000));
 
   CHECK(process->Write("first turn\r"));
-  CHECK(process->WaitFor("you> ", 5000));
-  CHECK(process->WaitFor("assistant> ", 5000));
+  CHECK(process->WaitFor("first turn", 5000));
+  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
   CHECK(process->WaitFor("ready", 5000));
+  CHECK(process->output().find("\x1b]133;A\x07") != std::string::npos);
+  CHECK(process->output().find("\x1b]133;B\x07\x1b]133;C\x07") !=
+        std::string::npos);
+  CHECK(process->output().find("you> ") == std::string::npos);
+  CHECK(process->output().find("assistant> ") == std::string::npos);
 
   // Ctrl+O toggles tool output folding with deterministic clear-and-replay.
   CHECK(process->Write("\x0f"));
@@ -277,9 +282,10 @@ TEST_CASE(
   CHECK(process->WaitFor("new session", 5000));
 
   CHECK(process->Write("!echo shell-output\r"));
-  CHECK(process->WaitForCount("shell> ", 1, 5000));
-  CHECK(process->WaitFor("echo shell-output", 5000));
+  CHECK(process->WaitFor("$ echo shell-output", 5000));
+  CHECK(process->WaitFor("shell command finished", 5000));
   CHECK(process->WaitForCount("shell-output", 2, 5000));
+  CHECK(process->output().find("shell> ") == std::string::npos);
 
   CHECK(process->Write("/exit\r"));
   CHECK(process->WaitExit(5000));
@@ -354,11 +360,12 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
   CHECK(process->WaitFor("sleep 10", 5000));
   CHECK(process->Write("\x1b"));  // Escape interrupts the active Prompt Run.
   CHECK(process->WaitFor("stopping", 5000));
-  // The aborted run renders as its own dim line with the preserved detail,
-  // never as an Error[..] failure status (ADR-0007).
-  CHECK(process->WaitFor("aborted> ", 5000));
+  // The aborted run renders its preserved detail without an Error: prefix
+  // (ADR-0007).
+  CHECK(process->WaitFor("prompt run interrupted", 5000));
   CHECK(process->WaitForCount("idle", 2, 5000));
-  CHECK(process->output().find("error> ") == std::string::npos);
+  CHECK(process->output().find("Error:") == std::string::npos);
+  CHECK(process->output().find("aborted> ") == std::string::npos);
 
   // The interrupted prompt is restored into the editor; clear it, then exit.
   CHECK(process->Write("\x15\x04"));
@@ -377,9 +384,11 @@ TEST_CASE(
   REQUIRE(process->WaitFor("idle", 5000));
 
   CHECK(process->Write("please fail\r"));
-  CHECK(process->WaitForCount("you> ", 1, 5000));
-  CHECK(process->WaitFor("error> ", 5000));
+  CHECK(process->WaitFor("Error: RateLimited: mock rate limit", 5000));
   CHECK(process->WaitForCount("idle", 2, 5000));
+  CHECK(process->output().find("please fail") != std::string::npos);
+  CHECK(process->output().find("you> ") == std::string::npos);
+  CHECK(process->output().find("error> ") == std::string::npos);
 
   CHECK(process->Write("\x15\x04"));
   CHECK(process->WaitExit(5000));
@@ -404,9 +413,11 @@ TEST_CASE("TUI E2E: --session restores committed history into scrollback") {
 
   auto process = PtyProcess::Spawn({"--session", session_id}, base_env);
   REQUIRE(process.has_value());
-  CHECK(process->WaitFor("you> ", 5000));
-  CHECK(process->WaitFor("assistant> ", 5000));
+  CHECK(process->WaitFor("remember this", 5000));
   CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
+  CHECK(process->output().find("\x1b]133;A\x07") != std::string::npos);
+  CHECK(process->output().find("you> ") == std::string::npos);
+  CHECK(process->output().find("assistant> ") == std::string::npos);
 
   CHECK(process->Write("\x04"));
   CHECK(process->WaitExit(5000));
@@ -442,12 +453,11 @@ TEST_CASE(
 
   // Ctrl+J (0x0A) inserts a line break instead of submitting.
   CHECK(process->Write("line one\nline two"));
-  CHECK_FALSE(process->WaitForCount("you> ", 1, 300));
+  CHECK_FALSE(process->WaitFor("Hello from the pike mock adapter.", 300));
   // Shift+Enter as a Kitty CSI-u sequence does the same.
   CHECK(process->Write("\x1b[13;2uline three"));
   CHECK(process->Write("\r"));
-  CHECK(process->WaitForCount("you> ", 1, 5000));
-  CHECK(process->WaitForCount("assistant> ", 1, 5000));
+  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
   CHECK(process->WaitFor("ready", 5000));
 
   CHECK(process->Write("\x03\x04"));
@@ -462,18 +472,14 @@ TEST_CASE("TUI E2E: UTF-8 prompts survive editing and commit intact") {
   REQUIRE(process->WaitFor("idle", 5000));
 
   CHECK(process->Write("h\xC3\xA9llo \xE4\xB8\x96\xE7\x95\x8C\r"));
-  CHECK(process->WaitForCount("you> ", 1, 5000));
-  CHECK(process->WaitForCount("assistant> ", 1, 5000));
-  CHECK(process->output().find("\xE4\xB8\x96\xE7\x95\x8C") !=
-        std::string::npos);
-  CHECK(process->WaitFor("ready", 5000));
+  CHECK(process->WaitFor("\xE4\xB8\x96\xE7\x95\x8C", 5000));
+  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
+  CHECK(process->WaitForCount("ready", 1, 5000));
 
   // One Backspace removes a whole three-byte glyph, never a partial one.
   CHECK(process->Write("\xE4\xB8\x96\xE7\x95\x8C\x7f\xE5\xA5\xBD\r"));
-  CHECK(process->WaitForCount("you> ", 2, 5000));
-  CHECK(process->output().find("\xE4\xB8\x96\xE5\xA5\xBD") !=
-        std::string::npos);
-  CHECK(process->WaitFor("ready", 5000));
+  CHECK(process->WaitFor("\xE4\xB8\x96\xE5\xA5\xBD", 5000));
+  CHECK(process->WaitForCount("ready", 2, 5000));
 
   CHECK(process->Write("\x03\x04"));
   CHECK(process->WaitExit(5000));
@@ -487,25 +493,22 @@ TEST_CASE("TUI E2E: Up recalls history and Down restores the draft") {
   REQUIRE(process->WaitFor("idle", 5000));
 
   CHECK(process->Write("alpha prompt\r"));
-  CHECK(process->WaitForCount("you> ", 1, 5000));
-  CHECK(process->WaitForCount("assistant> ", 1, 5000));
-  CHECK(process->WaitFor("ready", 5000));
+  CHECK(process->WaitFor("alpha prompt", 5000));
+  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
+  CHECK(process->WaitForCount("ready", 1, 5000));
 
   // A draft survives a round trip through history.
   CHECK(process->Write("draft-marker"));
   CHECK(process->Write("\x1b[A"));  // Up: recall the previous prompt.
   CHECK(process->Write("\x1b[B"));  // Down: back to the saved draft.
   CHECK(process->Write("\r"));
-  CHECK(process->WaitForCount("you> ", 2, 5000));
-  CHECK(process->WaitForCount("assistant> ", 2, 5000));
-  CHECK(process->output().find("draft-marker") != std::string::npos);
-  CHECK(process->WaitFor("ready", 5000));
+  CHECK(process->WaitFor("draft-marker", 5000));
+  CHECK(process->WaitForCount("ready", 2, 5000));
 
   // Two Ups reach the oldest entry, which is then submitted again.
   CHECK(process->Write("\x1b[A\x1b[A\r"));
-  CHECK(process->WaitForCount("you> ", 3, 5000));
-  CHECK(process->WaitForCount("assistant> ", 3, 5000));
-  CHECK(process->WaitFor("ready", 5000));
+  CHECK(process->WaitForCount("alpha prompt", 2, 5000));
+  CHECK(process->WaitForCount("ready", 3, 5000));
 
   CHECK(process->Write("\x03\x04"));
   CHECK(process->WaitExit(5000));
@@ -533,7 +536,7 @@ TEST_CASE(
 
   // Enter accepts the completion and must not submit the prompt.
   CHECK(process->Write("\r"));
-  CHECK_FALSE(process->WaitForCount("you> ", 1, 300));
+  CHECK_FALSE(process->WaitFor("Select model", 300));
   // A second Enter submits the completed command.
   CHECK(process->Write("\r"));
   CHECK(process->WaitFor("Select model", 5000));
@@ -546,10 +549,9 @@ TEST_CASE(
   CHECK(process->WaitFor("paths", 5000));
   CHECK(process->WaitFor("note.txt", 5000));
   CHECK(process->Write("\r"));
-  CHECK_FALSE(process->WaitForCount("you> ", 1, 300));
+  CHECK_FALSE(process->WaitFor("Hello from the pike mock adapter.", 300));
   CHECK(process->Write("\r"));
-  CHECK(process->WaitForCount("you> ", 1, 5000));
-  CHECK(process->WaitForCount("assistant> ", 1, 5000));
+  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
   CHECK(process->WaitFor("ready", 5000));
 
   CHECK(process->Write("\x03\x04"));
@@ -590,16 +592,20 @@ TEST_CASE("TUI E2E: resize keeps the caret line visible in a long prompt") {
 
   // The whole multi-line prompt is still submitted as one prompt.
   CHECK(process->Write("\r"));
-  CHECK(process->WaitFor("assistant> ", 5000));
+  CHECK(process->WaitFor("Hello from the pike mock adapter.", 5000));
   CHECK(process->WaitFor("ready", 5000));
 
   CHECK(process->Write("\x03\x04"));
   CHECK(process->WaitExit(5000));
   CHECK(process->exit_code() == 0);
-  // Exit transcript includes the entire multi-line prompt starting with `you>`.
+  // Exit transcript includes the entire multi-line prompt wrapped in OSC 133.
   const std::size_t exit_alt = process->output().find("\x1b[?1049l");
   REQUIRE(exit_alt != std::string::npos);
-  CHECK(process->output().find("you> ", exit_alt) != std::string::npos);
+  CHECK(process->output().find("line-1", exit_alt) != std::string::npos);
+  CHECK(process->output().find("tail-marker", exit_alt) != std::string::npos);
+  CHECK(process->output().find("\x1b]133;A\x07", exit_alt) !=
+        std::string::npos);
+  CHECK(process->output().find("you> ", exit_alt) == std::string::npos);
 }
 
 TEST_CASE(
@@ -734,7 +740,7 @@ TEST_CASE("TUI E2E: Alt+Up restores queued prompts into the editor") {
 
   // Interrupt the running sleep tool and exit cleanly.
   CHECK(process->Write("\x1b"));
-  CHECK(process->WaitFor("aborted> ", 5000));
+  CHECK(process->WaitFor("prompt run interrupted", 5000));
   CHECK(process->Write("\x15\x04"));
   CHECK(process->WaitExit(5000));
   CHECK(process->exit_code() == 0);
