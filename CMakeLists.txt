@@ -122,8 +122,9 @@ target_include_directories(pike_ai
 target_link_libraries(pike_ai
   PUBLIC
     pike_support
-    glaze::glaze
     pike_compile_options
+  PRIVATE
+    glaze::glaze
 )
 
 # ---- Tools Layer (pike_tools): five-stage Tool Pipeline, built-in tools ----
@@ -160,6 +161,7 @@ target_link_libraries(pike_tools
     pike_support
     pike_compile_options
   PRIVATE
+    glaze::glaze
     qjs
 )
 
@@ -195,6 +197,8 @@ target_link_libraries(pike_session
     pike_tools
     absl::inlined_vector
     pike_compile_options
+  PRIVATE
+    glaze::glaze
 )
 
 # ---- Shared Frontend Runtime (pike_frontend_runtime) ----
@@ -234,6 +238,8 @@ target_link_libraries(pike_frontend_cli
     pike_session
     pike_support
     pike_compile_options
+  PRIVATE
+    glaze::glaze
 )
 target_compile_definitions(pike_frontend_cli
   PRIVATE
@@ -380,6 +386,7 @@ target_link_libraries(pike_tests
     pike_ai
     pike_tools
     pike_session
+    glaze::glaze
     doctest::doctest
     pike_compile_options
     ${PIKE_UTIL_LIBRARY}
