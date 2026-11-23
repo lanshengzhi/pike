@@ -585,7 +585,7 @@ TEST_CASE(
   KeybindingsManager kb;
   TerminalInputParser parser;
 
-  CHECK(kb.Definitions().size() == 86);
+  CHECK(kb.Definitions().size() == 90);
 
   CHECK(kb.KeysFor("tui.editor.cursorWordLeft") ==
         std::vector<std::string>{"alt+left", "ctrl+left", "alt+b"});
@@ -753,7 +753,7 @@ TEST_CASE(
   KeybindingsManager kb;
   TerminalInputParser parser;
 
-  CHECK(kb.Definitions().size() == 86);
+  CHECK(kb.Definitions().size() == 90);
   CHECK(kb.KeysFor("app.clipboard.pasteImage") ==
         std::vector<std::string>{"ctrl+v"});
 
@@ -793,7 +793,7 @@ TEST_CASE(
   KeybindingsManager kb;
   TerminalInputParser parser;
 
-  CHECK(kb.Definitions().size() == 86);
+  CHECK(kb.Definitions().size() == 90);
 
   // 1. Default bindings match pi v1.6.0.
   CHECK(kb.KeysFor("app.tree.foldOrUp") ==
@@ -927,4 +927,53 @@ TEST_CASE(
   CHECK(kb.KeysFor("app.session.rename") ==
         std::vector<std::string>{"f2", "ctrl+r"});
   CHECK(kb.KeysFor("app.session.deleteNoninvasive").empty());
+}
+
+TEST_CASE(
+    "Keybindings: 4 promoted Slice 13 defaults, parsing, and JSON overrides") {
+  KeybindingsManager kb;
+  TerminalInputParser parser;
+
+  CHECK(kb.Definitions().size() == 90);
+  CHECK(kb.KeysFor("app.models.reorderUp") ==
+        std::vector<std::string>{"alt+up"});
+  CHECK(kb.KeysFor("app.models.reorderDown") ==
+        std::vector<std::string>{"alt+down"});
+  CHECK(kb.KeysFor("app.models.toggleProvider") ==
+        std::vector<std::string>{"ctrl+p"});
+  CHECK(kb.KeysFor("app.thinking.save") == std::vector<std::string>{"ctrl+s"});
+
+  const auto check_match = [&](std::string_view bytes,
+                               std::string_view action) {
+    const auto evs = parser.Feed(bytes);
+    REQUIRE(evs.size() == 1);
+    CHECK(kb.Matches(evs[0], action));
+  };
+  check_match("\x1b[1;3A", "app.models.reorderUp");
+  check_match("\x1b[1;3:1A", "app.models.reorderUp");
+  check_match("\x1b[1;3B", "app.models.reorderDown");
+  check_match("\x1b[1;3:1B", "app.models.reorderDown");
+  check_match("\x10", "app.models.toggleProvider");
+  check_match("\x1b[112;5u", "app.models.toggleProvider");
+  check_match("\x13", "app.thinking.save");
+  check_match("\x1b[115;5u", "app.thinking.save");
+
+  std::string err;
+  kb.LoadFromJsonString(
+      R"json({
+        "app.models.reorderUp": "alt+k",
+        "app.models.reorderDown": ["alt+j", "ctrl+down"],
+        "app.models.toggleProvider": "alt+p",
+        "app.thinking.save": []
+      })json",
+      &err);
+  CHECK(err.empty());
+  CHECK(kb.Warnings().empty());
+  CHECK(kb.KeysFor("app.models.reorderUp") ==
+        std::vector<std::string>{"alt+k"});
+  CHECK(kb.KeysFor("app.models.reorderDown") ==
+        std::vector<std::string>{"alt+j", "ctrl+down"});
+  CHECK(kb.KeysFor("app.models.toggleProvider") ==
+        std::vector<std::string>{"alt+p"});
+  CHECK(kb.KeysFor("app.thinking.save").empty());
 }

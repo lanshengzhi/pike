@@ -137,6 +137,10 @@ struct OscColorReply {
 // Maps sRGB to the closest xterm 256-color palette index (16..255).
 [[nodiscard]] std::uint8_t RgbToAnsi256(RgbColor rgb);
 
+// Detects terminal appearance from background (and optional foreground) RGB.
+[[nodiscard]] ThemeAppearance DetectTerminalAppearance(
+    RgbColor bg, std::optional<RgbColor> fg = std::nullopt);
+
 class Theme {
  public:
   Theme();
@@ -160,7 +164,8 @@ class Theme {
       std::string_view selector,
       const std::vector<pike::session::ReadTheme>& available_themes,
       const TerminalColors& terminal_colors, bool true_color,
-      std::string* diagnostic_out = nullptr);
+      std::string* diagnostic_out = nullptr,
+      std::optional<ThemeAppearance> appearance_hint = std::nullopt);
 
   [[nodiscard]] const std::string& name() const noexcept { return name_; }
   [[nodiscard]] ThemeAppearance appearance() const noexcept {

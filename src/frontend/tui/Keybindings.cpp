@@ -39,7 +39,7 @@ struct KeybindingSpec {
 
 // Supported pi v1.6.0 keybinding actions. Mechanically checked against
 // `spec/pi/parity/keybindings.parity.json` by `scripts/check_pi_parity.py`.
-constexpr std::array<KeybindingSpec, 86> kSupportedKeybindings = {{
+constexpr std::array<KeybindingSpec, 90> kSupportedKeybindings = {{
     // Editor
     {.id = "tui.editor.cursorUp",
      .description = "Move cursor up",
@@ -201,6 +201,9 @@ constexpr std::array<KeybindingSpec, 86> kSupportedKeybindings = {{
     {.id = "app.thinking.cycle",
      .description = "Cycle thinking level",
      .default_keys = {"shift+tab", "", ""}},
+    {.id = "app.thinking.save",
+     .description = "Save thinking level",
+     .default_keys = {"ctrl+s", "", ""}},
     {.id = "app.model.cycleForward",
      .description = "Cycle to next model",
      .default_keys = {"ctrl+p", "", ""}},
@@ -295,7 +298,7 @@ constexpr std::array<KeybindingSpec, 86> kSupportedKeybindings = {{
      .description = "Tree filter: cycle backward",
      .default_keys = {"shift+ctrl+o", "", ""}},
     {.id = "app.models.save",
-     .description = "Save scoped models",
+     .description = "Save model selection",
      .default_keys = {"ctrl+s", "", ""}},
     {.id = "app.models.enableAll",
      .description = "Enable all scoped models",
@@ -303,6 +306,15 @@ constexpr std::array<KeybindingSpec, 86> kSupportedKeybindings = {{
     {.id = "app.models.clearAll",
      .description = "Clear all scoped models",
      .default_keys = {"ctrl+x", "", ""}},
+    {.id = "app.models.toggleProvider",
+     .description = "Toggle all models for provider",
+     .default_keys = {"ctrl+p", "", ""}},
+    {.id = "app.models.reorderUp",
+     .description = "Move model up in order",
+     .default_keys = {"alt+up", "", ""}},
+    {.id = "app.models.reorderDown",
+     .description = "Move model down in order",
+     .default_keys = {"alt+down", "", ""}},
 }};
 
 // Upstream pi v1.6.0 keybinding keys intentionally excluded from Pike
@@ -310,16 +322,10 @@ constexpr std::array<KeybindingSpec, 86> kSupportedKeybindings = {{
 // `spec/pi/parity/keybindings.parity.json`.
 constexpr std::array<std::string_view, 0> kExcludedPiKeybindings = {};
 
-// Valid upstream pi v1.6.0 keybinding actions deferred to Phase 7 (#28).
-// Silently ignored on load so shared pi keybindings.json files interoperate
-// without false warnings. Mechanically verified against
-// `spec/pi/parity/keybindings.parity.json`.
-constexpr std::array<std::string_view, 4> kDeferredPiKeybindings = {
-    "app.models.reorderDown",
-    "app.models.reorderUp",
-    "app.models.toggleProvider",
-    "app.thinking.save",
-};
+// Valid upstream pi v1.6.0 keybinding actions deferred to future work.
+// All upstream pi v1.6.0 keybinding actions are supported. Mechanically
+// verified against `spec/pi/parity/keybindings.parity.json`.
+constexpr std::array<std::string_view, 0> kDeferredPiKeybindings = {};
 
 [[nodiscard]] bool IsSupportedKeybinding(std::string_view key) noexcept {
   return std::any_of(

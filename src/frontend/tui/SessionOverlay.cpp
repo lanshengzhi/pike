@@ -1171,13 +1171,13 @@ std::string RenderSessionRowLine(const SessionRow& row,
                                  const Theme& theme, int inner_w,
                                  std::int64_t now_ms, bool sel) {
   if (row.is_new_session) {
-    const std::string cursor = sel ? "› " : "  ";
-    const std::string fitted =
-        PadToWidth(TruncateToWidth(cursor + "+ new session", inner_w), inner_w);
-    return theme.Fg(ThemeToken::kBorderAccent, "│ ") +
-           (sel ? theme.Bg(ThemeToken::kSelectedBg, theme.Inverse(fitted))
-                : theme.Fg(ThemeToken::kAccent, fitted)) +
-           theme.Fg(ThemeToken::kBorderAccent, " │");
+    const std::string cursor =
+        sel ? theme.Fg(ThemeToken::kAccent, "› ") : std::string{"  "};
+    const std::string label =
+        sel ? theme.Bold(theme.Fg(ThemeToken::kAccent, "+ new session"))
+            : theme.Fg(ThemeToken::kAccent, "+ new session");
+    return sel ? StyleModalSelectedRow(cursor + label, theme, inner_w)
+               : WrapModalRow(cursor + label, theme, inner_w);
   }
 
   const pike::session::SessionSummary& summary =
@@ -1237,11 +1237,8 @@ std::string RenderSessionRowLine(const SessionRow& row,
   const std::string content = cursor + theme.Dim(tree_prefix) + styled_msg +
                               std::string(static_cast<std::size_t>(gap), ' ') +
                               styled_right;
-  const std::string fitted =
-      PadToWidth(TruncateToWidth(content, inner_w), inner_w);
-  return theme.Fg(ThemeToken::kBorderAccent, "│ ") +
-         (sel ? theme.Bg(ThemeToken::kSelectedBg, fitted) : fitted) +
-         theme.Fg(ThemeToken::kBorderAccent, " │");
+  return sel ? StyleModalSelectedRow(content, theme, inner_w)
+             : WrapModalRow(content, theme, inner_w);
 }
 
 void HandleSessionRenameKey(SessionOverlayState& session,

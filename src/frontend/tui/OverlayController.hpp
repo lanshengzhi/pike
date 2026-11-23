@@ -5,12 +5,14 @@
 #include "Keybindings.hpp"
 #include "TerminalInput.hpp"
 #include "Theme.hpp"
+#include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -87,14 +89,144 @@ struct BranchSwitchRequest {
 
 [[nodiscard]] std::vector<TreeNode> BuildTreeNodes(
     const pike::session::ReadModelBase& base);
+[[nodiscard]] std::string ApplySelectedBg(std::string_view fitted,
+                                          const Theme& theme);
 [[nodiscard]] std::string WrapModalRow(std::string_view content,
                                        const Theme& theme, int inner_w);
+[[nodiscard]] std::string StyleModalSelectedRow(std::string_view content,
+                                                const Theme& theme,
+                                                int inner_w);
+[[nodiscard]] std::string FormatOverlayKeyLabel(
+    const KeybindingsManager* keybindings, std::string_view action_id,
+    std::string_view fallback);
+inline constexpr int kDefaultOverlayPageStep = 10;
+
+[[nodiscard]] std::string ToLowerAscii(std::string_view text);
+[[nodiscard]] std::string_view TrimAsciiView(std::string_view text);
+[[nodiscard]] std::size_t StepOverlayIndex(std::size_t current,
+                                           std::size_t count, int delta);
+[[nodiscard]] std::size_t PageOverlayIndex(std::size_t current,
+                                           std::size_t count, int direction,
+                                           int step = kDefaultOverlayPageStep);
+[[nodiscard]] bool HandleOverlayListNavKey(
+    const InputEvent& event, const KeybindingsManager& keybindings,
+    std::size_t& index, std::size_t count);
+[[nodiscard]] bool ApplyOverlayFilterKey(const InputEvent& event,
+                                         std::string& filter);
+void AppendOverlayFilterRow(std::vector<std::string>& lines,
+                            std::string_view query, const Theme& theme,
+                            int inner_w, std::string_view placeholder);
+void AppendOverlayScrollIndicator(std::vector<std::string>& lines,
+                                  std::size_t selected, int start, int end,
+                                  int count, const Theme& theme, int inner_w);
+[[nodiscard]] std::pair<int, int> ComputeOverlayWindow(int count,
+                                                       std::size_t selected,
+                                                       int visible_rows);
+[[nodiscard]] std::string MakeFullModelId(std::string_view provider,
+                                          std::string_view id);
+[[nodiscard]] bool ModelsMatch(const pike::ai::ModelInfo& m,
+                               std::string_view provider, std::string_view id);
+void SortModelsByPriority(std::vector<pike::ai::ModelInfo>& models,
+                          std::string_view current_provider,
+                          std::string_view current_id,
+                          std::string_view default_provider,
+                          std::string_view default_id);
+[[nodiscard]] std::string_view ThinkingLevelDescription(
+    pike::ai::ThinkingLevel level) noexcept;
 
 struct SelectorItem {
   std::string label{};
   std::string value{};
   std::string detail{};
   bool checked{false};
+};
+
+struct SettingsItemSpec {
+  std::string key{};
+  std::string label{};
+  std::string value{};
+  std::string description{};
+  bool has_submenu{false};
+};
+
+enum class SettingsSubmenuKind : std::uint8_t {
+  kNone = 0,
+  kThemeSingle,
+  kThemeAutomatic,
+  kThemeAutoLightPick,
+  kThemeAutoDarkPick,
+  kModelThinkingModel,
+  kModelThinkingLevel,
+};
+
+struct SettingsOverlayState {
+  std::vector<SettingsItemSpec> items{};
+  std::vector<std::string> available_themes{};
+  std::vector<pike::ai::ModelInfo> available_models{};
+  std::string current_provider{};
+  std::string current_model_id{};
+  std::string default_provider{};
+  std::string default_model_id{};
+  std::string global_default_thinking{"off"};
+  std::map<std::string, std::string> model_thinking_levels{};
+  ThemeAppearance terminal_appearance{ThemeAppearance::kDark};
+
+  SettingsSubmenuKind submenu{SettingsSubmenuKind::kNone};
+  std::size_t submenu_index{0};
+  std::string submenu_filter{};
+  std::string original_theme{"system"};
+  std::string single_theme{"system"};
+  std::string light_theme{"system"};
+  std::string dark_theme{"system"};
+  std::string selected_model_provider{};
+  std::string selected_model_id{};
+  std::vector<pike::ai::ThinkingLevel> selected_model_levels{};
+  std::size_t saved_main_index{0};
+};
+
+struct ModelOverlayState {
+  std::vector<pike::ai::ModelInfo> all_models{};
+  std::vector<pike::ai::ModelInfo> scoped_models{};
+  std::string current_provider{};
+  std::string current_model_id{};
+  std::string default_provider{};
+  std::string default_model_id{};
+  bool scope_scoped{false};
+  std::string refresh_status{};
+  bool refresh_success{false};
+  std::string error_message{};
+  std::vector<std::size_t> visible_indices{};
+};
+
+struct ScopedModelRow {
+  std::string full_id{};
+  pike::ai::ModelInfo model{};
+  bool available{true};
+  bool enabled{true};
+};
+
+struct ScopedModelsOverlayState {
+  std::vector<pike::ai::ModelInfo> all_models{};
+  std::vector<std::string> all_ids{};
+  std::optional<std::vector<std::string>> enabled_ids{};
+  bool is_dirty{false};
+  std::string refresh_status{};
+  bool refresh_success{false};
+  bool refresh_warning{false};
+  std::vector<ScopedModelRow> items{};
+};
+
+struct ThinkingOverlayState {
+  std::vector<pike::ai::ThinkingLevel> levels{};
+  std::string current_level{"off"};
+  std::optional<std::string> default_level{};
+  std::vector<std::size_t> visible_indices{};
+};
+
+struct McpOverlayState {
+  std::vector<pike::session::ReadMcpServer> servers{};
+  std::vector<std::size_t> visible_indices{};
+  bool search_active{false};
 };
 
 enum class SessionSortMode : std::uint8_t {
@@ -138,10 +270,19 @@ class OverlayHost {
   virtual ~OverlayHost() = default;
 
   virtual void OnSelectModel(const std::string& model) = 0;
+  virtual void OnSelectDefaultModel(const std::string& provider,
+                                    const std::string& model_id) = 0;
   virtual void OnSelectThinking(pike::ai::ThinkingLevel level) = 0;
-  virtual void OnApplyScopedModels(const std::vector<SelectorItem>& items,
-                                   bool persist) = 0;
+  virtual void OnSaveDefaultThinking(pike::ai::ThinkingLevel level) = 0;
+  virtual void OnApplyScopedModels(
+      const std::optional<std::vector<std::string>>& enabled_model_ids,
+      bool persist) = 0;
   virtual void OnCycleSetting(const std::string& key) = 0;
+  virtual void OnPreviewTheme(const std::string& theme_selector) = 0;
+  virtual void OnApplyTheme(const std::string& theme_selector) = 0;
+  virtual void OnSetModelThinkingLevel(
+      const std::string& provider, const std::string& model_id,
+      const std::optional<pike::ai::ThinkingLevel>& level) = 0;
   virtual void OnSwitchBranch(const BranchSwitchRequest& request) = 0;
   virtual void OnSetEntryLabel(const std::string& target_id,
                                const std::optional<std::string>& label) = 0;
@@ -234,6 +375,52 @@ class OverlayController {
   [[nodiscard]] std::size_t SelectorIndex() const noexcept {
     return selector_index_;
   }
+  [[nodiscard]] bool IsSettingsSubmenuOpen() const noexcept {
+    return kind_ == OverlayKind::kSettings &&
+           settings_.submenu != SettingsSubmenuKind::kNone;
+  }
+  [[nodiscard]] SettingsSubmenuKind SettingsSubmenu() const noexcept {
+    return settings_.submenu;
+  }
+  [[nodiscard]] std::size_t SettingsSubmenuIndex() const noexcept {
+    return settings_.submenu_index;
+  }
+  [[nodiscard]] std::string_view SettingsSubmenuFilter() const noexcept {
+    return settings_.submenu_filter;
+  }
+  [[nodiscard]] const SettingsOverlayState& SettingsState() const noexcept {
+    return settings_;
+  }
+  [[nodiscard]] const ModelOverlayState& ModelState() const noexcept {
+    return model_;
+  }
+  [[nodiscard]] bool ModelScopeIsScoped() const noexcept {
+    return model_.scope_scoped;
+  }
+  [[nodiscard]] const ScopedModelsOverlayState& ScopedModelsState()
+      const noexcept {
+    return scoped_models_;
+  }
+  [[nodiscard]] bool ScopedModelsDirty() const noexcept {
+    return scoped_models_.is_dirty;
+  }
+  [[nodiscard]] const std::optional<std::vector<std::string>>&
+  ScopedModelsEnabledIds() const noexcept {
+    return scoped_models_.enabled_ids;
+  }
+  [[nodiscard]] const std::vector<ScopedModelRow>& ScopedModelRows()
+      const noexcept {
+    return scoped_models_.items;
+  }
+  [[nodiscard]] const ThinkingOverlayState& ThinkingState() const noexcept {
+    return thinking_;
+  }
+  [[nodiscard]] const McpOverlayState& McpState() const noexcept {
+    return mcp_;
+  }
+  [[nodiscard]] bool McpSearchActive() const noexcept {
+    return mcp_.search_active;
+  }
   void SetAutocompleteMaxVisible(int max_visible) noexcept {
     autocomplete_max_visible_ = std::max(1, max_visible);
   }
@@ -254,6 +441,23 @@ class OverlayController {
   void OpenSelector(OverlayKind kind, std::vector<SelectorItem> items,
                     std::size_t initial_index = 0,
                     bool session_all_dirs = false);
+  void OpenSettingsOverlay(SettingsOverlayState state);
+  void RefreshSettingsOverlay(
+      std::vector<SettingsItemSpec> items,
+      std::map<std::string, std::string> model_thinking_levels,
+      std::string global_default_thinking);
+  void OpenModelOverlay(ModelOverlayState state);
+  void RefreshModelOverlay(std::vector<pike::ai::ModelInfo> all_models,
+                           std::vector<pike::ai::ModelInfo> scoped_models,
+                           std::string refresh_status, bool refresh_success,
+                           std::string error_message);
+  void OpenScopedModelsOverlay(ScopedModelsOverlayState state);
+  void RefreshScopedModelsOverlay(std::vector<pike::ai::ModelInfo> all_models,
+                                  std::string refresh_status,
+                                  bool refresh_success, bool refresh_warning);
+  void OpenThinkingOverlay(ThinkingOverlayState state);
+  void OpenMcpOverlay(std::vector<pike::session::ReadMcpServer> servers);
+  void RefreshMcpOverlay(std::vector<pike::session::ReadMcpServer> servers);
   void OpenTreeOverlay(
       std::vector<TreeNode> nodes, std::string active_leaf_id,
       TreeFilterMode initial_filter_mode = TreeFilterMode::kDefault,
@@ -273,7 +477,8 @@ class OverlayController {
 
   [[nodiscard]] std::optional<OverlaySpec> BuildModalOverlay(
       const pike::session::ReadModelBase& base, const Theme& theme,
-      int screen_width, int screen_height);
+      int screen_width, int screen_height,
+      const KeybindingsManager* keybindings = nullptr);
 
   void AppendCompletionDock(std::vector<std::string>& dock, const Theme& theme,
                             int width, int rows, int visible_lines) const;
@@ -314,14 +519,53 @@ class OverlayController {
   void HandleTreeLabelKey(const InputEvent& event,
                           const KeybindingsManager& keybindings,
                           OverlayHost& host);
-  bool HandleScopedModelsKey(const InputEvent& event,
-                             const KeybindingsManager& keybindings,
-                             const std::vector<std::size_t>& visible,
-                             OverlayHost& host);
-  bool HandleMcpKey(const InputEvent& event,
-                    const pike::session::ReadModelBase& base,
-                    const std::vector<std::size_t>& visible, OverlayHost& host);
   void ConfirmSelection(const SelectorItem& selected, OverlayHost& host);
+
+  // ---- Rich selector overlays (SelectorOverlays.cpp) ---------------------
+  void ResetSelectorOverlayStates();
+  [[nodiscard]] std::string BuildSettingsTitle() const;
+  [[nodiscard]] std::string BuildSettingsFooter(
+      const KeybindingsManager* keybindings) const;
+  void AppendSettingsOverlayBody(std::vector<std::string>& lines,
+                                 const Theme& theme, int inner_w, int max_h);
+  void HandleSettingsKey(const InputEvent& event,
+                         const KeybindingsManager& keybindings,
+                         OverlayHost& host);
+
+  [[nodiscard]] std::string BuildModelTitle() const;
+  [[nodiscard]] std::string BuildModelFooter(
+      const KeybindingsManager* keybindings) const;
+  void AppendModelOverlayBody(std::vector<std::string>& lines,
+                              const Theme& theme, int inner_w, int max_h,
+                              const KeybindingsManager* keybindings);
+  void HandleModelKey(const InputEvent& event,
+                      const KeybindingsManager& keybindings, OverlayHost& host);
+
+  [[nodiscard]] std::string BuildScopedModelsFooter(
+      const KeybindingsManager* keybindings, const Theme& theme,
+      int inner_w) const;
+  void AppendScopedModelsOverlayBody(std::vector<std::string>& lines,
+                                     const Theme& theme, int inner_w, int max_h,
+                                     const KeybindingsManager* keybindings);
+  void HandleScopedModelsOverlayKey(const InputEvent& event,
+                                    const KeybindingsManager& keybindings,
+                                    OverlayHost& host);
+
+  [[nodiscard]] std::string BuildThinkingFooter(
+      const KeybindingsManager* keybindings) const;
+  void AppendThinkingOverlayBody(std::vector<std::string>& lines,
+                                 const Theme& theme, int inner_w, int max_h,
+                                 const KeybindingsManager* keybindings);
+  void HandleThinkingKey(const InputEvent& event,
+                         const KeybindingsManager& keybindings,
+                         OverlayHost& host);
+
+  void AppendMcpOverlayBody(std::vector<std::string>& lines, const Theme& theme,
+                            int inner_w, int max_h);
+  void HandleMcpOverlayKey(const InputEvent& event,
+                           const KeybindingsManager& keybindings,
+                           const pike::session::ReadModelBase& base,
+                           OverlayHost& host);
 
   // Implemented in src/frontend/tui/TreeOverlay.cpp.
   void ResetTreeState();
@@ -422,6 +666,11 @@ class OverlayController {
 
   OverlayKind kind_{OverlayKind::kNone};
   TreeState tree_{};
+  SettingsOverlayState settings_{};
+  ModelOverlayState model_{};
+  ScopedModelsOverlayState scoped_models_{};
+  ThinkingOverlayState thinking_{};
+  McpOverlayState mcp_{};
   std::vector<SelectorItem> selector_items_{};
   std::size_t selector_index_{0};
   std::string filter_{};

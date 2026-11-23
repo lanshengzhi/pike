@@ -678,7 +678,7 @@ void TuiController::Render() {
         keybindings_, "app.interrupt", "esc", /*capitalize=*/false);
   }
 
-  const pike::config::Settings& s = base_.resources.settings;
+  const pike::config::Settings& s = EffectiveSettings();
   const TranscriptRenderOptions t_opts{
       .expand_tools = expand_tools_,
       .hide_thinking = hide_thinking_,
@@ -693,7 +693,8 @@ void TuiController::Render() {
   FrameInput frame;
   frame.theme = &theme_;
   BuildDock(frame.dock_lines, frame.dock_cursor, content_w, rows);
-  frame.overlay = overlays_.BuildModalOverlay(base_, theme_, content_w, rows);
+  frame.overlay = overlays_.BuildModalOverlay(base_, theme_, content_w, rows,
+                                              &keybindings_);
 
   renderer_.RenderFrame(
       std::move(frame),
@@ -811,7 +812,7 @@ int TuiController::AppendEditorDock(std::vector<std::string>& dock,
 void TuiController::BuildDock(std::vector<std::string>& dock,
                               CursorPosition& cursor_out, int width, int rows) {
   const int requested_pad =
-      static_cast<int>(base_.resources.settings.editor_padding_x);
+      static_cast<int>(EffectiveSettings().editor_padding_x);
   const int padding_x =
       std::clamp(requested_pad, 0, std::max(0, (width - 1) / 2));
   const int content_width = std::max(1, width - padding_x * 2);
