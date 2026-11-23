@@ -48,10 +48,14 @@ struct InterruptRun {};
 
 // Re-points the active cursor at an earlier record (or empty to reset to root
 // for `/tree` navigation); the next append branches from there. When `summary`
-// is non-empty, commits a BranchSummaryRecord from the abandoned leaf.
+// is non-empty, commits a BranchSummaryRecord from the abandoned leaf. When
+// `generate_summary` is true and `summary` is empty, summarizes the abandoned
+// branch through the active summarizer / Provider Adapter before switching.
 struct SwitchBranch {
   std::string record_id{};
   std::string summary{};
+  bool generate_summary{false};
+  std::string summary_instructions{};
 };
 
 // Executes a user shell command and records it as a UserBashRecord.

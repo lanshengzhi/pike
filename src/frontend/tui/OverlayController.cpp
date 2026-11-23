@@ -13,6 +13,15 @@
 #include <vector>
 
 namespace pike::tui::detail {
+
+std::string WrapModalRow(std::string_view content, const Theme& theme,
+                         int inner_w) {
+  const std::string fitted =
+      PadToWidth(TruncateToWidth(content, inner_w), inner_w);
+  return theme.Fg(ThemeToken::kBorderAccent, "│ ") + fitted +
+         theme.Fg(ThemeToken::kBorderAccent, " │");
+}
+
 namespace {
 
 std::string ToLowerAscii(std::string_view text) {
@@ -23,14 +32,6 @@ std::string ToLowerAscii(std::string_view text) {
         static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
   }
   return out;
-}
-
-std::string WrapModalRow(std::string_view content, const Theme& theme,
-                         int inner_w) {
-  const std::string fitted =
-      PadToWidth(TruncateToWidth(content, inner_w), inner_w);
-  return theme.Fg(ThemeToken::kBorderAccent, "│ ") + fitted +
-         theme.Fg(ThemeToken::kBorderAccent, " │");
 }
 
 struct TrustOverlayMeta {
@@ -169,6 +170,7 @@ std::string FormatTrustOverlayHint(const Theme& theme) {
 
 void OverlayController::Close() {
   kind_ = OverlayKind::kNone;
+  ResetTreeState();
   selector_items_.clear();
   selector_index_ = 0;
   filter_.clear();
@@ -247,7 +249,7 @@ std::pair<std::string, std::string> OverlayController::OverlayHeaderMeta(
                                 : "Select session",
               "Tab scope, Ctrl+D delete, type filter, Enter, Esc"};
     case OverlayKind::kTree:
-      return {"Session tree", "up/down, Enter switch, Shift+L label, Esc"};
+      return TreeOverlayHeaderMeta();
     case OverlayKind::kTreeLabelInput:
       return {"Edit bookmark label", "Enter save (empty clears), Esc cancel"};
     case OverlayKind::kFork:
@@ -348,7 +350,8 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
   std::vector<std::string> lines;
   lines.push_back(border_line("┌", "┐"));
   lines.push_back(wrap_row(theme.Bold(theme.Fg(ThemeToken::kAccent, title))));
-  if (!filter_.empty() || kind_ == OverlayKind::kTreeLabelInput) {
+  if (kind_ != OverlayKind::kTree &&
+      (!filter_.empty() || kind_ == OverlayKind::kTreeLabelInput)) {
     const std::string prefix =
         kind_ == OverlayKind::kTreeLabelInput ? "label: " : "filter: ";
     lines.push_back(
@@ -357,6 +360,8 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
 
   if (kind_ == OverlayKind::kTreeLabelInput) {
     lines.push_back(wrap_row(theme.Dim("Target: " + label_target_id_)));
+  } else if (kind_ == OverlayKind::kTree) {
+    AppendTreeOverlayBody(lines, base, theme, inner_w, max_h);
   } else if (kind_ == OverlayKind::kTrust) {
     AppendTrustOverlayBody(lines, base, selector_items_, selector_index_, theme,
                            inner_w, max_h);
@@ -645,10 +650,6 @@ void OverlayController::ConfirmSelection(const SelectorItem& selected,
     case OverlayKind::kSettings:
       host.OnCycleSetting(selected.value);
       return;
-    case OverlayKind::kTree:
-      Close();
-      host.OnSwitchBranch(selected.value);
-      return;
     case OverlayKind::kFork:
       Close();
       host.OnForkSession(selected.value);
@@ -666,6 +667,7 @@ void OverlayController::ConfirmSelection(const SelectorItem& selected,
       host.OnSessionSelected(selected.value);
       return;
     case OverlayKind::kNone:
+    case OverlayKind::kTree:
     case OverlayKind::kScopedModels:
     case OverlayKind::kTreeLabelInput:
     case OverlayKind::kHotkeys:
@@ -690,6 +692,10 @@ bool OverlayController::HandleKey(const InputEvent& event,
   }
   if (kind_ == OverlayKind::kTreeLabelInput) {
     HandleTreeLabelKey(event, keybindings, host);
+    return true;
+  }
+  if (kind_ == OverlayKind::kTree) {
+    HandleTreeKey(event, keybindings, base, host);
     return true;
   }
   if (keybindings.Matches(event, "tui.select.cancel")) {
@@ -722,17 +728,6 @@ bool OverlayController::HandleKey(const InputEvent& event,
   }
   if (kind_ == OverlayKind::kScopedModels &&
       HandleScopedModelsKey(event, keybindings, visible, host)) {
-    return true;
-  }
-  if (kind_ == OverlayKind::kTree &&
-      keybindings.Matches(event, "app.tree.editLabel")) {
-    if (!visible.empty() &&
-        !selector_items_[visible[selector_index_]].value.empty()) {
-      label_target_id_ = selector_items_[visible[selector_index_]].value;
-      filter_.clear();
-      kind_ = OverlayKind::kTreeLabelInput;
-      host.OnRequestRender();
-    }
     return true;
   }
   if (kind_ == OverlayKind::kMcp && HandleMcpKey(event, base, visible, host)) {

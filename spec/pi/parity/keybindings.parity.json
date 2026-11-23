@@ -34,6 +34,16 @@
     "app.thinking.toggle": {},
     "app.tools.expand": {},
     "app.tree.editLabel": {},
+    "app.tree.filter.all": {},
+    "app.tree.filter.cycleBackward": {},
+    "app.tree.filter.cycleForward": {},
+    "app.tree.filter.default": {},
+    "app.tree.filter.labeledOnly": {},
+    "app.tree.filter.noTools": {},
+    "app.tree.filter.userOnly": {},
+    "app.tree.foldOrUp": {},
+    "app.tree.toggleLabelTimestamp": {},
+    "app.tree.unfoldOrDown": {},
     "tui.altScreen.bottom": {},
     "tui.altScreen.halfPageDown": {},
     "tui.altScreen.halfPageUp": {},
@@ -119,46 +129,6 @@
     "app.thinking.save": {
       "issue": "#28",
       "reason": "Persisting per-model thinking level via hotkey is planned for Phase 7 TUI parity."
-    },
-    "app.tree.filter.all": {
-      "issue": "#28",
-      "reason": "Tree filter shortcut (all entries) in /tree is planned for Phase 7 TUI parity."
-    },
-    "app.tree.filter.cycleBackward": {
-      "issue": "#28",
-      "reason": "Tree filter cycle-backward shortcut in /tree is planned for Phase 7 TUI parity."
-    },
-    "app.tree.filter.cycleForward": {
-      "issue": "#28",
-      "reason": "Tree filter cycle-forward shortcut in /tree is planned for Phase 7 TUI parity."
-    },
-    "app.tree.filter.default": {
-      "issue": "#28",
-      "reason": "Tree filter shortcut (default view) in /tree is planned for Phase 7 TUI parity."
-    },
-    "app.tree.filter.labeledOnly": {
-      "issue": "#28",
-      "reason": "Tree filter shortcut (labeled entries only) in /tree is planned for Phase 7 TUI parity."
-    },
-    "app.tree.filter.noTools": {
-      "issue": "#28",
-      "reason": "Tree filter shortcut (hide tool results) in /tree is planned for Phase 7 TUI parity."
-    },
-    "app.tree.filter.userOnly": {
-      "issue": "#28",
-      "reason": "Tree filter shortcut (user messages only) in /tree is planned for Phase 7 TUI parity."
-    },
-    "app.tree.foldOrUp": {
-      "issue": "#28",
-      "reason": "Tree branch folding shortcut in /tree is planned for Phase 7 TUI parity."
-    },
-    "app.tree.toggleLabelTimestamp": {
-      "issue": "#28",
-      "reason": "Tree label timestamp toggle in /tree is planned for Phase 7 TUI parity."
-    },
-    "app.tree.unfoldOrDown": {
-      "issue": "#28",
-      "reason": "Tree branch unfolding shortcut in /tree is planned for Phase 7 TUI parity."
     }
   }
 }

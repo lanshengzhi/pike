@@ -39,7 +39,7 @@ struct KeybindingSpec {
 
 // Supported pi v1.6.0 keybinding actions. Mechanically checked against
 // `spec/pi/parity/keybindings.parity.json` by `scripts/check_pi_parity.py`.
-constexpr std::array<KeybindingSpec, 71> kSupportedKeybindings = {{
+constexpr std::array<KeybindingSpec, 81> kSupportedKeybindings = {{
     // Editor
     {.id = "tui.editor.cursorUp",
      .description = "Move cursor up",
@@ -246,9 +246,39 @@ constexpr std::array<KeybindingSpec, 71> kSupportedKeybindings = {{
     {.id = "app.session.delete",
      .description = "Delete session in /resume",
      .default_keys = {"ctrl+d", "", ""}},
+    {.id = "app.tree.foldOrUp",
+     .description = "Fold tree branch or move up",
+     .default_keys = {"ctrl+left", "alt+left", ""}},
+    {.id = "app.tree.unfoldOrDown",
+     .description = "Unfold tree branch or move down",
+     .default_keys = {"ctrl+right", "alt+right", ""}},
     {.id = "app.tree.editLabel",
      .description = "Edit bookmark label in /tree",
      .default_keys = {"shift+l", "", ""}},
+    {.id = "app.tree.toggleLabelTimestamp",
+     .description = "Toggle tree label timestamps",
+     .default_keys = {"shift+t", "", ""}},
+    {.id = "app.tree.filter.default",
+     .description = "Tree filter: default view",
+     .default_keys = {"ctrl+d", "", ""}},
+    {.id = "app.tree.filter.noTools",
+     .description = "Tree filter: hide tool results",
+     .default_keys = {"ctrl+t", "", ""}},
+    {.id = "app.tree.filter.userOnly",
+     .description = "Tree filter: user messages only",
+     .default_keys = {"ctrl+u", "", ""}},
+    {.id = "app.tree.filter.labeledOnly",
+     .description = "Tree filter: labeled entries only",
+     .default_keys = {"ctrl+l", "", ""}},
+    {.id = "app.tree.filter.all",
+     .description = "Tree filter: show all entries",
+     .default_keys = {"ctrl+a", "", ""}},
+    {.id = "app.tree.filter.cycleForward",
+     .description = "Tree filter: cycle forward",
+     .default_keys = {"ctrl+o", "", ""}},
+    {.id = "app.tree.filter.cycleBackward",
+     .description = "Tree filter: cycle backward",
+     .default_keys = {"shift+ctrl+o", "", ""}},
     {.id = "app.models.save",
      .description = "Save scoped models",
      .default_keys = {"ctrl+s", "", ""}},
@@ -269,7 +299,7 @@ constexpr std::array<std::string_view, 0> kExcludedPiKeybindings = {};
 // Silently ignored on load so shared pi keybindings.json files interoperate
 // without false warnings. Mechanically verified against
 // `spec/pi/parity/keybindings.parity.json`.
-constexpr std::array<std::string_view, 19> kDeferredPiKeybindings = {
+constexpr std::array<std::string_view, 9> kDeferredPiKeybindings = {
     "app.models.reorderDown",
     "app.models.reorderUp",
     "app.models.toggleProvider",
@@ -279,16 +309,6 @@ constexpr std::array<std::string_view, 19> kDeferredPiKeybindings = {
     "app.session.togglePath",
     "app.session.toggleSort",
     "app.thinking.save",
-    "app.tree.filter.all",
-    "app.tree.filter.cycleBackward",
-    "app.tree.filter.cycleForward",
-    "app.tree.filter.default",
-    "app.tree.filter.labeledOnly",
-    "app.tree.filter.noTools",
-    "app.tree.filter.userOnly",
-    "app.tree.foldOrUp",
-    "app.tree.toggleLabelTimestamp",
-    "app.tree.unfoldOrDown",
 };
 
 [[nodiscard]] bool IsSupportedKeybinding(std::string_view key) noexcept {
