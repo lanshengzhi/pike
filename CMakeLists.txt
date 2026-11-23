@@ -112,12 +112,16 @@ add_library(pike_ai STATIC
   src/ai/SseParser.cpp
   src/ai/OpenAiStreamDecoder.cpp
   src/ai/MockAdapter.cpp
+  src/ai/MagpieCatalog.cpp
+  src/ai/MagpieRequestEncoding.cpp
   src/ai/MagpieGateway.cpp
   src/ai/ModelResolver.cpp
 )
 target_include_directories(pike_ai
   PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ai
 )
 target_link_libraries(pike_ai
   PUBLIC
