@@ -137,6 +137,8 @@ add_library(pike_tools STATIC
   src/tools/BuiltinFileTools.cpp
   src/tools/ToolSearchRanker.cpp
   src/tools/BuiltinSearchTools.cpp
+  src/tools/CodemodeJsMarshalling.cpp
+  src/tools/CodemodeHostBindings.cpp
   src/tools/CodemodeSandbox.cpp
   src/tools/McpProtocol.cpp
   src/tools/McpPeer.cpp
@@ -145,6 +147,9 @@ add_library(pike_tools STATIC
   src/tools/McpToolSource.cpp
   src/tools/McpHttpClient.cpp
   src/tools/McpConfig.cpp
+  src/tools/McpCredentialStore.cpp
+  src/tools/McpOAuthPkce.cpp
+  src/tools/McpOAuthLoopback.cpp
   src/tools/McpOAuth.cpp
   src/tools/McpHost.cpp
 )

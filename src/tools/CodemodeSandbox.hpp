@@ -137,7 +137,7 @@ struct CodemodeResult {
 // ceilings are enforced by QuickJS itself and surface as
 // kSandboxMemoryLimit / kSandboxTimeout.
 //
-// quickjs.h is deliberately confined to src/tools/CodemodeSandbox.cpp.
+// quickjs.h is deliberately confined to internal Codemode implementation units.
 class CodemodeSandbox {
  public:
   CodemodeSandbox(pike::EventLoop& loop, CodemodeSandboxConfig config);
