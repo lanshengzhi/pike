@@ -1,19 +1,22 @@
 #include "pike/tools/McpConfig.hpp"
 
-#include "pike/config/AgentPaths.hpp"
 #include "McpToolSource.hpp"
+#include "pike/config/AgentPaths.hpp"
 
+#include <glaze/containers/ordered_map.hpp>
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -22,9 +25,100 @@
 #include <vector>
 
 namespace pike::tools {
+
+// ---- Declarative mcp.json Wire Structs (pi v1.6.0, ADR-0008 / ADR-0013) -----
+// Named (not anonymous) so glaze reflection instantiates cleanly across TUs.
+namespace mcp_config_wire {
+
+struct McpOAuthWire {
+  std::optional<std::string> clientId{};
+  std::optional<std::string> clientSecret{};
+  std::optional<std::string> authorizationEndpoint{};
+  std::optional<std::string> tokenEndpoint{};
+  std::optional<std::string> scope{};
+  std::optional<std::string> resource{};
+  std::optional<double> callbackPort{};
+  std::optional<std::string> callbackUrl{};
+  std::optional<std::string> clientName{};
+  std::optional<std::string> clientRegistration{};
+  std::optional<std::string> authServerMetadataUrl{};
+  std::optional<double> authorizeTimeoutMs{};
+  std::optional<double> tokenTimeoutMs{};
+};
+
+struct McpServerEntryWire {
+  std::optional<std::string> type{};
+
+  // Stdio transport fields.
+  std::optional<std::string> command{};
+  std::optional<std::vector<std::string>> args{};
+  std::optional<glz::ordered_map<std::string, std::string>> env{};
+  std::optional<std::string> cwd{};
+  std::optional<double> maxFrameBytes{};
+  std::optional<double> maxStderrBytes{};
+  std::optional<std::string> recordPath{};
+
+  // Streamable HTTP transport fields.
+  std::optional<std::string> url{};
+  std::optional<glz::ordered_map<std::string, std::string>> headers{};
+  std::optional<double> maxResponseBytes{};
+  std::optional<McpOAuthWire> oauth{};
+
+  // Shared timeout fields.
+  std::optional<double> timeout{};
+  std::optional<double> initializeTimeoutMs{};
+  std::optional<double> requestTimeoutMs{};
+
+  // Shared policy/exposure fields (also valid in project override-only
+  // entries).
+  std::optional<bool> enabled{};
+  std::optional<std::string> exposure{};
+  std::optional<glz::ordered_map<std::string, std::string>> toolExposure{};
+  std::optional<std::string> description{};
+};
+
+struct McpConfigFileWire {
+  std::optional<std::string> schema{};
+  std::optional<bool> autoEnableCodemode{};
+  std::optional<glz::ordered_map<std::string, McpServerEntryWire>> mcpServers{};
+};
+
+// Probe used only on read failure to emit a targeted migration error when an
+// operator supplies the retired Pike 0.1.0 `{"servers": [...]}` shape.
+struct LegacyServersProbeWire {
+  std::optional<glz::raw_json> servers{};
+  std::optional<glz::raw_json> mcpServers{};
+};
+
+}  // namespace mcp_config_wire
+
+}  // namespace pike::tools
+
+template <>
+struct glz::meta<pike::tools::mcp_config_wire::McpConfigFileWire> {
+  using T = pike::tools::mcp_config_wire::McpConfigFileWire;
+  static constexpr auto value =  // NOLINT(readability-identifier-naming)
+      glz::object("$schema", &T::schema, "autoEnableCodemode",
+                  &T::autoEnableCodemode, "mcpServers", &T::mcpServers);
+};
+
+namespace pike::tools {
 namespace {
 
-constexpr glz::opts kJsonOpts{.error_on_unknown_keys = false};
+constexpr glz::opts kStrictReadOpts{.error_on_unknown_keys = true};
+constexpr glz::opts kProbeReadOpts{.error_on_unknown_keys = false};
+constexpr glz::opts kPrettyWriteOpts{.skip_null_members = true,
+                                     .prettify = true};
+
+constexpr std::chrono::milliseconds kDefaultInitTimeout{10000};
+constexpr std::chrono::milliseconds kDefaultRequestTimeout{60000};
+constexpr std::chrono::milliseconds kMaxDerivedInitTimeout{30000};
+constexpr std::chrono::milliseconds kDefaultAuthorizeTimeout{300000};
+constexpr std::chrono::milliseconds kDefaultTokenTimeout{30000};
+constexpr std::size_t kDefaultMaxStderrBytes = 64u << 10;
+constexpr std::size_t kDefaultMaxResponseBytes = 4u << 20;
+
+enum class LookupMode : std::uint8_t { kImplicit, kExplicit };
 
 bool IsPortableServerName(std::string_view name) noexcept {
   if (name.empty() || name.size() > 64) {
@@ -36,20 +130,111 @@ bool IsPortableServerName(std::string_view name) noexcept {
   });
 }
 
-bool IsHttpUrl(std::string_view url) noexcept {
-  return url.starts_with("http://") || url.starts_with("https://");
-}
-
-const glz::generic* FindField(const glz::generic& obj, std::string_view key) {
-  if (!obj.is_object()) {
-    return nullptr;
+std::string_view StripUtf8Bom(std::string_view text) noexcept {
+  if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+      static_cast<unsigned char>(text[1]) == 0xBB &&
+      static_cast<unsigned char>(text[2]) == 0xBF) {
+    return text.substr(3);
   }
-  const auto& fields = obj.get_object();
-  const auto it = fields.find(key);
-  return it == fields.end() ? nullptr : &it->second;
+  return text;
 }
 
-enum class LookupMode : std::uint8_t { kImplicit, kExplicit };
+bool HasNonWhitespace(std::string_view text) noexcept {
+  return std::any_of(text.begin(), text.end(), [](char c) {
+    return c != ' ' && c != '\t' && c != '\r' && c != '\n';
+  });
+}
+
+std::optional<std::uint16_t> ParsePortNumber(std::string_view text) noexcept {
+  if (text.empty()) {
+    return std::nullopt;
+  }
+  std::uint32_t parsed = 0;
+  const auto [ptr, ec] =
+      std::from_chars(text.data(), text.data() + text.size(), parsed);
+  if (ec != std::errc{} || ptr != text.data() + text.size() || parsed < 1 ||
+      parsed > 65535) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint16_t>(parsed);
+}
+
+struct ParsedUrlAuthority {
+  std::string_view scheme{};
+  std::string_view host{};
+  std::optional<std::uint16_t> port{};
+  std::string_view path_and_rest{};
+};
+
+std::optional<ParsedUrlAuthority> ParseHttpUrl(std::string_view url) noexcept {
+  std::string_view scheme;
+  std::string_view rest;
+  if (url.starts_with("http://")) {
+    scheme = "http";
+    rest = url.substr(7);
+  } else if (url.starts_with("https://")) {
+    scheme = "https";
+    rest = url.substr(8);
+  } else {
+    return std::nullopt;
+  }
+  const std::size_t auth_end = rest.find_first_of("/?#");
+  const std::string_view authority =
+      auth_end == std::string_view::npos ? rest : rest.substr(0, auth_end);
+  const std::string_view path_and_rest = auth_end == std::string_view::npos
+                                             ? std::string_view{}
+                                             : rest.substr(auth_end);
+  if (authority.empty() || authority.find('@') != std::string_view::npos ||
+      std::any_of(authority.begin(), authority.end(), [](char c) {
+        return static_cast<unsigned char>(c) <= 0x20;
+      })) {
+    return std::nullopt;
+  }
+
+  std::string_view host = authority;
+  std::optional<std::uint16_t> port;
+  if (authority.starts_with('[')) {
+    const std::size_t close = authority.find(']');
+    if (close == std::string_view::npos) {
+      return std::nullopt;
+    }
+    host = authority.substr(0, close + 1);
+    const std::string_view tail = authority.substr(close + 1);
+    if (!tail.empty()) {
+      if (!tail.starts_with(':')) {
+        return std::nullopt;
+      }
+      port = ParsePortNumber(tail.substr(1));
+      if (!port.has_value()) {
+        return std::nullopt;
+      }
+    }
+  } else if (const std::size_t colon = authority.rfind(':');
+             colon != std::string_view::npos) {
+    host = authority.substr(0, colon);
+    port = ParsePortNumber(authority.substr(colon + 1));
+    if (host.empty() || !port.has_value()) {
+      return std::nullopt;
+    }
+  }
+  if (host.empty()) {
+    return std::nullopt;
+  }
+  return ParsedUrlAuthority{
+      .scheme = scheme,
+      .host = host,
+      .port = port,
+      .path_and_rest = path_and_rest,
+  };
+}
+
+bool IsHttpUrl(std::string_view url) noexcept {
+  return ParseHttpUrl(url).has_value();
+}
+
+bool IsLoopbackHost(std::string_view host) noexcept {
+  return host == "localhost" || host == "127.0.0.1" || host == "[::1]";
+}
 
 Result<std::string> ReadConfigFile(const std::string& path, LookupMode mode) {
   if (path.empty()) {
@@ -114,17 +299,52 @@ Status WriteConfigFileAtomic(const std::string& path,
   return Ok();
 }
 
-Result<std::chrono::milliseconds> ParsePositiveMs(const glz::generic& node,
+Result<mcp_config_wire::McpConfigFileWire> DecodeMcpConfigWire(
+    std::string_view raw_content, const std::string& path) {
+  const std::string_view content = StripUtf8Bom(raw_content);
+  mcp_config_wire::McpConfigFileWire wire{};
+  const auto ec = glz::read<kStrictReadOpts>(wire, content);
+  if (!ec) {
+    return wire;
+  }
+
+  // Classify failures cleanly: JSON syntax errors and non-object roots report
+  // kParseError; valid JSON objects violating the mcp.json wire contract
+  // report kInvalidArgument with targeted migration or field diagnostics.
+  if (const auto syntax_ec = glz::validate_json(content); syntax_ec) {
+    return Fail(ErrorCode::kParseError,
+                "failed to parse MCP config " + path + ": " +
+                    glz::format_error(syntax_ec, content));
+  }
+  const std::size_t first_non_ws = content.find_first_not_of(" \t\r\n");
+  if (first_non_ws == std::string_view::npos || content[first_non_ws] != '{') {
+    return Fail(ErrorCode::kParseError,
+                "MCP config " + path + " must be a JSON object");
+  }
+
+  mcp_config_wire::LegacyServersProbeWire probe{};
+  if (!glz::read<kProbeReadOpts>(probe, content) && probe.servers.has_value() &&
+      !probe.mcpServers.has_value()) {
+    return Fail(
+        ErrorCode::kInvalidArgument,
+        "MCP config " + path +
+            " uses the retired legacy \"servers\" array format; migrate to "
+            "\"mcpServers\" object map format");
+  }
+
+  if (ec.ec == glz::error_code::unknown_key) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config " + path + " contains unknown field: " +
+                    glz::format_error(ec, content));
+  }
+  return Fail(ErrorCode::kInvalidArgument, "invalid MCP config " + path + ": " +
+                                               glz::format_error(ec, content));
+}
+
+Result<std::chrono::milliseconds> ParsePositiveMs(double raw,
                                                   std::string_view server_name,
                                                   std::string_view field_name,
                                                   double multiplier) {
-  if (!node.is_number()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP config server '" + std::string{server_name} +
-                    "' field \"" + std::string{field_name} +
-                    "\" must be a number");
-  }
-  const double raw = node.get<double>();
   if (!std::isfinite(raw) || raw <= 0.0) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP config server '" + std::string{server_name} +
@@ -141,16 +361,8 @@ Result<std::chrono::milliseconds> ParsePositiveMs(const glz::generic& node,
   return std::chrono::milliseconds{ms};
 }
 
-Result<std::size_t> ParsePositiveSize(const glz::generic& node,
-                                      std::string_view server_name,
+Result<std::size_t> ParsePositiveSize(double raw, std::string_view server_name,
                                       std::string_view field_name) {
-  if (!node.is_number()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP config server '" + std::string{server_name} +
-                    "' field \"" + std::string{field_name} +
-                    "\" must be a number");
-  }
-  const double raw = node.get<double>();
   if (!std::isfinite(raw) || raw <= 0.0 || std::trunc(raw) != raw) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP config server '" + std::string{server_name} +
@@ -160,32 +372,23 @@ Result<std::size_t> ParsePositiveSize(const glz::generic& node,
   return static_cast<std::size_t>(raw);
 }
 
-Result<McpOAuthConfig> ParseOAuthObject(const glz::generic& node,
-                                        std::string_view server_name) {
-  if (!node.is_object()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP config server '" + std::string{server_name} +
-                    "' \"oauth\" must be an object");
-  }
-  auto read_str = [&](std::string_view key) -> std::string {
-    const auto* f = FindField(node, key);
-    if (f == nullptr || !f->is_string()) {
-      return {};
-    }
-    return ExpandMcpEnvVars(f->get<std::string>());
-  };
+std::string ExpandOptional(const std::optional<std::string>& value) {
+  return value.has_value() ? ExpandMcpEnvVars(*value) : std::string{};
+}
 
+Result<McpOAuthConfig> DecodeOAuthWire(const mcp_config_wire::McpOAuthWire& w,
+                                       std::string_view server_name) {
   McpOAuthConfig oauth;
-  oauth.client_id = read_str("clientId");
-  oauth.client_secret = read_str("clientSecret");
-  oauth.authorization_endpoint = read_str("authorizationEndpoint");
-  oauth.token_endpoint = read_str("tokenEndpoint");
-  oauth.scope = read_str("scope");
-  oauth.resource = read_str("resource");
-  oauth.callback_url = read_str("callbackUrl");
-  oauth.client_name = read_str("clientName");
-  oauth.client_registration = read_str("clientRegistration");
-  oauth.auth_server_metadata_url = read_str("authServerMetadataUrl");
+  oauth.client_id = ExpandOptional(w.clientId);
+  oauth.client_secret = ExpandOptional(w.clientSecret);
+  oauth.authorization_endpoint = ExpandOptional(w.authorizationEndpoint);
+  oauth.token_endpoint = ExpandOptional(w.tokenEndpoint);
+  oauth.scope = ExpandOptional(w.scope);
+  oauth.resource = ExpandOptional(w.resource);
+  oauth.callback_url = ExpandOptional(w.callbackUrl);
+  oauth.client_name = ExpandOptional(w.clientName);
+  oauth.client_registration = ExpandOptional(w.clientRegistration);
+  oauth.auth_server_metadata_url = ExpandOptional(w.authServerMetadataUrl);
 
   if (oauth.client_id.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
@@ -202,13 +405,8 @@ Result<McpOAuthConfig> ParseOAuthObject(const glz::generic& node,
                 "MCP config server '" + std::string{server_name} +
                     "' oauth is missing \"tokenEndpoint\"");
   }
-  if (const auto* port = FindField(node, "callbackPort")) {
-    if (!port->is_number()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP config server '" + std::string{server_name} +
-                      "' oauth \"callbackPort\" must be a number");
-    }
-    const double v = port->get<double>();
+  if (w.callbackPort.has_value()) {
+    const double v = *w.callbackPort;
     if (!std::isfinite(v) || v < 1.0 || v > 65535.0 || std::trunc(v) != v) {
       return Fail(ErrorCode::kInvalidArgument,
                   "MCP config server '" + std::string{server_name} +
@@ -216,35 +414,73 @@ Result<McpOAuthConfig> ParseOAuthObject(const glz::generic& node,
     }
     oauth.callback_port = static_cast<std::uint16_t>(v);
   }
-  if (const auto* auth_to = FindField(node, "authorizeTimeoutMs")) {
+  if (w.callbackUrl.has_value()) {
+    const auto parsed = ParseHttpUrl(oauth.callback_url);
+    const bool valid_loopback =
+        parsed.has_value() && parsed->scheme == "http" &&
+        IsLoopbackHost(parsed->host) &&
+        parsed->path_and_rest.find_first_of("?#") == std::string_view::npos;
+    if (!valid_loopback) {
+      return Fail(
+          ErrorCode::kInvalidArgument,
+          "MCP config server '" + std::string{server_name} +
+              "' oauth \"callbackUrl\" must be an http URI on localhost, "
+              "127.0.0.1, or [::1] without query or fragment");
+    }
+    if (parsed->port.has_value() && oauth.callback_port.has_value() &&
+        *parsed->port != *oauth.callback_port) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "MCP config server '" + std::string{server_name} +
+                      "' oauth \"callbackUrl\" and \"callbackPort\" name "
+                      "different ports");
+    }
+  }
+  if (w.clientName.has_value() && !HasNonWhitespace(oauth.client_name)) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + std::string{server_name} +
+                    "' oauth \"clientName\" must be a non-empty string");
+  }
+  if (w.clientRegistration.has_value() && oauth.client_registration != "auto" &&
+      oauth.client_registration != "dcr" &&
+      oauth.client_registration != "cimd") {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + std::string{server_name} +
+                    "' oauth \"clientRegistration\" must be \"auto\", \"dcr\", "
+                    "or \"cimd\"");
+  }
+  if (w.authServerMetadataUrl.has_value()) {
+    const auto parsed = ParseHttpUrl(oauth.auth_server_metadata_url);
+    const bool valid_meta =
+        parsed.has_value() &&
+        (parsed->scheme == "https" ||
+         (parsed->scheme == "http" && IsLoopbackHost(parsed->host)));
+    if (!valid_meta) {
+      return Fail(
+          ErrorCode::kInvalidArgument,
+          "MCP config server '" + std::string{server_name} +
+              "' oauth \"authServerMetadataUrl\" must be an https URL, or http "
+              "on localhost, 127.0.0.1, or [::1]");
+    }
+  }
+  if (w.authorizeTimeoutMs.has_value()) {
     PIKE_ASSIGN_OR_RETURN(oauth.authorize_timeout,
-                          ParsePositiveMs(*auth_to, server_name,
+                          ParsePositiveMs(*w.authorizeTimeoutMs, server_name,
                                           "oauth.authorizeTimeoutMs", 1.0));
   }
-  if (const auto* tok_to = FindField(node, "tokenTimeoutMs")) {
-    PIKE_ASSIGN_OR_RETURN(
-        oauth.token_timeout,
-        ParsePositiveMs(*tok_to, server_name, "oauth.tokenTimeoutMs", 1.0));
+  if (w.tokenTimeoutMs.has_value()) {
+    PIKE_ASSIGN_OR_RETURN(oauth.token_timeout,
+                          ParsePositiveMs(*w.tokenTimeoutMs, server_name,
+                                          "oauth.tokenTimeoutMs", 1.0));
   }
   return oauth;
 }
 
-Result<std::vector<std::pair<std::string, ToolExposure>>> ParseToolExposureMap(
-    const glz::generic& node, std::string_view server_name) {
-  if (!node.is_object()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP config server '" + std::string{server_name} +
-                    "' \"toolExposure\" must be an object");
-  }
+Result<std::vector<std::pair<std::string, ToolExposure>>> DecodeToolExposureMap(
+    const glz::ordered_map<std::string, std::string>& wire_map) {
   std::vector<std::pair<std::string, ToolExposure>> entries;
-  for (const auto& [pattern, val] : node.get_object()) {
-    if (!val.is_string()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP config server '" + std::string{server_name} +
-                      "' toolExposure['" + pattern + "'] must be a string");
-    }
-    PIKE_ASSIGN_OR_RETURN(const ToolExposure exp,
-                          ParseToolExposure(val.get<std::string>()));
+  entries.reserve(wire_map.size());
+  for (const auto& [pattern, val] : wire_map) {
+    PIKE_ASSIGN_OR_RETURN(const ToolExposure exp, ParseToolExposure(val));
     entries.emplace_back(pattern, exp);
   }
   return entries;
@@ -274,50 +510,44 @@ struct ParsedServerPolicy {
   std::optional<std::string> description{};
 };
 
-Result<ParsedServerPolicy> ParseServerPolicyFields(const glz::generic& entry,
-                                                   const std::string& name) {
+bool IsOverrideOnlyEntry(
+    const mcp_config_wire::McpServerEntryWire& entry) noexcept {
+  return !entry.type.has_value() && !entry.command.has_value() &&
+         !entry.url.has_value();
+}
+
+bool HasDisallowedOverrideFields(
+    const mcp_config_wire::McpServerEntryWire& entry) noexcept {
+  return entry.args.has_value() || entry.env.has_value() ||
+         entry.cwd.has_value() || entry.maxFrameBytes.has_value() ||
+         entry.maxStderrBytes.has_value() || entry.recordPath.has_value() ||
+         entry.headers.has_value() || entry.maxResponseBytes.has_value() ||
+         entry.oauth.has_value() || entry.timeout.has_value() ||
+         entry.initializeTimeoutMs.has_value() ||
+         entry.requestTimeoutMs.has_value();
+}
+
+Result<ParsedServerPolicy> DecodeServerPolicy(
+    const mcp_config_wire::McpServerEntryWire& entry) {
   ParsedServerPolicy policy;
-  if (const auto* en = FindField(entry, "enabled")) {
-    if (!en->is_boolean()) {
-      return Fail(
-          ErrorCode::kInvalidArgument,
-          "MCP config server '" + name + "' \"enabled\" must be a boolean");
-    }
-    policy.enabled = en->get<bool>();
+  policy.enabled = entry.enabled;
+  if (entry.exposure.has_value()) {
+    PIKE_ASSIGN_OR_RETURN(policy.exposure, ParseToolExposure(*entry.exposure));
   }
-  if (const auto* exp = FindField(entry, "exposure")) {
-    if (!exp->is_string()) {
-      return Fail(
-          ErrorCode::kInvalidArgument,
-          "MCP config server '" + name + "' \"exposure\" must be a string");
-    }
-    PIKE_ASSIGN_OR_RETURN(policy.exposure,
-                          ParseToolExposure(exp->get<std::string>()));
-  }
-  if (const auto* texp = FindField(entry, "toolExposure")) {
+  if (entry.toolExposure.has_value()) {
     PIKE_ASSIGN_OR_RETURN(policy.tool_exposure,
-                          ParseToolExposureMap(*texp, name));
+                          DecodeToolExposureMap(*entry.toolExposure));
   }
-  if (const auto* desc = FindField(entry, "description")) {
-    if (!desc->is_string()) {
-      return Fail(
-          ErrorCode::kInvalidArgument,
-          "MCP config server '" + name + "' \"description\" must be a string");
-    }
-    policy.description = ExpandMcpEnvVars(desc->get<std::string>());
+  if (entry.description.has_value()) {
+    policy.description = ExpandMcpEnvVars(*entry.description);
   }
   return policy;
 }
 
-Result<McpTransport> ParseServerTransport(const glz::generic* type_node,
-                                          const glz::generic* url_node,
-                                          const std::string& name) {
-  if (type_node != nullptr) {
-    if (!type_node->is_string()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP config server '" + name + "' \"type\" must be a string");
-    }
-    const std::string& t = type_node->get<std::string>();
+Result<McpTransport> DecodeServerTransport(
+    const mcp_config_wire::McpServerEntryWire& entry, const std::string& name) {
+  if (entry.type.has_value()) {
+    const std::string& t = *entry.type;
     if (t == "sse") {
       return Fail(ErrorCode::kInvalidArgument,
                   "MCP config server '" + name +
@@ -335,195 +565,203 @@ Result<McpTransport> ParseServerTransport(const glz::generic* type_node,
                     "' uses unsupported transport '" + t +
                     "' (supported: stdio, http)");
   }
-  return url_node != nullptr ? McpTransport::kHttp : McpTransport::kStdio;
+  return entry.url.has_value() ? McpTransport::kHttp : McpTransport::kStdio;
 }
 
-Status ParseStdioServerFields(
-    const glz::generic& entry, const std::string& name,
-    const glz::generic* command_node, const glz::generic* url_node,
+Status DecodeStdioServerWire(
+    const mcp_config_wire::McpServerEntryWire& entry, const std::string& name,
     const std::optional<std::chrono::milliseconds>& timeout_sec_ms,
     McpServerDefinition& def) {
-  if (url_node != nullptr) {
+  if (entry.url.has_value()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP config server '" + name +
                     "' sets \"url\" but uses stdio transport");
   }
-  if (FindField(entry, "oauth") != nullptr) {
+  if (entry.oauth.has_value()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP config server '" + name +
                     "' sets \"oauth\" but uses stdio transport");
   }
-  if (command_node == nullptr || !command_node->is_string() ||
-      command_node->get<std::string>().empty()) {
+  if (entry.headers.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name +
+                    "' sets \"headers\" which is only supported on http");
+  }
+  if (entry.maxResponseBytes.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name +
+                    "' sets \"maxResponseBytes\" which is only supported on "
+                    "http");
+  }
+  if (!entry.command.has_value() || entry.command->empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP config server '" + name + "' is missing \"command\"");
   }
+
   def.stdio.name = name;
-  def.stdio.argv.push_back(ExpandMcpEnvVars(command_node->get<std::string>()));
-  if (const auto* args = FindField(entry, "args")) {
-    if (!args->is_array()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP config server '" + name +
-                      "' \"args\" must be an array of strings");
-    }
-    for (const glz::generic& item : args->get_array()) {
-      if (!item.is_string()) {
-        return Fail(ErrorCode::kInvalidArgument,
-                    "MCP config server '" + name +
-                        "' \"args\" entries must be strings");
-      }
-      def.stdio.argv.push_back(ExpandMcpEnvVars(item.get<std::string>()));
+  def.stdio.argv.push_back(ExpandMcpEnvVars(*entry.command));
+  if (entry.args.has_value()) {
+    def.stdio.argv.reserve(1 + entry.args->size());
+    for (const std::string& item : *entry.args) {
+      def.stdio.argv.push_back(ExpandMcpEnvVars(item));
     }
   }
-  if (const auto* env = FindField(entry, "env")) {
-    if (!env->is_object()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP config server '" + name + "' \"env\" must be an object");
-    }
-    for (const auto& [k, v] : env->get_object()) {
-      if (!v.is_string()) {
-        return Fail(ErrorCode::kInvalidArgument, "MCP config server '" + name +
-                                                     "' env['" + k +
-                                                     "'] must be a string");
-      }
-      def.stdio.env.emplace_back(k, ExpandMcpEnvVars(v.get<std::string>()));
+  if (entry.env.has_value()) {
+    def.stdio.env.reserve(entry.env->size());
+    for (const auto& [k, v] : *entry.env) {
+      def.stdio.env.emplace_back(k, ExpandMcpEnvVars(v));
     }
   }
-  if (const auto* cwd = FindField(entry, "cwd")) {
-    if (!cwd->is_string()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP config server '" + name + "' \"cwd\" must be a string");
-    }
-    def.stdio.cwd = ExpandMcpEnvVars(cwd->get<std::string>());
+  if (entry.cwd.has_value()) {
+    def.stdio.cwd = ExpandMcpEnvVars(*entry.cwd);
   }
   if (timeout_sec_ms.has_value()) {
     def.stdio.request_timeout = *timeout_sec_ms;
     def.stdio.initialize_timeout =
-        std::min(*timeout_sec_ms, std::chrono::milliseconds{30000});
+        std::min(*timeout_sec_ms, kMaxDerivedInitTimeout);
   }
-  if (const auto* init_ms = FindField(entry, "initializeTimeoutMs")) {
+  if (entry.initializeTimeoutMs.has_value()) {
+    PIKE_ASSIGN_OR_RETURN(def.stdio.initialize_timeout,
+                          ParsePositiveMs(*entry.initializeTimeoutMs, name,
+                                          "initializeTimeoutMs", 1.0));
+  }
+  if (entry.requestTimeoutMs.has_value()) {
+    PIKE_ASSIGN_OR_RETURN(def.stdio.request_timeout,
+                          ParsePositiveMs(*entry.requestTimeoutMs, name,
+                                          "requestTimeoutMs", 1.0));
+  }
+  if (entry.maxFrameBytes.has_value()) {
     PIKE_ASSIGN_OR_RETURN(
-        def.stdio.initialize_timeout,
-        ParsePositiveMs(*init_ms, name, "initializeTimeoutMs", 1.0));
+        def.stdio.max_frame_bytes,
+        ParsePositiveSize(*entry.maxFrameBytes, name, "maxFrameBytes"));
   }
-  if (const auto* req_ms = FindField(entry, "requestTimeoutMs")) {
+  if (entry.maxStderrBytes.has_value()) {
     PIKE_ASSIGN_OR_RETURN(
-        def.stdio.request_timeout,
-        ParsePositiveMs(*req_ms, name, "requestTimeoutMs", 1.0));
+        def.stdio.max_stderr_bytes,
+        ParsePositiveSize(*entry.maxStderrBytes, name, "maxStderrBytes"));
   }
-  if (const auto* mf = FindField(entry, "maxFrameBytes")) {
-    PIKE_ASSIGN_OR_RETURN(def.stdio.max_frame_bytes,
-                          ParsePositiveSize(*mf, name, "maxFrameBytes"));
-  }
-  if (const auto* ms = FindField(entry, "maxStderrBytes")) {
-    PIKE_ASSIGN_OR_RETURN(def.stdio.max_stderr_bytes,
-                          ParsePositiveSize(*ms, name, "maxStderrBytes"));
-  }
-  if (const auto* rec = FindField(entry, "recordPath")) {
-    if (!rec->is_string()) {
-      return Fail(
-          ErrorCode::kInvalidArgument,
-          "MCP config server '" + name + "' \"recordPath\" must be a string");
-    }
-    def.stdio.record_path = ExpandMcpEnvVars(rec->get<std::string>());
+  if (entry.recordPath.has_value()) {
+    def.stdio.record_path = ExpandMcpEnvVars(*entry.recordPath);
   }
   return Ok();
 }
 
-Status ParseHttpServerFields(
-    const glz::generic& entry, const std::string& name,
-    const glz::generic* command_node, const glz::generic* url_node,
-    const std::optional<std::chrono::milliseconds>& timeout_sec_ms,
-    McpServerDefinition& def) {
-  if (command_node != nullptr) {
+Status RejectStdioOnlyFieldsOnHttp(
+    const mcp_config_wire::McpServerEntryWire& entry, const std::string& name) {
+  if (entry.command.has_value()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP config server '" + name +
                     "' uses http transport and must not set \"command\"");
   }
-  if (const auto* rec = FindField(entry, "recordPath");
-      rec != nullptr && rec->is_string() && !rec->get<std::string>().empty()) {
+  if (entry.args.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name +
+                    "' sets \"args\" which is only supported on stdio");
+  }
+  if (entry.env.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name +
+                    "' sets \"env\" which is only supported on stdio");
+  }
+  if (entry.cwd.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name +
+                    "' sets \"cwd\" which is only supported on stdio");
+  }
+  if (entry.maxFrameBytes.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name +
+                    "' sets \"maxFrameBytes\" which is only supported on "
+                    "stdio");
+  }
+  if (entry.maxStderrBytes.has_value()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "MCP config server '" + name +
+                    "' sets \"maxStderrBytes\" which is only supported on "
+                    "stdio");
+  }
+  if (entry.recordPath.has_value() && !entry.recordPath->empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP config server '" + name +
                     "' sets \"recordPath\" which is only supported on stdio");
   }
-  if (url_node == nullptr || !url_node->is_string()) {
+  return Ok();
+}
+
+Status DecodeHttpServerWire(
+    const mcp_config_wire::McpServerEntryWire& entry, const std::string& name,
+    const std::optional<std::chrono::milliseconds>& timeout_sec_ms,
+    McpServerDefinition& def) {
+  PIKE_TRY(RejectStdioOnlyFieldsOnHttp(entry, name));
+  if (!entry.url.has_value()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP config server '" + name + "' needs an http(s) \"url\"");
   }
-  const std::string expanded_url =
-      ExpandMcpEnvVars(url_node->get<std::string>());
+  const std::string expanded_url = ExpandMcpEnvVars(*entry.url);
   if (!IsHttpUrl(expanded_url)) {
     return Fail(ErrorCode::kInvalidArgument,
                 "MCP config server '" + name + "' needs an http(s) \"url\"");
   }
+
   def.http.name = name;
   def.http.url = expanded_url;
-  if (const auto* hdrs = FindField(entry, "headers")) {
-    if (!hdrs->is_object()) {
-      return Fail(
-          ErrorCode::kInvalidArgument,
-          "MCP config server '" + name + "' \"headers\" must be an object");
-    }
-    for (const auto& [k, v] : hdrs->get_object()) {
-      if (!v.is_string()) {
-        return Fail(ErrorCode::kInvalidArgument, "MCP config server '" + name +
-                                                     "' headers['" + k +
-                                                     "'] must be a string");
-      }
-      def.http.headers.emplace_back(k, ExpandMcpEnvVars(v.get<std::string>()));
+  if (entry.headers.has_value()) {
+    def.http.headers.reserve(entry.headers->size());
+    for (const auto& [k, v] : *entry.headers) {
+      def.http.headers.emplace_back(k, ExpandMcpEnvVars(v));
     }
   }
   if (timeout_sec_ms.has_value()) {
     def.http.request_timeout = *timeout_sec_ms;
     def.http.initialize_timeout =
-        std::min(*timeout_sec_ms, std::chrono::milliseconds{30000});
+        std::min(*timeout_sec_ms, kMaxDerivedInitTimeout);
   }
-  if (const auto* init_ms = FindField(entry, "initializeTimeoutMs")) {
+  if (entry.initializeTimeoutMs.has_value()) {
+    PIKE_ASSIGN_OR_RETURN(def.http.initialize_timeout,
+                          ParsePositiveMs(*entry.initializeTimeoutMs, name,
+                                          "initializeTimeoutMs", 1.0));
+  }
+  if (entry.requestTimeoutMs.has_value()) {
+    PIKE_ASSIGN_OR_RETURN(def.http.request_timeout,
+                          ParsePositiveMs(*entry.requestTimeoutMs, name,
+                                          "requestTimeoutMs", 1.0));
+  }
+  if (entry.maxResponseBytes.has_value()) {
     PIKE_ASSIGN_OR_RETURN(
-        def.http.initialize_timeout,
-        ParsePositiveMs(*init_ms, name, "initializeTimeoutMs", 1.0));
+        def.http.max_response_bytes,
+        ParsePositiveSize(*entry.maxResponseBytes, name, "maxResponseBytes"));
   }
-  if (const auto* req_ms = FindField(entry, "requestTimeoutMs")) {
-    PIKE_ASSIGN_OR_RETURN(
-        def.http.request_timeout,
-        ParsePositiveMs(*req_ms, name, "requestTimeoutMs", 1.0));
-  }
-  if (const auto* mr = FindField(entry, "maxResponseBytes")) {
-    PIKE_ASSIGN_OR_RETURN(def.http.max_response_bytes,
-                          ParsePositiveSize(*mr, name, "maxResponseBytes"));
-  }
-  if (const auto* oauth = FindField(entry, "oauth")) {
-    PIKE_ASSIGN_OR_RETURN(def.http.oauth, ParseOAuthObject(*oauth, name));
+  if (entry.oauth.has_value()) {
+    PIKE_ASSIGN_OR_RETURN(def.http.oauth, DecodeOAuthWire(*entry.oauth, name));
   }
   return Ok();
 }
 
-Status ParseSingleServerEntry(const std::string& name,
-                              const glz::generic& entry,
-                              const std::string& path, McpConfigScope scope,
-                              bool allow_override_only,
-                              ParsedFileResult& result) {
+Status DecodeSingleServerEntry(const std::string& name,
+                               const mcp_config_wire::McpServerEntryWire& entry,
+                               const std::string& path, McpConfigScope scope,
+                               bool allow_override_only,
+                               ParsedFileResult& result) {
   if (!IsPortableServerName(name)) {
     return Fail(
         ErrorCode::kInvalidArgument,
         "MCP config server '" + name + "' must match [A-Za-z0-9_-]{1,64}");
   }
-  if (!entry.is_object()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP config server '" + name + "' must be a JSON object");
-  }
 
-  const auto* type_node = FindField(entry, "type");
-  const auto* command_node = FindField(entry, "command");
-  const auto* url_node = FindField(entry, "url");
+  PIKE_ASSIGN_OR_RETURN(ParsedServerPolicy policy, DecodeServerPolicy(entry));
 
-  PIKE_ASSIGN_OR_RETURN(ParsedServerPolicy policy,
-                        ParseServerPolicyFields(entry, name));
-
-  if (type_node == nullptr && command_node == nullptr && url_node == nullptr) {
-    if (allow_override_only &&
-        (policy.enabled.has_value() || policy.exposure.has_value() ||
-         policy.tool_exposure.has_value() || policy.description.has_value())) {
+  if (IsOverrideOnlyEntry(entry)) {
+    const bool has_policy =
+        policy.enabled.has_value() || policy.exposure.has_value() ||
+        policy.tool_exposure.has_value() || policy.description.has_value();
+    if (allow_override_only && has_policy) {
+      if (HasDisallowedOverrideFields(entry)) {
+        return Fail(
+            ErrorCode::kInvalidArgument,
+            "MCP config server '" + name +
+                "' override can only set enabled, exposure, toolExposure, or "
+                "description");
+      }
       result.overrides.push_back(ParsedPolicyOverride{
           .name = name,
           .enabled = policy.enabled,
@@ -540,7 +778,7 @@ Status ParseSingleServerEntry(const std::string& name,
   }
 
   PIKE_ASSIGN_OR_RETURN(const McpTransport transport,
-                        ParseServerTransport(type_node, url_node, name));
+                        DecodeServerTransport(entry, name));
 
   McpServerDefinition def;
   def.transport = transport;
@@ -556,17 +794,15 @@ Status ParseSingleServerEntry(const std::string& name,
   def.source_path = path;
 
   std::optional<std::chrono::milliseconds> timeout_sec_ms{};
-  if (const auto* to = FindField(entry, "timeout")) {
-    PIKE_ASSIGN_OR_RETURN(timeout_sec_ms,
-                          ParsePositiveMs(*to, name, "timeout", 1000.0));
+  if (entry.timeout.has_value()) {
+    PIKE_ASSIGN_OR_RETURN(timeout_sec_ms, ParsePositiveMs(*entry.timeout, name,
+                                                          "timeout", 1000.0));
   }
 
   if (transport == McpTransport::kStdio) {
-    PIKE_TRY(ParseStdioServerFields(entry, name, command_node, url_node,
-                                    timeout_sec_ms, def));
+    PIKE_TRY(DecodeStdioServerWire(entry, name, timeout_sec_ms, def));
   } else {
-    PIKE_TRY(ParseHttpServerFields(entry, name, command_node, url_node,
-                                   timeout_sec_ms, def));
+    PIKE_TRY(DecodeHttpServerWire(entry, name, timeout_sec_ms, def));
   }
 
   result.config.servers.push_back(std::move(def));
@@ -584,49 +820,20 @@ Result<ParsedFileResult> ParseSingleMcpFile(const std::string& path,
   }
   result.config.source_path = path;
 
-  glz::generic root{};
-  if (const auto ec = glz::read<kJsonOpts>(root, content); ec) {
-    return Fail(ErrorCode::kParseError, "failed to parse MCP config " + path +
-                                            ": " +
-                                            glz::format_error(ec, content));
-  }
-  if (!root.is_object()) {
-    return Fail(ErrorCode::kParseError,
-                "MCP config " + path + " must be a JSON object");
-  }
+  PIKE_ASSIGN_OR_RETURN(const mcp_config_wire::McpConfigFileWire wire,
+                        DecodeMcpConfigWire(content, path));
 
-  if (const auto* legacy_servers = FindField(root, "servers");
-      legacy_servers != nullptr && FindField(root, "mcpServers") == nullptr) {
-    return Fail(
-        ErrorCode::kInvalidArgument,
-        "MCP config " + path +
-            " uses the retired legacy \"servers\" array format; migrate to "
-            "\"mcpServers\" object map format");
+  if (wire.autoEnableCodemode.has_value()) {
+    result.config.auto_enable_codemode = *wire.autoEnableCodemode;
+    result.explicit_auto_enable_codemode = wire.autoEnableCodemode;
   }
-
-  if (const auto* auto_cm = FindField(root, "autoEnableCodemode")) {
-    if (!auto_cm->is_boolean()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "MCP config \"autoEnableCodemode\" must be a boolean");
-    }
-    result.config.auto_enable_codemode = auto_cm->get<bool>();
-    result.explicit_auto_enable_codemode = auto_cm->get<bool>();
-  }
-
-  const auto* servers = FindField(root, "mcpServers");
-  if (servers == nullptr) {
+  if (!wire.mcpServers.has_value()) {
     return result;
   }
-  if (!servers->is_object()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP config \"mcpServers\" must be an object");
+  for (const auto& [name, entry] : *wire.mcpServers) {
+    PIKE_TRY(DecodeSingleServerEntry(name, entry, path, scope,
+                                     allow_override_only, result));
   }
-
-  for (const auto& [name, entry] : servers->get_object()) {
-    PIKE_TRY(ParseSingleServerEntry(name, entry, path, scope,
-                                    allow_override_only, result));
-  }
-
   return result;
 }
 
@@ -644,39 +851,197 @@ Status ValidateNamespaceUniqueness(const McpConfig& config) {
   return Ok();
 }
 
-Result<glz::generic> ReadOrCreateConfigRoot(const std::string& path) {
-  PIKE_ASSIGN_OR_RETURN(const std::string content,
-                        ReadConfigFile(path, LookupMode::kImplicit));
-  glz::generic root{};
-  if (content.empty()) {
-    root = glz::generic::object_t{};
-    root["mcpServers"] = glz::generic::object_t{};
-    return root;
+glz::ordered_map<std::string, mcp_config_wire::McpServerEntryWire>&
+EnsureServersMap(mcp_config_wire::McpConfigFileWire& wire) {
+  if (!wire.mcpServers.has_value()) {
+    return wire.mcpServers.emplace();
   }
-  if (const auto ec = glz::read<kJsonOpts>(root, content); ec) {
-    return Fail(ErrorCode::kParseError, "failed to parse MCP config " + path +
-                                            ": " +
-                                            glz::format_error(ec, content));
-  }
-  if (!root.is_object()) {
-    return Fail(ErrorCode::kParseError,
-                "MCP config " + path + " must be a JSON object");
-  }
-  if (!root.get_object().contains("mcpServers") ||
-      !root["mcpServers"].is_object()) {
-    root["mcpServers"] = glz::generic::object_t{};
-  }
-  return root;
+  return *wire.mcpServers;
 }
 
-Status WriteConfigRoot(const std::string& path, const glz::generic& root) {
+Result<mcp_config_wire::McpConfigFileWire> ReadOrCreateConfigWire(
+    const std::string& path) {
+  PIKE_ASSIGN_OR_RETURN(const std::string content,
+                        ReadConfigFile(path, LookupMode::kImplicit));
+  mcp_config_wire::McpConfigFileWire wire{};
+  if (!content.empty()) {
+    PIKE_ASSIGN_OR_RETURN(wire, DecodeMcpConfigWire(content, path));
+  }
+  if (!wire.mcpServers.has_value()) {
+    wire.mcpServers.emplace();
+  }
+  return wire;
+}
+
+Status WriteConfigWire(const std::string& path,
+                       const mcp_config_wire::McpConfigFileWire& wire) {
   std::string out;
-  constexpr glz::opts kPretty{.prettify = true};
-  if (const auto ec = glz::write<kPretty>(root, out); ec) {
+  if (const auto ec = glz::write<kPrettyWriteOpts>(wire, out); ec) {
     return Fail(ErrorCode::kInternal, "failed to serialize MCP config");
   }
   out.push_back('\n');
   return WriteConfigFileAtomic(path, out);
+}
+
+Status MergeProjectMcpConfig(McpConfig& merged,
+                             ParsedFileResult project_parsed) {
+  if (project_parsed.config.source_path.empty()) {
+    return Ok();
+  }
+  if (merged.source_path.empty()) {
+    merged.source_path = project_parsed.config.source_path;
+  }
+  if (const auto auto_cm = project_parsed.explicit_auto_enable_codemode;
+      auto_cm.has_value()) {
+    merged.auto_enable_codemode = *auto_cm;
+  }
+  for (McpServerDefinition& server : project_parsed.config.servers) {
+    auto it = std::find_if(merged.servers.begin(), merged.servers.end(),
+                           [&](const McpServerDefinition& existing) {
+                             return existing.Name() == server.Name();
+                           });
+    if (it != merged.servers.end()) {
+      *it = std::move(server);
+    } else {
+      merged.servers.push_back(std::move(server));
+    }
+  }
+  for (ParsedPolicyOverride& ov : project_parsed.overrides) {
+    auto it = std::find_if(merged.servers.begin(), merged.servers.end(),
+                           [&](const McpServerDefinition& existing) {
+                             return existing.Name() == ov.name;
+                           });
+    if (it == merged.servers.end()) {
+      return Fail(ErrorCode::kInvalidArgument,
+                  "project MCP override '" + ov.name +
+                      "' does not match any user-level MCP server");
+    }
+    if (const auto en = ov.enabled; en.has_value()) {
+      it->enabled = *en;
+    }
+    if (const auto exp = ov.exposure; exp.has_value()) {
+      it->exposure = *exp;
+    }
+    if (auto& te = ov.tool_exposure; te.has_value()) {
+      it->tool_exposure = std::move(*te);
+    }
+    if (auto& desc = ov.description; desc.has_value()) {
+      it->description = std::move(*desc);
+    }
+    it->override_path = ov.source_path;
+  }
+  return Ok();
+}
+
+void PopulateTimeoutWireFields(std::chrono::milliseconds initialize_timeout,
+                               std::chrono::milliseconds request_timeout,
+                               mcp_config_wire::McpServerEntryWire& entry) {
+  std::chrono::milliseconds implied_init = kDefaultInitTimeout;
+  if (request_timeout != kDefaultRequestTimeout) {
+    entry.timeout = static_cast<double>(request_timeout.count()) / 1000.0;
+    implied_init = std::min(request_timeout, kMaxDerivedInitTimeout);
+  }
+  if (initialize_timeout != implied_init) {
+    entry.initializeTimeoutMs = static_cast<double>(initialize_timeout.count());
+  }
+}
+
+mcp_config_wire::McpOAuthWire BuildOAuthWire(const McpOAuthConfig& o) {
+  mcp_config_wire::McpOAuthWire wire{};
+  wire.clientId = o.client_id;
+  if (!o.client_secret.empty()) {
+    wire.clientSecret = o.client_secret;
+  }
+  wire.authorizationEndpoint = o.authorization_endpoint;
+  wire.tokenEndpoint = o.token_endpoint;
+  if (!o.scope.empty()) {
+    wire.scope = o.scope;
+  }
+  if (!o.resource.empty()) {
+    wire.resource = o.resource;
+  }
+  if (o.callback_port.has_value()) {
+    wire.callbackPort = static_cast<double>(*o.callback_port);
+  }
+  if (!o.callback_url.empty()) {
+    wire.callbackUrl = o.callback_url;
+  }
+  if (!o.client_name.empty()) {
+    wire.clientName = o.client_name;
+  }
+  if (!o.client_registration.empty()) {
+    wire.clientRegistration = o.client_registration;
+  }
+  if (!o.auth_server_metadata_url.empty()) {
+    wire.authServerMetadataUrl = o.auth_server_metadata_url;
+  }
+  if (o.authorize_timeout != kDefaultAuthorizeTimeout) {
+    wire.authorizeTimeoutMs = static_cast<double>(o.authorize_timeout.count());
+  }
+  if (o.token_timeout != kDefaultTokenTimeout) {
+    wire.tokenTimeoutMs = static_cast<double>(o.token_timeout.count());
+  }
+  return wire;
+}
+
+Result<mcp_config_wire::McpServerEntryWire> BuildStdioServerWire(
+    const McpServerConfig& stdio) {
+  if (stdio.argv.empty() || stdio.argv[0].empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "stdio MCP server requires a command");
+  }
+  mcp_config_wire::McpServerEntryWire entry{};
+  entry.command = stdio.argv[0];
+  if (stdio.argv.size() > 1) {
+    entry.args.emplace(stdio.argv.begin() + 1, stdio.argv.end());
+  }
+  if (!stdio.env.empty()) {
+    auto& env_map = entry.env.emplace();
+    for (const auto& [k, v] : stdio.env) {
+      env_map[k] = v;
+    }
+  }
+  if (!stdio.cwd.empty()) {
+    entry.cwd = stdio.cwd;
+  }
+  if (!stdio.record_path.empty()) {
+    entry.recordPath = stdio.record_path;
+  }
+  PopulateTimeoutWireFields(stdio.initialize_timeout, stdio.request_timeout,
+                            entry);
+  if (stdio.max_frame_bytes != kDefaultMaxMcpFrameBytes) {
+    entry.maxFrameBytes = static_cast<double>(stdio.max_frame_bytes);
+  }
+  if (stdio.max_stderr_bytes != kDefaultMaxStderrBytes) {
+    entry.maxStderrBytes = static_cast<double>(stdio.max_stderr_bytes);
+  }
+  return entry;
+}
+
+Result<mcp_config_wire::McpServerEntryWire> BuildHttpServerWire(
+    const McpHttpServerConfig& http) {
+  if (!IsHttpUrl(http.url)) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "http MCP server requires an http(s) url");
+  }
+  mcp_config_wire::McpServerEntryWire entry{};
+  entry.type = "http";
+  entry.url = http.url;
+  if (!http.headers.empty()) {
+    auto& hdr_map = entry.headers.emplace();
+    for (const auto& [k, v] : http.headers) {
+      hdr_map[k] = v;
+    }
+  }
+  PopulateTimeoutWireFields(http.initialize_timeout, http.request_timeout,
+                            entry);
+  if (http.max_response_bytes != kDefaultMaxResponseBytes) {
+    entry.maxResponseBytes = static_cast<double>(http.max_response_bytes);
+  }
+  if (http.oauth.has_value()) {
+    entry.oauth = BuildOAuthWire(*http.oauth);
+  }
+  return entry;
 }
 
 }  // namespace
@@ -771,131 +1136,6 @@ Result<McpConfig> LoadMcpConfigFile(const std::string& path,
   return std::move(parsed.config);
 }
 
-namespace {
-
-Status MergeProjectMcpConfig(McpConfig& merged,
-                             ParsedFileResult project_parsed) {
-  if (project_parsed.config.source_path.empty()) {
-    return Ok();
-  }
-  if (merged.source_path.empty()) {
-    merged.source_path = project_parsed.config.source_path;
-  }
-  if (const auto auto_cm = project_parsed.explicit_auto_enable_codemode;
-      auto_cm.has_value()) {
-    merged.auto_enable_codemode = *auto_cm;
-  }
-  for (McpServerDefinition& server : project_parsed.config.servers) {
-    auto it = std::find_if(merged.servers.begin(), merged.servers.end(),
-                           [&](const McpServerDefinition& existing) {
-                             return existing.Name() == server.Name();
-                           });
-    if (it != merged.servers.end()) {
-      *it = std::move(server);
-    } else {
-      merged.servers.push_back(std::move(server));
-    }
-  }
-  for (ParsedPolicyOverride& ov : project_parsed.overrides) {
-    auto it = std::find_if(merged.servers.begin(), merged.servers.end(),
-                           [&](const McpServerDefinition& existing) {
-                             return existing.Name() == ov.name;
-                           });
-    if (it == merged.servers.end()) {
-      return Fail(ErrorCode::kInvalidArgument,
-                  "project MCP override '" + ov.name +
-                      "' does not match any user-level MCP server");
-    }
-    if (const auto en = ov.enabled; en.has_value()) {
-      it->enabled = *en;
-    }
-    if (const auto exp = ov.exposure; exp.has_value()) {
-      it->exposure = *exp;
-    }
-    if (auto& te = ov.tool_exposure; te.has_value()) {
-      it->tool_exposure = std::move(*te);
-    }
-    if (auto& desc = ov.description; desc.has_value()) {
-      it->description = std::move(*desc);
-    }
-    it->override_path = ov.source_path;
-  }
-  return Ok();
-}
-
-Result<glz::generic> BuildStdioServerJson(const McpServerConfig& stdio) {
-  if (stdio.argv.empty() || stdio.argv[0].empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "stdio MCP server requires a command");
-  }
-  glz::generic entry = glz::generic::object_t{};
-  entry["command"] = stdio.argv[0];
-  if (stdio.argv.size() > 1) {
-    glz::generic::array_t args;
-    for (std::size_t i = 1; i < stdio.argv.size(); ++i) {
-      args.emplace_back(stdio.argv[i]);
-    }
-    entry["args"] = args;
-  }
-  if (!stdio.env.empty()) {
-    glz::generic::object_t env_obj;
-    for (const auto& [k, v] : stdio.env) {
-      env_obj[k] = v;
-    }
-    entry["env"] = env_obj;
-  }
-  if (!stdio.cwd.empty()) {
-    entry["cwd"] = stdio.cwd;
-  }
-  if (!stdio.record_path.empty()) {
-    entry["recordPath"] = stdio.record_path;
-  }
-  if (stdio.request_timeout != std::chrono::milliseconds{60000}) {
-    entry["timeout"] =
-        static_cast<double>(stdio.request_timeout.count()) / 1000.0;
-  }
-  return entry;
-}
-
-Result<glz::generic> BuildHttpServerJson(const McpHttpServerConfig& http) {
-  if (!IsHttpUrl(http.url)) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "http MCP server requires an http(s) url");
-  }
-  glz::generic entry = glz::generic::object_t{};
-  entry["type"] = "http";
-  entry["url"] = http.url;
-  if (!http.headers.empty()) {
-    glz::generic::object_t hdr_obj;
-    for (const auto& [k, v] : http.headers) {
-      hdr_obj[k] = v;
-    }
-    entry["headers"] = hdr_obj;
-  }
-  if (http.request_timeout != std::chrono::milliseconds{60000}) {
-    entry["timeout"] =
-        static_cast<double>(http.request_timeout.count()) / 1000.0;
-  }
-  if (http.oauth.has_value()) {
-    const McpOAuthConfig& o = *http.oauth;
-    glz::generic::object_t o_obj;
-    o_obj["clientId"] = o.client_id;
-    if (!o.client_secret.empty()) o_obj["clientSecret"] = o.client_secret;
-    o_obj["authorizationEndpoint"] = o.authorization_endpoint;
-    o_obj["tokenEndpoint"] = o.token_endpoint;
-    if (!o.scope.empty()) o_obj["scope"] = o.scope;
-    if (!o.resource.empty()) o_obj["resource"] = o.resource;
-    if (o.callback_port.has_value()) {
-      o_obj["callbackPort"] = static_cast<double>(*o.callback_port);
-    }
-    if (!o.callback_url.empty()) o_obj["callbackUrl"] = o.callback_url;
-    entry["oauth"] = o_obj;
-  }
-  return entry;
-}
-
-}  // namespace
-
 Result<McpConfig> LoadMcpConfig(const LoadMcpConfigOptions& options) {
   if (const char* explicit_path = std::getenv("PIKE_MCP_CONFIG");
       explicit_path != nullptr && explicit_path[0] != '\0') {
@@ -933,44 +1173,45 @@ Status AddMcpServerConfig(const std::string& path,
                 "MCP server name '" + server.Name() +
                     "' must match [A-Za-z0-9_-]{1,64}");
   }
-  PIKE_ASSIGN_OR_RETURN(glz::generic root, ReadOrCreateConfigRoot(path));
+  PIKE_ASSIGN_OR_RETURN(mcp_config_wire::McpConfigFileWire wire,
+                        ReadOrCreateConfigWire(path));
 
-  PIKE_ASSIGN_OR_RETURN(glz::generic entry,
+  PIKE_ASSIGN_OR_RETURN(mcp_config_wire::McpServerEntryWire entry,
                         server.transport == McpTransport::kStdio
-                            ? BuildStdioServerJson(server.stdio)
-                            : BuildHttpServerJson(server.http));
+                            ? BuildStdioServerWire(server.stdio)
+                            : BuildHttpServerWire(server.http));
 
   if (!server.enabled) {
-    entry["enabled"] = false;
+    entry.enabled = false;
   }
   if (server.exposure != ToolExposure::kCodemode) {
-    entry["exposure"] = std::string{ToolExposureToString(server.exposure)};
+    entry.exposure = std::string{ToolExposureToString(server.exposure)};
   }
   if (!server.tool_exposure.empty()) {
-    glz::generic::object_t te_obj;
+    auto& te_map = entry.toolExposure.emplace();
     for (const auto& [pat, exp] : server.tool_exposure) {
-      te_obj[pat] = std::string{ToolExposureToString(exp)};
+      te_map[pat] = std::string{ToolExposureToString(exp)};
     }
-    entry["toolExposure"] = te_obj;
   }
   if (!server.description.empty()) {
-    entry["description"] = server.description;
+    entry.description = server.description;
   }
 
-  root["mcpServers"].get_object()[server.Name()] = std::move(entry);
-  return WriteConfigRoot(path, root);
+  EnsureServersMap(wire)[server.Name()] = std::move(entry);
+  return WriteConfigWire(path, wire);
 }
 
 Result<bool> RemoveMcpServerConfig(const std::string& path,
                                    std::string_view server_name) {
-  PIKE_ASSIGN_OR_RETURN(glz::generic root, ReadOrCreateConfigRoot(path));
-  auto& servers = root["mcpServers"].get_object();
+  PIKE_ASSIGN_OR_RETURN(mcp_config_wire::McpConfigFileWire wire,
+                        ReadOrCreateConfigWire(path));
+  auto& servers = EnsureServersMap(wire);
   const auto it = servers.find(std::string{server_name});
   if (it == servers.end()) {
     return false;
   }
   servers.erase(it);
-  PIKE_TRY(WriteConfigRoot(path, root));
+  PIKE_TRY(WriteConfigWire(path, wire));
   return true;
 }
 
@@ -979,8 +1220,9 @@ Status UpdateMcpServerConfig(const std::string& path,
                              std::optional<bool> enabled,
                              std::optional<ToolExposure> exposure,
                              bool allow_override_entry) {
-  PIKE_ASSIGN_OR_RETURN(glz::generic root, ReadOrCreateConfigRoot(path));
-  auto& servers = root["mcpServers"].get_object();
+  PIKE_ASSIGN_OR_RETURN(mcp_config_wire::McpConfigFileWire wire,
+                        ReadOrCreateConfigWire(path));
+  auto& servers = EnsureServersMap(wire);
   const std::string key{server_name};
   auto it = servers.find(key);
   if (it == servers.end()) {
@@ -988,21 +1230,26 @@ Status UpdateMcpServerConfig(const std::string& path,
       return Fail(ErrorCode::kNotFound,
                   "MCP server '" + key + "' not found in " + path);
     }
-    servers[key] = glz::generic::object_t{};
+    servers[key] = mcp_config_wire::McpServerEntryWire{};
     it = servers.find(key);
   }
-  if (!it->second.is_object()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "MCP server '" + key + "' entry is not a JSON object");
-  }
+  auto& entry = it->second;
+  const bool keep_defaults = IsOverrideOnlyEntry(entry);
   if (enabled.has_value()) {
-    it->second.get_object()["enabled"] = *enabled;
+    if (*enabled && !keep_defaults) {
+      entry.enabled.reset();
+    } else {
+      entry.enabled = enabled;
+    }
   }
   if (exposure.has_value()) {
-    it->second.get_object()["exposure"] =
-        std::string{ToolExposureToString(*exposure)};
+    if (*exposure == ToolExposure::kCodemode && !keep_defaults) {
+      entry.exposure.reset();
+    } else {
+      entry.exposure = std::string{ToolExposureToString(*exposure)};
+    }
   }
-  return WriteConfigRoot(path, root);
+  return WriteConfigWire(path, wire);
 }
 
 }  // namespace pike::tools

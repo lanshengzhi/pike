@@ -375,3 +375,385 @@ TEST_CASE("MCP config: Add, Update, and Remove persist clean mcpServers JSON") {
   REQUIRE(loaded.has_value());
   CHECK(loaded->servers.empty());
 }
+
+TEST_CASE(
+    "MCP config: Wire Struct decodes $schema, UTF-8 BOM, streamable-http, "
+    "full pi v1.6.0 OAuth, and preserves toolExposure order") {
+  const std::string bom = "\xEF\xBB\xBF";
+  const std::string text = bom + R"({
+    "$schema": "https://example.invalid/mcp.schema.json",
+    "autoEnableCodemode": true,
+    "mcpServers": {
+      "z-http": {
+        "type": "streamable-http",
+        "url": "https://mcp.example/v1",
+        "timeout": 12.5,
+        "toolExposure": {
+          "zeta_*": "direct",
+          "alpha_*": "deferred",
+          "exact_tool": "hidden"
+        },
+        "oauth": {
+          "clientId": "pike-client",
+          "authorizationEndpoint": "https://auth.example/authorize",
+          "tokenEndpoint": "https://auth.example/token",
+          "callbackPort": 8080,
+          "callbackUrl": "http://127.0.0.1:8080/oauth/callback",
+          "clientName": "Pike CLI",
+          "clientRegistration": "dcr",
+          "authServerMetadataUrl": "http://localhost:9000/.well-known/oauth-authorization-server"
+        }
+      },
+      "a-stdio": {
+        "command": "mcp-a",
+        "maxFrameBytes": 1048576,
+        "maxStderrBytes": 8192
+      }
+    }
+  })";
+  const std::string path = FixturePathForTest("mcp-wire-full.json");
+  WriteFile(path, text);
+
+  const auto loaded = pike::tools::LoadMcpConfigFile(path);
+  REQUIRE(loaded.has_value());
+  REQUIRE(loaded->servers.size() == 2);
+  // Registration order from mcpServers is preserved.
+  CHECK(loaded->servers[0].Name() == "z-http");
+  CHECK(loaded->servers[1].Name() == "a-stdio");
+
+  const auto& http_def = loaded->servers[0];
+  CHECK(http_def.transport == pike::tools::McpTransport::kHttp);
+  CHECK(http_def.http.request_timeout == std::chrono::milliseconds{12500});
+  CHECK(http_def.http.initialize_timeout == std::chrono::milliseconds{12500});
+  REQUIRE(http_def.tool_exposure.size() == 3);
+  CHECK(http_def.tool_exposure[0].first == "zeta_*");
+  CHECK(http_def.tool_exposure[0].second == pike::tools::ToolExposure::kDirect);
+  CHECK(http_def.tool_exposure[1].first == "alpha_*");
+  CHECK(http_def.tool_exposure[1].second ==
+        pike::tools::ToolExposure::kDeferred);
+  CHECK(http_def.tool_exposure[2].first == "exact_tool");
+  CHECK(http_def.tool_exposure[2].second == pike::tools::ToolExposure::kHidden);
+  REQUIRE(http_def.http.oauth.has_value());
+  CHECK(http_def.http.oauth->callback_port ==
+        std::optional<std::uint16_t>{8080});
+  CHECK(http_def.http.oauth->callback_url ==
+        "http://127.0.0.1:8080/oauth/callback");
+  CHECK(http_def.http.oauth->client_name == "Pike CLI");
+  CHECK(http_def.http.oauth->client_registration == "dcr");
+  CHECK(http_def.http.oauth->auth_server_metadata_url ==
+        "http://localhost:9000/.well-known/oauth-authorization-server");
+
+  const auto& stdio_def = loaded->servers[1];
+  CHECK(stdio_def.stdio.max_frame_bytes == 1048576);
+  CHECK(stdio_def.stdio.max_stderr_bytes == 8192);
+}
+
+TEST_CASE(
+    "MCP config: round-trip Add, Update, and Remove preserve stdio, HTTP, "
+    "OAuth, recordPath, and override entries") {
+  TempDir dir;
+  const std::string path = dir.Path() + "/nested/mcp.json";
+
+  // Removing from a missing file returns false without failing.
+  auto absent = pike::tools::RemoveMcpServerConfig(path, "missing");
+  REQUIRE(absent.has_value());
+  CHECK(*absent == false);
+
+  pike::tools::McpServerDefinition stdio_def;
+  stdio_def.transport = pike::tools::McpTransport::kStdio;
+  stdio_def.stdio.name = "local-tools";
+  stdio_def.stdio.argv = {"/usr/bin/mcp-local", "--verbose", "--port=0"};
+  stdio_def.stdio.env = {{"TOKEN", "abc"}, {"MODE", "test"}};
+  stdio_def.stdio.cwd = "/tmp/work";
+  stdio_def.stdio.initialize_timeout = std::chrono::milliseconds{4000};
+  stdio_def.stdio.request_timeout = std::chrono::milliseconds{15000};
+  stdio_def.stdio.max_frame_bytes = 2u << 20;
+  stdio_def.stdio.max_stderr_bytes = 16u << 10;
+  stdio_def.stdio.record_path = "/tmp/local-tools.jsonl";
+  stdio_def.enabled = false;
+  stdio_def.exposure = pike::tools::ToolExposure::kDeferred;
+  stdio_def.tool_exposure = {
+      {"read_*", pike::tools::ToolExposure::kDirect},
+      {"write_*", pike::tools::ToolExposure::kHidden},
+  };
+  stdio_def.description = "Local workspace tools";
+  REQUIRE(pike::tools::AddMcpServerConfig(path, stdio_def).has_value());
+
+  pike::tools::McpServerDefinition http_def;
+  http_def.transport = pike::tools::McpTransport::kHttp;
+  http_def.http.name = "remote-api";
+  http_def.http.url = "https://mcp.example/rpc";
+  http_def.http.headers = {{"X-Tenant", "acme"}};
+  http_def.http.initialize_timeout = std::chrono::milliseconds{2500};
+  http_def.http.request_timeout = std::chrono::milliseconds{45000};
+  http_def.http.max_response_bytes = 512u << 10;
+  http_def.http.oauth = pike::tools::McpOAuthConfig{
+      .client_id = "cid-1",
+      .client_secret = "csec-1",
+      .authorization_endpoint = "https://auth.example/authorize",
+      .token_endpoint = "https://auth.example/token",
+      .scope = "mcp.read",
+      .resource = "https://mcp.example/rpc",
+      .callback_port = std::uint16_t{9123},
+      .callback_url = "http://localhost:9123/callback",
+      .client_name = "Pike",
+      .client_registration = "auto",
+      .auth_server_metadata_url =
+          "https://auth.example/.well-known/oauth-authorization-server",
+      .authorize_timeout = std::chrono::milliseconds{90000},
+      .token_timeout = std::chrono::milliseconds{12000},
+  };
+  http_def.exposure = pike::tools::ToolExposure::kDirect;
+  http_def.description = "Remote API";
+  REQUIRE(pike::tools::AddMcpServerConfig(path, http_def).has_value());
+
+  auto loaded = pike::tools::LoadMcpConfigFile(path);
+  REQUIRE(loaded.has_value());
+  REQUIRE(loaded->servers.size() == 2);
+
+  const auto* s_out = FindServer(*loaded, "local-tools");
+  REQUIRE(s_out != nullptr);
+  CHECK(s_out->transport == pike::tools::McpTransport::kStdio);
+  CHECK(s_out->stdio.argv == stdio_def.stdio.argv);
+  CHECK(s_out->stdio.env == stdio_def.stdio.env);
+  CHECK(s_out->stdio.cwd == "/tmp/work");
+  CHECK(s_out->stdio.initialize_timeout == std::chrono::milliseconds{4000});
+  CHECK(s_out->stdio.request_timeout == std::chrono::milliseconds{15000});
+  CHECK(s_out->stdio.max_frame_bytes == (2u << 20));
+  CHECK(s_out->stdio.max_stderr_bytes == (16u << 10));
+  CHECK(s_out->stdio.record_path == "/tmp/local-tools.jsonl");
+  CHECK(s_out->enabled == false);
+  CHECK(s_out->exposure == pike::tools::ToolExposure::kDeferred);
+  CHECK(s_out->tool_exposure == stdio_def.tool_exposure);
+  CHECK(s_out->description == "Local workspace tools");
+
+  const auto* h_out = FindServer(*loaded, "remote-api");
+  REQUIRE(h_out != nullptr);
+  CHECK(h_out->transport == pike::tools::McpTransport::kHttp);
+  CHECK(h_out->http.url == "https://mcp.example/rpc");
+  CHECK(h_out->http.headers == http_def.http.headers);
+  CHECK(h_out->http.initialize_timeout == std::chrono::milliseconds{2500});
+  CHECK(h_out->http.request_timeout == std::chrono::milliseconds{45000});
+  CHECK(h_out->http.max_response_bytes == (512u << 10));
+  CHECK(h_out->exposure == pike::tools::ToolExposure::kDirect);
+  REQUIRE(h_out->http.oauth.has_value());
+  CHECK(h_out->http.oauth->client_id == "cid-1");
+  CHECK(h_out->http.oauth->client_secret == "csec-1");
+  CHECK(h_out->http.oauth->authorization_endpoint ==
+        "https://auth.example/authorize");
+  CHECK(h_out->http.oauth->token_endpoint == "https://auth.example/token");
+  CHECK(h_out->http.oauth->scope == "mcp.read");
+  CHECK(h_out->http.oauth->resource == "https://mcp.example/rpc");
+  CHECK(h_out->http.oauth->callback_port == std::optional<std::uint16_t>{9123});
+  CHECK(h_out->http.oauth->callback_url == "http://localhost:9123/callback");
+  CHECK(h_out->http.oauth->client_name == "Pike");
+  CHECK(h_out->http.oauth->client_registration == "auto");
+  CHECK(h_out->http.oauth->auth_server_metadata_url ==
+        "https://auth.example/.well-known/oauth-authorization-server");
+  CHECK(h_out->http.oauth->authorize_timeout ==
+        std::chrono::milliseconds{90000});
+  CHECK(h_out->http.oauth->token_timeout == std::chrono::milliseconds{12000});
+
+  // Resetting a full server back to defaults works and removes sibling cleanly.
+  REQUIRE(pike::tools::UpdateMcpServerConfig(
+              path, "local-tools", true, pike::tools::ToolExposure::kCodemode)
+              .has_value());
+  auto removed_http = pike::tools::RemoveMcpServerConfig(path, "remote-api");
+  REQUIRE(removed_http.has_value());
+  CHECK(*removed_http == true);
+
+  loaded = pike::tools::LoadMcpConfigFile(path);
+  REQUIRE(loaded.has_value());
+  REQUIRE(loaded->servers.size() == 1);
+  CHECK(loaded->servers[0].Name() == "local-tools");
+  CHECK(loaded->servers[0].enabled == true);
+  CHECK(loaded->servers[0].exposure == pike::tools::ToolExposure::kCodemode);
+
+  // Override-only project entry written via UpdateMcpServerConfig keeps
+  // explicit default values so it overrides a disabled global server.
+  const std::string proj_path = dir.Path() + "/proj/.pike/mcp.json";
+  REQUIRE(
+      pike::tools::UpdateMcpServerConfig(proj_path, "local-tools", true,
+                                         pike::tools::ToolExposure::kCodemode,
+                                         /*allow_override_entry=*/true)
+          .has_value());
+  const std::string agent_dir = dir.Path() + "/agent";
+  REQUIRE(::mkdir(agent_dir.c_str(), 0755) == 0);
+  REQUIRE(pike::tools::AddMcpServerConfig(agent_dir + "/mcp.json", stdio_def)
+              .has_value());
+  ScopedEnv explicit_path{"PIKE_MCP_CONFIG"};
+  explicit_path.Unset();
+  ScopedEnv env_agent{"PIKE_AGENT_DIR"};
+  env_agent.Set(agent_dir);
+  const auto merged = pike::tools::LoadMcpConfig(
+      {.cwd = dir.Path() + "/proj", .project_trusted = true});
+  REQUIRE(merged.has_value());
+  REQUIRE(merged->servers.size() == 1);
+  CHECK(merged->servers[0].enabled == true);
+  CHECK(merged->servers[0].exposure == pike::tools::ToolExposure::kCodemode);
+  CHECK(merged->servers[0].override_path == proj_path);
+}
+
+TEST_CASE(
+    "MCP config: project merge overrides toolExposure, description, "
+    "autoEnableCodemode, and rejects invalid overrides") {
+  TempDir root;
+  const std::string agent_dir = root.Path() + "/agent";
+  const std::string workspace = root.Path() + "/workspace";
+  const std::string proj_pike = workspace + "/.pike";
+  REQUIRE(::mkdir(agent_dir.c_str(), 0755) == 0);
+  REQUIRE(::mkdir(workspace.c_str(), 0755) == 0);
+  REQUIRE(::mkdir(proj_pike.c_str(), 0755) == 0);
+
+  WriteFile(agent_dir + "/mcp.json",
+            R"({
+              "autoEnableCodemode": true,
+              "mcpServers": {
+                "docs": {
+                  "url": "https://docs.example/mcp",
+                  "headers": {"Authorization": "Bearer secret"},
+                  "description": "User docs"
+                }
+              }
+            })");
+  WriteFile(proj_pike + "/mcp.json",
+            R"({
+              "autoEnableCodemode": false,
+              "mcpServers": {
+                "docs": {
+                  "toolExposure": {"search": "direct"},
+                  "description": "Project docs"
+                }
+              }
+            })");
+
+  ScopedEnv explicit_path{"PIKE_MCP_CONFIG"};
+  explicit_path.Unset();
+  ScopedEnv env_agent{"PIKE_AGENT_DIR"};
+  env_agent.Set(agent_dir);
+
+  const auto merged =
+      pike::tools::LoadMcpConfig({.cwd = workspace, .project_trusted = true});
+  REQUIRE(merged.has_value());
+  CHECK(merged->auto_enable_codemode == false);
+  REQUIRE(merged->servers.size() == 1);
+  const auto& docs = merged->servers[0];
+  CHECK(docs.transport == pike::tools::McpTransport::kHttp);
+  CHECK(docs.http.url == "https://docs.example/mcp");
+  REQUIRE(docs.http.headers.size() == 1);
+  CHECK(docs.http.headers[0].second == "Bearer secret");
+  CHECK(docs.description == "Project docs");
+  REQUIRE(docs.tool_exposure.size() == 1);
+  CHECK(docs.tool_exposure[0].first == "search");
+  CHECK(docs.tool_exposure[0].second == pike::tools::ToolExposure::kDirect);
+  CHECK(docs.override_path == proj_pike + "/mcp.json");
+
+  // Override targeting an unknown user server is rejected.
+  WriteFile(proj_pike + "/mcp.json",
+            R"({"mcpServers":{"ghost":{"enabled":false}}})");
+  const auto missing_target =
+      pike::tools::LoadMcpConfig({.cwd = workspace, .project_trusted = true});
+  REQUIRE(!missing_target.has_value());
+  CHECK(missing_target.error().code == pike::ErrorCode::kInvalidArgument);
+  CHECK(missing_target.error().message.find("does not match any user-level") !=
+        std::string::npos);
+
+  // Override attempting to set non-override fields (e.g. headers) is rejected.
+  WriteFile(
+      proj_pike + "/mcp.json",
+      R"({"mcpServers":{"docs":{"enabled":false,"headers":{"X-Hack":"1"}}}})");
+  const auto bad_override =
+      pike::tools::LoadMcpConfig({.cwd = workspace, .project_trusted = true});
+  REQUIRE(!bad_override.has_value());
+  CHECK(bad_override.error().code == pike::ErrorCode::kInvalidArgument);
+  CHECK(bad_override.error().message.find("override can only set") !=
+        std::string::npos);
+}
+
+TEST_CASE(
+    "MCP config: structured diagnostics on unknown fields, wrong types, "
+    "cross-transport fields, invalid OAuth, and malformed JSON") {
+  const std::vector<std::pair<std::string, std::string>> invalid_cases{
+      // Unknown fields at top, server, and oauth levels.
+      {R"({"mcpServers":{},"bogusTopLevel":true})", "unknown field"},
+      {R"({"mcpServers":{"x":{"command":"y","commnad":"typo"}}})",
+       "unknown field"},
+      {R"({"mcpServers":{"x":{"url":"http://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","bogusOAuth":1}}}})",
+       "unknown field"},
+      // Wrong field types caught by Wire Struct decoding.
+      {R"({"autoEnableCodemode":"no"})", "invalid MCP config"},
+      {R"({"mcpServers":[]})", "invalid MCP config"},
+      {R"({"mcpServers":{"x":{"command":"y","enabled":"yes"}}})",
+       "invalid MCP config"},
+      {R"({"mcpServers":{"x":{"command":"y","args":"not-array"}}})",
+       "invalid MCP config"},
+      {R"({"mcpServers":{"x":{"command":"y","timeout":"ten"}}})",
+       "invalid MCP config"},
+      {R"({"mcpServers":{"x":{"command":"y","toolExposure":{"a":123}}}})",
+       "invalid MCP config"},
+      // Cross-transport field mismatches.
+      {R"({"mcpServers":{"x":{"command":"y","headers":{"A":"B"}}}})",
+       "only supported on http"},
+      {R"({"mcpServers":{"x":{"command":"y","maxResponseBytes":1024}}})",
+       "only supported on http"},
+      {R"({"mcpServers":{"x":{"url":"http://x","args":["--a"]}}})",
+       "only supported on stdio"},
+      {R"({"mcpServers":{"x":{"url":"http://x","env":{"A":"B"}}}})",
+       "only supported on stdio"},
+      {R"({"mcpServers":{"x":{"url":"http://x","cwd":"/tmp"}}})",
+       "only supported on stdio"},
+      {R"({"mcpServers":{"x":{"url":"http://x","maxFrameBytes":1024}}})",
+       "only supported on stdio"},
+      {R"({"mcpServers":{"x":{"url":"http://x","maxStderrBytes":1024}}})",
+       "only supported on stdio"},
+      // OAuth field validation (pi v1.6.0 parity).
+      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","callbackPort":0}}}})",
+       "1..65535"},
+      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","callbackPort":8080.5}}}})",
+       "1..65535"},
+      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","callbackUrl":"https://example.com/cb"}}}})",
+       "http URI on localhost"},
+      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","callbackUrl":"http://127.0.0.1:8080/cb?q=1"}}}})",
+       "without query or fragment"},
+      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","callbackPort":8081,"callbackUrl":"http://127.0.0.1:8080/cb"}}}})",
+       "different ports"},
+      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","clientName":"   "}}}})",
+       "non-empty string"},
+      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","clientRegistration":"bogus"}}}})",
+       "\"auto\", \"dcr\", or \"cimd\""},
+      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","authServerMetadataUrl":"http://remote.example/meta"}}}})",
+       "https URL"},
+      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","authorizeTimeoutMs":-5}}}})",
+       "must be positive"},
+      {R"({"mcpServers":{"x":{"command":"y","exposure":"bogus"}}})",
+       "invalid MCP exposure"},
+  };
+
+  for (const auto& [text, needle] : invalid_cases) {
+    CAPTURE(text);
+    const std::string path = FixturePathForTest("invalid-wire.json");
+    WriteFile(path, text);
+    const auto loaded = pike::tools::LoadMcpConfigFile(path);
+    CHECK(!loaded.has_value());
+    if (!loaded.has_value()) {
+      CHECK(loaded.error().code == pike::ErrorCode::kInvalidArgument);
+      CHECK(loaded.error().message.find(needle) != std::string::npos);
+    }
+  }
+
+  // Malformed JSON and non-object roots return kParseError.
+  const std::vector<std::string> parse_error_cases{
+      "{not valid json",
+      "[1, 2, 3]",
+  };
+  for (const auto& text : parse_error_cases) {
+    CAPTURE(text);
+    const std::string path = FixturePathForTest("malformed.json");
+    WriteFile(path, text);
+    const auto loaded = pike::tools::LoadMcpConfigFile(path);
+    CHECK(!loaded.has_value());
+    if (!loaded.has_value()) {
+      CHECK(loaded.error().code == pike::ErrorCode::kParseError);
+    }
+  }
+}
