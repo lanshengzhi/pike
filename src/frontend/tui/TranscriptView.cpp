@@ -2,6 +2,7 @@
 
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
+#include "ToolRenderers.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/ImageUtils.hpp"
 
@@ -18,21 +19,6 @@
 
 namespace pike::tui {
 namespace {
-
-constexpr int kCollapsedToolPreviewLines = 6;
-constexpr std::size_t kCollapsedToolPreviewBytes = 1200;
-
-std::string TailBytes(std::string_view text, std::size_t max_bytes) {
-  if (text.size() <= max_bytes) {
-    return std::string{text};
-  }
-  std::size_t start = text.size() - max_bytes;
-  while (start < text.size() &&
-         (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) {
-    ++start;
-  }
-  return "...\n" + std::string{text.substr(start)};
-}
 
 std::vector<std::string> SplitRawLines(std::string_view text) {
   std::vector<std::string> out;
@@ -179,21 +165,6 @@ constexpr std::string_view kOsc133ZoneStart = "\x1b]133;A\x07";
 constexpr std::string_view kOsc133ZoneEnd = "\x1b]133;B\x07";
 constexpr std::string_view kOsc133ZoneFinal = "\x1b]133;C\x07";
 
-struct OutputLayout {
-  int pad{0};
-  int content_w{1};
-  std::string left_pad{};
-};
-
-OutputLayout ComputeOutputLayout(int requested_pad, int width) {
-  const int pad = std::clamp(requested_pad, 0, std::max(0, (width - 1) / 2));
-  return OutputLayout{
-      .pad = pad,
-      .content_w = std::max(1, width - pad * 2),
-      .left_pad = std::string(static_cast<std::size_t>(pad), ' '),
-  };
-}
-
 std::string_view TrimWhitespace(std::string_view text) {
   while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
                            text.front() == '\r' || text.front() == '\n')) {
@@ -244,85 +215,6 @@ void ApplyOsc133Zone(std::vector<std::string>& lines) {
     lines.back().insert(
         0, std::string{kOsc133ZoneEnd} + std::string{kOsc133ZoneFinal});
   }
-}
-
-std::string ApplyBaseStyle(std::string_view text, std::string_view fg_sgr,
-                           std::string_view bg_sgr, bool italic) {
-  const std::string base_sgr =
-      std::string{bg_sgr} + std::string{fg_sgr} + (italic ? "\x1b[3m" : "");
-  if (base_sgr.empty()) {
-    return std::string{text};
-  }
-
-  std::string out;
-  out.reserve(text.size() + base_sgr.size() * 2 + 8);
-  out += base_sgr;
-
-  std::size_t i = 0;
-  while (i < text.size()) {
-    if (text[i] == '\x1b') {
-      const std::size_t seq_len = MatchAnsiSequence(text, i);
-      const std::string_view seq = text.substr(i, seq_len);
-      if (seq_len >= 3 && seq[1] == '[' && seq.back() == 'm') {
-        const std::string_view params = seq.substr(2, seq_len - 3);
-        if (params.empty() || params == "0") {
-          out.append(seq);
-          if (i + seq_len < text.size()) {
-            out += base_sgr;
-          }
-        } else if (params == "23" && italic) {
-          // Keep outer italic active across nested emphasis spans.
-        } else if (params == "39" && !fg_sgr.empty()) {
-          out += fg_sgr;
-        } else if (params == "49" && !bg_sgr.empty()) {
-          out += bg_sgr;
-        } else {
-          out.append(seq);
-        }
-      } else {
-        out.append(seq);
-      }
-      i += seq_len;
-      continue;
-    }
-    out.push_back(text[i]);
-    ++i;
-  }
-
-  if (!out.ends_with("\x1b[0m")) {
-    out += "\x1b[0m";
-  }
-  return out;
-}
-
-std::vector<std::string> RenderBoxedLines(
-    const std::vector<std::string>& content_lines, int width, int pad,
-    ThemeToken bg_token, std::string_view default_fg_sgr, const Theme& theme) {
-  if (content_lines.empty()) {
-    return {};
-  }
-  const std::string bg_sgr = theme.BgSgr(bg_token);
-  const std::string left_pad(static_cast<std::size_t>(pad), ' ');
-  const std::string blank_pad_line = ApplyBaseStyle(
-      std::string(static_cast<std::size_t>(width), ' '), "", bg_sgr, false);
-
-  std::vector<std::string> out;
-  out.reserve(content_lines.size() + 2);
-  out.push_back(blank_pad_line);
-  for (const std::string& line : content_lines) {
-    std::string padded = left_pad + line;
-    int vis = VisibleWidth(padded);
-    if (vis > width) {
-      padded = SliceByColumn(padded, 0, width).text;
-      vis = VisibleWidth(padded);
-    }
-    if (vis < width) {
-      padded.append(static_cast<std::size_t>(width - vis), ' ');
-    }
-    out.push_back(ApplyBaseStyle(padded, default_fg_sgr, bg_sgr, false));
-  }
-  out.push_back(blank_pad_line);
-  return out;
 }
 
 MarkdownRenderOptions MakeMarkdownOptions(
@@ -436,72 +328,25 @@ std::vector<std::string> RenderAssistantRecord(
   return out;
 }
 
-std::vector<std::string> SelectToolDisplayLines(const std::string& content,
-                                                bool expand_tools,
-                                                const Theme& theme) {
-  const std::string clipped =
-      expand_tools ? content : TailBytes(content, kCollapsedToolPreviewBytes);
-  const std::vector<std::string> raw_lines = SplitRawLines(clipped);
-  if (expand_tools ||
-      static_cast<int>(raw_lines.size()) <= kCollapsedToolPreviewLines) {
-    return raw_lines;
-  }
-  const std::size_t keep = static_cast<std::size_t>(kCollapsedToolPreviewLines);
-  const std::size_t hidden = raw_lines.size() - keep;
-  std::vector<std::string> display;
-  display.reserve(keep + 1);
-  display.push_back(theme.Dim("... (" + std::to_string(hidden) +
-                              " more lines — Ctrl+O to expand)"));
-  for (std::size_t i = raw_lines.size() - keep; i < raw_lines.size(); ++i) {
-    display.push_back(raw_lines[i]);
-  }
-  return display;
-}
-
 std::vector<std::string> RenderToolRecord(
     const pike::session::ToolExecutionRecord& value, int width,
     const Theme& theme, const TranscriptRenderOptions& options,
     std::unordered_map<std::string, std::uint32_t>& image_ids,
     std::uint32_t& next_kitty_image_id) {
-  std::vector<std::string> out;
-  const ThemeToken border_tok =
-      value.success ? ThemeToken::kBorderMuted : ThemeToken::kError;
-  const std::string bar = theme.Fg(border_tok, "│ ");
-  const std::string safe_tool_name = SanitizeUntrustedOneLine(value.tool_name);
-  std::string header =
-      theme.Bold(theme.Fg(ThemeToken::kToolTitle, "tool> " + safe_tool_name)) +
-      " " +
-      theme.Fg(value.success ? ThemeToken::kSuccess : ThemeToken::kError,
-               value.success ? "[ok]" : "[failed]");
-  if (!options.expand_tools && !value.content.empty()) {
-    header += theme.Dim("  (Ctrl+O expand)");
-  }
-  out.push_back(bar + TruncateToWidth(header, std::max(1, width - 2)));
-
-  if (!value.arguments_json.empty()) {
-    const std::string safe_args =
-        SanitizeUntrustedOneLine(value.arguments_json);
-    const std::string args =
-        "  " + TruncateToWidth(safe_args, std::max(1, width - 4));
-    out.push_back(bar + theme.Fg(ThemeToken::kMuted, args));
-  }
-  if (!value.content.empty()) {
-    const int body_w = std::max(1, width - 2);
-    const std::string safe_content = SanitizeUntrustedOutput(value.content);
-    for (const std::string& raw :
-         SelectToolDisplayLines(safe_content, options.expand_tools, theme)) {
-      ThemeToken tok = ThemeToken::kToolOutput;
-      if (value.tool_name == "edit" && raw.starts_with('+')) {
-        tok = ThemeToken::kToolDiffAdded;
-      } else if (value.tool_name == "edit" && raw.starts_with('-')) {
-        tok = ThemeToken::kToolDiffRemoved;
-      }
-      for (const std::string& wline :
-           WrapAnsiText(theme.Fg(tok, raw), body_w)) {
-        out.push_back(bar + wline);
-      }
-    }
-  }
+  const ToolCardInput card_input{
+      .tool_name = value.tool_name,
+      .arguments_json = value.arguments_json,
+      .content = value.content,
+      .error_message = value.error_message,
+      .details_json = value.details_json,
+      .state = value.success ? ToolCardState::kSuccess : ToolCardState::kError,
+  };
+  const ToolCardOptions card_options{
+      .expanded = options.expand_tools,
+      .output_pad = options.output_pad,
+  };
+  std::vector<std::string> out =
+      RenderToolExecutionCard(card_input, width, theme, card_options);
   if (!value.content_blocks.empty()) {
     auto imgs =
         RenderContentImages(value.content_blocks, "tool:" + value.tool_call_id,
