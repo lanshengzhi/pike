@@ -4,11 +4,13 @@
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/session/SessionDirectory.hpp"
 #include "pike/support/AlwaysFalse.hpp"
+#include "pike/support/ImageUtils.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -212,6 +214,9 @@ void TuiController::Start() {
   last_escape_at_.reset();
 
   status_message_.clear();
+  ClearPendingImages();
+  clipboard_read_in_flight_ = false;
+  ++clipboard_paste_generation_;
   base_ = runtime_.Session().Snapshot();
   history_.SeedFromRecords(base_);
   ResetHistoryCursor(history_cursor_, history_);
@@ -265,6 +270,8 @@ void TuiController::Stop() {
   CancelFlashTimer();
   StopTerminalProgressKeepalive();
   pending_model_refresh_after_reload_ = false;
+  clipboard_read_in_flight_ = false;
+  ++clipboard_paste_generation_;
   active_model_refresh_op_.Cancel();
   active_model_refresh_op_ = {};
   host_.SetKeepAwake(false);
@@ -457,6 +464,9 @@ void TuiController::HandleSessionReplaced(
     const pike::session::SessionReplaced& payload) {
   host_.SetKeepAwake(false);
   pending_prompt_.clear();
+  ClearPendingImages();
+  clipboard_read_in_flight_ = false;
+  ++clipboard_paste_generation_;
   interrupt_retries_ = 0;
   ClearOAuthBlocked();
   resting_program_status_ = ProgramStatus{.state = ProgramStatusState::kIdle};
@@ -862,6 +872,10 @@ bool TuiController::HandleAppShortcutKey(const InputEvent& event) {
     DequeuePromptsToEditor();
     return true;
   }
+  if (keybindings_.Matches(event, "app.clipboard.pasteImage")) {
+    StartClipboardPaste();
+    return true;
+  }
   if (keybindings_.Matches(event, "app.session.new")) {
     StartNewSession();
     return true;
@@ -879,7 +893,7 @@ bool TuiController::HandleAppShortcutKey(const InputEvent& event) {
     return true;
   }
   if (keybindings_.Matches(event, "app.exit")) {
-    if (editor_.empty()) {
+    if (editor_.empty() && pending_images_.empty()) {
       RequestExit(0);
     } else {
       editor_.DeleteAtCursor();
@@ -906,6 +920,16 @@ void TuiController::HandleEditorKey(const InputEvent& event) {
     return;
   }
   if (keybindings_.Matches(event, "tui.editor.deleteCharBackward")) {
+    if (editor_.empty() && !pending_images_.empty()) {
+      PopPendingImage();
+      status_message_ = pending_images_.empty()
+                            ? "removed draft image"
+                            : "removed draft image (" +
+                                  std::to_string(pending_images_.size()) +
+                                  " remaining)";
+      Render();
+      return;
+    }
     editor_.Backspace();
     AfterEditorEdit();
     return;
@@ -1121,9 +1145,128 @@ void TuiController::AfterEditorEdit() {
 void TuiController::ClearEditor() {
   jump_mode_ = JumpMode::kNone;
   editor_.Clear();
+  ClearPendingImages();
   editor_scroll_ = 0;
   ResetHistoryCursor(history_cursor_, history_);
   overlays_.CloseCompletion();
+}
+
+void TuiController::AppendPendingImage(pike::ai::ImageBlock block,
+                                       PendingImageMeta meta) {
+  pending_images_.push_back(std::move(block));
+  pending_image_meta_.push_back(meta);
+}
+
+void TuiController::PopPendingImage() {
+  if (!pending_images_.empty()) {
+    pending_images_.pop_back();
+  }
+  if (!pending_image_meta_.empty()) {
+    pending_image_meta_.pop_back();
+  }
+}
+
+void TuiController::ClearPendingImages() noexcept {
+  pending_images_.clear();
+  pending_image_meta_.clear();
+}
+
+void TuiController::StartClipboardPaste() {
+  const bool closed_completion = overlays_.IsCompletionOpen();
+  overlays_.CloseCompletion();
+  if (clipboard_read_in_flight_) {
+    if (closed_completion) {
+      Render();
+    }
+    return;
+  }
+
+  clipboard_read_in_flight_ = true;
+  const std::uint64_t generation = clipboard_paste_generation_;
+  host_.ReadClipboardAsync(
+      [this, alive = alive_, generation](ClipboardReadResult result) {
+        if (!*alive || exit_requested_ ||
+            generation != clipboard_paste_generation_) {
+          return;
+        }
+        clipboard_read_in_flight_ = false;
+        HandleClipboardReadResult(std::move(result));
+      });
+  if (closed_completion && clipboard_read_in_flight_) {
+    Render();
+  }
+}
+
+void TuiController::HandleClipboardReadResult(ClipboardReadResult result) {
+  switch (result.kind) {
+    case ClipboardReadResult::Kind::kImage: {
+      if (base_.resources.settings.images.block_images) {
+        status_message_ =
+            "clipboard image blocked by settings (images.blockImages=true)";
+        Render();
+        return;
+      }
+      const std::span<const std::uint8_t> bytes{result.bytes};
+      const std::optional<std::string> detected_mime =
+          pike::DetectSupportedImageMimeType(bytes);
+      if (!detected_mime.has_value()) {
+        status_message_ = "clipboard image format is unsupported or invalid";
+        Render();
+        return;
+      }
+      const std::optional<pike::ImageDimensions> dims =
+          pike::ParseImageDimensions(bytes, *detected_mime);
+      pike::ai::ImageBlock block{
+          .data = pike::Base64Encode(bytes),
+          .mime_type = *detected_mime,
+      };
+      const PendingImageMeta meta{
+          .width = dims.has_value() ? dims->width : 0,
+          .height = dims.has_value() ? dims->height : 0,
+          .byte_size = bytes.size(),
+      };
+      AppendPendingImage(std::move(block), meta);
+      const std::string read_note = pike::FormatImageReadNote(
+          *detected_mime, dims, bytes.size(),
+          base_.resources.settings.images.auto_resize);
+      status_message_ = "attached image #" +
+                        std::to_string(pending_images_.size()) + " (" +
+                        *detected_mime + ")";
+      if (const std::size_t nl = read_note.find('\n');
+          nl != std::string::npos && nl + 1 < read_note.size()) {
+        status_message_ += " " + read_note.substr(nl + 1);
+      }
+      Render();
+      return;
+    }
+    case ClipboardReadResult::Kind::kText: {
+      if (result.text.empty()) {
+        status_message_ = "clipboard is empty";
+        Render();
+        return;
+      }
+      editor_.InsertPaste(result.text);
+      AfterEditorEdit();
+      return;
+    }
+    case ClipboardReadResult::Kind::kEmpty:
+      status_message_ = "clipboard is empty";
+      Render();
+      return;
+    case ClipboardReadResult::Kind::kUnavailable:
+      status_message_ = result.error_message.empty()
+                            ? std::string{"clipboard unavailable"}
+                            : std::move(result.error_message);
+      Render();
+      return;
+    case ClipboardReadResult::Kind::kError:
+      status_message_ =
+          result.error_message.empty()
+              ? std::string{"failed to read clipboard"}
+              : "failed to read clipboard: " + result.error_message;
+      Render();
+      return;
+  }
 }
 
 // ---- Clipboard, External Editor & Exit -----------------------------------
@@ -1346,7 +1489,7 @@ void TuiController::HandleCtrlC() {
     RequestExit(0);
     return;
   }
-  if (!editor_.empty()) {
+  if (!editor_.empty() || !pending_images_.empty()) {
     ClearEditor();
   }
   last_ctrl_c_at_ = now;
@@ -1373,7 +1516,7 @@ void TuiController::HandleEscape() {
     Render();
     return;
   }
-  if (!TrimAscii(editor_.text()).empty()) {
+  if (!TrimAscii(editor_.text()).empty() || !pending_images_.empty()) {
     last_escape_at_.reset();
     return;
   }

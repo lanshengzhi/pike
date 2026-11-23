@@ -585,7 +585,7 @@ TEST_CASE(
   KeybindingsManager kb;
   TerminalInputParser parser;
 
-  CHECK(kb.Definitions().size() == 70);
+  CHECK(kb.Definitions().size() == 71);
 
   CHECK(kb.KeysFor("tui.editor.cursorWordLeft") ==
         std::vector<std::string>{"alt+left", "ctrl+left", "alt+b"});
@@ -745,4 +745,44 @@ TEST_CASE(
         std::vector<std::string>{"alt+k"});
   CHECK(kb.KeysFor("tui.altScreen.lineDown") ==
         std::vector<std::string>{"alt+j"});
+}
+
+TEST_CASE(
+    "Keybindings: Slice 9 app.clipboard.pasteImage default, parsing, and JSON "
+    "override") {
+  KeybindingsManager kb;
+  TerminalInputParser parser;
+
+  CHECK(kb.Definitions().size() == 71);
+  CHECK(kb.KeysFor("app.clipboard.pasteImage") ==
+        std::vector<std::string>{"ctrl+v"});
+
+  const auto ctrl_v = parser.Feed("\x16");
+  REQUIRE(ctrl_v.size() == 1);
+  CHECK(kb.Matches(ctrl_v[0], "app.clipboard.pasteImage"));
+
+  const auto kitty_ctrl_v = parser.Feed("\x1b[118;5u");
+  REQUIRE(kitty_ctrl_v.size() == 1);
+  CHECK(kb.Matches(kitty_ctrl_v[0], "app.clipboard.pasteImage"));
+
+  std::string err;
+  kb.LoadFromJsonString(R"({"app.clipboard.pasteImage": "alt+v"})", &err);
+  CHECK(err.empty());
+  CHECK(kb.Warnings().empty());
+  CHECK(kb.KeysFor("app.clipboard.pasteImage") ==
+        std::vector<std::string>{"alt+v"});
+
+  err.clear();
+  kb.LoadFromJsonString(R"({"app.clipboard.pasteImage": ["ctrl+v", "alt+v"]})",
+                        &err);
+  CHECK(err.empty());
+  CHECK(kb.Warnings().empty());
+  CHECK(kb.KeysFor("app.clipboard.pasteImage") ==
+        std::vector<std::string>{"ctrl+v", "alt+v"});
+
+  err.clear();
+  kb.LoadFromJsonString(R"({"app.clipboard.pasteImage": []})", &err);
+  CHECK(err.empty());
+  CHECK(kb.Warnings().empty());
+  CHECK(kb.KeysFor("app.clipboard.pasteImage").empty());
 }

@@ -12,6 +12,7 @@
 #include "TerminalInput.hpp"
 #include "Theme.hpp"
 #include "TranscriptView.hpp"
+#include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
@@ -118,6 +119,13 @@ class TuiController final : public OverlayHost {
   }
   [[nodiscard]] bool ExpandTools() const noexcept { return expand_tools_; }
   [[nodiscard]] bool HideThinking() const noexcept { return hide_thinking_; }
+  [[nodiscard]] const std::vector<pike::ai::ImageBlock>& PendingImages()
+      const noexcept {
+    return pending_images_;
+  }
+  [[nodiscard]] bool ClipboardReadInFlight() const noexcept {
+    return clipboard_read_in_flight_;
+  }
   [[nodiscard]] bool ExitRequested() const noexcept { return exit_requested_; }
   [[nodiscard]] int ExitCode() const noexcept { return exit_code_; }
 
@@ -173,6 +181,8 @@ class TuiController final : public OverlayHost {
 
   void CopySelectionOrLastAssistant();
   void CopyLastAssistantMessage();
+  void StartClipboardPaste();
+  void HandleClipboardReadResult(ClipboardReadResult result);
   void OpenExternalEditor();
   void RequestExit(int code);
 
@@ -192,6 +202,7 @@ class TuiController final : public OverlayHost {
   void RefreshStartupHeader();
   void Render();
   void AppendQueuedDock(std::vector<std::string>& dock, int width);
+  [[nodiscard]] std::string FormatPendingImageChips() const;
   int AppendEditorDock(std::vector<std::string>& dock,
                        CursorPosition& cursor_out, int width, int rows,
                        bool bash_mode, int padding_x, int layout_width);
@@ -263,6 +274,16 @@ class TuiController final : public OverlayHost {
   [[nodiscard]] std::vector<SelectorItem> BuildMcpItems() const;
   void OpenMcpOverlay();
   void OpenHotkeysOverlay();
+
+  struct PendingImageMeta {
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::size_t byte_size{0};
+  };
+
+  void AppendPendingImage(pike::ai::ImageBlock block, PendingImageMeta meta);
+  void PopPendingImage();
+  void ClearPendingImages() noexcept;
 
   enum class JumpMode : std::uint8_t {
     kNone = 0,
@@ -357,6 +378,12 @@ class TuiController final : public OverlayHost {
   std::string compaction_reason_{};
   std::optional<pike::OpId> spinner_timer_{};
   std::size_t spinner_frame_index_{0};
+
+  // ---- Draft clipboard images -------------------------------------------
+  std::vector<pike::ai::ImageBlock> pending_images_{};
+  std::vector<PendingImageMeta> pending_image_meta_{};
+  bool clipboard_read_in_flight_{false};
+  std::uint64_t clipboard_paste_generation_{0};
 };
 
 }  // namespace pike::tui::detail

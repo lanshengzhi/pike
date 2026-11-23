@@ -11,6 +11,7 @@
   "supported": {
     "$schema": {},
     "app.clear": {},
+    "app.clipboard.pasteImage": {},
     "app.editor.external": {},
     "app.exit": {},
     "app.interrupt": {},
@@ -83,10 +84,6 @@
   },
   "excluded": {},
   "deferred": {
-    "app.clipboard.pasteImage": {
-      "issue": "#28",
-      "reason": "Clipboard image/text paste keybinding is planned for Phase 7 TUI parity."
-    },
     "app.models.reorderDown": {
       "issue": "#28",
       "reason": "Reordering scoped models in /scoped-models is planned for Phase 7 TUI parity."

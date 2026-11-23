@@ -368,6 +368,7 @@ add_executable(pike_tests
   tests/tui/TerminalSanitizeTest.cpp
   tests/tui/PromptEditorTest.cpp
   tests/tui/InputHistoryTest.cpp
+  tests/tui/ClipboardPasteTest.cpp
   tests/tui/CompletionTest.cpp
   tests/tui/DifferentialRendererTest.cpp
   tests/tui/KeepAwakeAndNotifyTest.cpp

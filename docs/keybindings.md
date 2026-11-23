@@ -105,6 +105,7 @@ Pike loads user keybinding overrides from `~/.pike/agent/keybindings.json` (over
 | `app.message.copy` | `ctrl+x` | Copy selection or the last assistant message (OSC 52). |
 | `app.message.followUp` | `alt+enter` | Queue a Follow-Up Message while a Prompt Run is active. |
 | `app.message.dequeue` | `alt+up` | Restore pending Prompt Queue messages back into the editor. |
+| `app.clipboard.pasteImage` | `ctrl+v` | Paste image or text from the system clipboard. |
 | `app.session.new` | *(unbound)* | Start a new session (`/new`). |
 | `app.session.tree` | *(unbound)* | Open the session tree overlay (`/tree`). |
 | `app.session.fork` | *(unbound)* | Fork the current session (`/fork`). |

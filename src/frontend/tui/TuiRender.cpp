@@ -494,7 +494,62 @@ std::string ComposeFooterLine2(std::string styled_left,
   return styled_left;
 }
 
+std::string ShortImageFormatLabel(std::string_view mime_type) {
+  constexpr std::string_view kPrefix = "image/";
+  if (mime_type.starts_with(kPrefix)) {
+    return std::string{mime_type.substr(kPrefix.size())};
+  }
+  return mime_type.empty() ? std::string{"image"} : std::string{mime_type};
+}
+
+std::string FormatByteSizeCompact(std::size_t bytes) {
+  char buf[32];
+  if (bytes < 1024) {
+    std::snprintf(buf, sizeof(buf), "%zuB", bytes);
+    return buf;
+  }
+  if (bytes < 1024 * 1024) {
+    std::snprintf(buf, sizeof(buf), "%.1fKB",
+                  static_cast<double>(bytes) / 1024.0);
+    return buf;
+  }
+  std::snprintf(buf, sizeof(buf), "%.1fMB",
+                static_cast<double>(bytes) / (1024.0 * 1024.0));
+  return buf;
+}
+
 }  // namespace
+
+std::string TuiController::FormatPendingImageChips() const {
+  std::string out;
+  for (std::size_t i = 0; i < pending_images_.size(); ++i) {
+    if (i > 0) {
+      out += "  ";
+    }
+    std::string chip = "[image #" + std::to_string(i + 1) + " " +
+                       ShortImageFormatLabel(pending_images_[i].mime_type);
+    if (i < pending_image_meta_.size()) {
+      const PendingImageMeta& meta = pending_image_meta_[i];
+      if (meta.width > 0 && meta.height > 0) {
+        chip += " " + std::to_string(meta.width) + "x" +
+                std::to_string(meta.height);
+      } else if (meta.byte_size > 0) {
+        chip += " " + FormatByteSizeCompact(meta.byte_size);
+      }
+    }
+    chip.push_back(']');
+    out += theme_.Fg(ThemeToken::kAccent, chip);
+  }
+  const std::string backspace_key = FormatActionKeyLabel(
+      keybindings_, "tui.editor.deleteCharBackward", "Backspace",
+      /*capitalize=*/true);
+  const std::string clear_key = FormatActionKeyLabel(
+      keybindings_, "app.clear", "Ctrl+C", /*capitalize=*/true);
+  out += theme_.Fg(ThemeToken::kDim, "  (" + backspace_key +
+                                         " on empty removes last, " +
+                                         clear_key + " clears)");
+  return out;
+}
 
 void TuiController::OnLiveStateStart() {
   git_watcher_.emplace(runtime_.Loop());
@@ -702,6 +757,15 @@ int TuiController::AppendEditorDock(std::vector<std::string>& dock,
   const std::size_t caret = editor_.cursor();
   const std::string left_pad(static_cast<std::size_t>(padding_x), ' ');
 
+  int chip_lines = 0;
+  if (!pending_images_.empty()) {
+    const std::string chip_line = FormatPendingImageChips();
+    for (const std::string& wline : WrapAnsiText(chip_line, layout_width)) {
+      dock.push_back(left_pad + wline);
+      ++chip_lines;
+    }
+  }
+
   int rendered_count = 0;
   for (int i = 0; i < visible_lines; ++i) {
     const int idx = editor_scroll_ + i;
@@ -741,7 +805,7 @@ int TuiController::AppendEditorDock(std::vector<std::string>& dock,
       hidden_below > 0 ? CreateScrollBorderText("↓", hidden_below, width)
                        : RepeatRule(width);
   dock.push_back(theme_.Fg(border_token, bottom_border));
-  return visible_lines;
+  return visible_lines + chip_lines;
 }
 
 void TuiController::BuildDock(std::vector<std::string>& dock,
