@@ -122,6 +122,33 @@ class DifferentialRenderer {
   // Handles a primary device attributes (`\x1b[?...c`) sentinel reply.
   void OnDeviceAttributesReply();
 
+  // Configures PIKE_PROGRAM_STATUS override (`kAuto`, `kForceEnable`,
+  // `kForceDisable`).
+  void SetProgramStatusOverride(ProgramStatusOverride override) noexcept {
+    program_status_override_ = override;
+  }
+
+  // Handles an OSC 7501 program status feature-detection reply.
+  void OnProgramStatusReply();
+
+  // Emits an OSC 7501 program status report when supported (or stores it until
+  // `OnProgramStatusReply()` confirms support).
+  void SetProgramStatus(const ProgramStatus& status);
+
+  // Emits a sanitized OSC 0 window title sequence.
+  void SetWindowTitle(std::string_view title);
+
+  // Emits an OSC 9;4 progress sequence (`true` = indeterminate, `false` =
+  // clear) and updates `terminal_progress_active()`.
+  void SetTerminalProgress(bool active);
+
+  [[nodiscard]] bool program_status_supported() const noexcept {
+    return program_status_supported_;
+  }
+  [[nodiscard]] bool terminal_progress_active() const noexcept {
+    return terminal_progress_active_;
+  }
+
   [[nodiscard]] bool kitty_keyboard_active() const noexcept {
     return kitty_keyboard_active_;
   }
@@ -187,6 +214,7 @@ class DifferentialRenderer {
   void CollectKittyIds(const std::vector<std::string>& lines,
                        std::set<std::uint32_t>& out) const;
   void AppendKeyboardProtocolTeardown(std::string& out);
+  void AppendStatusTeardown(std::string& out);
   void EnableModifyOtherKeysIfNeeded();
 
   int out_fd_{-1};
@@ -208,6 +236,11 @@ class DifferentialRenderer {
   bool kitty_keyboard_active_{false};
   bool modify_other_keys_active_{false};
   int pending_keyboard_da_queries_{0};
+  ProgramStatusOverride program_status_override_{ProgramStatusOverride::kAuto};
+  bool program_status_supported_{false};
+  bool program_status_query_pending_{false};
+  std::optional<ProgramStatus> last_program_status_{};
+  bool terminal_progress_active_{false};
   std::uint64_t full_redraw_count_{0};
 
   // Differential state.

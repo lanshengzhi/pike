@@ -546,3 +546,35 @@ TEST_CASE(
   REQUIRE(warnings.size() == 1);
   CHECK(warnings[0].find("export") != std::string::npos);
 }
+
+TEST_CASE("Keybindings and Capabilities: app.suspend and PIKE_PROGRAM_STATUS") {
+  KeybindingsManager kb;
+  CHECK(kb.KeysFor("app.suspend") == std::vector<std::string>{"ctrl+z"});
+
+  TerminalInputParser parser;
+  const auto ctrl_z = parser.Feed("\x1a");
+  REQUIRE(ctrl_z.size() == 1);
+  CHECK(kb.Matches(ctrl_z[0], "app.suspend"));
+
+  std::string err;
+  kb.LoadFromJsonString(R"({"app.suspend": "alt+z"})", &err);
+  CHECK(err.empty());
+  CHECK(kb.Warnings().empty());
+  CHECK(kb.KeysFor("app.suspend") == std::vector<std::string>{"alt+z"});
+
+  Settings settings;
+  auto lookup_on = [](std::string_view key) -> std::optional<std::string> {
+    if (key == "PIKE_PROGRAM_STATUS") return std::string{"1"};
+    return std::nullopt;
+  };
+  CHECK(
+      DetectTerminalCapabilities(settings, lookup_on).program_status_override ==
+      pike::tui::ProgramStatusOverride::kForceEnable);
+  auto lookup_off = [](std::string_view key) -> std::optional<std::string> {
+    if (key == "PIKE_PROGRAM_STATUS") return std::string{"0"};
+    return std::nullopt;
+  };
+  CHECK(DetectTerminalCapabilities(settings, lookup_off)
+            .program_status_override ==
+        pike::tui::ProgramStatusOverride::kForceDisable);
+}

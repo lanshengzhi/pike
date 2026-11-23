@@ -698,3 +698,144 @@ TEST_CASE(
     CHECK_FALSE(renderer.modify_other_keys_active());
   }
 }
+
+TEST_CASE(
+    "DifferentialRenderer: OSC 0 title, OSC 9;4 progress, and OSC 7501 "
+    "negotiation + teardown") {
+  using pike::tui::ProgramStatus;
+  using pike::tui::ProgramStatusBlockedKind;
+  using pike::tui::ProgramStatusOverride;
+  using pike::tui::ProgramStatusState;
+
+  SUBCASE("auto negotiation sends OSC 7501 between Kitty and DA1 and flushes") {
+    std::vector<std::string> writes;
+    DifferentialRenderer renderer(
+        -1, TuiMode::kFullscreen,
+        [&writes](std::string_view chunk) { writes.emplace_back(chunk); });
+
+    renderer.Start();
+    REQUIRE(writes.size() == 1);
+    const std::size_t kitty_pos = writes[0].find("\x1b[>7u\x1b[?u");
+    const std::size_t ps_pos = writes[0].find(pike::tui::kProgramStatusQuery);
+    const std::size_t da_pos = writes[0].find("\x1b[c");
+    REQUIRE(kitty_pos != std::string::npos);
+    REQUIRE(ps_pos != std::string::npos);
+    REQUIRE(da_pos != std::string::npos);
+    CHECK(kitty_pos < ps_pos);
+    CHECK(ps_pos < da_pos);
+    CHECK_FALSE(renderer.program_status_supported());
+
+    // Stored before confirmation: buffered, not written yet.
+    writes.clear();
+    renderer.SetProgramStatus(
+        {.state = ProgramStatusState::kWorking, .app = "pike"});
+    CHECK(writes.empty());
+
+    // Reply arrives before DA1 -> marks supported and flushes stored status.
+    renderer.OnProgramStatusReply();
+    CHECK(renderer.program_status_supported());
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0] == "\x1b]7501;state=working:app=pike\x1b\\");
+
+    // DA1 arrives -> does not unset support; late duplicate reply is ignored.
+    renderer.OnKittyKeyboardProtocolReply(7);
+    writes.clear();
+    renderer.OnDeviceAttributesReply();
+    renderer.OnProgramStatusReply();
+    CHECK(writes.empty());
+
+    // OSC 0 and OSC 9;4 emit cleanly.
+    renderer.SetWindowTitle("pike - test\x07");
+    renderer.SetTerminalProgress(true);
+    CHECK(renderer.terminal_progress_active());
+    REQUIRE(writes.size() == 2);
+    CHECK(writes[0] == "\x1b]0;pike - test \x07");
+    CHECK(writes[1] == "\x1b]9;4;3\x07");
+
+    // Suspend clears both OSC 9;4 and OSC 7501, keeping last_program_status_ so
+    // Resume() re-reports after re-confirmation.
+    writes.clear();
+    renderer.Suspend();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0].find("\x1b]9;4;0\x07") != std::string::npos);
+    CHECK(writes[0].find("\x1b]7501;state=clear\x1b\\") != std::string::npos);
+    CHECK_FALSE(renderer.terminal_progress_active());
+    CHECK_FALSE(renderer.program_status_supported());
+
+    writes.clear();
+    renderer.Resume();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0].find(pike::tui::kProgramStatusQuery) != std::string::npos);
+    CHECK(writes[0].find("state=working") == std::string::npos);
+
+    writes.clear();
+    renderer.OnProgramStatusReply();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0] == "\x1b]7501;state=working:app=pike\x1b\\");
+
+    writes.clear();
+    renderer.Finish();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0].find("\x1b]7501;state=clear\x1b\\") != std::string::npos);
+    CHECK_FALSE(renderer.program_status_supported());
+  }
+
+  SUBCASE("DA1 before reply cancels pending OSC 7501 query") {
+    std::vector<std::string> writes;
+    DifferentialRenderer renderer(
+        -1, TuiMode::kRegular,
+        [&writes](std::string_view chunk) { writes.emplace_back(chunk); });
+    renderer.Start();
+    renderer.SetProgramStatus({.state = ProgramStatusState::kBlocked,
+                               .app = "pike",
+                               .kind = ProgramStatusBlockedKind::kAuth,
+                               .message = "Auth"});
+    writes.clear();
+    renderer.OnDeviceAttributesReply();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0] == "\x1b[>4;2m");
+    writes.clear();
+    renderer.OnProgramStatusReply();
+    CHECK_FALSE(renderer.program_status_supported());
+    CHECK(writes.empty());
+  }
+
+  SUBCASE("PIKE_PROGRAM_STATUS force-enable and force-disable overrides") {
+    std::vector<std::string> writes;
+    DifferentialRenderer forced_on(
+        -1, TuiMode::kRegular,
+        [&writes](std::string_view chunk) { writes.emplace_back(chunk); });
+    forced_on.SetProgramStatusOverride(ProgramStatusOverride::kForceEnable);
+    forced_on.SetProgramStatus(
+        {.state = ProgramStatusState::kIdle, .app = "pike"});
+    forced_on.Start();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0].find(pike::tui::kProgramStatusQuery) == std::string::npos);
+    CHECK(writes[0].find("\x1b]7501;state=idle:app=pike\x1b\\") !=
+          std::string::npos);
+    CHECK(forced_on.program_status_supported());
+
+    writes.clear();
+    forced_on.Suspend();
+    CHECK(writes[0].find("\x1b]7501;state=clear\x1b\\") != std::string::npos);
+    writes.clear();
+    forced_on.Resume();
+    CHECK(writes[0].find("\x1b]7501;state=idle:app=pike\x1b\\") !=
+          std::string::npos);
+
+    writes.clear();
+    DifferentialRenderer forced_off(
+        -1, TuiMode::kRegular,
+        [&writes](std::string_view chunk) { writes.emplace_back(chunk); });
+    forced_off.SetProgramStatusOverride(ProgramStatusOverride::kForceDisable);
+    forced_off.Start();
+    REQUIRE(writes.size() == 1);
+    CHECK(writes[0].find(pike::tui::kProgramStatusQuery) == std::string::npos);
+    writes.clear();
+    forced_off.OnProgramStatusReply();
+    forced_off.SetProgramStatus(
+        {.state = ProgramStatusState::kWorking, .app = "pike"});
+    CHECK_FALSE(forced_off.program_status_supported());
+    CHECK(writes.empty());
+  }
+}

@@ -18,10 +18,13 @@
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
+#include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tui/TuiApp.hpp"
 
 #include <array>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -70,12 +73,20 @@ class TuiController final : public OverlayHost {
   // Handles terminal size updates.
   void HandleResize(int columns, int rows);
 
+  // Re-syncs terminal state and redraws after returning from SIGTSTP suspend.
+  void HandleResumeAfterSuspend(int columns, int rows);
+
   // Handles EOF or fatal input error on input stream.
   void HandleEof(int exit_code = 0);
 
   // Surfaces an MCP OAuth authorization URL cleanly inside the TUI instead of
   // writing raw lines to stderr while RawTerminal is active.
   void ShowOAuthPrompt(std::string_view server_name, std::string_view url);
+
+  // Deterministic test hooks for double-press windows and keepalive interval.
+  void SetClockForTest(std::function<pike::EventLoop::Deadline()> clock);
+  void SetProgressKeepaliveIntervalForTest(
+      pike::EventLoop::Milliseconds interval);
 
   // Read-only observability accessors (used by unit tests and thin POSIX
   // shell).
@@ -139,6 +150,18 @@ class TuiController final : public OverlayHost {
   void CopyLastAssistantMessage();
   void OpenExternalEditor();
   void RequestExit(int code);
+
+  // ---- Terminal status protocols & suspend/exit controls ----------------
+  [[nodiscard]] pike::EventLoop::Deadline Now() const;
+  void UpdateWindowTitle();
+  void SyncTerminalProgress();
+  void ScheduleTerminalProgressKeepalive();
+  void StopTerminalProgressKeepalive();
+  [[nodiscard]] ProgramStatus ComputeProgramStatus() const;
+  void UpdateProgramStatus();
+  void ClearOAuthBlocked();
+  void HandleCtrlC();
+  void HandleEscape();
 
   // ---- Frame & dock rendering (TuiRender.cpp) ---------------------------
   void Render();
@@ -242,6 +265,19 @@ class TuiController final : public OverlayHost {
   std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
   pike::AsyncOp active_model_refresh_op_{};
   std::array<std::optional<RgbColor>, 16> pending_palette_{};
+
+  // ---- Terminal status protocols & suspend/exit state -------------------
+  std::function<pike::EventLoop::Deadline()> clock_{};
+  pike::EventLoop::Milliseconds progress_keepalive_interval_{1000};
+  bool terminal_progress_timer_active_{false};
+  pike::OpId terminal_progress_timer_id_{0};
+  std::uint64_t terminal_progress_generation_{0};
+  ProgramStatus resting_program_status_{.state = ProgramStatusState::kIdle};
+  std::optional<ProgramStatus> last_program_status_report_{};
+  std::optional<std::string> oauth_blocked_server_{};
+  std::optional<std::string> oauth_blocked_message_{};
+  std::optional<pike::EventLoop::Deadline> last_ctrl_c_at_{};
+  std::optional<pike::EventLoop::Deadline> last_escape_at_{};
 };
 
 }  // namespace pike::tui::detail

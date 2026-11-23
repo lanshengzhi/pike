@@ -81,6 +81,8 @@ enum class Key : std::uint8_t {
   // Kitty keyboard protocol query reply (`\x1b[?<flags>u`, raw sequence in
   // `text`).
   kTerminalKeyboardProtocol,
+  // OSC 7501 program status feature-detection reply (`\x1b]7501;?...`).
+  kTerminalProgramStatusReply,
   // Bracketed paste payload (`\x1b[200~` .. `\x1b[201~`, raw bytes in `text`).
   kPaste,
 };

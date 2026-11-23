@@ -16,8 +16,179 @@ namespace pike::tui {
 namespace {
 
 constexpr std::size_t kMaxOsc52EncodedLength = 100000;
+constexpr std::size_t kMaxProgramStatusMessageBytes = 2048;
+constexpr std::size_t kMaxProgramStatusAppLength = 32;
 constexpr int kDefaultEscapeTimeoutMs = 10;
 constexpr int kDefaultSshEscapeTimeoutMs = 100;
+
+bool IsUtf8Continuation(unsigned char byte) noexcept {
+  return (byte & 0xC0u) == 0x80u;
+}
+
+// Replaces each contiguous run of C0 (0x00..0x1F), DEL (0x7F), and C1
+// (U+0080..U+009F in UTF-8 or raw 0x80..0x9F bytes) with a single space while
+// preserving valid multi-byte UTF-8 characters.
+std::string ReplaceControlCharacters(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  bool in_control_run = false;
+  auto emit_space = [&]() {
+    if (!in_control_run) {
+      out.push_back(' ');
+      in_control_run = true;
+    }
+  };
+
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const auto b0 = static_cast<unsigned char>(text[i]);
+    if (b0 < 0x80u) {
+      if (b0 <= 0x1Fu || b0 == 0x7Fu) {
+        emit_space();
+      } else {
+        out.push_back(static_cast<char>(b0));
+        in_control_run = false;
+      }
+      ++i;
+      continue;
+    }
+
+    if (b0 >= 0xC2u && b0 <= 0xDFu && i + 1 < text.size()) {
+      const auto b1 = static_cast<unsigned char>(text[i + 1]);
+      if (IsUtf8Continuation(b1)) {
+        if (b0 == 0xC2u && b1 <= 0x9Fu) {
+          emit_space();
+        } else {
+          out.append(text.substr(i, 2));
+          in_control_run = false;
+        }
+        i += 2;
+        continue;
+      }
+    } else if (b0 >= 0xE0u && b0 <= 0xEFu && i + 2 < text.size()) {
+      const auto b1 = static_cast<unsigned char>(text[i + 1]);
+      const auto b2 = static_cast<unsigned char>(text[i + 2]);
+      const bool valid_lead =
+          !(b0 == 0xE0u && b1 < 0xA0u) && !(b0 == 0xEDu && b1 >= 0xA0u);
+      if (valid_lead && IsUtf8Continuation(b1) && IsUtf8Continuation(b2)) {
+        out.append(text.substr(i, 3));
+        in_control_run = false;
+        i += 3;
+        continue;
+      }
+    } else if (b0 >= 0xF0u && b0 <= 0xF4u && i + 3 < text.size()) {
+      const auto b1 = static_cast<unsigned char>(text[i + 1]);
+      const auto b2 = static_cast<unsigned char>(text[i + 2]);
+      const auto b3 = static_cast<unsigned char>(text[i + 3]);
+      const bool valid_lead =
+          !(b0 == 0xF0u && b1 < 0x90u) && !(b0 == 0xF4u && b1 > 0x8Fu);
+      if (valid_lead && IsUtf8Continuation(b1) && IsUtf8Continuation(b2) &&
+          IsUtf8Continuation(b3)) {
+        out.append(text.substr(i, 4));
+        in_control_run = false;
+        i += 4;
+        continue;
+      }
+    }
+
+    if (b0 >= 0x80u && b0 <= 0x9Fu) {
+      emit_space();
+    } else {
+      out.push_back(static_cast<char>(b0));
+      in_control_run = false;
+    }
+    ++i;
+  }
+  return out;
+}
+
+std::string_view TrimAsciiSpaces(std::string_view text) noexcept {
+  while (!text.empty() && text.front() == ' ') {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() && text.back() == ' ') {
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
+std::string_view TruncateUtf8Bytes(std::string_view text,
+                                   std::size_t max_bytes) noexcept {
+  if (text.size() <= max_bytes) {
+    return text;
+  }
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const auto b0 = static_cast<unsigned char>(text[i]);
+    std::size_t len = 1;
+    if (b0 < 0x80u) {
+      len = 1;
+    } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < text.size() &&
+               IsUtf8Continuation(static_cast<unsigned char>(text[i + 1]))) {
+      len = 2;
+    } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < text.size() &&
+               IsUtf8Continuation(static_cast<unsigned char>(text[i + 1])) &&
+               IsUtf8Continuation(static_cast<unsigned char>(text[i + 2]))) {
+      len = 3;
+    } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < text.size() &&
+               IsUtf8Continuation(static_cast<unsigned char>(text[i + 1])) &&
+               IsUtf8Continuation(static_cast<unsigned char>(text[i + 2])) &&
+               IsUtf8Continuation(static_cast<unsigned char>(text[i + 3]))) {
+      len = 4;
+    }
+    if (i + len > max_bytes) {
+      break;
+    }
+    i += len;
+  }
+  return text.substr(0, i);
+}
+
+bool IsValidProgramStatusApp(std::string_view app) noexcept {
+  if (app.empty() || app.size() > kMaxProgramStatusAppLength) {
+    return false;
+  }
+  for (const char c : app) {
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '_' || c == '.' ||
+                    c == '+' || c == '-';
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string_view ProgramStatusStateName(ProgramStatusState state) noexcept {
+  switch (state) {
+    case ProgramStatusState::kIdle:
+      return "idle";
+    case ProgramStatusState::kWorking:
+      return "working";
+    case ProgramStatusState::kBlocked:
+      return "blocked";
+    case ProgramStatusState::kDone:
+      return "done";
+    case ProgramStatusState::kError:
+      return "error";
+    case ProgramStatusState::kClear:
+      return "clear";
+  }
+  return "idle";
+}
+
+std::string_view ProgramStatusBlockedKindName(
+    ProgramStatusBlockedKind kind) noexcept {
+  switch (kind) {
+    case ProgramStatusBlockedKind::kPermission:
+      return "permission";
+    case ProgramStatusBlockedKind::kQuestion:
+      return "question";
+    case ProgramStatusBlockedKind::kAuth:
+      return "auth";
+  }
+  return "auth";
+}
 
 std::string ToLower(std::string_view value) {
   std::string out;
@@ -193,6 +364,20 @@ bool TerminalSupportsOsc9(const EnvLookup& env_lookup) {
 
 }  // namespace
 
+ProgramStatusOverride ParseProgramStatusOverride(EnvLookup env_lookup) {
+  const std::optional<std::string> raw =
+      ReadEnv(env_lookup, "PIKE_PROGRAM_STATUS");
+  if (raw.has_value()) {
+    if (*raw == "1") {
+      return ProgramStatusOverride::kForceEnable;
+    }
+    if (*raw == "0") {
+      return ProgramStatusOverride::kForceDisable;
+    }
+  }
+  return ProgramStatusOverride::kAuto;
+}
+
 TerminalCapabilities DetectTerminalCapabilities(
     const pike::config::Settings& settings, EnvLookup env_lookup) {
   TerminalCapabilities caps;
@@ -275,7 +460,65 @@ TerminalCapabilities DetectTerminalCapabilities(
     }
   }
 
+  // OSC 7501 program status protocol override.
+  caps.program_status_override = ParseProgramStatusOverride(env_lookup);
+
   return caps;
+}
+
+std::string FormatWindowTitle(std::string_view title) {
+  return "\x1b]0;" + ReplaceControlCharacters(title) + "\x07";
+}
+
+std::string FormatTerminalProgress(bool active) {
+  return active ? "\x1b]9;4;3\x07" : "\x1b]9;4;0\x07";
+}
+
+bool IsProgramStatusReply(std::string_view sequence) noexcept {
+  constexpr std::string_view kPrefix = "\x1b]7501;?";
+  if (!sequence.starts_with(kPrefix)) {
+    return false;
+  }
+  std::size_t terminator_len = 0;
+  if (sequence.size() >= kPrefix.size() + 1 && sequence.back() == '\x07') {
+    terminator_len = 1;
+  } else if (sequence.size() >= kPrefix.size() + 2 &&
+             sequence.ends_with("\x1b\\")) {
+    terminator_len = 2;
+  } else {
+    return false;
+  }
+  const std::string_view body = sequence.substr(
+      kPrefix.size(), sequence.size() - kPrefix.size() - terminator_len);
+  return body.find('\x07') == std::string_view::npos &&
+         body.find('\x1b') == std::string_view::npos;
+}
+
+std::string FormatProgramStatus(const ProgramStatus& status) {
+  std::string seq = "\x1b]7501;state=";
+  seq += ProgramStatusStateName(status.state);
+
+  if (IsValidProgramStatusApp(status.app)) {
+    seq += ":app=";
+    seq += status.app;
+  }
+  if (status.state == ProgramStatusState::kBlocked && status.kind.has_value()) {
+    seq += ":kind=";
+    seq += ProgramStatusBlockedKindName(*status.kind);
+  }
+  const std::string sanitized = ReplaceControlCharacters(status.message);
+  const std::string_view trimmed = TrimAsciiSpaces(sanitized);
+  const std::string_view truncated =
+      TruncateUtf8Bytes(trimmed, kMaxProgramStatusMessageBytes);
+  if (!truncated.empty()) {
+    const std::span<const std::uint8_t> bytes(
+        reinterpret_cast<const std::uint8_t*>(truncated.data()),
+        truncated.size());
+    seq += ":msg=";
+    seq += pike::Base64Encode(bytes);
+  }
+  seq += "\x1b\\";
+  return seq;
 }
 
 pike::Result<std::string> FormatOsc52Clipboard(std::string_view text) {

@@ -71,6 +71,7 @@ Pike loads user keybinding overrides from `~/.pike/agent/keybindings.json` (over
 | `app.interrupt` | `escape` | Cancel overlay or Interrupt an active Prompt Run. |
 | `app.clear` | `ctrl+c` | Clear input editor or Interrupt an active Prompt Run. |
 | `app.exit` | `ctrl+d` | Exit Pike when the prompt editor is empty. |
+| `app.suspend` | `ctrl+z` | Suspend Pike to the background (`SIGTSTP`). |
 | `app.thinking.cycle` | `shift+tab` | Cycle through available thinking levels. |
 | `app.model.cycleForward` | `ctrl+p` | Cycle to the next scoped model. |
 | `app.model.cycleBackward` | `shift+ctrl+p` | Cycle to the previous scoped model. |

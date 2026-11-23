@@ -28,6 +28,7 @@
     "app.session.new": {},
     "app.session.resume": {},
     "app.session.tree": {},
+    "app.suspend": {},
     "app.thinking.cycle": {},
     "app.thinking.toggle": {},
     "app.tools.expand": {},
@@ -94,10 +95,6 @@
     "app.session.toggleSort": {
       "issue": "#28",
       "reason": "Session sort mode toggle in /resume is planned for Phase 7 TUI parity."
-    },
-    "app.suspend": {
-      "issue": "#28",
-      "reason": "SIGTSTP background suspend action is planned for Phase 7 TUI parity."
     },
     "app.thinking.save": {
       "issue": "#28",
