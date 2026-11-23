@@ -388,6 +388,22 @@ TEST_CASE(
   CHECK(rendered[0] == "HEADER LINE 1");
   CHECK(rendered[1] == "HEADER LINE 2");
   CHECK(StripAnsi(JoinLines(rendered)).find("hello") != std::string::npos);
+
+  // Real RenderStartupHeaderLines output followed by a record uses a single
+  // blank separator line (not a double blank gap).
+  const std::vector<std::string> real_hdr = pike::tui::RenderStartupHeaderLines(
+      pike::session::ReadModelBase{}, KeybindingsManager{}, theme, 60);
+  view.SetStartupHeaderLines(real_hdr);
+  const std::vector<std::string> with_real_hdr =
+      view.Render(base, 60, theme, opts);
+  bool has_double_blank = false;
+  for (std::size_t i = 1; i < with_real_hdr.size(); ++i) {
+    if (with_real_hdr[i - 1].empty() && with_real_hdr[i].empty()) {
+      has_double_blank = true;
+      break;
+    }
+  }
+  CHECK_FALSE(has_double_blank);
 }
 
 TEST_CASE(
@@ -546,7 +562,9 @@ TEST_CASE(
     ctrl.Start();
     REQUIRE(ctrl.Overlays().Kind() == OverlayKind::kTrust);
 
-    PressKey(ctrl, Key::kText, false, false, false);  // no-op
+    // Unmapped/empty text key leaves the trust selector open and unchanged.
+    PressKey(ctrl, Key::kText, false, false, false);
+    CHECK(ctrl.Overlays().Kind() == OverlayKind::kTrust);
     ctrl.HandleInputEvent(InputEvent{.key = Key::kText, .text = "j"});
     ctrl.HandleInputEvent(InputEvent{.key = Key::kText, .text = "j"});
     ctrl.HandleInputEvent(InputEvent{.key = Key::kText, .text = "j"});

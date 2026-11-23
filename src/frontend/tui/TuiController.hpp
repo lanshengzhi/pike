@@ -37,6 +37,7 @@ namespace pike::tui::detail {
 [[nodiscard]] std::string TrimAscii(std::string_view text);
 [[nodiscard]] std::string ShortSessionId(std::string_view id);
 [[nodiscard]] std::string ShortenHomePath(std::string_view path);
+[[nodiscard]] std::string_view PathBasename(std::string_view path) noexcept;
 [[nodiscard]] std::string ResultMessage(const pike::Error& error);
 [[nodiscard]] FullscreenExitOutput ParseExitOutput(std::string_view value);
 [[nodiscard]] ScrollbarMode ParseScrollbarMode(std::string_view value);

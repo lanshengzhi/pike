@@ -53,6 +53,17 @@ std::string ShortenHomePath(std::string_view path) {
   return std::string{path};
 }
 
+std::string_view PathBasename(std::string_view path) noexcept {
+  while (!path.empty() && path.back() == '/') {
+    path.remove_suffix(1);
+  }
+  if (path.empty()) {
+    return {};
+  }
+  const std::size_t slash = path.rfind('/');
+  return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+
 std::string ResultMessage(const pike::Error& error) {
   return std::string{pike::ErrorCodeName(error.code)} + ": " + error.message;
 }
@@ -94,17 +105,6 @@ std::optional<pike::session::ProjectTrustAction> ParseProjectTrustAction(
 namespace {
 
 constexpr pike::EventLoop::Milliseconds kDoublePressWindow{500};
-
-std::string_view PathBasename(std::string_view path) noexcept {
-  while (!path.empty() && path.back() == '/') {
-    path.remove_suffix(1);
-  }
-  if (path.empty()) {
-    return {};
-  }
-  const std::size_t slash = path.rfind('/');
-  return slash == std::string_view::npos ? path : path.substr(slash + 1);
-}
 
 std::string FirstLineOrError(std::string_view text,
                              std::string_view fallback = {}) {
@@ -234,13 +234,16 @@ void TuiController::Start() {
 
   bool should_prompt_trust = prompt_project_trust_on_startup_;
   if (!should_prompt_trust && !has_cli_trust_override_ &&
+      !base_.resources.agent_dir.empty() &&
       base_.resources.has_trust_requiring_resources &&
       !base_.resources.project_trusted &&
       base_.resources.settings.default_project_trust ==
           pike::config::DefaultProjectTrust::kAsk) {
     const pike::config::ProjectTrustStore store{base_.resources.agent_dir};
     const auto saved = store.GetEntry(base_.cwd);
-    if (saved.has_value() && !saved->has_value()) {
+    if (!saved.has_value()) {
+      status_message_ = ResultMessage(saved.error());
+    } else if (!saved->has_value()) {
       should_prompt_trust = true;
     }
   }

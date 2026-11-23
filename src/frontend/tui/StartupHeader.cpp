@@ -3,9 +3,9 @@
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "ToolRenderers.hpp"
+#include "TuiController.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,32 +16,6 @@
 
 namespace pike::tui {
 namespace {
-
-std::string ShortenHomePath(std::string_view path) {
-  const char* home = std::getenv("HOME");
-  if (home != nullptr && home[0] != '\0') {
-    const std::string_view h{home};
-    if (path == h) {
-      return "~";
-    }
-    if (path.size() > h.size() && path.starts_with(h) &&
-        path[h.size()] == '/') {
-      return "~" + std::string{path.substr(h.size())};
-    }
-  }
-  return std::string{path};
-}
-
-std::string_view PathBasename(std::string_view path) noexcept {
-  while (!path.empty() && path.back() == '/') {
-    path.remove_suffix(1);
-  }
-  if (path.empty()) {
-    return {};
-  }
-  const std::size_t slash = path.rfind('/');
-  return slash == std::string_view::npos ? path : path.substr(slash + 1);
-}
 
 std::string FormatKeyIdForHint(std::string_view key) {
   std::string out;
@@ -149,10 +123,8 @@ void AppendCompactInstructions(std::vector<std::string>& out,
   AppendWrappedLine(
       out, JoinStrings(parts, theme.Fg(ThemeToken::kMuted, " · ")), layout);
 
-  std::string expand_key = KeyText(keybindings, "app.tools.expand", "ctrl+o");
-  if (expand_key.empty()) {
-    expand_key = "ctrl+o";
-  }
+  const std::string expand_key =
+      KeyText(keybindings, "app.tools.expand", "ctrl+o");
   std::string help_line = "Press " + expand_key + " to show full startup help";
   if (show_details) {
     help_line += " and loaded resources";
@@ -263,8 +235,8 @@ void AppendContextSection(
     std::vector<std::string> labels;
     labels.reserve(files.size());
     for (const auto& cf : files) {
-      const std::string short_path = ShortenHomePath(cf.path);
-      const std::string_view base = PathBasename(short_path);
+      const std::string short_path = detail::ShortenHomePath(cf.path);
+      const std::string_view base = detail::PathBasename(short_path);
       labels.push_back(SanitizeUntrustedOneLine(
           base.empty() ? std::string_view{short_path} : base));
     }
@@ -273,7 +245,7 @@ void AppendContextSection(
   } else {
     for (const auto& cf : files) {
       const std::string safe_path =
-          SanitizeUntrustedOneLine(ShortenHomePath(cf.path));
+          SanitizeUntrustedOneLine(detail::ShortenHomePath(cf.path));
       AppendWrappedLine(out, theme.Fg(ThemeToken::kDim, "  " + safe_path),
                         layout);
     }
@@ -281,96 +253,33 @@ void AppendContextSection(
   out.emplace_back();
 }
 
-void AppendSkillsSection(std::vector<std::string>& out,
-                         std::vector<pike::session::ReadSkill> skills,
-                         const Theme& theme, const OutputLayout& layout,
-                         bool expanded) {
-  if (skills.empty()) {
+template <typename T>
+void AppendNamedPathSection(std::vector<std::string>& out, std::vector<T> items,
+                            std::string_view title,
+                            std::string_view name_prefix, const Theme& theme,
+                            const OutputLayout& layout, bool expanded) {
+  if (items.empty()) {
     return;
   }
-  AppendSectionHeader(out, theme, layout, "Skills");
+  AppendSectionHeader(out, theme, layout, title);
   if (!expanded) {
     std::vector<std::string> labels;
-    labels.reserve(skills.size());
-    for (const auto& s : skills) {
-      labels.push_back(SanitizeUntrustedOneLine(s.name));
+    labels.reserve(items.size());
+    for (const auto& item : items) {
+      labels.push_back(std::string{name_prefix} +
+                       SanitizeUntrustedOneLine(item.name));
     }
     AppendCompactSectionList(out, theme, layout, std::move(labels),
                              /*sort=*/true);
   } else {
-    std::sort(skills.begin(), skills.end(), [](const auto& a, const auto& b) {
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
       return a.name != b.name ? a.name < b.name : a.file_path < b.file_path;
     });
-    for (const auto& s : skills) {
-      const std::string safe_name = SanitizeUntrustedOneLine(s.name);
+    for (const auto& item : items) {
+      const std::string safe_name =
+          std::string{name_prefix} + SanitizeUntrustedOneLine(item.name);
       const std::string safe_path =
-          SanitizeUntrustedOneLine(ShortenHomePath(s.file_path));
-      AppendWrappedLine(out,
-                        "  " + theme.Fg(ThemeToken::kText, safe_name) + "  " +
-                            theme.Fg(ThemeToken::kDim, safe_path),
-                        layout);
-    }
-  }
-  out.emplace_back();
-}
-
-void AppendPromptsSection(
-    std::vector<std::string>& out,
-    std::vector<pike::session::ReadPromptTemplate> prompts, const Theme& theme,
-    const OutputLayout& layout, bool expanded) {
-  if (prompts.empty()) {
-    return;
-  }
-  AppendSectionHeader(out, theme, layout, "Prompts");
-  if (!expanded) {
-    std::vector<std::string> labels;
-    labels.reserve(prompts.size());
-    for (const auto& p : prompts) {
-      labels.push_back("/" + SanitizeUntrustedOneLine(p.name));
-    }
-    AppendCompactSectionList(out, theme, layout, std::move(labels),
-                             /*sort=*/true);
-  } else {
-    std::sort(prompts.begin(), prompts.end(), [](const auto& a, const auto& b) {
-      return a.name != b.name ? a.name < b.name : a.file_path < b.file_path;
-    });
-    for (const auto& p : prompts) {
-      const std::string safe_name = "/" + SanitizeUntrustedOneLine(p.name);
-      const std::string safe_path =
-          SanitizeUntrustedOneLine(ShortenHomePath(p.file_path));
-      AppendWrappedLine(out,
-                        "  " + theme.Fg(ThemeToken::kText, safe_name) + "  " +
-                            theme.Fg(ThemeToken::kDim, safe_path),
-                        layout);
-    }
-  }
-  out.emplace_back();
-}
-
-void AppendThemesSection(std::vector<std::string>& out,
-                         std::vector<pike::session::ReadTheme> themes,
-                         const Theme& theme, const OutputLayout& layout,
-                         bool expanded) {
-  if (themes.empty()) {
-    return;
-  }
-  AppendSectionHeader(out, theme, layout, "Themes");
-  if (!expanded) {
-    std::vector<std::string> labels;
-    labels.reserve(themes.size());
-    for (const auto& t : themes) {
-      labels.push_back(SanitizeUntrustedOneLine(t.name));
-    }
-    AppendCompactSectionList(out, theme, layout, std::move(labels),
-                             /*sort=*/true);
-  } else {
-    std::sort(themes.begin(), themes.end(), [](const auto& a, const auto& b) {
-      return a.name != b.name ? a.name < b.name : a.file_path < b.file_path;
-    });
-    for (const auto& t : themes) {
-      const std::string safe_name = SanitizeUntrustedOneLine(t.name);
-      const std::string safe_path =
-          SanitizeUntrustedOneLine(ShortenHomePath(t.file_path));
+          SanitizeUntrustedOneLine(detail::ShortenHomePath(item.file_path));
       AppendWrappedLine(out,
                         "  " + theme.Fg(ThemeToken::kText, safe_name) + "  " +
                             theme.Fg(ThemeToken::kDim, safe_path),
@@ -453,7 +362,8 @@ void AppendDiagnosticsSection(
       line += "[" + SanitizeUntrustedOneLine(diag.scope) + "] ";
     }
     if (!diag.path.empty()) {
-      line += SanitizeUntrustedOneLine(ShortenHomePath(diag.path)) + ": ";
+      line +=
+          SanitizeUntrustedOneLine(detail::ShortenHomePath(diag.path)) + ": ";
     }
     line += SanitizeUntrustedOneLine(diag.message);
     AppendWrappedLine(out, theme.Fg(tok, line), layout);
@@ -534,13 +444,21 @@ std::vector<std::string> RenderStartupHeaderLines(
     }
     AppendContextSection(out, base.resources.context_files, theme, layout,
                          expanded);
-    AppendSkillsSection(out, base.resources.skills, theme, layout, expanded);
-    AppendPromptsSection(out, base.resources.prompt_templates, theme, layout,
-                         expanded);
-    AppendThemesSection(out, base.resources.themes, theme, layout, expanded);
+    AppendNamedPathSection(out, base.resources.skills, "Skills", "", theme,
+                           layout, expanded);
+    AppendNamedPathSection(out, base.resources.prompt_templates, "Prompts", "/",
+                           theme, layout, expanded);
+    AppendNamedPathSection(out, base.resources.themes, "Themes", "", theme,
+                           layout, expanded);
     AppendMcpSection(out, base.mcp_servers, theme, layout, expanded);
     AppendDiagnosticsSection(out, base.resources.diagnostics,
                              options.startup_diagnostics, theme, layout);
+  }
+
+  // TranscriptView::Render inserts a blank line between blocks, so trim any
+  // trailing spacer lines to avoid a double blank gap before record 1.
+  while (!out.empty() && out.back().empty()) {
+    out.pop_back();
   }
 
   return out;

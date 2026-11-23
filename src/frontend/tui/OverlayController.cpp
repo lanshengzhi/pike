@@ -54,14 +54,19 @@ TrustOverlayMeta ResolveTrustOverlayMeta(
     meta.trust_path = *trust_opts.front().saved_path;
   }
   meta.parent_path = pike::config::GetProjectTrustParentPath(base.cwd);
+  std::optional<std::string> entry_error;
   if (!base.resources.agent_dir.empty()) {
     const pike::config::ProjectTrustStore store{base.resources.agent_dir};
-    if (auto entry_res = store.GetEntry(base.cwd);
-        entry_res.has_value() && entry_res->has_value()) {
+    auto entry_res = store.GetEntry(base.cwd);
+    if (!entry_res.has_value()) {
+      entry_error = SanitizeUntrustedOneLine(entry_res.error().message);
+    } else if (entry_res->has_value()) {
       meta.saved_entry = *entry_res;
     }
   }
-  if (meta.saved_entry.has_value()) {
+  if (entry_error.has_value()) {
+    meta.saved_decision_text = "unavailable (" + *entry_error + ")";
+  } else if (meta.saved_entry.has_value()) {
     const std::string label =
         meta.saved_entry->decision ? "trusted" : "untrusted";
     const std::string safe_path =
@@ -252,7 +257,9 @@ std::pair<std::string, std::string> OverlayController::OverlayHeaderMeta(
     case OverlayKind::kFork:
       return {"Fork from message", "up/down, Enter, Esc"};
     case OverlayKind::kTrust:
-      return {"Project trust", "↑↓ navigate  enter save  esc cancel"};
+      // BuildModalOverlay renders the styled footer hint via
+      // FormatTrustOverlayHint(theme).
+      return {"Project trust", ""};
     case OverlayKind::kMcp:
       return {"MCP servers", "Enter toggle, r reconnect, e exposure, Esc"};
     case OverlayKind::kHotkeys:
