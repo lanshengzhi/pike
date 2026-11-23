@@ -20,16 +20,17 @@ struct KeybindingConflict {
   std::vector<std::string> actions{};
 };
 
-// Manages pi-compatible keybindings (`<agent-dir>/keybindings.json`), legacy
-// name migrations, conflict reporting, InputEvent matching, and `/hotkeys`
+// Manages pi v1.6.0-compatible keybindings (`<agent-dir>/keybindings.json`),
+// three-state key triage (supported / deferred-or-excluded silent interop /
+// unknown warning), conflict reporting, InputEvent matching, and `/hotkeys`
 // formatting.
 class KeybindingsManager {
  public:
   KeybindingsManager();
 
   // Loads overrides from a JSON string (the contents of `keybindings.json`).
-  // Malformed JSON or unknown entries are ignored gracefully while recording a
-  // diagnostic message when `error_out` is provided.
+  // Malformed JSON, unknown/typo keys, or invalid per-key values are isolated
+  // gracefully while recording diagnostics in `Warnings()` and `error_out`.
   void LoadFromJsonString(std::string_view json_text,
                           std::string* error_out = nullptr);
 
@@ -53,6 +54,9 @@ class KeybindingsManager {
       const noexcept {
     return conflicts_;
   }
+  [[nodiscard]] const std::vector<std::string>& Warnings() const noexcept {
+    return warnings_;
+  }
 
   // Formats all active keybindings as human-readable lines for `/hotkeys`.
   [[nodiscard]] std::vector<std::string> FormatHotkeysLines() const;
@@ -64,6 +68,7 @@ class KeybindingsManager {
   std::unordered_map<std::string, std::vector<std::string>> user_overrides_{};
   std::unordered_map<std::string, std::vector<std::string>> resolved_{};
   std::vector<KeybindingConflict> conflicts_{};
+  std::vector<std::string> warnings_{};
 };
 
 // Formats an InputEvent as a canonical pi key ID (e.g. "shift+tab", "alt+up",

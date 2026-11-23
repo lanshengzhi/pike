@@ -1,0 +1,239 @@
+{
+  "schema": "spec/pi/schemas/keybindings.schema.json",
+  "upstream_ref": "v1.6.0",
+  "supported_keys_symbol": "kSupportedKeybindings",
+  "supported_keys_field": "id",
+  "excluded_keys_symbol": "kExcludedPiKeybindings",
+  "deferred_keys_symbol": "kDeferredPiKeybindings",
+  "meta_keys": [
+    "$schema"
+  ],
+  "supported": {
+    "$schema": {},
+    "app.clear": {},
+    "app.editor.external": {},
+    "app.exit": {},
+    "app.interrupt": {},
+    "app.message.copy": {},
+    "app.message.dequeue": {},
+    "app.message.followUp": {},
+    "app.model.cycleBackward": {},
+    "app.model.cycleForward": {},
+    "app.model.select": {},
+    "app.models.clearAll": {},
+    "app.models.enableAll": {},
+    "app.models.save": {},
+    "app.session.delete": {},
+    "app.session.fork": {},
+    "app.session.new": {},
+    "app.session.resume": {},
+    "app.session.tree": {},
+    "app.thinking.cycle": {},
+    "app.thinking.toggle": {},
+    "app.tools.expand": {},
+    "app.tree.editLabel": {},
+    "tui.altScreen.bottom": {},
+    "tui.altScreen.pageDown": {},
+    "tui.altScreen.pageUp": {},
+    "tui.altScreen.top": {},
+    "tui.editor.cursorDown": {},
+    "tui.editor.cursorLeft": {},
+    "tui.editor.cursorLineEnd": {},
+    "tui.editor.cursorLineStart": {},
+    "tui.editor.cursorRight": {},
+    "tui.editor.cursorUp": {},
+    "tui.editor.deleteCharBackward": {},
+    "tui.editor.deleteCharForward": {},
+    "tui.editor.deleteToLineEnd": {},
+    "tui.editor.deleteToLineStart": {},
+    "tui.editor.deleteWordBackward": {},
+    "tui.input.newLine": {},
+    "tui.input.submit": {},
+    "tui.input.tab": {},
+    "tui.select.cancel": {},
+    "tui.select.confirm": {},
+    "tui.select.down": {},
+    "tui.select.pageDown": {},
+    "tui.select.pageUp": {},
+    "tui.select.up": {}
+  },
+  "excluded": {},
+  "deferred": {
+    "app.clipboard.pasteImage": {
+      "issue": "#28",
+      "reason": "Clipboard image/text paste keybinding is planned for Phase 7 TUI parity."
+    },
+    "app.models.reorderDown": {
+      "issue": "#28",
+      "reason": "Reordering scoped models in /scoped-models is planned for Phase 7 TUI parity."
+    },
+    "app.models.reorderUp": {
+      "issue": "#28",
+      "reason": "Reordering scoped models in /scoped-models is planned for Phase 7 TUI parity."
+    },
+    "app.models.toggleProvider": {
+      "issue": "#28",
+      "reason": "Toggling all models for a provider group in /scoped-models is planned for Phase 7 TUI parity."
+    },
+    "app.session.deleteNoninvasive": {
+      "issue": "#28",
+      "reason": "Empty-query session delete shortcut in /resume is planned for Phase 7 TUI parity."
+    },
+    "app.session.rename": {
+      "issue": "#28",
+      "reason": "Inline session rename shortcut in /resume is planned for Phase 7 TUI parity."
+    },
+    "app.session.toggleNamedFilter": {
+      "issue": "#28",
+      "reason": "Named-session filter toggle in /resume is planned for Phase 7 TUI parity."
+    },
+    "app.session.togglePath": {
+      "issue": "#28",
+      "reason": "Session path display toggle in /resume is planned for Phase 7 TUI parity."
+    },
+    "app.session.toggleSort": {
+      "issue": "#28",
+      "reason": "Session sort mode toggle in /resume is planned for Phase 7 TUI parity."
+    },
+    "app.suspend": {
+      "issue": "#28",
+      "reason": "SIGTSTP background suspend action is planned for Phase 7 TUI parity."
+    },
+    "app.thinking.save": {
+      "issue": "#28",
+      "reason": "Persisting per-model thinking level via hotkey is planned for Phase 7 TUI parity."
+    },
+    "app.tree.filter.all": {
+      "issue": "#28",
+      "reason": "Tree filter shortcut (all entries) in /tree is planned for Phase 7 TUI parity."
+    },
+    "app.tree.filter.cycleBackward": {
+      "issue": "#28",
+      "reason": "Tree filter cycle-backward shortcut in /tree is planned for Phase 7 TUI parity."
+    },
+    "app.tree.filter.cycleForward": {
+      "issue": "#28",
+      "reason": "Tree filter cycle-forward shortcut in /tree is planned for Phase 7 TUI parity."
+    },
+    "app.tree.filter.default": {
+      "issue": "#28",
+      "reason": "Tree filter shortcut (default view) in /tree is planned for Phase 7 TUI parity."
+    },
+    "app.tree.filter.labeledOnly": {
+      "issue": "#28",
+      "reason": "Tree filter shortcut (labeled entries only) in /tree is planned for Phase 7 TUI parity."
+    },
+    "app.tree.filter.noTools": {
+      "issue": "#28",
+      "reason": "Tree filter shortcut (hide tool results) in /tree is planned for Phase 7 TUI parity."
+    },
+    "app.tree.filter.userOnly": {
+      "issue": "#28",
+      "reason": "Tree filter shortcut (user messages only) in /tree is planned for Phase 7 TUI parity."
+    },
+    "app.tree.foldOrUp": {
+      "issue": "#28",
+      "reason": "Tree branch folding shortcut in /tree is planned for Phase 7 TUI parity."
+    },
+    "app.tree.toggleLabelTimestamp": {
+      "issue": "#28",
+      "reason": "Tree label timestamp toggle in /tree is planned for Phase 7 TUI parity."
+    },
+    "app.tree.unfoldOrDown": {
+      "issue": "#28",
+      "reason": "Tree branch unfolding shortcut in /tree is planned for Phase 7 TUI parity."
+    },
+    "tui.altScreen.halfPageDown": {
+      "issue": "#28",
+      "reason": "Fullscreen half-page scroll down action is planned for Phase 7 TUI parity."
+    },
+    "tui.altScreen.halfPageUp": {
+      "issue": "#28",
+      "reason": "Fullscreen half-page scroll up action is planned for Phase 7 TUI parity."
+    },
+    "tui.altScreen.lineDown": {
+      "issue": "#28",
+      "reason": "Fullscreen single-line scroll down action is planned for Phase 7 TUI parity."
+    },
+    "tui.altScreen.lineUp": {
+      "issue": "#28",
+      "reason": "Fullscreen single-line scroll up action is planned for Phase 7 TUI parity."
+    },
+    "tui.altScreen.nextPrompt": {
+      "issue": "#28",
+      "reason": "Semantic next-prompt jump in Fullscreen Mode is planned for Phase 7 TUI parity."
+    },
+    "tui.altScreen.previousPrompt": {
+      "issue": "#28",
+      "reason": "Semantic previous-prompt jump in Fullscreen Mode is planned for Phase 7 TUI parity."
+    },
+    "tui.altScreen.search": {
+      "issue": "#28",
+      "reason": "Interactive transcript search in Fullscreen Mode is planned for Phase 7 TUI parity."
+    },
+    "tui.altScreen.searchClose": {
+      "issue": "#28",
+      "reason": "Close transcript search in Fullscreen Mode is planned for Phase 7 TUI parity."
+    },
+    "tui.altScreen.searchNext": {
+      "issue": "#28",
+      "reason": "Next transcript search match in Fullscreen Mode is planned for Phase 7 TUI parity."
+    },
+    "tui.altScreen.searchPrevious": {
+      "issue": "#28",
+      "reason": "Previous transcript search match in Fullscreen Mode is planned for Phase 7 TUI parity."
+    },
+    "tui.editor.cursorWordLeft": {
+      "issue": "#28",
+      "reason": "Word-left cursor movement in PromptEditor is planned for Phase 7 TUI parity."
+    },
+    "tui.editor.cursorWordRight": {
+      "issue": "#28",
+      "reason": "Word-right cursor movement in PromptEditor is planned for Phase 7 TUI parity."
+    },
+    "tui.editor.deleteWordForward": {
+      "issue": "#28",
+      "reason": "Delete-word-forward editing action in PromptEditor is planned for Phase 7 TUI parity."
+    },
+    "tui.editor.historyNext": {
+      "issue": "#28",
+      "reason": "Dedicated prompt-history-next keybinding is planned for Phase 7 TUI parity."
+    },
+    "tui.editor.historyPrevious": {
+      "issue": "#28",
+      "reason": "Dedicated prompt-history-previous keybinding is planned for Phase 7 TUI parity."
+    },
+    "tui.editor.jumpBackward": {
+      "issue": "#28",
+      "reason": "Character jump-backward action in PromptEditor is planned for Phase 7 TUI parity."
+    },
+    "tui.editor.jumpForward": {
+      "issue": "#28",
+      "reason": "Character jump-forward action in PromptEditor is planned for Phase 7 TUI parity."
+    },
+    "tui.editor.pageDown": {
+      "issue": "#28",
+      "reason": "Multi-line editor page-down action is planned for Phase 7 TUI parity."
+    },
+    "tui.editor.pageUp": {
+      "issue": "#28",
+      "reason": "Multi-line editor page-up action is planned for Phase 7 TUI parity."
+    },
+    "tui.editor.undo": {
+      "issue": "#28",
+      "reason": "Editor undo stack action is planned for Phase 7 TUI parity."
+    },
+    "tui.editor.yank": {
+      "issue": "#28",
+      "reason": "Kill-ring yank action in PromptEditor is planned for Phase 7 TUI parity."
+    },
+    "tui.editor.yankPop": {
+      "issue": "#28",
+      "reason": "Kill-ring yank-pop action in PromptEditor is planned for Phase 7 TUI parity."
+    },
+    "tui.input.copy": {
+      "issue": "#28",
+      "reason": "Input selection copy keybinding is planned for Phase 7 TUI parity."
+    }
+  }
+}

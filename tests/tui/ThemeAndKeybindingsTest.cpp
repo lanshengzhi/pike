@@ -146,7 +146,7 @@ TEST_CASE("TerminalCapabilities: PIKE_* env overrides and OSC 52 clipboard") {
 }
 
 TEST_CASE(
-    "Keybindings: defaults, custom JSON overrides, legacy migration, and "
+    "Keybindings: defaults, custom JSON overrides, conflict detection, and "
     "/hotkeys") {
   KeybindingsManager kb;
   TerminalInputParser parser;
@@ -169,16 +169,18 @@ TEST_CASE(
   REQUIRE(ctrl_t.size() == 1);
   CHECK(kb.Matches(ctrl_t[0], "app.thinking.toggle"));
 
-  // Custom keybindings.json with legacy name migration & conflict detection.
+  // Custom keybindings.json using canonical pi v1.6.0 action IDs & conflicts.
   std::string err;
   kb.LoadFromJsonString(
       R"json({
-        "expandTools": "ctrl+e",
+        "$schema": "https://pi.dev/schemas/keybindings.schema.json",
+        "app.tools.expand": "ctrl+e",
         "app.thinking.toggle": ["ctrl+e", "ctrl+n"],
         "app.model.select": []
       })json",
       &err);
   CHECK(err.empty());
+  CHECK(kb.Warnings().empty());
   CHECK(kb.KeysFor("app.tools.expand") == std::vector<std::string>{"ctrl+e"});
   CHECK(kb.KeysFor("app.model.select").empty());
   REQUIRE(kb.Conflicts().size() == 1);
@@ -191,6 +193,202 @@ TEST_CASE(
     if (line.find("Conflicts") != std::string::npos) saw_conflict_header = true;
   }
   CHECK(saw_conflict_header);
+}
+
+TEST_CASE(
+    "Keybindings: Wire decoding, three-state key triage, zero legacy debt, "
+    "and error isolation") {
+  KeybindingsManager kb;
+
+  // 1. Valid pi v1.6.0 deferred keys load silently without warnings.
+  std::string err;
+  kb.LoadFromJsonString(
+      R"json({
+        "$schema": "https://pi.dev/schemas/keybindings.schema.json",
+        "app.interrupt": "ctrl+q",
+        "app.suspend": "ctrl+z",
+        "tui.altScreen.search": ["ctrl+f", "/"],
+        "app.tree.filter.all": "a"
+      })json",
+      &err);
+  CHECK(err.empty());
+  CHECK(kb.Warnings().empty());
+  CHECK(kb.KeysFor("app.interrupt") == std::vector<std::string>{"ctrl+q"});
+
+  // 2. Truly unknown keys (typos) and retired legacy aliases emit warnings
+  //    without aborting valid overrides (ADR-0013 zero legacy debt).
+  err.clear();
+  kb.LoadFromJsonString(
+      R"json({
+        "app.tools.expand": "Control+Shift+O",
+        "expandTools": "ctrl+e",
+        "app.interupt": "ctrl+x",
+        "app.suspend": "ctrl+z"
+      })json",
+      &err);
+  CHECK(kb.KeysFor("app.tools.expand") ==
+        std::vector<std::string>{"shift+ctrl+o"});
+  REQUIRE(kb.Warnings().size() == 2);
+  CHECK(kb.Warnings()[0].find("app.interupt") != std::string::npos);
+  CHECK(kb.Warnings()[1].find("expandTools") != std::string::npos);
+  CHECK(err.find("app.interupt") != std::string::npos);
+  CHECK(err.find("expandTools") != std::string::npos);
+
+  // 3. Per-key value error isolation: bad value warns while valid keys apply.
+  err.clear();
+  kb.LoadFromJsonString(
+      R"json({
+        "app.interrupt": 123,
+        "app.clear": ["ctrl+c", 42],
+        "app.thinking.toggle": "alt+t"
+      })json",
+      &err);
+  CHECK(kb.KeysFor("app.thinking.toggle") == std::vector<std::string>{"alt+t"});
+  // Failed overrides fall back to built-in defaults.
+  CHECK(kb.KeysFor("app.interrupt") == std::vector<std::string>{"escape"});
+  CHECK(kb.KeysFor("app.clear") == std::vector<std::string>{"ctrl+c"});
+  REQUIRE(kb.Warnings().size() == 2);
+  CHECK(kb.Warnings()[0].find("app.clear") != std::string::npos);
+  CHECK(kb.Warnings()[1].find("app.interrupt") != std::string::npos);
+
+  // 4. Non-object or malformed JSON restores defaults and reports an error.
+  for (const std::string_view bad : {"[]", "null", "\"str\"", "{bad"}) {
+    err.clear();
+    kb.LoadFromJsonString(bad, &err);
+    CHECK(err == "invalid keybindings.json: expected JSON object");
+    CHECK(kb.KeysFor("app.thinking.toggle") ==
+          std::vector<std::string>{"ctrl+t"});
+  }
+}
+
+TEST_CASE(
+    "Theme: Wire Struct decoding, three-state key triage, and error "
+    "isolation") {
+  // 1. Valid pi v1.6.0 theme with $schema, vars (hex, okhsl, oklch, ANSI-256,
+  //    chained vars, empty default), optional token fallbacks, and deferred
+  //    `export` section loads with zero warnings.
+  std::vector<std::string> warnings;
+  auto loaded = Theme::LoadFromJsonString(
+      R"json({
+        "$schema": "https://pi.dev/schemas/theme.schema.json",
+        "name": "custom-nord",
+        "appearance": "dark",
+        "vars": {
+          "brand": "#88c0d0",
+          "brandAlias": "brand",
+          "ansiBlue": 75,
+          "soft": "oklch(0.75 0.12 240)"
+        },
+        "colors": {
+          "accent": "brandAlias",
+          "border": "ansiBlue",
+          "muted": "#4c566a",
+          "text": "",
+          "thinkingXhigh": "soft"
+        },
+        "export": {
+          "pageBg": "#2e3440",
+          "cardBg": "#3b4252",
+          "infoBg": "#434c5e"
+        }
+      })json",
+      "custom-nord.json", /*true_color=*/true, &warnings);
+  REQUIRE(loaded.has_value());
+  CHECK(warnings.empty());
+  CHECK(loaded->name() == "custom-nord");
+  CHECK(loaded->appearance() == ThemeAppearance::kDark);
+  CHECK(loaded->Entry(ThemeToken::kAccent).kind ==
+        pike::tui::ThemeColorEntry::Kind::kRgb);
+  CHECK(loaded->Entry(ThemeToken::kAccent).rgb == RgbColor{0x88, 0xC0, 0xD0});
+  CHECK(loaded->Entry(ThemeToken::kBorder).kind ==
+        pike::tui::ThemeColorEntry::Kind::kAnsi256);
+  CHECK(loaded->Entry(ThemeToken::kBorder).index == 75);
+  CHECK(loaded->Entry(ThemeToken::kText).kind ==
+        pike::tui::ThemeColorEntry::Kind::kDefault);
+  // Fallback: scrollbarTrack -> muted, thinkingMax -> thinkingXhigh.
+  CHECK(loaded->Entry(ThemeToken::kScrollbarTrack) ==
+        loaded->Entry(ThemeToken::kMuted));
+  CHECK(loaded->Entry(ThemeToken::kThinkingMax) ==
+        loaded->Entry(ThemeToken::kThinkingXhigh));
+
+  // 2. Three-state key triage: unknown top-level key and unknown colors token
+  //    emit warnings without aborting load; valid deferred `export` stays
+  //    silent.
+  warnings.clear();
+  auto with_unknowns = Theme::LoadFromJsonString(
+      R"json({
+        "name": "triage-theme",
+        "appearance": "light",
+        "exprot": {"pageBg": "#ffffff"},
+        "export": {"pageBg": "#ffffff"},
+        "colors": {
+          "accent": "#112233",
+          "acccent": "#445566"
+        }
+      })json",
+      "triage.json", /*true_color=*/true, &warnings);
+  REQUIRE(with_unknowns.has_value());
+  CHECK(with_unknowns->appearance() == ThemeAppearance::kLight);
+  CHECK(with_unknowns->Entry(ThemeToken::kAccent).rgb ==
+        RgbColor{0x11, 0x22, 0x33});
+  REQUIRE(warnings.size() == 2);
+  CHECK(warnings[0].find("exprot") != std::string::npos);
+  CHECK(warnings[1].find("acccent") != std::string::npos);
+
+  // 3. Per-field isolation on invalid optional top-level fields (`appearance`
+  //    wrong type or invalid enum, bad `vars` entry) still loads valid colors.
+  warnings.clear();
+  auto isolated = Theme::LoadFromJsonString(
+      R"json({
+        "name": "isolated-theme",
+        "appearance": 42,
+        "vars": {
+          "good": "#00ff00",
+          "bad": {"nested": true}
+        },
+        "colors": {
+          "accent": "good"
+        }
+      })json",
+      "isolated.json", /*true_color=*/true, &warnings);
+  REQUIRE(isolated.has_value());
+  CHECK(isolated->Entry(ThemeToken::kAccent).rgb == RgbColor{0x00, 0xFF, 0x00});
+  REQUIRE(warnings.size() == 2);
+  CHECK(warnings[0].find("appearance") != std::string::npos);
+  CHECK(warnings[1].find("bad") != std::string::npos);
+
+  warnings.clear();
+  auto bad_enum = Theme::LoadFromJsonString(
+      R"json({"name": "bad-enum", "appearance": "sepia", "colors": {"accent": "#123456"}})json",
+      "bad-enum.json", /*true_color=*/true, &warnings);
+  REQUIRE(bad_enum.has_value());
+  CHECK(bad_enum->appearance() == ThemeAppearance::kDark);
+  REQUIRE(warnings.size() == 1);
+  CHECK(warnings[0].find("sepia") != std::string::npos);
+
+  // 4. Invalid supported color values (wrong type, out-of-range ANSI index,
+  //    non-integer ANSI index, cyclic var ref, bad syntax) fail with exact
+  //    token name.
+  for (
+      const std::string_view bad_theme : {
+          R"json({"name": "bad", "colors": {"accent": true}})json",
+          R"json({"name": "bad", "colors": {"accent": 300}})json",
+          R"json({"name": "bad", "colors": {"accent": 12.5}})json",
+          R"json({"name": "bad", "colors": {"accent": "notacolor"}})json",
+          R"json({"name": "bad", "vars": {"a": "b", "b": "a"}, "colors": {"accent": "a"}})json",
+      }) {
+    const auto fail = Theme::LoadFromJsonString(bad_theme, "bad.json");
+    REQUIRE(!fail.has_value());
+    CHECK(fail.error().message.find("accent") != std::string::npos);
+  }
+
+  // 5. Invalid theme name ('/') and missing/non-object colors fail cleanly.
+  CHECK(!Theme::LoadFromJsonString(
+             R"json({"name": "a/b", "colors": {"accent": "#fff"}})json", "x")
+             .has_value());
+  CHECK(!Theme::LoadFromJsonString(R"json({"name": "no-colors"})json", "x")
+             .has_value());
+  CHECK(!Theme::LoadFromJsonString(R"json([1, 2, 3])json", "x").has_value());
 }
 
 TEST_CASE("TerminalInput: SGR mouse, OSC color replies, and escape timeout") {

@@ -1,5 +1,7 @@
 #include "Theme.hpp"
 
+#include "pike/support/AlwaysFalse.hpp"
+
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
@@ -8,17 +10,109 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <numbers>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace pike::tui {
+
+// ---- Declarative theme Wire Structs (ADR-0013) ------------------------------
+// Named (not anonymous) so glaze reflection instantiates cleanly across TUs.
+// Field names mirror `spec/pi/schemas/theme.schema.json` (pi v1.6.0) and are
+// mechanically checked against `spec/pi/parity/theme.parity.json` by
+// `scripts/check_pi_parity.py`.
+namespace theme_wire {
+
+using ColorValueWire = std::variant<std::string, double>;
+
+struct ThemeColorsWire {
+  std::optional<ColorValueWire> accent{};
+  std::optional<ColorValueWire> border{};
+  std::optional<ColorValueWire> borderAccent{};
+  std::optional<ColorValueWire> borderMuted{};
+  std::optional<ColorValueWire> success{};
+  std::optional<ColorValueWire> error{};
+  std::optional<ColorValueWire> warning{};
+  std::optional<ColorValueWire> muted{};
+  std::optional<ColorValueWire> dim{};
+  std::optional<ColorValueWire> text{};
+  std::optional<ColorValueWire> thinkingText{};
+  std::optional<ColorValueWire> scrollbarTrack{};
+  std::optional<ColorValueWire> scrollbarThumb{};
+  std::optional<ColorValueWire> selectedBg{};
+  std::optional<ColorValueWire> searchMatchBg{};
+  std::optional<ColorValueWire> searchMatchText{};
+  std::optional<ColorValueWire> userMessageBg{};
+  std::optional<ColorValueWire> userMessageText{};
+  std::optional<ColorValueWire> customMessageBg{};
+  std::optional<ColorValueWire> customMessageText{};
+  std::optional<ColorValueWire> customMessageLabel{};
+  std::optional<ColorValueWire> toolPendingBg{};
+  std::optional<ColorValueWire> toolSuccessBg{};
+  std::optional<ColorValueWire> toolErrorBg{};
+  std::optional<ColorValueWire> toolTitle{};
+  std::optional<ColorValueWire> toolOutput{};
+  std::optional<ColorValueWire> mdHeading{};
+  std::optional<ColorValueWire> mdLink{};
+  std::optional<ColorValueWire> mdLinkUrl{};
+  std::optional<ColorValueWire> mdCode{};
+  std::optional<ColorValueWire> mdCodeBlock{};
+  std::optional<ColorValueWire> mdCodeBlockBorder{};
+  std::optional<ColorValueWire> mdQuote{};
+  std::optional<ColorValueWire> mdQuoteBorder{};
+  std::optional<ColorValueWire> mdHr{};
+  std::optional<ColorValueWire> mdListBullet{};
+  std::optional<ColorValueWire> toolDiffAdded{};
+  std::optional<ColorValueWire> toolDiffRemoved{};
+  std::optional<ColorValueWire> toolDiffContext{};
+  std::optional<ColorValueWire> syntaxComment{};
+  std::optional<ColorValueWire> syntaxKeyword{};
+  std::optional<ColorValueWire> syntaxFunction{};
+  std::optional<ColorValueWire> syntaxVariable{};
+  std::optional<ColorValueWire> syntaxString{};
+  std::optional<ColorValueWire> syntaxNumber{};
+  std::optional<ColorValueWire> syntaxType{};
+  std::optional<ColorValueWire> syntaxOperator{};
+  std::optional<ColorValueWire> syntaxPunctuation{};
+  std::optional<ColorValueWire> thinkingOff{};
+  std::optional<ColorValueWire> thinkingMinimal{};
+  std::optional<ColorValueWire> thinkingLow{};
+  std::optional<ColorValueWire> thinkingMedium{};
+  std::optional<ColorValueWire> thinkingHigh{};
+  std::optional<ColorValueWire> thinkingXhigh{};
+  std::optional<ColorValueWire> thinkingMax{};
+  std::optional<ColorValueWire> bashMode{};
+};
+
+struct ThemeWire {
+  std::optional<std::string> name{};
+  std::optional<std::string> appearance{};
+  std::optional<std::map<std::string, ColorValueWire>> vars{};
+  std::optional<ThemeColorsWire> colors{};
+};
+
+}  // namespace theme_wire
+
 namespace {
+
+constexpr glz::opts kWireReadOpts{.error_on_unknown_keys = false};
+
+// Upstream pi v1.6.0 top-level theme keys intentionally excluded from Pike
+// (ADR-0013). Mechanically verified against `spec/pi/parity/theme.parity.json`.
+constexpr std::array<std::string_view, 0> kExcludedPiThemeKeys = {};
+
+// Valid upstream pi v1.6.0 top-level theme keys deferred to #28. Silently
+// ignored on load so shared pi themes interoperate without false warnings.
+// Mechanically verified against `spec/pi/parity/theme.parity.json`.
+constexpr std::array<std::string_view, 1> kDeferredPiThemeKeys = {
+    "export",
+};
 
 using Vec3 = std::array<double, 3>;
 using Mat3 = std::array<Vec3, 3>;
@@ -313,78 +407,185 @@ std::optional<std::uint8_t> ParseOscHexChannel(std::string_view ch) {
 struct TokenMeta {
   ThemeToken token;
   std::string_view name;
+  std::optional<theme_wire::ColorValueWire> theme_wire::ThemeColorsWire::*
+      field;
   bool is_bg;
   std::optional<ThemeToken> fallback;
 };
 
 constexpr std::array<TokenMeta, static_cast<std::size_t>(ThemeToken::kCount)>
     kTokenMeta = {{
-        {ThemeToken::kAccent, "accent", false, std::nullopt},
-        {ThemeToken::kBorder, "border", false, std::nullopt},
-        {ThemeToken::kBorderAccent, "borderAccent", false, std::nullopt},
-        {ThemeToken::kBorderMuted, "borderMuted", false, std::nullopt},
-        {ThemeToken::kSuccess, "success", false, std::nullopt},
-        {ThemeToken::kError, "error", false, std::nullopt},
-        {ThemeToken::kWarning, "warning", false, std::nullopt},
-        {ThemeToken::kMuted, "muted", false, std::nullopt},
-        {ThemeToken::kDim, "dim", false, std::nullopt},
-        {ThemeToken::kText, "text", false, std::nullopt},
-        {ThemeToken::kThinkingText, "thinkingText", false, std::nullopt},
-        {ThemeToken::kScrollbarTrack, "scrollbarTrack", false,
+        {ThemeToken::kAccent, "accent", &theme_wire::ThemeColorsWire::accent,
+         false, std::nullopt},
+        {ThemeToken::kBorder, "border", &theme_wire::ThemeColorsWire::border,
+         false, std::nullopt},
+        {ThemeToken::kBorderAccent, "borderAccent",
+         &theme_wire::ThemeColorsWire::borderAccent, false, std::nullopt},
+        {ThemeToken::kBorderMuted, "borderMuted",
+         &theme_wire::ThemeColorsWire::borderMuted, false, std::nullopt},
+        {ThemeToken::kSuccess, "success", &theme_wire::ThemeColorsWire::success,
+         false, std::nullopt},
+        {ThemeToken::kError, "error", &theme_wire::ThemeColorsWire::error,
+         false, std::nullopt},
+        {ThemeToken::kWarning, "warning", &theme_wire::ThemeColorsWire::warning,
+         false, std::nullopt},
+        {ThemeToken::kMuted, "muted", &theme_wire::ThemeColorsWire::muted,
+         false, std::nullopt},
+        {ThemeToken::kDim, "dim", &theme_wire::ThemeColorsWire::dim, false,
+         std::nullopt},
+        {ThemeToken::kText, "text", &theme_wire::ThemeColorsWire::text, false,
+         std::nullopt},
+        {ThemeToken::kThinkingText, "thinkingText",
+         &theme_wire::ThemeColorsWire::thinkingText, false, std::nullopt},
+        {ThemeToken::kScrollbarTrack, "scrollbarTrack",
+         &theme_wire::ThemeColorsWire::scrollbarTrack, false,
          ThemeToken::kMuted},
-        {ThemeToken::kScrollbarThumb, "scrollbarThumb", false,
+        {ThemeToken::kScrollbarThumb, "scrollbarThumb",
+         &theme_wire::ThemeColorsWire::scrollbarThumb, false,
          ThemeToken::kText},
-        {ThemeToken::kSelectedBg, "selectedBg", true, std::nullopt},
-        {ThemeToken::kSearchMatchBg, "searchMatchBg", true,
+        {ThemeToken::kSelectedBg, "selectedBg",
+         &theme_wire::ThemeColorsWire::selectedBg, true, std::nullopt},
+        {ThemeToken::kSearchMatchBg, "searchMatchBg",
+         &theme_wire::ThemeColorsWire::searchMatchBg, true,
          ThemeToken::kSelectedBg},
-        {ThemeToken::kSearchMatchText, "searchMatchText", false,
+        {ThemeToken::kSearchMatchText, "searchMatchText",
+         &theme_wire::ThemeColorsWire::searchMatchText, false,
          ThemeToken::kText},
-        {ThemeToken::kUserMessageBg, "userMessageBg", true, std::nullopt},
-        {ThemeToken::kUserMessageText, "userMessageText", false, std::nullopt},
-        {ThemeToken::kCustomMessageBg, "customMessageBg", true, std::nullopt},
-        {ThemeToken::kCustomMessageText, "customMessageText", false,
+        {ThemeToken::kUserMessageBg, "userMessageBg",
+         &theme_wire::ThemeColorsWire::userMessageBg, true, std::nullopt},
+        {ThemeToken::kUserMessageText, "userMessageText",
+         &theme_wire::ThemeColorsWire::userMessageText, false, std::nullopt},
+        {ThemeToken::kCustomMessageBg, "customMessageBg",
+         &theme_wire::ThemeColorsWire::customMessageBg, true, std::nullopt},
+        {ThemeToken::kCustomMessageText, "customMessageText",
+         &theme_wire::ThemeColorsWire::customMessageText, false, std::nullopt},
+        {ThemeToken::kCustomMessageLabel, "customMessageLabel",
+         &theme_wire::ThemeColorsWire::customMessageLabel, false, std::nullopt},
+        {ThemeToken::kToolPendingBg, "toolPendingBg",
+         &theme_wire::ThemeColorsWire::toolPendingBg, true, std::nullopt},
+        {ThemeToken::kToolSuccessBg, "toolSuccessBg",
+         &theme_wire::ThemeColorsWire::toolSuccessBg, true, std::nullopt},
+        {ThemeToken::kToolErrorBg, "toolErrorBg",
+         &theme_wire::ThemeColorsWire::toolErrorBg, true, std::nullopt},
+        {ThemeToken::kToolTitle, "toolTitle",
+         &theme_wire::ThemeColorsWire::toolTitle, false, std::nullopt},
+        {ThemeToken::kToolOutput, "toolOutput",
+         &theme_wire::ThemeColorsWire::toolOutput, false, std::nullopt},
+        {ThemeToken::kMdHeading, "mdHeading",
+         &theme_wire::ThemeColorsWire::mdHeading, false, std::nullopt},
+        {ThemeToken::kMdLink, "mdLink", &theme_wire::ThemeColorsWire::mdLink,
+         false, std::nullopt},
+        {ThemeToken::kMdLinkUrl, "mdLinkUrl",
+         &theme_wire::ThemeColorsWire::mdLinkUrl, false, std::nullopt},
+        {ThemeToken::kMdCode, "mdCode", &theme_wire::ThemeColorsWire::mdCode,
+         false, std::nullopt},
+        {ThemeToken::kMdCodeBlock, "mdCodeBlock",
+         &theme_wire::ThemeColorsWire::mdCodeBlock, false, std::nullopt},
+        {ThemeToken::kMdCodeBlockBorder, "mdCodeBlockBorder",
+         &theme_wire::ThemeColorsWire::mdCodeBlockBorder, false, std::nullopt},
+        {ThemeToken::kMdQuote, "mdQuote", &theme_wire::ThemeColorsWire::mdQuote,
+         false, std::nullopt},
+        {ThemeToken::kMdQuoteBorder, "mdQuoteBorder",
+         &theme_wire::ThemeColorsWire::mdQuoteBorder, false, std::nullopt},
+        {ThemeToken::kMdHr, "mdHr", &theme_wire::ThemeColorsWire::mdHr, false,
          std::nullopt},
-        {ThemeToken::kCustomMessageLabel, "customMessageLabel", false,
-         std::nullopt},
-        {ThemeToken::kToolPendingBg, "toolPendingBg", true, std::nullopt},
-        {ThemeToken::kToolSuccessBg, "toolSuccessBg", true, std::nullopt},
-        {ThemeToken::kToolErrorBg, "toolErrorBg", true, std::nullopt},
-        {ThemeToken::kToolTitle, "toolTitle", false, std::nullopt},
-        {ThemeToken::kToolOutput, "toolOutput", false, std::nullopt},
-        {ThemeToken::kMdHeading, "mdHeading", false, std::nullopt},
-        {ThemeToken::kMdLink, "mdLink", false, std::nullopt},
-        {ThemeToken::kMdLinkUrl, "mdLinkUrl", false, std::nullopt},
-        {ThemeToken::kMdCode, "mdCode", false, std::nullopt},
-        {ThemeToken::kMdCodeBlock, "mdCodeBlock", false, std::nullopt},
-        {ThemeToken::kMdCodeBlockBorder, "mdCodeBlockBorder", false,
-         std::nullopt},
-        {ThemeToken::kMdQuote, "mdQuote", false, std::nullopt},
-        {ThemeToken::kMdQuoteBorder, "mdQuoteBorder", false, std::nullopt},
-        {ThemeToken::kMdHr, "mdHr", false, std::nullopt},
-        {ThemeToken::kMdListBullet, "mdListBullet", false, std::nullopt},
-        {ThemeToken::kToolDiffAdded, "toolDiffAdded", false, std::nullopt},
-        {ThemeToken::kToolDiffRemoved, "toolDiffRemoved", false, std::nullopt},
-        {ThemeToken::kToolDiffContext, "toolDiffContext", false, std::nullopt},
-        {ThemeToken::kSyntaxComment, "syntaxComment", false, std::nullopt},
-        {ThemeToken::kSyntaxKeyword, "syntaxKeyword", false, std::nullopt},
-        {ThemeToken::kSyntaxFunction, "syntaxFunction", false, std::nullopt},
-        {ThemeToken::kSyntaxVariable, "syntaxVariable", false, std::nullopt},
-        {ThemeToken::kSyntaxString, "syntaxString", false, std::nullopt},
-        {ThemeToken::kSyntaxNumber, "syntaxNumber", false, std::nullopt},
-        {ThemeToken::kSyntaxType, "syntaxType", false, std::nullopt},
-        {ThemeToken::kSyntaxOperator, "syntaxOperator", false, std::nullopt},
-        {ThemeToken::kSyntaxPunctuation, "syntaxPunctuation", false,
-         std::nullopt},
-        {ThemeToken::kThinkingOff, "thinkingOff", false, std::nullopt},
-        {ThemeToken::kThinkingMinimal, "thinkingMinimal", false, std::nullopt},
-        {ThemeToken::kThinkingLow, "thinkingLow", false, std::nullopt},
-        {ThemeToken::kThinkingMedium, "thinkingMedium", false, std::nullopt},
-        {ThemeToken::kThinkingHigh, "thinkingHigh", false, std::nullopt},
-        {ThemeToken::kThinkingXhigh, "thinkingXhigh", false, std::nullopt},
-        {ThemeToken::kThinkingMax, "thinkingMax", false,
+        {ThemeToken::kMdListBullet, "mdListBullet",
+         &theme_wire::ThemeColorsWire::mdListBullet, false, std::nullopt},
+        {ThemeToken::kToolDiffAdded, "toolDiffAdded",
+         &theme_wire::ThemeColorsWire::toolDiffAdded, false, std::nullopt},
+        {ThemeToken::kToolDiffRemoved, "toolDiffRemoved",
+         &theme_wire::ThemeColorsWire::toolDiffRemoved, false, std::nullopt},
+        {ThemeToken::kToolDiffContext, "toolDiffContext",
+         &theme_wire::ThemeColorsWire::toolDiffContext, false, std::nullopt},
+        {ThemeToken::kSyntaxComment, "syntaxComment",
+         &theme_wire::ThemeColorsWire::syntaxComment, false, std::nullopt},
+        {ThemeToken::kSyntaxKeyword, "syntaxKeyword",
+         &theme_wire::ThemeColorsWire::syntaxKeyword, false, std::nullopt},
+        {ThemeToken::kSyntaxFunction, "syntaxFunction",
+         &theme_wire::ThemeColorsWire::syntaxFunction, false, std::nullopt},
+        {ThemeToken::kSyntaxVariable, "syntaxVariable",
+         &theme_wire::ThemeColorsWire::syntaxVariable, false, std::nullopt},
+        {ThemeToken::kSyntaxString, "syntaxString",
+         &theme_wire::ThemeColorsWire::syntaxString, false, std::nullopt},
+        {ThemeToken::kSyntaxNumber, "syntaxNumber",
+         &theme_wire::ThemeColorsWire::syntaxNumber, false, std::nullopt},
+        {ThemeToken::kSyntaxType, "syntaxType",
+         &theme_wire::ThemeColorsWire::syntaxType, false, std::nullopt},
+        {ThemeToken::kSyntaxOperator, "syntaxOperator",
+         &theme_wire::ThemeColorsWire::syntaxOperator, false, std::nullopt},
+        {ThemeToken::kSyntaxPunctuation, "syntaxPunctuation",
+         &theme_wire::ThemeColorsWire::syntaxPunctuation, false, std::nullopt},
+        {ThemeToken::kThinkingOff, "thinkingOff",
+         &theme_wire::ThemeColorsWire::thinkingOff, false, std::nullopt},
+        {ThemeToken::kThinkingMinimal, "thinkingMinimal",
+         &theme_wire::ThemeColorsWire::thinkingMinimal, false, std::nullopt},
+        {ThemeToken::kThinkingLow, "thinkingLow",
+         &theme_wire::ThemeColorsWire::thinkingLow, false, std::nullopt},
+        {ThemeToken::kThinkingMedium, "thinkingMedium",
+         &theme_wire::ThemeColorsWire::thinkingMedium, false, std::nullopt},
+        {ThemeToken::kThinkingHigh, "thinkingHigh",
+         &theme_wire::ThemeColorsWire::thinkingHigh, false, std::nullopt},
+        {ThemeToken::kThinkingXhigh, "thinkingXhigh",
+         &theme_wire::ThemeColorsWire::thinkingXhigh, false, std::nullopt},
+        {ThemeToken::kThinkingMax, "thinkingMax",
+         &theme_wire::ThemeColorsWire::thinkingMax, false,
          ThemeToken::kThinkingXhigh},
-        {ThemeToken::kBashMode, "bashMode", false, std::nullopt},
+        {ThemeToken::kBashMode, "bashMode",
+         &theme_wire::ThemeColorsWire::bashMode, false, std::nullopt},
     }};
+
+consteval bool TokenMetaMatchesWire() {
+  constexpr auto kWireKeys = glz::reflect<theme_wire::ThemeColorsWire>::keys;
+  if (kWireKeys.size() != kTokenMeta.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < kTokenMeta.size(); ++i) {
+    if (kTokenMeta[i].name != kWireKeys[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static_assert(TokenMetaMatchesWire(),
+              "kTokenMeta must match ThemeColorsWire reflected fields 1:1");
+
+[[nodiscard]] bool IsSupportedThemeKey(std::string_view key) noexcept {
+  if (key == "$schema") {
+    return true;
+  }
+  constexpr auto kWireKeys = glz::reflect<theme_wire::ThemeWire>::keys;
+  return std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end();
+}
+
+[[nodiscard]] bool IsSilentlyIgnoredPiThemeKey(std::string_view key) noexcept {
+  return std::find(kExcludedPiThemeKeys.begin(), kExcludedPiThemeKeys.end(),
+                   key) != kExcludedPiThemeKeys.end() ||
+         std::find(kDeferredPiThemeKeys.begin(), kDeferredPiThemeKeys.end(),
+                   key) != kDeferredPiThemeKeys.end();
+}
+
+[[nodiscard]] bool IsSupportedThemeColorToken(std::string_view key) noexcept {
+  constexpr auto kWireKeys = glz::reflect<theme_wire::ThemeColorsWire>::keys;
+  return std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end();
+}
+
+void AppendWarning(std::vector<std::string>* warnings_out, std::string msg) {
+  if (warnings_out != nullptr) {
+    warnings_out->push_back(std::move(msg));
+  }
+}
+
+std::string JoinWarnings(const std::vector<std::string>& warnings) {
+  std::string out;
+  for (std::size_t i = 0; i < warnings.size(); ++i) {
+    if (i > 0) {
+      out += "; ";
+    }
+    out += warnings[i];
+  }
+  return out;
+}
 
 constexpr const char* kDarkThemeJson = R"json({
   "name": "dark",
@@ -532,34 +733,41 @@ constexpr const char* kLightThemeJson = R"json({
   }
 })json";
 
-std::optional<ThemeColorEntry> ResolveJsonColorValue(
-    const glz::generic& val,
-    const std::unordered_map<std::string, glz::generic>& vars, int depth = 0) {
+std::optional<ThemeColorEntry> ResolveColorValue(
+    const theme_wire::ColorValueWire& val,
+    const std::map<std::string, theme_wire::ColorValueWire>& vars,
+    int depth = 0) {
   if (depth > 8) {
     return std::nullopt;
   }
-  if (val.is_number()) {
-    const double n = val.get_number();
-    if (std::isfinite(n) && n >= 0.0 && n <= 255.0) {
-      return ThemeColorEntry{.kind = ThemeColorEntry::Kind::kAnsi256,
-                             .index = static_cast<std::uint8_t>(n)};
-    }
-    return std::nullopt;
-  }
-  if (!val.is_string()) {
-    return std::nullopt;
-  }
-  const std::string_view str = TrimWs(val.get_string());
-  if (str.empty()) {
-    return ThemeColorEntry{.kind = ThemeColorEntry::Kind::kDefault};
-  }
-  if (const auto it = vars.find(std::string{str}); it != vars.end()) {
-    return ResolveJsonColorValue(it->second, vars, depth + 1);
-  }
-  if (const auto rgb = ParseColorString(str); rgb.has_value()) {
-    return ThemeColorEntry{.kind = ThemeColorEntry::Kind::kRgb, .rgb = *rgb};
-  }
-  return std::nullopt;
+  std::optional<ThemeColorEntry> result;
+  std::visit(
+      [&](const auto& v) {
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (std::is_same_v<T, double>) {
+          if (std::isfinite(v) && v >= 0.0 && v <= 255.0 &&
+              std::floor(v) == v) {
+            result = ThemeColorEntry{.kind = ThemeColorEntry::Kind::kAnsi256,
+                                     .index = static_cast<std::uint8_t>(v)};
+          }
+        } else if constexpr (std::is_same_v<T, std::string>) {
+          const std::string_view str = TrimWs(v);
+          if (str.empty()) {
+            result = ThemeColorEntry{.kind = ThemeColorEntry::Kind::kDefault};
+          } else if (const auto it = vars.find(std::string{str});
+                     it != vars.end()) {
+            result = ResolveColorValue(it->second, vars, depth + 1);
+          } else if (const auto rgb = ParseColorString(str); rgb.has_value()) {
+            result = ThemeColorEntry{.kind = ThemeColorEntry::Kind::kRgb,
+                                     .rgb = *rgb};
+          }
+        } else {
+          static_assert(kAlwaysFalse<T>,
+                        "unhandled ColorValueWire alternative");
+        }
+      },
+      val);
+  return result;
 }
 
 double BellWeight(double lightness) {
@@ -1023,23 +1231,191 @@ Theme Theme::System(const TerminalColors& colors, bool true_color,
   return theme;
 }
 
-pike::Result<Theme> Theme::LoadFromJsonString(std::string_view json_text,
-                                              std::string_view label,
-                                              bool true_color) {
-  glz::generic parsed{};
-  if (const auto ec = glz::read_json(parsed, json_text);
-      ec || !parsed.is_object()) {
+namespace {
+
+void TriageThemeKeys(const std::map<std::string, glz::raw_json>& raw_root,
+                     const std::map<std::string, glz::raw_json>& raw_colors,
+                     std::string_view label, const std::string& theme_name,
+                     std::vector<std::string>* warnings_out) {
+  for (const auto& [key, unused_raw] : raw_root) {
+    (void)unused_raw;
+    if (IsSupportedThemeKey(key) || IsSilentlyIgnoredPiThemeKey(key)) {
+      continue;
+    }
+    AppendWarning(warnings_out,
+                  "unknown theme key '" + key + "' in " + std::string{label} +
+                      " (not in pi v1.6.0 theme schema; check spelling)");
+  }
+  for (const auto& [key, unused_raw] : raw_colors) {
+    (void)unused_raw;
+    if (!IsSupportedThemeColorToken(key)) {
+      AppendWarning(warnings_out,
+                    "unknown theme colors token '" + key + "' in theme \"" +
+                        theme_name +
+                        "\" (not in pi v1.6.0 theme schema; check spelling)");
+    }
+  }
+}
+
+void DecodeOptionalTopLevelFields(
+    const std::map<std::string, glz::raw_json>& raw_root,
+    std::string_view label, const std::string& theme_name,
+    theme_wire::ThemeWire& wire, std::vector<std::string>* warnings_out) {
+  if (const auto it = raw_root.find("name"); it != raw_root.end()) {
+    std::string parsed_name;
+    if (glz::read_json(parsed_name, it->second.str)) {
+      AppendWarning(warnings_out, "invalid value for theme key 'name' in " +
+                                      std::string{label} + ": expected string");
+    } else {
+      wire.name = std::move(parsed_name);
+    }
+  }
+  if (const auto it = raw_root.find("appearance"); it != raw_root.end()) {
+    std::string parsed_appearance;
+    if (glz::read_json(parsed_appearance, it->second.str)) {
+      AppendWarning(warnings_out,
+                    "invalid value for theme key 'appearance' in theme \"" +
+                        theme_name + "\": expected 'dark' or 'light'");
+    } else {
+      wire.appearance = std::move(parsed_appearance);
+    }
+  }
+  if (const auto it = raw_root.find("vars"); it != raw_root.end()) {
+    std::map<std::string, glz::raw_json> raw_vars{};
+    if (glz::read_json(raw_vars, it->second.str)) {
+      AppendWarning(warnings_out,
+                    "invalid value for theme key 'vars' in theme \"" +
+                        theme_name + "\": expected object");
+    } else {
+      std::map<std::string, theme_wire::ColorValueWire> decoded_vars;
+      for (const auto& [vk, vv] : raw_vars) {
+        theme_wire::ColorValueWire val{};
+        if (glz::read_json(val, vv.str)) {
+          AppendWarning(warnings_out,
+                        "invalid value for theme var '" + vk + "' in theme \"" +
+                            theme_name +
+                            "\": expected color string or ANSI-256 index");
+        } else {
+          decoded_vars.emplace(vk, std::move(val));
+        }
+      }
+      wire.vars = std::move(decoded_vars);
+    }
+  }
+}
+
+pike::Result<theme_wire::ThemeWire> DecodeThemeWire(
+    std::string_view json_text,
+    const std::map<std::string, glz::raw_json>& raw_root,
+    const std::map<std::string, glz::raw_json>& raw_colors,
+    std::string_view label, const std::string& theme_name,
+    std::vector<std::string>* warnings_out) {
+  theme_wire::ThemeWire wire{};
+  if (!glz::read<kWireReadOpts>(wire, json_text) && wire.colors.has_value()) {
+    return wire;
+  }
+
+  // Fallback: isolate per-field type mismatches so one bad optional field never
+  // discards valid theme data, while invalid supported color values fail with
+  // the exact token name.
+  wire = theme_wire::ThemeWire{};
+  DecodeOptionalTopLevelFields(raw_root, label, theme_name, wire, warnings_out);
+
+  theme_wire::ThemeColorsWire decoded_colors{};
+  for (const TokenMeta& meta : kTokenMeta) {
+    const auto it = raw_colors.find(std::string{meta.name});
+    if (it == raw_colors.end()) {
+      continue;
+    }
+    theme_wire::ColorValueWire val{};
+    if (glz::read_json(val, it->second.str)) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "invalid color for token \"" + std::string{meta.name} +
+                            "\" in theme \"" + theme_name + "\"");
+    }
+    decoded_colors.*meta.field = std::move(val);
+  }
+  wire.colors = std::move(decoded_colors);
+  return wire;
+}
+
+pike::Status ApplyThemeFallbacks(
+    std::string_view json_text, ThemeAppearance appearance, bool true_color,
+    std::array<ThemeColorEntry, static_cast<std::size_t>(ThemeToken::kCount)>&
+        colors,
+    std::array<bool, static_cast<std::size_t>(ThemeToken::kCount)>& resolved) {
+  for (const TokenMeta& meta : kTokenMeta) {
+    const std::size_t idx = static_cast<std::size_t>(meta.token);
+    if (!resolved[idx] && meta.fallback.has_value() &&
+        resolved[static_cast<std::size_t>(*meta.fallback)]) {
+      colors[idx] = colors[static_cast<std::size_t>(*meta.fallback)];
+      resolved[idx] = true;
+    }
+  }
+
+  const bool any_unresolved =
+      std::any_of(resolved.begin(), resolved.end(), [](bool r) { return !r; });
+  if (!any_unresolved) {
+    return pike::Ok();
+  }
+  if (json_text.data() == kDarkThemeJson ||
+      json_text.data() == kLightThemeJson) {
+    return pike::Fail(pike::ErrorCode::kInternal,
+                      "built-in theme missing required tokens");
+  }
+  const Theme fallback_base = appearance == ThemeAppearance::kLight
+                                  ? Theme::Light(true_color)
+                                  : Theme::Dark(true_color);
+  for (const TokenMeta& meta : kTokenMeta) {
+    const std::size_t idx = static_cast<std::size_t>(meta.token);
+    if (!resolved[idx]) {
+      colors[idx] = fallback_base.Entry(meta.token);
+    }
+  }
+  return pike::Ok();
+}
+
+}  // namespace
+
+pike::Result<Theme> Theme::LoadFromJsonString(
+    std::string_view json_text, std::string_view label, bool true_color,
+    std::vector<std::string>* warnings_out) {
+  std::map<std::string, glz::raw_json> raw_root{};
+  if (const auto ec = glz::read_json(raw_root, json_text); ec) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
                       "invalid theme JSON in " + std::string{label});
   }
-  const auto& root = parsed.get_object();
+
+  std::string theme_name{label};
+  if (const auto it = raw_root.find("name"); it != raw_root.end()) {
+    std::string parsed_name;
+    if (!glz::read_json(parsed_name, it->second.str) && !parsed_name.empty()) {
+      theme_name = std::move(parsed_name);
+    }
+  }
+
+  const auto colors_raw_it = raw_root.find("colors");
+  std::map<std::string, glz::raw_json> raw_colors{};
+  if (colors_raw_it == raw_root.end() ||
+      glz::read_json(raw_colors, colors_raw_it->second.str)) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "theme \"" + theme_name + "\" missing colors object");
+  }
+
+  TriageThemeKeys(raw_root, raw_colors, label, theme_name, warnings_out);
+
+  PIKE_ASSIGN_OR_RETURN(theme_wire::ThemeWire wire,
+                        DecodeThemeWire(json_text, raw_root, raw_colors, label,
+                                        theme_name, warnings_out));
+  if (!wire.colors.has_value()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "theme \"" + theme_name + "\" missing colors object");
+  }
 
   Theme theme;
   theme.true_color_ = true_color;
-  if (const auto it = root.find("name"); it != root.end() &&
-                                         it->second.is_string() &&
-                                         !it->second.get_string().empty()) {
-    theme.name_ = it->second.get_string();
+  if (wire.name.has_value() && !wire.name->empty()) {
+    theme.name_ = *wire.name;
     if (theme.name_.find('/') != std::string::npos) {
       return pike::Fail(
           pike::ErrorCode::kInvalidArgument,
@@ -1049,36 +1425,32 @@ pike::Result<Theme> Theme::LoadFromJsonString(std::string_view json_text,
     theme.name_ = std::string{label};
   }
 
-  if (const auto it = root.find("appearance");
-      it != root.end() && it->second.is_string()) {
-    theme.appearance_ = it->second.get_string() == "light"
-                            ? ThemeAppearance::kLight
-                            : ThemeAppearance::kDark;
-  }
-
-  std::unordered_map<std::string, glz::generic> vars;
-  if (const auto it = root.find("vars");
-      it != root.end() && it->second.is_object()) {
-    for (const auto& [k, v] : it->second.get_object()) {
-      vars.emplace(k, v);
+  if (wire.appearance.has_value()) {
+    if (*wire.appearance == "light") {
+      theme.appearance_ = ThemeAppearance::kLight;
+    } else if (*wire.appearance == "dark") {
+      theme.appearance_ = ThemeAppearance::kDark;
+    } else {
+      AppendWarning(warnings_out, "invalid theme appearance '" +
+                                      *wire.appearance + "' in theme \"" +
+                                      theme.name_ +
+                                      "\"; expected 'dark' or 'light'");
+      theme.appearance_ = ThemeAppearance::kDark;
     }
   }
 
-  const auto colors_it = root.find("colors");
-  if (colors_it == root.end() || !colors_it->second.is_object()) {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "theme \"" + theme.name_ + "\" missing colors object");
-  }
-  const auto& colors_obj = colors_it->second.get_object();
+  const std::map<std::string, theme_wire::ColorValueWire> kEmptyVars{};
+  const auto& vars = wire.vars.has_value() ? *wire.vars : kEmptyVars;
+  const theme_wire::ThemeColorsWire& wire_colors = *wire.colors;
 
   std::array<bool, static_cast<std::size_t>(ThemeToken::kCount)> resolved{};
   for (const TokenMeta& meta : kTokenMeta) {
     const std::size_t idx = static_cast<std::size_t>(meta.token);
-    const auto it = colors_obj.find(std::string{meta.name});
-    if (it == colors_obj.end()) {
+    const auto& opt_val = wire_colors.*meta.field;
+    if (!opt_val.has_value()) {
       continue;
     }
-    const auto entry = ResolveJsonColorValue(it->second, vars);
+    const auto entry = ResolveColorValue(*opt_val, vars);
     if (!entry.has_value()) {
       return pike::Fail(pike::ErrorCode::kInvalidArgument,
                         "invalid color for token \"" + std::string{meta.name} +
@@ -1088,50 +1460,14 @@ pike::Result<Theme> Theme::LoadFromJsonString(std::string_view json_text,
     resolved[idx] = true;
   }
 
-  // Apply defined fallbacks (scrollbarTrack -> muted, etc.) and fill any
-  // omitted tokens from the matching built-in theme for resilient custom files.
-  for (const TokenMeta& meta : kTokenMeta) {
-    const std::size_t idx = static_cast<std::size_t>(meta.token);
-    if (!resolved[idx] && meta.fallback.has_value() &&
-        resolved[static_cast<std::size_t>(*meta.fallback)]) {
-      theme.colors_[idx] =
-          theme.colors_[static_cast<std::size_t>(*meta.fallback)];
-      resolved[idx] = true;
-    }
-  }
-
-  // Fill any omitted tokens from the matching built-in theme so custom theme
-  // files can override a subset of tokens without failing load, while built-in
-  // themes themselves define every token.
-  bool any_unresolved = false;
-  for (const bool r : resolved) {
-    if (!r) {
-      any_unresolved = true;
-      break;
-    }
-  }
-  if (any_unresolved) {
-    if (json_text.data() == kDarkThemeJson ||
-        json_text.data() == kLightThemeJson) {
-      return pike::Fail(pike::ErrorCode::kInternal,
-                        "built-in theme missing required tokens");
-    }
-    const Theme fallback_base = theme.appearance_ == ThemeAppearance::kLight
-                                    ? Light(true_color)
-                                    : Dark(true_color);
-    for (const TokenMeta& meta : kTokenMeta) {
-      const std::size_t idx = static_cast<std::size_t>(meta.token);
-      if (!resolved[idx]) {
-        theme.colors_[idx] = fallback_base.colors_[idx];
-      }
-    }
-  }
-
+  PIKE_TRY(ApplyThemeFallbacks(json_text, theme.appearance_, true_color,
+                               theme.colors_, resolved));
   return theme;
 }
 
-pike::Result<Theme> Theme::LoadFromFile(std::string_view path,
-                                        bool true_color) {
+pike::Result<Theme> Theme::LoadFromFile(
+    std::string_view path, bool true_color,
+    std::vector<std::string>* warnings_out) {
   const std::string owned{path};
   std::FILE* file = std::fopen(owned.c_str(), "rb");
   if (file == nullptr) {
@@ -1153,7 +1489,7 @@ pike::Result<Theme> Theme::LoadFromFile(std::string_view path,
   if (content.starts_with("\xEF\xBB\xBF")) {
     content.erase(0, 3);
   }
-  return LoadFromJsonString(content, path, true_color);
+  return LoadFromJsonString(content, path, true_color, warnings_out);
 }
 
 Theme Theme::Resolve(
@@ -1191,8 +1527,12 @@ Theme Theme::Resolve(
 
   for (const pike::session::ReadTheme& rt : available_themes) {
     if (rt.name == target) {
-      auto loaded = LoadFromFile(rt.file_path, true_color);
+      std::vector<std::string> warnings;
+      auto loaded = LoadFromFile(rt.file_path, true_color, &warnings);
       if (loaded.has_value()) {
+        if (diagnostic_out != nullptr && !warnings.empty()) {
+          *diagnostic_out = JoinWarnings(warnings);
+        }
         return std::move(*loaded);
       }
       if (diagnostic_out != nullptr) {

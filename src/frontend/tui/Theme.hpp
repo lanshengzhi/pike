@@ -140,9 +140,10 @@ class Theme {
                                     std::optional<ThemeAppearance> hint = {});
   [[nodiscard]] static pike::Result<Theme> LoadFromJsonString(
       std::string_view json_text, std::string_view label,
-      bool true_color = true);
-  [[nodiscard]] static pike::Result<Theme> LoadFromFile(std::string_view path,
-                                                        bool true_color = true);
+      bool true_color = true, std::vector<std::string>* warnings_out = nullptr);
+  [[nodiscard]] static pike::Result<Theme> LoadFromFile(
+      std::string_view path, bool true_color = true,
+      std::vector<std::string>* warnings_out = nullptr);
 
   // Resolves a theme selector such as `"system"`, `"dark"`, `"light"`, a custom
   // theme name from `available_themes`, or a dual `"light/dark"` spec using

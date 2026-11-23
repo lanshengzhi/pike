@@ -10,6 +10,22 @@
       "parity_path": "spec/pi/parity/settings.parity.json",
       "wire_source": "src/config/Settings.cpp",
       "docs_path": "docs/settings.md"
+    },
+    {
+      "name": "keybindings",
+      "upstream_path": "packages/coding-agent/schemas/keybindings.schema.json",
+      "snapshot_path": "spec/pi/schemas/keybindings.schema.json",
+      "parity_path": "spec/pi/parity/keybindings.parity.json",
+      "wire_source": "src/frontend/tui/Keybindings.cpp",
+      "docs_path": "docs/keybindings.md"
+    },
+    {
+      "name": "theme",
+      "upstream_path": "packages/coding-agent/schemas/theme.schema.json",
+      "snapshot_path": "spec/pi/schemas/theme.schema.json",
+      "parity_path": "spec/pi/parity/theme.parity.json",
+      "wire_source": "src/frontend/tui/Theme.cpp",
+      "docs_path": "docs/themes.md"
     }
   ]
 }

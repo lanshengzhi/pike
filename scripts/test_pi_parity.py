@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/check_pi_parity.py."""
-import copy
 import sys
 import unittest
 
 from check_pi_parity import (
     check_repo,
     check_schema_parity,
+    extract_cpp_record_field_strings,
     extract_cpp_string_array,
     extract_cpp_struct_fields,
     extract_documented_keys,
@@ -77,6 +77,121 @@ def _sample_fixtures():
     return schema, manifest, cpp, docs
 
 
+def _sample_keybindings_fixtures():
+    schema = {
+        'properties': {
+            '$schema': {'type': 'string'},
+            'app.interrupt': {'type': 'string'},
+            'tui.editor.cursorUp': {'type': 'string'},
+            'app.suspend': {'type': 'string'},
+        }
+    }
+    manifest = {
+        'supported_keys_symbol': 'kSupportedKeybindings',
+        'supported_keys_field': 'id',
+        'excluded_keys_symbol': 'kExcludedPiKeybindings',
+        'deferred_keys_symbol': 'kDeferredPiKeybindings',
+        'meta_keys': ['$schema'],
+        'supported': {
+            '$schema': {},
+            'app.interrupt': {},
+            'tui.editor.cursorUp': {},
+        },
+        'excluded': {},
+        'deferred': {
+            'app.suspend': {'issue': '#28', 'reason': 'Planned'},
+        },
+    }
+    cpp = '''
+    constexpr std::array<KeybindingSpec, 2> kSupportedKeybindings = {{
+        {.id = "app.interrupt", .description = "Cancel {active}", .default_keys = {"escape", ""}},
+        {.id = "tui.editor.cursorUp", .description = "Move up", .default_keys = {"up", ""}},
+    }};
+    constexpr std::array<std::string_view, 0> kExcludedPiKeybindings = {};
+    constexpr std::array<std::string_view, 1> kDeferredPiKeybindings = {
+        "app.suspend",
+    };
+    '''
+    docs = '''
+    | Action | Default |
+    | --- | --- |
+    | `$schema` | — |
+    | `app.interrupt` | `escape` |
+    | `tui.editor.cursorUp` | `up` |
+    '''
+    return schema, manifest, cpp, docs
+
+
+def _sample_theme_fixtures():
+    schema = {
+        'properties': {
+            '$schema': {'type': 'string'},
+            'name': {'type': 'string'},
+            'colors': {
+                'type': 'object',
+                'properties': {
+                    'accent': {'type': 'string'},
+                    'text': {'type': 'string'},
+                },
+            },
+            'export': {
+                'type': 'object',
+                'properties': {
+                    'pageBg': {'type': 'string'},
+                },
+            },
+        }
+    }
+    manifest = {
+        'wire_struct': 'ThemeWire',
+        'excluded_keys_symbol': 'kExcludedPiThemeKeys',
+        'deferred_keys_symbol': 'kDeferredPiThemeKeys',
+        'meta_keys': ['$schema'],
+        'supported': {
+            '$schema': {},
+            'name': {},
+            'colors': {
+                'wire_struct': 'ThemeColorsWire',
+                'document_keys': True,
+                'supported': ['accent', 'text'],
+                'excluded': {},
+                'deferred': {},
+            },
+        },
+        'excluded': {},
+        'deferred': {
+            'export': {'issue': '#28', 'reason': 'HTML export colors deferred'},
+        },
+    }
+    cpp = '''
+    struct ThemeColorsWire {
+      std::optional<ColorValueWire> accent{};
+      std::optional<ColorValueWire> text{};
+    };
+    struct ThemeWire {
+      std::optional<std::string> name{};
+      std::optional<ThemeColorsWire> colors{};
+    };
+    constexpr std::array<std::string_view, 0> kExcludedPiThemeKeys = {};
+    constexpr std::array<std::string_view, 1> kDeferredPiThemeKeys = {
+        "export",
+    };
+    '''
+    docs = '''
+    | Key | Type |
+    | --- | --- |
+    | `$schema` | `string` |
+    | `name` | `string` |
+    | `colors` | `object` |
+
+    | Token | Role |
+    | --- | --- |
+    | `accent` | Primary accent |
+    | `text` | Default text |
+    '''
+    return schema, manifest, cpp, docs
+
+
 class PiParityCheckerTest(unittest.TestCase):
     def test_valid_fixture_passes(self):
         schema, manifest, cpp, docs = _sample_fixtures()
@@ -137,11 +252,46 @@ class PiParityCheckerTest(unittest.TestCase):
         errors = check_schema_parity(schema, manifest, cpp, docs)
         self.assertTrue(any('deferred key' in e and 'issue' in e for e in errors), errors)
 
+    def test_keybindings_table_and_deferred_parity(self):
+        schema, manifest, cpp, docs = _sample_keybindings_fixtures()
+        self.assertEqual(check_schema_parity(schema, manifest, cpp, docs, scope='keybindings'), [])
+
+        cpp_missing_supported = cpp.replace(
+            '{.id = "tui.editor.cursorUp", .description = "Move up", .default_keys = {"up", ""}},',
+            '',
+        )
+        errors = check_schema_parity(schema, manifest, cpp_missing_supported, docs, scope='keybindings')
+        self.assertTrue(any('kSupportedKeybindings' in e and 'tui.editor.cursorUp' in e for e in errors), errors)
+
+        cpp_missing_deferred = cpp.replace('"app.suspend",', '')
+        errors = check_schema_parity(schema, manifest, cpp_missing_deferred, docs, scope='keybindings')
+        self.assertTrue(any('kDeferredPiKeybindings' in e and 'app.suspend' in e for e in errors), errors)
+
+    def test_theme_nested_document_keys_parity(self):
+        schema, manifest, cpp, docs = _sample_theme_fixtures()
+        self.assertEqual(check_schema_parity(schema, manifest, cpp, docs, scope='theme'), [])
+
+        docs_missing_token = docs.replace('| `accent` | Primary accent |', '')
+        errors = check_schema_parity(schema, manifest, cpp, docs_missing_token, scope='theme')
+        self.assertTrue(any('reference doc missing' in e and 'accent' in e for e in errors), errors)
+
+        docs_extra_token = docs + '| `phantomToken` | Bogus |\n'
+        errors = check_schema_parity(schema, manifest, cpp, docs_extra_token, scope='theme')
+        self.assertTrue(any('reference doc lists keys not in manifest' in e and 'phantomToken' in e for e in errors), errors)
+
     def test_extractors(self):
         _, _, cpp, docs = _sample_fixtures()
         self.assertEqual(extract_cpp_struct_fields(cpp, 'SettingsWire'), {'defaultModel', 'retry'})
         self.assertEqual(extract_cpp_string_array(cpp, 'kExcludedPiSettingsKeys'), {'extensions', 'queueMode'})
         self.assertEqual(extract_documented_keys(docs), {'$schema', 'defaultModel', 'retry'})
+
+        _, _, kb_cpp, _ = _sample_keybindings_fixtures()
+        self.assertEqual(
+            extract_cpp_record_field_strings(kb_cpp, 'kSupportedKeybindings', 'id'),
+            {'app.interrupt', 'tui.editor.cursorUp'},
+        )
+        self.assertEqual(extract_cpp_string_array(kb_cpp, 'kExcludedPiKeybindings'), set())
+        self.assertEqual(extract_cpp_string_array(kb_cpp, 'kDeferredPiKeybindings'), {'app.suspend'})
 
     def test_live_repository_passes(self):
         self.assertEqual(check_repo(), [])

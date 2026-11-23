@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Enforce four-way parity between pinned pi Spec Snapshots, Parity Manifests,
-C++ Wire Structs / excluded-key tables, and reference documentation (ADR-0013)."""
+C++ Wire Structs / constexpr tables, and reference documentation (ADR-0013)."""
 import json
 import pathlib
 import re
@@ -16,24 +16,45 @@ def _strip_cpp_comments(text: str) -> str:
     return _CPP_COMMENT_RE.sub('', text)
 
 
+def _extract_brace_body(cleaned: str, start_pos: int) -> str | None:
+    """Return text inside `{ ... }` starting immediately after the opening `{`,
+    ignoring braces inside C++ string and character literals."""
+    pos = start_pos
+    depth = 1
+    in_quote: str | None = None
+    escaped = False
+    n = len(cleaned)
+    while pos < n and depth > 0:
+        ch = cleaned[pos]
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+        pos += 1
+    if depth != 0:
+        return None
+    return cleaned[start_pos:pos - 1]
+
+
 def extract_cpp_struct_fields(cpp_text: str, struct_name: str) -> set[str] | None:
     """Extract direct member field names of `struct <struct_name> { ... };`."""
     cleaned = _strip_cpp_comments(cpp_text)
     m = re.search(rf'\bstruct\s+{re.escape(struct_name)}\s*\{{', cleaned)
     if not m:
         return None
-    pos = m.end()
-    depth = 1
-    while pos < len(cleaned) and depth > 0:
-        ch = cleaned[pos]
-        if ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-        pos += 1
-    if depth != 0:
+    body = _extract_brace_body(cleaned, m.end())
+    if body is None:
         return None
-    body = cleaned[m.end():pos - 1]
     fields: set[str] = set()
     # Split top-level statements inside the struct body (ignoring brace initializers).
     stmt_buf: list[str] = []
@@ -65,18 +86,32 @@ def extract_cpp_string_array(cpp_text: str, symbol_name: str) -> set[str] | None
     m = re.search(rf'\b{re.escape(symbol_name)}\s*(?:\[[^\]]*\])?\s*=\s*\{{', cleaned)
     if not m:
         return None
-    pos = m.end()
-    depth = 1
-    while pos < len(cleaned) and depth > 0:
-        if cleaned[pos] == '{':
-            depth += 1
-        elif cleaned[pos] == '}':
-            depth -= 1
-        pos += 1
-    if depth != 0:
+    body = _extract_brace_body(cleaned, m.end())
+    if body is None:
         return None
-    body = cleaned[m.end():pos - 1]
     return set(re.findall(r'"([^"]+)"', body))
+
+
+def extract_cpp_record_field_strings(
+    cpp_text: str,
+    symbol_name: str,
+    field_name: str | None = None,
+) -> set[str] | None:
+    """Extract string values from a `constexpr` table `<symbol_name> = { ... };`.
+
+    When `field_name` is set, extracts designated initializers `.<field_name> = "..."`;
+    otherwise falls back to extracting all string literals in the array.
+    """
+    if not field_name:
+        return extract_cpp_string_array(cpp_text, symbol_name)
+    cleaned = _strip_cpp_comments(cpp_text)
+    m = re.search(rf'\b{re.escape(symbol_name)}\s*(?:\[[^\]]*\])?\s*=\s*\{{', cleaned)
+    if not m:
+        return None
+    body = _extract_brace_body(cleaned, m.end())
+    if body is None:
+        return None
+    return set(re.findall(rf'\.{re.escape(field_name)}\s*=\s*"([^"]+)"', body))
 
 
 def extract_documented_keys(markdown_text: str) -> set[str]:
@@ -141,6 +176,7 @@ def _check_nested_object(
     manifest_obj: dict,
     cpp_text: str,
     errors: list[str],
+    doc_keys_out: set[str],
 ) -> None:
     schema_props = schema_obj.get('properties', {})
     if not isinstance(schema_props, dict):
@@ -153,6 +189,9 @@ def _check_nested_object(
     supported_keys = set(supported_list) if isinstance(supported_list, list) else set(supported_list.keys())
 
     _check_partition(scope, schema_props, supported_keys, excluded_map, deferred_map, errors)
+
+    if manifest_obj.get('document_keys') is True:
+        doc_keys_out.update(supported_keys)
 
     wire_struct = manifest_obj.get('wire_struct')
     if wire_struct:
@@ -177,7 +216,27 @@ def _check_nested_object(
                 child_manifest,
                 cpp_text,
                 errors,
+                doc_keys_out,
             )
+
+
+def _check_cpp_key_set(
+    scope: str,
+    label: str,
+    symbol: str,
+    cpp_keys: set[str] | None,
+    expected: set[str],
+    errors: list[str],
+) -> None:
+    if cpp_keys is None:
+        errors.append(f'{scope}: C++ {label} table `{symbol}` not found')
+        return
+    missing = sorted(expected - cpp_keys)
+    extra = sorted(cpp_keys - expected)
+    if missing:
+        errors.append(f'{scope}: `{symbol}` missing {label} keys: {missing}')
+    if extra:
+        errors.append(f'{scope}: `{symbol}` has keys absent from manifest {label}: {extra}')
 
 
 def check_schema_parity(
@@ -206,14 +265,15 @@ def check_schema_parity(
     supported_keys = set(supported_map.keys())
     _check_partition(scope, schema_props, supported_keys, excluded_map, deferred_map, errors)
 
-    # 1. C++ top-level Wire Struct parity (supported minus meta_keys like `$schema`).
+    expected_wire = supported_keys - meta_keys
+
+    # 1a. C++ top-level Wire Struct parity (supported minus meta_keys like `$schema`).
     wire_struct = manifest_doc.get('wire_struct')
     if wire_struct:
         cpp_fields = extract_cpp_struct_fields(cpp_text, wire_struct)
         if cpp_fields is None:
             errors.append(f'{scope}: C++ wire struct `{wire_struct}` not found')
         else:
-            expected_wire = supported_keys - meta_keys
             missing_in_cpp = sorted(expected_wire - cpp_fields)
             extra_in_cpp = sorted(cpp_fields - expected_wire)
             if missing_in_cpp:
@@ -221,7 +281,15 @@ def check_schema_parity(
             if extra_in_cpp:
                 errors.append(f'{scope}: `{wire_struct}` has fields absent from manifest supported: {extra_in_cpp}')
 
-    # 2. Nested Wire Structs parity.
+    # 1b. C++ constexpr supported-key table parity (for dotted/non-identifier keys like keybindings).
+    supported_symbol = manifest_doc.get('supported_keys_symbol')
+    if supported_symbol:
+        supported_field = manifest_doc.get('supported_keys_field')
+        cpp_supported = extract_cpp_record_field_strings(cpp_text, supported_symbol, supported_field)
+        _check_cpp_key_set(scope, 'supported', supported_symbol, cpp_supported, expected_wire, errors)
+
+    # 2. Nested Wire Structs parity (and opt-in nested key documentation tracking).
+    nested_doc_keys: set[str] = set()
     for key, spec in sorted(supported_map.items()):
         if isinstance(spec, dict) and ('wire_struct' in spec or 'supported' in spec):
             _check_nested_object(
@@ -230,28 +298,27 @@ def check_schema_parity(
                 spec,
                 cpp_text,
                 errors,
+                nested_doc_keys,
             )
 
-    # 3. C++ excluded-key table parity (powers silent interop vs typo warnings).
+    # 3a. C++ excluded-key table parity (powers silent interop vs typo warnings).
     excluded_symbol = manifest_doc.get('excluded_keys_symbol')
     if excluded_symbol:
         cpp_excluded = extract_cpp_string_array(cpp_text, excluded_symbol)
-        if cpp_excluded is None:
-            errors.append(f'{scope}: C++ excluded-key table `{excluded_symbol}` not found')
-        else:
-            expected_excluded = set(excluded_map.keys())
-            missing_ex = sorted(expected_excluded - cpp_excluded)
-            extra_ex = sorted(cpp_excluded - expected_excluded)
-            if missing_ex:
-                errors.append(f'{scope}: `{excluded_symbol}` missing excluded keys: {missing_ex}')
-            if extra_ex:
-                errors.append(f'{scope}: `{excluded_symbol}` has keys absent from manifest excluded: {extra_ex}')
+        _check_cpp_key_set(scope, 'excluded', excluded_symbol, cpp_excluded, set(excluded_map.keys()), errors)
+
+    # 3b. C++ deferred-key table parity (valid upstream pi keys silently tolerated until implemented).
+    deferred_symbol = manifest_doc.get('deferred_keys_symbol')
+    if deferred_symbol:
+        cpp_deferred = extract_cpp_string_array(cpp_text, deferred_symbol)
+        _check_cpp_key_set(scope, 'deferred', deferred_symbol, cpp_deferred, set(deferred_map.keys()), errors)
 
     # 4. Reference documentation parity.
     if docs_text is not None:
         doc_keys = extract_documented_keys(docs_text)
-        missing_docs = sorted(supported_keys - doc_keys)
-        extra_docs = sorted(doc_keys - supported_keys)
+        expected_docs = supported_keys | nested_doc_keys
+        missing_docs = sorted(expected_docs - doc_keys)
+        extra_docs = sorted(doc_keys - expected_docs)
         if missing_docs:
             errors.append(f'{scope}: reference doc missing supported keys: {missing_docs}')
         if extra_docs:
@@ -286,16 +353,18 @@ def check_repo(repo_root: pathlib.Path = ROOT) -> list[str]:
         docs_rel = entry.get('docs_path')
         docs_path = (repo_root / docs_rel) if docs_rel else None
 
+        missing_files: list[str] = []
         for label, p in (
             ('snapshot', snap_path),
             ('parity manifest', parity_path),
             ('wire source', wire_path),
         ):
             if not p.is_file():
-                errors.append(f'{name}: missing {label} file `{p.relative_to(repo_root)}`')
+                missing_files.append(f'{name}: missing {label} file `{p.relative_to(repo_root)}`')
         if docs_path is not None and not docs_path.is_file():
-            errors.append(f'{name}: missing docs file `{docs_path.relative_to(repo_root)}`')
-        if errors:
+            missing_files.append(f'{name}: missing docs file `{docs_path.relative_to(repo_root)}`')
+        if missing_files:
+            errors.extend(missing_files)
             continue
 
         schema_doc = json.loads(snap_path.read_text(encoding='utf-8'))
