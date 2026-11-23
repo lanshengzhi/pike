@@ -15,7 +15,6 @@
 #include "pike/ai/OpenAiStreamDecoder.hpp"
 #include "pike/ai/SseParser.hpp"
 #include "pike/ai/StreamEvent.hpp"
-#include "pike/support/CurlDriver.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
@@ -572,4 +571,37 @@ TEST_CASE(
   };
   CHECK(replay_matches(*alpha_trace, alpha.events));
   CHECK(replay_matches(*beta_trace, beta.events));
+}
+
+TEST_CASE(
+    "HttpClient::CreateUntraced ignores PIKE_TRACE and executes transfers") {
+  EnvGuard guard{"PIKE_TRACE"};
+  const std::string path = TempTracePath();
+  std::remove(path.c_str());
+  setenv("PIKE_TRACE", path.c_str(), 1);
+
+  pike::EventLoop loop;
+  LoopbackHttpServer server{loop, [](std::string_view) {
+                              HttpResponseScript script;
+                              script.headers = {{"Content-Type", "text/plain"}};
+                              script.chunks = {"secret-token-response"};
+                              return script;
+                            }};
+  REQUIRE(server.ok());
+
+  HttpClient client = HttpClient::CreateUntraced(loop);
+  CHECK_FALSE(client.Tracing());
+
+  const auto resp = client.Send(HttpRequest{
+      .method = "POST",
+      .url = server.BaseUrl() + "/token",
+      .body = "grant_type=refresh_token&refresh_token=super-secret"});
+  REQUIRE(resp.has_value());
+  if (resp.has_value()) {
+    CHECK(resp->http_status == 200);
+    CHECK(resp->body == "secret-token-response");
+  }
+
+  // Trace file must not have been created.
+  CHECK_FALSE(ReadFile(path).has_value());
 }

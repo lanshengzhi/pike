@@ -486,21 +486,16 @@ ContextEditRecord ParseContextEditEntry(const glz::generic& doc) {
       });
     } else if (btype == "toolCall") {
       has_assistant_specific = true;
-      ToolCallRecord call;
-      call.id = GetString(item, "id").value_or("");
-      call.name = GetString(item, "name").value_or("");
+      std::string arguments;
       if (const auto* args = FindField(item, "arguments")) {
-        call.arguments =
+        arguments =
             args->is_string() ? args->get<std::string>() : DumpGeneric(*args);
       }
-      call.thought_signature = GetString(item, "thoughtSignature").value_or("");
-      call.tool_namespace = GetString(item, "namespace").value_or("");
       ablocks.push_back(pike::ai::ToolUseBlock{
-          .id = call.id,
-          .name = call.name,
-          .input_json = call.arguments,
+          .id = GetString(item, "id").value_or(""),
+          .name = GetString(item, "name").value_or(""),
+          .input_json = std::move(arguments),
       });
-      rec.replacement_tool_calls.push_back(std::move(call));
     }
   }
   if (has_assistant_specific) {

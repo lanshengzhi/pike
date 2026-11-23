@@ -1,4 +1,4 @@
-#include "pike/support/CurlDriver.hpp"
+#include "CurlDriver.hpp"
 
 #include <curl/curl.h>
 
@@ -501,115 +501,12 @@ struct CurlDriver::Impl {
   std::map<curl_socket_t, SockCtx*> socks{};
 };
 
-std::optional<std::string_view> FindHttpHeader(
-    std::span<const HttpHeader> headers, std::string_view name) noexcept {
-  for (const HttpHeader& header : headers) {
-    if (header.name.size() != name.size()) {
-      continue;
-    }
-    bool equal = true;
-    for (std::size_t i = 0; i < name.size(); ++i) {
-      const char a = header.name[i];
-      const char b = name[i];
-      const char lower_a =
-          (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : a;
-      const char lower_b =
-          (b >= 'A' && b <= 'Z') ? static_cast<char>(b - 'A' + 'a') : b;
-      if (lower_a != lower_b) {
-        equal = false;
-        break;
-      }
-    }
-    if (equal) {
-      return header.value;
-    }
-  }
-  return std::nullopt;
-}
-
 CurlDriver::CurlDriver(EventLoop& loop) : impl_(std::make_unique<Impl>(loop)) {}
 
 CurlDriver::~CurlDriver() = default;
 
 Result<OpId> CurlDriver::Start(HttpRequest request, Handlers handlers) {
   return impl_->StartTransfer(std::move(request), std::move(handlers));
-}
-
-Result<OpId> CurlDriver::StartBuffered(HttpRequest request,
-                                       std::size_t max_response_bytes,
-                                       BufferedCallback on_complete) {
-  struct BufferedState {
-    HttpResponse response{};
-    std::size_t max_bytes{0};
-    BufferedCallback on_complete{};
-  };
-  auto state = std::make_shared<BufferedState>();
-  state->max_bytes = max_response_bytes;
-  state->on_complete = std::move(on_complete);
-
-  Handlers handlers;
-  handlers.on_headers = [state](long, std::span<const HttpHeader> headers) {
-    state->response.headers.assign(headers.begin(), headers.end());
-  };
-  handlers.on_body = [state](std::string_view chunk) {
-    if (state->max_bytes == 0) {
-      state->response.body.append(chunk);
-      return;
-    }
-    if (state->response.truncated) {
-      return;
-    }
-    const std::size_t remaining =
-        state->response.body.size() < state->max_bytes
-            ? state->max_bytes - state->response.body.size()
-            : 0;
-    if (chunk.size() > remaining) {
-      state->response.truncated = true;
-      state->response.body.append(chunk.substr(0, remaining));
-      return;
-    }
-    state->response.body.append(chunk);
-  };
-  handlers.on_complete = [state](OpId, const HttpTransferResult& result) {
-    state->response.http_status = result.http_status;
-    auto cb = std::move(state->on_complete);
-    if (!cb) {
-      return;
-    }
-    if (result.error.code != ErrorCode::kUnknown) {
-      cb(std::unexpected(result.error));
-      return;
-    }
-    cb(std::move(state->response));
-  };
-  return Start(std::move(request), std::move(handlers));
-}
-
-Result<HttpResponse> CurlDriver::Send(HttpRequest request,
-                                      std::size_t max_response_bytes) {
-  const std::chrono::milliseconds timeout =
-      request.total_timeout > std::chrono::milliseconds::zero()
-          ? request.total_timeout
-          : std::chrono::seconds{60};
-  const std::string target_url = request.url;
-
-  std::optional<Result<HttpResponse>> outcome{};
-  PIKE_ASSIGN_OR_RETURN(const OpId op,
-                        StartBuffered(std::move(request), max_response_bytes,
-                                      [&outcome](Result<HttpResponse> result) {
-                                        outcome = std::move(result);
-                                      }));
-  const Status pumped = impl_->loop.RunUntil(
-      op, EventLoop::Now() + timeout + std::chrono::seconds{1});
-  if (!outcome.has_value()) {
-    (void)Cancel(op);
-    if (!pumped.has_value() && pumped.error().code != ErrorCode::kTimeout) {
-      return std::unexpected(pumped.error());
-    }
-    return Fail(ErrorCode::kTimeout,
-                "HTTP request to '" + target_url + "' did not respond in time");
-  }
-  return std::move(*outcome);
 }
 
 bool CurlDriver::Cancel(OpId op) noexcept { return impl_->CancelTransfer(op); }

@@ -180,7 +180,6 @@ struct ContextEditRecord {
   // Optional structured assistant blocks (`thinking`/`text`/`toolCall`) when
   // editing an assistant turn.
   std::vector<pike::ai::AssistantBlock> replacement_assistant_blocks{};
-  std::vector<ToolCallRecord> replacement_tool_calls{};
   bool replacement_is_array{false};
   // Raw JSON value of `replacement.content` for lossless preservation of
   // assistant/toolCall/thinking block replacements.

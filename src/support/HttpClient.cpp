@@ -1,5 +1,7 @@
 #include "pike/support/HttpClient.hpp"
 
+#include "CurlDriver.hpp"
+
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -19,11 +21,15 @@ namespace {
 
 constexpr std::string_view kRedacted = "<redacted>";
 
+[[nodiscard]] constexpr char LowerAsciiChar(char c) noexcept {
+  return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
 [[nodiscard]] std::string LowerAscii(std::string_view in) {
   std::string out;
   out.reserve(in.size());
   for (const char c : in) {
-    out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+    out.push_back(LowerAsciiChar(c));
   }
   return out;
 }
@@ -260,6 +266,12 @@ Result<HttpClient> HttpClient::Create(EventLoop& loop) {
   return client;
 }
 
+HttpClient HttpClient::CreateUntraced(EventLoop& loop) {
+  HttpClient client;
+  client.impl_ = std::make_unique<Impl>(loop, std::string{}, nullptr);
+  return client;
+}
+
 HttpClient::~HttpClient() = default;
 HttpClient::HttpClient(HttpClient&& other) noexcept = default;
 HttpClient& HttpClient::operator=(HttpClient&& other) noexcept = default;
@@ -406,6 +418,26 @@ Result<HttpResponse> HttpClient::Send(HttpRequest request,
 
 bool HttpClient::Tracing() const noexcept {
   return impl_->trace_primary != nullptr;
+}
+
+std::optional<std::string_view> FindHttpHeader(
+    std::span<const HttpHeader> headers, std::string_view name) noexcept {
+  for (const HttpHeader& header : headers) {
+    if (header.name.size() != name.size()) {
+      continue;
+    }
+    bool equal = true;
+    for (std::size_t i = 0; i < name.size(); ++i) {
+      if (LowerAsciiChar(header.name[i]) != LowerAsciiChar(name[i])) {
+        equal = false;
+        break;
+      }
+    }
+    if (equal) {
+      return header.value;
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace pike

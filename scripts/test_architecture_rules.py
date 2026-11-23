@@ -32,7 +32,7 @@ def expect_fail(label, errors, expected_substr):
 expect_pass(
     "public header with stdlib, POSIX, pike, and allowlisted public third-party headers",
     rules.check_header_hygiene(
-        "include/pike/support/CurlDriver.hpp",
+        "include/pike/support/HttpClient.hpp",
         '#pragma once\n'
         '// #include <curl/curl.h>\n'
         '#include <string>\n'
@@ -51,7 +51,7 @@ expect_pass(
 expect_fail(
     "public header includes curl.h",
     rules.check_header_hygiene(
-        "include/pike/support/CurlDriver.hpp",
+        "include/pike/support/HttpClient.hpp",
         '#pragma once\n#include <curl/curl.h>\n',
     ),
     "curl/curl.h",

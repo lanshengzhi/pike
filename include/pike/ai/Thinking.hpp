@@ -5,13 +5,14 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace pike::ai {
 
 // Provider-neutral thinking/reasoning budget requested for one inference
 // call. Levels are ordered: kOff < kMinimal < ... < kMax. Adapters translate
 // the level into a provider-specific conservative mapping; a model's
-// ThinkingCapability bounds what the runtime will actually send.
+// `reasoning_levels` bounds what the runtime will actually send.
 enum class ThinkingLevel : std::uint8_t {
   kOff = 0,
   kMinimal,
@@ -94,16 +95,25 @@ inline bool EqualsIgnoreCase(std::string_view lhs,
   return std::nullopt;
 }
 
-// Lowers a requested level to the model's ceiling. kOff is never raised.
-[[nodiscard]] constexpr ThinkingLevel ClampThinkingLevel(
-    ThinkingLevel requested, ThinkingLevel ceiling) noexcept {
-  if (requested == ThinkingLevel::kOff) {
-    return ThinkingLevel::kOff;
+// Returns the ordered reasoning levels from kMinimal through `max_level`
+// (empty when `max_level == kOff`).
+[[nodiscard]] inline std::vector<ThinkingLevel> ThinkingLevelsUpTo(
+    ThinkingLevel max_level) {
+  static constexpr ThinkingLevel kOrdered[] = {
+      ThinkingLevel::kMinimal, ThinkingLevel::kLow,   ThinkingLevel::kMedium,
+      ThinkingLevel::kHigh,    ThinkingLevel::kXHigh, ThinkingLevel::kMax,
+  };
+  std::vector<ThinkingLevel> levels;
+  if (max_level == ThinkingLevel::kOff) {
+    return levels;
   }
-  return static_cast<std::uint8_t>(requested) <=
-                 static_cast<std::uint8_t>(ceiling)
-             ? requested
-             : ceiling;
+  for (const ThinkingLevel level : kOrdered) {
+    if (static_cast<std::uint8_t>(level) <=
+        static_cast<std::uint8_t>(max_level)) {
+      levels.push_back(level);
+    }
+  }
+  return levels;
 }
 
 // Clamps a requested level against the model's advertised reasoning levels.

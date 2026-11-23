@@ -206,13 +206,8 @@ struct RpcSessionDriver::Impl {
                           : base.provider,
           .input_modalities = {pike::ai::InputModality::kText,
                                pike::ai::InputModality::kImage},
-          .reasoning_levels = {pike::ai::ThinkingLevel::kMinimal,
-                               pike::ai::ThinkingLevel::kLow,
-                               pike::ai::ThinkingLevel::kMedium,
-                               pike::ai::ThinkingLevel::kHigh,
-                               pike::ai::ThinkingLevel::kXHigh,
-                               pike::ai::ThinkingLevel::kMax},
-          .thinking = {.max_level = pike::ai::ThinkingLevel::kMax},
+          .reasoning_levels =
+              pike::ai::ThinkingLevelsUpTo(pike::ai::ThinkingLevel::kMax),
       };
     }
     if (runtime.ProviderName() == "mock") {
@@ -222,15 +217,10 @@ struct RpcSessionDriver::Impl {
           .provider = "mock",
           .input_modalities = {pike::ai::InputModality::kText,
                                pike::ai::InputModality::kImage},
-          .reasoning_levels = {pike::ai::ThinkingLevel::kMinimal,
-                               pike::ai::ThinkingLevel::kLow,
-                               pike::ai::ThinkingLevel::kMedium,
-                               pike::ai::ThinkingLevel::kHigh,
-                               pike::ai::ThinkingLevel::kXHigh,
-                               pike::ai::ThinkingLevel::kMax},
+          .reasoning_levels =
+              pike::ai::ThinkingLevelsUpTo(pike::ai::ThinkingLevel::kMax),
           .context_window = 200000,
           .max_output_tokens = 16384,
-          .thinking = {.max_level = pike::ai::ThinkingLevel::kMax},
       };
     }
     return std::nullopt;

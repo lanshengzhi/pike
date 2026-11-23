@@ -1,6 +1,6 @@
 #include <doctest/doctest.h>
 
-#include "pike/support/CurlDriver.hpp"
+#include "pike/support/HttpClient.hpp"
 
 #include <netinet/in.h>
 #include <sys/epoll.h>
@@ -20,8 +20,8 @@
 namespace {
 
 using namespace std::chrono_literals;
-using pike::CurlDriver;
 using pike::EventLoop;
+using pike::HttpClient;
 using pike::HttpHeader;
 using pike::HttpRequest;
 using pike::HttpTransferResult;
@@ -38,8 +38,8 @@ struct TransferLog {
   HttpTransferResult outcome{};
 };
 
-CurlDriver::Handlers LoggingHandlers(TransferLog& log) {
-  return CurlDriver::Handlers{
+HttpClient::Handlers LoggingHandlers(TransferLog& log) {
+  return HttpClient::Handlers{
       .on_headers =
           [&log](long status, std::span<const HttpHeader> headers) {
             log.status = status;
@@ -107,10 +107,10 @@ TEST_CASE(
         return script;
       }};
   REQUIRE(server.ok());
-  CurlDriver driver{loop};
+  HttpClient driver = HttpClient::CreateUntraced(loop);
 
   TransferLog log;
-  CurlDriver::Handlers handlers = LoggingHandlers(log);
+  HttpClient::Handlers handlers = LoggingHandlers(log);
   handlers.on_body = [&log, &callback_thread](std::string_view chunk) {
     callback_thread = std::this_thread::get_id();
     log.chunks.emplace_back(chunk);
@@ -154,7 +154,7 @@ TEST_CASE("CurlDriver retains POST body until the transfer completes") {
                               return HttpResponseScript{};
                             }};
   REQUIRE(server.ok());
-  CurlDriver driver{loop};
+  HttpClient driver = HttpClient::CreateUntraced(loop);
   TransferLog log;
   const std::string body(8192, 'x');
   const auto op = driver.Start(
@@ -185,12 +185,12 @@ TEST_CASE("CurlDriver multiplexes concurrent transfers on one reactor") {
                               return script;
                             }};
   REQUIRE(server.ok());
-  CurlDriver driver{loop};
+  HttpClient driver = HttpClient::CreateUntraced(loop);
 
   TransferLog log_a;
   TransferLog log_b;
-  CurlDriver::Handlers handlers_a = LoggingHandlers(log_a);
-  CurlDriver::Handlers handlers_b = LoggingHandlers(log_b);
+  HttpClient::Handlers handlers_a = LoggingHandlers(log_a);
+  HttpClient::Handlers handlers_b = LoggingHandlers(log_b);
   handlers_a.on_body = [&arrival, &log_a](std::string_view chunk) {
     arrival.emplace_back(chunk);
     log_a.chunks.emplace_back(chunk);
@@ -252,11 +252,11 @@ TEST_CASE(
         return script;
       }};
   REQUIRE(server.ok());
-  CurlDriver driver{loop};
+  HttpClient driver = HttpClient::CreateUntraced(loop);
 
   TransferLog log;
   int header_callbacks = 0;
-  CurlDriver::Handlers handlers = LoggingHandlers(log);
+  HttpClient::Handlers handlers = LoggingHandlers(log);
   handlers.on_headers = [&log, &header_callbacks](
                             long status, std::span<const HttpHeader> headers) {
     ++header_callbacks;
@@ -300,7 +300,7 @@ TEST_CASE("CurlDriver per-request timeout aborts promptly and cleans up") {
         return script;
       }};
   REQUIRE(server.ok());
-  CurlDriver driver{loop};
+  HttpClient driver = HttpClient::CreateUntraced(loop);
 
   TransferLog log;
   const auto start = EventLoop::Now();
@@ -359,9 +359,9 @@ TEST_CASE(
   OpId op_a = 0;
   OpId op_b = 0;
   {
-    CurlDriver driver{loop};
-    CurlDriver::Handlers handlers_a = LoggingHandlers(log_a);
-    CurlDriver::Handlers handlers_b = LoggingHandlers(log_b);
+    HttpClient driver = HttpClient::CreateUntraced(loop);
+    HttpClient::Handlers handlers_a = LoggingHandlers(log_a);
+    HttpClient::Handlers handlers_b = LoggingHandlers(log_b);
     handlers_a.on_complete = [&log_a, &completions](
                                  OpId op, const HttpTransferResult& result) {
       ++completions;
@@ -425,7 +425,7 @@ TEST_CASE("CurlDriver explicit cancellation aborts an in-flight transfer") {
         return script;
       }};
   REQUIRE(server.ok());
-  CurlDriver driver{loop};
+  HttpClient driver = HttpClient::CreateUntraced(loop);
 
   TransferLog log;
   const auto op = driver.Start(

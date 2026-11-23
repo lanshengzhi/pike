@@ -142,7 +142,7 @@ TEST_CASE("MagpieGateway: discovers catalog and metadata over the reactor") {
     CHECK(catalog->default_model == "group/coder");
     CHECK(catalog->models[0].context_window == 128000);
     CHECK(catalog->models[0].max_output_tokens == 8192);
-    CHECK(catalog->models[0].thinking.max_level == ThinkingLevel::kHigh);
+    CHECK(catalog->models[0].MaxThinkingLevel() == ThinkingLevel::kHigh);
     CHECK(catalog->base_url == server.BaseUrl() + "/v1");
     REQUIRE(requests.size() == 2);
     CHECK(requests[1].find("GET /v1/models ") != std::string::npos);
@@ -206,8 +206,9 @@ TEST_CASE(
   MagpieCatalog catalog{
       .models = {{.id = "a", .context_window = 1000},
                  {.id = "b",
-                  .context_window = 2000,
-                  .thinking = {.max_level = ThinkingLevel::kLow}}},
+                  .reasoning_levels =
+                      pike::ai::ThinkingLevelsUpTo(ThinkingLevel::kLow),
+                  .context_window = 2000}},
       .default_model = "a",
       .base_url = base,
       .api_key = "magpie-pike"};
@@ -428,14 +429,15 @@ TEST_CASE(
           {
               pike::ai::ModelMessage{.role = pike::ai::MessageRole::kUser,
                                      .content = "read a.txt"},
-              pike::ai::ModelMessage{.role = pike::ai::MessageRole::kAssistant,
-                                     .blocks = {pike::ai::ThinkingBlock{
-                                         .thinking = "Need the file."}},
-                                     .tool_calls = {pike::ai::ToolCallRef{
-                                         .id = "call_read",
-                                         .name = "read",
-                                         .arguments = R"({"path":"a.txt"})",
-                                     }}},
+              pike::ai::ModelMessage{
+                  .role = pike::ai::MessageRole::kAssistant,
+                  .blocks = {pike::ai::ThinkingBlock{.thinking =
+                                                         "Need the file."},
+                             pike::ai::ToolUseBlock{
+                                 .id = "call_read",
+                                 .name = "read",
+                                 .input_json = R"({"path":"a.txt"})",
+                             }}},
               pike::ai::ModelMessage{.role = pike::ai::MessageRole::kTool,
                                      .content = "alpha\n",
                                      .tool_call_id = "call_read"},
@@ -464,6 +466,16 @@ TEST_CASE(
   CHECK(messages[2].get_object().find("content") ==
         messages[2].get_object().end());
   CHECK(messages[2]["reasoning_content"].get_string() == "Need the file.");
+  const bool has_tool_calls = messages[2]["tool_calls"].is_array();
+  REQUIRE(has_tool_calls);
+  if (has_tool_calls) {
+    const auto& tool_calls = messages[2]["tool_calls"].get_array();
+    REQUIRE(tool_calls.size() == 1);
+    if (!tool_calls.empty()) {
+      CHECK(tool_calls[0]["id"].get_string() == "call_read");
+      CHECK(tool_calls[0]["function"]["name"].get_string() == "read");
+    }
+  }
   CHECK(messages[3]["tool_call_id"].get_string() == "call_read");
   CHECK(messages[3]["content"].get_string() == "alpha\n");
 }
@@ -762,7 +774,7 @@ TEST_CASE(
           std::vector<ThinkingLevel>{ThinkingLevel::kLow, ThinkingLevel::kHigh,
                                      ThinkingLevel::kXHigh,
                                      ThinkingLevel::kMax});
-    CHECK(opus.thinking.max_level == ThinkingLevel::kMax);
+    CHECK(opus.MaxThinkingLevel() == ThinkingLevel::kMax);
     REQUIRE(opus.pricing.has_value());
     CHECK(opus.pricing->input_per_million == doctest::Approx(5.0));
     CHECK(opus.pricing->output_per_million == doctest::Approx(25.0));
@@ -919,7 +931,6 @@ TEST_CASE(
                                        ThinkingLevel::kMax},
                   .context_window = 200000,
                   .max_output_tokens = 32768,
-                  .thinking = {.max_level = ThinkingLevel::kMax},
                   .pricing =
                       ModelPricing{
                           .input_per_million = 5.0,
@@ -955,12 +966,12 @@ TEST_CASE(
           .blocks = {ThinkingBlock{.thinking = "Need read.",
                                    .signature = "opaque-think-sig"},
                      TextBlock{.text = "Reading tool output.",
-                               .signature = "opaque-text-sig"}},
-          .tool_calls = {pike::ai::ToolCallRef{
-              .id = "call_img",
-              .name = "read",
-              .arguments = R"({"path":"a.png"})",
-          }},
+                               .signature = "opaque-text-sig"},
+                     pike::ai::ToolUseBlock{
+                         .id = "call_img",
+                         .name = "read",
+                         .input_json = R"({"path":"a.png"})",
+                     }},
       },
       pike::ai::ModelMessage{
           .role = pike::ai::MessageRole::kTool,

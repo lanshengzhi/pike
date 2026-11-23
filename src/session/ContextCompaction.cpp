@@ -560,14 +560,16 @@ std::size_t ContextCompaction::EstimateRequestTokens(
     total += EstimateTextTokens(config_, tool.parameters_json);
   }
   for (const pike::ai::ModelMessage& message : request.messages) {
-    total += EstimateTextTokens(config_, message.tool_use_id);
+    total += EstimateTextTokens(config_, message.tool_call_id);
     if (message.role == pike::ai::MessageRole::kAssistant &&
         !message.blocks.empty()) {
+      bool has_text_block = false;
       for (const pike::ai::AssistantBlock& block : message.blocks) {
         std::visit(
-            [&total, this](const auto& value) {
+            [&total, &has_text_block, this](const auto& value) {
               using T = std::decay_t<decltype(value)>;
               if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+                has_text_block = true;
                 total += EstimateTextTokens(config_, value.text);
               } else if constexpr (std::is_same_v<T, pike::ai::ThinkingBlock>) {
                 total += EstimateTextTokens(config_, value.thinking);
@@ -579,6 +581,9 @@ std::size_t ContextCompaction::EstimateRequestTokens(
               }
             },
             block);
+      }
+      if (!has_text_block && !message.content.empty()) {
+        total += EstimateTextTokens(config_, message.content);
       }
       continue;
     }
@@ -601,10 +606,6 @@ std::size_t ContextCompaction::EstimateRequestTokens(
       continue;
     }
     total += EstimateTextTokens(config_, message.content);
-    for (const pike::ai::ToolCallRef& call : message.tool_calls) {
-      total += EstimateTextTokens(config_, call.name);
-      total += EstimateTextTokens(config_, call.arguments);
-    }
   }
   return total;
 }

@@ -182,8 +182,16 @@ TEST_CASE(
   CHECK(second_messages[0].content == "please fix the note");
   CHECK(second_messages[1].role == MessageRole::kAssistant);
   CHECK(second_messages[1].content == "Reading the note. ");
-  REQUIRE(second_messages[1].tool_calls.size() == 2);
-  CHECK(second_messages[1].tool_calls[0].name == "read");
+  std::vector<const pike::ai::ToolUseBlock*> first_turn_calls;
+  for (const auto& block : second_messages[1].blocks) {
+    if (const auto* tu = std::get_if<pike::ai::ToolUseBlock>(&block)) {
+      first_turn_calls.push_back(tu);
+    }
+  }
+  REQUIRE(first_turn_calls.size() == 2);
+  if (!first_turn_calls.empty()) {
+    CHECK(first_turn_calls[0]->name == "read");
+  }
   CHECK(second_messages[2].role == MessageRole::kTool);
   CHECK(second_messages[2].tool_call_id == "c_read");
   CHECK(second_messages[2].content == "hello pike\n");
@@ -269,7 +277,13 @@ TEST_CASE("PromptRun: tool failures are fed back without aborting the run") {
   REQUIRE(adapter.Requests().size() == 2);
   const auto& second_messages = adapter.Requests()[1].messages;
   REQUIRE(second_messages.size() == 3);
-  CHECK(second_messages[1].tool_calls.size() == 1);
+  std::size_t tool_use_count = 0;
+  for (const auto& block : second_messages[1].blocks) {
+    if (std::holds_alternative<pike::ai::ToolUseBlock>(block)) {
+      ++tool_use_count;
+    }
+  }
+  CHECK(tool_use_count == 1);
   CHECK(second_messages[2].role == MessageRole::kTool);
   CHECK(second_messages[2].content.find("Error[ToolExecutionFailed]") !=
         std::string::npos);
@@ -426,22 +440,29 @@ TEST_CASE(
   const auto& messages = adapter.Requests()[1].messages;
   REQUIRE(messages.size() == 3);
   REQUIRE(messages[1].blocks.size() == 3);
-  const auto* thinking =
-      std::get_if<pike::ai::ThinkingBlock>(&messages[1].blocks[0]);
-  REQUIRE(thinking != nullptr);
-  CHECK(thinking->thinking == "Let me check. ");
-  CHECK(thinking->signature == "SigMock123");
-  const auto* text = std::get_if<pike::ai::TextBlock>(&messages[1].blocks[1]);
-  REQUIRE(text != nullptr);
-  CHECK(text->text == "Checking. ");
-  CHECK(text->signature == "TextSig456");
-  const auto* tool_use =
-      std::get_if<pike::ai::ToolUseBlock>(&messages[1].blocks[2]);
-  REQUIRE(tool_use != nullptr);
-  CHECK(tool_use->id == "toolu_01Mock");
-  CHECK(tool_use->name == "bash");
-  CHECK(tool_use->input_json == R"({"command":"true"})");
-  CHECK(messages[2].tool_use_id == "toolu_01Mock");
+  if (messages[1].blocks.size() == 3) {
+    const auto* thinking =
+        std::get_if<pike::ai::ThinkingBlock>(&messages[1].blocks[0]);
+    REQUIRE(thinking != nullptr);
+    if (thinking != nullptr) {
+      CHECK(thinking->thinking == "Let me check. ");
+      CHECK(thinking->signature == "SigMock123");
+    }
+    const auto* text = std::get_if<pike::ai::TextBlock>(&messages[1].blocks[1]);
+    REQUIRE(text != nullptr);
+    if (text != nullptr) {
+      CHECK(text->text == "Checking. ");
+      CHECK(text->signature == "TextSig456");
+    }
+    const auto* tool_use =
+        std::get_if<pike::ai::ToolUseBlock>(&messages[1].blocks[2]);
+    REQUIRE(tool_use != nullptr);
+    if (tool_use != nullptr) {
+      CHECK(tool_use->id == "toolu_01Mock");
+      CHECK(tool_use->name == "bash");
+      CHECK(tool_use->input_json == R"({"command":"true"})");
+    }
+  }
   CHECK(messages[2].tool_call_id == "toolu_01Mock");
 
   const auto records = history.ActiveRecords();

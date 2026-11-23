@@ -553,12 +553,11 @@ void ParseCatalogReasoning(const CatalogModelWire& wire, ModelInfo& info) {
               return static_cast<std::uint8_t>(lhs) <
                      static_cast<std::uint8_t>(rhs);
             });
-  if (!info.reasoning_levels.empty()) {
-    info.thinking.max_level = info.reasoning_levels.back();
-  } else if (wire.reasoning.value_or(false) ||
-             (wire.capabilities.has_value() &&
-              wire.capabilities->supports_reasoning.value_or(false))) {
-    info.thinking.max_level = ThinkingLevel::kHigh;
+  if (info.reasoning_levels.empty() &&
+      (wire.reasoning.value_or(false) ||
+       (wire.capabilities.has_value() &&
+        wire.capabilities->supports_reasoning.value_or(false)))) {
+    info.reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kHigh);
   }
 }
 
@@ -767,9 +766,10 @@ void AppendOptionalString(std::optional<std::string>& target,
 }
 
 void ApplyAssistantBlockToWire(const AssistantBlock& block, WireMessage& wire,
-                               std::string& block_text) {
+                               std::string& block_text,
+                               std::vector<WireToolCall>& calls) {
   std::visit(
-      [&wire, &block_text](const auto& item) {
+      [&wire, &block_text, &calls](const auto& item) {
         using T = std::decay_t<decltype(item)>;
         if constexpr (std::is_same_v<T, ThinkingBlock>) {
           AppendOptionalString(wire.reasoning_content, item.thinking);
@@ -784,7 +784,11 @@ void ApplyAssistantBlockToWire(const AssistantBlock& block, WireMessage& wire,
           block_text += item.text;
           AppendOptionalString(wire.text_signature, item.signature);
         } else if constexpr (std::is_same_v<T, ToolUseBlock>) {
-          // Tool calls are serialized via message.tool_calls below.
+          calls.push_back(WireToolCall{
+              .id = item.id,
+              .function = WireToolCallFunction{.name = item.name,
+                                               .arguments = item.input_json},
+          });
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled assistant block");
         }
@@ -797,16 +801,20 @@ Result<WireMessage> EncodeWireMessage(const ModelMessage& message) {
   if (message.role == MessageRole::kAssistant) {
     std::string assistant_text = message.content;
     std::string block_text;
+    std::vector<WireToolCall> calls;
     for (const AssistantBlock& block : message.blocks) {
-      ApplyAssistantBlockToWire(block, wire, block_text);
+      ApplyAssistantBlockToWire(block, wire, block_text, calls);
     }
     if (assistant_text.empty() && !block_text.empty()) {
       assistant_text = std::move(block_text);
     }
-    if (!assistant_text.empty() || message.tool_calls.empty()) {
+    if (!assistant_text.empty() || calls.empty()) {
       PIKE_ASSIGN_OR_RETURN(glz::raw_json encoded,
                             EncodeJsonString(assistant_text));
       wire.content = std::move(encoded);
+    }
+    if (!calls.empty()) {
+      wire.tool_calls = std::move(calls);
     }
   } else if (message.role == MessageRole::kUser ||
              message.role == MessageRole::kTool) {
@@ -817,22 +825,8 @@ Result<WireMessage> EncodeWireMessage(const ModelMessage& message) {
     wire.content = std::move(encoded);
   }
 
-  if (!message.tool_calls.empty()) {
-    std::vector<WireToolCall> calls;
-    calls.reserve(message.tool_calls.size());
-    for (const ToolCallRef& call : message.tool_calls) {
-      calls.push_back(WireToolCall{
-          .id = call.id,
-          .function = WireToolCallFunction{.name = call.name,
-                                           .arguments = call.arguments},
-      });
-    }
-    wire.tool_calls = std::move(calls);
-  }
   if (!message.tool_call_id.empty()) {
     wire.tool_call_id = message.tool_call_id;
-  } else if (!message.tool_use_id.empty()) {
-    wire.tool_call_id = message.tool_use_id;
   }
   return wire;
 }

@@ -24,14 +24,6 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
           message.role = pike::ai::MessageRole::kAssistant;
           message.content = rec.text;
-          message.tool_calls.reserve(rec.tool_calls.size());
-          for (const ToolCallRecord& call : rec.tool_calls) {
-            message.tool_calls.push_back(pike::ai::ToolCallRef{
-                .id = call.id,
-                .name = call.name,
-                .arguments = call.arguments,
-            });
-          }
           // Only structured turns need blocks; plain text stays a plain
           // content string (preserving the T04/T05 wire shape).
           if (!rec.tool_calls.empty() || !rec.reasoning.empty() ||
@@ -60,7 +52,6 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record) {
           message.role = pike::ai::MessageRole::kTool;
           message.content = rec.content;
           message.content_blocks = rec.content_blocks;
-          message.tool_use_id = rec.tool_call_id;
           message.tool_call_id = rec.tool_call_id;
         } else if constexpr (std::is_same_v<T, UserBashRecord>) {
           message.role = pike::ai::MessageRole::kUser;
@@ -106,26 +97,25 @@ void ApplyContextEdit(pike::ai::ModelMessage& message,
   message.content = edit.replacement_text;
   if (message.role == pike::ai::MessageRole::kAssistant) {
     message.blocks.clear();
-    message.tool_calls.clear();
     message.content_blocks.clear();
     if (!edit.replacement_assistant_blocks.empty()) {
       message.blocks = edit.replacement_assistant_blocks;
     } else if (!edit.replacement_blocks.empty()) {
+      bool any_signed = false;
       for (const pike::ai::ContentBlock& blk : edit.replacement_blocks) {
-        if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
-          if (!tb->signature.empty()) {
+        if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk);
+            tb != nullptr && !tb->signature.empty()) {
+          any_signed = true;
+          break;
+        }
+      }
+      if (any_signed) {
+        for (const pike::ai::ContentBlock& blk : edit.replacement_blocks) {
+          if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
             message.blocks.push_back(*tb);
           }
         }
       }
-    }
-    message.tool_calls.reserve(edit.replacement_tool_calls.size());
-    for (const ToolCallRecord& call : edit.replacement_tool_calls) {
-      message.tool_calls.push_back(pike::ai::ToolCallRef{
-          .id = call.id,
-          .name = call.name,
-          .arguments = call.arguments,
-      });
     }
   } else {
     message.content_blocks = edit.replacement_blocks;

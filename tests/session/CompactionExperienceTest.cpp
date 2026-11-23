@@ -454,8 +454,16 @@ TEST_CASE(
   CHECK(final_request.messages[0].content ==
         "[Compaction summary] SUMMARY AFTER TOOL");
   CHECK(final_request.messages[1].role == MessageRole::kAssistant);
-  REQUIRE(final_request.messages[1].tool_calls.size() == 1);
-  CHECK(final_request.messages[1].tool_calls[0].id == "c_big");
+  const pike::ai::ToolUseBlock* big_call = nullptr;
+  for (const auto& block : final_request.messages[1].blocks) {
+    if (const auto* tu = std::get_if<pike::ai::ToolUseBlock>(&block)) {
+      big_call = tu;
+    }
+  }
+  REQUIRE(big_call != nullptr);
+  if (big_call != nullptr) {
+    CHECK(big_call->id == "c_big");
+  }
   CHECK(final_request.messages[2].role == MessageRole::kTool);
   CHECK(final_request.messages[2].tool_call_id == "c_big");
   CHECK(final_request.messages[2].content.find(tool_output) !=
@@ -529,8 +537,16 @@ TEST_CASE(
   REQUIRE(retried.messages.size() == 3);
   CHECK(retried.messages[0].content == "[Compaction summary] OVERFLOW SUMMARY");
   CHECK(retried.messages[1].role == MessageRole::kAssistant);
-  REQUIRE(retried.messages[1].tool_calls.size() == 1);
-  CHECK(retried.messages[1].tool_calls[0].id == "c_overflow");
+  const pike::ai::ToolUseBlock* overflow_call = nullptr;
+  for (const auto& block : retried.messages[1].blocks) {
+    if (const auto* tu = std::get_if<pike::ai::ToolUseBlock>(&block)) {
+      overflow_call = tu;
+    }
+  }
+  REQUIRE(overflow_call != nullptr);
+  if (overflow_call != nullptr) {
+    CHECK(overflow_call->id == "c_overflow");
+  }
   CHECK(retried.messages[2].role == MessageRole::kTool);
   CHECK(retried.messages[2].tool_call_id == "c_overflow");
 

@@ -2,7 +2,7 @@
 
 #include "pike/config/AgentPaths.hpp"
 
-#include "pike/support/CurlDriver.hpp"
+#include "pike/support/HttpClient.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -1019,7 +1019,7 @@ struct McpOAuthSession::Impl {
         config(std::move(oauth_config)),
         store_path(std::move(store_path_in)),
         presenter(std::move(authorization_presenter)),
-        driver(loop_ref) {}
+        http(pike::HttpClient::CreateUntraced(loop_ref)) {}
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
   Impl(Impl&&) = delete;
@@ -1126,7 +1126,7 @@ struct McpOAuthSession::Impl {
     request.total_timeout = config.token_timeout;
 
     auto cb_holder = std::make_shared<FormCallback>(std::move(on_complete));
-    auto started = driver.StartBuffered(
+    auto started = http.StartBuffered(
         std::move(request), 0,
         [cb_holder](Result<pike::HttpResponse> response) {
           FormCallback cb = std::move(*cb_holder);
@@ -1154,7 +1154,7 @@ struct McpOAuthSession::Impl {
         .cancel =
             [this, alive_ref, op]() {
               if (*alive_ref) {
-                (void)driver.Cancel(op);
+                (void)http.Cancel(op);
               }
             },
     };
@@ -1532,7 +1532,7 @@ struct McpOAuthSession::Impl {
   McpOAuthConfig config{};
   std::string store_path{};
   AuthorizationPresenter presenter{};
-  pike::CurlDriver driver;
+  pike::HttpClient http;
   std::optional<CredentialRecord> credential{};
   bool authorized_once{false};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
@@ -1586,7 +1586,7 @@ pike::AsyncOp McpOAuthSession::StartOpen(
       impl->credential.reset();
     } else {
       // Keep the session alive while the proactive refresh is in flight;
-      // defer completion onto a 0 ms timer so CurlDriver unwinds before
+      // defer completion onto a 0 ms timer so HttpClient unwinds before
       // destroying or transferring the session.
       auto session = std::unique_ptr<McpOAuthSession>(
           new McpOAuthSession(std::move(impl)));

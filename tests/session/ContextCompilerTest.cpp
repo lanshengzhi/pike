@@ -257,8 +257,15 @@ TEST_CASE(
   REQUIRE(request.messages.size() == 4);
   CHECK(request.messages[0].content == "[Compaction summary] earlier summary");
   CHECK(request.messages[1].role == MessageRole::kAssistant);
-  REQUIRE(request.messages[1].tool_calls.size() == 1);
-  CHECK(request.messages[1].tool_calls[0].id == "c1");
+  REQUIRE(request.messages[1].blocks.size() == 2);
+  if (request.messages[1].blocks.size() == 2) {
+    const auto* tool_use =
+        std::get_if<pike::ai::ToolUseBlock>(&request.messages[1].blocks[1]);
+    REQUIRE(tool_use != nullptr);
+    if (tool_use != nullptr) {
+      CHECK(tool_use->id == "c1");
+    }
+  }
   CHECK(request.messages[2].role == MessageRole::kTool);
   CHECK(request.messages[2].tool_call_id == "c1");
   CHECK(request.messages[3].role == MessageRole::kUser);
@@ -368,25 +375,22 @@ TEST_CASE(
   const auto ast_id =
       history.Append(AssistantTurnRecord{.text = "original reply"});
   REQUIRE(ast_id.has_value());
-  REQUIRE(
-      history
-          .Append(ContextEditRecord{
-              .target_id = *ast_id,
-              .omit = false,
-              .replacement_text = "edited reply",
-              .replacement_assistant_blocks =
-                  {pike::ai::ThinkingBlock{.thinking = "edited thought",
-                                           .signature = "tsig"},
-                   pike::ai::TextBlock{.text = "edited reply",
-                                       .signature = "xsig"},
-                   pike::ai::ToolUseBlock{.id = "c1",
-                                          .name = "read",
-                                          .input_json = R"({"path":"a"})"}},
-              .replacement_tool_calls = {ToolCallRecord{
-                  .id = "c1", .name = "read", .arguments = R"({"path":"a"})"}},
-              .replacement_is_array = true,
-          })
-          .has_value());
+  REQUIRE(history
+              .Append(ContextEditRecord{
+                  .target_id = *ast_id,
+                  .omit = false,
+                  .replacement_text = "edited reply",
+                  .replacement_assistant_blocks =
+                      {pike::ai::ThinkingBlock{.thinking = "edited thought",
+                                               .signature = "tsig"},
+                       pike::ai::TextBlock{.text = "edited reply",
+                                           .signature = "xsig"},
+                       pike::ai::ToolUseBlock{.id = "c1",
+                                              .name = "read",
+                                              .input_json = R"({"path":"a"})"}},
+                  .replacement_is_array = true,
+              })
+              .has_value());
 
   const ContextCompiler compiler;
   const InferenceRequest req = compiler.Compile("fallback", history, "m1");
@@ -398,8 +402,14 @@ TEST_CASE(
   CHECK(req.messages[0].content == "[Compaction summary] prior summary");
   CHECK(req.messages[1].content == "edited reply");
   REQUIRE(req.messages[1].blocks.size() == 3);
-  REQUIRE(req.messages[1].tool_calls.size() == 1);
-  CHECK(req.messages[1].tool_calls[0].id == "c1");
+  if (req.messages[1].blocks.size() == 3) {
+    const auto* edited_call =
+        std::get_if<pike::ai::ToolUseBlock>(&req.messages[1].blocks[2]);
+    REQUIRE(edited_call != nullptr);
+    if (edited_call != nullptr) {
+      CHECK(edited_call->id == "c1");
+    }
+  }
 }
 
 TEST_CASE(

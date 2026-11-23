@@ -135,15 +135,8 @@ void CheckSameMessages(const std::vector<ModelMessage>& lhs,
   for (std::size_t i = 0; i < lhs.size(); ++i) {
     CHECK(lhs[i].role == rhs[i].role);
     CHECK(lhs[i].content == rhs[i].content);
-    CHECK(lhs[i].tool_use_id == rhs[i].tool_use_id);
     CHECK(lhs[i].tool_call_id == rhs[i].tool_call_id);
-    REQUIRE(lhs[i].tool_calls.size() == rhs[i].tool_calls.size());
-    for (std::size_t call = 0; call < lhs[i].tool_calls.size(); ++call) {
-      CHECK(lhs[i].tool_calls[call].id == rhs[i].tool_calls[call].id);
-      CHECK(lhs[i].tool_calls[call].name == rhs[i].tool_calls[call].name);
-      CHECK(lhs[i].tool_calls[call].arguments ==
-            rhs[i].tool_calls[call].arguments);
-    }
+    CHECK(lhs[i].blocks == rhs[i].blocks);
   }
 }
 
@@ -151,11 +144,18 @@ void CheckToolPair(std::span<const ModelMessage> messages,
                    std::size_t assistant_index, std::string_view call_id) {
   REQUIRE(assistant_index + 1 < messages.size());
   CHECK(messages[assistant_index].role == MessageRole::kAssistant);
-  REQUIRE(messages[assistant_index].tool_calls.size() == 1);
-  CHECK(messages[assistant_index].tool_calls[0].id == call_id);
+  std::vector<const pike::ai::ToolUseBlock*> calls;
+  for (const auto& block : messages[assistant_index].blocks) {
+    if (const auto* tu = std::get_if<pike::ai::ToolUseBlock>(&block)) {
+      calls.push_back(tu);
+    }
+  }
+  REQUIRE(calls.size() == 1);
+  if (!calls.empty()) {
+    CHECK(calls[0]->id == call_id);
+  }
   CHECK(messages[assistant_index + 1].role == MessageRole::kTool);
   CHECK(messages[assistant_index + 1].tool_call_id == call_id);
-  CHECK(messages[assistant_index + 1].tool_use_id == call_id);
 }
 
 }  // namespace

@@ -94,11 +94,6 @@ struct PromptCacheMetadata {
   bool operator==(const PromptCacheMetadata&) const = default;
 };
 
-struct ThinkingCapability {
-  ThinkingLevel max_level{ThinkingLevel::kOff};
-  bool operator==(const ThinkingCapability&) const = default;
-};
-
 // Rich Model Catalog entry describing capabilities, limits, and optional
 // pricing/cache metadata exposed by a local Model Gateway (ADR-0011).
 struct ModelInfo {
@@ -110,7 +105,6 @@ struct ModelInfo {
   std::vector<ThinkingLevel> reasoning_levels{};
   std::int64_t context_window{0};
   std::int64_t max_output_tokens{0};
-  ThinkingCapability thinking{};
   std::optional<ModelPricing> pricing{};
   std::optional<PromptCacheMetadata> prompt_cache{};
 
@@ -128,16 +122,22 @@ struct ModelInfo {
   }
 
   [[nodiscard]] bool SupportsReasoning() const noexcept {
-    return !reasoning_levels.empty() ||
-           thinking.max_level != ThinkingLevel::kOff;
+    return MaxThinkingLevel() != ThinkingLevel::kOff;
+  }
+
+  [[nodiscard]] ThinkingLevel MaxThinkingLevel() const noexcept {
+    ThinkingLevel best = ThinkingLevel::kOff;
+    for (const ThinkingLevel level : reasoning_levels) {
+      if (static_cast<std::uint8_t>(level) > static_cast<std::uint8_t>(best)) {
+        best = level;
+      }
+    }
+    return best;
   }
 
   [[nodiscard]] ThinkingLevel ClampThinking(
       ThinkingLevel requested) const noexcept {
-    if (!reasoning_levels.empty()) {
-      return ClampThinkingLevel(requested, reasoning_levels);
-    }
-    return ClampThinkingLevel(requested, thinking.max_level);
+    return ClampThinkingLevel(requested, reasoning_levels);
   }
 
   bool operator==(const ModelInfo&) const = default;

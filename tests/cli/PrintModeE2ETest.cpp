@@ -315,9 +315,16 @@ TEST_CASE(
   REQUIRE(messages1.size() == 3);
   CHECK(messages1[0]["role"].get_string() == "user");
   CHECK(messages1[1]["role"].get_string() == "assistant");
-  REQUIRE(messages1[1]["tool_calls"].get_array().size() == 1);
-  CHECK(messages1[1]["tool_calls"].get_array()[0]["id"].get_string() ==
-        "call_read");
+  REQUIRE(messages1[1]["blocks"].is_array());
+  bool saw_call_read = false;
+  for (const auto& blk : messages1[1]["blocks"].get_array()) {
+    if (blk.is_object() && blk.contains("type") &&
+        blk["type"].get_string() == "tool_use" && blk.contains("id") &&
+        blk["id"].get_string() == "call_read") {
+      saw_call_read = true;
+    }
+  }
+  CHECK(saw_call_read);
   CHECK(messages1[2]["role"].get_string() == "tool");
   CHECK(messages1[2]["tool_call_id"].get_string() == "call_read");
   CHECK(messages1[2]["content"].get_string() == "hello pike\n");
@@ -802,8 +809,16 @@ TEST_CASE(
   const auto& messages = (*request1)["messages"].get_array();
   REQUIRE(messages.size() == 3);
   CHECK(messages[1]["role"].get_string() == "assistant");
-  CHECK(messages[1]["tool_calls"].get_array()[0]["name"].get_string() ==
-        "mcp__demo__echo");
+  REQUIRE(messages[1]["blocks"].is_array());
+  bool saw_mcp_echo = false;
+  for (const auto& blk : messages[1]["blocks"].get_array()) {
+    if (blk.is_object() && blk.contains("type") &&
+        blk["type"].get_string() == "tool_use" && blk.contains("name") &&
+        blk["name"].get_string() == "mcp__demo__echo") {
+      saw_mcp_echo = true;
+    }
+  }
+  CHECK(saw_mcp_echo);
   CHECK(messages[2]["role"].get_string() == "tool");
   CHECK(messages[2]["tool_call_id"].get_string() == "call_mcp");
   CHECK(messages[2]["content"].get_string() ==

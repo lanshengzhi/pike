@@ -32,22 +32,6 @@ struct ThinkingSignature {
   bool operator==(const ThinkingSignature&) const = default;
 };
 
-// Raw per-content-block projection of one tool call: a Start opens the
-// provider's block slot and InputDeltas append its JSON fragments. Consumers
-// that need complete calls should use ToolCallDelta/ToolCall instead.
-struct ToolCallStart {
-  std::int64_t index{0};
-  std::string id{};
-  std::string name{};
-  bool operator==(const ToolCallStart&) const = default;
-};
-
-struct ToolCallInputDelta {
-  std::int64_t index{0};
-  std::string partial_json{};
-  bool operator==(const ToolCallInputDelta&) const = default;
-};
-
 // Per-component USD cost breakdown for one model turn (ADR-0011).
 struct TokenCost {
   double input{0.0};
@@ -119,7 +103,6 @@ struct StreamFinished {
 
 using StreamEvent =
     std::variant<TextDelta, TextSignature, ReasoningDelta, ThinkingSignature,
-                 ToolCallStart, ToolCallInputDelta, ToolCallDelta, ToolCall,
-                 TokenUsage, StreamFinished>;
+                 ToolCallDelta, ToolCall, TokenUsage, StreamFinished>;
 
 }  // namespace pike::ai

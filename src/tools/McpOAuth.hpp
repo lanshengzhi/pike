@@ -20,9 +20,8 @@ namespace pike::tools {
 // authorization-code exchange on HTTP 401/403, refresh-token preservation, and
 // structured McpErrorKind::kAuthRequired guidance.
 //
-// Token-endpoint exchanges use pike::CurlDriver directly (not the traced
-// pike::HttpClient) so authorization codes and refresh tokens never land in a
-// PIKE_TRACE fixture.
+// Token-endpoint exchanges use pike::HttpClient::CreateUntraced() so
+// authorization codes and refresh tokens never land in a PIKE_TRACE fixture.
 class McpOAuthSession {
  public:
   // Receives the authorization URL the user must open. The default presenter

@@ -623,3 +623,41 @@ TEST_CASE(
     CHECK(IsValidUtf8(summary));
   }
 }
+
+TEST_CASE(
+    "ContextCompaction: EstimateRequestTokens counts ToolUseBlock, "
+    "tool_call_id, and assistant content without TextBlock") {
+  CompactionConfig config;
+  config.token_estimator = [](std::string_view text) { return text.size(); };
+  const ContextCompaction compaction{config};
+
+  // Assistant turn carrying ToolUseBlock (e.g. from ContextEditRecord) +
+  // matching kTool response carrying tool_call_id.
+  InferenceRequest req;
+  req.messages.push_back(pike::ai::ModelMessage{
+      .role = pike::ai::MessageRole::kAssistant,
+      .content = "plain fallback",
+      .blocks = {pike::ai::ThinkingBlock{.thinking = "thought"},
+                 pike::ai::ToolUseBlock{.id = "c1",
+                                        .name = "read",
+                                        .input_json = R"({"path":"foo.txt"})"}},
+  });
+  req.messages.push_back(pike::ai::ModelMessage{
+      .role = pike::ai::MessageRole::kTool,
+      .content = "file-data",
+      .tool_call_id = "c1",
+  });
+
+  const std::size_t expected =
+      std::string_view{"thought"}.size() + std::string_view{"read"}.size() +
+      std::string_view{R"({"path":"foo.txt"})"}.size() +
+      std::string_view{"plain fallback"}.size() +
+      std::string_view{"c1"}.size() + std::string_view{"file-data"}.size();
+  CHECK(compaction.EstimateRequestTokens(req) == expected);
+
+  // When a TextBlock is present in blocks, message.content is not
+  // double-counted.
+  req.messages[0].blocks.push_back(
+      pike::ai::TextBlock{.text = "plain fallback"});
+  CHECK(compaction.EstimateRequestTokens(req) == expected);
+}

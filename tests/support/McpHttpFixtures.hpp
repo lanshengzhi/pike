@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pike/support/CurlDriver.hpp"
+#include "pike/support/HttpClient.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
@@ -266,7 +266,7 @@ class LoopbackBrowser {
   };
 
   explicit LoopbackBrowser(pike::EventLoop& loop)
-      : loop_(loop), driver_(loop) {}
+      : loop_(loop), client_(pike::HttpClient::CreateUntraced(loop)) {}
 
   void Visit(std::string url) {
     const std::size_t index = responses_.size();
@@ -276,7 +276,7 @@ class LoopbackBrowser {
     request.url = std::move(url);
     request.connect_timeout = std::chrono::milliseconds{3000};
     request.total_timeout = std::chrono::milliseconds{5000};
-    auto started = driver_.Start(
+    auto started = client_.Start(
         std::move(request),
         {.on_body =
              [this, index](std::string_view chunk) {
@@ -329,7 +329,7 @@ class LoopbackBrowser {
 
  private:
   pike::EventLoop& loop_;
-  pike::CurlDriver driver_;
+  pike::HttpClient client_;
   std::vector<Response> responses_{};
 };
 

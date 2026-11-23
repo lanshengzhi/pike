@@ -27,12 +27,6 @@ namespace pike::ai {
 // over these types, which requires linkage.
 namespace mock_capture {
 
-struct CaptureToolCall {
-  std::string id{};
-  std::string name{};
-  std::string arguments{};
-};
-
 struct CaptureContentBlock {
   std::string type{};
   std::optional<std::string> text{};
@@ -54,9 +48,7 @@ struct CaptureAssistantBlock {
 struct CaptureMessage {
   std::string role{};
   std::string content{};
-  std::string tool_use_id{};
   std::string tool_call_id{};
-  std::vector<CaptureToolCall> tool_calls{};
   std::vector<CaptureContentBlock> content_blocks{};
   std::vector<CaptureAssistantBlock> blocks{};
 };
@@ -154,14 +146,8 @@ CaptureMessage BuildCaptureMessage(const ModelMessage& message) {
   CaptureMessage wire{
       .role = std::string{CaptureRoleName(message.role)},
       .content = message.content,
-      .tool_use_id = message.tool_use_id,
       .tool_call_id = message.tool_call_id,
   };
-  wire.tool_calls.reserve(message.tool_calls.size());
-  for (const ToolCallRef& call : message.tool_calls) {
-    wire.tool_calls.push_back(CaptureToolCall{
-        .id = call.id, .name = call.name, .arguments = call.arguments});
-  }
   wire.content_blocks.reserve(message.content_blocks.size());
   for (const ContentBlock& block : message.content_blocks) {
     std::visit(
@@ -420,19 +406,12 @@ void ParseMockReasoningLevels(const glz::generic::object_t& obj,
         continue;
       }
       info.reasoning_levels.push_back(*parsed_lvl);
-      if (static_cast<std::uint8_t>(*parsed_lvl) >
-          static_cast<std::uint8_t>(info.thinking.max_level)) {
-        info.thinking.max_level = *parsed_lvl;
-      }
     }
   }
   if (auto it = obj.find("reasoning");
       it != obj.end() && it->second.is_boolean() && it->second.get<bool>() &&
       info.reasoning_levels.empty()) {
-    info.reasoning_levels = {ThinkingLevel::kMinimal, ThinkingLevel::kLow,
-                             ThinkingLevel::kMedium,  ThinkingLevel::kHigh,
-                             ThinkingLevel::kXHigh,   ThinkingLevel::kMax};
-    info.thinking.max_level = ThinkingLevel::kMax;
+    info.reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kMax);
   }
 }
 

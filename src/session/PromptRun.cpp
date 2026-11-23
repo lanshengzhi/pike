@@ -824,7 +824,6 @@ struct SessionCoordinator::Impl::PromptRun
         .role = pike::ai::MessageRole::kAssistant,
         .content = turn_data.text,
     };
-    assistant.tool_calls.reserve(turn_data.tool_calls.size());
     turn_data.blocks.reserve(turn_data.blocks.size() +
                              turn_data.tool_calls.size());
     AssistantTurnRecord assistant_record{
@@ -842,11 +841,6 @@ struct SessionCoordinator::Impl::PromptRun
     };
     assistant_record.tool_calls.reserve(turn_data.tool_calls.size());
     for (const pike::ai::ToolCall& call : turn_data.tool_calls) {
-      assistant.tool_calls.push_back(pike::ai::ToolCallRef{
-          .id = call.id,
-          .name = call.name,
-          .arguments = call.arguments,
-      });
       turn_data.blocks.push_back(pike::ai::ToolUseBlock{
           .id = call.id,
           .name = call.name,
@@ -858,7 +852,13 @@ struct SessionCoordinator::Impl::PromptRun
           .arguments = call.arguments,
       });
     }
-    assistant.blocks = std::move(turn_data.blocks);
+    // Match ContextCompiler: only structured turns populate `blocks`; plain
+    // text turns stay as a plain `content` string so live transcripts and
+    // recompiled histories share one ModelMessage shape.
+    if (!turn_data.tool_calls.empty() || !turn_data.reasoning.empty() ||
+        !turn_data.signature.empty() || !turn_data.text_signature.empty()) {
+      assistant.blocks = std::move(turn_data.blocks);
+    }
     transcript.push_back(std::move(assistant));
     return Commit(std::move(assistant_record));
   }
@@ -893,7 +893,6 @@ struct SessionCoordinator::Impl::PromptRun
               self->transcript.push_back(pike::ai::ModelMessage{
                   .role = pike::ai::MessageRole::kTool,
                   .content = normalized,
-                  .tool_use_id = outcome.tool_call_id,
                   .tool_call_id = outcome.tool_call_id,
                   .content_blocks = outcome.content_blocks,
               });

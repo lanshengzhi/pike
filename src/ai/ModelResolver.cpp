@@ -561,39 +561,21 @@ std::vector<ModelInfo> FuzzyFilterModels(std::span<const ModelInfo> models,
 
 std::vector<ThinkingLevel> AvailableThinkingLevels(
     const std::optional<ModelInfo>& model) {
-  static constexpr ThinkingLevel kAllLevels[] = {
-      ThinkingLevel::kOff,    ThinkingLevel::kMinimal, ThinkingLevel::kLow,
-      ThinkingLevel::kMedium, ThinkingLevel::kHigh,    ThinkingLevel::kXHigh,
-      ThinkingLevel::kMax,
-  };
+  std::vector<ThinkingLevel> out{ThinkingLevel::kOff};
+  const std::vector<ThinkingLevel> all_reasoning =
+      ThinkingLevelsUpTo(ThinkingLevel::kMax);
   if (!model.has_value()) {
-    return std::vector<ThinkingLevel>(std::begin(kAllLevels),
-                                      std::end(kAllLevels));
+    out.insert(out.end(), all_reasoning.begin(), all_reasoning.end());
+    return out;
   }
   if (!model->SupportsReasoning()) {
-    return {ThinkingLevel::kOff};
+    return out;
   }
-  std::vector<ThinkingLevel> out{ThinkingLevel::kOff};
-  if (!model->reasoning_levels.empty()) {
-    for (const ThinkingLevel lvl : kAllLevels) {
-      if (lvl == ThinkingLevel::kOff) {
-        continue;
-      }
-      if (std::find(model->reasoning_levels.begin(),
-                    model->reasoning_levels.end(),
-                    lvl) != model->reasoning_levels.end()) {
-        out.push_back(lvl);
-      }
-    }
-  } else {
-    for (const ThinkingLevel lvl : kAllLevels) {
-      if (lvl == ThinkingLevel::kOff) {
-        continue;
-      }
-      if (static_cast<std::uint8_t>(lvl) <=
-          static_cast<std::uint8_t>(model->thinking.max_level)) {
-        out.push_back(lvl);
-      }
+  for (const ThinkingLevel lvl : all_reasoning) {
+    if (std::find(model->reasoning_levels.begin(),
+                  model->reasoning_levels.end(),
+                  lvl) != model->reasoning_levels.end()) {
+      out.push_back(lvl);
     }
   }
   return out;
