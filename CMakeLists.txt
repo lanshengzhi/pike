@@ -167,6 +167,7 @@ target_link_libraries(pike_tools
 
 # ---- Session Layer (pike_session): conversation records, context compilation ----
 add_library(pike_session STATIC
+  src/session/CodemodeStoreState.cpp
   src/session/ConversationRecord.cpp
   src/session/ConversationHistory.cpp
   src/session/JournalParser.cpp
@@ -182,6 +183,8 @@ add_library(pike_session STATIC
   src/session/ReadModel.cpp
   src/session/ReadModelBroker.cpp
   src/session/SessionCoordinator.cpp
+  src/session/SessionLifecycleOps.cpp
+  src/session/SessionResourceSync.cpp
   src/session/RunOutcome.cpp
 )
 target_include_directories(pike_session

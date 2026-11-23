@@ -18,6 +18,28 @@
 
 namespace pike::session {
 
+namespace detail {
+
+[[nodiscard]] std::vector<std::string> ProjectLineage(const Lineage& lineage);
+[[nodiscard]] std::vector<ReadLabel> ProjectLabels(
+    const ConversationHistory& history);
+[[nodiscard]] std::vector<ReadRecord> ProjectRecords(
+    const ConversationHistory& history);
+[[nodiscard]] std::string QueueDeliveryModeName(
+    pike::config::QueueDeliveryMode mode);
+
+// Implemented in src/session/SessionResourceSync.cpp.
+[[nodiscard]] ReadResources ProjectResources(
+    const pike::config::ResourceSnapshot& snap,
+    std::uint64_t reload_generation);
+[[nodiscard]] std::optional<std::string> InitializeResourcesForReadModel(
+    const ConversationHistory& history, pike::tools::ToolPipeline& pipeline,
+    SessionCoordinator::Config& config,
+    std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
+    std::optional<pike::config::ResourceSnapshot>& current_resources);
+
+}  // namespace detail
+
 struct SessionCoordinator::Impl final : public PromptRunHost {
   // Journal + history owned on behalf of a frontend that opened the session
   // through SessionCoordinator::Open(). The borrowing constructor leaves
@@ -68,12 +90,15 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   void AttachPipelineObservers();
   void RefreshBashSessionEnv();
   void SyncActiveToolsFromHistory();
-  [[nodiscard]] std::string BuildCodemodeStoreJson() const;
+
+  // Implemented in src/session/SessionResourceSync.cpp.
   void EnsureResourceLoader();
   void ApplySettingsToRuntime(const pike::config::Settings& merged);
   void RebuildSystemPromptSections();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot);
   [[nodiscard]] std::string ExpandUserPrompt(std::string_view text);
+
+  // Implemented in src/session/SessionLifecycleOps.cpp.
   void PublishSessionReplaced(std::string reason,
                               std::string forked_editor_text = {});
 
