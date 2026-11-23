@@ -25,10 +25,6 @@ std::string ToLowerAscii(std::string_view text) {
   return out;
 }
 
-int CompletionVisibleRows(int terminal_rows, int editor_lines) {
-  return std::clamp(terminal_rows - 4 - editor_lines, 1, 6);
-}
-
 std::string WrapModalRow(std::string_view content, const Theme& theme,
                          int inner_w) {
   const std::string fitted =
@@ -398,7 +394,6 @@ void OverlayController::AppendCompletionDock(std::vector<std::string>& dock,
   if (kind_ != OverlayKind::kComplete || completion_items_.empty()) {
     return;
   }
-  const int comp_rows = CompletionVisibleRows(rows, visible_lines);
   const std::string hdr =
       theme.Bold(completion_request_.kind ==
                          CompletionRequest::Kind::kSlashCommand
@@ -406,7 +401,9 @@ void OverlayController::AppendCompletionDock(std::vector<std::string>& dock,
                      : "paths") +
       theme.Dim("  (up/down, Enter, Esc)");
   dock.push_back(TruncateToWidth(hdr, width));
-  const int list_rows = std::max(1, comp_rows - 1);
+  const int max_fit = std::max(1, rows - 5 - visible_lines);
+  const int list_rows =
+      std::min(std::max(1, autocomplete_max_visible_), max_fit);
   const int count = static_cast<int>(completion_items_.size());
   const int start =
       count > list_rows
@@ -433,6 +430,18 @@ void OverlayController::MoveCompletion(int delta, OverlayHost& host) {
   host.OnRequestRender();
 }
 
+void OverlayController::PageCompletion(int direction, OverlayHost& host) {
+  if (completion_items_.empty()) return;
+  const int count = static_cast<int>(completion_items_.size());
+  const int step = std::max(1, autocomplete_max_visible_);
+  const int current = static_cast<int>(completion_index_);
+  const int next = std::clamp(current + direction * step, 0, count - 1);
+  if (next != current) {
+    completion_index_ = static_cast<std::size_t>(next);
+    host.OnRequestRender();
+  }
+}
+
 bool OverlayController::HandleCompletionKey(
     const InputEvent& event, const KeybindingsManager& keybindings,
     OverlayHost& host) {
@@ -442,6 +451,14 @@ bool OverlayController::HandleCompletionKey(
   }
   if (keybindings.Matches(event, "tui.select.down")) {
     MoveCompletion(1, host);
+    return true;
+  }
+  if (keybindings.Matches(event, "tui.select.pageUp")) {
+    PageCompletion(-1, host);
+    return true;
+  }
+  if (keybindings.Matches(event, "tui.select.pageDown")) {
+    PageCompletion(1, host);
     return true;
   }
   if (keybindings.Matches(event, "tui.select.confirm")) {

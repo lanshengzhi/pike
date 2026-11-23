@@ -43,11 +43,24 @@
     "tui.editor.cursorLineStart": {},
     "tui.editor.cursorRight": {},
     "tui.editor.cursorUp": {},
+    "tui.editor.cursorWordLeft": {},
+    "tui.editor.cursorWordRight": {},
     "tui.editor.deleteCharBackward": {},
     "tui.editor.deleteCharForward": {},
     "tui.editor.deleteToLineEnd": {},
     "tui.editor.deleteToLineStart": {},
     "tui.editor.deleteWordBackward": {},
+    "tui.editor.deleteWordForward": {},
+    "tui.editor.historyNext": {},
+    "tui.editor.historyPrevious": {},
+    "tui.editor.jumpBackward": {},
+    "tui.editor.jumpForward": {},
+    "tui.editor.pageDown": {},
+    "tui.editor.pageUp": {},
+    "tui.editor.undo": {},
+    "tui.editor.yank": {},
+    "tui.editor.yankPop": {},
+    "tui.input.copy": {},
     "tui.input.newLine": {},
     "tui.input.submit": {},
     "tui.input.tab": {},
@@ -179,58 +192,6 @@
     "tui.altScreen.searchPrevious": {
       "issue": "#28",
       "reason": "Previous transcript search match in Fullscreen Mode is planned for Phase 7 TUI parity."
-    },
-    "tui.editor.cursorWordLeft": {
-      "issue": "#28",
-      "reason": "Word-left cursor movement in PromptEditor is planned for Phase 7 TUI parity."
-    },
-    "tui.editor.cursorWordRight": {
-      "issue": "#28",
-      "reason": "Word-right cursor movement in PromptEditor is planned for Phase 7 TUI parity."
-    },
-    "tui.editor.deleteWordForward": {
-      "issue": "#28",
-      "reason": "Delete-word-forward editing action in PromptEditor is planned for Phase 7 TUI parity."
-    },
-    "tui.editor.historyNext": {
-      "issue": "#28",
-      "reason": "Dedicated prompt-history-next keybinding is planned for Phase 7 TUI parity."
-    },
-    "tui.editor.historyPrevious": {
-      "issue": "#28",
-      "reason": "Dedicated prompt-history-previous keybinding is planned for Phase 7 TUI parity."
-    },
-    "tui.editor.jumpBackward": {
-      "issue": "#28",
-      "reason": "Character jump-backward action in PromptEditor is planned for Phase 7 TUI parity."
-    },
-    "tui.editor.jumpForward": {
-      "issue": "#28",
-      "reason": "Character jump-forward action in PromptEditor is planned for Phase 7 TUI parity."
-    },
-    "tui.editor.pageDown": {
-      "issue": "#28",
-      "reason": "Multi-line editor page-down action is planned for Phase 7 TUI parity."
-    },
-    "tui.editor.pageUp": {
-      "issue": "#28",
-      "reason": "Multi-line editor page-up action is planned for Phase 7 TUI parity."
-    },
-    "tui.editor.undo": {
-      "issue": "#28",
-      "reason": "Editor undo stack action is planned for Phase 7 TUI parity."
-    },
-    "tui.editor.yank": {
-      "issue": "#28",
-      "reason": "Kill-ring yank action in PromptEditor is planned for Phase 7 TUI parity."
-    },
-    "tui.editor.yankPop": {
-      "issue": "#28",
-      "reason": "Kill-ring yank-pop action in PromptEditor is planned for Phase 7 TUI parity."
-    },
-    "tui.input.copy": {
-      "issue": "#28",
-      "reason": "Input selection copy keybinding is planned for Phase 7 TUI parity."
     }
   }
 }

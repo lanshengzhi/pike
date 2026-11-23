@@ -137,6 +137,11 @@ int ParseWheelScrollLines(std::string_view value) {
   return 0;
 }
 
+int EditorPageLines(int terminal_rows) {
+  const int thirty_pct = std::max(5, (terminal_rows * 3) / 10);
+  return std::clamp(thirty_pct, 1, std::max(1, terminal_rows - 6));
+}
+
 bool HasTrailingTerminalAssistantRecord(
     const pike::session::ReadModelBase& base,
     std::string_view expected_stop_reason) {
@@ -298,6 +303,8 @@ void TuiController::ApplySettingsAndResources(bool is_reload) {
   renderer_.SetCopyOnSelect(s.fullscreen_copy_on_select);
   renderer_.SetWheelScrollLines(
       ParseWheelScrollLines(s.fullscreen_wheel_scroll_lines));
+  overlays_.SetAutocompleteMaxVisible(static_cast<int>(
+      std::clamp<std::uint32_t>(s.autocomplete_max_visible, 1u, 100u)));
 
   if (!is_reload) {
     hide_thinking_ = s.hide_thinking_block;
@@ -452,6 +459,7 @@ void TuiController::HandleSessionReplaced(
   resting_program_status_ = ProgramStatus{.state = ProgramStatusState::kIdle};
   last_ctrl_c_at_.reset();
   last_escape_at_.reset();
+  jump_mode_ = JumpMode::kNone;
   transcript_.ClearNotices();
   transcript_.InvalidateAll();
   RefreshStartupHeader();
@@ -805,6 +813,30 @@ bool TuiController::HandleFullscreenScrollKey(const InputEvent& event) {
   return true;
 }
 
+bool TuiController::HandleHistoryNavigationKey(const InputEvent& event) {
+  if (keybindings_.Matches(event, "tui.editor.historyPrevious")) {
+    overlays_.CloseCompletion();
+    if (const auto recalled =
+            HistoryPrevious(history_, history_cursor_, editor_.text());
+        recalled.has_value()) {
+      editor_.SetText(*recalled, kEditorEnd);
+    }
+    Render();
+    return true;
+  }
+  if (keybindings_.Matches(event, "tui.editor.historyNext")) {
+    overlays_.CloseCompletion();
+    if (const auto recalled =
+            HistoryNext(history_, history_cursor_, editor_.text());
+        recalled.has_value()) {
+      editor_.SetText(*recalled, kEditorEnd);
+    }
+    Render();
+    return true;
+  }
+  return false;
+}
+
 bool TuiController::HandleAppShortcutKey(const InputEvent& event) {
   if (keybindings_.Matches(event, "app.interrupt")) {
     HandleEscape();
@@ -931,6 +963,16 @@ void TuiController::HandleEditorKey(const InputEvent& event) {
     AfterEditorEdit();
     return;
   }
+  if (keybindings_.Matches(event, "tui.editor.cursorWordLeft")) {
+    editor_.MoveWordLeft();
+    AfterEditorEdit();
+    return;
+  }
+  if (keybindings_.Matches(event, "tui.editor.cursorWordRight")) {
+    editor_.MoveWordRight();
+    AfterEditorEdit();
+    return;
+  }
   if (keybindings_.Matches(event, "tui.editor.cursorLineStart")) {
     editor_.MoveHome();
     AfterEditorEdit();
@@ -953,6 +995,48 @@ void TuiController::HandleEditorKey(const InputEvent& event) {
   }
   if (keybindings_.Matches(event, "tui.editor.deleteWordBackward")) {
     editor_.ErasePreviousWord();
+    AfterEditorEdit();
+    return;
+  }
+  if (keybindings_.Matches(event, "tui.editor.deleteWordForward")) {
+    editor_.EraseNextWord();
+    AfterEditorEdit();
+    return;
+  }
+  if (keybindings_.Matches(event, "tui.editor.yank")) {
+    editor_.Yank();
+    AfterEditorEdit();
+    return;
+  }
+  if (keybindings_.Matches(event, "tui.editor.yankPop")) {
+    editor_.YankPop();
+    AfterEditorEdit();
+    return;
+  }
+  if (keybindings_.Matches(event, "tui.editor.undo")) {
+    editor_.Undo();
+    AfterEditorEdit();
+    return;
+  }
+  if (keybindings_.Matches(event, "tui.editor.jumpForward")) {
+    overlays_.CloseCompletion();
+    jump_mode_ = JumpMode::kForward;
+    Render();
+    return;
+  }
+  if (keybindings_.Matches(event, "tui.editor.jumpBackward")) {
+    overlays_.CloseCompletion();
+    jump_mode_ = JumpMode::kBackward;
+    Render();
+    return;
+  }
+  if (keybindings_.Matches(event, "tui.editor.pageUp")) {
+    editor_.MovePageUp(editor_wrap_width_, EditorPageLines(renderer_.rows()));
+    AfterEditorEdit();
+    return;
+  }
+  if (keybindings_.Matches(event, "tui.editor.pageDown")) {
+    editor_.MovePageDown(editor_wrap_width_, EditorPageLines(renderer_.rows()));
     AfterEditorEdit();
     return;
   }
@@ -996,14 +1080,58 @@ void TuiController::HandleEditorKey(const InputEvent& event) {
 }
 
 void TuiController::OnKey(const InputEvent& event) {
+  if (!overlays_.IsModalOpen() &&
+      keybindings_.Matches(event, "tui.input.copy")) {
+    if (const auto sel = renderer_.SelectedText();
+        sel.has_value() && !sel->empty()) {
+      jump_mode_ = JumpMode::kNone;
+      last_ctrl_c_at_.reset();
+      last_escape_at_.reset();
+      auto res = host_.CopyToClipboard(*sel, caps_);
+      renderer_.ClearSelection();
+      status_message_ =
+          res.has_value()
+              ? "copied selection (" + std::to_string(sel->size()) + " bytes)"
+              : ResultMessage(res.error());
+      Render();
+      return;
+    }
+  }
+
   const bool is_clear =
       keybindings_.Matches(event, "app.clear") || event.key == Key::kCtrlC;
   if (!is_clear) {
     last_ctrl_c_at_.reset();
   }
   if (is_clear) {
+    jump_mode_ = JumpMode::kNone;
     last_escape_at_.reset();
     HandleCtrlC();
+    return;
+  }
+
+  if (overlays_.IsModalOpen()) {
+    jump_mode_ = JumpMode::kNone;
+  } else if (jump_mode_ != JumpMode::kNone) {
+    const JumpMode mode = jump_mode_;
+    jump_mode_ = JumpMode::kNone;
+    last_escape_at_.reset();
+    if (event.key == Key::kText && !event.ctrl && !event.alt && !event.super &&
+        !event.text.empty()) {
+      const std::size_t cp_end = NextCodepoint(event.text, 0);
+      const std::string_view target{event.text.data(), cp_end};
+      if (mode == JumpMode::kForward) {
+        editor_.JumpForward(target);
+      } else {
+        editor_.JumpBackward(target);
+      }
+      if (cp_end < event.text.size()) {
+        editor_.InsertText(std::string_view{event.text}.substr(cp_end));
+      }
+      AfterEditorEdit();
+      return;
+    }
+    Render();
     return;
   }
 
@@ -1015,7 +1143,8 @@ void TuiController::OnKey(const InputEvent& event) {
   if (!keybindings_.Matches(event, "app.interrupt")) {
     last_escape_at_.reset();
   }
-  if (HandleFullscreenScrollKey(event) || HandleAppShortcutKey(event)) {
+  if (HandleFullscreenScrollKey(event) || HandleHistoryNavigationKey(event) ||
+      HandleAppShortcutKey(event)) {
     return;
   }
   HandleEditorKey(event);
@@ -1027,6 +1156,7 @@ void TuiController::AfterEditorEdit() {
 }
 
 void TuiController::ClearEditor() {
+  jump_mode_ = JumpMode::kNone;
   editor_.Clear();
   editor_scroll_ = 0;
   ResetHistoryCursor(history_cursor_, history_);
@@ -1422,15 +1552,9 @@ void TuiController::OnDeleteSession(const std::string& path, bool all_dirs) {
 
 void TuiController::OnAcceptCompletion(const CompletionRequest& request,
                                        const CompletionItem& item) {
-  std::string text = editor_.text();
-  const std::size_t begin = std::min(request.replace_begin, text.size());
-  const std::size_t end =
-      std::min(std::max(request.replace_end, begin), text.size());
-  const std::string insert = request.kind == CompletionRequest::Kind::kFilePath
-                                 ? "@" + item.insert
-                                 : item.insert;
-  text.replace(begin, end - begin, insert);
-  editor_.SetText(std::move(text), begin + insert.size());
+  const CompletionInsertion ins = FormatCompletionInsertion(request, item);
+  editor_.ReplaceRange(request.replace_begin, request.replace_end, ins.text,
+                       ins.cursor_offset);
   RefreshCompletion(/*allow_exact=*/false);
   Render();
 }

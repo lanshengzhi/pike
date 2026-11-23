@@ -499,3 +499,255 @@ TEST_CASE("PromptEditor: atomic paste marker navigation, deletion, and reset") {
     CHECK(editor.ExpandedText() == "fresh" + p2);
   }
 }
+
+TEST_CASE(
+    "PromptEditor: word motion and deletion across UTF-8, punctuation, lines, "
+    "and paste markers") {
+  PromptEditor editor;
+  editor.SetText("alpha_1 foo.bar  baz\nqux", kEditorEnd);
+  CHECK(editor.cursor() == 24);
+
+  CHECK(editor.MoveWordLeft());  // start of "qux"
+  CHECK(editor.cursor() == 21);
+  CHECK(editor.MoveWordLeft());  // crosses '\n' to end of line 0
+  CHECK(editor.cursor() == 20);
+  CHECK(editor.MoveWordLeft());  // start of "baz"
+  CHECK(editor.cursor() == 17);
+  CHECK(editor.MoveWordLeft());  // skips spaces + "bar" to after '.'
+  CHECK(editor.cursor() == 12);
+  CHECK(editor.MoveWordLeft());  // skips '.'
+  CHECK(editor.cursor() == 11);
+  CHECK(editor.MoveWordLeft());  // skips "foo"
+  CHECK(editor.cursor() == 8);
+  CHECK(editor.MoveWordLeft());  // skips spaces + "alpha_1" as one word
+  CHECK(editor.cursor() == 0);
+  CHECK_FALSE(editor.MoveWordLeft());
+
+  CHECK(editor.MoveWordRight());  // end of "alpha_1"
+  CHECK(editor.cursor() == 7);
+  CHECK(editor.MoveWordRight());  // end of "foo"
+  CHECK(editor.cursor() == 11);
+  CHECK(editor.MoveWordRight());  // past '.'
+  CHECK(editor.cursor() == 12);
+  CHECK(editor.MoveWordRight());  // end of "bar"
+  CHECK(editor.cursor() == 15);
+  CHECK(editor.MoveWordRight());  // end of "baz"
+  CHECK(editor.cursor() == 20);
+  CHECK(editor.MoveWordRight());  // crosses '\n' to start of "qux"
+  CHECK(editor.cursor() == 21);
+  CHECK(editor.MoveWordRight());  // end of buffer
+  CHECK(editor.cursor() == 24);
+  CHECK_FALSE(editor.MoveWordRight());
+
+  // UTF-8 accented + CJK word motion and EraseNextWord.
+  editor.SetText("caf\xC3\xA9 \xE4\xB8\x96\xE7\x95\x8C end", 0);
+  CHECK(editor.EraseNextWord());
+  CHECK(editor.text() == " \xE4\xB8\x96\xE7\x95\x8C end");
+  CHECK(editor.EraseNextWord());  // skips space + 世界
+  CHECK(editor.text() == " end");
+  CHECK(editor.EraseNextWord());
+  CHECK(editor.text().empty());
+  CHECK_FALSE(editor.EraseNextWord());
+
+  // Atomic paste markers stay intact on MoveWordLeft/Right and EraseNextWord.
+  std::string big_paste;
+  for (int i = 0; i < 12; ++i) {
+    if (i > 0) big_paste.push_back('\n');
+    big_paste += "line";
+  }
+  editor.Clear();
+  editor.InsertText("pre ");
+  editor.InsertPaste(big_paste);
+  editor.InsertText(" post");
+  const std::size_t marker_pos = editor.text().find("[paste #1 +12 lines]");
+  const std::size_t post_pos = editor.text().find("post");
+  CHECK(editor.MoveWordLeft());  // before "post"
+  CHECK(editor.cursor() == post_pos);
+  CHECK(editor.MoveWordLeft());  // jumps over entire atomic marker
+  CHECK(editor.cursor() == marker_pos);
+  CHECK(editor.MoveWordRight());  // jumps over entire atomic marker
+  CHECK(editor.cursor() == marker_pos + 20);
+  CHECK(editor.MoveWordLeft());
+  CHECK(editor.EraseNextWord());
+  CHECK(editor.text() == "pre  post");
+}
+
+TEST_CASE(
+    "PromptEditor: kill ring accumulation, yank, yankPop, and max bound") {
+  PromptEditor editor;
+  // Consecutive backward kills accumulate (prepend).
+  editor.SetText("one two three", kEditorEnd);
+  CHECK(editor.ErasePreviousWord());
+  CHECK(editor.ErasePreviousWord());
+  CHECK(editor.text() == "one ");
+  CHECK(editor.Yank());
+  CHECK(editor.text() == "one two three");
+  CHECK(editor.cursor() == 13);
+
+  // Move breaks kill accumulation; new kill pushes a separate ring entry.
+  editor.SetText("alpha beta gamma", 0);
+  CHECK(editor.EraseNextWord());      // kills "alpha", ring=[two three, alpha]
+  CHECK(editor.MoveEnd());            // breaks kill accumulation
+  CHECK(editor.ErasePreviousWord());  // kills "gamma", ring=[..., alpha, gamma]
+
+  editor.SetText("head ", kEditorEnd);
+  CHECK(editor.Yank());
+  CHECK(editor.text() == "head gamma");
+  CHECK(editor.YankPop());
+  CHECK(editor.text() == "head alpha");
+  CHECK(editor.YankPop());
+  CHECK(editor.text() == "head two three");
+  CHECK(editor.YankPop());  // wraps around back to "gamma"
+  CHECK(editor.text() == "head gamma");
+
+  // Non-yank movement clears yankPop state.
+  CHECK(editor.MoveLeft());
+  CHECK_FALSE(editor.YankPop());
+
+  // Consecutive forward kills (Ctrl+K + Alt+D) accumulate (append).
+  editor.SetText("first second\nthird fourth", 6);
+  CHECK(editor.EraseToLineEnd());  // kills "second"
+  CHECK(editor.EraseNextWord());   // kills "\n"
+  CHECK(editor.EraseNextWord());   // kills "third"
+  editor.SetText("", 0);
+  CHECK(editor.Yank());
+  CHECK(editor.text() == "second\nthird");
+
+  // Kill ring keeps at most 60 entries.
+  PromptEditor bounded;
+  for (int i = 0; i < 65; ++i) {
+    bounded.SetText("k" + std::to_string(i), kEditorEnd);
+    CHECK(bounded.ErasePreviousWord());
+  }
+  bounded.SetText("", 0);
+  CHECK(bounded.Yank());
+  CHECK(bounded.text() == "k64");
+  for (int i = 0; i < 59; ++i) {
+    CHECK(bounded.YankPop());
+  }
+  CHECK(bounded.text() == "k5");
+  CHECK(bounded.YankPop());  // wraps after 60 entries (k0..k4 evicted)
+  CHECK(bounded.text() == "k64");
+}
+
+TEST_CASE(
+    "PromptEditor: JumpForward and JumpBackward across lines and paste "
+    "markers") {
+  PromptEditor editor;
+  editor.SetText("alpha\nbeta gamma", 0);
+  CHECK(editor.JumpForward("a"));  // skips index 0 ('a'), lands at index 4
+  CHECK(editor.cursor() == 4);
+  CHECK(editor.JumpForward("g"));  // jumps across newline to 'g' in "gamma"
+  CHECK(editor.cursor() == 11);
+  CHECK_FALSE(editor.JumpForward("G"));  // case-sensitive
+  CHECK(editor.cursor() == 11);
+
+  CHECK(editor.JumpBackward("a"));  // 'a' at index 9 ("beta")
+  CHECK(editor.cursor() == 9);
+  CHECK(editor.JumpBackward("l"));  // across newline to 'l' in "alpha"
+  CHECK(editor.cursor() == 1);
+  CHECK_FALSE(editor.JumpBackward("z"));
+  CHECK(editor.cursor() == 1);
+
+  // Skips matching characters inside valid paste markers.
+  std::string big_paste;
+  for (int i = 0; i < 12; ++i) {
+    if (i > 0) big_paste.push_back('\n');
+    big_paste += "row";
+  }
+  editor.Clear();
+  editor.InsertText("x ");
+  editor.InsertPaste(big_paste);
+  editor.InsertText(" pack");
+  editor.MoveHome();
+  CHECK(editor.JumpForward("p"));
+  CHECK(editor.cursor() == editor.text().find("pack"));
+  CHECK(editor.JumpBackward("x"));
+  CHECK(editor.cursor() == 0);
+}
+
+TEST_CASE(
+    "PromptEditor: MovePageUp and MovePageDown preserve column and snap paste "
+    "markers") {
+  PromptEditor editor;
+  editor.SetText("row00\nrow01\nrow02\nrow03\nrow04\nrow05\nrow06", 3);
+  CHECK(editor.MovePageDown(40, 3));
+  CHECK(editor.cursor() == 21);  // row03 col 3
+  CHECK(editor.MovePageDown(40, 10));
+  CHECK(editor.cursor() == 39);  // clamped to row06 col 3
+  CHECK_FALSE(editor.MovePageDown(40, 3));
+
+  CHECK(editor.MovePageUp(40, 2));
+  CHECK(editor.cursor() == 27);  // row04 col 3
+  CHECK(editor.MovePageUp(40, 10));
+  CHECK(editor.cursor() == 3);  // clamped to row00 col 3
+  CHECK_FALSE(editor.MovePageUp(40, 3));
+
+  // Paste marker snapping across visual lines.
+  std::string big_paste;
+  for (int i = 0; i < 12; ++i) {
+    if (i > 0) big_paste.push_back('\n');
+    big_paste += "row";
+  }
+  editor.Clear();
+  editor.InsertText("top1\ntop2\n");
+  editor.InsertPaste(big_paste);
+  editor.InsertText("\nbottom1\nbottom2");
+  editor.MoveHome();  // row 0 of bottom2
+  CHECK(editor.MovePageUp(10, 2));
+  const std::size_t m_begin = editor.text().find("[paste #1 +12 lines]");
+  const std::size_t m_end = m_begin + 20;
+  CHECK((editor.cursor() <= m_begin || editor.cursor() >= m_end));
+}
+
+TEST_CASE(
+    "PromptEditor: undo stack coalescing and paste marker payload "
+    "restoration") {
+  PromptEditor editor;
+  for (const char c : std::string_view{"hello"}) {
+    editor.InsertText(std::string_view{&c, 1});
+  }
+  editor.InsertText(" ");
+  for (const char c : std::string_view{"world"}) {
+    editor.InsertText(std::string_view{&c, 1});
+  }
+  CHECK(editor.text() == "hello world");
+
+  // Space captured the pre-space snapshot so Undo removes " world" together.
+  CHECK(editor.Undo());
+  CHECK(editor.text() == "hello");
+  CHECK(editor.cursor() == 5);
+  CHECK(editor.Undo());
+  CHECK(editor.text().empty());
+  CHECK_FALSE(editor.Undo());
+
+  // Large paste + deletion + Undo restores the paste payload so ExpandedText()
+  // still expands the marker.
+  std::string big_paste;
+  for (int i = 0; i < 12; ++i) {
+    if (i > 0) big_paste.push_back('\n');
+    big_paste += "payload-" + std::to_string(i);
+  }
+  editor.InsertText("prefix ");
+  editor.InsertPaste(big_paste);
+  CHECK(editor.text() == "prefix [paste #1 +12 lines]");
+  CHECK(editor.EraseToLineStart());
+  CHECK(editor.text().empty());
+  CHECK(editor.ExpandedText().empty());
+
+  CHECK(editor.Undo());
+  CHECK(editor.text() == "prefix [paste #1 +12 lines]");
+  CHECK(editor.ExpandedText() == "prefix " + big_paste);
+
+  // Yank & ReplaceRange are undoable too.
+  CHECK(editor.Yank());
+  CHECK(editor.text() ==
+        "prefix [paste #1 +12 lines]prefix [paste #1 +12 lines]");
+  CHECK(editor.Undo());
+  CHECK(editor.text() == "prefix [paste #1 +12 lines]");
+  editor.ReplaceRange(0, 6, "replaced");
+  CHECK(editor.text() == "replaced [paste #1 +12 lines]");
+  CHECK(editor.Undo());
+  CHECK(editor.text() == "prefix [paste #1 +12 lines]");
+  CHECK(editor.ExpandedText() == "prefix " + big_paste);
+}

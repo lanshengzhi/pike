@@ -578,3 +578,84 @@ TEST_CASE("Keybindings and Capabilities: app.suspend and PIKE_PROGRAM_STATUS") {
             .program_status_override ==
         pike::tui::ProgramStatusOverride::kForceDisable);
 }
+
+TEST_CASE(
+    "Keybindings: Slice 8 promoted editor/input actions, 3-key defaults, and "
+    "overrides") {
+  KeybindingsManager kb;
+  TerminalInputParser parser;
+
+  CHECK(kb.Definitions().size() == 60);
+
+  CHECK(kb.KeysFor("tui.editor.cursorWordLeft") ==
+        std::vector<std::string>{"alt+left", "ctrl+left", "alt+b"});
+  CHECK(kb.KeysFor("tui.editor.cursorWordRight") ==
+        std::vector<std::string>{"alt+right", "ctrl+right", "alt+f"});
+  CHECK(kb.KeysFor("tui.editor.deleteWordForward") ==
+        std::vector<std::string>{"alt+d", "alt+delete"});
+  CHECK(kb.KeysFor("tui.editor.historyNext").empty());
+  CHECK(kb.KeysFor("tui.editor.historyPrevious").empty());
+  CHECK(kb.KeysFor("tui.editor.jumpBackward") ==
+        std::vector<std::string>{"ctrl+alt+]"});
+  CHECK(kb.KeysFor("tui.editor.jumpForward") ==
+        std::vector<std::string>{"ctrl+]"});
+  CHECK(kb.KeysFor("tui.editor.pageDown") ==
+        std::vector<std::string>{"pageDown", "ctrl+pageDown"});
+  CHECK(kb.KeysFor("tui.editor.pageUp") ==
+        std::vector<std::string>{"pageUp", "ctrl+pageUp"});
+  CHECK(kb.KeysFor("tui.editor.undo") == std::vector<std::string>{"ctrl+-"});
+  CHECK(kb.KeysFor("tui.editor.yank") == std::vector<std::string>{"ctrl+y"});
+  CHECK(kb.KeysFor("tui.editor.yankPop") == std::vector<std::string>{"alt+y"});
+  CHECK(kb.KeysFor("tui.input.copy") == std::vector<std::string>{"ctrl+c"});
+
+  const auto check_match = [&](std::string_view bytes,
+                               std::string_view action) {
+    const auto evs = parser.Feed(bytes);
+    REQUIRE(evs.size() == 1);
+    CHECK(kb.Matches(evs[0], action));
+  };
+  check_match("\x1b[1;3D", "tui.editor.cursorWordLeft");
+  check_match("\x1b[1;5D", "tui.editor.cursorWordLeft");
+  check_match(
+      "\x1b"
+      "b",
+      "tui.editor.cursorWordLeft");
+  check_match("\x1b[1;3C", "tui.editor.cursorWordRight");
+  check_match("\x1b[1;5C", "tui.editor.cursorWordRight");
+  check_match(
+      "\x1b"
+      "f",
+      "tui.editor.cursorWordRight");
+  check_match(
+      "\x1b"
+      "d",
+      "tui.editor.deleteWordForward");
+  check_match("\x1b[3;3~", "tui.editor.deleteWordForward");
+  check_match("\x1d", "tui.editor.jumpForward");
+  check_match("\x1b\x1d", "tui.editor.jumpBackward");
+  check_match("\x1b[5~", "tui.editor.pageUp");
+  check_match("\x1b[5;5~", "tui.editor.pageUp");
+  check_match("\x1b[6~", "tui.editor.pageDown");
+  check_match("\x1b[6;5~", "tui.editor.pageDown");
+  check_match("\x1f", "tui.editor.undo");
+  check_match("\x19", "tui.editor.yank");
+  check_match("\x1by", "tui.editor.yankPop");
+  check_match("\x03", "tui.input.copy");
+
+  std::string err;
+  kb.LoadFromJsonString(
+      R"json({
+        "tui.editor.historyPrevious": "ctrl+p",
+        "tui.editor.historyNext": "ctrl+n",
+        "tui.input.copy": ["ctrl+c", "alt+c"]
+      })json",
+      &err);
+  CHECK(err.empty());
+  CHECK(kb.Warnings().empty());
+  CHECK(kb.KeysFor("tui.editor.historyPrevious") ==
+        std::vector<std::string>{"ctrl+p"});
+  CHECK(kb.KeysFor("tui.editor.historyNext") ==
+        std::vector<std::string>{"ctrl+n"});
+  CHECK(kb.KeysFor("tui.input.copy") ==
+        std::vector<std::string>{"ctrl+c", "alt+c"});
+}
