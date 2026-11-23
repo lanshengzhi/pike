@@ -4,16 +4,16 @@ Pike ships three built-in themes (`system`, `dark`, and `light`) and loads custo
 
 - **Upstream spec anchor:** `pi v1.6.0` ([`spec/pi/schemas/theme.schema.json`](../spec/pi/schemas/theme.schema.json))
 - **Subset boundary:** [`spec/pi/parity/theme.parity.json`](../spec/pi/parity/theme.parity.json)
-- **Key handling:** Supported top-level fields and `colors` tokens decode through declarative `ThemeWire` and `ThemeColorsWire`; valid `pi v1.6.0` `deferred` keys (such as `export`) are ignored silently for interoperability; unknown top-level keys or unknown `colors` token names emit warning diagnostics without aborting theme load.
+- **Key handling:** Supported top-level fields, `colors` tokens, and `export` fields decode through declarative `ThemeWire`, `ThemeColorsWire`, and `ThemeExportWire` (`0 deferred` keys in `theme.parity.json`); unknown top-level keys, unknown `export` fields, or unknown `colors` token names emit warning diagnostics without aborting theme load.
 
 ## Color Value Formats
 
-Each value in `vars` or `colors` accepts any of the following `ColorValue` representations:
+Each value in `vars`, `colors`, or `export` accepts any of the following `ColorValue` representations:
 
 - Hex RGB string: `"#RGB"` or `"#RRGGBB"`
 - Perceptual color string: `"okhsl(h s% l%)"` or `"oklch(l c h)"`
 - ANSI 256-color palette index: integer `0`–`255`
-- Variable reference: key name defined in `vars` (resolved recursively up to depth 8)
+- Variable reference: key name defined in `vars` (optionally prefixed with `$`, resolved recursively up to depth 8)
 - Terminal default: empty string `""`
 
 Omitted optional tokens apply their schema fallbacks (`scrollbarTrack` -> `muted`, `scrollbarThumb` -> `text`, `searchMatchBg` -> `selectedBg`, `searchMatchText` -> `text`, `thinkingMax` -> `thinkingXhigh`), and any remaining omitted tokens inherit from the matching built-in `dark` or `light` theme.
@@ -25,8 +25,9 @@ Omitted optional tokens apply their schema fallbacks (`scrollbarTrack` -> `muted
 | `$schema` | `string` | No | Optional JSON Schema editor metadata; accepted without effect. |
 | `name` | `string` | Yes | Theme identifier (must not contain `/`, which is reserved for dual `light/dark` selectors). |
 | `appearance` | `"dark" \| "light"` | No | Target background appearance; defaults to `"dark"` when omitted. |
-| `vars` | `Record<string, ColorValue>` | No | Reusable color variables referenced by name inside `colors` or other `vars`. |
+| `vars` | `Record<string, ColorValue>` | No | Reusable color variables referenced by name inside `colors`, `export`, or other `vars`. |
 | `colors` | `object` | Yes | Semantic color token table decoded via `ThemeColorsWire` (all 56 `pi v1.6.0` tokens below). |
+| `export` | `object` | No | Optional HTML export background colors (`pageBg`, `cardBg`, `infoBg`) decoded via `ThemeExportWire`. |
 
 ## Supported Color Tokens (`colors`)
 
@@ -116,6 +117,12 @@ Omitted optional tokens apply their schema fallbacks (`scrollbarTrack` -> `muted
 | `thinkingMax` | Foreground | `thinkingXhigh` | Thinking level border: `max`. |
 | `bashMode` | Foreground | — | Editor border color in bash mode. |
 
-## Deferred Upstream `pi` Fields
+## Supported HTML Export Colors (`export`)
 
-Optional HTML export overrides (`export` containing `pageBg`, `cardBg`, and `infoBg`) are tracked in [`spec/pi/parity/theme.parity.json`](../spec/pi/parity/theme.parity.json) and silently ignored when present in custom theme files.
+Optional HTML export background overrides (`export`) are resolved like `colors` (including `vars` references and `okhsl`/`oklch`/ANSI-256 conversion to `#rrggbb`) and passed into HTML session export on `/export`. Omitted or empty (`""`) fields fall back to colors derived from `userMessageBg`.
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `pageBg` | `ColorValue` | Derived from `userMessageBg` | HTML export page background color (`--body-bg`). |
+| `cardBg` | `ColorValue` | Derived from `userMessageBg` | HTML export message/container card background color (`--container-bg`). |
+| `infoBg` | `ColorValue` | Derived from `userMessageBg` | HTML export header/info section background color (`--info-bg`). |

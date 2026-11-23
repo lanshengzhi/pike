@@ -140,11 +140,21 @@ enum class SessionExportFormat : std::uint8_t {
   kJsonl,
 };
 
+// Theme-resolved CSS background colors passed from the frontend on `/export`
+// without leaking UI theme types into `pike_session`.
+struct HtmlExportColors {
+  std::string page_bg{};
+  std::string card_bg{};
+  std::string info_bg{};
+  bool operator==(const HtmlExportColors&) const = default;
+};
+
 // Exports the active session to HTML or JSONL (`/export`). Idle-only.
 // Publishes SessionExported on the Read Model stream with the written path.
 struct ExportSession {
   std::string output_path{};
   SessionExportFormat format{SessionExportFormat::kAuto};
+  std::optional<HtmlExportColors> theme_colors{};
 };
 
 // Explicit operator Project Trust update (`/trust`, ADR-0008). Idle-only.

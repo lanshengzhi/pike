@@ -2,17 +2,23 @@
 
 #include <algorithm>
 #include <utility>
+#include <variant>
 
 namespace pike::tui {
 namespace {
 
-bool IsBlank(std::string_view text) {
-  for (const char c : text) {
-    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
-      return false;
-    }
+bool IsAsciiSpace(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+std::string_view TrimAscii(std::string_view text) {
+  while (!text.empty() && IsAsciiSpace(text.front())) {
+    text.remove_prefix(1);
   }
-  return true;
+  while (!text.empty() && IsAsciiSpace(text.back())) {
+    text.remove_suffix(1);
+  }
+  return text;
 }
 
 // Truncates at a UTF-8 code point boundary so a capped entry stays valid.
@@ -30,17 +36,38 @@ std::string TruncateEntry(std::string_view entry) {
 }  // namespace
 
 void InputHistory::Add(std::string_view entry) {
-  if (entry.empty() || IsBlank(entry)) {
+  const std::string_view trimmed = TrimAscii(entry);
+  if (trimmed.empty()) {
     return;
   }
-  std::string value = TruncateEntry(entry);
-  if (!entries_.empty() && entries_.back() == value) {
-    return;
+  std::string value = TruncateEntry(trimmed);
+  if (const auto it = std::find(entries_.begin(), entries_.end(), value);
+      it != entries_.end()) {
+    entries_.erase(it);
   }
-  if (entries_.size() >= kMaxEntries) {
+  while (entries_.size() >= kMaxEntries) {
     entries_.erase(entries_.begin());
   }
   entries_.push_back(std::move(value));
+}
+
+void InputHistory::SeedFromRecords(const pike::session::ReadModelBase& base) {
+  if (!base.lineage.empty()) {
+    for (const pike::session::ReadRecord* rec :
+         pike::session::ActiveLineageRecords(base)) {
+      if (const auto* prompt =
+              std::get_if<pike::session::UserPromptRecord>(&rec->record)) {
+        Add(prompt->text);
+      }
+    }
+    return;
+  }
+  for (const pike::session::ReadRecord& rec : base.records) {
+    if (const auto* prompt =
+            std::get_if<pike::session::UserPromptRecord>(&rec.record)) {
+      Add(prompt->text);
+    }
+  }
 }
 
 void ResetHistoryCursor(HistoryCursor& cursor, const InputHistory& history) {

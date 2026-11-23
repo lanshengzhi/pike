@@ -1,7 +1,7 @@
 {
   "schema": "spec/pi/schemas/theme.schema.json",
   "upstream_ref": "v1.6.0",
-  "wire_struct": "ThemeWire",
+  "supported_keys_symbol": "kSupportedPiThemeKeys",
   "excluded_keys_symbol": "kExcludedPiThemeKeys",
   "deferred_keys_symbol": "kDeferredPiThemeKeys",
   "meta_keys": [
@@ -74,14 +74,20 @@
       "excluded": {},
       "deferred": {}
     },
+    "export": {
+      "wire_struct": "ThemeExportWire",
+      "document_keys": true,
+      "supported": [
+        "cardBg",
+        "infoBg",
+        "pageBg"
+      ],
+      "excluded": {},
+      "deferred": {}
+    },
     "name": {},
     "vars": {}
   },
   "excluded": {},
-  "deferred": {
-    "export": {
-      "issue": "#28",
-      "reason": "Optional HTML export colors (pageBg, cardBg, infoBg) are not yet wired into Pike's HTML session exporter; silently tolerated on theme load for pi interoperability."
-    }
-  }
+  "deferred": {}
 }

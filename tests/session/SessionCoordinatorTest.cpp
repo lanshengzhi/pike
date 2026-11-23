@@ -1846,3 +1846,107 @@ TEST_CASE(
   }
   CHECK(mcp_port.reload_cancels == 2);
 }
+
+TEST_CASE(
+    "SessionCoordinator: HTML export applies theme colors and rejects CSS "
+    "injection payloads") {
+  auto read_text_file = [](const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    REQUIRE(fd >= 0);
+    std::string out;
+    char buf[4096];
+    ssize_t n = 0;
+    while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+      out.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+    return out;
+  };
+
+  pike::test::TempSessionDb db;
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  MockAdapter adapter{MockScript{
+      .turns = {
+          MockTurn{.events = {TextDelta{.text = "hello html"},
+                              StreamFinished{.reason = FinishReason::kStop}}},
+      }}};
+
+  auto opened = SessionCoordinator::Open(
+      loop, adapter, pipeline, {.model = "mock-model"},
+      pike::session::SessionOpenSpec::New("", db.path()));
+  REQUIRE(opened.has_value());
+  SessionCoordinator& coordinator = **opened;
+
+  REQUIRE(
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"hello"})
+          .has_value());
+
+  // 1. Default omitted theme_colors uses default CSS variables.
+  const std::string default_html_path = workspace.Path() + "/default.html";
+  REQUIRE(coordinator
+              .Submit(SessionCommand{pike::session::ExportSession{
+                  .output_path = default_html_path,
+                  .format = pike::session::SessionExportFormat::kHtml}})
+              .has_value());
+  const std::string default_html = read_text_file(default_html_path);
+  CHECK(default_html.find(
+            "--body-bg:#18181e;--container-bg:#22222b;--info-bg:#3c3728;") !=
+        std::string::npos);
+  CHECK(default_html.find("background:var(--body-bg);") != std::string::npos);
+  CHECK(default_html.find("background:var(--container-bg);") !=
+        std::string::npos);
+  CHECK(default_html.find("background:var(--info-bg);") != std::string::npos);
+
+  // 2. Valid explicit colors (hex, rgb, oklch) are emitted verbatim.
+  const std::string themed_html_path = workspace.Path() + "/themed.html";
+  REQUIRE(coordinator
+              .Submit(SessionCommand{pike::session::ExportSession{
+                  .output_path = themed_html_path,
+                  .format = pike::session::SessionExportFormat::kHtml,
+                  .theme_colors =
+                      pike::session::HtmlExportColors{
+                          .page_bg = "#2e3440",
+                          .card_bg = "rgb(59, 66, 82)",
+                          .info_bg = "oklch(0.3 0.04 250)"},
+              }})
+              .has_value());
+  const std::string themed_html = read_text_file(themed_html_path);
+  CHECK(themed_html.find("--body-bg:#2e3440;--container-bg:rgb(59, 66, 82);"
+                         "--info-bg:oklch(0.3 0.04 250);") !=
+        std::string::npos);
+
+  // 3. CSS injection payloads are strictly rejected and fall back to defaults.
+  for (const std::string_view evil : {
+           std::string_view{
+               "#fff; } body { background: url(https://evil.test) }"},
+           std::string_view{"#111\n}</style><script>alert(1)</script>"},
+           std::string_view{"url(javascript:alert(1))"},
+           std::string_view{"var(--x)"},
+           std::string_view{"expression(1)"},
+           std::string_view{"red\" onclick=\"x"},
+       }) {
+    const std::string evil_html_path = workspace.Path() + "/evil.html";
+    REQUIRE(coordinator
+                .Submit(SessionCommand{pike::session::ExportSession{
+                    .output_path = evil_html_path,
+                    .format = pike::session::SessionExportFormat::kHtml,
+                    .theme_colors =
+                        pike::session::HtmlExportColors{
+                            .page_bg = std::string{evil},
+                            .card_bg = std::string{evil},
+                            .info_bg = std::string{evil}},
+                }})
+                .has_value());
+    const std::string evil_html = read_text_file(evil_html_path);
+    CHECK(evil_html.find(
+              "--body-bg:#18181e;--container-bg:#22222b;--info-bg:#3c3728;") !=
+          std::string::npos);
+    CHECK(evil_html.find("evil.test") == std::string::npos);
+    CHECK(evil_html.find("<script>alert(1)") == std::string::npos);
+    CHECK(evil_html.find("expression(1)") == std::string::npos);
+    CHECK(evil_html.find("onclick=") == std::string::npos);
+  }
+}

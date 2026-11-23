@@ -24,10 +24,9 @@ TEST_CASE("InputHistory: blank and repeated prompts are not recorded") {
   history.Add("first");
   history.Add("  second  ");
   history.Add("first");
-  REQUIRE(history.size() == 3);
-  CHECK(history.at(0) == "first");
-  CHECK(history.at(1) == "  second  ");
-  CHECK(history.at(2) == "first");
+  REQUIRE(history.size() == 2);
+  CHECK(history.at(0) == "second");
+  CHECK(history.at(1) == "first");
 }
 
 TEST_CASE("InputHistory: the oldest entry is dropped past the cap") {
@@ -37,6 +36,13 @@ TEST_CASE("InputHistory: the oldest entry is dropped past the cap") {
   }
   REQUIRE(history.size() == InputHistory::kMaxEntries);
   CHECK(history.at(0) == "entry-2");
+
+  // Re-adding an existing entry at capacity moves it to newest without
+  // evicting another entry.
+  history.Add("entry-2");
+  REQUIRE(history.size() == InputHistory::kMaxEntries);
+  CHECK(history.at(0) == "entry-3");
+  CHECK(history.at(InputHistory::kMaxEntries - 1) == "entry-2");
 }
 
 TEST_CASE("InputHistory: a cursor walks from the draft into history and back") {
@@ -90,4 +96,66 @@ TEST_CASE("InputHistory: reset after submit starts from the fresh draft slot") {
   const auto recalled = HistoryPrevious(history, cursor, "");
   REQUIRE(recalled.has_value());
   CHECK(*recalled == "two");
+}
+
+TEST_CASE(
+    "InputHistory: SeedFromRecords extracts active lineage prompts and "
+    "deduplicates") {
+  pike::session::ReadModelBase base;
+  base.records = {
+      pike::session::ReadRecord{
+          .id = "u1",
+          .parent_id = "",
+          .record = pike::session::UserPromptRecord{.text = "alpha"},
+      },
+      pike::session::ReadRecord{
+          .id = "a1",
+          .parent_id = "u1",
+          .record = pike::session::AssistantTurnRecord{.text = "reply-1"},
+      },
+      pike::session::ReadRecord{
+          .id = "u-abandoned",
+          .parent_id = "a1",
+          .record = pike::session::UserPromptRecord{.text = "off-branch"},
+      },
+      pike::session::ReadRecord{
+          .id = "u2",
+          .parent_id = "a1",
+          .record = pike::session::UserPromptRecord{.text = "   "},
+      },
+      pike::session::ReadRecord{
+          .id = "u3",
+          .parent_id = "u2",
+          .record = pike::session::UserPromptRecord{.text = "  beta  "},
+      },
+  };
+  base.lineage = {"u1", "a1", "u2", "u3"};
+
+  InputHistory history;
+  history.Add("local-before");
+  history.Add("alpha");
+  history.SeedFromRecords(base);
+
+  // Active lineage order: "local-before" kept, "alpha" moved after local-before
+  // then "beta" added newest; off-branch and blank entries skipped.
+  REQUIRE(history.size() == 3);
+  CHECK(history.at(0) == "local-before");
+  CHECK(history.at(1) == "alpha");
+  CHECK(history.at(2) == "beta");
+
+  // Re-seeding moves replayed prompts without duplicating.
+  history.SeedFromRecords(base);
+  REQUIRE(history.size() == 3);
+  CHECK(history.at(0) == "local-before");
+  CHECK(history.at(1) == "alpha");
+  CHECK(history.at(2) == "beta");
+
+  // Fallback when lineage is empty walks base.records chronologically.
+  InputHistory fallback_history;
+  base.lineage.clear();
+  fallback_history.SeedFromRecords(base);
+  REQUIRE(fallback_history.size() == 3);
+  CHECK(fallback_history.at(0) == "alpha");
+  CHECK(fallback_history.at(1) == "off-branch");
+  CHECK(fallback_history.at(2) == "beta");
 }

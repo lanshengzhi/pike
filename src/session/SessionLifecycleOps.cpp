@@ -3,6 +3,7 @@
 #include "ConversationHistory.hpp"
 #include "GeneratedId.hpp"
 #include "JournalWriter.hpp"
+#include "SessionHtmlExport.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/Thinking.hpp"
 
@@ -369,7 +370,8 @@ Result<void> SessionCoordinator::Impl::SubmitExportSession(
       std::string written,
       ExportSessionToHtml(history.header(), history.entries(),
                           history.active_cursor(), config.system_prompt,
-                          export_cwd, command.output_path));
+                          export_cwd, command.output_path,
+                          command.theme_colors));
   Publish(SessionExported{.format = "html", .output_path = written});
   return Ok();
 }
