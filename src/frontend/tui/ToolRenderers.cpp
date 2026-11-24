@@ -153,7 +153,6 @@ constexpr std::size_t kBashPreviewLines = 20;
 constexpr std::size_t kGrepPreviewLines = 15;
 constexpr std::size_t kFindPreviewLines = 15;
 constexpr std::size_t kLsPreviewLines = 15;
-constexpr std::size_t kCodemodePreviewLines = 10;
 constexpr std::size_t kToolSearchPreviewLines = 10;
 constexpr std::size_t kFallbackPreviewLines = 10;
 constexpr int kCollapsedArgsMaxChars = 100;
@@ -710,6 +709,62 @@ struct ParsedDiff {
   std::vector<ParsedDiffLine> lines{};
 };
 
+void AppendUnifiedDiffLine(const std::string& line, std::size_t& old_line,
+                           std::size_t& new_line, std::size_t& old_rem,
+                           std::size_t& new_rem, ParsedDiff& parsed) {
+  const char prefix = line[0];
+  const std::string body = ReplaceTabs(std::string_view{line}.substr(1));
+  if (prefix == ' ') {
+    const std::size_t ln = new_line > 0 ? new_line : old_line;
+    parsed.lines.push_back(ParsedDiffLine{
+        .kind = ParsedDiffLine::Kind::kContext,
+        .line_num = ln,
+        .content = body,
+    });
+    if (old_line > 0) ++old_line;
+    if (new_line > 0) ++new_line;
+    if (old_rem > 0) --old_rem;
+    if (new_rem > 0) --new_rem;
+    return;
+  }
+  if (prefix == '-') {
+    const std::size_t ln = old_line > 0 ? old_line : new_line;
+    if (!parsed.first_changed_line.has_value()) {
+      const std::size_t change_ln = new_line > 0 ? new_line : old_line;
+      if (change_ln > 0) {
+        parsed.first_changed_line = change_ln;
+      }
+    }
+    parsed.lines.push_back(ParsedDiffLine{
+        .kind = ParsedDiffLine::Kind::kRemoved,
+        .line_num = ln,
+        .content = body,
+    });
+    if (old_line > 0) ++old_line;
+    if (old_rem > 0) --old_rem;
+    return;
+  }
+  if (prefix == '+') {
+    const std::size_t ln = new_line > 0 ? new_line : old_line;
+    if (!parsed.first_changed_line.has_value() && ln > 0) {
+      parsed.first_changed_line = ln;
+    }
+    parsed.lines.push_back(ParsedDiffLine{
+        .kind = ParsedDiffLine::Kind::kAdded,
+        .line_num = ln,
+        .content = body,
+    });
+    if (new_line > 0) ++new_line;
+    if (new_rem > 0) --new_rem;
+    return;
+  }
+  parsed.lines.push_back(ParsedDiffLine{
+      .kind = ParsedDiffLine::Kind::kMeta,
+      .line_num = 0,
+      .content = ReplaceTabs(line),
+  });
+}
+
 ParsedDiff ParseUnifiedDiff(const std::vector<std::string>& raw_lines) {
   ParsedDiff parsed;
   parsed.structured = true;
@@ -754,55 +809,8 @@ ParsedDiff ParseUnifiedDiff(const std::vector<std::string>& raw_lines) {
       });
       continue;
     }
-    if (line.empty()) {
-      continue;
-    }
-    const char prefix = line[0];
-    const std::string body = ReplaceTabs(std::string_view{line}.substr(1));
-    if (prefix == ' ') {
-      const std::size_t ln = new_line > 0 ? new_line : old_line;
-      parsed.lines.push_back(ParsedDiffLine{
-          .kind = ParsedDiffLine::Kind::kContext,
-          .line_num = ln,
-          .content = body,
-      });
-      if (old_line > 0) ++old_line;
-      if (new_line > 0) ++new_line;
-      if (old_rem > 0) --old_rem;
-      if (new_rem > 0) --new_rem;
-    } else if (prefix == '-') {
-      const std::size_t ln = old_line > 0 ? old_line : new_line;
-      if (!parsed.first_changed_line.has_value()) {
-        const std::size_t change_ln = new_line > 0 ? new_line : old_line;
-        if (change_ln > 0) {
-          parsed.first_changed_line = change_ln;
-        }
-      }
-      parsed.lines.push_back(ParsedDiffLine{
-          .kind = ParsedDiffLine::Kind::kRemoved,
-          .line_num = ln,
-          .content = body,
-      });
-      if (old_line > 0) ++old_line;
-      if (old_rem > 0) --old_rem;
-    } else if (prefix == '+') {
-      const std::size_t ln = new_line > 0 ? new_line : old_line;
-      if (!parsed.first_changed_line.has_value() && ln > 0) {
-        parsed.first_changed_line = ln;
-      }
-      parsed.lines.push_back(ParsedDiffLine{
-          .kind = ParsedDiffLine::Kind::kAdded,
-          .line_num = ln,
-          .content = body,
-      });
-      if (new_line > 0) ++new_line;
-      if (new_rem > 0) --new_rem;
-    } else {
-      parsed.lines.push_back(ParsedDiffLine{
-          .kind = ParsedDiffLine::Kind::kMeta,
-          .line_num = 0,
-          .content = ReplaceTabs(line),
-      });
+    if (!line.empty()) {
+      AppendUnifiedDiffLine(line, old_line, new_line, old_rem, new_rem, parsed);
     }
   }
   return parsed;
@@ -1334,54 +1342,6 @@ std::vector<std::string> RenderLsCard(const ToolCardInput& input,
   return out;
 }
 
-std::vector<std::string> RenderCodemodeCard(
-    const ToolCardInput& input, const std::optional<JsonObject>& args,
-    const CardRenderCtx& ctx) {
-  std::optional<std::string> code =
-      args.has_value() ? GetStringArg(*args, "code") : std::nullopt;
-  // Pike's codemode tool accepts either `{"code": "..."}` JSON or raw JS text
-  // directly (including JS blocks starting with `{`).
-  if (!code.has_value() && !args.has_value()) {
-    const std::string_view raw = TrimAscii(input.arguments_json);
-    if (!raw.empty() && raw != "{}") {
-      code = std::string{raw};
-    }
-  }
-
-  std::string header =
-      ctx.theme.Fg(ThemeToken::kToolTitle, ctx.theme.Bold("codemode"));
-  std::vector<std::string> code_lines;
-  if (code.has_value() && !code->empty()) {
-    code_lines = PrepareOutputLines(*code);
-    if (!ctx.expanded && !code_lines.empty()) {
-      std::string first_non_empty;
-      for (const std::string& l : code_lines) {
-        const std::string_view trimmed = TrimAscii(l);
-        if (!trimmed.empty()) {
-          first_non_empty = std::string{trimmed};
-          break;
-        }
-      }
-      if (!first_non_empty.empty()) {
-        std::string preview = TruncateToWidth(first_non_empty, 80);
-        if (code_lines.size() > 1) {
-          preview += " (+" + std::to_string(code_lines.size() - 1) + " lines)";
-        }
-        header += " " + ctx.theme.Fg(ThemeToken::kMuted, preview);
-      }
-    }
-  }
-
-  std::vector<std::string> out;
-  AppendWrapped(out, header, ctx.content_w);
-  if (ctx.expanded && !code_lines.empty()) {
-    out.emplace_back();
-    AppendWrappedLines(out, code_lines, ThemeToken::kMuted, ctx);
-  }
-  AppendResultBody(out, input, kCodemodePreviewLines, ctx);
-  return out;
-}
-
 std::vector<std::string> RenderToolSearchCard(
     const ToolCardInput& input, const std::optional<JsonObject>& args,
     const CardRenderCtx& ctx) {
@@ -1525,8 +1485,6 @@ std::vector<std::string> RenderToolExecutionCard(
     content_lines = RenderFindCard(input, args, ctx);
   } else if (input.tool_name == "ls") {
     content_lines = RenderLsCard(input, args, ctx);
-  } else if (input.tool_name == "codemode") {
-    content_lines = RenderCodemodeCard(input, args, ctx);
   } else if (input.tool_name == "tool_search") {
     content_lines = RenderToolSearchCard(input, args, ctx);
   } else {

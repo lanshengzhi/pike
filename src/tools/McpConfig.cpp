@@ -79,7 +79,6 @@ struct McpServerEntryWire {
 
 struct McpConfigFileWire {
   std::optional<std::string> schema{};
-  std::optional<bool> autoEnableCodemode{};
   std::optional<glz::ordered_map<std::string, McpServerEntryWire>> mcpServers{};
 };
 
@@ -98,8 +97,7 @@ template <>
 struct glz::meta<pike::tools::mcp_config_wire::McpConfigFileWire> {
   using T = pike::tools::mcp_config_wire::McpConfigFileWire;
   static constexpr auto value =  // NOLINT(readability-identifier-naming)
-      glz::object("$schema", &T::schema, "autoEnableCodemode",
-                  &T::autoEnableCodemode, "mcpServers", &T::mcpServers);
+      glz::object("$schema", &T::schema, "mcpServers", &T::mcpServers);
 };
 
 namespace pike::tools {
@@ -507,7 +505,6 @@ struct ParsedPolicyOverride {
 
 struct ParsedFileResult {
   McpConfig config{};
-  std::optional<bool> explicit_auto_enable_codemode{};
   std::vector<ParsedPolicyOverride> overrides{};
 };
 
@@ -781,7 +778,7 @@ Status DecodeSingleServerEntry(const std::string& name,
   McpServerDefinition def;
   def.transport = transport;
   def.enabled = policy.enabled.value_or(true);
-  def.exposure = policy.exposure.value_or(ToolExposure::kCodemode);
+  def.exposure = policy.exposure.value_or(ToolExposure::kDeferred);
   if (policy.tool_exposure.has_value()) {
     def.tool_exposure = std::move(*policy.tool_exposure);
   }
@@ -821,10 +818,6 @@ Result<ParsedFileResult> ParseSingleMcpFile(const std::string& path,
   PIKE_ASSIGN_OR_RETURN(const mcp_config_wire::McpConfigFileWire wire,
                         DecodeMcpConfigWire(content, path));
 
-  if (wire.autoEnableCodemode.has_value()) {
-    result.config.auto_enable_codemode = *wire.autoEnableCodemode;
-    result.explicit_auto_enable_codemode = wire.autoEnableCodemode;
-  }
   if (!wire.mcpServers.has_value()) {
     return result;
   }
@@ -888,10 +881,6 @@ Status MergeProjectMcpConfig(McpConfig& merged,
   }
   if (merged.source_path.empty()) {
     merged.source_path = project_parsed.config.source_path;
-  }
-  if (const auto auto_cm = project_parsed.explicit_auto_enable_codemode;
-      auto_cm.has_value()) {
-    merged.auto_enable_codemode = *auto_cm;
   }
   for (McpServerDefinition& server : project_parsed.config.servers) {
     auto it = std::find_if(merged.servers.begin(), merged.servers.end(),
@@ -1045,9 +1034,6 @@ Result<mcp_config_wire::McpServerEntryWire> BuildHttpServerWire(
 }  // namespace
 
 Result<ToolExposure> ParseToolExposure(std::string_view text) {
-  if (text == "codemode" || text == "codemode-deferred") {
-    return ToolExposure::kCodemode;
-  }
   if (text == "deferred") {
     return ToolExposure::kDeferred;
   }
@@ -1059,15 +1045,13 @@ Result<ToolExposure> ParseToolExposure(std::string_view text) {
   }
   return Fail(ErrorCode::kInvalidArgument,
               "invalid MCP exposure '" + std::string{text} +
-                  "' (expected codemode, deferred, direct, or hidden)");
+                  "' (expected deferred, direct, or hidden)");
 }
 
 std::string_view ToolExposureToString(ToolExposure exposure) noexcept {
   switch (exposure) {
     case ToolExposure::kDirect:
       return "direct";
-    case ToolExposure::kCodemode:
-      return "codemode";
     case ToolExposure::kDeferred:
       return "deferred";
     case ToolExposure::kHidden:
@@ -1075,7 +1059,7 @@ std::string_view ToolExposureToString(ToolExposure exposure) noexcept {
     case ToolExposure::kModelOnly:
       return "direct";
   }
-  return "codemode";
+  return "deferred";
 }
 
 std::string ExpandMcpEnvVars(std::string_view text) {
@@ -1141,11 +1125,11 @@ Result<McpConfig> LoadMcpConfig(const LoadMcpConfigOptions& options) {
   }
 
   McpConfig merged;
-  const auto agent_dir = pike::config::ResolveAgentDir(options.agent_dir);
-  if (agent_dir.has_value()) {
+  const auto config_dir = pike::config::ResolveConfigDir(options.config_dir);
+  if (config_dir.has_value()) {
     PIKE_ASSIGN_OR_RETURN(
         ParsedFileResult user_parsed,
-        ParseSingleMcpFile(pike::config::UserMcpConfigPath(*agent_dir),
+        ParseSingleMcpFile(pike::config::UserMcpConfigPath(*config_dir),
                            LookupMode::kImplicit, McpConfigScope::kUser,
                            false));
     merged = std::move(user_parsed.config);
@@ -1182,7 +1166,7 @@ Status AddMcpServerConfig(const std::string& path,
   if (!server.enabled) {
     entry.enabled = false;
   }
-  if (server.exposure != ToolExposure::kCodemode) {
+  if (server.exposure != ToolExposure::kDeferred) {
     entry.exposure = std::string{ToolExposureToString(server.exposure)};
   }
   if (!server.tool_exposure.empty()) {
@@ -1241,7 +1225,7 @@ Status UpdateMcpServerConfig(const std::string& path,
     }
   }
   if (exposure.has_value()) {
-    if (*exposure == ToolExposure::kCodemode && !keep_defaults) {
+    if (*exposure == ToolExposure::kDeferred && !keep_defaults) {
       entry.exposure.reset();
     } else {
       entry.exposure = std::string{ToolExposureToString(*exposure)};

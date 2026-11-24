@@ -4,7 +4,6 @@
 #include "JournalCodec.hpp"
 #include "JournalInternal.hpp"
 #include "pike/config/AgentPaths.hpp"
-#include "pike/config/Settings.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -179,9 +178,7 @@ std::vector<SessionSummary> ScanSessionDirectory(const std::string& dir,
 
 // ---- SessionDirectory public API -----------------------------------------
 
-Result<std::string> DefaultAgentDir() {
-  return pike::config::DefaultAgentDir();
-}
+Result<std::string> DefaultDataDir() { return pike::config::DefaultDataDir(); }
 
 std::string EncodeSessionCwd(std::string_view cwd) {
   std::string normalized;
@@ -208,18 +205,18 @@ std::string EncodeSessionCwd(std::string_view cwd) {
   return encoded;
 }
 
-Result<std::string> DefaultSessionsRootDir(std::string_view agent_dir) {
+Result<std::string> DefaultSessionsRootDir(std::string_view data_dir) {
   std::string base;
-  if (!agent_dir.empty()) {
-    base = detail::NormalizePath(agent_dir);
+  if (!data_dir.empty()) {
+    base = detail::NormalizePath(data_dir);
   } else {
-    PIKE_ASSIGN_OR_RETURN(base, DefaultAgentDir());
+    PIKE_ASSIGN_OR_RETURN(base, DefaultDataDir());
   }
   return (std::filesystem::path{base} / "sessions").string();
 }
 
 Result<std::string> DefaultSessionDirForCwd(std::string_view cwd,
-                                            std::string_view agent_dir) {
+                                            std::string_view data_dir) {
   const std::string resolved_cwd = cwd.empty()
                                        ? detail::CurrentWorkingDirectory()
                                        : detail::NormalizePath(cwd);
@@ -228,7 +225,7 @@ Result<std::string> DefaultSessionDirForCwd(std::string_view cwd,
                 "cannot resolve current working directory");
   }
   PIKE_ASSIGN_OR_RETURN(std::string sessions_root,
-                        DefaultSessionsRootDir(agent_dir));
+                        DefaultSessionsRootDir(data_dir));
   return (std::filesystem::path{sessions_root} / EncodeSessionCwd(resolved_cwd))
       .string();
 }
@@ -242,17 +239,6 @@ Result<std::string> ResolveSessionDir(std::string_view explicit_session_dir,
   if (const char* env = std::getenv("PIKE_SESSION_DIR");
       env != nullptr && env[0] != '\0') {
     return detail::NormalizePath(pike::config::ExpandTilde(env));
-  }
-  if (const auto agent_dir = pike::config::DefaultAgentDir();
-      agent_dir.has_value()) {
-    const std::string resolved_cwd = cwd.empty()
-                                         ? detail::CurrentWorkingDirectory()
-                                         : detail::NormalizePath(cwd);
-    if (const auto pre_dir =
-            pike::config::ReadPreTrustSessionDir(resolved_cwd, *agent_dir);
-        pre_dir.has_value() && !pre_dir->empty()) {
-      return detail::NormalizePath(*pre_dir);
-    }
   }
   return DefaultSessionDirForCwd(cwd);
 }

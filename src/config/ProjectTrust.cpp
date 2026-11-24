@@ -27,8 +27,8 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::string_view kTrustRequiringProjectConfigResources[] = {
-    "settings.json", "mcp.json",  "skills",           "prompts",
-    "themes",        "SYSTEM.md", "APPEND_SYSTEM.md",
+    "config.json", "mcp.json",  "skills",           "prompts",
+    "themes",      "SYSTEM.md", "APPEND_SYSTEM.md",
 };
 
 std::string NormalizeCwd(std::string_view cwd) {
@@ -330,9 +330,9 @@ std::vector<ProjectTrustOption> GetProjectTrustOptions(
   return options;
 }
 
-ProjectTrustStore::ProjectTrustStore(std::string_view agent_dir)
-    : trust_path_(agent_dir.empty() ? std::string{}
-                                    : TrustStorePath(agent_dir)) {}
+ProjectTrustStore::ProjectTrustStore(std::string_view config_dir)
+    : trust_path_(config_dir.empty() ? std::string{}
+                                     : TrustStorePath(config_dir)) {}
 
 pike::Result<std::optional<ProjectTrustEntry>> ProjectTrustStore::GetEntry(
     std::string_view cwd) const {
@@ -369,8 +369,10 @@ pike::Status ProjectTrustStore::Set(std::string_view cwd,
 pike::Status ProjectTrustStore::SetMany(
     const std::vector<ProjectTrustUpdate>& updates) const {
   if (trust_path_.empty()) {
-    return pike::Fail(pike::ErrorCode::kNotFound,
-                      "cannot write trust.json: set PIKE_AGENT_DIR or HOME");
+    return pike::Fail(
+        pike::ErrorCode::kNotFound,
+        "cannot write trust.json: set PIKE_CONFIG_DIR, XDG_CONFIG_HOME, or "
+        "HOME");
   }
   PIKE_ASSIGN_OR_RETURN(
       const auto lock, TrustFileLock::Acquire(trust_path_, /*exclusive=*/true));
@@ -393,7 +395,7 @@ ResolvedProjectTrust ResolveProjectTrust(
   result.has_trust_requiring_resources =
       HasTrustRequiringProjectResources(options.cwd);
 
-  const ProjectTrustStore store{options.agent_dir};
+  const ProjectTrustStore store{options.config_dir};
   auto entry_res = store.GetEntry(options.cwd);
   if (!entry_res.has_value()) {
     result.diagnostics.push_back(ResourceDiagnostic{

@@ -487,27 +487,6 @@ std::vector<ToolSearchMatch> RankToolSearch(
   return out;
 }
 
-std::string ToCodemodeIdentifier(std::string_view name) {
-  std::string out;
-  out.reserve(name.size() + 1);
-  for (const char ch : name) {
-    const auto c = static_cast<unsigned char>(ch);
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-        (c >= '0' && c <= '9') || c == '_' || c == '$') {
-      out.push_back(ch);
-    } else {
-      out.push_back('_');
-    }
-  }
-  if (out.empty()) {
-    return "_";
-  }
-  if (out[0] >= '0' && out[0] <= '9') {
-    out.insert(out.begin(), '_');
-  }
-  return out;
-}
-
 bool MatchesToolPattern(std::string_view pattern,
                         std::string_view name) noexcept {
   // Simple glob matching where '*' matches any 0+ characters.

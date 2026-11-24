@@ -1,0 +1,247 @@
+#include "pike/support/OffloadPool.hpp"
+
+#include <cerrno>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace pike {
+
+struct OffloadPool::Impl {
+  struct PendingJob {
+    std::shared_ptr<detail::OffloadJobTicket> ticket{};
+    std::move_only_function<void()> compute{};
+    std::move_only_function<void()> complete_on_loop{};
+  };
+
+  EventLoop& loop;
+  int event_fd{-1};
+  bool inline_mode{false};
+
+  std::mutex mutex{};
+  std::condition_variable cv{};
+  bool stopping{false};
+  std::deque<PendingJob> pending{};
+  std::vector<std::move_only_function<void()>> completed{};
+  std::vector<std::thread> workers{};
+
+  // Accessed exclusively on the EventLoop thread when `inline_mode` is true.
+  std::deque<PendingJob> inline_pending{};
+
+  explicit Impl(EventLoop& loop_ref, int efd, bool is_inline) noexcept
+      : loop(loop_ref), event_fd(efd), inline_mode(is_inline) {}
+
+  ~Impl() { Shutdown(); }
+
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+  Impl(Impl&&) = delete;
+  Impl& operator=(Impl&&) = delete;
+
+  void SignalEventFd() const noexcept {
+    if (event_fd < 0) {
+      return;
+    }
+    const std::uint64_t one = 1;
+    while (::write(event_fd, &one, sizeof(one)) < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+  }
+
+  void DrainEventFd() const noexcept {
+    if (event_fd < 0) {
+      return;
+    }
+    std::uint64_t counter = 0;
+    while (::read(event_fd, &counter, sizeof(counter)) ==
+           static_cast<ssize_t>(sizeof(counter))) {
+    }
+  }
+
+  void WorkerLoop() {
+    while (true) {
+      PendingJob job;
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [this]() { return stopping || !pending.empty(); });
+        if (stopping && pending.empty()) {
+          return;
+        }
+        job = std::move(pending.front());
+        pending.pop_front();
+      }
+
+      if (!job.ticket ||
+          !job.ticket->abandoned.load(std::memory_order_acquire)) {
+        if (job.compute) {
+          job.compute();
+        }
+      }
+
+      bool should_signal = false;
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!stopping && job.complete_on_loop &&
+            (!job.ticket ||
+             !job.ticket->abandoned.load(std::memory_order_acquire))) {
+          completed.push_back(std::move(job.complete_on_loop));
+          should_signal = true;
+        }
+      }
+      if (should_signal) {
+        SignalEventFd();
+      }
+    }
+  }
+
+  void OnEventFdReady() {
+    DrainEventFd();
+
+    if (inline_mode) {
+      std::deque<PendingJob> batch;
+      batch.swap(inline_pending);
+      for (PendingJob& job : batch) {
+        if (job.ticket &&
+            job.ticket->abandoned.load(std::memory_order_acquire)) {
+          continue;
+        }
+        if (job.compute) {
+          job.compute();
+        }
+        if (job.complete_on_loop &&
+            (!job.ticket ||
+             !job.ticket->abandoned.load(std::memory_order_acquire))) {
+          job.complete_on_loop();
+        }
+      }
+      return;
+    }
+
+    std::vector<std::move_only_function<void()>> batch;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      batch.swap(completed);
+    }
+    for (auto& done : batch) {
+      if (done) {
+        done();
+      }
+    }
+  }
+
+  void Shutdown() noexcept {
+    if (event_fd >= 0) {
+      (void)loop.RemoveFd(event_fd);
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      stopping = true;
+      pending.clear();
+    }
+    cv.notify_all();
+    for (std::thread& worker : workers) {
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+    workers.clear();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      completed.clear();
+    }
+    inline_pending.clear();
+    if (event_fd >= 0) {
+      (void)::close(event_fd);
+      event_fd = -1;
+    }
+  }
+};
+
+OffloadPool::OffloadPool(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+OffloadPool::~OffloadPool() = default;
+
+Result<std::unique_ptr<OffloadPool>> OffloadPool::Create(
+    EventLoop& loop, std::size_t num_threads) {
+  const int efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (efd < 0) {
+    return Fail(ErrorCode::kIoError,
+                std::string{"eventfd failed: "} + std::strerror(errno))
+        .WithSysOrHttpCode(errno);
+  }
+
+  const bool is_inline = (num_threads == 0);
+  auto impl = std::make_unique<Impl>(loop, efd, is_inline);
+  Impl* raw_impl = impl.get();
+
+  const Status reg = loop.RegisterFd(
+      efd, EPOLLIN, [raw_impl](std::uint32_t) { raw_impl->OnEventFdReady(); });
+  if (!reg.has_value()) {
+    (void)::close(efd);
+    impl->event_fd = -1;
+    return std::unexpected(reg.error());
+  }
+
+  if (!is_inline) {
+    impl->workers.reserve(num_threads);
+    for (std::size_t i = 0; i < num_threads; ++i) {
+      impl->workers.emplace_back([raw_impl]() { raw_impl->WorkerLoop(); });
+    }
+  }
+
+  return std::unique_ptr<OffloadPool>{new OffloadPool{std::move(impl)}};
+}
+
+Result<std::unique_ptr<OffloadPool>> OffloadPool::CreateInline(
+    EventLoop& loop) {
+  return Create(loop, 0);
+}
+
+bool OffloadPool::IsInline() const noexcept { return impl_->inline_mode; }
+
+std::size_t OffloadPool::ThreadCount() const noexcept {
+  return impl_->workers.size();
+}
+
+EventLoop& OffloadPool::Loop() const noexcept { return impl_->loop; }
+
+void OffloadPool::SubmitJob(std::shared_ptr<detail::OffloadJobTicket> ticket,
+                            std::move_only_function<void()> compute,
+                            std::move_only_function<void()> complete_on_loop) {
+  if (impl_->inline_mode) {
+    impl_->inline_pending.push_back(Impl::PendingJob{
+        .ticket = std::move(ticket),
+        .compute = std::move(compute),
+        .complete_on_loop = std::move(complete_on_loop),
+    });
+    impl_->SignalEventFd();
+    return;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->stopping) {
+      return;
+    }
+    impl_->pending.push_back(Impl::PendingJob{
+        .ticket = std::move(ticket),
+        .compute = std::move(compute),
+        .complete_on_loop = std::move(complete_on_loop),
+    });
+  }
+  impl_->cv.notify_one();
+}
+
+}  // namespace pike

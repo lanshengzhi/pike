@@ -383,13 +383,13 @@ void AppendDiagnosticsSection(
 
 bool ShouldShowStartupHeader(const pike::config::Settings& settings,
                              bool verbose) noexcept {
-  return verbose || settings.quiet_startup != "true";
+  return verbose || settings.tui.quiet_startup != "true";
 }
 
 bool ShouldShowStartupDetails(const pike::config::Settings& settings,
                               bool verbose) noexcept {
-  return verbose || (settings.quiet_startup != "true" &&
-                     settings.quiet_startup != "header");
+  return verbose || (settings.tui.quiet_startup != "true" &&
+                     settings.tui.quiet_startup != "header");
 }
 
 bool IsStartupHeaderExpanded(bool verbose, bool expand_tools) noexcept {

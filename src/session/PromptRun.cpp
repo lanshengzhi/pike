@@ -920,19 +920,6 @@ struct SessionCoordinator::Impl::PromptRun
                 self->Finish(std::unexpected(st.error()));
                 return;
               }
-              if (outcome.codemode_store_delta_json.has_value() &&
-                  !outcome.codemode_store_delta_json->empty()) {
-                CustomEntryRecord store_entry{
-                    .custom_type = "codemode-store",
-                    .data_json = *outcome.codemode_store_delta_json,
-                };
-                if (const pike::Status st =
-                        self->Commit(std::move(store_entry));
-                    !st.has_value()) {
-                  self->Finish(std::unexpected(st.error()));
-                  return;
-                }
-              }
             }
             std::vector<pike::ai::ToolSchema> added_tools =
                 self->host.TakePendingToolsAdded();

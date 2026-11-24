@@ -23,8 +23,6 @@ namespace {
 int ExposureRank(ToolExposure exposure) noexcept {
   switch (exposure) {
     case ToolExposure::kDirect:
-      return 3;
-    case ToolExposure::kCodemode:
       return 2;
     case ToolExposure::kDeferred:
       return 1;
@@ -71,7 +69,6 @@ struct McpHost::Impl {
   std::unique_ptr<pike::HttpClient> owned_http{};
   pike::HttpClient* shared_http{nullptr};
   OAuthPromptCallback on_oauth{};
-  bool auto_enable_codemode{true};
   std::vector<ServerEntry> entries{};
   ToolPipeline* pipeline{nullptr};
   std::vector<std::string> resource_tools{};
@@ -179,7 +176,6 @@ struct McpHost::Impl {
       return;
     }
 
-    bool has_codemode = false;
     bool has_deferred = false;
     std::vector<McpToolSource*> resource_sources;
     ToolExposure widest_resource_exposure = ToolExposure::kHidden;
@@ -200,9 +196,7 @@ struct McpHost::Impl {
       for (const McpToolDescriptor& tool : entry.client->Tools()) {
         const ToolExposure eff = ResolveMcpToolExposure(
             entry.def.exposure, entry.def.tool_exposure, tool.name);
-        if (eff == ToolExposure::kCodemode) {
-          has_codemode = true;
-        } else if (eff == ToolExposure::kDeferred) {
+        if (eff == ToolExposure::kDeferred) {
           has_deferred = true;
         }
       }
@@ -214,16 +208,13 @@ struct McpHost::Impl {
           *pipeline, std::move(resource_sources), widest_resource_exposure);
       if (reg.has_value()) {
         resource_tools = std::move(*reg);
-        if (widest_resource_exposure == ToolExposure::kCodemode) {
-          has_codemode = true;
-        } else if (widest_resource_exposure == ToolExposure::kDeferred) {
+        if (widest_resource_exposure == ToolExposure::kDeferred) {
           has_deferred = true;
         }
       }
     }
 
-    pipeline->ApplyMcpAutoActivation(has_codemode, has_deferred,
-                                     auto_enable_codemode);
+    pipeline->ApplyMcpAutoActivation(has_deferred);
   }
 
   void Stop() noexcept {
@@ -270,7 +261,6 @@ struct McpHost::Impl {
       impl->pipeline = &pipeline_ref;
       impl->shared_http = options.shared_http;
       impl->on_oauth = std::move(options.on_oauth);
-      impl->auto_enable_codemode = config.auto_enable_codemode;
     }
 
     void Finish(Result<McpHost> result) {

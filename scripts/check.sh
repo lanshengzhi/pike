@@ -46,12 +46,10 @@ if [[ "${run_lint}" == "1" ]]; then
   if has_changed_paths "scripts"; then
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_variant_visitors.py"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_architecture_rules.py"
-    run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_pi_parity.py"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_check_sh.py"
   fi
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_variant_visitors.py"
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_architecture_rules.py"
-  run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_pi_parity.py"
   if [[ "${PIKE_SKIP_FORMAT_CHECK:-0}" != "1" ]] && (command -v clang-format-19 >/dev/null 2>&1 || command -v clang-format >/dev/null 2>&1); then
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py"
   fi

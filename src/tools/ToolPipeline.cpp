@@ -9,7 +9,6 @@
 #include "pike/config/Settings.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
-#include "CodemodeSandbox.hpp"
 
 #include <limits.h>
 
@@ -68,7 +67,6 @@ struct ToolPipeline::Impl::BatchState
   bool cancelled{false};
   bool done{false};
   bool advancing{false};
-  bool codemode_running{false};
 
   void Finish() {
     if (done) {
@@ -99,7 +97,7 @@ struct ToolPipeline::Impl::BatchState
     if (cancel_fn) {
       cancel_fn();
     }
-    if (!done && !advancing && !codemode_running) {
+    if (!done && !advancing) {
       Advance();
     }
   }
@@ -158,51 +156,6 @@ struct ToolPipeline::Impl::BatchState
     }
     active_cancel = [op = std::move(async_op)]() mutable { op.Cancel(); };
     return false;
-  }
-
-  void StartCodemodeStep(std::size_t idx) {
-    auto self = shared_from_this();
-    auto timer_fired = std::make_shared<bool>(false);
-    const pike::OpId timer = impl->loop.ScheduleTimerAfter(
-        pike::EventLoop::Milliseconds{0}, [self, idx, timer_fired]() {
-          if (!*self->alive || self->done) {
-            return;
-          }
-          *timer_fired = true;
-          const detail::ValidatedCall& c = *self->validated[idx];
-          if (self->cancelled) {
-            self->outcomes[idx] = detail::FailOutcome(
-                c.request, pike::MakeError(pike::ErrorCode::kCancelled,
-                                           "Operation aborted"));
-            self->Advance();
-            return;
-          }
-          self->impl->Notify(c.request, ToolPipeline::ExecutionPhase::kStarted);
-          self->active_cancel = [self]() {
-            if (*self->alive) {
-              (void)self->impl->sandbox->CancelActive();
-            }
-          };
-          self->codemode_running = true;
-          self->outcomes[idx] = self->impl->ExecuteCodemode(
-              c.request, std::get<detail::CodemodeArgs>(c.args), self->context);
-          self->codemode_running = false;
-          self->active_cancel = {};
-          if (*self->alive) {
-            self->impl->Notify(c.request,
-                               ToolPipeline::ExecutionPhase::kFinished);
-          }
-          self->Advance();
-        });
-    active_cancel = [self, idx, timer, timer_fired]() {
-      if (!*timer_fired && *self->alive) {
-        (void)self->impl->loop.CancelTimer(timer);
-        const detail::ValidatedCall& c = *self->validated[idx];
-        self->outcomes[idx] = detail::FailOutcome(
-            c.request,
-            pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted"));
-      }
-    };
   }
 
   void Advance() {
@@ -267,10 +220,6 @@ struct ToolPipeline::Impl::BatchState
         }
         continue;
       }
-      if (call.spec->kind == detail::ToolKind::kCodemode) {
-        StartCodemodeStep(idx);
-        return;
-      }
 
       impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
       outcomes[idx] = impl->ExecuteLocalSync(call);
@@ -308,21 +257,9 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
   } else {
     RecomputeActiveTools();
   }
-
-  CodemodeSandboxConfig sandbox_config;
-  sandbox_config.memory_limit_bytes = config.codemode_memory_limit_bytes;
-  sandbox_config.wall_clock_timeout = config.codemode_default_timeout;
-  sandbox_config.host_invoker = [this](const CodemodeHostCall& call,
-                                       CodemodeHostCallback complete) {
-    return StartHostCall(call, config.bash_session_env, std::move(complete));
-  };
-  sandbox = std::make_unique<CodemodeSandbox>(loop, std::move(sandbox_config));
 }
 
-ToolPipeline::Impl::~Impl() {
-  *alive = false;
-  (void)CancelAllHostJobs();
-}
+ToolPipeline::Impl::~Impl() { *alive = false; }
 
 const DynamicTool* ToolPipeline::Impl::FindDynamic(
     std::string_view name) const {
@@ -484,7 +421,7 @@ void ToolPipeline::Impl::RecomputeActiveTools() {
   }
 
   // 1. Base built-in defaults (`read`, `bash`, `edit`, `write`) or
-  // `settings.json` `defaultTools`.
+  // `config.json` `default_tools`.
   std::vector<std::string> base;
   if (!selection.no_builtin_tools) {
     if (selection.settings_default_tools.has_value()) {
@@ -537,22 +474,13 @@ void ToolPipeline::Impl::RecomputeActiveTools() {
   SetActiveTools(std::move(result));
 }
 
-void ToolPipeline::Impl::ApplyMcpAutoActivation(bool has_codemode_mcp,
-                                                bool has_deferred_mcp,
-                                                bool auto_enable_codemode) {
+void ToolPipeline::Impl::ApplyMcpAutoActivation(bool has_deferred_mcp) {
   if (selection.no_tools) {
     return;
   }
-  std::vector<std::string> to_activate;
-  if (has_codemode_mcp && auto_enable_codemode &&
-      !IsExcludedBySelection("codemode")) {
-    to_activate.push_back("codemode");
-  }
   if (has_deferred_mcp && !IsExcludedBySelection("tool_search")) {
-    to_activate.push_back("tool_search");
-  }
-  if (!to_activate.empty()) {
-    (void)ActivateTools(to_activate);
+    const std::string tool_search = "tool_search";
+    (void)ActivateTools(std::span<const std::string>{&tool_search, 1});
   }
 }
 
@@ -562,56 +490,20 @@ bool ToolPipeline::Impl::IsActiveTool(std::string_view name) const {
 }
 
 std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ToolSchemas() const {
-  const bool codemode_active = IsActiveTool("codemode");
-  const bool mode_only = codemode_active && selection.codemode_mode == "only";
-  std::vector<CodemodeToolDescriptor> callable;
-  if (codemode_active) {
-    callable = BuildCodemodeCallableTools();
-  }
-
   std::vector<pike::ai::ToolSchema> schemas;
   schemas.reserve(active_tools.size());
   for (const std::string& name : active_tools) {
     if (const detail::ToolSpec* spec = detail::FindTool(name)) {
-      if (spec->kind == detail::ToolKind::kCodemode) {
-        schemas.push_back(pike::ai::ToolSchema{
-            .name = std::string{spec->name},
-            .description = BuildCodemodeDescription(callable, mode_only),
-            .parameters_json = std::string{spec->parameters_schema},
-        });
-        continue;
-      }
-      if (mode_only && spec->exposure == ToolExposure::kDirect) {
-        continue;  // Hidden from top-level declarations in `only` mode.
-      }
-      std::string description{spec->description};
-      if (codemode_active && spec->exposure == ToolExposure::kDirect) {
-        description +=
-            "\n\nCodemode: `tools." + detail::ToCodemodeIdentifier(spec->name) +
-            "(args)` resolves to " + std::string{spec->output_summary} + ".";
-      }
       schemas.push_back(pike::ai::ToolSchema{
           .name = std::string{spec->name},
-          .description = std::move(description),
+          .description = std::string{spec->description},
           .parameters_json = std::string{spec->parameters_schema},
       });
     } else if (const DynamicTool* dyn = FindDynamic(name)) {
       if (dyn->exposure == ToolExposure::kHidden) {
         continue;
       }
-      if (mode_only && dyn->exposure == ToolExposure::kDirect) {
-        continue;
-      }
-      pike::ai::ToolSchema schema = dyn->schema;
-      if (codemode_active && dyn->exposure == ToolExposure::kDirect) {
-        schema.description +=
-            "\n\nCodemode: `tools." +
-            detail::ToCodemodeIdentifier(schema.name) + "(args)` resolves to " +
-            (dyn->output_schema_json.has_value() ? std::string{"an object"}
-                                                 : std::string{"a string"}) +
-            ".";
-      }
-      schemas.push_back(std::move(schema));
+      schemas.push_back(dyn->schema);
     }
   }
   return schemas;
@@ -620,7 +512,7 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ToolSchemas() const {
 // ---- Stage 1: Validate ----
 
 pike::Result<detail::ValidatedCall> ToolPipeline::Impl::Validate(
-    const ToolCallRequest& call, bool from_codemode) const {
+    const ToolCallRequest& call) const {
   const detail::ToolSpec* spec = detail::FindTool(call.name);
   if (spec == nullptr) {
     const DynamicTool* dynamic = FindDynamic(call.name);
@@ -637,10 +529,6 @@ pike::Result<detail::ValidatedCall> ToolPipeline::Impl::Validate(
                                  .spec = nullptr,
                                  .dynamic = dynamic,
                                  .args = detail::ReadArgs{}};
-  }
-  if (from_codemode && spec->exposure == ToolExposure::kModelOnly) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "codemode: host tools cannot invoke '" + call.name + "'");
   }
   PIKE_ASSIGN_OR_RETURN(detail::ValidatedArgs args,
                         detail::ValidateBuiltinArguments(spec->kind, call));
@@ -703,7 +591,6 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
       return pike::Ok();
     }
     case detail::ToolKind::kBash:
-    case detail::ToolKind::kCodemode:
     case detail::ToolKind::kToolSearch:
       return pike::Ok();
   }
@@ -718,8 +605,7 @@ ToolOutcome ToolPipeline::Impl::ExecuteToolSearch(
   std::unordered_map<std::string, std::string> descriptions;
 
   for (const std::unique_ptr<DynamicTool>& entry : dynamic_tools) {
-    if ((entry->exposure != ToolExposure::kCodemode &&
-         entry->exposure != ToolExposure::kDeferred) ||
+    if (entry->exposure != ToolExposure::kDeferred ||
         active_set.contains(entry->schema.name)) {
       continue;
     }
@@ -799,7 +685,6 @@ ToolOutcome ToolPipeline::Impl::ExecuteLocalSync(
     case detail::ToolKind::kBash:
     case detail::ToolKind::kGrep:
     case detail::ToolKind::kFind:
-    case detail::ToolKind::kCodemode:
       return detail::FailOutcome(
           call.request,
           pike::MakeError(pike::ErrorCode::kInternal,
@@ -925,15 +810,6 @@ const BashSessionEnv& ToolPipeline::Impl::ResolveBashSessionEnv(
     const ToolBatchContext& context) const noexcept {
   return context.bash_session_env.has_value() ? *context.bash_session_env
                                               : config.bash_session_env;
-}
-
-std::string ToolPipeline::Impl::ResolveCodemodeStoreJson(
-    const ToolBatchContext& context) const {
-  if (context.codemode_store_json.has_value() &&
-      !context.codemode_store_json->empty()) {
-    return *context.codemode_store_json;
-  }
-  return "{}";
 }
 
 pike::AsyncOp ToolPipeline::Impl::StartBashCall(
@@ -1092,23 +968,6 @@ void ToolPipeline::SetToolsActivatedObserver(ToolsActivatedObserver observer) {
   impl_->config.tools_activated_observer = std::move(observer);
 }
 
-void ToolPipeline::SetCodemodeModelBridge(
-    std::optional<CodemodeModelBridge> bridge) {
-  impl_->codemode_model_bridge = std::move(bridge);
-}
-
-void ToolPipeline::SetCodemodeConfig(std::string mode,
-                                     std::size_t inline_budget) {
-  const std::string normalized =
-      mode == "only" ? std::string{"only"} : std::string{"on"};
-  impl_->config.selection.codemode_mode = normalized;
-  impl_->selection.codemode_mode = normalized;
-  if (inline_budget > 0) {
-    impl_->config.selection.codemode_inline_budget = inline_budget;
-    impl_->selection.codemode_inline_budget = inline_budget;
-  }
-}
-
 bool ToolPipeline::Cancel(pike::OpId batch_op) {
   const auto it = impl_->active_batches.find(batch_op);
   if (it == impl_->active_batches.end()) {
@@ -1121,10 +980,6 @@ bool ToolPipeline::Cancel(pike::OpId batch_op) {
 
 std::size_t ToolPipeline::CancelActive() {
   std::size_t cancelled = 0;
-  if (impl_->sandbox->CancelActive()) {
-    ++cancelled;
-  }
-  cancelled += impl_->CancelAllHostJobs();
   if (!impl_->active_batches.empty()) {
     std::vector<std::shared_ptr<Impl::BatchState>> batches;
     batches.reserve(impl_->active_batches.size());
@@ -1182,11 +1037,8 @@ void ToolPipeline::ConfigureToolSelection(const ToolSelectionOptions& options) {
   impl_->RecomputeActiveTools();
 }
 
-void ToolPipeline::ApplyMcpAutoActivation(bool has_codemode_mcp,
-                                          bool has_deferred_mcp,
-                                          bool auto_enable_codemode) {
-  impl_->ApplyMcpAutoActivation(has_codemode_mcp, has_deferred_mcp,
-                                auto_enable_codemode);
+void ToolPipeline::ApplyMcpAutoActivation(bool has_deferred_mcp) {
+  impl_->ApplyMcpAutoActivation(has_deferred_mcp);
 }
 
 Status ToolPipeline::RegisterTool(DynamicTool tool) {
@@ -1332,7 +1184,7 @@ pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
   // Stage 1 (Validate) and Stage 2 (Authorize).
   batch->validated.resize(calls.size());
   for (std::size_t i = 0; i < calls.size(); ++i) {
-    auto checked = impl_->Validate(calls[i], /*from_codemode=*/false);
+    auto checked = impl_->Validate(calls[i]);
     if (!checked.has_value()) {
       batch->outcomes[i] =
           detail::FailOutcome(calls[i], std::move(checked.error()));
@@ -1347,7 +1199,7 @@ pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
   }
 
   // Stage 3 (Schedule): maximal read-only built-in groups run concurrently;
-  // write/edit/bash/dynamic/codemode/tool_search keep strict serial order.
+  // write/edit/bash/dynamic/tool_search keep strict serial order.
   for (std::size_t i = 0; i < batch->validated.size();) {
     const std::optional<detail::ValidatedCall>& current = batch->validated[i];
     if (!current.has_value()) {

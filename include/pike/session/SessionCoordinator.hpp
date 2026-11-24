@@ -256,7 +256,7 @@ class SessionCoordinator {
     // in session unit tests). Must outlive the SessionCoordinator.
     McpRuntimePort* mcp_runtime{nullptr};
     // Optional explicit retry budget override from PIKE_RECOVERY_MAX_RETRIES
-    // (takes precedence over settings.json retry.maxRetries on reload).
+    // (takes precedence over config.json retry.max_retries on reload).
     std::optional<std::uint32_t> env_recovery_max_retries{};
   };
 

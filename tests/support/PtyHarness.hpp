@@ -34,7 +34,7 @@ class PtyProcess {
     bool has_session_dir = false;
     for (const std::string& entry : child_env) {
       if (entry.starts_with("PIKE_SESSION_DIR=") ||
-          entry.starts_with("PIKE_AGENT_DIR=")) {
+          entry.starts_with("PIKE_DATA_DIR=")) {
         has_session_dir = true;
         break;
       }

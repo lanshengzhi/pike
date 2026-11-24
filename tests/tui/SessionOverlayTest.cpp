@@ -643,7 +643,7 @@ TEST_CASE(
   ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kModelJson}};
   ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
   ScopedEnv env_session_dir{"PIKE_SESSION_DIR", sessions_dir};
 
   TuiOptions opts;

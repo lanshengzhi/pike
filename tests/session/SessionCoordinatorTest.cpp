@@ -1216,109 +1216,55 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionCoordinator: InterruptRun cancels CodemodeSandbox tight loop and "
-    "nested host calls") {
+    "SessionCoordinator: InterruptRun cancels in-flight bash tool calls") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
 
-  SUBCASE("pending codemode tool cancelled before timer fires") {
-    MockScript script;
-    script.turns = {
-        MockTurn{
-            .events = {ToolCall{.index = 0,
-                                .id = "c_js_loop",
-                                .name = "codemode",
-                                .arguments = R"({"code":"while (true) {}"})"},
-                       StreamFinished{.reason = FinishReason::kToolCalls}}},
-    };
-    MockAdapter adapter{std::move(script)};
-    pike::session::ConversationHistory history{"s-cm-loop"};
-    SessionCoordinator coordinator{
-        loop, adapter, pipeline, history, {.model = "mock-model"}};
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {ToolCall{.index = 0,
+                                   .id = "c_slow_bash",
+                                   .name = "bash",
+                                   .arguments = R"({"command":"sleep 30"})"},
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  pike::session::ConversationHistory history{"s-bash-cancel"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
 
-    const auto started = pike::EventLoop::Now();
-    const pike::OpId done_op = loop.CreateOp();
-    bool saw_finished = false;
-    [[maybe_unused]] auto sub = coordinator.Subscribe(
-        0, [&loop, done_op, &saw_finished](const ReadModelEvent& ev) {
-          if (const auto* patch = std::get_if<ReadModelPatch>(&ev)) {
-            if (std::holds_alternative<RunFinished>(patch->payload)) {
-              saw_finished = true;
-              loop.Complete(done_op);
-            }
-          }
-        });
-    REQUIRE(coordinator.Submit(SessionCommand{SubmitPrompt{"go"}}).has_value());
-    REQUIRE(coordinator.Submit(SessionCommand{InterruptRun{}}).has_value());
-    if (!saw_finished) {
-      REQUIRE(loop.RunUntil(done_op,
-                            pike::EventLoop::Now() + std::chrono::seconds{2})
-                  .has_value());
-    }
-    CHECK(pike::EventLoop::Now() - started < std::chrono::seconds{1});
-    const ReadModelBase snap = coordinator.Snapshot();
-    CHECK(snap.last_outcome == pike::session::RunOutcome::kAborted);
-    REQUIRE(snap.records.size() >= 3);
-    const auto* tool =
-        std::get_if<ToolExecutionRecord>(&snap.records[2].record);
-    REQUIRE(tool != nullptr);
-    CHECK(tool->tool_call_id == "c_js_loop");
-    CHECK(tool->error_code == "Cancelled");
-    CHECK(tool->error_message == "Operation aborted");
-  }
+  const auto started = pike::EventLoop::Now();
+  bool interrupted = false;
+  const pike::OpId timer =
+      loop.ScheduleTimerAfter(std::chrono::milliseconds{40}, [&] {
+        interrupted =
+            coordinator.Submit(SessionCommand{InterruptRun{}}).has_value();
+      });
 
-  SUBCASE("codemode awaiting slow nested bash host call") {
-    MockScript script;
-    script.turns = {
-        MockTurn{
-            .events =
-                {ToolCall{
-                     .index = 0,
-                     .id = "c_cm_nested",
-                     .name = "codemode",
-                     .arguments =
-                         R"({"code":"await tools.bash({command: 'sleep 30'});"})"},
-                 StreamFinished{.reason = FinishReason::kToolCalls}}},
-    };
-    MockAdapter adapter{std::move(script)};
-    pike::session::ConversationHistory history{"s-cm-nested"};
-    SessionCoordinator coordinator{
-        loop, adapter, pipeline, history, {.model = "mock-model"}};
+  const auto result =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
+  const auto elapsed = pike::EventLoop::Now() - started;
+  CHECK(loop.CancelTimer(timer) == false);
+  CHECK(interrupted);
+  REQUIRE(!result.has_value());
+  CHECK(result.error().code == pike::ErrorCode::kCancelled);
+  CHECK(elapsed < std::chrono::seconds{1});
+  CHECK(coordinator.Snapshot().last_outcome ==
+        pike::session::RunOutcome::kAborted);
 
-    const auto started = pike::EventLoop::Now();
-    bool interrupted = false;
-    const pike::OpId timer =
-        loop.ScheduleTimerAfter(std::chrono::milliseconds{40}, [&] {
-          interrupted =
-              coordinator.Submit(SessionCommand{InterruptRun{}}).has_value();
-        });
-
-    const auto result =
-        pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"go"});
-    const auto elapsed = pike::EventLoop::Now() - started;
-    CHECK(loop.CancelTimer(timer) == false);
-    CHECK(interrupted);
-    REQUIRE(!result.has_value());
-    CHECK(result.error().code == pike::ErrorCode::kCancelled);
-    CHECK(elapsed < std::chrono::seconds{1});
-    CHECK(coordinator.Snapshot().last_outcome ==
-          pike::session::RunOutcome::kAborted);
-
-    bool saw_aborted = false;
-    for (const auto& stored : coordinator.Snapshot().records) {
-      if (const auto* tool = std::get_if<ToolExecutionRecord>(&stored.record)) {
-        if (tool->tool_call_id == "c_cm_nested") {
-          saw_aborted = true;
-          CHECK(!tool->success);
-          CHECK(tool->error_code == "Cancelled");
-          CHECK(tool->error_message == "Operation aborted");
-        }
+  bool saw_aborted = false;
+  for (const auto& stored : coordinator.Snapshot().records) {
+    if (const auto* tool = std::get_if<ToolExecutionRecord>(&stored.record)) {
+      if (tool->tool_call_id == "c_slow_bash") {
+        saw_aborted = true;
+        CHECK(!tool->success);
+        CHECK(tool->error_code == "Cancelled");
       }
     }
-    CHECK(saw_aborted);
   }
+  CHECK(saw_aborted);
 }
 
 TEST_CASE(
@@ -1620,7 +1566,7 @@ TEST_CASE(
     "and ManageMcp without restarting MCP") {
   pike::test::TempSessionDb db;
   TempDir workspace;
-  TempDir agent_dir;
+  TempDir config_dir;
   pike::EventLoop loop;
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
@@ -1658,7 +1604,7 @@ TEST_CASE(
   cfg.model = "claude-sonnet";
   cfg.resources = pike::config::ResourceLoaderOptions{
       .cwd = workspace.Path(),
-      .agent_dir = agent_dir.Path(),
+      .config_dir = config_dir.Path(),
   };
   cfg.mcp_runtime = &mcp_port;
 
@@ -1697,7 +1643,7 @@ TEST_CASE(
   CHECK(coordinator.Snapshot().model == "gpt-5");
   CHECK(coordinator.Snapshot().provider == "openai");
 
-  // 3. UpdateUserSettings persists `<agent-dir>/settings.json` and updates the
+  // 3. UpdateUserSettings persists `<config-dir>/config.json` and updates the
   //    Read Model synchronously with ZERO MCP reloads, without clobbering
   //    unrelated unpersisted in-memory session toggles.
   REQUIRE(coordinator
@@ -1716,15 +1662,15 @@ TEST_CASE(
                   pike::session::UpdateUserSettings{.patch = patch}})
               .has_value());
   CHECK(mcp_port.reload_calls == 0);
-  CHECK(coordinator.Snapshot().resources.settings.hide_thinking_block);
-  CHECK(coordinator.Snapshot().resources.settings.fullscreen_scrollbar ==
+  CHECK(coordinator.Snapshot().resources.settings.tui.hide_thinking_block);
+  CHECK(coordinator.Snapshot().resources.settings.tui.fullscreen_scrollbar ==
         "always");
   CHECK(coordinator.Snapshot().steering_mode == "all");
   CHECK(!coordinator.Snapshot().auto_compaction_enabled);
   const pike::config::LoadedSettings on_disk =
-      pike::config::LoadSettings(workspace.Path(), agent_dir.Path(), false);
-  CHECK(on_disk.merged.hide_thinking_block);
-  CHECK(on_disk.merged.fullscreen_scrollbar == "always");
+      pike::config::LoadSettings(workspace.Path(), config_dir.Path(), false);
+  CHECK(on_disk.merged.tui.hide_thinking_block);
+  CHECK(on_disk.merged.tui.fullscreen_scrollbar == "always");
 
   // 4. ManageMcp updates server state cleanly without bypassing
   // ReadModelBroker.
@@ -1747,10 +1693,10 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionCoordinator: admission matches pi while running and InterruptRun "
+    "SessionCoordinator: admission while running and InterruptRun "
     "cancels in-flight MCP reload and manage work") {
   TempDir workspace;
-  TempDir agent_dir;
+  TempDir config_dir;
   pike::EventLoop loop;
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
@@ -1764,7 +1710,7 @@ TEST_CASE(
   cfg.model = "mock-model";
   cfg.resources = pike::config::ResourceLoaderOptions{
       .cwd = workspace.Path(),
-      .agent_dir = agent_dir.Path(),
+      .config_dir = config_dir.Path(),
   };
   cfg.mcp_runtime = &mcp_port;
 
@@ -1783,7 +1729,7 @@ TEST_CASE(
                   pike::session::UpdateUserSettings{.patch = patch}})
               .has_value());
     CHECK(mcp_port.reload_calls == 0);
-    CHECK(coordinator.Snapshot().resources.settings.hide_thinking_block);
+    CHECK(coordinator.Snapshot().resources.settings.tui.hide_thinking_block);
 
     CHECK(coordinator
               .Submit(SessionCommand{

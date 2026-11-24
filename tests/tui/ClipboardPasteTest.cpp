@@ -366,7 +366,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -663,8 +663,9 @@ TEST_CASE(
   TempDir dir;
   REQUIRE(!dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
-  REQUIRE(WriteFile(agent_dir + "/settings.json",
-                    R"({"images":{"blockImages":true,"autoResize":false}})"));
+  REQUIRE(WriteFile(
+      agent_dir + "/config.json",
+      R"({"tui":{"images":{"block_images":true,"auto_resize":false}}})"));
 
   ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
   ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
@@ -672,7 +673,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -691,7 +692,7 @@ TEST_CASE(
   {
     TuiController ctrl{**runtime, renderer, host, opts};
     ctrl.Start();
-    REQUIRE(ctrl.State().resources.settings.images.block_images);
+    REQUIRE(ctrl.State().resources.settings.tui.images.block_images);
 
     PressKey(ctrl, Key::kCtrlV, false, true);
     REQUIRE(host.pending_callbacks.size() == 1);
@@ -701,7 +702,7 @@ TEST_CASE(
         .mime_type = "image/png",
     });
     CHECK(ctrl.PendingImages().empty());
-    CHECK(ctrl.StatusMessage().find("blockImages") != std::string_view::npos);
+    CHECK(ctrl.StatusMessage().find("block_images") != std::string_view::npos);
 
     // Queue another async read and destroy controller before callback resolves.
     PressKey(ctrl, Key::kCtrlV, false, true);
@@ -716,10 +717,11 @@ TEST_CASE(
       .mime_type = "image/png",
   });
 
-  // Also verify autoResize=false omits the resize hint threshold notice on
+  // Also verify auto_resize=false omits the resize hint threshold notice on
   // oversized images.
-  REQUIRE(WriteFile(agent_dir + "/settings.json",
-                    R"({"images":{"blockImages":false,"autoResize":false}})"));
+  REQUIRE(WriteFile(
+      agent_dir + "/config.json",
+      R"({"tui":{"images":{"block_images":false,"auto_resize":false}}})"));
   auto runtime2 = FrontendRuntime::Open(opts.runtime);
   REQUIRE(runtime2.has_value());
   host.defer_reads = false;
@@ -730,7 +732,7 @@ TEST_CASE(
   });
   TuiController ctrl2{**runtime2, renderer, host, opts};
   ctrl2.Start();
-  REQUIRE_FALSE(ctrl2.State().resources.settings.images.auto_resize);
+  REQUIRE_FALSE(ctrl2.State().resources.settings.tui.images.auto_resize);
   PressKey(ctrl2, Key::kCtrlV, false, true);
   REQUIRE(ctrl2.PendingImages().size() == 1);
   CHECK(ctrl2.StatusMessage().find("2500x1600") != std::string_view::npos);

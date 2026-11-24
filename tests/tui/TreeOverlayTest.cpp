@@ -703,13 +703,13 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
   ScopedEnv env_capture{"PIKE_MOCK_CAPTURE_DIR", capture_dir};
 
   SUBCASE("treeFilterMode setting, Ctrl+X copy, Shift+L edit, and skipPrompt") {
     REQUIRE(WriteFile(
-        agent + "/settings.json",
-        R"({"treeFilterMode":"user-only","branchSummary":{"skipPrompt":true}})"));
+        agent + "/config.json",
+        R"({"tui":{"tree_filter_mode":"user-only","branch_summary":{"skip_prompt":true}}})"));
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -792,8 +792,8 @@ TEST_CASE(
     // digest budget so earlier abandoned entries are omitted in favor of the
     // most recent entry.
     REQUIRE(WriteFile(
-        agent + "/settings.json",
-        R"({"branchSummary":{"skipPrompt":false,"reserveTokens":127960}})"));
+        agent + "/config.json",
+        R"({"tui":{"branch_summary":{"skip_prompt":false,"reserve_tokens":127960}}})"));
 
     const std::string sub_capture = dir.Path() + "/captures-reserve";
     std::filesystem::create_directories(sub_capture);
@@ -843,8 +843,8 @@ TEST_CASE(
 
   SUBCASE("branchSummary reports provider failure without switching cursor") {
     REQUIRE(WriteFile(
-        agent + "/settings.json",
-        R"({"branchSummary":{"skipPrompt":false,"reserveTokens":16384}})"));
+        agent + "/config.json",
+        R"({"tui":{"branch_summary":{"skip_prompt":false,"reserve_tokens":16384}}})"));
 
     const std::string sse_dir = dir.Path() + "/sse-fail";
     std::filesystem::create_directories(sse_dir);
@@ -901,8 +901,8 @@ TEST_CASE(
 
   SUBCASE("branchSummary prompt: No summary, Summarize, and custom prompt") {
     REQUIRE(WriteFile(
-        agent + "/settings.json",
-        R"({"branchSummary":{"skipPrompt":false,"reserveTokens":16384}})"));
+        agent + "/config.json",
+        R"({"tui":{"branch_summary":{"skip_prompt":false,"reserve_tokens":16384}}})"));
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();

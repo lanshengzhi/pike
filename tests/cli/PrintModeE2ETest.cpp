@@ -1065,7 +1065,7 @@ TEST_CASE(
         {"--print", "/hello world"},
         {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
          "PIKE_MOCK_CAPTURE_DIR=" + capture_untrusted,
-         "PIKE_AGENT_DIR=" + agent_dir, "HOME=" + root.Path() + "/home"},
+         "PIKE_CONFIG_DIR=" + agent_dir, "HOME=" + root.Path() + "/home"},
         workspace);
     CHECK(res.exit_code == 0);
     const auto req = ReadJsonFile(capture_untrusted + "/request-0.json");
@@ -1088,7 +1088,7 @@ TEST_CASE(
         {"--print", "-a", "/hello world"},
         {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
          "PIKE_MOCK_CAPTURE_DIR=" + capture_trusted,
-         "PIKE_AGENT_DIR=" + agent_dir, "HOME=" + root.Path() + "/home"},
+         "PIKE_CONFIG_DIR=" + agent_dir, "HOME=" + root.Path() + "/home"},
         workspace);
     CHECK(res.exit_code == 0);
     const auto req = ReadJsonFile(capture_trusted + "/request-0.json");
@@ -1114,7 +1114,7 @@ TEST_CASE(
          extra_tmpl, "/extra value"},
         {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
          "PIKE_MOCK_CAPTURE_DIR=" + capture_flags,
-         "PIKE_AGENT_DIR=" + agent_dir, "HOME=" + root.Path() + "/home"},
+         "PIKE_CONFIG_DIR=" + agent_dir, "HOME=" + root.Path() + "/home"},
         workspace);
     CHECK(res.exit_code == 0);
     const auto req = ReadJsonFile(capture_flags + "/request-0.json");

@@ -95,7 +95,7 @@ struct ReadMcpServer {
   std::string override_path{};
   std::string transport{};  // "stdio" | "http"
   bool enabled{true};
-  std::string exposure{};  // "codemode" | "deferred" | "direct" | "hidden"
+  std::string exposure{};  // "deferred" | "direct" | "hidden"
   std::string state{};     // "connected" | "disabled" | "failed" | "needs-auth"
   std::size_t tool_count{0};
   bool has_resources{false};
@@ -107,9 +107,9 @@ struct ReadMcpServer {
 
 // Projected configuration, Project Trust, and resource metadata owned by
 // SessionCoordinator and published atomically via ReadModelBase and
-// ResourcesReloaded (ADR-0008).
+// ResourcesReloaded.
 struct ReadResources {
-  std::string agent_dir{};
+  std::string config_dir{};
   bool project_trusted{true};
   bool has_trust_requiring_resources{false};
   bool enable_skill_commands{true};

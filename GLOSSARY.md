@@ -4,7 +4,7 @@ Pike is an autonomous coding-agent runtime for model-driven software engineering
 
 ## Language
 
-### Architecture and Verification Loop
+### Architecture, Execution, and Verification Loop
 
 **Verification Loop**:
 The closed-loop feedback cycle through which an agent edits, compiles, filters tests, and diagnoses failures with high signal-to-noise ratio.
@@ -14,17 +14,21 @@ _Avoid_: CI pipeline, parity gate, test suite
 The degree to which a repository lets a coding agent with only general engineering priors and the repository's public docs and tools discover its contracts, make a local and controlled change, run targeted deterministic checks, and act on structured feedback within bounded time and context, without human navigation, translation, or rescue.
 _Avoid_: agent-friendly, LLM-friendly, developer experience
 
-**Spec Snapshot**:
-A read-only copy of an upstream `pi` contract artifact pinned to an explicit release tag and commit in this repository so parity checks run offline and deterministically.
-_Avoid_: vendored copy, reference dump, local checkout link
-
-**Parity Manifest**:
-An exhaustive partition of a Spec Snapshot into `supported`, `excluded`, and `deferred` entries that makes Pike's functional subset boundary explicit and fails closed on unclassified upstream changes.
-_Avoid_: allowlist, feature matrix, skip list
-
 **Headless Core**:
 The conversation, tool orchestration, and session-state capability independent of any user interface or terminal presentation.
 _Avoid_: UI-driven runtime, mixed controller-view engine, owner facade
+
+**Task**:
+A lazy, single-owner asynchronous unit of work that suspends and resumes deterministically on the event loop and tears down in-flight work if destroyed before completion.
+_Avoid_: detached future, background fiber, callback chain
+
+**CancelToken**:
+A cooperative cancellation capability passed down an asynchronous operation tree so an upstream abort notifies every active wait or computation immediately.
+_Avoid_: global stop flag, ad-hoc boolean pointer
+
+**OffloadPool**:
+The bounded background execution facility that runs isolated, pure-value CPU or disk computations off the event loop and delivers their results back onto the main reactor turn.
+_Avoid_: shared-state thread pool, ad-hoc worker thread
 
 **Fullscreen Mode**:
 The default interactive terminal presentation mode using the alternate screen buffer with a scrollable transcript viewport, overlays, and exit transcript output.
@@ -36,12 +40,8 @@ _Avoid_: Permanent immutable scrollback, append-only terminal
 
 ### Configuration, Trust, and Resources
 
-**Agent Directory**:
-The user-scoped configuration and state directory holding global settings, keybindings, themes, skills, prompt templates, MCP server declarations, project trust decisions, and saved sessions.
-_Avoid_: XDG config dir, dotfile folder
-
 **Context File**:
-A Markdown instruction file discovered from the Agent Directory and workspace ancestor directories to guide the agent in the system prompt.
+A Markdown instruction file discovered from the user configuration directory and workspace ancestor directories to guide the agent in the system prompt.
 _Avoid_: Instruction doc, repo rules file
 
 **Project Trust**:
@@ -79,11 +79,11 @@ The standardized, product-neutral model input consisting of system instructions,
 _Avoid_: Session history, conversation record variant
 
 **Model Gateway**:
-The service through which Pike accesses available models, with provider accounts, credentials, and routing managed outside Pike.
+An optional external routing service through which Pike can discover and access models when configured.
 _Avoid_: Provider, model endpoint
 
 **Model Catalog**:
-The set of model identities and known capabilities available through the Model Gateway.
+The set of model identities and known capabilities available to the runtime.
 _Avoid_: Provider configuration, endpoint list
 
 **Provider Adapter**:
@@ -95,7 +95,7 @@ The built-in deterministic Provider Adapter that replays recorded streams or scr
 _Avoid_: External mock server, test-only stub
 
 **Session Affinity**:
-The association of inference requests with a session so that the Model Gateway can recognize turns belonging to that session.
+The association of inference requests with a session so that an upstream provider or gateway can recognize turns belonging to that session for prompt caching and routing.
 _Avoid_: Session metadata, auth token
 
 ### Session Lifecycle and State Projection
@@ -125,11 +125,11 @@ The model-facing declaration of a tool's name, description, and argument shape, 
 _Avoid_: Function signature, JSON blob, tool descriptor
 
 **Tool Exposure**:
-The visibility policy governing whether a registered tool is declared directly to the model, callable only through Codemode, deferred until discovered via tool search, or hidden.
+The visibility policy governing whether a registered tool is declared directly to the model, deferred until discovered via tool search, or hidden.
 _Avoid_: Tool filter, MCP visibility
 
 **Wire Struct**:
-The single declarative source of an external boundary contract (such as a built-in tool's arguments, a configuration file, a machine protocol frame, or a session record), from which parsing, serialization, and schema or parity verification derive without code generation.
+The single declarative source of an external boundary contract (such as a built-in tool's arguments, a configuration file, a machine protocol frame, or a session record), from which parsing, serialization, and schema validation derive without code generation.
 _Avoid_: Hand-synced schema literal, argument DTO, dynamic JSON bag
 
 **MCP Peer**:

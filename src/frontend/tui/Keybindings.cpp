@@ -19,9 +19,7 @@
 
 namespace pike::tui {
 
-// ---- Declarative keybindings Wire types (ADR-0013) --------------------------
-// Mirrors `#/$defs/KeybindingValue` in
-// `spec/pi/schemas/keybindings.schema.json` (pi v1.6.0).
+// ---- Declarative keybindings Wire types -------------------------------------
 namespace keybindings_wire {
 
 using KeybindingList = std::vector<std::string>;
@@ -37,8 +35,7 @@ struct KeybindingSpec {
   std::array<std::string_view, 3> default_keys;
 };
 
-// Supported pi v1.6.0 keybinding actions. Mechanically checked against
-// `spec/pi/parity/keybindings.parity.json` by `scripts/check_pi_parity.py`.
+// Supported TUI keybinding actions.
 constexpr std::array<KeybindingSpec, 90> kSupportedKeybindings = {{
     // Editor
     {.id = "tui.editor.cursorUp",
@@ -317,14 +314,8 @@ constexpr std::array<KeybindingSpec, 90> kSupportedKeybindings = {{
      .default_keys = {"alt+down", "", ""}},
 }};
 
-// Upstream pi v1.6.0 keybinding keys intentionally excluded from Pike
-// (ADR-0013). Mechanically verified against
-// `spec/pi/parity/keybindings.parity.json`.
 constexpr std::array<std::string_view, 0> kExcludedPiKeybindings = {};
 
-// Valid upstream pi v1.6.0 keybinding actions deferred to future work.
-// All upstream pi v1.6.0 keybinding actions are supported. Mechanically
-// verified against `spec/pi/parity/keybindings.parity.json`.
 constexpr std::array<std::string_view, 0> kDeferredPiKeybindings = {};
 
 [[nodiscard]] bool IsSupportedKeybinding(std::string_view key) noexcept {

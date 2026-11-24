@@ -277,14 +277,6 @@ TEST_CASE(
     CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
     CHECK(outcome.error.message.find("timeout_ms") != std::string::npos);
   }
-
-  SUBCASE("codemode rejects legacy {script, timeout_ms} schema") {
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c_legacy_codemode", "codemode",
-               R"({"script":"return 1","timeout_ms":1000})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
-  }
 }
 
 TEST_CASE("ToolPipeline read: full content, line offsets, and limits") {
@@ -970,7 +962,6 @@ TEST_CASE(
   CHECK(pipeline.HasTool("grep"));
   CHECK(pipeline.HasTool("find"));
   CHECK(pipeline.HasTool("ls"));
-  CHECK(pipeline.HasTool("codemode"));
   CHECK(pipeline.HasTool("tool_search"));
 
   CHECK(!pipeline.HasTool("read_file"));
@@ -1090,46 +1081,6 @@ TEST_CASE(
     CHECK(outcomes[0].error.code == pike::ErrorCode::kSubprocessFailed);
     CHECK(outcomes[1].success == true);
     CHECK(outcomes[1].content.find("still-running") != std::string::npos);
-  }
-}
-
-TEST_CASE(
-    "ToolPipeline codemode: the returned value is capped with a deterministic "
-    "truncation marker") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  constexpr std::size_t kCap = 1024;
-  ToolPipeline pipeline{
-      loop,
-      {.workspace_root = workspace.Path(), .codemode_max_output_bytes = kCap}};
-
-  SUBCASE(
-      "an oversized completion value spills to temp file and marks "
-      "truncation") {
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c_big", "codemode",
-               R"({"code":"return 'x'.repeat(100000);"})");
-    CHECK(outcome.success == true);
-    CHECK(outcome.content.find("Script completed") != std::string::npos);
-    CHECK(outcome.content.find("[Full output:") != std::string::npos);
-    CHECK(outcome.content.find("[output truncated]") != std::string::npos);
-  }
-
-  SUBCASE("a small completion value passes through without truncation") {
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "c_small", "codemode",
-               R"({"code":"return 'short and sweet';"})");
-    CHECK(outcome.success == true);
-    CHECK(outcome.content.find("Output:\nshort and sweet") !=
-          std::string::npos);
-    CHECK(outcome.content.find("[output truncated]") == std::string::npos);
-  }
-
-  SUBCASE("a value within the cap is not marked truncated") {
-    const ToolOutcome outcome = RunOne(loop, pipeline, "c_exact", "codemode",
-                                       R"({"code":"return 'x'.repeat(512);"})");
-    CHECK(outcome.success == true);
-    CHECK(outcome.content.find("[output truncated]") == std::string::npos);
   }
 }
 
@@ -1784,8 +1735,7 @@ TEST_CASE("ToolPipeline bash: injects PIKE_* session env vars") {
 }
 
 TEST_CASE(
-    "ToolPipeline ToolBatchContext: isolates bash_session_env and "
-    "codemode_store_json across batches") {
+    "ToolPipeline ToolBatchContext: isolates bash_session_env across batches") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline{loop,
@@ -1807,15 +1757,9 @@ TEST_CASE(
       .arguments =
           R"({"command":"printf '[%s|%s|%s|%s|%s]' \"$PIKE_SESSION_ID\" \"$PIKE_SESSION_FILE\" \"$PIKE_MODEL\" \"$PIKE_REASONING_LEVEL\" \"$PIKE_PROVIDER\""})",
   };
-  const ToolCallRequest cm_probe{
-      .id = "cm_probe",
-      .name = "codemode",
-      .arguments =
-          R"({"code":"const prev_mutated = load(\"mutated\") ?? null; const nested = await tools.bash({ command: \"printf '<%s|%s>' \\\"$PIKE_SESSION_ID\\\" \\\"$PIKE_MODEL\\\"\" }); store(\"mutated\", 99); return JSON.stringify({ token: load(\"token\") ?? null, only_a: load(\"only_a\") ?? null, prev_mutated, nested: nested.output });"})",
-  };
 
   SUBCASE("consecutive batches do not leak context and default falls back") {
-    const std::vector<ToolCallRequest> calls{env_bash, cm_probe};
+    const std::vector<ToolCallRequest> calls{env_bash};
 
     const std::vector<ToolOutcome> batch_a = pike::test::ExecuteBatchSync(
         loop, pipeline, calls,
@@ -1828,20 +1772,12 @@ TEST_CASE(
                     .reasoning_level = "high",
                     .provider = "prov-a",
                 },
-            .codemode_store_json = R"({"token":"alpha","only_a":1})",
         });
-    REQUIRE(batch_a.size() == 2);
+    REQUIRE(batch_a.size() == 1);
     REQUIRE(batch_a[0].success);
     CHECK(batch_a[0].content.find(
               "[sess-alpha|/tmp/alpha.jsonl|model-a|high|prov-a]") !=
           std::string::npos);
-    REQUIRE(batch_a[1].success);
-    CHECK(batch_a[1].content.find(R"("token":"alpha")") != std::string::npos);
-    CHECK(batch_a[1].content.find(R"("only_a":1)") != std::string::npos);
-    CHECK(batch_a[1].content.find(R"("prev_mutated":null)") !=
-          std::string::npos);
-    CHECK(batch_a[1].content.find("<sess-alpha|model-a>") != std::string::npos);
-    REQUIRE(batch_a[1].codemode_store_delta_json.has_value());
 
     const std::vector<ToolOutcome> batch_b = pike::test::ExecuteBatchSync(
         loop, pipeline, calls,
@@ -1854,37 +1790,22 @@ TEST_CASE(
                     .reasoning_level = "medium",
                     .provider = "prov-b",
                 },
-            .codemode_store_json = R"({"token":"beta"})",
         });
-    REQUIRE(batch_b.size() == 2);
+    REQUIRE(batch_b.size() == 1);
     REQUIRE(batch_b[0].success);
     CHECK(batch_b[0].content.find(
               "[sess-beta|/tmp/beta.jsonl|model-b|medium|prov-b]") !=
           std::string::npos);
-    REQUIRE(batch_b[1].success);
-    CHECK(batch_b[1].content.find(R"("token":"beta")") != std::string::npos);
-    CHECK(batch_b[1].content.find(R"("only_a":null)") != std::string::npos);
-    CHECK(batch_b[1].content.find(R"("prev_mutated":null)") !=
-          std::string::npos);
-    CHECK(batch_b[1].content.find("<sess-beta|model-b>") != std::string::npos);
 
     // Default overload (ToolBatchContext{}) falls back to
-    // Config::bash_session_env and empty "{}" codemode store without any leaked
-    // state from batch_a/batch_b.
+    // Config::bash_session_env without any leaked state from batch_a/batch_b.
     const std::vector<ToolOutcome> batch_default =
         pike::test::ExecuteBatchSync(loop, pipeline, calls);
-    REQUIRE(batch_default.size() == 2);
+    REQUIRE(batch_default.size() == 1);
     REQUIRE(batch_default[0].success);
     CHECK(batch_default[0].content.find(
               "[default-sess|/tmp/default.jsonl|default-model|low|"
               "default-provider]") != std::string::npos);
-    REQUIRE(batch_default[1].success);
-    CHECK(batch_default[1].content.find(R"("token":null)") !=
-          std::string::npos);
-    CHECK(batch_default[1].content.find(R"("prev_mutated":null)") !=
-          std::string::npos);
-    CHECK(batch_default[1].content.find("<default-sess|default-model>") !=
-          std::string::npos);
 
     // Explicit empty BashSessionEnv overrides Config::bash_session_env cleanly.
     const std::vector<ToolCallRequest> bash_only{env_bash};
@@ -1988,8 +1909,7 @@ TEST_CASE("ToolPipeline built-in search tools: grep, find, and ls") {
   CHECK(grep_out.content.find("int alpha = 1;") != std::string::npos);
 }
 
-TEST_CASE(
-    "ToolPipeline selection, tool_search BM25 promotion, and codemode.mode") {
+TEST_CASE("ToolPipeline selection and tool_search BM25 promotion") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
@@ -2044,18 +1964,6 @@ TEST_CASE(
   CHECK(has_schema("mcp__billing__create_invoice"));
   REQUIRE(observed_added.size() == 1);
   CHECK(observed_added[0] == "mcp__billing__create_invoice");
-
-  // codemode.mode = "only" via SetCodemodeConfig() hides individual tools live.
-  sel.cli_tools = std::vector<std::string>{"+codemode"};
-  sel.codemode_mode = "on";
-  pipeline.ConfigureToolSelection(sel);
-  CHECK(pipeline.ToolSchemas().size() > 1);
-  pipeline.SetCodemodeConfig("only", 4096);
-  const auto only_schemas = pipeline.ToolSchemas();
-  REQUIRE(only_schemas.size() == 1);
-  CHECK(only_schemas[0].name == "codemode");
-  pipeline.SetCodemodeConfig("on", 4096);
-  CHECK(pipeline.ToolSchemas().size() > 1);
 
   // `--tools` +/- deltas apply to dynamic MCP tools registered later.
   pike::tools::ToolSelectionOptions late_sel;

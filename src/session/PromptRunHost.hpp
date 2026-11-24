@@ -41,8 +41,8 @@ class PromptRunHost {
       PromptDelivery delivery) = 0;
 
   // Resets the deferred-tool activation buffer and snapshots a fresh immutable
-  // ToolBatchContext (bash session env and branch-scoped codemode store JSON)
-  // immediately before starting a tool batch.
+  // ToolBatchContext (bash session env) immediately before starting a tool
+  // batch.
   [[nodiscard]] virtual pike::tools::ToolBatchContext BeginToolBatch() = 0;
   [[nodiscard]] virtual std::vector<pike::ai::ToolSchema>
   TakePendingToolsAdded() = 0;

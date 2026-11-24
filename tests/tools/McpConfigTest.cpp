@@ -94,27 +94,26 @@ const pike::tools::McpServerDefinition* FindServer(
 
 TEST_CASE("MCP config: a missing implicit file is an empty configuration") {
   ScopedEnv explicit_path{"PIKE_MCP_CONFIG"};
-  ScopedEnv agent_dir{"PIKE_AGENT_DIR"};
+  ScopedEnv config_dir{"PIKE_CONFIG_DIR"};
+  ScopedEnv xdg_cfg{"XDG_CONFIG_HOME"};
   ScopedEnv home{"HOME"};
   TempDir dir;
-  agent_dir.Set(dir.Path());
+  config_dir.Set(dir.Path());
   home.Unset();
 
   const auto config = pike::tools::LoadMcpConfig();
   REQUIRE(config.has_value());
   CHECK(config->servers.empty());
-  CHECK(config->auto_enable_codemode == true);
   CHECK(config->source_path.empty());
 }
 
 TEST_CASE(
-    "MCP config: parses pi mcpServers camelCase stdio servers, env expansion, "
+    "MCP config: parses mcpServers stdio servers, env expansion, "
     "exposure, and toolExposure") {
   ScopedEnv token_env{"PIKE_TEST_MCP_TOKEN"};
   token_env.Set("secret-42");
 
   const std::string text = R"({
-    "autoEnableCodemode": false,
     "mcpServers": {
       "files": {
         "command": "mcp-server-files",
@@ -122,7 +121,7 @@ TEST_CASE(
         "env": {"API_KEY": "Bearer ${PIKE_TEST_MCP_TOKEN}", "FALLBACK": "${UNSET_VAR:-default-val}"},
         "cwd": "/tmp",
         "timeout": 4.5,
-        "exposure": "deferred",
+        "exposure": "direct",
         "toolExposure": {"read_*": "direct", "danger": "hidden"},
         "description": "File tools",
         "recordPath": "/tmp/files.jsonl"
@@ -142,14 +141,13 @@ TEST_CASE(
   const auto config = pike::tools::LoadMcpConfig();
   REQUIRE(config.has_value());
   CHECK(config->source_path == path);
-  CHECK(config->auto_enable_codemode == false);
   REQUIRE(config->servers.size() == 2);
 
   const auto* files_def = FindServer(*config, "files");
   REQUIRE(files_def != nullptr);
   CHECK(files_def->transport == pike::tools::McpTransport::kStdio);
   CHECK(files_def->enabled == true);
-  CHECK(files_def->exposure == pike::tools::ToolExposure::kDeferred);
+  CHECK(files_def->exposure == pike::tools::ToolExposure::kDirect);
   CHECK(files_def->description == "File tools");
   REQUIRE(files_def->stdio.argv.size() == 3);
   CHECK(files_def->stdio.argv[0] == "mcp-server-files");
@@ -171,25 +169,25 @@ TEST_CASE(
   const auto* search_def = FindServer(*config, "search");
   REQUIRE(search_def != nullptr);
   CHECK(search_def->enabled == false);
-  CHECK(search_def->exposure == pike::tools::ToolExposure::kCodemode);
+  CHECK(search_def->exposure == pike::tools::ToolExposure::kDeferred);
   CHECK(search_def->stdio.request_timeout == std::chrono::milliseconds{60000});
 }
 
 TEST_CASE(
-    "MCP config: Agent Directory and trust-gated project .pike/mcp.json "
+    "MCP config: user config-dir and trust-gated project .pike/mcp.json "
     "discovery including override-only entries") {
   TempDir root;
-  const std::string agent_dir = root.Path() + "/agent";
+  const std::string config_dir = root.Path() + "/config";
   const std::string workspace = root.Path() + "/workspace";
   const std::string proj_pike = workspace + "/.pike";
-  REQUIRE(::mkdir(agent_dir.c_str(), 0755) == 0);
+  REQUIRE(::mkdir(config_dir.c_str(), 0755) == 0);
   REQUIRE(::mkdir(workspace.c_str(), 0755) == 0);
   REQUIRE(::mkdir(proj_pike.c_str(), 0755) == 0);
 
-  const std::string user_path = agent_dir + "/mcp.json";
+  const std::string user_path = config_dir + "/mcp.json";
   WriteFile(
       user_path,
-      R"({"mcpServers":{"demo":{"command":"user-server","exposure":"codemode"},)"
+      R"({"mcpServers":{"demo":{"command":"user-server","exposure":"deferred"},)"
       R"("shared":{"command":"user-shared"}}})");
   WriteFile(proj_pike + "/mcp.json",
             R"({"mcpServers":{"demo":{"enabled":false,"exposure":"direct"},)"
@@ -198,12 +196,12 @@ TEST_CASE(
 
   ScopedEnv explicit_path{"PIKE_MCP_CONFIG"};
   explicit_path.Unset();
-  ScopedEnv env_agent{"PIKE_AGENT_DIR"};
-  env_agent.Set(agent_dir);
+  ScopedEnv env_cfg{"PIKE_CONFIG_DIR"};
+  env_cfg.Set(config_dir);
   ScopedEnv home{"HOME"};
   home.Unset();
 
-  // Untrusted workspace loads only <agent-dir>/mcp.json.
+  // Untrusted workspace loads only <config-dir>/mcp.json.
   const auto untrusted =
       pike::tools::LoadMcpConfig({.cwd = workspace, .project_trusted = false});
   REQUIRE(untrusted.has_value());
@@ -212,7 +210,7 @@ TEST_CASE(
   const auto* u_demo = FindServer(*untrusted, "demo");
   REQUIRE(u_demo != nullptr);
   CHECK(u_demo->enabled == true);
-  CHECK(u_demo->exposure == pike::tools::ToolExposure::kCodemode);
+  CHECK(u_demo->exposure == pike::tools::ToolExposure::kDeferred);
   CHECK(u_demo->override_path.empty());
 
   // Trusted workspace merges .pike/mcp.json: override-only entry preserves
@@ -291,7 +289,7 @@ TEST_CASE("MCP config: parses Streamable-HTTP servers with headers and OAuth") {
         "initializeTimeoutMs": 3000,
         "requestTimeoutMs": 4500,
         "maxResponseBytes": 12345,
-        "exposure": "codemode-deferred",
+        "exposure": "deferred",
         "oauth": {
           "clientId": "pike",
           "clientSecret": "${PIKE_TEST_HDR}",
@@ -320,7 +318,7 @@ TEST_CASE("MCP config: parses Streamable-HTTP servers with headers and OAuth") {
   const auto* remote = FindServer(*config, "remote");
   REQUIRE(remote != nullptr);
   CHECK(remote->transport == pike::tools::McpTransport::kHttp);
-  CHECK(remote->exposure == pike::tools::ToolExposure::kCodemode);
+  CHECK(remote->exposure == pike::tools::ToolExposure::kDeferred);
   CHECK(remote->http.url == "https://mcp.example/mcp");
   REQUIRE(remote->http.headers.size() == 1);
   CHECK(remote->http.headers[0].first == "X-Api-Key");
@@ -378,11 +376,10 @@ TEST_CASE("MCP config: Add, Update, and Remove persist clean mcpServers JSON") {
 
 TEST_CASE(
     "MCP config: Wire Struct decodes $schema, UTF-8 BOM, streamable-http, "
-    "full pi v1.6.0 OAuth, and preserves toolExposure order") {
+    "OAuth, and preserves toolExposure order") {
   const std::string bom = "\xEF\xBB\xBF";
   const std::string text = bom + R"({
     "$schema": "https://example.invalid/mcp.schema.json",
-    "autoEnableCodemode": true,
     "mcpServers": {
       "z-http": {
         "type": "streamable-http",
@@ -556,7 +553,7 @@ TEST_CASE(
 
   // Resetting a full server back to defaults works and removes sibling cleanly.
   REQUIRE(pike::tools::UpdateMcpServerConfig(
-              path, "local-tools", true, pike::tools::ToolExposure::kCodemode)
+              path, "local-tools", true, pike::tools::ToolExposure::kDeferred)
               .has_value());
   auto removed_http = pike::tools::RemoveMcpServerConfig(path, "remote-api");
   REQUIRE(removed_http.has_value());
@@ -567,47 +564,46 @@ TEST_CASE(
   REQUIRE(loaded->servers.size() == 1);
   CHECK(loaded->servers[0].Name() == "local-tools");
   CHECK(loaded->servers[0].enabled == true);
-  CHECK(loaded->servers[0].exposure == pike::tools::ToolExposure::kCodemode);
+  CHECK(loaded->servers[0].exposure == pike::tools::ToolExposure::kDeferred);
 
   // Override-only project entry written via UpdateMcpServerConfig keeps
   // explicit default values so it overrides a disabled global server.
   const std::string proj_path = dir.Path() + "/proj/.pike/mcp.json";
   REQUIRE(
       pike::tools::UpdateMcpServerConfig(proj_path, "local-tools", true,
-                                         pike::tools::ToolExposure::kCodemode,
+                                         pike::tools::ToolExposure::kDeferred,
                                          /*allow_override_entry=*/true)
           .has_value());
-  const std::string agent_dir = dir.Path() + "/agent";
-  REQUIRE(::mkdir(agent_dir.c_str(), 0755) == 0);
-  REQUIRE(pike::tools::AddMcpServerConfig(agent_dir + "/mcp.json", stdio_def)
+  const std::string config_dir = dir.Path() + "/config";
+  REQUIRE(::mkdir(config_dir.c_str(), 0755) == 0);
+  REQUIRE(pike::tools::AddMcpServerConfig(config_dir + "/mcp.json", stdio_def)
               .has_value());
   ScopedEnv explicit_path{"PIKE_MCP_CONFIG"};
   explicit_path.Unset();
-  ScopedEnv env_agent{"PIKE_AGENT_DIR"};
-  env_agent.Set(agent_dir);
+  ScopedEnv env_cfg{"PIKE_CONFIG_DIR"};
+  env_cfg.Set(config_dir);
   const auto merged = pike::tools::LoadMcpConfig(
       {.cwd = dir.Path() + "/proj", .project_trusted = true});
   REQUIRE(merged.has_value());
   REQUIRE(merged->servers.size() == 1);
   CHECK(merged->servers[0].enabled == true);
-  CHECK(merged->servers[0].exposure == pike::tools::ToolExposure::kCodemode);
+  CHECK(merged->servers[0].exposure == pike::tools::ToolExposure::kDeferred);
   CHECK(merged->servers[0].override_path == proj_path);
 }
 
 TEST_CASE(
     "MCP config: project merge overrides toolExposure, description, "
-    "autoEnableCodemode, and rejects invalid overrides") {
+    "and rejects invalid overrides") {
   TempDir root;
-  const std::string agent_dir = root.Path() + "/agent";
+  const std::string config_dir = root.Path() + "/config";
   const std::string workspace = root.Path() + "/workspace";
   const std::string proj_pike = workspace + "/.pike";
-  REQUIRE(::mkdir(agent_dir.c_str(), 0755) == 0);
+  REQUIRE(::mkdir(config_dir.c_str(), 0755) == 0);
   REQUIRE(::mkdir(workspace.c_str(), 0755) == 0);
   REQUIRE(::mkdir(proj_pike.c_str(), 0755) == 0);
 
-  WriteFile(agent_dir + "/mcp.json",
+  WriteFile(config_dir + "/mcp.json",
             R"({
-              "autoEnableCodemode": true,
               "mcpServers": {
                 "docs": {
                   "url": "https://docs.example/mcp",
@@ -618,7 +614,6 @@ TEST_CASE(
             })");
   WriteFile(proj_pike + "/mcp.json",
             R"({
-              "autoEnableCodemode": false,
               "mcpServers": {
                 "docs": {
                   "toolExposure": {"search": "direct"},
@@ -629,13 +624,12 @@ TEST_CASE(
 
   ScopedEnv explicit_path{"PIKE_MCP_CONFIG"};
   explicit_path.Unset();
-  ScopedEnv env_agent{"PIKE_AGENT_DIR"};
-  env_agent.Set(agent_dir);
+  ScopedEnv env_cfg{"PIKE_CONFIG_DIR"};
+  env_cfg.Set(config_dir);
 
   const auto merged =
       pike::tools::LoadMcpConfig({.cwd = workspace, .project_trusted = true});
   REQUIRE(merged.has_value());
-  CHECK(merged->auto_enable_codemode == false);
   REQUIRE(merged->servers.size() == 1);
   const auto& docs = merged->servers[0];
   CHECK(docs.transport == pike::tools::McpTransport::kHttp);
@@ -704,7 +698,6 @@ TEST_CASE(
 
   const std::vector<std::pair<std::string, std::string>> invalid_cases{
       // Wrong field types caught by Wire Struct decoding.
-      {R"({"autoEnableCodemode":"no"})", "invalid MCP config"},
       {R"({"mcpServers":[]})", "invalid MCP config"},
       {R"({"mcpServers":{"x":{"command":"y","enabled":"yes"}}})",
        "invalid MCP config"},

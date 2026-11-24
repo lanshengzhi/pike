@@ -194,12 +194,12 @@ void TuiController::RefreshStartupHeader() {
   const int width = renderer_.columns();
   const bool reserve_scrollbar = renderer_.mode() == TuiMode::kRegular ||
                                  (renderer_.mode() == TuiMode::kFullscreen &&
-                                  eff.fullscreen_scrollbar == "always");
+                                  eff.tui.fullscreen_scrollbar == "always");
   const int content_w = reserve_scrollbar ? std::max(1, width - 1) : width;
   const StartupHeaderOptions header_opts{
       .verbose = verbose_startup_,
       .expanded = expand_tools_,
-      .output_pad = static_cast<int>(eff.output_pad),
+      .output_pad = static_cast<int>(eff.tui.output_pad),
       .startup_diagnostics = &runtime_.StartupDiagnostics(),
       .scoped_models = &runtime_.ScopedModels(),
   };
@@ -245,12 +245,12 @@ void TuiController::Start() {
 
   bool should_prompt_trust = prompt_project_trust_on_startup_;
   if (!should_prompt_trust && !has_cli_trust_override_ &&
-      !base_.resources.agent_dir.empty() &&
+      !base_.resources.config_dir.empty() &&
       base_.resources.has_trust_requiring_resources &&
       !base_.resources.project_trusted &&
       base_.resources.settings.default_project_trust ==
           pike::config::DefaultProjectTrust::kAsk) {
-    const pike::config::ProjectTrustStore store{base_.resources.agent_dir};
+    const pike::config::ProjectTrustStore store{base_.resources.config_dir};
     const auto saved = store.GetEntry(base_.cwd);
     if (!saved.has_value()) {
       status_message_ = ResultMessage(saved.error());
@@ -307,8 +307,8 @@ void TuiController::ShowOAuthPrompt(std::string_view server_name,
 
 const pike::config::Settings& TuiController::EffectiveSettings()
     const noexcept {
-  return base_.resources.agent_dir.empty() ? local_settings_
-                                           : base_.resources.settings;
+  return base_.resources.config_dir.empty() ? local_settings_
+                                            : base_.resources.settings;
 }
 
 ThemeAppearance TuiController::CurrentTerminalAppearance() const noexcept {
@@ -328,18 +328,18 @@ void TuiController::ApplySettingsAndResources(bool is_reload) {
       caps_.program_status_override != ProgramStatusOverride::kAuto) {
     renderer_.SetProgramStatusOverride(caps_.program_status_override);
   }
-  renderer_.SetExitOutput(ParseExitOutput(s.fullscreen_exit_output));
-  renderer_.SetScrollbarMode(ParseScrollbarMode(s.fullscreen_scrollbar));
-  renderer_.SetCopyOnSelect(s.fullscreen_copy_on_select);
+  renderer_.SetExitOutput(ParseExitOutput(s.tui.fullscreen_exit_output));
+  renderer_.SetScrollbarMode(ParseScrollbarMode(s.tui.fullscreen_scrollbar));
+  renderer_.SetCopyOnSelect(s.tui.fullscreen_copy_on_select);
   renderer_.SetWheelScrollLines(
-      ParseWheelScrollLines(s.fullscreen_wheel_scroll_lines));
+      ParseWheelScrollLines(s.tui.fullscreen_wheel_scroll_lines));
   overlays_.SetAutocompleteMaxVisible(static_cast<int>(
-      std::clamp<std::uint32_t>(s.autocomplete_max_visible, 1u, 100u)));
+      std::clamp<std::uint32_t>(s.tui.autocomplete_max_visible, 1u, 100u)));
 
   if (!is_reload) {
-    hide_thinking_ = s.hide_thinking_block;
+    hide_thinking_ = s.tui.hide_thinking_block;
     const std::string mode_str =
-        !cli_tui_mode_.empty() ? cli_tui_mode_ : s.tui_mode;
+        !cli_tui_mode_.empty() ? cli_tui_mode_ : s.tui.mode;
     renderer_.SetMode(ParseTuiMode(mode_str));
   } else {
     SyncTerminalProgress();
@@ -359,14 +359,14 @@ void TuiController::ApplySettingsAndResources(bool is_reload) {
   if (!is_reload) {
     if (!cli_use_theme_.empty()) {
       active_theme_selector_ = cli_use_theme_;
-    } else if (s.theme.has_value() && !s.theme->empty()) {
-      active_theme_selector_ = *s.theme;
+    } else if (s.tui.theme.has_value() && !s.tui.theme->empty()) {
+      active_theme_selector_ = *s.tui.theme;
     } else {
       active_theme_selector_ = "system";
     }
-  } else if (cli_use_theme_.empty() && s.theme.has_value() &&
-             !s.theme->empty()) {
-    active_theme_selector_ = *s.theme;
+  } else if (cli_use_theme_.empty() && s.tui.theme.has_value() &&
+             !s.tui.theme->empty()) {
+    active_theme_selector_ = *s.tui.theme;
   }
 
   std::string theme_diag;
@@ -673,13 +673,13 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
         } else if constexpr (std::is_same_v<
                                  T, pike::session::SessionSettingsChanged>) {
           if (payload.user_settings.has_value()) {
-            hide_thinking_ = payload.user_settings->hide_thinking_block;
+            hide_thinking_ = payload.user_settings->tui.hide_thinking_block;
             ApplySettingsAndResources(/*is_reload=*/true);
             if (overlays_.Kind() == OverlayKind::kSettings) {
               const pike::config::Settings& eff = EffectiveSettings();
               overlays_.RefreshSettingsOverlay(
-                  BuildSettingsItems(), eff.model_thinking_levels,
-                  eff.default_thinking_level.value_or("off"));
+                  BuildSettingsItems(), eff.tui.model_thinking_levels,
+                  eff.default_thinking.value_or("off"));
             }
           }
         } else if constexpr (std::is_same_v<T, pike::session::SessionClosed>) {
@@ -1239,9 +1239,10 @@ void TuiController::HandleClipboardReadResult(ClipboardReadResult result) {
   const pike::config::Settings& eff = EffectiveSettings();
   switch (result.kind) {
     case ClipboardReadResult::Kind::kImage: {
-      if (eff.images.block_images) {
+      if (eff.tui.images.block_images) {
         status_message_ =
-            "clipboard image blocked by settings (images.blockImages=true)";
+            "clipboard image blocked by settings "
+            "(tui.images.block_images=true)";
         Render();
         return;
       }
@@ -1266,7 +1267,7 @@ void TuiController::HandleClipboardReadResult(ClipboardReadResult result) {
       };
       AppendPendingImage(std::move(block), meta);
       const std::string read_note = pike::FormatImageReadNote(
-          *detected_mime, dims, bytes.size(), eff.images.auto_resize);
+          *detected_mime, dims, bytes.size(), eff.tui.images.auto_resize);
       status_message_ = "attached image #" +
                         std::to_string(pending_images_.size()) + " (" +
                         *detected_mime + ")";
@@ -1342,8 +1343,9 @@ void TuiController::CopyLastAssistantMessage() {
 void TuiController::OpenExternalEditor() {
   std::string editor_cmd;
   const pike::config::Settings& eff = EffectiveSettings();
-  if (eff.external_editor.has_value() && !eff.external_editor->empty()) {
-    editor_cmd = *eff.external_editor;
+  if (eff.tui.external_editor.has_value() &&
+      !eff.tui.external_editor->empty()) {
+    editor_cmd = *eff.tui.external_editor;
   } else if (const char* visual = std::getenv("VISUAL");
              visual != nullptr && visual[0] != '\0') {
     editor_cmd = visual;
@@ -1415,7 +1417,8 @@ void TuiController::UpdateWindowTitle() {
 
 void TuiController::SyncTerminalProgress() {
   const bool want_active =
-      !exit_requested_ && EffectiveSettings().terminal.show_terminal_progress &&
+      !exit_requested_ &&
+      EffectiveSettings().tui.terminal.show_terminal_progress &&
       (base_.status == pike::session::SessionStatus::kRunning ||
        base_.recovery.phase == pike::session::RecoveryPhase::kCompacting);
   if (want_active) {
@@ -1445,7 +1448,7 @@ void TuiController::ScheduleTerminalProgressKeepalive() {
         terminal_progress_timer_active_ = false;
         terminal_progress_timer_id_ = 0;
         if (exit_requested_ ||
-            !EffectiveSettings().terminal.show_terminal_progress ||
+            !EffectiveSettings().tui.terminal.show_terminal_progress ||
             (base_.status != pike::session::SessionStatus::kRunning &&
              base_.recovery.phase !=
                  pike::session::RecoveryPhase::kCompacting)) {
@@ -1557,7 +1560,7 @@ void TuiController::HandleEscape() {
     last_escape_at_.reset();
     return;
   }
-  const std::string& action = EffectiveSettings().double_escape_action;
+  const std::string& action = EffectiveSettings().tui.double_escape_action;
   if (action == "none") {
     last_escape_at_.reset();
     return;

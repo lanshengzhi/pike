@@ -168,7 +168,7 @@ void ApplySettingsChangedPatch(ReadModelBase& next,
   if (value.user_settings.has_value()) {
     next.resources.settings = *value.user_settings;
     next.resources.enable_skill_commands =
-        value.user_settings->enable_skill_commands;
+        value.user_settings->tui.enable_skill_commands;
   }
 }
 

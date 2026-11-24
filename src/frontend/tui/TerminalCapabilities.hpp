@@ -69,7 +69,7 @@ using EnvLookup = std::function<std::optional<std::string>(std::string_view)>;
 [[nodiscard]] ProgramStatusOverride ParseProgramStatusOverride(
     EnvLookup env_lookup = {});
 
-// Detects terminal capabilities from environment variables and settings.json,
+// Detects terminal capabilities from environment variables and config.json,
 // honoring PIKE_IMAGE_PROTOCOL, PIKE_TRUE_COLOR, PIKE_HYPERLINKS,
 // PIKE_CLIPBOARD_OSC52, PIKE_HARDWARE_CURSOR, PIKE_CLEAR_ON_SHRINK,
 // PIKE_TUI_ESC_TIMEOUT, and PIKE_PROGRAM_STATUS. `env_lookup` defaults to

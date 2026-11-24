@@ -820,7 +820,7 @@ TEST_CASE(
   REQUIRE(
       rpc.Spawn({"--mode", "rpc", "--models", "anthropic/*,openai/*"},
                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_MODELS=" + MockCatalogJson(),
-                 "PIKE_AGENT_DIR=" + agent_dir.Path(),
+                 "PIKE_CONFIG_DIR=" + agent_dir.Path(),
                  "PIKE_SESSION_DIR=" + sessions.Path(),
                  "PIKE_MOCK_CAPTURE_DIR=" + capture.Path()},
                 work.Path()));
@@ -1030,7 +1030,7 @@ TEST_CASE(
       "HOME=" + work.Path(),
       "PIKE_PROVIDER=mock",
       "PIKE_WORKSPACE=" + work.Path(),
-      "PIKE_AGENT_DIR=" + work.Path() + "/agent",
+      "PIKE_CONFIG_DIR=" + work.Path() + "/agent",
       "PIKE_MCP_CONFIG=" + mcp_path,
   };
 
@@ -1054,14 +1054,14 @@ TEST_CASE(
   TempDir sessions{"/tmp/pike-rpc-slice15-sessions-XXXXXX"};
   REQUIRE(!work.Path().empty());
 
-  WriteFile(agent_dir.Path() + "/settings.json",
-            R"({"compaction":{"keepRecentTokens":0}})");
+  WriteFile(agent_dir.Path() + "/config.json",
+            R"({"compaction":{"keep_recent_tokens":0}})");
 
   RpcPipeClient rpc;
   REQUIRE(
       rpc.Spawn({"--mode", "rpc", "--thinking", "high"},
                 {"PIKE_PROVIDER=mock", "PIKE_MOCK_MODELS=" + MockCatalogJson(),
-                 "PIKE_AGENT_DIR=" + agent_dir.Path(),
+                 "PIKE_CONFIG_DIR=" + agent_dir.Path(),
                  "PIKE_SESSION_DIR=" + sessions.Path()},
                 work.Path()));
 

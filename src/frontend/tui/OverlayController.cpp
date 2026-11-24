@@ -266,8 +266,8 @@ TrustOverlayMeta ResolveTrustOverlayMeta(
   }
   meta.parent_path = pike::config::GetProjectTrustParentPath(base.cwd);
   std::optional<std::string> entry_error;
-  if (!base.resources.agent_dir.empty()) {
-    const pike::config::ProjectTrustStore store{base.resources.agent_dir};
+  if (!base.resources.config_dir.empty()) {
+    const pike::config::ProjectTrustStore store{base.resources.config_dir};
     auto entry_res = store.GetEntry(base.cwd);
     if (!entry_res.has_value()) {
       entry_error = SanitizeUntrustedOneLine(entry_res.error().message);

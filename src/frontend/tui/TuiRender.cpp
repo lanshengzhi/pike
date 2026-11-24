@@ -508,7 +508,7 @@ std::string FormatByteSizeCompact(std::size_t bytes) {
     std::snprintf(buf, sizeof(buf), "%zuB", bytes);
     return buf;
   }
-  if (bytes < 1024 * 1024) {
+  if (bytes < 1024ULL * 1024ULL) {
     std::snprintf(buf, sizeof(buf), "%.1fKB",
                   static_cast<double>(bytes) / 1024.0);
     return buf;
@@ -682,10 +682,10 @@ void TuiController::Render() {
   const TranscriptRenderOptions t_opts{
       .expand_tools = expand_tools_,
       .hide_thinking = hide_thinking_,
-      .show_images = s.terminal.show_images,
-      .image_width_cells = static_cast<int>(s.terminal.image_width_cells),
-      .output_pad = static_cast<int>(s.output_pad),
-      .code_block_indent = s.markdown.code_block_indent,
+      .show_images = s.tui.terminal.show_images,
+      .image_width_cells = static_cast<int>(s.tui.terminal.image_width_cells),
+      .output_pad = static_cast<int>(s.tui.output_pad),
+      .code_block_indent = s.tui.markdown.code_block_indent,
       .caps = caps_,
       .live_user_bash = live_user_bash_.active ? &live_user_bash_ : nullptr,
   };
@@ -812,7 +812,7 @@ int TuiController::AppendEditorDock(std::vector<std::string>& dock,
 void TuiController::BuildDock(std::vector<std::string>& dock,
                               CursorPosition& cursor_out, int width, int rows) {
   const int requested_pad =
-      static_cast<int>(EffectiveSettings().editor_padding_x);
+      static_cast<int>(EffectiveSettings().tui.editor_padding_x);
   const int padding_x =
       std::clamp(requested_pad, 0, std::max(0, (width - 1) / 2));
   const int content_width = std::max(1, width - padding_x * 2);

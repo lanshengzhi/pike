@@ -315,8 +315,7 @@ void HandleScopedModelsReorder(ScopedModelsOverlayState& s,
   if (!valid) {
     return;
   }
-  const std::size_t swap_idx =
-      static_cast<std::size_t>(static_cast<int>(idx) + delta);
+  const std::size_t swap_idx = delta < 0 ? idx - 1 : idx + 1;
   std::swap(list[idx], list[swap_idx]);
   s.is_dirty = true;
   RebuildScopedModelItems(s, filter, selected_idx);
@@ -361,10 +360,9 @@ void HandleScopedModelsToggleProvider(ScopedModelsOverlayState& s,
 }
 
 std::string_view McpExposureNext(std::string_view current) noexcept {
-  if (current == "codemode") return "deferred";
   if (current == "deferred") return "direct";
   if (current == "direct") return "hidden";
-  return "codemode";
+  return "deferred";
 }
 
 ThemeToken McpStateToken(std::string_view state) noexcept {

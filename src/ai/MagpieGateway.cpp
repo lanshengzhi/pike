@@ -230,61 +230,6 @@ struct StreamState {
       [this](const StreamEvent& event) { OnStreamEvent(event); }};
 };
 
-pike::AsyncOp StartModelJsonPost(
-    const MagpieGateway::Config& config, pike::HttpClient& http,
-    const std::shared_ptr<bool>& alive, std::string_view endpoint_path,
-    std::string_view model, std::string_view request_json,
-    std::size_t max_response_bytes, std::chrono::milliseconds timeout,
-    ProviderAdapter::JsonCompletionCallback on_complete) {
-  pike::HttpRequest http_req{
-      .method = "POST",
-      .url = detail::StripTrailingSlashes(config.base_url) +
-             std::string{endpoint_path},
-      .body = detail::InjectModelField(model, request_json),
-      .connect_timeout = timeout,
-      .total_timeout = timeout,
-  };
-  detail::AppendGatewayRequestHeaders(http_req.headers, config);
-  auto cb_holder = std::make_shared<ProviderAdapter::JsonCompletionCallback>(
-      std::move(on_complete));
-  auto started = http.StartBuffered(
-      std::move(http_req), max_response_bytes,
-      [cb_holder](Result<pike::HttpResponse> resp) {
-        auto cb = std::move(*cb_holder);
-        if (!cb) {
-          return;
-        }
-        if (!resp.has_value()) {
-          cb(std::unexpected(std::move(resp.error())));
-          return;
-        }
-        if (resp->http_status < 200 || resp->http_status >= 300) {
-          cb(std::unexpected(
-              ClassifyHttpFailure(resp->http_status, resp->headers)));
-          return;
-        }
-        cb(std::move(resp->body));
-      });
-  if (!started.has_value()) {
-    auto cb = std::move(*cb_holder);
-    if (cb) {
-      cb(std::unexpected(std::move(started.error())));
-    }
-    return {};
-  }
-  const pike::OpId op = *started;
-  pike::HttpClient* raw_http = &http;
-  return pike::AsyncOp{
-      .op = op,
-      .cancel =
-          [raw_http, alive, op]() {
-            if (*alive) {
-              (void)raw_http->Cancel(op);
-            }
-          },
-  };
-}
-
 }  // namespace
 
 struct MagpieGateway::Impl {
@@ -700,23 +645,6 @@ pike::AsyncOp MagpieGateway::StartRefreshCatalog(
       .op = op,
       .cancel = std::move(cancel_fn),
   };
-}
-
-pike::AsyncOp MagpieGateway::StartClassify(std::string_view model,
-                                           std::string_view request_json,
-                                           std::chrono::milliseconds timeout,
-                                           JsonCompletionCallback on_complete) {
-  return StartModelJsonPost(impl_->config, impl_->http, impl_->alive,
-                            "/classify", model, request_json, 8u << 20, timeout,
-                            std::move(on_complete));
-}
-
-pike::AsyncOp MagpieGateway::StartGenerateImages(
-    std::string_view model, std::string_view request_json,
-    std::chrono::milliseconds timeout, JsonCompletionCallback on_complete) {
-  return StartModelJsonPost(impl_->config, impl_->http, impl_->alive,
-                            "/images/generations", model, request_json,
-                            32u << 20, timeout, std::move(on_complete));
 }
 
 const std::vector<ModelInfo>& MagpieGateway::Models() const noexcept {

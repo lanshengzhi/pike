@@ -109,13 +109,13 @@ std::string HelpText() {
          "  pike mcp logout <name> [-l | --local | --project]\n\n"
          "Options:\n"
          "  -l, --local, --project              Use ./.pike/mcp.json "
-         "(default: user agent-dir)\n"
+         "(default: user config-dir)\n"
          "  --json                              Emit JSON output (list)\n"
          "  --url <url>                         Streamable HTTP server URL "
          "(add)\n"
          "  --transport <stdio|http>            Explicit transport (add)\n"
-         "  --exposure <mode>                   codemode (default), deferred, "
-         "direct, hidden\n"
+         "  --exposure <mode>                   deferred (default), direct, "
+         "hidden\n"
          "  --disabled                          Add server in disabled state\n"
          "  --description <text>                One-line server description\n"
          "  --cwd <dir>                         Working directory for stdio "
@@ -200,17 +200,17 @@ std::optional<std::string> TakeFlagValue(std::span<const std::string_view> args,
 
 std::optional<std::string> ResolveScopeTargetPath(bool local_scope,
                                                   std::string_view cwd,
-                                                  std::string_view agent_dir,
+                                                  std::string_view config_dir,
                                                   std::string* err) {
   if (local_scope) {
     return pike::config::ProjectMcpConfigPath(ResolveCwd(cwd));
   }
-  auto resolved_agent = pike::config::ResolveAgentDir(agent_dir);
-  if (!resolved_agent.has_value()) {
-    EmitErr(pike::FormatError(resolved_agent.error()), err);
+  auto resolved_cfg = pike::config::ResolveConfigDir(config_dir);
+  if (!resolved_cfg.has_value()) {
+    EmitErr(pike::FormatError(resolved_cfg.error()), err);
     return std::nullopt;
   }
-  return pike::config::UserMcpConfigPath(*resolved_agent);
+  return pike::config::UserMcpConfigPath(*resolved_cfg);
 }
 
 std::string_view ScopeName(pike::tools::McpConfigScope scope) noexcept {
@@ -226,7 +226,7 @@ std::string_view ScopeName(pike::tools::McpConfigScope scope) noexcept {
 }
 
 int CmdList(std::span<const std::string_view> args, std::string_view cwd,
-            std::string_view agent_dir, std::string* out, std::string* err) {
+            std::string_view config_dir, std::string* out, std::string* err) {
   bool json_mode = false;
   for (const std::string_view arg : args) {
     if (arg == "-h" || arg == "--help") {
@@ -243,7 +243,7 @@ int CmdList(std::span<const std::string_view> args, std::string_view cwd,
 
   const pike::tools::LoadMcpConfigOptions opts{
       .cwd = ResolveCwd(cwd),
-      .agent_dir = std::string{agent_dir},
+      .config_dir = std::string{config_dir},
       .project_trusted = true,
   };
   auto cfg = pike::tools::LoadMcpConfig(opts);
@@ -331,7 +331,7 @@ struct AddArgs {
   bool help_requested = false;
   std::string transport_opt;
   std::string url_opt;
-  pike::tools::ToolExposure exposure = pike::tools::ToolExposure::kCodemode;
+  pike::tools::ToolExposure exposure = pike::tools::ToolExposure::kDeferred;
   bool enabled = true;
   std::string description;
   std::string server_cwd;
@@ -344,9 +344,75 @@ struct AddArgs {
   std::vector<std::string> positionals;
 };
 
+bool ParseOAuthAddFlag(std::span<const std::string_view> args, std::size_t& i,
+                       AddArgs& parsed_args, std::string* err) {
+  const std::string_view arg = args[i];
+  if (arg == "--oauth-client-id") {
+    auto v = TakeFlagValue(args, i, arg, err);
+    if (!v) return false;
+    if (v->empty()) {
+      EmitErr("Error: --oauth-client-id must not be empty", err);
+      return false;
+    }
+    parsed_args.oauth.client_id = std::move(*v);
+    parsed_args.has_oauth = true;
+    return true;
+  }
+  if (arg == "--oauth-client-secret") {
+    auto v = TakeFlagValue(args, i, arg, err);
+    if (!v) return false;
+    parsed_args.oauth.client_secret = std::move(*v);
+    parsed_args.has_oauth = true;
+    return true;
+  }
+  if (arg == "--oauth-callback-port") {
+    auto v = TakeFlagValue(args, i, arg, err);
+    if (!v) return false;
+    const auto port = ParsePortNumber(*v);
+    if (!port.has_value()) {
+      EmitErr("Error: --oauth-callback-port must be an integer in 1..65535",
+              err);
+      return false;
+    }
+    parsed_args.oauth.callback_port = port;
+    parsed_args.has_oauth = true;
+    return true;
+  }
+  if (arg == "--oauth-client-name") {
+    auto v = TakeFlagValue(args, i, arg, err);
+    if (!v) return false;
+    if (v->empty()) {
+      EmitErr("Error: --oauth-client-name must not be empty", err);
+      return false;
+    }
+    parsed_args.oauth.client_name = std::move(*v);
+    parsed_args.has_oauth = true;
+    return true;
+  }
+  if (arg == "--oauth-client-registration") {
+    auto v = TakeFlagValue(args, i, arg, err);
+    if (!v) return false;
+    if (*v != "auto" && *v != "cimd" && *v != "dcr") {
+      EmitErr(
+          "Error: --oauth-client-registration must be 'auto', 'cimd', or "
+          "'dcr'",
+          err);
+      return false;
+    }
+    parsed_args.oauth.client_registration = std::move(*v);
+    parsed_args.has_oauth = true;
+    return true;
+  }
+  EmitErr("Error: unknown option '" + std::string{arg} + "'", err);
+  return false;
+}
+
 bool ParseAddFlag(std::span<const std::string_view> args, std::size_t& i,
                   AddArgs& parsed_args, std::string* err) {
   const std::string_view arg = args[i];
+  if (arg.starts_with("--oauth-")) {
+    return ParseOAuthAddFlag(args, i, parsed_args, err);
+  }
   if (arg == "-h" || arg == "--help") {
     parsed_args.help_requested = true;
     return true;
@@ -435,62 +501,6 @@ bool ParseAddFlag(std::span<const std::string_view> args, std::size_t& i,
     parsed_args.bearer_token_env_var = std::move(*v);
     return true;
   }
-  if (arg == "--oauth-client-id") {
-    auto v = TakeFlagValue(args, i, arg, err);
-    if (!v) return false;
-    if (v->empty()) {
-      EmitErr("Error: --oauth-client-id must not be empty", err);
-      return false;
-    }
-    parsed_args.oauth.client_id = std::move(*v);
-    parsed_args.has_oauth = true;
-    return true;
-  }
-  if (arg == "--oauth-client-secret") {
-    auto v = TakeFlagValue(args, i, arg, err);
-    if (!v) return false;
-    parsed_args.oauth.client_secret = std::move(*v);
-    parsed_args.has_oauth = true;
-    return true;
-  }
-  if (arg == "--oauth-callback-port") {
-    auto v = TakeFlagValue(args, i, arg, err);
-    if (!v) return false;
-    const auto port = ParsePortNumber(*v);
-    if (!port.has_value()) {
-      EmitErr("Error: --oauth-callback-port must be an integer in 1..65535",
-              err);
-      return false;
-    }
-    parsed_args.oauth.callback_port = *port;
-    parsed_args.has_oauth = true;
-    return true;
-  }
-  if (arg == "--oauth-client-name") {
-    auto v = TakeFlagValue(args, i, arg, err);
-    if (!v) return false;
-    if (v->empty()) {
-      EmitErr("Error: --oauth-client-name must not be empty", err);
-      return false;
-    }
-    parsed_args.oauth.client_name = std::move(*v);
-    parsed_args.has_oauth = true;
-    return true;
-  }
-  if (arg == "--oauth-client-registration") {
-    auto v = TakeFlagValue(args, i, arg, err);
-    if (!v) return false;
-    if (*v != "auto" && *v != "cimd" && *v != "dcr") {
-      EmitErr(
-          "Error: --oauth-client-registration must be 'auto', 'cimd', or "
-          "'dcr'",
-          err);
-      return false;
-    }
-    parsed_args.oauth.client_registration = std::move(*v);
-    parsed_args.has_oauth = true;
-    return true;
-  }
   if (arg == "--timeout") {
     auto v = TakeFlagValue(args, i, arg, err);
     if (!v) return false;
@@ -499,7 +509,7 @@ bool ParseAddFlag(std::span<const std::string_view> args, std::size_t& i,
       EmitErr("Error: --timeout must be a positive number of seconds", err);
       return false;
     }
-    parsed_args.timeout_sec = *parsed;
+    parsed_args.timeout_sec = parsed;
     return true;
   }
   EmitErr("Error: unknown option '" + std::string{arg} + "'", err);
@@ -594,7 +604,7 @@ std::optional<pike::tools::McpServerDefinition> BuildMcpServerDef(
 }
 
 int CmdAdd(std::span<const std::string_view> args, std::string_view cwd,
-           std::string_view agent_dir, std::string* out, std::string* err) {
+           std::string_view config_dir, std::string* out, std::string* err) {
   if (args.empty()) {
     EmitErr("Error: pike mcp add requires a server name", err);
     return 2;
@@ -631,7 +641,7 @@ int CmdAdd(std::span<const std::string_view> args, std::string_view cwd,
   }
 
   auto target_path =
-      ResolveScopeTargetPath(parsed_args.project_scope, cwd, agent_dir, err);
+      ResolveScopeTargetPath(parsed_args.project_scope, cwd, config_dir, err);
   if (!target_path.has_value()) {
     return 1;
   }
@@ -647,7 +657,7 @@ int CmdAdd(std::span<const std::string_view> args, std::string_view cwd,
 }
 
 int CmdRemove(std::span<const std::string_view> args, std::string_view cwd,
-              std::string_view agent_dir, std::string* out, std::string* err) {
+              std::string_view config_dir, std::string* out, std::string* err) {
   std::string name;
   bool project_scope = false;
   for (std::string_view arg : args) {
@@ -671,7 +681,8 @@ int CmdRemove(std::span<const std::string_view> args, std::string_view cwd,
     EmitErr("Error: pike mcp remove requires a server name", err);
     return 2;
   }
-  auto target_path = ResolveScopeTargetPath(project_scope, cwd, agent_dir, err);
+  auto target_path =
+      ResolveScopeTargetPath(project_scope, cwd, config_dir, err);
   if (!target_path.has_value()) {
     return 1;
   }
@@ -718,7 +729,7 @@ std::optional<ServerScopeArgs> ParseServerScopeArgs(
         EmitErr("Error: --timeout must be a positive number of seconds", err);
         return std::nullopt;
       }
-      parsed.timeout_sec = *sec;
+      parsed.timeout_sec = sec;
       continue;
     }
     if (arg.starts_with('-')) {
@@ -742,11 +753,11 @@ std::optional<ServerScopeArgs> ParseServerScopeArgs(
 }
 
 std::optional<pike::tools::McpServerDefinition> LoadTargetServer(
-    std::string_view cwd, std::string_view agent_dir, std::string_view name,
+    std::string_view cwd, std::string_view config_dir, std::string_view name,
     bool local_scope, std::string* err) {
   const pike::tools::LoadMcpConfigOptions opts{
       .cwd = ResolveCwd(cwd),
-      .agent_dir = std::string{agent_dir},
+      .config_dir = std::string{config_dir},
       .project_trusted = true,
   };
   auto cfg = pike::tools::LoadMcpConfig(opts);
@@ -770,7 +781,7 @@ std::optional<pike::tools::McpServerDefinition> LoadTargetServer(
 }
 
 int CmdLogin(std::span<const std::string_view> args, std::string_view cwd,
-             std::string_view agent_dir, std::string* out, std::string* err) {
+             std::string_view config_dir, std::string* out, std::string* err) {
   auto parsed =
       ParseServerScopeArgs(args, /*allow_timeout=*/true, "login", err);
   if (!parsed.has_value()) {
@@ -781,7 +792,7 @@ int CmdLogin(std::span<const std::string_view> args, std::string_view cwd,
     return 0;
   }
   auto found =
-      LoadTargetServer(cwd, agent_dir, parsed->name, parsed->local_scope, err);
+      LoadTargetServer(cwd, config_dir, parsed->name, parsed->local_scope, err);
   if (!found.has_value()) {
     return 1;
   }
@@ -844,7 +855,7 @@ int CmdLogin(std::span<const std::string_view> args, std::string_view cwd,
 }
 
 int CmdLogout(std::span<const std::string_view> args, std::string_view cwd,
-              std::string_view agent_dir, std::string* out, std::string* err) {
+              std::string_view config_dir, std::string* out, std::string* err) {
   auto parsed =
       ParseServerScopeArgs(args, /*allow_timeout=*/false, "logout", err);
   if (!parsed.has_value()) {
@@ -855,7 +866,7 @@ int CmdLogout(std::span<const std::string_view> args, std::string_view cwd,
     return 0;
   }
   auto found =
-      LoadTargetServer(cwd, agent_dir, parsed->name, parsed->local_scope, err);
+      LoadTargetServer(cwd, config_dir, parsed->name, parsed->local_scope, err);
   if (!found.has_value()) {
     return 1;
   }
@@ -864,12 +875,8 @@ int CmdLogout(std::span<const std::string_view> args, std::string_view cwd,
             err);
     return 1;
   }
-  std::string cred_path = found->http.credential_store_path;
-  if (cred_path.empty() && !agent_dir.empty()) {
-    cred_path = pike::config::McpCredentialsPath(agent_dir);
-  }
-  auto removed =
-      pike::tools::McpHost::RemoveOAuthCredential(found->http.url, cred_path);
+  auto removed = pike::tools::McpHost::RemoveOAuthCredential(
+      found->http.url, found->http.credential_store_path);
   if (!removed.has_value()) {
     EmitErr(pike::FormatError(removed.error()), err);
     return 1;
@@ -883,7 +890,7 @@ int CmdLogout(std::span<const std::string_view> args, std::string_view cwd,
 }  // namespace
 
 int RunMcpCommand(std::span<const std::string_view> args, std::string_view cwd,
-                  std::string_view agent_dir, std::string* output_capture,
+                  std::string_view config_dir, std::string* output_capture,
                   std::string* error_capture) {
   if (args.empty() || args[0] == "--help" || args[0] == "-h" ||
       args[0] == "help") {
@@ -893,19 +900,19 @@ int RunMcpCommand(std::span<const std::string_view> args, std::string_view cwd,
   const std::string_view sub = args[0];
   const auto rest = args.subspan(1);
   if (sub == "list") {
-    return CmdList(rest, cwd, agent_dir, output_capture, error_capture);
+    return CmdList(rest, cwd, config_dir, output_capture, error_capture);
   }
   if (sub == "add") {
-    return CmdAdd(rest, cwd, agent_dir, output_capture, error_capture);
+    return CmdAdd(rest, cwd, config_dir, output_capture, error_capture);
   }
   if (sub == "remove" || sub == "rm") {
-    return CmdRemove(rest, cwd, agent_dir, output_capture, error_capture);
+    return CmdRemove(rest, cwd, config_dir, output_capture, error_capture);
   }
   if (sub == "login") {
-    return CmdLogin(rest, cwd, agent_dir, output_capture, error_capture);
+    return CmdLogin(rest, cwd, config_dir, output_capture, error_capture);
   }
   if (sub == "logout") {
-    return CmdLogout(rest, cwd, agent_dir, output_capture, error_capture);
+    return CmdLogout(rest, cwd, config_dir, output_capture, error_capture);
   }
   EmitErr(
       "Error: unknown mcp subcommand '" + std::string{sub} + "'\n" + HelpText(),

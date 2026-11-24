@@ -56,7 +56,7 @@ struct RunStreamOptions {
 // When `cwd` is non-empty the child chdirs into it before exec. `stdin_text`
 // is fed through a pipe (empty means immediate EOF), so every default run has
 // a deterministic non-TTY stdin. Unless the caller provides PIKE_SESSION_DIR or
-// PIKE_AGENT_DIR, each run gets an isolated temporary session directory that is
+// PIKE_DATA_DIR, each run gets an isolated temporary session directory that is
 // removed afterwards.
 inline RunResult RunPikeWithStreams(const std::vector<std::string>& args,
                                     const std::vector<std::string>& env,
@@ -99,7 +99,7 @@ inline RunResult RunPikeWithStreams(const std::vector<std::string>& args,
   bool has_session_dir = false;
   for (const std::string& entry : env) {
     if (entry.starts_with("PIKE_SESSION_DIR=") ||
-        entry.starts_with("PIKE_AGENT_DIR=")) {
+        entry.starts_with("PIKE_DATA_DIR=")) {
       has_session_dir = true;
       break;
     }

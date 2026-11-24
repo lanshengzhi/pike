@@ -12,7 +12,7 @@
 
 namespace pike::config {
 
-// Three-valued Project Trust entry stored in `<agent-dir>/trust.json`.
+// Three-valued Project Trust entry stored in `<config_dir>/trust.json`.
 // `kUndecided` corresponds to absent or `null` (clears a saved decision).
 enum class TrustDecision : std::uint8_t {
   kUndecided = 0,
@@ -44,7 +44,7 @@ struct ProjectTrustOption {
 };
 
 // Returns true when `cwd` has project-local resources gated by Project Trust:
-//   - `<cwd>/.pike/{settings.json, mcp.json, skills, prompts, themes,
+//   - `<cwd>/.pike/{config.json, mcp.json, skills, prompts, themes,
 //                   SYSTEM.md, APPEND_SYSTEM.md}`
 //   - `<dir>/.agents/skills` in `cwd` or any ancestor directory, excluding
 //     `$HOME/.agents/skills` (which is always a trusted user resource).
@@ -54,15 +54,14 @@ struct ProjectTrustOption {
 [[nodiscard]] std::optional<std::string> GetProjectTrustParentPath(
     std::string_view cwd);
 
-// Builds the standard interactive trust choices matching pi's
-// getProjectTrustOptions().
+// Builds the standard interactive trust choices.
 [[nodiscard]] std::vector<ProjectTrustOption> GetProjectTrustOptions(
     std::string_view cwd, bool include_session_only = true);
 
-// Persistent `<agent-dir>/trust.json` store matching pi's ProjectTrustStore.
+// Persistent `<config_dir>/trust.json` store.
 class ProjectTrustStore {
  public:
-  explicit ProjectTrustStore(std::string_view agent_dir);
+  explicit ProjectTrustStore(std::string_view config_dir);
 
   [[nodiscard]] const std::string& path() const noexcept { return trust_path_; }
 
@@ -86,7 +85,7 @@ class ProjectTrustStore {
 
 struct ResolveProjectTrustOptions {
   std::string cwd{};
-  std::string agent_dir{};
+  std::string config_dir{};
   // CLI `--approve`/`-a` -> true, `--no-approve`/`-na` -> false.
   std::optional<bool> trust_override{};
   DefaultProjectTrust default_project_trust{DefaultProjectTrust::kAsk};
@@ -107,11 +106,11 @@ struct ResolvedProjectTrust {
   std::vector<ResourceDiagnostic> diagnostics{};
 };
 
-// Resolves effective Project Trust following pi's exact precedence:
+// Resolves effective Project Trust precedence:
 //   1. CLI override (`--approve` / `--no-approve`)
 //   2. No trust-requiring project resources -> saved decision if set, else true
-//   3. Saved decision in `<agent-dir>/trust.json` (nearest ancestor)
-//   4. `defaultProjectTrust`: "always" -> true, "never" -> false, "ask" ->
+//   3. Saved decision in `<config_dir>/trust.json` (nearest ancestor)
+//   4. `default_project_trust`: "always" -> true, "never" -> false, "ask" ->
 //      prompt if `has_ui`, else false.
 [[nodiscard]] ResolvedProjectTrust ResolveProjectTrust(
     const ResolveProjectTrustOptions& options);

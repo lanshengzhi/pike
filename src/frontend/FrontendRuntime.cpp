@@ -172,84 +172,6 @@ std::string FormatMcpStartupStatus(
   return msg;
 }
 
-void ConfigureCodemodeModelBridge(pike::ai::ProviderAdapter& adapter,
-                                  pike::tools::ToolPipeline& pipeline) {
-  const std::vector<pike::ai::ModelInfo> catalog = adapter.CatalogModels();
-  if (catalog.empty()) {
-    pipeline.SetCodemodeModelBridge(std::nullopt);
-    return;
-  }
-  bool has_classifier = false;
-  bool has_image = false;
-  pike::tools::CodemodeModelBridge bridge;
-  for (const pike::ai::ModelInfo& m : catalog) {
-    if (m.kind == pike::ai::ModelKind::kClassifier) {
-      has_classifier = true;
-      bridge.models.push_back(m);
-    } else if (m.kind == pike::ai::ModelKind::kImage) {
-      has_image = true;
-      bridge.models.push_back(m);
-    }
-  }
-  if (!has_classifier && !has_image) {
-    pipeline.SetCodemodeModelBridge(std::nullopt);
-    return;
-  }
-  if (has_classifier) {
-    bridge.classify =
-        [&adapter](
-            std::string_view /*provider*/, std::string_view model_id,
-            std::string_view context_json,
-            pike::tools::CodemodeHostCallback on_complete) -> pike::AsyncOp {
-      return adapter.StartClassify(
-          model_id, context_json, std::chrono::seconds{60},
-          [cb = std::move(on_complete)](pike::Result<std::string> res) mutable {
-            if (!cb) return;
-            if (!res.has_value()) {
-              cb(pike::tools::CodemodeHostOutcome{
-                  .success = false,
-                  .error = std::move(res.error()),
-              });
-              return;
-            }
-            cb(pike::tools::CodemodeHostOutcome{
-                .success = true,
-                .content = *res,
-                .structured_json = std::move(*res),
-                .has_structured_json = true,
-            });
-          });
-    };
-  }
-  if (has_image) {
-    bridge.generate_images =
-        [&adapter](
-            std::string_view /*provider*/, std::string_view model_id,
-            std::string_view context_json,
-            pike::tools::CodemodeHostCallback on_complete) -> pike::AsyncOp {
-      return adapter.StartGenerateImages(
-          model_id, context_json, std::chrono::seconds{120},
-          [cb = std::move(on_complete)](pike::Result<std::string> res) mutable {
-            if (!cb) return;
-            if (!res.has_value()) {
-              cb(pike::tools::CodemodeHostOutcome{
-                  .success = false,
-                  .error = std::move(res.error()),
-              });
-              return;
-            }
-            cb(pike::tools::CodemodeHostOutcome{
-                .success = true,
-                .content = *res,
-                .structured_json = std::move(*res),
-                .has_structured_json = true,
-            });
-          });
-    };
-  }
-  pipeline.SetCodemodeModelBridge(std::move(bridge));
-}
-
 std::vector<std::string> SplitCsvTokens(
     const std::vector<std::string>& inputs) {
   std::vector<std::string> out;
@@ -373,7 +295,7 @@ struct FrontendRuntime::Impl {
   pike::session::SessionCoordinator::Config session_config{};
   std::string session_dir{};
   std::string workspace_root{};
-  std::string agent_dir{};
+  std::string config_dir{};
   std::string provider{};
   std::vector<std::string> model_ids{};
   std::vector<pike::ai::ModelInfo> available_models{};
@@ -568,7 +490,6 @@ struct FrontendRuntime::Impl {
     pipeline = std::make_unique<pike::tools::ToolPipeline>(
         loop,
         pike::tools::ToolPipeline::Config{.workspace_root = workspace_root});
-    ConfigureCodemodeModelBridge(*adapter, *pipeline);
 
     pike::tools::ToolSelectionOptions sel;
     sel.no_tools = options.tools.no_tools;
@@ -579,9 +500,6 @@ struct FrontendRuntime::Impl {
     sel.exclude_tools = SplitCsvTokens(options.tools.exclude_tools);
     sel.settings_default_tools =
         initial_resources.settings.merged.default_tools;
-    sel.codemode_mode = initial_resources.settings.merged.codemode.mode;
-    sel.codemode_inline_budget =
-        initial_resources.settings.merged.codemode.inline_budget;
     pipeline->ConfigureToolSelection(sel);
   }
 
@@ -591,7 +509,7 @@ struct FrontendRuntime::Impl {
     }
     const pike::tools::LoadMcpConfigOptions mcp_cfg_opts{
         .cwd = workspace_root,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .project_trusted = project_trusted,
     };
     std::optional<pike::Result<pike::tools::McpHost>> mcp_result{};
@@ -631,7 +549,7 @@ struct FrontendRuntime::Impl {
     CancelPendingMcpStartup();
     const pike::tools::LoadMcpConfigOptions mcp_cfg_opts{
         .cwd = workspace_root,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .project_trusted = project_trusted,
     };
     auto finished = std::make_shared<bool>(false);
@@ -731,10 +649,6 @@ struct FrontendRuntime::Impl {
       }
     }
 
-    if (adapter && pipeline) {
-      ConfigureCodemodeModelBridge(*adapter, *pipeline);
-    }
-
     if (adapter && !available_models.empty()) {
       const bool active_still_exists =
           !session_config.model.empty() &&
@@ -775,7 +689,7 @@ struct FrontendRuntime::Impl {
     }
     const pike::tools::LoadMcpConfigOptions reload_opts{
         .cwd = workspace_root,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .project_trusted = project_trusted,
     };
     active_mcp_reload_op.Cancel();
@@ -883,8 +797,7 @@ struct FrontendRuntime::Impl {
                           "MCP HTTP server '" + cmd.server + "' not found"));
           return {};
         }
-        auto removed = pike::tools::McpHost::RemoveOAuthCredential(
-            *url, pike::config::McpCredentialsPath(agent_dir));
+        auto removed = pike::tools::McpHost::RemoveOAuthCredential(*url);
         if (!removed.has_value()) {
           done(std::unexpected(removed.error()));
           return {};
@@ -976,7 +889,7 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   pike::config::ResourceLoader loader{options.resources};
   PIKE_ASSIGN_OR_RETURN(pike::config::ResourceSnapshot initial_resources,
                         loader.Reload());
-  impl->agent_dir = initial_resources.agent_dir;
+  impl->config_dir = initial_resources.config_dir;
   const bool project_trusted = initial_resources.trust.trusted;
 
   if (!max_retries.has_value()) {

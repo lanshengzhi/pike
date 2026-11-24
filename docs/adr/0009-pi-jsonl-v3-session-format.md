@@ -1,6 +1,6 @@
 # Adopt pi JSONL v3 as the Authoritative Session Format
 
-Status: accepted
+Status: superseded by [ADR-0014](./0014-zero-legacy-coding-engine-architecture.md)
 
 ## Context
 

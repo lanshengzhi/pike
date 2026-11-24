@@ -53,22 +53,23 @@ struct ResolvedSessionPath {
   std::string cwd{};
 };
 
-// Resolves PIKE_AGENT_DIR, then `$HOME/.pike/agent` (ADR-0008).
-[[nodiscard]] Result<std::string> DefaultAgentDir();
+// Resolves PIKE_DATA_DIR, then `$XDG_DATA_HOME/pike`, then
+// `$HOME/.local/share/pike`.
+[[nodiscard]] Result<std::string> DefaultDataDir();
 
-// Encodes `cwd` into pi's safe session directory name:
+// Encodes `cwd` into a safe session directory name:
 // strips leading `/` or `\` and replaces `/`, `\`, and `:` with `-`, wrapped
 // in `--...--`.
 [[nodiscard]] std::string EncodeSessionCwd(std::string_view cwd);
 
-// Computes `<agent-dir>/sessions` without creating it.
+// Computes `<data-dir>/sessions` without creating it.
 [[nodiscard]] Result<std::string> DefaultSessionsRootDir(
-    std::string_view agent_dir = {});
+    std::string_view data_dir = {});
 
-// Computes `<agent-dir>/sessions/--<encoded-cwd>--` without creating it.
+// Computes `<data-dir>/sessions/--<encoded-cwd>--` without creating it.
 // Empty `cwd` uses the current process working directory.
 [[nodiscard]] Result<std::string> DefaultSessionDirForCwd(
-    std::string_view cwd = {}, std::string_view agent_dir = {});
+    std::string_view cwd = {}, std::string_view data_dir = {});
 
 // Resolves explicit `session_dir`, else `PIKE_SESSION_DIR`, else
 // `DefaultSessionDirForCwd(cwd)` without creating any directory.
@@ -87,7 +88,7 @@ struct ResolvedSessionPath {
     std::string_view session_dir = {}, std::string_view cwd = {});
 
 // Lists persisted JSONL v3 sessions across all project directories under
-// `<agent-dir>/sessions/` (or all sessions inside an explicit `session_dir`
+// `<data-dir>/sessions/` (or all sessions inside an explicit `session_dir`
 // without cwd filtering). Never creates directories or files.
 [[nodiscard]] Result<std::vector<SessionSummary>> ListAllPersistedSessions(
     std::string_view session_dir = {});

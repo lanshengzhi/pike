@@ -161,8 +161,8 @@ struct ExportSession {
   std::optional<HtmlExportColors> theme_colors{};
 };
 
-// Explicit operator Project Trust update (`/trust`, ADR-0008). Idle-only.
-// Persists `<agent-dir>/trust.json` for durable choices (or updates session
+// Explicit operator Project Trust update (`/trust`). Idle-only.
+// Persists `<config-dir>/trust.json` for durable choices (or updates session
 // trust state for session-only choices) and immediately reloads resources.
 enum class ProjectTrustAction : std::uint8_t {
   kTrust = 0,
@@ -234,12 +234,11 @@ struct SetAutoRetry {
 // Aborts an active retry backoff timer without cancelling unrelated work.
 struct AbortRetry {};
 
-// Persists a partial user settings patch into `<agent-dir>/settings.json`,
+// Persists a partial user settings patch into `<config-dir>/config.json`,
 // refreshes the merged settings in the Read Model and runtime coordinator
-// configuration (queue delivery, auto-compaction, auto-retry, codemode), and
-// publishes a lightweight SessionSettingsChanged patch without restarting MCP
-// servers or rescanning skills/context files (matching pi's /settings and
-// /scoped-models behavior, ADR-0004, ADR-0008). Allowed while a Prompt Run is
+// configuration (queue delivery, auto-compaction, auto-retry), and publishes a
+// lightweight SessionSettingsChanged patch without restarting MCP servers or
+// rescanning skills/context files (ADR-0004). Allowed while a Prompt Run is
 // active.
 struct UpdateUserSettings {
   pike::config::UserSettingsPatch patch{};

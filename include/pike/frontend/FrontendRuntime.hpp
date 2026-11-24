@@ -125,10 +125,9 @@ class FrontendRuntime {
   CycleThinkingLevel();
 
   // Re-fetches the model catalog asynchronously on the EventLoop without
-  // blocking (ADR-0011, ADR-0012), updating AvailableModels(), ModelIds(),
-  // ScopedModels(), adapter routing metadata, and the codemode model bridge.
-  // In offline mode or with MockAdapter, completes synchronously as a no-op
-  // without performing network I/O.
+  // blocking, updating AvailableModels(), ModelIds(), ScopedModels(), and
+  // adapter routing metadata. In offline mode or with MockAdapter, completes
+  // synchronously as a no-op without performing network I/O.
   [[nodiscard]] pike::AsyncOp RefreshModels(
       ModelRefreshCallback on_complete = {});
 

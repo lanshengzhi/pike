@@ -1,8 +1,6 @@
 #include "pike/config/AgentPaths.hpp"
 
-#include <cerrno>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <limits.h>
 #include <string>
@@ -29,6 +27,32 @@ std::string NormalizeLexical(const fs::path& p) {
     out.pop_back();
   }
   return out;
+}
+
+pike::Result<std::string> ResolveXdgDir(std::string_view override_dir,
+                                        const char* pike_env_var,
+                                        const char* xdg_env_var,
+                                        std::string_view home_suffix,
+                                        std::string_view label) {
+  if (!override_dir.empty()) {
+    return ResolvePath(override_dir);
+  }
+  if (const char* env = std::getenv(pike_env_var);
+      env != nullptr && env[0] != '\0') {
+    return ResolvePath(env);
+  }
+  if (const char* xdg = std::getenv(xdg_env_var);
+      xdg != nullptr && xdg[0] != '\0') {
+    return ResolvePath(std::string{xdg} + "/pike");
+  }
+  if (const char* home = std::getenv("HOME");
+      home != nullptr && home[0] != '\0') {
+    return ResolvePath(std::string{home} + "/" + std::string{home_suffix});
+  }
+  return pike::Fail(pike::ErrorCode::kNotFound,
+                    "cannot resolve " + std::string{label} + ": set " +
+                        std::string{pike_env_var} + ", " +
+                        std::string{xdg_env_var} + ", or HOME");
 }
 
 }  // namespace
@@ -94,59 +118,74 @@ bool IsPathWithin(std::string_view root, std::string_view candidate) {
          norm_candidate[norm_root.size()] == '/';
 }
 
-pike::Result<std::string> ResolveAgentDir(std::string_view override_dir) {
+pike::Result<std::string> ResolveConfigDir(std::string_view override_dir) {
+  return ResolveXdgDir(override_dir, "PIKE_CONFIG_DIR", "XDG_CONFIG_HOME",
+                       ".config/pike", "config directory");
+}
+
+pike::Result<std::string> DefaultConfigDir() { return ResolveConfigDir({}); }
+
+pike::Result<std::string> ResolveDataDir(std::string_view override_dir) {
+  return ResolveXdgDir(override_dir, "PIKE_DATA_DIR", "XDG_DATA_HOME",
+                       ".local/share/pike", "data directory");
+}
+
+pike::Result<std::string> DefaultDataDir() { return ResolveDataDir({}); }
+
+pike::Result<std::string> ResolveStateDir(std::string_view override_dir) {
+  return ResolveXdgDir(override_dir, "PIKE_STATE_DIR", "XDG_STATE_HOME",
+                       ".local/state/pike", "state directory");
+}
+
+pike::Result<std::string> DefaultStateDir() { return ResolveStateDir({}); }
+
+pike::Result<std::string> ResolveRuntimeDir(std::string_view override_dir) {
   if (!override_dir.empty()) {
     return ResolvePath(override_dir);
   }
-  if (const char* env = std::getenv("PIKE_AGENT_DIR");
+  if (const char* env = std::getenv("PIKE_RUNTIME_DIR");
       env != nullptr && env[0] != '\0') {
     return ResolvePath(env);
   }
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && home[0] != '\0') {
-    return ResolvePath(std::string{home} + "/.pike/agent");
+  if (const char* xdg = std::getenv("XDG_RUNTIME_DIR");
+      xdg != nullptr && xdg[0] != '\0') {
+    return ResolvePath(std::string{xdg} + "/pike");
   }
-  return pike::Fail(
-      pike::ErrorCode::kNotFound,
-      "cannot resolve Agent Directory: set PIKE_AGENT_DIR or HOME");
+  return ResolvePath("/tmp/pike-" + std::to_string(::getuid()));
 }
 
-pike::Result<std::string> DefaultAgentDir() { return ResolveAgentDir({}); }
+pike::Result<std::string> DefaultRuntimeDir() { return ResolveRuntimeDir({}); }
 
 std::string ProjectConfigDir(std::string_view cwd) {
   return ResolvePath(kProjectConfigDirName, cwd);
 }
 
-std::string UserSettingsPath(std::string_view agent_dir) {
-  return ResolvePath("settings.json", agent_dir);
+std::string UserConfigPath(std::string_view config_dir) {
+  return ResolvePath("config.json", config_dir);
 }
 
-std::string ProjectSettingsPath(std::string_view cwd) {
-  return ResolvePath("settings.json", ProjectConfigDir(cwd));
+std::string ProjectConfigPath(std::string_view cwd) {
+  return ResolvePath("config.json", ProjectConfigDir(cwd));
 }
 
-std::string TrustStorePath(std::string_view agent_dir) {
-  return ResolvePath("trust.json", agent_dir);
+std::string TrustStorePath(std::string_view config_dir) {
+  return ResolvePath("trust.json", config_dir);
 }
 
-std::string UserMcpConfigPath(std::string_view agent_dir) {
-  return ResolvePath("mcp.json", agent_dir);
+std::string UserMcpConfigPath(std::string_view config_dir) {
+  return ResolvePath("mcp.json", config_dir);
 }
 
 std::string ProjectMcpConfigPath(std::string_view cwd) {
   return ResolvePath("mcp.json", ProjectConfigDir(cwd));
 }
 
-std::string McpCredentialsPath(std::string_view agent_dir) {
-  return ResolvePath("mcp-credentials.json", agent_dir);
+std::string KeybindingsPath(std::string_view config_dir) {
+  return ResolvePath("keybindings.json", config_dir);
 }
 
-std::string KeybindingsPath(std::string_view agent_dir) {
-  return ResolvePath("keybindings.json", agent_dir);
-}
-
-std::string UserSkillsDir(std::string_view agent_dir) {
-  return ResolvePath("skills", agent_dir);
+std::string UserSkillsDir(std::string_view config_dir) {
+  return ResolvePath("skills", config_dir);
 }
 
 std::string ProjectSkillsDir(std::string_view cwd) {
@@ -161,20 +200,40 @@ std::string UserAgentsSkillsDir() {
   return {};
 }
 
-std::string UserPromptsDir(std::string_view agent_dir) {
-  return ResolvePath("prompts", agent_dir);
+std::string UserPromptsDir(std::string_view config_dir) {
+  return ResolvePath("prompts", config_dir);
 }
 
 std::string ProjectPromptsDir(std::string_view cwd) {
   return ResolvePath("prompts", ProjectConfigDir(cwd));
 }
 
-std::string UserThemesDir(std::string_view agent_dir) {
-  return ResolvePath("themes", agent_dir);
+std::string UserThemesDir(std::string_view config_dir) {
+  return ResolvePath("themes", config_dir);
 }
 
 std::string ProjectThemesDir(std::string_view cwd) {
   return ResolvePath("themes", ProjectConfigDir(cwd));
+}
+
+std::string DatabasePath(std::string_view data_dir) {
+  return ResolvePath("pike.db", data_dir);
+}
+
+std::string McpCredentialsPath(std::string_view data_dir) {
+  return ResolvePath("mcp-credentials.json", data_dir);
+}
+
+std::string ArtifactsDir(std::string_view state_dir) {
+  return ResolvePath("artifacts", state_dir);
+}
+
+std::string SnapshotsDir(std::string_view state_dir) {
+  return ResolvePath("snapshots", state_dir);
+}
+
+std::string DaemonSocketPath(std::string_view runtime_dir) {
+  return ResolvePath("daemon.sock", runtime_dir);
 }
 
 }  // namespace pike::config

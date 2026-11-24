@@ -24,4 +24,4 @@ Evaluate repository structure, boundaries, diagnostics, and verification loops a
 
 ## Consequences
 
-Mechanical invariants live in `scripts/check_*.py` and `CMakeLists.txt`; judgement stays in review. Source code and `spec/pi/` remain the single source of truth to keep context cost and drift near zero.
+Mechanical invariants live in `scripts/check_*.py` and `CMakeLists.txt`; judgement stays in review. Source code remains the single source of truth to keep context cost and drift near zero.

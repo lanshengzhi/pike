@@ -466,8 +466,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ToolRenderers: grep, find, ls, codemode, tool_search, and generic/MCP "
-    "fallback") {
+    "ToolRenderers: grep, find, ls, tool_search, and generic/MCP fallback") {
   const Theme theme = Theme::Dark(/*true_color=*/true);
 
   const std::string grep_content = MakeNumberedLines("src/file.cpp:", 20);
@@ -511,36 +510,6 @@ TEST_CASE(
   CHECK(ls_plain.find("ls . (limit 20)") != std::string::npos);
   CHECK(ls_plain.find("... (2 more lines, Ctrl+O to expand)") !=
         std::string::npos);
-
-  const ToolCardInput codemode_in{
-      .tool_name = "codemode",
-      .arguments_json = R"({"code":"const a = 1;\nreturn a;"})",
-      .content = "1",
-      .state = ToolCardState::kSuccess,
-  };
-  const std::string cm_collapsed = StripAnsi(JoinLines(RenderToolExecutionCard(
-      codemode_in, 90, theme, ToolCardOptions{.expanded = false})));
-  CHECK(cm_collapsed.find("codemode const a = 1; (+1 lines)") !=
-        std::string::npos);
-  const std::string cm_expanded = StripAnsi(JoinLines(RenderToolExecutionCard(
-      codemode_in, 90, theme, ToolCardOptions{.expanded = true})));
-  CHECK(cm_expanded.find("return a;") != std::string::npos);
-
-  const ToolCardInput codemode_raw_js{
-      .tool_name = "codemode",
-      .arguments_json = "{ const x = 40;\nreturn x + 2; }",
-      .content = "42",
-      .state = ToolCardState::kSuccess,
-  };
-  const std::string cm_raw_collapsed =
-      StripAnsi(JoinLines(RenderToolExecutionCard(
-          codemode_raw_js, 90, theme, ToolCardOptions{.expanded = false})));
-  CHECK(cm_raw_collapsed.find("codemode { const x = 40; (+1 lines)") !=
-        std::string::npos);
-  const std::string cm_raw_expanded =
-      StripAnsi(JoinLines(RenderToolExecutionCard(
-          codemode_raw_js, 90, theme, ToolCardOptions{.expanded = true})));
-  CHECK(cm_raw_expanded.find("return x + 2; }") != std::string::npos);
 
   const ToolCardInput ts_in{
       .tool_name = "tool_search",

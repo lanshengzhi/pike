@@ -49,7 +49,6 @@ std::string JoinAppendSystemPrompts(const std::vector<std::string>& parts) {
 }
 
 void ApplySettingsToConfig(SessionCoordinator::Config& config,
-                           pike::tools::ToolPipeline& pipeline,
                            const pike::config::Settings& merged) {
   config.compaction.enabled = merged.compaction.enabled;
   config.compaction.reserve_tokens = merged.compaction.reserve_tokens;
@@ -67,8 +66,6 @@ void ApplySettingsToConfig(SessionCoordinator::Config& config,
       std::chrono::milliseconds{merged.retry.base_delay_ms};
   config.recovery.max_retry_delay =
       std::chrono::milliseconds{merged.retry.max_agent_delay_ms};
-  pipeline.SetCodemodeConfig(merged.codemode.mode,
-                             merged.codemode.inline_budget);
 }
 
 void RebuildSystemPromptForSnapshot(
@@ -106,10 +103,10 @@ namespace detail {
 ReadResources ProjectResources(const pike::config::ResourceSnapshot& snap,
                                std::uint64_t reload_generation) {
   ReadResources out;
-  out.agent_dir = snap.agent_dir;
+  out.config_dir = snap.config_dir;
   out.project_trusted = snap.trust.trusted;
   out.has_trust_requiring_resources = snap.trust.has_trust_requiring_resources;
-  out.enable_skill_commands = snap.settings.merged.enable_skill_commands;
+  out.enable_skill_commands = snap.settings.merged.tui.enable_skill_commands;
   out.reload_generation = reload_generation;
   out.context_files.reserve(snap.context_files.size());
   for (const pike::config::ContextFile& cf : snap.context_files) {
@@ -183,11 +180,11 @@ std::optional<std::string> InitializeResourcesForReadModel(
   }
   if (snapshot.has_value()) {
     const pike::config::Settings& merged = snapshot->settings.merged;
-    ApplySettingsToConfig(config, pipeline, merged);
+    ApplySettingsToConfig(config, merged);
     if (config.thinking == pike::ai::ThinkingLevel::kOff &&
-        merged.default_thinking_level.has_value()) {
+        merged.default_thinking.has_value()) {
       if (const auto parsed =
-              pike::ai::ParseThinkingLevel(*merged.default_thinking_level);
+              pike::ai::ParseThinkingLevel(*merged.default_thinking);
           parsed.has_value()) {
         config.thinking = *parsed;
         if (history.entries().empty()) {
@@ -218,7 +215,7 @@ void SessionCoordinator::Impl::EnsureResourceLoader() {
 
 void SessionCoordinator::Impl::ApplySettingsToRuntime(
     const pike::config::Settings& merged) {
-  ApplySettingsToConfig(config, pipeline, merged);
+  ApplySettingsToConfig(config, merged);
 }
 
 void SessionCoordinator::Impl::RebuildSystemPromptSections() {
@@ -235,9 +232,9 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
 
   std::optional<std::string> updated_thinking;
   if (config.thinking == pike::ai::ThinkingLevel::kOff &&
-      merged.default_thinking_level.has_value()) {
+      merged.default_thinking.has_value()) {
     if (const auto parsed =
-            pike::ai::ParseThinkingLevel(*merged.default_thinking_level);
+            pike::ai::ParseThinkingLevel(*merged.default_thinking);
         parsed.has_value()) {
       config.thinking = *parsed;
       if (history.entries().empty()) {
@@ -264,7 +261,7 @@ std::string SessionCoordinator::Impl::ExpandUserPrompt(std::string_view text) {
     return std::string{text};
   }
   std::string expanded{text};
-  if (current_resources->settings.merged.enable_skill_commands) {
+  if (current_resources->settings.merged.tui.enable_skill_commands) {
     expanded =
         pike::config::ExpandSkillCommand(expanded, current_resources->skills);
   }
@@ -304,9 +301,9 @@ Result<void> SessionCoordinator::Impl::SubmitSetProjectTrust(
       !resource_loader->options().cwd.empty() ? resource_loader->options().cwd
                                               : broker.State().cwd);
   PIKE_ASSIGN_OR_RETURN(
-      std::string agent_dir,
-      pike::config::ResolveAgentDir(resource_loader->options().agent_dir));
-  const pike::config::ProjectTrustStore store{agent_dir};
+      std::string config_dir,
+      pike::config::ResolveConfigDir(resource_loader->options().config_dir));
+  const pike::config::ProjectTrustStore store{config_dir};
 
   switch (command.action) {
     case ProjectTrustAction::kTrust:
@@ -475,19 +472,20 @@ Result<void> SessionCoordinator::Impl::SubmitManageMcp(
 
 Result<void> SessionCoordinator::Impl::SubmitUpdateUserSettings(
     const UpdateUserSettings& command) {
-  std::string agent_dir;
-  if (current_resources.has_value() && !current_resources->agent_dir.empty()) {
-    agent_dir = current_resources->agent_dir;
+  std::string config_dir;
+  if (current_resources.has_value() && !current_resources->config_dir.empty()) {
+    config_dir = current_resources->config_dir;
   } else {
     EnsureResourceLoader();
-    PIKE_ASSIGN_OR_RETURN(agent_dir, pike::config::ResolveAgentDir(
-                                         resource_loader->options().agent_dir));
+    PIKE_ASSIGN_OR_RETURN(
+        config_dir,
+        pike::config::ResolveConfigDir(resource_loader->options().config_dir));
   }
-  if (agent_dir.empty()) {
+  if (config_dir.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
-                "agent directory is not configured");
+                "config directory is not configured");
   }
-  PIKE_TRY(pike::config::UpdateUserSettings(agent_dir, command.patch));
+  PIKE_TRY(pike::config::UpdateUserSettings(config_dir, command.patch));
 
   const std::string cwd =
       current_resources.has_value() && !current_resources->cwd.empty()
@@ -496,7 +494,7 @@ Result<void> SessionCoordinator::Impl::SubmitUpdateUserSettings(
   const bool trusted =
       current_resources.has_value() ? current_resources->trust.trusted : false;
   pike::config::LoadedSettings reloaded =
-      pike::config::LoadSettings(cwd, agent_dir, trusted);
+      pike::config::LoadSettings(cwd, config_dir, trusted);
   const pike::config::Settings merged = reloaded.merged;
   if (current_resources.has_value()) {
     current_resources->settings = std::move(reloaded);

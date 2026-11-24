@@ -38,7 +38,7 @@ using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
 using pike::session::CustomEntryRecord;
 using pike::session::CustomMessageRecord;
-using pike::session::DefaultAgentDir;
+using pike::session::DefaultDataDir;
 using pike::session::DefaultSessionDirForCwd;
 using pike::session::EncodeSessionCwd;
 using pike::session::IsValidSessionId;
@@ -100,19 +100,18 @@ std::vector<std::string> SplitNonEmptyLines(const std::string& text) {
 
 }  // namespace
 
-TEST_CASE(
-    "SessionDirectory: encodes cwd and resolves Agent Directory matching pi") {
+TEST_CASE("SessionDirectory: encodes cwd and resolves XDG Data Directory") {
   CHECK(EncodeSessionCwd("/home/dev/project") == "--home-dev-project--");
   CHECK(EncodeSessionCwd("/tmp/a/b:c") == "--tmp-a-b-c--");
   CHECK(EncodeSessionCwd("C:\\work\\repo") == "--C--work-repo--");
 
   pike::test::TempSessionDb temp;
-  REQUIRE(::setenv("PIKE_AGENT_DIR", temp.dir().c_str(), 1) == 0);
-  auto agent_dir = DefaultAgentDir();
+  REQUIRE(::setenv("PIKE_DATA_DIR", temp.dir().c_str(), 1) == 0);
+  auto data_dir = DefaultDataDir();
   auto sess_dir = DefaultSessionDirForCwd("/home/dev/project");
-  REQUIRE(::unsetenv("PIKE_AGENT_DIR") == 0);
-  REQUIRE(agent_dir.has_value());
-  CHECK(*agent_dir == temp.dir());
+  REQUIRE(::unsetenv("PIKE_DATA_DIR") == 0);
+  REQUIRE(data_dir.has_value());
+  CHECK(*data_dir == temp.dir());
   REQUIRE(sess_dir.has_value());
   CHECK(*sess_dir == temp.dir() + "/sessions/--home-dev-project--");
 

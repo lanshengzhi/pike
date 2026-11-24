@@ -173,9 +173,6 @@ std::string DefaultToolSnippet(std::string_view name) {
   if (name == "ls") {
     return "List directory contents";
   }
-  if (name == "codemode") {
-    return "Execute JavaScript calling tools asynchronously via tools.*";
-  }
   if (name == "tool_search") {
     return "Search deferred tools and activate matching tools";
   }

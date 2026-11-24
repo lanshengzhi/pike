@@ -330,18 +330,17 @@ TEST_CASE(
   std::filesystem::create_directories(project_dir, fs_ec);
   REQUIRE_FALSE(fs_ec);
 
-  REQUIRE(WriteFile(agent_dir + "/settings.json",
-                    R"({"customUserExtra":{"keep":true},"theme":"dark"})"));
+  REQUIRE(
+      WriteFile(agent_dir + "/config.json",
+                R"({"customUserExtra":{"keep":true},"tui":{"theme":"dark"}})"));
 
   pike::config::UserSettingsPatch patch;
   patch.default_provider = "anthropic";
   patch.default_model = "claude-sonnet-4-5";
-  patch.default_thinking_level = "medium";
+  patch.default_thinking = "medium";
   patch.model_thinking_levels.emplace("anthropic/claude-sonnet-4-5", "high");
   patch.model_thinking_levels.emplace("xai/grok-3-alias", "low");
-  patch.transport = "websocket";
   patch.http_idle_timeout_ms = 0;  // serialized as "disabled"
-  patch.cache_warming = "streaming";
   patch.show_cache_miss_notices = true;
   patch.quiet_startup = "header";
   patch.default_project_trust = pike::config::DefaultProjectTrust::kAlways;
@@ -363,51 +362,49 @@ TEST_CASE(
 
   REQUIRE(pike::config::UpdateUserSettings(agent_dir, patch).has_value());
 
-  const std::string raw = ReadFile(agent_dir + "/settings.json");
+  const std::string raw = ReadFile(agent_dir + "/config.json");
   CHECK(raw.find("customUserExtra") != std::string::npos);
   CHECK(raw.find("\"disabled\"") != std::string::npos);
   CHECK(raw.find("\"header\"") != std::string::npos);
 
   const pike::config::LoadedSettings loaded =
       pike::config::LoadSettings(project_dir, agent_dir, false);
-  CHECK(loaded.merged.default_provider ==
+  CHECK(loaded.merged.tui.default_provider ==
         std::optional<std::string>{"anthropic"});
   CHECK(loaded.merged.default_model ==
         std::optional<std::string>{"claude-sonnet-4-5"});
-  CHECK(loaded.merged.default_thinking_level ==
-        std::optional<std::string>{"medium"});
-  const auto ov1 =
-      loaded.merged.model_thinking_levels.find("anthropic/claude-sonnet-4-5");
-  REQUIRE(ov1 != loaded.merged.model_thinking_levels.end());
+  CHECK(loaded.merged.default_thinking == std::optional<std::string>{"medium"});
+  const auto ov1 = loaded.merged.tui.model_thinking_levels.find(
+      "anthropic/claude-sonnet-4-5");
+  REQUIRE(ov1 != loaded.merged.tui.model_thinking_levels.end());
   CHECK(ov1->second == "high");
-  const auto ov2 = loaded.merged.model_thinking_levels.find("xai/grok-3-alias");
-  REQUIRE(ov2 != loaded.merged.model_thinking_levels.end());
+  const auto ov2 =
+      loaded.merged.tui.model_thinking_levels.find("xai/grok-3-alias");
+  REQUIRE(ov2 != loaded.merged.tui.model_thinking_levels.end());
   CHECK(ov2->second == "low");
-  CHECK(loaded.merged.transport == "websocket");
   CHECK(loaded.merged.http_idle_timeout_ms == std::optional<std::uint64_t>{0});
-  CHECK(loaded.merged.cache_warming == "streaming");
-  CHECK(loaded.merged.show_cache_miss_notices);
-  CHECK(loaded.merged.quiet_startup == "header");
+  CHECK(loaded.merged.tui.show_cache_miss_notices);
+  CHECK(loaded.merged.tui.quiet_startup == "header");
   CHECK(loaded.merged.default_project_trust ==
         pike::config::DefaultProjectTrust::kAlways);
-  CHECK(loaded.merged.double_escape_action == "fork");
-  CHECK(loaded.merged.tree_filter_mode == "user-only");
-  CHECK_FALSE(loaded.merged.enable_skill_commands);
-  CHECK(loaded.merged.terminal.image_width_cells == 120);
-  CHECK_FALSE(loaded.merged.images.auto_resize);
-  CHECK(loaded.merged.images.block_images);
-  CHECK(loaded.merged.editor_padding_x == 2);
-  CHECK(loaded.merged.output_pad == 0);
-  CHECK(loaded.merged.autocomplete_max_visible == 15);
-  CHECK(loaded.merged.terminal.show_terminal_progress);
-  CHECK(loaded.merged.markdown.mermaid == "final");
-  CHECK(loaded.merged.fullscreen_scrollbar == "hidden");
-  CHECK(loaded.merged.fullscreen_wheel_scroll_lines == "5");
+  CHECK(loaded.merged.tui.double_escape_action == "fork");
+  CHECK(loaded.merged.tui.tree_filter_mode == "user-only");
+  CHECK_FALSE(loaded.merged.tui.enable_skill_commands);
+  CHECK(loaded.merged.tui.terminal.image_width_cells == 120);
+  CHECK_FALSE(loaded.merged.tui.images.auto_resize);
+  CHECK(loaded.merged.tui.images.block_images);
+  CHECK(loaded.merged.tui.editor_padding_x == 2);
+  CHECK(loaded.merged.tui.output_pad == 0);
+  CHECK(loaded.merged.tui.autocomplete_max_visible == 15);
+  CHECK(loaded.merged.tui.terminal.show_terminal_progress);
+  CHECK(loaded.merged.tui.markdown.mermaid == "final");
+  CHECK(loaded.merged.tui.fullscreen_scrollbar == "hidden");
+  CHECK(loaded.merged.tui.fullscreen_wheel_scroll_lines == "5");
   CHECK(loaded.merged.enabled_models ==
         std::vector<std::string>{"anthropic/claude-sonnet-4-5"});
 
-  // Clear one per-model override, clear enabledModels, switch
-  // quietStartup=true.
+  // Clear one per-model override, clear enabled_models, switch
+  // quiet_startup=true.
   pike::config::UserSettingsPatch patch2;
   patch2.model_thinking_levels.emplace("xai/grok-3-alias", std::nullopt);
   patch2.clear_enabled_models = true;
@@ -417,23 +414,23 @@ TEST_CASE(
 
   const pike::config::LoadedSettings reloaded =
       pike::config::LoadSettings(project_dir, agent_dir, false);
-  CHECK(reloaded.merged.model_thinking_levels.contains(
+  CHECK(reloaded.merged.tui.model_thinking_levels.contains(
       "anthropic/claude-sonnet-4-5"));
   CHECK_FALSE(
-      reloaded.merged.model_thinking_levels.contains("xai/grok-3-alias"));
+      reloaded.merged.tui.model_thinking_levels.contains("xai/grok-3-alias"));
   CHECK(reloaded.merged.enabled_models.empty());
-  CHECK(reloaded.merged.quiet_startup == "true");
-  CHECK(reloaded.merged.fullscreen_wheel_scroll_lines == "auto");
+  CHECK(reloaded.merged.tui.quiet_startup == "true");
+  CHECK(reloaded.merged.tui.fullscreen_wheel_scroll_lines == "auto");
 
-  // Corrupt existing settings.json must fail closed and leave file intact.
+  // Corrupt existing config.json must fail closed and leave file intact.
   const std::string corrupt = "{not-valid-json\n";
-  REQUIRE(WriteFile(agent_dir + "/settings.json", corrupt));
+  REQUIRE(WriteFile(agent_dir + "/config.json", corrupt));
   pike::config::UserSettingsPatch fail_patch;
   fail_patch.theme = "light";
   const auto fail_st = pike::config::UpdateUserSettings(agent_dir, fail_patch);
   CHECK_FALSE(fail_st.has_value());
   CHECK(fail_st.error().code == pike::ErrorCode::kParseError);
-  CHECK(ReadFile(agent_dir + "/settings.json") == corrupt);
+  CHECK(ReadFile(agent_dir + "/config.json") == corrupt);
 }
 
 TEST_CASE(
@@ -448,7 +445,7 @@ TEST_CASE(
   ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kThreeModelCatalogJson}};
   ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
 
   TuiOptions opts;
@@ -488,7 +485,7 @@ TEST_CASE(
   CHECK(ctrl.StatusMessage() == "fullscreenScrollbar=hidden");
   CHECK(pike::tui::detail::ParseScrollbarMode("hidden") ==
         ScrollbarMode::kNever);
-  CHECK(ctrl.State().resources.settings.fullscreen_scrollbar == "hidden");
+  CHECK(ctrl.State().resources.settings.tui.fullscreen_scrollbar == "hidden");
 
   PressKey(ctrl, Key::kEscape);
   CHECK(ctrl.Overlays().IsOpen());
@@ -514,9 +511,9 @@ TEST_CASE(
   CHECK(ctrl.Overlays().SettingsSubmenu() == SettingsSubmenuKind::kThemeSingle);
 
   TypeText(ctrl, "light");
-  // Wait for preview side effect without persisting to settings.json yet.
+  // Wait for preview side effect without persisting to config.json yet.
   CHECK(ctrl.ActiveTheme().name() == "light");
-  CHECK(ReadFile(agent_dir + "/settings.json").find("\"light\"") ==
+  CHECK(ReadFile(agent_dir + "/config.json").find("\"light\"") ==
         std::string::npos);
   PressKey(ctrl, Key::kEscape);  // Esc reverts theme to "dark"
   CHECK_FALSE(ctrl.Overlays().IsSettingsSubmenuOpen());
@@ -529,7 +526,7 @@ TEST_CASE(
   PressKey(ctrl, Key::kEnter);
   CHECK_FALSE(ctrl.Overlays().IsSettingsSubmenuOpen());
   CHECK(ctrl.StatusMessage() == "theme=nord");
-  CHECK(ReadFile(agent_dir + "/settings.json").find("\"nord\"") !=
+  CHECK(ReadFile(agent_dir + "/config.json").find("\"nord\"") !=
         std::string::npos);
 
   // Automatic theme mode: configure Light="light", Dark="nord", Apply.
@@ -583,9 +580,9 @@ TEST_CASE(
   CHECK(ctrl.State().thinking_level == "medium");
   const auto after_set =
       pike::config::LoadSettings(dir.Path(), agent_dir, false);
-  const auto ov_it = after_set.merged.model_thinking_levels.find(
+  const auto ov_it = after_set.merged.tui.model_thinking_levels.find(
       "anthropic/claude-sonnet-4-5");
-  REQUIRE(ov_it != after_set.merged.model_thinking_levels.end());
+  REQUIRE(ov_it != after_set.merged.tui.model_thinking_levels.end());
   CHECK(ov_it->second == "medium");
 
   // Clear override (medium at index 2 -> Down -> high(3) -> Down -> clear(4)).
@@ -597,7 +594,7 @@ TEST_CASE(
   PressKey(ctrl, Key::kEnter);
   const auto after_clear =
       pike::config::LoadSettings(dir.Path(), agent_dir, false);
-  CHECK_FALSE(after_clear.merged.model_thinking_levels.contains(
+  CHECK_FALSE(after_clear.merged.tui.model_thinking_levels.contains(
       "anthropic/claude-sonnet-4-5"));
 }
 
@@ -608,14 +605,14 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
   REQUIRE(WriteFile(
-      agent_dir + "/settings.json",
-      R"({"defaultProvider":"xai","defaultModel":"grok-3-alias","enabledModels":["openai/gpt-4o-mini","anthropic/claude-sonnet-4-5"]})"));
+      agent_dir + "/config.json",
+      R"({"tui":{"default_provider":"xai"},"default_model":"grok-3-alias","enabled_models":["openai/gpt-4o-mini","anthropic/claude-sonnet-4-5"]})"));
 
   ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
   ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kThreeModelCatalogJson}};
   ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
 
   TuiOptions opts;
@@ -671,7 +668,8 @@ TEST_CASE(
   CHECK_FALSE(ctrl.Overlays().IsOpen());
   CHECK(ctrl.State().model == "gpt-4o-mini");
   const auto saved = pike::config::LoadSettings(dir.Path(), agent_dir, false);
-  CHECK(saved.merged.default_provider == std::optional<std::string>{"openai"});
+  CHECK(saved.merged.tui.default_provider ==
+        std::optional<std::string>{"openai"});
   CHECK(saved.merged.default_model ==
         std::optional<std::string>{"gpt-4o-mini"});
 
@@ -713,7 +711,7 @@ TEST_CASE(
   ScopedEnv env_models{"PIKE_MOCK_MODELS", std::string{kThreeModelCatalogJson}};
   ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
 
   TuiOptions opts;
@@ -825,8 +823,7 @@ TEST_CASE(
   CHECK(ctrl.State().thinking_level == "high");
   const auto saved_th =
       pike::config::LoadSettings(dir.Path(), agent_dir, false);
-  CHECK(saved_th.merged.default_thinking_level ==
-        std::optional<std::string>{"high"});
+  CHECK(saved_th.merged.default_thinking == std::optional<std::string>{"high"});
 }
 
 TEST_CASE(
@@ -847,7 +844,7 @@ TEST_CASE(
         .name = "srv-" + std::to_string(i),
         .transport = "stdio",
         .enabled = (i % 4 != 3),
-        .exposure = "codemode",
+        .exposure = "deferred",
         .state = states[static_cast<std::size_t>(i % 4)],
         .tool_count = static_cast<std::size_t>(i),
     });

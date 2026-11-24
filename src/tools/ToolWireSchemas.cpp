@@ -1,7 +1,5 @@
 #include "ToolWireSchemas.hpp"
 
-#include "CodemodeSandbox.hpp"
-
 #include <glaze/glaze.hpp>
 
 #include <array>
@@ -79,12 +77,6 @@ struct LsWire {
 struct ToolSearchWire {
   std::optional<std::string> query{};
   std::optional<std::uint64_t> limit{};
-};
-
-// pi parity: raw JavaScript source (`code`), optional leading `// @options:`.
-// Legacy `{ script, timeout_ms }` schema is retired outright.
-struct CodemodeWire {
-  std::optional<std::string> code{};
 };
 
 }  // namespace tool_wire
@@ -229,10 +221,6 @@ constexpr std::array<FieldMeta, 2> kToolSearchFields{{
      .has_minimum = true},
 }};
 
-constexpr std::array<FieldMeta, 1> kCodemodeFields{{
-    {.key = "code", .description = "Raw JavaScript source.", .required = true},
-}};
-
 template <typename W>
 constexpr auto FieldTableFor() {
   if constexpr (std::same_as<W, ReadWire>) {
@@ -253,8 +241,6 @@ constexpr auto FieldTableFor() {
     return kLsFields;
   } else if constexpr (std::same_as<W, ToolSearchWire>) {
     return kToolSearchFields;
-  } else if constexpr (std::same_as<W, CodemodeWire>) {
-    return kCodemodeFields;
   } else {
     static_assert(sizeof(W) == 0, "no schema field table for this wire struct");
   }
@@ -504,7 +490,6 @@ static_assert(FieldTableLockedToStruct<GrepWire>());
 static_assert(FieldTableLockedToStruct<FindWire>());
 static_assert(FieldTableLockedToStruct<LsWire>());
 static_assert(FieldTableLockedToStruct<ToolSearchWire>());
-static_assert(FieldTableLockedToStruct<CodemodeWire>());
 
 template <typename W>
 constexpr std::size_t SchemaLength() {
@@ -548,9 +533,6 @@ constexpr const auto& kToolSearchSchemaText =
     SchemaTextFor<ToolSearchWire>::kValue;
 constexpr std::string_view kToolSearchSchema{kToolSearchSchemaText.chars.data(),
                                              kToolSearchSchemaText.length};
-constexpr const auto& kCodemodeSchemaText = SchemaTextFor<CodemodeWire>::kValue;
-constexpr std::string_view kCodemodeSchema{kCodemodeSchemaText.chars.data(),
-                                           kCodemodeSchemaText.length};
 
 constexpr std::string_view kDefaultActiveTools[] = {"read", "bash", "edit",
                                                     "write"};
@@ -569,9 +551,6 @@ constexpr ToolSpec kToolSpecs[] = {
             "text files, output is truncated to 2000 lines or 50KB (whichever "
             "is hit first). Use offset/limit for large files.",
         .parameters_schema = kReadSchema,
-        .output_summary =
-            "`string | { type: \"image\", data, mimeType, note }`",
-        .has_output_schema = true,
     },
     ToolSpec{
         .name = "bash",
@@ -582,9 +561,6 @@ constexpr ToolSpec kToolSpecs[] = {
             "Execute a bash command in the current working directory. Returns "
             "stdout and stderr. Optionally provide a timeout in seconds.",
         .parameters_schema = kBashSchema,
-        .output_summary = "`{ output, truncated, full_output_path?, exit_code, "
-                          "wall_time_seconds }`",
-        .has_output_schema = true,
     },
     ToolSpec{
         .name = "edit",
@@ -595,8 +571,6 @@ constexpr ToolSpec kToolSpecs[] = {
             "Edit a file with one or more unique, non-overlapping exact-text "
             "replacements, all matched against the original content.",
         .parameters_schema = kEditSchema,
-        .output_summary = "a string",
-        .has_output_schema = false,
     },
     ToolSpec{
         .name = "write",
@@ -607,8 +581,6 @@ constexpr ToolSpec kToolSpecs[] = {
             "Write content to a file, creating missing parent directories and "
             "overwriting an existing file.",
         .parameters_schema = kWriteSchema,
-        .output_summary = "a string",
-        .has_output_schema = false,
     },
     ToolSpec{
         .name = "grep",
@@ -621,8 +593,6 @@ constexpr ToolSpec kToolSpecs[] = {
             "truncated to 100 matches or 50KB (whichever is hit first). Long "
             "lines are truncated to 500 chars.",
         .parameters_schema = kGrepSchema,
-        .output_summary = "a string",
-        .has_output_schema = false,
     },
     ToolSpec{
         .name = "find",
@@ -634,8 +604,6 @@ constexpr ToolSpec kToolSpecs[] = {
             "relative to the search directory. Respects .gitignore. Output is "
             "truncated to 1000 results or 50KB (whichever is hit first).",
         .parameters_schema = kFindSchema,
-        .output_summary = "a string",
-        .has_output_schema = false,
     },
     ToolSpec{
         .name = "ls",
@@ -647,8 +615,6 @@ constexpr ToolSpec kToolSpecs[] = {
             "with '/' suffix for directories. Includes dotfiles. Output is "
             "truncated to 500 entries or 50KB (whichever is hit first).",
         .parameters_schema = kLsSchema,
-        .output_summary = "a string",
-        .has_output_schema = false,
     },
     ToolSpec{
         .name = "tool_search",
@@ -663,21 +629,6 @@ constexpr ToolSpec kToolSpecs[] = {
             "(`tool_search`) to search for the required tools. For MCP tool "
             "discovery, always use `tool_search`.",
         .parameters_schema = kToolSearchSchema,
-        .output_summary = "a string",
-        .has_output_schema = false,
-    },
-    ToolSpec{
-        .name = "codemode",
-        .kind = ToolKind::kCodemode,
-        .read_only = false,
-        .exposure = ToolExposure::kModelOnly,
-        .description =
-            "Run JavaScript that calls other tools. The input is raw "
-            "JavaScript (not JSON, no code fence), run as an async function "
-            "body in a QuickJS sandbox: top-level `await` and `return` work.",
-        .parameters_schema = kCodemodeSchema,
-        .output_summary = "a string",
-        .has_output_schema = false,
     },
 };
 
@@ -956,46 +907,6 @@ pike::Result<ToolSearchArgs> ValidateToolSearch(const ToolCallRequest& call) {
   };
 }
 
-pike::Result<CodemodeArgs> ValidateCodemode(const ToolCallRequest& call) {
-  // Accept either `{"code": "..."}` JSON object OR raw JavaScript source
-  // directly (matching pi's raw JS + grammar-constrained codemode input).
-  // Legacy `{"script": ..., "timeout_ms": ...}` is strictly rejected.
-  std::string_view trimmed = call.arguments;
-  while (!trimmed.empty() &&
-         (trimmed.front() == ' ' || trimmed.front() == '\t' ||
-          trimmed.front() == '\r' || trimmed.front() == '\n')) {
-    trimmed.remove_prefix(1);
-  }
-
-  std::string raw_code;
-  if (trimmed.starts_with('{')) {
-    // Try parsing as JSON object first. If it is valid JSON, enforce strict
-    // CodemodeWire schema (`code` only; rejects legacy
-    // `script`/`timeout_ms`).
-    glz::generic probe{};
-    if (!glz::read<glz::opts{.error_on_unknown_keys = false}>(probe,
-                                                              call.arguments) &&
-        probe.is_object()) {
-      PIKE_ASSIGN_OR_RETURN(
-          auto wire, (ParseArguments<CodemodeWire>(call.name, call.arguments)));
-      if (!wire.code.has_value()) {
-        return std::unexpected(MissingRequired(call.name, "code"));
-      }
-      raw_code = std::move(*wire.code);
-    } else {
-      // Not a valid JSON object — treat as raw JS block `{ ... }`.
-      raw_code = call.arguments;
-    }
-  } else {
-    raw_code = call.arguments;
-  }
-
-  PIKE_ASSIGN_OR_RETURN(ParsedCodemodeSource parsed,
-                        ParseCodemodeSource(raw_code));
-  return CodemodeArgs{.code = std::move(parsed.code),
-                      .options = parsed.options};
-}
-
 }  // namespace
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept { return kToolSpecs; }
@@ -1115,10 +1026,6 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     }
     case ToolKind::kToolSearch: {
       PIKE_ASSIGN_OR_RETURN(ToolSearchArgs args, ValidateToolSearch(call));
-      return ValidatedArgs{std::move(args)};
-    }
-    case ToolKind::kCodemode: {
-      PIKE_ASSIGN_OR_RETURN(CodemodeArgs args, ValidateCodemode(call));
       return ValidatedArgs{std::move(args)};
     }
   }

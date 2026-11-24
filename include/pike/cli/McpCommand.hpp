@@ -10,7 +10,7 @@ namespace pike::cli {
 // `args` contains the arguments following `mcp`. Returns process exit code.
 [[nodiscard]] int RunMcpCommand(std::span<const std::string_view> args,
                                 std::string_view cwd = {},
-                                std::string_view agent_dir = {},
+                                std::string_view config_dir = {},
                                 std::string* output_capture = nullptr,
                                 std::string* error_capture = nullptr);
 

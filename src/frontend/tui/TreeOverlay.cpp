@@ -1528,7 +1528,7 @@ bool OverlayController::HandleTreeActionKey(
       host.OnRequestRender();
       return true;
     }
-    if (!base.resources.settings.branch_summary.skip_prompt &&
+    if (!base.resources.settings.tui.branch_summary.skip_prompt &&
         HasAbandonedBranchRecords(target_id)) {
       tree_.sub_mode = TreeSubMode::kSummaryChoice;
       tree_.pending_target_id = target_id;

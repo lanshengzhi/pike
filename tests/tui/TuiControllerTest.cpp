@@ -165,7 +165,7 @@ TEST_CASE("TuiController: headless commands, overlays, shortcuts, and host") {
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
   ScopedEnv env_editor{"EDITOR", std::string{"fake-vim"}};
 
   TuiOptions opts;
@@ -346,7 +346,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -434,7 +434,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -550,7 +550,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -1074,7 +1074,8 @@ TEST_CASE("TuiController: wires settings.outputPad into transcript rendering") {
   REQUIRE(!dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
   std::filesystem::create_directories(agent_dir);
-  REQUIRE(WriteFile(agent_dir + "/settings.json", R"({"outputPad": 3})"));
+  REQUIRE(
+      WriteFile(agent_dir + "/config.json", R"({"tui":{"output_pad": 3}})"));
 
   ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
   ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
@@ -1082,7 +1083,7 @@ TEST_CASE("TuiController: wires settings.outputPad into transcript rendering") {
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -1129,7 +1130,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -1244,7 +1245,7 @@ TEST_CASE(
     ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
     ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
     ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -1307,7 +1308,7 @@ TEST_CASE(
     ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"0"}};
     ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
     ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -1368,7 +1369,7 @@ TEST_CASE(
     ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
     ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
     ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
     ScopedEnv env_editor{"EDITOR", std::string{"fake-vim"}};
 
     TuiOptions opts;
@@ -1461,7 +1462,7 @@ TEST_CASE(
     ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
     ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
     ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -1521,8 +1522,8 @@ TEST_CASE(
   const std::string agent = dir.Path() + "/agent";
   std::filesystem::create_directories(ws);
   std::filesystem::create_directories(agent);
-  REQUIRE(WriteFile(agent + "/settings.json",
-                    R"({"terminal":{"showTerminalProgress":true}})"));
+  REQUIRE(WriteFile(agent + "/config.json",
+                    R"({"tui":{"terminal":{"show_terminal_progress":true}}})"));
 
   const std::string sse_dir = dir.Path() + "/sse";
   std::filesystem::create_directories(sse_dir);
@@ -1553,7 +1554,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", ws};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
   ScopedEnv env_ps{"PIKE_PROGRAM_STATUS", std::nullopt};
 
   TuiOptions opts;
@@ -1615,8 +1616,9 @@ TEST_CASE(
 
   // Settings reload disabling showTerminalProgress suppresses OSC 9;4 on
   // subsequent runs.
-  REQUIRE(WriteFile(agent + "/settings.json",
-                    R"({"terminal":{"showTerminalProgress":false}})"));
+  REQUIRE(
+      WriteFile(agent + "/config.json",
+                R"({"tui":{"terminal":{"show_terminal_progress":false}}})"));
   TypeText(ctrl, "/reload");
   PressKey(ctrl, Key::kEnter);
   CHECK(ctrl.StatusMessage().starts_with("reloaded resources"));
@@ -1639,8 +1641,8 @@ TEST_CASE(
 
   // Re-enable showTerminalProgress and run slow turn to exercise keepalive +
   // abort cleanup.
-  REQUIRE(WriteFile(agent + "/settings.json",
-                    R"({"terminal":{"showTerminalProgress":true}})"));
+  REQUIRE(WriteFile(agent + "/config.json",
+                    R"({"tui":{"terminal":{"show_terminal_progress":true}}})"));
   TypeText(ctrl, "/reload");
   PressKey(ctrl, Key::kEnter);
   output.clear();
@@ -1757,7 +1759,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
 
   auto now = pike::EventLoop::Deadline{pike::EventLoop::Milliseconds{10000}};
 
@@ -1836,8 +1838,8 @@ TEST_CASE(
   }
 
   SUBCASE("doubleEscapeAction supports tree, fork, none, and bash clear") {
-    REQUIRE(WriteFile(agent + "/settings.json",
-                      R"({"doubleEscapeAction":"fork"})"));
+    REQUIRE(WriteFile(agent + "/config.json",
+                      R"({"tui":{"double_escape_action":"fork"}})"));
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
     opts.tui_mode = "fullscreen";
@@ -1886,8 +1888,8 @@ TEST_CASE(
     // Reload to "tree" -> double Escape opens tree selector, even if an
     // OAuth notice was posted.
     ctrl.ShowOAuthPrompt("github", "https://example.com/auth");
-    REQUIRE(WriteFile(agent + "/settings.json",
-                      R"({"doubleEscapeAction":"tree"})"));
+    REQUIRE(WriteFile(agent + "/config.json",
+                      R"({"tui":{"double_escape_action":"tree"}})"));
     TypeText(ctrl, "/reload");
     PressKey(ctrl, Key::kEnter);
     now += 1000ms;
@@ -1898,8 +1900,8 @@ TEST_CASE(
     PressKey(ctrl, Key::kEscape);
 
     // Reload to "none" -> double Escape is a no-op.
-    REQUIRE(WriteFile(agent + "/settings.json",
-                      R"({"doubleEscapeAction":"none"})"));
+    REQUIRE(WriteFile(agent + "/config.json",
+                      R"({"tui":{"double_escape_action":"none"}})"));
     TypeText(ctrl, "/reload");
     PressKey(ctrl, Key::kEnter);
     now += 1000ms;
@@ -2039,7 +2041,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
   ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
 
   TuiOptions opts;
@@ -2138,9 +2140,9 @@ TEST_CASE(
     REQUIRE(!dir.Path().empty());
     const std::string agent_dir = dir.Path() + "/agent";
     std::filesystem::create_directories(agent_dir);
-    REQUIRE(
-        WriteFile(agent_dir + "/settings.json",
-                  R"({"editorPaddingX": 2, "defaultThinkingLevel": "high"})"));
+    REQUIRE(WriteFile(
+        agent_dir + "/config.json",
+        R"({"tui":{"editor_padding_x": 2}, "default_thinking": "high"})"));
 
     const std::string sse_dir = dir.Path() + "/sse";
     std::filesystem::create_directories(sse_dir);
@@ -2170,7 +2172,7 @@ TEST_CASE(
     ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
     ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
     ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+    ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
     ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
 
     TuiOptions opts;
@@ -2361,7 +2363,7 @@ TEST_CASE(
     ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"2"}};
     ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
     ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
     ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
 
     TuiOptions opts;
@@ -2427,7 +2429,7 @@ TEST_CASE("TuiController: Pi queued messages display format") {
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -2518,7 +2520,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", repo};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
   ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
 
   TuiOptions opts;
@@ -2611,8 +2613,8 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
   const std::string agent = dir.Path() + "/agent";
   std::filesystem::create_directories(agent);
-  REQUIRE(WriteFile(agent + "/settings.json",
-                    R"({"fullscreenCopyOnSelect":false})"));
+  REQUIRE(WriteFile(agent + "/config.json",
+                    R"({"tui":{"fullscreen_copy_on_select":false}})"));
 
   ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
   ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
@@ -2620,7 +2622,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -2696,7 +2698,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -2833,8 +2835,8 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
   const std::string agent = dir.Path() + "/agent";
   std::filesystem::create_directories(agent + "/prompts");
-  REQUIRE(
-      WriteFile(agent + "/settings.json", R"({"autocompleteMaxVisible":3})"));
+  REQUIRE(WriteFile(agent + "/config.json",
+                    R"({"tui":{"autocomplete_max_visible":3}})"));
   REQUIRE(WriteFile(agent + "/prompts/quick-review.md",
                     "---\ndescription: Quick code review\n---\nReview $1\n"));
   for (int i = 1; i <= 8; ++i) {
@@ -2850,7 +2852,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -2891,8 +2893,8 @@ TEST_CASE(
   PressKey(ctrl, Key::kEscape);
 
   // /reload dynamically updates autocompleteMaxVisible.
-  REQUIRE(
-      WriteFile(agent + "/settings.json", R"({"autocompleteMaxVisible":2})"));
+  REQUIRE(WriteFile(agent + "/config.json",
+                    R"({"tui":{"autocomplete_max_visible":2}})"));
   PressKey(ctrl, Key::kCtrlC);
   TypeText(ctrl, "/reload");
   PressKey(ctrl, Key::kEnter);
@@ -2994,7 +2996,7 @@ TEST_CASE(
     ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
     ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
     ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+    ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
     ScopedEnv env_tc{"PIKE_TRUE_COLOR", std::string{"1"}};
 
     TuiOptions opts;
@@ -3157,7 +3159,7 @@ TEST_CASE(
     ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
     ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
     ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -3257,8 +3259,8 @@ TEST_CASE(
     REQUIRE(!dir.Path().empty());
     const std::string agent_dir = dir.Path() + "/agent";
     std::filesystem::create_directories(agent_dir);
-    REQUIRE(WriteFile(agent_dir + "/settings.json",
-                      R"({"hideThinkingBlock": true})"));
+    REQUIRE(WriteFile(agent_dir + "/config.json",
+                      R"({"tui":{"hide_thinking_block": true}})"));
 
     std::string alpha_body;
     std::string beta_body;
@@ -3301,7 +3303,7 @@ TEST_CASE(
     ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
     ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
     ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+    ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -3430,7 +3432,7 @@ TEST_CASE(
     ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
     ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
     ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-    ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+    ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -3519,7 +3521,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
 
   TuiOptions opts;
   opts.runtime.session = pike::session::SessionOpenSpec::InMemory();

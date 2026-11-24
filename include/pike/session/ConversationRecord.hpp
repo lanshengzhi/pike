@@ -204,7 +204,7 @@ struct SessionInfoRecord {
 };
 
 // Extension / branch-scoped state entry that does NOT participate in LLM
-// context (pi JSONL v3 `type: "custom"`, e.g. `codemode-store`).
+// context (JSONL v3 `type: "custom"`).
 struct CustomEntryRecord {
   std::string custom_type{};
   // Raw JSON representation of `data`, empty when omitted.

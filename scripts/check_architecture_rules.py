@@ -25,7 +25,7 @@ _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
 # Public headers under include/ may only include pike/ headers, C++ standard
 # library headers (no '.' or '/'), standard C/POSIX system headers below, or an
 # explicitly allowlisted public third-party type header. Every other third-party
-# header (libcurl, quickjs, utf8proc, md4c, glaze, etc.) stays in .cpp.
+# header (libcurl, sqlite3, utf8proc, md4c, glaze, etc.) stays in .cpp.
 ALLOWED_PUBLIC_THIRD_PARTY_HEADERS = frozenset({
     'absl/container/inlined_vector.h',
 })
@@ -50,6 +50,7 @@ ALLOWED_PUBLIC_SYSTEM_HEADERS = frozenset({
     'stdlib.h',
     'string.h',
     'sys/epoll.h',
+    'sys/eventfd.h',
     'sys/ioctl.h',
     'sys/socket.h',
     'sys/stat.h',
@@ -85,6 +86,17 @@ FORBIDDEN_THREAD_HEADERS = frozenset({
     'stop_token',
 })
 
+# OffloadPool.cpp is the sole controlled worker-pool implementation file
+# (ADR-0014); it may use <thread>, <mutex>, and <condition_variable>, while all
+# other concurrency primitives (<future>, std::async, pthread_*, etc.) and all
+# other translation units/headers remain strictly single-threaded.
+OFFLOAD_POOL_IMPL_PATH = 'src/support/OffloadPool.cpp'
+OFFLOAD_POOL_ALLOWED_THREAD_HEADERS = frozenset({
+    'thread',
+    'mutex',
+    'condition_variable',
+})
+
 FORBIDDEN_THREAD_SYMBOLS = re.compile(
     r'\b(?:'
     r'pthread_create'
@@ -96,6 +108,20 @@ FORBIDDEN_THREAD_SYMBOLS = re.compile(
     r'|\bstd\s*::\s*(?:'
     r'thread|jthread|async|mutex|recursive_mutex|timed_mutex|'
     r'shared_mutex|condition_variable|condition_variable_any'
+    r')\b'
+)
+
+FORBIDDEN_OFFLOAD_POOL_THREAD_SYMBOLS = re.compile(
+    r'\b(?:'
+    r'pthread_create'
+    r'|pthread_mutex_\w+'
+    r'|pthread_cond_\w+'
+    r'|pthread_rwlock_\w+'
+    r'|pthread_spin_\w+'
+    r')\b'
+    r'|\bstd\s*::\s*(?:'
+    r'jthread|async|recursive_mutex|timed_mutex|'
+    r'shared_mutex|condition_variable_any'
     r')\b'
 )
 
@@ -263,19 +289,29 @@ def check_no_terminal_escapes(rel_path, source, *, _cleaned=None):
 
 def check_single_threaded(rel_path, source, *, _includes=None, _code_only=None):
     errors = []
+    is_offload_pool = (rel_path == OFFLOAD_POOL_IMPL_PATH)
     includes = iter_includes(source) if _includes is None else _includes
     for line_no, inc in includes:
-        if inc in FORBIDDEN_THREAD_HEADERS:
+        if inc in FORBIDDEN_THREAD_HEADERS and not (
+            is_offload_pool and inc in OFFLOAD_POOL_ALLOWED_THREAD_HEADERS
+        ):
             errors.append(
                 f'{rel_path}:{line_no}: forbidden threading header <{inc}> '
-                f'(AGENTS.md rule 3 / ADR-0001: all I/O runs on the single-threaded EventLoop)'
+                f'(AGENTS.md rule 3 / ADR-0014: all I/O runs on the single-threaded EventLoop; '
+                f'worker threads are confined to OffloadPool.cpp)'
             )
     code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
-    for m in FORBIDDEN_THREAD_SYMBOLS.finditer(code_only):
+    sym_re = (
+        FORBIDDEN_OFFLOAD_POOL_THREAD_SYMBOLS
+        if is_offload_pool
+        else FORBIDDEN_THREAD_SYMBOLS
+    )
+    for m in sym_re.finditer(code_only):
         line_no = code_only.count('\n', 0, m.start()) + 1
         errors.append(
             f'{rel_path}:{line_no}: forbidden threading primitive "{m.group(0)}" '
-            f'(AGENTS.md rule 3 / ADR-0001: single-threaded runtime)'
+            f'(AGENTS.md rule 3 / ADR-0014: single-threaded runtime; '
+            f'worker threads are confined to OffloadPool.cpp)'
         )
     return errors
 
@@ -317,7 +353,6 @@ def check_source_layering(rel_path, source, *, _includes=None):
 
 FORBIDDEN_RUN_UNTIL_RE = re.compile(r'\bRunUntil\b')
 RUN_UNTIL_EXEMPT_PATHS = frozenset({
-    'src/tools/CodemodeSandbox.cpp',
     'src/support/EventLoop.cpp',
     'include/pike/support/EventLoop.hpp',
     'src/support/HttpClient.cpp',
@@ -347,7 +382,7 @@ def check_no_run_until(rel_path, source, *, _code_only=None):
         line_no = code_only.count('\n', 0, m.start()) + 1
         errors.append(
             f'{rel_path}:{line_no}: forbidden EventLoop::RunUntil call in core layer '
-            f'(ADR-0012; RunUntil is confined to CodemodeSandbox.cpp and outer/test boundaries)'
+            f'(ADR-0014; RunUntil is confined to outer CLI/test boundaries)'
         )
     return errors
 

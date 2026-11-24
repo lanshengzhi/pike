@@ -77,8 +77,7 @@ struct McpHttpServerConfig {
   std::string credential_store_path{};
 };
 
-// Parses a ToolExposure string ("codemode", "codemode-deferred", "deferred",
-// "direct", "hidden").
+// Parses a ToolExposure string ("deferred", "direct", "hidden").
 [[nodiscard]] Result<ToolExposure> ParseToolExposure(std::string_view text);
 
 // Canonical wire string for a ToolExposure value.
@@ -95,7 +94,7 @@ struct McpServerDefinition {
   McpServerConfig stdio{};     // transport == kStdio
   McpHttpServerConfig http{};  // transport == kHttp
   bool enabled{true};
-  ToolExposure exposure{ToolExposure::kCodemode};
+  ToolExposure exposure{ToolExposure::kDeferred};
   std::vector<std::pair<std::string, ToolExposure>> tool_exposure{};
   std::string description{};
   McpConfigScope scope{McpConfigScope::kUser};
@@ -111,26 +110,25 @@ struct McpServerDefinition {
 // MCP servers configured for this runtime, in registration order.
 struct McpConfig {
   std::vector<McpServerDefinition> servers{};
-  bool auto_enable_codemode{true};
   // Primary path read from; empty when no file existed.
   std::string source_path{};
 };
 
-// Options controlling implicit MCP config discovery (ADR-0008).
+// Options controlling implicit MCP config discovery.
 struct LoadMcpConfigOptions {
   // Working directory used to locate trusted `<cwd>/.pike/mcp.json`.
   std::string cwd{};
-  // Optional Agent Directory override; empty resolves PIKE_AGENT_DIR /
-  // `~/.pike/agent`.
-  std::string agent_dir{};
+  // Optional XDG config directory override; empty resolves
+  // `$PIKE_CONFIG_DIR` / `$XDG_CONFIG_HOME/pike` / `~/.config/pike`.
+  std::string config_dir{};
   // When false, `<cwd>/.pike/mcp.json` is never loaded (Project Trust gate).
   bool project_trusted{false};
 };
 
-// Loads MCP server definitions in pi's `mcpServers` camelCase wire format.
+// Loads MCP server definitions in `mcpServers` wire format.
 // Resolution order:
 //   1. $PIKE_MCP_CONFIG (explicitly named file; missing is an error)
-//   2. `<agent-dir>/mcp.json` (user scope; missing is empty)
+//   2. `<config_dir>/mcp.json` (user scope; missing is empty)
 //      merged with `<cwd>/.pike/mcp.json` when `options.project_trusted` is
 //      true. Project entries may either define/replace a full server or carry
 //      override-only policy fields (`enabled`, `exposure`, `toolExposure`,

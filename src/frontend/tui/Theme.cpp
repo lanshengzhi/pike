@@ -22,11 +22,8 @@
 
 namespace pike::tui {
 
-// ---- Declarative theme Wire Structs (ADR-0013) ------------------------------
+// ---- Declarative theme Wire Structs -----------------------------------------
 // Named (not anonymous) so glaze reflection instantiates cleanly across TUs.
-// Field names mirror `spec/pi/schemas/theme.schema.json` (pi v1.6.0) and are
-// mechanically checked against `spec/pi/parity/theme.parity.json` by
-// `scripts/check_pi_parity.py`.
 namespace theme_wire {
 
 using ColorValueWire = std::variant<std::string, double>;
@@ -121,18 +118,13 @@ namespace {
 
 constexpr glz::opts kWireReadOpts{.error_on_unknown_keys = false};
 
-// Upstream pi v1.6.0 top-level theme keys supported by ThemeWire
-// (ADR-0013). Mechanically verified against `spec/pi/parity/theme.parity.json`.
+// Top-level theme keys supported by ThemeWire.
 constexpr std::array<std::string_view, 5> kSupportedPiThemeKeys = {
     "name", "appearance", "vars", "colors", "export",
 };
 
-// Upstream pi v1.6.0 top-level theme keys intentionally excluded from Pike
-// (ADR-0013). Mechanically verified against `spec/pi/parity/theme.parity.json`.
 constexpr std::array<std::string_view, 0> kExcludedPiThemeKeys = {};
 
-// Valid upstream pi v1.6.0 top-level theme keys deferred to future work.
-// Mechanically verified against `spec/pi/parity/theme.parity.json`.
 constexpr std::array<std::string_view, 0> kDeferredPiThemeKeys = {};
 
 consteval bool ThemeWireKeysMatchSupported() {

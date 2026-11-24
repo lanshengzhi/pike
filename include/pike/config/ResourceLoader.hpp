@@ -32,7 +32,7 @@ struct KeybindingsResource {
 
 struct ResourceLoaderOptions {
   std::string cwd{};
-  std::string agent_dir{};
+  std::string config_dir{};
   // CLI trust override (`--approve`/`-a` -> true, `--no-approve`/`-na` ->
   // false).
   std::optional<bool> project_trust_override{};
@@ -57,7 +57,7 @@ struct ResourceLoaderOptions {
 
 struct ResourceSnapshot {
   std::string cwd{};
-  std::string agent_dir{};
+  std::string config_dir{};
   ResolvedProjectTrust trust{};
   LoadedSettings settings{};
   std::vector<ContextFile> context_files{};

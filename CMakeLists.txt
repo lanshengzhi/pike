@@ -1,14 +1,14 @@
 cmake_minimum_required(VERSION 3.25)
 
 # Module Topology (enforced by cmake/ArchitectureBoundary.cmake & scripts/check_architecture_rules.py):
-#   pike_support (reactor, Result, Proc/Curl/Http, images) [PRIVATE: libcurl]
-#     ├── pike_config (AgentPaths, settings, trust, skills, prompts, context) [PRIVATE: glaze]
-#     └── pike_ai     (SSE parser, Model Gateway, catalog, MockAdapter)       [PRIVATE: glaze]
-#           └── pike_tools   (ToolPipeline, built-ins, Codemode, MCP)         [PRIVATE: glaze, qjs]
-#                 └── pike_session (records, history, compiler, JSONL v3, coordinator, ReadModel) [PRIVATE: glaze]
+#   pike_support (reactor, Task, CancelToken, OffloadPool, Result, Proc/Curl/Http, images) [PRIVATE: libcurl]
+#     ├── pike_config (XDG AgentPaths, config.json, trust, skills, prompts, context)       [PRIVATE: glaze]
+#     └── pike_ai     (SSE parser, provider adapters, catalog, MockAdapter)                [PRIVATE: glaze]
+#           └── pike_tools   (ToolPipeline, built-ins, tool_search, MCP)                   [PRIVATE: glaze]
+#                 └── pike_session (records, history, compiler, persistence, coordinator, ReadModel) [PRIVATE: glaze, pike_sqlite3]
 #                       └── pike_frontend_runtime (RAII composition root)
-#                             ├── pike_frontend_cli (CLI grammar, print/json/rpc, mcp) [PRIVATE: glaze]
-#                             └── pike_frontend_tui (differential TUI, themes, keys)   [PRIVATE: glaze, md4c, utf8proc]
+#                             ├── pike_frontend_cli (CLI grammar, print/json/rpc, mcp)     [PRIVATE: glaze]
+#                             └── pike_frontend_tui (differential TUI, themes, keys)       [PRIVATE: glaze, md4c, utf8proc]
 #                                   └── pike (executable)
 #
 # Public contracts live under include/pike/<layer>/; implementations live under src/<layer>/*.cpp.
@@ -40,6 +40,19 @@ include(cmake/CompilerOptions.cmake)
 include(cmake/Dependencies.cmake)
 include(cmake/ArchitectureBoundary.cmake)
 
+add_library(pike_sqlite3 STATIC "${sqlite3_amalgamation_SOURCE_DIR}/sqlite3.c")
+target_include_directories(pike_sqlite3 SYSTEM PUBLIC "${sqlite3_amalgamation_SOURCE_DIR}")
+target_compile_definitions(pike_sqlite3
+  PRIVATE
+    SQLITE_THREADSAFE=1
+    SQLITE_ENABLE_FTS5
+    SQLITE_ENABLE_JSON1
+    SQLITE_OMIT_LOAD_EXTENSION
+    SQLITE_DQS=0
+    SQLITE_DEFAULT_MEMSTATUS=0
+)
+target_compile_options(pike_sqlite3 PRIVATE -w)
+
 # ---- Headless Core ----
 
 file(GLOB PIKE_SUPPORT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/support/*.cpp")
@@ -70,7 +83,7 @@ add_library(pike_tools STATIC ${PIKE_TOOLS_SOURCES})
 target_include_directories(pike_tools PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)
 target_link_libraries(pike_tools
   PUBLIC pike_ai pike_config pike_support pike_compile_options
-  PRIVATE glaze::glaze qjs
+  PRIVATE glaze::glaze
 )
 
 file(GLOB PIKE_SESSION_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/session/*.cpp")
@@ -78,7 +91,7 @@ add_library(pike_session STATIC ${PIKE_SESSION_SOURCES})
 target_include_directories(pike_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/session)
 target_link_libraries(pike_session
   PUBLIC pike_ai pike_config pike_tools absl::inlined_vector pike_compile_options
-  PRIVATE glaze::glaze
+  PRIVATE glaze::glaze pike_sqlite3
 )
 
 # ---- Frontends & Entry Point ----
@@ -146,6 +159,7 @@ target_link_libraries(pike_tests
     pike_ai
     pike_tools
     pike_session
+    pike_sqlite3
     glaze::glaze
     doctest::doctest
     pike_compile_options

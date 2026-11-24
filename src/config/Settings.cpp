@@ -2,395 +2,293 @@
 
 #include "ConfigUtil.hpp"
 #include "pike/config/AgentPaths.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
 #include <array>
-#include <charconv>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <type_traits>
+#include <unistd.h>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace pike::config {
 
-// ---- Declarative settings Wire Structs (ADR-0013) ---------------------------
+// ---- Declarative snake_case config.json Wire Structs (ADR-0014) ------------
 // Named (not anonymous) so glaze reflection instantiates cleanly across TUs.
-// Field names mirror `spec/pi/schemas/settings.schema.json` (pi v1.6.0) and are
-// mechanically checked against `spec/pi/parity/settings.parity.json` by
-// `scripts/check_pi_parity.py`.
-namespace settings_wire {
+namespace config_wire {
+
+using BoolOrString = std::variant<bool, std::string>;
+using NumberOrString = std::variant<double, std::string>;
+
+struct ProviderEndpointWire {
+  std::optional<std::string> protocol{};
+  std::optional<std::string> base_url{};
+  std::optional<std::string> api_key_env{};
+  std::optional<std::map<std::string, std::string>> extra_headers{};
+};
+
+struct SandboxPolicyWire {
+  std::optional<bool> enabled{};
+  std::optional<bool> allow_network{};
+  std::optional<std::vector<std::string>> writable_paths{};
+  std::optional<double> max_memory_mb{};
+  std::optional<double> max_pids{};
+};
 
 struct CompactionModelOverrideWire {
-  std::optional<double> reserveTokens{};
-  std::optional<double> keepRecentTokens{};
+  std::optional<double> reserve_tokens{};
+  std::optional<double> keep_recent_tokens{};
 };
 
 struct CompactionWire {
   std::optional<bool> enabled{};
-  std::optional<double> reserveTokens{};
-  std::optional<double> keepRecentTokens{};
+  std::optional<double> reserve_tokens{};
+  std::optional<double> keep_recent_tokens{};
   std::optional<std::map<std::string, CompactionModelOverrideWire>>
-      modelOverrides{};
+      model_overrides{};
 };
 
 struct BranchSummaryWire {
-  std::optional<double> reserveTokens{};
-  std::optional<bool> skipPrompt{};
+  std::optional<double> reserve_tokens{};
+  std::optional<bool> skip_prompt{};
 };
 
 struct ProviderRetryWire {
-  std::optional<double> timeoutMs{};
-  std::optional<double> maxRetries{};
-  std::optional<double> maxRetryDelayMs{};
+  std::optional<double> timeout_ms{};
+  std::optional<double> max_retries{};
+  std::optional<double> max_retry_delay_ms{};
 };
 
 struct RetryWire {
   std::optional<bool> enabled{};
-  std::optional<double> maxRetries{};
-  std::optional<double> baseDelayMs{};
-  std::optional<double> maxAgentDelayMs{};
+  std::optional<double> max_retries{};
+  std::optional<double> base_delay_ms{};
+  std::optional<double> max_agent_delay_ms{};
   std::optional<ProviderRetryWire> provider{};
 };
 
 struct TerminalWire {
-  std::optional<bool> showImages{};
-  std::optional<double> imageWidthCells{};
-  std::optional<bool> clearOnShrink{};
-  std::optional<bool> showTerminalProgress{};
-  std::optional<std::variant<bool, std::string>> hyperlinks{};
-  std::optional<std::variant<bool, std::string>> images{};
-  std::optional<std::variant<bool, std::string>> trueColor{};
+  std::optional<bool> show_images{};
+  std::optional<double> image_width_cells{};
+  std::optional<bool> clear_on_shrink{};
+  std::optional<bool> show_terminal_progress{};
+  std::optional<BoolOrString> hyperlinks{};
+  std::optional<BoolOrString> images{};
+  std::optional<BoolOrString> true_color{};
 };
 
 struct ImageWire {
-  std::optional<bool> autoResize{};
-  std::optional<bool> blockImages{};
-};
-
-struct ThinkingBudgetsWire {
-  std::optional<double> minimal{};
-  std::optional<double> low{};
-  std::optional<double> medium{};
-  std::optional<double> high{};
+  std::optional<bool> auto_resize{};
+  std::optional<bool> block_images{};
 };
 
 struct MarkdownWire {
-  std::optional<std::string> codeBlockIndent{};
+  std::optional<std::string> code_block_indent{};
   std::optional<std::string> mermaid{};
 };
 
-struct CodemodeWire {
-  std::optional<std::string> mode{};
-  std::optional<double> inlineBudget{};
-};
-
-struct SettingsWire {
-  std::optional<std::string> defaultProvider{};
-  std::optional<std::string> defaultModel{};
-  std::optional<std::string> defaultThinkingLevel{};
-  std::optional<std::map<std::string, std::string>> modelThinkingLevels{};
-  std::optional<std::string> transport{};
-  std::optional<std::string> steeringMode{};
-  std::optional<std::string> followUpMode{};
+struct TuiWire {
+  std::optional<std::string> default_provider{};
+  std::optional<std::map<std::string, std::string>> model_thinking_levels{};
   std::optional<std::string> theme{};
-  std::optional<CompactionWire> compaction{};
-  std::optional<BranchSummaryWire> branchSummary{};
-  std::optional<RetryWire> retry{};
-  std::optional<bool> hideThinkingBlock{};
-  std::optional<bool> showCacheMissNotices{};
-  std::optional<std::string> externalEditor{};
-  std::optional<std::string> shellPath{};
-  std::optional<std::string> shellCommandPrefix{};
-  std::optional<std::variant<bool, std::string>> quietStartup{};
-  std::optional<std::string> defaultProjectTrust{};
-  std::optional<std::vector<std::string>> skills{};
-  std::optional<std::vector<std::string>> prompts{};
-  std::optional<std::vector<std::string>> themes{};
-  std::optional<bool> enableSkillCommands{};
+  std::optional<std::string> mode{};
+  std::optional<BoolOrString> quiet_startup{};
+  std::optional<bool> hide_thinking_block{};
+  std::optional<bool> show_cache_miss_notices{};
+  std::optional<bool> enable_skill_commands{};
+  std::optional<std::string> external_editor{};
+  std::optional<std::string> double_escape_action{};
+  std::optional<std::string> tree_filter_mode{};
+  std::optional<double> editor_padding_x{};
+  std::optional<double> output_pad{};
+  std::optional<double> autocomplete_max_visible{};
+  std::optional<bool> show_hardware_cursor{};
+  std::optional<std::string> fullscreen_exit_output{};
+  std::optional<std::string> fullscreen_scrollbar{};
+  std::optional<bool> fullscreen_copy_on_select{};
+  std::optional<NumberOrString> fullscreen_wheel_scroll_lines{};
+  std::optional<BranchSummaryWire> branch_summary{};
   std::optional<TerminalWire> terminal{};
   std::optional<ImageWire> images{};
-  std::optional<std::vector<std::string>> enabledModels{};
-  std::optional<std::vector<std::string>> defaultTools{};
-  std::optional<std::string> doubleEscapeAction{};
-  std::optional<std::string> treeFilterMode{};
-  std::optional<ThinkingBudgetsWire> thinkingBudgets{};
-  std::optional<double> editorPaddingX{};
-  std::optional<double> outputPad{};
-  std::optional<double> autocompleteMaxVisible{};
-  std::optional<bool> showHardwareCursor{};
   std::optional<MarkdownWire> markdown{};
-  std::optional<CodemodeWire> codemode{};
-  std::optional<std::string> sessionDir{};
-  std::optional<std::string> httpProxy{};
-  std::optional<std::variant<double, std::string>> httpIdleTimeoutMs{};
-  std::optional<std::string> cacheWarming{};
-  std::optional<std::string> tuiMode{};
-  std::optional<std::string> fullscreenExitOutput{};
-  std::optional<std::string> fullscreenScrollbar{};
-  std::optional<bool> fullscreenCopyOnSelect{};
-  std::optional<std::variant<double, std::string>> fullscreenWheelScrollLines{};
 };
 
-}  // namespace settings_wire
+struct ConfigWire {
+  std::optional<std::string> default_model{};
+  std::optional<std::string> default_thinking{};
+  std::optional<std::vector<std::string>> default_tools{};
+  std::optional<std::vector<std::string>> enabled_models{};
+  std::optional<std::map<std::string, ProviderEndpointWire>> providers{};
+  std::optional<CompactionWire> compaction{};
+  std::optional<RetryWire> retry{};
+  std::optional<SandboxPolicyWire> sandbox{};
+  std::optional<TuiWire> tui{};
+  std::optional<std::vector<std::string>> skill_dirs{};
+  std::optional<std::vector<std::string>> prompt_dirs{};
+  std::optional<std::vector<std::string>> theme_dirs{};
+  std::optional<std::string> default_project_trust{};
+  std::optional<std::string> steering_mode{};
+  std::optional<std::string> follow_up_mode{};
+  std::optional<std::string> http_proxy{};
+  std::optional<NumberOrString> http_idle_timeout_ms{};
+};
+
+}  // namespace config_wire
 
 namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::string_view kDefaultTools[] = {"read", "bash", "edit", "write"};
+constexpr std::string_view kCoreToolNames[] = {"read", "bash", "edit", "write"};
+
 constexpr glz::opts kWireReadOpts{.error_on_unknown_keys = false};
 
-// Valid upstream pi v1.6.0 keys intentionally excluded from Pike (ADR-0008,
-// ADR-0011, ADR-0013). Mechanically verified against
-// `spec/pi/parity/settings.parity.json` by `scripts/check_pi_parity.py`.
-constexpr std::array<std::string_view, 16> kExcludedPiSettingsKeys = {
-    "collapseChangelog",
-    "deviceId",
-    "enableAnalytics",
-    "enableInstallTelemetry",
-    "extensionChangelogVersions",
-    "extensions",
-    "lastChangelogVersion",
-    "npmCommand",
-    "packages",
-    "queueMode",
-    "selfUpdateCommand",
-    "sessionShareDestination",
-    "trackingId",
-    "warnings",
-    "websocketConnectTimeoutMs",
-    "websockets",
+constexpr std::string_view kGlobalOnlyKeys[] = {
+    "default_project_trust",
 };
 
-constexpr std::array<std::string_view, 1> kExcludedPiRetryKeys = {
-    "maxDelayMs",
-};
-
-[[nodiscard]] bool IsSupportedSettingsKey(std::string_view key) noexcept {
-  if (key == "$schema") {
-    return true;
-  }
-  constexpr auto kWireKeys = glz::reflect<settings_wire::SettingsWire>::keys;
-  return std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end();
+void EmitWarning(std::vector<ResourceDiagnostic>& diagnostics,
+                 const std::string& path, std::string message) {
+  diagnostics.push_back(ResourceDiagnostic{
+      .severity = DiagnosticSeverity::kWarning,
+      .scope = "config",
+      .path = path,
+      .message = std::move(message),
+  });
 }
 
-template <typename Wire, std::size_t ExcludedN>
-void TriageWireObjectKeys(
-    const glz::generic& obj, std::string_view prefix,
-    const std::array<std::string_view, ExcludedN>& excluded,
-    std::string_view extra_supported, const std::string& path,
-    std::string_view scope_label,
-    std::vector<ResourceDiagnostic>& diagnostics) {
-  if (!obj.is_object()) {
-    return;
-  }
-  constexpr auto kWireKeys = glz::reflect<Wire>::keys;
-  std::vector<std::string> unknown_keys;
-  for (const auto& [key, unused_value] : obj.get_object()) {
-    (void)unused_value;
-    if (!extra_supported.empty() && key == extra_supported) {
-      continue;
-    }
-    if (std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end()) {
-      continue;
-    }
-    if (std::find(excluded.begin(), excluded.end(), key) != excluded.end()) {
-      continue;
-    }
-    unknown_keys.push_back(key);
-  }
-  std::sort(unknown_keys.begin(), unknown_keys.end());
-  for (const std::string& key : unknown_keys) {
-    const std::string full_key =
-        prefix.empty() ? key : (std::string{prefix} + "." + key);
-    diagnostics.push_back(ResourceDiagnostic{
-        .severity = DiagnosticSeverity::kWarning,
-        .scope = "settings",
-        .path = path,
-        .message = "unknown " + std::string{scope_label} +
-                   " settings.json key '" + full_key +
-                   "' (not in pi v1.6.0 settings schema; check spelling)",
-    });
-  }
+void EmitError(std::vector<ResourceDiagnostic>& diagnostics,
+               const std::string& path, std::string message) {
+  diagnostics.push_back(ResourceDiagnostic{
+      .severity = DiagnosticSeverity::kError,
+      .scope = "config",
+      .path = path,
+      .message = std::move(message),
+  });
 }
 
-template <typename Wire, std::size_t ExcludedN = 0>
-void TriageChildObject(
-    const glz::generic& parent, std::string_view child_key,
-    std::string_view prefix, const std::string& path,
-    std::string_view scope_label, std::vector<ResourceDiagnostic>& diagnostics,
-    const std::array<std::string_view, ExcludedN>& excluded = {}) {
-  if (!parent.is_object()) {
-    return;
-  }
-  const auto& map = parent.get_object();
-  const auto it = map.find(std::string{child_key});
-  if (it == map.end() || !it->second.is_object()) {
-    return;
-  }
-  TriageWireObjectKeys<Wire>(it->second, prefix, excluded, {}, path,
-                             scope_label, diagnostics);
-}
-
-std::optional<std::string> ReadFileIfExists(const std::string& path,
-                                            std::string& error_out) {
-  std::error_code ec;
-  if (!fs::exists(fs::path{path}, ec)) {
-    return std::nullopt;
-  }
-  return detail::ReadTextFile(path, error_out, /*strip_bom=*/true);
-}
-
-std::optional<std::uint64_t> AsNonNegUint(double d) noexcept {
-  if (!std::isfinite(d) || d < 0.0) {
-    return std::nullopt;
-  }
-  return static_cast<std::uint64_t>(d);
-}
-
-std::optional<QueueDeliveryMode> ParseQueueMode(std::string_view value) {
-  if (value == "all") {
-    return QueueDeliveryMode::kAll;
-  }
-  if (value == "one-at-a-time") {
-    return QueueDeliveryMode::kOneAtATime;
-  }
-  return std::nullopt;
-}
-
-bool IsGlobalOnlyKey(std::string_view key) noexcept {
-  return key == "defaultProjectTrust" || key == "cacheWarming" ||
-         key == "deviceId" || key == "selfUpdateCommand";
-}
-
-std::optional<std::vector<std::string>> AsRawStringArray(
-    const glz::generic* node) {
-  if (node == nullptr || !node->is_array()) {
-    return std::nullopt;
-  }
-  std::vector<std::string> out;
-  for (const glz::generic& elem : node->get_array()) {
-    if (elem.is_string()) {
-      out.push_back(elem.get_string());
-    }
-  }
-  return out;
-}
-
-glz::generic DeepMergeJsonObjects(const glz::generic& base,
-                                  const glz::generic& overrides,
-                                  bool strip_global_only) {
-  glz::generic result = base.is_object() ? base : glz::generic::object_t{};
-  if (!overrides.is_object()) {
-    return result;
-  }
-  auto& out_map = result.get_object();
-  for (const auto& [key, val] : overrides.get_object()) {
-    if (strip_global_only && IsGlobalOnlyKey(key)) {
-      continue;
-    }
-    if (key == "defaultTools") {
-      const auto base_it = out_map.find(key);
-      const auto base_tools = base_it != out_map.end()
-                                  ? AsRawStringArray(&base_it->second)
-                                  : std::nullopt;
-      const auto over_tools = AsRawStringArray(&val);
-      if (base_tools.has_value() && over_tools.has_value() &&
-          !over_tools->empty() &&
-          std::all_of(over_tools->begin(), over_tools->end(),
-                      [](const std::string& e) { return IsToolModifier(e); })) {
-        glz::generic::array_t combined;
-        for (const std::string& s : *base_tools) {
-          combined.emplace_back(s);
-        }
-        for (const std::string& s : *over_tools) {
-          combined.emplace_back(s);
-        }
-        out_map[key] = combined;
-      } else {
-        out_map[key] = val;
-      }
-      continue;
-    }
-    const auto base_it = out_map.find(key);
-    if (base_it != out_map.end() && base_it->second.is_object() &&
-        val.is_object()) {
-      out_map[key] = DeepMergeJsonObjects(base_it->second, val, false);
-    } else {
-      out_map[key] = val;
-    }
-  }
-  return result;
-}
-
-void TriageSettingsKeys(const glz::generic& obj, const std::string& path,
+template <typename WireT>
+void ValidateObjectKeys(const glz::generic::object_t& obj,
+                        std::string_view prefix, const std::string& path,
                         std::string_view scope_label,
                         std::vector<ResourceDiagnostic>& diagnostics) {
-  if (!obj.is_object()) {
+  constexpr auto kWireKeys = glz::reflect<WireT>::keys;
+  for (const auto& [key, val] : obj) {
+    (void)val;
+    if (prefix.empty() && key == "$schema") {
+      continue;
+    }
+    const bool known =
+        std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end();
+    if (!known) {
+      const std::string full_key =
+          prefix.empty() ? key : (std::string{prefix} + "." + key);
+      EmitWarning(diagnostics, path,
+                  "unknown " + std::string{scope_label} + " config.json key '" +
+                      full_key + "' (ignored)");
+    }
+  }
+}
+
+template <typename ChildWire>
+void ValidateChildObject(const glz::generic::object_t& parent,
+                         std::string_view child_key,
+                         std::string_view dotted_prefix,
+                         const std::string& path, std::string_view scope_label,
+                         std::vector<ResourceDiagnostic>& diagnostics) {
+  const auto it = parent.find(child_key);
+  if (it == parent.end() || !it->second.is_object()) {
     return;
   }
-  TriageWireObjectKeys<settings_wire::SettingsWire>(
-      obj, {}, kExcludedPiSettingsKeys, "$schema", path, scope_label,
-      diagnostics);
-  TriageChildObject<settings_wire::CompactionWire>(
-      obj, "compaction", "compaction", path, scope_label, diagnostics);
-  if (const auto comp_it = obj.get_object().find("compaction");
-      comp_it != obj.get_object().end() && comp_it->second.is_object()) {
-    const auto& comp_map = comp_it->second.get_object();
-    if (const auto ov_it = comp_map.find("modelOverrides");
-        ov_it != comp_map.end() && ov_it->second.is_object()) {
-      for (const auto& [model_key, model_val] : ov_it->second.get_object()) {
-        TriageWireObjectKeys<settings_wire::CompactionModelOverrideWire>(
-            model_val, "compaction.modelOverrides." + model_key,
-            std::array<std::string_view, 0>{}, {}, path, scope_label,
+  ValidateObjectKeys<ChildWire>(it->second.get_object(), dotted_prefix, path,
+                                scope_label, diagnostics);
+}
+
+void ValidateConfigTreeKeys(const glz::generic::object_t& obj,
+                            const std::string& path,
+                            std::string_view scope_label,
+                            std::vector<ResourceDiagnostic>& diagnostics) {
+  ValidateObjectKeys<config_wire::ConfigWire>(obj, "", path, scope_label,
+                                              diagnostics);
+
+  if (const auto it = obj.find("providers");
+      it != obj.end() && it->second.is_object()) {
+    for (const auto& [prov_name, prov_val] : it->second.get_object()) {
+      if (prov_val.is_object()) {
+        ValidateObjectKeys<config_wire::ProviderEndpointWire>(
+            prov_val.get_object(), "providers." + prov_name, path, scope_label,
             diagnostics);
       }
     }
   }
-  TriageChildObject<settings_wire::BranchSummaryWire>(
-      obj, "branchSummary", "branchSummary", path, scope_label, diagnostics);
-  TriageChildObject<settings_wire::RetryWire>(obj, "retry", "retry", path,
-                                              scope_label, diagnostics,
-                                              kExcludedPiRetryKeys);
-  if (const auto retry_it = obj.get_object().find("retry");
-      retry_it != obj.get_object().end() && retry_it->second.is_object()) {
-    TriageChildObject<settings_wire::ProviderRetryWire>(
-        retry_it->second, "provider", "retry.provider", path, scope_label,
-        diagnostics);
+
+  ValidateChildObject<config_wire::CompactionWire>(
+      obj, "compaction", "compaction", path, scope_label, diagnostics);
+  if (const auto it = obj.find("compaction");
+      it != obj.end() && it->second.is_object()) {
+    const auto& comp = it->second.get_object();
+    if (const auto mo = comp.find("model_overrides");
+        mo != comp.end() && mo->second.is_object()) {
+      for (const auto& [model_key, ov_val] : mo->second.get_object()) {
+        if (ov_val.is_object()) {
+          ValidateObjectKeys<config_wire::CompactionModelOverrideWire>(
+              ov_val.get_object(), "compaction.model_overrides." + model_key,
+              path, scope_label, diagnostics);
+        }
+      }
+    }
   }
-  TriageChildObject<settings_wire::TerminalWire>(
-      obj, "terminal", "terminal", path, scope_label, diagnostics);
-  TriageChildObject<settings_wire::ImageWire>(obj, "images", "images", path,
+
+  ValidateChildObject<config_wire::RetryWire>(obj, "retry", "retry", path,
                                               scope_label, diagnostics);
-  TriageChildObject<settings_wire::ThinkingBudgetsWire>(
-      obj, "thinkingBudgets", "thinkingBudgets", path, scope_label,
-      diagnostics);
-  TriageChildObject<settings_wire::MarkdownWire>(
-      obj, "markdown", "markdown", path, scope_label, diagnostics);
-  TriageChildObject<settings_wire::CodemodeWire>(
-      obj, "codemode", "codemode", path, scope_label, diagnostics);
+  if (const auto it = obj.find("retry");
+      it != obj.end() && it->second.is_object()) {
+    ValidateChildObject<config_wire::ProviderRetryWire>(
+        it->second.get_object(), "provider", "retry.provider", path,
+        scope_label, diagnostics);
+  }
+
+  ValidateChildObject<config_wire::SandboxPolicyWire>(
+      obj, "sandbox", "sandbox", path, scope_label, diagnostics);
+
+  ValidateChildObject<config_wire::TuiWire>(obj, "tui", "tui", path,
+                                            scope_label, diagnostics);
+  if (const auto it = obj.find("tui");
+      it != obj.end() && it->second.is_object()) {
+    const auto& tui_obj = it->second.get_object();
+    ValidateChildObject<config_wire::BranchSummaryWire>(
+        tui_obj, "branch_summary", "tui.branch_summary", path, scope_label,
+        diagnostics);
+    ValidateChildObject<config_wire::TerminalWire>(
+        tui_obj, "terminal", "tui.terminal", path, scope_label, diagnostics);
+    ValidateChildObject<config_wire::ImageWire>(tui_obj, "images", "tui.images",
+                                                path, scope_label, diagnostics);
+    ValidateChildObject<config_wire::MarkdownWire>(
+        tui_obj, "markdown", "tui.markdown", path, scope_label, diagnostics);
+  }
 }
 
-settings_wire::SettingsWire DecodeSettingsWire(
-    const glz::generic& obj, const std::string& path,
-    std::string_view scope_label,
-    std::vector<ResourceDiagnostic>* diagnostics) {
-  settings_wire::SettingsWire wire{};
-  if (!obj.is_object() || obj.get_object().empty()) {
-    return wire;
-  }
-  auto dumped = obj.dump();
+template <typename SubWire>
+SubWire DecodeObjectIsolated(const glz::generic::object_t& obj,
+                             std::string_view prefix, const std::string& path,
+                             std::string_view scope_label,
+                             std::vector<ResourceDiagnostic>& diagnostics) {
+  glz::generic wrapper = obj;
+  const auto dumped = wrapper.dump();
+  SubWire wire{};
   if (!dumped.has_value()) {
     return wire;
   }
@@ -398,583 +296,648 @@ settings_wire::SettingsWire DecodeSettingsWire(
     return wire;
   }
 
-  // Fallback: isolate per-key type mismatches so one invalid field emits a
-  // diagnostic warning instead of discarding the rest of settings.json.
-  wire = settings_wire::SettingsWire{};
-  for (const auto& [key, val] : obj.get_object()) {
-    if (!IsSupportedSettingsKey(key) || key == "$schema") {
+  wire = SubWire{};
+  glz::generic accepted = glz::generic::object_t{};
+  for (const auto& [key, val] : obj) {
+    glz::generic candidate = accepted;
+    candidate.get_object()[key] = val;
+    const auto cand_json = candidate.dump();
+    if (!cand_json.has_value()) {
       continue;
     }
-    glz::generic single = glz::generic::object_t{};
-    single.get_object()[key] = val;
-    auto single_json = single.dump();
-    if (!single_json.has_value()) {
-      continue;
-    }
-    if (const auto ec = glz::read<kWireReadOpts>(wire, *single_json); ec) {
-      if (diagnostics != nullptr) {
-        diagnostics->push_back(ResourceDiagnostic{
-            .severity = DiagnosticSeverity::kWarning,
-            .scope = "settings",
-            .path = path,
-            .message = "invalid value for " + std::string{scope_label} +
-                       " settings.json key '" + key +
-                       "': " + glz::format_error(ec, *single_json),
-        });
+    SubWire probe{};
+    if (const auto ec = glz::read<kWireReadOpts>(probe, *cand_json); ec) {
+      const std::string full_key =
+          prefix.empty() ? key : (std::string{prefix} + "." + key);
+      if (val.is_object() && prefix.empty() && key == "tui") {
+        // Recurse into `tui` so one bad nested field doesn't discard sibling
+        // `tui.*` fields.
+        continue;
       }
+      EmitWarning(diagnostics, path,
+                  "invalid " + std::string{scope_label} + " config.json key '" +
+                      full_key + "': " + glz::format_error(ec, *cand_json));
+    } else {
+      accepted = std::move(candidate);
+      wire = std::move(probe);
     }
   }
   return wire;
 }
 
-template <typename Int>
-void AssignNonNeg(const std::optional<double>& src, Int& dst) noexcept {
+config_wire::ConfigWire DecodeConfigWire(
+    const glz::generic::object_t& obj, const std::string& path,
+    std::string_view scope_label,
+    std::vector<ResourceDiagnostic>& diagnostics) {
+  config_wire::ConfigWire wire = DecodeObjectIsolated<config_wire::ConfigWire>(
+      obj, "", path, scope_label, diagnostics);
+  if (!wire.tui.has_value()) {
+    if (const auto it = obj.find("tui");
+        it != obj.end() && it->second.is_object()) {
+      wire.tui = DecodeObjectIsolated<config_wire::TuiWire>(
+          it->second.get_object(), "tui", path, scope_label, diagnostics);
+    }
+  }
+  return wire;
+}
+
+template <typename IntT>
+void AssignNonNeg(const std::optional<double>& src, IntT& dst) {
+  if (!src.has_value() || !std::isfinite(*src) || *src < 0.0) {
+    return;
+  }
+  constexpr double kMax = static_cast<double>(std::numeric_limits<IntT>::max());
+  if (*src >= kMax) {
+    dst = std::numeric_limits<IntT>::max();
+  } else {
+    dst = static_cast<IntT>(*src);
+  }
+}
+
+template <typename IntT>
+void AssignOptNonNeg(const std::optional<double>& src,
+                     std::optional<IntT>& dst) {
   if (!src.has_value()) {
     return;
   }
-  if (auto v = AsNonNegUint(*src)) {
-    dst = static_cast<Int>(*v);
-  }
+  IntT v{};
+  AssignNonNeg(src, v);
+  dst = v;
 }
 
-template <typename Int>
-void AssignOptionalNonNeg(const std::optional<double>& src,
-                          std::optional<Int>& dst) noexcept {
+std::optional<std::string> NormalizeBoolOrString(
+    const std::optional<config_wire::BoolOrString>& src) {
   if (!src.has_value()) {
+    return std::nullopt;
+  }
+  if (const bool* b = std::get_if<bool>(&*src)) {
+    return *b ? std::string{"true"} : std::string{"false"};
+  }
+  return std::get<std::string>(*src);
+}
+
+std::optional<QueueDeliveryMode> ParseQueueMode(std::string_view v) noexcept {
+  if (v == "all") {
+    return QueueDeliveryMode::kAll;
+  }
+  if (v == "one-at-a-time" || v == "one_at_a_time") {
+    return QueueDeliveryMode::kOneAtATime;
+  }
+  return std::nullopt;
+}
+
+void ProjectProvidersWire(const config_wire::ConfigWire& w, Settings& s,
+                          const std::string& path, std::string_view scope_label,
+                          std::vector<ResourceDiagnostic>& diagnostics) {
+  if (!w.providers.has_value()) {
     return;
   }
-  if (auto v = AsNonNegUint(*src)) {
-    dst = static_cast<Int>(*v);
-  }
-}
-
-void ProjectModelAndQueueWire(const settings_wire::SettingsWire& w,
-                              Settings& s) {
-  if (w.defaultProvider.has_value()) {
-    s.default_provider = w.defaultProvider;
-  }
-  if (w.defaultModel.has_value()) {
-    s.default_model = w.defaultModel;
-  }
-  if (w.defaultThinkingLevel.has_value()) {
-    s.default_thinking_level = w.defaultThinkingLevel;
-  }
-  if (w.modelThinkingLevels.has_value()) {
-    s.model_thinking_levels = *w.modelThinkingLevels;
-  }
-  if (w.transport.has_value() &&
-      (*w.transport == "auto" || *w.transport == "sse" ||
-       *w.transport == "websocket" || *w.transport == "websocket-cached")) {
-    s.transport = *w.transport;
-  }
-  if (w.steeringMode.has_value()) {
-    if (auto parsed = ParseQueueMode(*w.steeringMode)) {
-      s.steering_mode = *parsed;
-    }
-  }
-  if (w.followUpMode.has_value()) {
-    if (auto parsed = ParseQueueMode(*w.followUpMode)) {
-      s.follow_up_mode = *parsed;
-    }
-  }
-  if (w.theme.has_value()) {
-    s.theme = w.theme;
-  }
-  if (w.enabledModels.has_value()) {
-    s.enabled_models = *w.enabledModels;
-  }
-  if (w.defaultTools.has_value()) {
-    s.default_tools = w.defaultTools;
-  }
-  if (w.thinkingBudgets.has_value()) {
-    const auto& tb = *w.thinkingBudgets;
-    AssignOptionalNonNeg(tb.minimal, s.thinking_budgets.minimal);
-    AssignOptionalNonNeg(tb.low, s.thinking_budgets.low);
-    AssignOptionalNonNeg(tb.medium, s.thinking_budgets.medium);
-    AssignOptionalNonNeg(tb.high, s.thinking_budgets.high);
-  }
-}
-
-void ProjectCompactionWire(const settings_wire::SettingsWire& w, Settings& s) {
-  if (w.compaction.has_value()) {
-    const auto& comp = *w.compaction;
-    if (comp.enabled.has_value()) {
-      s.compaction.enabled = *comp.enabled;
-    }
-    AssignNonNeg(comp.reserveTokens, s.compaction.reserve_tokens);
-    AssignNonNeg(comp.keepRecentTokens, s.compaction.keep_recent_tokens);
-    if (comp.modelOverrides.has_value()) {
-      for (const auto& [k, val] : *comp.modelOverrides) {
-        CompactionModelOverride entry;
-        AssignOptionalNonNeg(val.reserveTokens, entry.reserve_tokens);
-        AssignOptionalNonNeg(val.keepRecentTokens, entry.keep_recent_tokens);
-        s.compaction.model_overrides[k] = entry;
+  for (const auto& [name, pw] : *w.providers) {
+    ProviderEndpointConfig cfg{};
+    if (pw.protocol.has_value()) {
+      if (const auto proto = ParseProviderProtocol(*pw.protocol);
+          proto.has_value()) {
+        cfg.protocol = *proto;
+      } else {
+        EmitWarning(diagnostics, path,
+                    "invalid " + std::string{scope_label} +
+                        " config.json provider protocol '" + *pw.protocol +
+                        "' for provider '" + name + "'");
       }
     }
+    if (pw.base_url.has_value()) {
+      cfg.base_url = *pw.base_url;
+    }
+    if (pw.api_key_env.has_value()) {
+      cfg.api_key_env = *pw.api_key_env;
+    }
+    if (pw.extra_headers.has_value()) {
+      cfg.extra_headers = *pw.extra_headers;
+    }
+    s.providers[name] = std::move(cfg);
   }
-  if (w.branchSummary.has_value()) {
-    const auto& bs = *w.branchSummary;
-    AssignNonNeg(bs.reserveTokens, s.branch_summary.reserve_tokens);
-    if (bs.skipPrompt.has_value()) {
-      s.branch_summary.skip_prompt = *bs.skipPrompt;
+}
+
+void ProjectCompactionWire(const config_wire::ConfigWire& w, Settings& s) {
+  if (!w.compaction.has_value()) {
+    return;
+  }
+  const auto& c = *w.compaction;
+  if (c.enabled.has_value()) {
+    s.compaction.enabled = *c.enabled;
+  }
+  AssignNonNeg(c.reserve_tokens, s.compaction.reserve_tokens);
+  AssignNonNeg(c.keep_recent_tokens, s.compaction.keep_recent_tokens);
+  if (c.model_overrides.has_value()) {
+    for (const auto& [k, ov] : *c.model_overrides) {
+      CompactionModelOverride item;
+      AssignOptNonNeg(ov.reserve_tokens, item.reserve_tokens);
+      AssignOptNonNeg(ov.keep_recent_tokens, item.keep_recent_tokens);
+      s.compaction.model_overrides[k] = item;
     }
   }
 }
 
-void ProjectRetryWire(const settings_wire::SettingsWire& w, Settings& s) {
+void ProjectRetryWire(const config_wire::ConfigWire& w, Settings& s) {
   if (!w.retry.has_value()) {
     return;
   }
-  const auto& retry = *w.retry;
-  if (retry.enabled.has_value()) {
-    s.retry.enabled = *retry.enabled;
+  const auto& r = *w.retry;
+  if (r.enabled.has_value()) {
+    s.retry.enabled = *r.enabled;
   }
-  AssignNonNeg(retry.maxRetries, s.retry.max_retries);
-  AssignNonNeg(retry.baseDelayMs, s.retry.base_delay_ms);
-  AssignNonNeg(retry.maxAgentDelayMs, s.retry.max_agent_delay_ms);
-  if (retry.provider.has_value()) {
-    const auto& prov = *retry.provider;
-    AssignOptionalNonNeg(prov.timeoutMs, s.retry.provider.timeout_ms);
-    AssignOptionalNonNeg(prov.maxRetries, s.retry.provider.max_retries);
-    AssignNonNeg(prov.maxRetryDelayMs, s.retry.provider.max_retry_delay_ms);
+  AssignNonNeg(r.max_retries, s.retry.max_retries);
+  AssignNonNeg(r.base_delay_ms, s.retry.base_delay_ms);
+  AssignNonNeg(r.max_agent_delay_ms, s.retry.max_agent_delay_ms);
+  if (r.provider.has_value()) {
+    AssignOptNonNeg(r.provider->timeout_ms, s.retry.provider.timeout_ms);
+    AssignOptNonNeg(r.provider->max_retries, s.retry.provider.max_retries);
+    AssignNonNeg(r.provider->max_retry_delay_ms,
+                 s.retry.provider.max_retry_delay_ms);
   }
 }
 
-void ProjectResourceAndShellWire(const settings_wire::SettingsWire& w,
-                                 Settings& s) {
-  if (w.hideThinkingBlock.has_value()) {
-    s.hide_thinking_block = *w.hideThinkingBlock;
+void ProjectSandboxWire(const config_wire::ConfigWire& w, Settings& s) {
+  if (!w.sandbox.has_value()) {
+    return;
   }
-  if (w.showCacheMissNotices.has_value()) {
-    s.show_cache_miss_notices = *w.showCacheMissNotices;
+  const auto& sb = *w.sandbox;
+  if (sb.enabled.has_value()) {
+    s.sandbox.enabled = *sb.enabled;
   }
-  if (w.externalEditor.has_value()) {
-    s.external_editor = w.externalEditor;
+  if (sb.allow_network.has_value()) {
+    s.sandbox.allow_network = *sb.allow_network;
   }
-  if (w.shellPath.has_value()) {
-    s.shell_path = ExpandTilde(*w.shellPath);
+  if (sb.writable_paths.has_value()) {
+    s.sandbox.writable_paths = *sb.writable_paths;
   }
-  if (w.shellCommandPrefix.has_value()) {
-    s.shell_command_prefix = w.shellCommandPrefix;
+  AssignNonNeg(sb.max_memory_mb, s.sandbox.max_memory_mb);
+  AssignNonNeg(sb.max_pids, s.sandbox.max_pids);
+}
+
+void ProjectTuiTerminalWire(const config_wire::TerminalWire& term,
+                            TerminalSettings& out) {
+  if (term.show_images.has_value()) {
+    out.show_images = *term.show_images;
   }
-  if (w.quietStartup.has_value()) {
-    std::visit(
-        [&s](const auto& v) {
-          using T = std::decay_t<decltype(v)>;
-          if constexpr (std::is_same_v<T, bool>) {
-            s.quiet_startup = v ? "true" : "false";
-          } else if constexpr (std::is_same_v<T, std::string>) {
-            if (v == "header") {
-              s.quiet_startup = "header";
-            }
-          } else {
-            static_assert(kAlwaysFalse<T>,
-                          "unhandled quietStartup alternative");
-          }
-        },
-        *w.quietStartup);
+  AssignNonNeg(term.image_width_cells, out.image_width_cells);
+  if (term.clear_on_shrink.has_value()) {
+    out.clear_on_shrink = *term.clear_on_shrink;
   }
-  if (w.defaultProjectTrust.has_value()) {
-    if (auto parsed = ParseDefaultProjectTrust(*w.defaultProjectTrust)) {
+  if (term.show_terminal_progress.has_value()) {
+    out.show_terminal_progress = *term.show_terminal_progress;
+  }
+  if (auto hl = NormalizeBoolOrString(term.hyperlinks);
+      hl == "auto" || hl == "true" || hl == "false") {
+    out.hyperlinks = std::move(hl);
+  }
+  if (auto im = NormalizeBoolOrString(term.images);
+      im == "kitty" || im == "iterm2" || im == "auto" || im == "false") {
+    out.images = std::move(im);
+  }
+  if (auto tc = NormalizeBoolOrString(term.true_color);
+      tc == "auto" || tc == "true" || tc == "false") {
+    out.true_color = std::move(tc);
+  }
+}
+
+void ProjectTuiNestedWire(const config_wire::TuiWire& t, TuiSettings& tui) {
+  if (t.branch_summary.has_value()) {
+    AssignNonNeg(t.branch_summary->reserve_tokens,
+                 tui.branch_summary.reserve_tokens);
+    if (t.branch_summary->skip_prompt.has_value()) {
+      tui.branch_summary.skip_prompt = *t.branch_summary->skip_prompt;
+    }
+  }
+  if (t.terminal.has_value()) {
+    ProjectTuiTerminalWire(*t.terminal, tui.terminal);
+  }
+  if (t.images.has_value()) {
+    if (t.images->auto_resize.has_value()) {
+      tui.images.auto_resize = *t.images->auto_resize;
+    }
+    if (t.images->block_images.has_value()) {
+      tui.images.block_images = *t.images->block_images;
+    }
+  }
+  if (t.markdown.has_value()) {
+    if (t.markdown->code_block_indent.has_value()) {
+      tui.markdown.code_block_indent = *t.markdown->code_block_indent;
+    }
+    if (t.markdown->mermaid == "off" || t.markdown->mermaid == "final" ||
+        t.markdown->mermaid == "streaming") {
+      tui.markdown.mermaid = *t.markdown->mermaid;
+    }
+  }
+}
+
+void ProjectTuiWire(const config_wire::TuiWire& t, TuiSettings& tui) {
+  if (t.default_provider.has_value()) {
+    tui.default_provider = t.default_provider;
+  }
+  if (t.model_thinking_levels.has_value()) {
+    tui.model_thinking_levels = *t.model_thinking_levels;
+  }
+  if (t.theme.has_value()) {
+    tui.theme = t.theme;
+  }
+  if (t.mode == "fullscreen" || t.mode == "regular") {
+    tui.mode = *t.mode;
+  }
+  if (const auto q = NormalizeBoolOrString(t.quiet_startup);
+      q == "false" || q == "true" || q == "header") {
+    tui.quiet_startup = *q;
+  }
+  if (t.hide_thinking_block.has_value()) {
+    tui.hide_thinking_block = *t.hide_thinking_block;
+  }
+  if (t.show_cache_miss_notices.has_value()) {
+    tui.show_cache_miss_notices = *t.show_cache_miss_notices;
+  }
+  if (t.enable_skill_commands.has_value()) {
+    tui.enable_skill_commands = *t.enable_skill_commands;
+  }
+  if (t.external_editor.has_value()) {
+    tui.external_editor = t.external_editor;
+  }
+  if (t.double_escape_action == "tree" || t.double_escape_action == "fork" ||
+      t.double_escape_action == "none") {
+    tui.double_escape_action = *t.double_escape_action;
+  }
+  if (t.tree_filter_mode == "default" || t.tree_filter_mode == "no-tools" ||
+      t.tree_filter_mode == "user-only" ||
+      t.tree_filter_mode == "labeled-only" || t.tree_filter_mode == "all") {
+    tui.tree_filter_mode = *t.tree_filter_mode;
+  }
+  AssignNonNeg(t.editor_padding_x, tui.editor_padding_x);
+  AssignNonNeg(t.output_pad, tui.output_pad);
+  AssignNonNeg(t.autocomplete_max_visible, tui.autocomplete_max_visible);
+  if (t.show_hardware_cursor.has_value()) {
+    tui.show_hardware_cursor = t.show_hardware_cursor;
+  }
+  if (t.fullscreen_exit_output == "transcript" ||
+      t.fullscreen_exit_output == "resume-hint") {
+    tui.fullscreen_exit_output = *t.fullscreen_exit_output;
+  }
+  if (t.fullscreen_scrollbar == "auto" || t.fullscreen_scrollbar == "always" ||
+      t.fullscreen_scrollbar == "never" || t.fullscreen_scrollbar == "hidden") {
+    tui.fullscreen_scrollbar = (*t.fullscreen_scrollbar == "never")
+                                   ? "hidden"
+                                   : *t.fullscreen_scrollbar;
+  }
+  if (t.fullscreen_copy_on_select.has_value()) {
+    tui.fullscreen_copy_on_select = *t.fullscreen_copy_on_select;
+  }
+  if (t.fullscreen_wheel_scroll_lines.has_value()) {
+    if (const auto* str =
+            std::get_if<std::string>(&*t.fullscreen_wheel_scroll_lines)) {
+      if (*str == "auto") {
+        tui.fullscreen_wheel_scroll_lines = "auto";
+      }
+    } else if (const auto* num =
+                   std::get_if<double>(&*t.fullscreen_wheel_scroll_lines);
+               num != nullptr && std::isfinite(*num)) {
+      const int clamped = std::clamp(static_cast<int>(*num), 1, 100);
+      tui.fullscreen_wheel_scroll_lines = std::to_string(clamped);
+    }
+  }
+  ProjectTuiNestedWire(t, tui);
+}
+
+Settings ProjectSettingsFromWire(const config_wire::ConfigWire& w,
+                                 const std::string& path,
+                                 std::string_view scope_label,
+                                 std::vector<ResourceDiagnostic>& diagnostics) {
+  Settings s;
+  if (w.default_model.has_value()) {
+    s.default_model = w.default_model;
+  }
+  if (w.default_thinking.has_value()) {
+    s.default_thinking = w.default_thinking;
+  }
+  if (w.default_tools.has_value()) {
+    s.default_tools = w.default_tools;
+  }
+  if (w.enabled_models.has_value()) {
+    s.enabled_models = *w.enabled_models;
+  }
+  ProjectProvidersWire(w, s, path, scope_label, diagnostics);
+  ProjectCompactionWire(w, s);
+  ProjectRetryWire(w, s);
+  ProjectSandboxWire(w, s);
+  if (w.tui.has_value()) {
+    ProjectTuiWire(*w.tui, s.tui);
+  }
+  if (w.skill_dirs.has_value()) {
+    s.skill_dirs = *w.skill_dirs;
+  }
+  if (w.prompt_dirs.has_value()) {
+    s.prompt_dirs = *w.prompt_dirs;
+  }
+  if (w.theme_dirs.has_value()) {
+    s.theme_dirs = *w.theme_dirs;
+  }
+  if (w.default_project_trust.has_value()) {
+    if (const auto parsed =
+            ParseDefaultProjectTrust(*w.default_project_trust)) {
       s.default_project_trust = *parsed;
     }
   }
-  if (w.skills.has_value()) {
-    s.skills = *w.skills;
-  }
-  if (w.prompts.has_value()) {
-    s.prompts = *w.prompts;
-  }
-  if (w.themes.has_value()) {
-    s.themes = *w.themes;
-  }
-  if (w.enableSkillCommands.has_value()) {
-    s.enable_skill_commands = *w.enableSkillCommands;
-  }
-}
-
-void ProjectBoolOrString(
-    const std::optional<std::variant<bool, std::string>>& src,
-    std::optional<std::string>& dst, bool allow_true_bool) {
-  if (!src.has_value()) {
-    return;
-  }
-  std::visit(
-      [&dst, allow_true_bool](const auto& v) {
-        using T = std::decay_t<decltype(v)>;
-        if constexpr (std::is_same_v<T, bool>) {
-          if (allow_true_bool) {
-            dst = v ? "true" : "false";
-          } else if (!v) {
-            dst = "false";
-          }
-        } else if constexpr (std::is_same_v<T, std::string>) {
-          dst = v;
-        } else {
-          static_assert(kAlwaysFalse<T>,
-                        "unhandled bool-or-string alternative");
-        }
-      },
-      *src);
-}
-
-void ProjectTerminalAndImageWire(const settings_wire::SettingsWire& w,
-                                 Settings& s) {
-  if (w.terminal.has_value()) {
-    const auto& term = *w.terminal;
-    if (term.showImages.has_value()) {
-      s.terminal.show_images = *term.showImages;
-    }
-    AssignNonNeg(term.imageWidthCells, s.terminal.image_width_cells);
-    if (term.clearOnShrink.has_value()) {
-      s.terminal.clear_on_shrink = *term.clearOnShrink;
-    }
-    if (term.showTerminalProgress.has_value()) {
-      s.terminal.show_terminal_progress = *term.showTerminalProgress;
-    }
-    ProjectBoolOrString(term.hyperlinks, s.terminal.hyperlinks,
-                        /*allow_true_bool=*/true);
-    ProjectBoolOrString(term.images, s.terminal.images,
-                        /*allow_true_bool=*/false);
-    ProjectBoolOrString(term.trueColor, s.terminal.true_color,
-                        /*allow_true_bool=*/true);
-  }
-  if (w.images.has_value()) {
-    const auto& imgs = *w.images;
-    if (imgs.autoResize.has_value()) {
-      s.images.auto_resize = *imgs.autoResize;
-    }
-    if (imgs.blockImages.has_value()) {
-      s.images.block_images = *imgs.blockImages;
+  if (w.steering_mode.has_value()) {
+    if (const auto m = ParseQueueMode(*w.steering_mode)) {
+      s.steering_mode = *m;
     }
   }
-}
-
-void ProjectUiWire(const settings_wire::SettingsWire& w, Settings& s) {
-  if (w.doubleEscapeAction.has_value()) {
-    s.double_escape_action = *w.doubleEscapeAction;
-  }
-  if (w.treeFilterMode.has_value()) {
-    s.tree_filter_mode = *w.treeFilterMode;
-  }
-  AssignNonNeg(w.editorPaddingX, s.editor_padding_x);
-  AssignNonNeg(w.outputPad, s.output_pad);
-  AssignNonNeg(w.autocompleteMaxVisible, s.autocomplete_max_visible);
-  if (w.showHardwareCursor.has_value()) {
-    s.show_hardware_cursor = w.showHardwareCursor;
-  }
-  if (w.markdown.has_value()) {
-    const auto& md = *w.markdown;
-    if (md.codeBlockIndent.has_value()) {
-      s.markdown.code_block_indent = *md.codeBlockIndent;
-    }
-    if (md.mermaid.has_value()) {
-      s.markdown.mermaid = *md.mermaid;
+  if (w.follow_up_mode.has_value()) {
+    if (const auto m = ParseQueueMode(*w.follow_up_mode)) {
+      s.follow_up_mode = *m;
     }
   }
-  if (w.codemode.has_value()) {
-    const auto& cm = *w.codemode;
-    if (cm.mode.has_value() && (*cm.mode == "on" || *cm.mode == "only")) {
-      s.codemode.mode = *cm.mode;
+  if (w.http_proxy.has_value() && !w.http_proxy->empty()) {
+    s.http_proxy = w.http_proxy;
+  }
+  if (w.http_idle_timeout_ms.has_value()) {
+    if (const auto* str = std::get_if<std::string>(&*w.http_idle_timeout_ms)) {
+      if (*str == "disabled") {
+        s.http_idle_timeout_ms = 0;
+      }
+    } else if (const auto* num = std::get_if<double>(&*w.http_idle_timeout_ms);
+               num != nullptr && std::isfinite(*num) && *num >= 0.0) {
+      s.http_idle_timeout_ms = static_cast<std::uint64_t>(*num);
     }
-    AssignNonNeg(cm.inlineBudget, s.codemode.inline_budget);
   }
-}
-
-void ProjectNetworkAndFullscreenWire(const settings_wire::SettingsWire& w,
-                                     Settings& s) {
-  if (w.sessionDir.has_value() && !w.sessionDir->empty()) {
-    s.session_dir = ExpandTilde(*w.sessionDir);
-  }
-  if (w.httpProxy.has_value()) {
-    s.http_proxy = w.httpProxy;
-  }
-  if (w.httpIdleTimeoutMs.has_value()) {
-    std::visit(
-        [&s](const auto& v) {
-          using T = std::decay_t<decltype(v)>;
-          if constexpr (std::is_same_v<T, double>) {
-            if (auto ms = AsNonNegUint(v)) {
-              s.http_idle_timeout_ms = ms;
-            }
-          } else if constexpr (std::is_same_v<T, std::string>) {
-            if (v == "disabled") {
-              s.http_idle_timeout_ms = 0;
-            }
-          } else {
-            static_assert(kAlwaysFalse<T>,
-                          "unhandled httpIdleTimeoutMs alternative");
-          }
-        },
-        *w.httpIdleTimeoutMs);
-  }
-  if (w.cacheWarming.has_value()) {
-    s.cache_warming = *w.cacheWarming;
-  }
-  if (w.tuiMode.has_value() &&
-      (*w.tuiMode == "regular" || *w.tuiMode == "fullscreen")) {
-    s.tui_mode = *w.tuiMode;
-  }
-  if (w.fullscreenExitOutput.has_value()) {
-    s.fullscreen_exit_output = *w.fullscreenExitOutput;
-  }
-  if (w.fullscreenScrollbar.has_value()) {
-    s.fullscreen_scrollbar = *w.fullscreenScrollbar;
-  }
-  if (w.fullscreenCopyOnSelect.has_value()) {
-    s.fullscreen_copy_on_select = *w.fullscreenCopyOnSelect;
-  }
-  if (w.fullscreenWheelScrollLines.has_value()) {
-    std::visit(
-        [&s](const auto& v) {
-          using T = std::decay_t<decltype(v)>;
-          if constexpr (std::is_same_v<T, double>) {
-            if (auto lines = AsNonNegUint(v)) {
-              const std::uint64_t clamped =
-                  std::clamp<std::uint64_t>(*lines, 1, 100);
-              s.fullscreen_wheel_scroll_lines = std::to_string(clamped);
-            }
-          } else if constexpr (std::is_same_v<T, std::string>) {
-            s.fullscreen_wheel_scroll_lines = v;
-          } else {
-            static_assert(kAlwaysFalse<T>,
-                          "unhandled fullscreenWheelScrollLines alternative");
-          }
-        },
-        *w.fullscreenWheelScrollLines);
-  }
-}
-
-Settings ProjectSettingsFromWire(const settings_wire::SettingsWire& w) {
-  Settings s;
-  ProjectModelAndQueueWire(w, s);
-  ProjectCompactionWire(w, s);
-  ProjectRetryWire(w, s);
-  ProjectResourceAndShellWire(w, s);
-  ProjectTerminalAndImageWire(w, s);
-  ProjectUiWire(w, s);
-  ProjectNetworkAndFullscreenWire(w, s);
   return s;
 }
 
-Settings ProjectSettingsFromJson(
-    const glz::generic& obj, const std::string& path = {},
-    std::string_view scope_label = {},
-    std::vector<ResourceDiagnostic>* diagnostics = nullptr) {
-  return ProjectSettingsFromWire(
-      DecodeSettingsWire(obj, path, scope_label, diagnostics));
-}
-
-glz::generic LoadRawSettingsFile(const std::string& path,
-                                 std::string_view scope_label,
-                                 std::vector<ResourceDiagnostic>& diagnostics,
-                                 bool& loaded_out) {
-  loaded_out = false;
-  std::string read_err;
-  const auto content = ReadFileIfExists(path, read_err);
-  if (!read_err.empty()) {
-    diagnostics.push_back(ResourceDiagnostic{
-        .severity = DiagnosticSeverity::kError,
-        .scope = "settings",
-        .path = path,
-        .message = "failed to read " + std::string{scope_label} +
-                   " settings.json: " + read_err,
-    });
-    return glz::generic::object_t{};
+std::optional<glz::generic> ReadConfigJsonObject(
+    const std::string& path, std::string_view scope_label,
+    std::vector<ResourceDiagnostic>& diagnostics) {
+  std::error_code ec_fs;
+  if (path.empty() || !fs::exists(fs::path{path}, ec_fs) || ec_fs) {
+    return std::nullopt;
   }
+  std::string read_err;
+  const auto content = detail::ReadTextFile(path, read_err, /*strip_bom=*/true);
   if (!content.has_value()) {
-    return glz::generic::object_t{};
+    EmitError(diagnostics, path,
+              "failed to read " + std::string{scope_label} +
+                  " config.json: " + read_err);
+    return std::nullopt;
   }
   glz::generic parsed{};
   if (const auto ec = glz::read_json(parsed, *content); ec) {
-    diagnostics.push_back(ResourceDiagnostic{
-        .severity = DiagnosticSeverity::kError,
-        .scope = "settings",
-        .path = path,
-        .message = "failed to parse " + std::string{scope_label} +
-                   " settings.json: " + glz::format_error(ec, *content),
-    });
-    return glz::generic::object_t{};
+    EmitError(diagnostics, path,
+              "failed to parse " + std::string{scope_label} +
+                  " config.json: " + glz::format_error(ec, *content));
+    return std::nullopt;
   }
   if (!parsed.is_object()) {
-    diagnostics.push_back(ResourceDiagnostic{
-        .severity = DiagnosticSeverity::kError,
-        .scope = "settings",
-        .path = path,
-        .message = "invalid " + std::string{scope_label} +
-                   " settings.json: expected a JSON object",
-    });
-    return glz::generic::object_t{};
+    EmitError(diagnostics, path,
+              "invalid " + std::string{scope_label} +
+                  " config.json: expected a JSON object");
+    return std::nullopt;
   }
-  TriageSettingsKeys(parsed, path, scope_label, diagnostics);
-  loaded_out = true;
   return parsed;
 }
 
-template <typename EnsureFn>
-void ApplyModelAndNetworkPatch(glz::generic::object_t& obj,
-                               const UserSettingsPatch& patch,
-                               EnsureFn& ensure_subobject) {
-  if (patch.default_provider.has_value()) {
-    obj["defaultProvider"] = *patch.default_provider;
-  }
-  if (patch.default_model.has_value()) {
-    obj["defaultModel"] = *patch.default_model;
-  }
-  if (patch.default_thinking_level.has_value()) {
-    obj["defaultThinkingLevel"] = *patch.default_thinking_level;
-  }
-  if (!patch.model_thinking_levels.empty()) {
-    auto& levels_obj = ensure_subobject("modelThinkingLevels");
-    for (const auto& [model_key, level_opt] : patch.model_thinking_levels) {
-      if (level_opt.has_value() && !level_opt->empty()) {
-        levels_obj[model_key] = *level_opt;
-      } else {
-        levels_obj.erase(model_key);
+void DeepMergeJsonObject(glz::generic::object_t& base,
+                         const glz::generic::object_t& overrides) {
+  for (const auto& [key, val] : overrides) {
+    if (key == "default_tools" && val.is_array()) {
+      const auto& arr = val.get_array();
+      const bool all_modifiers =
+          !arr.empty() &&
+          std::all_of(arr.begin(), arr.end(), [](const glz::generic& item) {
+            return item.is_string() && IsToolModifier(item.get_string());
+          });
+      if (all_modifiers) {
+        auto it = base.find(key);
+        if (it != base.end() && it->second.is_array()) {
+          auto& base_arr = it->second.get_array();
+          for (const glz::generic& item : arr) {
+            base_arr.push_back(item);
+          }
+          continue;
+        }
       }
+      base[key] = val;
+      continue;
     }
-    if (levels_obj.empty()) {
-      obj.erase("modelThinkingLevels");
+
+    auto it = base.find(key);
+    if (it != base.end() && it->second.is_object() && val.is_object()) {
+      DeepMergeJsonObject(it->second.get_object(), val.get_object());
+    } else {
+      base[key] = val;
     }
   }
-  if (patch.transport.has_value()) {
-    obj["transport"] = *patch.transport;
+}
+
+glz::generic::object_t& EnsureSubObject(glz::generic::object_t& root,
+                                        std::string_view key) {
+  auto it = root.find(key);
+  if (it == root.end() || !it->second.is_object()) {
+    root[std::string{key}] = glz::generic::object_t{};
+  }
+  return root[std::string{key}].get_object();
+}
+
+void ApplyCorePatchToJsonObject(glz::generic::object_t& root,
+                                const UserSettingsPatch& patch) {
+  if (patch.default_model.has_value()) {
+    root["default_model"] = *patch.default_model;
+  }
+  if (patch.default_thinking.has_value()) {
+    root["default_thinking"] = *patch.default_thinking;
   }
   if (patch.http_idle_timeout_ms.has_value()) {
     if (*patch.http_idle_timeout_ms == 0) {
-      obj["httpIdleTimeoutMs"] = std::string{"disabled"};
+      root["http_idle_timeout_ms"] = "disabled";
     } else {
-      obj["httpIdleTimeoutMs"] =
+      root["http_idle_timeout_ms"] =
           static_cast<double>(*patch.http_idle_timeout_ms);
     }
   }
-  if (patch.cache_warming.has_value()) {
-    obj["cacheWarming"] = *patch.cache_warming;
+  if (patch.default_project_trust.has_value()) {
+    root["default_project_trust"] =
+        std::string{DefaultProjectTrustName(*patch.default_project_trust)};
+  }
+  if (patch.steering_mode.has_value()) {
+    root["steering_mode"] = *patch.steering_mode == QueueDeliveryMode::kAll
+                                ? "all"
+                                : "one-at-a-time";
+  }
+  if (patch.follow_up_mode.has_value()) {
+    root["follow_up_mode"] = *patch.follow_up_mode == QueueDeliveryMode::kAll
+                                 ? "all"
+                                 : "one-at-a-time";
+  }
+  if (patch.auto_compaction_enabled.has_value()) {
+    EnsureSubObject(root, "compaction")["enabled"] =
+        *patch.auto_compaction_enabled;
+  }
+  if (patch.auto_retry_enabled.has_value()) {
+    EnsureSubObject(root, "retry")["enabled"] = *patch.auto_retry_enabled;
   }
   if (patch.clear_enabled_models) {
-    obj.erase("enabledModels");
+    root.erase("enabled_models");
   } else if (patch.enabled_models.has_value()) {
     glz::generic::array_t arr;
     arr.reserve(patch.enabled_models->size());
     for (const std::string& m : *patch.enabled_models) {
       arr.emplace_back(m);
     }
-    obj["enabledModels"] = arr;
+    root["enabled_models"] = arr;
   }
 }
 
-void ApplyDisplayAndBehaviorPatch(glz::generic::object_t& obj,
-                                  const UserSettingsPatch& patch) {
+bool HasTuiPatchFields(const UserSettingsPatch& patch) {
+  const bool top =
+      patch.default_provider.has_value() || patch.theme.has_value() ||
+      !patch.model_thinking_levels.empty() ||
+      patch.show_cache_miss_notices.has_value() ||
+      patch.quiet_startup.has_value() ||
+      patch.double_escape_action.has_value() ||
+      patch.tree_filter_mode.has_value() ||
+      patch.enable_skill_commands.has_value() || patch.tui_mode.has_value();
+  const bool layout = patch.fullscreen_exit_output.has_value() ||
+                      patch.fullscreen_scrollbar.has_value() ||
+                      patch.fullscreen_copy_on_select.has_value() ||
+                      patch.fullscreen_wheel_scroll_lines.has_value() ||
+                      patch.hide_thinking_block.has_value() ||
+                      patch.editor_padding_x.has_value() ||
+                      patch.output_pad.has_value() ||
+                      patch.autocomplete_max_visible.has_value() ||
+                      patch.show_hardware_cursor.has_value();
+  const bool media =
+      patch.show_images.has_value() || patch.image_width_cells.has_value() ||
+      patch.auto_resize_images.has_value() || patch.block_images.has_value() ||
+      patch.clear_on_shrink.has_value() ||
+      patch.show_terminal_progress.has_value() ||
+      patch.markdown_mermaid.has_value();
+  return top || layout || media;
+}
+
+void ApplyPatchToJsonObject(glz::generic::object_t& root,
+                            const UserSettingsPatch& patch) {
+  ApplyCorePatchToJsonObject(root, patch);
+  if (!HasTuiPatchFields(patch)) {
+    return;
+  }
+
+  auto& tui = EnsureSubObject(root, "tui");
+  if (patch.default_provider.has_value()) {
+    tui["default_provider"] = *patch.default_provider;
+  }
   if (patch.theme.has_value()) {
-    obj["theme"] = *patch.theme;
+    tui["theme"] = *patch.theme;
+  }
+  if (!patch.model_thinking_levels.empty()) {
+    auto& mtl = EnsureSubObject(tui, "model_thinking_levels");
+    for (const auto& [model_key, maybe_level] : patch.model_thinking_levels) {
+      if (maybe_level.has_value()) {
+        mtl[model_key] = *maybe_level;
+      } else {
+        mtl.erase(model_key);
+      }
+    }
+    if (mtl.empty()) {
+      tui.erase("model_thinking_levels");
+    }
+  }
+  if (patch.show_cache_miss_notices.has_value()) {
+    tui["show_cache_miss_notices"] = *patch.show_cache_miss_notices;
+  }
+  if (patch.quiet_startup.has_value()) {
+    if (*patch.quiet_startup == "true") {
+      tui["quiet_startup"] = true;
+    } else if (*patch.quiet_startup == "false") {
+      tui["quiet_startup"] = false;
+    } else {
+      tui["quiet_startup"] = *patch.quiet_startup;
+    }
+  }
+  if (patch.double_escape_action.has_value()) {
+    tui["double_escape_action"] = *patch.double_escape_action;
+  }
+  if (patch.tree_filter_mode.has_value()) {
+    tui["tree_filter_mode"] = *patch.tree_filter_mode;
+  }
+  if (patch.enable_skill_commands.has_value()) {
+    tui["enable_skill_commands"] = *patch.enable_skill_commands;
   }
   if (patch.tui_mode.has_value()) {
-    obj["tuiMode"] = *patch.tui_mode;
+    tui["mode"] = *patch.tui_mode;
   }
   if (patch.fullscreen_exit_output.has_value()) {
-    obj["fullscreenExitOutput"] = *patch.fullscreen_exit_output;
+    tui["fullscreen_exit_output"] = *patch.fullscreen_exit_output;
   }
   if (patch.fullscreen_scrollbar.has_value()) {
-    obj["fullscreenScrollbar"] = *patch.fullscreen_scrollbar;
+    tui["fullscreen_scrollbar"] = *patch.fullscreen_scrollbar;
   }
   if (patch.fullscreen_copy_on_select.has_value()) {
-    obj["fullscreenCopyOnSelect"] = *patch.fullscreen_copy_on_select;
+    tui["fullscreen_copy_on_select"] = *patch.fullscreen_copy_on_select;
   }
   if (patch.fullscreen_wheel_scroll_lines.has_value()) {
-    const std::string& raw_val = *patch.fullscreen_wheel_scroll_lines;
-    std::uint64_t numeric = 0;
-    const char* const begin = raw_val.data();
-    const char* const end = begin + raw_val.size();
-    const auto [ptr, ec] = std::from_chars(begin, end, numeric);
-    if (raw_val != "auto" && ec == std::errc{} && ptr == end) {
-      obj["fullscreenWheelScrollLines"] = static_cast<double>(numeric);
+    if (*patch.fullscreen_wheel_scroll_lines == "auto") {
+      tui["fullscreen_wheel_scroll_lines"] = "auto";
     } else {
-      obj["fullscreenWheelScrollLines"] = raw_val;
+      char* end = nullptr;
+      const long v =
+          std::strtol(patch.fullscreen_wheel_scroll_lines->c_str(), &end, 10);
+      if (end != patch.fullscreen_wheel_scroll_lines->c_str() && *end == '\0' &&
+          v >= 1 && v <= 100) {
+        tui["fullscreen_wheel_scroll_lines"] = static_cast<double>(v);
+      } else {
+        tui["fullscreen_wheel_scroll_lines"] =
+            *patch.fullscreen_wheel_scroll_lines;
+      }
     }
   }
   if (patch.hide_thinking_block.has_value()) {
-    obj["hideThinkingBlock"] = *patch.hide_thinking_block;
-  }
-  if (patch.show_cache_miss_notices.has_value()) {
-    obj["showCacheMissNotices"] = *patch.show_cache_miss_notices;
-  }
-  if (patch.quiet_startup.has_value()) {
-    if (*patch.quiet_startup == "header") {
-      obj["quietStartup"] = std::string{"header"};
-    } else {
-      obj["quietStartup"] = (*patch.quiet_startup == "true");
-    }
-  }
-  if (patch.default_project_trust.has_value()) {
-    obj["defaultProjectTrust"] =
-        std::string{DefaultProjectTrustName(*patch.default_project_trust)};
-  }
-  if (patch.double_escape_action.has_value()) {
-    obj["doubleEscapeAction"] = *patch.double_escape_action;
-  }
-  if (patch.tree_filter_mode.has_value()) {
-    obj["treeFilterMode"] = *patch.tree_filter_mode;
-  }
-  if (patch.enable_skill_commands.has_value()) {
-    obj["enableSkillCommands"] = *patch.enable_skill_commands;
+    tui["hide_thinking_block"] = *patch.hide_thinking_block;
   }
   if (patch.editor_padding_x.has_value()) {
-    obj["editorPaddingX"] = static_cast<double>(*patch.editor_padding_x);
+    tui["editor_padding_x"] = static_cast<double>(*patch.editor_padding_x);
   }
   if (patch.output_pad.has_value()) {
-    obj["outputPad"] = static_cast<double>(*patch.output_pad);
+    tui["output_pad"] = static_cast<double>(*patch.output_pad);
   }
   if (patch.autocomplete_max_visible.has_value()) {
-    obj["autocompleteMaxVisible"] =
+    tui["autocomplete_max_visible"] =
         static_cast<double>(*patch.autocomplete_max_visible);
   }
   if (patch.show_hardware_cursor.has_value()) {
-    obj["showHardwareCursor"] = *patch.show_hardware_cursor;
+    tui["show_hardware_cursor"] = *patch.show_hardware_cursor;
   }
-}
-
-template <typename EnsureFn>
-void ApplyNestedSettingsPatch(glz::generic::object_t& obj,
-                              const UserSettingsPatch& patch,
-                              EnsureFn& ensure_subobject) {
-  if (patch.steering_mode.has_value()) {
-    obj["steeringMode"] = *patch.steering_mode == QueueDeliveryMode::kAll
-                              ? std::string{"all"}
-                              : std::string{"one-at-a-time"};
+  if (patch.show_images.has_value() || patch.image_width_cells.has_value() ||
+      patch.clear_on_shrink.has_value() ||
+      patch.show_terminal_progress.has_value()) {
+    auto& term = EnsureSubObject(tui, "terminal");
+    if (patch.show_images.has_value()) {
+      term["show_images"] = *patch.show_images;
+    }
+    if (patch.image_width_cells.has_value()) {
+      term["image_width_cells"] = static_cast<double>(*patch.image_width_cells);
+    }
+    if (patch.clear_on_shrink.has_value()) {
+      term["clear_on_shrink"] = *patch.clear_on_shrink;
+    }
+    if (patch.show_terminal_progress.has_value()) {
+      term["show_terminal_progress"] = *patch.show_terminal_progress;
+    }
   }
-  if (patch.follow_up_mode.has_value()) {
-    obj["followUpMode"] = *patch.follow_up_mode == QueueDeliveryMode::kAll
-                              ? std::string{"all"}
-                              : std::string{"one-at-a-time"};
-  }
-  if (patch.auto_compaction_enabled.has_value()) {
-    ensure_subobject("compaction")["enabled"] = *patch.auto_compaction_enabled;
-  }
-  if (patch.auto_retry_enabled.has_value()) {
-    ensure_subobject("retry")["enabled"] = *patch.auto_retry_enabled;
-  }
-  if (patch.show_images.has_value()) {
-    ensure_subobject("terminal")["showImages"] = *patch.show_images;
-  }
-  if (patch.image_width_cells.has_value()) {
-    ensure_subobject("terminal")["imageWidthCells"] =
-        static_cast<double>(*patch.image_width_cells);
-  }
-  if (patch.clear_on_shrink.has_value()) {
-    ensure_subobject("terminal")["clearOnShrink"] = *patch.clear_on_shrink;
-  }
-  if (patch.show_terminal_progress.has_value()) {
-    ensure_subobject("terminal")["showTerminalProgress"] =
-        *patch.show_terminal_progress;
-  }
-  if (patch.auto_resize_images.has_value()) {
-    ensure_subobject("images")["autoResize"] = *patch.auto_resize_images;
-  }
-  if (patch.block_images.has_value()) {
-    ensure_subobject("images")["blockImages"] = *patch.block_images;
+  if (patch.auto_resize_images.has_value() || patch.block_images.has_value()) {
+    auto& imgs = EnsureSubObject(tui, "images");
+    if (patch.auto_resize_images.has_value()) {
+      imgs["auto_resize"] = *patch.auto_resize_images;
+    }
+    if (patch.block_images.has_value()) {
+      imgs["block_images"] = *patch.block_images;
+    }
   }
   if (patch.markdown_mermaid.has_value()) {
-    ensure_subobject("markdown")["mermaid"] = *patch.markdown_mermaid;
+    EnsureSubObject(tui, "markdown")["mermaid"] = *patch.markdown_mermaid;
   }
 }
 
@@ -1006,183 +969,227 @@ std::optional<DefaultProjectTrust> ParseDefaultProjectTrust(
   return std::nullopt;
 }
 
+std::string_view ProviderProtocolName(ProviderProtocol protocol) noexcept {
+  switch (protocol) {
+    case ProviderProtocol::kAnthropicMessages:
+      return "anthropic_messages";
+    case ProviderProtocol::kOpenAiResponses:
+      return "openai_responses";
+    case ProviderProtocol::kGeminiGenerateContent:
+      return "gemini_generate_content";
+    case ProviderProtocol::kOpenAiChatCompletions:
+      return "openai_chat_completions";
+  }
+  return "anthropic_messages";
+}
+
+std::optional<ProviderProtocol> ParseProviderProtocol(
+    std::string_view value) noexcept {
+  if (value == "anthropic_messages") {
+    return ProviderProtocol::kAnthropicMessages;
+  }
+  if (value == "openai_responses") {
+    return ProviderProtocol::kOpenAiResponses;
+  }
+  if (value == "gemini_generate_content") {
+    return ProviderProtocol::kGeminiGenerateContent;
+  }
+  if (value == "openai_chat_completions") {
+    return ProviderProtocol::kOpenAiChatCompletions;
+  }
+  return std::nullopt;
+}
+
 bool IsToolModifier(std::string_view entry) noexcept {
-  return !entry.empty() && (entry.front() == '+' || entry.front() == '-');
+  const std::string_view trimmed = detail::TrimAscii(entry);
+  return trimmed.size() > 1 &&
+         (trimmed.front() == '+' || trimmed.front() == '-');
 }
 
 std::vector<std::string> ApplyToolModifiers(
     const std::vector<std::string>& base,
     const std::vector<std::string>& entries) {
-  std::vector<std::string> tools = base;
-  for (const std::string& entry : entries) {
-    if (!IsToolModifier(entry)) {
+  std::vector<std::string> result;
+  std::set<std::string> seen;
+  for (const std::string& b : base) {
+    const std::string_view t = detail::TrimAscii(b);
+    if (!t.empty() && seen.insert(std::string{t}).second) {
+      result.emplace_back(t);
+    }
+  }
+  for (const std::string& raw : entries) {
+    const std::string_view trimmed = detail::TrimAscii(raw);
+    if (!IsToolModifier(trimmed)) {
       continue;
     }
-    const std::string name = entry.substr(1);
+    const char op = trimmed.front();
+    const std::string name{detail::TrimAscii(trimmed.substr(1))};
     if (name.empty()) {
       continue;
     }
-    const auto it = std::find(tools.begin(), tools.end(), name);
-    if (entry.front() == '+' && it == tools.end()) {
-      tools.push_back(name);
-    } else if (entry.front() == '-' && it != tools.end()) {
-      tools.erase(it);
+    if (op == '+') {
+      if (seen.insert(name).second) {
+        result.push_back(name);
+      }
+    } else if (op == '-') {
+      if (seen.erase(name) > 0) {
+        result.erase(std::remove(result.begin(), result.end(), name),
+                     result.end());
+      }
     }
   }
-  return tools;
+  return result;
 }
 
 std::vector<std::string> ResolveDefaultTools(
     const std::vector<std::string>& entries) {
-  std::vector<std::string> plain;
-  for (const std::string& entry : entries) {
-    if (!IsToolModifier(entry)) {
-      plain.push_back(entry);
+  const bool all_modifiers =
+      !entries.empty() &&
+      std::all_of(entries.begin(), entries.end(),
+                  [](const std::string& e) { return IsToolModifier(e); });
+  if (entries.empty()) {
+    return {};
+  }
+  if (all_modifiers) {
+    std::vector<std::string> defaults;
+    defaults.reserve(std::size(kCoreToolNames));
+    for (std::string_view n : kCoreToolNames) {
+      defaults.emplace_back(n);
     }
+    return ApplyToolModifiers(defaults, entries);
   }
   std::vector<std::string> base;
-  if (!plain.empty() || entries.empty()) {
-    base = std::move(plain);
-  } else {
-    for (std::string_view name : kDefaultTools) {
-      base.emplace_back(name);
+  for (const std::string& e : entries) {
+    const std::string_view t = detail::TrimAscii(e);
+    if (!t.empty() && !IsToolModifier(t)) {
+      base.emplace_back(t);
     }
   }
   return ApplyToolModifiers(base, entries);
 }
 
-LoadedSettings LoadSettings(std::string_view cwd, std::string_view agent_dir,
+LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
                             bool project_trusted) {
   LoadedSettings out;
+  const std::string resolved_cwd = ResolvePath(cwd);
   out.user_path =
-      agent_dir.empty() ? std::string{} : UserSettingsPath(agent_dir);
-  out.project_path = ProjectSettingsPath(cwd);
+      config_dir.empty() ? std::string{} : UserConfigPath(config_dir);
+  out.project_path = ProjectConfigPath(resolved_cwd);
 
-  bool user_loaded = false;
-  const glz::generic user_json =
-      out.user_path.empty() ? glz::generic{glz::generic::object_t{}}
-                            : LoadRawSettingsFile(out.user_path, "user",
-                                                  out.diagnostics, user_loaded);
-  out.user = ProjectSettingsFromJson(user_json, out.user_path, "user",
-                                     &out.diagnostics);
+  glz::generic merged_obj = glz::generic::object_t{};
 
-  glz::generic project_json = glz::generic::object_t{};
-  if (project_trusted) {
-    project_json = LoadRawSettingsFile(out.project_path, "project",
-                                       out.diagnostics, out.project_loaded);
-    out.project = ProjectSettingsFromJson(project_json, out.project_path,
-                                          "project", &out.diagnostics);
+  if (auto user_json =
+          ReadConfigJsonObject(out.user_path, "user", out.diagnostics)) {
+    ValidateConfigTreeKeys(user_json->get_object(), out.user_path, "user",
+                           out.diagnostics);
+    const auto user_wire = DecodeConfigWire(
+        user_json->get_object(), out.user_path, "user", out.diagnostics);
+    out.user = ProjectSettingsFromWire(user_wire, out.user_path, "user",
+                                       out.diagnostics);
+    merged_obj = std::move(*user_json);
   }
 
-  const glz::generic merged_json =
-      project_trusted ? DeepMergeJsonObjects(user_json, project_json,
-                                             /*strip_global_only=*/true)
-                      : user_json;
-  out.merged = ProjectSettingsFromJson(merged_json);
+  if (project_trusted) {
+    if (auto proj_json = ReadConfigJsonObject(out.project_path, "project",
+                                              out.diagnostics)) {
+      out.project_loaded = true;
+      ValidateConfigTreeKeys(proj_json->get_object(), out.project_path,
+                             "project", out.diagnostics);
+      std::vector<ResourceDiagnostic> proj_diags;
+      const auto proj_wire = DecodeConfigWire(
+          proj_json->get_object(), out.project_path, "project", proj_diags);
+      out.diagnostics.insert(out.diagnostics.end(), proj_diags.begin(),
+                             proj_diags.end());
+      out.project = ProjectSettingsFromWire(proj_wire, out.project_path,
+                                            "project", out.diagnostics);
+
+      auto& proj_map = proj_json->get_object();
+      for (std::string_view global_key : kGlobalOnlyKeys) {
+        proj_map.erase(std::string{global_key});
+      }
+      DeepMergeJsonObject(merged_obj.get_object(), proj_map);
+    }
+  }
+
+  std::vector<ResourceDiagnostic> merged_ignored_diags;
+  const auto merged_wire = DecodeConfigWire(merged_obj.get_object(), "",
+                                            "merged", merged_ignored_diags);
+  out.merged =
+      ProjectSettingsFromWire(merged_wire, "", "merged", merged_ignored_diags);
   return out;
 }
 
-std::optional<std::string> ReadPreTrustSessionDir(std::string_view cwd,
-                                                  std::string_view agent_dir) {
-  std::vector<ResourceDiagnostic> ignored;
-  bool loaded = false;
-  if (!cwd.empty()) {
-    const glz::generic project_json = LoadRawSettingsFile(
-        ProjectSettingsPath(cwd), "project", ignored, loaded);
-    if (auto s = ProjectSettingsFromJson(project_json);
-        s.session_dir.has_value() && !s.session_dir->empty()) {
-      return s.session_dir;
-    }
-  }
-  if (!agent_dir.empty()) {
-    const glz::generic user_json = LoadRawSettingsFile(
-        UserSettingsPath(agent_dir), "user", ignored, loaded);
-    if (auto s = ProjectSettingsFromJson(user_json);
-        s.session_dir.has_value() && !s.session_dir->empty()) {
-      return s.session_dir;
-    }
-  }
-  return std::nullopt;
-}
-
-pike::Status UpdateUserSettings(std::string_view agent_dir,
+pike::Status UpdateUserSettings(std::string_view config_dir,
                                 const UserSettingsPatch& patch) {
-  if (agent_dir.empty()) {
+  if (config_dir.empty()) {
     return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "agent directory is empty");
+                      "cannot update user config: config_dir is empty");
   }
-  const std::string path = UserSettingsPath(agent_dir);
+  const std::string config_path = UserConfigPath(config_dir);
   std::error_code ec;
-  fs::create_directories(fs::path{path}.parent_path(), ec);
-  if (ec) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "failed to create settings directory: " + ec.message());
-  }
+  const fs::path target{config_path};
 
   glz::generic root = glz::generic::object_t{};
-  std::string read_err;
-  const auto raw = ReadFileIfExists(path, read_err);
-  if (!read_err.empty()) {
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "failed to read settings.json: " + read_err);
+  if (fs::exists(target, ec) && !ec) {
+    std::string read_err;
+    const auto content =
+        detail::ReadTextFile(config_path, read_err, /*strip_bom=*/true);
+    if (!content.has_value()) {
+      return pike::Fail(pike::ErrorCode::kIoError,
+                        "failed to read config.json: " + read_err);
+    }
+    if (!detail::TrimAscii(*content).empty()) {
+      if (const auto parse_ec = glz::read_json(root, *content); parse_ec) {
+        return pike::Fail(pike::ErrorCode::kParseError,
+                          "failed to parse existing config.json: " +
+                              glz::format_error(parse_ec, *content));
+      }
+      if (!root.is_object()) {
+        return pike::Fail(pike::ErrorCode::kParseError,
+                          "invalid existing config.json: expected JSON object");
+      }
+    }
   }
-  if (raw.has_value()) {
-    glz::generic parsed{};
-    if (const auto parse_ec = glz::read_json(parsed, *raw); parse_ec) {
-      return pike::Fail(pike::ErrorCode::kParseError,
-                        "failed to parse existing settings.json: " +
-                            glz::format_error(parse_ec, *raw));
+
+  ApplyPatchToJsonObject(root.get_object(), patch);
+
+  const fs::path parent = target.parent_path();
+  if (!parent.empty()) {
+    fs::create_directories(parent, ec);
+    if (ec) {
+      return pike::Fail(pike::ErrorCode::kIoError,
+                        "failed to create config directory: " + ec.message());
     }
-    if (!parsed.is_object()) {
-      return pike::Fail(pike::ErrorCode::kParseError,
-                        "invalid existing settings.json: expected JSON object");
-    }
-    root = std::move(parsed);
   }
-  auto& obj = root.get_object();
-
-  auto ensure_subobject = [&obj](const char* key) -> glz::generic::object_t& {
-    auto it = obj.find(key);
-    if (it == obj.end() || !it->second.is_object()) {
-      obj[key] = glz::generic::object_t{};
-    }
-    return obj[key].get_object();
-  };
-
-  ApplyModelAndNetworkPatch(obj, patch, ensure_subobject);
-  ApplyDisplayAndBehaviorPatch(obj, patch);
-  ApplyNestedSettingsPatch(obj, patch, ensure_subobject);
 
   std::string serialized;
   if (const auto write_ec =
           glz::write<glz::opts{.prettify = true}>(root, serialized);
       write_ec) {
     return pike::Fail(pike::ErrorCode::kInternal,
-                      "failed to serialize settings.json");
+                      "failed to serialize config.json");
   }
   serialized.push_back('\n');
 
-  const std::string tmp_path = path + ".tmp";
-  std::FILE* file = std::fopen(tmp_path.c_str(), "wb");
-  if (file == nullptr) {
+  const std::string tmp_path =
+      config_path + ".tmp." + std::to_string(::getpid());
+  std::FILE* f = std::fopen(tmp_path.c_str(), "wb");
+  if (f == nullptr) {
     return pike::Fail(pike::ErrorCode::kIoError,
-                      "failed to open settings.json for writing");
+                      "failed to open config.json for writing");
   }
-  const std::size_t written =
-      std::fwrite(serialized.data(), 1, serialized.size(), file);
-  const int closed = std::fclose(file);
-  if (written != serialized.size() || closed != 0) {
-    std::error_code rm_ec;
-    fs::remove(tmp_path, rm_ec);
-    return pike::Fail(pike::ErrorCode::kIoError,
-                      "failed to write settings.json");
+  const std::size_t n = std::fwrite(serialized.data(), 1, serialized.size(), f);
+  const int close_rc = std::fclose(f);
+  if (n != serialized.size() || close_rc != 0) {
+    fs::remove(fs::path{tmp_path}, ec);
+    return pike::Fail(pike::ErrorCode::kIoError, "failed to write config.json");
   }
-  fs::rename(tmp_path, path, ec);
+  fs::rename(fs::path{tmp_path}, target, ec);
   if (ec) {
     std::error_code rm_ec;
-    fs::remove(tmp_path, rm_ec);
+    fs::remove(fs::path{tmp_path}, rm_ec);
     return pike::Fail(pike::ErrorCode::kIoError,
-                      "failed to commit settings.json: " + ec.message());
+                      "failed to commit config.json: " + ec.message());
   }
   return pike::Ok();
 }

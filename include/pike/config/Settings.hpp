@@ -29,6 +29,37 @@ enum class QueueDeliveryMode : std::uint8_t {
   kAll,
 };
 
+enum class ProviderProtocol : std::uint8_t {
+  kAnthropicMessages = 0,
+  kOpenAiResponses,
+  kGeminiGenerateContent,
+  kOpenAiChatCompletions,
+};
+
+[[nodiscard]] std::string_view ProviderProtocolName(
+    ProviderProtocol protocol) noexcept;
+[[nodiscard]] std::optional<ProviderProtocol> ParseProviderProtocol(
+    std::string_view value) noexcept;
+
+struct ProviderEndpointConfig {
+  ProviderProtocol protocol{ProviderProtocol::kAnthropicMessages};
+  std::string base_url{};
+  std::string api_key_env{};
+  std::map<std::string, std::string> extra_headers{};
+
+  bool operator==(const ProviderEndpointConfig&) const = default;
+};
+
+struct SandboxPolicyConfig {
+  bool enabled{true};
+  bool allow_network{false};
+  std::vector<std::string> writable_paths{};
+  std::uint64_t max_memory_mb{8192};
+  std::uint32_t max_pids{512};
+
+  bool operator==(const SandboxPolicyConfig&) const = default;
+};
+
 struct CompactionModelOverride {
   std::optional<std::size_t> reserve_tokens{};
   std::optional<std::size_t> keep_recent_tokens{};
@@ -89,15 +120,6 @@ struct ImageSettings {
   bool operator==(const ImageSettings&) const = default;
 };
 
-struct ThinkingBudgetsSettings {
-  std::optional<std::size_t> minimal{};
-  std::optional<std::size_t> low{};
-  std::optional<std::size_t> medium{};
-  std::optional<std::size_t> high{};
-
-  bool operator==(const ThinkingBudgetsSettings&) const = default;
-};
-
 struct MarkdownSettings {
   std::string code_block_indent{"  "};
   std::string mermaid{"streaming"};  // "off" | "final" | "streaming"
@@ -105,65 +127,57 @@ struct MarkdownSettings {
   bool operator==(const MarkdownSettings&) const = default;
 };
 
-struct CodemodeSettings {
-  std::string mode{"on"};  // "on" | "only"
-  std::size_t inline_budget{3000};
-
-  bool operator==(const CodemodeSettings&) const = default;
-};
-
-// pi-compatible camelCase settings.json model (ADR-0008, ADR-0013). Valid
-// pi-only excluded keys are ignored without warning; unknown keys outside the
-// pinned pi schema emit a ResourceDiagnostic warning without failing load.
-struct Settings {
+// Client TUI preferences grouped under `"tui"` in `config.json` so engine
+// configuration stays decoupled from terminal rendering details (ADR-0014).
+struct TuiSettings {
   std::optional<std::string> default_provider{};
-  std::optional<std::string> default_model{};
-  std::optional<std::string> default_thinking_level{};
   std::map<std::string, std::string> model_thinking_levels{};
-  std::string transport{"auto"};
-  QueueDeliveryMode steering_mode{QueueDeliveryMode::kOneAtATime};
-  QueueDeliveryMode follow_up_mode{QueueDeliveryMode::kOneAtATime};
   std::optional<std::string> theme{};
-  CompactionSettings compaction{};
-  BranchSummarySettings branch_summary{};
-  RetrySettings retry{};
+  std::string mode{"fullscreen"};      // "fullscreen" | "regular"
+  std::string quiet_startup{"false"};  // "false" | "true" | "header"
   bool hide_thinking_block{false};
   bool show_cache_miss_notices{false};
-  std::optional<std::string> external_editor{};
-  std::optional<std::string> shell_path{};
-  std::optional<std::string> shell_command_prefix{};
-  std::string quiet_startup{"false"};  // "false" | "true" | "header"
-  // Global setting only: ignored in project `.pike/settings.json`.
-  DefaultProjectTrust default_project_trust{DefaultProjectTrust::kAsk};
-  std::vector<std::string> skills{};
-  std::vector<std::string> prompts{};
-  std::vector<std::string> themes{};
   bool enable_skill_commands{true};
-  TerminalSettings terminal{};
-  ImageSettings images{};
-  std::vector<std::string> enabled_models{};
-  std::optional<std::vector<std::string>> default_tools{};
+  std::optional<std::string> external_editor{};
   std::string double_escape_action{"tree"};
   std::string tree_filter_mode{"default"};
-  ThinkingBudgetsSettings thinking_budgets{};
   std::uint32_t editor_padding_x{0};
   std::uint32_t output_pad{1};
   std::uint32_t autocomplete_max_visible{5};
   std::optional<bool> show_hardware_cursor{};
-  MarkdownSettings markdown{};
-  CodemodeSettings codemode{};
-  // Normalized custom session storage directory (read before trust gating for
-  // startup session selection, matching pi).
-  std::optional<std::string> session_dir{};
-  std::optional<std::string> http_proxy{};
-  std::optional<std::uint64_t> http_idle_timeout_ms{};
-  // Global setting only.
-  std::string cache_warming{"idle"};
-  std::string tui_mode{"fullscreen"};
   std::string fullscreen_exit_output{"transcript"};
   std::string fullscreen_scrollbar{"auto"};
   bool fullscreen_copy_on_select{true};
   std::string fullscreen_wheel_scroll_lines{"auto"};
+  BranchSummarySettings branch_summary{};
+  TerminalSettings terminal{};
+  ImageSettings images{};
+  MarkdownSettings markdown{};
+
+  bool operator==(const TuiSettings&) const = default;
+};
+
+// Declarative snake_case `config.json` model (ADR-0014). Unknown keys emit a
+// `ResourceDiagnostic` warning without aborting load.
+struct Settings {
+  std::optional<std::string> default_model{};
+  std::optional<std::string> default_thinking{};
+  std::optional<std::vector<std::string>> default_tools{};
+  std::vector<std::string> enabled_models{};
+  std::map<std::string, ProviderEndpointConfig> providers{};
+  CompactionSettings compaction{};
+  RetrySettings retry{};
+  SandboxPolicyConfig sandbox{};
+  TuiSettings tui{};
+  std::vector<std::string> skill_dirs{};
+  std::vector<std::string> prompt_dirs{};
+  std::vector<std::string> theme_dirs{};
+  // Global setting only: ignored in project `.pike/config.json`.
+  DefaultProjectTrust default_project_trust{DefaultProjectTrust::kAsk};
+  QueueDeliveryMode steering_mode{QueueDeliveryMode::kOneAtATime};
+  QueueDeliveryMode follow_up_mode{QueueDeliveryMode::kOneAtATime};
+  std::optional<std::string> http_proxy{};
+  std::optional<std::uint64_t> http_idle_timeout_ms{};
 
   bool operator==(const Settings&) const = default;
 };
@@ -178,26 +192,17 @@ struct LoadedSettings {
   std::vector<ResourceDiagnostic> diagnostics{};
 };
 
-// Reads user `<agent-dir>/settings.json` (and optionally trusted
-// `<cwd>/.pike/settings.json`) and merges them according to pi's rules:
-//   - deep object merge with project taking precedence over user
-//   - global-only keys (`defaultProjectTrust`, `cacheWarming`, `deviceId`) are
-//     never overridden by project settings
-//   - `defaultTools` modifier lists (`+name`/`-name`) append to inherited lists
-//   - valid pi-only excluded keys are ignored cleanly without diagnostics
-//   - unknown keys outside the pinned pi schema emit a warning diagnostic
-//   - malformed files produce a ResourceDiagnostic error rather than aborting
+// Reads user `<config_dir>/config.json` and (when `project_trusted == true`)
+// `<cwd>/.pike/config.json`, deep-merging project overrides over user settings:
+//   - global-only `default_project_trust` is never overridden by project config
+//   - `default_tools` modifier lists (`+name`/`-name`) append to inherited list
+//   - unknown keys emit a warning diagnostic without failing load
+//   - malformed files produce a `ResourceDiagnostic` error rather than aborting
 [[nodiscard]] LoadedSettings LoadSettings(std::string_view cwd,
-                                          std::string_view agent_dir,
+                                          std::string_view config_dir,
                                           bool project_trusted);
 
-// Reads `sessionDir` prior to Project Trust resolution (matching pi's startup
-// session-directory lookup before session selection and trust gating). Returns
-// std::nullopt when neither user nor project settings.json sets `sessionDir`.
-[[nodiscard]] std::optional<std::string> ReadPreTrustSessionDir(
-    std::string_view cwd, std::string_view agent_dir);
-
-// Tool modifier helpers matching pi's settings-manager.ts semantics.
+// Tool modifier helpers (`+name` / `-name`).
 [[nodiscard]] bool IsToolModifier(std::string_view entry) noexcept;
 [[nodiscard]] std::vector<std::string> ApplyToolModifiers(
     const std::vector<std::string>& base,
@@ -205,20 +210,17 @@ struct LoadedSettings {
 [[nodiscard]] std::vector<std::string> ResolveDefaultTools(
     const std::vector<std::string>& entries);
 
-// Partial update written to `<agent-dir>/settings.json` while preserving any
-// existing user settings and unknown keys (used by `/settings`,
-// `/scoped-models`, `/model`, `/thinking`, etc.).
+// Partial update written to `<config_dir>/config.json` while preserving any
+// existing user settings and unknown keys.
 struct UserSettingsPatch {
   std::optional<std::string> default_provider{};
   std::optional<std::string> default_model{};
   std::optional<std::string> theme{};
-  std::optional<std::string> default_thinking_level{};
+  std::optional<std::string> default_thinking{};
   // Maps `"provider/modelId"` -> level string to set, or std::nullopt to
-  // erase that model's override from `modelThinkingLevels`.
+  // erase that model's override from `tui.model_thinking_levels`.
   std::map<std::string, std::optional<std::string>> model_thinking_levels{};
-  std::optional<std::string> transport{};
   std::optional<std::uint64_t> http_idle_timeout_ms{};
-  std::optional<std::string> cache_warming{};
   std::optional<bool> show_cache_miss_notices{};
   std::optional<std::string> quiet_startup{};
   std::optional<DefaultProjectTrust> default_project_trust{};
@@ -250,7 +252,7 @@ struct UserSettingsPatch {
   bool clear_enabled_models{false};
 };
 
-[[nodiscard]] pike::Status UpdateUserSettings(std::string_view agent_dir,
+[[nodiscard]] pike::Status UpdateUserSettings(std::string_view config_dir,
                                               const UserSettingsPatch& patch);
 
 }  // namespace pike::config

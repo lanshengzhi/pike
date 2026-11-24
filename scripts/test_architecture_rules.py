@@ -30,12 +30,14 @@ def expect_fail(label, errors, expected_substr):
 
 # 1. Header hygiene (AGENTS.md rule 2 — allowlist on include/)
 expect_pass(
-    "public header with stdlib, POSIX, pike, and allowlisted public third-party headers",
+    "public header with stdlib (<coroutine>), POSIX, pike, and allowlisted public third-party headers",
     rules.check_header_hygiene(
-        "include/pike/support/HttpClient.hpp",
+        "include/pike/support/Task.hpp",
         '#pragma once\n'
         '// #include <curl/curl.h>\n'
+        '#include <coroutine>\n'
         '#include <string>\n'
+        '#include <sys/eventfd.h>\n'
         '#include <sys/types.h>\n'
         '#include <absl/container/inlined_vector.h>\n'
         '#include "pike/support/Result.hpp"\n',
@@ -45,7 +47,7 @@ expect_pass(
     "cpp file may include private third-party header",
     rules.check_header_hygiene(
         "src/support/CurlDriver.cpp",
-        '#include <curl/curl.h>\n#include <utf8proc.h>\n',
+        '#include <curl/curl.h>\n#include <sqlite3.h>\n#include <utf8proc.h>\n',
     ),
 )
 expect_fail(
@@ -57,12 +59,12 @@ expect_fail(
     "curl/curl.h",
 )
 expect_fail(
-    "public header includes quickjs.h",
+    "public header includes sqlite3.h",
     rules.check_header_hygiene(
-        "include/pike/tools/CodemodeSandbox.hpp",
-        '#pragma once\n#include <quickjs.h>\n',
+        "include/pike/session/SqliteStore.hpp",
+        '#pragma once\n#include <sqlite3.h>\n',
     ),
-    "quickjs.h",
+    "sqlite3.h",
 )
 expect_fail(
     "public header includes any unallowlisted third-party header (future deps)",
@@ -73,7 +75,7 @@ expect_fail(
     "utf8proc.h",
 )
 
-# 2. Single-threaded determinism (AGENTS.md rule 3)
+# 2. Single-threaded determinism (AGENTS.md rule 3; OffloadPool.cpp exception)
 expect_pass(
     "pthread_sigmask and comments/strings allowed",
     rules.check_single_threaded(
@@ -83,6 +85,32 @@ expect_pass(
         'const char* note = "pthread_create is forbidden";\n'
         'int f() { return ::pthread_sigmask(0, nullptr, nullptr); }\n',
     ),
+)
+expect_pass(
+    "OffloadPool.cpp may use <thread>, <mutex>, and <condition_variable>",
+    rules.check_single_threaded(
+        "src/support/OffloadPool.cpp",
+        '#include <condition_variable>\n'
+        '#include <mutex>\n'
+        '#include <thread>\n'
+        'void f() { std::mutex m; std::condition_variable cv; std::thread t; }\n',
+    ),
+)
+expect_fail(
+    "OffloadPool.hpp public header must NOT include <thread> or <mutex>",
+    rules.check_single_threaded(
+        "include/pike/support/OffloadPool.hpp",
+        '#pragma once\n#include <mutex>\n',
+    ),
+    "<mutex>",
+)
+expect_fail(
+    "OffloadPool.cpp still rejects <future> and std::async",
+    rules.check_single_threaded(
+        "src/support/OffloadPool.cpp",
+        '#include <future>\nvoid f() { (void)std::async([]{}); }\n',
+    ),
+    "<future>",
 )
 expect_fail(
     "rejects <thread>",
@@ -221,14 +249,7 @@ expect_fail(
 )
 
 # 5. Reactor-native async core: no RunUntil in src/support, src/config, src/ai, src/session, src/tools
-#    (except CodemodeSandbox.cpp, EventLoop.{hpp,cpp}, and HttpClient.cpp)
-expect_pass(
-    "CodemodeSandbox.cpp may call RunUntil",
-    rules.check_no_run_until(
-        "src/tools/CodemodeSandbox.cpp",
-        'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
-    ),
-)
+#    (except EventLoop.{hpp,cpp} and HttpClient.cpp)
 expect_pass(
     "frontend, EventLoop, and HttpClient::Send may call RunUntil",
     rules.check_no_run_until(
@@ -285,7 +306,7 @@ expect_fail(
     "forbidden EventLoop::RunUntil",
 )
 expect_fail(
-    "src/tools (non-CodemodeSandbox) must not call RunUntil",
+    "src/tools must not call RunUntil",
     rules.check_no_run_until(
         "src/tools/ToolPipeline.cpp",
         'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',

@@ -190,12 +190,12 @@ void PumpUntil(pike::EventLoop& loop, const std::function<bool()>& pred,
 }
 
 FrontendRuntime::Options MakeTestRuntimeOptions(const std::string& workspace,
-                                                const std::string& agent_dir) {
+                                                const std::string& config_dir) {
   FrontendRuntime::Options opts;
   opts.session = pike::session::SessionOpenSpec::InMemory();
   opts.session.cwd = workspace;
   opts.resources.cwd = workspace;
-  opts.resources.agent_dir = agent_dir;
+  opts.resources.config_dir = config_dir;
   opts.tools.no_mcp = true;
   return opts;
 }

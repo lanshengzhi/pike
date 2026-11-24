@@ -1282,8 +1282,8 @@ TEST_CASE(
   base.revision = 0;
 
   pike::config::Settings updated_settings;
-  updated_settings.hide_thinking_block = true;
-  updated_settings.fullscreen_scrollbar = "always";
+  updated_settings.tui.hide_thinking_block = true;
+  updated_settings.tui.fullscreen_scrollbar = "always";
   updated_settings.steering_mode = pike::config::QueueDeliveryMode::kAll;
   updated_settings.follow_up_mode = pike::config::QueueDeliveryMode::kAll;
   updated_settings.compaction.enabled = false;
@@ -1332,8 +1332,8 @@ TEST_CASE(
   CHECK(applied->provider == "openai");
   CHECK(applied->model == "gpt-5");
   CHECK(applied->thinking_level == "high");
-  CHECK(applied->resources.settings.hide_thinking_block);
-  CHECK(applied->resources.settings.fullscreen_scrollbar == "always");
+  CHECK(applied->resources.settings.tui.hide_thinking_block);
+  CHECK(applied->resources.settings.tui.fullscreen_scrollbar == "always");
   CHECK(applied->steering_mode == "all");
   CHECK(applied->follow_up_mode == "all");
   CHECK(!applied->auto_compaction_enabled);

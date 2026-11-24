@@ -143,14 +143,6 @@ class MagpieGateway final : public ProviderAdapter {
   [[nodiscard]] std::vector<ModelInfo> CatalogModels() const override;
   [[nodiscard]] pike::AsyncOp StartRefreshCatalog(
       CatalogRefreshCallback on_complete) override;
-  [[nodiscard]] pike::AsyncOp StartClassify(
-      std::string_view model, std::string_view request_json,
-      std::chrono::milliseconds timeout,
-      JsonCompletionCallback on_complete) override;
-  [[nodiscard]] pike::AsyncOp StartGenerateImages(
-      std::string_view model, std::string_view request_json,
-      std::chrono::milliseconds timeout,
-      JsonCompletionCallback on_complete) override;
 
   // Atomically replaces the gateway's model catalog snapshot and connection
   // metadata without disrupting in-flight streams. Preserves ActiveModel() when

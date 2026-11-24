@@ -1,6 +1,6 @@
 # Reactor-Native Asynchronous Core and Scoped Nested Event Pump
 
-Status: accepted (refines [ADR-0001](./0001-single-threaded-epoll-reactor-and-nested-pump.md))
+Status: superseded by [ADR-0014](./0014-zero-legacy-coding-engine-architecture.md)
 
 ## Context
 

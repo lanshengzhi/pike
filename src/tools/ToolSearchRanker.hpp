@@ -43,10 +43,6 @@ struct ToolSearchMatch {
     std::size_t limit = kDefaultToolSearchLimit, double k1 = 1.2,
     double b = 0.75);
 
-// Converts any tool name to a valid JS identifier (replacing characters outside
-// [A-Za-z0-9_$] with '_', prefixing '_' if starting with a digit).
-[[nodiscard]] std::string ToCodemodeIdentifier(std::string_view name);
-
 // Wildcard matcher where '*' matches any sequence of characters (used by
 // --tools, --exclude-tools, and MCP toolExposure).
 [[nodiscard]] bool MatchesToolPattern(std::string_view pattern,

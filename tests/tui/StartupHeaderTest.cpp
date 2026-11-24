@@ -187,12 +187,12 @@ TEST_CASE(
   CHECK(pike::tui::IsStartupHeaderExpanded(true, false));
   CHECK(pike::tui::IsStartupHeaderExpanded(false, true));
 
-  s.quiet_startup = "header";
+  s.tui.quiet_startup = "header";
   CHECK(pike::tui::ShouldShowStartupHeader(s, false));
   CHECK_FALSE(pike::tui::ShouldShowStartupDetails(s, false));
   CHECK(pike::tui::ShouldShowStartupDetails(s, true));
 
-  s.quiet_startup = "true";
+  s.tui.quiet_startup = "true";
   CHECK_FALSE(pike::tui::ShouldShowStartupHeader(s, false));
   CHECK_FALSE(pike::tui::ShouldShowStartupDetails(s, false));
   CHECK(pike::tui::ShouldShowStartupHeader(s, true));
@@ -222,7 +222,7 @@ TEST_CASE(
   base.mcp_servers.push_back(pike::session::ReadMcpServer{
       .name = "docs",
       .scope = "project",
-      .exposure = "codemode",
+      .exposure = "deferred",
       .state = "failed",
       .tool_count = 2,
       .error_message = "spawn\x1b]0;pwn\x07 failed",
@@ -242,8 +242,8 @@ TEST_CASE(
       },
   };
 
-  // quietStartup="true" + !verbose -> empty.
-  base.resources.settings.quiet_startup = "true";
+  // quiet_startup="true" + !verbose -> empty.
+  base.resources.settings.tui.quiet_startup = "true";
   CHECK(RenderStartupHeaderLines(
             base, kb, theme, 100,
             StartupHeaderOptions{.verbose = false, .expanded = true})
@@ -292,7 +292,7 @@ TEST_CASE(
 
   // quietStartup="header" -> compact header without loaded resources or model
   // scope, even when expanded via Ctrl+O.
-  base.resources.settings.quiet_startup = "header";
+  base.resources.settings.tui.quiet_startup = "header";
   const std::string hdr_collapsed = StripAnsi(JoinLines(
       RenderStartupHeaderLines(base, kb, theme, 100,
                                StartupHeaderOptions{
@@ -315,7 +315,7 @@ TEST_CASE(
 
   // quietStartup="false" collapsed -> compact summary, sorted skill list,
   // onboarding mentions loaded resources.
-  base.resources.settings.quiet_startup = "false";
+  base.resources.settings.tui.quiet_startup = "false";
   const std::string default_collapsed =
       StripAnsi(JoinLines(RenderStartupHeaderLines(
           base, kb, theme, 100, StartupHeaderOptions{.expanded = false})));
@@ -413,7 +413,8 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
   const std::string workspace_dir = dir.Path() + "/ws";
-  REQUIRE(WriteFile(agent_dir + "/settings.json", R"({"quietStartup": true})"));
+  REQUIRE(WriteFile(agent_dir + "/config.json",
+                    R"({"tui":{"quiet_startup": true}})"));
   REQUIRE(WriteFile(workspace_dir + "/AGENTS.md", "# Project\n"));
 
   ScopedEnv env_home{"HOME", dir.Path() + "/home"};
@@ -421,7 +422,7 @@ TEST_CASE(
   ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", workspace_dir};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
 
   // 1. quietStartup: true suppresses startup header & keeps status clear.
   {
@@ -467,8 +468,8 @@ TEST_CASE(
   }
 
   // 3. Default startup expands header & resources on Ctrl+O.
-  REQUIRE(
-      WriteFile(agent_dir + "/settings.json", R"({"quietStartup": false})"));
+  REQUIRE(WriteFile(agent_dir + "/config.json",
+                    R"({"tui":{"quiet_startup": false}})"));
   {
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();
@@ -503,15 +504,15 @@ TEST_CASE(
   REQUIRE(!dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
   const std::string workspace_dir = dir.Path() + "/ws";
-  REQUIRE(WriteFile(workspace_dir + "/.pike/settings.json",
-                    R"({"defaultThinkingLevel":"medium"})"));
+  REQUIRE(WriteFile(workspace_dir + "/.pike/config.json",
+                    R"({"default_thinking":"medium"})"));
 
   ScopedEnv env_home{"HOME", dir.Path() + "/home"};
   ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
   ScopedEnv env_models{"PIKE_MOCK_MODELS", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", workspace_dir};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
 
   // 1. Esc dismisses without saving; session stays untrusted.
   {

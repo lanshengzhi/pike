@@ -426,24 +426,6 @@ void AppendGatewayRequestHeaders(std::vector<pike::HttpHeader>& headers,
   }
 }
 
-std::string InjectModelField(std::string_view model,
-                             std::string_view request_json) {
-  if (model.empty()) {
-    return std::string{request_json};
-  }
-  glz::generic doc{};
-  if (request_json.empty()) {
-    doc = glz::generic::object_t{};
-  } else if (glz::read<glz::opts{.error_on_unknown_keys = false}>(
-                 doc, request_json) ||
-             !doc.is_object()) {
-    return std::string{request_json};
-  }
-  doc.get_object()["model"] = std::string{model};
-  auto dumped = doc.dump();
-  return dumped.has_value() ? std::move(*dumped) : std::string{request_json};
-}
-
 }  // namespace detail
 
 }  // namespace pike::ai

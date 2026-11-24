@@ -1,6 +1,6 @@
 # Align External Contract with pi Except Local Gateway and In-Process TS Runtime
 
-Status: accepted
+Status: superseded by [ADR-0014](./0014-zero-legacy-coding-engine-architecture.md)
 
 ## Context
 

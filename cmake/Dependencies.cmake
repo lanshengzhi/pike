@@ -128,11 +128,89 @@ function(_pike_populate_pinned_git_source name git_repo git_tag git_shallow sour
   file(RENAME "${staging_dir}" "${source_dir}")
 endfunction()
 
+function(_pike_populate_pinned_url_source name url url_hash source_dir)
+  set(ready_stamp "${source_dir}/.pike-fetchcontent-ready")
+  if(EXISTS "${ready_stamp}")
+    return()
+  endif()
+
+  file(LOCK "${FETCHCONTENT_BASE_DIR}/.pike-configure.lock"
+       GUARD FUNCTION TIMEOUT 600)
+
+  if(EXISTS "${ready_stamp}")
+    return()
+  endif()
+
+  if(FETCHCONTENT_FULLY_DISCONNECTED)
+    message(FATAL_ERROR
+      "FETCHCONTENT_FULLY_DISCONNECTED is enabled, but pinned dependency "
+      "'${name}' is not populated at '${source_dir}'.")
+  endif()
+
+  get_filename_component(source_dir_name "${source_dir}" NAME)
+  set(archive_path "${FETCHCONTENT_BASE_DIR}/.${source_dir_name}.archive")
+  set(extract_dir "${FETCHCONTENT_BASE_DIR}/.${source_dir_name}.extract")
+  set(staging_dir "${FETCHCONTENT_BASE_DIR}/.${source_dir_name}.staging")
+
+  # Reuse a previously populated unversioned FetchContent archive if its hash matches.
+  if(NOT EXISTS "${archive_path}")
+    file(GLOB cached_archives
+         "${FETCHCONTENT_BASE_DIR}/${name}-subbuild/${name}-populate-prefix/src/*")
+    string(REGEX REPLACE "^SHA256=" "" expected_sha256 "${url_hash}")
+    foreach(candidate IN LISTS cached_archives)
+      if(NOT IS_DIRECTORY "${candidate}")
+        file(SHA256 "${candidate}" cand_sha256)
+        if("${cand_sha256}" STREQUAL "${expected_sha256}")
+          file(COPY_FILE "${candidate}" "${archive_path}")
+          break()
+        endif()
+      endif()
+    endforeach()
+  endif()
+
+  file(DOWNLOAD "${url}" "${archive_path}"
+       EXPECTED_HASH "${url_hash}"
+       STATUS dl_status)
+  list(GET dl_status 0 dl_rc)
+  list(GET dl_status 1 dl_msg)
+  if(NOT dl_rc EQUAL 0)
+    file(REMOVE "${archive_path}")
+    message(FATAL_ERROR
+      "Failed to download dependency '${name}' (${url}): ${dl_msg}")
+  endif()
+
+  file(REMOVE_RECURSE "${extract_dir}" "${staging_dir}")
+  file(MAKE_DIRECTORY "${extract_dir}")
+  file(ARCHIVE_EXTRACT INPUT "${archive_path}" DESTINATION "${extract_dir}")
+
+  file(GLOB extracted_entries LIST_DIRECTORIES true "${extract_dir}/*")
+  list(LENGTH extracted_entries entry_count)
+  if(entry_count EQUAL 1)
+    list(GET extracted_entries 0 sole_entry)
+    if(IS_DIRECTORY "${sole_entry}")
+      file(RENAME "${sole_entry}" "${staging_dir}")
+      file(REMOVE_RECURSE "${extract_dir}")
+    else()
+      file(RENAME "${extract_dir}" "${staging_dir}")
+    endif()
+  else()
+    file(RENAME "${extract_dir}" "${staging_dir}")
+  endif()
+
+  file(WRITE "${staging_dir}/.pike-fetchcontent-ready"
+       "url=${url}\nhash=${url_hash}\n")
+
+  if(EXISTS "${source_dir}")
+    file(REMOVE_RECURSE "${source_dir}")
+  endif()
+  file(RENAME "${staging_dir}" "${source_dir}")
+endfunction()
+
 function(pike_declare_dependency name)
   cmake_parse_arguments(
     DEP
     ""
-    "GIT_REPOSITORY;GIT_TAG;GIT_SHALLOW"
+    "GIT_REPOSITORY;GIT_TAG;GIT_SHALLOW;URL;URL_HASH"
     ""
     ${ARGN}
   )
@@ -153,6 +231,20 @@ function(pike_declare_dependency name)
       "${DEP_GIT_REPOSITORY}"
       "${DEP_GIT_TAG}"
       "${DEP_GIT_SHALLOW}"
+      "${pinned_source_dir}"
+    )
+    set(FETCHCONTENT_SOURCE_DIR_${upper_name} "${pinned_source_dir}"
+        CACHE PATH "Pinned shared source checkout for ${name}" FORCE)
+    set(_PIKE_MANAGED_SOURCE_DIR_${upper_name} "${pinned_source_dir}"
+        CACHE INTERNAL "Pike-managed source directory for ${name}" FORCE)
+  elseif(NOT is_user_override AND DEP_URL AND DEP_URL_HASH)
+    string(REGEX REPLACE "[^A-Za-z0-9]" "" clean_hash "${DEP_URL_HASH}")
+    string(SUBSTRING "${clean_hash}" 0 20 short_hash)
+    set(pinned_source_dir "${FETCHCONTENT_BASE_DIR}/${name}-${short_hash}-src")
+    _pike_populate_pinned_url_source(
+      "${name}"
+      "${DEP_URL}"
+      "${DEP_URL_HASH}"
       "${pinned_source_dir}"
     )
     set(FETCHCONTENT_SOURCE_DIR_${upper_name} "${pinned_source_dir}"
@@ -223,23 +315,17 @@ FetchContent_MakeAvailable(glaze)
 # Header hygiene: <curl/curl.h> is confined to .cpp translation units.
 find_package(CURL REQUIRED)
 
-# ---- Codemode Sandbox Dependency ----
+# ---- Persistence Dependencies ----
 
-# QuickJS-ng (embedded Codemode sandbox). The `qjs` static library is linked
-# PRIVATE into pike_tools; <quickjs.h> never appears in a public header.
-# QJS_BUILD_LIBC=OFF keeps the host std/os modules out of the embedded engine.
-set(QJS_BUILD_LIBC OFF CACHE BOOL "" FORCE)
-set(QJS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(QJS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+# SQLite amalgamation (embedded WAL + FTS5 + JSON1 persistence foundation).
+# <sqlite3.h> is confined strictly to .cpp translation units; never in include/.
 pike_declare_dependency(
-  quickjs
-  GIT_REPOSITORY https://github.com/quickjs-ng/quickjs.git
-  GIT_TAG        v0.18.0
-  GIT_SHALLOW    TRUE
-  SYSTEM
-  EXCLUDE_FROM_ALL
+  sqlite3_amalgamation
+  URL      https://sqlite.org/2026/sqlite-amalgamation-3540100.zip
+  URL_HASH SHA256=0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
-FetchContent_MakeAvailable(quickjs)
+FetchContent_MakeAvailable(sqlite3_amalgamation)
 
 # ---- TUI Rendering Dependencies (ADR-0010) ----
 

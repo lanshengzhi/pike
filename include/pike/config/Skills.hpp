@@ -28,10 +28,11 @@ struct Skill {
 
 struct LoadSkillsOptions {
   std::string cwd{};
-  std::string agent_dir{};
+  std::string config_dir{};
   bool project_trusted{false};
   bool include_defaults{true};
-  // Additional skill paths from settings.json (user and trusted project).
+  // Additional skill paths from config.json `skill_dirs` (user and trusted
+  // project).
   std::vector<std::string> settings_skill_paths{};
   // Explicit CLI `--skill <path>` paths (loaded even when include_defaults is
   // false).

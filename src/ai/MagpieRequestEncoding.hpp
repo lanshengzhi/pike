@@ -25,9 +25,4 @@ void AppendGatewayRequestHeaders(std::vector<pike::HttpHeader>& headers,
                                  const MagpieGateway::Config& config,
                                  std::string_view accept_header = {});
 
-// Ensures a JSON object payload carries `"model": <model>` for non-LLM
-// gateway endpoints (/classify, /images/generations).
-[[nodiscard]] std::string InjectModelField(std::string_view model,
-                                           std::string_view request_json);
-
 }  // namespace pike::ai::detail

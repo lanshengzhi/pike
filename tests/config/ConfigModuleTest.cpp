@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -94,83 +95,151 @@ void WriteFile(const std::string& path, std::string_view content) {
 }  // namespace
 
 TEST_CASE(
-    "Config AgentPaths: resolves PIKE_AGENT_DIR, ~, and HOME/.pike/agent") {
+    "Config AgentPaths: resolves XDG config, data, state, and runtime "
+    "directories with PIKE_* overrides") {
   TempDir tmp;
-  ScopedEnv agent_env{"PIKE_AGENT_DIR"};
+  ScopedEnv cfg_env{"PIKE_CONFIG_DIR"};
+  ScopedEnv data_env{"PIKE_DATA_DIR"};
+  ScopedEnv state_env{"PIKE_STATE_DIR"};
+  ScopedEnv rt_env{"PIKE_RUNTIME_DIR"};
+  ScopedEnv xdg_cfg{"XDG_CONFIG_HOME"};
+  ScopedEnv xdg_data{"XDG_DATA_HOME"};
+  ScopedEnv xdg_state{"XDG_STATE_HOME"};
+  ScopedEnv xdg_rt{"XDG_RUNTIME_DIR"};
   ScopedEnv home_env{"HOME", tmp.Path()};
 
-  SUBCASE("defaults to $HOME/.pike/agent") {
-    auto dir = pike::config::DefaultAgentDir();
-    REQUIRE(dir.has_value());
-    CHECK(*dir == tmp.Path() + "/.pike/agent");
+  SUBCASE("defaults to HOME XDG base directories") {
+    auto cfg = pike::config::DefaultConfigDir();
+    auto data = pike::config::DefaultDataDir();
+    auto state = pike::config::DefaultStateDir();
+    auto rt = pike::config::DefaultRuntimeDir();
+    REQUIRE(cfg.has_value());
+    REQUIRE(data.has_value());
+    REQUIRE(state.has_value());
+    REQUIRE(rt.has_value());
+    CHECK(*cfg == tmp.Path() + "/.config/pike");
+    CHECK(*data == tmp.Path() + "/.local/share/pike");
+    CHECK(*state == tmp.Path() + "/.local/state/pike");
+    CHECK(!rt->empty());
+    CHECK(pike::config::UserConfigPath(*cfg) ==
+          tmp.Path() + "/.config/pike/config.json");
+    CHECK(pike::config::DatabasePath(*data) ==
+          tmp.Path() + "/.local/share/pike/pike.db");
+    CHECK(pike::config::McpCredentialsPath(*data) ==
+          tmp.Path() + "/.local/share/pike/mcp-credentials.json");
+    CHECK(pike::config::ArtifactsDir(*state) ==
+          tmp.Path() + "/.local/state/pike/artifacts");
+    CHECK(pike::config::SnapshotsDir(*state) ==
+          tmp.Path() + "/.local/state/pike/snapshots");
+    CHECK(pike::config::DaemonSocketPath(*rt) == *rt + "/daemon.sock");
   }
 
-  SUBCASE("PIKE_AGENT_DIR overrides HOME and expands tilde") {
-    agent_env.Set("~/custom-agent");
-    auto dir = pike::config::DefaultAgentDir();
-    REQUIRE(dir.has_value());
-    CHECK(*dir == tmp.Path() + "/custom-agent");
+  SUBCASE("XDG_*_HOME overrides HOME defaults and PIKE_*_DIR overrides XDG") {
+    xdg_cfg.Set(tmp.Path() + "/xdg-cfg");
+    xdg_data.Set(tmp.Path() + "/xdg-data");
+    xdg_state.Set(tmp.Path() + "/xdg-state");
+    xdg_rt.Set(tmp.Path() + "/xdg-rt");
+
+    CHECK(*pike::config::DefaultConfigDir() == tmp.Path() + "/xdg-cfg/pike");
+    CHECK(*pike::config::DefaultDataDir() == tmp.Path() + "/xdg-data/pike");
+    CHECK(*pike::config::DefaultStateDir() == tmp.Path() + "/xdg-state/pike");
+    CHECK(*pike::config::DefaultRuntimeDir() == tmp.Path() + "/xdg-rt/pike");
+
+    cfg_env.Set("~/custom-cfg");
+    data_env.Set("~/custom-data");
+    state_env.Set("~/custom-state");
+    rt_env.Set("~/custom-rt");
+    CHECK(*pike::config::DefaultConfigDir() == tmp.Path() + "/custom-cfg");
+    CHECK(*pike::config::DefaultDataDir() == tmp.Path() + "/custom-data");
+    CHECK(*pike::config::DefaultStateDir() == tmp.Path() + "/custom-state");
+    CHECK(*pike::config::DefaultRuntimeDir() == tmp.Path() + "/custom-rt");
   }
 
-  SUBCASE("explicit override wins over PIKE_AGENT_DIR") {
-    agent_env.Set(tmp.Path() + "/env-agent");
-    auto dir = pike::config::ResolveAgentDir(tmp.Path() + "/explicit-agent");
+  SUBCASE("explicit override wins over PIKE_CONFIG_DIR") {
+    cfg_env.Set(tmp.Path() + "/env-cfg");
+    auto dir = pike::config::ResolveConfigDir(tmp.Path() + "/explicit-cfg");
     REQUIRE(dir.has_value());
-    CHECK(*dir == tmp.Path() + "/explicit-agent");
+    CHECK(*dir == tmp.Path() + "/explicit-cfg");
   }
 }
 
 TEST_CASE(
-    "Config Settings: merges user and trusted project camelCase settings.json "
-    "with pi parity key triage and global-only enforcement") {
+    "Config Settings: merges user and trusted project snake_case config.json "
+    "with providers, sandbox, tui, and global-only enforcement") {
   TempDir tmp;
-  const std::string agent_dir = tmp.Path() + "/agent";
+  const std::string config_dir = tmp.Path() + "/config";
   const std::string project_dir = tmp.Path() + "/project";
 
-  WriteFile(agent_dir + "/settings.json", R"({
-    "$schema": "https://pi.dev/schemas/settings.schema.json",
-    "defaultModel": "claude-sonnet",
-    "defaultThinkingLevel": "medium",
-    "defaultProjectTrust": "never",
-    "cacheWarming": "off",
-    "sessionDir": "~/my-sessions",
-    "steeringMode": "all",
+  WriteFile(config_dir + "/config.json", R"({
+    "$schema": "https://example.invalid/pike-config.schema.json",
+    "default_model": "anthropic/claude-sonnet-4-5",
+    "default_thinking": "medium",
+    "default_project_trust": "never",
+    "steering_mode": "all",
+    "providers": {
+      "anthropic": {
+        "protocol": "anthropic_messages",
+        "base_url": "https://api.anthropic.com",
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "extra_headers": {"X-Org": "core"}
+      }
+    },
+    "sandbox": {
+      "enabled": true,
+      "allow_network": false,
+      "writable_paths": ["/tmp/cache"],
+      "max_memory_mb": 4096,
+      "max_pids": 256
+    },
     "compaction": {
       "enabled": true,
-      "reserveTokens": 12000,
-      "keepRecentTokens": 15000
+      "reserve_tokens": 12000,
+      "keep_recent_tokens": 15000
     },
     "retry": {
-      "maxRetries": 5,
-      "baseDelayMs": 500
+      "max_retries": 5,
+      "base_delay_ms": 500
     },
-    "defaultTools": ["read", "bash", "edit", "write"],
-    "extensions": ["./my-ext.ts"],
-    "packages": ["npm:demo"],
-    "enableAnalytics": true
+    "tui": {
+      "theme": "dark",
+      "output_pad": 2
+    },
+    "default_tools": ["read", "bash", "edit", "write"]
   })");
 
-  WriteFile(project_dir + "/.pike/settings.json", R"({
-    "defaultModel": "gpt-5",
-    "defaultProjectTrust": "always",
-    "cacheWarming": "idle",
-    "sessionDir": "/tmp/project-sessions",
-    "compaction": {
-      "reserveTokens": 8000
+  WriteFile(project_dir + "/.pike/config.json", R"({
+    "default_model": "openai/gpt-5",
+    "default_project_trust": "always",
+    "providers": {
+      "openai": {
+        "protocol": "openai_responses",
+        "base_url": "https://api.openai.com/v1",
+        "api_key_env": "OPENAI_API_KEY"
+      }
     },
-    "defaultTools": ["+codemode", "-write"],
-    "warnings": {"anthropicExtraUsage": false}
+    "sandbox": {
+      "allow_network": true
+    },
+    "compaction": {
+      "reserve_tokens": 8000
+    },
+    "tui": {
+      "mode": "regular"
+    },
+    "default_tools": ["+grep", "-write"]
   })");
 
   ScopedEnv home_env{"HOME", tmp.Path()};
 
-  SUBCASE("untrusted workspace ignores .pike/settings.json") {
-    const auto loaded = pike::config::LoadSettings(project_dir, agent_dir,
+  SUBCASE("untrusted workspace ignores .pike/config.json") {
+    const auto loaded = pike::config::LoadSettings(project_dir, config_dir,
                                                    /*project_trusted=*/false);
     CHECK(loaded.diagnostics.empty());
     CHECK_FALSE(loaded.project_loaded);
     CHECK(loaded.merged.default_model ==
-          std::optional<std::string>{"claude-sonnet"});
+          std::optional<std::string>{"anthropic/claude-sonnet-4-5"});
+    CHECK(loaded.merged.default_thinking ==
+          std::optional<std::string>{"medium"});
     CHECK(loaded.merged.compaction.reserve_tokens == 12000);
     CHECK(loaded.merged.compaction.keep_recent_tokens == 15000);
     CHECK(loaded.merged.retry.max_retries == 5);
@@ -178,152 +247,145 @@ TEST_CASE(
     CHECK(loaded.merged.steering_mode == pike::config::QueueDeliveryMode::kAll);
     CHECK(loaded.merged.default_project_trust ==
           pike::config::DefaultProjectTrust::kNever);
-    CHECK(loaded.merged.session_dir ==
-          std::optional<std::string>{tmp.Path() + "/my-sessions"});
+    CHECK_FALSE(loaded.merged.sandbox.allow_network);
+    CHECK(loaded.merged.sandbox.max_memory_mb == 4096);
+    CHECK(loaded.merged.providers.size() == 1);
+    CHECK(loaded.merged.tui.theme == std::optional<std::string>{"dark"});
+    CHECK(loaded.merged.tui.output_pad == 2);
   }
 
   SUBCASE(
       "trusted workspace deep-merges project settings while preserving "
       "global-only keys") {
-    const auto loaded = pike::config::LoadSettings(project_dir, agent_dir,
+    const auto loaded = pike::config::LoadSettings(project_dir, config_dir,
                                                    /*project_trusted=*/true);
     CHECK(loaded.diagnostics.empty());
     CHECK(loaded.project_loaded);
-    CHECK(loaded.merged.default_model == std::optional<std::string>{"gpt-5"});
-    // Deep merge preserves untouched sibling fields.
+    CHECK(loaded.merged.default_model ==
+          std::optional<std::string>{"openai/gpt-5"});
+    // Deep merge preserves untouched sibling fields across compaction, sandbox,
+    // providers, and tui.
     CHECK(loaded.merged.compaction.reserve_tokens == 8000);
     CHECK(loaded.merged.compaction.keep_recent_tokens == 15000);
+    CHECK(loaded.merged.sandbox.allow_network);
+    CHECK(loaded.merged.sandbox.max_memory_mb == 4096);
+    CHECK(loaded.merged.providers.size() == 2);
+    CHECK(loaded.merged.providers.at("openai").protocol ==
+          pike::config::ProviderProtocol::kOpenAiResponses);
+    CHECK(loaded.merged.tui.theme == std::optional<std::string>{"dark"});
+    CHECK(loaded.merged.tui.mode == "regular");
+    CHECK(loaded.merged.tui.output_pad == 2);
     // Global-only keys are never overridden by project settings.
     CHECK(loaded.merged.default_project_trust ==
           pike::config::DefaultProjectTrust::kNever);
-    CHECK(loaded.merged.cache_warming == "off");
-    // defaultTools modifiers append to inherited list and resolve cleanly.
+    // default_tools modifiers append/remove against inherited list cleanly.
     REQUIRE(loaded.merged.default_tools.has_value());
     const auto resolved_tools =
         pike::config::ResolveDefaultTools(*loaded.merged.default_tools);
     CHECK(resolved_tools ==
-          std::vector<std::string>{"read", "bash", "edit", "codemode"});
+          std::vector<std::string>{"read", "bash", "edit", "grep"});
   }
 
-  SUBCASE("pre-trust sessionDir resolves before trust gating") {
-    const auto session_dir =
-        pike::config::ReadPreTrustSessionDir(project_dir, agent_dir);
-    CHECK(session_dir == std::optional<std::string>{"/tmp/project-sessions"});
-  }
-
-  SUBCASE(
-      "three-state key triage warns on typos, silently ignores excluded pi "
-      "keys, and rejects legacy migration aliases") {
-    WriteFile(agent_dir + "/settings.json", R"({
-      "defaultModel": "claude-sonnet",
-      "queueMode": "all",
-      "websockets": true,
+  SUBCASE("unknown keys emit high-SNR warnings without aborting load") {
+    WriteFile(config_dir + "/config.json", R"({
+      "default_model": "claude-sonnet",
       "defaultModle": "typo-value",
-      "unknownFutureKey": {"nested": [1, 2, 3]},
+      "unknown_future_key": {"nested": [1, 2, 3]},
       "retry": {
-        "maxDelayMs": 5000,
-        "provider": {"badProviderField": 1}
+        "provider": {"bad_provider_field": 1}
       },
       "compaction": {
-        "reserveToknes": 1000
+        "reserve_toknes": 1000
       }
     })");
     const auto loaded =
-        pike::config::LoadSettings(project_dir, agent_dir, false);
+        pike::config::LoadSettings(project_dir, config_dir, false);
     CHECK(loaded.merged.default_model ==
           std::optional<std::string>{"claude-sonnet"});
-    // Deprecated pi aliases (queueMode, websockets, retry.maxDelayMs) are
-    // excluded with zero migration debt — defaults remain untouched and no
-    // warning is emitted.
-    CHECK(loaded.merged.steering_mode ==
-          pike::config::QueueDeliveryMode::kOneAtATime);
-    CHECK(loaded.merged.transport == "auto");
-    CHECK(loaded.merged.retry.provider.max_retry_delay_ms == 60000);
-    // Truly unknown top-level and nested keys emit high-SNR warnings without
-    // aborting load.
     REQUIRE(loaded.diagnostics.size() == 4);
     CHECK(loaded.diagnostics[0].severity ==
           pike::config::DiagnosticSeverity::kWarning);
-    CHECK(loaded.diagnostics[0].scope == "settings");
+    CHECK(loaded.diagnostics[0].scope == "config");
     CHECK(loaded.diagnostics[0].message.find("defaultModle") !=
           std::string::npos);
-    CHECK(loaded.diagnostics[1].message.find("unknownFutureKey") !=
+    CHECK(loaded.diagnostics[1].message.find("unknown_future_key") !=
           std::string::npos);
-    CHECK(loaded.diagnostics[2].message.find("compaction.reserveToknes") !=
+    CHECK(loaded.diagnostics[2].message.find("compaction.reserve_toknes") !=
           std::string::npos);
     CHECK(loaded.diagnostics[3].message.find(
-              "retry.provider.badProviderField") != std::string::npos);
+              "retry.provider.bad_provider_field") != std::string::npos);
   }
 
   SUBCASE(
       "polymorphic union fields decode cleanly and invalid field types "
       "isolate with warnings") {
-    WriteFile(agent_dir + "/settings.json", R"({
-      "defaultModel": "gpt-5",
-      "quietStartup": "header",
-      "httpIdleTimeoutMs": "disabled",
-      "fullscreenWheelScrollLines": 250,
-      "terminal": {
-        "hyperlinks": true,
-        "images": false,
-        "trueColor": "auto"
-      },
-      "editorPaddingX": "not-a-number"
+    WriteFile(config_dir + "/config.json", R"({
+      "default_model": "gpt-5",
+      "http_idle_timeout_ms": "disabled",
+      "tui": {
+        "quiet_startup": "header",
+        "fullscreen_wheel_scroll_lines": 250,
+        "terminal": {
+          "hyperlinks": true,
+          "images": false,
+          "true_color": "auto"
+        },
+        "editor_padding_x": "not-a-number"
+      }
     })");
     const auto loaded =
-        pike::config::LoadSettings(project_dir, agent_dir, false);
+        pike::config::LoadSettings(project_dir, config_dir, false);
     CHECK(loaded.merged.default_model == std::optional<std::string>{"gpt-5"});
-    CHECK(loaded.merged.quiet_startup == "header");
+    CHECK(loaded.merged.tui.quiet_startup == "header");
     CHECK(loaded.merged.http_idle_timeout_ms ==
           std::optional<std::uint64_t>{0});
-    CHECK(loaded.merged.fullscreen_wheel_scroll_lines == "100");
-    CHECK(loaded.merged.terminal.hyperlinks ==
+    CHECK(loaded.merged.tui.fullscreen_wheel_scroll_lines == "100");
+    CHECK(loaded.merged.tui.terminal.hyperlinks ==
           std::optional<std::string>{"true"});
-    CHECK(loaded.merged.terminal.images == std::optional<std::string>{"false"});
-    CHECK(loaded.merged.terminal.true_color ==
+    CHECK(loaded.merged.tui.terminal.images ==
+          std::optional<std::string>{"false"});
+    CHECK(loaded.merged.tui.terminal.true_color ==
           std::optional<std::string>{"auto"});
-    CHECK(loaded.merged.editor_padding_x == 0);
+    CHECK(loaded.merged.tui.editor_padding_x == 0);
     REQUIRE(loaded.diagnostics.size() == 1);
     CHECK(loaded.diagnostics[0].severity ==
           pike::config::DiagnosticSeverity::kWarning);
-    CHECK(loaded.diagnostics[0].message.find("editorPaddingX") !=
+    CHECK(loaded.diagnostics[0].message.find("editor_padding_x") !=
           std::string::npos);
   }
 
-  SUBCASE("malformed settings.json emits diagnostic without failing") {
-    WriteFile(agent_dir + "/settings.json", "{ broken json");
+  SUBCASE("malformed config.json emits diagnostic without failing") {
+    WriteFile(config_dir + "/config.json", "{ broken json");
     const auto loaded =
-        pike::config::LoadSettings(project_dir, agent_dir, false);
+        pike::config::LoadSettings(project_dir, config_dir, false);
     REQUIRE(loaded.diagnostics.size() == 1);
     CHECK(loaded.diagnostics[0].severity ==
           pike::config::DiagnosticSeverity::kError);
-    CHECK(loaded.diagnostics[0].scope == "settings");
+    CHECK(loaded.diagnostics[0].scope == "config");
   }
 }
 
 TEST_CASE(
     "Config UpdateUserSettings: creates, patches, and preserves untouched "
-    "user, excluded pi, and unknown keys") {
+    "user and unknown keys in config.json") {
   TempDir tmp;
-  const std::string agent_dir = tmp.Path() + "/agent";
+  const std::string config_dir = tmp.Path() + "/config";
   const std::string project_dir = tmp.Path() + "/project";
 
-  // Empty agent_dir is rejected with kInvalidArgument.
+  // Empty config_dir is rejected with kInvalidArgument.
   const auto bad = pike::config::UpdateUserSettings("", {});
   CHECK_FALSE(bad.has_value());
   CHECK(bad.error().code == pike::ErrorCode::kInvalidArgument);
 
-  // Seed existing user settings with supported, excluded pi, and unknown keys.
-  WriteFile(agent_dir + "/settings.json", R"({
-    "defaultModel": "claude-sonnet",
-    "compaction": {"reserveTokens": 12000},
-    "extensions": ["./ext.ts"],
-    "customUserNote": "keep-me"
+  WriteFile(config_dir + "/config.json", R"({
+    "default_model": "claude-sonnet",
+    "compaction": {"reserve_tokens": 12000},
+    "custom_user_note": "keep-me"
   })");
 
   pike::config::UserSettingsPatch patch;
   patch.theme = "dark";
-  patch.default_thinking_level = "high";
+  patch.default_thinking = "high";
   patch.tui_mode = "regular";
   patch.hide_thinking_block = true;
   patch.steering_mode = pike::config::QueueDeliveryMode::kAll;
@@ -335,42 +397,38 @@ TEST_CASE(
   patch.show_hardware_cursor = true;
   patch.enabled_models = std::vector<std::string>{"anthropic/*", "openai/*"};
 
-  const auto st = pike::config::UpdateUserSettings(agent_dir, patch);
+  const auto st = pike::config::UpdateUserSettings(config_dir, patch);
   REQUIRE(st.has_value());
 
-  const auto loaded = pike::config::LoadSettings(project_dir, agent_dir, false);
+  const auto loaded =
+      pike::config::LoadSettings(project_dir, config_dir, false);
   CHECK(loaded.merged.default_model ==
         std::optional<std::string>{"claude-sonnet"});
-  CHECK(loaded.merged.theme == std::optional<std::string>{"dark"});
-  CHECK(loaded.merged.default_thinking_level ==
-        std::optional<std::string>{"high"});
-  CHECK(loaded.merged.tui_mode == "regular");
-  CHECK(loaded.merged.hide_thinking_block);
+  CHECK(loaded.merged.tui.theme == std::optional<std::string>{"dark"});
+  CHECK(loaded.merged.default_thinking == std::optional<std::string>{"high"});
+  CHECK(loaded.merged.tui.mode == "regular");
+  CHECK(loaded.merged.tui.hide_thinking_block);
   CHECK(loaded.merged.steering_mode == pike::config::QueueDeliveryMode::kAll);
   CHECK(loaded.merged.follow_up_mode == pike::config::QueueDeliveryMode::kAll);
   CHECK_FALSE(loaded.merged.compaction.enabled);
   CHECK(loaded.merged.compaction.reserve_tokens == 12000);
   CHECK_FALSE(loaded.merged.retry.enabled);
-  CHECK_FALSE(loaded.merged.terminal.show_images);
-  CHECK(loaded.merged.terminal.clear_on_shrink);
-  CHECK(loaded.merged.show_hardware_cursor == std::optional<bool>{true});
+  CHECK_FALSE(loaded.merged.tui.terminal.show_images);
+  CHECK(loaded.merged.tui.terminal.clear_on_shrink);
+  CHECK(loaded.merged.tui.show_hardware_cursor == std::optional<bool>{true});
   CHECK(loaded.merged.enabled_models ==
         std::vector<std::string>{"anthropic/*", "openai/*"});
-  // Excluded `extensions` produces no warning; preserved `customUserNote`
-  // remains on disk and surfaces cleanly as the lone warning.
   REQUIRE(loaded.diagnostics.size() == 1);
-  CHECK(loaded.diagnostics[0].message.find("customUserNote") !=
+  CHECK(loaded.diagnostics[0].message.find("custom_user_note") !=
         std::string::npos);
 
-  // Verify raw file preserved `extensions` and `customUserNote`.
-  std::FILE* f = std::fopen((agent_dir + "/settings.json").c_str(), "rb");
+  std::FILE* f = std::fopen((config_dir + "/config.json").c_str(), "rb");
   REQUIRE(f != nullptr);
   std::string raw(4096, '\0');
   const std::size_t n = std::fread(raw.data(), 1, raw.size(), f);
   REQUIRE(std::fclose(f) == 0);
   raw.resize(n);
-  CHECK(raw.find("\"extensions\"") != std::string::npos);
-  CHECK(raw.find("\"customUserNote\"") != std::string::npos);
+  CHECK(raw.find("\"custom_user_note\"") != std::string::npos);
 }
 
 TEST_CASE(
@@ -378,7 +436,7 @@ TEST_CASE(
     "precedence") {
   TempDir tmp;
   ScopedEnv home_env{"HOME", tmp.Path() + "/home"};
-  const std::string agent_dir = tmp.Path() + "/agent";
+  const std::string config_dir = tmp.Path() + "/config";
   const std::string parent = tmp.Path() + "/repos";
   const std::string proj = parent + "/app";
   const std::string sub = proj + "/src";
@@ -386,13 +444,11 @@ TEST_CASE(
   fs::create_directories(fs::path{sub}, ec);
   REQUIRE(!ec);
 
-  // Clean workspace with no trust-requiring project resources -> trusted by
-  // default.
   CHECK_FALSE(pike::config::HasTrustRequiringProjectResources(proj));
   {
     const auto res = pike::config::ResolveProjectTrust({
         .cwd = proj,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .default_project_trust = pike::config::DefaultProjectTrust::kAsk,
     });
     CHECK(res.trusted);
@@ -405,20 +461,15 @@ TEST_CASE(
   CHECK_FALSE(
       pike::config::HasTrustRequiringProjectResources(tmp.Path() + "/home"));
 
-  // .pike/extensions is outside Pike's scope (ADR-0008) and must not trigger
-  // Project Trust.
-  WriteFile(proj + "/.pike/extensions/demo.ts", "// ignored\n");
-  CHECK_FALSE(pike::config::HasTrustRequiringProjectResources(proj));
-
-  // Adding .pike/settings.json triggers trust gating.
-  WriteFile(proj + "/.pike/settings.json", R"({"defaultModel":"gpt-5"})");
+  // Adding .pike/config.json triggers trust gating.
+  WriteFile(proj + "/.pike/config.json", R"({"default_model":"gpt-5"})");
   CHECK(pike::config::HasTrustRequiringProjectResources(proj));
 
   // Non-interactive ask -> untrusted by default.
   {
     const auto res = pike::config::ResolveProjectTrust({
         .cwd = proj,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .default_project_trust = pike::config::DefaultProjectTrust::kAsk,
         .has_ui = false,
     });
@@ -426,11 +477,11 @@ TEST_CASE(
     CHECK(res.has_trust_requiring_resources);
   }
 
-  // defaultProjectTrust: "always" unlocks untrusted workspace.
+  // default_project_trust: "always" unlocks untrusted workspace.
   {
     const auto res = pike::config::ResolveProjectTrust({
         .cwd = proj,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .default_project_trust = pike::config::DefaultProjectTrust::kAlways,
     });
     CHECK(res.trusted);
@@ -440,7 +491,7 @@ TEST_CASE(
   {
     const auto approve = pike::config::ResolveProjectTrust({
         .cwd = proj,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .trust_override = true,
         .default_project_trust = pike::config::DefaultProjectTrust::kNever,
     });
@@ -448,7 +499,7 @@ TEST_CASE(
 
     const auto deny = pike::config::ResolveProjectTrust({
         .cwd = proj,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .trust_override = false,
         .default_project_trust = pike::config::DefaultProjectTrust::kAlways,
     });
@@ -456,12 +507,12 @@ TEST_CASE(
   }
 
   // Persisting trust on parent in trust.json applies to child directories.
-  pike::config::ProjectTrustStore store{agent_dir};
+  pike::config::ProjectTrustStore store{config_dir};
   REQUIRE(store.Set(parent, pike::config::TrustDecision::kTrusted).has_value());
   {
     const auto res = pike::config::ResolveProjectTrust({
         .cwd = proj,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .default_project_trust = pike::config::DefaultProjectTrust::kNever,
     });
     CHECK(res.trusted);
@@ -473,7 +524,7 @@ TEST_CASE(
   {
     const auto res = pike::config::ResolveProjectTrust({
         .cwd = proj,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .default_project_trust = pike::config::DefaultProjectTrust::kAlways,
     });
     CHECK_FALSE(res.trusted);
@@ -485,7 +536,7 @@ TEST_CASE(
   {
     const auto res = pike::config::ResolveProjectTrust({
         .cwd = proj,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
     });
     CHECK(res.trusted);
   }
@@ -495,46 +546,41 @@ TEST_CASE(
     "Config ContextFiles & SystemPrompt: discovery precedence, trust gating, "
     "and section deltas") {
   TempDir tmp;
-  const std::string agent_dir = tmp.Path() + "/agent";
+  const std::string config_dir = tmp.Path() + "/config";
   const std::string root_dir = tmp.Path() + "/ws";
   const std::string sub_dir = root_dir + "/pkg";
 
-  WriteFile(agent_dir + "/AGENTS.md", "global agents");
+  WriteFile(config_dir + "/AGENTS.md", "global agents");
   WriteFile(root_dir + "/CLAUDE.md", "root claude");
   WriteFile(root_dir + "/AGENTS.md", "root agents");
   WriteFile(sub_dir + "/AGENTS.md", "sub agents");
   WriteFile(sub_dir + "/AGENTS.override.md", "sub override");
 
-  const auto files = pike::config::DiscoverContextFiles(sub_dir, agent_dir);
+  const auto files = pike::config::DiscoverContextFiles(sub_dir, config_dir);
   REQUIRE(files.size() == 3);
-  // Order: <agent-dir> first, then root down to cwd.
-  CHECK(files[0].path == agent_dir + "/AGENTS.md");
+  CHECK(files[0].path == config_dir + "/AGENTS.md");
   CHECK(files[0].content == "global agents");
-  // AGENTS.md wins over CLAUDE.md in root_dir.
   CHECK(files[1].path == root_dir + "/AGENTS.md");
   CHECK(files[1].content == "root agents");
-  // AGENTS.override.md wins over AGENTS.md in sub_dir.
   CHECK(files[2].path == sub_dir + "/AGENTS.override.md");
   CHECK(files[2].content == "sub override");
 
-  // SYSTEM.md & APPEND_SYSTEM.md trust gating.
-  WriteFile(agent_dir + "/SYSTEM.md", "user system");
+  WriteFile(config_dir + "/SYSTEM.md", "user system");
   WriteFile(sub_dir + "/.pike/SYSTEM.md", "project system");
-  WriteFile(agent_dir + "/APPEND_SYSTEM.md", "user append");
+  WriteFile(config_dir + "/APPEND_SYSTEM.md", "user append");
   WriteFile(sub_dir + "/.pike/APPEND_SYSTEM.md", "project append");
 
-  CHECK(pike::config::DiscoverSystemPromptFile(sub_dir, agent_dir, false) ==
-        std::optional<std::string>{agent_dir + "/SYSTEM.md"});
-  CHECK(pike::config::DiscoverSystemPromptFile(sub_dir, agent_dir, true) ==
+  CHECK(pike::config::DiscoverSystemPromptFile(sub_dir, config_dir, false) ==
+        std::optional<std::string>{config_dir + "/SYSTEM.md"});
+  CHECK(pike::config::DiscoverSystemPromptFile(sub_dir, config_dir, true) ==
         std::optional<std::string>{sub_dir + "/.pike/SYSTEM.md"});
+  CHECK(pike::config::DiscoverAppendSystemPromptFile(sub_dir, config_dir,
+                                                     false) ==
+        std::optional<std::string>{config_dir + "/APPEND_SYSTEM.md"});
   CHECK(
-      pike::config::DiscoverAppendSystemPromptFile(sub_dir, agent_dir, false) ==
-      std::optional<std::string>{agent_dir + "/APPEND_SYSTEM.md"});
-  CHECK(
-      pike::config::DiscoverAppendSystemPromptFile(sub_dir, agent_dir, true) ==
+      pike::config::DiscoverAppendSystemPromptFile(sub_dir, config_dir, true) ==
       std::optional<std::string>{sub_dir + "/.pike/APPEND_SYSTEM.md"});
 
-  // Structured sections + incremental diff.
   const auto sec1 = pike::config::BuildSystemPromptSections({
       .append_system_prompt = "extra v1",
       .cwd = sub_dir,
@@ -557,14 +603,14 @@ TEST_CASE(
     "/skill: expansion") {
   TempDir tmp;
   ScopedEnv home_env{"HOME", tmp.Path() + "/home"};
-  const std::string agent_dir = tmp.Path() + "/agent";
+  const std::string config_dir = tmp.Path() + "/config";
   const std::string repo = tmp.Path() + "/repo";
   const std::string cwd = repo + "/sub";
   std::error_code ec;
   fs::create_directories(fs::path{repo + "/.git"}, ec);
   fs::create_directories(fs::path{cwd}, ec);
 
-  WriteFile(agent_dir + "/skills/user-tool/SKILL.md",
+  WriteFile(config_dir + "/skills/user-tool/SKILL.md",
             "---\nname: user-tool\ndescription: User skill desc\n---\n# "
             "User\nDo user stuff.");
   WriteFile(cwd + "/.pike/skills/proj-tool/SKILL.md",
@@ -573,14 +619,14 @@ TEST_CASE(
   WriteFile(repo + "/.agents/skills/shared-agent/SKILL.md",
             "---\nname: shared-agent\ndescription: Ancestor agents "
             "skill\n---\n# Shared\nDo shared stuff.");
-  WriteFile(agent_dir + "/skills/hidden-skill/SKILL.md",
+  WriteFile(config_dir + "/skills/hidden-skill/SKILL.md",
             "---\nname: hidden-skill\ndescription: Manual "
             "only\ndisable-model-invocation: true\n---\nManual body.");
 
   SUBCASE("untrusted excludes .pike/skills and ancestor .agents/skills") {
     const auto res = pike::config::LoadSkills({
         .cwd = cwd,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .project_trusted = false,
         .include_defaults = true,
     });
@@ -588,7 +634,6 @@ TEST_CASE(
     CHECK(res.skills[0].name == "hidden-skill");
     CHECK(res.skills[1].name == "user-tool");
 
-    // disable-model-invocation hides skill from system prompt XML.
     const std::string xml = pike::config::FormatSkillsForPrompt(res.skills);
     CHECK(xml.find("<name>user-tool</name>") != std::string::npos);
     CHECK(xml.find("hidden-skill") == std::string::npos);
@@ -597,7 +642,7 @@ TEST_CASE(
   SUBCASE("trusted includes .pike/skills and ancestor .agents/skills") {
     const auto res = pike::config::LoadSkills({
         .cwd = cwd,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .project_trusted = true,
         .include_defaults = true,
     });
@@ -605,7 +650,6 @@ TEST_CASE(
     CHECK(res.skills[0].name == "proj-tool");
     CHECK(res.skills[1].name == "shared-agent");
 
-    // On-demand /skill:<name> expansion strips frontmatter and attaches args.
     const std::string expanded = pike::config::ExpandSkillCommand(
         "/skill:proj-tool fix tests", res.skills);
     CHECK(expanded.find("<skill name=\"proj-tool\"") != std::string::npos);
@@ -617,7 +661,7 @@ TEST_CASE(
   SUBCASE("--no-skills still loads explicit --skill paths") {
     const auto res = pike::config::LoadSkills({
         .cwd = cwd,
-        .agent_dir = agent_dir,
+        .config_dir = config_dir,
         .project_trusted = true,
         .include_defaults = false,
         .explicit_skill_paths = {cwd + "/.pike/skills/proj-tool"},
@@ -631,20 +675,19 @@ TEST_CASE(
     "Config PromptTemplates: discovery, argument parsing, and non-recursive "
     "substitution") {
   TempDir tmp;
-  const std::string agent_dir = tmp.Path() + "/agent";
+  const std::string config_dir = tmp.Path() + "/config";
   const std::string cwd = tmp.Path() + "/proj";
 
   WriteFile(
-      agent_dir + "/prompts/review.md",
+      config_dir + "/prompts/review.md",
       "---\ndescription: Review code\nargument-hint: <file> [focus]\n---\n"
       "Review $1 focusing on ${2:-correctness}. All: $ARGUMENTS. Rest: ${@:2}. "
       "Slice: ${@:1:2}.");
   WriteFile(cwd + "/.pike/prompts/deploy.md", "Deploy ${1:-staging} with $@");
 
-  // Untrusted ignores .pike/prompts.
   const auto untrusted = pike::config::LoadPromptTemplates({
       .cwd = cwd,
-      .agent_dir = agent_dir,
+      .config_dir = config_dir,
       .project_trusted = false,
       .include_defaults = true,
   });
@@ -654,16 +697,14 @@ TEST_CASE(
   CHECK(untrusted.templates[0].argument_hint ==
         std::optional<std::string>{"<file> [focus]"});
 
-  // Trusted includes .pike/prompts.
   const auto trusted = pike::config::LoadPromptTemplates({
       .cwd = cwd,
-      .agent_dir = agent_dir,
+      .config_dir = config_dir,
       .project_trusted = true,
       .include_defaults = true,
   });
   REQUIRE(trusted.templates.size() == 2);
 
-  // Positional + default + slice + bash quoting + non-recursive expansion.
   CHECK(pike::config::ExpandPromptTemplate("/review main.cpp",
                                            trusted.templates) ==
         "Review main.cpp focusing on correctness. All: main.cpp. Rest: . "
@@ -672,7 +713,6 @@ TEST_CASE(
             R"(/review "src/a b.cpp" security perf)", trusted.templates) ==
         "Review src/a b.cpp focusing on security. All: src/a b.cpp security "
         "perf. Rest: security perf. Slice: src/a b.cpp security.");
-  // Non-recursive: $2 inside arg 1 is NOT re-expanded.
   CHECK(pike::config::ExpandPromptTemplate(R"(/review "$2" second)",
                                            trusted.templates) ==
         "Review $2 focusing on second. All: $2 second. Rest: second. Slice: $2 "
@@ -684,12 +724,11 @@ TEST_CASE(
     "atomic Reload") {
   TempDir tmp;
   ScopedEnv home_env{"HOME", tmp.Path() + "/home"};
-  const std::string agent_dir = tmp.Path() + "/agent";
+  const std::string config_dir = tmp.Path() + "/config";
   const std::string cwd = tmp.Path() + "/workspace";
 
   WriteFile(cwd + "/AGENTS.md", "workspace context v1");
-  WriteFile(cwd + "/.pike/settings.json",
-            R"({"defaultModel":"project-model"})");
+  WriteFile(cwd + "/.pike/config.json", R"({"default_model":"project-model"})");
   WriteFile(cwd + "/.pike/SYSTEM.md", "project system");
   WriteFile(cwd + "/.pike/APPEND_SYSTEM.md", "project append");
   WriteFile(cwd + "/.pike/skills/p-skill/SKILL.md",
@@ -698,15 +737,13 @@ TEST_CASE(
   WriteFile(cwd + "/.pike/themes/p-theme.json", R"({"name":"proj-dark"})");
   WriteFile(cwd + "/.agents/skills/a-skill/SKILL.md",
             "---\ndescription: agents skill\n---\nbody");
-  WriteFile(agent_dir + "/keybindings.json", R"({"interrupt":"escape"})");
+  WriteFile(config_dir + "/keybindings.json", R"({"app.interrupt":"escape"})");
 
   pike::config::ResourceLoader loader({
       .cwd = cwd,
-      .agent_dir = agent_dir,
+      .config_dir = config_dir,
   });
 
-  // Untrusted: Context Files still load; every trust-gated resource stays
-  // blocked.
   auto snap1 = loader.Reload();
   REQUIRE(snap1.has_value());
   CHECK_FALSE(snap1->trust.trusted);
@@ -720,8 +757,7 @@ TEST_CASE(
   CHECK(snap1->themes.empty());
   CHECK(snap1->keybindings.exists);
 
-  // Grant trust via trust.json and edit AGENTS.md, then Reload().
-  pike::config::ProjectTrustStore store{agent_dir};
+  pike::config::ProjectTrustStore store{config_dir};
   REQUIRE(store.Set(cwd, pike::config::TrustDecision::kTrusted).has_value());
   WriteFile(cwd + "/AGENTS.md", "workspace context v2");
 
@@ -739,10 +775,9 @@ TEST_CASE(
   CHECK(snap2->prompt_templates.size() == 1);
   CHECK(snap2->themes.size() == 1);
 
-  // --no-context-files skips Context Files even when trusted.
   pike::config::ResourceLoader no_ctx_loader({
       .cwd = cwd,
-      .agent_dir = agent_dir,
+      .config_dir = config_dir,
       .no_context_files = true,
   });
   auto snap3 = no_ctx_loader.Reload();
@@ -751,28 +786,30 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Config ResourceLoader: merges user and project settings.json resource "
+    "Config ResourceLoader: merges user and project config.json resource "
     "path arrays relative to each config base") {
   TempDir tmp;
   ScopedEnv home_env{"HOME", tmp.Path() + "/home"};
-  const std::string agent_dir = tmp.Path() + "/agent";
+  const std::string config_dir = tmp.Path() + "/config";
   const std::string cwd = tmp.Path() + "/workspace";
 
-  WriteFile(agent_dir + "/extra-skills/u-extra/SKILL.md",
+  WriteFile(config_dir + "/extra-skills/u-extra/SKILL.md",
             "---\ndescription: user extra skill\n---\nbody");
-  WriteFile(agent_dir + "/extra-prompts/u-extra.md", "user extra prompt");
-  WriteFile(agent_dir + "/settings.json",
-            R"({"skills":["extra-skills"],"prompts":["extra-prompts"]})");
+  WriteFile(config_dir + "/extra-prompts/u-extra.md", "user extra prompt");
+  WriteFile(
+      config_dir + "/config.json",
+      R"({"skill_dirs":["extra-skills"],"prompt_dirs":["extra-prompts"]})");
 
   WriteFile(cwd + "/.pike/extra-skills/p-extra/SKILL.md",
             "---\ndescription: project extra skill\n---\nbody");
   WriteFile(cwd + "/.pike/extra-prompts/p-extra.md", "project extra prompt");
-  WriteFile(cwd + "/.pike/settings.json",
-            R"({"skills":["extra-skills"],"prompts":["extra-prompts"]})");
+  WriteFile(
+      cwd + "/.pike/config.json",
+      R"({"skill_dirs":["extra-skills"],"prompt_dirs":["extra-prompts"]})");
 
   pike::config::ResourceLoader loader({
       .cwd = cwd,
-      .agent_dir = agent_dir,
+      .config_dir = config_dir,
       .project_trust_override = true,
   });
   auto snap = loader.Reload();

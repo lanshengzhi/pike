@@ -202,52 +202,6 @@ TEST_CASE(
   CHECK(second_messages[3].content.find("unknown tool") != std::string::npos);
 }
 
-TEST_CASE(
-    "PromptRun: codemode is advertised and can call workspace tools mid-run") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  WriteFile(workspace.Path(), "greeting.txt", "alpha\n");
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-  pipeline.SetActiveTools({"read", "bash", "edit", "write", "codemode"});
-
-  MockScript script;
-  script.turns = {
-      MockTurn{
-          .events =
-              {Call(
-                   "c_codemode", "codemode",
-                   R"({"code":"const text = await tools.read({ path: 'greeting.txt' }); return text.trim().toUpperCase();"})"),
-               StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "Sandbox result received."},
-                          StreamFinished{.reason = FinishReason::kStop}}},
-  };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-codemode"};
-  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
-
-  const auto result = pike::test::SubmitPromptAndWait(
-      loop, coordinator, SubmitPrompt{"run codemode"});
-
-  REQUIRE(result.has_value());
-  REQUIRE(adapter.Requests().size() == 2);
-  const auto& schemas = adapter.Requests()[0].tools;
-  REQUIRE(schemas.size() == 5);
-  bool saw_codemode = false;
-  for (const auto& schema : schemas) {
-    saw_codemode = saw_codemode || schema.name == "codemode";
-  }
-  CHECK(saw_codemode);
-
-  const auto& second_messages = adapter.Requests()[1].messages;
-  REQUIRE(second_messages.size() == 3);
-  CHECK(second_messages[2].role == MessageRole::kTool);
-  CHECK(second_messages[2].tool_call_id == "c_codemode");
-  CHECK(second_messages[2].content.find("Script completed") !=
-        std::string::npos);
-  CHECK(second_messages[2].content.find("ALPHA") != std::string::npos);
-}
-
 TEST_CASE("PromptRun: tool failures are fed back without aborting the run") {
   pike::EventLoop loop;
   TempDir workspace;
@@ -839,72 +793,6 @@ TEST_CASE(
                   pike::session::SwitchBranch{.record_id = promoted_tip}})
               .has_value());
   CHECK(has_tool(resumed_pipeline.ToolSchemas(), "mcp__crm__lookup_order"));
-}
-
-TEST_CASE(
-    "PromptRun: branch-scoped codemode-store persists across turns and "
-    "isolates branches") {
-  pike::EventLoop loop;
-  TempDir workspace;
-  pike::tools::ToolPipeline pipeline{loop,
-                                     {.workspace_root = workspace.Path()}};
-  pipeline.SetActiveTools({"read", "bash", "edit", "write", "codemode"});
-
-  MockScript script;
-  script.turns = {
-      // Run 1: store("counter", 7)
-      MockTurn{
-          .events = {Call("cm1", "codemode",
-                          R"({"code":"store('counter', 7); return 'saved';"})"),
-                     StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "stored"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
-      // Run 2: load("counter") on same branch -> 7
-      MockTurn{.events = {Call("cm2", "codemode",
-                               R"({"code":"return String(load('counter'));"})"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "loaded"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
-      // Run 3: after switching branch to root, load("counter") -> undefined
-      MockTurn{.events = {Call("cm3", "codemode",
-                               R"({"code":"return String(load('counter'));"})"),
-                          StreamFinished{.reason = FinishReason::kToolCalls}}},
-      MockTurn{.events = {TextDelta{.text = "isolated"},
-                          StreamFinished{.reason = FinishReason::kStop}}},
-  };
-  MockAdapter adapter{std::move(script)};
-  ConversationHistory history{"s-cm-store"};
-  SessionCoordinator coordinator{loop, adapter, pipeline, history, {}};
-
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"r1"})
-              .has_value());
-  // CustomEntryRecord("codemode-store") was committed.
-  bool saw_store_entry = false;
-  for (const ConversationRecord& rec : history.ActiveRecords()) {
-    if (const auto* custom =
-            std::get_if<pike::session::CustomEntryRecord>(&rec)) {
-      if (custom->custom_type == "codemode-store" &&
-          custom->data_json.find("counter") != std::string::npos) {
-        saw_store_entry = true;
-      }
-    }
-  }
-  CHECK(saw_store_entry);
-
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"r2"})
-              .has_value());
-  CHECK(adapter.Requests()[3].messages.back().content.find("Output:\n7") !=
-        std::string::npos);
-
-  // Switch branch back to root: store must be empty on the new branch.
-  REQUIRE(
-      coordinator
-          .Submit(SessionCommand{pike::session::SwitchBranch{.record_id = ""}})
-          .has_value());
-  REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"r3"})
-              .has_value());
-  CHECK(adapter.Requests()[5].messages.back().content.find(
-            "Output:\nundefined") != std::string::npos);
 }
 
 TEST_CASE(

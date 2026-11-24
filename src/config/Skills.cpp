@@ -287,9 +287,9 @@ std::string EscapeXml(std::string_view text) {
 
 LoadSkillsResult LoadSkills(const LoadSkillsOptions& options) {
   const std::string resolved_cwd = ResolvePath(options.cwd);
-  const std::string resolved_agent_dir = options.agent_dir.empty()
-                                             ? std::string{}
-                                             : ResolvePath(options.agent_dir);
+  const std::string resolved_config_dir = options.config_dir.empty()
+                                              ? std::string{}
+                                              : ResolvePath(options.config_dir);
 
   LoadSkillsResult out;
   std::unordered_map<std::string, std::size_t> by_name;
@@ -386,10 +386,10 @@ LoadSkillsResult LoadSkills(const LoadSkillsOptions& options) {
       }
     }
 
-    if (!resolved_agent_dir.empty()) {
+    if (!resolved_config_dir.empty()) {
       std::vector<Skill> loaded;
       std::vector<ResourceDiagnostic> diags;
-      ScanSkillsDir(UserSkillsDir(resolved_agent_dir), ResourceScope::kUser,
+      ScanSkillsDir(UserSkillsDir(resolved_config_dir), ResourceScope::kUser,
                     /*include_root_files=*/true, 0, loaded, diags);
       add_loaded(std::move(loaded), std::move(diags));
     }

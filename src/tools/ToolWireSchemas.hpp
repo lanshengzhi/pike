@@ -2,7 +2,6 @@
 
 #include "BuiltinSearchTools.hpp"
 #include "ToolSearchRanker.hpp"
-#include "CodemodeSandbox.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cstddef>
@@ -17,9 +16,6 @@
 
 namespace pike::tools::detail {
 
-inline constexpr std::size_t kDefaultCodemodeMaxOutputTokens = 10'000;
-inline constexpr std::size_t kCharsPerToken = 4;
-
 enum class ToolKind : std::uint8_t {
   kRead = 0,
   kWrite,
@@ -28,7 +24,6 @@ enum class ToolKind : std::uint8_t {
   kGrep,
   kFind,
   kLs,
-  kCodemode,
   kToolSearch,
 };
 
@@ -39,8 +34,6 @@ struct ToolSpec {
   ToolExposure exposure;
   std::string_view description;
   std::string_view parameters_schema;
-  std::string_view output_summary;
-  bool has_output_schema;
 };
 
 struct ReadArgs {
@@ -74,14 +67,9 @@ struct ToolSearchArgs {
   std::uint64_t limit{kDefaultToolSearchLimit};
 };
 
-struct CodemodeArgs {
-  std::string code{};
-  CodemodeSourceOptions options{};
-};
-
 using ValidatedArgs =
     std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, GrepParams,
-                 FindParams, LsParams, ToolSearchArgs, CodemodeArgs>;
+                 FindParams, LsParams, ToolSearchArgs>;
 
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
 [[nodiscard]] std::span<const std::string_view>

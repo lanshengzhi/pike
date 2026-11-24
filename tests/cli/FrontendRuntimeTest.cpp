@@ -9,6 +9,7 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
+#include "pike/session/SessionDirectory.hpp"
 #include "pike/support/Result.hpp"
 
 #include <algorithm>
@@ -222,7 +223,7 @@ TEST_CASE(
   ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", mcp_path};
   ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"7"}};
 
@@ -287,7 +288,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
   FrontendRuntime::Options opts;
   opts.session = pike::session::SessionOpenSpec::InMemory();
@@ -376,7 +377,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
   FrontendRuntime::Options opts;
   opts.session = pike::session::SessionOpenSpec::InMemory();
@@ -402,7 +403,7 @@ TEST_CASE(
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
 
   SUBCASE("negative value rejected") {
     ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::string{"-1"}};
@@ -446,11 +447,10 @@ TEST_CASE(
   // Context File always loads even when untrusted.
   write_path(workspace + "/AGENTS.md", "workspace context v1");
   write_path(agent_dir + "/keybindings.json", R"({"interrupt":"escape"})");
-  // Trust-gated project resources: settings, mcp, skill, prompt, theme,
+  // Trust-gated project resources: config, mcp, skill, prompt, theme,
   // SYSTEM.md, APPEND_SYSTEM.md, .agents/skills.
-  write_path(workspace + "/.pike/settings.json",
-             std::string{R"({"sessionDir":")"} + custom_sessions +
-                 R"(","retry":{"maxRetries":9}})");
+  write_path(workspace + "/.pike/config.json",
+             R"({"retry":{"max_retries":9}})");
   write_path(workspace + "/.pike/mcp.json",
              std::string{R"({"mcpServers":{"proj":{"command":")"} +
                  PIKE_FAKE_MCP_SERVER_BIN +
@@ -469,15 +469,16 @@ TEST_CASE(
   ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", workspace};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
+  ScopedEnv env_data{"PIKE_DATA_DIR", custom_sessions};
   ScopedEnv env_home{"HOME", dir.Path() + "/home"};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
   ScopedEnv env_retries{"PIKE_RECOVERY_MAX_RETRIES", std::nullopt};
   ScopedEnv env_session_dir{"PIKE_SESSION_DIR", std::nullopt};
 
-  // 1. Open untrusted: sessionDir from settings.json still resolves prior to
-  //    trust gating, Context File loads, all trust-gated project resources and
-  //    .pike/mcp.json stay blocked.
+  // 1. Open untrusted: XDG data_dir resolves session directory, Context File
+  //    loads, all trust-gated project resources and .pike/mcp.json stay
+  //    blocked.
   auto runtime = FrontendRuntime::Open(FrontendRuntime::Options{
       .session = pike::session::SessionOpenSpec::New(),
   });
@@ -488,7 +489,10 @@ TEST_CASE(
     CHECK(snap.resources.has_trust_requiring_resources);
     CHECK(snap.resources.enable_skill_commands);
     CHECK(snap.resources.keybindings.exists);
-    CHECK(snap.session_dir == custom_sessions);
+    const auto expected_session_dir =
+        pike::session::DefaultSessionDirForCwd(workspace, custom_sessions);
+    REQUIRE(expected_session_dir.has_value());
+    CHECK(snap.session_dir == *expected_session_dir);
     REQUIRE(snap.resources.context_files.size() == 1);
     CHECK(snap.resources.skills.empty());
     CHECK(snap.resources.prompt_templates.empty());
@@ -657,15 +661,15 @@ TEST_CASE(
     REQUIRE(WriteFile(p, content));
   };
 
-  write_path(workspace + "/.pike/settings.json",
-             R"({"defaultThinkingLevel":"high"})");
+  write_path(workspace + "/.pike/config.json",
+             R"({"default_thinking":"high"})");
   write_path(workspace + "/.pike/prompts/p.md", "trusted prompt");
 
   ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
   ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", workspace};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
   ScopedEnv env_home{"HOME", dir.Path() + "/home"};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
   ScopedEnv env_session_dir{"PIKE_SESSION_DIR", dir.Path() + "/sessions"};
@@ -735,7 +739,7 @@ TEST_CASE(
     std::string out;
     std::string err;
     const std::vector<std::string_view> add_args{
-        "add",           "demo",     "--exposure", "codemode",
+        "add",           "demo",     "--exposure", "deferred",
         "--description", "Demo MCP", "--",         PIKE_FAKE_MCP_SERVER_BIN,
         "normal"};
     CHECK(pike::cli::RunMcpCommand(add_args, workspace, agent_dir, &out,
@@ -748,14 +752,14 @@ TEST_CASE(
     CHECK(pike::cli::RunMcpCommand(list_args, workspace, agent_dir, &out,
                                    &err) == 0);
     CHECK(out.find("demo") != std::string::npos);
-    CHECK(out.find("exposure=codemode") != std::string::npos);
+    CHECK(out.find("exposure=deferred") != std::string::npos);
   }
 
   ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
   ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", workspace};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", agent_dir};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
 
   // 2. --no-mcp skips MCP startup completely; --tools selects exact tools.
@@ -770,8 +774,8 @@ TEST_CASE(
     CHECK((*rt)->ActiveToolNames() == std::vector<std::string>{"read", "grep"});
   }
 
-  // 3. Normal startup connects `demo`, auto-activates `codemode`, and supports
-  //    `/mcp` SessionCommand (`kStatus`, `kSetExposure`, `kDisable`,
+  // 3. Normal startup connects `demo`, auto-activates `tool_search`, and
+  //    supports `/mcp` SessionCommand (`kStatus`, `kSetExposure`, `kDisable`,
   //    `kEnable`).
   {
     FrontendRuntime::Options opts;
@@ -780,7 +784,8 @@ TEST_CASE(
     REQUIRE(rt.has_value());
     CHECK((*rt)->McpToolCount() == 2);
     const auto active = (*rt)->ActiveToolNames();
-    CHECK(std::find(active.begin(), active.end(), "codemode") != active.end());
+    CHECK(std::find(active.begin(), active.end(), "tool_search") !=
+          active.end());
 
     // /mcp status
     REQUIRE((*rt)
@@ -792,7 +797,7 @@ TEST_CASE(
     REQUIRE(snap.mcp_servers.size() == 1);
     CHECK(snap.mcp_servers[0].name == "demo");
     CHECK(snap.mcp_servers[0].state == "connected");
-    CHECK(snap.mcp_servers[0].exposure == "codemode");
+    CHECK(snap.mcp_servers[0].exposure == "deferred");
 
     // /mcp exposure demo direct
     REQUIRE((*rt)
@@ -839,7 +844,7 @@ TEST_CASE(
   ScopedEnv env_sse{"PIKE_MOCK_SSE", HelloFixturePath()};
   ScopedEnv env_err{"PIKE_MOCK_ERROR", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", mcp_path};
 
   SUBCASE("gated MCP server completes asynchronously and updates ReadModel") {
@@ -847,7 +852,7 @@ TEST_CASE(
     const std::string mcp_json =
         std::string{R"({"mcpServers":{"demo":{"command":")"} +
         PIKE_FAKE_MCP_SERVER_BIN + R"(","args":["gate-init",")" + gate_path +
-        R"("],"exposure":"codemode"}}})";
+        R"("],"exposure":"deferred"}}})";
     REQUIRE(WriteFile(mcp_path, mcp_json));
 
     FrontendRuntime::Options opts;
@@ -918,7 +923,8 @@ TEST_CASE(
     CHECK((*runtime)->McpToolCount() == 2);
 
     const auto active = (*runtime)->ActiveToolNames();
-    CHECK(std::find(active.begin(), active.end(), "codemode") != active.end());
+    CHECK(std::find(active.begin(), active.end(), "tool_search") !=
+          active.end());
 
     const pike::session::ReadModelBase snap = (*runtime)->Session().Snapshot();
     REQUIRE(snap.mcp_servers.size() == 1);
@@ -1057,7 +1063,7 @@ TEST_CASE(
   ScopedEnv env_model{"PIKE_MODEL", std::nullopt};
   ScopedEnv env_offline{"PIKE_OFFLINE", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_AGENT_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
 
   SUBCASE("online refresh discovers newly added gateway models") {
@@ -1190,6 +1196,7 @@ TEST_CASE("McpCommand: add/list/remove/logout parity flags and JSON output") {
   REQUIRE_FALSE(dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
   const std::string workspace = dir.Path() + "/workspace";
+  ScopedEnv env_data{"PIKE_DATA_DIR", dir.Path() + "/data"};
   REQUIRE(std::system(
               ("mkdir -p '" + agent_dir + "' '" + workspace + "'").c_str()) ==
           0);

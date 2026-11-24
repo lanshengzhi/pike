@@ -378,9 +378,9 @@ TEST_CASE(
     "CreateTrackedTempFile sets FD_CLOEXEC and supports custom "
     "prefix/extension") {
   std::string path;
-  const int fd = CreateTrackedTempFile("pike-codemode", ".txt", path);
+  const int fd = CreateTrackedTempFile("pike-spill", ".txt", path);
   REQUIRE(fd >= 0);
-  CHECK(path.starts_with("/tmp/pike-codemode-"));
+  CHECK(path.starts_with("/tmp/pike-spill-"));
   CHECK(path.ends_with(".txt"));
   const int flags = ::fcntl(fd, F_GETFD);
   CHECK(flags >= 0);

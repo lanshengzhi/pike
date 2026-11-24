@@ -18,26 +18,26 @@ struct ContextFile {
   bool operator==(const ContextFile&) const = default;
 };
 
-// Discovers Context Files matching pi's exact rules:
+// Discovers Context Files:
 //   - Per directory precedence: AGENTS.override.md > AGENTS.md > AGENTS.MD >
 //     CLAUDE.md > CLAUDE.MD (first regular file wins for that directory).
-//   - Order: `<agent-dir>` first, then filesystem root down to `cwd`.
+//   - Order: `<config_dir>` first, then filesystem root down to `cwd`.
 //   - Deduplicates by path and skips main-repo files shadowed by a nested
 //     linked git worktree's own context file.
 // Always runs regardless of Project Trust (caller skips when
 // `--no-context-files` / `-nc` is set).
 [[nodiscard]] std::vector<ContextFile> DiscoverContextFiles(
-    std::string_view cwd, std::string_view agent_dir);
+    std::string_view cwd, std::string_view config_dir);
 
 // Discovers `SYSTEM.md`: trusted `<cwd>/.pike/SYSTEM.md` wins over
-// `<agent-dir>/SYSTEM.md`.
+// `<config_dir>/SYSTEM.md`.
 [[nodiscard]] std::optional<std::string> DiscoverSystemPromptFile(
-    std::string_view cwd, std::string_view agent_dir, bool project_trusted);
+    std::string_view cwd, std::string_view config_dir, bool project_trusted);
 
 // Discovers `APPEND_SYSTEM.md`: trusted `<cwd>/.pike/APPEND_SYSTEM.md` wins
-// over `<agent-dir>/APPEND_SYSTEM.md`.
+// over `<config_dir>/APPEND_SYSTEM.md`.
 [[nodiscard]] std::optional<std::string> DiscoverAppendSystemPromptFile(
-    std::string_view cwd, std::string_view agent_dir, bool project_trusted);
+    std::string_view cwd, std::string_view config_dir, bool project_trusted);
 
 // Resolves a CLI `--system-prompt` or `--append-system-prompt` value: if
 // `input` names an existing regular file on disk, reads its content (with UTF-8

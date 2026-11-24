@@ -1,6 +1,6 @@
 # Local Model Gateway Contract
 
-Status: accepted (supersedes former ADR-0006 magpie-only gateway)
+Status: superseded by [ADR-0014](./0014-zero-legacy-coding-engine-architecture.md)
 
 ## Context
 

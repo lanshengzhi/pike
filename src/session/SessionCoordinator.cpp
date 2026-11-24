@@ -1,6 +1,5 @@
 #include "SessionCoordinatorImpl.hpp"
 
-#include "CodemodeStoreState.hpp"
 #include "CompactionRunner.hpp"
 #include "ContextCompaction.hpp"
 #include "ConversationHistory.hpp"
@@ -548,7 +547,6 @@ pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
   pending_tools_added.clear();
   return pike::tools::ToolBatchContext{
       .bash_session_env = BuildBashSessionEnv(),
-      .codemode_store_json = BuildCodemodeStoreJson(history),
   };
 }
 
@@ -1052,7 +1050,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   const std::vector<const HistoryEntry*> abandoned =
       CollectAbandonedBranchEntries(history, previous_leaf, value.record_id);
   const std::size_t reserve_tokens =
-      broker.State().resources.settings.branch_summary.reserve_tokens;
+      broker.State().resources.settings.tui.branch_summary.reserve_tokens;
   const std::size_t context_window =
       config.compaction.context_window_tokens > 0
           ? config.compaction.context_window_tokens

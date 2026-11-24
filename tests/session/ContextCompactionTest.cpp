@@ -337,7 +337,7 @@ TEST_CASE(
                                              .kept_record_count = 0});
     Append(history, AssistantTurnRecord{.stop_reason = "aborted",
                                         .error_message = "Cancelled"});
-    Append(history, CustomEntryRecord{.custom_type = "codemode-store",
+    Append(history, CustomEntryRecord{.custom_type = "extension-state",
                                       .data_json = "{}"});
 
     MockAdapter adapter{MockScript{}};

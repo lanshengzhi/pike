@@ -120,7 +120,8 @@ std::vector<std::string> TuiEnv(const TempDir& config_dir,
       "TERM=xterm-256color",
       "PATH=/usr/local/bin:/usr/bin:/bin",
       "HOME=/tmp",
-      "PIKE_AGENT_DIR=" + config_dir.Path(),
+      "PIKE_CONFIG_DIR=" + config_dir.Path(),
+      "PIKE_DATA_DIR=" + config_dir.Path() + "/data",
       "PIKE_WORKSPACE=" +
           (workspace.empty() ? config_dir.Path() : std::string{workspace}),
   };
@@ -638,8 +639,8 @@ TEST_CASE(
   REQUIRE(!workspace.Path().empty());
   REQUIRE(std::system(("mkdir -p '" + workspace.Path() + "/.pike'").c_str()) ==
           0);
-  WriteFile(workspace.Path() + "/.pike/settings.json",
-            R"({"defaultThinkingLevel":"medium"})");
+  WriteFile(workspace.Path() + "/.pike/config.json",
+            R"({"default_thinking":"medium"})");
 
   auto process =
       PtyProcess::Spawn({}, TuiEnv(config, workspace.Path()), workspace.Path());
@@ -684,8 +685,8 @@ TEST_CASE(
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   WriteFile(config.Path() + "/keybindings.json",
             R"({"app.thinking.cycle": "shift+tab"})");
-  WriteFile(config.Path() + "/settings.json",
-            R"({"fullscreenExitOutput": "resume-hint"})");
+  WriteFile(config.Path() + "/config.json",
+            R"({"tui":{"fullscreen_exit_output": "resume-hint"}})");
 
   std::vector<std::string> env = TuiEnv(config);
   env.push_back("PIKE_CLIPBOARD_OSC52=1");

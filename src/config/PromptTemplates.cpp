@@ -340,9 +340,9 @@ std::string SubstituteTemplateArgs(std::string_view content,
 LoadPromptTemplatesResult LoadPromptTemplates(
     const LoadPromptTemplatesOptions& options) {
   const std::string resolved_cwd = ResolvePath(options.cwd);
-  const std::string resolved_agent_dir = options.agent_dir.empty()
-                                             ? std::string{}
-                                             : ResolvePath(options.agent_dir);
+  const std::string resolved_config_dir = options.config_dir.empty()
+                                              ? std::string{}
+                                              : ResolvePath(options.config_dir);
 
   LoadPromptTemplatesResult out;
   std::unordered_map<std::string, std::size_t> by_name;
@@ -422,10 +422,10 @@ LoadPromptTemplatesResult LoadPromptTemplates(
                            ResourceScope::kProject, loaded, diags);
       add_loaded(std::move(loaded), std::move(diags));
     }
-    if (!resolved_agent_dir.empty()) {
+    if (!resolved_config_dir.empty()) {
       std::vector<PromptTemplate> loaded;
       std::vector<ResourceDiagnostic> diags;
-      LoadTemplatesFromDir(UserPromptsDir(resolved_agent_dir),
+      LoadTemplatesFromDir(UserPromptsDir(resolved_config_dir),
                            ResourceScope::kUser, loaded, diags);
       add_loaded(std::move(loaded), std::move(diags));
     }

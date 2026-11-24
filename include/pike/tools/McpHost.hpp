@@ -38,7 +38,7 @@ struct McpServerSnapshot {
   std::string override_path{};
   McpTransport transport{McpTransport::kStdio};
   bool enabled{true};
-  ToolExposure exposure{ToolExposure::kCodemode};
+  ToolExposure exposure{ToolExposure::kDeferred};
   McpServerState state{McpServerState::kDisabled};
   std::size_t tool_count{0};
   std::vector<std::string> tool_names{};

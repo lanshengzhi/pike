@@ -2,15 +2,14 @@
 
 [![verification](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml/badge.svg)](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml)
 
-**pike** is a deterministic, single-threaded C++23 coding-agent runtime for Linux. It targets external behavioral and format parity with `pi` (`settings.json`, `keybindings.json`, `themes/*.json`, JSONL v3 sessions, CLI/JSON/RPC modes, interactive TUI, built-in tools, Codemode, and MCP), while delegating upstream inference to a local Model Gateway (`magpie` by default) and excluding an in-process Node.js/TypeScript runtime.
+**pike** is a deterministic, Linux-native C++23 coding-agent runtime ([ADR-0014](docs/adr/0014-zero-legacy-coding-engine-architecture.md)). It combines a single-threaded `epoll` reactor, zero-exception C++23 `Task<T>` coroutines, a controlled `eventfd`-backed `OffloadPool`, embedded SQLite (`FTS5` + `JSON1`), built-in workspace tools, MCP (`stdio` & Streamable HTTP with `tool_search` deferred discovery), CLI/JSON/RPC modes, and a differential TUI.
 
 ## Requirements
 
-- Linux (`epoll`, `pidfd`, `timerfd`, POSIX)
+- Linux (`epoll`, `eventfd`, `pidfd`, `timerfd`, POSIX)
 - CMake ≥ 3.25, Ninja, and a C++23 compiler (GCC ≥ 13, or Clang ≥ 19 with libstdc++)
 - System `libcurl` development headers (e.g. `libcurl4-openssl-dev`) and glibc `libutil`
 - Network on first configure only (`FetchContent` caches third-party sources in `$XDG_CACHE_HOME/pike-fetchcontent`, overridable via `-DFETCHCONTENT_BASE_DIR`); `ccache` and `ld.lld` are auto-detected
-- A running local Model Gateway (`magpie serve`) for online inference; offline mock and tests need none
 
 ## Build & Quick Start
 
@@ -18,10 +17,10 @@
 cmake --preset dev
 cmake --build build/dev
 
-# Offline sanity check (no gateway required)
+# Offline sanity check (no network required)
 PIKE_PROVIDER=mock ./build/dev/pike -p "hello"
 
-# Online with magpie
+# Interactive TUI / model listing
 ./build/dev/pike --list-models
 ./build/dev/pike --model provider/model
 ```
@@ -34,14 +33,20 @@ cmake --build build/release --target pike
 cmake --install build/release --prefix ~/.local
 ```
 
-- Run `./build/dev/pike --help` for the complete CLI reference.
-- Run `/hotkeys` inside the TUI for active keybindings, or inspect `spec/pi/schemas/` and `spec/pi/parity/` for `settings.json`, `keybindings.json`, and `themes/*.json` schemas.
+### XDG Configuration & State Paths
+
+- **Config (`$PIKE_CONFIG_DIR` or `$XDG_CONFIG_HOME/pike`, default `~/.config/pike`):** `config.json` (pure `snake_case`), `trust.json`, `mcp.json`, `keybindings.json`, `skills/`, `prompts/`, `themes/` (plus trusted workspace `.pike/config.json` and `.pike/*` resources).
+- **Data (`$PIKE_DATA_DIR` or `$XDG_DATA_HOME/pike`, default `~/.local/share/pike`):** `pike.db`, `sessions/`, `mcp-credentials.json`.
+- **State (`$PIKE_STATE_DIR` or `$XDG_STATE_HOME/pike`, default `~/.local/state/pike`):** `artifacts/`, `snapshots/`.
+- **Runtime (`$PIKE_RUNTIME_DIR` or `$XDG_RUNTIME_DIR/pike`):** `daemon.sock`.
+
+Run `./build/dev/pike --help` for the complete CLI reference, or `/hotkeys` inside the TUI for active keybindings.
 
 ## Verification
 
 ```bash
-./scripts/check.sh                        # Full gate: lint/format/parity/architecture checks + build + full suite
-./scripts/check.sh "*SseParser*"          # Fast targeted loop: incremental build + filtered doctest cases
+./scripts/check.sh                        # Full gate: lint/format/architecture checks + build + full suite
+./scripts/check.sh "*Task*"               # Fast targeted loop: incremental build + filtered doctest cases
 ./build/dev/pike_tests -tc="*Result*"     # Direct binary iteration
 ```
 
@@ -61,7 +66,7 @@ PIKE_PROVIDER=mock PIKE_MOCK_SSE=/tmp/session.sse ./build/dev/pike -p "replay"
 
 ## Documentation
 
-Source code, `CMakeLists.txt`, `spec/pi/`, and `scripts/check_*.py` are the single source of truth for flags, schemas, and module wiring. Narrative docs cover only invariants, vocabulary, and architectural boundaries:
+Source code, `CMakeLists.txt`, and `scripts/check_*.py` are the single source of truth for flags, schemas, and module wiring. Narrative docs cover only invariants, vocabulary, and architectural boundaries:
 
 - [AGENTS.md](AGENTS.md) — operational playbook, verification commands, and engineering rules.
 - [GLOSSARY.md](GLOSSARY.md) — authoritative domain vocabulary.
@@ -69,9 +74,8 @@ Source code, `CMakeLists.txt`, `spec/pi/`, and `scripts/check_*.py` are the sing
 
 ## Limitations and Non-Goals
 
-- **Linux only.** Windows and macOS are out of scope; the core targets `epoll` and POSIX primitives directly.
-- **Local Model Gateway boundary.** Provider accounts, credentials, and upstream routing live in the gateway, not in Pike ([ADR-0011](docs/adr/0011-local-model-gateway-contract.md)). `/model` uses the startup catalog snapshot.
-- **No in-process TypeScript runtime.** Extensibility uses `--mode rpc`, MCP, Skills, Prompt Templates, Themes, and embedded QuickJS-ng Codemode ([ADR-0008](docs/adr/0008-pi-external-parity-and-runtime-boundaries.md)).
+- **Linux only.** Windows and macOS are out of scope; the core targets `epoll` and Linux/POSIX primitives directly.
+- **No in-process scripting runtime.** Extensibility uses MCP, Skills, Prompt Templates, Themes, and machine JSON/RPC protocols ([ADR-0014](docs/adr/0014-zero-legacy-coding-engine-architecture.md)).
 
 ## License
 

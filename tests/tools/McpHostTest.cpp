@@ -195,16 +195,16 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "McpHost: Tool Exposure modes, auto-activation of codemode/tool_search, "
+    "McpHost: Tool Exposure modes, auto-activation of tool_search, "
     "MCP resources, and UI resource filtering") {
   EventLoop loop;
   ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
 
   McpConfig config;
-  McpServerDefinition cm_srv =
-      StdioServer("cm", "resources", ToolExposure::kCodemode);
-  cm_srv.tool_exposure.emplace_back("fail_tool", ToolExposure::kHidden);
-  config.servers.push_back(cm_srv);
+  McpServerDefinition res_srv =
+      StdioServer("cm", "resources", ToolExposure::kDeferred);
+  res_srv.tool_exposure.emplace_back("fail_tool", ToolExposure::kHidden);
+  config.servers.push_back(res_srv);
 
   McpServerDefinition def_srv =
       StdioServer("def", "normal", ToolExposure::kDeferred);
@@ -219,9 +219,8 @@ TEST_CASE(
   REQUIRE(host.has_value());
   CHECK(host->ServerCount() == 2);  // disabled server skipped
 
-  // Auto-activation: codemode MCP -> activates codemode; deferred MCP ->
-  // activates tool_search; neither codemode nor deferred MCP tools are direct.
-  CHECK(HasActiveSchema(pipeline, "codemode"));
+  // Auto-activation: deferred MCP -> activates tool_search; deferred MCP tools
+  // are not declared directly until discovered via tool_search.
   CHECK(HasActiveSchema(pipeline, "tool_search"));
   CHECK_FALSE(HasActiveSchema(pipeline, "mcp__cm__echo"));
   CHECK_FALSE(HasActiveSchema(pipeline, "mcp__def__echo"));
@@ -274,23 +273,17 @@ TEST_CASE(
   // Reading ui:// resource directly is rejected.
   CHECK_FALSE(res_outcomes[3].success);
 
-  // Codemode describeNamespace() and searchTools({namespace}) resolve both raw
-  // server name (`cm`) and sanitized namespace (`mcp__cm`) with instructions.
-  const auto cm_outcomes = pike::test::ExecuteBatchSync(
+  // tool_search discovers deferred MCP tools and activates them live.
+  const auto search_outcomes = pike::test::ExecuteBatchSync(
       loop, pipeline,
       std::vector<ToolCallRequest>{
-          {.id = "cm_ns",
-           .name = "codemode",
-           .arguments =
-               R"({"code":"const byAlias = await describeNamespace('cm'); const byNs = await describeNamespace('mcp__cm'); const hits = await searchTools('echo', { namespace: 'cm' }); return JSON.stringify({ hasAlias: !!byAlias, hasInstr: (byAlias?.instructions || '').includes('Fake MCP server with resources'), sameNs: byAlias?.namespace === byNs?.namespace, hit0: hits[0]?.name });"})"},
+          {.id = "ts1",
+           .name = "tool_search",
+           .arguments = R"({"query":"mcp__cm__echo"})"},
       });
-  REQUIRE(cm_outcomes.size() == 1);
-  CHECK(cm_outcomes[0].success);
-  CHECK(cm_outcomes[0].content.find(R"("hasAlias":true)") != std::string::npos);
-  CHECK(cm_outcomes[0].content.find(R"("hasInstr":true)") != std::string::npos);
-  CHECK(cm_outcomes[0].content.find(R"("sameNs":true)") != std::string::npos);
-  CHECK(cm_outcomes[0].content.find(R"("hit0":"mcp__cm__echo")") !=
-        std::string::npos);
+  REQUIRE(search_outcomes.size() == 1);
+  CHECK(search_outcomes[0].success);
+  CHECK(HasActiveSchema(pipeline, "mcp__cm__echo"));
 
   // Live exposure update promotes mcp__def__* to direct.
   REQUIRE(host->SetServerExposure("def", ToolExposure::kDirect).has_value());

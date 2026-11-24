@@ -166,3 +166,28 @@ class ErrorBuilder {
         std::move(PIKE_CONCAT(_pike_assign_err_, __LINE__)));        \
   }                                                                  \
   lhs = std::move(PIKE_CONCAT(_pike_assign_res_, __LINE__)).value()
+
+#define PIKE_CO_TRY(expr)                                             \
+  do {                                                                \
+    auto PIKE_CONCAT(_pike_cotry_res_, __LINE__) = (expr);            \
+    if (!PIKE_CONCAT(_pike_cotry_res_, __LINE__).has_value()) {       \
+      auto PIKE_CONCAT(_pike_cotry_err_, __LINE__) =                  \
+          std::move(PIKE_CONCAT(_pike_cotry_res_, __LINE__)).error(); \
+      PIKE_CONCAT(_pike_cotry_err_, __LINE__)                         \
+          .PushFrame(std::source_location::current());                \
+      co_return std::unexpected(                                      \
+          std::move(PIKE_CONCAT(_pike_cotry_err_, __LINE__)));        \
+    }                                                                 \
+  } while (false)
+
+#define PIKE_CO_ASSIGN_OR_RETURN(lhs, ...)                             \
+  auto PIKE_CONCAT(_pike_coassign_res_, __LINE__) = (__VA_ARGS__);     \
+  if (!PIKE_CONCAT(_pike_coassign_res_, __LINE__).has_value()) {       \
+    auto PIKE_CONCAT(_pike_coassign_err_, __LINE__) =                  \
+        std::move(PIKE_CONCAT(_pike_coassign_res_, __LINE__)).error(); \
+    PIKE_CONCAT(_pike_coassign_err_, __LINE__)                         \
+        .PushFrame(std::source_location::current());                   \
+    co_return std::unexpected(                                         \
+        std::move(PIKE_CONCAT(_pike_coassign_err_, __LINE__)));        \
+  }                                                                    \
+  lhs = std::move(PIKE_CONCAT(_pike_coassign_res_, __LINE__)).value()

@@ -305,7 +305,7 @@ TEST_CASE(
                                      .exclude_from_context = false})
               .has_value());
   REQUIRE(history
-              .Append(CustomEntryRecord{.custom_type = "codemode-store",
+              .Append(CustomEntryRecord{.custom_type = "extension-state",
                                         .data_json = R"({"k":1})"})
               .has_value());
   REQUIRE(history

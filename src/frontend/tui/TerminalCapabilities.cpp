@@ -383,22 +383,24 @@ TerminalCapabilities DetectTerminalCapabilities(
   TerminalCapabilities caps;
   DetectBaseCapabilities(env_lookup, caps);
 
-  // Apply settings.json overrides (when not "auto").
-  if (settings.terminal.images.has_value() &&
-      ToLower(*settings.terminal.images) != "auto") {
-    if (const auto parsed = ParseImageOverride(settings.terminal.images)) {
+  // Apply config.json overrides (when not "auto").
+  if (settings.tui.terminal.images.has_value() &&
+      ToLower(*settings.tui.terminal.images) != "auto") {
+    if (const auto parsed = ParseImageOverride(settings.tui.terminal.images)) {
       caps.images = *parsed;
     }
   }
-  if (settings.terminal.true_color.has_value() &&
-      ToLower(*settings.terminal.true_color) != "auto") {
-    if (const auto parsed = ParseBoolOverride(settings.terminal.true_color)) {
+  if (settings.tui.terminal.true_color.has_value() &&
+      ToLower(*settings.tui.terminal.true_color) != "auto") {
+    if (const auto parsed =
+            ParseBoolOverride(settings.tui.terminal.true_color)) {
       caps.true_color = *parsed;
     }
   }
-  if (settings.terminal.hyperlinks.has_value() &&
-      ToLower(*settings.terminal.hyperlinks) != "auto") {
-    if (const auto parsed = ParseBoolOverride(settings.terminal.hyperlinks)) {
+  if (settings.tui.terminal.hyperlinks.has_value() &&
+      ToLower(*settings.tui.terminal.hyperlinks) != "auto") {
+    if (const auto parsed =
+            ParseBoolOverride(settings.tui.terminal.hyperlinks)) {
       caps.hyperlinks = *parsed;
     }
   }
@@ -431,8 +433,8 @@ TerminalCapabilities DetectTerminalCapabilities(
   if (const auto hc =
           ParseBoolOverride(ReadEnv(env_lookup, "PIKE_HARDWARE_CURSOR"))) {
     caps.hardware_cursor = *hc;
-  } else if (settings.show_hardware_cursor.has_value()) {
-    caps.hardware_cursor = *settings.show_hardware_cursor;
+  } else if (settings.tui.show_hardware_cursor.has_value()) {
+    caps.hardware_cursor = *settings.tui.show_hardware_cursor;
   } else {
     caps.hardware_cursor = false;
   }
@@ -442,7 +444,7 @@ TerminalCapabilities DetectTerminalCapabilities(
           ParseBoolOverride(ReadEnv(env_lookup, "PIKE_CLEAR_ON_SHRINK"))) {
     caps.clear_on_shrink = *cos;
   } else {
-    caps.clear_on_shrink = settings.terminal.clear_on_shrink;
+    caps.clear_on_shrink = settings.tui.terminal.clear_on_shrink;
   }
 
   // Escape sequence reassembly timeout.

@@ -160,13 +160,13 @@ Result<std::string> ResolveCredentialStorePath(std::string explicit_path) {
       env_path != nullptr && env_path[0] != '\0') {
     return std::string{env_path};
   }
-  const auto agent_dir = pike::config::DefaultAgentDir();
-  if (agent_dir.has_value()) {
-    return pike::config::McpCredentialsPath(*agent_dir);
+  const auto data_dir = pike::config::DefaultDataDir();
+  if (data_dir.has_value()) {
+    return pike::config::McpCredentialsPath(*data_dir);
   }
   return Fail(ErrorCode::kNotFound,
               "cannot resolve an MCP credential store path: set "
-              "PIKE_MCP_CREDENTIALS, PIKE_AGENT_DIR, or HOME");
+              "PIKE_MCP_CREDENTIALS, PIKE_DATA_DIR, XDG_DATA_HOME, or HOME");
 }
 
 Result<std::vector<CredentialRecord>> ReadCredentialStore(
