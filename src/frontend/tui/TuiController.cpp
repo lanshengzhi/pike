@@ -1826,10 +1826,15 @@ void TuiController::OnDeleteSession(const std::string& path,
 }
 
 void TuiController::OnAcceptCompletion(const CompletionRequest& request,
-                                       const CompletionItem& item) {
+                                       const CompletionItem& item,
+                                       bool submit) {
   const CompletionInsertion ins = FormatCompletionInsertion(request, item);
   editor_.ReplaceRange(request.replace_begin, request.replace_end, ins.text,
                        ins.cursor_offset);
+  if (submit) {
+    SubmitEditor();
+    return;
+  }
   RefreshCompletion(/*allow_exact=*/false);
   Render();
 }

@@ -520,8 +520,8 @@ TEST_CASE("TUI E2E: Up recalls history and Down restores the draft") {
 }
 
 TEST_CASE(
-    "TUI E2E: slash and @path completion accept with Enter without "
-    "submitting") {
+    "TUI E2E: Tab accepts a completion without submitting; Enter runs the "
+    "completed slash command") {
   TempDir config{"/tmp/pike-tui-config-XXXXXX"};
   TempDir workspace{"/tmp/pike-tui-workspace-XXXXXX"};
   REQUIRE(!workspace.Path().empty());
@@ -538,15 +538,24 @@ TEST_CASE(
   CHECK(process->Write("mo"));
   CHECK(process->WaitFor("/model", 5000));
 
-  // Enter accepts the completion and must not submit the prompt.
-  CHECK(process->Write("\r"));
+  // Tab accepts the completion without submitting the command (pi parity).
+  CHECK(process->Write("\t"));
   CHECK_FALSE(process->WaitFor("Select model", 300));
-  // A second Enter submits the completed command.
+  // A following Enter submits the completed command.
   CHECK(process->Write("\r"));
   CHECK(process->WaitFor("Select model", 5000));
   CHECK(process->Write("\x1b"));
   CHECK(process->WaitFor("mock", 5000));
   CHECK(process->Write("\x15"));  // Clear the completed command.
+
+  // Enter on the open command menu accepts and submits in one step.
+  CHECK(process->Write("/mo"));
+  CHECK(process->WaitFor("commands", 5000));
+  CHECK(process->Write("\r"));
+  CHECK(process->WaitFor("Select model", 5000));
+  CHECK(process->Write("\x1b"));
+  CHECK(process->WaitFor("mock", 5000));
+  CHECK(process->Write("\x15"));
 
   // @path completion lists workspace files and completes without submitting.
   CHECK(process->Write("read @not"));

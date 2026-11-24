@@ -239,8 +239,13 @@ FuzzyMatchResult FuzzyMatch(std::string_view query, std::string_view text) {
 CompletionInsertion FormatCompletionInsertion(const CompletionRequest& request,
                                               const CompletionItem& item) {
   if (request.kind == CompletionRequest::Kind::kSlashCommand) {
-    return CompletionInsertion{.text = item.insert,
-                               .cursor_offset = item.insert.size()};
+    // pi parity: accepting a command name inserts a trailing space so the
+    // caret is ready for arguments (pi applyCompletion builds
+    // "/" + name + " " and places the caret after the space).
+    std::string text = item.insert + " ";
+    const std::size_t cursor_offset = text.size();
+    return CompletionInsertion{.text = std::move(text),
+                               .cursor_offset = cursor_offset};
   }
   const bool needs_quotes =
       request.quoted || item.insert.find_first_of(" \t") != std::string::npos;

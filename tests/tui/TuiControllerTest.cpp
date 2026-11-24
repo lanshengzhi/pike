@@ -210,10 +210,21 @@ TEST_CASE("TuiController: headless commands, overlays, shortcuts, and host") {
 
     TypeText(ctrl, "/ses");
     CHECK(ctrl.Overlays().IsCompletionOpen());
+    // Tab accepts the highlighted /session without submitting and leaves
+    // the caret after a trailing space, ready for arguments (pi parity).
+    PressKey(ctrl, Key::kTab);
+    CHECK(!ctrl.Overlays().IsOpen());
+    CHECK(ctrl.EditorText() == "/session ");
+    PressKey(ctrl, Key::kEnter);
+    CHECK(ctrl.StatusMessage().find("session ") != std::string_view::npos);
+
+    // Enter on the open command-name menu accepts and submits in one step
+    // (pi parity: the completed command runs immediately).
+    TypeText(ctrl, "/ses");
+    CHECK(ctrl.Overlays().IsCompletionOpen());
     PressKey(ctrl, Key::kEnter);
     CHECK(!ctrl.Overlays().IsOpen());
-    CHECK(ctrl.EditorText() == "/session");
-    PressKey(ctrl, Key::kEnter);
+    CHECK(ctrl.EditorText().empty());
     CHECK(ctrl.StatusMessage().find("session ") != std::string_view::npos);
 
     TypeText(ctrl, "/name headless-test");
@@ -2887,13 +2898,15 @@ TEST_CASE(
   PressKey(ctrl, Key::kEnter);
   CHECK(ctrl.Overlays().AutocompleteMaxVisible() == 2);
 
-  // Fuzzy resource slash command completion finds /quick-review.
+  // Fuzzy resource slash command completion finds /quick-review; Tab
+  // accepts the insertion without submitting the command.
   TypeText(ctrl, "/qrev");
   REQUIRE(ctrl.Overlays().IsCompletionOpen());
   REQUIRE(!ctrl.Overlays().CompletionItems().empty());
   CHECK(ctrl.Overlays().CompletionItems()[0].insert == "/quick-review");
-  PressKey(ctrl, Key::kEnter);
-  CHECK(ctrl.EditorText() == "/quick-review");
+  PressKey(ctrl, Key::kTab);
+  CHECK(ctrl.EditorText() == "/quick-review ");
+  CHECK(!ctrl.Overlays().IsCompletionOpen());
 
   // Quoted @"dir with space/" keeps caret inside closing quote so nested file
   // completion triggers, then accepting "@\"dir with space/nested doc.md\"".

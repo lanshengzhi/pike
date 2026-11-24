@@ -740,7 +740,10 @@ bool OverlayController::HandleCompletionKey(
       const CompletionRequest req = completion_request_;
       const CompletionItem item = completion_items_[completion_index_];
       Close();
-      host.OnAcceptCompletion(req, item);
+      // pi parity: Enter on the command-name menu accepts and submits, so
+      // the completed command runs immediately. Path menus only insert.
+      host.OnAcceptCompletion(
+          req, item, req.kind == CompletionRequest::Kind::kSlashCommand);
     }
     return true;
   }
@@ -750,8 +753,17 @@ bool OverlayController::HandleCompletionKey(
     return true;
   }
   if (keybindings.Matches(event, "tui.input.tab")) {
-    host.OnRefreshCompletion(/*allow_exact=*/true);
-    host.OnRequestRender();
+    // pi parity: Tab on an open menu accepts the highlighted candidate
+    // without submitting; with no candidates it just refreshes the menu.
+    if (!completion_items_.empty()) {
+      const CompletionRequest req = completion_request_;
+      const CompletionItem item = completion_items_[completion_index_];
+      Close();
+      host.OnAcceptCompletion(req, item, /*submit=*/false);
+    } else {
+      host.OnRefreshCompletion(/*allow_exact=*/true);
+      host.OnRequestRender();
+    }
     return true;
   }
   return false;

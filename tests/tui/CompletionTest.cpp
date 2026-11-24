@@ -85,6 +85,14 @@ TEST_CASE(
   REQUIRE(inside.has_value());
   CHECK(inside->token == "/mo");
   CHECK(inside->replace_end == 5);
+
+  // Accepting a command inserts a trailing space so the caret is ready for
+  // arguments (pi parity: applyCompletion appends "/" + name + " ").
+  const CompletionInsertion ins = FormatCompletionInsertion(
+      *request,
+      CompletionItem{.label = "/model  switch model", .insert = "/model"});
+  CHECK(ins.text == "/model ");
+  CHECK(ins.cursor_offset == ins.text.size());
 }
 
 TEST_CASE(

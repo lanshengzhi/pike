@@ -22,6 +22,7 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <system_error>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -202,8 +203,12 @@ class RecordingOverlayHost final : public OverlayHost {
   void OnDeleteSession(const std::string& path, bool all_dirs) override {
     delete_calls.push_back({path, all_dirs});
   }
-  void OnAcceptCompletion(const CompletionRequest&,
-                          const CompletionItem&) override {}
+  void OnAcceptCompletion(const CompletionRequest& request,
+                          const CompletionItem& item, bool submit) override {
+    completion_accepts.push_back({item.insert, submit, request.kind});
+  }
+  std::vector<std::tuple<std::string, bool, CompletionRequest::Kind>>
+      completion_accepts{};
   void OnRefreshCompletion(bool) override {}
   void OnStatusMessage(std::string message) override {
     status_messages.push_back(std::move(message));
@@ -802,4 +807,68 @@ TEST_CASE(
     (void)(*runtime)->Loop().RunUntil(step, stop_deadline);
   }
   CHECK(std::filesystem::exists(slow_file, ec));
+}
+
+TEST_CASE(
+    "Completion overlay: Tab accepts without submit, Enter runs the "
+    "completed slash command") {
+  OverlayController ov;
+  KeybindingsManager kb;
+  RecordingOverlayHost host;
+  ReadModelBase base;
+
+  const auto open_slash_menu = [&ov]() {
+    ov.OpenCompletion(
+        CompletionRequest{.kind = CompletionRequest::Kind::kSlashCommand,
+                          .token = "/set",
+                          .replace_begin = 0,
+                          .replace_end = 4},
+        {CompletionItem{.label = "/settings  open interactive settings",
+                        .insert = "/settings"},
+         CompletionItem{.label = "/session   show session stats",
+                        .insert = "/session"}});
+  };
+
+  // Tab accepts the highlighted candidate without requesting a submit
+  // (pi parity: editor.ts routes Tab on an open menu to applyCompletion).
+  open_slash_menu();
+  REQUIRE(ov.Kind() == OverlayKind::kComplete);
+  ov.HandleKey(InputEvent{.key = Key::kTab}, kb, base, host);
+  REQUIRE(host.completion_accepts.size() == 1);
+  CHECK(std::get<0>(host.completion_accepts[0]) == "/settings");
+  CHECK(std::get<1>(host.completion_accepts[0]) == false);
+  CHECK(std::get<2>(host.completion_accepts[0]) ==
+        CompletionRequest::Kind::kSlashCommand);
+  CHECK(ov.Kind() != OverlayKind::kComplete);
+
+  // Enter on the command-name menu accepts and requests a submit so the
+  // completed command runs immediately (pi parity: editor.ts submitsCommand).
+  open_slash_menu();
+  ov.HandleKey(InputEvent{.key = Key::kEnter}, kb, base, host);
+  REQUIRE(host.completion_accepts.size() == 2);
+  CHECK(std::get<0>(host.completion_accepts[1]) == "/settings");
+  CHECK(std::get<1>(host.completion_accepts[1]) == true);
+
+  // Up/Down still moves the highlight before accepting.
+  open_slash_menu();
+  ov.HandleKey(InputEvent{.key = Key::kDown}, kb, base, host);
+  ov.HandleKey(InputEvent{.key = Key::kTab}, kb, base, host);
+  REQUIRE(host.completion_accepts.size() == 3);
+  CHECK(std::get<0>(host.completion_accepts[2]) == "/session");
+  CHECK(std::get<1>(host.completion_accepts[2]) == false);
+
+  // Path menus never request a submit on Enter (pi parity: only the
+  // command-name menu submits).
+  ov.OpenCompletion(
+      CompletionRequest{.kind = CompletionRequest::Kind::kFilePath,
+                        .token = "note",
+                        .replace_begin = 1,
+                        .replace_end = 6},
+      {CompletionItem{.label = "note.txt", .insert = "note.txt"}});
+  ov.HandleKey(InputEvent{.key = Key::kEnter}, kb, base, host);
+  REQUIRE(host.completion_accepts.size() == 4);
+  CHECK(std::get<0>(host.completion_accepts[3]) == "note.txt");
+  CHECK(std::get<1>(host.completion_accepts[3]) == false);
+  CHECK(std::get<2>(host.completion_accepts[3]) ==
+        CompletionRequest::Kind::kFilePath);
 }

@@ -169,7 +169,7 @@ class TuiController final : public OverlayHost {
                        bool all_dirs) override;
   void OnDeleteSession(const std::string& path, bool all_dirs) override;
   void OnAcceptCompletion(const CompletionRequest& request,
-                          const CompletionItem& item) override;
+                          const CompletionItem& item, bool submit) override;
   void OnRefreshCompletion(bool allow_exact) override;
   void OnStatusMessage(std::string message) override;
   void OnRequestRender() override;

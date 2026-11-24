@@ -296,7 +296,7 @@ class OverlayHost {
                                const std::string& new_name, bool all_dirs) = 0;
   virtual void OnDeleteSession(const std::string& path, bool all_dirs) = 0;
   virtual void OnAcceptCompletion(const CompletionRequest& request,
-                                  const CompletionItem& item) = 0;
+                                  const CompletionItem& item, bool submit) = 0;
   virtual void OnRefreshCompletion(bool allow_exact) = 0;
   virtual void OnStatusMessage(std::string message) = 0;
   virtual void OnRequestRender() = 0;

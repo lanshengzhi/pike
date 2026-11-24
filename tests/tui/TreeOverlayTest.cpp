@@ -179,7 +179,8 @@ class RecordingOverlayHost final : public OverlayHost {
   void OnRenameSession(const std::string&, const std::string&, bool) override {}
   void OnDeleteSession(const std::string&, bool) override {}
   void OnAcceptCompletion(const pike::tui::CompletionRequest&,
-                          const pike::tui::CompletionItem&) override {}
+                          const pike::tui::CompletionItem&,
+                          bool /*submit*/) override {}
   void OnRefreshCompletion(bool) override {}
   void OnStatusMessage(std::string message) override {
     status_messages.push_back(std::move(message));
