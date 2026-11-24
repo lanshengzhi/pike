@@ -69,6 +69,10 @@ class FrontendRuntime {
     // Offline mode (`--offline` / `PIKE_OFFLINE=1`): disables network catalog
     // refresh operations and keeps startup/refresh deterministic.
     bool offline{false};
+    // PolicyGate mode (`kFailClosedDeny` in PrintMode unless `--approve` is
+    // passed; `kInteractiveAsk` in TUI/RPC unless `--approve` is passed).
+    pike::session::ApprovalPolicyMode approval_mode{
+        pike::session::ApprovalPolicyMode::kInteractiveAsk};
   };
 
   ~FrontendRuntime();

@@ -176,6 +176,25 @@ std::string DefaultToolSnippet(std::string_view name) {
   if (name == "session_search") {
     return "Search past coding sessions via FTS5 full-text search";
   }
+  if (name == "exec_command") {
+    return "Run commands in an interactive PTY/sandbox session with background "
+           "yield";
+  }
+  if (name == "write_stdin") {
+    return "Send input to or poll output from a running exec_command session";
+  }
+  if (name == "manage_process") {
+    return "List, kill, or resize background process sessions";
+  }
+  if (name == "apply_patch") {
+    return "Atomically apply multi-file '*** Begin Patch' changes";
+  }
+  if (name == "repo_outline") {
+    return "Extract AST symbol outlines across files using tree-sitter";
+  }
+  if (name == "read_symbol") {
+    return "Read the exact source lines of a named symbol definition";
+  }
   if (name == "tool_search") {
     return "Search deferred tools and activate matching tools";
   }
@@ -329,8 +348,11 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
     const BuildSystemPromptOptions& options) {
   std::vector<std::string> selected_tools = options.selected_tools;
   if (selected_tools.empty()) {
-    selected_tools = {"read", "bash", "edit", "write",
-                      "grep", "find", "ls",   "session_search"};
+    selected_tools = {"read",         "bash",           "edit",
+                      "write",        "grep",           "find",
+                      "ls",           "session_search", "exec_command",
+                      "write_stdin",  "manage_process", "apply_patch",
+                      "repo_outline", "read_symbol"};
   }
 
   std::vector<SystemPromptSection> sections;

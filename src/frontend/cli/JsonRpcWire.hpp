@@ -417,6 +417,26 @@ struct CompactionEndEventWire {
   std::optional<std::string> errorMessage{};
 };
 
+struct PendingApprovalWire {
+  std::string approvalId{};
+  std::string toolCallId{};
+  std::string toolName{};
+  std::string summary{};
+  std::string riskCategory{};
+  std::string reason{};
+};
+
+struct ApprovalRequestedEventWire {
+  std::string type{"approval_requested"};
+  PendingApprovalWire approval{};
+};
+
+struct ApprovalResolvedEventWire {
+  std::string type{"approval_resolved"};
+  std::string approvalId{};
+  std::string decision{};
+};
+
 // ============================================================================
 // RPC Command Wire Structs (`--mode rpc` stdin)
 // ============================================================================
@@ -533,6 +553,20 @@ struct RpcGetEntriesCommandWire {
   std::optional<std::string> since{};
 };
 
+struct RpcResolveApprovalCommandWire {
+  std::optional<std::string> id{};
+  std::string type{};
+  std::optional<std::string> approvalId{};
+  std::optional<std::string> decision{};
+  std::optional<bool> session{};
+};
+
+struct RpcUndoCommandWire {
+  std::optional<std::string> id{};
+  std::string type{};
+  std::optional<bool> restoreWorkspace{};
+};
+
 // ============================================================================
 // RPC Response Wire Structs (`--mode rpc` stdout)
 // ============================================================================
@@ -596,6 +630,7 @@ struct RpcSessionStateWire {
   bool autoCompactionEnabled{true};
   std::size_t messageCount{0};
   std::size_t pendingMessageCount{0};
+  std::optional<PendingApprovalWire> pendingApproval{};
 };
 
 struct RpcMessagesDataWire {

@@ -195,6 +195,36 @@ struct StreamedTurn {
   }
 };
 
+bool IsMutatingToolName(std::string_view name) noexcept {
+  return name == "write" || name == "edit" || name == "apply_patch" ||
+         name == "bash" || name == "exec_command" || name == "write_stdin";
+}
+
+bool HasCheckpointInHistory(const ConversationHistory& history) noexcept {
+  for (const HistoryEntry& entry : history.entries()) {
+    if (std::holds_alternative<CheckpointRecord>(entry.record)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+pike::tools::ToolOutcome MakePermissionDeniedOutcome(
+    const pike::tools::ToolCallRequest& call, std::string message,
+    std::string content = {}) {
+  return pike::tools::ToolOutcome{
+      .tool_call_id = call.id,
+      .name = call.name,
+      .success = false,
+      .content = std::move(content),
+      .error =
+          pike::Error{
+              .code = pike::ErrorCode::kPermissionDenied,
+              .message = std::move(message),
+          },
+  };
+}
+
 std::vector<pike::ai::ContentBlock> BuildUserContentBlocks(
     const std::string& text, const std::vector<pike::ai::ImageBlock>& images) {
   if (images.empty()) {
@@ -724,6 +754,58 @@ struct SessionCoordinator::Impl::PromptRun
     return false;
   }
 
+  pike::Task<bool> EvaluateBatchPolicies(
+      const std::vector<pike::tools::ToolCallRequest>& batch,
+      std::vector<std::optional<pike::tools::ToolOutcome>>& resolved_outcomes,
+      std::vector<pike::tools::ToolCallRequest>& approved_calls,
+      std::vector<std::size_t>& approved_indices) {
+    resolved_outcomes.assign(batch.size(), std::nullopt);
+    approved_calls.clear();
+    approved_indices.clear();
+
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+      const pike::tools::ToolCallRequest& call = batch[i];
+      const PolicyVerdict verdict = host.EvaluateToolPolicy(call);
+      if (verdict.action == PolicyAction::kDeny) {
+        resolved_outcomes[i] = MakePermissionDeniedOutcome(
+            call, verdict.reason.empty() ? "tool call denied by policy gate"
+                                         : verdict.reason);
+        continue;
+      }
+      if (verdict.action == PolicyAction::kAsk) {
+        auto decision = co_await host.AwaitToolApproval(
+            PendingApproval{
+                .tool_call_id = call.id,
+                .tool_name = call.name,
+                .summary =
+                    verdict.summary.empty() ? call.name : verdict.summary,
+                .risk_category = verdict.risk_category,
+                .reason = verdict.reason,
+            },
+            run_cancel.Token());
+        if (!*alive || finished) {
+          co_return false;
+        }
+        if (!decision.has_value()) {
+          Finish(std::unexpected(decision.error()));
+          co_return false;
+        }
+        if (*decision == ApprovalDecision::kReject) {
+          resolved_outcomes[i] = MakePermissionDeniedOutcome(
+              call,
+              verdict.reason.empty()
+                  ? "tool call rejected by operator"
+                  : ("rejected by operator: " + verdict.reason),
+              "Tool execution rejected by operator policy approval.");
+          continue;
+        }
+      }
+      approved_calls.push_back(call);
+      approved_indices.push_back(i);
+    }
+    co_return true;
+  }
+
   pike::Task<bool> ExecuteAndCommitToolBatch() {
     std::vector<pike::tools::ToolCallRequest> batch;
     batch.reserve(streamed.tool_calls.size());
@@ -736,26 +818,66 @@ struct SessionCoordinator::Impl::PromptRun
     }
     streamed.Reset();
 
-    pike::tools::ToolBatchContext batch_ctx = host.BeginToolBatch();
-    std::vector<pike::tools::ToolOutcome> outcomes =
-        co_await host.Pipeline().ExecuteBatch(batch, std::move(batch_ctx),
-                                              run_cancel.Token());
-    if (!*alive || finished) {
+    std::vector<std::optional<pike::tools::ToolOutcome>> resolved_outcomes;
+    std::vector<pike::tools::ToolCallRequest> approved_calls;
+    std::vector<std::size_t> approved_indices;
+    if (!(co_await EvaluateBatchPolicies(batch, resolved_outcomes,
+                                         approved_calls, approved_indices))) {
       co_return false;
     }
 
-    for (std::size_t i = 0; i < outcomes.size(); ++i) {
-      const pike::tools::ToolOutcome& outcome = outcomes[i];
+    const bool has_mutating_approved =
+        std::any_of(approved_calls.begin(), approved_calls.end(),
+                    [](const pike::tools::ToolCallRequest& c) {
+                      return IsMutatingToolName(c.name);
+                    });
+    std::string captured_baseline;
+    if (has_mutating_approved && !host.Config().snapshots_dir.empty() &&
+        !host.BaselineWorkspaceTree().has_value() &&
+        !HasCheckpointInHistory(host.History())) {
+      auto pre_tree = co_await host.CaptureWorkspaceTree(run_cancel.Token());
+      if (!*alive || finished) {
+        co_return false;
+      }
+      if (pre_tree.has_value() && pre_tree->has_value() &&
+          !(*pre_tree)->empty()) {
+        captured_baseline = **pre_tree;
+        host.SetBaselineWorkspaceTree(captured_baseline);
+      }
+    }
+
+    pike::tools::ToolBatchContext batch_ctx = host.BeginToolBatch();
+    if (!approved_calls.empty()) {
+      std::vector<pike::tools::ToolOutcome> executed =
+          co_await host.Pipeline().ExecuteBatch(
+              approved_calls, std::move(batch_ctx), run_cancel.Token());
+      if (!*alive || finished) {
+        co_return false;
+      }
+      for (std::size_t j = 0;
+           j < executed.size() && j < approved_indices.size(); ++j) {
+        resolved_outcomes[approved_indices[j]] = std::move(executed[j]);
+      }
+    }
+
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+      std::optional<pike::tools::ToolOutcome>& slot = resolved_outcomes[i];
+      const pike::tools::ToolOutcome outcome =
+          slot.has_value()
+              ? std::move(*slot)
+              : MakePermissionDeniedOutcome(batch[i], "missing tool outcome");
       const std::string normalized = NormalizeOutcome(outcome);
       ToolExecutionRecord record{
           .tool_call_id = outcome.tool_call_id,
           .tool_name = outcome.name,
-          .arguments_json =
-              i < batch.size() ? batch[i].arguments : std::string{},
+          .arguments_json = batch[i].arguments,
           .success = outcome.success,
           .content = normalized,
           .content_blocks = outcome.content_blocks,
-          .raw_byte_size = normalized.size(),
+          .spilled_output_path =
+              outcome.spilled_output_path.value_or(std::string{}),
+          .raw_byte_size = outcome.raw_byte_size > 0 ? outcome.raw_byte_size
+                                                     : normalized.size(),
           .timestamp_ms = detail::NowMs(),
       };
       if (!outcome.success) {
@@ -766,6 +888,29 @@ struct SessionCoordinator::Impl::PromptRun
       if (const pike::Status st = Commit(std::move(record)); !st.has_value()) {
         Finish(std::unexpected(st.error()));
         co_return false;
+      }
+    }
+
+    if (has_mutating_approved && !host.Config().snapshots_dir.empty()) {
+      auto post_tree = co_await host.CaptureWorkspaceTree(run_cancel.Token());
+      if (!*alive || finished) {
+        co_return false;
+      }
+      if (post_tree.has_value() && post_tree->has_value() &&
+          !(*post_tree)->empty()) {
+        std::string label = "post-tool-batch";
+        if (!captured_baseline.empty()) {
+          label += ";baseline=" + captured_baseline;
+        }
+        CheckpointRecord cp{
+            .git_tree_sha = **post_tree,
+            .label = std::move(label),
+            .timestamp_ms = detail::NowMs(),
+        };
+        if (const pike::Status st = Commit(std::move(cp)); !st.has_value()) {
+          Finish(std::unexpected(st.error()));
+          co_return false;
+        }
       }
     }
 

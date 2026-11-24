@@ -3,6 +3,7 @@
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
+#include "pike/session/PolicyGate.hpp"
 #include "pike/session/PromptQueue.hpp"
 
 #include <cstdint>
@@ -29,6 +30,16 @@ struct SwitchBranch {
   std::string summary{};
   bool generate_summary{false};
   std::string summary_instructions{};
+  bool restore_workspace{false};
+};
+
+struct ResolveApproval {
+  std::string approval_id{};
+  ApprovalDecision decision{ApprovalDecision::kApproveOnce};
+};
+
+struct UndoLastTurn {
+  bool restore_workspace{true};
 };
 
 struct RunUserBash {
@@ -154,12 +165,13 @@ struct UpdateUserSettings {
 struct CloseSession {};
 
 using SessionCommand =
-    std::variant<SubmitPrompt, InterruptRun, SwitchBranch, RunUserBash,
-                 AbortUserBash, SwitchModel, SetThinkingLevel, CompactSession,
-                 SetAutoCompaction, SetQueueMode, SetAutoRetry, AbortRetry,
-                 AppendBranchSummary, ClearQueuedPrompts, NewSession,
-                 ResumeSession, SetSessionName, SetEntryLabel, ForkSession,
-                 CloneSession, ImportSession, ExportSession, SetProjectTrust,
-                 ReloadResources, ManageMcp, UpdateUserSettings, CloseSession>;
+    std::variant<SubmitPrompt, InterruptRun, SwitchBranch, ResolveApproval,
+                 UndoLastTurn, RunUserBash, AbortUserBash, SwitchModel,
+                 SetThinkingLevel, CompactSession, SetAutoCompaction,
+                 SetQueueMode, SetAutoRetry, AbortRetry, AppendBranchSummary,
+                 ClearQueuedPrompts, NewSession, ResumeSession, SetSessionName,
+                 SetEntryLabel, ForkSession, CloneSession, ImportSession,
+                 ExportSession, SetProjectTrust, ReloadResources, ManageMcp,
+                 UpdateUserSettings, CloseSession>;
 
 }  // namespace pike::session

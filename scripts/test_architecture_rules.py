@@ -74,6 +74,22 @@ expect_fail(
     ),
     "utf8proc.h",
 )
+expect_fail(
+    "public header rejects tree_sitter/api.h and linux/landlock.h",
+    rules.check_header_hygiene(
+        "include/pike/code_intel/SymbolIndex.hpp",
+        '#pragma once\n#include <tree_sitter/api.h>\n',
+    ),
+    "tree_sitter/api.h",
+)
+expect_fail(
+    "public support header rejects linux/landlock.h",
+    rules.check_header_hygiene(
+        "include/pike/support/LinuxSandbox.hpp",
+        '#pragma once\n#include <linux/landlock.h>\n',
+    ),
+    "linux/landlock.h",
+)
 
 # 2. Single-threaded determinism (AGENTS.md rule 3; OffloadPool.cpp exception)
 expect_pass(
@@ -194,6 +210,41 @@ expect_fail(
         '#include "pike/session/ReadModel.hpp"\n',
     ),
     "pike_tools must not include",
+)
+expect_pass(
+    "pike_code_intel may include pike_support, and pike_tools may include pike_code_intel",
+    rules.check_source_layering(
+        "src/code_intel/SymbolIndex.cpp",
+        '#include "pike/support/Result.hpp"\n',
+    )
+    + rules.check_source_layering(
+        "src/tools/ToolPipeline.cpp",
+        '#include "pike/code_intel/SymbolIndex.hpp"\n',
+    ),
+)
+expect_fail(
+    "pike_code_intel must not include pike_tools or pike_ai or pike_config",
+    rules.check_source_layering(
+        "src/code_intel/SymbolIndex.cpp",
+        '#include "pike/tools/ToolPipeline.hpp"\n',
+    ),
+    "pike_code_intel must not include",
+)
+expect_fail(
+    "pike_support must not include pike_code_intel",
+    rules.check_source_layering(
+        "src/support/ProcDriver.cpp",
+        '#include "pike/code_intel/SymbolIndex.hpp"\n',
+    ),
+    "pike_support must not include",
+)
+expect_fail(
+    "src/code_intel must not call RunUntil",
+    rules.check_no_run_until(
+        "src/code_intel/LspDiagnosticsBridge.cpp",
+        'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
+    ),
+    "forbidden EventLoop::RunUntil",
 )
 expect_fail(
     "pike_session must not include md4c or utf8proc",

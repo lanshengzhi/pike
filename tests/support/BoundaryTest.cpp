@@ -42,14 +42,21 @@ bool IsForbiddenTargetForHeadlessCore(std::string_view name) {
 
 bool IsCoreLayerViolation(std::string_view root, std::string_view dep) {
   if (root == "pike_support") {
-    return dep == "pike_config" || dep == "pike_ai" || dep == "pike_tools" ||
+    return dep == "pike_config" || dep == "pike_ai" ||
+           dep == "pike_code_intel" || dep == "pike_tools" ||
            dep == "pike_session";
   }
   if (root == "pike_config") {
-    return dep == "pike_ai" || dep == "pike_tools" || dep == "pike_session";
+    return dep == "pike_ai" || dep == "pike_code_intel" ||
+           dep == "pike_tools" || dep == "pike_session";
   }
   if (root == "pike_ai") {
-    return dep == "pike_config" || dep == "pike_tools" || dep == "pike_session";
+    return dep == "pike_config" || dep == "pike_code_intel" ||
+           dep == "pike_tools" || dep == "pike_session";
+  }
+  if (root == "pike_code_intel") {
+    return dep == "pike_config" || dep == "pike_ai" || dep == "pike_tools" ||
+           dep == "pike_session";
   }
   if (root == "pike_tools") {
     return dep == "pike_session";
@@ -59,7 +66,8 @@ bool IsCoreLayerViolation(std::string_view root, std::string_view dep) {
 
 pike::Status CheckHeadlessCoreBoundaries(const Graph& g) {
   const std::vector<std::string_view> core_targets{
-      "pike_support", "pike_config", "pike_ai", "pike_tools", "pike_session"};
+      "pike_support",    "pike_config", "pike_ai",
+      "pike_code_intel", "pike_tools",  "pike_session"};
 
   for (std::string_view root : core_targets) {
     if (!g.contains(std::string(root))) {

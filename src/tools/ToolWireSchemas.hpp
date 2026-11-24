@@ -26,6 +26,12 @@ enum class ToolKind : std::uint8_t {
   kLs,
   kSessionSearch,
   kToolSearch,
+  kExecCommand,
+  kWriteStdin,
+  kManageProcess,
+  kApplyPatch,
+  kRepoOutline,
+  kReadSymbol,
 };
 
 struct ToolSpec {
@@ -74,9 +80,52 @@ struct ToolSearchArgs {
   std::uint64_t limit{kDefaultToolSearchLimit};
 };
 
+struct ExecCommandArgs {
+  std::string cmd{};
+  std::optional<std::string> workdir{};
+  std::uint64_t yield_time_ms{10000};
+  bool tty{true};
+  std::optional<bool> sandbox_allow_network{};
+};
+
+struct WriteStdinArgs {
+  std::string session_id{};
+  std::string chars{};
+  std::uint64_t yield_time_ms{5000};
+};
+
+enum class ManageProcessAction : std::uint8_t {
+  kList = 0,
+  kKill,
+  kResize,
+};
+
+struct ManageProcessArgs {
+  ManageProcessAction action{ManageProcessAction::kList};
+  std::optional<std::string> session_id{};
+  std::optional<std::uint16_t> cols{};
+  std::optional<std::uint16_t> rows{};
+};
+
+struct ApplyPatchArgs {
+  std::string patch{};
+};
+
+struct RepoOutlineArgs {
+  std::optional<std::string> path{};
+  std::uint64_t max_files{100};
+};
+
+struct ReadSymbolArgs {
+  std::string path{};
+  std::string symbol{};
+};
+
 using ValidatedArgs =
     std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, GrepParams,
-                 FindParams, LsParams, SessionSearchArgs, ToolSearchArgs>;
+                 FindParams, LsParams, SessionSearchArgs, ToolSearchArgs,
+                 ExecCommandArgs, WriteStdinArgs, ManageProcessArgs,
+                 ApplyPatchArgs, RepoOutlineArgs, ReadSymbolArgs>;
 
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
 [[nodiscard]] std::span<const std::string_view>

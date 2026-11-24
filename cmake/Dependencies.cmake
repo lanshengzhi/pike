@@ -354,3 +354,23 @@ pike_declare_dependency(
   EXCLUDE_FROM_ALL
 )
 FetchContent_MakeAvailable(utf8proc md4c)
+
+# ---- Code Intelligence Dependencies ----
+
+# tree-sitter core C runtime and C++ grammar (compiled into pike_treesitter;
+# <tree_sitter/api.h> is confined strictly to .cpp translation units).
+pike_declare_dependency(
+  tree_sitter
+  GIT_REPOSITORY https://github.com/tree-sitter/tree-sitter.git
+  GIT_TAG        v0.25.10
+  GIT_SHALLOW    TRUE
+  SOURCE_SUBDIR  __pike_raw_sources__
+)
+pike_declare_dependency(
+  tree_sitter_cpp
+  GIT_REPOSITORY https://github.com/tree-sitter/tree-sitter-cpp.git
+  GIT_TAG        v0.23.4
+  GIT_SHALLOW    TRUE
+  SOURCE_SUBDIR  __pike_raw_sources__
+)
+FetchContent_MakeAvailable(tree_sitter tree_sitter_cpp)

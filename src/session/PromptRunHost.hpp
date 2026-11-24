@@ -4,11 +4,14 @@
 #include "pike/ai/ProviderAdapter.hpp"
 #include "ConversationHistory.hpp"
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/PolicyGate.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCoordinator.hpp"
+#include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/Task.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <memory>
@@ -46,6 +49,16 @@ class PromptRunHost {
   [[nodiscard]] virtual pike::tools::ToolBatchContext BeginToolBatch() = 0;
   [[nodiscard]] virtual std::vector<pike::ai::ToolSchema>
   TakePendingToolsAdded() = 0;
+
+  [[nodiscard]] virtual PolicyVerdict EvaluateToolPolicy(
+      const pike::tools::ToolCallRequest& call) const = 0;
+  [[nodiscard]] virtual pike::Task<pike::Result<ApprovalDecision>>
+  AwaitToolApproval(PendingApproval approval, pike::CancelToken token) = 0;
+  [[nodiscard]] virtual pike::Task<pike::Result<std::optional<std::string>>>
+  CaptureWorkspaceTree(pike::CancelToken token) = 0;
+  [[nodiscard]] virtual const std::optional<std::string>&
+  BaselineWorkspaceTree() const noexcept = 0;
+  virtual void SetBaselineWorkspaceTree(std::string tree_sha) = 0;
 
   // Updates active-run and last-error bookkeeping when a PromptRun finishes.
   virtual void OnPromptRunFinished(const void* run_ptr,

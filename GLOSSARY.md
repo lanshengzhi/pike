@@ -136,6 +136,22 @@ _Avoid_: cancel (as an action), kill
 The five-stage execution sequence—validation, authorization, conservative scheduling, execution, and result normalization—applied to every tool call batch.
 _Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
 
+**PolicyGate**:
+The pre-execution authorization boundary in a session that classifies each tool invocation as allowed, requiring operator approval, or denied, suspending the active Prompt Run until an operator decision arrives or failing closed in non-interactive runs.
+_Avoid_: Ad-hoc regex blocker, UI-only confirmation modal
+
+**PtySessionManager**:
+The session-lifetime manager of interactive terminal and background child processes that yields incremental output within bounded time budgets, retains long-running sessions across turns, and notifies the session when background work completes.
+_Avoid_: Orphaned background shell, blocking subprocess wrapper
+
+**WorkspaceSnapshotter**:
+The shadow-index snapshot facility that captures and restores full workspace file trees at mutating checkpoints without altering the operator's repository staging index or commit history.
+_Avoid_: Auto-commit stash, destructive git reset
+
+**SymbolIndex**:
+The structural code-intelligence index that extracts file outlines and named symbol definitions so the agent can navigate declarations and read targeted symbol bodies without loading whole source files.
+_Avoid_: Whole-file text dump, external indexing daemon
+
 **Tool Schema**:
 The model-facing declaration of a tool's name, description, and argument shape, carried in every Inference Request; a built-in tool's schema is derived from its Wire Struct, and a remote server's is taken as received.
 _Avoid_: Function signature, JSON blob, tool descriptor

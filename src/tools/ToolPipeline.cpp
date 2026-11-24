@@ -3,13 +3,17 @@
 #include "BashOutput.hpp"
 #include "BuiltinFileTools.hpp"
 #include "BuiltinSearchTools.hpp"
+#include "OutputSpillover.hpp"
 #include "ToolPipelineImpl.hpp"
 #include "ToolSearchRanker.hpp"
 #include "ToolWireSchemas.hpp"
+#include "pike/code_intel/PatchApplier.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
 
+#include <cstdio>
+#include <filesystem>
 #include <limits.h>
 
 #include <algorithm>
@@ -110,16 +114,17 @@ struct ToolPipeline::Impl::BatchState
     }
     auto self = shared_from_this();
     bool sync_done = false;
-    active_cancel =
-        detail::StartReadGroup(impl->loop, impl->procs, impl->config, validated,
-                               group, outcomes, [self, &sync_done]() {
-                                 self->active_cancel = {};
-                                 if (self->advancing) {
-                                   sync_done = true;
-                                   return;
-                                 }
-                                 self->Advance();
-                               });
+    active_cancel = detail::StartReadGroup(
+        impl->loop, impl->procs, impl->config,
+        impl->ResolveBashSessionEnv(context).session_id, validated, group,
+        outcomes, [self, &sync_done]() {
+          self->active_cancel = {};
+          if (self->advancing) {
+            sync_done = true;
+            return;
+          }
+          self->Advance();
+        });
     if (cancelled && active_cancel) {
       auto cancel_fn = std::move(active_cancel);
       active_cancel = {};
@@ -220,6 +225,37 @@ struct ToolPipeline::Impl::BatchState
         }
         continue;
       }
+      if (call.spec->kind == detail::ToolKind::kExecCommand) {
+        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+              return impl->StartExecCommandCall(
+                  call, impl->ResolveBashSessionEnv(context),
+                  std::move(done_cb));
+            })) {
+          return;
+        }
+        continue;
+      }
+      if (call.spec->kind == detail::ToolKind::kWriteStdin) {
+        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+              return impl->StartWriteStdinCall(
+                  call, impl->ResolveBashSessionEnv(context),
+                  std::move(done_cb));
+            })) {
+          return;
+        }
+        continue;
+      }
+      if ((call.spec->kind == detail::ToolKind::kWrite ||
+           call.spec->kind == detail::ToolKind::kEdit ||
+           call.spec->kind == detail::ToolKind::kApplyPatch) &&
+          impl->config.diagnostic_provider) {
+        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+              return impl->StartMutatingFileCall(call, std::move(done_cb));
+            })) {
+          return;
+        }
+        continue;
+      }
 
       impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
       outcomes[idx] = impl->ExecuteLocalSync(call);
@@ -236,6 +272,7 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
     : loop(loop_ref),
       config(std::move(cfg)),
       procs(loop_ref),
+      pty_sessions(loop_ref),
       selection(config.selection) {
   if (config.workspace_root.empty()) {
     config_error = pike::MakeError(pike::ErrorCode::kInvalidArgument,
@@ -590,9 +627,38 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
                             detail::ResolveToolPath(p, config.workspace_root));
       return pike::Ok();
     }
+    case detail::ToolKind::kExecCommand: {
+      const auto& ex = std::get<detail::ExecCommandArgs>(call.args);
+      const std::string_view p =
+          (ex.workdir.has_value() && !ex.workdir->empty())
+              ? std::string_view{*ex.workdir}
+              : std::string_view{"."};
+      PIKE_ASSIGN_OR_RETURN(call.resolved_path,
+                            detail::ResolveToolPath(p, config.workspace_root));
+      return pike::Ok();
+    }
+    case detail::ToolKind::kRepoOutline: {
+      const auto& ro = std::get<detail::RepoOutlineArgs>(call.args);
+      const std::string_view p = (ro.path.has_value() && !ro.path->empty())
+                                     ? std::string_view{*ro.path}
+                                     : std::string_view{"."};
+      PIKE_ASSIGN_OR_RETURN(call.resolved_path,
+                            detail::ResolveToolPath(p, config.workspace_root));
+      return pike::Ok();
+    }
+    case detail::ToolKind::kReadSymbol: {
+      const auto& rs = std::get<detail::ReadSymbolArgs>(call.args);
+      PIKE_ASSIGN_OR_RETURN(
+          call.resolved_path,
+          detail::ResolveToolPath(rs.path, config.workspace_root));
+      return pike::Ok();
+    }
     case detail::ToolKind::kBash:
     case detail::ToolKind::kSessionSearch:
     case detail::ToolKind::kToolSearch:
+    case detail::ToolKind::kWriteStdin:
+    case detail::ToolKind::kManageProcess:
+    case detail::ToolKind::kApplyPatch:
       return pike::Ok();
   }
   return pike::Ok();
@@ -697,7 +763,28 @@ ToolOutcome ToolPipeline::Impl::ExecuteLocalSync(
     case detail::ToolKind::kToolSearch:
       return ExecuteToolSearch(call.request,
                                std::get<detail::ToolSearchArgs>(call.args));
+    case detail::ToolKind::kManageProcess:
+      return pty_sessions.ExecuteManageProcess(
+          call.request, std::get<detail::ManageProcessArgs>(call.args), config);
+    case detail::ToolKind::kApplyPatch: {
+      const auto& args = std::get<detail::ApplyPatchArgs>(call.args);
+      auto res = pike::code_intel::PatchApplier::Apply(
+          args.patch, config.workspace_root, config.sandbox);
+      return res.has_value()
+                 ? detail::OkOutcome(call.request, std::move(res->summary))
+                 : detail::FailOutcome(call.request, std::move(res.error()));
+    }
+    case detail::ToolKind::kRepoOutline:
+      return detail::ExecuteRepoOutline(
+          call.request, std::get<detail::RepoOutlineArgs>(call.args),
+          call.resolved_path);
+    case detail::ToolKind::kReadSymbol:
+      return detail::ExecuteReadSymbol(
+          call.request, std::get<detail::ReadSymbolArgs>(call.args),
+          call.resolved_path);
     case detail::ToolKind::kBash:
+    case detail::ToolKind::kExecCommand:
+    case detail::ToolKind::kWriteStdin:
     case detail::ToolKind::kGrep:
     case detail::ToolKind::kFind:
       return detail::FailOutcome(
@@ -847,6 +934,7 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
     explicit BashCallState(detail::BashOutputLimits limits)
         : accumulator(limits) {}
     detail::BashOutputAccumulator accumulator;
+    std::string raw_capture{};
     pike::OpId proc_op{0};
     bool drain_killed{false};
   };
@@ -857,6 +945,7 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
   auto bash = std::make_shared<BashCallState>(detail::BashOutputLimits{
       .max_bytes = config.max_output_bytes,
   });
+  const std::string session_id_copy = bash_env.session_id;
   const std::shared_ptr<bool> is_alive = alive;
   auto spawned = procs.Spawn(
       {"/bin/sh", "-c", args.command}, std::move(spawn_cfg),
@@ -864,6 +953,12 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
                                     std::string_view data) {
         if (state->done || !*is_alive) {
           return;
+        }
+        if (!config.artifacts_dir.empty() &&
+            bash->raw_capture.size() < config.max_output_bytes) {
+          const std::size_t room =
+              config.max_output_bytes - bash->raw_capture.size();
+          bash->raw_capture.append(data.substr(0, std::min(room, data.size())));
         }
         bash->accumulator.Append(stream, data);
         if (config.output_observer && !bash->accumulator.IsBinary() &&
@@ -884,7 +979,7 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
           }
         }
       },
-      [this, is_alive, state, timeout, started_at, bash](
+      [this, is_alive, state, timeout, started_at, bash, session_id_copy](
           pike::OpId, const pike::ProcDriver::Outcome& outcome) {
         if (state->done || !*is_alive) {
           return;
@@ -896,6 +991,10 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
         const detail::BashOutputResult governed = bash->accumulator.Finish();
         ToolOutcome tool = detail::BashOutcome(state->request, outcome,
                                                governed, timeout, wall);
+        const std::string_view spill_src =
+            !bash->raw_capture.empty() ? std::string_view{bash->raw_capture}
+                                       : std::string_view{tool.content};
+        detail::MaybeSpillToolOutput(tool, spill_src, config, session_id_copy);
         Notify(state->request, ToolPipeline::ExecutionPhase::kFinished);
         if (auto cb = std::move(state->on_complete)) {
           cb(std::move(tool));
@@ -927,15 +1026,178 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
                                });
 }
 
-pike::AsyncOp ToolPipeline::Impl::StartSearchCall(
-    const detail::ValidatedCall& call, SingleToolCallback on_complete) {
+pike::AsyncOp ToolPipeline::Impl::StartExecCommandCall(
+    const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
+    SingleToolCallback on_complete) {
   Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
   auto state = std::make_shared<AsyncToolCallState>(AsyncToolCallState{
       .on_complete = std::move(on_complete),
       .request = call.request,
   });
   const std::shared_ptr<bool> is_alive = alive;
-  auto finish = [this, is_alive, state](pike::Result<std::string> res) {
+  pike::AsyncOp op = pty_sessions.StartExecCommand(
+      call.request, std::get<detail::ExecCommandArgs>(call.args),
+      call.resolved_path, config, bash_env,
+      [this, is_alive, state](ToolOutcome outcome) {
+        if (state->done || !*is_alive) {
+          return;
+        }
+        state->done = true;
+        Notify(state->request, ToolPipeline::ExecutionPhase::kFinished);
+        if (auto cb = std::move(state->on_complete)) {
+          cb(std::move(outcome));
+        }
+      });
+  if (state->done) {
+    return {};
+  }
+  return MakeCancellableToolOp(*this, is_alive, state, op.op,
+                               std::move(op.cancel));
+}
+
+pike::AsyncOp ToolPipeline::Impl::StartWriteStdinCall(
+    const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
+    SingleToolCallback on_complete) {
+  Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+  auto state = std::make_shared<AsyncToolCallState>(AsyncToolCallState{
+      .on_complete = std::move(on_complete),
+      .request = call.request,
+  });
+  const std::shared_ptr<bool> is_alive = alive;
+  pike::AsyncOp op = pty_sessions.StartWriteStdin(
+      call.request, std::get<detail::WriteStdinArgs>(call.args), config,
+      bash_env, [this, is_alive, state](ToolOutcome outcome) {
+        if (state->done || !*is_alive) {
+          return;
+        }
+        state->done = true;
+        Notify(state->request, ToolPipeline::ExecutionPhase::kFinished);
+        if (auto cb = std::move(state->on_complete)) {
+          cb(std::move(outcome));
+        }
+      });
+  if (state->done) {
+    return {};
+  }
+  return MakeCancellableToolOp(*this, is_alive, state, op.op,
+                               std::move(op.cancel));
+}
+
+pike::AsyncOp ToolPipeline::Impl::StartMutatingFileCall(
+    const detail::ValidatedCall& call, SingleToolCallback on_complete) {
+  Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+  ToolOutcome outcome{};
+  std::vector<std::string> touched_paths;
+  if (call.spec->kind == detail::ToolKind::kApplyPatch) {
+    const auto& args = std::get<detail::ApplyPatchArgs>(call.args);
+    auto res = pike::code_intel::PatchApplier::Apply(
+        args.patch, config.workspace_root, config.sandbox);
+    if (res.has_value()) {
+      touched_paths = std::move(res->touched_paths);
+      outcome = detail::OkOutcome(call.request, std::move(res->summary));
+    } else {
+      outcome = detail::FailOutcome(call.request, std::move(res.error()));
+    }
+  } else {
+    outcome = ExecuteLocalSync(call);
+    if (outcome.success && !call.resolved_path.empty()) {
+      touched_paths.push_back(call.resolved_path);
+    }
+  }
+
+  if (!outcome.success || touched_paths.empty() ||
+      !config.diagnostic_provider) {
+    Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+    if (on_complete) {
+      on_complete(std::move(outcome));
+    }
+    return {};
+  }
+
+  auto state = std::make_shared<AsyncToolCallState>(AsyncToolCallState{
+      .on_complete = std::move(on_complete),
+      .request = call.request,
+  });
+  auto cancel_src = std::make_shared<pike::CancelSource>();
+  const std::shared_ptr<bool> is_alive = alive;
+  const DiagnosticProvider diag_fn = config.diagnostic_provider;
+  const std::string ws_root = config.workspace_root;
+  const pike::OpId diag_op = loop.CreateOp();
+
+  auto runner = [](ToolPipeline::Impl* self, std::shared_ptr<bool> alive_tok,
+                   std::shared_ptr<AsyncToolCallState> st,
+                   DiagnosticProvider provider, std::string workspace,
+                   std::vector<std::string> paths, ToolOutcome base_outcome,
+                   pike::CancelToken token,
+                   pike::OpId op_id) -> pike::Task<void> {
+    for (const std::string& p : paths) {
+      if (token.IsCancelled() || !*alive_tok) {
+        break;
+      }
+      std::FILE* fp = std::fopen(p.c_str(), "rb");
+      if (fp == nullptr) {
+        continue;
+      }
+      std::string content;
+      char buf[8192];
+      while (const std::size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+        content.append(buf, n);
+        if (n < sizeof(buf)) {
+          break;
+        }
+      }
+      std::fclose(fp);
+      auto diags = co_await provider(p, content);
+      if (diags.has_value() && !diags->empty()) {
+        std::error_code ec;
+        std::filesystem::path rel = std::filesystem::relative(
+            std::filesystem::path{p}, std::filesystem::path{workspace}, ec);
+        const std::string display =
+            (ec || rel.empty()) ? p : rel.generic_string();
+        base_outcome.content +=
+            pike::code_intel::LspDiagnosticsBridge::FormatDiagnosticsSummary(
+                display, *diags);
+      }
+    }
+    if (*alive_tok) {
+      self->loop.Complete(op_id);
+    }
+    if (!st->done && *alive_tok) {
+      st->done = true;
+      self->Notify(st->request, ToolPipeline::ExecutionPhase::kFinished);
+      if (auto cb = std::move(st->on_complete)) {
+        cb(std::move(base_outcome));
+      }
+    }
+  };
+  auto task_op = std::make_shared<pike::AsyncOp>(pike::StartTask(
+      loop,
+      runner(this, is_alive, state, diag_fn, ws_root, std::move(touched_paths),
+             std::move(outcome), cancel_src->Token(), diag_op)));
+
+  if (state->done) {
+    return {};
+  }
+  return MakeCancellableToolOp(*this, is_alive, state, diag_op,
+                               [cancel_src, task_op]() {
+                                 cancel_src->Cancel();
+                                 task_op->Cancel();
+                               });
+}
+
+pike::AsyncOp ToolPipeline::Impl::StartSearchCall(
+    const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
+    SingleToolCallback on_complete) {
+  Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+  auto state = std::make_shared<AsyncToolCallState>(AsyncToolCallState{
+      .on_complete = std::move(on_complete),
+      .request = call.request,
+  });
+  const bool is_grep = (call.spec->kind == detail::ToolKind::kGrep);
+  const std::string session_id_copy = bash_env.session_id;
+  const std::shared_ptr<bool> is_alive = alive;
+  auto finish = [this, is_alive, state, is_grep,
+                 session_id_copy](pike::Result<std::string> res) {
     if (state->done || !*is_alive) {
       return;
     }
@@ -945,6 +1207,10 @@ pike::AsyncOp ToolPipeline::Impl::StartSearchCall(
         res.has_value()
             ? detail::OkOutcome(state->request, std::move(*res))
             : detail::FailOutcome(state->request, std::move(res.error()));
+    if (outcome.success && is_grep) {
+      detail::MaybeSpillToolOutput(outcome, outcome.content, config,
+                                   session_id_copy);
+    }
     if (auto cb = std::move(state->on_complete)) {
       cb(std::move(outcome));
     }
@@ -985,6 +1251,35 @@ void ToolPipeline::SetToolsActivatedObserver(ToolsActivatedObserver observer) {
 
 void ToolPipeline::SetSessionSearchHandler(SessionSearchHandler handler) {
   impl_->config.session_search_handler = std::move(handler);
+}
+
+void ToolPipeline::SetBackgroundProcessObserver(
+    BackgroundProcessObserver observer) {
+  impl_->config.background_process_observer = std::move(observer);
+}
+
+void ToolPipeline::SetDiagnosticProvider(DiagnosticProvider provider) {
+  impl_->config.diagnostic_provider = std::move(provider);
+}
+
+void ToolPipeline::AttachLspDiagnosticsBridge(
+    std::shared_ptr<pike::code_intel::LspDiagnosticsBridge> bridge) {
+  if (!bridge) {
+    impl_->config.diagnostic_provider = {};
+    return;
+  }
+  impl_->config.diagnostic_provider = [bridge = std::move(bridge)](
+                                          const std::string& file_path,
+                                          std::string_view content)
+      -> pike::Task<
+          pike::Result<std::vector<pike::code_intel::LspDiagnostic>>> {
+    co_return co_await bridge->NotifyFileChanged(file_path, content);
+  };
+}
+
+std::vector<BackgroundProcessInfo> ToolPipeline::ListBackgroundProcesses()
+    const {
+  return impl_->pty_sessions.ListBackgroundProcesses();
 }
 
 bool ToolPipeline::Cancel(pike::OpId batch_op) {

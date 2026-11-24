@@ -153,7 +153,11 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::string_view kCoreToolNames[] = {
-    "read", "bash", "edit", "write", "grep", "find", "ls", "session_search",
+    "read",         "bash",           "edit",
+    "write",        "grep",           "find",
+    "ls",           "session_search", "exec_command",
+    "write_stdin",  "manage_process", "apply_patch",
+    "repo_outline", "read_symbol",
 };
 
 constexpr glz::opts kWireReadOpts{.error_on_unknown_keys = false};

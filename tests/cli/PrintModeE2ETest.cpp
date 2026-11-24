@@ -299,14 +299,16 @@ TEST_CASE(
   REQUIRE(request1.has_value());
   REQUIRE(request3.has_value());
 
-  CHECK((*request0)["tools"].get_array().size() == 8);
+  CHECK((*request0)["tools"].get_array().size() == 14);
   std::vector<std::string> advertised_tools;
   for (const auto& tool : (*request0)["tools"].get_array()) {
     advertised_tools.push_back(tool.get_string());
   }
-  CHECK(advertised_tools == std::vector<std::string>{"read", "bash", "edit",
-                                                     "write", "grep", "find",
-                                                     "ls", "session_search"});
+  CHECK(advertised_tools ==
+        std::vector<std::string>{"read", "bash", "edit", "write", "grep",
+                                 "find", "ls", "session_search", "exec_command",
+                                 "write_stdin", "manage_process", "apply_patch",
+                                 "repo_outline", "read_symbol"});
   const std::string system_prompt = (*request0)["system"].get_string();
   CHECK(system_prompt.find("- read:") != std::string::npos);
   CHECK(system_prompt.find("- write:") != std::string::npos);
@@ -800,7 +802,8 @@ TEST_CASE(
   // MockAdapter captures the model-facing InferenceRequest: the tool catalog
   // is the list of advertised tool names, including both direct MCP tools.
   const auto& tools = (*request0)["tools"].get_array();
-  CHECK(tools.size() == 10);  // eight default built-ins + two direct MCP tools.
+  CHECK(tools.size() ==
+        16);  // fourteen default built-ins + two direct MCP tools.
   bool advertised = false;
   for (const auto& tool : tools) {
     if (tool.get_string() == "mcp__demo__echo") {
@@ -1172,7 +1175,10 @@ TEST_CASE(
     tools.push_back(t.get_string());
   }
   CHECK(tools == std::vector<std::string>{"read", "bash", "edit", "grep",
-                                          "find", "ls", "session_search"});
+                                          "find", "ls", "session_search",
+                                          "exec_command", "write_stdin",
+                                          "manage_process", "apply_patch",
+                                          "repo_outline", "read_symbol"});
   CHECK((*req1)["messages"].get_array()[2]["content"].get_string().find(
             "pike|true") != std::string::npos);
 }

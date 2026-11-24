@@ -1,7 +1,9 @@
 #include "BuiltinFileTools.hpp"
 
 #include "BuiltinSearchTools.hpp"
+#include "OutputSpillover.hpp"
 #include "UnifiedDiff.hpp"
+#include "pike/code_intel/SymbolIndex.hpp"
 #include "pike/support/ImageUtils.hpp"
 
 #include <fcntl.h>
@@ -356,16 +358,18 @@ struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
   std::vector<std::move_only_function<void()>> search_cancels{};
   std::size_t remaining{0};
   bool finished{false};
+  std::string session_id{};
 
   ReadGroupState(pike::EventLoop& loop_ref, pike::ProcDriver& procs_ref,
-                 const ToolPipeline::Config& cfg,
+                 const ToolPipeline::Config& cfg, std::string sid,
                  std::vector<ToolOutcome>& outcomes_ref,
                  std::move_only_function<void()> done_cb)
       : loop(loop_ref),
         procs(procs_ref),
         config(cfg),
         outcomes(outcomes_ref),
-        on_done(std::move(done_cb)) {}
+        on_done(std::move(done_cb)),
+        session_id(std::move(sid)) {}
 
   void Notify(const ToolCallRequest& request,
               ToolPipeline::ExecutionPhase phase) const {
@@ -525,22 +529,26 @@ struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
 template <typename StartFn>
 void StartReadGroupSearchCall(std::shared_ptr<ReadGroupState>& state,
                               std::size_t index, const ValidatedCall& call,
-                              StartFn&& start_fn) {
+                              bool spill_output, StartFn&& start_fn) {
   state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
   auto done_flag = std::make_shared<bool>(false);
-  pike::AsyncOp op = std::forward<StartFn>(start_fn)(
-      [state, index, req = call.request,
-       done_flag](pike::Result<std::string> res) {
-        if (*done_flag || state->finished) {
-          return;
-        }
-        *done_flag = true;
-        state->outcomes[index] = res.has_value()
-                                     ? OkOutcome(req, std::move(*res))
-                                     : FailOutcome(req, std::move(res.error()));
-        state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
-        state->CompleteOne();
-      });
+  pike::AsyncOp op = std::forward<StartFn>(
+      start_fn)([state, index, req = call.request, spill_output,
+                 done_flag](pike::Result<std::string> res) {
+    if (*done_flag || state->finished) {
+      return;
+    }
+    *done_flag = true;
+    ToolOutcome out = res.has_value()
+                          ? OkOutcome(req, std::move(*res))
+                          : FailOutcome(req, std::move(res.error()));
+    if (out.success && spill_output) {
+      MaybeSpillToolOutput(out, out.content, state->config, state->session_id);
+    }
+    state->outcomes[index] = std::move(out);
+    state->Notify(req, ToolPipeline::ExecutionPhase::kFinished);
+    state->CompleteOne();
+  });
   if (!*done_flag) {
     std::weak_ptr<ReadGroupState> weak_state = state;
     state->search_cancels.push_back([weak_state = std::move(weak_state), index,
@@ -613,16 +621,33 @@ void StartReadGroupEntry(pike::EventLoop& loop, pike::ProcDriver& procs,
   }
   if (call.spec->kind == ToolKind::kGrep) {
     const auto& args = std::get<GrepParams>(call.args);
-    StartReadGroupSearchCall(state, index, call, [&](auto cb) {
+    StartReadGroupSearchCall(state, index, call, true, [&](auto cb) {
       return StartGrep(loop, procs, args, call.resolved_path, std::move(cb));
     });
     return;
   }
   if (call.spec->kind == ToolKind::kFind) {
     const auto& args = std::get<FindParams>(call.args);
-    StartReadGroupSearchCall(state, index, call, [&](auto cb) {
+    StartReadGroupSearchCall(state, index, call, false, [&](auto cb) {
       return StartFind(loop, procs, args, call.resolved_path, std::move(cb));
     });
+    return;
+  }
+  if (call.spec->kind == ToolKind::kRepoOutline) {
+    state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+    outcomes[index] = ExecuteRepoOutline(
+        call.request, std::get<RepoOutlineArgs>(call.args), call.resolved_path);
+    state->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+    state->CompleteOne();
+    return;
+  }
+  if (call.spec->kind == ToolKind::kReadSymbol) {
+    state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+    outcomes[index] = ExecuteReadSymbol(
+        call.request, std::get<ReadSymbolArgs>(call.args), call.resolved_path);
+    state->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+    state->CompleteOne();
+    return;
   }
 }
 
@@ -659,7 +684,7 @@ ToolOutcome ExecuteRead(const ToolCallRequest& request, const ReadArgs& args,
 
 std::move_only_function<void()> StartReadGroup(
     pike::EventLoop& loop, pike::ProcDriver& procs,
-    const ToolPipeline::Config& config,
+    const ToolPipeline::Config& config, std::string_view session_id,
     const std::vector<std::optional<ValidatedCall>>& validated,
     std::span<const std::size_t> indices, std::vector<ToolOutcome>& outcomes,
     std::move_only_function<void()> on_done) {
@@ -670,8 +695,9 @@ std::move_only_function<void()> StartReadGroup(
     return {};
   }
 
-  auto state = std::make_shared<ReadGroupState>(loop, procs, config, outcomes,
-                                                std::move(on_done));
+  auto state = std::make_shared<ReadGroupState>(loop, procs, config,
+                                                std::string{session_id},
+                                                outcomes, std::move(on_done));
   for (const std::size_t index : indices) {
     if (validated[index].has_value()) {
       ++state->remaining;
@@ -911,6 +937,59 @@ pike::EventLoop::Milliseconds BashTimeout(const BashArgs& args,
     return pike::EventLoop::Milliseconds{std::max<std::int64_t>(1, ms)};
   }
   return config.bash_default_timeout;
+}
+
+ToolOutcome ExecuteRepoOutline(const ToolCallRequest& request,
+                               const RepoOutlineArgs& args,
+                               const std::string& resolved_path) {
+  auto outlines = pike::code_intel::SymbolIndex::BuildRepoOutline(
+      resolved_path, static_cast<std::size_t>(args.max_files));
+  if (!outlines.has_value()) {
+    return FailOutcome(request, std::move(outlines.error()));
+  }
+  if (outlines->empty()) {
+    return OkOutcome(request, "No supported source files found.");
+  }
+  std::string text;
+  for (const pike::code_intel::FileOutline& file : *outlines) {
+    if (!text.empty()) {
+      text.push_back('\n');
+    }
+    text += file.relative_path + "\n";
+    if (file.symbols.empty()) {
+      text += "  (no top-level symbols)\n";
+      continue;
+    }
+    for (const pike::code_intel::SymbolEntry& sym : file.symbols) {
+      text += "  [";
+      text.append(pike::code_intel::SymbolKindToString(sym.kind));
+      text += "] " + sym.qualified_name + " (L" +
+              std::to_string(sym.start_line) + "-L" +
+              std::to_string(sym.end_line) + ")";
+      if (!sym.signature.empty()) {
+        text += ": " + sym.signature;
+      }
+      text.push_back('\n');
+    }
+  }
+  return OkOutcome(request, std::move(text));
+}
+
+ToolOutcome ExecuteReadSymbol(const ToolCallRequest& request,
+                              const ReadSymbolArgs& args,
+                              const std::string& resolved_path) {
+  auto snippet =
+      pike::code_intel::SymbolIndex::ReadSymbol(resolved_path, args.symbol);
+  if (!snippet.has_value()) {
+    return FailOutcome(request, std::move(snippet.error()));
+  }
+  std::string text = "[";
+  text.append(pike::code_intel::SymbolKindToString(snippet->symbol.kind));
+  text += "] " + snippet->symbol.qualified_name + " (lines " +
+          std::to_string(snippet->symbol.start_line) + "-" +
+          std::to_string(snippet->symbol.end_line) + ")\n";
+  text += snippet->numbered_source;
+  return OkOutcome(request, std::move(text));
 }
 
 }  // namespace pike::tools::detail

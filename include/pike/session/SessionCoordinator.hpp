@@ -4,9 +4,11 @@
 #include "pike/config/ContextFiles.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/CompactionConfig.hpp"
+#include "pike/session/PolicyGate.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
+#include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/Result.hpp"
 
 #include <chrono>
@@ -258,6 +260,16 @@ class SessionCoordinator {
     // Optional explicit retry budget override from PIKE_RECOVERY_MAX_RETRIES
     // (takes precedence over config.json retry.max_retries on reload).
     std::optional<std::uint32_t> env_recovery_max_retries{};
+    // PolicyGate mode governing kAsk tool calls (interactive ask vs
+    // auto-approve vs fail-closed deny in non-interactive print mode).
+    ApprovalPolicyMode approval_mode{ApprovalPolicyMode::kInteractiveAsk};
+    // Optional Git shadow-index snapshot directory (`<state_dir>/snapshots`).
+    // When non-empty inside a Git worktree, mutating tool batches capture a
+    // `CheckpointRecord` enabling `/undo` and
+    // `SwitchBranch::restore_workspace`.
+    std::string snapshots_dir{};
+    // Sandbox & workspace boundary spec used by PolicyGate.
+    pike::LinuxSandboxSpec sandbox{};
   };
 
   // `history` is mutated in place and must outlive the coordinator. The

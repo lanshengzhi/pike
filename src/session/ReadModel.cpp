@@ -177,6 +177,7 @@ void ApplyRunFinishedPatch(ReadModelBase& next, const RunFinished& value) {
   next.streaming_text.clear();
   next.streaming_reasoning.clear();
   next.active_tools.clear();
+  next.pending_approval.reset();
   next.interrupt_requested = false;
   next.recovery.phase = RecoveryPhase::kIdle;
   next.recovery.retry_remaining_ms = 0;
@@ -214,6 +215,7 @@ void ApplySessionReplacedPatch(ReadModelBase& next,
   next.streaming_text.clear();
   next.streaming_reasoning.clear();
   next.active_tools.clear();
+  next.pending_approval.reset();
   next.recovery = ReadRecoveryState{};
   next.queued_prompts.clear();
   next.interrupt_requested = false;
@@ -264,6 +266,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           next.streaming_text.clear();
           next.streaming_reasoning.clear();
           next.active_tools.clear();
+          next.pending_approval.reset();
           next.recovery = ReadRecoveryState{};
           ++next.prompt_runs;
           next.interrupt_requested = false;
@@ -333,11 +336,27 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
         } else if constexpr (std::is_same_v<T, McpStateUpdated>) {
           next.mcp_servers = value.servers;
           next.last_mcp_status = value.status_message;
+        } else if constexpr (std::is_same_v<T, ApprovalRequested>) {
+          next.pending_approval = value.approval;
+        } else if constexpr (std::is_same_v<T, ApprovalResolved>) {
+          if (next.pending_approval.has_value() &&
+              (value.approval_id.empty() ||
+               next.pending_approval->approval_id == value.approval_id)) {
+            next.pending_approval.reset();
+          }
+        } else if constexpr (std::is_same_v<T, BackgroundProcessesUpdated>) {
+          next.background_processes = value.processes;
+        } else if constexpr (std::is_same_v<T, WorkspaceRestored>) {
+          if (!value.success) {
+            next.last_error_code = "SubprocessFailed";
+            next.last_error_message = value.error_message;
+          }
         } else if constexpr (std::is_same_v<T, SessionClosed>) {
           next.status = SessionStatus::kClosed;
           next.streaming_text.clear();
           next.streaming_reasoning.clear();
           next.active_tools.clear();
+          next.pending_approval.reset();
           next.recovery.phase = RecoveryPhase::kIdle;
           next.recovery.retry_remaining_ms = 0;
         } else {

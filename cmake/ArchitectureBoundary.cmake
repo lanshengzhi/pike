@@ -63,6 +63,7 @@ function(pike_verify_architecture_boundaries)
     pike_support
     pike_config
     pike_ai
+    pike_code_intel
     pike_tools
     pike_session
   )
@@ -96,15 +97,19 @@ function(pike_verify_architecture_boundaries)
       endif()
 
       # Rule 2: Strict acyclic core DAG (lower layers cannot depend on upper layers).
-      if("${core_target}" STREQUAL "pike_support" AND dep MATCHES "^pike_(config|ai|tools|session)$")
+      if("${core_target}" STREQUAL "pike_support" AND dep MATCHES "^pike_(config|ai|code_intel|tools|session)$")
         list(APPEND violations
           "Layering violation: '${core_target}' must not depend on '${dep}'"
         )
-      elseif("${core_target}" STREQUAL "pike_config" AND dep MATCHES "^pike_(ai|tools|session)$")
+      elseif("${core_target}" STREQUAL "pike_config" AND dep MATCHES "^pike_(ai|code_intel|tools|session)$")
         list(APPEND violations
           "Layering violation: '${core_target}' must not depend on '${dep}'"
         )
-      elseif("${core_target}" STREQUAL "pike_ai" AND dep MATCHES "^pike_(config|tools|session)$")
+      elseif("${core_target}" STREQUAL "pike_ai" AND dep MATCHES "^pike_(config|code_intel|tools|session)$")
+        list(APPEND violations
+          "Layering violation: '${core_target}' must not depend on '${dep}'"
+        )
+      elseif("${core_target}" STREQUAL "pike_code_intel" AND dep MATCHES "^pike_(config|ai|tools|session)$")
         list(APPEND violations
           "Layering violation: '${core_target}' must not depend on '${dep}'"
         )

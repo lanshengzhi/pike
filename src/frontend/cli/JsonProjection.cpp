@@ -1130,6 +1130,34 @@ struct JsonEventProjector::Impl {
             HandleSettingsChanged(payload, out);
           } else if constexpr (std::is_same_v<T, pike::session::RunFinished>) {
             HandleRunFinished(payload, out);
+          } else if constexpr (std::is_same_v<
+                                   T, pike::session::ApprovalRequested>) {
+            Emit(out,
+                 wire::ApprovalRequestedEventWire{
+                     .approval =
+                         wire::PendingApprovalWire{
+                             .approvalId = payload.approval.approval_id,
+                             .toolCallId = payload.approval.tool_call_id,
+                             .toolName = payload.approval.tool_name,
+                             .summary = payload.approval.summary,
+                             .riskCategory = payload.approval.risk_category,
+                             .reason = payload.approval.reason,
+                         },
+                 });
+          } else if constexpr (std::is_same_v<
+                                   T, pike::session::ApprovalResolved>) {
+            std::string dec = "approve_once";
+            if (payload.decision ==
+                pike::session::ApprovalDecision::kApproveForSession) {
+              dec = "approve_session";
+            } else if (payload.decision ==
+                       pike::session::ApprovalDecision::kReject) {
+              dec = "reject";
+            }
+            Emit(out, wire::ApprovalResolvedEventWire{
+                          .approvalId = payload.approval_id,
+                          .decision = std::move(dec),
+                      });
           } else if constexpr (
               std::is_same_v<T, pike::session::ToolPhaseChanged> ||
               std::is_same_v<T, pike::session::BranchSwitched> ||
@@ -1140,6 +1168,8 @@ struct JsonEventProjector::Impl {
               std::is_same_v<T, pike::session::SessionExported> ||
               std::is_same_v<T, pike::session::ResourcesReloaded> ||
               std::is_same_v<T, pike::session::McpStateUpdated> ||
+              std::is_same_v<T, pike::session::BackgroundProcessesUpdated> ||
+              std::is_same_v<T, pike::session::WorkspaceRestored> ||
               std::is_same_v<T, pike::session::SessionClosed>) {
             // ReadModel state updated; no pi wire event emitted.
           } else {

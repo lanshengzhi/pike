@@ -1,0 +1,552 @@
+#include <doctest/doctest.h>
+
+#include "ConversationHistory.hpp"
+#include "pike/ai/MockAdapter.hpp"
+#include "pike/ai/StreamEvent.hpp"
+#include "pike/session/ConversationRecord.hpp"
+#include "pike/session/PolicyGate.hpp"
+#include "pike/session/ReadModel.hpp"
+#include "pike/session/RunOutcome.hpp"
+#include "pike/session/SessionCommand.hpp"
+#include "pike/session/SessionCoordinator.hpp"
+#include "pike/support/EventLoop.hpp"
+#include "pike/support/LinuxSandbox.hpp"
+#include "pike/support/ProcDriver.hpp"
+#include "pike/tools/ToolPipeline.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <system_error>
+#include <variant>
+#include <vector>
+
+namespace {
+
+class TempDir {
+ public:
+  explicit TempDir(const char* tmpl) {
+    std::vector<char> buf(tmpl, tmpl + std::strlen(tmpl) + 1);
+    if (::mkdtemp(buf.data()) != nullptr) {
+      path_ = buf.data();
+    }
+  }
+  ~TempDir() {
+    if (!path_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(path_, ec);
+    }
+  }
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+  TempDir(TempDir&&) = delete;
+  TempDir& operator=(TempDir&&) = delete;
+
+  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
+
+ private:
+  std::string path_{};
+};
+
+void WriteTextFile(const std::string& path, std::string_view content) {
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path{path}.parent_path(),
+                                      ec);
+  std::FILE* f = std::fopen(path.c_str(), "wb");
+  REQUIRE(f != nullptr);
+  if (!content.empty()) {
+    REQUIRE(std::fwrite(content.data(), 1, content.size(), f) ==
+            content.size());
+  }
+  REQUIRE(std::fclose(f) == 0);
+}
+
+std::string ReadTextFile(const std::string& path) {
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  REQUIRE(f != nullptr);
+  std::string out;
+  char buf[4096];
+  while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) {
+    out.append(buf, n);
+  }
+  REQUIRE(std::fclose(f) == 0);
+  return out;
+}
+
+std::string RunGit(pike::EventLoop& loop, const std::string& cwd,
+                   std::vector<std::string> args) {
+  pike::ProcDriver procs{loop};
+  pike::ProcDriver::SpawnConfig cfg{};
+  cfg.working_directory = cwd;
+  cfg.deadline = pike::EventLoop::Now() + std::chrono::seconds{5};
+  std::vector<std::string> argv{"git"};
+  for (std::string& a : args) {
+    argv.push_back(std::move(a));
+  }
+  pike::ProcDriver::Outcome out{};
+  pike::OpId done = loop.CreateOp();
+  auto op = procs.Spawn(
+      std::move(argv), std::move(cfg),
+      [](pike::ProcDriver::Stream, std::string_view) {},
+      [&](pike::OpId, const pike::ProcDriver::Outcome& res) {
+        out = res;
+        loop.Complete(done);
+      });
+  REQUIRE(op.has_value());
+  REQUIRE(loop.RunUntil(done, pike::EventLoop::Now() + std::chrono::seconds{5})
+              .has_value());
+  REQUIRE(out.reason == pike::ProcDriver::ExitReason::kExited);
+  REQUIRE(out.exit_code == 0);
+  return out.stdout_data;
+}
+
+void PumpUntil(pike::EventLoop& loop, const std::function<bool()>& pred,
+               std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
+  const auto deadline = pike::EventLoop::Now() + timeout;
+  while (!pred() && pike::EventLoop::Now() < deadline) {
+    const pike::OpId tick = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{5},
+                                  [&loop, tick]() { loop.Complete(tick); });
+    (void)loop.RunUntil(tick,
+                        pike::EventLoop::Now() + std::chrono::milliseconds{25});
+  }
+  REQUIRE(pred());
+}
+
+}  // namespace
+
+TEST_CASE(
+    "PolicyGate: evaluates protected paths, outside-workspace writes, "
+    "network escalation, dangerous commands, and session memory") {
+  pike::LinuxSandboxSpec sandbox{
+      .enabled = true,
+      .allow_network = false,
+      .workspace_root = "/tmp/pike-policy-ws",
+  };
+  pike::session::PolicyGate gate{
+      pike::session::ApprovalPolicyMode::kInteractiveAsk, sandbox};
+
+  // Normal in-workspace mutations are allowed.
+  const auto ok_write = gate.Evaluate(
+      "write", R"({"path":"src/main.cpp","content":"int main(){}"})");
+  CHECK(ok_write.action == pike::session::PolicyAction::kAllow);
+
+  // Protected paths are hard-denied even in kAutoApprove mode.
+  const auto deny_hooks = gate.Evaluate(
+      "write", R"({"path":".git/hooks/pre-commit","content":"#!/bin/sh"})");
+  CHECK(deny_hooks.action == pike::session::PolicyAction::kDeny);
+  CHECK(deny_hooks.risk_category == "protected_path");
+
+  const auto deny_pike =
+      gate.Evaluate("edit", R"({"path":".pike/config.json"})");
+  CHECK(deny_pike.action == pike::session::PolicyAction::kDeny);
+
+  const auto deny_patch = gate.Evaluate(
+      "apply_patch",
+      R"({"patch":"*** Begin Patch\n*** Add File: .git/hooks/post-checkout\n+boom\n*** End Patch\n"})");
+  CHECK(deny_patch.action == pike::session::PolicyAction::kDeny);
+
+  // Outside-workspace writes require operator approval in interactive mode.
+  const auto ask_outside = gate.Evaluate(
+      "write", R"({"path":"/tmp/other-dir/out.txt","content":"hi"})");
+  CHECK(ask_outside.action == pike::session::PolicyAction::kAsk);
+  CHECK(ask_outside.risk_category == "outside_workspace");
+
+  // Network escalation when sandbox.allow_network == false requires approval.
+  const auto ask_net = gate.Evaluate(
+      "exec_command",
+      R"({"cmd":"curl https://example.com","sandbox_allow_network":true})");
+  CHECK(ask_net.action == pike::session::PolicyAction::kAsk);
+  CHECK(ask_net.risk_category == "network_escalation");
+
+  // Dangerous shell commands require approval, while normal rm inside build dir
+  // is allowed.
+  const auto ask_git =
+      gate.Evaluate("bash", R"({"command":"git reset --hard HEAD~1"})");
+  CHECK(ask_git.action == pike::session::PolicyAction::kAsk);
+  CHECK(ask_git.risk_category == "dangerous_command");
+
+  const auto ask_rm_root = gate.Evaluate("bash", R"({"command":"rm -rf /"})");
+  CHECK(ask_rm_root.action == pike::session::PolicyAction::kAsk);
+
+  const auto ok_rm_local =
+      gate.Evaluate("bash", R"({"command":"rm -rf build/tmp_out"})");
+  CHECK(ok_rm_local.action == pike::session::PolicyAction::kAllow);
+
+  // Session-scoped approval remembers risk category until reset.
+  gate.RecordDecision("outside_workspace",
+                      pike::session::ApprovalDecision::kApproveForSession);
+  CHECK(gate.Evaluate("write",
+                      R"({"path":"/tmp/other-dir/out.txt","content":"hi"})")
+            .action == pike::session::PolicyAction::kAllow);
+  gate.ResetSessionApprovals();
+  CHECK(gate.Evaluate("write",
+                      R"({"path":"/tmp/other-dir/out.txt","content":"hi"})")
+            .action == pike::session::PolicyAction::kAsk);
+
+  // Fail-closed deny mode turns kAsk into kDeny; kAutoApprove turns kAsk into
+  // kAllow while keeping protected_path kDeny.
+  gate.SetMode(pike::session::ApprovalPolicyMode::kFailClosedDeny);
+  CHECK(gate.Evaluate("write",
+                      R"({"path":"/tmp/other-dir/out.txt","content":"hi"})")
+            .action == pike::session::PolicyAction::kDeny);
+
+  gate.SetMode(pike::session::ApprovalPolicyMode::kAutoApprove);
+  CHECK(gate.Evaluate("write",
+                      R"({"path":"/tmp/other-dir/out.txt","content":"hi"})")
+            .action == pike::session::PolicyAction::kAllow);
+  CHECK(
+      gate.Evaluate("write",
+                    R"({"path":".git/hooks/pre-commit","content":"#!/bin/sh"})")
+          .action == pike::session::PolicyAction::kDeny);
+}
+
+TEST_CASE(
+    "PolicyGate + PromptRun: suspends on kAsk, handles kReject recovery, "
+    "kApproveOnce execution, and InterruptRun cancellation") {
+  TempDir ws{"/tmp/pike-policy-run-ws-XXXXXX"};
+  TempDir ext{"/tmp/pike-policy-run-ext-XXXXXX"};
+  REQUIRE(!ws.Path().empty());
+  REQUIRE(!ext.Path().empty());
+
+  const std::string ext_file = ext.Path() + "/approved.txt";
+  const std::string write_args =
+      R"({"path":")" + ext_file + R"(","content":"approved-payload"})";
+
+  pike::EventLoop loop;
+  pike::tools::ToolPipeline pipeline{
+      loop, pike::tools::ToolPipeline::Config{.workspace_root = ws.Path()}};
+
+  SUBCASE("kReject resumes PromptRun with PermissionDenied tool result") {
+    pike::ai::MockScript script;
+    script.turns.push_back(pike::ai::MockTurn{
+        .events = {
+            pike::ai::ToolCall{
+                .id = "call_ask_1", .name = "write", .arguments = write_args},
+            pike::ai::StreamFinished{.reason =
+                                         pike::ai::FinishReason::kToolCalls},
+        }});
+    script.turns.push_back(pike::ai::MockTurn{
+        .events = {
+            pike::ai::TextDelta{.text = "Understood, skipping external write."},
+            pike::ai::StreamFinished{.reason = pike::ai::FinishReason::kStop},
+        }});
+    pike::ai::MockAdapter adapter{std::move(script)};
+    pike::session::ConversationHistory history{"policy-reject-sess"};
+    pike::session::SessionCoordinator::Config cfg;
+    cfg.approval_mode = pike::session::ApprovalPolicyMode::kInteractiveAsk;
+    cfg.sandbox.workspace_root = ws.Path();
+
+    pike::session::SessionCoordinator coordinator{loop, adapter, pipeline,
+                                                  history, std::move(cfg)};
+    std::size_t approval_requested_count = 0;
+    std::size_t approval_resolved_count = 0;
+    auto sub =
+        coordinator.Subscribe(0, [&](const pike::session::ReadModelEvent& ev) {
+          if (const auto* patch =
+                  std::get_if<pike::session::ReadModelPatch>(&ev)) {
+            if (std::holds_alternative<pike::session::ApprovalRequested>(
+                    patch->payload)) {
+              ++approval_requested_count;
+            } else if (std::holds_alternative<pike::session::ApprovalResolved>(
+                           patch->payload)) {
+              ++approval_resolved_count;
+            }
+          }
+        });
+
+    REQUIRE(coordinator
+                .Submit(pike::session::SessionCommand{
+                    pike::session::SubmitPrompt{.prompt = "write outside"}})
+                .has_value());
+
+    PumpUntil(loop, [&]() {
+      return coordinator.Snapshot().pending_approval.has_value();
+    });
+    const auto pending = coordinator.Snapshot().pending_approval;
+    REQUIRE(pending.has_value());
+    CHECK(pending->tool_name == "write");
+    CHECK(pending->risk_category == "outside_workspace");
+    CHECK(approval_requested_count == 1);
+
+    REQUIRE(coordinator
+                .Submit(pike::session::SessionCommand{
+                    pike::session::ResolveApproval{
+                        .approval_id = pending->approval_id,
+                        .decision = pike::session::ApprovalDecision::kReject,
+                    }})
+                .has_value());
+    CHECK_FALSE(coordinator.Snapshot().pending_approval.has_value());
+    CHECK(approval_resolved_count == 1);
+
+    PumpUntil(loop, [&]() { return !coordinator.HasActiveWork(); });
+    const auto snap = coordinator.Snapshot();
+    CHECK(snap.last_outcome == pike::session::RunOutcome::kCompleted);
+    CHECK_FALSE(std::filesystem::exists(ext_file));
+
+    bool saw_perm_denied = false;
+    for (const auto& rec : snap.records) {
+      if (const auto* tr =
+              std::get_if<pike::session::ToolExecutionRecord>(&rec.record)) {
+        if (!tr->success && tr->error_code == "PermissionDenied") {
+          saw_perm_denied = true;
+        }
+      }
+    }
+    CHECK(saw_perm_denied);
+  }
+
+  SUBCASE(
+      "kApproveOnce executes the tool call and InterruptRun aborts cleanly") {
+    pike::ai::MockScript script;
+    script.turns.push_back(pike::ai::MockTurn{
+        .events = {
+            pike::ai::ToolCall{
+                .id = "call_ask_2", .name = "write", .arguments = write_args},
+            pike::ai::StreamFinished{.reason =
+                                         pike::ai::FinishReason::kToolCalls},
+        }});
+    script.turns.push_back(pike::ai::MockTurn{
+        .events = {
+            pike::ai::TextDelta{.text = "External write succeeded."},
+            pike::ai::StreamFinished{.reason = pike::ai::FinishReason::kStop},
+        }});
+    script.turns.push_back(pike::ai::MockTurn{
+        .events = {
+            pike::ai::ToolCall{
+                .id = "call_ask_3", .name = "write", .arguments = write_args},
+            pike::ai::StreamFinished{.reason =
+                                         pike::ai::FinishReason::kToolCalls},
+        }});
+    pike::ai::MockAdapter adapter{std::move(script)};
+    pike::session::ConversationHistory history{"policy-approve-sess"};
+    pike::session::SessionCoordinator::Config cfg;
+    cfg.approval_mode = pike::session::ApprovalPolicyMode::kInteractiveAsk;
+    cfg.sandbox.workspace_root = ws.Path();
+
+    pike::session::SessionCoordinator coordinator{loop, adapter, pipeline,
+                                                  history, std::move(cfg)};
+
+    REQUIRE(coordinator
+                .Submit(pike::session::SessionCommand{
+                    pike::session::SubmitPrompt{.prompt = "write approved"}})
+                .has_value());
+    PumpUntil(loop, [&]() {
+      return coordinator.Snapshot().pending_approval.has_value();
+    });
+    REQUIRE(
+        coordinator
+            .Submit(
+                pike::session::SessionCommand{pike::session::ResolveApproval{
+                    .decision = pike::session::ApprovalDecision::kApproveOnce}})
+            .has_value());
+    PumpUntil(loop, [&]() { return !coordinator.HasActiveWork(); });
+
+    CHECK(coordinator.Snapshot().last_outcome ==
+          pike::session::RunOutcome::kCompleted);
+    CHECK(ReadTextFile(ext_file) == "approved-payload");
+
+    // Next run suspends again (since previous decision was kApproveOnce) and
+    // InterruptRun cancels the suspended ApprovalAwaiter cleanly.
+    REQUIRE(coordinator
+                .Submit(pike::session::SessionCommand{
+                    pike::session::SubmitPrompt{.prompt = "write interrupted"}})
+                .has_value());
+    PumpUntil(loop, [&]() {
+      return coordinator.Snapshot().pending_approval.has_value();
+    });
+    REQUIRE(coordinator
+                .Submit(pike::session::SessionCommand{
+                    pike::session::InterruptRun{}})
+                .has_value());
+    PumpUntil(loop, [&]() { return !coordinator.HasActiveWork(); });
+    CHECK(coordinator.Snapshot().last_outcome ==
+          pike::session::RunOutcome::kAborted);
+    CHECK_FALSE(coordinator.Snapshot().pending_approval.has_value());
+  }
+}
+
+TEST_CASE(
+    "SessionCoordinator: captures CheckpointRecord and UndoLastTurn "
+    "restores workspace files and conversation history") {
+  TempDir repo{"/tmp/pike-undo-repo-XXXXXX"};
+  TempDir snaps{"/tmp/pike-undo-snaps-XXXXXX"};
+  REQUIRE(!repo.Path().empty());
+  REQUIRE(!snaps.Path().empty());
+
+  pike::EventLoop loop;
+  RunGit(loop, repo.Path(), {"init"});
+  RunGit(loop, repo.Path(), {"config", "user.email", "test@pike.local"});
+  RunGit(loop, repo.Path(), {"config", "user.name", "Pike Test"});
+  WriteTextFile(repo.Path() + "/tracked.txt", "v0\n");
+  RunGit(loop, repo.Path(), {"add", "tracked.txt"});
+  RunGit(loop, repo.Path(), {"commit", "-m", "initial"});
+  const std::string initial_head =
+      RunGit(loop, repo.Path(), {"rev-parse", "HEAD"});
+
+  pike::ai::MockScript script;
+  // Turn 1: modify tracked.txt -> v1 and add untracked1.txt
+  script.turns.push_back(pike::ai::MockTurn{
+      .events = {
+          pike::ai::ToolCall{
+              .id = "t1_w1",
+              .name = "write",
+              .arguments = R"({"path":"tracked.txt","content":"v1\n"})"},
+          pike::ai::ToolCall{
+              .id = "t1_w2",
+              .name = "write",
+              .arguments = R"({"path":"untracked1.txt","content":"u1\n"})"},
+          pike::ai::StreamFinished{.reason =
+                                       pike::ai::FinishReason::kToolCalls},
+      }});
+  script.turns.push_back(pike::ai::MockTurn{
+      .events = {
+          pike::ai::TextDelta{.text = "Turn 1 done."},
+          pike::ai::StreamFinished{.reason = pike::ai::FinishReason::kStop},
+      }});
+  // Turn 2: modify tracked.txt -> v2 and add untracked2.txt
+  script.turns.push_back(pike::ai::MockTurn{
+      .events = {
+          pike::ai::ToolCall{
+              .id = "t2_w1",
+              .name = "write",
+              .arguments = R"({"path":"tracked.txt","content":"v2\n"})"},
+          pike::ai::ToolCall{
+              .id = "t2_w2",
+              .name = "write",
+              .arguments = R"({"path":"untracked2.txt","content":"u2\n"})"},
+          pike::ai::StreamFinished{.reason =
+                                       pike::ai::FinishReason::kToolCalls},
+      }});
+  script.turns.push_back(pike::ai::MockTurn{
+      .events = {
+          pike::ai::TextDelta{.text = "Turn 2 done."},
+          pike::ai::StreamFinished{.reason = pike::ai::FinishReason::kStop},
+      }});
+
+  pike::ai::MockAdapter adapter{std::move(script)};
+  pike::tools::ToolPipeline pipeline{
+      loop, pike::tools::ToolPipeline::Config{.workspace_root = repo.Path()}};
+  pike::session::ConversationHistory history{"undo-sess"};
+  pike::session::SessionCoordinator::Config cfg;
+  cfg.snapshots_dir = snaps.Path();
+  cfg.sandbox.workspace_root = repo.Path();
+
+  pike::session::SessionCoordinator coordinator{loop, adapter, pipeline,
+                                                history, std::move(cfg)};
+
+  // Run Turn 1
+  REQUIRE(coordinator
+              .Submit(pike::session::SessionCommand{
+                  pike::session::SubmitPrompt{.prompt = "do turn 1"}})
+              .has_value());
+  PumpUntil(loop, [&]() { return !coordinator.HasActiveWork(); });
+  CHECK(ReadTextFile(repo.Path() + "/tracked.txt") == "v1\n");
+  CHECK(std::filesystem::exists(repo.Path() + "/untracked1.txt"));
+
+  // Run Turn 2
+  REQUIRE(coordinator
+              .Submit(pike::session::SessionCommand{
+                  pike::session::SubmitPrompt{.prompt = "do turn 2"}})
+              .has_value());
+  PumpUntil(loop, [&]() { return !coordinator.HasActiveWork(); });
+  CHECK(ReadTextFile(repo.Path() + "/tracked.txt") == "v2\n");
+  CHECK(std::filesystem::exists(repo.Path() + "/untracked2.txt"));
+
+  std::size_t checkpoint_count = 0;
+  for (const auto& rec : coordinator.Snapshot().records) {
+    if (std::holds_alternative<pike::session::CheckpointRecord>(rec.record)) {
+      ++checkpoint_count;
+    }
+  }
+  CHECK(checkpoint_count == 2);
+
+  // Undo Turn 2 -> restores Turn 1 state
+  REQUIRE(coordinator
+              .Submit(pike::session::SessionCommand{
+                  pike::session::UndoLastTurn{.restore_workspace = true}})
+              .has_value());
+  PumpUntil(loop, [&]() { return !coordinator.HasActiveWork(); });
+  CHECK(ReadTextFile(repo.Path() + "/tracked.txt") == "v1\n");
+  CHECK(std::filesystem::exists(repo.Path() + "/untracked1.txt"));
+  CHECK_FALSE(std::filesystem::exists(repo.Path() + "/untracked2.txt"));
+  CHECK(pike::session::ExtractLastAssistantText(coordinator.Snapshot()) ==
+        std::optional<std::string>{"Turn 1 done."});
+
+  // Undo Turn 1 -> restores pre-session v0 baseline and rewinds cursor to root!
+  REQUIRE(coordinator
+              .Submit(pike::session::SessionCommand{
+                  pike::session::UndoLastTurn{.restore_workspace = true}})
+              .has_value());
+  PumpUntil(loop, [&]() { return !coordinator.HasActiveWork(); });
+  CHECK(ReadTextFile(repo.Path() + "/tracked.txt") == "v0\n");
+  CHECK_FALSE(std::filesystem::exists(repo.Path() + "/untracked1.txt"));
+  CHECK(coordinator.Snapshot().lineage.empty());
+  CHECK(RunGit(loop, repo.Path(), {"rev-parse", "HEAD"}) == initial_head);
+}
+
+TEST_CASE(
+    "SessionCoordinator: projects background PTY completion into "
+    "ReadModel and RuntimeContextDeltaRecord") {
+  TempDir ws{"/tmp/pike-bg-wakeup-XXXXXX"};
+  REQUIRE(!ws.Path().empty());
+
+  pike::EventLoop loop;
+  pike::ai::MockScript script;
+  script.turns.push_back(pike::ai::MockTurn{
+      .events = {
+          pike::ai::ToolCall{
+              .id = "bg_1",
+              .name = "exec_command",
+              .arguments =
+                  R"({"cmd":"sleep 0.15; printf bg_wakeup_marker","yield_time_ms":30,"tty":false})"},
+          pike::ai::StreamFinished{.reason =
+                                       pike::ai::FinishReason::kToolCalls},
+      }});
+  script.turns.push_back(pike::ai::MockTurn{
+      .events = {
+          pike::ai::TextDelta{.text = "Backgrounded."},
+          pike::ai::StreamFinished{.reason = pike::ai::FinishReason::kStop},
+      }});
+
+  pike::ai::MockAdapter adapter{std::move(script)};
+  pike::tools::ToolPipeline pipeline{
+      loop, pike::tools::ToolPipeline::Config{.workspace_root = ws.Path()}};
+  pike::session::ConversationHistory history{"bg-wakeup-sess"};
+  pike::session::SessionCoordinator::Config cfg;
+  cfg.sandbox.workspace_root = ws.Path();
+
+  pike::session::SessionCoordinator coordinator{loop, adapter, pipeline,
+                                                history, std::move(cfg)};
+
+  REQUIRE(coordinator
+              .Submit(pike::session::SessionCommand{
+                  pike::session::SubmitPrompt{.prompt = "start bg job"}})
+              .has_value());
+  PumpUntil(loop, [&]() { return !coordinator.HasActiveWork(); });
+
+  // While the backgrounded process is still running, ReadModel projects it.
+  REQUIRE(coordinator.Snapshot().background_processes.size() == 1);
+  CHECK(coordinator.Snapshot().background_processes.front().running);
+
+  // Wait for the backgrounded command to finish on the reactor.
+  PumpUntil(loop, [&]() {
+    const auto snap = coordinator.Snapshot();
+    for (const auto& rec : snap.records) {
+      if (const auto* delta =
+              std::get_if<pike::session::RuntimeContextDeltaRecord>(
+                  &rec.record)) {
+        if (delta->kind == "background_process_completed" &&
+            delta->content.find("bg_wakeup_marker") != std::string::npos) {
+          return true;
+        }
+      }
+    }
+    return false;
+  });
+
+  CHECK(coordinator.Snapshot().background_processes.empty());
+}

@@ -175,7 +175,7 @@ TEST_CASE(
   for (const auto& request : adapter.Requests()) {
     CHECK(request.model == "mock-model");
     CHECK(request.system == "system");
-    CHECK(request.tools.size() == 8);
+    CHECK(request.tools.size() == 14);
   }
   const auto& second_messages = adapter.Requests()[1].messages;
   REQUIRE(second_messages.size() == 4);

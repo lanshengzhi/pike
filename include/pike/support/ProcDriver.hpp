@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/Result.hpp"
 
 #include <sys/types.h>
@@ -108,6 +109,15 @@ class ProcDriver {
     // then inserts or replaces each (key, value) pair.
     std::vector<std::pair<std::string, std::string>> env_set{};
     std::vector<std::string> env_unset{};
+    // When true, allocates a pseudo-terminal via openpty(): the child runs as
+    // a session leader attached to the controlling slave TTY (stdin/stdout/
+    // stderr unified), and the parent reads/writes the non-blocking PTY master.
+    bool allocate_pty{false};
+    std::uint16_t pty_cols{120};
+    std::uint16_t pty_rows{40};
+    // Optional post-fork pre-exec Linux sandbox specification (Landlock,
+    // user/net namespaces, rlimits, PR_SET_NO_NEW_PRIVS).
+    std::optional<LinuxSandboxSpec> sandbox{};
   };
 
   // Invoked on the reactor thread with each captured chunk as it arrives.
@@ -180,6 +190,14 @@ class ProcDriver {
   // Closes the child's stdin (EOF). Idempotent: closing an already closed or
   // absent stdin pipe is a no-op. Unknown operations fail with kNotFound.
   [[nodiscard]] Status CloseStdin(OpId op);
+
+  // Resizes the PTY window (`TIOCSWINSZ`) for a child spawned with
+  // `allocate_pty = true`.
+  [[nodiscard]] Status ResizePty(OpId op, std::uint16_t cols,
+                                 std::uint16_t rows);
+
+  // Sends `sig` to the child's process group (`-pgid`, falling back to `pid`).
+  [[nodiscard]] Status SendSignal(OpId op, int sig);
 
   // Cancels every in-flight child (honoring each child's termination_grace).
   // Returns how many operations were cancelled. Completions arrive through

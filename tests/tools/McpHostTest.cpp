@@ -81,7 +81,7 @@ TEST_CASE("McpHost: empty configuration starts cleanly with zero tools") {
   CHECK(host->ServerCount() == 0);
   CHECK(host->ToolCount() == 0);
   CHECK_FALSE(host->HasTools());
-  CHECK(pipeline.ToolSchemas().size() == 8);
+  CHECK(pipeline.ToolSchemas().size() == 14);
 }
 
 TEST_CASE(
@@ -89,7 +89,7 @@ TEST_CASE(
     "destruction") {
   EventLoop loop;
   ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
-  REQUIRE(pipeline.ToolSchemas().size() == 8);
+  REQUIRE(pipeline.ToolSchemas().size() == 14);
 
   {
     McpConfig config;
@@ -103,7 +103,7 @@ TEST_CASE(
     CHECK(host->HasTools());
     CHECK(pipeline.HasTool("mcp__demo__echo"));
     CHECK(pipeline.HasTool("mcp__demo__fail_tool"));
-    CHECK(pipeline.ToolSchemas().size() == 10);
+    CHECK(pipeline.ToolSchemas().size() == 16);
 
     const std::vector<ToolCallRequest> calls{ToolCallRequest{
         .id = "call_1",
@@ -120,7 +120,7 @@ TEST_CASE(
 
   CHECK_FALSE(pipeline.HasTool("mcp__demo__echo"));
   CHECK_FALSE(pipeline.HasTool("mcp__demo__fail_tool"));
-  CHECK(pipeline.ToolSchemas().size() == 8);
+  CHECK(pipeline.ToolSchemas().size() == 14);
 }
 
 TEST_CASE(
@@ -155,7 +155,7 @@ TEST_CASE(
   CHECK(host->ToolCount() == 0);
   CHECK_FALSE(host->HasTools());
   CHECK_FALSE(pipeline.HasTool("mcp__remote__echo"));
-  CHECK(pipeline.ToolSchemas().size() == 8);
+  CHECK(pipeline.ToolSchemas().size() == 14);
 
   host->Stop();
 }

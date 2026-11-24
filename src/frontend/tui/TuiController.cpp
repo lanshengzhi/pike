@@ -699,6 +699,33 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           HandleCompactionFinished(payload);
         } else if constexpr (std::is_same_v<T, pike::session::ToolStarted>) {
           status_message_ = "tool " + payload.tool.tool_name + " running";
+        } else if constexpr (std::is_same_v<T,
+                                            pike::session::ApprovalRequested>) {
+          status_message_ = "approval required (" +
+                            payload.approval.risk_category +
+                            "): " + payload.approval.summary +
+                            " — /approve [session] | /reject";
+          transcript_.AddNotice(TranscriptNotice{
+              .kind = TranscriptNotice::Kind::kInfo,
+              .title = "Approval required: " + payload.approval.tool_name,
+              .body = payload.approval.summary +
+                      (payload.approval.reason.empty()
+                           ? std::string{}
+                           : ("\nReason: " + payload.approval.reason)) +
+                      "\nRun /approve [session] or /reject",
+          });
+        } else if constexpr (std::is_same_v<T,
+                                            pike::session::ApprovalResolved>) {
+          status_message_ =
+              payload.decision == pike::session::ApprovalDecision::kReject
+                  ? "tool call rejected"
+                  : "tool call approved";
+        } else if constexpr (std::is_same_v<T,
+                                            pike::session::WorkspaceRestored>) {
+          status_message_ =
+              payload.success
+                  ? "undid turn and restored workspace"
+                  : ("workspace restore failed: " + payload.error_message);
         } else if constexpr (
             std::is_same_v<T, pike::session::ToolCompleted> ||
             std::is_same_v<T, pike::session::UserBashOutputDelta> ||
@@ -709,7 +736,8 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             std::is_same_v<T, pike::session::ToolPhaseChanged> ||
             std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
             std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
-            std::is_same_v<T, pike::session::RecoveryRetryStarted>) {
+            std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
+            std::is_same_v<T, pike::session::BackgroundProcessesUpdated>) {
           // Projected directly in `base_`.
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled read model patch");

@@ -66,6 +66,15 @@ void ApplySettingsToConfig(SessionCoordinator::Config& config,
       std::chrono::milliseconds{merged.retry.base_delay_ms};
   config.recovery.max_retry_delay =
       std::chrono::milliseconds{merged.retry.max_agent_delay_ms};
+  config.sandbox.enabled = merged.sandbox.enabled;
+  config.sandbox.allow_network = merged.sandbox.allow_network;
+  config.sandbox.max_memory_mb = merged.sandbox.max_memory_mb;
+  config.sandbox.max_pids = merged.sandbox.max_pids;
+  for (const std::string& wp : merged.sandbox.writable_paths) {
+    if (!wp.empty()) {
+      config.sandbox.writable_paths.push_back(wp);
+    }
+  }
 }
 
 void RebuildSystemPromptForSnapshot(
@@ -216,6 +225,7 @@ void SessionCoordinator::Impl::EnsureResourceLoader() {
 void SessionCoordinator::Impl::ApplySettingsToRuntime(
     const pike::config::Settings& merged) {
   ApplySettingsToConfig(config, merged);
+  policy_gate.SetSandboxSpec(config.sandbox);
 }
 
 void SessionCoordinator::Impl::RebuildSystemPromptSections() {

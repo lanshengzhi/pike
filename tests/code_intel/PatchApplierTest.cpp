@@ -1,0 +1,121 @@
+#include <doctest/doctest.h>
+
+#include "pike/code_intel/PatchApplier.hpp"
+#include "pike/support/EventLoop.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct PatchTempDir {
+  fs::path path{};
+  PatchTempDir() {
+    std::error_code ec;
+    path = fs::temp_directory_path(ec) /
+           ("pike_patch_test_" +
+            std::to_string(pike::EventLoop::Now().time_since_epoch().count()));
+    (void)fs::create_directories(path, ec);
+  }
+  ~PatchTempDir() {
+    std::error_code ec;
+    (void)fs::remove_all(path, ec);
+  }
+  PatchTempDir(const PatchTempDir&) = delete;
+  PatchTempDir& operator=(const PatchTempDir&) = delete;
+  PatchTempDir(PatchTempDir&&) = delete;
+  PatchTempDir& operator=(PatchTempDir&&) = delete;
+};
+
+void WriteFile(const fs::path& p, std::string_view text) {
+  std::error_code ec;
+  (void)fs::create_directories(p.parent_path(), ec);
+  std::ofstream out{p, std::ios::binary | std::ios::trunc};
+  out.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+std::string ReadFile(const fs::path& p) {
+  std::ifstream in{p, std::ios::binary};
+  return std::string{std::istreambuf_iterator<char>{in},
+                     std::istreambuf_iterator<char>{}};
+}
+
+}  // namespace
+
+TEST_CASE(
+    "PatchApplier: multi-file Add/Update/Move/Delete, whitespace fallback, "
+    "atomic rollback on bad hunk, and protected path rejection") {
+  PatchTempDir tmp;
+  WriteFile(tmp.path / "a.txt", "line1\n  spaced   value  \nline3\n");
+  WriteFile(tmp.path / "old_name.txt", "alpha\nbeta\n");
+  WriteFile(tmp.path / "obsolete.txt", "bye\n");
+
+  // 1. Atomic rollback when second file's hunk does not match: a.txt stays
+  // untouched!
+  {
+    const std::string bad_patch =
+        "*** Begin Patch\n"
+        "*** Update File: a.txt\n"
+        "@@\n"
+        "-line1\n"
+        "+changed_line1\n"
+        "*** Update File: old_name.txt\n"
+        "@@\n"
+        "-non_existent_context\n"
+        "+replacement\n"
+        "*** End Patch\n";
+    auto res =
+        pike::code_intel::PatchApplier::Apply(bad_patch, tmp.path.string());
+    CHECK(!res.has_value());
+    CHECK(ReadFile(tmp.path / "a.txt") == "line1\n  spaced   value  \nline3\n");
+  }
+
+  // 2. Protected path rejection before touching any file!
+  {
+    const std::string protected_patch =
+        "*** Begin Patch\n"
+        "*** Add File: .git/hooks/pre-commit\n"
+        "+#!/bin/sh\n"
+        "*** End Patch\n";
+    auto res = pike::code_intel::PatchApplier::Apply(protected_patch,
+                                                     tmp.path.string());
+    REQUIRE(!res.has_value());
+    CHECK(res.error().code == pike::ErrorCode::kPermissionDenied);
+  }
+
+  // 3. Valid multi-file Add + Update (whitespace-normalized match) + Move +
+  // Delete!
+  const std::string good_patch =
+      "*** Begin Patch\n"
+      "*** Add File: sub/created.txt\n"
+      "+fresh1\n"
+      "+fresh2\n"
+      "*** Update File: a.txt\n"
+      "@@\n"
+      " line1\n"
+      "-spaced value\n"
+      "+normalized_ok\n"
+      " line3\n"
+      "*** Update File: old_name.txt\n"
+      "*** Move to: renamed/new_name.txt\n"
+      "@@\n"
+      " alpha\n"
+      "-beta\n"
+      "+gamma\n"
+      "*** Delete File: obsolete.txt\n"
+      "*** End Patch\n";
+
+  auto applied =
+      pike::code_intel::PatchApplier::Apply(good_patch, tmp.path.string());
+  REQUIRE(applied.has_value());
+  std::error_code ec;
+  CHECK(ReadFile(tmp.path / "sub" / "created.txt") == "fresh1\nfresh2\n");
+  CHECK(ReadFile(tmp.path / "a.txt") == "line1\nnormalized_ok\nline3\n");
+  CHECK(!fs::exists(tmp.path / "old_name.txt", ec));
+  CHECK(ReadFile(tmp.path / "renamed" / "new_name.txt") == "alpha\ngamma\n");
+  CHECK(!fs::exists(tmp.path / "obsolete.txt", ec));
+}

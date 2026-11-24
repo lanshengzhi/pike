@@ -644,6 +644,22 @@ void TuiController::SubmitEditorPrompt(pike::session::PromptDelivery delivery) {
 
 bool TuiController::HandleImmediateSlash(const std::string& command,
                                          const std::string& argument) {
+  if (command == "/approve" || command == "/reject") {
+    ClearEditor();
+    const auto decision =
+        command == "/reject"
+            ? pike::session::ApprovalDecision::kReject
+            : (argument == "session" || argument == "always"
+                   ? pike::session::ApprovalDecision::kApproveForSession
+                   : pike::session::ApprovalDecision::kApproveOnce);
+    auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+        pike::session::ResolveApproval{.decision = decision}});
+    if (!res.has_value()) {
+      status_message_ = ResultMessage(res.error());
+    }
+    Render();
+    return true;
+  }
   if (command == "/exit" || command == "/quit") {
     RequestExit(0);
     return true;
@@ -849,6 +865,16 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
     } else {
       HandleMcpSubcommand(argument);
     }
+    return true;
+  }
+  if (command == "/undo") {
+    ClearEditor();
+    auto res = runtime_.Session().Submit(
+        pike::session::SessionCommand{pike::session::UndoLastTurn{
+            .restore_workspace = argument != "no-restore"}});
+    status_message_ =
+        res.has_value() ? "undid last turn" : ResultMessage(res.error());
+    Render();
     return true;
   }
   return false;

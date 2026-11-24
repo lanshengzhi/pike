@@ -1,11 +1,13 @@
 #pragma once
 
+#include "ConversationHistory.hpp"
 #include "PromptRunHost.hpp"
 #include "ReadModelBroker.hpp"
-#include "ConversationHistory.hpp"
 #include "SqliteSessionStore.hpp"
+#include "pike/session/PolicyGate.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/ProcDriver.hpp"
+#include "pike/support/WorkspaceSnapshotter.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -52,6 +54,12 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   struct ObserverGate {
     Impl* owner;
   };
+  struct ActiveApprovalWait {
+    std::string approval_id{};
+    std::string risk_category{};
+    std::move_only_function<void(pike::Result<ApprovalDecision>)> complete{};
+  };
+  class ApprovalAwaiter;
   struct PromptRun;
 
   Impl(pike::EventLoop& loop_ref, pike::ai::ProviderAdapter& adapter_ref,
@@ -82,12 +90,32 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   std::vector<QueuedPrompt> TakeQueuedPrompts(PromptDelivery delivery) override;
   pike::tools::ToolBatchContext BeginToolBatch() override;
   std::vector<pike::ai::ToolSchema> TakePendingToolsAdded() override;
+  PolicyVerdict EvaluateToolPolicy(
+      const pike::tools::ToolCallRequest& call) const override;
+  pike::Task<pike::Result<ApprovalDecision>> AwaitToolApproval(
+      PendingApproval approval, pike::CancelToken token) override;
+  pike::Task<pike::Result<std::optional<std::string>>> CaptureWorkspaceTree(
+      pike::CancelToken token) override;
+  const std::optional<std::string>& BaselineWorkspaceTree()
+      const noexcept override {
+    return baseline_workspace_tree;
+  }
+  void SetBaselineWorkspaceTree(std::string tree_sha) override {
+    baseline_workspace_tree = std::move(tree_sha);
+  }
   void OnPromptRunFinished(const void* run_ptr,
                            std::optional<pike::Error> error) override;
 
   // ---- Coordinator lifecycle & helpers ----------------------------------
   void FinishConstruction();
   void AttachPipelineObservers();
+  void AttachBackgroundProcessObserver();
+  void EnqueueBackgroundNotification(std::string message);
+  [[nodiscard]] std::string ResolveWorkspaceRootForSnapshots() const;
+  [[nodiscard]] std::optional<std::string> ResolveTargetTreeShaForLineage(
+      const std::vector<const HistoryEntry*>& target_lineage) const;
+  void StartWorkspaceRestore(std::string tree_sha);
+  void CancelActiveWorkspaceRestore();
   [[nodiscard]] pike::tools::BashSessionEnv BuildBashSessionEnv() const;
   void SyncActiveToolsFromHistory();
 
@@ -117,6 +145,8 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   Result<void> SubmitPromptRun(const SubmitPrompt& command);
   Result<void> SubmitInterruptRun();
   Result<void> SubmitSwitchBranch(const SwitchBranch& command);
+  Result<void> SubmitResolveApproval(const ResolveApproval& command);
+  Result<void> SubmitUndoLastTurn(const UndoLastTurn& command);
   Result<void> SubmitSwitchModel(const SwitchModel& command);
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
   Result<void> SubmitCompact(const CompactSession& command);
@@ -149,11 +179,13 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   pike::ai::ProviderAdapter& adapter;
   pike::tools::ToolPipeline& pipeline;
   pike::ProcDriver user_bash_procs;
+  pike::ProcDriver snapshot_procs;
   std::unique_ptr<Owned> owned{};
   ConversationHistory& history;
   std::shared_ptr<ObserverGate> gate{};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
   SessionCoordinator::Config config;
+  PolicyGate policy_gate;
   std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
   std::optional<pike::config::ResourceSnapshot> current_resources{};
   std::uint64_t reload_generation{0};
@@ -171,6 +203,11 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   std::move_only_function<void()> active_mcp_cancel{};
   std::shared_ptr<bool> active_mcp_cancelled{};
   std::vector<pike::ai::ToolSchema> pending_tools_added{};
+  std::optional<ActiveApprovalWait> active_approval{};
+  std::uint64_t next_approval_seq{0};
+  std::optional<std::string> baseline_workspace_tree{};
+  bool active_workspace_restore_in_flight{false};
+  pike::AsyncOp active_workspace_restore_op{};
   std::uint64_t next_queued_prompt_id{1};
   SessionCoordinator* this_owner{nullptr};
 };

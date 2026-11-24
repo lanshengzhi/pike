@@ -4,6 +4,7 @@
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/session/ConversationRecord.hpp"
+#include "pike/session/PolicyGate.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/RunOutcome.hpp"
 #include "pike/support/Result.hpp"
@@ -136,6 +137,26 @@ struct ActiveToolExecution {
   bool operator==(const ActiveToolExecution&) const = default;
 };
 
+struct PendingApproval {
+  std::string approval_id{};
+  std::string tool_call_id{};
+  std::string tool_name{};
+  std::string summary{};
+  std::string risk_category{};
+  std::string reason{};
+  bool operator==(const PendingApproval&) const = default;
+};
+
+struct ReadBackgroundProcess {
+  std::string session_id{};
+  std::string command{};
+  std::string workdir{};
+  bool tty{true};
+  bool running{true};
+  int exit_code{-1};
+  bool operator==(const ReadBackgroundProcess&) const = default;
+};
+
 enum class ReadToolStream : std::uint8_t {
   kStdout = 0,
   kStderr,
@@ -219,6 +240,10 @@ struct ReadModelBase {
   // Connected/configured MCP server statuses projected for `/mcp`.
   std::vector<ReadMcpServer> mcp_servers{};
   std::string last_mcp_status{};
+  // Active PolicyGate approval prompt awaiting ResolveApproval, if any.
+  std::optional<PendingApproval> pending_approval{};
+  // Background PTY/pipe sessions managed by PtySessionManager.
+  std::vector<ReadBackgroundProcess> background_processes{};
 
   // True when no Prompt Run is active and no queued message remains. A run
   // that merely stopped (interrupt, provider failure) can leave queued work
@@ -430,6 +455,29 @@ struct McpStateUpdated {
   bool operator==(const McpStateUpdated&) const = default;
 };
 
+struct ApprovalRequested {
+  PendingApproval approval{};
+  bool operator==(const ApprovalRequested&) const = default;
+};
+
+struct ApprovalResolved {
+  std::string approval_id{};
+  ApprovalDecision decision{ApprovalDecision::kApproveOnce};
+  bool operator==(const ApprovalResolved&) const = default;
+};
+
+struct BackgroundProcessesUpdated {
+  std::vector<ReadBackgroundProcess> processes{};
+  bool operator==(const BackgroundProcessesUpdated&) const = default;
+};
+
+struct WorkspaceRestored {
+  std::string tree_sha{};
+  bool success{true};
+  std::string error_message{};
+  bool operator==(const WorkspaceRestored&) const = default;
+};
+
 struct SessionClosed {
   bool operator==(const SessionClosed&) const = default;
 };
@@ -441,7 +489,8 @@ using ReadModelPatchPayload = std::variant<
     InterruptRequested, RecoveryRetryScheduled, RecoveryRetryCountdown,
     RecoveryRetryStarted, CompactionStarted, CompactionFinished,
     SessionSettingsChanged, RunFinished, SessionReplaced, SessionExported,
-    ResourcesReloaded, McpStateUpdated, SessionClosed>;
+    ResourcesReloaded, McpStateUpdated, ApprovalRequested, ApprovalResolved,
+    BackgroundProcessesUpdated, WorkspaceRestored, SessionClosed>;
 
 // Ordered, versioned delta. `revision` is the Base revision produced by
 // applying this patch (always previous revision + 1).

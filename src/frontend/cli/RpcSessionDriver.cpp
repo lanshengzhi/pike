@@ -84,6 +84,21 @@ std::optional<pike::config::QueueDeliveryMode> ParseQueueMode(
   return std::nullopt;
 }
 
+std::optional<pike::session::ApprovalDecision> ParseApprovalDecision(
+    std::string_view raw) {
+  if (raw == "approve" || raw == "approve_once" || raw == "once") {
+    return pike::session::ApprovalDecision::kApproveOnce;
+  }
+  if (raw == "session" || raw == "approve_session" ||
+      raw == "approve_for_session") {
+    return pike::session::ApprovalDecision::kApproveForSession;
+  }
+  if (raw == "reject" || raw == "deny") {
+    return pike::session::ApprovalDecision::kReject;
+  }
+  return std::nullopt;
+}
+
 std::string MakeVoidResponse(const std::optional<std::string>& id,
                              std::string_view command) {
   return wire::WriteWireJson(wire::RpcVoidSuccessResponseWire{
@@ -316,6 +331,21 @@ struct RpcSessionDriver::Impl {
                                       : std::string{"Compaction failed"})
                   : compact->error_message;
           Emit(MakeErrorResponse(req.id, req.command, err));
+        }
+      }
+    } else if (const auto* restored =
+                   std::get_if<pike::session::WorkspaceRestored>(
+                       &patch->payload)) {
+      if (pending_undo.has_value()) {
+        PendingRpc req = std::move(*pending_undo);
+        pending_undo.reset();
+        if (restored->success) {
+          Emit(MakeVoidResponse(req.id, req.command));
+        } else {
+          Emit(MakeErrorResponse(req.id, req.command,
+                                 restored->error_message.empty()
+                                     ? std::string{"Workspace restore failed"}
+                                     : restored->error_message));
         }
       }
     }
@@ -606,6 +636,27 @@ struct RpcSessionDriver::Impl {
                             }));
       return true;
     }
+    if (type == "undo") {
+      auto cmd = ParseCommandWire<wire::RpcUndoCommandWire>(line);
+      if (!cmd.has_value()) {
+        Emit(MakeErrorResponse(id, "undo", cmd.error().message));
+        return true;
+      }
+      auto st = runtime.Session().Submit(
+          pike::session::SessionCommand{pike::session::UndoLastTurn{
+              .restore_workspace = cmd->restoreWorkspace.value_or(true),
+          }});
+      if (!st.has_value()) {
+        Emit(MakeErrorResponse(id, "undo", st.error().message));
+        return true;
+      }
+      if (runtime.Session().HasActiveWork()) {
+        pending_undo = PendingRpc{.id = id, .command = "undo"};
+      } else {
+        Emit(MakeVoidResponse(id, "undo"));
+      }
+      return true;
+    }
     return false;
   }
 
@@ -653,6 +704,10 @@ struct RpcSessionDriver::Impl {
       SubmitSimpleCommand(
           id, "abort_retry",
           pike::session::SessionCommand{pike::session::AbortRetry{}});
+      return;
+    }
+    if (type == "resolve_approval" || type == "approve" || type == "reject") {
+      HandleResolveApproval(id, type, line);
       return;
     }
     if (TryDispatchQueryCommand(id, type, line) ||
@@ -829,6 +884,16 @@ struct RpcSessionDriver::Impl {
     state.autoCompactionEnabled = snap.auto_compaction_enabled;
     state.messageCount = CountBranchMessages(snap);
     state.pendingMessageCount = snap.queued_prompts.size();
+    if (snap.pending_approval.has_value()) {
+      state.pendingApproval = wire::PendingApprovalWire{
+          .approvalId = snap.pending_approval->approval_id,
+          .toolCallId = snap.pending_approval->tool_call_id,
+          .toolName = snap.pending_approval->tool_name,
+          .summary = snap.pending_approval->summary,
+          .riskCategory = snap.pending_approval->risk_category,
+          .reason = snap.pending_approval->reason,
+      };
+    }
 
     Emit(MakeDataResponse(id, "get_state", std::move(state)));
   }
@@ -1040,12 +1105,50 @@ struct RpcSessionDriver::Impl {
     }
   }
 
+  void HandleResolveApproval(const std::optional<std::string>& id,
+                             const std::string& command_name,
+                             std::string_view line) {
+    auto cmd = ParseCommandWire<wire::RpcResolveApprovalCommandWire>(line);
+    if (!cmd.has_value()) {
+      Emit(MakeErrorResponse(id, command_name, cmd.error().message));
+      return;
+    }
+    std::optional<pike::session::ApprovalDecision> decision;
+    if (command_name == "reject") {
+      decision = pike::session::ApprovalDecision::kReject;
+    } else if (command_name == "approve") {
+      if (cmd->session.value_or(false)) {
+        decision = pike::session::ApprovalDecision::kApproveForSession;
+      } else if (cmd->decision.has_value()) {
+        decision = ParseApprovalDecision(*cmd->decision);
+      } else {
+        decision = pike::session::ApprovalDecision::kApproveOnce;
+      }
+    } else if (cmd->decision.has_value()) {
+      decision = ParseApprovalDecision(*cmd->decision);
+    }
+    if (!decision.has_value()) {
+      Emit(MakeErrorResponse(
+          id, command_name,
+          "Invalid or missing approval `decision` (expected approve_once, "
+          "approve_session, or reject)"));
+      return;
+    }
+    SubmitSimpleCommand(
+        id, command_name,
+        pike::session::SessionCommand{pike::session::ResolveApproval{
+            .approval_id = cmd->approvalId.value_or(std::string{}),
+            .decision = *decision,
+        }});
+  }
+
   pike::frontend::FrontendRuntime& runtime;
   OutputSink emit_line{};
   JsonEventProjector projector{};
   std::optional<PendingRpc> pending_prompt_ack{};
   std::optional<PendingRpc> pending_bash{};
   std::optional<PendingRpc> pending_compact{};
+  std::optional<PendingRpc> pending_undo{};
   std::optional<PendingRpc> pending_model_refresh{};
   pike::AsyncOp active_model_refresh_op{};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};

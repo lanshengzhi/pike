@@ -129,6 +129,7 @@ LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
     'support': (
         'pike/config/',
         'pike/ai/',
+        'pike/code_intel/',
         'pike/tools/',
         'pike/session/',
         'pike/cli/',
@@ -139,6 +140,7 @@ LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
     ),
     'config': (
         'pike/ai/',
+        'pike/code_intel/',
         'pike/tools/',
         'pike/session/',
         'pike/cli/',
@@ -149,6 +151,18 @@ LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
     ),
     'ai': (
         'pike/config/',
+        'pike/code_intel/',
+        'pike/tools/',
+        'pike/session/',
+        'pike/cli/',
+        'pike/tui/',
+        'pike/frontend/',
+        'md4c.h',
+        'utf8proc.h',
+    ),
+    'code_intel': (
+        'pike/config/',
+        'pike/ai/',
         'pike/tools/',
         'pike/session/',
         'pike/cli/',
@@ -177,6 +191,7 @@ LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
 FRONTEND_ALLOWED_SESSION_HEADERS = frozenset({
     'pike/session/CompactionConfig.hpp',
     'pike/session/ConversationRecord.hpp',
+    'pike/session/PolicyGate.hpp',
     'pike/session/PromptQueue.hpp',
     'pike/session/ReadModel.hpp',
     'pike/session/RunOutcome.hpp',
@@ -361,11 +376,13 @@ RUN_UNTIL_BANNED_PREFIXES = (
     'src/support/',
     'src/config/',
     'src/ai/',
+    'src/code_intel/',
     'src/session/',
     'src/tools/',
     'include/pike/support/',
     'include/pike/config/',
     'include/pike/ai/',
+    'include/pike/code_intel/',
     'include/pike/session/',
     'include/pike/tools/',
 )

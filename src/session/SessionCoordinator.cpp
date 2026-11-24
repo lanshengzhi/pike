@@ -162,6 +162,17 @@ ReadModelBase BuildInitialReadModel(
   if (config.mcp_runtime != nullptr) {
     base.mcp_servers = config.mcp_runtime->SnapshotServers();
   }
+  for (const pike::tools::BackgroundProcessInfo& proc :
+       pipeline.ListBackgroundProcesses()) {
+    base.background_processes.push_back(ReadBackgroundProcess{
+        .session_id = proc.session_id,
+        .command = proc.command,
+        .workdir = proc.workdir,
+        .tty = proc.tty,
+        .running = proc.running,
+        .exit_code = proc.exit_code,
+    });
+  }
   return base;
 }
 
@@ -181,6 +192,7 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                       std::is_same_v<T, ClearQueuedPrompts>) {
           return CommandAdmission::kAlways;
         } else if constexpr (std::is_same_v<T, SubmitPrompt> ||
+                             std::is_same_v<T, ResolveApproval> ||
                              std::is_same_v<T, SetThinkingLevel> ||
                              std::is_same_v<T, SetQueueMode> ||
                              std::is_same_v<T, SetAutoCompaction> ||
@@ -189,6 +201,7 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                              std::is_same_v<T, SetSessionName>) {
           return CommandAdmission::kOpenSession;
         } else if constexpr (std::is_same_v<T, SwitchBranch> ||
+                             std::is_same_v<T, UndoLastTurn> ||
                              std::is_same_v<T, RunUserBash> ||
                              std::is_same_v<T, SwitchModel> ||
                              std::is_same_v<T, CompactSession> ||
@@ -510,8 +523,10 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       adapter(adapter_ref),
       pipeline(pipeline_ref),
       user_bash_procs(loop_ref),
+      snapshot_procs(loop_ref),
       history(history_ref),
       config(std::move(cfg)),
+      policy_gate(config.approval_mode, config.sandbox),
       broker(BuildInitialReadModel(history, adapter, pipeline, config, nullptr,
                                    resource_loader, current_resources),
              config.subscription_capacity) {
@@ -527,9 +542,11 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       adapter(adapter_ref),
       pipeline(pipeline_ref),
       user_bash_procs(loop_ref),
+      snapshot_procs(loop_ref),
       owned(std::move(owned_in)),
       history(owned->history),
       config(std::move(cfg)),
+      policy_gate(config.approval_mode, config.sandbox),
       broker(BuildInitialReadModel(history, adapter, pipeline, config,
                                    &owned->store, resource_loader,
                                    current_resources),
@@ -538,7 +555,12 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
 }
 
 void SessionCoordinator::Impl::FinishConstruction() {
+  if (config.sandbox.workspace_root.empty() && !broker.State().cwd.empty()) {
+    config.sandbox.workspace_root = broker.State().cwd;
+  }
+  policy_gate.SetSandboxSpec(config.sandbox);
   AttachPipelineObservers();
+  AttachBackgroundProcessObserver();
   SyncActiveToolsFromHistory();
 }
 
@@ -999,7 +1021,8 @@ bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
          active_user_bash_op.has_value() ||
          static_cast<bool>(active_compact_cancel) ||
          static_cast<bool>(active_branch_summary_cancel) ||
-         active_reload_in_flight || active_mcp_in_flight;
+         active_reload_in_flight || active_mcp_in_flight ||
+         active_workspace_restore_in_flight;
 }
 
 Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
@@ -1022,6 +1045,7 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
     active_branch_summary_cancel = {};
     cancel_fn();
   }
+  CancelActiveWorkspaceRestore();
   CancelInFlightMcpWork();
   if (broker.State().status != SessionStatus::kRunning) {
     return Ok();
@@ -1048,7 +1072,8 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
   const std::string previous_leaf{history.active_cursor()};
 
   auto complete_switch =
-      [this, target_id = value.record_id, previous_leaf](
+      [this, target_id = value.record_id, previous_leaf,
+       restore_ws = value.restore_workspace](
           std::string summary,
           std::optional<pike::ai::TokenUsage> usage) -> Result<void> {
     if (target_id.empty()) {
@@ -1070,6 +1095,13 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
           .usage = std::move(usage),
       };
       PIKE_TRY(CommitRecord(ConversationRecord{std::move(rec)}));
+    }
+    if (restore_ws && !config.snapshots_dir.empty()) {
+      if (auto target_sha =
+              ResolveTargetTreeShaForLineage(history.ActiveLineage());
+          target_sha.has_value() && !target_sha->empty()) {
+        StartWorkspaceRestore(std::move(*target_sha));
+      }
     }
     return Ok();
   };
@@ -1238,6 +1270,10 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
           return SubmitInterruptRun();
         } else if constexpr (std::is_same_v<T, SwitchBranch>) {
           return SubmitSwitchBranch(value);
+        } else if constexpr (std::is_same_v<T, ResolveApproval>) {
+          return SubmitResolveApproval(value);
+        } else if constexpr (std::is_same_v<T, UndoLastTurn>) {
+          return SubmitUndoLastTurn(value);
         } else if constexpr (std::is_same_v<T, RunUserBash>) {
           return SubmitUserBash(value);
         } else if constexpr (std::is_same_v<T, AbortUserBash>) {
@@ -1331,8 +1367,10 @@ SessionCoordinator::~SessionCoordinator() {
     impl_->active_branch_summary_cancel = {};
     cancel_fn();
   }
+  impl_->CancelActiveWorkspaceRestore();
   impl_->CancelInFlightMcpWork();
   (void)impl_->user_bash_procs.CancelAll();
+  (void)impl_->snapshot_procs.CancelAll();
   impl_->gate->owner = nullptr;
 }
 

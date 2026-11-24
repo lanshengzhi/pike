@@ -12,6 +12,7 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/HttpClient.hpp"
+#include "pike/support/LinuxSandbox.hpp"
 #include "pike/tools/McpConfig.hpp"
 #include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -589,9 +590,52 @@ struct FrontendRuntime::Impl {
   void ConfigureToolPipeline(
       const Options& options,
       const pike::config::ResourceSnapshot& initial_resources) {
+    std::string state_dir;
+    if (auto resolved_state = pike::config::ResolveStateDir();
+        resolved_state.has_value()) {
+      state_dir = std::move(*resolved_state);
+    }
+    std::string data_dir;
+    if (auto resolved_data = pike::config::ResolveDataDir();
+        resolved_data.has_value()) {
+      data_dir = std::move(*resolved_data);
+    }
+
+    const auto& sb_cfg = initial_resources.settings.merged.sandbox;
+    pike::LinuxSandboxSpec sandbox_spec{
+        .enabled = sb_cfg.enabled,
+        .allow_network = sb_cfg.allow_network,
+        .workspace_root = workspace_root,
+        .writable_paths = sb_cfg.writable_paths,
+        .max_memory_mb = sb_cfg.max_memory_mb,
+        .max_pids = sb_cfg.max_pids,
+    };
+    if (!state_dir.empty()) {
+      sandbox_spec.writable_paths.push_back(state_dir);
+    }
+    if (!data_dir.empty()) {
+      sandbox_spec.writable_paths.push_back(data_dir);
+    }
+
+    const std::string artifacts_dir =
+        state_dir.empty() ? std::string{}
+                          : pike::config::ArtifactsDir(state_dir);
+
     pipeline = std::make_unique<pike::tools::ToolPipeline>(
-        loop,
-        pike::tools::ToolPipeline::Config{.workspace_root = workspace_root});
+        loop, pike::tools::ToolPipeline::Config{
+                  .workspace_root = workspace_root,
+                  .artifacts_dir = artifacts_dir,
+                  .sandbox = sandbox_spec,
+              });
+
+    session_config.approval_mode = options.approval_mode;
+    session_config.sandbox = std::move(sandbox_spec);
+    if (!state_dir.empty() &&
+        (options.async_mcp_startup ||
+         options.session.mode !=
+             pike::session::SessionOpenSpec::Mode::kInMemory)) {
+      session_config.snapshots_dir = pike::config::SnapshotsDir(state_dir);
+    }
 
     pike::tools::ToolSelectionOptions sel;
     sel.no_tools = options.tools.no_tools;

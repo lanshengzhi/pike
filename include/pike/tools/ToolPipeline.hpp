@@ -3,8 +3,10 @@
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelMessage.hpp"
+#include "pike/code_intel/LspDiagnosticsBridge.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
 
@@ -80,6 +82,8 @@ struct ToolOutcome {
   std::string content{};  // Normalized result text (diagnostic detail on fail).
   std::vector<pike::ai::ContentBlock> content_blocks{};
   std::optional<std::string> structured_json{};
+  std::optional<std::string> spilled_output_path{};
+  std::size_t raw_byte_size{0};
   pike::Error error{};  // Meaningful only when success == false.
 };
 
@@ -120,6 +124,23 @@ struct SessionSearchQuery {
   std::size_t limit{10};
 };
 
+struct BackgroundProcessInfo {
+  std::string session_id{};
+  std::string command{};
+  std::string workdir{};
+  bool tty{true};
+  bool running{true};
+  int exit_code{-1};
+  bool operator==(const BackgroundProcessInfo&) const = default;
+};
+
+struct BackgroundProcessCompletion {
+  std::string session_id{};
+  std::string command{};
+  int exit_code{-1};
+  std::string output_tail{};
+};
+
 class ToolPipeline {
  public:
   enum class ExecutionPhase : std::uint8_t { kStarted = 0, kFinished };
@@ -131,12 +152,21 @@ class ToolPipeline {
       std::function<void(std::vector<pike::ai::ToolSchema>)>;
   using SessionSearchHandler =
       std::function<pike::Result<std::string>(const SessionSearchQuery&)>;
+  using BackgroundProcessObserver = std::function<void(
+      const std::vector<BackgroundProcessInfo>& active_processes,
+      const std::optional<BackgroundProcessCompletion>& completed)>;
+  using DiagnosticProvider = std::function<
+      pike::Task<pike::Result<std::vector<pike::code_intel::LspDiagnostic>>>(
+          const std::string& file_path, std::string_view content)>;
 
   struct Config {
     std::string workspace_root{};
     std::chrono::milliseconds bash_default_timeout{30000};
     std::size_t max_output_bytes{1u << 20};
     std::size_t max_read_bytes{1u << 20};
+    std::string artifacts_dir{};
+    std::size_t spillover_threshold_bytes{std::size_t{16} * 1024U};
+    pike::LinuxSandboxSpec sandbox{};
     ToolSelectionOptions selection{};
     std::vector<std::string> initial_active_tools{};
     BashSessionEnv bash_session_env{};
@@ -144,6 +174,8 @@ class ToolPipeline {
     OutputObserver output_observer{};
     ToolsActivatedObserver tools_activated_observer{};
     SessionSearchHandler session_search_handler{};
+    BackgroundProcessObserver background_process_observer{};
+    DiagnosticProvider diagnostic_provider{};
   };
 
   ToolPipeline(pike::EventLoop& loop, Config config);
@@ -189,6 +221,13 @@ class ToolPipeline {
   void SetOutputObserver(OutputObserver observer);
   void SetToolsActivatedObserver(ToolsActivatedObserver observer);
   void SetSessionSearchHandler(SessionSearchHandler handler);
+  void SetBackgroundProcessObserver(BackgroundProcessObserver observer);
+  void SetDiagnosticProvider(DiagnosticProvider provider);
+  void AttachLspDiagnosticsBridge(
+      std::shared_ptr<pike::code_intel::LspDiagnosticsBridge> bridge);
+
+  [[nodiscard]] std::vector<BackgroundProcessInfo> ListBackgroundProcesses()
+      const;
 
   std::size_t CancelActive();
 

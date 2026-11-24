@@ -85,6 +85,41 @@ struct ToolSearchWire {
   std::optional<std::uint64_t> limit{};
 };
 
+struct ExecCommandWire {
+  std::optional<std::string> cmd{};
+  std::optional<std::string> workdir{};
+  std::optional<std::uint64_t> yield_time_ms{};
+  std::optional<bool> tty{};
+  std::optional<bool> sandbox_allow_network{};
+};
+
+struct WriteStdinWire {
+  std::optional<std::string> session_id{};
+  std::optional<std::string> chars{};
+  std::optional<std::uint64_t> yield_time_ms{};
+};
+
+struct ManageProcessWire {
+  std::optional<std::string> action{};
+  std::optional<std::string> session_id{};
+  std::optional<std::uint64_t> cols{};
+  std::optional<std::uint64_t> rows{};
+};
+
+struct ApplyPatchWire {
+  std::optional<std::string> patch{};
+};
+
+struct RepoOutlineWire {
+  std::optional<std::string> path{};
+  std::optional<std::uint64_t> max_files{};
+};
+
+struct ReadSymbolWire {
+  std::optional<std::string> path{};
+  std::optional<std::string> symbol{};
+};
+
 }  // namespace tool_wire
 
 namespace detail {
@@ -243,6 +278,80 @@ constexpr std::array<FieldMeta, 2> kToolSearchFields{{
      .has_minimum = true},
 }};
 
+constexpr std::array<FieldMeta, 5> kExecCommandFields{{
+    {.key = "cmd",
+     .description = "Shell command to execute in a PTY or pipe session.",
+     .required = true},
+    {.key = "workdir",
+     .description =
+         "Optional working directory (relative to workspace or absolute)."},
+    {.key = "yield_time_ms",
+     .description =
+         "Maximum milliseconds to wait before backgrounding (default: 10000).",
+     .minimum = 0,
+     .has_minimum = true},
+    {.key = "tty",
+     .description = "Allocate an interactive PTY (default: true)."},
+    {.key = "sandbox_allow_network",
+     .description =
+         "Request network access when Linux sandbox is enabled (optional)."},
+}};
+
+constexpr std::array<FieldMeta, 3> kWriteStdinFields{{
+    {.key = "session_id",
+     .description = "Running process session ID returned by exec_command.",
+     .required = true},
+    {.key = "chars",
+     .description =
+         "Characters to write to stdin (default: empty to poll output)."},
+    {.key = "yield_time_ms",
+     .description =
+         "Maximum milliseconds to wait for output or exit (default: 5000).",
+     .minimum = 0,
+     .has_minimum = true},
+}};
+
+constexpr std::array<FieldMeta, 4> kManageProcessFields{{
+    {.key = "action",
+     .description = "Action to perform: 'list', 'kill', or 'resize'.",
+     .required = true},
+    {.key = "session_id",
+     .description = "Target session ID (required for 'kill' and 'resize')."},
+    {.key = "cols",
+     .description = "PTY width in columns (required for 'resize').",
+     .minimum = 1,
+     .has_minimum = true},
+    {.key = "rows",
+     .description = "PTY height in rows (required for 'resize').",
+     .minimum = 1,
+     .has_minimum = true},
+}};
+
+constexpr std::array<FieldMeta, 1> kApplyPatchFields{{
+    {.key = "patch",
+     .description = "Multi-file patch text delimited by '*** Begin Patch' and "
+                    "'*** End Patch'.",
+     .required = true},
+}};
+
+constexpr std::array<FieldMeta, 2> kRepoOutlineFields{{
+    {.key = "path",
+     .description = "Directory or file to outline (default: workspace root)."},
+    {.key = "max_files",
+     .description = "Maximum source files to index (default: 100).",
+     .minimum = 1,
+     .has_minimum = true},
+}};
+
+constexpr std::array<FieldMeta, 2> kReadSymbolFields{{
+    {.key = "path",
+     .description = "Source file containing the symbol.",
+     .required = true},
+    {.key = "symbol",
+     .description = "Symbol name or qualified name to read.",
+     .required = true},
+}};
+
 template <typename W>
 constexpr auto FieldTableFor() {
   if constexpr (std::same_as<W, ReadWire>) {
@@ -265,6 +374,18 @@ constexpr auto FieldTableFor() {
     return kSessionSearchFields;
   } else if constexpr (std::same_as<W, ToolSearchWire>) {
     return kToolSearchFields;
+  } else if constexpr (std::same_as<W, ExecCommandWire>) {
+    return kExecCommandFields;
+  } else if constexpr (std::same_as<W, WriteStdinWire>) {
+    return kWriteStdinFields;
+  } else if constexpr (std::same_as<W, ManageProcessWire>) {
+    return kManageProcessFields;
+  } else if constexpr (std::same_as<W, ApplyPatchWire>) {
+    return kApplyPatchFields;
+  } else if constexpr (std::same_as<W, RepoOutlineWire>) {
+    return kRepoOutlineFields;
+  } else if constexpr (std::same_as<W, ReadSymbolWire>) {
+    return kReadSymbolFields;
   } else {
     static_assert(sizeof(W) == 0, "no schema field table for this wire struct");
   }
@@ -515,6 +636,12 @@ static_assert(FieldTableLockedToStruct<FindWire>());
 static_assert(FieldTableLockedToStruct<LsWire>());
 static_assert(FieldTableLockedToStruct<SessionSearchWire>());
 static_assert(FieldTableLockedToStruct<ToolSearchWire>());
+static_assert(FieldTableLockedToStruct<ExecCommandWire>());
+static_assert(FieldTableLockedToStruct<WriteStdinWire>());
+static_assert(FieldTableLockedToStruct<ManageProcessWire>());
+static_assert(FieldTableLockedToStruct<ApplyPatchWire>());
+static_assert(FieldTableLockedToStruct<RepoOutlineWire>());
+static_assert(FieldTableLockedToStruct<ReadSymbolWire>());
 
 template <typename W>
 constexpr std::size_t SchemaLength() {
@@ -562,11 +689,43 @@ constexpr const auto& kToolSearchSchemaText =
     SchemaTextFor<ToolSearchWire>::kValue;
 constexpr std::string_view kToolSearchSchema{kToolSearchSchemaText.chars.data(),
                                              kToolSearchSchemaText.length};
+constexpr const auto& kExecCommandSchemaText =
+    SchemaTextFor<ExecCommandWire>::kValue;
+constexpr std::string_view kExecCommandSchema{
+    kExecCommandSchemaText.chars.data(), kExecCommandSchemaText.length};
+constexpr const auto& kWriteStdinSchemaText =
+    SchemaTextFor<WriteStdinWire>::kValue;
+constexpr std::string_view kWriteStdinSchema{kWriteStdinSchemaText.chars.data(),
+                                             kWriteStdinSchemaText.length};
+constexpr const auto& kManageProcessSchemaText =
+    SchemaTextFor<ManageProcessWire>::kValue;
+constexpr std::string_view kManageProcessSchema{
+    kManageProcessSchemaText.chars.data(), kManageProcessSchemaText.length};
+constexpr const auto& kApplyPatchSchemaText =
+    SchemaTextFor<ApplyPatchWire>::kValue;
+constexpr std::string_view kApplyPatchSchema{kApplyPatchSchemaText.chars.data(),
+                                             kApplyPatchSchemaText.length};
+constexpr const auto& kRepoOutlineSchemaText =
+    SchemaTextFor<RepoOutlineWire>::kValue;
+constexpr std::string_view kRepoOutlineSchema{
+    kRepoOutlineSchemaText.chars.data(), kRepoOutlineSchemaText.length};
+constexpr const auto& kReadSymbolSchemaText =
+    SchemaTextFor<ReadSymbolWire>::kValue;
+constexpr std::string_view kReadSymbolSchema{kReadSymbolSchemaText.chars.data(),
+                                             kReadSymbolSchemaText.length};
 
 constexpr std::string_view kDefaultActiveTools[] = {
-    "read", "bash", "edit", "write", "grep", "find", "ls", "session_search"};
+    "read",         "bash",           "edit",
+    "write",        "grep",           "find",
+    "ls",           "session_search", "exec_command",
+    "write_stdin",  "manage_process", "apply_patch",
+    "repo_outline", "read_symbol"};
 constexpr std::string_view kBuiltinToolNames[] = {
-    "read", "bash", "edit", "write", "grep", "find", "ls", "session_search"};
+    "read",         "bash",           "edit",
+    "write",        "grep",           "find",
+    "ls",           "session_search", "exec_command",
+    "write_stdin",  "manage_process", "apply_patch",
+    "repo_outline", "read_symbol"};
 
 constexpr ToolSpec kToolSpecs[] = {
     ToolSpec{
@@ -655,6 +814,68 @@ constexpr ToolSpec kToolSpecs[] = {
             "Returns ranked snippets with session_id, title, record kind, and "
             "timestamp.",
         .parameters_schema = kSessionSearchSchema,
+    },
+    ToolSpec{
+        .name = "exec_command",
+        .kind = ToolKind::kExecCommand,
+        .read_only = false,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Execute a shell command in an interactive PTY or pipe session "
+            "under Linux Landlock sandbox policy. Waits up to yield_time_ms "
+            "and either returns the exit result or backgrounds the live "
+            "session.",
+        .parameters_schema = kExecCommandSchema,
+    },
+    ToolSpec{
+        .name = "write_stdin",
+        .kind = ToolKind::kWriteStdin,
+        .read_only = false,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Send characters to a running exec_command PTY/pipe session (or "
+            "pass empty chars to poll incremental output) and wait up to "
+            "yield_time_ms.",
+        .parameters_schema = kWriteStdinSchema,
+    },
+    ToolSpec{
+        .name = "manage_process",
+        .kind = ToolKind::kManageProcess,
+        .read_only = false,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "List, kill, or resize managed background PTY/pipe sessions.",
+        .parameters_schema = kManageProcessSchema,
+    },
+    ToolSpec{
+        .name = "apply_patch",
+        .kind = ToolKind::kApplyPatch,
+        .read_only = false,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Atomically apply a multi-file '*** Begin Patch' ... "
+            "'*** End Patch' specification (Add/Update/Move/Delete File).",
+        .parameters_schema = kApplyPatchSchema,
+    },
+    ToolSpec{
+        .name = "repo_outline",
+        .kind = ToolKind::kRepoOutline,
+        .read_only = true,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Extract a compact AST/declaration symbol outline across files in "
+            "a directory or single source file using tree-sitter.",
+        .parameters_schema = kRepoOutlineSchema,
+    },
+    ToolSpec{
+        .name = "read_symbol",
+        .kind = ToolKind::kReadSymbol,
+        .read_only = true,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Read the exact numbered source lines of a named class, struct, "
+            "function, or method definition without loading the whole file.",
+        .parameters_schema = kReadSymbolSchema,
     },
     ToolSpec{
         .name = "tool_search",
@@ -976,6 +1197,139 @@ pike::Result<ToolSearchArgs> ValidateToolSearch(const ToolCallRequest& call) {
   };
 }
 
+pike::Result<ExecCommandArgs> ValidateExecCommand(const ToolCallRequest& call) {
+  PIKE_ASSIGN_OR_RETURN(
+      auto wire, (ParseArguments<ExecCommandWire>(call.name, call.arguments)));
+  if (!wire.cmd.has_value()) {
+    return std::unexpected(MissingRequired(call.name, "cmd"));
+  }
+  if (wire.cmd->empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "exec_command: cmd must be a non-empty string");
+  }
+  return ExecCommandArgs{
+      .cmd = std::move(*wire.cmd),
+      .workdir = std::move(wire.workdir),
+      .yield_time_ms = wire.yield_time_ms.value_or(10000),
+      .tty = wire.tty.value_or(true),
+      .sandbox_allow_network = wire.sandbox_allow_network,
+  };
+}
+
+pike::Result<WriteStdinArgs> ValidateWriteStdin(const ToolCallRequest& call) {
+  PIKE_ASSIGN_OR_RETURN(
+      auto wire, (ParseArguments<WriteStdinWire>(call.name, call.arguments)));
+  if (!wire.session_id.has_value()) {
+    return std::unexpected(MissingRequired(call.name, "session_id"));
+  }
+  if (wire.session_id->empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "write_stdin: session_id must be a non-empty string");
+  }
+  return WriteStdinArgs{
+      .session_id = std::move(*wire.session_id),
+      .chars = wire.chars.value_or(""),
+      .yield_time_ms = wire.yield_time_ms.value_or(5000),
+  };
+}
+
+pike::Result<ManageProcessArgs> ValidateManageProcess(
+    const ToolCallRequest& call) {
+  PIKE_ASSIGN_OR_RETURN(auto wire, (ParseArguments<ManageProcessWire>(
+                                       call.name, call.arguments)));
+  if (!wire.action.has_value()) {
+    return std::unexpected(MissingRequired(call.name, "action"));
+  }
+  ManageProcessAction act = ManageProcessAction::kList;
+  if (*wire.action == "list") {
+    act = ManageProcessAction::kList;
+  } else if (*wire.action == "kill") {
+    act = ManageProcessAction::kKill;
+  } else if (*wire.action == "resize") {
+    act = ManageProcessAction::kResize;
+  } else {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "manage_process: action must be 'list', 'kill', or 'resize'");
+  }
+  if ((act == ManageProcessAction::kKill ||
+       act == ManageProcessAction::kResize) &&
+      (!wire.session_id.has_value() || wire.session_id->empty())) {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "manage_process: session_id is required for 'kill' and 'resize'");
+  }
+  if (act == ManageProcessAction::kResize) {
+    if (!wire.cols.has_value() || !wire.rows.has_value() || *wire.cols == 0 ||
+        *wire.rows == 0 || *wire.cols > 65535 || *wire.rows > 65535) {
+      return pike::Fail(
+          pike::ErrorCode::kToolValidationFailed,
+          "manage_process: positive cols and rows (<= 65535) are required for "
+          "'resize'");
+    }
+  }
+  return ManageProcessArgs{
+      .action = act,
+      .session_id = std::move(wire.session_id),
+      .cols = wire.cols.has_value()
+                  ? std::optional<std::uint16_t>{static_cast<std::uint16_t>(
+                        *wire.cols)}
+                  : std::nullopt,
+      .rows = wire.rows.has_value()
+                  ? std::optional<std::uint16_t>{static_cast<std::uint16_t>(
+                        *wire.rows)}
+                  : std::nullopt,
+  };
+}
+
+pike::Result<ApplyPatchArgs> ValidateApplyPatch(const ToolCallRequest& call) {
+  PIKE_ASSIGN_OR_RETURN(
+      auto wire, (ParseArguments<ApplyPatchWire>(call.name, call.arguments)));
+  if (!wire.patch.has_value()) {
+    return std::unexpected(MissingRequired(call.name, "patch"));
+  }
+  if (wire.patch->empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "apply_patch: patch must be a non-empty string");
+  }
+  return ApplyPatchArgs{.patch = std::move(*wire.patch)};
+}
+
+pike::Result<RepoOutlineArgs> ValidateRepoOutline(const ToolCallRequest& call) {
+  const std::string_view raw = call.arguments.empty()
+                                   ? std::string_view{"{}"}
+                                   : std::string_view{call.arguments};
+  PIKE_ASSIGN_OR_RETURN(auto wire,
+                        (ParseArguments<RepoOutlineWire>(call.name, raw)));
+  if (wire.max_files.has_value() && *wire.max_files == 0) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "repo_outline: max_files must be >= 1");
+  }
+  return RepoOutlineArgs{
+      .path = std::move(wire.path),
+      .max_files = std::min<std::uint64_t>(wire.max_files.value_or(100), 1000),
+  };
+}
+
+pike::Result<ReadSymbolArgs> ValidateReadSymbol(const ToolCallRequest& call) {
+  PIKE_ASSIGN_OR_RETURN(
+      auto wire, (ParseArguments<ReadSymbolWire>(call.name, call.arguments)));
+  if (!wire.path.has_value()) {
+    return std::unexpected(MissingRequired(call.name, "path"));
+  }
+  if (!wire.symbol.has_value()) {
+    return std::unexpected(MissingRequired(call.name, "symbol"));
+  }
+  if (wire.path->empty() || wire.symbol->empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "read_symbol: path and symbol must be non-empty strings");
+  }
+  return ReadSymbolArgs{
+      .path = std::move(*wire.path),
+      .symbol = std::move(*wire.symbol),
+  };
+}
+
 }  // namespace
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept { return kToolSpecs; }
@@ -1100,6 +1454,31 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     }
     case ToolKind::kToolSearch: {
       PIKE_ASSIGN_OR_RETURN(ToolSearchArgs args, ValidateToolSearch(call));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kExecCommand: {
+      PIKE_ASSIGN_OR_RETURN(ExecCommandArgs args, ValidateExecCommand(call));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kWriteStdin: {
+      PIKE_ASSIGN_OR_RETURN(WriteStdinArgs args, ValidateWriteStdin(call));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kManageProcess: {
+      PIKE_ASSIGN_OR_RETURN(ManageProcessArgs args,
+                            ValidateManageProcess(call));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kApplyPatch: {
+      PIKE_ASSIGN_OR_RETURN(ApplyPatchArgs args, ValidateApplyPatch(call));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kRepoOutline: {
+      PIKE_ASSIGN_OR_RETURN(RepoOutlineArgs args, ValidateRepoOutline(call));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kReadSymbol: {
+      PIKE_ASSIGN_OR_RETURN(ReadSymbolArgs args, ValidateReadSymbol(call));
       return ValidatedArgs{std::move(args)};
     }
   }

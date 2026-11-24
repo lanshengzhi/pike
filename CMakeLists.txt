@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.25)
 
 # Module Topology (enforced by cmake/ArchitectureBoundary.cmake & scripts/check_architecture_rules.py):
-#   pike_support (reactor, Task, CancelToken, OffloadPool, Result, Proc/Curl/Http, images) [PRIVATE: libcurl]
-#     ├── pike_config (XDG AgentPaths, config.json, trust, skills, prompts, context)       [PRIVATE: glaze]
-#     └── pike_ai     (SSE parser, provider adapters, catalog, MockAdapter)                [PRIVATE: glaze]
-#           └── pike_tools   (ToolPipeline, built-ins, tool_search, MCP)                   [PRIVATE: glaze]
-#                 └── pike_session (records, history, compiler, persistence, coordinator, ReadModel) [PRIVATE: glaze, pike_sqlite3]
+#   pike_support (reactor, Task, CancelToken, OffloadPool, Result, Proc/Curl/Http, sandbox, snapshots) [PRIVATE: libcurl, util]
+#     ├── pike_config     (XDG AgentPaths, config.json, trust, skills, prompts, context)  [PRIVATE: glaze]
+#     ├── pike_ai         (SSE parser, provider adapters, catalog, MockAdapter)           [PRIVATE: glaze]
+#     └── pike_code_intel (SymbolIndex, PatchApplier, LspDiagnosticsBridge)               [PRIVATE: pike_treesitter, glaze]
+#           └── pike_tools   (ToolPipeline, built-ins, PTY sessions, spillover, MCP)      [PRIVATE: glaze]
+#                 └── pike_session (records, history, compiler, PolicyGate, persistence, coordinator, ReadModel) [PRIVATE: glaze, pike_sqlite3]
 #                       └── pike_frontend_runtime (RAII composition root)
 #                             ├── pike_frontend_cli (CLI grammar, print/json/rpc, mcp)     [PRIVATE: glaze]
 #                             └── pike_frontend_tui (differential TUI, themes, keys)       [PRIVATE: glaze, md4c, utf8proc]
@@ -53,6 +54,22 @@ target_compile_definitions(pike_sqlite3
 )
 target_compile_options(pike_sqlite3 PRIVATE -w)
 
+add_library(pike_treesitter STATIC
+  "${tree_sitter_SOURCE_DIR}/lib/src/lib.c"
+  "${tree_sitter_cpp_SOURCE_DIR}/src/parser.c"
+  "${tree_sitter_cpp_SOURCE_DIR}/src/scanner.c"
+)
+set_target_properties(pike_treesitter PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(pike_treesitter
+  SYSTEM PUBLIC "${tree_sitter_SOURCE_DIR}/lib/include"
+  PRIVATE
+    "${tree_sitter_SOURCE_DIR}/lib/src"
+    "${tree_sitter_cpp_SOURCE_DIR}/src"
+)
+target_compile_options(pike_treesitter PRIVATE -w)
+
+find_library(PIKE_UTIL_LIBRARY util REQUIRED)
+
 # ---- Headless Core ----
 
 file(GLOB PIKE_SUPPORT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/support/*.cpp")
@@ -60,7 +77,7 @@ add_library(pike_support STATIC ${PIKE_SUPPORT_SOURCES})
 target_include_directories(pike_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pike_support
   PUBLIC absl::inlined_vector pike_compile_options
-  PRIVATE CURL::libcurl
+  PRIVATE CURL::libcurl ${PIKE_UTIL_LIBRARY}
 )
 
 file(GLOB PIKE_CONFIG_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/config/*.cpp")
@@ -78,11 +95,19 @@ target_link_libraries(pike_ai
   PRIVATE glaze::glaze
 )
 
+file(GLOB PIKE_CODE_INTEL_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/code_intel/*.cpp")
+add_library(pike_code_intel STATIC ${PIKE_CODE_INTEL_SOURCES})
+target_include_directories(pike_code_intel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/code_intel)
+target_link_libraries(pike_code_intel
+  PUBLIC pike_support pike_compile_options
+  PRIVATE pike_treesitter glaze::glaze
+)
+
 file(GLOB PIKE_TOOLS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/*.cpp")
 add_library(pike_tools STATIC ${PIKE_TOOLS_SOURCES})
 target_include_directories(pike_tools PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)
 target_link_libraries(pike_tools
-  PUBLIC pike_ai pike_config pike_support pike_compile_options
+  PUBLIC pike_ai pike_config pike_code_intel pike_support pike_compile_options
   PRIVATE glaze::glaze
 )
 
@@ -144,16 +169,17 @@ target_include_directories(pike_tests
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ai
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/code_intel
     ${CMAKE_CURRENT_SOURCE_DIR}/src/session
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tools
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/cli
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tui
 )
-find_library(PIKE_UTIL_LIBRARY util REQUIRED)
 target_link_libraries(pike_tests
   PRIVATE
     pike_support
     pike_config
+    pike_code_intel
     pike_frontend_cli
     pike_frontend_tui
     pike_ai

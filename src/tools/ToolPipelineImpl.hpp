@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BuiltinFileTools.hpp"
+#include "PtySessionManager.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
@@ -71,7 +72,16 @@ struct ToolPipeline::Impl {
   [[nodiscard]] pike::AsyncOp StartBashCall(const detail::ValidatedCall& call,
                                             const BashSessionEnv& bash_env,
                                             SingleToolCallback on_complete);
+  [[nodiscard]] pike::AsyncOp StartExecCommandCall(
+      const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
+      SingleToolCallback on_complete);
+  [[nodiscard]] pike::AsyncOp StartWriteStdinCall(
+      const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
+      SingleToolCallback on_complete);
+  [[nodiscard]] pike::AsyncOp StartMutatingFileCall(
+      const detail::ValidatedCall& call, SingleToolCallback on_complete);
   [[nodiscard]] pike::AsyncOp StartSearchCall(const detail::ValidatedCall& call,
+                                              const BashSessionEnv& bash_env,
                                               SingleToolCallback on_complete);
   void Notify(const ToolCallRequest& request,
               ToolPipeline::ExecutionPhase phase);
@@ -79,6 +89,7 @@ struct ToolPipeline::Impl {
   pike::EventLoop& loop;
   Config config;
   pike::ProcDriver procs;
+  PtySessionManager pty_sessions;
   std::optional<pike::Error> config_error;
   ToolSelectionOptions selection{};
   std::vector<std::string> active_tools{};
