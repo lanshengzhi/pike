@@ -1586,13 +1586,14 @@ void OverlayController::StartSessionDeleteConfirmation(
   }
   const pike::session::SessionSummary& summary =
       session_.summaries[row.summary_index];
-  if (!summary.path.ends_with(".jsonl")) return;
+  if (summary.path.empty() && summary.session_id.empty()) return;
   if (IsActiveSession(summary, base.session_file, base.session_id)) {
     host.OnStatusMessage("cannot delete active session");
     host.OnRequestRender();
     return;
   }
-  session_.pending_delete_path = summary.path;
+  session_.pending_delete_path =
+      !summary.path.empty() ? summary.path : summary.session_id;
   host.OnStatusMessage("press Ctrl+D again to delete session");
   host.OnRequestRender();
 }

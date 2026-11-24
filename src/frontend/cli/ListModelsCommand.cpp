@@ -43,9 +43,8 @@ int RunListModels(std::optional<std::string_view> search_pattern,
 
   std::vector<pike::ai::ModelInfo> models = std::move(*discovered);
   if (models.empty()) {
-    std::fputs(
-        "No models available. Check your local model gateway configuration.\n",
-        stdout);
+    std::fputs("No models available. Check your provider configuration.\n",
+               stdout);
     return 0;
   }
 
@@ -71,7 +70,7 @@ int RunListModels(std::optional<std::string_view> search_pattern,
   rows.reserve(models.size());
   for (const pike::ai::ModelInfo& m : models) {
     rows.push_back(ModelRow{
-        .provider = m.provider.empty() ? std::string{"gateway"} : m.provider,
+        .provider = m.provider.empty() ? std::string{"custom"} : m.provider,
         .model = m.id,
         .context = pike::ai::FormatTokenCount(m.context_window),
         .max_out = pike::ai::FormatTokenCount(m.max_output_tokens),

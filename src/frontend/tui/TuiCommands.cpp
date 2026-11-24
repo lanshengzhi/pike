@@ -789,15 +789,10 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
   }
   if (command == "/export") {
     ClearEditor();
-    const ThemeExportColors& export_colors = theme_.ExportHtmlColors();
     auto res = runtime_.Session().Submit(
         pike::session::SessionCommand{pike::session::ExportSession{
             .output_path = argument,
-            .theme_colors =
-                pike::session::HtmlExportColors{
-                    .page_bg = export_colors.page_bg,
-                    .card_bg = export_colors.card_bg,
-                    .info_bg = export_colors.info_bg},
+            .format = pike::session::SessionExportFormat::kJsonl,
         }});
     if (!res.has_value()) {
       status_message_ = ResultMessage(res.error());

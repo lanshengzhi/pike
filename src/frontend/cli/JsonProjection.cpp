@@ -154,11 +154,11 @@ wire::AssistantMessageWire MakeAssistantMessageWire(
   for (const pike::session::ToolCallRecord& tc : rec.tool_calls) {
     msg.content.emplace_back(MakeToolCallBlockWire(tc));
   }
-  msg.api = rec.api.empty() ? std::string{"openai-completions"} : rec.api;
+  msg.api = "pike-native";
   msg.provider =
       !rec.provider.empty()
           ? rec.provider
-          : (!base.provider.empty() ? base.provider : std::string{"gateway"});
+          : (!base.provider.empty() ? base.provider : std::string{"anthropic"});
   msg.model = !rec.model.empty() ? rec.model : base.model;
   if (!rec.thinking_level.empty()) {
     msg.thinkingLevel = rec.thinking_level;
@@ -237,23 +237,6 @@ wire::CompactionSummaryMessageWire MakeCompactionSummaryMessageWire(
   };
 }
 
-wire::CustomMessageWire MakeCustomMessageWire(
-    const pike::session::CustomMessageRecord& rec) {
-  wire::CustomMessageWire msg;
-  msg.customType = rec.custom_type;
-  if (rec.content_is_array && !rec.content_blocks.empty()) {
-    msg.content = MakeContentBlocksWire(rec.content_blocks);
-  } else {
-    msg.content = rec.content_text;
-  }
-  msg.display = rec.display;
-  if (!rec.details_json.empty()) {
-    msg.details = NormalizeDynamicJsonOrObject(rec.details_json);
-  }
-  msg.timestamp = NowEpochMs();
-  return msg;
-}
-
 bool IsAgentMessageRecord(const pike::session::ConversationRecord& record) {
   return std::visit(
       [](const auto& rec) -> bool {
@@ -264,19 +247,18 @@ bool IsAgentMessageRecord(const pike::session::ConversationRecord& record) {
                       std::is_same_v<T, pike::session::UserBashRecord> ||
                       std::is_same_v<T, pike::session::BranchSummaryRecord> ||
                       std::is_same_v<T,
-                                     pike::session::CompactionBoundaryRecord> ||
-                      std::is_same_v<T, pike::session::CustomMessageRecord>) {
+                                     pike::session::CompactionBoundaryRecord>) {
           return true;
         } else if constexpr (
-            std::is_same_v<T, pike::session::SystemMessageRecord> ||
+            std::is_same_v<T, pike::session::SessionGenesisRecord> ||
+            std::is_same_v<T, pike::session::RuntimeContextDeltaRecord> ||
             std::is_same_v<T, pike::session::ModelChangeRecord> ||
             std::is_same_v<T, pike::session::ThinkingLevelChangeRecord> ||
             std::is_same_v<T, pike::session::UsageRecord> ||
-            std::is_same_v<T, pike::session::ContextEditRecord> ||
             std::is_same_v<T, pike::session::LabelRecord> ||
             std::is_same_v<T, pike::session::SessionInfoRecord> ||
-            std::is_same_v<T, pike::session::CustomEntryRecord> ||
-            std::is_same_v<T, pike::session::UnknownEntryRecord>) {
+            std::is_same_v<T, pike::session::CheckpointRecord> ||
+            std::is_same_v<T, pike::session::SubagentExecutionRecord>) {
           return false;
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");
@@ -307,19 +289,16 @@ std::optional<wire::AgentMessageWire> RecordToAgentMessageWire(
         } else if constexpr (std::is_same_v<
                                  T, pike::session::CompactionBoundaryRecord>) {
           return MakeCompactionSummaryMessageWire(rec);
-        } else if constexpr (std::is_same_v<
-                                 T, pike::session::CustomMessageRecord>) {
-          return MakeCustomMessageWire(rec);
         } else if constexpr (
-            std::is_same_v<T, pike::session::SystemMessageRecord> ||
+            std::is_same_v<T, pike::session::SessionGenesisRecord> ||
+            std::is_same_v<T, pike::session::RuntimeContextDeltaRecord> ||
             std::is_same_v<T, pike::session::ModelChangeRecord> ||
             std::is_same_v<T, pike::session::ThinkingLevelChangeRecord> ||
             std::is_same_v<T, pike::session::UsageRecord> ||
-            std::is_same_v<T, pike::session::ContextEditRecord> ||
             std::is_same_v<T, pike::session::LabelRecord> ||
             std::is_same_v<T, pike::session::SessionInfoRecord> ||
-            std::is_same_v<T, pike::session::CustomEntryRecord> ||
-            std::is_same_v<T, pike::session::UnknownEntryRecord>) {
+            std::is_same_v<T, pike::session::CheckpointRecord> ||
+            std::is_same_v<T, pike::session::SubagentExecutionRecord>) {
           return std::nullopt;
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");
@@ -560,8 +539,10 @@ wire::RpcTreeDataWire BuildTreeWire(const pike::session::ReadModelBase& base) {
     const pike::session::ReadRecord& rec = base.records[i];
     if (rec.parent_id.empty() || rec.parent_id == rec.id) {
       root_indices.push_back(i);
-    } else if (const auto it = index_by_id.find(rec.parent_id);
-               it == index_by_id.end()) {
+      continue;
+    }
+    const auto it = index_by_id.find(rec.parent_id);
+    if (it == index_by_id.end()) {
       root_indices.push_back(i);
     } else {
       children_by_parent[it->second].push_back(i);
@@ -870,11 +851,6 @@ struct JsonEventProjector::Impl {
             std::get_if<pike::session::BranchSummaryRecord>(&payload.record)) {
       EmitMessageStartEnd(out, MakeBranchSummaryMessageWire(*bs));
       return;
-    }
-
-    if (const auto* cm =
-            std::get_if<pike::session::CustomMessageRecord>(&payload.record)) {
-      EmitMessageStartEnd(out, MakeCustomMessageWire(*cm));
     }
   }
 

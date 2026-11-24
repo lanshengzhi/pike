@@ -1,10 +1,10 @@
 #include <doctest/doctest.h>
 
 #include <pike/ai/MockAdapter.hpp>
-#include <pike/ai/MagpieGateway.hpp>
+#include <pike/ai/OpenAiCompatAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include "ConversationHistory.hpp"
-#include "JournalWriter.hpp"
+#include "SqliteSessionStore.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
@@ -184,13 +184,13 @@ TEST_CASE("PromptQueue: a message submitted mid-run steers the active run") {
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
   CHECK(snapshot.prompt_runs == 1);
-  REQUIRE(snapshot.records.size() == 6);
+  REQUIRE(snapshot.records.size() == 7);
   const auto* injected =
-      std::get_if<UserPromptRecord>(&snapshot.records[4].record);
+      std::get_if<UserPromptRecord>(&snapshot.records[5].record);
   REQUIRE(injected != nullptr);
   CHECK(injected->text == "also check the logs");
   const auto& final_turn =
-      std::get<pike::session::AssistantTurnRecord>(snapshot.records[5].record);
+      std::get<pike::session::AssistantTurnRecord>(snapshot.records[6].record);
   CHECK(final_turn.text == "Steered answer.");
   CHECK(final_turn.stop_reason == "stop");
 
@@ -260,9 +260,9 @@ TEST_CASE("PromptQueue: a follow-up waits until the run would settle") {
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
-  REQUIRE(snapshot.records.size() == 6);
+  REQUIRE(snapshot.records.size() == 7);
   const auto& final_turn =
-      std::get<pike::session::AssistantTurnRecord>(snapshot.records[5].record);
+      std::get<pike::session::AssistantTurnRecord>(snapshot.records[6].record);
   CHECK(final_turn.text == "Follow-up answer.");
   CHECK(final_turn.stop_reason == "stop");
 
@@ -330,16 +330,13 @@ TEST_CASE("PromptQueue: mixed steering and follow-up drain one at a time") {
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
-  REQUIRE(snapshot.records.size() == 9);
-  CHECK(
-      snapshot.records[3].record ==
-      pike::session::ConversationRecord{UserPromptRecord{.text = "steer-one"}});
-  CHECK(
-      snapshot.records[5].record ==
-      pike::session::ConversationRecord{UserPromptRecord{.text = "steer-two"}});
-  CHECK(snapshot.records[7].record ==
-        pike::session::ConversationRecord{
-            UserPromptRecord{.text = "follow-one"}});
+  REQUIRE(snapshot.records.size() == 10);
+  CHECK(std::get<UserPromptRecord>(snapshot.records[4].record).text ==
+        "steer-one");
+  CHECK(std::get<UserPromptRecord>(snapshot.records[6].record).text ==
+        "steer-two");
+  CHECK(std::get<UserPromptRecord>(snapshot.records[8].record).text ==
+        "follow-one");
 
   ReadModelBase initial{};
   const std::vector<ReadModelPatch> patches = DrainPatches(live, &initial);
@@ -488,14 +485,14 @@ TEST_CASE("PromptQueue: an interrupted run keeps its queued messages") {
 
   auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
-  auto created = pike::ai::MagpieGateway::Create(
-      loop, *transport, {.base_url = server.BaseUrl() + "/v1"});
-  REQUIRE(created.has_value());
+  pike::ai::OpenAiCompatAdapter compat_adapter{
+      *transport,
+      {.base_url = server.BaseUrl() + "/v1", .require_api_key = false}};
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
   pike::session::ConversationHistory history{"s-abort-queue"};
   SessionCoordinator coordinator{
-      loop, *created, pipeline, history, {.model = "mock-model"}};
+      loop, compat_adapter, pipeline, history, {.model = "mock-model"}};
 
   const pike::OpId steer_timer =
       loop.ScheduleTimerAfter(pike::EventLoop::Milliseconds{20}, [&] {
@@ -615,17 +612,16 @@ TEST_CASE(
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
-  REQUIRE(snapshot.records.size() == 7);
+  REQUIRE(snapshot.records.size() == 8);
   const auto& failed_turn =
-      std::get<pike::session::AssistantTurnRecord>(snapshot.records[1].record);
+      std::get<pike::session::AssistantTurnRecord>(snapshot.records[2].record);
   CHECK(failed_turn.text == "partial ");
   CHECK(failed_turn.stop_reason == "error");
   CHECK(failed_turn.error_message == "mock 500");
-  CHECK(snapshot.records[5].record ==
-        pike::session::ConversationRecord{
-            UserPromptRecord{.text = "carry this over"}});
+  CHECK(std::get<UserPromptRecord>(snapshot.records[6].record).text ==
+        "carry this over");
   const auto& delivered_turn =
-      std::get<pike::session::AssistantTurnRecord>(snapshot.records[6].record);
+      std::get<pike::session::AssistantTurnRecord>(snapshot.records[7].record);
   CHECK(delivered_turn.text == "delivered");
   CHECK(delivered_turn.stop_reason == "stop");
   CHECK(snapshot.last_outcome == pike::session::RunOutcome::kCompleted);
@@ -654,7 +650,7 @@ TEST_CASE(
   };
   MockAdapter adapter{std::move(script)};
 
-  auto journal = pike::session::JournalWriter::Open(db.path());
+  auto journal = pike::session::SqliteSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
   auto created = pike::session::ConversationHistory::Create(*journal, "queued");
   REQUIRE(created.has_value());

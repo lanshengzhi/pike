@@ -929,15 +929,9 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "TranscriptView: Compaction, BranchSummary, CustomMessage, and "
-    "TranscriptNotice render Pi-aligned cards without legacy prefixes") {
+    "TranscriptView: Compaction and BranchSummary render Pi-aligned cards "
+    "without legacy prefixes") {
   const pike::tui::Theme theme = pike::tui::Theme::Dark(/*true_color=*/true);
-  const std::string custom_bg =
-      theme.BgSgr(pike::tui::ThemeToken::kCustomMessageBg);
-  const std::string custom_lbl =
-      theme.FgSgr(pike::tui::ThemeToken::kCustomMessageLabel);
-  REQUIRE(!custom_bg.empty());
-  REQUIRE(!custom_lbl.empty());
 
   pike::session::ReadModelBase base;
   base.records = {
@@ -957,25 +951,15 @@ TEST_CASE(
               },
       },
       pike::session::ReadRecord{
-          .id = "cm1",
+          .id = "rd1",
           .record =
-              pike::session::CustomMessageRecord{
-                  .custom_type = "ext-note",
-                  .content_text = "Custom **markdown** body",
-                  .display = true,
-              },
-      },
-      pike::session::ReadRecord{
-          .id = "cm_hidden",
-          .record =
-              pike::session::CustomMessageRecord{
-                  .custom_type = "secret",
-                  .content_text = "Should not show",
-                  .display = false,
+              pike::session::RuntimeContextDeltaRecord{
+                  .kind = "resources_reload",
+                  .content = "Should not show in transcript",
               },
       },
   };
-  base.lineage = {"c1", "br1", "cm1", "cm_hidden"};
+  base.lineage = {"c1", "br1", "rd1"};
 
   pike::tui::TranscriptView view;
   pike::tui::TranscriptRenderOptions opts;
@@ -987,11 +971,8 @@ TEST_CASE(
   const std::string c_plain = pike::tui::StripAnsi(c_joined);
   CHECK(c_joined.find("compact> ") == std::string::npos);
   CHECK(c_joined.find("branch> ") == std::string::npos);
-  CHECK(c_joined.find("ext-note> ") == std::string::npos);
-  CHECK(c_plain.find("Should not show") == std::string::npos);
+  CHECK(c_plain.find("Should not show in transcript") == std::string::npos);
 
-  CHECK(c_joined.find(custom_bg) != std::string::npos);
-  CHECK(c_joined.find(custom_lbl) != std::string::npos);
   CHECK(c_plain.find("[compaction]") != std::string::npos);
   CHECK(c_plain.find("Compacted from 12,345 tokens (Ctrl+O to expand)") !=
         std::string::npos);
@@ -1000,9 +981,6 @@ TEST_CASE(
   CHECK(c_plain.find("[branch]") != std::string::npos);
   CHECK(c_plain.find("Branch summary (Ctrl+O to expand)") != std::string::npos);
   CHECK(c_plain.find("Explored branch option") == std::string::npos);
-
-  CHECK(c_plain.find("[ext-note]") != std::string::npos);
-  CHECK(c_plain.find("Custom markdown body") != std::string::npos);
 
   for (const std::string& line : collapsed) {
     if (!line.empty()) {

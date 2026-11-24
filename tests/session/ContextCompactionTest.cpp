@@ -49,6 +49,7 @@ using pike::ai::ModelMessage;
 using pike::ai::StreamFinished;
 using pike::ai::TextDelta;
 using pike::session::AssistantTurnRecord;
+using pike::session::CheckpointRecord;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::CompactionConfig;
 using pike::session::CompactionPlan;
@@ -57,7 +58,6 @@ using pike::session::ContextCompaction;
 using pike::session::ContextCompiler;
 using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
-using pike::session::CustomEntryRecord;
 using pike::session::ModelChangeRecord;
 using pike::session::ToolCallRecord;
 using pike::session::ToolExecutionRecord;
@@ -337,8 +337,7 @@ TEST_CASE(
                                              .kept_record_count = 0});
     Append(history, AssistantTurnRecord{.stop_reason = "aborted",
                                         .error_message = "Cancelled"});
-    Append(history, CustomEntryRecord{.custom_type = "extension-state",
-                                      .data_json = "{}"});
+    Append(history, CheckpointRecord{.git_tree_sha = "abc123", .label = "cp1"});
 
     MockAdapter adapter{MockScript{}};
     const auto normal = CompactNow(compaction, history, adapter);
@@ -371,7 +370,7 @@ TEST_CASE(
                                     .first_kept_record_id = kept_prior_1,
                                     .kept_record_count = 2});
     const std::string meta_after = Append(
-        history, ModelChangeRecord{.provider = "magpie", .model_id = "m2"});
+        history, ModelChangeRecord{.provider = "anthropic", .model_id = "m2"});
     const std::string next_prompt =
         Append(history, UserPromptRecord{.text = "next prompt"});
     Append(history, AssistantTurnRecord{.text = "next answer"});

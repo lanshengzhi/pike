@@ -65,6 +65,8 @@ struct ModelMessage {
   // non-empty and containing any ImageBlock, gateways encode structured
   // multimodal content arrays rather than a plain string.
   std::vector<ContentBlock> content_blocks{};
+
+  bool operator==(const ModelMessage&) const = default;
 };
 
 }  // namespace pike::ai

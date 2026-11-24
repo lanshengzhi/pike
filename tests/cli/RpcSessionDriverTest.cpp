@@ -212,7 +212,10 @@ TEST_CASE(
   base.records.push_back(pike::session::ReadRecord{
       .id = "r1",
       .parent_id = "",
-      .record = pike::session::SystemMessageRecord{.content = "sys"},
+      .record =
+          pike::session::SessionGenesisRecord{
+              .frozen_system_prompt = "sys",
+          },
   });
   base.records.push_back(pike::session::ReadRecord{
       .id = "r2",
@@ -1202,15 +1205,15 @@ TEST_CASE(
     CHECK(r1_node["children"].get_array()[0]["entry"]["id"].get_string() ==
           "r3");
     CHECK(!r1_node["children"].get_array()[0].get_object().contains("label"));
-    CHECK(!r1_node["children"]
-               .get_array()[0]["entry"]["message"]
-               .get_object()
-               .contains("thinkingLevel"));
+    const auto& r3_payload =
+        r1_node["children"].get_array()[0]["entry"]["payload"].get_object();
+    CHECK((!r3_payload.contains("thinking_level") ||
+           r3_payload.at("thinking_level").get_string().empty()));
     const auto& r2_node = r1_node["children"].get_array()[1];
     CHECK(r2_node["entry"]["id"].get_string() == "r2");
     CHECK(r2_node["label"].get_string() == "checkpoint");
     CHECK(r2_node["labelTimestamp"].get_string() == "2026-03-01T10:00:07.000Z");
-    CHECK(r2_node["entry"]["message"]["thinkingLevel"].get_string() == "high");
+    CHECK(r2_node["entry"]["payload"]["thinking_level"].get_string() == "high");
     CHECK(roots->get_array()[1]["entry"]["id"].get_string() == "orphan");
   }
 

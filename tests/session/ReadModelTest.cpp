@@ -1667,9 +1667,10 @@ TEST_CASE(
       pike::session::SerializeReadRecordJson(applied->records[0]);
   glz::generic doc{};
   REQUIRE(!glz::read_json(doc, encoded));
-  CHECK(doc["type"].get_string() == "message");
+  CHECK(doc["type"].get_string() == "record");
+  CHECK(doc["kind"].get_string() == "user");
   CHECK(doc["id"].get_string() == "r1");
-  CHECK(doc["parentId"].is_null());
+  CHECK(doc["parent_id"].get_string().empty());
   CHECK(doc["timestamp"].get_string() == "2026-03-01T10:00:01.000Z");
 
   const std::string fallback_encoded =
@@ -1681,5 +1682,5 @@ TEST_CASE(
   glz::generic fallback_doc{};
   REQUIRE(!glz::read_json(fallback_doc, fallback_encoded));
   CHECK(fallback_doc["timestamp"].get_string() == "1970-01-01T00:00:00.000Z");
-  CHECK(fallback_doc["parentId"].get_string() == "r1");
+  CHECK(fallback_doc["parent_id"].get_string() == "r1");
 }

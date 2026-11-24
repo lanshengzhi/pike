@@ -173,6 +173,9 @@ std::string DefaultToolSnippet(std::string_view name) {
   if (name == "ls") {
     return "List directory contents";
   }
+  if (name == "session_search") {
+    return "Search past coding sessions via FTS5 full-text search";
+  }
   if (name == "tool_search") {
     return "Search deferred tools and activate matching tools";
   }
@@ -326,7 +329,8 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
     const BuildSystemPromptOptions& options) {
   std::vector<std::string> selected_tools = options.selected_tools;
   if (selected_tools.empty()) {
-    selected_tools = {"read", "bash", "edit", "write"};
+    selected_tools = {"read", "bash", "edit", "write",
+                      "grep", "find", "ls",   "session_search"};
   }
 
   std::vector<SystemPromptSection> sections;

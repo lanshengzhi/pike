@@ -937,17 +937,22 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ToolPipeline schema: default active tools match pi and no legacy names") {
+    "ToolPipeline schema: default active tools include all 8 built-ins and "
+    "session_search + ExecuteBatch coroutine") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
 
   const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 4);
+  REQUIRE(schemas.size() == 8);
   CHECK(schemas[0].name == "read");
   CHECK(schemas[1].name == "bash");
   CHECK(schemas[2].name == "edit");
   CHECK(schemas[3].name == "write");
+  CHECK(schemas[4].name == "grep");
+  CHECK(schemas[5].name == "find");
+  CHECK(schemas[6].name == "ls");
+  CHECK(schemas[7].name == "session_search");
 
   CHECK(schemas[0].parameters_json.find("\"offset\"") != std::string::npos);
   CHECK(schemas[0].parameters_json.find("\"limit\"") != std::string::npos);
@@ -958,10 +963,14 @@ TEST_CASE(
   CHECK(schemas[2].parameters_json.find("\"oldText\"") != std::string::npos);
   CHECK(schemas[2].parameters_json.find("\"newText\"") != std::string::npos);
   CHECK(schemas[2].parameters_json.find("old_text") == std::string::npos);
+  CHECK(schemas[7].parameters_json.find("\"query\"") != std::string::npos);
+  CHECK(schemas[7].parameters_json.find("\"all_workspaces\"") !=
+        std::string::npos);
 
   CHECK(pipeline.HasTool("grep"));
   CHECK(pipeline.HasTool("find"));
   CHECK(pipeline.HasTool("ls"));
+  CHECK(pipeline.HasTool("session_search"));
   CHECK(pipeline.HasTool("tool_search"));
 
   CHECK(!pipeline.HasTool("read_file"));
@@ -973,6 +982,27 @@ TEST_CASE(
   CHECK(legacy.success == false);
   CHECK(legacy.error.code == pike::ErrorCode::kToolValidationFailed);
   CHECK(legacy.error.message.find("unknown tool") != std::string::npos);
+
+  // Verify session_search hook & ExecuteBatch coroutine.
+  pipeline.SetSessionSearchHandler([](const pike::tools::SessionSearchQuery& q)
+                                       -> pike::Result<std::string> {
+    return "hits for " + q.query + (q.all_workspaces ? " (all)" : " (ws)") +
+           " limit=" + std::to_string(q.limit);
+  });
+  std::vector<ToolOutcome> coro_outcomes;
+  const std::vector<ToolCallRequest> coro_calls{ToolCallRequest{
+      .id = "ss1",
+      .name = "session_search",
+      .arguments = R"({"query":"sqlite wal","all_workspaces":true,"limit":5})",
+  }};
+  auto op = pike::StartTask(loop, [&]() -> pike::Task<void> {
+    coro_outcomes = co_await pipeline.ExecuteBatch(coro_calls);
+  }());
+  REQUIRE(loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{2})
+              .has_value());
+  REQUIRE(coro_outcomes.size() == 1);
+  CHECK(coro_outcomes[0].success);
+  CHECK(coro_outcomes[0].content == "hits for sqlite wal (all) limit=5");
 }
 
 TEST_CASE(
@@ -1367,7 +1397,7 @@ TEST_CASE(
   CHECK(!pipeline.HasTool("mcp__fake__missing"));
 
   const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 5);  // four default built-ins + one dynamic tool.
+  REQUIRE(schemas.size() == 9);  // eight default built-ins + one dynamic tool.
   CHECK(schemas.back().name == "mcp__fake__echo");
   CHECK(schemas.back().description == "Echo text through an MCP server.");
   CHECK(schemas.back().parameters_json.find("\"text\"") != std::string::npos);

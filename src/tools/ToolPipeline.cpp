@@ -591,6 +591,7 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
       return pike::Ok();
     }
     case detail::ToolKind::kBash:
+    case detail::ToolKind::kSessionSearch:
     case detail::ToolKind::kToolSearch:
       return pike::Ok();
   }
@@ -675,6 +676,20 @@ ToolOutcome ToolPipeline::Impl::ExecuteLocalSync(
     case detail::ToolKind::kLs: {
       auto res = detail::ExecuteLs(call.resolved_path,
                                    std::get<detail::LsParams>(call.args).limit);
+      return res.has_value()
+                 ? detail::OkOutcome(call.request, std::move(*res))
+                 : detail::FailOutcome(call.request, std::move(res.error()));
+    }
+    case detail::ToolKind::kSessionSearch: {
+      const auto& args = std::get<detail::SessionSearchArgs>(call.args);
+      if (!config.session_search_handler) {
+        return detail::OkOutcome(call.request, "No session store configured.");
+      }
+      auto res = config.session_search_handler(SessionSearchQuery{
+          .query = args.query,
+          .all_workspaces = args.all_workspaces,
+          .limit = static_cast<std::size_t>(args.limit),
+      });
       return res.has_value()
                  ? detail::OkOutcome(call.request, std::move(*res))
                  : detail::FailOutcome(call.request, std::move(res.error()));
@@ -968,6 +983,10 @@ void ToolPipeline::SetToolsActivatedObserver(ToolsActivatedObserver observer) {
   impl_->config.tools_activated_observer = std::move(observer);
 }
 
+void ToolPipeline::SetSessionSearchHandler(SessionSearchHandler handler) {
+  impl_->config.session_search_handler = std::move(handler);
+}
+
 bool ToolPipeline::Cancel(pike::OpId batch_op) {
   const auto it = impl_->active_batches.find(batch_op);
   if (it == impl_->active_batches.end()) {
@@ -1158,6 +1177,129 @@ bool ToolPipeline::HasTool(std::string_view name) const {
 pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
                                     BatchCallback on_complete) {
   return StartBatch(calls, ToolBatchContext{}, std::move(on_complete));
+}
+
+namespace {
+
+class ExecuteBatchAwaiter {
+ public:
+  ExecuteBatchAwaiter(ToolPipeline& pipeline,
+                      std::vector<ToolCallRequest> calls,
+                      ToolBatchContext context, pike::CancelToken token)
+      : pipeline_(pipeline),
+        calls_(std::move(calls)),
+        context_(std::move(context)),
+        token_(std::move(token)) {}
+
+  ExecuteBatchAwaiter(const ExecuteBatchAwaiter&) = delete;
+  ExecuteBatchAwaiter& operator=(const ExecuteBatchAwaiter&) = delete;
+  ExecuteBatchAwaiter(ExecuteBatchAwaiter&&) = delete;
+  ExecuteBatchAwaiter& operator=(ExecuteBatchAwaiter&&) = delete;
+
+  ~ExecuteBatchAwaiter() {
+    cancel_reg_.Reset();
+    if (state_ != nullptr && !state_->completed) {
+      state_->detached = true;
+      if (state_->op != 0) {
+        (void)pipeline_.Cancel(state_->op);
+      }
+    }
+  }
+
+  [[nodiscard]] bool await_ready() noexcept {
+    if (calls_.empty()) {
+      return true;
+    }
+    if (token_.IsCancelled()) {
+      immediate_.reserve(calls_.size());
+      for (const ToolCallRequest& req : calls_) {
+        immediate_.push_back(detail::FailOutcome(
+            req,
+            pike::MakeError(pike::ErrorCode::kCancelled, "Operation aborted")));
+      }
+      return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool await_suspend(std::coroutine_handle<> awaiting) {
+    auto state = std::make_shared<SharedState>();
+    state->awaiting = awaiting;
+    state->suspending = true;
+    state_ = state;
+
+    const pike::OpId op = pipeline_.StartBatch(
+        calls_, std::move(context_),
+        [state](std::vector<ToolOutcome> outcomes) {
+          if (state->completed) {
+            return;
+          }
+          state->completed = true;
+          state->outcomes = std::move(outcomes);
+          if (!state->suspending && !state->detached && state->awaiting) {
+            const auto handle = state->awaiting;
+            state->awaiting = {};
+            handle.resume();
+          }
+        });
+
+    state->suspending = false;
+    if (state->completed) {
+      return false;
+    }
+
+    state->op = op;
+    ToolPipeline* pipe_ptr = &pipeline_;
+    cancel_reg_ = token_.OnCancel([pipe_ptr, state]() {
+      if (state->completed || state->detached) {
+        return;
+      }
+      if (state->op != 0) {
+        (void)pipe_ptr->Cancel(state->op);
+      }
+    });
+    if (state->completed) {
+      cancel_reg_.Reset();
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] std::vector<ToolOutcome> await_resume() {
+    cancel_reg_.Reset();
+    if (state_ != nullptr) {
+      return std::move(state_->outcomes);
+    }
+    return std::move(immediate_);
+  }
+
+ private:
+  struct SharedState {
+    std::coroutine_handle<> awaiting{};
+    std::vector<ToolOutcome> outcomes{};
+    pike::OpId op{0};
+    bool suspending{false};
+    bool completed{false};
+    bool detached{false};
+  };
+
+  ToolPipeline& pipeline_;
+  std::vector<ToolCallRequest> calls_;
+  ToolBatchContext context_;
+  pike::CancelToken token_;
+  pike::CancelToken::Registration cancel_reg_{};
+  std::shared_ptr<SharedState> state_{};
+  std::vector<ToolOutcome> immediate_{};
+};
+
+}  // namespace
+
+pike::Task<std::vector<ToolOutcome>> ToolPipeline::ExecuteBatch(
+    std::span<const ToolCallRequest> calls, ToolBatchContext context,
+    pike::CancelToken token) {
+  std::vector<ToolCallRequest> owned_calls(calls.begin(), calls.end());
+  co_return co_await ExecuteBatchAwaiter{*this, std::move(owned_calls),
+                                         std::move(context), std::move(token)};
 }
 
 pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,

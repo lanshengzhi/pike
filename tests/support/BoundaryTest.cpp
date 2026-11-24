@@ -115,19 +115,19 @@ pike::Result<std::string> ReadFile(const char* path) {
 }  // namespace
 
 TEST_CASE(
-    "Architecture boundary: frontends never name JournalWriter or "
+    "Architecture boundary: frontends never name SqliteSessionStore or "
     "ConversationHistory") {
-  // ADR-0004: frontends interact with pike_session ONLY through
-  // SessionCommand + the Read Model stream. Session lifecycle (journal
+  // ADR-0004 & ADR-0014: frontends interact with pike_session ONLY through
+  // SessionCommand + the Read Model stream. Session lifecycle (SQLite store
   // open, history create/load/fork) belongs to pike_session, so frontend
-  // sources must never include the two session-internal headers. This test
-  // pins that source-level boundary.
+  // sources must never include internal session persistence headers.
   namespace fs = std::filesystem;
   const fs::path root = fs::path{PIKE_SOURCE_DIR} / "src" / "frontend";
   REQUIRE(fs::is_directory(root));
 
   const std::vector<std::string_view> forbidden_includes{
-      "JournalWriter.hpp",
+      "SqliteSessionStore.hpp",
+      "SqliteRecordCodec.hpp",
       "ConversationHistory.hpp",
   };
 

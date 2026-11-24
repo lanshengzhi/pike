@@ -181,9 +181,9 @@ CliGrammar BuildPikeGrammar(RawCliOptions* opts) {
                  opts != nullptr ? &opts->tui_mode_arg : nullptr)
       .AddFlag("--print", "-p", "Non-interactive mode: process prompt and exit",
                opts != nullptr ? &opts->print_mode : nullptr)
-      .AddOption("--export", "", "FILE",
-                 "Export session JSONL file to HTML and exit (optional "
-                 "[output] positional)",
+      .AddOption("--export", "", "SESSION",
+                 "Export session to JSONL and exit (optional [output] "
+                 "positional)",
                  opts != nullptr ? &opts->export_arg : nullptr)
       .AddFlag("--offline", "",
                "Disable startup network operations (same as PIKE_OFFLINE=1)",
@@ -672,9 +672,18 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     }
     CliPlan plan;
     plan.action = CliAction::kExport;
-    plan.export_input_path = std::move(*opts.export_arg);
-    if (!opts.prompt_parts.empty()) {
-      plan.export_output_path = std::move(opts.prompt_parts.front());
+    plan.runtime.session.session_dir = opts.session_dir.value_or("");
+    if (opts.session_arg.has_value() && !opts.session_arg->empty()) {
+      plan.export_input_path = std::move(*opts.session_arg);
+      plan.export_output_path = std::move(*opts.export_arg);
+    } else if (opts.session_id.has_value() && !opts.session_id->empty()) {
+      plan.export_input_path = std::move(*opts.session_id);
+      plan.export_output_path = std::move(*opts.export_arg);
+    } else {
+      plan.export_input_path = std::move(*opts.export_arg);
+      if (!opts.prompt_parts.empty()) {
+        plan.export_output_path = std::move(opts.prompt_parts.front());
+      }
     }
     plan.offline = offline;
     return plan;

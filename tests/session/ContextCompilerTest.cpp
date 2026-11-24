@@ -15,17 +15,16 @@ namespace {
 using pike::ai::InferenceRequest;
 using pike::ai::MessageRole;
 using pike::session::AssistantTurnRecord;
+using pike::session::CheckpointRecord;
 using pike::session::CompactionBoundaryRecord;
 using pike::session::ContextCompiler;
-using pike::session::ContextEditRecord;
 using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
-using pike::session::CustomEntryRecord;
-using pike::session::CustomMessageRecord;
 using pike::session::LabelRecord;
 using pike::session::ModelChangeRecord;
-using pike::session::SystemMessageRecord;
-using pike::session::SystemSectionDelta;
+using pike::session::RuntimeContextDeltaRecord;
+using pike::session::SessionGenesisRecord;
+using pike::session::SubagentExecutionRecord;
 using pike::session::ToolCallRecord;
 using pike::session::ToolExecutionRecord;
 using pike::session::UserBashRecord;
@@ -273,143 +272,191 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ContextCompiler: replays pi system deltas, context_edit, custom_message, "
-    "and excluded bashExecution") {
-  ConversationHistory history{"s-pi-projection"};
+    "ContextCompiler: SessionGenesisRecord + RuntimeContextDeltaRecord "
+    "guarantee strict prefix monotonicity and CachePlan breakpoints") {
+  const ContextCompiler compiler;
+  ContextCompiler::Options opts;
+  opts.session_id = "sess-cache-123";
+  opts.cache_retention = pike::ai::CacheRetention::kLong;
+
+  ConversationHistory history{"sess-cache-123"};
   REQUIRE(
       history
-          .Append(SystemMessageRecord{
-              .content = "Base system.",
-              .sections = {SystemSectionDelta{.name = "a", .value = "SecA"},
-                           SystemSectionDelta{.name = "b", .value = "SecB"}},
-              .tools_added = {pike::ai::ToolSchema{.name = "read",
-                                                   .description = "r",
-                                                   .parameters_json = "{}"},
-                              pike::ai::ToolSchema{.name = "bash",
-                                                   .description = "b",
-                                                   .parameters_json = "{}"}},
+          .Append(SessionGenesisRecord{
+              .frozen_system_prompt = "Frozen Turn 1 System Prompt.",
+              .frozen_tools = {pike::ai::ToolSchema{.name = "read",
+                                                    .description = "read file",
+                                                    .parameters_json = "{}"},
+                               pike::ai::ToolSchema{.name = "bash",
+                                                    .description = "run bash",
+                                                    .parameters_json = "{}"}},
           })
           .has_value());
-  const auto u1 = history.Append(UserPromptRecord{.text = "omit me"});
-  REQUIRE(u1.has_value());
-  const auto u2 = history.Append(UserPromptRecord{.text = "original prompt"});
-  REQUIRE(u2.has_value());
+  REQUIRE(
+      history.Append(UserPromptRecord{.text = "turn 1 prompt"}).has_value());
+  REQUIRE(
+      history.Append(AssistantTurnRecord{.text = "turn 1 reply"}).has_value());
   REQUIRE(history
               .Append(UserBashRecord{.command = "secret",
                                      .output = "hidden",
                                      .exclude_from_context = true})
               .has_value());
-  REQUIRE(history
-              .Append(UserBashRecord{.command = "visible",
-                                     .output = "shown",
-                                     .exclude_from_context = false})
-              .has_value());
-  REQUIRE(history
-              .Append(CustomEntryRecord{.custom_type = "extension-state",
-                                        .data_json = R"({"k":1})"})
-              .has_value());
-  REQUIRE(history
-              .Append(CustomMessageRecord{.custom_type = "hook",
-                                          .content_text = "custom note",
-                                          .display = true})
-              .has_value());
+
+  const InferenceRequest req1 = compiler.Compile(
+      "Different Live System!", history, "claude-sonnet-4-5", opts);
+  CHECK(req1.system == "Frozen Turn 1 System Prompt.");
+  CHECK(req1.session_id == "sess-cache-123");
+  CHECK(req1.cache.retention == pike::ai::CacheRetention::kLong);
+  CHECK(req1.cache.cache_system);
+  CHECK(req1.cache.cache_tools);
+  REQUIRE(req1.tools.size() == 2);
+  CHECK(req1.tools[0].name == "read");
+  CHECK(req1.tools[1].name == "bash");
+  REQUIRE(req1.messages.size() == 2);
+  CHECK(!req1.cache.message_breakpoints.empty());
+
+  // Mid-session `/reload` + `tool_search` appends RuntimeContextDeltaRecord +
+  // CheckpointRecord + SubagentExecutionRecord + Turn 2 prompt.
   REQUIRE(
       history
-          .Append(SystemMessageRecord{
-              .content = "Appendment.",
-              .sections = {SystemSectionDelta{.name = "a",
-                                              .value = std::nullopt},
-                           SystemSectionDelta{.name = "b", .value = "SecB-v2"}},
-              .tools_added = {pike::ai::ToolSchema{
-                  .name = "grep", .description = "g", .parameters_json = "{}"}},
-              .tools_removed = {"bash"},
+          .Append(RuntimeContextDeltaRecord{
+              .kind = "resources_reload",
+              .content = "Updated AGENTS.md instructions.",
+              .added_tools = {pike::ai::ToolSchema{.name = "mcp__db__query",
+                                                   .description = "query db",
+                                                   .parameters_json = "{}"}},
           })
           .has_value());
-  REQUIRE(history.Append(ContextEditRecord{.target_id = *u1, .omit = true})
-              .has_value());
-  REQUIRE(history
-              .Append(ContextEditRecord{.target_id = *u2,
-                                        .omit = false,
-                                        .replacement_text = "edited prompt"})
-              .has_value());
   REQUIRE(
-      history.Append(ModelChangeRecord{.provider = "magpie", .model_id = "m2"})
-          .has_value());
+      history.Append(CheckpointRecord{.git_tree_sha = "deadbeef"}).has_value());
+  REQUIRE(history
+              .Append(SubagentExecutionRecord{
+                  .child_session_id = "sub-1",
+                  .agent_role = "researcher",
+                  .task_summary = "check schema",
+                  .result_summary = "3 tables found",
+                  .success = true,
+              })
+              .has_value());
+  const auto u2 = history.Append(UserPromptRecord{.text = "turn 2 prompt"});
+  REQUIRE(u2.has_value());
+  REQUIRE(history
+              .Append(ModelChangeRecord{.provider = "anthropic",
+                                        .model_id = "claude-opus-4-6"})
+              .has_value());
   REQUIRE(history.Append(LabelRecord{.target_id = *u2, .label = "mark"})
               .has_value());
 
-  const ContextCompiler compiler;
-  const InferenceRequest req = compiler.Compile("ignored", history, "m2");
-  CHECK(req.system == "Base system.\n\nAppendment.\n\nSecB-v2");
-  REQUIRE(req.tools.size() == 2);
-  CHECK(req.tools[0].name == "read");
-  CHECK(req.tools[1].name == "grep");
+  const InferenceRequest req2 =
+      compiler.Compile("Yet Another System!", history, "claude-opus-4-6", opts);
 
-  REQUIRE(req.messages.size() == 3);
-  CHECK(req.messages[0].content == "edited prompt");
-  CHECK(req.messages[1].content.find("visible") != std::string::npos);
-  CHECK(req.messages[2].content == "custom note");
+  // Prefix monotonicity invariant: system prompt is byte-identical, tools[0..1]
+  // are unchanged with newly added tool strictly appended at index 2, and
+  // messages[0..1] are 100% identical to req1.messages[0..1]!
+  CHECK(req2.system == req1.system);
+  REQUIRE(req2.tools.size() == 3);
+  CHECK(req2.tools[0] == req1.tools[0]);
+  CHECK(req2.tools[1] == req1.tools[1]);
+  CHECK(req2.tools[2].name == "mcp__db__query");
+
+  REQUIRE(req2.messages.size() == 5);
+  CHECK(req2.messages[0] == req1.messages[0]);
+  CHECK(req2.messages[1] == req1.messages[1]);
+  CHECK(req2.messages[2].role == MessageRole::kUser);
+  CHECK(req2.messages[2].content.find("<system_reminder>") !=
+        std::string::npos);
+  CHECK(req2.messages[2].content.find("Updated AGENTS.md instructions.") !=
+        std::string::npos);
+  CHECK(req2.messages[3].content.find("Subagent 'researcher'") !=
+        std::string::npos);
+  CHECK(req2.messages[4].content == "turn 2 prompt");
+  CHECK(req2.cache.message_breakpoints.size() >= 1);
+  CHECK(req2.cache.message_breakpoints.back() == 4);
 }
 
 TEST_CASE(
-    "ContextCompiler: compaction without embedded systemMessage retains prior "
-    "system deltas and assistant context_edit preserves structured blocks") {
-  ConversationHistory history{"s-comp-no-sys"};
-  REQUIRE(
-      history
-          .Append(SystemMessageRecord{
-              .content = "Base system.",
-              .sections = {SystemSectionDelta{.name = "s1", .value = "KeepMe"}},
-              .tools_added = {pike::ai::ToolSchema{
-                  .name = "read", .description = "r", .parameters_json = "{}"}},
-          })
-          .has_value());
-  REQUIRE(history.Append(UserPromptRecord{.text = "old"}).has_value());
-  REQUIRE(history
-              .Append(CompactionBoundaryRecord{
-                  .summary = "prior summary",
-                  .first_kept_record_id = "",
-                  .kept_record_count = 0,
-              })
-              .has_value());
-  const auto ast_id =
-      history.Append(AssistantTurnRecord{.text = "original reply"});
-  REQUIRE(ast_id.has_value());
-  REQUIRE(history
-              .Append(ContextEditRecord{
-                  .target_id = *ast_id,
-                  .omit = false,
-                  .replacement_text = "edited reply",
-                  .replacement_assistant_blocks =
-                      {pike::ai::ThinkingBlock{.thinking = "edited thought",
-                                               .signature = "tsig"},
-                       pike::ai::TextBlock{.text = "edited reply",
-                                           .signature = "xsig"},
-                       pike::ai::ToolUseBlock{.id = "c1",
-                                              .name = "read",
-                                              .input_json = R"({"path":"a"})"}},
-                  .replacement_is_array = true,
-              })
-              .has_value());
-
+    "ContextCompiler: MaskStaleToolOutputs masks large stale tool outputs "
+    "while keeping recent and small outputs verbatim") {
   const ContextCompiler compiler;
-  const InferenceRequest req = compiler.Compile("fallback", history, "m1");
-  CHECK(req.system == "Base system.\n\nKeepMe");
-  REQUIRE(req.tools.size() == 1);
-  CHECK(req.tools[0].name == "read");
-
-  REQUIRE(req.messages.size() == 2);
-  CHECK(req.messages[0].content == "[Compaction summary] prior summary");
-  CHECK(req.messages[1].content == "edited reply");
-  REQUIRE(req.messages[1].blocks.size() == 3);
-  if (req.messages[1].blocks.size() == 3) {
-    const auto* edited_call =
-        std::get_if<pike::ai::ToolUseBlock>(&req.messages[1].blocks[2]);
-    REQUIRE(edited_call != nullptr);
-    if (edited_call != nullptr) {
-      CHECK(edited_call->id == "c1");
-    }
+  std::string big_old_output;
+  for (int i = 0; i < 120; ++i) {
+    big_old_output += "line " + std::to_string(i) +
+                      ": verbose compiler diagnostic payload padding text\n";
   }
+  REQUIRE(big_old_output.size() > 2048);
+
+  const std::string small_old_output = "short output (1 line)\n";
+  std::string big_recent_output;
+  for (int i = 0; i < 90; ++i) {
+    big_recent_output +=
+        "recent line " + std::to_string(i) + ": fresh file content padding\n";
+  }
+  REQUIRE(big_recent_output.size() > 2048);
+
+  const std::vector<ConversationRecord> records{
+      SessionGenesisRecord{.frozen_system_prompt = "sys"},
+      UserPromptRecord{.text = "step 1"},
+      AssistantTurnRecord{
+          .tool_calls = {ToolCallRecord{.id = "call_old_big", .name = "bash"},
+                         ToolCallRecord{.id = "call_old_small", .name = "ls"}},
+          .stop_reason = "toolUse",
+      },
+      ToolExecutionRecord{
+          .tool_call_id = "call_old_big",
+          .tool_name = "bash",
+          .success = true,
+          .content = big_old_output,
+          .spilled_output_path = "/tmp/spill-old-big.log",
+          .raw_byte_size = big_old_output.size(),
+      },
+      ToolExecutionRecord{
+          .tool_call_id = "call_old_small",
+          .tool_name = "ls",
+          .success = true,
+          .content = small_old_output,
+          .raw_byte_size = small_old_output.size(),
+      },
+      UserPromptRecord{.text = "step 2"},
+      AssistantTurnRecord{
+          .tool_calls = {ToolCallRecord{.id = "call_recent_big",
+                                        .name = "read"}},
+          .stop_reason = "toolUse",
+      },
+      ToolExecutionRecord{
+          .tool_call_id = "call_recent_big",
+          .tool_name = "read",
+          .success = true,
+          .content = big_recent_output,
+          .raw_byte_size = big_recent_output.size(),
+      },
+      AssistantTurnRecord{.text = "all done"},
+  };
+
+  ContextCompiler::Options opts;
+  opts.mask_stale_tool_outputs = true;
+  // Keep only ~1500 tokens at the tail so call_recent_big stays inside the
+  // recent window while call_old_big falls outside it.
+  opts.keep_recent_tokens = 1500;
+
+  const InferenceRequest req = compiler.Compile("sys", records, "m", opts);
+  const pike::ai::ModelMessage* old_big_msg = nullptr;
+  const pike::ai::ModelMessage* old_small_msg = nullptr;
+  const pike::ai::ModelMessage* recent_big_msg = nullptr;
+  for (const auto& m : req.messages) {
+    if (m.tool_call_id == "call_old_big") old_big_msg = &m;
+    if (m.tool_call_id == "call_old_small") old_small_msg = &m;
+    if (m.tool_call_id == "call_recent_big") recent_big_msg = &m;
+  }
+  REQUIRE(old_big_msg != nullptr);
+  REQUIRE(old_small_msg != nullptr);
+  REQUIRE(recent_big_msg != nullptr);
+
+  CHECK(old_big_msg->content.find("[Output masked") != std::string::npos);
+  CHECK(old_big_msg->content.find("from bash") != std::string::npos);
+  CHECK(old_big_msg->content.find("/tmp/spill-old-big.log") !=
+        std::string::npos);
+  CHECK(old_small_msg->content == small_old_output);
+  CHECK(recent_big_msg->content == big_recent_output);
 }
 
 TEST_CASE(

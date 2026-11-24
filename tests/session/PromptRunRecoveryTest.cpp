@@ -5,7 +5,7 @@
 #include "ContextCompiler.hpp"
 #include "ConversationHistory.hpp"
 #include <pike/session/ConversationRecord.hpp>
-#include "JournalWriter.hpp"
+#include "SqliteSessionStore.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCoordinator.hpp>
 #include <pike/support/EventLoop.hpp>
@@ -518,7 +518,7 @@ TEST_CASE(
   REQUIRE(adapter.Requests()[2].messages.size() == 1);
   CHECK(adapter.Requests()[2].messages[0].content ==
         "[Compaction summary] summary of the prior work");
-  CHECK(adapter.Requests()[2].tools.size() == 4);
+  CHECK(adapter.Requests()[2].tools.size() == 8);
 
   bool compaction_started = false;
   for (const ReadModelPatch& patch : patches) {
@@ -626,7 +626,7 @@ TEST_CASE(
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
 
-  auto journal = pike::session::JournalWriter::Open(db.path());
+  auto journal = pike::session::SqliteSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
   auto created = ConversationHistory::Create(*journal, "compaction");
   REQUIRE(created.has_value());
@@ -724,7 +724,7 @@ TEST_CASE(
   REQUIRE(adapter.Requests()[3].messages.size() == 1);
   CHECK(adapter.Requests()[3].messages[0].content ==
         "[Compaction summary] Work summary: the file was appended once.");
-  CHECK(adapter.Requests()[3].tools.size() == 4);
+  CHECK(adapter.Requests()[3].tools.size() == 8);
 
   CapturedStream captured = DrainAll(stream);
   REQUIRE(captured.saw_base);

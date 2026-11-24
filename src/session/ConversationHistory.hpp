@@ -1,6 +1,6 @@
 #pragma once
 
-#include "JournalWriter.hpp"
+#include "SqliteSessionStore.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/support/Result.hpp"
 
@@ -16,10 +16,8 @@
 
 namespace pike::session {
 
-// Ordered record ids from root to the active cursor.
 using Lineage = absl::InlinedVector<RecordId, 1>;
 
-// One node in the in-memory branched conversation tree.
 struct HistoryEntry {
   std::string id{};
   std::string parent_id{};
@@ -27,8 +25,6 @@ struct HistoryEntry {
   ConversationRecord record{};
 };
 
-// Defensive tree projection returned by ConversationHistory::BuildTree(),
-// matching pi's SessionTreeNode.
 struct SessionTreeNode {
   std::string id{};
   std::string parent_id{};
@@ -39,19 +35,14 @@ struct SessionTreeNode {
   std::vector<SessionTreeNode> children{};
 };
 
-// Model/thinking state reconstructed along the active branch (matching pi's
-// getSessionContextSettings).
 struct SessionContextSettings {
   std::string provider{};
   std::string model_id{};
   std::string thinking_level{"off"};
 };
 
-// In-memory branched tree of Conversation Records plus the active cursor (see
-// GLOSSARY.md "Conversation History"). Appending follows the active cursor;
-// Fork/MoveCursor re-point it at an earlier record so later appends create a
-// sibling branch. ActiveRecords() returns only the selected branch lineage,
-// which is exactly what the Context Compiler consumes.
+// In-memory branched tree of Conversation Records plus the active cursor bound
+// to `SqliteSessionStore` (or detached for pure unit tests).
 class ConversationHistory {
  public:
   ConversationHistory();
@@ -62,24 +53,16 @@ class ConversationHistory {
   ConversationHistory(const ConversationHistory&) = delete;
   ConversationHistory& operator=(const ConversationHistory&) = delete;
 
-  // Creates a new durable session (lazily flushed on first committed record)
-  // and an empty history bound to `journal`.
   static Result<ConversationHistory> Create(
-      JournalWriter& journal, std::string_view explicit_name = {},
-      std::string_view session_id = {}, std::string_view parent_session = {},
-      std::string_view explicit_file_path = {});
-  // Reloads the persisted tree and active cursor for an existing session id or
-  // explicit `.jsonl` file path.
-  static Result<ConversationHistory> Load(JournalWriter& journal,
-                                          std::string_view session_id_or_path);
+      SqliteSessionStore& store, std::string_view explicit_name = {},
+      std::string_view session_id = {}, std::string_view parent_session = {});
 
-  // Commits the record to the bound journal (if any) before mutating the tree.
+  static Result<ConversationHistory> Load(
+      SqliteSessionStore& store, std::string_view session_id_or_locator);
+
   [[nodiscard]] Result<std::string> Append(ConversationRecord record);
   [[nodiscard]] Status MoveCursor(std::string_view record_id);
-  // Resets the active cursor to empty (before root) so the next Append creates
-  // a new root entry (`parentId: null`).
   void ResetCursor() noexcept;
-  // Fork is MoveCursor by another name: the next Append branches from here.
   [[nodiscard]] Status Fork(std::string_view record_id);
 
   [[nodiscard]] std::string_view session_id() const noexcept {
@@ -97,17 +80,13 @@ class ConversationHistory {
     return active_cursor_;
   }
   [[nodiscard]] bool is_persisted() const noexcept {
-    return journal_ != nullptr && journal_->is_persisted();
+    return store_ != nullptr && store_->is_persisted();
   }
   [[nodiscard]] bool is_flushed() const noexcept { return session_committed_; }
 
-  // Latest user-defined display name from `session_info` entries (or pending
-  // explicit name before first commit).
   [[nodiscard]] std::string SessionName() const;
-  // Resolved label for `record_id` from `label` entries, if any.
   [[nodiscard]] std::optional<std::string> LabelFor(
       std::string_view record_id) const;
-  // Resolved labels map: target_id -> (label, timestamp).
   [[nodiscard]] const std::unordered_map<std::string,
                                          std::pair<std::string, std::string>>&
   ResolvedLabels() const noexcept {
@@ -115,11 +94,7 @@ class ConversationHistory {
   }
 
   [[nodiscard]] Lineage LineageIds() const;
-  // Single-pass active branch from root to active cursor (non-owning pointers
-  // into entries(), valid until the next Append or move/destruction).
   [[nodiscard]] std::vector<const HistoryEntry*> ActiveLineage() const;
-  // Walks from `from_id` (or active_cursor if empty) to root, returning entries
-  // in root-to-leaf order.
   [[nodiscard]] std::vector<const HistoryEntry*> BranchLineage(
       std::string_view from_id) const;
   [[nodiscard]] std::vector<ConversationRecord> ActiveRecords() const;
@@ -150,7 +125,7 @@ class ConversationHistory {
       index_by_id_{};
   std::unordered_map<std::string, std::pair<std::string, std::string>>
       labels_by_id_{};
-  JournalWriter* journal_{nullptr};
+  SqliteSessionStore* store_{nullptr};
   std::string pending_name_{};
   bool session_committed_{false};
 };

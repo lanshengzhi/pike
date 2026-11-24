@@ -12,16 +12,18 @@ std::string_view ConversationRecordKind(
   return std::visit(
       [](const auto& value) -> std::string_view {
         using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, SystemMessageRecord>) {
-          return "system";
+        if constexpr (std::is_same_v<T, SessionGenesisRecord>) {
+          return "session_genesis";
+        } else if constexpr (std::is_same_v<T, RuntimeContextDeltaRecord>) {
+          return "runtime_context_delta";
         } else if constexpr (std::is_same_v<T, UserPromptRecord>) {
           return "user";
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
           return "assistant";
         } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
-          return "toolResult";
+          return "tool_result";
         } else if constexpr (std::is_same_v<T, UserBashRecord>) {
-          return "bashExecution";
+          return "bash_execution";
         } else if constexpr (std::is_same_v<T, ModelChangeRecord>) {
           return "model_change";
         } else if constexpr (std::is_same_v<T, ThinkingLevelChangeRecord>) {
@@ -32,19 +34,14 @@ std::string_view ConversationRecordKind(
           return "branch_summary";
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
           return "compaction";
-        } else if constexpr (std::is_same_v<T, ContextEditRecord>) {
-          return "context_edit";
         } else if constexpr (std::is_same_v<T, LabelRecord>) {
           return "label";
         } else if constexpr (std::is_same_v<T, SessionInfoRecord>) {
           return "session_info";
-        } else if constexpr (std::is_same_v<T, CustomEntryRecord>) {
-          return "custom";
-        } else if constexpr (std::is_same_v<T, CustomMessageRecord>) {
-          return "custom_message";
-        } else if constexpr (std::is_same_v<T, UnknownEntryRecord>) {
-          return value.entry_type.empty() ? std::string_view{"unknown"}
-                                          : std::string_view{value.entry_type};
+        } else if constexpr (std::is_same_v<T, CheckpointRecord>) {
+          return "checkpoint";
+        } else if constexpr (std::is_same_v<T, SubagentExecutionRecord>) {
+          return "subagent_execution";
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");
         }

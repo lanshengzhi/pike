@@ -592,6 +592,25 @@ void StartReadGroupEntry(pike::EventLoop& loop, pike::ProcDriver& procs,
     state->CompleteOne();
     return;
   }
+  if (call.spec->kind == ToolKind::kSessionSearch) {
+    state->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+    const auto& args = std::get<SessionSearchArgs>(call.args);
+    if (!state->config.session_search_handler) {
+      outcomes[index] = OkOutcome(call.request, "No session store configured.");
+    } else {
+      auto res = state->config.session_search_handler(SessionSearchQuery{
+          .query = args.query,
+          .all_workspaces = args.all_workspaces,
+          .limit = static_cast<std::size_t>(args.limit),
+      });
+      outcomes[index] = res.has_value()
+                            ? OkOutcome(call.request, std::move(*res))
+                            : FailOutcome(call.request, std::move(res.error()));
+    }
+    state->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+    state->CompleteOne();
+    return;
+  }
   if (call.spec->kind == ToolKind::kGrep) {
     const auto& args = std::get<GrepParams>(call.args);
     StartReadGroupSearchCall(state, index, call, [&](auto cb) {

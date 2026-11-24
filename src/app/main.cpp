@@ -121,8 +121,9 @@ int main(int argc, char** argv) {
       return pike::cli::RunMcpCommand(mcp_views);
     }
     case pike::cli::CliAction::kExport: {
-      auto exported = pike::session::ExportSessionFileToHtml(
-          plan.export_input_path, plan.export_output_path);
+      auto exported = pike::session::ExportSessionToJsonl(
+          plan.export_input_path, plan.export_output_path,
+          plan.runtime.session.cwd, plan.runtime.session.session_dir);
       if (!exported.has_value()) {
         std::fprintf(stderr, "%s\n",
                      pike::FormatError(exported.error()).c_str());

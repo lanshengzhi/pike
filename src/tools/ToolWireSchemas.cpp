@@ -74,6 +74,12 @@ struct LsWire {
   std::optional<std::uint64_t> limit{};
 };
 
+struct SessionSearchWire {
+  std::optional<std::string> query{};
+  std::optional<bool> all_workspaces{};
+  std::optional<std::uint64_t> limit{};
+};
+
 struct ToolSearchWire {
   std::optional<std::string> query{};
   std::optional<std::uint64_t> limit{};
@@ -211,6 +217,22 @@ constexpr std::array<FieldMeta, 2> kLsFields{{
      .has_minimum = true},
 }};
 
+constexpr std::array<FieldMeta, 3> kSessionSearchFields{{
+    {.key = "query",
+     .description =
+         "FTS5 search query over past session prompts, assistant replies, "
+         "commands, and tool outputs.",
+     .required = true},
+    {.key = "all_workspaces",
+     .description =
+         "Search across all workspaces instead of only the current workspace "
+         "(default: false)."},
+    {.key = "limit",
+     .description = "Maximum number of ranked hits to return (default: 10).",
+     .minimum = 1,
+     .has_minimum = true},
+}};
+
 constexpr std::array<FieldMeta, 2> kToolSearchFields{{
     {.key = "query",
      .description = "Search query for deferred tools.",
@@ -239,6 +261,8 @@ constexpr auto FieldTableFor() {
     return kFindFields;
   } else if constexpr (std::same_as<W, LsWire>) {
     return kLsFields;
+  } else if constexpr (std::same_as<W, SessionSearchWire>) {
+    return kSessionSearchFields;
   } else if constexpr (std::same_as<W, ToolSearchWire>) {
     return kToolSearchFields;
   } else {
@@ -489,6 +513,7 @@ static_assert(FieldTableLockedToStruct<BashWire>());
 static_assert(FieldTableLockedToStruct<GrepWire>());
 static_assert(FieldTableLockedToStruct<FindWire>());
 static_assert(FieldTableLockedToStruct<LsWire>());
+static_assert(FieldTableLockedToStruct<SessionSearchWire>());
 static_assert(FieldTableLockedToStruct<ToolSearchWire>());
 
 template <typename W>
@@ -529,15 +554,19 @@ constexpr std::string_view kFindSchema{kFindSchemaText.chars.data(),
 constexpr const auto& kLsSchemaText = SchemaTextFor<LsWire>::kValue;
 constexpr std::string_view kLsSchema{kLsSchemaText.chars.data(),
                                      kLsSchemaText.length};
+constexpr const auto& kSessionSearchSchemaText =
+    SchemaTextFor<SessionSearchWire>::kValue;
+constexpr std::string_view kSessionSearchSchema{
+    kSessionSearchSchemaText.chars.data(), kSessionSearchSchemaText.length};
 constexpr const auto& kToolSearchSchemaText =
     SchemaTextFor<ToolSearchWire>::kValue;
 constexpr std::string_view kToolSearchSchema{kToolSearchSchemaText.chars.data(),
                                              kToolSearchSchemaText.length};
 
-constexpr std::string_view kDefaultActiveTools[] = {"read", "bash", "edit",
-                                                    "write"};
+constexpr std::string_view kDefaultActiveTools[] = {
+    "read", "bash", "edit", "write", "grep", "find", "ls", "session_search"};
 constexpr std::string_view kBuiltinToolNames[] = {
-    "read", "bash", "edit", "write", "grep", "find", "ls"};
+    "read", "bash", "edit", "write", "grep", "find", "ls", "session_search"};
 
 constexpr ToolSpec kToolSpecs[] = {
     ToolSpec{
@@ -615,6 +644,17 @@ constexpr ToolSpec kToolSpecs[] = {
             "with '/' suffix for directories. Includes dotfiles. Output is "
             "truncated to 500 entries or 50KB (whichever is hit first).",
         .parameters_schema = kLsSchema,
+    },
+    ToolSpec{
+        .name = "session_search",
+        .kind = ToolKind::kSessionSearch,
+        .read_only = true,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Search past coding sessions stored in Pike's SQLite FTS5 store. "
+            "Returns ranked snippets with session_id, title, record kind, and "
+            "timestamp.",
+        .parameters_schema = kSessionSearchSchema,
     },
     ToolSpec{
         .name = "tool_search",
@@ -880,6 +920,35 @@ pike::Result<LsParams> ValidateLs(const ToolCallRequest& call) {
   };
 }
 
+pike::Result<SessionSearchArgs> ValidateSessionSearch(
+    const ToolCallRequest& call) {
+  PIKE_ASSIGN_OR_RETURN(auto wire, (ParseArguments<SessionSearchWire>(
+                                       call.name, call.arguments)));
+  if (!wire.query.has_value()) {
+    return std::unexpected(MissingRequired(call.name, "query"));
+  }
+  bool has_non_space = false;
+  for (const char c : *wire.query) {
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+      has_non_space = true;
+      break;
+    }
+  }
+  if (!has_non_space) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "session_search: query must not be empty");
+  }
+  if (wire.limit.has_value() && *wire.limit == 0) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "session_search: limit must be >= 1");
+  }
+  return SessionSearchArgs{
+      .query = std::move(*wire.query),
+      .all_workspaces = wire.all_workspaces.value_or(false),
+      .limit = std::min<std::uint64_t>(wire.limit.value_or(10), 100),
+  };
+}
+
 pike::Result<ToolSearchArgs> ValidateToolSearch(const ToolCallRequest& call) {
   PIKE_ASSIGN_OR_RETURN(
       auto wire, (ParseArguments<ToolSearchWire>(call.name, call.arguments)));
@@ -1022,6 +1091,11 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     }
     case ToolKind::kLs: {
       PIKE_ASSIGN_OR_RETURN(LsParams args, ValidateLs(call));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kSessionSearch: {
+      PIKE_ASSIGN_OR_RETURN(SessionSearchArgs args,
+                            ValidateSessionSearch(call));
       return ValidatedArgs{std::move(args)};
     }
     case ToolKind::kToolSearch: {

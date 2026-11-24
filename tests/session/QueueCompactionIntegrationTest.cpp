@@ -7,7 +7,7 @@
 #include "ContextCompaction.hpp"
 #include "ConversationHistory.hpp"
 #include <pike/session/ConversationRecord.hpp>
-#include "JournalWriter.hpp"
+#include "SqliteSessionStore.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
@@ -58,6 +58,7 @@ using pike::session::RecoveryPhase;
 using pike::session::RecoveryRetryScheduled;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
+using pike::session::SessionGenesisRecord;
 using pike::session::SessionOpenSpec;
 using pike::session::SessionStatus;
 using pike::session::SubmitPrompt;
@@ -285,32 +286,34 @@ TEST_CASE(
     CHECK(snapshot.queued_prompts.empty());
     CHECK(snapshot.recovery.compaction_count == 1);
     CHECK(snapshot.prompt_runs == 1);
-    REQUIRE(snapshot.records.size() == 6);
-    CHECK(snapshot.records[0].record ==
-          ConversationRecord{UserPromptRecord{.text = "run the tool"}});
+    REQUIRE(snapshot.records.size() == 7);
+    CHECK(std::holds_alternative<SessionGenesisRecord>(
+        snapshot.records[0].record));
+    CHECK(std::get<UserPromptRecord>(snapshot.records[1].record).text ==
+          "run the tool");
     const auto* committed_call =
-        std::get_if<AssistantTurnRecord>(&snapshot.records[1].record);
+        std::get_if<AssistantTurnRecord>(&snapshot.records[2].record);
     REQUIRE(committed_call != nullptr);
     REQUIRE(committed_call->tool_calls.size() == 1);
     CHECK(committed_call->tool_calls[0].id == "c_big");
     CHECK(committed_call->text == "working. ");
     const auto* committed_result =
-        std::get_if<ToolExecutionRecord>(&snapshot.records[2].record);
+        std::get_if<ToolExecutionRecord>(&snapshot.records[3].record);
     REQUIRE(committed_result != nullptr);
     CHECK(committed_result->tool_call_id == "c_big");
     CHECK(committed_result->success);
-    CHECK(snapshot.records[3].record ==
-          ConversationRecord{UserPromptRecord{.text = "also check the logs"}});
+    CHECK(std::get<UserPromptRecord>(snapshot.records[4].record).text ==
+          "also check the logs");
 
     const auto* boundary =
-        std::get_if<CompactionBoundaryRecord>(&snapshot.records[4].record);
+        std::get_if<CompactionBoundaryRecord>(&snapshot.records[5].record);
     REQUIRE(boundary != nullptr);
     CHECK(boundary->summary == "PROACTIVE SUMMARY");
     CHECK(boundary->compacted_record_count == 1);
     CHECK(boundary->kept_record_count == 3);
-    CHECK(boundary->first_kept_record_id == snapshot.records[1].id);
+    CHECK(boundary->first_kept_record_id == snapshot.records[2].id);
     const auto* final_turn =
-        std::get_if<AssistantTurnRecord>(&snapshot.records[5].record);
+        std::get_if<AssistantTurnRecord>(&snapshot.records[6].record);
     REQUIRE(final_turn != nullptr);
     CHECK(final_turn->text == "final answer");
     CHECK(final_turn->stop_reason == "stop");
@@ -319,45 +322,45 @@ TEST_CASE(
 
   // The boundary and the injected steering message are durable before the
   // answering turn, with a strict parent chain and the final cursor set.
-  auto journal = pike::session::JournalWriter::Open(db.path());
+  auto journal = pike::session::SqliteSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
   REQUIRE(!session_id.empty());
   auto persisted = journal->LoadSession(session_id);
   REQUIRE(persisted.has_value());
-  REQUIRE(persisted->records.size() == 6);
-  CHECK(persisted->summary.active_record_id == persisted->records[5].id);
+  REQUIRE(persisted->records.size() == 7);
+  CHECK(persisted->summary.active_record_id == persisted->records[6].id);
   for (std::size_t i = 1; i < persisted->records.size(); ++i) {
     CHECK(persisted->records[i].parent_id == persisted->records[i - 1].id);
   }
   CHECK(persisted->records[0].seq == 1);
-  CHECK(persisted->records[5].seq == 6);
+  CHECK(persisted->records[6].seq == 7);
   const auto* stored_final =
-      std::get_if<AssistantTurnRecord>(&persisted->records[5].record);
+      std::get_if<AssistantTurnRecord>(&persisted->records[6].record);
   REQUIRE(stored_final != nullptr);
   CHECK(stored_final->text == "final answer");
   CHECK(stored_final->stop_reason == "stop");
   const auto* stored_first =
-      std::get_if<UserPromptRecord>(&persisted->records[0].record);
+      std::get_if<UserPromptRecord>(&persisted->records[1].record);
   REQUIRE(stored_first != nullptr);
   CHECK(stored_first->text == "run the tool");
   const auto* stored_steer =
-      std::get_if<UserPromptRecord>(&persisted->records[3].record);
+      std::get_if<UserPromptRecord>(&persisted->records[4].record);
   REQUIRE(stored_steer != nullptr);
   CHECK(stored_steer->text == "also check the logs");
   const auto* stored_boundary =
-      std::get_if<CompactionBoundaryRecord>(&persisted->records[4].record);
+      std::get_if<CompactionBoundaryRecord>(&persisted->records[5].record);
   REQUIRE(stored_boundary != nullptr);
   CHECK(stored_boundary->summary == "PROACTIVE SUMMARY");
   CHECK(stored_boundary->compacted_record_count == 1);
   CHECK(stored_boundary->kept_record_count == 3);
-  CHECK(stored_boundary->first_kept_record_id == persisted->records[1].id);
+  CHECK(stored_boundary->first_kept_record_id == persisted->records[2].id);
   const auto* stored_call =
-      std::get_if<AssistantTurnRecord>(&persisted->records[1].record);
+      std::get_if<AssistantTurnRecord>(&persisted->records[2].record);
   REQUIRE(stored_call != nullptr);
   REQUIRE(stored_call->tool_calls.size() == 1);
   CHECK(stored_call->tool_calls[0].id == "c_big");
   const auto* stored_result =
-      std::get_if<ToolExecutionRecord>(&persisted->records[2].record);
+      std::get_if<ToolExecutionRecord>(&persisted->records[3].record);
   REQUIRE(stored_result != nullptr);
   CHECK(stored_result->tool_call_id == "c_big");
 
@@ -398,7 +401,7 @@ TEST_CASE(
   CHECK(resumed_snapshot.status == SessionStatus::kIdle);
   CHECK(resumed_snapshot.settled());
   CHECK(resumed_snapshot.queued_prompts.empty());
-  REQUIRE(resumed_snapshot.records.size() == 8);
+  REQUIRE(resumed_snapshot.records.size() == 9);
   CHECK(resumed_snapshot.active_cursor == resumed_snapshot.records.back().id);
 }
 
@@ -509,28 +512,30 @@ TEST_CASE(
   CHECK(snapshot.settled());
   CHECK(snapshot.queued_prompts.empty());
   CHECK(snapshot.last_error_code.empty());
-  REQUIRE(snapshot.records.size() == 8);
-  CHECK(snapshot.records[0].record ==
-        ConversationRecord{UserPromptRecord{.text = "do the work"}});
+  REQUIRE(snapshot.records.size() == 9);
+  CHECK(
+      std::holds_alternative<SessionGenesisRecord>(snapshot.records[0].record));
+  CHECK(std::get<UserPromptRecord>(snapshot.records[1].record).text ==
+        "do the work");
   const auto* assistant_call =
-      std::get_if<AssistantTurnRecord>(&snapshot.records[1].record);
+      std::get_if<AssistantTurnRecord>(&snapshot.records[2].record);
   REQUIRE(assistant_call != nullptr);
   REQUIRE(assistant_call->tool_calls.size() == 1);
   CHECK(assistant_call->tool_calls[0].id == "c_retry");
   const auto* tool_result =
-      std::get_if<ToolExecutionRecord>(&snapshot.records[2].record);
+      std::get_if<ToolExecutionRecord>(&snapshot.records[3].record);
   REQUIRE(tool_result != nullptr);
   CHECK(tool_result->tool_call_id == "c_retry");
-  CHECK(std::get<AssistantTurnRecord>(snapshot.records[3].record).text ==
+  CHECK(std::get<AssistantTurnRecord>(snapshot.records[4].record).text ==
         "Retry answer.");
-  CHECK(snapshot.records[4].record ==
-        ConversationRecord{UserPromptRecord{.text = "steer during retry"}});
-  CHECK(std::get<AssistantTurnRecord>(snapshot.records[5].record).text ==
+  CHECK(std::get<UserPromptRecord>(snapshot.records[5].record).text ==
+        "steer during retry");
+  CHECK(std::get<AssistantTurnRecord>(snapshot.records[6].record).text ==
         "Steered after retry.");
-  CHECK(snapshot.records[6].record ==
-        ConversationRecord{UserPromptRecord{.text = "follow after retry"}});
+  CHECK(std::get<UserPromptRecord>(snapshot.records[7].record).text ==
+        "follow after retry");
   const auto& last_retry_turn =
-      std::get<AssistantTurnRecord>(snapshot.records[7].record);
+      std::get<AssistantTurnRecord>(snapshot.records[8].record);
   CHECK(last_retry_turn.text == "Follow after retry.");
   CHECK(last_retry_turn.stop_reason == "stop");
   CHECK(snapshot.active_cursor == snapshot.records.back().id);
@@ -661,35 +666,37 @@ TEST_CASE(
   CHECK(snapshot.settled());
   CHECK(snapshot.recovery.compaction_count == 1);
   CHECK(snapshot.recovery.phase == RecoveryPhase::kIdle);
-  REQUIRE(snapshot.records.size() == 9);
-  CHECK(snapshot.records[0].record ==
-        ConversationRecord{UserPromptRecord{.text = "run the tool"}});
+  REQUIRE(snapshot.records.size() == 10);
+  CHECK(
+      std::holds_alternative<SessionGenesisRecord>(snapshot.records[0].record));
+  CHECK(std::get<UserPromptRecord>(snapshot.records[1].record).text ==
+        "run the tool");
   const auto* assistant_call =
-      std::get_if<AssistantTurnRecord>(&snapshot.records[1].record);
+      std::get_if<AssistantTurnRecord>(&snapshot.records[2].record);
   REQUIRE(assistant_call != nullptr);
   REQUIRE(assistant_call->tool_calls.size() == 1);
   CHECK(assistant_call->tool_calls[0].id == "c_overflow");
   const auto* tool_result =
-      std::get_if<ToolExecutionRecord>(&snapshot.records[2].record);
+      std::get_if<ToolExecutionRecord>(&snapshot.records[3].record);
   REQUIRE(tool_result != nullptr);
   CHECK(tool_result->tool_call_id == "c_overflow");
   const auto* boundary =
-      std::get_if<CompactionBoundaryRecord>(&snapshot.records[3].record);
+      std::get_if<CompactionBoundaryRecord>(&snapshot.records[4].record);
   REQUIRE(boundary != nullptr);
   CHECK(boundary->summary == "OVERFLOW SUMMARY");
   CHECK(boundary->compacted_record_count == 1);
   CHECK(boundary->kept_record_count == 2);
-  CHECK(boundary->first_kept_record_id == snapshot.records[1].id);
-  CHECK(std::get<AssistantTurnRecord>(snapshot.records[4].record).text ==
+  CHECK(boundary->first_kept_record_id == snapshot.records[2].id);
+  CHECK(std::get<AssistantTurnRecord>(snapshot.records[5].record).text ==
         "recovered answer");
-  CHECK(snapshot.records[5].record ==
-        ConversationRecord{UserPromptRecord{.text = "steer after compaction"}});
-  CHECK(std::get<AssistantTurnRecord>(snapshot.records[6].record).text ==
+  CHECK(std::get<UserPromptRecord>(snapshot.records[6].record).text ==
+        "steer after compaction");
+  CHECK(std::get<AssistantTurnRecord>(snapshot.records[7].record).text ==
         "steered after compaction");
-  CHECK(snapshot.records[7].record == ConversationRecord{UserPromptRecord{
-                                          .text = "follow after compaction"}});
+  CHECK(std::get<UserPromptRecord>(snapshot.records[8].record).text ==
+        "follow after compaction");
   const auto& last_compact_turn =
-      std::get<AssistantTurnRecord>(snapshot.records[8].record);
+      std::get<AssistantTurnRecord>(snapshot.records[9].record);
   CHECK(last_compact_turn.text == "followed after compaction");
   CHECK(last_compact_turn.stop_reason == "stop");
   CHECK(snapshot.active_cursor == snapshot.records.back().id);
@@ -829,17 +836,19 @@ TEST_CASE(
   CHECK(snapshot.queued_prompts.empty());
   CHECK(snapshot.last_error_code.empty());
   CHECK(snapshot.prompt_runs == 2);
-  REQUIRE(snapshot.records.size() == 7);
-  CHECK(snapshot.records[0].record ==
-        ConversationRecord{UserPromptRecord{.text = "second prompt"}});
-  CHECK(snapshot.records[3].record ==
-        ConversationRecord{UserPromptRecord{.text = "steer in next run"}});
-  CHECK(std::get<AssistantTurnRecord>(snapshot.records[4].record).text ==
+  REQUIRE(snapshot.records.size() == 8);
+  CHECK(
+      std::holds_alternative<SessionGenesisRecord>(snapshot.records[0].record));
+  CHECK(std::get<UserPromptRecord>(snapshot.records[1].record).text ==
+        "second prompt");
+  CHECK(std::get<UserPromptRecord>(snapshot.records[4].record).text ==
+        "steer in next run");
+  CHECK(std::get<AssistantTurnRecord>(snapshot.records[5].record).text ==
         "answer after steer");
-  CHECK(snapshot.records[5].record ==
-        ConversationRecord{UserPromptRecord{.text = "follow in next run"}});
+  CHECK(std::get<UserPromptRecord>(snapshot.records[6].record).text ==
+        "follow in next run");
   const auto& last_follow =
-      std::get<AssistantTurnRecord>(snapshot.records[6].record);
+      std::get<AssistantTurnRecord>(snapshot.records[7].record);
   CHECK(last_follow.text == "answer after follow");
   CHECK(last_follow.stop_reason == "stop");
   CHECK(snapshot.active_cursor == snapshot.records.back().id);

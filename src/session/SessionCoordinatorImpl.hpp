@@ -3,7 +3,7 @@
 #include "PromptRunHost.hpp"
 #include "ReadModelBroker.hpp"
 #include "ConversationHistory.hpp"
-#include "JournalWriter.hpp"
+#include "SqliteSessionStore.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/ProcDriver.hpp"
 
@@ -45,7 +45,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   // through SessionCoordinator::Open(). The borrowing constructor leaves
   // this empty.
   struct Owned {
-    JournalWriter journal;
+    SqliteSessionStore store;
     ConversationHistory history{};
   };
 
@@ -110,6 +110,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   void StartPromptRun(std::string_view user_prompt,
                       std::vector<pike::ai::ImageBlock> images = {});
   void CancelActiveRun();
+  void ShutdownActiveRun();
   void AbortActiveRetry();
   void CancelInFlightMcpWork();
 

@@ -103,105 +103,6 @@ std::string HelloFixturePath() {
   return std::string{PIKE_TEST_FIXTURE_DIR} + "/mock_openai_hello.sse";
 }
 
-// Single-threaded forked loopback HTTP server serving /api/hello and reading
-// /v1/models dynamically from `catalog_path` on disk (and counting hits in
-// `counter_path`), so FrontendRuntime::Open + RefreshModels can exercise real
-// loopback MagpieGateway HTTP refreshes without worker threads.
-class ForkedLoopbackGateway {
- public:
-  ForkedLoopbackGateway(std::string catalog_path, std::string counter_path)
-      : catalog_path_(std::move(catalog_path)),
-        counter_path_(std::move(counter_path)) {
-    int port_pipe[2]{-1, -1};
-    if (::pipe(port_pipe) != 0) {
-      return;
-    }
-    const pid_t child = ::fork();
-    if (child < 0) {
-      ::close(port_pipe[0]);
-      ::close(port_pipe[1]);
-      return;
-    }
-    if (child == 0) {
-      ::close(port_pipe[0]);
-      pike::EventLoop loop;
-      int models_hits = 0;
-      pike::testing::LoopbackHttpServer server(
-          loop, [&](std::string_view request) {
-            pike::testing::HttpResponseScript response;
-            if (request.starts_with("GET /api/hello ")) {
-              response.chunks = {R"({"name":"magpie","version":"1"})"};
-              return response;
-            }
-            if (request.starts_with("GET /v1/models ")) {
-              ++models_hits;
-              (void)WriteFile(counter_path_, std::to_string(models_hits));
-              std::ifstream in(catalog_path_);
-              std::ostringstream buf;
-              buf << in.rdbuf();
-              response.chunks = {buf.str()};
-              return response;
-            }
-            response.status = 404;
-            response.status_text = "Not Found";
-            response.chunks = {R"({"error":"not found"})"};
-            return response;
-          });
-      const std::uint16_t port = server.ok() ? server.port() : 0;
-      [[maybe_unused]] const ssize_t n =
-          ::write(port_pipe[1], &port, sizeof(port));
-      ::close(port_pipe[1]);
-      if (!server.ok()) {
-        ::_exit(1);
-      }
-      const pike::OpId forever = loop.CreateOp();
-      (void)loop.RunUntil(forever,
-                          pike::EventLoop::Now() + std::chrono::seconds{60});
-      ::_exit(0);
-    }
-
-    ::close(port_pipe[1]);
-    pid_ = child;
-    std::uint16_t port = 0;
-    if (::read(port_pipe[0], &port, sizeof(port)) ==
-        static_cast<ssize_t>(sizeof(port))) {
-      port_ = port;
-    }
-    ::close(port_pipe[0]);
-  }
-
-  ~ForkedLoopbackGateway() {
-    if (pid_ > 0) {
-      (void)::kill(pid_, SIGTERM);
-      int status = 0;
-      while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
-      }
-      pid_ = -1;
-    }
-  }
-
-  ForkedLoopbackGateway(const ForkedLoopbackGateway&) = delete;
-  ForkedLoopbackGateway& operator=(const ForkedLoopbackGateway&) = delete;
-
-  [[nodiscard]] bool ok() const noexcept { return pid_ > 0 && port_ != 0; }
-  [[nodiscard]] std::string BaseUrl() const {
-    return "http://127.0.0.1:" + std::to_string(port_);
-  }
-
- private:
-  std::string catalog_path_{};
-  std::string counter_path_{};
-  pid_t pid_{-1};
-  std::uint16_t port_{0};
-};
-
-int ReadIntFile(const std::string& path) {
-  std::ifstream in(path);
-  int val = 0;
-  in >> val;
-  return val;
-}
-
 }  // namespace
 
 TEST_CASE(
@@ -253,16 +154,19 @@ TEST_CASE(
                   pike::session::SubmitPrompt{.prompt = "hello"}})
               .has_value());
   const pike::session::ReadModelBase snap = (*runtime)->Session().Snapshot();
-  // SessionInfoRecord ("rt-test") + initial SystemMessageRecord +
-  // UserPromptRecord + AssistantTurnRecord.
-  REQUIRE(snap.records.size() == 4);
-  CHECK(std::holds_alternative<pike::session::SystemMessageRecord>(
-      snap.records[1].record));
+  // SessionGenesisRecord + UserPromptRecord + AssistantTurnRecord (session name
+  // "rt-test" is stored directly in SQLite session metadata).
+  REQUIRE(snap.records.size() == 3);
+  CHECK(snap.session_name == "rt-test");
+  CHECK(std::holds_alternative<pike::session::SessionGenesisRecord>(
+      snap.records[0].record));
   const auto* assistant =
-      std::get_if<pike::session::AssistantTurnRecord>(&snap.records[3].record);
+      std::get_if<pike::session::AssistantTurnRecord>(&snap.records[2].record);
   REQUIRE(assistant != nullptr);
-  CHECK(assistant->text == "Hello, world 🎉");
-  CHECK(assistant->stop_reason == "stop");
+  if (assistant != nullptr) {
+    CHECK(assistant->text == "Hello, world 🎉");
+    CHECK(assistant->stop_reason == "stop");
+  }
 
   // SwitchModel succeeds on mock and keeps active model empty for mock.
   REQUIRE((*runtime)->SwitchModel("mock").has_value());
@@ -490,7 +394,7 @@ TEST_CASE(
     CHECK(snap.resources.enable_skill_commands);
     CHECK(snap.resources.keybindings.exists);
     const auto expected_session_dir =
-        pike::session::DefaultSessionDirForCwd(workspace, custom_sessions);
+        pike::session::ResolveSessionDir({}, workspace);
     REQUIRE(expected_session_dir.has_value());
     CHECK(snap.session_dir == *expected_session_dir);
     REQUIRE(snap.resources.context_files.size() == 1);
@@ -581,8 +485,8 @@ TEST_CASE(
   CHECK((*runtime)->Session().Snapshot().resources.reload_generation == 2);
 
   // 4. Submit a prompt template invocation `/greet "Pike World"`.
-  //    Expect an incremental SystemMessageRecord delta (addendum + updated
-  //    project_context + skills + rules) AND expanded user prompt text.
+  //    Expect a cache-monotonic RuntimeContextDeltaRecord (keeping the Turn 1
+  //    SessionGenesisRecord untouched!) AND expanded user prompt text.
   REQUIRE((*runtime)
               ->Session()
               .Submit(pike::session::SessionCommand{pike::session::SubmitPrompt{
@@ -590,36 +494,21 @@ TEST_CASE(
               .has_value());
   {
     const pike::session::ReadModelBase snap = (*runtime)->Session().Snapshot();
-    REQUIRE(snap.records.size() == 8);  // 5 + system delta + user + assistant
-    const auto* sys_delta = std::get_if<pike::session::SystemMessageRecord>(
-        &snap.records[5].record);
-    REQUIRE(sys_delta != nullptr);
-    bool has_updated_context = false;
-    bool has_skills = false;
-    bool has_addendum = false;
-    bool has_unchanged_preamble = false;
-    for (const auto& sec : sys_delta->sections) {
-      if (sec.name == "project_context" && sec.value.has_value() &&
-          sec.value->find("workspace context v2") != std::string::npos) {
-        has_updated_context = true;
-      }
-      if (sec.name == "skills" && sec.value.has_value() &&
-          sec.value->find("proj-skill") != std::string::npos) {
-        has_skills = true;
-      }
-      if (sec.name == "addendum" && sec.value.has_value() &&
-          sec.value->find("project append v1") != std::string::npos) {
-        has_addendum = true;
-      }
-      if (sec.name == "preamble") {
-        has_unchanged_preamble = true;
-      }
-    }
-    CHECK(has_updated_context);
-    CHECK(has_skills);
-    CHECK(has_addendum);
-    // Unchanged preamble section is omitted from the incremental delta!
-    CHECK_FALSE(has_unchanged_preamble);
+    REQUIRE(snap.records.size() == 8);  // 5 + runtime delta + user + assistant
+    const auto* genesis = std::get_if<pike::session::SessionGenesisRecord>(
+        &snap.records[0].record);
+    REQUIRE(genesis != nullptr);
+    CHECK(genesis->frozen_system_prompt.find("workspace context v1") !=
+          std::string::npos);
+
+    const auto* rt_delta =
+        std::get_if<pike::session::RuntimeContextDeltaRecord>(
+            &snap.records[5].record);
+    REQUIRE(rt_delta != nullptr);
+    CHECK(rt_delta->kind == "resources_reload");
+    CHECK(rt_delta->content.find("workspace context v2") != std::string::npos);
+    CHECK(rt_delta->content.find("proj-skill") != std::string::npos);
+    CHECK(rt_delta->content.find("project append v1") != std::string::npos);
 
     const auto* user_rec =
         std::get_if<pike::session::UserPromptRecord>(&snap.records[6].record);
@@ -932,7 +821,7 @@ TEST_CASE(
     CHECK(snap.mcp_servers[0].state == "connected");
     CHECK(snap.mcp_servers[0].tool_count == 2);
 
-    // Subsequent prompt commits a SystemMessageRecord including MCP Servers.
+    // Subsequent prompt commits a SessionGenesisRecord including MCP Servers.
     REQUIRE((*runtime)
                 ->Session()
                 .Submit(pike::session::SessionCommand{
@@ -941,14 +830,12 @@ TEST_CASE(
     const auto after_turn = (*runtime)->Session().Snapshot();
     bool saw_mcp_section = false;
     for (const auto& rec : after_turn.records) {
-      if (const auto* sys =
-              std::get_if<pike::session::SystemMessageRecord>(&rec.record)) {
-        for (const auto& sec : sys->sections) {
-          if (sec.value.has_value() &&
-              sec.value->find("MCP Servers:") != std::string::npos &&
-              sec.value->find("demo") != std::string::npos) {
-            saw_mcp_section = true;
-          }
+      if (const auto* gen =
+              std::get_if<pike::session::SessionGenesisRecord>(&rec.record)) {
+        if (gen->frozen_system_prompt.find("MCP Servers:") !=
+                std::string::npos &&
+            gen->frozen_system_prompt.find("demo") != std::string::npos) {
+          saw_mcp_section = true;
         }
       }
     }
@@ -1035,38 +922,31 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "FrontendRuntime: RefreshModels updates catalog, scoped models, and "
-    "adapter routing while respecting offline mode") {
+    "FrontendRuntime: zero-daemon ModelRouter catalog, custom provider routes, "
+    "and RefreshModels") {
   TempDir dir;
   REQUIRE_FALSE(dir.Path().empty());
-  const std::string catalog_path = dir.Path() + "/models.json";
-  const std::string counter_path = dir.Path() + "/hits.txt";
-
-  const std::string catalog_v1 = R"({"data":[
-    {"id":"anthropic/claude-v1","provider":"anthropic","context_window":200000,"reasoning_levels":["low","high"]}
-  ]})";
-  const std::string catalog_v2 = R"({"data":[
-    {"id":"anthropic/claude-v1","provider":"anthropic","context_window":200000,"reasoning_levels":["low","high"]},
-    {"id":"anthropic/claude-v2","provider":"anthropic","context_window":256000,"reasoning_levels":["medium","high","max"]},
-    {"id":"openai/gpt-new","provider":"openai","context_window":128000}
-  ]})";
-  REQUIRE(WriteFile(catalog_path, catalog_v1));
-
-  ForkedLoopbackGateway gateway{catalog_path, counter_path};
-  REQUIRE(gateway.ok());
+  const std::string agent_dir = dir.Path() + "/agent";
+  REQUIRE(std::system(("mkdir -p '" + agent_dir + "'").c_str()) == 0);
+  REQUIRE(WriteFile(agent_dir + "/config.json", R"({
+    "default_model": "anthropic/claude-sonnet-4-5",
+    "providers": {
+      "local_vllm": {
+        "protocol": "openai_chat_completions",
+        "base_url": "http://127.0.0.1:8000/v1"
+      }
+    }
+  })"));
 
   ScopedEnv env_provider{"PIKE_PROVIDER", std::nullopt};
-  ScopedEnv env_gw_url{"PIKE_GATEWAY_URL", std::nullopt};
-  ScopedEnv env_gw_key{"PIKE_GATEWAY_KEY", std::nullopt};
-  ScopedEnv env_magpie_url{"PIKE_MAGPIE_URL", gateway.BaseUrl()};
-  ScopedEnv env_magpie_key{"PIKE_MAGPIE_KEY", std::string{"test-key"}};
   ScopedEnv env_model{"PIKE_MODEL", std::nullopt};
   ScopedEnv env_offline{"PIKE_OFFLINE", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
-  ScopedEnv env_agent{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
 
-  SUBCASE("online refresh discovers newly added gateway models") {
+  SUBCASE(
+      "native ModelRouter opens offline with BuiltinCatalog + custom routes") {
     FrontendRuntime::Options opts;
     opts.session = pike::session::SessionOpenSpec::InMemory();
     opts.tools.no_mcp = true;
@@ -1074,15 +954,18 @@ TEST_CASE(
     auto runtime = FrontendRuntime::Open(std::move(opts));
     REQUIRE(runtime.has_value());
 
-    REQUIRE((*runtime)->AvailableModels().size() == 1);
-    CHECK((*runtime)->ModelIds() ==
-          std::vector<std::string>{"anthropic/claude-v1"});
-    REQUIRE((*runtime)->ScopedModels().size() == 1);
-    CHECK_FALSE((*runtime)->SwitchModel("anthropic/claude-v2").has_value());
-    const int hits_before = ReadIntFile(counter_path);
-    CHECK(hits_before == 1);
+    CHECK(!(*runtime)->AvailableModels().empty());
+    CHECK((*runtime)->ActiveModel() == "anthropic/claude-sonnet-4-5");
+    CHECK((*runtime)->ProviderName() == "anthropic");
+    REQUIRE(!(*runtime)->ScopedModels().empty());
 
-    REQUIRE(WriteFile(catalog_path, catalog_v2));
+    // Switching to OpenAI or custom local_vllm route succeeds without an API
+    // key at switch time (keys are resolved lazily when streaming).
+    REQUIRE((*runtime)->SwitchModel("openai/gpt-5.2-codex").has_value());
+    CHECK((*runtime)->ProviderName() == "openai");
+    REQUIRE((*runtime)->SwitchModel("local_vllm/qwen-coder").has_value());
+    CHECK((*runtime)->ProviderName() == "local_vllm");
+    CHECK_FALSE((*runtime)->SwitchModel("missing_prov/foo").has_value());
 
     std::optional<pike::Result<std::size_t>> refresh_res;
     pike::AsyncOp op =
@@ -1092,79 +975,11 @@ TEST_CASE(
     REQUIRE(
         (*runtime)
             ->Loop()
-            .RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
+            .RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{2})
             .has_value());
     REQUIRE(refresh_res.has_value());
     REQUIRE(refresh_res->has_value());
-    CHECK(**refresh_res == 3);
-    CHECK(ReadIntFile(counter_path) == hits_before + 1);
-
-    REQUIRE((*runtime)->AvailableModels().size() == 3);
-    CHECK((*runtime)->ModelIds().size() == 3);
-    REQUIRE((*runtime)->ScopedModels().size() == 2);
-    CHECK((*runtime)->ScopedModels()[0].model.id == "anthropic/claude-v1");
-    CHECK((*runtime)->ScopedModels()[1].model.id == "anthropic/claude-v2");
-
-    // Routing adapter metadata was updated so switching to the new model works.
-    REQUIRE((*runtime)->SwitchModel("anthropic/claude-v2").has_value());
-    CHECK((*runtime)->ActiveModel() == "anthropic/claude-v2");
-    const auto info = (*runtime)->CurrentModelInfo();
-    REQUIRE(info.has_value());
-    CHECK(info->context_window == 256000);
-
-    // Superseding an in-flight RefreshModels completes the first OpId cleanly.
-    const std::string catalog_v3 = R"({"data":[
-      {"id":"openai/gpt-new","provider":"openai","context_window":128000}
-    ]})";
-    REQUIRE(WriteFile(catalog_path, catalog_v3));
-    pike::AsyncOp first_op = (*runtime)->RefreshModels({});
-    std::optional<pike::Result<std::size_t>> second_res;
-    pike::AsyncOp second_op =
-        (*runtime)->RefreshModels([&second_res](pike::Result<std::size_t> r) {
-          second_res = std::move(r);
-        });
-    REQUIRE((*runtime)
-                ->Loop()
-                .RunUntil(first_op.op,
-                          pike::EventLoop::Now() + std::chrono::seconds{2})
-                .has_value());
-    REQUIRE((*runtime)
-                ->Loop()
-                .RunUntil(second_op.op,
-                          pike::EventLoop::Now() + std::chrono::seconds{5})
-                .has_value());
-    REQUIRE(second_res.has_value());
-    REQUIRE(second_res->has_value());
-    CHECK(**second_res == 1);
-    // Removed active model ("anthropic/claude-v2") falls back and syncs both
-    // FrontendRuntime and SessionCoordinator.
-    CHECK((*runtime)->ActiveModel() == "openai/gpt-new");
-    CHECK((*runtime)->Session().Snapshot().model == "openai/gpt-new");
-  }
-
-  SUBCASE("offline mode skips network refresh and preserves cached snapshot") {
-    REQUIRE(WriteFile(catalog_path, catalog_v1));
-    FrontendRuntime::Options opts;
-    opts.session = pike::session::SessionOpenSpec::InMemory();
-    opts.tools.no_mcp = true;
-    opts.offline = true;
-    auto runtime = FrontendRuntime::Open(std::move(opts));
-    REQUIRE(runtime.has_value());
-    const int hits_before = ReadIntFile(counter_path);
-
-    REQUIRE(WriteFile(catalog_path, catalog_v2));
-
-    std::optional<pike::Result<std::size_t>> refresh_res;
-    pike::AsyncOp op =
-        (*runtime)->RefreshModels([&refresh_res](pike::Result<std::size_t> r) {
-          refresh_res = std::move(r);
-        });
-    REQUIRE(refresh_res.has_value());
-    REQUIRE(refresh_res->has_value());
-    CHECK(**refresh_res == 1);
-    CHECK(ReadIntFile(counter_path) == hits_before);
-    CHECK((*runtime)->AvailableModels().size() == 1);
-    (void)op;
+    CHECK(**refresh_res == (*runtime)->AvailableModels().size());
   }
 
   SUBCASE("MockAdapter refresh is a deterministic synchronous no-op") {

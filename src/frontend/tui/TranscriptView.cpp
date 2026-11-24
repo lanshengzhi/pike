@@ -686,47 +686,6 @@ std::vector<std::string> RenderCompactionRecord(
                            options);
 }
 
-std::vector<std::string> RenderCustomMessageRecord(
-    const pike::session::CustomMessageRecord& value, int width,
-    const Theme& theme, const TranscriptRenderOptions& options) {
-  if (!value.display) {
-    return {};
-  }
-  const OutputLayout layout = ComputeOutputLayout(options.output_pad, width);
-
-  const std::string type_name =
-      value.custom_type.empty() ? std::string{"custom"}
-                                : SanitizeUntrustedOneLine(value.custom_type);
-  std::vector<std::string> content;
-  const std::string label_line = theme.Fg(ThemeToken::kCustomMessageLabel,
-                                          theme.Bold("[" + type_name + "]"));
-  for (const std::string& wline : WrapAnsiText(label_line, layout.content_w)) {
-    content.push_back(wline);
-  }
-
-  std::string body_text = value.content_text;
-  if (body_text.empty() && !value.content_blocks.empty()) {
-    for (const pike::ai::ContentBlock& blk : value.content_blocks) {
-      if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
-        if (!body_text.empty()) {
-          body_text.push_back('\n');
-        }
-        body_text += tb->text;
-      }
-    }
-  }
-  if (!TrimAscii(body_text).empty()) {
-    content.emplace_back();
-    const std::vector<std::string> md_lines = RenderMarkdownLines(
-        body_text, layout.content_w, theme, MakeMarkdownOptions(options));
-    content.insert(content.end(), md_lines.begin(), md_lines.end());
-  }
-
-  return RenderBoxedLines(content, width, layout.pad,
-                          ThemeToken::kCustomMessageBg,
-                          theme.FgSgr(ThemeToken::kCustomMessageText), theme);
-}
-
 }  // namespace
 
 std::vector<std::string> TranscriptView::RenderRecord(
@@ -759,19 +718,16 @@ std::vector<std::string> TranscriptView::RenderRecord(
         } else if constexpr (std::is_same_v<
                                  T, pike::session::CompactionBoundaryRecord>) {
           return RenderCompactionRecord(value, width, theme, options);
-        } else if constexpr (std::is_same_v<
-                                 T, pike::session::CustomMessageRecord>) {
-          return RenderCustomMessageRecord(value, width, theme, options);
         } else if constexpr (
-            std::is_same_v<T, pike::session::SystemMessageRecord> ||
+            std::is_same_v<T, pike::session::SessionGenesisRecord> ||
+            std::is_same_v<T, pike::session::RuntimeContextDeltaRecord> ||
             std::is_same_v<T, pike::session::ModelChangeRecord> ||
             std::is_same_v<T, pike::session::ThinkingLevelChangeRecord> ||
             std::is_same_v<T, pike::session::UsageRecord> ||
-            std::is_same_v<T, pike::session::ContextEditRecord> ||
             std::is_same_v<T, pike::session::LabelRecord> ||
             std::is_same_v<T, pike::session::SessionInfoRecord> ||
-            std::is_same_v<T, pike::session::CustomEntryRecord> ||
-            std::is_same_v<T, pike::session::UnknownEntryRecord>) {
+            std::is_same_v<T, pike::session::CheckpointRecord> ||
+            std::is_same_v<T, pike::session::SubagentExecutionRecord>) {
           return {};
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");

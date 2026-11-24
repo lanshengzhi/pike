@@ -3,9 +3,9 @@
 #include <glaze/glaze.hpp>
 
 #include "../session/TempSessionDb.hpp"
-#include "PikeE2ERunner.hpp"
 #include "ConversationHistory.hpp"
-#include "JournalWriter.hpp"
+#include "PikeE2ERunner.hpp"
+#include "SqliteSessionStore.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
 #include <cstdio>
@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <sys/stat.h>
+#include <system_error>
 #include <unistd.h>
 #include <vector>
 
@@ -32,10 +33,8 @@ class TempDir {
   }
   ~TempDir() {
     if (!path_.empty()) {
-      const std::string cmd = "rm -rf '" + path_ + "'";
-      if (std::system(cmd.c_str()) != 0) {
-        // Best-effort cleanup.
-      }
+      std::error_code ec;
+      std::filesystem::remove_all(path_, ec);
     }
   }
   TempDir(const TempDir&) = delete;
@@ -86,8 +85,8 @@ std::vector<std::string> MockEnv(const std::string& session_dir,
 }  // namespace
 
 TEST_CASE(
-    "Session E2E: JSONL v3 session persistence and --session / --continue "
-    "continue it") {
+    "Session E2E: SQLite WAL session persistence, --session, --continue, and "
+    "--export JSONL import") {
   pike::test::TempSessionDb temp;
   TempDir capture_first{"/tmp/pike-session-capture-XXXXXX"};
   TempDir capture_session{"/tmp/pike-session-capture-XXXXXX"};
@@ -105,19 +104,18 @@ TEST_CASE(
   CHECK(first.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
   CHECK(first.stderr_text.empty());
 
-  auto writer = pike::session::JournalWriter::Open(temp.path());
-  REQUIRE(writer.has_value());
-  auto listed = writer->ListSessions();
+  auto store = pike::session::SqliteSessionStore::Open(temp.path());
+  REQUIRE(store.has_value());
+  auto listed = store->ListSessions();
   REQUIRE(listed.has_value());
   REQUIRE(listed->size() == 1);
   const std::string session_id = (*listed)[0].session_id;
-  const std::string session_file = (*listed)[0].path;
+  const std::string session_locator = (*listed)[0].path;
   CHECK((*listed)[0].name == "my named session");
   CHECK((*listed)[0].title == "my named session");
-  CHECK(session_file.ends_with(".jsonl"));
-  // SystemMessage + UserPrompt + AssistantTurn (all `type: "message"` entries,
-  // matching pi's SessionInfo.messageCount).
-  CHECK((*listed)[0].message_count == 3);
+  CHECK(pike::session::SplitSessionLocator(session_locator).has_value());
+  // UserPrompt + AssistantTurn counted as messages.
+  CHECK((*listed)[0].message_count == 2);
 
   // --session accepts a prefix of the session ID.
   const std::string prefix = session_id.substr(0, 8);
@@ -154,22 +152,42 @@ TEST_CASE(
   CHECK(cont_messages[2]["content"].get_string() == "second prompt");
   CHECK(cont_messages[4]["content"].get_string() == "third prompt");
 
-  // --session also accepts a direct file path.
-  const RunResult by_path =
-      RunPike({"--session", session_file, "--print", "fourth prompt"},
+  // --session also accepts a direct <db>#<id> locator.
+  const RunResult by_locator =
+      RunPike({"--session", session_locator, "--print", "fourth prompt"},
               MockEnv(temp.path(), capture_continue.path()));
-  CHECK(by_path.exit_code == 0);
+  CHECK(by_locator.exit_code == 0);
 
-  auto snapshot = writer->LoadSession(session_id);
+  auto snapshot = store->LoadSession(session_id);
   REQUIRE(snapshot.has_value());
   const auto* last_assistant = std::get_if<pike::session::AssistantTurnRecord>(
       &snapshot->records.back().record);
   REQUIRE(last_assistant != nullptr);
   CHECK(last_assistant->stop_reason == "stop");
+
+  // --export writes a portable pike_session_v1 JSONL file that --session can
+  // import into a brand-new session directory!
+  const std::string export_jsonl = temp.path() + "/exported.jsonl";
+  const RunResult exported =
+      RunPike({"--session", session_id, "--export", export_jsonl},
+              MockEnv(temp.path(), capture_continue.path()));
+  CHECK(exported.exit_code == 0);
+  std::error_code ec;
+  CHECK(std::filesystem::is_regular_file(export_jsonl, ec));
+
+  pike::test::TempSessionDb imported_db;
+  TempDir capture_import{"/tmp/pike-session-capture-XXXXXX"};
+  const RunResult imported_run =
+      RunPike({"--session", export_jsonl, "--print", "fifth prompt"},
+              MockEnv(imported_db.path(), capture_import.path()));
+  CHECK(imported_run.exit_code == 0);
+  const auto imp_req = ReadJsonFile(capture_import.path() + "/request-0.json");
+  REQUIRE(imp_req.has_value());
+  CHECK((*imp_req)["messages"].get_array().size() == 9);
 }
 
 TEST_CASE(
-    "Session E2E: --fork creates a new session file linked via parentSession "
+    "Session E2E: --fork creates a new session linked via parentSession "
     "and leaves the source untouched") {
   pike::test::TempSessionDb temp;
   TempDir capture_first{"/tmp/pike-session-capture-XXXXXX"};
@@ -182,9 +200,9 @@ TEST_CASE(
                                   MockEnv(temp.path(), capture_first.path()));
   REQUIRE(first.exit_code == 0);
 
-  auto writer = pike::session::JournalWriter::Open(temp.path());
-  REQUIRE(writer.has_value());
-  auto listed = writer->ListSessions();
+  auto store = pike::session::SqliteSessionStore::Open(temp.path());
+  REQUIRE(store.has_value());
+  auto listed = store->ListSessions();
   REQUIRE(listed.has_value());
   REQUIRE(listed->size() == 1);
   const std::string origin_id = (*listed)[0].session_id;
@@ -197,7 +215,6 @@ TEST_CASE(
   CHECK(forked.exit_code == 0);
   CHECK(forked.stderr_text.empty());
 
-  // The forked run carried the origin conversation into its first request.
   const auto fork_request =
       ReadJsonFile(capture_fork.path() + "/request-0.json");
   REQUIRE(fork_request.has_value());
@@ -207,8 +224,7 @@ TEST_CASE(
   CHECK(fork_messages[1]["role"].get_string() == "assistant");
   CHECK(fork_messages[2]["content"].get_string() == "forked prompt");
 
-  // Two sessions now exist: origin is untouched, fork points to parentSession.
-  auto after_list = writer->ListSessions();
+  auto after_list = store->ListSessions();
   REQUIRE(after_list.has_value());
   REQUIRE(after_list->size() == 2);
   std::string forked_id;
@@ -232,15 +248,14 @@ TEST_CASE(
   REQUIRE(!temp.path().empty());
   REQUIRE(!capture.path().empty());
 
-  // --no-session must not create the session directory or any file.
+  std::error_code ec;
   const RunResult ephemeral =
       RunPike({"--no-session", "--session-dir", temp.path(), "--print",
                "ephemeral prompt"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
   CHECK(ephemeral.exit_code == 0);
-  CHECK(!std::filesystem::exists(temp.path()));
+  CHECK(!std::filesystem::exists(temp.path(), ec));
 
-  // --session-id creates a new session with the requested ID, then reuses it.
   const RunResult first =
       RunPike({"--session-id", "my-custom.id_1", "--session-dir", temp.path(),
                "--print", "first"},
@@ -312,10 +327,11 @@ TEST_CASE(
   REQUIRE(!temp.path().empty());
   const std::string path = temp.path();
 
+  std::error_code ec;
   const auto listed = pike::session::ListPersistedSessions(path);
   REQUIRE(listed.has_value());
   CHECK(listed->empty());
-  CHECK(!std::filesystem::exists(path));
+  CHECK(!std::filesystem::exists(path, ec));
 }
 
 TEST_CASE("Session E2E: an early failed run leaves no empty session listed") {
@@ -336,10 +352,10 @@ TEST_CASE("Session E2E: an early failed run leaves no empty session listed") {
 }
 
 TEST_CASE(
-    "Session E2E: ListPersistedSessions lists JSONL sessions inside a "
+    "Session E2E: ListPersistedSessions lists SQLite sessions inside a "
     "read-only directory") {
   if (::geteuid() == 0) {
-    return;  // Root bypasses directory permissions.
+    return;
   }
   pike::test::TempSessionDb temp;
   TempDir capture{"/tmp/pike-session-capture-XXXXXX"};

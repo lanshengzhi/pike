@@ -4,7 +4,7 @@
 #include "pike/ai/ModelMessage.hpp"
 #include "ContextCompiler.hpp"
 #include "ConversationHistory.hpp"
-#include "JournalWriter.hpp"
+#include "SqliteSessionStore.hpp"
 #include "TempSessionDb.hpp"
 
 #include <absl/container/inlined_vector.h>
@@ -19,7 +19,7 @@ using pike::session::AssistantTurnRecord;
 using pike::session::ContextCompiler;
 using pike::session::ConversationHistory;
 using pike::session::ConversationRecord;
-using pike::session::JournalWriter;
+using pike::session::SqliteSessionStore;
 using pike::session::ToolExecutionRecord;
 using pike::session::UserPromptRecord;
 
@@ -102,7 +102,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ConversationHistory: persisted branch tree reloads in a fresh writer") {
+    "ConversationHistory: persisted branch tree reloads in a fresh SQLite "
+    "store") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
   std::string session_id;
@@ -110,9 +111,9 @@ TEST_CASE(
   std::string fork_id;
 
   {
-    auto writer = JournalWriter::Open(temp.path());
-    REQUIRE(writer.has_value());
-    auto created = ConversationHistory::Create(*writer);
+    auto store = SqliteSessionStore::Open(temp.path());
+    REQUIRE(store.has_value());
+    auto created = ConversationHistory::Create(*store);
     REQUIRE(created.has_value());
     session_id = std::string{created->session_id()};
 
@@ -136,9 +137,9 @@ TEST_CASE(
     REQUIRE(branch_answer.has_value());
   }
 
-  auto writer = JournalWriter::Open(temp.path());
-  REQUIRE(writer.has_value());
-  auto loaded = ConversationHistory::Load(*writer, session_id);
+  auto store = SqliteSessionStore::Open(temp.path());
+  REQUIRE(store.has_value());
+  auto loaded = ConversationHistory::Load(*store, session_id);
   REQUIRE(loaded.has_value());
   CHECK(loaded->active_cursor() != root_id);
   CHECK(loaded->LineageIds() ==
@@ -153,7 +154,7 @@ TEST_CASE(
   REQUIRE(followup.has_value());
   const std::string continued = std::string{loaded->active_cursor()};
 
-  auto reopened = JournalWriter::Open(temp.path());
+  auto reopened = SqliteSessionStore::Open(temp.path());
   REQUIRE(reopened.has_value());
   auto resumed = ConversationHistory::Load(*reopened, session_id);
   REQUIRE(resumed.has_value());
@@ -169,40 +170,39 @@ TEST_CASE(
     "record") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
-  auto writer = JournalWriter::Open(temp.path());
-  REQUIRE(writer.has_value());
+  auto store = SqliteSessionStore::Open(temp.path());
+  REQUIRE(store.has_value());
 
-  auto created = ConversationHistory::Create(*writer, "aborted run");
+  auto created = ConversationHistory::Create(*store, "aborted run");
   REQUIRE(created.has_value());
   CHECK(!created->session_id().empty());
   CHECK(created->entries().empty());
 
   // A process that exits before committing a record leaves no listed session.
-  auto before = writer->ListSessions();
+  auto before = store->ListSessions();
   REQUIRE(before.has_value());
   CHECK(before->empty());
 
   auto first =
       created->Append(UserPromptRecord{.text = "first durable record"});
   REQUIRE(first.has_value());
-  auto after = writer->ListSessions();
+  auto after = store->ListSessions();
   REQUIRE(after.has_value());
   REQUIRE(after->size() == 1);
   CHECK((*after)[0].session_id == created->session_id());
-  // session_info ("aborted run") + first UserPromptRecord.
-  CHECK((*after)[0].record_count == 2);
+  CHECK((*after)[0].record_count == 1);
   CHECK((*after)[0].active_record_id == *first);
   CHECK((*after)[0].title == "aborted run");
 }
 
 TEST_CASE(
-    "ConversationHistory: moving transfers the journal binding and empties the "
+    "ConversationHistory: moving transfers the store binding and empties the "
     "source") {
   pike::test::TempSessionDb temp;
   REQUIRE(!temp.path().empty());
-  auto writer = JournalWriter::Open(temp.path());
-  REQUIRE(writer.has_value());
-  auto created = ConversationHistory::Create(*writer, "moved session");
+  auto store = SqliteSessionStore::Open(temp.path());
+  REQUIRE(store.has_value());
+  auto created = ConversationHistory::Create(*store, "moved session");
   REQUIRE(created.has_value());
   const std::string session_id{created->session_id()};
 
@@ -214,10 +214,9 @@ TEST_CASE(
 
   auto record = moved.Append(UserPromptRecord{.text = "after move"});
   REQUIRE(record.has_value());
-  auto listed = writer->ListSessions();
+  auto listed = store->ListSessions();
   REQUIRE(listed.has_value());
   REQUIRE(listed->size() == 1);
   CHECK((*listed)[0].session_id == session_id);
-  // session_info ("moved session") + UserPromptRecord.
-  CHECK((*listed)[0].record_count == 2);
+  CHECK((*listed)[0].record_count == 1);
 }

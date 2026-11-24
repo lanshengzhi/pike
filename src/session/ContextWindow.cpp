@@ -3,11 +3,7 @@
 #include "ConversationHistory.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 
-#include <algorithm>
-#include <string>
 #include <type_traits>
-#include <unordered_map>
-#include <utility>
 #include <variant>
 #include <vector>
 
@@ -34,24 +30,24 @@ bool IsVisibleContent(const ConversationRecord& record) noexcept {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, UserPromptRecord> ||
                       std::is_same_v<T, ToolExecutionRecord> ||
-                      std::is_same_v<T, CustomMessageRecord>) {
+                      std::is_same_v<T, SubagentExecutionRecord>) {
           return true;
+        } else if constexpr (std::is_same_v<T, RuntimeContextDeltaRecord>) {
+          return !value.content.empty();
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
           return value.stop_reason != "aborted" && value.stop_reason != "error";
         } else if constexpr (std::is_same_v<T, UserBashRecord>) {
           return !value.exclude_from_context;
         } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
           return !value.summary.empty();
-        } else if constexpr (std::is_same_v<T, SystemMessageRecord> ||
+        } else if constexpr (std::is_same_v<T, SessionGenesisRecord> ||
                              std::is_same_v<T, ModelChangeRecord> ||
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||
                              std::is_same_v<T, UsageRecord> ||
                              std::is_same_v<T, CompactionBoundaryRecord> ||
-                             std::is_same_v<T, ContextEditRecord> ||
                              std::is_same_v<T, LabelRecord> ||
                              std::is_same_v<T, SessionInfoRecord> ||
-                             std::is_same_v<T, CustomEntryRecord> ||
-                             std::is_same_v<T, UnknownEntryRecord>) {
+                             std::is_same_v<T, CheckpointRecord>) {
           return false;
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");
@@ -80,11 +76,6 @@ ActiveWindow ResolveActiveWindow(
       std::get<CompactionBoundaryRecord>(*entries[window.last_boundary].record);
   window.previous_summary = boundary.summary;
 
-  // Resolve the retained suffix. A stable id wins; the pi convention
-  // `firstKeptEntryId == compaction.id` explicitly means zero pre-compaction
-  // entries are kept. The durable record count is the fallback for detached
-  // in-memory runs, legacy boundaries, or a fork that removed the identified
-  // record.
   std::size_t kept_start = window.last_boundary;
   bool resolved = false;
   if (!boundary.first_kept_record_id.empty()) {
@@ -108,8 +99,6 @@ ActiveWindow ResolveActiveWindow(
     kept_start = window.last_boundary - boundary.kept_record_count;
   }
 
-  // Never reopen an older boundary summary inside the retained suffix: the
-  // model-visible chain is always one summary followed by retained records.
   std::size_t min_start = 0;
   for (std::size_t i = window.last_boundary; i > 0; --i) {
     if (IsCompactionBoundary(*entries[i - 1].record)) {
@@ -121,9 +110,7 @@ ActiveWindow ResolveActiveWindow(
     }
   }
 
-  // A retained suffix must not start with an orphan tool result; walking back
-  // includes the assistant tool call that produced it without crossing an
-  // earlier boundary.
+  // Never begin a retained suffix with an orphan tool result.
   while (kept_start > min_start && kept_start < window.last_boundary &&
          IsToolResult(*entries[kept_start].record)) {
     --kept_start;
@@ -131,133 +118,6 @@ ActiveWindow ResolveActiveWindow(
 
   window.span_start = kept_start;
   return window;
-}
-
-namespace {
-
-struct SystemMessageAccumulator {
-  std::vector<std::string> content_parts;
-  std::vector<std::pair<std::string, std::string>> ordered_sections;
-  std::vector<pike::ai::ToolSchema> ordered_tools;
-  std::int64_t first_timestamp = 0;
-  bool saw_any = false;
-
-  void ApplySectionDelta(const SystemSectionDelta& delta) {
-    if (!delta.value.has_value()) {
-      ordered_sections.erase(
-          std::remove_if(
-              ordered_sections.begin(), ordered_sections.end(),
-              [&](const auto& kv) { return kv.first == delta.name; }),
-          ordered_sections.end());
-      return;
-    }
-    for (auto& kv : ordered_sections) {
-      if (kv.first == delta.name) {
-        kv.second = *delta.value;
-        return;
-      }
-    }
-    ordered_sections.emplace_back(delta.name, *delta.value);
-  }
-
-  void ApplyToolAdded(const pike::ai::ToolSchema& added) {
-    for (auto& existing : ordered_tools) {
-      if (existing.name == added.name) {
-        existing = added;
-        return;
-      }
-    }
-    ordered_tools.push_back(added);
-  }
-
-  void Apply(const SystemMessageRecord& msg) {
-    if (!saw_any) {
-      saw_any = true;
-      first_timestamp = msg.timestamp_ms;
-    }
-    if (!msg.content.empty()) {
-      content_parts.push_back(msg.content);
-    }
-    for (const SystemSectionDelta& delta : msg.sections) {
-      ApplySectionDelta(delta);
-    }
-    for (const std::string& removed : msg.tools_removed) {
-      ordered_tools.erase(
-          std::remove_if(
-              ordered_tools.begin(), ordered_tools.end(),
-              [&](const pike::ai::ToolSchema& t) { return t.name == removed; }),
-          ordered_tools.end());
-    }
-    for (const pike::ai::ToolSchema& added : msg.tools_added) {
-      ApplyToolAdded(added);
-    }
-  }
-};
-
-}  // namespace
-
-std::optional<SystemMessageRecord> ReplayActiveSystemMessage(
-    std::span<const LineageEntry> entries, const ActiveWindow& window) {
-  SystemMessageAccumulator acc;
-  const std::size_t count = entries.size();
-  std::size_t start_index = 0;
-
-  if (window.last_boundary < count) {
-    const auto& boundary = std::get<CompactionBoundaryRecord>(
-        *entries[window.last_boundary].record);
-    if (boundary.system_message.has_value()) {
-      acc.Apply(*boundary.system_message);
-      // Pre-compaction system messages are already folded into
-      // boundary.system_message; replay post-compaction deltas only.
-      start_index = window.last_boundary + 1;
-    }
-  }
-
-  for (std::size_t i = start_index; i < count; ++i) {
-    if (const auto* sys = std::get_if<SystemMessageRecord>(entries[i].record)) {
-      acc.Apply(*sys);
-    }
-  }
-
-  if (!acc.saw_any) {
-    return std::nullopt;
-  }
-
-  SystemMessageRecord result;
-  for (std::size_t i = 0; i < acc.content_parts.size(); ++i) {
-    if (i > 0) {
-      result.content += "\n\n";
-    }
-    result.content += acc.content_parts[i];
-  }
-  result.sections.reserve(acc.ordered_sections.size());
-  for (auto& [name, val] : acc.ordered_sections) {
-    result.sections.push_back(
-        SystemSectionDelta{.name = std::move(name), .value = std::move(val)});
-  }
-  result.tools_added = std::move(acc.ordered_tools);
-  result.timestamp_ms = acc.first_timestamp;
-  return result;
-}
-
-std::string RenderSystemMessageText(const SystemMessageRecord& message) {
-  std::string out;
-  auto append_part = [&](std::string_view part) {
-    if (part.empty()) {
-      return;
-    }
-    if (!out.empty()) {
-      out += "\n\n";
-    }
-    out.append(part.data(), part.size());
-  };
-  append_part(message.content);
-  for (const SystemSectionDelta& delta : message.sections) {
-    if (delta.value.has_value()) {
-      append_part(*delta.value);
-    }
-  }
-  return out;
 }
 
 std::vector<LineageEntry> CollectLineageEntries(

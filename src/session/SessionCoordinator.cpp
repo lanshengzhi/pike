@@ -4,7 +4,7 @@
 #include "ContextCompaction.hpp"
 #include "ConversationHistory.hpp"
 #include "GeneratedId.hpp"
-#include "JournalWriter.hpp"
+#include "SqliteSessionStore.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
@@ -116,7 +116,7 @@ void ApplyModelMetadataToConfig(SessionCoordinator::Config& config,
 ReadModelBase BuildInitialReadModel(
     const ConversationHistory& history, pike::ai::ProviderAdapter& adapter,
     pike::tools::ToolPipeline& pipeline, SessionCoordinator::Config& config,
-    const JournalWriter* journal,
+    const SqliteSessionStore* store,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
     std::optional<pike::config::ResourceSnapshot>& current_resources) {
   if (const auto info = adapter.ResolveModel(config.model); info.has_value()) {
@@ -133,7 +133,7 @@ ReadModelBase BuildInitialReadModel(
   base.session_timestamp = history.header().timestamp;
   base.session_file = std::string{history.session_file()};
   base.session_dir =
-      journal != nullptr ? std::string{journal->session_dir()} : std::string{};
+      store != nullptr ? std::string{store->session_dir()} : std::string{};
   base.cwd = std::string{history.cwd()};
   base.parent_session = std::string{history.parent_session()};
   base.session_name = history.SessionName();
@@ -151,7 +151,7 @@ ReadModelBase BuildInitialReadModel(
   base.follow_up_mode = detail::QueueDeliveryModeName(config.follow_up_mode);
   base.auto_compaction_enabled = config.compaction.enabled;
   base.auto_retry_enabled = config.auto_retry_enabled;
-  base.persisted = journal != nullptr ? journal->is_persisted() : false;
+  base.persisted = store != nullptr ? store->is_persisted() : false;
   base.active_cursor = std::string{history.active_cursor()};
   base.lineage = detail::ProjectLineage(history.LineageIds());
   base.records = detail::ProjectRecords(history);
@@ -339,29 +339,28 @@ std::string RenderBranchEntryForSummary(const ConversationRecord& record,
           text += value.command;
           text += "\nOutput: ";
           text += value.output;
-        } else if constexpr (std::is_same_v<T, CustomMessageRecord>) {
-          text = "Custom (";
-          text += value.custom_type;
-          text += "): ";
-          text += value.content_text;
         } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
           text = "Branch summary: ";
           text += value.summary;
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
           text = "Previous compaction summary: ";
           text += value.summary;
+        } else if constexpr (std::is_same_v<T, SubagentExecutionRecord>) {
+          text = "Subagent ";
+          text += value.agent_role;
+          text += ": ";
+          text += value.result_summary;
         } else if constexpr (std::is_same_v<T, ToolExecutionRecord> ||
-                             std::is_same_v<T, SystemMessageRecord> ||
+                             std::is_same_v<T, SessionGenesisRecord> ||
+                             std::is_same_v<T, RuntimeContextDeltaRecord> ||
                              std::is_same_v<T, ModelChangeRecord> ||
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||
                              std::is_same_v<T, UsageRecord> ||
-                             std::is_same_v<T, ContextEditRecord> ||
                              std::is_same_v<T, LabelRecord> ||
                              std::is_same_v<T, SessionInfoRecord> ||
-                             std::is_same_v<T, CustomEntryRecord> ||
-                             std::is_same_v<T, UnknownEntryRecord>) {
+                             std::is_same_v<T, CheckpointRecord>) {
           // Tool results and non-conversation metadata are omitted from branch
-          // summary digests (matching pi branch-summarization.ts).
+          // summary digests.
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");
         }
@@ -532,7 +531,7 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       history(owned->history),
       config(std::move(cfg)),
       broker(BuildInitialReadModel(history, adapter, pipeline, config,
-                                   &owned->journal, resource_loader,
+                                   &owned->store, resource_loader,
                                    current_resources),
              config.subscription_capacity) {
   FinishConstruction();
@@ -615,6 +614,39 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
           self->pending_tools_added.push_back(schema);
         }
       });
+  pipeline.SetSessionSearchHandler([gate_ref](
+                                       const pike::tools::SessionSearchQuery& q)
+                                       -> pike::Result<std::string> {
+    Impl* self = gate_ref->owner;
+    if (self == nullptr || self->owned == nullptr) {
+      return std::string{"No persisted session store attached."};
+    }
+    const std::string ws_filter = q.all_workspaces
+                                      ? std::string{}
+                                      : std::string{self->owned->store.cwd()};
+    PIKE_ASSIGN_OR_RETURN(
+        std::vector<SessionSearchHit> hits,
+        self->owned->store.SearchSessions(q.query, ws_filter, q.limit));
+    if (hits.empty()) {
+      return std::string{"No matching session entries found."};
+    }
+    std::string out = "Found " + std::to_string(hits.size()) +
+                      " matching session hit" + (hits.size() == 1 ? "" : "s") +
+                      ":";
+    for (std::size_t i = 0; i < hits.size(); ++i) {
+      const SessionSearchHit& hit = hits[i];
+      out += "\n" + std::to_string(i + 1) + ". session_id=" + hit.session_id;
+      if (!hit.title.empty()) {
+        out += " | title=\"" + hit.title + "\"";
+      }
+      out += " | kind=" + hit.kind +
+             " | timestamp=" + detail::FormatIsoTimestampMs(hit.created_at_ms);
+      if (!hit.snippet.empty()) {
+        out += "\n   " + hit.snippet;
+      }
+    }
+    return out;
+  });
 }
 
 pike::tools::BashSessionEnv SessionCoordinator::Impl::BuildBashSessionEnv()
@@ -639,13 +671,12 @@ void SessionCoordinator::Impl::SyncActiveToolsFromHistory() {
     if (entry == nullptr) {
       continue;
     }
-    const auto* sys = std::get_if<SystemMessageRecord>(&entry->record);
-    if (sys == nullptr || sys->tools_added.empty()) {
-      continue;
-    }
-    for (const pike::ai::ToolSchema& schema : sys->tools_added) {
-      if (!schema.name.empty()) {
-        to_activate.push_back(schema.name);
+    if (const auto* delta =
+            std::get_if<RuntimeContextDeltaRecord>(&entry->record)) {
+      for (const pike::ai::ToolSchema& schema : delta->added_tools) {
+        if (!schema.name.empty()) {
+          to_activate.push_back(schema.name);
+        }
       }
     }
   }
@@ -1289,7 +1320,7 @@ SessionCoordinator::SessionCoordinator(std::unique_ptr<Impl> impl)
 
 SessionCoordinator::~SessionCoordinator() {
   *impl_->alive = false;
-  impl_->CancelActiveRun();
+  impl_->ShutdownActiveRun();
   if (impl_->active_compact_cancel) {
     auto cancel_fn = std::move(impl_->active_compact_cancel);
     impl_->active_compact_cancel = {};

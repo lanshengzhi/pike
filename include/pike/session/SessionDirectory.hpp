@@ -7,49 +7,45 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace pike::session {
 
 // Listing projection for session selectors, `pike sessions`, and `--session`
-// resolution. Lives in its own header so frontends can discover sessions
-// without including the session-internal JournalWriter.hpp (ADR-0004,
-// ADR-0009).
+// resolution backed by `SqliteSessionStore` (ADR-0004, ADR-0014).
 struct SessionSummary {
   std::string session_id{};
-  // Full path to the persisted `.jsonl` file on disk.
+  // Unique session locator (`<db_path>#<session_id>`).
   std::string path{};
-  // Working directory recorded in the session header.
+  // Workspace directory recorded for this session.
   std::string cwd{};
-  // Optional parent session `.jsonl` path when created via fork/clone.
+  // Optional parent session locator (`<db_path>#<parent_id>` or ID) when
+  // created via fork/clone.
   std::string parent_session_path{};
   std::int64_t created_ms{0};
   std::int64_t updated_ms{0};
-  // Total persisted session entries (excluding header).
   std::size_t record_count{0};
-  // Count of `type: "message"` entries (matches pi SessionInfo.messageCount).
   std::size_t message_count{0};
   std::string active_record_id{};
-  // User-defined display name from the latest `session_info` entry, if any.
   std::string name{};
-  // First user message text (empty if no user messages yet).
   std::string first_message{};
   // Display title: `name` when non-empty, otherwise `first_message`.
   std::string title{};
 };
 
-// Resolution result for `--session <path|id>` and `--fork <path|id>`, matching
-// pi's resolveSessionPath() precedence (file path -> local exact/prefix ID ->
-// global exact/prefix ID).
+// Resolution result for `--session <path|id>` and `--fork <path|id>`.
 struct ResolvedSessionPath {
   enum class Kind : std::uint8_t {
-    kPath = 0,
-    kLocal,
-    kGlobal,
+    kPath = 0,  // External `.jsonl` file path to import.
+    kLocal,     // Matched session in workspace/session_dir SQLite DB.
+    kGlobal,    // Matched session across workspaces in SQLite DB.
     kNotFound,
   };
   Kind kind{Kind::kNotFound};
   std::string path{};
+  std::string session_id{};
+  std::string db_path{};
   std::string cwd{};
 };
 
@@ -57,75 +53,67 @@ struct ResolvedSessionPath {
 // `$HOME/.local/share/pike`.
 [[nodiscard]] Result<std::string> DefaultDataDir();
 
-// Encodes `cwd` into a safe session directory name:
-// strips leading `/` or `\` and replaces `/`, `\`, and `:` with `-`, wrapped
-// in `--...--`.
-[[nodiscard]] std::string EncodeSessionCwd(std::string_view cwd);
-
-// Computes `<data-dir>/sessions` without creating it.
-[[nodiscard]] Result<std::string> DefaultSessionsRootDir(
-    std::string_view data_dir = {});
-
-// Computes `<data-dir>/sessions/--<encoded-cwd>--` without creating it.
-// Empty `cwd` uses the current process working directory.
-[[nodiscard]] Result<std::string> DefaultSessionDirForCwd(
-    std::string_view cwd = {}, std::string_view data_dir = {});
+// Resolves the SQLite database file path (`<session_dir>/pike.db` when an
+// explicit `session_dir` or `PIKE_SESSION_DIR` is set, otherwise
+// `<data_dir>/pike.db`) without creating any directory or file.
+[[nodiscard]] Result<std::string> ResolveSessionDatabasePath(
+    std::string_view explicit_session_dir = {});
 
 // Resolves explicit `session_dir`, else `PIKE_SESSION_DIR`, else
-// `DefaultSessionDirForCwd(cwd)` without creating any directory.
+// `<data_dir>` without creating any directory.
 [[nodiscard]] Result<std::string> ResolveSessionDir(
     std::string_view explicit_session_dir = {}, std::string_view cwd = {});
 
-// Validates a caller-supplied session ID matching pi's assertValidSessionId:
-// non-empty, alphanumeric / `-` / `_` / `.`, starting and ending alphanumeric.
+// Splits `<db_path>#<session_id>` into `{db_path, session_id}` when `locator`
+// is a SQLite session locator; returns std::nullopt otherwise.
+[[nodiscard]] std::optional<std::pair<std::string, std::string>>
+SplitSessionLocator(std::string_view locator);
+
+// Validates a caller-supplied session ID: non-empty, alphanumeric / `-` / `_` /
+// `.`, starting and ending alphanumeric.
 [[nodiscard]] bool IsValidSessionId(std::string_view id) noexcept;
 
-// Lists persisted JSONL v3 sessions for `cwd` (or inside an explicit
-// `session_dir`) by scanning `.jsonl` files directly from disk with no external
-// index database. Never creates directories or files; a missing directory
-// yields an empty list.
+// Lists persisted SQLite sessions for `cwd` (or inside an explicit
+// `session_dir`). Never creates directories or database files on disk.
 [[nodiscard]] Result<std::vector<SessionSummary>> ListPersistedSessions(
     std::string_view session_dir = {}, std::string_view cwd = {});
 
-// Lists persisted JSONL v3 sessions across all project directories under
-// `<data-dir>/sessions/` (or all sessions inside an explicit `session_dir`
-// without cwd filtering). Never creates directories or files.
+// Lists persisted SQLite sessions across all workspaces in `<data_dir>/pike.db`
+// (or inside an explicit `session_dir` without cwd filtering). Never creates
+// directories or database files on disk.
 [[nodiscard]] Result<std::vector<SessionSummary>> ListAllPersistedSessions(
     std::string_view session_dir = {});
 
-// Resolves a `--session` / `--fork` argument (file path, full ID, or ID
-// prefix) against the local session directory first, then globally across all
-// project session directories.
+// Resolves a `--session` / `--fork` argument (`.jsonl` file path, locator,
+// exact ID, or ID prefix) against the local workspace first, then globally.
 [[nodiscard]] Result<ResolvedSessionPath> ResolveSessionPath(
     std::string_view arg, std::string_view cwd = {},
     std::string_view session_dir = {});
 
-// Finds the most recently modified valid JSONL session for `cwd` (used by
+// Finds the most recently updated persisted session locator for `cwd` (used by
 // `-c`/`--continue`). Returns std::nullopt when no session exists.
 [[nodiscard]] Result<std::optional<std::string>> FindMostRecentSession(
     std::string_view cwd = {}, std::string_view session_dir = {});
 
-// Finds an exact session ID match in the local session directory (used by
-// `--session-id <id>`). Returns std::nullopt when not found.
+// Finds an exact session ID match (used by `--session-id <id>`).
 [[nodiscard]] Result<std::optional<std::string>> FindSessionByExactId(
     std::string_view session_id, std::string_view cwd = {},
     std::string_view session_dir = {});
 
-// Standalone session HTML export for CLI `--export <input> [output]`. Loads
-// the JSONL v3 session file at `input_path`, renders a self-contained HTML
-// file at `output_path` (or default `pike-session-<id>.html` in `cwd`), and
-// returns the written path.
-[[nodiscard]] Result<std::string> ExportSessionFileToHtml(
-    std::string_view input_path, std::string_view output_path = {},
-    std::string_view cwd = {});
+// Standalone `pike_session_v1` JSONL export for CLI `--export <session> [out]`.
+// Exports a session (by ID, prefix, `<db>#<id>` locator, or `.jsonl` file) to
+// `output_path` (default `pike-session-<id>.jsonl` in `cwd`).
+[[nodiscard]] Result<std::string> ExportSessionToJsonl(
+    std::string_view session_arg, std::string_view output_path = {},
+    std::string_view cwd = {}, std::string_view session_dir = {});
 
-// Deletes a persisted `.jsonl` session file on disk (used by `/resume` Ctrl+D).
+// Deletes a persisted session from SQLite by `<db>#<id>` locator or session ID.
 [[nodiscard]] Result<void> DeletePersistedSession(
-    std::string_view session_path);
+    std::string_view session_locator_or_id, std::string_view session_dir = {});
 
-// Appends a JSONL v3 `session_info` record to rename a persisted `.jsonl`
-// session file on disk (used by `/resume` Ctrl+R).
-[[nodiscard]] Result<void> RenamePersistedSession(std::string_view session_path,
-                                                  std::string_view new_name);
+// Renames a persisted session in SQLite by `<db>#<id>` locator or session ID.
+[[nodiscard]] Result<void> RenamePersistedSession(
+    std::string_view session_locator_or_id, std::string_view new_name,
+    std::string_view session_dir = {});
 
 }  // namespace pike::session

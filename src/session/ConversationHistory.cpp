@@ -1,13 +1,12 @@
 #include "ConversationHistory.hpp"
 
 #include "GeneratedId.hpp"
-#include "JournalWriter.hpp"
+#include "SqliteSessionStore.hpp"
 
 #include <algorithm>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -18,7 +17,7 @@ ConversationHistory::ConversationHistory()
 
 ConversationHistory::ConversationHistory(std::string session_id)
     : session_id_(std::move(session_id)) {
-  header_.version = 3;
+  header_.version = 1;
   header_.id = session_id_;
   header_.timestamp = detail::FormatIsoTimestampMs(detail::NowMs());
 }
@@ -31,7 +30,7 @@ ConversationHistory::ConversationHistory(ConversationHistory&& other) noexcept
       entries_(std::move(other.entries_)),
       index_by_id_(std::move(other.index_by_id_)),
       labels_by_id_(std::move(other.labels_by_id_)),
-      journal_(std::exchange(other.journal_, nullptr)),
+      store_(std::exchange(other.store_, nullptr)),
       pending_name_(std::move(other.pending_name_)),
       session_committed_(std::exchange(other.session_committed_, false)) {
   other.session_id_.clear();
@@ -54,7 +53,7 @@ ConversationHistory& ConversationHistory::operator=(
     entries_ = std::move(other.entries_);
     index_by_id_ = std::move(other.index_by_id_);
     labels_by_id_ = std::move(other.labels_by_id_);
-    journal_ = std::exchange(other.journal_, nullptr);
+    store_ = std::exchange(other.store_, nullptr);
     pending_name_ = std::move(other.pending_name_);
     session_committed_ = std::exchange(other.session_committed_, false);
     other.session_id_.clear();
@@ -70,9 +69,8 @@ ConversationHistory& ConversationHistory::operator=(
 }
 
 Result<ConversationHistory> ConversationHistory::Create(
-    JournalWriter& journal, std::string_view explicit_name,
-    std::string_view session_id, std::string_view parent_session,
-    std::string_view explicit_file_path) {
+    SqliteSessionStore& store, std::string_view explicit_name,
+    std::string_view session_id, std::string_view parent_session) {
   std::string id;
   if (!session_id.empty()) {
     if (!IsValidSessionId(session_id)) {
@@ -87,35 +85,32 @@ Result<ConversationHistory> ConversationHistory::Create(
     id = detail::GenerateSessionId();
   }
 
-  // Defer creating the `.jsonl` file until the first committed record so a
-  // session that exits without committing leaves no empty file behind.
+  // Lazy creation: nothing is written to SQLite until the first Append().
   ConversationHistory history{id};
-  history.journal_ = &journal;
-  history.header_.version = 3;
+  history.store_ = &store;
+  history.header_.version = 1;
   history.header_.id = id;
   history.header_.timestamp = detail::FormatIsoTimestampMs(detail::NowMs());
-  history.header_.cwd = std::string{journal.cwd()};
+  history.header_.cwd = std::string{store.cwd()};
   history.header_.parent_session = std::string{parent_session};
-  history.pending_name_ = std::string{explicit_name};
-  if (journal.is_persisted()) {
-    history.session_file_ =
-        explicit_file_path.empty()
-            ? journal.PlannedSessionFile(id, history.header_.timestamp)
-            : std::string{explicit_file_path};
+  history.header_.name = detail::SanitizeSessionName(explicit_name);
+  history.pending_name_ = history.header_.name;
+  if (store.is_persisted()) {
+    history.session_file_ = store.LocatorFor(id);
   }
   return history;
 }
 
 Result<ConversationHistory> ConversationHistory::Load(
-    JournalWriter& journal, std::string_view session_id_or_path) {
+    SqliteSessionStore& store, std::string_view session_id_or_locator) {
   PIKE_ASSIGN_OR_RETURN(SessionSnapshot snapshot,
-                        journal.LoadSession(session_id_or_path));
-  PIKE_TRY(journal.RegisterLoadedSession(snapshot.header, snapshot.summary.path,
-                                         snapshot.records, true));
+                        store.LoadSession(session_id_or_locator));
 
   ConversationHistory history{snapshot.header.id};
-  history.journal_ = &journal;
-  history.session_file_ = snapshot.summary.path;
+  history.store_ = &store;
+  history.session_file_ = store.is_persisted()
+                              ? store.LocatorFor(snapshot.header.id)
+                              : std::string{};
   history.header_ = std::move(snapshot.header);
   history.session_committed_ = true;
   history.active_cursor_ = snapshot.summary.active_record_id;
@@ -143,40 +138,31 @@ void ConversationHistory::UpdateMetadataForEntry(const HistoryEntry& entry) {
     } else {
       labels_by_id_.erase(lbl->target_id);
     }
+  } else if (const auto* info = std::get_if<SessionInfoRecord>(&entry.record)) {
+    header_.name = detail::SanitizeSessionName(info->name.value_or(""));
   }
 }
 
 Result<std::string> ConversationHistory::Append(ConversationRecord record) {
   const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
   std::string id;
-  if (journal_ != nullptr) {
+  if (store_ != nullptr) {
     if (!session_committed_) {
-      // If an explicit session name was queued, commit it as the first
-      // session_info entry atomically inside CreateSessionWithRecord, or
-      // commit it cleanly before the first record so in-memory entries match
-      // disk 1:1.
-      if (!pending_name_.empty() &&
-          !std::holds_alternative<SessionInfoRecord>(record)) {
-        const std::string queued_name = std::move(pending_name_);
-        pending_name_.clear();
-        PIKE_TRY(Append(SessionInfoRecord{.name = queued_name}));
-        return Append(std::move(record));
-      }
       const std::string name_to_pass =
           std::holds_alternative<SessionInfoRecord>(record)
               ? std::string{}
               : std::move(pending_name_);
       pending_name_.clear();
-      PIKE_ASSIGN_OR_RETURN(id, journal_->CreateSessionWithRecord(
-                                    session_id_, name_to_pass, record,
-                                    header_.parent_session, session_file_));
+      PIKE_ASSIGN_OR_RETURN(
+          id, store_->CreateSessionWithRecord(session_id_, name_to_pass, record,
+                                              header_.parent_session, {}, ts));
       session_committed_ = true;
-      if (journal_->is_persisted()) {
-        session_file_ = journal_->SessionFileFor(session_id_);
+      if (store_->is_persisted()) {
+        session_file_ = store_->LocatorFor(session_id_);
       }
     } else {
       PIKE_ASSIGN_OR_RETURN(
-          id, journal_->Append(session_id_, active_cursor_, record, {}, ts));
+          id, store_->Append(session_id_, active_cursor_, record, {}, ts));
     }
   } else {
     for (int i = 0; i < 100; ++i) {
@@ -216,10 +202,18 @@ Status ConversationHistory::MoveCursor(std::string_view record_id) {
                     "' is not part of this conversation history");
   }
   active_cursor_ = std::string{record_id};
+  if (store_ != nullptr && session_committed_) {
+    PIKE_TRY(store_->UpdateActiveCursor(session_id_, active_cursor_));
+  }
   return Ok();
 }
 
-void ConversationHistory::ResetCursor() noexcept { active_cursor_.clear(); }
+void ConversationHistory::ResetCursor() noexcept {
+  active_cursor_.clear();
+  if (store_ != nullptr && session_committed_) {
+    (void)store_->UpdateActiveCursor(session_id_, "");
+  }
+}
 
 Status ConversationHistory::Fork(std::string_view record_id) {
   return MoveCursor(record_id);
@@ -231,7 +225,7 @@ std::string ConversationHistory::SessionName() const {
       return info->name.value_or("");
     }
   }
-  return pending_name_;
+  return !header_.name.empty() ? header_.name : pending_name_;
 }
 
 std::optional<std::string> ConversationHistory::LabelFor(
@@ -293,8 +287,6 @@ std::vector<ConversationRecord> ConversationHistory::ActiveRecords() const {
 }
 
 std::vector<SessionTreeNode> ConversationHistory::BuildTree() const {
-  // Build children adjacency lists first, then construct owned SessionTreeNodes
-  // iteratively in post-order to avoid recursion depth issues on deep trees.
   std::unordered_map<std::string_view, std::vector<std::size_t>> children_by_id;
   std::vector<std::size_t> root_indices;
   for (std::size_t i = 0; i < entries_.size(); ++i) {
@@ -348,15 +340,24 @@ SessionContextSettings ConversationHistory::ContextSettings() const {
     if (const auto* thinking =
             std::get_if<ThinkingLevelChangeRecord>(&entry->record)) {
       settings.thinking_level = thinking->thinking_level;
-    } else if (const auto* model_change =
+    } else if (const auto* mc =
                    std::get_if<ModelChangeRecord>(&entry->record)) {
-      settings.provider = model_change->provider;
-      settings.model_id = model_change->model_id;
+      if (!mc->provider.empty()) {
+        settings.provider = mc->provider;
+      }
+      if (!mc->model_id.empty()) {
+        settings.model_id = mc->model_id;
+      }
     } else if (const auto* asst =
                    std::get_if<AssistantTurnRecord>(&entry->record)) {
-      if (!asst->model.empty()) {
+      if (!asst->provider.empty()) {
         settings.provider = asst->provider;
+      }
+      if (!asst->model.empty()) {
         settings.model_id = asst->model;
+      }
+      if (!asst->thinking_level.empty()) {
+        settings.thinking_level = asst->thinking_level;
       }
     }
   }

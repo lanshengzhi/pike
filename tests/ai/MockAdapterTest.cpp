@@ -473,7 +473,7 @@ TEST_CASE(
   req.model = "anthropic/claude-opus-4-6";
   req.system = "sys";
   req.thinking = pike::ai::ThinkingLevel::kXHigh;
-  req.cache_retention = pike::ai::CacheRetention::kLong;
+  req.cache.retention = pike::ai::CacheRetention::kLong;
   req.messages.push_back(pike::ai::ModelMessage{
       .role = pike::ai::MessageRole::kUser,
       .content_blocks = {pike::ai::TextBlock{.text = "inspect screenshot"},

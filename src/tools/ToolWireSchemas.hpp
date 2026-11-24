@@ -24,6 +24,7 @@ enum class ToolKind : std::uint8_t {
   kGrep,
   kFind,
   kLs,
+  kSessionSearch,
   kToolSearch,
 };
 
@@ -62,6 +63,12 @@ struct BashArgs {
   std::optional<double> timeout_seconds{};
 };
 
+struct SessionSearchArgs {
+  std::string query{};
+  bool all_workspaces{false};
+  std::uint64_t limit{10};
+};
+
 struct ToolSearchArgs {
   std::string query{};
   std::uint64_t limit{kDefaultToolSearchLimit};
@@ -69,7 +76,7 @@ struct ToolSearchArgs {
 
 using ValidatedArgs =
     std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, GrepParams,
-                 FindParams, LsParams, ToolSearchArgs>;
+                 FindParams, LsParams, SessionSearchArgs, ToolSearchArgs>;
 
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
 [[nodiscard]] std::span<const std::string_view>

@@ -584,23 +584,23 @@ struct RpcSessionDriver::Impl {
           pike::session::SessionCommand{pike::session::SetSessionName{name}});
       return true;
     }
-    if (type == "export_html") {
+    if (type == "export_html" || type == "export_session") {
       auto cmd = ParseCommandWire<wire::RpcExportHtmlCommandWire>(line);
       if (!cmd.has_value()) {
-        Emit(MakeErrorResponse(id, "export_html", cmd.error().message));
+        Emit(MakeErrorResponse(id, type, cmd.error().message));
         return true;
       }
       auto st = runtime.Session().Submit(
           pike::session::SessionCommand{pike::session::ExportSession{
               .output_path = cmd->outputPath.value_or(std::string{}),
-              .format = pike::session::SessionExportFormat::kHtml,
+              .format = pike::session::SessionExportFormat::kJsonl,
           }});
       if (!st.has_value()) {
-        Emit(MakeErrorResponse(id, "export_html", st.error().message));
+        Emit(MakeErrorResponse(id, type, st.error().message));
         return true;
       }
       const pike::session::ReadModelBase snap = runtime.Session().Snapshot();
-      Emit(MakeDataResponse(id, "export_html",
+      Emit(MakeDataResponse(id, type,
                             wire::RpcExportHtmlDataWire{
                                 .path = snap.last_export_path,
                             }));

@@ -283,17 +283,6 @@ void PopulateNodeFromRecord(
           node.raw_copy_text = rec.command;
           node.timestamp_ms = rec.timestamp_ms;
         } else if constexpr (std::is_same_v<
-                                 T, pike::session::CustomMessageRecord>) {
-          node.kind = TreeNodeKind::kCustomMessage;
-          node.role_tag = rec.custom_type;
-          std::string raw = rec.content_text;
-          if (raw.empty() && !rec.content_blocks.empty()) {
-            raw = ExtractTextFromContentBlocks(rec.content_blocks);
-          }
-          node.raw_copy_text = raw;
-          node.display_text = SanitizeUntrustedOneLine(
-              BoundedUtf8Prefix(raw, kMaxPreviewChars));
-        } else if constexpr (std::is_same_v<
                                  T, pike::session::CompactionBoundaryRecord>) {
           node.kind = TreeNodeKind::kCompaction;
           node.role_tag = "compaction";
@@ -321,11 +310,6 @@ void PopulateNodeFromRecord(
           node.kind = TreeNodeKind::kUsage;
           node.role_tag = "usage";
           node.display_text = SanitizeUntrustedOneLine(rec.kind);
-        } else if constexpr (std::is_same_v<T,
-                                            pike::session::ContextEditRecord>) {
-          node.kind = TreeNodeKind::kMetadata;
-          node.role_tag = rec.omit ? "context omit" : "context replace";
-          node.display_text = SanitizeUntrustedOneLine(rec.target_id);
         } else if constexpr (std::is_same_v<T, pike::session::LabelRecord>) {
           node.kind = TreeNodeKind::kMetadata;
           node.role_tag = "label";
@@ -339,24 +323,35 @@ void PopulateNodeFromRecord(
           node.display_text = (rec.name.has_value() && !rec.name->empty())
                                   ? SanitizeUntrustedOneLine(*rec.name)
                                   : "(empty)";
-        } else if constexpr (std::is_same_v<T,
-                                            pike::session::CustomEntryRecord>) {
-          node.kind = TreeNodeKind::kMetadata;
-          node.role_tag = "custom";
-          node.display_text = SanitizeUntrustedOneLine(rec.custom_type);
         } else if constexpr (std::is_same_v<
-                                 T, pike::session::SystemMessageRecord>) {
+                                 T, pike::session::SessionGenesisRecord>) {
           node.kind = TreeNodeKind::kMetadata;
-          node.role_tag = "system";
+          node.role_tag = "genesis";
+          node.display_text =
+              std::to_string(rec.frozen_tools.size()) + " frozen tools";
+          node.timestamp_ms = rec.timestamp_ms;
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::RuntimeContextDeltaRecord>) {
+          node.kind = TreeNodeKind::kMetadata;
+          node.role_tag = rec.kind.empty() ? std::string{"context"}
+                                           : SanitizeUntrustedOneLine(rec.kind);
           node.display_text = SanitizeUntrustedOneLine(
               BoundedUtf8Prefix(rec.content, kMaxPreviewChars));
           node.timestamp_ms = rec.timestamp_ms;
-        } else if constexpr (std::is_same_v<
-                                 T, pike::session::UnknownEntryRecord>) {
+        } else if constexpr (std::is_same_v<T,
+                                            pike::session::CheckpointRecord>) {
           node.kind = TreeNodeKind::kMetadata;
-          node.role_tag = SanitizeUntrustedOneLine(rec.entry_type);
+          node.role_tag = "checkpoint";
           node.display_text = SanitizeUntrustedOneLine(
-              BoundedUtf8Prefix(rec.raw_json, kMaxPreviewChars));
+              rec.label.empty() ? rec.git_tree_sha : rec.label);
+          node.timestamp_ms = rec.timestamp_ms;
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::SubagentExecutionRecord>) {
+          node.kind = TreeNodeKind::kMetadata;
+          node.role_tag = "subagent";
+          node.display_text = SanitizeUntrustedOneLine(
+              BoundedUtf8Prefix(rec.task_summary, kMaxPreviewChars));
+          node.timestamp_ms = rec.timestamp_ms;
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");
         }

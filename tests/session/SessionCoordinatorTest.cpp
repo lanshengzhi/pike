@@ -1,11 +1,12 @@
 #include <doctest/doctest.h>
 
 #include <pike/ai/MockAdapter.hpp>
-#include <pike/ai/MagpieGateway.hpp>
+#include <pike/ai/ModelRouter.hpp>
+#include <pike/ai/OpenAiCompatAdapter.hpp>
 #include <pike/ai/ProviderAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include "ConversationHistory.hpp"
-#include "JournalWriter.hpp"
+#include "SqliteSessionStore.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCoordinator.hpp>
 #include <pike/session/SessionDirectory.hpp>
@@ -291,9 +292,9 @@ TEST_CASE(
   CHECK(captured.patches.size() == final_state.revision);
   CHECK(CountPatches<PromptAdmitted>(captured.patches) == 1);
   CHECK(CountPatches<AssistantTextDelta>(captured.patches) >= 2);
-  // prompt, tool-calling assistant, and final assistant (tool result uses
-  // ToolCompleted).
-  CHECK(CountPatches<RecordAppended>(captured.patches) == 3);
+  // genesis, prompt, tool-calling assistant, and final assistant (tool result
+  // uses ToolCompleted).
+  CHECK(CountPatches<RecordAppended>(captured.patches) == 4);
   CHECK(CountPatches<ToolStarted>(captured.patches) == 1);
   CHECK(CountPatches<ToolOutputDelta>(captured.patches) >= 1);
   CHECK(CountPatches<ToolPhaseChanged>(captured.patches) >= 1);
@@ -309,10 +310,10 @@ TEST_CASE(
   CHECK(final_state.prompt == "go");
   CHECK(final_state.streaming_text.empty());
   CHECK(final_state.active_tools.empty());
-  REQUIRE(final_state.records.size() == 4);
+  REQUIRE(final_state.records.size() == 5);
   CHECK(final_state.active_cursor == final_state.records.back().id);
   const auto& final_assistant = std::get<pike::session::AssistantTurnRecord>(
-      final_state.records[3].record);
+      final_state.records[4].record);
   CHECK(final_assistant.text == "Done.");
   CHECK(final_assistant.stop_reason == "stop");
 }
@@ -530,7 +531,7 @@ TEST_CASE(
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
 
-  auto journal = pike::session::JournalWriter::Open(db.path());
+  auto journal = pike::session::SqliteSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
   auto created =
       pike::session::ConversationHistory::Create(*journal, "incremental");
@@ -576,14 +577,14 @@ TEST_CASE(
 
   auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
-  auto created = pike::ai::MagpieGateway::Create(
-      loop, *transport, {.base_url = server.BaseUrl() + "/v1"});
-  REQUIRE(created.has_value());
+  pike::ai::OpenAiCompatAdapter compat_adapter{
+      *transport,
+      {.base_url = server.BaseUrl() + "/v1", .require_api_key = false}};
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
   pike::session::ConversationHistory history{"s-interrupt"};
   SessionCoordinator coordinator{
-      loop, *created, pipeline, history, {.model = "mock-model"}};
+      loop, compat_adapter, pipeline, history, {.model = "mock-model"}};
 
   bool interrupt_submitted = false;
   const pike::OpId timer =
@@ -633,7 +634,7 @@ TEST_CASE(
   };
   MockAdapter adapter{std::move(script)};
 
-  auto journal = pike::session::JournalWriter::Open(db.path());
+  auto journal = pike::session::SqliteSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
   auto created =
       pike::session::ConversationHistory::Create(*journal, "tool abort");
@@ -834,30 +835,31 @@ TEST_CASE(
   REQUIRE(server.ok());
   auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
-  auto created =
-      pike::ai::MagpieGateway::Create(loop, *transport,
-                                      {.base_url = server.BaseUrl() + "/v1",
-                                       .session_affinity = "stale-process-id"});
-  REQUIRE(created.has_value());
+  pike::ai::ModelRouter::Config router_cfg;
+  router_cfg.providers["local"] = pike::ai::ProviderRouteConfig{
+      .protocol = pike::ai::WireProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/v1",
+  };
+  pike::ai::ModelRouter router{*transport, std::move(router_cfg)};
+  router.SetSessionAffinity("stale-process-id");
 
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
   pike::session::ConversationHistory history{"s-affinity"};
   SessionCoordinator coordinator{
-      loop, *created, pipeline, history, {.model = "mock-model"}};
+      loop, router, pipeline, history, {.model = "local/mock-model"}};
 
   REQUIRE(
       pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"hello"})
           .has_value());
   REQUIRE(captured_requests.size() == 1);
-  CHECK(captured_requests[0].find("X-Magpie-Session: s-affinity") !=
+  CHECK(captured_requests[0].find("\"prompt_cache_key\":\"s-affinity\"") !=
         std::string::npos);
-  CHECK(captured_requests[0].find("X-Magpie-Session: stale-process-id") ==
-        std::string::npos);
+  CHECK(captured_requests[0].find("stale-process-id") == std::string::npos);
 }
 
 TEST_CASE(
-    "SessionCoordinator: SwitchModel uses the gateway and updates model "
+    "SessionCoordinator: SwitchModel uses ModelRouter and updates model "
     "metadata") {
   pike::EventLoop loop;
   TempDir workspace;
@@ -869,25 +871,26 @@ TEST_CASE(
   REQUIRE(server.ok());
   auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport);
-  const std::string base = server.BaseUrl() + "/v1";
-  pike::ai::MagpieCatalog catalog{
-      .models = {{.id = "model-a", .context_window = 100000},
-                 {.id = "model-b", .context_window = 200000}},
-      .default_model = "model-a",
-      .base_url = base,
-      .api_key = "magpie-pike"};
-  auto runtime =
-      pike::ai::MagpieGateway::FromCatalog(loop, *transport, catalog);
-  REQUIRE(runtime);
+  pike::ai::ModelRouter::Config router_cfg;
+  router_cfg.providers["local"] = pike::ai::ProviderRouteConfig{
+      .protocol = pike::ai::WireProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/v1",
+  };
+  router_cfg.catalog_overrides = {
+      {.id = "model-a", .provider = "local", .context_window = 100000},
+      {.id = "model-b", .provider = "local", .context_window = 200000},
+  };
+  router_cfg.default_model = "local/model-a";
+  pike::ai::ModelRouter runtime{*transport, std::move(router_cfg)};
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
   pike::session::ConversationHistory history{"s-switch-model"};
   SessionCoordinator coordinator{
-      loop, *runtime, pipeline, history, {.model = "model-a"}};
+      loop, runtime, pipeline, history, {.model = "local/model-a"}};
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
                                           SubmitPrompt{"first"}));
   REQUIRE(coordinator.Submit(
-      SessionCommand{pike::session::SwitchModel{.model = "model-b"}}));
+      SessionCommand{pike::session::SwitchModel{.model = "local/model-b"}}));
   REQUIRE(coordinator.CurrentModelInfo());
   CHECK(coordinator.CurrentModelInfo()->context_window == 200000);
   REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
@@ -895,10 +898,10 @@ TEST_CASE(
   REQUIRE(requests.size() == 2);
   CHECK(requests[0].find("\"model\":\"model-a\"") != std::string::npos);
   CHECK(requests[1].find("\"model\":\"model-b\"") != std::string::npos);
-  CHECK(requests[1].find("X-Magpie-Session: s-switch-model") !=
+  CHECK(requests[1].find("\"prompt_cache_key\":\"s-switch-model\"") !=
         std::string::npos);
   CHECK_FALSE(coordinator.Submit(
-      SessionCommand{pike::session::SwitchModel{.model = "missing"}}));
+      SessionCommand{pike::session::SwitchModel{.model = "missing/model"}}));
 }
 
 TEST_CASE(
@@ -939,20 +942,26 @@ TEST_CASE(
 
   auto transport = pike::HttpClient::Create(loop);
   REQUIRE(transport.has_value());
-  const std::string base = server_a.BaseUrl() + "/v1";
-  pike::ai::MagpieCatalog catalog{
-      .models =
-          {{.id = "window-a", .context_window = 120, .max_output_tokens = 8000},
-           {.id = "window-b", .context_window = 0, .max_output_tokens = 8000}},
-      .default_model = "window-a",
-      .base_url = base,
-      .api_key = "magpie-pike"};
-  auto runtime =
-      pike::ai::MagpieGateway::FromCatalog(loop, *transport, catalog);
-  REQUIRE(runtime.has_value());
+  pike::ai::ModelRouter::Config router_cfg;
+  router_cfg.providers["local"] = pike::ai::ProviderRouteConfig{
+      .protocol = pike::ai::WireProtocol::kOpenAiChatCompletions,
+      .base_url = server_a.BaseUrl() + "/v1",
+  };
+  router_cfg.catalog_overrides = {
+      {.id = "window-a",
+       .provider = "local",
+       .context_window = 120,
+       .max_output_tokens = 8000},
+      {.id = "window-b",
+       .provider = "local",
+       .context_window = 0,
+       .max_output_tokens = 8000},
+  };
+  router_cfg.default_model = "local/window-a";
+  pike::ai::ModelRouter runtime{*transport, std::move(router_cfg)};
 
   SessionCoordinator::Config config;
-  config.model = "window-a";
+  config.model = "local/window-a";
   config.system_prompt = "You are pike.";
   config.recovery.max_retries = 0;
   config.compaction.reserve_tokens = 20;
@@ -966,15 +975,13 @@ TEST_CASE(
           .Append(pike::session::AssistantTurnRecord{.text = LargeMarkedText()})
           .has_value());
   REQUIRE(history.Append(UserPromptRecord{.text = "continue"}).has_value());
-  SessionCoordinator coordinator{loop, *runtime, pipeline, history, config};
+  SessionCoordinator coordinator{loop, runtime, pipeline, history, config};
 
   const auto initial = coordinator.CurrentModelInfo();
   REQUIRE(initial.has_value());
   CHECK(initial->id == "window-a");
   CHECK(initial->context_window == 120);
 
-  // Model A declares a small window, so the projected request compacts before
-  // the prompt is sent.
   REQUIRE(
       pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"next-a"})
           .has_value());
@@ -989,11 +996,9 @@ TEST_CASE(
   REQUIRE(boundaries.size() == 1);
   CHECK(boundaries[0].summary == "SUMMARY-A1");
 
-  // Model B has no declared window: proactive compaction is off, but a real
-  // context overflow still compacts and retries on the same endpoint.
   REQUIRE(coordinator
               .Submit(SessionCommand{
-                  pike::session::SwitchModel{.model = "window-b"}})
+                  pike::session::SwitchModel{.model = "local/window-b"}})
               .has_value());
   const auto switched = coordinator.CurrentModelInfo();
   REQUIRE(switched.has_value());
@@ -1301,7 +1306,7 @@ TEST_CASE(
 
   const std::string first_id = coordinator.Snapshot().session_id;
   const std::string first_file = coordinator.Snapshot().session_file;
-  const std::string second_user_id = coordinator.Snapshot().records[2].id;
+  const std::string second_user_id = coordinator.Snapshot().records[3].id;
 
   // /name appends SessionInfoRecord and updates ReadModel.session_name.
   REQUIRE(coordinator
@@ -1319,15 +1324,8 @@ TEST_CASE(
   CHECK(coordinator.Snapshot().labels[0].target_id == second_user_id);
   CHECK(coordinator.Snapshot().labels[0].label == "checkpoint");
 
-  // /export HTML and JSONL.
-  const std::string html_path = workspace.Path() + "/export.html";
+  // /export JSONL.
   const std::string jsonl_path = workspace.Path() + "/export.jsonl";
-  REQUIRE(coordinator
-              .Submit(SessionCommand{pike::session::ExportSession{
-                  .output_path = html_path,
-                  .format = pike::session::SessionExportFormat::kHtml}})
-              .has_value());
-  CHECK(coordinator.Snapshot().last_export_path == html_path);
   REQUIRE(coordinator
               .Submit(SessionCommand{pike::session::ExportSession{
                   .output_path = jsonl_path,
@@ -1346,7 +1344,7 @@ TEST_CASE(
   CHECK(after_fork.session_id != first_id);
   CHECK(after_fork.parent_session == first_file);
   CHECK(after_fork.forked_editor_text == "turn two");
-  CHECK(after_fork.records.size() == 2);  // turn one + reply one only.
+  CHECK(after_fork.records.size() == 3);  // genesis + turn one + reply one.
 
   // /clone creates an independent copy with a new session id and parentSession.
   const std::string fork_file = after_fork.session_file;
@@ -1355,7 +1353,7 @@ TEST_CASE(
   const ReadModelBase after_clone = coordinator.Snapshot();
   CHECK(after_clone.session_id != after_fork.session_id);
   CHECK(after_clone.parent_session == fork_file);
-  CHECK(after_clone.records.size() == 2);
+  CHECK(after_clone.records.size() == 3);
 
   // /new starts a fresh empty session; /resume switches back to first_id.
   REQUIRE(coordinator.Submit(SessionCommand{pike::session::NewSession{}})
@@ -1379,13 +1377,16 @@ TEST_CASE(
   CHECK(std::holds_alternative<BranchSummaryRecord>(
       coordinator.Snapshot().records.back().record));
 
-  // /import loads the exported JSONL file into the session dir.
+  // /import loads the exported JSONL file into the session store (minting a
+  // fresh session_id when `first_id` already exists in the same SQLite DB so
+  // the existing session is preserved).
   REQUIRE(coordinator
               .Submit(SessionCommand{
                   pike::session::ImportSession{.input_path = jsonl_path}})
               .has_value());
-  CHECK(coordinator.Snapshot().session_id == first_id);
+  CHECK(coordinator.Snapshot().session_id != first_id);
   CHECK(coordinator.Snapshot().session_file != first_file);
+  CHECK(coordinator.Snapshot().session_name == "Sprint 3");
   CHECK(!coordinator.Snapshot().records.empty());
 
   // Every transition is replayable from Base + Patches.
@@ -1445,7 +1446,7 @@ TEST_CASE(
         pike::session::SessionOpenSpec::WithSessionId("explicit.id_1",
                                                       db.path()));
     REQUIRE(sid2.has_value());
-    CHECK((*sid2)->Snapshot().records.size() == 2);
+    CHECK((*sid2)->Snapshot().records.size() == 3);
   }
 
   // kContinue resumes the most recent session.
@@ -1468,7 +1469,7 @@ TEST_CASE(
     CHECK((*forked)->Snapshot().session_id != "explicit.id_1");
     CHECK((*forked)->Snapshot().parent_session.find("explicit.id_1") !=
           std::string::npos);
-    CHECK((*forked)->Snapshot().records.size() == 2);
+    CHECK((*forked)->Snapshot().records.size() == 3);
   }
 }
 
@@ -1618,20 +1619,26 @@ TEST_CASE(
   CHECK(!coordinator.Snapshot().session_file.empty());
   {
     std::error_code ec;
-    CHECK(!std::filesystem::exists(coordinator.Snapshot().session_file, ec));
+    const auto split =
+        pike::session::SplitSessionLocator(coordinator.Snapshot().session_file);
+    REQUIRE(split.has_value());
+    CHECK(!std::filesystem::exists(split->first, ec));
   }
   CHECK(coordinator.Snapshot().mcp_servers.size() == 1);
 
   auto stream = coordinator.Subscribe(256);
 
-  // 1. First prompt lazily materializes the `.jsonl` file on disk and keeps
+  // 1. First prompt lazily materializes the SQLite database on disk and keeps
   //    `session_file` synchronized across the Read Model stream.
   REQUIRE(
       pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"first"})
           .has_value());
   {
     std::error_code ec;
-    CHECK(std::filesystem::exists(coordinator.Snapshot().session_file, ec));
+    const auto split =
+        pike::session::SplitSessionLocator(coordinator.Snapshot().session_file);
+    REQUIRE(split.has_value());
+    CHECK(std::filesystem::exists(split->first, ec));
   }
 
   // 2. Cross-provider SwitchModel commits ModelChangeRecord and updates both
@@ -1794,8 +1801,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionCoordinator: HTML export applies theme colors and rejects CSS "
-    "injection payloads") {
+    "SessionCoordinator: JSONL export and built-in session_search query "
+    "persisted SQLite FTS5 history") {
   auto read_text_file = [](const std::string& path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     REQUIRE(fd >= 0);
@@ -1816,83 +1823,58 @@ TEST_CASE(
                                      {.workspace_root = workspace.Path()}};
   MockAdapter adapter{MockScript{
       .turns = {
-          MockTurn{.events = {TextDelta{.text = "hello html"},
+          MockTurn{.events = {TextDelta{.text = "Fixed FTS5 tokenizer crash"},
+                              StreamFinished{.reason = FinishReason::kStop}}},
+          MockTurn{
+              .events = {ToolCall{.index = 0,
+                                  .id = "c_ss",
+                                  .name = "session_search",
+                                  .arguments = R"({"query":"FTS5 tokenizer"})"},
+                         StreamFinished{.reason = FinishReason::kToolCalls}}},
+          MockTurn{.events = {TextDelta{.text = "Found prior session"},
                               StreamFinished{.reason = FinishReason::kStop}}},
       }}};
 
-  auto opened = SessionCoordinator::Open(
-      loop, adapter, pipeline, {.model = "mock-model"},
-      pike::session::SessionOpenSpec::New("", db.path()));
+  SessionCoordinator::Config cfg;
+  cfg.model = "mock-model";
+  cfg.resources = pike::config::ResourceLoaderOptions{.cwd = workspace.Path()};
+  auto opened =
+      SessionCoordinator::Open(loop, adapter, pipeline, cfg,
+                               pike::session::SessionOpenSpec::New(
+                                   "Tokenizer Investigation", db.path()));
   REQUIRE(opened.has_value());
   SessionCoordinator& coordinator = **opened;
 
-  REQUIRE(
-      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"hello"})
-          .has_value());
+  REQUIRE(pike::test::SubmitPromptAndWait(
+              loop, coordinator, SubmitPrompt{"debug sqlite fts5 tokenizer"})
+              .has_value());
 
-  // 1. Default omitted theme_colors uses default CSS variables.
-  const std::string default_html_path = workspace.Path() + "/default.html";
+  const std::string jsonl_path = workspace.Path() + "/session-export.jsonl";
   REQUIRE(coordinator
               .Submit(SessionCommand{pike::session::ExportSession{
-                  .output_path = default_html_path,
-                  .format = pike::session::SessionExportFormat::kHtml}})
+                  .output_path = jsonl_path,
+                  .format = pike::session::SessionExportFormat::kJsonl}})
               .has_value());
-  const std::string default_html = read_text_file(default_html_path);
-  CHECK(default_html.find(
-            "--body-bg:#18181e;--container-bg:#22222b;--info-bg:#3c3728;") !=
-        std::string::npos);
-  CHECK(default_html.find("background:var(--body-bg);") != std::string::npos);
-  CHECK(default_html.find("background:var(--container-bg);") !=
-        std::string::npos);
-  CHECK(default_html.find("background:var(--info-bg);") != std::string::npos);
+  const std::string exported = read_text_file(jsonl_path);
+  CHECK(exported.find("\"pike_session_v1\"") != std::string::npos);
+  CHECK(exported.find("Fixed FTS5 tokenizer crash") != std::string::npos);
 
-  // 2. Valid explicit colors (hex, rgb, oklch) are emitted verbatim.
-  const std::string themed_html_path = workspace.Path() + "/themed.html";
-  REQUIRE(coordinator
-              .Submit(SessionCommand{pike::session::ExportSession{
-                  .output_path = themed_html_path,
-                  .format = pike::session::SessionExportFormat::kHtml,
-                  .theme_colors =
-                      pike::session::HtmlExportColors{
-                          .page_bg = "#2e3440",
-                          .card_bg = "rgb(59, 66, 82)",
-                          .info_bg = "oklch(0.3 0.04 250)"},
-              }})
+  // Switch to a brand-new session in the same SQLite DB and run
+  // `session_search` during a PromptRun!
+  REQUIRE(coordinator.Submit(SessionCommand{pike::session::NewSession{}})
               .has_value());
-  const std::string themed_html = read_text_file(themed_html_path);
-  CHECK(themed_html.find("--body-bg:#2e3440;--container-bg:rgb(59, 66, 82);"
-                         "--info-bg:oklch(0.3 0.04 250);") !=
-        std::string::npos);
-
-  // 3. CSS injection payloads are strictly rejected and fall back to defaults.
-  for (const std::string_view evil : {
-           std::string_view{
-               "#fff; } body { background: url(https://evil.test) }"},
-           std::string_view{"#111\n}</style><script>alert(1)</script>"},
-           std::string_view{"url(javascript:alert(1))"},
-           std::string_view{"var(--x)"},
-           std::string_view{"expression(1)"},
-           std::string_view{"red\" onclick=\"x"},
-       }) {
-    const std::string evil_html_path = workspace.Path() + "/evil.html";
-    REQUIRE(coordinator
-                .Submit(SessionCommand{pike::session::ExportSession{
-                    .output_path = evil_html_path,
-                    .format = pike::session::SessionExportFormat::kHtml,
-                    .theme_colors =
-                        pike::session::HtmlExportColors{
-                            .page_bg = std::string{evil},
-                            .card_bg = std::string{evil},
-                            .info_bg = std::string{evil}},
-                }})
-                .has_value());
-    const std::string evil_html = read_text_file(evil_html_path);
-    CHECK(evil_html.find(
-              "--body-bg:#18181e;--container-bg:#22222b;--info-bg:#3c3728;") !=
-          std::string::npos);
-    CHECK(evil_html.find("evil.test") == std::string::npos);
-    CHECK(evil_html.find("<script>alert(1)") == std::string::npos);
-    CHECK(evil_html.find("expression(1)") == std::string::npos);
-    CHECK(evil_html.find("onclick=") == std::string::npos);
+  REQUIRE(pike::test::SubmitPromptAndWait(
+              loop, coordinator, SubmitPrompt{"what did we fix earlier?"})
+              .has_value());
+  REQUIRE(adapter.Requests().size() == 3);
+  const auto& search_turn_req = adapter.Requests()[2];
+  bool saw_fts_hit = false;
+  for (const auto& m : search_turn_req.messages) {
+    if (m.role == pike::ai::MessageRole::kTool &&
+        m.content.find("Tokenizer Investigation") != std::string::npos &&
+        m.content.find("FTS5") != std::string::npos) {
+      saw_fts_hit = true;
+    }
   }
+  CHECK(saw_fts_hit);
 }

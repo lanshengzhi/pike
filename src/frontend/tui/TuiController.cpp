@@ -1778,7 +1778,8 @@ void TuiController::OnDeleteSession(const std::string& path,
     Render();
     return;
   }
-  if (trash_command_.empty()) {
+  if (trash_command_.empty() ||
+      pike::session::SplitSessionLocator(path).has_value()) {
     FinishDeleteSessionFallback(path, {});
     return;
   }

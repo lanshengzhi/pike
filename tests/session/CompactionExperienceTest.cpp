@@ -8,7 +8,7 @@
 #include "ContextCompiler.hpp"
 #include "ConversationHistory.hpp"
 #include <pike/session/ConversationRecord.hpp>
-#include "JournalWriter.hpp"
+#include "SqliteSessionStore.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
@@ -206,7 +206,7 @@ TEST_CASE(
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
 
-  auto journal = pike::session::JournalWriter::Open(db.path());
+  auto journal = pike::session::SqliteSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
   auto created = ConversationHistory::Create(*journal, "compact resume");
   REQUIRE(created.has_value());
@@ -629,7 +629,7 @@ TEST_CASE(
   std::string session_id;
   std::string answer_id;
   {
-    auto journal = pike::session::JournalWriter::Open(db.path());
+    auto journal = pike::session::SqliteSessionStore::Open(db.path());
     REQUIRE(journal.has_value());
     auto created = ConversationHistory::Create(*journal, "auto resume");
     REQUIRE(created.has_value());
@@ -674,7 +674,7 @@ TEST_CASE(
     CHECK(boundaries[0].kept_record_count == 2);
   }
 
-  auto journal = pike::session::JournalWriter::Open(db.path());
+  auto journal = pike::session::SqliteSessionStore::Open(db.path());
   REQUIRE(journal.has_value());
   auto reloaded = ConversationHistory::Load(*journal, session_id);
   REQUIRE(reloaded.has_value());

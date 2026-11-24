@@ -489,14 +489,14 @@ TEST_CASE(
     REQUIRE(listed.has_value());
     REQUIRE(listed->size() == 1);
 
-    const std::string out_html = work.Path() + "/exported.html";
+    const std::string out_jsonl = work.Path() + "/exported.jsonl";
     const RunResult exp =
-        RunPike({"--export", (*listed)[0].path, out_html}, catalog_env);
+        RunPike({"--export", (*listed)[0].path, out_jsonl}, catalog_env);
     CHECK(exp.exit_code == 0);
-    CHECK(exp.stdout_text == "Exported to: " + out_html + "\n");
-    const std::string html = ReadFile(out_html);
-    CHECK(html.find("<!DOCTYPE html>") != std::string::npos);
-    CHECK(html.find("export me") != std::string::npos);
+    CHECK(exp.stdout_text == "Exported to: " + out_jsonl + "\n");
+    const std::string jsonl = ReadFile(out_jsonl);
+    CHECK(jsonl.find("\"pike_session_v1\"") != std::string::npos);
+    CHECK(jsonl.find("export me") != std::string::npos);
   }
 
   SUBCASE("legacy pike models and pike sessions subcommands are removed") {
@@ -504,8 +504,6 @@ TEST_CASE(
     CHECK(help.exit_code == 0);
     CHECK(help.stdout_text.find("--list-models") != std::string::npos);
     CHECK(help.stdout_text.find("--mode") != std::string::npos);
-    CHECK(help.stdout_text.find("List magpie chat models") ==
-          std::string::npos);
     CHECK(help.stdout_text.find("List persisted sessions") ==
           std::string::npos);
   }

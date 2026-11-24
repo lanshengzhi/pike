@@ -1,9 +1,9 @@
 #include "pike/frontend/FrontendRuntime.hpp"
 
-#include "pike/ai/MagpieGateway.hpp"
 #include "pike/ai/MockAdapter.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelResolver.hpp"
+#include "pike/ai/ModelRouter.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
@@ -201,6 +201,43 @@ std::vector<std::string> SplitCsvTokens(
   return out;
 }
 
+pike::ai::WireProtocol ToWireProtocol(
+    pike::config::ProviderProtocol proto) noexcept {
+  switch (proto) {
+    case pike::config::ProviderProtocol::kAnthropicMessages:
+      return pike::ai::WireProtocol::kAnthropicMessages;
+    case pike::config::ProviderProtocol::kOpenAiResponses:
+      return pike::ai::WireProtocol::kOpenAiResponses;
+    case pike::config::ProviderProtocol::kGeminiGenerateContent:
+      return pike::ai::WireProtocol::kGeminiGenerateContent;
+    case pike::config::ProviderProtocol::kOpenAiChatCompletions:
+      return pike::ai::WireProtocol::kOpenAiChatCompletions;
+  }
+  return pike::ai::WireProtocol::kOpenAiChatCompletions;
+}
+
+pike::ai::ModelRouter::Config BuildRouterConfig(
+    const pike::config::Settings& merged) {
+  pike::ai::ModelRouter::Config cfg;
+  for (const auto& [name, ep] : merged.providers) {
+    cfg.providers.emplace(name, pike::ai::ProviderRouteConfig{
+                                    .protocol = ToWireProtocol(ep.protocol),
+                                    .base_url = ep.base_url,
+                                    .api_key_env = ep.api_key_env,
+                                    .extra_headers = ep.extra_headers,
+                                });
+  }
+  if (merged.default_model.has_value() && !merged.default_model->empty()) {
+    cfg.default_model = *merged.default_model;
+  }
+  return cfg;
+}
+
+bool IsBuiltinProviderName(std::string_view p) noexcept {
+  return p == "anthropic" || p == "openai" || p == "gemini" ||
+         p == "openrouter";
+}
+
 }  // namespace
 
 struct FrontendRuntime::Impl {
@@ -308,6 +345,13 @@ struct FrontendRuntime::Impl {
   bool using_mock_adapter{false};
   bool user_overrode_scoped_models{false};
 
+  std::string FormatActiveModelId(const pike::ai::ModelInfo& m) const {
+    if (using_mock_adapter || m.provider.empty()) {
+      return m.id;
+    }
+    return m.provider + "/" + m.id;
+  }
+
   void CancelPendingMcpStartup() { mcp_startup.Cancel(loop); }
 
   void CancelPendingModelRefresh() { model_refresh.Cancel(loop); }
@@ -320,7 +364,7 @@ struct FrontendRuntime::Impl {
     active_mcp_reconnect_op.Cancel();
   }
 
-  pike::Status InitProviderAdapter() {
+  pike::Status InitProviderAdapter(const pike::config::Settings& merged) {
     const char* provider_env = std::getenv("PIKE_PROVIDER");
     if (provider_env != nullptr && std::string_view{provider_env} == "mock") {
       PIKE_ASSIGN_OR_RETURN(pike::ai::MockScript script,
@@ -344,27 +388,45 @@ struct FrontendRuntime::Impl {
       }
       return pike::Ok();
     }
-    if (provider_env != nullptr && *provider_env != '\0' &&
-        std::string_view{provider_env} != "magpie") {
-      return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                        "PIKE_PROVIDER must be magpie or mock");
+
+    pike::ai::ModelRouter::Config router_cfg = BuildRouterConfig(merged);
+    if (provider_env != nullptr && *provider_env != '\0') {
+      const std::string_view penv{provider_env};
+      if (!IsBuiltinProviderName(penv) &&
+          !router_cfg.providers.contains(std::string{penv})) {
+        return pike::Fail(
+            pike::ErrorCode::kInvalidArgument,
+            "Unknown PIKE_PROVIDER '" + std::string{penv} +
+                "': expected mock, anthropic, openai, gemini, openrouter, or "
+                "a provider configured in config.json");
+      }
+      router_cfg.default_provider = std::string{penv};
+      if (!merged.default_model.has_value() || merged.default_model->empty()) {
+        router_cfg.default_model.clear();
+        for (const pike::ai::ModelInfo& m : pike::ai::BuiltinCatalog()) {
+          if (m.provider == penv) {
+            router_cfg.default_model = m.provider + "/" + m.id;
+            break;
+          }
+        }
+      }
     }
+
     PIKE_ASSIGN_OR_RETURN(pike::HttpClient created_http,
                           pike::HttpClient::Create(loop));
     http_client = std::make_unique<pike::HttpClient>(std::move(created_http));
-    PIKE_ASSIGN_OR_RETURN(pike::ai::MagpieGateway gateway,
-                          pike::ai::MagpieGateway::Connect(loop, *http_client));
-    const char* gateway_url = std::getenv("PIKE_GATEWAY_URL");
-    provider =
-        (gateway_url != nullptr && *gateway_url != '\0') ? "gateway" : "magpie";
-    session_config.model = std::string{gateway.ActiveModel()};
-    for (const pike::ai::ModelInfo& model : gateway.Models()) {
+    pike::ai::ModelRouter router{*http_client, std::move(router_cfg)};
+    provider = std::string{router.ActiveProvider()};
+    session_config.model =
+        provider.empty() ? std::string{router.ActiveModel()}
+                         : (provider + "/" + std::string{router.ActiveModel()});
+    for (const pike::ai::ModelInfo& model : router.CatalogModels()) {
       if (model.kind == pike::ai::ModelKind::kChat) {
         available_models.push_back(model);
         model_ids.push_back(model.id);
       }
     }
-    adapter = std::make_unique<pike::ai::MagpieGateway>(std::move(gateway));
+    adapter = std::make_unique<pike::ai::ModelRouter>(std::move(router));
     return pike::Ok();
   }
 
@@ -381,12 +443,13 @@ struct FrontendRuntime::Impl {
       if (!res.warning.empty()) {
         startup_diagnostics.push_back(res.warning);
       }
-      if (!res.error.empty()) {
-        return pike::Fail(pike::ErrorCode::kInvalidArgument, res.error);
-      }
       if (res.model.has_value()) {
-        PIKE_TRY(adapter->SelectModel(res.model->id));
-        session_config.model = res.model->id;
+        const std::string select_key =
+            res.model->provider.empty()
+                ? res.model->id
+                : (res.model->provider + "/" + res.model->id);
+        PIKE_TRY(adapter->SelectModel(select_key));
+        session_config.model = FormatActiveModelId(*res.model);
         if (!res.model->provider.empty()) {
           provider = res.model->provider;
         }
@@ -394,6 +457,36 @@ struct FrontendRuntime::Impl {
         if (!resolved_thinking.has_value() && res.thinking_level.has_value()) {
           resolved_thinking = res.thinking_level;
         }
+        return pike::Ok();
+      }
+      if (!using_mock_adapter &&
+          options.model_pattern.find('/') != std::string::npos) {
+        std::string base_model = options.model_pattern;
+        std::optional<pike::ai::ThinkingLevel> suffix_lvl;
+        if (const std::size_t colon = base_model.rfind(':');
+            colon != std::string::npos) {
+          suffix_lvl = pike::ai::ParseThinkingLevel(
+              std::string_view{base_model}.substr(colon + 1));
+          if (suffix_lvl.has_value()) {
+            base_model.erase(colon);
+          }
+        }
+        if (!base_model.empty() &&
+            adapter->SelectModel(base_model).has_value()) {
+          session_config.model = base_model;
+          if (const auto info = adapter->ResolveModel(base_model);
+              info.has_value() && !info->provider.empty()) {
+            provider = info->provider;
+          }
+          model_selected_by_cli = true;
+          if (!resolved_thinking.has_value() && suffix_lvl.has_value()) {
+            resolved_thinking = suffix_lvl;
+          }
+          return pike::Ok();
+        }
+      }
+      if (!res.error.empty()) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument, res.error);
       }
       return pike::Ok();
     }
@@ -446,14 +539,19 @@ struct FrontendRuntime::Impl {
       const pike::ai::ScopedModel* chosen = &scoped_models.front();
       if (saved_default.has_value() && !saved_default->empty()) {
         for (const pike::ai::ScopedModel& sm : scoped_models) {
-          if (sm.model.id == *saved_default) {
+          if (sm.model.id == *saved_default ||
+              (sm.model.provider + "/" + sm.model.id) == *saved_default) {
             chosen = &sm;
             break;
           }
         }
       }
-      if (adapter->SelectModel(chosen->model.id).has_value()) {
-        session_config.model = chosen->model.id;
+      const std::string select_key =
+          chosen->model.provider.empty()
+              ? chosen->model.id
+              : (chosen->model.provider + "/" + chosen->model.id);
+      if (adapter->SelectModel(select_key).has_value()) {
+        session_config.model = FormatActiveModelId(chosen->model);
         if (!chosen->model.provider.empty()) {
           provider = chosen->model.provider;
         }
@@ -465,10 +563,14 @@ struct FrontendRuntime::Impl {
     } else if (!model_selected_by_cli && !available_models.empty() &&
                saved_default.has_value() && !saved_default->empty()) {
       if (adapter->SelectModel(*saved_default).has_value()) {
-        session_config.model = *saved_default;
         if (const auto info = adapter->ResolveModel(*saved_default);
-            info.has_value() && !info->provider.empty()) {
-          provider = info->provider;
+            info.has_value()) {
+          session_config.model = FormatActiveModelId(*info);
+          if (!info->provider.empty()) {
+            provider = info->provider;
+          }
+        } else {
+          session_config.model = *saved_default;
         }
       }
     }
@@ -657,8 +759,12 @@ struct FrontendRuntime::Impl {
         const pike::ai::ModelInfo& fallback = !scoped_models.empty()
                                                   ? scoped_models.front().model
                                                   : available_models.front();
-        if (adapter->SelectModel(fallback.id).has_value()) {
-          session_config.model = fallback.id;
+        const std::string select_key =
+            fallback.provider.empty() ? fallback.id
+                                      : (fallback.provider + "/" + fallback.id);
+        const std::string fallback_active = FormatActiveModelId(fallback);
+        if (adapter->SelectModel(select_key).has_value()) {
+          session_config.model = fallback_active;
           if (!fallback.provider.empty()) {
             provider = fallback.provider;
             session_config.provider = fallback.provider;
@@ -667,7 +773,7 @@ struct FrontendRuntime::Impl {
               coordinator->Snapshot().status !=
                   pike::session::SessionStatus::kClosed) {
             (void)coordinator->Submit(pike::session::SessionCommand{
-                pike::session::SwitchModel{.model = fallback.id}});
+                pike::session::SwitchModel{.model = fallback_active}});
           }
         }
       } else if (const auto info = adapter->ResolveModel(session_config.model);
@@ -868,8 +974,6 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   impl->offline = options.offline || IsOfflineEnv();
   impl->cli_model_scope_patterns = SplitCsvTokens(options.model_scope_patterns);
 
-  PIKE_TRY(impl->InitProviderAdapter());
-
   if (!options.session.cwd.empty()) {
     impl->workspace_root = options.session.cwd;
   } else {
@@ -891,6 +995,8 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
                         loader.Reload());
   impl->config_dir = initial_resources.config_dir;
   const bool project_trusted = initial_resources.trust.trusted;
+
+  PIKE_TRY(impl->InitProviderAdapter(initial_resources.settings.merged));
 
   if (!max_retries.has_value()) {
     impl->session_config.recovery.max_retries =
@@ -956,21 +1062,33 @@ pike::Result<std::vector<pike::ai::ModelInfo>> FrontendRuntime::DiscoverModels(
     }
     return models;
   }
-  if (provider_env != nullptr && *provider_env != '\0' &&
-      std::string_view{provider_env} != "magpie") {
-    return pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "PIKE_PROVIDER must be magpie or mock");
+  pike::config::Settings merged{};
+  if (const auto cwd = ResolveWorkspaceRoot(); cwd.has_value()) {
+    pike::config::ResourceLoader loader{
+        pike::config::ResourceLoaderOptions{.cwd = *cwd}};
+    if (auto snap = loader.Reload(); snap.has_value()) {
+      merged = std::move(snap->settings.merged);
+    }
   }
-  pike::EventLoop loop;
-  PIKE_ASSIGN_OR_RETURN(pike::ai::MagpieCatalog catalog,
-                        pike::ai::MagpieGateway::DiscoverCatalog(loop));
+  if (provider_env != nullptr && *provider_env != '\0') {
+    const std::string_view penv{provider_env};
+    if (!IsBuiltinProviderName(penv) &&
+        !merged.providers.contains(std::string{penv})) {
+      return pike::Fail(
+          pike::ErrorCode::kInvalidArgument,
+          "Unknown PIKE_PROVIDER '" + std::string{penv} +
+              "': expected mock, anthropic, openai, gemini, openrouter, or "
+              "a provider configured in config.json");
+    }
+  }
   std::vector<pike::ai::ModelInfo> models;
-  for (pike::ai::ModelInfo& m : catalog.models) {
+  for (const pike::ai::ModelInfo& m : pike::ai::BuiltinCatalog()) {
     if (m.kind == pike::ai::ModelKind::kChat) {
-      if (m.provider.empty()) {
-        m.provider = "magpie";
+      if (provider_env != nullptr && *provider_env != '\0' &&
+          m.provider != std::string_view{provider_env}) {
+        continue;
       }
-      models.push_back(std::move(m));
+      models.push_back(m);
     }
   }
   return models;
@@ -1019,7 +1137,8 @@ std::optional<pike::ai::ModelInfo> FrontendRuntime::CurrentModelInfo() const {
   }
   const pike::session::ReadModelBase snap = impl_->coordinator->Snapshot();
   for (const pike::ai::ModelInfo& m : impl_->available_models) {
-    if (m.id == snap.model) {
+    if (m.id == snap.model ||
+        (!m.provider.empty() && (m.provider + "/" + m.id) == snap.model)) {
       return m;
     }
   }
@@ -1076,7 +1195,9 @@ FrontendRuntime::CycleModel(bool backward) {
   }
   int current_index = -1;
   for (std::size_t i = 0; i < list.size(); ++i) {
-    if (list[i].model.id == active_id) {
+    const pike::ai::ModelInfo& cm = list[i].model;
+    if (cm.id == active_id ||
+        (!cm.provider.empty() && (cm.provider + "/" + cm.id) == active_id)) {
       current_index = static_cast<int>(i);
       break;
     }
@@ -1095,7 +1216,7 @@ FrontendRuntime::CycleModel(bool backward) {
   }
 
   const Candidate& chosen = list[next_index];
-  PIKE_TRY(SwitchModel(chosen.model.id));
+  PIKE_TRY(SwitchModel(impl_->FormatActiveModelId(chosen.model)));
 
   const auto current_lvl = pike::ai::ParseThinkingLevel(snap.thinking_level);
   pike::ai::ThinkingLevel effective_thinking =

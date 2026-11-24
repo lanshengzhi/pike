@@ -102,14 +102,10 @@ bool StartsTurn(const ConversationRecord& record) noexcept {
     return !bash->exclude_from_context;
   }
   return std::holds_alternative<UserPromptRecord>(record) ||
-         std::holds_alternative<CustomMessageRecord>(record) ||
          std::holds_alternative<BranchSummaryRecord>(record) ||
          std::holds_alternative<CompactionBoundaryRecord>(record);
 }
 
-// Renders one record for the summarizer. Thinking is omitted like pi: replayed
-// reasoning is usually not part of the live model context, and including it can
-// make the summary request larger than the context it summarizes.
 std::string RenderRecord(const ConversationRecord& record,
                          std::size_t max_record_bytes) {
   std::string text;
@@ -119,6 +115,13 @@ std::string RenderRecord(const ConversationRecord& record,
         if constexpr (std::is_same_v<T, UserPromptRecord>) {
           text = "User: ";
           text += value.text;
+        } else if constexpr (std::is_same_v<T, RuntimeContextDeltaRecord>) {
+          if (!value.content.empty()) {
+            text = "Runtime context (";
+            text += value.kind;
+            text += "): ";
+            text += value.content;
+          }
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
           if (value.stop_reason == "aborted" || value.stop_reason == "error") {
             return;
@@ -151,26 +154,24 @@ std::string RenderRecord(const ConversationRecord& record,
           text += value.command;
           text += "\nOutput: ";
           text += value.output;
-        } else if constexpr (std::is_same_v<T, CustomMessageRecord>) {
-          text = "Custom (";
-          text += value.custom_type;
-          text += "): ";
-          text += value.content_text;
         } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
           text = "Branch summary: ";
           text += value.summary;
         } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
           text = "Previous compaction summary: ";
           text += value.summary;
-        } else if constexpr (std::is_same_v<T, SystemMessageRecord> ||
+        } else if constexpr (std::is_same_v<T, SubagentExecutionRecord>) {
+          text = "Subagent ";
+          text += value.agent_role;
+          text += ": ";
+          text += value.result_summary;
+        } else if constexpr (std::is_same_v<T, SessionGenesisRecord> ||
                              std::is_same_v<T, ModelChangeRecord> ||
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||
                              std::is_same_v<T, UsageRecord> ||
-                             std::is_same_v<T, ContextEditRecord> ||
                              std::is_same_v<T, LabelRecord> ||
                              std::is_same_v<T, SessionInfoRecord> ||
-                             std::is_same_v<T, CustomEntryRecord> ||
-                             std::is_same_v<T, UnknownEntryRecord>) {
+                             std::is_same_v<T, CheckpointRecord>) {
           // Never selected into digests or token budgets.
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");
@@ -346,7 +347,6 @@ Result<std::optional<CompactionPlan>> BuildPlan(
     }
   }
   plan.tokens_before = estimated_before;
-  plan.system_message = detail::ReplayActiveSystemMessage(entries, window);
   plan.previous_summary = window.last_boundary < cut
                               ? std::string{window.previous_summary}
                               : std::string{};
@@ -433,7 +433,6 @@ Result<std::optional<CompactionBoundaryRecord>> FinalizeCompactionBoundary(
       .first_kept_record_id = std::move(plan.first_kept_record_id),
       .kept_record_count = plan.kept_record_count,
       .tokens_before = plan.tokens_before,
-      .system_message = std::move(plan.system_message),
   }};
 }
 

@@ -6,6 +6,7 @@
 
 #include <glaze/glaze.hpp>
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,9 +20,9 @@
 namespace pike::ai {
 
 // Deterministic request capture for the CLI E2E seam: each Stream() call
-// writes request-<n>.json so tests can verify thinking levels, cache
-// retention, multimodal content blocks, opaque signatures, and tool feedback
-// across turns offline (ADR-0011).
+// writes request-<n>.json so tests can verify thinking levels, CachePlan
+// breakpoints, multimodal content blocks, opaque signatures, and tool feedback
+// across turns offline (ADR-0014).
 //
 // Named (not anonymous): glaze's reflection instantiates cross-TU templates
 // over these types, which requires linkage.
@@ -53,11 +54,20 @@ struct CaptureMessage {
   std::vector<CaptureAssistantBlock> blocks{};
 };
 
+struct CaptureCachePlan {
+  std::string retention{};
+  bool cache_system{true};
+  bool cache_tools{true};
+  std::vector<std::size_t> message_breakpoints{};
+};
+
 struct CaptureRequest {
   std::string model{};
   std::string system{};
   std::string thinking{};
-  std::optional<std::string> cache_retention{};
+  std::string session_id{};
+  std::string cache_retention{};
+  CaptureCachePlan cache{};
   std::vector<std::string> tools{};
   std::vector<CaptureMessage> messages{};
 };
@@ -91,10 +101,6 @@ Result<std::string> ReadFile(const char* path) {
   return content;
 }
 
-// Replays recorded SSE bytes through the real incremental parser (1-byte
-// feeds dogfood the chunk-boundary invariance) and the format's decoder.
-// Returns the emitted-event count, or the decoder's terminal error with
-// partial_output_emitted upgraded when output preceded it.
 template <typename Decoder>
 Result<std::size_t> ReplayRecordedSse(
     const std::string& bytes, const ProviderAdapter::EventCallback& on_event) {
@@ -211,10 +217,15 @@ Result<void> WriteRequestCapture(const std::string& dir, std::size_t index,
   capture.model = request.model;
   capture.system = request.system;
   capture.thinking = std::string{ThinkingLevelName(request.thinking)};
-  if (request.cache_retention.has_value()) {
-    capture.cache_retention =
-        std::string{CacheRetentionName(*request.cache_retention)};
-  }
+  capture.session_id = request.session_id;
+  capture.cache_retention =
+      std::string{CacheRetentionName(request.cache.retention)};
+  capture.cache.retention = capture.cache_retention;
+  capture.cache.cache_system = request.cache.cache_system;
+  capture.cache.cache_tools = request.cache.cache_tools;
+  capture.cache.message_breakpoints.assign(
+      request.cache.message_breakpoints.begin(),
+      request.cache.message_breakpoints.end());
   capture.tools.reserve(request.tools.size());
   for (const ToolSchema& tool : request.tools) {
     capture.tools.push_back(tool.name);
@@ -276,7 +287,7 @@ Result<void> MockAdapter::ValidateModel(std::string_view model) const {
     return Ok();
   }
   for (const ModelInfo& info : script_.models) {
-    if (info.id == model) {
+    if (info.id == model || (info.provider + "/" + info.id) == model) {
       return Ok();
     }
   }
@@ -297,7 +308,7 @@ std::optional<ModelInfo> MockAdapter::ResolveModel(
     return script_.models.front();
   }
   for (const ModelInfo& info : script_.models) {
-    if (info.id == model) {
+    if (info.id == model || (info.provider + "/" + info.id) == model) {
       return info;
     }
   }
@@ -329,7 +340,6 @@ Result<pike::OpId> MockAdapter::StartStream(const InferenceRequest& request,
       result = StreamOne(turn, on_event);
     }
   } else {
-    // Single-turn script described by the flat fields.
     MockTurn turn{.sse_replay = script_.sse_replay,
                   .events = script_.events,
                   .terminal_error = script_.terminal_error};
@@ -511,8 +521,6 @@ Result<MockScript> MockScriptFromEnv() {
   }
 
   if (turn_dir != nullptr) {
-    // One recorded .sse fixture per model turn: turn-0.sse, turn-1.sse, ...
-    // Discovery stops at the first missing index, so gaps are not allowed.
     for (std::size_t index = 0;; ++index) {
       const std::string path =
           std::string{turn_dir} + "/turn-" + std::to_string(index) + ".sse";
@@ -528,8 +536,6 @@ Result<MockScript> MockScriptFromEnv() {
                       "' contains no turn-0.sse fixture");
     }
     if (parsed_error.has_value()) {
-      // A scripted error terminates the final turn so earlier turns replay
-      // their full tool loops first.
       script.turns.back().terminal_error = parsed_error;
     }
     return script;
@@ -538,8 +544,6 @@ Result<MockScript> MockScriptFromEnv() {
   if (parsed_error.has_value()) {
     script.terminal_error = parsed_error;
   } else {
-    // Deterministic canned greeting so bare `PIKE_PROVIDER=mock pike --print`
-    // works offline with no fixture.
     script.events = {TextDelta{.text = "Hello from the pike mock adapter."},
                      StreamFinished{.reason = FinishReason::kStop}};
   }

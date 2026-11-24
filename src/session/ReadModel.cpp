@@ -1,6 +1,6 @@
 #include "pike/session/ReadModel.hpp"
 #include "GeneratedId.hpp"
-#include "JournalCodec.hpp"
+#include "SqliteSessionStore.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 
 #include <algorithm>
@@ -388,8 +388,8 @@ std::string SerializeReadRecordJson(const ReadRecord& record) {
   const std::string timestamp = record.timestamp.empty()
                                     ? detail::FormatIsoTimestampMs(0)
                                     : record.timestamp;
-  return detail::SerializeEntryLine(record.id, record.parent_id, timestamp,
-                                    record.record);
+  return detail::SerializeRecordJsonObject(record.id, record.parent_id,
+                                           timestamp, record.record);
 }
 
 namespace {
@@ -454,9 +454,6 @@ void AccumulateRecordStats(
         } else if constexpr (std::is_same_v<T, UserBashRecord>) {
           ++stats.bash_commands;
           ++stats.total_messages;
-        } else if constexpr (std::is_same_v<T, SystemMessageRecord> ||
-                             std::is_same_v<T, CustomMessageRecord>) {
-          ++stats.total_messages;
         } else if constexpr (std::is_same_v<T, UsageRecord>) {
           AccumulateStatsUsage(rec.usage, stats, active_model);
         } else if constexpr (std::is_same_v<T, BranchSummaryRecord> ||
@@ -464,13 +461,14 @@ void AccumulateRecordStats(
           if (rec.usage.has_value()) {
             AccumulateStatsUsage(*rec.usage, stats, active_model);
           }
-        } else if constexpr (std::is_same_v<T, ModelChangeRecord> ||
+        } else if constexpr (std::is_same_v<T, SessionGenesisRecord> ||
+                             std::is_same_v<T, RuntimeContextDeltaRecord> ||
+                             std::is_same_v<T, ModelChangeRecord> ||
                              std::is_same_v<T, ThinkingLevelChangeRecord> ||
-                             std::is_same_v<T, ContextEditRecord> ||
                              std::is_same_v<T, LabelRecord> ||
                              std::is_same_v<T, SessionInfoRecord> ||
-                             std::is_same_v<T, CustomEntryRecord> ||
-                             std::is_same_v<T, UnknownEntryRecord>) {
+                             std::is_same_v<T, CheckpointRecord> ||
+                             std::is_same_v<T, SubagentExecutionRecord>) {
           // Non-message bookkeeping.
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled conversation record");

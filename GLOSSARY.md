@@ -59,12 +59,24 @@ _Avoid_: Macro, canned message
 ### Conversation, Context, and Inference
 
 **Conversation Record**:
-A domain fact recorded in an ongoing session history, including user prompts, assistant turns, tool executions, user shell executions, branch summaries, and compaction boundaries.
+A domain fact recorded in an ongoing session history, including session genesis, runtime context deltas, user prompts, assistant turns, tool executions, user shell executions, checkpoints, subagent executions, branch summaries, and compaction boundaries.
 _Avoid_: Provider message, wire payload, raw JSON line
 
+**Session Genesis**:
+The Conversation Record written once at the start of a session that freezes its initial system prompt and declared tool schemas so subsequent turns preserve an append-only prefix.
+_Avoid_: Mutable system message, retroactive header edit
+
+**Runtime Context Delta**:
+A Conversation Record capturing mid-session resource updates or newly activated tools without mutating earlier frozen context.
+_Avoid_: Retroactive system rewrite, in-place history edit
+
 **Context Compiler**:
-The stateless policy step that selects, orders, formats, and budgets a branch's Conversation Records into the model-visible window for a single inference call.
+The stateless policy step that selects, orders, formats, masks stale observations, and plans cache breakpoints across a branch's Conversation Records into the model-visible window for a single inference call.
 _Avoid_: Session store reader, provider serializer, history mutator
+
+**Observation Masking**:
+The deterministic replacement of large, stale tool execution outputs outside the recent token window with compact summary placeholders during Context Compilation, leaving stored history untouched.
+_Avoid_: Destructive history truncation, lossy log deletion
 
 **Context Compaction**:
 The replacement of an old model-visible prefix with a structured summary while retaining the recent suffix and its complete tool-call/tool-result pairs.
@@ -75,20 +87,24 @@ A Conversation Record that carries the replacement summary, the first-kept recor
 _Avoid_: Session reset, checkpoints directory
 
 **Inference Request**:
-The standardized, product-neutral model input consisting of system instructions, model messages, tool schemas, and sampling parameters sent to a Provider Adapter.
+The standardized, product-neutral model input consisting of system instructions, model messages, tool schemas, sampling parameters, session identity, and Cache Plan sent to a Provider Adapter.
 _Avoid_: Session history, conversation record variant
 
-**Model Gateway**:
-An optional external routing service through which Pike can discover and access models when configured.
-_Avoid_: Provider, model endpoint
+**Cache Plan**:
+The explicit prompt-caching policy on an Inference Request specifying cache retention lifetime and stable prefix breakpoints across system instructions, tool declarations, and conversation messages.
+_Avoid_: Implicit provider heuristic, scattered cache flags
+
+**Model Router**:
+The in-process routing boundary that resolves `<provider>/<model>` identities against the Model Catalog and dispatches each Inference Request directly to its configured Provider Adapter with lazy credential resolution.
+_Avoid_: External gateway daemon, provider singleton
 
 **Model Catalog**:
-The set of model identities and known capabilities available to the runtime.
+The set of model identities and known capabilities available to the runtime, combining built-in offline metadata with operator-configured provider routes.
 _Avoid_: Provider configuration, endpoint list
 
 **Provider Adapter**:
-Pike's inference boundary for streaming an Inference Request and emitting normalized events and terminal outcomes.
-_Avoid_: Model Gateway, session manager
+Pike's inference boundary for streaming an Inference Request directly to a model protocol and emitting normalized events and terminal outcomes.
+_Avoid_: External proxy daemon, session manager
 
 **Mock Adapter**:
 The built-in deterministic Provider Adapter that replays recorded streams or scripted turns and errors without network access.
@@ -152,9 +168,9 @@ _Avoid_: Regex error matcher, adapter-level silent retry
 The in-memory branched tree of Conversation Records and active cursor for a session, distinct from its persistent storage encoding.
 _Avoid_: SQLite table, JSONL file handle
 
-**Journal Writer**:
-The single-ordered persistence sink that commits Conversation Records and session metadata to durable storage.
-_Avoid_: Caller-drained async channel, scattered SQL queries
+**Session Store**:
+The durable, transactional persistence store that commits branched Conversation Histories, active cursors, and full-text searchable session content across workspaces, with portable JSONL export and import.
+_Avoid_: Caller-drained async channel, scattered SQL queries, per-session directory scan
 
 **Session Command**:
 An explicit intent submitted by a frontend to the Session Coordinator to mutate session state or start/cancel work.

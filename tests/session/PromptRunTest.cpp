@@ -41,6 +41,7 @@ using pike::session::ReadModelPatch;
 using pike::session::RunOutcome;
 using pike::session::SessionCommand;
 using pike::session::SessionCoordinator;
+using pike::session::SessionGenesisRecord;
 using pike::session::SubmitPrompt;
 using pike::session::ToolExecutionRecord;
 using pike::session::ToolStarted;
@@ -174,7 +175,7 @@ TEST_CASE(
   for (const auto& request : adapter.Requests()) {
     CHECK(request.model == "mock-model");
     CHECK(request.system == "system");
-    CHECK(request.tools.size() == 4);
+    CHECK(request.tools.size() == 8);
   }
   const auto& second_messages = adapter.Requests()[1].messages;
   REQUIRE(second_messages.size() == 4);
@@ -266,10 +267,12 @@ TEST_CASE("PromptRun: a single-turn answer completes without tools") {
   REQUIRE(result.has_value());
   CHECK(adapter.Requests().size() == 1);
   CHECK(LastAssistantText(history) == "plain answer");
-  // UserPrompt + AssistantTurn (stopReason rides on the assistant entry).
+  // SessionGenesis + UserPrompt + AssistantTurn (stopReason rides on the
+  // assistant entry).
   const auto records = history.ActiveRecords();
-  REQUIRE(records.size() == 2);
-  const auto* assistant = std::get_if<AssistantTurnRecord>(&records[1]);
+  REQUIRE(records.size() == 3);
+  CHECK(std::holds_alternative<SessionGenesisRecord>(records[0]));
+  const auto* assistant = std::get_if<AssistantTurnRecord>(&records[2]);
   REQUIRE(assistant != nullptr);
   CHECK(assistant->stop_reason == "stop");
 }
@@ -420,8 +423,8 @@ TEST_CASE(
   CHECK(messages[2].tool_call_id == "toolu_01Mock");
 
   const auto records = history.ActiveRecords();
-  REQUIRE(records.size() >= 2);
-  const auto* assistant_record = std::get_if<AssistantTurnRecord>(&records[1]);
+  REQUIRE(records.size() >= 3);
+  const auto* assistant_record = std::get_if<AssistantTurnRecord>(&records[2]);
   REQUIRE(assistant_record != nullptr);
   CHECK(assistant_record->text_signature == "TextSig456");
   CHECK(assistant_record->reasoning == "Let me check. ");
@@ -527,12 +530,12 @@ TEST_CASE(
   // The injected message is a durable Conversation Record between the tool
   // results and the answering assistant turn, so a resume sees it too.
   const auto records = history.ActiveRecords();
-  REQUIRE(records.size() == 6);
-  CHECK(std::holds_alternative<ToolExecutionRecord>(records[3]));
-  const auto* injected_record = std::get_if<UserPromptRecord>(&records[4]);
+  REQUIRE(records.size() == 7);
+  CHECK(std::holds_alternative<ToolExecutionRecord>(records[4]));
+  const auto* injected_record = std::get_if<UserPromptRecord>(&records[5]);
   REQUIRE(injected_record != nullptr);
   CHECK(injected_record->text == "also check the logs");
-  const auto* final_assistant = std::get_if<AssistantTurnRecord>(&records[5]);
+  const auto* final_assistant = std::get_if<AssistantTurnRecord>(&records[6]);
   REQUIRE(final_assistant != nullptr);
   CHECK(final_assistant->text == "Done.");
   CHECK(final_assistant->stop_reason == "stop");
@@ -741,12 +744,12 @@ TEST_CASE(
   CHECK_FALSE(has_tool(adapter.Requests()[0].tools, "mcp__crm__lookup_order"));
   CHECK(has_tool(adapter.Requests()[1].tools, "mcp__crm__lookup_order"));
 
-  // A SystemMessageRecord with tools_added was committed to history.
+  // A RuntimeContextDeltaRecord with added_tools was committed to history.
   bool saw_tools_added = false;
   for (const ConversationRecord& rec : history.ActiveRecords()) {
-    if (const auto* sys =
-            std::get_if<pike::session::SystemMessageRecord>(&rec)) {
-      if (has_tool(sys->tools_added, "mcp__crm__lookup_order")) {
+    if (const auto* delta =
+            std::get_if<pike::session::RuntimeContextDeltaRecord>(&rec)) {
+      if (has_tool(delta->added_tools, "mcp__crm__lookup_order")) {
         saw_tools_added = true;
       }
     }
