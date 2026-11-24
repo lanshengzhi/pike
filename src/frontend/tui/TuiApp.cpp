@@ -36,8 +36,8 @@ namespace {
 constexpr std::chrono::hours kLifetime{24 * 365};
 constexpr auto kClipboardListTimeout = std::chrono::milliseconds{1000};
 constexpr auto kClipboardReadTimeout = std::chrono::milliseconds{2000};
-constexpr std::size_t kMaxClipboardListBytes = 64u * 1024u;
-constexpr std::size_t kMaxClipboardReadBytes = 20u * 1024u * 1024u;
+constexpr std::size_t kMaxClipboardListBytes = std::size_t{64} * 1024;
+constexpr std::size_t kMaxClipboardReadBytes = std::size_t{20} * 1024 * 1024;
 
 std::string_view TrimAsciiView(std::string_view text) noexcept {
   while (!text.empty() && (text.front() == ' ' || text.front() == '\t' ||
@@ -266,6 +266,11 @@ class PosixTerminalHost final : public detail::TerminalHost {
         keep_awake_(loop, MakeKeepAwakeConfig()),
         clipboard_procs_(loop),
         lifetime_op_(lifetime_op) {}
+
+  PosixTerminalHost(const PosixTerminalHost&) = delete;
+  PosixTerminalHost& operator=(const PosixTerminalHost&) = delete;
+  PosixTerminalHost(PosixTerminalHost&&) = delete;
+  PosixTerminalHost& operator=(PosixTerminalHost&&) = delete;
 
   ~PosixTerminalHost() override {
     if (alive_) {
@@ -943,7 +948,97 @@ bool IsEmptyClipboardOutput(ClipboardBackend backend, int exit_code,
 
 }  // namespace detail
 
+int RunTuiChannelLoop(
+    pike::frontend::SessionChannel& channel, const TuiOptions& options,
+    const std::shared_ptr<detail::TuiController*>& active_controller) {
+  auto raw = RawTerminal::Enable();
+  if (!raw.has_value()) {
+    std::fprintf(stderr, "%s\n", pike::FormatError(raw.error()).c_str());
+    return 2;
+  }
+
+  DifferentialRenderer renderer{STDOUT_FILENO, TuiMode::kFullscreen};
+  renderer.SetSize(TerminalColumns(STDOUT_FILENO), TerminalRows(STDOUT_FILENO));
+
+  pike::EventLoop& loop = channel.Loop();
+  const pike::OpId lifetime_op = loop.CreateOp();
+  PosixTerminalHost host{loop, *raw, renderer, lifetime_op};
+  detail::TuiController controller{channel, renderer, host, options};
+  controller.Start();
+  if (active_controller) {
+    *active_controller = &controller;
+  }
+
+  const pike::Status registered = loop.RegisterFd(
+      STDIN_FILENO, EPOLLIN, [&controller](std::uint32_t /*events*/) {
+        char buffer[4096];
+        const ssize_t bytes = ::read(STDIN_FILENO, buffer, sizeof(buffer));
+        if (bytes > 0) {
+          controller.HandleInputBytes(
+              std::string_view(buffer, static_cast<std::size_t>(bytes)));
+        } else if (bytes == 0) {
+          controller.HandleEof(0);
+        } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+          controller.HandleEof(1);
+        }
+      });
+  if (!registered.has_value()) {
+    if (active_controller) {
+      *active_controller = nullptr;
+    }
+    controller.Stop();
+    std::fprintf(stderr, "%s\n", pike::FormatError(registered.error()).c_str());
+    return 2;
+  }
+
+  pike::Status pumped;
+  {
+    TerminalSignalWatcher signal_watcher{
+        loop,
+        [&controller]() {
+          controller.HandleResize(TerminalColumns(STDOUT_FILENO),
+                                  TerminalRows(STDOUT_FILENO));
+        },
+        [&controller]() { controller.HandleSuspendSignal(); }};
+    host.SetDrainSignals(
+        [&signal_watcher]() { signal_watcher.DrainPending(); });
+    host.SetOnResume([&controller]() {
+      controller.HandleResumeAfterSuspend(TerminalColumns(STDOUT_FILENO),
+                                          TerminalRows(STDOUT_FILENO));
+    });
+    pumped = loop.RunUntil(lifetime_op, pike::EventLoop::Now() + kLifetime);
+    host.SetDrainSignals({});
+    host.SetOnResume({});
+  }
+  (void)loop.RemoveFd(STDIN_FILENO);
+  if (active_controller) {
+    *active_controller = nullptr;
+  }
+  controller.Stop();
+  if (!pumped.has_value() && !controller.ExitRequested()) {
+    std::fprintf(stderr, "%s\n", pike::FormatError(pumped.error()).c_str());
+    return 1;
+  }
+  return controller.ExitCode();
+}
+
+int RunTuiWithChannel(pike::frontend::SessionChannel& channel,
+                      const TuiOptions& options) {
+  return RunTuiChannelLoop(channel, options, nullptr);
+}
+
 int RunTui(const TuiOptions& options) {
+  if (options.connect_socket.has_value()) {
+    pike::EventLoop loop;
+    auto remote = pike::frontend::UnixSocketSessionChannel::Connect(
+        loop, *options.connect_socket, options.runtime.session);
+    if (!remote.has_value()) {
+      std::fprintf(stderr, "%s\n", pike::FormatError(remote.error()).c_str());
+      return 2;
+    }
+    return RunTuiWithChannel(**remote, options);
+  }
+
   auto needs_trust_prompt = std::make_shared<bool>(false);
   auto startup_trust_check = std::make_shared<bool>(true);
   pike::frontend::FrontendRuntime::Options runtime_options = options.runtime;
@@ -981,74 +1076,12 @@ int RunTui(const TuiOptions& options) {
     return 2;
   }
 
-  auto raw = RawTerminal::Enable();
-  if (!raw.has_value()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(raw.error()).c_str());
-    return 2;
-  }
-
-  DifferentialRenderer renderer{STDOUT_FILENO, TuiMode::kFullscreen};
-  renderer.SetSize(TerminalColumns(STDOUT_FILENO), TerminalRows(STDOUT_FILENO));
-
-  pike::EventLoop& loop = (*runtime)->Loop();
-  const pike::OpId lifetime_op = loop.CreateOp();
-  PosixTerminalHost host{loop, *raw, renderer, lifetime_op};
   TuiOptions controller_options = options;
   if (*needs_trust_prompt) {
     controller_options.prompt_project_trust_on_startup = true;
   }
-  detail::TuiController controller{**runtime, renderer, host,
-                                   controller_options};
-  controller.Start();
-  *active_controller = &controller;
-
-  const pike::Status registered = loop.RegisterFd(
-      STDIN_FILENO, EPOLLIN, [&controller](std::uint32_t /*events*/) {
-        char buffer[4096];
-        const ssize_t bytes = ::read(STDIN_FILENO, buffer, sizeof(buffer));
-        if (bytes > 0) {
-          controller.HandleInputBytes(
-              std::string_view(buffer, static_cast<std::size_t>(bytes)));
-        } else if (bytes == 0) {
-          controller.HandleEof(0);
-        } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-          controller.HandleEof(1);
-        }
-      });
-  if (!registered.has_value()) {
-    *active_controller = nullptr;
-    controller.Stop();
-    std::fprintf(stderr, "%s\n", pike::FormatError(registered.error()).c_str());
-    return 2;
-  }
-
-  pike::Status pumped;
-  {
-    TerminalSignalWatcher signal_watcher{loop,
-                                         [&controller]() {
-                                           controller.HandleResize(
-                                               TerminalColumns(STDOUT_FILENO),
-                                               TerminalRows(STDOUT_FILENO));
-                                         },
-                                         [&host]() { host.SuspendProcess(); }};
-    host.SetDrainSignals(
-        [&signal_watcher]() { signal_watcher.DrainPending(); });
-    host.SetOnResume([&controller]() {
-      controller.HandleResumeAfterSuspend(TerminalColumns(STDOUT_FILENO),
-                                          TerminalRows(STDOUT_FILENO));
-    });
-    pumped = loop.RunUntil(lifetime_op, pike::EventLoop::Now() + kLifetime);
-    host.SetDrainSignals({});
-    host.SetOnResume({});
-  }
-  (void)loop.RemoveFd(STDIN_FILENO);
-  *active_controller = nullptr;
-  controller.Stop();
-  if (!pumped.has_value() && !controller.ExitRequested()) {
-    std::fprintf(stderr, "%s\n", pike::FormatError(pumped.error()).c_str());
-    return 1;
-  }
-  return controller.ExitCode();
+  pike::frontend::InProcessSessionChannel channel{**runtime};
+  return RunTuiChannelLoop(channel, controller_options, active_controller);
 }
 
 }  // namespace pike::tui

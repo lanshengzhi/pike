@@ -19,6 +19,11 @@ TEST_CASE("--list-models works zero-daemon offline from BuiltinCatalog") {
   CHECK(filtered.exit_code == 0);
   CHECK(filtered.stdout_text.find("claude-sonnet-4-5") != std::string::npos);
   CHECK(filtered.stdout_text.find("gemini-2.5-pro") == std::string::npos);
+
+  const auto subcommand = pike::test::RunPike({"models", "claude"}, {});
+  CHECK(subcommand.exit_code == 0);
+  CHECK(subcommand.stdout_text.find("claude-sonnet-4-5") != std::string::npos);
+  CHECK(subcommand.stdout_text.find("gemini-2.5-pro") == std::string::npos);
 }
 
 TEST_CASE(

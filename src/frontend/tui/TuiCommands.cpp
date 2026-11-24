@@ -130,7 +130,7 @@ void TuiController::DequeuePromptsToEditor() {
   if (!editor_.empty()) {
     combined += "\n\n" + editor_.ExpandedText();
   }
-  auto cleared = runtime_.Session().Submit(
+  auto cleared = channel_.Submit(
       pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
   if (!cleared.has_value()) {
     status_message_ = ResultMessage(cleared.error());
@@ -143,7 +143,7 @@ void TuiController::DequeuePromptsToEditor() {
 }
 
 void TuiController::SetThinkingLevel(pike::ai::ThinkingLevel level) {
-  auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+  auto res = channel_.Submit(pike::session::SessionCommand{
       pike::session::SetThinkingLevel{.level = level}});
   if (!res.has_value()) {
     status_message_ = ResultMessage(res.error());
@@ -155,7 +155,7 @@ void TuiController::SetThinkingLevel(pike::ai::ThinkingLevel level) {
 }
 
 void TuiController::CycleThinkingLevel() {
-  auto cycled = runtime_.CycleThinkingLevel();
+  auto cycled = channel_.CycleThinkingLevel();
   if (!cycled.has_value()) {
     status_message_ = ResultMessage(cycled.error());
   } else if (!cycled->has_value()) {
@@ -168,14 +168,14 @@ void TuiController::CycleThinkingLevel() {
 }
 
 void TuiController::CycleModel(int delta) {
-  auto cycled = runtime_.CycleModel(/*backward=*/delta < 0);
+  auto cycled = channel_.CycleModel(/*backward=*/delta < 0);
   if (!cycled.has_value()) {
     status_message_ = ResultMessage(cycled.error());
     Render();
     return;
   }
   if (!cycled->has_value()) {
-    status_message_ = runtime_.ScopedModels().empty()
+    status_message_ = channel_.ScopedModels().empty()
                           ? "only one model available"
                           : "only one model in scope";
     Render();
@@ -211,7 +211,7 @@ void TuiController::ApplyModelThinkingOverrideAfterSwitch(
   }
   const pike::ai::ThinkingLevel effective =
       chosen_info.has_value() ? chosen_info->ClampThinking(*parsed) : *parsed;
-  auto th_res = runtime_.Session().Submit(pike::session::SessionCommand{
+  auto th_res = channel_.Submit(pike::session::SessionCommand{
       pike::session::SetThinkingLevel{.level = effective}});
   if (th_res.has_value()) {
     status_message_ +=
@@ -221,18 +221,18 @@ void TuiController::ApplyModelThinkingOverrideAfterSwitch(
 }
 
 void TuiController::SelectModel(const std::string& model) {
-  auto submitted = runtime_.SwitchModel(model);
+  auto submitted = channel_.SwitchModel(model);
   if (!submitted.has_value()) {
     status_message_ = ResultMessage(submitted.error());
   } else {
     status_message_ = "model=" + model;
     std::optional<pike::ai::ModelInfo> chosen_info =
-        runtime_.CurrentModelInfo();
+        channel_.CurrentModelInfo();
     std::string chosen_provider;
     if (chosen_info.has_value() && chosen_info->id == model) {
       chosen_provider = chosen_info->provider;
     } else {
-      for (const pike::ai::ModelInfo& m : runtime_.AvailableModels()) {
+      for (const pike::ai::ModelInfo& m : channel_.AvailableModels()) {
         if (m.id == model) {
           chosen_info = m;
           chosen_provider = m.provider;
@@ -252,7 +252,7 @@ void TuiController::OnSelectModel(const std::string& model) {
 
 void TuiController::OnSelectDefaultModel(const std::string& provider,
                                          const std::string& model_id) {
-  auto submitted = runtime_.SwitchModel(model_id);
+  auto submitted = channel_.SwitchModel(model_id);
   if (!submitted.has_value()) {
     status_message_ = ResultMessage(submitted.error());
     overlays_.Close();
@@ -260,10 +260,10 @@ void TuiController::OnSelectDefaultModel(const std::string& provider,
     return;
   }
   const std::string eff_provider =
-      provider.empty() ? std::string{runtime_.ProviderName()} : provider;
-  std::optional<pike::ai::ModelInfo> chosen_info = runtime_.CurrentModelInfo();
+      provider.empty() ? std::string{channel_.ProviderName()} : provider;
+  std::optional<pike::ai::ModelInfo> chosen_info = channel_.CurrentModelInfo();
   if (!chosen_info.has_value() || chosen_info->id != model_id) {
-    for (const pike::ai::ModelInfo& m : runtime_.AvailableModels()) {
+    for (const pike::ai::ModelInfo& m : channel_.AvailableModels()) {
       if (m.id == model_id &&
           (eff_provider.empty() || m.provider == eff_provider)) {
         chosen_info = m;
@@ -278,7 +278,7 @@ void TuiController::OnSelectDefaultModel(const std::string& provider,
   ApplyModelThinkingOverrideAfterSwitch(eff_provider, model_id, chosen_info);
 
   if (!base_.resources.config_dir.empty()) {
-    auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+    auto updated = channel_.Submit(pike::session::SessionCommand{
         pike::session::UpdateUserSettings{.patch = std::move(patch)}});
     if (!updated.has_value()) {
       status_message_ = ResultMessage(updated.error());
@@ -296,7 +296,7 @@ void TuiController::OnSelectThinking(pike::ai::ThinkingLevel level) {
 }
 
 void TuiController::OnSaveDefaultThinking(pike::ai::ThinkingLevel level) {
-  auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+  auto res = channel_.Submit(pike::session::SessionCommand{
       pike::session::SetThinkingLevel{.level = level}});
   if (!res.has_value()) {
     status_message_ = ResultMessage(res.error());
@@ -304,9 +304,9 @@ void TuiController::OnSaveDefaultThinking(pike::ai::ThinkingLevel level) {
     return;
   }
   const std::string level_name{pike::ai::ThinkingLevelName(level)};
-  std::string current_provider{runtime_.ProviderName()};
-  std::string current_id{runtime_.ActiveModel()};
-  if (const auto info = runtime_.CurrentModelInfo(); info.has_value()) {
+  std::string current_provider{channel_.ProviderName()};
+  std::string current_id{channel_.ActiveModel()};
+  if (const auto info = channel_.CurrentModelInfo(); info.has_value()) {
     current_provider = info->provider;
     current_id = info->id;
   } else if (current_id.empty()) {
@@ -325,7 +325,7 @@ void TuiController::OnSaveDefaultThinking(pike::ai::ThinkingLevel level) {
   }
   status_message_ = "thinking=" + level_name + " (saved as default)";
   if (!base_.resources.config_dir.empty()) {
-    auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+    auto updated = channel_.Submit(pike::session::SessionCommand{
         pike::session::UpdateUserSettings{.patch = std::move(patch)}});
     if (!updated.has_value()) {
       status_message_ = ResultMessage(updated.error());
@@ -356,7 +356,7 @@ void TuiController::OnApplyScopedModels(
   } else {
     user_cleared_scoped_models_ = false;
   }
-  runtime_.SetScopedModels(std::move(scoped));
+  channel_.SetScopedModels(std::move(scoped));
   RefreshStartupHeader();
 
   if (persist) {
@@ -370,7 +370,7 @@ void TuiController::OnApplyScopedModels(
                         " scoped model(s)";
     }
     if (!base_.resources.config_dir.empty()) {
-      auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+      auto updated = channel_.Submit(pike::session::SessionCommand{
           pike::session::UpdateUserSettings{.patch = std::move(patch)}});
       if (!updated.has_value()) {
         status_message_ = ResultMessage(updated.error());
@@ -407,7 +407,7 @@ void TuiController::OnApplyTheme(const std::string& theme_selector) {
   if (!base_.resources.config_dir.empty()) {
     pike::config::UserSettingsPatch patch;
     patch.theme = theme_selector;
-    auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+    auto updated = channel_.Submit(pike::session::SessionCommand{
         pike::session::UpdateUserSettings{.patch = std::move(patch)}});
     if (!updated.has_value()) {
       status_message_ = ResultMessage(updated.error());
@@ -450,7 +450,7 @@ void TuiController::OnSetModelThinkingLevel(
   }
 
   if (!base_.resources.config_dir.empty()) {
-    auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+    auto updated = channel_.Submit(pike::session::SessionCommand{
         pike::session::UpdateUserSettings{.patch = std::move(patch)}});
     if (!updated.has_value()) {
       status_message_ = ResultMessage(updated.error());
@@ -467,15 +467,15 @@ void TuiController::OnSetModelThinkingLevel(
   if (level.has_value()) {
     const std::string level_name{pike::ai::ThinkingLevelName(*level)};
     status_message_ = key + " thinking=" + level_name;
-    std::string cur_provider{runtime_.ProviderName()};
-    std::string cur_id{runtime_.ActiveModel()};
-    if (const auto info = runtime_.CurrentModelInfo(); info.has_value()) {
+    std::string cur_provider{channel_.ProviderName()};
+    std::string cur_id{channel_.ActiveModel()};
+    if (const auto info = channel_.CurrentModelInfo(); info.has_value()) {
       cur_provider = info->provider;
       cur_id = info->id;
     }
     if (cur_id == model_id && (provider.empty() || cur_provider.empty() ||
                                cur_provider == provider)) {
-      (void)runtime_.Session().Submit(pike::session::SessionCommand{
+      (void)channel_.Submit(pike::session::SessionCommand{
           pike::session::SetThinkingLevel{.level = *level}});
     }
   } else {
@@ -492,9 +492,9 @@ void TuiController::OnSetModelThinkingLevel(
 }
 
 void TuiController::SelectModelByPattern(const std::string& pattern) {
-  if (!runtime_.AvailableModels().empty()) {
+  if (!channel_.AvailableModels().empty()) {
     const auto res = pike::ai::ResolveCliModel(
-        pattern, runtime_.AvailableModels(), std::nullopt);
+        pattern, channel_.AvailableModels(), std::nullopt);
     if (!res.error.empty()) {
       status_message_ = res.error;
       Render();
@@ -538,7 +538,7 @@ void TuiController::RefreshCompletion(bool allow_exact) {
     items = CompleteSlashCommands(request->token, extras);
   } else {
     items =
-        CompleteFilePaths(request->token, std::string{runtime_.WorkspaceRoot()},
+        CompleteFilePaths(request->token, std::string{channel_.WorkspaceRoot()},
                           completion_limits_);
   }
   if (items.empty()) {
@@ -601,7 +601,7 @@ void TuiController::SubmitPromptLine(const std::string& line,
   const std::uint64_t prompt_runs_before = base_.prompt_runs;
   pike::session::SessionCommand submit_command{pike::session::SubmitPrompt{
       .prompt = line, .images = std::move(images), .delivery = delivery}};
-  auto submitted = runtime_.Session().Submit(submit_command);
+  auto submitted = channel_.Submit(submit_command);
   if (!submitted.has_value()) {
     editor_.SetText(line, kEditorEnd);
     const bool run_ended_aborted =
@@ -652,16 +652,25 @@ bool TuiController::HandleImmediateSlash(const std::string& command,
             : (argument == "session" || argument == "always"
                    ? pike::session::ApprovalDecision::kApproveForSession
                    : pike::session::ApprovalDecision::kApproveOnce);
-    auto res = runtime_.Session().Submit(pike::session::SessionCommand{
-        pike::session::ResolveApproval{.decision = decision}});
-    if (!res.has_value()) {
-      status_message_ = ResultMessage(res.error());
+    SubmitApprovalDecision(decision);
+    return true;
+  }
+  if (command == "/detach") {
+    ClearEditor();
+    if (channel_.IsRemote()) {
+      DetachFromRemoteSession();
+    } else {
+      status_message_ = "not attached to a remote daemon session";
+      Render();
     }
-    Render();
     return true;
   }
   if (command == "/exit" || command == "/quit") {
-    RequestExit(0);
+    if (channel_.IsRemote()) {
+      DetachFromRemoteSession();
+    } else {
+      RequestExit(0);
+    }
     return true;
   }
   if (command == "/help") {
@@ -710,7 +719,7 @@ bool TuiController::HandleImmediateSlash(const std::string& command,
                             ? "session has no name (use /name <name>)"
                             : "session name: " + base_.session_name;
     } else {
-      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+      auto res = channel_.Submit(pike::session::SessionCommand{
           pike::session::SetSessionName{.name = argument}});
       status_message_ = res.has_value() ? "session named: " + argument
                                         : ResultMessage(res.error());
@@ -750,7 +759,7 @@ bool TuiController::HandleSessionSlash(const std::string& command,
       OpenTreeSelector();
     } else {
       const std::string target = argument == "root" ? std::string{} : argument;
-      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+      auto res = channel_.Submit(pike::session::SessionCommand{
           pike::session::SwitchBranch{.record_id = target}});
       if (!res.has_value()) {
         status_message_ = ResultMessage(res.error());
@@ -764,7 +773,7 @@ bool TuiController::HandleSessionSlash(const std::string& command,
     if (argument.empty()) {
       OpenForkSelector();
     } else {
-      auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+      auto res = channel_.Submit(pike::session::SessionCommand{
           pike::session::ForkSession{.entry_id = argument, .at_entry = false}});
       if (!res.has_value()) {
         status_message_ = ResultMessage(res.error());
@@ -775,7 +784,7 @@ bool TuiController::HandleSessionSlash(const std::string& command,
   }
   if (command == "/clone") {
     ClearEditor();
-    auto res = runtime_.Session().Submit(
+    auto res = channel_.Submit(
         pike::session::SessionCommand{pike::session::CloneSession{}});
     if (!res.has_value()) {
       status_message_ = ResultMessage(res.error());
@@ -795,7 +804,7 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
       Render();
       return true;
     }
-    auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+    auto res = channel_.Submit(pike::session::SessionCommand{
         pike::session::ImportSession{.input_path = argument}});
     if (!res.has_value()) {
       status_message_ = ResultMessage(res.error());
@@ -805,7 +814,7 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
   }
   if (command == "/export") {
     ClearEditor();
-    auto res = runtime_.Session().Submit(
+    auto res = channel_.Submit(
         pike::session::SessionCommand{pike::session::ExportSession{
             .output_path = argument,
             .format = pike::session::SessionExportFormat::kJsonl,
@@ -818,7 +827,7 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
   }
   if (command == "/compact") {
     ClearEditor();
-    auto submitted = runtime_.Session().Submit(pike::session::SessionCommand{
+    auto submitted = channel_.Submit(pike::session::SessionCommand{
         pike::session::CompactSession{.instructions = argument}});
     status_message_ = submitted.has_value() ? "compaction boundary recorded"
                                             : ResultMessage(submitted.error());
@@ -828,7 +837,7 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
   if (command == "/reload") {
     ClearEditor();
     pending_model_refresh_after_reload_ = true;
-    auto res = runtime_.Session().Submit(
+    auto res = channel_.Submit(
         pike::session::SessionCommand{pike::session::ReloadResources{}});
     if (!res.has_value()) {
       pending_model_refresh_after_reload_ = false;
@@ -850,7 +859,7 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
       Render();
       return true;
     }
-    auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+    auto res = channel_.Submit(pike::session::SessionCommand{
         pike::session::SetProjectTrust{.action = *action}});
     if (!res.has_value()) {
       status_message_ = ResultMessage(res.error());
@@ -869,7 +878,7 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
   }
   if (command == "/undo") {
     ClearEditor();
-    auto res = runtime_.Session().Submit(
+    auto res = channel_.Submit(
         pike::session::SessionCommand{pike::session::UndoLastTurn{
             .restore_workspace = argument != "no-restore"}});
     status_message_ =
@@ -914,7 +923,7 @@ void TuiController::HandleSlash(const std::string& line,
 }
 
 void TuiController::ShowSessionStats() {
-  const auto model_info = runtime_.CurrentModelInfo();
+  const auto model_info = channel_.CurrentModelInfo();
   const pike::session::SessionStats u =
       pike::session::ComputeSessionStats(base_, model_info);
   char cost_buf[32];
@@ -927,7 +936,7 @@ void TuiController::ShowSessionStats() {
   body += "\nFile: " + (base_.session_file.empty() ? std::string{"(in-memory)"}
                                                    : base_.session_file);
   body += "\nModel: " +
-          (base_.model.empty() ? std::string{runtime_.ActiveModel()}
+          (base_.model.empty() ? std::string{channel_.ActiveModel()}
                                : base_.model) +
           "  Thinking: " + base_.thinking_level;
   body += "\nMessages: user=" + std::to_string(u.user_messages) +
@@ -1004,8 +1013,7 @@ void TuiController::HandleMcpSubcommand(const std::string& argument) {
       return;
     }
   }
-  auto res = runtime_.Session().Submit(
-      pike::session::SessionCommand{std::move(mcp_cmd)});
+  auto res = channel_.Submit(pike::session::SessionCommand{std::move(mcp_cmd)});
   if (!res.has_value()) {
     status_message_ = ResultMessage(res.error());
   }
@@ -1028,8 +1036,8 @@ void TuiController::HandleShell(std::string command,
   ClearEditor();
   status_message_ = "running shell command";
   const std::string cmd_copy = command;
-  auto submitted = runtime_.Session().Submit(
-      pike::session::SessionCommand{pike::session::RunUserBash{
+  auto submitted =
+      channel_.Submit(pike::session::SessionCommand{pike::session::RunUserBash{
           .command = std::move(command),
           .exclude_from_context = exclude_from_context}});
   if (!submitted.has_value()) {
@@ -1042,7 +1050,7 @@ void TuiController::HandleShell(std::string command,
 
 void TuiController::InterruptRun() {
   status_message_ = "stopping";
-  auto submitted = runtime_.Session().Submit(
+  auto submitted = channel_.Submit(
       pike::session::SessionCommand{pike::session::InterruptRun{}});
   if (!submitted.has_value()) {
     status_message_ = ResultMessage(submitted.error());
@@ -1051,7 +1059,7 @@ void TuiController::InterruptRun() {
   if (base_.status == pike::session::SessionStatus::kRunning &&
       interrupt_retries_ < 50) {
     ++interrupt_retries_;
-    (void)runtime_.Loop().ScheduleTimerAfter(
+    (void)channel_.Loop().ScheduleTimerAfter(
         pike::EventLoop::Milliseconds{10}, [this, alive = alive_]() {
           if (*alive && !exit_requested_ &&
               base_.status == pike::session::SessionStatus::kRunning) {
@@ -1062,7 +1070,7 @@ void TuiController::InterruptRun() {
 }
 
 void TuiController::SwitchSession(const std::string& session_path_or_id) {
-  auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+  auto res = channel_.Submit(pike::session::SessionCommand{
       pike::session::ResumeSession{.session_path_or_id = session_path_or_id}});
   if (!res.has_value()) {
     status_message_ = ResultMessage(res.error());
@@ -1071,7 +1079,7 @@ void TuiController::SwitchSession(const std::string& session_path_or_id) {
 }
 
 void TuiController::StartNewSession() {
-  auto res = runtime_.Session().Submit(
+  auto res = channel_.Submit(
       pike::session::SessionCommand{pike::session::NewSession{}});
   if (!res.has_value()) {
     status_message_ = ResultMessage(res.error());
@@ -1083,16 +1091,16 @@ void TuiController::StartNewSession() {
 
 std::vector<pike::ai::ModelInfo> TuiController::BuildAvailableModelsList()
     const {
-  if (!runtime_.AvailableModels().empty()) {
-    return runtime_.AvailableModels();
+  if (!channel_.AvailableModels().empty()) {
+    return channel_.AvailableModels();
   }
   std::vector<pike::ai::ModelInfo> out;
-  for (const std::string& id : runtime_.ModelIds()) {
+  for (const std::string& id : channel_.ModelIds()) {
     if (!id.empty()) {
       out.push_back(pike::ai::ModelInfo{
           .id = id,
           .name = id,
-          .provider = std::string{runtime_.ProviderName()},
+          .provider = std::string{channel_.ProviderName()},
       });
     }
   }
@@ -1110,7 +1118,7 @@ void TuiController::RefreshModelsAsync() {
   active_model_refresh_op_.Cancel();
   active_model_refresh_op_ = {};
   auto in_sync = std::make_shared<bool>(true);
-  active_model_refresh_op_ = runtime_.RefreshModels(
+  active_model_refresh_op_ = channel_.RefreshModels(
       [this, alive = alive_, in_sync](pike::Result<std::size_t> res) {
         if (!*alive) {
           return;
@@ -1124,7 +1132,7 @@ void TuiController::RefreshModelsAsync() {
             std::vector<pike::ai::ModelInfo> avail = BuildAvailableModelsList();
             if (overlays_.Kind() == OverlayKind::kModel) {
               std::vector<pike::ai::ModelInfo> scoped;
-              for (const auto& sm : runtime_.ScopedModels()) {
+              for (const auto& sm : channel_.ScopedModels()) {
                 scoped.push_back(sm.model);
               }
               overlays_.RefreshModelOverlay(
@@ -1145,7 +1153,7 @@ void TuiController::RefreshModelsAsync() {
         std::vector<pike::ai::ModelInfo> avail = BuildAvailableModelsList();
         if (overlays_.Kind() == OverlayKind::kModel) {
           std::vector<pike::ai::ModelInfo> scoped;
-          for (const auto& sm : runtime_.ScopedModels()) {
+          for (const auto& sm : channel_.ScopedModels()) {
             scoped.push_back(sm.model);
           }
           overlays_.RefreshModelOverlay(std::move(avail), std::move(scoped), "",
@@ -1164,14 +1172,14 @@ void TuiController::OpenModelSelector() {
   ModelOverlayState state;
   const pike::config::Settings& eff = EffectiveSettings();
   state.all_models = BuildAvailableModelsList();
-  for (const pike::ai::ScopedModel& sm : runtime_.ScopedModels()) {
+  for (const pike::ai::ScopedModel& sm : channel_.ScopedModels()) {
     state.scoped_models.push_back(sm.model);
   }
-  state.current_provider = std::string{runtime_.ProviderName()};
-  state.current_model_id = !runtime_.ActiveModel().empty()
-                               ? std::string{runtime_.ActiveModel()}
+  state.current_provider = std::string{channel_.ProviderName()};
+  state.current_model_id = !channel_.ActiveModel().empty()
+                               ? std::string{channel_.ActiveModel()}
                                : base_.model;
-  if (const auto info = runtime_.CurrentModelInfo(); info.has_value()) {
+  if (const auto info = channel_.CurrentModelInfo(); info.has_value()) {
     state.current_provider = info->provider;
     state.current_model_id = info->id;
   }
@@ -1185,12 +1193,12 @@ void TuiController::OpenModelSelector() {
 void TuiController::OpenThinkingSelector() {
   ThinkingOverlayState state;
   const pike::config::Settings& eff = EffectiveSettings();
-  state.levels = runtime_.AvailableThinkingLevels();
+  state.levels = channel_.AvailableThinkingLevels();
   state.current_level = base_.thinking_level;
 
-  std::string cur_provider{runtime_.ProviderName()};
-  std::string cur_id{runtime_.ActiveModel()};
-  if (const auto info = runtime_.CurrentModelInfo(); info.has_value()) {
+  std::string cur_provider{channel_.ProviderName()};
+  std::string cur_id{channel_.ActiveModel()};
+  if (const auto info = channel_.CurrentModelInfo(); info.has_value()) {
     cur_provider = info->provider;
     cur_id = info->id;
   }
@@ -1215,7 +1223,7 @@ void TuiController::OpenScopedModelsOverlay() {
   }
 
   const auto& cfg_enabled = EffectiveSettings().enabled_models;
-  const auto& runtime_scoped = runtime_.ScopedModels();
+  const auto& runtime_scoped = channel_.ScopedModels();
   if (!runtime_scoped.empty()) {
     std::vector<std::string> ids;
     for (const pike::ai::ScopedModel& sm : runtime_scoped) {
@@ -1346,11 +1354,11 @@ SettingsOverlayState TuiController::BuildSettingsOverlayState() const {
   state.items = BuildSettingsItems();
   state.available_themes = CollectAvailableThemeNames(base_.resources.themes);
   state.available_models = BuildAvailableModelsList();
-  state.current_provider = std::string{runtime_.ProviderName()};
-  state.current_model_id = !runtime_.ActiveModel().empty()
-                               ? std::string{runtime_.ActiveModel()}
+  state.current_provider = std::string{channel_.ProviderName()};
+  state.current_model_id = !channel_.ActiveModel().empty()
+                               ? std::string{channel_.ActiveModel()}
                                : base_.model;
-  if (const auto info = runtime_.CurrentModelInfo(); info.has_value()) {
+  if (const auto info = channel_.CurrentModelInfo(); info.has_value()) {
     state.current_provider = info->provider;
     state.current_model_id = info->id;
   }
@@ -1620,7 +1628,7 @@ bool BuildBehaviorCyclePlan(std::string_view key,
 void ApplyPatchToLocalSettings(const pike::config::UserSettingsPatch& patch,
                                pike::config::Settings& local,
                                DifferentialRenderer& renderer,
-                               pike::session::SessionCoordinator& session) {
+                               pike::frontend::SessionChannel& channel) {
   if (patch.tui_mode.has_value()) local.tui.mode = *patch.tui_mode;
   if (patch.fullscreen_exit_output.has_value()) {
     local.tui.fullscreen_exit_output = *patch.fullscreen_exit_output;
@@ -1672,17 +1680,17 @@ void ApplyPatchToLocalSettings(const pike::config::UserSettingsPatch& patch,
   if (patch.default_thinking.has_value())
     local.default_thinking = *patch.default_thinking;
   if (patch.steering_mode.has_value() || patch.follow_up_mode.has_value()) {
-    (void)session.Submit(pike::session::SessionCommand{
+    (void)channel.Submit(pike::session::SessionCommand{
         pike::session::SetQueueMode{.steering_mode = patch.steering_mode,
                                     .follow_up_mode = patch.follow_up_mode}});
   }
   if (patch.auto_compaction_enabled.has_value()) {
-    (void)session.Submit(
+    (void)channel.Submit(
         pike::session::SessionCommand{pike::session::SetAutoCompaction{
             .enabled = *patch.auto_compaction_enabled}});
   }
   if (patch.auto_retry_enabled.has_value()) {
-    (void)session.Submit(pike::session::SessionCommand{
+    (void)channel.Submit(pike::session::SessionCommand{
         pike::session::SetAutoRetry{.enabled = *patch.auto_retry_enabled}});
   }
 }
@@ -1710,7 +1718,7 @@ void TuiController::CycleSettingItem(const std::string& key) {
   }
 
   if (!base_.resources.config_dir.empty()) {
-    auto updated = runtime_.Session().Submit(pike::session::SessionCommand{
+    auto updated = channel_.Submit(pike::session::SessionCommand{
         pike::session::UpdateUserSettings{.patch = plan.patch}});
     if (!updated.has_value()) {
       status_message_ = ResultMessage(updated.error());
@@ -1718,8 +1726,7 @@ void TuiController::CycleSettingItem(const std::string& key) {
       return;
     }
   } else {
-    ApplyPatchToLocalSettings(plan.patch, local_settings_, renderer_,
-                              runtime_.Session());
+    ApplyPatchToLocalSettings(plan.patch, local_settings_, renderer_, channel_);
     if (plan.patch.show_terminal_progress.has_value()) {
       SyncTerminalProgress();
     }
@@ -1755,10 +1762,10 @@ void TuiController::CycleSettingItem(const std::string& key) {
 void TuiController::OpenSessionSelector(bool all_dirs, bool preserve_view) {
   std::vector<pike::session::SessionSummary> list;
   auto sessions = all_dirs ? pike::session::ListAllPersistedSessions(
-                                 std::string{runtime_.SessionDir()})
+                                 std::string{channel_.SessionDir()})
                            : pike::session::ListPersistedSessions(
-                                 std::string{runtime_.SessionDir()},
-                                 std::string{runtime_.WorkspaceRoot()});
+                                 std::string{channel_.SessionDir()},
+                                 std::string{channel_.WorkspaceRoot()});
   if (!sessions.has_value()) {
     status_message_ = ResultMessage(sessions.error());
   } else {

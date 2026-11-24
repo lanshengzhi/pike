@@ -218,6 +218,11 @@ Result<std::optional<std::string>> FindMostRecentSession(
   if (sessions.empty()) {
     return std::optional<std::string>{std::nullopt};
   }
+  for (const SessionSummary& s : sessions) {
+    if (s.agent_role.empty() || s.agent_role == "root") {
+      return std::optional<std::string>{s.path};
+    }
+  }
   return std::optional<std::string>{sessions.front().path};
 }
 
@@ -420,6 +425,47 @@ Result<void> RenamePersistedSession(std::string_view session_locator_or_id,
   PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
                         SqliteSessionStore::Open(resolved.db_path));
   return store.RenameSession(resolved.session_id, new_name);
+}
+
+Result<std::vector<SessionSearchHit>> SearchPersistedSessions(
+    std::string_view query, bool all_workspaces, std::size_t limit,
+    std::string_view cwd, std::string_view session_dir) {
+  if (query.empty()) {
+    return Fail(ErrorCode::kInvalidArgument, "search query must not be empty");
+  }
+  PIKE_ASSIGN_OR_RETURN(std::string db_path,
+                        ResolveSessionDatabasePath(session_dir));
+  PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
+                        SqliteSessionStore::Open(db_path, cwd));
+  std::string ws_filter;
+  if (!all_workspaces) {
+    if (HasExplicitSessionDirOverride(session_dir)) {
+      if (!cwd.empty()) {
+        ws_filter = detail::NormalizePath(cwd);
+      }
+    } else {
+      ws_filter = cwd.empty() ? detail::CurrentWorkingDirectory()
+                              : detail::NormalizePath(cwd);
+    }
+  }
+  return store.SearchSessions(query, ws_filter, limit);
+}
+
+Result<std::string> ImportSessionFromJsonl(std::string_view input_path,
+                                           std::string_view cwd,
+                                           std::string_view session_dir) {
+  if (input_path.empty()) {
+    return Fail(ErrorCode::kInvalidArgument, "import path must not be empty");
+  }
+  const std::string effective_cwd = cwd.empty()
+                                        ? detail::CurrentWorkingDirectory()
+                                        : detail::NormalizePath(cwd);
+  PIKE_ASSIGN_OR_RETURN(std::string db_path,
+                        ResolveSessionDatabasePath(session_dir));
+  PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
+                        SqliteSessionStore::Open(db_path, effective_cwd));
+  return store.ImportJsonlFile(
+      detail::NormalizePath(input_path, effective_cwd));
 }
 
 }  // namespace pike::session

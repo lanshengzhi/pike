@@ -80,6 +80,10 @@ struct ToolPipeline::Impl {
       SingleToolCallback on_complete);
   [[nodiscard]] pike::AsyncOp StartMutatingFileCall(
       const detail::ValidatedCall& call, SingleToolCallback on_complete);
+  [[nodiscard]] pike::AsyncOp StartDelegateAgentCall(
+      const detail::ValidatedCall& call, SingleToolCallback on_complete);
+  [[nodiscard]] pike::AsyncOp StartWaitAgentsCall(
+      const detail::ValidatedCall& call, SingleToolCallback on_complete);
   [[nodiscard]] pike::AsyncOp StartSearchCall(const detail::ValidatedCall& call,
                                               const BashSessionEnv& bash_env,
                                               SingleToolCallback on_complete);

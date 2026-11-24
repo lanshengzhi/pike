@@ -1,0 +1,59 @@
+#pragma once
+
+#include "pike/ai/ModelInfo.hpp"
+#include "pike/frontend/FrontendRuntime.hpp"
+#include "pike/session/WorkspaceEngine.hpp"
+#include "pike/support/Result.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace pike::frontend {
+
+// Multi-session local AF_UNIX workspace daemon (`pike daemon`) multiplexing
+// standard ACP JSON-RPC 2.0 clients and native Pike `SessionChannel` clients
+// on the single-threaded `EventLoop` (ADR-0014).
+class DaemonServer {
+ public:
+  struct Config {
+    // Explicit socket path (`--socket`); empty resolves
+    // `DaemonSocketPath(ResolveRuntimeDir())`.
+    std::string socket_path{};
+    // Optional auto-shutdown timeout when 0 clients are connected and 0
+    // sessions have active work on `WorkspaceEngine`.
+    std::optional<std::chrono::milliseconds> idle_timeout{};
+    // Invoked when `idle_timeout` triggers auto-shutdown.
+    std::function<void()> on_idle_shutdown{};
+  };
+
+  ~DaemonServer();
+  DaemonServer(const DaemonServer&) = delete;
+  DaemonServer& operator=(const DaemonServer&) = delete;
+  DaemonServer(DaemonServer&&) = delete;
+  DaemonServer& operator=(DaemonServer&&) = delete;
+
+  [[nodiscard]] static pike::Result<std::unique_ptr<DaemonServer>> Start(
+      pike::session::WorkspaceEngine& engine,
+      std::vector<pike::ai::ModelInfo> available_models, Config config);
+
+  [[nodiscard]] std::string_view SocketPath() const noexcept;
+  [[nodiscard]] std::size_t ConnectedClientCount() const noexcept;
+  void Stop();
+
+ private:
+  struct Impl;
+  explicit DaemonServer(std::unique_ptr<Impl> impl) noexcept;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Foreground `pike daemon` runner blocking on `runtime.Loop()` until SIGINT,
+// SIGTERM, or `idle_timeout` fires.
+int RunDaemonForeground(FrontendRuntime& runtime, DaemonServer::Config config);
+
+}  // namespace pike::frontend

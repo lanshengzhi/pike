@@ -944,7 +944,7 @@ TEST_CASE(
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
 
   const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 14);
+  REQUIRE(schemas.size() == 16);
   CHECK(schemas[0].name == "read");
   CHECK(schemas[1].name == "bash");
   CHECK(schemas[2].name == "edit");
@@ -959,6 +959,8 @@ TEST_CASE(
   CHECK(schemas[11].name == "apply_patch");
   CHECK(schemas[12].name == "repo_outline");
   CHECK(schemas[13].name == "read_symbol");
+  CHECK(schemas[14].name == "delegate_agent");
+  CHECK(schemas[15].name == "wait_agents");
 
   CHECK(schemas[0].parameters_json.find("\"offset\"") != std::string::npos);
   CHECK(schemas[0].parameters_json.find("\"limit\"") != std::string::npos);
@@ -1403,7 +1405,7 @@ TEST_CASE(
   CHECK(!pipeline.HasTool("mcp__fake__missing"));
 
   const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 15);  // 14 default built-ins + one dynamic tool.
+  REQUIRE(schemas.size() == 17);  // 16 default built-ins + one dynamic tool.
   CHECK(schemas.back().name == "mcp__fake__echo");
   CHECK(schemas.back().description == "Echo text through an MCP server.");
   CHECK(schemas.back().parameters_json.find("\"text\"") != std::string::npos);

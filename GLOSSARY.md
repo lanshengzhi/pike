@@ -116,6 +116,14 @@ _Avoid_: Session metadata, auth token
 
 ### Session Lifecycle and State Projection
 
+**WorkspaceEngine**:
+The multi-session runtime owner that hosts concurrent root and child sessions over shared inference, offload, and persistence infrastructure while isolating each session's workspace, worktree, toolset, and authorization policy.
+_Avoid_: Global session singleton, per-UI engine copy
+
+**Subagent**:
+A bounded-depth child session delegated by a parent session under a focused role (`explore`, `worker`, or `reviewer`) that executes in its own context and sandbox—optionally inside an isolated worktree—and returns a synthesized result to its parent.
+_Avoid_: Unbounded recursive prompt, shared-context thread
+
 **Session Coordinator**:
 The session-lifetime owner responsible for command admission, active branch selection, activity serialization, and coordinated history commits.
 _Avoid_: God session object, UI controller
@@ -209,5 +217,17 @@ The session state in which no Prompt Run is active and no queued message remains
 _Avoid_: Idle, finished flag
 
 **Read Model**:
-The complete, self-sufficient, frontend-independent projection of session state published as a Base snapshot followed by ordered Patches, including active tool execution progress.
+The complete, self-sufficient, frontend-independent projection of session state published as a Base snapshot followed by ordered Patches, including active tool and subagent execution progress.
 _Avoid_: Multi-channel event stream, push-only tool delta
+
+**SessionChannel**:
+The transport-agnostic client boundary through which interactive and headless frontends observe the Read Model and submit Session Commands identically against either an in-process engine or a remote Workspace Daemon.
+_Avoid_: Direct coordinator reference in UI, transport-specific TUI code
+
+**ACP Server**:
+The standard Agent Client Protocol JSON-RPC 2.0 endpoint that projects session lifecycle, streaming updates, permission requests, and history replay to external editors and orchestrators.
+_Avoid_: Bespoke editor RPC dialect, UI-coupled adapter
+
+**Workspace Daemon**:
+The local Unix-domain socket host process that keeps a WorkspaceEngine alive across client disconnects so multiple terminal, CLI, and ACP clients can attach, detach, and reattach to live sessions without interrupting active work.
+_Avoid_: Remote network server, mandatory background service

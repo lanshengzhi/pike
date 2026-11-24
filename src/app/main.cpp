@@ -2,10 +2,12 @@
 #include "pike/cli/ListModelsCommand.hpp"
 #include "pike/cli/McpCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
-#include "pike/cli/RpcMode.hpp"
-#include "pike/session/SessionDirectory.hpp"
+#include "pike/cli/SessionCliCommand.hpp"
+#include "pike/frontend/AcpServer.hpp"
+#include "pike/frontend/DaemonServer.hpp"
 #include "pike/tui/TuiApp.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
@@ -17,7 +19,7 @@
 
 namespace {
 
-int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
+int DispatchExec(pike::cli::CliPlan& plan, bool stdin_tty) {
   std::string stdin_content;
   if (!stdin_tty) {
     auto piped = pike::cli::ReadPipedStdin();
@@ -56,6 +58,7 @@ int DispatchPrint(pike::cli::CliPlan& plan, bool stdin_tty) {
                                     : pike::cli::PrintOutputMode::kText,
       .prompts = std::move(built->prompts),
       .initial_images = std::move(built->initial_images),
+      .connect_socket = std::move(plan.connect_socket),
       .runtime = std::move(plan.runtime),
   });
 }
@@ -70,6 +73,7 @@ int DispatchTui(pike::cli::CliPlan& plan) {
   }
   return pike::tui::RunTui(pike::tui::TuiOptions{
       .runtime = std::move(plan.runtime),
+      .connect_socket = std::move(plan.connect_socket),
       .tui_mode = std::move(plan.tui_mode),
       .use_theme = std::move(plan.use_theme),
       .open_resume_picker = plan.open_resume_picker,
@@ -78,11 +82,33 @@ int DispatchTui(pike::cli::CliPlan& plan) {
   });
 }
 
+int DispatchAcp(pike::cli::CliPlan& plan) {
+  auto runtime = pike::frontend::FrontendRuntime::Open(std::move(plan.runtime));
+  if (!runtime.has_value()) {
+    std::fprintf(stderr, "%s\n", pike::FormatError(runtime.error()).c_str());
+    return 2;
+  }
+  return pike::frontend::RunAcpStdio(**runtime);
+}
+
+int DispatchDaemon(pike::cli::CliPlan& plan) {
+  auto runtime = pike::frontend::FrontendRuntime::Open(std::move(plan.runtime));
+  if (!runtime.has_value()) {
+    std::fprintf(stderr, "%s\n", pike::FormatError(runtime.error()).c_str());
+    return 2;
+  }
+  pike::frontend::DaemonServer::Config cfg;
+  cfg.socket_path = std::move(plan.daemon_socket_path);
+  if (plan.daemon_idle_timeout_ms.has_value()) {
+    cfg.idle_timeout = std::chrono::milliseconds{
+        static_cast<std::int64_t>(*plan.daemon_idle_timeout_ms)};
+  }
+  return pike::frontend::RunDaemonForeground(**runtime, std::move(cfg));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  // Advertise Pike coding-agent process identity (matching pi's AI_AGENT /
-  // PI_CODING_AGENT conventions, ADR-0008).
   ::setenv("AI_AGENT", "pike", 1);
   ::setenv("PIKE_CODING_AGENT", "true", 1);
 
@@ -120,31 +146,23 @@ int main(int argc, char** argv) {
       }
       return pike::cli::RunMcpCommand(mcp_views);
     }
-    case pike::cli::CliAction::kExport: {
-      auto exported = pike::session::ExportSessionToJsonl(
-          plan.export_input_path, plan.export_output_path,
-          plan.runtime.session.cwd, plan.runtime.session.session_dir);
-      if (!exported.has_value()) {
-        std::fprintf(stderr, "%s\n",
-                     pike::FormatError(exported.error()).c_str());
-        return 1;
-      }
-      std::fprintf(stdout, "Exported to: %s\n", exported->c_str());
-      return 0;
-    }
-    case pike::cli::CliAction::kListModels: {
+    case pike::cli::CliAction::kSession:
+      return pike::cli::RunSessionCliCommand(plan.session_cli);
+    case pike::cli::CliAction::kModels: {
       const std::optional<std::string_view> search =
           plan.list_models_search.has_value()
               ? std::optional<std::string_view>{*plan.list_models_search}
               : std::nullopt;
       return pike::cli::RunListModels(search, plan.offline);
     }
-    case pike::cli::CliAction::kRpc:
-      return pike::cli::RunRpcMode(plan.runtime);
+    case pike::cli::CliAction::kAcp:
+      return DispatchAcp(plan);
+    case pike::cli::CliAction::kDaemon:
+      return DispatchDaemon(plan);
     case pike::cli::CliAction::kTui:
       return DispatchTui(plan);
-    case pike::cli::CliAction::kPrint:
-      return DispatchPrint(plan, env.stdin_tty);
+    case pike::cli::CliAction::kExec:
+      return DispatchExec(plan, env.stdin_tty);
   }
   return 0;
 }

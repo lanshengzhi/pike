@@ -198,6 +198,7 @@ FRONTEND_ALLOWED_SESSION_HEADERS = frozenset({
     'pike/session/SessionCommand.hpp',
     'pike/session/SessionCoordinator.hpp',
     'pike/session/SessionDirectory.hpp',
+    'pike/session/WorkspaceEngine.hpp',
 })
 
 FRONTEND_SUBLAYER_FORBIDDEN_PREFIXES = {

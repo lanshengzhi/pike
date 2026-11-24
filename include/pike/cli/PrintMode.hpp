@@ -5,6 +5,7 @@
 #include "pike/support/Result.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,14 +26,15 @@ struct BuiltPrompts {
 
 struct PrintOptions {
   // Output format: `kText` (default, final assistant text only) or `kJson`
-  // (`--mode json`, strict LF-delimited pi-canonical JSONL stream).
+  // (`--json` / `--mode json`, compact NDJSON ReadModelEvent stream).
   PrintOutputMode output_mode{PrintOutputMode::kText};
-  // Ordered prompts for one print invocation. The first prompt already
-  // includes any piped stdin prefix and @file text; later entries run as
-  // follow-up prompts in the same session. Empty means no prompt to run.
+  // Ordered prompts for one exec/print invocation.
   std::vector<std::string> prompts{};
   // Image attachments from `@image` arguments attached to `prompts[0]`.
   std::vector<pike::ai::ImageBlock> initial_images{};
+  // Optional AF_UNIX daemon socket (`--connect [socket]`; empty string uses
+  // default XDG runtime `daemon.sock`).
+  std::optional<std::string> connect_socket{};
   // Shared runtime/session/resource/model CLI options.
   pike::frontend::FrontendRuntime::Options runtime{};
 };
@@ -42,11 +44,6 @@ struct PrintOptions {
 [[nodiscard]] Result<std::string> ReadPipedStdin();
 
 // Builds ordered prompts and image attachments from raw positional arguments.
-// Positionals that start with '@' name files: supported image files are
-// base64-encoded into `initial_images` (with a `<file name="path">` tag), while
-// text files are folded into the first prompt as `<file name="path">` blocks
-// (UTF-8 BOM stripped). All other positionals are prompts. `stdin_content` is
-// prepended to the first prompt.
 [[nodiscard]] Result<BuiltPrompts> BuildPrintInput(
     std::span<const std::string> positionals, std::string_view stdin_content);
 
@@ -54,9 +51,10 @@ struct PrintOptions {
 [[nodiscard]] Result<std::vector<std::string>> BuildPrintPrompts(
     std::span<const std::string> positionals, std::string_view stdin_content);
 
-// Print-mode runner (`--mode text` and `--mode json`): runs prompts in order in
-// one session and projects output strictly from the ReadModel stream. Returns
-// 0 on completion; non-zero on failure, abort, or length-truncated answer.
+// Headless `pike exec` / `--print` runner (`--mode text` and `--json`): runs
+// prompts in order over `SessionChannel` (in-process or `--connect` daemon) and
+// projects output strictly from the ReadModel stream. Returns 0 on completion;
+// non-zero on failure, abort, or length-truncated answer.
 int RunPrintMode(const PrintOptions& options);
 
 }  // namespace pike::cli

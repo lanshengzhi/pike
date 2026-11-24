@@ -160,10 +160,10 @@ bool HasTrailingTerminalAssistantRecord(
 
 // ---- TuiController lifecycle, settings & ReadModel -----------------------
 
-TuiController::TuiController(pike::frontend::FrontendRuntime& runtime,
+TuiController::TuiController(pike::frontend::SessionChannel& channel,
                              DifferentialRenderer& renderer, TerminalHost& host,
                              const TuiOptions& options)
-    : runtime_(runtime),
+    : channel_(channel),
       renderer_(renderer),
       host_(host),
       cli_tui_mode_(options.tui_mode),
@@ -173,7 +173,29 @@ TuiController::TuiController(pike::frontend::FrontendRuntime& runtime,
       prompt_project_trust_on_startup_(options.prompt_project_trust_on_startup),
       has_cli_trust_override_(
           options.runtime.resources.project_trust_override.has_value()),
-      session_trash_procs_(runtime_.Loop()) {
+      session_trash_procs_(channel_.Loop()) {
+  if (!options.initial_prompt.empty()) {
+    editor_.SetText(options.initial_prompt, kEditorEnd);
+    ResetHistoryCursor(history_cursor_, history_);
+  }
+}
+
+TuiController::TuiController(pike::frontend::FrontendRuntime& runtime,
+                             DifferentialRenderer& renderer, TerminalHost& host,
+                             const TuiOptions& options)
+    : owned_channel_(
+          std::make_unique<pike::frontend::InProcessSessionChannel>(runtime)),
+      channel_(*owned_channel_),
+      renderer_(renderer),
+      host_(host),
+      cli_tui_mode_(options.tui_mode),
+      cli_use_theme_(options.use_theme),
+      open_resume_picker_(options.open_resume_picker),
+      verbose_startup_(options.verbose),
+      prompt_project_trust_on_startup_(options.prompt_project_trust_on_startup),
+      has_cli_trust_override_(
+          options.runtime.resources.project_trust_override.has_value()),
+      session_trash_procs_(channel_.Loop()) {
   if (!options.initial_prompt.empty()) {
     editor_.SetText(options.initial_prompt, kEditorEnd);
     ResetHistoryCursor(history_cursor_, history_);
@@ -200,8 +222,8 @@ void TuiController::RefreshStartupHeader() {
       .verbose = verbose_startup_,
       .expanded = expand_tools_,
       .output_pad = static_cast<int>(eff.tui.output_pad),
-      .startup_diagnostics = &runtime_.StartupDiagnostics(),
-      .scoped_models = &runtime_.ScopedModels(),
+      .startup_diagnostics = &channel_.StartupDiagnostics(),
+      .scoped_models = &channel_.ScopedModels(),
   };
   transcript_.SetStartupHeaderLines(RenderStartupHeaderLines(
       base_, keybindings_, theme_, content_w, header_opts));
@@ -221,7 +243,7 @@ void TuiController::Start() {
   ClearPendingImages();
   clipboard_read_in_flight_ = false;
   ++clipboard_paste_generation_;
-  base_ = runtime_.Session().Snapshot();
+  base_ = channel_.Snapshot();
   history_.SeedFromRecords(base_);
   ResetHistoryCursor(history_cursor_, history_);
   ApplySettingsAndResources(/*is_reload=*/false);
@@ -239,8 +261,7 @@ void TuiController::Start() {
     renderer_.WriteRaw(TerminalColorQuerySequence());
   }
 
-  subscription_ = runtime_.Session().Subscribe(
-      0,
+  subscription_ = channel_.Subscribe(
       [this](const pike::session::ReadModelEvent& event) { OnEvent(event); });
 
   bool should_prompt_trust = prompt_project_trust_on_startup_;
@@ -704,7 +725,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           status_message_ = "approval required (" +
                             payload.approval.risk_category +
                             "): " + payload.approval.summary +
-                            " — /approve [session] | /reject";
+                            " — [y] approve  [a] session  [n] reject";
           transcript_.AddNotice(TranscriptNotice{
               .kind = TranscriptNotice::Kind::kInfo,
               .title = "Approval required: " + payload.approval.tool_name,
@@ -712,7 +733,8 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
                       (payload.approval.reason.empty()
                            ? std::string{}
                            : ("\nReason: " + payload.approval.reason)) +
-                      "\nRun /approve [session] or /reject",
+                      "\nPress y (approve), a (always in session), or n "
+                      "(reject)",
           });
         } else if constexpr (std::is_same_v<T,
                                             pike::session::ApprovalResolved>) {
@@ -720,6 +742,14 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
               payload.decision == pike::session::ApprovalDecision::kReject
                   ? "tool call rejected"
                   : "tool call approved";
+        } else if constexpr (std::is_same_v<
+                                 T, pike::session::SubagentStateChanged>) {
+          status_message_ = "subagent [" + payload.subagent.role + "] " +
+                            ShortSessionId(payload.subagent.agent_id) +
+                            (payload.subagent.status ==
+                                     pike::session::SubagentLifecycle::kRunning
+                                 ? " running"
+                                 : " finished");
         } else if constexpr (std::is_same_v<T,
                                             pike::session::WorkspaceRestored>) {
           status_message_ =
@@ -758,7 +788,16 @@ void TuiController::HandleResize(int columns, int rows) {
   Render();
 }
 
-void TuiController::HandleEof(int exit_code) { RequestExit(exit_code); }
+void TuiController::HandleEof(int exit_code) {
+  if (channel_.IsRemote() && exit_code == 0) {
+    DetachFromRemoteSession();
+    return;
+  }
+  if (channel_.IsRemote()) {
+    channel_.Disconnect();
+  }
+  RequestExit(exit_code);
+}
 
 void TuiController::HandleInputBytes(std::string_view bytes) {
   if (bytes.empty() || exit_requested_) {
@@ -774,7 +813,7 @@ void TuiController::HandleInputBytes(std::string_view bytes) {
   }
   if (input_parser_.HasPendingEscape() && !esc_timer_pending_) {
     esc_timer_pending_ = true;
-    (void)runtime_.Loop().ScheduleTimerAfter(
+    (void)channel_.Loop().ScheduleTimerAfter(
         pike::EventLoop::Milliseconds{caps_.escape_timeout_ms},
         [this, alive = alive_]() {
           if (!*alive) {
@@ -870,10 +909,7 @@ bool TuiController::HandleAppShortcutKey(const InputEvent& event) {
     return true;
   }
   if (keybindings_.Matches(event, "app.suspend")) {
-    host_.SuspendProcess();
-    input_parser_.SetKittyProtocolActive(renderer_.kitty_keyboard_active());
-    SyncTerminalProgress();
-    Render();
+    HandleSuspendSignal();
     return true;
   }
   if (keybindings_.Matches(event, "app.thinking.cycle")) {
@@ -951,7 +987,11 @@ bool TuiController::HandleAppShortcutKey(const InputEvent& event) {
   }
   if (keybindings_.Matches(event, "app.exit")) {
     if (editor_.empty() && pending_images_.empty()) {
-      RequestExit(0);
+      if (channel_.IsRemote()) {
+        DetachFromRemoteSession();
+      } else {
+        RequestExit(0);
+      }
     } else {
       editor_.DeleteAtCursor();
       AfterEditorEdit();
@@ -1175,7 +1215,7 @@ void TuiController::OnKey(const InputEvent& event) {
   }
   if (is_clear && overlays_.IsModalOpen() &&
       base_.status != pike::session::SessionStatus::kRunning &&
-      !runtime_.Session().HasActiveWork()) {
+      !HasActiveSpinnerWork()) {
     if (overlays_.HandleKey(event, keybindings_, base_, *this)) {
       last_escape_at_.reset();
       last_ctrl_c_at_.reset();
@@ -1196,8 +1236,8 @@ void TuiController::OnKey(const InputEvent& event) {
   if (!keybindings_.Matches(event, "app.interrupt")) {
     last_escape_at_.reset();
   }
-  if (HandleFullscreenScrollKey(event) || HandleHistoryNavigationKey(event) ||
-      HandleAppShortcutKey(event)) {
+  if (TryHandlePendingApprovalKey(event) || HandleFullscreenScrollKey(event) ||
+      HandleHistoryNavigationKey(event) || HandleAppShortcutKey(event)) {
     return;
   }
   HandleEditorKey(event);
@@ -1468,7 +1508,7 @@ void TuiController::ScheduleTerminalProgressKeepalive() {
   StopTerminalProgressKeepalive();
   terminal_progress_timer_active_ = true;
   const std::uint64_t generation = terminal_progress_generation_;
-  terminal_progress_timer_id_ = runtime_.Loop().ScheduleTimerAfter(
+  terminal_progress_timer_id_ = channel_.Loop().ScheduleTimerAfter(
       progress_keepalive_interval_, [this, alive = alive_, generation]() {
         if (!*alive || generation != terminal_progress_generation_) {
           return;
@@ -1493,7 +1533,7 @@ void TuiController::ScheduleTerminalProgressKeepalive() {
 void TuiController::StopTerminalProgressKeepalive() {
   ++terminal_progress_generation_;
   if (terminal_progress_timer_id_ != 0) {
-    (void)runtime_.Loop().CancelTimer(terminal_progress_timer_id_);
+    (void)channel_.Loop().CancelTimer(terminal_progress_timer_id_);
     terminal_progress_timer_id_ = 0;
   }
   terminal_progress_timer_active_ = false;
@@ -1539,7 +1579,7 @@ void TuiController::ClearOAuthBlocked() {
 
 void TuiController::HandleCtrlC() {
   if (base_.status == pike::session::SessionStatus::kRunning ||
-      runtime_.Session().HasActiveWork()) {
+      HasActiveSpinnerWork()) {
     last_ctrl_c_at_.reset();
     InterruptRun();
     return;
@@ -1554,20 +1594,25 @@ void TuiController::HandleCtrlC() {
   if (last_ctrl_c_at_.has_value() &&
       (now - *last_ctrl_c_at_) < kDoublePressWindow) {
     last_ctrl_c_at_.reset();
-    RequestExit(0);
+    if (channel_.IsRemote()) {
+      DetachFromRemoteSession();
+    } else {
+      RequestExit(0);
+    }
     return;
   }
   if (!editor_.empty() || !pending_images_.empty()) {
     ClearEditor();
   }
   last_ctrl_c_at_ = now;
-  status_message_ = "Press Ctrl+C again to exit";
+  status_message_ = channel_.IsRemote() ? "Press Ctrl+C again to detach"
+                                        : "Press Ctrl+C again to exit";
   Render();
 }
 
 void TuiController::HandleEscape() {
   if (base_.status == pike::session::SessionStatus::kRunning ||
-      runtime_.Session().HasActiveWork()) {
+      HasActiveSpinnerWork()) {
     last_escape_at_.reset();
     InterruptRun();
     return;
@@ -1610,8 +1655,8 @@ void TuiController::HandleEscape() {
 // ---- OverlayHost overrides -----------------------------------------------
 
 void TuiController::OnSwitchBranch(const BranchSwitchRequest& request) {
-  auto res = runtime_.Session().Submit(
-      pike::session::SessionCommand{pike::session::SwitchBranch{
+  auto res =
+      channel_.Submit(pike::session::SessionCommand{pike::session::SwitchBranch{
           .record_id = request.record_id,
           .generate_summary = request.generate_summary,
           .summary_instructions = request.summary_instructions,
@@ -1624,7 +1669,7 @@ void TuiController::OnSwitchBranch(const BranchSwitchRequest& request) {
 
 void TuiController::OnSetEntryLabel(const std::string& target_id,
                                     const std::optional<std::string>& label) {
-  auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+  auto res = channel_.Submit(pike::session::SessionCommand{
       pike::session::SetEntryLabel{.target_id = target_id, .label = label}});
   status_message_ =
       res.has_value()
@@ -1650,7 +1695,7 @@ void TuiController::OnCopyTreeNode(const std::string& text) {
 }
 
 void TuiController::OnForkSession(const std::string& entry_id) {
-  auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+  auto res = channel_.Submit(pike::session::SessionCommand{
       pike::session::ForkSession{.entry_id = entry_id, .at_entry = false}});
   if (!res.has_value()) {
     status_message_ = ResultMessage(res.error());
@@ -1662,7 +1707,7 @@ void TuiController::OnSetProjectTrust(const std::string& action) {
   const pike::session::ProjectTrustAction parsed =
       ParseProjectTrustAction(action).value_or(
           pike::session::ProjectTrustAction::kTrust);
-  auto res = runtime_.Session().Submit(pike::session::SessionCommand{
+  auto res = channel_.Submit(pike::session::SessionCommand{
       pike::session::SetProjectTrust{.action = parsed}});
   if (!res.has_value()) {
     status_message_ = ResultMessage(res.error());
@@ -1777,7 +1822,7 @@ void TuiController::OnRenameSession(const std::string& path,
   }
   Result<void> res = Ok();
   if (SameSessionFile(path, base_.session_file)) {
-    res = runtime_.Session().Submit(pike::session::SessionCommand{
+    res = channel_.Submit(pike::session::SessionCommand{
         pike::session::SetSessionName{.name = trimmed}});
     if (res.has_value()) {
       RefreshStartupHeader();

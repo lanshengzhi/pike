@@ -20,6 +20,8 @@ constexpr SlashCommandSpec kSlashCommands[] = {
     {"/clone", "clone the current session into a new session", false},
     {"/compact", "record a compaction boundary", false},
     {"/copy", "copy the last assistant message to clipboard", true},
+    {"/detach", "detach from daemon session without stopping active work",
+     true},
     {"/exit", "leave the TUI", true},
     {"/export", "export the session to HTML or JSONL", false},
     {"/fork", "fork the session into a new session file", false},

@@ -182,15 +182,30 @@ TEST_CASE("ParsePikeCli parses flags, repeatable options, --, and env") {
     }
   }
 
-  SUBCASE("--export captures input and optional output path") {
+  SUBCASE("--export and 'pike session' subcommands build SessionCliPlan") {
     const std::array<std::string_view, 4> args{"pike", "--export",
-                                               "session.jsonl", "out.html"};
+                                               "session.jsonl", "out.jsonl"};
     auto res = ParsePikeCli(args);
     REQUIRE(res.has_value());
     if (res.has_value()) {
-      CHECK(res->action == CliAction::kExport);
-      CHECK(res->export_input_path == "session.jsonl");
-      CHECK(res->export_output_path == "out.html");
+      CHECK(res->action == CliAction::kSession);
+      CHECK(res->session_cli.subcommand ==
+            pike::cli::SessionSubcommand::kExport);
+      CHECK(res->session_cli.target == "session.jsonl");
+      CHECK(res->session_cli.output_path == "out.jsonl");
+    }
+
+    const std::array<std::string_view, 6> search_args{
+        "pike", "session", "search", "refactor", "--all", "--limit=5"};
+    auto search = ParsePikeCli(search_args);
+    REQUIRE(search.has_value());
+    if (search.has_value()) {
+      CHECK(search->action == CliAction::kSession);
+      CHECK(search->session_cli.subcommand ==
+            pike::cli::SessionSubcommand::kSearch);
+      CHECK(search->session_cli.target == "refactor");
+      CHECK(search->session_cli.all_workspaces);
+      CHECK(search->session_cli.limit == 5);
     }
   }
 }
@@ -214,7 +229,7 @@ TEST_CASE("ParsePikeCli resolves session specs and runtime modes") {
     }
   }
 
-  SUBCASE("mode json and rpc override TTY") {
+  SUBCASE("exec, --json, acp, daemon, models, and --connect subcommands") {
     const CliEnvironment tty{.stdin_tty = true, .stdout_tty = true};
 
     const std::array<std::string_view, 4> json_args{"pike", "--mode", "json",
@@ -222,16 +237,52 @@ TEST_CASE("ParsePikeCli resolves session specs and runtime modes") {
     auto json_res = ParsePikeCli(json_args, tty);
     REQUIRE(json_res.has_value());
     if (json_res.has_value()) {
-      CHECK(json_res->action == CliAction::kPrint);
+      CHECK(json_res->action == CliAction::kExec);
       CHECK(json_res->json_mode);
       CHECK(json_res->explicit_non_interactive);
     }
 
-    const std::array<std::string_view, 3> rpc_args{"pike", "--mode", "rpc"};
-    auto rpc_res = ParsePikeCli(rpc_args, tty);
-    REQUIRE(rpc_res.has_value());
-    if (rpc_res.has_value()) {
-      CHECK(rpc_res->action == CliAction::kRpc);
+    const std::array<std::string_view, 5> exec_args{
+        "pike", "exec", "--json", "--connect", "inspect workspace"};
+    auto exec_res = ParsePikeCli(exec_args, tty);
+    REQUIRE(exec_res.has_value());
+    if (exec_res.has_value()) {
+      CHECK(exec_res->action == CliAction::kExec);
+      CHECK(exec_res->json_mode);
+      CHECK(exec_res->connect_socket == std::optional<std::string>{""});
+      CHECK(exec_res->prompt_parts ==
+            std::vector<std::string>{"inspect workspace"});
+    }
+
+    const std::array<std::string_view, 2> acp_args{"pike", "acp"};
+    auto acp_res = ParsePikeCli(acp_args, tty);
+    REQUIRE(acp_res.has_value());
+    if (acp_res.has_value()) {
+      CHECK(acp_res->action == CliAction::kAcp);
+      CHECK_FALSE(acp_res->runtime.open_initial_session);
+    }
+
+    const std::array<std::string_view, 6> daemon_args{
+        "pike", "daemon", "--socket", "/tmp/piked.sock", "--idle-timeout-ms",
+        "5000"};
+    auto daemon_res = ParsePikeCli(daemon_args, tty);
+    REQUIRE(daemon_res.has_value());
+    if (daemon_res.has_value()) {
+      CHECK(daemon_res->action == CliAction::kDaemon);
+      CHECK_FALSE(daemon_res->runtime.open_initial_session);
+      CHECK(daemon_res->daemon_socket_path == "/tmp/piked.sock");
+      CHECK(daemon_res->daemon_idle_timeout_ms ==
+            std::optional<std::uint64_t>{5000});
+    }
+
+    const std::array<std::string_view, 3> models_args{"pike", "models",
+                                                      "sonnet"};
+    auto models_res = ParsePikeCli(models_args, tty);
+    REQUIRE(models_res.has_value());
+    if (models_res.has_value()) {
+      CHECK(models_res->action == CliAction::kModels);
+      CHECK(models_res->list_models_search ==
+            std::optional<std::string>{"sonnet"});
     }
   }
 
@@ -457,22 +508,19 @@ TEST_CASE("ParsePikeCli rejects invalid flags, enum values, and conflicts") {
     }
   }
 
-  SUBCASE("mode-specific rejections: @file in RPC, --resume in print/RPC") {
-    const std::array<std::string_view, 4> rpc_file{"pike", "--mode", "rpc",
-                                                   "@notes.txt"};
-    auto r1 = ParsePikeCli(rpc_file);
+  SUBCASE("mode-specific rejections: positionals in acp/daemon, --resume") {
+    const std::array<std::string_view, 3> acp_file{"pike", "acp", "@notes.txt"};
+    auto r1 = ParsePikeCli(acp_file);
     REQUIRE_FALSE(r1.has_value());
     if (!r1.has_value()) {
-      CHECK(r1.error().message ==
-            "Error: @file arguments are not supported in RPC mode");
+      CHECK(r1.error().message.find("pike acp") != std::string::npos);
     }
 
-    const std::array<std::string_view, 4> rpc_resume{"pike", "--mode", "rpc",
-                                                     "--resume"};
-    auto r2 = ParsePikeCli(rpc_resume);
+    const std::array<std::string_view, 3> acp_resume{"pike", "acp", "--resume"};
+    auto r2 = ParsePikeCli(acp_resume);
     REQUIRE_FALSE(r2.has_value());
     if (!r2.has_value()) {
-      CHECK(r2.error().message.find("in RPC mode") != std::string::npos);
+      CHECK(r2.error().message.find("in ACP mode") != std::string::npos);
     }
 
     const std::array<std::string_view, 3> print_resume{"pike", "--print",
@@ -485,14 +533,13 @@ TEST_CASE("ParsePikeCli rejects invalid flags, enum values, and conflicts") {
   }
 
   SUBCASE("async_mcp_startup and offline flags propagate by mode") {
-    const std::array<std::string_view, 4> rpc_args{"pike", "--mode", "rpc",
-                                                   "--offline"};
-    auto rpc = ParsePikeCli(rpc_args);
-    REQUIRE(rpc.has_value());
-    if (rpc.has_value()) {
-      CHECK(rpc->action == CliAction::kRpc);
-      CHECK(rpc->runtime.async_mcp_startup);
-      CHECK(rpc->runtime.offline);
+    const std::array<std::string_view, 3> acp_args{"pike", "acp", "--offline"};
+    auto acp = ParsePikeCli(acp_args);
+    REQUIRE(acp.has_value());
+    if (acp.has_value()) {
+      CHECK(acp->action == CliAction::kAcp);
+      CHECK(acp->runtime.async_mcp_startup);
+      CHECK(acp->runtime.offline);
     }
 
     const std::array<std::string_view, 1> tui_args{"pike"};

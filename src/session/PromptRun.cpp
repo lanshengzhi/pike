@@ -748,6 +748,14 @@ struct SessionCoordinator::Impl::PromptRun
       Finish(std::unexpected(st.error()));
       return false;
     }
+    std::vector<SubagentExecutionRecord> subagent_records =
+        host.TakePendingSubagentRecords();
+    for (SubagentExecutionRecord& sub_rec : subagent_records) {
+      if (const pike::Status st = Commit(std::move(sub_rec)); !st.has_value()) {
+        Finish(std::unexpected(st.error()));
+        return false;
+      }
+    }
     const pike::ai::FinishReason fr = streamed.finish_reason;
     streamed.Reset();
     Finish(fr);
@@ -886,6 +894,15 @@ struct SessionCoordinator::Impl::PromptRun
         record.error_message = outcome.error.message;
       }
       if (const pike::Status st = Commit(std::move(record)); !st.has_value()) {
+        Finish(std::unexpected(st.error()));
+        co_return false;
+      }
+    }
+
+    std::vector<SubagentExecutionRecord> subagent_records =
+        host.TakePendingSubagentRecords();
+    for (SubagentExecutionRecord& sub_rec : subagent_records) {
+      if (const pike::Status st = Commit(std::move(sub_rec)); !st.has_value()) {
         Finish(std::unexpected(st.error()));
         co_return false;
       }

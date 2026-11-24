@@ -301,7 +301,7 @@ std::string BuildTopBorder(const Theme& theme, ThemeToken border_token,
 
 std::string BuildFooterLine1(const pike::session::ReadModelBase& base,
                              const std::optional<GitStatusWatcher>& git_watcher,
-                             int width, const Theme& theme) {
+                             bool is_remote, int width, const Theme& theme) {
   std::string pwd =
       base.cwd.empty() ? std::string{} : ShortenHomePath(base.cwd);
   if (git_watcher.has_value() && git_watcher->Branch().has_value() &&
@@ -309,6 +309,9 @@ std::string BuildFooterLine1(const pike::session::ReadModelBase& base,
     const std::string safe_branch =
         SanitizeUntrustedOneLine(*git_watcher->Branch());
     pwd += pwd.empty() ? ("(" + safe_branch + ")") : (" (" + safe_branch + ")");
+  }
+  if (is_remote) {
+    pwd += pwd.empty() ? "[daemon]" : " [daemon]";
   }
   if (!base.session_name.empty()) {
     const std::string safe_name = SanitizeUntrustedOneLine(base.session_name);
@@ -411,16 +414,16 @@ std::string BuildFooterLeftStats(const pike::session::ReadModelBase& base,
 
 std::string BuildFooterRightModelText(
     const pike::session::ReadModelBase& base,
-    const pike::frontend::FrontendRuntime& runtime,
+    const pike::frontend::SessionChannel& channel,
     const std::optional<pike::ai::ModelInfo>& model_info) {
   std::string model_name;
   if (model_info.has_value() && !model_info->id.empty()) {
     model_name = model_info->id;
-  } else if (!runtime.ActiveModel().empty()) {
-    model_name = std::string{runtime.ActiveModel()};
+  } else if (!channel.ActiveModel().empty()) {
+    model_name = std::string{channel.ActiveModel()};
   } else if (!base.model.empty()) {
     model_name = base.model;
-  } else if (runtime.ProviderName() == "mock") {
+  } else if (channel.ProviderName() == "mock") {
     model_name = "mock";
   } else {
     model_name = "no-model";
@@ -437,9 +440,9 @@ std::string BuildFooterRightModelText(
   return model_name + (level == "off" ? " • thinking off" : (" • " + level));
 }
 
-bool HasMultipleProviders(const pike::frontend::FrontendRuntime& runtime) {
+bool HasMultipleProviders(const pike::frontend::SessionChannel& channel) {
   std::set<std::string_view> distinct_providers;
-  for (const pike::ai::ModelInfo& m : runtime.AvailableModels()) {
+  for (const pike::ai::ModelInfo& m : channel.AvailableModels()) {
     if (!m.provider.empty()) {
       distinct_providers.insert(m.provider);
     }
@@ -449,7 +452,7 @@ bool HasMultipleProviders(const pike::frontend::FrontendRuntime& runtime) {
 
 std::string_view ResolveFooterProvider(
     const pike::session::ReadModelBase& base,
-    const pike::frontend::FrontendRuntime& runtime,
+    const pike::frontend::SessionChannel& channel,
     const std::optional<pike::ai::ModelInfo>& model_info) {
   if (model_info.has_value() && !model_info->provider.empty()) {
     return model_info->provider;
@@ -457,7 +460,7 @@ std::string_view ResolveFooterProvider(
   if (!base.provider.empty()) {
     return base.provider;
   }
-  return runtime.ProviderName();
+  return channel.ProviderName();
 }
 
 std::string ComposeFooterLine2(std::string styled_left,
@@ -552,7 +555,7 @@ std::string TuiController::FormatPendingImageChips() const {
 }
 
 void TuiController::OnLiveStateStart() {
-  git_watcher_.emplace(runtime_.Loop());
+  git_watcher_.emplace(channel_.Loop());
   git_watcher_->Start(base_.cwd, [this, alive = alive_]() {
     if (*alive && !exit_requested_) {
       Render();
@@ -563,7 +566,7 @@ void TuiController::OnLiveStateStart() {
 
 void TuiController::OnLiveStateStop() noexcept {
   if (spinner_timer_.has_value()) {
-    (void)runtime_.Loop().CancelTimer(*spinner_timer_);
+    (void)channel_.Loop().CancelTimer(*spinner_timer_);
     spinner_timer_.reset();
   }
   spinner_frame_index_ = 0;
@@ -625,15 +628,23 @@ void TuiController::OnLiveStateEvent(
 }
 
 bool TuiController::HasActiveSpinnerWork() const noexcept {
-  return base_.status == pike::session::SessionStatus::kRunning ||
-         base_.recovery.phase != pike::session::RecoveryPhase::kIdle ||
-         live_user_bash_.active;
+  if (base_.status == pike::session::SessionStatus::kRunning ||
+      base_.recovery.phase != pike::session::RecoveryPhase::kIdle ||
+      live_user_bash_.active) {
+    return true;
+  }
+  for (const pike::session::ActiveSubagent& sub : base_.active_subagents) {
+    if (sub.status == pike::session::SubagentLifecycle::kRunning) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void TuiController::SyncSpinnerTimer() {
   if (!HasActiveSpinnerWork() || exit_requested_ || !*alive_) {
     if (spinner_timer_.has_value()) {
-      (void)runtime_.Loop().CancelTimer(*spinner_timer_);
+      (void)channel_.Loop().CancelTimer(*spinner_timer_);
       spinner_timer_.reset();
     }
     spinner_frame_index_ = 0;
@@ -645,7 +656,7 @@ void TuiController::SyncSpinnerTimer() {
 }
 
 void TuiController::ScheduleNextSpinnerTick() {
-  spinner_timer_ = runtime_.Loop().ScheduleTimerAfter(
+  spinner_timer_ = channel_.Loop().ScheduleTimerAfter(
       kSpinnerInterval, [this, alive = alive_]() {
         if (!*alive) {
           return;
@@ -820,6 +831,7 @@ void TuiController::BuildDock(std::vector<std::string>& dock,
   editor_wrap_width_ = layout_width;
 
   AppendQueuedDock(dock, width);
+  AppendSubagentsAndApprovalDock(dock, width);
 
   const bool bash_mode =
       !editor_.text().empty() && editor_.text().front() == '!';
@@ -850,20 +862,20 @@ std::vector<std::string> TuiController::BuildFooterLines(int width) const {
     width = 1;
   }
 
-  // Line 1: <cwd> (<git branch>) • <sessionName>
+  // Line 1: <cwd> (<git branch>) [daemon] • <sessionName>
   const std::string line1 =
-      BuildFooterLine1(base_, git_watcher_, width, theme_);
+      BuildFooterLine1(base_, git_watcher_, channel_.IsRemote(), width, theme_);
 
   // Line 2: stats left, (<provider>) <model> • <thinking> right
-  const auto model_info = runtime_.CurrentModelInfo();
+  const auto model_info = channel_.CurrentModelInfo();
   const pike::session::SessionStats usage =
       pike::session::ComputeSessionStats(base_, model_info);
   std::string styled_left = BuildFooterLeftStats(base_, usage, width, theme_);
   const std::string right_no_provider =
-      BuildFooterRightModelText(base_, runtime_, model_info);
-  const bool multi_provider = HasMultipleProviders(runtime_);
+      BuildFooterRightModelText(base_, channel_, model_info);
+  const bool multi_provider = HasMultipleProviders(channel_);
   const std::string_view current_provider =
-      ResolveFooterProvider(base_, runtime_, model_info);
+      ResolveFooterProvider(base_, channel_, model_info);
   std::string line2 =
       ComposeFooterLine2(std::move(styled_left), right_no_provider,
                          current_provider, multi_provider, width, theme_);

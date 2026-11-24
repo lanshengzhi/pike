@@ -5,6 +5,7 @@
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/SessionCoordinator.hpp"
+#include "pike/session/WorkspaceEngine.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
@@ -73,6 +74,9 @@ class FrontendRuntime {
     // passed; `kInteractiveAsk` in TUI/RPC unless `--approve` is passed).
     pike::session::ApprovalPolicyMode approval_mode{
         pike::session::ApprovalPolicyMode::kInteractiveAsk};
+    // When false (used by `pike acp` and `pike daemon`), initializes
+    // WorkspaceEngine without opening an initial root session upfront.
+    bool open_initial_session{true};
   };
 
   ~FrontendRuntime();
@@ -100,6 +104,7 @@ class FrontendRuntime {
   };
 
   [[nodiscard]] pike::EventLoop& Loop() noexcept;
+  [[nodiscard]] pike::session::WorkspaceEngine& Engine() noexcept;
   [[nodiscard]] pike::session::SessionCoordinator& Session() noexcept;
 
   // Submits SwitchModel to the active session and records the active model.

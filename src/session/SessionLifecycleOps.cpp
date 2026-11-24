@@ -36,6 +36,18 @@ Result<ConversationHistory> OpenSessionModeOpen(SqliteSessionStore& store,
     return history;
   }
 
+  if (!store.is_persisted()) {
+    PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
+                          ConversationHistory::Load(store, spec.session_arg));
+    if (!spec.fork_record_id.empty()) {
+      PIKE_TRY(history.Fork(spec.fork_record_id));
+    }
+    if (!spec.name.empty()) {
+      PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
+    }
+    return history;
+  }
+
   PIKE_ASSIGN_OR_RETURN(
       ResolvedSessionPath resolved,
       ResolveSessionPath(spec.session_arg, spec.cwd, store.session_dir()));
@@ -106,12 +118,16 @@ Result<ConversationHistory> OpenSessionHistory(
     std::string_view session_dir_arg) {
   switch (spec.mode) {
     case SessionOpenSpec::Mode::kNew:
-      return ConversationHistory::Create(store, spec.name, spec.session_id);
+      return ConversationHistory::Create(store, spec.name, spec.session_id,
+                                         spec.parent_session_id, spec.cwd,
+                                         spec.agent_role, spec.worktree_path);
     case SessionOpenSpec::Mode::kContinue: {
       PIKE_ASSIGN_OR_RETURN(auto most_recent,
                             FindMostRecentSession(spec.cwd, session_dir_arg));
       if (!most_recent.has_value()) {
-        return ConversationHistory::Create(store, spec.name, spec.session_id);
+        return ConversationHistory::Create(store, spec.name, spec.session_id,
+                                           spec.parent_session_id, spec.cwd,
+                                           spec.agent_role, spec.worktree_path);
       }
       PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
                             ConversationHistory::Load(store, *most_recent));
@@ -133,7 +149,19 @@ Result<ConversationHistory> OpenSessionHistory(
           auto existing,
           FindSessionByExactId(spec.session_id, spec.cwd, session_dir_arg));
       if (!existing.has_value()) {
-        return ConversationHistory::Create(store, spec.name, spec.session_id);
+        if (auto direct = store.LoadSession(spec.session_id);
+            direct.has_value()) {
+          PIKE_ASSIGN_OR_RETURN(
+              ConversationHistory history,
+              ConversationHistory::Load(store, spec.session_id));
+          if (!spec.name.empty()) {
+            PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
+          }
+          return history;
+        }
+        return ConversationHistory::Create(store, spec.name, spec.session_id,
+                                           spec.parent_session_id, spec.cwd,
+                                           spec.agent_role, spec.worktree_path);
       }
       PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
                             ConversationHistory::Load(store, *existing));
@@ -143,9 +171,13 @@ Result<ConversationHistory> OpenSessionHistory(
       return history;
     }
     case SessionOpenSpec::Mode::kInMemory:
-      return ConversationHistory::Create(store, spec.name, spec.session_id);
+      return ConversationHistory::Create(store, spec.name, spec.session_id,
+                                         spec.parent_session_id, spec.cwd,
+                                         spec.agent_role, spec.worktree_path);
   }
-  return ConversationHistory::Create(store, spec.name, spec.session_id);
+  return ConversationHistory::Create(store, spec.name, spec.session_id,
+                                     spec.parent_session_id, spec.cwd,
+                                     spec.agent_role, spec.worktree_path);
 }
 
 }  // namespace
@@ -170,15 +202,17 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .session_id = std::string{history.session_id()},
       .session_timestamp = history.header().timestamp,
       .session_file = std::string{history.session_file()},
-      .session_dir = owned != nullptr ? std::string{owned->store.session_dir()}
-                                      : std::string{},
+      .session_dir = (owned != nullptr && owned->store != nullptr)
+                         ? std::string{owned->store->session_dir()}
+                         : std::string{},
       .cwd = std::string{history.cwd()},
       .parent_session = std::string{history.parent_session()},
       .session_name = history.SessionName(),
       .provider = effective_provider,
       .model = effective_model,
       .thinking_level = effective_thinking,
-      .persisted = owned != nullptr && owned->store.is_persisted(),
+      .persisted = owned != nullptr && owned->store != nullptr &&
+                   owned->store->is_persisted(),
       .active_cursor = std::string{history.active_cursor()},
       .lineage = detail::ProjectLineage(history.LineageIds()),
       .records = detail::ProjectRecords(history),
@@ -190,11 +224,11 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
 
 Result<void> SessionCoordinator::Impl::SubmitNewSession(
     const NewSession& command) {
-  if (owned != nullptr) {
+  if (owned != nullptr && owned->store != nullptr) {
     PIKE_ASSIGN_OR_RETURN(ConversationHistory next,
                           ConversationHistory::Create(
-                              owned->store, command.name, command.session_id,
-                              command.parent_session));
+                              *owned->store, command.name, command.session_id,
+                              command.parent_session, history.cwd()));
     owned->history = std::move(next);
   } else {
     std::string id = command.session_id.empty() ? detail::GenerateSessionId()
@@ -214,28 +248,36 @@ Result<void> SessionCoordinator::Impl::SubmitResumeSession(
     return Fail(ErrorCode::kInvalidArgument,
                 "session path or id must not be empty");
   }
-  if (owned == nullptr) {
+  if (owned == nullptr || owned->store == nullptr) {
     return Fail(ErrorCode::kInvalidArgument,
                 "cannot resume persisted sessions on a detached history");
   }
+  if (!owned->store->is_persisted()) {
+    PIKE_ASSIGN_OR_RETURN(
+        ConversationHistory loaded,
+        ConversationHistory::Load(*owned->store, command.session_path_or_id));
+    owned->history = std::move(loaded);
+    PublishSessionReplaced("resume");
+    return Ok();
+  }
   PIKE_ASSIGN_OR_RETURN(
       ResolvedSessionPath resolved,
-      ResolveSessionPath(command.session_path_or_id, owned->store.cwd(),
-                         owned->store.session_dir()));
+      ResolveSessionPath(command.session_path_or_id, history.cwd(),
+                         owned->store->session_dir()));
   if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
     return Fail(ErrorCode::kNotFound,
                 "session '" + command.session_path_or_id + "' does not exist");
   }
   if (resolved.kind == ResolvedSessionPath::Kind::kPath) {
     PIKE_ASSIGN_OR_RETURN(std::string imported,
-                          owned->store.ImportJsonlFile(resolved.path));
+                          owned->store->ImportJsonlFile(resolved.path));
     PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
-                          ConversationHistory::Load(owned->store, imported));
+                          ConversationHistory::Load(*owned->store, imported));
     owned->history = std::move(loaded);
   } else {
     PIKE_ASSIGN_OR_RETURN(
         ConversationHistory loaded,
-        ConversationHistory::Load(owned->store, resolved.path));
+        ConversationHistory::Load(*owned->store, resolved.path));
     owned->history = std::move(loaded);
   }
   PublishSessionReplaced("resume");
@@ -278,20 +320,22 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
     }
   }
 
-  if (owned != nullptr && owned->store.is_persisted()) {
+  if (owned != nullptr && owned->store != nullptr &&
+      owned->store->is_persisted()) {
     if (target_leaf_id.empty()) {
       PIKE_ASSIGN_OR_RETURN(
           ConversationHistory next,
-          ConversationHistory::Create(owned->store, {}, {}, previous_locator));
+          ConversationHistory::Create(*owned->store, {}, {}, previous_locator,
+                                      history.cwd()));
       owned->history = std::move(next);
     } else {
       PIKE_ASSIGN_OR_RETURN(std::string forked_locator,
-                            owned->store.CreateBranchedSession(
+                            owned->store->CreateBranchedSession(
                                 history.header(), previous_locator,
                                 branch_entries, history.ResolvedLabels()));
       PIKE_ASSIGN_OR_RETURN(
           ConversationHistory loaded,
-          ConversationHistory::Load(owned->store, forked_locator));
+          ConversationHistory::Load(*owned->store, forked_locator));
       owned->history = std::move(loaded);
     }
   } else {
@@ -316,12 +360,13 @@ Result<void> SessionCoordinator::Impl::SubmitCloneSession(
                                          : history.session_file()};
   const std::string previous_cursor{history.active_cursor()};
 
-  if (owned != nullptr && owned->store.is_persisted()) {
+  if (owned != nullptr && owned->store != nullptr &&
+      owned->store->is_persisted()) {
     if (history.entries().empty()) {
       PIKE_ASSIGN_OR_RETURN(
           ConversationHistory next,
-          ConversationHistory::Create(owned->store, history.SessionName(), {},
-                                      previous_locator));
+          ConversationHistory::Create(*owned->store, history.SessionName(), {},
+                                      previous_locator, history.cwd()));
       owned->history = std::move(next);
     } else {
       std::vector<StoredRecord> all;
@@ -340,11 +385,11 @@ Result<void> SessionCoordinator::Impl::SubmitCloneSession(
       }
       PIKE_ASSIGN_OR_RETURN(
           std::string cloned_locator,
-          owned->store.CloneSession(history.header(), previous_locator, all,
-                                    previous_cursor));
+          owned->store->CloneSession(history.header(), previous_locator, all,
+                                     previous_cursor));
       PIKE_ASSIGN_OR_RETURN(
           ConversationHistory loaded,
-          ConversationHistory::Load(owned->store, cloned_locator));
+          ConversationHistory::Load(*owned->store, cloned_locator));
       owned->history = std::move(loaded);
     }
   } else {
@@ -364,12 +409,12 @@ Result<void> SessionCoordinator::Impl::SubmitImportSession(
   if (command.input_path.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "import path must not be empty");
   }
-  if (owned != nullptr) {
+  if (owned != nullptr && owned->store != nullptr) {
     PIKE_ASSIGN_OR_RETURN(std::string imported_locator,
-                          owned->store.ImportJsonlFile(command.input_path));
+                          owned->store->ImportJsonlFile(command.input_path));
     PIKE_ASSIGN_OR_RETURN(
         ConversationHistory loaded,
-        ConversationHistory::Load(owned->store, imported_locator));
+        ConversationHistory::Load(*owned->store, imported_locator));
     owned->history = std::move(loaded);
   } else {
     PIKE_ASSIGN_OR_RETURN(
@@ -389,7 +434,10 @@ Result<void> SessionCoordinator::Impl::SubmitImportSession(
 Result<void> SessionCoordinator::Impl::SubmitExportSession(
     const ExportSession& command) {
   const std::string_view export_cwd =
-      owned != nullptr ? owned->store.cwd() : history.cwd();
+      !history.cwd().empty()
+          ? history.cwd()
+          : (owned != nullptr && owned->store != nullptr ? owned->store->cwd()
+                                                         : std::string_view{});
 
   std::vector<StoredRecord> records;
   records.reserve(history.entries().size());
@@ -423,29 +471,77 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
         "'-', '_', and '.', and start and end with an alphanumeric character");
   }
 
-  std::unique_ptr<Impl::Owned> owned;
+  auto owned = std::make_unique<Impl::Owned>();
   if (spec.mode == SessionOpenSpec::Mode::kInMemory) {
-    SqliteSessionStore store = SqliteSessionStore::InMemory(spec.cwd);
-    owned =
-        std::make_unique<Impl::Owned>(Impl::Owned{.store = std::move(store)});
+    owned->owned_store.emplace(SqliteSessionStore::InMemory(spec.cwd));
+    owned->store = &*owned->owned_store;
     PIKE_ASSIGN_OR_RETURN(
         owned->history,
-        ConversationHistory::Create(owned->store, spec.name, spec.session_id));
+        ConversationHistory::Create(*owned->store, spec.name, spec.session_id,
+                                    spec.parent_session_id, spec.cwd,
+                                    spec.agent_role, spec.worktree_path));
   } else {
     PIKE_ASSIGN_OR_RETURN(std::string db_path,
                           ResolveSessionDatabasePath(spec.session_dir));
     PIKE_ASSIGN_OR_RETURN(SqliteSessionStore store,
                           SqliteSessionStore::Open(db_path, spec.cwd));
-    owned =
-        std::make_unique<Impl::Owned>(Impl::Owned{.store = std::move(store)});
-    PIKE_ASSIGN_OR_RETURN(owned->history, OpenSessionHistory(owned->store, spec,
-                                                             spec.session_dir));
+    owned->owned_store.emplace(std::move(store));
+    owned->store = &*owned->owned_store;
+    PIKE_ASSIGN_OR_RETURN(
+        owned->history,
+        OpenSessionHistory(*owned->store, spec, spec.session_dir));
   }
 
   auto impl = std::make_unique<Impl>(loop, adapter, pipeline, std::move(owned),
                                      std::move(config));
   return std::unique_ptr<SessionCoordinator>{
       new SessionCoordinator(std::move(impl))};
+}
+
+Result<std::unique_ptr<SessionCoordinator>>
+SessionCoordinator::OpenWithSharedStore(pike::EventLoop& loop,
+                                        pike::ai::ProviderAdapter& adapter,
+                                        pike::tools::ToolPipeline& pipeline,
+                                        SqliteSessionStore& shared_store,
+                                        Config config, SessionOpenSpec spec) {
+  if (!spec.session_id.empty() && !IsValidSessionId(spec.session_id)) {
+    return Fail(
+        ErrorCode::kInvalidArgument,
+        "Session id must be non-empty, contain only alphanumeric characters, "
+        "'-', '_', and '.', and start and end with an alphanumeric character");
+  }
+
+  auto owned = std::make_unique<Impl::Owned>();
+  owned->store = &shared_store;
+  PIKE_ASSIGN_OR_RETURN(
+      owned->history,
+      OpenSessionHistory(shared_store, spec,
+                         spec.session_dir.empty() ? shared_store.session_dir()
+                                                  : spec.session_dir));
+  if (!spec.parent_session_id.empty() || spec.agent_role != "root" ||
+      !spec.worktree_path.empty()) {
+    PIKE_TRY(owned->history.EnsurePersistedRow());
+  }
+
+  auto impl = std::make_unique<Impl>(loop, adapter, pipeline, std::move(owned),
+                                     std::move(config));
+  return std::unique_ptr<SessionCoordinator>{
+      new SessionCoordinator(std::move(impl))};
+}
+
+void SessionCoordinator::PublishSubagentState(ActiveSubagent subagent) {
+  impl_->Publish(SubagentStateChanged{.subagent = std::move(subagent)});
+}
+
+Result<void> SessionCoordinator::RecordSubagentCompletion(
+    SubagentExecutionRecord record) {
+  if (impl_->active_run != nullptr) {
+    impl_->pending_subagent_records.push_back(std::move(record));
+    return Ok();
+  }
+  PIKE_ASSIGN_OR_RETURN(std::string id, impl_->CommitRecord(record));
+  (void)id;
+  return Ok();
 }
 
 }  // namespace pike::session

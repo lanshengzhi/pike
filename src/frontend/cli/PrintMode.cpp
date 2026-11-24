@@ -1,16 +1,19 @@
 #include "pike/cli/PrintMode.hpp"
 
-#include "JsonProjection.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
+#include "pike/frontend/ReadModelWireCodec.hpp"
+#include "pike/frontend/SessionChannel.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/AlwaysFalse.hpp"
+#include "pike/support/EventLoop.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Result.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -157,7 +160,6 @@ Result<BuiltPrompts> BuildPrintInput(std::span<const std::string> positionals,
   for (const std::string& path : file_paths) {
     const std::string open_path = ExpandTilde(path);
     PIKE_ASSIGN_OR_RETURN(std::string content, ReadBinaryFile(path, open_path));
-    // Empty files contribute no text or image, matching pi's file-processor.
     if (content.empty()) {
       continue;
     }
@@ -268,10 +270,10 @@ void ApplyPrintPatch(const pike::session::ReadModelPatch& patch,
             std::is_same_v<T, pike::session::ApprovalRequested> ||
             std::is_same_v<T, pike::session::ApprovalResolved> ||
             std::is_same_v<T, pike::session::BackgroundProcessesUpdated> ||
+            std::is_same_v<T, pike::session::SubagentStateChanged> ||
             std::is_same_v<T, pike::session::WorkspaceRestored> ||
             std::is_same_v<T, pike::session::SessionClosed>) {
-          // Handled by JsonEventProjector (when json_mode) or irrelevant
-          // to the final print outcome.
+          // Projected directly in NDJSON stream when json_mode is active.
         } else {
           static_assert(kAlwaysFalse<T>, "unhandled read model patch");
         }
@@ -280,7 +282,7 @@ void ApplyPrintPatch(const pike::session::ReadModelPatch& patch,
 }
 
 bool ReportPrintRunOutcome(const PrintRunView& current, bool json_mode,
-                           pike::frontend::FrontendRuntime& runtime) {
+                           pike::frontend::FrontendRuntime* local_runtime) {
   if (!current.finished) {
     WriteStderr("Error[Internal]: prompt run finished without RunFinished");
     return false;
@@ -295,61 +297,41 @@ bool ReportPrintRunOutcome(const PrintRunView& current, bool json_mode,
   }
   if (current.outcome == pike::session::RunOutcome::kError) {
     if (!json_mode) {
-      if (const auto err = runtime.Session().LastRunError(); err.has_value()) {
-        WriteStderr(pike::FormatError(*err));
-      } else {
-        WriteStderr("Error[" + current.error_code +
-                    "]: " + current.outcome_detail);
+      if (local_runtime != nullptr) {
+        if (const auto err = local_runtime->Session().LastRunError();
+            err.has_value()) {
+          WriteStderr(pike::FormatError(*err));
+          return false;
+        }
       }
+      WriteStderr("Error[" + current.error_code +
+                  "]: " + current.outcome_detail);
     }
     return false;
   }
   return true;
 }
 
-}  // namespace
-
-int RunPrintMode(const PrintOptions& options) {
-  ::setenv("AI_AGENT", "pike", 1);
-  ::setenv("PIKE_CODING_AGENT", "true", 1);
-
-  if (options.prompts.empty()) {
-    WriteStderr("Error: no prompt provided");
-    return 2;
-  }
-
-  auto runtime = pike::frontend::FrontendRuntime::Open(
-      options.runtime, [](std::string_view server_name, std::string_view url) {
-        WriteStderr("MCP server '" + std::string{server_name} +
-                    "' requires OAuth authorization; open:\n" +
-                    std::string{url});
-      });
-  if (!runtime.has_value()) {
-    WriteStderr(pike::FormatError(runtime.error()));
-    return 2;
-  }
-
-  for (const std::string& diag : (*runtime)->StartupDiagnostics()) {
+int RunPrintOverChannel(pike::frontend::SessionChannel& channel,
+                        const PrintOptions& options,
+                        pike::frontend::FrontendRuntime* local_runtime) {
+  for (const std::string& diag : channel.StartupDiagnostics()) {
     WriteStderr("Warning: " + diag);
   }
 
   const bool json_mode = options.output_mode == PrintOutputMode::kJson;
-  JsonEventProjector json_projector;
   if (json_mode) {
-    WriteStdoutLine(
-        SerializeSessionHeaderJson((*runtime)->Session().Snapshot()));
+    WriteStdoutLine(pike::frontend::SerializeReadModelEventJson(
+        pike::session::ReadModelEvent{channel.Snapshot()}));
   }
 
-  // Print Mode observes the single Read Model stream (ADR-0004).
   PrintRunView current;
   pike::OpId run_done_op{0};
-  [[maybe_unused]] auto stream = (*runtime)->Session().Subscribe(
-      0, [&current, &run_done_op, &loop = (*runtime)->Loop(), json_mode,
-          &json_projector](const pike::session::ReadModelEvent& event) {
+  [[maybe_unused]] auto stream = channel.Subscribe(
+      [&current, &run_done_op, &loop = channel.Loop(),
+       json_mode](const pike::session::ReadModelEvent& event) {
         if (json_mode) {
-          for (const std::string& line : json_projector.OnEvent(event)) {
-            WriteStdoutLine(line);
-          }
+          WriteStdoutLine(pike::frontend::SerializeReadModelEventJson(event));
         }
         if (const auto* patch =
                 std::get_if<pike::session::ReadModelPatch>(&event)) {
@@ -360,21 +342,21 @@ int RunPrintMode(const PrintOptions& options) {
   PrintRunView final_view;
   for (std::size_t i = 0; i < options.prompts.size(); ++i) {
     current = PrintRunView{};
-    run_done_op = (*runtime)->Loop().CreateOp();
+    run_done_op = channel.Loop().CreateOp();
     pike::session::SubmitPrompt cmd{.prompt = options.prompts[i]};
     if (i == 0 && !options.initial_images.empty()) {
       cmd.images = options.initial_images;
     }
-    const auto admitted = (*runtime)->Session().Submit(
-        pike::session::SessionCommand{std::move(cmd)});
+    const auto admitted =
+        channel.Submit(pike::session::SessionCommand{std::move(cmd)});
     if (!admitted.has_value()) {
-      (*runtime)->Loop().Complete(run_done_op);
+      channel.Loop().Complete(run_done_op);
       run_done_op = 0;
       WriteStderr(pike::FormatError(admitted.error()));
       return 1;
     }
     if (!current.finished) {
-      const pike::Status pumped = (*runtime)->Loop().RunUntil(
+      const pike::Status pumped = channel.Loop().RunUntil(
           run_done_op, pike::EventLoop::Now() + std::chrono::hours{24});
       if (!pumped.has_value()) {
         WriteStderr(pike::FormatError(pumped.error()));
@@ -382,18 +364,20 @@ int RunPrintMode(const PrintOptions& options) {
       }
     }
     run_done_op = 0;
-    if (!ReportPrintRunOutcome(current, json_mode, **runtime)) {
+    if (!ReportPrintRunOutcome(current, json_mode, local_runtime)) {
       return 1;
     }
     final_view = current;
+  }
+
+  if (channel.IsRemote()) {
+    channel.Disconnect();
   }
 
   if (json_mode) {
     return final_view.finish_reason == pike::ai::FinishReason::kLength ? 1 : 0;
   }
 
-  // Text print emits exactly one final assistant answer after every prompt
-  // has run. Diagnostics and truncation warnings stay on stderr.
   if (!final_view.final_text.empty()) {
     std::fwrite(final_view.final_text.data(), 1, final_view.final_text.size(),
                 stdout);
@@ -407,6 +391,43 @@ int RunPrintMode(const PrintOptions& options) {
     return 1;
   }
   return 0;
+}
+
+}  // namespace
+
+int RunPrintMode(const PrintOptions& options) {
+  ::setenv("AI_AGENT", "pike", 1);
+  ::setenv("PIKE_CODING_AGENT", "true", 1);
+
+  if (options.prompts.empty()) {
+    WriteStderr("Error: no prompt provided");
+    return 2;
+  }
+
+  if (options.connect_socket.has_value()) {
+    pike::EventLoop loop;
+    auto remote = pike::frontend::UnixSocketSessionChannel::Connect(
+        loop, *options.connect_socket, options.runtime.session);
+    if (!remote.has_value()) {
+      WriteStderr(pike::FormatError(remote.error()));
+      return 2;
+    }
+    return RunPrintOverChannel(**remote, options, nullptr);
+  }
+
+  auto runtime = pike::frontend::FrontendRuntime::Open(
+      options.runtime, [](std::string_view server_name, std::string_view url) {
+        WriteStderr("MCP server '" + std::string{server_name} +
+                    "' requires OAuth authorization; open:\n" +
+                    std::string{url});
+      });
+  if (!runtime.has_value()) {
+    WriteStderr(pike::FormatError(runtime.error()));
+    return 2;
+  }
+
+  pike::frontend::InProcessSessionChannel channel{**runtime};
+  return RunPrintOverChannel(channel, options, runtime->get());
 }
 
 }  // namespace pike::cli

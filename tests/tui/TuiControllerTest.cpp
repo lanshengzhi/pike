@@ -3544,3 +3544,178 @@ TEST_CASE(
 
   ctrl.Stop();
 }
+
+TEST_CASE(
+    "TuiController: remote SessionChannel renders subagent + approval dock, "
+    "handles y/a/n approval keys, and detaches cleanly without stopping run") {
+  class FakeRemoteChannel final : public pike::frontend::SessionChannel {
+   public:
+    explicit FakeRemoteChannel(pike::EventLoop& loop) : loop_(loop) {
+      base_.session_id = "sess-remote-12345678";
+      base_.cwd = "/tmp/remote-ws";
+      base_.provider = "mock";
+      base_.model = "mock-pro";
+      base_.status = pike::session::SessionStatus::kRunning;
+    }
+
+    pike::EventLoop& Loop() noexcept override { return loop_; }
+    bool IsRemote() const noexcept override { return true; }
+    bool IsConnected() const noexcept override { return connected_; }
+    pike::session::ReadModelBase Snapshot() const override { return base_; }
+
+    pike::Result<void> Submit(
+        const pike::session::SessionCommand& command) override {
+      submitted.push_back(command);
+      return pike::Ok();
+    }
+
+    pike::frontend::ChannelSubscription Subscribe(
+        EventCallback callback) override {
+      cb_ = std::move(callback);
+      return pike::frontend::ChannelSubscription{[this]() { cb_ = {}; }};
+    }
+
+    const std::vector<pike::ai::ModelInfo>& AvailableModels()
+        const noexcept override {
+      return models_;
+    }
+    const std::vector<std::string>& ModelIds() const noexcept override {
+      return model_ids_;
+    }
+    const std::vector<pike::ai::ScopedModel>& ScopedModels()
+        const noexcept override {
+      return scoped_;
+    }
+    void SetScopedModels(std::vector<pike::ai::ScopedModel> s) override {
+      scoped_ = std::move(s);
+    }
+    std::optional<pike::ai::ModelInfo> CurrentModelInfo() const override {
+      return std::nullopt;
+    }
+    std::vector<pike::ai::ThinkingLevel> AvailableThinkingLevels()
+        const override {
+      return {pike::ai::ThinkingLevel::kOff};
+    }
+    pike::Result<void> SwitchModel(std::string_view) override {
+      return pike::Ok();
+    }
+    pike::Result<std::optional<ModelCycleResult>> CycleModel(bool) override {
+      return std::optional<ModelCycleResult>{std::nullopt};
+    }
+    pike::Result<std::optional<pike::ai::ThinkingLevel>> CycleThinkingLevel()
+        override {
+      return std::optional<pike::ai::ThinkingLevel>{std::nullopt};
+    }
+    pike::AsyncOp RefreshModels(ModelRefreshCallback cb) override {
+      if (cb) cb(0);
+      return {};
+    }
+    std::string_view ActiveModel() const noexcept override {
+      return base_.model;
+    }
+    std::string_view ProviderName() const noexcept override {
+      return base_.provider;
+    }
+    std::string_view WorkspaceRoot() const noexcept override {
+      return base_.cwd;
+    }
+    std::string_view SessionDir() const noexcept override { return {}; }
+    std::vector<std::string> ActiveToolNames() const override { return {}; }
+    const std::vector<std::string>& StartupDiagnostics()
+        const noexcept override {
+      return diags_;
+    }
+    bool McpStartupPending() const noexcept override { return false; }
+
+    void Disconnect() override {
+      connected_ = false;
+      ++disconnect_calls;
+    }
+
+    void PushPatch(pike::session::ReadModelPatchPayload payload) {
+      pike::session::ReadModelPatch patch{.revision = ++rev_,
+                                          .payload = std::move(payload)};
+      pike::session::ApplyReadModelPatchInPlace(base_, patch);
+      if (cb_) {
+        cb_(pike::session::ReadModelEvent{std::move(patch)});
+      }
+    }
+
+    std::vector<pike::session::SessionCommand> submitted{};
+    int disconnect_calls{0};
+
+   private:
+    pike::EventLoop& loop_;
+    bool connected_{true};
+    std::uint64_t rev_{1};
+    pike::session::ReadModelBase base_{};
+    EventCallback cb_{};
+    std::vector<pike::ai::ModelInfo> models_{};
+    std::vector<std::string> model_ids_{};
+    std::vector<pike::ai::ScopedModel> scoped_{};
+    std::vector<std::string> diags_{};
+  };
+
+  pike::EventLoop loop;
+  FakeRemoteChannel channel{loop};
+  std::string rendered_bytes;
+  DifferentialRenderer renderer(
+      -1, TuiMode::kFullscreen,
+      [&rendered_bytes](std::string_view chunk) { rendered_bytes += chunk; });
+  renderer.SetSize(110, 28);
+  FakeTerminalHost host;
+  TuiOptions opts;
+  opts.tui_mode = "fullscreen";
+  opts.use_theme = "dark";
+
+  TuiController ctrl{channel, renderer, host, opts};
+  ctrl.Start();
+  CHECK(pike::tui::StripAnsi(rendered_bytes).find("[daemon]") !=
+        std::string::npos);
+
+  // 1. SubagentStateChanged renders in the dock.
+  rendered_bytes.clear();
+  channel.PushPatch(pike::session::SubagentStateChanged{
+      .subagent = pike::session::ActiveSubagent{
+          .agent_id = "sub-explore-99",
+          .role = "explore",
+          .task = "Scan module headers",
+          .status = pike::session::SubagentLifecycle::kRunning,
+      }});
+  CHECK(pike::tui::StripAnsi(rendered_bytes).find("Scan module headers") !=
+        std::string::npos);
+
+  // 2. ApprovalRequested renders [y]/[a]/[n] prompt and single-key 'a' submits
+  //    ResolveApproval{kApproveForSession}.
+  rendered_bytes.clear();
+  channel.PushPatch(pike::session::ApprovalRequested{
+      .approval = pike::session::PendingApproval{
+          .approval_id = "ap-1",
+          .tool_call_id = "tc-1",
+          .tool_name = "bash",
+          .summary = "git reset --hard",
+          .risk_category = "destructive_git",
+      }});
+  CHECK(pike::tui::StripAnsi(rendered_bytes).find("[y] Approve") !=
+        std::string::npos);
+
+  TypeText(ctrl, "a");
+  REQUIRE(channel.submitted.size() == 1);
+  const auto* resolved =
+      std::get_if<pike::session::ResolveApproval>(&channel.submitted[0]);
+  REQUIRE(resolved != nullptr);
+  CHECK(resolved->decision ==
+        pike::session::ApprovalDecision::kApproveForSession);
+
+  // 3. `/detach` while remote run is active disconnects cleanly WITHOUT sending
+  //    InterruptRun or CloseSession!
+  channel.submitted.clear();
+  TypeText(ctrl, "/detach");
+  PressKey(ctrl, Key::kEnter);
+  CHECK(ctrl.ExitRequested());
+  CHECK(ctrl.ExitCode() == 0);
+  CHECK(channel.disconnect_calls == 1);
+  CHECK(channel.submitted.empty());
+
+  ctrl.Stop();
+}

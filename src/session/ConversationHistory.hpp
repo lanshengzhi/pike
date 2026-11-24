@@ -55,11 +55,14 @@ class ConversationHistory {
 
   static Result<ConversationHistory> Create(
       SqliteSessionStore& store, std::string_view explicit_name = {},
-      std::string_view session_id = {}, std::string_view parent_session = {});
+      std::string_view session_id = {}, std::string_view parent_session = {},
+      std::string_view cwd_override = {}, std::string_view agent_role = "root",
+      std::string_view worktree_path = {});
 
   static Result<ConversationHistory> Load(
       SqliteSessionStore& store, std::string_view session_id_or_locator);
 
+  [[nodiscard]] Status EnsurePersistedRow();
   [[nodiscard]] Result<std::string> Append(ConversationRecord record);
   [[nodiscard]] Status MoveCursor(std::string_view record_id);
   void ResetCursor() noexcept;

@@ -43,11 +43,11 @@ namespace detail {
 }  // namespace detail
 
 struct SessionCoordinator::Impl final : public PromptRunHost {
-  // Journal + history owned on behalf of a frontend that opened the session
-  // through SessionCoordinator::Open(). The borrowing constructor leaves
-  // this empty.
+  // Store + history owned on behalf of a frontend or WorkspaceEngine that
+  // opened the session through Open() / OpenWithSharedStore().
   struct Owned {
-    SqliteSessionStore store;
+    std::optional<SqliteSessionStore> owned_store{};
+    SqliteSessionStore* store{nullptr};
     ConversationHistory history{};
   };
 
@@ -90,6 +90,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   std::vector<QueuedPrompt> TakeQueuedPrompts(PromptDelivery delivery) override;
   pike::tools::ToolBatchContext BeginToolBatch() override;
   std::vector<pike::ai::ToolSchema> TakePendingToolsAdded() override;
+  std::vector<SubagentExecutionRecord> TakePendingSubagentRecords() override;
   PolicyVerdict EvaluateToolPolicy(
       const pike::tools::ToolCallRequest& call) const override;
   pike::Task<pike::Result<ApprovalDecision>> AwaitToolApproval(
@@ -203,6 +204,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   std::move_only_function<void()> active_mcp_cancel{};
   std::shared_ptr<bool> active_mcp_cancelled{};
   std::vector<pike::ai::ToolSchema> pending_tools_added{};
+  std::vector<SubagentExecutionRecord> pending_subagent_records{};
   std::optional<ActiveApprovalWait> active_approval{};
   std::uint64_t next_approval_seq{0};
   std::optional<std::string> baseline_workspace_tree{};

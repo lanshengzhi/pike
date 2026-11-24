@@ -44,6 +44,8 @@ namespace pike::session {
 
 class ConversationHistory;
 class SessionCoordinator;
+class SqliteSessionStore;
+class WorkspaceEngine;
 
 // Frontend-described intent for which session a coordinator should open
 // (GLOSSARY.md "Session Command" boundary, ADR-0004, ADR-0009). Frontends
@@ -75,6 +77,11 @@ struct SessionOpenSpec {
   // Optional record id to branch from after opening (used by tests /
   // programmatic hosts).
   std::string fork_record_id{};
+  // Optional parent session id & role metadata (used by WorkspaceEngine
+  // subagent orchestration).
+  std::string parent_session_id{};
+  std::string agent_role{"root"};
+  std::string worktree_path{};
 
   [[nodiscard]] static SessionOpenSpec New(std::string name = {},
                                            std::string session_dir = {}) {
@@ -323,8 +330,24 @@ class SessionCoordinator {
       std::size_t queue_capacity = 0,
       std::function<void(const ReadModelEvent&)> live = {});
 
+  // Publishes live subagent lifecycle updates into this session's ReadModel.
+  void PublishSubagentState(ActiveSubagent subagent);
+
+  // Commits a SubagentExecutionRecord to this session (deferring until after
+  // tool_result records when a PromptRun is active so tool_use -> tool_result
+  // adjacency is strictly preserved).
+  [[nodiscard]] pike::Result<void> RecordSubagentCompletion(
+      SubagentExecutionRecord record);
+
  private:
   friend class ReadModelSubscription;
+  friend class WorkspaceEngine;
+
+  [[nodiscard]] static pike::Result<std::unique_ptr<SessionCoordinator>>
+  OpenWithSharedStore(pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
+                      pike::tools::ToolPipeline& pipeline,
+                      SqliteSessionStore& shared_store, Config config,
+                      SessionOpenSpec spec);
 
   struct Impl;
   explicit SessionCoordinator(std::unique_ptr<Impl> impl);

@@ -70,7 +70,9 @@ ConversationHistory& ConversationHistory::operator=(
 
 Result<ConversationHistory> ConversationHistory::Create(
     SqliteSessionStore& store, std::string_view explicit_name,
-    std::string_view session_id, std::string_view parent_session) {
+    std::string_view session_id, std::string_view parent_session,
+    std::string_view cwd_override, std::string_view agent_role,
+    std::string_view worktree_path) {
   std::string id;
   if (!session_id.empty()) {
     if (!IsValidSessionId(session_id)) {
@@ -85,20 +87,41 @@ Result<ConversationHistory> ConversationHistory::Create(
     id = detail::GenerateSessionId();
   }
 
-  // Lazy creation: nothing is written to SQLite until the first Append().
+  // Lazy creation: nothing is written to SQLite until the first Append() or
+  // EnsurePersistedRow().
   ConversationHistory history{id};
   history.store_ = &store;
   history.header_.version = 1;
   history.header_.id = id;
   history.header_.timestamp = detail::FormatIsoTimestampMs(detail::NowMs());
-  history.header_.cwd = std::string{store.cwd()};
+  history.header_.cwd = cwd_override.empty()
+                            ? std::string{store.cwd()}
+                            : detail::NormalizePath(cwd_override);
   history.header_.parent_session = std::string{parent_session};
+  history.header_.agent_role =
+      agent_role.empty() ? std::string{"root"} : std::string{agent_role};
+  history.header_.worktree_path = std::string{worktree_path};
   history.header_.name = detail::SanitizeSessionName(explicit_name);
   history.pending_name_ = history.header_.name;
   if (store.is_persisted()) {
     history.session_file_ = store.LocatorFor(id);
   }
   return history;
+}
+
+Status ConversationHistory::EnsurePersistedRow() {
+  if (store_ == nullptr || session_committed_) {
+    return Ok();
+  }
+  PIKE_TRY(store_->EnsureSessionRow(session_id_, pending_name_,
+                                    header_.parent_session, header_.cwd,
+                                    header_.agent_role, header_.worktree_path));
+  session_committed_ = true;
+  pending_name_.clear();
+  if (store_->is_persisted()) {
+    session_file_ = store_->LocatorFor(session_id_);
+  }
+  return Ok();
 }
 
 Result<ConversationHistory> ConversationHistory::Load(
@@ -154,8 +177,9 @@ Result<std::string> ConversationHistory::Append(ConversationRecord record) {
               : std::move(pending_name_);
       pending_name_.clear();
       PIKE_ASSIGN_OR_RETURN(
-          id, store_->CreateSessionWithRecord(session_id_, name_to_pass, record,
-                                              header_.parent_session, {}, ts));
+          id, store_->CreateSessionWithRecord(
+                  session_id_, name_to_pass, record, header_.parent_session, {},
+                  ts, header_.cwd, header_.agent_role, header_.worktree_path));
       session_committed_ = true;
       if (store_->is_persisted()) {
         session_file_ = store_->LocatorFor(session_id_);

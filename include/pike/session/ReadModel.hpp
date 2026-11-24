@@ -157,6 +157,25 @@ struct ReadBackgroundProcess {
   bool operator==(const ReadBackgroundProcess&) const = default;
 };
 
+enum class SubagentLifecycle : std::uint8_t {
+  kRunning = 0,
+  kCompleted,
+  kAborted,
+  kError,
+};
+
+struct ActiveSubagent {
+  std::string agent_id{};
+  std::string role{};  // "explore" | "worker" | "reviewer"
+  std::string task{};
+  std::string model{};
+  std::string worktree_path{};
+  SubagentLifecycle status{SubagentLifecycle::kRunning};
+  std::string status_detail{};
+  std::string result_summary{};
+  bool operator==(const ActiveSubagent&) const = default;
+};
+
 enum class ReadToolStream : std::uint8_t {
   kStdout = 0,
   kStderr,
@@ -244,6 +263,8 @@ struct ReadModelBase {
   std::optional<PendingApproval> pending_approval{};
   // Background PTY/pipe sessions managed by PtySessionManager.
   std::vector<ReadBackgroundProcess> background_processes{};
+  // Child subagent sessions spawned from this session (ADR-0014).
+  std::vector<ActiveSubagent> active_subagents{};
 
   // True when no Prompt Run is active and no queued message remains. A run
   // that merely stopped (interrupt, provider failure) can leave queued work
@@ -471,6 +492,11 @@ struct BackgroundProcessesUpdated {
   bool operator==(const BackgroundProcessesUpdated&) const = default;
 };
 
+struct SubagentStateChanged {
+  ActiveSubagent subagent{};
+  bool operator==(const SubagentStateChanged&) const = default;
+};
+
 struct WorkspaceRestored {
   std::string tree_sha{};
   bool success{true};
@@ -490,7 +516,8 @@ using ReadModelPatchPayload = std::variant<
     RecoveryRetryStarted, CompactionStarted, CompactionFinished,
     SessionSettingsChanged, RunFinished, SessionReplaced, SessionExported,
     ResourcesReloaded, McpStateUpdated, ApprovalRequested, ApprovalResolved,
-    BackgroundProcessesUpdated, WorkspaceRestored, SessionClosed>;
+    BackgroundProcessesUpdated, SubagentStateChanged, WorkspaceRestored,
+    SessionClosed>;
 
 // Ordered, versioned delta. `revision` is the Base revision produced by
 // applying this patch (always previous revision + 1).

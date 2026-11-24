@@ -21,8 +21,12 @@ struct SessionSummary {
   // Workspace directory recorded for this session.
   std::string cwd{};
   // Optional parent session locator (`<db_path>#<parent_id>` or ID) when
-  // created via fork/clone.
+  // created via fork/clone or subagent delegation.
   std::string parent_session_path{};
+  // Session role: "root", "explore", "worker", or "reviewer" (ADR-0014).
+  std::string agent_role{"root"};
+  // Isolated git worktree path when provisioned for a worker subagent.
+  std::string worktree_path{};
   std::int64_t created_ms{0};
   std::int64_t updated_ms{0};
   std::size_t record_count{0};
@@ -32,6 +36,17 @@ struct SessionSummary {
   std::string first_message{};
   // Display title: `name` when non-empty, otherwise `first_message`.
   std::string title{};
+};
+
+struct SessionSearchHit {
+  std::string session_id{};
+  std::string record_id{};
+  std::string title{};
+  std::string workspace_root{};
+  std::string kind{};
+  std::string snippet{};
+  std::int64_t created_at_ms{0};
+  double score{0.0};
 };
 
 // Resolution result for `--session <path|id>` and `--fork <path|id>`.
@@ -114,6 +129,17 @@ SplitSessionLocator(std::string_view locator);
 // Renames a persisted session in SQLite by `<db>#<id>` locator or session ID.
 [[nodiscard]] Result<void> RenamePersistedSession(
     std::string_view session_locator_or_id, std::string_view new_name,
+    std::string_view session_dir = {});
+
+// Searches persisted sessions in SQLite FTS5 (`records_fts`).
+[[nodiscard]] Result<std::vector<SessionSearchHit>> SearchPersistedSessions(
+    std::string_view query, bool all_workspaces = false, std::size_t limit = 10,
+    std::string_view cwd = {}, std::string_view session_dir = {});
+
+// Imports a `pike_session_v1` JSONL file into the SQLite session store and
+// returns the imported session's locator (`<db_path>#<session_id>`).
+[[nodiscard]] Result<std::string> ImportSessionFromJsonl(
+    std::string_view input_path, std::string_view cwd = {},
     std::string_view session_dir = {});
 
 }  // namespace pike::session

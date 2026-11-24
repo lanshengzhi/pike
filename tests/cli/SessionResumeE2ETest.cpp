@@ -184,6 +184,44 @@ TEST_CASE(
   const auto imp_req = ReadJsonFile(capture_import.path() + "/request-0.json");
   REQUIRE(imp_req.has_value());
   CHECK((*imp_req)["messages"].get_array().size() == 9);
+
+  // `pike session list|search|export|import|delete` subcommands operate on the
+  // SQLite store cleanly.
+  const RunResult cli_list =
+      RunPike({"session", "list", "--all", "--session-dir", temp.path()},
+              {"PIKE_PROVIDER=mock"});
+  CHECK(cli_list.exit_code == 0);
+  CHECK(cli_list.stdout_text.find(session_id) != std::string::npos);
+  CHECK(cli_list.stdout_text.find("my named session") != std::string::npos);
+
+  const RunResult cli_search = RunPike({"session", "search", "fourth prompt",
+                                        "--all", "--session-dir", temp.path()},
+                                       {"PIKE_PROVIDER=mock"});
+  CHECK(cli_search.exit_code == 0);
+  CHECK(cli_search.stdout_text.find(session_id) != std::string::npos);
+
+  const std::string subcmd_jsonl = temp.path() + "/subcmd-export.jsonl";
+  const RunResult cli_export =
+      RunPike({"session", "export", session_id, subcmd_jsonl, "--session-dir",
+               temp.path()},
+              {"PIKE_PROVIDER=mock"});
+  CHECK(cli_export.exit_code == 0);
+  CHECK(std::filesystem::is_regular_file(subcmd_jsonl, ec));
+
+  pike::test::TempSessionDb subcmd_import_db;
+  const RunResult cli_import =
+      RunPike({"session", "import", subcmd_jsonl, "--session-dir",
+               subcmd_import_db.path()},
+              {"PIKE_PROVIDER=mock"});
+  CHECK(cli_import.exit_code == 0);
+  CHECK(cli_import.stdout_text.find("Imported session:") != std::string::npos);
+
+  const RunResult cli_delete =
+      RunPike({"session", "delete", session_id, "--session-dir",
+               subcmd_import_db.path()},
+              {"PIKE_PROVIDER=mock"});
+  CHECK(cli_delete.exit_code == 0);
+  CHECK(cli_delete.stdout_text.find("Deleted session:") != std::string::npos);
 }
 
 TEST_CASE(

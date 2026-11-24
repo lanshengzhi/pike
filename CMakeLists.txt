@@ -5,11 +5,11 @@ cmake_minimum_required(VERSION 3.25)
 #     ├── pike_config     (XDG AgentPaths, config.json, trust, skills, prompts, context)  [PRIVATE: glaze]
 #     ├── pike_ai         (SSE parser, provider adapters, catalog, MockAdapter)           [PRIVATE: glaze]
 #     └── pike_code_intel (SymbolIndex, PatchApplier, LspDiagnosticsBridge)               [PRIVATE: pike_treesitter, glaze]
-#           └── pike_tools   (ToolPipeline, built-ins, PTY sessions, spillover, MCP)      [PRIVATE: glaze]
-#                 └── pike_session (records, history, compiler, PolicyGate, persistence, coordinator, ReadModel) [PRIVATE: glaze, pike_sqlite3]
-#                       └── pike_frontend_runtime (RAII composition root)
-#                             ├── pike_frontend_cli (CLI grammar, print/json/rpc, mcp)     [PRIVATE: glaze]
-#                             └── pike_frontend_tui (differential TUI, themes, keys)       [PRIVATE: glaze, md4c, utf8proc]
+#           └── pike_tools   (ToolPipeline, built-ins, PTY sessions, subagent hooks, MCP) [PRIVATE: glaze]
+#                 └── pike_session (WorkspaceEngine, subagents, PolicyGate, SQLite WAL, ReadModel) [PRIVATE: glaze, pike_sqlite3]
+#                       └── pike_frontend_runtime (FrontendRuntime, SessionChannel, AcpServer, DaemonServer) [PRIVATE: glaze]
+#                             ├── pike_frontend_cli (subcommand CLI: exec, acp, daemon, session, models, mcp) [PRIVATE: glaze]
+#                             └── pike_frontend_tui (thin protocol TUI over SessionChannel, themes, keys)     [PRIVATE: glaze, md4c, utf8proc]
 #                                   └── pike (executable)
 #
 # Public contracts live under include/pike/<layer>/; implementations live under src/<layer>/*.cpp.
@@ -123,8 +123,10 @@ target_link_libraries(pike_session
 
 file(GLOB PIKE_FRONTEND_RUNTIME_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/*.cpp")
 add_library(pike_frontend_runtime STATIC ${PIKE_FRONTEND_RUNTIME_SOURCES})
+target_include_directories(pike_frontend_runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend)
 target_link_libraries(pike_frontend_runtime
   PUBLIC pike_session pike_support pike_compile_options
+  PRIVATE glaze::glaze
 )
 
 file(GLOB PIKE_FRONTEND_CLI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/cli/*.cpp")
@@ -172,6 +174,7 @@ target_include_directories(pike_tests
     ${CMAKE_CURRENT_SOURCE_DIR}/src/code_intel
     ${CMAKE_CURRENT_SOURCE_DIR}/src/session
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tools
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/cli
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tui
 )

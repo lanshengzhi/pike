@@ -120,6 +120,38 @@ struct ReadSymbolWire {
   std::optional<std::string> symbol{};
 };
 
+struct DelegateAgentWire {
+  std::optional<std::string> role{};
+  std::optional<std::string> task{};
+  std::optional<std::string> model{};
+  std::optional<std::string> mode{};
+};
+
+struct WaitAgentsWire {
+  std::optional<std::vector<std::string>> agent_ids{};
+};
+
+struct SubagentResultJsonWire {
+  std::string agent_id{};
+  std::string role{};
+  std::string status{};
+  bool success{true};
+  std::string summary{};
+  std::optional<std::string> worktree_path{};
+  std::optional<std::string> git_status{};
+  std::optional<std::string> git_diff_stat{};
+};
+
+struct SubagentAsyncStartedJsonWire {
+  std::string agent_id{};
+  std::string role{};
+  std::string status{"running"};
+};
+
+struct SubagentWaitJsonWire {
+  std::vector<SubagentResultJsonWire> results{};
+};
+
 }  // namespace tool_wire
 
 namespace detail {
@@ -352,6 +384,30 @@ constexpr std::array<FieldMeta, 2> kReadSymbolFields{{
      .required = true},
 }};
 
+constexpr std::array<FieldMeta, 4> kDelegateAgentFields{{
+    {.key = "role",
+     .description = "Subagent role: 'explore' (read-only codebase search), "
+                    "'worker' (isolated git worktree coding), or 'reviewer' "
+                    "(clean-context code/spec verification).",
+     .required = true},
+    {.key = "task",
+     .description = "Self-contained task instructions for the child subagent.",
+     .required = true},
+    {.key = "model",
+     .description = "Optional model identifier override for the subagent."},
+    {.key = "mode",
+     .description = "Execution mode: 'wait' (default, await completion) or "
+                    "'async' (start in background and return agent_id)."},
+}};
+
+constexpr std::array<FieldMeta, 1> kWaitAgentsFields{{
+    {.key = "agent_ids",
+     .description =
+         "List of running async subagent IDs returned by delegate_agent.",
+     .required = true,
+     .min_items = 1},
+}};
+
 template <typename W>
 constexpr auto FieldTableFor() {
   if constexpr (std::same_as<W, ReadWire>) {
@@ -386,6 +442,10 @@ constexpr auto FieldTableFor() {
     return kRepoOutlineFields;
   } else if constexpr (std::same_as<W, ReadSymbolWire>) {
     return kReadSymbolFields;
+  } else if constexpr (std::same_as<W, DelegateAgentWire>) {
+    return kDelegateAgentFields;
+  } else if constexpr (std::same_as<W, WaitAgentsWire>) {
+    return kWaitAgentsFields;
   } else {
     static_assert(sizeof(W) == 0, "no schema field table for this wire struct");
   }
@@ -417,8 +477,15 @@ template <typename V>
 struct IsWireIntegerField<std::optional<V>> : std::true_type {};
 
 template <typename T>
+struct IsWireStringArrayField : std::false_type {};
+template <>
+struct IsWireStringArrayField<std::optional<std::vector<std::string>>>
+    : std::true_type {};
+
+template <typename T>
 struct IsWireStructArrayField : std::false_type {};
 template <typename E>
+  requires(!std::same_as<E, std::string>)
 struct IsWireStructArrayField<std::optional<std::vector<E>>> : std::true_type {
   using Element = E;
 };
@@ -524,6 +591,12 @@ constexpr void EmitFieldSchema(auto& out) {
     out.Append(R"(,"description":)");
     AppendJsonString(out, field.description);
     out.Append("}");
+  } else if constexpr (IsWireStringArrayField<Field>::value) {
+    out.Append(R"({"type":"array","minItems":)");
+    AppendUnsigned(out, field.min_items);
+    out.Append(R"(,"description":)");
+    AppendJsonString(out, field.description);
+    out.Append(R"(,"items":{"type":"string"}})");
   } else if constexpr (IsWireStructArrayField<Field>::value) {
     out.Append(R"({"type":"array","minItems":)");
     AppendUnsigned(out, field.min_items);
@@ -599,7 +672,8 @@ consteval bool FieldWellFormed() {
     return false;
   }
   using Field = WireField<W, I>;
-  if constexpr (IsWireStructArrayField<Field>::value) {
+  if constexpr (IsWireStructArrayField<Field>::value ||
+                IsWireStringArrayField<Field>::value) {
     return field.min_items > 0;
   } else {
     return true;
@@ -642,6 +716,8 @@ static_assert(FieldTableLockedToStruct<ManageProcessWire>());
 static_assert(FieldTableLockedToStruct<ApplyPatchWire>());
 static_assert(FieldTableLockedToStruct<RepoOutlineWire>());
 static_assert(FieldTableLockedToStruct<ReadSymbolWire>());
+static_assert(FieldTableLockedToStruct<DelegateAgentWire>());
+static_assert(FieldTableLockedToStruct<WaitAgentsWire>());
 
 template <typename W>
 constexpr std::size_t SchemaLength() {
@@ -713,19 +789,29 @@ constexpr const auto& kReadSymbolSchemaText =
     SchemaTextFor<ReadSymbolWire>::kValue;
 constexpr std::string_view kReadSymbolSchema{kReadSymbolSchemaText.chars.data(),
                                              kReadSymbolSchemaText.length};
+constexpr const auto& kDelegateAgentSchemaText =
+    SchemaTextFor<DelegateAgentWire>::kValue;
+constexpr std::string_view kDelegateAgentSchema{
+    kDelegateAgentSchemaText.chars.data(), kDelegateAgentSchemaText.length};
+constexpr const auto& kWaitAgentsSchemaText =
+    SchemaTextFor<WaitAgentsWire>::kValue;
+constexpr std::string_view kWaitAgentsSchema{kWaitAgentsSchemaText.chars.data(),
+                                             kWaitAgentsSchemaText.length};
 
 constexpr std::string_view kDefaultActiveTools[] = {
     "read",         "bash",           "edit",
     "write",        "grep",           "find",
     "ls",           "session_search", "exec_command",
     "write_stdin",  "manage_process", "apply_patch",
-    "repo_outline", "read_symbol"};
+    "repo_outline", "read_symbol",    "delegate_agent",
+    "wait_agents"};
 constexpr std::string_view kBuiltinToolNames[] = {
     "read",         "bash",           "edit",
     "write",        "grep",           "find",
     "ls",           "session_search", "exec_command",
     "write_stdin",  "manage_process", "apply_patch",
-    "repo_outline", "read_symbol"};
+    "repo_outline", "read_symbol",    "delegate_agent",
+    "wait_agents"};
 
 constexpr ToolSpec kToolSpecs[] = {
     ToolSpec{
@@ -876,6 +962,28 @@ constexpr ToolSpec kToolSpecs[] = {
             "Read the exact numbered source lines of a named class, struct, "
             "function, or method definition without loading the whole file.",
         .parameters_schema = kReadSymbolSchema,
+    },
+    ToolSpec{
+        .name = "delegate_agent",
+        .kind = ToolKind::kDelegateAgent,
+        .read_only = false,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Spawn a child subagent session ('explore' read-only researcher, "
+            "'worker' isolated git-worktree implementer, or 'reviewer' "
+            "clean-context verifier). Set mode='async' to run concurrently and "
+            "collect via wait_agents.",
+        .parameters_schema = kDelegateAgentSchema,
+    },
+    ToolSpec{
+        .name = "wait_agents",
+        .kind = ToolKind::kWaitAgents,
+        .read_only = false,
+        .exposure = ToolExposure::kDirect,
+        .description =
+            "Await completion of one or more async child subagents started via "
+            "delegate_agent(mode='async') and return their results in order.",
+        .parameters_schema = kWaitAgentsSchema,
     },
     ToolSpec{
         .name = "tool_search",
@@ -1330,6 +1438,113 @@ pike::Result<ReadSymbolArgs> ValidateReadSymbol(const ToolCallRequest& call) {
   };
 }
 
+pike::Result<SubagentDelegateRequest> ValidateDelegateAgent(
+    const ToolCallRequest& call) {
+  PIKE_ASSIGN_OR_RETURN(auto wire, (ParseArguments<DelegateAgentWire>(
+                                       call.name, call.arguments)));
+  if (!wire.role.has_value()) {
+    return std::unexpected(MissingRequired(call.name, "role"));
+  }
+  if (!wire.task.has_value()) {
+    return std::unexpected(MissingRequired(call.name, "task"));
+  }
+  SubagentRole role = SubagentRole::kExplore;
+  if (*wire.role == "explore") {
+    role = SubagentRole::kExplore;
+  } else if (*wire.role == "worker") {
+    role = SubagentRole::kWorker;
+  } else if (*wire.role == "reviewer") {
+    role = SubagentRole::kReviewer;
+  } else {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "delegate_agent: role must be 'explore', 'worker', or 'reviewer'");
+  }
+  if (wire.task->empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "delegate_agent: task must be a non-empty string");
+  }
+  SubagentRunMode mode = SubagentRunMode::kWait;
+  if (wire.mode.has_value() && !wire.mode->empty()) {
+    if (*wire.mode == "wait") {
+      mode = SubagentRunMode::kWait;
+    } else if (*wire.mode == "async") {
+      mode = SubagentRunMode::kAsync;
+    } else {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "delegate_agent: mode must be 'wait' or 'async'");
+    }
+  }
+  if (wire.model.has_value() && wire.model->empty()) {
+    wire.model.reset();
+  }
+  return SubagentDelegateRequest{
+      .role = role,
+      .task = std::move(*wire.task),
+      .model = std::move(wire.model),
+      .mode = mode,
+  };
+}
+
+pike::Result<WaitAgentsArgs> ValidateWaitAgents(const ToolCallRequest& call) {
+  PIKE_ASSIGN_OR_RETURN(
+      auto wire, (ParseArguments<WaitAgentsWire>(call.name, call.arguments)));
+  if (!wire.agent_ids.has_value()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "wait_agents: missing required array field 'agent_ids'");
+  }
+  if (wire.agent_ids->empty()) {
+    return pike::Fail(
+        pike::ErrorCode::kToolValidationFailed,
+        "wait_agents: agent_ids must contain at least one agent id");
+  }
+  for (const std::string& id : *wire.agent_ids) {
+    if (id.empty()) {
+      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                        "wait_agents: agent_ids entries must be non-empty");
+    }
+  }
+  return WaitAgentsArgs{.agent_ids = std::move(*wire.agent_ids)};
+}
+
+SubagentResultJsonWire ToSubagentJsonWire(const SubagentRunResult& res) {
+  return SubagentResultJsonWire{
+      .agent_id = res.agent_id,
+      .role = std::string{SubagentRoleName(res.role)},
+      .status = res.status,
+      .success = res.success,
+      .summary = res.summary,
+      .worktree_path = res.worktree_path.empty()
+                           ? std::nullopt
+                           : std::optional<std::string>{res.worktree_path},
+      .git_status = res.git_status.empty()
+                        ? std::nullopt
+                        : std::optional<std::string>{res.git_status},
+      .git_diff_stat = res.git_diff_stat.empty()
+                           ? std::nullopt
+                           : std::optional<std::string>{res.git_diff_stat},
+  };
+}
+
+std::string FormatSingleSubagentText(const SubagentRunResult& res) {
+  std::string out = "agent_id: " + res.agent_id +
+                    "\nrole: " + std::string{SubagentRoleName(res.role)} +
+                    "\nstatus: " + res.status;
+  if (!res.worktree_path.empty()) {
+    out += "\nworktree_path: " + res.worktree_path;
+  }
+  if (!res.git_status.empty()) {
+    out += "\ngit_status:\n" + res.git_status;
+  }
+  if (!res.git_diff_stat.empty()) {
+    out += "\ngit_diff_stat:\n" + res.git_diff_stat;
+  }
+  if (!res.summary.empty()) {
+    out += "\nsummary:\n" + res.summary;
+  }
+  return out;
+}
+
 }  // namespace
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept { return kToolSpecs; }
@@ -1416,6 +1631,56 @@ ToolOutcome FailOutcome(const ToolCallRequest& request, pike::Error error,
                      .error = std::move(error)};
 }
 
+ToolOutcome FormatSubagentDelegateOutcome(const ToolCallRequest& request,
+                                          const SubagentRunResult& result) {
+  if (result.status == "running") {
+    const SubagentAsyncStartedJsonWire wire{
+        .agent_id = result.agent_id,
+        .role = std::string{SubagentRoleName(result.role)},
+        .status = "running",
+    };
+    std::string json = glz::write_json(wire).value_or("{}");
+    ToolOutcome ok = OkOutcome(request, json);
+    ok.structured_json = std::move(json);
+    return ok;
+  }
+  const SubagentResultJsonWire wire = ToSubagentJsonWire(result);
+  std::string json = glz::write_json(wire).value_or("{}");
+  std::string text = FormatSingleSubagentText(result);
+  if (!result.success) {
+    ToolOutcome fail =
+        FailOutcome(request,
+                    pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                                    result.summary.empty() ? "subagent failed"
+                                                           : result.summary),
+                    std::move(text));
+    fail.structured_json = std::move(json);
+    return fail;
+  }
+  ToolOutcome ok = OkOutcome(request, std::move(text));
+  ok.structured_json = std::move(json);
+  return ok;
+}
+
+ToolOutcome FormatSubagentWaitOutcome(
+    const ToolCallRequest& request,
+    std::span<const SubagentRunResult> results) {
+  SubagentWaitJsonWire wire{};
+  wire.results.reserve(results.size());
+  std::string text;
+  for (std::size_t i = 0; i < results.size(); ++i) {
+    wire.results.push_back(ToSubagentJsonWire(results[i]));
+    if (i > 0) {
+      text += "\n---\n";
+    }
+    text += FormatSingleSubagentText(results[i]);
+  }
+  std::string json = glz::write_json(wire).value_or("{}");
+  ToolOutcome ok = OkOutcome(request, std::move(text));
+  ok.structured_json = std::move(json);
+  return ok;
+}
+
 pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     ToolKind kind, const ToolCallRequest& call) {
   switch (kind) {
@@ -1479,6 +1744,15 @@ pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     }
     case ToolKind::kReadSymbol: {
       PIKE_ASSIGN_OR_RETURN(ReadSymbolArgs args, ValidateReadSymbol(call));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kDelegateAgent: {
+      PIKE_ASSIGN_OR_RETURN(SubagentDelegateRequest args,
+                            ValidateDelegateAgent(call));
+      return ValidatedArgs{std::move(args)};
+    }
+    case ToolKind::kWaitAgents: {
+      PIKE_ASSIGN_OR_RETURN(WaitAgentsArgs args, ValidateWaitAgents(call));
       return ValidatedArgs{std::move(args)};
     }
   }

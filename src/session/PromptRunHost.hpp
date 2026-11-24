@@ -49,6 +49,8 @@ class PromptRunHost {
   [[nodiscard]] virtual pike::tools::ToolBatchContext BeginToolBatch() = 0;
   [[nodiscard]] virtual std::vector<pike::ai::ToolSchema>
   TakePendingToolsAdded() = 0;
+  [[nodiscard]] virtual std::vector<SubagentExecutionRecord>
+  TakePendingSubagentRecords() = 0;
 
   [[nodiscard]] virtual PolicyVerdict EvaluateToolPolicy(
       const pike::tools::ToolCallRequest& call) const = 0;

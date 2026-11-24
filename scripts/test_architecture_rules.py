@@ -262,7 +262,9 @@ expect_pass(
         '#include "pike/session/SessionCommand.hpp"\n'
         '#include "pike/session/ReadModel.hpp"\n'
         '#include "pike/session/SessionDirectory.hpp"\n'
-        '#include "pike/session/ConversationRecord.hpp"\n',
+        '#include "pike/session/ConversationRecord.hpp"\n'
+        '#include "pike/session/PolicyGate.hpp"\n'
+        '#include "pike/session/WorkspaceEngine.hpp"\n',
     ),
 )
 expect_fail(

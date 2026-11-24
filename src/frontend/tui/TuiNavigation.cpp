@@ -381,7 +381,7 @@ void TuiController::ShowFlash(std::string message) {
   CancelFlashTimer();
   renderer_.SetFlashMessage(std::move(message));
   const std::uint64_t generation = flash_generation_;
-  flash_timer_id_ = runtime_.Loop().ScheduleTimerAfter(
+  flash_timer_id_ = channel_.Loop().ScheduleTimerAfter(
       flash_duration_, [this, alive = alive_, generation]() {
         if (!*alive || generation != flash_generation_) {
           return;
@@ -397,7 +397,7 @@ void TuiController::ShowFlash(std::string message) {
 void TuiController::CancelFlashTimer() {
   ++flash_generation_;
   if (flash_timer_id_ != 0) {
-    (void)runtime_.Loop().CancelTimer(flash_timer_id_);
+    (void)channel_.Loop().CancelTimer(flash_timer_id_);
     flash_timer_id_ = 0;
   }
   renderer_.ClearFlashMessage();

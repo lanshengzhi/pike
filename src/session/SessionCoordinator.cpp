@@ -548,8 +548,8 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       config(std::move(cfg)),
       policy_gate(config.approval_mode, config.sandbox),
       broker(BuildInitialReadModel(history, adapter, pipeline, config,
-                                   &owned->store, resource_loader,
-                                   current_resources),
+                                   owned != nullptr ? owned->store : nullptr,
+                                   resource_loader, current_resources),
              config.subscription_capacity) {
   FinishConstruction();
 }
@@ -578,6 +578,14 @@ SessionCoordinator::Impl::TakePendingToolsAdded() {
   return added;
 }
 
+std::vector<SubagentExecutionRecord>
+SessionCoordinator::Impl::TakePendingSubagentRecords() {
+  std::vector<SubagentExecutionRecord> out =
+      std::move(pending_subagent_records);
+  pending_subagent_records.clear();
+  return out;
+}
+
 void SessionCoordinator::Impl::OnPromptRunFinished(
     const void* run_ptr, std::optional<pike::Error> error) {
   if (active_run.get() == run_ptr) {
@@ -587,6 +595,10 @@ void SessionCoordinator::Impl::OnPromptRunFinished(
     last_run_error = std::move(*error);
   } else {
     last_run_error.reset();
+  }
+  std::vector<SubagentExecutionRecord> remaining = TakePendingSubagentRecords();
+  for (const SubagentExecutionRecord& rec : remaining) {
+    (void)CommitRecord(rec);
   }
 }
 
@@ -640,15 +652,15 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
                                        const pike::tools::SessionSearchQuery& q)
                                        -> pike::Result<std::string> {
     Impl* self = gate_ref->owner;
-    if (self == nullptr || self->owned == nullptr) {
+    if (self == nullptr || self->owned == nullptr ||
+        self->owned->store == nullptr) {
       return std::string{"No persisted session store attached."};
     }
-    const std::string ws_filter = q.all_workspaces
-                                      ? std::string{}
-                                      : std::string{self->owned->store.cwd()};
+    const std::string ws_filter =
+        q.all_workspaces ? std::string{} : std::string{self->history.cwd()};
     PIKE_ASSIGN_OR_RETURN(
         std::vector<SessionSearchHit> hits,
-        self->owned->store.SearchSessions(q.query, ws_filter, q.limit));
+        self->owned->store->SearchSessions(q.query, ws_filter, q.limit));
     if (hits.empty()) {
       return std::string{"No matching session entries found."};
     }

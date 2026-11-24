@@ -16,6 +16,7 @@
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
+#include "pike/frontend/SessionChannel.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
@@ -54,6 +55,9 @@ ParseProjectTrustAction(std::string_view arg);
 // exclusively through SessionCommand + ReadModel and TerminalHost.
 class TuiController final : public OverlayHost {
  public:
+  TuiController(pike::frontend::SessionChannel& channel,
+                DifferentialRenderer& renderer, TerminalHost& host,
+                const TuiOptions& options);
   TuiController(pike::frontend::FrontendRuntime& runtime,
                 DifferentialRenderer& renderer, TerminalHost& host,
                 const TuiOptions& options);
@@ -82,6 +86,10 @@ class TuiController final : public OverlayHost {
 
   // Re-syncs terminal state and redraws after returning from SIGTSTP suspend.
   void HandleResumeAfterSuspend(int columns, int rows);
+
+  // Handles SIGTSTP / Ctrl+Z: suspends locally or detaches when attached to a
+  // remote daemon session.
+  void HandleSuspendSignal();
 
   // Handles EOF or fatal input error on input stream.
   void HandleEof(int exit_code = 0);
@@ -312,16 +320,25 @@ class TuiController final : public OverlayHost {
   void PopPendingImage();
   void ClearPendingImages() noexcept;
 
+  // ---- Subagent dock, interactive approval & remote detach
+  // (TuiRemoteAndApproval.cpp) ----------------------------------------------
+  bool TryHandlePendingApprovalKey(const InputEvent& event);
+  void SubmitApprovalDecision(pike::session::ApprovalDecision decision);
+  void DetachFromRemoteSession();
+  void AppendSubagentsAndApprovalDock(std::vector<std::string>& dock,
+                                      int width);
+
   enum class JumpMode : std::uint8_t {
     kNone = 0,
     kForward,
     kBackward,
   };
 
-  pike::frontend::FrontendRuntime& runtime_;
+  std::unique_ptr<pike::frontend::InProcessSessionChannel> owned_channel_{};
+  pike::frontend::SessionChannel& channel_;
   DifferentialRenderer& renderer_;
   TerminalHost& host_;
-  pike::session::ReadModelSubscription subscription_{};
+  pike::frontend::ChannelSubscription subscription_{};
   FileSearchLimits completion_limits_{};
   InputHistory history_{};
   OverlayController overlays_{};

@@ -141,6 +141,49 @@ struct BackgroundProcessCompletion {
   std::string output_tail{};
 };
 
+enum class SubagentRole : std::uint8_t {
+  kExplore = 0,
+  kWorker,
+  kReviewer,
+};
+
+[[nodiscard]] constexpr std::string_view SubagentRoleName(
+    SubagentRole role) noexcept {
+  switch (role) {
+    case SubagentRole::kExplore:
+      return "explore";
+    case SubagentRole::kWorker:
+      return "worker";
+    case SubagentRole::kReviewer:
+      return "reviewer";
+  }
+  return "explore";
+}
+
+enum class SubagentRunMode : std::uint8_t {
+  kWait = 0,
+  kAsync,
+};
+
+struct SubagentDelegateRequest {
+  SubagentRole role{SubagentRole::kExplore};
+  std::string task{};
+  std::optional<std::string> model{};
+  SubagentRunMode mode{SubagentRunMode::kWait};
+};
+
+struct SubagentRunResult {
+  std::string agent_id{};
+  SubagentRole role{SubagentRole::kExplore};
+  // "running" | "completed" | "aborted" | "error"
+  std::string status{"completed"};
+  bool success{true};
+  std::string summary{};
+  std::string worktree_path{};
+  std::string git_status{};
+  std::string git_diff_stat{};
+};
+
 class ToolPipeline {
  public:
   enum class ExecutionPhase : std::uint8_t { kStarted = 0, kFinished };
@@ -158,6 +201,14 @@ class ToolPipeline {
   using DiagnosticProvider = std::function<
       pike::Task<pike::Result<std::vector<pike::code_intel::LspDiagnostic>>>(
           const std::string& file_path, std::string_view content)>;
+  using SubagentDelegateCallback =
+      std::move_only_function<void(pike::Result<SubagentRunResult>)>;
+  using SubagentDelegateHandler = std::function<pike::AsyncOp(
+      const SubagentDelegateRequest&, SubagentDelegateCallback)>;
+  using SubagentWaitCallback = std::move_only_function<void(
+      pike::Result<std::vector<SubagentRunResult>>)>;
+  using SubagentWaitHandler = std::function<pike::AsyncOp(
+      const std::vector<std::string>& agent_ids, SubagentWaitCallback)>;
 
   struct Config {
     std::string workspace_root{};
@@ -176,6 +227,8 @@ class ToolPipeline {
     SessionSearchHandler session_search_handler{};
     BackgroundProcessObserver background_process_observer{};
     DiagnosticProvider diagnostic_provider{};
+    SubagentDelegateHandler subagent_delegate_handler{};
+    SubagentWaitHandler subagent_wait_handler{};
   };
 
   ToolPipeline(pike::EventLoop& loop, Config config);
@@ -223,6 +276,8 @@ class ToolPipeline {
   void SetSessionSearchHandler(SessionSearchHandler handler);
   void SetBackgroundProcessObserver(BackgroundProcessObserver observer);
   void SetDiagnosticProvider(DiagnosticProvider provider);
+  void SetSubagentHandlers(SubagentDelegateHandler delegate_handler,
+                           SubagentWaitHandler wait_handler);
   void AttachLspDiagnosticsBridge(
       std::shared_ptr<pike::code_intel::LspDiagnosticsBridge> bridge);
 

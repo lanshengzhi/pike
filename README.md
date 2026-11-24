@@ -2,7 +2,7 @@
 
 [![verification](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml/badge.svg)](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml)
 
-**pike** is a deterministic, zero-daemon, Linux-native C++23 coding-agent runtime ([ADR-0014](docs/adr/0014-zero-legacy-coding-engine-architecture.md)). It combines a single-threaded `epoll` reactor, zero-exception C++23 `Task<T>` coroutines, a controlled `eventfd`-backed `OffloadPool`, direct native multi-provider streaming (`anthropic`, `openai`, `gemini`, `openrouter`, and custom OpenAI-compatible endpoints), cache-monotonic context compilation, ACID SQLite WAL session persistence with FTS5 `session_search`, kernel-enforced `Landlock`/namespace sandboxing, persistent PTY sessions (`exec_command`, `write_stdin`, `manage_process`) with `>16 KiB` artifact spillover, suspendable `PolicyGate` approvals (`/approve`, `/reject`), Git shadow-index workspace checkpoints (`/undo`), embedded `tree-sitter` symbol navigation (`repo_outline`, `read_symbol`), atomic multi-file `apply_patch`, LSP stdio diagnostics, MCP (`stdio` & Streamable HTTP with `tool_search` deferred discovery), CLI/JSON/RPC modes, and a differential TUI.
+**pike** is a deterministic, zero-daemon-capable, Linux-native C++23 coding-agent runtime ([ADR-0014](docs/adr/0014-zero-legacy-coding-engine-architecture.md)). It combines a single-threaded `epoll` reactor, zero-exception C++23 `Task<T>` coroutines, a controlled `eventfd`-backed `OffloadPool`, direct native multi-provider streaming (`anthropic`, `openai`, `gemini`, `openrouter`, and custom OpenAI-compatible endpoints), a multi-session `WorkspaceEngine` with first-class `explore` / `worker` (isolated `git worktree`) / `reviewer` subagents (`delegate_agent`, `wait_agents`), cache-monotonic context compilation, ACID SQLite WAL session persistence with FTS5 `session_search`, kernel-enforced `Landlock`/namespace sandboxing, persistent PTY sessions (`exec_command`, `write_stdin`, `manage_process`) with `>16 KiB` artifact spillover, suspendable `PolicyGate` approvals (`[y]/[a]/[n]`, `/approve`, `/reject`), Git shadow-index workspace checkpoints (`/undo`), embedded `tree-sitter` symbol navigation (`repo_outline`, `read_symbol`), atomic multi-file `apply_patch`, LSP stdio diagnostics, MCP (`stdio` & Streamable HTTP with `tool_search` deferred discovery), a native ACP JSON-RPC 2.0 server (`pike acp`), an optional local `AF_UNIX` multi-client daemon (`pike daemon` / `--connect`), and a thin-channel differential TUI.
 
 ## Requirements
 
@@ -18,11 +18,18 @@ cmake --preset dev
 cmake --build build/dev
 
 # Offline sanity check (no network required)
-PIKE_PROVIDER=mock ./build/dev/pike -p "hello"
+PIKE_PROVIDER=mock ./build/dev/pike exec "hello"
+PIKE_PROVIDER=mock ./build/dev/pike exec --json "hello"
 
-# Built-in multi-provider catalog & direct streaming (resolves ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY lazily)
-./build/dev/pike --list-models
+# Session management & built-in multi-provider catalog (resolves ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY lazily)
+./build/dev/pike models
+./build/dev/pike session list --all
 ./build/dev/pike --model anthropic/claude-sonnet-4-5
+
+# Standard ACP JSON-RPC 2.0 server (stdio) or local AF_UNIX workspace daemon
+./build/dev/pike acp
+./build/dev/pike daemon --idle-timeout-ms 300000
+./build/dev/pike --connect
 ```
 
 Other presets in [CMakePresets.json](CMakePresets.json): `release`, `clang`, `sanitize`. To install the built binary:

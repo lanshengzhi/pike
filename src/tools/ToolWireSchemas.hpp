@@ -32,6 +32,8 @@ enum class ToolKind : std::uint8_t {
   kApplyPatch,
   kRepoOutline,
   kReadSymbol,
+  kDelegateAgent,
+  kWaitAgents,
 };
 
 struct ToolSpec {
@@ -121,11 +123,16 @@ struct ReadSymbolArgs {
   std::string symbol{};
 };
 
+struct WaitAgentsArgs {
+  std::vector<std::string> agent_ids{};
+};
+
 using ValidatedArgs =
     std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, GrepParams,
                  FindParams, LsParams, SessionSearchArgs, ToolSearchArgs,
                  ExecCommandArgs, WriteStdinArgs, ManageProcessArgs,
-                 ApplyPatchArgs, RepoOutlineArgs, ReadSymbolArgs>;
+                 ApplyPatchArgs, RepoOutlineArgs, ReadSymbolArgs,
+                 SubagentDelegateRequest, WaitAgentsArgs>;
 
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
 [[nodiscard]] std::span<const std::string_view>
@@ -141,6 +148,11 @@ void AppendJsonEscaped(std::string& out, std::string_view text);
 [[nodiscard]] ToolOutcome FailOutcome(const ToolCallRequest& request,
                                       pike::Error error,
                                       std::string detail = {});
+
+[[nodiscard]] ToolOutcome FormatSubagentDelegateOutcome(
+    const ToolCallRequest& request, const SubagentRunResult& result);
+[[nodiscard]] ToolOutcome FormatSubagentWaitOutcome(
+    const ToolCallRequest& request, std::span<const SubagentRunResult> results);
 
 [[nodiscard]] pike::Result<ValidatedArgs> ValidateBuiltinArguments(
     ToolKind kind, const ToolCallRequest& call);

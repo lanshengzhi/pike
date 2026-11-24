@@ -245,6 +245,22 @@ struct ToolPipeline::Impl::BatchState
         }
         continue;
       }
+      if (call.spec->kind == detail::ToolKind::kDelegateAgent) {
+        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+              return impl->StartDelegateAgentCall(call, std::move(done_cb));
+            })) {
+          return;
+        }
+        continue;
+      }
+      if (call.spec->kind == detail::ToolKind::kWaitAgents) {
+        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+              return impl->StartWaitAgentsCall(call, std::move(done_cb));
+            })) {
+          return;
+        }
+        continue;
+      }
       if ((call.spec->kind == detail::ToolKind::kWrite ||
            call.spec->kind == detail::ToolKind::kEdit ||
            call.spec->kind == detail::ToolKind::kApplyPatch) &&
@@ -659,6 +675,8 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
     case detail::ToolKind::kWriteStdin:
     case detail::ToolKind::kManageProcess:
     case detail::ToolKind::kApplyPatch:
+    case detail::ToolKind::kDelegateAgent:
+    case detail::ToolKind::kWaitAgents:
       return pike::Ok();
   }
   return pike::Ok();
@@ -787,6 +805,8 @@ ToolOutcome ToolPipeline::Impl::ExecuteLocalSync(
     case detail::ToolKind::kWriteStdin:
     case detail::ToolKind::kGrep:
     case detail::ToolKind::kFind:
+    case detail::ToolKind::kDelegateAgent:
+    case detail::ToolKind::kWaitAgents:
       return detail::FailOutcome(
           call.request,
           pike::MakeError(pike::ErrorCode::kInternal,
@@ -1185,6 +1205,103 @@ pike::AsyncOp ToolPipeline::Impl::StartMutatingFileCall(
                                });
 }
 
+pike::AsyncOp ToolPipeline::Impl::StartDelegateAgentCall(
+    const detail::ValidatedCall& call, SingleToolCallback on_complete) {
+  Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+  if (!config.subagent_delegate_handler) {
+    Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+    if (on_complete) {
+      on_complete(detail::FailOutcome(
+          call.request,
+          pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                          "delegate_agent requires WorkspaceEngine runtime"),
+          "Subagent orchestration is not configured for this session."));
+    }
+    return {};
+  }
+  auto state = std::make_shared<AsyncToolCallState>(AsyncToolCallState{
+      .on_complete = std::move(on_complete),
+      .request = call.request,
+  });
+  const std::shared_ptr<bool> is_alive = alive;
+  pike::AsyncOp op = config.subagent_delegate_handler(
+      std::get<SubagentDelegateRequest>(call.args),
+      [this, is_alive, state](pike::Result<SubagentRunResult> res) {
+        if (state->done || !*is_alive) {
+          return;
+        }
+        state->done = true;
+        ToolOutcome outcome =
+            res.has_value()
+                ? detail::FormatSubagentDelegateOutcome(state->request, *res)
+                : detail::FailOutcome(
+                      state->request,
+                      res.error().code == pike::ErrorCode::kCancelled
+                          ? pike::MakeError(pike::ErrorCode::kCancelled,
+                                            "Operation aborted")
+                          : res.error(),
+                      res.error().message);
+        Notify(state->request, ToolPipeline::ExecutionPhase::kFinished);
+        if (auto cb = std::move(state->on_complete)) {
+          cb(std::move(outcome));
+        }
+      });
+  if (state->done) {
+    return {};
+  }
+  return MakeCancellableToolOp(*this, is_alive, state, op.op,
+                               std::move(op.cancel));
+}
+
+pike::AsyncOp ToolPipeline::Impl::StartWaitAgentsCall(
+    const detail::ValidatedCall& call, SingleToolCallback on_complete) {
+  Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+  if (!config.subagent_wait_handler) {
+    Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+    if (on_complete) {
+      on_complete(detail::FailOutcome(
+          call.request,
+          pike::MakeError(pike::ErrorCode::kToolExecutionFailed,
+                          "wait_agents requires WorkspaceEngine runtime"),
+          "Subagent orchestration is not configured for this session."));
+    }
+    return {};
+  }
+  auto state = std::make_shared<AsyncToolCallState>(AsyncToolCallState{
+      .on_complete = std::move(on_complete),
+      .request = call.request,
+  });
+  const std::shared_ptr<bool> is_alive = alive;
+  pike::AsyncOp op = config.subagent_wait_handler(
+      std::get<detail::WaitAgentsArgs>(call.args).agent_ids,
+      [this, is_alive,
+       state](pike::Result<std::vector<SubagentRunResult>> res) {
+        if (state->done || !*is_alive) {
+          return;
+        }
+        state->done = true;
+        ToolOutcome outcome =
+            res.has_value()
+                ? detail::FormatSubagentWaitOutcome(state->request, *res)
+                : detail::FailOutcome(
+                      state->request,
+                      res.error().code == pike::ErrorCode::kCancelled
+                          ? pike::MakeError(pike::ErrorCode::kCancelled,
+                                            "Operation aborted")
+                          : res.error(),
+                      res.error().message);
+        Notify(state->request, ToolPipeline::ExecutionPhase::kFinished);
+        if (auto cb = std::move(state->on_complete)) {
+          cb(std::move(outcome));
+        }
+      });
+  if (state->done) {
+    return {};
+  }
+  return MakeCancellableToolOp(*this, is_alive, state, op.op,
+                               std::move(op.cancel));
+}
+
 pike::AsyncOp ToolPipeline::Impl::StartSearchCall(
     const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
     SingleToolCallback on_complete) {
@@ -1260,6 +1377,12 @@ void ToolPipeline::SetBackgroundProcessObserver(
 
 void ToolPipeline::SetDiagnosticProvider(DiagnosticProvider provider) {
   impl_->config.diagnostic_provider = std::move(provider);
+}
+
+void ToolPipeline::SetSubagentHandlers(SubagentDelegateHandler delegate_handler,
+                                       SubagentWaitHandler wait_handler) {
+  impl_->config.subagent_delegate_handler = std::move(delegate_handler);
+  impl_->config.subagent_wait_handler = std::move(wait_handler);
 }
 
 void ToolPipeline::AttachLspDiagnosticsBridge(

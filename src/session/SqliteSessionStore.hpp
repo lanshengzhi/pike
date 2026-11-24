@@ -23,6 +23,8 @@ struct SessionHeader {
   std::string timestamp{};
   std::string cwd{};
   std::string parent_session{};
+  std::string agent_role{"root"};
+  std::string worktree_path{};
   std::string name{};
   bool operator==(const SessionHeader&) const = default;
 };
@@ -40,17 +42,6 @@ struct SessionSnapshot {
   SessionHeader header{};
   SessionSummary summary{};
   std::vector<StoredRecord> records{};
-};
-
-struct SessionSearchHit {
-  std::string session_id{};
-  std::string record_id{};
-  std::string title{};
-  std::string workspace_root{};
-  std::string kind{};
-  std::string snippet{};
-  std::int64_t created_at_ms{0};
-  double score{0.0};
 };
 
 namespace detail {
@@ -98,12 +89,25 @@ class SqliteSessionStore {
   [[nodiscard]] std::string_view cwd() const noexcept;
   [[nodiscard]] std::string LocatorFor(std::string_view session_id) const;
 
+  // Ensures a session row exists in `sessions` before any record is appended
+  // (used by subagent orchestration so parent/role/worktree metadata is
+  // immediately queryable while the child is streaming).
+  [[nodiscard]] Status EnsureSessionRow(
+      std::string_view session_id, std::string_view explicit_name = {},
+      std::string_view parent_session = {},
+      std::string_view workspace_override = {},
+      std::string_view agent_role = "root",
+      std::string_view worktree_path = {});
+
   // Commits a new session row and its initial record in a single transaction.
   [[nodiscard]] Result<std::string> CreateSessionWithRecord(
       std::string_view session_id, std::string_view explicit_name,
       const ConversationRecord& record, std::string_view parent_session = {},
       std::string_view record_id_override = {},
-      std::string_view timestamp_iso = {});
+      std::string_view timestamp_iso = {},
+      std::string_view workspace_override = {},
+      std::string_view agent_role = "root",
+      std::string_view worktree_path = {});
 
   // Appends a record to an existing session, updating `active_cursor_id`,
   // `updated_at_ms`, `title`/`name`, and `records_fts`.
