@@ -114,9 +114,9 @@ TEST_CASE(
                                      .api_key = "",
                                      .require_api_key = true}};
   pike::Status missing_st = pike::Ok();
-  auto missing_op = pike::StartTask(loop, [&]() -> pike::Task<void> {
-    missing_st = co_await auth_required.Stream(req, {});
-  }());
+  auto missing_op = pike::StartTask(
+      loop, auth_required.Stream(req, {}),
+      [&missing_st](pike::Status res) { missing_st = std::move(res); });
   REQUIRE(loop.RunUntil(missing_op.op,
                         pike::EventLoop::Now() + std::chrono::seconds{2})
               .has_value());
@@ -133,12 +133,16 @@ TEST_CASE(
   std::string text;
   std::optional<TokenUsage> usage;
   pike::Status ok_st = pike::Ok();
-  auto ok_op = pike::StartTask(loop, [&]() -> pike::Task<void> {
-    ok_st = co_await local_adapter.Stream(req, [&](const StreamEvent& ev) {
-      if (const auto* td = std::get_if<TextDelta>(&ev)) text += td->text;
-      if (const auto* tu = std::get_if<TokenUsage>(&ev)) usage = *tu;
-    });
-  }());
+  auto ok_op = pike::StartTask(
+      loop,
+      local_adapter.Stream(req,
+                           [&](const StreamEvent& ev) {
+                             if (const auto* td = std::get_if<TextDelta>(&ev))
+                               text += td->text;
+                             if (const auto* tu = std::get_if<TokenUsage>(&ev))
+                               usage = *tu;
+                           }),
+      [&ok_st](pike::Status res) { ok_st = std::move(res); });
   REQUIRE(
       loop.RunUntil(ok_op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
           .has_value());

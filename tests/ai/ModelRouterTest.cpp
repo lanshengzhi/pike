@@ -164,11 +164,14 @@ TEST_CASE(
     req.messages = {
         ModelMessage{.role = MessageRole::kUser, .content = "ping"}};
     pike::Status st = pike::Ok();
-    auto op = pike::StartTask(loop, [&]() -> pike::Task<void> {
-      st = co_await router.Stream(req, [&](const StreamEvent& ev) {
-        if (const auto* td = std::get_if<TextDelta>(&ev)) out_text += td->text;
-      });
-    }());
+    auto op = pike::StartTask(
+        loop,
+        router.Stream(req,
+                      [&out_text](const StreamEvent& ev) {
+                        if (const auto* td = std::get_if<TextDelta>(&ev))
+                          out_text += td->text;
+                      }),
+        [&st](pike::Status res) { st = std::move(res); });
     REQUIRE(
         loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
             .has_value());

@@ -332,14 +332,16 @@ pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
   ctx->finalize = std::move(on_eof);
   ctx->on_complete = std::move(on_complete);
 
-  ctx->parser = std::make_unique<SseParser>([ctx](const SseParser::Event& ev) {
-    if (ctx->decode_error.has_value()) {
-      return;
-    }
-    if (const pike::Status st = ctx->feed_event(ev); !st.has_value()) {
-      ctx->decode_error = st.error();
-    }
-  });
+  StreamContext* raw_ctx = ctx.get();
+  ctx->parser =
+      std::make_unique<SseParser>([raw_ctx](const SseParser::Event& ev) {
+        if (raw_ctx->decode_error.has_value()) {
+          return;
+        }
+        if (const pike::Status st = raw_ctx->feed_event(ev); !st.has_value()) {
+          raw_ctx->decode_error = st.error();
+        }
+      });
 
   // Ensure the caller's EventCallback tracks emitted_any.
   (void)on_event;
@@ -376,6 +378,9 @@ pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
                 }
                 auto finish = [ctx](pike::Status st) {
                   auto cb = std::move(ctx->on_complete);
+                  ctx->parser.reset();
+                  ctx->feed_event = {};
+                  ctx->finalize = {};
                   cb(std::move(st));
                 };
 

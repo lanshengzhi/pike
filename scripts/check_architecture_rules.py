@@ -469,6 +469,14 @@ MAX_IMPL_FILE_LINES = 2000
 FORBIDDEN_C_ASSERT_HEADERS = frozenset({'cassert', 'assert.h'})
 FORBIDDEN_C_ASSERT_RE = re.compile(r'(?<![.\w>])assert\s*\(')
 
+# C++ Core Guidelines CP.51: capturing lambda coroutines store only a pointer to
+# the lambda closure object, causing stack-use-after-scope if a temporary lambda
+# suspends. Pass state as explicit coroutine parameters on a `[]` lambda or
+# dedicated coroutine function instead.
+FORBIDDEN_CAPTURING_CORO_LAMBDA_RE = re.compile(
+    r'\[\s*[^\s\]]+[^\]]*\]\s*(?:\([^)]*\))?\s*(?:mutable\s+)?(?:noexcept\s+)?->\s*(?:pike\s*::\s*)?Task\b'
+)
+
 _TEST_CASE_RE = re.compile(
     r'\bTEST_CASE\s*\(((?:\s*"(?:\\.|[^"\\])*")+)\s*\)'
 )
@@ -622,6 +630,20 @@ def check_no_c_assert(rel_path, source, *, _includes=None, _code_only=None):
     return errors
 
 
+def check_no_capturing_coroutine_lambdas(rel_path, source, *, _code_only=None):
+    """Ban capturing lambda coroutines (C++ Core Guidelines CP.51)."""
+    errors = []
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
+    for m in FORBIDDEN_CAPTURING_CORO_LAMBDA_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden capturing lambda coroutine (C++ Core Guidelines CP.51: '
+            f'capturing lambda closures dangle across suspension; use a captureless [] lambda with '
+            f'explicit parameters or pass Task directly to StartTask)'
+        )
+    return errors
+
+
 def check_duplicate_test_cases(test_sources):
     """Detect duplicate doctest TEST_CASE names across tests/**/*.cpp."""
     errors = []
@@ -659,6 +681,7 @@ def check_source_file(rel_path, source):
     errors.extend(check_no_blocking_wait_calls(rel_path, source, _code_only=code_only))
     errors.extend(check_no_throwing_stdlib(rel_path, source, _includes=includes, _code_only=code_only))
     errors.extend(check_no_c_assert(rel_path, source, _includes=includes, _code_only=code_only))
+    errors.extend(check_no_capturing_coroutine_lambdas(rel_path, source, _code_only=code_only))
     errors.extend(check_no_bare_nolint(rel_path, source))
     errors.extend(check_source_layering(rel_path, source, _includes=includes))
     errors.extend(check_no_run_until(rel_path, source, _code_only=code_only))
@@ -736,7 +759,9 @@ def main():
     for test_path in test_paths:
         rel_test = test_path.relative_to(ROOT).as_posix()
         try:
-            test_sources.append((rel_test, test_path.read_text(encoding='utf-8')))
+            test_text = test_path.read_text(encoding='utf-8')
+            test_sources.append((rel_test, test_text))
+            errors.extend(check_no_capturing_coroutine_lambdas(rel_test, test_text))
         except (OSError, UnicodeError) as exc:
             errors.append(f'{rel_test}: {exc}')
     errors.extend(check_duplicate_test_cases(test_sources))

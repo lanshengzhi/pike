@@ -195,19 +195,25 @@ TEST_CASE(
     std::optional<FinishReason> finish;
 
     pike::Status st = pike::Ok();
-    auto op = pike::StartTask(loop, [&]() -> pike::Task<void> {
-      st = co_await adapter.Stream(req, [&](const StreamEvent& ev) {
-        if (const auto* td = std::get_if<TextDelta>(&ev)) text += td->text;
-        if (const auto* rd = std::get_if<ReasoningDelta>(&ev))
-          reasoning += rd->text;
-        if (const auto* ts = std::get_if<ThinkingSignature>(&ev))
-          sig += ts->signature;
-        if (const auto* tc = std::get_if<ToolCall>(&ev)) calls.push_back(*tc);
-        if (const auto* tu = std::get_if<TokenUsage>(&ev)) usage = *tu;
-        if (const auto* sf = std::get_if<StreamFinished>(&ev))
-          finish = sf->reason;
-      });
-    }());
+    auto op = pike::StartTask(
+        loop,
+        adapter.Stream(req,
+                       [&](const StreamEvent& ev) {
+                         if (const auto* td = std::get_if<TextDelta>(&ev))
+                           text += td->text;
+                         if (const auto* rd = std::get_if<ReasoningDelta>(&ev))
+                           reasoning += rd->text;
+                         if (const auto* ts =
+                                 std::get_if<ThinkingSignature>(&ev))
+                           sig += ts->signature;
+                         if (const auto* tc = std::get_if<ToolCall>(&ev))
+                           calls.push_back(*tc);
+                         if (const auto* tu = std::get_if<TokenUsage>(&ev))
+                           usage = *tu;
+                         if (const auto* sf = std::get_if<StreamFinished>(&ev))
+                           finish = sf->reason;
+                       }),
+        [&st](pike::Status res) { st = std::move(res); });
     REQUIRE(
         loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
             .has_value());
@@ -242,9 +248,8 @@ TEST_CASE(
              "\"message\":\"Input exceeds context window\"}}}\n\n"},
     };
     pike::Status st = pike::Ok();
-    auto op = pike::StartTask(loop, [&]() -> pike::Task<void> {
-      st = co_await adapter.Stream(req, {});
-    }());
+    auto op = pike::StartTask(loop, adapter.Stream(req, {}),
+                              [&st](pike::Status res) { st = std::move(res); });
     REQUIRE(
         loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
             .has_value());
@@ -258,9 +263,9 @@ TEST_CASE(
         .chunks =
             {R"({"error":{"code":"rate_limit_exceeded","message":"wait"}})"},
     };
-    auto op2 = pike::StartTask(loop, [&]() -> pike::Task<void> {
-      st = co_await adapter.Stream(req, {});
-    }());
+    auto op2 =
+        pike::StartTask(loop, adapter.Stream(req, {}),
+                        [&st](pike::Status res) { st = std::move(res); });
     REQUIRE(
         loop.RunUntil(op2.op, pike::EventLoop::Now() + std::chrono::seconds{5})
             .has_value());

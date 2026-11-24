@@ -626,6 +626,23 @@ expect_fail(
     "forbidden bare assert() call",
 )
 
+# CP.51: no capturing lambda coroutines
+expect_pass(
+    "allows captureless [] lambda coroutine with explicit parameters",
+    rules.check_no_capturing_coroutine_lambdas(
+        "src/session/PromptRun.cpp",
+        'auto fn = [](int x) -> pike::Task<int> { co_return x + 1; };\n',
+    ),
+)
+expect_fail(
+    "rejects capturing [&] lambda coroutine",
+    rules.check_no_capturing_coroutine_lambdas(
+        "tests/ai/AnthropicAdapterTest.cpp",
+        'auto op = pike::StartTask(loop, [&]() -> pike::Task<void> { co_return; }());\n',
+    ),
+    "CP.51",
+)
+
 if failed:
     sys.exit(1)
 print("PASS: architecture rules tests")

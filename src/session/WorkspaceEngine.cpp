@@ -592,10 +592,13 @@ struct WorkspaceEngine::Impl {
           });
     }
 
-    track->driver_op = pike::StartTask(
+    pike::AsyncOp driver_op = pike::StartTask(
         loop,
         RunSubagentCoroutine(caller_sid, caller.workspace_root, child_depth,
                              req, track, call_done, outer_op));
+    if (!track->finished) {
+      track->driver_op = std::move(driver_op);
+    }
 
     if (track->finished ||
         (req.mode == pike::tools::SubagentRunMode::kAsync && !*call_done)) {

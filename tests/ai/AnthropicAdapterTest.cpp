@@ -270,19 +270,25 @@ TEST_CASE(
     std::optional<FinishReason> finish;
 
     pike::Status st = pike::Ok();
-    auto op = pike::StartTask(loop, [&]() -> pike::Task<void> {
-      st = co_await adapter.Stream(req, [&](const StreamEvent& ev) {
-        if (const auto* td = std::get_if<TextDelta>(&ev)) text += td->text;
-        if (const auto* rd = std::get_if<ReasoningDelta>(&ev))
-          reasoning += rd->text;
-        if (const auto* ts = std::get_if<ThinkingSignature>(&ev))
-          sig += ts->signature;
-        if (const auto* tc = std::get_if<ToolCall>(&ev)) calls.push_back(*tc);
-        if (const auto* tu = std::get_if<TokenUsage>(&ev)) usage = *tu;
-        if (const auto* sf = std::get_if<StreamFinished>(&ev))
-          finish = sf->reason;
-      });
-    }());
+    auto op = pike::StartTask(
+        loop,
+        adapter.Stream(req,
+                       [&](const StreamEvent& ev) {
+                         if (const auto* td = std::get_if<TextDelta>(&ev))
+                           text += td->text;
+                         if (const auto* rd = std::get_if<ReasoningDelta>(&ev))
+                           reasoning += rd->text;
+                         if (const auto* ts =
+                                 std::get_if<ThinkingSignature>(&ev))
+                           sig += ts->signature;
+                         if (const auto* tc = std::get_if<ToolCall>(&ev))
+                           calls.push_back(*tc);
+                         if (const auto* tu = std::get_if<TokenUsage>(&ev))
+                           usage = *tu;
+                         if (const auto* sf = std::get_if<StreamFinished>(&ev))
+                           finish = sf->reason;
+                       }),
+        [&st](pike::Status res) { st = std::move(res); });
     REQUIRE(
         loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
             .has_value());
@@ -319,9 +325,8 @@ TEST_CASE(
             {R"({"type":"error","error":{"type":"rate_limit_error","message":"slow down"}})"},
     };
     pike::Status st = pike::Ok();
-    auto op = pike::StartTask(loop, [&]() -> pike::Task<void> {
-      st = co_await adapter.Stream(req, {});
-    }());
+    auto op = pike::StartTask(loop, adapter.Stream(req, {}),
+                              [&st](pike::Status res) { st = std::move(res); });
     REQUIRE(
         loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
             .has_value());
@@ -335,9 +340,9 @@ TEST_CASE(
         .chunks =
             {R"({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}})"},
     };
-    auto op2 = pike::StartTask(loop, [&]() -> pike::Task<void> {
-      st = co_await adapter.Stream(req, {});
-    }());
+    auto op2 =
+        pike::StartTask(loop, adapter.Stream(req, {}),
+                        [&st](pike::Status res) { st = std::move(res); });
     REQUIRE(
         loop.RunUntil(op2.op, pike::EventLoop::Now() + std::chrono::seconds{5})
             .has_value());
@@ -357,9 +362,9 @@ TEST_CASE(
              "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\","
              "\"message\":\"Overloaded\"}}\n\n"},
     };
-    auto op3 = pike::StartTask(loop, [&]() -> pike::Task<void> {
-      st = co_await adapter.Stream(req, [](const StreamEvent&) {});
-    }());
+    auto op3 =
+        pike::StartTask(loop, adapter.Stream(req, [](const StreamEvent&) {}),
+                        [&st](pike::Status res) { st = std::move(res); });
     REQUIRE(
         loop.RunUntil(op3.op, pike::EventLoop::Now() + std::chrono::seconds{5})
             .has_value());
@@ -376,9 +381,8 @@ TEST_CASE(
     pike::Status st = pike::Ok();
     (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{30},
                                   [&]() { cancel_src.Cancel(); });
-    auto op = pike::StartTask(loop, [&]() -> pike::Task<void> {
-      st = co_await adapter.Stream(req, {}, cancel_src.Token());
-    }());
+    auto op = pike::StartTask(loop, adapter.Stream(req, {}, cancel_src.Token()),
+                              [&st](pike::Status res) { st = std::move(res); });
     REQUIRE(
         loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{2})
             .has_value());
@@ -386,9 +390,7 @@ TEST_CASE(
     CHECK(st.error().code == pike::ErrorCode::kCancelled);
 
     // RAII cancellation when StartTask AsyncOp is cancelled mid-flight.
-    auto op_raii = pike::StartTask(loop, [&]() -> pike::Task<void> {
-      (void)co_await adapter.Stream(req, {});
-    }());
+    auto op_raii = pike::StartTask(loop, adapter.Stream(req, {}));
     const pike::OpId settle = loop.CreateOp();
     (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{30}, [&]() {
       op_raii.Cancel();

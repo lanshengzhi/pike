@@ -1003,9 +1003,10 @@ TEST_CASE(
       .name = "session_search",
       .arguments = R"({"query":"sqlite wal","all_workspaces":true,"limit":5})",
   }};
-  auto op = pike::StartTask(loop, [&]() -> pike::Task<void> {
-    coro_outcomes = co_await pipeline.ExecuteBatch(coro_calls);
-  }());
+  auto op = pike::StartTask(loop, pipeline.ExecuteBatch(coro_calls),
+                            [&coro_outcomes](std::vector<ToolOutcome> res) {
+                              coro_outcomes = std::move(res);
+                            });
   REQUIRE(loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{2})
               .has_value());
   REQUIRE(coro_outcomes.size() == 1);

@@ -188,21 +188,27 @@ TEST_CASE(
     std::optional<FinishReason> finish;
 
     pike::Status st = pike::Ok();
-    auto op = pike::StartTask(loop, [&]() -> pike::Task<void> {
-      st = co_await adapter.Stream(req, [&](const StreamEvent& ev) {
-        if (const auto* td = std::get_if<TextDelta>(&ev)) text += td->text;
-        if (const auto* tsg = std::get_if<TextSignature>(&ev))
-          text_sig += tsg->signature;
-        if (const auto* rd = std::get_if<ReasoningDelta>(&ev))
-          reasoning += rd->text;
-        if (const auto* ths = std::get_if<ThinkingSignature>(&ev))
-          think_sig += ths->signature;
-        if (const auto* tc = std::get_if<ToolCall>(&ev)) calls.push_back(*tc);
-        if (const auto* tu = std::get_if<TokenUsage>(&ev)) usage = *tu;
-        if (const auto* sf = std::get_if<StreamFinished>(&ev))
-          finish = sf->reason;
-      });
-    }());
+    auto op = pike::StartTask(
+        loop,
+        adapter.Stream(req,
+                       [&](const StreamEvent& ev) {
+                         if (const auto* td = std::get_if<TextDelta>(&ev))
+                           text += td->text;
+                         if (const auto* tsg = std::get_if<TextSignature>(&ev))
+                           text_sig += tsg->signature;
+                         if (const auto* rd = std::get_if<ReasoningDelta>(&ev))
+                           reasoning += rd->text;
+                         if (const auto* ths =
+                                 std::get_if<ThinkingSignature>(&ev))
+                           think_sig += ths->signature;
+                         if (const auto* tc = std::get_if<ToolCall>(&ev))
+                           calls.push_back(*tc);
+                         if (const auto* tu = std::get_if<TokenUsage>(&ev))
+                           usage = *tu;
+                         if (const auto* sf = std::get_if<StreamFinished>(&ev))
+                           finish = sf->reason;
+                       }),
+        [&st](pike::Status res) { st = std::move(res); });
     REQUIRE(
         loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
             .has_value());
@@ -235,9 +241,8 @@ TEST_CASE(
             {R"([{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}])"},
     };
     pike::Status st = pike::Ok();
-    auto op = pike::StartTask(loop, [&]() -> pike::Task<void> {
-      st = co_await adapter.Stream(req, {});
-    }());
+    auto op = pike::StartTask(loop, adapter.Stream(req, {}),
+                              [&st](pike::Status res) { st = std::move(res); });
     REQUIRE(
         loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
             .has_value());

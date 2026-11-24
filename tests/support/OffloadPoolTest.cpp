@@ -72,9 +72,9 @@ TEST_CASE(
 
   const std::thread::id reactor_tid = std::this_thread::get_id();
 
-  auto check_thread_hop =
-      [&]() -> Task<std::tuple<std::thread::id, std::thread::id, int>> {
-    const auto [worker_tid, sum] = co_await pool->Run([]() {
+  auto check_thread_hop = [](OffloadPool& p)
+      -> Task<std::tuple<std::thread::id, std::thread::id, int>> {
+    const auto [worker_tid, sum] = co_await p.Run([]() {
       return std::pair<std::thread::id, int>{std::this_thread::get_id(),
                                              40 + 2};
     });
@@ -83,7 +83,7 @@ TEST_CASE(
   };
 
   const auto [worker_tid, resumed_tid, sum] =
-      RunTaskSync(loop, check_thread_hop());
+      RunTaskSync(loop, check_thread_hop(*pool));
   CHECK(worker_tid != reactor_tid);
   CHECK(resumed_tid == reactor_tid);
   CHECK(sum == 42);

@@ -310,7 +310,7 @@ void SessionCoordinator::Impl::StartWorkspaceRestore(std::string tree_sha) {
   active_workspace_restore_in_flight = true;
   const std::shared_ptr<bool> alive_ref = alive;
   std::string sha_copy = tree_sha;
-  active_workspace_restore_op = pike::StartTask(
+  pike::AsyncOp op = pike::StartTask(
       loop,
       RunWorkspaceRestoreTask(loop, snapshot_procs, ws, config.snapshots_dir,
                               std::move(tree_sha)),
@@ -330,6 +330,9 @@ void SessionCoordinator::Impl::StartWorkspaceRestore(std::string tree_sha) {
                 st.has_value() ? std::string{} : st.error().message,
         });
       });
+  if (*alive_ref && active_workspace_restore_in_flight) {
+    active_workspace_restore_op = std::move(op);
+  }
 }
 
 Result<void> SessionCoordinator::Impl::SubmitResolveApproval(

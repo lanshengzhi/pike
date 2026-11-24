@@ -154,7 +154,7 @@ TEST_CASE(
 TEST_CASE("Task: value, move-only, void, and Result propagation") {
   EventLoop loop;
 
-  auto composed = [&]() -> Task<Result<int>> {
+  auto composed = []() -> Task<Result<int>> {
     std::unique_ptr<int> ptr = co_await MakeOwnedInt(21);
     REQUIRE(ptr != nullptr);
     PIKE_CO_ASSIGN_OR_RETURN(const int doubled,
@@ -171,10 +171,11 @@ TEST_CASE("Task: value, move-only, void, and Result propagation") {
   CHECK(err_res.error().code == ErrorCode::kInvalidArgument);
 
   int side_effect = 0;
-  RunVoidTaskSync(loop, [&]() -> Task<void> {
-    side_effect = co_await ImmediateAdd(10, 32);
+  auto assign_coro = [](int& dst) -> Task<void> {
+    dst = co_await ImmediateAdd(10, 32);
     co_return;
-  }());
+  };
+  RunVoidTaskSync(loop, assign_coro(side_effect));
   CHECK(side_effect == 42);
 }
 
@@ -242,14 +243,14 @@ TEST_CASE(
 
   SUBCASE("variadic tuple WhenAll preserves result positions") {
     std::vector<int> completion_order;
-    auto combined = [&]() -> Task<std::tuple<int, int, std::monostate>> {
-      co_return co_await pike::WhenAll(
-          DelayedInt(loop, 20ms, 100, completion_order),
-          DelayedInt(loop, 5ms, 200, completion_order),
-          DelayedVoid(loop, 10ms, 300, completion_order));
+    auto combined = [](EventLoop& l, std::vector<int>& ord)
+        -> Task<std::tuple<int, int, std::monostate>> {
+      co_return co_await pike::WhenAll(DelayedInt(l, 20ms, 100, ord),
+                                       DelayedInt(l, 5ms, 200, ord),
+                                       DelayedVoid(l, 10ms, 300, ord));
     };
 
-    const auto [a, b, v] = RunTaskSync(loop, combined());
+    const auto [a, b, v] = RunTaskSync(loop, combined(loop, completion_order));
     (void)v;
     CHECK(a == 100);
     CHECK(b == 200);
@@ -283,13 +284,15 @@ TEST_CASE(
 
   SUBCASE("cancelling unfinished WhenAll tears down all suspended branches") {
     std::vector<int> order;
-    auto all = [&]() -> Task<std::tuple<int, int>> {
-      co_return co_await pike::WhenAll(DelayedInt(loop, 30s, 1, order),
-                                       DelayedInt(loop, 30s, 2, order));
+    auto all = [](EventLoop& l,
+                  std::vector<int>& ord) -> Task<std::tuple<int, int>> {
+      co_return co_await pike::WhenAll(DelayedInt(l, 30s, 1, ord),
+                                       DelayedInt(l, 30s, 2, ord));
     };
     bool called = false;
-    pike::AsyncOp op = pike::StartTask(
-        loop, all(), [&called](std::tuple<int, int>) { called = true; });
+    pike::AsyncOp op =
+        pike::StartTask(loop, all(loop, order),
+                        [&called](std::tuple<int, int>) { called = true; });
     CHECK_FALSE(loop.DescribePending().starts_with(
         "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
     op.Cancel();

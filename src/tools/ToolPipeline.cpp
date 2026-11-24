@@ -1393,10 +1393,16 @@ void ToolPipeline::AttachLspDiagnosticsBridge(
   }
   impl_->config.diagnostic_provider = [bridge = std::move(bridge)](
                                           const std::string& file_path,
-                                          std::string_view content)
-      -> pike::Task<
-          pike::Result<std::vector<pike::code_intel::LspDiagnostic>>> {
-    co_return co_await bridge->NotifyFileChanged(file_path, content);
+                                          std::string_view content) {
+    auto run =
+        [](std::shared_ptr<pike::code_intel::LspDiagnosticsBridge> owned_bridge,
+           std::string owned_path, std::string owned_content)
+        -> pike::Task<
+            pike::Result<std::vector<pike::code_intel::LspDiagnostic>>> {
+      co_return co_await owned_bridge->NotifyFileChanged(owned_path,
+                                                         owned_content);
+    };
+    return run(bridge, file_path, std::string{content});
   };
 }
 

@@ -1032,7 +1032,13 @@ struct SessionCoordinator::Impl::PromptRun
     }
   }
 
-  void Start() { task_op = pike::StartTask(host.Loop(), RunCoroutine()); }
+  void Start() {
+    const std::shared_ptr<PromptRun> self = shared_from_this();
+    pike::AsyncOp op = pike::StartTask(host.Loop(), RunCoroutine());
+    if (!self->finished) {
+      self->task_op = std::move(op);
+    }
+  }
 
   void Cancel() {
     if (finished) {
@@ -1123,9 +1129,10 @@ struct SessionCoordinator::Impl::PromptRun
 
 void SessionCoordinator::Impl::StartPromptRun(
     std::string_view user_prompt, std::vector<pike::ai::ImageBlock> images) {
-  active_run = std::make_shared<PromptRun>(*this, std::string{user_prompt},
-                                           std::move(images));
-  active_run->Start();
+  const std::shared_ptr<PromptRun> run = std::make_shared<PromptRun>(
+      *this, std::string{user_prompt}, std::move(images));
+  active_run = run;
+  run->Start();
 }
 
 void SessionCoordinator::Impl::CancelActiveRun() {
