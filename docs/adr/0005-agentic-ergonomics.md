@@ -1,48 +1,27 @@
-/# Adopt Agentic Ergonomics as a repository engineering standard
+# Adopt Agentic Ergonomics as a Repository Engineering Standard
 
 Status: accepted
 
 ## Context
 
-`Agentic Ergonomics` appeared only as a slogan in `README.md` and `AGENTS.md`.
-It had no glossary entry, review evidence, or lifecycle gate, so different
-changes could claim the label while optimising unrelated proxies. The repository
-needed a shared definition and an enforcement model that keeps judgement in
-review and mechanical invariants in CI.
+Pike is developed primarily by coding agents. Without explicit engineering criteria, changes can silently degrade navigability, increase edit friction, or add flaky/slow checks while optimizing proxies.
 
 ## Decision
 
-Adopt the six-dimensional standard in
-[`docs/agents/agentic-ergonomics.md`](../agents/agentic-ergonomics.md):
+Evaluate repository structure, boundaries, diagnostics, and verification loops against six dimensions (a repository property, not Pike's runtime UX):
 
-1. Prior Alignment
-2. Low Edit Friction
-3. Safe Change Surface
-4. Granular Deterministic Verification
-5. High-SNR Diagnostics
-6. Loop Latency & Context Budget
-
-The standard is a repository property, not pike's runtime UX. It is recorded in
-`GLOSSARY.md`, enforced through a PR template and review evidence, and rolled
-out in phases: documentation first, advisory review, then only stable mechanical
-checks in CI, with a quarterly fresh-agent benchmark as a trend report.
+1. **Prior Alignment:** One canonical vocabulary (`GLOSSARY.md`) and one obvious entry point per concept; avoid synonym drift and parallel APIs.
+2. **Low Edit Friction:** Behavior changes stay local to one module and its nearby test; no generated files or duplicated reference mirrors requiring manual sync.
+3. **Safe Change Surface:** Explicit module boundaries, fail-closed checks, and tested failure paths that leave no partial state; irreversible choices get an ADR.
+4. **Granular Deterministic Verification:** Named tests selectable directly (`-tc`), 100% offline deterministic defaults (`MockAdapter`, recorded fixtures, fake MCP servers), plus ASan/UBSan coverage.
+5. **High-SNR Diagnostics:** Structured `ErrorCode` + `file:line` frame chains, bounded redacted output, and explicit retries/failures (no bare `assert()` or silent fallbacks).
+6. **Loop Latency & Context Budget:** Fast incremental builds, targeted test filtering, and concise documentation that avoids repeating source code.
 
 ## Considered options
 
-- **Keep the slogan.** Rejected: not measurable and impossible to review
-  consistently.
-- **Turn it into a coding-style standard.** Rejected: most dimensions are
-  emergent, cross-module properties; local lint rules would invite proxy
-  optimisation and checklist theatre.
-- **Block CI on all dimensions immediately.** Rejected: false precision and
-  unnecessary friction before a baseline exists.
-- **Use fresh agents only for evaluation.** Rejected: live model runs are useful
-  as a trend, but must not become a credential-dependent merge gate.
+- **Turn it into a local coding-style guide.** Rejected: most dimensions are emergent, cross-module properties; local lint rules invite proxy optimization.
+- **Gate CI on live agent runs.** Rejected: CI enforces only fast, offline, mechanical invariants (`scripts/check_*.py`, compiler flags, offline tests).
 
 ## Consequences
 
-Review now carries a small, explicit evidence burden. The standard and its
-metrics need maintenance and periodic auditing. Phase 0 adds documentation and a
-PR template only; no new blocking CI check is introduced. Mechanical checks may
-be promoted later only when they are stable and observable. The benchmark is
-budgeted separately and does not run in ordinary CI.
+Mechanical invariants live in `scripts/check_*.py` and `CMakeLists.txt`; judgement stays in review. Source code and `spec/pi/` remain the single source of truth to keep context cost and drift near zero.

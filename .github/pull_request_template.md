@@ -5,7 +5,7 @@
 
 ## Agentic Ergonomics
 
-See [`docs/agents/agentic-ergonomics.md`](docs/agents/agentic-ergonomics.md).
+See [`docs/adr/0005-agentic-ergonomics.md`](docs/adr/0005-agentic-ergonomics.md).
 
 - [ ] **Prior Alignment** — reuses or adds canonical glossary terms; one obvious entry point.
 - [ ] **Low Edit Friction** — change is local; no incidental refactor or manual generated-file sync.

@@ -171,7 +171,7 @@ endfunction()
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
-# ---- T01 Dependencies ----
+# ---- Core & Test Dependencies ----
 
 # abseil-cpp (for absl::InlinedVector)
 set(ABSL_PROPAGATE_CXX_STD ON CACHE BOOL "" FORCE)
@@ -206,7 +206,7 @@ pike_declare_dependency(
 
 FetchContent_MakeAvailable(abseil-cpp doctest)
 
-# ---- T04 Dependencies ----
+# ---- Serialization & Transport Dependencies ----
 
 # glaze (exception-free JSON reflection/parsing for provider wire protocols)
 pike_declare_dependency(
@@ -219,13 +219,11 @@ pike_declare_dependency(
 )
 FetchContent_MakeAvailable(glaze)
 
-# ---- T06 Dependencies ----
-
 # libcurl (system): multi-socket HTTP/SSE transport for pike_support.
 # Header hygiene: <curl/curl.h> is confined to .cpp translation units.
 find_package(CURL REQUIRED)
 
-# ---- T10 Dependencies ----
+# ---- Codemode Sandbox Dependency ----
 
 # QuickJS-ng (embedded Codemode sandbox). The `qjs` static library is linked
 # PRIVATE into pike_tools; <quickjs.h> never appears in a public header.
@@ -243,7 +241,7 @@ pike_declare_dependency(
 )
 FetchContent_MakeAvailable(quickjs)
 
-# ---- Phase 7 / ADR-0010 TUI Dependencies ----
+# ---- TUI Rendering Dependencies (ADR-0010) ----
 
 # utf8proc (grapheme/display-width measurement for the line-buffered TUI).
 # Linked PRIVATE into pike_frontend_tui; <utf8proc.h> never enters include/.

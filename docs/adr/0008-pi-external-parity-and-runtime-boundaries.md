@@ -4,7 +4,7 @@ Status: accepted
 
 ## Context
 
-Pike began as a C++23 coding-agent runtime with its own CLI flags, slash commands, MCP configuration schema, XDG paths, and workspace-confined file tools, while borrowing core semantics (branched sessions, compaction, steering/follow-up queues, and [ADR-0007](./0007-cancellation-first-class-terminal-outcome.md) cancellation outcomes) from `pi` (`/home/lansy/Work/github/pi`). Maintaining a partial dialect creates unnecessary cognitive and integration friction for operators, models, and downstream hosts switching between `pi` and `pike`.
+Pike began as a C++23 coding-agent runtime with its own CLI flags, slash commands, MCP configuration schema, XDG paths, and workspace-confined file tools, while borrowing core semantics (branched sessions, compaction, steering/follow-up queues, and [ADR-0007](./0007-cancellation-first-class-terminal-outcome.md) cancellation outcomes) from `pi`. Maintaining a partial dialect creates unnecessary cognitive and integration friction for operators, models, and downstream hosts switching between `pi` and `pike`.
 
 At the same time, Pike's core engineering invariants remain non-negotiable: a self-contained, single-threaded Linux C++23 binary (`-fno-exceptions -fno-rtti`, [ADR-0001](./0001-single-threaded-epoll-reactor-and-nested-pump.md), [ADR-0002](./0002-self-contained-dependencies-and-embedded-quickjs.md)), strict `SessionCommand` / `ReadModel` layering ([ADR-0004](./0004-three-stage-message-model-and-single-read-model.md)), Agentic Ergonomics ([ADR-0005](./0005-agentic-ergonomics.md)), offline deterministic verification, and delegating upstream inference to a local Model Gateway ([ADR-0011](./0011-local-model-gateway-contract.md)).
 

@@ -169,7 +169,7 @@ std::string DecodeJsonString(std::string_view body) {
           return out;  // Malformed escape: stop like a closed string.
         }
         std::uint32_t code = 0;
-        for (int k = 0; k < 4; ++k) {
+        for (std::size_t k = 0; k < 4; ++k) {
           const int value = HexValue(body[i + k]);
           if (value < 0) {
             return out;

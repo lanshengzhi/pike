@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Enforce four-way parity between pinned pi Spec Snapshots, Parity Manifests,
-C++ Wire Structs / constexpr tables, and reference documentation (ADR-0013)."""
+"""Enforce three-way parity between pinned pi Spec Snapshots, Parity Manifests,
+and C++ Wire Structs / constexpr tables (ADR-0013)."""
 import json
 import pathlib
 import re
@@ -9,7 +9,6 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 _CPP_COMMENT_RE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/')
-_DOC_TABLE_KEY_RE = re.compile(r'^[ \t]*\|\s*`([^`]+)`\s*\|', re.MULTILINE)
 
 
 def _strip_cpp_comments(text: str) -> str:
@@ -114,11 +113,6 @@ def extract_cpp_record_field_strings(
     return set(re.findall(rf'\.{re.escape(field_name)}\s*=\s*"([^"]+)"', body))
 
 
-def extract_documented_keys(markdown_text: str) -> set[str]:
-    """Extract backticked keys from the first column of Markdown tables."""
-    return set(_DOC_TABLE_KEY_RE.findall(markdown_text))
-
-
 def _check_partition(
     scope: str,
     schema_props: dict,
@@ -176,7 +170,6 @@ def _check_nested_object(
     manifest_obj: dict,
     cpp_text: str,
     errors: list[str],
-    doc_keys_out: set[str],
 ) -> None:
     schema_props = schema_obj.get('properties', {})
     if not isinstance(schema_props, dict):
@@ -189,9 +182,6 @@ def _check_nested_object(
     supported_keys = set(supported_list) if isinstance(supported_list, list) else set(supported_list.keys())
 
     _check_partition(scope, schema_props, supported_keys, excluded_map, deferred_map, errors)
-
-    if manifest_obj.get('document_keys') is True:
-        doc_keys_out.update(supported_keys)
 
     wire_struct = manifest_obj.get('wire_struct')
     if wire_struct:
@@ -227,7 +217,6 @@ def _check_nested_object(
                 child_manifest,
                 cpp_text,
                 errors,
-                doc_keys_out,
             )
 
 
@@ -254,11 +243,10 @@ def check_schema_parity(
     schema_doc: dict,
     manifest_doc: dict,
     cpp_text: str,
-    docs_text: str | None = None,
     *,
     scope: str = 'settings',
 ) -> list[str]:
-    """Validate four-way parity for one pinned schema slice."""
+    """Validate three-way parity for one pinned schema slice."""
     errors: list[str] = []
 
     schema_props = schema_doc.get('properties')
@@ -299,8 +287,7 @@ def check_schema_parity(
         cpp_supported = extract_cpp_record_field_strings(cpp_text, supported_symbol, supported_field)
         _check_cpp_key_set(scope, 'supported', supported_symbol, cpp_supported, expected_wire, errors)
 
-    # 2. Nested Wire Structs parity (and opt-in nested key documentation tracking).
-    nested_doc_keys: set[str] = set()
+    # 2. Nested Wire Structs parity.
     for key, spec in sorted(supported_map.items()):
         if isinstance(spec, dict) and ('wire_struct' in spec or 'supported' in spec):
             _check_nested_object(
@@ -309,7 +296,6 @@ def check_schema_parity(
                 spec,
                 cpp_text,
                 errors,
-                nested_doc_keys,
             )
 
     # 3a. C++ excluded-key table parity (powers silent interop vs typo warnings).
@@ -323,17 +309,6 @@ def check_schema_parity(
     if deferred_symbol:
         cpp_deferred = extract_cpp_string_array(cpp_text, deferred_symbol)
         _check_cpp_key_set(scope, 'deferred', deferred_symbol, cpp_deferred, set(deferred_map.keys()), errors)
-
-    # 4. Reference documentation parity.
-    if docs_text is not None:
-        doc_keys = extract_documented_keys(docs_text)
-        expected_docs = supported_keys | nested_doc_keys
-        missing_docs = sorted(expected_docs - doc_keys)
-        extra_docs = sorted(doc_keys - expected_docs)
-        if missing_docs:
-            errors.append(f'{scope}: reference doc missing supported keys: {missing_docs}')
-        if extra_docs:
-            errors.append(f'{scope}: reference doc lists keys not in manifest supported: {extra_docs}')
 
     return errors
 
@@ -361,8 +336,6 @@ def check_repo(repo_root: pathlib.Path = ROOT) -> list[str]:
         snap_path = repo_root / entry['snapshot_path']
         parity_path = repo_root / entry['parity_path']
         wire_path = repo_root / entry['wire_source']
-        docs_rel = entry.get('docs_path')
-        docs_path = (repo_root / docs_rel) if docs_rel else None
 
         missing_files: list[str] = []
         for label, p in (
@@ -372,8 +345,6 @@ def check_repo(repo_root: pathlib.Path = ROOT) -> list[str]:
         ):
             if not p.is_file():
                 missing_files.append(f'{name}: missing {label} file `{p.relative_to(repo_root)}`')
-        if docs_path is not None and not docs_path.is_file():
-            missing_files.append(f'{name}: missing docs file `{docs_path.relative_to(repo_root)}`')
         if missing_files:
             errors.extend(missing_files)
             continue
@@ -392,8 +363,7 @@ def check_repo(repo_root: pathlib.Path = ROOT) -> list[str]:
             )
 
         cpp_text = wire_path.read_text(encoding='utf-8')
-        docs_text = docs_path.read_text(encoding='utf-8') if docs_path is not None else None
-        errors.extend(check_schema_parity(schema_doc, manifest_doc, cpp_text, docs_text, scope=name))
+        errors.extend(check_schema_parity(schema_doc, manifest_doc, cpp_text, scope=name))
 
     return errors
 

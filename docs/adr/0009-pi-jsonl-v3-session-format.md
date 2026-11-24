@@ -37,7 +37,6 @@ Only ADR-0007's on-disk journal encoding is superseded by this ADR: instead of p
 
 ## Consequences
 
-- Once the JSONL v3 `JournalWriter` and `SessionDirectory` land, `pike_sqlite3` is removed from `CMakeLists.txt`, `cmake/Dependencies.cmake`, `docs/module-dependencies.md`, `scripts/check_architecture_rules.py`, and [ADR-0002](./0002-self-contained-dependencies-and-embedded-quickjs.md), simplifying the build and removing `<sqlite3.h>` from header-hygiene tracking.
+- `pike_sqlite3` is retired from the build and header-hygiene tracking, keeping JSONL v3 as the sole durable session format.
 - Session listing (`/resume`) scans session headers directly from `<agent-dir>/sessions/` (or an explicit `--session-dir`) with no external index database; an ephemeral rebuildable cache may only be added later if profiling proves scanning is a bottleneck.
-- `ConversationHistory` and `ContextCompiler` expand to model `pi` v3 entries (`system` deltas, `model_change`, `thinking_level_change`, `usage`, `context_edit`, `label`, `session_info`, `custom` / `custom_message`).
-- Existing `0.1.0` SQLite `sessions.db` files are not automatically migrated.
+- Existing pre-alignment SQLite `sessions.db` files are not automatically migrated.

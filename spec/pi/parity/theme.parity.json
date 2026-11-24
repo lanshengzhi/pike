@@ -12,7 +12,6 @@
     "appearance": {},
     "colors": {
       "wire_struct": "ThemeColorsWire",
-      "document_keys": true,
       "supported": [
         "accent",
         "bashMode",
@@ -76,7 +75,6 @@
     },
     "export": {
       "wire_struct": "ThemeExportWire",
-      "document_keys": true,
       "supported": [
         "cardBg",
         "infoBg",

@@ -220,52 +220,6 @@ expect_fail(
     "frontend_tui must not include",
 )
 
-# 4. Module dependency table sync (docs/module-dependencies.md)
-SAMPLE_CMAKE = """
-add_library(pike_support STATIC a.cpp)
-target_link_libraries(pike_support
-  PUBLIC absl::inlined_vector pike_compile_options
-  PRIVATE CURL::libcurl
-)
-add_library(pike_frontend_tui STATIC b.cpp)
-target_link_libraries(pike_frontend_tui
-  PUBLIC pike_support pike_compile_options
-  PRIVATE md4c utf8proc
-)
-add_executable(pike main.cpp)
-target_link_libraries(pike PRIVATE pike_support pike_frontend_tui pike_compile_options)
-"""
-SAMPLE_DOC_OK = """
-# Module Dependencies
-
-| Module | Depends on | Third-party, kept private |
-| --- | --- | --- |
-| `pike_support` | Abseil (inlined_vector) | libcurl |
-| `pike_frontend_tui` | `pike_support` | md4c, utf8proc |
-| `pike` (executable) | `pike_support`, `pike_frontend_tui` | — |
-"""
-SAMPLE_DOC_DRIFT = """
-# Module Dependencies
-
-| Module | Depends on | Third-party, kept private |
-| --- | --- | --- |
-| `pike_support` | Abseil (inlined_vector) | — |
-"""
-expect_pass(
-    "matching CMakeLists and doc table",
-    rules.check_module_dependency_table(SAMPLE_CMAKE, SAMPLE_DOC_OK),
-)
-expect_fail(
-    "missing module in doc table",
-    rules.check_module_dependency_table(SAMPLE_CMAKE, SAMPLE_DOC_DRIFT),
-    "missing module `pike`",
-)
-expect_fail(
-    "private third-party mismatch in doc table",
-    rules.check_module_dependency_table(SAMPLE_CMAKE, SAMPLE_DOC_DRIFT),
-    "Third-party kept private mismatch",
-)
-
 # 5. Reactor-native async core: no RunUntil in src/support, src/config, src/ai, src/session, src/tools
 #    (except CodemodeSandbox.cpp, EventLoop.{hpp,cpp}, and HttpClient.cpp)
 expect_pass(
@@ -596,82 +550,6 @@ expect_fail(
         'void f(bool ok) { assert(ok); }\n',
     ),
     "forbidden bare assert() call",
-)
-
-# 15. README.md CLI --flag drift guard
-SAMPLE_README_CLI = """
-# pike
-
-## CLI reference
-
-| Command | Description |
-| --- | --- |
-| `pike -p, --print "prompt"` | Run prompt |
-| `--model <PATTERN>` | Select model |
-| `-h, --help` | Help |
-| `-v, --version` | Version |
-| `--` | End options |
-
-## Interactive TUI
-"""
-SAMPLE_CLI_SOURCES_OK = [
-    (
-        "src/app/main.cpp",
-        'app.AddOption("--model", "", "PATTERN", "Model", &m)\n'
-        '   .AddFlag("--print", "-p", "Print", &p);\n',
-    ),
-    (
-        "src/frontend/cli/CliApp.cpp",
-        'if (arg == "-h" || arg == "--help") {}\n'
-        'if (arg == "-v" || arg == "--version") {}\n',
-    ),
-    (
-        "src/frontend/cli/McpCommand.cpp",
-        'if (arg == "--project") {}\n',
-    ),
-]
-expect_pass(
-    "matching README CLI table and CLI sources pass (subcommand flags do not trigger false positives)",
-    rules.check_readme_cli_flags(SAMPLE_README_CLI, SAMPLE_CLI_SOURCES_OK),
-)
-expect_fail(
-    "ghost/stale CLI flag in README.md fails",
-    rules.check_readme_cli_flags(
-        SAMPLE_README_CLI.replace("| `--` | End options |", "| `--ghost-flag` | Stale |\n| `--` | End options |"),
-        SAMPLE_CLI_SOURCES_OK,
-    ),
-    'documented CLI flag "--ghost-flag"',
-)
-expect_fail(
-    "undocumented top-level CLI flag in main.cpp fails",
-    rules.check_readme_cli_flags(
-        SAMPLE_README_CLI,
-        [
-            (
-                "src/app/main.cpp",
-                'app.AddOption("--model", "", "PATTERN", "Model", &m)\n'
-                '   .AddFlag("--print", "-p", "Print", &p)\n'
-                '   .AddFlag("--undocumented-flag", "", "Oops", &u);\n',
-            ),
-            SAMPLE_CLI_SOURCES_OK[1],
-        ],
-    ),
-    'top-level CLI flag "--undocumented-flag"',
-)
-expect_fail(
-    "commented-out flag in main.cpp does not satisfy README.md",
-    rules.check_readme_cli_flags(
-        SAMPLE_README_CLI,
-        [
-            (
-                "src/app/main.cpp",
-                'app.AddOption("--model", "", "PATTERN", "Model", &m);\n'
-                '// .AddFlag("--print", "-p", "Print", &p);\n',
-            ),
-            SAMPLE_CLI_SOURCES_OK[1],
-        ],
-    ),
-    'documented CLI flag "--print"',
 )
 
 if failed:

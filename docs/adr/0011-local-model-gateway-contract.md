@@ -1,10 +1,10 @@
 # Local Model Gateway Contract
 
-Status: accepted (supersedes [ADR-0006](./0006-magpie-inference-gateway.md))
+Status: accepted (supersedes former ADR-0006 magpie-only gateway)
 
 ## Context
 
-[ADR-0006](./0006-magpie-inference-gateway.md) established `magpie` as Pike's sole online Model Gateway, keeping provider accounts, credentials, protocol translation, and upstream routing outside Pike while retaining offline deterministic testing via `MockAdapter`.
+Pike delegates production model discovery, provider credentials, protocol translation, and upstream routing to a local Model Gateway (originally hardcoded to `magpie` in former ADR-0006), while retaining offline deterministic testing via `MockAdapter`.
 
 Aligning the rest of Pike with `pi` ([ADR-0008](./0008-pi-external-parity-and-runtime-boundaries.md)) exposes gaps in the initial `pike_ai` ↔ `magpie` wire subset: `MagpieGateway` currently encodes text-only Chat Completions messages, drops `ThinkingBlock::signature`, collapses `xhigh`/`max` into `"high"`, omits prompt-cache usage and cost fields, and parses only a minimal Model Catalog. Without upgrading this contract, the Model Gateway would block `pi` parity in multimodal `read` / `@image` / Codemode `image()`, thinking round-trips, context/cost reporting, and model selection.
 

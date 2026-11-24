@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce Pike's mechanical architecture rules from AGENTS.md and docs/module-dependencies.md."""
-from dataclasses import dataclass
+"""Enforce Pike's mechanical architecture rules from AGENTS.md."""
 import pathlib
 import re
 import sys
@@ -165,21 +164,6 @@ FRONTEND_SUBLAYER_FORBIDDEN_PREFIXES = {
     'frontend_tui': ('pike/cli/',),
 }
 
-# Target mapping between CMakeLists.txt and docs/module-dependencies.md.
-IGNORED_CMAKE_TARGETS = frozenset({
-    'pike_compile_options',
-    'pike_tests',
-    'pike_fake_mcp_server',
-    'pike_fake_mcp_http_server',
-})
-IGNORED_LINK_ITEMS = frozenset({'pike_compile_options'})
-CMAKE_TO_DOC_DEP = {
-    'absl::inlined_vector': 'Abseil (inlined_vector)',
-    'CURL::libcurl': 'libcurl',
-    'glaze::glaze': 'glaze',
-    'qjs': 'quickjs',
-}
-
 
 def _preserve_newlines(match):
     return '\n' * match.group(0).count('\n')
@@ -308,13 +292,13 @@ def check_source_layering(rel_path, source, *, _includes=None):
             if inc.startswith('pike/session/') and inc not in FRONTEND_ALLOWED_SESSION_HEADERS:
                 errors.append(
                     f'{rel_path}:{line_no}: frontend must not include session-internal header "{inc}" '
-                    f'(AGENTS.md rule 4 / ADR-0004; see docs/module-dependencies.md)'
+                    f'(AGENTS.md rule 4 / ADR-0004)'
                 )
             for prefix in forbidden_sub:
                 if inc.startswith(prefix):
                     errors.append(
                         f'{rel_path}:{line_no}: layer {layer} must not include "{inc}" '
-                        f'(AGENTS.md rule 4; see docs/module-dependencies.md)'
+                        f'(AGENTS.md rule 4)'
                     )
                     break
         return errors
@@ -325,7 +309,7 @@ def check_source_layering(rel_path, source, *, _includes=None):
             if inc.startswith(prefix):
                 errors.append(
                     f'{rel_path}:{line_no}: layer pike_{layer} must not include "{inc}" '
-                    f'(AGENTS.md rule 4; see docs/module-dependencies.md)'
+                    f'(AGENTS.md rule 4)'
                 )
                 break
     return errors
@@ -431,16 +415,6 @@ MAX_IMPL_FILE_LINES = 2000
 
 FORBIDDEN_C_ASSERT_HEADERS = frozenset({'cassert', 'assert.h'})
 FORBIDDEN_C_ASSERT_RE = re.compile(r'(?<![.\w>])assert\s*\(')
-
-_CLI_LONG_FLAG_RE = re.compile(r'(?<![a-zA-Z0-9_-])--[a-z][a-z0-9-]*')
-_CLI_REGISTERED_FLAG_RE = re.compile(
-    r'\bAdd(?:Flag|FlagCallback|Option|MultiOption|OptionalOption)\s*\(\s*"(--[a-z][a-z0-9-]*)"'
-)
-_CLI_COMPARED_FLAG_RE = re.compile(r'==\s*"(--[a-z][a-z0-9-]*)"')
-TOP_LEVEL_CLI_PATHS = frozenset({
-    'src/app/main.cpp',
-    'src/frontend/cli/CliApp.cpp',
-})
 
 _TEST_CASE_RE = re.compile(
     r'\bTEST_CASE\s*\(((?:\s*"(?:\\.|[^"\\])*")+)\s*\)'
@@ -595,79 +569,6 @@ def check_no_c_assert(rel_path, source, *, _includes=None, _code_only=None):
     return errors
 
 
-def parse_readme_cli_flags(readme_text):
-    """Parse long CLI flags from the Markdown table under '## CLI reference' in README.md.
-
-    Returns a dict mapping flag -> line_no, or None if the section/table is missing.
-    """
-    lines = readme_text.splitlines()
-    section_start = None
-    for idx, line in enumerate(lines):
-        if line.strip() == '## CLI reference':
-            section_start = idx + 1
-            break
-    if section_start is None:
-        return None
-
-    in_table = False
-    found_header = False
-    flags = {}
-    for idx in range(section_start, len(lines)):
-        stripped = lines[idx].strip()
-        if stripped.startswith('## '):
-            break
-        if not stripped.startswith('|'):
-            if in_table:
-                break
-            continue
-        cells = [c.strip() for c in stripped.strip('|').split('|')]
-        if len(cells) < 2:
-            continue
-        if not found_header:
-            in_table = True
-            found_header = True
-            continue
-        if all(set(c) <= {'-', ':', ' '} for c in cells):
-            continue
-        for flag in _CLI_LONG_FLAG_RE.findall(cells[0]):
-            flags.setdefault(flag, idx + 1)
-
-    if not in_table:
-        return None
-    return flags
-
-
-def check_readme_cli_flags(readme_text, cli_sources):
-    """Ensure README.md's '## CLI reference' table stays in sync with CLI parsing code."""
-    errors = []
-    documented = parse_readme_cli_flags(readme_text)
-    if documented is None:
-        return ['README.md: missing "## CLI reference" Markdown table']
-
-    top_level_implemented = set()
-    all_implemented = set()
-    for rel_path, source in cli_sources:
-        cleaned = strip_comments(source)
-        found = set(_CLI_REGISTERED_FLAG_RE.findall(cleaned))
-        found.update(_CLI_COMPARED_FLAG_RE.findall(cleaned))
-        all_implemented.update(found)
-        if rel_path in TOP_LEVEL_CLI_PATHS:
-            top_level_implemented.update(found)
-
-    for flag in sorted(set(documented) - all_implemented):
-        line_no = documented[flag]
-        errors.append(
-            f'README.md:{line_no}: documented CLI flag "{flag}" is not parsed in CLI sources '
-            f'(remove stale flag from README.md or wire it in src/app/main.cpp)'
-        )
-    for flag in sorted(top_level_implemented - set(documented)):
-        errors.append(
-            f'README.md: top-level CLI flag "{flag}" is parsed in CLI sources '
-            f'but missing from "## CLI reference" table'
-        )
-    return errors
-
-
 def check_duplicate_test_cases(test_sources):
     """Detect duplicate doctest TEST_CASE names across tests/**/*.cpp."""
     errors = []
@@ -746,151 +647,6 @@ def check_markdown_links(rel_path, markdown_text, repo_root=ROOT):
     return errors
 
 
-@dataclass(frozen=True)
-class ModuleDeps:
-    depends_on: frozenset
-    private_third_party: frozenset
-
-
-def _strip_cmake_comments(text):
-    return '\n'.join(re.sub(r'#.*', '', line) for line in text.splitlines())
-
-
-def parse_cmake_modules(cmake_text):
-    """Parse add_library/add_executable and target_link_libraries from CMakeLists.txt."""
-    cleaned = _strip_cmake_comments(cmake_text)
-    target_kinds = {}
-    for m in re.finditer(r'\b(add_library|add_executable)\s*\(\s*([A-Za-z0-9_.-]+)', cleaned):
-        kind, name = m.group(1), m.group(2)
-        if name not in IGNORED_CMAKE_TARGETS:
-            target_kinds[name] = kind
-
-    modules = {name: (set(), set()) for name in target_kinds}
-    for m in re.finditer(r'\btarget_link_libraries\s*\(([^)]*)\)', cleaned, re.DOTALL):
-        tokens = m.group(1).split()
-        if not tokens:
-            continue
-        target = tokens[0]
-        if target not in modules:
-            continue
-        kind = target_kinds[target]
-        scope = None
-        pub_set, priv_set = modules[target]
-        for tok in tokens[1:]:
-            if tok in ('PUBLIC', 'PRIVATE', 'INTERFACE'):
-                scope = tok
-                continue
-            if tok in IGNORED_LINK_ITEMS or tok.startswith('$'):
-                continue
-            mapped = CMAKE_TO_DOC_DEP.get(tok, tok)
-            if kind == 'add_executable':
-                # Executables have no PUBLIC consumers; their links are listed in "Depends on".
-                pub_set.add(mapped)
-            elif scope == 'PRIVATE':
-                priv_set.add(mapped)
-            else:
-                pub_set.add(mapped)
-
-    return {
-        name: ModuleDeps(frozenset(pub), frozenset(priv))
-        for name, (pub, priv) in modules.items()
-    }
-
-
-def _parse_doc_dep_cell(cell):
-    text = cell.strip()
-    if text in ('', '—', '-', 'none', 'None'):
-        return frozenset()
-    items = set()
-    # Split on commas outside parentheses so notes like "(a pure rasterizer, [ADR])" stay attached.
-    parts = []
-    depth = 0
-    current = []
-    for ch in text:
-        if ch == '(':
-            depth += 1
-            current.append(ch)
-        elif ch == ')':
-            depth = max(0, depth - 1)
-            current.append(ch)
-        elif ch == ',' and depth == 0:
-            parts.append(''.join(current))
-            current = []
-        else:
-            current.append(ch)
-    if current:
-        parts.append(''.join(current))
-
-    for part in parts:
-        item = part.strip().replace('`', '')
-        if not item:
-            continue
-        # Keep "Abseil (inlined_vector)" intact; strip explanatory parenthetical notes on others.
-        if item != 'Abseil (inlined_vector)':
-            item = item.split('(', 1)[0].strip()
-        if item:
-            items.add(item)
-    return frozenset(items)
-
-
-def parse_doc_module_table(doc_text):
-    """Parse the Markdown dependency table in docs/module-dependencies.md."""
-    modules = {}
-    in_table = False
-    for line in doc_text.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith('|'):
-            if in_table:
-                break
-            continue
-        cells = [c.strip() for c in stripped.strip('|').split('|')]
-        if len(cells) < 3:
-            continue
-        if cells[0] == 'Module':
-            in_table = True
-            continue
-        if all(set(c) <= {'-', ':'} for c in cells):
-            continue
-        if not in_table:
-            continue
-        mod_match = re.search(r'`([^`]+)`', cells[0])
-        mod_name = mod_match.group(1) if mod_match else cells[0].strip()
-        modules[mod_name] = ModuleDeps(
-            depends_on=_parse_doc_dep_cell(cells[1]),
-            private_third_party=_parse_doc_dep_cell(cells[2]),
-        )
-    return modules
-
-
-def check_module_dependency_table(cmake_text, doc_text):
-    errors = []
-    cmake_mods = parse_cmake_modules(cmake_text)
-    doc_mods = parse_doc_module_table(doc_text)
-
-    for mod in sorted(set(cmake_mods) - set(doc_mods)):
-        errors.append(
-            f'docs/module-dependencies.md: missing module `{mod}` present in CMakeLists.txt'
-        )
-    for mod in sorted(set(doc_mods) - set(cmake_mods)):
-        errors.append(
-            f'docs/module-dependencies.md: lists module `{mod}` not found in CMakeLists.txt'
-        )
-    for mod in sorted(set(cmake_mods) & set(doc_mods)):
-        cm = cmake_mods[mod]
-        dm = doc_mods[mod]
-        if cm.depends_on != dm.depends_on:
-            errors.append(
-                f'docs/module-dependencies.md: `{mod}` Depends on mismatch '
-                f'(CMakeLists.txt={sorted(cm.depends_on)}, doc={sorted(dm.depends_on)})'
-            )
-        if cm.private_third_party != dm.private_third_party:
-            errors.append(
-                f'docs/module-dependencies.md: `{mod}` Third-party kept private mismatch '
-                f'(CMakeLists.txt={sorted(cm.private_third_party)}, doc={sorted(dm.private_third_party)})'
-            )
-    return errors
-
-
 def main():
     errors = []
     source_paths = sorted(
@@ -898,7 +654,6 @@ def main():
         for p in (ROOT / directory).rglob('*')
         if p.suffix in ('.cpp', '.hpp')
     )
-    cli_sources = []
     for path in source_paths:
         rel_path = path.relative_to(ROOT).as_posix()
         try:
@@ -907,25 +662,11 @@ def main():
             errors.append(f'{rel_path}: {exc}')
             continue
         errors.extend(check_source_file(rel_path, content))
-        if rel_path == 'src/app/main.cpp' or (
-            rel_path.startswith('src/frontend/cli/') and rel_path.endswith('.cpp')
-        ):
-            cli_sources.append((rel_path, content))
-
-    cmake_path = ROOT / 'CMakeLists.txt'
-    doc_path = ROOT / 'docs' / 'module-dependencies.md'
-    errors.extend(
-        check_module_dependency_table(
-            cmake_path.read_text(encoding='utf-8'),
-            doc_path.read_text(encoding='utf-8'),
-        )
-    )
 
     markdown_paths = [
         p for p in (ROOT / 'AGENTS.md', ROOT / 'README.md', ROOT / 'GLOSSARY.md')
         if p.exists()
     ] + sorted((ROOT / 'docs').rglob('*.md'))
-    readme_text = None
     for md_path in markdown_paths:
         rel_md = md_path.relative_to(ROOT).as_posix()
         try:
@@ -933,12 +674,7 @@ def main():
         except (OSError, UnicodeError) as exc:
             errors.append(f'{rel_md}: {exc}')
             continue
-        if rel_md == 'README.md':
-            readme_text = md_text
         errors.extend(check_markdown_links(rel_md, md_text, ROOT))
-
-    if readme_text is not None:
-        errors.extend(check_readme_cli_flags(readme_text, cli_sources))
 
     test_paths = sorted(
         p for p in (ROOT / 'tests').rglob('*.cpp')
@@ -958,8 +694,7 @@ def main():
         return 1
     print(
         f'PASS: architecture rules ({len(source_paths)} source files + '
-        f'{len(test_sources)} test files + '
-        f'module dependency table + {len(markdown_paths)} markdown docs)'
+        f'{len(test_sources)} test files + {len(markdown_paths)} markdown docs)'
     )
     return 0
 

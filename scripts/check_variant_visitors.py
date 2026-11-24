@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce Pike's deliberately narrow inline std::visit convention; see docs/variant-visitors.md."""
+"""Enforce Pike's deliberately narrow inline std::visit convention."""
 import pathlib
 import re
 import sys
@@ -118,7 +118,9 @@ def check(source):
                 visitor(i)
             except (Invalid, IndexError) as exc:
                 errors.append(
-                    f'{ts[i][1]}: {exc or "incomplete visit"} (see docs/variant-visitors.md)'
+                    f'{ts[i][1]}: {exc or "incomplete visit"} '
+                    f'(use inline lambda with if constexpr std::is_same_v<T, ...> + '
+                    f'static_assert(kAlwaysFalse<T>, "...") from pike/support/AlwaysFalse.hpp)'
                 )
     return errors
 

@@ -1,10 +1,10 @@
 # Line-Buffered Differential Terminal Renderer
 
-Status: accepted (supersedes [ADR-0003](./0003-ftxui-dom-with-main-screen-scrollback-flow.md))
+Status: accepted (supersedes former ADR-0003 FTXUI renderer)
 
 ## Context
 
-[ADR-0003](./0003-ftxui-dom-with-main-screen-scrollback-flow.md) adopted `ftxui::screen`/`ftxui::dom` for the active bottom region and treated finalized conversation blocks in native terminal scrollback as permanently immutable, forbidding alternate-screen rendering.
+Pike's original FTXUI DOM renderer (former ADR-0003) treated finalized conversation blocks in native terminal scrollback as permanently immutable and forbade alternate-screen rendering.
 
 Full interactive parity with `pi` ([ADR-0008](./0008-pi-external-parity-and-runtime-boundaries.md)) conflicts with both constraints:
 
@@ -16,7 +16,7 @@ FTXUI's cell-grid `Screen` rasterizer does not expose line-level ANSI diffing, s
 
 ## Decision
 
-Supersede [ADR-0003](./0003-ftxui-dom-with-main-screen-scrollback-flow.md) and replace `FTXUI` in `pike_frontend_tui` with an exception-free C++23 **line-buffered differential terminal renderer** modeled directly on `pi-tui`:
+Replace `FTXUI` in `pike_frontend_tui` with an exception-free C++23 **line-buffered differential terminal renderer** modeled directly on `pi-tui`:
 
 - **Line-oriented cached views.** Concrete views (such as `TranscriptView`) render width-bounded ANSI lines (`std::vector<std::string>`) with per-record width/generation caching and explicit invalidation directly into `DifferentialRenderer` (no virtual `Component`/`Container` hierarchy), reusing `utf8proc` for grapheme/display-width measurement (`visibleWidth`, truncation, column slicing, ANSI-preserving wrapping) and `md4c` for Markdown rendering.
 - **Synchronized differential output.** Frame updates wrap writes in Synchronized Output Mode (`\x1b[?2026h` ... `\x1b[?2026l`) and emit minimal line diffs.
@@ -33,7 +33,6 @@ Supersede [ADR-0003](./0003-ftxui-dom-with-main-screen-scrollback-flow.md) and r
 
 ## Consequences
 
-- Once the line-buffered renderer replaces `TerminalRenderer` in `pike_frontend_tui`, `FTXUI` is removed from `CMakeLists.txt`, `cmake/Dependencies.cmake`, `docs/module-dependencies.md`, `scripts/check_architecture_rules.py`, and [ADR-0002](./0002-self-contained-dependencies-and-embedded-quickjs.md), shrinking build time and FetchContent footprint.
-- Until that implementation slice lands, `FTXUI` remains linked in `pike_frontend_tui` so `scripts/check_architecture_rules.py` stays synchronized with the build.
-- `GLOSSARY.md` replaces `Main-Screen Scrollback Flow` with `Fullscreen Mode` and `Main-Screen Mode`.
-- All TUI behavior remains deterministically testable offline through the existing headless PTY harness and pure component-render unit tests.
+- `FTXUI` is retired from the build, shrinking build time and FetchContent footprint.
+- `GLOSSARY.md` defines `Fullscreen Mode` and `Main-Screen Mode`.
+- All TUI behavior remains deterministically testable offline through the headless PTY harness and pure component-render unit tests.
