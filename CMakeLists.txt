@@ -110,6 +110,9 @@ target_link_libraries(pike
   PRIVATE pike_frontend_cli pike_frontend_tui pike_support pike_compile_options
 )
 
+include(GNUInstallDirs)
+install(TARGETS pike RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # ---- Deterministic Test Fixtures & Single Test Binary ----
 
 add_executable(pike_fake_mcp_server tests/support/FakeMcpServer.cpp)

@@ -1,0 +1,94 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & publish Linux x86_64 release
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc
+      CXX: g++
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches CMakeLists.txt version
+        id: version
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "${tag}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "error: tag '${tag}' must match vX.Y.Z or vX.Y.Z-prerelease" >&2
+            exit 1
+          fi
+          tag_base="${BASH_REMATCH[1]}"
+          prerelease="false"
+          if [[ -n "${BASH_REMATCH[2]:-}" ]]; then
+            prerelease="true"
+          fi
+          cmake_version="$(sed -nE 's/^project\(pike VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt)"
+          if [[ -z "${cmake_version}" ]]; then
+            echo "error: could not parse project(pike VERSION ...) from CMakeLists.txt" >&2
+            exit 1
+          fi
+          if [[ "${tag_base}" != "${cmake_version}" ]]; then
+            echo "error: tag '${tag}' (base ${tag_base}) does not match CMakeLists.txt VERSION '${cmake_version}'" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "cmake_version=${cmake_version}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build ccache lld libcurl4-openssl-dev
+
+      - name: Build Release and run full verification
+        env:
+          PIKE_BUILD_DIR: build/release
+          PIKE_BUILD_TYPE: Release
+          PIKE_SKIP_FORMAT_CHECK: "1"
+        run: ./scripts/check.sh
+
+      - name: Verify binary version
+        run: |
+          set -euo pipefail
+          actual="$(./build/release/pike --version)"
+          expected="pike ${{ steps.version.outputs.cmake_version }}"
+          if [[ "${actual}" != "${expected}" ]]; then
+            echo "error: expected '${expected}', got '${actual}'" >&2
+            exit 1
+          fi
+
+      - name: Package release artifact
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          archive="pike-${{ steps.version.outputs.tag }}-linux-x86_64.tar.gz"
+          tar -czf "dist/${archive}" -C build/release pike
+          (cd dist && sha256sum "${archive}" > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=(
+            release create "${{ steps.version.outputs.tag }}"
+            dist/pike-${{ steps.version.outputs.tag }}-linux-x86_64.tar.gz
+            dist/SHA256SUMS
+            --title "pike ${{ steps.version.outputs.tag }}"
+            --generate-notes
+          )
+          if [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"

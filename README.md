@@ -26,7 +26,13 @@ PIKE_PROVIDER=mock ./build/dev/pike -p "hello"
 ./build/dev/pike --model provider/model
 ```
 
-Other presets in [CMakePresets.json](CMakePresets.json): `release`, `clang`, `sanitize`.
+Other presets in [CMakePresets.json](CMakePresets.json): `release`, `clang`, `sanitize`. To install the built binary:
+
+```bash
+cmake --preset release
+cmake --build build/release --target pike
+cmake --install build/release --prefix ~/.local
+```
 
 - Run `./build/dev/pike --help` for the complete CLI reference.
 - Run `/hotkeys` inside the TUI for active keybindings, or inspect `spec/pi/schemas/` and `spec/pi/parity/` for `settings.json`, `keybindings.json`, and `themes/*.json` schemas.
@@ -64,7 +70,6 @@ Source code, `CMakeLists.txt`, `spec/pi/`, and `scripts/check_*.py` are the sing
 ## Limitations and Non-Goals
 
 - **Linux only.** Windows and macOS are out of scope; the core targets `epoll` and POSIX primitives directly.
-- **No packaging.** No `install` target or release artifacts yet.
 - **Local Model Gateway boundary.** Provider accounts, credentials, and upstream routing live in the gateway, not in Pike ([ADR-0011](docs/adr/0011-local-model-gateway-contract.md)). `/model` uses the startup catalog snapshot.
 - **No in-process TypeScript runtime.** Extensibility uses `--mode rpc`, MCP, Skills, Prompt Templates, Themes, and embedded QuickJS-ng Codemode ([ADR-0008](docs/adr/0008-pi-external-parity-and-runtime-boundaries.md)).
 

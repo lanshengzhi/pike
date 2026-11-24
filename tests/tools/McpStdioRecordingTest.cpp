@@ -274,7 +274,8 @@ TEST_CASE(
   // truth (the FakeMcpServer discipline).
   CHECK(
       frames[0].msg ==
-      R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":"0.1.0"}}})");
+      R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":")" PIKE_VERSION_STRING
+      R"("}}})");
   CHECK(frames[1].msg ==
         R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
   CHECK(frames[2].msg == R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
@@ -387,6 +388,10 @@ TEST_CASE(
   // silently. This is the signal that makes a recording a regression net.
   std::string transcript =
       ReadFile(FixturePath("recorded_client_transcript.jsonl"));
+  const std::string version_token = "__PIKE_VERSION__";
+  const std::size_t ver_pos = transcript.find(version_token);
+  REQUIRE(ver_pos != std::string::npos);
+  transcript.replace(ver_pos, version_token.size(), PIKE_VERSION_STRING);
   // The recorded tools/list id, frame 3 of 4, still escaped inside the
   // JSONL "msg" string. Drift it to an id no client would ever send.
   const std::string needle = R"x(\"id\":2)x";
@@ -418,8 +423,17 @@ TEST_CASE("A recorded MCP stdio transcript replays without a live server") {
   // The checked-in transcript pins what the client sends during a full
   // session: initialize -> notifications/initialized -> tools/list ->
   // tools/call. It must itself parse as a recording.
-  const std::string transcript_path =
+  const std::string fixture_path =
       FixturePath("recorded_client_transcript.jsonl");
+  std::string raw_transcript = ReadFile(fixture_path);
+  const std::string version_token = "__PIKE_VERSION__";
+  const std::size_t ver_pos = raw_transcript.find(version_token);
+  REQUIRE(ver_pos != std::string::npos);
+  raw_transcript.replace(ver_pos, version_token.size(), PIKE_VERSION_STRING);
+  TempDir dir;
+  const std::string transcript_path = dir.Path() + "/recorded.jsonl";
+  WriteFile(transcript_path, raw_transcript);
+
   const std::vector<McpRecordedFrame> transcript =
       ReadRecording(transcript_path);
   REQUIRE(transcript.size() == 4);

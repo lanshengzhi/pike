@@ -1,4 +1,4 @@
-{"ts":0,"msg":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"roots\":{\"listChanged\":true}},\"clientInfo\":{\"name\":\"pike\",\"version\":\"0.1.0\"}}}"}
+{"ts":0,"msg":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"roots\":{\"listChanged\":true}},\"clientInfo\":{\"name\":\"pike\",\"version\":\"__PIKE_VERSION__\"}}}"}
 {"ts":0,"msg":"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"}
 {"ts":1,"msg":"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"}
 {"ts":2,"msg":"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}}}"}

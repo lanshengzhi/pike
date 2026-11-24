@@ -184,7 +184,8 @@ TEST_CASE(
   REQUIRE(frames.size() == 3);
   CHECK(
       frames[0] ==
-      R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":"0.1.0"}}})");
+      R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":")" PIKE_VERSION_STRING
+      R"("}}})");
   CHECK(frames[1] == R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
   CHECK(
       frames[2] ==

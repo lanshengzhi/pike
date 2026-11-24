@@ -167,11 +167,16 @@ struct McpIncoming {
 
 // ---- Encoding (single-line JSON, no trailing newline) ----
 
+#ifndef PIKE_VERSION_STRING
+#define PIKE_VERSION_STRING "0.1.0"
+#endif
+
 // The client's initialize params: the negotiated protocol version, the
 // roots capability, and pike's implementation identity. One constant so
 // every transport offers the same capability surface byte-for-byte.
 inline constexpr std::string_view kMcpInitializeParams =
-    R"({"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":"0.1.0"}})";
+    R"({"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":")" PIKE_VERSION_STRING
+    R"("}})";
 
 // Params objects for the fixed client->server methods: the single place
 // the member order and string escaping live, so both transports put the
