@@ -523,3 +523,41 @@ TEST_CASE(
   CHECK(seen_request.starts_with("GET /stream HTTP/1.1\r\n"));
   CHECK(response.find("split-ok") != std::string::npos);
 }
+
+TEST_CASE("CurlDriver aborts cleanly when response headers exceed 64 KiB") {
+  EventLoop loop;
+  LoopbackHttpServer server{loop, [](std::string_view) {
+                              HttpResponseScript script;
+                              // 80 headers x 1024 bytes > 64 KiB before the
+                              // terminating CRLFCRLF.
+                              const std::string val(1024, 'h');
+                              for (int i = 0; i < 80; ++i) {
+                                script.headers.emplace_back(
+                                    "X-Endless-" + std::to_string(i), val);
+                              }
+                              script.chunks = {"never-delivered"};
+                              return script;
+                            }};
+  REQUIRE(server.ok());
+
+  HttpClient driver = HttpClient::CreateUntraced(loop);
+  TransferLog log;
+  bool saw_headers = false;
+  HttpClient::Handlers handlers = LoggingHandlers(log);
+  handlers.on_headers = [&saw_headers](long, std::span<const HttpHeader>) {
+    saw_headers = true;
+  };
+
+  const auto op = driver.Start(
+      HttpRequest{.method = "GET", .url = server.BaseUrl() + "/giant-headers"},
+      std::move(handlers));
+  REQUIRE(op.has_value());
+  REQUIRE(loop.RunUntil(*op, EventLoop::Now() + 5s).has_value());
+
+  CHECK(log.completed);
+  CHECK_FALSE(saw_headers);
+  CHECK(log.chunks.empty());
+  REQUIRE_FALSE(log.outcome.ok());
+  CHECK(log.outcome.error.code == pike::ErrorCode::kProtocolError);
+  CHECK(driver.InFlightCount() == 0);
+}

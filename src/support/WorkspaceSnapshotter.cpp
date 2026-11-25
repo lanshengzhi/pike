@@ -1,5 +1,9 @@
 #include "pike/support/WorkspaceSnapshotter.hpp"
 
+#include "pike/support/OffloadPool.hpp"
+
+#include <unistd.h>
+
 #include <array>
 #include <coroutine>
 #include <cstdint>
@@ -177,6 +181,90 @@ Task<Result<ProcDriver::Outcome>> RunGit(
                                  std::move(token)};
 }
 
+constexpr std::uintmax_t kMaxUntrackedSnapshotBytes = 16ULL * 1024ULL * 1024ULL;
+
+std::string NextShadowOpTag() {
+  static std::uint64_t next_seq = 0;
+  const std::uint64_t seq = ++next_seq;
+  return std::to_string(static_cast<long long>(::getpid())) + "." +
+         std::to_string(seq);
+}
+
+struct ScopedTempShadowIndex {
+  fs::path index_path{};
+  fs::path lock_path{};
+
+  ScopedTempShadowIndex(fs::path idx, fs::path lck) noexcept
+      : index_path(std::move(idx)), lock_path(std::move(lck)) {}
+
+  ~ScopedTempShadowIndex() {
+    std::error_code ec;
+    if (!index_path.empty()) {
+      (void)fs::remove(index_path, ec);
+    }
+    if (!lock_path.empty()) {
+      (void)fs::remove(lock_path, ec);
+    }
+  }
+
+  ScopedTempShadowIndex(const ScopedTempShadowIndex&) = delete;
+  ScopedTempShadowIndex& operator=(const ScopedTempShadowIndex&) = delete;
+  ScopedTempShadowIndex(ScopedTempShadowIndex&&) = delete;
+  ScopedTempShadowIndex& operator=(ScopedTempShadowIndex&&) = delete;
+};
+
+void PublishBaseIndexCacheBestEffort(const fs::path& temp_index,
+                                     const fs::path& shadow_dir,
+                                     std::string_view op_tag) {
+  std::error_code ec;
+  if (!fs::is_regular_file(temp_index, ec) || ec) {
+    return;
+  }
+  const fs::path staging =
+      shadow_dir / ("index.base.tmp." + std::string{op_tag});
+  const fs::path base_index = shadow_dir / "index.base";
+  if (!fs::copy_file(temp_index, staging, fs::copy_options::overwrite_existing,
+                     ec) ||
+      ec) {
+    (void)fs::remove(staging, ec);
+    return;
+  }
+  fs::rename(staging, base_index, ec);
+  if (ec) {
+    (void)fs::remove(staging, ec);
+  }
+}
+
+std::vector<std::string> CollectOversizedUntrackedPaths(
+    const fs::path& toplevel, std::string_view nul_separated) {
+  std::vector<std::string> oversized;
+  std::error_code ec;
+  const fs::path norm_top = toplevel.lexically_normal();
+  std::size_t pos = 0;
+  while (pos < nul_separated.size()) {
+    const std::size_t nul = nul_separated.find('\0', pos);
+    const std::string_view rel = nul == std::string_view::npos
+                                     ? nul_separated.substr(pos)
+                                     : nul_separated.substr(pos, nul - pos);
+    pos = nul == std::string_view::npos ? nul_separated.size() : nul + 1;
+    if (rel.empty()) {
+      continue;
+    }
+    const fs::path candidate = (norm_top / fs::path{rel}).lexically_normal();
+    const fs::file_status st = fs::symlink_status(candidate, ec);
+    if (ec || st.type() != fs::file_type::regular) {
+      ec.clear();
+      continue;
+    }
+    const std::uintmax_t sz = fs::file_size(candidate, ec);
+    if (!ec && sz > kMaxUntrackedSnapshotBytes) {
+      oversized.emplace_back(rel);
+    }
+    ec.clear();
+  }
+  return oversized;
+}
+
 bool IsSubpathWithinRoot(const fs::path& candidate, const fs::path& root) {
   const std::string cand_s = candidate.lexically_normal().generic_string();
   const std::string root_s = root.lexically_normal().generic_string();
@@ -202,6 +290,17 @@ void RemoveUntrackedFilesFromNullList(const fs::path& toplevel,
     if (!IsSubpathWithinRoot(target, norm_top)) {
       continue;
     }
+    // Never delete oversized (>16 MiB) regular files that CaptureTree
+    // intentionally excluded from the snapshot index.
+    const fs::file_status st = fs::symlink_status(target, ec);
+    if (!ec && st.type() == fs::file_type::regular) {
+      const std::uintmax_t sz = fs::file_size(target, ec);
+      if (!ec && sz > kMaxUntrackedSnapshotBytes) {
+        continue;
+      }
+    }
+    ec.clear();
+
     (void)fs::remove_all(target, ec);
     fs::path parent = target.parent_path();
     while (IsSubpathWithinRoot(parent, norm_top)) {
@@ -221,11 +320,13 @@ void RemoveUntrackedFilesFromNullList(const fs::path& toplevel,
 WorkspaceSnapshotter::WorkspaceSnapshotter(EventLoop& loop,
                                            ProcDriver& proc_driver,
                                            std::string workspace_root,
-                                           std::string snapshots_dir)
+                                           std::string snapshots_dir,
+                                           OffloadPool* offload_pool)
     : loop_(loop),
       proc_driver_(proc_driver),
       workspace_root_(std::move(workspace_root)),
-      snapshots_dir_(std::move(snapshots_dir)) {}
+      snapshots_dir_(std::move(snapshots_dir)),
+      offload_pool_(offload_pool) {}
 
 Task<Result<std::optional<std::string>>> WorkspaceSnapshotter::CaptureTree(
     CancelToken cancel_token) {
@@ -264,20 +365,64 @@ Task<Result<std::optional<std::string>>> WorkspaceSnapshotter::CaptureTree(
                    "Failed to create snapshot shadow directory '" +
                        shadow_dir.string() + "': " + ec.message());
   }
-  const fs::path shadow_index = shadow_dir / "index";
-  const fs::path shadow_lock = shadow_dir / "index.lock";
-  (void)fs::remove(shadow_lock, ec);
 
-  if (!fs::exists(shadow_index, ec)) {
+  const std::string op_tag = NextShadowOpTag();
+  const fs::path temp_index = shadow_dir / ("index." + op_tag);
+  const fs::path temp_lock = shadow_dir / ("index." + op_tag + ".lock");
+  ScopedTempShadowIndex temp_guard{temp_index, temp_lock};
+
+  // Detect untracked non-ignored files > 16 MiB against the real repository
+  // index (read-only with GIT_OPTIONAL_LOCKS=0) so huge build artifacts never
+  // bloat .git/objects.
+  std::vector<std::string> oversized_untracked;
+  auto untracked_res = co_await RunGit(
+      loop_, proc_driver_, toplevel, std::nullopt,
+      {"ls-files", "--others", "--exclude-standard", "-z"}, cancel_token);
+  if (!untracked_res.has_value()) {
+    co_return std::unexpected(untracked_res.error());
+  }
+  if (untracked_res->reason == ProcDriver::ExitReason::kExited &&
+      untracked_res->exit_code == 0 && !untracked_res->stdout_data.empty()) {
+    if (offload_pool_ != nullptr) {
+      std::string nul_list = std::move(untracked_res->stdout_data);
+      PIKE_CO_ASSIGN_OR_RETURN(
+          oversized_untracked,
+          co_await offload_pool_->Run(
+              [toplevel, list = std::move(
+                             nul_list)]() -> Result<std::vector<std::string>> {
+                return CollectOversizedUntrackedPaths(fs::path{toplevel}, list);
+              },
+              cancel_token));
+    } else {
+      oversized_untracked = CollectOversizedUntrackedPaths(
+          fs::path{toplevel}, untracked_res->stdout_data);
+    }
+  }
+
+  const fs::path base_index = shadow_dir / "index.base";
+  bool seeded = false;
+  if (oversized_untracked.empty() && fs::is_regular_file(base_index, ec) &&
+      !ec) {
+    seeded = fs::copy_file(base_index, temp_index,
+                           fs::copy_options::overwrite_existing, ec) &&
+             !ec;
+    ec.clear();
+  }
+  if (!seeded) {
     // Seed from HEAD if the repository has at least one commit; ignore failure
     // on unborn branches so `git add -A` initializes a fresh shadow index.
-    (void)co_await RunGit(loop_, proc_driver_, toplevel, shadow_index.string(),
+    (void)co_await RunGit(loop_, proc_driver_, toplevel, temp_index.string(),
                           {"read-tree", "HEAD"}, cancel_token);
   }
 
+  std::vector<std::string> add_args{"add", "-A", "--", "."};
+  for (const std::string& rel : oversized_untracked) {
+    add_args.push_back(":(top,literal,exclude)" + rel);
+  }
+
   auto add_res =
-      co_await RunGit(loop_, proc_driver_, toplevel, shadow_index.string(),
-                      {"add", "-A", "--", "."}, cancel_token);
+      co_await RunGit(loop_, proc_driver_, toplevel, temp_index.string(),
+                      std::move(add_args), cancel_token);
   if (!add_res.has_value()) {
     co_return std::unexpected(add_res.error());
   }
@@ -289,7 +434,7 @@ Task<Result<std::optional<std::string>>> WorkspaceSnapshotter::CaptureTree(
   }
 
   auto tree_res =
-      co_await RunGit(loop_, proc_driver_, toplevel, shadow_index.string(),
+      co_await RunGit(loop_, proc_driver_, toplevel, temp_index.string(),
                       {"write-tree"}, cancel_token);
   if (!tree_res.has_value()) {
     co_return std::unexpected(tree_res.error());
@@ -307,6 +452,25 @@ Task<Result<std::optional<std::string>>> WorkspaceSnapshotter::CaptureTree(
         ErrorCode::kParseError,
         "git write-tree returned invalid tree SHA: '" + tree_sha + "'");
   }
+
+  // Pin captured tree under refs/pike/snapshots/<tree_sha> (with
+  // GIT_OPTIONAL_LOCKS=0 set by RunGit) so `git gc` never prunes active
+  // checkpoints.
+  auto pin_res = co_await RunGit(
+      loop_, proc_driver_, toplevel, std::nullopt,
+      {"update-ref", "refs/pike/snapshots/" + tree_sha, tree_sha},
+      cancel_token);
+  if (!pin_res.has_value()) {
+    co_return std::unexpected(pin_res.error());
+  }
+  if (pin_res->reason != ProcDriver::ExitReason::kExited ||
+      pin_res->exit_code != 0) {
+    co_return Fail(ErrorCode::kSubprocessFailed,
+                   "git update-ref for snapshot failed: " +
+                       TrimAsciiWhitespace(pin_res->stderr_data));
+  }
+
+  PublishBaseIndexCacheBestEffort(temp_index, shadow_dir, op_tag);
   co_return std::optional<std::string>{tree_sha};
 }
 
@@ -341,13 +505,19 @@ Task<Status> WorkspaceSnapshotter::RestoreTree(std::string_view tree_sha,
   const fs::path shadow_dir =
       fs::path{snapshots_dir_} / ComputeWorkspaceHashHex(toplevel);
   (void)fs::create_directories(shadow_dir, ec);
-  const fs::path shadow_index = shadow_dir / "index";
-  const fs::path shadow_lock = shadow_dir / "index.lock";
-  (void)fs::remove(shadow_lock, ec);
-  (void)fs::remove(shadow_index, ec);
+  if (ec) {
+    co_return Fail(ErrorCode::kIoError,
+                   "Failed to create snapshot shadow directory '" +
+                       shadow_dir.string() + "': " + ec.message());
+  }
+
+  const std::string op_tag = NextShadowOpTag();
+  const fs::path temp_index = shadow_dir / ("index." + op_tag);
+  const fs::path temp_lock = shadow_dir / ("index." + op_tag + ".lock");
+  ScopedTempShadowIndex temp_guard{temp_index, temp_lock};
 
   auto read_res =
-      co_await RunGit(loop_, proc_driver_, toplevel, shadow_index.string(),
+      co_await RunGit(loop_, proc_driver_, toplevel, temp_index.string(),
                       {"read-tree", clean_sha}, cancel_token);
   if (!read_res.has_value()) {
     co_return std::unexpected(read_res.error());
@@ -360,19 +530,29 @@ Task<Status> WorkspaceSnapshotter::RestoreTree(std::string_view tree_sha,
   }
 
   auto others_res = co_await RunGit(
-      loop_, proc_driver_, toplevel, shadow_index.string(),
+      loop_, proc_driver_, toplevel, temp_index.string(),
       {"ls-files", "--others", "--exclude-standard", "-z"}, cancel_token);
   if (!others_res.has_value()) {
     co_return std::unexpected(others_res.error());
   }
   if (others_res->reason == ProcDriver::ExitReason::kExited &&
-      others_res->exit_code == 0) {
-    RemoveUntrackedFilesFromNullList(fs::path{toplevel},
-                                     others_res->stdout_data);
+      others_res->exit_code == 0 && !others_res->stdout_data.empty()) {
+    if (offload_pool_ != nullptr) {
+      std::string nul_list = std::move(others_res->stdout_data);
+      PIKE_CO_TRY(co_await offload_pool_->Run(
+          [toplevel, list = std::move(nul_list)]() -> Status {
+            RemoveUntrackedFilesFromNullList(fs::path{toplevel}, list);
+            return Ok();
+          },
+          cancel_token));
+    } else {
+      RemoveUntrackedFilesFromNullList(fs::path{toplevel},
+                                       others_res->stdout_data);
+    }
   }
 
   auto checkout_res =
-      co_await RunGit(loop_, proc_driver_, toplevel, shadow_index.string(),
+      co_await RunGit(loop_, proc_driver_, toplevel, temp_index.string(),
                       {"checkout-index", "-a", "-f"}, cancel_token);
   if (!checkout_res.has_value()) {
     co_return std::unexpected(checkout_res.error());
@@ -384,6 +564,7 @@ Task<Status> WorkspaceSnapshotter::RestoreTree(std::string_view tree_sha,
                        TrimAsciiWhitespace(checkout_res->stderr_data));
   }
 
+  PublishBaseIndexCacheBestEffort(temp_index, shadow_dir, op_tag);
   co_return Ok();
 }
 

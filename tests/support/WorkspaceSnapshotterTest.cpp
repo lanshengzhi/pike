@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Task.hpp"
 #include "pike/support/WorkspaceSnapshotter.hpp"
@@ -158,4 +159,100 @@ TEST_CASE(
   CHECK(ReadTextFile(repo / ".git" / "index") == real_index_before);
   CHECK(RunCmdSync(loop, driver, repo, {"git", "rev-parse", "HEAD"}) ==
         head_before);
+}
+
+TEST_CASE(
+    "WorkspaceSnapshotter: concurrent shadow indices, >16 MiB untracked skip, "
+    "refs/pike/snapshots GC pinning, and OffloadPool cleanup") {
+  SnapTempDir tmp;
+  const fs::path repo = tmp.path / "repo";
+  const fs::path snaps = tmp.path / "snapshots";
+  std::error_code ec;
+  (void)fs::create_directories(repo, ec);
+
+  pike::EventLoop loop;
+  pike::ProcDriver driver{loop};
+  auto pool_res = pike::OffloadPool::CreateInline(loop);
+  REQUIRE(pool_res.has_value());
+  pike::OffloadPool& pool = **pool_res;
+
+  (void)RunCmdSync(loop, driver, repo, {"git", "init"});
+  (void)RunCmdSync(loop, driver, repo,
+                   {"git", "config", "user.email", "test@pike.dev"});
+  (void)RunCmdSync(loop, driver, repo, {"git", "config", "user.name", "Pike"});
+  WriteTextFile(repo / "base.txt", "v1\n");
+  (void)RunCmdSync(loop, driver, repo, {"git", "add", "base.txt"});
+  (void)RunCmdSync(loop, driver, repo, {"git", "commit", "-m", "init"});
+
+  WriteTextFile(repo / "small_untracked.txt", "small-payload\n");
+
+  // Create an untracked file > 16 MiB (17 MiB) so CaptureTree skips it instead
+  // of bloating .git/objects.
+  const fs::path huge_file = repo / "huge_artifact.bin";
+  {
+    std::ofstream out{huge_file, std::ios::binary | std::ios::trunc};
+    out.put('H');
+  }
+  fs::resize_file(huge_file, 17ULL * 1024ULL * 1024ULL, ec);
+  REQUIRE(!ec);
+
+  pike::WorkspaceSnapshotter snap_a{loop, driver, repo.string(), snaps.string(),
+                                    &pool};
+  pike::WorkspaceSnapshotter snap_b{loop, driver, repo.string(), snaps.string(),
+                                    &pool};
+
+  // Run two concurrent CaptureTree operations on the same repo!
+  auto run_both = [](pike::WorkspaceSnapshotter& a,
+                     pike::WorkspaceSnapshotter& b)
+      -> pike::Task<std::tuple<pike::Result<std::optional<std::string>>,
+                               pike::Result<std::optional<std::string>>>> {
+    co_return co_await pike::WhenAll(a.CaptureTree(), b.CaptureTree());
+  };
+  auto [res_a, res_b] = RunTaskSync(loop, run_both(snap_a, snap_b));
+  REQUIRE(res_a.has_value());
+  REQUIRE(res_b.has_value());
+  REQUIRE(res_a->has_value());
+  REQUIRE(res_b->has_value());
+  CHECK(**res_a == **res_b);
+  const std::string tree_sha = **res_a;
+
+  // Verify temporary per-operation shadow index files were cleaned up via RAII.
+  for (fs::recursive_directory_iterator it{snaps, ec}, end; !ec && it != end;
+       it.increment(ec)) {
+    const std::string fname = it->path().filename().string();
+    CHECK(!fname.ends_with(".lock"));
+    if (fname.starts_with("index.")) {
+      CHECK(fname == "index.base");
+    }
+  }
+
+  // Verify small_untracked.txt is in the tree, while huge_artifact.bin (>16
+  // MiB) was excluded from .git/objects!
+  const std::string ls_tree = RunCmdSync(
+      loop, driver, repo, {"git", "ls-tree", "-r", "--name-only", tree_sha});
+  CHECK(ls_tree.find("base.txt") != std::string::npos);
+  CHECK(ls_tree.find("small_untracked.txt") != std::string::npos);
+  CHECK(ls_tree.find("huge_artifact.bin") == std::string::npos);
+
+  // Verify tree is pinned under refs/pike/snapshots/<tree_sha> and survives
+  // aggressive `git gc --prune=now` even after small_untracked.txt is deleted!
+  const std::string pinned_ref =
+      RunCmdSync(loop, driver, repo,
+                 {"git", "rev-parse", "refs/pike/snapshots/" + tree_sha});
+  CHECK(pinned_ref.starts_with(tree_sha));
+
+  WriteTextFile(repo / "base.txt", "mutated\n");
+  (void)fs::remove(repo / "small_untracked.txt", ec);
+  WriteTextFile(repo / "extra_dir" / "ephemeral.txt", "remove-via-offload\n");
+  (void)RunCmdSync(loop, driver, repo, {"git", "gc", "--prune=now", "--quiet"});
+
+  // RestoreTree must succeed after `git gc --prune=now`, clean up ephemeral
+  // untracked files via OffloadPool, and leave huge_artifact.bin intact.
+  const pike::Status restored = RunTaskSync(loop, snap_a.RestoreTree(tree_sha));
+  REQUIRE(restored.has_value());
+  CHECK(ReadTextFile(repo / "base.txt") == "v1\n");
+  CHECK(ReadTextFile(repo / "small_untracked.txt") == "small-payload\n");
+  CHECK(!fs::exists(repo / "extra_dir" / "ephemeral.txt", ec));
+  CHECK(fs::exists(huge_file, ec));
+  CHECK(fs::file_size(huge_file, ec) == 17ULL * 1024ULL * 1024ULL);
 }

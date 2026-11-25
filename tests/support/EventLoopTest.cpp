@@ -495,3 +495,50 @@ TEST_CASE("EventLoop RunUntil timeout reports pending reactor state") {
   CHECK(message.find("\n  fd " + std::to_string(pipe.read_fd) + ": EPOLLIN") !=
         std::string::npos);
 }
+
+TEST_CASE(
+    "EventLoop: 10000 CreateOp and Complete cycles without RunUntil keep "
+    "memory bounded") {
+  EventLoop loop;
+
+  // Sequential CreateOp() + Complete() cycles without RunUntil.
+  pike::OpId last_op = 0;
+  for (int i = 0; i < 10'000; ++i) {
+    const pike::OpId op = loop.CreateOp();
+    CHECK(!loop.IsComplete(op));
+    loop.Complete(op);
+    last_op = op;
+  }
+  CHECK(loop.IsComplete(last_op));
+  CHECK(loop.PendingOpCount() == 0);
+  CHECK(loop.PendingOpBucketCount() <= 64);
+
+  // Concurrent burst of 10,000 pending ops followed by Complete() without
+  // RunUntil shrinks the hash table back to bounded capacity.
+  std::vector<pike::OpId> burst;
+  burst.reserve(10'000);
+  for (int i = 0; i < 10'000; ++i) {
+    burst.push_back(loop.CreateOp());
+  }
+  CHECK(loop.PendingOpCount() == 10'000);
+  for (const pike::OpId op : burst) {
+    loop.Complete(op);
+  }
+  CHECK(loop.PendingOpCount() == 0);
+  CHECK(loop.PendingOpBucketCount() <= 64);
+  CHECK(loop.DescribePending().starts_with(
+      "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+
+  // Timed-out RunUntil cleans up its waiter and releases pending state once the
+  // operation eventually resolves.
+  const pike::OpId slow_op = loop.CreateOp();
+  const pike::Status timed_out = loop.RunUntil(slow_op, EventLoop::Now() - 1ms);
+  REQUIRE(!timed_out.has_value());
+  CHECK(timed_out.error().code == pike::ErrorCode::kTimeout);
+  CHECK(!loop.IsComplete(slow_op));
+  CHECK(loop.PendingOpCount() == 1);
+  loop.Complete(slow_op);
+  CHECK(loop.IsComplete(slow_op));
+  CHECK(loop.PendingOpCount() == 0);
+  REQUIRE(loop.RunUntil(slow_op, EventLoop::Now() + 1s).has_value());
+}

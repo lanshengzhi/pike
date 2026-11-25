@@ -27,8 +27,7 @@ struct HttpHeader {
 [[nodiscard]] std::optional<std::string_view> FindHttpHeader(
     std::span<const HttpHeader> headers, std::string_view name) noexcept;
 
-// Buffered outcome of one HTTP transfer (HttpClient::StartBuffered or
-// HttpClient::Send).
+// Buffered outcome of one HTTP transfer (HttpClient::StartBuffered).
 struct HttpResponse {
   long http_status{0};
   std::vector<HttpHeader> headers{};
@@ -65,8 +64,8 @@ struct HttpTransferResult {
 
 // Reactor-driven HTTP/SSE client shared by pike_ai provider adapters and
 // pike_tools (McpHttpClient, McpOAuth). Composes libcurl's multi-socket
-// interface with optional PIKE_TRACE recording and buffered/synchronous
-// transfer helpers. <curl/curl.h> never appears in this header.
+// interface with optional PIKE_TRACE recording and buffered transfer helpers.
+// <curl/curl.h> never appears in this header.
 //
 // Automatic trace activation: Create() reads PIKE_TRACE once. When
 // PIKE_TRACE=<path> is set, every transfer started through this client is
@@ -137,11 +136,6 @@ class HttpClient {
   // body/header callbacks.
   [[nodiscard]] bool Cancel(OpId op) noexcept;
   [[nodiscard]] std::size_t InFlightCount() const noexcept;
-
-  // Synchronous buffered transfer pumped on the reactor thread (recorded when
-  // Tracing()). `max_response_bytes == 0` disables truncation.
-  [[nodiscard]] Result<HttpResponse> Send(HttpRequest request,
-                                          std::size_t max_response_bytes = 0);
 
   // True exactly when PIKE_TRACE was set and writable at Create() time.
   [[nodiscard]] bool Tracing() const noexcept;

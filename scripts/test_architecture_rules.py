@@ -302,14 +302,11 @@ expect_fail(
 )
 
 # 5. Reactor-native async core: no RunUntil in src/support, src/config, src/ai, src/session, src/tools
-#    (except EventLoop.{hpp,cpp} and HttpClient.cpp)
+#    (except EventLoop.{hpp,cpp})
 expect_pass(
-    "frontend, EventLoop, and HttpClient::Send may call RunUntil",
+    "frontend and EventLoop may call RunUntil",
     rules.check_no_run_until(
         "src/frontend/cli/PrintMode.cpp",
-        'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
-    ) + rules.check_no_run_until(
-        "src/support/HttpClient.cpp",
         'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
     ) + rules.check_no_run_until(
         "src/support/EventLoop.cpp",
@@ -318,6 +315,14 @@ expect_pass(
         "include/pike/support/EventLoop.hpp",
         'Status RunUntil(OpId target, Deadline deadline);\n',
     ),
+)
+expect_fail(
+    "src/support/HttpClient.cpp must not call RunUntil",
+    rules.check_no_run_until(
+        "src/support/HttpClient.cpp",
+        'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
+    ),
+    "forbidden EventLoop::RunUntil",
 )
 expect_pass(
     "RunUntil in comments or string literals in core layers is ignored",
@@ -509,7 +514,10 @@ expect_pass(
         'std::error_code ec;\n'
         'bool ok = fs::exists(fs::path{p}, ec);\n'
         'fs::rename(a, b, ec);\n'
-        'auto cwd = std::filesystem::current_path(ec);\n',
+        'auto cwd = std::filesystem::current_path(ec);\n'
+        'fs::directory_iterator it{p, fs::directory_options::skip_permission_denied, ec};\n'
+        'const fs::directory_iterator end{};\n'
+        'for (fs::recursive_directory_iterator rit(p, ec), rend; rit != rend; rit.increment(ec)) {}\n',
     ),
 )
 expect_fail(
@@ -543,6 +551,22 @@ expect_fail(
         'std::filesystem::rename(a, b);\n',
     ),
     "std::filesystem::rename()",
+)
+expect_fail(
+    "rejects 1-argument throwing fs::directory_iterator(p)",
+    rules.check_no_throwing_stdlib(
+        "src/support/WorkspaceSnapshotter.cpp",
+        'for (const auto& entry : fs::directory_iterator(p)) { (void)entry; }\n',
+    ),
+    "std::filesystem::directory_iterator",
+)
+expect_fail(
+    "rejects 1-argument throwing std::filesystem::recursive_directory_iterator(p)",
+    rules.check_no_throwing_stdlib(
+        "src/tools/BuiltinSearchTools.cpp",
+        'std::filesystem::recursive_directory_iterator it{p};\n',
+    ),
+    "std::filesystem::recursive_directory_iterator",
 )
 
 # 12. No bare NOLINT comments without explicit check names
