@@ -117,6 +117,13 @@ class SqliteSessionStore {
       std::string_view record_id_override = {},
       std::string_view timestamp_iso = {});
 
+  // Commits a linear chain of records starting from `initial_parent_id` inside
+  // a single `BEGIN IMMEDIATE ... COMMIT` transaction and returns the allocated
+  // record IDs in order.
+  [[nodiscard]] Result<std::vector<std::string>> AppendBatch(
+      std::string_view session_id, std::string_view initial_parent_id,
+      std::span<const ConversationRecord> records);
+
   // Updates `sessions.active_cursor_id` when switching branches or forking
   // within a session.
   [[nodiscard]] Status UpdateActiveCursor(std::string_view session_id,

@@ -5,6 +5,7 @@
 #include <pike/ai/MockAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
 #include "ConversationHistory.hpp"
+#include "ReadModelBroker.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
 #include <pike/session/SessionCoordinator.hpp>
@@ -1684,4 +1685,126 @@ TEST_CASE(
   REQUIRE(!glz::read_json(fallback_doc, fallback_encoded));
   CHECK(fallback_doc["timestamp"].get_string() == "1970-01-01T00:00:00.000Z");
   CHECK(fallback_doc["parent_id"].get_string() == "r1");
+}
+
+TEST_CASE(
+    "ReadModel queries: ComputeSessionStats does not reprice historical turns "
+    "from a different model with active_model pricing") {
+  ReadModelBase base;
+  base.session_id = "s-multi-model-pricing";
+  base.records = {
+      ReadRecord{
+          .id = "a_cheap",
+          .parent_id = "",
+          .record =
+              AssistantTurnRecord{
+                  .text = "cheap reply",
+                  .model = "gemini-2.5-flash",
+                  .usage =
+                      pike::ai::TokenUsage{
+                          .input = 1'000'000,
+                          .output = 1'000'000,
+                          .total_tokens = 2'000'000,
+                      },
+                  .stop_reason = "stop",
+              },
+      },
+      ReadRecord{
+          .id = "u_cheap",
+          .parent_id = "a_cheap",
+          .record =
+              pike::session::UsageRecord{
+                  .kind = "subagent",
+                  .model = "gemini-2.5-flash",
+                  .usage = pike::ai::TokenUsage{.input = 500'000,
+                                                .total_tokens = 500'000},
+              },
+      },
+      ReadRecord{
+          .id = "a_expensive",
+          .parent_id = "u_cheap",
+          .record =
+              AssistantTurnRecord{
+                  .model = "claude-opus-4-6",
+                  .usage =
+                      pike::ai::TokenUsage{
+                          .input = 100'000,
+                          .output = 10'000,
+                          .total_tokens = 110'000,
+                      },
+                  .stop_reason = "tool_calls",
+                  .blocks = {pike::ai::ToolUseBlock{
+                      .id = "tc1", .name = "read", .input_json = "{}"}},
+              },
+      },
+  };
+  base.lineage = {"a_cheap", "u_cheap", "a_expensive"};
+
+  pike::ai::ModelInfo active_opus{
+      .id = "claude-opus-4-6",
+      .context_window = 200'000,
+      .pricing =
+          pike::ai::ModelPricing{
+              .input_per_million = 15.0,
+              .output_per_million = 75.0,
+          },
+  };
+
+  const pike::session::SessionStats stats =
+      pike::session::ComputeSessionStats(base, active_opus);
+  CHECK(stats.total_tokens == 2'610'000);
+  CHECK(stats.tool_calls == 1);
+  // Only `a_expensive` (100k * $15/M + 10k * $75/M = $1.50 + $0.75 = $2.25)
+  // matches active_opus; `a_cheap` and `u_cheap` ("gemini-2.5-flash") are NOT
+  // falsely repriced as $90+!
+  CHECK(stats.total_cost_usd == doctest::Approx(2.25));
+}
+
+TEST_CASE(
+    "ReadModelBroker: live-only subscriptions hoard zero pending snapshots or "
+    "patches and queued subscriptions lazily share initial Base") {
+  ReadModelBase initial;
+  initial.session_id = "s-broker-lean";
+  initial.records.push_back(ReadRecord{
+      .id = "r0",
+      .record = UserPromptRecord{.text = std::string(8192, 'x')},
+  });
+
+  pike::session::ReadModelBroker broker{initial, /*default_capacity=*/32};
+
+  std::size_t zero_cap_events = 0;
+  std::size_t sentinel_events = 0;
+  const std::uint64_t live_zero_id =
+      broker.Subscribe(0, [&](const ReadModelEvent&) { ++zero_cap_events; });
+  const std::uint64_t live_sentinel_id =
+      broker.Subscribe(pike::session::kLiveOnlySubscription,
+                       [&](const ReadModelEvent&) { ++sentinel_events; });
+  const std::uint64_t poll_id = broker.Subscribe(0, {});
+
+  CHECK(zero_cap_events == 1);
+  CHECK(sentinel_events == 1);
+  CHECK(broker.PendingEventCount(live_zero_id) == 0);
+  CHECK(broker.PendingEventCount(live_sentinel_id) == 0);
+  CHECK(broker.PendingEventCount(poll_id) == 1);
+
+  for (int i = 0; i < 20; ++i) {
+    broker.Publish(AssistantTextDelta{.text = "tok"});
+  }
+
+  CHECK(zero_cap_events == 21);
+  CHECK(sentinel_events == 21);
+  CHECK(broker.PendingEventCount(live_zero_id) == 0);
+  CHECK(broker.PendingEventCount(live_sentinel_id) == 0);
+  CHECK(!broker.Overflowed(live_zero_id));
+  CHECK(!broker.Overflowed(live_sentinel_id));
+  CHECK(broker.Drain(live_zero_id).empty());
+  CHECK(broker.Drain(live_sentinel_id).empty());
+
+  // Polling subscriber still reconstructs the exact initial Base (rev 0) + 20
+  // patches to reach the live state.
+  MirroredStream polled;
+  polled.Ingest(broker.Drain(poll_id));
+  CHECK(polled.failure.empty());
+  CHECK(polled.bases == 1);
+  CHECK(polled.state == broker.State());
 }
