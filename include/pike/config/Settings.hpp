@@ -53,18 +53,10 @@ struct SandboxPolicyConfig {
   bool operator==(const SandboxPolicyConfig&) const = default;
 };
 
-struct CompactionModelOverride {
-  std::optional<std::size_t> reserve_tokens{};
-  std::optional<std::size_t> keep_recent_tokens{};
-
-  bool operator==(const CompactionModelOverride&) const = default;
-};
-
 struct CompactionSettings {
   bool enabled{true};
   std::size_t reserve_tokens{16384};
   std::size_t keep_recent_tokens{20000};
-  std::map<std::string, CompactionModelOverride> model_overrides{};
 
   bool operator==(const CompactionSettings&) const = default;
 };
@@ -76,20 +68,11 @@ struct BranchSummarySettings {
   bool operator==(const BranchSummarySettings&) const = default;
 };
 
-struct ProviderRetrySettings {
-  std::optional<std::uint64_t> timeout_ms{};
-  std::optional<std::uint32_t> max_retries{};
-  std::uint64_t max_retry_delay_ms{60000};
-
-  bool operator==(const ProviderRetrySettings&) const = default;
-};
-
 struct RetrySettings {
   bool enabled{true};
   std::uint32_t max_retries{3};
   std::uint64_t base_delay_ms{2000};
   std::uint64_t max_agent_delay_ms{60000};
-  ProviderRetrySettings provider{};
 
   bool operator==(const RetrySettings&) const = default;
 };

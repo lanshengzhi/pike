@@ -208,9 +208,13 @@ glz::generic::array_t BuildAssistantBlocksArray(const ModelMessage& msg) {
 
 class AnthropicStreamDecoder {
  public:
-  AnthropicStreamDecoder(ProviderAdapter::EventCallback on_event,
-                         std::optional<ModelPricing> pricing)
-      : on_event_(std::move(on_event)), pricing_(std::move(pricing)) {}
+  AnthropicStreamDecoder(
+      ProviderAdapter::EventCallback on_event,
+      std::optional<ModelPricing> pricing,
+      std::size_t max_buffer_bytes = SseParser::kDefaultMaxBufferBytes)
+      : on_event_(std::move(on_event)),
+        pricing_(std::move(pricing)),
+        max_buffer_bytes_(max_buffer_bytes) {}
 
   [[nodiscard]] bool emitted_any() const noexcept { return emitted_any_; }
 
@@ -242,8 +246,7 @@ class AnthropicStreamDecoder {
       return pike::Ok();
     }
     if (type == "content_block_delta") {
-      HandleContentBlockDelta(obj);
-      return pike::Ok();
+      return HandleContentBlockDelta(obj);
     }
     if (type == "content_block_stop") {
       HandleContentBlockStop(obj);
@@ -386,11 +389,11 @@ class AnthropicStreamDecoder {
     }
   }
 
-  void HandleContentBlockDelta(const glz::generic::object_t& obj) {
+  pike::Status HandleContentBlockDelta(const glz::generic::object_t& obj) {
     const std::size_t index = ReadBlockIndex(obj);
     const auto* dobj = FindObject(obj, "delta");
     if (dobj == nullptr) {
-      return;
+      return pike::Ok();
     }
     const std::string dtype = FindString(*dobj, "type").value_or("");
     if (dtype == "text_delta") {
@@ -398,25 +401,35 @@ class AnthropicStreamDecoder {
           piece.has_value() && !piece->empty()) {
         Emit(TextDelta{.text = *piece});
       }
-      return;
+      return pike::Ok();
     }
     if (dtype == "thinking_delta") {
       if (const auto piece = FindString(*dobj, "thinking");
           piece.has_value() && !piece->empty()) {
         Emit(ReasoningDelta{.text = *piece});
       }
-      return;
+      return pike::Ok();
     }
     if (dtype == "signature_delta") {
       if (const auto piece = FindString(*dobj, "signature");
           piece.has_value() && !piece->empty()) {
         Emit(ThinkingSignature{.signature = *piece});
       }
-      return;
+      return pike::Ok();
     }
     if (dtype == "input_json_delta") {
       if (const auto piece = FindString(*dobj, "partial_json");
           piece.has_value()) {
+        if (buffered_tool_bytes_ > max_buffer_bytes_ ||
+            piece->size() > max_buffer_bytes_ - buffered_tool_bytes_) {
+          return pike::Fail(
+                     pike::ErrorCode::kProtocolError,
+                     "Anthropic stream tool_use arguments exceeded maximum "
+                     "buffer size of " +
+                         std::to_string(max_buffer_bytes_) + " bytes")
+              .WithPartialOutputEmitted(emitted_any_);
+        }
+        buffered_tool_bytes_ += piece->size();
         BlockState& state = blocks_[index];
         state.tool_args += *piece;
         Emit(ToolCallDelta{.index = index,
@@ -425,6 +438,7 @@ class AnthropicStreamDecoder {
                            .arguments_fragment = *piece});
       }
     }
+    return pike::Ok();
   }
 
   void HandleContentBlockStop(const glz::generic::object_t& obj) {
@@ -494,6 +508,8 @@ class AnthropicStreamDecoder {
 
   ProviderAdapter::EventCallback on_event_;
   std::optional<ModelPricing> pricing_;
+  std::size_t max_buffer_bytes_{SseParser::kDefaultMaxBufferBytes};
+  std::size_t buffered_tool_bytes_{0};
   std::map<std::size_t, BlockState> blocks_{};
   std::vector<ToolCall> completed_tools_{};
   TokenUsage usage_{};
@@ -718,8 +734,9 @@ pike::Result<pike::OpId> AnthropicAdapter::StartStream(
   if (!pricing.has_value()) {
     pricing = detail::LookupBuiltinPricing("anthropic", request.model);
   }
-  auto decoder =
-      std::make_shared<AnthropicStreamDecoder>(on_event, std::move(pricing));
+  const std::size_t max_sse_buf = impl_->config.max_sse_buffer_bytes;
+  auto decoder = std::make_shared<AnthropicStreamDecoder>(
+      on_event, std::move(pricing), max_sse_buf);
 
   return impl_->streams.StartSseStream(
       std::move(http_req), "Anthropic", on_event,
@@ -734,7 +751,8 @@ pike::Result<pike::OpId> AnthropicAdapter::StartStream(
         if (cb) {
           cb(std::move(st));
         }
-      });
+      },
+      max_sse_buf);
 }
 
 bool AnthropicAdapter::Cancel(pike::OpId op) {

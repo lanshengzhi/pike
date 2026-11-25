@@ -48,17 +48,10 @@ struct SandboxPolicyWire {
   std::optional<double> max_pids{};
 };
 
-struct CompactionModelOverrideWire {
-  std::optional<double> reserve_tokens{};
-  std::optional<double> keep_recent_tokens{};
-};
-
 struct CompactionWire {
   std::optional<bool> enabled{};
   std::optional<double> reserve_tokens{};
   std::optional<double> keep_recent_tokens{};
-  std::optional<std::map<std::string, CompactionModelOverrideWire>>
-      model_overrides{};
 };
 
 struct BranchSummaryWire {
@@ -66,18 +59,11 @@ struct BranchSummaryWire {
   std::optional<bool> skip_prompt{};
 };
 
-struct ProviderRetryWire {
-  std::optional<double> timeout_ms{};
-  std::optional<double> max_retries{};
-  std::optional<double> max_retry_delay_ms{};
-};
-
 struct RetryWire {
   std::optional<bool> enabled{};
   std::optional<double> max_retries{};
   std::optional<double> base_delay_ms{};
   std::optional<double> max_agent_delay_ms{};
-  std::optional<ProviderRetryWire> provider{};
 };
 
 struct TerminalWire {
@@ -278,17 +264,19 @@ SubWire DecodeObjectIsolated(const glz::generic::object_t& obj,
     return wire;
   }
 
+  // O(K) per-field isolation: serialize and probe each key independently so a
+  // single mistyped field emits an exact diagnostic without re-serializing all
+  // previously accepted keys on every step.
   wire = SubWire{};
-  glz::generic accepted = glz::generic::object_t{};
   for (const auto& [key, val] : obj) {
-    glz::generic candidate = accepted;
-    candidate.get_object()[key] = val;
-    const auto cand_json = candidate.dump();
-    if (!cand_json.has_value()) {
+    glz::generic single = glz::generic::object_t{};
+    single.get_object().emplace(key, val);
+    const auto single_json = single.dump();
+    if (!single_json.has_value()) {
       continue;
     }
     SubWire probe{};
-    if (const auto ec = glz::read<kWireReadOpts>(probe, *cand_json); ec) {
+    if (const auto ec = glz::read<kWireReadOpts>(probe, *single_json); ec) {
       const std::string full_key =
           prefix.empty() ? key : (std::string{prefix} + "." + key);
       if (val.is_object() && prefix.empty() && key == "tui") {
@@ -298,10 +286,9 @@ SubWire DecodeObjectIsolated(const glz::generic::object_t& obj,
       }
       EmitWarning(diagnostics, path,
                   "invalid " + std::string{scope_label} + " config.json key '" +
-                      full_key + "': " + glz::format_error(ec, *cand_json));
+                      full_key + "': " + glz::format_error(ec, *single_json));
     } else {
-      accepted = std::move(candidate);
-      wire = std::move(probe);
+      (void)glz::read<kWireReadOpts>(wire, *single_json);
     }
   }
   return wire;
@@ -334,17 +321,6 @@ void AssignNonNeg(const std::optional<double>& src, IntT& dst) {
   } else {
     dst = static_cast<IntT>(*src);
   }
-}
-
-template <typename IntT>
-void AssignOptNonNeg(const std::optional<double>& src,
-                     std::optional<IntT>& dst) {
-  if (!src.has_value()) {
-    return;
-  }
-  IntT v{};
-  AssignNonNeg(src, v);
-  dst = v;
 }
 
 std::optional<std::string> NormalizeBoolOrString(
@@ -390,14 +366,6 @@ void ProjectCompactionWire(const config_wire::ConfigWire& w, Settings& s) {
   }
   AssignNonNeg(c.reserve_tokens, s.compaction.reserve_tokens);
   AssignNonNeg(c.keep_recent_tokens, s.compaction.keep_recent_tokens);
-  if (c.model_overrides.has_value()) {
-    for (const auto& [k, ov] : *c.model_overrides) {
-      CompactionModelOverride item;
-      AssignOptNonNeg(ov.reserve_tokens, item.reserve_tokens);
-      AssignOptNonNeg(ov.keep_recent_tokens, item.keep_recent_tokens);
-      s.compaction.model_overrides[k] = item;
-    }
-  }
 }
 
 void ProjectRetryWire(const config_wire::ConfigWire& w, Settings& s) {
@@ -411,12 +379,6 @@ void ProjectRetryWire(const config_wire::ConfigWire& w, Settings& s) {
   AssignNonNeg(r.max_retries, s.retry.max_retries);
   AssignNonNeg(r.base_delay_ms, s.retry.base_delay_ms);
   AssignNonNeg(r.max_agent_delay_ms, s.retry.max_agent_delay_ms);
-  if (r.provider.has_value()) {
-    AssignOptNonNeg(r.provider->timeout_ms, s.retry.provider.timeout_ms);
-    AssignOptNonNeg(r.provider->max_retries, s.retry.provider.max_retries);
-    AssignNonNeg(r.provider->max_retry_delay_ms,
-                 s.retry.provider.max_retry_delay_ms);
-  }
 }
 
 void ProjectSandboxWire(const config_wire::ConfigWire& w, Settings& s) {
@@ -1026,6 +988,11 @@ LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
       }
       DeepMergeJsonObject(merged_obj.get_object(), proj_map);
     }
+  }
+
+  if (!out.project_loaded) {
+    out.merged = out.user;
+    return out;
   }
 
   std::vector<ResourceDiagnostic> merged_ignored_diags;

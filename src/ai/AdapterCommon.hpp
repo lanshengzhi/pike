@@ -84,7 +84,8 @@ class ActiveHttpStreams {
   [[nodiscard]] pike::Result<pike::OpId> StartSseStream(
       pike::HttpRequest request, std::string provider_name,
       ProviderAdapter::EventCallback on_event, FeedEventFn feed_sse_event,
-      FinalizeFn on_eof, ProviderAdapter::CompletionCallback on_complete);
+      FinalizeFn on_eof, ProviderAdapter::CompletionCallback on_complete,
+      std::size_t max_sse_buffer_bytes = SseParser::kDefaultMaxBufferBytes);
 
   bool Cancel(pike::OpId op) noexcept;
   bool CancelAll() noexcept;

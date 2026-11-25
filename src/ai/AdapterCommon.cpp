@@ -312,7 +312,8 @@ std::optional<ModelPricing> LookupBuiltinPricing(std::string_view provider,
 pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
     pike::HttpRequest request, std::string provider_name,
     ProviderAdapter::EventCallback on_event, FeedEventFn feed_sse_event,
-    FinalizeFn on_eof, ProviderAdapter::CompletionCallback on_complete) {
+    FinalizeFn on_eof, ProviderAdapter::CompletionCallback on_complete,
+    std::size_t max_sse_buffer_bytes) {
   struct StreamContext {
     std::string provider_name{};
     long http_status{0};
@@ -333,15 +334,16 @@ pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
   ctx->on_complete = std::move(on_complete);
 
   StreamContext* raw_ctx = ctx.get();
-  ctx->parser =
-      std::make_unique<SseParser>([raw_ctx](const SseParser::Event& ev) {
+  ctx->parser = std::make_unique<SseParser>(
+      [raw_ctx](const SseParser::Event& ev) {
         if (raw_ctx->decode_error.has_value()) {
           return;
         }
         if (const pike::Status st = raw_ctx->feed_event(ev); !st.has_value()) {
           raw_ctx->decode_error = st.error();
         }
-      });
+      },
+      max_sse_buffer_bytes);
 
   // Ensure the caller's EventCallback tracks emitted_any.
   (void)on_event;
@@ -364,7 +366,9 @@ pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
                   return;
                 }
                 if (!ctx->decode_error.has_value()) {
-                  ctx->parser->Feed(chunk);
+                  if (!ctx->parser->Feed(chunk)) {
+                    ctx->decode_error = ctx->parser->status().error();
+                  }
                 }
               },
           .on_complete =
@@ -385,6 +389,11 @@ pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
                 };
 
                 if (!res.ok()) {
+                  if (ctx->decode_error.has_value() &&
+                      res.error.code != pike::ErrorCode::kCancelled) {
+                    finish(std::unexpected(std::move(*ctx->decode_error)));
+                    return;
+                  }
                   pike::Error err = res.error;
                   if (ctx->retry_after_ms > 0 && err.retry_after_ms == 0) {
                     err.retry_after_ms = ctx->retry_after_ms;
@@ -401,7 +410,9 @@ pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(
                 }
 
                 if (!ctx->decode_error.has_value()) {
-                  ctx->parser->Complete();
+                  if (!ctx->parser->Complete()) {
+                    ctx->decode_error = ctx->parser->status().error();
+                  }
                 }
                 if (!ctx->decode_error.has_value() && ctx->finalize) {
                   if (const pike::Status st = ctx->finalize();

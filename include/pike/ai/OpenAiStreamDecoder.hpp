@@ -25,7 +25,9 @@ class OpenAiStreamDecoder {
  public:
   using EventCallback = std::function<void(const StreamEvent&)>;
 
-  explicit OpenAiStreamDecoder(EventCallback on_event);
+  explicit OpenAiStreamDecoder(
+      EventCallback on_event,
+      std::size_t max_buffer_bytes = SseParser::kDefaultMaxBufferBytes);
 
   [[nodiscard]] pike::Result<void> FeedSseEvent(const SseParser::Event& event);
 
@@ -51,6 +53,9 @@ class OpenAiStreamDecoder {
   void FlushPendingReasoningDetails();
 
   EventCallback on_event_;
+  std::size_t max_buffer_bytes_{SseParser::kDefaultMaxBufferBytes};
+  std::size_t buffered_tool_bytes_{0};
+  std::size_t buffered_reasoning_bytes_{0};
   bool emitted_any_{false};
   bool emitted_direct_thinking_signature_{false};
   std::map<std::size_t, PendingToolCall> pending_tool_calls_{};

@@ -1,12 +1,26 @@
 #include <doctest/doctest.h>
 
+#include "pike/ai/AnthropicAdapter.hpp"
+#include "pike/ai/GeminiAdapter.hpp"
+#include "pike/ai/InferenceRequest.hpp"
+#include "pike/ai/ModelMessage.hpp"
+#include "pike/ai/OpenAiCompatAdapter.hpp"
+#include "pike/ai/OpenAiResponsesAdapter.hpp"
 #include "pike/ai/SseParser.hpp"
+#include "pike/ai/StreamEvent.hpp"
+#include "pike/support/EventLoop.hpp"
+#include "pike/support/HttpClient.hpp"
+#include "pike/support/Task.hpp"
+
+#include "LoopbackHttpServer.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -648,5 +662,166 @@ TEST_CASE("SseParser: field syntax edge cases") {
         {.name = "message", .data = "x"},
     };
     CheckFramingInvariant(doc, expected);
+  }
+}
+
+TEST_CASE("SseParser: enforces configurable max buffer cap against OOM") {
+  SUBCASE("single unterminated line exceeding cap fails with kProtocolError") {
+    std::vector<CapturedEvent> events;
+    SseParser parser(
+        [&events](const SseParser::Event& ev) {
+          events.push_back(CapturedEvent{.name = ev.name, .data = ev.data});
+        },
+        /*max_buffer_bytes=*/32);
+
+    const std::string huge_unterminated(128, 'x');
+    CHECK_FALSE(parser.Feed("data: " + huge_unterminated));
+    const pike::Status st = parser.status();
+    REQUIRE(!st.has_value());
+    CHECK(st.error().code == pike::ErrorCode::kProtocolError);
+    CHECK(parser.overflowed());
+    CHECK(events.empty());
+
+    // Subsequent Feed and Complete calls stay latched in overflow error state.
+    CHECK_FALSE(parser.Feed("\n\ndata: after\n\n"));
+    CHECK_FALSE(parser.Complete());
+    CHECK(events.empty());
+  }
+
+  SUBCASE(
+      "multi-line data flood without blank line delimiter fails at cap while "
+      "many bounded events succeed") {
+    std::vector<CapturedEvent> events;
+    SseParser parser(
+        [&events](const SseParser::Event& ev) {
+          events.push_back(CapturedEvent{.name = ev.name, .data = ev.data});
+        },
+        /*max_buffer_bytes=*/48);
+
+    // Many small dispatched events never trip the cap because each blank line
+    // flushes data_buffer_.
+    for (int i = 0; i < 20; ++i) {
+      REQUIRE(parser.Feed("data: small-payload\n\n"));
+    }
+    REQUIRE(events.size() == 20);
+
+    // Accumulating data: lines without a blank line trips the cap cleanly.
+    REQUIRE(parser.Feed("data: 0123456789abcdef\n"));
+    REQUIRE(parser.Feed("data: 0123456789abcdef\n"));
+    CHECK_FALSE(parser.Feed("data: 0123456789abcdef\n"));
+    const pike::Status third = parser.status();
+    REQUIRE(!third.has_value());
+    CHECK(third.error().code == pike::ErrorCode::kProtocolError);
+    CHECK(parser.overflowed());
+    CHECK(events.size() == 20);
+  }
+}
+
+TEST_CASE(
+    "Provider adapters propagate SSE and stream buffer overflow errors "
+    "cleanly") {
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+
+  const std::string oversized_line =
+      "data: {\"payload\":\"" + std::string(512, 'A') + "\"}";
+
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
+        if (req.find("/tool-flood/") != std::string_view::npos) {
+          return pike::testing::HttpResponseScript{
+              .status = 200,
+              .headers = {{"Content-Type", "text/event-stream"}},
+              .chunks =
+                  {"event: content_block_start\n"
+                   "data: {\"type\":\"content_block_start\",\"index\":0,"
+                   "\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\","
+                   "\"name\":\"write\",\"input\":{}}}\n\n",
+                   "event: content_block_delta\n"
+                   "data: {\"type\":\"content_block_delta\",\"index\":0,"
+                   "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":"
+                   "\"{\\\"a\\\":\\\"" +
+                       std::string(100, 'x') + "\\\"\"}}\n\n",
+                   "event: content_block_delta\n"
+                   "data: {\"type\":\"content_block_delta\",\"index\":0,"
+                   "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":"
+                   "\",\\\"b\\\":\\\"" +
+                       std::string(100, 'y') + "\\\"\"}}\n\n",
+                   "event: content_block_delta\n"
+                   "data: {\"type\":\"content_block_delta\",\"index\":0,"
+                   "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":"
+                   "\",\\\"c\\\":\\\"" +
+                       std::string(100, 'z') + "\\\"}\"}}\n\n"},
+          };
+        }
+        return pike::testing::HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks = {oversized_line},
+        };
+      }};
+  REQUIRE(server.ok());
+
+  pike::ai::InferenceRequest req;
+  req.model = "test-model";
+  req.messages = {pike::ai::ModelMessage{.role = pike::ai::MessageRole::kUser,
+                                         .content = "hi"}};
+
+  auto pump_stream = [&](pike::ai::ProviderAdapter& adapter) {
+    pike::Status out = pike::Ok();
+    auto op =
+        pike::StartTask(loop, adapter.Stream(req, {}),
+                        [&out](pike::Status res) { out = std::move(res); });
+    REQUIRE(
+        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
+            .has_value());
+    return out;
+  };
+
+  pike::ai::AnthropicAdapter anthropic{*http,
+                                       {.base_url = server.BaseUrl(),
+                                        .api_key = "k",
+                                        .max_sse_buffer_bytes = 256}};
+  const pike::Status ant_st = pump_stream(anthropic);
+  REQUIRE(!ant_st.has_value());
+  CHECK(ant_st.error().code == pike::ErrorCode::kProtocolError);
+
+  pike::ai::GeminiAdapter gemini{*http,
+                                 {.base_url = server.BaseUrl(),
+                                  .api_key = "k",
+                                  .max_sse_buffer_bytes = 256}};
+  const pike::Status gem_st = pump_stream(gemini);
+  REQUIRE(!gem_st.has_value());
+  CHECK(gem_st.error().code == pike::ErrorCode::kProtocolError);
+
+  pike::ai::OpenAiCompatAdapter compat{*http,
+                                       {.provider_name = "vllm",
+                                        .base_url = server.BaseUrl() + "/v1",
+                                        .max_sse_buffer_bytes = 256}};
+  const pike::Status compat_st = pump_stream(compat);
+  REQUIRE(!compat_st.has_value());
+  CHECK(compat_st.error().code == pike::ErrorCode::kProtocolError);
+
+  pike::ai::OpenAiResponsesAdapter responses{*http,
+                                             {.base_url = server.BaseUrl(),
+                                              .api_key = "k",
+                                              .max_sse_buffer_bytes = 256}};
+  const pike::Status resp_st = pump_stream(responses);
+  REQUIRE(!resp_st.has_value());
+  CHECK(resp_st.error().code == pike::ErrorCode::kProtocolError);
+
+  // Also verify per-stream accumulated tool-argument cap across small SSE
+  // events sets partial_output_emitted cleanly.
+  pike::ai::AnthropicAdapter anthropic_flood{
+      *http,
+      {.base_url = server.BaseUrl() + "/tool-flood",
+       .api_key = "k",
+       .max_sse_buffer_bytes = 260}};
+  const pike::Status flood_st = pump_stream(anthropic_flood);
+  REQUIRE(!flood_st.has_value());
+  if (!flood_st.has_value()) {
+    CHECK(flood_st.error().code == pike::ErrorCode::kProtocolError);
+    CHECK(flood_st.error().partial_output_emitted);
   }
 }

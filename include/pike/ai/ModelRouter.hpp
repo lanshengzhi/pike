@@ -80,6 +80,8 @@ class ModelRouter final : public ProviderAdapter {
   [[nodiscard]] std::optional<ModelInfo> ResolveModel(
       std::string_view model) const override;
   [[nodiscard]] std::vector<ModelInfo> CatalogModels() const override;
+  [[nodiscard]] pike::AsyncOp StartRefreshCatalog(
+      CatalogRefreshCallback on_complete) override;
 
  private:
   struct Impl;

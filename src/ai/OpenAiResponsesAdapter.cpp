@@ -198,9 +198,13 @@ void AppendEncodedMessageItems(const ModelMessage& msg,
 
 class OpenAiResponsesStreamDecoder {
  public:
-  OpenAiResponsesStreamDecoder(ProviderAdapter::EventCallback on_event,
-                               std::optional<ModelPricing> pricing)
-      : on_event_(std::move(on_event)), pricing_(std::move(pricing)) {}
+  OpenAiResponsesStreamDecoder(
+      ProviderAdapter::EventCallback on_event,
+      std::optional<ModelPricing> pricing,
+      std::size_t max_buffer_bytes = SseParser::kDefaultMaxBufferBytes)
+      : on_event_(std::move(on_event)),
+        pricing_(std::move(pricing)),
+        max_buffer_bytes_(max_buffer_bytes) {}
 
   [[nodiscard]] bool emitted_any() const noexcept { return emitted_any_; }
 
@@ -241,12 +245,10 @@ class OpenAiResponsesStreamDecoder {
       return pike::Ok();
     }
     if (type == "response.function_call_arguments.delta") {
-      HandleFunctionArgumentsDelta(obj);
-      return pike::Ok();
+      return HandleFunctionArgumentsDelta(obj);
     }
     if (type == "response.output_item.done") {
-      HandleOutputItemDone(obj);
-      return pike::Ok();
+      return HandleOutputItemDone(obj);
     }
     if (type == "response.completed" || type == "response.incomplete") {
       return HandleResponseCompleted(obj);
@@ -363,9 +365,18 @@ class OpenAiResponsesStreamDecoder {
                        .arguments_fragment = {}});
   }
 
-  void HandleFunctionArgumentsDelta(const glz::generic::object_t& obj) {
+  pike::Status HandleFunctionArgumentsDelta(const glz::generic::object_t& obj) {
     const std::size_t out_idx = ReadOutputIndex(obj);
     if (const auto piece = FindString(obj, "delta"); piece.has_value()) {
+      if (buffered_tool_bytes_ > max_buffer_bytes_ ||
+          piece->size() > max_buffer_bytes_ - buffered_tool_bytes_) {
+        return pike::Fail(pike::ErrorCode::kProtocolError,
+                          "OpenAI Responses function_call arguments exceeded "
+                          "maximum buffer size of " +
+                              std::to_string(max_buffer_bytes_) + " bytes")
+            .WithPartialOutputEmitted(emitted_any_);
+      }
+      buffered_tool_bytes_ += piece->size();
       PendingFunctionCall& fc = function_calls_[out_idx];
       fc.arguments += *piece;
       Emit(ToolCallDelta{.index = out_idx,
@@ -373,13 +384,14 @@ class OpenAiResponsesStreamDecoder {
                          .name = fc.name,
                          .arguments_fragment = *piece});
     }
+    return pike::Ok();
   }
 
-  void HandleOutputItemDone(const glz::generic::object_t& obj) {
+  pike::Status HandleOutputItemDone(const glz::generic::object_t& obj) {
     const std::size_t out_idx = ReadOutputIndex(obj);
     const auto* iobj = FindObject(obj, "item");
     if (iobj == nullptr) {
-      return;
+      return pike::Ok();
     }
     const std::string itype = FindString(*iobj, "type").value_or("");
     if (itype == "reasoning") {
@@ -387,7 +399,7 @@ class OpenAiResponsesStreamDecoder {
           sig.has_value() && !sig->empty()) {
         Emit(ThinkingSignature{.signature = *sig});
       }
-      return;
+      return pike::Ok();
     }
     if (itype == "function_call") {
       PendingFunctionCall& fc = function_calls_[out_idx];
@@ -399,6 +411,18 @@ class OpenAiResponsesStreamDecoder {
       }
       if (const auto args = FindString(*iobj, "arguments");
           args.has_value() && !args->empty()) {
+        const std::size_t prev_len = fc.arguments.size();
+        const std::size_t extra =
+            args->size() > prev_len ? (args->size() - prev_len) : 0U;
+        if (buffered_tool_bytes_ > max_buffer_bytes_ ||
+            extra > max_buffer_bytes_ - buffered_tool_bytes_) {
+          return pike::Fail(pike::ErrorCode::kProtocolError,
+                            "OpenAI Responses function_call arguments exceeded "
+                            "maximum buffer size of " +
+                                std::to_string(max_buffer_bytes_) + " bytes")
+              .WithPartialOutputEmitted(emitted_any_);
+        }
+        buffered_tool_bytes_ += extra;
         fc.arguments = *args;
       }
       completed_calls_.push_back(ToolCall{
@@ -408,6 +432,7 @@ class OpenAiResponsesStreamDecoder {
       });
       function_calls_.erase(out_idx);
     }
+    return pike::Ok();
   }
 
   pike::Status HandleResponseCompleted(const glz::generic::object_t& obj) {
@@ -496,6 +521,8 @@ class OpenAiResponsesStreamDecoder {
 
   ProviderAdapter::EventCallback on_event_;
   std::optional<ModelPricing> pricing_;
+  std::size_t max_buffer_bytes_{SseParser::kDefaultMaxBufferBytes};
+  std::size_t buffered_tool_bytes_{0};
   std::map<std::size_t, PendingFunctionCall> function_calls_{};
   std::vector<ToolCall> completed_calls_{};
   TokenUsage usage_{};
@@ -640,8 +667,9 @@ pike::Result<pike::OpId> OpenAiResponsesAdapter::StartStream(
   if (!pricing.has_value()) {
     pricing = detail::LookupBuiltinPricing("openai", request.model);
   }
+  const std::size_t max_sse_buf = impl_->config.max_sse_buffer_bytes;
   auto decoder = std::make_shared<OpenAiResponsesStreamDecoder>(
-      on_event, std::move(pricing));
+      on_event, std::move(pricing), max_sse_buf);
 
   return impl_->streams.StartSseStream(
       std::move(http_req), "OpenAI", on_event,
@@ -656,7 +684,8 @@ pike::Result<pike::OpId> OpenAiResponsesAdapter::StartStream(
         if (cb) {
           cb(std::move(st));
         }
-      });
+      },
+      max_sse_buf);
 }
 
 bool OpenAiResponsesAdapter::Cancel(pike::OpId op) {

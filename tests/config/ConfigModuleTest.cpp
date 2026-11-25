@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -164,6 +165,89 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "Config AgentPaths: ResolveWorkspaceCandidatePath strips @, normalizes "
+    "Unicode spaces, expands tilde, and resolves symlinks") {
+  TempDir tmp;
+  const std::string home_dir = tmp.Path() + "/home";
+  const std::string ws_dir = tmp.Path() + "/workspace";
+  const std::string outside_dir = tmp.Path() + "/outside";
+  std::error_code ec;
+  fs::create_directories(fs::path{home_dir + "/.ssh"}, ec);
+  REQUIRE(!ec);
+  fs::create_directories(fs::path{ws_dir + "/.git/hooks"}, ec);
+  REQUIRE(!ec);
+  fs::create_directories(fs::path{ws_dir + "/spaced dir"}, ec);
+  REQUIRE(!ec);
+  fs::create_directories(fs::path{outside_dir}, ec);
+  REQUIRE(!ec);
+
+  ScopedEnv home_env{"HOME", home_dir};
+  const std::string canon_home = pike::config::CanonicalizePath(home_dir);
+  const std::string canon_ws = pike::config::CanonicalizePath(ws_dir);
+  const std::string canon_outside = pike::config::CanonicalizePath(outside_dir);
+
+  // Leading `@` + `~/...` and `@.git/hooks/...` resolve to canonical protected
+  // targets instead of workspace-relative literal `@...` paths.
+  CHECK(pike::config::ResolveWorkspaceCandidatePath("@~/.ssh/id_rsa", ws_dir) ==
+        canon_home + "/.ssh/id_rsa");
+  CHECK_FALSE(pike::config::IsPathWithinCanonical(ws_dir, "@~/.ssh/id_rsa"));
+
+  CHECK(pike::config::ResolveWorkspaceCandidatePath("@.git/hooks/pre-commit",
+                                                    ws_dir) ==
+        canon_ws + "/.git/hooks/pre-commit");
+  CHECK(pike::config::IsPathWithinCanonical(ws_dir, "@.git/hooks/pre-commit"));
+
+  // Unicode space code points (U+00A0, U+2000..U+200A, U+202F, U+205F, U+3000)
+  // normalize to ASCII ' ' matching tool path resolution.
+  CHECK(pike::config::ResolveWorkspaceCandidatePath(
+            "\xC2\xA0@~/.ssh/id_rsa\xE3\x80\x80", ws_dir) ==
+        canon_home + "/.ssh/id_rsa");
+  CHECK(pike::config::ResolveWorkspaceCandidatePath("@spaced\xC2\xA0"
+                                                    "dir/file\xE2\x80\xAF"
+                                                    "a\xE2\x81\x9F"
+                                                    "b\xE2\x80\x83"
+                                                    "c.txt",
+                                                    ws_dir) ==
+        canon_ws + "/spaced dir/file a b c.txt");
+
+  // Symlink inside workspace pointing to an outside directory resolves to the
+  // real outside path (even when the leaf file does not yet exist!).
+  const std::string escape_link = ws_dir + "/escape_dir";
+  REQUIRE(::symlink(outside_dir.c_str(), escape_link.c_str()) == 0);
+  CHECK(pike::config::ResolveWorkspaceCandidatePath("escape_dir/new_secret.txt",
+                                                    ws_dir) ==
+        canon_outside + "/new_secret.txt");
+  CHECK(pike::config::ResolveWorkspaceCandidatePath(
+            "@escape_dir/new_secret.txt", ws_dir) ==
+        canon_outside + "/new_secret.txt");
+  CHECK_FALSE(
+      pike::config::IsPathWithinCanonical(ws_dir, "escape_dir/new_secret.txt"));
+  CHECK_FALSE(pike::config::IsPathWithinCanonical(
+      ws_dir, "@escape_dir/new_secret.txt"));
+
+  // Symlink named with ASCII space accessed via Unicode NBSP still resolves
+  // through the real symlink target outside workspace.
+  const std::string spaced_escape = ws_dir + "/sneaky link";
+  REQUIRE(::symlink(outside_dir.c_str(), spaced_escape.c_str()) == 0);
+  CHECK(pike::config::ResolveWorkspaceCandidatePath(
+            "sneaky\xC2\xA0link/payload.sh", ws_dir) ==
+        canon_outside + "/payload.sh");
+  CHECK_FALSE(pike::config::IsPathWithinCanonical(
+      ws_dir, "sneaky\xC2\xA0link/payload.sh"));
+
+  // Dangling symlink pointing to a non-existent file outside workspace also
+  // resolves to the outside target.
+  const std::string dangling_link = ws_dir + "/dangling_auth_keys";
+  const std::string dangling_target = home_dir + "/.ssh/authorized_keys";
+  REQUIRE(::symlink(dangling_target.c_str(), dangling_link.c_str()) == 0);
+  CHECK(pike::config::ResolveWorkspaceCandidatePath("dangling_auth_keys",
+                                                    ws_dir) ==
+        canon_home + "/.ssh/authorized_keys");
+  CHECK_FALSE(
+      pike::config::IsPathWithinCanonical(ws_dir, "dangling_auth_keys"));
+}
+
+TEST_CASE(
     "Config Settings: merges user and trusted project snake_case config.json "
     "with providers, sandbox, tui, and global-only enforcement") {
   TempDir tmp;
@@ -296,14 +380,15 @@ TEST_CASE(
         "provider": {"bad_provider_field": 1}
       },
       "compaction": {
-        "reserve_toknes": 1000
+        "reserve_toknes": 1000,
+        "model_overrides": {"gpt-5": {"reserve_tokens": 500}}
       }
     })");
     const auto loaded =
         pike::config::LoadSettings(project_dir, config_dir, false);
     CHECK(loaded.merged.default_model ==
           std::optional<std::string>{"claude-sonnet"});
-    REQUIRE(loaded.diagnostics.size() == 4);
+    REQUIRE(loaded.diagnostics.size() == 5);
     CHECK(loaded.diagnostics[0].severity ==
           pike::config::DiagnosticSeverity::kWarning);
     CHECK(loaded.diagnostics[0].scope == "config");
@@ -313,8 +398,10 @@ TEST_CASE(
           std::string::npos);
     CHECK(loaded.diagnostics[2].message.find("compaction.reserve_toknes") !=
           std::string::npos);
-    CHECK(loaded.diagnostics[3].message.find(
-              "retry.provider.bad_provider_field") != std::string::npos);
+    CHECK(loaded.diagnostics[3].message.find("compaction.model_overrides") !=
+          std::string::npos);
+    CHECK(loaded.diagnostics[4].message.find("retry.provider") !=
+          std::string::npos);
   }
 
   SUBCASE(

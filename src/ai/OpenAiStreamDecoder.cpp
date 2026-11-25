@@ -385,8 +385,10 @@ TokenUsage DecodeUsage(const ChunkUsage& raw) {
   };
 }
 
-void ApplyToolCallDeltas(const auto& tool_calls, auto& pending_tool_calls,
-                         const auto& emit) {
+Status ApplyToolCallDeltas(const auto& tool_calls, auto& pending_tool_calls,
+                           std::size_t& buffered_tool_bytes,
+                           std::size_t max_buffer_bytes, bool emitted_any,
+                           const auto& emit) {
   for (const auto& tool_call : tool_calls) {
     const std::size_t index = tool_call.index.value_or(0);
     auto& pending = pending_tool_calls[index];
@@ -401,15 +403,28 @@ void ApplyToolCallDeltas(const auto& tool_calls, auto& pending_tool_calls,
         delta.name = *tool_call.function->name;
       }
       if (tool_call.function->arguments.has_value()) {
+        const std::size_t add_len = tool_call.function->arguments->size();
+        if (buffered_tool_bytes > max_buffer_bytes ||
+            add_len > max_buffer_bytes - buffered_tool_bytes) {
+          return Fail(ErrorCode::kProtocolError,
+                      "OpenAI stream tool_calls buffer exceeded maximum size "
+                      "of " +
+                          std::to_string(max_buffer_bytes) + " bytes")
+              .WithPartialOutputEmitted(emitted_any);
+        }
+        buffered_tool_bytes += add_len;
         pending.arguments += *tool_call.function->arguments;
         delta.arguments_fragment = *tool_call.function->arguments;
       }
     }
     emit(delta);
   }
+  return Ok();
 }
 
-Status FlushPendingToolCalls(auto& pending_tool_calls, const auto& emit) {
+Status FlushPendingToolCalls(auto& pending_tool_calls,
+                             std::size_t& buffered_tool_bytes,
+                             const auto& emit) {
   // Reassemble every pending tool call (ascending stream index) before
   // the finish event so consumers never join JSON fragments.
   for (auto& [index, pending] : pending_tool_calls) {
@@ -433,13 +448,15 @@ Status FlushPendingToolCalls(auto& pending_tool_calls, const auto& emit) {
     });
   }
   pending_tool_calls.clear();
+  buffered_tool_bytes = 0;
   return Ok();
 }
 
 }  // namespace
 
-OpenAiStreamDecoder::OpenAiStreamDecoder(EventCallback on_event)
-    : on_event_(std::move(on_event)) {}
+OpenAiStreamDecoder::OpenAiStreamDecoder(EventCallback on_event,
+                                         std::size_t max_buffer_bytes)
+    : on_event_(std::move(on_event)), max_buffer_bytes_(max_buffer_bytes) {}
 
 void OpenAiStreamDecoder::Emit(const StreamEvent& event) {
   emitted_any_ = true;
@@ -448,10 +465,12 @@ void OpenAiStreamDecoder::Emit(const StreamEvent& event) {
 
 void OpenAiStreamDecoder::FlushPendingReasoningDetails() {
   if (pending_reasoning_details_.empty()) {
+    buffered_reasoning_bytes_ = 0;
     return;
   }
   if (emitted_direct_thinking_signature_) {
     pending_reasoning_details_.clear();
+    buffered_reasoning_bytes_ = 0;
     return;
   }
   std::vector<WireReasoningDetail> wire;
@@ -469,6 +488,7 @@ void OpenAiStreamDecoder::FlushPendingReasoningDetails() {
     });
   }
   pending_reasoning_details_.clear();
+  buffered_reasoning_bytes_ = 0;
   if (const auto json = glz::write_json(wire);
       json.has_value() && !json->empty()) {
     Emit(ThinkingSignature{.signature = *json});
@@ -499,13 +519,32 @@ void AppendOptField(std::optional<std::string>& dst,
   *dst += *src;
 }
 
+std::size_t WireReasoningDetailSize(const WireReasoningDetail& d) noexcept {
+  return (d.text.has_value() ? d.text->size() : 0U) +
+         (d.summary.has_value() ? d.summary->size() : 0U) +
+         (d.data.has_value() ? d.data->size() : 0U) +
+         (d.signature.has_value() ? d.signature->size() : 0U);
+}
+
 template <typename PendingList>
-void MergeWireReasoningDetails(const std::vector<WireReasoningDetail>& details,
-                               PendingList& pending) {
+Status MergeWireReasoningDetails(
+    const std::vector<WireReasoningDetail>& details, PendingList& pending,
+    std::size_t& buffered_reasoning_bytes, std::size_t max_buffer_bytes,
+    bool emitted_any) {
   for (const WireReasoningDetail& detail : details) {
     if (!detail.type.has_value()) {
       continue;
     }
+    const std::size_t add_len = WireReasoningDetailSize(detail);
+    if (buffered_reasoning_bytes > max_buffer_bytes ||
+        add_len > max_buffer_bytes - buffered_reasoning_bytes) {
+      return Fail(ErrorCode::kProtocolError,
+                  "OpenAI stream reasoning_details buffer exceeded maximum "
+                  "size of " +
+                      std::to_string(max_buffer_bytes) + " bytes")
+          .WithPartialOutputEmitted(emitted_any);
+    }
+    buffered_reasoning_bytes += add_len;
     const std::string& type = *detail.type;
     if (type == "reasoning.text" &&
         (detail.text.has_value() || detail.signature.has_value())) {
@@ -548,15 +587,19 @@ void MergeWireReasoningDetails(const std::vector<WireReasoningDetail>& details,
       });
     }
   }
+  return Ok();
 }
 
 template <typename ReasoningVec, typename ToolCallVec, typename FlushFn,
           typename EmitFn>
-void ApplyChunkDelta(const ChunkDelta& delta,
-                     bool& emitted_direct_thinking_signature,
-                     ReasoningVec& pending_reasoning_details,
-                     ToolCallVec& pending_tool_calls, FlushFn& flush_reasoning,
-                     EmitFn& emit) {
+Status ApplyChunkDelta(const ChunkDelta& delta,
+                       bool& emitted_direct_thinking_signature,
+                       ReasoningVec& pending_reasoning_details,
+                       ToolCallVec& pending_tool_calls,
+                       std::size_t& buffered_tool_bytes,
+                       std::size_t& buffered_reasoning_bytes,
+                       std::size_t max_buffer_bytes, bool& emitted_any,
+                       FlushFn& flush_reasoning, EmitFn& emit) {
   if (const auto* r =
           FirstNonEmptyOpt({&delta.reasoning_content, &delta.reasoning,
                             &delta.reasoning_text})) {
@@ -569,8 +612,9 @@ void ApplyChunkDelta(const ChunkDelta& delta,
     emit(ThinkingSignature{.signature = *sig});
   }
   if (delta.reasoning_details.has_value()) {
-    MergeWireReasoningDetails(*delta.reasoning_details,
-                              pending_reasoning_details);
+    PIKE_TRY(MergeWireReasoningDetails(
+        *delta.reasoning_details, pending_reasoning_details,
+        buffered_reasoning_bytes, max_buffer_bytes, emitted_any));
   }
   if (delta.content.has_value()) {
     flush_reasoning();
@@ -582,8 +626,11 @@ void ApplyChunkDelta(const ChunkDelta& delta,
   }
   if (delta.tool_calls.has_value()) {
     flush_reasoning();
-    ApplyToolCallDeltas(*delta.tool_calls, pending_tool_calls, emit);
+    PIKE_TRY(ApplyToolCallDeltas(*delta.tool_calls, pending_tool_calls,
+                                 buffered_tool_bytes, max_buffer_bytes,
+                                 emitted_any, emit));
   }
+  return Ok();
 }
 
 }  // namespace
@@ -618,9 +665,11 @@ Result<void> OpenAiStreamDecoder::FeedSseEvent(const SseParser::Event& event) {
   if (body.choices) {
     for (const auto& choice : *body.choices) {
       if (choice.delta) {
-        ApplyChunkDelta(*choice.delta, emitted_direct_thinking_signature_,
-                        pending_reasoning_details_, pending_tool_calls_,
-                        flush_reasoning, emit);
+        PIKE_TRY(ApplyChunkDelta(
+            *choice.delta, emitted_direct_thinking_signature_,
+            pending_reasoning_details_, pending_tool_calls_,
+            buffered_tool_bytes_, buffered_reasoning_bytes_, max_buffer_bytes_,
+            emitted_any_, flush_reasoning, emit));
       }
       if (!body.usage.has_value() && choice.usage.has_value()) {
         Emit(DecodeUsage(*choice.usage));
@@ -630,7 +679,8 @@ Result<void> OpenAiStreamDecoder::FeedSseEvent(const SseParser::Event& event) {
         PIKE_ASSIGN_OR_RETURN(FinishReason reason,
                               MapFinishReason(*choice.finish_reason));
         FlushPendingReasoningDetails();
-        PIKE_TRY(FlushPendingToolCalls(pending_tool_calls_, emit));
+        PIKE_TRY(FlushPendingToolCalls(pending_tool_calls_,
+                                       buffered_tool_bytes_, emit));
         Emit(StreamFinished{.reason = reason});
       }
     }
