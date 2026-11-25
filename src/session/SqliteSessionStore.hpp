@@ -65,7 +65,7 @@ void SortSummaries(std::vector<SessionSummary>& summaries);
 // `SqliteSessionStore.cpp`). Supports `:memory:`, `<data_dir>/pike.db`, and
 // isolated `<session_dir>/pike.db` with lazy file creation on first write,
 // branched DAG record trees, full-text search, and `pike_session_v1` JSONL
-// export/import (ADR-0014).
+// export/import (ADR-0001).
 class SqliteSessionStore {
  public:
   ~SqliteSessionStore();

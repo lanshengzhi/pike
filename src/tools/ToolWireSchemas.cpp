@@ -34,20 +34,16 @@ struct WriteWire {
 };
 
 struct EditPairWire {
-  std::optional<std::string> oldText{};
-  std::optional<std::string> newText{};
+  std::optional<std::string> old_text{};
+  std::optional<std::string> new_text{};
 };
 
 struct EditWire {
   std::optional<std::string> path{};
   std::optional<std::vector<EditPairWire>> edits{};
-  std::optional<std::string> oldText{};
-  std::optional<std::string> newText{};
-  std::optional<std::string> old_text{};
-  std::optional<std::string> new_text{};
 };
 
-// pi parity: `timeout` is in seconds (no legacy `timeout_ms` alias).
+// `timeout` is in seconds.
 struct BashWire {
   std::optional<std::string> command{};
   std::optional<double> timeout{};
@@ -57,7 +53,7 @@ struct GrepWire {
   std::optional<std::string> pattern{};
   std::optional<std::string> path{};
   std::optional<std::string> glob{};
-  std::optional<bool> ignoreCase{};
+  std::optional<bool> ignore_case{};
   std::optional<bool> literal{};
   std::optional<std::uint64_t> context{};
   std::optional<std::uint64_t> limit{};
@@ -168,7 +164,6 @@ struct FieldMeta {
   std::string_view key{};
   std::string_view description{};
   bool required{false};
-  bool published{true};
   std::uint64_t minimum{0};
   bool has_minimum{false};
   std::uint64_t min_items{0};
@@ -199,30 +194,26 @@ constexpr std::array<FieldMeta, 2> kWriteFields{{
      .required = true},
 }};
 
-constexpr std::array<FieldMeta, 6> kEditFields{{
+constexpr std::array<FieldMeta, 2> kEditFields{{
     {.key = "path",
      .description = "Path to the file to edit (relative or absolute)",
      .required = true},
     {.key = "edits",
      .description =
          "One or more targeted replacements, each matched against the "
-         "original file. Every oldText must be unique and must not overlap "
+         "original file. Every old_text must be unique and must not overlap "
          "another edit; merge nearby changes into one edit.",
      .required = true,
      .min_items = 1},
-    {.key = "oldText", .published = false},
-    {.key = "newText", .published = false},
-    {.key = "old_text", .published = false},
-    {.key = "new_text", .published = false},
 }};
 
 constexpr std::array<FieldMeta, 2> kEditPairFields{{
-    {.key = "oldText",
+    {.key = "old_text",
      .description =
          "Exact text for one targeted replacement. Must occur exactly once "
-         "in the original file and must not overlap another edits[].oldText.",
+         "in the original file and must not overlap another edits[].old_text.",
      .required = true},
-    {.key = "newText",
+    {.key = "new_text",
      .description = "Replacement text for this targeted edit.",
      .required = true},
 }};
@@ -243,9 +234,9 @@ constexpr std::array<FieldMeta, 7> kGrepFields{{
      .description = "Directory or file to search (default: current directory)"},
     {.key = "glob",
      .description =
-         "Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. "
-         "Without '/', e.g. '*.ts', it matches file names at any depth"},
-    {.key = "ignoreCase",
+         "Filter files by glob pattern relative to path, e.g. 'src/**/*.cpp'. "
+         "Without '/', e.g. '*.cpp', it matches file names at any depth"},
+    {.key = "ignore_case",
      .description = "Case-insensitive search (default: false)"},
     {.key = "literal",
      .description =
@@ -264,8 +255,8 @@ constexpr std::array<FieldMeta, 7> kGrepFields{{
 constexpr std::array<FieldMeta, 3> kFindFields{{
     {.key = "pattern",
      .description =
-         "Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. "
-         "Without '/', e.g. '*.ts', it matches file names at any depth",
+         "Glob pattern relative to the search directory, e.g. 'src/**/*.cpp'. "
+         "Without '/', e.g. '*.cpp', it matches file names at any depth",
      .required = true},
     {.key = "path",
      .description = "Directory to search in (default: current directory)"},
@@ -613,9 +604,6 @@ constexpr void EmitFieldSchema(auto& out) {
 template <typename W, std::size_t I>
 constexpr void EmitPublishedProperty(auto& out, bool& first) {
   const FieldMeta field = FieldTableFor<W>()[I];
-  if (!field.published) {
-    return;
-  }
   if (!first) {
     out.Append(",");
   }
@@ -634,7 +622,7 @@ constexpr void EmitProperties(auto& out, bool& first,
 template <typename W, std::size_t I>
 constexpr void EmitRequiredKey(auto& out, bool& first) {
   const FieldMeta field = FieldTableFor<W>()[I];
-  if (!field.published || !field.required) {
+  if (!field.required) {
     return;
   }
   if (!first) {
@@ -665,9 +653,6 @@ constexpr void EmitObjectSchema(auto& out) {
 template <typename W, std::size_t I>
 consteval bool FieldWellFormed() {
   const FieldMeta field = FieldTableFor<W>()[I];
-  if (!field.published) {
-    return !field.required;
-  }
   if (field.description.empty()) {
     return false;
   }
@@ -798,27 +783,13 @@ constexpr const auto& kWaitAgentsSchemaText =
 constexpr std::string_view kWaitAgentsSchema{kWaitAgentsSchemaText.chars.data(),
                                              kWaitAgentsSchemaText.length};
 
-constexpr std::string_view kDefaultActiveTools[] = {
-    "read",         "bash",           "edit",
-    "write",        "grep",           "find",
-    "ls",           "session_search", "exec_command",
-    "write_stdin",  "manage_process", "apply_patch",
-    "repo_outline", "read_symbol",    "delegate_agent",
-    "wait_agents"};
-constexpr std::string_view kBuiltinToolNames[] = {
-    "read",         "bash",           "edit",
-    "write",        "grep",           "find",
-    "ls",           "session_search", "exec_command",
-    "write_stdin",  "manage_process", "apply_patch",
-    "repo_outline", "read_symbol",    "delegate_agent",
-    "wait_agents"};
-
 constexpr ToolSpec kToolSpecs[] = {
     ToolSpec{
         .name = "read",
         .kind = ToolKind::kRead,
         .read_only = true,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet = "Read file contents",
         .description =
             "Read the contents of a file. Supports text files and images "
             "(jpg, png, gif, webp, bmp). Images are sent as attachments. For "
@@ -831,6 +802,7 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kBash,
         .read_only = false,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet = "Execute bash commands",
         .description =
             "Execute a bash command in the current working directory. Returns "
             "stdout and stderr. Optionally provide a timeout in seconds.",
@@ -841,6 +813,9 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kEdit,
         .read_only = false,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet =
+            "Make surgical edits to files using exact old_text/new_text "
+            "matches",
         .description =
             "Edit a file with one or more unique, non-overlapping exact-text "
             "replacements, all matched against the original content.",
@@ -851,6 +826,7 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kWrite,
         .read_only = false,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet = "Create or overwrite files",
         .description =
             "Write content to a file, creating missing parent directories and "
             "overwriting an existing file.",
@@ -861,6 +837,7 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kGrep,
         .read_only = true,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet = "Search file contents for patterns",
         .description =
             "Search file contents for a pattern. Returns matching lines with "
             "file paths and line numbers. Respects .gitignore. Output is "
@@ -873,6 +850,7 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kFind,
         .read_only = true,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet = "Find files by glob pattern",
         .description =
             "Search for files by glob pattern. Returns matching file paths "
             "relative to the search directory. Respects .gitignore. Output is "
@@ -884,6 +862,7 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kLs,
         .read_only = true,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet = "List directory contents",
         .description =
             "List directory contents. Returns entries sorted alphabetically, "
             "with '/' suffix for directories. Includes dotfiles. Output is "
@@ -895,6 +874,8 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kSessionSearch,
         .read_only = true,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet =
+            "Search past coding sessions via FTS5 full-text search",
         .description =
             "Search past coding sessions stored in Pike's SQLite FTS5 store. "
             "Returns ranked snippets with session_id, title, record kind, and "
@@ -906,6 +887,9 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kExecCommand,
         .read_only = false,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet =
+            "Run commands in an interactive PTY/sandbox session with "
+            "background yield",
         .description =
             "Execute a shell command in an interactive PTY or pipe session "
             "under Linux Landlock sandbox policy. Waits up to yield_time_ms "
@@ -918,6 +902,8 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kWriteStdin,
         .read_only = false,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet =
+            "Send input to or poll output from a running exec_command session",
         .description =
             "Send characters to a running exec_command PTY/pipe session (or "
             "pass empty chars to poll incremental output) and wait up to "
@@ -929,6 +915,7 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kManageProcess,
         .read_only = false,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet = "List, kill, or resize background process sessions",
         .description =
             "List, kill, or resize managed background PTY/pipe sessions.",
         .parameters_schema = kManageProcessSchema,
@@ -938,6 +925,8 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kApplyPatch,
         .read_only = false,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet =
+            "Atomically apply multi-file '*** Begin Patch' changes",
         .description =
             "Atomically apply a multi-file '*** Begin Patch' ... "
             "'*** End Patch' specification (Add/Update/Move/Delete File).",
@@ -948,6 +937,8 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kRepoOutline,
         .read_only = true,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet =
+            "Extract AST symbol outlines across files using tree-sitter",
         .description =
             "Extract a compact AST/declaration symbol outline across files in "
             "a directory or single source file using tree-sitter.",
@@ -958,6 +949,8 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kReadSymbol,
         .read_only = true,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet =
+            "Read the exact source lines of a named symbol definition",
         .description =
             "Read the exact numbered source lines of a named class, struct, "
             "function, or method definition without loading the whole file.",
@@ -968,6 +961,8 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kDelegateAgent,
         .read_only = false,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet =
+            "Spawn an explore, worker, or reviewer subagent session",
         .description =
             "Spawn a child subagent session ('explore' read-only researcher, "
             "'worker' isolated git-worktree implementer, or 'reviewer' "
@@ -980,6 +975,8 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kWaitAgents,
         .read_only = false,
         .exposure = ToolExposure::kDirect,
+        .prompt_snippet =
+            "Await completion of async subagents started by delegate_agent",
         .description =
             "Await completion of one or more async child subagents started via "
             "delegate_agent(mode='async') and return their results in order.",
@@ -990,6 +987,7 @@ constexpr ToolSpec kToolSpecs[] = {
         .kind = ToolKind::kToolSearch,
         .read_only = false,
         .exposure = ToolExposure::kModelOnly,
+        .prompt_snippet = "Search deferred tools and activate matching tools",
         .description =
             "# Tool discovery\n\nSearches over deferred tool metadata with "
             "BM25 and exposes matching tools for the next model call.\n\nSome "
@@ -1000,6 +998,19 @@ constexpr ToolSpec kToolSpecs[] = {
         .parameters_schema = kToolSearchSchema,
     },
 };
+
+consteval bool AllToolSpecsWellFormed() noexcept {
+  for (const ToolSpec& spec : kToolSpecs) {
+    if (spec.name.empty() || spec.prompt_snippet.empty() ||
+        spec.description.empty() || spec.parameters_schema.empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+static_assert(AllToolSpecsWellFormed(),
+              "every built-in ToolSpec must provide name, prompt_snippet, "
+              "description, and parameters_schema");
 
 template <typename T>
 pike::Result<T> ParseArguments(std::string_view tool,
@@ -1025,85 +1036,37 @@ pike::Error MissingRequired(std::string_view tool, std::string_view field) {
 }
 
 pike::Result<std::vector<EditPair>> NormalizeEdits(EditWire& wire) {
-  const bool has_legacy_camel =
-      wire.oldText.has_value() || wire.newText.has_value();
-  const bool has_legacy_snake =
-      wire.old_text.has_value() || wire.new_text.has_value();
-  if (wire.edits.has_value() && (has_legacy_camel || has_legacy_snake)) {
+  if (!wire.edits.has_value()) {
     return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "edit: 'edits' cannot be combined with legacy top-level "
-                      "oldText/newText fields");
+                      "edit: missing required array field 'edits'");
+  }
+  if (wire.edits->empty()) {
+    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
+                      "edit: edits must contain at least one replacement");
   }
 
   std::vector<EditPair> edits;
-  if (wire.edits.has_value()) {
-    edits.reserve(wire.edits->size());
-    for (std::size_t i = 0; i < wire.edits->size(); ++i) {
-      EditPairWire& entry = (*wire.edits)[i];
-      const std::string label = "edits[" + std::to_string(i) + "]";
-      if (!entry.oldText.has_value()) {
-        return pike::Fail(
-            pike::ErrorCode::kToolValidationFailed,
-            "edit: " + label + ": missing required string field 'oldText'");
-      }
-      if (!entry.newText.has_value()) {
-        return pike::Fail(
-            pike::ErrorCode::kToolValidationFailed,
-            "edit: " + label + ": missing required string field 'newText'");
-      }
-      if (entry.oldText->empty()) {
-        return pike::Fail(
-            pike::ErrorCode::kToolValidationFailed,
-            "edit: " + label + ".oldText must be a non-empty string");
-      }
-      edits.push_back(EditPair{.old_text = std::move(*entry.oldText),
-                               .new_text = std::move(*entry.newText)});
+  edits.reserve(wire.edits->size());
+  for (std::size_t i = 0; i < wire.edits->size(); ++i) {
+    EditPairWire& entry = (*wire.edits)[i];
+    const std::string label = "edits[" + std::to_string(i) + "]";
+    if (!entry.old_text.has_value()) {
+      return pike::Fail(
+          pike::ErrorCode::kToolValidationFailed,
+          "edit: " + label + ": missing required string field 'old_text'");
     }
-  } else if (has_legacy_camel && has_legacy_snake) {
-    return pike::Fail(
-        pike::ErrorCode::kToolValidationFailed,
-        "edit: legacy single-edit fields are ambiguous; use either "
-        "oldText/newText or old_text/new_text");
-  } else if (has_legacy_camel) {
-    if (!wire.oldText.has_value()) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "edit: missing required string field 'oldText'");
+    if (!entry.new_text.has_value()) {
+      return pike::Fail(
+          pike::ErrorCode::kToolValidationFailed,
+          "edit: " + label + ": missing required string field 'new_text'");
     }
-    if (!wire.newText.has_value()) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "edit: missing required string field 'newText'");
+    if (entry.old_text->empty()) {
+      return pike::Fail(
+          pike::ErrorCode::kToolValidationFailed,
+          "edit: " + label + ".old_text must be a non-empty string");
     }
-    if (wire.oldText->empty()) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "edit: oldText must be a non-empty string");
-    }
-    edits.push_back(EditPair{.old_text = std::move(*wire.oldText),
-                             .new_text = std::move(*wire.newText)});
-  } else if (has_legacy_snake) {
-    if (!wire.old_text.has_value()) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "edit: missing required string field 'old_text'");
-    }
-    if (!wire.new_text.has_value()) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "edit: missing required string field 'new_text'");
-    }
-    if (wire.old_text->empty()) {
-      return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                        "edit: old_text must be a non-empty string");
-    }
-    edits.push_back(EditPair{.old_text = std::move(*wire.old_text),
-                             .new_text = std::move(*wire.new_text)});
-  } else {
-    return pike::Fail(
-        pike::ErrorCode::kToolValidationFailed,
-        "edit: missing required array field 'edits' (or a complete legacy "
-        "oldText/newText pair)");
-  }
-
-  if (edits.empty()) {
-    return pike::Fail(pike::ErrorCode::kToolValidationFailed,
-                      "edit: edits must contain at least one replacement");
+    edits.push_back(EditPair{.old_text = std::move(*entry.old_text),
+                             .new_text = std::move(*entry.new_text)});
   }
   return edits;
 }
@@ -1206,7 +1169,7 @@ pike::Result<GrepParams> ValidateGrep(const ToolCallRequest& call) {
       .pattern = std::move(*wire.pattern),
       .path = std::move(wire.path),
       .glob = std::move(wire.glob),
-      .ignore_case = wire.ignoreCase.value_or(false),
+      .ignore_case = wire.ignore_case.value_or(false),
       .literal = wire.literal.value_or(false),
       .context = wire.context.value_or(0),
       .limit = wire.limit.value_or(kDefaultGrepLimit),
@@ -1545,6 +1508,27 @@ std::string FormatSingleSubagentText(const SubagentRunResult& res) {
   return out;
 }
 
+consteval std::size_t CountDirectBuiltinTools() noexcept {
+  std::size_t count = 0;
+  for (const ToolSpec& spec : kToolSpecs) {
+    if (spec.exposure == ToolExposure::kDirect) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+constexpr auto kDefaultActiveTools = []() consteval {
+  std::array<std::string_view, CountDirectBuiltinTools()> names{};
+  std::size_t idx = 0;
+  for (const ToolSpec& spec : kToolSpecs) {
+    if (spec.exposure == ToolExposure::kDirect) {
+      names[idx++] = spec.name;
+    }
+  }
+  return names;
+}();
+
 }  // namespace
 
 std::span<const ToolSpec> BuiltinToolSpecs() noexcept { return kToolSpecs; }
@@ -1563,12 +1547,8 @@ const ToolSpec* FindTool(std::string_view name) noexcept {
 }
 
 bool IsCoreBuiltinToolName(std::string_view name) noexcept {
-  for (const std::string_view b : kBuiltinToolNames) {
-    if (b == name) {
-      return true;
-    }
-  }
-  return false;
+  const ToolSpec* spec = FindTool(name);
+  return spec != nullptr && spec->exposure == ToolExposure::kDirect;
 }
 
 bool IsMcpToolName(std::string_view name) noexcept {

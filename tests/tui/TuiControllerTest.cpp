@@ -211,7 +211,7 @@ TEST_CASE("TuiController: headless commands, overlays, shortcuts, and host") {
     TypeText(ctrl, "/ses");
     CHECK(ctrl.Overlays().IsCompletionOpen());
     // Tab accepts the highlighted /session without submitting and leaves
-    // the caret after a trailing space, ready for arguments (pi parity).
+    // the caret after a trailing space, ready for arguments.
     PressKey(ctrl, Key::kTab);
     CHECK(!ctrl.Overlays().IsOpen());
     CHECK(ctrl.EditorText() == "/session ");
@@ -219,7 +219,7 @@ TEST_CASE("TuiController: headless commands, overlays, shortcuts, and host") {
     CHECK(ctrl.StatusMessage().find("session ") != std::string_view::npos);
 
     // Enter on the open command-name menu accepts and submits in one step
-    // (pi parity: the completed command runs immediately).
+    // so the completed command runs immediately.
     TypeText(ctrl, "/ses");
     CHECK(ctrl.Overlays().IsCompletionOpen());
     PressKey(ctrl, Key::kEnter);
@@ -378,7 +378,7 @@ TEST_CASE(
   CHECK(ctrl.State().session_id == initial_session_id);
 
   // Clear blocked `/new` from editor, then verify `/name` and `/session`
-  // succeed while running (aligned with pi).
+  // succeed while running.
   PressKey(ctrl, Key::kCtrlU);
   TypeText(ctrl, "/name mid-run-name");
   PressKey(ctrl, Key::kEnter);
@@ -2666,8 +2666,8 @@ TEST_CASE(
   const std::string agent = dir.Path() + "/agent";
   std::filesystem::create_directories(agent);
   REQUIRE(WriteFile(agent + "/keybindings.json", R"json({
-    "tui.editor.historyPrevious": "ctrl+p",
-    "tui.editor.historyNext": "ctrl+n"
+    "tui.editor.history_previous": "ctrl+p",
+    "tui.editor.history_next": "ctrl+n"
   })json"));
 
   ScopedEnv env_provider{"PIKE_PROVIDER", std::string{"mock"}};
@@ -2938,10 +2938,10 @@ TEST_CASE(
     std::filesystem::create_directories(agent_dir);
     REQUIRE(WriteFile(agent_dir + "/keybindings.json",
                       R"json({
-                        "tui.altScreen.halfPageUp": "alt+u",
-                        "tui.altScreen.halfPageDown": "alt+d",
-                        "tui.altScreen.lineUp": "alt+k",
-                        "tui.altScreen.lineDown": "alt+j"
+                        "tui.alt_screen.half_page_up": "alt+u",
+                        "tui.alt_screen.half_page_down": "alt+d",
+                        "tui.alt_screen.line_up": "alt+k",
+                        "tui.alt_screen.line_down": "alt+j"
                       })json"));
 
     const std::string sse_dir = dir.Path() + "/sse";

@@ -605,7 +605,7 @@ TEST_CASE("ProcDriver Spawn returns non-blockingly without pumping RunUntil") {
   EventLoop loop;
   ProcDriver procs(loop);
 
-  // ADR-0012: Spawn must never pump EventLoop::RunUntil internally. An
+  // ADR-0001: Spawn must never pump EventLoop::RunUntil internally. An
   // already-expired timer scheduled before Spawn must NOT fire until the
   // caller pumps the reactor.
   bool failure_timer_fired = false;

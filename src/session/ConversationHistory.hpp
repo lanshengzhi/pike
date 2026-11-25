@@ -71,8 +71,8 @@ class ConversationHistory {
   [[nodiscard]] std::string_view session_id() const noexcept {
     return session_id_;
   }
-  [[nodiscard]] std::string_view session_file() const noexcept {
-    return session_file_;
+  [[nodiscard]] std::string_view session_locator() const noexcept {
+    return session_locator_;
   }
   [[nodiscard]] std::string_view cwd() const noexcept { return header_.cwd; }
   [[nodiscard]] std::string_view parent_session() const noexcept {
@@ -119,7 +119,7 @@ class ConversationHistory {
   void UpdateMetadataForEntry(const HistoryEntry& entry);
 
   std::string session_id_{};
-  std::string session_file_{};
+  std::string session_locator_{};
   SessionHeader header_{};
   std::string active_cursor_{};
   std::vector<HistoryEntry> entries_{};

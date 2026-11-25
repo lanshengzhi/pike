@@ -24,7 +24,7 @@ ConversationHistory::ConversationHistory(std::string session_id)
 
 ConversationHistory::ConversationHistory(ConversationHistory&& other) noexcept
     : session_id_(std::move(other.session_id_)),
-      session_file_(std::move(other.session_file_)),
+      session_locator_(std::move(other.session_locator_)),
       header_(std::move(other.header_)),
       active_cursor_(std::move(other.active_cursor_)),
       entries_(std::move(other.entries_)),
@@ -34,7 +34,7 @@ ConversationHistory::ConversationHistory(ConversationHistory&& other) noexcept
       pending_name_(std::move(other.pending_name_)),
       session_committed_(std::exchange(other.session_committed_, false)) {
   other.session_id_.clear();
-  other.session_file_.clear();
+  other.session_locator_.clear();
   other.header_ = SessionHeader{};
   other.active_cursor_.clear();
   other.entries_.clear();
@@ -47,7 +47,7 @@ ConversationHistory& ConversationHistory::operator=(
     ConversationHistory&& other) noexcept {
   if (this != &other) {
     session_id_ = std::move(other.session_id_);
-    session_file_ = std::move(other.session_file_);
+    session_locator_ = std::move(other.session_locator_);
     header_ = std::move(other.header_);
     active_cursor_ = std::move(other.active_cursor_);
     entries_ = std::move(other.entries_);
@@ -57,7 +57,7 @@ ConversationHistory& ConversationHistory::operator=(
     pending_name_ = std::move(other.pending_name_);
     session_committed_ = std::exchange(other.session_committed_, false);
     other.session_id_.clear();
-    other.session_file_.clear();
+    other.session_locator_.clear();
     other.header_ = SessionHeader{};
     other.active_cursor_.clear();
     other.entries_.clear();
@@ -104,7 +104,7 @@ Result<ConversationHistory> ConversationHistory::Create(
   history.header_.name = detail::SanitizeSessionName(explicit_name);
   history.pending_name_ = history.header_.name;
   if (store.is_persisted()) {
-    history.session_file_ = store.LocatorFor(id);
+    history.session_locator_ = store.LocatorFor(id);
   }
   return history;
 }
@@ -119,7 +119,7 @@ Status ConversationHistory::EnsurePersistedRow() {
   session_committed_ = true;
   pending_name_.clear();
   if (store_->is_persisted()) {
-    session_file_ = store_->LocatorFor(session_id_);
+    session_locator_ = store_->LocatorFor(session_id_);
   }
   return Ok();
 }
@@ -131,9 +131,9 @@ Result<ConversationHistory> ConversationHistory::Load(
 
   ConversationHistory history{snapshot.header.id};
   history.store_ = &store;
-  history.session_file_ = store.is_persisted()
-                              ? store.LocatorFor(snapshot.header.id)
-                              : std::string{};
+  history.session_locator_ = store.is_persisted()
+                                 ? store.LocatorFor(snapshot.header.id)
+                                 : std::string{};
   history.header_ = std::move(snapshot.header);
   history.session_committed_ = true;
   history.active_cursor_ = snapshot.summary.active_record_id;
@@ -182,7 +182,7 @@ Result<std::string> ConversationHistory::Append(ConversationRecord record) {
                   ts, header_.cwd, header_.agent_role, header_.worktree_path));
       session_committed_ = true;
       if (store_->is_persisted()) {
-        session_file_ = store_->LocatorFor(session_id_);
+        session_locator_ = store_->LocatorFor(session_id_);
       }
     } else {
       PIKE_ASSIGN_OR_RETURN(

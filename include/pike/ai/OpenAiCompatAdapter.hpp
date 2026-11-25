@@ -13,7 +13,7 @@ namespace pike::ai {
 
 // Generic OpenAI Chat Completions (`/v1/chat/completions`) streaming adapter
 // reusing `SseParser` + `OpenAiStreamDecoder` for OpenRouter, vLLM, llama.cpp,
-// LiteLLM, and custom OpenAI-compatible endpoints (ADR-0014).
+// LiteLLM, and custom OpenAI-compatible endpoints (ADR-0001).
 class OpenAiCompatAdapter final : public ProviderAdapter {
  public:
   struct Config {

@@ -13,7 +13,7 @@
 
 namespace pike::ai {
 
-// Wire shapes (OpenAI chat.completion.chunk + gateway extensions per ADR-0011).
+// Wire shapes for OpenAI chat.completion.chunk SSE frames.
 // Unknown JSON fields are ignored; nullable/missing fields map to
 // std::optional. Named namespace (not anonymous) for glaze reflection linkage.
 namespace openai_stream_wire {

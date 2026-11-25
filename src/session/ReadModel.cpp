@@ -162,8 +162,8 @@ void ApplySettingsChangedPatch(ReadModelBase& next,
   if (value.auto_retry_enabled.has_value()) {
     next.auto_retry_enabled = *value.auto_retry_enabled;
   }
-  if (value.session_file.has_value()) {
-    next.session_file = *value.session_file;
+  if (value.session_locator.has_value()) {
+    next.session_locator = *value.session_locator;
   }
   if (value.user_settings.has_value()) {
     next.resources.settings = *value.user_settings;
@@ -197,7 +197,7 @@ void ApplySessionReplacedPatch(ReadModelBase& next,
                                const SessionReplaced& value) {
   next.session_id = value.session_id;
   next.session_timestamp = value.session_timestamp;
-  next.session_file = value.session_file;
+  next.session_locator = value.session_locator;
   next.session_dir = value.session_dir;
   next.cwd = value.cwd;
   next.parent_session = value.parent_session;
@@ -239,13 +239,9 @@ void ApplyResourcesReloadedPatch(ReadModelBase& next,
   next.resources = value.resources;
   const pike::config::Settings& merged = value.resources.settings;
   next.steering_mode =
-      merged.steering_mode == pike::config::QueueDeliveryMode::kAll
-          ? "all"
-          : "one-at-a-time";
+      std::string{pike::config::QueueDeliveryModeName(merged.steering_mode)};
   next.follow_up_mode =
-      merged.follow_up_mode == pike::config::QueueDeliveryMode::kAll
-          ? "all"
-          : "one-at-a-time";
+      std::string{pike::config::QueueDeliveryModeName(merged.follow_up_mode)};
   next.auto_compaction_enabled = merged.compaction.enabled;
   next.auto_retry_enabled = merged.retry.enabled;
   if (value.thinking_level.has_value()) {
@@ -554,8 +550,8 @@ std::optional<std::string> ExtractLastAssistantText(const ReadModelBase& base) {
       continue;
     }
     const std::string_view trimmed = TrimAscii(assistant->text);
-    // Match pi's getLastAssistantText(): skip messages without text from a turn
-    // that did not end normally (aborted, error, or tool-call-only turns).
+    // Skip messages without text from a turn that did not end normally
+    // (aborted, error, or tool-call-only turns).
     if (assistant->stop_reason != "stop" && trimmed.empty()) {
       continue;
     }

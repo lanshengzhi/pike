@@ -135,7 +135,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   Result<void> EnqueuePrompt(const SubmitPrompt& command);
 
   // Implemented in src/session/PromptRun.cpp: governs one admitted Prompt Run
-  // asynchronously on the EventLoop (ADR-0012).
+  // asynchronously on the EventLoop (ADR-0001).
   void StartPromptRun(std::string_view user_prompt,
                       std::vector<pike::ai::ImageBlock> images = {});
   void CancelActiveRun();

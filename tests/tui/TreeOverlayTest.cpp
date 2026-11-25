@@ -336,7 +336,7 @@ ReadModelBase MakeSampleTreeBase() {
                   .name = "bash",
                   .arguments = R"({"command":"echo hi"})",
               }},
-              .stop_reason = "toolUse",
+              .stop_reason = "tool_calls",
           }},
           .timestamp = "2026-11-23T14:13:00.000Z",
       },
@@ -529,11 +529,11 @@ TEST_CASE(
         std::string::npos);
   CHECK(def_text.find("claude-sonnet-4-5") == std::string::npos);
 
-  // Ctrl+T toggles no-tools (hides `t1` -> 9 visible), second Ctrl+T restores.
+  // Ctrl+T toggles no_tools (hides `t1` -> 9 visible), second Ctrl+T restores.
   FeedBytes(overlays, parser, kb, base, host, "\x14");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kNoTools);
   CHECK(overlays.TreeVisibleCount() == 9);
-  CHECK(JoinLines(RenderOverlayPlain(overlays, base)).find("[no-tools]") !=
+  CHECK(JoinLines(RenderOverlayPlain(overlays, base)).find("[no_tools]") !=
         std::string::npos);
   FeedBytes(overlays, parser, kb, base, host, "\x14");
   CHECK(overlays.ActiveTreeFilterMode() == TreeFilterMode::kDefault);
@@ -706,10 +706,11 @@ TEST_CASE(
   ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent};
   ScopedEnv env_capture{"PIKE_MOCK_CAPTURE_DIR", capture_dir};
 
-  SUBCASE("treeFilterMode setting, Ctrl+X copy, Shift+L edit, and skipPrompt") {
+  SUBCASE(
+      "tree_filter_mode setting, Ctrl+X copy, Shift+L edit, and skip_prompt") {
     REQUIRE(WriteFile(
         agent + "/config.json",
-        R"({"tui":{"tree_filter_mode":"user-only","branch_summary":{"skip_prompt":true}}})"));
+        R"({"tui":{"tree_filter_mode":"user_only","branch_summary":{"skip_prompt":true}}})"));
 
     TuiOptions opts;
     opts.runtime.session = pike::session::SessionOpenSpec::InMemory();

@@ -137,8 +137,8 @@ class McpPeerClientBase : public McpToolSource {
 [[nodiscard]] std::string McpServerSummary(std::string_view description,
                                            std::string_view instructions);
 
-// Builds the model-facing tool name for one discovered MCP tool, matching pi's
-// `createMcpToolName`: `mcp__<server>__<tool>` sanitized to `[A-Za-z0-9_]` and
+// Builds the model-facing tool name for one discovered MCP tool:
+// `mcp__<server>__<tool>` sanitized to `[A-Za-z0-9_]` and
 // shortened with an 8-hex-char SHA-256 suffix when > 64 chars or taken.
 [[nodiscard]] std::string McpQualifiedToolName(
     std::string_view server, std::string_view tool,

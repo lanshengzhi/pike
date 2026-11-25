@@ -84,7 +84,7 @@ void CompositeOverlay(std::vector<std::string>& screen_lines,
 
 // Exception-free line-buffered differential terminal renderer supporting both
 // Fullscreen Mode (`--tui-mode fullscreen`) and Main-Screen Mode (`--tui-mode
-// regular`) per ADR-0010.
+// regular`) per ADR-0004.
 class DifferentialRenderer {
  public:
   using OutputSink = std::function<void(std::string_view)>;
@@ -257,7 +257,7 @@ class DifferentialRenderer {
   void WriteRaw(std::string_view bytes);
 
   // Exits terminal modes cleanly, restores cursor/SGR, and emits configured
-  // fullscreen exit output (`transcript` or `resume-hint`).
+  // fullscreen exit output (`transcript` or `resume_hint`).
   void Finish(std::string_view resume_hint_session_id = {});
 
   [[nodiscard]] std::uint64_t full_redraw_count() const noexcept {

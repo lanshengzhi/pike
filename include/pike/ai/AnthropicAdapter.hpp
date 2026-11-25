@@ -14,7 +14,7 @@ namespace pike::ai {
 // Native Anthropic Messages API (`/v1/messages`) streaming adapter with
 // explicit `CachePlan` breakpoint injection (`cache_control`), extended
 // thinking + cryptographic signature round-tripping, multimodal base64 images,
-// and parallel `tool_use` / `tool_result` blocks (ADR-0014).
+// and parallel `tool_use` / `tool_result` blocks (ADR-0001).
 class AnthropicAdapter final : public ProviderAdapter {
  public:
   struct Config {

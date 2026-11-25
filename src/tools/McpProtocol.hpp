@@ -2,8 +2,10 @@
 
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/Version.hpp"
 #include "pike/tools/McpConfig.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -167,16 +169,30 @@ struct McpIncoming {
 
 // ---- Encoding (single-line JSON, no trailing newline) ----
 
-#ifndef PIKE_VERSION_STRING
-#define PIKE_VERSION_STRING "0.1.0"
-#endif
+namespace detail {
+
+inline constexpr std::string_view kMcpInitPrefix =
+    R"({"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":")";
+inline constexpr std::string_view kMcpInitSuffix = R"("}})";
+
+inline constexpr auto kMcpInitParamsBuf = [] {
+  std::array<char, kMcpInitPrefix.size() + pike::kVersion.size() +
+                       kMcpInitSuffix.size()>
+      buf{};
+  std::size_t pos = 0;
+  for (const char c : kMcpInitPrefix) buf[pos++] = c;
+  for (const char c : pike::kVersion) buf[pos++] = c;
+  for (const char c : kMcpInitSuffix) buf[pos++] = c;
+  return buf;
+}();
+
+}  // namespace detail
 
 // The client's initialize params: the negotiated protocol version, the
 // roots capability, and pike's implementation identity. One constant so
 // every transport offers the same capability surface byte-for-byte.
-inline constexpr std::string_view kMcpInitializeParams =
-    R"({"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":")" PIKE_VERSION_STRING
-    R"("}})";
+inline constexpr std::string_view kMcpInitializeParams{
+    detail::kMcpInitParamsBuf.data(), detail::kMcpInitParamsBuf.size()};
 
 // Params objects for the fixed client->server methods: the single place
 // the member order and string escaping live, so both transports put the

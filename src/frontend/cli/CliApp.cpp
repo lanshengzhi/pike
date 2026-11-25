@@ -3,6 +3,7 @@
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/SessionDirectory.hpp"
+#include "pike/support/Version.hpp"
 
 #include <charconv>
 #include <cctype>
@@ -16,10 +17,6 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#ifndef PIKE_VERSION_STRING
-#define PIKE_VERSION_STRING "0.1.0"
-#endif
 
 namespace pike::cli {
 namespace {
@@ -49,19 +46,14 @@ struct OptionDef {
 };
 
 struct RawCliOptions {
-  bool print_mode{false};
   bool json_flag{false};
   bool connect_present{false};
   std::optional<std::string> connect_socket_arg{};
   std::optional<std::string> daemon_socket_arg{};
   std::optional<std::string> daemon_idle_timeout_arg{};
-  std::optional<std::string> mode_arg{};
   std::optional<std::string> model_arg{};
   std::vector<std::string> models_args{};
-  bool list_models{false};
-  std::optional<std::string> list_models_search{};
   std::optional<std::string> thinking_arg{};
-  std::optional<std::string> export_arg{};
   std::optional<std::string> tui_mode_arg{};
   std::optional<std::string> use_theme_arg{};
   bool offline_flag{false};
@@ -173,19 +165,13 @@ CliGrammar BuildPikeGrammar(RawCliOptions* opts, bool include_daemon_opts) {
                       "Comma-separated model patterns for cycling (supports "
                       "globs and :thinking)",
                       opts != nullptr ? &opts->models_args : nullptr)
-      .AddOptionalOption("--list-models", "", "SEARCH",
-                         "List available models (alias for 'pike models')",
-                         opts != nullptr ? &opts->list_models : nullptr,
-                         opts != nullptr ? &opts->list_models_search : nullptr)
       .AddOption("--thinking", "", "LEVEL",
                  "Set thinking level: off, minimal, low, medium, high, xhigh, "
                  "max",
                  opts != nullptr ? &opts->thinking_arg : nullptr)
       .AddFlag("--json", "",
-               "Emit compact NDJSON ReadModelEvent stream in exec/print mode",
+               "Emit compact NDJSON ReadModelEvent stream in exec mode",
                opts != nullptr ? &opts->json_flag : nullptr)
-      .AddOption("--mode", "", "MODE", "Output mode: text (default) or json",
-                 opts != nullptr ? &opts->mode_arg : nullptr)
       .AddOptionalOption("--connect", "", "SOCKET",
                          "Attach to local pike daemon Unix socket",
                          opts != nullptr ? &opts->connect_present : nullptr,
@@ -194,19 +180,11 @@ CliGrammar BuildPikeGrammar(RawCliOptions* opts, bool include_daemon_opts) {
       .AddOption("--tui-mode", "", "MODE",
                  "Interactive TUI mode: fullscreen (default) or regular",
                  opts != nullptr ? &opts->tui_mode_arg : nullptr)
-      .AddFlag("--print", "-p",
-               "Non-interactive mode: process prompt and exit (shorthand for "
-               "'pike exec')",
-               opts != nullptr ? &opts->print_mode : nullptr)
-      .AddOption("--export", "", "SESSION",
-                 "Export session to JSONL and exit (alias for 'pike session "
-                 "export')",
-                 opts != nullptr ? &opts->export_arg : nullptr)
       .AddFlag("--offline", "",
                "Disable startup network operations (same as PIKE_OFFLINE=1)",
                opts != nullptr ? &opts->offline_flag : nullptr)
       .AddFlag("--verbose", "",
-               "Force verbose startup (overrides quietStartup setting)",
+               "Force verbose startup (overrides quiet_startup setting)",
                opts != nullptr ? &opts->verbose_flag : nullptr)
       .AddFlag("--continue", "-c",
                "Continue the most recent session for the current directory",
@@ -485,17 +463,9 @@ std::unexpected<Error> FailResumeNonInteractive(std::string_view mode_label) {
                           mode_label));
 }
 
-Status ValidateModeAndThinking(
+Status ValidateTuiModeAndThinking(
     const RawCliOptions& opts,
     std::optional<pike::ai::ThinkingLevel>& thinking_level) {
-  if (opts.mode_arg.has_value() && *opts.mode_arg != "text" &&
-      *opts.mode_arg != "json") {
-    return Fail(
-        ErrorCode::kInvalidArgument,
-        std::format("Error: Invalid mode \"{}\". Valid values: text, json",
-                    *opts.mode_arg));
-  }
-
   if (opts.tui_mode_arg.has_value() && *opts.tui_mode_arg != "fullscreen" &&
       *opts.tui_mode_arg != "regular") {
     return Fail(ErrorCode::kInvalidArgument,
@@ -791,12 +761,12 @@ Result<CliPlan> ParseSessionSubcommand(std::span<const std::string_view> tail,
 }  // namespace
 
 std::string FormatPikeVersion() {
-  return std::format("{} {}", kAppName, PIKE_VERSION_STRING);
+  return std::format("{} {}", kAppName, pike::kVersion);
 }
 
-std::string FormatPikeHelp() {
+std::string FormatPikeHelp(bool daemon_help) {
   const CliGrammar grammar =
-      BuildPikeGrammar(nullptr, /*include_daemon_opts=*/false);
+      BuildPikeGrammar(nullptr, /*include_daemon_opts=*/daemon_help);
   std::string out;
   out += kAppDescription;
   out += "\n\n";
@@ -865,34 +835,6 @@ Result<CliPlan> ParsePikeCli(int argc, const char* const* argv,
 }
 
 namespace {
-
-Result<CliPlan> BuildLegacyExportFlagPlan(RawCliOptions& opts, bool offline) {
-  const std::string export_val = opts.export_arg.value_or("");
-  if (export_val.empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Error: Option '--export' requires a value");
-  }
-  CliPlan plan;
-  plan.action = CliAction::kSession;
-  plan.session_cli.subcommand = SessionSubcommand::kExport;
-  plan.session_cli.session_dir = opts.session_dir.value_or("");
-  const std::string explicit_session = opts.session_arg.value_or("");
-  const std::string explicit_sid = opts.session_id.value_or("");
-  if (!explicit_session.empty()) {
-    plan.session_cli.target = explicit_session;
-    plan.session_cli.output_path = export_val;
-  } else if (!explicit_sid.empty()) {
-    plan.session_cli.target = explicit_sid;
-    plan.session_cli.output_path = export_val;
-  } else {
-    plan.session_cli.target = export_val;
-    if (!opts.prompt_parts.empty()) {
-      plan.session_cli.output_path = std::move(opts.prompt_parts.front());
-    }
-  }
-  plan.offline = offline;
-  return plan;
-}
 
 Result<CliPlan> BuildAcpCliPlan(
     RawCliOptions& opts, pike::session::SessionOpenSpec session_spec,
@@ -982,7 +924,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     if (first == "models") {
       return ParseModelsSubcommand(args.subspan(2), env);
     }
-    if (first == "session" || first == "sessions") {
+    if (first == "session") {
       return ParseSessionSubcommand(args.subspan(2), env);
     }
     if (first == "exec") {
@@ -1009,7 +951,10 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
       continue;
     }
     if (!end_of_flags && (arg == "-h" || arg == "--help")) {
-      return CliPlan{.action = CliAction::kHelp, .output = FormatPikeHelp()};
+      return CliPlan{
+          .action = CliAction::kHelp,
+          .output = FormatPikeHelp(submode == Submode::kDaemon),
+      };
     }
     if (!end_of_flags && (arg == "-v" || arg == "--version")) {
       return CliPlan{.action = CliAction::kVersion,
@@ -1032,22 +977,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
 
   const bool offline = opts.offline_flag || IsTruthyEnvFlag(env.env_offline);
   std::optional<pike::ai::ThinkingLevel> thinking_level;
-  PIKE_TRY(ValidateModeAndThinking(opts, thinking_level));
-
-  if (opts.export_arg.has_value()) {
-    return BuildLegacyExportFlagPlan(opts, offline);
-  }
-
-  if (opts.list_models) {
-    CliPlan plan;
-    plan.action = CliAction::kModels;
-    const std::string search = opts.list_models_search.value_or("");
-    if (!search.empty()) {
-      plan.list_models_search = search;
-    }
-    plan.offline = offline;
-    return plan;
-  }
+  PIKE_TRY(ValidateTuiModeAndThinking(opts, thinking_level));
 
   PIKE_TRY(ValidateSessionFlags(opts));
 
@@ -1070,10 +1000,9 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
     connect_socket = opts.connect_socket_arg.value_or("");
   }
 
-  const bool json_mode = opts.json_flag || (opts.mode_arg == "json");
-  const bool explicit_non_interactive = (submode == Submode::kExec) ||
-                                        opts.print_mode || json_mode ||
-                                        (opts.mode_arg == "text");
+  const bool json_mode = opts.json_flag;
+  const bool explicit_non_interactive =
+      (submode == Submode::kExec) || json_mode;
 
   if (!explicit_non_interactive && env.stdin_tty && env.stdout_tty) {
     CliPlan plan;
@@ -1093,8 +1022,8 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
   }
 
   if (opts.resume_picker) {
-    return FailResumeNonInteractive(submode == Submode::kExec ? "exec"
-                                                              : "print");
+    return FailResumeNonInteractive(
+        submode == Submode::kExec ? "exec" : "non-interactive");
   }
 
   CliPlan plan;

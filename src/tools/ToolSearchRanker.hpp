@@ -22,9 +22,8 @@ struct ToolSearchMatch {
   double score{0.0};
 };
 
-// Identifier-aware tokenization matching pi's tool-search/tool.ts:
-// splits camelCase / PascalCase / punctuation, lowercases, drops English stop
-// words, and applies simple singular stemming.
+// Identifier-aware tokenization: splits camelCase / PascalCase / punctuation,
+// lowercases, drops English stop words, and applies simple singular stemming.
 [[nodiscard]] std::vector<std::string> TokenizeToolSearch(
     std::string_view text);
 
@@ -36,15 +35,15 @@ struct ToolSearchMatch {
     std::string_view namespace_description = {},
     std::string_view namespace_instructions = {});
 
-// Okapi BM25 ranker matching pi's Bm25Ranker (exact name match > coverage >
-// BM25 score + full local-name bonus; ties preserve document order).
+// Okapi BM25 ranker (exact name match > coverage > BM25 score + full local-name
+// bonus; ties preserve document order).
 [[nodiscard]] std::vector<ToolSearchMatch> RankToolSearch(
     std::string_view query, const std::vector<ToolSearchDocument>& documents,
     std::size_t limit = kDefaultToolSearchLimit, double k1 = 1.2,
     double b = 0.75);
 
 // Wildcard matcher where '*' matches any sequence of characters (used by
-// --tools, --exclude-tools, and MCP toolExposure).
+// --tools, --exclude-tools, and MCP tool_exposure).
 [[nodiscard]] bool MatchesToolPattern(std::string_view pattern,
                                       std::string_view name) noexcept;
 

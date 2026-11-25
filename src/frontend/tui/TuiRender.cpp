@@ -544,7 +544,7 @@ std::string TuiController::FormatPendingImageChips() const {
     out += theme_.Fg(ThemeToken::kAccent, chip);
   }
   const std::string backspace_key = FormatActionKeyLabel(
-      keybindings_, "tui.editor.deleteCharBackward", "Backspace",
+      keybindings_, "tui.editor.delete_char_backward", "Backspace",
       /*capitalize=*/true);
   const std::string clear_key = FormatActionKeyLabel(
       keybindings_, "app.clear", "Ctrl+C", /*capitalize=*/true);

@@ -764,7 +764,7 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
       ++occurrences;
       position += edit.old_text.size();
     }
-    const std::string label = "edits[" + std::to_string(i) + "].oldText";
+    const std::string label = "edits[" + std::to_string(i) + "].old_text";
     if (occurrences == 0) {
       return FailOutcome(
           request,
@@ -831,14 +831,14 @@ ToolOutcome ExecuteEdit(const ToolCallRequest& request, const EditArgs& args,
 void ApplyBashSessionEnv(pike::ProcDriver::SpawnConfig& spawn,
                          const BashSessionEnv& env) {
   spawn.env_unset = {
-      "PIKE_SESSION_ID",      "PIKE_SESSION_FILE", "PIKE_MODEL",
+      "PIKE_SESSION_ID",      "PIKE_SESSION_LOCATOR", "PIKE_MODEL",
       "PIKE_REASONING_LEVEL", "PIKE_PROVIDER",
   };
   if (!env.session_id.empty()) {
     spawn.env_set.emplace_back("PIKE_SESSION_ID", env.session_id);
   }
-  if (!env.session_file.empty()) {
-    spawn.env_set.emplace_back("PIKE_SESSION_FILE", env.session_file);
+  if (!env.session_locator.empty()) {
+    spawn.env_set.emplace_back("PIKE_SESSION_LOCATOR", env.session_locator);
   }
   if (!env.model.empty()) {
     spawn.env_set.emplace_back("PIKE_MODEL", env.model);

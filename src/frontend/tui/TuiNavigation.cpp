@@ -81,16 +81,16 @@ struct FullscreenScrollBinding {
 };
 
 constexpr std::array<FullscreenScrollBinding, 10> kFullscreenScrollBindings{{
-    {"tui.altScreen.pageUp", FullscreenScrollAction::kPageUp},
-    {"tui.altScreen.pageDown", FullscreenScrollAction::kPageDown},
-    {"tui.altScreen.halfPageUp", FullscreenScrollAction::kHalfPageUp},
-    {"tui.altScreen.halfPageDown", FullscreenScrollAction::kHalfPageDown},
-    {"tui.altScreen.lineUp", FullscreenScrollAction::kLineUp},
-    {"tui.altScreen.lineDown", FullscreenScrollAction::kLineDown},
-    {"tui.altScreen.top", FullscreenScrollAction::kTop},
-    {"tui.altScreen.bottom", FullscreenScrollAction::kBottom},
-    {"tui.altScreen.previousPrompt", FullscreenScrollAction::kPreviousPrompt},
-    {"tui.altScreen.nextPrompt", FullscreenScrollAction::kNextPrompt},
+    {"tui.alt_screen.page_up", FullscreenScrollAction::kPageUp},
+    {"tui.alt_screen.page_down", FullscreenScrollAction::kPageDown},
+    {"tui.alt_screen.half_page_up", FullscreenScrollAction::kHalfPageUp},
+    {"tui.alt_screen.half_page_down", FullscreenScrollAction::kHalfPageDown},
+    {"tui.alt_screen.line_up", FullscreenScrollAction::kLineUp},
+    {"tui.alt_screen.line_down", FullscreenScrollAction::kLineDown},
+    {"tui.alt_screen.top", FullscreenScrollAction::kTop},
+    {"tui.alt_screen.bottom", FullscreenScrollAction::kBottom},
+    {"tui.alt_screen.previous_prompt", FullscreenScrollAction::kPreviousPrompt},
+    {"tui.alt_screen.next_prompt", FullscreenScrollAction::kNextPrompt},
 }};
 
 std::optional<FullscreenScrollAction> MatchFullscreenScrollAction(
@@ -257,24 +257,24 @@ void TuiController::OpenFullscreenSearch() {
   overlays_.CloseCompletion();
   prompt_jump_cursor_.reset();
   renderer_.OpenSearch(
-      FormatSearchHintKey(keybindings_, "tui.altScreen.searchPrevious"),
-      FormatSearchHintKey(keybindings_, "tui.altScreen.searchNext"));
+      FormatSearchHintKey(keybindings_, "tui.alt_screen.search_previous"),
+      FormatSearchHintKey(keybindings_, "tui.alt_screen.search_next"));
 }
 
 bool TuiController::HandleFullscreenSearchKey(const InputEvent& event) {
-  if (keybindings_.Matches(event, "tui.altScreen.searchNext")) {
+  if (keybindings_.Matches(event, "tui.alt_screen.search_next")) {
     prompt_jump_cursor_.reset();
     renderer_.NextSearchMatch();
     Render();
     return true;
   }
-  if (keybindings_.Matches(event, "tui.altScreen.searchPrevious")) {
+  if (keybindings_.Matches(event, "tui.alt_screen.search_previous")) {
     prompt_jump_cursor_.reset();
     renderer_.PreviousSearchMatch();
     Render();
     return true;
   }
-  if (keybindings_.Matches(event, "tui.altScreen.searchClose")) {
+  if (keybindings_.Matches(event, "tui.alt_screen.search_close")) {
     last_escape_at_.reset();
     renderer_.CloseSearch();
     Render();
@@ -292,14 +292,14 @@ bool TuiController::HandleFullscreenSearchKey(const InputEvent& event) {
     Render();
     return true;
   }
-  if (keybindings_.Matches(event, "tui.editor.deleteToLineStart") ||
+  if (keybindings_.Matches(event, "tui.editor.delete_to_line_start") ||
       event.key == Key::kCtrlU) {
     prompt_jump_cursor_.reset();
     renderer_.SetSearchQuery({});
     Render();
     return true;
   }
-  if (keybindings_.Matches(event, "tui.editor.deleteWordBackward") ||
+  if (keybindings_.Matches(event, "tui.editor.delete_word_backward") ||
       event.key == Key::kCtrlW) {
     prompt_jump_cursor_.reset();
     renderer_.SetSearchQuery(EraseLastSearchWord(renderer_.search_query()));
@@ -407,7 +407,7 @@ bool TuiController::HandleFullscreenScrollKey(const InputEvent& event) {
   if (renderer_.mode() != TuiMode::kFullscreen || overlays_.IsModalOpen()) {
     return false;
   }
-  if (keybindings_.Matches(event, "tui.altScreen.search")) {
+  if (keybindings_.Matches(event, "tui.alt_screen.search")) {
     if (renderer_.search_active()) {
       renderer_.CloseSearch();
     } else {

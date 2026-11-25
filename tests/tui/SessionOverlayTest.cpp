@@ -404,7 +404,7 @@ TEST_CASE(
   KeybindingsManager kb;
   RecordingOverlayHost host;
   ReadModelBase base;
-  base.session_file = "/tmp/sessions/active.jsonl";
+  base.session_locator = "/tmp/sessions/active.jsonl";
   base.session_id = "active-id";
 
   std::vector<SessionSummary> sessions{
@@ -417,7 +417,7 @@ TEST_CASE(
                   7000, 3, "Tokenizer Cleanup", "unicode normalization"),
   };
 
-  ov.OpenSessionOverlay(sessions, /*all_dirs=*/true, base.session_file,
+  ov.OpenSessionOverlay(sessions, /*all_dirs=*/true, base.session_locator,
                         base.session_id);
   // Active session is pre-highlighted on open.
   CHECK(ov.SelectorIndex() == 1);
@@ -668,8 +668,7 @@ TEST_CASE(
                         .insert = "/session"}});
   };
 
-  // Tab accepts the highlighted candidate without requesting a submit
-  // (pi parity: editor.ts routes Tab on an open menu to applyCompletion).
+  // Tab accepts the highlighted candidate without requesting a submit.
   open_slash_menu();
   REQUIRE(ov.Kind() == OverlayKind::kComplete);
   ov.HandleKey(InputEvent{.key = Key::kTab}, kb, base, host);
@@ -681,7 +680,7 @@ TEST_CASE(
   CHECK(ov.Kind() != OverlayKind::kComplete);
 
   // Enter on the command-name menu accepts and requests a submit so the
-  // completed command runs immediately (pi parity: editor.ts submitsCommand).
+  // completed command runs immediately.
   open_slash_menu();
   ov.HandleKey(InputEvent{.key = Key::kEnter}, kb, base, host);
   REQUIRE(host.completion_accepts.size() == 2);
@@ -696,8 +695,8 @@ TEST_CASE(
   CHECK(std::get<0>(host.completion_accepts[2]) == "/session");
   CHECK(std::get<1>(host.completion_accepts[2]) == false);
 
-  // Path menus never request a submit on Enter (pi parity: only the
-  // command-name menu submits).
+  // Path menus never request a submit on Enter; only the command-name menu
+  // submits immediately.
   ov.OpenCompletion(
       CompletionRequest{.kind = CompletionRequest::Kind::kFilePath,
                         .token = "note",

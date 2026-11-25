@@ -209,42 +209,75 @@ std::vector<ModelInfo> BuildDefaultCatalog() {
   };
 }
 
+struct BuiltinProviderSpec {
+  std::string_view name;
+  ProviderProtocol protocol;
+  std::string_view base_url;
+  const char* api_key_env;
+  const char* fallback_api_key_env;
+};
+
+constexpr BuiltinProviderSpec kBuiltinProviders[] = {
+    {.name = "anthropic",
+     .protocol = ProviderProtocol::kAnthropicMessages,
+     .base_url = "https://api.anthropic.com",
+     .api_key_env = "ANTHROPIC_API_KEY",
+     .fallback_api_key_env = nullptr},
+    {.name = "openai",
+     .protocol = ProviderProtocol::kOpenAiResponses,
+     .base_url = "https://api.openai.com",
+     .api_key_env = "OPENAI_API_KEY",
+     .fallback_api_key_env = nullptr},
+    {.name = "gemini",
+     .protocol = ProviderProtocol::kGeminiGenerateContent,
+     .base_url = "https://generativelanguage.googleapis.com",
+     .api_key_env = "GEMINI_API_KEY",
+     .fallback_api_key_env = "GOOGLE_API_KEY"},
+    {.name = "openrouter",
+     .protocol = ProviderProtocol::kOpenAiChatCompletions,
+     .base_url = "https://openrouter.ai/api/v1",
+     .api_key_env = "OPENROUTER_API_KEY",
+     .fallback_api_key_env = nullptr},
+};
+
+const BuiltinProviderSpec* FindBuiltinProvider(std::string_view name) noexcept {
+  for (const BuiltinProviderSpec& spec : kBuiltinProviders) {
+    if (spec.name == name) {
+      return &spec;
+    }
+  }
+  return nullptr;
+}
+
+std::string_view DefaultBaseUrlForProtocol(ProviderProtocol protocol) noexcept {
+  for (const BuiltinProviderSpec& spec : kBuiltinProviders) {
+    if (spec.protocol == protocol) {
+      return spec.base_url;
+    }
+  }
+  return "https://openrouter.ai/api/v1";
+}
+
 void SeedBuiltinProviderRoutes(
     std::map<std::string, ProviderRouteConfig>& providers) {
-  auto ensure = [&](const std::string& key, ProviderRouteConfig def) {
-    auto it = providers.find(key);
+  for (const BuiltinProviderSpec& spec : kBuiltinProviders) {
+    auto it = providers.find(std::string{spec.name});
     if (it == providers.end()) {
-      providers.emplace(key, std::move(def));
-      return;
+      providers.emplace(std::string{spec.name},
+                        ProviderRouteConfig{
+                            .protocol = spec.protocol,
+                            .base_url = std::string{spec.base_url},
+                            .api_key_env = spec.api_key_env,
+                        });
+      continue;
     }
     if (it->second.base_url.empty()) {
-      it->second.base_url = std::move(def.base_url);
+      it->second.base_url = std::string{spec.base_url};
     }
     if (it->second.api_key_env.empty()) {
-      it->second.api_key_env = std::move(def.api_key_env);
+      it->second.api_key_env = spec.api_key_env;
     }
-  };
-
-  ensure("anthropic", ProviderRouteConfig{
-                          .protocol = WireProtocol::kAnthropicMessages,
-                          .base_url = "https://api.anthropic.com",
-                          .api_key_env = "ANTHROPIC_API_KEY",
-                      });
-  ensure("openai", ProviderRouteConfig{
-                       .protocol = WireProtocol::kOpenAiResponses,
-                       .base_url = "https://api.openai.com",
-                       .api_key_env = "OPENAI_API_KEY",
-                   });
-  ensure("gemini", ProviderRouteConfig{
-                       .protocol = WireProtocol::kGeminiGenerateContent,
-                       .base_url = "https://generativelanguage.googleapis.com",
-                       .api_key_env = "GEMINI_API_KEY",
-                   });
-  ensure("openrouter", ProviderRouteConfig{
-                           .protocol = WireProtocol::kOpenAiChatCompletions,
-                           .base_url = "https://openrouter.ai/api/v1",
-                           .api_key_env = "OPENROUTER_API_KEY",
-                       });
+  }
 }
 
 struct ResolvedKey {
@@ -258,76 +291,46 @@ ResolvedKey ResolveProviderApiKey(std::string_view provider_name,
   if (!route.api_key.empty()) {
     return ResolvedKey{.key = route.api_key, .required = true};
   }
-  if (!route.api_key_env.empty()) {
-    const std::string from_cfg = ReadEnvNonEmpty(route.api_key_env.c_str());
-    if (!from_cfg.empty()) {
-      return ResolvedKey{.key = from_cfg, .required = true};
+  const BuiltinProviderSpec* builtin = FindBuiltinProvider(provider_name);
+  const std::string primary_env =
+      !route.api_key_env.empty() ? route.api_key_env
+      : (builtin != nullptr && builtin->api_key_env != nullptr)
+          ? std::string{builtin->api_key_env}
+          : std::string{};
+  if (!primary_env.empty()) {
+    const std::string from_primary = ReadEnvNonEmpty(primary_env.c_str());
+    if (!from_primary.empty()) {
+      return ResolvedKey{.key = from_primary, .required = true};
     }
-    if (provider_name == "gemini" && route.api_key_env == "GEMINI_API_KEY") {
-      const std::string fallback = ReadEnvNonEmpty("GOOGLE_API_KEY");
+    if (builtin != nullptr && builtin->fallback_api_key_env != nullptr &&
+        primary_env == builtin->api_key_env) {
+      const std::string fallback =
+          ReadEnvNonEmpty(builtin->fallback_api_key_env);
       if (!fallback.empty()) {
         return ResolvedKey{.key = fallback, .required = true};
       }
       return ResolvedKey{
           .key = {},
           .required = true,
-          .missing_hint =
-              "Missing API key for provider 'gemini': set GEMINI_API_KEY or "
-              "GOOGLE_API_KEY in the environment",
+          .missing_hint = "Missing API key for provider '" +
+                          std::string{provider_name} + "': set " + primary_env +
+                          " or " + builtin->fallback_api_key_env +
+                          " in the environment",
       };
     }
     return ResolvedKey{
         .key = {},
         .required = true,
         .missing_hint = "Missing API key for provider '" +
-                        std::string{provider_name} + "': set " +
-                        route.api_key_env + " in the environment",
-    };
-  }
-
-  // Standard fallback env vars when api_key_env was omitted on custom config.
-  if (provider_name == "anthropic") {
-    return ResolvedKey{
-        .key = ReadEnvNonEmpty("ANTHROPIC_API_KEY"),
-        .required = true,
-        .missing_hint =
-            "Missing API key for provider 'anthropic': set ANTHROPIC_API_KEY",
-    };
-  }
-  if (provider_name == "openai") {
-    return ResolvedKey{
-        .key = ReadEnvNonEmpty("OPENAI_API_KEY"),
-        .required = true,
-        .missing_hint =
-            "Missing API key for provider 'openai': set OPENAI_API_KEY",
-    };
-  }
-  if (provider_name == "gemini") {
-    std::string key = ReadEnvNonEmpty("GEMINI_API_KEY");
-    if (key.empty()) {
-      key = ReadEnvNonEmpty("GOOGLE_API_KEY");
-    }
-    return ResolvedKey{
-        .key = std::move(key),
-        .required = true,
-        .missing_hint =
-            "Missing API key for provider 'gemini': set GEMINI_API_KEY or "
-            "GOOGLE_API_KEY",
-    };
-  }
-  if (provider_name == "openrouter") {
-    return ResolvedKey{
-        .key = ReadEnvNonEmpty("OPENROUTER_API_KEY"),
-        .required = true,
-        .missing_hint =
-            "Missing API key for provider 'openrouter': set OPENROUTER_API_KEY",
+                        std::string{provider_name} + "': set " + primary_env +
+                        " in the environment",
     };
   }
 
   // Custom OpenAI-compatible local server (e.g. llama.cpp / vLLM on loopback)
   // may run unauthenticated when no api_key_env is configured.
   const bool local_unauth_ok =
-      route.protocol == WireProtocol::kOpenAiChatCompletions &&
+      route.protocol == ProviderProtocol::kOpenAiChatCompletions &&
       IsLocalLoopbackUrl(route.base_url);
   return ResolvedKey{
       .key = {},
@@ -352,6 +355,41 @@ ModelInfo SynthesizePassthroughInfo(std::string_view provider_name,
 }
 
 }  // namespace
+
+std::string_view ProviderProtocolName(ProviderProtocol protocol) noexcept {
+  switch (protocol) {
+    case ProviderProtocol::kAnthropicMessages:
+      return "anthropic_messages";
+    case ProviderProtocol::kOpenAiResponses:
+      return "openai_responses";
+    case ProviderProtocol::kGeminiGenerateContent:
+      return "gemini_generate_content";
+    case ProviderProtocol::kOpenAiChatCompletions:
+      return "openai_chat_completions";
+  }
+  return "anthropic_messages";
+}
+
+std::optional<ProviderProtocol> ParseProviderProtocol(
+    std::string_view value) noexcept {
+  if (value == "anthropic_messages") {
+    return ProviderProtocol::kAnthropicMessages;
+  }
+  if (value == "openai_responses") {
+    return ProviderProtocol::kOpenAiResponses;
+  }
+  if (value == "gemini_generate_content") {
+    return ProviderProtocol::kGeminiGenerateContent;
+  }
+  if (value == "openai_chat_completions") {
+    return ProviderProtocol::kOpenAiChatCompletions;
+  }
+  return std::nullopt;
+}
+
+bool IsBuiltinProvider(std::string_view name) noexcept {
+  return FindBuiltinProvider(name) != nullptr;
+}
 
 const std::vector<ModelInfo>& BuiltinCatalog() {
   static const std::vector<ModelInfo> kCatalog = BuildDefaultCatalog();
@@ -546,52 +584,48 @@ struct ModelRouter::Impl {
         resolved.model_info.has_value() ? resolved.model_info->pricing
                                         : std::nullopt;
 
+    const std::string effective_base_url =
+        route.base_url.empty()
+            ? std::string{DefaultBaseUrlForProtocol(route.protocol)}
+            : route.base_url;
+
     switch (route.protocol) {
-      case WireProtocol::kAnthropicMessages:
+      case ProviderProtocol::kAnthropicMessages:
         return std::make_unique<AnthropicAdapter>(
-            http,
-            AnthropicAdapter::Config{
-                .base_url = route.base_url.empty() ? "https://api.anthropic.com"
-                                                   : route.base_url,
-                .api_key = key.key,
-                .extra_headers = route.extra_headers,
-                .pricing = pricing,
-            });
-      case WireProtocol::kOpenAiResponses:
+            http, AnthropicAdapter::Config{
+                      .base_url = effective_base_url,
+                      .api_key = key.key,
+                      .extra_headers = route.extra_headers,
+                      .pricing = pricing,
+                  });
+      case ProviderProtocol::kOpenAiResponses:
         return std::make_unique<OpenAiResponsesAdapter>(
-            http,
-            OpenAiResponsesAdapter::Config{
-                .base_url = route.base_url.empty() ? "https://api.openai.com"
-                                                   : route.base_url,
-                .api_key = key.key,
-                .extra_headers = route.extra_headers,
-                .pricing = pricing,
-            });
-      case WireProtocol::kGeminiGenerateContent:
+            http, OpenAiResponsesAdapter::Config{
+                      .base_url = effective_base_url,
+                      .api_key = key.key,
+                      .extra_headers = route.extra_headers,
+                      .pricing = pricing,
+                  });
+      case ProviderProtocol::kGeminiGenerateContent:
         return std::make_unique<GeminiAdapter>(
-            http,
-            GeminiAdapter::Config{
-                .base_url = route.base_url.empty()
-                                ? "https://generativelanguage.googleapis.com"
-                                : route.base_url,
-                .api_key = key.key,
-                .extra_headers = route.extra_headers,
-                .pricing = pricing,
-            });
-      case WireProtocol::kOpenAiChatCompletions:
+            http, GeminiAdapter::Config{
+                      .base_url = effective_base_url,
+                      .api_key = key.key,
+                      .extra_headers = route.extra_headers,
+                      .pricing = pricing,
+                  });
+      case ProviderProtocol::kOpenAiChatCompletions:
         return std::make_unique<OpenAiCompatAdapter>(
             http, OpenAiCompatAdapter::Config{
                       .provider_name = resolved.provider,
-                      .base_url = route.base_url.empty()
-                                      ? "https://openrouter.ai/api/v1"
-                                      : route.base_url,
+                      .base_url = effective_base_url,
                       .api_key = key.key,
                       .require_api_key = key.required,
                       .extra_headers = route.extra_headers,
                       .pricing = pricing,
                   });
     }
-    return pike::Fail(pike::ErrorCode::kInternal, "Unhandled WireProtocol");
+    return pike::Fail(pike::ErrorCode::kInternal, "Unhandled ProviderProtocol");
   }
 
   pike::HttpClient& http;

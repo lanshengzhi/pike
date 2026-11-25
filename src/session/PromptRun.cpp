@@ -247,7 +247,7 @@ std::vector<pike::ai::ContentBlock> BuildUserContentBlocks(
 // Prompt Run across `SessionGenesisRecord` prefix freezing, streaming turns,
 // tool batches, `RuntimeContextDeltaRecord` updates, Steering/Follow-Up queues,
 // `RecoveryPolicy` retry countdowns, proactive/overflow compaction, and
-// terminal `RunOutcome` publication (ADR-0007, ADR-0014).
+// terminal `RunOutcome` publication (ADR-0001, ADR-0003).
 struct SessionCoordinator::Impl::PromptRun
     : std::enable_shared_from_this<PromptRun> {
   PromptRun(PromptRunHost& host_ref, std::string prompt_in,
@@ -637,8 +637,8 @@ struct SessionCoordinator::Impl::PromptRun
         .thinking_level =
             std::string{pike::ai::ThinkingLevelName(current_request.thinking)},
         .usage = turn_data.usage,
-        .stop_reason = std::string{PiStopReason(turn_data.finish_reason,
-                                                RunOutcome::kCompleted)},
+        .stop_reason = std::string{FormatStopReason(turn_data.finish_reason,
+                                                    RunOutcome::kCompleted)},
         .timestamp_ms = detail::NowMs(),
     };
     assistant_record.tool_calls.reserve(turn_data.tool_calls.size());
@@ -1106,8 +1106,8 @@ struct SessionCoordinator::Impl::PromptRun
             .thinking_level =
                 std::string{pike::ai::ThinkingLevelName(effective_thinking)},
             .usage = streamed.usage,
-            .stop_reason = std::string{PiStopReason(finish_patch.finish_reason,
-                                                    finish_patch.outcome)},
+            .stop_reason = std::string{FormatStopReason(
+                finish_patch.finish_reason, finish_patch.outcome)},
             .error_message = finish_patch.error_message,
             .timestamp_ms = detail::NowMs(),
         };

@@ -603,7 +603,7 @@ TEST_CASE(
   CHECK(snapshot.status == SessionStatus::kIdle);
   // The interrupted transfer classifies the run as Aborted, not as a
   // Cancelled failure: the outcome is projected and the error state stays
-  // clean (ADR-0007).
+  // clean (ADR-0003).
   CHECK(snapshot.last_outcome == pike::session::RunOutcome::kAborted);
   CHECK(snapshot.last_error_code.empty());
   CHECK(snapshot.last_error_message.empty());
@@ -665,10 +665,9 @@ TEST_CASE(
   CHECK(snapshot.last_outcome == pike::session::RunOutcome::kAborted);
   CHECK(snapshot.last_error_code.empty());
 
-  // The in-flight tool call recorded an aborted result that persisted with
-  // pi's "Operation aborted" (pi agent-loop.ts:626), and the run's aborted
-  // assistant entry persists stopReason="aborted" + errorMessage directly on
-  // the assistant message (ADR-0009).
+  // The in-flight tool call recorded an aborted result ("Operation aborted"),
+  // and the run's aborted assistant entry persists stop_reason="aborted" +
+  // error_message directly on the AssistantTurnRecord (ADR-0003).
   const auto persisted = journal->LoadSession(history.session_id());
   REQUIRE(persisted.has_value());
   // session_info ("tool abort"), user prompt, tool-calling assistant,
@@ -727,8 +726,8 @@ TEST_CASE(
             .has_value());
     // session_info ("opened fresh"), prompt, assistant.
     CHECK(coordinator->Snapshot().records.size() == 3);
-    // The coordinator (not the caller) owns the journal: the session is
-    // listable without any external JournalWriter handle.
+    // The coordinator (not the caller) owns the session store: the session is
+    // listable without any external SqliteSessionStore handle.
     listed = pike::session::ListPersistedSessions(db.path());
     REQUIRE(listed.has_value());
     REQUIRE(listed->size() == 1);
@@ -837,7 +836,7 @@ TEST_CASE(
   REQUIRE(transport.has_value());
   pike::ai::ModelRouter::Config router_cfg;
   router_cfg.providers["local"] = pike::ai::ProviderRouteConfig{
-      .protocol = pike::ai::WireProtocol::kOpenAiChatCompletions,
+      .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
       .base_url = server.BaseUrl() + "/v1",
   };
   pike::ai::ModelRouter router{*transport, std::move(router_cfg)};
@@ -873,7 +872,7 @@ TEST_CASE(
   REQUIRE(transport);
   pike::ai::ModelRouter::Config router_cfg;
   router_cfg.providers["local"] = pike::ai::ProviderRouteConfig{
-      .protocol = pike::ai::WireProtocol::kOpenAiChatCompletions,
+      .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
       .base_url = server.BaseUrl() + "/v1",
   };
   router_cfg.catalog_overrides = {
@@ -944,7 +943,7 @@ TEST_CASE(
   REQUIRE(transport.has_value());
   pike::ai::ModelRouter::Config router_cfg;
   router_cfg.providers["local"] = pike::ai::ProviderRouteConfig{
-      .protocol = pike::ai::WireProtocol::kOpenAiChatCompletions,
+      .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
       .base_url = server_a.BaseUrl() + "/v1",
   };
   router_cfg.catalog_overrides = {
@@ -1305,7 +1304,7 @@ TEST_CASE(
               .has_value());
 
   const std::string first_id = coordinator.Snapshot().session_id;
-  const std::string first_file = coordinator.Snapshot().session_file;
+  const std::string first_file = coordinator.Snapshot().session_locator;
   const std::string second_user_id = coordinator.Snapshot().records[3].id;
 
   // /name appends SessionInfoRecord and updates ReadModel.session_name.
@@ -1327,9 +1326,8 @@ TEST_CASE(
   // /export JSONL.
   const std::string jsonl_path = workspace.Path() + "/export.jsonl";
   REQUIRE(coordinator
-              .Submit(SessionCommand{pike::session::ExportSession{
-                  .output_path = jsonl_path,
-                  .format = pike::session::SessionExportFormat::kJsonl}})
+              .Submit(SessionCommand{
+                  pike::session::ExportSession{.output_path = jsonl_path}})
               .has_value());
   CHECK(coordinator.Snapshot().last_export_path == jsonl_path);
 
@@ -1347,7 +1345,7 @@ TEST_CASE(
   CHECK(after_fork.records.size() == 3);  // genesis + turn one + reply one.
 
   // /clone creates an independent copy with a new session id and parentSession.
-  const std::string fork_file = after_fork.session_file;
+  const std::string fork_file = after_fork.session_locator;
   REQUIRE(coordinator.Submit(SessionCommand{pike::session::CloneSession{}})
               .has_value());
   const ReadModelBase after_clone = coordinator.Snapshot();
@@ -1385,7 +1383,7 @@ TEST_CASE(
                   pike::session::ImportSession{.input_path = jsonl_path}})
               .has_value());
   CHECK(coordinator.Snapshot().session_id != first_id);
-  CHECK(coordinator.Snapshot().session_file != first_file);
+  CHECK(coordinator.Snapshot().session_locator != first_file);
   CHECK(coordinator.Snapshot().session_name == "Sprint 3");
   CHECK(!coordinator.Snapshot().records.empty());
 
@@ -1563,7 +1561,7 @@ class PausingAdapter final : public pike::ai::ProviderAdapter {
 
 TEST_CASE(
     "SessionCoordinator: ReadModel replay invariant holds across lazy "
-    "session_file creation, cross-provider SwitchModel, UpdateUserSettings, "
+    "session_locator creation, cross-provider SwitchModel, UpdateUserSettings, "
     "and ManageMcp without restarting MCP") {
   pike::test::TempSessionDb db;
   TempDir workspace;
@@ -1616,11 +1614,11 @@ TEST_CASE(
   SessionCoordinator& coordinator = **opened;
 
   CHECK(coordinator.Snapshot().provider == "anthropic");
-  CHECK(!coordinator.Snapshot().session_file.empty());
+  CHECK(!coordinator.Snapshot().session_locator.empty());
   {
     std::error_code ec;
-    const auto split =
-        pike::session::SplitSessionLocator(coordinator.Snapshot().session_file);
+    const auto split = pike::session::SplitSessionLocator(
+        coordinator.Snapshot().session_locator);
     REQUIRE(split.has_value());
     CHECK(!std::filesystem::exists(split->first, ec));
   }
@@ -1629,14 +1627,14 @@ TEST_CASE(
   auto stream = coordinator.Subscribe(256);
 
   // 1. First prompt lazily materializes the SQLite database on disk and keeps
-  //    `session_file` synchronized across the Read Model stream.
+  //    `session_locator` synchronized across the Read Model stream.
   REQUIRE(
       pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"first"})
           .has_value());
   {
     std::error_code ec;
-    const auto split =
-        pike::session::SplitSessionLocator(coordinator.Snapshot().session_file);
+    const auto split = pike::session::SplitSessionLocator(
+        coordinator.Snapshot().session_locator);
     REQUIRE(split.has_value());
     CHECK(std::filesystem::exists(split->first, ec));
   }
@@ -1851,9 +1849,8 @@ TEST_CASE(
 
   const std::string jsonl_path = workspace.Path() + "/session-export.jsonl";
   REQUIRE(coordinator
-              .Submit(SessionCommand{pike::session::ExportSession{
-                  .output_path = jsonl_path,
-                  .format = pike::session::SessionExportFormat::kJsonl}})
+              .Submit(SessionCommand{
+                  pike::session::ExportSession{.output_path = jsonl_path}})
               .has_value());
   const std::string exported = read_text_file(jsonl_path);
   CHECK(exported.find("\"pike_session_v1\"") != std::string::npos);

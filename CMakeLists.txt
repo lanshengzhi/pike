@@ -1,18 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 
-# Module Topology (enforced by cmake/ArchitectureBoundary.cmake & scripts/check_architecture_rules.py):
-#   pike_support (reactor, Task, CancelToken, OffloadPool, Result, Proc/Curl/Http, sandbox, snapshots) [PRIVATE: libcurl, util]
-#     ├── pike_config     (XDG AgentPaths, config.json, trust, skills, prompts, context)  [PRIVATE: glaze]
-#     ├── pike_ai         (SSE parser, provider adapters, catalog, MockAdapter)           [PRIVATE: glaze]
-#     └── pike_code_intel (SymbolIndex, PatchApplier, LspDiagnosticsBridge)               [PRIVATE: pike_treesitter, glaze]
-#           └── pike_tools   (ToolPipeline, built-ins, PTY sessions, subagent hooks, MCP) [PRIVATE: glaze]
-#                 └── pike_session (WorkspaceEngine, subagents, PolicyGate, SQLite WAL, ReadModel) [PRIVATE: glaze, pike_sqlite3]
-#                       └── pike_frontend_runtime (FrontendRuntime, SessionChannel, AcpServer, DaemonServer) [PRIVATE: glaze]
-#                             ├── pike_frontend_cli (subcommand CLI: exec, acp, daemon, session, models, mcp) [PRIVATE: glaze]
-#                             └── pike_frontend_tui (thin protocol TUI over SessionChannel, themes, keys)     [PRIVATE: glaze, md4c, utf8proc]
-#                                   └── pike (executable)
-#
 # Public contracts live under include/pike/<layer>/; implementations live under src/<layer>/*.cpp.
+# Module dependency DAG is defined below via target_link_libraries and mechanically enforced by
+# cmake/ArchitectureBoundary.cmake and scripts/check_architecture_rules.py.
 
 # Must be set before project() so compiler checks and targets use ccache.
 find_program(PIKE_CCACHE_PROGRAM ccache)

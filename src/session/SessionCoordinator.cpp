@@ -69,13 +69,7 @@ std::vector<ReadRecord> ProjectRecords(const ConversationHistory& history) {
 }
 
 std::string QueueDeliveryModeName(pike::config::QueueDeliveryMode mode) {
-  switch (mode) {
-    case pike::config::QueueDeliveryMode::kOneAtATime:
-      return "one-at-a-time";
-    case pike::config::QueueDeliveryMode::kAll:
-      return "all";
-  }
-  return "one-at-a-time";
+  return std::string{pike::config::QueueDeliveryModeName(mode)};
 }
 
 }  // namespace detail
@@ -131,7 +125,7 @@ ReadModelBase BuildInitialReadModel(
   ReadModelBase base;
   base.session_id = std::string{history.session_id()};
   base.session_timestamp = history.header().timestamp;
-  base.session_file = std::string{history.session_file()};
+  base.session_locator = std::string{history.session_locator()};
   base.session_dir =
       store != nullptr ? std::string{store->session_dir()} : std::string{};
   base.cwd = std::string{history.cwd()};
@@ -689,7 +683,7 @@ pike::tools::BashSessionEnv SessionCoordinator::Impl::BuildBashSessionEnv()
       adapter.ResolveModel(config.model);
   pike::tools::BashSessionEnv env;
   env.session_id = std::string{history.session_id()};
-  env.session_file = std::string{history.session_file()};
+  env.session_locator = std::string{history.session_locator()};
   env.model = config.model;
   env.reasoning_level =
       std::string{pike::ai::ThinkingLevelName(config.thinking)};
@@ -720,11 +714,11 @@ void SessionCoordinator::Impl::SyncActiveToolsFromHistory() {
 Result<std::string> SessionCoordinator::Impl::CommitRecord(
     const ConversationRecord& record) {
   const std::size_t before_count = history.entries().size();
-  const std::string before_file = broker.State().session_file;
+  const std::string before_file = broker.State().session_locator;
   PIKE_ASSIGN_OR_RETURN(const std::string id, history.Append(record));
-  const std::string after_file{history.session_file()};
+  const std::string after_file{history.session_locator()};
   if (after_file != before_file) {
-    Publish(SessionSettingsChanged{.session_file = after_file});
+    Publish(SessionSettingsChanged{.session_locator = after_file});
   }
   // If a pending explicit session name was auto-flushed as an extra preceding
   // SessionInfoRecord, publish every newly appended entry in order.
@@ -928,7 +922,7 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
       .deadline = pike::EventLoop::Now() + timeout,
   };
   // Operator `!` / `!!` shell commands never receive LLM bash session env vars.
-  spawn.env_unset = {"PIKE_SESSION_ID", "PIKE_SESSION_FILE", "PIKE_MODEL",
+  spawn.env_unset = {"PIKE_SESSION_ID", "PIKE_SESSION_LOCATOR", "PIKE_MODEL",
                      "PIKE_REASONING_LEVEL", "PIKE_PROVIDER"};
   if (!config.user_bash_working_directory.empty()) {
     std::error_code ec;

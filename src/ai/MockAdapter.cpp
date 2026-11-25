@@ -22,7 +22,7 @@ namespace pike::ai {
 // Deterministic request capture for the CLI E2E seam: each Stream() call
 // writes request-<n>.json so tests can verify thinking levels, CachePlan
 // breakpoints, multimodal content blocks, opaque signatures, and tool feedback
-// across turns offline (ADR-0014).
+// across turns offline (ADR-0001).
 //
 // Named (not anonymous): glaze's reflection instantiates cross-TU templates
 // over these types, which requires linkage.

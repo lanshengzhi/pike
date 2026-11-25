@@ -125,11 +125,11 @@ bool HandleOverlayListNavKey(const InputEvent& event,
     index = StepOverlayIndex(index, count, 1);
     return true;
   }
-  if (keybindings.Matches(event, "tui.select.pageUp")) {
+  if (keybindings.Matches(event, "tui.select.page_up")) {
     index = PageOverlayIndex(index, count, -1, kDefaultOverlayPageStep);
     return true;
   }
-  if (keybindings.Matches(event, "tui.select.pageDown")) {
+  if (keybindings.Matches(event, "tui.select.page_down")) {
     index = PageOverlayIndex(index, count, 1, kDefaultOverlayPageStep);
     return true;
   }
@@ -727,11 +727,11 @@ bool OverlayController::HandleCompletionKey(
     MoveCompletion(1, host);
     return true;
   }
-  if (keybindings.Matches(event, "tui.select.pageUp")) {
+  if (keybindings.Matches(event, "tui.select.page_up")) {
     PageCompletion(-1, host);
     return true;
   }
-  if (keybindings.Matches(event, "tui.select.pageDown")) {
+  if (keybindings.Matches(event, "tui.select.page_down")) {
     PageCompletion(1, host);
     return true;
   }
@@ -740,8 +740,8 @@ bool OverlayController::HandleCompletionKey(
       const CompletionRequest req = completion_request_;
       const CompletionItem item = completion_items_[completion_index_];
       Close();
-      // pi parity: Enter on the command-name menu accepts and submits, so
-      // the completed command runs immediately. Path menus only insert.
+      // Enter on the command-name menu accepts and submits, so the completed
+      // command runs immediately. Path menus only insert.
       host.OnAcceptCompletion(
           req, item, req.kind == CompletionRequest::Kind::kSlashCommand);
     }
@@ -753,8 +753,8 @@ bool OverlayController::HandleCompletionKey(
     return true;
   }
   if (keybindings.Matches(event, "tui.input.tab")) {
-    // pi parity: Tab on an open menu accepts the highlighted candidate
-    // without submitting; with no candidates it just refreshes the menu.
+    // Tab on an open menu accepts the highlighted candidate without submitting;
+    // with no candidates it refreshes the menu.
     if (!completion_items_.empty()) {
       const CompletionRequest req = completion_request_;
       const CompletionItem item = completion_items_[completion_index_];
@@ -778,9 +778,9 @@ void OverlayController::HandleHotkeysKey(const InputEvent& event,
     hotkey_scroll_ = std::max(0, hotkey_scroll_ - 1);
   } else if (keybindings.Matches(event, "tui.select.down")) {
     ++hotkey_scroll_;
-  } else if (keybindings.Matches(event, "tui.select.pageUp")) {
+  } else if (keybindings.Matches(event, "tui.select.page_up")) {
     hotkey_scroll_ = std::max(0, hotkey_scroll_ - 10);
-  } else if (keybindings.Matches(event, "tui.select.pageDown")) {
+  } else if (keybindings.Matches(event, "tui.select.page_down")) {
     hotkey_scroll_ += 10;
   } else {
     return;
@@ -907,7 +907,7 @@ bool OverlayController::HandleKey(const InputEvent& event,
     }
     return true;
   }
-  if (keybindings.Matches(event, "tui.select.pageUp")) {
+  if (keybindings.Matches(event, "tui.select.page_up")) {
     if (!visible.empty()) {
       constexpr std::size_t kPageStep = 10;
       const std::size_t next =
@@ -919,7 +919,7 @@ bool OverlayController::HandleKey(const InputEvent& event,
     }
     return true;
   }
-  if (keybindings.Matches(event, "tui.select.pageDown")) {
+  if (keybindings.Matches(event, "tui.select.page_down")) {
     if (!visible.empty()) {
       constexpr std::size_t kPageStep = 10;
       const std::size_t next =

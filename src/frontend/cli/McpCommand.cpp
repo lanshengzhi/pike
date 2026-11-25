@@ -38,7 +38,7 @@ struct McpListServerWire {
   std::optional<std::string> command{};
   std::optional<std::vector<std::string>> args{};
   std::optional<std::string> url{};
-  std::string sourcePath{};
+  std::string source_path{};
   std::optional<std::string> override_path{};
   std::vector<std::string> tools{};
   std::optional<std::string> error{};
@@ -50,21 +50,6 @@ struct McpListWire {
 
 }  // namespace mcp_list_wire
 
-}  // namespace pike::cli
-
-template <>
-struct glz::meta<pike::cli::mcp_list_wire::McpListServerWire> {
-  using T = pike::cli::mcp_list_wire::McpListServerWire;
-  static constexpr auto value =  // NOLINT(readability-identifier-naming)
-      glz::object("name", &T::name, "scope", &T::scope, "transport",
-                  &T::transport, "enabled", &T::enabled, "state", &T::state,
-                  "exposure", &T::exposure, "description", &T::description,
-                  "command", &T::command, "args", &T::args, "url", &T::url,
-                  "sourcePath", &T::sourcePath, "override", &T::override_path,
-                  "tools", &T::tools, "error", &T::error);
-};
-
-namespace pike::cli {
 namespace {
 
 void EmitOut(std::string_view text, std::string* capture) {
@@ -280,7 +265,7 @@ int CmdList(std::span<const std::string_view> args, std::string_view cwd,
       } else {
         item.url = s.http.url;
       }
-      item.sourcePath = s.source_path;
+      item.source_path = s.source_path;
       if (!s.override_path.empty()) {
         item.override_path = s.override_path;
       }

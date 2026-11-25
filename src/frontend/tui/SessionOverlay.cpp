@@ -208,7 +208,7 @@ bool ApplyLineBufferEdit(std::string& buffer, const InputEvent& event,
   }
   if (event.key == Key::kCtrlW ||
       (event.key == Key::kBackspace && (event.alt || event.ctrl)) ||
-      keybindings.Matches(event, "tui.editor.deleteWordBackward")) {
+      keybindings.Matches(event, "tui.editor.delete_word_backward")) {
     return EraseLastWordFromBuffer(buffer);
   }
   if (event.key == Key::kBackspace && !event.ctrl && !event.alt) {
@@ -1183,7 +1183,7 @@ std::string RenderSessionRowLine(const SessionRow& row,
   const pike::session::SessionSummary& summary =
       session.summaries[row.summary_index];
   const bool is_active =
-      IsActiveSession(summary, base.session_file, base.session_id);
+      IsActiveSession(summary, base.session_locator, base.session_id);
   const bool is_confirming = !session.pending_delete_path.empty() &&
                              !summary.path.empty() &&
                              CanonicalPathKey(summary.path) ==
@@ -1310,7 +1310,7 @@ bool HandleSessionListMoveKey(const InputEvent& event,
     }
     return true;
   }
-  if (keybindings.Matches(event, "tui.select.pageUp")) {
+  if (keybindings.Matches(event, "tui.select.page_up")) {
     if (row_count > 0) {
       const int cur = static_cast<int>(selector_index);
       selector_index = static_cast<std::size_t>(std::max(0, cur - 10));
@@ -1318,7 +1318,7 @@ bool HandleSessionListMoveKey(const InputEvent& event,
     }
     return true;
   }
-  if (keybindings.Matches(event, "tui.select.pageDown")) {
+  if (keybindings.Matches(event, "tui.select.page_down")) {
     if (row_count > 0) {
       const int cur = static_cast<int>(selector_index);
       const int max_idx = static_cast<int>(row_count - 1);
@@ -1587,7 +1587,7 @@ void OverlayController::StartSessionDeleteConfirmation(
   const pike::session::SessionSummary& summary =
       session_.summaries[row.summary_index];
   if (summary.path.empty() && summary.session_id.empty()) return;
-  if (IsActiveSession(summary, base.session_file, base.session_id)) {
+  if (IsActiveSession(summary, base.session_locator, base.session_id)) {
     host.OnStatusMessage("cannot delete active session");
     host.OnRequestRender();
     return;
@@ -1620,7 +1620,7 @@ void OverlayController::HandleSessionOverlayKey(
     host.OnToggleSessionScope(!session_.all_dirs);
     return;
   }
-  if (keybindings.Matches(event, "app.session.toggleSort")) {
+  if (keybindings.Matches(event, "app.session.toggle_sort")) {
     switch (session_.sort_mode) {
       case SessionSortMode::kThreaded:
         session_.sort_mode = SessionSortMode::kRecent;
@@ -1636,7 +1636,7 @@ void OverlayController::HandleSessionOverlayKey(
     host.OnRequestRender();
     return;
   }
-  if (keybindings.Matches(event, "app.session.toggleNamedFilter")) {
+  if (keybindings.Matches(event, "app.session.toggle_named_filter")) {
     session_.named_only = !session_.named_only;
     SessionSelectionTarget target = CaptureSessionSelection();
     target.preserve_new_session = false;
@@ -1644,7 +1644,7 @@ void OverlayController::HandleSessionOverlayKey(
     host.OnRequestRender();
     return;
   }
-  if (keybindings.Matches(event, "app.session.togglePath")) {
+  if (keybindings.Matches(event, "app.session.toggle_path")) {
     session_.show_path = !session_.show_path;
     host.OnRequestRender();
     return;
@@ -1669,7 +1669,7 @@ void OverlayController::HandleSessionOverlayKey(
     StartSessionDeleteConfirmation(base, host);
     return;
   }
-  if (keybindings.Matches(event, "app.session.deleteNoninvasive")) {
+  if (keybindings.Matches(event, "app.session.delete_noninvasive")) {
     if (filter_.empty()) {
       StartSessionDeleteConfirmation(base, host);
       return;

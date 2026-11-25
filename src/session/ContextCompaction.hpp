@@ -48,7 +48,7 @@ class ContextCompaction {
 
   // Plans and summarizes one compaction boundary against the active branch of
   // `history` asynchronously on the EventLoop without pumping RunUntil
-  // (ADR-0012). Delivers std::nullopt when the active window already fits the
+  // (ADR-0001). Delivers std::nullopt when the active window already fits the
   // keep-recent budget (or has no new visible content since the latest
   // boundary), kInvalidArgument on an empty active lineage, and propagates
   // structured adapter or summarizer errors unchanged.

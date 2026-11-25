@@ -63,7 +63,7 @@ struct HttpTransferResult {
   }
 };
 
-// Reactor-driven HTTP/SSE client shared by pike_ai (MagpieGateway) and
+// Reactor-driven HTTP/SSE client shared by pike_ai provider adapters and
 // pike_tools (McpHttpClient, McpOAuth). Composes libcurl's multi-socket
 // interface with optional PIKE_TRACE recording and buffered/synchronous
 // transfer helpers. <curl/curl.h> never appears in this header.

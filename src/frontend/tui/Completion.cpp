@@ -13,8 +13,7 @@ namespace pike::tui {
 namespace {
 
 // Single source of truth for built-in slash commands: drives completion,
-// `/help`, and running-vs-idle command admission (aligned with pi's
-// BUILTIN_SLASH_COMMANDS and interactive-mode.ts dispatch).
+// `/help`, and running-vs-idle command admission.
 constexpr SlashCommandSpec kSlashCommands[] = {
     {"/approve", "approve pending tool call (optional: session)", true},
     {"/clone", "clone the current session into a new session", false},
@@ -23,7 +22,7 @@ constexpr SlashCommandSpec kSlashCommands[] = {
     {"/detach", "detach from daemon session without stopping active work",
      true},
     {"/exit", "leave the TUI", true},
-    {"/export", "export the session to HTML or JSONL", false},
+    {"/export", "export the session to JSONL", false},
     {"/fork", "fork the session into a new session file", false},
     {"/help", "list slash commands", true},
     {"/hotkeys", "show active keybindings", true},
@@ -244,9 +243,8 @@ FuzzyMatchResult FuzzyMatch(std::string_view query, std::string_view text) {
 CompletionInsertion FormatCompletionInsertion(const CompletionRequest& request,
                                               const CompletionItem& item) {
   if (request.kind == CompletionRequest::Kind::kSlashCommand) {
-    // pi parity: accepting a command name inserts a trailing space so the
-    // caret is ready for arguments (pi applyCompletion builds
-    // "/" + name + " " and places the caret after the space).
+    // Accepting a command name inserts a trailing space so the caret is ready
+    // for arguments.
     std::string text = item.insert + " ";
     const std::size_t cursor_offset = text.size();
     return CompletionInsertion{.text = std::move(text),

@@ -17,7 +17,7 @@ namespace pike::session {
 // applies the patch via ApplyReadModelPatchInPlace() and delivers it in
 // revision order to all subscribers. Because State() returns a const
 // reference, no caller inside pike_session can bypass the patch stream and
-// break ADR-0004's `Apply(Base, Patches...) == Snapshot()` invariant.
+// break ADR-0002's `Apply(Base, Patches...) == Snapshot()` invariant.
 class ReadModelBroker {
  public:
   ReadModelBroker(ReadModelBase initial_state, std::size_t default_capacity);

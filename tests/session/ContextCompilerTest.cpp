@@ -220,7 +220,7 @@ TEST_CASE(
       .text = "calling",
       .tool_calls = {ToolCallRecord{
           .id = "c1", .name = "read", .arguments = R"({"path":"a.txt"})"}},
-      .stop_reason = "toolUse",
+      .stop_reason = "tool_calls",
   });
   REQUIRE(call_id.has_value());
   const auto result_id = history.Append(ToolExecutionRecord{
@@ -399,7 +399,7 @@ TEST_CASE(
       AssistantTurnRecord{
           .tool_calls = {ToolCallRecord{.id = "call_old_big", .name = "bash"},
                          ToolCallRecord{.id = "call_old_small", .name = "ls"}},
-          .stop_reason = "toolUse",
+          .stop_reason = "tool_calls",
       },
       ToolExecutionRecord{
           .tool_call_id = "call_old_big",
@@ -420,7 +420,7 @@ TEST_CASE(
       AssistantTurnRecord{
           .tool_calls = {ToolCallRecord{.id = "call_recent_big",
                                         .name = "read"}},
-          .stop_reason = "toolUse",
+          .stop_reason = "tool_calls",
       },
       ToolExecutionRecord{
           .tool_call_id = "call_recent_big",

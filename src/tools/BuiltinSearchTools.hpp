@@ -54,7 +54,7 @@ struct LineTruncation {
 [[nodiscard]] LineTruncation TruncateLine(
     std::string_view line, std::size_t max_chars = kGrepMaxLineLength);
 
-// Resolves a user/model-supplied path matching pi's path-utils.ts (ADR-0008):
+// Resolves a user/model-supplied path:
 // strips optional leading '@', normalizes Unicode spaces, expands leading '~',
 // resolves relative paths against `cwd`, canonicalizes existing prefix with
 // symlink-aware resolution, and appends any missing tail lexically. Does NOT

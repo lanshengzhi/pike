@@ -108,13 +108,13 @@ TEST_CASE("MCP config: a missing implicit file is an empty configuration") {
 }
 
 TEST_CASE(
-    "MCP config: parses mcpServers stdio servers, env expansion, "
-    "exposure, and toolExposure") {
+    "MCP config: parses mcp_servers stdio servers, env expansion, "
+    "exposure, and tool_exposure") {
   ScopedEnv token_env{"PIKE_TEST_MCP_TOKEN"};
   token_env.Set("secret-42");
 
   const std::string text = R"({
-    "mcpServers": {
+    "mcp_servers": {
       "files": {
         "command": "mcp-server-files",
         "args": ["--root", "${PIKE_TEST_MCP_TOKEN}"],
@@ -122,9 +122,9 @@ TEST_CASE(
         "cwd": "/tmp",
         "timeout": 4.5,
         "exposure": "direct",
-        "toolExposure": {"read_*": "direct", "danger": "hidden"},
+        "tool_exposure": {"read_*": "direct", "danger": "hidden"},
         "description": "File tools",
-        "recordPath": "/tmp/files.jsonl"
+        "record_path": "/tmp/files.jsonl"
       },
       "search": {
         "command": "mcp-server-search",
@@ -187,10 +187,10 @@ TEST_CASE(
   const std::string user_path = config_dir + "/mcp.json";
   WriteFile(
       user_path,
-      R"({"mcpServers":{"demo":{"command":"user-server","exposure":"deferred"},)"
+      R"({"mcp_servers":{"demo":{"command":"user-server","exposure":"deferred"},)"
       R"("shared":{"command":"user-shared"}}})");
   WriteFile(proj_pike + "/mcp.json",
-            R"({"mcpServers":{"demo":{"enabled":false,"exposure":"direct"},)"
+            R"({"mcp_servers":{"demo":{"enabled":false,"exposure":"direct"},)"
             R"("shared":{"command":"proj-shared"},)"
             R"("local":{"command":"proj-local"}}})");
 
@@ -231,34 +231,33 @@ TEST_CASE(
   CHECK(FindServer(*trusted, "local") != nullptr);
 }
 
-TEST_CASE(
-    "MCP config: rejects retired legacy servers array and invalid entries") {
+TEST_CASE("MCP config: rejects invalid server entries") {
   const std::vector<std::pair<std::string, std::string>> invalid_entries{
-      {R"({"servers":[{"name":"old","command":"x"}]})", "retired legacy"},
-      {R"({"mcpServers":{"bad name":{"command":"x"}}})", "match [A-Za-z0-9_-]"},
-      {R"({"mcpServers":{"x":{}}})", "must set either"},
-      {R"({"mcpServers":{"x":{"command":""}}})", "missing \"command\""},
-      {R"({"mcpServers":{"x":{"type":"http","command":"y"}}})",
+      {R"({"mcp_servers":{"bad name":{"command":"x"}}})",
+       "match [A-Za-z0-9_-]"},
+      {R"({"mcp_servers":{"x":{}}})", "must set either"},
+      {R"({"mcp_servers":{"x":{"command":""}}})", "missing \"command\""},
+      {R"({"mcp_servers":{"x":{"type":"http","command":"y"}}})",
        "must not set \"command\""},
-      {R"({"mcpServers":{"x":{"type":"http"}}})", "needs an http(s) \"url\""},
-      {R"({"mcpServers":{"x":{"type":"http","url":"ftp://x"}}})",
+      {R"({"mcp_servers":{"x":{"type":"http"}}})", "needs an http(s) \"url\""},
+      {R"({"mcp_servers":{"x":{"type":"http","url":"ftp://x"}}})",
        "needs an http(s) \"url\""},
-      {R"({"mcpServers":{"x":{"type":"sse","url":"http://x"}}})",
+      {R"({"mcp_servers":{"x":{"type":"sse","url":"http://x"}}})",
        "deprecated transport 'sse'"},
-      {R"({"mcpServers":{"x":{"type":"stdio","command":"y","url":"http://x"}}})",
+      {R"({"mcp_servers":{"x":{"type":"stdio","command":"y","url":"http://x"}}})",
        "sets \"url\""},
-      {R"({"mcpServers":{"x":{"command":"y","oauth":{}}}})", "sets \"oauth\""},
-      {R"({"mcpServers":{"x":{"url":"http://x","oauth":{}}}})",
-       "missing \"clientId\""},
-      {R"({"mcpServers":{"x":{"url":"http://x","oauth":{"clientId":"c"}}}})",
-       "missing \"authorizationEndpoint\""},
-      {R"({"mcpServers":{"x":{"url":"http://x","oauth":{"clientId":"c","authorizationEndpoint":"a"}}}})",
-       "missing \"tokenEndpoint\""},
-      {R"({"mcpServers":{"x":{"command":"y","timeout":0}}})",
+      {R"({"mcp_servers":{"x":{"command":"y","oauth":{}}}})", "sets \"oauth\""},
+      {R"({"mcp_servers":{"x":{"url":"http://x","oauth":{}}}})",
+       "missing \"client_id\""},
+      {R"({"mcp_servers":{"x":{"url":"http://x","oauth":{"client_id":"c"}}}})",
+       "missing \"authorization_endpoint\""},
+      {R"({"mcp_servers":{"x":{"url":"http://x","oauth":{"client_id":"c","authorization_endpoint":"a"}}}})",
+       "missing \"token_endpoint\""},
+      {R"({"mcp_servers":{"x":{"command":"y","timeout":0}}})",
        "must be positive"},
-      {R"({"mcpServers":{"my-srv":{"command":"a"},"my_srv":{"command":"b"}}})",
+      {R"({"mcp_servers":{"my-srv":{"command":"a"},"my_srv":{"command":"b"}}})",
        "collide on namespace"},
-      {R"({"mcpServers":{"x":{"url":"http://x","recordPath":"/tmp/r.jsonl"}}})",
+      {R"({"mcp_servers":{"x":{"url":"http://x","record_path":"/tmp/r.jsonl"}}})",
        "only supported on stdio"},
   };
   for (const auto& [text, needle] : invalid_entries) {
@@ -281,25 +280,25 @@ TEST_CASE("MCP config: parses Streamable-HTTP servers with headers and OAuth") {
   ScopedEnv hdr_env{"PIKE_TEST_HDR"};
   hdr_env.Set("tok-99");
   const std::string text = R"({
-    "mcpServers": {
+    "mcp_servers": {
       "remote": {
         "type": "http",
         "url": "https://mcp.example/mcp",
         "headers": {"X-Api-Key": "${PIKE_TEST_HDR}"},
-        "initializeTimeoutMs": 3000,
-        "requestTimeoutMs": 4500,
-        "maxResponseBytes": 12345,
+        "initialize_timeout_ms": 3000,
+        "request_timeout_ms": 4500,
+        "max_response_bytes": 12345,
         "exposure": "deferred",
         "oauth": {
-          "clientId": "pike",
-          "clientSecret": "${PIKE_TEST_HDR}",
-          "authorizationEndpoint": "https://auth.example/authorize",
-          "tokenEndpoint": "https://auth.example/token",
+          "client_id": "pike",
+          "client_secret": "${PIKE_TEST_HDR}",
+          "authorization_endpoint": "https://auth.example/authorize",
+          "token_endpoint": "https://auth.example/token",
           "scope": "tools.read tools.write",
           "resource": "https://mcp.example/mcp",
-          "callbackPort": 8765,
-          "authorizeTimeoutMs": 120000,
-          "tokenTimeoutMs": 15000
+          "callback_port": 8765,
+          "authorize_timeout_ms": 120000,
+          "token_timeout_ms": 15000
         }
       },
       "local": {"command": "mcp-local"}
@@ -341,7 +340,8 @@ TEST_CASE("MCP config: parses Streamable-HTTP servers with headers and OAuth") {
   CHECK(remote->http.oauth->token_timeout == std::chrono::milliseconds{15000});
 }
 
-TEST_CASE("MCP config: Add, Update, and Remove persist clean mcpServers JSON") {
+TEST_CASE(
+    "MCP config: Add, Update, and Remove persist clean mcp_servers JSON") {
   TempDir dir;
   const std::string path = dir.Path() + "/mcp.json";
 
@@ -376,35 +376,35 @@ TEST_CASE("MCP config: Add, Update, and Remove persist clean mcpServers JSON") {
 
 TEST_CASE(
     "MCP config: Wire Struct decodes $schema, UTF-8 BOM, streamable-http, "
-    "OAuth, and preserves toolExposure order") {
+    "OAuth, and preserves tool_exposure order") {
   const std::string bom = "\xEF\xBB\xBF";
   const std::string text = bom + R"({
     "$schema": "https://example.invalid/mcp.schema.json",
-    "mcpServers": {
+    "mcp_servers": {
       "z-http": {
         "type": "streamable-http",
         "url": "https://mcp.example/v1",
         "timeout": 12.5,
-        "toolExposure": {
+        "tool_exposure": {
           "zeta_*": "direct",
           "alpha_*": "deferred",
           "exact_tool": "hidden"
         },
         "oauth": {
-          "clientId": "pike-client",
-          "authorizationEndpoint": "https://auth.example/authorize",
-          "tokenEndpoint": "https://auth.example/token",
-          "callbackPort": 8080,
-          "callbackUrl": "http://127.0.0.1:8080/oauth/callback",
-          "clientName": "Pike CLI",
-          "clientRegistration": "dcr",
-          "authServerMetadataUrl": "http://localhost:9000/.well-known/oauth-authorization-server"
+          "client_id": "pike-client",
+          "authorization_endpoint": "https://auth.example/authorize",
+          "token_endpoint": "https://auth.example/token",
+          "callback_port": 8080,
+          "callback_url": "http://127.0.0.1:8080/oauth/callback",
+          "client_name": "Pike CLI",
+          "client_registration": "dcr",
+          "auth_server_metadata_url": "http://localhost:9000/.well-known/oauth-authorization-server"
         }
       },
       "a-stdio": {
         "command": "mcp-a",
-        "maxFrameBytes": 1048576,
-        "maxStderrBytes": 8192
+        "max_frame_bytes": 1048576,
+        "max_stderr_bytes": 8192
       }
     }
   })";
@@ -414,7 +414,7 @@ TEST_CASE(
   const auto loaded = pike::tools::LoadMcpConfigFile(path);
   REQUIRE(loaded.has_value());
   REQUIRE(loaded->servers.size() == 2);
-  // Registration order from mcpServers is preserved.
+  // Registration order from mcp_servers is preserved.
   CHECK(loaded->servers[0].Name() == "z-http");
   CHECK(loaded->servers[1].Name() == "a-stdio");
 
@@ -447,7 +447,7 @@ TEST_CASE(
 
 TEST_CASE(
     "MCP config: round-trip Add, Update, and Remove preserve stdio, HTTP, "
-    "OAuth, recordPath, and override entries") {
+    "OAuth, record_path, and override entries") {
   TempDir dir;
   const std::string path = dir.Path() + "/nested/mcp.json";
 
@@ -592,7 +592,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "MCP config: project merge overrides toolExposure, description, "
+    "MCP config: project merge overrides tool_exposure, description, "
     "and rejects invalid overrides") {
   TempDir root;
   const std::string config_dir = root.Path() + "/config";
@@ -604,7 +604,7 @@ TEST_CASE(
 
   WriteFile(config_dir + "/mcp.json",
             R"({
-              "mcpServers": {
+              "mcp_servers": {
                 "docs": {
                   "url": "https://docs.example/mcp",
                   "headers": {"Authorization": "Bearer secret"},
@@ -614,9 +614,9 @@ TEST_CASE(
             })");
   WriteFile(proj_pike + "/mcp.json",
             R"({
-              "mcpServers": {
+              "mcp_servers": {
                 "docs": {
-                  "toolExposure": {"search": "direct"},
+                  "tool_exposure": {"search": "direct"},
                   "description": "Project docs"
                 }
               }
@@ -644,7 +644,7 @@ TEST_CASE(
 
   // Override targeting an unknown user server is rejected.
   WriteFile(proj_pike + "/mcp.json",
-            R"({"mcpServers":{"ghost":{"enabled":false}}})");
+            R"({"mcp_servers":{"ghost":{"enabled":false}}})");
   const auto missing_target =
       pike::tools::LoadMcpConfig({.cwd = workspace, .project_trusted = true});
   REQUIRE(!missing_target.has_value());
@@ -655,7 +655,7 @@ TEST_CASE(
   // Override attempting to set non-override fields (e.g. headers) is rejected.
   WriteFile(
       proj_pike + "/mcp.json",
-      R"({"mcpServers":{"docs":{"enabled":false,"headers":{"X-Hack":"1"}}}})");
+      R"({"mcp_servers":{"docs":{"enabled":false,"headers":{"X-Hack":"1"}}}})");
   const auto bad_override =
       pike::tools::LoadMcpConfig({.cwd = workspace, .project_trusted = true});
   REQUIRE(!bad_override.has_value());
@@ -665,25 +665,25 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "MCP config: pi v1.6.0 unknown-field tolerance and structured diagnostics "
+    "MCP config: unknown-field tolerance and structured diagnostics "
     "on wrong types, cross-transport fields, invalid OAuth, and malformed "
     "JSON") {
-  // Match pi v1.6.0 (`packages/mcp/src/config.ts`): unknown extra fields at
-  // top, server, and oauth levels are tolerated cleanly for cross-tool interop.
+  // Unknown extra fields at top, server, and oauth levels are tolerated cleanly
+  // for cross-tool interop.
   {
     const std::string path = FixturePathForTest("interop-extra-fields.json");
     WriteFile(path,
               R"({
-          "bogusTopLevel": true,
-          "mcpServers": {
+          "bogus_top_level": true,
+          "mcp_servers": {
             "x": {
               "url": "https://x.example/mcp",
-              "extraServerField": {"nested": [1, 2]},
+              "extra_server_field": {"nested": [1, 2]},
               "oauth": {
-                "clientId": "c",
-                "authorizationEndpoint": "https://auth.example/authorize",
-                "tokenEndpoint": "https://auth.example/token",
-                "extraOAuthField": 1
+                "client_id": "c",
+                "authorization_endpoint": "https://auth.example/authorize",
+                "token_endpoint": "https://auth.example/token",
+                "extra_oauth_field": 1
               }
             }
           }
@@ -698,56 +698,56 @@ TEST_CASE(
 
   const std::vector<std::pair<std::string, std::string>> invalid_cases{
       // Wrong field types caught by Wire Struct decoding.
-      {R"({"mcpServers":[]})", "invalid MCP config"},
-      {R"({"mcpServers":{"x":{"command":"y","enabled":"yes"}}})",
+      {R"({"mcp_servers":[]})", "invalid MCP config"},
+      {R"({"mcp_servers":{"x":{"command":"y","enabled":"yes"}}})",
        "invalid MCP config"},
-      {R"({"mcpServers":{"x":{"command":"y","args":"not-array"}}})",
+      {R"({"mcp_servers":{"x":{"command":"y","args":"not-array"}}})",
        "invalid MCP config"},
-      {R"({"mcpServers":{"x":{"command":"y","timeout":"ten"}}})",
+      {R"({"mcp_servers":{"x":{"command":"y","timeout":"ten"}}})",
        "invalid MCP config"},
-      {R"({"mcpServers":{"x":{"command":"y","toolExposure":{"a":123}}}})",
+      {R"({"mcp_servers":{"x":{"command":"y","tool_exposure":{"a":123}}}})",
        "invalid MCP config"},
       // Cross-transport field mismatches.
-      {R"({"mcpServers":{"x":{"command":"y","headers":{"A":"B"}}}})",
+      {R"({"mcp_servers":{"x":{"command":"y","headers":{"A":"B"}}}})",
        "only supported on http"},
-      {R"({"mcpServers":{"x":{"command":"y","maxResponseBytes":1024}}})",
+      {R"({"mcp_servers":{"x":{"command":"y","max_response_bytes":1024}}})",
        "only supported on http"},
-      {R"({"mcpServers":{"x":{"url":"http://x","args":["--a"]}}})",
+      {R"({"mcp_servers":{"x":{"url":"http://x","args":["--a"]}}})",
        "only supported on stdio"},
-      {R"({"mcpServers":{"x":{"url":"http://x","env":{"A":"B"}}}})",
+      {R"({"mcp_servers":{"x":{"url":"http://x","env":{"A":"B"}}}})",
        "only supported on stdio"},
-      {R"({"mcpServers":{"x":{"url":"http://x","cwd":"/tmp"}}})",
+      {R"({"mcp_servers":{"x":{"url":"http://x","cwd":"/tmp"}}})",
        "only supported on stdio"},
-      {R"({"mcpServers":{"x":{"url":"http://x","maxFrameBytes":1024}}})",
+      {R"({"mcp_servers":{"x":{"url":"http://x","max_frame_bytes":1024}}})",
        "only supported on stdio"},
-      {R"({"mcpServers":{"x":{"url":"http://x","maxStderrBytes":1024}}})",
+      {R"({"mcp_servers":{"x":{"url":"http://x","max_stderr_bytes":1024}}})",
        "only supported on stdio"},
-      // OAuth field validation (pi v1.6.0 parity).
-      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientRegistration":"cimd","clientId":"c"}}}})",
-       "cannot be combined with oauth.clientId or oauth.clientName"},
-      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientRegistration":"cimd","clientName":"Pike"}}}})",
-       "cannot be combined with oauth.clientId or oauth.clientName"},
-      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientRegistration":"cimd"}}}})",
+      // OAuth field validation.
+      {R"({"mcp_servers":{"x":{"url":"https://x","oauth":{"client_registration":"cimd","client_id":"c"}}}})",
+       "cannot be combined with oauth.client_id or oauth.client_name"},
+      {R"({"mcp_servers":{"x":{"url":"https://x","oauth":{"client_registration":"cimd","client_name":"Pike"}}}})",
+       "cannot be combined with oauth.client_id or oauth.client_name"},
+      {R"({"mcp_servers":{"x":{"url":"https://x","oauth":{"client_registration":"cimd"}}}})",
        "no Client ID Metadata Documents"},
-      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","callbackPort":0}}}})",
+      {R"({"mcp_servers":{"x":{"url":"https://x","oauth":{"client_id":"c","authorization_endpoint":"a","token_endpoint":"t","callback_port":0}}}})",
        "1..65535"},
-      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","callbackPort":8080.5}}}})",
+      {R"({"mcp_servers":{"x":{"url":"https://x","oauth":{"client_id":"c","authorization_endpoint":"a","token_endpoint":"t","callback_port":8080.5}}}})",
        "1..65535"},
-      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","callbackUrl":"https://example.com/cb"}}}})",
+      {R"({"mcp_servers":{"x":{"url":"https://x","oauth":{"client_id":"c","authorization_endpoint":"a","token_endpoint":"t","callback_url":"https://example.com/cb"}}}})",
        "http URI on localhost"},
-      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","callbackUrl":"http://127.0.0.1:8080/cb?q=1"}}}})",
+      {R"({"mcp_servers":{"x":{"url":"https://x","oauth":{"client_id":"c","authorization_endpoint":"a","token_endpoint":"t","callback_url":"http://127.0.0.1:8080/cb?q=1"}}}})",
        "without query or fragment"},
-      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","callbackPort":8081,"callbackUrl":"http://127.0.0.1:8080/cb"}}}})",
+      {R"({"mcp_servers":{"x":{"url":"https://x","oauth":{"client_id":"c","authorization_endpoint":"a","token_endpoint":"t","callback_port":8081,"callback_url":"http://127.0.0.1:8080/cb"}}}})",
        "different ports"},
-      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","clientName":"   "}}}})",
+      {R"({"mcp_servers":{"x":{"url":"https://x","oauth":{"client_id":"c","authorization_endpoint":"a","token_endpoint":"t","client_name":"   "}}}})",
        "non-empty string"},
-      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","clientRegistration":"bogus"}}}})",
+      {R"({"mcp_servers":{"x":{"url":"https://x","oauth":{"client_id":"c","authorization_endpoint":"a","token_endpoint":"t","client_registration":"bogus"}}}})",
        "\"auto\", \"dcr\", or \"cimd\""},
-      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","authServerMetadataUrl":"http://remote.example/meta"}}}})",
+      {R"({"mcp_servers":{"x":{"url":"https://x","oauth":{"client_id":"c","authorization_endpoint":"a","token_endpoint":"t","auth_server_metadata_url":"http://remote.example/meta"}}}})",
        "https URL"},
-      {R"({"mcpServers":{"x":{"url":"https://x","oauth":{"clientId":"c","authorizationEndpoint":"a","tokenEndpoint":"t","authorizeTimeoutMs":-5}}}})",
+      {R"({"mcp_servers":{"x":{"url":"https://x","oauth":{"client_id":"c","authorization_endpoint":"a","token_endpoint":"t","authorize_timeout_ms":-5}}}})",
        "must be positive"},
-      {R"({"mcpServers":{"x":{"command":"y","exposure":"bogus"}}})",
+      {R"({"mcp_servers":{"x":{"command":"y","exposure":"bogus"}}})",
        "invalid MCP exposure"},
   };
 

@@ -143,7 +143,7 @@ TEST_CASE(
               {TextDelta{.text = "Fixing the typo. "},
                Call(
                    "c_edit", "edit",
-                   R"({"path":"note.txt","edits":[{"oldText":"hello pike","newText":"hello world"}]})"),
+                   R"({"path":"note.txt","edits":[{"old_text":"hello pike","new_text":"hello world"}]})"),
                StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{
           .events = {TextDelta{.text = "Verifying. "},
@@ -216,7 +216,7 @@ TEST_CASE("PromptRun: tool failures are fed back without aborting the run") {
           .events =
               {Call(
                    "c_edit", "edit",
-                   R"({"path":"doc.txt","edits":[{"oldText":"not-there","newText":"x"}]})"),
+                   R"({"path":"doc.txt","edits":[{"old_text":"not-there","new_text":"x"}]})"),
                StreamFinished{.reason = FinishReason::kToolCalls}}},
       MockTurn{.events = {TextDelta{.text = "recovered"},
                           StreamFinished{.reason = FinishReason::kStop}}},
@@ -692,7 +692,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "PromptRun: tool_search commits JSONL v3 toolsAdded delta and activates "
+    "PromptRun: tool_search commits RuntimeContextDeltaRecord and activates "
     "tools on next turn and resume") {
   pike::EventLoop loop;
   TempDir workspace;

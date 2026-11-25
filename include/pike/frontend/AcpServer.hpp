@@ -13,7 +13,7 @@
 namespace pike::frontend {
 
 // Agent Client Protocol (ACP) newline-delimited JSON-RPC 2.0 server backed by
-// `WorkspaceEngine` (ADR-0014). Transport-independent: drives `pike acp` over
+// `WorkspaceEngine` (ADR-0001). Transport-independent: drives `pike acp` over
 // non-blocking stdio or per-client streams inside `DaemonServer`.
 class AcpServer {
  public:

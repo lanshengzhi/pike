@@ -113,7 +113,7 @@ TEST_CASE(
 
   const std::string mcp_path = dir.Path() + "/mcp.json";
   const std::string mcp_json =
-      std::string{R"({"mcpServers":{"demo":{"command":")"} +
+      std::string{R"({"mcp_servers":{"demo":{"command":")"} +
       PIKE_FAKE_MCP_SERVER_BIN +
       R"(","args":["normal"],"exposure":"direct"}}})";
   REQUIRE(WriteFile(mcp_path, mcp_json));
@@ -356,7 +356,7 @@ TEST_CASE(
   write_path(workspace + "/.pike/config.json",
              R"({"retry":{"max_retries":9}})");
   write_path(workspace + "/.pike/mcp.json",
-             std::string{R"({"mcpServers":{"proj":{"command":")"} +
+             std::string{R"({"mcp_servers":{"proj":{"command":")"} +
                  PIKE_FAKE_MCP_SERVER_BIN +
                  R"(","args":["normal"],"exposure":"direct"}}})");
   write_path(workspace + "/.pike/APPEND_SYSTEM.md", "project append v1");
@@ -739,7 +739,7 @@ TEST_CASE(
   SUBCASE("gated MCP server completes asynchronously and updates ReadModel") {
     const std::string gate_path = dir.Path() + "/mcp-init.gate";
     const std::string mcp_json =
-        std::string{R"({"mcpServers":{"demo":{"command":")"} +
+        std::string{R"({"mcp_servers":{"demo":{"command":")"} +
         PIKE_FAKE_MCP_SERVER_BIN + R"(","args":["gate-init",")" + gate_path +
         R"("],"exposure":"deferred"}}})";
     REQUIRE(WriteFile(mcp_path, mcp_json));
@@ -844,7 +844,7 @@ TEST_CASE(
 
   SUBCASE("early close and destruction cancels hanging MCP startup cleanly") {
     const std::string mcp_json =
-        std::string{R"({"mcpServers":{"hang":{"command":")"} +
+        std::string{R"({"mcp_servers":{"hang":{"command":")"} +
         PIKE_FAKE_MCP_SERVER_BIN +
         R"(","args":["slow-init"],"exposure":"direct"}}})";
     REQUIRE(WriteFile(mcp_path, mcp_json));
@@ -866,7 +866,7 @@ TEST_CASE(
 
   SUBCASE("/reload cancels pending async MCP startup and loads new config") {
     const std::string slow_json =
-        std::string{R"({"mcpServers":{"hang":{"command":")"} +
+        std::string{R"({"mcp_servers":{"hang":{"command":")"} +
         PIKE_FAKE_MCP_SERVER_BIN +
         R"(","args":["slow-init"],"exposure":"direct"}}})";
     REQUIRE(WriteFile(mcp_path, slow_json));
@@ -879,7 +879,7 @@ TEST_CASE(
     CHECK((*runtime)->McpStartupPending());
 
     const std::string fast_json =
-        std::string{R"({"mcpServers":{"fast":{"command":")"} +
+        std::string{R"({"mcp_servers":{"fast":{"command":")"} +
         PIKE_FAKE_MCP_SERVER_BIN +
         R"(","args":["normal"],"exposure":"direct"}}})";
     REQUIRE(WriteFile(mcp_path, fast_json));
@@ -1071,21 +1071,21 @@ TEST_CASE("McpCommand: add/list/remove/logout parity flags and JSON output") {
     ss << ifs.rdbuf();
     glz::generic cfg_doc{};
     REQUIRE(!glz::read_json(cfg_doc, ss.str()));
-    const auto& srv = cfg_doc["mcpServers"]["remote_oauth"];
+    const auto& srv = cfg_doc["mcp_servers"]["remote_oauth"];
     CHECK(srv["type"].get_string() == "http");
     CHECK(srv["url"].get_string() == "https://mcp.example.com/mcp");
     CHECK(srv["headers"]["X-Alpha"].get_string() == "one=two");
     CHECK(srv["headers"]["X-Beta"].get_string() == "three");
     CHECK(srv["headers"]["Authorization"].get_string() ==
           "Bearer ${MCP_API_TOKEN}");
-    CHECK(srv["oauth"]["clientId"].get_string() == "cid-1");
-    CHECK(srv["oauth"]["clientSecret"].get_string() == "sec-1");
-    CHECK(srv["oauth"]["callbackPort"].get_number() == 8765);
-    CHECK(srv["oauth"]["clientName"].get_string() == "PikeClient");
-    CHECK(srv["oauth"]["clientRegistration"].get_string() == "dcr");
+    CHECK(srv["oauth"]["client_id"].get_string() == "cid-1");
+    CHECK(srv["oauth"]["client_secret"].get_string() == "sec-1");
+    CHECK(srv["oauth"]["callback_port"].get_number() == 8765);
+    CHECK(srv["oauth"]["client_name"].get_string() == "PikeClient");
+    CHECK(srv["oauth"]["client_registration"].get_string() == "dcr");
 
     // Clean up project entry before `list --json` (since DecodeOAuthWire
-    // requires authorizationEndpoint/tokenEndpoint for runtime loading).
+    // requires authorization_endpoint/token_endpoint for runtime loading).
     out.clear();
     err.clear();
     CHECK(run_mcp({"remove", "-l", "remote_oauth"}, &out, &err) == 0);
@@ -1190,27 +1190,27 @@ TEST_CASE("McpCommand: login enforces -l local scope and --timeout deadline") {
     REQUIRE(ofs.good());
   };
   write_text(agent_dir + "/mcp.json", R"({
-    "mcpServers": {
+    "mcp_servers": {
       "user_oauth": {
         "type": "http",
         "url": "https://user.example/mcp",
         "oauth": {
-          "clientId": "u-cid",
-          "authorizationEndpoint": "https://user.example/authorize",
-          "tokenEndpoint": "https://user.example/token"
+          "client_id": "u-cid",
+          "authorization_endpoint": "https://user.example/authorize",
+          "token_endpoint": "https://user.example/token"
         }
       }
     }
   })");
   write_text(workspace + "/.pike/mcp.json", R"({
-    "mcpServers": {
+    "mcp_servers": {
       "proj_oauth": {
         "type": "http",
         "url": "http://127.0.0.1:1/mcp",
         "oauth": {
-          "clientId": "p-cid",
-          "authorizationEndpoint": "http://127.0.0.1:1/authorize",
-          "tokenEndpoint": "http://127.0.0.1:1/token"
+          "client_id": "p-cid",
+          "authorization_endpoint": "http://127.0.0.1:1/authorize",
+          "token_endpoint": "http://127.0.0.1:1/token"
         }
       }
     }

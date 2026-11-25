@@ -121,9 +121,8 @@ std::optional<GitPaths> FindGitPaths(std::string_view start_dir) {
   }
 }
 
-// Matches pi's findShadowedContextFile(): avoids loading the main repo's
-// AGENTS.md twice when cwd is inside a nested linked git worktree that already
-// has its own checked-out copy.
+// Avoids loading the main repo's AGENTS.md twice when cwd is inside a nested
+// linked git worktree that already has its own checked-out copy.
 std::optional<std::string> FindShadowedContextFile(std::string_view cwd) {
   const auto git_paths = FindGitPaths(cwd);
   if (!git_paths.has_value()) {
@@ -149,56 +148,6 @@ std::optional<std::string> FindShadowedContextFile(std::string_view cwd) {
   }
   return (fs::path{main_repo_root} / fs::path{wt_ctx->path}.filename())
       .string();
-}
-
-std::string DefaultToolSnippet(std::string_view name) {
-  if (name == "read") {
-    return "Read file contents";
-  }
-  if (name == "write") {
-    return "Create or overwrite files";
-  }
-  if (name == "edit") {
-    return "Make surgical edits to files using exact oldText/newText matches";
-  }
-  if (name == "bash") {
-    return "Execute bash commands";
-  }
-  if (name == "grep") {
-    return "Search file contents for patterns";
-  }
-  if (name == "find") {
-    return "Find files by glob pattern";
-  }
-  if (name == "ls") {
-    return "List directory contents";
-  }
-  if (name == "session_search") {
-    return "Search past coding sessions via FTS5 full-text search";
-  }
-  if (name == "exec_command") {
-    return "Run commands in an interactive PTY/sandbox session with background "
-           "yield";
-  }
-  if (name == "write_stdin") {
-    return "Send input to or poll output from a running exec_command session";
-  }
-  if (name == "manage_process") {
-    return "List, kill, or resize background process sessions";
-  }
-  if (name == "apply_patch") {
-    return "Atomically apply multi-file '*** Begin Patch' changes";
-  }
-  if (name == "repo_outline") {
-    return "Extract AST symbol outlines across files using tree-sitter";
-  }
-  if (name == "read_symbol") {
-    return "Read the exact source lines of a named symbol definition";
-  }
-  if (name == "tool_search") {
-    return "Search deferred tools and activate matching tools";
-  }
-  return {};
 }
 
 std::string RenderProjectContext(const std::vector<ContextFile>& files) {
@@ -237,7 +186,7 @@ std::string BuildRules(const std::vector<std::string>& selected_tools,
   }
   if (has_tool("edit")) {
     add_rule(
-        "Use edit for targeted changes; every oldText must uniquely match and "
+        "Use edit for targeted changes; every old_text must uniquely match and "
         "non-overlapping edits to one file can be batched in a single call");
   }
   if (has_tool("bash") && !has_tool("grep") && !has_tool("find") &&
@@ -346,14 +295,7 @@ ResolvedPromptInput ResolvePromptInput(std::string_view input,
 
 std::vector<SystemPromptSection> BuildSystemPromptSections(
     const BuildSystemPromptOptions& options) {
-  std::vector<std::string> selected_tools = options.selected_tools;
-  if (selected_tools.empty()) {
-    selected_tools = {"read",         "bash",           "edit",
-                      "write",        "grep",           "find",
-                      "ls",           "session_search", "exec_command",
-                      "write_stdin",  "manage_process", "apply_patch",
-                      "repo_outline", "read_symbol"};
-  }
+  const std::vector<std::string>& selected_tools = options.selected_tools;
 
   std::vector<SystemPromptSection> sections;
   auto push_tagged = [&](std::string name, std::string body) {
@@ -383,20 +325,14 @@ std::vector<SystemPromptSection> BuildSystemPromptSections(
 
     std::string tools_body;
     for (const std::string& name : selected_tools) {
-      std::string desc;
-      if (const auto it = options.tool_snippets.find(name);
-          it != options.tool_snippets.end() && !it->second.empty()) {
-        desc = it->second;
-      } else {
-        desc = DefaultToolSnippet(name);
-      }
-      if (desc.empty()) {
+      const auto it = options.tool_snippets.find(name);
+      if (it == options.tool_snippets.end() || it->second.empty()) {
         continue;
       }
       if (!tools_body.empty()) {
         tools_body += '\n';
       }
-      tools_body += "- " + name + ": " + desc;
+      tools_body += "- " + name + ": " + it->second;
     }
     if (tools_body.empty()) {
       tools_body = "(none)";

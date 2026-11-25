@@ -106,14 +106,6 @@ struct ThemeColorEntry {
   bool operator==(const ThemeColorEntry&) const = default;
 };
 
-struct ThemeExportColors {
-  std::string page_bg{};
-  std::string card_bg{};
-  std::string info_bg{};
-
-  bool operator==(const ThemeExportColors&) const = default;
-};
-
 struct OscColorReply {
   // -1 = foreground (OSC 10), -2 = background (OSC 11), 0..255 = palette (OSC
   // 4)
@@ -177,9 +169,6 @@ class Theme {
   [[nodiscard]] const ThemeColorEntry& Entry(ThemeToken token) const noexcept {
     return colors_[static_cast<std::size_t>(token)];
   }
-  [[nodiscard]] const ThemeExportColors& ExportHtmlColors() const noexcept {
-    return export_colors_;
-  }
 
   [[nodiscard]] std::string FgSgr(ThemeToken token) const;
   [[nodiscard]] std::string BgSgr(ThemeToken token) const;
@@ -200,7 +189,6 @@ class Theme {
   bool true_color_{true};
   std::array<ThemeColorEntry, static_cast<std::size_t>(ThemeToken::kCount)>
       colors_{};
-  ThemeExportColors export_colors_{};
 };
 
 }  // namespace pike::tui

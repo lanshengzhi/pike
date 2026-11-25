@@ -15,17 +15,21 @@
 namespace pike::ai {
 
 // Wire protocol family spoken by a configured provider route in `pike_ai`.
-// Defined strictly inside `pike_ai` so `pike_ai` has zero dependency on
-// `pike_config` (ADR-0014).
-enum class WireProtocol : std::uint8_t {
+enum class ProviderProtocol : std::uint8_t {
   kAnthropicMessages = 0,
   kOpenAiResponses,
   kGeminiGenerateContent,
   kOpenAiChatCompletions,
 };
 
+[[nodiscard]] std::string_view ProviderProtocolName(
+    ProviderProtocol protocol) noexcept;
+[[nodiscard]] std::optional<ProviderProtocol> ParseProviderProtocol(
+    std::string_view value) noexcept;
+[[nodiscard]] bool IsBuiltinProvider(std::string_view name) noexcept;
+
 struct ProviderRouteConfig {
-  WireProtocol protocol{WireProtocol::kOpenAiChatCompletions};
+  ProviderProtocol protocol{ProviderProtocol::kOpenAiChatCompletions};
   std::string base_url{};
   std::string api_key_env{};
   std::string api_key{};
@@ -34,14 +38,14 @@ struct ProviderRouteConfig {
 };
 
 // Offline built-in model catalog with context windows, output limits,
-// modalities, reasoning capabilities, and pricing so `--list-models`, `/model`,
+// modalities, reasoning capabilities, and pricing so `pike models`, `/model`,
 // thinking clamping, and cost computation work 100% offline with zero daemon.
 [[nodiscard]] const std::vector<ModelInfo>& BuiltinCatalog();
 
 // Zero-daemon multi-provider router dispatching `<provider>/<model>` (or bare
 // catalog model IDs) to `AnthropicAdapter`, `OpenAiResponsesAdapter`,
 // `GeminiAdapter`, or `OpenAiCompatAdapter` with lazy API key resolution on
-// stream dispatch (ADR-0014).
+// stream dispatch (ADR-0001).
 class ModelRouter final : public ProviderAdapter {
  public:
   struct Config {

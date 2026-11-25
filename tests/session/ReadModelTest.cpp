@@ -711,7 +711,7 @@ TEST_CASE(
     CHECK(!aborted.interrupt_requested);
     CHECK(aborted.recovery.phase == RecoveryPhase::kIdle);
     // The outcome is carried; the error projection is cleared because an
-    // aborted run is not a failure (ADR-0007).
+    // aborted run is not a failure (ADR-0003).
     CHECK(aborted.last_outcome == RunOutcome::kAborted);
     CHECK(aborted.last_error_code.empty());
     CHECK(aborted.last_error_message.empty());
@@ -1273,7 +1273,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ApplyReadModelPatch updates provider on ModelChangeRecord, session_file "
+    "ApplyReadModelPatch updates provider on ModelChangeRecord, "
+    "session_locator "
     "and user_settings on SessionSettingsChanged, and settings on "
     "ResourcesReloaded") {
   ReadModelBase base;
@@ -1298,7 +1299,7 @@ TEST_CASE(
           .revision = 1,
           .payload =
               pike::session::SessionSettingsChanged{
-                  .session_file = "/tmp/lazy-session.jsonl",
+                  .session_locator = "/tmp/lazy-session.jsonl",
                   .user_settings = updated_settings,
               },
       },
@@ -1328,7 +1329,7 @@ TEST_CASE(
   const auto applied = pike::session::ApplyReadModelPatches(base, patches);
   REQUIRE(applied.has_value());
   CHECK(applied->revision == 3);
-  CHECK(applied->session_file == "/tmp/lazy-session.jsonl");
+  CHECK(applied->session_locator == "/tmp/lazy-session.jsonl");
   CHECK(applied->provider == "openai");
   CHECK(applied->model == "gpt-5");
   CHECK(applied->thinking_level == "high");
@@ -1506,7 +1507,7 @@ TEST_CASE(
           .record =
               pike::session::AssistantTurnRecord{
                   .text = "   ",
-                  .stop_reason = "toolUse",
+                  .stop_reason = "tool_calls",
               },
       },
       ReadRecord{
@@ -1521,7 +1522,7 @@ TEST_CASE(
   };
   base.lineage = {"u_main", "a_prev", "a_tool", "a_aborted"};
 
-  // Skips aborted and toolUse turns without substantive text and trims the
+  // Skips aborted and tool_calls turns without substantive text and trims the
   // prior reply.
   const auto last = pike::session::ExtractLastAssistantText(base);
   REQUIRE(last.has_value());

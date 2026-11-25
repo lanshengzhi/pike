@@ -38,7 +38,7 @@ struct ActiveSessionInfo {
 // concurrent root and hierarchical subagent (`explore`, `worker`, `reviewer`)
 // `SessionCoordinator` instances sharing `ProviderAdapter`, `OffloadPool`, and
 // `SqliteSessionStore`, with per-session `ToolPipeline` and `LinuxSandboxSpec`
-// isolation (ADR-0014).
+// isolation (ADR-0001).
 class WorkspaceEngine {
  public:
   struct Config {

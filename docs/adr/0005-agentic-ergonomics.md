@@ -4,24 +4,24 @@ Status: accepted
 
 ## Context
 
-Pike is developed primarily by coding agents. Without explicit engineering criteria, changes can silently degrade navigability, increase edit friction, or add flaky/slow checks while optimizing proxies.
+Pike is developed primarily by coding agents. Without explicit engineering criteria, changes silently degrade navigability, introduce duplicated schemas or compatibility shims, or add slow/flaky checks while optimizing local proxies.
 
 ## Decision
 
-Evaluate repository structure, boundaries, diagnostics, and verification loops against six dimensions (a repository property, not Pike's runtime UX):
+Evaluate repository structure, contracts, diagnostics, and verification loops against six dimensions (a repository property, distinct from Pike's runtime UX):
 
-1. **Prior Alignment:** One canonical vocabulary (`GLOSSARY.md`) and one obvious entry point per concept; avoid synonym drift and parallel APIs.
-2. **Low Edit Friction:** Behavior changes stay local to one module and its nearby test; no generated files or duplicated reference mirrors requiring manual sync.
-3. **Safe Change Surface:** Explicit module boundaries, fail-closed checks, and tested failure paths that leave no partial state; irreversible choices get an ADR.
-4. **Granular Deterministic Verification:** Named tests selectable directly (`-tc`), 100% offline deterministic defaults (`MockAdapter`, recorded fixtures, fake MCP servers), plus ASan/UBSan coverage.
+1. **Prior Alignment:** One canonical `snake_case` vocabulary (`GLOSSARY.md`) and one authoritative entry point per concept; eliminate synonym drift, legacy aliases, and parallel APIs.
+2. **Low Edit Friction:** Behavior changes stay local to one declarative source (`Wire Struct`, `CMakeLists.txt`, or spec table) and its nearby test, with zero hand-synced mirrors.
+3. **Safe Change Surface:** Explicit module boundaries, compile-time `static_assert` invariants, fail-closed checks, and tested failure paths; hard-to-reverse choices get an ADR.
+4. **Granular Deterministic Verification:** Named tests selectable via `-tc`, 100% offline deterministic execution (`MockAdapter`, `OffloadPool::CreateInline`, recorded `.sse` fixtures, fake MCP servers), and ASan/UBSan coverage.
 5. **High-SNR Diagnostics:** Structured `ErrorCode` + `file:line` frame chains, bounded redacted output, and explicit retries/failures (no bare `assert()` or silent fallbacks).
-6. **Loop Latency & Context Budget:** Fast incremental builds, targeted test filtering, and concise documentation that avoids repeating source code.
+6. **Loop Latency & Context Budget:** Sub-second targeted test loops and concise documentation that points to source code rather than duplicating thresholds, flags, or schemas.
 
-## Considered options
+## Considered Options
 
-- **Turn it into a local coding-style guide.** Rejected: most dimensions are emergent, cross-module properties; local lint rules invite proxy optimization.
-- **Gate CI on live agent runs.** Rejected: CI enforces only fast, offline, mechanical invariants (`scripts/check_*.py`, compiler flags, offline tests).
+- **Turn it into a local coding-style checklist.** Rejected: most dimensions are emergent, cross-module properties; local style rules invite proxy optimization.
+- **Gate CI on live model calls.** Rejected: CI enforces only fast, offline, deterministic invariants (`scripts/check_*.py`, compiler flags, offline tests).
 
 ## Consequences
 
-Mechanical invariants live in `scripts/check_*.py` and `CMakeLists.txt`; judgement stays in review. Source code remains the single source of truth to keep context cost and drift near zero.
+Mechanical invariants are enforced in `scripts/check_*.py` and `CMakeLists.txt`; design judgement stays in review. Source code remains the single source of truth so context cost and documentation drift stay near zero.

@@ -154,7 +154,7 @@ class ProcDriver {
   // stdin is connected to /dev/null unless SpawnConfig::stdin_pipe is set;
   // stdout/stderr are always streamed back.
   // Returns the reactor operation id immediately without pumping the
-  // EventLoop (ADR-0012). Synchronous errors cover argument validation,
+  // EventLoop (ADR-0001). Synchronous errors cover argument validation,
   // pipe/fork/pidfd setup, and initial fd registration. Child chdir/exec
   // failures and exec-confirmation timeouts are reported asynchronously
   // through ExitCallback with ExitReason::kSpawnFailed (`exec_errno` and

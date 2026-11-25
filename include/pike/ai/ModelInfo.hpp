@@ -10,7 +10,7 @@
 
 namespace pike::ai {
 
-// Model catalog entry kind advertised by a local Model Gateway (ADR-0011).
+// Model catalog entry kind.
 enum class ModelKind : std::uint8_t {
   kChat = 0,
   kClassifier,
@@ -95,7 +95,7 @@ struct PromptCacheMetadata {
 };
 
 // Rich Model Catalog entry describing capabilities, limits, and optional
-// pricing/cache metadata exposed by a local Model Gateway (ADR-0011).
+// pricing/cache metadata.
 struct ModelInfo {
   std::string id{};
   std::string name{};

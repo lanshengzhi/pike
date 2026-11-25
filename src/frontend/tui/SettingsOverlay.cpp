@@ -868,7 +868,7 @@ void OverlayController::HandleSettingsKey(const InputEvent& event,
     if (item.key == "theme") {
       EnterThemeSubmenu(settings_, selector_index_, item.value, host);
       host.OnRequestRender();
-    } else if (item.key == "model-thinking") {
+    } else if (item.key == "model_thinking_levels") {
       EnterModelThinkingSubmenu(settings_, selector_index_);
       host.OnRequestRender();
     } else {

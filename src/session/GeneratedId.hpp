@@ -126,7 +126,7 @@ inline std::optional<std::int64_t> ParseIsoTimestampMs(std::string_view iso) {
   return (static_cast<std::int64_t>(epoch_sec) - tz_offset_sec) * 1000 + millis;
 }
 
-// RFC 9562 UUIDv7 session identifier (matching pi's uuidv7()).
+// RFC 9562 UUIDv7 session identifier.
 inline std::string GenerateSessionId() {
   const std::uint64_t ms = static_cast<std::uint64_t>(NowMs());
   const std::uint64_t r1 = NextEntropy64();
@@ -148,7 +148,7 @@ inline std::string GenerateSessionId() {
   return std::string{buf};
 }
 
-// Short 8-hex entry id matching pi's generateId().
+// Short 8-hex entry id.
 inline std::string GenerateShortHexId() {
   const std::uint32_t value = static_cast<std::uint32_t>(NextEntropy64());
   char hex[9];

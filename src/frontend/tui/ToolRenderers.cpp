@@ -1062,7 +1062,7 @@ std::vector<std::string> RenderEditCard(const ToolCardInput& input,
           d.has_value() && !d->empty()) {
         diff_source = std::move(*d);
       }
-      details_first_line = GetIntArg(*details, "firstChangedLine");
+      details_first_line = GetIntArg(*details, "first_changed_line");
     }
     if (diff_source.empty() && !input.content.empty()) {
       diff_source = std::string{input.content};

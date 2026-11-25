@@ -264,63 +264,63 @@ constexpr const char* kCustomNordThemeJson = R"({
   "colors": {
     "accent": "frost",
     "border": "#4c566a",
-    "borderAccent": "frost",
-    "borderMuted": "#3b4252",
+    "border_accent": "frost",
+    "border_muted": "#3b4252",
     "success": "green",
     "error": "red",
     "warning": "yellow",
     "muted": "#d8dee9",
     "dim": "#81a1c1",
     "text": "fg",
-    "thinkingText": "#81a1c1",
-    "selectedBg": "sel",
-    "userMessageBg": "#3b4252",
-    "userMessageText": "fg",
-    "customMessageBg": "#3b4252",
-    "customMessageText": "fg",
-    "customMessageLabel": "frost",
-    "toolPendingBg": "#3b4252",
-    "toolSuccessBg": "#3b4252",
-    "toolErrorBg": "#3b4252",
-    "toolTitle": "fg",
-    "toolOutput": "#d8dee9",
-    "mdHeading": "frost",
-    "mdLink": "frost",
-    "mdLinkUrl": "#81a1c1",
-    "mdCode": "green",
-    "mdCodeBlock": "fg",
-    "mdCodeBlockBorder": "#4c566a",
-    "mdQuote": "#d8dee9",
-    "mdQuoteBorder": "#4c566a",
-    "mdHr": "#4c566a",
-    "mdListBullet": "frost",
-    "toolDiffAdded": "green",
-    "toolDiffRemoved": "red",
-    "toolDiffContext": "#d8dee9",
-    "syntaxComment": "#616e88",
-    "syntaxKeyword": "#81a1c1",
-    "syntaxFunction": "frost",
-    "syntaxVariable": "fg",
-    "syntaxString": "green",
-    "syntaxNumber": "#b48ead",
-    "syntaxType": "yellow",
-    "syntaxOperator": "#81a1c1",
-    "syntaxPunctuation": "#eceff4",
-    "thinkingOff": "#4c566a",
-    "thinkingMinimal": "#81a1c1",
-    "thinkingLow": "frost",
-    "thinkingMedium": "green",
-    "thinkingHigh": "yellow",
-    "thinkingXhigh": "#b48ead",
-    "bashMode": "yellow"
+    "thinking_text": "#81a1c1",
+    "selected_bg": "sel",
+    "user_message_bg": "#3b4252",
+    "user_message_text": "fg",
+    "custom_message_bg": "#3b4252",
+    "custom_message_text": "fg",
+    "custom_message_label": "frost",
+    "tool_pending_bg": "#3b4252",
+    "tool_success_bg": "#3b4252",
+    "tool_error_bg": "#3b4252",
+    "tool_title": "fg",
+    "tool_output": "#d8dee9",
+    "md_heading": "frost",
+    "md_link": "frost",
+    "md_link_url": "#81a1c1",
+    "md_code": "green",
+    "md_code_block": "fg",
+    "md_code_block_border": "#4c566a",
+    "md_quote": "#d8dee9",
+    "md_quote_border": "#4c566a",
+    "md_hr": "#4c566a",
+    "md_list_bullet": "frost",
+    "tool_diff_added": "green",
+    "tool_diff_removed": "red",
+    "tool_diff_context": "#d8dee9",
+    "syntax_comment": "#616e88",
+    "syntax_keyword": "#81a1c1",
+    "syntax_function": "frost",
+    "syntax_variable": "fg",
+    "syntax_string": "green",
+    "syntax_number": "#b48ead",
+    "syntax_type": "yellow",
+    "syntax_operator": "#81a1c1",
+    "syntax_punctuation": "#eceff4",
+    "thinking_off": "#4c566a",
+    "thinking_minimal": "#81a1c1",
+    "thinking_low": "frost",
+    "thinking_medium": "green",
+    "thinking_high": "yellow",
+    "thinking_xhigh": "#b48ead",
+    "bash_mode": "yellow"
   }
 })";
 
 }  // namespace
 
 TEST_CASE(
-    "Settings: UserSettingsPatch persists all Slice 13 fields and preserves "
-    "unknown keys") {
+    "Settings: UserSettingsPatch persists all user settings fields and "
+    "preserves unknown keys") {
   TempDir dir{"/tmp/pike-settings-patch-XXXXXX"};
   REQUIRE(!dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
@@ -345,7 +345,7 @@ TEST_CASE(
   patch.quiet_startup = "header";
   patch.default_project_trust = pike::config::DefaultProjectTrust::kAlways;
   patch.double_escape_action = "fork";
-  patch.tree_filter_mode = "user-only";
+  patch.tree_filter_mode = "user_only";
   patch.enable_skill_commands = false;
   patch.image_width_cells = 120;
   patch.auto_resize_images = false;
@@ -388,7 +388,7 @@ TEST_CASE(
   CHECK(loaded.merged.default_project_trust ==
         pike::config::DefaultProjectTrust::kAlways);
   CHECK(loaded.merged.tui.double_escape_action == "fork");
-  CHECK(loaded.merged.tui.tree_filter_mode == "user-only");
+  CHECK(loaded.merged.tui.tree_filter_mode == "user_only");
   CHECK_FALSE(loaded.merged.tui.enable_skill_commands);
   CHECK(loaded.merged.tui.terminal.image_width_cells == 120);
   CHECK_FALSE(loaded.merged.tui.images.auto_resize);
@@ -480,9 +480,9 @@ TEST_CASE(
   // Cycle scrollbar: auto -> always -> hidden
   // (ParseScrollbarMode("hidden")==kNever).
   PressKey(ctrl, Key::kEnter);
-  CHECK(ctrl.StatusMessage() == "fullscreenScrollbar=always");
+  CHECK(ctrl.StatusMessage() == "fullscreen_scrollbar=always");
   PressKey(ctrl, Key::kEnter);
-  CHECK(ctrl.StatusMessage() == "fullscreenScrollbar=hidden");
+  CHECK(ctrl.StatusMessage() == "fullscreen_scrollbar=hidden");
   CHECK(pike::tui::detail::ParseScrollbarMode("hidden") ==
         ScrollbarMode::kNever);
   CHECK(ctrl.State().resources.settings.tui.fullscreen_scrollbar == "hidden");
@@ -493,12 +493,12 @@ TEST_CASE(
   PressKey(ctrl, Key::kEscape);
   CHECK_FALSE(ctrl.Overlays().IsOpen());
 
-  // Cycle autocompleteMaxVisible -> runtime + persisted update.
+  // Cycle autocomplete_max_visible -> runtime + persisted update.
   TypeText(ctrl, "/settings");
   PressKey(ctrl, Key::kEnter);
   TypeText(ctrl, "autocomplete");
   PressKey(ctrl, Key::kEnter);
-  CHECK(ctrl.StatusMessage() == "autocompleteMaxVisible=7");
+  CHECK(ctrl.StatusMessage() == "autocomplete_max_visible=7");
   CHECK(ctrl.Overlays().AutocompleteMaxVisible() == 7);
   PressKey(ctrl, Key::kEscape);
   PressKey(ctrl, Key::kEscape);

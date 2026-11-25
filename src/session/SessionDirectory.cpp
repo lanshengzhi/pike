@@ -337,7 +337,7 @@ Result<std::string> ExportSessionToJsonl(std::string_view session_arg,
                                          std::string_view session_dir) {
   if (session_arg.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
-                "--export requires a session id or path");
+                "session export requires a session id or path");
   }
   const std::string effective_cwd = cwd.empty()
                                         ? detail::CurrentWorkingDirectory()

@@ -37,7 +37,7 @@ enum class ApprovalPolicyMode : std::uint8_t {
 };
 
 // Evaluates tool calls against workspace, sandbox, and command-safety rules
-// before execution (ADR-0014).
+// before execution (ADR-0001).
 class PolicyGate {
  public:
   explicit PolicyGate(

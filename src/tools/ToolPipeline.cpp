@@ -54,7 +54,7 @@ std::string FirstLine(std::string_view text) {
 
 }  // namespace
 
-// ---- Non-blocking batch execution (ADR-0012) ----
+// ---- Non-blocking batch execution (ADR-0001) ----
 
 struct ToolPipeline::Impl::BatchState
     : std::enable_shared_from_this<BatchState> {
@@ -430,7 +430,7 @@ std::vector<pike::ai::ToolSchema> ToolPipeline::Impl::ActivateTools(
 std::vector<std::string> ToolPipeline::Impl::ResolveCliToolsAllowlist(
     const std::vector<std::string>& cli) const {
   // Allowlist with `*` glob support. Keeps direct MCP tools unless an
-  // entry starts with `mcp__` (matching pi's --tools help contract).
+  // entry starts with `mcp__`.
   const bool mentions_mcp =
       std::any_of(cli.begin(), cli.end(),
                   [](const std::string& e) { return e.starts_with("mcp__"); });
@@ -473,13 +473,11 @@ void ToolPipeline::Impl::RecomputeActiveTools() {
     return;
   }
 
-  // 1. Base built-in defaults (`read`, `bash`, `edit`, `write`) or
-  // `config.json` `default_tools`.
+  // 1. Base built-in defaults or `config.json` `default_tools`.
   std::vector<std::string> base;
   if (!selection.no_builtin_tools) {
     if (selection.settings_default_tools.has_value()) {
-      base =
-          pike::config::ResolveDefaultTools(*selection.settings_default_tools);
+      base = ResolveDefaultTools(*selection.settings_default_tools);
     } else {
       for (const std::string_view name : detail::DefaultActiveToolNames()) {
         base.emplace_back(name);
@@ -1797,6 +1795,59 @@ pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
   impl_->active_batches.emplace(op, batch);
   batch->Advance();
   return op;
+}
+
+std::vector<std::string> ResolveDefaultTools(
+    const std::vector<std::string>& entries) {
+  auto trim_ascii = [](std::string_view sv) noexcept -> std::string_view {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                           sv.front() == '\r' || sv.front() == '\n')) {
+      sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                           sv.back() == '\r' || sv.back() == '\n')) {
+      sv.remove_suffix(1);
+    }
+    return sv;
+  };
+
+  std::vector<std::string> explicit_base;
+  bool has_explicit = false;
+  bool has_modifier = false;
+  for (const std::string& raw : entries) {
+    const std::string_view trimmed = trim_ascii(raw);
+    if (trimmed.empty()) {
+      continue;
+    }
+    if (pike::config::IsToolModifier(trimmed)) {
+      has_modifier = true;
+    } else {
+      has_explicit = true;
+      if (std::find(explicit_base.begin(), explicit_base.end(), trimmed) ==
+          explicit_base.end()) {
+        explicit_base.emplace_back(trimmed);
+      }
+    }
+  }
+
+  if (!has_explicit) {
+    if (!has_modifier) {
+      return {};
+    }
+    std::vector<std::string> base;
+    const auto defaults = detail::DefaultActiveToolNames();
+    base.reserve(defaults.size());
+    for (const std::string_view name : defaults) {
+      base.emplace_back(name);
+    }
+    return pike::config::ApplyToolModifiers(base, entries);
+  }
+  return pike::config::ApplyToolModifiers(explicit_base, entries);
+}
+
+std::string_view BuiltinToolPromptSnippet(std::string_view name) noexcept {
+  const detail::ToolSpec* spec = detail::FindTool(name);
+  return spec != nullptr ? spec->prompt_snippet : std::string_view{};
 }
 
 }  // namespace pike::tools

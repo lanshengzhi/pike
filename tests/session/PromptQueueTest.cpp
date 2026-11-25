@@ -518,7 +518,7 @@ TEST_CASE("PromptQueue: an interrupted run keeps its queued messages") {
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.status == SessionStatus::kIdle);
   // The interrupted run is Aborted, not a failure: the outcome is projected,
-  // and no error code rides the error state (ADR-0007).
+  // and no error code rides the error state (ADR-0003).
   CHECK(snapshot.last_outcome == pike::session::RunOutcome::kAborted);
   CHECK(snapshot.last_error_code.empty());
   CHECK(snapshot.last_error_message.empty());

@@ -83,7 +83,7 @@ class StreamAwaiter {
 
 // Protocol translator that streams an Inference Request to a model endpoint
 // on the single-threaded EventLoop without blocking, emitting normalized
-// StreamEvents and a structured terminal outcome (ADR-0014).
+// StreamEvents and a structured terminal outcome (ADR-0001).
 class ProviderAdapter {
  public:
   using EventCallback = std::function<void(const StreamEvent&)>;

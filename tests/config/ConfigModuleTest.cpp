@@ -270,8 +270,7 @@ TEST_CASE(
     CHECK(loaded.merged.sandbox.allow_network);
     CHECK(loaded.merged.sandbox.max_memory_mb == 4096);
     CHECK(loaded.merged.providers.size() == 2);
-    CHECK(loaded.merged.providers.at("openai").protocol ==
-          pike::config::ProviderProtocol::kOpenAiResponses);
+    CHECK(loaded.merged.providers.at("openai").protocol == "openai_responses");
     CHECK(loaded.merged.tui.theme == std::optional<std::string>{"dark"});
     CHECK(loaded.merged.tui.mode == "regular");
     CHECK(loaded.merged.tui.output_pad == 2);
@@ -280,9 +279,11 @@ TEST_CASE(
           pike::config::DefaultProjectTrust::kNever);
     // default_tools modifiers append/remove against inherited list cleanly.
     REQUIRE(loaded.merged.default_tools.has_value());
-    const auto resolved_tools =
-        pike::config::ResolveDefaultTools(*loaded.merged.default_tools);
-    CHECK(resolved_tools ==
+    CHECK(*loaded.merged.default_tools ==
+          std::vector<std::string>{"read", "bash", "edit", "write", "+grep",
+                                   "-write"});
+    CHECK(pike::config::ApplyToolModifiers({"read", "bash", "edit", "write"},
+                                           {"+grep", "-write"}) ==
           std::vector<std::string>{"read", "bash", "edit", "grep"});
   }
 

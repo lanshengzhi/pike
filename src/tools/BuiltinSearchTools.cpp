@@ -1039,7 +1039,7 @@ pike::Result<std::string> ExecuteLs(const std::string& resolved_dir,
     const std::string full = JoinPath(resolved_dir, entry);
     struct stat est{};
     if (::stat(full.c_str(), &est) != 0) {
-      continue;  // Skip entries we cannot stat (matching pi's ls.ts).
+      continue;  // Skip entries we cannot stat.
     }
     results.push_back(S_ISDIR(est.st_mode) ? (entry + "/") : entry);
   }

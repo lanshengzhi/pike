@@ -86,7 +86,7 @@ std::vector<std::string> MockEnv(const std::string& session_dir,
 
 TEST_CASE(
     "Session E2E: SQLite WAL session persistence, --session, --continue, and "
-    "--export JSONL import") {
+    "session export JSONL import") {
   pike::test::TempSessionDb temp;
   TempDir capture_first{"/tmp/pike-session-capture-XXXXXX"};
   TempDir capture_session{"/tmp/pike-session-capture-XXXXXX"};
@@ -99,7 +99,7 @@ TEST_CASE(
   const std::vector<std::string> env_first =
       MockEnv(temp.path(), capture_first.path());
   const RunResult first =
-      RunPike({"--print", "-n", "my named session", "first prompt"}, env_first);
+      RunPike({"exec", "-n", "my named session", "first prompt"}, env_first);
   CHECK(first.exit_code == 0);
   CHECK(first.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
   CHECK(first.stderr_text.empty());
@@ -120,7 +120,7 @@ TEST_CASE(
   // --session accepts a prefix of the session ID.
   const std::string prefix = session_id.substr(0, 8);
   const RunResult resumed =
-      RunPike({"--session", prefix, "--print", "second prompt"},
+      RunPike({"exec", "--session", prefix, "second prompt"},
               MockEnv(temp.path(), capture_session.path()));
   CHECK(resumed.exit_code == 0);
   CHECK(resumed.stdout_text == "Hello, world \xf0\x9f\x8e\x89\n");
@@ -138,7 +138,7 @@ TEST_CASE(
   CHECK(messages[2]["content"].get_string() == "second prompt");
 
   // -c / --continue resumes the most recent session in the session dir.
-  const RunResult cont = RunPike({"-c", "--print", "third prompt"},
+  const RunResult cont = RunPike({"exec", "-c", "third prompt"},
                                  MockEnv(temp.path(), capture_continue.path()));
   CHECK(cont.exit_code == 0);
   CHECK(cont.stderr_text.empty());
@@ -154,7 +154,7 @@ TEST_CASE(
 
   // --session also accepts a direct <db>#<id> locator.
   const RunResult by_locator =
-      RunPike({"--session", session_locator, "--print", "fourth prompt"},
+      RunPike({"exec", "--session", session_locator, "fourth prompt"},
               MockEnv(temp.path(), capture_continue.path()));
   CHECK(by_locator.exit_code == 0);
 
@@ -165,11 +165,12 @@ TEST_CASE(
   REQUIRE(last_assistant != nullptr);
   CHECK(last_assistant->stop_reason == "stop");
 
-  // --export writes a portable pike_session_v1 JSONL file that --session can
-  // import into a brand-new session directory!
+  // `pike session export` writes a portable pike_session_v1 JSONL file that
+  // --session can import into a brand-new session directory!
   const std::string export_jsonl = temp.path() + "/exported.jsonl";
   const RunResult exported =
-      RunPike({"--session", session_id, "--export", export_jsonl},
+      RunPike({"session", "export", session_id, export_jsonl, "--session-dir",
+               temp.path()},
               MockEnv(temp.path(), capture_continue.path()));
   CHECK(exported.exit_code == 0);
   std::error_code ec;
@@ -178,7 +179,7 @@ TEST_CASE(
   pike::test::TempSessionDb imported_db;
   TempDir capture_import{"/tmp/pike-session-capture-XXXXXX"};
   const RunResult imported_run =
-      RunPike({"--session", export_jsonl, "--print", "fifth prompt"},
+      RunPike({"exec", "--session", export_jsonl, "fifth prompt"},
               MockEnv(imported_db.path(), capture_import.path()));
   CHECK(imported_run.exit_code == 0);
   const auto imp_req = ReadJsonFile(capture_import.path() + "/request-0.json");
@@ -234,7 +235,7 @@ TEST_CASE(
   REQUIRE(!capture_first.path().empty());
   REQUIRE(!capture_fork.path().empty());
 
-  const RunResult first = RunPike({"--print", "origin prompt"},
+  const RunResult first = RunPike({"exec", "origin prompt"},
                                   MockEnv(temp.path(), capture_first.path()));
   REQUIRE(first.exit_code == 0);
 
@@ -248,7 +249,7 @@ TEST_CASE(
   const std::size_t origin_records_before = (*listed)[0].record_count;
 
   const RunResult forked =
-      RunPike({"--fork", origin_id, "--print", "forked prompt"},
+      RunPike({"exec", "--fork", origin_id, "forked prompt"},
               MockEnv(temp.path(), capture_fork.path()));
   CHECK(forked.exit_code == 0);
   CHECK(forked.stderr_text.empty());
@@ -288,21 +289,21 @@ TEST_CASE(
 
   std::error_code ec;
   const RunResult ephemeral =
-      RunPike({"--no-session", "--session-dir", temp.path(), "--print",
+      RunPike({"exec", "--no-session", "--session-dir", temp.path(),
                "ephemeral prompt"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
   CHECK(ephemeral.exit_code == 0);
   CHECK(!std::filesystem::exists(temp.path(), ec));
 
   const RunResult first =
-      RunPike({"--session-id", "my-custom.id_1", "--session-dir", temp.path(),
-               "--print", "first"},
+      RunPike({"exec", "--session-id", "my-custom.id_1", "--session-dir",
+               temp.path(), "first"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath()});
   CHECK(first.exit_code == 0);
 
   const RunResult second =
-      RunPike({"--session-id", "my-custom.id_1", "--session-dir", temp.path(),
-               "--print", "second"},
+      RunPike({"exec", "--session-id", "my-custom.id_1", "--session-dir",
+               temp.path(), "second"},
               {"PIKE_PROVIDER=mock", "PIKE_MOCK_SSE=" + HelloFixturePath(),
                "PIKE_MOCK_CAPTURE_DIR=" + capture.path()});
   CHECK(second.exit_code == 0);
@@ -325,27 +326,27 @@ TEST_CASE("Session E2E: CLI session flags surface typed configuration errors") {
   REQUIRE(!temp.path().empty());
 
   const RunResult missing =
-      RunPike({"--session", "s-missing", "--print", "hello"},
+      RunPike({"exec", "--session", "s-missing", "hello"},
               {"PIKE_PROVIDER=mock", "PIKE_SESSION_DIR=" + temp.path()});
   CHECK(missing.exit_code == 2);
   CHECK(missing.stderr_text.find("does not exist") != std::string::npos);
 
   const RunResult fork_conflict =
-      RunPike({"--fork", "s-1", "--continue", "--print", "hello"},
+      RunPike({"exec", "--fork", "s-1", "--continue", "hello"},
               {"PIKE_PROVIDER=mock", "PIKE_SESSION_DIR=" + temp.path()});
   CHECK(fork_conflict.exit_code == 2);
   CHECK(fork_conflict.stderr_text.find("--fork cannot be combined with") !=
         std::string::npos);
 
   const RunResult sid_conflict =
-      RunPike({"--session-id", "id1", "--session", "s-1", "--print", "hello"},
+      RunPike({"exec", "--session-id", "id1", "--session", "s-1", "hello"},
               {"PIKE_PROVIDER=mock", "PIKE_SESSION_DIR=" + temp.path()});
   CHECK(sid_conflict.exit_code == 2);
   CHECK(sid_conflict.stderr_text.find("--session-id cannot be combined with") !=
         std::string::npos);
 
   const RunResult bad_sid =
-      RunPike({"--session-id", "../escape", "--print", "hello"},
+      RunPike({"exec", "--session-id", "../escape", "hello"},
               {"PIKE_PROVIDER=mock", "PIKE_SESSION_DIR=" + temp.path()});
   CHECK(bad_sid.exit_code == 2);
   CHECK(bad_sid.stderr_text.find("Session id must be non-empty") !=
@@ -377,7 +378,7 @@ TEST_CASE("Session E2E: an early failed run leaves no empty session listed") {
   REQUIRE(!temp.path().empty());
 
   const RunResult aborted =
-      RunPike({"--print", "aborted prompt"},
+      RunPike({"exec", "aborted prompt"},
               {"PIKE_PROVIDER=mock", "PIKE_SESSION_DIR=" + temp.path(),
                "PIKE_MOCK_ERROR=RateLimited:mock aborted before any record",
                "PIKE_RECOVERY_MAX_RETRIES=0"});
@@ -400,8 +401,8 @@ TEST_CASE(
   REQUIRE(!temp.path().empty());
   REQUIRE(!capture.path().empty());
 
-  const RunResult first = RunPike({"--print", "first prompt"},
-                                  MockEnv(temp.path(), capture.path()));
+  const RunResult first =
+      RunPike({"exec", "first prompt"}, MockEnv(temp.path(), capture.path()));
   REQUIRE(first.exit_code == 0);
 
   REQUIRE(::chmod(temp.path().c_str(), 0555) == 0);

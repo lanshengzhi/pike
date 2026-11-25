@@ -15,7 +15,7 @@
 namespace pike::test {
 
 // Outer test-boundary helpers driving reactor-native async operations with
-// EventLoop::RunUntil (permitted in tests/ per ADR-0012).
+// EventLoop::RunUntil (permitted in tests/ per ADR-0001).
 
 inline pike::Result<void> StreamSync(
     pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,

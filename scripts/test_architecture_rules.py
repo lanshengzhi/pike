@@ -135,7 +135,7 @@ expect_fail(
 )
 expect_fail(
     "rejects <mutex>",
-    rules.check_single_threaded("include/pike/ai/MagpieGateway.hpp", '#include <mutex>\n'),
+    rules.check_single_threaded("include/pike/ai/AnthropicAdapter.hpp", '#include <mutex>\n'),
     "<mutex>",
 )
 expect_fail(
@@ -182,7 +182,7 @@ expect_fail(
 expect_fail(
     "pike_ai must not include pike_config",
     rules.check_source_layering(
-        "src/ai/MagpieGateway.cpp",
+        "src/ai/AnthropicAdapter.cpp",
         '#include "pike/config/AgentPaths.hpp"\n',
     ),
     "pike_ai must not include",
@@ -198,7 +198,7 @@ expect_fail(
 expect_fail(
     "pike_ai must not include pike_session",
     rules.check_source_layering(
-        "src/ai/MagpieGateway.cpp",
+        "src/ai/AnthropicAdapter.cpp",
         '#include "pike/session/ConversationRecord.hpp"\n',
     ),
     "pike_ai must not include",
@@ -268,12 +268,12 @@ expect_pass(
     ),
 )
 expect_fail(
-    "frontend header must not include JournalWriter",
+    "frontend header must not include non-existent session header",
     rules.check_source_layering(
         "include/pike/frontend/FrontendRuntime.hpp",
-        '#include "pike/session/JournalWriter.hpp"\n',
+        '#include "pike/session/NonExistentHeader.hpp"\n',
     ),
-    "JournalWriter.hpp",
+    "NonExistentHeader.hpp",
 )
 expect_fail(
     "frontend must not include session-internal ContextCompaction or ContextCompiler",
@@ -322,7 +322,7 @@ expect_pass(
 expect_pass(
     "RunUntil in comments or string literals in core layers is ignored",
     rules.check_no_run_until(
-        "src/ai/MagpieGateway.cpp",
+        "src/ai/AnthropicAdapter.cpp",
         '// Never call RunUntil here\nconst char* msg = "RunUntil banned";\n',
     ),
 )
@@ -345,7 +345,7 @@ expect_fail(
 expect_fail(
     "src/ai must not call RunUntil",
     rules.check_no_run_until(
-        "src/ai/MagpieGateway.cpp",
+        "src/ai/AnthropicAdapter.cpp",
         'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
     ),
     "forbidden EventLoop::RunUntil",
@@ -642,6 +642,106 @@ expect_fail(
     ),
     "CP.51",
 )
+
+# 15. Version macro SSoT and relative traversal / private header boundaries
+expect_pass(
+    "Version.hpp is allowed to reference PIKE_VERSION_STRING",
+    rules.check_version_macro_ssot(
+        "include/pike/support/Version.hpp",
+        '#ifndef PIKE_VERSION_STRING\n#define PIKE_VERSION_STRING "0.1.0"\n#endif\n'
+        'inline constexpr std::string_view kVersion = PIKE_VERSION_STRING;\n',
+    ),
+)
+expect_fail(
+    "other files must not reference PIKE_VERSION_STRING directly",
+    rules.check_version_macro_ssot(
+        "src/frontend/cli/CliApp.cpp",
+        'const char* v = PIKE_VERSION_STRING;\n',
+    ),
+    "PIKE_VERSION_STRING",
+)
+expect_fail(
+    "parent path traversal in #include is rejected",
+    rules.check_source_layering(
+        "src/frontend/FrontendRuntime.cpp",
+        '#include "../session/SqliteSessionStore.hpp"\n',
+    ),
+    "forbidden parent/src traversal",
+)
+expect_fail(
+    "cross-directory private header in #include is rejected",
+    rules.check_source_layering(
+        "src/frontend/FrontendRuntime.cpp",
+        '#include "SqliteSessionStore.hpp"\n',
+    ),
+    "private header",
+)
+
+# 16. ADR document & reference integrity and zero historical debt guards
+import pathlib
+import tempfile
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp_root = pathlib.Path(tmp)
+    adr_dir = tmp_root / "docs" / "adr"
+    adr_dir.mkdir(parents=True)
+    (adr_dir / "0001-reactor.md").write_text(
+        "# ADR-0001: Reactor\n\n- Status: accepted\n", encoding="utf-8"
+    )
+    ids, errs = rules.collect_accepted_adrs(tmp_root)
+    expect_pass("accepted ADR directory passes", errs)
+    if ids != frozenset({"0001"}):
+        print(f"FAIL (accepted ADR ids): got {ids}", file=sys.stderr)
+        failed = True
+
+    (adr_dir / "0009-legacy.md").write_text(
+        "# ADR-0009: Old\n\n- Status: superseded\n", encoding="utf-8"
+    )
+    _, sup_errs = rules.collect_accepted_adrs(tmp_root)
+    expect_fail(
+        "superseded ADR file in docs/adr is rejected",
+        sup_errs,
+        'must have "Status: accepted"',
+    )
+
+expect_pass(
+    "valid ADR reference passes",
+    rules.check_adr_references(
+        "src/session/PromptRun.cpp",
+        "// Enforced per ADR-0001 and ADR-0003.\n",
+        frozenset({"0001", "0003"}),
+    ),
+)
+expect_fail(
+    "stale ADR reference fails",
+    rules.check_adr_references(
+        "src/session/PromptRun.cpp",
+        "// Legacy ADR-0014 reference.\n",
+        frozenset({"0001", "0003"}),
+    ),
+    "ADR-0014",
+)
+expect_pass(
+    "clean source/docs text passes historical debt check",
+    rules.check_no_legacy_debt_tokens(
+        "src/session/PromptRun.cpp",
+        "// SliceView slice_data{}; FormatStopReason();\n",
+    ),
+)
+for bad_snippet, expected_tok in (
+    ("// FTXUI leftover", "FTXUI"),
+    ("// MagpieGateway leftover", "MagpieGateway"),
+    ("// Codemode leftover", "Codemode"),
+    ("// QuickJS leftover", "QuickJS"),
+    ("// pi parity check", "pi parity"),
+    ("// JSONL v3 format", "JSONL v3"),
+    ("// Slice 13 rollout", "Slice 13"),
+):
+    expect_fail(
+        f"historical debt token rejected: {expected_tok}",
+        rules.check_no_legacy_debt_tokens("src/session/PromptRun.cpp", bad_snippet),
+        expected_tok,
+    )
 
 if failed:
     sys.exit(1)

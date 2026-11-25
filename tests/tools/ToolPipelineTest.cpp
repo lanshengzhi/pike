@@ -146,6 +146,34 @@ TEST_CASE("ToolPipeline validation: wrong argument types are rejected") {
   CHECK(outcomes[0].error.code == pike::ErrorCode::kToolValidationFailed);
 }
 
+TEST_CASE(
+    "ResolveDefaultTools derives direct defaults from kToolSpecs including "
+    "subagent tools") {
+  const auto resolved =
+      pike::tools::ResolveDefaultTools({"+mcp__extra__ping", "-write"});
+  auto contains = [&](std::string_view name) {
+    for (const std::string& item : resolved) {
+      if (item == name) {
+        return true;
+      }
+    }
+    return false;
+  };
+  CHECK(contains("read"));
+  CHECK(contains("edit"));
+  CHECK(contains("bash"));
+  CHECK(contains("delegate_agent"));
+  CHECK(contains("wait_agents"));
+  CHECK(contains("mcp__extra__ping"));
+  CHECK_FALSE(contains("write"));
+  CHECK_FALSE(contains("tool_search"));
+
+  CHECK(pike::tools::ResolveDefaultTools(
+            {"read", "bash", "edit", "write", "+grep", "-write"}) ==
+        std::vector<std::string>{"read", "bash", "edit", "grep"});
+  CHECK(pike::tools::ResolveDefaultTools({}).empty());
+}
+
 namespace {
 
 void WriteFile(const std::string& path, std::string_view content) {
@@ -583,7 +611,7 @@ TEST_CASE(
 
     const ToolOutcome e = RunOne(
         loop, pipeline, "c3", "edit",
-        R"({"path":"linkdir/secret.txt","edits":[{"oldText":"outside","newText":"updated"}]})");
+        R"({"path":"linkdir/secret.txt","edits":[{"old_text":"outside","new_text":"updated"}]})");
     CHECK(e.success == true);
     CHECK(ReadFileText(outside.Path(), "secret.txt") == "updated secret\n");
   }
@@ -689,7 +717,7 @@ TEST_CASE(
               "int main() {\n    return 0;\n}\n");
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "c1", "edit",
-        R"({"path":"code.txt","edits":[{"oldText":"return 0","newText":"return 42"}]})");
+        R"({"path":"code.txt","edits":[{"old_text":"return 0","new_text":"return 42"}]})");
     CHECK(outcome.success == true);
     CHECK(outcome.content.starts_with("edited code.txt\n"));
     CHECK(outcome.content.find("--- a/code.txt\n+++ b/code.txt\n") !=
@@ -705,7 +733,7 @@ TEST_CASE(
     WriteFile(JoinPath(workspace.Path(), "code.txt"), "alpha beta gamma\n");
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "c2", "edit",
-        R"({"path":"code.txt","edits":[{"oldText":"alpha","newText":"ALPHA"},{"oldText":"gamma","newText":"GAMMA"}]})");
+        R"({"path":"code.txt","edits":[{"old_text":"alpha","new_text":"ALPHA"},{"old_text":"gamma","new_text":"GAMMA"}]})");
     CHECK(outcome.success == true);
     CHECK(outcome.content.starts_with("edited code.txt (2 edits)\n"));
     CHECK(outcome.content.find("-alpha beta gamma\n+ALPHA beta GAMMA\n") !=
@@ -718,27 +746,27 @@ TEST_CASE(
     WriteFile(JoinPath(workspace.Path(), "code.txt"), "one two\n");
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "c3", "edit",
-        R"({"path":"code.txt","edits":[{"oldText":"one","newText":"two"},{"oldText":"two","newText":"three"}]})");
+        R"({"path":"code.txt","edits":[{"old_text":"one","new_text":"two"},{"old_text":"two","new_text":"three"}]})");
     CHECK(outcome.success == true);
     CHECK(ReadFileText(workspace.Path(), "code.txt") == "two three\n");
   }
 
-  SUBCASE("fails deterministically when oldText occurs zero times") {
+  SUBCASE("fails deterministically when old_text occurs zero times") {
     WriteFile(JoinPath(workspace.Path(), "code.txt"), "alpha\n");
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "c4", "edit",
-        R"({"path":"code.txt","edits":[{"oldText":"missing","newText":"x"}]})");
+        R"({"path":"code.txt","edits":[{"old_text":"missing","new_text":"x"}]})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
     CHECK(outcome.error.message.find("matched 0") != std::string::npos);
     CHECK(ReadFileText(workspace.Path(), "code.txt") == "alpha\n");
   }
 
-  SUBCASE("fails deterministically when oldText occurs multiple times") {
+  SUBCASE("fails deterministically when old_text occurs multiple times") {
     WriteFile(JoinPath(workspace.Path(), "code.txt"), "dup\ndup\n");
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "c5", "edit",
-        R"({"path":"code.txt","edits":[{"oldText":"dup","newText":"x"}]})");
+        R"({"path":"code.txt","edits":[{"old_text":"dup","new_text":"x"}]})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
     CHECK(outcome.error.message.find("matched 2 locations") !=
@@ -747,78 +775,24 @@ TEST_CASE(
   }
 }
 
-TEST_CASE(
-    "ToolPipeline edit: legacy single-edit input remains supported without "
-    "weakening checks") {
+TEST_CASE("ToolPipeline edit: rejects unschemaed top-level or camelCase keys") {
   pike::EventLoop loop;
   TempDir workspace;
+  WriteFile(JoinPath(workspace.Path(), "code.txt"), "before\n");
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
 
-  SUBCASE("accepts the legacy camelCase oldText/newText pair") {
-    WriteFile(JoinPath(workspace.Path(), "code.txt"), "before\n");
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "legacy_camel", "edit",
-               R"({"path":"code.txt","oldText":"before","newText":"after"})");
-    CHECK(outcome.success == true);
-    CHECK(outcome.content.starts_with("edited code.txt\n"));
-    CHECK(outcome.content.find("-before\n+after\n") != std::string::npos);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "after\n");
-  }
+  const ToolOutcome top_snake =
+      RunOne(loop, pipeline, "top_snake", "edit",
+             R"({"path":"code.txt","old_text":"before","new_text":"after"})");
+  CHECK(top_snake.success == false);
+  CHECK(top_snake.error.code == pike::ErrorCode::kToolValidationFailed);
 
-  SUBCASE("accepts pike's earlier snake_case old_text/new_text pair") {
-    WriteFile(JoinPath(workspace.Path(), "code.txt"), "before\n");
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "legacy_snake", "edit",
-               R"({"path":"code.txt","old_text":"before","new_text":"after"})");
-    CHECK(outcome.success == true);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "after\n");
-  }
-
-  SUBCASE("legacy input still enforces the unique-match contract") {
-    WriteFile(JoinPath(workspace.Path(), "code.txt"), "dup\ndup\n");
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "legacy_dup", "edit",
-               R"({"path":"code.txt","oldText":"dup","newText":"x"})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
-    CHECK(outcome.error.message.find("matched 2 locations") !=
-          std::string::npos);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "dup\ndup\n");
-  }
-
-  SUBCASE("rejects mixing edits[] with a legacy pair") {
-    WriteFile(JoinPath(workspace.Path(), "code.txt"), "before\n");
-    const ToolOutcome outcome = RunOne(
-        loop, pipeline, "mixed", "edit",
-        R"({"path":"code.txt","edits":[{"oldText":"before","newText":"after"}],"oldText":"before","newText":"after"})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
-    CHECK(outcome.error.message.find("cannot be combined") !=
-          std::string::npos);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "before\n");
-  }
-
-  SUBCASE("rejects an incomplete legacy pair") {
-    WriteFile(JoinPath(workspace.Path(), "code.txt"), "before\n");
-    const ToolOutcome outcome =
-        RunOne(loop, pipeline, "legacy_partial", "edit",
-               R"({"path":"code.txt","oldText":"before"})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
-    CHECK(outcome.error.message.find("newText") != std::string::npos);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "before\n");
-  }
-
-  SUBCASE("rejects ambiguous camelCase and snake_case legacy pairs together") {
-    WriteFile(JoinPath(workspace.Path(), "code.txt"), "before\n");
-    const ToolOutcome outcome = RunOne(
-        loop, pipeline, "legacy_ambiguous", "edit",
-        R"({"path":"code.txt","oldText":"before","newText":"after","old_text":"before","new_text":"after"})");
-    CHECK(outcome.success == false);
-    CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
-    CHECK(outcome.error.message.find("ambiguous") != std::string::npos);
-    CHECK(ReadFileText(workspace.Path(), "code.txt") == "before\n");
-  }
+  const ToolOutcome entry_camel = RunOne(
+      loop, pipeline, "entry_camel", "edit",
+      R"({"path":"code.txt","edits":[{"oldText":"before","newText":"after"}]})");
+  CHECK(entry_camel.success == false);
+  CHECK(entry_camel.error.code == pike::ErrorCode::kToolValidationFailed);
+  CHECK(ReadFileText(workspace.Path(), "code.txt") == "before\n");
 }
 
 TEST_CASE(
@@ -832,7 +806,7 @@ TEST_CASE(
     WriteFile(JoinPath(workspace.Path(), "code.txt"), "abcde\n");
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "overlap", "edit",
-        R"({"path":"code.txt","edits":[{"oldText":"abc","newText":"x"},{"oldText":"bcd","newText":"y"}]})");
+        R"({"path":"code.txt","edits":[{"old_text":"abc","new_text":"x"},{"old_text":"bcd","new_text":"y"}]})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
     CHECK(outcome.error.message.find("overlap") != std::string::npos);
@@ -845,7 +819,7 @@ TEST_CASE(
     WriteFile(JoinPath(workspace.Path(), "code.txt"), "only once\n");
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "duplicate", "edit",
-        R"({"path":"code.txt","edits":[{"oldText":"once","newText":"a"},{"oldText":"once","newText":"b"}]})");
+        R"({"path":"code.txt","edits":[{"old_text":"once","new_text":"a"},{"old_text":"once","new_text":"b"}]})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
     CHECK(outcome.error.message.find("overlap") != std::string::npos);
@@ -856,7 +830,7 @@ TEST_CASE(
     WriteFile(JoinPath(workspace.Path(), "code.txt"), "first\nsecond\n");
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "partial", "edit",
-        R"({"path":"code.txt","edits":[{"oldText":"first","newText":"FIRST"},{"oldText":"missing","newText":"x"}]})");
+        R"({"path":"code.txt","edits":[{"old_text":"first","new_text":"FIRST"},{"old_text":"missing","new_text":"x"}]})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolExecutionFailed);
     CHECK(outcome.error.message.find("edits[1]") != std::string::npos);
@@ -867,7 +841,7 @@ TEST_CASE(
   SUBCASE("a missing target file is reported without creating it") {
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "missing_target", "edit",
-        R"({"path":"nope.txt","edits":[{"oldText":"a","newText":"b"}]})");
+        R"({"path":"nope.txt","edits":[{"old_text":"a","new_text":"b"}]})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kNotFound);
     CHECK(::access(JoinPath(workspace.Path(), "nope.txt").c_str(), F_OK) != 0);
@@ -885,7 +859,7 @@ TEST_CASE(
   SUBCASE("rejects an unknown top-level field") {
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "top_unknown", "edit",
-        R"({"path":"code.txt","edits":[{"oldText":"alpha","newText":"beta"}],"replaceAll":true})");
+        R"({"path":"code.txt","edits":[{"old_text":"alpha","new_text":"beta"}],"replace_all":true})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
     CHECK(outcome.error.message.find("unknown") != std::string::npos);
@@ -894,7 +868,7 @@ TEST_CASE(
   SUBCASE("rejects an unknown field inside an edit") {
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "entry_unknown", "edit",
-        R"({"path":"code.txt","edits":[{"oldText":"alpha","newText":"beta","replaceAll":true}]})");
+        R"({"path":"code.txt","edits":[{"old_text":"alpha","new_text":"beta","replace_all":true}]})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
     CHECK(outcome.error.message.find("unknown") != std::string::npos);
@@ -903,17 +877,17 @@ TEST_CASE(
   SUBCASE("requires both fields in every edit") {
     const ToolOutcome missing_new =
         RunOne(loop, pipeline, "missing_new", "edit",
-               R"({"path":"code.txt","edits":[{"oldText":"alpha"}]})");
+               R"({"path":"code.txt","edits":[{"old_text":"alpha"}]})");
     CHECK(missing_new.success == false);
     CHECK(missing_new.error.code == pike::ErrorCode::kToolValidationFailed);
-    CHECK(missing_new.error.message.find("newText") != std::string::npos);
+    CHECK(missing_new.error.message.find("new_text") != std::string::npos);
 
     const ToolOutcome missing_old =
         RunOne(loop, pipeline, "missing_old", "edit",
-               R"({"path":"code.txt","edits":[{"newText":"beta"}]})");
+               R"({"path":"code.txt","edits":[{"new_text":"beta"}]})");
     CHECK(missing_old.success == false);
     CHECK(missing_old.error.code == pike::ErrorCode::kToolValidationFailed);
-    CHECK(missing_old.error.message.find("oldText") != std::string::npos);
+    CHECK(missing_old.error.message.find("old_text") != std::string::npos);
   }
 
   SUBCASE("rejects an empty edits array") {
@@ -924,10 +898,10 @@ TEST_CASE(
     CHECK(outcome.error.message.find("at least one") != std::string::npos);
   }
 
-  SUBCASE("rejects an empty oldText") {
+  SUBCASE("rejects an empty old_text") {
     const ToolOutcome outcome = RunOne(
         loop, pipeline, "empty_old", "edit",
-        R"({"path":"code.txt","edits":[{"oldText":"","newText":"beta"}]})");
+        R"({"path":"code.txt","edits":[{"old_text":"","new_text":"beta"}]})");
     CHECK(outcome.success == false);
     CHECK(outcome.error.code == pike::ErrorCode::kToolValidationFailed);
     CHECK(outcome.error.message.find("non-empty") != std::string::npos);
@@ -937,8 +911,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ToolPipeline schema: default active tools include all 8 built-ins and "
-    "session_search + ExecuteBatch coroutine") {
+    "ToolPipeline schema: default active tools include all 16 direct built-ins "
+    "and ExecuteBatch coroutine") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
@@ -968,9 +942,12 @@ TEST_CASE(
   CHECK(schemas[1].parameters_json.find("timeout_ms") == std::string::npos);
   CHECK(schemas[2].description.find("non-overlapping") != std::string::npos);
   CHECK(schemas[2].parameters_json.find("\"edits\"") != std::string::npos);
-  CHECK(schemas[2].parameters_json.find("\"oldText\"") != std::string::npos);
-  CHECK(schemas[2].parameters_json.find("\"newText\"") != std::string::npos);
-  CHECK(schemas[2].parameters_json.find("old_text") == std::string::npos);
+  CHECK(schemas[2].parameters_json.find("\"old_text\"") != std::string::npos);
+  CHECK(schemas[2].parameters_json.find("\"new_text\"") != std::string::npos);
+  CHECK(schemas[2].parameters_json.find("oldText") == std::string::npos);
+  CHECK(schemas[4].parameters_json.find("\"ignore_case\"") !=
+        std::string::npos);
+  CHECK(schemas[4].parameters_json.find("ignoreCase") == std::string::npos);
   CHECK(schemas[7].parameters_json.find("\"query\"") != std::string::npos);
   CHECK(schemas[7].parameters_json.find("\"all_workspaces\"") !=
         std::string::npos);
@@ -1044,7 +1021,7 @@ TEST_CASE(
 
   const ToolOutcome outcome = RunOne(
       loop, pipeline, "swap_edit", "edit",
-      R"({"path":"code.txt","edits":[{"oldText":"outside","newText":"pwned"}]})");
+      R"({"path":"code.txt","edits":[{"old_text":"outside","new_text":"pwned"}]})");
   REQUIRE(swapped);
   CHECK(outcome.success == false);
   CHECK(outcome.error.code == pike::ErrorCode::kInvalidArgument);
@@ -1250,7 +1227,7 @@ TEST_CASE(
             .id = "edit",
             .name = "edit",
             .arguments =
-                R"({"path":"doc.txt","edits":[{"oldText":"original","newText":"edited"},{"oldText":"\n","newText":"!\n"}]})"},
+                R"({"path":"doc.txt","edits":[{"old_text":"original","new_text":"edited"},{"old_text":"\n","new_text":"!\n"}]})"},
         ToolCallRequest{.id = "after",
                         .name = "read",
                         .arguments = R"({"path":"doc.txt"})"},
@@ -1304,7 +1281,7 @@ TEST_CASE(
             .id = "w",
             .name = "edit",
             .arguments =
-                R"({"path":"doc.txt","edits":[{"oldText":"original","newText":"done"}]})"},
+                R"({"path":"doc.txt","edits":[{"old_text":"original","new_text":"done"}]})"},
     };
     const std::vector<ToolOutcome> outcomes =
         pike::test::ExecuteBatchSync(loop, pipeline, calls);
@@ -1752,7 +1729,7 @@ TEST_CASE("ToolPipeline bash: injects PIKE_* session env vars") {
       .id = "env_check",
       .name = "bash",
       .arguments =
-          R"({"command":"printf '%s|%s|%s|%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_SESSION_FILE\" \"$PIKE_MODEL\" \"$PIKE_REASONING_LEVEL\" \"$PIKE_PROVIDER\""})",
+          R"({"command":"printf '%s|%s|%s|%s|%s' \"$PIKE_SESSION_ID\" \"$PIKE_SESSION_LOCATOR\" \"$PIKE_MODEL\" \"$PIKE_REASONING_LEVEL\" \"$PIKE_PROVIDER\""})",
   }};
   const std::vector<ToolOutcome> outcomes = pike::test::ExecuteBatchSync(
       loop, pipeline, calls,
@@ -1760,7 +1737,7 @@ TEST_CASE("ToolPipeline bash: injects PIKE_* session env vars") {
           .bash_session_env =
               pike::tools::BashSessionEnv{
                   .session_id = "sess-123",
-                  .session_file = "/tmp/sess-123.jsonl",
+                  .session_locator = "/tmp/sess-123.jsonl",
                   .model = "claude-sonnet",
                   .reasoning_level = "high",
                   .provider = "anthropic",
@@ -1783,7 +1760,7 @@ TEST_CASE(
                             .bash_session_env =
                                 pike::tools::BashSessionEnv{
                                     .session_id = "default-sess",
-                                    .session_file = "/tmp/default.jsonl",
+                                    .session_locator = "/tmp/default.jsonl",
                                     .model = "default-model",
                                     .reasoning_level = "low",
                                     .provider = "default-provider",
@@ -1794,7 +1771,7 @@ TEST_CASE(
       .id = "b_env",
       .name = "bash",
       .arguments =
-          R"({"command":"printf '[%s|%s|%s|%s|%s]' \"$PIKE_SESSION_ID\" \"$PIKE_SESSION_FILE\" \"$PIKE_MODEL\" \"$PIKE_REASONING_LEVEL\" \"$PIKE_PROVIDER\""})",
+          R"({"command":"printf '[%s|%s|%s|%s|%s]' \"$PIKE_SESSION_ID\" \"$PIKE_SESSION_LOCATOR\" \"$PIKE_MODEL\" \"$PIKE_REASONING_LEVEL\" \"$PIKE_PROVIDER\""})",
   };
 
   SUBCASE("consecutive batches do not leak context and default falls back") {
@@ -1806,7 +1783,7 @@ TEST_CASE(
             .bash_session_env =
                 pike::tools::BashSessionEnv{
                     .session_id = "sess-alpha",
-                    .session_file = "/tmp/alpha.jsonl",
+                    .session_locator = "/tmp/alpha.jsonl",
                     .model = "model-a",
                     .reasoning_level = "high",
                     .provider = "prov-a",
@@ -1824,7 +1801,7 @@ TEST_CASE(
             .bash_session_env =
                 pike::tools::BashSessionEnv{
                     .session_id = "sess-beta",
-                    .session_file = "/tmp/beta.jsonl",
+                    .session_locator = "/tmp/beta.jsonl",
                     .model = "model-b",
                     .reasoning_level = "medium",
                     .provider = "prov-b",
@@ -1941,7 +1918,7 @@ TEST_CASE("ToolPipeline built-in search tools: grep, find, and ls") {
 
   const ToolOutcome grep_out =
       RunOne(loop, pipeline, "c_grep", "grep",
-             R"({"pattern":"needle_value","ignoreCase":true,"context":1})");
+             R"({"pattern":"needle_value","ignore_case":true,"context":1})");
   REQUIRE(grep_out.success);
   CHECK(grep_out.content.find("alpha.cpp:2:") != std::string::npos);
   CHECK(grep_out.content.find("beta.txt:2:") != std::string::npos);
@@ -2174,7 +2151,7 @@ TEST_CASE(
 
   const ToolOutcome outcome = RunOne(
       loop, pipeline, "multi_diff", "edit",
-      R"({"path":"multi.txt","edits":[{"oldText":"line-2\n","newText":"LINE-2\n"},{"oldText":"line-18\n","newText":"LINE-18\n"}]})");
+      R"({"path":"multi.txt","edits":[{"old_text":"line-2\n","new_text":"LINE-2\n"},{"old_text":"line-18\n","new_text":"LINE-18\n"}]})");
   REQUIRE(outcome.success);
   CHECK(outcome.content.starts_with("edited multi.txt (2 edits)\n"));
   CHECK(outcome.content.find("--- a/multi.txt\n+++ b/multi.txt\n") !=

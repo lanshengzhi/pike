@@ -11,7 +11,7 @@ namespace pike::tui {
 // Options carried from the CLI into the interactive TUI frontend. Session
 // construction happens inside RunTui (or via `--connect` to a running daemon);
 // the TUI itself observes and mutates session state exclusively through
-// `SessionChannel` (`SessionCommand` + `ReadModel` stream, ADR-0004/ADR-0014).
+// `SessionChannel` (`SessionCommand` + `ReadModel` stream, ADR-0002).
 struct TuiOptions {
   // Shared runtime/session/resource/model CLI options.
   pike::frontend::FrontendRuntime::Options runtime{};

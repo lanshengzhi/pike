@@ -725,15 +725,15 @@ std::string OverlayController::BuildScopedModelsFooter(
   const std::string confirm =
       FormatOverlayKeyLabel(keybindings, "tui.select.confirm", "enter");
   const std::string enable_all =
-      FormatOverlayKeyLabel(keybindings, "app.models.enableAll", "ctrl+a");
+      FormatOverlayKeyLabel(keybindings, "app.models.enable_all", "ctrl+a");
   const std::string clear_all =
-      FormatOverlayKeyLabel(keybindings, "app.models.clearAll", "ctrl+x");
-  const std::string toggle_prov =
-      FormatOverlayKeyLabel(keybindings, "app.models.toggleProvider", "ctrl+p");
+      FormatOverlayKeyLabel(keybindings, "app.models.clear_all", "ctrl+x");
+  const std::string toggle_prov = FormatOverlayKeyLabel(
+      keybindings, "app.models.toggle_provider", "ctrl+p");
   const std::string reorder_up =
-      FormatOverlayKeyLabel(keybindings, "app.models.reorderUp", "alt+up");
+      FormatOverlayKeyLabel(keybindings, "app.models.reorder_up", "alt+up");
   const std::string reorder_dn =
-      FormatOverlayKeyLabel(keybindings, "app.models.reorderDown", "alt+down");
+      FormatOverlayKeyLabel(keybindings, "app.models.reorder_down", "alt+down");
   const std::string save =
       FormatOverlayKeyLabel(keybindings, "app.models.save", "ctrl+s");
 
@@ -891,12 +891,12 @@ void OverlayController::HandleScopedModelsOverlayKey(
     return;
   }
 
-  if (keybindings.Matches(event, "app.models.reorderUp")) {
+  if (keybindings.Matches(event, "app.models.reorder_up")) {
     HandleScopedModelsReorder(scoped_models_, filter_, selector_index_, -1,
                               host);
     return;
   }
-  if (keybindings.Matches(event, "app.models.reorderDown")) {
+  if (keybindings.Matches(event, "app.models.reorder_down")) {
     HandleScopedModelsReorder(scoped_models_, filter_, selector_index_, 1,
                               host);
     return;
@@ -916,8 +916,9 @@ void OverlayController::HandleScopedModelsOverlayKey(
     return;
   }
 
-  const bool do_enable_all = keybindings.Matches(event, "app.models.enableAll");
-  const bool do_clear_all = keybindings.Matches(event, "app.models.clearAll");
+  const bool do_enable_all =
+      keybindings.Matches(event, "app.models.enable_all");
+  const bool do_clear_all = keybindings.Matches(event, "app.models.clear_all");
   if (do_enable_all || do_clear_all) {
     std::vector<std::string> targets;
     const std::vector<std::string>* target_ptr = nullptr;
@@ -938,7 +939,7 @@ void OverlayController::HandleScopedModelsOverlayKey(
     return;
   }
 
-  if (keybindings.Matches(event, "app.models.toggleProvider")) {
+  if (keybindings.Matches(event, "app.models.toggle_provider")) {
     HandleScopedModelsToggleProvider(scoped_models_, filter_, selector_index_,
                                      host);
     return;

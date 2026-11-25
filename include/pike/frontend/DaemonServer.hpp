@@ -18,7 +18,7 @@ namespace pike::frontend {
 
 // Multi-session local AF_UNIX workspace daemon (`pike daemon`) multiplexing
 // standard ACP JSON-RPC 2.0 clients and native Pike `SessionChannel` clients
-// on the single-threaded `EventLoop` (ADR-0014).
+// on the single-threaded `EventLoop` (ADR-0001).
 class DaemonServer {
  public:
   struct Config {

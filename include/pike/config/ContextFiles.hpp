@@ -51,8 +51,7 @@ struct ResolvedPromptInput {
                                                      std::string_view cwd = {});
 
 // Ordered structured system prompt section: `preamble` is untagged; every other
-// section is wrapped as `<name>\ncontent\n</name>` matching pi's
-// system-prompt.ts.
+// section is wrapped as `<name>\ncontent\n</name>`.
 struct SystemPromptSection {
   std::string name{};
   std::string text{};
@@ -89,8 +88,8 @@ struct BuildSystemPromptOptions {
   std::vector<Skill> skills{};
 };
 
-// Builds ordered system prompt sections matching pi's
-// buildSystemPromptSections.
+// Builds ordered system prompt sections from resolved configuration and
+// workspace resources.
 [[nodiscard]] std::vector<SystemPromptSection> BuildSystemPromptSections(
     const BuildSystemPromptOptions& options);
 

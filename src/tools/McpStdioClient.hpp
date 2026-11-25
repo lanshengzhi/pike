@@ -21,7 +21,7 @@ namespace pike::tools {
 // child's stdin/stdout; the child's stderr is captured separately as free-form
 // diagnostics and never parsed as protocol data.
 //
-// Reactor-native non-blocking design (ADR-0012): Start() and StartCallTool()
+// Reactor-native non-blocking design (ADR-0001): Start() and StartCallTool()
 // dispatch requests on the EventLoop and return cancellable pike::AsyncOp
 // handles without pumping RunUntil. Multiple concurrent requests may be in
 // flight simultaneously on one server connection, matched by JSON-RPC id.

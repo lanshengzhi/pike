@@ -13,7 +13,7 @@
 namespace pike::ai {
 
 // One resolved model entry in a model-cycling scope (`--models` /
-// `enabledModels`), optionally carrying a pinned thinking level from
+// `enabled_models`), optionally carrying a pinned thinking level from
 // `<pattern>:<thinking>`.
 struct ScopedModel {
   ModelInfo model{};
@@ -35,7 +35,7 @@ struct ModelScopeResolution {
 };
 
 // Resolves a single CLI `--model <pattern>[:<thinking>]` selector against the
-// available chat models, matching pi's model-resolver.ts:
+// available chat models:
 //   - exact id or `provider/id` (case-insensitive)
 //   - fuzzy substring match on id or display name (preferring aliases over
 //     dated `-YYYYMMDD` versions, then lexicographically latest)
@@ -45,15 +45,15 @@ struct ModelScopeResolution {
     std::string_view pattern, std::span<const ModelInfo> models,
     std::optional<ThinkingLevel> explicit_thinking = std::nullopt);
 
-// Resolves `--models <patterns>` / `enabledModels` patterns (supporting globs
+// Resolves `--models <patterns>` / `enabled_models` patterns (supporting globs
 // `*`, `?`, `[...]` against `<provider>/<id>` and `<id>`, exact/fuzzy matches,
 // and optional `:<thinking>` suffixes). Deduplicates models while preserving
 // first-seen order.
 [[nodiscard]] ModelScopeResolution ResolveModelScope(
     std::span<const std::string> patterns, std::span<const ModelInfo> models);
 
-// Case-insensitive fuzzy subsequence / substring filter matching pi's
-// `--list-models [search]` over `"<provider> <id>"`.
+// Case-insensitive fuzzy subsequence / substring filter for
+// `pike models [search]` over `"<provider> <id>"`.
 [[nodiscard]] std::vector<ModelInfo> FuzzyFilterModels(
     std::span<const ModelInfo> models, std::string_view search_query);
 
@@ -62,7 +62,7 @@ struct ModelScopeResolution {
 [[nodiscard]] std::vector<ThinkingLevel> AvailableThinkingLevels(
     const std::optional<ModelInfo>& model);
 
-// Formats a token count concisely for `--list-models` (`200000` -> `"200K"`,
+// Formats a token count concisely for `pike models` (`200000` -> `"200K"`,
 // `1000000` -> `"1M"`).
 [[nodiscard]] std::string FormatTokenCount(std::int64_t count);
 

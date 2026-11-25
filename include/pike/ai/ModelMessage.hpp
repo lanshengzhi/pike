@@ -18,15 +18,14 @@ enum class MessageRole : std::uint8_t {
 
 // Text segment carried in structured user/tool content arrays or assistant
 // turns. `signature` retains opaque provider metadata (e.g., OpenAI Responses
-// or Gemini text signatures) across multi-turn history replay (ADR-0011).
+// or Gemini text signatures) across multi-turn history replay.
 struct TextBlock {
   std::string text{};
   std::string signature{};
   bool operator==(const TextBlock&) const = default;
 };
 
-// Inline base64-encoded image carried in user messages and tool results
-// (ADR-0011).
+// Inline base64-encoded image carried in user messages and tool results.
 struct ImageBlock {
   std::string data{};       // Base64-encoded image bytes.
   std::string mime_type{};  // e.g. "image/png", "image/jpeg", "image/webp".

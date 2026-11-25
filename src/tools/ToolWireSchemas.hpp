@@ -41,6 +41,7 @@ struct ToolSpec {
   ToolKind kind;
   bool read_only;
   ToolExposure exposure;
+  std::string_view prompt_snippet;
   std::string_view description;
   std::string_view parameters_schema;
 };

@@ -310,7 +310,7 @@ void DetectBaseCapabilities(const EnvLookup& env_lookup,
       color_term == "truecolor" || color_term == "24bit" ||
       (term.size() >= 7 && term.ends_with("-direct"));
 
-  // Auto-detect base capabilities matching pi's terminal-image.ts.
+  // Auto-detect base terminal capabilities.
   // Multiplexers (`tmux` / `screen`) disable images and hyperlinks cleanly,
   // matching the conservative default fallback.
   if (HasNonEmptyEnv(env_lookup, "TMUX") || term.starts_with("tmux") ||

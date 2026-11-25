@@ -327,7 +327,7 @@ pike_declare_dependency(
 )
 FetchContent_MakeAvailable(sqlite3_amalgamation)
 
-# ---- TUI Rendering Dependencies (ADR-0010) ----
+# ---- TUI Rendering Dependencies (ADR-0004) ----
 
 # utf8proc (grapheme/display-width measurement for the line-buffered TUI).
 # Linked PRIVATE into pike_frontend_tui; <utf8proc.h> never enters include/.

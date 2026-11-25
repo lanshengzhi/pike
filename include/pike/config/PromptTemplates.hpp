@@ -35,14 +35,13 @@ struct LoadPromptTemplatesResult {
   std::vector<ResourceDiagnostic> diagnostics{};
 };
 
-// Bash-style argument tokenizer matching pi's parseCommandArgs(): handles
-// single/double quotes, backslash-escaped quotes, empty quoted strings, and
-// unclosed quotes treated as literal text.
+// Bash-style argument tokenizer: handles single/double quotes,
+// backslash-escaped quotes, empty quoted strings, and unclosed quotes treated
+// as literal text.
 [[nodiscard]] std::vector<std::string> ParseCommandArgs(
     std::string_view args_string);
 
-// Single-pass (non-recursive) placeholder substitution matching pi's
-// substituteArgs():
+// Single-pass (non-recursive) placeholder substitution:
 //   - `$1`, `$2`, ...
 //   - `$@`, `$ARGUMENTS`
 //   - `${N:-default}`, `${@:-default}`, `${ARGUMENTS:-default}`

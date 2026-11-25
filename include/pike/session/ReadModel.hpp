@@ -206,12 +206,12 @@ inline constexpr std::size_t kToolTailBytes = 4096;
 
 // Complete, self-sufficient projection of session state. A Base snapshot is
 // always enough for a newly attached observer; Patches then transform it into
-// every later Base (ADR-0004).
+// every later Base (ADR-0002).
 struct ReadModelBase {
   std::uint64_t revision{0};
   std::string session_id{};
   std::string session_timestamp{};
-  std::string session_file{};
+  std::string session_locator{};
   std::string session_dir{};
   std::string cwd{};
   std::string parent_session{};
@@ -219,8 +219,8 @@ struct ReadModelBase {
   std::string provider{};
   std::string model{};
   std::string thinking_level{"off"};
-  std::string steering_mode{"one-at-a-time"};
-  std::string follow_up_mode{"one-at-a-time"};
+  std::string steering_mode{"one_at_a_time"};
+  std::string follow_up_mode{"one_at_a_time"};
   bool auto_compaction_enabled{true};
   bool auto_retry_enabled{true};
   bool persisted{true};
@@ -246,7 +246,7 @@ struct ReadModelBase {
   // Terminal outcome of the most recently finished Prompt Run (completed for
   // a session with no finished runs). An aborted run is not a failure, so
   // it never projects into last_error_code/last_error_message; frontends
-  // read this field to render the aborted ending distinctly (ADR-0007).
+  // read this field to render the aborted ending distinctly (ADR-0003).
   RunOutcome last_outcome{RunOutcome::kCompleted};
   std::string last_error_code{};
   std::string last_error_message{};
@@ -254,7 +254,7 @@ struct ReadModelBase {
   std::string last_export_path{};
   // User prompt text selected for editor prefill after `/fork`.
   std::string forked_editor_text{};
-  // Resolved configuration, Project Trust, and resource metadata (ADR-0008).
+  // Resolved configuration, Project Trust, and resource metadata.
   ReadResources resources{};
   // Connected/configured MCP server statuses projected for `/mcp`.
   std::vector<ReadMcpServer> mcp_servers{};
@@ -263,7 +263,7 @@ struct ReadModelBase {
   std::optional<PendingApproval> pending_approval{};
   // Background PTY/pipe sessions managed by PtySessionManager.
   std::vector<ReadBackgroundProcess> background_processes{};
-  // Child subagent sessions spawned from this session (ADR-0014).
+  // Child subagent sessions spawned from this session (ADR-0001).
   std::vector<ActiveSubagent> active_subagents{};
 
   // True when no Prompt Run is active and no queued message remains. A run
@@ -277,6 +277,7 @@ struct ReadModelBase {
 };
 
 struct PromptAdmitted {
+  static constexpr std::string_view kKind = "prompt_admitted";
   std::string prompt{};
   bool operator==(const PromptAdmitted&) const = default;
 };
@@ -286,21 +287,25 @@ struct PromptAdmitted {
 // queue, so applying it is a plain assignment and a replayed stream can never
 // drift from the live projection.
 struct QueuedPromptsChanged {
+  static constexpr std::string_view kKind = "queued_prompts_changed";
   std::vector<QueuedPrompt> prompts{};
   bool operator==(const QueuedPromptsChanged&) const = default;
 };
 
 struct AssistantTextDelta {
+  static constexpr std::string_view kKind = "assistant_text_delta";
   std::string text{};
   bool operator==(const AssistantTextDelta&) const = default;
 };
 
 struct AssistantReasoningDelta {
+  static constexpr std::string_view kKind = "assistant_reasoning_delta";
   std::string text{};
   bool operator==(const AssistantReasoningDelta&) const = default;
 };
 
 struct RecordAppended {
+  static constexpr std::string_view kKind = "record_appended";
   std::string record_id{};
   std::string parent_id{};
   ConversationRecord record{};
@@ -309,11 +314,13 @@ struct RecordAppended {
 };
 
 struct ToolStarted {
+  static constexpr std::string_view kKind = "tool_started";
   ActiveToolExecution tool{};
   bool operator==(const ToolStarted&) const = default;
 };
 
 struct ToolOutputDelta {
+  static constexpr std::string_view kKind = "tool_output_delta";
   std::string tool_call_id{};
   ReadToolStream stream{ReadToolStream::kStdout};
   std::string text{};
@@ -321,12 +328,14 @@ struct ToolOutputDelta {
 };
 
 struct ToolPhaseChanged {
+  static constexpr std::string_view kKind = "tool_phase_changed";
   std::string tool_call_id{};
   bool running{true};
   bool operator==(const ToolPhaseChanged&) const = default;
 };
 
 struct ToolCompleted {
+  static constexpr std::string_view kKind = "tool_completed";
   std::string tool_call_id{};
   std::string record_id{};
   std::string parent_id{};
@@ -337,6 +346,7 @@ struct ToolCompleted {
 
 // Incremental output chunk from an active RunUserBash command.
 struct UserBashOutputDelta {
+  static constexpr std::string_view kKind = "user_bash_output_delta";
   std::optional<std::string> request_id{};
   ReadToolStream stream{ReadToolStream::kStdout};
   std::string text{};
@@ -344,16 +354,19 @@ struct UserBashOutputDelta {
 };
 
 struct BranchSwitched {
+  static constexpr std::string_view kKind = "branch_switched";
   std::string active_cursor{};
   std::vector<std::string> lineage{};
   bool operator==(const BranchSwitched&) const = default;
 };
 
 struct InterruptRequested {
+  static constexpr std::string_view kKind = "interrupt_requested";
   bool operator==(const InterruptRequested&) const = default;
 };
 
 struct RecoveryRetryScheduled {
+  static constexpr std::string_view kKind = "recovery_retry_scheduled";
   std::uint32_t attempt{0};
   std::uint32_t budget{0};
   std::uint64_t delay_ms{0};
@@ -363,17 +376,20 @@ struct RecoveryRetryScheduled {
 };
 
 struct RecoveryRetryCountdown {
+  static constexpr std::string_view kKind = "recovery_retry_countdown";
   std::uint32_t attempt{0};
   std::uint64_t remaining_ms{0};
   bool operator==(const RecoveryRetryCountdown&) const = default;
 };
 
 struct RecoveryRetryStarted {
+  static constexpr std::string_view kKind = "recovery_retry_started";
   std::uint32_t attempt{0};
   bool operator==(const RecoveryRetryStarted&) const = default;
 };
 
 struct CompactionStarted {
+  static constexpr std::string_view kKind = "compaction_started";
   std::string reason{"overflow"};  // "manual" | "threshold" | "overflow"
   std::string error_code{};
   std::uint32_t compaction_attempt{0};
@@ -381,6 +397,7 @@ struct CompactionStarted {
 };
 
 struct CompactionFinished {
+  static constexpr std::string_view kKind = "compaction_finished";
   std::string reason{"manual"};  // "manual" | "threshold" | "overflow"
   bool success{true};
   bool aborted{false};
@@ -399,6 +416,7 @@ struct CompactionFinished {
 // empty session, `SetThinkingLevel`, `SetAutoCompaction`, `SetQueueMode`,
 // `SetAutoRetry`).
 struct SessionSettingsChanged {
+  static constexpr std::string_view kKind = "session_settings_changed";
   std::optional<std::string> provider{};
   std::optional<std::string> model{};
   std::optional<std::string> thinking_level{};
@@ -406,25 +424,16 @@ struct SessionSettingsChanged {
   std::optional<std::string> follow_up_mode{};
   std::optional<bool> auto_compaction_enabled{};
   std::optional<bool> auto_retry_enabled{};
-  std::optional<std::string> session_file{};
+  std::optional<std::string> session_locator{};
   std::optional<pike::config::Settings> user_settings{};
   bool operator==(const SessionSettingsChanged&) const = default;
 };
 
-// Terminal projection of one Prompt Run. The three-valued `outcome` is the
-// contract-layer word for how the run ended (pi: completed | aborted |
-// error) and replaces the former `success` bool, which could not tell an
-// operator interrupt from a failure. `finish_reason` stays alongside it as
-// the dual field: the pair derives pi's single stopReason through the total
-// PiStopReason mapping (ADR-0007).
 struct RunFinished {
+  static constexpr std::string_view kKind = "run_finished";
   RunOutcome outcome{RunOutcome::kCompleted};
-  // Outcome detail: the terminal error identity for kError; the preserved
-  // in-flight error (or the layer-0 cancellation site) for kAborted; empty
-  // for kCompleted.
   std::string error_code{};
   std::string error_message{};
-  // Structured stop reason of the final assistant turn on completion.
   pike::ai::FinishReason finish_reason{pike::ai::FinishReason::kStop};
   bool operator==(const RunFinished&) const = default;
 };
@@ -432,10 +441,11 @@ struct RunFinished {
 // Published when `/new`, `/resume`, `/fork`, `/clone`, or `/import` replaces
 // the active session managed by SessionCoordinator.
 struct SessionReplaced {
+  static constexpr std::string_view kKind = "session_replaced";
   std::string reason{};  // "new" | "resume" | "fork" | "clone" | "import"
   std::string session_id{};
   std::string session_timestamp{};
-  std::string session_file{};
+  std::string session_locator{};
   std::string session_dir{};
   std::string cwd{};
   std::string parent_session{};
@@ -454,6 +464,7 @@ struct SessionReplaced {
 
 // Published when ExportSession writes a `pike_session_v1` JSONL file.
 struct SessionExported {
+  static constexpr std::string_view kKind = "session_exported";
   std::string format{"jsonl"};
   std::string output_path{};
   bool operator==(const SessionExported&) const = default;
@@ -463,6 +474,7 @@ struct SessionExported {
 // Context Files, Skills, Prompt Templates, MCP servers, keybindings, and
 // themes.
 struct ResourcesReloaded {
+  static constexpr std::string_view kKind = "resources_reloaded";
   ReadResources resources{};
   // Set when reload updates the initial thinking level on an empty session.
   std::optional<std::string> thinking_level{};
@@ -471,33 +483,39 @@ struct ResourcesReloaded {
 
 // Published when `/mcp` queries or mutates runtime MCP server state.
 struct McpStateUpdated {
+  static constexpr std::string_view kKind = "mcp_state_updated";
   std::vector<ReadMcpServer> servers{};
   std::string status_message{};
   bool operator==(const McpStateUpdated&) const = default;
 };
 
 struct ApprovalRequested {
+  static constexpr std::string_view kKind = "approval_requested";
   PendingApproval approval{};
   bool operator==(const ApprovalRequested&) const = default;
 };
 
 struct ApprovalResolved {
+  static constexpr std::string_view kKind = "approval_resolved";
   std::string approval_id{};
   ApprovalDecision decision{ApprovalDecision::kApproveOnce};
   bool operator==(const ApprovalResolved&) const = default;
 };
 
 struct BackgroundProcessesUpdated {
+  static constexpr std::string_view kKind = "background_processes_updated";
   std::vector<ReadBackgroundProcess> processes{};
   bool operator==(const BackgroundProcessesUpdated&) const = default;
 };
 
 struct SubagentStateChanged {
+  static constexpr std::string_view kKind = "subagent_state_changed";
   ActiveSubagent subagent{};
   bool operator==(const SubagentStateChanged&) const = default;
 };
 
 struct WorkspaceRestored {
+  static constexpr std::string_view kKind = "workspace_restored";
   std::string tree_sha{};
   bool success{true};
   std::string error_message{};
@@ -505,6 +523,7 @@ struct WorkspaceRestored {
 };
 
 struct SessionClosed {
+  static constexpr std::string_view kKind = "session_closed";
   bool operator==(const SessionClosed&) const = default;
 };
 
@@ -518,6 +537,13 @@ using ReadModelPatchPayload = std::variant<
     ResourcesReloaded, McpStateUpdated, ApprovalRequested, ApprovalResolved,
     BackgroundProcessesUpdated, SubagentStateChanged, WorkspaceRestored,
     SessionClosed>;
+
+inline constexpr auto kReadModelPatchKinds =
+    variant_detail::MakeVariantKinds<ReadModelPatchPayload>(
+        std::make_index_sequence<std::variant_size_v<ReadModelPatchPayload>>{});
+static_assert(variant_detail::HasUniqueNonEmptyKinds(kReadModelPatchKinds),
+              "Every ReadModelPatchPayload alternative must declare a unique "
+              "non-empty kKind");
 
 // Ordered, versioned delta. `revision` is the Base revision produced by
 // applying this patch (always previous revision + 1).
@@ -557,9 +583,8 @@ void ApplyReadModelPatchInPlace(ReadModelBase& base,
 [[nodiscard]] std::string SerializeReadRecordJson(const ReadRecord& record);
 
 // Cumulative session statistics aggregated over ALL records in `base.records`
-// (matching pi's AgentSession.getSessionStats() and footer totals) plus active
-// branch context-window usage (stopping at CompactionBoundaryRecord, matching
-// pi's getContextUsage()).
+// plus active branch context-window usage (stopping at
+// CompactionBoundaryRecord).
 struct SessionStats {
   std::int64_t user_messages{0};
   std::int64_t assistant_messages{0};
@@ -584,13 +609,11 @@ struct SessionStats {
     const ReadModelBase& base,
     const std::optional<pike::ai::ModelInfo>& active_model = std::nullopt);
 
-// Trimmed text of the last substantive assistant turn on the active branch,
-// matching pi's AgentSession.getLastAssistantText().
+// Trimmed text of the last substantive assistant turn on the active branch.
 [[nodiscard]] std::optional<std::string> ExtractLastAssistantText(
     const ReadModelBase& base);
 
-// One user prompt entry eligible for `/fork` / RPC `get_fork_messages`,
-// matching pi's AgentSession.getUserMessagesForForking().
+// One user prompt entry eligible for `/fork`.
 struct ForkableUserMessage {
   std::string entry_id{};
   std::string text{};
@@ -606,8 +629,7 @@ enum class ResourceCommandSource : std::uint8_t {
 };
 
 // One slash-invocable prompt template or skill command derived from
-// ReadModelBase::resources (matching pi's RPC `get_commands` and TUI slash
-// completion/dispatch).
+// ReadModelBase::resources.
 struct ResourceCommand {
   std::string name{};
   std::string description{};

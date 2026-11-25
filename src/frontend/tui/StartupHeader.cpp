@@ -4,15 +4,12 @@
 #include "TextLayout.hpp"
 #include "ToolRenderers.hpp"
 #include "TuiController.hpp"
+#include "pike/support/Version.hpp"
 
 #include <algorithm>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#ifndef PIKE_VERSION_STRING
-#define PIKE_VERSION_STRING "0.1.0"
-#endif
 
 namespace pike::tui {
 namespace {
@@ -150,13 +147,13 @@ void AppendExpandedInstructions(std::vector<std::string>& out,
   }
   push_line(ActionKeyHint(keybindings, theme, "app.exit", "to exit (empty)"));
   push_line(ActionKeyHint(keybindings, theme, "app.suspend", "to suspend"));
-  push_line(ActionKeyHint(keybindings, theme, "tui.editor.deleteToLineEnd",
+  push_line(ActionKeyHint(keybindings, theme, "tui.editor.delete_to_line_end",
                           "to delete to end"));
   push_line(ActionKeyHint(keybindings, theme, "app.thinking.cycle",
                           "to cycle thinking level"));
   const std::string model_cycle =
-      CombineSlashKeys(KeyText(keybindings, "app.model.cycleForward", {}),
-                       KeyText(keybindings, "app.model.cycleBackward", {}));
+      CombineSlashKeys(KeyText(keybindings, "app.model.cycle_forward", {}),
+                       KeyText(keybindings, "app.model.cycle_backward", {}));
   push_line(RawKeyHint(theme, model_cycle, "to cycle models"));
   push_line(
       ActionKeyHint(keybindings, theme, "app.model.select", "to select model"));
@@ -171,7 +168,7 @@ void AppendExpandedInstructions(std::vector<std::string>& out,
   push_line(RawKeyHint(theme, "/", "for commands"));
   push_line(RawKeyHint(theme, "!", "to run bash"));
   push_line(RawKeyHint(theme, "!!", "to run bash (no context)"));
-  push_line(ActionKeyHint(keybindings, theme, "app.message.followUp",
+  push_line(ActionKeyHint(keybindings, theme, "app.message.follow_up",
                           "to queue follow-up"));
   push_line(ActionKeyHint(keybindings, theme, "app.message.dequeue",
                           "to edit all queued messages"));
@@ -197,7 +194,7 @@ void AppendModelScopeSection(
   std::string line =
       theme.Fg(ThemeToken::kDim, "Model scope: " + JoinStrings(entries, ", "));
   if (const std::string cycle_key =
-          KeyText(keybindings, "app.model.cycleForward", {});
+          KeyText(keybindings, "app.model.cycle_forward", {});
       !cycle_key.empty()) {
     line += theme.Fg(ThemeToken::kMuted, " (" + cycle_key + " to cycle)");
   }
@@ -410,9 +407,8 @@ std::vector<std::string> RenderStartupHeaderLines(
       ShouldShowStartupDetails(base.resources.settings, options.verbose);
   const bool expanded =
       IsStartupHeaderExpanded(options.verbose, options.expanded);
-  const std::string_view version = options.version.empty()
-                                       ? std::string_view{PIKE_VERSION_STRING}
-                                       : options.version;
+  const std::string_view version =
+      options.version.empty() ? pike::kVersion : options.version;
 
   std::vector<std::string> out;
   out.emplace_back();

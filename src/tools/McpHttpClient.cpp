@@ -44,7 +44,7 @@ std::string BodySnippet(std::string_view body) {
 
 }  // namespace
 
-// Non-blocking MCP Streamable-HTTP transport adapter (ADR-0012).
+// Non-blocking MCP Streamable-HTTP transport adapter (ADR-0001).
 struct McpHttpClient::Impl {
   using PostCallback =
       std::move_only_function<void(McpResult<pike::HttpResponse>)>;

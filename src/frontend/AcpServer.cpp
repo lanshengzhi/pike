@@ -9,6 +9,7 @@
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/AlwaysFalse.hpp"
+#include "pike/support/Version.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -37,7 +38,7 @@ namespace acp_wire {
 
 struct AgentInfoWire {
   std::string name{"pike"};
-  std::string version{"0.1.0"};
+  std::string version{pike::kVersion};
 };
 
 struct PromptCapabilitiesWire {
@@ -288,8 +289,8 @@ struct AcpServer::Impl {
   };
 
   pike::session::WorkspaceEngine& engine;
-  std::vector<pike::ai::ModelInfo> available_models;
-  OutputCallback output;
+  std::vector<pike::ai::ModelInfo> available_models{};
+  OutputCallback output{};
   std::unordered_map<std::string, std::unique_ptr<AttachedSession>> attached{};
   std::unordered_map<std::string, PendingPermissionReq> pending_permissions{};
   std::uint64_t next_server_req_seq{1};
@@ -594,7 +595,7 @@ struct AcpServer::Impl {
                                std::is_same_v<T, BackgroundProcessesUpdated> ||
                                std::is_same_v<T, WorkspaceRestored> ||
                                std::is_same_v<T, SessionClosed>) {
-            // Internal state transitions already projected into ReadModelBase.
+            (void)p;
           } else {
             static_assert(kAlwaysFalse<T>, "unhandled ACP patch");
           }

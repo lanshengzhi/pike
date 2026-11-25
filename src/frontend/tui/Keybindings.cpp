@@ -38,77 +38,77 @@ struct KeybindingSpec {
 // Supported TUI keybinding actions.
 constexpr std::array<KeybindingSpec, 90> kSupportedKeybindings = {{
     // Editor
-    {.id = "tui.editor.cursorUp",
+    {.id = "tui.editor.cursor_up",
      .description = "Move cursor up",
      .default_keys = {"up", "", ""}},
-    {.id = "tui.editor.cursorDown",
+    {.id = "tui.editor.cursor_down",
      .description = "Move cursor down",
      .default_keys = {"down", "", ""}},
-    {.id = "tui.editor.historyPrevious",
+    {.id = "tui.editor.history_previous",
      .description = "Select previous prompt history entry",
      .default_keys = {"", "", ""}},
-    {.id = "tui.editor.historyNext",
+    {.id = "tui.editor.history_next",
      .description = "Select next prompt history entry",
      .default_keys = {"", "", ""}},
-    {.id = "tui.editor.cursorLeft",
+    {.id = "tui.editor.cursor_left",
      .description = "Move cursor left",
      .default_keys = {"left", "ctrl+b", ""}},
-    {.id = "tui.editor.cursorRight",
+    {.id = "tui.editor.cursor_right",
      .description = "Move cursor right",
      .default_keys = {"right", "ctrl+f", ""}},
-    {.id = "tui.editor.cursorWordLeft",
+    {.id = "tui.editor.cursor_word_left",
      .description = "Move cursor word left",
      .default_keys = {"alt+left", "ctrl+left", "alt+b"}},
-    {.id = "tui.editor.cursorWordRight",
+    {.id = "tui.editor.cursor_word_right",
      .description = "Move cursor word right",
      .default_keys = {"alt+right", "ctrl+right", "alt+f"}},
-    {.id = "tui.editor.cursorLineStart",
+    {.id = "tui.editor.cursor_line_start",
      .description = "Move to line start",
      .default_keys = {"home", "ctrl+a", ""}},
-    {.id = "tui.editor.cursorLineEnd",
+    {.id = "tui.editor.cursor_line_end",
      .description = "Move to line end",
      .default_keys = {"end", "ctrl+e", ""}},
-    {.id = "tui.editor.jumpForward",
+    {.id = "tui.editor.jump_forward",
      .description = "Jump forward to character",
      .default_keys = {"ctrl+]", "", ""}},
-    {.id = "tui.editor.jumpBackward",
+    {.id = "tui.editor.jump_backward",
      .description = "Jump backward to character",
      .default_keys = {"ctrl+alt+]", "", ""}},
-    {.id = "tui.editor.pageUp",
+    {.id = "tui.editor.page_up",
      .description = "Page up",
-     .default_keys = {"pageUp", "ctrl+pageUp", ""}},
-    {.id = "tui.editor.pageDown",
+     .default_keys = {"page_up", "ctrl+page_up", ""}},
+    {.id = "tui.editor.page_down",
      .description = "Page down",
-     .default_keys = {"pageDown", "ctrl+pageDown", ""}},
-    {.id = "tui.editor.deleteCharBackward",
+     .default_keys = {"page_down", "ctrl+page_down", ""}},
+    {.id = "tui.editor.delete_char_backward",
      .description = "Delete char backward",
      .default_keys = {"backspace", "", ""}},
-    {.id = "tui.editor.deleteCharForward",
+    {.id = "tui.editor.delete_char_forward",
      .description = "Delete char forward",
      .default_keys = {"delete", "ctrl+d", ""}},
-    {.id = "tui.editor.deleteWordBackward",
+    {.id = "tui.editor.delete_word_backward",
      .description = "Delete word backward",
      .default_keys = {"ctrl+w", "alt+backspace", ""}},
-    {.id = "tui.editor.deleteWordForward",
+    {.id = "tui.editor.delete_word_forward",
      .description = "Delete word forward",
      .default_keys = {"alt+d", "alt+delete", ""}},
-    {.id = "tui.editor.deleteToLineStart",
+    {.id = "tui.editor.delete_to_line_start",
      .description = "Delete to line start",
      .default_keys = {"ctrl+u", "", ""}},
-    {.id = "tui.editor.deleteToLineEnd",
+    {.id = "tui.editor.delete_to_line_end",
      .description = "Delete to line end",
      .default_keys = {"ctrl+k", "", ""}},
     {.id = "tui.editor.yank",
      .description = "Yank",
      .default_keys = {"ctrl+y", "", ""}},
-    {.id = "tui.editor.yankPop",
+    {.id = "tui.editor.yank_pop",
      .description = "Yank pop",
      .default_keys = {"alt+y", "", ""}},
     {.id = "tui.editor.undo",
      .description = "Undo",
      .default_keys = {"ctrl+-", "", ""}},
     // Input
-    {.id = "tui.input.newLine",
+    {.id = "tui.input.new_line",
      .description = "Insert newline",
      .default_keys = {"shift+enter", "ctrl+j", ""}},
     {.id = "tui.input.submit",
@@ -127,12 +127,12 @@ constexpr std::array<KeybindingSpec, 90> kSupportedKeybindings = {{
     {.id = "tui.select.down",
      .description = "Move selection down",
      .default_keys = {"down", "", ""}},
-    {.id = "tui.select.pageUp",
+    {.id = "tui.select.page_up",
      .description = "Selection page up",
-     .default_keys = {"pageUp", "", ""}},
-    {.id = "tui.select.pageDown",
+     .default_keys = {"page_up", "", ""}},
+    {.id = "tui.select.page_down",
      .description = "Selection page down",
-     .default_keys = {"pageDown", "", ""}},
+     .default_keys = {"page_down", "", ""}},
     {.id = "tui.select.confirm",
      .description = "Confirm selection",
      .default_keys = {"enter", "", ""}},
@@ -140,49 +140,49 @@ constexpr std::array<KeybindingSpec, 90> kSupportedKeybindings = {{
      .description = "Cancel overlay",
      .default_keys = {"escape", "ctrl+c", ""}},
     // Fullscreen viewport navigation
-    {.id = "tui.altScreen.pageUp",
+    {.id = "tui.alt_screen.page_up",
      .description = "Scroll transcript up a page",
-     .default_keys = {"pageUp", "", ""}},
-    {.id = "tui.altScreen.pageDown",
+     .default_keys = {"page_up", "", ""}},
+    {.id = "tui.alt_screen.page_down",
      .description = "Scroll transcript down a page",
-     .default_keys = {"pageDown", "", ""}},
-    {.id = "tui.altScreen.halfPageUp",
+     .default_keys = {"page_down", "", ""}},
+    {.id = "tui.alt_screen.half_page_up",
      .description = "Scroll transcript up half a page",
      .default_keys = {"", "", ""}},
-    {.id = "tui.altScreen.halfPageDown",
+    {.id = "tui.alt_screen.half_page_down",
      .description = "Scroll transcript down half a page",
      .default_keys = {"", "", ""}},
-    {.id = "tui.altScreen.lineUp",
+    {.id = "tui.alt_screen.line_up",
      .description = "Scroll transcript up one line",
      .default_keys = {"", "", ""}},
-    {.id = "tui.altScreen.lineDown",
+    {.id = "tui.alt_screen.line_down",
      .description = "Scroll transcript down one line",
      .default_keys = {"", "", ""}},
-    {.id = "tui.altScreen.previousPrompt",
+    {.id = "tui.alt_screen.previous_prompt",
      .description = "Jump to previous prompt",
      .default_keys = {"shift+ctrl+up", "ctrl+up", ""}},
-    {.id = "tui.altScreen.nextPrompt",
+    {.id = "tui.alt_screen.next_prompt",
      .description = "Jump to next prompt",
      .default_keys = {"shift+ctrl+down", "ctrl+down", ""}},
-    {.id = "tui.altScreen.search",
+    {.id = "tui.alt_screen.search",
      .description = "Search transcript",
      .default_keys = {"shift+ctrl+f", "", ""}},
-    {.id = "tui.altScreen.searchNext",
+    {.id = "tui.alt_screen.search_next",
      .description = "Select next search match",
      .default_keys = {"enter", "ctrl+g", ""}},
-    {.id = "tui.altScreen.searchPrevious",
+    {.id = "tui.alt_screen.search_previous",
      .description = "Select previous search match",
      .default_keys = {"shift+enter", "shift+ctrl+g", ""}},
-    {.id = "tui.altScreen.searchClose",
+    {.id = "tui.alt_screen.search_close",
      .description = "Close transcript search",
      .default_keys = {"escape", "", ""}},
-    {.id = "tui.altScreen.top",
+    {.id = "tui.alt_screen.top",
      .description = "Scroll transcript to top",
      .default_keys = {"ctrl+home", "", ""}},
-    {.id = "tui.altScreen.bottom",
+    {.id = "tui.alt_screen.bottom",
      .description = "Scroll transcript to bottom",
      .default_keys = {"ctrl+end", "", ""}},
-    // App actions (pi parity)
+    // App actions
     {.id = "app.interrupt",
      .description = "Cancel or abort active run",
      .default_keys = {"escape", "", ""}},
@@ -201,10 +201,10 @@ constexpr std::array<KeybindingSpec, 90> kSupportedKeybindings = {{
     {.id = "app.thinking.save",
      .description = "Save thinking level",
      .default_keys = {"ctrl+s", "", ""}},
-    {.id = "app.model.cycleForward",
+    {.id = "app.model.cycle_forward",
      .description = "Cycle to next model",
      .default_keys = {"ctrl+p", "", ""}},
-    {.id = "app.model.cycleBackward",
+    {.id = "app.model.cycle_backward",
      .description = "Cycle to previous model",
      .default_keys = {"shift+ctrl+p", "", ""}},
     {.id = "app.model.select",
@@ -222,13 +222,13 @@ constexpr std::array<KeybindingSpec, 90> kSupportedKeybindings = {{
     {.id = "app.message.copy",
      .description = "Copy selection or last assistant message",
      .default_keys = {"ctrl+x", "", ""}},
-    {.id = "app.message.followUp",
+    {.id = "app.message.follow_up",
      .description = "Queue follow-up message",
      .default_keys = {"alt+enter", "", ""}},
     {.id = "app.message.dequeue",
      .description = "Restore queued messages to editor",
      .default_keys = {"alt+up", "", ""}},
-    {.id = "app.clipboard.pasteImage",
+    {.id = "app.clipboard.paste_image",
      .description = "Paste image or text from clipboard",
      .default_keys = {"ctrl+v", "", ""}},
     {.id = "app.session.new",
@@ -243,13 +243,13 @@ constexpr std::array<KeybindingSpec, 90> kSupportedKeybindings = {{
     {.id = "app.session.resume",
      .description = "Resume a session",
      .default_keys = {"", "", ""}},
-    {.id = "app.session.togglePath",
+    {.id = "app.session.toggle_path",
      .description = "Toggle session path display",
      .default_keys = {"ctrl+p", "", ""}},
-    {.id = "app.session.toggleSort",
+    {.id = "app.session.toggle_sort",
      .description = "Toggle session sort mode",
      .default_keys = {"ctrl+s", "", ""}},
-    {.id = "app.session.toggleNamedFilter",
+    {.id = "app.session.toggle_named_filter",
      .description = "Toggle named session filter",
      .default_keys = {"ctrl+n", "", ""}},
     {.id = "app.session.rename",
@@ -258,78 +258,66 @@ constexpr std::array<KeybindingSpec, 90> kSupportedKeybindings = {{
     {.id = "app.session.delete",
      .description = "Delete session in /resume",
      .default_keys = {"ctrl+d", "", ""}},
-    {.id = "app.session.deleteNoninvasive",
+    {.id = "app.session.delete_noninvasive",
      .description = "Delete session when query is empty",
      .default_keys = {"ctrl+backspace", "", ""}},
-    {.id = "app.tree.foldOrUp",
+    {.id = "app.tree.fold_or_up",
      .description = "Fold tree branch or move up",
      .default_keys = {"ctrl+left", "alt+left", ""}},
-    {.id = "app.tree.unfoldOrDown",
+    {.id = "app.tree.unfold_or_down",
      .description = "Unfold tree branch or move down",
      .default_keys = {"ctrl+right", "alt+right", ""}},
-    {.id = "app.tree.editLabel",
+    {.id = "app.tree.edit_label",
      .description = "Edit bookmark label in /tree",
      .default_keys = {"shift+l", "", ""}},
-    {.id = "app.tree.toggleLabelTimestamp",
+    {.id = "app.tree.toggle_label_timestamp",
      .description = "Toggle tree label timestamps",
      .default_keys = {"shift+t", "", ""}},
     {.id = "app.tree.filter.default",
      .description = "Tree filter: default view",
      .default_keys = {"ctrl+d", "", ""}},
-    {.id = "app.tree.filter.noTools",
+    {.id = "app.tree.filter.no_tools",
      .description = "Tree filter: hide tool results",
      .default_keys = {"ctrl+t", "", ""}},
-    {.id = "app.tree.filter.userOnly",
+    {.id = "app.tree.filter.user_only",
      .description = "Tree filter: user messages only",
      .default_keys = {"ctrl+u", "", ""}},
-    {.id = "app.tree.filter.labeledOnly",
+    {.id = "app.tree.filter.labeled_only",
      .description = "Tree filter: labeled entries only",
      .default_keys = {"ctrl+l", "", ""}},
     {.id = "app.tree.filter.all",
      .description = "Tree filter: show all entries",
      .default_keys = {"ctrl+a", "", ""}},
-    {.id = "app.tree.filter.cycleForward",
+    {.id = "app.tree.filter.cycle_forward",
      .description = "Tree filter: cycle forward",
      .default_keys = {"ctrl+o", "", ""}},
-    {.id = "app.tree.filter.cycleBackward",
+    {.id = "app.tree.filter.cycle_backward",
      .description = "Tree filter: cycle backward",
      .default_keys = {"shift+ctrl+o", "", ""}},
     {.id = "app.models.save",
      .description = "Save model selection",
      .default_keys = {"ctrl+s", "", ""}},
-    {.id = "app.models.enableAll",
+    {.id = "app.models.enable_all",
      .description = "Enable all scoped models",
      .default_keys = {"ctrl+a", "", ""}},
-    {.id = "app.models.clearAll",
+    {.id = "app.models.clear_all",
      .description = "Clear all scoped models",
      .default_keys = {"ctrl+x", "", ""}},
-    {.id = "app.models.toggleProvider",
+    {.id = "app.models.toggle_provider",
      .description = "Toggle all models for provider",
      .default_keys = {"ctrl+p", "", ""}},
-    {.id = "app.models.reorderUp",
+    {.id = "app.models.reorder_up",
      .description = "Move model up in order",
      .default_keys = {"alt+up", "", ""}},
-    {.id = "app.models.reorderDown",
+    {.id = "app.models.reorder_down",
      .description = "Move model down in order",
      .default_keys = {"alt+down", "", ""}},
 }};
-
-constexpr std::array<std::string_view, 0> kExcludedPiKeybindings = {};
-
-constexpr std::array<std::string_view, 0> kDeferredPiKeybindings = {};
 
 [[nodiscard]] bool IsSupportedKeybinding(std::string_view key) noexcept {
   return std::any_of(
       kSupportedKeybindings.begin(), kSupportedKeybindings.end(),
       [key](const KeybindingSpec& spec) { return spec.id == key; });
-}
-
-[[nodiscard]] bool IsSilentlyIgnoredPiKeybinding(
-    std::string_view key) noexcept {
-  return std::find(kExcludedPiKeybindings.begin(), kExcludedPiKeybindings.end(),
-                   key) != kExcludedPiKeybindings.end() ||
-         std::find(kDeferredPiKeybindings.begin(), kDeferredPiKeybindings.end(),
-                   key) != kDeferredPiKeybindings.end();
 }
 
 std::string ToLowerAscii(std::string_view text) {
@@ -455,10 +443,10 @@ std::string NormalizeKeyId(std::string_view key_id) {
     base = "escape";
   } else if (rest == "return") {
     base = "enter";
-  } else if (rest == "pageup" || rest == "pgup") {
-    base = "pageUp";
-  } else if (rest == "pagedown" || rest == "pgdn") {
-    base = "pageDown";
+  } else if (rest == "page_up" || rest == "pageup" || rest == "pgup") {
+    base = "page_up";
+  } else if (rest == "page_down" || rest == "pagedown" || rest == "pgdn") {
+    base = "page_down";
   } else {
     base = std::move(rest);
   }
@@ -538,9 +526,9 @@ std::string CanonicalKeyId(const InputEvent& event) {
     case Key::kEnd:
       return FormatKeyWithEventModifiers("end", event);
     case Key::kPageUp:
-      return FormatKeyWithEventModifiers("pageUp", event);
+      return FormatKeyWithEventModifiers("page_up", event);
     case Key::kPageDown:
-      return FormatKeyWithEventModifiers("pageDown", event);
+      return FormatKeyWithEventModifiers("page_down", event);
     case Key::kEscape:
       return FormatKeyWithEventModifiers("escape", event);
     case Key::kF1:
@@ -659,11 +647,6 @@ void KeybindingsManager::LoadFromJsonString(std::string_view json_text,
     return;
   }
 
-  // Three-state key triage (ADR-0013):
-  // 1. Supported keys decode through `KeybindingValueWire` with per-key error
-  //    isolation so one bad value never discards valid overrides.
-  // 2. Valid upstream pi v1.6.0 excluded/deferred keys are silently ignored.
-  // 3. Truly unknown keys (typos or retired legacy names) emit a warning.
   for (const auto& [raw_key, raw_val] : raw_entries) {
     if (raw_key == "$schema") {
       continue;
@@ -678,12 +661,8 @@ void KeybindingsManager::LoadFromJsonString(std::string_view json_text,
       user_overrides_[raw_key] = NormalizeWireValue(wire_val);
       continue;
     }
-    if (IsSilentlyIgnoredPiKeybinding(raw_key)) {
-      continue;
-    }
-    warnings_.push_back(
-        "unknown keybindings.json key '" + raw_key +
-        "' (not in pi v1.6.0 keybindings schema; check spelling)");
+    warnings_.push_back("unknown keybindings.json key '" + raw_key +
+                        "' (check spelling)");
   }
 
   if (error_out != nullptr && !warnings_.empty()) {

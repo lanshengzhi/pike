@@ -18,12 +18,9 @@ namespace pike::tools {
 // What an MCP peer does at a message from its server that the JSON-RPC
 // conversation cannot take as an answer, a request, or a notification: a
 // frame that cannot be decoded, or a response that names no pending
-// request. pi's client reports such messages and reads on -- only the
-// transport ending the connection ends the conversation -- so a peer's
-// policy is a statement about how far one broken message is allowed to
-// reach, and both pike policies stay within pi's observable behavior:
-// kTolerate is pi's own client behavior, and kEnd is pi's
-// transport-closed transition, taken early.
+// request. A peer's policy decides how far one broken message reaches:
+// kTolerate fails only the affected exchange while keeping the conversation
+// open, whereas kEnd terminates the conversation immediately.
 enum class McpViolationPolicy : std::uint8_t {
   // The message concerns one exchange: that exchange fails with the
   // violation and the conversation continues. The Streamable-HTTP
@@ -85,7 +82,7 @@ using McpNotify =
 // keeps only its genuine differences: process spawn/stderr/lifecycle for
 // stdio, HTTP posting and OAuth for Streamable-HTTP.
 //
-// Reactor-native non-blocking design (ADR-0012): every conversation driver
+// Reactor-native non-blocking design (ADR-0001): every conversation driver
 // returns a pike::AsyncOp handle immediately and delivers its result through
 // a completion callback without pumping RunUntil. The peer knows nothing about
 // processes, sockets, or sessions, and nothing about pike_session or the
@@ -180,10 +177,9 @@ class McpPeer {
   // ---- ingest (the transport feeds the conversation here) ----
 
   // Matches one decoded response frame against the request id that awaits
-  // it. A null id names no request (pi's isJsonRpcResponse rejects it the
-  // same way), a non-null id must equal the awaited one, and an error
-  // object projects onto kRemoteError with its code and data intact. A
-  // violation is answered per the peer's policy: under kEnd the
+  // it. A null id names no request, a non-null id must equal the awaited one,
+  // and an error object projects onto kRemoteError with its code and data
+  // intact. A violation is answered per the peer's policy: under kEnd the
   // conversation ends with it, and the caller tears its transport down;
   // under kTolerate it is only the caller's exchange failure.
   [[nodiscard]] McpResult<McpIncoming> MatchResponse(std::int64_t pending_id,

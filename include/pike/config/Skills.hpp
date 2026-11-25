@@ -61,7 +61,7 @@ enum class SkillFileReadTool : std::uint8_t {
 // First-seen wins on name collisions and emits a collision diagnostic.
 [[nodiscard]] LoadSkillsResult LoadSkills(const LoadSkillsOptions& options);
 
-// Formats visible skills (`!disable_model_invocation`) into pi's XML
+// Formats visible skills (`!disable_model_invocation`) into the XML
 // `<available_skills>` system prompt block.
 [[nodiscard]] std::string FormatSkillsForPrompt(
     const std::vector<Skill>& skills,

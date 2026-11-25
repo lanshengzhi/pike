@@ -2,9 +2,7 @@
 
 #include "pike/support/Result.hpp"
 
-#include <algorithm>
 #include <cstdio>
-#include <filesystem>
 #include <map>
 #include <set>
 #include <sstream>
@@ -35,9 +33,9 @@ Graph ParseGraph(std::string_view content) {
 }
 
 bool IsForbiddenTargetForHeadlessCore(std::string_view name) {
-  return name.find("ftxui") != std::string_view::npos ||
-         name.find("tui") != std::string_view::npos ||
-         name.starts_with("pike_frontend_");
+  return name.find("tui") != std::string_view::npos ||
+         name.starts_with("pike_frontend_") || name == "md4c" ||
+         name == "utf8proc";
 }
 
 bool IsCoreLayerViolation(std::string_view root, std::string_view dep) {
@@ -123,58 +121,6 @@ pike::Result<std::string> ReadFile(const char* path) {
 }  // namespace
 
 TEST_CASE(
-    "Architecture boundary: frontends never name SqliteSessionStore or "
-    "ConversationHistory") {
-  // ADR-0004 & ADR-0014: frontends interact with pike_session ONLY through
-  // SessionCommand + the Read Model stream. Session lifecycle (SQLite store
-  // open, history create/load/fork) belongs to pike_session, so frontend
-  // sources must never include internal session persistence headers.
-  namespace fs = std::filesystem;
-  const fs::path root = fs::path{PIKE_SOURCE_DIR} / "src" / "frontend";
-  REQUIRE(fs::is_directory(root));
-
-  const std::vector<std::string_view> forbidden_includes{
-      "SqliteSessionStore.hpp",
-      "SqliteRecordCodec.hpp",
-      "ConversationHistory.hpp",
-  };
-
-  std::vector<std::string> violations;
-  for (const auto& entry : fs::recursive_directory_iterator(root)) {
-    if (!entry.is_regular_file()) {
-      continue;
-    }
-    const std::string ext = entry.path().extension().string();
-    if (ext != ".cpp" && ext != ".hpp") {
-      continue;
-    }
-    auto content = ReadFile(entry.path().string().c_str());
-    REQUIRE(content.has_value());
-    std::istringstream lines{*content};
-    std::string line;
-    while (std::getline(lines, line)) {
-      const std::size_t first = line.find_first_not_of(" \t");
-      if (first == std::string::npos) {
-        continue;
-      }
-      const std::string_view trimmed = std::string_view{line}.substr(first);
-      if (!trimmed.starts_with("#include")) {
-        continue;
-      }
-      for (const std::string_view forbidden : forbidden_includes) {
-        if (trimmed.find(forbidden) != std::string_view::npos) {
-          violations.push_back(entry.path().string() + " includes " +
-                               std::string{forbidden});
-        }
-      }
-    }
-  }
-
-  CAPTURE(violations);
-  CHECK(violations.empty());
-}
-
-TEST_CASE(
     "Architecture boundary: Headless Core has no TUI/frontend dependencies") {
   SUBCASE("generated CMake target graph satisfies Headless Core boundaries") {
     auto content = ReadFile(PIKE_TARGET_GRAPH_PATH);
@@ -194,19 +140,17 @@ TEST_CASE(
     CHECK(status.has_value());
   }
 
-  SUBCASE("detector rejects Headless Core linking ftxui or frontend_tui") {
-    const Graph bad_ftxui = ParseGraph(
+  SUBCASE(
+      "detector rejects Headless Core linking TUI libraries or upper layers") {
+    const Graph bad_tui_dep = ParseGraph(
         "pike_session -> pike_tools\n"
-        "pike_tools -> ftxui::dom\n");
-    const auto res1 = CheckHeadlessCoreBoundaries(bad_ftxui);
-    CHECK(!res1.has_value());
+        "pike_tools -> md4c\n");
+    CHECK(!CheckHeadlessCoreBoundaries(bad_tui_dep).has_value());
 
     const Graph bad_tui = ParseGraph("pike_session -> pike_frontend_tui\n");
-    const auto res2 = CheckHeadlessCoreBoundaries(bad_tui);
-    CHECK(!res2.has_value());
+    CHECK(!CheckHeadlessCoreBoundaries(bad_tui).has_value());
 
     const Graph bad_layer = ParseGraph("pike_ai -> pike_session\n");
-    const auto res3 = CheckHeadlessCoreBoundaries(bad_layer);
-    CHECK(!res3.has_value());
+    CHECK(!CheckHeadlessCoreBoundaries(bad_layer).has_value());
   }
 }

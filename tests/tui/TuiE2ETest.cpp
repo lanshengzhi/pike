@@ -366,7 +366,7 @@ TEST_CASE("TUI E2E: Escape interrupts an in-flight tool run") {
   CHECK(process->Write("\x1b"));  // Escape interrupts the active Prompt Run.
   CHECK(process->WaitFor("stopping", 5000));
   // The aborted run renders its preserved detail without an Error: prefix
-  // (ADR-0007).
+  // (ADR-0003).
   CHECK(process->WaitFor("prompt run interrupted", 5000));
   CHECK(process->WaitFor("aborted", 5000));
   CHECK(process->output().find("Error:") == std::string::npos);
@@ -407,7 +407,7 @@ TEST_CASE("TUI E2E: --session restores committed history into scrollback") {
   std::vector<std::string> base_env = TuiEnv(config);
   base_env.push_back("PIKE_SESSION_DIR=" + session_dir);
 
-  const RunResult printed = RunPike({"--print", "remember this"}, base_env);
+  const RunResult printed = RunPike({"exec", "remember this"}, base_env);
   REQUIRE(printed.exit_code == 0);
 
   const auto listed = pike::session::ListPersistedSessions(session_dir);
@@ -436,7 +436,7 @@ TEST_CASE("TUI E2E: -r / --resume opens the interactive session picker") {
   std::vector<std::string> base_env = TuiEnv(config);
   base_env.push_back("PIKE_SESSION_DIR=" + session_dir);
 
-  const RunResult printed = RunPike({"--print", "picker target"}, base_env);
+  const RunResult printed = RunPike({"exec", "picker target"}, base_env);
   REQUIRE(printed.exit_code == 0);
 
   auto process = PtyProcess::Spawn({"-r"}, base_env);
@@ -539,7 +539,7 @@ TEST_CASE(
   CHECK(process->Write("mo"));
   CHECK(process->WaitFor("/model", 5000));
 
-  // Tab accepts the completion without submitting the command (pi parity).
+  // Tab accepts the completion without submitting the command.
   CHECK(process->Write("\t"));
   CHECK_FALSE(process->WaitFor("Select model", 300));
   // A following Enter submits the completed command.
@@ -686,7 +686,7 @@ TEST_CASE(
   WriteFile(config.Path() + "/keybindings.json",
             R"({"app.thinking.cycle": "shift+tab"})");
   WriteFile(config.Path() + "/config.json",
-            R"({"tui":{"fullscreen_exit_output": "resume-hint"}})");
+            R"({"tui":{"fullscreen_exit_output": "resume_hint"}})");
 
   std::vector<std::string> env = TuiEnv(config);
   env.push_back("PIKE_CLIPBOARD_OSC52=1");
@@ -807,10 +807,10 @@ TEST_CASE("TUI E2E: /resume Tab toggles all directories and Ctrl+D deletes") {
   TempDir dir_b{"/tmp/pike-tui-dirb-XXXXXX"};
 
   const RunResult r1 =
-      RunPike({"--print", "alpha-session-msg"}, TuiEnv(config, dir_a.Path()));
+      RunPike({"exec", "alpha-session-msg"}, TuiEnv(config, dir_a.Path()));
   REQUIRE(r1.exit_code == 0);
   const RunResult r2 =
-      RunPike({"--print", "beta-session-msg"}, TuiEnv(config, dir_b.Path()));
+      RunPike({"exec", "beta-session-msg"}, TuiEnv(config, dir_b.Path()));
   REQUIRE(r2.exit_code == 0);
 
   auto process =
@@ -851,7 +851,7 @@ TEST_CASE(
     "name": "custom-solar",
     "colors": {
       "accent": "#123456",
-      "mdLink": "#654321",
+      "md_link": "#654321",
       "text": "#abcdef"
     }
   })");
@@ -946,7 +946,7 @@ TEST_CASE(
   REQUIRE(!config.Path().empty());
   const std::string mcp_path = config.Path() + "/mcp.json";
   const std::string mcp_json =
-      std::string{R"({"mcpServers":{"slow":{"command":")"} +
+      std::string{R"({"mcp_servers":{"slow":{"command":")"} +
       PIKE_FAKE_MCP_SERVER_BIN +
       R"(","args":["slow-init"],"exposure":"direct"}}})";
   WriteFile(mcp_path, mcp_json);

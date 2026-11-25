@@ -791,7 +791,7 @@ TEST_CASE(
   CHECK(coordinator.Snapshot().status == SessionStatus::kIdle);
 
   // Cancellation wins over the in-flight provider failure, and that failure
-  // is preserved as the Aborted outcome's detail (ADR-0007).
+  // is preserved as the Aborted outcome's detail (ADR-0003).
   CHECK(result.error().code == pike::ErrorCode::kRateLimited);
   CHECK(result.error().message == "slow down");
   const ReadModelBase snapshot = coordinator.Snapshot();

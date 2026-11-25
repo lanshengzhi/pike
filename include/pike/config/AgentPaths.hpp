@@ -7,7 +7,7 @@
 
 namespace pike::config {
 
-// Canonical project-local config directory name (ADR-0014).
+// Canonical project-local config directory name (ADR-0001).
 inline constexpr std::string_view kProjectConfigDirName = ".pike";
 
 // Expands a leading `~` or `~/...` against `$HOME` (if set).
@@ -28,7 +28,7 @@ inline constexpr std::string_view kProjectConfigDirName = ".pike";
 [[nodiscard]] bool IsPathWithin(std::string_view root,
                                 std::string_view candidate);
 
-// ---- XDG Base Directory Resolution (ADR-0014) ----
+// ---- XDG Base Directory Resolution (ADR-0001) ----
 //
 //   config_dir : override -> $PIKE_CONFIG_DIR  -> $XDG_CONFIG_HOME/pike  ->
 //   ~/.config/pike data_dir   : override -> $PIKE_DATA_DIR    ->

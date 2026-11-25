@@ -247,7 +247,7 @@ void PopulateToolResultNode(
     const std::unordered_map<std::string, ToolCallSummary>& tool_calls,
     TreeNode& node) {
   node.kind = TreeNodeKind::kToolResult;
-  node.role_tag = "toolResult";
+  node.role_tag = "tool_result";
   if (const auto it = tool_calls.find(rec.tool_call_id);
       it != tool_calls.end()) {
     node.display_text =
@@ -277,7 +277,7 @@ void PopulateNodeFromRecord(
           PopulateToolResultNode(rec, tool_calls, node);
         } else if constexpr (std::is_same_v<T, pike::session::UserBashRecord>) {
           node.kind = TreeNodeKind::kBashExecution;
-          node.role_tag = "bashExecution";
+          node.role_tag = "bash_execution";
           node.display_text = SanitizeUntrustedOneLine(
               BoundedUtf8Prefix(rec.command, kMaxPreviewChars));
           node.raw_copy_text = rec.command;
@@ -594,11 +594,11 @@ struct TreeFilterDescriptor {
 constexpr TreeFilterDescriptor kTreeFilterDescriptors[] = {
     {.mode = TreeFilterMode::kDefault, .name = "default", .badge = "[default]"},
     {.mode = TreeFilterMode::kNoTools,
-     .name = "no-tools",
-     .badge = "[no-tools]"},
-    {.mode = TreeFilterMode::kUserOnly, .name = "user-only", .badge = "[user]"},
+     .name = "no_tools",
+     .badge = "[no_tools]"},
+    {.mode = TreeFilterMode::kUserOnly, .name = "user_only", .badge = "[user]"},
     {.mode = TreeFilterMode::kLabeledOnly,
-     .name = "labeled-only",
+     .name = "labeled_only",
      .badge = "[labeled]"},
     {.mode = TreeFilterMode::kAll, .name = "all", .badge = "[all]"},
 };
@@ -1371,8 +1371,8 @@ bool OverlayController::HandleTreeNavigationKey(
     }
     return true;
   }
-  if (keybindings.Matches(event, "tui.select.pageUp") ||
-      keybindings.Matches(event, "tui.editor.cursorLeft")) {
+  if (keybindings.Matches(event, "tui.select.page_up") ||
+      keybindings.Matches(event, "tui.editor.cursor_left")) {
     if (!tree_.visible_rows.empty()) {
       const std::size_t next = tree_.selected_index > kPageStep
                                    ? tree_.selected_index - kPageStep
@@ -1381,14 +1381,14 @@ bool OverlayController::HandleTreeNavigationKey(
     }
     return true;
   }
-  if (keybindings.Matches(event, "tui.select.pageDown") ||
-      keybindings.Matches(event, "tui.editor.cursorRight")) {
+  if (keybindings.Matches(event, "tui.select.page_down") ||
+      keybindings.Matches(event, "tui.editor.cursor_right")) {
     if (!tree_.visible_rows.empty()) {
       SelectVisibleTreeIndex(tree_.selected_index + kPageStep, host);
     }
     return true;
   }
-  if (keybindings.Matches(event, "app.tree.foldOrUp")) {
+  if (keybindings.Matches(event, "app.tree.fold_or_up")) {
     if (tree_.visible_rows.empty()) {
       return true;
     }
@@ -1410,7 +1410,7 @@ bool OverlayController::HandleTreeNavigationKey(
     }
     return true;
   }
-  if (keybindings.Matches(event, "app.tree.unfoldOrDown")) {
+  if (keybindings.Matches(event, "app.tree.unfold_or_down")) {
     if (tree_.visible_rows.empty()) {
       return true;
     }
@@ -1444,9 +1444,9 @@ bool OverlayController::HandleTreeFilterKey(
     std::string_view action;
     TreeFilterMode mode;
   } kToggleFilters[] = {
-      {"app.tree.filter.noTools", TreeFilterMode::kNoTools},
-      {"app.tree.filter.userOnly", TreeFilterMode::kUserOnly},
-      {"app.tree.filter.labeledOnly", TreeFilterMode::kLabeledOnly},
+      {"app.tree.filter.no_tools", TreeFilterMode::kNoTools},
+      {"app.tree.filter.user_only", TreeFilterMode::kUserOnly},
+      {"app.tree.filter.labeled_only", TreeFilterMode::kLabeledOnly},
       {"app.tree.filter.all", TreeFilterMode::kAll},
   };
   for (const auto& entry : kToggleFilters) {
@@ -1458,11 +1458,11 @@ bool OverlayController::HandleTreeFilterKey(
       return true;
     }
   }
-  if (keybindings.Matches(event, "app.tree.filter.cycleBackward")) {
+  if (keybindings.Matches(event, "app.tree.filter.cycle_backward")) {
     ApplyTreeFilterMode(CycleTreeFilterMode(tree_.filter_mode, -1), host);
     return true;
   }
-  if (keybindings.Matches(event, "app.tree.filter.cycleForward")) {
+  if (keybindings.Matches(event, "app.tree.filter.cycle_forward")) {
     ApplyTreeFilterMode(CycleTreeFilterMode(tree_.filter_mode, 1), host);
     return true;
   }
@@ -1472,7 +1472,7 @@ bool OverlayController::HandleTreeFilterKey(
 bool OverlayController::HandleTreeActionKey(
     const InputEvent& event, const KeybindingsManager& keybindings,
     const pike::session::ReadModelBase& base, OverlayHost& host) {
-  if (keybindings.Matches(event, "app.tree.toggleLabelTimestamp")) {
+  if (keybindings.Matches(event, "app.tree.toggle_label_timestamp")) {
     tree_.show_timestamps = !tree_.show_timestamps;
     host.OnRequestRender();
     return true;
@@ -1485,7 +1485,7 @@ bool OverlayController::HandleTreeActionKey(
     }
     return true;
   }
-  if (keybindings.Matches(event, "app.tree.editLabel")) {
+  if (keybindings.Matches(event, "app.tree.edit_label")) {
     if (!tree_.visible_rows.empty()) {
       const TreeNode& node =
           tree_.nodes[tree_.visible_rows[tree_.selected_index].node_index];
@@ -1550,7 +1550,7 @@ void OverlayController::HandleTreeBrowseKey(
       HandleTreeActionKey(event, keybindings, base, host)) {
     return;
   }
-  if (keybindings.Matches(event, "tui.editor.deleteCharBackward") ||
+  if (keybindings.Matches(event, "tui.editor.delete_char_backward") ||
       event.key == Key::kBackspace) {
     if (!tree_.search_query.empty()) {
       tree_.search_query.resize(
@@ -1634,7 +1634,7 @@ void OverlayController::HandleTreeSummaryInputKey(
     });
     return;
   }
-  if ((keybindings.Matches(event, "tui.editor.deleteCharBackward") ||
+  if ((keybindings.Matches(event, "tui.editor.delete_char_backward") ||
        event.key == Key::kBackspace) &&
       !tree_.summary_instructions.empty()) {
     tree_.summary_instructions.resize(PreviousCodepoint(

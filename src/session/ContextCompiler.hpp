@@ -14,7 +14,7 @@ namespace pike::session {
 
 class ConversationHistory;
 
-// Cache-monotonic stateless Context Compiler (ADR-0004, ADR-0014):
+// Cache-monotonic stateless Context Compiler (ADR-0002):
 // 1. Freezes `request.system` and initial `request.tools` from the branch's
 //    `SessionGenesisRecord` (falling back to caller inputs before commit).
 // 2. Appends `RuntimeContextDeltaRecord::added_tools` strictly at the end in

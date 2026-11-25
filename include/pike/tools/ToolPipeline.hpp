@@ -48,7 +48,7 @@ struct ToolNamespace {
 
 struct BashSessionEnv {
   std::string session_id{};
-  std::string session_file{};
+  std::string session_locator{};
   std::string model{};
   std::string reasoning_level{};
   std::string provider{};
@@ -67,6 +67,17 @@ struct ToolSelectionOptions {
   std::vector<std::string> exclude_tools{};
   std::optional<std::vector<std::string>> settings_default_tools{};
 };
+
+// Resolves a `config.json` `default_tools` entry list against the canonical
+// built-in `ToolSpec` table (expanding modifier-only lists like `["+mcp__x"]`
+// against all `kDirect` built-in tools).
+[[nodiscard]] std::vector<std::string> ResolveDefaultTools(
+    const std::vector<std::string>& entries);
+
+// Returns the concise system-prompt one-line summary for a built-in tool name
+// from the canonical `ToolSpec` table, or empty `string_view` if not built-in.
+[[nodiscard]] std::string_view BuiltinToolPromptSnippet(
+    std::string_view name) noexcept;
 
 struct ToolCallRequest {
   std::string id{};

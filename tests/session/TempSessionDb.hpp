@@ -7,10 +7,10 @@
 
 namespace pike::test {
 
-// RAII temporary directory holding one isolated JSONL v3 session directory per
-// test. `path()` returns a child directory that is not created eagerly so lazy
-// creation tests can verify no directory or `.jsonl` file exists before the
-// first committed record.
+// RAII temporary directory holding one isolated SQLite session store directory
+// per test. `path()` returns a child directory that is not created eagerly so
+// lazy creation tests can verify no directory or database file exists before
+// the first committed record.
 class TempSessionDb {
  public:
   TempSessionDb() {

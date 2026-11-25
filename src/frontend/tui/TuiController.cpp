@@ -74,13 +74,13 @@ std::string ResultMessage(const pike::Error& error) {
 }
 
 FullscreenExitOutput ParseExitOutput(std::string_view value) {
-  return value == "resume-hint" ? FullscreenExitOutput::kResumeHint
+  return value == "resume_hint" ? FullscreenExitOutput::kResumeHint
                                 : FullscreenExitOutput::kTranscript;
 }
 
 ScrollbarMode ParseScrollbarMode(std::string_view value) {
   if (value == "always") return ScrollbarMode::kAlways;
-  if (value == "never" || value == "hidden") return ScrollbarMode::kNever;
+  if (value == "hidden") return ScrollbarMode::kNever;
   return ScrollbarMode::kAuto;
 }
 
@@ -111,7 +111,7 @@ std::optional<pike::session::ProjectTrustAction> ParseProjectTrustAction(
   if (arg == "deny" || arg == "untrust" || arg == "no") {
     return pike::session::ProjectTrustAction::kUntrust;
   }
-  if (arg == "deny-session") {
+  if (arg == "deny_session") {
     return pike::session::ProjectTrustAction::kUntrustSessionOnly;
   }
   if (arg == "clear" || arg == "reset") {
@@ -880,7 +880,7 @@ void TuiController::HandleInputEvent(const InputEvent& event) {
 }
 
 bool TuiController::HandleHistoryNavigationKey(const InputEvent& event) {
-  if (keybindings_.Matches(event, "tui.editor.historyPrevious")) {
+  if (keybindings_.Matches(event, "tui.editor.history_previous")) {
     overlays_.CloseCompletion();
     if (const auto recalled =
             HistoryPrevious(history_, history_cursor_, editor_.text());
@@ -890,7 +890,7 @@ bool TuiController::HandleHistoryNavigationKey(const InputEvent& event) {
     Render();
     return true;
   }
-  if (keybindings_.Matches(event, "tui.editor.historyNext")) {
+  if (keybindings_.Matches(event, "tui.editor.history_next")) {
     overlays_.CloseCompletion();
     if (const auto recalled =
             HistoryNext(history_, history_cursor_, editor_.text());
@@ -916,11 +916,11 @@ bool TuiController::HandleAppShortcutKey(const InputEvent& event) {
     CycleThinkingLevel();
     return true;
   }
-  if (keybindings_.Matches(event, "app.model.cycleForward")) {
+  if (keybindings_.Matches(event, "app.model.cycle_forward")) {
     CycleModel(+1);
     return true;
   }
-  if (keybindings_.Matches(event, "app.model.cycleBackward")) {
+  if (keybindings_.Matches(event, "app.model.cycle_backward")) {
     CycleModel(-1);
     return true;
   }
@@ -957,7 +957,7 @@ bool TuiController::HandleAppShortcutKey(const InputEvent& event) {
     CopySelectionOrLastAssistant();
     return true;
   }
-  if (keybindings_.Matches(event, "app.message.followUp")) {
+  if (keybindings_.Matches(event, "app.message.follow_up")) {
     AdmitFollowUp();
     return true;
   }
@@ -965,7 +965,7 @@ bool TuiController::HandleAppShortcutKey(const InputEvent& event) {
     DequeuePromptsToEditor();
     return true;
   }
-  if (keybindings_.Matches(event, "app.clipboard.pasteImage")) {
+  if (keybindings_.Matches(event, "app.clipboard.paste_image")) {
     StartClipboardPaste();
     return true;
   }
@@ -1006,7 +1006,7 @@ void TuiController::HandleEditorKey(const InputEvent& event) {
     SubmitEditor();
     return;
   }
-  if (keybindings_.Matches(event, "tui.input.newLine")) {
+  if (keybindings_.Matches(event, "tui.input.new_line")) {
     editor_.InsertNewline();
     AfterEditorEdit();
     return;
@@ -1016,7 +1016,7 @@ void TuiController::HandleEditorKey(const InputEvent& event) {
     Render();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.deleteCharBackward")) {
+  if (keybindings_.Matches(event, "tui.editor.delete_char_backward")) {
     if (editor_.empty() && !pending_images_.empty()) {
       PopPendingImage();
       status_message_ = pending_images_.empty()
@@ -1031,57 +1031,57 @@ void TuiController::HandleEditorKey(const InputEvent& event) {
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.deleteCharForward")) {
+  if (keybindings_.Matches(event, "tui.editor.delete_char_forward")) {
     editor_.DeleteAtCursor();
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.cursorLeft")) {
+  if (keybindings_.Matches(event, "tui.editor.cursor_left")) {
     editor_.MoveLeft();
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.cursorRight")) {
+  if (keybindings_.Matches(event, "tui.editor.cursor_right")) {
     editor_.MoveRight();
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.cursorWordLeft")) {
+  if (keybindings_.Matches(event, "tui.editor.cursor_word_left")) {
     editor_.MoveWordLeft();
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.cursorWordRight")) {
+  if (keybindings_.Matches(event, "tui.editor.cursor_word_right")) {
     editor_.MoveWordRight();
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.cursorLineStart")) {
+  if (keybindings_.Matches(event, "tui.editor.cursor_line_start")) {
     editor_.MoveHome();
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.cursorLineEnd")) {
+  if (keybindings_.Matches(event, "tui.editor.cursor_line_end")) {
     editor_.MoveEnd();
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.deleteToLineStart")) {
+  if (keybindings_.Matches(event, "tui.editor.delete_to_line_start")) {
     editor_.EraseToLineStart();
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.deleteToLineEnd")) {
+  if (keybindings_.Matches(event, "tui.editor.delete_to_line_end")) {
     editor_.EraseToLineEnd();
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.deleteWordBackward")) {
+  if (keybindings_.Matches(event, "tui.editor.delete_word_backward")) {
     editor_.ErasePreviousWord();
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.deleteWordForward")) {
+  if (keybindings_.Matches(event, "tui.editor.delete_word_forward")) {
     editor_.EraseNextWord();
     AfterEditorEdit();
     return;
@@ -1091,7 +1091,7 @@ void TuiController::HandleEditorKey(const InputEvent& event) {
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.yankPop")) {
+  if (keybindings_.Matches(event, "tui.editor.yank_pop")) {
     editor_.YankPop();
     AfterEditorEdit();
     return;
@@ -1101,31 +1101,31 @@ void TuiController::HandleEditorKey(const InputEvent& event) {
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.jumpForward")) {
+  if (keybindings_.Matches(event, "tui.editor.jump_forward")) {
     overlays_.CloseCompletion();
     jump_mode_ = JumpMode::kForward;
     Render();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.jumpBackward")) {
+  if (keybindings_.Matches(event, "tui.editor.jump_backward")) {
     overlays_.CloseCompletion();
     jump_mode_ = JumpMode::kBackward;
     Render();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.pageUp")) {
+  if (keybindings_.Matches(event, "tui.editor.page_up")) {
     editor_.MovePageUp(editor_wrap_width_,
                        EditorVisibleLineCap(renderer_.rows()));
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.pageDown")) {
+  if (keybindings_.Matches(event, "tui.editor.page_down")) {
     editor_.MovePageDown(editor_wrap_width_,
                          EditorVisibleLineCap(renderer_.rows()));
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.cursorUp")) {
+  if (keybindings_.Matches(event, "tui.editor.cursor_up")) {
     if (editor_.AtFirstVisualLine(editor_wrap_width_)) {
       if (const auto recalled =
               HistoryPrevious(history_, history_cursor_, editor_.text());
@@ -1139,7 +1139,7 @@ void TuiController::HandleEditorKey(const InputEvent& event) {
     AfterEditorEdit();
     return;
   }
-  if (keybindings_.Matches(event, "tui.editor.cursorDown")) {
+  if (keybindings_.Matches(event, "tui.editor.cursor_down")) {
     if (editor_.AtLastVisualLine(editor_wrap_width_)) {
       if (const auto recalled =
               HistoryNext(history_, history_cursor_, editor_.text());
@@ -1722,7 +1722,7 @@ void TuiController::OnMcpSubcommand(const std::string& argument) {
 void TuiController::OnSessionSelected(const std::string& value) {
   if (value == "@new") {
     StartNewSession();
-  } else if (value != base_.session_file && value != base_.session_id) {
+  } else if (value != base_.session_locator && value != base_.session_id) {
     SwitchSession(value);
   } else {
     status_message_ = "session unchanged";
@@ -1821,7 +1821,7 @@ void TuiController::OnRenameSession(const std::string& path,
     return;
   }
   Result<void> res = Ok();
-  if (SameSessionFile(path, base_.session_file)) {
+  if (SameSessionFile(path, base_.session_locator)) {
     res = channel_.Submit(pike::session::SessionCommand{
         pike::session::SetSessionName{.name = trimmed}});
     if (res.has_value()) {
@@ -1841,7 +1841,7 @@ void TuiController::OnRenameSession(const std::string& path,
 
 void TuiController::OnDeleteSession(const std::string& path,
                                     bool /*all_dirs*/) {
-  if (path.empty() || SameSessionFile(path, base_.session_file)) {
+  if (path.empty() || SameSessionFile(path, base_.session_locator)) {
     status_message_ = "cannot delete active session";
     Render();
     return;

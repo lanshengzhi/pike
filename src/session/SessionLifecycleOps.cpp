@@ -201,7 +201,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .reason = std::move(reason),
       .session_id = std::string{history.session_id()},
       .session_timestamp = history.header().timestamp,
-      .session_file = std::string{history.session_file()},
+      .session_locator = std::string{history.session_locator()},
       .session_dir = (owned != nullptr && owned->store != nullptr)
                          ? std::string{owned->store->session_dir()}
                          : std::string{},
@@ -310,9 +310,9 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
     }
   }
 
-  const std::string previous_locator{history.session_file().empty()
+  const std::string previous_locator{history.session_locator().empty()
                                          ? history.session_id()
-                                         : history.session_file()};
+                                         : history.session_locator()};
   std::vector<std::pair<std::string, ConversationRecord>> branch_entries;
   if (!target_leaf_id.empty()) {
     for (const HistoryEntry* entry : history.BranchLineage(target_leaf_id)) {
@@ -355,9 +355,9 @@ Result<void> SessionCoordinator::Impl::SubmitForkSession(
 
 Result<void> SessionCoordinator::Impl::SubmitCloneSession(
     const CloneSession& /*command*/) {
-  const std::string previous_locator{history.session_file().empty()
+  const std::string previous_locator{history.session_locator().empty()
                                          ? history.session_id()
-                                         : history.session_file()};
+                                         : history.session_locator()};
   const std::string previous_cursor{history.active_cursor()};
 
   if (owned != nullptr && owned->store != nullptr &&

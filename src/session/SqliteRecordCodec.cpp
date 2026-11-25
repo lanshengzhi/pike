@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <filesystem>
@@ -21,176 +22,17 @@
 #include <variant>
 #include <vector>
 
+template <>
+struct glz::meta<pike::ai::ContentBlock> {
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr std::string_view tag = "type";
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr auto ids = std::array<std::string_view, 2>{"text", "image"};
+};
+
 namespace pike::session {
 
-// ---- Declarative glaze Wire Structs for ConversationRecord & JSONL v1 -------
-// Named namespace so glaze template reflection has external linkage under
-// Clang.
 namespace session_store_wire {
-
-struct ToolSchemaWire {
-  std::string name{};
-  std::string description{};
-  std::string parameters_json{};
-};
-
-struct ContentBlockWire {
-  std::string type{};
-  std::optional<std::string> text{};
-  std::optional<std::string> signature{};
-  std::optional<std::string> mime_type{};
-  std::optional<std::string> data{};
-};
-
-struct ToolCallWire {
-  std::string id{};
-  std::string name{};
-  std::string arguments{};
-  std::optional<std::string> thought_signature{};
-  std::optional<std::string> tool_namespace{};
-};
-
-struct UsageCostWire {
-  double input{0.0};
-  double output{0.0};
-  double cache_read{0.0};
-  double cache_write{0.0};
-  double total{0.0};
-  bool total_from_provider{false};
-};
-
-struct TokenUsageWire {
-  std::int64_t input{0};
-  std::int64_t output{0};
-  std::optional<std::int64_t> reasoning{};
-  std::int64_t cache_read{0};
-  std::int64_t cache_write{0};
-  std::optional<std::int64_t> cache_write_1h{};
-  std::int64_t total_tokens{0};
-  std::optional<UsageCostWire> cost{};
-};
-
-struct SessionGenesisWire {
-  std::string frozen_system_prompt{};
-  std::vector<ToolSchemaWire> frozen_tools{};
-  std::int64_t timestamp_ms{0};
-};
-
-struct RuntimeContextDeltaWire {
-  std::string kind{};
-  std::string content{};
-  std::vector<ToolSchemaWire> added_tools{};
-  std::int64_t timestamp_ms{0};
-};
-
-struct UserPromptWire {
-  std::string text{};
-  std::vector<ContentBlockWire> content_blocks{};
-  std::int64_t timestamp_ms{0};
-};
-
-struct AssistantTurnWire {
-  std::string text{};
-  std::string text_signature{};
-  std::string reasoning{};
-  std::string reasoning_signature{};
-  std::vector<ToolCallWire> tool_calls{};
-  std::string provider{};
-  std::string model{};
-  std::string thinking_level{};
-  std::optional<TokenUsageWire> usage{};
-  std::string stop_reason{"stop"};
-  std::string error_message{};
-  std::int64_t timestamp_ms{0};
-};
-
-struct ToolExecutionWire {
-  std::string tool_call_id{};
-  std::string tool_name{};
-  std::string arguments_json{};
-  bool success{true};
-  std::string content{};
-  std::vector<ContentBlockWire> content_blocks{};
-  std::string error_code{};
-  std::string error_message{};
-  std::string details_json{};
-  std::string spilled_output_path{};
-  std::size_t raw_byte_size{0};
-  std::int64_t timestamp_ms{0};
-};
-
-struct UserBashWire {
-  std::string command{};
-  std::string output{};
-  std::int32_t exit_code{0};
-  bool success{true};
-  bool cancelled{false};
-  bool truncated{false};
-  std::string full_output_path{};
-  bool exclude_from_context{false};
-  std::int64_t timestamp_ms{0};
-};
-
-struct ModelChangeWire {
-  std::string provider{};
-  std::string model_id{};
-};
-
-struct ThinkingLevelChangeWire {
-  std::string thinking_level{};
-};
-
-struct UsageRecordWire {
-  std::string kind{};
-  std::string provider{};
-  std::string model{};
-  TokenUsageWire usage{};
-  std::string note{};
-};
-
-struct BranchSummaryWire {
-  std::string summary{};
-  std::string source_branch_id{};
-  std::string source_record_id{};
-  std::string details_json{};
-  std::optional<TokenUsageWire> usage{};
-  bool from_hook{false};
-};
-
-struct CompactionBoundaryWire {
-  std::string summary{};
-  std::size_t compacted_record_count{0};
-  std::string first_kept_record_id{};
-  std::size_t kept_record_count{0};
-  std::int64_t tokens_before{0};
-  std::optional<TokenUsageWire> usage{};
-  std::string details_json{};
-  bool from_hook{false};
-};
-
-struct LabelWire {
-  std::string target_id{};
-  std::optional<std::string> label{};
-};
-
-struct SessionInfoWire {
-  std::optional<std::string> name{};
-};
-
-struct CheckpointWire {
-  std::string git_tree_sha{};
-  std::string label{};
-  std::int64_t timestamp_ms{0};
-};
-
-struct SubagentExecutionWire {
-  std::string child_session_id{};
-  std::string agent_role{};
-  std::string task_summary{};
-  std::string result_summary{};
-  bool success{true};
-  std::int64_t timestamp_ms{0};
-};
 
 struct JsonlHeaderWire {
   std::string type{"pike_session_v1"};
@@ -230,125 +72,6 @@ std::string ExtractSessionIdOnly(std::string_view id_or_locator) {
   return std::string{id_or_locator};
 }
 
-std::vector<ToolSchemaWire> ToWireTools(
-    const std::vector<pike::ai::ToolSchema>& tools) {
-  std::vector<ToolSchemaWire> out;
-  out.reserve(tools.size());
-  for (const auto& t : tools) {
-    out.push_back({.name = t.name,
-                   .description = t.description,
-                   .parameters_json = t.parameters_json});
-  }
-  return out;
-}
-
-std::vector<pike::ai::ToolSchema> FromWireTools(
-    const std::vector<ToolSchemaWire>& tools) {
-  std::vector<pike::ai::ToolSchema> out;
-  out.reserve(tools.size());
-  for (const auto& t : tools) {
-    out.push_back({.name = t.name,
-                   .description = t.description,
-                   .parameters_json = t.parameters_json});
-  }
-  return out;
-}
-
-std::vector<ContentBlockWire> ToWireContentBlocks(
-    const std::vector<pike::ai::ContentBlock>& blocks) {
-  std::vector<ContentBlockWire> out;
-  out.reserve(blocks.size());
-  for (const auto& b : blocks) {
-    std::visit(
-        [&out](const auto& item) {
-          using T = std::decay_t<decltype(item)>;
-          if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
-            ContentBlockWire w{.type = "text", .text = item.text};
-            if (!item.signature.empty()) {
-              w.signature = item.signature;
-            }
-            out.push_back(std::move(w));
-          } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
-            out.push_back(ContentBlockWire{
-                .type = "image",
-                .mime_type = item.mime_type,
-                .data = item.data,
-            });
-          } else {
-            static_assert(kAlwaysFalse<T>, "unhandled content block");
-          }
-        },
-        b);
-  }
-  return out;
-}
-
-std::vector<pike::ai::ContentBlock> FromWireContentBlocks(
-    const std::vector<ContentBlockWire>& blocks) {
-  std::vector<pike::ai::ContentBlock> out;
-  out.reserve(blocks.size());
-  for (const auto& w : blocks) {
-    if (w.type == "image") {
-      out.push_back(pike::ai::ImageBlock{
-          .data = w.data.value_or(""),
-          .mime_type = w.mime_type.value_or("image/png"),
-      });
-    } else {
-      out.push_back(pike::ai::TextBlock{
-          .text = w.text.value_or(""),
-          .signature = w.signature.value_or(""),
-      });
-    }
-  }
-  return out;
-}
-
-TokenUsageWire ToWireUsage(const pike::ai::TokenUsage& u) {
-  TokenUsageWire w{
-      .input = u.input,
-      .output = u.output,
-      .reasoning = u.reasoning,
-      .cache_read = u.cache_read,
-      .cache_write = u.cache_write,
-      .cache_write_1h = u.cache_write_1h,
-      .total_tokens = u.total_tokens,
-  };
-  if (u.cost.has_value()) {
-    w.cost = UsageCostWire{
-        .input = u.cost->input,
-        .output = u.cost->output,
-        .cache_read = u.cost->cache_read,
-        .cache_write = u.cost->cache_write,
-        .total = u.cost->total,
-        .total_from_provider = u.cost->total_from_provider,
-    };
-  }
-  return w;
-}
-
-pike::ai::TokenUsage FromWireUsage(const TokenUsageWire& w) {
-  pike::ai::TokenUsage u{
-      .input = w.input,
-      .output = w.output,
-      .cache_read = w.cache_read,
-      .cache_write = w.cache_write,
-      .cache_write_1h = w.cache_write_1h,
-      .reasoning = w.reasoning,
-      .total_tokens = w.total_tokens,
-  };
-  if (w.cost.has_value()) {
-    u.cost = pike::ai::TokenCost{
-        .input = w.cost->input,
-        .output = w.cost->output,
-        .cache_read = w.cost->cache_read,
-        .cache_write = w.cost->cache_write,
-        .total = w.cost->total,
-        .total_from_provider = w.cost->total_from_provider,
-    };
-  }
-  return u;
-}
-
 template <typename W>
 std::string WriteWireJson(const W& wire) {
   std::string out;
@@ -356,343 +79,69 @@ std::string WriteWireJson(const W& wire) {
   return out;
 }
 
-template <typename W>
-Result<W> ParseWire(std::string_view json) {
-  W w{};
-  if (const auto ec = glz::read<kReadOpts>(w, json); ec) {
+template <typename Alt>
+Result<ConversationRecord> ParseRecordAlt(std::string_view json) {
+  Alt val{};
+  if (const auto ec = glz::read<kReadOpts>(val, json); ec) {
     return Fail(ErrorCode::kParseError, "Malformed session record JSON: " +
                                             glz::format_error(ec, json));
   }
-  return w;
+  return ConversationRecord{std::move(val)};
+}
+
+template <std::size_t... Is>
+std::string EncodeRecordByIndex(const ConversationRecord& record,
+                                std::index_sequence<Is...>) {
+  std::string out = "{}";
+  const std::size_t idx = record.index();
+  ((idx == Is ? (out = WriteWireJson(*std::get_if<Is>(&record)), 0) : 0), ...);
+  return out;
+}
+
+template <std::size_t... Is>
+Result<ConversationRecord> DecodeRecordByKind(std::string_view kind,
+                                              std::string_view json,
+                                              std::index_sequence<Is...>) {
+  std::optional<Result<ConversationRecord>> matched;
+  ((!matched.has_value() &&
+            kind == std::variant_alternative_t<Is, ConversationRecord>::kKind
+        ? (matched.emplace(
+               ParseRecordAlt<
+                   std::variant_alternative_t<Is, ConversationRecord>>(json)),
+           0)
+        : 0),
+   ...);
+  if (matched.has_value()) {
+    return std::move(*matched);
+  }
+  return Fail(ErrorCode::kParseError,
+              "Unknown session record kind '" + std::string{kind} + "'");
 }
 
 }  // namespace
 
+std::string SerializeConversationRecordJson(const ConversationRecord& record) {
+  return EncodeRecordByIndex(
+      record,
+      std::make_index_sequence<std::variant_size_v<ConversationRecord>>{});
+}
+
+Result<ConversationRecord> ParseConversationRecordJson(std::string_view kind,
+                                                       std::string_view json) {
+  return DecodeRecordByKind(
+      kind, json,
+      std::make_index_sequence<std::variant_size_v<ConversationRecord>>{});
+}
+
 namespace detail {
 
 std::string EncodeRecordPayloadJson(const ConversationRecord& record) {
-  return std::visit(
-      [](const auto& rec) -> std::string {
-        using T = std::decay_t<decltype(rec)>;
-        if constexpr (std::is_same_v<T, SessionGenesisRecord>) {
-          return WriteWireJson(SessionGenesisWire{
-              .frozen_system_prompt = rec.frozen_system_prompt,
-              .frozen_tools = ToWireTools(rec.frozen_tools),
-              .timestamp_ms = rec.timestamp_ms,
-          });
-        } else if constexpr (std::is_same_v<T, RuntimeContextDeltaRecord>) {
-          return WriteWireJson(RuntimeContextDeltaWire{
-              .kind = rec.kind,
-              .content = rec.content,
-              .added_tools = ToWireTools(rec.added_tools),
-              .timestamp_ms = rec.timestamp_ms,
-          });
-        } else if constexpr (std::is_same_v<T, UserPromptRecord>) {
-          return WriteWireJson(UserPromptWire{
-              .text = rec.text,
-              .content_blocks = ToWireContentBlocks(rec.content_blocks),
-              .timestamp_ms = rec.timestamp_ms,
-          });
-        } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
-          AssistantTurnWire w{
-              .text = rec.text,
-              .text_signature = rec.text_signature,
-              .reasoning = rec.reasoning,
-              .reasoning_signature = rec.reasoning_signature,
-              .provider = rec.provider,
-              .model = rec.model,
-              .thinking_level = rec.thinking_level,
-              .stop_reason = rec.stop_reason,
-              .error_message = rec.error_message,
-              .timestamp_ms = rec.timestamp_ms,
-          };
-          if (rec.usage.has_value()) {
-            w.usage = ToWireUsage(*rec.usage);
-          }
-          w.tool_calls.reserve(rec.tool_calls.size());
-          for (const auto& tc : rec.tool_calls) {
-            ToolCallWire tcw{
-                .id = tc.id, .name = tc.name, .arguments = tc.arguments};
-            if (!tc.thought_signature.empty()) {
-              tcw.thought_signature = tc.thought_signature;
-            }
-            if (!tc.tool_namespace.empty()) {
-              tcw.tool_namespace = tc.tool_namespace;
-            }
-            w.tool_calls.push_back(std::move(tcw));
-          }
-          return WriteWireJson(w);
-        } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
-          return WriteWireJson(ToolExecutionWire{
-              .tool_call_id = rec.tool_call_id,
-              .tool_name = rec.tool_name,
-              .arguments_json = rec.arguments_json,
-              .success = rec.success,
-              .content = rec.content,
-              .content_blocks = ToWireContentBlocks(rec.content_blocks),
-              .error_code = rec.error_code,
-              .error_message = rec.error_message,
-              .details_json = rec.details_json,
-              .spilled_output_path = rec.spilled_output_path,
-              .raw_byte_size = rec.raw_byte_size,
-              .timestamp_ms = rec.timestamp_ms,
-          });
-        } else if constexpr (std::is_same_v<T, UserBashRecord>) {
-          return WriteWireJson(UserBashWire{
-              .command = rec.command,
-              .output = rec.output,
-              .exit_code = rec.exit_code,
-              .success = rec.success,
-              .cancelled = rec.cancelled,
-              .truncated = rec.truncated,
-              .full_output_path = rec.full_output_path,
-              .exclude_from_context = rec.exclude_from_context,
-              .timestamp_ms = rec.timestamp_ms,
-          });
-        } else if constexpr (std::is_same_v<T, ModelChangeRecord>) {
-          return WriteWireJson(ModelChangeWire{
-              .provider = rec.provider,
-              .model_id = rec.model_id,
-          });
-        } else if constexpr (std::is_same_v<T, ThinkingLevelChangeRecord>) {
-          return WriteWireJson(ThinkingLevelChangeWire{
-              .thinking_level = rec.thinking_level,
-          });
-        } else if constexpr (std::is_same_v<T, UsageRecord>) {
-          return WriteWireJson(UsageRecordWire{
-              .kind = rec.kind,
-              .provider = rec.provider,
-              .model = rec.model,
-              .usage = ToWireUsage(rec.usage),
-              .note = rec.note,
-          });
-        } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
-          BranchSummaryWire w{
-              .summary = rec.summary,
-              .source_branch_id = rec.source_branch_id,
-              .source_record_id = rec.source_record_id,
-              .details_json = rec.details_json,
-              .from_hook = rec.from_hook,
-          };
-          if (rec.usage.has_value()) {
-            w.usage = ToWireUsage(*rec.usage);
-          }
-          return WriteWireJson(w);
-        } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
-          CompactionBoundaryWire w{
-              .summary = rec.summary,
-              .compacted_record_count = rec.compacted_record_count,
-              .first_kept_record_id = rec.first_kept_record_id,
-              .kept_record_count = rec.kept_record_count,
-              .tokens_before = rec.tokens_before,
-              .details_json = rec.details_json,
-              .from_hook = rec.from_hook,
-          };
-          if (rec.usage.has_value()) {
-            w.usage = ToWireUsage(*rec.usage);
-          }
-          return WriteWireJson(w);
-        } else if constexpr (std::is_same_v<T, LabelRecord>) {
-          return WriteWireJson(LabelWire{
-              .target_id = rec.target_id,
-              .label = rec.label,
-          });
-        } else if constexpr (std::is_same_v<T, SessionInfoRecord>) {
-          return WriteWireJson(SessionInfoWire{.name = rec.name});
-        } else if constexpr (std::is_same_v<T, CheckpointRecord>) {
-          return WriteWireJson(CheckpointWire{
-              .git_tree_sha = rec.git_tree_sha,
-              .label = rec.label,
-              .timestamp_ms = rec.timestamp_ms,
-          });
-        } else if constexpr (std::is_same_v<T, SubagentExecutionRecord>) {
-          return WriteWireJson(SubagentExecutionWire{
-              .child_session_id = rec.child_session_id,
-              .agent_role = rec.agent_role,
-              .task_summary = rec.task_summary,
-              .result_summary = rec.result_summary,
-              .success = rec.success,
-              .timestamp_ms = rec.timestamp_ms,
-          });
-        } else {
-          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
-        }
-      },
-      record);
+  return SerializeConversationRecordJson(record);
 }
 
 Result<ConversationRecord> DecodeRecordPayloadJson(std::string_view kind,
                                                    std::string_view json) {
-  if (kind == "session_genesis") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<SessionGenesisWire>(json));
-    return ConversationRecord{SessionGenesisRecord{
-        .frozen_system_prompt = std::move(w.frozen_system_prompt),
-        .frozen_tools = FromWireTools(w.frozen_tools),
-        .timestamp_ms = w.timestamp_ms,
-    }};
-  }
-  if (kind == "runtime_context_delta") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<RuntimeContextDeltaWire>(json));
-    return ConversationRecord{RuntimeContextDeltaRecord{
-        .kind = std::move(w.kind),
-        .content = std::move(w.content),
-        .added_tools = FromWireTools(w.added_tools),
-        .timestamp_ms = w.timestamp_ms,
-    }};
-  }
-  if (kind == "user") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<UserPromptWire>(json));
-    return ConversationRecord{UserPromptRecord{
-        .text = std::move(w.text),
-        .content_blocks = FromWireContentBlocks(w.content_blocks),
-        .timestamp_ms = w.timestamp_ms,
-    }};
-  }
-  if (kind == "assistant") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<AssistantTurnWire>(json));
-    AssistantTurnRecord rec{
-        .text = std::move(w.text),
-        .text_signature = std::move(w.text_signature),
-        .reasoning = std::move(w.reasoning),
-        .reasoning_signature = std::move(w.reasoning_signature),
-        .provider = std::move(w.provider),
-        .model = std::move(w.model),
-        .thinking_level = std::move(w.thinking_level),
-        .stop_reason = std::move(w.stop_reason),
-        .error_message = std::move(w.error_message),
-        .timestamp_ms = w.timestamp_ms,
-    };
-    if (w.usage.has_value()) {
-      rec.usage = FromWireUsage(*w.usage);
-    }
-    rec.tool_calls.reserve(w.tool_calls.size());
-    for (auto& tcw : w.tool_calls) {
-      rec.tool_calls.push_back(ToolCallRecord{
-          .id = std::move(tcw.id),
-          .name = std::move(tcw.name),
-          .arguments = std::move(tcw.arguments),
-          .thought_signature = tcw.thought_signature.value_or(""),
-          .tool_namespace = tcw.tool_namespace.value_or(""),
-      });
-    }
-    return ConversationRecord{std::move(rec)};
-  }
-  if (kind == "tool_result" || kind == "toolResult") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<ToolExecutionWire>(json));
-    return ConversationRecord{ToolExecutionRecord{
-        .tool_call_id = std::move(w.tool_call_id),
-        .tool_name = std::move(w.tool_name),
-        .arguments_json = std::move(w.arguments_json),
-        .success = w.success,
-        .content = std::move(w.content),
-        .content_blocks = FromWireContentBlocks(w.content_blocks),
-        .error_code = std::move(w.error_code),
-        .error_message = std::move(w.error_message),
-        .details_json = std::move(w.details_json),
-        .spilled_output_path = std::move(w.spilled_output_path),
-        .raw_byte_size = w.raw_byte_size,
-        .timestamp_ms = w.timestamp_ms,
-    }};
-  }
-  if (kind == "bash_execution" || kind == "bashExecution") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<UserBashWire>(json));
-    return ConversationRecord{UserBashRecord{
-        .command = std::move(w.command),
-        .output = std::move(w.output),
-        .exit_code = w.exit_code,
-        .success = w.success,
-        .cancelled = w.cancelled,
-        .truncated = w.truncated,
-        .full_output_path = std::move(w.full_output_path),
-        .exclude_from_context = w.exclude_from_context,
-        .timestamp_ms = w.timestamp_ms,
-    }};
-  }
-  if (kind == "model_change") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<ModelChangeWire>(json));
-    return ConversationRecord{ModelChangeRecord{
-        .provider = std::move(w.provider),
-        .model_id = std::move(w.model_id),
-    }};
-  }
-  if (kind == "thinking_level_change") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<ThinkingLevelChangeWire>(json));
-    return ConversationRecord{ThinkingLevelChangeRecord{
-        .thinking_level = std::move(w.thinking_level),
-    }};
-  }
-  if (kind == "usage") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<UsageRecordWire>(json));
-    return ConversationRecord{UsageRecord{
-        .kind = std::move(w.kind),
-        .provider = std::move(w.provider),
-        .model = std::move(w.model),
-        .usage = FromWireUsage(w.usage),
-        .note = std::move(w.note),
-    }};
-  }
-  if (kind == "branch_summary") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<BranchSummaryWire>(json));
-    BranchSummaryRecord rec{
-        .summary = std::move(w.summary),
-        .source_branch_id = std::move(w.source_branch_id),
-        .source_record_id = std::move(w.source_record_id),
-        .details_json = std::move(w.details_json),
-        .from_hook = w.from_hook,
-    };
-    if (w.usage.has_value()) {
-      rec.usage = FromWireUsage(*w.usage);
-    }
-    return ConversationRecord{std::move(rec)};
-  }
-  if (kind == "compaction") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<CompactionBoundaryWire>(json));
-    CompactionBoundaryRecord rec{
-        .summary = std::move(w.summary),
-        .compacted_record_count = w.compacted_record_count,
-        .first_kept_record_id = std::move(w.first_kept_record_id),
-        .kept_record_count = w.kept_record_count,
-        .tokens_before = w.tokens_before,
-        .details_json = std::move(w.details_json),
-        .from_hook = w.from_hook,
-    };
-    if (w.usage.has_value()) {
-      rec.usage = FromWireUsage(*w.usage);
-    }
-    return ConversationRecord{std::move(rec)};
-  }
-  if (kind == "label") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<LabelWire>(json));
-    return ConversationRecord{LabelRecord{
-        .target_id = std::move(w.target_id),
-        .label = std::move(w.label),
-    }};
-  }
-  if (kind == "session_info") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<SessionInfoWire>(json));
-    return ConversationRecord{SessionInfoRecord{.name = std::move(w.name)}};
-  }
-  if (kind == "checkpoint") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<CheckpointWire>(json));
-    return ConversationRecord{CheckpointRecord{
-        .git_tree_sha = std::move(w.git_tree_sha),
-        .label = std::move(w.label),
-        .timestamp_ms = w.timestamp_ms,
-    }};
-  }
-  if (kind == "subagent_execution") {
-    PIKE_ASSIGN_OR_RETURN(auto w, ParseWire<SubagentExecutionWire>(json));
-    return ConversationRecord{SubagentExecutionRecord{
-        .child_session_id = std::move(w.child_session_id),
-        .agent_role = std::move(w.agent_role),
-        .task_summary = std::move(w.task_summary),
-        .result_summary = std::move(w.result_summary),
-        .success = w.success,
-        .timestamp_ms = w.timestamp_ms,
-    }};
-  }
-  return Fail(ErrorCode::kParseError,
-              "Unknown session record kind '" + std::string{kind} + "'");
+  return ParseConversationRecordJson(kind, json);
 }
 
 RecordMetrics ExtractRecordMetrics(const ConversationRecord& record) {
@@ -765,7 +214,7 @@ bool IsCountedMessageKind(std::string_view kind) noexcept {
 
 Result<std::string> ExtractFirstUserMessageTitle(
     std::string_view payload_json) {
-  UserPromptWire uw{};
+  UserPromptRecord uw{};
   if (const auto ec = glz::read<kReadOpts>(uw, payload_json); ec) {
     return Fail(ErrorCode::kParseError, "Invalid user prompt JSON");
   }

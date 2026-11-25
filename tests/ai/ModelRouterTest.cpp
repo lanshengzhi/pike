@@ -23,11 +23,11 @@ using pike::ai::InferenceRequest;
 using pike::ai::MessageRole;
 using pike::ai::ModelMessage;
 using pike::ai::ModelRouter;
+using pike::ai::ProviderProtocol;
 using pike::ai::ProviderRouteConfig;
 using pike::ai::StreamEvent;
 using pike::ai::TextDelta;
 using pike::ai::ThinkingLevel;
-using pike::ai::WireProtocol;
 
 class ScopedEnv {
  public:
@@ -123,22 +123,22 @@ TEST_CASE(
 
   ModelRouter::Config cfg;
   cfg.providers["anthropic"] = ProviderRouteConfig{
-      .protocol = WireProtocol::kAnthropicMessages,
+      .protocol = ProviderProtocol::kAnthropicMessages,
       .base_url = server.BaseUrl(),
       .api_key_env = "ANTHROPIC_API_KEY",
   };
   cfg.providers["openai"] = ProviderRouteConfig{
-      .protocol = WireProtocol::kOpenAiResponses,
+      .protocol = ProviderProtocol::kOpenAiResponses,
       .base_url = server.BaseUrl(),
       .api_key_env = "OPENAI_API_KEY",
   };
   cfg.providers["gemini"] = ProviderRouteConfig{
-      .protocol = WireProtocol::kGeminiGenerateContent,
+      .protocol = ProviderProtocol::kGeminiGenerateContent,
       .base_url = server.BaseUrl(),
       .api_key_env = "GEMINI_API_KEY",
   };
   cfg.providers["vllm"] = ProviderRouteConfig{
-      .protocol = WireProtocol::kOpenAiChatCompletions,
+      .protocol = ProviderProtocol::kOpenAiChatCompletions,
       .base_url = server.BaseUrl() + "/v1",
   };
   ModelRouter router{*http, std::move(cfg)};

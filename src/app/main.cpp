@@ -45,7 +45,7 @@ int DispatchExec(pike::cli::CliPlan& plan, bool stdin_tty) {
     }
     if (plan.has_session_selection_flag) {
       std::fprintf(stderr,
-                   "Error: session flag requires --print or a prompt in "
+                   "Error: session flag requires 'pike exec' or a prompt in "
                    "non-interactive mode\n");
       return 2;
     }

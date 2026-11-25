@@ -16,9 +16,9 @@ struct ImageDimensions {
   std::uint32_t height{0};
 };
 
-// Detects supported image MIME types from leading magic bytes, matching pi's
-// utils/mime.ts (image/jpeg, image/png [non-APNG], image/gif, image/webp,
-// image/bmp). Returns std::nullopt for non-images or unsupported formats.
+// Detects supported image MIME types from leading magic bytes (image/jpeg,
+// image/png [non-APNG], image/gif, image/webp, image/bmp). Returns
+// std::nullopt for non-images or unsupported formats.
 [[nodiscard]] std::optional<std::string> DetectSupportedImageMimeType(
     std::span<const std::uint8_t> bytes);
 

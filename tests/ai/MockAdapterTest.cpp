@@ -421,9 +421,9 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "MockAdapter: replays ADR-0011 gateway SSE fixture with signatures, "
-    "cache usage, and cost") {
-  const auto fixture = ReadFixture("mock_openai_gateway_v2.sse");
+    "MockAdapter: replays OpenAI SSE fixture with signatures, cache usage, "
+    "and cost") {
+  const auto fixture = ReadFixture("mock_openai_reasoning_usage.sse");
   REQUIRE(fixture.has_value());
 
   MockAdapter adapter{MockScript{.sse_replay = *fixture}};

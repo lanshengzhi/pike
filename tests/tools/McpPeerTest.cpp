@@ -8,6 +8,7 @@
 
 #include "McpPeer.hpp"
 #include "McpProtocol.hpp"
+#include "pike/support/Version.hpp"
 
 #include <chrono>
 #include <functional>
@@ -184,8 +185,9 @@ TEST_CASE(
   REQUIRE(frames.size() == 3);
   CHECK(
       frames[0] ==
-      R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":")" PIKE_VERSION_STRING
-      R"("}}})");
+      std::string{
+          R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":")"} +
+          std::string{pike::kVersion} + R"("}}})");
   CHECK(frames[1] == R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
   CHECK(
       frames[2] ==
@@ -270,8 +272,9 @@ TEST_CASE(
   McpPeer peer{"matched", McpViolationPolicy::kTolerate};
   peer.MarkRunning();
 
-  // A null id names no request, even when the frame carries an error: pi's
-  // isJsonRpcResponse rejects it, so it must never resolve a request.
+  // A null id names no request, even when the frame carries an error:
+  // JSON-RPC 2.0 response matching rejects it, so it must never resolve a
+  // request.
   McpIncoming null_id_error;
   null_id_error.kind = McpIncoming::Kind::kResponse;
   null_id_error.id_is_null = true;

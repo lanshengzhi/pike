@@ -26,7 +26,7 @@ struct CancelState {
 
 class CancelSource;
 
-// Lightweight, copyable view of a structured cancellation signal (ADR-0014).
+// Lightweight, copyable view of a structured cancellation signal (ADR-0001).
 //
 // `IsCancelled()` uses an acquire atomic load and may be polled safely from
 // `OffloadPool` background closures. `OnCancel()` and `Registration` teardown

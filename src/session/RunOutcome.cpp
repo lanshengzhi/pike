@@ -55,8 +55,8 @@ RunOutcome ClassifyRunOutcome(const pike::Error& terminal_error,
   return RunOutcome::kError;
 }
 
-std::string_view PiStopReason(pike::ai::FinishReason reason,
-                              RunOutcome outcome) noexcept {
+std::string_view FormatStopReason(pike::ai::FinishReason reason,
+                                  RunOutcome outcome) noexcept {
   // The outcome outranks the finish reason: a run the operator ended is
   // aborted and a failed run is an error, whatever the final turn reported.
   switch (outcome) {
@@ -67,16 +67,15 @@ std::string_view PiStopReason(pike::ai::FinishReason reason,
     case RunOutcome::kCompleted:
       break;
   }
-  // A completed run reports the final turn's own stop reason. A content
-  // filter stop is an error-class ending in pi (openai-completions.ts:1577),
-  // so a run that completed against a filtered stop still maps to "error".
+  // A completed run reports the final turn's stop reason; content-filter stops
+  // classify as "error".
   switch (reason) {
     case pike::ai::FinishReason::kStop:
       return "stop";
     case pike::ai::FinishReason::kLength:
       return "length";
     case pike::ai::FinishReason::kToolCalls:
-      return "toolUse";
+      return "tool_calls";
     case pike::ai::FinishReason::kContentFilter:
       return "error";
   }

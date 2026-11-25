@@ -15,7 +15,7 @@ namespace pike::ai {
 // (`store: false`, `include: ["reasoning.encrypted_content"]`,
 // `prompt_cache_key` routing, `encrypted_content` signature replay, multimodal
 // `input_image`, and structured `function_call` / `function_call_output` items)
-// (ADR-0014).
+// (ADR-0001).
 class OpenAiResponsesAdapter final : public ProviderAdapter {
  public:
   struct Config {

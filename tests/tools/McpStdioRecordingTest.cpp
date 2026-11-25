@@ -11,6 +11,7 @@
 #include <doctest/doctest.h>
 
 #include <pike/support/EventLoop.hpp>
+#include <pike/support/Version.hpp>
 #include "McpProtocol.hpp"
 #include "McpStdioClient.hpp"
 #include "McpStdioRecorder.hpp"
@@ -274,8 +275,9 @@ TEST_CASE(
   // truth (the FakeMcpServer discipline).
   CHECK(
       frames[0].msg ==
-      R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":")" PIKE_VERSION_STRING
-      R"("}}})");
+      std::string{
+          R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"pike","version":")"} +
+          std::string{pike::kVersion} + R"("}}})");
   CHECK(frames[1].msg ==
         R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
   CHECK(frames[2].msg == R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
@@ -391,7 +393,7 @@ TEST_CASE(
   const std::string version_token = "__PIKE_VERSION__";
   const std::size_t ver_pos = transcript.find(version_token);
   REQUIRE(ver_pos != std::string::npos);
-  transcript.replace(ver_pos, version_token.size(), PIKE_VERSION_STRING);
+  transcript.replace(ver_pos, version_token.size(), pike::kVersion);
   // The recorded tools/list id, frame 3 of 4, still escaped inside the
   // JSONL "msg" string. Drift it to an id no client would ever send.
   const std::string needle = R"x(\"id\":2)x";
@@ -429,7 +431,7 @@ TEST_CASE("A recorded MCP stdio transcript replays without a live server") {
   const std::string version_token = "__PIKE_VERSION__";
   const std::size_t ver_pos = raw_transcript.find(version_token);
   REQUIRE(ver_pos != std::string::npos);
-  raw_transcript.replace(ver_pos, version_token.size(), PIKE_VERSION_STRING);
+  raw_transcript.replace(ver_pos, version_token.size(), pike::kVersion);
   TempDir dir;
   const std::string transcript_path = dir.Path() + "/recorded.jsonl";
   WriteFile(transcript_path, raw_transcript);

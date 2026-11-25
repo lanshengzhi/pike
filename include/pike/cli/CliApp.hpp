@@ -23,10 +23,6 @@ enum class CliAction : std::uint8_t {
   kDaemon,
   kTui,
   kExec,
-
-  // Compatibility aliases:
-  kListModels = kModels,
-  kPrint = kExec,
 };
 
 // Host environment facts supplied by main() (or faked in unit tests) so CLI
@@ -48,12 +44,10 @@ struct CliPlan {
   // to RunMcpCommand.
   std::vector<std::string> mcp_args{};
 
-  // kSession: parsed `pike session <list|search|export|import|delete>` plan
-  // (also populated by `--export <id> [out.jsonl]`).
+  // kSession: parsed `pike session <list|search|export|import|delete>` plan.
   SessionCliPlan session_cli{};
 
-  // kModels: optional fuzzy search query (`pike models [query]` or
-  // `--list-models [query]`).
+  // kModels: optional fuzzy search query (`pike models [query]`).
   std::optional<std::string> list_models_search{};
 
   // kAcp / kDaemon / kTui / kExec: validated runtime and session configuration.
@@ -75,7 +69,7 @@ struct CliPlan {
   std::string use_theme{};
   bool open_resume_picker{false};
 
-  // kExec: headless output format (`--json` / `--mode json`) and explicitness.
+  // kExec: headless output format (`--json`) and explicitness.
   bool json_mode{false};
   bool explicit_non_interactive{false};
   bool has_session_selection_flag{false};
@@ -91,7 +85,7 @@ struct CliPlan {
 [[nodiscard]] Result<CliPlan> ParsePikeCli(int argc, const char* const* argv,
                                            const CliEnvironment& env = {});
 
-[[nodiscard]] std::string FormatPikeHelp();
+[[nodiscard]] std::string FormatPikeHelp(bool daemon_help = false);
 [[nodiscard]] std::string FormatPikeVersion();
 
 }  // namespace pike::cli

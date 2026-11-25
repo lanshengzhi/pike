@@ -31,8 +31,7 @@ struct CompletionItem {
   bool directory{false};
 };
 
-// Fuzzy match outcome matching pi's fuzzyMatch semantics (lower score =
-// better).
+// Fuzzy match outcome (lower score = better).
 struct FuzzyMatchResult {
   bool matches{false};
   double score{0.0};

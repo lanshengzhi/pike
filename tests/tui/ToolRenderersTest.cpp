@@ -321,20 +321,21 @@ TEST_CASE(
     CHECK(mh_joined.find("\x1b[7m世界\x1b[27m") != std::string::npos);
     CHECK(mh_joined.find("\x1b[7m日本\x1b[27m") != std::string::npos);
 
-    const ToolCardInput pi_details{
+    const ToolCardInput structured_details{
         .tool_name = "edit",
-        .arguments_json = R"({"path":"pi.ts"})",
-        .content = "Successfully replaced text in pi.ts.",
+        .arguments_json = R"({"path":"main.cpp"})",
+        .content = "Successfully replaced text in main.cpp.",
         .details_json =
-            R"({"diff":" 1 const a = 1;\n-2 const b = 2;\n+2 const b = 3;","firstChangedLine":2})",
+            R"({"diff":" 1 const a = 1;\n-2 const b = 2;\n+2 const b = 3;","first_changed_line":2})",
         .state = ToolCardState::kSuccess,
     };
-    const std::string pi_joined =
-        JoinLines(RenderToolExecutionCard(pi_details, 90, theme));
-    CHECK(StripAnsi(pi_joined).find("edit pi.ts:2") != std::string::npos);
-    CHECK(pi_joined.find("-2 const b = \x1b[7m2\x1b[27m;") !=
+    const std::string details_joined =
+        JoinLines(RenderToolExecutionCard(structured_details, 90, theme));
+    CHECK(StripAnsi(details_joined).find("edit main.cpp:2") !=
           std::string::npos);
-    CHECK(pi_joined.find("+2 const b = \x1b[7m3\x1b[27m;") !=
+    CHECK(details_joined.find("-2 const b = \x1b[7m2\x1b[27m;") !=
+          std::string::npos);
+    CHECK(details_joined.find("+2 const b = \x1b[7m3\x1b[27m;") !=
           std::string::npos);
   }
 

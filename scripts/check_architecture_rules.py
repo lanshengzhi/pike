@@ -87,7 +87,7 @@ FORBIDDEN_THREAD_HEADERS = frozenset({
 })
 
 # OffloadPool.cpp is the sole controlled worker-pool implementation file
-# (ADR-0014); it may use <thread>, <mutex>, and <condition_variable>, while all
+# (ADR-0001); it may use <thread>, <mutex>, and <condition_variable>, while all
 # other concurrency primitives (<future>, std::async, pthread_*, etc.) and all
 # other translation units/headers remain strictly single-threaded.
 OFFLOAD_POOL_IMPL_PATH = 'src/support/OffloadPool.cpp'
@@ -125,86 +125,26 @@ FORBIDDEN_OFFLOAD_POOL_THREAD_SYMBOLS = re.compile(
     r')\b'
 )
 
-LAYER_FORBIDDEN_INCLUDE_PREFIXES = {
-    'support': (
-        'pike/config/',
-        'pike/ai/',
-        'pike/code_intel/',
-        'pike/tools/',
-        'pike/session/',
-        'pike/cli/',
-        'pike/tui/',
-        'pike/frontend/',
-        'md4c.h',
-        'utf8proc.h',
-    ),
-    'config': (
-        'pike/ai/',
-        'pike/code_intel/',
-        'pike/tools/',
-        'pike/session/',
-        'pike/cli/',
-        'pike/tui/',
-        'pike/frontend/',
-        'md4c.h',
-        'utf8proc.h',
-    ),
-    'ai': (
-        'pike/config/',
-        'pike/code_intel/',
-        'pike/tools/',
-        'pike/session/',
-        'pike/cli/',
-        'pike/tui/',
-        'pike/frontend/',
-        'md4c.h',
-        'utf8proc.h',
-    ),
-    'code_intel': (
-        'pike/config/',
-        'pike/ai/',
-        'pike/tools/',
-        'pike/session/',
-        'pike/cli/',
-        'pike/tui/',
-        'pike/frontend/',
-        'md4c.h',
-        'utf8proc.h',
-    ),
-    'tools': (
-        'pike/session/',
-        'pike/cli/',
-        'pike/tui/',
-        'pike/frontend/',
-        'md4c.h',
-        'utf8proc.h',
-    ),
-    'session': (
-        'pike/cli/',
-        'pike/tui/',
-        'pike/frontend/',
-        'md4c.h',
-        'utf8proc.h',
-    ),
+# Canonical acyclic module dependency DAG (transitive closure of allowed
+# include/pike/<subdir>/ dependencies per layer). Public header visibility is
+# derived directly from the filesystem under include/pike/<subdir>/.
+LAYER_ALLOWED_PIKE_SUBDIRS = {
+    'support': frozenset({'support'}),
+    'config': frozenset({'support', 'config'}),
+    'ai': frozenset({'support', 'ai'}),
+    'code_intel': frozenset({'support', 'code_intel'}),
+    'tools': frozenset({'support', 'config', 'ai', 'code_intel', 'tools'}),
+    'session': frozenset({'support', 'config', 'ai', 'code_intel', 'tools', 'session'}),
+    'frontend': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend'}),
+    'frontend_cli': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'cli'}),
+    'frontend_tui': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'tui'}),
+    'app': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'cli', 'tui'}),
 }
 
-FRONTEND_ALLOWED_SESSION_HEADERS = frozenset({
-    'pike/session/CompactionConfig.hpp',
-    'pike/session/ConversationRecord.hpp',
-    'pike/session/PolicyGate.hpp',
-    'pike/session/PromptQueue.hpp',
-    'pike/session/ReadModel.hpp',
-    'pike/session/RunOutcome.hpp',
-    'pike/session/SessionCommand.hpp',
-    'pike/session/SessionCoordinator.hpp',
-    'pike/session/SessionDirectory.hpp',
-    'pike/session/WorkspaceEngine.hpp',
-})
+TUI_ONLY_THIRD_PARTY_HEADERS = frozenset({'md4c.h', 'utf8proc.h'})
 
-FRONTEND_SUBLAYER_FORBIDDEN_PREFIXES = {
-    'frontend_cli': ('pike/tui/', 'md4c.h', 'utf8proc.h'),
-    'frontend_tui': ('pike/cli/',),
-}
+VERSION_SSOT_HEADER = 'include/pike/support/Version.hpp'
+VERSION_MACRO_RE = re.compile(r'\bPIKE_VERSION_STRING\b')
 
 
 def _preserve_newlines(match):
@@ -236,26 +176,22 @@ def classify_layer(rel_path):
     parts = pathlib.PurePosixPath(rel_path).parts
     if len(parts) >= 3 and parts[0] == 'include' and parts[1] == 'pike':
         sub = parts[2]
-        if sub in LAYER_FORBIDDEN_INCLUDE_PREFIXES:
-            return sub
         if sub == 'cli':
             return 'frontend_cli'
         if sub == 'tui':
             return 'frontend_tui'
-        if sub == 'frontend':
-            return 'frontend'
+        if sub in LAYER_ALLOWED_PIKE_SUBDIRS:
+            return sub
     if len(parts) >= 2 and parts[0] == 'src':
         sub = parts[1]
-        if sub in LAYER_FORBIDDEN_INCLUDE_PREFIXES:
-            return sub
         if sub == 'frontend':
             if len(parts) >= 3 and parts[2] == 'cli':
                 return 'frontend_cli'
             if len(parts) >= 3 and parts[2] == 'tui':
                 return 'frontend_tui'
             return 'frontend'
-        if sub == 'app':
-            return 'frontend'
+        if sub in LAYER_ALLOWED_PIKE_SUBDIRS:
+            return sub
     return None
 
 
@@ -298,7 +234,7 @@ def check_no_terminal_escapes(rel_path, source, *, _cleaned=None):
         line_no = cleaned.count('\n', 0, m.start()) + 1
         errors.append(
             f'{rel_path}:{line_no}: forbidden terminal escape sequence "{m.group(0)}" in Headless Core '
-            f'(AGENTS.md rule 4 / ADR-0004: pike_session knows nothing about terminal escape codes)'
+            f'(AGENTS.md rule 4 / ADR-0002: pike_session knows nothing about terminal escape codes)'
         )
     return errors
 
@@ -313,7 +249,7 @@ def check_single_threaded(rel_path, source, *, _includes=None, _code_only=None):
         ):
             errors.append(
                 f'{rel_path}:{line_no}: forbidden threading header <{inc}> '
-                f'(AGENTS.md rule 3 / ADR-0014: all I/O runs on the single-threaded EventLoop; '
+                f'(AGENTS.md rule 3 / ADR-0001: all I/O runs on the single-threaded EventLoop; '
                 f'worker threads are confined to OffloadPool.cpp)'
             )
     code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
@@ -326,44 +262,85 @@ def check_single_threaded(rel_path, source, *, _includes=None, _code_only=None):
         line_no = code_only.count('\n', 0, m.start()) + 1
         errors.append(
             f'{rel_path}:{line_no}: forbidden threading primitive "{m.group(0)}" '
-            f'(AGENTS.md rule 3 / ADR-0014: single-threaded runtime; '
+            f'(AGENTS.md rule 3 / ADR-0001: single-threaded runtime; '
             f'worker threads are confined to OffloadPool.cpp)'
         )
     return errors
 
 
-def check_source_layering(rel_path, source, *, _includes=None):
+def _layer_display_name(layer):
+    if layer.startswith('frontend') or layer == 'app':
+        return layer
+    return f'pike_{layer}'
+
+
+def check_source_layering(rel_path, source, *, _includes=None, repo_root=ROOT):
     errors = []
     layer = classify_layer(rel_path)
     if layer is None:
         return errors
+    allowed_subdirs = LAYER_ALLOWED_PIKE_SUBDIRS[layer]
+    layer_label = _layer_display_name(layer)
     includes = iter_includes(source) if _includes is None else _includes
-    if layer in ('frontend', 'frontend_cli', 'frontend_tui'):
-        forbidden_sub = FRONTEND_SUBLAYER_FORBIDDEN_PREFIXES.get(layer, ())
-        for line_no, inc in includes:
-            if inc.startswith('pike/session/') and inc not in FRONTEND_ALLOWED_SESSION_HEADERS:
-                errors.append(
-                    f'{rel_path}:{line_no}: frontend must not include session-internal header "{inc}" '
-                    f'(AGENTS.md rule 4 / ADR-0004)'
-                )
-            for prefix in forbidden_sub:
-                if inc.startswith(prefix):
-                    errors.append(
-                        f'{rel_path}:{line_no}: layer {layer} must not include "{inc}" '
-                        f'(AGENTS.md rule 4)'
-                    )
-                    break
-        return errors
+    rel_dir = (repo_root / rel_path).parent if repo_root is not None else None
 
-    forbidden_prefixes = LAYER_FORBIDDEN_INCLUDE_PREFIXES[layer]
     for line_no, inc in includes:
-        for prefix in forbidden_prefixes:
-            if inc.startswith(prefix):
+        inc_parts = pathlib.PurePosixPath(inc).parts
+        if '..' in inc_parts or inc.startswith('src/'):
+            errors.append(
+                f'{rel_path}:{line_no}: forbidden parent/src traversal in #include "{inc}" '
+                f'(AGENTS.md rule 4)'
+            )
+            continue
+
+        if inc in TUI_ONLY_THIRD_PARTY_HEADERS and layer != 'frontend_tui':
+            errors.append(
+                f'{rel_path}:{line_no}: layer {layer_label} must not include "{inc}" '
+                f'(AGENTS.md rule 4)'
+            )
+            continue
+
+        if inc.startswith('pike/'):
+            target_sub = inc_parts[1] if len(inc_parts) >= 3 else ''
+            if target_sub not in allowed_subdirs:
                 errors.append(
-                    f'{rel_path}:{line_no}: layer pike_{layer} must not include "{inc}" '
+                    f'{rel_path}:{line_no}: layer {layer_label} must not include "{inc}" '
                     f'(AGENTS.md rule 4)'
                 )
-                break
+            elif repo_root is not None and not (repo_root / 'include' / inc).is_file():
+                errors.append(
+                    f'{rel_path}:{line_no}: "{inc}" is not a public header under include/ '
+                    f'(AGENTS.md rule 4)'
+                )
+            continue
+
+        if (
+            rel_path.startswith('src/')
+            and inc.endswith('.hpp')
+            and not inc.startswith('glaze/')
+            and rel_dir is not None
+            and rel_dir.is_dir()
+            and not (rel_dir / inc).is_file()
+        ):
+            errors.append(
+                f'{rel_path}:{line_no}: private header "{inc}" does not belong to {rel_dir.relative_to(repo_root).as_posix()} '
+                f'(AGENTS.md rule 4)'
+            )
+    return errors
+
+
+def check_version_macro_ssot(rel_path, source, *, _code_only=None):
+    """Ban direct PIKE_VERSION_STRING usage outside include/pike/support/Version.hpp."""
+    if rel_path == VERSION_SSOT_HEADER:
+        return []
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
+    errors = []
+    for m in VERSION_MACRO_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: direct PIKE_VERSION_STRING usage outside {VERSION_SSOT_HEADER} '
+            f'(include "pike/support/Version.hpp" and use pike::kVersion)'
+        )
     return errors
 
 
@@ -400,7 +377,7 @@ def check_no_run_until(rel_path, source, *, _code_only=None):
         line_no = code_only.count('\n', 0, m.start()) + 1
         errors.append(
             f'{rel_path}:{line_no}: forbidden EventLoop::RunUntil call in core layer '
-            f'(ADR-0014; RunUntil is confined to outer CLI/test boundaries)'
+            f'(ADR-0001; RunUntil is confined to outer CLI/test boundaries)'
         )
     return errors
 
@@ -684,6 +661,7 @@ def check_source_file(rel_path, source):
     errors.extend(check_no_capturing_coroutine_lambdas(rel_path, source, _code_only=code_only))
     errors.extend(check_no_bare_nolint(rel_path, source))
     errors.extend(check_source_layering(rel_path, source, _includes=includes))
+    errors.extend(check_version_macro_ssot(rel_path, source, _code_only=code_only))
     errors.extend(check_no_run_until(rel_path, source, _code_only=code_only))
     errors.extend(check_no_terminal_escapes(rel_path, source, _cleaned=cleaned))
     return errors
@@ -723,8 +701,106 @@ def check_markdown_links(rel_path, markdown_text, repo_root=ROOT):
     return errors
 
 
+_ADR_FILE_RE = re.compile(r'^(\d{4})-[a-z0-9-]+\.md$')
+_ADR_STATUS_RE = re.compile(r'^[ \t]*-?[ \t]*Status:[ \t]*(\S+)', re.MULTILINE)
+_ADR_REF_RE = re.compile(r'\bADR-(\d{4})\b')
+
+FORBIDDEN_LEGACY_DEBT_RE = re.compile(
+    r'\b(?:'
+    r'ftxui'
+    r'|magpie\w*'
+    r'|codemode'
+    r'|quickjs'
+    r'|PiStopReason'
+    r'|pi-tui'
+    r'|pi\s+v\d+\.\d+'
+    r'|pi\s+parity'
+    r"|pi's"
+    r'|like\s+pi'
+    r'|aligned\s+with\s+pi'
+    r'|matching\s+pi'
+    r'|JSONL\s+v3'
+    r'|Slice\s+\d+'
+    r'|JournalWriter'
+    r')\b',
+    re.IGNORECASE,
+)
+
+
+def collect_accepted_adrs(repo_root=ROOT):
+    """Return (frozenset_of_4digit_ids, errors) for docs/adr/*.md."""
+    errors = []
+    adr_dir = repo_root / 'docs' / 'adr'
+    if not adr_dir.is_dir():
+        return frozenset(), [f'docs/adr: directory does not exist under {repo_root}']
+    seen = {}
+    for path in sorted(adr_dir.iterdir()):
+        if not path.is_file() or path.suffix != '.md':
+            continue
+        rel_path = path.relative_to(repo_root).as_posix()
+        m = _ADR_FILE_RE.match(path.name)
+        if not m:
+            errors.append(
+                f'{rel_path}: ADR filename must match NNNN-kebab-case.md'
+            )
+            continue
+        adr_id = m.group(1)
+        if adr_id in seen:
+            errors.append(
+                f'{rel_path}: duplicate ADR-{adr_id} (first defined at {seen[adr_id]})'
+            )
+            continue
+        try:
+            text = path.read_text(encoding='utf-8')
+        except (OSError, UnicodeError) as exc:
+            errors.append(f'{rel_path}: {exc}')
+            continue
+        sm = _ADR_STATUS_RE.search(text)
+        status = sm.group(1).strip() if sm else ''
+        if status != 'accepted':
+            errors.append(
+                f'{rel_path}: ADR-{adr_id} must have "Status: accepted" (got {status!r}; '
+                f'delete superseded/deprecated ADRs rather than retaining historical baggage)'
+            )
+            continue
+        seen[adr_id] = rel_path
+    return frozenset(seen.keys()), errors
+
+
+def check_adr_references(rel_path, text, valid_adr_ids):
+    """Ensure every ADR-NNNN citation resolves to an accepted ADR in docs/adr/."""
+    errors = []
+    if 'ADR-' not in text:
+        return errors
+    valid_list = ', '.join(f'ADR-{i}' for i in sorted(valid_adr_ids)) or 'none'
+    for m in _ADR_REF_RE.finditer(text):
+        adr_id = m.group(1)
+        if adr_id not in valid_adr_ids:
+            line_no = text.count('\n', 0, m.start()) + 1
+            errors.append(
+                f'{rel_path}:{line_no}: reference to non-existent or superseded ADR-{adr_id} '
+                f'(accepted ADRs: {valid_list})'
+            )
+    return errors
+
+
+def check_no_legacy_debt_tokens(rel_path, text):
+    """Ban historical debt / compatibility-era tokens across code, tests, and docs."""
+    errors = []
+    for m in FORBIDDEN_LEGACY_DEBT_RE.finditer(text):
+        line_no = text.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden historical debt token "{m.group(0)}" '
+            f'(AGENTS.md rule 6 / ADR-0005: keep codebase free of legacy compatibility traces)'
+        )
+    return errors
+
+
 def main():
     errors = []
+    valid_adr_ids, adr_errors = collect_accepted_adrs(ROOT)
+    errors.extend(adr_errors)
+
     source_paths = sorted(
         p for directory in ('include', 'src')
         for p in (ROOT / directory).rglob('*')
@@ -738,6 +814,8 @@ def main():
             errors.append(f'{rel_path}: {exc}')
             continue
         errors.extend(check_source_file(rel_path, content))
+        errors.extend(check_adr_references(rel_path, content, valid_adr_ids))
+        errors.extend(check_no_legacy_debt_tokens(rel_path, content))
 
     markdown_paths = [
         p for p in (ROOT / 'AGENTS.md', ROOT / 'README.md', ROOT / 'GLOSSARY.md')
@@ -751,20 +829,48 @@ def main():
             errors.append(f'{rel_md}: {exc}')
             continue
         errors.extend(check_markdown_links(rel_md, md_text, ROOT))
+        errors.extend(check_adr_references(rel_md, md_text, valid_adr_ids))
+        errors.extend(check_no_legacy_debt_tokens(rel_md, md_text))
 
     test_paths = sorted(
-        p for p in (ROOT / 'tests').rglob('*.cpp')
+        p for p in (ROOT / 'tests').rglob('*')
+        if p.suffix in ('.cpp', '.hpp')
     ) if (ROOT / 'tests').exists() else []
     test_sources = []
     for test_path in test_paths:
         rel_test = test_path.relative_to(ROOT).as_posix()
         try:
             test_text = test_path.read_text(encoding='utf-8')
-            test_sources.append((rel_test, test_text))
+            if test_path.suffix == '.cpp':
+                test_sources.append((rel_test, test_text))
             errors.extend(check_no_capturing_coroutine_lambdas(rel_test, test_text))
+            errors.extend(check_version_macro_ssot(rel_test, test_text))
+            errors.extend(check_adr_references(rel_test, test_text, valid_adr_ids))
+            errors.extend(check_no_legacy_debt_tokens(rel_test, test_text))
         except (OSError, UnicodeError) as exc:
             errors.append(f'{rel_test}: {exc}')
     errors.extend(check_duplicate_test_cases(test_sources))
+
+    build_and_ci_paths = [
+        p for p in (ROOT / 'CMakeLists.txt',) if p.exists()
+    ]
+    if (ROOT / 'cmake').is_dir():
+        build_and_ci_paths.extend(sorted((ROOT / 'cmake').rglob('*.cmake')))
+    if (ROOT / '.github').is_dir():
+        build_and_ci_paths.extend(sorted((ROOT / '.github').rglob('*.yml')))
+    for extra_path in build_and_ci_paths:
+        rel_extra = extra_path.relative_to(ROOT).as_posix()
+        try:
+            extra_text = extra_path.read_text(encoding='utf-8')
+        except (OSError, UnicodeError) as exc:
+            errors.append(f'{rel_extra}: {exc}')
+            continue
+        errors.extend(check_adr_references(rel_extra, extra_text, valid_adr_ids))
+        errors.extend(check_no_legacy_debt_tokens(rel_extra, extra_text))
+
+    self_rel = pathlib.Path(__file__).resolve().relative_to(ROOT).as_posix()
+    self_text = pathlib.Path(__file__).resolve().read_text(encoding='utf-8')
+    errors.extend(check_adr_references(self_rel, self_text, valid_adr_ids))
 
     if errors:
         for err in errors:
@@ -772,7 +878,7 @@ def main():
         return 1
     print(
         f'PASS: architecture rules ({len(source_paths)} source files + '
-        f'{len(test_sources)} test files + {len(markdown_paths)} markdown docs)'
+        f'{len(test_paths)} test files + {len(markdown_paths)} markdown docs)'
     )
     return 0
 

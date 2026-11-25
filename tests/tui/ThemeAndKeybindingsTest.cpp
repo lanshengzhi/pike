@@ -169,11 +169,11 @@ TEST_CASE(
   REQUIRE(ctrl_t.size() == 1);
   CHECK(kb.Matches(ctrl_t[0], "app.thinking.toggle"));
 
-  // Custom keybindings.json using canonical pi v1.6.0 action IDs & conflicts.
+  // Custom keybindings.json action IDs & conflict reporting.
   std::string err;
   kb.LoadFromJsonString(
       R"json({
-        "$schema": "https://pi.dev/schemas/keybindings.schema.json",
+        "$schema": "https://pike.dev/schemas/keybindings.schema.json",
         "app.tools.expand": "ctrl+e",
         "app.thinking.toggle": ["ctrl+e", "ctrl+n"],
         "app.model.select": []
@@ -196,18 +196,17 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Keybindings: Wire decoding, three-state key triage, zero legacy debt, "
-    "and error isolation") {
+    "Keybindings: Wire decoding, unknown-key warnings, and error isolation") {
   KeybindingsManager kb;
 
-  // 1. Valid pi v1.6.0 deferred keys load silently without warnings.
+  // 1. Valid snake_case keybinding IDs load cleanly without warnings.
   std::string err;
   kb.LoadFromJsonString(
       R"json({
-        "$schema": "https://pi.dev/schemas/keybindings.schema.json",
+        "$schema": "https://pike.dev/schemas/keybindings.schema.json",
         "app.interrupt": "ctrl+q",
         "app.suspend": "ctrl+z",
-        "tui.altScreen.search": ["ctrl+f", "/"],
+        "tui.alt_screen.search": ["ctrl+f", "/"],
         "app.session.rename": "ctrl+r"
       })json",
       &err);
@@ -215,13 +214,13 @@ TEST_CASE(
   CHECK(kb.Warnings().empty());
   CHECK(kb.KeysFor("app.interrupt") == std::vector<std::string>{"ctrl+q"});
 
-  // 2. Truly unknown keys (typos) and retired legacy aliases emit warnings
-  //    without aborting valid overrides (ADR-0013 zero legacy debt).
+  // 2. Unknown keys (typos or non-snake_case names) emit warnings without
+  //    aborting valid overrides.
   err.clear();
   kb.LoadFromJsonString(
       R"json({
         "app.tools.expand": "Control+Shift+O",
-        "expandTools": "ctrl+e",
+        "app.model.cycleForward": "ctrl+e",
         "app.interupt": "ctrl+x",
         "app.suspend": "ctrl+z"
       })json",
@@ -230,9 +229,9 @@ TEST_CASE(
         std::vector<std::string>{"shift+ctrl+o"});
   REQUIRE(kb.Warnings().size() == 2);
   CHECK(kb.Warnings()[0].find("app.interupt") != std::string::npos);
-  CHECK(kb.Warnings()[1].find("expandTools") != std::string::npos);
+  CHECK(kb.Warnings()[1].find("app.model.cycleForward") != std::string::npos);
   CHECK(err.find("app.interupt") != std::string::npos);
-  CHECK(err.find("expandTools") != std::string::npos);
+  CHECK(err.find("app.model.cycleForward") != std::string::npos);
 
   // 3. Per-key value error isolation: bad value warns while valid keys apply.
   err.clear();
@@ -262,34 +261,28 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "Theme: Wire Struct decoding, three-state key triage, and error "
-    "isolation") {
-  // 1. Valid pi v1.6.0 theme with $schema, vars (hex, okhsl, oklch, ANSI-256,
-  //    chained vars, empty default), optional token fallbacks, and deferred
-  //    `export` section loads with zero warnings.
+    "Theme: Wire Struct decoding, unknown-key warnings, and error isolation") {
+  // 1. Valid snake_case theme with $schema, vars (hex, okhsl, oklch, ANSI-256,
+  //    chained vars, empty default), and optional token fallbacks loads with
+  //    zero warnings.
   std::vector<std::string> warnings;
   auto loaded = Theme::LoadFromJsonString(
       R"json({
-        "$schema": "https://pi.dev/schemas/theme.schema.json",
+        "$schema": "https://pike.dev/schemas/theme.schema.json",
         "name": "custom-nord",
         "appearance": "dark",
         "vars": {
           "brand": "#88c0d0",
-          "brandAlias": "brand",
-          "ansiBlue": 75,
+          "brand_alias": "brand",
+          "ansi_blue": 75,
           "soft": "oklch(0.75 0.12 240)"
         },
         "colors": {
-          "accent": "brandAlias",
-          "border": "ansiBlue",
+          "accent": "brand_alias",
+          "border": "ansi_blue",
           "muted": "#4c566a",
           "text": "",
-          "thinkingXhigh": "soft"
-        },
-        "export": {
-          "pageBg": "#2e3440",
-          "cardBg": "#3b4252",
-          "infoBg": "#434c5e"
+          "thinking_xhigh": "soft"
         }
       })json",
       "custom-nord.json", /*true_color=*/true, &warnings);
@@ -305,25 +298,20 @@ TEST_CASE(
   CHECK(loaded->Entry(ThemeToken::kBorder).index == 75);
   CHECK(loaded->Entry(ThemeToken::kText).kind ==
         pike::tui::ThemeColorEntry::Kind::kDefault);
-  // Fallback: scrollbarTrack -> muted, thinkingMax -> thinkingXhigh.
+  // Fallback: scrollbar_track -> muted, thinking_max -> thinking_xhigh.
   CHECK(loaded->Entry(ThemeToken::kScrollbarTrack) ==
         loaded->Entry(ThemeToken::kMuted));
   CHECK(loaded->Entry(ThemeToken::kThinkingMax) ==
         loaded->Entry(ThemeToken::kThinkingXhigh));
-  CHECK(loaded->ExportHtmlColors().page_bg == "#2e3440");
-  CHECK(loaded->ExportHtmlColors().card_bg == "#3b4252");
-  CHECK(loaded->ExportHtmlColors().info_bg == "#434c5e");
 
-  // 2. Three-state key triage: unknown top-level key and unknown colors token
-  //    emit warnings without aborting load; valid deferred `export` stays
-  //    silent.
+  // 2. Unknown top-level key and unknown colors token emit warnings without
+  //    aborting load.
   warnings.clear();
   auto with_unknowns = Theme::LoadFromJsonString(
       R"json({
         "name": "triage-theme",
         "appearance": "light",
-        "exprot": {"pageBg": "#ffffff"},
-        "export": {"pageBg": "#ffffff"},
+        "export": {"page_bg": "#ffffff"},
         "colors": {
           "accent": "#112233",
           "acccent": "#445566"
@@ -334,9 +322,8 @@ TEST_CASE(
   CHECK(with_unknowns->appearance() == ThemeAppearance::kLight);
   CHECK(with_unknowns->Entry(ThemeToken::kAccent).rgb ==
         RgbColor{0x11, 0x22, 0x33});
-  CHECK(with_unknowns->ExportHtmlColors().page_bg == "#ffffff");
   REQUIRE(warnings.size() == 2);
-  CHECK(warnings[0].find("exprot") != std::string::npos);
+  CHECK(warnings[0].find("export") != std::string::npos);
   CHECK(warnings[1].find("acccent") != std::string::npos);
 
   // 3. Per-field isolation on invalid optional top-level fields (`appearance`
@@ -430,123 +417,6 @@ TEST_CASE("TerminalInput: SGR mouse, OSC color replies, and escape timeout") {
   CHECK(flushed[0].key == Key::kEscape);
 }
 
-TEST_CASE(
-    "Theme: export colors defaults, var resolution, and error isolation") {
-  // 1. Built-in dark, light, and system themes populate #rrggbb export colors.
-  const Theme dark = Theme::Dark(true);
-  const Theme light = Theme::Light(true);
-  CHECK(dark.ExportHtmlColors().page_bg.size() == 7);
-  CHECK(dark.ExportHtmlColors().page_bg.front() == '#');
-  CHECK(light.ExportHtmlColors().page_bg.size() == 7);
-  CHECK(light.ExportHtmlColors().page_bg.front() == '#');
-  CHECK(dark.ExportHtmlColors() != light.ExportHtmlColors());
-
-  const Theme sys_tier3 = Theme::System(TerminalColors{}, true);
-  CHECK(sys_tier3.ExportHtmlColors().page_bg.size() == 7);
-  CHECK(sys_tier3.ExportHtmlColors().card_bg.size() == 7);
-  CHECK(sys_tier3.ExportHtmlColors().info_bg.size() == 7);
-
-  TerminalColors reported;
-  reported.background = RgbColor{24, 24, 30};
-  reported.foreground = RgbColor{230, 230, 235};
-  const Theme sys_tier2 = Theme::System(reported, true);
-  CHECK(sys_tier2.ExportHtmlColors().page_bg.front() == '#');
-  CHECK(sys_tier2.ExportHtmlColors().card_bg.front() == '#');
-  CHECK(sys_tier2.ExportHtmlColors().info_bg.front() == '#');
-
-  // 2. Variable references (bare and $var), oklch/okhsl, and ANSI-256
-  //    resolution in `export`, plus empty "" deriving from userMessageBg.
-  std::vector<std::string> warnings;
-  auto resolved = Theme::LoadFromJsonString(
-      R"json({
-        "name": "export-vars",
-        "appearance": "dark",
-        "vars": {
-          "bg": "#102030",
-          "card": "okhsl(240 20% 20%)",
-          "cardAlias": "$card"
-        },
-        "colors": {
-          "accent": "#88c0d0",
-          "userMessageBg": "#202020"
-        },
-        "export": {
-          "pageBg": "bg",
-          "cardBg": "$cardAlias",
-          "infoBg": 235
-        }
-      })json",
-      "export-vars.json", /*true_color=*/true, &warnings);
-  REQUIRE(resolved.has_value());
-  CHECK(warnings.empty());
-  CHECK(resolved->ExportHtmlColors().page_bg == "#102030");
-  CHECK(resolved->ExportHtmlColors().card_bg.size() == 7);
-  CHECK(resolved->ExportHtmlColors().card_bg.front() == '#');
-  CHECK(resolved->ExportHtmlColors().info_bg == "#262626");
-
-  // Omitted `export` and empty `""` derive from `userMessageBg`.
-  warnings.clear();
-  auto derived = Theme::LoadFromJsonString(
-      R"json({
-        "name": "export-derived",
-        "appearance": "dark",
-        "colors": {
-          "accent": "#88c0d0",
-          "userMessageBg": "#202030"
-        },
-        "export": {
-          "pageBg": ""
-        }
-      })json",
-      "export-derived.json", /*true_color=*/true, &warnings);
-  REQUIRE(derived.has_value());
-  CHECK(warnings.empty());
-  // 0x20*0.7=22 (0x16), 0x20*0.7=22 (0x16), 0x30*0.7=34 (0x22)
-  CHECK(derived->ExportHtmlColors().page_bg == "#161622");
-  CHECK(derived->ExportHtmlColors().card_bg == "#1b1b29");
-  CHECK(derived->ExportHtmlColors().info_bg == "#342f30");
-
-  // 3. Unknown export key, wrong-type export field, and invalid export color
-  //    emit warnings without aborting load and fall back to derived defaults.
-  warnings.clear();
-  auto bad_export_fields = Theme::LoadFromJsonString(
-      R"json({
-        "name": "export-bad-fields",
-        "colors": {
-          "accent": "#112233",
-          "userMessageBg": "#202030"
-        },
-        "export": {
-          "pageBg": "#123456",
-          "cardBg": true,
-          "infoBg": "notacolor",
-          "extraBg": "#abcdef"
-        }
-      })json",
-      "export-bad.json", /*true_color=*/true, &warnings);
-  REQUIRE(bad_export_fields.has_value());
-  CHECK(bad_export_fields->ExportHtmlColors().page_bg == "#123456");
-  CHECK(bad_export_fields->ExportHtmlColors().card_bg == "#1b1b29");
-  CHECK(bad_export_fields->ExportHtmlColors().info_bg == "#342f30");
-  CHECK(warnings.size() == 3);
-
-  warnings.clear();
-  auto non_object_export = Theme::LoadFromJsonString(
-      R"json({
-        "name": "export-non-object",
-        "colors": {
-          "accent": "#112233",
-          "userMessageBg": "#202030"
-        },
-        "export": 42
-      })json",
-      "export-non-obj.json", /*true_color=*/true, &warnings);
-  REQUIRE(non_object_export.has_value());
-  CHECK(non_object_export->ExportHtmlColors().page_bg == "#161622");
-  REQUIRE(warnings.size() == 1);
-  CHECK(warnings[0].find("export") != std::string::npos);
-}
-
 TEST_CASE("Keybindings and Capabilities: app.suspend and PIKE_PROGRAM_STATUS") {
   KeybindingsManager kb;
   CHECK(kb.KeysFor("app.suspend") == std::vector<std::string>{"ctrl+z"});
@@ -579,33 +449,31 @@ TEST_CASE("Keybindings and Capabilities: app.suspend and PIKE_PROGRAM_STATUS") {
         pike::tui::ProgramStatusOverride::kForceDisable);
 }
 
-TEST_CASE(
-    "Keybindings: Slice 8 promoted editor/input actions, 3-key defaults, and "
-    "overrides") {
+TEST_CASE("Keybindings: editor/input actions, 3-key defaults, and overrides") {
   KeybindingsManager kb;
   TerminalInputParser parser;
 
   CHECK(kb.Definitions().size() == 90);
 
-  CHECK(kb.KeysFor("tui.editor.cursorWordLeft") ==
+  CHECK(kb.KeysFor("tui.editor.cursor_word_left") ==
         std::vector<std::string>{"alt+left", "ctrl+left", "alt+b"});
-  CHECK(kb.KeysFor("tui.editor.cursorWordRight") ==
+  CHECK(kb.KeysFor("tui.editor.cursor_word_right") ==
         std::vector<std::string>{"alt+right", "ctrl+right", "alt+f"});
-  CHECK(kb.KeysFor("tui.editor.deleteWordForward") ==
+  CHECK(kb.KeysFor("tui.editor.delete_word_forward") ==
         std::vector<std::string>{"alt+d", "alt+delete"});
-  CHECK(kb.KeysFor("tui.editor.historyNext").empty());
-  CHECK(kb.KeysFor("tui.editor.historyPrevious").empty());
-  CHECK(kb.KeysFor("tui.editor.jumpBackward") ==
+  CHECK(kb.KeysFor("tui.editor.history_next").empty());
+  CHECK(kb.KeysFor("tui.editor.history_previous").empty());
+  CHECK(kb.KeysFor("tui.editor.jump_backward") ==
         std::vector<std::string>{"ctrl+alt+]"});
-  CHECK(kb.KeysFor("tui.editor.jumpForward") ==
+  CHECK(kb.KeysFor("tui.editor.jump_forward") ==
         std::vector<std::string>{"ctrl+]"});
-  CHECK(kb.KeysFor("tui.editor.pageDown") ==
-        std::vector<std::string>{"pageDown", "ctrl+pageDown"});
-  CHECK(kb.KeysFor("tui.editor.pageUp") ==
-        std::vector<std::string>{"pageUp", "ctrl+pageUp"});
+  CHECK(kb.KeysFor("tui.editor.page_down") ==
+        std::vector<std::string>{"page_down", "ctrl+page_down"});
+  CHECK(kb.KeysFor("tui.editor.page_up") ==
+        std::vector<std::string>{"page_up", "ctrl+page_up"});
   CHECK(kb.KeysFor("tui.editor.undo") == std::vector<std::string>{"ctrl+-"});
   CHECK(kb.KeysFor("tui.editor.yank") == std::vector<std::string>{"ctrl+y"});
-  CHECK(kb.KeysFor("tui.editor.yankPop") == std::vector<std::string>{"alt+y"});
+  CHECK(kb.KeysFor("tui.editor.yank_pop") == std::vector<std::string>{"alt+y"});
   CHECK(kb.KeysFor("tui.input.copy") == std::vector<std::string>{"ctrl+c"});
 
   const auto check_match = [&](std::string_view bytes,
@@ -614,207 +482,204 @@ TEST_CASE(
     REQUIRE(evs.size() == 1);
     CHECK(kb.Matches(evs[0], action));
   };
-  check_match("\x1b[1;3D", "tui.editor.cursorWordLeft");
-  check_match("\x1b[1;5D", "tui.editor.cursorWordLeft");
+  check_match("\x1b[1;3D", "tui.editor.cursor_word_left");
+  check_match("\x1b[1;5D", "tui.editor.cursor_word_left");
   check_match(
       "\x1b"
       "b",
-      "tui.editor.cursorWordLeft");
-  check_match("\x1b[1;3C", "tui.editor.cursorWordRight");
-  check_match("\x1b[1;5C", "tui.editor.cursorWordRight");
+      "tui.editor.cursor_word_left");
+  check_match("\x1b[1;3C", "tui.editor.cursor_word_right");
+  check_match("\x1b[1;5C", "tui.editor.cursor_word_right");
   check_match(
       "\x1b"
       "f",
-      "tui.editor.cursorWordRight");
+      "tui.editor.cursor_word_right");
   check_match(
       "\x1b"
       "d",
-      "tui.editor.deleteWordForward");
-  check_match("\x1b[3;3~", "tui.editor.deleteWordForward");
-  check_match("\x1d", "tui.editor.jumpForward");
-  check_match("\x1b\x1d", "tui.editor.jumpBackward");
-  check_match("\x1b[5~", "tui.editor.pageUp");
-  check_match("\x1b[5;5~", "tui.editor.pageUp");
-  check_match("\x1b[6~", "tui.editor.pageDown");
-  check_match("\x1b[6;5~", "tui.editor.pageDown");
+      "tui.editor.delete_word_forward");
+  check_match("\x1b[3;3~", "tui.editor.delete_word_forward");
+  check_match("\x1d", "tui.editor.jump_forward");
+  check_match("\x1b\x1d", "tui.editor.jump_backward");
+  check_match("\x1b[5~", "tui.editor.page_up");
+  check_match("\x1b[5;5~", "tui.editor.page_up");
+  check_match("\x1b[6~", "tui.editor.page_down");
+  check_match("\x1b[6;5~", "tui.editor.page_down");
   check_match("\x1f", "tui.editor.undo");
   check_match("\x19", "tui.editor.yank");
-  check_match("\x1by", "tui.editor.yankPop");
+  check_match("\x1by", "tui.editor.yank_pop");
   check_match("\x03", "tui.input.copy");
 
   std::string err;
   kb.LoadFromJsonString(
       R"json({
-        "tui.editor.historyPrevious": "ctrl+p",
-        "tui.editor.historyNext": "ctrl+n",
+        "tui.editor.history_previous": "ctrl+p",
+        "tui.editor.history_next": "ctrl+n",
         "tui.input.copy": ["ctrl+c", "alt+c"]
       })json",
       &err);
   CHECK(err.empty());
   CHECK(kb.Warnings().empty());
-  CHECK(kb.KeysFor("tui.editor.historyPrevious") ==
+  CHECK(kb.KeysFor("tui.editor.history_previous") ==
         std::vector<std::string>{"ctrl+p"});
-  CHECK(kb.KeysFor("tui.editor.historyNext") ==
+  CHECK(kb.KeysFor("tui.editor.history_next") ==
         std::vector<std::string>{"ctrl+n"});
   CHECK(kb.KeysFor("tui.input.copy") ==
         std::vector<std::string>{"ctrl+c", "alt+c"});
 }
 
 TEST_CASE(
-    "Keybindings: 10 promoted tui.altScreen.* defaults, parsing, and JSON "
-    "overrides") {
+    "Keybindings: tui.alt_screen.* defaults, parsing, and JSON overrides") {
   KeybindingsManager kb;
   TerminalInputParser parser;
 
-  // 1. Default bindings match pi v1.6.0.
-  CHECK(kb.KeysFor("tui.altScreen.halfPageUp").empty());
-  CHECK(kb.KeysFor("tui.altScreen.halfPageDown").empty());
-  CHECK(kb.KeysFor("tui.altScreen.lineUp").empty());
-  CHECK(kb.KeysFor("tui.altScreen.lineDown").empty());
-  CHECK(kb.KeysFor("tui.altScreen.previousPrompt") ==
+  // 1. Default bindings.
+  CHECK(kb.KeysFor("tui.alt_screen.half_page_up").empty());
+  CHECK(kb.KeysFor("tui.alt_screen.half_page_down").empty());
+  CHECK(kb.KeysFor("tui.alt_screen.line_up").empty());
+  CHECK(kb.KeysFor("tui.alt_screen.line_down").empty());
+  CHECK(kb.KeysFor("tui.alt_screen.previous_prompt") ==
         std::vector<std::string>{"shift+ctrl+up", "ctrl+up"});
-  CHECK(kb.KeysFor("tui.altScreen.nextPrompt") ==
+  CHECK(kb.KeysFor("tui.alt_screen.next_prompt") ==
         std::vector<std::string>{"shift+ctrl+down", "ctrl+down"});
-  CHECK(kb.KeysFor("tui.altScreen.search") ==
+  CHECK(kb.KeysFor("tui.alt_screen.search") ==
         std::vector<std::string>{"shift+ctrl+f"});
-  CHECK(kb.KeysFor("tui.altScreen.searchNext") ==
+  CHECK(kb.KeysFor("tui.alt_screen.search_next") ==
         std::vector<std::string>{"enter", "ctrl+g"});
-  CHECK(kb.KeysFor("tui.altScreen.searchPrevious") ==
+  CHECK(kb.KeysFor("tui.alt_screen.search_previous") ==
         std::vector<std::string>{"shift+enter", "shift+ctrl+g"});
-  CHECK(kb.KeysFor("tui.altScreen.searchClose") ==
+  CHECK(kb.KeysFor("tui.alt_screen.search_close") ==
         std::vector<std::string>{"escape"});
 
   // 2. TerminalInputParser events match default bindings.
   const auto ctrl_shift_f = parser.Feed("\x1b[102;6u");
   REQUIRE(ctrl_shift_f.size() == 1);
-  CHECK(kb.Matches(ctrl_shift_f[0], "tui.altScreen.search"));
+  CHECK(kb.Matches(ctrl_shift_f[0], "tui.alt_screen.search"));
 
   const auto ctrl_g = parser.Feed("\x07");
   REQUIRE(ctrl_g.size() == 1);
-  CHECK(kb.Matches(ctrl_g[0], "tui.altScreen.searchNext"));
+  CHECK(kb.Matches(ctrl_g[0], "tui.alt_screen.search_next"));
 
   const auto enter = parser.Feed("\r");
   REQUIRE(enter.size() == 1);
-  CHECK(kb.Matches(enter[0], "tui.altScreen.searchNext"));
+  CHECK(kb.Matches(enter[0], "tui.alt_screen.search_next"));
 
   const auto shift_enter = parser.Feed("\x1b[13;2u");
   REQUIRE(shift_enter.size() == 1);
-  CHECK(kb.Matches(shift_enter[0], "tui.altScreen.searchPrevious"));
+  CHECK(kb.Matches(shift_enter[0], "tui.alt_screen.search_previous"));
 
   const auto ctrl_shift_g = parser.Feed("\x1b[103;6u");
   REQUIRE(ctrl_shift_g.size() == 1);
-  CHECK(kb.Matches(ctrl_shift_g[0], "tui.altScreen.searchPrevious"));
+  CHECK(kb.Matches(ctrl_shift_g[0], "tui.alt_screen.search_previous"));
 
   const auto esc = parser.Feed("\x1b");
   REQUIRE(esc.size() == 1);
-  CHECK(kb.Matches(esc[0], "tui.altScreen.searchClose"));
+  CHECK(kb.Matches(esc[0], "tui.alt_screen.search_close"));
 
   const auto ctrl_up = parser.Feed("\x1b[1;5A");
   REQUIRE(ctrl_up.size() == 1);
-  CHECK(kb.Matches(ctrl_up[0], "tui.altScreen.previousPrompt"));
+  CHECK(kb.Matches(ctrl_up[0], "tui.alt_screen.previous_prompt"));
 
   const auto ctrl_shift_up = parser.Feed("\x1b[1;6A");
   REQUIRE(ctrl_shift_up.size() == 1);
-  CHECK(kb.Matches(ctrl_shift_up[0], "tui.altScreen.previousPrompt"));
+  CHECK(kb.Matches(ctrl_shift_up[0], "tui.alt_screen.previous_prompt"));
 
   const auto ctrl_down = parser.Feed("\x1b[1;5B");
   REQUIRE(ctrl_down.size() == 1);
-  CHECK(kb.Matches(ctrl_down[0], "tui.altScreen.nextPrompt"));
+  CHECK(kb.Matches(ctrl_down[0], "tui.alt_screen.next_prompt"));
 
   const auto ctrl_shift_down = parser.Feed("\x1b[1;6B");
   REQUIRE(ctrl_shift_down.size() == 1);
-  CHECK(kb.Matches(ctrl_shift_down[0], "tui.altScreen.nextPrompt"));
+  CHECK(kb.Matches(ctrl_shift_down[0], "tui.alt_screen.next_prompt"));
 
   // 3. Unbound scroll actions accept user overrides with zero warnings.
   std::string err;
   kb.LoadFromJsonString(
       R"json({
-        "tui.altScreen.halfPageUp": "ctrl+u",
-        "tui.altScreen.halfPageDown": "ctrl+d",
-        "tui.altScreen.lineUp": "alt+k",
-        "tui.altScreen.lineDown": "alt+j"
+        "tui.alt_screen.half_page_up": "ctrl+u",
+        "tui.alt_screen.half_page_down": "ctrl+d",
+        "tui.alt_screen.line_up": "alt+k",
+        "tui.alt_screen.line_down": "alt+j"
       })json",
       &err);
   CHECK(err.empty());
   CHECK(kb.Warnings().empty());
-  CHECK(kb.KeysFor("tui.altScreen.halfPageUp") ==
+  CHECK(kb.KeysFor("tui.alt_screen.half_page_up") ==
         std::vector<std::string>{"ctrl+u"});
-  CHECK(kb.KeysFor("tui.altScreen.halfPageDown") ==
+  CHECK(kb.KeysFor("tui.alt_screen.half_page_down") ==
         std::vector<std::string>{"ctrl+d"});
-  CHECK(kb.KeysFor("tui.altScreen.lineUp") ==
+  CHECK(kb.KeysFor("tui.alt_screen.line_up") ==
         std::vector<std::string>{"alt+k"});
-  CHECK(kb.KeysFor("tui.altScreen.lineDown") ==
+  CHECK(kb.KeysFor("tui.alt_screen.line_down") ==
         std::vector<std::string>{"alt+j"});
 }
 
 TEST_CASE(
-    "Keybindings: Slice 9 app.clipboard.pasteImage default, parsing, and JSON "
+    "Keybindings: app.clipboard.paste_image default, parsing, and JSON "
     "override") {
   KeybindingsManager kb;
   TerminalInputParser parser;
 
   CHECK(kb.Definitions().size() == 90);
-  CHECK(kb.KeysFor("app.clipboard.pasteImage") ==
+  CHECK(kb.KeysFor("app.clipboard.paste_image") ==
         std::vector<std::string>{"ctrl+v"});
 
   const auto ctrl_v = parser.Feed("\x16");
   REQUIRE(ctrl_v.size() == 1);
-  CHECK(kb.Matches(ctrl_v[0], "app.clipboard.pasteImage"));
+  CHECK(kb.Matches(ctrl_v[0], "app.clipboard.paste_image"));
 
   const auto kitty_ctrl_v = parser.Feed("\x1b[118;5u");
   REQUIRE(kitty_ctrl_v.size() == 1);
-  CHECK(kb.Matches(kitty_ctrl_v[0], "app.clipboard.pasteImage"));
+  CHECK(kb.Matches(kitty_ctrl_v[0], "app.clipboard.paste_image"));
 
   std::string err;
-  kb.LoadFromJsonString(R"({"app.clipboard.pasteImage": "alt+v"})", &err);
+  kb.LoadFromJsonString(R"({"app.clipboard.paste_image": "alt+v"})", &err);
   CHECK(err.empty());
   CHECK(kb.Warnings().empty());
-  CHECK(kb.KeysFor("app.clipboard.pasteImage") ==
+  CHECK(kb.KeysFor("app.clipboard.paste_image") ==
         std::vector<std::string>{"alt+v"});
 
   err.clear();
-  kb.LoadFromJsonString(R"({"app.clipboard.pasteImage": ["ctrl+v", "alt+v"]})",
+  kb.LoadFromJsonString(R"({"app.clipboard.paste_image": ["ctrl+v", "alt+v"]})",
                         &err);
   CHECK(err.empty());
   CHECK(kb.Warnings().empty());
-  CHECK(kb.KeysFor("app.clipboard.pasteImage") ==
+  CHECK(kb.KeysFor("app.clipboard.paste_image") ==
         std::vector<std::string>{"ctrl+v", "alt+v"});
 
   err.clear();
-  kb.LoadFromJsonString(R"({"app.clipboard.pasteImage": []})", &err);
+  kb.LoadFromJsonString(R"({"app.clipboard.paste_image": []})", &err);
   CHECK(err.empty());
   CHECK(kb.Warnings().empty());
-  CHECK(kb.KeysFor("app.clipboard.pasteImage").empty());
+  CHECK(kb.KeysFor("app.clipboard.paste_image").empty());
 }
 
-TEST_CASE(
-    "Keybindings: 10 promoted app.tree.* defaults, parsing, and JSON "
-    "overrides") {
+TEST_CASE("Keybindings: app.tree.* defaults, parsing, and JSON overrides") {
   KeybindingsManager kb;
   TerminalInputParser parser;
 
   CHECK(kb.Definitions().size() == 90);
 
-  // 1. Default bindings match pi v1.6.0.
-  CHECK(kb.KeysFor("app.tree.foldOrUp") ==
+  // 1. Default bindings.
+  CHECK(kb.KeysFor("app.tree.fold_or_up") ==
         std::vector<std::string>{"ctrl+left", "alt+left"});
-  CHECK(kb.KeysFor("app.tree.unfoldOrDown") ==
+  CHECK(kb.KeysFor("app.tree.unfold_or_down") ==
         std::vector<std::string>{"ctrl+right", "alt+right"});
-  CHECK(kb.KeysFor("app.tree.toggleLabelTimestamp") ==
+  CHECK(kb.KeysFor("app.tree.toggle_label_timestamp") ==
         std::vector<std::string>{"shift+t"});
   CHECK(kb.KeysFor("app.tree.filter.default") ==
         std::vector<std::string>{"ctrl+d"});
-  CHECK(kb.KeysFor("app.tree.filter.noTools") ==
+  CHECK(kb.KeysFor("app.tree.filter.no_tools") ==
         std::vector<std::string>{"ctrl+t"});
-  CHECK(kb.KeysFor("app.tree.filter.userOnly") ==
+  CHECK(kb.KeysFor("app.tree.filter.user_only") ==
         std::vector<std::string>{"ctrl+u"});
-  CHECK(kb.KeysFor("app.tree.filter.labeledOnly") ==
+  CHECK(kb.KeysFor("app.tree.filter.labeled_only") ==
         std::vector<std::string>{"ctrl+l"});
   CHECK(kb.KeysFor("app.tree.filter.all") ==
         std::vector<std::string>{"ctrl+a"});
-  CHECK(kb.KeysFor("app.tree.filter.cycleForward") ==
+  CHECK(kb.KeysFor("app.tree.filter.cycle_forward") ==
         std::vector<std::string>{"ctrl+o"});
-  CHECK(kb.KeysFor("app.tree.filter.cycleBackward") ==
+  CHECK(kb.KeysFor("app.tree.filter.cycle_backward") ==
         std::vector<std::string>{"shift+ctrl+o"});
 
   // 2. TerminalInputParser events match default bindings.
@@ -824,73 +689,71 @@ TEST_CASE(
     REQUIRE(evs.size() == 1);
     CHECK(kb.Matches(evs[0], action));
   };
-  check_match("\x1b[1;5D", "app.tree.foldOrUp");
-  check_match("\x1b[1;3D", "app.tree.foldOrUp");
-  check_match("\x1b[1;5C", "app.tree.unfoldOrDown");
-  check_match("\x1b[1;3C", "app.tree.unfoldOrDown");
-  check_match("T", "app.tree.toggleLabelTimestamp");
-  check_match("\x1b[116;2u", "app.tree.toggleLabelTimestamp");
+  check_match("\x1b[1;5D", "app.tree.fold_or_up");
+  check_match("\x1b[1;3D", "app.tree.fold_or_up");
+  check_match("\x1b[1;5C", "app.tree.unfold_or_down");
+  check_match("\x1b[1;3C", "app.tree.unfold_or_down");
+  check_match("T", "app.tree.toggle_label_timestamp");
+  check_match("\x1b[116;2u", "app.tree.toggle_label_timestamp");
   check_match("\x04", "app.tree.filter.default");
-  check_match("\x14", "app.tree.filter.noTools");
-  check_match("\x15", "app.tree.filter.userOnly");
-  check_match("\x0c", "app.tree.filter.labeledOnly");
+  check_match("\x14", "app.tree.filter.no_tools");
+  check_match("\x15", "app.tree.filter.user_only");
+  check_match("\x0c", "app.tree.filter.labeled_only");
   check_match("\x01", "app.tree.filter.all");
-  check_match("\x0f", "app.tree.filter.cycleForward");
-  check_match("\x1b[111;6u", "app.tree.filter.cycleBackward");
+  check_match("\x0f", "app.tree.filter.cycle_forward");
+  check_match("\x1b[111;6u", "app.tree.filter.cycle_backward");
 
   // 3. Custom overrides via keybindings.json apply with zero warnings.
   std::string err;
   kb.LoadFromJsonString(
       R"json({
-        "app.tree.foldOrUp": "alt+h",
-        "app.tree.unfoldOrDown": "alt+l",
-        "app.tree.toggleLabelTimestamp": "alt+t",
+        "app.tree.fold_or_up": "alt+h",
+        "app.tree.unfold_or_down": "alt+l",
+        "app.tree.toggle_label_timestamp": "alt+t",
         "app.tree.filter.default": "ctrl+0",
-        "app.tree.filter.noTools": "ctrl+1",
-        "app.tree.filter.userOnly": "ctrl+2",
-        "app.tree.filter.labeledOnly": "ctrl+3",
+        "app.tree.filter.no_tools": "ctrl+1",
+        "app.tree.filter.user_only": "ctrl+2",
+        "app.tree.filter.labeled_only": "ctrl+3",
         "app.tree.filter.all": "ctrl+4",
-        "app.tree.filter.cycleForward": "tab",
-        "app.tree.filter.cycleBackward": "shift+tab"
+        "app.tree.filter.cycle_forward": "tab",
+        "app.tree.filter.cycle_backward": "shift+tab"
       })json",
       &err);
   CHECK(err.empty());
   CHECK(kb.Warnings().empty());
-  CHECK(kb.KeysFor("app.tree.foldOrUp") == std::vector<std::string>{"alt+h"});
-  CHECK(kb.KeysFor("app.tree.unfoldOrDown") ==
+  CHECK(kb.KeysFor("app.tree.fold_or_up") == std::vector<std::string>{"alt+h"});
+  CHECK(kb.KeysFor("app.tree.unfold_or_down") ==
         std::vector<std::string>{"alt+l"});
-  CHECK(kb.KeysFor("app.tree.toggleLabelTimestamp") ==
+  CHECK(kb.KeysFor("app.tree.toggle_label_timestamp") ==
         std::vector<std::string>{"alt+t"});
   CHECK(kb.KeysFor("app.tree.filter.default") ==
         std::vector<std::string>{"ctrl+0"});
-  CHECK(kb.KeysFor("app.tree.filter.noTools") ==
+  CHECK(kb.KeysFor("app.tree.filter.no_tools") ==
         std::vector<std::string>{"ctrl+1"});
-  CHECK(kb.KeysFor("app.tree.filter.userOnly") ==
+  CHECK(kb.KeysFor("app.tree.filter.user_only") ==
         std::vector<std::string>{"ctrl+2"});
-  CHECK(kb.KeysFor("app.tree.filter.labeledOnly") ==
+  CHECK(kb.KeysFor("app.tree.filter.labeled_only") ==
         std::vector<std::string>{"ctrl+3"});
   CHECK(kb.KeysFor("app.tree.filter.all") ==
         std::vector<std::string>{"ctrl+4"});
-  CHECK(kb.KeysFor("app.tree.filter.cycleForward") ==
+  CHECK(kb.KeysFor("app.tree.filter.cycle_forward") ==
         std::vector<std::string>{"tab"});
-  CHECK(kb.KeysFor("app.tree.filter.cycleBackward") ==
+  CHECK(kb.KeysFor("app.tree.filter.cycle_backward") ==
         std::vector<std::string>{"shift+tab"});
 }
 
-TEST_CASE(
-    "Keybindings: 5 promoted app.session.* defaults, parsing, and JSON "
-    "overrides") {
+TEST_CASE("Keybindings: app.session.* defaults, parsing, and JSON overrides") {
   KeybindingsManager kb;
   TerminalInputParser parser;
 
-  CHECK(kb.KeysFor("app.session.togglePath") ==
+  CHECK(kb.KeysFor("app.session.toggle_path") ==
         std::vector<std::string>{"ctrl+p"});
-  CHECK(kb.KeysFor("app.session.toggleSort") ==
+  CHECK(kb.KeysFor("app.session.toggle_sort") ==
         std::vector<std::string>{"ctrl+s"});
-  CHECK(kb.KeysFor("app.session.toggleNamedFilter") ==
+  CHECK(kb.KeysFor("app.session.toggle_named_filter") ==
         std::vector<std::string>{"ctrl+n"});
   CHECK(kb.KeysFor("app.session.rename") == std::vector<std::string>{"ctrl+r"});
-  CHECK(kb.KeysFor("app.session.deleteNoninvasive") ==
+  CHECK(kb.KeysFor("app.session.delete_noninvasive") ==
         std::vector<std::string>{"ctrl+backspace"});
 
   const auto check_match = [&](std::string_view bytes,
@@ -899,47 +762,46 @@ TEST_CASE(
     REQUIRE(evs.size() == 1);
     CHECK(kb.Matches(evs[0], action));
   };
-  check_match("\x10", "app.session.togglePath");
-  check_match("\x13", "app.session.toggleSort");
-  check_match("\x0e", "app.session.toggleNamedFilter");
+  check_match("\x10", "app.session.toggle_path");
+  check_match("\x13", "app.session.toggle_sort");
+  check_match("\x0e", "app.session.toggle_named_filter");
   check_match("\x12", "app.session.rename");
-  check_match("\x1b[127;5u", "app.session.deleteNoninvasive");
-  check_match("\x1b[27;5;127~", "app.session.deleteNoninvasive");
+  check_match("\x1b[127;5u", "app.session.delete_noninvasive");
+  check_match("\x1b[27;5;127~", "app.session.delete_noninvasive");
 
   std::string err;
   kb.LoadFromJsonString(
       R"json({
-        "app.session.togglePath": "alt+p",
-        "app.session.toggleSort": "alt+s",
-        "app.session.toggleNamedFilter": "alt+n",
+        "app.session.toggle_path": "alt+p",
+        "app.session.toggle_sort": "alt+s",
+        "app.session.toggle_named_filter": "alt+n",
         "app.session.rename": ["f2", "ctrl+r"],
-        "app.session.deleteNoninvasive": []
+        "app.session.delete_noninvasive": []
       })json",
       &err);
   CHECK(err.empty());
   CHECK(kb.Warnings().empty());
-  CHECK(kb.KeysFor("app.session.togglePath") ==
+  CHECK(kb.KeysFor("app.session.toggle_path") ==
         std::vector<std::string>{"alt+p"});
-  CHECK(kb.KeysFor("app.session.toggleSort") ==
+  CHECK(kb.KeysFor("app.session.toggle_sort") ==
         std::vector<std::string>{"alt+s"});
-  CHECK(kb.KeysFor("app.session.toggleNamedFilter") ==
+  CHECK(kb.KeysFor("app.session.toggle_named_filter") ==
         std::vector<std::string>{"alt+n"});
   CHECK(kb.KeysFor("app.session.rename") ==
         std::vector<std::string>{"f2", "ctrl+r"});
-  CHECK(kb.KeysFor("app.session.deleteNoninvasive").empty());
+  CHECK(kb.KeysFor("app.session.delete_noninvasive").empty());
 }
 
-TEST_CASE(
-    "Keybindings: 4 promoted Slice 13 defaults, parsing, and JSON overrides") {
+TEST_CASE("Keybindings: app.models.* defaults, parsing, and JSON overrides") {
   KeybindingsManager kb;
   TerminalInputParser parser;
 
   CHECK(kb.Definitions().size() == 90);
-  CHECK(kb.KeysFor("app.models.reorderUp") ==
+  CHECK(kb.KeysFor("app.models.reorder_up") ==
         std::vector<std::string>{"alt+up"});
-  CHECK(kb.KeysFor("app.models.reorderDown") ==
+  CHECK(kb.KeysFor("app.models.reorder_down") ==
         std::vector<std::string>{"alt+down"});
-  CHECK(kb.KeysFor("app.models.toggleProvider") ==
+  CHECK(kb.KeysFor("app.models.toggle_provider") ==
         std::vector<std::string>{"ctrl+p"});
   CHECK(kb.KeysFor("app.thinking.save") == std::vector<std::string>{"ctrl+s"});
 
@@ -949,31 +811,31 @@ TEST_CASE(
     REQUIRE(evs.size() == 1);
     CHECK(kb.Matches(evs[0], action));
   };
-  check_match("\x1b[1;3A", "app.models.reorderUp");
-  check_match("\x1b[1;3:1A", "app.models.reorderUp");
-  check_match("\x1b[1;3B", "app.models.reorderDown");
-  check_match("\x1b[1;3:1B", "app.models.reorderDown");
-  check_match("\x10", "app.models.toggleProvider");
-  check_match("\x1b[112;5u", "app.models.toggleProvider");
+  check_match("\x1b[1;3A", "app.models.reorder_up");
+  check_match("\x1b[1;3:1A", "app.models.reorder_up");
+  check_match("\x1b[1;3B", "app.models.reorder_down");
+  check_match("\x1b[1;3:1B", "app.models.reorder_down");
+  check_match("\x10", "app.models.toggle_provider");
+  check_match("\x1b[112;5u", "app.models.toggle_provider");
   check_match("\x13", "app.thinking.save");
   check_match("\x1b[115;5u", "app.thinking.save");
 
   std::string err;
   kb.LoadFromJsonString(
       R"json({
-        "app.models.reorderUp": "alt+k",
-        "app.models.reorderDown": ["alt+j", "ctrl+down"],
-        "app.models.toggleProvider": "alt+p",
+        "app.models.reorder_up": "alt+k",
+        "app.models.reorder_down": ["alt+j", "ctrl+down"],
+        "app.models.toggle_provider": "alt+p",
         "app.thinking.save": []
       })json",
       &err);
   CHECK(err.empty());
   CHECK(kb.Warnings().empty());
-  CHECK(kb.KeysFor("app.models.reorderUp") ==
+  CHECK(kb.KeysFor("app.models.reorder_up") ==
         std::vector<std::string>{"alt+k"});
-  CHECK(kb.KeysFor("app.models.reorderDown") ==
+  CHECK(kb.KeysFor("app.models.reorder_down") ==
         std::vector<std::string>{"alt+j", "ctrl+down"});
-  CHECK(kb.KeysFor("app.models.toggleProvider") ==
+  CHECK(kb.KeysFor("app.models.toggle_provider") ==
         std::vector<std::string>{"alt+p"});
   CHECK(kb.KeysFor("app.thinking.save").empty());
 }

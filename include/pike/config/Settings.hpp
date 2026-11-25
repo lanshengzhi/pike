@@ -29,20 +29,13 @@ enum class QueueDeliveryMode : std::uint8_t {
   kAll,
 };
 
-enum class ProviderProtocol : std::uint8_t {
-  kAnthropicMessages = 0,
-  kOpenAiResponses,
-  kGeminiGenerateContent,
-  kOpenAiChatCompletions,
-};
-
-[[nodiscard]] std::string_view ProviderProtocolName(
-    ProviderProtocol protocol) noexcept;
-[[nodiscard]] std::optional<ProviderProtocol> ParseProviderProtocol(
+[[nodiscard]] std::string_view QueueDeliveryModeName(
+    QueueDeliveryMode mode) noexcept;
+[[nodiscard]] std::optional<QueueDeliveryMode> ParseQueueDeliveryMode(
     std::string_view value) noexcept;
 
 struct ProviderEndpointConfig {
-  ProviderProtocol protocol{ProviderProtocol::kAnthropicMessages};
+  std::string protocol{"anthropic_messages"};
   std::string base_url{};
   std::string api_key_env{};
   std::map<std::string, std::string> extra_headers{};
@@ -128,7 +121,7 @@ struct MarkdownSettings {
 };
 
 // Client TUI preferences grouped under `"tui"` in `config.json` so engine
-// configuration stays decoupled from terminal rendering details (ADR-0014).
+// configuration stays decoupled from terminal rendering details (ADR-0001).
 struct TuiSettings {
   std::optional<std::string> default_provider{};
   std::map<std::string, std::string> model_thinking_levels{};
@@ -157,7 +150,7 @@ struct TuiSettings {
   bool operator==(const TuiSettings&) const = default;
 };
 
-// Declarative snake_case `config.json` model (ADR-0014). Unknown keys emit a
+// Declarative snake_case `config.json` model (ADR-0001). Unknown keys emit a
 // `ResourceDiagnostic` warning without aborting load.
 struct Settings {
   std::optional<std::string> default_model{};
@@ -206,8 +199,6 @@ struct LoadedSettings {
 [[nodiscard]] bool IsToolModifier(std::string_view entry) noexcept;
 [[nodiscard]] std::vector<std::string> ApplyToolModifiers(
     const std::vector<std::string>& base,
-    const std::vector<std::string>& entries);
-[[nodiscard]] std::vector<std::string> ResolveDefaultTools(
     const std::vector<std::string>& entries);
 
 // Partial update written to `<config_dir>/config.json` while preserving any

@@ -49,7 +49,7 @@ std::optional<std::int64_t> ParseResponseId(const McpIncoming& frame) noexcept {
 
 }  // namespace
 
-// Non-blocking MCP stdio transport (ADR-0012): McpPeer owns the JSON-RPC
+// Non-blocking MCP stdio transport (ADR-0001): McpPeer owns the JSON-RPC
 // conversation; this Impl owns the child process, stdin/stdout pipes, stderr
 // capture, recording seam, and multiplexed pending request table.
 struct McpStdioClient::Impl {

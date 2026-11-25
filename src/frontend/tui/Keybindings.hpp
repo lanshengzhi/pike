@@ -20,9 +20,8 @@ struct KeybindingConflict {
   std::vector<std::string> actions{};
 };
 
-// Manages pi v1.6.0-compatible keybindings (`<agent-dir>/keybindings.json`),
-// three-state key triage (supported / deferred-or-excluded silent interop /
-// unknown warning), conflict reporting, InputEvent matching, and `/hotkeys`
+// Manages TUI keybindings (`<agent-dir>/keybindings.json`), unknown-key
+// diagnostics, conflict reporting, InputEvent matching, and `/hotkeys`
 // formatting.
 class KeybindingsManager {
  public:
@@ -71,8 +70,9 @@ class KeybindingsManager {
   std::vector<std::string> warnings_{};
 };
 
-// Formats an InputEvent as a canonical pi key ID (e.g. "shift+tab", "alt+up",
-// "ctrl+o", "enter"), or empty string for non-key / plain multi-char text.
+// Formats an InputEvent as a canonical key ID (e.g. "shift+tab", "alt+up",
+// "ctrl+o", "page_up", "enter"), or empty string for non-key / plain multi-char
+// text.
 [[nodiscard]] std::string CanonicalKeyId(const InputEvent& event);
 
 // Normalizes a user key ID string (e.g. "Shift+Ctrl+P" -> "shift+ctrl+p").

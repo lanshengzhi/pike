@@ -204,27 +204,19 @@ std::vector<std::string> SplitCsvTokens(
   return out;
 }
 
-pike::ai::WireProtocol ToWireProtocol(
-    pike::config::ProviderProtocol proto) noexcept {
-  switch (proto) {
-    case pike::config::ProviderProtocol::kAnthropicMessages:
-      return pike::ai::WireProtocol::kAnthropicMessages;
-    case pike::config::ProviderProtocol::kOpenAiResponses:
-      return pike::ai::WireProtocol::kOpenAiResponses;
-    case pike::config::ProviderProtocol::kGeminiGenerateContent:
-      return pike::ai::WireProtocol::kGeminiGenerateContent;
-    case pike::config::ProviderProtocol::kOpenAiChatCompletions:
-      return pike::ai::WireProtocol::kOpenAiChatCompletions;
-  }
-  return pike::ai::WireProtocol::kOpenAiChatCompletions;
-}
-
 pike::ai::ModelRouter::Config BuildRouterConfig(
-    const pike::config::Settings& merged) {
+    const pike::config::Settings& merged,
+    std::vector<std::string>& diagnostics) {
   pike::ai::ModelRouter::Config cfg;
   for (const auto& [name, ep] : merged.providers) {
+    auto proto = pike::ai::ParseProviderProtocol(ep.protocol);
+    if (!proto.has_value()) {
+      diagnostics.push_back("invalid config.json provider protocol '" +
+                            ep.protocol + "' for provider '" + name + "'");
+      proto = pike::ai::ProviderProtocol::kAnthropicMessages;
+    }
     cfg.providers.emplace(name, pike::ai::ProviderRouteConfig{
-                                    .protocol = ToWireProtocol(ep.protocol),
+                                    .protocol = *proto,
                                     .base_url = ep.base_url,
                                     .api_key_env = ep.api_key_env,
                                     .extra_headers = ep.extra_headers,
@@ -234,11 +226,6 @@ pike::ai::ModelRouter::Config BuildRouterConfig(
     cfg.default_model = *merged.default_model;
   }
   return cfg;
-}
-
-bool IsBuiltinProviderName(std::string_view p) noexcept {
-  return p == "anthropic" || p == "openai" || p == "gemini" ||
-         p == "openrouter";
 }
 
 }  // namespace
@@ -398,10 +385,11 @@ struct FrontendRuntime::Impl {
       return pike::Ok();
     }
 
-    pike::ai::ModelRouter::Config router_cfg = BuildRouterConfig(merged);
+    pike::ai::ModelRouter::Config router_cfg =
+        BuildRouterConfig(merged, startup_diagnostics);
     if (provider_env != nullptr && *provider_env != '\0') {
       const std::string_view penv{provider_env};
-      if (!IsBuiltinProviderName(penv) &&
+      if (!pike::ai::IsBuiltinProvider(penv) &&
           !router_cfg.providers.contains(std::string{penv})) {
         return pike::Fail(
             pike::ErrorCode::kInvalidArgument,
@@ -1155,7 +1143,7 @@ pike::Result<std::vector<pike::ai::ModelInfo>> FrontendRuntime::DiscoverModels(
   }
   if (provider_env != nullptr && *provider_env != '\0') {
     const std::string_view penv{provider_env};
-    if (!IsBuiltinProviderName(penv) &&
+    if (!pike::ai::IsBuiltinProvider(penv) &&
         !merged.providers.contains(std::string{penv})) {
       return pike::Fail(
           pike::ErrorCode::kInvalidArgument,

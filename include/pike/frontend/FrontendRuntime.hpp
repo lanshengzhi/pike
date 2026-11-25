@@ -31,7 +31,7 @@ namespace pike::frontend {
 //
 // Frontends include only this header plus the sanctioned pike_session protocol
 // surface (SessionCommand, ReadModel, SessionDirectory, etc.) and never need
-// to wire pike_ai or pike_tools directly (ADR-0004).
+// to wire pike_ai or pike_tools directly (ADR-0002).
 class FrontendRuntime {
  public:
   using OAuthPromptCallback =
@@ -63,15 +63,17 @@ class FrontendRuntime {
     // Explicit `--thinking <level>` override (takes precedence over
     // `:<thinking>` suffixes on `--model` or `--models`).
     std::optional<pike::ai::ThinkingLevel> thinking_level{};
-    // When true (interactive TUI and `--mode rpc`), Open() returns immediately
-    // without blocking on MCP server initialization and projects MCP
-    // readiness/diagnostics into the active session ReadModel once complete.
+    // When true (interactive TUI, `pike acp`, and `pike daemon`), Open()
+    // returns immediately without blocking on MCP server initialization and
+    // projects MCP readiness/diagnostics into the active session ReadModel once
+    // complete.
     bool async_mcp_startup{false};
     // Offline mode (`--offline` / `PIKE_OFFLINE=1`): disables network catalog
     // refresh operations and keeps startup/refresh deterministic.
     bool offline{false};
-    // PolicyGate mode (`kFailClosedDeny` in PrintMode unless `--approve` is
-    // passed; `kInteractiveAsk` in TUI/RPC unless `--approve` is passed).
+    // PolicyGate mode (`kFailClosedDeny` in `pike exec` unless `--approve` is
+    // passed; `kInteractiveAsk` in TUI/ACP/daemon unless `--approve` is
+    // passed).
     pike::session::ApprovalPolicyMode approval_mode{
         pike::session::ApprovalPolicyMode::kInteractiveAsk};
     // When false (used by `pike acp` and `pike daemon`), initializes
@@ -91,9 +93,9 @@ class FrontendRuntime {
   [[nodiscard]] static pike::Result<std::unique_ptr<FrontendRuntime>> Open(
       Options options, OAuthPromptCallback on_oauth = {});
 
-  // Discovers available chat models for `--list-models [search]`. Uses
-  // MockAdapter when `PIKE_PROVIDER=mock`, otherwise queries the local Model
-  // Gateway.
+  // Discovers available chat models for `pike models [search]`. Uses
+  // MockAdapter when `PIKE_PROVIDER=mock`, otherwise returns the built-in
+  // catalog merged with configured provider overrides.
   [[nodiscard]] static pike::Result<std::vector<pike::ai::ModelInfo>>
   DiscoverModels(bool offline = false);
 
@@ -113,8 +115,8 @@ class FrontendRuntime {
   // Cycles to the next (or previous when `backward == true`) model in the
   // active scope (ScopedModels if non-empty, otherwise AvailableModels /
   // ModelIds), applying any scoped thinking level or clamping the current
-  // thinking level to the chosen model's capabilities (matching pi's
-  // AgentSession.cycleModel()). Returns nullopt when cycling is a no-op.
+  // thinking level to the chosen model's capabilities. Returns nullopt when
+  // cycling is a no-op.
   [[nodiscard]] pike::Result<std::optional<ModelCycleResult>> CycleModel(
       bool backward = false);
 
@@ -122,14 +124,13 @@ class FrontendRuntime {
   // Session().CurrentModelInfo() to AvailableModels()).
   [[nodiscard]] std::optional<pike::ai::ModelInfo> CurrentModelInfo() const;
 
-  // Returns the thinking levels supported by the active model (matching pi's
-  // AgentSession.getAvailableThinkingLevels()).
+  // Returns the thinking levels supported by the active model.
   [[nodiscard]] std::vector<pike::ai::ThinkingLevel> AvailableThinkingLevels()
       const;
 
-  // Cycles to the next supported thinking level for the active model (matching
-  // pi's AgentSession.cycleThinkingLevel()). Returns nullopt when the active
-  // model does not support reasoning or exposes at most one level.
+  // Cycles to the next supported thinking level for the active model. Returns
+  // nullopt when the active model does not support reasoning or exposes at most
+  // one level.
   [[nodiscard]] pike::Result<std::optional<pike::ai::ThinkingLevel>>
   CycleThinkingLevel();
 

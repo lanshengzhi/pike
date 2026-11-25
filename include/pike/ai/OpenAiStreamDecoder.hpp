@@ -20,7 +20,7 @@ namespace pike::ai {
 // Indexed tool-call argument fragments are reassembled per index and emitted
 // as complete ToolCall events before the finish event. Opaque thinking/text
 // signatures, OpenRouter-style reasoning_details, and granular cache/cost
-// usage fields are decoded losslessly (ADR-0011).
+// usage fields are decoded losslessly.
 class OpenAiStreamDecoder {
  public:
   using EventCallback = std::function<void(const StreamEvent&)>;

@@ -12,8 +12,8 @@
 
 namespace pike::session {
 
-// Listing projection for session selectors, `pike sessions`, and `--session`
-// resolution backed by `SqliteSessionStore` (ADR-0004, ADR-0014).
+// Listing projection for session selectors, `pike session`, and `--session`
+// resolution backed by `SqliteSessionStore` (ADR-0001, ADR-0002).
 struct SessionSummary {
   std::string session_id{};
   // Unique session locator (`<db_path>#<session_id>`).
@@ -23,7 +23,7 @@ struct SessionSummary {
   // Optional parent session locator (`<db_path>#<parent_id>` or ID) when
   // created via fork/clone or subagent delegation.
   std::string parent_session_path{};
-  // Session role: "root", "explore", "worker", or "reviewer" (ADR-0014).
+  // Session role: "root", "explore", "worker", or "reviewer" (ADR-0001).
   std::string agent_role{"root"};
   // Isolated git worktree path when provisioned for a worker subagent.
   std::string worktree_path{};
@@ -115,7 +115,7 @@ SplitSessionLocator(std::string_view locator);
     std::string_view session_id, std::string_view cwd = {},
     std::string_view session_dir = {});
 
-// Standalone `pike_session_v1` JSONL export for CLI `--export <session> [out]`.
+// Standalone `pike_session_v1` JSONL export for `pike session export`.
 // Exports a session (by ID, prefix, `<db>#<id>` locator, or `.jsonl` file) to
 // `output_path` (default `pike-session-<id>.jsonl` in `cwd`).
 [[nodiscard]] Result<std::string> ExportSessionToJsonl(

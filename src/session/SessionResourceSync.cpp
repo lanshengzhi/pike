@@ -82,8 +82,14 @@ void RebuildSystemPromptForSnapshot(
     const pike::tools::ToolPipeline& pipeline,
     const pike::config::ResourceSnapshot& snapshot) {
   std::vector<std::string> selected_tools;
+  std::map<std::string, std::string> tool_snippets;
   for (const pike::ai::ToolSchema& schema : pipeline.ToolSchemas()) {
     selected_tools.push_back(schema.name);
+    if (const std::string_view snippet =
+            pike::tools::BuiltinToolPromptSnippet(schema.name);
+        !snippet.empty()) {
+      tool_snippets.emplace(schema.name, std::string{snippet});
+    }
   }
   const bool has_mcp_tools =
       config.mcp_runtime != nullptr && config.mcp_runtime->HasTools();
@@ -95,6 +101,7 @@ void RebuildSystemPromptForSnapshot(
       .append_system_prompt =
           JoinAppendSystemPrompts(snapshot.append_system_prompt),
       .selected_tools = std::move(selected_tools),
+      .tool_snippets = std::move(tool_snippets),
       .has_mcp_tools = has_mcp_tools,
       .mcp_servers_section = mcp_section,
       .cwd = snapshot.cwd,

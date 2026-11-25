@@ -13,7 +13,7 @@ struct TextDelta {
 };
 
 // Opaque provider signature associated with assistant text output. Retained
-// verbatim in assistant history for multi-turn replay (ADR-0011).
+// verbatim in assistant history for multi-turn replay.
 struct TextSignature {
   std::string signature{};
   bool operator==(const TextSignature&) const = default;
@@ -25,28 +25,27 @@ struct ReasoningDelta {
 };
 
 // Opaque provider signature for the current thinking block (Anthropic
-// signature_delta, OpenRouter reasoning_details, or gateway reasoning
+// signature_delta, OpenRouter reasoning_details, or provider reasoning
 // signature). Retained verbatim in assistant history for multi-turn replay.
 struct ThinkingSignature {
   std::string signature{};
   bool operator==(const ThinkingSignature&) const = default;
 };
 
-// Per-component USD cost breakdown for one model turn (ADR-0011).
+// Per-component USD cost breakdown for one model turn.
 struct TokenCost {
   double input{0.0};
   double output{0.0};
   double cache_read{0.0};
   double cache_write{0.0};
   double total{0.0};
-  // True when `total` was reported directly by the gateway/provider rather
+  // True when `total` was reported directly by the provider rather
   // than derived from catalog pricing.
   bool total_from_provider{false};
   bool operator==(const TokenCost&) const = default;
 };
 
-// Granular token usage, prompt-cache accounting, and optional cost breakdown
-// matching pi's Usage contract (ADR-0011).
+// Granular token usage, prompt-cache accounting, and optional cost breakdown.
 struct TokenUsage {
   // Non-cached input tokens (prompt tokens excluding cache_read/cache_write).
   std::int64_t input{0};

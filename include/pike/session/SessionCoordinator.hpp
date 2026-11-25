@@ -48,13 +48,13 @@ class SqliteSessionStore;
 class WorkspaceEngine;
 
 // Frontend-described intent for which session a coordinator should open
-// (GLOSSARY.md "Session Command" boundary, ADR-0004, ADR-0009). Frontends
-// pass this instead of naming JournalWriter or ConversationHistory: directory
-// resolution, `.jsonl` opening, forking, and `--no-session` handling all live
+// (GLOSSARY.md "Session Command" boundary, ADR-0002). Frontends pass this
+// instead of naming SqliteSessionStore or ConversationHistory: directory
+// resolution, session opening, forking, and `--no-session` handling all live
 // inside pike_session.
 struct SessionOpenSpec {
   enum class Mode : std::uint8_t {
-    kNew = 0,    // Fresh session (lazy `.jsonl` creation on first commit).
+    kNew = 0,    // Fresh session (lazy persistence on first commit).
     kContinue,   // Continue most recent session for cwd, or create new.
     kOpen,       // Open by file path or full/partial ID (`--session`).
     kFork,       // Fork source path or ID into cwd (`--fork`).
@@ -188,7 +188,7 @@ struct RecoveryConfig {
 // unit tests) so SessionCoordinator can project `/mcp` state, render the
 // `<mcp_servers>` system-prompt section, and execute cancellable MCP reloads
 // and management commands without owning McpHost or HttpClient directly
-// (ADR-0004, ADR-0012).
+// (ADR-0001, ADR-0002).
 class McpRuntimePort {
  public:
   using ReloadCallback =
@@ -223,10 +223,9 @@ class SessionCoordinator {
  public:
   struct Config {
     std::string system_prompt{};
-    // Optional structured system prompt sections built from pike_config. When
-    // non-empty, PromptRun diffs these sections against the active branch's
-    // replayed SystemMessageRecord and commits incremental JSONL v3 `system`
-    // section deltas automatically (ADR-0008, ADR-0009).
+    // Optional structured system prompt sections built from pike_config.
+    // PromptRun freezes them in SessionGenesisRecord and appends mid-session
+    // changes as RuntimeContextDeltaRecord entries (ADR-0002).
     std::vector<pike::config::SystemPromptSection> system_prompt_sections{};
     std::string model{};
     std::string provider{};
@@ -292,17 +291,17 @@ class SessionCoordinator {
   SessionCoordinator& operator=(SessionCoordinator&&) = delete;
 
   // Opens the durable or in-memory session described by `spec` and returns a
-  // coordinator that owns the journal writer and conversation history. This is
-  // the only session-lifecycle entrypoint frontends use (ADR-0004).
+  // coordinator that owns the session store handle and conversation history.
+  // Session lifecycle entrypoint used by WorkspaceEngine and tests (ADR-0002).
   [[nodiscard]] static pike::Result<std::unique_ptr<SessionCoordinator>> Open(
       pike::EventLoop& loop, pike::ai::ProviderAdapter& adapter,
       pike::tools::ToolPipeline& pipeline, Config config, SessionOpenSpec spec);
 
   // Admits one explicit intent without blocking inside EventLoop::RunUntil
-  // (ADR-0012). SubmitPrompt, RunUserBash, and CompactSession admit work and
+  // (ADR-0001). SubmitPrompt, RunUserBash, and CompactSession admit work and
   // return immediately while publishing ReadModel patches asynchronously as
   // the reactor advances; terminal Prompt Run outcomes (completed/aborted/
-  // error, ADR-0007) are published via RunFinished on the Read Model stream.
+  // error, ADR-0003) are published via RunFinished on the Read Model stream.
   // SubmitPrompt while a run is active queues (never rejects) the message.
   [[nodiscard]] pike::Result<void> Submit(const SessionCommand& command);
 

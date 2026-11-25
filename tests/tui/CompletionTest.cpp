@@ -87,7 +87,7 @@ TEST_CASE(
   CHECK(inside->replace_end == 5);
 
   // Accepting a command inserts a trailing space so the caret is ready for
-  // arguments (pi parity: applyCompletion appends "/" + name + " ").
+  // arguments.
   const CompletionInsertion ins = FormatCompletionInsertion(
       *request,
       CompletionItem{.label = "/model  switch model", .insert = "/model"});

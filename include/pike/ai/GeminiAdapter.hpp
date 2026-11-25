@@ -16,7 +16,7 @@ namespace pike::ai {
 // supporting `systemInstruction`, `functionDeclarations` / `functionCall` /
 // `functionResponse`, `thinkingConfig`, `thoughtSignature` preservation across
 // thought/text/tool parts, multimodal `inlineData`, and cached/thought token
-// usage accounting (ADR-0014).
+// usage accounting (ADR-0001).
 class GeminiAdapter final : public ProviderAdapter {
  public:
   struct Config {

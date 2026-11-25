@@ -125,13 +125,13 @@ struct LoadMcpConfigOptions {
   bool project_trusted{false};
 };
 
-// Loads MCP server definitions in `mcpServers` wire format.
+// Loads MCP server definitions in `mcp_servers` wire format.
 // Resolution order:
 //   1. $PIKE_MCP_CONFIG (explicitly named file; missing is an error)
 //   2. `<config_dir>/mcp.json` (user scope; missing is empty)
 //      merged with `<cwd>/.pike/mcp.json` when `options.project_trusted` is
 //      true. Project entries may either define/replace a full server or carry
-//      override-only policy fields (`enabled`, `exposure`, `toolExposure`,
+//      override-only policy fields (`enabled`, `exposure`, `tool_exposure`,
 //      `description`) for a matching user-level server.
 [[nodiscard]] Result<McpConfig> LoadMcpConfig(
     const LoadMcpConfigOptions& options = {});

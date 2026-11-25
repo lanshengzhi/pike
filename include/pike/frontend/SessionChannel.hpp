@@ -56,7 +56,8 @@ class ChannelSubscription {
 };
 
 // Transport-agnostic protocol seam between interactive/headless clients
-// (`pike_tui`, `pike exec --connect`) and `WorkspaceEngine` (ADR-0014).
+// (`pike_tui`, `pike exec --connect`) and `WorkspaceEngine` (ADR-0001,
+// ADR-0002).
 class SessionChannel {
  public:
   using EventCallback =

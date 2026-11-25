@@ -26,7 +26,7 @@
 
 namespace pike::config {
 
-// ---- Declarative snake_case config.json Wire Structs (ADR-0014) ------------
+// ---- Declarative snake_case config.json Wire Structs (ADR-0001) ------------
 // Named (not anonymous) so glaze reflection instantiates cleanly across TUs.
 namespace config_wire {
 
@@ -152,14 +152,6 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr std::string_view kCoreToolNames[] = {
-    "read",         "bash",           "edit",
-    "write",        "grep",           "find",
-    "ls",           "session_search", "exec_command",
-    "write_stdin",  "manage_process", "apply_patch",
-    "repo_outline", "read_symbol",
-};
-
 constexpr glz::opts kWireReadOpts{.error_on_unknown_keys = false};
 
 constexpr std::string_view kGlobalOnlyKeys[] = {
@@ -186,20 +178,46 @@ void EmitError(std::vector<ResourceDiagnostic>& diagnostics,
   });
 }
 
+template <typename T>
+struct UnwrapOptional {
+  using Type = T;
+};
+template <typename T>
+struct UnwrapOptional<std::optional<T>> {
+  using Type = T;
+};
+
+template <typename T>
+struct StringMapValue {
+  static constexpr bool kIsMap = false;
+  using Type = void;
+};
+template <typename V>
+struct StringMapValue<std::map<std::string, V>> {
+  static constexpr bool kIsMap = true;
+  using Type = V;
+};
+
+template <typename T>
+inline constexpr bool kIsNestedWireStruct =
+    std::is_aggregate_v<T> && std::is_class_v<T> &&
+    !std::is_same_v<T, std::string>;
+
 template <typename WireT>
-void ValidateObjectKeys(const glz::generic::object_t& obj,
-                        std::string_view prefix, const std::string& path,
-                        std::string_view scope_label,
-                        std::vector<ResourceDiagnostic>& diagnostics) {
+void ValidateConfigTreeKeys(const glz::generic::object_t& obj,
+                            const std::string& path,
+                            std::string_view scope_label,
+                            std::vector<ResourceDiagnostic>& diagnostics,
+                            std::string_view prefix = {}) {
   constexpr auto kWireKeys = glz::reflect<WireT>::keys;
+  constexpr std::size_t kFieldCount = glz::reflect<WireT>::size;
+
   for (const auto& [key, val] : obj) {
     (void)val;
     if (prefix.empty() && key == "$schema") {
       continue;
     }
-    const bool known =
-        std::find(kWireKeys.begin(), kWireKeys.end(), key) != kWireKeys.end();
-    if (!known) {
+    if (std::find(kWireKeys.begin(), kWireKeys.end(), key) == kWireKeys.end()) {
       const std::string full_key =
           prefix.empty() ? key : (std::string{prefix} + "." + key);
       EmitWarning(diagnostics, path,
@@ -207,84 +225,42 @@ void ValidateObjectKeys(const glz::generic::object_t& obj,
                       full_key + "' (ignored)");
     }
   }
-}
 
-template <typename ChildWire>
-void ValidateChildObject(const glz::generic::object_t& parent,
-                         std::string_view child_key,
-                         std::string_view dotted_prefix,
-                         const std::string& path, std::string_view scope_label,
-                         std::vector<ResourceDiagnostic>& diagnostics) {
-  const auto it = parent.find(child_key);
-  if (it == parent.end() || !it->second.is_object()) {
-    return;
-  }
-  ValidateObjectKeys<ChildWire>(it->second.get_object(), dotted_prefix, path,
-                                scope_label, diagnostics);
-}
-
-void ValidateConfigTreeKeys(const glz::generic::object_t& obj,
-                            const std::string& path,
-                            std::string_view scope_label,
-                            std::vector<ResourceDiagnostic>& diagnostics) {
-  ValidateObjectKeys<config_wire::ConfigWire>(obj, "", path, scope_label,
-                                              diagnostics);
-
-  if (const auto it = obj.find("providers");
-      it != obj.end() && it->second.is_object()) {
-    for (const auto& [prov_name, prov_val] : it->second.get_object()) {
-      if (prov_val.is_object()) {
-        ValidateObjectKeys<config_wire::ProviderEndpointWire>(
-            prov_val.get_object(), "providers." + prov_name, path, scope_label,
-            diagnostics);
-      }
-    }
-  }
-
-  ValidateChildObject<config_wire::CompactionWire>(
-      obj, "compaction", "compaction", path, scope_label, diagnostics);
-  if (const auto it = obj.find("compaction");
-      it != obj.end() && it->second.is_object()) {
-    const auto& comp = it->second.get_object();
-    if (const auto mo = comp.find("model_overrides");
-        mo != comp.end() && mo->second.is_object()) {
-      for (const auto& [model_key, ov_val] : mo->second.get_object()) {
-        if (ov_val.is_object()) {
-          ValidateObjectKeys<config_wire::CompactionModelOverrideWire>(
-              ov_val.get_object(), "compaction.model_overrides." + model_key,
-              path, scope_label, diagnostics);
-        }
-      }
-    }
-  }
-
-  ValidateChildObject<config_wire::RetryWire>(obj, "retry", "retry", path,
-                                              scope_label, diagnostics);
-  if (const auto it = obj.find("retry");
-      it != obj.end() && it->second.is_object()) {
-    ValidateChildObject<config_wire::ProviderRetryWire>(
-        it->second.get_object(), "provider", "retry.provider", path,
-        scope_label, diagnostics);
-  }
-
-  ValidateChildObject<config_wire::SandboxPolicyWire>(
-      obj, "sandbox", "sandbox", path, scope_label, diagnostics);
-
-  ValidateChildObject<config_wire::TuiWire>(obj, "tui", "tui", path,
-                                            scope_label, diagnostics);
-  if (const auto it = obj.find("tui");
-      it != obj.end() && it->second.is_object()) {
-    const auto& tui_obj = it->second.get_object();
-    ValidateChildObject<config_wire::BranchSummaryWire>(
-        tui_obj, "branch_summary", "tui.branch_summary", path, scope_label,
-        diagnostics);
-    ValidateChildObject<config_wire::TerminalWire>(
-        tui_obj, "terminal", "tui.terminal", path, scope_label, diagnostics);
-    ValidateChildObject<config_wire::ImageWire>(tui_obj, "images", "tui.images",
-                                                path, scope_label, diagnostics);
-    ValidateChildObject<config_wire::MarkdownWire>(
-        tui_obj, "markdown", "tui.markdown", path, scope_label, diagnostics);
-  }
+  WireT dummy{};
+  auto tie = glz::to_tie(dummy);
+  [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+    (([&] {
+       using RawField = std::remove_cvref_t<decltype(glz::get<Is>(tie))>;
+       using Inner = typename UnwrapOptional<RawField>::Type;
+       if constexpr (kIsNestedWireStruct<Inner> ||
+                     (StringMapValue<Inner>::kIsMap &&
+                      kIsNestedWireStruct<
+                          typename StringMapValue<Inner>::Type>)) {
+         constexpr std::string_view kKey = kWireKeys[Is];
+         const auto it = obj.find(kKey);
+         if (it == obj.end() || !it->second.is_object()) {
+           return;
+         }
+         const std::string full_key =
+             prefix.empty() ? std::string{kKey}
+                            : (std::string{prefix} + "." + std::string{kKey});
+         if constexpr (kIsNestedWireStruct<Inner>) {
+           ValidateConfigTreeKeys<Inner>(it->second.get_object(), path,
+                                         scope_label, diagnostics, full_key);
+         } else {
+           using MapElem = typename StringMapValue<Inner>::Type;
+           for (const auto& [map_key, map_val] : it->second.get_object()) {
+             if (map_val.is_object()) {
+               ValidateConfigTreeKeys<MapElem>(map_val.get_object(), path,
+                                               scope_label, diagnostics,
+                                               full_key + "." + map_key);
+             }
+           }
+         }
+       }
+     }()),
+     ...);
+  }(std::make_index_sequence<kFieldCount>{});
 }
 
 template <typename SubWire>
@@ -382,34 +358,14 @@ std::optional<std::string> NormalizeBoolOrString(
   return std::get<std::string>(*src);
 }
 
-std::optional<QueueDeliveryMode> ParseQueueMode(std::string_view v) noexcept {
-  if (v == "all") {
-    return QueueDeliveryMode::kAll;
-  }
-  if (v == "one-at-a-time" || v == "one_at_a_time") {
-    return QueueDeliveryMode::kOneAtATime;
-  }
-  return std::nullopt;
-}
-
-void ProjectProvidersWire(const config_wire::ConfigWire& w, Settings& s,
-                          const std::string& path, std::string_view scope_label,
-                          std::vector<ResourceDiagnostic>& diagnostics) {
+void ProjectProvidersWire(const config_wire::ConfigWire& w, Settings& s) {
   if (!w.providers.has_value()) {
     return;
   }
   for (const auto& [name, pw] : *w.providers) {
     ProviderEndpointConfig cfg{};
-    if (pw.protocol.has_value()) {
-      if (const auto proto = ParseProviderProtocol(*pw.protocol);
-          proto.has_value()) {
-        cfg.protocol = *proto;
-      } else {
-        EmitWarning(diagnostics, path,
-                    "invalid " + std::string{scope_label} +
-                        " config.json provider protocol '" + *pw.protocol +
-                        "' for provider '" + name + "'");
-      }
+    if (pw.protocol.has_value() && !pw.protocol->empty()) {
+      cfg.protocol = *pw.protocol;
     }
     if (pw.base_url.has_value()) {
       cfg.base_url = *pw.base_url;
@@ -570,9 +526,9 @@ void ProjectTuiWire(const config_wire::TuiWire& t, TuiSettings& tui) {
       t.double_escape_action == "none") {
     tui.double_escape_action = *t.double_escape_action;
   }
-  if (t.tree_filter_mode == "default" || t.tree_filter_mode == "no-tools" ||
-      t.tree_filter_mode == "user-only" ||
-      t.tree_filter_mode == "labeled-only" || t.tree_filter_mode == "all") {
+  if (t.tree_filter_mode == "default" || t.tree_filter_mode == "no_tools" ||
+      t.tree_filter_mode == "user_only" ||
+      t.tree_filter_mode == "labeled_only" || t.tree_filter_mode == "all") {
     tui.tree_filter_mode = *t.tree_filter_mode;
   }
   AssignNonNeg(t.editor_padding_x, tui.editor_padding_x);
@@ -582,14 +538,12 @@ void ProjectTuiWire(const config_wire::TuiWire& t, TuiSettings& tui) {
     tui.show_hardware_cursor = t.show_hardware_cursor;
   }
   if (t.fullscreen_exit_output == "transcript" ||
-      t.fullscreen_exit_output == "resume-hint") {
+      t.fullscreen_exit_output == "resume_hint") {
     tui.fullscreen_exit_output = *t.fullscreen_exit_output;
   }
   if (t.fullscreen_scrollbar == "auto" || t.fullscreen_scrollbar == "always" ||
-      t.fullscreen_scrollbar == "never" || t.fullscreen_scrollbar == "hidden") {
-    tui.fullscreen_scrollbar = (*t.fullscreen_scrollbar == "never")
-                                   ? "hidden"
-                                   : *t.fullscreen_scrollbar;
+      t.fullscreen_scrollbar == "hidden") {
+    tui.fullscreen_scrollbar = *t.fullscreen_scrollbar;
   }
   if (t.fullscreen_copy_on_select.has_value()) {
     tui.fullscreen_copy_on_select = *t.fullscreen_copy_on_select;
@@ -610,10 +564,7 @@ void ProjectTuiWire(const config_wire::TuiWire& t, TuiSettings& tui) {
   ProjectTuiNestedWire(t, tui);
 }
 
-Settings ProjectSettingsFromWire(const config_wire::ConfigWire& w,
-                                 const std::string& path,
-                                 std::string_view scope_label,
-                                 std::vector<ResourceDiagnostic>& diagnostics) {
+Settings ProjectSettingsFromWire(const config_wire::ConfigWire& w) {
   Settings s;
   if (w.default_model.has_value()) {
     s.default_model = w.default_model;
@@ -627,7 +578,7 @@ Settings ProjectSettingsFromWire(const config_wire::ConfigWire& w,
   if (w.enabled_models.has_value()) {
     s.enabled_models = *w.enabled_models;
   }
-  ProjectProvidersWire(w, s, path, scope_label, diagnostics);
+  ProjectProvidersWire(w, s);
   ProjectCompactionWire(w, s);
   ProjectRetryWire(w, s);
   ProjectSandboxWire(w, s);
@@ -650,12 +601,12 @@ Settings ProjectSettingsFromWire(const config_wire::ConfigWire& w,
     }
   }
   if (w.steering_mode.has_value()) {
-    if (const auto m = ParseQueueMode(*w.steering_mode)) {
+    if (const auto m = ParseQueueDeliveryMode(*w.steering_mode)) {
       s.steering_mode = *m;
     }
   }
   if (w.follow_up_mode.has_value()) {
-    if (const auto m = ParseQueueMode(*w.follow_up_mode)) {
+    if (const auto m = ParseQueueDeliveryMode(*w.follow_up_mode)) {
       s.follow_up_mode = *m;
     }
   }
@@ -769,14 +720,12 @@ void ApplyCorePatchToJsonObject(glz::generic::object_t& root,
         std::string{DefaultProjectTrustName(*patch.default_project_trust)};
   }
   if (patch.steering_mode.has_value()) {
-    root["steering_mode"] = *patch.steering_mode == QueueDeliveryMode::kAll
-                                ? "all"
-                                : "one-at-a-time";
+    root["steering_mode"] =
+        std::string{QueueDeliveryModeName(*patch.steering_mode)};
   }
   if (patch.follow_up_mode.has_value()) {
-    root["follow_up_mode"] = *patch.follow_up_mode == QueueDeliveryMode::kAll
-                                 ? "all"
-                                 : "one-at-a-time";
+    root["follow_up_mode"] =
+        std::string{QueueDeliveryModeName(*patch.follow_up_mode)};
   }
   if (patch.auto_compaction_enabled.has_value()) {
     EnsureSubObject(root, "compaction")["enabled"] =
@@ -975,33 +924,23 @@ std::optional<DefaultProjectTrust> ParseDefaultProjectTrust(
   return std::nullopt;
 }
 
-std::string_view ProviderProtocolName(ProviderProtocol protocol) noexcept {
-  switch (protocol) {
-    case ProviderProtocol::kAnthropicMessages:
-      return "anthropic_messages";
-    case ProviderProtocol::kOpenAiResponses:
-      return "openai_responses";
-    case ProviderProtocol::kGeminiGenerateContent:
-      return "gemini_generate_content";
-    case ProviderProtocol::kOpenAiChatCompletions:
-      return "openai_chat_completions";
+std::string_view QueueDeliveryModeName(QueueDeliveryMode mode) noexcept {
+  switch (mode) {
+    case QueueDeliveryMode::kOneAtATime:
+      return "one_at_a_time";
+    case QueueDeliveryMode::kAll:
+      return "all";
   }
-  return "anthropic_messages";
+  return "one_at_a_time";
 }
 
-std::optional<ProviderProtocol> ParseProviderProtocol(
+std::optional<QueueDeliveryMode> ParseQueueDeliveryMode(
     std::string_view value) noexcept {
-  if (value == "anthropic_messages") {
-    return ProviderProtocol::kAnthropicMessages;
+  if (value == "all") {
+    return QueueDeliveryMode::kAll;
   }
-  if (value == "openai_responses") {
-    return ProviderProtocol::kOpenAiResponses;
-  }
-  if (value == "gemini_generate_content") {
-    return ProviderProtocol::kGeminiGenerateContent;
-  }
-  if (value == "openai_chat_completions") {
-    return ProviderProtocol::kOpenAiChatCompletions;
+  if (value == "one_at_a_time") {
+    return QueueDeliveryMode::kOneAtATime;
   }
   return std::nullopt;
 }
@@ -1047,33 +986,6 @@ std::vector<std::string> ApplyToolModifiers(
   return result;
 }
 
-std::vector<std::string> ResolveDefaultTools(
-    const std::vector<std::string>& entries) {
-  const bool all_modifiers =
-      !entries.empty() &&
-      std::all_of(entries.begin(), entries.end(),
-                  [](const std::string& e) { return IsToolModifier(e); });
-  if (entries.empty()) {
-    return {};
-  }
-  if (all_modifiers) {
-    std::vector<std::string> defaults;
-    defaults.reserve(std::size(kCoreToolNames));
-    for (std::string_view n : kCoreToolNames) {
-      defaults.emplace_back(n);
-    }
-    return ApplyToolModifiers(defaults, entries);
-  }
-  std::vector<std::string> base;
-  for (const std::string& e : entries) {
-    const std::string_view t = detail::TrimAscii(e);
-    if (!t.empty() && !IsToolModifier(t)) {
-      base.emplace_back(t);
-    }
-  }
-  return ApplyToolModifiers(base, entries);
-}
-
 LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
                             bool project_trusted) {
   LoadedSettings out;
@@ -1086,12 +998,11 @@ LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
 
   if (auto user_json =
           ReadConfigJsonObject(out.user_path, "user", out.diagnostics)) {
-    ValidateConfigTreeKeys(user_json->get_object(), out.user_path, "user",
-                           out.diagnostics);
+    ValidateConfigTreeKeys<config_wire::ConfigWire>(
+        user_json->get_object(), out.user_path, "user", out.diagnostics);
     const auto user_wire = DecodeConfigWire(
         user_json->get_object(), out.user_path, "user", out.diagnostics);
-    out.user = ProjectSettingsFromWire(user_wire, out.user_path, "user",
-                                       out.diagnostics);
+    out.user = ProjectSettingsFromWire(user_wire);
     merged_obj = std::move(*user_json);
   }
 
@@ -1099,15 +1010,15 @@ LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
     if (auto proj_json = ReadConfigJsonObject(out.project_path, "project",
                                               out.diagnostics)) {
       out.project_loaded = true;
-      ValidateConfigTreeKeys(proj_json->get_object(), out.project_path,
-                             "project", out.diagnostics);
+      ValidateConfigTreeKeys<config_wire::ConfigWire>(
+          proj_json->get_object(), out.project_path, "project",
+          out.diagnostics);
       std::vector<ResourceDiagnostic> proj_diags;
       const auto proj_wire = DecodeConfigWire(
           proj_json->get_object(), out.project_path, "project", proj_diags);
       out.diagnostics.insert(out.diagnostics.end(), proj_diags.begin(),
                              proj_diags.end());
-      out.project = ProjectSettingsFromWire(proj_wire, out.project_path,
-                                            "project", out.diagnostics);
+      out.project = ProjectSettingsFromWire(proj_wire);
 
       auto& proj_map = proj_json->get_object();
       for (std::string_view global_key : kGlobalOnlyKeys) {
@@ -1120,8 +1031,7 @@ LoadedSettings LoadSettings(std::string_view cwd, std::string_view config_dir,
   std::vector<ResourceDiagnostic> merged_ignored_diags;
   const auto merged_wire = DecodeConfigWire(merged_obj.get_object(), "",
                                             "merged", merged_ignored_diags);
-  out.merged =
-      ProjectSettingsFromWire(merged_wire, "", "merged", merged_ignored_diags);
+  out.merged = ProjectSettingsFromWire(merged_wire);
   return out;
 }
 

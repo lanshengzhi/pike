@@ -920,7 +920,7 @@ TEST_CASE(
   CHECK(!loop.CancelTimer(timer));
   REQUIRE(!aborted.has_value());
   // Cancellation wins over the in-flight RateLimited failure; the error is
-  // preserved as the Aborted outcome's detail (ADR-0007).
+  // preserved as the Aborted outcome's detail (ADR-0003).
   CHECK(aborted.error().code == pike::ErrorCode::kRateLimited);
   CHECK(aborted.error().message == "slow down");
   CHECK(queued);

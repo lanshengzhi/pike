@@ -25,7 +25,7 @@ struct ParsedFrontmatter {
 };
 
 // Parses optional `---` ... `\n---` frontmatter at the start of a Markdown
-// document, matching pi's utils/frontmatter.ts behavior.
+// document.
 [[nodiscard]] ParsedFrontmatter ParseFrontmatter(std::string_view content);
 
 // Convenience helper returning only the Markdown body with frontmatter removed.

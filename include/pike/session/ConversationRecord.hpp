@@ -3,12 +3,15 @@
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/StreamEvent.hpp"
+#include "pike/support/Result.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -29,8 +32,9 @@ struct ToolCallRecord {
 };
 
 // Frozen prefix snapshot committed once on a branch before its first inference
-// request so subsequent turns never mutate the cached prefix (ADR-0014).
+// request so subsequent turns never mutate the cached prefix.
 struct SessionGenesisRecord {
+  static constexpr std::string_view kKind = "session_genesis";
   std::string frozen_system_prompt{};
   std::vector<pike::ai::ToolSchema> frozen_tools{};
   std::int64_t timestamp_ms{0};
@@ -39,8 +43,9 @@ struct SessionGenesisRecord {
 
 // Append-only mid-session context or tool-set delta (e.g., `tool_search`
 // activating deferred MCP tools or `/reload` injecting a `<system_reminder>`)
-// that preserves strict prefix monotonicity (ADR-0014).
+// that preserves strict prefix monotonicity.
 struct RuntimeContextDeltaRecord {
+  static constexpr std::string_view kKind = "runtime_context_delta";
   std::string kind{};
   std::string content{};
   std::vector<pike::ai::ToolSchema> added_tools{};
@@ -49,6 +54,7 @@ struct RuntimeContextDeltaRecord {
 };
 
 struct UserPromptRecord {
+  static constexpr std::string_view kKind = "user";
   std::string text{};
   std::vector<pike::ai::ContentBlock> content_blocks{};
   std::int64_t timestamp_ms{0};
@@ -56,6 +62,7 @@ struct UserPromptRecord {
 };
 
 struct AssistantTurnRecord {
+  static constexpr std::string_view kKind = "assistant";
   std::string text{};
   std::string text_signature{};
   std::string reasoning{};
@@ -65,8 +72,6 @@ struct AssistantTurnRecord {
   std::string model{};
   std::string thinking_level{};
   std::optional<pike::ai::TokenUsage> usage{};
-  // Derived via PiStopReason(finish_reason, outcome): "stop", "length",
-  // "toolUse", "error", or "aborted" (ADR-0007).
   std::string stop_reason{"stop"};
   std::string error_message{};
   std::int64_t timestamp_ms{0};
@@ -74,6 +79,7 @@ struct AssistantTurnRecord {
 };
 
 struct ToolExecutionRecord {
+  static constexpr std::string_view kKind = "tool_result";
   std::string tool_call_id{};
   std::string tool_name{};
   std::string arguments_json{};
@@ -90,6 +96,7 @@ struct ToolExecutionRecord {
 };
 
 struct UserBashRecord {
+  static constexpr std::string_view kKind = "bash_execution";
   std::string command{};
   std::string output{};
   std::int32_t exit_code{0};
@@ -103,17 +110,20 @@ struct UserBashRecord {
 };
 
 struct ModelChangeRecord {
+  static constexpr std::string_view kKind = "model_change";
   std::string provider{};
   std::string model_id{};
   bool operator==(const ModelChangeRecord&) const = default;
 };
 
 struct ThinkingLevelChangeRecord {
+  static constexpr std::string_view kKind = "thinking_level_change";
   std::string thinking_level{};
   bool operator==(const ThinkingLevelChangeRecord&) const = default;
 };
 
 struct UsageRecord {
+  static constexpr std::string_view kKind = "usage";
   std::string kind{};
   std::string provider{};
   std::string model{};
@@ -123,16 +133,17 @@ struct UsageRecord {
 };
 
 struct BranchSummaryRecord {
+  static constexpr std::string_view kKind = "branch_summary";
   std::string summary{};
   std::string source_branch_id{};
   std::string source_record_id{};
   std::string details_json{};
   std::optional<pike::ai::TokenUsage> usage{};
-  bool from_hook{false};
   bool operator==(const BranchSummaryRecord&) const = default;
 };
 
 struct CompactionBoundaryRecord {
+  static constexpr std::string_view kKind = "compaction";
   std::string summary{};
   std::size_t compacted_record_count{0};
   std::string first_kept_record_id{};
@@ -140,32 +151,32 @@ struct CompactionBoundaryRecord {
   std::int64_t tokens_before{0};
   std::optional<pike::ai::TokenUsage> usage{};
   std::string details_json{};
-  bool from_hook{false};
   bool operator==(const CompactionBoundaryRecord&) const = default;
 };
 
 struct LabelRecord {
+  static constexpr std::string_view kKind = "label";
   std::string target_id{};
   std::optional<std::string> label{};
   bool operator==(const LabelRecord&) const = default;
 };
 
 struct SessionInfoRecord {
+  static constexpr std::string_view kKind = "session_info";
   std::optional<std::string> name{};
   bool operator==(const SessionInfoRecord&) const = default;
 };
 
-// Workspace git shadow-tree snapshot marker (Phase 2 hook, ADR-0014).
 struct CheckpointRecord {
+  static constexpr std::string_view kKind = "checkpoint";
   std::string git_tree_sha{};
   std::string label{};
   std::int64_t timestamp_ms{0};
   bool operator==(const CheckpointRecord&) const = default;
 };
 
-// Child sub-agent execution summary linked into parent history (Phase 3 hook,
-// ADR-0014).
 struct SubagentExecutionRecord {
+  static constexpr std::string_view kKind = "subagent_execution";
   std::string child_session_id{};
   std::string agent_role{};
   std::string task_summary{};
@@ -183,8 +194,47 @@ using ConversationRecord =
                  LabelRecord, SessionInfoRecord, CheckpointRecord,
                  SubagentExecutionRecord>;
 
+namespace variant_detail {
+
+template <typename Variant, std::size_t... Is>
+consteval auto MakeVariantKinds(std::index_sequence<Is...>) {
+  return std::array<std::string_view, sizeof...(Is)>{
+      std::variant_alternative_t<Is, Variant>::kKind...};
+}
+
+template <std::size_t N>
+consteval bool HasUniqueNonEmptyKinds(
+    const std::array<std::string_view, N>& kinds) {
+  for (std::size_t i = 0; i < N; ++i) {
+    if (kinds[i].empty()) {
+      return false;
+    }
+    for (std::size_t j = i + 1; j < N; ++j) {
+      if (kinds[i] == kinds[j]) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace variant_detail
+
+inline constexpr auto kConversationRecordKinds =
+    variant_detail::MakeVariantKinds<ConversationRecord>(
+        std::make_index_sequence<std::variant_size_v<ConversationRecord>>{});
+static_assert(variant_detail::HasUniqueNonEmptyKinds(kConversationRecordKinds),
+              "Every ConversationRecord alternative must declare a unique "
+              "non-empty kKind");
+
 // Stable discriminator for a Conversation Record variant.
 [[nodiscard]] std::string_view ConversationRecordKind(
     const ConversationRecord& record) noexcept;
+
+// Canonical single-source JSON payload codec for ConversationRecord.
+[[nodiscard]] std::string SerializeConversationRecordJson(
+    const ConversationRecord& record);
+[[nodiscard]] Result<ConversationRecord> ParseConversationRecordJson(
+    std::string_view kind, std::string_view json);
 
 }  // namespace pike::session

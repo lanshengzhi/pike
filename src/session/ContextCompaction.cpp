@@ -21,9 +21,9 @@
 namespace pike::session {
 namespace {
 
-// Structured checkpoint format shared by first and iterative summaries. It
-// mirrors pi's compaction output so a resumed agent keeps goal, constraints,
-// progress, decisions, next steps, and critical context.
+// Structured checkpoint format shared by first and iterative summaries so a
+// resumed agent keeps goal, constraints, progress, decisions, next steps, and
+// critical context.
 constexpr std::string_view kSummaryFormat =
     "Use this EXACT format:\n"
     "## Goal\n"

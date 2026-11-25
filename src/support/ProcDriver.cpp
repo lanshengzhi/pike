@@ -819,7 +819,7 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   }
 
   // Confirm exec asynchronously on the reactor without pumping RunUntil
-  // (ADR-0012): watch exec_pipe.read_fd alongside the child's pidfd, arm a
+  // (ADR-0001): watch exec_pipe.read_fd alongside the child's pidfd, arm a
   // confirmation deadline timer, and register stdout/stderr once exec succeeds.
   const OpId op = loop_.CreateOp();
   auto child = std::make_unique<Child>();

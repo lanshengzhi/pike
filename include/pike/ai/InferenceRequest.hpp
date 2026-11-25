@@ -14,7 +14,7 @@
 
 namespace pike::ai {
 
-// Prompt-cache retention policy requested on an Inference Request (ADR-0014).
+// Prompt-cache retention policy requested on an Inference Request (ADR-0001).
 enum class CacheRetention : std::uint8_t {
   kNone = 0,
   kShort,
@@ -79,7 +79,7 @@ struct ToolSchema {
 };
 
 // Standardized, product-neutral model input sent to a Provider Adapter.
-// Session history types never appear here (see ADR-0004, ADR-0014).
+// Session history types never appear here (see ADR-0002).
 struct InferenceRequest {
   std::string model{};
   std::string system{};

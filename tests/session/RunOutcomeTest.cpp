@@ -27,16 +27,14 @@ constexpr std::array<pike::session::RunOutcome, 3> kOutcomes{
     pike::session::RunOutcome::kError,
 };
 
-// The frozen pi stopReason corpus, byte-for-byte (pi packages/ai/src/types.ts:
-// 497). Rows are indexed by RunOutcome, columns by FinishReason. Any change
-// to PiStopReason's behavior must be a conscious edit of this literal, in
-// the same commit, mirroring the Tool Schema byte-freeze pattern (51c7bb1).
-constexpr std::string_view kFrozenPiStopReason[3][4] = {
-    // completed: the final turn's own stop reason; a content-filter stop is
-    // an error-class ending in pi (openai-completions.ts:1577).
-    {"stop", "length", "toolUse", "error"},
-    // aborted: cancellation wins over every finish reason
-    // (anthropic-messages.ts:1169).
+// The frozen stop_reason corpus. Rows are indexed by RunOutcome, columns by
+// FinishReason. Any change to FormatStopReason's behavior must be a conscious
+// edit of this literal in the same commit.
+constexpr std::string_view kFrozenStopReason[3][4] = {
+    // completed: the final turn's stop reason; content-filter stops map to
+    // "error".
+    {"stop", "length", "tool_calls", "error"},
+    // aborted: cancellation wins over every finish reason.
     {"aborted", "aborted", "aborted", "aborted"},
     // error: the outcome outranks the finish reason.
     {"error", "error", "error", "error"},
@@ -45,7 +43,7 @@ constexpr std::string_view kFrozenPiStopReason[3][4] = {
 }  // namespace
 
 TEST_CASE(
-    "RunOutcome: the (finish_reason, outcome) -> pi stopReason mapping is "
+    "RunOutcome: the (finish_reason, outcome) -> stop_reason mapping is "
     "total and byte-frozen") {
   // Totality over the full corpus: every pair resolves to a determined value.
   for (const pike::session::RunOutcome outcome : kOutcomes) {
@@ -54,23 +52,22 @@ TEST_CASE(
           std::string{pike::session::RunOutcomeName(outcome)} + "/" +
           std::string{pike::session::FinishReasonName(reason)};
       CAPTURE(label);
-      CHECK(pike::session::PiStopReason(reason, outcome) ==
-            kFrozenPiStopReason[static_cast<std::size_t>(outcome)]
-                               [static_cast<std::size_t>(reason)]);
+      CHECK(pike::session::FormatStopReason(reason, outcome) ==
+            kFrozenStopReason[static_cast<std::size_t>(outcome)]
+                             [static_cast<std::size_t>(reason)]);
     }
   }
-  // The mapping never produces pi's non-terminal or unimplemented values.
   for (const pike::session::RunOutcome outcome : kOutcomes) {
     for (const pike::ai::FinishReason reason : kFinishReasons) {
       const std::string_view mapped =
-          pike::session::PiStopReason(reason, outcome);
+          pike::session::FormatStopReason(reason, outcome);
       CHECK(mapped != "pending");
       CHECK(mapped != "deferred");
     }
   }
 }
 
-TEST_CASE("RunOutcome: names round-trip the pi vocabulary exactly") {
+TEST_CASE("RunOutcome: names round-trip the wire vocabulary exactly") {
   CHECK(pike::session::RunOutcomeName(pike::session::RunOutcome::kCompleted) ==
         "completed");
   CHECK(pike::session::RunOutcomeName(pike::session::RunOutcome::kAborted) ==

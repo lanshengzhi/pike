@@ -17,7 +17,7 @@ namespace pike {
 using OpId = std::uint64_t;
 
 // Cancellable handle for one non-blocking reactor operation across all layers
-// (ADR-0012). Calling `Cancel()` moves out and invokes `cancel` (when set),
+// (ADR-0001). Calling `Cancel()` moves out and invokes `cancel` (when set),
 // aborting the in-flight operation on the current reactor tick.
 struct AsyncOp {
   OpId op{0};
