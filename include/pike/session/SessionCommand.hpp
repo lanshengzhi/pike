@@ -23,6 +23,9 @@ struct SubmitPrompt {
   std::vector<pike::ai::ImageBlock> images{};
   PromptDelivery delivery{PromptDelivery::kSteer};
   bool queue_only{false};
+  // Nonzero only when rebuilding an existing queue entry: preserve its stable
+  // QueuedPrompt::id so other subscribers can reconcile the same RunFinished.
+  std::uint64_t restore_queued_id{0};
 };
 
 struct ClearQueuedPrompts {

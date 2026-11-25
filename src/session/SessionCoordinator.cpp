@@ -836,8 +836,18 @@ Result<void> SessionCoordinator::Impl::EnqueuePrompt(
     return Fail(ErrorCode::kInvalidArgument, "prompt queue is full");
   }
   std::vector<QueuedPrompt> queued = broker.State().queued_prompts;
+  const std::uint64_t restored_id = command.restore_queued_id;
+  if (restored_id != 0 &&
+      (restored_id >= next_queued_prompt_id ||
+       std::any_of(queued.begin(), queued.end(),
+                   [restored_id](const QueuedPrompt& prompt) {
+                     return prompt.id == restored_id;
+                   }))) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "restored queued prompt id is invalid or already live");
+  }
   queued.push_back(QueuedPrompt{
-      .id = next_queued_prompt_id++,
+      .id = restored_id != 0 ? restored_id : next_queued_prompt_id++,
       .delivery = command.delivery,
       .text = ExpandUserPrompt(command.prompt),
       .raw_text = command.prompt,

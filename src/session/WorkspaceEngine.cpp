@@ -453,31 +453,29 @@ struct WorkspaceEngine::Impl {
     return std::string{session_id_or_locator};
   }
 
-  ManagedSession* FindManaged(std::string_view session_id) noexcept {
+  template <typename Self>
+  static auto FindManagedIn(Self& self, std::string_view session_id) noexcept {
+    using Entry = std::conditional_t<std::is_const_v<Self>,
+                                     const ManagedSession, ManagedSession>;
     if (session_id.empty()) {
-      return nullptr;
+      return static_cast<Entry*>(nullptr);
     }
     const std::string key = SessionKeyOf(session_id);
-    for (const auto& entry : sessions) {
+    for (const auto& entry : self.sessions) {
       if (ActiveIdOf(*entry) == key) {
-        return entry.get();
+        return static_cast<Entry*>(entry.get());
       }
     }
-    return nullptr;
+    return static_cast<Entry*>(nullptr);
+  }
+
+  ManagedSession* FindManaged(std::string_view session_id) noexcept {
+    return FindManagedIn(*this, session_id);
   }
 
   const ManagedSession* FindManaged(
       std::string_view session_id) const noexcept {
-    if (session_id.empty()) {
-      return nullptr;
-    }
-    const std::string key = SessionKeyOf(session_id);
-    for (const auto& entry : sessions) {
-      if (ActiveIdOf(*entry) == key) {
-        return entry.get();
-      }
-    }
-    return nullptr;
+    return FindManagedIn(*this, session_id);
   }
 
   ManagedSession* FindManaged(const SessionCoordinator* coord) noexcept {

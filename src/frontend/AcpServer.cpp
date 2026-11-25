@@ -446,13 +446,14 @@ struct AcpServer::Impl {
   // Returns the synchronous Submit status; on failure `entry` is untracked.
   pike::Status SubmitAcpPrompt(AttachedSession& sess, PendingAcpPrompt entry,
                                pike::session::PromptDelivery delivery) {
+    const bool enqueues = sess.coordinator->Snapshot().status ==
+                          pike::session::SessionStatus::kRunning;
     pike::session::SessionCommand command{pike::session::SubmitPrompt{
         .prompt = entry.raw_prompt,
         .images = entry.images,
         .delivery = delivery,
+        .restore_queued_id = enqueues ? entry.queued_id : 0,
     }};
-    const bool enqueues = sess.coordinator->Snapshot().status ==
-                          pike::session::SessionStatus::kRunning;
     if (enqueues) {
       PIKE_TRY(sess.coordinator->Submit(command));
       const auto& queued = sess.coordinator->Snapshot().queued_prompts;
@@ -809,6 +810,7 @@ struct AcpServer::Impl {
                 .images = qp.images,
                 .delivery = qp.delivery,
                 .queue_only = true,
+                .restore_queued_id = qp.id,
             }});
         continue;
       }

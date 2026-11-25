@@ -389,6 +389,9 @@ bool IsCommandPrefixWord(std::string_view word) noexcept {
 // `env -u FOO git ...`).
 bool CommandPrefixOptionTakesValue(std::string_view prefix,
                                    std::string_view option) noexcept {
+  const auto contains = [option](const auto& options) {
+    return std::find(options.begin(), options.end(), option) != options.end();
+  };
   if (prefix == "env") {
     static constexpr std::array<std::string_view, 10> kValueOptions = {
         "-u",
@@ -402,8 +405,27 @@ bool CommandPrefixOptionTakesValue(std::string_view prefix,
         "--default-signal",
         "--ignore-signal",
     };
-    return std::find(kValueOptions.begin(), kValueOptions.end(), option) !=
-           kValueOptions.end();
+    return contains(kValueOptions);
+  }
+  if (prefix == "sudo" || prefix == "doas") {
+    static constexpr std::array<std::string_view, 14> kValueOptions = {
+        "-u",     "--user",  "-g",       "--group",  "-h",
+        "--host", "-p",      "--prompt", "-C",       "--close-from",
+        "-D",     "--chdir", "-R",       "--chroot",
+    };
+    return contains(kValueOptions);
+  }
+  if (prefix == "timeout") {
+    return option == "-k" || option == "--kill-after" || option == "-s" ||
+           option == "--signal";
+  }
+  if (prefix == "time") {
+    return option == "-f" || option == "--format" || option == "-o" ||
+           option == "--output";
+  }
+  if (prefix == "stdbuf") {
+    return option == "-i" || option == "--input" || option == "-o" ||
+           option == "--output" || option == "-e" || option == "--error";
   }
   return false;
 }
@@ -416,6 +438,7 @@ std::vector<std::size_t> CommandWordIndices(std::span<const std::string> seg) {
   bool expect_command = true;
   bool after_prefix = false;
   bool skip_prefix_option_value = false;
+  bool timeout_duration_pending = false;
   std::string_view prefix_name{};
   bool interpreter = false;
   for (std::size_t i = 0; i < seg.size(); ++i) {
@@ -423,6 +446,10 @@ std::vector<std::size_t> CommandWordIndices(std::span<const std::string> seg) {
     if (expect_command) {
       if (skip_prefix_option_value) {
         skip_prefix_option_value = false;
+        continue;
+      }
+      if (after_prefix && timeout_duration_pending && !word.starts_with('-')) {
+        timeout_duration_pending = false;
         continue;
       }
       const bool assignment =
@@ -445,6 +472,7 @@ std::vector<std::size_t> CommandWordIndices(std::span<const std::string> seg) {
       if (IsCommandPrefixWord(name)) {
         after_prefix = true;
         prefix_name = name;
+        timeout_duration_pending = name == "timeout";
         continue;
       }
       expect_command = false;
@@ -456,6 +484,8 @@ std::vector<std::size_t> CommandWordIndices(std::span<const std::string> seg) {
     if (IsCommandPrefixWord(word) || (interpreter && word == "-c")) {
       expect_command = true;
       after_prefix = true;
+      prefix_name = CommandBaseName(word);
+      timeout_duration_pending = prefix_name == "timeout";
       interpreter = false;
     }
   }

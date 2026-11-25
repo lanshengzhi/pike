@@ -1038,6 +1038,85 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "AcpServer: shared queue rebuild preserves other client RPC ownership") {
+  pike::EventLoop loop;
+  auto pool = pike::OffloadPool::CreateInline(loop);
+  REQUIRE(pool.has_value());
+  TempDir workspace;
+  ControllableStreamAdapter adapter;
+  WorkspaceEngine::Config cfg;
+  cfg.default_workspace_root = workspace.Path();
+  cfg.in_memory_store = true;
+  cfg.base_session_config.model = "mock-model";
+  cfg.base_session_config.provider = "mock";
+  cfg.base_session_config.approval_mode =
+      pike::session::ApprovalPolicyMode::kAutoApprove;
+  cfg.base_session_config.recovery.max_retries = 0;
+  auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
+  REQUIRE(engine.has_value());
+
+  std::vector<glz::generic> out_a;
+  std::vector<glz::generic> out_b;
+  AcpServer acp_a{**engine, adapter.CatalogModels(),
+                  [&out_a](std::string_view line) {
+                    if (auto doc = ParseJson(line); doc.has_value()) {
+                      out_a.push_back(std::move(*doc));
+                    }
+                  }};
+  AcpServer acp_b{**engine, adapter.CatalogModels(),
+                  [&out_b](std::string_view line) {
+                    if (auto doc = ParseJson(line); doc.has_value()) {
+                      out_b.push_back(std::move(*doc));
+                    }
+                  }};
+  acp_a.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
+      workspace.Path() + R"("}})");
+  REQUIRE(out_a.size() == 1);
+  const std::string sid = out_a[0]["result"]["sessionId"].get_string();
+  acp_b.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":")"} +
+      sid + R"(","replayHistory":false}})");
+  pike::session::SessionCoordinator* coord = (*engine)->GetSession(sid);
+  REQUIRE(coord != nullptr);
+  const auto prompt_line = [&sid](std::string_view rpc_id,
+                                  std::string_view text) {
+    return std::string{R"({"jsonrpc":"2.0","id":")"} + std::string{rpc_id} +
+           R"(","method":"session/prompt","params":{"sessionId":")" + sid +
+           R"(","prompt":[{"type":"text","text":")" + std::string{text} +
+           R"("}]}})";
+  };
+
+  acp_a.HandleLine(prompt_line("a-root", "root"));
+  REQUIRE(adapter.streams.size() == 1);
+  acp_a.HandleLine(prompt_line("a-next", "A queued"));
+  acp_b.HandleLine(prompt_line("b-next", "B queued"));
+  REQUIRE(coord->Snapshot().queued_prompts.size() == 2);
+  const std::uint64_t b_queued_id = coord->Snapshot().queued_prompts[1].id;
+
+  adapter.FailFront("root failure");
+  REQUIRE(adapter.streams.size() == 1);
+  CHECK(FindStopReason(out_a, "a-root") == "error");
+  CHECK_FALSE(FindStopReason(out_b, "b-next").has_value());
+  REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
+  CHECK(coord->Snapshot().queued_prompts[0].id == b_queued_id);
+
+  adapter.CompleteFront("A complete");
+  PumpUntil(loop, [&adapter]() { return adapter.prompts.size() == 3; });
+  REQUIRE(adapter.streams.size() == 1);
+  CHECK(adapter.prompts.back() == "B queued");
+  adapter.CompleteFront("B complete");
+  PumpUntil(loop, [&out_a, &out_b]() {
+    return FindStopReason(out_a, "a-next").has_value() &&
+           FindStopReason(out_b, "b-next").has_value();
+  });
+  CHECK(FindStopReason(out_a, "a-next") == "end_turn");
+  CHECK(FindStopReason(out_b, "b-next") == "end_turn");
+}
+
+TEST_CASE(
     "AcpServer: standalone SessionMcpController wires the session "
     "McpRuntimePort without a base_session_config") {
   TempDir dir;
