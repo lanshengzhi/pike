@@ -1283,8 +1283,12 @@ pike::AsyncOp ModelRouter::StartRefreshCatalog(
 
   const std::shared_ptr<bool> is_alive = impl_->alive;
   Impl* raw_impl = impl_.get();
+  // The outer op spans every per-provider transfer and completes only after
+  // on_complete has observed the merged catalog (or the cancellation).
+  pike::EventLoop* loop = &impl_->http.Loop();
+  const pike::OpId outer_op = loop->CreateOp();
 
-  auto maybe_finish = [raw_impl, is_alive, state]() {
+  auto maybe_finish = [raw_impl, is_alive, state, loop, outer_op]() {
     if (state->starting || state->completed || state->cancelled ||
         state->remaining != 0) {
       return;
@@ -1303,9 +1307,9 @@ pike::AsyncOp ModelRouter::StartRefreshCatalog(
       auto cb = std::move(state->on_complete);
       cb(std::move(merged));
     }
+    loop->Complete(outer_op);
   };
 
-  pike::OpId last_op = 0;
   for (std::size_t idx = 0; idx < targets.size(); ++idx) {
     const std::string prov_name = targets[idx].provider_name;
     const ProviderProtocol proto = targets[idx].protocol;
@@ -1340,7 +1344,6 @@ pike::AsyncOp ModelRouter::StartRefreshCatalog(
       continue;
     }
     *op_holder = *started;
-    last_op = *started;
     if (!state->completed) {
       state->in_flight_ops.insert(*started);
       impl_->active_refresh_ops.insert(*started);
@@ -1350,13 +1353,13 @@ pike::AsyncOp ModelRouter::StartRefreshCatalog(
   state->starting = false;
   if (state->remaining == 0) {
     maybe_finish();
-    return pike::AsyncOp{.op = last_op};
+    return pike::AsyncOp{.op = outer_op};
   }
 
   return pike::AsyncOp{
-      .op = last_op,
+      .op = outer_op,
       .cancel =
-          [raw_impl, is_alive, state]() {
+          [raw_impl, is_alive, state, loop, outer_op]() {
             if (state->completed || state->cancelled) {
               return;
             }
@@ -1369,13 +1372,14 @@ pike::AsyncOp ModelRouter::StartRefreshCatalog(
                 (void)raw_impl->http.Cancel(sub_op);
               }
             }
-            if (!state->completed) {
-              state->completed = true;
-              if (state->on_complete) {
-                auto cb = std::move(state->on_complete);
-                cb(pike::Fail(pike::ErrorCode::kCancelled,
-                              "catalog refresh cancelled"));
-              }
+            state->completed = true;
+            if (state->on_complete) {
+              auto cb = std::move(state->on_complete);
+              cb(pike::Fail(pike::ErrorCode::kCancelled,
+                            "catalog refresh cancelled"));
+            }
+            if (*is_alive) {
+              loop->Complete(outer_op);
             }
           },
   };

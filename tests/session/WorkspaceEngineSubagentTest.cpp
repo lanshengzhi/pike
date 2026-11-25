@@ -456,10 +456,19 @@ TEST_CASE(
                    .arguments =
                        R"({"role":"reviewer","task":"Audit service.txt","mode":"wait"})"},
                StreamFinished{.reason = FinishReason::kToolCalls}}},
-      // Turn 4 (reviewer): clean context turn.
+      // Turn 4 (reviewer): shell access must not permit a workspace write.
+      MockTurn{
+          .events =
+              {ToolCall{
+                   .id = "reviewer_write",
+                   .name = "exec_command",
+                   .arguments =
+                       R"({"cmd":"printf 'reviewer-write\\n' > reviewer-escape.txt","yield_time_ms":0})"},
+               StreamFinished{.reason = FinishReason::kToolCalls}}},
+      // Turn 5 (reviewer): clean context turn.
       MockTurn{.events = {TextDelta{.text = "LGTM: independent review clean."},
                           StreamFinished{.reason = FinishReason::kStop}}},
-      // Turn 5 (root): finish.
+      // Turn 6 (root): finish.
       MockTurn{.events = {TextDelta{.text = "Worker and reviewer completed."},
                           StreamFinished{.reason = FinishReason::kStop}}},
   };
@@ -473,6 +482,9 @@ TEST_CASE(
   cfg.base_session_config.provider = "mock";
   cfg.base_session_config.approval_mode =
       pike::session::ApprovalPolicyMode::kAutoApprove;
+  cfg.base_session_config.sandbox.enabled = true;
+  cfg.base_session_config.sandbox.allow_network = true;
+  cfg.base_session_config.sandbox.workspace_root = repo.Path();
 
   auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
   REQUIRE(engine.has_value());
@@ -502,13 +514,22 @@ TEST_CASE(
   CHECK(ReadTextFile(worker_wt + "/service.txt") == "version=2\n");
 
   // Reviewer request (index 4) has zero parent transcript leakage!
-  REQUIRE(adapter.Requests().size() == 6);
+  REQUIRE(adapter.Requests().size() == 7);
   const InferenceRequest& reviewer_req = adapter.Requests()[4];
   REQUIRE(reviewer_req.messages.size() == 1);
   CHECK(reviewer_req.messages[0].content.find("PARENT_SECRET_BIAS") ==
         std::string::npos);
   CHECK_FALSE(HasToolNamed(reviewer_req, "write"));
   CHECK_FALSE(HasToolNamed(reviewer_req, "edit"));
+  const InferenceRequest& reviewer_followup = adapter.Requests()[5];
+  CHECK(std::any_of(reviewer_followup.messages.begin(),
+                    reviewer_followup.messages.end(), [](const auto& message) {
+                      return message.role == pike::ai::MessageRole::kTool &&
+                             message.tool_call_id == "reviewer_write";
+                    }));
+  std::error_code reviewer_ec;
+  CHECK_FALSE(std::filesystem::exists(repo.Path() + "/reviewer-escape.txt",
+                                      reviewer_ec));
 
   // CleanupWorktree removes the worker git worktree cleanly via ProcDriver.
   const auto clean_st =

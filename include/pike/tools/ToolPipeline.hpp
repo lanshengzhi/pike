@@ -289,6 +289,17 @@ class ToolPipeline {
   [[nodiscard]] std::vector<BackgroundProcessInfo> ListBackgroundProcesses()
       const;
 
+  // Re-roots the pipeline when the session's workspace or sandbox changes
+  // (settings reload, project trust, cross-cwd resume): re-canonicalizes
+  // `workspace_root` with realpath exactly as construction does and replaces
+  // the sandbox spec used by subsequent file, shell, and search tools. An
+  // invalid root fails later batches until a valid root is supplied.
+  void UpdateWorkspaceAndSandbox(std::string workspace_root,
+                                 pike::LinuxSandboxSpec sandbox);
+  // Canonical workspace root resolved by construction or the latest
+  // UpdateWorkspaceAndSandbox (the raw value when it failed to resolve).
+  [[nodiscard]] const std::string& WorkspaceRoot() const noexcept;
+
   std::size_t CancelActive();
 
  private:

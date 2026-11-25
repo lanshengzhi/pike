@@ -140,6 +140,11 @@ class HttpClient {
   // True exactly when PIKE_TRACE was set and writable at Create() time.
   [[nodiscard]] bool Tracing() const noexcept;
 
+  // Reactor driving this client's transfers; multi-step callers allocate
+  // their own outer OpIds here (EventLoop::CreateOp) so the AsyncOp they
+  // return completes only after their terminal callback.
+  [[nodiscard]] EventLoop& Loop() noexcept;
+
  private:
   HttpClient() = default;
 

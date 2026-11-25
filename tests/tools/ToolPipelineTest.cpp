@@ -221,6 +221,53 @@ ToolOutcome RunOne(pike::EventLoop& loop, ToolPipeline& pipeline,
 }  // namespace
 
 TEST_CASE(
+    "ToolPipeline: UpdateWorkspaceAndSandbox re-roots later calls and replaces "
+    "their write confinement") {
+  pike::EventLoop loop;
+  TempDir first;
+  TempDir second;
+  WriteFile(JoinPath(first.Path(), "where.txt"), "first\n");
+  WriteFile(JoinPath(second.Path(), "where.txt"), "second\n");
+  ToolPipeline pipeline = MakePipeline(loop, first.Path());
+
+  ToolOutcome before =
+      RunOne(loop, pipeline, "before", "read", R"({"path":"where.txt"})");
+  REQUIRE(before.success);
+  CHECK(before.content == "first\n");
+
+  pike::LinuxSandboxSpec writable{
+      .enabled = true,
+      .allow_network = false,
+      .workspace_root = second.Path(),
+  };
+  pipeline.UpdateWorkspaceAndSandbox(second.Path(), std::move(writable));
+  CHECK(pipeline.WorkspaceRoot() == second.Path());
+  ToolOutcome after =
+      RunOne(loop, pipeline, "after", "read", R"({"path":"where.txt"})");
+  REQUIRE(after.success);
+  CHECK(after.content == "second\n");
+
+  pipeline.UpdateWorkspaceAndSandbox(second.Path() + "/missing", {});
+  const ToolOutcome invalid =
+      RunOne(loop, pipeline, "invalid", "read", R"({"path":"where.txt"})");
+  CHECK_FALSE(invalid.success);
+
+  const pike::LinuxSandboxSpec read_only{
+      .enabled = true,
+      .allow_network = false,
+      .workspace_root = {},
+      .readable_paths = {second.Path()},
+      .writable_paths = {"/dev/null"},
+  };
+  pipeline.UpdateWorkspaceAndSandbox(second.Path(), read_only);
+  const ToolOutcome denied =
+      RunOne(loop, pipeline, "denied", "write",
+             R"({"path":"where.txt","content":"must-not-write\n"})");
+  CHECK_FALSE(denied.success);
+  CHECK(ReadFileText(second.Path(), "where.txt") == "second\n");
+}
+
+TEST_CASE(
     "ToolPipeline validation: unknown fields are rejected by the schema") {
   pike::EventLoop loop;
   TempDir workspace;

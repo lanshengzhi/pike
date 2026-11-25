@@ -7,8 +7,10 @@
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -308,12 +310,238 @@ bool HasDangerousRmTarget(std::string_view normalized) {
   return false;
 }
 
+// ---- Shell command text heuristics -----------------------------------------
+//
+// Splits shell text into command segments at control operators and grouping
+// boundaries, then into whitespace-separated words with quote, escape, and
+// expansion sigils stripped. Heuristic by design: quoted payloads (such as
+// `sh -c "..."`) are re-scanned as plain words so nested commands stay visible.
+std::vector<std::vector<std::string>> SplitShellSegments(
+    std::string_view command) {
+  std::vector<std::vector<std::string>> segments(1);
+  std::string word;
+  auto flush_word = [&]() {
+    if (!word.empty()) {
+      segments.back().push_back(std::move(word));
+      word.clear();
+    }
+  };
+  auto flush_segment = [&]() {
+    flush_word();
+    if (!segments.back().empty()) {
+      segments.emplace_back();
+    }
+  };
+  for (const char ch : command) {
+    if (ch == ';' || ch == '&' || ch == '|' || ch == '\n' || ch == '(' ||
+        ch == ')' || ch == '`' || ch == '{' || ch == '}') {
+      flush_segment();
+    } else if (std::isspace(static_cast<unsigned char>(ch)) != 0) {
+      flush_word();
+    } else if (ch != '"' && ch != '\'' && ch != '\\' && ch != '$') {
+      word.push_back(ch);
+    }
+  }
+  flush_segment();
+  if (segments.back().empty()) {
+    segments.pop_back();
+  }
+  return segments;
+}
+
+std::string_view CommandBaseName(std::string_view word) noexcept {
+  if (const std::size_t slash = word.rfind('/');
+      slash != std::string_view::npos) {
+    word.remove_prefix(slash + 1);
+  }
+  return word;
+}
+
+bool IsInterpreterName(std::string_view name) noexcept {
+  const auto versioned = [name](std::string_view base) {
+    if (!name.starts_with(base)) {
+      return false;
+    }
+    const std::string_view rest = name.substr(base.size());
+    return std::all_of(rest.begin(), rest.end(), [](char c) {
+      return std::isdigit(static_cast<unsigned char>(c)) != 0 || c == '.';
+    });
+  };
+  return versioned("python") || versioned("perl") || versioned("ruby") ||
+         versioned("node") || name == "sh" || name == "bash" || name == "zsh" ||
+         name == "dash" || name == "ksh";
+}
+
+// Words after which the next non-option word is itself a command.
+bool IsCommandPrefixWord(std::string_view word) noexcept {
+  static constexpr std::array<std::string_view, 17> kPrefixes = {
+      "sudo",     "doas", "env",     "command", "exec",   "nohup",
+      "nice",     "time", "timeout", "xargs",   "stdbuf", "-exec",
+      "-execdir", "-ok",  "then",    "do",      "else",
+  };
+  return std::find(kPrefixes.begin(), kPrefixes.end(), word) !=
+             kPrefixes.end() ||
+         word == "!";
+}
+
+// Indices of words in command position: the first word of a segment (after
+// `VAR=value` assignments), the command following a prefix word such as
+// `sudo`, `xargs`, or `find -exec`, and the payload of `<interpreter> -c`.
+std::vector<std::size_t> CommandWordIndices(std::span<const std::string> seg) {
+  std::vector<std::size_t> out;
+  bool expect_command = true;
+  bool after_prefix = false;
+  bool interpreter = false;
+  for (std::size_t i = 0; i < seg.size(); ++i) {
+    const std::string_view word = seg[i];
+    if (expect_command) {
+      const bool assignment =
+          !word.starts_with('-') && word.find('=') != std::string_view::npos;
+      const bool prefix_arg =
+          after_prefix &&
+          (word.starts_with('-') ||
+           std::all_of(word.begin(), word.end(), [](char c) {
+             return std::isdigit(static_cast<unsigned char>(c)) != 0;
+           }));
+      if (assignment || prefix_arg) {
+        continue;
+      }
+      out.push_back(i);
+      const std::string_view name = CommandBaseName(word);
+      if (IsCommandPrefixWord(name)) {
+        after_prefix = true;
+        continue;
+      }
+      expect_command = false;
+      after_prefix = false;
+      interpreter = IsInterpreterName(name);
+      continue;
+    }
+    if (IsCommandPrefixWord(word) || (interpreter && word == "-c")) {
+      expect_command = true;
+      after_prefix = true;
+      interpreter = false;
+    }
+  }
+  return out;
+}
+
+// Commands that write, link, extract, or execute arbitrary code; any of them
+// in a command mentioning a protected path counts as a protected-path
+// mutation.
+bool IsMutatingCommandName(std::string_view name) noexcept {
+  static constexpr std::array<std::string_view, 18> kMutators = {
+      "rm",       "mv",    "cp",    "chmod",   "chown", "tee",
+      "truncate", "dd",    "ln",    "install", "patch", "tar",
+      "unzip",    "rsync", "touch", "mkdir",   "rmdir", "shred",
+  };
+  return std::find(kMutators.begin(), kMutators.end(), name) !=
+             kMutators.end() ||
+         IsInterpreterName(name);
+}
+
+bool HasProtectedPathMutator(
+    std::string_view norm,
+    const std::vector<std::vector<std::string>>& segments) {
+  if (norm.find('>') != std::string_view::npos ||
+      norm.find("sed -i") != std::string_view::npos) {
+    return true;
+  }
+  for (const std::vector<std::string>& seg : segments) {
+    for (const std::size_t idx : CommandWordIndices(seg)) {
+      if (IsMutatingCommandName(CommandBaseName(seg[idx]))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Classifies the arguments following `git config` (or `git <globals> config`).
+// Read-only forms: `--get`, `--get-all`, `--get-regexp`, `--get-urlmatch`,
+// `--get-color(bool)`, `--list`/`-l` (optionally with `--show-origin`,
+// `--show-scope`, `--name-only`, and scope/file selectors), the `get`/`list`
+// subcommands, and a lone `<name>` lookup. Every other form may write.
+bool IsReadOnlyGitConfig(std::span<const std::string> args) {
+  static constexpr std::array<std::string_view, 8> kReadFlags = {
+      "--get",       "--get-all",       "--get-regexp", "--get-urlmatch",
+      "--get-color", "--get-colorbool", "--list",       "-l",
+  };
+  static constexpr std::array<std::string_view, 8> kWriteFlags = {
+      "--add", "--replace-all",    "--unset",          "--unset-all", "--edit",
+      "-e",    "--rename-section", "--remove-section",
+  };
+  static constexpr std::array<std::string_view, 7> kValueFlags = {
+      "-f", "--file", "--blob", "--type", "--default", "--value", "--comment",
+  };
+  const auto contains = [](const auto& set, std::string_view arg) {
+    return std::find(set.begin(), set.end(), arg) != set.end();
+  };
+  bool read_flag = false;
+  std::vector<std::string_view> positionals;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const std::string_view arg = args[i];
+    if (contains(kWriteFlags, arg)) {
+      return false;
+    }
+    if (contains(kReadFlags, arg)) {
+      read_flag = true;
+    } else if (contains(kValueFlags, arg)) {
+      ++i;  // Skip the option's separate value.
+    } else if (!arg.starts_with('-')) {
+      positionals.push_back(arg);
+    }
+  }
+  if (!positionals.empty()) {
+    const std::string_view sub = positionals.front();
+    if (sub == "get" || sub == "list") {
+      return true;
+    }
+    if (sub == "set" || sub == "unset" || sub == "rename-section" ||
+        sub == "remove-section" || sub == "edit") {
+      return false;
+    }
+  }
+  return read_flag || positionals.size() == 1;
+}
+
+// True when a segment runs `git -c ...`, `git --config-env ...`, or a
+// non-read-only `git config ...`: these rewrite configuration (persistently or
+// per invocation) that can redirect hooks, aliases, pagers, and fsmonitor to
+// arbitrary commands.
+bool IsGitConfigWrite(std::span<const std::string> seg) {
+  for (const std::size_t idx : CommandWordIndices(seg)) {
+    if (CommandBaseName(seg[idx]) != "git") {
+      continue;
+    }
+    std::size_t j = idx + 1;
+    while (j < seg.size() && seg[j].starts_with('-')) {
+      const std::string_view opt = seg[j];
+      if (opt.starts_with("-c") || opt.starts_with("--config-env")) {
+        return true;
+      }
+      if (opt == "-C" || opt == "--git-dir" || opt == "--work-tree" ||
+          opt == "--namespace" || opt == "--super-prefix") {
+        ++j;  // Skip the option's separate value.
+      }
+      ++j;
+    }
+    if (j < seg.size() && seg[j] == "config" &&
+        !IsReadOnlyGitConfig(seg.subspan(j + 1))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 PolicyVerdict EvaluateShellCommandText(std::string_view tool_name,
                                        std::string_view command) {
   if (command.empty()) {
     return {};
   }
   const std::string norm = CollapseSpacesLower(command);
+  const std::vector<std::vector<std::string>> segments =
+      SplitShellSegments(command);
 
   // Deny direct shell writes/destructive ops against protected credential,
   // git config/hook, and .pike directories.
@@ -328,20 +556,28 @@ PolicyVerdict EvaluateShellCommandText(std::string_view tool_name,
       norm.find("/.gnupg/") != std::string::npos ||
       norm.find("~/.gnupg") != std::string::npos ||
       norm.find("$home/.gnupg") != std::string::npos;
-  const bool mutates_shell = norm.find('>') != std::string::npos ||
-                             norm.find("rm ") != std::string::npos ||
-                             norm.find("mv ") != std::string::npos ||
-                             norm.find("cp ") != std::string::npos ||
-                             norm.find("chmod ") != std::string::npos ||
-                             norm.find("tee ") != std::string::npos ||
-                             norm.find("sed -i") != std::string::npos ||
-                             norm.find("truncate ") != std::string::npos ||
-                             norm.find("dd ") != std::string::npos;
-  if (touches_protected && mutates_shell) {
+  if (touches_protected && HasProtectedPathMutator(norm, segments)) {
     return PolicyVerdict{
         .action = PolicyAction::kDeny,
         .risk_category = "protected_path",
         .reason = "shell mutation targeting protected path is forbidden",
+        .summary = std::string{tool_name} + ": " + TruncateSummary(command),
+    };
+  }
+
+  const bool git_config_env =
+      norm.find("git_config_parameters") != std::string::npos ||
+      norm.find("git_config_count") != std::string::npos;
+  if (git_config_env || std::any_of(segments.begin(), segments.end(),
+                                    [](const std::vector<std::string>& seg) {
+                                      return IsGitConfigWrite(seg);
+                                    })) {
+    return PolicyVerdict{
+        .action = PolicyAction::kDeny,
+        .risk_category = "protected_path",
+        .reason =
+            "git configuration writes (git config, git -c, GIT_CONFIG_*) are "
+            "forbidden; read-only git config --get/--list is allowed",
         .summary = std::string{tool_name} + ": " + TruncateSummary(command),
     };
   }

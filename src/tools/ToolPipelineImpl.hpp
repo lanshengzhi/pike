@@ -90,6 +90,9 @@ struct ToolPipeline::Impl {
                                               SingleToolCallback on_complete);
   void Notify(const ToolCallRequest& request,
               ToolPipeline::ExecutionPhase phase);
+  // Canonicalizes `root` into config.workspace_root and records config_error
+  // when it is empty or not an existing directory.
+  void ApplyWorkspaceRoot(std::string root);
 
   pike::EventLoop& loop;
   Config config;

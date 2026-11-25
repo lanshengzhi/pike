@@ -226,6 +226,41 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "SqliteSessionStore: LoadSession treats LIKE wildcards as literal prefix "
+    "characters") {
+  pike::test::TempSessionDb temp;
+  auto store =
+      SqliteSessionStore::Open(temp.path(), temp.path() + "/workspace");
+  REQUIRE(store.has_value());
+  REQUIRE(store
+              ->CreateSessionWithRecord(
+                  "wildXabc", "Wildcard decoy",
+                  UserPromptRecord{.text = "must not match wild_"})
+              .has_value());
+  REQUIRE(store
+              ->CreateSessionWithRecord(
+                  "percentXabc", "Percent decoy",
+                  UserPromptRecord{.text = "must not match percent%"})
+              .has_value());
+
+  const auto wildcard = store->LoadSession("wild_");
+  REQUIRE_FALSE(wildcard.has_value());
+  CHECK(wildcard.error().code == pike::ErrorCode::kNotFound);
+  const auto percent = store->LoadSession("percent%");
+  REQUIRE_FALSE(percent.has_value());
+  CHECK(percent.error().code == pike::ErrorCode::kNotFound);
+
+  REQUIRE(store
+              ->CreateSessionWithRecord(
+                  "wild_abc", "Literal underscore",
+                  UserPromptRecord{.text = "literal prefix match"})
+              .has_value());
+  const auto literal = store->LoadSession("wild_");
+  REQUIRE(literal.has_value());
+  CHECK(literal->header.id == "wild_abc");
+}
+
+TEST_CASE(
     "SqliteSessionStore: lossless snake_case JSON round-trip of interleaved "
     "AssistantBlock, thought_signature, and removed_tools") {
   pike::test::TempSessionDb temp;

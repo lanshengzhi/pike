@@ -67,6 +67,9 @@ struct McpHttpClient::Impl {
   struct AuthPostState : std::enable_shared_from_this<AuthPostState> {
     Impl* impl{nullptr};
     std::shared_ptr<bool> alive{};
+    // Spans every auth/post attempt; completed after on_complete runs.
+    pike::EventLoop* loop{nullptr};
+    pike::OpId outer_op{0};
     std::string body{};
     std::chrono::milliseconds timeout{};
     bool with_session{false};
@@ -86,6 +89,7 @@ struct McpHttpClient::Impl {
       if (cb) {
         cb(std::move(result));
       }
+      loop->Complete(outer_op);
     }
 
     void RunAttempt() {
@@ -174,10 +178,12 @@ struct McpHttpClient::Impl {
     state->with_session = with_session;
     state->with_protocol_version = with_protocol_version;
     state->on_complete = std::move(on_complete);
+    state->loop = &loop;
+    state->outer_op = loop.CreateOp();
     state->RunAttempt();
 
     return pike::AsyncOp{
-        .op = state->active.op,
+        .op = state->outer_op,
         .cancel =
             [state]() {
               if (!*state->alive || state->done) {
@@ -212,6 +218,10 @@ struct McpHttpClient::Impl {
       bool done{false};
       pike::AsyncOp active{};
       McpExchangeCallback on_complete{};
+      // Spans post, session re-initialize, and retry; completed after
+      // on_complete runs.
+      pike::EventLoop* loop{nullptr};
+      pike::OpId outer_op{0};
 
       void Finish(McpResult<McpIncoming> result) {
         if (done) {
@@ -223,6 +233,7 @@ struct McpHttpClient::Impl {
         if (cb) {
           cb(std::move(result));
         }
+        loop->Complete(outer_op);
       }
 
       void RunAttempt() {
@@ -288,10 +299,12 @@ struct McpHttpClient::Impl {
     state->frame = std::string{frame};
     state->timeout = timeout;
     state->on_complete = std::move(on_complete);
+    state->loop = &loop;
+    state->outer_op = loop.CreateOp();
     state->RunAttempt();
 
     return pike::AsyncOp{
-        .op = state->active.op,
+        .op = state->outer_op,
         .cancel =
             [state]() {
               if (!*state->alive || state->done) {

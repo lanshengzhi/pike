@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -291,12 +292,38 @@ TEST_CASE("LinuxSandbox: blocks outbound TCP when allow_network is false") {
   ::close(listen_fd);
 }
 
+TEST_CASE(
+    "LinuxSandbox: fail-closed decision covers unenforceable network and "
+    "readable-path isolation") {
+  // Network isolation is satisfied by either a user+network namespace or
+  // Landlock ABI v4 TCP rules; neither available fails closed.
+  CHECK(pike::LinuxSandboxFailClosedErrno(/*allow_network=*/false,
+                                          /*netns_isolated=*/false,
+                                          /*landlock_abi=*/3,
+                                          /*has_readable_paths=*/false) ==
+        EOPNOTSUPP);
+  CHECK(pike::LinuxSandboxFailClosedErrno(false, false, 0, false) ==
+        EOPNOTSUPP);
+  CHECK(pike::LinuxSandboxFailClosedErrno(false, true, 0, false) == 0);
+  CHECK(pike::LinuxSandboxFailClosedErrno(false, false, 4, false) == 0);
+  CHECK(pike::LinuxSandboxFailClosedErrno(true, false, 0, false) == 0);
+
+  // readable_paths confinement is only enforceable by Landlock.
+  CHECK(pike::LinuxSandboxFailClosedErrno(true, false, 0, true) == EOPNOTSUPP);
+  CHECK(pike::LinuxSandboxFailClosedErrno(false, true, 0, true) == EOPNOTSUPP);
+  CHECK(pike::LinuxSandboxFailClosedErrno(true, false, 1, true) == 0);
+  CHECK(pike::LinuxSandboxFailClosedErrno(false, true, 1, true) == 0);
+}
+
 TEST_CASE("LinuxSandbox: Landlock blocks writes outside writable directories") {
   const auto caps = pike::ProbeLinuxSandboxCapabilities();
-  if (!caps.landlock_supported) {
+  // The spec below disables networking, which fails closed unless a
+  // user+network namespace or Landlock ABI v4 TCP rules can enforce it.
+  if (!caps.landlock_supported ||
+      (!caps.landlock_net_supported && !caps.user_netns_supported)) {
     MESSAGE(
-        "Landlock unsupported on running kernel; skipping enforcement "
-        "subcheck");
+        "Landlock or network isolation unsupported on running kernel; "
+        "skipping enforcement subcheck");
     return;
   }
 

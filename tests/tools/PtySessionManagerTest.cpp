@@ -2,6 +2,7 @@
 
 #include "pike/support/EventLoop.hpp"
 #include "pike/tools/ToolPipeline.hpp"
+#include "PtySessionManager.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -164,6 +165,61 @@ TEST_CASE(
   CHECK(bg_completed->exit_code == 0);
   CHECK(bg_completed->output_tail.find("BG_DONE_OK") != std::string::npos);
   CHECK(active_bg_seen == 0);
+}
+
+TEST_CASE(
+    "PtySessionManager: write_stdin AsyncOp completes after its output "
+    "callback") {
+  pike::EventLoop loop;
+  PtyToolTempDir tmp;
+  const fs::path ws = tmp.path / "workspace";
+  std::error_code ec;
+  (void)fs::create_directories(ws, ec);
+  REQUIRE(!ec);
+
+  pike::tools::ToolPipeline::Config cfg{};
+  cfg.workspace_root = ws.string();
+  cfg.artifacts_dir = (tmp.path / "artifacts").string();
+  const pike::tools::BashSessionEnv bash_env{.session_id = "op-test"};
+  pike::tools::PtySessionManager manager{loop};
+
+  std::optional<pike::tools::ToolOutcome> exec_outcome;
+  const pike::AsyncOp exec_op = manager.StartExecCommand(
+      {.id = "exec-op", .name = "exec_command"},
+      {.cmd = "read word; printf 'GOT:%s\\n' \"$word\"; read hold",
+       .yield_time_ms = 0,
+       .tty = true},
+      ws.string(), cfg, bash_env,
+      [&exec_outcome](pike::tools::ToolOutcome outcome) {
+        exec_outcome = std::move(outcome);
+      });
+  CHECK(exec_op.op == 0);
+  REQUIRE(exec_outcome.has_value());
+  REQUIRE(exec_outcome->success);
+  REQUIRE(exec_outcome->content.find("proc-1") != std::string::npos);
+
+  std::optional<pike::tools::ToolOutcome> write_outcome;
+  pike::OpId write_op_id = 0;
+  bool callback_saw_incomplete = false;
+  const pike::AsyncOp write_op = manager.StartWriteStdin(
+      {.id = "write-op", .name = "write_stdin"},
+      {.session_id = "proc-1", .chars = "magic\n", .yield_time_ms = 5000}, cfg,
+      bash_env, [&](pike::tools::ToolOutcome outcome) {
+        callback_saw_incomplete =
+            write_op_id != 0 && !loop.IsComplete(write_op_id);
+        write_outcome = std::move(outcome);
+      });
+  write_op_id = write_op.op;
+  REQUIRE(write_op_id != 0);
+  REQUIRE(loop.RunUntil(write_op_id,
+                        pike::EventLoop::Now() + std::chrono::seconds{5})
+              .has_value());
+  REQUIRE(write_outcome.has_value());
+  CHECK(callback_saw_incomplete);
+  CHECK(write_outcome->success);
+  CHECK(write_outcome->content.find("GOT:magic") != std::string::npos);
+
+  manager.CancelAllBackground();
 }
 
 TEST_CASE("ToolPipeline: >16 KiB bash output spillover to artifacts log") {

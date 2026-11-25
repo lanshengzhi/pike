@@ -43,7 +43,8 @@ namespace detail {
     const ConversationHistory& history, pike::tools::ToolPipeline& pipeline,
     SessionCoordinator::Config& config,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
-    std::optional<pike::config::ResourceSnapshot>& current_resources);
+    std::optional<pike::config::ResourceSnapshot>& current_resources,
+    std::vector<std::string>& base_sandbox_writable_paths);
 
 }  // namespace detail
 
@@ -140,6 +141,13 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   void CancelActiveWorkspaceRestore();
   [[nodiscard]] pike::tools::BashSessionEnv BuildBashSessionEnv() const;
   void SyncActiveToolsFromHistory();
+  // Re-roots the runtime (sandbox workspace_root unless the role is confined
+  // to readable_paths, user bash working directory, policy gate, and tool
+  // pipeline) on `cwd`; a missing directory becomes a pipeline config error
+  // instead of leaving tools rooted in the previous workspace.
+  void SyncRuntimeWorkspace(std::string_view cwd);
+  // Pushes the current sandbox spec to the tool pipeline, keeping its root.
+  void SyncPipelineSandbox();
 
   // Implemented in src/session/SessionResourceSync.cpp.
   void EnsureResourceLoader();
@@ -209,6 +217,10 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   std::shared_ptr<ObserverGate> gate{};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
   SessionCoordinator::Config config;
+  // Host-provided sandbox writable_paths before any settings are merged; each
+  // settings application resets to this base so revoked project paths (for
+  // example after /untrust) never stick.
+  std::vector<std::string> base_sandbox_writable_paths;
   PolicyGate policy_gate;
   std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
   std::optional<pike::config::ResourceSnapshot> current_resources{};

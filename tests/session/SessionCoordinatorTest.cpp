@@ -139,6 +139,57 @@ MockScript TwoTurnToolScript(std::string command) {
   return script;
 }
 
+void WriteTextFile(const std::string& path, std::string_view content) {
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path{path}.parent_path(),
+                                      ec);
+  REQUIRE(!ec);
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  REQUIRE(fd >= 0);
+  std::size_t written = 0;
+  while (written < content.size()) {
+    const ssize_t n =
+        ::write(fd, content.data() + written, content.size() - written);
+    REQUIRE(n > 0);
+    written += static_cast<std::size_t>(n);
+  }
+  REQUIRE(::close(fd) == 0);
+}
+
+std::string ReadTextFile(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  REQUIRE(fd >= 0);
+  std::string content;
+  char buffer[256];
+  ssize_t n = 0;
+  while ((n = ::read(fd, buffer, sizeof(buffer))) > 0) {
+    content.append(buffer, static_cast<std::size_t>(n));
+  }
+  REQUIRE(::close(fd) == 0);
+  return content;
+}
+
+pike::tools::ToolOutcome RunToolSync(pike::EventLoop& loop,
+                                     pike::tools::ToolPipeline& pipeline,
+                                     std::string name, std::string arguments) {
+  const std::vector<pike::tools::ToolCallRequest> calls = {
+      pike::tools::ToolCallRequest{.id = "sync-call",
+                                   .name = std::move(name),
+                                   .arguments = std::move(arguments)}};
+  std::optional<std::vector<pike::tools::ToolOutcome>> outcomes;
+  const pike::OpId op = pipeline.StartBatch(
+      calls, [&outcomes](std::vector<pike::tools::ToolOutcome> result) {
+        outcomes = std::move(result);
+      });
+  if (!outcomes.has_value()) {
+    REQUIRE(loop.RunUntil(op, pike::EventLoop::Now() + std::chrono::seconds{5})
+                .has_value());
+  }
+  REQUIRE(outcomes.has_value());
+  REQUIRE(outcomes->size() == 1);
+  return std::move(outcomes->front());
+}
+
 class ProbeAdapter final : public pike::ai::ProviderAdapter {
  public:
   explicit ProbeAdapter(std::function<void()> on_second_stream)
@@ -1469,6 +1520,162 @@ TEST_CASE(
           std::string::npos);
     CHECK((*forked)->Snapshot().records.size() == 3);
   }
+}
+
+TEST_CASE(
+    "SessionCoordinator: exact session-id mode never resumes a prefix match") {
+  pike::test::TempSessionDb db;
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  const auto make_adapter = [] {
+    return MockAdapter{MockScript{
+        .turns = {MockTurn{
+            .events = {TextDelta{.text = "ok"},
+                       StreamFinished{.reason = FinishReason::kStop}}}}}};
+  };
+  {
+    MockAdapter adapter = make_adapter();
+    auto existing = SessionCoordinator::Open(
+        loop, adapter, pipeline, {.model = "mock-model"},
+        pike::session::SessionOpenSpec::WithSessionId("prefixXabc", db.path()));
+    REQUIRE(existing.has_value());
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, **existing,
+                                            SubmitPrompt{"persist me"})
+                .has_value());
+  }
+  MockAdapter adapter = make_adapter();
+  auto distinct = SessionCoordinator::Open(
+      loop, adapter, pipeline, {.model = "mock-model"},
+      pike::session::SessionOpenSpec::WithSessionId("prefix_ab", db.path()));
+  REQUIRE(distinct.has_value());
+  CHECK((*distinct)->Snapshot().session_id == "prefix_ab");
+  CHECK((*distinct)->Snapshot().records.empty());
+}
+
+TEST_CASE(
+    "SessionCoordinator: resume and reopen re-root tools and user bash to the "
+    "persisted cwd") {
+  pike::test::TempSessionDb db;
+  pike::EventLoop loop;
+  TempDir workspace_a;
+  TempDir workspace_b;
+  auto store_a =
+      pike::session::SqliteSessionStore::Open(db.path(), workspace_a.Path());
+  auto store_b =
+      pike::session::SqliteSessionStore::Open(db.path(), workspace_b.Path());
+  REQUIRE(store_a.has_value());
+  REQUIRE(store_b.has_value());
+  REQUIRE(store_a
+              ->CreateSessionWithRecord(
+                  "cwd-a", "Workspace A",
+                  UserPromptRecord{.text = "session recorded in A"})
+              .has_value());
+  REQUIRE(store_b
+              ->CreateSessionWithRecord(
+                  "cwd-b", "Workspace B",
+                  UserPromptRecord{.text = "session recorded in B"})
+              .has_value());
+  MockAdapter adapter{MockScript{}};
+
+  {
+    pike::tools::ToolPipeline pipeline{loop,
+                                       {.workspace_root = workspace_b.Path()}};
+    SessionCoordinator::Config cfg;
+    cfg.model = "mock-model";
+    cfg.user_bash_working_directory = workspace_b.Path();
+    cfg.sandbox.workspace_root = workspace_b.Path();
+    auto opened = SessionCoordinator::Open(
+        loop, adapter, pipeline, std::move(cfg),
+        pike::session::SessionOpenSpec::WithSessionId("cwd-b", db.path()));
+    REQUIRE(opened.has_value());
+    REQUIRE(pipeline.WorkspaceRoot() == workspace_b.Path());
+    REQUIRE((*opened)
+                ->Submit(SessionCommand{pike::session::ResumeSession{
+                    .session_path_or_id = "cwd-a"}})
+                .has_value());
+    CHECK((*opened)->Snapshot().cwd == workspace_a.Path());
+    CHECK(pipeline.WorkspaceRoot() == workspace_a.Path());
+    REQUIRE(pike::test::SubmitUserBashAndWait(loop, **opened,
+                                              RunUserBash{.command = "pwd"})
+                .has_value());
+    const auto* bash = std::get_if<UserBashRecord>(
+        &(*opened)->Snapshot().records.back().record);
+    REQUIRE(bash != nullptr);
+    CHECK(bash->success);
+    CHECK(bash->output.find(workspace_a.Path()) != std::string::npos);
+  }
+
+  pike::tools::ToolPipeline reopened_pipeline{
+      loop, {.workspace_root = workspace_a.Path()}};
+  SessionCoordinator::Config reopen_cfg;
+  reopen_cfg.model = "mock-model";
+  reopen_cfg.user_bash_working_directory = workspace_a.Path();
+  reopen_cfg.sandbox.workspace_root = workspace_a.Path();
+  auto reopened = SessionCoordinator::Open(
+      loop, adapter, reopened_pipeline, std::move(reopen_cfg),
+      pike::session::SessionOpenSpec::WithSessionId("cwd-b", db.path()));
+  REQUIRE(reopened.has_value());
+  CHECK((*reopened)->Snapshot().cwd == workspace_b.Path());
+  CHECK(reopened_pipeline.WorkspaceRoot() == workspace_b.Path());
+}
+
+TEST_CASE(
+    "SessionCoordinator: trust reload pushes and revokes project sandbox "
+    "writable paths") {
+  TempDir workspace;
+  TempDir config_dir;
+  TempDir external;
+  pike::EventLoop loop;
+  WriteTextFile(workspace.Path() + "/.pike/config.json",
+                std::string{"{\"sandbox\":{\"enabled\":true,"
+                            "\"allow_network\":false,\"writable_paths\":[\""} +
+                    external.Path() + "\"]}}");
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  MockAdapter adapter{MockScript{}};
+  SessionCoordinator::Config cfg;
+  cfg.model = "mock-model";
+  cfg.sandbox.enabled = true;
+  cfg.sandbox.allow_network = false;
+  cfg.sandbox.workspace_root = workspace.Path();
+  cfg.resources = pike::config::ResourceLoaderOptions{
+      .cwd = workspace.Path(),
+      .config_dir = config_dir.Path(),
+  };
+  auto opened = SessionCoordinator::Open(
+      loop, adapter, pipeline, std::move(cfg),
+      pike::session::SessionOpenSpec::InMemory("trust-sync"));
+  REQUIRE(opened.has_value());
+  SessionCoordinator& coordinator = **opened;
+  const std::string output_path = external.Path() + "/result.txt";
+  const auto write_args = [&output_path](std::string_view content) {
+    return std::string{"{\"path\":\""} + output_path + "\",\"content\":\"" +
+           std::string{content} + "\"}";
+  };
+
+  REQUIRE(
+      coordinator
+          .Submit(SessionCommand{pike::session::SetProjectTrust{
+              .action = pike::session::ProjectTrustAction::kTrustSessionOnly}})
+          .has_value());
+  REQUIRE(coordinator.Snapshot().resources.project_trusted);
+  const pike::tools::ToolOutcome trusted =
+      RunToolSync(loop, pipeline, "write", write_args("trusted"));
+  REQUIRE(trusted.success);
+  CHECK(ReadTextFile(output_path) == "trusted");
+
+  REQUIRE(coordinator
+              .Submit(SessionCommand{pike::session::SetProjectTrust{
+                  .action =
+                      pike::session::ProjectTrustAction::kUntrustSessionOnly}})
+              .has_value());
+  REQUIRE_FALSE(coordinator.Snapshot().resources.project_trusted);
+  const pike::tools::ToolOutcome untrusted =
+      RunToolSync(loop, pipeline, "write", write_args("untrusted"));
+  CHECK_FALSE(untrusted.success);
+  CHECK(ReadTextFile(output_path) == "trusted");
 }
 
 namespace {

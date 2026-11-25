@@ -71,6 +71,7 @@ struct McpHost::Impl {
   OAuthPromptCallback on_oauth{};
   std::vector<ServerEntry> entries{};
   ToolPipeline* pipeline{nullptr};
+  pike::EventLoop* event_loop{nullptr};
   std::vector<std::string> resource_tools{};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
   std::vector<std::pair<std::uint64_t, std::move_only_function<void()>>>
@@ -204,8 +205,9 @@ struct McpHost::Impl {
 
     if (!resource_sources.empty() &&
         widest_resource_exposure != ToolExposure::kHidden) {
-      auto reg = RegisterMcpResourceTools(
-          *pipeline, std::move(resource_sources), widest_resource_exposure);
+      auto reg = RegisterMcpResourceTools(*event_loop, *pipeline,
+                                          std::move(resource_sources),
+                                          widest_resource_exposure);
       if (reg.has_value()) {
         resource_tools = std::move(*reg);
         if (widest_resource_exposure == ToolExposure::kDeferred) {
@@ -259,6 +261,7 @@ struct McpHost::Impl {
                    McpConfig cfg, StartOptions options)
         : loop(loop_ref), config(std::move(cfg)), fail_fast(options.fail_fast) {
       impl->pipeline = &pipeline_ref;
+      impl->event_loop = &loop_ref;
       impl->shared_http = options.shared_http;
       impl->on_oauth = std::move(options.on_oauth);
     }

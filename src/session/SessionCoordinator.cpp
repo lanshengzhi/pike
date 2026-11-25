@@ -112,14 +112,16 @@ ReadModelBase BuildInitialReadModel(
     pike::tools::ToolPipeline& pipeline, SessionCoordinator::Config& config,
     const SqliteSessionStore* store,
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
-    std::optional<pike::config::ResourceSnapshot>& current_resources) {
+    std::optional<pike::config::ResourceSnapshot>& current_resources,
+    std::vector<std::string>& base_sandbox_writable_paths) {
   if (const auto info = adapter.ResolveModel(config.model); info.has_value()) {
     ApplyModelMetadataToConfig(config, *info);
   }
 
   const std::optional<std::string> initial_thinking_override =
       detail::InitializeResourcesForReadModel(
-          history, pipeline, config, resource_loader, current_resources);
+          history, pipeline, config, resource_loader, current_resources,
+          base_sandbox_writable_paths);
 
   const SessionContextSettings ctx = history.ContextSettings();
   ReadModelBase base;
@@ -520,9 +522,11 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       snapshot_procs(loop_ref),
       history(history_ref),
       config(std::move(cfg)),
+      base_sandbox_writable_paths(config.sandbox.writable_paths),
       policy_gate(config.approval_mode, config.sandbox),
       broker(BuildInitialReadModel(history, adapter, pipeline, config, nullptr,
-                                   resource_loader, current_resources),
+                                   resource_loader, current_resources,
+                                   base_sandbox_writable_paths),
              config.subscription_capacity) {
   FinishConstruction();
 }
@@ -540,10 +544,12 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
       owned(std::move(owned_in)),
       history(owned->history),
       config(std::move(cfg)),
+      base_sandbox_writable_paths(config.sandbox.writable_paths),
       policy_gate(config.approval_mode, config.sandbox),
       broker(BuildInitialReadModel(history, adapter, pipeline, config,
                                    owned != nullptr ? owned->store : nullptr,
-                                   resource_loader, current_resources),
+                                   resource_loader, current_resources,
+                                   base_sandbox_writable_paths),
              config.subscription_capacity) {
   FinishConstruction();
 }
@@ -557,10 +563,36 @@ void SessionCoordinator::Impl::FinishConstruction() {
       config.sandbox.readable_paths.empty() && !broker.State().cwd.empty()) {
     config.sandbox.workspace_root = broker.State().cwd;
   }
+  // A host that pins a working directory (WorkspaceEngine) but loads a
+  // session recorded in another directory follows the session's cwd.
+  if (const std::string& cwd = broker.State().cwd;
+      !config.user_bash_working_directory.empty() && !cwd.empty() &&
+      cwd != config.user_bash_working_directory) {
+    SyncRuntimeWorkspace(cwd);
+  } else if (current_resources.has_value()) {
+    SyncPipelineSandbox();
+  }
   policy_gate.SetSandboxSpec(config.sandbox);
   AttachPipelineObservers();
   AttachBackgroundProcessObserver();
   SyncActiveToolsFromHistory();
+}
+
+void SessionCoordinator::Impl::SyncRuntimeWorkspace(std::string_view cwd) {
+  if (cwd.empty()) {
+    return;
+  }
+  if (!config.sandbox.workspace_root.empty() ||
+      config.sandbox.readable_paths.empty()) {
+    config.sandbox.workspace_root = std::string{cwd};
+  }
+  config.user_bash_working_directory = std::string{cwd};
+  policy_gate.SetSandboxSpec(config.sandbox);
+  pipeline.UpdateWorkspaceAndSandbox(std::string{cwd}, config.sandbox);
+}
+
+void SessionCoordinator::Impl::SyncPipelineSandbox() {
+  pipeline.UpdateWorkspaceAndSandbox(pipeline.WorkspaceRoot(), config.sandbox);
 }
 
 void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {

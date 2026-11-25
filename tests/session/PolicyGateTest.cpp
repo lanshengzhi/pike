@@ -205,6 +205,48 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "PolicyGate: denies git configuration writes and protected-path shell "
+    "mutators without rejecting read-only inspection") {
+  pike::LinuxSandboxSpec sandbox{
+      .enabled = true,
+      .allow_network = false,
+      .workspace_root = "/tmp/pike-policy-ws",
+  };
+  pike::session::PolicyGate gate{
+      pike::session::ApprovalPolicyMode::kAutoApprove, sandbox};
+
+  const auto evaluate = [&gate](std::string_view command) {
+    return gate.Evaluate(
+        "bash", std::string{"{\"command\":\""} + std::string{command} + "\"}");
+  };
+  const auto denied = [&evaluate](std::string_view command) {
+    const pike::session::PolicyVerdict verdict = evaluate(command);
+    CHECK(verdict.action == pike::session::PolicyAction::kDeny);
+    CHECK(verdict.risk_category == "protected_path");
+  };
+
+  denied("git config core.hooksPath /tmp/hooks");
+  denied("git config --global alias.x '!sh -c true'");
+  denied("git -c core.hooksPath=/tmp/hooks status");
+  denied("git --config-env=core.hooksPath=HOOKS status");
+  denied("ln -s /tmp/pre-commit .git/hooks/pre-commit");
+  denied("install /tmp/pre-commit .git/hooks/pre-commit");
+  denied("python3 -c 'print(1)' .git/config");
+  denied("bash -c 'printf x > .git/config'");
+
+  CHECK(evaluate("git config --get user.name").action ==
+        pike::session::PolicyAction::kAllow);
+  CHECK(evaluate("git config --list --show-origin").action ==
+        pike::session::PolicyAction::kAllow);
+  CHECK(evaluate("git config user.name").action ==
+        pike::session::PolicyAction::kAllow);
+  CHECK(evaluate("git status --short").action ==
+        pike::session::PolicyAction::kAllow);
+  CHECK(evaluate("ls .git/hooks").action ==
+        pike::session::PolicyAction::kAllow);
+}
+
+TEST_CASE(
     "PolicyGate + PromptRun: suspends on kAsk, handles kReject recovery, "
     "kApproveOnce execution, and InterruptRun cancellation") {
   TempDir ws{"/tmp/pike-policy-run-ws-XXXXXX"};

@@ -173,6 +173,35 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "MCP HTTP client: returned call AsyncOp completes after the callback") {
+  EventLoop loop;
+  FakeMcpHttpServer server(loop);
+  auto transport = pike::HttpClient::Create(loop);
+  REQUIRE(transport.has_value());
+  McpHttpClient client(loop, *transport);
+  REQUIRE(pike::test::StartMcpHttpSync(loop, client, HttpConfig(server))
+              .has_value());
+
+  std::optional<pike::tools::McpResult<pike::tools::McpCallResult>> result;
+  pike::OpId call_op_id = 0;
+  bool callback_saw_incomplete = false;
+  const pike::AsyncOp call_op = client.StartCallTool(
+      "echo", R"({"text":"op-order"})",
+      [&](pike::tools::McpResult<pike::tools::McpCallResult> call_result) {
+        callback_saw_incomplete =
+            call_op_id != 0 && !loop.IsComplete(call_op_id);
+        result = std::move(call_result);
+      });
+  call_op_id = call_op.op;
+  REQUIRE(call_op_id != 0);
+  REQUIRE(loop.RunUntil(call_op_id, EventLoop::Now() + 5s).has_value());
+  REQUIRE(result.has_value());
+  REQUIRE(result->has_value());
+  CHECK(callback_saw_incomplete);
+  CHECK((*result)->content_text == R"(echo:{"text":"op-order"})");
+}
+
+TEST_CASE(
     "MCP HTTP client: SSE replies decode across arbitrary chunk boundaries") {
   for (const std::size_t chunk_size :
        {std::size_t{1}, std::size_t{7}, std::size_t{0}}) {
