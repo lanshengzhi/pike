@@ -27,6 +27,9 @@ struct QueuedPrompt {
   std::uint64_t id{0};
   PromptDelivery delivery{PromptDelivery::kSteer};
   std::string text{};
+  // Original submitted text, retained so queue rebuilding can re-submit it
+  // without expanding an already-expanded skill or prompt template again.
+  std::string raw_text{};
   std::vector<pike::ai::ImageBlock> images{};
   bool operator==(const QueuedPrompt&) const = default;
 };

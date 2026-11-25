@@ -1000,6 +1000,41 @@ TEST_CASE(
     return FindStopReason(outbound, "x-2").has_value();
   });
   CHECK(FindStopReason(outbound, "x-2") == "end_turn");
+
+  // 3. Rebuilding a shared queue must also preserve a non-ACP prompt's raw
+  //    text. Its queued `/target` is already expanded and must not become
+  //    TARGET-BODY while an unabsorbed ACP prompt is re-kicked.
+  outbound.clear();
+  acp.HandleLine(prompt_line("y-1", "start shared rebuild"));
+  REQUIRE(adapter.streams.size() == 1);
+  REQUIRE(
+      coord
+          ->Submit(pike::session::SessionCommand{pike::session::SubmitPrompt{
+              .prompt = "/relay",
+              .delivery = pike::session::PromptDelivery::kSteer,
+              .queue_only = true,
+          }})
+          .has_value());
+  acp.HandleLine(prompt_line("y-2", "ACP re-kick"));
+  REQUIRE(coord->Snapshot().queued_prompts.size() == 2);
+  CHECK(coord->Snapshot().queued_prompts[0].text == "/target");
+
+  adapter.FailFront("shared rebuild failure");
+  PumpUntil(loop, [&outbound, &adapter]() {
+    return FindStopReason(outbound, "y-1").has_value() &&
+           adapter.streams.size() == 1 && adapter.prompts.size() == 6;
+  });
+  adapter.CompleteFront("ACP re-kick complete");
+  PumpUntil(loop, [&adapter]() { return adapter.prompts.size() == 7; });
+  REQUIRE(adapter.prompts.size() == 7);
+  CHECK(adapter.prompts.back().ends_with("/target"));
+  CHECK(adapter.prompts.back().find("TARGET-BODY") == std::string::npos);
+
+  adapter.CompleteFront("native prompt complete");
+  PumpUntil(loop, [&outbound]() {
+    return FindStopReason(outbound, "y-2").has_value();
+  });
+  CHECK(FindStopReason(outbound, "y-2") == "end_turn");
 }
 
 TEST_CASE(

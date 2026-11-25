@@ -579,9 +579,6 @@ void SessionCoordinator::Impl::FinishConstruction() {
 }
 
 void SessionCoordinator::Impl::SyncRuntimeWorkspace(std::string_view cwd) {
-  if (cwd.empty()) {
-    return;
-  }
   if (!config.sandbox.workspace_root.empty() ||
       config.sandbox.readable_paths.empty()) {
     config.sandbox.workspace_root = std::string{cwd};
@@ -843,6 +840,7 @@ Result<void> SessionCoordinator::Impl::EnqueuePrompt(
       .id = next_queued_prompt_id++,
       .delivery = command.delivery,
       .text = ExpandUserPrompt(command.prompt),
+      .raw_text = command.prompt,
       .images = command.images,
   });
   PublishQueue(std::move(queued));

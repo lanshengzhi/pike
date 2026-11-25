@@ -220,14 +220,6 @@ std::optional<std::string> InitializeResourcesForReadModel(
   }
   if (snapshot.has_value()) {
     const pike::config::Settings& merged = snapshot->settings.merged;
-    // Hosts may pre-seed the spec with the initial merged settings' paths;
-    // settings-derived paths belong to ApplySettingsToConfig alone, so strip
-    // them from the base to let a later reload or /untrust revoke them.
-    std::erase_if(base_sandbox_writable_paths, [&merged](const std::string& p) {
-      return std::find(merged.sandbox.writable_paths.begin(),
-                       merged.sandbox.writable_paths.end(),
-                       p) != merged.sandbox.writable_paths.end();
-    });
     ApplySettingsToConfig(config, merged, base_sandbox_writable_paths);
     if (config.thinking == pike::ai::ThinkingLevel::kOff &&
         merged.default_thinking.has_value()) {

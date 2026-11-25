@@ -244,7 +244,8 @@ void SessionCoordinator::Impl::EnqueueBackgroundNotification(
   queued.push_back(QueuedPrompt{
       .id = next_queued_prompt_id++,
       .delivery = PromptDelivery::kFollowUp,
-      .text = std::move(message),
+      .text = message,
+      .raw_text = std::move(message),
   });
   PublishQueue(std::move(queued));
 }

@@ -751,6 +751,13 @@ struct FrontendRuntime::Impl {
     if (!data_dir.empty()) {
       sandbox_spec.writable_paths.push_back(data_dir);
     }
+    std::vector<std::string> host_writable_paths;
+    if (!state_dir.empty()) {
+      host_writable_paths.push_back(state_dir);
+    }
+    if (!data_dir.empty()) {
+      host_writable_paths.push_back(data_dir);
+    }
 
     const std::string artifacts_dir =
         state_dir.empty() ? std::string{}
@@ -775,6 +782,10 @@ struct FrontendRuntime::Impl {
 
     session_config.approval_mode = options.approval_mode;
     session_config.sandbox = std::move(sandbox_spec);
+    // Resource snapshots own settings-derived paths. Keep only host-added
+    // paths in the coordinator's reset base so /untrust cannot revoke a host
+    // path merely because project settings also mention it.
+    session_config.sandbox.writable_paths = std::move(host_writable_paths);
     if (!state_dir.empty() &&
         (options.async_mcp_startup || !options.open_initial_session ||
          options.session.mode !=

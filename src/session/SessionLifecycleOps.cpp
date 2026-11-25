@@ -226,7 +226,7 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
   // Resume/import/fork into a session recorded in another directory moves the
   // sandbox, user bash, policy gate, and tool pipeline to that directory.
   if (const std::string_view next_cwd = history.cwd();
-      !next_cwd.empty() && next_cwd != previous_cwd) {
+      next_cwd != previous_cwd) {
     SyncRuntimeWorkspace(next_cwd);
   }
   SyncActiveToolsFromHistory();

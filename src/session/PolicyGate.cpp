@@ -384,6 +384,30 @@ bool IsCommandPrefixWord(std::string_view word) noexcept {
          word == "!";
 }
 
+// Prefix options whose value is a separate word. Skipping only the option
+// itself would misclassify its value as the wrapped command (for example,
+// `env -u FOO git ...`).
+bool CommandPrefixOptionTakesValue(std::string_view prefix,
+                                   std::string_view option) noexcept {
+  if (prefix == "env") {
+    static constexpr std::array<std::string_view, 10> kValueOptions = {
+        "-u",
+        "--unset",
+        "-C",
+        "--chdir",
+        "-S",
+        "--split-string",
+        "--argv0",
+        "--block-signal",
+        "--default-signal",
+        "--ignore-signal",
+    };
+    return std::find(kValueOptions.begin(), kValueOptions.end(), option) !=
+           kValueOptions.end();
+  }
+  return false;
+}
+
 // Indices of words in command position: the first word of a segment (after
 // `VAR=value` assignments), the command following a prefix word such as
 // `sudo`, `xargs`, or `find -exec`, and the payload of `<interpreter> -c`.
@@ -391,10 +415,16 @@ std::vector<std::size_t> CommandWordIndices(std::span<const std::string> seg) {
   std::vector<std::size_t> out;
   bool expect_command = true;
   bool after_prefix = false;
+  bool skip_prefix_option_value = false;
+  std::string_view prefix_name{};
   bool interpreter = false;
   for (std::size_t i = 0; i < seg.size(); ++i) {
     const std::string_view word = seg[i];
     if (expect_command) {
+      if (skip_prefix_option_value) {
+        skip_prefix_option_value = false;
+        continue;
+      }
       const bool assignment =
           !word.starts_with('-') && word.find('=') != std::string_view::npos;
       const bool prefix_arg =
@@ -404,16 +434,22 @@ std::vector<std::size_t> CommandWordIndices(std::span<const std::string> seg) {
              return std::isdigit(static_cast<unsigned char>(c)) != 0;
            }));
       if (assignment || prefix_arg) {
+        if (after_prefix && word.starts_with('-') &&
+            CommandPrefixOptionTakesValue(prefix_name, word)) {
+          skip_prefix_option_value = true;
+        }
         continue;
       }
       out.push_back(i);
       const std::string_view name = CommandBaseName(word);
       if (IsCommandPrefixWord(name)) {
         after_prefix = true;
+        prefix_name = name;
         continue;
       }
       expect_command = false;
       after_prefix = false;
+      prefix_name = {};
       interpreter = IsInterpreterName(name);
       continue;
     }

@@ -229,6 +229,8 @@ TEST_CASE(
   denied("git config --global alias.x '!sh -c true'");
   denied("git -c core.hooksPath=/tmp/hooks status");
   denied("git --config-env=core.hooksPath=HOOKS status");
+  denied("env -u FOO git config core.hooksPath /tmp/hooks");
+  denied("env --unset FOO rm -f .git/hooks/pre-commit");
   denied("ln -s /tmp/pre-commit .git/hooks/pre-commit");
   denied("install /tmp/pre-commit .git/hooks/pre-commit");
   denied("python3 -c 'print(1)' .git/config");

@@ -1622,6 +1622,39 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "SessionCoordinator: replacement with missing cwd fails tools closed") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  auto store = pike::session::SqliteSessionStore::InMemory(workspace.Path());
+  auto history =
+      pike::session::ConversationHistory::Create(store, "", "workspace-rooted");
+  REQUIRE(history.has_value());
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  MockAdapter adapter{MockScript{}};
+  SessionCoordinator::Config cfg;
+  cfg.model = "mock-model";
+  cfg.user_bash_working_directory = workspace.Path();
+  cfg.sandbox.workspace_root = workspace.Path();
+  SessionCoordinator coordinator{loop, adapter, pipeline, *history,
+                                 std::move(cfg)};
+  REQUIRE(coordinator.Snapshot().cwd == workspace.Path());
+
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::NewSession{.session_id = "missing-cwd"}})
+              .has_value());
+  CHECK(coordinator.Snapshot().cwd.empty());
+  CHECK(pipeline.WorkspaceRoot().empty());
+  const pike::tools::ToolOutcome outcome =
+      RunToolSync(loop, pipeline, "write",
+                  R"({"path":"must-not-be-written.txt","content":"x"})");
+  CHECK_FALSE(outcome.success);
+  CHECK_FALSE(
+      std::filesystem::exists(workspace.Path() + "/must-not-be-written.txt"));
+}
+
+TEST_CASE(
     "SessionCoordinator: trust reload pushes and revokes project sandbox "
     "writable paths") {
   TempDir workspace;
@@ -1676,6 +1709,50 @@ TEST_CASE(
       RunToolSync(loop, pipeline, "write", write_args("untrusted"));
   CHECK_FALSE(untrusted.success);
   CHECK(ReadTextFile(output_path) == "trusted");
+}
+
+TEST_CASE(
+    "SessionCoordinator: untrust preserves host writable paths also named by "
+    "settings") {
+  TempDir workspace;
+  TempDir config_dir;
+  TempDir external;
+  pike::EventLoop loop;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  MockAdapter adapter{MockScript{}};
+  SessionCoordinator::Config cfg;
+  cfg.model = "mock-model";
+  cfg.sandbox.enabled = true;
+  cfg.sandbox.allow_network = false;
+  cfg.sandbox.workspace_root = workspace.Path();
+  cfg.sandbox.writable_paths = {external.Path()};
+  cfg.resources = pike::config::ResourceLoaderOptions{
+      .cwd = workspace.Path(),
+      .config_dir = config_dir.Path(),
+  };
+  pike::config::ResourceSnapshot resources;
+  resources.cwd = workspace.Path();
+  resources.settings.merged.sandbox.enabled = true;
+  resources.settings.merged.sandbox.allow_network = false;
+  resources.settings.merged.sandbox.writable_paths = {external.Path()};
+  cfg.initial_resources = std::move(resources);
+  auto opened = SessionCoordinator::Open(
+      loop, adapter, pipeline, std::move(cfg),
+      pike::session::SessionOpenSpec::InMemory("host-writable-overlap"));
+  REQUIRE(opened.has_value());
+  REQUIRE((*opened)
+              ->Submit(SessionCommand{pike::session::SetProjectTrust{
+                  .action =
+                      pike::session::ProjectTrustAction::kUntrustSessionOnly}})
+              .has_value());
+
+  const pike::tools::ToolOutcome outcome =
+      RunToolSync(loop, pipeline, "write",
+                  std::string{"{\"path\":\""} + external.Path() +
+                      "/host.txt\",\"content\":\"host\"}");
+  REQUIRE(outcome.success);
+  CHECK(ReadTextFile(external.Path() + "/host.txt") == "host");
 }
 
 namespace {

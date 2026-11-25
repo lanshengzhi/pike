@@ -790,7 +790,7 @@ struct AcpServer::Impl {
     // Queued ACP prompts left behind by a run that ended early never drain on
     // their own. Re-queue in order, re-submitting ACP prompts from their raw
     // text (the queued copy is already expanded) and keeping other entries'
-    // queued text; the first ACP prompt starts the next run.
+    // raw text; the first ACP prompt starts the next run.
     if (unabsorbed.empty() || sess.coordinator == nullptr) {
       sess.pending_prompts = std::move(unabsorbed);
       return;
@@ -805,7 +805,7 @@ struct AcpServer::Impl {
       if (owned == unabsorbed.end()) {
         (void)sess.coordinator->Submit(
             pike::session::SessionCommand{pike::session::SubmitPrompt{
-                .prompt = qp.text,
+                .prompt = qp.raw_text,
                 .images = qp.images,
                 .delivery = qp.delivery,
                 .queue_only = true,
