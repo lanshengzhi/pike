@@ -39,6 +39,66 @@ std::size_t CountLines(std::string_view text) noexcept {
   return text.back() == '\n' ? newlines : (newlines + 1);
 }
 
+std::size_t EstimateContentBlocksTokens(
+    const CompactionConfig::TokenEstimator& estimator,
+    std::string_view fallback_text,
+    std::span<const pike::ai::ContentBlock> content_blocks) {
+  if (content_blocks.empty()) {
+    return EstimateTokens(estimator, fallback_text);
+  }
+  std::size_t total = 0;
+  bool has_text_block = false;
+  for (const pike::ai::ContentBlock& block : content_blocks) {
+    std::visit(
+        [&estimator, &total, &has_text_block](const auto& item) {
+          using T = std::decay_t<decltype(item)>;
+          if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+            has_text_block = true;
+            total += EstimateTokens(estimator, item.text);
+          } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
+            total += kEstimatedTokensPerImage;
+          } else {
+            static_assert(kAlwaysFalse<T>, "unhandled content block");
+          }
+        },
+        block);
+  }
+  if (!has_text_block && !fallback_text.empty()) {
+    total += EstimateTokens(estimator, fallback_text);
+  }
+  return total;
+}
+
+std::size_t EstimateAssistantBlocksTokens(
+    const CompactionConfig::TokenEstimator& estimator,
+    std::string_view fallback_text,
+    std::span<const pike::ai::AssistantBlock> blocks) {
+  std::size_t total = 0;
+  bool has_text_block = false;
+  for (const pike::ai::AssistantBlock& block : blocks) {
+    std::visit(
+        [&estimator, &total, &has_text_block](const auto& item) {
+          using T = std::decay_t<decltype(item)>;
+          if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+            has_text_block = true;
+            total += EstimateTokens(estimator, item.text);
+          } else if constexpr (std::is_same_v<T, pike::ai::ThinkingBlock>) {
+            total += EstimateTokens(estimator, item.thinking);
+          } else if constexpr (std::is_same_v<T, pike::ai::ToolUseBlock>) {
+            total += EstimateTokens(estimator, item.name) +
+                     EstimateTokens(estimator, item.input_json);
+          } else {
+            static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+          }
+        },
+        block);
+  }
+  if (!has_text_block && !fallback_text.empty()) {
+    total += EstimateTokens(estimator, fallback_text);
+  }
+  return total;
+}
+
 std::size_t EstimateVisibleRecordTokens(
     const CompactionConfig::TokenEstimator& estimator,
     const ConversationRecord& record) {
@@ -46,12 +106,20 @@ std::size_t EstimateVisibleRecordTokens(
       [&estimator](const auto& rec) -> std::size_t {
         using T = std::decay_t<decltype(rec)>;
         if constexpr (std::is_same_v<T, UserPromptRecord>) {
-          return EstimateTokens(estimator, rec.text);
-        } else if constexpr (std::is_same_v<T, RuntimeContextDeltaRecord> ||
-                             std::is_same_v<T, ToolExecutionRecord>) {
+          return EstimateContentBlocksTokens(estimator, rec.text,
+                                             rec.content_blocks);
+        } else if constexpr (std::is_same_v<T, RuntimeContextDeltaRecord>) {
           return EstimateTokens(estimator, rec.content);
+        } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
+          return EstimateContentBlocksTokens(estimator, rec.content,
+                                             rec.content_blocks);
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
-          std::size_t total = EstimateTokens(estimator, rec.text);
+          if (!rec.blocks.empty()) {
+            return EstimateAssistantBlocksTokens(estimator, rec.text,
+                                                 rec.blocks);
+          }
+          std::size_t total = EstimateTokens(estimator, rec.text) +
+                              EstimateTokens(estimator, rec.reasoning);
           for (const ToolCallRecord& tc : rec.tool_calls) {
             total += EstimateTokens(estimator, tc.name) +
                      EstimateTokens(estimator, tc.arguments);
@@ -98,8 +166,18 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record,
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
           message.role = pike::ai::MessageRole::kAssistant;
           message.content = rec.text;
-          if (!rec.tool_calls.empty() || !rec.reasoning.empty() ||
-              !rec.reasoning_signature.empty() || !rec.text_signature.empty()) {
+          if (!rec.blocks.empty()) {
+            message.blocks = rec.blocks;
+            if (message.content.empty()) {
+              for (const pike::ai::AssistantBlock& blk : rec.blocks) {
+                if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+                  message.content += tb->text;
+                }
+              }
+            }
+          } else if (!rec.tool_calls.empty() || !rec.reasoning.empty() ||
+                     !rec.reasoning_signature.empty() ||
+                     !rec.text_signature.empty()) {
             if (!rec.reasoning.empty() || !rec.reasoning_signature.empty()) {
               message.blocks.push_back(pike::ai::ThinkingBlock{
                   .thinking = rec.reasoning,
@@ -113,6 +191,12 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record,
               });
             }
             for (const ToolCallRecord& call : rec.tool_calls) {
+              if (!call.thought_signature.empty()) {
+                message.blocks.push_back(pike::ai::ThinkingBlock{
+                    .thinking = {},
+                    .signature = call.thought_signature,
+                });
+              }
               message.blocks.push_back(pike::ai::ToolUseBlock{
                   .id = call.id,
                   .name = call.name,
@@ -163,6 +247,71 @@ pike::ai::ModelMessage CompileRecord(const ConversationRecord& record,
   return message;
 }
 
+void MergeUserMessage(pike::ai::ModelMessage& dst,
+                      pike::ai::ModelMessage&& src) {
+  const bool has_blocks =
+      !dst.content_blocks.empty() || !src.content_blocks.empty();
+  if (has_blocks) {
+    if (dst.content_blocks.empty() && !dst.content.empty()) {
+      dst.content_blocks.push_back(pike::ai::TextBlock{.text = dst.content});
+    }
+    if (!src.content_blocks.empty()) {
+      if (!dst.content_blocks.empty()) {
+        if (auto* last_text =
+                std::get_if<pike::ai::TextBlock>(&dst.content_blocks.back());
+            last_text != nullptr && !last_text->text.empty() &&
+            !last_text->text.ends_with('\n')) {
+          last_text->text += "\n\n";
+        } else if (std::holds_alternative<pike::ai::TextBlock>(
+                       src.content_blocks.front())) {
+          dst.content_blocks.push_back(pike::ai::TextBlock{.text = "\n"});
+        }
+      }
+      for (pike::ai::ContentBlock& blk : src.content_blocks) {
+        dst.content_blocks.push_back(std::move(blk));
+      }
+    } else if (!src.content.empty()) {
+      if (!dst.content_blocks.empty()) {
+        if (auto* last_text =
+                std::get_if<pike::ai::TextBlock>(&dst.content_blocks.back());
+            last_text != nullptr) {
+          if (!last_text->text.empty() && !last_text->text.ends_with('\n')) {
+            last_text->text += "\n\n";
+          }
+          last_text->text += src.content;
+        } else {
+          dst.content_blocks.push_back(
+              pike::ai::TextBlock{.text = "\n\n" + src.content});
+        }
+      } else {
+        dst.content_blocks.push_back(pike::ai::TextBlock{.text = src.content});
+      }
+    }
+  }
+
+  if (dst.content.empty()) {
+    dst.content = std::move(src.content);
+  } else if (!src.content.empty()) {
+    if (!dst.content.ends_with('\n')) {
+      dst.content += "\n\n";
+    }
+    dst.content += src.content;
+  }
+}
+
+std::size_t ResolveObservationMaskStepTokens(
+    const ContextCompiler::Options& options) noexcept {
+  if (options.observation_mask_step_tokens > 0) {
+    return options.observation_mask_step_tokens;
+  }
+  if (options.keep_recent_tokens < 512) {
+    return 1;
+  }
+  return std::min<std::size_t>(
+      ContextCompiler::kDefaultObservationMaskStepTokens,
+      std::max<std::size_t>(1, options.keep_recent_tokens / 2));
+}
+
 pike::ai::CachePlan ComputeCachePlan(
     const std::vector<pike::ai::ModelMessage>& messages,
     const std::vector<pike::ai::ToolSchema>& tools,
@@ -200,7 +349,13 @@ pike::ai::CachePlan ComputeCachePlan(
       prev_turn_end = cursor;
     }
   } else if (messages[last_idx].role == pike::ai::MessageRole::kUser) {
-    prev_turn_end = last_idx - 1;
+    std::size_t cursor = last_idx;
+    while (cursor > 0 &&
+           messages[cursor].role == pike::ai::MessageRole::kUser) {
+      --cursor;
+    }
+    prev_turn_end =
+        messages[cursor].role != pike::ai::MessageRole::kUser ? cursor : 0;
   }
 
   const std::size_t first_bp =
@@ -226,8 +381,9 @@ pike::ai::InferenceRequest CompileEntries(
   const std::size_t count = entries.size();
 
   // 1. Strict Prefix Monotonicity: resolve frozen system prompt & base tools
-  // from the branch's SessionGenesisRecord (if present), then append any
-  // RuntimeContextDeltaRecord::added_tools in chronological first-seen order.
+  // from the branch's SessionGenesisRecord (if present), then apply any
+  // RuntimeContextDeltaRecord tool removals (keeping stable relative order) and
+  // additions in chronological order.
   const SessionGenesisRecord* genesis = nullptr;
   for (std::size_t i = 0; i < count; ++i) {
     if (const auto* g = std::get_if<SessionGenesisRecord>(entries[i].record)) {
@@ -236,15 +392,34 @@ pike::ai::InferenceRequest CompileEntries(
     }
   }
 
-  std::unordered_set<std::string> seen_tools;
+  std::unordered_set<std::string> active_tools;
   auto append_tools_monotonic =
       [&](const std::vector<pike::ai::ToolSchema>& tools) {
         for (const pike::ai::ToolSchema& t : tools) {
-          if (!t.name.empty() && seen_tools.insert(t.name).second) {
+          if (!t.name.empty() && active_tools.insert(t.name).second) {
             request.tools.push_back(t);
           }
         }
       };
+  auto remove_tools_stable = [&](const std::vector<std::string>& names) {
+    if (names.empty()) {
+      return;
+    }
+    std::unordered_set<std::string_view> drop;
+    drop.reserve(names.size());
+    for (const std::string& name : names) {
+      if (!name.empty()) {
+        drop.insert(name);
+        active_tools.erase(name);
+      }
+    }
+    if (drop.empty()) {
+      return;
+    }
+    std::erase_if(request.tools, [&](const pike::ai::ToolSchema& schema) {
+      return drop.contains(schema.name);
+    });
+  };
 
   if (genesis != nullptr) {
     request.system = genesis->frozen_system_prompt;
@@ -257,6 +432,7 @@ pike::ai::InferenceRequest CompileEntries(
   for (std::size_t i = 0; i < count; ++i) {
     if (const auto* delta =
             std::get_if<RuntimeContextDeltaRecord>(entries[i].record)) {
+      remove_tools_stable(delta->removed_tools);
       append_tools_monotonic(delta->added_tools);
     }
   }
@@ -264,61 +440,119 @@ pike::ai::InferenceRequest CompileEntries(
   // 2. Active post-compaction window resolution.
   const detail::ActiveWindow window = detail::ResolveActiveWindow(entries);
 
-  // 3. Deterministic Observation Masking (`MaskStaleToolOutputs`): identify the
-  // protected recent suffix (`keep_recent_tokens`) walking backwards across
-  // visible records in `[window.span_start, count)`.
+  // 3. Step-Quantized Observation Masking (`MaskStaleToolOutputs`): walk
+  // forward from `window.span_start` accumulating visible record tokens, and
+  // advance the maskable prefix cutoff only in discrete `step` multiples once
+  // total visible tokens exceed `keep_recent_tokens` so small turns within a
+  // step leave historical tool outputs byte-for-byte identical.
   std::vector<bool> mask_entry(count, false);
   if (options.mask_stale_tool_outputs && count > window.span_start) {
-    std::size_t recent_tokens = 0;
-    bool outside_protected_suffix = (options.keep_recent_tokens == 0);
-    for (std::size_t i = count; i > window.span_start; --i) {
-      const std::size_t idx = i - 1;
-      const ConversationRecord& rec = *entries[idx].record;
-      if (!detail::IsVisibleContent(rec)) {
-        continue;
-      }
-      if (!outside_protected_suffix) {
-        const std::size_t tok =
-            EstimateVisibleRecordTokens(options.token_estimator, rec);
-        if (recent_tokens > 0 &&
-            recent_tokens + tok > options.keep_recent_tokens) {
-          outside_protected_suffix = true;
-        } else {
-          recent_tokens += tok;
-          if (recent_tokens >= options.keep_recent_tokens) {
-            outside_protected_suffix = true;
-          }
+    if (options.keep_recent_tokens == 0) {
+      for (std::size_t i = window.span_start; i < count; ++i) {
+        const ConversationRecord& rec = *entries[i].record;
+        if (!detail::IsVisibleContent(rec)) {
           continue;
         }
+        if (const auto* tool = std::get_if<ToolExecutionRecord>(&rec);
+            tool != nullptr &&
+            tool->content.size() > options.stale_tool_bytes_threshold) {
+          mask_entry[i] = true;
+        }
       }
-      if (const auto* tool = std::get_if<ToolExecutionRecord>(&rec)) {
-        if (tool->content.size() > options.stale_tool_bytes_threshold) {
-          mask_entry[idx] = true;
+    } else {
+      std::vector<std::size_t> cum_before_at(count, 0);
+      std::size_t total_visible_tokens = 0;
+      for (std::size_t i = window.span_start; i < count; ++i) {
+        const ConversationRecord& rec = *entries[i].record;
+        if (!detail::IsVisibleContent(rec)) {
+          continue;
+        }
+        cum_before_at[i] = total_visible_tokens;
+        total_visible_tokens +=
+            EstimateVisibleRecordTokens(options.token_estimator, rec);
+      }
+
+      // Never mask a trailing in-flight batch of tool results that the model
+      // has not yet consumed on a subsequent turn.
+      std::size_t protected_tail_start = count;
+      for (std::size_t i = count; i > window.span_start; --i) {
+        const ConversationRecord& rec = *entries[i - 1].record;
+        if (!detail::IsVisibleContent(rec)) {
+          continue;
+        }
+        if (std::holds_alternative<ToolExecutionRecord>(rec)) {
+          protected_tail_start = i - 1;
+          continue;
+        }
+        break;
+      }
+
+      if (total_visible_tokens > options.keep_recent_tokens) {
+        const std::size_t step = ResolveObservationMaskStepTokens(options);
+        const std::size_t raw_excess =
+            total_visible_tokens - options.keep_recent_tokens;
+        const std::size_t mask_cutoff_tokens =
+            step <= 1 ? raw_excess : ((raw_excess / step) * step);
+        if (mask_cutoff_tokens > 0) {
+          for (std::size_t i = window.span_start; i < protected_tail_start;
+               ++i) {
+            const ConversationRecord& rec = *entries[i].record;
+            if (!detail::IsVisibleContent(rec)) {
+              continue;
+            }
+            if (cum_before_at[i] < mask_cutoff_tokens) {
+              if (const auto* tool = std::get_if<ToolExecutionRecord>(&rec);
+                  tool != nullptr &&
+                  tool->content.size() > options.stale_tool_bytes_threshold) {
+                mask_entry[i] = true;
+              }
+            }
+          }
         }
       }
     }
   }
 
-  // 4. Emit compiled messages and track compaction / masked prefix anchor.
+  // 4. Emit compiled messages, coalescing consecutive `kUser` messages across
+  // elided aborted/error assistant turns, and track the masked prefix anchor.
   request.messages.reserve((window.last_boundary < count ? 1 : 0) +
                            (count - window.span_start));
 
+  const bool has_boundary_msg = window.last_boundary < count;
   std::optional<std::size_t> prefix_anchor;
-  if (window.last_boundary < count) {
+  if (has_boundary_msg) {
     request.messages.push_back(CompileRecord(
         *entries[window.last_boundary].record, /*mask_stale_tool=*/false));
     prefix_anchor = 0;
   }
 
+  bool saw_elided_assistant = false;
   for (std::size_t i = window.span_start; i < count; ++i) {
     const ConversationRecord& record = *entries[i].record;
     if (!detail::IsVisibleContent(record)) {
+      if (detail::IsAbortedOrErrorAssistant(record)) {
+        saw_elided_assistant = true;
+      }
       continue;
     }
     const bool masked = mask_entry[i];
-    request.messages.push_back(CompileRecord(record, masked));
-    if (masked) {
-      prefix_anchor = request.messages.size() - 1;
+    pike::ai::ModelMessage compiled = CompileRecord(record, masked);
+    const bool can_coalesce_user =
+        saw_elided_assistant && compiled.role == pike::ai::MessageRole::kUser &&
+        !request.messages.empty() &&
+        request.messages.back().role == pike::ai::MessageRole::kUser &&
+        !(has_boundary_msg && request.messages.size() == 1);
+    if (can_coalesce_user) {
+      MergeUserMessage(request.messages.back(), std::move(compiled));
+      if (std::holds_alternative<UserPromptRecord>(record)) {
+        saw_elided_assistant = false;
+      }
+    } else {
+      request.messages.push_back(std::move(compiled));
+      saw_elided_assistant = false;
+      if (masked) {
+        prefix_anchor = request.messages.size() - 1;
+      }
     }
   }
 

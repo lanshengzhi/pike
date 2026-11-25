@@ -6,10 +6,18 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <vector>
 
 namespace pike::session {
+
+// Sentinel capacity requesting live-callback delivery without retaining any
+// queued `ReadModelBase` snapshot or `ReadModelPatch` backlog for `Drain()`.
+// Passing `capacity == 0` with a non-empty `live` callback also selects
+// live-only mode.
+inline constexpr std::size_t kLiveOnlySubscription =
+    std::numeric_limits<std::size_t>::max();
 
 // Sole owner of the live ReadModelBase and its ordered subscriber queues.
 //
@@ -31,18 +39,28 @@ class ReadModelBroker {
   void Unsubscribe(std::uint64_t id) noexcept;
   [[nodiscard]] std::vector<ReadModelEvent> Drain(std::uint64_t id);
   [[nodiscard]] bool Overflowed(std::uint64_t id) const;
+  [[nodiscard]] std::size_t PendingEventCount(std::uint64_t id) const noexcept;
 
  private:
   struct Subscriber {
     std::uint64_t id{0};
     std::size_t capacity{64};
     std::uint64_t notified_revision{0};
-    std::vector<ReadModelEvent> pending{};
+    bool queues_events{true};
+    bool needs_initial_base{false};
+    std::shared_ptr<const ReadModelBase> pending_base{};
+    std::vector<ReadModelPatch> pending_patches{};
     bool overflowed{false};
     bool unsubscribed{false};
     std::function<void(const ReadModelEvent&)> live{};
+
+    [[nodiscard]] std::size_t QueuedCount() const noexcept {
+      return (needs_initial_base ? std::size_t{1} : std::size_t{0}) +
+             pending_patches.size();
+    }
   };
 
+  void CaptureLazyInitialBasesBeforeMutate();
   void Notify(const ReadModelPatch& patch);
 
   ReadModelBase state_{};

@@ -25,7 +25,7 @@ namespace fs = std::filesystem;
 constexpr const char* kSchemaSql = R"SQL(
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
-PRAGMA busy_timeout = 5000;
+PRAGMA busy_timeout = 1000;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at_ms     INTEGER NOT NULL,
     updated_at_ms     INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_sessions_workspace_updated
+    ON sessions(workspace_root, updated_at_ms DESC);
 
 CREATE TABLE IF NOT EXISTS records (
     session_id        TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
@@ -301,6 +304,7 @@ struct SqliteSessionStore::Impl {
     sqlite3* temp = nullptr;
     if (sqlite3_open_v2(db_path.c_str(), &temp, SQLITE_OPEN_READONLY,
                         nullptr) == SQLITE_OK) {
+      sqlite3_busy_timeout(temp, 1000);
       sqlite3_stmt* probe = nullptr;
       if (sqlite3_prepare_v2(temp, "SELECT 1 FROM sqlite_master LIMIT 1;", -1,
                              &probe, nullptr) == SQLITE_OK) {
@@ -741,6 +745,53 @@ Result<std::string> SqliteSessionStore::Append(
   return *rec_id;
 }
 
+Result<std::vector<std::string>> SqliteSessionStore::AppendBatch(
+    std::string_view session_id, std::string_view initial_parent_id,
+    std::span<const ConversationRecord> records) {
+  if (session_id.empty()) {
+    return Fail(ErrorCode::kInvalidArgument, "session id must not be empty");
+  }
+  if (records.empty()) {
+    return std::vector<std::string>{};
+  }
+  PIKE_TRY(impl_->EnsureWritableDb());
+  const std::int64_t created_ms = detail::NowMs();
+
+  PIKE_TRY(ExecSql(impl_->db, "BEGIN IMMEDIATE TRANSACTION;"));
+  auto rollback_on_fail = [&](Status st) -> Result<std::vector<std::string>> {
+    (void)ExecSql(impl_->db, "ROLLBACK;");
+    return std::unexpected(std::move(st.error()));
+  };
+
+  auto next_seq = impl_->NextSeqForSession(session_id);
+  if (!next_seq.has_value()) {
+    return rollback_on_fail(std::unexpected(std::move(next_seq.error())));
+  }
+
+  std::vector<std::string> ids;
+  ids.reserve(records.size());
+  std::int64_t seq = *next_seq;
+  std::string current_parent{initial_parent_id};
+  for (const ConversationRecord& record : records) {
+    auto rec_id = impl_->AllocateRecordId(session_id, {});
+    if (!rec_id.has_value()) {
+      return rollback_on_fail(std::unexpected(std::move(rec_id.error())));
+    }
+    if (const Status st = impl_->InsertRecordInternal(
+            session_id, *rec_id, current_parent, seq++, created_ms, record);
+        !st.has_value()) {
+      return rollback_on_fail(std::move(st));
+    }
+    current_parent = *rec_id;
+    ids.push_back(std::move(*rec_id));
+  }
+
+  if (const Status st = ExecSql(impl_->db, "COMMIT;"); !st.has_value()) {
+    return rollback_on_fail(std::move(st));
+  }
+  return ids;
+}
+
 Status SqliteSessionStore::UpdateActiveCursor(
     std::string_view session_id, std::string_view active_cursor_id) {
   if (impl_->db == nullptr && !impl_->persisted) {
@@ -791,30 +842,53 @@ Result<std::vector<SessionSummary>> SqliteSessionStore::ListSessions(
   const std::string wt_expr = has_wt_col ? "s.worktree_path" : "''";
 
   const std::string sql =
-      "SELECT s.session_id, s.parent_session_id, s.workspace_root, s.title, "
-      "s.name, s.active_cursor_id, s.created_at_ms, s.updated_at_ms, "
-      "(SELECT COUNT(*) FROM records r WHERE r.session_id = s.session_id), "
-      "(SELECT COUNT(*) FROM records r WHERE r.session_id = s.session_id "
-      "   AND r.kind IN ('user', 'assistant', 'tool_result', "
-      "'bash_execution')), "
-      "(SELECT r.payload_json FROM records r WHERE r.session_id = s.session_id "
-      "   AND r.kind = 'user' ORDER BY r.seq ASC LIMIT 1), " +
-      role_expr + ", " + wt_expr +
-      " FROM sessions s "
-      "ORDER BY s.updated_at_ms DESC, s.created_at_ms DESC, s.session_id ASC;";
+      "WITH filtered_sessions AS ("
+      "  SELECT s.session_id, s.parent_session_id, s.workspace_root, s.title, "
+      "         s.name, s.active_cursor_id, s.created_at_ms, "
+      "s.updated_at_ms, " +
+      role_expr + " AS agent_role, " + wt_expr +
+      " AS worktree_path "
+      "  FROM sessions s "
+      "  WHERE (?1 = '' OR s.workspace_root = ?1)"
+      "), "
+      "record_agg AS ("
+      "  SELECT r.session_id, "
+      "         COUNT(*) AS record_count, "
+      "         SUM(CASE WHEN r.kind IN ('user', 'assistant', 'tool_result', "
+      "                                  'bash_execution') "
+      "                  THEN 1 ELSE 0 END) AS message_count, "
+      "         MIN(CASE WHEN r.kind = 'user' THEN r.seq END) AS "
+      "first_user_seq "
+      "  FROM records r "
+      "  JOIN filtered_sessions fs ON fs.session_id = r.session_id "
+      "  GROUP BY r.session_id"
+      ") "
+      "SELECT fs.session_id, fs.parent_session_id, fs.workspace_root, "
+      "       fs.title, fs.name, fs.active_cursor_id, fs.created_at_ms, "
+      "       fs.updated_at_ms, COALESCE(agg.record_count, 0), "
+      "       COALESCE(agg.message_count, 0), COALESCE(MIN(fu.payload_json), "
+      "''), "
+      "       fs.agent_role, fs.worktree_path "
+      "FROM filtered_sessions fs "
+      "LEFT JOIN record_agg agg ON agg.session_id = fs.session_id "
+      "LEFT JOIN records fu ON fu.session_id = fs.session_id "
+      "                    AND fu.seq = agg.first_user_seq "
+      "                    AND fu.kind = 'user' "
+      "GROUP BY fs.session_id "
+      "ORDER BY fs.updated_at_ms DESC, fs.created_at_ms DESC, "
+      "         fs.session_id ASC;";
 
   StmtGuard g;
   if (sqlite3_prepare_v2(rdb, sql.c_str(), -1, &g.stmt, nullptr) != SQLITE_OK) {
     return out;
   }
+  sqlite3_bind_text(g.stmt, 1, norm_ws.data(), static_cast<int>(norm_ws.size()),
+                    SQLITE_STATIC);
 
   while (sqlite3_step(g.stmt) == SQLITE_ROW) {
     const std::string sid = ColumnText(g.stmt, 0);
     const std::string parent_id = ColumnText(g.stmt, 1);
     const std::string ws = ColumnText(g.stmt, 2);
-    if (!norm_ws.empty() && !ws.empty() && !detail::PathsEqual(ws, norm_ws)) {
-      continue;
-    }
     SessionSummary summary;
     summary.session_id = sid;
     summary.path = impl_->MakeLocator(sid);
@@ -1058,9 +1132,13 @@ Result<std::string> SqliteSessionStore::CreateBranchedSession(
                                  ? detail::GenerateSessionId()
                                  : std::string{explicit_new_id};
   const std::int64_t now_ms = detail::NowMs();
-  const std::string ws =
-      source_header.cwd.empty() ? impl_->cwd : source_header.cwd;
+  const std::string ws = source_header.cwd.empty()
+                             ? impl_->cwd
+                             : detail::NormalizePath(source_header.cwd);
   const std::string parent_id = impl_->NormalizeParentId(parent_locator);
+  const std::string_view role =
+      source_header.agent_role.empty() ? "root" : source_header.agent_role;
+  const std::string_view wt = source_header.worktree_path;
 
   PIKE_TRY(ExecSql(impl_->db, "BEGIN IMMEDIATE TRANSACTION;"));
   auto rollback_on_fail = [&](Status st) -> Result<std::string> {
@@ -1073,8 +1151,9 @@ Result<std::string> SqliteSessionStore::CreateBranchedSession(
     if (sqlite3_prepare_v2(
             impl_->db,
             "INSERT INTO sessions(session_id, parent_session_id, "
-            "workspace_root, title, name, active_cursor_id, created_at_ms, "
-            "updated_at_ms) VALUES(?1, ?2, ?3, '', '', '', ?4, ?4);",
+            "agent_role, workspace_root, worktree_path, title, name, "
+            "active_cursor_id, created_at_ms, updated_at_ms) "
+            "VALUES(?1, ?2, ?3, ?4, ?5, '', '', '', ?6, ?6);",
             -1, &g.stmt, nullptr) != SQLITE_OK) {
       return rollback_on_fail(
           Fail(ErrorCode::kIoError, sqlite3_errmsg(impl_->db)));
@@ -1083,9 +1162,13 @@ Result<std::string> SqliteSessionStore::CreateBranchedSession(
                       SQLITE_STATIC);
     sqlite3_bind_text(g.stmt, 2, parent_id.data(),
                       static_cast<int>(parent_id.size()), SQLITE_STATIC);
-    sqlite3_bind_text(g.stmt, 3, ws.data(), static_cast<int>(ws.size()),
+    sqlite3_bind_text(g.stmt, 3, role.data(), static_cast<int>(role.size()),
                       SQLITE_STATIC);
-    sqlite3_bind_int64(g.stmt, 4, now_ms);
+    sqlite3_bind_text(g.stmt, 4, ws.data(), static_cast<int>(ws.size()),
+                      SQLITE_STATIC);
+    sqlite3_bind_text(g.stmt, 5, wt.data(), static_cast<int>(wt.size()),
+                      SQLITE_STATIC);
+    sqlite3_bind_int64(g.stmt, 6, now_ms);
     if (sqlite3_step(g.stmt) != SQLITE_DONE) {
       return rollback_on_fail(
           Fail(ErrorCode::kIoError, sqlite3_errmsg(impl_->db)));
@@ -1141,9 +1224,13 @@ Result<std::string> SqliteSessionStore::CloneSession(
   PIKE_TRY(impl_->EnsureWritableDb());
   const std::string new_id = detail::GenerateSessionId();
   const std::int64_t now_ms = detail::NowMs();
-  const std::string ws =
-      source_header.cwd.empty() ? impl_->cwd : source_header.cwd;
+  const std::string ws = source_header.cwd.empty()
+                             ? impl_->cwd
+                             : detail::NormalizePath(source_header.cwd);
   const std::string parent_id = impl_->NormalizeParentId(parent_locator);
+  const std::string_view role =
+      source_header.agent_role.empty() ? "root" : source_header.agent_role;
+  const std::string_view wt = source_header.worktree_path;
 
   PIKE_TRY(ExecSql(impl_->db, "BEGIN IMMEDIATE TRANSACTION;"));
   auto rollback_on_fail = [&](Status st) -> Result<std::string> {
@@ -1156,8 +1243,9 @@ Result<std::string> SqliteSessionStore::CloneSession(
     if (sqlite3_prepare_v2(
             impl_->db,
             "INSERT INTO sessions(session_id, parent_session_id, "
-            "workspace_root, title, name, active_cursor_id, created_at_ms, "
-            "updated_at_ms) VALUES(?1, ?2, ?3, ?4, ?4, '', ?5, ?5);",
+            "agent_role, workspace_root, worktree_path, title, name, "
+            "active_cursor_id, created_at_ms, updated_at_ms) "
+            "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6, '', ?7, ?7);",
             -1, &g.stmt, nullptr) != SQLITE_OK) {
       return rollback_on_fail(
           Fail(ErrorCode::kIoError, sqlite3_errmsg(impl_->db)));
@@ -1166,12 +1254,16 @@ Result<std::string> SqliteSessionStore::CloneSession(
                       SQLITE_STATIC);
     sqlite3_bind_text(g.stmt, 2, parent_id.data(),
                       static_cast<int>(parent_id.size()), SQLITE_STATIC);
-    sqlite3_bind_text(g.stmt, 3, ws.data(), static_cast<int>(ws.size()),
+    sqlite3_bind_text(g.stmt, 3, role.data(), static_cast<int>(role.size()),
                       SQLITE_STATIC);
-    sqlite3_bind_text(g.stmt, 4, source_header.name.data(),
+    sqlite3_bind_text(g.stmt, 4, ws.data(), static_cast<int>(ws.size()),
+                      SQLITE_STATIC);
+    sqlite3_bind_text(g.stmt, 5, wt.data(), static_cast<int>(wt.size()),
+                      SQLITE_STATIC);
+    sqlite3_bind_text(g.stmt, 6, source_header.name.data(),
                       static_cast<int>(source_header.name.size()),
                       SQLITE_STATIC);
-    sqlite3_bind_int64(g.stmt, 5, now_ms);
+    sqlite3_bind_int64(g.stmt, 7, now_ms);
     if (sqlite3_step(g.stmt) != SQLITE_DONE) {
       return rollback_on_fail(
           Fail(ErrorCode::kIoError, sqlite3_errmsg(impl_->db)));
@@ -1309,6 +1401,7 @@ JOIN sessions s ON s.session_id = records_fts.session_id
 JOIN records r ON r.session_id = records_fts.session_id
               AND r.record_id = records_fts.record_id
 WHERE records_fts MATCH ?1
+  AND (?3 = '' OR s.workspace_root = ?3)
 ORDER BY bm25(records_fts) ASC, r.created_at_ms DESC
 LIMIT ?2;
 )SQL";
@@ -1318,17 +1411,15 @@ LIMIT ?2;
     }
     sqlite3_bind_text(g.stmt, 1, fts_expr.data(),
                       static_cast<int>(fts_expr.size()), SQLITE_STATIC);
-    sqlite3_bind_int64(g.stmt, 2, static_cast<std::int64_t>(limit * 4));
+    sqlite3_bind_int64(g.stmt, 2, static_cast<std::int64_t>(limit));
+    sqlite3_bind_text(g.stmt, 3, norm_ws.data(),
+                      static_cast<int>(norm_ws.size()), SQLITE_STATIC);
     while (sqlite3_step(g.stmt) == SQLITE_ROW && hits.size() < limit) {
-      const std::string ws = ColumnText(g.stmt, 3);
-      if (!norm_ws.empty() && !ws.empty() && !detail::PathsEqual(ws, norm_ws)) {
-        continue;
-      }
       hits.push_back(SessionSearchHit{
           .session_id = ColumnText(g.stmt, 0),
           .record_id = ColumnText(g.stmt, 1),
           .title = ColumnText(g.stmt, 2),
-          .workspace_root = ws,
+          .workspace_root = ColumnText(g.stmt, 3),
           .kind = ColumnText(g.stmt, 4),
           .snippet = ColumnText(g.stmt, 5),
           .created_at_ms = sqlite3_column_int64(g.stmt, 6),
@@ -1391,33 +1482,42 @@ Result<std::string> SqliteSessionStore::ImportJsonlFile(
     if (sqlite3_prepare_v2(
             impl_->db,
             "INSERT INTO sessions(session_id, parent_session_id, "
-            "workspace_root, title, name, active_cursor_id, created_at_ms, "
-            "updated_at_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+            "agent_role, workspace_root, worktree_path, title, name, "
+            "active_cursor_id, created_at_ms, updated_at_ms) "
+            "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
             -1, &g.stmt, nullptr) != SQLITE_OK) {
       return rollback_on_fail(
           Fail(ErrorCode::kIoError, sqlite3_errmsg(impl_->db)));
     }
     const std::string parent_id =
         impl_->NormalizeParentId(parsed.header.parent_session);
-    const std::string ws =
-        parsed.header.cwd.empty() ? impl_->cwd : parsed.header.cwd;
+    const std::string ws = parsed.header.cwd.empty()
+                               ? impl_->cwd
+                               : detail::NormalizePath(parsed.header.cwd);
+    const std::string_view role =
+        parsed.header.agent_role.empty() ? "root" : parsed.header.agent_role;
+    const std::string_view wt = parsed.header.worktree_path;
     sqlite3_bind_text(g.stmt, 1, sid.data(), static_cast<int>(sid.size()),
                       SQLITE_STATIC);
     sqlite3_bind_text(g.stmt, 2, parent_id.data(),
                       static_cast<int>(parent_id.size()), SQLITE_STATIC);
-    sqlite3_bind_text(g.stmt, 3, ws.data(), static_cast<int>(ws.size()),
+    sqlite3_bind_text(g.stmt, 3, role.data(), static_cast<int>(role.size()),
                       SQLITE_STATIC);
-    sqlite3_bind_text(g.stmt, 4, parsed.summary.title.data(),
+    sqlite3_bind_text(g.stmt, 4, ws.data(), static_cast<int>(ws.size()),
+                      SQLITE_STATIC);
+    sqlite3_bind_text(g.stmt, 5, wt.data(), static_cast<int>(wt.size()),
+                      SQLITE_STATIC);
+    sqlite3_bind_text(g.stmt, 6, parsed.summary.title.data(),
                       static_cast<int>(parsed.summary.title.size()),
                       SQLITE_STATIC);
-    sqlite3_bind_text(g.stmt, 5, parsed.header.name.data(),
+    sqlite3_bind_text(g.stmt, 7, parsed.header.name.data(),
                       static_cast<int>(parsed.header.name.size()),
                       SQLITE_STATIC);
-    sqlite3_bind_text(g.stmt, 6, parsed.summary.active_record_id.data(),
+    sqlite3_bind_text(g.stmt, 8, parsed.summary.active_record_id.data(),
                       static_cast<int>(parsed.summary.active_record_id.size()),
                       SQLITE_STATIC);
-    sqlite3_bind_int64(g.stmt, 7, parsed.summary.created_ms);
-    sqlite3_bind_int64(g.stmt, 8, parsed.summary.updated_ms);
+    sqlite3_bind_int64(g.stmt, 9, parsed.summary.created_ms);
+    sqlite3_bind_int64(g.stmt, 10, parsed.summary.updated_ms);
     if (sqlite3_step(g.stmt) != SQLITE_DONE) {
       return rollback_on_fail(
           Fail(ErrorCode::kIoError, sqlite3_errmsg(impl_->db)));

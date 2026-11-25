@@ -600,14 +600,16 @@ TEST_CASE(
 
   REQUIRE(adapter.Requests().size() == 3);
   const auto& delivered = adapter.Requests()[2].messages;
-  // The failed turn's assistant entry (stopReason="error") is omitted from LLM
-  // context while the user prompts and tool pair remain.
-  REQUIRE(delivered.size() == 5);
-  CHECK(delivered[0].content == "first");
-  CHECK(delivered[1].content == "second");
-  CHECK(delivered[3].role == pike::ai::MessageRole::kTool);
-  CHECK(delivered[4].role == pike::ai::MessageRole::kUser);
-  CHECK(delivered[4].content == "carry this over");
+  // The failed turn's assistant entry (stop_reason="error") is omitted from LLM
+  // context and the adjacent user prompts ("first", "second") are coalesced so
+  // strict alternating-role providers never see consecutive user turns.
+  REQUIRE(delivered.size() == 4);
+  CHECK(delivered[0].role == pike::ai::MessageRole::kUser);
+  CHECK(delivered[0].content == "first\n\nsecond");
+  CHECK(delivered[1].role == pike::ai::MessageRole::kAssistant);
+  CHECK(delivered[2].role == pike::ai::MessageRole::kTool);
+  CHECK(delivered[3].role == pike::ai::MessageRole::kUser);
+  CHECK(delivered[3].content == "carry this over");
 
   const ReadModelBase snapshot = coordinator.Snapshot();
   CHECK(snapshot.settled());

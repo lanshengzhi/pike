@@ -510,3 +510,263 @@ TEST_CASE(
   CHECK(think3->thinking.empty());
   CHECK(think3->signature == "redacted-think-sig");
 }
+
+TEST_CASE(
+    "ContextCompiler: preserves interleaved AssistantTurnRecord blocks, "
+    "thought_signature fallback, and RuntimeContextDeltaRecord removed_tools") {
+  const ContextCompiler compiler;
+
+  const std::vector<pike::ai::AssistantBlock> interleaved{
+      pike::ai::ThinkingBlock{.thinking = "step 1 thought", .signature = "s1"},
+      pike::ai::TextBlock{.text = "Reading file first.", .signature = "ts1"},
+      pike::ai::ToolUseBlock{
+          .id = "call_1", .name = "read", .input_json = R"({"path":"a.hpp"})"},
+      pike::ai::ThinkingBlock{.thinking = "step 2 thought", .signature = "s2"},
+      pike::ai::TextBlock{.text = "Also grepping."},
+      pike::ai::ToolUseBlock{
+          .id = "call_2", .name = "grep", .input_json = R"({"pattern":"Foo"})"},
+  };
+
+  const std::vector<ConversationRecord> records{
+      SessionGenesisRecord{
+          .frozen_system_prompt = "Frozen system.",
+          .frozen_tools =
+              {
+                  pike::ai::ToolSchema{.name = "read", .parameters_json = "{}"},
+                  pike::ai::ToolSchema{.name = "mcp__srv__alpha",
+                                       .parameters_json = "{}"},
+                  pike::ai::ToolSchema{.name = "grep", .parameters_json = "{}"},
+                  pike::ai::ToolSchema{.name = "mcp__srv__beta",
+                                       .parameters_json = "{}"},
+              },
+      },
+      UserPromptRecord{.text = "inspect codebase"},
+      AssistantTurnRecord{
+          .stop_reason = "tool_calls",
+          .blocks = interleaved,
+      },
+      ToolExecutionRecord{
+          .tool_call_id = "call_1", .tool_name = "read", .content = "ok1"},
+      ToolExecutionRecord{
+          .tool_call_id = "call_2", .tool_name = "grep", .content = "ok2"},
+      RuntimeContextDeltaRecord{
+          .kind = "mcp_update",
+          .added_tools = {pike::ai::ToolSchema{.name = "mcp__srv__gamma",
+                                               .parameters_json = "{}"}},
+          .removed_tools = {"mcp__srv__alpha", "mcp__srv__beta"},
+      },
+      AssistantTurnRecord{
+          .tool_calls = {ToolCallRecord{.id = "call_gem",
+                                        .name = "read",
+                                        .arguments = R"({"path":"b.hpp"})",
+                                        .thought_signature = "gem-fc-sig-77"}},
+          .stop_reason = "tool_calls",
+      },
+      ToolExecutionRecord{
+          .tool_call_id = "call_gem", .tool_name = "read", .content = "ok3"},
+      RuntimeContextDeltaRecord{
+          .kind = "mcp_reenable",
+          .added_tools = {pike::ai::ToolSchema{.name = "mcp__srv__alpha",
+                                               .parameters_json = "{}"}},
+      },
+  };
+
+  const InferenceRequest req = compiler.Compile("ignored", records, "m");
+  REQUIRE(req.tools.size() == 4);
+  CHECK(req.tools[0].name == "read");
+  CHECK(req.tools[1].name == "grep");
+  CHECK(req.tools[2].name == "mcp__srv__gamma");
+  CHECK(req.tools[3].name == "mcp__srv__alpha");
+
+  REQUIRE(req.messages.size() == 6);
+  CHECK(req.messages[1].blocks == interleaved);
+  CHECK(req.messages[1].content == "Reading file first.Also grepping.");
+
+  // Fallback reconstruction preserves ToolCallRecord::thought_signature.
+  REQUIRE(req.messages[4].blocks.size() == 2);
+  const auto* gem_sig =
+      std::get_if<pike::ai::ThinkingBlock>(&req.messages[4].blocks[0]);
+  REQUIRE(gem_sig != nullptr);
+  CHECK(gem_sig->signature == "gem-fc-sig-77");
+  const auto* gem_call =
+      std::get_if<pike::ai::ToolUseBlock>(&req.messages[4].blocks[1]);
+  REQUIRE(gem_call != nullptr);
+  CHECK(gem_call->id == "call_gem");
+}
+
+TEST_CASE(
+    "ContextCompiler: quantized observation masking keeps historical prefix "
+    "byte-identical across small turns within a step") {
+  const ContextCompiler compiler;
+  ContextCompiler::Options opts;
+  opts.mask_stale_tool_outputs = true;
+  opts.keep_recent_tokens = 2000;
+  opts.observation_mask_step_tokens = 1000;
+
+  // Fixed 1-char-per-token estimator makes step math exact and transparent.
+  opts.token_estimator = [](std::string_view text) { return text.size(); };
+
+  const std::string tool_payload_2200(2200, 'x');  // > 2048 bytes, 2200 tokens
+  std::vector<ConversationRecord> records{
+      UserPromptRecord{.text = std::string(100, 'u')},  // cum_before = 0
+      AssistantTurnRecord{
+          .tool_calls = {ToolCallRecord{.id = "t1", .name = "read"}},
+          .stop_reason = "tool_calls",
+      },  // cum_before = 100, +4 = 104
+      ToolExecutionRecord{
+          .tool_call_id = "t1",
+          .tool_name = "read",
+          .content = tool_payload_2200,
+      },  // cum_before = 104, +2200 = 2304
+      AssistantTurnRecord{
+          .tool_calls = {ToolCallRecord{.id = "t2", .name = "read"}},
+          .stop_reason = "tool_calls",
+      },  // cum_before = 2304, +4 = 2308
+      ToolExecutionRecord{
+          .tool_call_id = "t2",
+          .tool_name = "read",
+          .content = std::string(900, 'y'),
+      },  // cum_before = 2308, +900 = 3208 (total > 3000 -> cutoff = 1000)
+      AssistantTurnRecord{.text = std::string(50, 'a')},  // total = 3258
+  };
+
+  const InferenceRequest turn_a = compiler.Compile("sys", records, "m", opts);
+  REQUIRE(turn_a.messages.size() == 6);
+  CHECK(turn_a.messages[2].content.find("[Output masked") != std::string::npos);
+
+  // Append several small turns (staying below 4000 total tokens so the 1000-tok
+  // quantized cutoff stays fixed at 1000, then even with another >2048B tool at
+  // cum_before >= 1000).
+  std::vector<ConversationRecord> with_mid_big{
+      UserPromptRecord{.text = std::string(100, 'u')},  // [0..100)
+      AssistantTurnRecord{
+          .tool_calls = {ToolCallRecord{.id = "t_first", .name = "read"}},
+          .stop_reason = "tool_calls",
+      },  // [100..107)
+      ToolExecutionRecord{
+          .tool_call_id = "t_first",
+          .tool_name = "read",
+          .content = std::string(2100, 'a'),
+      },  // cum_before = 107 < 1000 -> MASKED once total >= 3000
+      AssistantTurnRecord{
+          .tool_calls = {ToolCallRecord{.id = "t_second", .name = "read"}},
+          .stop_reason = "tool_calls",
+      },  // cum_before = 2207 >= 1000 -> STAYS UNMASKED until total >= 5000!
+      ToolExecutionRecord{
+          .tool_call_id = "t_second",
+          .tool_name = "read",
+          .content = std::string(2100, 'b'),
+      },  // cum_before = 2215 (total = 4315 -> excess = 2315 -> cutoff = 2000)
+      AssistantTurnRecord{.text = std::string(40, 'r')},  // total = 4355
+  };
+
+  const InferenceRequest baseline =
+      compiler.Compile("sys", with_mid_big, "m", opts);
+  REQUIRE(baseline.messages.size() == 6);
+  CHECK(baseline.messages[2].content.find("[Output masked") !=
+        std::string::npos);
+  // Under sliding-window masking, t_second (at cum_before = 2215 with 2140
+  // tokens from the end > keep_recent 2000) would have flipped to masked as
+  // soon as a 60-token turn arrived! With step=1000, cutoff=2000 < 2215 keeps
+  // the entire prefix byte-for-byte identical across consecutive small turns!
+  CHECK(baseline.messages[4].content == std::string(2100, 'b'));
+
+  for (int turn = 0; turn < 5; ++turn) {
+    with_mid_big.push_back(UserPromptRecord{.text = std::string(50, 'q')});
+    with_mid_big.push_back(AssistantTurnRecord{.text = std::string(50, 'p')});
+    const InferenceRequest next =
+        compiler.Compile("sys", with_mid_big, "m", opts);
+    REQUIRE(next.messages.size() ==
+            baseline.messages.size() +
+                static_cast<std::size_t>((turn + 1) * 2));
+    for (std::size_t i = 0; i < baseline.messages.size(); ++i) {
+      CAPTURE(turn);
+      CAPTURE(i);
+      CHECK(next.messages[i] == baseline.messages[i]);
+    }
+    CHECK(next.cache.message_breakpoints.front() ==
+          baseline.cache.message_breakpoints.front());
+  }
+
+  // Once total visible tokens cross 5000 (excess >= 3000 -> cutoff steps to
+  // 3000 > 2215), t_second cleanly transitions to masked on the step boundary.
+  with_mid_big.push_back(UserPromptRecord{.text = std::string(200, 'q')});
+  with_mid_big.push_back(AssistantTurnRecord{.text = std::string(100, 'p')});
+  const InferenceRequest stepped =
+      compiler.Compile("sys", with_mid_big, "m", opts);
+  CHECK(stepped.messages[4].content.find("[Output masked") !=
+        std::string::npos);
+}
+
+TEST_CASE(
+    "ContextCompiler: coalesces consecutive user messages across aborted and "
+    "errored assistant turns while preserving multimodal content_blocks") {
+  const ContextCompiler compiler;
+  const pike::ai::ImageBlock img1{.data = "AAAA", .mime_type = "image/png"};
+  const pike::ai::ImageBlock img2{.data = "BBBB", .mime_type = "image/jpeg"};
+
+  const std::vector<ConversationRecord> records{
+      UserPromptRecord{
+          .text = "first attempt",
+          .content_blocks = {pike::ai::TextBlock{.text = "first attempt"},
+                             img1},
+      },
+      AssistantTurnRecord{
+          .text = "partial",
+          .stop_reason = "aborted",
+      },
+      RuntimeContextDeltaRecord{
+          .kind = "reload",
+          .content = "Reloaded rules.",
+      },
+      UserPromptRecord{
+          .text = "second attempt",
+      },
+      AssistantTurnRecord{
+          .stop_reason = "error",
+          .error_message = "503 upstream",
+      },
+      UserPromptRecord{
+          .text = "third attempt",
+          .content_blocks = {pike::ai::TextBlock{.text = "third attempt"},
+                             img2},
+      },
+      AssistantTurnRecord{
+          .text = "succeeded!",
+          .stop_reason = "stop",
+      },
+      UserPromptRecord{
+          .text = "follow-up question",
+      },
+  };
+
+  const InferenceRequest req = compiler.Compile("sys", records, "m");
+  // Strictly alternating roles: [0] kUser, [1] kAssistant, [2] kUser.
+  REQUIRE(req.messages.size() == 3);
+  CHECK(req.messages[0].role == MessageRole::kUser);
+  CHECK(req.messages[1].role == MessageRole::kAssistant);
+  CHECK(req.messages[2].role == MessageRole::kUser);
+
+  CHECK(req.messages[0].content.find("first attempt") != std::string::npos);
+  CHECK(req.messages[0].content.find("Reloaded rules.") != std::string::npos);
+  CHECK(req.messages[0].content.find("second attempt") != std::string::npos);
+  CHECK(req.messages[0].content.find("third attempt") != std::string::npos);
+
+  std::size_t image_count = 0;
+  std::string combined_block_text;
+  for (const pike::ai::ContentBlock& blk : req.messages[0].content_blocks) {
+    if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+      combined_block_text += tb->text;
+    } else if (std::holds_alternative<pike::ai::ImageBlock>(blk)) {
+      ++image_count;
+    }
+  }
+  CHECK(image_count == 2);
+  CHECK(combined_block_text.find("first attempt") != std::string::npos);
+  CHECK(combined_block_text.find("second attempt") != std::string::npos);
+  CHECK(combined_block_text.find("third attempt") != std::string::npos);
+
+  REQUIRE(req.cache.message_breakpoints.size() == 2);
+  CHECK(req.cache.message_breakpoints[0] == 1);
+  CHECK(req.cache.message_breakpoints[1] == 2);
+}

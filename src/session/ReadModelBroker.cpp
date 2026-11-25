@@ -14,7 +14,22 @@ ReadModelBroker::ReadModelBroker(ReadModelBase initial_state,
     : state_(std::move(initial_state)),
       default_capacity_(default_capacity == 0 ? 1 : default_capacity) {}
 
+void ReadModelBroker::CaptureLazyInitialBasesBeforeMutate() {
+  std::shared_ptr<const ReadModelBase> shared_base;
+  for (const auto& sub : subscribers_) {
+    if (sub->unsubscribed || !sub->queues_events || sub->overflowed ||
+        !sub->needs_initial_base || sub->pending_base != nullptr) {
+      continue;
+    }
+    if (!shared_base) {
+      shared_base = std::make_shared<const ReadModelBase>(state_);
+    }
+    sub->pending_base = shared_base;
+  }
+}
+
 void ReadModelBroker::Publish(ReadModelPatchPayload payload) {
+  CaptureLazyInitialBasesBeforeMutate();
   ReadModelPatch patch{.revision = state_.revision + 1,
                        .payload = std::move(payload)};
   ApplyReadModelPatchInPlace(state_, patch);
@@ -48,15 +63,17 @@ void ReadModelBroker::Notify(const ReadModelPatch& patch) {
         continue;
       }
     }
-    if (subscriber->overflowed) {
+    if (!subscriber->queues_events || subscriber->overflowed) {
       continue;
     }
-    if (subscriber->pending.size() >= subscriber->capacity) {
-      subscriber->pending.clear();
+    if (subscriber->QueuedCount() >= subscriber->capacity) {
+      subscriber->needs_initial_base = false;
+      subscriber->pending_base.reset();
+      subscriber->pending_patches.clear();
       subscriber->overflowed = true;
       continue;
     }
-    subscriber->pending.push_back(ReadModelEvent{patch});
+    subscriber->pending_patches.push_back(patch);
   }
 }
 
@@ -64,18 +81,27 @@ std::uint64_t ReadModelBroker::Subscribe(
     std::size_t capacity, std::function<void(const ReadModelEvent&)> live) {
   auto subscriber = std::make_unique<Subscriber>();
   subscriber->id = next_subscription_id_++;
-  subscriber->capacity = capacity == 0 ? default_capacity_ : capacity;
-  if (subscriber->capacity == 0) {
-    subscriber->capacity = 1;
+  const bool live_only = static_cast<bool>(live) &&
+                         (capacity == 0 || capacity == kLiveOnlySubscription);
+  subscriber->queues_events = !live_only;
+  if (live_only) {
+    subscriber->capacity = 0;
+  } else {
+    subscriber->capacity = (capacity == 0 || capacity == kLiveOnlySubscription)
+                               ? default_capacity_
+                               : capacity;
+    if (subscriber->capacity == 0) {
+      subscriber->capacity = 1;
+    }
+    subscriber->needs_initial_base = true;
   }
   subscriber->live = std::move(live);
   subscriber->notified_revision = state_.revision;
-  const ReadModelEvent initial = ReadModelEvent{state_};
   const std::uint64_t id = subscriber->id;
   subscribers_.push_back(std::move(subscriber));
   Subscriber& registered = *subscribers_.back();
-  registered.pending.push_back(initial);
   if (registered.live) {
+    const ReadModelEvent initial{state_};
     registered.live(initial);
   }
   return id;
@@ -88,7 +114,9 @@ void ReadModelBroker::Unsubscribe(std::uint64_t id) noexcept {
     }
     (*it)->unsubscribed = true;
     (*it)->live = {};
-    (*it)->pending.clear();
+    (*it)->needs_initial_base = false;
+    (*it)->pending_base.reset();
+    (*it)->pending_patches.clear();
     if (!notifying_) {
       subscribers_.erase(it);
     }
@@ -102,14 +130,30 @@ std::vector<ReadModelEvent> ReadModelBroker::Drain(std::uint64_t id) {
     if (subscriber.id != id) {
       continue;
     }
+    if (!subscriber.queues_events) {
+      return {};
+    }
     if (subscriber.overflowed) {
       subscriber.overflowed = false;
-      subscriber.pending.clear();
+      subscriber.needs_initial_base = false;
+      subscriber.pending_base.reset();
+      subscriber.pending_patches.clear();
       subscriber.notified_revision = state_.revision;
       return {ReadModelEvent{state_}};
     }
-    std::vector<ReadModelEvent> drained = std::move(subscriber.pending);
-    subscriber.pending.clear();
+    std::vector<ReadModelEvent> drained;
+    drained.reserve(subscriber.QueuedCount());
+    if (subscriber.needs_initial_base) {
+      drained.push_back(ReadModelEvent{subscriber.pending_base != nullptr
+                                           ? *subscriber.pending_base
+                                           : state_});
+      subscriber.needs_initial_base = false;
+      subscriber.pending_base.reset();
+    }
+    for (ReadModelPatch& patch : subscriber.pending_patches) {
+      drained.push_back(ReadModelEvent{std::move(patch)});
+    }
+    subscriber.pending_patches.clear();
     return drained;
   }
   return {};
@@ -122,6 +166,16 @@ bool ReadModelBroker::Overflowed(std::uint64_t id) const {
     }
   }
   return false;
+}
+
+std::size_t ReadModelBroker::PendingEventCount(
+    std::uint64_t id) const noexcept {
+  for (const auto& subscriber : subscribers_) {
+    if (subscriber->id == id) {
+      return subscriber->QueuedCount();
+    }
+  }
+  return 0;
 }
 
 }  // namespace pike::session

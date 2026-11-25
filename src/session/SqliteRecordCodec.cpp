@@ -30,6 +30,15 @@ struct glz::meta<pike::ai::ContentBlock> {
   static constexpr auto ids = std::array<std::string_view, 2>{"text", "image"};
 };
 
+template <>
+struct glz::meta<pike::ai::AssistantBlock> {
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr std::string_view tag = "type";
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  static constexpr auto ids =
+      std::array<std::string_view, 3>{"text", "thinking", "tool_use"};
+};
+
 namespace pike::session {
 
 namespace session_store_wire {
@@ -39,6 +48,8 @@ struct JsonlHeaderWire {
   int version{1};
   std::string id{};
   std::string parent_session{};
+  std::string agent_role{"root"};
+  std::string worktree_path{};
   std::string cwd{};
   std::string name{};
   std::string active_cursor_id{};
@@ -135,6 +146,37 @@ Result<ConversationRecord> ParseConversationRecordJson(std::string_view kind,
 
 namespace detail {
 
+namespace {
+
+void AppendAssistantBlockSearchableText(const pike::ai::AssistantBlock& block,
+                                        std::string& out) {
+  std::visit(
+      [&out](const auto& item) {
+        using T = std::decay_t<decltype(item)>;
+        if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+          if (!item.text.empty()) {
+            if (!out.empty()) {
+              out += '\n';
+            }
+            out += item.text;
+          }
+        } else if constexpr (std::is_same_v<T, pike::ai::ToolUseBlock>) {
+          if (!out.empty()) {
+            out += '\n';
+          }
+          out += item.name + " " + item.input_json;
+        } else if constexpr (std::is_same_v<T, pike::ai::ThinkingBlock>) {
+          // Reasoning blocks are not FTS-indexed as user-facing transcript
+          // text.
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+        }
+      },
+      block);
+}
+
+}  // namespace
+
 std::string EncodeRecordPayloadJson(const ConversationRecord& record) {
   return SerializeConversationRecordJson(record);
 }
@@ -158,6 +200,11 @@ RecordMetrics ExtractRecordMetrics(const ConversationRecord& record) {
               m.searchable_text += '\n';
             }
             m.searchable_text += tc.name + " " + tc.arguments;
+          }
+          if (m.searchable_text.empty() && !rec.blocks.empty()) {
+            for (const pike::ai::AssistantBlock& blk : rec.blocks) {
+              AppendAssistantBlockSearchableText(blk, m.searchable_text);
+            }
           }
           if (rec.usage.has_value()) {
             m.input_tokens = rec.usage->input;
@@ -266,6 +313,9 @@ Result<std::string> ExportSnapshotToJsonlFile(
       .version = 1,
       .id = header.id,
       .parent_session = ExtractSessionIdOnly(header.parent_session),
+      .agent_role =
+          header.agent_role.empty() ? std::string{"root"} : header.agent_role,
+      .worktree_path = header.worktree_path,
       .cwd = header.cwd.empty() ? base_cwd : header.cwd,
       .name = header.name,
       .active_cursor_id = std::string{active_cursor_id},
@@ -367,16 +417,22 @@ Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
             "Invalid pike_session_v1 JSONL header in '" + resolved + "'");
       }
       saw_header = true;
+      const std::string role =
+          hdr.agent_role.empty() ? std::string{"root"} : hdr.agent_role;
       snap.header = SessionHeader{
           .version = hdr.version,
           .id = hdr.id.empty() ? GenerateSessionId() : hdr.id,
           .timestamp = hdr.timestamp,
           .cwd = hdr.cwd.empty() ? std::string{fallback_cwd} : hdr.cwd,
           .parent_session = hdr.parent_session,
+          .agent_role = role,
+          .worktree_path = hdr.worktree_path,
           .name = hdr.name,
       };
       snap.summary.session_id = snap.header.id;
       snap.summary.cwd = snap.header.cwd;
+      snap.summary.agent_role = role;
+      snap.summary.worktree_path = hdr.worktree_path;
       snap.summary.name = hdr.name;
       snap.summary.active_record_id = hdr.active_cursor_id;
       snap.summary.created_ms =
@@ -408,15 +464,16 @@ Result<SessionSnapshot> ParseSnapshotFromJsonlFile(
     if (IsCountedMessageKind(env.kind)) {
       ++snap.summary.message_count;
     }
+    const std::int64_t effective_seq = env.seq >= next_seq ? env.seq : next_seq;
     snap.records.push_back(StoredRecord{
         .id = env.id.empty() ? GenerateShortHexId() : env.id,
         .parent_id = env.parent_id,
-        .seq = env.seq > 0 ? env.seq : next_seq,
+        .seq = effective_seq,
         .timestamp = env.timestamp,
         .created_at_ms = ms,
         .record = std::move(decoded),
     });
-    ++next_seq;
+    next_seq = effective_seq + 1;
   }
 
   if (!saw_header) {

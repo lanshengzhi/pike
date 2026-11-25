@@ -660,3 +660,93 @@ TEST_CASE(
       pike::ai::TextBlock{.text = "plain fallback"});
   CHECK(compaction.EstimateRequestTokens(req) == expected);
 }
+
+TEST_CASE(
+    "ContextCompaction: fixed vision budget per ImageBlock and full tool "
+    "schema accounting in ShouldCompact and StartCompact") {
+  CompactionConfig config;
+  config.context_window_tokens = 10'000;
+  config.reserve_tokens = 2'000;  // ContextTokenLimit() == 8,000
+  config.keep_recent_tokens = 1'200;
+  const ContextCompaction compaction{config};
+  REQUIRE(compaction.ContextTokenLimit() == 8'000);
+
+  // A 4 MiB base64 PNG must cost kEstimatedTokensPerImage (1,200), NOT 0 and
+  // NOT 1,048,576 (base64.size() / 4)!
+  const std::string huge_base64(4 * 1024 * 1024, 'A');
+  const pike::ai::ImageBlock screenshot{.data = huge_base64,
+                                        .mime_type = "image/png"};
+
+  InferenceRequest req;
+  req.system = std::string(1'600, 's');  // 400 tokens
+  req.messages.push_back(ModelMessage{
+      .role = MessageRole::kUser,
+      .content = "inspect screenshot",
+      .content_blocks = {pike::ai::TextBlock{.text = "inspect screenshot"},
+                         screenshot},
+  });
+  // Tool result with text in `.content` and image-only `.content_blocks`:
+  // both `.content` AND the image must be counted!
+  req.messages.push_back(ModelMessage{
+      .role = MessageRole::kTool,
+      .content = std::string(400, 't'),  // 100 tokens
+      .tool_call_id = "tc1",
+      .content_blocks = {screenshot},
+  });
+
+  const std::size_t without_tools = compaction.EstimateRequestTokens(req);
+  CHECK(without_tools > 2 * pike::session::kEstimatedTokensPerImage);
+  CHECK(without_tools < 4'000);
+  CHECK(!compaction.ShouldCompact(req));
+
+  // Adding 50 MCP tool schemas pushes total request tokens past 8,000 so
+  // ShouldCompact(request) triggers proactive compaction before overflow!
+  for (int i = 0; i < 50; ++i) {
+    req.tools.push_back(pike::ai::ToolSchema{
+        .name = "mcp__server__tool_" + std::to_string(i),
+        .description = std::string(200, 'd'),
+        .parameters_json = std::string(400, 'p'),
+    });
+  }
+  CHECK(compaction.EstimateRequestTokens(req) > 8'000);
+  CHECK(compaction.ShouldCompact(req));
+
+  // Verify StartCompact also counts ImageBlocks as kEstimatedTokensPerImage
+  // (1,200) when computing cut points and tokens_before.
+  ConversationHistory history{"s-vision-compact"};
+  Append(history,
+         UserPromptRecord{
+             .text = "first screenshot",
+             .content_blocks = {pike::ai::TextBlock{.text = "first screenshot"},
+                                screenshot},
+         });
+  Append(history, AssistantTurnRecord{.text = "analyzed first"});
+  const std::string kept_id = Append(
+      history,
+      UserPromptRecord{
+          .text = "second screenshot",
+          .content_blocks = {pike::ai::TextBlock{.text = "second screenshot"},
+                             screenshot},
+      });
+  Append(history, AssistantTurnRecord{.text = "analyzed second"});
+
+  MockAdapter adapter{MockScript{}};
+  const auto res = CompactNow(
+      compaction, history, adapter,
+      CompactionRequest{
+          .summarizer = [](const CompactionPlan&) -> pike::Result<std::string> {
+            return std::string{"vision summary"};
+          },
+      });
+  REQUIRE(res.has_value());
+  if (res.has_value()) {
+    REQUIRE(res->has_value());
+    if (res->has_value()) {
+      CHECK((*res)->first_kept_record_id == kept_id);
+      CHECK((*res)->tokens_before >=
+            static_cast<std::int64_t>(2 *
+                                      pike::session::kEstimatedTokensPerImage));
+      CHECK((*res)->tokens_before < 10'000);
+    }
+  }
+}

@@ -438,6 +438,7 @@ std::int64_t CalculateContextTokens(const pike::ai::TokenUsage& u) noexcept {
 
 void AccumulateStatsUsage(
     const pike::ai::TokenUsage& u, SessionStats& stats,
+    std::string_view record_model,
     const std::optional<pike::ai::ModelInfo>& active_model) noexcept {
   stats.input_tokens += u.input;
   stats.output_tokens += u.output;
@@ -448,7 +449,12 @@ void AccumulateStatsUsage(
   stats.total_tokens += component_sum > 0 ? component_sum : u.total_tokens;
   if (u.cost.has_value()) {
     stats.total_cost_usd += u.cost->total;
-  } else if (active_model.has_value() && active_model->pricing.has_value()) {
+  } else if (active_model.has_value() && active_model->pricing.has_value() &&
+             (record_model.empty() || active_model->id.empty() ||
+              record_model == active_model->id)) {
+    // Only apply active_model pricing fallback when the record has no explicit
+    // cost AND was not produced by a different model id (prevents repricing
+    // historical turns after a model switch).
     const pike::ai::ModelPricing& p = *active_model->pricing;
     stats.total_cost_usd +=
         (static_cast<double>(u.input) * p.input_per_million +
@@ -471,9 +477,18 @@ void AccumulateRecordStats(
         } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
           ++stats.assistant_messages;
           ++stats.total_messages;
-          stats.tool_calls += static_cast<std::int64_t>(rec.tool_calls.size());
+          if (!rec.tool_calls.empty()) {
+            stats.tool_calls +=
+                static_cast<std::int64_t>(rec.tool_calls.size());
+          } else {
+            for (const pike::ai::AssistantBlock& blk : rec.blocks) {
+              if (std::holds_alternative<pike::ai::ToolUseBlock>(blk)) {
+                ++stats.tool_calls;
+              }
+            }
+          }
           if (rec.usage.has_value()) {
-            AccumulateStatsUsage(*rec.usage, stats, active_model);
+            AccumulateStatsUsage(*rec.usage, stats, rec.model, active_model);
           }
         } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
           ++stats.tool_results;
@@ -482,11 +497,11 @@ void AccumulateRecordStats(
           ++stats.bash_commands;
           ++stats.total_messages;
         } else if constexpr (std::is_same_v<T, UsageRecord>) {
-          AccumulateStatsUsage(rec.usage, stats, active_model);
+          AccumulateStatsUsage(rec.usage, stats, rec.model, active_model);
         } else if constexpr (std::is_same_v<T, BranchSummaryRecord> ||
                              std::is_same_v<T, CompactionBoundaryRecord>) {
           if (rec.usage.has_value()) {
-            AccumulateStatsUsage(*rec.usage, stats, active_model);
+            AccumulateStatsUsage(*rec.usage, stats, {}, active_model);
           }
         } else if constexpr (std::is_same_v<T, SessionGenesisRecord> ||
                              std::is_same_v<T, RuntimeContextDeltaRecord> ||

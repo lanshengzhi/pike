@@ -50,6 +50,7 @@ struct RuntimeContextDeltaRecord {
   std::string content{};
   std::vector<pike::ai::ToolSchema> added_tools{};
   std::int64_t timestamp_ms{0};
+  std::vector<std::string> removed_tools{};
   bool operator==(const RuntimeContextDeltaRecord&) const = default;
 };
 
@@ -75,6 +76,7 @@ struct AssistantTurnRecord {
   std::string stop_reason{"stop"};
   std::string error_message{};
   std::int64_t timestamp_ms{0};
+  std::vector<pike::ai::AssistantBlock> blocks{};
   bool operator==(const AssistantTurnRecord&) const = default;
 };
 

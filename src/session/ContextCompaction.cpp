@@ -106,6 +106,28 @@ bool StartsTurn(const ConversationRecord& record) noexcept {
          std::holds_alternative<CompactionBoundaryRecord>(record);
 }
 
+void RenderAssistantBlock(const pike::ai::AssistantBlock& block,
+                          std::string& text) {
+  std::visit(
+      [&text](const auto& item) {
+        using T = std::decay_t<decltype(item)>;
+        if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+          text += item.text;
+        } else if constexpr (std::is_same_v<T, pike::ai::ToolUseBlock>) {
+          text += "\nAssistant tool call: ";
+          text += item.name;
+          text += "(";
+          text += item.input_json;
+          text += ")";
+        } else if constexpr (std::is_same_v<T, pike::ai::ThinkingBlock>) {
+          // Reasoning blocks stay out of transcript digests.
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+        }
+      },
+      block);
+}
+
 std::string RenderRecord(const ConversationRecord& record,
                          std::size_t max_record_bytes) {
   std::string text;
@@ -114,7 +136,15 @@ std::string RenderRecord(const ConversationRecord& record,
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, UserPromptRecord>) {
           text = "User: ";
-          text += value.text;
+          if (!value.text.empty()) {
+            text += value.text;
+          } else {
+            for (const pike::ai::ContentBlock& blk : value.content_blocks) {
+              if (const auto* tb = std::get_if<pike::ai::TextBlock>(&blk)) {
+                text += tb->text;
+              }
+            }
+          }
         } else if constexpr (std::is_same_v<T, RuntimeContextDeltaRecord>) {
           if (!value.content.empty()) {
             text = "Runtime context (";
@@ -127,13 +157,20 @@ std::string RenderRecord(const ConversationRecord& record,
             return;
           }
           text = "Assistant: ";
-          text += value.text;
-          for (const ToolCallRecord& call : value.tool_calls) {
-            text += "\nAssistant tool call: ";
-            text += call.name;
-            text += "(";
-            text += call.arguments;
-            text += ")";
+          if (value.text.empty() && value.tool_calls.empty() &&
+              !value.blocks.empty()) {
+            for (const pike::ai::AssistantBlock& blk : value.blocks) {
+              RenderAssistantBlock(blk, text);
+            }
+          } else {
+            text += value.text;
+            for (const ToolCallRecord& call : value.tool_calls) {
+              text += "\nAssistant tool call: ";
+              text += call.name;
+              text += "(";
+              text += call.arguments;
+              text += ")";
+            }
           }
         } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
           text = "Tool result ";
@@ -181,10 +218,47 @@ std::string RenderRecord(const ConversationRecord& record,
   return TruncateUtf8(text, max_record_bytes);
 }
 
+std::size_t CountContentBlockImageTokens(
+    std::span<const pike::ai::ContentBlock> blocks) noexcept {
+  std::size_t total = 0;
+  for (const pike::ai::ContentBlock& blk : blocks) {
+    if (std::holds_alternative<pike::ai::ImageBlock>(blk)) {
+      total += kEstimatedTokensPerImage;
+    }
+  }
+  return total;
+}
+
+std::size_t CountAssistantThinkingTokens(
+    const CompactionConfig& config,
+    std::span<const pike::ai::AssistantBlock> blocks) {
+  std::size_t total = 0;
+  for (const pike::ai::AssistantBlock& blk : blocks) {
+    if (const auto* th = std::get_if<pike::ai::ThinkingBlock>(&blk)) {
+      total += EstimateTextTokens(config, th->thinking);
+    }
+  }
+  return total;
+}
+
 std::size_t EstimateRecordTokens(const CompactionConfig& config,
                                  const ConversationRecord& record) {
-  return EstimateTextTokens(
+  std::size_t total = EstimateTextTokens(
       config, RenderRecord(record, std::numeric_limits<std::size_t>::max()));
+  if (const auto* user = std::get_if<UserPromptRecord>(&record)) {
+    total += CountContentBlockImageTokens(user->content_blocks);
+  } else if (const auto* tool = std::get_if<ToolExecutionRecord>(&record)) {
+    total += CountContentBlockImageTokens(tool->content_blocks);
+  } else if (const auto* asst = std::get_if<AssistantTurnRecord>(&record)) {
+    if (asst->stop_reason != "aborted" && asst->stop_reason != "error") {
+      if (!asst->blocks.empty()) {
+        total += CountAssistantThinkingTokens(config, asst->blocks);
+      } else if (!asst->reasoning.empty()) {
+        total += EstimateTextTokens(config, asst->reasoning);
+      }
+    }
+  }
+  return total;
 }
 
 // Digest selection: keep the newest summarized records that fit, prefixing a
@@ -587,20 +661,24 @@ std::size_t ContextCompaction::EstimateRequestTokens(
       continue;
     }
     if (!message.content_blocks.empty()) {
-      constexpr std::size_t kImageTokenEstimate = 1200;
+      bool has_text_block = false;
       for (const pike::ai::ContentBlock& block : message.content_blocks) {
         std::visit(
-            [&total, this](const auto& value) {
+            [&total, &has_text_block, this](const auto& value) {
               using T = std::decay_t<decltype(value)>;
               if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+                has_text_block = true;
                 total += EstimateTextTokens(config_, value.text);
               } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
-                total += kImageTokenEstimate;
+                total += kEstimatedTokensPerImage;
               } else {
                 static_assert(kAlwaysFalse<T>, "unhandled content block");
               }
             },
             block);
+      }
+      if (!has_text_block && !message.content.empty()) {
+        total += EstimateTextTokens(config_, message.content);
       }
       continue;
     }
