@@ -1197,6 +1197,12 @@ struct WorkspaceEngine::Impl {
 
     pike::tools::ToolPipeline::Config tool_cfg = config.base_tool_config;
     tool_cfg.workspace_root = child_ws;
+    if (role == pike::tools::SubagentRole::kExplore ||
+        role == pike::tools::SubagentRole::kReviewer) {
+      // Exec/search tools otherwise add artifacts_dir as an independent write
+      // root, which can re-open a workspace confined by child_sb.
+      tool_cfg.artifacts_dir.clear();
+    }
     tool_cfg.selection = {};
     tool_cfg.initial_active_tools = ActiveToolsForSubagent(
         role,

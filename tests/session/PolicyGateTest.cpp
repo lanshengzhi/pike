@@ -220,6 +220,7 @@ TEST_CASE(
         "bash", std::string{"{\"command\":\""} + std::string{command} + "\"}");
   };
   const auto denied = [&evaluate](std::string_view command) {
+    INFO("command: " << command);
     const pike::session::PolicyVerdict verdict = evaluate(command);
     CHECK(verdict.action == pike::session::PolicyAction::kDeny);
     CHECK(verdict.risk_category == "protected_path");
@@ -235,6 +236,12 @@ TEST_CASE(
   denied("timeout 5s rm -f .git/hooks/pre-commit");
   denied("sudo -u root git config core.hooksPath /tmp/hooks");
   denied("sudo -u root rm -f .git/hooks/pre-commit");
+  denied("xargs -I X git config core.hooksPath /tmp/hooks");
+  denied("xargs -I X rm -f .git/hooks/pre-commit");
+  denied("env --block-signal git config core.hooksPath /tmp/hooks");
+  denied("env --block-signal rm -f .git/hooks/pre-commit");
+  denied("env -S 'git config core.hooksPath /tmp/hooks'");
+  denied("env -S 'rm -f .git/hooks/pre-commit'");
   denied("ln -s /tmp/pre-commit .git/hooks/pre-commit");
   denied("install /tmp/pre-commit .git/hooks/pre-commit");
   denied("python3 -c 'print(1)' .git/config");
@@ -245,6 +252,10 @@ TEST_CASE(
   CHECK(evaluate("git config --list --show-origin").action ==
         pike::session::PolicyAction::kAllow);
   CHECK(evaluate("git config user.name").action ==
+        pike::session::PolicyAction::kAllow);
+  CHECK(evaluate("env --block-signal git config --get user.name").action ==
+        pike::session::PolicyAction::kAllow);
+  CHECK(evaluate("env -S 'git config --get user.name'").action ==
         pike::session::PolicyAction::kAllow);
   CHECK(evaluate("git status --short").action ==
         pike::session::PolicyAction::kAllow);

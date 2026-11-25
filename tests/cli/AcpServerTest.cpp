@@ -420,9 +420,6 @@ class ControllableStreamAdapter final : public pike::ai::ProviderAdapter {
         .on_event = std::move(on_event),
         .on_complete = std::move(on_complete),
     });
-    if (on_start) {
-      on_start(prompts.back());
-    }
     return op;
   }
 
@@ -463,7 +460,6 @@ class ControllableStreamAdapter final : public pike::ai::ProviderAdapter {
 
   std::deque<PendingStream> streams{};
   std::vector<std::string> prompts{};
-  std::function<void(std::string_view)> on_start{};
 
  private:
   pike::OpId next_op_{1};
@@ -1005,9 +1001,9 @@ TEST_CASE(
   });
   CHECK(FindStopReason(outbound, "x-2") == "end_turn");
 
-  // 3. Rebuilding a shared queue must also preserve a non-ACP prompt's raw
-  //    text. Its queued `/target` is already expanded and must not become
-  //    TARGET-BODY while an unabsorbed ACP prompt is re-kicked.
+  // 3. Rebuilding a shared queue preserves FIFO and raw text. The earlier
+  //    native `/relay` must run before the later ACP prompt, and neither may
+  //    be expanded twice into TARGET-BODY.
   outbound.clear();
   acp.HandleLine(prompt_line("y-1", "start shared rebuild"));
   REQUIRE(adapter.streams.size() == 1);
@@ -1028,13 +1024,15 @@ TEST_CASE(
     return FindStopReason(outbound, "y-1").has_value() &&
            adapter.streams.size() == 1 && adapter.prompts.size() == 6;
   });
-  adapter.CompleteFront("ACP re-kick complete");
+  REQUIRE(adapter.prompts.size() == 6);
+  CHECK(adapter.prompts[5].ends_with("/target"));
+  CHECK(adapter.prompts[5].find("TARGET-BODY") == std::string::npos);
+  adapter.CompleteFront("native prompt complete");
   PumpUntil(loop, [&adapter]() { return adapter.prompts.size() == 7; });
   REQUIRE(adapter.prompts.size() == 7);
-  CHECK(adapter.prompts.back().ends_with("/target"));
-  CHECK(adapter.prompts.back().find("TARGET-BODY") == std::string::npos);
+  CHECK(adapter.prompts.back() == "ACP re-kick");
 
-  adapter.CompleteFront("native prompt complete");
+  adapter.CompleteFront("ACP re-kick complete");
   PumpUntil(loop, [&outbound]() {
     return FindStopReason(outbound, "y-2").has_value();
   });
@@ -1101,7 +1099,7 @@ TEST_CASE(
   const std::uint64_t b_queued_id = coord->Snapshot().queued_prompts[1].id;
 
   adapter.FailFront("root failure");
-  REQUIRE(adapter.streams.size() == 1);
+  PumpUntil(loop, [&adapter]() { return adapter.streams.size() == 1; });
   CHECK(FindStopReason(out_a, "a-root") == "error");
   CHECK_FALSE(FindStopReason(out_b, "b-next").has_value());
   REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
@@ -1161,25 +1159,36 @@ TEST_CASE(
            R"(","prompt":[{"type":"text","text":")" + std::string{text} +
            R"("}]}})";
   };
-  adapter.on_start = [coord](std::string_view prompt) {
-    if (prompt != "A queued") {
-      return;
-    }
-    REQUIRE(
-        coord
-            ->Submit(pike::session::SessionCommand{pike::session::SubmitPrompt{
-                .prompt = "injected one",
-                .queue_only = true,
-            }})
-            .has_value());
-    REQUIRE(
-        coord
-            ->Submit(pike::session::SessionCommand{pike::session::SubmitPrompt{
-                .prompt = "injected two",
-                .queue_only = true,
-            }})
-            .has_value());
-  };
+  bool inject_on_clear = false;
+  const auto injection_sub = coord->Subscribe(
+      0, [&inject_on_clear, coord](const pike::session::ReadModelEvent& event) {
+        if (!inject_on_clear) {
+          return;
+        }
+        const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
+        if (patch == nullptr) {
+          return;
+        }
+        const auto* queue =
+            std::get_if<pike::session::QueuedPromptsChanged>(&patch->payload);
+        if (queue == nullptr || !queue->prompts.empty()) {
+          return;
+        }
+        inject_on_clear = false;
+        for (const std::string_view text : {"injected one", "injected two"}) {
+          const pike::Status st = coord->Submit(
+              pike::session::SessionCommand{pike::session::SubmitPrompt{
+                  .prompt = std::string{text},
+                  .queue_only = true,
+              }});
+          INFO("injection: " << text);
+          INFO("queue size: " << coord->Snapshot().queued_prompts.size());
+          if (!st.has_value()) {
+            INFO("injection error: " << st.error().message);
+          }
+          REQUIRE(st.has_value());
+        }
+      });
 
   acp.HandleLine(prompt_line("a-root", "root"));
   acp.HandleLine(prompt_line("a-next", "A queued"));
@@ -1191,7 +1200,12 @@ TEST_CASE(
           }})
           .has_value());
   REQUIRE(coord->Snapshot().queued_prompts.size() == 2);
+  inject_on_clear = true;
   adapter.FailFront("root failure");
+  PumpUntil(loop, [&adapter, coord]() {
+    return coord->Snapshot().status == pike::session::SessionStatus::kClosed ||
+           adapter.streams.size() == 1;
+  });
 
   const bool restoration_diagnostic =
       std::any_of(outbound.begin(), outbound.end(), [](const auto& message) {
@@ -1204,6 +1218,71 @@ TEST_CASE(
   CHECK(coord->Snapshot().status == pike::session::SessionStatus::kClosed);
   CHECK(FindStopReason(outbound, "a-root") == "error");
   CHECK(FindStopReason(outbound, "a-next") == "cancelled");
+  CHECK(adapter.streams.empty());
+
+  // Repeat with an ACP-owned later entry. All queue entries share the same
+  // deferred restoration path; an owned-entry regression must also close and
+  // cancel rather than merely answering that one RPC.
+  outbound.clear();
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":")"} +
+      workspace.Path() + R"("}})");
+  REQUIRE(outbound.size() == 1);
+  const std::string owned_sid = outbound[0]["result"]["sessionId"].get_string();
+  pike::session::SessionCoordinator* owned_coord =
+      (*engine)->GetSession(owned_sid);
+  REQUIRE(owned_coord != nullptr);
+  const auto owned_prompt_line = [&owned_sid](std::string_view rpc_id,
+                                              std::string_view text) {
+    return std::string{R"({"jsonrpc":"2.0","id":")"} + std::string{rpc_id} +
+           R"(","method":"session/prompt","params":{"sessionId":")" +
+           owned_sid + R"(","prompt":[{"type":"text","text":")" +
+           std::string{text} + R"("}]}})";
+  };
+  bool inject_owned_on_clear = false;
+  const auto owned_injection_sub = owned_coord->Subscribe(
+      0, [&inject_owned_on_clear,
+          owned_coord](const pike::session::ReadModelEvent& event) {
+        if (!inject_owned_on_clear) {
+          return;
+        }
+        const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
+        if (patch == nullptr) {
+          return;
+        }
+        const auto* queue =
+            std::get_if<pike::session::QueuedPromptsChanged>(&patch->payload);
+        if (queue == nullptr || !queue->prompts.empty()) {
+          return;
+        }
+        inject_owned_on_clear = false;
+        for (const std::string_view text :
+             {"owned injected one", "owned injected two"}) {
+          REQUIRE(owned_coord
+                      ->Submit(pike::session::SessionCommand{
+                          pike::session::SubmitPrompt{
+                              .prompt = std::string{text},
+                              .queue_only = true,
+                          }})
+                      .has_value());
+        }
+      });
+  acp.HandleLine(owned_prompt_line("owned-root", "owned root"));
+  acp.HandleLine(owned_prompt_line("owned-next-1", "owned one"));
+  acp.HandleLine(owned_prompt_line("owned-next-2", "owned two"));
+  REQUIRE(owned_coord->Snapshot().queued_prompts.size() == 2);
+  inject_owned_on_clear = true;
+  adapter.FailFront("owned root failure");
+  PumpUntil(loop, [&adapter, owned_coord]() {
+    return owned_coord->Snapshot().status ==
+               pike::session::SessionStatus::kClosed ||
+           adapter.streams.size() == 1;
+  });
+  CHECK(owned_coord->Snapshot().status ==
+        pike::session::SessionStatus::kClosed);
+  CHECK(FindStopReason(outbound, "owned-next-1") == "cancelled");
+  CHECK(FindStopReason(outbound, "owned-next-2") == "cancelled");
   CHECK(adapter.streams.empty());
 }
 

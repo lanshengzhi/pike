@@ -463,7 +463,7 @@ TEST_CASE(
                    .id = "reviewer_write",
                    .name = "exec_command",
                    .arguments =
-                       R"({"cmd":"printf 'reviewer-write\\n' > reviewer-escape.txt","yield_time_ms":1000})"},
+                       R"({"cmd":"printf 'reviewer-write\\n' > reviewer-escape.txt; printf 'artifact-write\\n' > artifacts/reviewer-escape.txt","yield_time_ms":1000})"},
                StreamFinished{.reason = FinishReason::kToolCalls}}},
       // Turn 5 (reviewer): clean context turn.
       MockTurn{.events = {TextDelta{.text = "LGTM: independent review clean."},
@@ -485,6 +485,12 @@ TEST_CASE(
   cfg.base_session_config.sandbox.enabled = true;
   cfg.base_session_config.sandbox.allow_network = true;
   cfg.base_session_config.sandbox.workspace_root = repo.Path();
+  cfg.base_tool_config.artifacts_dir = repo.Path() + "/artifacts";
+  std::error_code artifacts_ec;
+  std::filesystem::create_directories(cfg.base_tool_config.artifacts_dir,
+                                      artifacts_ec);
+  REQUIRE(!artifacts_ec);
+  WriteTextFile(cfg.base_tool_config.artifacts_dir + "/keep.txt", "keep\n");
 
   auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
   REQUIRE(engine.has_value());
@@ -530,6 +536,8 @@ TEST_CASE(
   std::error_code reviewer_ec;
   CHECK_FALSE(std::filesystem::exists(repo.Path() + "/reviewer-escape.txt",
                                       reviewer_ec));
+  CHECK_FALSE(std::filesystem::exists(
+      repo.Path() + "/artifacts/reviewer-escape.txt", reviewer_ec));
 
   // CleanupWorktree removes the worker git worktree cleanly via ProcDriver.
   const auto clean_st =

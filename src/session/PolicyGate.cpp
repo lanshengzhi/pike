@@ -393,17 +393,8 @@ bool CommandPrefixOptionTakesValue(std::string_view prefix,
     return std::find(options.begin(), options.end(), option) != options.end();
   };
   if (prefix == "env") {
-    static constexpr std::array<std::string_view, 10> kValueOptions = {
-        "-u",
-        "--unset",
-        "-C",
-        "--chdir",
-        "-S",
-        "--split-string",
-        "--argv0",
-        "--block-signal",
-        "--default-signal",
-        "--ignore-signal",
+    static constexpr std::array<std::string_view, 7> kValueOptions = {
+        "-u", "--unset", "-C", "--chdir", "-S", "--split-string", "--argv0",
     };
     return contains(kValueOptions);
   }
@@ -426,6 +417,28 @@ bool CommandPrefixOptionTakesValue(std::string_view prefix,
   if (prefix == "stdbuf") {
     return option == "-i" || option == "--input" || option == "-o" ||
            option == "--output" || option == "-e" || option == "--error";
+  }
+  if (prefix == "xargs") {
+    static constexpr std::array<std::string_view, 17> kValueOptions = {
+        "-I",
+        "--replace",
+        "-E",
+        "--eof",
+        "-L",
+        "--max-lines",
+        "-n",
+        "--max-args",
+        "-P",
+        "--max-procs",
+        "-s",
+        "--max-chars",
+        "-a",
+        "--arg-file",
+        "-d",
+        "--delimiter",
+        "--process-slot-var",
+    };
+    return contains(kValueOptions);
   }
   return false;
 }
@@ -600,14 +613,72 @@ bool IsGitConfigWrite(std::span<const std::string> seg) {
   return false;
 }
 
+// `env -S` / `--split-string` stores a command line inside one word. Keep the
+// original segment for ordinary option parsing, but also inspect the payload
+// as nested shell segments so neither mutators nor git configuration writes
+// can hide inside it.
+void AppendEnvSplitStringSegments(const std::vector<std::string>& seg,
+                                  std::vector<std::vector<std::string>>& out) {
+  const auto append_payload = [&out, &seg](std::string_view first,
+                                           std::size_t rest_begin) {
+    std::string payload{first};
+    for (std::size_t i = rest_begin; i < seg.size(); ++i) {
+      payload.push_back(' ');
+      payload += seg[i];
+    }
+    const auto nested = SplitShellSegments(payload);
+    for (const auto& nested_seg : nested) {
+      out.push_back(nested_seg);
+      AppendEnvSplitStringSegments(nested_seg, out);
+    }
+  };
+  for (std::size_t i = 0; i < seg.size(); ++i) {
+    if (CommandBaseName(seg[i]) != "env") {
+      continue;
+    }
+    for (std::size_t j = i + 1; j < seg.size(); ++j) {
+      const std::string_view option = seg[j];
+      if (option == "-S" || option == "--split-string") {
+        if (j + 1 < seg.size()) {
+          append_payload(seg[j + 1], j + 2);
+        }
+        break;
+      }
+      if (option.starts_with("--split-string=")) {
+        append_payload(
+            option.substr(std::string_view{"--split-string="}.size()), j + 1);
+        break;
+      }
+      if (option.starts_with("-S") && option.size() > 2) {
+        append_payload(option.substr(2), j + 1);
+        break;
+      }
+      if (option.starts_with('-')) {
+        if (CommandPrefixOptionTakesValue("env", option)) {
+          ++j;
+        }
+        continue;
+      }
+      if (option.find('=') != std::string_view::npos) {
+        continue;
+      }
+      break;
+    }
+  }
+}
+
 PolicyVerdict EvaluateShellCommandText(std::string_view tool_name,
                                        std::string_view command) {
   if (command.empty()) {
     return {};
   }
   const std::string norm = CollapseSpacesLower(command);
-  const std::vector<std::vector<std::string>> segments =
+  const std::vector<std::vector<std::string>> parsed =
       SplitShellSegments(command);
+  std::vector<std::vector<std::string>> segments = parsed;
+  for (const auto& seg : parsed) {
+    AppendEnvSplitStringSegments(seg, segments);
+  }
 
   // Deny direct shell writes/destructive ops against protected credential,
   // git config/hook, and .pike directories.

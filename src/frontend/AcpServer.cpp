@@ -749,6 +749,92 @@ struct AcpServer::Impl {
     }
   }
 
+  void ScheduleQueueReconciliation(
+      const std::string& session_id,
+      std::vector<pike::session::QueuedPrompt> expected) {
+    const std::shared_ptr<bool> alive_ref = alive;
+    (void)engine.Loop().ScheduleTimerAfter(
+        std::chrono::milliseconds{0},
+        [this, alive_ref, session_id, expected = std::move(expected)]() {
+          if (!*alive_ref) {
+            return;
+          }
+          const auto it = attached.find(session_id);
+          if (it == attached.end()) {
+            return;
+          }
+          ReconcileQueuedPrompts(*it->second, expected);
+        });
+  }
+
+  void ReconcileQueuedPrompts(
+      AttachedSession& sess,
+      const std::vector<pike::session::QueuedPrompt>& expected) {
+    if (sess.pending_prompts.empty() || sess.coordinator == nullptr) {
+      return;
+    }
+    const auto& snap = sess.coordinator->Snapshot();
+    if (snap.status == pike::session::SessionStatus::kRunning ||
+        snap.status == pike::session::SessionStatus::kClosed) {
+      return;
+    }
+    const std::vector<pike::session::QueuedPrompt> leftovers =
+        snap.queued_prompts;
+    if (leftovers.size() != expected.size() ||
+        !std::equal(leftovers.begin(), leftovers.end(), expected.begin(),
+                    [](const pike::session::QueuedPrompt& a,
+                       const pike::session::QueuedPrompt& b) {
+                      return a.id == b.id;
+                    })) {
+      // Another ACP subscriber already rebuilt this queue, or a newer queue
+      // state supersedes this deferred notification.
+      return;
+    }
+    if (leftovers.empty()) {
+      return;
+    }
+
+    if (const pike::Status st = sess.coordinator->Submit(
+            pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
+        !st.has_value()) {
+      FailQueueRestoration(sess, "queue restoration failed while clearing: " +
+                                     st.error().message);
+      return;
+    }
+    // Restore every later entry before starting the first. A synchronous
+    // adapter may finish the first run inside Submit; it must observe a full,
+    // stable queue rather than a half-rebuilt one.
+    for (std::size_t i = 1; i < leftovers.size(); ++i) {
+      const pike::session::QueuedPrompt& qp = leftovers[i];
+      const pike::Status st = sess.coordinator->Submit(
+          pike::session::SessionCommand{pike::session::SubmitPrompt{
+              .prompt = qp.raw_text,
+              .images = qp.images,
+              .delivery = qp.delivery,
+              .queue_only = true,
+              .restore_queued_id = qp.id,
+          }});
+      if (!st.has_value()) {
+        FailQueueRestoration(
+            sess, "queue restoration failed for queued prompt " +
+                      std::to_string(qp.id) + ": " + st.error().message);
+        return;
+      }
+    }
+    const pike::session::QueuedPrompt& first = leftovers.front();
+    if (const pike::Status st = sess.coordinator->Submit(
+            pike::session::SessionCommand{pike::session::SubmitPrompt{
+                .prompt = first.raw_text,
+                .images = first.images,
+                .delivery = first.delivery,
+            }});
+        !st.has_value()) {
+      FailQueueRestoration(
+          sess, "queue restoration failed while restarting prompt " +
+                    std::to_string(first.id) + ": " + st.error().message);
+    }
+  }
+
   void HandleRunFinished(AttachedSession& sess,
                          const pike::session::RunFinished& p) {
     ErasePendingPermissions(sess.session_id);
@@ -815,43 +901,8 @@ struct AcpServer::Impl {
       sess.pending_prompts = std::move(unabsorbed);
       return;
     }
-    (void)sess.coordinator->Submit(
-        pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
-    for (const pike::session::QueuedPrompt& qp : leftovers) {
-      const auto owned = std::find_if(unabsorbed.begin(), unabsorbed.end(),
-                                      [&qp](const PendingAcpPrompt& entry) {
-                                        return entry.queued_id == qp.id;
-                                      });
-      if (owned == unabsorbed.end()) {
-        const pike::Status st = sess.coordinator->Submit(
-            pike::session::SessionCommand{pike::session::SubmitPrompt{
-                .prompt = qp.raw_text,
-                .images = qp.images,
-                .delivery = qp.delivery,
-                .queue_only = true,
-                .restore_queued_id = qp.id,
-            }});
-        if (!st.has_value()) {
-          for (PendingAcpPrompt& pending : unabsorbed) {
-            sess.pending_prompts.push_back(std::move(pending));
-          }
-          unabsorbed.clear();
-          FailQueueRestoration(
-              sess, "queue restoration failed for queued prompt " +
-                        std::to_string(qp.id) + ": " + st.error().message);
-          return;
-        }
-        continue;
-      }
-      PendingAcpPrompt entry = std::move(*owned);
-      unabsorbed.erase(owned);
-      const std::string rpc_id = entry.rpc_id;
-      if (const pike::Status st =
-              SubmitAcpPrompt(sess, std::move(entry), qp.delivery);
-          !st.has_value()) {
-        SendError(rpc_id, kJsonRpcInvalidParams, st.error().message);
-      }
-    }
+    sess.pending_prompts = std::move(unabsorbed);
+    ScheduleQueueReconciliation(sess.session_id, std::move(leftovers));
   }
 
   void HandleSessionPatch(AttachedSession& sess,
