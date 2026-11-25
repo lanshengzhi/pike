@@ -215,6 +215,68 @@ Result<std::string> ConversationHistory::Append(ConversationRecord record) {
   return id;
 }
 
+Result<std::vector<std::string>> ConversationHistory::AppendBatch(
+    std::span<const ConversationRecord> records) {
+  if (records.empty()) {
+    return std::vector<std::string>{};
+  }
+  if (records.size() == 1) {
+    PIKE_ASSIGN_OR_RETURN(std::string single_id, Append(records.front()));
+    std::vector<std::string> out;
+    out.push_back(std::move(single_id));
+    return out;
+  }
+
+  const std::string ts = detail::FormatIsoTimestampMs(detail::NowMs());
+  std::vector<std::string> ids;
+  ids.reserve(records.size());
+
+  if (store_ != nullptr) {
+    if (!session_committed_) {
+      if (std::holds_alternative<SessionInfoRecord>(records.front())) {
+        pending_name_.clear();
+      }
+      PIKE_TRY(EnsurePersistedRow());
+    }
+    PIKE_ASSIGN_OR_RETURN(
+        ids, store_->AppendBatch(session_id_, active_cursor_, records));
+  } else {
+    for (std::size_t r = 0; r < records.size(); ++r) {
+      std::string id;
+      for (int i = 0; i < 100; ++i) {
+        std::string candidate = detail::GenerateShortHexId();
+        if (!index_by_id_.contains(candidate) &&
+            std::find(ids.begin(), ids.end(), candidate) == ids.end()) {
+          id = std::move(candidate);
+          break;
+        }
+      }
+      if (id.empty()) {
+        id = detail::GenerateSessionId();
+      }
+      ids.push_back(std::move(id));
+    }
+  }
+
+  entries_.reserve(entries_.size() + records.size());
+  index_by_id_.reserve(index_by_id_.size() + records.size());
+  std::string parent = active_cursor_;
+  for (std::size_t i = 0; i < records.size(); ++i) {
+    const std::size_t index = entries_.size();
+    entries_.push_back(HistoryEntry{
+        .id = ids[i],
+        .parent_id = parent,
+        .timestamp = ts,
+        .record = records[i],
+    });
+    index_by_id_.emplace(ids[i], index);
+    UpdateMetadataForEntry(entries_.back());
+    parent = ids[i];
+  }
+  active_cursor_ = std::move(parent);
+  return ids;
+}
+
 Status ConversationHistory::MoveCursor(std::string_view record_id) {
   if (record_id.empty()) {
     ResetCursor();

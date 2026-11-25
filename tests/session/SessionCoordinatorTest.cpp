@@ -11,6 +11,8 @@
 #include <pike/session/SessionCoordinator.hpp>
 #include <pike/session/SessionDirectory.hpp>
 #include <pike/support/EventLoop.hpp>
+#include <pike/support/OffloadPool.hpp>
+#include <pike/support/ProcDriver.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
 #include "LoopbackHttpServer.hpp"
@@ -1874,4 +1876,365 @@ TEST_CASE(
     }
   }
   CHECK(saw_fts_hit);
+}
+
+TEST_CASE(
+    "SessionCoordinator: shared ProviderAdapter isolation never calls global "
+    "CancelActive or SetSessionAffinity") {
+  class SharedStreamAdapter final : public pike::ai::ProviderAdapter {
+   public:
+    struct PendingStream {
+      pike::OpId op{0};
+      EventCallback on_event{};
+      CompletionCallback on_complete{};
+    };
+
+    std::vector<PendingStream> streams{};
+    std::vector<pike::OpId> cancelled_ops{};
+    int cancel_active_calls{0};
+    int set_affinity_calls{0};
+    pike::OpId next_op{100};
+
+    pike::Result<pike::OpId> StartStream(
+        const pike::ai::InferenceRequest& /*request*/, EventCallback on_event,
+        CompletionCallback on_complete) override {
+      const pike::OpId op = ++next_op;
+      streams.push_back(PendingStream{
+          .op = op,
+          .on_event = std::move(on_event),
+          .on_complete = std::move(on_complete),
+      });
+      return op;
+    }
+
+    bool Cancel(pike::OpId op) override {
+      cancelled_ops.push_back(op);
+      for (auto it = streams.begin(); it != streams.end(); ++it) {
+        if (it->op == op) {
+          auto done = std::move(it->on_complete);
+          streams.erase(it);
+          if (done) {
+            done(pike::Fail(pike::ErrorCode::kCancelled, "stream cancelled"));
+          }
+          return true;
+        }
+      }
+      return false;
+    }
+
+    bool CancelActive() override {
+      ++cancel_active_calls;
+      return false;
+    }
+
+    void SetSessionAffinity(std::string_view /*session_id*/) override {
+      ++set_affinity_calls;
+    }
+
+    void CompleteStream(pike::OpId op, std::string reply) {
+      for (auto it = streams.begin(); it != streams.end(); ++it) {
+        if (it->op == op) {
+          auto ev = std::move(it->on_event);
+          auto done = std::move(it->on_complete);
+          streams.erase(it);
+          if (ev) {
+            ev(TextDelta{.text = std::move(reply)});
+            ev(StreamFinished{.reason = FinishReason::kStop});
+          }
+          if (done) {
+            done(pike::Ok());
+          }
+          return;
+        }
+      }
+    }
+  };
+
+  pike::EventLoop loop;
+  TempDir ws_a;
+  TempDir ws_b;
+  pike::tools::ToolPipeline pipe_a{loop, {.workspace_root = ws_a.Path()}};
+  pike::tools::ToolPipeline pipe_b{loop, {.workspace_root = ws_b.Path()}};
+  SharedStreamAdapter shared_adapter;
+
+  pike::session::ConversationHistory hist_a{"sess-shared-a"};
+  pike::session::ConversationHistory hist_b{"sess-shared-b"};
+  SessionCoordinator coord_a{
+      loop, shared_adapter, pipe_a, hist_a, {.model = "mock-model"}};
+  SessionCoordinator coord_b{
+      loop, shared_adapter, pipe_b, hist_b, {.model = "mock-model"}};
+
+  CHECK(shared_adapter.set_affinity_calls == 0);
+
+  REQUIRE(coord_a.Submit(SessionCommand{SubmitPrompt{"prompt a"}}).has_value());
+  REQUIRE(coord_b.Submit(SessionCommand{SubmitPrompt{"prompt b"}}).has_value());
+  REQUIRE(shared_adapter.streams.size() == 2);
+  const pike::OpId op_a = shared_adapter.streams[0].op;
+  const pike::OpId op_b = shared_adapter.streams[1].op;
+
+  // Interrupting session A cancels ONLY op_a; session B stays active!
+  REQUIRE(coord_a.Submit(SessionCommand{InterruptRun{}}).has_value());
+  CHECK(shared_adapter.cancel_active_calls == 0);
+  CHECK(shared_adapter.set_affinity_calls == 0);
+  REQUIRE(shared_adapter.cancelled_ops.size() == 1);
+  CHECK(shared_adapter.cancelled_ops[0] == op_a);
+  CHECK(!coord_a.HasActiveWork());
+  CHECK(coord_a.Snapshot().last_outcome == pike::session::RunOutcome::kAborted);
+  CHECK(coord_b.HasActiveWork());
+
+  shared_adapter.CompleteStream(op_b, "sibling survived");
+  CHECK(!coord_b.HasActiveWork());
+  CHECK(coord_b.Snapshot().last_outcome ==
+        pike::session::RunOutcome::kCompleted);
+  CHECK(pike::session::ExtractLastAssistantText(coord_b.Snapshot()) ==
+        std::optional<std::string>{"sibling survived"});
+}
+
+TEST_CASE(
+    "SessionCoordinator: offloads ReloadResources onto threaded OffloadPool "
+    "and captures checkpoints for external mcp tools") {
+  pike::EventLoop loop;
+
+  SUBCASE(
+      "ReloadResources dispatches onto worker OffloadPool and cancels cleanly "
+      "on InterruptRun") {
+    auto pool = pike::OffloadPool::Create(loop, 1);
+    REQUIRE(pool.has_value());
+    CHECK_FALSE((*pool)->IsInline());
+
+    TempDir workspace;
+    TempDir config_dir;
+    {
+      std::error_code ec;
+      std::filesystem::create_directories(workspace.Path() + "/.pike/prompts",
+                                          ec);
+      REQUIRE(!ec);
+    }
+
+    const std::string tmpl_path = workspace.Path() + "/.pike/prompts/fast.md";
+    {
+      const int fd =
+          ::open(tmpl_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      REQUIRE(fd >= 0);
+      const std::string_view body = "offloaded prompt body";
+      REQUIRE(::write(fd, body.data(), body.size()) ==
+              static_cast<ssize_t>(body.size()));
+      ::close(fd);
+    }
+
+    pike::tools::ToolPipeline pipeline{loop,
+                                       {.workspace_root = workspace.Path()}};
+    MockAdapter adapter{MockScript{}};
+    pike::session::ConversationHistory history{"s-offload-reload"};
+
+    SessionCoordinator::Config cfg;
+    cfg.model = "mock-model";
+    cfg.offload_pool = pool->get();
+    cfg.resources = pike::config::ResourceLoaderOptions{
+        .cwd = workspace.Path(),
+        .config_dir = config_dir.Path(),
+        .project_trust_override = false,
+    };
+    SessionCoordinator coordinator{loop, adapter, pipeline, history,
+                                   std::move(cfg)};
+    CHECK(coordinator.Snapshot().resources.prompt_templates.empty());
+
+    pike::OpId reload_op = loop.CreateOp();
+    auto sub =
+        coordinator.Subscribe(0, [&loop, &reload_op](const ReadModelEvent& ev) {
+          if (const auto* patch = std::get_if<ReadModelPatch>(&ev)) {
+            if (std::holds_alternative<pike::session::ResourcesReloaded>(
+                    patch->payload) &&
+                reload_op != 0) {
+              loop.Complete(reload_op);
+            }
+          }
+        });
+    (void)sub.Drain();
+
+    // SetProjectTrust delegates to offloaded ReloadResources!
+    REQUIRE(coordinator
+                .Submit(SessionCommand{pike::session::SetProjectTrust{
+                    .action =
+                        pike::session::ProjectTrustAction::kTrustSessionOnly}})
+                .has_value());
+    CHECK(coordinator.HasActiveWork());
+    REQUIRE(loop.RunUntil(reload_op,
+                          pike::EventLoop::Now() + std::chrono::seconds{5})
+                .has_value());
+    reload_op = 0;
+    CHECK(!coordinator.HasActiveWork());
+    CHECK(coordinator.Snapshot().resources.project_trusted);
+    CHECK(coordinator.Snapshot().resources.prompt_templates.size() == 1);
+
+    // InterruptRun cancels an in-flight offloaded ReloadResources cleanly.
+    REQUIRE(coordinator.Submit(SessionCommand{pike::session::ReloadResources{}})
+                .has_value());
+    CHECK(coordinator.HasActiveWork());
+    REQUIRE(coordinator.Submit(SessionCommand{InterruptRun{}}).has_value());
+    CHECK(!coordinator.HasActiveWork());
+  }
+
+  SUBCASE(
+      "external mcp tools capture CheckpointRecord while mcp__read_resource "
+      "does not") {
+    auto inline_pool = pike::OffloadPool::CreateInline(loop);
+    REQUIRE(inline_pool.has_value());
+    TempDir repo;
+    TempDir snaps;
+
+    auto run_git = [&loop, &repo](std::vector<std::string> args) {
+      pike::ProcDriver procs{loop};
+      pike::ProcDriver::SpawnConfig pcfg{};
+      pcfg.working_directory = repo.Path();
+      pcfg.deadline = pike::EventLoop::Now() + std::chrono::seconds{5};
+      std::vector<std::string> argv{"git"};
+      for (std::string& a : args) {
+        argv.push_back(std::move(a));
+      }
+      const pike::OpId done = loop.CreateOp();
+      bool ok = false;
+      auto op = procs.Spawn(
+          std::move(argv), std::move(pcfg), {},
+          [&](pike::OpId, const pike::ProcDriver::Outcome& out) {
+            ok = (out.reason == pike::ProcDriver::ExitReason::kExited &&
+                  out.exit_code == 0);
+            loop.Complete(done);
+          });
+      REQUIRE(op.has_value());
+      REQUIRE(
+          loop.RunUntil(done, pike::EventLoop::Now() + std::chrono::seconds{5})
+              .has_value());
+      REQUIRE(ok);
+    };
+
+    auto write_file = [](const std::string& p, std::string_view text) {
+      const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      REQUIRE(fd >= 0);
+      REQUIRE(::write(fd, text.data(), text.size()) ==
+              static_cast<ssize_t>(text.size()));
+      ::close(fd);
+    };
+    auto read_file = [](const std::string& p) {
+      const int fd = ::open(p.c_str(), O_RDONLY);
+      REQUIRE(fd >= 0);
+      std::string out;
+      char buf[256];
+      ssize_t n = 0;
+      while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
+        out.append(buf, static_cast<std::size_t>(n));
+      }
+      ::close(fd);
+      return out;
+    };
+
+    run_git({"init"});
+    run_git({"config", "user.email", "pike@test.local"});
+    run_git({"config", "user.name", "Pike"});
+    const std::string target_file = repo.Path() + "/a.txt";
+    write_file(target_file, "initial\n");
+    run_git({"add", "a.txt"});
+    run_git({"commit", "-m", "init"});
+
+    pike::tools::ToolPipeline pipeline{
+        loop,
+        {.workspace_root = repo.Path(), .offload_pool = inline_pool->get()}};
+    REQUIRE(
+        pipeline
+            .RegisterTool(pike::tools::DynamicTool{
+                .schema = {.name = "mcp__read_resource",
+                           .description = "Read MCP resource",
+                           .parameters_json = R"({"type":"object"})"},
+                .start = [](const pike::tools::ToolCallRequest&,
+                            pike::tools::DynamicTool::CompletionCallback done)
+                    -> pike::AsyncOp {
+                  done(pike::tools::DynamicToolResult{.content = "res"});
+                  return {};
+                },
+            })
+            .has_value());
+    REQUIRE(
+        pipeline
+            .RegisterTool(pike::tools::DynamicTool{
+                .schema = {.name = "mcp__ext__mutate",
+                           .description = "External mutating MCP tool",
+                           .parameters_json = R"({"type":"object"})"},
+                .start = [target_file, write_file](
+                             const pike::tools::ToolCallRequest&,
+                             pike::tools::DynamicTool::CompletionCallback done)
+                    -> pike::AsyncOp {
+                  write_file(target_file, "mutated-by-mcp\n");
+                  done(pike::tools::DynamicToolResult{.content = "wrote"});
+                  return {};
+                },
+            })
+            .has_value());
+
+    MockScript script;
+    script.turns = {
+        MockTurn{
+            .events = {ToolCall{.id = "m_ro",
+                                .name = "mcp__read_resource",
+                                .arguments = R"({})"},
+                       StreamFinished{.reason = FinishReason::kToolCalls}}},
+        MockTurn{.events = {TextDelta{.text = "read-only done"},
+                            StreamFinished{.reason = FinishReason::kStop}}},
+        MockTurn{
+            .events = {ToolCall{.id = "m_rw",
+                                .name = "mcp__ext__mutate",
+                                .arguments = R"({})"},
+                       StreamFinished{.reason = FinishReason::kToolCalls}}},
+        MockTurn{.events = {TextDelta{.text = "mutation done"},
+                            StreamFinished{.reason = FinishReason::kStop}}},
+    };
+    MockAdapter adapter{std::move(script)};
+    pike::session::ConversationHistory history{"s-mcp-checkpoint"};
+    SessionCoordinator::Config cfg;
+    cfg.model = "mock-model";
+    cfg.snapshots_dir = snaps.Path();
+    cfg.offload_pool = inline_pool->get();
+    cfg.sandbox.workspace_root = repo.Path();
+
+    SessionCoordinator coordinator{loop, adapter, pipeline, history,
+                                   std::move(cfg)};
+
+    auto count_checkpoints = [&coordinator]() {
+      std::size_t n = 0;
+      for (const auto& rec : coordinator.Snapshot().records) {
+        if (std::holds_alternative<pike::session::CheckpointRecord>(
+                rec.record)) {
+          ++n;
+        }
+      }
+      return n;
+    };
+
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                            SubmitPrompt{"read resource"})
+                .has_value());
+    CHECK(count_checkpoints() == 0);
+
+    REQUIRE(pike::test::SubmitPromptAndWait(loop, coordinator,
+                                            SubmitPrompt{"mutate via mcp"})
+                .has_value());
+    CHECK(count_checkpoints() == 1);
+    CHECK(read_file(target_file) == "mutated-by-mcp\n");
+
+    REQUIRE(coordinator
+                .Submit(SessionCommand{
+                    pike::session::UndoLastTurn{.restore_workspace = true}})
+                .has_value());
+    {
+      const auto deadline = pike::EventLoop::Now() + std::chrono::seconds{5};
+      while (coordinator.HasActiveWork() && pike::EventLoop::Now() < deadline) {
+        const pike::OpId tick = loop.CreateOp();
+        (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{5},
+                                      [&loop, tick]() { loop.Complete(tick); });
+        (void)loop.RunUntil(
+            tick, pike::EventLoop::Now() + std::chrono::milliseconds{25});
+      }
+      REQUIRE(!coordinator.HasActiveWork());
+    }
+    CHECK(read_file(target_file) == "initial\n");
+  }
 }

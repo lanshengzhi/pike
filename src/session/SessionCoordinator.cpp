@@ -549,13 +549,28 @@ SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
 }
 
 void SessionCoordinator::Impl::FinishConstruction() {
-  if (config.sandbox.workspace_root.empty() && !broker.State().cwd.empty()) {
+  if (config.system_prompt.empty() && !config.system_prompt_sections.empty()) {
+    config.system_prompt =
+        pike::config::RenderSystemPromptSections(config.system_prompt_sections);
+  }
+  if (config.sandbox.workspace_root.empty() &&
+      config.sandbox.readable_paths.empty() && !broker.State().cwd.empty()) {
     config.sandbox.workspace_root = broker.State().cwd;
   }
   policy_gate.SetSandboxSpec(config.sandbox);
   AttachPipelineObservers();
   AttachBackgroundProcessObserver();
   SyncActiveToolsFromHistory();
+}
+
+void SessionCoordinator::Impl::Publish(ReadModelPatchPayload payload) {
+  const bool clears_pending_approval =
+      std::holds_alternative<PromptAdmitted>(payload) ||
+      std::holds_alternative<RunFinished>(payload);
+  broker.Publish(std::move(payload));
+  if (clears_pending_approval) {
+    RepublishPendingApprovalIfNeeded();
+  }
 }
 
 pike::tools::ToolBatchContext SessionCoordinator::Impl::BeginToolBatch() {
@@ -599,7 +614,6 @@ void SessionCoordinator::Impl::OnPromptRunFinished(
 void SessionCoordinator::Impl::AttachPipelineObservers() {
   gate = std::make_shared<ObserverGate>(ObserverGate{this});
   const std::shared_ptr<ObserverGate> gate_ref = gate;
-  adapter.SetSessionAffinity(broker.State().session_id);
   pipeline.SetExecutionObserver(
       [gate_ref](const pike::tools::ToolCallRequest& call,
                  pike::tools::ToolPipeline::ExecutionPhase phase) {
@@ -701,8 +715,13 @@ void SessionCoordinator::Impl::SyncActiveToolsFromHistory() {
     }
     if (const auto* delta =
             std::get_if<RuntimeContextDeltaRecord>(&entry->record)) {
+      for (const std::string& removed : delta->removed_tools) {
+        std::erase(to_activate, removed);
+      }
       for (const pike::ai::ToolSchema& schema : delta->added_tools) {
-        if (!schema.name.empty()) {
+        if (!schema.name.empty() &&
+            std::find(to_activate.begin(), to_activate.end(), schema.name) ==
+                to_activate.end()) {
           to_activate.push_back(schema.name);
         }
       }
@@ -711,17 +730,43 @@ void SessionCoordinator::Impl::SyncActiveToolsFromHistory() {
   pipeline.SyncPromotedTools(to_activate);
 }
 
-Result<std::string> SessionCoordinator::Impl::CommitRecord(
-    const ConversationRecord& record) {
+const std::vector<pike::config::SystemPromptSection>*
+SessionCoordinator::Impl::FindPromptSections(
+    std::string_view record_id) const noexcept {
+  if (record_id.empty()) {
+    return nullptr;
+  }
+  const auto it = prompt_sections_by_record_id.find(std::string{record_id});
+  if (it == prompt_sections_by_record_id.end()) {
+    return nullptr;
+  }
+  return &it->second;
+}
+
+void SessionCoordinator::Impl::RecordPromptSections(
+    std::string record_id,
+    std::vector<pike::config::SystemPromptSection> sections) {
+  if (record_id.empty() || sections.empty()) {
+    return;
+  }
+  prompt_sections_by_record_id.insert_or_assign(std::move(record_id),
+                                                std::move(sections));
+}
+
+Result<std::vector<std::string>> SessionCoordinator::Impl::CommitRecords(
+    std::span<const ConversationRecord> records) {
+  if (records.empty()) {
+    return std::vector<std::string>{};
+  }
   const std::size_t before_count = history.entries().size();
   const std::string before_file = broker.State().session_locator;
-  PIKE_ASSIGN_OR_RETURN(const std::string id, history.Append(record));
+  PIKE_ASSIGN_OR_RETURN(std::vector<std::string> ids,
+                        history.AppendBatch(records));
   const std::string after_file{history.session_locator()};
   if (after_file != before_file) {
     Publish(SessionSettingsChanged{.session_locator = after_file});
   }
-  // If a pending explicit session name was auto-flushed as an extra preceding
-  // SessionInfoRecord, publish every newly appended entry in order.
+  // Publish every newly appended entry in exact revision order.
   for (std::size_t idx = before_count; idx < history.entries().size(); ++idx) {
     const HistoryEntry& entry = history.entries()[idx];
     if (const auto* tool = std::get_if<ToolExecutionRecord>(&entry.record)) {
@@ -741,7 +786,15 @@ Result<std::string> SessionCoordinator::Impl::CommitRecord(
       });
     }
   }
-  return id;
+  return ids;
+}
+
+Result<std::string> SessionCoordinator::Impl::CommitRecord(
+    const ConversationRecord& record) {
+  PIKE_ASSIGN_OR_RETURN(
+      std::vector<std::string> ids,
+      CommitRecords(std::span<const ConversationRecord>{&record, 1}));
+  return ids.empty() ? std::string{} : std::move(ids.back());
 }
 
 void SessionCoordinator::Impl::PublishQueue(std::vector<QueuedPrompt> prompts) {
@@ -1053,12 +1106,12 @@ Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
   }
   CancelActiveWorkspaceRestore();
   CancelInFlightMcpWork();
+  CancelAllApprovals(/*include_local=*/false);
   if (broker.State().status != SessionStatus::kRunning) {
     return Ok();
   }
   Publish(InterruptRequested{});
   CancelActiveRun();
-  (void)adapter.CancelActive();
   (void)pipeline.CancelActive();
   return Ok();
 }
@@ -1253,6 +1306,7 @@ Result<void> SessionCoordinator::Impl::SubmitSetEntryLabel(
 }
 
 Result<void> SessionCoordinator::Impl::SubmitCloseSession() {
+  CancelAllApprovals(/*include_local=*/true);
   Publish(SessionClosed{});
   return Ok();
 }
@@ -1363,6 +1417,7 @@ SessionCoordinator::SessionCoordinator(std::unique_ptr<Impl> impl)
 SessionCoordinator::~SessionCoordinator() {
   *impl_->alive = false;
   impl_->ShutdownActiveRun();
+  impl_->CancelAllApprovals(/*include_local=*/true);
   if (impl_->active_compact_cancel) {
     auto cancel_fn = std::move(impl_->active_compact_cancel);
     impl_->active_compact_cancel = {};
@@ -1392,8 +1447,29 @@ std::optional<pike::Error> SessionCoordinator::LastRunError() const {
   return impl_->last_run_error;
 }
 
-ReadModelBase SessionCoordinator::Snapshot() const {
+const ReadModelBase& SessionCoordinator::Snapshot() const noexcept {
   return impl_->broker.State();
+}
+
+ApprovalPolicyMode SessionCoordinator::ApprovalMode() const noexcept {
+  return impl_->policy_gate.Mode();
+}
+
+std::string SessionCoordinator::EnqueueDelegatedApproval(
+    PendingApproval approval,
+    std::move_only_function<void(pike::Result<ApprovalDecision>)> on_decision) {
+  return impl_->EnqueueApprovalWait(std::move(approval),
+                                    /*record_local_policy_decision=*/false,
+                                    std::move(on_decision));
+}
+
+void SessionCoordinator::CancelDelegatedApproval(std::string_view approval_id) {
+  impl_->CancelApprovalWait(approval_id);
+}
+
+const SessionCoordinator::Config& SessionCoordinator::CurrentConfig()
+    const noexcept {
+  return impl_->config;
 }
 
 std::optional<pike::ai::ModelInfo> SessionCoordinator::CurrentModelInfo()

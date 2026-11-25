@@ -6,16 +6,21 @@
 #include "SqliteSessionStore.hpp"
 #include "pike/session/PolicyGate.hpp"
 #include "pike/session/SessionCoordinator.hpp"
+#include "pike/support/CancelToken.hpp"
 #include "pike/support/ProcDriver.hpp"
+#include "pike/support/Task.hpp"
 #include "pike/support/WorkspaceSnapshotter.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace pike::session {
@@ -54,12 +59,11 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   struct ObserverGate {
     Impl* owner;
   };
-  struct ActiveApprovalWait {
-    std::string approval_id{};
-    std::string risk_category{};
+  struct QueuedApprovalWait {
+    PendingApproval approval{};
+    bool record_local_policy_decision{true};
     std::move_only_function<void(pike::Result<ApprovalDecision>)> complete{};
   };
-  class ApprovalAwaiter;
   struct PromptRun;
 
   Impl(pike::EventLoop& loop_ref, pike::ai::ProviderAdapter& adapter_ref,
@@ -83,20 +87,30 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   bool IsInterruptRequested() const noexcept override {
     return broker.State().interrupt_requested;
   }
-  void Publish(ReadModelPatchPayload payload) override {
-    broker.Publish(std::move(payload));
-  }
+  void Publish(ReadModelPatchPayload payload) override;
   Result<std::string> CommitRecord(const ConversationRecord& record) override;
+  Result<std::vector<std::string>> CommitRecords(
+      std::span<const ConversationRecord> records) override;
+  const std::vector<pike::config::SystemPromptSection>* FindPromptSections(
+      std::string_view record_id) const noexcept override;
+  void RecordPromptSections(
+      std::string record_id,
+      std::vector<pike::config::SystemPromptSection> sections) override;
   std::vector<QueuedPrompt> TakeQueuedPrompts(PromptDelivery delivery) override;
   pike::tools::ToolBatchContext BeginToolBatch() override;
   std::vector<pike::ai::ToolSchema> TakePendingToolsAdded() override;
   std::vector<SubagentExecutionRecord> TakePendingSubagentRecords() override;
   PolicyVerdict EvaluateToolPolicy(
       const pike::tools::ToolCallRequest& call) const override;
-  pike::Task<pike::Result<ApprovalDecision>> AwaitToolApproval(
-      PendingApproval approval, pike::CancelToken token) override;
-  pike::Task<pike::Result<std::optional<std::string>>> CaptureWorkspaceTree(
-      pike::CancelToken token) override;
+  std::string EnqueueLocalApproval(
+      PendingApproval approval,
+      std::move_only_function<void(pike::Result<ApprovalDecision>)> on_decision)
+      override;
+  void CancelLocalApproval(std::string_view approval_id) override;
+  pike::ProcDriver& SnapshotProcs() noexcept override { return snapshot_procs; }
+  std::string ResolveSnapshotWorkspaceRoot() const override {
+    return ResolveWorkspaceRootForSnapshots();
+  }
   const std::optional<std::string>& BaselineWorkspaceTree()
       const noexcept override {
     return baseline_workspace_tree;
@@ -112,6 +126,13 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   void AttachPipelineObservers();
   void AttachBackgroundProcessObserver();
   void EnqueueBackgroundNotification(std::string message);
+  [[nodiscard]] std::string EnqueueApprovalWait(
+      PendingApproval approval, bool record_local_policy_decision,
+      std::move_only_function<void(pike::Result<ApprovalDecision>)>
+          on_decision);
+  void CancelApprovalWait(std::string_view approval_id);
+  void CancelAllApprovals(bool include_local);
+  void RepublishPendingApprovalIfNeeded();
   [[nodiscard]] std::string ResolveWorkspaceRootForSnapshots() const;
   [[nodiscard]] std::optional<std::string> ResolveTargetTreeShaForLineage(
       const std::vector<const HistoryEntry*>& target_lineage) const;
@@ -125,6 +146,8 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   void ApplySettingsToRuntime(const pike::config::Settings& merged);
   void RebuildSystemPromptSections();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot);
+  void FinishReloadWithSnapshot(pike::config::ResourceSnapshot next,
+                                std::shared_ptr<bool> cancelled);
   [[nodiscard]] std::string ExpandUserPrompt(std::string_view text);
 
   // Implemented in src/session/SessionLifecycleOps.cpp.
@@ -189,6 +212,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   PolicyGate policy_gate;
   std::unique_ptr<pike::config::ResourceLoader> resource_loader{};
   std::optional<pike::config::ResourceSnapshot> current_resources{};
+  std::optional<bool> session_trust_override{};
   std::uint64_t reload_generation{0};
   ReadModelBroker broker;
   std::shared_ptr<PromptRun> active_run{};
@@ -198,6 +222,8 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   std::move_only_function<void()> active_compact_cancel{};
   std::move_only_function<void()> active_branch_summary_cancel{};
   bool active_reload_in_flight{false};
+  pike::CancelSource active_reload_cancel_src{};
+  pike::AsyncOp active_reload_task_op{};
   std::move_only_function<void()> active_reload_cancel{};
   std::shared_ptr<bool> active_reload_cancelled{};
   bool active_mcp_in_flight{false};
@@ -205,11 +231,14 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   std::shared_ptr<bool> active_mcp_cancelled{};
   std::vector<pike::ai::ToolSchema> pending_tools_added{};
   std::vector<SubagentExecutionRecord> pending_subagent_records{};
-  std::optional<ActiveApprovalWait> active_approval{};
+  std::deque<QueuedApprovalWait> approval_queue{};
   std::uint64_t next_approval_seq{0};
   std::optional<std::string> baseline_workspace_tree{};
   bool active_workspace_restore_in_flight{false};
   pike::AsyncOp active_workspace_restore_op{};
+  std::unordered_map<std::string,
+                     std::vector<pike::config::SystemPromptSection>>
+      prompt_sections_by_record_id{};
   std::uint64_t next_queued_prompt_id{1};
   SessionCoordinator* this_owner{nullptr};
 };

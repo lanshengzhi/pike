@@ -8,6 +8,7 @@
 
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -64,6 +65,8 @@ class ConversationHistory {
 
   [[nodiscard]] Status EnsurePersistedRow();
   [[nodiscard]] Result<std::string> Append(ConversationRecord record);
+  [[nodiscard]] Result<std::vector<std::string>> AppendBatch(
+      std::span<const ConversationRecord> records);
   [[nodiscard]] Status MoveCursor(std::string_view record_id);
   void ResetCursor() noexcept;
   [[nodiscard]] Status Fork(std::string_view record_id);

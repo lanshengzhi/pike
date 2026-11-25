@@ -185,9 +185,10 @@ Result<ConversationHistory> OpenSessionHistory(
 void SessionCoordinator::Impl::PublishSessionReplaced(
     std::string reason, std::string forked_editor_text) {
   CancelActiveWorkspaceRestore();
+  CancelAllApprovals(/*include_local=*/true);
   policy_gate.ResetSessionApprovals();
   baseline_workspace_tree.reset();
-  adapter.SetSessionAffinity(history.session_id());
+  prompt_sections_by_record_id.clear();
   const SessionContextSettings ctx = history.ContextSettings();
   const std::string effective_provider =
       !ctx.provider.empty() ? ctx.provider : config.provider;

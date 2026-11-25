@@ -25,6 +25,7 @@
 namespace pike {
 
 class EventLoop;
+class OffloadPool;
 
 }  // namespace pike
 
@@ -276,6 +277,9 @@ class SessionCoordinator {
     std::string snapshots_dir{};
     // Sandbox & workspace boundary spec used by PolicyGate.
     pike::LinuxSandboxSpec sandbox{};
+    // Optional worker pool used for pure-value background filesystem work
+    // (WorkspaceSnapshotter and `/reload` / `/trust` resource scanning).
+    pike::OffloadPool* offload_pool{nullptr};
   };
 
   // `history` is mutated in place and must outlive the coordinator. The
@@ -315,7 +319,10 @@ class SessionCoordinator {
   [[nodiscard]] std::optional<pike::Error> LastRunError() const;
 
   // Current complete Base snapshot (the same value a new observer receives).
-  [[nodiscard]] ReadModelBase Snapshot() const;
+  [[nodiscard]] const ReadModelBase& Snapshot() const noexcept;
+
+  // Current PolicyGate approval mode governing kAsk verdicts on this session.
+  [[nodiscard]] ApprovalPolicyMode ApprovalMode() const noexcept;
 
   // Metadata for the active model when the adapter is a routing runtime.
   // CompactionConfig::context_window_tokens is refreshed whenever SwitchModel
@@ -347,6 +354,13 @@ class SessionCoordinator {
                       pike::tools::ToolPipeline& pipeline,
                       SqliteSessionStore& shared_store, Config config,
                       SessionOpenSpec spec);
+
+  [[nodiscard]] std::string EnqueueDelegatedApproval(
+      PendingApproval approval,
+      std::move_only_function<void(pike::Result<ApprovalDecision>)>
+          on_decision);
+  void CancelDelegatedApproval(std::string_view approval_id);
+  [[nodiscard]] const Config& CurrentConfig() const noexcept;
 
   struct Impl;
   explicit SessionCoordinator(std::unique_ptr<Impl> impl);
