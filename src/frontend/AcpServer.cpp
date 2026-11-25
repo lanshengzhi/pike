@@ -486,16 +486,6 @@ struct AcpServer::Impl {
         }
       }
     }
-    if (!st.has_value()) {
-      const auto it = std::find_if(
-          sess.pending_prompts.rbegin(), sess.pending_prompts.rend(),
-          [&rpc_id](const PendingAcpPrompt& p) {
-            return p.queued_id == 0 && p.rpc_id == rpc_id;
-          });
-      if (it != sess.pending_prompts.rend()) {
-        sess.pending_prompts.erase(std::next(it).base());
-      }
-    }
     return st;
   }
 
