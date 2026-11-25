@@ -22,6 +22,149 @@ class [[nodiscard]] Task;
 
 namespace detail {
 
+struct DetachedTaskExecutionState {
+  EventLoop& loop;
+  OpId op{0};
+  std::weak_ptr<DetachedTaskExecutionState> self_weak{};
+  std::coroutine_handle<> handle{};
+  std::move_only_function<void()> deliver{};
+  OpId defer_destroy_timer{0};
+  bool in_initial_launch{false};
+  bool in_coro{false};
+  bool done{false};
+  bool op_completed{false};
+  bool cancel_requested{false};
+
+  explicit DetachedTaskExecutionState(EventLoop& loop_ref, OpId op_id) noexcept
+      : loop(loop_ref), op(op_id) {}
+
+  void CompleteOpOnce() noexcept {
+    if (!op_completed && op != 0) {
+      op_completed = true;
+      loop.Complete(op);
+    }
+  }
+
+  void OnSuspendPoint() {
+    in_coro = false;
+    if (cancel_requested && !done && !in_initial_launch &&
+        defer_destroy_timer == 0) {
+      if (auto self = self_weak.lock()) {
+        defer_destroy_timer = loop.ScheduleTimerAfter(
+            EventLoop::Milliseconds{0}, [st = std::move(self)]() {
+              st->defer_destroy_timer = 0;
+              if (!st->done && !st->in_coro) {
+                st->done = true;
+                st->deliver = {};
+                auto h = std::exchange(st->handle, {});
+                if (h) {
+                  h.destroy();
+                }
+                st->CompleteOpOnce();
+              }
+            });
+      }
+    }
+  }
+};
+
+template <typename>
+struct IsPikeTask : std::false_type {};
+
+template <typename U>
+struct IsPikeTask<Task<U>> : std::true_type {};
+
+template <typename AwaiterStorage>
+struct TrackedLeafAwaiter {
+  AwaiterStorage inner;
+  DetachedTaskExecutionState* exec_state{nullptr};
+
+  [[nodiscard]] auto await_ready() -> decltype(inner.await_ready()) {
+    return inner.await_ready();
+  }
+
+  auto await_suspend(std::coroutine_handle<> awaiting)
+      -> decltype(inner.await_suspend(awaiting)) {
+    std::shared_ptr<DetachedTaskExecutionState> st =
+        exec_state != nullptr ? exec_state->self_weak.lock() : nullptr;
+    using SuspendResult = decltype(inner.await_suspend(awaiting));
+    if constexpr (std::is_void_v<SuspendResult>) {
+      inner.await_suspend(awaiting);
+      if (st) {
+        st->OnSuspendPoint();
+      }
+    } else if constexpr (std::is_same_v<SuspendResult, bool>) {
+      const bool suspended = inner.await_suspend(awaiting);
+      if (st) {
+        if (suspended) {
+          st->OnSuspendPoint();
+        } else {
+          st->in_coro = true;
+        }
+      }
+      return suspended;
+    } else {
+      std::coroutine_handle<> next = inner.await_suspend(awaiting);
+      if (st && next == std::noop_coroutine()) {
+        st->OnSuspendPoint();
+      }
+      return next;
+    }
+  }
+
+  auto await_resume() -> decltype(inner.await_resume()) {
+    if (exec_state != nullptr) {
+      exec_state->in_coro = true;
+    }
+    return inner.await_resume();
+  }
+};
+
+template <typename WhenAllStorage>
+struct TrackedWhenAllAwaiter {
+  WhenAllStorage inner;
+
+  [[nodiscard]] bool await_ready() const noexcept {
+    return inner.await_ready();
+  }
+
+  bool await_suspend(std::coroutine_handle<> awaiting) noexcept {
+    return inner.await_suspend(awaiting);
+  }
+
+  auto await_resume() -> decltype(inner.await_resume()) {
+    if (inner.ExecState() != nullptr) {
+      inner.ExecState()->in_coro = true;
+    }
+    return inner.await_resume();
+  }
+};
+
+template <typename Expr>
+decltype(auto) TransformTaskAwaitable(DetachedTaskExecutionState* exec_state,
+                                      Expr&& expr) {
+  using Decayed = std::remove_cvref_t<Expr>;
+  if constexpr (IsPikeTask<Decayed>::value) {
+    expr.SetExecState(exec_state);
+    return std::forward<Expr>(expr).operator co_await();
+  } else if constexpr (requires(Expr& e, DetachedTaskExecutionState* s) {
+                         e.SetExecState(s);
+                         e.ExecState();
+                       }) {
+    expr.SetExecState(exec_state);
+    return TrackedWhenAllAwaiter<Expr&&>{std::forward<Expr>(expr)};
+  } else if constexpr (requires {
+                         std::forward<Expr>(expr).operator co_await();
+                       }) {
+    using ObtainedAwaiter =
+        decltype(std::forward<Expr>(expr).operator co_await());
+    return TrackedLeafAwaiter<ObtainedAwaiter>{
+        std::forward<Expr>(expr).operator co_await(), exec_state};
+  } else {
+    return TrackedLeafAwaiter<Expr&&>{std::forward<Expr>(expr), exec_state};
+  }
+}
+
 template <typename Promise>
 struct TaskFinalAwaiter {
   [[nodiscard]] bool await_ready() const noexcept { return false; }
@@ -48,6 +191,7 @@ class [[nodiscard]] Task {
  public:
   struct promise_type {  // NOLINT(readability-identifier-naming)
     std::coroutine_handle<> continuation{std::noop_coroutine()};
+    detail::DetachedTaskExecutionState* exec_state{nullptr};
     std::optional<T> result{};
 
     Task get_return_object() noexcept {
@@ -61,6 +205,12 @@ class [[nodiscard]] Task {
     [[nodiscard]] detail::TaskFinalAwaiter<promise_type> final_suspend()
         const noexcept {
       return {};
+    }
+
+    template <typename Expr>
+    decltype(auto) await_transform(Expr&& expr) {
+      return detail::TransformTaskAwaitable(exec_state,
+                                            std::forward<Expr>(expr));
     }
 
     template <typename U>
@@ -129,6 +279,12 @@ class [[nodiscard]] Task {
   Awaiter operator co_await() && noexcept { return Awaiter{handle_}; }
   Awaiter operator co_await() & noexcept { return Awaiter{handle_}; }
 
+  void SetExecState(detail::DetachedTaskExecutionState* state) noexcept {
+    if (handle_) {
+      handle_.promise().exec_state = state;
+    }
+  }
+
  private:
   handle_type handle_{nullptr};
 };
@@ -138,6 +294,7 @@ class [[nodiscard]] Task<void> {
  public:
   struct promise_type {  // NOLINT(readability-identifier-naming)
     std::coroutine_handle<> continuation{std::noop_coroutine()};
+    detail::DetachedTaskExecutionState* exec_state{nullptr};
 
     Task<void> get_return_object() noexcept {
       return Task<void>{
@@ -151,6 +308,12 @@ class [[nodiscard]] Task<void> {
     [[nodiscard]] detail::TaskFinalAwaiter<promise_type> final_suspend()
         const noexcept {
       return {};
+    }
+
+    template <typename Expr>
+    decltype(auto) await_transform(Expr&& expr) {
+      return detail::TransformTaskAwaitable(exec_state,
+                                            std::forward<Expr>(expr));
     }
 
     void return_void() const noexcept {}
@@ -209,6 +372,12 @@ class [[nodiscard]] Task<void> {
 
   Awaiter operator co_await() && noexcept { return Awaiter{handle_}; }
   Awaiter operator co_await() & noexcept { return Awaiter{handle_}; }
+
+  void SetExecState(detail::DetachedTaskExecutionState* state) noexcept {
+    if (handle_) {
+      handle_.promise().exec_state = state;
+    }
+  }
 
  private:
   handle_type handle_{nullptr};
@@ -297,6 +466,7 @@ class WhenAllBranch {
  public:
   struct promise_type {  // NOLINT(readability-identifier-naming)
     WhenAllCounter* counter{nullptr};
+    DetachedTaskExecutionState* exec_state{nullptr};
 
     WhenAllBranch get_return_object() noexcept {
       return WhenAllBranch{
@@ -323,6 +493,13 @@ class WhenAllBranch {
     };
 
     [[nodiscard]] FinalAwaiter final_suspend() const noexcept { return {}; }
+
+    template <typename U>
+    typename Task<U>::Awaiter await_transform(Task<U>&& task) noexcept {
+      task.SetExecState(exec_state);
+      return std::move(task).operator co_await();
+    }
+
     void return_void() const noexcept {}
     void unhandled_exception() noexcept { __builtin_trap(); }
   };
@@ -355,8 +532,13 @@ class WhenAllBranch {
     return *this;
   }
 
-  void Start(WhenAllCounter& counter) noexcept {
+  void Start(WhenAllCounter& counter,
+             DetachedTaskExecutionState* exec_state) noexcept {
+    if (exec_state != nullptr) {
+      exec_state->in_coro = true;
+    }
     handle_.promise().counter = &counter;
+    handle_.promise().exec_state = exec_state;
     handle_.resume();
   }
 
@@ -384,13 +566,31 @@ class WhenAllTupleAwaiter {
       : branches_(MakeBranches(std::index_sequence_for<Ts...>{},
                                std::move(tasks)...)) {}
 
+  void SetExecState(DetachedTaskExecutionState* state) noexcept {
+    exec_state_ = state;
+  }
+
+  [[nodiscard]] DetachedTaskExecutionState* ExecState() const noexcept {
+    return exec_state_;
+  }
+
   [[nodiscard]] bool await_ready() const noexcept { return sizeof...(Ts) == 0; }
 
   bool await_suspend(std::coroutine_handle<> awaiting) noexcept {
+    std::shared_ptr<DetachedTaskExecutionState> st =
+        exec_state_ != nullptr ? exec_state_->self_weak.lock() : nullptr;
     counter_.continuation = awaiting;
     counter_.remaining = sizeof...(Ts) + 1;
     StartAll(std::index_sequence_for<Ts...>{});
-    return --counter_.remaining != 0;
+    const bool suspended = (--counter_.remaining != 0);
+    if (st) {
+      if (suspended) {
+        st->OnSuspendPoint();
+      } else {
+        st->in_coro = true;
+      }
+    }
+    return suspended;
   }
 
   ResultTuple await_resume() {
@@ -406,7 +606,7 @@ class WhenAllTupleAwaiter {
 
   template <std::size_t... Is>
   void StartAll(std::index_sequence<Is...>) noexcept {
-    (branches_[Is].Start(counter_), ...);
+    (branches_[Is].Start(counter_, exec_state_), ...);
   }
 
   template <std::size_t... Is>
@@ -414,6 +614,7 @@ class WhenAllTupleAwaiter {
     return ResultTuple{std::move(*std::get<Is>(slots_))...};
   }
 
+  DetachedTaskExecutionState* exec_state_{nullptr};
   WhenAllCounter counter_{};
   std::tuple<std::optional<NonVoidTaskResult<Ts>>...> slots_{};
   std::array<WhenAllBranch, sizeof...(Ts)> branches_{};
@@ -430,15 +631,33 @@ class WhenAllVectorAwaiter {
     }
   }
 
+  void SetExecState(DetachedTaskExecutionState* state) noexcept {
+    exec_state_ = state;
+  }
+
+  [[nodiscard]] DetachedTaskExecutionState* ExecState() const noexcept {
+    return exec_state_;
+  }
+
   [[nodiscard]] bool await_ready() const noexcept { return branches_.empty(); }
 
   bool await_suspend(std::coroutine_handle<> awaiting) noexcept {
+    std::shared_ptr<DetachedTaskExecutionState> st =
+        exec_state_ != nullptr ? exec_state_->self_weak.lock() : nullptr;
     counter_.continuation = awaiting;
     counter_.remaining = branches_.size() + 1;
     for (WhenAllBranch& branch : branches_) {
-      branch.Start(counter_);
+      branch.Start(counter_, exec_state_);
     }
-    return --counter_.remaining != 0;
+    const bool suspended = (--counter_.remaining != 0);
+    if (st) {
+      if (suspended) {
+        st->OnSuspendPoint();
+      } else {
+        st->in_coro = true;
+      }
+    }
+    return suspended;
   }
 
   std::vector<NonVoidTaskResult<T>> await_resume() {
@@ -453,24 +672,14 @@ class WhenAllVectorAwaiter {
   }
 
  private:
+  DetachedTaskExecutionState* exec_state_{nullptr};
   WhenAllCounter counter_{};
   std::vector<std::optional<NonVoidTaskResult<T>>> slots_{};
   std::vector<WhenAllBranch> branches_{};
 };
 
 struct DetachedTaskDriver {
-  struct State {
-    EventLoop& loop;
-    OpId op{0};
-    std::coroutine_handle<> handle{};
-    std::move_only_function<void()> deliver{};
-    bool running{false};
-    bool done{false};
-    bool cancel_after_run{false};
-
-    explicit State(EventLoop& loop_ref, OpId op_id) noexcept
-        : loop(loop_ref), op(op_id) {}
-  };
+  using State = DetachedTaskExecutionState;
 
   struct promise_type {  // NOLINT(readability-identifier-naming)
     std::shared_ptr<State> state{};
@@ -490,14 +699,23 @@ struct DetachedTaskDriver {
       std::coroutine_handle<> await_suspend(
           std::coroutine_handle<promise_type> h) noexcept {
         std::shared_ptr<State> st = std::move(h.promise().state);
+        if (st) {
+          st->in_coro = false;
+          if (st->defer_destroy_timer != 0) {
+            (void)st->loop.CancelTimer(st->defer_destroy_timer);
+            st->defer_destroy_timer = 0;
+          }
+          st->handle = {};
+        }
         h.destroy();
         if (st && !st->done) {
           st->done = true;
-          st->handle = {};
-          if (auto fn = std::move(st->deliver)) {
-            fn();
+          if (!st->cancel_requested) {
+            if (auto fn = std::move(st->deliver)) {
+              fn();
+            }
           }
-          st->loop.Complete(st->op);
+          st->CompleteOpOnce();
         }
         return std::noop_coroutine();
       }
@@ -506,6 +724,13 @@ struct DetachedTaskDriver {
     };
 
     [[nodiscard]] FinalAwaiter final_suspend() const noexcept { return {}; }
+
+    template <typename U>
+    typename Task<U>::Awaiter await_transform(Task<U>&& task) noexcept {
+      task.SetExecState(state.get());
+      return std::move(task).operator co_await();
+    }
+
     void return_void() const noexcept {}
     void unhandled_exception() noexcept { __builtin_trap(); }
   };
@@ -519,8 +744,12 @@ DetachedTaskDriver MakeDetachedTaskDriver(
     std::move_only_function<void(T)> on_complete) {
   if (on_complete) {
     T value = co_await std::move(task);
-    state->deliver = [cb = std::move(on_complete),
-                      val = std::move(value)]() mutable { cb(std::move(val)); };
+    if (!state->cancel_requested) {
+      state->deliver = [cb = std::move(on_complete),
+                        val = std::move(value)]() mutable {
+        cb(std::move(val));
+      };
+    }
   } else {
     (void)co_await std::move(task);
   }
@@ -530,28 +759,38 @@ inline DetachedTaskDriver MakeDetachedVoidTaskDriver(
     Task<void> task, std::shared_ptr<DetachedTaskDriver::State> state,
     std::move_only_function<void()> on_complete) {
   co_await std::move(task);
-  state->deliver = std::move(on_complete);
+  if (!state->cancel_requested) {
+    state->deliver = std::move(on_complete);
+  }
 }
 
 inline AsyncOp LaunchDetachedDriver(
     DetachedTaskDriver driver,
     std::shared_ptr<DetachedTaskDriver::State> state) {
+  state->self_weak = state;
   driver.handle.promise().state = state;
   state->handle = driver.handle;
-  state->running = true;
+  state->in_initial_launch = true;
+  state->in_coro = true;
   driver.handle.resume();
-  state->running = false;
+  state->in_initial_launch = false;
+  state->in_coro = false;
 
   if (state->done) {
     return AsyncOp{.op = state->op};
   }
-  if (state->cancel_after_run) {
+  if (state->cancel_requested) {
+    if (state->defer_destroy_timer != 0) {
+      (void)state->loop.CancelTimer(state->defer_destroy_timer);
+      state->defer_destroy_timer = 0;
+    }
     state->done = true;
+    state->deliver = {};
     auto h = std::exchange(state->handle, {});
     if (h) {
       h.destroy();
     }
-    state->loop.Complete(state->op);
+    state->CompleteOpOnce();
     return AsyncOp{.op = state->op};
   }
 
@@ -563,17 +802,26 @@ inline AsyncOp LaunchDetachedDriver(
             if (st->done) {
               return;
             }
-            if (st->running) {
-              st->cancel_after_run = true;
+            st->cancel_requested = true;
+            st->deliver = {};
+            if (st->in_coro) {
+              // Coroutine frame is actively executing on the C++ call stack:
+              // never call h.destroy() inline. FinalAwaiter (on co_return) or
+              // OnSuspendPoint / LaunchDetachedDriver (on re-suspension) will
+              // destroy the frame once execution leaves the coroutine stack.
+              st->CompleteOpOnce();
               return;
             }
+            if (st->defer_destroy_timer != 0) {
+              (void)st->loop.CancelTimer(st->defer_destroy_timer);
+              st->defer_destroy_timer = 0;
+            }
             st->done = true;
-            st->deliver = {};
             auto h = std::exchange(st->handle, {});
             if (h) {
               h.destroy();
             }
-            st->loop.Complete(st->op);
+            st->CompleteOpOnce();
           },
   };
 }

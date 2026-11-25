@@ -16,7 +16,9 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <fstream>
 #include <system_error>
 
 #ifndef __NR_landlock_create_ruleset
@@ -34,6 +36,12 @@
 #endif
 #ifndef LANDLOCK_ACCESS_FS_TRUNCATE
 #define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
+#endif
+#ifndef LANDLOCK_ACCESS_NET_BIND_TCP
+#define LANDLOCK_ACCESS_NET_BIND_TCP (1ULL << 0)
+#endif
+#ifndef LANDLOCK_ACCESS_NET_CONNECT_TCP
+#define LANDLOCK_ACCESS_NET_CONNECT_TCP (1ULL << 1)
 #endif
 
 #if defined(__SANITIZE_ADDRESS__)
@@ -53,6 +61,11 @@ namespace {
 
 struct LandlockRulesetAttrV1 {
   std::uint64_t handled_access_fs{0};
+};
+
+struct LandlockRulesetAttrV4 {
+  std::uint64_t handled_access_fs{0};
+  std::uint64_t handled_access_net{0};
 };
 
 int ProbeLandlockAbiVersion() noexcept {
@@ -209,7 +222,7 @@ int ApplyLandlockPreExec(const LinuxSandboxSpec& spec) noexcept {
   if (abi <= 0) {
     return 0;  // Kernel does not support Landlock; degrade gracefully.
   }
-  abi = std::min(abi, 3);
+  abi = std::min(abi, 4);
 
   std::uint64_t read_access = LANDLOCK_ACCESS_FS_EXECUTE |
                               LANDLOCK_ACCESS_FS_READ_FILE |
@@ -235,9 +248,23 @@ int ApplyLandlockPreExec(const LinuxSandboxSpec& spec) noexcept {
     file_access_mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
   }
 
-  LandlockRulesetAttrV1 attr{.handled_access_fs = write_access};
-  const int ruleset_fd = static_cast<int>(
-      ::syscall(__NR_landlock_create_ruleset, &attr, sizeof(attr), 0));
+  int ruleset_fd = -1;
+  if (abi >= 4) {
+    LandlockRulesetAttrV4 attr_v4{.handled_access_fs = write_access};
+    if (!spec.allow_network) {
+      // Empty TCP ruleset blocks all IPv4/IPv6 TCP bind() and connect() calls
+      // even on systems (e.g. Ubuntu 24.04+) where AppArmor blocks unprivileged
+      // user/network namespaces.
+      attr_v4.handled_access_net =
+          LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
+    }
+    ruleset_fd = static_cast<int>(
+        ::syscall(__NR_landlock_create_ruleset, &attr_v4, sizeof(attr_v4), 0));
+  } else {
+    LandlockRulesetAttrV1 attr_v1{.handled_access_fs = write_access};
+    ruleset_fd = static_cast<int>(
+        ::syscall(__NR_landlock_create_ruleset, &attr_v1, sizeof(attr_v1), 0));
+  }
   if (ruleset_fd < 0) {
     if (errno == ENOSYS || errno == EOPNOTSUPP) {
       return 0;
@@ -283,6 +310,55 @@ int ApplyLandlockPreExec(const LinuxSandboxSpec& spec) noexcept {
 
 namespace fs = std::filesystem;
 
+std::string TrimAsciiWhitespace(std::string_view sv) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                         sv.front() == '\r' || sv.front() == '\n')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                         sv.back() == '\r' || sv.back() == '\n')) {
+    sv.remove_suffix(1);
+  }
+  return std::string{sv};
+}
+
+// Replaces Unicode space characters (\u00A0, \u2000..\u200A, \u202F, \u205F,
+// \u3000) with ASCII ' ' so copy-pasted or OS-generated filenames normalize
+// deterministically.
+std::string NormalizeUnicodeSpaces(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (std::size_t i = 0; i < raw.size();) {
+    const auto b0 = static_cast<unsigned char>(raw[i]);
+    if (b0 == 0xC2 && i + 1 < raw.size() &&
+        static_cast<unsigned char>(raw[i + 1]) == 0xA0) {
+      out.push_back(' ');
+      i += 2;
+      continue;
+    }
+    if (b0 == 0xE2 && i + 2 < raw.size()) {
+      const auto b1 = static_cast<unsigned char>(raw[i + 1]);
+      const auto b2 = static_cast<unsigned char>(raw[i + 2]);
+      if ((b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xAF)) ||
+          (b1 == 0x81 && b2 == 0x9F)) {
+        out.push_back(' ');
+        i += 3;
+        continue;
+      }
+    }
+    if (b0 == 0xE3 && i + 2 < raw.size() &&
+        static_cast<unsigned char>(raw[i + 1]) == 0x80 &&
+        static_cast<unsigned char>(raw[i + 2]) == 0x80) {
+      out.push_back(' ');
+      i += 3;
+      continue;
+    }
+    out.push_back(raw[i]);
+    ++i;
+  }
+  return out;
+}
+
 fs::path ExpandHomePrefix(std::string_view raw, const char* home_env) {
   if (home_env != nullptr && home_env[0] != '\0') {
     if (raw == "~") {
@@ -319,12 +395,167 @@ bool IsSameOrSubpath(const fs::path& candidate, const fs::path& root) {
          cand_str[root_str.size()] == '/';
 }
 
+// Walks `abs_path` component-by-component and expands both existing and
+// dangling symlinks (unlike std::filesystem::weakly_canonical, which stops
+// expanding at dangling leaf symlinks because stat() returns ENOENT).
+Result<fs::path> CanonicalizeWithSymlinks(const fs::path& abs_path) {
+  constexpr int kMaxSymlinkHops = 40;
+  std::deque<fs::path> queue;
+  for (const fs::path& part : abs_path) {
+    if (part.empty() || part == "/" || part == ".") {
+      continue;
+    }
+    queue.push_back(part);
+  }
+
+  fs::path resolved{"/"};
+  int symlink_hops = 0;
+  std::error_code ec;
+
+  while (!queue.empty()) {
+    const fs::path comp = std::move(queue.front());
+    queue.pop_front();
+
+    if (comp.empty() || comp == ".") {
+      continue;
+    }
+    if (comp == "..") {
+      resolved = resolved.parent_path();
+      if (resolved.empty()) {
+        resolved = fs::path{"/"};
+      }
+      continue;
+    }
+
+    const fs::path next = resolved / comp;
+    const fs::file_status st = fs::symlink_status(next, ec);
+    if (!ec && st.type() == fs::file_type::symlink) {
+      if (++symlink_hops > kMaxSymlinkHops) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "Too many levels of symbolic links while resolving '" +
+                        abs_path.generic_string() + "'");
+      }
+      const fs::path target = fs::read_symlink(next, ec);
+      if (!ec && !target.empty()) {
+        std::vector<fs::path> target_parts;
+        for (const fs::path& tp : target) {
+          if (tp.empty() || tp == "/" || tp == ".") {
+            continue;
+          }
+          target_parts.push_back(tp);
+        }
+        if (target.is_absolute()) {
+          resolved = fs::path{"/"};
+        }
+        for (auto it = target_parts.rbegin(); it != target_parts.rend(); ++it) {
+          queue.push_front(*it);
+        }
+        continue;
+      }
+    }
+    resolved = next;
+  }
+
+  return NormalizeLexical(resolved);
+}
+
+fs::path ResolveBaseDir(std::string_view workspace_root, const char* home_env) {
+  std::error_code ec;
+  fs::path cwd = fs::current_path(ec);
+  if (ec || cwd.empty()) {
+    cwd = fs::path{"/"};
+  }
+  if (workspace_root.empty()) {
+    return NormalizeLexical(cwd);
+  }
+  std::string cleaned =
+      TrimAsciiWhitespace(NormalizeUnicodeSpaces(workspace_root));
+  if (cleaned.starts_with('@')) {
+    cleaned.erase(0, 1);
+    cleaned = TrimAsciiWhitespace(cleaned);
+  }
+  if (cleaned.empty()) {
+    return NormalizeLexical(cwd);
+  }
+  fs::path ws = ExpandHomePrefix(cleaned, home_env);
+  if (ws.is_relative()) {
+    ws = cwd / ws;
+  }
+  return NormalizeLexical(ws);
+}
+
+std::optional<std::string> ReadFirstTrimmedLine(const fs::path& file_path) {
+  std::ifstream in{file_path, std::ios::binary};
+  if (!in.is_open()) {
+    return std::nullopt;
+  }
+  std::string line;
+  if (!std::getline(in, line)) {
+    return std::nullopt;
+  }
+  if (line.size() > 4096) {
+    return std::nullopt;
+  }
+  return TrimAsciiWhitespace(line);
+}
+
+void AppendGitWorktreeProtectedRoots(const fs::path& workspace_dir,
+                                     std::vector<fs::path>& protected_roots) {
+  std::error_code ec;
+  const fs::path dot_git = workspace_dir / ".git";
+
+  auto append_commondir = [&](const fs::path& gitdir) {
+    const fs::path commondir_file = gitdir / "commondir";
+    if (!fs::is_regular_file(commondir_file, ec) || ec) {
+      return;
+    }
+    const auto raw_common = ReadFirstTrimmedLine(commondir_file);
+    if (!raw_common.has_value() || raw_common->empty()) {
+      return;
+    }
+    fs::path common_path{*raw_common};
+    if (common_path.is_relative()) {
+      common_path = gitdir / common_path;
+    }
+    const fs::path norm_common = NormalizeLexical(common_path);
+    protected_roots.push_back(norm_common / "hooks");
+    protected_roots.push_back(norm_common / "config");
+  };
+
+  if (fs::is_regular_file(dot_git, ec) && !ec) {
+    const auto line = ReadFirstTrimmedLine(dot_git);
+    constexpr std::string_view kGitdirPrefix = "gitdir:";
+    if (line.has_value() && line->starts_with(kGitdirPrefix)) {
+      const std::string raw_gitdir = TrimAsciiWhitespace(
+          std::string_view{*line}.substr(kGitdirPrefix.size()));
+      if (!raw_gitdir.empty()) {
+        fs::path gitdir_path{raw_gitdir};
+        if (gitdir_path.is_relative()) {
+          gitdir_path = workspace_dir / gitdir_path;
+        }
+        const fs::path norm_gitdir = NormalizeLexical(gitdir_path);
+        protected_roots.push_back(norm_gitdir / "hooks");
+        protected_roots.push_back(norm_gitdir / "config");
+        protected_roots.push_back(norm_gitdir / "config.worktree");
+
+        auto canon_gitdir = CanonicalizeWithSymlinks(norm_gitdir);
+        const fs::path effective_gitdir =
+            canon_gitdir.has_value() ? *canon_gitdir : norm_gitdir;
+        append_commondir(effective_gitdir);
+      }
+    }
+  } else if (fs::is_directory(dot_git, ec) && !ec) {
+    append_commondir(dot_git);
+  }
+}
+
 }  // namespace
 
 LinuxSandboxCapabilities ProbeLinuxSandboxCapabilities() noexcept {
   LinuxSandboxCapabilities caps{};
   caps.landlock_abi = ProbeLandlockAbiVersion();
   caps.landlock_supported = caps.landlock_abi > 0;
+  caps.landlock_net_supported = caps.landlock_abi >= 4;
   caps.user_netns_supported = ProbeUserNetnsSupported();
   return caps;
 }
@@ -345,50 +576,90 @@ int ApplyLinuxSandboxPreExec(const LinuxSandboxSpec& spec) noexcept {
     if (::unshare(CLONE_NEWUSER | CLONE_NEWNET) == 0) {
       MapCurrentUidGidInUserNs(uid, gid);
     }
-    // Gracefully continue with Landlock if unprivileged userns is restricted
-    // (EPERM/EINVAL/ENOSPC/EUSERS).
+    // Gracefully continue with Landlock (including Landlock ABI v4 TCP network
+    // isolation) if unprivileged userns is restricted (EPERM/EINVAL/ENOSPC).
   }
 
   return ApplyLandlockPreExec(spec);
 }
 
+Result<std::string> ResolveSandboxPath(std::string_view raw_path,
+                                       std::string_view workspace_root) {
+  if (raw_path.find('\0') != std::string_view::npos) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Sandbox path contains an embedded NUL");
+  }
+  if (workspace_root.find('\0') != std::string_view::npos) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Workspace root contains an embedded NUL");
+  }
+
+  std::string cleaned = TrimAsciiWhitespace(NormalizeUnicodeSpaces(raw_path));
+  if (cleaned.starts_with('@')) {
+    cleaned.erase(0, 1);
+    cleaned = TrimAsciiWhitespace(cleaned);
+  }
+  if (cleaned.empty()) {
+    return Fail(ErrorCode::kInvalidArgument, "Sandbox path must not be empty");
+  }
+
+  const char* home_env = std::getenv("HOME");
+  const fs::path base_dir = ResolveBaseDir(workspace_root, home_env);
+
+  fs::path expanded = ExpandHomePrefix(cleaned, home_env);
+  if (expanded.is_relative()) {
+    expanded = base_dir / expanded;
+  }
+  const fs::path lex_abs = NormalizeLexical(expanded);
+  PIKE_ASSIGN_OR_RETURN(const fs::path canon_path,
+                        CanonicalizeWithSymlinks(lex_abs));
+  return canon_path.generic_string();
+}
+
 Status CheckProtectedPathWrite(const LinuxSandboxSpec& spec,
                                std::string_view candidate_path) {
-  if (candidate_path.empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Candidate write path must not be empty");
-  }
   if (candidate_path.find('\0') != std::string_view::npos) {
     return Fail(ErrorCode::kInvalidArgument,
                 "Candidate write path contains an embedded NUL");
   }
-
-  std::error_code ec;
-  const char* home_env = std::getenv("HOME");
-  fs::path base_dir = !spec.workspace_root.empty()
-                          ? fs::path{spec.workspace_root}
-                          : fs::current_path(ec);
-  if (base_dir.empty()) {
-    base_dir = fs::path{"."};
+  std::string cleaned =
+      TrimAsciiWhitespace(NormalizeUnicodeSpaces(candidate_path));
+  if (cleaned.starts_with('@')) {
+    cleaned.erase(0, 1);
+    cleaned = TrimAsciiWhitespace(cleaned);
+  }
+  if (cleaned.empty()) {
+    return Fail(ErrorCode::kInvalidArgument,
+                "Candidate write path must not be empty");
   }
 
-  fs::path expanded = ExpandHomePrefix(candidate_path, home_env);
+  const char* home_env = std::getenv("HOME");
+  const fs::path lex_workspace = ResolveBaseDir(spec.workspace_root, home_env);
+  auto canon_ws_res = CanonicalizeWithSymlinks(lex_workspace);
+  const fs::path canon_workspace =
+      canon_ws_res.has_value() ? *canon_ws_res : lex_workspace;
+
+  fs::path expanded = ExpandHomePrefix(cleaned, home_env);
   if (expanded.is_relative()) {
-    expanded = base_dir / expanded;
+    expanded = lex_workspace / expanded;
   }
   const fs::path lex_candidate = NormalizeLexical(expanded);
-  fs::path canon_candidate = fs::weakly_canonical(lex_candidate, ec);
-  if (ec || canon_candidate.empty()) {
-    canon_candidate = lex_candidate;
-  }
+  PIKE_ASSIGN_OR_RETURN(const fs::path canon_candidate,
+                        CanonicalizeWithSymlinks(lex_candidate));
 
   std::vector<fs::path> protected_roots;
-  protected_roots.reserve(5 + spec.protected_paths.size());
+  protected_roots.reserve(10 + spec.protected_paths.size());
 
-  const fs::path lex_workspace = NormalizeLexical(base_dir);
   protected_roots.push_back(lex_workspace / ".git" / "hooks");
   protected_roots.push_back(lex_workspace / ".git" / "config");
   protected_roots.push_back(lex_workspace / ".pike");
+  AppendGitWorktreeProtectedRoots(lex_workspace, protected_roots);
+  if (canon_workspace != lex_workspace) {
+    protected_roots.push_back(canon_workspace / ".git" / "hooks");
+    protected_roots.push_back(canon_workspace / ".git" / "config");
+    protected_roots.push_back(canon_workspace / ".pike");
+    AppendGitWorktreeProtectedRoots(canon_workspace, protected_roots);
+  }
 
   if (home_env != nullptr && home_env[0] != '\0') {
     const fs::path home_path = NormalizeLexical(fs::path{home_env});
@@ -397,22 +668,26 @@ Status CheckProtectedPathWrite(const LinuxSandboxSpec& spec,
   }
 
   for (const std::string& custom : spec.protected_paths) {
-    if (custom.empty()) {
+    std::string trimmed_custom =
+        TrimAsciiWhitespace(NormalizeUnicodeSpaces(custom));
+    if (trimmed_custom.starts_with('@')) {
+      trimmed_custom.erase(0, 1);
+      trimmed_custom = TrimAsciiWhitespace(trimmed_custom);
+    }
+    if (trimmed_custom.empty()) {
       continue;
     }
-    fs::path p = ExpandHomePrefix(custom, home_env);
+    fs::path p = ExpandHomePrefix(trimmed_custom, home_env);
     if (p.is_relative()) {
-      p = base_dir / p;
+      p = lex_workspace / p;
     }
     protected_roots.push_back(NormalizeLexical(p));
   }
 
   for (const fs::path& prot : protected_roots) {
-    std::error_code prot_ec;
-    fs::path canon_prot = fs::weakly_canonical(prot, prot_ec);
-    if (prot_ec || canon_prot.empty()) {
-      canon_prot = prot;
-    }
+    auto canon_prot_res = CanonicalizeWithSymlinks(prot);
+    const fs::path canon_prot =
+        canon_prot_res.has_value() ? *canon_prot_res : prot;
     if (IsSameOrSubpath(lex_candidate, prot) ||
         IsSameOrSubpath(canon_candidate, prot) ||
         IsSameOrSubpath(canon_candidate, canon_prot)) {
@@ -421,6 +696,76 @@ Status CheckProtectedPathWrite(const LinuxSandboxSpec& spec,
                       std::string{candidate_path} +
                       "' (protected root: " + prot.generic_string() + ")");
     }
+  }
+
+  return Ok();
+}
+
+Status CheckSandboxPathAccess(const LinuxSandboxSpec& spec,
+                              std::string_view raw_path, bool write_access) {
+  PIKE_ASSIGN_OR_RETURN(const std::string resolved_str,
+                        ResolveSandboxPath(raw_path, spec.workspace_root));
+  const fs::path resolved_candidate{resolved_str};
+
+  if (write_access) {
+    PIKE_TRY(CheckProtectedPathWrite(spec, raw_path));
+    if (!spec.enabled) {
+      return Ok();
+    }
+
+    auto matches_root = [&](std::string_view root_raw) -> bool {
+      if (root_raw.empty()) {
+        return false;
+      }
+      auto root_res = ResolveSandboxPath(root_raw, spec.workspace_root);
+      if (!root_res.has_value()) {
+        return false;
+      }
+      return IsSameOrSubpath(resolved_candidate, fs::path{*root_res});
+    };
+
+    if (matches_root(spec.workspace_root)) {
+      return Ok();
+    }
+    for (const std::string& writable : spec.writable_paths) {
+      if (matches_root(writable)) {
+        return Ok();
+      }
+    }
+    return Fail(
+        ErrorCode::kPermissionDenied,
+        "Sandbox denies write access outside allowed writable paths: '" +
+            resolved_str + "'");
+  }
+
+  if (spec.enabled && !spec.readable_paths.empty()) {
+    auto matches_root = [&](std::string_view root_raw) -> bool {
+      if (root_raw.empty()) {
+        return false;
+      }
+      auto root_res = ResolveSandboxPath(root_raw, spec.workspace_root);
+      if (!root_res.has_value()) {
+        return false;
+      }
+      return IsSameOrSubpath(resolved_candidate, fs::path{*root_res});
+    };
+
+    if (matches_root(spec.workspace_root)) {
+      return Ok();
+    }
+    for (const std::string& readable : spec.readable_paths) {
+      if (matches_root(readable)) {
+        return Ok();
+      }
+    }
+    for (const std::string& writable : spec.writable_paths) {
+      if (matches_root(writable)) {
+        return Ok();
+      }
+    }
+    return Fail(ErrorCode::kPermissionDenied,
+                "Sandbox denies read access outside allowed readable paths: '" +
+                    resolved_str + "'");
   }
 
   return Ok();

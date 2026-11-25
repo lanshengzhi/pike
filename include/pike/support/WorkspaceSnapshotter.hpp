@@ -12,14 +12,22 @@
 
 namespace pike {
 
+class OffloadPool;
+
 // Git shadow-index workspace snapshotter
-// (`GIT_INDEX_FILE=<snapshots_dir>/<hash>/index`). Captures and restores
-// workspace trees (including untracked non-ignored files) via `ProcDriver`
-// without ever mutating `<workspace>/.git/index` or `HEAD`.
+// (`GIT_INDEX_FILE=<snapshots_dir>/<hash>/index.<pid>.<seq>`). Captures and
+// restores workspace trees (including untracked non-ignored files <= 16 MiB)
+// via `ProcDriver` without ever mutating `<workspace>/.git/index` or `HEAD`,
+// and pins captured trees under `refs/pike/snapshots/<tree_sha>` for GC safety.
 class WorkspaceSnapshotter {
  public:
   WorkspaceSnapshotter(EventLoop& loop, ProcDriver& proc_driver,
-                       std::string workspace_root, std::string snapshots_dir);
+                       std::string workspace_root, std::string snapshots_dir,
+                       OffloadPool* offload_pool = nullptr);
+
+  void SetOffloadPool(OffloadPool* offload_pool) noexcept {
+    offload_pool_ = offload_pool;
+  }
 
   [[nodiscard]] const std::string& WorkspaceRoot() const noexcept {
     return workspace_root_;
@@ -44,6 +52,7 @@ class WorkspaceSnapshotter {
   ProcDriver& proc_driver_;
   std::string workspace_root_;
   std::string snapshots_dir_;
+  OffloadPool* offload_pool_{nullptr};
 };
 
 }  // namespace pike

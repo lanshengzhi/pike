@@ -302,3 +302,80 @@ TEST_CASE(
         "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
   }
 }
+
+TEST_CASE(
+    "Task StartTask: re-entrant self-cancellation after Sleep wakeup never "
+    "destroys active coroutine frame") {
+  EventLoop loop;
+
+  SUBCASE(
+      "value Task wakes from Sleep and cancels its own AsyncOp before "
+      "co_return") {
+    pike::AsyncOp self_op;
+    bool ran_after_self_cancel = false;
+    bool on_complete_invoked = false;
+
+    auto self_cancelling = [](EventLoop& l, pike::AsyncOp& handle_ref,
+                              bool& post_cancel_flag) -> Task<int> {
+      std::vector<int> frame_local{10, 20, 30, 40};
+      const Status st = co_await pike::Sleep(l, 1ms);
+      REQUIRE(st.has_value());
+      handle_ref.Cancel();
+      // Frame-local storage must remain alive until co_return finishes!
+      post_cancel_flag = (frame_local[0] + frame_local[3] == 50);
+      co_return 99;
+    };
+
+    self_op = pike::StartTask(
+        loop, self_cancelling(loop, self_op, ran_after_self_cancel),
+        [&on_complete_invoked](int) { on_complete_invoked = true; });
+    const pike::OpId op_id = self_op.op;
+    REQUIRE(op_id != 0);
+
+    const Status pumped = loop.RunUntil(op_id, EventLoop::Now() + 5s);
+    REQUIRE(pumped.has_value());
+    CHECK(ran_after_self_cancel);
+    CHECK_FALSE(on_complete_invoked);
+    CHECK(loop.DescribePending().starts_with(
+        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+  }
+
+  SUBCASE(
+      "void Task wakes from Sleep, cancels own AsyncOp, and suspends again") {
+    pike::AsyncOp self_op;
+    bool woke_once = false;
+    bool woke_second_sleep = false;
+    bool on_complete_invoked = false;
+
+    auto self_cancel_then_resuspend = [](EventLoop& l,
+                                         pike::AsyncOp& handle_ref, bool& first,
+                                         bool& second) -> Task<void> {
+      const Status st = co_await pike::Sleep(l, 1ms);
+      REQUIRE(st.has_value());
+      first = true;
+      handle_ref.Cancel();
+      (void)co_await pike::Sleep(l, 30s);
+      second = true;
+      co_return;
+    };
+
+    self_op = pike::StartTask(
+        loop,
+        self_cancel_then_resuspend(loop, self_op, woke_once, woke_second_sleep),
+        [&on_complete_invoked]() { on_complete_invoked = true; });
+    const pike::OpId op_id = self_op.op;
+    REQUIRE(loop.RunUntil(op_id, EventLoop::Now() + 5s).has_value());
+
+    // Pump one extra tick so deferred post-suspend cleanup runs off-stack.
+    const pike::OpId drain = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(2ms,
+                                  [&loop, drain]() { loop.Complete(drain); });
+    REQUIRE(loop.RunUntil(drain, EventLoop::Now() + 5s).has_value());
+
+    CHECK(woke_once);
+    CHECK_FALSE(woke_second_sleep);
+    CHECK_FALSE(on_complete_invoked);
+    CHECK(loop.DescribePending().starts_with(
+        "EventLoop pending state: 0 pending ops, 0 timers, 0 watched fds"));
+  }
+}

@@ -95,15 +95,57 @@ EventLoop::~EventLoop() {
 
 OpId EventLoop::CreateOp() {
   const OpId id = next_op_id_++;
-  ops_.emplace(id, false);
+  pending_ops_.insert(id);
   return id;
 }
 
-void EventLoop::Complete(OpId op) noexcept { ops_[op] = true; }
+void EventLoop::Complete(OpId op) noexcept {
+  if (op == 0) {
+    return;
+  }
+  pending_ops_.erase(op);
+  if (pending_ops_.empty() && pending_ops_.bucket_count() > 64) {
+    std::unordered_set<OpId>{}.swap(pending_ops_);
+  }
+  for (PumpWaiter* waiter = head_waiter_; waiter != nullptr;
+       waiter = waiter->next) {
+    if (waiter->target == op) {
+      waiter->completed = true;
+    }
+  }
+  completed_ring_[completed_ring_cursor_++ % kCompletedRingSize] = op;
+}
 
 bool EventLoop::IsComplete(OpId op) const noexcept {
-  const auto it = ops_.find(op);
-  return it != ops_.end() && it->second;
+  if (op == 0) {
+    return false;
+  }
+  for (const PumpWaiter* waiter = head_waiter_; waiter != nullptr;
+       waiter = waiter->next) {
+    if (waiter->target == op && waiter->completed) {
+      return true;
+    }
+  }
+  for (const OpId entry : completed_ring_) {
+    if (entry == op) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool EventLoop::ConsumeCompletedFromRing(OpId op) noexcept {
+  if (op == 0) {
+    return false;
+  }
+  bool found = false;
+  for (OpId& entry : completed_ring_) {
+    if (entry == op) {
+      entry = 0;
+      found = true;
+    }
+  }
+  return found;
 }
 
 OpId EventLoop::ScheduleTimer(Deadline at, TimerCallback cb) {
@@ -263,12 +305,45 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
                 "EventLoop::RunUntil exceeded maximum nested pump depth")
         .WithSysOrHttpCode(static_cast<std::int64_t>(pump_depth_));
   }
-  ++pump_depth_;
-  const auto decrement_depth = [this]() noexcept { --pump_depth_; };
+  if (ConsumeCompletedFromRing(target)) {
+    return Ok();
+  }
 
-  while (!IsComplete(target)) {
+  struct ScopedPump {
+    EventLoop& loop;
+    PumpWaiter waiter;
+
+    ScopedPump(EventLoop& loop_ref, OpId target_op) noexcept
+        : loop(loop_ref),
+          waiter{.target = target_op,
+                 .completed = loop_ref.IsComplete(target_op),
+                 .next = loop_ref.head_waiter_} {
+      ++loop.pump_depth_;
+      loop.head_waiter_ = &waiter;
+    }
+
+    ~ScopedPump() {
+      PumpWaiter** cur = &loop.head_waiter_;
+      while (*cur != nullptr) {
+        if (*cur == &waiter) {
+          *cur = waiter.next;
+          break;
+        }
+        cur = &(*cur)->next;
+      }
+      --loop.pump_depth_;
+    }
+
+    ScopedPump(const ScopedPump&) = delete;
+    ScopedPump& operator=(const ScopedPump&) = delete;
+    ScopedPump(ScopedPump&&) = delete;
+    ScopedPump& operator=(ScopedPump&&) = delete;
+  };
+
+  ScopedPump pump{*this, target};
+
+  while (!pump.waiter.completed) {
     if (Now() >= deadline) {
-      decrement_depth();
       return Fail(ErrorCode::kTimeout,
                   std::format("EventLoop::RunUntil deadline expired before "
                               "operation completed\n{}",
@@ -281,7 +356,6 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
         continue;
       }
       const int err = errno;
-      decrement_depth();
       return Fail(ErrorCode::kIoError, std::strerror(err))
           .WithSysOrHttpCode(err);
     }
@@ -301,18 +375,12 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
     }
   }
 
-  decrement_depth();
-  ops_.erase(target);
+  (void)ConsumeCompletedFromRing(target);
   return Ok();
 }
 
 std::string EventLoop::DescribePending() const {
-  std::vector<OpId> pending_ops;
-  for (const auto& [op, completed] : ops_) {
-    if (!completed) {
-      pending_ops.push_back(op);
-    }
-  }
+  std::vector<OpId> pending_ops(pending_ops_.begin(), pending_ops_.end());
   std::sort(pending_ops.begin(), pending_ops.end());
 
   std::vector<std::pair<int, std::uint32_t>> watched;

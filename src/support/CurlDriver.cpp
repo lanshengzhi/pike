@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <utility>
 
 namespace pike {
@@ -94,6 +95,8 @@ void ParseHeaderBlock(const std::string_view block, long& status_code,
 }  // namespace
 
 struct CurlDriver::Impl {
+  static constexpr std::size_t kMaxHeaderBytes = std::size_t{64} * 1024U;
+
   struct RequestCtx {
     Impl* impl{nullptr};
     OpId op{0};
@@ -103,6 +106,7 @@ struct CurlDriver::Impl {
     Handlers handlers{};
     std::string header_block{};
     std::vector<HttpHeader> parsed_headers{};
+    std::optional<Error> callback_error{};
     long status_code{0};
     bool headers_delivered{false};
     std::uint64_t bytes_received{0};
@@ -304,7 +308,10 @@ struct CurlDriver::Impl {
       long http_status = 0;
       (void)curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &http_status);
       req->status_code = http_status;
-      Finish(req, MapCurlError(msg->data.result));
+      Error err = req->callback_error.has_value()
+                      ? std::move(*req->callback_error)
+                      : MapCurlError(msg->data.result);
+      Finish(req, std::move(err));
     }
   }
 
@@ -357,6 +364,13 @@ struct CurlDriver::Impl {
     if (req->headers_delivered) {
       return n;  // Trailers after the final block are ignored.
     }
+    if (req->header_block.size() > kMaxHeaderBytes ||
+        n > kMaxHeaderBytes - req->header_block.size()) {
+      req->callback_error =
+          MakeError(ErrorCode::kProtocolError,
+                    "HTTP response headers exceeded 65536-byte limit");
+      return 0;
+    }
     req->header_block.append(static_cast<const char*>(ptr), n);
     // libcurl replays this callback for every response block, including
     // interim 1xx ones ("HTTP/1.1 100 Continue\r\n\r\n") that precede the
@@ -399,16 +413,16 @@ struct CurlDriver::Impl {
                   "CurlDriver reactor plumbing is unavailable");
     }
 
+    CURL* easy = curl_easy_init();
+    if (easy == nullptr) {
+      return Fail(ErrorCode::kInternal, "curl_easy_init failed");
+    }
+
     auto ctx = std::make_unique<RequestCtx>();
     RequestCtx* raw = ctx.get();
     raw->impl = this;
     raw->op = loop.CreateOp();
     raw->handlers = std::move(handlers);
-
-    CURL* easy = curl_easy_init();
-    if (easy == nullptr) {
-      return Fail(ErrorCode::kInternal, "curl_easy_init failed");
-    }
     raw->easy = easy;
 
     curl_easy_setopt(easy, CURLOPT_URL, request.url.c_str());
@@ -467,11 +481,15 @@ struct CurlDriver::Impl {
     easy_to_op.emplace(easy, raw->op);
     const CURLMcode rc = curl_multi_add_handle(multi, easy);
     if (rc != CURLM_OK) {
+      const OpId failed_op = raw->op;
       easy_to_op.erase(easy);
       curl_slist_free_all(raw->request_headers);
       curl_easy_cleanup(easy);
-      (void)loop.CancelTimer(raw->deadline_timer);
-      requests.erase(raw->op);
+      if (raw->deadline_timer != 0) {
+        (void)loop.CancelTimer(raw->deadline_timer);
+      }
+      requests.erase(failed_op);
+      loop.Complete(failed_op);
       return Fail(ErrorCode::kNetworkError, curl_multi_strerror(rc))
           .WithSysOrHttpCode(static_cast<std::int64_t>(rc));
     }

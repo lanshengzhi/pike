@@ -348,7 +348,6 @@ FORBIDDEN_RUN_UNTIL_RE = re.compile(r'\bRunUntil\b')
 RUN_UNTIL_EXEMPT_PATHS = frozenset({
     'src/support/EventLoop.cpp',
     'include/pike/support/EventLoop.hpp',
-    'src/support/HttpClient.cpp',
 })
 RUN_UNTIL_BANNED_PREFIXES = (
     'src/support/',
@@ -460,14 +459,21 @@ _TEST_CASE_RE = re.compile(
 _STRING_PART_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
 
 
-def _count_call_args(source, open_paren_index):
-    """Count top-level comma-separated arguments starting at '(' or return None if unbalanced."""
-    depth_paren = 1
-    depth_brace = 0
+_FS_DIR_ITER_RE = re.compile(
+    r'\b(?:std\s*::\s*filesystem|fs)\s*::\s*(recursive_directory_iterator|directory_iterator)'
+    r'(?:\s+[A-Za-z_]\w*)?\s*([({])'
+)
+
+
+def _count_call_args(source, open_delim_index):
+    """Count top-level comma-separated arguments starting at '(' or '{', or return None if unbalanced."""
+    open_ch = source[open_delim_index]
+    depth_paren = 1 if open_ch == '(' else 0
+    depth_brace = 1 if open_ch == '{' else 0
     depth_bracket = 0
     has_token = False
     commas = 0
-    i = open_paren_index + 1
+    i = open_delim_index + 1
     n = len(source)
     while i < n:
         ch = source[i]
@@ -476,19 +482,23 @@ def _count_call_args(source, open_paren_index):
             has_token = True
         elif ch == ')':
             depth_paren -= 1
-            if depth_paren == 0:
+            if open_ch == '(' and depth_paren == 0:
                 return (commas + 1) if has_token else 0
+            depth_paren = max(0, depth_paren)
         elif ch == '{':
             depth_brace += 1
             has_token = True
         elif ch == '}':
-            depth_brace = max(0, depth_brace - 1)
+            depth_brace -= 1
+            if open_ch == '{' and depth_brace == 0:
+                return (commas + 1) if has_token else 0
+            depth_brace = max(0, depth_brace)
         elif ch == '[':
             depth_bracket += 1
             has_token = True
         elif ch == ']':
             depth_bracket = max(0, depth_bracket - 1)
-        elif ch == ',' and depth_paren == 1 and depth_brace == 0 and depth_bracket == 0:
+        elif ch == ',' and (depth_paren + depth_brace) == 1 and depth_bracket == 0:
             commas += 1
         elif not ch.isspace():
             has_token = True
@@ -552,6 +562,15 @@ def check_no_throwing_stdlib(rel_path, source, *, _includes=None, _code_only=Non
             line_no = code_only.count('\n', 0, m.start()) + 1
             errors.append(
                 f'{rel_path}:{line_no}: throwing std::filesystem::{fn}() overload without std::error_code '
+                f'(AGENTS.md rule 1: pass std::error_code so filesystem errors do not abort under -fno-exceptions)'
+            )
+    for m in _FS_DIR_ITER_RE.finditer(code_only):
+        ctor = m.group(1)
+        argc = _count_call_args(code_only, m.end() - 1)
+        if argc == 1:
+            line_no = code_only.count('\n', 0, m.start()) + 1
+            errors.append(
+                f'{rel_path}:{line_no}: throwing 1-argument std::filesystem::{ctor} constructor without std::error_code '
                 f'(AGENTS.md rule 1: pass std::error_code so filesystem errors do not abort under -fno-exceptions)'
             )
     return errors

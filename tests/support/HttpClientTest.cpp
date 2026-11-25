@@ -120,6 +120,28 @@ struct ObservedTransfer {
   }};
 };
 
+pike::Result<pike::HttpResponse> RunBufferedSync(
+    pike::EventLoop& loop, HttpClient& client, HttpRequest request,
+    std::size_t max_response_bytes = 0) {
+  std::optional<pike::Result<pike::HttpResponse>> outcome{};
+  auto started =
+      client.StartBuffered(std::move(request), max_response_bytes,
+                           [&outcome](pike::Result<pike::HttpResponse> res) {
+                             outcome = std::move(res);
+                           });
+  if (!started.has_value()) {
+    return std::unexpected(started.error());
+  }
+  const pike::Status pumped =
+      loop.RunUntil(*started, pike::EventLoop::Now() + 5s);
+  if (!pumped.has_value()) {
+    (void)client.Cancel(*started);
+    return std::unexpected(pumped.error());
+  }
+  REQUIRE(outcome.has_value());
+  return std::move(*outcome);
+}
+
 }  // namespace
 
 TEST_CASE("FindHttpHeader: performs case-insensitive lookup") {
@@ -133,8 +155,8 @@ TEST_CASE("FindHttpHeader: performs case-insensitive lookup") {
 }
 
 TEST_CASE(
-    "HttpClient: Send buffers responses, enforces max_response_bytes, and "
-    "honours PIKE_TRACE") {
+    "HttpClient: StartBuffered buffers responses, enforces max_response_bytes, "
+    "and honours PIKE_TRACE") {
   EnvGuard guard("PIKE_TRACE");
   pike::EventLoop loop;
   LoopbackHttpServer server{loop, [](std::string_view) {
@@ -149,7 +171,8 @@ TEST_CASE(
   REQUIRE(client.has_value());
   CHECK(!client->Tracing());
 
-  const auto full = client->Send(
+  const auto full = RunBufferedSync(
+      loop, *client,
       HttpRequest{.method = "GET", .url = server.BaseUrl() + "/full"});
   REQUIRE(full.has_value());
   CHECK(full->http_status == 200);
@@ -157,7 +180,8 @@ TEST_CASE(
   CHECK(full->body == "hello buffered world");
   CHECK(FindHttpHeader(full->headers, "x-custom") == "value-1");
 
-  const auto capped = client->Send(
+  const auto capped = RunBufferedSync(
+      loop, *client,
       HttpRequest{.method = "GET", .url = server.BaseUrl() + "/capped"}, 8);
   REQUIRE(capped.has_value());
   CHECK(capped->truncated);
@@ -200,7 +224,8 @@ TEST_CASE(
         }};
     REQUIRE(server.ok());
 
-    const auto resp = first->Send(
+    const auto resp = RunBufferedSync(
+        loop, *first,
         HttpRequest{.method = "POST", .url = server.BaseUrl() + "/first"});
     REQUIRE(resp.has_value());
   }
@@ -592,10 +617,12 @@ TEST_CASE(
   HttpClient client = HttpClient::CreateUntraced(loop);
   CHECK_FALSE(client.Tracing());
 
-  const auto resp = client.Send(HttpRequest{
-      .method = "POST",
-      .url = server.BaseUrl() + "/token",
-      .body = "grant_type=refresh_token&refresh_token=super-secret"});
+  const auto resp = RunBufferedSync(
+      loop, client,
+      HttpRequest{
+          .method = "POST",
+          .url = server.BaseUrl() + "/token",
+          .body = "grant_type=refresh_token&refresh_token=super-secret"});
   REQUIRE(resp.has_value());
   if (resp.has_value()) {
     CHECK(resp->http_status == 200);

@@ -2,13 +2,16 @@
 
 #include "pike/support/Result.hpp"
 
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace pike {
 
@@ -33,9 +36,10 @@ struct AsyncOp {
 };
 
 // Single-threaded Linux epoll reactor with monotonic timer deadlines
-// (timerfd) and a bounded nested event pump (RunUntil) used by synchronous
-// host callbacks to drive asynchronous operations to completion on the same
-// thread. See docs/adr/0001-single-threaded-epoll-reactor-and-nested-pump.md.
+// (timerfd) and a bounded nested event pump (RunUntil) used by outer CLI/test
+// boundaries to drive asynchronous operations to completion on the same
+// thread. See
+// docs/adr/0001-single-threaded-epoll-coroutines-and-offload-pool.md.
 //
 // All methods must be called from the reactor's single thread. Timers are
 // ordered by deadline; simultaneous deadlines fire in schedule order.
@@ -44,6 +48,10 @@ class EventLoop {
   // Maximum number of nested RunUntil pumps allowed on the call stack.
   // Exceeding this depth fails fast with ErrorCode::kRecursionLimitExceeded.
   static constexpr std::uint32_t kMaxPumpDepth = 64;
+  // Bounded ring of recently completed OpIds so pre-completed operations can be
+  // observed by IsComplete()/RunUntil() without unbounded retention when
+  // CreateOp()/Complete() run in pure coroutine/callback mode.
+  static constexpr std::size_t kCompletedRingSize = 1024;
 
   using TimerCallback = std::move_only_function<void()>;
   using FdCallback = std::move_only_function<void(std::uint32_t events)>;
@@ -61,14 +69,19 @@ class EventLoop {
   [[nodiscard]] static Deadline Now() noexcept { return Clock::now(); }
 
   // ---- Operation completion registry ----
-  // A OpId identifies an asynchronous operation. CreateOp() registers the
-  // operation as pending; drivers call Complete() when it resolves, and a
-  // successful RunUntil() consumes the completed entry. RunUntil() blocks
-  // the current callback until the target operation completes or the
-  // deadline expires.
+  // An OpId identifies an asynchronous operation. CreateOp() registers the
+  // operation as pending; drivers call Complete() when it resolves, erasing
+  // the pending entry immediately while notifying any active RunUntil() waiter
+  // and recording the OpId in a fixed-size completion ring.
   [[nodiscard]] OpId CreateOp();
   void Complete(OpId op) noexcept;
   [[nodiscard]] bool IsComplete(OpId op) const noexcept;
+  [[nodiscard]] std::size_t PendingOpCount() const noexcept {
+    return pending_ops_.size();
+  }
+  [[nodiscard]] std::size_t PendingOpBucketCount() const noexcept {
+    return pending_ops_.bucket_count();
+  }
 
   // ---- Monotonic timers ----
   // Returns an OpId usable as a timer handle with CancelTimer().
@@ -129,9 +142,16 @@ class EventLoop {
     }
   };
 
+  struct PumpWaiter {
+    OpId target{0};
+    bool completed{false};
+    PumpWaiter* next{nullptr};
+  };
+
   void ArmTimerFd();
   void DrainTimerFd();
   void FireExpiredTimers();
+  [[nodiscard]] bool ConsumeCompletedFromRing(OpId op) noexcept;
   // Waits are rounded UP to the next millisecond so a sub-millisecond timer
   // never degenerates into a zero-timeout epoll_wait spin.
   [[nodiscard]] static int CeilWaitMs(Deadline at) noexcept;
@@ -145,9 +165,11 @@ class EventLoop {
   std::unordered_map<OpId, std::set<TimerEntry, TimerByDeadline>::iterator>
       timer_index_;
 
-  // Operation registry: false = pending, true = completed but not yet
-  // consumed by a successful RunUntil().
-  std::unordered_map<OpId, bool> ops_;
+  // Live incomplete operations created by CreateOp(); erased on Complete().
+  std::unordered_set<OpId> pending_ops_;
+  std::array<OpId, kCompletedRingSize> completed_ring_{};
+  std::size_t completed_ring_cursor_{0};
+  PumpWaiter* head_waiter_{nullptr};
   OpId next_op_id_{1};
 
   std::uint32_t pump_depth_{0};

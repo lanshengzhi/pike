@@ -389,33 +389,6 @@ Result<OpId> HttpClient::StartBuffered(HttpRequest request,
   return Start(std::move(request), std::move(handlers));
 }
 
-Result<HttpResponse> HttpClient::Send(HttpRequest request,
-                                      std::size_t max_response_bytes) {
-  const std::chrono::milliseconds timeout =
-      request.total_timeout > std::chrono::milliseconds::zero()
-          ? request.total_timeout
-          : std::chrono::seconds{60};
-  const std::string target_url = request.url;
-
-  std::optional<Result<HttpResponse>> outcome{};
-  PIKE_ASSIGN_OR_RETURN(const OpId op,
-                        StartBuffered(std::move(request), max_response_bytes,
-                                      [&outcome](Result<HttpResponse> result) {
-                                        outcome = std::move(result);
-                                      }));
-  const Status pumped = impl_->loop.RunUntil(
-      op, EventLoop::Now() + timeout + std::chrono::seconds{1});
-  if (!outcome.has_value()) {
-    (void)Cancel(op);
-    if (!pumped.has_value() && pumped.error().code != ErrorCode::kTimeout) {
-      return std::unexpected(pumped.error());
-    }
-    return Fail(ErrorCode::kTimeout,
-                "HTTP request to '" + target_url + "' did not respond in time");
-  }
-  return std::move(*outcome);
-}
-
 bool HttpClient::Tracing() const noexcept {
   return impl_->trace_primary != nullptr;
 }
