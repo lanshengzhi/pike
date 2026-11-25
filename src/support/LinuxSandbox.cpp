@@ -217,12 +217,19 @@ void AddLandlockPathRule(int ruleset_fd, const char* path,
   ::close(path_fd);
 }
 
-int ApplyLandlockPreExec(const LinuxSandboxSpec& spec) noexcept {
-  int abi = ProbeLandlockAbiVersion();
-  if (abi <= 0) {
-    return 0;  // Kernel does not support Landlock; degrade gracefully.
+int ApplyLandlockPreExec(const LinuxSandboxSpec& spec,
+                         bool netns_isolated) noexcept {
+  const bool has_readable_paths = !spec.readable_paths.empty();
+  const int probed_abi = ProbeLandlockAbiVersion();
+  if (const int gap = LinuxSandboxFailClosedErrno(
+          spec.allow_network, netns_isolated, probed_abi, has_readable_paths);
+      gap != 0) {
+    return gap;
   }
-  abi = std::min(abi, 4);
+  if (probed_abi <= 0) {
+    return 0;  // No Landlock and nothing requested that only Landlock enforces.
+  }
+  int abi = std::min(probed_abi, 4);
 
   std::uint64_t read_access = LANDLOCK_ACCESS_FS_EXECUTE |
                               LANDLOCK_ACCESS_FS_READ_FILE |
@@ -266,10 +273,14 @@ int ApplyLandlockPreExec(const LinuxSandboxSpec& spec) noexcept {
         ::syscall(__NR_landlock_create_ruleset, &attr_v1, sizeof(attr_v1), 0));
   }
   if (ruleset_fd < 0) {
-    if (errno == ENOSYS || errno == EOPNOTSUPP) {
-      return 0;
+    const int err = errno;
+    if (err == ENOSYS || err == EOPNOTSUPP) {
+      // Landlock compiled in but disabled at runtime: same as ABI 0.
+      return LinuxSandboxFailClosedErrno(spec.allow_network, netns_isolated,
+                                         /*landlock_abi=*/0,
+                                         has_readable_paths);
     }
-    return errno > 0 ? errno : EPERM;
+    return err > 0 ? err : EPERM;
   }
 
   constexpr std::array<const char*, 9> kSystemReadRoots = {
@@ -560,6 +571,18 @@ LinuxSandboxCapabilities ProbeLinuxSandboxCapabilities() noexcept {
   return caps;
 }
 
+int LinuxSandboxFailClosedErrno(bool allow_network, bool netns_isolated,
+                                int landlock_abi,
+                                bool has_readable_paths) noexcept {
+  if (!allow_network && !netns_isolated && landlock_abi < 4) {
+    return EOPNOTSUPP;
+  }
+  if (has_readable_paths && landlock_abi <= 0) {
+    return EOPNOTSUPP;
+  }
+  return 0;
+}
+
 int ApplyLinuxSandboxPreExec(const LinuxSandboxSpec& spec) noexcept {
   if (!spec.enabled) {
     return 0;
@@ -570,17 +593,20 @@ int ApplyLinuxSandboxPreExec(const LinuxSandboxSpec& spec) noexcept {
 
   ApplyResourceLimitsPreExec(spec);
 
+  bool netns_isolated = false;
   if (!spec.allow_network) {
     const uid_t uid = ::getuid();
     const gid_t gid = ::getgid();
     if (::unshare(CLONE_NEWUSER | CLONE_NEWNET) == 0) {
       MapCurrentUidGidInUserNs(uid, gid);
+      netns_isolated = true;
     }
-    // Gracefully continue with Landlock (including Landlock ABI v4 TCP network
-    // isolation) if unprivileged userns is restricted (EPERM/EINVAL/ENOSPC).
+    // When unprivileged userns is restricted (EPERM/EINVAL/ENOSPC), network
+    // isolation falls back to Landlock ABI v4 TCP rules; with neither
+    // available ApplyLandlockPreExec fails closed with EOPNOTSUPP.
   }
 
-  return ApplyLandlockPreExec(spec);
+  return ApplyLandlockPreExec(spec, netns_isolated);
 }
 
 Result<std::string> ResolveSandboxPath(std::string_view raw_path,

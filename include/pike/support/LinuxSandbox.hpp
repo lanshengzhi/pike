@@ -31,9 +31,21 @@ struct LinuxSandboxSpec {
 };
 
 // Async-signal-safe / post-fork pre-exec sandbox enforcement.
-// Returns 0 on success or a positive errno on hard failure.
+// Returns 0 on success or a positive errno on hard failure. Fails closed with
+// EOPNOTSUPP (see LinuxSandboxFailClosedErrno) when `!allow_network` cannot be
+// enforced by either an unprivileged `CLONE_NEWUSER | CLONE_NEWNET` namespace
+// or Landlock ABI v4 TCP rules, or when `readable_paths` confinement is
+// requested but Landlock is unavailable.
 [[nodiscard]] int ApplyLinuxSandboxPreExec(
     const LinuxSandboxSpec& spec) noexcept;
+
+// Pure, async-signal-safe fail-closed decision behind ApplyLinuxSandboxPreExec:
+// returns EOPNOTSUPP when `!allow_network && !netns_isolated && landlock_abi <
+// 4`, or when `has_readable_paths && landlock_abi <= 0`; otherwise 0.
+[[nodiscard]] int LinuxSandboxFailClosedErrno(bool allow_network,
+                                              bool netns_isolated,
+                                              int landlock_abi,
+                                              bool has_readable_paths) noexcept;
 
 // Normalizes Unicode whitespace (\u00A0, \u2000..\u200A, \u202F, \u205F,
 // \u3000), strips a leading '@', expands '~'/'~/', resolves relative to

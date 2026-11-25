@@ -446,9 +446,13 @@ pike::AsyncOp PtySessionManager::StartExecCommand(
   impl_->sessions.emplace(entry->session_id, entry);
 
   const std::string session_id_env = bash_env.session_id;
+  // Outer op of the async waiter path: completes after the tool callback,
+  // whether the yield elapses, output wakes the waiter, or the call cancels.
+  pike::EventLoop* loop = &impl_->loop;
+  auto call_op = std::make_shared<pike::OpId>(0);
 
   auto finish_exec = [weak_impl, entry, request, cfg_snapshot = config,
-                      session_id_env, shared_cb, call_done]() {
+                      session_id_env, shared_cb, call_done, loop, call_op]() {
     if (*call_done) {
       return;
     }
@@ -481,6 +485,9 @@ pike::AsyncOp PtySessionManager::StartExecCommand(
       auto cb = std::move(*shared_cb);
       cb(std::move(outcome));
     }
+    if (*call_op != 0) {
+      loop->Complete(*call_op);
+    }
   };
 
   if (!entry->running || args.yield_time_ms == 0) {
@@ -505,10 +512,12 @@ pike::AsyncOp PtySessionManager::StartExecCommand(
         self->TriggerWaiter(*entry);
       });
 
+  *call_op = loop->CreateOp();
   return pike::AsyncOp{
-      .op = entry->proc_op,
+      .op = *call_op,
       .cancel =
-          [weak_impl, entry, tok, request, shared_cb, call_done]() {
+          [weak_impl, entry, tok, request, shared_cb, call_done, loop,
+           call_op]() {
             if (*call_done) {
               return;
             }
@@ -533,6 +542,7 @@ pike::AsyncOp PtySessionManager::StartExecCommand(
                   request, pike::MakeError(pike::ErrorCode::kCancelled,
                                            "Operation aborted")));
             }
+            loop->Complete(*call_op);
           },
   };
 }
@@ -591,8 +601,13 @@ pike::AsyncOp PtySessionManager::StartWriteStdin(
   std::weak_ptr<Impl> weak_impl = impl_;
   const std::string session_id_env = bash_env.session_id;
 
+  // Outer op of the async waiter path: completes after the tool callback,
+  // whether the yield elapses, output wakes the waiter, or the call cancels.
+  pike::EventLoop* loop = &impl_->loop;
+  auto call_op = std::make_shared<pike::OpId>(0);
+
   auto finish_write = [weak_impl, entry, request, cfg_snapshot = config,
-                       session_id_env, shared_cb, call_done]() {
+                       session_id_env, shared_cb, call_done, loop, call_op]() {
     if (*call_done) {
       return;
     }
@@ -623,6 +638,9 @@ pike::AsyncOp PtySessionManager::StartWriteStdin(
       auto cb = std::move(*shared_cb);
       cb(std::move(outcome));
     }
+    if (*call_op != 0) {
+      loop->Complete(*call_op);
+    }
   };
 
   if (!entry->running || args.yield_time_ms == 0) {
@@ -647,10 +665,12 @@ pike::AsyncOp PtySessionManager::StartWriteStdin(
         self->TriggerWaiter(*entry);
       });
 
+  *call_op = loop->CreateOp();
   return pike::AsyncOp{
-      .op = entry->yield_timer_op,
+      .op = *call_op,
       .cancel =
-          [weak_impl, entry, tok, request, shared_cb, call_done]() {
+          [weak_impl, entry, tok, request, shared_cb, call_done, loop,
+           call_op]() {
             if (*call_done) {
               return;
             }
@@ -668,6 +688,7 @@ pike::AsyncOp PtySessionManager::StartWriteStdin(
                   request, pike::MakeError(pike::ErrorCode::kCancelled,
                                            "Operation aborted")));
             }
+            loop->Complete(*call_op);
           },
   };
 }

@@ -393,6 +393,8 @@ bool HttpClient::Tracing() const noexcept {
   return impl_->trace_primary != nullptr;
 }
 
+EventLoop& HttpClient::Loop() noexcept { return impl_->loop; }
+
 std::optional<std::string_view> FindHttpHeader(
     std::span<const HttpHeader> headers, std::string_view name) noexcept {
   for (const HttpHeader& header : headers) {

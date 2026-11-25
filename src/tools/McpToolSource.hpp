@@ -168,9 +168,10 @@ struct McpToolRegistrationOptions {
 
 // Registers `list_mcp_resources`, `list_mcp_resource_templates`, and
 // `read_mcp_resource` backed by `resource_sources`. Returns the registered
-// tool names so the host can unregister them on Stop().
+// tool names so the host can unregister them on Stop(). `loop` allocates the
+// outer op of multi-server list fan-outs.
 [[nodiscard]] Result<std::vector<std::string>> RegisterMcpResourceTools(
-    ToolPipeline& pipeline, std::vector<McpToolSource*> resource_sources,
-    ToolExposure exposure);
+    pike::EventLoop& loop, ToolPipeline& pipeline,
+    std::vector<McpToolSource*> resource_sources, ToolExposure exposure);
 
 }  // namespace pike::tools

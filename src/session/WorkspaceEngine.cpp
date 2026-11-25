@@ -593,7 +593,9 @@ struct WorkspaceEngine::Impl {
     }
 
     tool_cfg.workspace_root = ws;
-    if (spec.agent_role != "explore") {
+    // Read-only roles keep an empty sandbox workspace_root so their
+    // readable_paths confinement (BuildSubagentSandbox) stays authoritative.
+    if (spec.agent_role != "explore" && spec.agent_role != "reviewer") {
       tool_cfg.sandbox.workspace_root = ws;
     }
     if (tool_cfg.offload_pool == nullptr) {
@@ -638,6 +640,15 @@ struct WorkspaceEngine::Impl {
                             SessionCoordinator::OpenWithSharedStore(
                                 loop, adapter, *entry->pipeline, store,
                                 std::move(sess_cfg), std::move(spec)));
+    }
+
+    // A loaded session that belongs to another directory moves the runtime
+    // there (the coordinator re-roots its sandbox, user bash, policy gate, and
+    // pipeline on construction); keep the engine's workspace record in step.
+    if (const std::string& runtime_cwd =
+            coordinator->CurrentConfig().user_bash_working_directory;
+        !runtime_cwd.empty() && detail::NormalizePath(runtime_cwd) != ws) {
+      entry->workspace_root = detail::NormalizePath(runtime_cwd);
     }
 
     entry->coordinator = std::move(coordinator);
@@ -877,8 +888,12 @@ struct WorkspaceEngine::Impl {
       return child_sb;
     }
     if (role == pike::tools::SubagentRole::kReviewer) {
+      // Reviewers read the workspace and may run checks, but never mutate it:
+      // writes are confined to scratch space outside the workspace.
       child_sb.allow_network = false;
-      child_sb.workspace_root = child_ws;
+      child_sb.workspace_root.clear();
+      child_sb.readable_paths = {child_ws};
+      child_sb.writable_paths = {"/dev/null", "/tmp"};
       return child_sb;
     }
     child_sb.workspace_root = child_ws;

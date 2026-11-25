@@ -288,20 +288,7 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
       procs(loop_ref),
       pty_sessions(loop_ref),
       selection(config.selection) {
-  if (config.workspace_root.empty()) {
-    config_error = pike::MakeError(pike::ErrorCode::kInvalidArgument,
-                                   "tool pipeline requires a workspace_root");
-  } else {
-    char resolved[PATH_MAX];
-    if (::realpath(config.workspace_root.c_str(), resolved) == nullptr) {
-      config_error = pike::MakeError(
-          pike::ErrorCode::kInvalidArgument,
-          "workspace_root '" + config.workspace_root +
-              "' is not an existing directory: " + std::strerror(errno));
-    } else {
-      config.workspace_root = resolved;
-    }
-  }
+  ApplyWorkspaceRoot(std::move(config.workspace_root));
 
   if (!config.initial_active_tools.empty()) {
     SetActiveTools(config.initial_active_tools);
@@ -311,6 +298,25 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
 }
 
 ToolPipeline::Impl::~Impl() { *alive = false; }
+
+void ToolPipeline::Impl::ApplyWorkspaceRoot(std::string root) {
+  config_error.reset();
+  config.workspace_root = std::move(root);
+  if (config.workspace_root.empty()) {
+    config_error = pike::MakeError(pike::ErrorCode::kInvalidArgument,
+                                   "tool pipeline requires a workspace_root");
+    return;
+  }
+  char resolved[PATH_MAX];
+  if (::realpath(config.workspace_root.c_str(), resolved) == nullptr) {
+    config_error = pike::MakeError(
+        pike::ErrorCode::kInvalidArgument,
+        "workspace_root '" + config.workspace_root +
+            "' is not an existing directory: " + std::strerror(errno));
+    return;
+  }
+  config.workspace_root = resolved;
+}
 
 const DynamicTool* ToolPipeline::Impl::FindDynamic(
     std::string_view name) const {
@@ -1436,6 +1442,16 @@ void ToolPipeline::SetSubagentHandlers(SubagentDelegateHandler delegate_handler,
 std::vector<BackgroundProcessInfo> ToolPipeline::ListBackgroundProcesses()
     const {
   return impl_->pty_sessions.ListBackgroundProcesses();
+}
+
+void ToolPipeline::UpdateWorkspaceAndSandbox(std::string workspace_root,
+                                             pike::LinuxSandboxSpec sandbox) {
+  impl_->config.sandbox = std::move(sandbox);
+  impl_->ApplyWorkspaceRoot(std::move(workspace_root));
+}
+
+const std::string& ToolPipeline::WorkspaceRoot() const noexcept {
+  return impl_->config.workspace_root;
 }
 
 bool ToolPipeline::Cancel(pike::OpId batch_op) {

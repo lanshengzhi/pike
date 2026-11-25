@@ -428,18 +428,25 @@ TEST_CASE(
   ModelRouter router{*http, std::move(cfg)};
 
   std::optional<pike::Result<std::vector<pike::ai::ModelInfo>>> refreshed;
-  const pike::OpId done = loop.CreateOp();
+  pike::OpId observed_refresh_op = 0;
+  bool callback_saw_incomplete = false;
   pike::AsyncOp refresh_op = router.StartRefreshCatalog(
       [&](pike::Result<std::vector<pike::ai::ModelInfo>> res) {
+        callback_saw_incomplete =
+            observed_refresh_op != 0 && !loop.IsComplete(observed_refresh_op);
         refreshed = std::move(res);
-        loop.Complete(done);
       });
-  (void)refresh_op;
+  REQUIRE(refresh_op.op != 0);
+  observed_refresh_op = refresh_op.op;
 
-  REQUIRE(loop.RunUntil(done, pike::EventLoop::Now() + std::chrono::seconds{5})
+  // The returned op spans every provider transfer and completes only after
+  // on_complete has observed the merged catalog.
+  REQUIRE(loop.RunUntil(refresh_op.op,
+                        pike::EventLoop::Now() + std::chrono::seconds{5})
               .has_value());
   REQUIRE(refreshed.has_value());
   REQUIRE(refreshed->has_value());
+  CHECK(callback_saw_incomplete);
 
   // Unauthenticated anthropic/openai were NOT queried over HTTP.
   CHECK(request_lines.size() == 3);

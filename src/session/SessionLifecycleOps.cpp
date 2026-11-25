@@ -149,8 +149,10 @@ Result<ConversationHistory> OpenSessionHistory(
           auto existing,
           FindSessionByExactId(spec.session_id, spec.cwd, session_dir_arg));
       if (!existing.has_value()) {
+        // --session-id names one exact session: a prefix match on another
+        // session must never be hijacked, so only an exact id resumes.
         if (auto direct = store.LoadSession(spec.session_id);
-            direct.has_value()) {
+            direct.has_value() && direct->header.id == spec.session_id) {
           PIKE_ASSIGN_OR_RETURN(
               ConversationHistory history,
               ConversationHistory::Load(store, spec.session_id));
@@ -184,6 +186,7 @@ Result<ConversationHistory> OpenSessionHistory(
 
 void SessionCoordinator::Impl::PublishSessionReplaced(
     std::string reason, std::string forked_editor_text) {
+  const std::string previous_cwd = broker.State().cwd;
   CancelActiveWorkspaceRestore();
   CancelAllApprovals(/*include_local=*/true);
   policy_gate.ResetSessionApprovals();
@@ -220,6 +223,12 @@ void SessionCoordinator::Impl::PublishSessionReplaced(
       .labels = detail::ProjectLabels(history),
       .forked_editor_text = std::move(forked_editor_text),
   });
+  // Resume/import/fork into a session recorded in another directory moves the
+  // sandbox, user bash, policy gate, and tool pipeline to that directory.
+  if (const std::string_view next_cwd = history.cwd();
+      !next_cwd.empty() && next_cwd != previous_cwd) {
+    SyncRuntimeWorkspace(next_cwd);
+  }
   SyncActiveToolsFromHistory();
 }
 

@@ -980,7 +980,8 @@ Result<SessionSnapshot> SqliteSessionStore::LoadSession(
         "SELECT session_id, parent_session_id, workspace_root, title, "
         "name, active_cursor_id, created_at_ms, updated_at_ms, " +
         role_expr + ", " + wt_expr +
-        " FROM sessions WHERE session_id = ?1 OR session_id LIKE (?1 || '%') "
+        " FROM sessions WHERE session_id = ?1 OR "
+        "session_id LIKE (?2 || '%') ESCAPE '\\' "
         "ORDER BY CASE WHEN session_id = ?1 THEN 0 ELSE 1 END, "
         "updated_at_ms DESC LIMIT 1;";
     StmtGuard g;
@@ -990,8 +991,20 @@ Result<SessionSnapshot> SqliteSessionStore::LoadSession(
                                             std::string{session_id_or_locator} +
                                             "' does not exist");
     }
+    // Prefix matching treats the id literally: `\`, `%`, and `_` in the
+    // requested id never act as LIKE wildcards.
+    std::string like_prefix;
+    like_prefix.reserve(target.size());
+    for (const char ch : target) {
+      if (ch == '\\' || ch == '%' || ch == '_') {
+        like_prefix.push_back('\\');
+      }
+      like_prefix.push_back(ch);
+    }
     sqlite3_bind_text(g.stmt, 1, target.data(), static_cast<int>(target.size()),
                       SQLITE_STATIC);
+    sqlite3_bind_text(g.stmt, 2, like_prefix.data(),
+                      static_cast<int>(like_prefix.size()), SQLITE_STATIC);
     if (sqlite3_step(g.stmt) != SQLITE_ROW) {
       return Fail(ErrorCode::kNotFound, "session '" +
                                             std::string{session_id_or_locator} +
