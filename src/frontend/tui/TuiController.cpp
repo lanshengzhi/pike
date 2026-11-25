@@ -263,6 +263,10 @@ void TuiController::Start() {
 
   subscription_ = channel_.Subscribe(
       [this](const pike::session::ReadModelEvent& event) { OnEvent(event); });
+  error_subscription_ = channel_.SubscribeErrors(
+      [this](const pike::Error& err, bool disconnected) {
+        OnChannelError(err, disconnected);
+      });
 
   bool should_prompt_trust = prompt_project_trust_on_startup_;
   if (!should_prompt_trust && !has_cli_trust_override_ &&
@@ -301,6 +305,7 @@ void TuiController::Stop() {
   active_model_refresh_op_.Cancel();
   active_model_refresh_op_ = {};
   host_.SetKeepAwake(false);
+  error_subscription_ = {};
   subscription_ = {};
   renderer_.CloseSearch();
   renderer_.EndScrollbarDrag();

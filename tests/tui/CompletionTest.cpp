@@ -389,3 +389,53 @@ TEST_CASE(
                         return item.insert == "/model";
                       }) == 1);
 }
+
+TEST_CASE(
+    "Completion: skips heavy directories, clamps max_entries to 10000, and "
+    "caches workspace scans across keystrokes") {
+  TempDir workspace{"/tmp/pike-completion-cache-XXXXXX"};
+  REQUIRE(!workspace.Path().empty());
+
+  const std::vector<std::string> skipped_dirs{
+      ".git", "node_modules", "build", "out",         ".cache", ".venv",
+      "venv", "target",       "dist",  "__pycache__", "vendor"};
+  for (const std::string& d : skipped_dirs) {
+    WriteFile(workspace.Path() + "/" + d + "/ignored.cpp");
+  }
+  WriteFile(workspace.Path() + "/src/alpha.cpp");
+  WriteFile(workspace.Path() + "/src/alphabet.cpp");
+
+  pike::tui::ClearFileCompletionCacheForTest();
+  const std::uint64_t walks_initial =
+      pike::tui::FileCompletionWalkCountForTest();
+
+  FileSearchLimits limits;
+  const std::vector<std::string> all =
+      Inserts(CompleteFilePaths("", workspace.Path(), limits));
+  CHECK(all ==
+        std::vector<std::string>{"src/", "src/alpha.cpp", "src/alphabet.cpp"});
+
+  const std::uint64_t walks_after_first =
+      pike::tui::FileCompletionWalkCountForTest();
+  CHECK(walks_after_first == walks_initial + 1);
+
+  // Subsequent keystrokes (`@a`, `@al`, `@alp`) reuse the cached workspace
+  // scan without re-walking the directory tree!
+  CHECK(!CompleteFilePaths("a", workspace.Path(), limits).empty());
+  CHECK(!CompleteFilePaths("al", workspace.Path(), limits).empty());
+  CHECK(!CompleteFilePaths("alp", workspace.Path(), limits).empty());
+  CHECK(pike::tui::FileCompletionWalkCountForTest() == walks_after_first);
+
+  // Requesting max_entries > 10000 clamps to 10000 and hits the same cache key.
+  FileSearchLimits huge_limits;
+  huge_limits.max_entries = 250000;
+  CHECK(!CompleteFilePaths("alpha", workspace.Path(), huge_limits).empty());
+  CHECK(pike::tui::FileCompletionWalkCountForTest() == walks_after_first);
+
+  // Clearing the cache resets the counter and forces a fresh walk on the next
+  // query.
+  pike::tui::ClearFileCompletionCacheForTest();
+  CHECK(pike::tui::FileCompletionWalkCountForTest() == 0);
+  CHECK(!CompleteFilePaths("alpha", workspace.Path(), limits).empty());
+  CHECK(pike::tui::FileCompletionWalkCountForTest() == 1);
+}

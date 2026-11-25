@@ -650,7 +650,10 @@ bool TuiController::HandleImmediateSlash(const std::string& command,
             : (argument == "session" || argument == "always"
                    ? pike::session::ApprovalDecision::kApproveForSession
                    : pike::session::ApprovalDecision::kApproveOnce);
-    SubmitApprovalDecision(decision);
+    const std::string approval_id = base_.pending_approval
+                                        ? base_.pending_approval->approval_id
+                                        : std::string{};
+    SubmitApprovalDecision(decision, approval_id);
     return true;
   }
   if (command == "/detach") {

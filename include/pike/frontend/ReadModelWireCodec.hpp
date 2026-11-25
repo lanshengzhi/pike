@@ -6,13 +6,20 @@
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/Result.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
 
 namespace pike::frontend {
+
+// Maximum inbound single-line NDJSON frame size (32 MiB) enforced across
+// `DaemonServer`, `UnixSocketSessionChannel`, and `RunAcpStdio`.
+inline constexpr std::size_t kMaxDaemonFrameBytes =
+    std::size_t{32} * 1024U * 1024U;
 
 // Compact single-line NDJSON codec for `ReadModelEvent` (`pike exec --json`)
 // and native `DaemonServer` <-> `UnixSocketSessionChannel` protocol frames.
@@ -36,10 +43,15 @@ struct DaemonClientCommand {
   pike::session::SessionCommand command{};
 };
 
+struct DaemonClientRefreshModels {
+  std::uint64_t req_id{0};
+};
+
 struct DaemonClientDetach {};
 
 using DaemonClientFrame =
-    std::variant<DaemonClientAttach, DaemonClientCommand, DaemonClientDetach>;
+    std::variant<DaemonClientAttach, DaemonClientCommand,
+                 DaemonClientRefreshModels, DaemonClientDetach>;
 
 [[nodiscard]] std::string SerializeDaemonClientFrame(
     const DaemonClientFrame& frame);
@@ -60,14 +72,25 @@ struct DaemonServerAck {
   bool ok{true};
   std::string error_code{};
   std::string error_message{};
+  std::optional<std::vector<std::string>> active_tools{};
 };
 
 struct DaemonServerEvent {
   pike::session::ReadModelEvent event{};
+  std::optional<std::vector<std::string>> active_tools{};
+};
+
+struct DaemonServerModelsRefreshed {
+  std::uint64_t req_id{0};
+  bool ok{true};
+  std::string error_code{};
+  std::string error_message{};
+  std::vector<pike::ai::ModelInfo> available_models{};
 };
 
 using DaemonServerFrame =
-    std::variant<DaemonServerAttached, DaemonServerAck, DaemonServerEvent>;
+    std::variant<DaemonServerAttached, DaemonServerAck, DaemonServerEvent,
+                 DaemonServerModelsRefreshed>;
 
 [[nodiscard]] std::string SerializeDaemonServerFrame(
     const DaemonServerFrame& frame);

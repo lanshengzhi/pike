@@ -22,7 +22,8 @@ bool InProcessSessionChannel::IsConnected() const noexcept {
 }
 
 pike::session::ReadModelBase InProcessSessionChannel::Snapshot() const {
-  return runtime_.Session().Snapshot();
+  const auto& snap = runtime_.Session().Snapshot();
+  return snap;
 }
 
 pike::Result<void> InProcessSessionChannel::Submit(
@@ -38,6 +39,11 @@ ChannelSubscription InProcessSessionChannel::Subscribe(EventCallback callback) {
   auto sub = std::make_shared<pike::session::ReadModelSubscription>(
       runtime_.Session().Subscribe(0, std::move(callback)));
   return ChannelSubscription{[sub]() { sub->Reset(); }};
+}
+
+ChannelSubscription InProcessSessionChannel::SubscribeErrors(
+    ErrorCallback /*callback*/) {
+  return {};
 }
 
 const std::vector<pike::ai::ModelInfo>&

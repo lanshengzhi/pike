@@ -71,10 +71,10 @@ struct CompletionInsertion {
     const CompletionRequest& request, const CompletionItem& item);
 
 // Traversal bounds for @path completion. Traversal stops after max_entries
-// directory entries, never descends past max_depth, and returns at most
-// max_results candidates.
+// directory entries (capped at 10,000), never descends past max_depth, and
+// returns at most max_results candidates.
 struct FileSearchLimits {
-  int max_entries{2000};
+  int max_entries{10000};
   int max_depth{8};
   std::size_t max_results{50};
 };
@@ -100,11 +100,16 @@ struct ExtraSlashCommand {
     std::span<const ExtraSlashCommand> extra_commands = {});
 
 // Bounded, workspace-confined relative path completion. Directory symlinks are
-// listed but never followed, `.git` and `node_modules` are skipped, and the
-// result is ranked by FuzzyMatch score (ties broken lexicographically) and
-// capped at limits.max_results.
+// listed but never followed, heavy build/dependency directories are skipped,
+// workspace scans are cached briefly by steady_clock TTL, and results are
+// ranked by FuzzyMatch score (ties broken lexicographically) and capped at
+// limits.max_results.
 [[nodiscard]] std::vector<CompletionItem> CompleteFilePaths(
     std::string_view prefix, const std::string& workspace_root,
     const FileSearchLimits& limits);
+
+// Deterministic test hooks for workspace completion scan caching.
+void ClearFileCompletionCacheForTest() noexcept;
+[[nodiscard]] std::uint64_t FileCompletionWalkCountForTest() noexcept;
 
 }  // namespace pike::tui
