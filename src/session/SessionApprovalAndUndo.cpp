@@ -72,128 +72,127 @@ std::string FormatBackgroundCompletionMessage(
   return msg;
 }
 
-pike::Task<pike::Status> RunWorkspaceRestoreTask(pike::EventLoop& loop,
-                                                 pike::ProcDriver& procs,
-                                                 std::string workspace_root,
-                                                 std::string snapshots_dir,
-                                                 std::string tree_sha) {
+pike::Task<pike::Status> RunWorkspaceRestoreTask(
+    pike::EventLoop& loop, pike::ProcDriver& procs, std::string workspace_root,
+    std::string snapshots_dir, pike::OffloadPool* offload_pool,
+    std::string tree_sha) {
   pike::WorkspaceSnapshotter snapshotter{loop, procs, std::move(workspace_root),
-                                         std::move(snapshots_dir)};
+                                         std::move(snapshots_dir),
+                                         offload_pool};
   co_return co_await snapshotter.RestoreTree(tree_sha);
 }
 
 }  // namespace
 
-class SessionCoordinator::Impl::ApprovalAwaiter {
- public:
-  ApprovalAwaiter(Impl& impl, PendingApproval approval,
-                  pike::CancelToken token) noexcept
-      : impl_(impl), approval_(std::move(approval)), token_(std::move(token)) {}
-
-  ~ApprovalAwaiter() {
-    cancel_reg_.Reset();
-    if (resume_timer_id_ != 0) {
-      (void)impl_.loop.CancelTimer(resume_timer_id_);
-      resume_timer_id_ = 0;
-    }
-    if (impl_.active_approval.has_value() &&
-        impl_.active_approval->approval_id == approval_.approval_id) {
-      impl_.active_approval.reset();
-      if (*impl_.alive) {
-        impl_.Publish(ApprovalResolved{
-            .approval_id = approval_.approval_id,
-            .decision = ApprovalDecision::kReject,
-        });
-      }
-    }
+std::string SessionCoordinator::Impl::EnqueueApprovalWait(
+    PendingApproval approval, bool record_local_policy_decision,
+    std::move_only_function<void(pike::Result<ApprovalDecision>)> on_decision) {
+  if (approval.approval_id.empty()) {
+    approval.approval_id = "appr_" + std::to_string(++next_approval_seq);
   }
-
-  ApprovalAwaiter(const ApprovalAwaiter&) = delete;
-  ApprovalAwaiter& operator=(const ApprovalAwaiter&) = delete;
-  ApprovalAwaiter(ApprovalAwaiter&&) = delete;
-  ApprovalAwaiter& operator=(ApprovalAwaiter&&) = delete;
-
-  [[nodiscard]] bool await_ready() noexcept {
-    if (token_.IsCancelled() || impl_.IsInterruptRequested()) {
-      result_ =
-          pike::Fail(pike::ErrorCode::kCancelled, "tool approval cancelled");
-      return true;
-    }
-    return false;
+  const std::string assigned_id = approval.approval_id;
+  approval_queue.push_back(QueuedApprovalWait{
+      .approval = std::move(approval),
+      .record_local_policy_decision = record_local_policy_decision,
+      .complete = std::move(on_decision),
+  });
+  if (approval_queue.size() == 1 && *alive) {
+    Publish(ApprovalRequested{.approval = approval_queue.front().approval});
   }
+  return assigned_id;
+}
 
-  void await_suspend(std::coroutine_handle<> awaiting) {
-    continuation_ = awaiting;
-    impl_.Publish(ApprovalRequested{.approval = approval_});
-    impl_.active_approval = ActiveApprovalWait{
-        .approval_id = approval_.approval_id,
-        .risk_category = approval_.risk_category,
-        .complete =
-            [this](pike::Result<ApprovalDecision> res) {
-              Complete(std::move(res));
-            },
-    };
-    if (token_.CanBeCancelled()) {
-      cancel_reg_ = token_.OnCancel([this]() {
-        Complete(
-            pike::Fail(pike::ErrorCode::kCancelled, "tool approval cancelled"));
+void SessionCoordinator::Impl::CancelApprovalWait(
+    std::string_view approval_id) {
+  if (approval_id.empty() || approval_queue.empty()) {
+    return;
+  }
+  for (std::size_t i = 0; i < approval_queue.size(); ++i) {
+    if (approval_queue[i].approval.approval_id != approval_id) {
+      continue;
+    }
+    const bool was_head = (i == 0);
+    const std::string removed_id = approval_queue[i].approval.approval_id;
+    approval_queue.erase(approval_queue.begin() +
+                         static_cast<std::ptrdiff_t>(i));
+    if (was_head && *alive) {
+      Publish(ApprovalResolved{
+          .approval_id = removed_id,
+          .decision = ApprovalDecision::kReject,
       });
-    }
-  }
-
-  [[nodiscard]] pike::Result<ApprovalDecision> await_resume() {
-    cancel_reg_.Reset();
-    return std::move(result_);
-  }
-
- private:
-  void Complete(pike::Result<ApprovalDecision> res) {
-    if (completed_) {
-      return;
-    }
-    completed_ = true;
-    result_ = std::move(res);
-    cancel_reg_.Reset();
-    if (impl_.active_approval.has_value() &&
-        impl_.active_approval->approval_id == approval_.approval_id) {
-      impl_.active_approval.reset();
-      if (!result_.has_value() && *impl_.alive) {
-        impl_.Publish(ApprovalResolved{
-            .approval_id = approval_.approval_id,
-            .decision = ApprovalDecision::kReject,
-        });
+      if (!approval_queue.empty()) {
+        Publish(ApprovalRequested{.approval = approval_queue.front().approval});
       }
     }
-    resume_timer_id_ = impl_.loop.ScheduleTimerAfter(
-        pike::EventLoop::Milliseconds{0}, [this]() {
-          resume_timer_id_ = 0;
-          continuation_.resume();
-        });
+    return;
+  }
+}
+
+void SessionCoordinator::Impl::CancelAllApprovals(bool include_local) {
+  if (approval_queue.empty()) {
+    return;
+  }
+  std::vector<std::move_only_function<void(pike::Result<ApprovalDecision>)>>
+      cancelled_callbacks;
+  bool cancelled_head = false;
+  std::string head_id;
+
+  for (auto it = approval_queue.begin(); it != approval_queue.end();) {
+    if (!include_local && it->record_local_policy_decision) {
+      ++it;
+      continue;
+    }
+    if (it == approval_queue.begin()) {
+      cancelled_head = true;
+      head_id = it->approval.approval_id;
+    }
+    if (it->complete) {
+      cancelled_callbacks.push_back(std::move(it->complete));
+    }
+    it = approval_queue.erase(it);
   }
 
-  Impl& impl_;
-  PendingApproval approval_;
-  pike::CancelToken token_;
-  pike::CancelToken::Registration cancel_reg_{};
-  pike::OpId resume_timer_id_{0};
-  std::coroutine_handle<> continuation_{};
-  pike::Result<ApprovalDecision> result_{ApprovalDecision::kReject};
-  bool completed_{false};
-};
+  if (cancelled_head && *alive) {
+    Publish(ApprovalResolved{
+        .approval_id = head_id,
+        .decision = ApprovalDecision::kReject,
+    });
+    if (!approval_queue.empty()) {
+      Publish(ApprovalRequested{.approval = approval_queue.front().approval});
+    }
+  }
+
+  for (auto& cb : cancelled_callbacks) {
+    if (cb) {
+      cb(pike::Fail(pike::ErrorCode::kCancelled, "tool approval cancelled"));
+    }
+  }
+}
+
+void SessionCoordinator::Impl::RepublishPendingApprovalIfNeeded() {
+  if (*alive && !approval_queue.empty() &&
+      !broker.State().pending_approval.has_value()) {
+    broker.Publish(
+        ApprovalRequested{.approval = approval_queue.front().approval});
+  }
+}
 
 PolicyVerdict SessionCoordinator::Impl::EvaluateToolPolicy(
     const pike::tools::ToolCallRequest& call) const {
   return policy_gate.Evaluate(call.name, call.arguments);
 }
 
-pike::Task<pike::Result<ApprovalDecision>>
-SessionCoordinator::Impl::AwaitToolApproval(PendingApproval approval,
-                                            pike::CancelToken token) {
-  if (approval.approval_id.empty()) {
-    approval.approval_id = "appr_" + std::to_string(++next_approval_seq);
-  }
-  co_return co_await ApprovalAwaiter{*this, std::move(approval),
-                                     std::move(token)};
+std::string SessionCoordinator::Impl::EnqueueLocalApproval(
+    PendingApproval approval,
+    std::move_only_function<void(pike::Result<ApprovalDecision>)> on_decision) {
+  return EnqueueApprovalWait(std::move(approval),
+                             /*record_local_policy_decision=*/true,
+                             std::move(on_decision));
+}
+
+void SessionCoordinator::Impl::CancelLocalApproval(
+    std::string_view approval_id) {
+  CancelApprovalWait(approval_id);
 }
 
 std::string SessionCoordinator::Impl::ResolveWorkspaceRootForSnapshots() const {
@@ -204,20 +203,6 @@ std::string SessionCoordinator::Impl::ResolveWorkspaceRootForSnapshots() const {
     return broker.State().cwd;
   }
   return config.user_bash_working_directory;
-}
-
-pike::Task<pike::Result<std::optional<std::string>>>
-SessionCoordinator::Impl::CaptureWorkspaceTree(pike::CancelToken token) {
-  if (config.snapshots_dir.empty()) {
-    co_return std::optional<std::string>{std::nullopt};
-  }
-  const std::string ws = ResolveWorkspaceRootForSnapshots();
-  if (ws.empty()) {
-    co_return std::optional<std::string>{std::nullopt};
-  }
-  pike::WorkspaceSnapshotter snapshotter{loop, snapshot_procs, ws,
-                                         config.snapshots_dir};
-  co_return co_await snapshotter.CaptureTree(std::move(token));
 }
 
 void SessionCoordinator::Impl::AttachBackgroundProcessObserver() {
@@ -313,7 +298,7 @@ void SessionCoordinator::Impl::StartWorkspaceRestore(std::string tree_sha) {
   pike::AsyncOp op = pike::StartTask(
       loop,
       RunWorkspaceRestoreTask(loop, snapshot_procs, ws, config.snapshots_dir,
-                              std::move(tree_sha)),
+                              config.offload_pool, std::move(tree_sha)),
       [this, alive_ref, sha = std::move(sha_copy)](pike::Status st) {
         if (!*alive_ref) {
           return;
@@ -337,27 +322,34 @@ void SessionCoordinator::Impl::StartWorkspaceRestore(std::string tree_sha) {
 
 Result<void> SessionCoordinator::Impl::SubmitResolveApproval(
     const ResolveApproval& command) {
-  if (!active_approval.has_value()) {
+  if (approval_queue.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
                 "no tool call is awaiting approval");
   }
+  const QueuedApprovalWait& current = approval_queue.front();
   if (!command.approval_id.empty() &&
-      command.approval_id != active_approval->approval_id) {
+      command.approval_id != current.approval.approval_id) {
     return Fail(ErrorCode::kInvalidArgument,
                 "approval_id '" + command.approval_id +
                     "' does not match pending approval '" +
-                    active_approval->approval_id + "'");
+                    current.approval.approval_id + "'");
   }
-  const std::string approval_id = active_approval->approval_id;
-  policy_gate.RecordDecision(active_approval->risk_category, command.decision);
-  auto complete = std::move(active_approval->complete);
-  active_approval.reset();
+  QueuedApprovalWait resolved_wait = std::move(approval_queue.front());
+  approval_queue.pop_front();
+
+  if (resolved_wait.record_local_policy_decision) {
+    policy_gate.RecordDecision(resolved_wait.approval.risk_category,
+                               command.decision);
+  }
   Publish(ApprovalResolved{
-      .approval_id = approval_id,
+      .approval_id = resolved_wait.approval.approval_id,
       .decision = command.decision,
   });
-  if (complete) {
-    complete(command.decision);
+  if (!approval_queue.empty()) {
+    Publish(ApprovalRequested{.approval = approval_queue.front().approval});
+  }
+  if (resolved_wait.complete) {
+    resolved_wait.complete(command.decision);
   }
   return Ok();
 }

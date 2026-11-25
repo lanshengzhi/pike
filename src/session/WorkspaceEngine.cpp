@@ -1,11 +1,14 @@
 #include "pike/session/WorkspaceEngine.hpp"
 
 #include "GeneratedId.hpp"
+#include "ReadModelBroker.hpp"
 #include "SqliteSessionStore.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
+#include "pike/config/ContextFiles.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/ProcDriver.hpp"
+#include "pike/support/WorkspaceSnapshotter.hpp"
 
 #include <unistd.h>
 
@@ -177,18 +180,17 @@ class GitProcAwaiter {
   std::shared_ptr<SharedState> state_{};
 };
 
-pike::Task<GitExecResult> RunGit(pike::ProcDriver& procs,
-                                 std::vector<std::string> argv,
-                                 std::string working_dir,
-                                 pike::CancelToken token) {
-  co_return co_await GitProcAwaiter{procs, std::move(argv),
-                                    std::move(working_dir), std::move(token)};
+GitProcAwaiter RunGit(pike::ProcDriver& procs, std::vector<std::string> argv,
+                      std::string working_dir, pike::CancelToken token) {
+  return GitProcAwaiter{procs, std::move(argv), std::move(working_dir),
+                        std::move(token)};
 }
 
 class RunCompletionAwaiter {
  public:
-  RunCompletionAwaiter(SessionCoordinator& coordinator, pike::CancelToken token)
-      : coordinator_(coordinator), token_(std::move(token)) {}
+  RunCompletionAwaiter(pike::EventLoop& loop, SessionCoordinator& coordinator,
+                       pike::CancelToken token)
+      : loop_(loop), coordinator_(coordinator), token_(std::move(token)) {}
 
   RunCompletionAwaiter(const RunCompletionAwaiter&) = delete;
   RunCompletionAwaiter& operator=(const RunCompletionAwaiter&) = delete;
@@ -200,6 +202,10 @@ class RunCompletionAwaiter {
     if (state_ != nullptr) {
       state_->detached = true;
       state_->sub.Reset();
+      if (state_->resume_timer != 0) {
+        (void)loop_.CancelTimer(state_->resume_timer);
+        state_->resume_timer = 0;
+      }
     }
   }
 
@@ -211,42 +217,51 @@ class RunCompletionAwaiter {
     state->suspending = true;
     state_ = state;
 
+    pike::EventLoop* loop_ptr = &loop_;
     SessionCoordinator* coord_ptr = &coordinator_;
-    state->sub = coordinator_.Subscribe(128, [state](const ReadModelEvent& ev) {
-      if (state->done) {
-        return;
+    auto schedule_resume = [loop_ptr, state]() {
+      state->sub.Reset();
+      if (!state->suspending && !state->detached && state->awaiting) {
+        state->resume_timer = loop_ptr->ScheduleTimerAfter(
+            pike::EventLoop::Milliseconds{0}, [state]() {
+              state->resume_timer = 0;
+              if (!state->detached && state->awaiting) {
+                const auto h = state->awaiting;
+                state->awaiting = {};
+                h.resume();
+              }
+            });
       }
-      const auto* patch = std::get_if<ReadModelPatch>(&ev);
-      if (patch == nullptr) {
-        return;
-      }
-      if (const auto* fin = std::get_if<RunFinished>(&patch->payload)) {
-        state->done = true;
-        state->outcome = *fin;
-        if (!state->suspending && !state->detached && state->awaiting) {
-          const auto h = state->awaiting;
-          state->awaiting = {};
-          h.resume();
-        }
-      } else if (std::holds_alternative<SessionClosed>(patch->payload)) {
-        state->done = true;
-        state->outcome = RunFinished{
-            .outcome = RunOutcome::kAborted,
-            .error_code = "Cancelled",
-            .error_message = "child session closed",
-        };
-        if (!state->suspending && !state->detached && state->awaiting) {
-          const auto h = state->awaiting;
-          state->awaiting = {};
-          h.resume();
-        }
-      }
-    });
+    };
 
-    if (!state->done &&
-        coordinator_.Snapshot().status != SessionStatus::kRunning &&
+    state->sub = coordinator_.Subscribe(
+        kLiveOnlySubscription,
+        [state, schedule_resume](const ReadModelEvent& ev) {
+          if (state->done) {
+            return;
+          }
+          const auto* patch = std::get_if<ReadModelPatch>(&ev);
+          if (patch == nullptr) {
+            return;
+          }
+          if (const auto* fin = std::get_if<RunFinished>(&patch->payload)) {
+            state->done = true;
+            state->outcome = *fin;
+            schedule_resume();
+          } else if (std::holds_alternative<SessionClosed>(patch->payload)) {
+            state->done = true;
+            state->outcome = RunFinished{
+                .outcome = RunOutcome::kAborted,
+                .error_code = "Cancelled",
+                .error_message = "child session closed",
+            };
+            schedule_resume();
+          }
+        });
+
+    const ReadModelBase& snap = coordinator_.Snapshot();
+    if (!state->done && snap.status != SessionStatus::kRunning &&
         !coordinator_.HasActiveWork()) {
-      const ReadModelBase snap = coordinator_.Snapshot();
       if (snap.prompt_runs > 0) {
         state->done = true;
         state->outcome = RunFinished{
@@ -278,6 +293,10 @@ class RunCompletionAwaiter {
     cancel_reg_.Reset();
     if (state_ != nullptr) {
       state_->sub.Reset();
+      if (state_->resume_timer != 0) {
+        (void)loop_.CancelTimer(state_->resume_timer);
+        state_->resume_timer = 0;
+      }
       return std::move(state_->outcome);
     }
     return RunFinished{.outcome = RunOutcome::kAborted};
@@ -287,12 +306,14 @@ class RunCompletionAwaiter {
   struct SharedState {
     std::coroutine_handle<> awaiting{};
     ReadModelSubscription sub{};
+    pike::OpId resume_timer{0};
     RunFinished outcome{};
     bool suspending{false};
     bool done{false};
     bool detached{false};
   };
 
+  pike::EventLoop& loop_;
   SessionCoordinator& coordinator_;
   pike::CancelToken token_;
   pike::CancelToken::Registration cancel_reg_{};
@@ -342,6 +363,7 @@ std::string_view SystemPromptForSubagent(pike::tools::SubagentRole role) {
 struct WorkspaceEngine::Impl {
   struct ManagedSession {
     std::string initial_session_id{};
+    std::string active_session_id{};
     std::string parent_session_id{};
     std::string agent_role{"root"};
     std::string workspace_root{};
@@ -355,6 +377,8 @@ struct WorkspaceEngine::Impl {
     std::string parent_repo{};
     std::string worktree_path{};
     std::string child_session_id{};
+    std::string base_tree_sha{};
+    std::string base_head_sha{};
   };
 
   struct SubagentTrack {
@@ -364,6 +388,8 @@ struct WorkspaceEngine::Impl {
     std::string task{};
     std::string model{};
     std::string worktree_path{};
+    std::string base_tree_sha{};
+    std::string base_head_sha{};
     bool finished{false};
     pike::tools::SubagentRunResult final_result{};
     pike::CancelSource cancel_src{};
@@ -410,13 +436,22 @@ struct WorkspaceEngine::Impl {
   Impl(Impl&&) = delete;
   Impl& operator=(Impl&&) = delete;
 
+  static std::string_view ActiveIdOf(const ManagedSession& entry) noexcept {
+    if (entry.coordinator != nullptr) {
+      return entry.coordinator->Snapshot().session_id;
+    }
+    return !entry.active_session_id.empty()
+               ? std::string_view{entry.active_session_id}
+               : std::string_view{entry.initial_session_id};
+  }
+
   ManagedSession* FindManaged(std::string_view session_id) noexcept {
     if (session_id.empty()) {
       return nullptr;
     }
     for (const auto& entry : sessions) {
-      if (entry->coordinator &&
-          entry->coordinator->Snapshot().session_id == session_id) {
+      if (ActiveIdOf(*entry) == session_id) {
+        entry->active_session_id = std::string{ActiveIdOf(*entry)};
         return entry.get();
       }
     }
@@ -434,8 +469,7 @@ struct WorkspaceEngine::Impl {
       return nullptr;
     }
     for (const auto& entry : sessions) {
-      if (entry->coordinator &&
-          entry->coordinator->Snapshot().session_id == session_id) {
+      if (ActiveIdOf(*entry) == session_id) {
         return entry.get();
       }
     }
@@ -445,6 +479,24 @@ struct WorkspaceEngine::Impl {
       }
     }
     return nullptr;
+  }
+
+  Status CloseManagedSession(std::string_view session_id) {
+    for (auto it = sessions.begin(); it != sessions.end(); ++it) {
+      const std::string_view cur_id = ActiveIdOf(**it);
+      if (cur_id == session_id || (*it)->initial_session_id == session_id) {
+        if ((*it)->coordinator &&
+            (*it)->coordinator->Snapshot().status != SessionStatus::kClosed) {
+          (void)(*it)->coordinator->Submit(SessionCommand{InterruptRun{}});
+          (void)(*it)->coordinator->Submit(
+              SessionCommand{pike::session::CloseSession{}});
+        }
+        sessions.erase(it);
+        return Ok();
+      }
+    }
+    return Fail(ErrorCode::kNotFound,
+                "session '" + std::string{session_id} + "' is not open");
   }
 
   std::string WorktreesBaseDir() const {
@@ -457,6 +509,13 @@ struct WorkspaceEngine::Impl {
       tmp = "/tmp";
     }
     return (tmp / ("pike-worktrees-" + std::to_string(::getuid()))).string();
+  }
+
+  std::string SnapshotsDirForWorktrees() const {
+    if (!state_dir.empty()) {
+      return pike::config::SnapshotsDir(state_dir);
+    }
+    return (fs::path{WorktreesBaseDir()} / ".snapshots").string();
   }
 
   void WireSubagentHandlers(ManagedSession& entry) {
@@ -508,11 +567,26 @@ struct WorkspaceEngine::Impl {
       spec.cwd = detail::NormalizePath(spec.cwd);
     }
 
-    if (tool_cfg.workspace_root.empty()) {
-      tool_cfg.workspace_root = ws;
+    tool_cfg.workspace_root = ws;
+    if (spec.agent_role != "explore") {
+      tool_cfg.sandbox.workspace_root = ws;
+    }
+    if (tool_cfg.offload_pool == nullptr) {
+      tool_cfg.offload_pool = &offload_pool;
     }
     if (tool_cfg.artifacts_dir.empty() && !state_dir.empty()) {
       tool_cfg.artifacts_dir = pike::config::ArtifactsDir(state_dir);
+    }
+
+    sess_cfg.sandbox.workspace_root = tool_cfg.sandbox.workspace_root;
+    sess_cfg.user_bash_working_directory = ws;
+    if (sess_cfg.offload_pool == nullptr) {
+      sess_cfg.offload_pool = &offload_pool;
+    }
+    if (sess_cfg.resources.has_value() &&
+        detail::NormalizePath(sess_cfg.resources->cwd) != ws) {
+      sess_cfg.resources->cwd = ws;
+      sess_cfg.initial_resources.reset();
     }
 
     auto entry = std::make_unique<ManagedSession>();
@@ -541,7 +615,9 @@ struct WorkspaceEngine::Impl {
                                 std::move(sess_cfg), std::move(spec)));
     }
 
-    entry->initial_session_id = coordinator->Snapshot().session_id;
+    const std::string& sid = coordinator->Snapshot().session_id;
+    entry->initial_session_id = sid;
+    entry->active_session_id = sid;
     entry->coordinator = std::move(coordinator);
     ManagedSession* raw = entry.get();
     sessions.push_back(std::move(entry));
@@ -561,7 +637,8 @@ struct WorkspaceEngine::Impl {
       return {};
     }
 
-    const std::string caller_sid = caller.coordinator->Snapshot().session_id;
+    const ReadModelBase& caller_snap = caller.coordinator->Snapshot();
+    const std::string caller_sid = caller_snap.session_id;
     const std::string child_id = detail::GenerateSessionId();
     const std::size_t child_depth = caller.subagent_depth + 1;
 
@@ -570,7 +647,7 @@ struct WorkspaceEngine::Impl {
     track->parent_session_id = caller_sid;
     track->role = req.role;
     track->task = req.task;
-    track->model = req.model.value_or(caller.coordinator->Snapshot().model);
+    track->model = req.model.value_or(caller_snap.model);
     subagents.emplace(child_id, track);
 
     auto call_done =
@@ -649,7 +726,13 @@ struct WorkspaceEngine::Impl {
     }
   }
 
-  pike::Task<std::optional<std::string>> ProvisionWorkerWorktree(
+  struct ProvisionedWorktree {
+    std::string path{};
+    std::string base_tree_sha{};
+    std::string base_head_sha{};
+  };
+
+  pike::Task<std::optional<ProvisionedWorktree>> ProvisionWorkerWorktree(
       std::string parent_ws, std::string agent_id, pike::CancelToken token) {
     const std::shared_ptr<bool> is_alive = alive;
     const GitExecResult check_head = co_await RunGit(
@@ -659,14 +742,31 @@ struct WorkspaceEngine::Impl {
       co_return std::nullopt;
     }
     if (!check_head.ok) {
-      co_return std::string{};
+      co_return ProvisionedWorktree{};
     }
+    std::string base_head_sha = TrimOutput(check_head.stdout_text);
+
     const std::string wt_base = WorktreesBaseDir();
     std::error_code ec;
     fs::create_directories(fs::path{wt_base}, ec);
     if (ec) {
-      co_return std::string{};
+      co_return ProvisionedWorktree{};
     }
+
+    const std::string snapshots_dir = SnapshotsDirForWorktrees();
+    std::string base_tree_sha;
+    {
+      pike::WorkspaceSnapshotter parent_snap{loop, git_procs, parent_ws,
+                                             snapshots_dir, &offload_pool};
+      auto cap = co_await parent_snap.CaptureTree(token);
+      if (!*is_alive || token.IsCancelled()) {
+        co_return std::nullopt;
+      }
+      if (cap.has_value() && cap->has_value() && !(*cap)->empty()) {
+        base_tree_sha = std::move(**cap);
+      }
+    }
+
     const std::string candidate = (fs::path{wt_base} / agent_id).string();
     fs::remove_all(fs::path{candidate}, ec);
     const GitExecResult add_wt =
@@ -678,15 +778,69 @@ struct WorkspaceEngine::Impl {
       co_return std::nullopt;
     }
     if (!add_wt.ok) {
-      co_return std::string{};
+      co_return ProvisionedWorktree{};
     }
+
     std::string normalized = detail::NormalizePath(candidate);
+    if (!base_tree_sha.empty()) {
+      pike::WorkspaceSnapshotter child_snap{loop, git_procs, normalized,
+                                            snapshots_dir, &offload_pool};
+      const Status restored =
+          co_await child_snap.RestoreTree(base_tree_sha, token);
+      if (!*is_alive || token.IsCancelled()) {
+        (void)co_await RunGit(git_procs,
+                              {"git", "-C", parent_ws, "worktree", "remove",
+                               "--force", normalized},
+                              parent_ws, pike::CancelToken{});
+        fs::remove_all(fs::path{normalized}, ec);
+        co_return std::nullopt;
+      }
+      if (!restored.has_value()) {
+        base_tree_sha.clear();
+      }
+    }
+
     managed_worktrees.push_back(ManagedWorktree{
         .parent_repo = parent_ws,
         .worktree_path = normalized,
         .child_session_id = agent_id,
+        .base_tree_sha = base_tree_sha,
+        .base_head_sha = base_head_sha,
     });
-    co_return normalized;
+    co_return ProvisionedWorktree{
+        .path = std::move(normalized),
+        .base_tree_sha = std::move(base_tree_sha),
+        .base_head_sha = std::move(base_head_sha),
+    };
+  }
+
+  pike::Task<Status> CleanupWorktreeImpl(std::string worktree_path,
+                                         pike::CancelToken token) {
+    std::vector<ManagedWorktree> snapshot = managed_worktrees;
+    const std::string norm = detail::NormalizePath(worktree_path);
+    if (norm.empty()) {
+      co_return Fail(ErrorCode::kInvalidArgument,
+                     "worktree_path must not be empty");
+    }
+    std::string parent_repo;
+    for (const ManagedWorktree& wt : snapshot) {
+      if (detail::PathsEqual(wt.worktree_path, norm)) {
+        parent_repo = wt.parent_repo;
+        break;
+      }
+    }
+    std::erase_if(managed_worktrees, [&](const ManagedWorktree& wt) {
+      return detail::PathsEqual(wt.worktree_path, norm);
+    });
+    if (!parent_repo.empty()) {
+      (void)co_await RunGit(
+          git_procs,
+          {"git", "-C", parent_repo, "worktree", "remove", "--force", norm},
+          parent_repo, std::move(token));
+    }
+    std::error_code ec;
+    fs::remove_all(fs::path{norm}, ec);
+    co_return Ok();
   }
 
   pike::LinuxSandboxSpec BuildSubagentSandbox(
@@ -716,16 +870,73 @@ struct WorkspaceEngine::Impl {
   struct WorktreeGitSummary {
     std::string status{};
     std::string diff_stat{};
+    bool clean{true};
   };
 
   pike::Task<std::optional<WorktreeGitSummary>> CollectWorktreeGitSummary(
-      std::string worktree_path) {
+      std::string worktree_path, std::string base_tree_sha,
+      std::string base_head_sha, pike::CancelToken token) {
     const std::shared_ptr<bool> is_alive = alive;
     WorktreeGitSummary out;
+
+    const GitExecResult head_res = co_await RunGit(
+        git_procs,
+        {"git", "-C", worktree_path, "rev-parse", "--verify", "HEAD"},
+        worktree_path, token);
+    if (!*is_alive || token.IsCancelled()) {
+      co_return std::nullopt;
+    }
+    const std::string cur_head =
+        head_res.ok ? TrimOutput(head_res.stdout_text) : std::string{};
+    const bool head_moved = !base_head_sha.empty() && !cur_head.empty() &&
+                            cur_head != base_head_sha;
+
+    if (!base_tree_sha.empty()) {
+      pike::WorkspaceSnapshotter wt_snap{loop, git_procs, worktree_path,
+                                         SnapshotsDirForWorktrees(),
+                                         &offload_pool};
+      auto cur_tree = co_await wt_snap.CaptureTree(token);
+      if (!*is_alive || token.IsCancelled()) {
+        co_return std::nullopt;
+      }
+      if (cur_tree.has_value() && cur_tree->has_value() &&
+          !(*cur_tree)->empty()) {
+        const std::string now_sha = std::move(**cur_tree);
+        if (now_sha == base_tree_sha) {
+          out.clean = !head_moved;
+          co_return out;
+        }
+        out.clean = false;
+        const GitExecResult st_res =
+            co_await RunGit(git_procs,
+                            {"git", "-C", worktree_path, "diff",
+                             "--name-status", base_tree_sha, now_sha},
+                            worktree_path, token);
+        if (!*is_alive || token.IsCancelled()) {
+          co_return std::nullopt;
+        }
+        if (st_res.ok) {
+          out.status = TrimOutput(st_res.stdout_text);
+        }
+        const GitExecResult diff_res =
+            co_await RunGit(git_procs,
+                            {"git", "-C", worktree_path, "diff", "--stat",
+                             base_tree_sha, now_sha},
+                            worktree_path, token);
+        if (!*is_alive || token.IsCancelled()) {
+          co_return std::nullopt;
+        }
+        if (diff_res.ok) {
+          out.diff_stat = TrimOutput(diff_res.stdout_text);
+        }
+        co_return out;
+      }
+    }
+
     const GitExecResult st_res = co_await RunGit(
         git_procs, {"git", "-C", worktree_path, "status", "--short"},
-        worktree_path, pike::CancelToken{});
-    if (!*is_alive) {
+        worktree_path, token);
+    if (!*is_alive || token.IsCancelled()) {
       co_return std::nullopt;
     }
     if (st_res.ok) {
@@ -733,13 +944,14 @@ struct WorkspaceEngine::Impl {
     }
     const GitExecResult diff_res = co_await RunGit(
         git_procs, {"git", "-C", worktree_path, "diff", "--stat", "HEAD"},
-        worktree_path, pike::CancelToken{});
-    if (!*is_alive) {
+        worktree_path, token);
+    if (!*is_alive || token.IsCancelled()) {
       co_return std::nullopt;
     }
     if (diff_res.ok) {
       out.diff_stat = TrimOutput(diff_res.stdout_text);
     }
+    out.clean = out.status.empty() && out.diff_stat.empty() && !head_moved;
     co_return out;
   }
 
@@ -783,6 +995,241 @@ struct WorkspaceEngine::Impl {
     });
   }
 
+  struct DelegatedApprovalRelay {
+    Impl* engine{nullptr};
+    std::shared_ptr<bool> engine_alive{};
+    std::string parent_sid{};
+    std::string child_sid{};
+    std::string summary_prefix{};
+    std::unordered_map<std::string, std::string> parent_id_by_child_id{};
+
+    void CancelAllOnParent() {
+      if (engine == nullptr || !engine_alive || !*engine_alive ||
+          parent_id_by_child_id.empty()) {
+        parent_id_by_child_id.clear();
+        return;
+      }
+      auto pending = std::move(parent_id_by_child_id);
+      parent_id_by_child_id.clear();
+      if (ManagedSession* parent = engine->FindManaged(parent_sid);
+          parent != nullptr && parent->coordinator != nullptr) {
+        for (const auto& [_, parent_appr_id] : pending) {
+          parent->coordinator->CancelDelegatedApproval(parent_appr_id);
+        }
+      }
+    }
+  };
+
+  ReadModelSubscription AttachSubagentApprovalRelay(
+      SessionCoordinator& child_coord, const std::string& caller_sid,
+      const std::string& child_sid, const std::string& role_name,
+      std::shared_ptr<DelegatedApprovalRelay>& out_relay) {
+    auto relay =
+        std::make_shared<DelegatedApprovalRelay>(DelegatedApprovalRelay{
+            .engine = this,
+            .engine_alive = alive,
+            .parent_sid = caller_sid,
+            .child_sid = child_sid,
+            .summary_prefix =
+                "[subagent " + role_name + ":" + child_sid.substr(0, 8) + "] ",
+        });
+    out_relay = relay;
+
+    return child_coord.Subscribe(
+        kLiveOnlySubscription, [relay](const ReadModelEvent& ev) {
+          if (!relay->engine_alive || !*relay->engine_alive ||
+              relay->engine == nullptr) {
+            return;
+          }
+          const auto* patch = std::get_if<ReadModelPatch>(&ev);
+          if (patch == nullptr) {
+            return;
+          }
+          if (const auto* req_patch =
+                  std::get_if<ApprovalRequested>(&patch->payload)) {
+            const std::string child_appr_id = req_patch->approval.approval_id;
+            ManagedSession* parent =
+                relay->engine->FindManaged(relay->parent_sid);
+            if (parent == nullptr || parent->coordinator == nullptr) {
+              (void)relay->engine->loop.ScheduleTimerAfter(
+                  pike::EventLoop::Milliseconds{0}, [relay, child_appr_id]() {
+                    if (!relay->engine_alive || !*relay->engine_alive) {
+                      return;
+                    }
+                    if (ManagedSession* child =
+                            relay->engine->FindManaged(relay->child_sid);
+                        child != nullptr && child->coordinator != nullptr) {
+                      (void)child->coordinator->Submit(
+                          SessionCommand{ResolveApproval{
+                              .approval_id = child_appr_id,
+                              .decision = ApprovalDecision::kReject,
+                          }});
+                    }
+                  });
+              return;
+            }
+
+            PendingApproval forwarded = req_patch->approval;
+            forwarded.approval_id.clear();
+            forwarded.summary = relay->summary_prefix + forwarded.summary;
+
+            const std::string parent_appr_id =
+                parent->coordinator->EnqueueDelegatedApproval(
+                    std::move(forwarded),
+                    [relay, child_appr_id](pike::Result<ApprovalDecision> dec) {
+                      relay->parent_id_by_child_id.erase(child_appr_id);
+                      if (!relay->engine_alive || !*relay->engine_alive ||
+                          relay->engine == nullptr) {
+                        return;
+                      }
+                      const ApprovalDecision effective =
+                          dec.has_value() ? *dec : ApprovalDecision::kReject;
+                      if (ManagedSession* child =
+                              relay->engine->FindManaged(relay->child_sid);
+                          child != nullptr && child->coordinator != nullptr) {
+                        (void)child->coordinator->Submit(
+                            SessionCommand{ResolveApproval{
+                                .approval_id = child_appr_id,
+                                .decision = effective,
+                            }});
+                      }
+                    });
+            relay->parent_id_by_child_id[child_appr_id] = parent_appr_id;
+          } else if (const auto* res_patch =
+                         std::get_if<ApprovalResolved>(&patch->payload)) {
+            const auto it =
+                relay->parent_id_by_child_id.find(res_patch->approval_id);
+            if (it == relay->parent_id_by_child_id.end()) {
+              return;
+            }
+            const std::string parent_appr_id = std::move(it->second);
+            relay->parent_id_by_child_id.erase(it);
+            if (ManagedSession* parent =
+                    relay->engine->FindManaged(relay->parent_sid);
+                parent != nullptr && parent->coordinator != nullptr) {
+              parent->coordinator->CancelDelegatedApproval(parent_appr_id);
+            }
+          }
+        });
+  }
+
+  struct SubagentPreparedConfigs {
+    SessionCoordinator::Config session_cfg{};
+    pike::tools::ToolPipeline::Config tool_cfg{};
+    ApprovalPolicyMode approval_mode{ApprovalPolicyMode::kAutoApprove};
+  };
+
+  SubagentPreparedConfigs PrepareSubagentConfigs(
+      const std::string& caller_sid, const std::string& parent_ws,
+      const std::string& child_ws, std::size_t child_depth,
+      pike::tools::SubagentRole role, const std::string& model_override) {
+    ApprovalPolicyMode inherited_approval_mode =
+        config.base_session_config.approval_mode;
+    std::string parent_config_dir;
+    std::vector<pike::config::SystemPromptSection> inherited_ctx_sections;
+    if (ManagedSession* parent_sess = FindManaged(caller_sid);
+        parent_sess != nullptr && parent_sess->coordinator != nullptr) {
+      inherited_approval_mode = parent_sess->coordinator->ApprovalMode();
+      const SessionCoordinator::Config& pcfg =
+          parent_sess->coordinator->CurrentConfig();
+      parent_config_dir =
+          pcfg.resources.has_value()
+              ? pcfg.resources->config_dir
+              : parent_sess->coordinator->Snapshot().resources.config_dir;
+      for (const pike::config::SystemPromptSection& sec :
+           pcfg.system_prompt_sections) {
+        if (sec.name == "project_context" || sec.name == "context_files") {
+          inherited_ctx_sections.push_back(sec);
+        }
+      }
+    }
+
+    pike::LinuxSandboxSpec child_sb =
+        BuildSubagentSandbox(role, parent_ws, child_ws);
+
+    pike::tools::ToolPipeline::Config tool_cfg = config.base_tool_config;
+    tool_cfg.workspace_root = child_ws;
+    tool_cfg.selection = {};
+    tool_cfg.initial_active_tools = ActiveToolsForSubagent(
+        role,
+        /*allow_nested_subagents=*/child_depth < config.max_subagent_depth);
+    tool_cfg.sandbox = child_sb;
+
+    SessionCoordinator::Config sess_cfg = config.base_session_config;
+    std::vector<pike::config::ContextFile> ctx_files =
+        pike::config::DiscoverContextFiles(child_ws, parent_config_dir);
+    if (!ctx_files.empty()) {
+      sess_cfg.system_prompt_sections =
+          pike::config::BuildSystemPromptSections({
+              .custom_prompt = std::string{SystemPromptForSubagent(role)},
+              .context_files = std::move(ctx_files),
+          });
+    } else {
+      sess_cfg.system_prompt_sections.clear();
+      sess_cfg.system_prompt_sections.push_back(
+          pike::config::SystemPromptSection{
+              .name = "preamble",
+              .text = std::string{SystemPromptForSubagent(role)},
+          });
+      for (pike::config::SystemPromptSection& sec : inherited_ctx_sections) {
+        sess_cfg.system_prompt_sections.push_back(std::move(sec));
+      }
+    }
+    sess_cfg.system_prompt = pike::config::RenderSystemPromptSections(
+        sess_cfg.system_prompt_sections);
+    sess_cfg.resources.reset();
+    sess_cfg.initial_resources.reset();
+    sess_cfg.mcp_runtime = nullptr;
+    sess_cfg.user_bash_working_directory = child_ws;
+    sess_cfg.sandbox = std::move(child_sb);
+    sess_cfg.approval_mode = inherited_approval_mode;
+    if (!model_override.empty()) {
+      sess_cfg.model = model_override;
+    }
+
+    return SubagentPreparedConfigs{
+        .session_cfg = std::move(sess_cfg),
+        .tool_cfg = std::move(tool_cfg),
+        .approval_mode = inherited_approval_mode,
+    };
+  }
+
+  std::pair<std::string, std::string> ExtractFinishedSubagentOutput(
+      std::string_view agent_id, const std::string& fallback_model,
+      const RunFinished& fin) {
+    std::string child_model = fallback_model;
+    std::string summary;
+    if (ManagedSession* finished_child = FindManaged(agent_id);
+        finished_child != nullptr && finished_child->coordinator != nullptr) {
+      const ReadModelBase& child_snap = finished_child->coordinator->Snapshot();
+      child_model = child_snap.model;
+      summary = ExtractLastAssistantText(child_snap).value_or(std::string{});
+    }
+    if (summary.empty() && !fin.error_message.empty()) {
+      summary = fin.error_message;
+    }
+    return {std::move(child_model), std::move(summary)};
+  }
+
+  static void DispatchSubagentCompletionWaiters(
+      SubagentTrack& track, const RunFinished& fin,
+      const pike::CancelToken& token) {
+    auto waiters = std::move(track.waiters);
+    track.waiters.clear();
+    const bool cancelled =
+        fin.outcome == RunOutcome::kAborted && token.IsCancelled();
+    for (auto& w : waiters) {
+      if (!w) {
+        continue;
+      }
+      if (cancelled) {
+        w(Fail(ErrorCode::kCancelled, "Operation aborted"));
+      } else {
+        w(track.final_result);
+      }
+    }
+  }
+
   pike::Task<void> RunSubagentCoroutine(
       std::string caller_sid, std::string parent_ws, std::size_t child_depth,
       pike::tools::SubagentDelegateRequest req,
@@ -808,36 +1255,17 @@ struct WorkspaceEngine::Impl {
             MakeError(ErrorCode::kCancelled, "Operation aborted"));
         co_return;
       }
-      if (!provisioned->empty()) {
-        worktree_path = *provisioned;
+      if (!provisioned->path.empty()) {
+        worktree_path = provisioned->path;
         child_ws = worktree_path;
         track->worktree_path = worktree_path;
+        track->base_tree_sha = provisioned->base_tree_sha;
+        track->base_head_sha = provisioned->base_head_sha;
       }
     }
 
-    pike::LinuxSandboxSpec child_sb =
-        BuildSubagentSandbox(req.role, parent_ws, child_ws);
-
-    pike::tools::ToolPipeline::Config tool_cfg = config.base_tool_config;
-    tool_cfg.workspace_root = child_ws;
-    tool_cfg.selection = {};
-    tool_cfg.initial_active_tools = ActiveToolsForSubagent(
-        req.role,
-        /*allow_nested_subagents=*/child_depth < config.max_subagent_depth);
-    tool_cfg.sandbox = child_sb;
-
-    SessionCoordinator::Config sess_cfg = config.base_session_config;
-    sess_cfg.system_prompt = std::string{SystemPromptForSubagent(req.role)};
-    sess_cfg.system_prompt_sections.clear();
-    sess_cfg.resources.reset();
-    sess_cfg.initial_resources.reset();
-    sess_cfg.mcp_runtime = nullptr;
-    sess_cfg.user_bash_working_directory = child_ws;
-    sess_cfg.sandbox = std::move(child_sb);
-    sess_cfg.approval_mode = ApprovalPolicyMode::kAutoApprove;
-    if (!track->model.empty()) {
-      sess_cfg.model = track->model;
-    }
+    SubagentPreparedConfigs prepared = PrepareSubagentConfigs(
+        caller_sid, parent_ws, child_ws, child_depth, req.role, track->model);
 
     SessionOpenSpec child_spec;
     child_spec.mode = SessionOpenSpec::Mode::kNew;
@@ -848,14 +1276,50 @@ struct WorkspaceEngine::Impl {
     child_spec.agent_role = role_name;
     child_spec.worktree_path = worktree_path;
 
-    auto created =
-        CreateManagedSession(std::move(child_spec), std::move(sess_cfg),
-                             std::move(tool_cfg), child_depth);
+    auto created = CreateManagedSession(
+        std::move(child_spec), std::move(prepared.session_cfg),
+        std::move(prepared.tool_cfg), child_depth);
     if (!created.has_value()) {
+      if (!worktree_path.empty()) {
+        (void)co_await CleanupWorktreeImpl(worktree_path, pike::CancelToken{});
+        if (!*is_alive) {
+          co_return;
+        }
+        track->worktree_path.clear();
+      }
       FailSubagentEarly(req, *track, async_start_cb, outer_op, created.error());
       co_return;
     }
     ManagedSession* child = *created;
+
+    std::shared_ptr<DelegatedApprovalRelay> approval_relay;
+    ReadModelSubscription approval_sub;
+    if (prepared.approval_mode == ApprovalPolicyMode::kInteractiveAsk) {
+      approval_sub = AttachSubagentApprovalRelay(*child->coordinator,
+                                                 caller_sid, track->agent_id,
+                                                 role_name, approval_relay);
+    }
+
+    class SubagentCleanupGuard {
+     public:
+      SubagentCleanupGuard(ReadModelSubscription& sub,
+                           std::shared_ptr<DelegatedApprovalRelay>& relay)
+          : sub_(sub), relay_(relay) {}
+      ~SubagentCleanupGuard() {
+        sub_.Reset();
+        if (relay_ != nullptr) {
+          relay_->CancelAllOnParent();
+        }
+      }
+      SubagentCleanupGuard(const SubagentCleanupGuard&) = delete;
+      SubagentCleanupGuard& operator=(const SubagentCleanupGuard&) = delete;
+      SubagentCleanupGuard(SubagentCleanupGuard&&) = delete;
+      SubagentCleanupGuard& operator=(SubagentCleanupGuard&&) = delete;
+
+     private:
+      ReadModelSubscription& sub_;
+      std::shared_ptr<DelegatedApprovalRelay>& relay_;
+    } cleanup_guard{approval_sub, approval_relay};
 
     if (ManagedSession* parent = FindManaged(caller_sid);
         parent != nullptr && parent->coordinator != nullptr) {
@@ -873,6 +1337,18 @@ struct WorkspaceEngine::Impl {
     const Result<void> submitted = child->coordinator->Submit(
         SessionCommand{SubmitPrompt{.prompt = req.task}});
     if (!submitted.has_value()) {
+      approval_sub.Reset();
+      if (approval_relay != nullptr) {
+        approval_relay->CancelAllOnParent();
+      }
+      (void)CloseManagedSession(track->agent_id);
+      if (!worktree_path.empty()) {
+        (void)co_await CleanupWorktreeImpl(worktree_path, pike::CancelToken{});
+        if (!*is_alive) {
+          co_return;
+        }
+        track->worktree_path.clear();
+      }
       FailSubagentEarly(req, *track, async_start_cb, outer_op,
                         submitted.error());
       co_return;
@@ -892,26 +1368,38 @@ struct WorkspaceEngine::Impl {
     }
 
     const RunFinished fin =
-        co_await RunCompletionAwaiter{*child->coordinator, token};
+        co_await RunCompletionAwaiter{loop, *child->coordinator, token};
     if (!*is_alive) {
       co_return;
     }
 
-    const ReadModelBase child_snap = child->coordinator->Snapshot();
-    std::string summary =
-        ExtractLastAssistantText(child_snap).value_or(std::string{});
-    if (summary.empty() && !fin.error_message.empty()) {
-      summary = fin.error_message;
+    approval_sub.Reset();
+    if (approval_relay != nullptr) {
+      approval_relay->CancelAllOnParent();
     }
+
+    auto [child_model, summary] =
+        ExtractFinishedSubagentOutput(track->agent_id, track->model, fin);
+    (void)CloseManagedSession(track->agent_id);
 
     WorktreeGitSummary git_info;
     if (req.role == pike::tools::SubagentRole::kWorker &&
         !worktree_path.empty()) {
-      const auto collected = co_await CollectWorktreeGitSummary(worktree_path);
+      const auto collected = co_await CollectWorktreeGitSummary(
+          worktree_path, track->base_tree_sha, track->base_head_sha,
+          pike::CancelToken{});
       if (!collected.has_value()) {
         co_return;
       }
       git_info = *collected;
+      if (git_info.clean) {
+        (void)co_await CleanupWorktreeImpl(worktree_path, pike::CancelToken{});
+        if (!*is_alive) {
+          co_return;
+        }
+        worktree_path.clear();
+        track->worktree_path.clear();
+      }
     }
 
     SubagentLifecycle lifecycle = SubagentLifecycle::kCompleted;
@@ -928,7 +1416,7 @@ struct WorkspaceEngine::Impl {
     }
 
     NotifySubagentParentCompletion(caller_sid, track->agent_id, role_name,
-                                   req.task, child_snap.model, worktree_path,
+                                   req.task, child_model, worktree_path,
                                    lifecycle, status_str, success, summary,
                                    git_info.status);
 
@@ -943,21 +1431,7 @@ struct WorkspaceEngine::Impl {
         .git_status = std::move(git_info.status),
         .git_diff_stat = std::move(git_info.diff_stat),
     };
-
-    auto waiters = std::move(track->waiters);
-    track->waiters.clear();
-    const bool cancelled =
-        fin.outcome == RunOutcome::kAborted && token.IsCancelled();
-    for (auto& w : waiters) {
-      if (!w) {
-        continue;
-      }
-      if (cancelled) {
-        w(Fail(ErrorCode::kCancelled, "Operation aborted"));
-      } else {
-        w(track->final_result);
-      }
-    }
+    DispatchSubagentCompletionWaiters(*track, fin, token);
   }
 
   struct WaitJoinState {
@@ -1187,23 +1661,7 @@ pike::tools::ToolPipeline* WorkspaceEngine::GetSessionPipeline(
 }
 
 Status WorkspaceEngine::CloseSession(std::string_view session_id) {
-  for (auto it = impl_->sessions.begin(); it != impl_->sessions.end(); ++it) {
-    const std::string cur_id = (*it)->coordinator
-                                   ? (*it)->coordinator->Snapshot().session_id
-                                   : (*it)->initial_session_id;
-    if (cur_id == session_id || (*it)->initial_session_id == session_id) {
-      if ((*it)->coordinator &&
-          (*it)->coordinator->Snapshot().status != SessionStatus::kClosed) {
-        (void)(*it)->coordinator->Submit(SessionCommand{InterruptRun{}});
-        (void)(*it)->coordinator->Submit(
-            SessionCommand{pike::session::CloseSession{}});
-      }
-      impl_->sessions.erase(it);
-      return Ok();
-    }
-  }
-  return Fail(ErrorCode::kNotFound,
-              "session '" + std::string{session_id} + "' is not open");
+  return impl_->CloseManagedSession(session_id);
 }
 
 std::vector<ActiveSessionInfo> WorkspaceEngine::ListActiveSessions() const {
@@ -1213,7 +1671,7 @@ std::vector<ActiveSessionInfo> WorkspaceEngine::ListActiveSessions() const {
     if (!entry->coordinator) {
       continue;
     }
-    const ReadModelBase snap = entry->coordinator->Snapshot();
+    const ReadModelBase& snap = entry->coordinator->Snapshot();
     out.push_back(ActiveSessionInfo{
         .session_id = snap.session_id,
         .parent_session_id = entry->parent_session_id,
@@ -1238,20 +1696,22 @@ bool WorkspaceEngine::HasActiveRuns() const noexcept {
 
 pike::Task<Status> WorkspaceEngine::CleanupWorktree(std::string worktree_path,
                                                     pike::CancelToken token) {
+  std::vector<Impl::ManagedWorktree> snapshot = impl_->managed_worktrees;
   const std::string norm = detail::NormalizePath(worktree_path);
   if (norm.empty()) {
     co_return Fail(ErrorCode::kInvalidArgument,
                    "worktree_path must not be empty");
   }
   std::string parent_repo;
-  for (auto it = impl_->managed_worktrees.begin();
-       it != impl_->managed_worktrees.end(); ++it) {
-    if (detail::PathsEqual(it->worktree_path, norm)) {
-      parent_repo = it->parent_repo;
-      impl_->managed_worktrees.erase(it);
+  for (const Impl::ManagedWorktree& wt : snapshot) {
+    if (detail::PathsEqual(wt.worktree_path, norm)) {
+      parent_repo = wt.parent_repo;
       break;
     }
   }
+  std::erase_if(impl_->managed_worktrees, [&](const Impl::ManagedWorktree& wt) {
+    return detail::PathsEqual(wt.worktree_path, norm);
+  });
   if (!parent_repo.empty()) {
     (void)co_await RunGit(
         impl_->git_procs,
@@ -1270,12 +1730,17 @@ pike::Task<Status> WorkspaceEngine::CleanupCleanWorktrees(
     if (token.IsCancelled()) {
       co_return Fail(ErrorCode::kCancelled, "Operation aborted");
     }
-    const GitExecResult st = co_await RunGit(
-        impl_->git_procs,
-        {"git", "-C", wt.worktree_path, "status", "--porcelain"},
-        wt.worktree_path, token);
-    if (st.ok && TrimOutput(st.stdout_text).empty()) {
-      if (auto rm = co_await CleanupWorktree(wt.worktree_path, token);
+    if (impl_->FindManaged(wt.child_session_id) != nullptr) {
+      continue;
+    }
+    const auto summary = co_await impl_->CollectWorktreeGitSummary(
+        wt.worktree_path, wt.base_tree_sha, wt.base_head_sha, token);
+    if (!summary.has_value()) {
+      co_return Fail(ErrorCode::kCancelled, "Operation aborted");
+    }
+    if (summary->clean) {
+      if (auto rm =
+              co_await impl_->CleanupWorktreeImpl(wt.worktree_path, token);
           !rm.has_value()) {
         co_return rm;
       }

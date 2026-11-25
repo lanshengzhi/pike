@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <pike/ai/MockAdapter.hpp>
+#include <pike/config/ResourceLoader.hpp>
 #include "ConversationHistory.hpp"
 #include <pike/session/ReadModel.hpp>
 #include <pike/session/SessionCommand.hpp>
@@ -14,6 +15,7 @@
 #include <fcntl.h>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -885,4 +887,219 @@ TEST_CASE(
   ::unsetenv("PIKE_MODEL");
   CHECK(user_bash_out == "[|]");
   CHECK(user_bash_excluded == true);
+}
+
+TEST_CASE(
+    "PromptRun: preserves interleaved thinking, text, and tool_use blocks plus "
+    "ToolCallRecord thought_signature") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {ReasoningDelta{.text = "Think 1. "},
+                          ThinkingSignature{.signature = "sig_thought_1"},
+                          TextDelta{.text = "Plan A. "},
+                          pike::ai::ToolCallDelta{
+                              .index = 0,
+                              .id = "call_1",
+                              .name = "bash",
+                              .arguments_fragment = R"({"command":"true"})"},
+                          ReasoningDelta{.text = "Think 2. "},
+                          ThinkingSignature{.signature = "sig_thought_2"},
+                          TextDelta{.text = "Plan B. "},
+                          pike::ai::ToolCallDelta{
+                              .index = 1,
+                              .id = "call_2",
+                              .name = "bash",
+                              .arguments_fragment = R"({"command":"true"})"},
+                          ToolCall{.index = 0,
+                                   .id = "call_1",
+                                   .name = "bash",
+                                   .arguments = R"({"command":"true"})"},
+                          ToolCall{.index = 0,
+                                   .id = "call_2",
+                                   .name = "bash",
+                                   .arguments = R"({"command":"true"})"},
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      MockTurn{.events = {TextDelta{.text = "Interleaved complete."},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-interleaved-blocks"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "gemini-mock"}};
+
+  const auto res = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"run interleaved"});
+  REQUIRE(res.has_value());
+
+  const auto records = history.ActiveRecords();
+  const AssistantTurnRecord* first_turn = nullptr;
+  for (const ConversationRecord& rec : records) {
+    if (const auto* at = std::get_if<AssistantTurnRecord>(&rec)) {
+      first_turn = at;
+      break;
+    }
+  }
+  REQUIRE(first_turn != nullptr);
+  REQUIRE(first_turn->blocks.size() == 6);
+
+  const auto* b0 = std::get_if<pike::ai::ThinkingBlock>(&first_turn->blocks[0]);
+  const auto* b1 = std::get_if<pike::ai::TextBlock>(&first_turn->blocks[1]);
+  const auto* b2 = std::get_if<pike::ai::ToolUseBlock>(&first_turn->blocks[2]);
+  const auto* b3 = std::get_if<pike::ai::ThinkingBlock>(&first_turn->blocks[3]);
+  const auto* b4 = std::get_if<pike::ai::TextBlock>(&first_turn->blocks[4]);
+  const auto* b5 = std::get_if<pike::ai::ToolUseBlock>(&first_turn->blocks[5]);
+  REQUIRE(b0 != nullptr);
+  REQUIRE(b1 != nullptr);
+  REQUIRE(b2 != nullptr);
+  REQUIRE(b3 != nullptr);
+  REQUIRE(b4 != nullptr);
+  REQUIRE(b5 != nullptr);
+  CHECK(b0->thinking == "Think 1. ");
+  CHECK(b0->signature == "sig_thought_1");
+  CHECK(b1->text == "Plan A. ");
+  CHECK(b2->id == "call_1");
+  CHECK(b3->thinking == "Think 2. ");
+  CHECK(b3->signature == "sig_thought_2");
+  CHECK(b4->text == "Plan B. ");
+  CHECK(b5->id == "call_2");
+
+  REQUIRE(first_turn->tool_calls.size() == 2);
+  CHECK(first_turn->tool_calls[0].id == "call_1");
+  CHECK(first_turn->tool_calls[0].thought_signature == "sig_thought_1");
+  CHECK(first_turn->tool_calls[1].id == "call_2");
+  CHECK(first_turn->tool_calls[1].thought_signature == "sig_thought_2");
+
+  // Replayed InferenceRequest preserves the exact 6-block interleaved order.
+  REQUIRE(adapter.Requests().size() == 2);
+  REQUIRE(adapter.Requests()[1].messages.size() >= 2);
+  CHECK(adapter.Requests()[1].messages[1].blocks == first_turn->blocks);
+}
+
+TEST_CASE(
+    "PromptRun: tracks removed_tools and emits compact section diffs on reload "
+    "without re-dumping unchanged sections") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  TempDir config_dir;
+  REQUIRE(::mkdir((workspace.Path() + "/.pike").c_str(), 0755) == 0);
+  WriteFile(workspace.Path(), "AGENTS.md",
+            "STABLE_PROJECT_RULES_DO_NOT_REDUMP\n");
+  WriteFile(workspace.Path() + "/.pike", "APPEND_SYSTEM.md",
+            "DYNAMIC_APPEND_V1\n");
+
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+  REQUIRE(pipeline
+              .RegisterTool(pike::tools::DynamicTool{
+                  .schema = {.name = "mcp__demo__ephemeral",
+                             .description = "Temporary MCP tool",
+                             .parameters_json = R"({"type":"object"})"},
+                  .start = [](const pike::tools::ToolCallRequest&,
+                              pike::tools::DynamicTool::CompletionCallback done)
+                      -> pike::AsyncOp {
+                    done(pike::tools::DynamicToolResult{.content = "ok"});
+                    return {};
+                  },
+              })
+              .has_value());
+  pipeline.SetActiveTools({"read", "bash", "mcp__demo__ephemeral"});
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {TextDelta{.text = "t1"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+      MockTurn{.events = {TextDelta{.text = "t2"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+      MockTurn{.events = {TextDelta{.text = "t3"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  ConversationHistory history{"s-compact-reload"};
+
+  SessionCoordinator::Config cfg;
+  cfg.model = "mock-model";
+  cfg.resources = pike::config::ResourceLoaderOptions{
+      .cwd = workspace.Path(),
+      .config_dir = config_dir.Path(),
+      .project_trust_override = true,
+  };
+  SessionCoordinator coordinator{loop, adapter, pipeline, history,
+                                 std::move(cfg)};
+
+  // Turn 1: commits SessionGenesisRecord with mcp__demo__ephemeral and V1
+  // addendum.
+  REQUIRE(
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"turn 1"})
+          .has_value());
+
+  // Deactivate mcp__demo__ephemeral and update APPEND_SYSTEM.md -> V2 while
+  // keeping AGENTS.md unchanged.
+  pipeline.SetActiveTools({"read", "bash"});
+  WriteFile(workspace.Path() + "/.pike", "APPEND_SYSTEM.md",
+            "DYNAMIC_APPEND_V2\n");
+  REQUIRE(coordinator.Submit(SessionCommand{pike::session::ReloadResources{}})
+              .has_value());
+
+  REQUIRE(
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"turn 2"})
+          .has_value());
+
+  std::vector<pike::session::RuntimeContextDeltaRecord> deltas;
+  for (const ConversationRecord& rec : history.ActiveRecords()) {
+    if (const auto* d =
+            std::get_if<pike::session::RuntimeContextDeltaRecord>(&rec)) {
+      deltas.push_back(*d);
+    }
+  }
+  REQUIRE(!deltas.empty());
+  bool saw_removed_tool = false;
+  bool saw_compact_v2 = false;
+  for (const auto& d : deltas) {
+    for (const std::string& r : d.removed_tools) {
+      if (r == "mcp__demo__ephemeral") {
+        saw_removed_tool = true;
+      }
+    }
+    if (d.kind == "resources_reload") {
+      saw_compact_v2 = true;
+      CHECK(d.content.find("DYNAMIC_APPEND_V2") != std::string::npos);
+      CHECK(d.content.find("STABLE_PROJECT_RULES_DO_NOT_REDUMP") ==
+            std::string::npos);
+      CHECK(d.content.find("You are a coding assistant") == std::string::npos);
+    }
+  }
+  CHECK(saw_removed_tool);
+  CHECK(saw_compact_v2);
+
+  // Remove APPEND_SYSTEM.md completely -> compact reload delta lists removed
+  // section ID without re-dumping unchanged project_context!
+  REQUIRE(::unlink((workspace.Path() + "/.pike/APPEND_SYSTEM.md").c_str()) ==
+          0);
+  REQUIRE(coordinator.Submit(SessionCommand{pike::session::ReloadResources{}})
+              .has_value());
+  REQUIRE(
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"turn 3"})
+          .has_value());
+
+  const auto records_after_t3 = history.ActiveRecords();
+  const pike::session::RuntimeContextDeltaRecord* last_reload_delta = nullptr;
+  for (const ConversationRecord& rec : records_after_t3) {
+    if (const auto* d =
+            std::get_if<pike::session::RuntimeContextDeltaRecord>(&rec)) {
+      if (d->kind == "resources_reload") {
+        last_reload_delta = d;
+      }
+    }
+  }
+  REQUIRE(last_reload_delta != nullptr);
+  CHECK(last_reload_delta->content.find("Removed system prompt sections:") !=
+        std::string::npos);
+  CHECK(last_reload_delta->content.find("addendum") != std::string::npos);
+  CHECK(last_reload_delta->content.find("STABLE_PROJECT_RULES_DO_NOT_REDUMP") ==
+        std::string::npos);
 }

@@ -518,3 +518,334 @@ TEST_CASE(
   std::error_code ec;
   CHECK_FALSE(std::filesystem::exists(worker_wt, ec));
 }
+
+TEST_CASE(
+    "WorkspaceEngine: subagents inherit ApprovalPolicyMode and relay "
+    "kInteractiveAsk approvals through parent ReadModel") {
+  pike::EventLoop loop;
+  auto pool = pike::OffloadPool::CreateInline(loop);
+  REQUIRE(pool.has_value());
+  TempDir repo;
+  TempDir ext;
+  TempDir state_dir;
+  pike::test::TempSessionDb session_db;
+  REQUIRE(!repo.Path().empty());
+  REQUIRE(!ext.Path().empty());
+
+  REQUIRE(RunProcSync(loop, {"git", "init"}, repo.Path()));
+  REQUIRE(RunProcSync(loop, {"git", "config", "user.email", "pike@test.local"},
+                      repo.Path()));
+  REQUIRE(
+      RunProcSync(loop, {"git", "config", "user.name", "Pike"}, repo.Path()));
+  WriteTextFile(repo.Path() + "/tracked.txt", "safe\n");
+  REQUIRE(RunProcSync(loop, {"git", "add", "tracked.txt"}, repo.Path()));
+  REQUIRE(RunProcSync(loop, {"git", "commit", "-m", "initial"}, repo.Path()));
+
+  auto pump_until = [&loop](const std::function<bool()>& pred) {
+    const auto deadline = pike::EventLoop::Now() + std::chrono::seconds{5};
+    while (!pred() && pike::EventLoop::Now() < deadline) {
+      const pike::OpId tick = loop.CreateOp();
+      (void)loop.ScheduleTimerAfter(std::chrono::milliseconds{5},
+                                    [&loop, tick]() { loop.Complete(tick); });
+      (void)loop.RunUntil(
+          tick, pike::EventLoop::Now() + std::chrono::milliseconds{25});
+    }
+    REQUIRE(pred());
+  };
+
+  SUBCASE(
+      "kFailClosedDeny blocks dangerous worker shell commands without "
+      "privilege escalation") {
+    MockScript script;
+    script.turns = {
+        MockTurn{
+            .events =
+                {ToolCall{
+                     .id = "deg_deny",
+                     .name = "delegate_agent",
+                     .arguments =
+                         R"({"role":"worker","task":"Attempt reset","mode":"wait"})"},
+                 StreamFinished{.reason = FinishReason::kToolCalls}}},
+        MockTurn{
+            .events = {ToolCall{
+                           .id = "w_reset",
+                           .name = "exec_command",
+                           .arguments = R"({"cmd":"git reset --hard HEAD"})"},
+                       StreamFinished{.reason = FinishReason::kToolCalls}}},
+        MockTurn{.events = {TextDelta{.text = "Reset was denied by policy."},
+                            StreamFinished{.reason = FinishReason::kStop}}},
+        MockTurn{.events = {TextDelta{.text = "Worker respected policy."},
+                            StreamFinished{.reason = FinishReason::kStop}}},
+    };
+    MockAdapter adapter{std::move(script)};
+
+    WorkspaceEngine::Config cfg;
+    cfg.default_workspace_root = repo.Path();
+    cfg.session_dir = session_db.path();
+    cfg.state_dir = state_dir.Path();
+    cfg.base_session_config.model = "mock-model";
+    cfg.base_session_config.provider = "mock";
+    cfg.base_session_config.approval_mode =
+        pike::session::ApprovalPolicyMode::kFailClosedDeny;
+    cfg.base_session_config.sandbox.enabled = true;
+
+    auto engine =
+        WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
+    REQUIRE(engine.has_value());
+
+    SessionOpenSpec spec;
+    spec.mode = SessionOpenSpec::Mode::kNew;
+    spec.cwd = repo.Path();
+    auto root_res = (*engine)->OpenSession(spec);
+    REQUIRE(root_res.has_value());
+
+    REQUIRE(pike::test::SubmitPromptAndWait(
+                loop, **root_res, SubmitPrompt{.prompt = "run worker deny"})
+                .has_value());
+
+    REQUIRE(adapter.Requests().size() == 4);
+    const InferenceRequest& child_second_req = adapter.Requests()[2];
+    bool saw_perm_denied = false;
+    for (const auto& msg : child_second_req.messages) {
+      if (msg.role == pike::ai::MessageRole::kTool &&
+          msg.content.find("PermissionDenied") != std::string::npos) {
+        saw_perm_denied = true;
+      }
+    }
+    CHECK(saw_perm_denied);
+
+    // Finished worker session was reclaimed from active sessions.
+    const auto active = (*engine)->ListActiveSessions();
+    REQUIRE(active.size() == 1);
+    CHECK(active[0].session_id == (*root_res)->Snapshot().session_id);
+  }
+
+  SUBCASE(
+      "kInteractiveAsk forwards subagent ApprovalRequested to parent and "
+      "resumes child on parent ResolveApproval") {
+    const std::string ext_target = ext.Path() + "/relayed.txt";
+    const std::string write_args =
+        R"({"path":")" + ext_target + R"(","content":"relayed-ok"})";
+
+    MockScript script;
+    script.turns = {
+        MockTurn{
+            .events =
+                {ToolCall{
+                     .id = "deg_ask",
+                     .name = "delegate_agent",
+                     .arguments =
+                         R"({"role":"worker","task":"Write outside","mode":"wait"})"},
+                 StreamFinished{.reason = FinishReason::kToolCalls}}},
+        MockTurn{
+            .events = {ToolCall{.id = "w_ext",
+                                .name = "write",
+                                .arguments = write_args},
+                       StreamFinished{.reason = FinishReason::kToolCalls}}},
+        MockTurn{.events = {TextDelta{.text = "External write completed."},
+                            StreamFinished{.reason = FinishReason::kStop}}},
+        MockTurn{.events = {TextDelta{.text = "Parent received completion."},
+                            StreamFinished{.reason = FinishReason::kStop}}},
+    };
+    MockAdapter adapter{std::move(script)};
+
+    WorkspaceEngine::Config cfg;
+    cfg.default_workspace_root = repo.Path();
+    cfg.session_dir = session_db.path();
+    cfg.state_dir = state_dir.Path();
+    cfg.base_session_config.model = "mock-model";
+    cfg.base_session_config.provider = "mock";
+    cfg.base_session_config.approval_mode =
+        pike::session::ApprovalPolicyMode::kInteractiveAsk;
+    cfg.base_session_config.sandbox.enabled = false;
+
+    auto engine =
+        WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
+    REQUIRE(engine.has_value());
+
+    SessionOpenSpec spec;
+    spec.mode = SessionOpenSpec::Mode::kNew;
+    spec.cwd = repo.Path();
+    auto root_res = (*engine)->OpenSession(spec);
+    REQUIRE(root_res.has_value());
+    pike::session::SessionCoordinator& root = **root_res;
+
+    REQUIRE(root.Submit(pike::session::SessionCommand{
+                            SubmitPrompt{.prompt = "delegate external write"}})
+                .has_value());
+
+    pump_until([&]() { return root.Snapshot().pending_approval.has_value(); });
+    const auto pending = root.Snapshot().pending_approval;
+    REQUIRE(pending.has_value());
+    CHECK(pending->tool_name == "write");
+    CHECK(pending->risk_category == "outside_workspace");
+    CHECK(pending->summary.find("[subagent worker:") == 0);
+
+    REQUIRE(
+        root.Submit(
+                pike::session::SessionCommand{pike::session::ResolveApproval{
+                    .approval_id = pending->approval_id,
+                    .decision = pike::session::ApprovalDecision::kApproveOnce,
+                }})
+            .has_value());
+
+    pump_until([&]() { return !root.HasActiveWork(); });
+    CHECK_FALSE(root.Snapshot().pending_approval.has_value());
+    CHECK(root.Snapshot().last_outcome == RunOutcome::kCompleted);
+    CHECK(ReadTextFile(ext_target) == "relayed-ok");
+    CHECK((*engine)->ListActiveSessions().size() == 1);
+  }
+}
+
+TEST_CASE(
+    "WorkspaceEngine: worker worktree materializes uncommitted parent edits, "
+    "auto-cleans unmodified worktrees, and isolates multi-workspace context") {
+  pike::EventLoop loop;
+  auto pool = pike::OffloadPool::CreateInline(loop);
+  REQUIRE(pool.has_value());
+  TempDir repo_a;
+  TempDir repo_b;
+  TempDir config_dir;
+  TempDir state_dir;
+  pike::test::TempSessionDb session_db;
+
+  REQUIRE(RunProcSync(loop, {"git", "init"}, repo_a.Path()));
+  REQUIRE(RunProcSync(loop, {"git", "config", "user.email", "pike@test.local"},
+                      repo_a.Path()));
+  REQUIRE(
+      RunProcSync(loop, {"git", "config", "user.name", "Pike"}, repo_a.Path()));
+  WriteTextFile(repo_a.Path() + "/tracked.txt", "committed-v0\n");
+  WriteTextFile(repo_a.Path() + "/AGENTS.md", "REPO_A_CONTEXT_MARKER\n");
+  REQUIRE(RunProcSync(loop, {"git", "add", "tracked.txt", "AGENTS.md"},
+                      repo_a.Path()));
+  REQUIRE(RunProcSync(loop, {"git", "commit", "-m", "initial"}, repo_a.Path()));
+
+  // Uncommitted dirty tracked edit + untracked file in repo_a!
+  WriteTextFile(repo_a.Path() + "/tracked.txt", "dirty-parent-v1\n");
+  WriteTextFile(repo_a.Path() + "/untracked_draft.txt", "draft-body-42\n");
+
+  // Second independent workspace repo_b with its own AGENTS.md and file.
+  WriteTextFile(repo_b.Path() + "/AGENTS.md", "REPO_B_CONTEXT_MARKER\n");
+  WriteTextFile(repo_b.Path() + "/only_in_b.txt", "repo-b-payload\n");
+
+  MockScript script;
+  script.turns = {
+      // repo_a Turn 0 (root): delegate read-only inspection to worker (no edits
+      // inside worktree -> worktree should auto-clean upon completion!).
+      MockTurn{
+          .events =
+              {ToolCall{
+                   .id = "deg_w1",
+                   .name = "delegate_agent",
+                   .arguments =
+                       R"({"role":"worker","task":"Verify dirty files","mode":"wait"})"},
+               StreamFinished{.reason = FinishReason::kToolCalls}}},
+      // repo_a Turn 1 (worker): read both dirty tracked.txt and
+      // untracked_draft.txt.
+      MockTurn{
+          .events = {ToolCall{.id = "w1_r1",
+                              .name = "read",
+                              .arguments = R"({"path":"tracked.txt"})"},
+                     ToolCall{.id = "w1_r2",
+                              .name = "read",
+                              .arguments = R"({"path":"untracked_draft.txt"})"},
+                     StreamFinished{.reason = FinishReason::kToolCalls}}},
+      // repo_a Turn 2 (worker): summarize without mutating worktree.
+      MockTurn{.events = {TextDelta{.text = "Verified dirty parent tree."},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+      // repo_a Turn 3 (root): finish.
+      MockTurn{.events = {TextDelta{.text = "Root A done."},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+      // repo_b Turn 4 (root_b): read only_in_b.txt.
+      MockTurn{.events = {ToolCall{.id = "rb_read",
+                                   .name = "read",
+                                   .arguments = R"({"path":"only_in_b.txt"})"},
+                          StreamFinished{.reason = FinishReason::kToolCalls}}},
+      // repo_b Turn 5 (root_b): finish.
+      MockTurn{.events = {TextDelta{.text = "Root B done."},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+
+  WorkspaceEngine::Config cfg;
+  cfg.default_workspace_root = repo_a.Path();
+  cfg.session_dir = session_db.path();
+  cfg.state_dir = state_dir.Path();
+  cfg.base_session_config.model = "mock-model";
+  cfg.base_session_config.provider = "mock";
+  cfg.base_session_config.approval_mode =
+      pike::session::ApprovalPolicyMode::kAutoApprove;
+  // Simulate daemon startup with resources->cwd baked to repo_a.
+  cfg.base_session_config.resources = pike::config::ResourceLoaderOptions{
+      .cwd = repo_a.Path(),
+      .config_dir = config_dir.Path(),
+  };
+
+  auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
+  REQUIRE(engine.has_value());
+
+  SessionOpenSpec spec_a;
+  spec_a.mode = SessionOpenSpec::Mode::kNew;
+  spec_a.cwd = repo_a.Path();
+  auto root_a = (*engine)->OpenSession(spec_a);
+  REQUIRE(root_a.has_value());
+
+  REQUIRE(pike::test::SubmitPromptAndWait(
+              loop, **root_a, SubmitPrompt{.prompt = "check dirty worktree"})
+              .has_value());
+
+  REQUIRE(adapter.Requests().size() == 4);
+  // Worker system prompt includes repo_a's AGENTS.md context!
+  CHECK(adapter.Requests()[1].system.find("REPO_A_CONTEXT_MARKER") !=
+        std::string::npos);
+  // Worker read tool saw both uncommitted tracked edit and untracked file!
+  const InferenceRequest& worker_followup = adapter.Requests()[2];
+  bool saw_dirty_tracked = false;
+  bool saw_untracked_draft = false;
+  for (const auto& m : worker_followup.messages) {
+    if (m.role == pike::ai::MessageRole::kTool) {
+      if (m.content.find("dirty-parent-v1") != std::string::npos) {
+        saw_dirty_tracked = true;
+      }
+      if (m.content.find("draft-body-42") != std::string::npos) {
+        saw_untracked_draft = true;
+      }
+    }
+  }
+  CHECK(saw_dirty_tracked);
+  CHECK(saw_untracked_draft);
+
+  // Unmodified worker worktree was auto-cleaned on completion, and finished
+  // child ManagedSession was closed!
+  const auto& snap_a = (*root_a)->Snapshot();
+  REQUIRE(snap_a.active_subagents.size() == 1);
+  CHECK(snap_a.active_subagents[0].worktree_path.empty());
+  CHECK((*engine)->ListActiveSessions().size() == 1);
+
+  // Opening a second session in repo_b isolates cwd, ToolPipeline, and
+  // ResourceLoader without inheriting repo_a's baked resources->cwd!
+  SessionOpenSpec spec_b;
+  spec_b.mode = SessionOpenSpec::Mode::kNew;
+  spec_b.cwd = repo_b.Path();
+  auto root_b = (*engine)->OpenSession(spec_b);
+  REQUIRE(root_b.has_value());
+
+  REQUIRE(pike::test::SubmitPromptAndWait(
+              loop, **root_b, SubmitPrompt{.prompt = "inspect repo b"})
+              .has_value());
+
+  REQUIRE(adapter.Requests().size() == 6);
+  CHECK(adapter.Requests()[4].system.find("REPO_B_CONTEXT_MARKER") !=
+        std::string::npos);
+  CHECK(adapter.Requests()[4].system.find("REPO_A_CONTEXT_MARKER") ==
+        std::string::npos);
+  bool saw_b_file = false;
+  for (const auto& m : adapter.Requests()[5].messages) {
+    if (m.role == pike::ai::MessageRole::kTool &&
+        m.content.find("repo-b-payload") != std::string::npos) {
+      saw_b_file = true;
+    }
+  }
+  CHECK(saw_b_file);
+  CHECK((*engine)->ListActiveSessions().size() == 2);
+}

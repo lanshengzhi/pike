@@ -7,6 +7,7 @@
 #include "pike/config/PromptTemplates.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/config/Skills.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <chrono>
@@ -110,6 +111,23 @@ void RebuildSystemPromptForSnapshot(
   });
   config.system_prompt =
       pike::config::RenderSystemPromptSections(config.system_prompt_sections);
+}
+
+pike::Task<pike::Result<pike::config::ResourceSnapshot>>
+RunOffloadedResourceReload(pike::OffloadPool& pool,
+                           pike::config::ResourceLoaderOptions opts,
+                           std::optional<bool> session_trust_override,
+                           pike::CancelToken token) {
+  opts.has_ui = false;
+  opts.trust_prompt = {};
+  co_return co_await pool.Run(
+      [opts = std::move(opts), session_trust_override]() mutable
+          -> pike::Result<pike::config::ResourceSnapshot> {
+        pike::config::ResourceLoader loader{std::move(opts)};
+        loader.SetSessionTrustOverride(session_trust_override);
+        return loader.Reload();
+      },
+      std::move(token));
 }
 
 }  // namespace
@@ -293,6 +311,12 @@ void SessionCoordinator::Impl::CancelInFlightMcpWork() {
     active_reload_cancelled.reset();
   }
   active_reload_in_flight = false;
+  active_reload_cancel_src.Cancel();
+  if (active_reload_task_op.op != 0 || active_reload_task_op.cancel) {
+    pike::AsyncOp op = std::move(active_reload_task_op);
+    active_reload_task_op = {};
+    op.Cancel();
+  }
   if (active_reload_cancel) {
     auto cancel_fn = std::move(active_reload_cancel);
     active_reload_cancel = {};
@@ -310,77 +334,23 @@ void SessionCoordinator::Impl::CancelInFlightMcpWork() {
   }
 }
 
-Result<void> SessionCoordinator::Impl::SubmitSetProjectTrust(
-    const SetProjectTrust& command) {
-  EnsureResourceLoader();
-
-  const std::string cwd = pike::config::ResolvePath(
-      !resource_loader->options().cwd.empty() ? resource_loader->options().cwd
-                                              : broker.State().cwd);
-  PIKE_ASSIGN_OR_RETURN(
-      std::string config_dir,
-      pike::config::ResolveConfigDir(resource_loader->options().config_dir));
-  const pike::config::ProjectTrustStore store{config_dir};
-
-  switch (command.action) {
-    case ProjectTrustAction::kTrust:
-      PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kTrusted));
-      resource_loader->ClearCliTrustOverride();
-      resource_loader->SetSessionTrustOverride(std::nullopt);
-      break;
-    case ProjectTrustAction::kTrustParent: {
-      const auto parent = pike::config::GetProjectTrustParentPath(cwd);
-      if (!parent.has_value()) {
-        PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kTrusted));
-      } else {
-        PIKE_TRY(store.SetMany({
-            pike::config::ProjectTrustUpdate{
-                .path = *parent,
-                .decision = pike::config::TrustDecision::kTrusted},
-            pike::config::ProjectTrustUpdate{
-                .path = cwd,
-                .decision = pike::config::TrustDecision::kUndecided},
-        }));
-      }
-      resource_loader->ClearCliTrustOverride();
-      resource_loader->SetSessionTrustOverride(std::nullopt);
-      break;
-    }
-    case ProjectTrustAction::kTrustSessionOnly:
-      resource_loader->SetSessionTrustOverride(true);
-      break;
-    case ProjectTrustAction::kUntrust:
-      PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kUntrusted));
-      resource_loader->ClearCliTrustOverride();
-      resource_loader->SetSessionTrustOverride(std::nullopt);
-      break;
-    case ProjectTrustAction::kUntrustSessionOnly:
-      resource_loader->SetSessionTrustOverride(false);
-      break;
-    case ProjectTrustAction::kClear:
-      PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kUndecided));
-      resource_loader->ClearCliTrustOverride();
-      resource_loader->SetSessionTrustOverride(std::nullopt);
-      break;
+void SessionCoordinator::Impl::FinishReloadWithSnapshot(
+    pike::config::ResourceSnapshot next, std::shared_ptr<bool> cancelled) {
+  if (!*alive || (cancelled != nullptr && *cancelled)) {
+    return;
   }
-
-  return SubmitReloadResources(ReloadResources{});
-}
-
-Result<void> SessionCoordinator::Impl::SubmitReloadResources(
-    const ReloadResources& /*command*/) {
-  EnsureResourceLoader();
-
-  PIKE_ASSIGN_OR_RETURN(pike::config::ResourceSnapshot next,
-                        resource_loader->Reload());
-
   if (config.mcp_runtime == nullptr) {
+    active_reload_in_flight = false;
+    active_reload_cancel = {};
+    active_reload_cancelled.reset();
     ApplyResourceSnapshot(std::move(next));
-    return Ok();
+    return;
   }
 
   active_reload_in_flight = true;
-  auto cancelled = std::make_shared<bool>(false);
+  if (cancelled == nullptr) {
+    cancelled = std::make_shared<bool>(false);
+  }
   active_reload_cancelled = cancelled;
   const std::shared_ptr<bool> alive_ref = alive;
   auto next_ptr =
@@ -414,6 +384,114 @@ Result<void> SessionCoordinator::Impl::SubmitReloadResources(
   if (active_reload_in_flight && !*cancelled && cancel) {
     active_reload_cancel = std::move(cancel);
   }
+}
+
+Result<void> SessionCoordinator::Impl::SubmitSetProjectTrust(
+    const SetProjectTrust& command) {
+  EnsureResourceLoader();
+
+  const std::string cwd = pike::config::ResolvePath(
+      !resource_loader->options().cwd.empty() ? resource_loader->options().cwd
+                                              : broker.State().cwd);
+  PIKE_ASSIGN_OR_RETURN(
+      std::string config_dir,
+      pike::config::ResolveConfigDir(resource_loader->options().config_dir));
+  const pike::config::ProjectTrustStore store{config_dir};
+
+  switch (command.action) {
+    case ProjectTrustAction::kTrust:
+      PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kTrusted));
+      resource_loader->ClearCliTrustOverride();
+      resource_loader->SetSessionTrustOverride(std::nullopt);
+      session_trust_override.reset();
+      break;
+    case ProjectTrustAction::kTrustParent: {
+      const auto parent = pike::config::GetProjectTrustParentPath(cwd);
+      if (!parent.has_value()) {
+        PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kTrusted));
+      } else {
+        PIKE_TRY(store.SetMany({
+            pike::config::ProjectTrustUpdate{
+                .path = *parent,
+                .decision = pike::config::TrustDecision::kTrusted},
+            pike::config::ProjectTrustUpdate{
+                .path = cwd,
+                .decision = pike::config::TrustDecision::kUndecided},
+        }));
+      }
+      resource_loader->ClearCliTrustOverride();
+      resource_loader->SetSessionTrustOverride(std::nullopt);
+      session_trust_override.reset();
+      break;
+    }
+    case ProjectTrustAction::kTrustSessionOnly:
+      resource_loader->SetSessionTrustOverride(true);
+      session_trust_override = true;
+      break;
+    case ProjectTrustAction::kUntrust:
+      PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kUntrusted));
+      resource_loader->ClearCliTrustOverride();
+      resource_loader->SetSessionTrustOverride(std::nullopt);
+      session_trust_override.reset();
+      break;
+    case ProjectTrustAction::kUntrustSessionOnly:
+      resource_loader->SetSessionTrustOverride(false);
+      session_trust_override = false;
+      break;
+    case ProjectTrustAction::kClear:
+      PIKE_TRY(store.Set(cwd, pike::config::TrustDecision::kUndecided));
+      resource_loader->ClearCliTrustOverride();
+      resource_loader->SetSessionTrustOverride(std::nullopt);
+      session_trust_override.reset();
+      break;
+  }
+
+  return SubmitReloadResources(ReloadResources{});
+}
+
+Result<void> SessionCoordinator::Impl::SubmitReloadResources(
+    const ReloadResources& /*command*/) {
+  CancelInFlightMcpWork();
+  EnsureResourceLoader();
+
+  if (config.offload_pool != nullptr && !config.offload_pool->IsInline()) {
+    active_reload_in_flight = true;
+    auto cancelled = std::make_shared<bool>(false);
+    active_reload_cancelled = cancelled;
+    active_reload_cancel_src = pike::CancelSource{};
+    const std::shared_ptr<bool> alive_ref = alive;
+    pike::config::ResourceLoaderOptions opts = resource_loader->options();
+    pike::AsyncOp op = pike::StartTask(
+        loop,
+        RunOffloadedResourceReload(*config.offload_pool, std::move(opts),
+                                   session_trust_override,
+                                   active_reload_cancel_src.Token()),
+        [this, alive_ref,
+         cancelled](pike::Result<pike::config::ResourceSnapshot> loaded) {
+          if (!*alive_ref || *cancelled) {
+            return;
+          }
+          active_reload_task_op = {};
+          if (!loaded.has_value()) {
+            active_reload_in_flight = false;
+            active_reload_cancelled.reset();
+            if (loaded.error().code != ErrorCode::kCancelled) {
+              last_run_error = loaded.error();
+            }
+            return;
+          }
+          FinishReloadWithSnapshot(std::move(*loaded), cancelled);
+        });
+    if (*alive_ref && active_reload_in_flight && !*cancelled &&
+        (op.op != 0 || op.cancel)) {
+      active_reload_task_op = std::move(op);
+    }
+    return Ok();
+  }
+
+  PIKE_ASSIGN_OR_RETURN(pike::config::ResourceSnapshot next,
+                        resource_loader->Reload());
+  FinishReloadWithSnapshot(std::move(next), std::make_shared<bool>(false));
   return Ok();
 }
 

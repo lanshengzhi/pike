@@ -550,3 +550,214 @@ TEST_CASE(
 
   CHECK(coordinator.Snapshot().background_processes.empty());
 }
+
+TEST_CASE(
+    "PolicyGate: canonicalizes at-prefixed tilde paths, workspace symlinks, "
+    "malformed JSON, and write_stdin commands") {
+  TempDir home{"/tmp/pike-policy-home-XXXXXX"};
+  TempDir ws{"/tmp/pike-policy-sym-ws-XXXXXX"};
+  TempDir outside{"/tmp/pike-policy-sym-out-XXXXXX"};
+  REQUIRE(!home.Path().empty());
+  REQUIRE(!ws.Path().empty());
+  REQUIRE(!outside.Path().empty());
+
+  struct ScopedHome {
+    std::optional<std::string> prev{};
+    explicit ScopedHome(const std::string& next) {
+      if (const char* old = std::getenv("HOME")) {
+        prev = std::string{old};
+      }
+      ::setenv("HOME", next.c_str(), 1);
+    }
+    ~ScopedHome() {
+      if (prev.has_value()) {
+        ::setenv("HOME", prev->c_str(), 1);
+      } else {
+        ::unsetenv("HOME");
+      }
+    }
+  } scoped_home{home.Path()};
+
+  std::error_code ec;
+  std::filesystem::create_directories(home.Path() + "/.ssh", ec);
+  REQUIRE(!ec);
+  std::filesystem::create_directories(ws.Path() + "/.git/hooks", ec);
+  REQUIRE(!ec);
+  WriteTextFile(ws.Path() + "/.git/config", "[core]\n");
+  std::filesystem::create_directories(ws.Path() + "/.pike", ec);
+  REQUIRE(!ec);
+
+  std::filesystem::create_directory_symlink(outside.Path(),
+                                            ws.Path() + "/escape_link", ec);
+  REQUIRE(!ec);
+  std::filesystem::create_directory_symlink(home.Path() + "/.ssh",
+                                            ws.Path() + "/ssh_link", ec);
+  REQUIRE(!ec);
+
+  pike::LinuxSandboxSpec sandbox{
+      .enabled = true,
+      .allow_network = false,
+      .workspace_root = ws.Path(),
+  };
+  pike::session::PolicyGate gate{
+      pike::session::ApprovalPolicyMode::kInteractiveAsk, sandbox};
+
+  // @-prefixed and Unicode-whitespace-padded ~ credential paths are
+  // hard-denied.
+  const auto deny_at_ssh = gate.Evaluate(
+      "write", R"({"path":"@~/.ssh/authorized_keys","content":"ssh-ed25519"})");
+  CHECK(deny_at_ssh.action == pike::session::PolicyAction::kDeny);
+  CHECK(deny_at_ssh.risk_category == "protected_path");
+
+  const auto deny_nbsp_ssh = gate.Evaluate(
+      "write",
+      "{\"path\":\"\xC2\xA0~/.ssh/id_ed25519\",\"content\":\"secret\"}");
+  CHECK(deny_nbsp_ssh.action == pike::session::PolicyAction::kDeny);
+  CHECK(deny_nbsp_ssh.risk_category == "protected_path");
+
+  // Symlink inside workspace targeting ~/.ssh is caught as protected_path.
+  const auto deny_sym_ssh =
+      gate.Evaluate("edit", R"({"path":"ssh_link/config","edits":[]})");
+  CHECK(deny_sym_ssh.action == pike::session::PolicyAction::kDeny);
+  CHECK(deny_sym_ssh.risk_category == "protected_path");
+
+  // Symlink inside workspace pointing outside workspace is caught as
+  // outside_workspace (kAsk in interactive mode, kDeny in fail-closed mode).
+  const auto ask_sym_escape = gate.Evaluate(
+      "write", R"({"path":"escape_link/out.txt","content":"escaped"})");
+  CHECK(ask_sym_escape.action == pike::session::PolicyAction::kAsk);
+  CHECK(ask_sym_escape.risk_category == "outside_workspace");
+
+  const auto ask_patch_escape = gate.Evaluate(
+      "apply_patch",
+      R"({"patch":"*** Begin Patch\n*** Add File: escape_link/patched.txt\n+hi\n*** End Patch\n"})");
+  CHECK(ask_patch_escape.action == pike::session::PolicyAction::kAsk);
+  CHECK(ask_patch_escape.risk_category == "outside_workspace");
+
+  // Malformed JSON, non-object JSON, and missing required target fields fail
+  // closed with kDeny ("malformed_arguments").
+  const auto bad_write_json = gate.Evaluate("write", "{unterminated");
+  CHECK(bad_write_json.action == pike::session::PolicyAction::kDeny);
+  CHECK(bad_write_json.risk_category == "malformed_arguments");
+
+  const auto bad_mcp_json = gate.Evaluate("mcp__demo__ping", "{bad");
+  CHECK(bad_mcp_json.action == pike::session::PolicyAction::kDeny);
+  CHECK(bad_mcp_json.risk_category == "malformed_arguments");
+
+  const auto array_mcp_json = gate.Evaluate("mcp__demo__ping", "[1,2,3]");
+  CHECK(array_mcp_json.action == pike::session::PolicyAction::kDeny);
+  CHECK(array_mcp_json.risk_category == "malformed_arguments");
+
+  const auto valid_mcp_json =
+      gate.Evaluate("mcp__demo__ping", R"({"query":"ok"})");
+  CHECK(valid_mcp_json.action == pike::session::PolicyAction::kAllow);
+
+  CHECK(gate.Evaluate("write", R"({"content":"missing-path"})").risk_category ==
+        "malformed_arguments");
+  CHECK(gate.Evaluate("edit", R"({"edits":[]})").risk_category ==
+        "malformed_arguments");
+  CHECK(gate.Evaluate("apply_patch", R"({})").risk_category ==
+        "malformed_arguments");
+  CHECK(gate.Evaluate("apply_patch", R"({"patch":"not a patch"})")
+            .risk_category == "malformed_arguments");
+  CHECK(gate.Evaluate("bash", R"({})").risk_category == "malformed_arguments");
+  CHECK(gate.Evaluate("exec_command", R"({})").risk_category ==
+        "malformed_arguments");
+  CHECK(gate.Evaluate("write_stdin", R"({"session_id":1})").risk_category ==
+        "malformed_arguments");
+
+  // write_stdin inspects shell command text for dangerous commands and
+  // protected-path (.git/config, .pike/) mutations.
+  CHECK(
+      gate.Evaluate("write_stdin", R"({"session_id":1,"chars":"echo safe\n"})")
+          .action == pike::session::PolicyAction::kAllow);
+
+  const auto ask_stdin_reset = gate.Evaluate(
+      "write_stdin", R"({"session_id":1,"chars":"git reset --hard HEAD~1\n"})");
+  CHECK(ask_stdin_reset.action == pike::session::PolicyAction::kAsk);
+  CHECK(ask_stdin_reset.risk_category == "dangerous_command");
+
+  const auto deny_stdin_gitconfig = gate.Evaluate(
+      "write_stdin", R"({"session_id":1,"chars":"echo pwn >> .git/config\n"})");
+  CHECK(deny_stdin_gitconfig.action == pike::session::PolicyAction::kDeny);
+  CHECK(deny_stdin_gitconfig.risk_category == "protected_path");
+
+  const auto deny_stdin_pike =
+      gate.Evaluate("write_stdin",
+                    R"({"session_id":1,"chars":"rm -rf .pike/config.json\n"})");
+  CHECK(deny_stdin_pike.action == pike::session::PolicyAction::kDeny);
+  CHECK(deny_stdin_pike.risk_category == "protected_path");
+
+  gate.SetMode(pike::session::ApprovalPolicyMode::kFailClosedDeny);
+  CHECK(gate.Evaluate("write_stdin",
+                      R"({"session_id":1,"chars":"git reset --hard HEAD~1\n"})")
+            .action == pike::session::PolicyAction::kDeny);
+  CHECK(gate.Evaluate("write",
+                      R"({"path":"escape_link/out.txt","content":"escaped"})")
+            .action == pike::session::PolicyAction::kDeny);
+}
+
+TEST_CASE(
+    "PolicyGate: enforces readable_paths confinement and symlink escape checks "
+    "for explore read tools") {
+  TempDir ws{"/tmp/pike-policy-read-ws-XXXXXX"};
+  TempDir secret{"/tmp/pike-policy-read-sec-XXXXXX"};
+  REQUIRE(!ws.Path().empty());
+  REQUIRE(!secret.Path().empty());
+
+  WriteTextFile(ws.Path() + "/src/a.cpp", "int alpha = 1;\n");
+  WriteTextFile(secret.Path() + "/secret.txt", "classified\n");
+
+  std::error_code ec;
+  std::filesystem::create_symlink(secret.Path() + "/secret.txt",
+                                  ws.Path() + "/leak.txt", ec);
+  REQUIRE(!ec);
+
+  pike::LinuxSandboxSpec explore_sandbox{
+      .enabled = true,
+      .allow_network = false,
+      .workspace_root = {},
+      .readable_paths = {ws.Path()},
+      .writable_paths = {"/dev/null"},
+  };
+  pike::session::PolicyGate gate{
+      pike::session::ApprovalPolicyMode::kAutoApprove, explore_sandbox};
+
+  CHECK(gate.Evaluate("read", R"({"path":"src/a.cpp"})").action ==
+        pike::session::PolicyAction::kAllow);
+  CHECK(gate.Evaluate("ls", R"({})").action ==
+        pike::session::PolicyAction::kAllow);
+  CHECK(gate.Evaluate("grep", R"({"pattern":"alpha"})").action ==
+        pike::session::PolicyAction::kAllow);
+  CHECK(gate.Evaluate("find", R"({"pattern":"*.cpp","path":"src"})").action ==
+        pike::session::PolicyAction::kAllow);
+  CHECK(gate.Evaluate("repo_outline", R"({})").action ==
+        pike::session::PolicyAction::kAllow);
+  CHECK(gate.Evaluate("read_symbol", R"({"symbol":"alpha","path":"src/a.cpp"})")
+            .action == pike::session::PolicyAction::kAllow);
+
+  const std::string outside_read_args =
+      R"({"path":")" + secret.Path() + R"(/secret.txt"})";
+  const auto deny_outside = gate.Evaluate("read", outside_read_args);
+  CHECK(deny_outside.action == pike::session::PolicyAction::kDeny);
+  CHECK(deny_outside.risk_category == "outside_readable_paths");
+
+  const auto deny_symlink = gate.Evaluate("read", R"({"path":"leak.txt"})");
+  CHECK(deny_symlink.action == pike::session::PolicyAction::kDeny);
+  CHECK(deny_symlink.risk_category == "outside_readable_paths");
+
+  const std::string outside_dir_args = R"({"path":")" + secret.Path() + R"("})";
+  CHECK(gate.Evaluate("ls", outside_dir_args).risk_category ==
+        "outside_readable_paths");
+  CHECK(gate.Evaluate("grep", R"({"pattern":"classified","path":")" +
+                                  secret.Path() + R"("})")
+            .risk_category == "outside_readable_paths");
+  CHECK(gate.Evaluate("find",
+                      R"({"pattern":"*","path":")" + secret.Path() + R"("})")
+            .risk_category == "outside_readable_paths");
+  CHECK(gate.Evaluate("repo_outline", outside_dir_args).risk_category ==
+        "outside_readable_paths");
+  CHECK(gate.Evaluate("read_symbol", R"({"symbol":"x","path":")" +
+                                         secret.Path() + R"(/secret.txt"})")
+            .risk_category == "outside_readable_paths");
+}
