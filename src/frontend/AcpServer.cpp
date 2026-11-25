@@ -316,11 +316,23 @@ struct AcpServer::Impl {
     std::string approval_id{};
   };
 
+  // An unresolved ACP `session/prompt` request. `queued_id` is 0 when the
+  // prompt started a run directly; otherwise it is the `QueuedPrompt::id` the
+  // coordinator assigned when the prompt was queued behind an active run. The
+  // raw (unexpanded) prompt is kept so a re-kick never re-expands an already
+  // expanded skill / prompt template.
+  struct PendingAcpPrompt {
+    std::string rpc_id{};
+    std::uint64_t queued_id{0};
+    std::string raw_prompt{};
+    std::vector<pike::ai::ImageBlock> images{};
+  };
+
   struct AttachedSession {
     std::string session_id{};
     pike::session::SessionCoordinator* coordinator{nullptr};
     pike::session::ReadModelSubscription sub{};
-    std::deque<std::string> pending_prompt_rpc_ids{};
+    std::deque<PendingAcpPrompt> pending_prompts{};
   };
 
   pike::session::WorkspaceEngine& engine;
@@ -417,17 +429,54 @@ struct AcpServer::Impl {
   }
 
   void DrainPendingPromptsAsCancelled(AttachedSession& sess) {
-    if (sess.pending_prompt_rpc_ids.empty()) {
+    if (sess.pending_prompts.empty()) {
       return;
     }
     const std::string cancelled_json =
         glz::write_json(SessionPromptResultWire{.stopReason = "cancelled"})
             .value_or("{}");
-    while (!sess.pending_prompt_rpc_ids.empty()) {
-      const std::string rpc_id = std::move(sess.pending_prompt_rpc_ids.front());
-      sess.pending_prompt_rpc_ids.pop_front();
+    while (!sess.pending_prompts.empty()) {
+      const std::string rpc_id = std::move(sess.pending_prompts.front().rpc_id);
+      sess.pending_prompts.pop_front();
       SendResult(rpc_id, cancelled_json);
     }
+  }
+
+  // Submits an ACP-owned prompt and tracks `entry` until its run finishes.
+  // Returns the synchronous Submit status; on failure `entry` is untracked.
+  pike::Status SubmitAcpPrompt(AttachedSession& sess, PendingAcpPrompt entry,
+                               pike::session::PromptDelivery delivery) {
+    pike::session::SessionCommand command{pike::session::SubmitPrompt{
+        .prompt = entry.raw_prompt,
+        .images = entry.images,
+        .delivery = delivery,
+    }};
+    const bool enqueues = sess.coordinator->Snapshot().status ==
+                          pike::session::SessionStatus::kRunning;
+    if (enqueues) {
+      PIKE_TRY(sess.coordinator->Submit(command));
+      const auto& queued = sess.coordinator->Snapshot().queued_prompts;
+      entry.queued_id = queued.empty() ? 0 : queued.back().id;
+      sess.pending_prompts.push_back(std::move(entry));
+      return pike::Ok();
+    }
+    // Track before submitting: a synchronous adapter may finish the run (and
+    // publish RunFinished) inside Submit.
+    entry.queued_id = 0;
+    const std::string rpc_id = entry.rpc_id;
+    sess.pending_prompts.push_back(std::move(entry));
+    const pike::Status st = sess.coordinator->Submit(command);
+    if (!st.has_value()) {
+      const auto it = std::find_if(
+          sess.pending_prompts.rbegin(), sess.pending_prompts.rend(),
+          [&rpc_id](const PendingAcpPrompt& p) {
+            return p.queued_id == 0 && p.rpc_id == rpc_id;
+          });
+      if (it != sess.pending_prompts.rend()) {
+        sess.pending_prompts.erase(std::next(it).base());
+      }
+    }
+    return st;
   }
 
   AcpModelsStateWire BuildModelsState(
@@ -683,7 +732,7 @@ struct AcpServer::Impl {
   void HandleRunFinished(AttachedSession& sess,
                          const pike::session::RunFinished& p) {
     ErasePendingPermissions(sess.session_id);
-    if (sess.pending_prompt_rpc_ids.empty()) {
+    if (sess.pending_prompts.empty()) {
       return;
     }
 
@@ -699,16 +748,21 @@ struct AcpServer::Impl {
       return;
     }
 
-    std::vector<pike::session::QueuedPrompt> unabsorbed;
+    // The finished run absorbed every pending ACP prompt that is no longer in
+    // the coordinator queue (`queued_id == 0` started the run itself). Match by
+    // `QueuedPrompt::id`, never by queue length: background notifications and
+    // other clients' prompts share the queue.
+    std::vector<pike::session::QueuedPrompt> leftovers;
     if (sess.coordinator != nullptr) {
-      const auto& snap = sess.coordinator->Snapshot();
-      unabsorbed = snap.queued_prompts;
+      leftovers = sess.coordinator->Snapshot().queued_prompts;
     }
-    const std::size_t remaining_queued = unabsorbed.size();
-    const std::size_t completed_count =
-        sess.pending_prompt_rpc_ids.size() > remaining_queued
-            ? (sess.pending_prompt_rpc_ids.size() - remaining_queued)
-            : std::size_t{1};
+    const auto still_queued = [&leftovers](std::uint64_t queued_id) {
+      return queued_id != 0 &&
+             std::any_of(leftovers.begin(), leftovers.end(),
+                         [queued_id](const pike::session::QueuedPrompt& qp) {
+                           return qp.id == queued_id;
+                         });
+    };
 
     SessionPromptResultWire res{
         .stopReason = MapAcpStopReason(p.outcome, p.finish_reason),
@@ -719,27 +773,52 @@ struct AcpServer::Impl {
     }
     const std::string res_json = glz::write_json(res).value_or("{}");
 
-    const std::size_t to_pop =
-        std::min(completed_count, sess.pending_prompt_rpc_ids.size());
-    for (std::size_t i = 0; i < to_pop; ++i) {
-      const std::string rpc_id = std::move(sess.pending_prompt_rpc_ids.front());
-      sess.pending_prompt_rpc_ids.pop_front();
+    std::vector<std::string> completed;
+    std::deque<PendingAcpPrompt> unabsorbed;
+    for (PendingAcpPrompt& entry : sess.pending_prompts) {
+      if (still_queued(entry.queued_id)) {
+        unabsorbed.push_back(std::move(entry));
+      } else {
+        completed.push_back(std::move(entry.rpc_id));
+      }
+    }
+    sess.pending_prompts.clear();
+    for (const std::string& rpc_id : completed) {
       SendResult(rpc_id, res_json);
     }
 
-    // If an active run errored before draining subsequent queued prompts,
-    // immediately kick off the next queued prompt so its RPC ID resolves.
-    if (!unabsorbed.empty() && !sess.pending_prompt_rpc_ids.empty() &&
-        sess.coordinator != nullptr) {
-      (void)sess.coordinator->Submit(
-          pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
-      for (const pike::session::QueuedPrompt& qp : unabsorbed) {
+    // Queued ACP prompts left behind by a run that ended early never drain on
+    // their own. Re-queue in order, re-submitting ACP prompts from their raw
+    // text (the queued copy is already expanded) and keeping other entries'
+    // queued text; the first ACP prompt starts the next run.
+    if (unabsorbed.empty() || sess.coordinator == nullptr) {
+      sess.pending_prompts = std::move(unabsorbed);
+      return;
+    }
+    (void)sess.coordinator->Submit(
+        pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
+    for (const pike::session::QueuedPrompt& qp : leftovers) {
+      const auto owned = std::find_if(unabsorbed.begin(), unabsorbed.end(),
+                                      [&qp](const PendingAcpPrompt& entry) {
+                                        return entry.queued_id == qp.id;
+                                      });
+      if (owned == unabsorbed.end()) {
         (void)sess.coordinator->Submit(
             pike::session::SessionCommand{pike::session::SubmitPrompt{
                 .prompt = qp.text,
                 .images = qp.images,
                 .delivery = qp.delivery,
+                .queue_only = true,
             }});
+        continue;
+      }
+      PendingAcpPrompt entry = std::move(*owned);
+      unabsorbed.erase(owned);
+      const std::string rpc_id = entry.rpc_id;
+      if (const pike::Status st =
+              SubmitAcpPrompt(sess, std::move(entry), qp.delivery);
+          !st.has_value()) {
+        SendError(rpc_id, kJsonRpcInvalidParams, st.error().message);
       }
     }
   }
@@ -1105,19 +1184,20 @@ struct AcpServer::Impl {
       SendError(id, kJsonRpcInvalidParams, "unknown session '" + sid + "'");
       return;
     }
-    if (!id.empty()) {
-      sess->pending_prompt_rpc_ids.emplace_back(id);
-    }
-    const auto st = sess->coordinator->Submit(
-        pike::session::SessionCommand{pike::session::SubmitPrompt{
-            .prompt = std::move(prompt_text),
-            .images = std::move(images),
-        }});
+    const pike::Status st =
+        id.empty() ? sess->coordinator->Submit(pike::session::SessionCommand{
+                         pike::session::SubmitPrompt{
+                             .prompt = std::move(prompt_text),
+                             .images = std::move(images),
+                         }})
+                   : SubmitAcpPrompt(*sess,
+                                     PendingAcpPrompt{
+                                         .rpc_id = std::string{id},
+                                         .raw_prompt = std::move(prompt_text),
+                                         .images = std::move(images),
+                                     },
+                                     pike::session::PromptDelivery::kSteer);
     if (!st.has_value()) {
-      if (!id.empty() && !sess->pending_prompt_rpc_ids.empty() &&
-          sess->pending_prompt_rpc_ids.back() == id) {
-        sess->pending_prompt_rpc_ids.pop_back();
-      }
       SendError(id, kJsonRpcInvalidParams, st.error().message);
     }
   }
@@ -1455,40 +1535,83 @@ void FlushNonBlockingStdout(std::string& out_buf, pike::EventLoop& loop,
   }
 }
 
+// Bounded exit drain of `out_buf` to non-blocking stdout through the reactor:
+// waits at most `kAcpExitDrainTimeout` for the peer to accept buffered frames,
+// then drops whatever remains instead of stalling process exit.
+constexpr std::chrono::milliseconds kAcpExitDrainTimeout{2000};
+
+void DrainStdoutBounded(std::string& out_buf, pike::EventLoop& loop) {
+  bool registered = false;
+  FlushNonBlockingStdout(out_buf, loop, registered);
+  if (out_buf.empty()) {
+    return;
+  }
+  const pike::OpId drained = loop.CreateOp();
+  bool done = false;
+  const pike::Status reg =
+      loop.RegisterFd(STDOUT_FILENO, EPOLLOUT, [&](std::uint32_t events) {
+        FlushNonBlockingStdout(out_buf, loop, registered);
+        if (!done &&
+            (out_buf.empty() || (events & (EPOLLERR | EPOLLHUP)) != 0U)) {
+          done = true;
+          loop.Complete(drained);
+        }
+      });
+  if (reg.has_value()) {
+    registered = true;
+    (void)loop.RunUntil(drained, pike::EventLoop::Now() + kAcpExitDrainTimeout);
+  }
+  if (registered) {
+    (void)loop.RemoveFd(STDOUT_FILENO);
+  }
+  if (!done) {
+    loop.Complete(drained);
+  }
+  out_buf.clear();
+}
+
 }  // namespace
 
 int RunAcpStdio(FrontendRuntime& runtime) {
   pike::EventLoop& loop = runtime.Loop();
+  // Both stdio ends are non-blocking for the whole session (including the
+  // exit drain) so a stalled ACP peer never blocks the single-threaded
+  // reactor; original flags are restored only after the final drain.
   const int orig_in_flags = ::fcntl(STDIN_FILENO, F_GETFL, 0);
   const int orig_out_flags = ::fcntl(STDOUT_FILENO, F_GETFL, 0);
   if (orig_in_flags >= 0) {
     (void)::fcntl(STDIN_FILENO, F_SETFL, orig_in_flags | O_NONBLOCK);
   }
+  if (orig_out_flags >= 0) {
+    (void)::fcntl(STDOUT_FILENO, F_SETFL, orig_out_flags | O_NONBLOCK);
+  }
 
   std::string out_buf;
   bool out_registered = false;
+  bool shutting_down = false;
 
-  AcpServer server{runtime.Engine(), runtime.AvailableModels(),
-                   [&](std::string_view json_line) {
-                     out_buf.append(json_line);
-                     out_buf.push_back('\n');
-                     FlushNonBlockingStdout(out_buf, loop, out_registered);
-                     if (!out_buf.empty() && !out_registered) {
-                       if (orig_out_flags >= 0) {
-                         (void)::fcntl(STDOUT_FILENO, F_SETFL,
-                                       orig_out_flags | O_NONBLOCK);
-                       }
-                       if (loop.RegisterFd(STDOUT_FILENO, EPOLLOUT,
-                                           [&](std::uint32_t) {
-                                             FlushNonBlockingStdout(
-                                                 out_buf, loop, out_registered);
-                                           })
-                               .has_value()) {
-                         out_registered = true;
-                       }
-                     }
-                   },
-                   &runtime.McpController()};
+  std::optional<AcpServer> server;
+  server.emplace(
+      runtime.Engine(), runtime.AvailableModels(),
+      [&](std::string_view json_line) {
+        out_buf.append(json_line);
+        out_buf.push_back('\n');
+        if (shutting_down) {
+          return;
+        }
+        FlushNonBlockingStdout(out_buf, loop, out_registered);
+        if (!out_buf.empty() && !out_registered) {
+          if (loop.RegisterFd(STDOUT_FILENO, EPOLLOUT,
+                              [&](std::uint32_t) {
+                                FlushNonBlockingStdout(out_buf, loop,
+                                                       out_registered);
+                              })
+                  .has_value()) {
+            out_registered = true;
+          }
+        }
+      },
+      &runtime.McpController());
 
   const pike::OpId done_op = loop.CreateOp();
   bool finished = false;
@@ -1521,7 +1644,7 @@ int RunAcpStdio(FrontendRuntime& runtime) {
   std::string in_buf;
   const pike::Status in_reg =
       loop.RegisterFd(STDIN_FILENO, EPOLLIN, [&](std::uint32_t) {
-        if (!DrainAcpStdinFd(STDIN_FILENO, in_buf, server)) {
+        if (!DrainAcpStdinFd(STDIN_FILENO, in_buf, *server)) {
           finish();
         }
       });
@@ -1536,22 +1659,16 @@ int RunAcpStdio(FrontendRuntime& runtime) {
     (void)loop.RemoveFd(STDOUT_FILENO);
     out_registered = false;
   }
+  // Tear the server down while stdout is still non-blocking: its destructor
+  // answers outstanding prompts with "cancelled", which only buffer now.
+  shutting_down = true;
+  server.reset();
+  DrainStdoutBounded(out_buf, loop);
   if (orig_in_flags >= 0) {
     (void)::fcntl(STDIN_FILENO, F_SETFL, orig_in_flags);
   }
   if (orig_out_flags >= 0) {
     (void)::fcntl(STDOUT_FILENO, F_SETFL, orig_out_flags);
-  }
-  while (!out_buf.empty()) {
-    const ssize_t n = ::write(STDOUT_FILENO, out_buf.data(), out_buf.size());
-    if (n > 0) {
-      out_buf.erase(0, static_cast<std::size_t>(n));
-      continue;
-    }
-    if (n < 0 && errno == EINTR) {
-      continue;
-    }
-    break;
   }
   if (sig_fd >= 0) {
     (void)loop.RemoveFd(sig_fd);

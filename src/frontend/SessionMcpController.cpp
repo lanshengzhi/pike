@@ -820,22 +820,20 @@ SessionMcpController::OpenSession(
   auto attachment = std::make_unique<Impl::Attachment>(*impl_);
   attachment->explicit_servers = std::move(explicit_servers);
 
-  std::optional<pike::session::SessionCoordinator::Config> sess_cfg_override;
-  if (impl_->options.base_session_config.has_value()) {
-    pike::session::SessionCoordinator::Config cfg =
-        *impl_->options.base_session_config;
-    cfg.mcp_runtime = &attachment->port;
-    if (initial_resources.has_value()) {
-      cfg.initial_resources = std::move(initial_resources);
-    }
-    if (!spec.cwd.empty() && cfg.resources.has_value()) {
-      cfg.resources->cwd = spec.cwd;
-    }
-    sess_cfg_override = std::move(cfg);
+  // Every session opened through the controller gets its attachment's
+  // McpRuntimePort, whether or not a base config override was supplied.
+  pike::session::SessionCoordinator::Config cfg =
+      impl_->options.base_session_config.value_or(
+          impl_->engine.BaseSessionConfig());
+  cfg.mcp_runtime = &attachment->port;
+  if (initial_resources.has_value()) {
+    cfg.initial_resources = std::move(initial_resources);
+  }
+  if (!spec.cwd.empty() && cfg.resources.has_value()) {
+    cfg.resources->cwd = spec.cwd;
   }
 
-  auto opened =
-      impl_->engine.OpenSession(std::move(spec), std::move(sess_cfg_override));
+  auto opened = impl_->engine.OpenSession(std::move(spec), std::move(cfg));
   if (!opened.has_value()) {
     return std::unexpected(std::move(opened.error()));
   }
@@ -847,10 +845,9 @@ SessionMcpController::OpenSession(
   }
 
   const auto& snap = coord->Snapshot();
-  const std::string sid = snap.session_id;
   const bool project_trusted = snap.resources.project_trusted;
   attachment->coordinator = coord;
-  attachment->pipeline = impl_->engine.GetSessionPipeline(sid);
+  attachment->pipeline = impl_->engine.GetSessionPipeline(coord);
   attachment->workspace_root =
       !snap.cwd.empty() ? snap.cwd : impl_->options.default_workspace_root;
   attachment->config_dir = !snap.resources.config_dir.empty()
@@ -889,7 +886,7 @@ SessionMcpController::OpenSession(
     const pike::Status st = attachment->StartSync(project_trusted);
     if (!st.has_value()) {
       attachment->ShutdownHost();
-      (void)impl_->engine.CloseSession(sid);
+      (void)impl_->engine.CloseSession(coord);
       return std::unexpected(st.error());
     }
   } else {

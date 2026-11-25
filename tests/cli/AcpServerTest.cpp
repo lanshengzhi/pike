@@ -6,6 +6,8 @@
 #include "SqliteSessionStore.hpp"
 #include "pike/ai/MockAdapter.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
+#include "pike/config/PromptTemplates.hpp"
+#include "pike/config/ResourceLoader.hpp"
 #include "pike/frontend/AcpServer.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/ConversationRecord.hpp"
@@ -218,7 +220,7 @@ TEST_CASE(
 
   // 5. Close active session and reload from SQLite via session/load -> replays
   //    historical chunks!
-  REQUIRE((*engine)->CloseSession(sid).has_value());
+  REQUIRE((*engine)->CloseSession((*engine)->GetSession(sid)).has_value());
   outbound.clear();
   AcpServer acp2{**engine, adapter.CatalogModels(),
                  [&outbound](std::string_view line) {
@@ -407,9 +409,12 @@ class ControllableStreamAdapter final : public pike::ai::ProviderAdapter {
   };
 
   pike::Result<pike::OpId> StartStream(
-      const pike::ai::InferenceRequest& /*request*/, EventCallback on_event,
+      const pike::ai::InferenceRequest& request, EventCallback on_event,
       CompletionCallback on_complete) override {
     const pike::OpId op = next_op_++;
+    prompts.push_back(request.messages.empty()
+                          ? std::string{}
+                          : request.messages.back().content);
     streams.push_back(PendingStream{
         .op = op,
         .on_event = std::move(on_event),
@@ -426,6 +431,14 @@ class ControllableStreamAdapter final : public pike::ai::ProviderAdapter {
     cur.on_event(
         pike::ai::StreamFinished{.reason = pike::ai::FinishReason::kStop});
     cur.on_complete(pike::Ok());
+  }
+
+  void FailFront(std::string message) {
+    REQUIRE(!streams.empty());
+    PendingStream cur = std::move(streams.front());
+    streams.pop_front();
+    cur.on_complete(
+        pike::Fail(pike::ErrorCode::kInvalidArgument, std::move(message)));
   }
 
   bool Cancel(pike::OpId op) override {
@@ -446,6 +459,7 @@ class ControllableStreamAdapter final : public pike::ai::ProviderAdapter {
   }
 
   std::deque<PendingStream> streams{};
+  std::vector<std::string> prompts{};
 
  private:
   pike::OpId next_op_{1};
@@ -564,7 +578,8 @@ TEST_CASE(
   PumpUntil((*runtime)->Loop(),
             [&runtime]() { return !(*runtime)->McpStartupPending(); });
   CHECK((*runtime)->McpToolCount() == 4);
-  auto* pipe2 = (*runtime)->Engine().GetSessionPipeline(sid2);
+  auto* pipe2 = (*runtime)->Engine().GetSessionPipeline(
+      (*runtime)->Engine().GetSession(sid2));
   REQUIRE(pipe2 != nullptr);
   const auto names2 = pipe2->ActiveToolNames();
   CHECK(std::find(names2.begin(), names2.end(), "mcp__demo2__echo") !=
@@ -853,4 +868,187 @@ TEST_CASE(
                                    "agent_thought_chunk", "tool_call",
                                    "agent_message_chunk", "tool_call_update"});
   }
+}
+
+namespace {
+
+std::optional<std::string> FindStopReason(const std::vector<glz::generic>& out,
+                                          std::string_view rpc_id) {
+  for (const auto& m : out) {
+    if (m.contains("id") && m["id"].is_string() &&
+        m["id"].get_string() == rpc_id && m.contains("result")) {
+      return m["result"]["stopReason"].get_string();
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+TEST_CASE(
+    "AcpServer: queued prompt RPC ids resolve by QueuedPrompt id, and an "
+    "errored run re-kicks queued ACP prompts from their raw text") {
+  pike::EventLoop loop;
+  auto pool = pike::OffloadPool::CreateInline(loop);
+  REQUIRE(pool.has_value());
+  TempDir workspace;
+
+  ControllableStreamAdapter adapter;
+  WorkspaceEngine::Config cfg;
+  cfg.default_workspace_root = workspace.Path();
+  cfg.in_memory_store = true;
+  cfg.base_session_config.model = "mock-model";
+  cfg.base_session_config.provider = "mock";
+  cfg.base_session_config.approval_mode =
+      pike::session::ApprovalPolicyMode::kAutoApprove;
+  cfg.base_session_config.recovery.max_retries = 0;
+  // `/relay` expands to `/target`; expanding twice would yield TARGET-BODY.
+  cfg.base_session_config.resources = pike::config::ResourceLoaderOptions{
+      .cwd = workspace.Path(),
+      .config_dir = workspace.Path() + "/agent",
+  };
+  pike::config::ResourceSnapshot resources;
+  resources.cwd = workspace.Path();
+  resources.prompt_templates = {
+      pike::config::PromptTemplate{.name = "relay", .content = "/target"},
+      pike::config::PromptTemplate{.name = "target", .content = "TARGET-BODY"},
+  };
+  cfg.base_session_config.initial_resources = std::move(resources);
+
+  auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
+  REQUIRE(engine.has_value());
+
+  std::vector<glz::generic> outbound;
+  AcpServer acp{**engine, adapter.CatalogModels(),
+                [&outbound](std::string_view line) {
+                  if (auto doc = ParseJson(line); doc.has_value()) {
+                    outbound.push_back(std::move(*doc));
+                  }
+                }};
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
+      workspace.Path() + R"("}})");
+  REQUIRE(outbound.size() == 1);
+  const std::string sid = outbound[0]["result"]["sessionId"].get_string();
+  pike::session::SessionCoordinator* coord = (*engine)->GetSession(sid);
+  REQUIRE(coord != nullptr);
+  const auto prompt_line = [&sid](std::string_view rpc_id,
+                                  std::string_view text) {
+    return std::string{R"({"jsonrpc":"2.0","id":")"} + std::string{rpc_id} +
+           R"(","method":"session/prompt","params":{"sessionId":")" + sid +
+           R"(","prompt":[{"type":"text","text":")" + std::string{text} +
+           R"("}]}})";
+  };
+
+  // 1. A non-ACP follow-up (background notification / other client) sharing
+  //    the queue must not skew which ACP prompts the errored run absorbed.
+  outbound.clear();
+  acp.HandleLine(prompt_line("q-1", "first"));
+  REQUIRE(adapter.streams.size() == 1);
+  acp.HandleLine(prompt_line("q-2", "steer me"));
+  REQUIRE(
+      coord
+          ->Submit(pike::session::SessionCommand{pike::session::SubmitPrompt{
+              .prompt = "side note",
+              .delivery = pike::session::PromptDelivery::kFollowUp,
+              .queue_only = true,
+          }})
+          .has_value());
+  REQUIRE(coord->Snapshot().queued_prompts.size() == 2);
+
+  adapter.CompleteFront("turn one");  // drains steering "q-2" into turn two
+  PumpUntil(loop, [&adapter]() { return adapter.streams.size() == 1; });
+  adapter.FailFront("boom");
+  PumpUntil(loop, [&outbound]() {
+    return FindStopReason(outbound, "q-1").has_value() &&
+           FindStopReason(outbound, "q-2").has_value();
+  });
+  CHECK(FindStopReason(outbound, "q-1") == "error");
+  CHECK(FindStopReason(outbound, "q-2") == "error");
+  CHECK(adapter.streams.empty());
+  REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
+  CHECK(coord->Snapshot().queued_prompts[0].text == "side note");
+  REQUIRE(coord
+              ->Submit(pike::session::SessionCommand{
+                  pike::session::ClearQueuedPrompts{}})
+              .has_value());
+
+  // 2. Re-kicking an unabsorbed queued ACP prompt after an errored run
+  //    re-submits its raw text, expanding the template exactly once.
+  outbound.clear();
+  acp.HandleLine(prompt_line("x-1", "start"));
+  REQUIRE(adapter.streams.size() == 1);
+  acp.HandleLine(prompt_line("x-2", "/relay"));
+  REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
+  CHECK(coord->Snapshot().queued_prompts[0].text == "/target");
+
+  adapter.FailFront("boom again");
+  PumpUntil(loop, [&outbound, &adapter]() {
+    return FindStopReason(outbound, "x-1").has_value() &&
+           adapter.streams.size() == 1 && adapter.prompts.size() == 4 &&
+           adapter.prompts.back().ends_with("/target");
+  });
+  CHECK(FindStopReason(outbound, "x-1") == "error");
+  CHECK_FALSE(FindStopReason(outbound, "x-2").has_value());
+  REQUIRE(adapter.prompts.size() == 4);
+  CHECK(adapter.prompts.back().ends_with("/target"));
+  CHECK(adapter.prompts.back().find("TARGET-BODY") == std::string::npos);
+
+  adapter.CompleteFront("relayed");
+  PumpUntil(loop, [&outbound]() {
+    return FindStopReason(outbound, "x-2").has_value();
+  });
+  CHECK(FindStopReason(outbound, "x-2") == "end_turn");
+}
+
+TEST_CASE(
+    "AcpServer: standalone SessionMcpController wires the session "
+    "McpRuntimePort without a base_session_config") {
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  const std::string ws = dir.Path() + "/ws";
+  std::error_code ec;
+  std::filesystem::create_directories(ws, ec);
+  ScopedEnvAcp env_cfg{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  ScopedEnvAcp env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+
+  pike::EventLoop loop;
+  auto pool = pike::OffloadPool::CreateInline(loop);
+  REQUIRE(pool.has_value());
+  MockAdapter adapter{MockScript{}};
+  WorkspaceEngine::Config cfg;
+  cfg.default_workspace_root = ws;
+  cfg.in_memory_store = true;
+  cfg.base_session_config.model = "mock-model";
+  cfg.base_session_config.provider = "mock";
+  auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
+  REQUIRE(engine.has_value());
+
+  // No controller passed: AcpServer owns one built without
+  // `base_session_config`, which must still wire `mcp_runtime`.
+  std::vector<glz::generic> outbound;
+  AcpServer acp{**engine, {}, [&outbound](std::string_view line) {
+                  if (auto doc = ParseJson(line); doc.has_value()) {
+                    outbound.push_back(std::move(*doc));
+                  }
+                }};
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
+      ws + R"(","mcpServers":[{"name":"demo","command":")" +
+      PIKE_FAKE_MCP_SERVER_BIN +
+      R"(","args":["normal"],"exposure":"direct"}]}})");
+  REQUIRE(outbound.size() == 1);
+  const std::string sid = outbound[0]["result"]["sessionId"].get_string();
+  auto* coord = (*engine)->GetSession(sid);
+  REQUIRE(coord != nullptr);
+
+  auto* pipe = (*engine)->GetSessionPipeline(coord);
+  REQUIRE(pipe != nullptr);
+  const auto names = pipe->ActiveToolNames();
+  CHECK(std::find(names.begin(), names.end(), "mcp__demo__echo") !=
+        names.end());
+  REQUIRE(!coord->Snapshot().mcp_servers.empty());
+  CHECK(coord->Snapshot().mcp_servers[0].name == "demo");
 }

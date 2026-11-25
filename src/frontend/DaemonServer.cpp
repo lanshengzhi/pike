@@ -205,6 +205,12 @@ struct DaemonServer::Impl {
     int fd{-1};
     bool write_armed{false};
     bool pumping_sub{false};
+    // Set once the connection is doomed. `ClientConn` is never destroyed on
+    // the stack of `SendToClient` / `FlushClient` (whose callers, including
+    // `AcpServer::Impl` methods, still hold references); the reactor tears it
+    // down on a 0ms `close_timer_id` via `CloseClient`.
+    bool closing{false};
+    pike::OpId close_timer_id{0};
     pike::OpId pump_timer_id{0};
     ClientProtocol protocol{ClientProtocol::kUndetermined};
     std::string read_buf{};
@@ -261,9 +267,7 @@ struct DaemonServer::Impl {
     if (coord == nullptr) {
       return {};
     }
-    const auto& snap = coord->Snapshot();
-    if (auto* pipe = engine.GetSessionPipeline(snap.session_id);
-        pipe != nullptr) {
+    if (auto* pipe = engine.GetSessionPipeline(coord); pipe != nullptr) {
       return pipe->ActiveToolNames();
     }
     return {};
@@ -276,7 +280,7 @@ struct DaemonServer::Impl {
     }
     std::size_t count = 0;
     for (const auto& [_, c] : clients) {
-      if (c->coordinator == coord) {
+      if (!c->closing && c->coordinator == coord) {
         ++count;
       }
     }
@@ -370,7 +374,7 @@ struct DaemonServer::Impl {
   }
 
   void UpdateClientInterest(ClientConn& conn) {
-    if (conn.fd < 0) {
+    if (conn.fd < 0 || conn.closing) {
       return;
     }
     const bool want_write = !conn.write_buf.empty();
@@ -389,6 +393,9 @@ struct DaemonServer::Impl {
       return;
     }
     ClientConn& conn = *it->second;
+    if (conn.closing) {
+      return;
+    }
     while (!conn.write_buf.empty()) {
       const ssize_t n =
           ::send(conn.fd, conn.write_buf.data(), conn.write_buf.size(),
@@ -404,7 +411,7 @@ struct DaemonServer::Impl {
         UpdateClientInterest(conn);
         return;
       }
-      CloseClient(fd);
+      ScheduleCloseClient(fd);
       return;
     }
     UpdateClientInterest(conn);
@@ -419,10 +426,13 @@ struct DaemonServer::Impl {
       return;
     }
     ClientConn& conn = *it->second;
+    if (conn.closing) {
+      return;
+    }
     if (conn.protocol == ClientProtocol::kAcp &&
         conn.write_buf.size() + json_line.size() + 1 >
             kMaxAcpWriteBufferBytes) {
-      CloseClient(fd);
+      ScheduleCloseClient(fd);
       return;
     }
     conn.write_buf.append(json_line);
@@ -436,7 +446,7 @@ struct DaemonServer::Impl {
       return;
     }
     ClientConn& conn = *it->second;
-    if (conn.pumping_sub || conn.coordinator == nullptr) {
+    if (conn.closing || conn.pumping_sub || conn.coordinator == nullptr) {
       return;
     }
     if (conn.write_buf.size() >= kNativeWriteHighWaterBytes) {
@@ -472,7 +482,8 @@ struct DaemonServer::Impl {
       return;
     }
     ClientConn& conn = *it->second;
-    if (conn.pump_timer_id != 0 || conn.coordinator == nullptr ||
+    if (conn.closing || conn.pump_timer_id != 0 ||
+        conn.coordinator == nullptr ||
         conn.write_buf.size() >= kNativeWriteHighWaterBytes) {
       return;
     }
@@ -496,6 +507,10 @@ struct DaemonServer::Impl {
       conn.pump_timer_id = 0;
     }
     conn.sub.Reset();
+    if (conn.closing) {
+      conn.coordinator = nullptr;
+      return;
+    }
     conn.coordinator = coord;
     if (coord == nullptr) {
       return;
@@ -522,20 +537,62 @@ struct DaemonServer::Impl {
     (void)conn.sub.Drain();
   }
 
+  // Marks `fd` closing and defers destruction of its `ClientConn` to a 0ms
+  // reactor timer, so callers up the stack keep valid references.
+  void ScheduleCloseClient(int fd) {
+    const auto it = clients.find(fd);
+    if (it == clients.end()) {
+      return;
+    }
+    ClientConn& conn = *it->second;
+    if (conn.closing) {
+      return;
+    }
+    conn.closing = true;
+    conn.write_buf.clear();
+    if (conn.pump_timer_id != 0) {
+      (void)engine.Loop().CancelTimer(conn.pump_timer_id);
+      conn.pump_timer_id = 0;
+    }
+    (void)engine.Loop().RemoveFd(fd);
+    const std::shared_ptr<bool> alive_ref = alive;
+    conn.close_timer_id = engine.Loop().ScheduleTimer(
+        pike::EventLoop::Now(), [this, alive_ref, fd]() {
+          if (!*alive_ref) {
+            return;
+          }
+          if (const auto cur = clients.find(fd); cur != clients.end()) {
+            cur->second->close_timer_id = 0;
+          }
+          CloseClient(fd);
+        });
+  }
+
+  // Destroys `fd`'s `ClientConn`. Only call where no reference to the
+  // connection (or its `AcpServer`) is live further up the stack.
   void CloseClient(int fd) {
     const auto it = clients.find(fd);
     if (it == clients.end()) {
       return;
     }
-    if (it->second->pump_timer_id != 0) {
-      (void)engine.Loop().CancelTimer(it->second->pump_timer_id);
-      it->second->pump_timer_id = 0;
+    // Unlink before teardown: `~AcpServer` emits "cancelled" responses that
+    // re-enter `SendToClient(fd)`, which must find no connection.
+    std::unique_ptr<ClientConn> owned = std::move(it->second);
+    clients.erase(it);
+    owned->closing = true;
+    if (owned->close_timer_id != 0) {
+      (void)engine.Loop().CancelTimer(owned->close_timer_id);
+      owned->close_timer_id = 0;
     }
-    it->second->sub.Reset();
-    it->second->acp.reset();
+    if (owned->pump_timer_id != 0) {
+      (void)engine.Loop().CancelTimer(owned->pump_timer_id);
+      owned->pump_timer_id = 0;
+    }
+    owned->sub.Reset();
     (void)engine.Loop().RemoveFd(fd);
     (void)::close(fd);
-    clients.erase(it);
+    owned->acp.reset();
+    owned.reset();
     ArmIdleTimerIfEligible();
   }
 
@@ -565,10 +622,10 @@ struct DaemonServer::Impl {
         return pike::Fail(pike::ErrorCode::kInvalidArgument,
                           "session path or id must not be empty");
       }
+      // The resumed session keeps its persisted cwd.
       pike::session::SessionOpenSpec spec =
           pike::session::SessionOpenSpec::Open(rs->session_path_or_id,
                                                session_dir);
-      spec.cwd = cwd;
       return ActiveMcpController().OpenSession(std::move(spec));
     }
 
@@ -615,8 +672,11 @@ struct DaemonServer::Impl {
     }
     const pike::Status st = isolated->Submit(command);
     if (!st.has_value()) {
-      const auto& failed_snap = isolated->Snapshot();
-      (void)engine.CloseSession(failed_snap.session_id);
+      // `isolated` still carries `old_sid`; close it by identity so the
+      // co-attached coordinator sharing that ID stays open.
+      if (isolated != conn.coordinator) {
+        (void)engine.CloseSession(isolated);
+      }
       return std::unexpected(st.error());
     }
     return isolated;
@@ -848,6 +908,10 @@ struct DaemonServer::Impl {
   }
 
   void OnClientEvents(int fd, std::uint32_t events) {
+    if (const auto it = clients.find(fd);
+        it == clients.end() || it->second->closing) {
+      return;
+    }
     if ((events & EPOLLOUT) != 0U) {
       FlushClient(fd);
     }
@@ -857,9 +921,15 @@ struct DaemonServer::Impl {
         const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n > 0) {
           ClientConn& conn = *clients[fd];
+          if (conn.closing) {
+            return;
+          }
           conn.read_buf.append(buf, static_cast<std::size_t>(n));
           while (clients.contains(fd)) {
             ClientConn& cur = *clients[fd];
+            if (cur.closing) {
+              return;
+            }
             const std::size_t nl = cur.read_buf.find('\n');
             if (nl == std::string::npos) {
               if (cur.read_buf.size() > kMaxDaemonFrameBytes) {
