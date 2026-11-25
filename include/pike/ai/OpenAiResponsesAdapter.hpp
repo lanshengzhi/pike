@@ -1,9 +1,11 @@
 #pragma once
 
 #include "pike/ai/ProviderAdapter.hpp"
+#include "pike/ai/SseParser.hpp"
 #include "pike/support/HttpClient.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <optional>
@@ -26,6 +28,7 @@ class OpenAiResponsesAdapter final : public ProviderAdapter {
     std::chrono::milliseconds connect_timeout{10'000};
     std::chrono::milliseconds total_timeout{300'000};
     std::chrono::milliseconds idle_timeout{120'000};
+    std::size_t max_sse_buffer_bytes{SseParser::kDefaultMaxBufferBytes};
   };
 
   OpenAiResponsesAdapter(pike::HttpClient& http, Config config);

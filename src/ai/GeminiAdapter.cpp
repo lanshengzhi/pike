@@ -278,9 +278,13 @@ glz::generic::array_t BuildGeminiAssistantParts(const ModelMessage& msg) {
 
 class GeminiStreamDecoder {
  public:
-  GeminiStreamDecoder(ProviderAdapter::EventCallback on_event,
-                      std::optional<ModelPricing> pricing)
-      : on_event_(std::move(on_event)), pricing_(std::move(pricing)) {}
+  GeminiStreamDecoder(
+      ProviderAdapter::EventCallback on_event,
+      std::optional<ModelPricing> pricing,
+      std::size_t max_buffer_bytes = SseParser::kDefaultMaxBufferBytes)
+      : on_event_(std::move(on_event)),
+        pricing_(std::move(pricing)),
+        max_buffer_bytes_(max_buffer_bytes) {}
 
   [[nodiscard]] bool emitted_any() const noexcept { return emitted_any_; }
 
@@ -335,7 +339,7 @@ class GeminiStreamDecoder {
               parts_it != content_obj.end() && parts_it->second.is_array()) {
             for (const glz::generic& p : parts_it->second.get_array()) {
               if (p.is_object()) {
-                ProcessPart(p.get_object());
+                PIKE_TRY(ProcessPart(p.get_object()));
               }
             }
           }
@@ -382,7 +386,7 @@ class GeminiStreamDecoder {
     return FinishReason::kStop;
   }
 
-  void ProcessPart(const glz::generic::object_t& pobj) {
+  pike::Status ProcessPart(const glz::generic::object_t& pobj) {
     bool is_thought = false;
     if (const auto th = pobj.find("thought");
         th != pobj.end() && th->second.is_boolean()) {
@@ -419,6 +423,15 @@ class GeminiStreamDecoder {
           args_json = std::move(dumped);
         }
       }
+      if (buffered_tool_bytes_ > max_buffer_bytes_ ||
+          args_json.size() > max_buffer_bytes_ - buffered_tool_bytes_) {
+        return pike::Fail(pike::ErrorCode::kProtocolError,
+                          "Gemini stream functionCall arguments exceeded "
+                          "maximum buffer size of " +
+                              std::to_string(max_buffer_bytes_) + " bytes")
+            .WithPartialOutputEmitted(emitted_any_);
+      }
+      buffered_tool_bytes_ += args_json.size();
       const std::size_t idx = tool_calls_.size();
       Emit(ToolCallDelta{.index = idx,
                          .id = call_id,
@@ -429,7 +442,7 @@ class GeminiStreamDecoder {
           .name = std::move(name),
           .arguments = std::move(args_json),
       });
-      return;
+      return pike::Ok();
     }
 
     if (const auto tx = pobj.find("text");
@@ -450,12 +463,13 @@ class GeminiStreamDecoder {
           Emit(TextSignature{.signature = thought_sig});
         }
       }
-      return;
+      return pike::Ok();
     }
 
     if (!thought_sig.empty()) {
       Emit(ThinkingSignature{.signature = thought_sig});
     }
+    return pike::Ok();
   }
 
   void ParseUsageMetadata(const glz::generic::object_t& uobj) {
@@ -495,6 +509,8 @@ class GeminiStreamDecoder {
 
   ProviderAdapter::EventCallback on_event_;
   std::optional<ModelPricing> pricing_;
+  std::size_t max_buffer_bytes_{SseParser::kDefaultMaxBufferBytes};
+  std::size_t buffered_tool_bytes_{0};
   std::vector<ToolCall> tool_calls_{};
   std::size_t next_call_seq_{1};
   TokenUsage usage_{};
@@ -638,8 +654,9 @@ pike::Result<pike::OpId> GeminiAdapter::StartStream(
   if (!pricing.has_value()) {
     pricing = detail::LookupBuiltinPricing("gemini", bare_model);
   }
-  auto decoder =
-      std::make_shared<GeminiStreamDecoder>(on_event, std::move(pricing));
+  const std::size_t max_sse_buf = impl_->config.max_sse_buffer_bytes;
+  auto decoder = std::make_shared<GeminiStreamDecoder>(
+      on_event, std::move(pricing), max_sse_buf);
 
   return impl_->streams.StartSseStream(
       std::move(http_req), "Gemini", on_event,
@@ -654,7 +671,8 @@ pike::Result<pike::OpId> GeminiAdapter::StartStream(
         if (cb) {
           cb(std::move(st));
         }
-      });
+      },
+      max_sse_buf);
 }
 
 bool GeminiAdapter::Cancel(pike::OpId op) { return impl_->streams.Cancel(op); }

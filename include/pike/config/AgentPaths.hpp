@@ -19,14 +19,32 @@ inline constexpr std::string_view kProjectConfigDirName = ".pike";
 [[nodiscard]] std::string ResolvePath(std::string_view path,
                                       std::string_view base_dir = {});
 
-// Canonicalizes an existing path via `realpath` (or returns the resolved
-// lexical path when the path does not yet exist on disk).
-[[nodiscard]] std::string CanonicalizePath(std::string_view path);
+// Canonicalizes an existing path (or existing prefix of a path) via
+// `std::filesystem::weakly_canonical`, resolving relative paths against
+// `base_dir` (or process cwd when `base_dir` is empty).
+[[nodiscard]] std::string CanonicalizePath(std::string_view path,
+                                           std::string_view base_dir = {});
+
+// Resolves a workspace/tool candidate path matching tool path resolution:
+//   1. normalizes Unicode space code points (U+00A0, U+2000..U+200A, U+202F,
+//      U+205F, U+3000) to ASCII ' ', trims surrounding spaces/tabs, and strips
+//      a leading '@'
+//   2. expands leading `~` or `~/...`
+//   3. resolves relative to `base_dir` and canonicalizes existing prefixes and
+//      symlinks via `std::filesystem::weakly_canonical`
+[[nodiscard]] std::string ResolveWorkspaceCandidatePath(
+    std::string_view raw_path, std::string_view base_dir = {});
 
 // True when `candidate` is equal to or nested inside `root` (comparing resolved
 // paths on directory boundaries).
 [[nodiscard]] bool IsPathWithin(std::string_view root,
                                 std::string_view candidate);
+
+// Symlink- and `@`-aware boundary check: canonicalizes `root` and resolves
+// `candidate` (relative to `root` when relative) via
+// `ResolveWorkspaceCandidatePath` before comparing directory boundaries.
+[[nodiscard]] bool IsPathWithinCanonical(std::string_view root,
+                                         std::string_view candidate);
 
 // ---- XDG Base Directory Resolution (ADR-0001) ----
 //

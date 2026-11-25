@@ -4,38 +4,89 @@
 
 namespace pike::ai {
 
-SseParser::SseParser(EventCallback on_event) : on_event_(std::move(on_event)) {}
+SseParser::SseParser(EventCallback on_event, std::size_t max_buffer_bytes)
+    : on_event_(std::move(on_event)), max_buffer_bytes_(max_buffer_bytes) {}
 
-void SseParser::Feed(std::string_view bytes) {
-  for (const char c : bytes) {
-    if (last_was_cr_) {
-      // A '\n' completing a CRLF pair was already handled when '\r' arrived.
-      last_was_cr_ = false;
-      if (c == '\n') {
-        continue;
-      }
-    }
-    if (c == '\r') {
-      DispatchLine();
-      last_was_cr_ = true;
-    } else if (c == '\n') {
-      DispatchLine();
-    } else {
-      pending_line_.push_back(c);
-    }
-  }
+std::size_t SseParser::BufferedBytes() const noexcept {
+  return pending_line_.size() + data_buffer_.size() +
+         (has_custom_event_ ? event_name_.size() : 0U);
 }
 
-void SseParser::Complete() {
+bool SseParser::FailOverflow() {
+  if (!overflow_error_.has_value()) {
+    std::string{}.swap(pending_line_);
+    std::string{}.swap(data_buffer_);
+    event_name_ = "message";
+    has_custom_event_ = false;
+    overflow_error_ =
+        pike::MakeError(pike::ErrorCode::kProtocolError,
+                        "SSE stream exceeded maximum buffer size of " +
+                            std::to_string(max_buffer_bytes_) + " bytes");
+  }
+  return false;
+}
+
+bool SseParser::Feed(std::string_view bytes) {
+  if (overflow_error_.has_value()) {
+    return false;
+  }
+  std::size_t pos = 0;
+  if (last_was_cr_ && pos < bytes.size()) {
+    // A '\n' completing a CRLF pair was already handled when '\r' arrived.
+    last_was_cr_ = false;
+    if (bytes[pos] == '\n') {
+      ++pos;
+    }
+  }
+
+  while (pos < bytes.size()) {
+    const std::size_t eol = bytes.find_first_of("\r\n", pos);
+    const std::size_t run_len =
+        (eol == std::string_view::npos ? bytes.size() : eol) - pos;
+    if (run_len > 0) {
+      const std::size_t used = BufferedBytes();
+      if (used > max_buffer_bytes_ || run_len > max_buffer_bytes_ - used) {
+        return FailOverflow();
+      }
+      pending_line_.append(bytes.data() + pos, run_len);
+      pos += run_len;
+    }
+    if (eol == std::string_view::npos) {
+      break;
+    }
+    const char delim = bytes[pos++];
+    if (!DispatchLine()) {
+      return false;
+    }
+    if (delim == '\r') {
+      if (pos < bytes.size()) {
+        if (bytes[pos] == '\n') {
+          ++pos;
+        }
+      } else {
+        last_was_cr_ = true;
+      }
+    }
+  }
+  return true;
+}
+
+bool SseParser::Complete() {
+  if (overflow_error_.has_value()) {
+    return false;
+  }
   if (!pending_line_.empty()) {
-    DispatchLine();
+    if (!DispatchLine()) {
+      return false;
+    }
   }
   if (!data_buffer_.empty()) {
     EmitEvent();
   }
+  return true;
 }
 
-void SseParser::DispatchLine() {
+bool SseParser::DispatchLine() {
   const std::string line = std::move(pending_line_);
   pending_line_.clear();
 
@@ -45,12 +96,13 @@ void SseParser::DispatchLine() {
       EmitEvent();
     }
     event_name_ = "message";
+    has_custom_event_ = false;
     data_buffer_.clear();
-    return;
+    return true;
   }
 
   if (line.front() == ':') {
-    return;  // Comment / keepalive.
+    return true;  // Comment / keepalive.
   }
 
   const auto colon = line.find(':');
@@ -65,12 +117,23 @@ void SseParser::DispatchLine() {
   }
 
   if (field == "data") {
+    const std::size_t used =
+        data_buffer_.size() + (has_custom_event_ ? event_name_.size() : 0U);
+    if (used > max_buffer_bytes_ || value.size() > max_buffer_bytes_ - used) {
+      return FailOverflow();
+    }
     data_buffer_.append(value.data(), value.size());
     data_buffer_.push_back('\n');
   } else if (field == "event") {
+    const std::size_t used = data_buffer_.size();
+    if (used > max_buffer_bytes_ || value.size() > max_buffer_bytes_ - used) {
+      return FailOverflow();
+    }
     event_name_.assign(value.data(), value.size());
+    has_custom_event_ = !event_name_.empty();
   }
   // Other fields (id, retry, ...) are accepted and ignored.
+  return true;
 }
 
 void SseParser::EmitEvent() {
@@ -85,6 +148,7 @@ void SseParser::EmitEvent() {
   }
   Event event{.name = std::move(event_name_), .data = std::move(data_buffer_)};
   event_name_ = "message";
+  has_custom_event_ = false;
   data_buffer_.clear();
   on_event_(event);
 }

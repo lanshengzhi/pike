@@ -120,10 +120,15 @@ Result<std::size_t> ReplayRecordedSse(
   }};
 
   for (std::size_t i = 0; i < bytes.size() && !decode_error.has_value(); ++i) {
-    parser.Feed(std::string_view{bytes.data() + i, 1});
+    if (!parser.Feed(std::string_view{bytes.data() + i, 1})) {
+      decode_error = parser.status().error();
+      break;
+    }
   }
   if (!decode_error.has_value()) {
-    parser.Complete();
+    if (!parser.Complete()) {
+      decode_error = parser.status().error();
+    }
   }
   if (decode_error.has_value()) {
     if (emitted > 0 && !decode_error->partial_output_emitted) {

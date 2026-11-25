@@ -288,15 +288,19 @@ pike::Result<pike::OpId> OpenAiCompatAdapter::StartStream(
                                            request.model);
   }
 
+  const std::size_t max_sse_buf = impl_->config.max_sse_buffer_bytes;
   struct DecoderState {
     OpenAiStreamDecoder decoder;
     bool emitted_any{false};
-    explicit DecoderState(OpenAiStreamDecoder::EventCallback cb)
-        : decoder(std::move(cb)) {}
+    DecoderState(OpenAiStreamDecoder::EventCallback cb,
+                 std::size_t max_buf_bytes)
+        : decoder(std::move(cb), max_buf_bytes) {}
   };
 
+  auto emitted_flag = std::make_shared<bool>(false);
   auto state = std::make_shared<DecoderState>(
-      [on_event, pricing](const StreamEvent& ev) {
+      [on_event, pricing, emitted_flag](const StreamEvent& ev) {
+        *emitted_flag = true;
         if (const auto* tok = std::get_if<TokenUsage>(&ev)) {
           TokenUsage copy = *tok;
           detail::ApplyPricingFallback(copy, pricing);
@@ -308,25 +312,27 @@ pike::Result<pike::OpId> OpenAiCompatAdapter::StartStream(
         if (on_event) {
           on_event(ev);
         }
-      });
+      },
+      max_sse_buf);
 
   return impl_->streams.StartSseStream(
       std::move(http_req), impl_->config.provider_name, on_event,
-      [state](const SseParser::Event& ev) {
-        if (!ev.data.empty() && ev.data != "[DONE]") {
-          state->emitted_any = true;
-        }
-        return state->decoder.FeedSseEvent(ev);
+      [state, emitted_flag](const SseParser::Event& ev) {
+        pike::Status st = state->decoder.FeedSseEvent(ev);
+        state->emitted_any = *emitted_flag;
+        return st;
       },
       []() noexcept -> pike::Status { return pike::Ok(); },
-      [state, cb = std::move(on_complete)](pike::Status st) mutable {
-        if (!st.has_value() && state->emitted_any) {
+      [state, emitted_flag,
+       cb = std::move(on_complete)](pike::Status st) mutable {
+        if (!st.has_value() && (state->emitted_any || *emitted_flag)) {
           st.error().partial_output_emitted = true;
         }
         if (cb) {
           cb(std::move(st));
         }
-      });
+      },
+      max_sse_buf);
 }
 
 bool OpenAiCompatAdapter::Cancel(pike::OpId op) {

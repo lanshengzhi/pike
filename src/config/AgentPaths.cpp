@@ -29,6 +29,113 @@ std::string NormalizeLexical(const fs::path& p) {
   return out;
 }
 
+std::string NormalizeUnicodeSpaces(std::string_view input) {
+  std::string out;
+  out.reserve(input.size());
+  for (std::size_t i = 0; i < input.size();) {
+    const auto b0 = static_cast<unsigned char>(input[i]);
+    // U+00A0 (C2 A0) NBSP
+    if (b0 == 0xC2 && i + 1 < input.size() &&
+        static_cast<unsigned char>(input[i + 1]) == 0xA0) {
+      out.push_back(' ');
+      i += 2;
+      continue;
+    }
+    // U+2000..U+200A, U+202F, U+205F (E2 80 80..8A, E2 80 AF, E2 81 9F)
+    if (b0 == 0xE2 && i + 2 < input.size()) {
+      const auto b1 = static_cast<unsigned char>(input[i + 1]);
+      const auto b2 = static_cast<unsigned char>(input[i + 2]);
+      if ((b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xAF)) ||
+          (b1 == 0x81 && b2 == 0x9F)) {
+        out.push_back(' ');
+        i += 3;
+        continue;
+      }
+    }
+    // U+3000 (E3 80 80) ideographic space
+    if (b0 == 0xE3 && i + 2 < input.size() &&
+        static_cast<unsigned char>(input[i + 1]) == 0x80 &&
+        static_cast<unsigned char>(input[i + 2]) == 0x80) {
+      out.push_back(' ');
+      i += 3;
+      continue;
+    }
+    out.push_back(input[i]);
+    ++i;
+  }
+  return out;
+}
+
+std::string StripWorkspaceCandidateSyntax(std::string_view raw_path) {
+  std::string normalized = NormalizeUnicodeSpaces(raw_path);
+  std::size_t begin = 0;
+  while (begin < normalized.size() &&
+         (normalized[begin] == ' ' || normalized[begin] == '\t')) {
+    ++begin;
+  }
+  std::size_t end = normalized.size();
+  while (end > begin &&
+         (normalized[end - 1] == ' ' || normalized[end - 1] == '\t')) {
+    --end;
+  }
+  std::string trimmed = normalized.substr(begin, end - begin);
+  if (!trimmed.empty() && trimmed.front() == '@') {
+    trimmed.erase(0, 1);
+  }
+  return trimmed;
+}
+
+std::string CanonicalizeLexicalPath(const fs::path& abs_path) {
+  fs::path current = abs_path;
+  for (int hop = 0; hop < 40; ++hop) {
+    std::error_code ec;
+    const fs::path wc = fs::weakly_canonical(current, ec);
+    if (!ec && !wc.empty()) {
+      current = wc;
+    }
+    fs::path probe;
+    bool expanded_dangling = false;
+    for (auto it = current.begin(); it != current.end(); ++it) {
+      probe /= *it;
+      std::error_code sym_ec;
+      if (fs::is_symlink(probe, sym_ec) && !sym_ec) {
+        std::error_code ex_ec;
+        if (!fs::exists(probe, ex_ec) || ex_ec) {
+          std::error_code rd_ec;
+          const fs::path target = fs::read_symlink(probe, rd_ec);
+          if (!rd_ec && !target.empty()) {
+            fs::path next =
+                target.is_absolute() ? target : (probe.parent_path() / target);
+            for (auto rem = std::next(it); rem != current.end(); ++rem) {
+              next /= *rem;
+            }
+            current = next.lexically_normal();
+            expanded_dangling = true;
+          }
+          break;
+        }
+      }
+    }
+    if (!expanded_dangling) {
+      break;
+    }
+  }
+  return NormalizeLexical(current);
+}
+
+bool IsNormalizedPathWithin(std::string_view norm_root,
+                            std::string_view norm_candidate) noexcept {
+  if (norm_root == norm_candidate) {
+    return true;
+  }
+  if (norm_root == "/") {
+    return !norm_candidate.empty() && norm_candidate.front() == '/';
+  }
+  return norm_candidate.size() > norm_root.size() &&
+         norm_candidate.starts_with(norm_root) &&
+         norm_candidate[norm_root.size()] == '/';
+}
+
 pike::Result<std::string> ResolveXdgDir(std::string_view override_dir,
                                         const char* pike_env_var,
                                         const char* xdg_env_var,
@@ -94,28 +201,36 @@ std::string ResolvePath(std::string_view path, std::string_view base_dir) {
   return NormalizeLexical(candidate);
 }
 
-std::string CanonicalizePath(std::string_view path) {
-  const std::string resolved = ResolvePath(path);
-  std::error_code ec;
-  const fs::path canonical = fs::weakly_canonical(fs::path{resolved}, ec);
-  if (!ec && !canonical.empty()) {
-    return NormalizeLexical(canonical);
+std::string CanonicalizePath(std::string_view path, std::string_view base_dir) {
+  const std::string resolved = ResolvePath(path, base_dir);
+  return CanonicalizeLexicalPath(fs::path{resolved});
+}
+
+std::string ResolveWorkspaceCandidatePath(std::string_view raw_path,
+                                          std::string_view base_dir) {
+  const std::string stripped = StripWorkspaceCandidateSyntax(raw_path);
+  const std::string canonical_base =
+      base_dir.empty() ? std::string{} : CanonicalizePath(base_dir);
+  if (stripped.empty()) {
+    if (!canonical_base.empty()) {
+      return canonical_base;
+    }
+    return CanonicalizePath({});
   }
-  return resolved;
+  return CanonicalizePath(stripped, canonical_base);
 }
 
 bool IsPathWithin(std::string_view root, std::string_view candidate) {
   const std::string norm_root = ResolvePath(root);
   const std::string norm_candidate = ResolvePath(candidate);
-  if (norm_root == norm_candidate) {
-    return true;
-  }
-  if (norm_root == "/") {
-    return !norm_candidate.empty() && norm_candidate.front() == '/';
-  }
-  return norm_candidate.size() > norm_root.size() &&
-         norm_candidate.starts_with(norm_root) &&
-         norm_candidate[norm_root.size()] == '/';
+  return IsNormalizedPathWithin(norm_root, norm_candidate);
+}
+
+bool IsPathWithinCanonical(std::string_view root, std::string_view candidate) {
+  const std::string canon_root = ResolveWorkspaceCandidatePath(root);
+  const std::string canon_candidate =
+      ResolveWorkspaceCandidatePath(candidate, canon_root);
+  return IsNormalizedPathWithin(canon_root, canon_candidate);
 }
 
 pike::Result<std::string> ResolveConfigDir(std::string_view override_dir) {

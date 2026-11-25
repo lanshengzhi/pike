@@ -202,3 +202,283 @@ TEST_CASE(
   REQUIRE(run_turn("gemini/gemini-2.5-pro", out).has_value());
   CHECK(out == "from-gemini");
 }
+
+TEST_CASE(
+    "ModelRouter isolates concurrent sessions from SetSessionAffinity, "
+    "SelectModel, and CancelActive clobbering") {
+  ScopedEnv env_ant{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv env_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv env_gem{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv env_goog{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv env_or{"OPENROUTER_API_KEY", std::string{"or-test-key"}};
+
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+
+  std::vector<std::string> captured_requests;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
+        captured_requests.emplace_back(req);
+        return pike::testing::HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                 "\"part-1-\"},\"finish_reason\":null}]}\n\n",
+                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                 "\"part-2\"},\"finish_reason\":\"stop\"}]}\n\n"
+                 "data: [DONE]\n\n"},
+            .chunk_delays_ms = {0, 25},
+        };
+      }};
+  REQUIRE(server.ok());
+
+  ModelRouter::Config cfg;
+  cfg.default_provider = "local_a";
+  cfg.default_model = "local_a/model-alpha";
+  cfg.providers["local_a"] = ProviderRouteConfig{
+      .protocol = ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/a/v1",
+  };
+  cfg.providers["openrouter"] = ProviderRouteConfig{
+      .protocol = ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/or/v1",
+      .api_key_env = "OPENROUTER_API_KEY",
+  };
+  ModelRouter router{*http, std::move(cfg)};
+
+  // Mutating singleton SelectModel to openrouter in Session A must NOT cause
+  // Session B's explicit unknown provider or bare model to route via
+  // openrouter, and SetSessionAffinity must never leak into another session's
+  // request.
+  REQUIRE(
+      router.SelectModel("openrouter/anthropic/claude-sonnet-4-5").has_value());
+  router.SetSessionAffinity("subagent-session-clobber");
+  CHECK_FALSE(router.ValidateModel("unconfigured_prov/foo").has_value());
+
+  InferenceRequest req_a;
+  req_a.model = "local_a/model-alpha";
+  req_a.session_id = "session-alpha";
+  req_a.messages = {ModelMessage{.role = MessageRole::kUser, .content = "hi"}};
+
+  InferenceRequest req_b;
+  req_b.model = "";  // Empty model falls back to ActiveModel (openrouter).
+  req_b.session_id = "";
+  req_b.messages = {ModelMessage{.role = MessageRole::kUser, .content = "yo"}};
+
+  std::string out_a;
+  std::string out_b;
+  pike::Status st_a = pike::Ok();
+  pike::Status st_b = pike::Ok();
+  const pike::OpId both_done = loop.CreateOp();
+  int remaining = 2;
+
+  auto stream_a = router.StartStream(
+      req_a,
+      [&out_a](const StreamEvent& ev) {
+        if (const auto* td = std::get_if<TextDelta>(&ev)) {
+          out_a += td->text;
+        }
+      },
+      [&](pike::Status st) {
+        st_a = std::move(st);
+        if (--remaining == 0) {
+          loop.Complete(both_done);
+        }
+      });
+  REQUIRE(stream_a.has_value());
+
+  auto stream_b = router.StartStream(
+      req_b,
+      [&out_b](const StreamEvent& ev) {
+        if (const auto* td = std::get_if<TextDelta>(&ev)) {
+          out_b += td->text;
+        }
+      },
+      [&](pike::Status st) {
+        st_b = std::move(st);
+        if (--remaining == 0) {
+          loop.Complete(both_done);
+        }
+      });
+  REQUIRE(stream_b.has_value());
+
+  // Closing a sibling session invokes CancelActive() on the shared router; it
+  // must NOT abort stream_a or stream_b!
+  CHECK_FALSE(router.CancelActive());
+
+  REQUIRE(
+      loop.RunUntil(both_done, pike::EventLoop::Now() + std::chrono::seconds{5})
+          .has_value());
+  REQUIRE(st_a.has_value());
+  REQUIRE(st_b.has_value());
+  CHECK(out_a == "part-1-part-2");
+  CHECK(out_b == "part-1-part-2");
+  REQUIRE(captured_requests.size() == 2);
+
+  bool saw_alpha_route = false;
+  bool saw_or_route = false;
+  for (const std::string& raw : captured_requests) {
+    CHECK(raw.find("subagent-session-clobber") == std::string::npos);
+    if (raw.find("POST /a/v1/chat/completions") != std::string::npos) {
+      saw_alpha_route = true;
+      CHECK(raw.find("\"prompt_cache_key\":\"session-alpha\"") !=
+            std::string::npos);
+    }
+    if (raw.find("POST /or/v1/chat/completions") != std::string::npos) {
+      saw_or_route = true;
+      CHECK(raw.find("prompt_cache_key") == std::string::npos);
+    }
+  }
+  CHECK(saw_alpha_route);
+  CHECK(saw_or_route);
+}
+
+TEST_CASE(
+    "ModelRouter::StartRefreshCatalog fetches live /models across protocols "
+    "and falls back gracefully on errors or missing credentials") {
+  ScopedEnv env_ant{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv env_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv env_gem{"GEMINI_API_KEY", std::string{"gem-live-key"}};
+  ScopedEnv env_goog{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv env_or{"OPENROUTER_API_KEY", std::string{"or-live-key"}};
+
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+
+  std::vector<std::string> request_lines;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
+        const auto nl = req.find("\r\n");
+        const std::string first_line{req.substr(0, nl)};
+        request_lines.push_back(first_line);
+
+        if (first_line.find("GET /or/v1/models") != std::string::npos) {
+          return pike::testing::HttpResponseScript{
+              .status = 200,
+              .headers = {{"Content-Type", "application/json"}},
+              .chunks = {R"({
+                "data": [
+                  {
+                    "id": "deepseek/deepseek-r1",
+                    "name": "DeepSeek R1",
+                    "context_length": 163840,
+                    "top_provider": {"max_completion_tokens": 32768},
+                    "architecture": {"input_modalities": ["text", "image"]},
+                    "supported_parameters": ["reasoning", "temperature"],
+                    "pricing": {
+                      "prompt": "0.00000055",
+                      "completion": "0.00000219",
+                      "input_cache_read": "0.00000014"
+                    }
+                  }
+                ]
+              })"},
+          };
+        }
+        if (first_line.find("GET /gem/v1beta/models") != std::string::npos) {
+          return pike::testing::HttpResponseScript{
+              .status = 200,
+              .headers = {{"Content-Type", "application/json"}},
+              .chunks = {R"({
+                "models": [
+                  {
+                    "name": "models/gemini-2.5-pro-exp",
+                    "displayName": "Gemini 2.5 Pro Exp",
+                    "inputTokenLimit": 2097152,
+                    "outputTokenLimit": 65536,
+                    "thinking": true,
+                    "supportedGenerationMethods": ["generateContent"]
+                  },
+                  {
+                    "name": "models/text-embedding-004",
+                    "supportedGenerationMethods": ["embedContent"]
+                  }
+                ]
+              })"},
+          };
+        }
+        // Broken local endpoint returns 503; refresh must still succeed and
+        // retain extra_models + built-in catalog entries!
+        return pike::testing::HttpResponseScript{
+            .status = 503,
+            .headers = {{"Content-Type", "application/json"}},
+            .chunks = {R"({"error":{"message":"backend unavailable"}})"},
+        };
+      }};
+  REQUIRE(server.ok());
+
+  ModelRouter::Config cfg;
+  cfg.providers["openrouter"] = ProviderRouteConfig{
+      .protocol = ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/or/v1",
+      .api_key_env = "OPENROUTER_API_KEY",
+  };
+  cfg.providers["gemini"] = ProviderRouteConfig{
+      .protocol = ProviderProtocol::kGeminiGenerateContent,
+      .base_url = server.BaseUrl() + "/gem",
+      .api_key_env = "GEMINI_API_KEY",
+  };
+  cfg.providers["broken_vllm"] = ProviderRouteConfig{
+      .protocol = ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/broken/v1",
+      .extra_models = {pike::ai::ModelInfo{
+          .id = "fallback-coder",
+          .name = "Fallback Coder",
+          .provider = "broken_vllm",
+          .context_window = 32768,
+      }},
+  };
+
+  ModelRouter router{*http, std::move(cfg)};
+
+  std::optional<pike::Result<std::vector<pike::ai::ModelInfo>>> refreshed;
+  const pike::OpId done = loop.CreateOp();
+  pike::AsyncOp refresh_op = router.StartRefreshCatalog(
+      [&](pike::Result<std::vector<pike::ai::ModelInfo>> res) {
+        refreshed = std::move(res);
+        loop.Complete(done);
+      });
+  (void)refresh_op;
+
+  REQUIRE(loop.RunUntil(done, pike::EventLoop::Now() + std::chrono::seconds{5})
+              .has_value());
+  REQUIRE(refreshed.has_value());
+  REQUIRE(refreshed->has_value());
+
+  // Unauthenticated anthropic/openai were NOT queried over HTTP.
+  CHECK(request_lines.size() == 3);
+
+  // Newly discovered OpenRouter model has live context window, modalities,
+  // reasoning, and per-million pricing converted from per-token strings.
+  const auto r1 = router.ResolveModel("openrouter/deepseek/deepseek-r1");
+  REQUIRE(r1.has_value());
+  CHECK(r1->name == "DeepSeek R1");
+  CHECK(r1->context_window == 163840);
+  CHECK(r1->max_output_tokens == 32768);
+  CHECK(r1->SupportsImageInput());
+  CHECK(r1->SupportsReasoning());
+  REQUIRE(r1->pricing.has_value());
+  CHECK(r1->pricing->input_per_million == doctest::Approx(0.55));
+  CHECK(r1->pricing->output_per_million == doctest::Approx(2.19));
+  CHECK(r1->pricing->cache_read_per_million == doctest::Approx(0.14));
+
+  // Gemini generative model was added with `models/` prefix stripped, while
+  // embedding-only `text-embedding-004` was filtered out.
+  const auto gem_exp = router.ResolveModel("gemini/gemini-2.5-pro-exp");
+  REQUIRE(gem_exp.has_value());
+  CHECK(gem_exp->name == "Gemini 2.5 Pro Exp");
+  CHECK(gem_exp->context_window == 2097152);
+  CHECK(gem_exp->SupportsReasoning());
+  for (const auto& m : **refreshed) {
+    CHECK(m.id != "text-embedding-004");
+  }
+
+  // Built-in anthropic catalog and broken_vllm's extra_models survived intact!
+  CHECK(router.ResolveModel("anthropic/claude-sonnet-4-5").has_value());
+  const auto fb = router.ResolveModel("broken_vllm/fallback-coder");
+  REQUIRE(fb.has_value());
+  CHECK(fb->context_window == 32768);
+}
