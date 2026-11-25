@@ -26,6 +26,8 @@ constexpr std::string_view kFailurePage =
     "<p>You can close this window and return to pike.</p></body></html>";
 constexpr std::string_view kNotFoundPage =
     "<!doctype html><html><body><p>Not found.</p></body></html>";
+constexpr std::size_t kMaxLoopbackRequestBytes = std::size_t{32} * 1024;
+constexpr std::size_t kMaxLoopbackConnections = 16;
 
 struct QueryPair {
   std::string key{};
@@ -332,11 +334,22 @@ void LoopbackListener::ConnectionReady(int fd, std::uint32_t events) {
   }
   if ((events & EPOLLIN) != 0) {
     bool peer_closed = false;
+    bool request_too_large = false;
     char buffer[4096];
     while (true) {
       const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
       if (n > 0) {
-        it->second.received.append(buffer, static_cast<std::size_t>(n));
+        const auto take = static_cast<std::size_t>(n);
+        if (it->second.received.size() + take > kMaxLoopbackRequestBytes) {
+          const std::size_t room =
+              kMaxLoopbackRequestBytes > it->second.received.size()
+                  ? (kMaxLoopbackRequestBytes - it->second.received.size())
+                  : std::size_t{0};
+          it->second.received.append(buffer, room);
+          request_too_large = true;
+          break;
+        }
+        it->second.received.append(buffer, take);
         continue;
       }
       if (n == 0) {
@@ -366,8 +379,12 @@ void LoopbackListener::ConnectionReady(int fd, std::uint32_t events) {
         HandleCallback(fd, target);
         return;
       }
+      if (request_too_large) {
+        Respond(fd, 431, "Request Header Fields Too Large", kFailurePage);
+        return;
+      }
     }
-    if (peer_closed) {
+    if (peer_closed || request_too_large) {
       CloseConnection(fd);
       return;
     }
@@ -383,6 +400,10 @@ void LoopbackListener::AcceptReady() {
         ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (fd < 0) {
       return;
+    }
+    if (connections_.size() >= kMaxLoopbackConnections) {
+      ::close(fd);
+      continue;
     }
     connections_.emplace(fd, Connection{.fd = fd});
     const Status registered = loop_.RegisterFd(

@@ -152,9 +152,11 @@ pike::AsyncOp McpPeer::StartRequest(std::string_view method,
 }
 
 pike::AsyncOp McpPeer::StartInitializeHandshake(
-    McpExchange exchange, McpNotify notify,
+    pike::EventLoop& loop, McpExchange exchange, McpNotify notify,
     std::chrono::milliseconds initialize_timeout, VoidCallback on_complete) {
   struct HandshakeState {
+    pike::EventLoop* loop{nullptr};
+    pike::OpId outer_op{0};
     McpPeer* peer{nullptr};
     McpNotify notify{};
     VoidCallback on_complete{};
@@ -168,14 +170,22 @@ pike::AsyncOp McpPeer::StartInitializeHandshake(
       }
       done = true;
       active = {};
+      pike::EventLoop* loop_ptr = loop;
+      const pike::OpId op_id = outer_op;
       auto cb = std::move(on_complete);
       if (cb) {
         cb(std::move(result));
       }
+      if (loop_ptr != nullptr && op_id != 0) {
+        loop_ptr->Complete(op_id);
+      }
     }
   };
 
+  const pike::OpId outer_op = loop.CreateOp();
   auto state = std::make_shared<HandshakeState>();
+  state->loop = &loop;
+  state->outer_op = outer_op;
   state->peer = this;
   state->notify = std::move(notify);
   state->on_complete = std::move(on_complete);
@@ -219,7 +229,7 @@ pike::AsyncOp McpPeer::StartInitializeHandshake(
       });
 
   return pike::AsyncOp{
-      .op = state->active.op,
+      .op = outer_op,
       .cancel =
           [state]() {
             if (state->done || state->cancelled) {
@@ -237,10 +247,13 @@ pike::AsyncOp McpPeer::StartInitializeHandshake(
   };
 }
 
-pike::AsyncOp McpPeer::StartDiscoverTools(McpExchange exchange,
+pike::AsyncOp McpPeer::StartDiscoverTools(pike::EventLoop& loop,
+                                          McpExchange exchange,
                                           std::chrono::milliseconds timeout,
                                           VoidCallback on_complete) {
   struct DiscoverState : std::enable_shared_from_this<DiscoverState> {
+    pike::EventLoop* loop{nullptr};
+    pike::OpId outer_op{0};
     McpPeer* peer{nullptr};
     McpExchange exchange{};
     std::chrono::milliseconds timeout{};
@@ -256,9 +269,14 @@ pike::AsyncOp McpPeer::StartDiscoverTools(McpExchange exchange,
       }
       done = true;
       active = {};
+      pike::EventLoop* loop_ptr = loop;
+      const pike::OpId op_id = outer_op;
       auto cb = std::move(on_complete);
       if (cb) {
         cb(std::move(result));
+      }
+      if (loop_ptr != nullptr && op_id != 0) {
+        loop_ptr->Complete(op_id);
       }
     }
 
@@ -310,7 +328,10 @@ pike::AsyncOp McpPeer::StartDiscoverTools(McpExchange exchange,
     }
   };
 
+  const pike::OpId outer_op = loop.CreateOp();
   auto state = std::make_shared<DiscoverState>();
+  state->loop = &loop;
+  state->outer_op = outer_op;
   state->peer = this;
   state->exchange = std::move(exchange);
   state->timeout = timeout;
@@ -318,7 +339,7 @@ pike::AsyncOp McpPeer::StartDiscoverTools(McpExchange exchange,
   state->FetchPage({});
 
   return pike::AsyncOp{
-      .op = state->active.op,
+      .op = outer_op,
       .cancel =
           [state]() {
             if (state->done || state->cancelled) {

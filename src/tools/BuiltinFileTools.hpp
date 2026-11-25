@@ -2,6 +2,7 @@
 
 #include "BashOutput.hpp"
 #include "ToolWireSchemas.hpp"
+#include "pike/code_intel/SymbolIndex.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
@@ -44,18 +45,21 @@ struct ValidatedCall {
 
 [[nodiscard]] std::move_only_function<void()> StartReadGroup(
     pike::EventLoop& loop, pike::ProcDriver& procs,
-    const ToolPipeline::Config& config, std::string_view session_id,
+    const ToolPipeline::Config& config,
+    pike::code_intel::SymbolCache& symbol_cache, std::string_view session_id,
     const std::vector<std::optional<ValidatedCall>>& validated,
     std::span<const std::size_t> indices, std::vector<ToolOutcome>& outcomes,
     std::move_only_function<void()> on_done);
 
-[[nodiscard]] ToolOutcome ExecuteRepoOutline(const ToolCallRequest& request,
-                                             const RepoOutlineArgs& args,
-                                             const std::string& resolved_path);
+[[nodiscard]] ToolOutcome ExecuteRepoOutline(
+    const ToolCallRequest& request, const RepoOutlineArgs& args,
+    const std::string& resolved_path,
+    pike::code_intel::SymbolCache* cache = nullptr);
 
-[[nodiscard]] ToolOutcome ExecuteReadSymbol(const ToolCallRequest& request,
-                                            const ReadSymbolArgs& args,
-                                            const std::string& resolved_path);
+[[nodiscard]] ToolOutcome ExecuteReadSymbol(
+    const ToolCallRequest& request, const ReadSymbolArgs& args,
+    const std::string& resolved_path,
+    pike::code_intel::SymbolCache* cache = nullptr);
 
 [[nodiscard]] ToolOutcome ExecuteWrite(
     const ToolCallRequest& request, const WriteArgs& args,

@@ -115,7 +115,7 @@ struct ToolPipeline::Impl::BatchState
     auto self = shared_from_this();
     bool sync_done = false;
     active_cancel = detail::StartReadGroup(
-        impl->loop, impl->procs, impl->config,
+        impl->loop, impl->procs, impl->config, impl->symbol_cache,
         impl->ResolveBashSessionEnv(context).session_id, validated, group,
         outcomes, [self, &sync_done]() {
           self->active_cancel = {};
@@ -163,6 +163,70 @@ struct ToolPipeline::Impl::BatchState
     return false;
   }
 
+  void AuthorizeStep(const ScheduleStep& step) {
+    for (std::size_t i = step.begin; i < step.end; ++i) {
+      std::optional<detail::ValidatedCall>& slot = validated[i];
+      if (!slot.has_value()) {
+        continue;
+      }
+      detail::ValidatedCall& call = *slot;
+      if (const pike::Status auth = impl->AuthorizeCall(call);
+          !auth.has_value()) {
+        outcomes[i] = detail::FailOutcome(call.request, auth.error());
+        slot.reset();
+      }
+    }
+  }
+
+  bool ExecuteSerialStep(std::size_t idx, const detail::ValidatedCall& call) {
+    if (call.spec == nullptr) {
+      return StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+        return impl->StartDynamicCall(call, std::move(done_cb));
+      });
+    }
+    switch (call.spec->kind) {
+      case detail::ToolKind::kBash:
+        return StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+          return impl->StartBashCall(call, impl->ResolveBashSessionEnv(context),
+                                     std::move(done_cb));
+        });
+      case detail::ToolKind::kExecCommand:
+        return StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+          return impl->StartExecCommandCall(
+              call, impl->ResolveBashSessionEnv(context), std::move(done_cb));
+        });
+      case detail::ToolKind::kWriteStdin:
+        return StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+          return impl->StartWriteStdinCall(
+              call, impl->ResolveBashSessionEnv(context), std::move(done_cb));
+        });
+      case detail::ToolKind::kDelegateAgent:
+        return StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+          return impl->StartDelegateAgentCall(call, std::move(done_cb));
+        });
+      case detail::ToolKind::kWaitAgents:
+        return StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+          return impl->StartWaitAgentsCall(call, std::move(done_cb));
+        });
+      case detail::ToolKind::kWrite:
+      case detail::ToolKind::kEdit:
+      case detail::ToolKind::kApplyPatch:
+        if (impl->config.offload_pool != nullptr) {
+          return StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
+            return impl->StartOffloadedFileMutationCall(call,
+                                                        std::move(done_cb));
+          });
+        }
+        break;
+      default:
+        break;
+    }
+    impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+    outcomes[idx] = impl->ExecuteLocalSync(call);
+    impl->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
+    return true;
+  }
+
   void Advance() {
     if (done || advancing) {
       return;
@@ -193,6 +257,8 @@ struct ToolPipeline::Impl::BatchState
         continue;
       }
 
+      AuthorizeStep(step);
+
       if (step.kind == ScheduleStepKind::kReadGroup) {
         if (!StartReadGroupStep(step)) {
           return;
@@ -205,77 +271,9 @@ struct ToolPipeline::Impl::BatchState
       if (!slot.has_value()) {
         continue;
       }
-      const detail::ValidatedCall& call = *slot;
-
-      if (call.spec == nullptr) {
-        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
-              return impl->StartDynamicCall(call, std::move(done_cb));
-            })) {
-          return;
-        }
-        continue;
+      if (!ExecuteSerialStep(idx, *slot)) {
+        return;
       }
-      if (call.spec->kind == detail::ToolKind::kBash) {
-        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
-              return impl->StartBashCall(call,
-                                         impl->ResolveBashSessionEnv(context),
-                                         std::move(done_cb));
-            })) {
-          return;
-        }
-        continue;
-      }
-      if (call.spec->kind == detail::ToolKind::kExecCommand) {
-        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
-              return impl->StartExecCommandCall(
-                  call, impl->ResolveBashSessionEnv(context),
-                  std::move(done_cb));
-            })) {
-          return;
-        }
-        continue;
-      }
-      if (call.spec->kind == detail::ToolKind::kWriteStdin) {
-        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
-              return impl->StartWriteStdinCall(
-                  call, impl->ResolveBashSessionEnv(context),
-                  std::move(done_cb));
-            })) {
-          return;
-        }
-        continue;
-      }
-      if (call.spec->kind == detail::ToolKind::kDelegateAgent) {
-        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
-              return impl->StartDelegateAgentCall(call, std::move(done_cb));
-            })) {
-          return;
-        }
-        continue;
-      }
-      if (call.spec->kind == detail::ToolKind::kWaitAgents) {
-        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
-              return impl->StartWaitAgentsCall(call, std::move(done_cb));
-            })) {
-          return;
-        }
-        continue;
-      }
-      if ((call.spec->kind == detail::ToolKind::kWrite ||
-           call.spec->kind == detail::ToolKind::kEdit ||
-           call.spec->kind == detail::ToolKind::kApplyPatch) &&
-          impl->config.diagnostic_provider) {
-        if (!StartAsyncStep(idx, [&](Impl::SingleToolCallback done_cb) {
-              return impl->StartMutatingFileCall(call, std::move(done_cb));
-            })) {
-          return;
-        }
-        continue;
-      }
-
-      impl->Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
-      outcomes[idx] = impl->ExecuteLocalSync(call);
-      impl->Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
     }
 
     Finish();
@@ -588,8 +586,8 @@ pike::Result<detail::ValidatedCall> ToolPipeline::Impl::Validate(
 }
 
 // ---- Stage 2: Authorize ----
-// Unconfined path resolution against cwd + `~` expansion; regular-file &
-// inode-identity checks for read/write/edit.
+// Canonical ancestor path resolution + tilde expansion, protected-path write
+// denial, sandbox confinement, and regular-file/inode-identity checks.
 
 pike::Status ToolPipeline::Impl::AuthorizeCall(
     detail::ValidatedCall& call) const {
@@ -597,21 +595,50 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
     return pike::Ok();
   }
   switch (call.spec->kind) {
-    case detail::ToolKind::kRead:
-    case detail::ToolKind::kWrite:
-    case detail::ToolKind::kEdit: {
-      const std::string& raw_path =
-          call.spec->kind == detail::ToolKind::kRead
-              ? std::get<detail::ReadArgs>(call.args).path
-              : (call.spec->kind == detail::ToolKind::kWrite
-                     ? std::get<detail::WriteArgs>(call.args).path
-                     : std::get<detail::EditArgs>(call.args).path);
+    case detail::ToolKind::kRead: {
+      const std::string& raw_path = std::get<detail::ReadArgs>(call.args).path;
       PIKE_ASSIGN_OR_RETURN(
           call.resolved_path,
           detail::ResolveToolPath(raw_path, config.workspace_root));
+      PIKE_TRY(detail::AuthorizeSandboxReadPath(
+          config.sandbox, config.workspace_root, config.artifacts_dir,
+          call.resolved_path, raw_path));
       PIKE_ASSIGN_OR_RETURN(
           call.authorized_identity,
           detail::AuthorizeFileTarget(call.resolved_path, raw_path));
+      return pike::Ok();
+    }
+    case detail::ToolKind::kWrite:
+    case detail::ToolKind::kEdit: {
+      const std::string& raw_path =
+          call.spec->kind == detail::ToolKind::kWrite
+              ? std::get<detail::WriteArgs>(call.args).path
+              : std::get<detail::EditArgs>(call.args).path;
+      PIKE_ASSIGN_OR_RETURN(
+          call.resolved_path,
+          detail::ResolveToolPath(raw_path, config.workspace_root));
+      PIKE_TRY(detail::AuthorizeSandboxAndProtectedWritePath(
+          config.sandbox, config.workspace_root, config.artifacts_dir,
+          call.resolved_path, raw_path));
+      PIKE_ASSIGN_OR_RETURN(
+          call.authorized_identity,
+          detail::AuthorizeFileTarget(call.resolved_path, raw_path));
+      return pike::Ok();
+    }
+    case detail::ToolKind::kApplyPatch: {
+      const auto& patch_args = std::get<detail::ApplyPatchArgs>(call.args);
+      auto extracted =
+          pike::code_intel::PatchApplier::ExtractTargetPaths(patch_args.patch);
+      if (extracted.has_value()) {
+        for (const std::string& raw_target : *extracted) {
+          PIKE_ASSIGN_OR_RETURN(
+              const std::string resolved_target,
+              detail::ResolveToolPath(raw_target, config.workspace_root));
+          PIKE_TRY(detail::AuthorizeSandboxAndProtectedWritePath(
+              config.sandbox, config.workspace_root, config.artifacts_dir,
+              resolved_target, raw_target));
+        }
+      }
       return pike::Ok();
     }
     case detail::ToolKind::kGrep: {
@@ -621,6 +648,9 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
                                      : std::string_view{"."};
       PIKE_ASSIGN_OR_RETURN(call.resolved_path,
                             detail::ResolveToolPath(p, config.workspace_root));
+      PIKE_TRY(detail::AuthorizeSandboxReadPath(
+          config.sandbox, config.workspace_root, config.artifacts_dir,
+          call.resolved_path, p));
       return pike::Ok();
     }
     case detail::ToolKind::kFind: {
@@ -630,6 +660,9 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
                                      : std::string_view{"."};
       PIKE_ASSIGN_OR_RETURN(call.resolved_path,
                             detail::ResolveToolPath(p, config.workspace_root));
+      PIKE_TRY(detail::AuthorizeSandboxReadPath(
+          config.sandbox, config.workspace_root, config.artifacts_dir,
+          call.resolved_path, p));
       return pike::Ok();
     }
     case detail::ToolKind::kLs: {
@@ -639,6 +672,9 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
                                      : std::string_view{"."};
       PIKE_ASSIGN_OR_RETURN(call.resolved_path,
                             detail::ResolveToolPath(p, config.workspace_root));
+      PIKE_TRY(detail::AuthorizeSandboxReadPath(
+          config.sandbox, config.workspace_root, config.artifacts_dir,
+          call.resolved_path, p));
       return pike::Ok();
     }
     case detail::ToolKind::kExecCommand: {
@@ -649,6 +685,9 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
               : std::string_view{"."};
       PIKE_ASSIGN_OR_RETURN(call.resolved_path,
                             detail::ResolveToolPath(p, config.workspace_root));
+      PIKE_TRY(detail::AuthorizeSandboxReadPath(
+          config.sandbox, config.workspace_root, config.artifacts_dir,
+          call.resolved_path, p));
       return pike::Ok();
     }
     case detail::ToolKind::kRepoOutline: {
@@ -658,6 +697,9 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
                                      : std::string_view{"."};
       PIKE_ASSIGN_OR_RETURN(call.resolved_path,
                             detail::ResolveToolPath(p, config.workspace_root));
+      PIKE_TRY(detail::AuthorizeSandboxReadPath(
+          config.sandbox, config.workspace_root, config.artifacts_dir,
+          call.resolved_path, p));
       return pike::Ok();
     }
     case detail::ToolKind::kReadSymbol: {
@@ -665,6 +707,9 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
       PIKE_ASSIGN_OR_RETURN(
           call.resolved_path,
           detail::ResolveToolPath(rs.path, config.workspace_root));
+      PIKE_TRY(detail::AuthorizeSandboxReadPath(
+          config.sandbox, config.workspace_root, config.artifacts_dir,
+          call.resolved_path, rs.path));
       return pike::Ok();
     }
     case detail::ToolKind::kBash:
@@ -672,7 +717,6 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
     case detail::ToolKind::kToolSearch:
     case detail::ToolKind::kWriteStdin:
     case detail::ToolKind::kManageProcess:
-    case detail::ToolKind::kApplyPatch:
     case detail::ToolKind::kDelegateAgent:
     case detail::ToolKind::kWaitAgents:
       return pike::Ok();
@@ -793,11 +837,11 @@ ToolOutcome ToolPipeline::Impl::ExecuteLocalSync(
     case detail::ToolKind::kRepoOutline:
       return detail::ExecuteRepoOutline(
           call.request, std::get<detail::RepoOutlineArgs>(call.args),
-          call.resolved_path);
+          call.resolved_path, &symbol_cache);
     case detail::ToolKind::kReadSymbol:
       return detail::ExecuteReadSymbol(
           call.request, std::get<detail::ReadSymbolArgs>(call.args),
-          call.resolved_path);
+          call.resolved_path, &symbol_cache);
     case detail::ToolKind::kBash:
     case detail::ToolKind::kExecCommand:
     case detail::ToolKind::kWriteStdin:
@@ -946,6 +990,10 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
       .working_directory = config.workspace_root,
   };
   detail::ApplyBashSessionEnv(spawn_cfg, bash_env);
+  if (config.sandbox.enabled) {
+    spawn_cfg.sandbox = detail::BuildEffectiveToolSandboxSpec(
+        config.sandbox, config.workspace_root, config.artifacts_dir);
+  }
   Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
 
   struct BashCallState {
@@ -1101,102 +1149,99 @@ pike::AsyncOp ToolPipeline::Impl::StartWriteStdinCall(
                                std::move(op.cancel));
 }
 
-pike::AsyncOp ToolPipeline::Impl::StartMutatingFileCall(
-    const detail::ValidatedCall& call, SingleToolCallback on_complete) {
-  Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
-  ToolOutcome outcome{};
-  std::vector<std::string> touched_paths;
-  if (call.spec->kind == detail::ToolKind::kApplyPatch) {
-    const auto& args = std::get<detail::ApplyPatchArgs>(call.args);
-    auto res = pike::code_intel::PatchApplier::Apply(
-        args.patch, config.workspace_root, config.sandbox);
-    if (res.has_value()) {
-      touched_paths = std::move(res->touched_paths);
-      outcome = detail::OkOutcome(call.request, std::move(res->summary));
-    } else {
-      outcome = detail::FailOutcome(call.request, std::move(res.error()));
-    }
-  } else {
-    outcome = ExecuteLocalSync(call);
-    if (outcome.success && !call.resolved_path.empty()) {
-      touched_paths.push_back(call.resolved_path);
-    }
-  }
+namespace {
 
-  if (!outcome.success || touched_paths.empty() ||
-      !config.diagnostic_provider) {
+template <typename ImplT>
+pike::Task<void> RunOffloadedFileMutationTask(
+    ImplT* self, std::shared_ptr<bool> alive_tok,
+    std::shared_ptr<AsyncToolCallState> st, pike::OffloadPool* pool,
+    pike::CancelToken token, pike::OpId op_id,
+    std::move_only_function<pike::Result<ToolOutcome>()> work) {
+  pike::Result<ToolOutcome> res = co_await pool->Run(std::move(work), token);
+  if (*alive_tok) {
+    self->loop.Complete(op_id);
+  }
+  if (st->done || !*alive_tok) {
+    co_return;
+  }
+  st->done = true;
+  ToolOutcome outcome =
+      res.has_value()
+          ? std::move(*res)
+          : detail::FailOutcome(
+                st->request, res.error().code == pike::ErrorCode::kCancelled
+                                 ? pike::MakeError(pike::ErrorCode::kCancelled,
+                                                   "Operation aborted")
+                                 : res.error());
+  self->Notify(st->request, ToolPipeline::ExecutionPhase::kFinished);
+  if (auto cb = std::move(st->on_complete)) {
+    cb(std::move(outcome));
+  }
+}
+
+}  // namespace
+
+pike::AsyncOp ToolPipeline::Impl::StartOffloadedFileMutationCall(
+    const detail::ValidatedCall& call, SingleToolCallback on_complete) {
+  if (config.offload_pool == nullptr) {
+    Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
+    ToolOutcome out = ExecuteLocalSync(call);
     Notify(call.request, ToolPipeline::ExecutionPhase::kFinished);
     if (on_complete) {
-      on_complete(std::move(outcome));
+      on_complete(std::move(out));
     }
     return {};
   }
 
+  Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
   auto state = std::make_shared<AsyncToolCallState>(AsyncToolCallState{
       .on_complete = std::move(on_complete),
       .request = call.request,
   });
   auto cancel_src = std::make_shared<pike::CancelSource>();
   const std::shared_ptr<bool> is_alive = alive;
-  const DiagnosticProvider diag_fn = config.diagnostic_provider;
-  const std::string ws_root = config.workspace_root;
-  const pike::OpId diag_op = loop.CreateOp();
+  const pike::OpId offload_op = loop.CreateOp();
+  const detail::ToolKind kind = call.spec->kind;
+  ToolCallRequest req_copy = call.request;
+  detail::ValidatedArgs args_copy = call.args;
+  std::string resolved_copy = call.resolved_path;
+  const std::optional<detail::FileIdentity> auth_id = call.authorized_identity;
+  const std::size_t max_read = config.max_read_bytes;
+  std::string ws_root = config.workspace_root;
+  pike::LinuxSandboxSpec sb_spec = detail::BuildEffectiveToolSandboxSpec(
+      config.sandbox, config.workspace_root, config.artifacts_dir);
 
-  auto runner = [](ToolPipeline::Impl* self, std::shared_ptr<bool> alive_tok,
-                   std::shared_ptr<AsyncToolCallState> st,
-                   DiagnosticProvider provider, std::string workspace,
-                   std::vector<std::string> paths, ToolOutcome base_outcome,
-                   pike::CancelToken token,
-                   pike::OpId op_id) -> pike::Task<void> {
-    for (const std::string& p : paths) {
-      if (token.IsCancelled() || !*alive_tok) {
-        break;
-      }
-      std::FILE* fp = std::fopen(p.c_str(), "rb");
-      if (fp == nullptr) {
-        continue;
-      }
-      std::string content;
-      char buf[8192];
-      while (const std::size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
-        content.append(buf, n);
-        if (n < sizeof(buf)) {
-          break;
-        }
-      }
-      std::fclose(fp);
-      auto diags = co_await provider(p, content);
-      if (diags.has_value() && !diags->empty()) {
-        std::error_code ec;
-        std::filesystem::path rel = std::filesystem::relative(
-            std::filesystem::path{p}, std::filesystem::path{workspace}, ec);
-        const std::string display =
-            (ec || rel.empty()) ? p : rel.generic_string();
-        base_outcome.content +=
-            pike::code_intel::LspDiagnosticsBridge::FormatDiagnosticsSummary(
-                display, *diags);
-      }
+  auto work = [kind, req_copy = std::move(req_copy),
+               args_copy = std::move(args_copy),
+               resolved_copy = std::move(resolved_copy), auth_id, max_read,
+               ws_root = std::move(ws_root),
+               sb_spec = std::move(sb_spec)]() -> pike::Result<ToolOutcome> {
+    if (kind == detail::ToolKind::kWrite) {
+      return detail::ExecuteWrite(req_copy,
+                                  std::get<detail::WriteArgs>(args_copy),
+                                  resolved_copy, auth_id);
     }
-    if (*alive_tok) {
-      self->loop.Complete(op_id);
+    if (kind == detail::ToolKind::kEdit) {
+      return detail::ExecuteEdit(req_copy,
+                                 std::get<detail::EditArgs>(args_copy),
+                                 resolved_copy, max_read, auth_id);
     }
-    if (!st->done && *alive_tok) {
-      st->done = true;
-      self->Notify(st->request, ToolPipeline::ExecutionPhase::kFinished);
-      if (auto cb = std::move(st->on_complete)) {
-        cb(std::move(base_outcome));
-      }
-    }
+    const auto& patch_args = std::get<detail::ApplyPatchArgs>(args_copy);
+    auto res = pike::code_intel::PatchApplier::Apply(patch_args.patch, ws_root,
+                                                     sb_spec);
+    return res.has_value()
+               ? detail::OkOutcome(req_copy, std::move(res->summary))
+               : detail::FailOutcome(req_copy, std::move(res.error()));
   };
-  auto task_op = std::make_shared<pike::AsyncOp>(pike::StartTask(
-      loop,
-      runner(this, is_alive, state, diag_fn, ws_root, std::move(touched_paths),
-             std::move(outcome), cancel_src->Token(), diag_op)));
 
+  auto task_op = std::make_shared<pike::AsyncOp>(pike::StartTask(
+      loop, RunOffloadedFileMutationTask(
+                this, is_alive, state, config.offload_pool, cancel_src->Token(),
+                offload_op, std::move(work))));
   if (state->done) {
     return {};
   }
-  return MakeCancellableToolOp(*this, is_alive, state, diag_op,
+  return MakeCancellableToolOp(*this, is_alive, state, offload_op,
                                [cancel_src, task_op]() {
                                  cancel_src->Cancel();
                                  task_op->Cancel();
@@ -1330,14 +1375,23 @@ pike::AsyncOp ToolPipeline::Impl::StartSearchCall(
       cb(std::move(outcome));
     }
   };
+  std::optional<pike::LinuxSandboxSpec> search_sb{};
+  if (config.sandbox.enabled) {
+    search_sb = detail::BuildEffectiveToolSandboxSpec(
+        config.sandbox, config.workspace_root, config.artifacts_dir);
+  }
+  const pike::LinuxSandboxSpec* sb_ptr =
+      search_sb.has_value() ? &(*search_sb) : nullptr;
   pike::AsyncOp op =
       call.spec->kind == detail::ToolKind::kGrep
           ? detail::StartGrep(loop, procs,
                               std::get<detail::GrepParams>(call.args),
-                              call.resolved_path, std::move(finish))
+                              call.resolved_path, std::move(finish),
+                              config.offload_pool, sb_ptr)
           : detail::StartFind(loop, procs,
                               std::get<detail::FindParams>(call.args),
-                              call.resolved_path, std::move(finish));
+                              call.resolved_path, std::move(finish),
+                              config.offload_pool, sb_ptr);
   if (state->done) {
     return {};
   }
@@ -1373,35 +1427,10 @@ void ToolPipeline::SetBackgroundProcessObserver(
   impl_->config.background_process_observer = std::move(observer);
 }
 
-void ToolPipeline::SetDiagnosticProvider(DiagnosticProvider provider) {
-  impl_->config.diagnostic_provider = std::move(provider);
-}
-
 void ToolPipeline::SetSubagentHandlers(SubagentDelegateHandler delegate_handler,
                                        SubagentWaitHandler wait_handler) {
   impl_->config.subagent_delegate_handler = std::move(delegate_handler);
   impl_->config.subagent_wait_handler = std::move(wait_handler);
-}
-
-void ToolPipeline::AttachLspDiagnosticsBridge(
-    std::shared_ptr<pike::code_intel::LspDiagnosticsBridge> bridge) {
-  if (!bridge) {
-    impl_->config.diagnostic_provider = {};
-    return;
-  }
-  impl_->config.diagnostic_provider = [bridge = std::move(bridge)](
-                                          const std::string& file_path,
-                                          std::string_view content) {
-    auto run =
-        [](std::shared_ptr<pike::code_intel::LspDiagnosticsBridge> owned_bridge,
-           std::string owned_path, std::string owned_content)
-        -> pike::Task<
-            pike::Result<std::vector<pike::code_intel::LspDiagnostic>>> {
-      co_return co_await owned_bridge->NotifyFileChanged(owned_path,
-                                                         owned_content);
-    };
-    return run(bridge, file_path, std::string{content});
-  };
 }
 
 std::vector<BackgroundProcessInfo> ToolPipeline::ListBackgroundProcesses()
@@ -1745,18 +1774,15 @@ pike::OpId ToolPipeline::StartBatch(std::span<const ToolCallRequest> calls,
     return op;
   }
 
-  // Stage 1 (Validate) and Stage 2 (Authorize).
+  // Stage 1 (Validate). Stage 2 (Authorize) runs per scheduled step in
+  // Advance() so post-write/edit/patch atomic renames and shell mutations in
+  // the same batch are observed accurately.
   batch->validated.resize(calls.size());
   for (std::size_t i = 0; i < calls.size(); ++i) {
     auto checked = impl_->Validate(calls[i]);
     if (!checked.has_value()) {
       batch->outcomes[i] =
           detail::FailOutcome(calls[i], std::move(checked.error()));
-      continue;
-    }
-    if (const pike::Status auth = impl_->AuthorizeCall(*checked);
-        !auth.has_value()) {
-      batch->outcomes[i] = detail::FailOutcome(calls[i], auth.error());
       continue;
     }
     batch->validated[i] = std::move(*checked);

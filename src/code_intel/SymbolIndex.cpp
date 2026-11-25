@@ -1,12 +1,18 @@
 #include "pike/code_intel/SymbolIndex.hpp"
 
+#include "SymbolScanners.hpp"
+
 #include <tree_sitter/api.h>
 
+#include <limits.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
-#include <cstring>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -16,47 +22,102 @@
 extern "C" const TSLanguage* tree_sitter_cpp();
 
 namespace pike::code_intel {
+
+std::size_t SymbolCacheKeyHash::operator()(
+    const SymbolCacheKey& key) const noexcept {
+  std::size_t h = std::hash<std::string>{}(key.canonical_path);
+  h ^= std::hash<std::int64_t>{}(key.mtime_ns) + 0x9e3779b97f4a7c15ULL +
+       (h << 6U) + (h >> 2U);
+  h ^= std::hash<std::uint64_t>{}(key.file_size) + 0x9e3779b97f4a7c15ULL +
+       (h << 6U) + (h >> 2U);
+  return h;
+}
+
+SymbolCache::SymbolCache(std::size_t max_entries) noexcept
+    : max_entries_(std::max<std::size_t>(1, max_entries)) {}
+
+std::optional<std::vector<SymbolEntry>> SymbolCache::Lookup(
+    const SymbolCacheKey& key) {
+  const auto it = entries_.find(key);
+  if (it != entries_.end()) {
+    ++hits_;
+    return it->second;
+  }
+  ++misses_;
+  return std::nullopt;
+}
+
+void SymbolCache::Store(SymbolCacheKey key, std::vector<SymbolEntry> symbols) {
+  if (const auto existing = entries_.find(key); existing != entries_.end()) {
+    existing->second = std::move(symbols);
+    return;
+  }
+
+  // Drop stale entry for the same canonical path when mtime/size changed.
+  if (const auto prev = latest_by_path_.find(key.canonical_path);
+      prev != latest_by_path_.end()) {
+    entries_.erase(prev->second);
+    latest_by_path_.erase(prev);
+  }
+
+  while (entries_.size() >= max_entries_ && !order_.empty()) {
+    const SymbolCacheKey oldest = std::move(order_.front());
+    order_.pop_front();
+    if (const auto lp = latest_by_path_.find(oldest.canonical_path);
+        lp != latest_by_path_.end() && lp->second == oldest) {
+      latest_by_path_.erase(lp);
+    }
+    entries_.erase(oldest);
+  }
+
+  latest_by_path_[key.canonical_path] = key;
+  order_.push_back(key);
+  entries_.emplace(std::move(key), std::move(symbols));
+}
+
+void SymbolCache::MergeFrom(const SymbolCache& other) {
+  for (const SymbolCacheKey& key : other.order_) {
+    const auto it = other.entries_.find(key);
+    if (it != other.entries_.end()) {
+      Store(key, it->second);
+    }
+  }
+}
+
+void SymbolCache::Clear() noexcept {
+  entries_.clear();
+  order_.clear();
+  latest_by_path_.clear();
+  hits_ = 0;
+  misses_ = 0;
+}
+
 namespace {
 
 namespace fs = std::filesystem;
 
-enum class LangFamily : std::uint8_t {
-  kUnsupported = 0,
-  kCpp,
-  kPython,
-  kRust,
-  kGo,
-  kTypeScriptJs,
-};
+SymbolCache& DefaultThreadCache() noexcept {
+  thread_local SymbolCache cache{};
+  return cache;
+}
 
-LangFamily ClassifyLanguage(std::string_view file_path) noexcept {
-  const auto slash = file_path.find_last_of('/');
-  const std::string_view base =
-      slash == std::string_view::npos ? file_path : file_path.substr(slash + 1);
-  const auto dot = base.find_last_of('.');
-  if (dot == std::string_view::npos) {
-    return LangFamily::kUnsupported;
+std::optional<SymbolCacheKey> BuildFileCacheKey(const std::string& file_path) {
+  char resolved[PATH_MAX];
+  if (::realpath(file_path.c_str(), resolved) == nullptr) {
+    return std::nullopt;
   }
-  const std::string_view ext = base.substr(dot);
-  if (ext == ".c" || ext == ".cc" || ext == ".cpp" || ext == ".cxx" ||
-      ext == ".h" || ext == ".hh" || ext == ".hpp" || ext == ".hxx" ||
-      ext == ".ipp") {
-    return LangFamily::kCpp;
+  struct stat st{};
+  if (::stat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) {
+    return std::nullopt;
   }
-  if (ext == ".py") {
-    return LangFamily::kPython;
-  }
-  if (ext == ".rs") {
-    return LangFamily::kRust;
-  }
-  if (ext == ".go") {
-    return LangFamily::kGo;
-  }
-  if (ext == ".ts" || ext == ".tsx" || ext == ".js" || ext == ".jsx" ||
-      ext == ".mjs") {
-    return LangFamily::kTypeScriptJs;
-  }
-  return LangFamily::kUnsupported;
+  const std::int64_t mtime_ns =
+      static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000LL +
+      static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+  return SymbolCacheKey{
+      .canonical_path = std::string{resolved},
+      .mtime_ns = mtime_ns,
+      .file_size = static_cast<std::uint64_t>(st.st_size),
+  };
 }
 
 Result<std::string> ReadFileBytes(const std::string& path) {
@@ -80,35 +141,7 @@ Result<std::string> ReadFileBytes(const std::string& path) {
   return out;
 }
 
-std::string CollapseSignaturePreview(std::string_view raw) {
-  std::string out;
-  out.reserve(std::min<std::size_t>(raw.size(), 140));
-  bool prev_space = true;
-  for (const char ch : raw) {
-    if (ch == '{' || ch == ';') {
-      break;
-    }
-    if (std::isspace(static_cast<unsigned char>(ch)) != 0) {
-      if (!prev_space) {
-        out.push_back(' ');
-        prev_space = true;
-      }
-    } else {
-      out.push_back(ch);
-      prev_space = false;
-    }
-    if (out.size() >= 120) {
-      out.append("...");
-      break;
-    }
-  }
-  while (!out.empty() && out.back() == ' ') {
-    out.pop_back();
-  }
-  return out;
-}
-
-std::string SliceNode(TSNode node, std::string_view source) {
+std::string ExtractNodeText(TSNode node, std::string_view source) {
   const std::uint32_t start = ts_node_start_byte(node);
   const std::uint32_t end = ts_node_end_byte(node);
   if (start >= source.size() || end <= start) {
@@ -134,6 +167,8 @@ std::string JoinScope(const std::vector<std::string>& scopes,
   out.append(leaf);
   return out;
 }
+
+// ---- Tree-sitter C++ extractor ----------------------------------------------
 
 struct TsGuards {
   TSParser* parser{nullptr};
@@ -173,12 +208,10 @@ void InspectDeclarator(TSNode node, std::string_view source,
   }
   if (type == "identifier" || type == "field_identifier" ||
       type == "type_identifier" || type == "destructor_name" ||
-      type == "operator_name") {
-    info.raw_name = CollapseSignaturePreview(SliceNode(node, source));
-    return;
-  }
-  if (type == "qualified_identifier" || type == "template_function") {
-    info.raw_name = CollapseSignaturePreview(SliceNode(node, source));
+      type == "operator_name" || type == "qualified_identifier" ||
+      type == "template_function") {
+    info.raw_name =
+        detail::CollapseSignaturePreview(ExtractNodeText(node, source));
     return;
   }
   TSNode inner = ts_node_child_by_field_name(node, "declarator", 10);
@@ -225,7 +258,8 @@ void EmitCppSymbol(SymbolKind kind, std::string raw_name, TSNode span_node,
   } else {
     entry.qualified_name = JoinScope(state.scopes, "::", entry.name);
   }
-  entry.signature = CollapseSignaturePreview(SliceNode(span_node, source));
+  entry.signature =
+      detail::CollapseSignaturePreview(ExtractNodeText(span_node, source));
   entry.start_line = ts_node_start_point(span_node).row + 1U;
   entry.end_line =
       std::max(entry.start_line, ts_node_end_point(span_node).row + 1U);
@@ -253,10 +287,10 @@ void WalkCppNode(TSNode node, TSNode outer_span, std::string_view source,
 
   if (type == "namespace_definition") {
     TSNode name_node = ts_node_child_by_field_name(node, "name", 4);
-    const std::string ns_name =
-        ts_node_is_null(name_node)
-            ? std::string{}
-            : CollapseSignaturePreview(SliceNode(name_node, source));
+    const std::string ns_name = ts_node_is_null(name_node)
+                                    ? std::string{}
+                                    : detail::CollapseSignaturePreview(
+                                          ExtractNodeText(name_node, source));
     if (!ns_name.empty()) {
       EmitCppSymbol(SymbolKind::kNamespace, ns_name, outer_span, source, state,
                     out);
@@ -281,7 +315,7 @@ void WalkCppNode(TSNode node, TSNode outer_span, std::string_view source,
     TSNode body_node = ts_node_child_by_field_name(node, "body", 4);
     if (!ts_node_is_null(name_node) && !ts_node_is_null(body_node)) {
       const std::string cls_name =
-          CollapseSignaturePreview(SliceNode(name_node, source));
+          detail::CollapseSignaturePreview(ExtractNodeText(name_node, source));
       const SymbolKind kind =
           type == "class_specifier" ? SymbolKind::kClass : SymbolKind::kStruct;
       EmitCppSymbol(kind, cls_name, outer_span, source, state, out);
@@ -301,9 +335,10 @@ void WalkCppNode(TSNode node, TSNode outer_span, std::string_view source,
   if (type == "enum_specifier") {
     TSNode name_node = ts_node_child_by_field_name(node, "name", 4);
     if (!ts_node_is_null(name_node)) {
-      EmitCppSymbol(SymbolKind::kEnum,
-                    CollapseSignaturePreview(SliceNode(name_node, source)),
-                    outer_span, source, state, out);
+      EmitCppSymbol(
+          SymbolKind::kEnum,
+          detail::CollapseSignaturePreview(ExtractNodeText(name_node, source)),
+          outer_span, source, state, out);
     }
     return;
   }
@@ -311,19 +346,16 @@ void WalkCppNode(TSNode node, TSNode outer_span, std::string_view source,
   if (type == "alias_declaration") {
     TSNode name_node = ts_node_child_by_field_name(node, "name", 4);
     if (!ts_node_is_null(name_node)) {
-      EmitCppSymbol(SymbolKind::kTypeAlias,
-                    CollapseSignaturePreview(SliceNode(name_node, source)),
-                    outer_span, source, state, out);
+      EmitCppSymbol(
+          SymbolKind::kTypeAlias,
+          detail::CollapseSignaturePreview(ExtractNodeText(name_node, source)),
+          outer_span, source, state, out);
     }
     return;
   }
 
   if (type == "function_definition" || type == "declaration" ||
       type == "field_declaration") {
-    if (type != "function_definition" &&
-        ts_node_start_point(node).row != ts_node_start_point(outer_span).row) {
-      // Keep outer template span when present.
-    }
     TSNode decl = ts_node_child_by_field_name(node, "declarator", 10);
     DeclaratorInfo info{};
     InspectDeclarator(decl, source, info);
@@ -366,246 +398,137 @@ Result<std::vector<SymbolEntry>> ExtractCppSymbols(std::string_view source) {
   return symbols;
 }
 
-std::vector<std::string_view> SplitLines(std::string_view source) {
-  std::vector<std::string_view> lines;
-  std::size_t pos = 0;
-  while (pos <= source.size()) {
-    const std::size_t nl = source.find('\n', pos);
-    if (nl == std::string_view::npos) {
-      if (pos < source.size() || lines.empty()) {
-        lines.push_back(source.substr(pos));
-      }
-      break;
-    }
-    std::string_view line = source.substr(pos, nl - pos);
-    if (!line.empty() && line.back() == '\r') {
-      line.remove_suffix(1);
-    }
-    lines.push_back(line);
-    pos = nl + 1;
-    if (pos == source.size()) {
-      break;
-    }
-  }
-  return lines;
-}
-
-std::string ExtractIdentifierPrefix(std::string_view s) {
-  while (!s.empty() &&
-         std::isspace(static_cast<unsigned char>(s.front())) != 0) {
-    s.remove_prefix(1);
-  }
-  std::size_t len = 0;
-  while (len < s.size()) {
-    const unsigned char c = static_cast<unsigned char>(s[len]);
-    if (std::isalnum(c) != 0 || c == '_') {
-      ++len;
-    } else {
-      break;
-    }
-  }
-  return std::string{s.substr(0, len)};
-}
-
-std::vector<SymbolEntry> ExtractPythonSymbols(std::string_view source) {
-  const auto lines = SplitLines(source);
-  struct OpenPySym {
-    std::size_t index{0};
-    std::size_t indent{0};
-    bool is_class{false};
-    std::string name{};
-  };
-  std::vector<SymbolEntry> out;
-  std::vector<OpenPySym> stack;
-
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    const std::string_view raw = lines[i];
-    std::size_t indent = 0;
-    while (indent < raw.size() && (raw[indent] == ' ' || raw[indent] == '\t')) {
-      ++indent;
-    }
-    const std::string_view trimmed = raw.substr(indent);
-    if (trimmed.empty() || trimmed.starts_with('#')) {
-      continue;
-    }
-    while (!stack.empty() && indent <= stack.back().indent) {
-      out[stack.back().index].end_line = static_cast<std::uint32_t>(i);
-      stack.pop_back();
-    }
-
-    bool is_class = false;
-    std::string name;
-    if (trimmed.starts_with("class ")) {
-      is_class = true;
-      name = ExtractIdentifierPrefix(trimmed.substr(6));
-    } else if (trimmed.starts_with("def ")) {
-      name = ExtractIdentifierPrefix(trimmed.substr(4));
-    } else if (trimmed.starts_with("async def ")) {
-      name = ExtractIdentifierPrefix(trimmed.substr(10));
-    }
-    if (name.empty()) {
-      continue;
-    }
-
-    std::vector<std::string> class_scopes;
-    for (const OpenPySym& s : stack) {
-      if (s.is_class) {
-        class_scopes.push_back(s.name);
-      }
-    }
-    SymbolEntry entry{};
-    entry.kind = is_class ? SymbolKind::kClass
-                          : (!class_scopes.empty() ? SymbolKind::kMethod
-                                                   : SymbolKind::kFunction);
-    entry.name = name;
-    entry.qualified_name = JoinScope(class_scopes, ".", name);
-    entry.signature = CollapseSignaturePreview(trimmed);
-    entry.start_line = static_cast<std::uint32_t>(i + 1U);
-    entry.end_line = static_cast<std::uint32_t>(lines.size());
-    const std::size_t idx = out.size();
-    out.push_back(std::move(entry));
-    stack.push_back(OpenPySym{
-        .index = idx, .indent = indent, .is_class = is_class, .name = name});
-  }
-  return out;
-}
-
-std::uint32_t FindBraceBlockEndLine(const std::vector<std::string_view>& lines,
-                                    std::size_t start_idx) {
-  int depth = 0;
-  bool seen_open = false;
-  for (std::size_t i = start_idx; i < lines.size(); ++i) {
-    for (const char ch : lines[i]) {
-      if (ch == '{') {
-        ++depth;
-        seen_open = true;
-      } else if (ch == '}') {
-        --depth;
-        if (seen_open && depth <= 0) {
-          return static_cast<std::uint32_t>(i + 1U);
-        }
-      }
-    }
-    if (!seen_open && lines[i].find(';') != std::string_view::npos) {
-      return static_cast<std::uint32_t>(i + 1U);
-    }
-  }
-  return static_cast<std::uint32_t>(start_idx + 1U);
-}
-
-std::string_view StripModifiers(std::string_view s) {
-  constexpr std::string_view kPrefixes[] = {
-      "pub(crate) ", "pub(super) ", "pub ",   "export ", "default ",
-      "async ",      "unsafe ",     "const ", "static ", "abstract ",
-  };
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    while (!s.empty() &&
-           std::isspace(static_cast<unsigned char>(s.front())) != 0) {
-      s.remove_prefix(1);
-    }
-    for (const std::string_view p : kPrefixes) {
-      if (s.starts_with(p)) {
-        s.remove_prefix(p.size());
-        changed = true;
-      }
-    }
-  }
-  return s;
-}
-
-std::vector<SymbolEntry> ExtractBraceLanguageSymbols(std::string_view source,
-                                                     LangFamily family) {
-  const auto lines = SplitLines(source);
-  std::vector<SymbolEntry> out;
-
-  for (std::size_t i = 0; i < lines.size(); ++i) {
-    std::string_view trimmed = lines[i];
-    while (!trimmed.empty() &&
-           std::isspace(static_cast<unsigned char>(trimmed.front())) != 0) {
-      trimmed.remove_prefix(1);
-    }
-    if (trimmed.empty() || trimmed.starts_with("//") ||
-        trimmed.starts_with("/*") || trimmed.starts_with('*')) {
-      continue;
-    }
-    const std::string_view core = StripModifiers(trimmed);
-    SymbolKind kind = SymbolKind::kFunction;
-    std::string name;
-    std::string qualified;
-
-    if (family == LangFamily::kRust) {
-      if (core.starts_with("fn ")) {
-        kind = SymbolKind::kFunction;
-        name = ExtractIdentifierPrefix(core.substr(3));
-      } else if (core.starts_with("struct ")) {
-        kind = SymbolKind::kStruct;
-        name = ExtractIdentifierPrefix(core.substr(7));
-      } else if (core.starts_with("enum ")) {
-        kind = SymbolKind::kEnum;
-        name = ExtractIdentifierPrefix(core.substr(5));
-      } else if (core.starts_with("trait ")) {
-        kind = SymbolKind::kInterface;
-        name = ExtractIdentifierPrefix(core.substr(6));
-      }
-    } else if (family == LangFamily::kGo) {
-      if (core.starts_with("func ")) {
-        std::string_view rest = core.substr(5);
-        if (rest.starts_with('(')) {
-          const auto close = rest.find(')');
-          if (close != std::string_view::npos) {
-            kind = SymbolKind::kMethod;
-            name = ExtractIdentifierPrefix(rest.substr(close + 1));
-          }
-        } else {
-          kind = SymbolKind::kFunction;
-          name = ExtractIdentifierPrefix(rest);
-        }
-      } else if (core.starts_with("type ")) {
-        name = ExtractIdentifierPrefix(core.substr(5));
-        kind = core.find("interface") != std::string_view::npos
-                   ? SymbolKind::kInterface
-                   : SymbolKind::kStruct;
-      }
-    } else if (family == LangFamily::kTypeScriptJs) {
-      if (core.starts_with("function ")) {
-        kind = SymbolKind::kFunction;
-        name = ExtractIdentifierPrefix(core.substr(9));
-      } else if (core.starts_with("class ")) {
-        kind = SymbolKind::kClass;
-        name = ExtractIdentifierPrefix(core.substr(6));
-      } else if (core.starts_with("interface ")) {
-        kind = SymbolKind::kInterface;
-        name = ExtractIdentifierPrefix(core.substr(10));
-      } else if (core.starts_with("enum ")) {
-        kind = SymbolKind::kEnum;
-        name = ExtractIdentifierPrefix(core.substr(5));
-      } else if (core.starts_with("type ")) {
-        kind = SymbolKind::kTypeAlias;
-        name = ExtractIdentifierPrefix(core.substr(5));
-      }
-    }
-
-    if (name.empty()) {
-      continue;
-    }
-    SymbolEntry entry{};
-    entry.kind = kind;
-    entry.name = name;
-    entry.qualified_name = qualified.empty() ? name : std::move(qualified);
-    entry.signature = CollapseSignaturePreview(trimmed);
-    entry.start_line = static_cast<std::uint32_t>(i + 1U);
-    entry.end_line = FindBraceBlockEndLine(lines, i);
-    out.push_back(std::move(entry));
-  }
-  return out;
-}
+// ---- Directory / .gitignore filtering ---------------------------------------
 
 bool ShouldSkipDirName(std::string_view name) noexcept {
   return name.empty() || name.starts_with('.') || name == "build" ||
-         name == "node_modules" || name == "target" || name == "dist" ||
-         name == "__pycache__" || name == "vendor";
+         name == "out" || name == ".cache" || name == ".venv" ||
+         name == "venv" || name == "node_modules" || name == "target" ||
+         name == "dist" || name == "__pycache__" || name == "vendor" ||
+         name.starts_with("cmake-build-");
+}
+
+bool MatchSimpleIgnoreGlob(std::string_view pattern,
+                           std::string_view text) noexcept {
+  std::size_t p = 0;
+  std::size_t t = 0;
+  std::size_t star_p = std::string_view::npos;
+  std::size_t star_t = 0;
+  bool double_star = false;
+
+  while (t < text.size()) {
+    if (p < pattern.size() &&
+        ((pattern[p] == '?' && text[t] != '/') || pattern[p] == text[t])) {
+      ++p;
+      ++t;
+      continue;
+    }
+    if (p < pattern.size() && pattern[p] == '*') {
+      double_star = (p + 1 < pattern.size() && pattern[p + 1] == '*');
+      while (p < pattern.size() && pattern[p] == '*') {
+        ++p;
+      }
+      if (double_star && p < pattern.size() && pattern[p] == '/') {
+        ++p;
+      }
+      star_p = p;
+      star_t = t;
+      continue;
+    }
+    if (star_p != std::string_view::npos &&
+        (double_star || text[star_t] != '/')) {
+      ++star_t;
+      t = star_t;
+      p = star_p;
+      continue;
+    }
+    return false;
+  }
+  while (p < pattern.size() && pattern[p] == '*') {
+    ++p;
+  }
+  return p == pattern.size();
+}
+
+struct GitIgnoreRule {
+  std::string pattern{};
+  bool negated{false};
+  bool dir_only{false};
+  bool anchored{false};
+};
+
+std::vector<GitIgnoreRule> LoadRootGitIgnore(const fs::path& root) {
+  std::vector<GitIgnoreRule> rules;
+  std::error_code ec;
+  const fs::path ignore_path = root / ".gitignore";
+  if (!fs::is_regular_file(ignore_path, ec) || ec) {
+    return rules;
+  }
+  auto content = ReadFileBytes(ignore_path.string());
+  if (!content.has_value()) {
+    return rules;
+  }
+  for (std::string_view line : detail::SplitLines(*content)) {
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) {
+      line.remove_suffix(1);
+    }
+    if (line.empty() || line.starts_with('#')) {
+      continue;
+    }
+    GitIgnoreRule rule{};
+    if (line.starts_with('!')) {
+      rule.negated = true;
+      line.remove_prefix(1);
+    }
+    if (line.ends_with('/')) {
+      rule.dir_only = true;
+      line.remove_suffix(1);
+    }
+    if (line.starts_with('/')) {
+      rule.anchored = true;
+      line.remove_prefix(1);
+    } else if (line.find('/') != std::string_view::npos) {
+      rule.anchored = true;
+    }
+    if (!line.empty()) {
+      rule.pattern = std::string{line};
+      rules.push_back(std::move(rule));
+    }
+  }
+  return rules;
+}
+
+bool MatchesGitIgnore(const std::vector<GitIgnoreRule>& rules,
+                      std::string_view rel_path, std::string_view filename,
+                      bool is_dir) noexcept {
+  bool ignored = false;
+  for (const GitIgnoreRule& rule : rules) {
+    if (rule.dir_only && !is_dir) {
+      continue;
+    }
+    const bool matched = rule.anchored
+                             ? MatchSimpleIgnoreGlob(rule.pattern, rel_path)
+                             : (MatchSimpleIgnoreGlob(rule.pattern, filename) ||
+                                MatchSimpleIgnoreGlob(rule.pattern, rel_path));
+    if (matched) {
+      ignored = !rule.negated;
+    }
+  }
+  return ignored;
+}
+
+std::string NormalizeSymbolSeparator(std::string_view qname) {
+  std::string out;
+  out.reserve(qname.size());
+  for (std::size_t i = 0; i < qname.size(); ++i) {
+    if (qname[i] == ':' && i + 1 < qname.size() && qname[i + 1] == ':') {
+      out.push_back('.');
+      ++i;
+    } else {
+      out.push_back(qname[i]);
+    }
+  }
+  return out;
 }
 
 }  // namespace
@@ -633,22 +556,25 @@ std::string_view SymbolKindToString(SymbolKind kind) noexcept {
 }
 
 bool SymbolIndex::SupportsPath(std::string_view file_path) noexcept {
-  return ClassifyLanguage(file_path) != LangFamily::kUnsupported;
+  return detail::ClassifyLanguage(file_path) !=
+         detail::LangFamily::kUnsupported;
 }
+
+void SymbolIndex::ClearDefaultCache() noexcept { DefaultThreadCache().Clear(); }
 
 Result<std::vector<SymbolEntry>> SymbolIndex::ExtractFileSymbols(
     std::string_view file_path, std::string_view source) {
-  const LangFamily lang = ClassifyLanguage(file_path);
+  const detail::LangFamily lang = detail::ClassifyLanguage(file_path);
   switch (lang) {
-    case LangFamily::kCpp:
+    case detail::LangFamily::kCpp:
       return ExtractCppSymbols(source);
-    case LangFamily::kPython:
-      return ExtractPythonSymbols(source);
-    case LangFamily::kRust:
-    case LangFamily::kGo:
-    case LangFamily::kTypeScriptJs:
-      return ExtractBraceLanguageSymbols(source, lang);
-    case LangFamily::kUnsupported:
+    case detail::LangFamily::kPython:
+      return detail::ExtractPythonSymbols(source);
+    case detail::LangFamily::kRust:
+    case detail::LangFamily::kGo:
+    case detail::LangFamily::kTypeScriptJs:
+      return detail::ExtractBraceLanguageSymbols(source, lang);
+    case detail::LangFamily::kUnsupported:
       return Fail(ErrorCode::kInvalidArgument,
                   "Unsupported language extension for SymbolIndex: '" +
                       std::string{file_path} + "'");
@@ -657,13 +583,30 @@ Result<std::vector<SymbolEntry>> SymbolIndex::ExtractFileSymbols(
 }
 
 Result<std::vector<SymbolEntry>> SymbolIndex::IndexFile(
-    const std::string& file_path) {
+    const std::string& file_path, SymbolCache* cache) {
+  if (!SupportsPath(file_path)) {
+    return Fail(
+        ErrorCode::kInvalidArgument,
+        "Unsupported language extension for SymbolIndex: '" + file_path + "'");
+  }
+  SymbolCache& active_cache = cache != nullptr ? *cache : DefaultThreadCache();
+  const auto cache_key = BuildFileCacheKey(file_path);
+  if (cache_key.has_value()) {
+    if (auto cached = active_cache.Lookup(*cache_key); cached.has_value()) {
+      return std::move(*cached);
+    }
+  }
+
   PIKE_ASSIGN_OR_RETURN(const std::string content, ReadFileBytes(file_path));
-  return ExtractFileSymbols(file_path, content);
+  PIKE_ASSIGN_OR_RETURN(auto extracted, ExtractFileSymbols(file_path, content));
+  if (cache_key.has_value()) {
+    active_cache.Store(*cache_key, extracted);
+  }
+  return extracted;
 }
 
 Result<std::vector<FileOutline>> SymbolIndex::BuildRepoOutline(
-    const std::string& target_path, std::size_t max_files) {
+    const std::string& target_path, std::size_t max_files, SymbolCache* cache) {
   if (max_files == 0) {
     max_files = 1;
   }
@@ -675,7 +618,7 @@ Result<std::vector<FileOutline>> SymbolIndex::BuildRepoOutline(
   }
 
   if (fs::is_regular_file(root, ec)) {
-    PIKE_ASSIGN_OR_RETURN(auto syms, IndexFile(root.string()));
+    PIKE_ASSIGN_OR_RETURN(auto syms, IndexFile(root.string(), cache));
     std::vector<FileOutline> single;
     single.push_back(FileOutline{
         .relative_path = root.filename().generic_string(),
@@ -684,17 +627,32 @@ Result<std::vector<FileOutline>> SymbolIndex::BuildRepoOutline(
     return single;
   }
 
+  const std::vector<GitIgnoreRule> ignore_rules = LoadRootGitIgnore(root);
+
   std::vector<fs::path> candidates;
   fs::recursive_directory_iterator it{
       root, fs::directory_options::skip_permission_denied, ec};
-  fs::recursive_directory_iterator end{};
+  const fs::recursive_directory_iterator end{};
   for (; !ec && it != end; it.increment(ec)) {
     const fs::path cur = it->path();
     const std::string fname = cur.filename().string();
-    if (it->is_directory(ec)) {
-      if (ShouldSkipDirName(fname)) {
-        it.disable_recursion_pending();
+    const bool is_dir = it->is_directory(ec);
+    if (is_dir && ShouldSkipDirName(fname)) {
+      it.disable_recursion_pending();
+      continue;
+    }
+    if (!ignore_rules.empty()) {
+      std::error_code rel_ec;
+      const fs::path rel = fs::relative(cur, root, rel_ec);
+      if (!rel_ec && !rel.empty() &&
+          MatchesGitIgnore(ignore_rules, rel.generic_string(), fname, is_dir)) {
+        if (is_dir) {
+          it.disable_recursion_pending();
+        }
+        continue;
       }
+    }
+    if (is_dir) {
       continue;
     }
     if (it->is_regular_file(ec) && SupportsPath(fname)) {
@@ -709,7 +667,7 @@ Result<std::vector<FileOutline>> SymbolIndex::BuildRepoOutline(
   std::vector<FileOutline> outlines;
   outlines.reserve(candidates.size());
   for (const fs::path& file : candidates) {
-    auto syms = IndexFile(file.string());
+    auto syms = IndexFile(file.string(), cache);
     if (!syms.has_value()) {
       continue;
     }
@@ -726,14 +684,29 @@ Result<std::vector<FileOutline>> SymbolIndex::BuildRepoOutline(
 }
 
 Result<SymbolSnippet> SymbolIndex::ReadSymbol(const std::string& file_path,
-                                              std::string_view symbol_query) {
+                                              std::string_view symbol_query,
+                                              SymbolCache* cache) {
   if (symbol_query.empty()) {
     return Fail(ErrorCode::kInvalidArgument, "Symbol query must not be empty");
   }
   PIKE_ASSIGN_OR_RETURN(const std::string source, ReadFileBytes(file_path));
-  PIKE_ASSIGN_OR_RETURN(const auto symbols,
-                        ExtractFileSymbols(file_path, source));
 
+  SymbolCache& active_cache = cache != nullptr ? *cache : DefaultThreadCache();
+  std::vector<SymbolEntry> symbols;
+  const auto cache_key = BuildFileCacheKey(file_path);
+  if (cache_key.has_value()) {
+    if (auto cached = active_cache.Lookup(*cache_key); cached.has_value()) {
+      symbols = std::move(*cached);
+    }
+  }
+  if (symbols.empty()) {
+    PIKE_ASSIGN_OR_RETURN(symbols, ExtractFileSymbols(file_path, source));
+    if (cache_key.has_value()) {
+      active_cache.Store(*cache_key, symbols);
+    }
+  }
+
+  const std::string normalized_query = NormalizeSymbolSeparator(symbol_query);
   const SymbolEntry* best = nullptr;
   int best_rank = -1;
   std::uint32_t best_span = 0;
@@ -741,6 +714,9 @@ Result<SymbolSnippet> SymbolIndex::ReadSymbol(const std::string& file_path,
   for (const SymbolEntry& sym : symbols) {
     int rank = -1;
     if (sym.qualified_name == symbol_query) {
+      rank = 4;
+    } else if (NormalizeSymbolSeparator(sym.qualified_name) ==
+               normalized_query) {
       rank = 3;
     } else if (sym.name == symbol_query) {
       rank = 2;
@@ -764,7 +740,7 @@ Result<SymbolSnippet> SymbolIndex::ReadSymbol(const std::string& file_path,
                                           "' not found in '" + file_path + "'");
   }
 
-  const auto lines = SplitLines(source);
+  const auto lines = detail::SplitLines(source);
   const std::size_t start_idx =
       best->start_line > 0 ? static_cast<std::size_t>(best->start_line - 1U)
                            : 0;

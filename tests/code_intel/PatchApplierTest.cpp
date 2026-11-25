@@ -3,6 +3,8 @@
 #include "pike/code_intel/PatchApplier.hpp"
 #include "pike/support/EventLoop.hpp"
 
+#include <unistd.h>
+
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -74,11 +76,12 @@ TEST_CASE(
     CHECK(ReadFile(tmp.path / "a.txt") == "line1\n  spaced   value  \nline3\n");
   }
 
-  // 2. Protected path rejection before touching any file!
+  // 2. Protected path rejection (including leading '@' prefix and git worktree
+  // parent hooks) before touching any file!
   {
     const std::string protected_patch =
         "*** Begin Patch\n"
-        "*** Add File: .git/hooks/pre-commit\n"
+        "*** Add File: @.git/hooks/pre-commit\n"
         "+#!/bin/sh\n"
         "*** End Patch\n";
     auto res = pike::code_intel::PatchApplier::Apply(protected_patch,
@@ -87,7 +90,28 @@ TEST_CASE(
     CHECK(res.error().code == pike::ErrorCode::kPermissionDenied);
   }
 
-  // 3. Valid multi-file Add + Update (whitespace-normalized match) + Move +
+  // 3. Sandbox confinement rejects symlink escape outside workspace_root.
+  {
+    PatchTempDir outside;
+    REQUIRE(::symlink(outside.path.c_str(),
+                      (tmp.path / "escape_dir").c_str()) == 0);
+    pike::LinuxSandboxSpec sb{};
+    sb.enabled = true;
+    sb.workspace_root = tmp.path.string();
+    const std::string escape_patch =
+        "*** Begin Patch\n"
+        "*** Add File: escape_dir/pwned.txt\n"
+        "+nope\n"
+        "*** End Patch\n";
+    auto res = pike::code_intel::PatchApplier::Apply(escape_patch,
+                                                     tmp.path.string(), sb);
+    REQUIRE(!res.has_value());
+    CHECK(res.error().code == pike::ErrorCode::kPermissionDenied);
+    std::error_code ec;
+    CHECK(!fs::exists(outside.path / "pwned.txt", ec));
+  }
+
+  // 4. Valid multi-file Add + Update (whitespace-normalized match) + Move +
   // Delete!
   const std::string good_patch =
       "*** Begin Patch\n"
