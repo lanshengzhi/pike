@@ -5,6 +5,7 @@
 #include "pike/session/WorkspaceEngine.hpp"
 #include "pike/support/Result.hpp"
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string_view>
@@ -22,7 +23,8 @@ class AcpServer {
 
   AcpServer(pike::session::WorkspaceEngine& engine,
             std::vector<pike::ai::ModelInfo> available_models,
-            OutputCallback output);
+            OutputCallback output,
+            SessionMcpController* mcp_controller = nullptr);
   ~AcpServer();
 
   AcpServer(const AcpServer&) = delete;
@@ -32,6 +34,9 @@ class AcpServer {
 
   // Processes one inbound JSON-RPC 2.0 request, notification, or response line.
   void HandleLine(std::string_view line);
+
+  // Number of unresolved `session/request_permission` server requests.
+  [[nodiscard]] std::size_t PendingPermissionCount() const noexcept;
 
  private:
   struct Impl;

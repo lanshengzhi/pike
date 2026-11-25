@@ -344,9 +344,29 @@ class PosixTerminalHost final : public detail::TerminalHost {
     renderer_.Suspend();
     raw_terminal_.Suspend();
 
+    struct sigaction ignore_sig{};
+    ignore_sig.sa_handler = SIG_IGN;
+    sigemptyset(&ignore_sig.sa_mask);
+    struct sigaction prev_int{};
+    struct sigaction prev_quit{};
+    const bool saved_int = (::sigaction(SIGINT, &ignore_sig, &prev_int) == 0);
+    const bool saved_quit =
+        (::sigaction(SIGQUIT, &ignore_sig, &prev_quit) == 0);
+
     const pid_t pid = ::fork();
     int exit_status = -1;
     if (pid == 0) {
+      struct sigaction dfl{};
+      dfl.sa_handler = SIG_DFL;
+      sigemptyset(&dfl.sa_mask);
+      (void)::sigaction(SIGINT, &dfl, nullptr);
+      (void)::sigaction(SIGQUIT, &dfl, nullptr);
+      (void)::sigaction(SIGTSTP, &dfl, nullptr);
+      (void)::sigaction(SIGWINCH, &dfl, nullptr);
+      sigset_t empty_mask{};
+      sigemptyset(&empty_mask);
+      (void)::sigprocmask(SIG_SETMASK, &empty_mask, nullptr);
+
       std::vector<std::string> args = parts;
       args.push_back(tmp_file);
       std::vector<char*> argv;
@@ -365,6 +385,16 @@ class PosixTerminalHost final : public detail::TerminalHost {
       if (WIFEXITED(st)) {
         exit_status = WEXITSTATUS(st);
       }
+    }
+
+    if (saved_quit) {
+      (void)::sigaction(SIGQUIT, &prev_quit, nullptr);
+    }
+    if (saved_int) {
+      (void)::sigaction(SIGINT, &prev_int, nullptr);
+    }
+    if (drain_signals_) {
+      drain_signals_();
     }
 
     (void)raw_terminal_.Resume();

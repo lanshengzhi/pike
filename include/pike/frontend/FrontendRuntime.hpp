@@ -20,6 +20,8 @@
 
 namespace pike::frontend {
 
+class SessionMcpController;
+
 // Compiled RAII composition root shared by the CLI frontends (print mode and
 // the interactive TUI).
 //
@@ -108,6 +110,12 @@ class FrontendRuntime {
   [[nodiscard]] pike::EventLoop& Loop() noexcept;
   [[nodiscard]] pike::session::WorkspaceEngine& Engine() noexcept;
   [[nodiscard]] pike::session::SessionCoordinator& Session() noexcept;
+  [[nodiscard]] SessionMcpController& McpController() noexcept;
+
+  // Opens or attaches a root session on Engine() with per-session MCP wiring.
+  [[nodiscard]] pike::Result<pike::session::SessionCoordinator*> OpenSession(
+      pike::session::SessionOpenSpec spec,
+      std::optional<bool> async_mcp_startup = std::nullopt);
 
   // Submits SwitchModel to the active session and records the active model.
   [[nodiscard]] pike::Result<void> SwitchModel(std::string_view model);

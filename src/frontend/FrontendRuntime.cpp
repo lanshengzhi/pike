@@ -1,5 +1,6 @@
 #include "pike/frontend/FrontendRuntime.hpp"
 
+#include "SessionMcpController.hpp"
 #include "pike/ai/MockAdapter.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelResolver.hpp"
@@ -15,12 +16,11 @@
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/LinuxSandbox.hpp"
 #include "pike/support/OffloadPool.hpp"
-#include "pike/tools/McpConfig.hpp"
-#include "pike/tools/McpHost.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +29,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -71,58 +72,6 @@ pike::Result<std::optional<std::uint32_t>> ParseRecoveryMaxRetriesFromEnv() {
   return std::optional<std::uint32_t>{static_cast<std::uint32_t>(parsed)};
 }
 
-std::string ScopeToString(pike::tools::McpConfigScope scope) {
-  switch (scope) {
-    case pike::tools::McpConfigScope::kUser:
-      return "user";
-    case pike::tools::McpConfigScope::kProject:
-      return "project";
-    case pike::tools::McpConfigScope::kExplicit:
-      return "explicit";
-  }
-  return "user";
-}
-
-std::string StateToString(pike::tools::McpServerState state) {
-  switch (state) {
-    case pike::tools::McpServerState::kConnected:
-      return "connected";
-    case pike::tools::McpServerState::kDisabled:
-      return "disabled";
-    case pike::tools::McpServerState::kFailed:
-      return "failed";
-    case pike::tools::McpServerState::kNeedsAuth:
-      return "needs-auth";
-  }
-  return "failed";
-}
-
-std::vector<pike::session::ReadMcpServer> ProjectMcpServers(
-    const pike::tools::McpHost& host) {
-  const auto snapshots = host.ServerSnapshots();
-  std::vector<pike::session::ReadMcpServer> out;
-  out.reserve(snapshots.size());
-  for (const pike::tools::McpServerSnapshot& s : snapshots) {
-    out.push_back(pike::session::ReadMcpServer{
-        .name = s.name,
-        .scope = ScopeToString(s.scope),
-        .source_path = s.source_path,
-        .override_path = s.override_path,
-        .transport =
-            s.transport == pike::tools::McpTransport::kStdio ? "stdio" : "http",
-        .enabled = s.enabled,
-        .exposure = std::string{pike::tools::ToolExposureToString(s.exposure)},
-        .state = StateToString(s.state),
-        .tool_count = s.tool_count,
-        .has_resources = s.has_resources,
-        .summary = s.summary,
-        .error_message = s.error_message,
-        .authorization_url = s.authorization_url,
-    });
-  }
-  return out;
-}
-
 bool IsTruthyEnvFlag(std::string_view value) {
   std::string lower;
   lower.reserve(value.size());
@@ -138,41 +87,14 @@ bool IsOfflineEnv() {
   return raw != nullptr && *raw != '\0' && IsTruthyEnvFlag(raw);
 }
 
-std::string FormatMcpStartupStatus(
-    const std::vector<pike::tools::McpServerSnapshot>& snapshots) {
-  if (snapshots.empty()) {
-    return {};
-  }
-  std::size_t connected = 0;
-  std::size_t failed = 0;
-  std::size_t needs_auth = 0;
-  for (const pike::tools::McpServerSnapshot& s : snapshots) {
-    switch (s.state) {
-      case pike::tools::McpServerState::kConnected:
-        ++connected;
-        break;
-      case pike::tools::McpServerState::kFailed:
-        ++failed;
-        break;
-      case pike::tools::McpServerState::kNeedsAuth:
-        ++needs_auth;
-        break;
-      case pike::tools::McpServerState::kDisabled:
-        break;
+bool HasAnyProxyEnv() noexcept {
+  for (const char* var : {"ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "all_proxy",
+                          "https_proxy", "http_proxy"}) {
+    if (const char* v = std::getenv(var); v != nullptr && v[0] != '\0') {
+      return true;
     }
   }
-  if (connected == 0 && failed == 0 && needs_auth == 0) {
-    return {};
-  }
-  std::string msg = "MCP: " + std::to_string(connected) + "/" +
-                    std::to_string(snapshots.size()) + " connected";
-  if (needs_auth > 0) {
-    msg += ", " + std::to_string(needs_auth) + " needs auth";
-  }
-  if (failed > 0) {
-    msg += ", " + std::to_string(failed) + " failed";
-  }
-  return msg;
+  return false;
 }
 
 std::vector<std::string> SplitCsvTokens(
@@ -204,10 +126,243 @@ std::vector<std::string> SplitCsvTokens(
   return out;
 }
 
+template <typename RouteCfg>
+void ApplyRouteIdleTimeoutIfSupported(
+    RouteCfg& route, const std::optional<std::uint64_t>& idle_ms) {
+  if (!idle_ms.has_value()) {
+    return;
+  }
+  if constexpr (requires { route.idle_timeout_ms = *idle_ms; }) {
+    route.idle_timeout_ms = *idle_ms;
+  } else if constexpr (requires {
+                         route.idle_timeout = std::chrono::milliseconds{0};
+                       }) {
+    route.idle_timeout =
+        std::chrono::milliseconds{static_cast<std::int64_t>(*idle_ms)};
+  }
+}
+
+template <typename RouterCfg>
+void ApplyRouterIdleTimeoutIfSupported(
+    RouterCfg& cfg, const std::optional<std::uint64_t>& idle_ms) {
+  if (!idle_ms.has_value()) {
+    return;
+  }
+  if constexpr (requires { cfg.idle_timeout_ms = *idle_ms; }) {
+    cfg.idle_timeout_ms = *idle_ms;
+  } else if constexpr (requires {
+                         cfg.idle_timeout = std::chrono::milliseconds{0};
+                       }) {
+    cfg.idle_timeout =
+        std::chrono::milliseconds{static_cast<std::int64_t>(*idle_ms)};
+  }
+}
+
+template <typename HttpT = pike::HttpClient>
+pike::Result<pike::HttpClient> CreateConfiguredHttpClient(
+    pike::EventLoop& loop, const pike::config::Settings& merged,
+    bool& used_config_proxy) {
+  used_config_proxy = false;
+  if constexpr (requires {
+                  typename HttpT::Config;
+                  HttpT::Create(loop, typename HttpT::Config{});
+                }) {
+    typename HttpT::Config http_cfg{};
+    if constexpr (requires { http_cfg.default_proxy = std::string{}; }) {
+      http_cfg.default_proxy = merged.http_proxy.value_or("");
+      used_config_proxy = true;
+    }
+    if (merged.http_idle_timeout_ms.has_value()) {
+      if constexpr (requires {
+                      http_cfg.default_idle_timeout =
+                          std::chrono::milliseconds{0};
+                    }) {
+        http_cfg.default_idle_timeout = std::chrono::milliseconds{
+            static_cast<std::int64_t>(*merged.http_idle_timeout_ms)};
+      }
+    }
+    return HttpT::Create(loop, std::move(http_cfg));
+  } else {
+    return HttpT::Create(loop);
+  }
+}
+
+// Reactor-backed wrapper around ModelRouter enforcing Settings
+// `http_idle_timeout_ms` across streaming requests on the single-threaded
+// EventLoop.
+class ConfiguredRouterAdapter final : public pike::ai::ProviderAdapter {
+ public:
+  ConfiguredRouterAdapter(pike::EventLoop& loop, pike::ai::ModelRouter router,
+                          std::optional<std::uint64_t> idle_timeout_ms)
+      : loop_(loop),
+        router_(std::move(router)),
+        idle_timeout_ms_(idle_timeout_ms) {}
+
+  ~ConfiguredRouterAdapter() override {
+    *alive_ = false;
+    for (const auto& [_, st] : streams_) {
+      if (st->timer_id != 0) {
+        (void)loop_.CancelTimer(st->timer_id);
+        st->timer_id = 0;
+      }
+    }
+    streams_.clear();
+  }
+
+  ConfiguredRouterAdapter(const ConfiguredRouterAdapter&) = delete;
+  ConfiguredRouterAdapter& operator=(const ConfiguredRouterAdapter&) = delete;
+  ConfiguredRouterAdapter(ConfiguredRouterAdapter&&) = delete;
+  ConfiguredRouterAdapter& operator=(ConfiguredRouterAdapter&&) = delete;
+
+  pike::Result<pike::OpId> StartStream(
+      const pike::ai::InferenceRequest& req, EventCallback on_event,
+      CompletionCallback on_complete) override {
+    if (!idle_timeout_ms_.has_value() || *idle_timeout_ms_ == 0) {
+      return router_.StartStream(req, std::move(on_event),
+                                 std::move(on_complete));
+    }
+
+    auto state = std::make_shared<StreamWatch>();
+    state->timeout =
+        std::chrono::milliseconds{static_cast<std::int64_t>(*idle_timeout_ms_)};
+    state->user_on_complete = std::move(on_complete);
+    const std::shared_ptr<bool> is_alive = alive_;
+    ConfiguredRouterAdapter* self = this;
+
+    auto started = router_.StartStream(
+        req,
+        [self, is_alive, state,
+         cb = std::move(on_event)](const pike::ai::StreamEvent& ev) {
+          if (state->finished) {
+            return;
+          }
+          state->emitted_any = true;
+          if (*is_alive && state->op != 0) {
+            self->RearmIdleTimer(state);
+          }
+          if (cb) {
+            cb(ev);
+          }
+        },
+        [self, is_alive, state](pike::Result<void> res) {
+          if (state->finished) {
+            return;
+          }
+          state->finished = true;
+          if (*is_alive) {
+            if (state->timer_id != 0) {
+              (void)self->loop_.CancelTimer(state->timer_id);
+              state->timer_id = 0;
+            }
+            if (state->op != 0) {
+              self->streams_.erase(state->op);
+            }
+          }
+          if (state->timed_out) {
+            pike::Error err = pike::MakeError(
+                pike::ErrorCode::kTimeout, "HTTP stream idle timeout exceeded");
+            err.partial_output_emitted = state->emitted_any;
+            if (state->user_on_complete) {
+              auto done = std::move(state->user_on_complete);
+              done(std::unexpected(std::move(err)));
+            }
+            return;
+          }
+          if (state->user_on_complete) {
+            auto done = std::move(state->user_on_complete);
+            done(std::move(res));
+          }
+        });
+    if (!started.has_value()) {
+      return started;
+    }
+    state->op = *started;
+    if (!state->finished) {
+      streams_.emplace(*started, state);
+      RearmIdleTimer(state);
+    }
+    return *started;
+  }
+
+  bool Cancel(pike::OpId op) override {
+    if (const auto it = streams_.find(op); it != streams_.end()) {
+      if (it->second->timer_id != 0) {
+        (void)loop_.CancelTimer(it->second->timer_id);
+        it->second->timer_id = 0;
+      }
+    }
+    return router_.Cancel(op);
+  }
+
+  bool CancelActive() override { return router_.CancelActive(); }
+
+  void SetSessionAffinity(std::string_view session_id) override {
+    router_.SetSessionAffinity(session_id);
+  }
+
+  pike::Result<void> ValidateModel(std::string_view model) const override {
+    return router_.ValidateModel(model);
+  }
+
+  pike::Result<void> SelectModel(std::string_view model) override {
+    return router_.SelectModel(model);
+  }
+
+  std::optional<pike::ai::ModelInfo> ResolveModel(
+      std::string_view model) const override {
+    return router_.ResolveModel(model);
+  }
+
+  std::vector<pike::ai::ModelInfo> CatalogModels() const override {
+    return router_.CatalogModels();
+  }
+
+  pike::AsyncOp StartRefreshCatalog(
+      CatalogRefreshCallback on_complete) override {
+    return router_.StartRefreshCatalog(std::move(on_complete));
+  }
+
+ private:
+  struct StreamWatch {
+    pike::OpId op{0};
+    pike::OpId timer_id{0};
+    std::chrono::milliseconds timeout{0};
+    CompletionCallback user_on_complete{};
+    bool emitted_any{false};
+    bool timed_out{false};
+    bool finished{false};
+  };
+
+  void RearmIdleTimer(const std::shared_ptr<StreamWatch>& state) {
+    if (state->timer_id != 0) {
+      (void)loop_.CancelTimer(state->timer_id);
+      state->timer_id = 0;
+    }
+    const std::shared_ptr<bool> is_alive = alive_;
+    ConfiguredRouterAdapter* self = this;
+    state->timer_id =
+        loop_.ScheduleTimerAfter(state->timeout, [self, is_alive, state]() {
+          if (!*is_alive || state->finished) {
+            return;
+          }
+          state->timer_id = 0;
+          state->timed_out = true;
+          (void)self->router_.Cancel(state->op);
+        });
+  }
+
+  pike::EventLoop& loop_;
+  pike::ai::ModelRouter router_;
+  std::optional<std::uint64_t> idle_timeout_ms_{};
+  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  std::unordered_map<pike::OpId, std::shared_ptr<StreamWatch>> streams_{};
+};
+
 pike::ai::ModelRouter::Config BuildRouterConfig(
     const pike::config::Settings& merged,
     std::vector<std::string>& diagnostics) {
   pike::ai::ModelRouter::Config cfg;
+  ApplyRouterIdleTimeoutIfSupported(cfg, merged.http_idle_timeout_ms);
   for (const auto& [name, ep] : merged.providers) {
     auto proto = pike::ai::ParseProviderProtocol(ep.protocol);
     if (!proto.has_value()) {
@@ -215,17 +370,32 @@ pike::ai::ModelRouter::Config BuildRouterConfig(
                             ep.protocol + "' for provider '" + name + "'");
       proto = pike::ai::ProviderProtocol::kAnthropicMessages;
     }
-    cfg.providers.emplace(name, pike::ai::ProviderRouteConfig{
-                                    .protocol = *proto,
-                                    .base_url = ep.base_url,
-                                    .api_key_env = ep.api_key_env,
-                                    .extra_headers = ep.extra_headers,
-                                });
+    pike::ai::ProviderRouteConfig route{
+        .protocol = *proto,
+        .base_url = ep.base_url,
+        .api_key_env = ep.api_key_env,
+        .extra_headers = ep.extra_headers,
+    };
+    ApplyRouteIdleTimeoutIfSupported(route, merged.http_idle_timeout_ms);
+    cfg.providers.emplace(name, std::move(route));
   }
   if (merged.default_model.has_value() && !merged.default_model->empty()) {
     cfg.default_model = *merged.default_model;
   }
   return cfg;
+}
+
+bool MatchesAvailableModel(
+    const pike::ai::ModelInfo& scoped,
+    const std::vector<pike::ai::ModelInfo>& available_models) {
+  for (const pike::ai::ModelInfo& avail : available_models) {
+    if (avail.id == scoped.id &&
+        (scoped.provider.empty() || avail.provider.empty() ||
+         avail.provider == scoped.provider)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -237,46 +407,10 @@ struct FrontendRuntime::Impl {
   Impl(Impl&&) = delete;
   Impl& operator=(Impl&&) = delete;
 
-  // Adapter bridging McpHost into SessionCoordinator::Config::mcp_runtime.
-  // Declared before `coordinator` so `coordinator` always destroys first.
-  class FrontendMcpPort final : public pike::session::McpRuntimePort {
-   public:
-    explicit FrontendMcpPort(Impl& owner) noexcept : owner_(owner) {}
-
-    std::vector<pike::session::ReadMcpServer> SnapshotServers() const override {
-      return ProjectMcpServers(owner_.mcp_host);
-    }
-
-    std::string RenderServersSection() const override {
-      return owner_.mcp_host.RenderMcpServersSection();
-    }
-
-    bool HasTools() const noexcept override {
-      return owner_.mcp_host.HasTools();
-    }
-
-    std::move_only_function<void()> StartReload(bool project_trusted,
-                                                ReloadCallback done) override {
-      return owner_.HandleMcpReload(project_trusted, std::move(done));
-    }
-
-    std::move_only_function<void()> StartManage(
-        const pike::session::ManageMcp& command, ManageCallback done) override {
-      return owner_.HandleMcpManage(command, std::move(done));
-    }
-
-   private:
-    Impl& owner_;
-  };
-
   struct PendingAsyncTask {
     pike::AsyncOp op{};
     std::shared_ptr<bool> finished{};
     std::optional<pike::OpId> outer_op{};
-
-    [[nodiscard]] bool IsPending() const noexcept {
-      return finished != nullptr && !*finished;
-    }
 
     void Clear() {
       op = {};
@@ -302,21 +436,18 @@ struct FrontendRuntime::Impl {
 
   // Member declaration order and ~Impl() enforce the exact safe teardown
   // sequence:
-  //   mcp_host.Stop() -> engine (sessions + pipelines) -> offload_pool
-  //   -> adapter -> http_client -> loop.
+  //   mcp_controller->ShutdownAll() -> engine.reset() ->
+  //   mcp_controller->Clear()
+  //   -> offload_pool -> adapter -> http_client -> loop.
   pike::EventLoop loop{};
   std::unique_ptr<pike::HttpClient> http_client{};
   std::unique_ptr<pike::ai::ProviderAdapter> adapter{};
   std::unique_ptr<pike::OffloadPool> offload_pool{};
-  PendingAsyncTask mcp_startup{};
-  pike::AsyncOp active_mcp_reload_op{};
-  pike::AsyncOp active_mcp_reconnect_op{};
   PendingAsyncTask model_refresh{};
-  FrontendMcpPort mcp_port{*this};
+  std::unique_ptr<SessionMcpController> mcp_controller{};
   std::unique_ptr<pike::session::WorkspaceEngine> engine{};
   pike::tools::ToolPipeline* pipeline{nullptr};
   pike::session::SessionCoordinator* coordinator{nullptr};
-  pike::tools::McpHost mcp_host{};
 
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
   pike::session::SessionCoordinator::Config session_config{};
@@ -336,6 +467,7 @@ struct FrontendRuntime::Impl {
   bool offline{false};
   bool using_mock_adapter{false};
   bool user_overrode_scoped_models{false};
+  bool set_all_proxy_env{false};
 
   std::string FormatActiveModelId(const pike::ai::ModelInfo& m) const {
     if (using_mock_adapter || m.provider.empty()) {
@@ -344,20 +476,25 @@ struct FrontendRuntime::Impl {
     return m.provider + "/" + m.id;
   }
 
-  void CancelPendingMcpStartup() { mcp_startup.Cancel(loop); }
-
   void CancelPendingModelRefresh() { model_refresh.Cancel(loop); }
 
   ~Impl() {
     *alive = false;
-    CancelPendingMcpStartup();
     CancelPendingModelRefresh();
-    active_mcp_reload_op.Cancel();
-    active_mcp_reconnect_op.Cancel();
-    mcp_host.Stop();
+    if (mcp_controller != nullptr) {
+      mcp_controller->ShutdownAll();
+    }
     coordinator = nullptr;
     pipeline = nullptr;
     engine.reset();
+    if (mcp_controller != nullptr) {
+      mcp_controller->Clear();
+      mcp_controller.reset();
+    }
+    if (set_all_proxy_env) {
+      ::unsetenv("ALL_PROXY");
+      set_all_proxy_env = false;
+    }
   }
 
   pike::Status InitProviderAdapter(const pike::config::Settings& merged) {
@@ -409,8 +546,15 @@ struct FrontendRuntime::Impl {
       }
     }
 
-    PIKE_ASSIGN_OR_RETURN(pike::HttpClient created_http,
-                          pike::HttpClient::Create(loop));
+    bool used_config_proxy = false;
+    PIKE_ASSIGN_OR_RETURN(
+        pike::HttpClient created_http,
+        CreateConfiguredHttpClient(loop, merged, used_config_proxy));
+    if (!used_config_proxy && merged.http_proxy.has_value() &&
+        !merged.http_proxy->empty() && !HasAnyProxyEnv()) {
+      ::setenv("ALL_PROXY", merged.http_proxy->c_str(), 1);
+      set_all_proxy_env = true;
+    }
     http_client = std::make_unique<pike::HttpClient>(std::move(created_http));
     pike::ai::ModelRouter router{*http_client, std::move(router_cfg)};
     provider = std::string{router.ActiveProvider()};
@@ -423,7 +567,8 @@ struct FrontendRuntime::Impl {
         model_ids.push_back(model.id);
       }
     }
-    adapter = std::make_unique<pike::ai::ModelRouter>(std::move(router));
+    adapter = std::make_unique<ConfiguredRouterAdapter>(
+        loop, std::move(router), merged.http_idle_timeout_ms);
     return pike::Ok();
   }
 
@@ -644,114 +789,6 @@ struct FrontendRuntime::Impl {
     }
   }
 
-  pike::Status StartInitialMcpHost(bool project_trusted) {
-    if (no_mcp || pipeline == nullptr) {
-      return pike::Ok();
-    }
-    const pike::tools::LoadMcpConfigOptions mcp_cfg_opts{
-        .cwd = workspace_root,
-        .config_dir = config_dir,
-        .project_trusted = project_trusted,
-    };
-    std::optional<pike::Result<pike::tools::McpHost>> mcp_result{};
-    pike::AsyncOp mcp_op = pike::tools::McpHost::StartFromEnv(
-        loop, *pipeline,
-        [&mcp_result](pike::Result<pike::tools::McpHost> res) {
-          mcp_result = std::move(res);
-        },
-        pike::tools::McpHost::StartOptions{
-            .shared_http = http_client.get(),
-            .on_oauth = on_oauth,
-            .config_options = &mcp_cfg_opts,
-        });
-    if (!mcp_result.has_value()) {
-      const pike::Status pumped = loop.RunUntil(
-          mcp_op.op, pike::EventLoop::Now() + std::chrono::minutes{10});
-      if (!pumped.has_value()) {
-        mcp_op.Cancel();
-        return std::unexpected(pumped.error());
-      }
-    }
-    if (!mcp_result.has_value()) {
-      return pike::Fail(pike::ErrorCode::kInternal,
-                        "MCP host startup completed without a result");
-    }
-    if (!mcp_result->has_value()) {
-      return std::unexpected(std::move(mcp_result->error()));
-    }
-    mcp_host = std::move(**mcp_result);
-    return pike::Ok();
-  }
-
-  void StartInitialMcpHostAsync(bool project_trusted) {
-    if (no_mcp || pipeline == nullptr) {
-      return;
-    }
-    CancelPendingMcpStartup();
-    const pike::tools::LoadMcpConfigOptions mcp_cfg_opts{
-        .cwd = workspace_root,
-        .config_dir = config_dir,
-        .project_trusted = project_trusted,
-    };
-    auto finished = std::make_shared<bool>(false);
-    auto in_sync_call = std::make_shared<bool>(true);
-    mcp_startup.finished = finished;
-    const std::shared_ptr<bool> alive_ref = alive;
-    mcp_startup.op = pike::tools::McpHost::StartFromEnv(
-        loop, *pipeline,
-        [this, alive_ref, finished,
-         in_sync_call](pike::Result<pike::tools::McpHost> res) mutable {
-          if (!*alive_ref || *finished) {
-            if (res.has_value()) {
-              res->Stop();
-            }
-            return;
-          }
-          *finished = true;
-          mcp_startup.Clear();
-
-          if (!coordinator || coordinator->Snapshot().status ==
-                                  pike::session::SessionStatus::kClosed) {
-            if (res.has_value()) {
-              res->Stop();
-            }
-            return;
-          }
-
-          if (!res.has_value()) {
-            startup_diagnostics.push_back(res.error().message);
-            (void)coordinator->Submit(
-                pike::session::SessionCommand{pike::session::ManageMcp{
-                    .action = pike::session::McpAction::kSync,
-                    .status_message =
-                        "MCP startup failed: " + res.error().message,
-                }});
-            return;
-          }
-
-          mcp_host = std::move(*res);
-          const auto snapshots = mcp_host.ServerSnapshots();
-          if (snapshots.empty() && *in_sync_call) {
-            return;
-          }
-          (void)coordinator->Submit(
-              pike::session::SessionCommand{pike::session::ManageMcp{
-                  .action = pike::session::McpAction::kSync,
-                  .status_message = FormatMcpStartupStatus(snapshots),
-              }});
-        },
-        pike::tools::McpHost::StartOptions{
-            .shared_http = http_client.get(),
-            .on_oauth = on_oauth,
-            .config_options = &mcp_cfg_opts,
-            .fail_fast = false,
-        });
-    *in_sync_call = false;
-    if (*finished) {
-      mcp_startup.Clear();
-    }
-  }
-
   void ApplyRefreshedCatalog(const std::vector<pike::ai::ModelInfo>& models) {
     std::vector<pike::ai::ModelInfo> next_available;
     std::vector<std::string> next_ids;
@@ -766,9 +803,9 @@ struct FrontendRuntime::Impl {
 
     if (!user_overrode_scoped_models) {
       std::vector<std::string> scope_patterns = cli_model_scope_patterns;
-      if (scope_patterns.empty() && coordinator) {
-        scope_patterns =
-            coordinator->Snapshot().resources.settings.enabled_models;
+      if (scope_patterns.empty() && coordinator != nullptr) {
+        const auto& snap = coordinator->Snapshot();
+        scope_patterns = snap.resources.settings.enabled_models;
       }
       if (!scope_patterns.empty() && !available_models.empty()) {
         pike::ai::ModelScopeResolution scope_res =
@@ -808,193 +845,29 @@ struct FrontendRuntime::Impl {
             provider = fallback.provider;
             session_config.provider = fallback.provider;
           }
-          if (coordinator && !coordinator->HasActiveWork() &&
-              coordinator->Snapshot().status !=
-                  pike::session::SessionStatus::kClosed) {
-            (void)coordinator->Submit(pike::session::SessionCommand{
-                pike::session::SwitchModel{.model = fallback_active}});
+          if (mcp_controller != nullptr) {
+            mcp_controller->UpdateBaseModel(session_config.model,
+                                            session_config.provider);
+          }
+          if (coordinator != nullptr && !coordinator->HasActiveWork()) {
+            const auto& snap = coordinator->Snapshot();
+            if (snap.status != pike::session::SessionStatus::kClosed) {
+              (void)coordinator->Submit(pike::session::SessionCommand{
+                  pike::session::SwitchModel{.model = fallback_active}});
+            }
           }
         }
       } else if (const auto info = adapter->ResolveModel(session_config.model);
                  info.has_value() && !info->provider.empty()) {
         provider = info->provider;
         session_config.provider = info->provider;
+        if (mcp_controller != nullptr) {
+          mcp_controller->UpdateBaseModel(session_config.model,
+                                          session_config.provider);
+        }
       }
     }
   }
-
-  std::move_only_function<void()> HandleMcpReload(
-      bool project_trusted,
-      std::move_only_function<void(pike::Result<std::size_t>)> done) {
-    CancelPendingMcpStartup();
-    mcp_host.Stop();
-    if (no_mcp || pipeline == nullptr) {
-      done(std::size_t{0});
-      return {};
-    }
-    const pike::tools::LoadMcpConfigOptions reload_opts{
-        .cwd = workspace_root,
-        .config_dir = config_dir,
-        .project_trusted = project_trusted,
-    };
-    active_mcp_reload_op.Cancel();
-    auto finished = std::make_shared<bool>(false);
-    active_mcp_reload_op = pike::tools::McpHost::StartFromEnv(
-        loop, *pipeline,
-        [this, finished, done = std::move(done)](
-            pike::Result<pike::tools::McpHost> res) mutable {
-          if (*finished) {
-            return;
-          }
-          *finished = true;
-          active_mcp_reload_op = {};
-          if (!res.has_value()) {
-            done(std::unexpected(std::move(res.error())));
-            return;
-          }
-          mcp_host = std::move(*res);
-          done(mcp_host.ToolCount());
-        },
-        pike::tools::McpHost::StartOptions{
-            .shared_http = http_client.get(),
-            .on_oauth = on_oauth,
-            .config_options = &reload_opts,
-        });
-    if (*finished || !active_mcp_reload_op.cancel) {
-      return {};
-    }
-    return [this, finished]() {
-      if (*finished) {
-        return;
-      }
-      *finished = true;
-      active_mcp_reload_op.Cancel();
-    };
-  }
-
-  std::move_only_function<void()> HandleMcpManage(
-      const pike::session::ManageMcp& cmd,
-      std::move_only_function<void(pike::Result<std::string>)> done) {
-    if (no_mcp) {
-      done(pike::Fail(pike::ErrorCode::kInvalidArgument,
-                      "MCP is disabled (--no-mcp)"));
-      return {};
-    }
-    if (mcp_startup.IsPending() &&
-        cmd.action != pike::session::McpAction::kSync &&
-        cmd.action != pike::session::McpAction::kStatus) {
-      if (cmd.action == pike::session::McpAction::kReconnect &&
-          cmd.server.empty()) {
-        const bool trusted =
-            coordinator ? coordinator->Snapshot().resources.project_trusted
-                        : false;
-        return HandleMcpReload(
-            trusted, [done = std::move(done)](
-                         pike::Result<std::size_t> reloaded) mutable {
-              if (!reloaded.has_value()) {
-                done(std::unexpected(std::move(reloaded.error())));
-                return;
-              }
-              done(std::string{"reconnected all enabled MCP servers"});
-            });
-      }
-      done(pike::Fail(
-          pike::ErrorCode::kInvalidArgument,
-          "MCP servers are still starting up; retry once startup finishes or "
-          "run /reload"));
-      return {};
-    }
-    switch (cmd.action) {
-      case pike::session::McpAction::kSync:
-        done(std::string{});
-        return {};
-      case pike::session::McpAction::kStatus:
-        done(std::string{"MCP status refreshed"});
-        return {};
-      case pike::session::McpAction::kDisable: {
-        const pike::Status st = mcp_host.DisableServer(cmd.server);
-        if (!st.has_value()) {
-          done(std::unexpected(st.error()));
-          return {};
-        }
-        done("MCP server '" + cmd.server + "' disabled");
-        return {};
-      }
-      case pike::session::McpAction::kSetExposure: {
-        auto parsed = pike::tools::ParseToolExposure(cmd.exposure);
-        if (!parsed.has_value()) {
-          done(std::unexpected(parsed.error()));
-          return {};
-        }
-        const pike::Status st = mcp_host.SetServerExposure(cmd.server, *parsed);
-        if (!st.has_value()) {
-          done(std::unexpected(st.error()));
-          return {};
-        }
-        done("MCP server '" + cmd.server + "' exposure set to " +
-             std::string{pike::tools::ToolExposureToString(*parsed)});
-        return {};
-      }
-      case pike::session::McpAction::kLogout: {
-        const auto url = mcp_host.ServerHttpUrl(cmd.server);
-        if (!url.has_value()) {
-          done(pike::Fail(pike::ErrorCode::kNotFound,
-                          "MCP HTTP server '" + cmd.server + "' not found"));
-          return {};
-        }
-        auto removed = pike::tools::McpHost::RemoveOAuthCredential(*url);
-        if (!removed.has_value()) {
-          done(std::unexpected(removed.error()));
-          return {};
-        }
-        done(*removed
-                 ? ("logged out of MCP server '" + cmd.server + "'")
-                 : ("no stored OAuth credentials for '" + cmd.server + "'"));
-        return {};
-      }
-      case pike::session::McpAction::kEnable:
-      case pike::session::McpAction::kReconnect: {
-        const bool enable = cmd.action == pike::session::McpAction::kEnable;
-        active_mcp_reconnect_op.Cancel();
-        auto finished = std::make_shared<bool>(false);
-        active_mcp_reconnect_op = mcp_host.StartReconnect(
-            loop, cmd.server,
-            [this, finished, server = cmd.server, enable,
-             done = std::move(done)](pike::Status st) mutable {
-              if (*finished) {
-                return;
-              }
-              *finished = true;
-              active_mcp_reconnect_op = {};
-              if (!st.has_value()) {
-                done(std::unexpected(st.error()));
-                return;
-              }
-              if (server.empty()) {
-                done(std::string{"reconnected all enabled MCP servers"});
-              } else if (enable) {
-                done("enabled MCP server '" + server + "'");
-              } else {
-                done("reconnected MCP server '" + server + "'");
-              }
-            },
-            enable);
-        if (*finished || !active_mcp_reconnect_op.cancel) {
-          return {};
-        }
-        return [this, finished]() {
-          if (*finished) {
-            return;
-          }
-          *finished = true;
-          active_mcp_reconnect_op.Cancel();
-        };
-      }
-    }
-    return {};
-  }
-
-  void WireMcpSessionHooks() { session_config.mcp_runtime = &mcp_port; }
 };
 
 FrontendRuntime::FrontendRuntime(std::unique_ptr<Impl> impl) noexcept
@@ -1033,7 +906,6 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   PIKE_ASSIGN_OR_RETURN(pike::config::ResourceSnapshot initial_resources,
                         loader.Reload());
   impl->config_dir = initial_resources.config_dir;
-  const bool project_trusted = initial_resources.trust.trusted;
 
   PIKE_TRY(impl->InitProviderAdapter(initial_resources.settings.merged));
 
@@ -1053,11 +925,7 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
                             : pike::OffloadPool::Create(impl->loop, 2));
 
   impl->session_config.resources = options.resources;
-  impl->session_config.initial_resources = std::move(initial_resources);
   impl->session_config.provider = impl->provider;
-  if (options.open_initial_session) {
-    impl->WireMcpSessionHooks();
-  }
 
   if (options.session.cwd.empty()) {
     options.session.cwd = impl->workspace_root;
@@ -1079,27 +947,33 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
                             impl->loop, *impl->adapter, *impl->offload_pool,
                             std::move(engine_cfg)));
 
+  Impl* raw_impl = impl.get();
+  const std::shared_ptr<bool> alive_ref = impl->alive;
+  impl->mcp_controller = std::make_unique<SessionMcpController>(
+      *impl->engine,
+      SessionMcpController::Options{
+          .shared_http = impl->http_client.get(),
+          .on_oauth = impl->on_oauth,
+          .default_config_dir = impl->config_dir,
+          .default_workspace_root = impl->workspace_root,
+          .base_session_config = impl->session_config,
+          .no_mcp = impl->no_mcp,
+          .async_startup = options.async_mcp_startup,
+          .on_diagnostic =
+              [raw_impl, alive_ref](std::string msg) {
+                if (*alive_ref) {
+                  raw_impl->startup_diagnostics.push_back(std::move(msg));
+                }
+              },
+      });
+
   if (options.open_initial_session) {
     PIKE_ASSIGN_OR_RETURN(impl->coordinator,
-                          impl->engine->OpenSession(options.session));
-    impl->pipeline = impl->engine->GetSessionPipeline(
-        impl->coordinator->Snapshot().session_id);
-    impl->session_config.initial_resources.reset();
-
-    if (!options.async_mcp_startup) {
-      PIKE_TRY(impl->StartInitialMcpHost(project_trusted));
-      if (impl->mcp_host.ToolCount() > 0 ||
-          !impl->mcp_host.ServerSnapshots().empty()) {
-        (void)impl->coordinator->Submit(
-            pike::session::SessionCommand{pike::session::ManageMcp{
-                .action = pike::session::McpAction::kSync,
-            }});
-      }
-    } else {
-      impl->StartInitialMcpHostAsync(project_trusted);
-    }
-  } else {
-    impl->session_config.initial_resources.reset();
+                          impl->mcp_controller->OpenSession(
+                              options.session, {}, options.async_mcp_startup,
+                              std::move(initial_resources)));
+    const auto& snap = impl->coordinator->Snapshot();
+    impl->pipeline = impl->engine->GetSessionPipeline(snap.session_id);
   }
 
   return std::unique_ptr<FrontendRuntime>{new FrontendRuntime{std::move(impl)}};
@@ -1175,7 +1049,22 @@ pike::session::SessionCoordinator& FrontendRuntime::Session() noexcept {
   return *impl_->coordinator;
 }
 
+SessionMcpController& FrontendRuntime::McpController() noexcept {
+  return *impl_->mcp_controller;
+}
+
+pike::Result<pike::session::SessionCoordinator*> FrontendRuntime::OpenSession(
+    pike::session::SessionOpenSpec spec,
+    std::optional<bool> async_mcp_startup) {
+  return impl_->mcp_controller->OpenSession(std::move(spec), {},
+                                            async_mcp_startup);
+}
+
 pike::Result<void> FrontendRuntime::SwitchModel(std::string_view model) {
+  if (impl_->coordinator == nullptr) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "no active session attached to FrontendRuntime");
+  }
   PIKE_TRY(impl_->coordinator->Submit(pike::session::SessionCommand{
       pike::session::SwitchModel{.model = std::string{model}}}));
   impl_->session_config.model =
@@ -1186,34 +1075,31 @@ pike::Result<void> FrontendRuntime::SwitchModel(std::string_view model) {
     impl_->provider = info->provider;
     impl_->session_config.provider = info->provider;
   }
+  if (impl_->mcp_controller != nullptr) {
+    impl_->mcp_controller->UpdateBaseModel(impl_->session_config.model,
+                                           impl_->session_config.provider);
+  }
   return pike::Ok();
 }
 
-namespace {
-
-bool MatchesAvailableModel(
-    const pike::ai::ModelInfo& scoped,
-    const std::vector<pike::ai::ModelInfo>& available_models) {
-  for (const pike::ai::ModelInfo& avail : available_models) {
-    if (avail.id == scoped.id &&
-        (scoped.provider.empty() || avail.provider.empty() ||
-         avail.provider == scoped.provider)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-}  // namespace
-
 std::optional<pike::ai::ModelInfo> FrontendRuntime::CurrentModelInfo() const {
-  if (auto info = impl_->coordinator->CurrentModelInfo(); info.has_value()) {
-    return info;
+  if (impl_->coordinator != nullptr) {
+    if (auto info = impl_->coordinator->CurrentModelInfo(); info.has_value()) {
+      return info;
+    }
+    const auto& snap = impl_->coordinator->Snapshot();
+    for (const pike::ai::ModelInfo& m : impl_->available_models) {
+      if (m.id == snap.model ||
+          (!m.provider.empty() && (m.provider + "/" + m.id) == snap.model)) {
+        return m;
+      }
+    }
+    return std::nullopt;
   }
-  const pike::session::ReadModelBase snap = impl_->coordinator->Snapshot();
   for (const pike::ai::ModelInfo& m : impl_->available_models) {
-    if (m.id == snap.model ||
-        (!m.provider.empty() && (m.provider + "/" + m.id) == snap.model)) {
+    if (m.id == impl_->session_config.model ||
+        (!m.provider.empty() &&
+         (m.provider + "/" + m.id) == impl_->session_config.model)) {
       return m;
     }
   }
@@ -1222,6 +1108,10 @@ std::optional<pike::ai::ModelInfo> FrontendRuntime::CurrentModelInfo() const {
 
 pike::Result<std::optional<FrontendRuntime::ModelCycleResult>>
 FrontendRuntime::CycleModel(bool backward) {
+  if (impl_->coordinator == nullptr) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "no active session attached to FrontendRuntime");
+  }
   const bool is_scoped = !impl_->scoped_models.empty();
   struct Candidate {
     pike::ai::ModelInfo model;
@@ -1261,9 +1151,15 @@ FrontendRuntime::CycleModel(bool backward) {
     return std::optional<ModelCycleResult>{std::nullopt};
   }
 
-  const pike::session::ReadModelBase snap = impl_->coordinator->Snapshot();
+  std::string current_model;
+  std::string current_thinking_str;
+  {
+    const auto& snap = impl_->coordinator->Snapshot();
+    current_model = snap.model;
+    current_thinking_str = snap.thinking_level;
+  }
   std::string_view active_id =
-      !snap.model.empty() ? std::string_view{snap.model} : ActiveModel();
+      !current_model.empty() ? std::string_view{current_model} : ActiveModel();
   if (active_id.empty() && impl_->available_models.empty() &&
       impl_->provider == "mock") {
     active_id = "mock";
@@ -1293,7 +1189,7 @@ FrontendRuntime::CycleModel(bool backward) {
   const Candidate& chosen = list[next_index];
   PIKE_TRY(SwitchModel(impl_->FormatActiveModelId(chosen.model)));
 
-  const auto current_lvl = pike::ai::ParseThinkingLevel(snap.thinking_level);
+  const auto current_lvl = pike::ai::ParseThinkingLevel(current_thinking_str);
   pike::ai::ThinkingLevel effective_thinking =
       current_lvl.value_or(pike::ai::ThinkingLevel::kOff);
 
@@ -1328,6 +1224,10 @@ std::vector<pike::ai::ThinkingLevel> FrontendRuntime::AvailableThinkingLevels()
 
 pike::Result<std::optional<pike::ai::ThinkingLevel>>
 FrontendRuntime::CycleThinkingLevel() {
+  if (impl_->coordinator == nullptr) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "no active session attached to FrontendRuntime");
+  }
   const auto model_info = CurrentModelInfo();
   if (model_info.has_value() && !model_info->SupportsReasoning()) {
     return std::optional<pike::ai::ThinkingLevel>{std::nullopt};
@@ -1337,10 +1237,12 @@ FrontendRuntime::CycleThinkingLevel() {
   if (levels.size() <= 1) {
     return std::optional<pike::ai::ThinkingLevel>{std::nullopt};
   }
-  const pike::session::ReadModelBase snap = impl_->coordinator->Snapshot();
-  const pike::ai::ThinkingLevel current =
-      pike::ai::ParseThinkingLevel(snap.thinking_level)
-          .value_or(pike::ai::ThinkingLevel::kOff);
+  pike::ai::ThinkingLevel current = pike::ai::ThinkingLevel::kOff;
+  {
+    const auto& snap = impl_->coordinator->Snapshot();
+    current = pike::ai::ParseThinkingLevel(snap.thinking_level)
+                  .value_or(pike::ai::ThinkingLevel::kOff);
+  }
   std::size_t next_idx = 0;
   for (std::size_t i = 0; i < levels.size(); ++i) {
     if (levels[i] == current) {
@@ -1456,11 +1358,11 @@ std::string_view FrontendRuntime::SessionDir() const noexcept {
 }
 
 std::size_t FrontendRuntime::McpToolCount() const noexcept {
-  return impl_->mcp_host.ToolCount();
+  return impl_->mcp_controller ? impl_->mcp_controller->TotalToolCount() : 0;
 }
 
 bool FrontendRuntime::McpStartupPending() const noexcept {
-  return impl_->mcp_startup.IsPending();
+  return impl_->mcp_controller && impl_->mcp_controller->AnyStartupPending();
 }
 
 std::uint32_t FrontendRuntime::RecoveryMaxRetries() const noexcept {

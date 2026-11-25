@@ -50,10 +50,44 @@ void TuiController::DetachFromRemoteSession() {
   RequestExit(0);
 }
 
+void TuiController::OnChannelError(const pike::Error& error,
+                                   bool disconnected) {
+  base_.last_error_code = std::string{pike::ErrorCodeName(error.code)};
+  base_.last_error_message = error.message;
+  if (disconnected) {
+    host_.SetKeepAwake(false);
+    interrupt_retries_ = 0;
+    status_message_ = "disconnected from daemon: " + error.message;
+    transcript_.AddNotice(TranscriptNotice{
+        .kind = TranscriptNotice::Kind::kError,
+        .title = "Daemon disconnected",
+        .body = error.message,
+    });
+  } else {
+    status_message_ = ResultMessage(error);
+  }
+  resting_program_status_ = ProgramStatus{
+      .state = ProgramStatusState::kError,
+      .message = OneLine(error.message),
+  };
+  SyncTerminalProgress();
+  UpdateProgramStatus();
+  Render();
+}
+
 void TuiController::SubmitApprovalDecision(
-    pike::session::ApprovalDecision decision) {
-  auto res = channel_.Submit(pike::session::SessionCommand{
-      pike::session::ResolveApproval{.decision = decision}});
+    pike::session::ApprovalDecision decision,
+    std::optional<std::string> explicit_approval_id) {
+  std::string approval_id =
+      explicit_approval_id.has_value()
+          ? std::move(*explicit_approval_id)
+          : (base_.pending_approval ? base_.pending_approval->approval_id
+                                    : std::string{});
+  auto res = channel_.Submit(
+      pike::session::SessionCommand{pike::session::ResolveApproval{
+          .approval_id = std::move(approval_id),
+          .decision = decision,
+      }});
   if (!res.has_value()) {
     status_message_ = ResultMessage(res.error());
   }

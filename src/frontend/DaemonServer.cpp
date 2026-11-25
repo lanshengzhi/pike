@@ -1,12 +1,15 @@
 #include "pike/frontend/DaemonServer.hpp"
 
+#include "SessionMcpController.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/frontend/AcpServer.hpp"
 #include "pike/frontend/ReadModelWireCodec.hpp"
 #include "pike/support/AlwaysFalse.hpp"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -33,6 +36,17 @@ namespace pike::frontend {
 namespace {
 
 namespace fs = std::filesystem;
+
+// Per-client outbound write-buffer backpressure threshold (16 MiB). When a slow
+// native client stops reading and its `write_buf` reaches this high-water mark,
+// `DaemonServer` pauses draining its `ReadModelSubscription` until `EPOLLOUT`
+// flushes buffered bytes; `ReadModelSubscription` bounds queued patches and
+// collapses any overflow into one fresh `ReadModelBase` snapshot.
+constexpr std::size_t kNativeWriteHighWaterBytes =
+    std::size_t{16} * 1024U * 1024U;
+// Hard outbound buffer ceiling for ACP clients (which do not have snapshot
+// overflow compaction).
+constexpr std::size_t kMaxAcpWriteBufferBytes = std::size_t{32} * 1024U * 1024U;
 
 enum class ProbeResult : std::uint8_t {
   kAbsentOrStale = 0,
@@ -66,6 +80,118 @@ ProbeResult ProbeExistingSocket(const std::string& socket_path) {
   return ProbeResult::kAbsentOrStale;
 }
 
+pike::Result<int> AcquireExclusiveLockFile(const std::string& lock_path,
+                                           std::string_view socket_path) {
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    const int fd =
+        ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+      return pike::Fail(pike::ErrorCode::kIoError,
+                        "cannot open daemon lockfile '" + lock_path +
+                            "': " + std::strerror(errno));
+    }
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      const int saved = errno;
+      (void)::close(fd);
+      if (saved == EWOULDBLOCK || saved == EAGAIN) {
+        return pike::Fail(pike::ErrorCode::kAlreadyExists,
+                          "pike daemon is already listening on '" +
+                              std::string{socket_path} + "'");
+      }
+      return pike::Fail(pike::ErrorCode::kIoError,
+                        "failed to lock daemon lockfile '" + lock_path +
+                            "': " + std::strerror(saved));
+    }
+    struct stat st_fd{};
+    struct stat st_path{};
+    if (::fstat(fd, &st_fd) == 0 && ::stat(lock_path.c_str(), &st_path) == 0 &&
+        st_fd.st_dev == st_path.st_dev && st_fd.st_ino == st_path.st_ino) {
+      return fd;
+    }
+    (void)::flock(fd, LOCK_UN);
+    (void)::close(fd);
+  }
+  return pike::Fail(pike::ErrorCode::kIoError,
+                    "contested daemon lockfile '" + lock_path + "'");
+}
+
+bool EventMayMutateActiveTools(const pike::session::ReadModelEvent& ev) {
+  if (std::holds_alternative<pike::session::ReadModelBase>(ev)) {
+    return true;
+  }
+  const auto* patch = std::get_if<pike::session::ReadModelPatch>(&ev);
+  if (patch == nullptr) {
+    return false;
+  }
+  return std::visit(
+      [](const auto& p) -> bool {
+        using T = std::decay_t<decltype(p)>;
+        if constexpr (std::is_same_v<T, pike::session::ResourcesReloaded> ||
+                      std::is_same_v<T, pike::session::McpStateUpdated> ||
+                      std::is_same_v<T, pike::session::SessionReplaced> ||
+                      std::is_same_v<T, pike::session::BranchSwitched>) {
+          return true;
+        } else if constexpr (std::is_same_v<T, pike::session::RecordAppended>) {
+          return std::holds_alternative<
+                     pike::session::RuntimeContextDeltaRecord>(p.record) ||
+                 std::holds_alternative<pike::session::SessionGenesisRecord>(
+                     p.record);
+        } else if constexpr (
+            std::is_same_v<T, pike::session::PromptAdmitted> ||
+            std::is_same_v<T, pike::session::QueuedPromptsChanged> ||
+            std::is_same_v<T, pike::session::AssistantTextDelta> ||
+            std::is_same_v<T, pike::session::AssistantReasoningDelta> ||
+            std::is_same_v<T, pike::session::ToolStarted> ||
+            std::is_same_v<T, pike::session::ToolOutputDelta> ||
+            std::is_same_v<T, pike::session::ToolPhaseChanged> ||
+            std::is_same_v<T, pike::session::ToolCompleted> ||
+            std::is_same_v<T, pike::session::UserBashOutputDelta> ||
+            std::is_same_v<T, pike::session::InterruptRequested> ||
+            std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
+            std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
+            std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
+            std::is_same_v<T, pike::session::CompactionStarted> ||
+            std::is_same_v<T, pike::session::CompactionFinished> ||
+            std::is_same_v<T, pike::session::SessionSettingsChanged> ||
+            std::is_same_v<T, pike::session::RunFinished> ||
+            std::is_same_v<T, pike::session::SessionExported> ||
+            std::is_same_v<T, pike::session::ApprovalRequested> ||
+            std::is_same_v<T, pike::session::ApprovalResolved> ||
+            std::is_same_v<T, pike::session::BackgroundProcessesUpdated> ||
+            std::is_same_v<T, pike::session::SubagentStateChanged> ||
+            std::is_same_v<T, pike::session::WorkspaceRestored> ||
+            std::is_same_v<T, pike::session::SessionClosed>) {
+          return false;
+        } else {
+          static_assert(kAlwaysFalse<T>, "unhandled patch tool check");
+        }
+      },
+      patch->payload);
+}
+
+pike::session::SessionReplaced BuildReplacedFromSnapshot(
+    std::string reason, const pike::session::ReadModelBase& snap) {
+  return pike::session::SessionReplaced{
+      .reason = std::move(reason),
+      .session_id = snap.session_id,
+      .session_timestamp = snap.session_timestamp,
+      .session_locator = snap.session_locator,
+      .session_dir = snap.session_dir,
+      .cwd = snap.cwd,
+      .parent_session = snap.parent_session,
+      .session_name = snap.session_name,
+      .provider = snap.provider,
+      .model = snap.model,
+      .thinking_level = snap.thinking_level,
+      .persisted = snap.persisted,
+      .active_cursor = snap.active_cursor,
+      .lineage = snap.lineage,
+      .records = snap.records,
+      .labels = snap.labels,
+      .forked_editor_text = snap.forked_editor_text,
+  };
+}
+
 }  // namespace
 
 struct DaemonServer::Impl {
@@ -78,6 +204,8 @@ struct DaemonServer::Impl {
   struct ClientConn {
     int fd{-1};
     bool write_armed{false};
+    bool pumping_sub{false};
+    pike::OpId pump_timer_id{0};
     ClientProtocol protocol{ClientProtocol::kUndetermined};
     std::string read_buf{};
     std::string write_buf{};
@@ -90,19 +218,31 @@ struct DaemonServer::Impl {
   std::vector<pike::ai::ModelInfo> available_models;
   Config config;
   std::string socket_path{};
+  std::string lock_path{};
+  int lock_fd{-1};
   int listen_fd{-1};
+  std::unique_ptr<SessionMcpController> owned_mcp_controller{};
   std::unordered_map<int, std::unique_ptr<ClientConn>> clients{};
+  std::vector<pike::AsyncOp> active_refresh_ops{};
   pike::OpId idle_timer_id{0};
   bool stopped{false};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
 
   Impl(pike::session::WorkspaceEngine& eng,
        std::vector<pike::ai::ModelInfo> models, Config cfg,
-       std::string resolved_socket)
+       std::string resolved_socket, std::string resolved_lock,
+       int acquired_lock_fd)
       : engine(eng),
         available_models(std::move(models)),
         config(std::move(cfg)),
-        socket_path(std::move(resolved_socket)) {}
+        socket_path(std::move(resolved_socket)),
+        lock_path(std::move(resolved_lock)),
+        lock_fd(acquired_lock_fd) {
+    if (config.mcp_controller == nullptr) {
+      owned_mcp_controller = std::make_unique<SessionMcpController>(
+          engine, SessionMcpController::Options{.async_startup = true});
+    }
+  }
 
   ~Impl() { Stop(); }
 
@@ -110,6 +250,38 @@ struct DaemonServer::Impl {
   Impl& operator=(const Impl&) = delete;
   Impl(Impl&&) = delete;
   Impl& operator=(Impl&&) = delete;
+
+  SessionMcpController& ActiveMcpController() noexcept {
+    return config.mcp_controller != nullptr ? *config.mcp_controller
+                                            : *owned_mcp_controller;
+  }
+
+  std::vector<std::string> QueryActiveTools(
+      const pike::session::SessionCoordinator* coord) const {
+    if (coord == nullptr) {
+      return {};
+    }
+    const auto& snap = coord->Snapshot();
+    if (auto* pipe = engine.GetSessionPipeline(snap.session_id);
+        pipe != nullptr) {
+      return pipe->ActiveToolNames();
+    }
+    return {};
+  }
+
+  std::size_t CountClientsAttachedTo(
+      const pike::session::SessionCoordinator* coord) const noexcept {
+    if (coord == nullptr) {
+      return 0;
+    }
+    std::size_t count = 0;
+    for (const auto& [_, c] : clients) {
+      if (c->coordinator == coord) {
+        ++count;
+      }
+    }
+    return count;
+  }
 
   void CancelIdleTimer() {
     if (idle_timer_id != 0) {
@@ -160,6 +332,11 @@ struct DaemonServer::Impl {
     *alive = false;
     CancelIdleTimer();
 
+    for (pike::AsyncOp& op : active_refresh_ops) {
+      op.Cancel();
+    }
+    active_refresh_ops.clear();
+
     std::vector<int> fds;
     fds.reserve(clients.size());
     for (const auto& [fd, _] : clients) {
@@ -170,6 +347,10 @@ struct DaemonServer::Impl {
     }
     clients.clear();
 
+    if (owned_mcp_controller != nullptr) {
+      owned_mcp_controller->ShutdownAll();
+    }
+
     if (listen_fd >= 0) {
       (void)engine.Loop().RemoveFd(listen_fd);
       (void)::close(listen_fd);
@@ -177,6 +358,14 @@ struct DaemonServer::Impl {
     }
     if (!socket_path.empty()) {
       (void)::unlink(socket_path.c_str());
+    }
+    if (lock_fd >= 0) {
+      if (!lock_path.empty()) {
+        (void)::unlink(lock_path.c_str());
+      }
+      (void)::flock(lock_fd, LOCK_UN);
+      (void)::close(lock_fd);
+      lock_fd = -1;
     }
   }
 
@@ -219,6 +408,9 @@ struct DaemonServer::Impl {
       return;
     }
     UpdateClientInterest(conn);
+    if (conn.protocol == ClientProtocol::kNativeChannel && !conn.pumping_sub) {
+      PumpNativeSubscription(fd);
+    }
   }
 
   void SendToClient(int fd, std::string_view json_line) {
@@ -226,9 +418,108 @@ struct DaemonServer::Impl {
     if (it == clients.end()) {
       return;
     }
-    it->second->write_buf.append(json_line);
-    it->second->write_buf.push_back('\n');
+    ClientConn& conn = *it->second;
+    if (conn.protocol == ClientProtocol::kAcp &&
+        conn.write_buf.size() + json_line.size() + 1 >
+            kMaxAcpWriteBufferBytes) {
+      CloseClient(fd);
+      return;
+    }
+    conn.write_buf.append(json_line);
+    conn.write_buf.push_back('\n');
     FlushClient(fd);
+  }
+
+  void PumpNativeSubscription(int fd) {
+    const auto it = clients.find(fd);
+    if (it == clients.end()) {
+      return;
+    }
+    ClientConn& conn = *it->second;
+    if (conn.pumping_sub || conn.coordinator == nullptr) {
+      return;
+    }
+    if (conn.write_buf.size() >= kNativeWriteHighWaterBytes) {
+      UpdateClientInterest(conn);
+      return;
+    }
+    if (conn.pump_timer_id != 0) {
+      (void)engine.Loop().CancelTimer(conn.pump_timer_id);
+      conn.pump_timer_id = 0;
+    }
+    conn.pumping_sub = true;
+    std::vector<pike::session::ReadModelEvent> events = conn.sub.Drain();
+    for (pike::session::ReadModelEvent& ev : events) {
+      DaemonServerEvent wire_ev{.event = std::move(ev)};
+      if (EventMayMutateActiveTools(wire_ev.event)) {
+        wire_ev.active_tools = QueryActiveTools(conn.coordinator);
+      }
+      conn.write_buf.append(
+          SerializeDaemonServerFrame(DaemonServerFrame{std::move(wire_ev)}));
+      conn.write_buf.push_back('\n');
+    }
+    if (!events.empty()) {
+      FlushClient(fd);
+    }
+    if (const auto after = clients.find(fd); after != clients.end()) {
+      after->second->pumping_sub = false;
+    }
+  }
+
+  void ScheduleNativePump(int fd) {
+    const auto it = clients.find(fd);
+    if (it == clients.end()) {
+      return;
+    }
+    ClientConn& conn = *it->second;
+    if (conn.pump_timer_id != 0 || conn.coordinator == nullptr ||
+        conn.write_buf.size() >= kNativeWriteHighWaterBytes) {
+      return;
+    }
+    const std::shared_ptr<bool> alive_ref = alive;
+    conn.pump_timer_id = engine.Loop().ScheduleTimer(
+        pike::EventLoop::Now(), [this, alive_ref, fd]() {
+          if (!*alive_ref || stopped) {
+            return;
+          }
+          if (const auto cur = clients.find(fd); cur != clients.end()) {
+            cur->second->pump_timer_id = 0;
+            PumpNativeSubscription(fd);
+          }
+        });
+  }
+
+  void BindNativeClientSubscription(int fd, ClientConn& conn,
+                                    pike::session::SessionCoordinator* coord) {
+    if (conn.pump_timer_id != 0) {
+      (void)engine.Loop().CancelTimer(conn.pump_timer_id);
+      conn.pump_timer_id = 0;
+    }
+    conn.sub.Reset();
+    conn.coordinator = coord;
+    if (coord == nullptr) {
+      return;
+    }
+    const std::shared_ptr<bool> alive_ref = alive;
+    conn.sub = coord->Subscribe(
+        256, [this, alive_ref, fd](const pike::session::ReadModelEvent& ev) {
+          if (!*alive_ref) {
+            return;
+          }
+          const auto* p = std::get_if<pike::session::ReadModelPatch>(&ev);
+          if (p == nullptr) {
+            return;
+          }
+          if (std::holds_alternative<pike::session::RunFinished>(p->payload)) {
+            ArmIdleTimerIfEligible();
+          }
+          // `ReadModelBroker::Notify` invokes `live` before appending `patch`
+          // to `pending_patches`, so coalesce a 0ms reactor drain wakeup.
+          ScheduleNativePump(fd);
+        });
+    // Discard the duplicate initial Base snapshot placed in the subscription
+    // queue at registration time.
+    (void)conn.sub.Drain();
   }
 
   void CloseClient(int fd) {
@@ -236,12 +527,239 @@ struct DaemonServer::Impl {
     if (it == clients.end()) {
       return;
     }
+    if (it->second->pump_timer_id != 0) {
+      (void)engine.Loop().CancelTimer(it->second->pump_timer_id);
+      it->second->pump_timer_id = 0;
+    }
     it->second->sub.Reset();
     it->second->acp.reset();
     (void)engine.Loop().RemoveFd(fd);
     (void)::close(fd);
     clients.erase(it);
     ArmIdleTimerIfEligible();
+  }
+
+  pike::Result<pike::session::SessionCoordinator*> OpenIsolatedSwitchTarget(
+      ClientConn& conn, const pike::session::SessionCommand& command,
+      std::string& out_reason) {
+    const auto& old_snap = conn.coordinator->Snapshot();
+    const std::string cwd = old_snap.cwd;
+    const std::string session_dir = old_snap.session_dir;
+    const std::string old_sid = old_snap.session_id;
+    const std::string old_locator =
+        old_snap.session_locator.empty() ? old_sid : old_snap.session_locator;
+
+    if (const auto* ns = std::get_if<pike::session::NewSession>(&command)) {
+      out_reason = "new";
+      pike::session::SessionOpenSpec spec =
+          pike::session::SessionOpenSpec::New(ns->name, session_dir);
+      spec.session_id = ns->session_id;
+      spec.parent_session_id = ns->parent_session;
+      spec.cwd = cwd;
+      return ActiveMcpController().OpenSession(std::move(spec));
+    }
+
+    if (const auto* rs = std::get_if<pike::session::ResumeSession>(&command)) {
+      out_reason = "resume";
+      if (rs->session_path_or_id.empty()) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "session path or id must not be empty");
+      }
+      pike::session::SessionOpenSpec spec =
+          pike::session::SessionOpenSpec::Open(rs->session_path_or_id,
+                                               session_dir);
+      spec.cwd = cwd;
+      return ActiveMcpController().OpenSession(std::move(spec));
+    }
+
+    const bool is_fork =
+        std::holds_alternative<pike::session::ForkSession>(command);
+    out_reason = is_fork ? "fork" : "clone";
+
+    if (conn.coordinator->HasActiveWork()) {
+      return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                        "cannot execute command while work is active");
+    }
+
+    if (old_snap.records.empty()) {
+      if (const auto* fs_cmd =
+              std::get_if<pike::session::ForkSession>(&command);
+          fs_cmd != nullptr && !fs_cmd->entry_id.empty()) {
+        return pike::Fail(
+            pike::ErrorCode::kNotFound,
+            "entry '" + fs_cmd->entry_id + "' not found for forking");
+      }
+      pike::session::SessionOpenSpec spec = pike::session::SessionOpenSpec::New(
+          is_fork ? std::string{} : old_snap.session_name, session_dir);
+      spec.parent_session_id = old_locator;
+      spec.cwd = cwd;
+      return ActiveMcpController().OpenSession(std::move(spec));
+    }
+
+    // Open an independent coordinator loaded with `old_sid`'s history (setting
+    // `fork_record_id` so WorkspaceEngine creates a distinct ManagedSession
+    // rather than returning the co-attached coordinator), then execute
+    // ForkSession / CloneSession on the isolated coordinator.
+    const std::string anchor_id = !old_snap.active_cursor.empty()
+                                      ? old_snap.active_cursor
+                                      : old_snap.records.front().id;
+    pike::session::SessionOpenSpec carrier_spec =
+        pike::session::SessionOpenSpec::Open(old_sid, session_dir, anchor_id);
+    carrier_spec.cwd = cwd;
+    PIKE_ASSIGN_OR_RETURN(
+        pike::session::SessionCoordinator * isolated,
+        ActiveMcpController().OpenSession(std::move(carrier_spec)));
+    if (old_snap.active_cursor.empty()) {
+      (void)isolated->Submit(pike::session::SessionCommand{
+          pike::session::SwitchBranch{.record_id = {}}});
+    }
+    const pike::Status st = isolated->Submit(command);
+    if (!st.has_value()) {
+      const auto& failed_snap = isolated->Snapshot();
+      (void)engine.CloseSession(failed_snap.session_id);
+      return std::unexpected(st.error());
+    }
+    return isolated;
+  }
+
+  void HandleNativeCommand(int fd, ClientConn& conn,
+                           const DaemonClientCommand& frame) {
+    if (conn.coordinator == nullptr) {
+      SendToClient(fd,
+                   SerializeDaemonServerFrame(DaemonServerFrame{DaemonServerAck{
+                       .req_id = frame.req_id,
+                       .ok = false,
+                       .error_code = "InvalidArgument",
+                       .error_message = "client has not attached to a session",
+                   }}));
+      return;
+    }
+
+    const bool always_rebind =
+        std::holds_alternative<pike::session::NewSession>(frame.command) ||
+        std::holds_alternative<pike::session::ResumeSession>(frame.command);
+    const bool co_attached_rebind =
+        (std::holds_alternative<pike::session::ForkSession>(frame.command) ||
+         std::holds_alternative<pike::session::CloneSession>(frame.command)) &&
+        CountClientsAttachedTo(conn.coordinator) > 1;
+
+    if (always_rebind || co_attached_rebind) {
+      std::string reason;
+      auto target = OpenIsolatedSwitchTarget(conn, frame.command, reason);
+      if (!target.has_value()) {
+        SendToClient(
+            fd, SerializeDaemonServerFrame(DaemonServerFrame{DaemonServerAck{
+                    .req_id = frame.req_id,
+                    .ok = false,
+                    .error_code =
+                        std::string{pike::ErrorCodeName(target.error().code)},
+                    .error_message = target.error().message,
+                }}));
+        return;
+      }
+
+      BindNativeClientSubscription(fd, conn, *target);
+      const auto& new_snap = (*target)->Snapshot();
+      const std::vector<std::string> tools = QueryActiveTools(*target);
+
+      SendToClient(fd,
+                   SerializeDaemonServerFrame(DaemonServerFrame{DaemonServerAck{
+                       .req_id = frame.req_id,
+                       .ok = true,
+                       .active_tools = tools,
+                   }}));
+      SendToClient(
+          fd,
+          SerializeDaemonServerFrame(DaemonServerFrame{DaemonServerEvent{
+              .event =
+                  pike::session::ReadModelEvent{pike::session::ReadModelPatch{
+                      .revision = new_snap.revision,
+                      .payload = BuildReplacedFromSnapshot(std::move(reason),
+                                                           new_snap),
+                  }},
+              .active_tools = tools,
+          }}));
+      SendToClient(
+          fd, SerializeDaemonServerFrame(DaemonServerFrame{DaemonServerEvent{
+                  .event = pike::session::ReadModelEvent{new_snap},
+                  .active_tools = tools,
+              }}));
+      return;
+    }
+
+    const auto st = conn.coordinator->Submit(frame.command);
+    if (!st.has_value()) {
+      SendToClient(
+          fd,
+          SerializeDaemonServerFrame(DaemonServerFrame{DaemonServerAck{
+              .req_id = frame.req_id,
+              .ok = false,
+              .error_code = std::string{pike::ErrorCodeName(st.error().code)},
+              .error_message = st.error().message,
+          }}));
+      return;
+    }
+    SendToClient(fd,
+                 SerializeDaemonServerFrame(DaemonServerFrame{DaemonServerAck{
+                     .req_id = frame.req_id,
+                     .ok = true,
+                     .active_tools = QueryActiveTools(conn.coordinator),
+                 }}));
+  }
+
+  void HandleNativeRefreshModels(int fd,
+                                 const DaemonClientRefreshModels& frame) {
+    if (!config.refresh_models) {
+      std::vector<pike::ai::ModelInfo> next;
+      for (const pike::ai::ModelInfo& m : engine.Adapter().CatalogModels()) {
+        if (m.kind == pike::ai::ModelKind::kChat) {
+          next.push_back(m);
+        }
+      }
+      if (!next.empty()) {
+        available_models = std::move(next);
+      }
+      SendToClient(fd, SerializeDaemonServerFrame(
+                           DaemonServerFrame{DaemonServerModelsRefreshed{
+                               .req_id = frame.req_id,
+                               .ok = true,
+                               .available_models = available_models,
+                           }}));
+      return;
+    }
+
+    const std::shared_ptr<bool> alive_ref = alive;
+    const std::uint64_t req_id = frame.req_id;
+    pike::AsyncOp op = config.refresh_models(
+        [this, alive_ref, fd,
+         req_id](pike::Result<std::vector<pike::ai::ModelInfo>> res) {
+          if (!*alive_ref || stopped) {
+            return;
+          }
+          if (!res.has_value()) {
+            SendToClient(
+                fd,
+                SerializeDaemonServerFrame(
+                    DaemonServerFrame{DaemonServerModelsRefreshed{
+                        .req_id = req_id,
+                        .ok = false,
+                        .error_code =
+                            std::string{pike::ErrorCodeName(res.error().code)},
+                        .error_message = res.error().message,
+                    }}));
+            return;
+          }
+          available_models = std::move(*res);
+          SendToClient(fd, SerializeDaemonServerFrame(
+                               DaemonServerFrame{DaemonServerModelsRefreshed{
+                                   .req_id = req_id,
+                                   .ok = true,
+                                   .available_models = available_models,
+                               }}));
+        });
+    if (op.cancel) {
+      active_refresh_ops.push_back(std::move(op));
+    }
   }
 
   void HandleNativeLine(int fd, ClientConn& conn, std::string_view line) {
@@ -261,7 +779,7 @@ struct DaemonServer::Impl {
           using T = std::decay_t<decltype(frame)>;
           if constexpr (std::is_same_v<T, DaemonClientAttach>) {
             conn.sub.Reset();
-            auto opened = engine.OpenSession(frame.spec);
+            auto opened = ActiveMcpController().OpenSession(frame.spec);
             if (!opened.has_value()) {
               SendToClient(
                   fd, SerializeDaemonServerFrame(
@@ -273,14 +791,9 @@ struct DaemonServer::Impl {
                           }}));
               return;
             }
-            conn.coordinator = *opened;
-            const pike::session::ReadModelBase snap =
-                conn.coordinator->Snapshot();
-            std::vector<std::string> tools;
-            if (auto* pipe = engine.GetSessionPipeline(snap.session_id);
-                pipe != nullptr) {
-              tools = pipe->ActiveToolNames();
-            }
+            pike::session::SessionCoordinator* coord = *opened;
+            const auto& snap = coord->Snapshot();
+            std::vector<std::string> tools = QueryActiveTools(coord);
             SendToClient(fd, SerializeDaemonServerFrame(
                                  DaemonServerFrame{DaemonServerAttached{
                                      .ok = true,
@@ -288,61 +801,11 @@ struct DaemonServer::Impl {
                                      .available_models = available_models,
                                      .active_tools = std::move(tools),
                                  }}));
-            const std::shared_ptr<bool> alive_ref = alive;
-            bool skip_initial_base = true;
-            conn.sub = conn.coordinator->Subscribe(
-                256, [this, alive_ref, fd, skip_initial_base](
-                         const pike::session::ReadModelEvent& ev) mutable {
-                  if (!*alive_ref) {
-                    return;
-                  }
-                  if (skip_initial_base &&
-                      std::holds_alternative<pike::session::ReadModelBase>(
-                          ev)) {
-                    skip_initial_base = false;
-                    return;
-                  }
-                  skip_initial_base = false;
-                  SendToClient(fd, SerializeDaemonServerFrame(DaemonServerFrame{
-                                       DaemonServerEvent{.event = ev}}));
-                  if (const auto* p =
-                          std::get_if<pike::session::ReadModelPatch>(&ev);
-                      p != nullptr &&
-                      std::holds_alternative<pike::session::RunFinished>(
-                          p->payload)) {
-                    ArmIdleTimerIfEligible();
-                  }
-                });
+            BindNativeClientSubscription(fd, conn, coord);
           } else if constexpr (std::is_same_v<T, DaemonClientCommand>) {
-            if (conn.coordinator == nullptr) {
-              SendToClient(
-                  fd,
-                  SerializeDaemonServerFrame(DaemonServerFrame{DaemonServerAck{
-                      .req_id = frame.req_id,
-                      .ok = false,
-                      .error_code = "InvalidArgument",
-                      .error_message = "client has not attached to a session",
-                  }}));
-              return;
-            }
-            const auto st = conn.coordinator->Submit(frame.command);
-            if (!st.has_value()) {
-              SendToClient(
-                  fd,
-                  SerializeDaemonServerFrame(DaemonServerFrame{DaemonServerAck{
-                      .req_id = frame.req_id,
-                      .ok = false,
-                      .error_code =
-                          std::string{pike::ErrorCodeName(st.error().code)},
-                      .error_message = st.error().message,
-                  }}));
-              return;
-            }
-            SendToClient(fd, SerializeDaemonServerFrame(
-                                 DaemonServerFrame{DaemonServerAck{
-                                     .req_id = frame.req_id,
-                                     .ok = true,
-                                 }}));
+            HandleNativeCommand(fd, conn, frame);
+          } else if constexpr (std::is_same_v<T, DaemonClientRefreshModels>) {
+            HandleNativeRefreshModels(fd, frame);
           } else if constexpr (std::is_same_v<T, DaemonClientDetach>) {
             should_close = true;
           } else {
@@ -373,7 +836,8 @@ struct DaemonServer::Impl {
               if (*alive_ref) {
                 SendToClient(fd, out_line);
               }
-            });
+            },
+            &ActiveMcpController());
       }
     }
     if (conn.protocol == ClientProtocol::kAcp) {
@@ -398,7 +862,15 @@ struct DaemonServer::Impl {
             ClientConn& cur = *clients[fd];
             const std::size_t nl = cur.read_buf.find('\n');
             if (nl == std::string::npos) {
+              if (cur.read_buf.size() > kMaxDaemonFrameBytes) {
+                CloseClient(fd);
+                return;
+              }
               break;
+            }
+            if (nl > kMaxDaemonFrameBytes) {
+              CloseClient(fd);
+              return;
             }
             std::string line = cur.read_buf.substr(0, nl);
             if (!line.empty() && line.back() == '\r') {
@@ -494,7 +966,20 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
     (void)::chmod(parent.c_str(), 0700);
   }
 
+  const std::string lock_path = resolved_sock + ".lock";
+  PIKE_ASSIGN_OR_RETURN(int lock_fd,
+                        AcquireExclusiveLockFile(lock_path, resolved_sock));
+  auto release_lock = [&]() {
+    if (lock_fd >= 0) {
+      (void)::unlink(lock_path.c_str());
+      (void)::flock(lock_fd, LOCK_UN);
+      (void)::close(lock_fd);
+      lock_fd = -1;
+    }
+  };
+
   if (ProbeExistingSocket(resolved_sock) == ProbeResult::kLiveDaemon) {
+    release_lock();
     return pike::Fail(
         pike::ErrorCode::kAlreadyExists,
         "pike daemon is already listening on '" + resolved_sock + "'");
@@ -504,9 +989,11 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
   const int fd =
       ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) {
+    const int saved = errno;
+    release_lock();
     return pike::Fail(
         pike::ErrorCode::kIoError,
-        std::string{"failed to create daemon socket: "} + std::strerror(errno));
+        std::string{"failed to create daemon socket: "} + std::strerror(saved));
   }
 
   addr.sun_family = AF_UNIX;
@@ -520,6 +1007,7 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
 
   if (bind_rc != 0) {
     (void)::close(fd);
+    release_lock();
     return pike::Fail(pike::ErrorCode::kIoError,
                       "failed to bind daemon socket '" + resolved_sock +
                           "': " + std::strerror(bind_err));
@@ -530,14 +1018,17 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
     const int saved = errno;
     (void)::close(fd);
     (void)::unlink(resolved_sock.c_str());
+    release_lock();
     return pike::Fail(pike::ErrorCode::kIoError,
                       std::string{"failed to listen on daemon socket: "} +
                           std::strerror(saved));
   }
 
-  auto impl =
-      std::make_unique<Impl>(engine, std::move(available_models),
-                             std::move(config), std::move(resolved_sock));
+  const int owned_lock_fd = lock_fd;
+  lock_fd = -1;
+  auto impl = std::make_unique<Impl>(
+      engine, std::move(available_models), std::move(config),
+      std::move(resolved_sock), lock_path, owned_lock_fd);
   impl->listen_fd = fd;
   Impl* raw = impl.get();
   const std::shared_ptr<bool> alive_ref = impl->alive;
@@ -549,14 +1040,32 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
         }
       });
   if (!reg.has_value()) {
-    impl->listen_fd = -1;
-    (void)::close(fd);
-    (void)::unlink(raw->socket_path.c_str());
+    impl->Stop();
     return std::unexpected(reg.error());
   }
 
   impl->ArmIdleTimerIfEligible();
   return std::unique_ptr<DaemonServer>{new DaemonServer(std::move(impl))};
+}
+
+pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
+    FrontendRuntime& runtime, Config config) {
+  if (config.mcp_controller == nullptr) {
+    config.mcp_controller = &runtime.McpController();
+  }
+  if (!config.refresh_models) {
+    config.refresh_models = [&runtime](auto done) -> pike::AsyncOp {
+      return runtime.RefreshModels([&runtime, done = std::move(done)](
+                                       pike::Result<std::size_t> res) mutable {
+        if (!res.has_value()) {
+          done(std::unexpected(std::move(res.error())));
+          return;
+        }
+        done(runtime.AvailableModels());
+      });
+    };
+  }
+  return Start(runtime.Engine(), runtime.AvailableModels(), std::move(config));
 }
 
 std::string_view DaemonServer::SocketPath() const noexcept {
@@ -588,8 +1097,7 @@ int RunDaemonForeground(FrontendRuntime& runtime, DaemonServer::Config config) {
     finish();
   };
 
-  auto server = DaemonServer::Start(runtime.Engine(), runtime.AvailableModels(),
-                                    std::move(config));
+  auto server = DaemonServer::Start(runtime, std::move(config));
   if (!server.has_value()) {
     const std::string err = pike::FormatError(server.error());
     std::fwrite(err.data(), 1, err.size(), stderr);

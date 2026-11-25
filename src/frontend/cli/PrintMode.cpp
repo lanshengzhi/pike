@@ -282,7 +282,8 @@ void ApplyPrintPatch(const pike::session::ReadModelPatch& patch,
 }
 
 bool ReportPrintRunOutcome(const PrintRunView& current, bool json_mode,
-                           pike::frontend::FrontendRuntime* local_runtime) {
+                           pike::frontend::FrontendRuntime* local_runtime,
+                           const std::optional<pike::Error>& channel_error) {
   if (!current.finished) {
     WriteStderr("Error[Internal]: prompt run finished without RunFinished");
     return false;
@@ -296,6 +297,10 @@ bool ReportPrintRunOutcome(const PrintRunView& current, bool json_mode,
     return false;
   }
   if (current.outcome == pike::session::RunOutcome::kError) {
+    if (channel_error.has_value()) {
+      WriteStderr(pike::FormatError(*channel_error));
+      return false;
+    }
     if (!json_mode) {
       if (local_runtime != nullptr) {
         if (const auto err = local_runtime->Session().LastRunError();
@@ -326,6 +331,7 @@ int RunPrintOverChannel(pike::frontend::SessionChannel& channel,
   }
 
   PrintRunView current;
+  std::optional<pike::Error> channel_error;
   pike::OpId run_done_op{0};
   [[maybe_unused]] auto stream = channel.Subscribe(
       [&current, &run_done_op, &loop = channel.Loop(),
@@ -338,10 +344,25 @@ int RunPrintOverChannel(pike::frontend::SessionChannel& channel,
           ApplyPrintPatch(*patch, current, run_done_op, loop);
         }
       });
+  [[maybe_unused]] auto error_stream = channel.SubscribeErrors(
+      [&current, &channel_error, &run_done_op, &loop = channel.Loop()](
+          const pike::Error& err, bool /*disconnected*/) {
+        if (!current.finished) {
+          channel_error = err;
+          current.outcome = pike::session::RunOutcome::kError;
+          current.error_code = std::string{pike::ErrorCodeName(err.code)};
+          current.outcome_detail = err.message;
+          current.finished = true;
+          if (run_done_op != 0) {
+            loop.Complete(run_done_op);
+          }
+        }
+      });
 
   PrintRunView final_view;
   for (std::size_t i = 0; i < options.prompts.size(); ++i) {
     current = PrintRunView{};
+    channel_error.reset();
     run_done_op = channel.Loop().CreateOp();
     pike::session::SubmitPrompt cmd{.prompt = options.prompts[i]};
     if (i == 0 && !options.initial_images.empty()) {
@@ -364,7 +385,8 @@ int RunPrintOverChannel(pike::frontend::SessionChannel& channel,
       }
     }
     run_done_op = 0;
-    if (!ReportPrintRunOutcome(current, json_mode, local_runtime)) {
+    if (!ReportPrintRunOutcome(current, json_mode, local_runtime,
+                               channel_error)) {
       return 1;
     }
     final_view = current;

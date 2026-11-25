@@ -1,7 +1,10 @@
 #include "pike/frontend/AcpServer.hpp"
 
+#include "SessionMcpController.hpp"
+#include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
+#include "pike/frontend/ReadModelWireCodec.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/PolicyGate.hpp"
 #include "pike/session/ReadModel.hpp"
@@ -19,15 +22,18 @@
 #include <sys/signalfd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -35,6 +41,8 @@
 namespace pike::frontend {
 
 namespace acp_wire {
+
+struct EmptyObjectWire {};
 
 struct AgentInfoWire {
   std::string name{"pike"};
@@ -111,15 +119,27 @@ struct SessionSetModelParamsWire {
   std::optional<std::string> model{};
 };
 
+struct SessionSetModelResultWire {
+  std::string modelId{};
+};
+
 struct SessionSetThinkingParamsWire {
   std::optional<std::string> sessionId{};
   std::optional<std::string> thinkingLevel{};
   std::optional<std::string> level{};
 };
 
+struct SessionSetThinkingResultWire {
+  std::string thinkingLevel{};
+};
+
 struct SessionUndoParamsWire {
   std::optional<std::string> sessionId{};
   std::optional<bool> restoreWorkspace{};
+};
+
+struct SessionUndoResultWire {
+  std::string activeCursor{};
 };
 
 struct ResolvePermissionParamsWire {
@@ -133,9 +153,20 @@ struct TextContentWire {
   std::string text{};
 };
 
+struct ImageContentWire {
+  std::string type{"image"};
+  std::string data{};
+  std::string mimeType{};
+};
+
 struct ChunkUpdateWire {
   std::string sessionUpdate{};
   TextContentWire content{};
+};
+
+struct ImageChunkUpdateWire {
+  std::string sessionUpdate{"user_message_chunk"};
+  ImageContentWire content{};
 };
 
 struct ToolCallUpdateWire {
@@ -234,6 +265,10 @@ constexpr int kJsonRpcMethodNotFound = -32601;
 constexpr int kJsonRpcInvalidParams = -32602;
 constexpr int kJsonRpcInternalError = -32603;
 
+std::string EmptyResultJson() {
+  return glz::write_json(EmptyObjectWire{}).value_or("{}");
+}
+
 std::string MapAcpStopReason(pike::session::RunOutcome outcome,
                              pike::ai::FinishReason finish_reason) {
   switch (outcome) {
@@ -285,32 +320,54 @@ struct AcpServer::Impl {
     std::string session_id{};
     pike::session::SessionCoordinator* coordinator{nullptr};
     pike::session::ReadModelSubscription sub{};
-    std::optional<std::string> pending_prompt_rpc_id{};
+    std::deque<std::string> pending_prompt_rpc_ids{};
   };
 
   pike::session::WorkspaceEngine& engine;
   std::vector<pike::ai::ModelInfo> available_models{};
   OutputCallback output{};
+  SessionMcpController* shared_mcp_controller{nullptr};
+  std::unique_ptr<SessionMcpController> owned_mcp_controller{};
   std::unordered_map<std::string, std::unique_ptr<AttachedSession>> attached{};
   std::unordered_map<std::string, PendingPermissionReq> pending_permissions{};
   std::uint64_t next_server_req_seq{1};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
 
   Impl(pike::session::WorkspaceEngine& eng,
-       std::vector<pike::ai::ModelInfo> models, OutputCallback out_cb)
+       std::vector<pike::ai::ModelInfo> models, OutputCallback out_cb,
+       SessionMcpController* mcp_ctrl)
       : engine(eng),
         available_models(std::move(models)),
-        output(std::move(out_cb)) {}
+        output(std::move(out_cb)),
+        shared_mcp_controller(mcp_ctrl) {
+    if (shared_mcp_controller == nullptr) {
+      owned_mcp_controller = std::make_unique<SessionMcpController>(
+          engine, SessionMcpController::Options{.async_startup = true});
+    }
+  }
 
   ~Impl() {
     *alive = false;
+    for (auto& [_, sess] : attached) {
+      sess->sub.Reset();
+      DrainPendingPromptsAsCancelled(*sess);
+    }
     attached.clear();
+    pending_permissions.clear();
+    if (owned_mcp_controller != nullptr) {
+      owned_mcp_controller->ShutdownAll();
+    }
   }
 
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
   Impl(Impl&&) = delete;
   Impl& operator=(Impl&&) = delete;
+
+  SessionMcpController& ActiveMcpController() noexcept {
+    return shared_mcp_controller != nullptr ? *shared_mcp_controller
+                                            : *owned_mcp_controller;
+  }
 
   void EmitLine(const std::string& json) {
     if (output) {
@@ -346,6 +403,33 @@ struct AcpServer::Impl {
     EmitLine(glz::write_json(notif).value_or("{}"));
   }
 
+  void ErasePendingPermissions(std::string_view session_id,
+                               std::string_view approval_id = {}) {
+    for (auto it = pending_permissions.begin();
+         it != pending_permissions.end();) {
+      if (it->second.session_id == session_id &&
+          (approval_id.empty() || it->second.approval_id == approval_id)) {
+        it = pending_permissions.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  void DrainPendingPromptsAsCancelled(AttachedSession& sess) {
+    if (sess.pending_prompt_rpc_ids.empty()) {
+      return;
+    }
+    const std::string cancelled_json =
+        glz::write_json(SessionPromptResultWire{.stopReason = "cancelled"})
+            .value_or("{}");
+    while (!sess.pending_prompt_rpc_ids.empty()) {
+      const std::string rpc_id = std::move(sess.pending_prompt_rpc_ids.front());
+      sess.pending_prompt_rpc_ids.pop_front();
+      SendResult(rpc_id, cancelled_json);
+    }
+  }
+
   AcpModelsStateWire BuildModelsState(
       const pike::session::ReadModelBase& snap) const {
     AcpModelsStateWire state;
@@ -362,54 +446,198 @@ struct AcpServer::Impl {
     return state;
   }
 
+  void ReplayUserContentBlock(std::string_view session_id,
+                              const pike::ai::ContentBlock& blk) {
+    std::visit(
+        [this, session_id](const auto& item) {
+          using T = std::decay_t<decltype(item)>;
+          if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+            if (!item.text.empty()) {
+              SendSessionUpdate(
+                  session_id,
+                  glz::write_json(
+                      ChunkUpdateWire{.sessionUpdate = "user_message_chunk",
+                                      .content = {.text = item.text}})
+                      .value_or("{}"));
+            }
+          } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
+            SendSessionUpdate(
+                session_id,
+                glz::write_json(ImageChunkUpdateWire{
+                                    .content = {.data = item.data,
+                                                .mimeType = item.mime_type}})
+                    .value_or("{}"));
+          } else {
+            static_assert(kAlwaysFalse<T>, "unhandled user content block");
+          }
+        },
+        blk);
+  }
+
+  void ReplayAssistantBlock(
+      std::string_view session_id, std::string_view stop_reason,
+      const pike::ai::AssistantBlock& blk,
+      const std::unordered_map<std::string, bool>& tool_outcomes,
+      std::unordered_set<std::string>& emitted_tool_ids) {
+    std::visit(
+        [this, session_id, stop_reason, &tool_outcomes,
+         &emitted_tool_ids](const auto& item) {
+          using T = std::decay_t<decltype(item)>;
+          if constexpr (std::is_same_v<T, pike::ai::ThinkingBlock>) {
+            if (!item.thinking.empty()) {
+              SendSessionUpdate(
+                  session_id,
+                  glz::write_json(
+                      ChunkUpdateWire{.sessionUpdate = "agent_thought_chunk",
+                                      .content = {.text = item.thinking}})
+                      .value_or("{}"));
+            }
+          } else if constexpr (std::is_same_v<T, pike::ai::TextBlock>) {
+            if (!item.text.empty()) {
+              SendSessionUpdate(
+                  session_id,
+                  glz::write_json(
+                      ChunkUpdateWire{.sessionUpdate = "agent_message_chunk",
+                                      .content = {.text = item.text}})
+                      .value_or("{}"));
+            }
+          } else if constexpr (std::is_same_v<T, pike::ai::ToolUseBlock>) {
+            emitted_tool_ids.insert(item.id);
+            std::string status = "in_progress";
+            if (const auto it = tool_outcomes.find(item.id);
+                it != tool_outcomes.end()) {
+              status = it->second ? "completed" : "failed";
+            } else if (stop_reason == "aborted" || stop_reason == "error") {
+              status = "failed";
+            }
+            SendSessionUpdate(
+                session_id,
+                glz::write_json(ToolCallUpdateWire{.sessionUpdate = "tool_call",
+                                                   .toolCallId = item.id,
+                                                   .title = item.name,
+                                                   .rawInput = item.input_json,
+                                                   .status = std::move(status)})
+                    .value_or("{}"));
+          } else {
+            static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+          }
+        },
+        blk);
+  }
+
+  static std::string ResolveInitialReplayToolStatus(
+      const std::unordered_map<std::string, bool>& tool_outcomes,
+      const std::string& tc_id, std::string_view stop_reason) {
+    if (const auto it = tool_outcomes.find(tc_id); it != tool_outcomes.end()) {
+      return it->second ? "completed" : "failed";
+    }
+    if (stop_reason == "aborted" || stop_reason == "error") {
+      return "failed";
+    }
+    return "in_progress";
+  }
+
+  void ReplayUserPromptRecord(std::string_view session_id,
+                              const pike::session::UserPromptRecord& rec) {
+    if (!rec.content_blocks.empty()) {
+      const bool saw_text_block =
+          std::any_of(rec.content_blocks.begin(), rec.content_blocks.end(),
+                      [](const pike::ai::ContentBlock& blk) {
+                        return std::holds_alternative<pike::ai::TextBlock>(blk);
+                      });
+      if (!saw_text_block && !rec.text.empty()) {
+        SendSessionUpdate(
+            session_id,
+            glz::write_json(
+                ChunkUpdateWire{.sessionUpdate = "user_message_chunk",
+                                .content = {.text = rec.text}})
+                .value_or("{}"));
+      }
+      for (const pike::ai::ContentBlock& blk : rec.content_blocks) {
+        ReplayUserContentBlock(session_id, blk);
+      }
+      return;
+    }
+    if (!rec.text.empty()) {
+      SendSessionUpdate(
+          session_id,
+          glz::write_json(ChunkUpdateWire{.sessionUpdate = "user_message_chunk",
+                                          .content = {.text = rec.text}})
+              .value_or("{}"));
+    }
+  }
+
+  void ReplayAssistantTurnRecord(
+      std::string_view session_id,
+      const pike::session::AssistantTurnRecord& rec,
+      const std::unordered_map<std::string, bool>& tool_outcomes) {
+    std::unordered_set<std::string> emitted_tool_ids;
+    if (!rec.blocks.empty()) {
+      for (const pike::ai::AssistantBlock& blk : rec.blocks) {
+        ReplayAssistantBlock(session_id, rec.stop_reason, blk, tool_outcomes,
+                             emitted_tool_ids);
+      }
+    } else {
+      if (!rec.reasoning.empty()) {
+        SendSessionUpdate(
+            session_id,
+            glz::write_json(
+                ChunkUpdateWire{.sessionUpdate = "agent_thought_chunk",
+                                .content = {.text = rec.reasoning}})
+                .value_or("{}"));
+      }
+      if (!rec.text.empty()) {
+        SendSessionUpdate(
+            session_id,
+            glz::write_json(
+                ChunkUpdateWire{.sessionUpdate = "agent_message_chunk",
+                                .content = {.text = rec.text}})
+                .value_or("{}"));
+      }
+    }
+    for (const pike::session::ToolCallRecord& tc : rec.tool_calls) {
+      if (emitted_tool_ids.contains(tc.id)) {
+        continue;
+      }
+      SendSessionUpdate(
+          session_id,
+          glz::write_json(
+              ToolCallUpdateWire{.sessionUpdate = "tool_call",
+                                 .toolCallId = tc.id,
+                                 .title = tc.name,
+                                 .rawInput = tc.arguments,
+                                 .status = ResolveInitialReplayToolStatus(
+                                     tool_outcomes, tc.id, rec.stop_reason)})
+              .value_or("{}"));
+    }
+  }
+
   void ReplayHistoryUpdates(std::string_view session_id,
                             const pike::session::ReadModelBase& snap) {
     using namespace pike::session;
-    for (const pike::session::ReadRecord* entry :
-         pike::session::ActiveLineageRecords(snap)) {
+    const std::vector<const ReadRecord*> lineage = ActiveLineageRecords(snap);
+
+    std::unordered_map<std::string, bool> tool_outcomes;
+    for (const ReadRecord* entry : lineage) {
+      if (entry == nullptr) {
+        continue;
+      }
+      if (const auto* exec = std::get_if<ToolExecutionRecord>(&entry->record)) {
+        tool_outcomes.insert_or_assign(exec->tool_call_id, exec->success);
+      }
+    }
+
+    for (const ReadRecord* entry : lineage) {
       if (entry == nullptr) {
         continue;
       }
       std::visit(
-          [this, session_id](const auto& rec) {
+          [this, session_id, &tool_outcomes](const auto& rec) {
             using T = std::decay_t<decltype(rec)>;
             if constexpr (std::is_same_v<T, UserPromptRecord>) {
-              if (!rec.text.empty()) {
-                SendSessionUpdate(
-                    session_id,
-                    glz::write_json(
-                        ChunkUpdateWire{.sessionUpdate = "user_message_chunk",
-                                        .content = {.text = rec.text}})
-                        .value_or("{}"));
-              }
+              ReplayUserPromptRecord(session_id, rec);
             } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
-              if (!rec.reasoning.empty()) {
-                SendSessionUpdate(
-                    session_id,
-                    glz::write_json(
-                        ChunkUpdateWire{.sessionUpdate = "agent_thought_chunk",
-                                        .content = {.text = rec.reasoning}})
-                        .value_or("{}"));
-              }
-              if (!rec.text.empty()) {
-                SendSessionUpdate(
-                    session_id,
-                    glz::write_json(
-                        ChunkUpdateWire{.sessionUpdate = "agent_message_chunk",
-                                        .content = {.text = rec.text}})
-                        .value_or("{}"));
-              }
-              for (const ToolCallRecord& tc : rec.tool_calls) {
-                SendSessionUpdate(
-                    session_id,
-                    glz::write_json(
-                        ToolCallUpdateWire{.sessionUpdate = "tool_call",
-                                           .toolCallId = tc.id,
-                                           .title = tc.name,
-                                           .rawInput = tc.arguments,
-                                           .status = "completed"})
-                        .value_or("{}"));
-              }
+              ReplayAssistantTurnRecord(session_id, rec, tool_outcomes);
             } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
               SendSessionUpdate(
                   session_id,
@@ -449,6 +677,70 @@ struct AcpServer::Impl {
             }
           },
           entry->record);
+    }
+  }
+
+  void HandleRunFinished(AttachedSession& sess,
+                         const pike::session::RunFinished& p) {
+    ErasePendingPermissions(sess.session_id);
+    if (sess.pending_prompt_rpc_ids.empty()) {
+      return;
+    }
+
+    if (p.outcome == pike::session::RunOutcome::kAborted) {
+      if (sess.coordinator != nullptr) {
+        const auto& snap = sess.coordinator->Snapshot();
+        if (!snap.queued_prompts.empty()) {
+          (void)sess.coordinator->Submit(pike::session::SessionCommand{
+              pike::session::ClearQueuedPrompts{}});
+        }
+      }
+      DrainPendingPromptsAsCancelled(sess);
+      return;
+    }
+
+    std::vector<pike::session::QueuedPrompt> unabsorbed;
+    if (sess.coordinator != nullptr) {
+      const auto& snap = sess.coordinator->Snapshot();
+      unabsorbed = snap.queued_prompts;
+    }
+    const std::size_t remaining_queued = unabsorbed.size();
+    const std::size_t completed_count =
+        sess.pending_prompt_rpc_ids.size() > remaining_queued
+            ? (sess.pending_prompt_rpc_ids.size() - remaining_queued)
+            : std::size_t{1};
+
+    SessionPromptResultWire res{
+        .stopReason = MapAcpStopReason(p.outcome, p.finish_reason),
+    };
+    if (p.outcome == pike::session::RunOutcome::kError &&
+        !p.error_message.empty()) {
+      res.errorMessage = p.error_message;
+    }
+    const std::string res_json = glz::write_json(res).value_or("{}");
+
+    const std::size_t to_pop =
+        std::min(completed_count, sess.pending_prompt_rpc_ids.size());
+    for (std::size_t i = 0; i < to_pop; ++i) {
+      const std::string rpc_id = std::move(sess.pending_prompt_rpc_ids.front());
+      sess.pending_prompt_rpc_ids.pop_front();
+      SendResult(rpc_id, res_json);
+    }
+
+    // If an active run errored before draining subsequent queued prompts,
+    // immediately kick off the next queued prompt so its RPC ID resolves.
+    if (!unabsorbed.empty() && !sess.pending_prompt_rpc_ids.empty() &&
+        sess.coordinator != nullptr) {
+      (void)sess.coordinator->Submit(
+          pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
+      for (const pike::session::QueuedPrompt& qp : unabsorbed) {
+        (void)sess.coordinator->Submit(
+            pike::session::SessionCommand{pike::session::SubmitPrompt{
+                .prompt = qp.text,
+                .images = qp.images,
+                .delivery = qp.delivery,
+            }});
+      }
     }
   }
 
@@ -524,9 +816,8 @@ struct AcpServer::Impl {
                                       std::string>{p.subagent.result_summary}})
                     .value_or("{}"));
           } else if constexpr (std::is_same_v<T, ApprovalRequested>) {
-            const std::string req_id =
-                "\"perm-" + std::to_string(next_server_req_seq++) + "\"";
-            const std::string bare_id = req_id.substr(1, req_id.size() - 2);
+            const std::string bare_id =
+                "perm-" + std::to_string(next_server_req_seq++);
             pending_permissions.insert_or_assign(
                 bare_id, PendingPermissionReq{
                              .session_id = sid,
@@ -562,18 +853,15 @@ struct AcpServer::Impl {
             };
             srv_req.params.str = glz::write_json(perm_params).value_or("{}");
             EmitLine(glz::write_json(srv_req).value_or("{}"));
+          } else if constexpr (std::is_same_v<T, ApprovalResolved>) {
+            ErasePendingPermissions(sid, p.approval_id);
           } else if constexpr (std::is_same_v<T, RunFinished>) {
-            if (sess.pending_prompt_rpc_id.has_value()) {
-              const std::string rpc_id = std::move(*sess.pending_prompt_rpc_id);
-              sess.pending_prompt_rpc_id.reset();
-              SessionPromptResultWire res{
-                  .stopReason = MapAcpStopReason(p.outcome, p.finish_reason),
-              };
-              if (p.outcome == RunOutcome::kError && !p.error_message.empty()) {
-                res.errorMessage = p.error_message;
-              }
-              SendResult(rpc_id, glz::write_json(res).value_or("{}"));
-            }
+            HandleRunFinished(sess, p);
+          } else if constexpr (std::is_same_v<T, SessionReplaced>) {
+            ErasePendingPermissions(sid);
+          } else if constexpr (std::is_same_v<T, SessionClosed>) {
+            ErasePendingPermissions(sid);
+            DrainPendingPromptsAsCancelled(sess);
           } else if constexpr (std::is_same_v<T, PromptAdmitted> ||
                                std::is_same_v<T, QueuedPromptsChanged> ||
                                std::is_same_v<T, RecordAppended> ||
@@ -587,14 +875,11 @@ struct AcpServer::Impl {
                                std::is_same_v<T, CompactionStarted> ||
                                std::is_same_v<T, CompactionFinished> ||
                                std::is_same_v<T, SessionSettingsChanged> ||
-                               std::is_same_v<T, SessionReplaced> ||
                                std::is_same_v<T, SessionExported> ||
                                std::is_same_v<T, ResourcesReloaded> ||
                                std::is_same_v<T, McpStateUpdated> ||
-                               std::is_same_v<T, ApprovalResolved> ||
                                std::is_same_v<T, BackgroundProcessesUpdated> ||
-                               std::is_same_v<T, WorkspaceRestored> ||
-                               std::is_same_v<T, SessionClosed>) {
+                               std::is_same_v<T, WorkspaceRestored>) {
             (void)p;
           } else {
             static_assert(kAlwaysFalse<T>, "unhandled ACP patch");
@@ -624,6 +909,7 @@ struct AcpServer::Impl {
             HandleSessionPatch(*raw, *patch);
           }
         });
+    (void)entry->sub.Drain();
     attached.emplace(session_id, std::move(entry));
     return raw;
   }
@@ -646,9 +932,9 @@ struct AcpServer::Impl {
     if (env.id.str.empty()) {
       return;
     }
-    std::string req_id = env.id.str;
-    if (req_id.size() >= 2 && req_id.front() == '"' && req_id.back() == '"') {
-      req_id = req_id.substr(1, req_id.size() - 2);
+    std::string req_id;
+    if (glz::read_json(req_id, env.id.str)) {
+      req_id = env.id.str;
     }
     const auto it = pending_permissions.find(req_id);
     if (it == pending_permissions.end()) {
@@ -691,22 +977,35 @@ struct AcpServer::Impl {
       SendError(id, kJsonRpcInvalidParams, "invalid session/new params");
       return;
     }
+    auto parsed_mcp = ParseAcpMcpServers(params.mcpServers.str);
+    if (!parsed_mcp.has_value()) {
+      SendError(id, kJsonRpcInvalidParams, parsed_mcp.error().message);
+      return;
+    }
+
     pike::session::SessionOpenSpec spec = pike::session::SessionOpenSpec::New();
     const std::string cwd = params.cwd.value_or("");
     if (!cwd.empty()) {
       spec.cwd = cwd;
     }
-    auto opened = engine.OpenSession(std::move(spec));
+    // When explicit `mcpServers` are provided on `session/new`, start them
+    // synchronously so they are immediately registered before a subsequent
+    // `session/prompt`; otherwise use the controller's default startup mode.
+    const std::optional<bool> async_override =
+        parsed_mcp->empty() ? std::nullopt : std::optional<bool>{false};
+    auto opened = ActiveMcpController().OpenSession(
+        std::move(spec), std::move(*parsed_mcp), async_override);
     if (!opened.has_value()) {
       SendError(id, kJsonRpcInternalError, opened.error().message);
       return;
     }
-    const pike::session::ReadModelBase snap = (*opened)->Snapshot();
-    (void)EnsureAttached(snap.session_id, *opened);
+    const auto& snap = (*opened)->Snapshot();
+    const std::string sid = snap.session_id;
     SessionOpenResultWire res{
-        .sessionId = snap.session_id,
+        .sessionId = sid,
         .models = BuildModelsState(snap),
     };
+    (void)EnsureAttached(sid, *opened);
     SendResult(id, glz::write_json(res).value_or("{}"));
   }
 
@@ -729,18 +1028,19 @@ struct AcpServer::Impl {
     if (!cwd.empty()) {
       spec.cwd = cwd;
     }
-    auto opened = engine.OpenSession(std::move(spec));
+    auto opened = ActiveMcpController().OpenSession(std::move(spec));
     if (!opened.has_value()) {
       SendError(id, kJsonRpcInvalidParams, opened.error().message);
       return;
     }
-    const pike::session::ReadModelBase snap = (*opened)->Snapshot();
-    (void)EnsureAttached(snap.session_id, *opened);
+    const auto& snap = (*opened)->Snapshot();
+    const std::string resolved_sid = snap.session_id;
+    (void)EnsureAttached(resolved_sid, *opened);
     if (params.replayHistory.value_or(true)) {
-      ReplayHistoryUpdates(snap.session_id, snap);
+      ReplayHistoryUpdates(resolved_sid, snap);
     }
     SessionOpenResultWire res{
-        .sessionId = snap.session_id,
+        .sessionId = resolved_sid,
         .models = BuildModelsState(snap),
     };
     SendResult(id, glz::write_json(res).value_or("{}"));
@@ -806,7 +1106,7 @@ struct AcpServer::Impl {
       return;
     }
     if (!id.empty()) {
-      sess->pending_prompt_rpc_id = std::string{id};
+      sess->pending_prompt_rpc_ids.emplace_back(id);
     }
     const auto st = sess->coordinator->Submit(
         pike::session::SessionCommand{pike::session::SubmitPrompt{
@@ -814,7 +1114,10 @@ struct AcpServer::Impl {
             .images = std::move(images),
         }});
     if (!st.has_value()) {
-      sess->pending_prompt_rpc_id.reset();
+      if (!id.empty() && !sess->pending_prompt_rpc_ids.empty() &&
+          sess->pending_prompt_rpc_ids.back() == id) {
+        sess->pending_prompt_rpc_ids.pop_back();
+      }
       SendError(id, kJsonRpcInvalidParams, st.error().message);
     }
   }
@@ -843,10 +1146,16 @@ struct AcpServer::Impl {
       }
       return;
     }
+    ErasePendingPermissions(sid);
+    (void)sess->coordinator->Submit(
+        pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
     (void)sess->coordinator->Submit(
         pike::session::SessionCommand{pike::session::InterruptRun{}});
+    if (!sess->coordinator->HasActiveWork()) {
+      DrainPendingPromptsAsCancelled(*sess);
+    }
     if (!id.empty()) {
-      SendResult(id, "{}");
+      SendResult(id, EmptyResultJson());
     }
   }
 
@@ -879,8 +1188,10 @@ struct AcpServer::Impl {
       SendError(id, kJsonRpcInvalidParams, st.error().message);
       return;
     }
+    const auto& snap = sess->coordinator->Snapshot();
     SendResult(id,
-               "{\"modelId\":\"" + sess->coordinator->Snapshot().model + "\"}");
+               glz::write_json(SessionSetModelResultWire{.modelId = snap.model})
+                   .value_or("{}"));
   }
 
   void HandleSessionSetThinking(std::string_view id,
@@ -916,8 +1227,10 @@ struct AcpServer::Impl {
       SendError(id, kJsonRpcInvalidParams, st.error().message);
       return;
     }
-    SendResult(id, "{\"thinkingLevel\":\"" +
-                       sess->coordinator->Snapshot().thinking_level + "\"}");
+    const auto& snap = sess->coordinator->Snapshot();
+    SendResult(id, glz::write_json(SessionSetThinkingResultWire{
+                                       .thinkingLevel = snap.thinking_level})
+                       .value_or("{}"));
   }
 
   void HandleSessionUndo(std::string_view id, std::string_view params_json) {
@@ -943,8 +1256,10 @@ struct AcpServer::Impl {
       SendError(id, kJsonRpcInvalidParams, st.error().message);
       return;
     }
-    SendResult(id, "{\"activeCursor\":\"" +
-                       sess->coordinator->Snapshot().active_cursor + "\"}");
+    const auto& snap = sess->coordinator->Snapshot();
+    SendResult(id, glz::write_json(SessionUndoResultWire{
+                                       .activeCursor = snap.active_cursor})
+                       .value_or("{}"));
   }
 
   void HandleResolvePermission(std::string_view id,
@@ -966,9 +1281,10 @@ struct AcpServer::Impl {
       SendError(id, kJsonRpcInvalidParams, "unknown session '" + sid + "'");
       return;
     }
+    const std::string approval_id = params.approvalId.value_or("");
     const auto st = sess->coordinator->Submit(
         pike::session::SessionCommand{pike::session::ResolveApproval{
-            .approval_id = params.approvalId.value_or(""),
+            .approval_id = approval_id,
             .decision =
                 MapPermissionOption(params.optionId.value_or("reject_once")),
         }});
@@ -976,8 +1292,9 @@ struct AcpServer::Impl {
       SendError(id, kJsonRpcInvalidParams, st.error().message);
       return;
     }
+    ErasePendingPermissions(sid, approval_id);
     if (!id.empty()) {
-      SendResult(id, "{}");
+      SendResult(id, EmptyResultJson());
     }
   }
 
@@ -992,7 +1309,7 @@ struct AcpServer::Impl {
     }
     if (method == "initialized" || method == "notifications/initialized") {
       if (!id.empty()) {
-        SendResult(id, "{}");
+        SendResult(id, EmptyResultJson());
       }
       return;
     }
@@ -1037,9 +1354,10 @@ struct AcpServer::Impl {
 
 AcpServer::AcpServer(pike::session::WorkspaceEngine& engine,
                      std::vector<pike::ai::ModelInfo> available_models,
-                     OutputCallback output)
+                     OutputCallback output,
+                     SessionMcpController* mcp_controller)
     : impl_(std::make_unique<Impl>(engine, std::move(available_models),
-                                   std::move(output))) {}
+                                   std::move(output), mcp_controller)) {}
 
 AcpServer::~AcpServer() = default;
 
@@ -1066,9 +1384,14 @@ void AcpServer::HandleLine(std::string_view line) {
   impl_->HandleMethod(env.id.str, method, env.params.str);
 }
 
+std::size_t AcpServer::PendingPermissionCount() const noexcept {
+  return impl_->pending_permissions.size();
+}
+
 namespace {
 
-// Returns false when stdin reached EOF or fatal read error.
+// Returns false when stdin reached EOF, fatal read error, or exceeded
+// `kMaxDaemonFrameBytes`.
 bool DrainAcpStdinFd(int fd, std::string& in_buf, AcpServer& server) {
   char buf[16384];
   while (true) {
@@ -1077,6 +1400,10 @@ bool DrainAcpStdinFd(int fd, std::string& in_buf, AcpServer& server) {
       in_buf.append(buf, static_cast<std::size_t>(n));
       std::size_t nl = 0;
       while ((nl = in_buf.find('\n')) != std::string::npos) {
+        if (nl > kMaxDaemonFrameBytes) {
+          in_buf.clear();
+          return false;
+        }
         std::string line = in_buf.substr(0, nl);
         if (!line.empty() && line.back() == '\r') {
           line.pop_back();
@@ -1084,11 +1411,17 @@ bool DrainAcpStdinFd(int fd, std::string& in_buf, AcpServer& server) {
         in_buf.erase(0, nl + 1);
         server.HandleLine(line);
       }
+      if (in_buf.size() > kMaxDaemonFrameBytes) {
+        in_buf.clear();
+        return false;
+      }
       continue;
     }
     if (n == 0) {
       if (!in_buf.empty()) {
-        server.HandleLine(in_buf);
+        if (in_buf.size() <= kMaxDaemonFrameBytes) {
+          server.HandleLine(in_buf);
+        }
         in_buf.clear();
       }
       return false;
@@ -1127,6 +1460,7 @@ void FlushNonBlockingStdout(std::string& out_buf, pike::EventLoop& loop,
 int RunAcpStdio(FrontendRuntime& runtime) {
   pike::EventLoop& loop = runtime.Loop();
   const int orig_in_flags = ::fcntl(STDIN_FILENO, F_GETFL, 0);
+  const int orig_out_flags = ::fcntl(STDOUT_FILENO, F_GETFL, 0);
   if (orig_in_flags >= 0) {
     (void)::fcntl(STDIN_FILENO, F_SETFL, orig_in_flags | O_NONBLOCK);
   }
@@ -1140,10 +1474,9 @@ int RunAcpStdio(FrontendRuntime& runtime) {
                      out_buf.push_back('\n');
                      FlushNonBlockingStdout(out_buf, loop, out_registered);
                      if (!out_buf.empty() && !out_registered) {
-                       const int out_fl = ::fcntl(STDOUT_FILENO, F_GETFL, 0);
-                       if (out_fl >= 0) {
+                       if (orig_out_flags >= 0) {
                          (void)::fcntl(STDOUT_FILENO, F_SETFL,
-                                       out_fl | O_NONBLOCK);
+                                       orig_out_flags | O_NONBLOCK);
                        }
                        if (loop.RegisterFd(STDOUT_FILENO, EPOLLOUT,
                                            [&](std::uint32_t) {
@@ -1154,7 +1487,8 @@ int RunAcpStdio(FrontendRuntime& runtime) {
                          out_registered = true;
                        }
                      }
-                   }};
+                   },
+                   &runtime.McpController()};
 
   const pike::OpId done_op = loop.CreateOp();
   bool finished = false;
@@ -1197,10 +1531,27 @@ int RunAcpStdio(FrontendRuntime& runtime) {
                         pike::EventLoop::Now() + std::chrono::hours{24 * 365});
   }
 
-  FlushNonBlockingStdout(out_buf, loop, out_registered);
   (void)loop.RemoveFd(STDIN_FILENO);
   if (out_registered) {
     (void)loop.RemoveFd(STDOUT_FILENO);
+    out_registered = false;
+  }
+  if (orig_in_flags >= 0) {
+    (void)::fcntl(STDIN_FILENO, F_SETFL, orig_in_flags);
+  }
+  if (orig_out_flags >= 0) {
+    (void)::fcntl(STDOUT_FILENO, F_SETFL, orig_out_flags);
+  }
+  while (!out_buf.empty()) {
+    const ssize_t n = ::write(STDOUT_FILENO, out_buf.data(), out_buf.size());
+    if (n > 0) {
+      out_buf.erase(0, static_cast<std::size_t>(n));
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    break;
   }
   if (sig_fd >= 0) {
     (void)loop.RemoveFd(sig_fd);
@@ -1208,9 +1559,6 @@ int RunAcpStdio(FrontendRuntime& runtime) {
   }
   if (mask_set) {
     (void)::sigprocmask(SIG_SETMASK, &prev_mask, nullptr);
-  }
-  if (orig_in_flags >= 0) {
-    (void)::fcntl(STDIN_FILENO, F_SETFL, orig_in_flags);
   }
   return 0;
 }

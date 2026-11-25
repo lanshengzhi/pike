@@ -62,6 +62,8 @@ class SessionChannel {
  public:
   using EventCallback =
       std::function<void(const pike::session::ReadModelEvent&)>;
+  using ErrorCallback =
+      std::function<void(const pike::Error& error, bool disconnected)>;
   using ModelCycleResult = FrontendRuntime::ModelCycleResult;
   using ModelRefreshCallback = FrontendRuntime::ModelRefreshCallback;
 
@@ -76,6 +78,11 @@ class SessionChannel {
       const pike::session::SessionCommand& command) = 0;
   [[nodiscard]] virtual ChannelSubscription Subscribe(
       EventCallback callback) = 0;
+  [[nodiscard]] virtual ChannelSubscription SubscribeErrors(
+      ErrorCallback callback) {
+    (void)callback;
+    return {};
+  }
 
   [[nodiscard]] virtual const std::vector<pike::ai::ModelInfo>&
   AvailableModels() const noexcept = 0;
@@ -131,6 +138,7 @@ class InProcessSessionChannel final : public SessionChannel {
   pike::Result<void> Submit(
       const pike::session::SessionCommand& command) override;
   ChannelSubscription Subscribe(EventCallback callback) override;
+  ChannelSubscription SubscribeErrors(ErrorCallback callback) override;
 
   const std::vector<pike::ai::ModelInfo>& AvailableModels()
       const noexcept override;
@@ -189,6 +197,7 @@ class UnixSocketSessionChannel final : public SessionChannel {
   pike::Result<void> Submit(
       const pike::session::SessionCommand& command) override;
   ChannelSubscription Subscribe(EventCallback callback) override;
+  ChannelSubscription SubscribeErrors(ErrorCallback callback) override;
 
   const std::vector<pike::ai::ModelInfo>& AvailableModels()
       const noexcept override;

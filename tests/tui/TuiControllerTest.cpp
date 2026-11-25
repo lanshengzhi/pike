@@ -3575,6 +3575,12 @@ TEST_CASE(
       return pike::frontend::ChannelSubscription{[this]() { cb_ = {}; }};
     }
 
+    pike::frontend::ChannelSubscription SubscribeErrors(
+        ErrorCallback callback) override {
+      err_cb_ = std::move(callback);
+      return pike::frontend::ChannelSubscription{[this]() { err_cb_ = {}; }};
+    }
+
     const std::vector<pike::ai::ModelInfo>& AvailableModels()
         const noexcept override {
       return models_;
@@ -3641,6 +3647,15 @@ TEST_CASE(
       }
     }
 
+    void PushError(const pike::Error& err, bool disconnected) {
+      if (disconnected) {
+        connected_ = false;
+      }
+      if (err_cb_) {
+        err_cb_(err, disconnected);
+      }
+    }
+
     std::vector<pike::session::SessionCommand> submitted{};
     int disconnect_calls{0};
 
@@ -3650,6 +3665,7 @@ TEST_CASE(
     std::uint64_t rev_{1};
     pike::session::ReadModelBase base_{};
     EventCallback cb_{};
+    ErrorCallback err_cb_{};
     std::vector<pike::ai::ModelInfo> models_{};
     std::vector<std::string> model_ids_{};
     std::vector<pike::ai::ScopedModel> scoped_{};
@@ -3704,8 +3720,56 @@ TEST_CASE(
   const auto* resolved =
       std::get_if<pike::session::ResolveApproval>(&channel.submitted[0]);
   REQUIRE(resolved != nullptr);
+  CHECK(resolved->approval_id == "ap-1");
   CHECK(resolved->decision ==
         pike::session::ApprovalDecision::kApproveForSession);
+
+  // `/approve` and `/reject` slash commands also carry explicit `approval_id`.
+  channel.submitted.clear();
+  channel.PushPatch(pike::session::ApprovalRequested{
+      .approval = pike::session::PendingApproval{
+          .approval_id = "ap-slash-2",
+          .tool_call_id = "tc-2",
+          .tool_name = "bash",
+          .summary = "rm -rf build",
+          .risk_category = "dangerous_command",
+      }});
+  TypeText(ctrl, "/approve");
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(channel.submitted.size() == 1);
+  const auto* slash_approved =
+      std::get_if<pike::session::ResolveApproval>(&channel.submitted[0]);
+  REQUIRE(slash_approved != nullptr);
+  CHECK(slash_approved->approval_id == "ap-slash-2");
+  CHECK(slash_approved->decision ==
+        pike::session::ApprovalDecision::kApproveOnce);
+
+  channel.submitted.clear();
+  TypeText(ctrl, "/reject");
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(channel.submitted.size() == 1);
+  const auto* slash_rejected =
+      std::get_if<pike::session::ResolveApproval>(&channel.submitted[0]);
+  REQUIRE(slash_rejected != nullptr);
+  CHECK(slash_rejected->approval_id == "ap-slash-2");
+  CHECK(slash_rejected->decision == pike::session::ApprovalDecision::kReject);
+
+  // Remote command errors and unexpected daemon disconnects surface via
+  // SubscribeErrors.
+  channel.PushError(pike::MakeError(pike::ErrorCode::kInvalidArgument,
+                                    "cannot switch branch while busy"),
+                    /*disconnected=*/false);
+  CHECK(ctrl.StatusMessage().find("cannot switch branch while busy") !=
+        std::string::npos);
+
+  rendered_bytes.clear();
+  channel.PushError(
+      pike::MakeError(pike::ErrorCode::kIoError, "socket closed by peer"),
+      /*disconnected=*/true);
+  CHECK(ctrl.StatusMessage().find("disconnected from daemon") !=
+        std::string::npos);
+  CHECK(pike::tui::StripAnsi(rendered_bytes).find("Daemon disconnected") !=
+        std::string::npos);
 
   // 3. `/detach` while remote run is active disconnects cleanly WITHOUT sending
   //    InterruptRun or CloseSession!

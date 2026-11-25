@@ -323,7 +323,10 @@ class TuiController final : public OverlayHost {
   // ---- Subagent dock, interactive approval & remote detach
   // (TuiRemoteAndApproval.cpp) ----------------------------------------------
   bool TryHandlePendingApprovalKey(const InputEvent& event);
-  void SubmitApprovalDecision(pike::session::ApprovalDecision decision);
+  void SubmitApprovalDecision(
+      pike::session::ApprovalDecision decision,
+      std::optional<std::string> explicit_approval_id = std::nullopt);
+  void OnChannelError(const pike::Error& error, bool disconnected);
   void DetachFromRemoteSession();
   void AppendSubagentsAndApprovalDock(std::vector<std::string>& dock,
                                       int width);
@@ -339,6 +342,7 @@ class TuiController final : public OverlayHost {
   DifferentialRenderer& renderer_;
   TerminalHost& host_;
   pike::frontend::ChannelSubscription subscription_{};
+  pike::frontend::ChannelSubscription error_subscription_{};
   FileSearchLimits completion_limits_{};
   InputHistory history_{};
   OverlayController overlays_{};

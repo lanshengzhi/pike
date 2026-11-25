@@ -21,6 +21,10 @@ namespace pike::frontend {
 // on the single-threaded `EventLoop` (ADR-0001).
 class DaemonServer {
  public:
+  using ModelRefreshHandler = std::function<pike::AsyncOp(
+      std::move_only_function<void(
+          pike::Result<std::vector<pike::ai::ModelInfo>>)>)>;
+
   struct Config {
     // Explicit socket path (`--socket`); empty resolves
     // `DaemonSocketPath(ResolveRuntimeDir())`.
@@ -30,6 +34,11 @@ class DaemonServer {
     std::optional<std::chrono::milliseconds> idle_timeout{};
     // Invoked when `idle_timeout` triggers auto-shutdown.
     std::function<void()> on_idle_shutdown{};
+    // Optional async model-catalog refresh handler (wired automatically by
+    // `Start(FrontendRuntime&, Config)` / `RunDaemonForeground`).
+    ModelRefreshHandler refresh_models{};
+    // Optional shared per-session MCP controller from `FrontendRuntime`.
+    SessionMcpController* mcp_controller{nullptr};
   };
 
   ~DaemonServer();
@@ -41,6 +50,9 @@ class DaemonServer {
   [[nodiscard]] static pike::Result<std::unique_ptr<DaemonServer>> Start(
       pike::session::WorkspaceEngine& engine,
       std::vector<pike::ai::ModelInfo> available_models, Config config);
+
+  [[nodiscard]] static pike::Result<std::unique_ptr<DaemonServer>> Start(
+      FrontendRuntime& runtime, Config config);
 
   [[nodiscard]] std::string_view SocketPath() const noexcept;
   [[nodiscard]] std::size_t ConnectedClientCount() const noexcept;

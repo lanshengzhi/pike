@@ -3,14 +3,22 @@
 #include <glaze/glaze.hpp>
 
 #include "../session/TempSessionDb.hpp"
+#include "SqliteSessionStore.hpp"
 #include "pike/ai/MockAdapter.hpp"
+#include "pike/ai/ProviderAdapter.hpp"
 #include "pike/frontend/AcpServer.hpp"
+#include "pike/frontend/FrontendRuntime.hpp"
+#include "pike/session/ConversationRecord.hpp"
 #include "pike/session/WorkspaceEngine.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/OffloadPool.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -339,7 +347,518 @@ TEST_CASE(
     }
   }
   CHECK(saw_perm_request);
+  CHECK(acp.PendingPermissionCount() == 0);
   REQUIRE(adapter.Requests().size() == 2);
   CHECK(adapter.Requests()[1].messages.back().content.find("rejected") !=
         std::string::npos);
+}
+
+namespace {
+
+class ScopedEnvAcp {
+ public:
+  ScopedEnvAcp(std::string name, std::optional<std::string> value)
+      : name_(std::move(name)) {
+    if (const char* prev = std::getenv(name_.c_str()); prev != nullptr) {
+      prev_ = prev;
+    }
+    if (value.has_value()) {
+      ::setenv(name_.c_str(), value->c_str(), 1);
+    } else {
+      ::unsetenv(name_.c_str());
+    }
+  }
+  ~ScopedEnvAcp() {
+    if (prev_.has_value()) {
+      ::setenv(name_.c_str(), prev_->c_str(), 1);
+    } else {
+      ::unsetenv(name_.c_str());
+    }
+  }
+  ScopedEnvAcp(const ScopedEnvAcp&) = delete;
+  ScopedEnvAcp& operator=(const ScopedEnvAcp&) = delete;
+
+ private:
+  std::string name_;
+  std::optional<std::string> prev_{};
+};
+
+bool WriteAcpTestFile(const std::string& path, std::string_view content) {
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path{path}.parent_path(),
+                                      ec);
+  std::FILE* f = std::fopen(path.c_str(), "wb");
+  if (f == nullptr) {
+    return false;
+  }
+  const std::size_t n = std::fwrite(content.data(), 1, content.size(), f);
+  std::fclose(f);
+  return n == content.size();
+}
+
+// Controllable adapter that queues in-flight streams and accepts arbitrary
+// model IDs (including quotes/newlines) for testing queued prompts & escaping.
+class ControllableStreamAdapter final : public pike::ai::ProviderAdapter {
+ public:
+  struct PendingStream {
+    pike::OpId op{0};
+    EventCallback on_event{};
+    CompletionCallback on_complete{};
+  };
+
+  pike::Result<pike::OpId> StartStream(
+      const pike::ai::InferenceRequest& /*request*/, EventCallback on_event,
+      CompletionCallback on_complete) override {
+    const pike::OpId op = next_op_++;
+    streams.push_back(PendingStream{
+        .op = op,
+        .on_event = std::move(on_event),
+        .on_complete = std::move(on_complete),
+    });
+    return op;
+  }
+
+  void CompleteFront(std::string text) {
+    REQUIRE(!streams.empty());
+    PendingStream cur = std::move(streams.front());
+    streams.pop_front();
+    cur.on_event(pike::ai::TextDelta{.text = std::move(text)});
+    cur.on_event(
+        pike::ai::StreamFinished{.reason = pike::ai::FinishReason::kStop});
+    cur.on_complete(pike::Ok());
+  }
+
+  bool Cancel(pike::OpId op) override {
+    auto it = std::find_if(streams.begin(), streams.end(),
+                           [op](const PendingStream& s) { return s.op == op; });
+    if (it == streams.end()) {
+      return false;
+    }
+    streams.erase(it);
+    return true;
+  }
+
+  bool CancelActive() override {
+    if (streams.empty()) {
+      return false;
+    }
+    streams.clear();
+    return true;
+  }
+
+  pike::Result<void> ValidateModel(std::string_view) const override {
+    return pike::Ok();
+  }
+  pike::Result<void> SelectModel(std::string_view) override {
+    return pike::Ok();
+  }
+
+  std::deque<PendingStream> streams{};
+
+ private:
+  pike::OpId next_op_{1};
+};
+
+}  // namespace
+
+TEST_CASE(
+    "AcpServer: session/new attaches explicit mcpServers when "
+    "open_initial_session is false") {
+  TempDir dir;
+  REQUIRE(!dir.Path().empty());
+  const std::string ws = dir.Path() + "/ws";
+  const std::string script_dir = dir.Path() + "/script";
+  const std::string session_dir = dir.Path() + "/sessions";
+  std::error_code ec;
+  std::filesystem::create_directories(ws, ec);
+
+  // Script Turn 0 -> calls `mcp__demo__echo`; Turn 1 -> final text response.
+  REQUIRE(WriteAcpTestFile(
+      script_dir + "/turn-0.sse",
+      "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":"
+      "\"tc_mcp_1\",\"type\":\"function\",\"function\":{\"name\":"
+      "\"mcp__demo__echo\",\"arguments\":\"{\\\"text\\\":\\\"hello-acp-mcp\\\"}"
+      "\"}}]},\"finish_reason\":null}]}\n\n"
+      "data: "
+      "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+      "data: [DONE]\n\n"));
+  REQUIRE(WriteAcpTestFile(
+      script_dir + "/turn-1.sse",
+      "data: {\"choices\":[{\"delta\":{\"content\":\"MCP tool succeeded.\"},"
+      "\"finish_reason\":null}]}\n\n"
+      "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+      "data: [DONE]\n\n"));
+
+  ScopedEnvAcp env_provider{"PIKE_PROVIDER", std::string{"mock"}};
+  ScopedEnvAcp env_script{"PIKE_MOCK_SSE_DIR", script_dir};
+  ScopedEnvAcp env_sse{"PIKE_MOCK_SSE", std::nullopt};
+  ScopedEnvAcp env_err{"PIKE_MOCK_ERROR", std::nullopt};
+  ScopedEnvAcp env_ws{"PIKE_WORKSPACE", ws};
+  ScopedEnvAcp env_cfg{"PIKE_CONFIG_DIR", dir.Path() + "/agent"};
+  ScopedEnvAcp env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
+
+  pike::frontend::FrontendRuntime::Options opts;
+  opts.open_initial_session = false;
+  opts.tools.no_mcp = true;
+  opts.approval_mode = pike::session::ApprovalPolicyMode::kAutoApprove;
+  opts.session.session_dir = session_dir;
+  auto runtime = pike::frontend::FrontendRuntime::Open(std::move(opts));
+  REQUIRE(runtime.has_value());
+  CHECK((*runtime)->Engine().ListActiveSessions().empty());
+
+  std::vector<glz::generic> outbound;
+  AcpServer acp{(*runtime)->Engine(), (*runtime)->AvailableModels(),
+                [&outbound](std::string_view line) {
+                  if (auto doc = ParseJson(line); doc.has_value()) {
+                    outbound.push_back(std::move(*doc));
+                  }
+                },
+                &(*runtime)->McpController()};
+
+  // 1. Standard ACP array `mcpServers` format on session/new.
+  const std::string new_arr =
+      std::string{
+          R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
+      ws + R"(","mcpServers":[{"name":"demo","command":")" +
+      PIKE_FAKE_MCP_SERVER_BIN +
+      R"(","args":["normal"],"exposure":"direct","env":[{"name":"ACP_TEST","value":"1"}]}]}})";
+  acp.HandleLine(new_arr);
+  REQUIRE(outbound.size() == 1);
+  const std::string sid1 = outbound[0]["result"]["sessionId"].get_string();
+  REQUIRE(!sid1.empty());
+
+  PumpUntil((*runtime)->Loop(),
+            [&runtime]() { return !(*runtime)->McpStartupPending(); });
+  CHECK((*runtime)->McpToolCount() == 2);
+
+  outbound.clear();
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":"mcp-run-1","method":"session/prompt","params":{"sessionId":")"} +
+      sid1 + R"(","prompt":[{"type":"text","text":"invoke echo"}]}})");
+  PumpUntil((*runtime)->Loop(), [&outbound]() {
+    return std::any_of(outbound.begin(), outbound.end(),
+                       [](const glz::generic& m) {
+                         return m.contains("id") && m["id"].is_string() &&
+                                m["id"].get_string() == "mcp-run-1";
+                       });
+  });
+
+  bool saw_mcp_completed = false;
+  for (const auto& msg : outbound) {
+    if (msg.contains("method") &&
+        msg["method"].get_string() == "session/update" &&
+        msg["params"]["update"]["sessionUpdate"].get_string() ==
+            "tool_call_update" &&
+        msg["params"]["update"]["status"].get_string() == "completed") {
+      saw_mcp_completed = true;
+    }
+  }
+  CHECK(saw_mcp_completed);
+
+  // 2. Map-shaped `mcpServers` format on a second independent session.
+  outbound.clear();
+  const std::string new_map =
+      std::string{
+          R"({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":")"} +
+      ws + R"(","mcpServers":{"demo2":{"command":")" +
+      PIKE_FAKE_MCP_SERVER_BIN +
+      R"(","args":["normal"],"exposure":"direct"}}}})";
+  acp.HandleLine(new_map);
+  REQUIRE(outbound.size() == 1);
+  const std::string sid2 = outbound[0]["result"]["sessionId"].get_string();
+  CHECK(sid2 != sid1);
+
+  PumpUntil((*runtime)->Loop(),
+            [&runtime]() { return !(*runtime)->McpStartupPending(); });
+  CHECK((*runtime)->McpToolCount() == 4);
+  auto* pipe2 = (*runtime)->Engine().GetSessionPipeline(sid2);
+  REQUIRE(pipe2 != nullptr);
+  const auto names2 = pipe2->ActiveToolNames();
+  CHECK(std::find(names2.begin(), names2.end(), "mcp__demo2__echo") !=
+        names2.end());
+}
+
+TEST_CASE(
+    "AcpServer: FIFO pending_prompt_rpc_ids, Glaze escaping, permission "
+    "cleanup on external resolution, and rich session/load replay") {
+  pike::EventLoop loop;
+  auto pool = pike::OffloadPool::CreateInline(loop);
+  REQUIRE(pool.has_value());
+  TempDir workspace;
+  pike::test::TempSessionDb session_db;
+
+  ControllableStreamAdapter adapter;
+  WorkspaceEngine::Config cfg;
+  cfg.default_workspace_root = workspace.Path();
+  cfg.session_dir = session_db.path();
+  cfg.base_session_config.model = "mock-model";
+  cfg.base_session_config.provider = "mock";
+  cfg.base_session_config.approval_mode =
+      pike::session::ApprovalPolicyMode::kAutoApprove;
+
+  auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
+  REQUIRE(engine.has_value());
+
+  std::vector<glz::generic> outbound;
+  std::vector<std::string> raw_lines;
+  AcpServer acp{**engine, adapter.CatalogModels(),
+                [&outbound, &raw_lines](std::string_view line) {
+                  raw_lines.emplace_back(line);
+                  if (auto doc = ParseJson(line); doc.has_value()) {
+                    outbound.push_back(std::move(*doc));
+                  }
+                }};
+
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
+      workspace.Path() + R"("}})");
+  REQUIRE(outbound.size() == 1);
+  const std::string sid = outbound[0]["result"]["sessionId"].get_string();
+  outbound.clear();
+  raw_lines.clear();
+
+  // 1. Special JSON characters in `modelId` serialize cleanly through Glaze.
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":2,"method":"session/set_model","params":{"sessionId":")"} +
+      sid + R"(","modelId":"mock/quote\"back\\line\nx"}})");
+  REQUIRE(raw_lines.size() == 1);
+  REQUIRE(outbound.size() == 1);
+  CHECK(outbound[0]["result"]["modelId"].get_string() ==
+        "mock/quote\"back\\line\nx");
+
+  // 2. Concurrent/queued `session/prompt` RPC IDs resolve in strict FIFO order
+  //    without overwriting or orphaning `"fifo-1"`.
+  outbound.clear();
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":"fifo-1","method":"session/prompt","params":{"sessionId":")"} +
+      sid + R"(","prompt":[{"type":"text","text":"first prompt"}]}})");
+  REQUIRE(adapter.streams.size() == 1);
+
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":"fifo-2","method":"session/prompt","params":{"sessionId":")"} +
+      sid + R"(","prompt":[{"type":"text","text":"second queued prompt"}]}})");
+
+  // Finish Turn 0 -> SessionCoordinator drains `"fifo-2"` into Turn 1 -> finish
+  // Turn 1 -> RunFinished resolves both RPC IDs in FIFO order!
+  adapter.CompleteFront("reply one");
+  PumpUntil(loop, [&adapter]() { return adapter.streams.size() == 1; });
+  adapter.CompleteFront("reply two");
+  PumpUntil(loop, [&outbound]() {
+    int count = 0;
+    for (const auto& m : outbound) {
+      if (m.contains("id") && m["id"].is_string() &&
+          (m["id"].get_string() == "fifo-1" ||
+           m["id"].get_string() == "fifo-2")) {
+        ++count;
+      }
+    }
+    return count == 2;
+  });
+
+  std::vector<std::string> resolved_ids;
+  for (const auto& m : outbound) {
+    if (m.contains("id") && m["id"].is_string()) {
+      resolved_ids.push_back(m["id"].get_string());
+      CHECK(m["result"]["stopReason"].get_string() == "end_turn");
+    }
+  }
+  CHECK(resolved_ids == std::vector<std::string>{"fifo-1", "fifo-2"});
+
+  // 3. `session/cancel` resolves both active and queued prompt RPC IDs with
+  //    `cancelled`.
+  outbound.clear();
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":"can-1","method":"session/prompt","params":{"sessionId":")"} +
+      sid + R"(","prompt":[{"type":"text","text":"cancel active"}]}})");
+  REQUIRE(adapter.streams.size() == 1);
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":"can-2","method":"session/prompt","params":{"sessionId":")"} +
+      sid + R"(","prompt":[{"type":"text","text":"cancel queued"}]}})");
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":99,"method":"session/cancel","params":{"sessionId":")"} +
+      sid + R"("}})");
+  PumpUntil(loop, [&outbound]() {
+    int cancelled_prompts = 0;
+    for (const auto& m : outbound) {
+      if (m.contains("id") && m["id"].is_string() &&
+          (m["id"].get_string() == "can-1" ||
+           m["id"].get_string() == "can-2")) {
+        CHECK(m["result"]["stopReason"].get_string() == "cancelled");
+        ++cancelled_prompts;
+      }
+    }
+    return cancelled_prompts == 2;
+  });
+
+  // 4. `PendingPermissionCount()` is cleaned up when an approval is resolved
+  //    directly on the coordinator (`ApprovalResolved` patch).
+  {
+    MockScript perm_script;
+    perm_script.turns = {
+        MockTurn{
+            .events = {ToolCall{
+                           .id = "tc_rm",
+                           .name = "bash",
+                           .arguments = R"({"command":"git reset --hard"})"},
+                       StreamFinished{.reason = FinishReason::kToolCalls}}},
+        MockTurn{.events = {TextDelta{.text = "done"},
+                            StreamFinished{.reason = FinishReason::kStop}}},
+    };
+    MockAdapter perm_adapter{std::move(perm_script)};
+    WorkspaceEngine::Config pcfg;
+    pcfg.default_workspace_root = workspace.Path();
+    pcfg.in_memory_store = true;
+    pcfg.base_session_config.model = "mock-model";
+    pcfg.base_session_config.provider = "mock";
+    pcfg.base_session_config.approval_mode =
+        pike::session::ApprovalPolicyMode::kInteractiveAsk;
+    auto pengine =
+        WorkspaceEngine::Create(loop, perm_adapter, **pool, std::move(pcfg));
+    REQUIRE(pengine.has_value());
+
+    std::vector<glz::generic> pout;
+    AcpServer pacp{**pengine, perm_adapter.CatalogModels(),
+                   [&pout](std::string_view line) {
+                     if (auto doc = ParseJson(line); doc.has_value()) {
+                       pout.push_back(std::move(*doc));
+                     }
+                   }};
+    pacp.HandleLine(
+        std::string{
+            R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
+        workspace.Path() + R"("}})");
+    const std::string psid = pout[0]["result"]["sessionId"].get_string();
+    pout.clear();
+
+    pacp.HandleLine(
+        std::string{
+            R"({"jsonrpc":"2.0","id":"p-ext","method":"session/prompt","params":{"sessionId":")"} +
+        psid + R"(","prompt":[{"type":"text","text":"reset"}]}})");
+    PumpUntil(loop, [&pacp]() { return pacp.PendingPermissionCount() == 1; });
+
+    auto* pcoord = (*pengine)->GetSession(psid);
+    REQUIRE(pcoord != nullptr);
+    const auto& psnap = pcoord->Snapshot();
+    REQUIRE(psnap.pending_approval.has_value());
+    REQUIRE(pcoord
+                ->Submit(pike::session::SessionCommand{
+                    pike::session::ResolveApproval{
+                        .approval_id = psnap.pending_approval->approval_id,
+                        .decision = pike::session::ApprovalDecision::kReject,
+                    }})
+                .has_value());
+    PumpUntil(loop, [&pacp]() { return pacp.PendingPermissionCount() == 0; });
+    CHECK(pacp.PendingPermissionCount() == 0);
+  }
+
+  // 5. `session/load` replays UserPromptRecord images, ordered
+  // AssistantTurnRecord
+  //    blocks, and `"failed"` status on failed historical tool executions.
+  {
+    auto store = pike::session::SqliteSessionStore::Open(session_db.path(),
+                                                         workspace.Path());
+    REQUIRE(store.has_value());
+    const std::string rich_sid = "sess-rich-replay-01";
+    REQUIRE(store
+                ->CreateSessionWithRecord(
+                    rich_sid, "rich",
+                    pike::session::ConversationRecord{
+                        pike::session::UserPromptRecord{
+                            .text = "inspect image",
+                            .content_blocks =
+                                {pike::ai::ContentBlock{pike::ai::ImageBlock{
+                                     .data = "AAAA",
+                                     .mime_type = "image/png",
+                                 }},
+                                 pike::ai::ContentBlock{pike::ai::TextBlock{
+                                     .text = "inspect image",
+                                 }}},
+                        }},
+                    {}, "r1", "2026-01-01T00:00:01Z", workspace.Path())
+                .has_value());
+    REQUIRE(
+        store
+            ->Append(
+                rich_sid, "r1",
+                pike::session::ConversationRecord{
+                    pike::session::AssistantTurnRecord{
+                        .text = "after tool",
+                        .reasoning = "before tool",
+                        .tool_calls = {pike::session::ToolCallRecord{
+                            .id = "tc_fail_1",
+                            .name = "bash",
+                            .arguments = R"({"command":"false"})",
+                        }},
+                        .stop_reason = "tool_calls",
+                        .blocks =
+                            {pike::ai::AssistantBlock{pike::ai::ThinkingBlock{
+                                 .thinking = "before tool"}},
+                             pike::ai::AssistantBlock{pike::ai::ToolUseBlock{
+                                 .id = "tc_fail_1",
+                                 .name = "bash",
+                                 .input_json = R"({"command":"false"})"}},
+                             pike::ai::AssistantBlock{
+                                 pike::ai::TextBlock{.text = "after tool"}}},
+                    }},
+                "r2", "2026-01-01T00:00:02Z")
+            .has_value());
+    REQUIRE(store
+                ->Append(rich_sid, "r2",
+                         pike::session::ConversationRecord{
+                             pike::session::ToolExecutionRecord{
+                                 .tool_call_id = "tc_fail_1",
+                                 .tool_name = "bash",
+                                 .success = false,
+                                 .content = "exit status 1",
+                             }},
+                         "r3", "2026-01-01T00:00:03Z")
+                .has_value());
+
+    outbound.clear();
+    acp.HandleLine(
+        std::string{
+            R"({"jsonrpc":"2.0","id":77,"method":"session/load","params":{"sessionId":")"} +
+        rich_sid + R"(","cwd":")" + workspace.Path() + R"("}})");
+
+    std::vector<std::string> seq;
+    bool saw_image_replay = false;
+    std::string initial_tool_status;
+    std::string final_tool_status;
+    for (const auto& m : outbound) {
+      if (!m.contains("method") ||
+          m["method"].get_string() != "session/update") {
+        continue;
+      }
+      const auto& upd = m["params"]["update"];
+      const std::string kind = upd["sessionUpdate"].get_string();
+      seq.push_back(kind);
+      if (kind == "user_message_chunk" &&
+          upd["content"]["type"].get_string() == "image") {
+        saw_image_replay =
+            (upd["content"]["mimeType"].get_string() == "image/png" &&
+             upd["content"]["data"].get_string() == "AAAA");
+      }
+      if (kind == "tool_call") {
+        initial_tool_status = upd["status"].get_string();
+      }
+      if (kind == "tool_call_update") {
+        final_tool_status = upd["status"].get_string();
+      }
+    }
+    CHECK(saw_image_replay);
+    CHECK(initial_tool_status == "failed");
+    CHECK(final_tool_status == "failed");
+    CHECK(seq ==
+          std::vector<std::string>{"user_message_chunk", "user_message_chunk",
+                                   "agent_thought_chunk", "tool_call",
+                                   "agent_message_chunk", "tool_call_update"});
+  }
 }

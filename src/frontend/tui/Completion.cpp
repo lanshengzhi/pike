@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -46,7 +47,10 @@ constexpr SlashCommandSpec kSlashCommands[] = {
 };
 
 bool IsSkippedDirectory(std::string_view name) {
-  return name == ".git" || name == "node_modules";
+  return name == ".git" || name == "node_modules" || name == "build" ||
+         name == "out" || name == ".cache" || name == ".venv" ||
+         name == "venv" || name == "target" || name == "dist" ||
+         name == "__pycache__" || name == "vendor";
 }
 
 bool IsTokenBreak(char c) { return c == ' ' || c == '\t' || c == '\n'; }
@@ -461,10 +465,37 @@ struct PendingDirectory {
   int depth{0};
 };
 
-void ProcessDirectoryEntry(const std::filesystem::directory_entry& entry,
+struct CachedWorkspaceEntry {
+  std::string relative{};
+  std::string insert{};
+  bool directory{false};
+};
+
+struct WorkspaceScanCacheEntry {
+  std::string workspace_root{};
+  int max_entries{0};
+  int max_depth{0};
+  std::chrono::steady_clock::time_point expires_at{};
+  std::vector<CachedWorkspaceEntry> entries{};
+};
+
+constexpr int kMaxAllowedVisitedEntries = 10000;
+constexpr auto kWorkspaceScanCacheTtl = std::chrono::seconds{2};
+constexpr std::size_t kMaxWorkspaceCacheEntries = 4;
+
+std::vector<WorkspaceScanCacheEntry>& WorkspaceScanCache() {
+  static auto* cache = new std::vector<WorkspaceScanCacheEntry>{};
+  return *cache;
+}
+
+std::uint64_t& WorkspaceWalkCounter() noexcept {
+  static std::uint64_t count = 0;
+  return count;
+}
+
+void CollectDirectoryEntry(const std::filesystem::directory_entry& entry,
                            const PendingDirectory& current,
-                           std::string_view prefix,
-                           std::vector<ScoredItem>& scored,
+                           std::vector<CachedWorkspaceEntry>& out,
                            std::vector<PendingDirectory>& stack) {
   std::error_code ec;
   const std::string name = entry.path().filename().string();
@@ -478,61 +509,55 @@ void ProcessDirectoryEntry(const std::filesystem::directory_entry& entry,
       return;
     }
   }
-  const std::string relative =
+  std::string relative =
       current.relative.empty() ? name : current.relative + "/" + name;
-  const std::string insert = is_directory ? relative + "/" : relative;
-  const bool skip_self_dir = is_directory && !prefix.empty() &&
-                             prefix.back() == '/' && insert == prefix;
-  if (!skip_self_dir) {
-    const FuzzyMatchResult match = FuzzyMatch(prefix, relative);
-    if (match.matches) {
-      scored.push_back(ScoredItem{
-          .item =
-              CompletionItem{
-                  .label = insert,
-                  .insert = insert,
-                  .directory = is_directory,
-              },
-          .score = match.score,
+  std::string insert = is_directory ? relative + "/" : relative;
+  if (is_directory) {
+    const bool symlink = entry.is_symlink(ec);
+    if (!ec && !symlink) {
+      stack.push_back(PendingDirectory{
+          .path = entry.path(),
+          .relative = relative,
+          .depth = current.depth + 1,
       });
     }
   }
-  if (!is_directory) {
-    return;
-  }
-  const bool symlink = entry.is_symlink(ec);
-  if (ec || symlink) {
-    return;  // Never follow directory symlinks outside the workspace.
-  }
-  stack.push_back(PendingDirectory{
-      .path = entry.path(), .relative = relative, .depth = current.depth + 1});
+  out.push_back(CachedWorkspaceEntry{
+      .relative = std::move(relative),
+      .insert = std::move(insert),
+      .directory = is_directory,
+  });
 }
 
-std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
-                                              const std::string& workspace_root,
-                                              const FileSearchLimits& limits) {
-  std::vector<CompletionItem> items;
-  if (workspace_root.empty() || limits.max_entries <= 0 ||
-      limits.max_depth <= 0 || limits.max_results == 0) {
-    return items;
+const std::vector<CachedWorkspaceEntry>* LookupOrScanWorkspace(
+    const std::string& workspace_root, int max_entries, int max_depth) {
+  const auto now = std::chrono::steady_clock::now();
+  auto& cache = WorkspaceScanCache();
+  for (WorkspaceScanCacheEntry& entry : cache) {
+    if (entry.workspace_root == workspace_root &&
+        entry.max_entries == max_entries && entry.max_depth == max_depth &&
+        now < entry.expires_at) {
+      return &entry.entries;
+    }
   }
 
   std::error_code ec;
   const std::filesystem::path root{workspace_root};
   if (!std::filesystem::is_directory(root, ec) || ec) {
-    return items;
+    return nullptr;
   }
 
-  std::vector<ScoredItem> scored;
+  ++WorkspaceWalkCounter();
+  std::vector<CachedWorkspaceEntry> scanned;
   std::vector<PendingDirectory> stack;
   stack.push_back(
       PendingDirectory{.path = root, .relative = std::string{}, .depth = 0});
 
   int visited = 0;
-  while (!stack.empty() && visited < limits.max_entries) {
+  while (!stack.empty() && visited < max_entries) {
     PendingDirectory current = std::move(stack.back());
     stack.pop_back();
-    if (current.depth >= limits.max_depth) {
+    if (current.depth >= max_depth) {
       continue;
     }
     std::filesystem::directory_iterator iterator{
@@ -548,10 +573,78 @@ std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
         ec.clear();
         break;
       }
-      if (++visited > limits.max_entries) {
+      if (++visited > max_entries) {
         break;
       }
-      ProcessDirectoryEntry(*iterator, current, prefix, scored, stack);
+      CollectDirectoryEntry(*iterator, current, scanned, stack);
+    }
+  }
+
+  cache.erase(std::remove_if(cache.begin(), cache.end(),
+                             [&](const WorkspaceScanCacheEntry& e) {
+                               return now >= e.expires_at ||
+                                      (e.workspace_root == workspace_root &&
+                                       e.max_entries == max_entries &&
+                                       e.max_depth == max_depth);
+                             }),
+              cache.end());
+  if (cache.size() >= kMaxWorkspaceCacheEntries) {
+    cache.erase(cache.begin());
+  }
+  cache.push_back(WorkspaceScanCacheEntry{
+      .workspace_root = workspace_root,
+      .max_entries = max_entries,
+      .max_depth = max_depth,
+      .expires_at = now + kWorkspaceScanCacheTtl,
+      .entries = std::move(scanned),
+  });
+  return &cache.back().entries;
+}
+
+void ClearFileCompletionCacheForTest() noexcept {
+  WorkspaceScanCache().clear();
+  WorkspaceWalkCounter() = 0;
+}
+
+std::uint64_t FileCompletionWalkCountForTest() noexcept {
+  return WorkspaceWalkCounter();
+}
+
+std::vector<CompletionItem> CompleteFilePaths(std::string_view prefix,
+                                              const std::string& workspace_root,
+                                              const FileSearchLimits& limits) {
+  std::vector<CompletionItem> items;
+  if (workspace_root.empty() || limits.max_entries <= 0 ||
+      limits.max_depth <= 0 || limits.max_results == 0) {
+    return items;
+  }
+
+  const int capped_entries =
+      std::min(limits.max_entries, kMaxAllowedVisitedEntries);
+  const std::vector<CachedWorkspaceEntry>* entries =
+      LookupOrScanWorkspace(workspace_root, capped_entries, limits.max_depth);
+  if (entries == nullptr) {
+    return items;
+  }
+
+  std::vector<ScoredItem> scored;
+  for (const CachedWorkspaceEntry& entry : *entries) {
+    const bool skip_self_dir = entry.directory && !prefix.empty() &&
+                               prefix.back() == '/' && entry.insert == prefix;
+    if (skip_self_dir) {
+      continue;
+    }
+    const FuzzyMatchResult match = FuzzyMatch(prefix, entry.relative);
+    if (match.matches) {
+      scored.push_back(ScoredItem{
+          .item =
+              CompletionItem{
+                  .label = entry.insert,
+                  .insert = entry.insert,
+                  .directory = entry.directory,
+              },
+          .score = match.score,
+      });
     }
   }
 
