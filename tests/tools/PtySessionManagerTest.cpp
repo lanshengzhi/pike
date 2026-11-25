@@ -1,6 +1,5 @@
 #include <doctest/doctest.h>
 
-#include "pike/code_intel/LspDiagnosticsBridge.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
@@ -167,9 +166,7 @@ TEST_CASE(
   CHECK(active_bg_seen == 0);
 }
 
-TEST_CASE(
-    "ToolPipeline: >16 KiB output spillover and DiagnosticProvider post-edit "
-    "hook") {
+TEST_CASE("ToolPipeline: >16 KiB bash output spillover to artifacts log") {
   pike::EventLoop loop;
   PtyToolTempDir tmp;
   const fs::path ws = tmp.path / "workspace";
@@ -182,26 +179,10 @@ TEST_CASE(
   cfg.artifacts_dir = artifacts.string();
   cfg.spillover_threshold_bytes = 16 * 1024;
   cfg.bash_session_env.session_id = "sess-spill";
-  cfg.diagnostic_provider = [](const std::string&, std::string_view content)
-      -> pike::Task<
-          pike::Result<std::vector<pike::code_intel::LspDiagnostic>>> {
-    std::vector<pike::code_intel::LspDiagnostic> out;
-    if (content.find("SYNTAX_ERR") != std::string_view::npos) {
-      out.push_back(pike::code_intel::LspDiagnostic{
-          .line = 1,
-          .character = 1,
-          .severity = pike::code_intel::LspDiagnosticSeverity::kError,
-          .source = "clangd",
-          .code = "err_type",
-          .message = "unknown type name SYNTAX_ERR",
-      });
-    }
-    co_return out;
-  };
 
   pike::tools::ToolPipeline pipeline{loop, std::move(cfg)};
 
-  // 1. >16 KiB bash output spills to <artifacts_dir>/<session_id>/<call_id>.log
+  // >16 KiB bash output spills to <artifacts_dir>/<session_id>/<call_id>.log
   const auto spill_outcomes = ExecuteBatchSync(
       loop, pipeline,
       {pike::tools::ToolCallRequest{
@@ -223,20 +204,102 @@ TEST_CASE(
       ReadLogFile(*spill_outcomes[0].spilled_output_path);
   CHECK(disk_log.size() == spill_outcomes[0].raw_byte_size);
   CHECK(disk_log.find("LINE_0300_") != std::string::npos);
+}
 
-  // 2. Post-write DiagnosticProvider appends LSP error summary to
-  // ToolOutcome::content
-  const auto write_outcomes = ExecuteBatchSync(
+TEST_CASE(
+    "PtySessionManager: >1.5 MiB cumulative output across write_stdin turns "
+    "stays responsive and pending_stdin is bounded") {
+  pike::EventLoop loop;
+  PtyToolTempDir tmp;
+  const fs::path ws = tmp.path / "workspace";
+  std::error_code ec;
+  (void)fs::create_directories(ws, ec);
+
+  pike::tools::ToolPipeline::Config cfg{};
+  cfg.workspace_root = ws.string();
+  cfg.max_output_bytes = std::size_t{1} << 20;  // 1 MiB per-turn buffer cap
+  cfg.spillover_threshold_bytes = std::size_t{8} << 20;  // keep inline in test
+
+  pike::tools::ToolPipeline pipeline{loop, std::move(cfg)};
+
+  // Spawn a pipe session that reads line commands and emits 450 KiB per turn.
+  const auto start_out = ExecuteBatchSync(
       loop, pipeline,
       {pike::tools::ToolCallRequest{
-          .id = "call_write_diag",
-          .name = "write",
-          .arguments = R"({"path":"broken.cpp","content":"SYNTAX_ERR x;\n"})",
+          .id = "start_stream",
+          .name = "exec_command",
+          .arguments =
+              R"({"cmd":"python3 -u -c 'import sys\nprint(\"BOOT_OK\", flush=True)\nfor line in sys.stdin:\n    tag = line.strip()\n    if tag == \"QUIT\":\n        print(\"BYE_OK\", flush=True)\n        break\n    sys.stdout.write(tag + \":\" + (\"A\" * 460800) + \":END_\" + tag + \"\\n\")\n    sys.stdout.flush()\n'","yield_time_ms":80,"tty":false})",
       }});
-  REQUIRE(write_outcomes.size() == 1);
-  CHECK(write_outcomes[0].success);
-  CHECK(write_outcomes[0].content.find("[LSP diagnostics for broken.cpp]") !=
-        std::string::npos);
-  CHECK(write_outcomes[0].content.find("unknown type name SYNTAX_ERR") !=
-        std::string::npos);
+  REQUIRE(start_out.size() == 1);
+  REQUIRE(start_out[0].success);
+  CHECK(start_out[0].content.find("proc-1") != std::string::npos);
+
+  // 4 turns * 450 KiB = 1.8 MiB (> 1.5 MiB and > 1 MiB max_output_bytes).
+  std::size_t total_received = 0;
+  for (int turn = 1; turn <= 4; ++turn) {
+    const std::string tag = "TURN_" + std::to_string(turn);
+    std::string combined_turn;
+    const auto send_out = ExecuteBatchSync(
+        loop, pipeline,
+        {pike::tools::ToolCallRequest{
+            .id = "stdin_" + std::to_string(turn),
+            .name = "write_stdin",
+            .arguments = R"({"session_id":"proc-1","chars":")" + tag +
+                         R"(\n","yield_time_ms":1500})",
+        }});
+    REQUIRE(send_out.size() == 1);
+    REQUIRE(send_out[0].success);
+    combined_turn += send_out[0].content;
+
+    // Poll until the end marker arrives in case settle timer fired mid-burst.
+    const std::string end_marker = ":END_" + tag;
+    for (int poll = 0;
+         poll < 10 && combined_turn.find(end_marker) == std::string::npos;
+         ++poll) {
+      const auto poll_out = ExecuteBatchSync(
+          loop, pipeline,
+          {pike::tools::ToolCallRequest{
+              .id = "poll_" + std::to_string(turn) + "_" + std::to_string(poll),
+              .name = "write_stdin",
+              .arguments =
+                  R"({"session_id":"proc-1","chars":"","yield_time_ms":500})",
+          }});
+      REQUIRE(poll_out.size() == 1);
+      REQUIRE(poll_out[0].success);
+      combined_turn += poll_out[0].content;
+    }
+    CHECK(combined_turn.find(tag + ":") != std::string::npos);
+    CHECK(combined_turn.find(end_marker) != std::string::npos);
+    total_received += combined_turn.size();
+  }
+  CHECK(total_received > (std::size_t{1536} * 1024));
+
+  // Oversized >256 KiB write_stdin payload is rejected cleanly without killing
+  // or wedging the session.
+  const std::string huge_stdin(270 * 1024, 'Z');
+  const auto over_cap =
+      ExecuteBatchSync(loop, pipeline,
+                       {pike::tools::ToolCallRequest{
+                           .id = "stdin_over_cap",
+                           .name = "write_stdin",
+                           .arguments = R"({"session_id":"proc-1","chars":")" +
+                                        huge_stdin + R"(","yield_time_ms":50})",
+                       }});
+  REQUIRE(over_cap.size() == 1);
+  CHECK_FALSE(over_cap[0].success);
+  CHECK(over_cap[0].error.code == pike::ErrorCode::kToolExecutionFailed);
+
+  // Session remains responsive after >1.8 MiB output and rejected stdin burst.
+  const auto quit_out = ExecuteBatchSync(
+      loop, pipeline,
+      {pike::tools::ToolCallRequest{
+          .id = "stdin_quit",
+          .name = "write_stdin",
+          .arguments =
+              R"({"session_id":"proc-1","chars":"QUIT\n","yield_time_ms":1500})",
+      }});
+  REQUIRE(quit_out.size() == 1);
+  CHECK(quit_out[0].success);
+  CHECK(quit_out[0].content.find("BYE_OK") != std::string::npos);
 }

@@ -938,10 +938,12 @@ constexpr ToolSpec kToolSpecs[] = {
         .read_only = true,
         .exposure = ToolExposure::kDirect,
         .prompt_snippet =
-            "Extract AST symbol outlines across files using tree-sitter",
+            "Extract structural symbol outlines across source files",
         .description =
-            "Extract a compact AST/declaration symbol outline across files in "
-            "a directory or single source file using tree-sitter.",
+            "Extract a compact structural symbol outline across files in a "
+            "directory or single source file (C/C++ via tree-sitter AST; "
+            "Python, Rust, Go, and TypeScript/JavaScript via lexical "
+            "declaration scanners).",
         .parameters_schema = kRepoOutlineSchema,
     },
     ToolSpec{
@@ -953,7 +955,9 @@ constexpr ToolSpec kToolSpecs[] = {
             "Read the exact source lines of a named symbol definition",
         .description =
             "Read the exact numbered source lines of a named class, struct, "
-            "function, or method definition without loading the whole file.",
+            "trait, impl method, function, or arrow-function definition in "
+            "C/C++, Python, Rust, Go, or TypeScript/JavaScript without "
+            "loading the whole file.",
         .parameters_schema = kReadSymbolSchema,
     },
     ToolSpec{

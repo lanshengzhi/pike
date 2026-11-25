@@ -1,9 +1,9 @@
 #include "McpHttpClient.hpp"
 
-#include "pike/ai/SseParser.hpp"
 #include "McpPeer.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -19,6 +19,7 @@ namespace {
 constexpr std::string_view kProtocolVersionHeader = "MCP-Protocol-Version";
 constexpr std::string_view kSessionHeader = "Mcp-Session-Id";
 constexpr std::string_view kProtocolVersion = "2025-06-18";
+constexpr std::size_t kHardMaxHttpResponseBytes = std::size_t{32} << 20;
 
 std::string HeaderValue(std::span<const pike::HttpHeader> headers,
                         std::string_view name) {
@@ -246,7 +247,8 @@ struct McpHttpClient::Impl {
                 self->impl->session_id.clear();
                 self->impl->initialized = false;
                 self->active = self->impl->peer.StartInitializeHandshake(
-                    self->impl->MakeExchange(), self->impl->MakeNotify(),
+                    self->impl->loop, self->impl->MakeExchange(),
+                    self->impl->MakeNotify(),
                     self->impl->config.initialize_timeout,
                     [self](McpResult<void> reinitialized) {
                       if (!*self->alive || self->done) {
@@ -428,11 +430,13 @@ struct McpHttpClient::Impl {
     request.connect_timeout = timeout;
     request.total_timeout = timeout;
 
+    const std::size_t effective_max_bytes = std::min<std::size_t>(
+        config.max_response_bytes, kHardMaxHttpResponseBytes);
     auto cb_holder = std::make_shared<
         std::move_only_function<void(Result<pike::HttpResponse>)>>(
         std::move(on_complete));
     auto started =
-        transport.StartBuffered(std::move(request), config.max_response_bytes,
+        transport.StartBuffered(std::move(request), effective_max_bytes,
                                 [cb_holder](Result<pike::HttpResponse> resp) {
                                   auto cb = std::move(*cb_holder);
                                   if (cb) {
@@ -459,6 +463,87 @@ struct McpHttpClient::Impl {
     };
   }
 
+  [[nodiscard]] McpResult<std::optional<McpIncoming>> DecodeSseReplyBody(
+      std::string_view raw_body, std::size_t max_bytes,
+      std::string_view expected_id) const {
+    std::optional<McpIncoming> matched{};
+    std::string sse_line_buffer;
+    std::string sse_event_data;
+    bool sse_has_data = false;
+
+    auto flush_event = [&]() {
+      if (sse_has_data && !matched.has_value() && !sse_event_data.empty()) {
+        auto frame = DecodeMcpFrame(sse_event_data);
+        if (frame.has_value() && frame->kind == McpIncoming::Kind::kResponse &&
+            frame->id_kind != McpIdKind::kNone && frame->id == expected_id) {
+          matched = std::move(*frame);
+        }
+      }
+      sse_event_data.clear();
+      sse_has_data = false;
+    };
+
+    auto append_data_line = [&](std::string_view line) -> McpResult<void> {
+      const std::size_t colon = line.find(':');
+      const std::string_view field =
+          colon == std::string_view::npos ? line : line.substr(0, colon);
+      if (field != "data") {
+        return {};
+      }
+      std::string_view value = colon == std::string_view::npos
+                                   ? std::string_view{}
+                                   : line.substr(colon + 1);
+      if (!value.empty() && value.front() == ' ') {
+        value.remove_prefix(1);
+      }
+      const std::size_t sep_cost = sse_has_data ? 1U : 0U;
+      if (sse_event_data.size() + sep_cost + value.size() > max_bytes) {
+        return std::unexpected(peer.Error(
+            McpErrorKind::kProtocolError,
+            "MCP SSE event exceeded " + std::to_string(max_bytes) + " bytes"));
+      }
+      if (sse_has_data) {
+        sse_event_data.push_back('\n');
+      }
+      sse_event_data.append(value);
+      sse_has_data = true;
+      return {};
+    };
+
+    std::size_t pos = 0;
+    while (pos <= raw_body.size() && !matched.has_value()) {
+      const std::size_t nl = raw_body.find('\n', pos);
+      const std::string_view slice = nl == std::string_view::npos
+                                         ? raw_body.substr(pos)
+                                         : raw_body.substr(pos, nl - pos);
+      if (sse_line_buffer.size() + slice.size() > max_bytes) {
+        return std::unexpected(peer.Error(
+            McpErrorKind::kProtocolError,
+            "MCP SSE line exceeded " + std::to_string(max_bytes) + " bytes"));
+      }
+      sse_line_buffer.append(slice);
+      if (!sse_line_buffer.empty() && sse_line_buffer.back() == '\r') {
+        sse_line_buffer.pop_back();
+      }
+      if (sse_line_buffer.empty()) {
+        flush_event();
+      } else if (sse_line_buffer.front() != ':') {
+        if (auto ok = append_data_line(sse_line_buffer); !ok.has_value()) {
+          return std::unexpected(std::move(ok.error()));
+        }
+      }
+      sse_line_buffer.clear();
+      if (nl == std::string_view::npos || nl + 1 == raw_body.size()) {
+        break;
+      }
+      pos = nl + 1;
+    }
+    if (!matched.has_value()) {
+      flush_event();
+    }
+    return matched;
+  }
+
   [[nodiscard]] McpResult<McpIncoming> DecodeReply(
       const pike::HttpResponse& response, std::int64_t request_id,
       std::string_view method) {
@@ -477,35 +562,25 @@ struct McpHttpClient::Impl {
       error.http_status = response.http_status;
       return std::unexpected(std::move(error));
     }
-    if (response.truncated) {
-      return std::unexpected(
-          peer.Error(McpErrorKind::kProtocolError,
-                     "MCP response exceeded " +
-                         std::to_string(config.max_response_bytes) + " bytes"));
+    const std::size_t max_bytes = std::min<std::size_t>(
+        config.max_response_bytes, kHardMaxHttpResponseBytes);
+    const std::string_view raw_body = response.body;
+    if (response.truncated || raw_body.size() > max_bytes) {
+      return std::unexpected(peer.Error(
+          McpErrorKind::kProtocolError,
+          "MCP response exceeded " + std::to_string(max_bytes) + " bytes"));
     }
 
     std::optional<McpIncoming> matched{};
     if (IsEventStream(response.headers)) {
-      const std::string expected_id = std::to_string(request_id);
-      pike::ai::SseParser parser([&matched, &expected_id](
-                                     const pike::ai::SseParser::Event& event) {
-        if (matched.has_value() || event.data.empty()) {
-          return;
-        }
-        auto frame = DecodeMcpFrame(event.data);
-        if (!frame.has_value()) {
-          return;
-        }
-        if (frame->kind != McpIncoming::Kind::kResponse ||
-            frame->id_kind == McpIdKind::kNone || frame->id != expected_id) {
-          return;
-        }
-        matched = std::move(*frame);
-      });
-      parser.Feed(response.body);
-      parser.Complete();
+      auto sse_res =
+          DecodeSseReplyBody(raw_body, max_bytes, std::to_string(request_id));
+      if (!sse_res.has_value()) {
+        return std::unexpected(std::move(sse_res.error()));
+      }
+      matched = std::move(*sse_res);
     } else {
-      auto frame = DecodeMcpFrame(response.body);
+      auto frame = DecodeMcpFrame(raw_body);
       if (!frame.has_value()) {
         return std::unexpected(peer.RejectIncoming(std::move(frame.error())));
       }
@@ -614,7 +689,7 @@ struct McpHttpClient::Impl {
     void RunHandshake() {
       auto self = shared_from_this();
       active = impl->peer.StartInitializeHandshake(
-          impl->MakeExchange(), impl->MakeNotify(),
+          impl->loop, impl->MakeExchange(), impl->MakeNotify(),
           impl->config.initialize_timeout, [self](McpResult<void> handshake) {
             if (!*self->alive || self->done) {
               return;
@@ -627,7 +702,8 @@ struct McpHttpClient::Impl {
             }
             self->impl->peer.MarkRunning();
             self->active = self->impl->peer.StartDiscoverTools(
-                self->impl->MakeExchange(), self->impl->config.request_timeout,
+                self->impl->loop, self->impl->MakeExchange(),
+                self->impl->config.request_timeout,
                 [self](McpResult<void> discovered) {
                   if (!*self->alive || self->done) {
                     return;

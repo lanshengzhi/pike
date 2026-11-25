@@ -143,16 +143,18 @@ class McpPeer {
 
   // initialize -> parse and validate the negotiated version ->
   // notifications/initialized. Satisfying the initialize admission rule
-  // needs no running conversation yet.
+  // needs no running conversation yet. Allocates a single outer `OpId` on
+  // `loop` that completes only when the entire handshake finishes.
   [[nodiscard]] pike::AsyncOp StartInitializeHandshake(
-      McpExchange exchange, McpNotify notify,
+      pike::EventLoop& loop, McpExchange exchange, McpNotify notify,
       std::chrono::milliseconds initialize_timeout, VoidCallback on_complete);
 
   // Every tools/list page: cursor pagination bounded at 64 pages, a
-  // duplicated name keeping its first occurrence.
+  // duplicated name keeping its first occurrence. Allocates a single outer
+  // `OpId` on `loop` that completes only when the final page finishes.
   [[nodiscard]] pike::AsyncOp StartDiscoverTools(
-      McpExchange exchange, std::chrono::milliseconds timeout,
-      VoidCallback on_complete);
+      pike::EventLoop& loop, McpExchange exchange,
+      std::chrono::milliseconds timeout, VoidCallback on_complete);
 
   // One tools/call against a discovered tool. `arguments_json` must be a
   // JSON object (empty text means "{}").

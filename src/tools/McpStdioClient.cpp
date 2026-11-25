@@ -16,6 +16,10 @@
 namespace pike::tools {
 namespace {
 
+constexpr std::size_t kMinOutboundBufferBytes = std::size_t{4} << 20;
+constexpr std::size_t kHardMaxOutboundBufferBytes = std::size_t{16} << 20;
+constexpr std::size_t kHardMaxStderrBytes = std::size_t{1} << 20;
+
 std::string ExitDescription(const ProcDriver::Outcome& outcome) {
   switch (outcome.reason) {
     case ProcDriver::ExitReason::kExited:
@@ -132,8 +136,9 @@ struct McpStdioClient::Impl {
     });
 
     pending_requests.emplace(id, req);
-    AppendOutbound(frame);
-    FlushOutbound();
+    if (!QueueOutbound(frame)) {
+      return pike::AsyncOp{.op = op};
+    }
 
     return pike::AsyncOp{
         .op = op,
@@ -160,8 +165,7 @@ struct McpStdioClient::Impl {
 
   [[nodiscard]] pike::AsyncOp StartNotify(std::string_view frame,
                                           McpNotifyCallback on_complete) {
-    AppendOutbound(frame);
-    FlushOutbound();
+    (void)QueueOutbound(frame);
     if (peer.Ended()) {
       if (on_complete) {
         on_complete(std::unexpected(peer.TerminalError().value_or(peer.Error(
@@ -183,10 +187,34 @@ struct McpStdioClient::Impl {
 
   // ---- pipe internals ----
 
-  void AppendOutbound(std::string_view frame) {
+  [[nodiscard]] std::size_t MaxOutboundBytes() const noexcept {
+    const std::size_t scaled =
+        config.max_frame_bytes > (kHardMaxOutboundBufferBytes / 2)
+            ? kHardMaxOutboundBufferBytes
+            : config.max_frame_bytes * 2;
+    return std::clamp<std::size_t>(scaled, kMinOutboundBufferBytes,
+                                   kHardMaxOutboundBufferBytes);
+  }
+
+  bool QueueOutbound(std::string_view frame) {
+    if (!outbound.empty()) {
+      FlushOutbound();
+      if (peer.Ended()) {
+        return false;
+      }
+    }
+    const std::size_t max_outbound = MaxOutboundBytes();
+    if (frame.size() >= max_outbound ||
+        outbound.size() + frame.size() + 1 > max_outbound) {
+      FailClient(peer.Error(McpErrorKind::kTransportClosed,
+                            "MCP stdio outbound buffer exceeded limit"));
+      return false;
+    }
     recorder.RecordFrame(frame);
     outbound.append(frame);
     outbound.push_back('\n');
+    FlushOutbound();
+    return !peer.Ended();
   }
 
   void FailAllPending(const McpProtocolError& error) {
@@ -248,28 +276,52 @@ struct McpStdioClient::Impl {
     if (data.empty()) {
       return;
     }
-    const std::size_t cap = config.max_stderr_bytes;
-    stderr_partial.append(data);
+    const std::size_t cap =
+        std::min<std::size_t>(config.max_stderr_bytes, kHardMaxStderrBytes);
+    if (cap == 0) {
+      stderr_buffer.clear();
+      stderr_lines.clear();
+      return;
+    }
+    if (data.size() > cap) {
+      data = data.substr(data.size() - cap);
+      stderr_buffer.clear();
+      stderr_lines.clear();
+    } else if (stderr_buffer.size() + data.size() > cap * 2) {
+      const std::size_t keep =
+          cap > data.size() ? (cap - data.size()) : std::size_t{0};
+      if (keep == 0) {
+        stderr_buffer.clear();
+      } else if (stderr_buffer.size() > keep) {
+        stderr_buffer.erase(0, stderr_buffer.size() - keep);
+      }
+    }
+    stderr_buffer.append(data);
     std::size_t start = 0;
     while (true) {
-      const std::size_t newline = stderr_partial.find('\n', start);
+      const std::size_t newline = stderr_buffer.find('\n', start);
       if (newline == std::string::npos) {
         break;
       }
       std::size_t end = newline;
-      if (end > start && stderr_partial[end - 1] == '\r') {
+      if (end > start && stderr_buffer[end - 1] == '\r') {
         --end;
       }
-      stderr_lines.emplace_back(stderr_partial, start, end - start);
+      std::string_view line_sv =
+          std::string_view{stderr_buffer}.substr(start, end - start);
+      if (line_sv.size() > cap) {
+        line_sv = line_sv.substr(line_sv.size() - cap);
+      }
+      stderr_lines.emplace_back(line_sv);
       start = newline + 1;
     }
     if (start > 0) {
-      stderr_partial.erase(0, start);
+      stderr_buffer.erase(0, start);
     }
-    if (stderr_partial.size() > cap) {
-      stderr_partial.erase(0, stderr_partial.size() - cap);
+    if (stderr_buffer.size() > cap) {
+      stderr_buffer.erase(0, stderr_buffer.size() - cap);
     }
-    std::size_t total = stderr_partial.size();
+    std::size_t total = stderr_buffer.size();
     for (const std::string& line : stderr_lines) {
       total += line.size() + 1;
     }
@@ -312,8 +364,7 @@ struct McpStdioClient::Impl {
           FailClient(peer.RejectIncoming(std::move(reply.error())));
           return;
         }
-        AppendOutbound(*reply);
-        FlushOutbound();
+        (void)QueueOutbound(*reply);
         return;
       }
       case McpIncoming::Kind::kResponse: {
@@ -418,7 +469,7 @@ struct McpStdioClient::Impl {
     server_exited = false;
     stop_started = false;
     stderr_lines.clear();
-    stderr_partial.clear();
+    stderr_buffer.clear();
     outbound.clear();
     pending_requests.clear();
     abandoned_ids.clear();
@@ -501,7 +552,7 @@ struct McpStdioClient::Impl {
   template <typename StartStatePtr>
   pike::AsyncOp StartHandshakeAndDiscover(pike::OpId op, StartStatePtr state) {
     state->active = peer.StartInitializeHandshake(
-        MakeExchange(), MakeNotify(), config.initialize_timeout,
+        loop, MakeExchange(), MakeNotify(), config.initialize_timeout,
         [this, state](McpResult<void> handshake) {
           if (!*state->alive || state->done) {
             return;
@@ -512,7 +563,7 @@ struct McpStdioClient::Impl {
             return;
           }
           state->active = peer.StartDiscoverTools(
-              MakeExchange(), config.request_timeout,
+              loop, MakeExchange(), config.request_timeout,
               [this, state](McpResult<void> discovered) {
                 if (!*state->alive || state->done) {
                   return;
@@ -591,7 +642,7 @@ struct McpStdioClient::Impl {
   McpServerConfig config{};
   McpPeer peer{"", McpViolationPolicy::kEnd};
   std::vector<std::string> stderr_lines{};
-  std::string stderr_partial{};
+  std::string stderr_buffer{};
   McpFrameDecoder decoder{};
   McpStdioRecorder recorder{};
   std::string outbound{};

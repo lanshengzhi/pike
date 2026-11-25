@@ -3,10 +3,10 @@
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelMessage.hpp"
-#include "pike/code_intel/LspDiagnosticsBridge.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LinuxSandbox.hpp"
+#include "pike/support/OffloadPool.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/support/Task.hpp"
 
@@ -209,9 +209,6 @@ class ToolPipeline {
   using BackgroundProcessObserver = std::function<void(
       const std::vector<BackgroundProcessInfo>& active_processes,
       const std::optional<BackgroundProcessCompletion>& completed)>;
-  using DiagnosticProvider = std::function<
-      pike::Task<pike::Result<std::vector<pike::code_intel::LspDiagnostic>>>(
-          const std::string& file_path, std::string_view content)>;
   using SubagentDelegateCallback =
       std::move_only_function<void(pike::Result<SubagentRunResult>)>;
   using SubagentDelegateHandler = std::function<pike::AsyncOp(
@@ -237,9 +234,9 @@ class ToolPipeline {
     ToolsActivatedObserver tools_activated_observer{};
     SessionSearchHandler session_search_handler{};
     BackgroundProcessObserver background_process_observer{};
-    DiagnosticProvider diagnostic_provider{};
     SubagentDelegateHandler subagent_delegate_handler{};
     SubagentWaitHandler subagent_wait_handler{};
+    pike::OffloadPool* offload_pool{nullptr};
   };
 
   ToolPipeline(pike::EventLoop& loop, Config config);
@@ -286,11 +283,8 @@ class ToolPipeline {
   void SetToolsActivatedObserver(ToolsActivatedObserver observer);
   void SetSessionSearchHandler(SessionSearchHandler handler);
   void SetBackgroundProcessObserver(BackgroundProcessObserver observer);
-  void SetDiagnosticProvider(DiagnosticProvider provider);
   void SetSubagentHandlers(SubagentDelegateHandler delegate_handler,
                            SubagentWaitHandler wait_handler);
-  void AttachLspDiagnosticsBridge(
-      std::shared_ptr<pike::code_intel::LspDiagnosticsBridge> bridge);
 
   [[nodiscard]] std::vector<BackgroundProcessInfo> ListBackgroundProcesses()
       const;

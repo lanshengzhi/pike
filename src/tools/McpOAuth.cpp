@@ -41,6 +41,7 @@ namespace {
 
 constexpr std::string_view kFormContentType =
     "application/x-www-form-urlencoded";
+constexpr std::size_t kMaxOAuthResponseBytes = std::size_t{1} << 20;
 
 }  // namespace
 
@@ -167,7 +168,7 @@ struct McpOAuthSession::Impl {
 
     auto cb_holder = std::make_shared<FormCallback>(std::move(on_complete));
     auto started = http.StartBuffered(
-        std::move(request), 0,
+        std::move(request), kMaxOAuthResponseBytes,
         [cb_holder](Result<pike::HttpResponse> response) {
           FormCallback cb = std::move(*cb_holder);
           if (!cb) {
@@ -175,6 +176,12 @@ struct McpOAuthSession::Impl {
           }
           if (!response.has_value()) {
             cb(std::unexpected(std::move(response.error())));
+            return;
+          }
+          if (response->truncated) {
+            cb(Fail(ErrorCode::kProtocolError,
+                    "OAuth token endpoint response exceeded " +
+                        std::to_string(kMaxOAuthResponseBytes) + " bytes"));
             return;
           }
           cb(FormResponse{.status = response->http_status,
@@ -348,6 +355,7 @@ struct McpOAuthSession::Impl {
   struct AuthState : std::enable_shared_from_this<AuthState> {
     Impl* impl{nullptr};
     std::shared_ptr<bool> alive{};
+    pike::OpId outer_op{0};
     std::unique_ptr<detail::LoopbackListener> listener{};
     std::string redirect_uri{};
     std::string verifier{};
@@ -363,9 +371,14 @@ struct McpOAuthSession::Impl {
       done = true;
       listener.reset();
       token_op = {};
+      pike::EventLoop* loop_ptr = *alive ? &impl->loop : nullptr;
+      const pike::OpId op_id = outer_op;
       RecoverCallback cb = std::move(on_complete);
       if (cb) {
         cb(std::move(result));
+      }
+      if (loop_ptr != nullptr && op_id != 0) {
+        loop_ptr->Complete(op_id);
       }
     }
 
@@ -430,39 +443,37 @@ struct McpOAuthSession::Impl {
 
   [[nodiscard]] pike::AsyncOp StartAuthorizeInteractive(
       RecoverCallback on_complete) {
+    const pike::OpId outer_op = loop.CreateOp();
+    auto fail_early = [&](McpProtocolError err) -> pike::AsyncOp {
+      if (on_complete) {
+        on_complete(std::unexpected(std::move(err)));
+      }
+      loop.Complete(outer_op);
+      return pike::AsyncOp{.op = outer_op};
+    };
+
     const Status valid = Validate(true);
     if (!valid.has_value()) {
-      if (on_complete) {
-        on_complete(std::unexpected(
-            MakeError(McpErrorKind::kProtocolError, valid.error().message)));
-      }
-      return {};
+      return fail_early(
+          MakeError(McpErrorKind::kProtocolError, valid.error().message));
     }
     auto verifier = detail::GenerateCodeVerifier();
     if (!verifier.has_value()) {
-      if (on_complete) {
-        on_complete(std::unexpected(MapTokenError(verifier.error())));
-      }
-      return {};
+      return fail_early(MapTokenError(verifier.error()));
     }
     auto state_token = detail::GenerateOAuthState();
     if (!state_token.has_value()) {
-      if (on_complete) {
-        on_complete(std::unexpected(MapTokenError(state_token.error())));
-      }
-      return {};
+      return fail_early(MapTokenError(state_token.error()));
     }
     auto listener = detail::LoopbackListener::Bind(loop);
     if (!listener.has_value()) {
-      if (on_complete) {
-        on_complete(std::unexpected(MapTokenError(listener.error())));
-      }
-      return {};
+      return fail_early(MapTokenError(listener.error()));
     }
 
     auto auth = std::make_shared<AuthState>();
     auth->impl = this;
     auth->alive = alive;
+    auth->outer_op = outer_op;
     auth->listener = std::move(*listener);
     auth->redirect_uri = auth->listener->RedirectUri();
     auth->verifier = std::move(*verifier);
@@ -483,7 +494,7 @@ struct McpOAuthSession::Impl {
         });
 
     return pike::AsyncOp{
-        .op = 0,
+        .op = outer_op,
         .cancel =
             [auth]() {
               if (!*auth->alive || auth->done) {

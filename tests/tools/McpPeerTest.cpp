@@ -104,19 +104,25 @@ McpNotify OkNotify() {
 McpResult<void> RunHandshake(McpPeer& peer, McpExchange exchange,
                              McpNotify notify,
                              std::chrono::milliseconds timeout) {
+  pike::EventLoop loop;
   McpResult<void> result;
-  (void)peer.StartInitializeHandshake(
-      std::move(exchange), std::move(notify), timeout,
+  const pike::AsyncOp op = peer.StartInitializeHandshake(
+      loop, std::move(exchange), std::move(notify), timeout,
       [&result](McpResult<void> res) { result = std::move(res); });
+  CHECK(op.op != 0);
+  CHECK(loop.IsComplete(op.op));
   return result;
 }
 
 McpResult<void> RunDiscover(McpPeer& peer, McpExchange exchange,
                             std::chrono::milliseconds timeout) {
+  pike::EventLoop loop;
   McpResult<void> result;
-  (void)peer.StartDiscoverTools(
-      std::move(exchange), timeout,
+  const pike::AsyncOp op = peer.StartDiscoverTools(
+      loop, std::move(exchange), timeout,
       [&result](McpResult<void> res) { result = std::move(res); });
+  CHECK(op.op != 0);
+  CHECK(loop.IsComplete(op.op));
   return result;
 }
 
@@ -377,4 +383,102 @@ TEST_CASE(
   CHECK(bad.error().message == "MCP server timeouts must be positive");
   CHECK(!pike::tools::ValidateMcpTimeouts(5000ms, 0ms).has_value());
   CHECK(pike::tools::ValidateMcpTimeouts(5000ms, 30000ms).has_value());
+}
+
+TEST_CASE(
+    "McpPeer outer OpId completes only after multi-step handshake and final "
+    "pagination page") {
+  pike::EventLoop loop;
+  McpPeer peer{"async-ops", McpViolationPolicy::kTolerate};
+
+  pike::tools::McpExchangeCallback pending_init{};
+  pike::tools::McpNotifyCallback pending_notify{};
+  bool handshake_done = false;
+
+  const pike::AsyncOp hs_op = peer.StartInitializeHandshake(
+      loop,
+      [&](std::int64_t id, McpRequestKind, std::string_view, std::string_view,
+          std::chrono::milliseconds,
+          pike::tools::McpExchangeCallback cb) -> pike::AsyncOp {
+        const pike::OpId inner = loop.CreateOp();
+        pending_init = [&, id, inner,
+                        cb = std::move(cb)](McpResult<McpIncoming> r) mutable {
+          cb(std::move(r));
+          loop.Complete(inner);
+        };
+        (void)id;
+        return pike::AsyncOp{.op = inner};
+      },
+      [&](std::string_view,
+          pike::tools::McpNotifyCallback cb) -> pike::AsyncOp {
+        const pike::OpId inner = loop.CreateOp();
+        pending_notify = [&, inner,
+                          cb = std::move(cb)](McpResult<void> r) mutable {
+          cb(std::move(r));
+          loop.Complete(inner);
+        };
+        return pike::AsyncOp{.op = inner};
+      },
+      5000ms,
+      [&](McpResult<void> res) {
+        REQUIRE(res.has_value());
+        handshake_done = true;
+      });
+
+  REQUIRE(hs_op.op != 0);
+  CHECK_FALSE(loop.IsComplete(hs_op.op));
+  REQUIRE(static_cast<bool>(pending_init));
+
+  // Completing step 1 (`initialize` RPC) must NOT prematurely complete hs_op!
+  pending_init(Response(1, std::string{kInitializeResult}));
+  CHECK_FALSE(handshake_done);
+  CHECK_FALSE(loop.IsComplete(hs_op.op));
+  REQUIRE(static_cast<bool>(pending_notify));
+
+  // Completing step 2 (`notifications/initialized`) completes hs_op.
+  pending_notify({});
+  CHECK(handshake_done);
+  CHECK(loop.IsComplete(hs_op.op));
+
+  peer.MarkRunning();
+
+  pike::tools::McpExchangeCallback pending_page{};
+  std::int64_t last_page_id = 0;
+  bool discover_done = false;
+  const pike::AsyncOp disc_op = peer.StartDiscoverTools(
+      loop,
+      [&](std::int64_t id, McpRequestKind, std::string_view, std::string_view,
+          std::chrono::milliseconds,
+          pike::tools::McpExchangeCallback cb) -> pike::AsyncOp {
+        const pike::OpId inner = loop.CreateOp();
+        last_page_id = id;
+        pending_page = [&, inner,
+                        cb = std::move(cb)](McpResult<McpIncoming> r) mutable {
+          cb(std::move(r));
+          loop.Complete(inner);
+        };
+        return pike::AsyncOp{.op = inner};
+      },
+      5000ms,
+      [&](McpResult<void> res) {
+        REQUIRE(res.has_value());
+        discover_done = true;
+      });
+
+  REQUIRE(disc_op.op != 0);
+  CHECK_FALSE(loop.IsComplete(disc_op.op));
+
+  // Completing page 1 (`nextCursor: "page-2"`) must NOT complete disc_op!
+  auto page1_cb = std::move(pending_page);
+  page1_cb(Response(last_page_id, std::string{kToolsPageOne}));
+  CHECK_FALSE(discover_done);
+  CHECK_FALSE(loop.IsComplete(disc_op.op));
+  REQUIRE(static_cast<bool>(pending_page));
+
+  // Completing final page 2 (`nextCursor: ""`) completes disc_op.
+  auto page2_cb = std::move(pending_page);
+  page2_cb(Response(last_page_id, std::string{kToolsPageTwo}));
+  CHECK(discover_done);
+  CHECK(loop.IsComplete(disc_op.op));
+  CHECK(peer.Tools().size() == 2);
 }

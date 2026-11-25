@@ -47,12 +47,14 @@ struct ProcessListWire {
 namespace {
 
 constexpr pike::EventLoop::Milliseconds kInteractiveOutputSettle{40};
+constexpr std::size_t kTailRingBytes = 4096;
+constexpr std::size_t kMaxPendingStdinBytes = std::size_t{256} * 1024;
 
 pike::LinuxSandboxSpec BuildEffectiveSandboxSpec(
     const ToolPipeline::Config& config,
     std::optional<bool> allow_network_override) {
   pike::LinuxSandboxSpec spec = config.sandbox;
-  if (spec.workspace_root.empty()) {
+  if (spec.workspace_root.empty() && spec.readable_paths.empty()) {
     spec.workspace_root = config.workspace_root;
   }
   if (allow_network_override.has_value()) {
@@ -64,11 +66,55 @@ pike::LinuxSandboxSpec BuildEffectiveSandboxSpec(
   return spec;
 }
 
-std::string TailSnippet(std::string_view text, std::size_t max_bytes = 2048) {
+std::string TailSnippet(std::string_view text,
+                        std::size_t max_bytes = kTailRingBytes) {
   if (text.size() <= max_bytes) {
     return detail::SanitizeUtf8(text);
   }
   return detail::SanitizeUtf8(text.substr(text.size() - max_bytes));
+}
+
+void AppendTailRing(std::string& ring, std::string_view chunk) {
+  if (chunk.empty()) {
+    return;
+  }
+  if (chunk.size() >= kTailRingBytes) {
+    ring.assign(chunk.substr(chunk.size() - kTailRingBytes));
+    return;
+  }
+  if (ring.size() + chunk.size() > kTailRingBytes) {
+    const std::size_t drop = (ring.size() + chunk.size()) - kTailRingBytes;
+    ring.erase(0, drop);
+  }
+  ring.append(chunk);
+}
+
+std::size_t IncompleteUtf8SuffixLength(std::string_view buf) noexcept {
+  if (buf.empty()) {
+    return 0;
+  }
+  const std::size_t max_back = std::min<std::size_t>(buf.size(), 3);
+  for (std::size_t back = 1; back <= max_back; ++back) {
+    const auto byte = static_cast<unsigned char>(buf[buf.size() - back]);
+    if ((byte & 0x80U) == 0U) {
+      return 0;
+    }
+    if ((byte & 0xC0U) == 0x80U) {
+      continue;
+    }
+    std::size_t expected = 0;
+    if ((byte & 0xE0U) == 0xC0U) {
+      expected = 2;
+    } else if ((byte & 0xF0U) == 0xE0U) {
+      expected = 3;
+    } else if ((byte & 0xF8U) == 0xF0U) {
+      expected = 4;
+    } else {
+      return 0;
+    }
+    return back < expected ? back : 0;
+  }
+  return 0;
 }
 
 std::string FormatSessionOutcomeText(std::string_view session_id, bool running,
@@ -119,7 +165,7 @@ struct PtySessionManager::Impl
     pike::OpId proc_op{0};
     std::size_t max_buffer_bytes{1U << 20};
     std::string buffer{};
-    std::size_t read_cursor{0};
+    std::string tail_ring{};
     std::string pending_stdin{};
 
     // Active foreground waiter (`exec_command` or `write_stdin`)
@@ -215,6 +261,7 @@ struct PtySessionManager::Impl
     if (chunk.empty()) {
       return;
     }
+    AppendTailRing(s->tail_ring, chunk);
     if (s->buffer.size() < s->max_buffer_bytes) {
       const std::size_t room = s->max_buffer_bytes - s->buffer.size();
       s->buffer.append(chunk.substr(0, std::min(room, chunk.size())));
@@ -268,15 +315,14 @@ struct PtySessionManager::Impl
     if (s->backgrounded) {
       std::optional<BackgroundProcessCompletion> comp{};
       if (!s->explicitly_killed && !was_waiting) {
-        const std::string_view unread =
-            s->read_cursor < s->buffer.size()
-                ? std::string_view{s->buffer}.substr(s->read_cursor)
-                : std::string_view{s->buffer};
+        const std::string_view tail_src = !s->buffer.empty()
+                                              ? std::string_view{s->buffer}
+                                              : std::string_view{s->tail_ring};
         comp = BackgroundProcessCompletion{
             .session_id = s->session_id,
             .command = s->command,
             .exit_code = s->exit_code,
-            .output_tail = TailSnippet(unread),
+            .output_tail = TailSnippet(tail_src),
         };
       }
       NotifyBackgroundObserver({}, comp);
@@ -284,12 +330,18 @@ struct PtySessionManager::Impl
   }
 
   std::string ConsumeIncrementalOutput(SessionEntry& s) {
-    if (s.read_cursor >= s.buffer.size()) {
+    if (s.buffer.empty()) {
+      return {};
+    }
+    const std::size_t keep_tail =
+        s.running ? IncompleteUtf8SuffixLength(s.buffer) : 0;
+    const std::size_t take_bytes = s.buffer.size() - keep_tail;
+    if (take_bytes == 0) {
       return {};
     }
     std::string chunk =
-        detail::SanitizeUtf8(std::string_view{s.buffer}.substr(s.read_cursor));
-    s.read_cursor = s.buffer.size();
+        detail::SanitizeUtf8(std::string_view{s.buffer}.substr(0, take_bytes));
+    s.buffer.erase(0, take_bytes);
     return chunk;
   }
 };
@@ -516,6 +568,19 @@ pike::AsyncOp PtySessionManager::StartWriteStdin(
   }
 
   if (entry->running && !args.chars.empty()) {
+    impl_->FlushPendingStdin(*entry);
+    if (args.chars.size() > kMaxPendingStdinBytes ||
+        entry->pending_stdin.size() + args.chars.size() >
+            kMaxPendingStdinBytes) {
+      if (on_complete) {
+        on_complete(detail::FailOutcome(
+            request,
+            pike::MakeError(
+                pike::ErrorCode::kToolExecutionFailed,
+                "write_stdin: pending stdin buffer exceeded 256 KiB limit")));
+      }
+      return {};
+    }
     entry->pending_stdin.append(args.chars);
     impl_->FlushPendingStdin(*entry);
   }

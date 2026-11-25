@@ -3,6 +3,7 @@
 #include "BuiltinFileTools.hpp"
 #include "PtySessionManager.hpp"
 #include "ToolWireSchemas.hpp"
+#include "pike/code_intel/SymbolIndex.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -78,7 +79,7 @@ struct ToolPipeline::Impl {
   [[nodiscard]] pike::AsyncOp StartWriteStdinCall(
       const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
       SingleToolCallback on_complete);
-  [[nodiscard]] pike::AsyncOp StartMutatingFileCall(
+  [[nodiscard]] pike::AsyncOp StartOffloadedFileMutationCall(
       const detail::ValidatedCall& call, SingleToolCallback on_complete);
   [[nodiscard]] pike::AsyncOp StartDelegateAgentCall(
       const detail::ValidatedCall& call, SingleToolCallback on_complete);
@@ -94,6 +95,7 @@ struct ToolPipeline::Impl {
   Config config;
   pike::ProcDriver procs;
   PtySessionManager pty_sessions;
+  pike::code_intel::SymbolCache symbol_cache{};
   std::optional<pike::Error> config_error;
   ToolSelectionOptions selection{};
   std::vector<std::string> active_tools{};

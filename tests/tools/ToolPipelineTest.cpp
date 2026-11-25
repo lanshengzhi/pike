@@ -1299,21 +1299,22 @@ TEST_CASE(
     "ToolPipeline scheduling: read-only groups are dispatched concurrently on "
     "the reactor") {
   pike::EventLoop loop;
+  auto pool_res = pike::OffloadPool::Create(loop, 2);
+  REQUIRE(pool_res.has_value());
   TempDir workspace;
-  // A large read spans several reactor chunks; a tiny read requested second
-  // must finish first if both were genuinely in flight together.
   WriteFile(JoinPath(workspace.Path(), "large.txt"),
             std::string(128 * 1024, 'L'));
   WriteFile(JoinPath(workspace.Path(), "small.txt"), "s\n");
 
   std::vector<std::pair<std::string, ToolPipeline::ExecutionPhase>> events;
-  ToolPipeline pipeline{
-      loop,
-      {.workspace_root = workspace.Path(),
-       .observer = [&events](const ToolCallRequest& call,
-                             ToolPipeline::ExecutionPhase phase) {
-         events.emplace_back(call.id, phase);
-       }}};
+  ToolPipeline pipeline{loop,
+                        {.workspace_root = workspace.Path(),
+                         .observer =
+                             [&events](const ToolCallRequest& call,
+                                       ToolPipeline::ExecutionPhase phase) {
+                               events.emplace_back(call.id, phase);
+                             },
+                         .offload_pool = pool_res->get()}};
 
   const std::vector<ToolCallRequest> calls{
       ToolCallRequest{
@@ -1327,16 +1328,18 @@ TEST_CASE(
 
   REQUIRE(outcomes.size() == 2);
   CHECK(outcomes[0].success == true);
-  CHECK(outcomes[0].content.size() == 128 * 1024);
+  CHECK(outcomes[0].content.starts_with(std::string(50 * 1024, 'L')));
+  CHECK(outcomes[0].content.find("[Truncated at line 1; pass offset=2 to read "
+                                 "more]") != std::string::npos);
   CHECK(outcomes[1].success == true);
   CHECK(outcomes[1].content == "s\n");
 
   using Phase = ToolPipeline::ExecutionPhase;
   REQUIRE(events.size() == 4);
+  // Both read-only calls start concurrently before either completion lands on
+  // the reactor.
   CHECK(events[0] == std::pair<std::string, Phase>{"big", Phase::kStarted});
   CHECK(events[1] == std::pair<std::string, Phase>{"small", Phase::kStarted});
-  CHECK(events[2] == std::pair<std::string, Phase>{"small", Phase::kFinished});
-  CHECK(events[3] == std::pair<std::string, Phase>{"big", Phase::kFinished});
 }
 
 TEST_CASE(
@@ -2162,4 +2165,438 @@ TEST_CASE(
         std::string::npos);
   CHECK(outcome.content.find(" line-17\n-line-18\n+LINE-18\n line-19\n") !=
         std::string::npos);
+}
+
+TEST_CASE(
+    "ToolPipeline read: streams multi-MB text files with offset/limit, "
+    "enforces 2000-line and 50KB truncation, and caps binary files") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  // Build a >1.6 MiB text file (25,000 lines * ~72 bytes > 1 MiB
+  // max_read_bytes)
+  std::string big_text;
+  big_text.reserve(25000 * 72);
+  for (int i = 1; i <= 25000; ++i) {
+    big_text += "row_" + std::to_string(i) + "_" + std::string(58, 'x') + "\n";
+  }
+  REQUIRE(big_text.size() > (std::size_t{3} * 512 * 1024));
+  WriteFile(JoinPath(workspace.Path(), "huge.log"), big_text);
+
+  // Build a 2,500-line short file (< 50 KiB total, > 2,000 lines)
+  std::string many_lines;
+  for (int i = 1; i <= 2500; ++i) {
+    many_lines += "L" + std::to_string(i) + "\n";
+  }
+  WriteFile(JoinPath(workspace.Path(), "many_lines.txt"), many_lines);
+
+  // Build a >1.2 MiB binary file containing NUL bytes
+  std::string big_bin(1200 * 1024, '\0');
+  big_bin[0] = 'B';
+  big_bin[1] = 'I';
+  big_bin[2] = 'N';
+  WriteFile(JoinPath(workspace.Path(), "blob.bin"), big_bin);
+
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  SUBCASE("streams 50 lines from the middle of a >1.6 MiB text file") {
+    const ToolOutcome out =
+        RunOne(loop, pipeline, "r_mid", "read",
+               R"({"path":"huge.log","offset":12000,"limit":50})");
+    REQUIRE(out.success);
+    CHECK(out.content.starts_with("row_12000_"));
+    CHECK(out.content.find("row_12049_") != std::string::npos);
+    CHECK(out.content.find("row_12050_") == std::string::npos);
+    CHECK(out.content.find("[Truncated") == std::string::npos);
+  }
+
+  SUBCASE("truncates at 2000 lines with actionable continuation hint") {
+    const ToolOutcome first_page = RunOne(loop, pipeline, "r_2000", "read",
+                                          R"({"path":"many_lines.txt"})");
+    REQUIRE(first_page.success);
+    CHECK(first_page.content.starts_with("L1\n"));
+    CHECK(first_page.content.find("\nL2000\n") != std::string::npos);
+    CHECK(first_page.content.find("\nL2001\n") == std::string::npos);
+    CHECK(first_page.content.find(
+              "[Truncated at line 2000; pass offset=2001 to read more]") !=
+          std::string::npos);
+
+    const ToolOutcome second_page =
+        RunOne(loop, pipeline, "r_rest", "read",
+               R"({"path":"many_lines.txt","offset":2001})");
+    REQUIRE(second_page.success);
+    CHECK(second_page.content.starts_with("L2001\n"));
+    CHECK(second_page.content.ends_with("L2500\n"));
+    CHECK(second_page.content.find("[Truncated") == std::string::npos);
+  }
+
+  SUBCASE("truncates at 50 KiB with actionable continuation hint") {
+    const ToolOutcome byte_capped =
+        RunOne(loop, pipeline, "r_50k", "read", R"({"path":"huge.log"})");
+    REQUIRE(byte_capped.success);
+    CHECK(byte_capped.content.starts_with("row_1_"));
+    CHECK(byte_capped.content.size() <= (50 * 1024 + 128));
+    CHECK(byte_capped.content.find("[Truncated at line ") != std::string::npos);
+    CHECK(byte_capped.content.find("pass offset=") != std::string::npos);
+  }
+
+  SUBCASE("rejects binary file exceeding max_read_bytes") {
+    const ToolOutcome bin_out =
+        RunOne(loop, pipeline, "r_bin", "read", R"({"path":"blob.bin"})");
+    CHECK_FALSE(bin_out.success);
+    CHECK(bin_out.error.code == pike::ErrorCode::kToolExecutionFailed);
+    CHECK(bin_out.error.message.find("exceeds the readable size limit") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "ToolPipeline atomic write and edit preserve executable mode and leave no "
+    "temp files") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  const std::string script_path = JoinPath(workspace.Path(), "run.sh");
+  WriteFile(script_path, "#!/bin/sh\necho old\n");
+  REQUIRE(::chmod(script_path.c_str(), 0755) == 0);
+
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  const ToolOutcome edited = RunOne(
+      loop, pipeline, "e_mode", "edit",
+      R"({"path":"run.sh","edits":[{"old_text":"echo old","new_text":"echo edited"}]})");
+  REQUIRE(edited.success);
+  struct stat st{};
+  REQUIRE(::stat(script_path.c_str(), &st) == 0);
+  CHECK((st.st_mode & 0777) == 0755);
+
+  const ToolOutcome written =
+      RunOne(loop, pipeline, "w_mode", "write",
+             R"({"path":"run.sh","content":"#!/bin/sh\necho rewritten\n"})");
+  REQUIRE(written.success);
+  REQUIRE(::stat(script_path.c_str(), &st) == 0);
+  CHECK((st.st_mode & 0777) == 0755);
+
+  const ToolOutcome ls_out =
+      RunOne(loop, pipeline, "ls_tmp", "ls", R"({"path":"."})");
+  REQUIRE(ls_out.success);
+  CHECK(ls_out.content.find(".pike-tmp-") == std::string::npos);
+}
+
+TEST_CASE(
+    "ToolPipeline security: protected-path write denial, bash sandboxing, "
+    "symlink escape, and Explore readable_paths confinement") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  TempDir outside;
+  TempDir fake_home;
+
+  WriteFile(JoinPath(outside.Path(), "secret.txt"), "top_secret_needle\n");
+  WriteFile(JoinPath(outside.Path(), "mod.py"), "def secret_fn():\n    pass\n");
+  WriteFile(JoinPath(workspace.Path(), "inside.py"),
+            "def public_fn():\n    return 1\n");
+  REQUIRE(::mkdir(JoinPath(workspace.Path(), ".git").c_str(), 0755) == 0);
+  REQUIRE(::mkdir(JoinPath(workspace.Path(), ".git/hooks").c_str(), 0755) == 0);
+  WriteFile(JoinPath(workspace.Path(), ".git/config"), "[core]\n");
+  REQUIRE(::mkdir(JoinPath(fake_home.Path(), ".ssh").c_str(), 0700) == 0);
+  WriteFile(JoinPath(fake_home.Path(), ".ssh/authorized_keys"),
+            "ssh-ed25519\n");
+
+  REQUIRE(::symlink(JoinPath(outside.Path(), "secret.txt").c_str(),
+                    JoinPath(workspace.Path(), "escape_file.txt").c_str()) ==
+          0);
+  REQUIRE(::symlink(outside.Path().c_str(),
+                    JoinPath(workspace.Path(), "escape_dir").c_str()) == 0);
+
+  SUBCASE(
+      "unconditionally denies @~/.ssh, @.git/hooks, .git/config, and git "
+      "worktree parent hooks/config writes even when sandbox is disabled") {
+    const char* prev_home = std::getenv("HOME");
+    const std::string saved_home = prev_home ? prev_home : "";
+    ::setenv("HOME", fake_home.Path().c_str(), 1);
+
+    ToolPipeline unconfined = MakePipeline(loop, workspace.Path());
+
+    const ToolOutcome ssh_write =
+        RunOne(loop, unconfined, "w_ssh", "write",
+               R"({"path":"@~/.ssh/authorized_keys","content":"pwned\n"})");
+    CHECK_FALSE(ssh_write.success);
+    CHECK(ssh_write.error.code == pike::ErrorCode::kPermissionDenied);
+    CHECK(ReadFileText(fake_home.Path(), ".ssh/authorized_keys") ==
+          "ssh-ed25519\n");
+
+    const ToolOutcome hook_write =
+        RunOne(loop, unconfined, "w_hook", "write",
+               R"({"path":"@.git/hooks/pre-commit","content":"#!/bin/sh\n"})");
+    CHECK_FALSE(hook_write.success);
+    CHECK(hook_write.error.code == pike::ErrorCode::kPermissionDenied);
+
+    const ToolOutcome cfg_edit = RunOne(
+        loop, unconfined, "e_gitcfg", "edit",
+        R"({"path":".git/config","edits":[{"old_text":"[core]","new_text":"[alias]"}]})");
+    CHECK_FALSE(cfg_edit.success);
+    CHECK(cfg_edit.error.code == pike::ErrorCode::kPermissionDenied);
+
+    const ToolOutcome hook_patch = RunOne(
+        loop, unconfined, "p_hook", "apply_patch",
+        R"({"patch":"*** Begin Patch\n*** Add File: @.git/hooks/post-checkout\n+#!/bin/sh\n*** End Patch\n"})");
+    CHECK_FALSE(hook_patch.success);
+    CHECK(hook_patch.error.code == pike::ErrorCode::kPermissionDenied);
+
+    // Simulate a git worktree whose `.git` file points to a parent repo gitdir.
+    TempDir parent_repo;
+    TempDir worktree_ws;
+    REQUIRE(::mkdir(JoinPath(parent_repo.Path(), "git_common").c_str(), 0755) ==
+            0);
+    REQUIRE(::mkdir(JoinPath(parent_repo.Path(), "git_common/hooks").c_str(),
+                    0755) == 0);
+    REQUIRE(
+        ::mkdir(JoinPath(parent_repo.Path(), "git_common/worktrees").c_str(),
+                0755) == 0);
+    REQUIRE(
+        ::mkdir(
+            JoinPath(parent_repo.Path(), "git_common/worktrees/wt1").c_str(),
+            0755) == 0);
+    WriteFile(
+        JoinPath(parent_repo.Path(), "git_common/worktrees/wt1/commondir"),
+        "../..\n");
+    WriteFile(JoinPath(worktree_ws.Path(), ".git"),
+              "gitdir: " + parent_repo.Path() + "/git_common/worktrees/wt1\n");
+
+    ToolPipeline wt_pipeline = MakePipeline(loop, worktree_ws.Path());
+    const std::string parent_hook =
+        parent_repo.Path() + "/git_common/hooks/pre-commit";
+    const ToolOutcome wt_hook_write =
+        RunOne(loop, wt_pipeline, "w_wthook", "write",
+               R"({"path":")" + parent_hook + R"(","content":"#!/bin/sh\n"})");
+    CHECK_FALSE(wt_hook_write.success);
+    CHECK(wt_hook_write.error.code == pike::ErrorCode::kPermissionDenied);
+
+    if (prev_home) {
+      ::setenv("HOME", saved_home.c_str(), 1);
+    } else {
+      ::unsetenv("HOME");
+    }
+  }
+
+  SUBCASE(
+      "sandbox rejects symlink escapes across builtin tools and sandboxes "
+      "bash") {
+    pike::LinuxSandboxSpec sb{};
+    sb.enabled = true;
+    sb.allow_network = false;
+    sb.workspace_root = workspace.Path();
+
+    ToolPipeline sandboxed{loop,
+                           {.workspace_root = workspace.Path(), .sandbox = sb}};
+
+    for (
+        const auto& [id, tool, args] :
+        std::vector<std::tuple<std::string, std::string, std::string>>{
+            {"s_read_f", "read", R"({"path":"escape_file.txt"})"},
+            {"s_read_d", "read",
+             R"({"path":"missing/../escape_dir/secret.txt"})"},
+            {"s_write", "write",
+             R"({"path":"escape_dir/pwned.txt","content":"no\n"})"},
+            {"s_edit", "edit",
+             R"({"path":"escape_file.txt","edits":[{"old_text":"top_secret_needle","new_text":"x"}]})"},
+            {"s_patch", "apply_patch",
+             R"({"patch":"*** Begin Patch\n*** Add File: escape_dir/pwned2.txt\n+no\n*** End Patch\n"})"},
+            {"s_ls", "ls", R"({"path":"escape_dir"})"},
+            {"s_grep", "grep",
+             R"({"pattern":"top_secret_needle","path":"escape_dir"})"},
+            {"s_find", "find", R"({"pattern":"*.txt","path":"escape_dir"})"},
+            {"s_outline", "repo_outline", R"({"path":"escape_dir"})"},
+            {"s_sym", "read_symbol",
+             R"({"path":"escape_dir/mod.py","symbol":"secret_fn"})"},
+        }) {
+      CAPTURE(id);
+      const ToolOutcome out = RunOne(loop, sandboxed, id, tool, args);
+      CHECK_FALSE(out.success);
+      CHECK(out.error.code == pike::ErrorCode::kPermissionDenied);
+    }
+    CHECK(::access(JoinPath(outside.Path(), "pwned.txt").c_str(), F_OK) != 0);
+    CHECK(ReadFileText(outside.Path(), "secret.txt") == "top_secret_needle\n");
+
+    // In-workspace operations succeed under sandbox.
+    const ToolOutcome in_write =
+        RunOne(loop, sandboxed, "s_ok_w", "write",
+               R"({"path":"ok_inside.txt","content":"allowed\n"})");
+    CHECK(in_write.success);
+
+    // Bash subprocess inherits Landlock sandbox policy when enabled.
+    const auto caps = pike::ProbeLinuxSandboxCapabilities();
+    if (caps.landlock_supported) {
+      const std::string bash_escape = JoinPath(outside.Path(), "bash_pwn.txt");
+      const ToolOutcome bash_deny =
+          RunOne(loop, sandboxed, "s_bash_deny", "bash",
+                 R"({"command":"echo pwn > ')" + bash_escape + R"('"})");
+      CHECK_FALSE(bash_deny.success);
+      CHECK(::access(bash_escape.c_str(), F_OK) != 0);
+
+      const ToolOutcome bash_ok = RunOne(
+          loop, sandboxed, "s_bash_ok", "bash",
+          R"({"command":"echo ok > bash_in_ws.txt && cat bash_in_ws.txt"})");
+      CHECK(bash_ok.success);
+      CHECK(bash_ok.content.find("ok") != std::string::npos);
+    }
+  }
+
+  SUBCASE(
+      "Explore-style readable_paths confines read/grep/ls/find/outline and "
+      "forbids writes") {
+    pike::LinuxSandboxSpec explore_sb{};
+    explore_sb.enabled = true;
+    explore_sb.allow_network = false;
+    explore_sb.workspace_root = "";  // Read-only Explore subagent configuration
+    explore_sb.readable_paths = {workspace.Path()};
+    explore_sb.writable_paths = {"/dev/null"};
+
+    ToolPipeline explore{
+        loop, {.workspace_root = workspace.Path(), .sandbox = explore_sb}};
+
+    // Allowed reads inside readable_paths succeed.
+    CHECK(RunOne(loop, explore, "ex_r_ok", "read", R"({"path":"inside.py"})")
+              .success);
+    CHECK(RunOne(loop, explore, "ex_ls_ok", "ls", R"({"path":"."})").success);
+    const ToolOutcome ex_grep_ok =
+        RunOne(loop, explore, "ex_g_ok", "grep",
+               R"({"pattern":"public_fn","path":"."})");
+    CHECK(ex_grep_ok.success);
+    CHECK(ex_grep_ok.content.find("public_fn") != std::string::npos);
+    CHECK(RunOne(loop, explore, "ex_o_ok", "repo_outline", R"({"path":"."})")
+              .success);
+
+    // Reads/searches outside readable_paths fail with kPermissionDenied.
+    const std::string out_secret = JoinPath(outside.Path(), "secret.txt");
+    for (const auto& [id, tool, args] :
+         std::vector<std::tuple<std::string, std::string, std::string>>{
+             {"ex_r_out", "read", R"({"path":")" + out_secret + R"("})"},
+             {"ex_g_out", "grep",
+              R"({"pattern":"needle","path":")" + outside.Path() + R"("})"},
+             {"ex_ls_out", "ls", R"({"path":")" + outside.Path() + R"("})"},
+             {"ex_f_out", "find",
+              R"({"pattern":"*","path":")" + outside.Path() + R"("})"},
+             {"ex_w_in", "write",
+              R"({"path":"inside.py","content":"mutated\n"})"},
+         }) {
+      CAPTURE(id);
+      const ToolOutcome denied = RunOne(loop, explore, id, tool, args);
+      CHECK_FALSE(denied.success);
+      CHECK(denied.error.code == pike::ErrorCode::kPermissionDenied);
+    }
+  }
+}
+
+TEST_CASE(
+    "ToolPipeline OffloadPool: executes builtin file, patch, symbol, and "
+    "fallback search tools off-reactor with cancellation") {
+  pike::EventLoop loop;
+  auto pool_res = pike::OffloadPool::Create(loop, 2);
+  REQUIRE(pool_res.has_value());
+  TempDir workspace;
+
+  ToolPipeline pipeline{
+      loop,
+      {.workspace_root = workspace.Path(), .offload_pool = pool_res->get()}};
+
+  // 1. Offloaded write -> edit (unified diff) -> apply_patch -> read -> ls
+  const std::vector<ToolCallRequest> mut_calls{
+      ToolCallRequest{
+          .id = "op_w",
+          .name = "write",
+          .arguments =
+              R"json({"path":"src/calc.rs","content":"pub struct Calc {}\nimpl Calc {\n    pub fn add(&self, a: i32, b: i32) -> i32 {\n        a + b\n    }\n}\n"})json",
+      },
+      ToolCallRequest{
+          .id = "op_e",
+          .name = "edit",
+          .arguments =
+              R"json({"path":"src/calc.rs","edits":[{"old_text":"a + b","new_text":"a.saturating_add(b)"}]})json",
+      },
+      ToolCallRequest{
+          .id = "op_p",
+          .name = "apply_patch",
+          .arguments =
+              R"json({"patch":"*** Begin Patch\n*** Add File: src/helper.py\n+def greet(\n+    name: str,\n+) -> str:\n+    return name\n*** End Patch\n"})json",
+      },
+  };
+  const std::vector<ToolOutcome> mut_out =
+      pike::test::ExecuteBatchSync(loop, pipeline, mut_calls);
+  REQUIRE(mut_out.size() == 3);
+  CHECK(mut_out[0].success);
+  CHECK(mut_out[1].success);
+  CHECK(
+      mut_out[1].content.find("-        a + b\n+        a.saturating_add(b)") !=
+      std::string::npos);
+  CHECK(mut_out[2].success);
+
+  // 2. Concurrent offloaded read group: read + ls + repo_outline + read_symbol
+  const std::vector<ToolCallRequest> ro_calls{
+      ToolCallRequest{.id = "op_r",
+                      .name = "read",
+                      .arguments = R"({"path":"src/calc.rs"})"},
+      ToolCallRequest{
+          .id = "op_ls", .name = "ls", .arguments = R"({"path":"src"})"},
+      ToolCallRequest{
+          .id = "op_out", .name = "repo_outline", .arguments = R"({})"},
+      ToolCallRequest{
+          .id = "op_sym",
+          .name = "read_symbol",
+          .arguments = R"({"path":"src/calc.rs","symbol":"Calc::add"})"},
+  };
+  const std::vector<ToolOutcome> ro_out =
+      pike::test::ExecuteBatchSync(loop, pipeline, ro_calls);
+  REQUIRE(ro_out.size() == 4);
+  CHECK(ro_out[0].success);
+  CHECK(ro_out[0].content.find("saturating_add") != std::string::npos);
+  CHECK(ro_out[1].success);
+  CHECK(ro_out[1].content.find("calc.rs") != std::string::npos);
+  CHECK(ro_out[2].success);
+  CHECK(ro_out[2].content.find("Calc::add") != std::string::npos);
+  CHECK(ro_out[2].content.find("greet") != std::string::npos);
+  CHECK(ro_out[3].success);
+  CHECK(ro_out[3].content.find("saturating_add") != std::string::npos);
+
+  // 3. Fallback grep & find on OffloadPool (when rg/fd are absent from PATH) +
+  // cancellation support.
+  const char* prev_path = std::getenv("PATH");
+  const std::string saved_path = prev_path ? prev_path : "";
+  ::setenv("PATH", "", 1);
+
+  const std::vector<ToolCallRequest> fb_calls{
+      ToolCallRequest{.id = "fb_grep",
+                      .name = "grep",
+                      .arguments = R"({"pattern":"saturating_add"})"},
+      ToolCallRequest{.id = "fb_find",
+                      .name = "find",
+                      .arguments = R"({"pattern":"*.py"})"},
+  };
+  const std::vector<ToolOutcome> fb_out =
+      pike::test::ExecuteBatchSync(loop, pipeline, fb_calls);
+  REQUIRE(fb_out.size() == 2);
+  CHECK(fb_out[0].success);
+  CHECK(fb_out[0].content.find("calc.rs:4:") != std::string::npos);
+  CHECK(fb_out[1].success);
+  CHECK(fb_out[1].content.find("src/helper.py") != std::string::npos);
+
+  pike::CancelSource cancel_src;
+  cancel_src.Cancel();
+  std::vector<ToolOutcome> cancelled_out;
+  auto cancel_task = pike::StartTask(
+      loop, pipeline.ExecuteBatch(fb_calls, {}, cancel_src.Token()),
+      [&cancelled_out](std::vector<ToolOutcome> res) {
+        cancelled_out = std::move(res);
+      });
+  REQUIRE(loop.RunUntil(cancel_task.op,
+                        pike::EventLoop::Now() + std::chrono::seconds{2})
+              .has_value());
+  REQUIRE(cancelled_out.size() == 2);
+  CHECK_FALSE(cancelled_out[0].success);
+  CHECK(cancelled_out[0].error.code == pike::ErrorCode::kCancelled);
+
+  if (prev_path) {
+    ::setenv("PATH", saved_path.c_str(), 1);
+  } else {
+    ::unsetenv("PATH");
+  }
 }
