@@ -419,24 +419,12 @@ bool CommandPrefixOptionTakesValue(std::string_view prefix,
            option == "--output" || option == "-e" || option == "--error";
   }
   if (prefix == "xargs") {
-    static constexpr std::array<std::string_view, 17> kValueOptions = {
-        "-I",
-        "--replace",
-        "-E",
-        "--eof",
-        "-L",
-        "--max-lines",
-        "-n",
-        "--max-args",
-        "-P",
-        "--max-procs",
-        "-s",
-        "--max-chars",
-        "-a",
-        "--arg-file",
-        "-d",
-        "--delimiter",
-        "--process-slot-var",
+    static constexpr std::array<std::string_view, 15> kValueOptions = {
+        "-I",          "-E",          "-L",
+        "--max-lines", "-n",          "--max-args",
+        "-P",          "--max-procs", "-s",
+        "--max-chars", "-a",          "--arg-file",
+        "-d",          "--delimiter", "--process-slot-var",
     };
     return contains(kValueOptions);
   }

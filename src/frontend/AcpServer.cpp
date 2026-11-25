@@ -465,27 +465,27 @@ struct AcpServer::Impl {
   // Returns the synchronous Submit status; on failure `entry` is untracked.
   pike::Status SubmitAcpPrompt(AttachedSession& sess, PendingAcpPrompt entry,
                                pike::session::PromptDelivery delivery) {
-    const bool enqueues = sess.coordinator->Snapshot().status ==
-                          pike::session::SessionStatus::kRunning;
     pike::session::SessionCommand command{pike::session::SubmitPrompt{
         .prompt = entry.raw_prompt,
         .images = entry.images,
         .delivery = delivery,
-        .restore_queued_id = enqueues ? entry.queued_id : 0,
     }};
-    if (enqueues) {
-      PIKE_TRY(sess.coordinator->Submit(command));
-      const auto& queued = sess.coordinator->Snapshot().queued_prompts;
-      entry.queued_id = queued.empty() ? 0 : queued.back().id;
-      sess.pending_prompts.push_back(std::move(entry));
-      return pike::Ok();
-    }
-    // Track before submitting: a synchronous adapter may finish the run (and
-    // publish RunFinished) inside Submit.
-    entry.queued_id = 0;
+    // A live subscriber or a synchronous adapter can finish the run inside
+    // Submit. Register the RPC first and let Submit set its ID before
+    // publishing.
     const std::string rpc_id = entry.rpc_id;
     sess.pending_prompts.push_back(std::move(entry));
-    const pike::Status st = sess.coordinator->Submit(command);
+    const pike::Status st = sess.coordinator->Submit(
+        command, &sess.pending_prompts.back().queued_id);
+    if (!st.has_value()) {
+      for (auto it = sess.pending_prompts.begin();
+           it != sess.pending_prompts.end(); ++it) {
+        if (it->rpc_id == rpc_id) {
+          sess.pending_prompts.erase(it);
+          break;
+        }
+      }
+    }
     if (!st.has_value()) {
       const auto it = std::find_if(
           sess.pending_prompts.rbegin(), sess.pending_prompts.rend(),

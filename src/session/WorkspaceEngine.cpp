@@ -436,23 +436,6 @@ struct WorkspaceEngine::Impl {
   Impl(Impl&&) = delete;
   Impl& operator=(Impl&&) = delete;
 
-  // Live session ID of `entry`: the coordinator's current Read Model ID, which
-  // follows in-place fork/clone/resume replacements.
-  static std::string_view ActiveIdOf(const ManagedSession& entry) noexcept {
-    return entry.coordinator != nullptr
-               ? std::string_view{entry.coordinator->Snapshot().session_id}
-               : std::string_view{};
-  }
-
-  // Bare session ID for a `<db>#<id>` locator or a plain session ID.
-  static std::string SessionKeyOf(std::string_view session_id_or_locator) {
-    if (auto split = SplitSessionLocator(session_id_or_locator);
-        split.has_value()) {
-      return std::move(split->second);
-    }
-    return std::string{session_id_or_locator};
-  }
-
   template <typename Self>
   static auto FindManagedIn(Self& self, std::string_view session_id) noexcept {
     using Entry = std::conditional_t<std::is_const_v<Self>,
@@ -460,11 +443,32 @@ struct WorkspaceEngine::Impl {
     if (session_id.empty()) {
       return static_cast<Entry*>(nullptr);
     }
-    const std::string key = SessionKeyOf(session_id);
+    const auto locator = SplitSessionLocator(session_id);
+    const std::string_view id =
+        locator ? std::string_view{locator->second} : session_id;
     for (const auto& entry : self.sessions) {
-      if (ActiveIdOf(*entry) == key) {
-        return static_cast<Entry*>(entry.get());
+      if (entry->coordinator == nullptr) {
+        continue;
       }
+      const auto& snapshot = entry->coordinator->Snapshot();
+      if (snapshot.session_id != id) {
+        continue;
+      }
+      if (locator.has_value()) {
+        // A Session Locator is canonical across stores (GLOSSARY.md): the
+        // database component must match too. A session that has not yet
+        // published its locator belongs to the engine's own store.
+        const auto active = SplitSessionLocator(snapshot.session_locator);
+        const bool db_matches =
+            active.has_value()
+                ? detail::PathsEqual(active->first, locator->first)
+                : (snapshot.persisted &&
+                   detail::PathsEqual(self.store.db_path(), locator->first));
+        if (!db_matches) {
+          continue;
+        }
+      }
+      return static_cast<Entry*>(entry.get());
     }
     return static_cast<Entry*>(nullptr);
   }
@@ -503,11 +507,8 @@ struct WorkspaceEngine::Impl {
   }
 
   Status CloseManagedSession(std::string_view session_id) {
-    const std::string key = SessionKeyOf(session_id);
-    for (auto it = sessions.begin(); it != sessions.end(); ++it) {
-      if (!key.empty() && ActiveIdOf(**it) == key) {
-        return CloseManagedSession(it);
-      }
+    if (ManagedSession* entry = FindManaged(session_id); entry != nullptr) {
+      return CloseManagedSession(entry->coordinator.get());
     }
     return Fail(ErrorCode::kNotFound,
                 "session '" + std::string{session_id} + "' is not open");
@@ -591,15 +592,18 @@ struct WorkspaceEngine::Impl {
     }
 
     tool_cfg.workspace_root = ws;
+    const bool read_only_role =
+        spec.agent_role == "explore" || spec.agent_role == "reviewer";
     // Read-only roles keep an empty sandbox workspace_root so their
     // readable_paths confinement (BuildSubagentSandbox) stays authoritative.
-    if (spec.agent_role != "explore" && spec.agent_role != "reviewer") {
+    if (!read_only_role) {
       tool_cfg.sandbox.workspace_root = ws;
     }
     if (tool_cfg.offload_pool == nullptr) {
       tool_cfg.offload_pool = &offload_pool;
     }
-    if (tool_cfg.artifacts_dir.empty() && !state_dir.empty()) {
+    if (tool_cfg.artifacts_dir.empty() && !state_dir.empty() &&
+        !read_only_role) {
       tool_cfg.artifacts_dir = pike::config::ArtifactsDir(state_dir);
     }
 
@@ -879,6 +883,7 @@ struct WorkspaceEngine::Impl {
       const std::string& child_ws) const {
     pike::LinuxSandboxSpec child_sb = config.base_session_config.sandbox;
     if (role == pike::tools::SubagentRole::kExplore) {
+      child_sb.enabled = true;
       child_sb.allow_network = false;
       child_sb.workspace_root.clear();
       child_sb.readable_paths = {child_ws};
@@ -888,6 +893,7 @@ struct WorkspaceEngine::Impl {
     if (role == pike::tools::SubagentRole::kReviewer) {
       // Reviewers read the workspace and may run checks, but never mutate it:
       // writes are confined to scratch space outside the workspace.
+      child_sb.enabled = true;
       child_sb.allow_network = false;
       child_sb.workspace_root.clear();
       child_sb.readable_paths = {child_ws};

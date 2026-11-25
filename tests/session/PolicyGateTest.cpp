@@ -238,6 +238,8 @@ TEST_CASE(
   denied("sudo -u root rm -f .git/hooks/pre-commit");
   denied("xargs -I X git config core.hooksPath /tmp/hooks");
   denied("xargs -I X rm -f .git/hooks/pre-commit");
+  denied("xargs --eof git config core.hooksPath /tmp/hooks");
+  denied("xargs --replace rm -f .git/hooks/pre-commit");
   denied("env --block-signal git config core.hooksPath /tmp/hooks");
   denied("env --block-signal rm -f .git/hooks/pre-commit");
   denied("env -S 'git config core.hooksPath /tmp/hooks'");

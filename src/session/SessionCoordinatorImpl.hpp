@@ -53,8 +53,16 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   // opened the session through Open() / OpenWithSharedStore().
   struct Owned {
     std::optional<SqliteSessionStore> owned_store{};
+    std::unique_ptr<SqliteSessionStore> external_store{};
     SqliteSessionStore* store{nullptr};
     ConversationHistory history{};
+
+    Result<void> BindStoreFor(std::string_view db_path);
+    Result<ConversationHistory> LoadHistory(std::string_view source);
+    Result<ConversationHistory> OpenHistory(const SessionOpenSpec& spec,
+                                            std::string_view session_dir_arg);
+    Result<ConversationHistory> OpenExistingHistory(
+        const SessionOpenSpec& spec);
   };
 
   struct ObserverGate {
@@ -163,7 +171,8 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
                               std::string forked_editor_text = {});
 
   void PublishQueue(std::vector<QueuedPrompt> prompts);
-  Result<void> EnqueuePrompt(const SubmitPrompt& command);
+  Result<void> EnqueuePrompt(const SubmitPrompt& command,
+                             std::uint64_t* queued_prompt_id);
 
   // Implemented in src/session/PromptRun.cpp: governs one admitted Prompt Run
   // asynchronously on the EventLoop (ADR-0001).
@@ -174,7 +183,8 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   void AbortActiveRetry();
   void CancelInFlightMcpWork();
 
-  Result<void> SubmitPromptRun(const SubmitPrompt& command);
+  Result<void> SubmitPromptRun(const SubmitPrompt& command,
+                               std::uint64_t* queued_prompt_id);
   Result<void> SubmitInterruptRun();
   Result<void> SubmitSwitchBranch(const SwitchBranch& command);
   Result<void> SubmitResolveApproval(const ResolveApproval& command);
@@ -201,7 +211,8 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   Result<void> SubmitReloadResources(const ReloadResources& command);
   Result<void> SubmitManageMcp(const ManageMcp& command);
   Result<void> SubmitUpdateUserSettings(const UpdateUserSettings& command);
-  Result<void> Submit(const SessionCommand& command);
+  Result<void> Submit(const SessionCommand& command,
+                      std::uint64_t* queued_prompt_id);
   [[nodiscard]] bool HasActiveWork() const noexcept;
 
   ReadModelSubscription Subscribe(

@@ -405,13 +405,92 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "WorkspaceEngine: locators distinguish identical IDs across databases") {
+  pike::EventLoop loop;
+  auto pool = pike::OffloadPool::CreateInline(loop);
+  REQUIRE(pool.has_value());
+  TempDir workspace;
+  TempDir state;
+  pike::test::TempSessionDb primary_db;
+  pike::test::TempSessionDb other_db;
+  MockAdapter adapter{MockScript{}};
+  WorkspaceEngine::Config cfg;
+  cfg.default_workspace_root = workspace.Path();
+  cfg.state_dir = state.Path();
+  cfg.base_session_config.model = "mock-model";
+  cfg.session_dir = other_db.path();
+  auto other_engine = WorkspaceEngine::Create(loop, adapter, **pool, cfg);
+  REQUIRE(other_engine.has_value());
+  auto other =
+      (*other_engine)->OpenSession(SessionOpenSpec::WithSessionId("shared-id"));
+  REQUIRE(other.has_value());
+  REQUIRE((*other)
+              ->Submit(pike::session::SetSessionName{.name = "other"})
+              .has_value());
+  auto other_sessions_initial =
+      pike::session::ListAllPersistedSessions(other_db.path());
+  REQUIRE(other_sessions_initial.has_value());
+  REQUIRE(other_sessions_initial->size() == 1);
+  const std::string other_locator = other_sessions_initial->front().path;
+  REQUIRE((*other_engine)->CloseSession(*other).has_value());
+
+  cfg.session_dir = primary_db.path();
+  auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
+  REQUIRE(engine.has_value());
+  auto primary =
+      (*engine)->OpenSession(SessionOpenSpec::WithSessionId("shared-id"));
+  REQUIRE(primary.has_value());
+  REQUIRE((*primary)
+              ->Submit(pike::session::SetSessionName{.name = "primary"})
+              .has_value());
+  auto primary_sessions_initial =
+      pike::session::ListAllPersistedSessions(primary_db.path());
+  REQUIRE(primary_sessions_initial.has_value());
+  REQUIRE(primary_sessions_initial->size() == 1);
+  const std::string primary_locator = primary_sessions_initial->front().path;
+  CHECK((*engine)->GetSession(other_locator) == nullptr);
+
+  auto opened = (*engine)->OpenSession(SessionOpenSpec::Open(other_locator));
+  REQUIRE(opened.has_value());
+  CHECK(*opened != *primary);
+  CHECK((*opened)->Snapshot().session_locator == other_locator);
+  CHECK((*opened)->Snapshot().session_name == "other");
+  CHECK((*engine)->GetSession(primary_locator) == *primary);
+  CHECK((*engine)->GetSession(other_locator) == *opened);
+  REQUIRE((*opened)
+              ->Submit(pike::session::SetSessionName{.name = "updated"})
+              .has_value());
+  auto primary_sessions =
+      pike::session::ListAllPersistedSessions(primary_db.path());
+  auto other_sessions =
+      pike::session::ListAllPersistedSessions(other_db.path());
+  REQUIRE(primary_sessions.has_value());
+  REQUIRE(other_sessions.has_value());
+  REQUIRE(primary_sessions->size() == 1);
+  REQUIRE(other_sessions->size() == 1);
+  CHECK(primary_sessions->front().name == "primary");
+  CHECK(other_sessions->front().name == "updated");
+
+  if (*opened == *primary) {
+    return;
+  }
+  REQUIRE((*engine)->CloseSession(*opened).has_value());
+  REQUIRE((*primary)
+              ->Submit(pike::session::ResumeSession{.session_path_or_id =
+                                                        other_locator})
+              .has_value());
+  CHECK((*engine)->GetSession(primary_locator) == nullptr);
+  CHECK((*engine)->GetSession(other_locator) == *primary);
+  CHECK((*primary)->Snapshot().session_name == "updated");
+}
+
+TEST_CASE(
     "WorkspaceEngine: worker subagent provisions isolated git worktree via "
     "ProcDriver and reviewer runs with clean context") {
   pike::EventLoop loop;
   auto pool = pike::OffloadPool::CreateInline(loop);
   REQUIRE(pool.has_value());
   TempDir repo;
-  TempDir state_dir;
   pike::test::TempSessionDb session_db;
 
   REQUIRE(RunProcSync(loop, {"git", "init"}, repo.Path()));
@@ -463,7 +542,7 @@ TEST_CASE(
                    .id = "reviewer_write",
                    .name = "exec_command",
                    .arguments =
-                       R"({"cmd":"printf 'reviewer-write\\n' > reviewer-escape.txt; printf 'artifact-write\\n' > artifacts/reviewer-escape.txt","yield_time_ms":1000})"},
+                       R"({"cmd":"printf 'reviewer-write\\n' > reviewer-escape.txt; printf 'artifact-write\\n' > artifacts/reviewer-escape.txt; printf 'default-artifact-write\\n' > state/artifacts/reviewer-escape.txt","yield_time_ms":1000})"},
                StreamFinished{.reason = FinishReason::kToolCalls}}},
       // Turn 5 (reviewer): clean context turn.
       MockTurn{.events = {TextDelta{.text = "LGTM: independent review clean."},
@@ -477,17 +556,20 @@ TEST_CASE(
   WorkspaceEngine::Config cfg;
   cfg.default_workspace_root = repo.Path();
   cfg.session_dir = session_db.path();
-  cfg.state_dir = state_dir.Path();
+  cfg.state_dir = repo.Path() + "/state";
   cfg.base_session_config.model = "mock-model";
   cfg.base_session_config.provider = "mock";
   cfg.base_session_config.approval_mode =
       pike::session::ApprovalPolicyMode::kAutoApprove;
-  cfg.base_session_config.sandbox.enabled = true;
+  cfg.base_session_config.sandbox.enabled = false;
   cfg.base_session_config.sandbox.allow_network = true;
   cfg.base_session_config.sandbox.workspace_root = repo.Path();
   cfg.base_tool_config.artifacts_dir = repo.Path() + "/artifacts";
   std::error_code artifacts_ec;
   std::filesystem::create_directories(cfg.base_tool_config.artifacts_dir,
+                                      artifacts_ec);
+  REQUIRE(!artifacts_ec);
+  std::filesystem::create_directories(repo.Path() + "/state/artifacts",
                                       artifacts_ec);
   REQUIRE(!artifacts_ec);
   WriteTextFile(cfg.base_tool_config.artifacts_dir + "/keep.txt", "keep\n");
@@ -538,6 +620,8 @@ TEST_CASE(
                                       reviewer_ec));
   CHECK_FALSE(std::filesystem::exists(
       repo.Path() + "/artifacts/reviewer-escape.txt", reviewer_ec));
+  CHECK_FALSE(std::filesystem::exists(
+      repo.Path() + "/state/artifacts/reviewer-escape.txt", reviewer_ec));
 
   // CleanupWorktree removes the worker git worktree cleanly via ProcDriver.
   const auto clean_st =

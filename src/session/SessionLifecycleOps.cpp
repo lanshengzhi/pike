@@ -16,61 +16,8 @@
 namespace pike::session {
 namespace {
 
-Result<ConversationHistory> OpenSessionModeOpen(SqliteSessionStore& store,
+Result<ConversationHistory> FinishOpenedHistory(ConversationHistory history,
                                                 const SessionOpenSpec& spec) {
-  if (spec.session_arg.empty()) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "session path or id must not be empty");
-  }
-  if (spec.session_arg.ends_with(".jsonl")) {
-    PIKE_ASSIGN_OR_RETURN(std::string imported,
-                          store.ImportJsonlFile(spec.session_arg));
-    PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
-                          ConversationHistory::Load(store, imported));
-    if (!spec.fork_record_id.empty()) {
-      PIKE_TRY(history.Fork(spec.fork_record_id));
-    }
-    if (!spec.name.empty()) {
-      PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
-    }
-    return history;
-  }
-
-  if (!store.is_persisted()) {
-    PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
-                          ConversationHistory::Load(store, spec.session_arg));
-    if (!spec.fork_record_id.empty()) {
-      PIKE_TRY(history.Fork(spec.fork_record_id));
-    }
-    if (!spec.name.empty()) {
-      PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
-    }
-    return history;
-  }
-
-  PIKE_ASSIGN_OR_RETURN(
-      ResolvedSessionPath resolved,
-      ResolveSessionPath(spec.session_arg, spec.cwd, store.session_dir()));
-  if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
-    return Fail(ErrorCode::kNotFound,
-                "session '" + spec.session_arg + "' does not exist");
-  }
-  if (resolved.kind == ResolvedSessionPath::Kind::kPath) {
-    PIKE_ASSIGN_OR_RETURN(std::string imported,
-                          store.ImportJsonlFile(resolved.path));
-    PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
-                          ConversationHistory::Load(store, imported));
-    if (!spec.fork_record_id.empty()) {
-      PIKE_TRY(history.Fork(spec.fork_record_id));
-    }
-    if (!spec.name.empty()) {
-      PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
-    }
-    return history;
-  }
-
-  PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
-                        ConversationHistory::Load(store, resolved.path));
   if (!spec.fork_record_id.empty()) {
     PIKE_TRY(history.Fork(spec.fork_record_id));
   }
@@ -80,66 +27,126 @@ Result<ConversationHistory> OpenSessionModeOpen(SqliteSessionStore& store,
   return history;
 }
 
-Result<ConversationHistory> OpenSessionModeFork(SqliteSessionStore& store,
-                                                const SessionOpenSpec& spec) {
+}  // namespace
+
+Result<void> SessionCoordinator::Impl::Owned::BindStoreFor(
+    std::string_view db_path) {
+  if (db_path.empty() || !store->is_persisted() ||
+      detail::PathsEqual(db_path, store->db_path())) {
+    return Ok();
+  }
+  // A Session Locator is canonical across stores (GLOSSARY.md). Loading a
+  // `<db>#<id>` locator that names another database rebinds the coordinator
+  // to that store so later records commit where the session actually lives.
+  PIKE_ASSIGN_OR_RETURN(SqliteSessionStore opened,
+                        SqliteSessionStore::Open(db_path, store->cwd()));
+  external_store = std::make_unique<SqliteSessionStore>(std::move(opened));
+  store = external_store.get();
+  return Ok();
+}
+
+Result<ConversationHistory> SessionCoordinator::Impl::Owned::LoadHistory(
+    std::string_view session_id_or_locator) {
+  if (session_id_or_locator.ends_with(".jsonl")) {
+    PIKE_ASSIGN_OR_RETURN(std::string imported,
+                          store->ImportJsonlFile(session_id_or_locator));
+    return ConversationHistory::Load(*store, imported);
+  }
+  if (const auto split = SplitSessionLocator(session_id_or_locator);
+      split.has_value()) {
+    PIKE_TRY(BindStoreFor(split->first));
+  }
+  return ConversationHistory::Load(*store, session_id_or_locator);
+}
+
+Result<ConversationHistory>
+SessionCoordinator::Impl::Owned::OpenExistingHistory(
+    const SessionOpenSpec& spec) {
   if (spec.session_arg.empty()) {
     return Fail(ErrorCode::kInvalidArgument,
-                "--fork requires a session path or id");
+                "session path or id must not be empty");
   }
-  if (!spec.session_id.empty()) {
-    PIKE_ASSIGN_OR_RETURN(
-        auto existing,
-        FindSessionByExactId(spec.session_id, spec.cwd, store.session_dir()));
-    if (existing.has_value()) {
-      return Fail(ErrorCode::kAlreadyExists,
-                  "session already exists with id '" + spec.session_id + "'");
-    }
+  if (spec.session_arg.ends_with(".jsonl")) {
+    PIKE_ASSIGN_OR_RETURN(ConversationHistory opened_history,
+                          LoadHistory(spec.session_arg));
+    return FinishOpenedHistory(std::move(opened_history), spec);
+  }
+  if (!store->is_persisted()) {
+    PIKE_ASSIGN_OR_RETURN(ConversationHistory opened_history,
+                          ConversationHistory::Load(*store, spec.session_arg));
+    return FinishOpenedHistory(std::move(opened_history), spec);
   }
   PIKE_ASSIGN_OR_RETURN(
       ResolvedSessionPath resolved,
-      ResolveSessionPath(spec.session_arg, spec.cwd, store.session_dir()));
+      ResolveSessionPath(spec.session_arg, spec.cwd, store->session_dir()));
   if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
-    return Fail(ErrorCode::kNotFound,
-                "no session found matching '" + spec.session_arg + "'");
+    return Fail(
+        ErrorCode::kNotFound,
+        "session '" + std::string{spec.session_arg} + "' does not exist");
   }
-  PIKE_ASSIGN_OR_RETURN(
-      std::string forked_locator,
-      store.ForkSession(resolved.path, spec.cwd, spec.session_id));
-  PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
-                        ConversationHistory::Load(store, forked_locator));
-  if (!spec.name.empty()) {
-    PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
-  }
-  return history;
+  PIKE_ASSIGN_OR_RETURN(ConversationHistory opened_history,
+                        LoadHistory(resolved.path));
+  return FinishOpenedHistory(std::move(opened_history), spec);
 }
 
-Result<ConversationHistory> OpenSessionHistory(
-    SqliteSessionStore& store, const SessionOpenSpec& spec,
-    std::string_view session_dir_arg) {
+Result<ConversationHistory> SessionCoordinator::Impl::Owned::OpenHistory(
+    const SessionOpenSpec& spec, std::string_view session_dir_arg) {
   switch (spec.mode) {
     case SessionOpenSpec::Mode::kNew:
-      return ConversationHistory::Create(store, spec.name, spec.session_id,
+    case SessionOpenSpec::Mode::kInMemory:
+      return ConversationHistory::Create(*store, spec.name, spec.session_id,
                                          spec.parent_session_id, spec.cwd,
                                          spec.agent_role, spec.worktree_path);
     case SessionOpenSpec::Mode::kContinue: {
       PIKE_ASSIGN_OR_RETURN(auto most_recent,
                             FindMostRecentSession(spec.cwd, session_dir_arg));
       if (!most_recent.has_value()) {
-        return ConversationHistory::Create(store, spec.name, spec.session_id,
+        return ConversationHistory::Create(*store, spec.name, spec.session_id,
                                            spec.parent_session_id, spec.cwd,
                                            spec.agent_role, spec.worktree_path);
       }
-      PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
-                            ConversationHistory::Load(store, *most_recent));
+      PIKE_ASSIGN_OR_RETURN(ConversationHistory opened_history,
+                            LoadHistory(*most_recent));
       if (!spec.name.empty()) {
-        PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
+        PIKE_TRY(opened_history.Append(SessionInfoRecord{.name = spec.name}));
       }
-      return history;
+      return opened_history;
     }
     case SessionOpenSpec::Mode::kOpen:
-      return OpenSessionModeOpen(store, spec);
-    case SessionOpenSpec::Mode::kFork:
-      return OpenSessionModeFork(store, spec);
+      return OpenExistingHistory(spec);
+    case SessionOpenSpec::Mode::kFork: {
+      if (spec.session_arg.empty()) {
+        return Fail(ErrorCode::kInvalidArgument,
+                    "--fork requires a session path or id");
+      }
+      if (!spec.session_id.empty()) {
+        PIKE_ASSIGN_OR_RETURN(auto existing,
+                              FindSessionByExactId(spec.session_id, spec.cwd,
+                                                   store->session_dir()));
+        if (existing.has_value()) {
+          return Fail(
+              ErrorCode::kAlreadyExists,
+              "session already exists with id '" + spec.session_id + "'");
+        }
+      }
+      PIKE_ASSIGN_OR_RETURN(
+          ResolvedSessionPath resolved,
+          ResolveSessionPath(spec.session_arg, spec.cwd, store->session_dir()));
+      if (resolved.kind == ResolvedSessionPath::Kind::kNotFound) {
+        return Fail(ErrorCode::kNotFound, "no session found matching '" +
+                                              std::string{spec.session_arg} +
+                                              "'");
+      }
+      PIKE_ASSIGN_OR_RETURN(
+          std::string forked_locator,
+          store->ForkSession(resolved.path, spec.cwd, spec.session_id));
+      PIKE_ASSIGN_OR_RETURN(ConversationHistory opened_history,
+                            ConversationHistory::Load(*store, forked_locator));
+      if (!spec.name.empty()) {
+        PIKE_TRY(opened_history.Append(SessionInfoRecord{.name = spec.name}));
+      }
+      return opened_history;
+    }
     case SessionOpenSpec::Mode::kSessionId: {
       if (spec.session_id.empty()) {
         return Fail(ErrorCode::kInvalidArgument,
@@ -148,41 +155,35 @@ Result<ConversationHistory> OpenSessionHistory(
       PIKE_ASSIGN_OR_RETURN(
           auto existing,
           FindSessionByExactId(spec.session_id, spec.cwd, session_dir_arg));
-      if (!existing.has_value()) {
-        // --session-id names one exact session: a prefix match on another
-        // session must never be hijacked, so only an exact id resumes.
-        if (auto direct = store.LoadSession(spec.session_id);
-            direct.has_value() && direct->header.id == spec.session_id) {
-          PIKE_ASSIGN_OR_RETURN(
-              ConversationHistory history,
-              ConversationHistory::Load(store, spec.session_id));
-          if (!spec.name.empty()) {
-            PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
-          }
-          return history;
+      if (existing.has_value()) {
+        PIKE_ASSIGN_OR_RETURN(ConversationHistory opened_history,
+                              LoadHistory(*existing));
+        if (!spec.name.empty()) {
+          PIKE_TRY(opened_history.Append(SessionInfoRecord{.name = spec.name}));
         }
-        return ConversationHistory::Create(store, spec.name, spec.session_id,
-                                           spec.parent_session_id, spec.cwd,
-                                           spec.agent_role, spec.worktree_path);
+        return opened_history;
       }
-      PIKE_ASSIGN_OR_RETURN(ConversationHistory history,
-                            ConversationHistory::Load(store, *existing));
-      if (!spec.name.empty()) {
-        PIKE_TRY(history.Append(SessionInfoRecord{.name = spec.name}));
+      // --session-id names one exact session: a prefix match on another
+      // session must never be hijacked, so only an exact id resumes.
+      if (auto direct = store->LoadSession(spec.session_id);
+          direct.has_value() && direct->header.id == spec.session_id) {
+        PIKE_ASSIGN_OR_RETURN(
+            ConversationHistory opened_history,
+            ConversationHistory::Load(*store, spec.session_id));
+        if (!spec.name.empty()) {
+          PIKE_TRY(opened_history.Append(SessionInfoRecord{.name = spec.name}));
+        }
+        return opened_history;
       }
-      return history;
-    }
-    case SessionOpenSpec::Mode::kInMemory:
-      return ConversationHistory::Create(store, spec.name, spec.session_id,
+      return ConversationHistory::Create(*store, spec.name, spec.session_id,
                                          spec.parent_session_id, spec.cwd,
                                          spec.agent_role, spec.worktree_path);
+    }
   }
-  return ConversationHistory::Create(store, spec.name, spec.session_id,
+  return ConversationHistory::Create(*store, spec.name, spec.session_id,
                                      spec.parent_session_id, spec.cwd,
                                      spec.agent_role, spec.worktree_path);
 }
-
-}  // namespace
 
 void SessionCoordinator::Impl::PublishSessionReplaced(
     std::string reason, std::string forked_editor_text) {
@@ -278,18 +279,9 @@ Result<void> SessionCoordinator::Impl::SubmitResumeSession(
     return Fail(ErrorCode::kNotFound,
                 "session '" + command.session_path_or_id + "' does not exist");
   }
-  if (resolved.kind == ResolvedSessionPath::Kind::kPath) {
-    PIKE_ASSIGN_OR_RETURN(std::string imported,
-                          owned->store->ImportJsonlFile(resolved.path));
-    PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
-                          ConversationHistory::Load(*owned->store, imported));
-    owned->history = std::move(loaded);
-  } else {
-    PIKE_ASSIGN_OR_RETURN(
-        ConversationHistory loaded,
-        ConversationHistory::Load(*owned->store, resolved.path));
-    owned->history = std::move(loaded);
-  }
+  PIKE_ASSIGN_OR_RETURN(ConversationHistory loaded,
+                        owned->LoadHistory(resolved.path));
+  owned->history = std::move(loaded);
   PublishSessionReplaced("resume");
   return Ok();
 }
@@ -497,9 +489,8 @@ Result<std::unique_ptr<SessionCoordinator>> SessionCoordinator::Open(
                           SqliteSessionStore::Open(db_path, spec.cwd));
     owned->owned_store.emplace(std::move(store));
     owned->store = &*owned->owned_store;
-    PIKE_ASSIGN_OR_RETURN(
-        owned->history,
-        OpenSessionHistory(*owned->store, spec, spec.session_dir));
+    PIKE_ASSIGN_OR_RETURN(owned->history,
+                          owned->OpenHistory(spec, spec.session_dir));
   }
 
   auto impl = std::make_unique<Impl>(loop, adapter, pipeline, std::move(owned),
@@ -524,10 +515,9 @@ SessionCoordinator::OpenWithSharedStore(pike::EventLoop& loop,
   auto owned = std::make_unique<Impl::Owned>();
   owned->store = &shared_store;
   PIKE_ASSIGN_OR_RETURN(
-      owned->history,
-      OpenSessionHistory(shared_store, spec,
-                         spec.session_dir.empty() ? shared_store.session_dir()
-                                                  : spec.session_dir));
+      owned->history, owned->OpenHistory(spec, spec.session_dir.empty()
+                                                   ? shared_store.session_dir()
+                                                   : spec.session_dir));
   if (!spec.parent_session_id.empty() || spec.agent_role != "root" ||
       !spec.worktree_path.empty()) {
     PIKE_TRY(owned->history.EnsurePersistedRow());

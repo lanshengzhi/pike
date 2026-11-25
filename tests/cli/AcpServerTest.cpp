@@ -1118,6 +1118,96 @@ TEST_CASE(
   CHECK(FindStopReason(out_b, "b-next") == "end_turn");
 }
 
+TEST_CASE("AcpServer: admission id survives a reentrant queue subscriber") {
+  pike::EventLoop loop;
+  auto pool = pike::OffloadPool::CreateInline(loop);
+  REQUIRE(pool.has_value());
+  TempDir workspace;
+  ControllableStreamAdapter adapter;
+  WorkspaceEngine::Config cfg;
+  cfg.default_workspace_root = workspace.Path();
+  cfg.in_memory_store = true;
+  cfg.base_session_config.model = "mock-model";
+  cfg.base_session_config.provider = "mock";
+  cfg.base_session_config.approval_mode =
+      pike::session::ApprovalPolicyMode::kAutoApprove;
+  cfg.base_session_config.recovery.max_retries = 0;
+  auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
+  REQUIRE(engine.has_value());
+
+  std::vector<glz::generic> outbound;
+  AcpServer acp{**engine, adapter.CatalogModels(),
+                [&outbound](std::string_view line) {
+                  if (auto doc = ParseJson(line); doc.has_value()) {
+                    outbound.push_back(std::move(*doc));
+                  }
+                }};
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
+      workspace.Path() + R"("}})");
+  REQUIRE(outbound.size() == 1);
+  const std::string sid = outbound[0]["result"]["sessionId"].get_string();
+  pike::session::SessionCoordinator* coord = (*engine)->GetSession(sid);
+  REQUIRE(coord != nullptr);
+  const auto prompt_line = [&sid](std::string_view rpc_id,
+                                  std::string_view text) {
+    return std::string{R"({"jsonrpc":"2.0","id":")"} + std::string{rpc_id} +
+           R"(","method":"session/prompt","params":{"sessionId":")" + sid +
+           R"(","prompt":[{"type":"text","text":")" + std::string{text} +
+           R"("}]}})";
+  };
+  bool inject_follow_up = false;
+  const auto injection_sub = coord->Subscribe(
+      0,
+      [&inject_follow_up, coord](const pike::session::ReadModelEvent& event) {
+        if (!inject_follow_up) {
+          return;
+        }
+        const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
+        if (patch == nullptr) {
+          return;
+        }
+        const auto* queue =
+            std::get_if<pike::session::QueuedPromptsChanged>(&patch->payload);
+        if (queue == nullptr || queue->prompts.size() != 1 ||
+            queue->prompts[0].raw_text != "A queued") {
+          return;
+        }
+        inject_follow_up = false;
+        REQUIRE(
+            coord
+                ->Submit(
+                    pike::session::SessionCommand{pike::session::SubmitPrompt{
+                        .prompt = "native follow-up",
+                        .delivery = pike::session::PromptDelivery::kFollowUp,
+                        .queue_only = true,
+                    }})
+                .has_value());
+      });
+
+  acp.HandleLine(prompt_line("a-root", "root"));
+  inject_follow_up = true;
+  acp.HandleLine(prompt_line("a-next", "A queued"));
+  REQUIRE(coord->Snapshot().queued_prompts.size() == 2);
+  adapter.FailFront("root failure");
+  PumpUntil(loop, [&adapter]() { return adapter.streams.size() == 1; });
+  CHECK(adapter.prompts.back() == "A queued");
+
+  adapter.FailFront("re-kick failure");
+  PumpUntil(loop, [&outbound, &adapter]() {
+    return FindStopReason(outbound, "a-next").has_value() ||
+           adapter.streams.size() == 1;
+  });
+  CHECK(FindStopReason(outbound, "a-next") == "error");
+  CHECK(adapter.streams.empty());
+  const auto& remaining = coord->Snapshot().queued_prompts;
+  CHECK(remaining.size() == 1);
+  if (remaining.size() == 1) {
+    CHECK(remaining[0].raw_text == "native follow-up");
+  }
+}
+
 TEST_CASE(
     "AcpServer: queue restoration failure is diagnostic and fail closed") {
   pike::EventLoop loop;
