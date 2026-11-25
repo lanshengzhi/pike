@@ -48,7 +48,6 @@ class OpenAiCompatAdapter final : public ProviderAdapter {
       CompletionCallback on_complete) override;
 
   bool Cancel(pike::OpId op) override;
-  bool CancelActive() override;
 
  private:
   struct Impl;

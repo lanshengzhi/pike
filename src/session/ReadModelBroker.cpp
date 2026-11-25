@@ -58,7 +58,8 @@ void ReadModelBroker::Notify(const ReadModelPatch& patch) {
     }
     subscriber->notified_revision = patch.revision;
     if (subscriber->live) {
-      subscriber->live(ReadModelEvent{patch});
+      auto live_cb = subscriber->live;
+      live_cb(ReadModelEvent{patch});
       if (subscriber->unsubscribed) {
         continue;
       }
@@ -101,8 +102,22 @@ std::uint64_t ReadModelBroker::Subscribe(
   subscribers_.push_back(std::move(subscriber));
   Subscriber& registered = *subscribers_.back();
   if (registered.live) {
+    auto live_cb = registered.live;
+    const bool was_notifying = notifying_;
+    notifying_ = true;
     const ReadModelEvent initial{state_};
-    registered.live(initial);
+    live_cb(initial);
+    notifying_ = was_notifying;
+    if (!notifying_) {
+      while (!outbox_.empty()) {
+        ReadModelPatch next = std::move(outbox_.front());
+        outbox_.pop_front();
+        Notify(next);
+      }
+      std::erase_if(subscribers_, [](const std::unique_ptr<Subscriber>& sub) {
+        return sub->unsubscribed;
+      });
+    }
   }
   return id;
 }

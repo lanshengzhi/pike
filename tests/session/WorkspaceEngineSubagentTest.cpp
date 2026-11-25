@@ -357,7 +357,6 @@ TEST_CASE(
     }
 
     bool Cancel(pike::OpId) override { return false; }
-    bool CancelActive() override { return false; }
     pike::Result<void> ValidateModel(std::string_view) const override {
       return pike::Ok();
     }

@@ -1209,19 +1209,6 @@ bool ModelRouter::Cancel(pike::OpId op) {
   return sub != nullptr && sub->Cancel(op);
 }
 
-bool ModelRouter::CancelActive() {
-  // ModelRouter is shared across concurrent sessions and subagents in
-  // WorkspaceEngine; individual runs cancel their own stream via Cancel(OpId),
-  // while ~Impl() cancels remaining streams on router teardown.
-  return false;
-}
-
-void ModelRouter::SetSessionAffinity(std::string_view /*session_id*/) {
-  // Stateless per-request session correlation: StartStream uses
-  // InferenceRequest::session_id directly so concurrent sessions never clobber
-  // each other's prompt_cache_key.
-}
-
 pike::Result<void> ModelRouter::ValidateModel(std::string_view model) const {
   PIKE_ASSIGN_OR_RETURN(const auto resolved, impl_->ResolveRoute(model));
   (void)resolved;

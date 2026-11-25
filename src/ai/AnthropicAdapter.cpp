@@ -759,6 +759,4 @@ bool AnthropicAdapter::Cancel(pike::OpId op) {
   return impl_->streams.Cancel(op);
 }
 
-bool AnthropicAdapter::CancelActive() { return impl_->streams.CancelAll(); }
-
 }  // namespace pike::ai

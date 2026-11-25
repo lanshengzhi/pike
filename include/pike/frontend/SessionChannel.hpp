@@ -73,7 +73,8 @@ class SessionChannel {
   [[nodiscard]] virtual bool IsRemote() const noexcept = 0;
   [[nodiscard]] virtual bool IsConnected() const noexcept = 0;
 
-  [[nodiscard]] virtual pike::session::ReadModelBase Snapshot() const = 0;
+  [[nodiscard]] virtual const pike::session::ReadModelBase& Snapshot()
+      const = 0;
   [[nodiscard]] virtual pike::Result<void> Submit(
       const pike::session::SessionCommand& command) = 0;
   [[nodiscard]] virtual ChannelSubscription Subscribe(
@@ -134,7 +135,7 @@ class InProcessSessionChannel final : public SessionChannel {
   bool IsRemote() const noexcept override;
   bool IsConnected() const noexcept override;
 
-  pike::session::ReadModelBase Snapshot() const override;
+  const pike::session::ReadModelBase& Snapshot() const override;
   pike::Result<void> Submit(
       const pike::session::SessionCommand& command) override;
   ChannelSubscription Subscribe(EventCallback callback) override;
@@ -193,7 +194,7 @@ class UnixSocketSessionChannel final : public SessionChannel {
   bool IsRemote() const noexcept override;
   bool IsConnected() const noexcept override;
 
-  pike::session::ReadModelBase Snapshot() const override;
+  const pike::session::ReadModelBase& Snapshot() const override;
   pike::Result<void> Submit(
       const pike::session::SessionCommand& command) override;
   ChannelSubscription Subscribe(EventCallback callback) override;

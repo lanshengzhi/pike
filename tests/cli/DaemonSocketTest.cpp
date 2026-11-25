@@ -84,7 +84,6 @@ class DelayedReplyAdapter final : public pike::ai::ProviderAdapter {
   }
 
   bool Cancel(pike::OpId) override { return false; }
-  bool CancelActive() override { return false; }
   pike::Result<void> ValidateModel(std::string_view) const override {
     return pike::Ok();
   }
@@ -330,7 +329,6 @@ class BurstDeltaAdapter final : public pike::ai::ProviderAdapter {
   }
 
   bool Cancel(pike::OpId) override { return false; }
-  bool CancelActive() override { return false; }
   pike::Result<void> ValidateModel(std::string_view) const override {
     return pike::Ok();
   }

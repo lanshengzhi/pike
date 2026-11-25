@@ -282,11 +282,6 @@ bool MockAdapter::Cancel(pike::OpId op) {
   return true;
 }
 
-bool MockAdapter::CancelActive() {
-  cancel_requested_ = true;
-  return true;
-}
-
 Result<void> MockAdapter::ValidateModel(std::string_view model) const {
   if (script_.models.empty() || model.empty()) {
     return Ok();

@@ -142,7 +142,6 @@ TEST_CASE(
       .base_url = server.BaseUrl() + "/v1",
   };
   ModelRouter router{*http, std::move(cfg)};
-  router.SetSessionAffinity("router-session-7");
 
   // ResolveModel & ValidateModel work completely offline with zero API keys!
   CHECK(router.ValidateModel("anthropic/claude-sonnet-4-5").has_value());
@@ -204,8 +203,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ModelRouter isolates concurrent sessions from SetSessionAffinity, "
-    "SelectModel, and CancelActive clobbering") {
+    "ModelRouter isolates concurrent sessions from SelectModel clobbering and "
+    "correlates session_id per InferenceRequest") {
   ScopedEnv env_ant{"ANTHROPIC_API_KEY", std::nullopt};
   ScopedEnv env_oai{"OPENAI_API_KEY", std::nullopt};
   ScopedEnv env_gem{"GEMINI_API_KEY", std::nullopt};
@@ -250,11 +249,9 @@ TEST_CASE(
 
   // Mutating singleton SelectModel to openrouter in Session A must NOT cause
   // Session B's explicit unknown provider or bare model to route via
-  // openrouter, and SetSessionAffinity must never leak into another session's
-  // request.
+  // openrouter, and InferenceRequest::session_id stays isolated per request.
   REQUIRE(
       router.SelectModel("openrouter/anthropic/claude-sonnet-4-5").has_value());
-  router.SetSessionAffinity("subagent-session-clobber");
   CHECK_FALSE(router.ValidateModel("unconfigured_prov/foo").has_value());
 
   InferenceRequest req_a;
@@ -303,10 +300,6 @@ TEST_CASE(
         }
       });
   REQUIRE(stream_b.has_value());
-
-  // Closing a sibling session invokes CancelActive() on the shared router; it
-  // must NOT abort stream_a or stream_b!
-  CHECK_FALSE(router.CancelActive());
 
   REQUIRE(
       loop.RunUntil(both_done, pike::EventLoop::Now() + std::chrono::seconds{5})

@@ -294,12 +294,6 @@ class ConfiguredRouterAdapter final : public pike::ai::ProviderAdapter {
     return router_.Cancel(op);
   }
 
-  bool CancelActive() override { return router_.CancelActive(); }
-
-  void SetSessionAffinity(std::string_view session_id) override {
-    router_.SetSessionAffinity(session_id);
-  }
-
   pike::Result<void> ValidateModel(std::string_view model) const override {
     return router_.ValidateModel(model);
   }

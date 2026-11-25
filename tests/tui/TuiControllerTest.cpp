@@ -3561,7 +3561,9 @@ TEST_CASE(
     pike::EventLoop& Loop() noexcept override { return loop_; }
     bool IsRemote() const noexcept override { return true; }
     bool IsConnected() const noexcept override { return connected_; }
-    pike::session::ReadModelBase Snapshot() const override { return base_; }
+    const pike::session::ReadModelBase& Snapshot() const override {
+      return base_;
+    }
 
     pike::Result<void> Submit(
         const pike::session::SessionCommand& command) override {

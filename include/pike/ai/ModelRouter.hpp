@@ -72,8 +72,6 @@ class ModelRouter final : public ProviderAdapter {
       CompletionCallback on_complete) override;
 
   bool Cancel(pike::OpId op) override;
-  bool CancelActive() override;
-  void SetSessionAffinity(std::string_view session_id) override;
   [[nodiscard]] pike::Result<void> ValidateModel(
       std::string_view model) const override;
   [[nodiscard]] pike::Result<void> SelectModel(std::string_view model) override;

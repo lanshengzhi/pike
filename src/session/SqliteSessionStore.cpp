@@ -1137,7 +1137,9 @@ Result<std::string> SqliteSessionStore::CreateBranchedSession(
                              : detail::NormalizePath(source_header.cwd);
   const std::string parent_id = impl_->NormalizeParentId(parent_locator);
   const std::string_view role =
-      source_header.agent_role.empty() ? "root" : source_header.agent_role;
+      source_header.agent_role.empty()
+          ? std::string_view{"root"}
+          : std::string_view{source_header.agent_role};
   const std::string_view wt = source_header.worktree_path;
 
   PIKE_TRY(ExecSql(impl_->db, "BEGIN IMMEDIATE TRANSACTION;"));
@@ -1229,7 +1231,9 @@ Result<std::string> SqliteSessionStore::CloneSession(
                              : detail::NormalizePath(source_header.cwd);
   const std::string parent_id = impl_->NormalizeParentId(parent_locator);
   const std::string_view role =
-      source_header.agent_role.empty() ? "root" : source_header.agent_role;
+      source_header.agent_role.empty()
+          ? std::string_view{"root"}
+          : std::string_view{source_header.agent_role};
   const std::string_view wt = source_header.worktree_path;
 
   PIKE_TRY(ExecSql(impl_->db, "BEGIN IMMEDIATE TRANSACTION;"));
@@ -1495,7 +1499,9 @@ Result<std::string> SqliteSessionStore::ImportJsonlFile(
                                ? impl_->cwd
                                : detail::NormalizePath(parsed.header.cwd);
     const std::string_view role =
-        parsed.header.agent_role.empty() ? "root" : parsed.header.agent_role;
+        parsed.header.agent_role.empty()
+            ? std::string_view{"root"}
+            : std::string_view{parsed.header.agent_role};
     const std::string_view wt = parsed.header.worktree_path;
     sqlite3_bind_text(g.stmt, 1, sid.data(), static_cast<int>(sid.size()),
                       SQLITE_STATIC);

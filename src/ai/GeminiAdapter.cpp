@@ -677,6 +677,4 @@ pike::Result<pike::OpId> GeminiAdapter::StartStream(
 
 bool GeminiAdapter::Cancel(pike::OpId op) { return impl_->streams.Cancel(op); }
 
-bool GeminiAdapter::CancelActive() { return impl_->streams.CancelAll(); }
-
 }  // namespace pike::ai

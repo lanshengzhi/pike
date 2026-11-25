@@ -61,7 +61,6 @@ class MockAdapter final : public ProviderAdapter {
   [[nodiscard]] const std::vector<InferenceRequest>& Requests() const noexcept;
 
   bool Cancel(pike::OpId op) override;
-  bool CancelActive() override;
   [[nodiscard]] pike::Result<void> ValidateModel(
       std::string_view model) const override;
   [[nodiscard]] pike::Result<void> SelectModel(std::string_view model) override;

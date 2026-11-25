@@ -523,7 +523,7 @@ bool UnixSocketSessionChannel::IsConnected() const noexcept {
   return impl_->connected;
 }
 
-pike::session::ReadModelBase UnixSocketSessionChannel::Snapshot() const {
+const pike::session::ReadModelBase& UnixSocketSessionChannel::Snapshot() const {
   return impl_->base;
 }
 

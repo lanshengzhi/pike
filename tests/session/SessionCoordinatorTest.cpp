@@ -842,7 +842,6 @@ TEST_CASE(
       .base_url = server.BaseUrl() + "/v1",
   };
   pike::ai::ModelRouter router{*transport, std::move(router_cfg)};
-  router.SetSessionAffinity("stale-process-id");
 
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
@@ -856,7 +855,6 @@ TEST_CASE(
   REQUIRE(captured_requests.size() == 1);
   CHECK(captured_requests[0].find("\"prompt_cache_key\":\"s-affinity\"") !=
         std::string::npos);
-  CHECK(captured_requests[0].find("stale-process-id") == std::string::npos);
 }
 
 TEST_CASE(
@@ -1546,16 +1544,11 @@ class PausingAdapter final : public pike::ai::ProviderAdapter {
 
   bool Cancel(pike::OpId /*op*/) override {
     ++cancel_calls;
-    return true;
-  }
-
-  bool CancelActive() override {
     if (pending_done) {
       auto done = std::move(pending_done);
       done(pike::Fail(pike::ErrorCode::kCancelled, "aborted"));
-      return true;
     }
-    return false;
+    return true;
   }
 };
 
@@ -1879,8 +1872,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionCoordinator: shared ProviderAdapter isolation never calls global "
-    "CancelActive or SetSessionAffinity") {
+    "SessionCoordinator: shared ProviderAdapter isolation cancels only the "
+    "interrupted session's OpId") {
   class SharedStreamAdapter final : public pike::ai::ProviderAdapter {
    public:
     struct PendingStream {
@@ -1891,8 +1884,6 @@ TEST_CASE(
 
     std::vector<PendingStream> streams{};
     std::vector<pike::OpId> cancelled_ops{};
-    int cancel_active_calls{0};
-    int set_affinity_calls{0};
     pike::OpId next_op{100};
 
     pike::Result<pike::OpId> StartStream(
@@ -1920,15 +1911,6 @@ TEST_CASE(
         }
       }
       return false;
-    }
-
-    bool CancelActive() override {
-      ++cancel_active_calls;
-      return false;
-    }
-
-    void SetSessionAffinity(std::string_view /*session_id*/) override {
-      ++set_affinity_calls;
     }
 
     void CompleteStream(pike::OpId op, std::string reply) {
@@ -1964,8 +1946,6 @@ TEST_CASE(
   SessionCoordinator coord_b{
       loop, shared_adapter, pipe_b, hist_b, {.model = "mock-model"}};
 
-  CHECK(shared_adapter.set_affinity_calls == 0);
-
   REQUIRE(coord_a.Submit(SessionCommand{SubmitPrompt{"prompt a"}}).has_value());
   REQUIRE(coord_b.Submit(SessionCommand{SubmitPrompt{"prompt b"}}).has_value());
   REQUIRE(shared_adapter.streams.size() == 2);
@@ -1974,8 +1954,6 @@ TEST_CASE(
 
   // Interrupting session A cancels ONLY op_a; session B stays active!
   REQUIRE(coord_a.Submit(SessionCommand{InterruptRun{}}).has_value());
-  CHECK(shared_adapter.cancel_active_calls == 0);
-  CHECK(shared_adapter.set_affinity_calls == 0);
   REQUIRE(shared_adapter.cancelled_ops.size() == 1);
   CHECK(shared_adapter.cancelled_ops[0] == op_a);
   CHECK(!coord_a.HasActiveWork());

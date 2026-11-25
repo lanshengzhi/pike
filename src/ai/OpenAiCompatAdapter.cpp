@@ -339,6 +339,4 @@ bool OpenAiCompatAdapter::Cancel(pike::OpId op) {
   return impl_->streams.Cancel(op);
 }
 
-bool OpenAiCompatAdapter::CancelActive() { return impl_->streams.CancelAll(); }
-
 }  // namespace pike::ai

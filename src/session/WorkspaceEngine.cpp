@@ -219,24 +219,9 @@ class RunCompletionAwaiter {
 
     pike::EventLoop* loop_ptr = &loop_;
     SessionCoordinator* coord_ptr = &coordinator_;
-    auto schedule_resume = [loop_ptr, state]() {
-      state->sub.Reset();
-      if (!state->suspending && !state->detached && state->awaiting) {
-        state->resume_timer = loop_ptr->ScheduleTimerAfter(
-            pike::EventLoop::Milliseconds{0}, [state]() {
-              state->resume_timer = 0;
-              if (!state->detached && state->awaiting) {
-                const auto h = state->awaiting;
-                state->awaiting = {};
-                h.resume();
-              }
-            });
-      }
-    };
 
     state->sub = coordinator_.Subscribe(
-        kLiveOnlySubscription,
-        [state, schedule_resume](const ReadModelEvent& ev) {
+        kLiveOnlySubscription, [loop_ptr, state](const ReadModelEvent& ev) {
           if (state->done) {
             return;
           }
@@ -247,7 +232,7 @@ class RunCompletionAwaiter {
           if (const auto* fin = std::get_if<RunFinished>(&patch->payload)) {
             state->done = true;
             state->outcome = *fin;
-            schedule_resume();
+            ScheduleResume(*loop_ptr, state);
           } else if (std::holds_alternative<SessionClosed>(patch->payload)) {
             state->done = true;
             state->outcome = RunFinished{
@@ -255,7 +240,7 @@ class RunCompletionAwaiter {
                 .error_code = "Cancelled",
                 .error_message = "child session closed",
             };
-            schedule_resume();
+            ScheduleResume(*loop_ptr, state);
           }
         });
 
@@ -312,6 +297,23 @@ class RunCompletionAwaiter {
     bool done{false};
     bool detached{false};
   };
+
+  static void ScheduleResume(pike::EventLoop& loop,
+                             std::shared_ptr<SharedState> st) {
+    st->sub.Reset();
+    if (!st->suspending && !st->detached && st->awaiting) {
+      SharedState* const raw = st.get();
+      raw->resume_timer = loop.ScheduleTimerAfter(
+          pike::EventLoop::Milliseconds{0}, [st = std::move(st)]() {
+            st->resume_timer = 0;
+            if (!st->detached && st->awaiting) {
+              const auto h = st->awaiting;
+              st->awaiting = {};
+              h.resume();
+            }
+          });
+    }
+  }
 
   pike::EventLoop& loop_;
   SessionCoordinator& coordinator_;

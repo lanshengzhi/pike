@@ -408,8 +408,9 @@ std::vector<CompletionItem> CompleteSlashCommands(
     });
   }
   for (const ExtraSlashCommand& extra : extra_commands) {
+    const std::string_view extra_name{extra.name};
     const std::string_view raw =
-        extra.name.starts_with('/') ? extra.name.substr(1) : extra.name;
+        extra_name.starts_with('/') ? extra_name.substr(1) : extra_name;
     if (raw.empty()) {
       continue;
     }

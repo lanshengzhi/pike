@@ -438,14 +438,6 @@ class ControllableStreamAdapter final : public pike::ai::ProviderAdapter {
     return true;
   }
 
-  bool CancelActive() override {
-    if (streams.empty()) {
-      return false;
-    }
-    streams.clear();
-    return true;
-  }
-
   pike::Result<void> ValidateModel(std::string_view) const override {
     return pike::Ok();
   }

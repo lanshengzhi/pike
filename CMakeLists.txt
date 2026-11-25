@@ -97,16 +97,16 @@ file(GLOB PIKE_TOOLS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/
 add_library(pike_tools STATIC ${PIKE_TOOLS_SOURCES})
 target_include_directories(pike_tools PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tools)
 target_link_libraries(pike_tools
-  PUBLIC pike_ai pike_config pike_code_intel pike_support pike_compile_options
-  PRIVATE glaze::glaze
+  PUBLIC pike_ai pike_support pike_compile_options
+  PRIVATE pike_config pike_code_intel glaze::glaze
 )
 
 file(GLOB PIKE_SESSION_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/session/*.cpp")
 add_library(pike_session STATIC ${PIKE_SESSION_SOURCES})
 target_include_directories(pike_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/session)
 target_link_libraries(pike_session
-  PUBLIC pike_ai pike_config pike_tools absl::inlined_vector pike_compile_options
-  PRIVATE glaze::glaze pike_sqlite3
+  PUBLIC pike_ai pike_config pike_tools pike_support pike_compile_options
+  PRIVATE pike_code_intel glaze::glaze pike_sqlite3
 )
 
 # ---- Frontends & Entry Point ----

@@ -510,18 +510,19 @@ struct McpHttpClient::Impl {
       return {};
     };
 
+    const std::string_view raw_view{raw_body};
     std::size_t pos = 0;
-    while (pos <= raw_body.size() && !matched.has_value()) {
-      const std::size_t nl = raw_body.find('\n', pos);
-      const std::string_view slice = nl == std::string_view::npos
-                                         ? raw_body.substr(pos)
-                                         : raw_body.substr(pos, nl - pos);
-      if (sse_line_buffer.size() + slice.size() > max_bytes) {
+    while (pos <= raw_view.size() && !matched.has_value()) {
+      const std::size_t nl = raw_view.find('\n', pos);
+      const std::string_view chunk = nl == std::string_view::npos
+                                         ? raw_view.substr(pos)
+                                         : raw_view.substr(pos, nl - pos);
+      if (sse_line_buffer.size() + chunk.size() > max_bytes) {
         return std::unexpected(peer.Error(
             McpErrorKind::kProtocolError,
             "MCP SSE line exceeded " + std::to_string(max_bytes) + " bytes"));
       }
-      sse_line_buffer.append(slice);
+      sse_line_buffer.append(chunk);
       if (!sse_line_buffer.empty() && sse_line_buffer.back() == '\r') {
         sse_line_buffer.pop_back();
       }

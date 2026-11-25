@@ -21,9 +21,8 @@ bool InProcessSessionChannel::IsConnected() const noexcept {
   return connected_;
 }
 
-pike::session::ReadModelBase InProcessSessionChannel::Snapshot() const {
-  const auto& snap = runtime_.Session().Snapshot();
-  return snap;
+const pike::session::ReadModelBase& InProcessSessionChannel::Snapshot() const {
+  return runtime_.Session().Snapshot();
 }
 
 pike::Result<void> InProcessSessionChannel::Submit(

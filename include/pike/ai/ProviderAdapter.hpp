@@ -117,15 +117,6 @@ class ProviderAdapter {
   // callback resolves with ErrorCode::kCancelled.
   virtual bool Cancel(pike::OpId /*op*/) { return false; }
 
-  // Cancels any in-flight stream(s) currently owned by this adapter.
-  // Adapters without a cancellable transport return false.
-  virtual bool CancelActive() { return false; }
-
-  // Sets the Session Affinity correlation identity. Session coordinators
-  // call this with the active session id after resume/fork so routed turns
-  // keep belonging to the same session.
-  virtual void SetSessionAffinity(std::string_view /*session_id*/) {}
-
   // Validates that `model` can be routed by this adapter. Plain adapters
   // accept any model id (the id is passed through on the wire); a routing
   // adapter rejects ids it has no configured endpoint for.
