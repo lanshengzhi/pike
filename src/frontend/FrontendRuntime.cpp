@@ -966,8 +966,7 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
                           impl->mcp_controller->OpenSession(
                               options.session, {}, options.async_mcp_startup,
                               std::move(initial_resources)));
-    const auto& snap = impl->coordinator->Snapshot();
-    impl->pipeline = impl->engine->GetSessionPipeline(snap.session_id);
+    impl->pipeline = impl->engine->GetSessionPipeline(impl->coordinator);
   }
 
   return std::unique_ptr<FrontendRuntime>{new FrontendRuntime{std::move(impl)}};

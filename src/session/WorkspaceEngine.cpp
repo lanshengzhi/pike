@@ -364,8 +364,6 @@ std::string_view SystemPromptForSubagent(pike::tools::SubagentRole role) {
 
 struct WorkspaceEngine::Impl {
   struct ManagedSession {
-    std::string initial_session_id{};
-    std::string active_session_id{};
     std::string parent_session_id{};
     std::string agent_role{"root"};
     std::string workspace_root{};
@@ -438,27 +436,30 @@ struct WorkspaceEngine::Impl {
   Impl(Impl&&) = delete;
   Impl& operator=(Impl&&) = delete;
 
+  // Live session ID of `entry`: the coordinator's current Read Model ID, which
+  // follows in-place fork/clone/resume replacements.
   static std::string_view ActiveIdOf(const ManagedSession& entry) noexcept {
-    if (entry.coordinator != nullptr) {
-      return entry.coordinator->Snapshot().session_id;
+    return entry.coordinator != nullptr
+               ? std::string_view{entry.coordinator->Snapshot().session_id}
+               : std::string_view{};
+  }
+
+  // Bare session ID for a `<db>#<id>` locator or a plain session ID.
+  static std::string SessionKeyOf(std::string_view session_id_or_locator) {
+    if (auto split = SplitSessionLocator(session_id_or_locator);
+        split.has_value()) {
+      return std::move(split->second);
     }
-    return !entry.active_session_id.empty()
-               ? std::string_view{entry.active_session_id}
-               : std::string_view{entry.initial_session_id};
+    return std::string{session_id_or_locator};
   }
 
   ManagedSession* FindManaged(std::string_view session_id) noexcept {
     if (session_id.empty()) {
       return nullptr;
     }
+    const std::string key = SessionKeyOf(session_id);
     for (const auto& entry : sessions) {
-      if (ActiveIdOf(*entry) == session_id) {
-        entry->active_session_id = std::string{ActiveIdOf(*entry)};
-        return entry.get();
-      }
-    }
-    for (const auto& entry : sessions) {
-      if (entry->initial_session_id == session_id) {
+      if (ActiveIdOf(*entry) == key) {
         return entry.get();
       }
     }
@@ -470,35 +471,57 @@ struct WorkspaceEngine::Impl {
     if (session_id.empty()) {
       return nullptr;
     }
+    const std::string key = SessionKeyOf(session_id);
     for (const auto& entry : sessions) {
-      if (ActiveIdOf(*entry) == session_id) {
-        return entry.get();
-      }
-    }
-    for (const auto& entry : sessions) {
-      if (entry->initial_session_id == session_id) {
+      if (ActiveIdOf(*entry) == key) {
         return entry.get();
       }
     }
     return nullptr;
   }
 
+  ManagedSession* FindManaged(const SessionCoordinator* coord) noexcept {
+    if (coord == nullptr) {
+      return nullptr;
+    }
+    for (const auto& entry : sessions) {
+      if (entry->coordinator.get() == coord) {
+        return entry.get();
+      }
+    }
+    return nullptr;
+  }
+
+  Status CloseManagedSession(
+      std::vector<std::unique_ptr<ManagedSession>>::iterator it) {
+    if ((*it)->coordinator &&
+        (*it)->coordinator->Snapshot().status != SessionStatus::kClosed) {
+      (void)(*it)->coordinator->Submit(SessionCommand{InterruptRun{}});
+      (void)(*it)->coordinator->Submit(
+          SessionCommand{pike::session::CloseSession{}});
+    }
+    sessions.erase(it);
+    return Ok();
+  }
+
   Status CloseManagedSession(std::string_view session_id) {
+    const std::string key = SessionKeyOf(session_id);
     for (auto it = sessions.begin(); it != sessions.end(); ++it) {
-      const std::string_view cur_id = ActiveIdOf(**it);
-      if (cur_id == session_id || (*it)->initial_session_id == session_id) {
-        if ((*it)->coordinator &&
-            (*it)->coordinator->Snapshot().status != SessionStatus::kClosed) {
-          (void)(*it)->coordinator->Submit(SessionCommand{InterruptRun{}});
-          (void)(*it)->coordinator->Submit(
-              SessionCommand{pike::session::CloseSession{}});
-        }
-        sessions.erase(it);
-        return Ok();
+      if (!key.empty() && ActiveIdOf(**it) == key) {
+        return CloseManagedSession(it);
       }
     }
     return Fail(ErrorCode::kNotFound,
                 "session '" + std::string{session_id} + "' is not open");
+  }
+
+  Status CloseManagedSession(const SessionCoordinator* coord) {
+    for (auto it = sessions.begin(); it != sessions.end(); ++it) {
+      if (coord != nullptr && (*it)->coordinator.get() == coord) {
+        return CloseManagedSession(it);
+      }
+    }
+    return Fail(ErrorCode::kNotFound, "session coordinator is not open");
   }
 
   std::string WorktreesBaseDir() const {
@@ -617,9 +640,6 @@ struct WorkspaceEngine::Impl {
                                 std::move(sess_cfg), std::move(spec)));
     }
 
-    const std::string& sid = coordinator->Snapshot().session_id;
-    entry->initial_session_id = sid;
-    entry->active_session_id = sid;
     entry->coordinator = std::move(coordinator);
     ManagedSession* raw = entry.get();
     sessions.push_back(std::move(entry));
@@ -1657,13 +1677,18 @@ const SessionCoordinator* WorkspaceEngine::GetSession(
 }
 
 pike::tools::ToolPipeline* WorkspaceEngine::GetSessionPipeline(
-    std::string_view session_id) noexcept {
-  Impl::ManagedSession* m = impl_->FindManaged(session_id);
+    const SessionCoordinator* session) noexcept {
+  Impl::ManagedSession* m = impl_->FindManaged(session);
   return m != nullptr ? m->pipeline.get() : nullptr;
 }
 
-Status WorkspaceEngine::CloseSession(std::string_view session_id) {
-  return impl_->CloseManagedSession(session_id);
+const SessionCoordinator::Config& WorkspaceEngine::BaseSessionConfig()
+    const noexcept {
+  return impl_->config.base_session_config;
+}
+
+Status WorkspaceEngine::CloseSession(SessionCoordinator* session) {
+  return impl_->CloseManagedSession(session);
 }
 
 std::vector<ActiveSessionInfo> WorkspaceEngine::ListActiveSessions() const {

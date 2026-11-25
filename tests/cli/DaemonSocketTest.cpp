@@ -834,3 +834,187 @@ TEST_CASE(
   CHECK(rc_eof == 1);
   CHECK(elapsed_ms < 5000);
 }
+
+TEST_CASE(
+    "DaemonServer: failed co-attached ForkSession closes only the isolated "
+    "carrier and leaves the shared session and both clients live") {
+  pike::EventLoop loop;
+  auto pool = pike::OffloadPool::CreateInline(loop);
+  REQUIRE(pool.has_value());
+  TempDir runtime_dir;
+  TempDir workspace;
+  pike::test::TempSessionDb session_db;
+
+  const std::string sock_path = runtime_dir.Path() + "/daemon.sock";
+  DelayedReplyAdapter adapter{loop, std::chrono::milliseconds{1}, "reply"};
+
+  pike::session::WorkspaceEngine::Config eng_cfg;
+  eng_cfg.default_workspace_root = workspace.Path();
+  eng_cfg.session_dir = session_db.path();
+  eng_cfg.base_session_config.model = "mock-model";
+  eng_cfg.base_session_config.provider = "mock";
+  eng_cfg.base_session_config.approval_mode =
+      pike::session::ApprovalPolicyMode::kAutoApprove;
+  auto engine =
+      pike::session::WorkspaceEngine::Create(loop, adapter, **pool, eng_cfg);
+  REQUIRE(engine.has_value());
+  auto daemon = pike::frontend::DaemonServer::Start(**engine, {},
+                                                    {.socket_path = sock_path});
+  REQUIRE(daemon.has_value());
+
+  pike::session::SessionOpenSpec spec1 =
+      pike::session::SessionOpenSpec::New("shared", session_db.path());
+  spec1.cwd = workspace.Path();
+  auto client1 =
+      pike::frontend::UnixSocketSessionChannel::Connect(loop, sock_path, spec1);
+  REQUIRE(client1.has_value());
+  const std::string sid = (*client1)->Snapshot().session_id;
+  pike::session::SessionCoordinator* const shared = (*engine)->GetSession(sid);
+  REQUIRE(shared != nullptr);
+
+  pike::session::SessionOpenSpec spec2 =
+      pike::session::SessionOpenSpec::Open(sid, session_db.path());
+  spec2.cwd = workspace.Path();
+  auto client2 =
+      pike::frontend::UnixSocketSessionChannel::Connect(loop, sock_path, spec2);
+  REQUIRE(client2.has_value());
+
+  REQUIRE((*client1)
+              ->Submit(pike::session::SessionCommand{
+                  pike::session::SubmitPrompt{.prompt = "seed"}})
+              .has_value());
+  PumpUntil(loop, [&]() {
+    return (*client1)->Snapshot().prompt_runs == 1 &&
+           (*client2)->Snapshot().prompt_runs == 1 &&
+           shared->Snapshot().status == pike::session::SessionStatus::kIdle;
+  });
+
+  // The isolated carrier opened for client1's fork shares `sid`; its failure
+  // must close the carrier by identity, never the co-attached session.
+  std::optional<pike::Error> fork_err;
+  auto err_sub = (*client1)->SubscribeErrors(
+      [&fork_err](const pike::Error& err, bool /*disconnected*/) {
+        fork_err = err;
+      });
+  REQUIRE((*client1)
+              ->Submit(pike::session::SessionCommand{
+                  pike::session::ForkSession{.entry_id = "missing-entry"}})
+              .has_value());
+  PumpUntil(loop, [&fork_err]() { return fork_err.has_value(); });
+  CHECK(fork_err->code == pike::ErrorCode::kNotFound);
+  CHECK((*engine)->GetSession(sid) == shared);
+  CHECK((*engine)->ListActiveSessions().size() == 1);
+  CHECK((*client1)->IsConnected());
+  CHECK((*client1)->Snapshot().session_id == sid);
+
+  // Both clients still drive and observe the shared session.
+  REQUIRE((*client2)
+              ->Submit(pike::session::SessionCommand{
+                  pike::session::SubmitPrompt{.prompt = "after failed fork"}})
+              .has_value());
+  PumpUntil(loop, [&]() {
+    return (*client1)->Snapshot().prompt_runs == 2 &&
+           (*client2)->Snapshot().prompt_runs == 2 &&
+           shared->Snapshot().status == pike::session::SessionStatus::kIdle;
+  });
+
+  err_sub.Reset();
+  (*client1)->Disconnect();
+  (*client2)->Disconnect();
+  client1->reset();
+  client2->reset();
+  (*daemon)->Stop();
+}
+
+TEST_CASE(
+    "DaemonServer: ACP peer hangup with a pending prompt defers client "
+    "teardown instead of re-entering CloseClient") {
+  pike::EventLoop loop;
+  auto pool = pike::OffloadPool::CreateInline(loop);
+  REQUIRE(pool.has_value());
+  TempDir runtime_dir;
+  TempDir workspace;
+
+  const std::string sock_path = runtime_dir.Path() + "/daemon.sock";
+  DelayedReplyAdapter adapter{loop, std::chrono::milliseconds{60},
+                              "late reply"};
+
+  pike::session::WorkspaceEngine::Config eng_cfg;
+  eng_cfg.default_workspace_root = workspace.Path();
+  eng_cfg.in_memory_store = true;
+  eng_cfg.base_session_config.model = "mock-model";
+  eng_cfg.base_session_config.provider = "mock";
+  eng_cfg.base_session_config.approval_mode =
+      pike::session::ApprovalPolicyMode::kAutoApprove;
+  auto engine =
+      pike::session::WorkspaceEngine::Create(loop, adapter, **pool, eng_cfg);
+  REQUIRE(engine.has_value());
+  auto daemon = pike::frontend::DaemonServer::Start(**engine, {},
+                                                    {.socket_path = sock_path});
+  REQUIRE(daemon.has_value());
+
+  const auto send_all = [](int fd, const std::string& line) {
+    REQUIRE(::send(fd, line.data(), line.size(), MSG_NOSIGNAL) ==
+            static_cast<ssize_t>(line.size()));
+  };
+
+  // SHUT_RD: the daemon's next streamed write hits EPIPE inside an AcpServer
+  // subscription callback (deferred close). Full close: recv() == 0 tears the
+  // client down while `~AcpServer` still answers the pending prompt.
+  for (const bool full_close : {false, true}) {
+    CAPTURE(full_close);
+    const int acp_fd =
+        ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    REQUIRE(acp_fd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
+    REQUIRE(::connect(acp_fd, reinterpret_cast<const sockaddr*>(&addr),
+                      sizeof(addr)) == 0);
+
+    send_all(acp_fd,
+             std::string{R"({"jsonrpc":"2.0","id":1,"method":"session/new",)"
+                         R"("params":{"cwd":")"} +
+                 workspace.Path() + "\"}}\n");
+    std::string reply;
+    PumpUntil(loop, [acp_fd, &reply]() {
+      char buf[4096];
+      const ssize_t n = ::recv(acp_fd, buf, sizeof(buf), MSG_DONTWAIT);
+      if (n > 0) {
+        reply.append(buf, static_cast<std::size_t>(n));
+      }
+      return reply.find('\n') != std::string::npos;
+    });
+    glz::generic doc{};
+    REQUIRE_FALSE(glz::read_json(doc, reply.substr(0, reply.find('\n'))));
+    const std::string sid = doc["result"]["sessionId"].get_string();
+    REQUIRE(!sid.empty());
+
+    send_all(acp_fd,
+             std::string{R"({"jsonrpc":"2.0","id":"hang-1","method":)"
+                         R"("session/prompt","params":{"sessionId":")"} +
+                 sid + R"(","prompt":[{"type":"text","text":"hi"}]}})" + "\n");
+    PumpUntil(loop, [&engine, &sid]() {
+      const auto* coord = (*engine)->GetSession(sid);
+      return coord != nullptr &&
+             coord->Snapshot().status == pike::session::SessionStatus::kRunning;
+    });
+    REQUIRE((*daemon)->ConnectedClientCount() == 1);
+
+    if (full_close) {
+      (void)::close(acp_fd);
+    } else {
+      REQUIRE(::shutdown(acp_fd, SHUT_RD) == 0);
+    }
+    PumpUntil(loop,
+              [&daemon]() { return (*daemon)->ConnectedClientCount() == 0; });
+    PumpUntil(loop, [&engine, &sid]() {
+      return (*engine)->GetSession(sid)->Snapshot().status ==
+             pike::session::SessionStatus::kIdle;
+    });
+    if (!full_close) {
+      (void)::close(acp_fd);
+    }
+  }
+  (*daemon)->Stop();
+}

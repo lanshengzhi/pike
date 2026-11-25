@@ -68,14 +68,24 @@ class WorkspaceEngine {
       std::optional<pike::tools::ToolPipeline::Config> tool_config_override =
           std::nullopt);
 
+  // Looks up an open session by its live session ID or `<db>#<id>` locator.
   [[nodiscard]] SessionCoordinator* GetSession(
       std::string_view session_id) noexcept;
   [[nodiscard]] const SessionCoordinator* GetSession(
       std::string_view session_id) const noexcept;
+  // Per-session ToolPipeline owned alongside `session`; nullptr when `session`
+  // is not open on this engine. Keyed by coordinator identity because several
+  // ManagedSessions may transiently share one session ID (co-attached forks).
   [[nodiscard]] pike::tools::ToolPipeline* GetSessionPipeline(
-      std::string_view session_id) noexcept;
+      const SessionCoordinator* session) noexcept;
+  // Base SessionCoordinator configuration applied to sessions opened without
+  // an explicit override.
+  [[nodiscard]] const SessionCoordinator::Config& BaseSessionConfig()
+      const noexcept;
 
-  [[nodiscard]] Status CloseSession(std::string_view session_id);
+  // Interrupts, closes, and destroys exactly the ManagedSession owning
+  // `session`.
+  [[nodiscard]] Status CloseSession(SessionCoordinator* session);
   [[nodiscard]] std::vector<ActiveSessionInfo> ListActiveSessions() const;
   [[nodiscard]] bool HasActiveRuns() const noexcept;
 
