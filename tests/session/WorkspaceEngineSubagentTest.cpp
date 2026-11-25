@@ -463,7 +463,7 @@ TEST_CASE(
                    .id = "reviewer_write",
                    .name = "exec_command",
                    .arguments =
-                       R"({"cmd":"printf 'reviewer-write\\n' > reviewer-escape.txt","yield_time_ms":0})"},
+                       R"({"cmd":"printf 'reviewer-write\\n' > reviewer-escape.txt","yield_time_ms":1000})"},
                StreamFinished{.reason = FinishReason::kToolCalls}}},
       // Turn 5 (reviewer): clean context turn.
       MockTurn{.events = {TextDelta{.text = "LGTM: independent review clean."},

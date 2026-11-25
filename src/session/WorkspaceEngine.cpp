@@ -891,7 +891,20 @@ struct WorkspaceEngine::Impl {
       child_sb.allow_network = false;
       child_sb.workspace_root.clear();
       child_sb.readable_paths = {child_ws};
-      child_sb.writable_paths = {"/dev/null", "/tmp"};
+      child_sb.writable_paths = {"/dev/null"};
+      if (!state_dir.empty()) {
+        const std::string scratch =
+            (fs::path{state_dir} / "reviewer-scratch").string();
+        std::error_code ec;
+        fs::create_directories(scratch, ec);
+        // Landlock write access on an ancestor overrides read-only access on
+        // its descendants. Grant scratch only when it and the reviewed tree
+        // are disjoint in both directions.
+        if (!ec && !pike::config::IsPathWithinCanonical(child_ws, scratch) &&
+            !pike::config::IsPathWithinCanonical(scratch, child_ws)) {
+          child_sb.writable_paths.push_back(scratch);
+        }
+      }
       return child_sb;
     }
     child_sb.workspace_root = child_ws;

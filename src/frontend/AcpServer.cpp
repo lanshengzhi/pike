@@ -442,6 +442,25 @@ struct AcpServer::Impl {
     }
   }
 
+  void FailQueueRestoration(AttachedSession& sess, std::string diagnostic) {
+    SendError("", kJsonRpcInternalError, diagnostic);
+    // Interrupt first: its Aborted notification only drains pending RPCs and
+    // never requeues them. Close afterwards so the terminal RunFinished patch
+    // cannot overwrite Closed with Idle and no new prompt can be admitted.
+    if (const pike::Status st = sess.coordinator->Submit(
+            pike::session::SessionCommand{pike::session::InterruptRun{}});
+        !st.has_value()) {
+      SendError("", kJsonRpcInternalError,
+                diagnostic + "; interrupt failed: " + st.error().message);
+    }
+    if (const pike::Status st = sess.coordinator->Submit(
+            pike::session::SessionCommand{pike::session::CloseSession{}});
+        !st.has_value()) {
+      SendError("", kJsonRpcInternalError,
+                diagnostic + "; session close failed: " + st.error().message);
+    }
+  }
+
   // Submits an ACP-owned prompt and tracks `entry` until its run finishes.
   // Returns the synchronous Submit status; on failure `entry` is untracked.
   pike::Status SubmitAcpPrompt(AttachedSession& sess, PendingAcpPrompt entry,
@@ -804,7 +823,7 @@ struct AcpServer::Impl {
                                         return entry.queued_id == qp.id;
                                       });
       if (owned == unabsorbed.end()) {
-        (void)sess.coordinator->Submit(
+        const pike::Status st = sess.coordinator->Submit(
             pike::session::SessionCommand{pike::session::SubmitPrompt{
                 .prompt = qp.raw_text,
                 .images = qp.images,
@@ -812,6 +831,16 @@ struct AcpServer::Impl {
                 .queue_only = true,
                 .restore_queued_id = qp.id,
             }});
+        if (!st.has_value()) {
+          for (PendingAcpPrompt& pending : unabsorbed) {
+            sess.pending_prompts.push_back(std::move(pending));
+          }
+          unabsorbed.clear();
+          FailQueueRestoration(
+              sess, "queue restoration failed for queued prompt " +
+                        std::to_string(qp.id) + ": " + st.error().message);
+          return;
+        }
         continue;
       }
       PendingAcpPrompt entry = std::move(*owned);
