@@ -56,37 +56,6 @@ struct LineTruncation {
 [[nodiscard]] LineTruncation TruncateLine(
     std::string_view line, std::size_t max_chars = kGrepMaxLineLength);
 
-// Resolves a user/model-supplied path:
-// strips optional leading '@', normalizes Unicode spaces, expands leading '~',
-// resolves relative paths against `cwd`, canonicalizes all existing ancestors
-// via `realpath`, and appends any missing tail lexically. Does NOT reject paths
-// outside `cwd`.
-[[nodiscard]] pike::Result<std::string> ResolveToolPath(std::string_view path,
-                                                        std::string_view cwd);
-
-// Builds an effective `LinuxSandboxSpec` with worktree `.git` parent `hooks`
-// and `config` added to `protected_paths`, defaulting `workspace_root` to
-// `pipeline_workspace_root` only when both `workspace_root` and
-// `readable_paths` are empty.
-[[nodiscard]] pike::LinuxSandboxSpec BuildEffectiveToolSandboxSpec(
-    const pike::LinuxSandboxSpec& configured,
-    std::string_view pipeline_workspace_root,
-    std::string_view artifacts_dir = {});
-
-// Enforces sandbox read confinement when `configured.enabled` is true.
-[[nodiscard]] pike::Status AuthorizeSandboxReadPath(
-    const pike::LinuxSandboxSpec& configured,
-    std::string_view pipeline_workspace_root, std::string_view artifacts_dir,
-    std::string_view resolved_path, std::string_view raw_display_path);
-
-// Unconditionally enforces protected-path write denial (including git worktree
-// parent `hooks`/`config`), and when `configured.enabled` is true enforces
-// writable-root confinement.
-[[nodiscard]] pike::Status AuthorizeSandboxAndProtectedWritePath(
-    const pike::LinuxSandboxSpec& configured,
-    std::string_view pipeline_workspace_root, std::string_view artifacts_dir,
-    std::string_view resolved_path, std::string_view raw_display_path);
-
 struct GrepParams {
   std::string pattern{};
   std::optional<std::string> path{};

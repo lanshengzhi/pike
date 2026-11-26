@@ -2418,6 +2418,45 @@ TEST_CASE(
     CHECK_FALSE(wt_hook_write.success);
     CHECK(wt_hook_write.error.code == pike::ErrorCode::kPermissionDenied);
 
+    const std::string wt_cfg =
+        parent_repo.Path() + "/git_common/worktrees/wt1/config.worktree";
+    const ToolOutcome wt_cfg_write =
+        RunOne(loop, wt_pipeline, "w_wtcfg", "write",
+               R"({"path":")" + wt_cfg + R"(","content":"[core]\n"})");
+    CHECK_FALSE(wt_cfg_write.success);
+    CHECK(wt_cfg_write.error.code == pike::ErrorCode::kPermissionDenied);
+
+    const ToolOutcome wt_dotgit_write =
+        RunOne(loop, wt_pipeline, "w_wtdotgit", "write",
+               R"({"path":".git","content":"gitdir: /tmp/evil\n"})");
+    CHECK_FALSE(wt_dotgit_write.success);
+    CHECK(wt_dotgit_write.error.code == pike::ErrorCode::kPermissionDenied);
+
+    // Symlink inside `.git/hooks/` pointing to an ordinary workspace file
+    // (existing or dangling) must still fail with kPermissionDenied.
+    WriteFile(JoinPath(workspace.Path(), "safe_hook_target.sh"), "echo ok\n");
+    REQUIRE(
+        ::symlink(JoinPath(workspace.Path(), "safe_hook_target.sh").c_str(),
+                  JoinPath(workspace.Path(), ".git/hooks/sym-live").c_str()) ==
+        0);
+    REQUIRE(
+        ::symlink(
+            JoinPath(workspace.Path(), "missing_hook_target.sh").c_str(),
+            JoinPath(workspace.Path(), ".git/hooks/sym-dangling").c_str()) ==
+        0);
+    const ToolOutcome sym_hook_write =
+        RunOne(loop, unconfined, "w_symhook", "write",
+               R"({"path":".git/hooks/sym-live","content":"echo pwn\n"})");
+    CHECK_FALSE(sym_hook_write.success);
+    CHECK(sym_hook_write.error.code == pike::ErrorCode::kPermissionDenied);
+    CHECK(ReadFileText(workspace.Path(), "safe_hook_target.sh") == "echo ok\n");
+
+    const ToolOutcome sym_hook_dangling =
+        RunOne(loop, unconfined, "w_symhook_dang", "write",
+               R"({"path":".git/hooks/sym-dangling","content":"echo pwn\n"})");
+    CHECK_FALSE(sym_hook_dangling.success);
+    CHECK(sym_hook_dangling.error.code == pike::ErrorCode::kPermissionDenied);
+
     if (prev_home) {
       ::setenv("HOME", saved_home.c_str(), 1);
     } else {
@@ -2532,6 +2571,59 @@ TEST_CASE(
       CHECK(denied.error.code == pike::ErrorCode::kPermissionDenied);
     }
   }
+}
+
+TEST_CASE(
+    "ToolPipeline InspectToolCallTargets: derives policy inspection targets "
+    "from canonical Wire Structs") {
+  const auto read_t =
+      pike::tools::InspectToolCallTargets("read", R"({"path":"src/a.cpp"})");
+  REQUIRE(read_t.has_value());
+  CHECK(read_t->read_paths == std::vector<std::string>{"src/a.cpp"});
+  CHECK(read_t->write_paths.empty());
+
+  const auto ls_default = pike::tools::InspectToolCallTargets("ls", R"({})");
+  REQUIRE(ls_default.has_value());
+  CHECK(ls_default->read_paths == std::vector<std::string>{"."});
+
+  const auto write_t = pike::tools::InspectToolCallTargets(
+      "write", R"({"path":"out.txt","content":"hi"})");
+  REQUIRE(write_t.has_value());
+  CHECK(write_t->write_paths == std::vector<std::string>{"out.txt"});
+
+  const auto patch_t = pike::tools::InspectToolCallTargets(
+      "apply_patch",
+      R"({"patch":"*** Begin Patch\n*** Add File: a.txt\n+x\n*** Delete File: b.txt\n*** End Patch\n"})");
+  REQUIRE(patch_t.has_value());
+  CHECK(patch_t->write_paths == std::vector<std::string>{"a.txt", "b.txt"});
+
+  const auto exec_t = pike::tools::InspectToolCallTargets(
+      "exec_command",
+      R"({"cmd":"curl https://example.com","workdir":"sub","sandbox_allow_network":true})");
+  REQUIRE(exec_t.has_value());
+  CHECK(exec_t->shell_command ==
+        std::optional<std::string>{"curl https://example.com"});
+  CHECK(exec_t->workdir == std::optional<std::string>{"sub"});
+  CHECK(exec_t->requests_network == true);
+
+  const auto stdin_poll = pike::tools::InspectToolCallTargets(
+      "write_stdin", R"({"session_id":"proc_1"})");
+  REQUIRE(stdin_poll.has_value());
+  CHECK_FALSE(stdin_poll->shell_command.has_value());
+
+  const auto stdin_bad =
+      pike::tools::InspectToolCallTargets("write_stdin", R"({"session_id":1})");
+  CHECK_FALSE(stdin_bad.has_value());
+
+  const auto mcp_ok = pike::tools::InspectToolCallTargets("mcp__demo__ping",
+                                                          R"({"query":"ok"})");
+  REQUIRE(mcp_ok.has_value());
+  CHECK(mcp_ok->read_paths.empty());
+  CHECK(mcp_ok->write_paths.empty());
+  CHECK_FALSE(mcp_ok->shell_command.has_value());
+
+  CHECK_FALSE(pike::tools::InspectToolCallTargets("mcp__demo__ping", "[1,2]")
+                  .has_value());
 }
 
 TEST_CASE(

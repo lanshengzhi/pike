@@ -1,8 +1,6 @@
 #include "pike/code_intel/PatchApplier.hpp"
 
 #include <fcntl.h>
-#include <limits.h>
-#include <pwd.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -535,279 +533,13 @@ Status WriteFileAtomic(const fs::path& dest, std::string_view content,
   return Ok();
 }
 
-std::string ResolveHomeDir() {
-  if (const char* home = std::getenv("HOME");
-      home != nullptr && home[0] != '\0') {
-    return std::string{home};
-  }
-  if (struct passwd* pw = ::getpwuid(::getuid());
-      pw != nullptr && pw->pw_dir != nullptr) {
-    return std::string{pw->pw_dir};
-  }
-  return {};
-}
-
-std::string ParentString(std::string_view abs_path) {
-  if (abs_path.empty() || abs_path == "/") {
-    return "/";
-  }
-  const std::size_t slash = abs_path.find_last_of('/');
-  if (slash == std::string_view::npos || slash == 0) {
-    return "/";
-  }
-  return std::string{abs_path.substr(0, slash)};
-}
-
-std::string JoinComponent(std::string_view base, std::string_view comp) {
-  if (base == "/") {
-    return "/" + std::string{comp};
-  }
-  return std::string{base} + "/" + std::string{comp};
-}
-
-// Strips optional leading '@', expands '~', and resolves symlinks on every
-// existing ancestor via realpath() so workspace symlinks escaping outside
-// workspace_root are caught.
-Result<fs::path> ResolvePatchPath(std::string_view raw,
-                                  const std::string& workspace_root) {
-  if (!raw.empty() && raw.front() == '@') {
-    raw.remove_prefix(1);
-  }
-  if (raw.empty()) {
-    return Fail(ErrorCode::kInvalidArgument, "Patch target path is empty");
-  }
-  if (raw.find('\0') != std::string_view::npos) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "Patch target path contains an embedded NUL");
-  }
-
-  std::string expanded{raw};
-  if (expanded == "~" || expanded.starts_with("~/")) {
-    const std::string home = ResolveHomeDir();
-    if (!home.empty()) {
-      expanded = home + expanded.substr(1);
-    }
-  }
-
-  std::string current = "/";
-  if (!expanded.starts_with('/')) {
-    std::error_code ec;
-    const std::string base = !workspace_root.empty()
-                                 ? workspace_root
-                                 : fs::current_path(ec).string();
-    char resolved_base[PATH_MAX];
-    if (!base.empty() && ::realpath(base.c_str(), resolved_base) != nullptr) {
-      current = resolved_base;
-    } else if (!base.empty()) {
-      current = fs::path{base}.lexically_normal().string();
-    }
-  }
-
-  std::string_view rest = expanded;
-  if (expanded.starts_with('/')) {
-    const std::size_t first = expanded.find_first_not_of('/');
-    rest = first == std::string::npos
-               ? std::string_view{}
-               : std::string_view{expanded}.substr(first);
-  }
-
-  std::vector<std::string> pending;
-  bool missing = false;
-  std::size_t pos = 0;
-  while (pos <= rest.size()) {
-    const std::size_t slash = rest.find('/', pos);
-    const std::size_t end =
-        slash == std::string_view::npos ? rest.size() : slash;
-    const std::string_view comp = rest.substr(pos, end - pos);
-    pos = slash == std::string_view::npos ? rest.size() + 1 : slash + 1;
-
-    if (comp.empty() || comp == ".") {
-      continue;
-    }
-    if (comp == "..") {
-      if (!pending.empty()) {
-        pending.pop_back();
-        if (pending.empty()) {
-          missing = false;
-        }
-      } else {
-        current = ParentString(current);
-      }
-      continue;
-    }
-    if (missing) {
-      pending.emplace_back(comp);
-      continue;
-    }
-
-    const std::string next = JoinComponent(current, comp);
-    struct stat st{};
-    if (::lstat(next.c_str(), &st) == 0) {
-      if (S_ISLNK(st.st_mode)) {
-        char resolved[PATH_MAX];
-        if (::realpath(next.c_str(), resolved) == nullptr) {
-          return Fail(ErrorCode::kInvalidArgument,
-                      "Patch path '" + std::string{raw} +
-                          "' traverses a dangling or unresolvable symlink");
-        }
-        current = resolved;
-      } else {
-        char resolved[PATH_MAX];
-        current = (::realpath(next.c_str(), resolved) != nullptr)
-                      ? std::string{resolved}
-                      : next;
-      }
-      continue;
-    }
-    if (errno == ENOENT) {
-      missing = true;
-      pending.emplace_back(comp);
-      continue;
-    }
-    return Fail(ErrorCode::kInvalidArgument, "Cannot resolve patch path '" +
-                                                 std::string{raw} +
-                                                 "': " + std::strerror(errno));
-  }
-
-  for (const std::string& comp : pending) {
-    current = JoinComponent(current, comp);
-  }
-  return fs::path{current};
-}
-
-std::string ReadSmallTrimmedFile(const fs::path& p) {
-  std::FILE* fp = std::fopen(p.c_str(), "rb");
-  if (fp == nullptr) {
-    return {};
-  }
-  char buf[4096];
-  const std::size_t n = std::fread(buf, 1, sizeof(buf), fp);
-  std::fclose(fp);
-  std::string_view sv{buf, n};
-  const std::size_t nl = sv.find('\n');
-  if (nl != std::string_view::npos) {
-    sv = sv.substr(0, nl);
-  }
-  while (!sv.empty() &&
-         (sv.back() == '\r' || sv.back() == ' ' || sv.back() == '\t')) {
-    sv.remove_suffix(1);
-  }
-  return std::string{sv};
-}
-
-void AugmentWorktreeGitProtectedPaths(const std::string& workspace_root,
-                                      LinuxSandboxSpec& spec) {
-  if (workspace_root.empty()) {
-    return;
-  }
-  std::error_code ec;
-  const fs::path dot_git = fs::path{workspace_root} / ".git";
-  if (!fs::is_regular_file(dot_git, ec) || ec) {
-    return;
-  }
-  spec.protected_paths.push_back(dot_git.string());
-
-  const std::string line = ReadSmallTrimmedFile(dot_git);
-  if (!line.starts_with("gitdir:")) {
-    return;
-  }
-  std::string_view raw_gitdir = std::string_view{line}.substr(7);
-  while (!raw_gitdir.empty() &&
-         (raw_gitdir.front() == ' ' || raw_gitdir.front() == '\t')) {
-    raw_gitdir.remove_prefix(1);
-  }
-  if (raw_gitdir.empty()) {
-    return;
-  }
-
-  fs::path gitdir_path{raw_gitdir};
-  if (gitdir_path.is_relative()) {
-    gitdir_path = fs::path{workspace_root} / gitdir_path;
-  }
-  fs::path canon_gitdir = fs::weakly_canonical(gitdir_path, ec);
-  if (ec || canon_gitdir.empty()) {
-    canon_gitdir = gitdir_path.lexically_normal();
-  }
-  spec.protected_paths.push_back((canon_gitdir / "hooks").string());
-  spec.protected_paths.push_back((canon_gitdir / "config").string());
-
-  const std::string commondir_raw =
-      ReadSmallTrimmedFile(canon_gitdir / "commondir");
-  if (!commondir_raw.empty()) {
-    fs::path common_path{commondir_raw};
-    if (common_path.is_relative()) {
-      common_path = canon_gitdir / common_path;
-    }
-    fs::path canon_common = fs::weakly_canonical(common_path, ec);
-    if (ec || canon_common.empty()) {
-      canon_common = common_path.lexically_normal();
-    }
-    spec.protected_paths.push_back((canon_common / "hooks").string());
-    spec.protected_paths.push_back((canon_common / "config").string());
-  } else if (canon_gitdir.parent_path().filename() == "worktrees") {
-    const fs::path parent_git = canon_gitdir.parent_path().parent_path();
-    spec.protected_paths.push_back((parent_git / "hooks").string());
-    spec.protected_paths.push_back((parent_git / "config").string());
-  }
-}
-
-bool IsSameOrWithinRoot(std::string_view candidate, std::string_view root) {
-  while (candidate.size() > 1 && candidate.back() == '/') {
-    candidate.remove_suffix(1);
-  }
-  while (root.size() > 1 && root.back() == '/') {
-    root.remove_suffix(1);
-  }
-  if (root.empty() || root == ".") {
-    return false;
-  }
-  if (candidate == root) {
-    return true;
-  }
-  if (root == "/") {
-    return candidate.starts_with('/');
-  }
-  return candidate.size() > root.size() && candidate.starts_with(root) &&
-         candidate[root.size()] == '/';
-}
-
-Status CheckSandboxWritableTarget(const LinuxSandboxSpec& spec,
-                                  const std::string& workspace_root,
-                                  const fs::path& resolved_target,
-                                  std::string_view display_path) {
-  if (!spec.enabled) {
-    return Ok();
-  }
-  std::vector<std::string> allowed_roots;
-  if (!spec.workspace_root.empty()) {
-    if (auto r = ResolvePatchPath(spec.workspace_root, workspace_root);
-        r.has_value()) {
-      allowed_roots.push_back(r->string());
-    }
-  } else if (spec.readable_paths.empty() && !workspace_root.empty()) {
-    if (auto r = ResolvePatchPath(workspace_root, workspace_root);
-        r.has_value()) {
-      allowed_roots.push_back(r->string());
-    }
-  }
-  for (const std::string& wp : spec.writable_paths) {
-    if (wp.empty()) {
-      continue;
-    }
-    if (auto r = ResolvePatchPath(wp, workspace_root); r.has_value()) {
-      allowed_roots.push_back(r->string());
-    }
-  }
-
-  const std::string cand = resolved_target.string();
-  for (const std::string& root : allowed_roots) {
-    if (IsSameOrWithinRoot(cand, root)) {
-      return Ok();
-    }
-  }
-  return Fail(ErrorCode::kPermissionDenied,
-              "Sandbox denied patch mutation outside writable roots: '" +
-                  std::string{display_path} + "'");
+Result<fs::path> AuthorizePatchWriteTarget(const LinuxSandboxSpec& effective,
+                                           std::string_view raw_path,
+                                           std::string_view workspace_root) {
+  PIKE_ASSIGN_OR_RETURN(
+      const std::string resolved,
+      AuthorizeSandboxWritePath(effective, raw_path, workspace_root));
+  return fs::path{resolved};
 }
 
 }  // namespace
@@ -830,12 +562,9 @@ Result<PatchApplyResult> PatchApplier::Apply(
     const LinuxSandboxSpec& sandbox_spec) {
   PIKE_ASSIGN_OR_RETURN(const auto ops, ParsePatch(patch_text));
 
-  LinuxSandboxSpec effective_spec = sandbox_spec;
-  if (effective_spec.workspace_root.empty() &&
-      effective_spec.readable_paths.empty()) {
-    effective_spec.workspace_root = workspace_root;
-  }
-  AugmentWorktreeGitProtectedPaths(workspace_root, effective_spec);
+  const LinuxSandboxSpec effective_spec = BuildEffectiveLinuxSandboxSpec(
+      sandbox_spec,
+      EffectiveSandboxOptions{.fallback_workspace_root = workspace_root});
 
   struct StagedWrite {
     fs::path dest{};
@@ -856,11 +585,9 @@ Result<PatchApplyResult> PatchApplier::Apply(
   // Phase 1: Validate all paths, sandbox confinement, protected roots, inodes,
   // and hunks strictly in memory.
   for (const PatchFileOp& op : ops) {
-    PIKE_ASSIGN_OR_RETURN(const fs::path src_abs,
-                          ResolvePatchPath(op.path, workspace_root));
-    PIKE_TRY(CheckProtectedPathWrite(effective_spec, src_abs.string()));
-    PIKE_TRY(CheckSandboxWritableTarget(sandbox_spec, workspace_root, src_abs,
-                                        op.path));
+    PIKE_ASSIGN_OR_RETURN(
+        const fs::path src_abs,
+        AuthorizePatchWriteTarget(effective_spec, op.path, workspace_root));
     struct stat st{};
 
     if (op.kind == PatchOpKind::kAdd) {
@@ -900,10 +627,8 @@ Result<PatchApplyResult> PatchApplier::Apply(
 
     if (op.move_to.has_value()) {
       PIKE_ASSIGN_OR_RETURN(const fs::path dst_abs,
-                            ResolvePatchPath(*op.move_to, workspace_root));
-      PIKE_TRY(CheckProtectedPathWrite(effective_spec, dst_abs.string()));
-      PIKE_TRY(CheckSandboxWritableTarget(sandbox_spec, workspace_root, dst_abs,
-                                          *op.move_to));
+                            AuthorizePatchWriteTarget(
+                                effective_spec, *op.move_to, workspace_root));
       const bool same_path = (dst_abs == src_abs);
       if (!same_path && ::lstat(dst_abs.c_str(), &st) == 0 &&
           !S_ISREG(st.st_mode)) {

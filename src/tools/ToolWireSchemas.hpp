@@ -164,4 +164,15 @@ void AppendJsonEscaped(std::string& out, std::string_view text);
 [[nodiscard]] pike::Status ValidateDynamicParametersSchema(
     std::string_view tool_name, std::string_view schema_json);
 
+[[nodiscard]] inline pike::LinuxSandboxSpec EffectiveToolSandbox(
+    const ToolPipeline::Config& config,
+    std::optional<bool> allow_network_override = std::nullopt) {
+  return pike::BuildEffectiveLinuxSandboxSpec(
+      config.sandbox, pike::EffectiveSandboxOptions{
+                          .fallback_workspace_root = config.workspace_root,
+                          .extra_writable_dir = config.artifacts_dir,
+                          .allow_network_override = allow_network_override,
+                      });
+}
+
 }  // namespace pike::tools::detail

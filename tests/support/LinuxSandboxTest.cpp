@@ -164,14 +164,31 @@ TEST_CASE(
   CHECK(*resolved_ssh == *expected_ssh);
 
   const auto resolved_dangling =
-      pike::ResolveSandboxPath("dangling_link.txt", worktree.string());
+      pike::ResolveSandboxPathDetailed("dangling_link.txt", worktree.string());
   REQUIRE(resolved_dangling.has_value());
+  CHECK(resolved_dangling->traversed_dangling_symlink);
   const auto expected_outside = pike::ResolveSandboxPath(
       (outside / "dangling_escape.txt").string(), worktree.string());
   REQUIRE(expected_outside.has_value());
-  CHECK(*resolved_dangling == *expected_outside);
+  CHECK(resolved_dangling->path == *expected_outside);
 
-  // 2. Git worktree commondir hooks & config are protected against writes!
+  const auto resolved_normal =
+      pike::ResolveSandboxPathDetailed("src/ok.cpp", worktree.string());
+  REQUIRE(resolved_normal.has_value());
+  CHECK_FALSE(resolved_normal->traversed_dangling_symlink);
+
+  // Symlinked directory followed by `..` resolves relative to the symlink
+  // target (POSIX semantics), not lexically back into the workspace.
+  const auto symlink_parent_escape = pike::ResolveSandboxPath(
+      "escape_dir/../outside/secret.txt", worktree.string());
+  REQUIRE(symlink_parent_escape.has_value());
+  CHECK(
+      pike::IsSandboxPathWithinRoot(*symlink_parent_escape, outside.string()));
+  CHECK_FALSE(
+      pike::IsSandboxPathWithinRoot(*symlink_parent_escape, worktree.string()));
+
+  // 2. Git worktree commondir hooks, config, config.worktree, and the `.git`
+  // pointer file are protected against writes!
   pike::LinuxSandboxSpec spec{};
   spec.enabled = true;
   spec.workspace_root = worktree.string();
@@ -183,6 +200,11 @@ TEST_CASE(
   CHECK(pike::CheckSandboxPathAccess(
             spec, (extra_write / "artifact.txt").string(), true)
             .has_value());
+
+  const auto dot_git_file_write =
+      pike::CheckSandboxPathAccess(spec, ".git", true);
+  REQUIRE(!dot_git_file_write.has_value());
+  CHECK(dot_git_file_write.error().code == pike::ErrorCode::kPermissionDenied);
 
   const auto parent_hook_write = pike::CheckSandboxPathAccess(
       spec, (parent_repo / ".git" / "hooks" / "pre-commit").string(), true);
@@ -219,8 +241,9 @@ TEST_CASE(
   REQUIRE(!dangling_sym_write.has_value());
   CHECK(dangling_sym_write.error().code == pike::ErrorCode::kPermissionDenied);
 
-  // 4. readable_paths confinement blocks reads outside workspace_root +
-  // readable_paths + writable_paths (including via symlinks).
+  // 4. Read confinement blocks reads outside workspace_root + readable_paths +
+  // writable_paths (including via symlinks) whenever enabled, even when
+  // readable_paths is empty.
   CHECK(pike::CheckSandboxPathAccess(spec, "src/ok.cpp", false).has_value());
   CHECK(pike::CheckSandboxPathAccess(spec, (extra_read / "doc.md").string(),
                                      false)
@@ -234,6 +257,109 @@ TEST_CASE(
       pike::CheckSandboxPathAccess(spec, "escape_dir/secret.txt", false);
   REQUIRE(!sym_outside_read.has_value());
   CHECK(sym_outside_read.error().code == pike::ErrorCode::kPermissionDenied);
+
+  pike::LinuxSandboxSpec default_confined{};
+  default_confined.enabled = true;
+  default_confined.workspace_root = worktree.string();
+  CHECK(pike::CheckSandboxPathAccess(default_confined, "src/ok.cpp", false)
+            .has_value());
+  const auto empty_readable_outside = pike::CheckSandboxPathAccess(
+      default_confined, (outside / "secret.txt").string(), false);
+  REQUIRE(!empty_readable_outside.has_value());
+  CHECK(empty_readable_outside.error().code ==
+        pike::ErrorCode::kPermissionDenied);
+
+  // 5. BuildEffectiveLinuxSandboxSpec fills fallback workspace_root only when
+  // both workspace_root and readable_paths are empty, preserves network
+  // override & extra writable dir, and populates worktree protected roots.
+  pike::LinuxSandboxSpec base_empty{};
+  base_empty.enabled = true;
+  base_empty.allow_network = false;
+  const pike::LinuxSandboxSpec eff = pike::BuildEffectiveLinuxSandboxSpec(
+      base_empty, pike::EffectiveSandboxOptions{
+                      .fallback_workspace_root = worktree.string(),
+                      .extra_writable_dir = extra_write.string(),
+                      .allow_network_override = true,
+                  });
+  CHECK(eff.workspace_root == worktree.string());
+  CHECK(eff.allow_network == true);
+  CHECK(pike::CheckSandboxPathAccess(
+            eff, (extra_write / "spilled.log").string(), true)
+            .has_value());
+  CHECK(!pike::CheckSandboxPathAccess(
+             eff,
+             (parent_repo / ".git" / "worktrees" / "wt1" / "config.worktree")
+                 .string(),
+             true)
+             .has_value());
+
+  pike::LinuxSandboxSpec explore_base{};
+  explore_base.enabled = true;
+  explore_base.readable_paths = {worktree.string()};
+  explore_base.writable_paths = {"/dev/null"};
+  const pike::LinuxSandboxSpec explore_eff =
+      pike::BuildEffectiveLinuxSandboxSpec(
+          explore_base, pike::EffectiveSandboxOptions{
+                            .fallback_workspace_root = worktree.string(),
+                        });
+  CHECK(explore_eff.workspace_root.empty());
+  CHECK(pike::CheckSandboxPathAccess(explore_eff, "src/ok.cpp", false)
+            .has_value());
+  CHECK(!pike::CheckSandboxPathAccess(explore_eff, "src/ok.cpp", true)
+             .has_value());
+  CHECK(!pike::CheckProtectedPathWrite(
+             explore_eff,
+             (parent_repo / ".git" / "worktrees" / "wt1" / "config.worktree")
+                 .string())
+             .has_value());
+
+  // 6. AuthorizeSandboxWritePath preserves lexical protected prefixes even
+  // when a symlink inside `.git/hooks/` points to an ordinary workspace file
+  // (existing or dangling), returning kPermissionDenied before dangling checks.
+  {
+    const fs::path repo_ws = tmp.path / "symlink_hook_ws";
+    (void)fs::create_directories(repo_ws / ".git" / "hooks", ec);
+    {
+      std::ofstream out{repo_ws / "safe.sh",
+                        std::ios::binary | std::ios::trunc};
+      out << "#!/bin/sh\n";
+    }
+    fs::create_symlink(repo_ws / "safe.sh",
+                       repo_ws / ".git" / "hooks" / "pre-commit", ec);
+    REQUIRE(!ec);
+    fs::create_symlink(repo_ws / "missing_hook.sh",
+                       repo_ws / ".git" / "hooks" / "post-commit", ec);
+    REQUIRE(!ec);
+
+    pike::LinuxSandboxSpec repo_sb{};
+    repo_sb.workspace_root = repo_ws.string();
+    const auto live_hook = pike::AuthorizeSandboxWritePath(
+        repo_sb, ".git/hooks/pre-commit", repo_ws.string());
+    REQUIRE(!live_hook.has_value());
+    CHECK(live_hook.error().code == pike::ErrorCode::kPermissionDenied);
+
+    const auto dangling_hook = pike::AuthorizeSandboxWritePath(
+        repo_sb, ".git/hooks/post-commit", repo_ws.string());
+    REQUIRE(!dangling_hook.has_value());
+    CHECK(dangling_hook.error().code == pike::ErrorCode::kPermissionDenied);
+
+    // BuildEffectiveLinuxSandboxSpec also protects fallback_workspace_root's
+    // standard `.git/hooks`, `.git/config`, and `.pike` when configured
+    // workspace_root differs.
+    pike::LinuxSandboxSpec other_sb{};
+    other_sb.workspace_root = extra_write.string();
+    const pike::LinuxSandboxSpec combined =
+        pike::BuildEffectiveLinuxSandboxSpec(
+            other_sb, pike::EffectiveSandboxOptions{
+                          .fallback_workspace_root = repo_ws.string(),
+                      });
+    CHECK(!pike::CheckProtectedPathWrite(
+               combined, (repo_ws / ".git" / "hooks" / "pre-commit").string())
+               .has_value());
+    CHECK(!pike::CheckProtectedPathWrite(
+               combined, (repo_ws / ".pike" / "config.json").string())
+               .has_value());
+  }
 }
 
 TEST_CASE("LinuxSandbox: blocks outbound TCP when allow_network is false") {

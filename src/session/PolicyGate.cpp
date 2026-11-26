@@ -1,10 +1,7 @@
 #include "pike/session/PolicyGate.hpp"
 
-#include "pike/code_intel/PatchApplier.hpp"
-#include "pike/config/AgentPaths.hpp"
 #include "pike/support/LinuxSandbox.hpp"
-
-#include <glaze/glaze.hpp>
+#include "pike/tools/ToolPipeline.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,53 +14,7 @@
 #include <vector>
 
 namespace pike::session {
-namespace detail {
-
-struct PathToolArgs {
-  std::optional<std::string> path{};
-};
-
-struct PatchToolArgs {
-  std::optional<std::string> patch{};
-};
-
-struct BashToolArgs {
-  std::optional<std::string> command{};
-};
-
-struct ExecCommandToolArgs {
-  std::optional<std::string> cmd{};
-  std::optional<std::string> workdir{};
-  std::optional<bool> sandbox_allow_network{};
-};
-
-struct WriteStdinToolArgs {
-  std::optional<std::string> chars{};
-};
-
-}  // namespace detail
-
 namespace {
-
-using detail::BashToolArgs;
-using detail::ExecCommandToolArgs;
-using detail::PatchToolArgs;
-using detail::PathToolArgs;
-using detail::WriteStdinToolArgs;
-
-constexpr glz::opts kLenientJson{.error_on_unknown_keys = false};
-
-std::string_view TrimAsciiWhitespaceView(std::string_view sv) noexcept {
-  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                         sv.front() == '\r' || sv.front() == '\n')) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                         sv.back() == '\r' || sv.back() == '\n')) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
 
 std::string CollapseSpacesLower(std::string_view text) {
   std::string out;
@@ -117,53 +68,22 @@ PolicyVerdict MakeMalformedVerdict(std::string_view tool_name,
   };
 }
 
-bool IsReadPathToolName(std::string_view tool_name) noexcept {
-  return tool_name == "read" || tool_name == "ls" || tool_name == "grep" ||
-         tool_name == "find" || tool_name == "repo_outline" ||
-         tool_name == "read_symbol";
-}
-
-std::string_view EffectiveReadBaseDir(
-    const pike::LinuxSandboxSpec& spec) noexcept {
-  if (!spec.workspace_root.empty()) {
-    return spec.workspace_root;
-  }
-  if (!spec.readable_paths.empty()) {
-    return spec.readable_paths.front();
-  }
-  return {};
-}
-
-bool IsWithinCanonicalSandboxRoot(std::string_view root_raw,
-                                  std::string_view base_dir,
-                                  std::string_view resolved_candidate) {
-  if (root_raw.empty()) {
-    return false;
-  }
-  const auto resolved_root = pike::ResolveSandboxPath(root_raw, base_dir);
-  if (!resolved_root.has_value()) {
-    return false;
-  }
-  return pike::config::IsPathWithinCanonical(*resolved_root,
-                                             resolved_candidate);
-}
-
 bool IsAllowedOutsideWorkspace(const pike::LinuxSandboxSpec& spec,
                                std::string_view resolved_candidate) {
   for (const std::string& writable : spec.writable_paths) {
-    if (IsWithinCanonicalSandboxRoot(writable, spec.workspace_root,
-                                     resolved_candidate)) {
+    if (pike::IsSandboxPathWithinRoot(resolved_candidate, writable,
+                                      spec.workspace_root)) {
       return true;
     }
   }
   return false;
 }
 
-PolicyVerdict EvaluateSingleTargetPath(const pike::LinuxSandboxSpec& spec,
-                                       std::string_view raw_path,
-                                       std::string_view tool_name) {
+PolicyVerdict EvaluateWriteTargetPath(const pike::LinuxSandboxSpec& spec,
+                                      std::string_view raw_path,
+                                      std::string_view tool_name) {
   const auto resolved_res =
-      pike::ResolveSandboxPath(raw_path, spec.workspace_root);
+      pike::ResolveSandboxPath(raw_path, pike::SandboxBaseDir(spec));
   if (!resolved_res.has_value()) {
     return MakeMalformedVerdict(
         tool_name, std::string{tool_name} +
@@ -182,7 +102,7 @@ PolicyVerdict EvaluateSingleTargetPath(const pike::LinuxSandboxSpec& spec,
   }
 
   if (!spec.workspace_root.empty()) {
-    if (!IsWithinCanonicalSandboxRoot(spec.workspace_root, {}, resolved) &&
+    if (!pike::IsSandboxPathWithinRoot(resolved, spec.workspace_root) &&
         !IsAllowedOutsideWorkspace(spec, resolved)) {
       return PolicyVerdict{
           .action = PolicyAction::kAsk,
@@ -207,26 +127,16 @@ PolicyVerdict EvaluateSingleTargetPath(const pike::LinuxSandboxSpec& spec,
 }
 
 PolicyVerdict EvaluateReadTargetPath(const pike::LinuxSandboxSpec& spec,
-                                     std::string_view tool_name,
-                                     std::string_view effective_json) {
-  PathToolArgs args{};
-  if (glz::read<kLenientJson>(args, effective_json)) {
-    return MakeMalformedVerdict(
-        tool_name,
-        std::string{tool_name} + ": malformed 'path' field in arguments");
-  }
-  const std::string_view raw_target =
-      (args.path.has_value() && !args.path->empty())
-          ? std::string_view{*args.path}
-          : std::string_view{"."};
-  const std::string_view base_dir = EffectiveReadBaseDir(spec);
-  const auto resolved_res = pike::ResolveSandboxPath(raw_target, base_dir);
+                                     std::string_view raw_path,
+                                     std::string_view tool_name) {
+  const auto resolved_res =
+      pike::ResolveSandboxPath(raw_path, pike::SandboxBaseDir(spec));
   if (!resolved_res.has_value()) {
     return MakeMalformedVerdict(
         tool_name, std::string{tool_name} +
                        ": invalid path: " + resolved_res.error().message);
   }
-  if (spec.enabled && !spec.readable_paths.empty()) {
+  if (spec.enabled) {
     if (const pike::Status rd = pike::CheckSandboxPathAccess(
             spec, *resolved_res, /*write_access=*/false);
         !rd.has_value()) {
@@ -239,43 +149,6 @@ PolicyVerdict EvaluateReadTargetPath(const pike::LinuxSandboxSpec& spec,
     }
   }
   return {};
-}
-
-PolicyVerdict EvaluatePatchTargets(const pike::LinuxSandboxSpec& spec,
-                                   std::string_view effective_json) {
-  PatchToolArgs args{};
-  if (glz::read<kLenientJson>(args, effective_json)) {
-    return MakeMalformedVerdict(
-        "apply_patch",
-        "apply_patch requires a non-empty string 'patch' argument");
-  }
-  if (!args.patch.has_value() || args.patch->empty()) {
-    return MakeMalformedVerdict(
-        "apply_patch",
-        "apply_patch requires a non-empty string 'patch' argument");
-  }
-  const std::string& patch_text = *args.patch;
-  const auto paths =
-      pike::code_intel::PatchApplier::ExtractTargetPaths(patch_text);
-  if (!paths.has_value()) {
-    return MakeMalformedVerdict(
-        "apply_patch", "apply_patch parse error: " + paths.error().message);
-  }
-  if (paths->empty()) {
-    return MakeMalformedVerdict("apply_patch",
-                                "apply_patch contains no file operations");
-  }
-  std::optional<PolicyVerdict> first_ask{};
-  for (const std::string& path : *paths) {
-    PolicyVerdict v = EvaluateSingleTargetPath(spec, path, "apply_patch");
-    if (v.action == PolicyAction::kDeny) {
-      return v;
-    }
-    if (v.action == PolicyAction::kAsk && !first_ask.has_value()) {
-      first_ask = std::move(v);
-    }
-  }
-  return first_ask.value_or(PolicyVerdict{});
 }
 
 bool HasDangerousRmTarget(std::string_view normalized) {
@@ -728,133 +601,91 @@ PolicyVerdict EvaluateShellCommandText(std::string_view tool_name,
 PolicyVerdict EvaluateRawVerdict(const pike::LinuxSandboxSpec& sandbox,
                                  std::string_view tool_name,
                                  std::string_view arguments_json) {
-  const std::string_view trimmed = TrimAsciiWhitespaceView(arguments_json);
-  if (!trimmed.empty()) {
-    glz::generic parsed_json{};
-    if (glz::read_json(parsed_json, trimmed) || !parsed_json.is_object()) {
-      return MakeMalformedVerdict(
-          tool_name, std::string{tool_name} +
-                         ": arguments_json must be a valid JSON object");
-    }
+  const auto inspected =
+      pike::tools::InspectToolCallTargets(tool_name, arguments_json);
+  if (!inspected.has_value()) {
+    return MakeMalformedVerdict(tool_name, inspected.error().message);
   }
-  const std::string_view effective_json =
-      trimmed.empty() ? std::string_view{"{}"} : trimmed;
+  const pike::tools::ToolCallTargets& targets = *inspected;
 
-  if (tool_name == "write" || tool_name == "edit") {
-    PathToolArgs args{};
-    if (glz::read<kLenientJson>(args, effective_json)) {
-      return MakeMalformedVerdict(
-          tool_name,
-          std::string{tool_name} + " requires a non-empty string 'path'");
+  std::optional<PolicyVerdict> first_ask{};
+  for (const std::string& write_path : targets.write_paths) {
+    PolicyVerdict v = EvaluateWriteTargetPath(sandbox, write_path, tool_name);
+    if (v.action == PolicyAction::kDeny) {
+      return v;
     }
-    if (!args.path.has_value() || args.path->empty()) {
-      return MakeMalformedVerdict(
-          tool_name,
-          std::string{tool_name} + " requires a non-empty string 'path'");
+    if (v.action == PolicyAction::kAsk && !first_ask.has_value()) {
+      first_ask = std::move(v);
     }
-    const std::string& target_path = *args.path;
-    return EvaluateSingleTargetPath(sandbox, target_path, tool_name);
   }
-  if (tool_name == "apply_patch") {
-    return EvaluatePatchTargets(sandbox, effective_json);
+
+  for (const std::string& read_path : targets.read_paths) {
+    PolicyVerdict v = EvaluateReadTargetPath(sandbox, read_path, tool_name);
+    if (v.action == PolicyAction::kDeny) {
+      return v;
+    }
   }
-  if (IsReadPathToolName(tool_name)) {
-    return EvaluateReadTargetPath(sandbox, tool_name, effective_json);
-  }
-  if (tool_name == "bash") {
-    BashToolArgs args{};
-    if (glz::read<kLenientJson>(args, effective_json)) {
-      return MakeMalformedVerdict("bash",
-                                  "bash requires a string 'command' argument");
-    }
-    if (!args.command.has_value()) {
-      return MakeMalformedVerdict("bash",
-                                  "bash requires a string 'command' argument");
-    }
-    const std::string& command_text = *args.command;
-    return EvaluateShellCommandText(tool_name, command_text);
-  }
-  if (tool_name == "exec_command") {
-    ExecCommandToolArgs args{};
-    if (glz::read<kLenientJson>(args, effective_json)) {
-      return MakeMalformedVerdict(
-          "exec_command", "exec_command requires a string 'cmd' argument");
-    }
-    if (!args.cmd.has_value()) {
-      return MakeMalformedVerdict(
-          "exec_command", "exec_command requires a string 'cmd' argument");
-    }
-    const std::string& cmd_text = *args.cmd;
-    PolicyVerdict cmd_verdict = EvaluateShellCommandText(tool_name, cmd_text);
+
+  if (targets.shell_command.has_value()) {
+    PolicyVerdict cmd_verdict =
+        EvaluateShellCommandText(tool_name, *targets.shell_command);
     if (cmd_verdict.action == PolicyAction::kDeny) {
       return cmd_verdict;
     }
-    if (args.sandbox_allow_network.value_or(false) && !sandbox.allow_network) {
-      return PolicyVerdict{
-          .action = PolicyAction::kAsk,
-          .risk_category = "network_escalation",
-          .reason =
-              "exec_command requested network access while "
-              "sandbox.allow_network is false",
-          .summary = "exec_command (network): " + TruncateSummary(cmd_text),
-      };
+    if (targets.requests_network && !sandbox.allow_network) {
+      if (!first_ask.has_value()) {
+        first_ask = PolicyVerdict{
+            .action = PolicyAction::kAsk,
+            .risk_category = "network_escalation",
+            .reason = std::string{tool_name} +
+                      " requested network access while sandbox.allow_network "
+                      "is false",
+            .summary = std::string{tool_name} +
+                       " (network): " + TruncateSummary(*targets.shell_command),
+        };
+      }
+    } else if (cmd_verdict.action != PolicyAction::kAllow &&
+               !first_ask.has_value()) {
+      first_ask = std::move(cmd_verdict);
     }
-    if (cmd_verdict.action != PolicyAction::kAllow) {
-      return cmd_verdict;
+  }
+
+  if (targets.workdir.has_value()) {
+    const auto resolved_wd = pike::ResolveSandboxPath(
+        *targets.workdir, pike::SandboxBaseDir(sandbox));
+    if (!resolved_wd.has_value()) {
+      return MakeMalformedVerdict(
+          tool_name, std::string{tool_name} +
+                         " invalid workdir: " + resolved_wd.error().message);
     }
-    if (args.workdir.has_value()) {
-      const std::string& workdir_text = *args.workdir;
-      if (!workdir_text.empty()) {
-        const std::string_view base_dir = EffectiveReadBaseDir(sandbox);
-        const auto resolved_wd =
-            pike::ResolveSandboxPath(workdir_text, base_dir);
-        if (!resolved_wd.has_value()) {
-          return MakeMalformedVerdict(
-              "exec_command",
-              "exec_command invalid workdir: " + resolved_wd.error().message);
-        }
-        if (!sandbox.workspace_root.empty() &&
-            !IsWithinCanonicalSandboxRoot(sandbox.workspace_root, {},
-                                          *resolved_wd) &&
-            !IsAllowedOutsideWorkspace(sandbox, *resolved_wd)) {
-          return PolicyVerdict{
-              .action = PolicyAction::kAsk,
-              .risk_category = "outside_workspace",
-              .reason = "exec_command workdir is outside workspace_root: " +
-                        *resolved_wd,
-              .summary = "exec_command in " + *resolved_wd,
-          };
-        }
-        if (sandbox.enabled && !sandbox.readable_paths.empty()) {
-          if (const pike::Status rd = pike::CheckSandboxPathAccess(
-                  sandbox, *resolved_wd, /*write_access=*/false);
-              !rd.has_value()) {
-            return PolicyVerdict{
-                .action = PolicyAction::kDeny,
-                .risk_category = "outside_readable_paths",
-                .reason = rd.error().message,
-                .summary = "exec_command in " + *resolved_wd,
-            };
-          }
-        }
+    if (sandbox.enabled) {
+      if (const pike::Status rd = pike::CheckSandboxPathAccess(
+              sandbox, *resolved_wd, /*write_access=*/false);
+          !rd.has_value()) {
+        return PolicyVerdict{
+            .action = PolicyAction::kDeny,
+            .risk_category = "outside_readable_paths",
+            .reason = rd.error().message,
+            .summary = std::string{tool_name} + " in " + *resolved_wd,
+        };
+      }
+    } else if (!sandbox.workspace_root.empty() &&
+               !pike::IsSandboxPathWithinRoot(*resolved_wd,
+                                              sandbox.workspace_root) &&
+               !IsAllowedOutsideWorkspace(sandbox, *resolved_wd)) {
+      if (!first_ask.has_value()) {
+        first_ask = PolicyVerdict{
+            .action = PolicyAction::kAsk,
+            .risk_category = "outside_workspace",
+            .reason = std::string{tool_name} +
+                      " workdir is outside workspace_root: " + *resolved_wd,
+            .summary = std::string{tool_name} + " in " + *resolved_wd,
+        };
       }
     }
-    return {};
   }
-  if (tool_name == "write_stdin") {
-    WriteStdinToolArgs args{};
-    if (glz::read<kLenientJson>(args, effective_json)) {
-      return MakeMalformedVerdict(
-          "write_stdin", "write_stdin requires a string 'chars' argument");
-    }
-    if (!args.chars.has_value()) {
-      return MakeMalformedVerdict(
-          "write_stdin", "write_stdin requires a string 'chars' argument");
-    }
-    const std::string& chars_text = *args.chars;
-    return EvaluateShellCommandText("write_stdin", chars_text);
-  }
-  return {};
+
+  return first_ask.value_or(PolicyVerdict{});
 }
 
 }  // namespace

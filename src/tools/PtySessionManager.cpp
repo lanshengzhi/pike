@@ -50,22 +50,6 @@ constexpr pike::EventLoop::Milliseconds kInteractiveOutputSettle{40};
 constexpr std::size_t kTailRingBytes = 4096;
 constexpr std::size_t kMaxPendingStdinBytes = std::size_t{256} * 1024;
 
-pike::LinuxSandboxSpec BuildEffectiveSandboxSpec(
-    const ToolPipeline::Config& config,
-    std::optional<bool> allow_network_override) {
-  pike::LinuxSandboxSpec spec = config.sandbox;
-  if (spec.workspace_root.empty() && spec.readable_paths.empty()) {
-    spec.workspace_root = config.workspace_root;
-  }
-  if (allow_network_override.has_value()) {
-    spec.allow_network = *allow_network_override;
-  }
-  if (!config.artifacts_dir.empty()) {
-    spec.writable_paths.push_back(config.artifacts_dir);
-  }
-  return spec;
-}
-
 std::string TailSnippet(std::string_view text,
                         std::size_t max_bytes = kTailRingBytes) {
   if (text.size() <= max_bytes) {
@@ -403,7 +387,7 @@ pike::AsyncOp PtySessionManager::StartExecCommand(
   }
   if (config.sandbox.enabled) {
     spawn_cfg.sandbox =
-        BuildEffectiveSandboxSpec(config, args.sandbox_allow_network);
+        detail::EffectiveToolSandbox(config, args.sandbox_allow_network);
   }
 
   auto shared_cb = std::make_shared<std::move_only_function<void(ToolOutcome)>>(

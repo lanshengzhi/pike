@@ -724,38 +724,58 @@ TEST_CASE(
   CHECK(gate.Evaluate("bash", R"({})").risk_category == "malformed_arguments");
   CHECK(gate.Evaluate("exec_command", R"({})").risk_category ==
         "malformed_arguments");
+  CHECK(gate.Evaluate("write_stdin", R"({})").risk_category ==
+        "malformed_arguments");
   CHECK(gate.Evaluate("write_stdin", R"({"session_id":1})").risk_category ==
         "malformed_arguments");
 
-  // write_stdin inspects shell command text for dangerous commands and
-  // protected-path (.git/config, .pike/) mutations.
-  CHECK(
-      gate.Evaluate("write_stdin", R"({"session_id":1,"chars":"echo safe\n"})")
-          .action == pike::session::PolicyAction::kAllow);
+  // write_stdin allows polling without chars, and inspects shell command text
+  // for dangerous commands and protected-path (.git/config, .pike/) mutations.
+  CHECK(gate.Evaluate("write_stdin", R"({"session_id":"proc_1"})").action ==
+        pike::session::PolicyAction::kAllow);
+  CHECK(gate.Evaluate("write_stdin",
+                      R"({"session_id":"proc_1","chars":"echo safe\n"})")
+            .action == pike::session::PolicyAction::kAllow);
 
   const auto ask_stdin_reset = gate.Evaluate(
-      "write_stdin", R"({"session_id":1,"chars":"git reset --hard HEAD~1\n"})");
+      "write_stdin",
+      R"({"session_id":"proc_1","chars":"git reset --hard HEAD~1\n"})");
   CHECK(ask_stdin_reset.action == pike::session::PolicyAction::kAsk);
   CHECK(ask_stdin_reset.risk_category == "dangerous_command");
 
   const auto deny_stdin_gitconfig = gate.Evaluate(
-      "write_stdin", R"({"session_id":1,"chars":"echo pwn >> .git/config\n"})");
+      "write_stdin",
+      R"({"session_id":"proc_1","chars":"echo pwn >> .git/config\n"})");
   CHECK(deny_stdin_gitconfig.action == pike::session::PolicyAction::kDeny);
   CHECK(deny_stdin_gitconfig.risk_category == "protected_path");
 
-  const auto deny_stdin_pike =
-      gate.Evaluate("write_stdin",
-                    R"({"session_id":1,"chars":"rm -rf .pike/config.json\n"})");
+  const auto deny_stdin_pike = gate.Evaluate(
+      "write_stdin",
+      R"({"session_id":"proc_1","chars":"rm -rf .pike/config.json\n"})");
   CHECK(deny_stdin_pike.action == pike::session::PolicyAction::kDeny);
   CHECK(deny_stdin_pike.risk_category == "protected_path");
 
   gate.SetMode(pike::session::ApprovalPolicyMode::kFailClosedDeny);
-  CHECK(gate.Evaluate("write_stdin",
-                      R"({"session_id":1,"chars":"git reset --hard HEAD~1\n"})")
-            .action == pike::session::PolicyAction::kDeny);
+  CHECK(
+      gate.Evaluate(
+              "write_stdin",
+              R"({"session_id":"proc_1","chars":"git reset --hard HEAD~1\n"})")
+          .action == pike::session::PolicyAction::kDeny);
   CHECK(gate.Evaluate("write",
                       R"({"path":"escape_link/out.txt","content":"escaped"})")
             .action == pike::session::PolicyAction::kDeny);
+
+  // Enabled sandbox enforces read confinement even when readable_paths is
+  // empty (matching ToolPipeline).
+  const auto deny_default_outside_read = gate.Evaluate(
+      "read", R"({"path":")" + outside.Path() + R"(/secret.txt"})");
+  CHECK(deny_default_outside_read.action == pike::session::PolicyAction::kDeny);
+  CHECK(deny_default_outside_read.risk_category == "outside_readable_paths");
+
+  const auto deny_default_sym_read =
+      gate.Evaluate("read", R"({"path":"escape_link/secret.txt"})");
+  CHECK(deny_default_sym_read.action == pike::session::PolicyAction::kDeny);
+  CHECK(deny_default_sym_read.risk_category == "outside_readable_paths");
 }
 
 TEST_CASE(
@@ -821,4 +841,54 @@ TEST_CASE(
   CHECK(gate.Evaluate("read_symbol", R"({"symbol":"x","path":")" +
                                          secret.Path() + R"(/secret.txt"})")
             .risk_category == "outside_readable_paths");
+
+  // exec_command workdir is subject to sandbox read confinement and kDeny
+  // always overrides kAsk (even when sandbox_allow_network requests kAsk or
+  // mode is kAutoApprove).
+  const auto deny_exec_net_outside_wd = gate.Evaluate(
+      "exec_command", R"({"cmd":"ls","workdir":")" + secret.Path() +
+                          R"(","sandbox_allow_network":true})");
+  CHECK(deny_exec_net_outside_wd.action == pike::session::PolicyAction::kDeny);
+  CHECK(deny_exec_net_outside_wd.risk_category == "outside_readable_paths");
+
+  // With non-empty workspace_root + enabled sandbox, workdir outside allowed
+  // roots is hard-denied (matching ToolPipeline), while workdir inside
+  // readable_paths is allowed.
+  pike::LinuxSandboxSpec ws_sandbox{
+      .enabled = true,
+      .allow_network = false,
+      .workspace_root = ws.Path(),
+      .readable_paths = {secret.Path()},
+  };
+  pike::session::PolicyGate ws_gate{
+      pike::session::ApprovalPolicyMode::kAutoApprove, ws_sandbox};
+  CHECK(ws_gate
+            .Evaluate("exec_command",
+                      R"({"cmd":"ls","workdir":")" + secret.Path() + R"("})")
+            .action == pike::session::PolicyAction::kAllow);
+
+  pike::LinuxSandboxSpec strict_ws_sandbox{
+      .enabled = true,
+      .allow_network = false,
+      .workspace_root = ws.Path(),
+  };
+  pike::session::PolicyGate strict_gate{
+      pike::session::ApprovalPolicyMode::kAutoApprove, strict_ws_sandbox};
+  const auto deny_strict_wd = strict_gate.Evaluate(
+      "exec_command", R"({"cmd":"ls","workdir":")" + secret.Path() +
+                          R"(","sandbox_allow_network":true})");
+  CHECK(deny_strict_wd.action == pike::session::PolicyAction::kDeny);
+  CHECK(deny_strict_wd.risk_category == "outside_readable_paths");
+
+  // With sandbox disabled, workdir outside workspace_root still asks.
+  pike::LinuxSandboxSpec unconfined_sandbox{
+      .enabled = false,
+      .workspace_root = ws.Path(),
+  };
+  pike::session::PolicyGate unconfined_gate{
+      pike::session::ApprovalPolicyMode::kInteractiveAsk, unconfined_sandbox};
+  const auto ask_unconfined_wd = unconfined_gate.Evaluate(
+      "exec_command", R"({"cmd":"ls","workdir":")" + secret.Path() + R"("})");
+  CHECK(ask_unconfined_wd.action == pike::session::PolicyAction::kAsk);
+  CHECK(ask_unconfined_wd.risk_category == "outside_workspace");
 }

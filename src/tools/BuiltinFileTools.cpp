@@ -600,8 +600,7 @@ struct ReadGroupState : std::enable_shared_from_this<ReadGroupState> {
         symbol_cache(cache_ref),
         outcomes(outcomes_ref),
         on_done(std::move(done_cb)),
-        effective_sandbox(BuildEffectiveToolSandboxSpec(
-            cfg.sandbox, cfg.workspace_root, cfg.artifacts_dir)),
+        effective_sandbox(EffectiveToolSandbox(cfg)),
         session_id(std::move(sid)) {}
 
   void Notify(const ToolCallRequest& request,

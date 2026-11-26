@@ -600,15 +600,25 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
   if (call.spec == nullptr) {
     return pike::Ok();
   }
+  const pike::LinuxSandboxSpec effective_sb =
+      detail::EffectiveToolSandbox(config);
+  auto authorize_read = [&](std::string_view raw_path) -> pike::Status {
+    PIKE_ASSIGN_OR_RETURN(
+        call.resolved_path,
+        pike::ResolveSandboxPath(raw_path, config.workspace_root));
+    return pike::CheckSandboxPathAccess(effective_sb, call.resolved_path,
+                                        /*write_access=*/false);
+  };
+  auto authorize_write =
+      [&](std::string_view raw_path) -> pike::Result<std::string> {
+    return pike::AuthorizeSandboxWritePath(effective_sb, raw_path,
+                                           config.workspace_root);
+  };
+
   switch (call.spec->kind) {
     case detail::ToolKind::kRead: {
       const std::string& raw_path = std::get<detail::ReadArgs>(call.args).path;
-      PIKE_ASSIGN_OR_RETURN(
-          call.resolved_path,
-          detail::ResolveToolPath(raw_path, config.workspace_root));
-      PIKE_TRY(detail::AuthorizeSandboxReadPath(
-          config.sandbox, config.workspace_root, config.artifacts_dir,
-          call.resolved_path, raw_path));
+      PIKE_TRY(authorize_read(raw_path));
       PIKE_ASSIGN_OR_RETURN(
           call.authorized_identity,
           detail::AuthorizeFileTarget(call.resolved_path, raw_path));
@@ -620,12 +630,7 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
           call.spec->kind == detail::ToolKind::kWrite
               ? std::get<detail::WriteArgs>(call.args).path
               : std::get<detail::EditArgs>(call.args).path;
-      PIKE_ASSIGN_OR_RETURN(
-          call.resolved_path,
-          detail::ResolveToolPath(raw_path, config.workspace_root));
-      PIKE_TRY(detail::AuthorizeSandboxAndProtectedWritePath(
-          config.sandbox, config.workspace_root, config.artifacts_dir,
-          call.resolved_path, raw_path));
+      PIKE_ASSIGN_OR_RETURN(call.resolved_path, authorize_write(raw_path));
       PIKE_ASSIGN_OR_RETURN(
           call.authorized_identity,
           detail::AuthorizeFileTarget(call.resolved_path, raw_path));
@@ -637,12 +642,7 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
           pike::code_intel::PatchApplier::ExtractTargetPaths(patch_args.patch);
       if (extracted.has_value()) {
         for (const std::string& raw_target : *extracted) {
-          PIKE_ASSIGN_OR_RETURN(
-              const std::string resolved_target,
-              detail::ResolveToolPath(raw_target, config.workspace_root));
-          PIKE_TRY(detail::AuthorizeSandboxAndProtectedWritePath(
-              config.sandbox, config.workspace_root, config.artifacts_dir,
-              resolved_target, raw_target));
+          PIKE_TRY(authorize_write(raw_target));
         }
       }
       return pike::Ok();
@@ -652,36 +652,21 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
       const std::string_view p = (g.path.has_value() && !g.path->empty())
                                      ? std::string_view{*g.path}
                                      : std::string_view{"."};
-      PIKE_ASSIGN_OR_RETURN(call.resolved_path,
-                            detail::ResolveToolPath(p, config.workspace_root));
-      PIKE_TRY(detail::AuthorizeSandboxReadPath(
-          config.sandbox, config.workspace_root, config.artifacts_dir,
-          call.resolved_path, p));
-      return pike::Ok();
+      return authorize_read(p);
     }
     case detail::ToolKind::kFind: {
       const auto& f = std::get<detail::FindParams>(call.args);
       const std::string_view p = (f.path.has_value() && !f.path->empty())
                                      ? std::string_view{*f.path}
                                      : std::string_view{"."};
-      PIKE_ASSIGN_OR_RETURN(call.resolved_path,
-                            detail::ResolveToolPath(p, config.workspace_root));
-      PIKE_TRY(detail::AuthorizeSandboxReadPath(
-          config.sandbox, config.workspace_root, config.artifacts_dir,
-          call.resolved_path, p));
-      return pike::Ok();
+      return authorize_read(p);
     }
     case detail::ToolKind::kLs: {
       const auto& l = std::get<detail::LsParams>(call.args);
       const std::string_view p = (l.path.has_value() && !l.path->empty())
                                      ? std::string_view{*l.path}
                                      : std::string_view{"."};
-      PIKE_ASSIGN_OR_RETURN(call.resolved_path,
-                            detail::ResolveToolPath(p, config.workspace_root));
-      PIKE_TRY(detail::AuthorizeSandboxReadPath(
-          config.sandbox, config.workspace_root, config.artifacts_dir,
-          call.resolved_path, p));
-      return pike::Ok();
+      return authorize_read(p);
     }
     case detail::ToolKind::kExecCommand: {
       const auto& ex = std::get<detail::ExecCommandArgs>(call.args);
@@ -689,34 +674,18 @@ pike::Status ToolPipeline::Impl::AuthorizeCall(
           (ex.workdir.has_value() && !ex.workdir->empty())
               ? std::string_view{*ex.workdir}
               : std::string_view{"."};
-      PIKE_ASSIGN_OR_RETURN(call.resolved_path,
-                            detail::ResolveToolPath(p, config.workspace_root));
-      PIKE_TRY(detail::AuthorizeSandboxReadPath(
-          config.sandbox, config.workspace_root, config.artifacts_dir,
-          call.resolved_path, p));
-      return pike::Ok();
+      return authorize_read(p);
     }
     case detail::ToolKind::kRepoOutline: {
       const auto& ro = std::get<detail::RepoOutlineArgs>(call.args);
       const std::string_view p = (ro.path.has_value() && !ro.path->empty())
                                      ? std::string_view{*ro.path}
                                      : std::string_view{"."};
-      PIKE_ASSIGN_OR_RETURN(call.resolved_path,
-                            detail::ResolveToolPath(p, config.workspace_root));
-      PIKE_TRY(detail::AuthorizeSandboxReadPath(
-          config.sandbox, config.workspace_root, config.artifacts_dir,
-          call.resolved_path, p));
-      return pike::Ok();
+      return authorize_read(p);
     }
     case detail::ToolKind::kReadSymbol: {
       const auto& rs = std::get<detail::ReadSymbolArgs>(call.args);
-      PIKE_ASSIGN_OR_RETURN(
-          call.resolved_path,
-          detail::ResolveToolPath(rs.path, config.workspace_root));
-      PIKE_TRY(detail::AuthorizeSandboxReadPath(
-          config.sandbox, config.workspace_root, config.artifacts_dir,
-          call.resolved_path, rs.path));
-      return pike::Ok();
+      return authorize_read(rs.path);
     }
     case detail::ToolKind::kBash:
     case detail::ToolKind::kSessionSearch:
@@ -997,8 +966,7 @@ pike::AsyncOp ToolPipeline::Impl::StartBashCall(
   };
   detail::ApplyBashSessionEnv(spawn_cfg, bash_env);
   if (config.sandbox.enabled) {
-    spawn_cfg.sandbox = detail::BuildEffectiveToolSandboxSpec(
-        config.sandbox, config.workspace_root, config.artifacts_dir);
+    spawn_cfg.sandbox = detail::EffectiveToolSandbox(config);
   }
   Notify(call.request, ToolPipeline::ExecutionPhase::kStarted);
 
@@ -1214,8 +1182,7 @@ pike::AsyncOp ToolPipeline::Impl::StartOffloadedFileMutationCall(
   const std::optional<detail::FileIdentity> auth_id = call.authorized_identity;
   const std::size_t max_read = config.max_read_bytes;
   std::string ws_root = config.workspace_root;
-  pike::LinuxSandboxSpec sb_spec = detail::BuildEffectiveToolSandboxSpec(
-      config.sandbox, config.workspace_root, config.artifacts_dir);
+  pike::LinuxSandboxSpec sb_spec = detail::EffectiveToolSandbox(config);
 
   auto work = [kind, req_copy = std::move(req_copy),
                args_copy = std::move(args_copy),
@@ -1383,8 +1350,7 @@ pike::AsyncOp ToolPipeline::Impl::StartSearchCall(
   };
   std::optional<pike::LinuxSandboxSpec> search_sb{};
   if (config.sandbox.enabled) {
-    search_sb = detail::BuildEffectiveToolSandboxSpec(
-        config.sandbox, config.workspace_root, config.artifacts_dir);
+    search_sb = detail::EffectiveToolSandbox(config);
   }
   const pike::LinuxSandboxSpec* sb_ptr =
       search_sb.has_value() ? &(*search_sb) : nullptr;

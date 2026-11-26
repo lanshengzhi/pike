@@ -86,6 +86,22 @@ struct ToolCallRequest {
   bool operator==(const ToolCallRequest&) const = default;
 };
 
+struct ToolCallTargets {
+  std::vector<std::string> read_paths{};
+  std::vector<std::string> write_paths{};
+  std::optional<std::string> workdir{};
+  std::optional<std::string> shell_command{};
+  bool requests_network{false};
+  bool operator==(const ToolCallTargets&) const = default;
+};
+
+// Parses `arguments_json` against the canonical built-in Wire Struct for
+// `tool_name` (or validates JSON object syntax for dynamic/MCP tools) and
+// extracts filesystem, working-directory, shell-command, and network targets
+// for policy and sandbox inspection.
+[[nodiscard]] pike::Result<ToolCallTargets> InspectToolCallTargets(
+    std::string_view tool_name, std::string_view arguments_json);
+
 struct ToolOutcome {
   std::string tool_call_id{};
   std::string name{};
