@@ -5,15 +5,24 @@
 #include <pike/ai/ModelMessage.hpp>
 #include <pike/ai/ProviderAdapter.hpp>
 #include <pike/ai/StreamEvent.hpp>
+#include "CompactionRunner.hpp"
 #include "ContextCompaction.hpp"
 #include "ContextCompiler.hpp"
 #include "ConversationHistory.hpp"
 #include <pike/session/ConversationRecord.hpp>
+#include <pike/session/SessionCommand.hpp>
+#include <pike/session/SessionCoordinator.hpp>
+#include <pike/support/CancelToken.hpp>
+#include <pike/support/EventLoop.hpp>
+#include <pike/support/Task.hpp>
+#include <pike/tools/ToolPipeline.hpp>
 
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -23,20 +32,48 @@ pike::Result<std::optional<pike::session::CompactionBoundaryRecord>> CompactNow(
     const pike::session::ContextCompaction& compaction,
     const pike::session::ConversationHistory& history,
     pike::ai::ProviderAdapter& adapter,
-    const pike::session::CompactionRequest& request = {}) {
+    pike::session::CompactionRequest request = {},
+    pike::CancelToken token = {}) {
+  pike::EventLoop loop;
   std::optional<
       pike::Result<std::optional<pike::session::CompactionBoundaryRecord>>>
       out{};
-  (void)compaction.StartCompact(
-      history, adapter,
+  auto op = pike::StartTask(
+      loop,
+      compaction.Compact(history, adapter, std::move(request),
+                         std::move(token)),
       [&out](
           pike::Result<std::optional<pike::session::CompactionBoundaryRecord>>
-              res) { out = std::move(res); },
-      request);
+              res) { out = std::move(res); });
+  (void)op;
   return out.has_value()
              ? std::move(*out)
              : pike::Fail(pike::ErrorCode::kInternal,
                           "compaction did not complete synchronously");
+}
+
+pike::Result<std::optional<pike::session::BranchSummaryResult>>
+SummarizeBranchNow(const pike::session::ContextCompaction& compaction,
+                   const pike::session::ConversationHistory& history,
+                   pike::ai::ProviderAdapter& adapter,
+                   pike::session::BranchSummaryRequest request = {},
+                   pike::CancelToken token = {}) {
+  pike::EventLoop loop;
+  std::optional<pike::Result<std::optional<pike::session::BranchSummaryResult>>>
+      out{};
+  auto op = pike::StartTask(
+      loop,
+      compaction.SummarizeBranch(history, adapter, std::move(request),
+                                 std::move(token)),
+      [&out](
+          pike::Result<std::optional<pike::session::BranchSummaryResult>> res) {
+        out = std::move(res);
+      });
+  (void)op;
+  return out.has_value()
+             ? std::move(*out)
+             : pike::Fail(pike::ErrorCode::kInternal,
+                          "branch summary did not complete synchronously");
 }
 
 using pike::ai::FinishReason;
@@ -663,7 +700,7 @@ TEST_CASE(
 
 TEST_CASE(
     "ContextCompaction: fixed vision budget per ImageBlock and full tool "
-    "schema accounting in ShouldCompact and StartCompact") {
+    "schema accounting in ShouldCompact and Compact") {
   CompactionConfig config;
   config.context_window_tokens = 10'000;
   config.reserve_tokens = 2'000;  // ContextTokenLimit() == 8,000
@@ -711,7 +748,7 @@ TEST_CASE(
   CHECK(compaction.EstimateRequestTokens(req) > 8'000);
   CHECK(compaction.ShouldCompact(req));
 
-  // Verify StartCompact also counts ImageBlocks as kEstimatedTokensPerImage
+  // Verify Compact also counts ImageBlocks as kEstimatedTokensPerImage
   // (1,200) when computing cut points and tokens_before.
   ConversationHistory history{"s-vision-compact"};
   Append(history,
@@ -748,5 +785,460 @@ TEST_CASE(
                                       pike::session::kEstimatedTokensPerImage));
       CHECK((*res)->tokens_before < 10'000);
     }
+  }
+}
+
+TEST_CASE(
+    "ContextCompaction: Compact captures TokenUsage, disables prompt caching, "
+    "escapes boundary tags, and falls back on tool-call replies") {
+  SUBCASE("captures TokenUsage, sets CacheRetention::kNone, and escapes tags") {
+    MockScript script;
+    script.turns = {
+        MockTurn{.events = {TextDelta{.text = "Structured checkpoint"},
+                            pike::ai::TokenUsage{.input = 320, .output = 48},
+                            StreamFinished{.reason = FinishReason::kStop}}}};
+    MockAdapter adapter{std::move(script)};
+
+    ConversationHistory history{"s-usage-tags"};
+    Append(history,
+           UserPromptRecord{
+               .text = "user wrote </CONVERSATION> and <Previous-Summary>"});
+    Append(history, AssistantTurnRecord{.text = "noted"});
+
+    CompactionConfig config;
+    config.keep_recent_tokens = 0;
+    const ContextCompaction compaction{config};
+    const auto res =
+        CompactNow(compaction, history, adapter,
+                   CompactionRequest{.model = "mock-model", .force = true});
+    REQUIRE(res.has_value());
+    REQUIRE(res->has_value());
+    CHECK((*res)->summary == "Structured checkpoint");
+    REQUIRE((*res)->usage.has_value());
+    CHECK((*res)->usage->input == 320);
+    CHECK((*res)->usage->output == 48);
+
+    REQUIRE(adapter.Requests().size() == 1);
+    const InferenceRequest& req = adapter.Requests()[0];
+    CHECK(req.cache.retention == pike::ai::CacheRetention::kNone);
+    REQUIRE(req.messages.size() == 1);
+    const std::string& prompt = req.messages[0].content;
+    CHECK(prompt.find("&lt;/CONVERSATION>") != std::string::npos);
+    CHECK(prompt.find("&lt;Previous-Summary>") != std::string::npos);
+    // Only the outer wrapper tags remain unescaped.
+    CHECK(prompt.find("</conversation>") == prompt.rfind("</conversation>"));
+  }
+
+  SUBCASE(
+      "tool-call preamble is discarded in favor of deterministic fallback") {
+    MockScript script;
+    script.turns = {MockTurn{
+        .events = {TextDelta{.text = "Let me read that file first..."},
+                   pike::ai::ToolCallDelta{.id = "tc-1", .name = "read"},
+                   StreamFinished{.reason = FinishReason::kToolCalls}}}};
+    MockAdapter adapter{std::move(script)};
+
+    ConversationHistory history{"s-tool-reply"};
+    Append(history, UserPromptRecord{.text = "important task fact"});
+    Append(history, AssistantTurnRecord{.text = "working on it"});
+
+    CompactionConfig config;
+    config.keep_recent_tokens = 0;
+    const ContextCompaction compaction{config};
+    const auto res =
+        CompactNow(compaction, history, adapter,
+                   CompactionRequest{.model = "mock-model", .force = true});
+    REQUIRE(res.has_value());
+    REQUIRE(res->has_value());
+    CHECK((*res)->summary.find("Let me read that file first") ==
+          std::string::npos);
+    CHECK((*res)->summary.find("important task fact") != std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "ContextCompaction: SummarizeBranch renders block-only records, omits tool "
+    "outputs, captures TokenUsage, and honors CancelToken") {
+  ConversationHistory history{"s-branch-summary"};
+  const std::string root_id =
+      Append(history, UserPromptRecord{.text = "shared root"});
+  Append(history, UserPromptRecord{.text = {},
+                                   .content_blocks = {pike::ai::TextBlock{
+                                       .text = "block-only user question"}}});
+  Append(history,
+         AssistantTurnRecord{
+             .text = {},
+             .blocks = {pike::ai::TextBlock{.text = "block-only answer"}}});
+  Append(history, ToolExecutionRecord{
+                      .tool_call_id = "tc-1",
+                      .tool_name = "bash",
+                      .success = true,
+                      .content = "secret-raw-tool-output",
+                  });
+  const std::string abandoned_leaf = std::string{history.active_cursor()};
+
+  CompactionConfig config;
+  const ContextCompaction compaction{config};
+
+  SUBCASE("summarizes abandoned entries and captures usage") {
+    MockScript script;
+    script.turns = {
+        MockTurn{.events = {TextDelta{.text = "## Goal\nExplored blocks"},
+                            pike::ai::TokenUsage{.input = 150, .output = 25},
+                            StreamFinished{.reason = FinishReason::kStop}}}};
+    MockAdapter adapter{std::move(script)};
+
+    const auto res =
+        SummarizeBranchNow(compaction, history, adapter,
+                           pike::session::BranchSummaryRequest{
+                               .model = "mock-model",
+                               .old_leaf_id = abandoned_leaf,
+                               .target_id = root_id,
+                               .custom_instructions = "keep exact symbols",
+                           });
+    REQUIRE(res.has_value());
+    REQUIRE(res->has_value());
+    CHECK((*res)->summary.find("Explored blocks") != std::string::npos);
+    REQUIRE((*res)->usage.has_value());
+    CHECK((*res)->usage->input == 150);
+    CHECK((*res)->usage->output == 25);
+
+    REQUIRE(adapter.Requests().size() == 1);
+    const InferenceRequest& req = adapter.Requests()[0];
+    CHECK(req.cache.retention == pike::ai::CacheRetention::kNone);
+    REQUIRE(req.messages.size() == 1);
+    const std::string& prompt = req.messages[0].content;
+    CHECK(prompt.find("block-only user question") != std::string::npos);
+    CHECK(prompt.find("block-only answer") != std::string::npos);
+    CHECK(prompt.find("secret-raw-tool-output") == std::string::npos);
+    CHECK(prompt.find("Additional focus: keep exact symbols") !=
+          std::string::npos);
+  }
+
+  SUBCASE("honors pre-cancelled CancelToken without calling adapter") {
+    MockAdapter adapter{MockScript{}};
+    pike::CancelSource cancel_src;
+    cancel_src.Cancel();
+    const auto res = SummarizeBranchNow(compaction, history, adapter,
+                                        pike::session::BranchSummaryRequest{
+                                            .model = "mock-model",
+                                            .old_leaf_id = abandoned_leaf,
+                                            .target_id = root_id,
+                                        },
+                                        cancel_src.Token());
+    REQUIRE(!res.has_value());
+    CHECK(res.error().code == pike::ErrorCode::kCancelled);
+    CHECK(adapter.Requests().empty());
+  }
+}
+
+TEST_CASE(
+    "CompactionRunner: RunCompactionCommit propagates TokenUsage and uses "
+    "CompactionConfig estimator and system_prompt for estimated_tokens_after") {
+  ConversationHistory history{"s-runner-estimate"};
+  Append(history, UserPromptRecord{.text = std::string(100, 'a')});
+  Append(history, AssistantTurnRecord{.text = std::string(100, 'b')});
+  Append(history, UserPromptRecord{.text = "tail"});
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {TextDelta{.text = "brief"},
+                          pike::ai::TokenUsage{.input = 210, .output = 30},
+                          StreamFinished{.reason = FinishReason::kStop}}}};
+  MockAdapter adapter{std::move(script)};
+
+  CompactionConfig config;
+  config.keep_recent_tokens = 10;
+  // 1 byte == 1 token so the custom estimator diverges sharply from default /4.
+  config.token_estimator = [](std::string_view s) { return s.size(); };
+
+  std::vector<pike::session::CompactionFinished> finished;
+  pike::EventLoop loop;
+  std::optional<pike::Result<bool>> outcome;
+  auto op = pike::StartTask(
+      loop,
+      pike::session::RunCompactionCommit(
+          config, history, adapter,
+          pike::session::CompactionRunSpec{
+              .reason = "manual",
+              .model = "mock-model",
+              .system_prompt = std::string(50, 'S'),
+              .force = false,
+          },
+          []() { return true; },
+          [&history](ConversationRecord rec) -> pike::Status {
+            PIKE_TRY(history.Append(std::move(rec)));
+            return pike::Ok();
+          },
+          [&finished](pike::session::ReadModelPatchPayload payload) {
+            if (auto* fin =
+                    std::get_if<pike::session::CompactionFinished>(&payload)) {
+              finished.push_back(std::move(*fin));
+            }
+          }),
+      [&outcome](pike::Result<bool> res) { outcome = std::move(res); });
+  (void)op;
+
+  REQUIRE(outcome.has_value());
+  REQUIRE(outcome->has_value());
+  CHECK(**outcome);
+  REQUIRE(finished.size() == 1);
+  REQUIRE(finished[0].usage.has_value());
+  CHECK(finished[0].usage->input == 210);
+  CHECK(finished[0].usage->output == 30);
+  REQUIRE(finished[0].estimated_tokens_after.has_value());
+  // Under the 1-byte-per-token estimator, the 50-byte system prompt + summary +
+  // tail must be > 55 tokens (whereas default /4 with empty system prompt would
+  // be < 15).
+  CHECK(*finished[0].estimated_tokens_after > 55);
+}
+
+TEST_CASE(
+    "ContextCompaction & SessionCoordinator: async cancellation, teardown, and "
+    "re-entrant observer safety") {
+  class HangingAdapter final : public pike::ai::ProviderAdapter {
+   public:
+    pike::Result<pike::OpId> StartStream(
+        const pike::ai::InferenceRequest& /*request*/, EventCallback on_event,
+        CompletionCallback on_complete) override {
+      const pike::OpId op = next_op_++;
+      in_flight_.emplace(op, Pending{.on_event = std::move(on_event),
+                                     .on_complete = std::move(on_complete)});
+      ++started_count;
+      return op;
+    }
+
+    bool Cancel(pike::OpId op) override {
+      const auto it = in_flight_.find(op);
+      if (it == in_flight_.end()) {
+        return false;
+      }
+      ++cancelled_count;
+      auto done = std::move(it->second.on_complete);
+      in_flight_.erase(it);
+      if (done) {
+        done(pike::Fail(pike::ErrorCode::kCancelled, "stream cancelled"));
+      }
+      return true;
+    }
+
+    int started_count{0};
+    int cancelled_count{0};
+
+   private:
+    struct Pending {
+      EventCallback on_event{};
+      CompletionCallback on_complete{};
+    };
+    pike::OpId next_op_{1};
+    std::unordered_map<pike::OpId, Pending> in_flight_{};
+  };
+
+  SUBCASE("pre-cancelled token short-circuits custom summarizer on Compact") {
+    ConversationHistory history{"s-pre-cancel-compact"};
+    Append(history, UserPromptRecord{.text = "hello"});
+    Append(history, AssistantTurnRecord{.text = "world"});
+
+    bool summarizer_called = false;
+    MockAdapter adapter{MockScript{}};
+    pike::CancelSource src;
+    src.Cancel();
+    CompactionConfig cfg;
+    cfg.keep_recent_tokens = 0;
+    const auto res =
+        CompactNow(ContextCompaction{cfg}, history, adapter,
+                   CompactionRequest{
+                       .model = "mock-model",
+                       .force = true,
+                       .summarizer = [&summarizer_called](const CompactionPlan&)
+                           -> pike::Result<std::string> {
+                         summarizer_called = true;
+                         return std::string{"should not run"};
+                       },
+                   },
+                   src.Token());
+    REQUIRE(!res.has_value());
+    CHECK(res.error().code == pike::ErrorCode::kCancelled);
+    CHECK_FALSE(summarizer_called);
+  }
+
+  SUBCASE("in-flight async Compact cancels cleanly via CancelToken") {
+    ConversationHistory history{"s-async-cancel"};
+    Append(history, UserPromptRecord{.text = "a"});
+    Append(history, AssistantTurnRecord{.text = "b"});
+
+    HangingAdapter adapter;
+    pike::EventLoop loop;
+    pike::CancelSource cancel_src;
+    CompactionConfig cfg;
+    cfg.keep_recent_tokens = 0;
+
+    std::optional<pike::Result<std::optional<CompactionBoundaryRecord>>> out;
+    auto op = pike::StartTask(
+        loop,
+        ContextCompaction{cfg}.Compact(
+            history, adapter,
+            CompactionRequest{.model = "mock-model", .force = true},
+            cancel_src.Token()),
+        [&out](pike::Result<std::optional<CompactionBoundaryRecord>> res) {
+          out = std::move(res);
+        });
+    (void)op;
+    CHECK(adapter.started_count == 1);
+    CHECK_FALSE(out.has_value());
+
+    cancel_src.Cancel();
+    REQUIRE(out.has_value());
+    REQUIRE(!out->has_value());
+    CHECK(out->error().code == pike::ErrorCode::kCancelled);
+    CHECK(adapter.cancelled_count == 1);
+  }
+
+  SUBCASE("SessionCoordinator interrupts async compact and branch summary") {
+    pike::EventLoop loop;
+    pike::tools::ToolPipeline pipeline{loop, {}};
+    HangingAdapter adapter;
+    ConversationHistory history{"s-coord-async-cancel"};
+    const std::string root_id =
+        Append(history, UserPromptRecord{.text = std::string(400, 'x')});
+    Append(history, AssistantTurnRecord{.text = std::string(400, 'y')});
+    const std::string leaf_id =
+        Append(history, UserPromptRecord{.text = "tail"});
+
+    pike::session::SessionCoordinator::Config cfg;
+    cfg.model = "mock-model";
+    cfg.compaction.keep_recent_tokens = 10;
+    pike::session::SessionCoordinator coord{loop, adapter, pipeline, history,
+                                            cfg};
+
+    std::vector<pike::session::CompactionFinished> finishes;
+    auto sub = coord.Subscribe(0, [&](const pike::session::ReadModelEvent& ev) {
+      if (const auto* patch = std::get_if<pike::session::ReadModelPatch>(&ev)) {
+        if (const auto* fin = std::get_if<pike::session::CompactionFinished>(
+                &patch->payload)) {
+          finishes.push_back(*fin);
+        }
+      }
+    });
+
+    // 1. Interrupting in-flight manual compact publishes aborted=true.
+    REQUIRE(coord
+                .Submit(pike::session::SessionCommand{
+                    pike::session::CompactSession{}})
+                .has_value());
+    CHECK(coord.HasActiveWork());
+    CHECK(adapter.started_count == 1);
+
+    REQUIRE(coord
+                .Submit(pike::session::SessionCommand{
+                    pike::session::InterruptRun{}})
+                .has_value());
+    CHECK_FALSE(coord.HasActiveWork());
+    CHECK(adapter.cancelled_count == 1);
+    REQUIRE(finishes.size() == 1);
+    CHECK(finishes[0].reason == "manual");
+    CHECK_FALSE(finishes[0].success);
+    CHECK(finishes[0].aborted);
+
+    // 2. Interrupting in-flight async branch summary keeps cursor unchanged
+    //    and does not clobber LastRunError.
+    REQUIRE(
+        coord
+            .Submit(pike::session::SessionCommand{pike::session::SwitchBranch{
+                .record_id = root_id,
+                .generate_summary = true,
+            }})
+            .has_value());
+    CHECK(coord.HasActiveWork());
+    CHECK(adapter.started_count == 2);
+
+    REQUIRE(coord
+                .Submit(pike::session::SessionCommand{
+                    pike::session::InterruptRun{}})
+                .has_value());
+    CHECK_FALSE(coord.HasActiveWork());
+    CHECK(adapter.cancelled_count == 2);
+    CHECK(history.active_cursor() == leaf_id);
+    CHECK_FALSE(coord.LastRunError().has_value());
+    sub.Reset();
+  }
+
+  SUBCASE(
+      "re-entrant observer starting new compact or destroying coordinator") {
+    pike::EventLoop loop;
+    pike::tools::ToolPipeline pipeline{loop, {}};
+    HangingAdapter adapter;
+    ConversationHistory history{"s-reentrant"};
+    Append(history, UserPromptRecord{.text = std::string(400, 'x')});
+    Append(history, AssistantTurnRecord{.text = std::string(400, 'y')});
+    Append(history, UserPromptRecord{.text = "tail"});
+
+    pike::session::SessionCoordinator::Config cfg;
+    cfg.model = "mock-model";
+    cfg.compaction.keep_recent_tokens = 10;
+
+    // A) Observer starts a SECOND CompactSession inside CompactionFinished
+    //    fired synchronously by InterruptRun: the new compact must stay active!
+    {
+      pike::session::SessionCoordinator coord{loop, adapter, pipeline, history,
+                                              cfg};
+      bool relaunched = false;
+      auto sub =
+          coord.Subscribe(0, [&](const pike::session::ReadModelEvent& ev) {
+            if (const auto* patch =
+                    std::get_if<pike::session::ReadModelPatch>(&ev)) {
+              if (const auto* fin =
+                      std::get_if<pike::session::CompactionFinished>(
+                          &patch->payload);
+                  fin != nullptr && fin->aborted && !relaunched) {
+                relaunched = true;
+                CHECK(coord
+                          .Submit(pike::session::SessionCommand{
+                              pike::session::CompactSession{}})
+                          .has_value());
+              }
+            }
+          });
+      REQUIRE(coord
+                  .Submit(pike::session::SessionCommand{
+                      pike::session::CompactSession{}})
+                  .has_value());
+      REQUIRE(coord
+                  .Submit(pike::session::SessionCommand{
+                      pike::session::InterruptRun{}})
+                  .has_value());
+      CHECK(relaunched);
+      CHECK(coord.HasActiveWork());
+      CHECK(adapter.started_count == 2);
+      CHECK(adapter.cancelled_count == 1);
+      sub.Reset();
+      // Destructor cancels the relaunched in-flight compact cleanly!
+    }
+    CHECK(adapter.cancelled_count == 2);
+
+    // B) Observer destroys SessionCoordinator inside CompactionFinished fired
+    //    synchronously by InterruptRun: zero UAF!
+    auto coord = std::make_unique<pike::session::SessionCoordinator>(
+        loop, adapter, pipeline, history, cfg);
+    pike::session::ReadModelSubscription sub;
+    sub = coord->Subscribe(0, [&](const pike::session::ReadModelEvent& ev) {
+      if (const auto* patch = std::get_if<pike::session::ReadModelPatch>(&ev)) {
+        if (const auto* fin =
+                std::get_if<pike::session::CompactionFinished>(&patch->payload);
+            fin != nullptr && fin->aborted) {
+          coord.reset();
+        }
+      }
+    });
+    REQUIRE(coord
+                ->Submit(pike::session::SessionCommand{
+                    pike::session::CompactSession{}})
+                .has_value());
+    REQUIRE(coord
+                ->Submit(pike::session::SessionCommand{
+                    pike::session::InterruptRun{}})
+                .has_value());
+    CHECK(coord == nullptr);
+    sub.Reset();
   }
 }

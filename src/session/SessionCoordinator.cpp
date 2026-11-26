@@ -223,290 +223,6 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
       command);
 }
 
-constexpr std::string_view kBranchSummarySystemPrompt =
-    "You are pike's context compaction summarizer. The messages you receive "
-    "are a conversation to summarize, not a conversation to continue. Create "
-    "a structured checkpoint summary that another model will use to understand "
-    "what was explored on this branch. Never call tools. Respond with the "
-    "summary only.";
-
-constexpr std::string_view kBranchSummaryPrompt =
-    "Create a structured summary of this conversation branch for context when "
-    "returning later.\n\n"
-    "Use this EXACT format:\n\n"
-    "## Goal\n"
-    "[What was the user trying to accomplish in this branch?]\n\n"
-    "## Constraints & Preferences\n"
-    "- [Any constraints, preferences, or requirements mentioned]\n"
-    "- [Or \"(none)\" if none were mentioned]\n\n"
-    "## Progress\n"
-    "### Done\n"
-    "- [x] [Completed tasks/changes]\n\n"
-    "### In Progress\n"
-    "- [ ] [Work that was started but not finished]\n\n"
-    "### Blocked\n"
-    "- [Issues preventing progress, if any]\n\n"
-    "## Key Decisions\n"
-    "- **[Decision]**: [Brief rationale]\n\n"
-    "## Next Steps\n"
-    "1. [What should happen next to continue this work]\n\n"
-    "Keep each section concise. Preserve exact file paths, function names, "
-    "and error messages.";
-
-constexpr std::string_view kBranchSummaryPreamble =
-    "The user explored a different conversation branch before returning here.\n"
-    "Summary of that exploration:\n\n";
-
-std::string TruncateBranchUtf8(std::string_view text, std::size_t max_bytes) {
-  if (text.size() <= max_bytes) {
-    return std::string{text};
-  }
-  if (max_bytes == 0) {
-    return {};
-  }
-  std::size_t cut = max_bytes;
-  while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0U) == 0x80U) {
-    --cut;
-  }
-  return std::string{text.substr(0, cut)};
-}
-
-std::vector<const HistoryEntry*> CollectAbandonedBranchEntries(
-    const ConversationHistory& history, std::string_view old_leaf_id,
-    std::string_view target_id) {
-  if (old_leaf_id.empty() || old_leaf_id == target_id) {
-    return {};
-  }
-  const std::vector<const HistoryEntry*> old_lineage =
-      history.BranchLineage(old_leaf_id);
-  if (old_lineage.empty()) {
-    return {};
-  }
-  std::string common_ancestor_id;
-  if (!target_id.empty()) {
-    std::unordered_set<std::string_view> old_ids;
-    old_ids.reserve(old_lineage.size());
-    for (const HistoryEntry* entry : old_lineage) {
-      old_ids.insert(entry->id);
-    }
-    const std::vector<const HistoryEntry*> target_lineage =
-        history.BranchLineage(target_id);
-    for (auto it = target_lineage.rbegin(); it != target_lineage.rend(); ++it) {
-      if (old_ids.contains((*it)->id)) {
-        common_ancestor_id = (*it)->id;
-        break;
-      }
-    }
-  }
-  std::size_t start_idx = 0;
-  if (!common_ancestor_id.empty()) {
-    bool found = false;
-    for (std::size_t i = 0; i < old_lineage.size(); ++i) {
-      if (old_lineage[i]->id == common_ancestor_id) {
-        start_idx = i + 1;
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      return {};
-    }
-  }
-  return std::vector<const HistoryEntry*>(
-      old_lineage.begin() + static_cast<std::ptrdiff_t>(start_idx),
-      old_lineage.end());
-}
-
-std::string RenderBranchEntryForSummary(const ConversationRecord& record,
-                                        std::size_t max_record_bytes) {
-  std::string text;
-  std::visit(
-      [&text](const auto& value) {
-        using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, UserPromptRecord>) {
-          text = "User: ";
-          text += value.text;
-        } else if constexpr (std::is_same_v<T, AssistantTurnRecord>) {
-          if (value.stop_reason == "aborted" || value.stop_reason == "error") {
-            return;
-          }
-          text = "Assistant: ";
-          text += value.text;
-          for (const ToolCallRecord& call : value.tool_calls) {
-            text += "\nAssistant tool call: ";
-            text += call.name;
-            text += "(";
-            text += call.arguments;
-            text += ")";
-          }
-        } else if constexpr (std::is_same_v<T, UserBashRecord>) {
-          if (value.exclude_from_context) {
-            return;
-          }
-          text = "User shell: ";
-          text += value.command;
-          text += "\nOutput: ";
-          text += value.output;
-        } else if constexpr (std::is_same_v<T, BranchSummaryRecord>) {
-          text = "Branch summary: ";
-          text += value.summary;
-        } else if constexpr (std::is_same_v<T, CompactionBoundaryRecord>) {
-          text = "Previous compaction summary: ";
-          text += value.summary;
-        } else if constexpr (std::is_same_v<T, SubagentExecutionRecord>) {
-          text = "Subagent ";
-          text += value.agent_role;
-          text += ": ";
-          text += value.result_summary;
-        } else if constexpr (std::is_same_v<T, ToolExecutionRecord> ||
-                             std::is_same_v<T, SessionGenesisRecord> ||
-                             std::is_same_v<T, RuntimeContextDeltaRecord> ||
-                             std::is_same_v<T, ModelChangeRecord> ||
-                             std::is_same_v<T, ThinkingLevelChangeRecord> ||
-                             std::is_same_v<T, UsageRecord> ||
-                             std::is_same_v<T, LabelRecord> ||
-                             std::is_same_v<T, SessionInfoRecord> ||
-                             std::is_same_v<T, CheckpointRecord>) {
-          // Tool results and non-conversation metadata are omitted from branch
-          // summary digests.
-        } else {
-          static_assert(false, "unhandled conversation record");
-        }
-      },
-      record);
-  return TruncateBranchUtf8(text, max_record_bytes);
-}
-
-struct BranchDigestPlan {
-  std::size_t visible_count{0};
-  std::string digest{};
-  std::string fallback_summary{};
-};
-
-BranchDigestPlan BuildBranchSummaryDigest(
-    const std::vector<const HistoryEntry*>& abandoned,
-    const CompactionConfig& compaction, std::size_t token_budget) {
-  std::vector<std::string> rendered;
-  rendered.reserve(abandoned.size());
-  for (const HistoryEntry* entry : abandoned) {
-    if (entry == nullptr) {
-      continue;
-    }
-    std::string line =
-        RenderBranchEntryForSummary(entry->record, compaction.max_record_bytes);
-    if (!line.empty()) {
-      rendered.push_back(std::move(line));
-    }
-  }
-
-  BranchDigestPlan plan;
-  plan.visible_count = rendered.size();
-  if (rendered.empty()) {
-    return plan;
-  }
-
-  constexpr std::string_view kOmittedMarker = "[Earlier records omitted]\n";
-  const std::size_t marker_bytes = kOmittedMarker.size();
-  const std::size_t byte_budget =
-      compaction.max_digest_bytes > marker_bytes
-          ? compaction.max_digest_bytes - marker_bytes
-          : 0;
-  std::vector<std::string> selected;
-  std::size_t used_bytes = 0;
-  std::size_t used_tokens = 0;
-  bool omitted = false;
-  for (auto it = rendered.rbegin(); it != rendered.rend(); ++it) {
-    const std::size_t sep = selected.empty() ? 0 : 1;
-    const std::size_t entry_tokens = compaction.token_estimator
-                                         ? compaction.token_estimator(*it)
-                                         : (it->size() + 3) / 4;
-    const bool over_bytes = used_bytes + sep + it->size() > byte_budget;
-    const bool over_tokens =
-        token_budget > 0 && used_tokens + entry_tokens > token_budget;
-    if (over_bytes || over_tokens) {
-      if (selected.empty()) {
-        const std::size_t cap = token_budget > 0
-                                    ? std::min(byte_budget, token_budget * 4)
-                                    : byte_budget;
-        if (cap > 0) {
-          selected.push_back(TruncateBranchUtf8(*it, cap));
-        }
-      }
-      omitted = true;
-      break;
-    }
-    used_bytes += sep + it->size();
-    used_tokens += entry_tokens;
-    selected.push_back(*it);
-  }
-  std::reverse(selected.begin(), selected.end());
-
-  if (omitted && !selected.empty()) {
-    plan.digest = std::string{kOmittedMarker};
-  }
-  for (const std::string& part : selected) {
-    if (!plan.digest.empty() && plan.digest.back() != '\n') {
-      plan.digest.push_back('\n');
-    }
-    plan.digest += part;
-  }
-  plan.digest = TruncateBranchUtf8(plan.digest, compaction.max_digest_bytes);
-
-  std::string fallback = "Abandoned branch summary after " +
-                         std::to_string(plan.visible_count) +
-                         (plan.visible_count == 1 ? " record." : " records.");
-  if (!plan.digest.empty()) {
-    fallback += "\n";
-    fallback += plan.digest;
-  }
-  plan.fallback_summary =
-      TruncateBranchUtf8(fallback, compaction.max_summary_bytes);
-  return plan;
-}
-
-pike::ai::InferenceRequest BuildBranchSummaryRequest(
-    std::string_view model, std::string_view digest,
-    std::string_view custom_instructions, std::size_t max_summary_tokens) {
-  pike::ai::InferenceRequest request;
-  request.model.assign(model.data(), model.size());
-  request.system = std::string{kBranchSummarySystemPrompt};
-
-  std::string prompt;
-  if (!digest.empty()) {
-    prompt += "<conversation>\n";
-    prompt += digest;
-    prompt += "\n</conversation>\n\n";
-  }
-  prompt += kBranchSummaryPrompt;
-  if (!custom_instructions.empty()) {
-    prompt += "\n\nAdditional focus: ";
-    prompt += custom_instructions;
-  }
-  request.messages.push_back(pike::ai::ModelMessage{
-      .role = pike::ai::MessageRole::kUser,
-      .content = std::move(prompt),
-  });
-  const std::size_t bounded_tokens =
-      std::max<std::size_t>(256, max_summary_tokens);
-  request.sampling.max_tokens = static_cast<std::int32_t>(std::min<std::size_t>(
-      bounded_tokens,
-      static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())));
-  return request;
-}
-
-std::string FinalizeBranchSummaryText(std::string_view raw_summary,
-                                      std::string_view fallback_summary,
-                                      std::size_t max_summary_bytes) {
-  std::string combined;
-  if (!raw_summary.empty()) {
-    combined = std::string{kBranchSummaryPreamble};
-    combined += raw_summary;
-  } else {
-    combined = std::string{fallback_summary};
-  }
-  return TruncateBranchUtf8(combined, max_summary_bytes);
-}
-
 }  // namespace
 
 SessionCoordinator::Impl::Impl(pike::EventLoop& loop_ref,
@@ -933,19 +649,25 @@ Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
 
 Result<void> SessionCoordinator::Impl::SubmitCompact(
     const CompactSession& command) {
+  const std::shared_ptr<bool> alive_ref = alive;
   Publish(CompactionStarted{
       .reason = "manual",
       .error_code = {},
       .compaction_attempt = 1,
   });
+  if (!*alive_ref) {
+    return Ok();
+  }
 
   auto sync_result = std::make_shared<std::optional<Result<void>>>();
-  const std::shared_ptr<bool> alive_ref = alive;
-  auto cancel = StartCompactionCommit(
+  const std::uint64_t gen = active_compact.Begin();
+
+  auto task = RunCompactionCommit(
       config.compaction, history, adapter,
       CompactionRunSpec{
           .reason = "manual",
           .model = config.model,
+          .system_prompt = config.system_prompt,
           .custom_instructions = command.instructions,
           .force = false,
           .will_retry_on_success = false,
@@ -954,31 +676,35 @@ Result<void> SessionCoordinator::Impl::SubmitCompact(
               "keep-recent budget",
           .summarizer = config.summarizer,
       },
-      CompactionRunCallbacks{
-          .is_active = [alive_ref]() { return *alive_ref; },
-          .commit = [this](const ConversationRecord& rec) -> pike::Status {
-            PIKE_TRY(CommitRecord(rec));
-            return pike::Ok();
-          },
-          .publish =
-              [this](ReadModelPatchPayload payload) {
-                Publish(std::move(payload));
-              },
-          .on_done =
-              [this, sync_result](Result<bool> outcome) {
-                active_compact_cancel = {};
-                if (!outcome.has_value()) {
-                  *sync_result = std::unexpected(std::move(outcome.error()));
-                } else {
-                  *sync_result = Ok();
-                }
-              },
+      [alive_ref]() { return *alive_ref; },
+      [this](const ConversationRecord& rec) -> pike::Status {
+        PIKE_TRY(CommitRecord(rec));
+        return pike::Ok();
+      },
+      [this](ReadModelPatchPayload payload) { Publish(std::move(payload)); },
+      active_compact.cancel.Token());
+
+  pike::AsyncOp op = pike::StartTask(
+      loop, std::move(task),
+      [this, alive_ref, sync_result, gen](Result<bool> outcome) {
+        if (!*alive_ref) {
+          return;
+        }
+        active_compact.Clear(gen);
+        if (!outcome.has_value()) {
+          *sync_result = std::unexpected(std::move(outcome.error()));
+        } else {
+          *sync_result = Ok();
+        }
       });
-  auto& res = *sync_result;
-  if (res.has_value()) {
+  if (!*alive_ref) {
+    return Ok();
+  }
+  if (auto& res = *sync_result; res.has_value()) {
+    active_compact.Clear(gen);
     return std::move(*res);
   }
-  active_compact_cancel = std::move(cancel);
+  active_compact.AttachOp(gen, std::move(op));
   return Ok();
 }
 
@@ -1110,41 +836,47 @@ Result<void> SessionCoordinator::Impl::SubmitUserBash(
 
 bool SessionCoordinator::Impl::HasActiveWork() const noexcept {
   return broker.State().status == SessionStatus::kRunning ||
-         active_user_bash_op.has_value() ||
-         static_cast<bool>(active_compact_cancel) ||
-         static_cast<bool>(active_branch_summary_cancel) ||
-         active_reload_in_flight || active_mcp_in_flight ||
-         active_workspace_restore_in_flight;
+         active_user_bash_op.has_value() || active_compact.active ||
+         active_branch_summary.active || active_reload_in_flight ||
+         active_mcp_in_flight || active_workspace_restore_in_flight;
 }
 
 Result<void> SessionCoordinator::Impl::SubmitInterruptRun() {
+  const std::shared_ptr<bool> alive_ref = alive;
   if (active_user_bash_cancel) {
     auto cancel_fn = std::move(active_user_bash_cancel);
     active_user_bash_cancel = {};
     cancel_fn();
+    if (!*alive_ref) {
+      return Ok();
+    }
   } else if (active_user_bash_op.has_value()) {
     const pike::OpId op = *active_user_bash_op;
     active_user_bash_op.reset();
     (void)user_bash_procs.Cancel(op);
   }
-  if (active_compact_cancel) {
-    auto cancel_fn = std::move(active_compact_cancel);
-    active_compact_cancel = {};
-    cancel_fn();
+  active_compact.Cancel();
+  if (!*alive_ref) {
+    return Ok();
   }
-  if (active_branch_summary_cancel) {
-    auto cancel_fn = std::move(active_branch_summary_cancel);
-    active_branch_summary_cancel = {};
-    cancel_fn();
+  active_branch_summary.Cancel();
+  if (!*alive_ref) {
+    return Ok();
   }
   CancelActiveWorkspaceRestore();
   CancelInFlightMcpWork();
   CancelAllApprovals(/*include_local=*/false);
-  if (broker.State().status != SessionStatus::kRunning) {
+  if (!*alive_ref || broker.State().status != SessionStatus::kRunning) {
     return Ok();
   }
   Publish(InterruptRequested{});
+  if (!*alive_ref) {
+    return Ok();
+  }
   CancelActiveRun();
+  if (!*alive_ref) {
+    return Ok();
+  }
   (void)pipeline.CancelActive();
   return Ok();
 }
@@ -1156,11 +888,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
                 "record '" + value.record_id +
                     "' is not part of this conversation history");
   }
-  if (active_branch_summary_cancel) {
-    auto cancel_fn = std::move(active_branch_summary_cancel);
-    active_branch_summary_cancel = {};
-    cancel_fn();
-  }
+  active_branch_summary.Cancel();
   const std::string previous_leaf{history.active_cursor()};
 
   auto complete_switch =
@@ -1202,106 +930,60 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchBranch(
     return complete_switch(value.summary, std::nullopt);
   }
 
-  const std::vector<const HistoryEntry*> abandoned =
-      CollectAbandonedBranchEntries(history, previous_leaf, value.record_id);
-  const std::size_t reserve_tokens =
-      broker.State().resources.settings.tui.branch_summary.reserve_tokens;
-  const std::size_t context_window =
-      config.compaction.context_window_tokens > 0
-          ? config.compaction.context_window_tokens
-          : 128000;
-  const std::size_t token_budget =
-      context_window > reserve_tokens ? context_window - reserve_tokens : 1024;
-  const BranchDigestPlan digest_plan =
-      BuildBranchSummaryDigest(abandoned, config.compaction, token_budget);
-  if (digest_plan.visible_count == 0) {
-    return complete_switch({}, std::nullopt);
-  }
-
-  const std::size_t max_summary_tokens =
-      std::max<std::size_t>(256, config.compaction.max_summary_bytes / 4);
-  if (config.summarizer) {
-    CompactionPlan plan;
-    plan.compacted_record_count = digest_plan.visible_count;
-    plan.transcript_digest = digest_plan.digest;
-    plan.fallback_summary = digest_plan.fallback_summary;
-    plan.custom_instructions = value.summary_instructions;
-    plan.max_summary_tokens = max_summary_tokens;
-    PIKE_ASSIGN_OR_RETURN(std::string raw_summary, config.summarizer(plan));
-    std::string final_summary =
-        FinalizeBranchSummaryText(raw_summary, digest_plan.fallback_summary,
-                                  config.compaction.max_summary_bytes);
-    return complete_switch(std::move(final_summary), std::nullopt);
-  }
-
-  struct BranchSummaryState {
-    std::string fallback_summary{};
-    std::size_t max_summary_bytes{8192};
-    std::string summary{};
-    std::optional<pike::ai::TokenUsage> usage{};
-    bool done{false};
-  };
-
-  auto state = std::make_shared<BranchSummaryState>(BranchSummaryState{
-      .fallback_summary = digest_plan.fallback_summary,
-      .max_summary_bytes = config.compaction.max_summary_bytes,
-  });
   auto sync_result = std::make_shared<std::optional<Result<void>>>();
   const std::shared_ptr<bool> alive_ref = alive;
-  const pike::ai::InferenceRequest req =
-      BuildBranchSummaryRequest(config.model, digest_plan.digest,
-                                value.summary_instructions, max_summary_tokens);
-  auto started = adapter.StartStream(
-      req,
-      [state, alive_ref](const pike::ai::StreamEvent& event) {
-        if (!*alive_ref || state->done) {
-          return;
-        }
-        if (const auto* delta = std::get_if<pike::ai::TextDelta>(&event)) {
-          state->summary += delta->text;
-        } else if (const auto* usage =
-                       std::get_if<pike::ai::TokenUsage>(&event)) {
-          state->usage = *usage;
-        }
+  const std::uint64_t gen = active_branch_summary.Begin();
+
+  auto task = ContextCompaction{config.compaction}.SummarizeBranch(
+      history, adapter,
+      BranchSummaryRequest{
+          .model = config.model,
+          .old_leaf_id = previous_leaf,
+          .target_id = value.record_id,
+          .custom_instructions = value.summary_instructions,
+          .reserve_tokens =
+              broker.State()
+                  .resources.settings.tui.branch_summary.reserve_tokens,
+          .summarizer = config.summarizer,
       },
-      [this, state, alive_ref, sync_result,
-       complete_switch](pike::Result<void> status) mutable {
-        if (!*alive_ref || state->done) {
+      active_branch_summary.cancel.Token());
+
+  pike::AsyncOp op = pike::StartTask(
+      loop, std::move(task),
+      [this, alive_ref, sync_result, gen,
+       complete_switch = std::move(complete_switch)](
+          Result<std::optional<BranchSummaryResult>> outcome) mutable {
+        if (!*alive_ref) {
           return;
         }
-        state->done = true;
-        active_branch_summary_cancel = {};
-        if (!status.has_value()) {
-          last_run_error = status.error();
-          *sync_result = std::unexpected(std::move(status.error()));
+        active_branch_summary.Clear(gen);
+        if (!outcome.has_value()) {
+          if (outcome.error().code != ErrorCode::kCancelled) {
+            last_run_error = outcome.error();
+          }
+          *sync_result = std::unexpected(std::move(outcome.error()));
           return;
         }
-        std::string final_summary = FinalizeBranchSummaryText(
-            state->summary, state->fallback_summary, state->max_summary_bytes);
-        auto done_res =
-            complete_switch(std::move(final_summary), std::move(state->usage));
+        auto done_res = outcome->has_value()
+                            ? complete_switch(std::move((*outcome)->summary),
+                                              std::move((*outcome)->usage))
+                            : complete_switch({}, std::nullopt);
+        if (!*alive_ref) {
+          return;
+        }
         if (!done_res.has_value()) {
           last_run_error = done_res.error();
         }
         *sync_result = std::move(done_res);
       });
-  if (!started.has_value()) {
-    state->done = true;
-    last_run_error = started.error();
-    return std::unexpected(std::move(started.error()));
+  if (!*alive_ref) {
+    return Ok();
   }
-  auto& res = *sync_result;
-  if (res.has_value()) {
+  if (auto& res = *sync_result; res.has_value()) {
+    active_branch_summary.Clear(gen);
     return std::move(*res);
   }
-  const pike::OpId op = *started;
-  active_branch_summary_cancel = [this, state, alive_ref, op]() {
-    if (!*alive_ref || state->done) {
-      return;
-    }
-    state->done = true;
-    (void)adapter.Cancel(op);
-  };
+  active_branch_summary.AttachOp(gen, std::move(op));
   return Ok();
 }
 
@@ -1451,16 +1133,8 @@ SessionCoordinator::~SessionCoordinator() {
   *impl_->alive = false;
   impl_->ShutdownActiveRun();
   impl_->CancelAllApprovals(/*include_local=*/true);
-  if (impl_->active_compact_cancel) {
-    auto cancel_fn = std::move(impl_->active_compact_cancel);
-    impl_->active_compact_cancel = {};
-    cancel_fn();
-  }
-  if (impl_->active_branch_summary_cancel) {
-    auto cancel_fn = std::move(impl_->active_branch_summary_cancel);
-    impl_->active_branch_summary_cancel = {};
-    cancel_fn();
-  }
+  impl_->active_compact.Cancel();
+  impl_->active_branch_summary.Cancel();
   impl_->CancelActiveWorkspaceRestore();
   impl_->CancelInFlightMcpWork();
   (void)impl_->user_bash_procs.CancelAll();

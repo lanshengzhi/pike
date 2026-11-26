@@ -1,18 +1,22 @@
 #include "ContextCompaction.hpp"
 
 #include "ContextWindow.hpp"
+#include "ConversationHistory.hpp"
 #include "pike/ai/InferenceRequest.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/StreamEvent.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -67,6 +71,40 @@ constexpr std::string_view kTurnPrefixPrompt =
     "request and the progress made before the cut, because the later messages "
     "in that turn are retained verbatim after the summary.";
 
+constexpr std::string_view kBranchSummarySystemPrompt =
+    "You are pike's context compaction summarizer. The messages you receive "
+    "are a conversation to summarize, not a conversation to continue. Create "
+    "a structured checkpoint summary that another model will use to understand "
+    "what was explored on this branch. Never call tools. Respond with the "
+    "summary only.";
+
+constexpr std::string_view kBranchSummaryPrompt =
+    "Create a structured summary of this conversation branch for context when "
+    "returning later.\n\n"
+    "Use this EXACT format:\n\n"
+    "## Goal\n"
+    "[What was the user trying to accomplish in this branch?]\n\n"
+    "## Constraints & Preferences\n"
+    "- [Any constraints, preferences, or requirements mentioned]\n"
+    "- [Or \"(none)\" if none were mentioned]\n\n"
+    "## Progress\n"
+    "### Done\n"
+    "- [x] [Completed tasks/changes]\n\n"
+    "### In Progress\n"
+    "- [ ] [Work that was started but not finished]\n\n"
+    "### Blocked\n"
+    "- [Issues preventing progress, if any]\n\n"
+    "## Key Decisions\n"
+    "- **[Decision]**: [Brief rationale]\n\n"
+    "## Next Steps\n"
+    "1. [What should happen next to continue this work]\n\n"
+    "Keep each section concise. Preserve exact file paths, function names, "
+    "and error messages.";
+
+constexpr std::string_view kBranchSummaryPreamble =
+    "The user explored a different conversation branch before returning here.\n"
+    "Summary of that exploration:\n\n";
+
 std::size_t DefaultTokenEstimate(std::string_view text) noexcept {
   return text.size() / 4 + (text.size() % 4 == 0 ? 0 : 1);
 }
@@ -95,6 +133,57 @@ std::string TruncateUtf8(std::string_view text, std::size_t max_bytes) {
   }
   return std::string{text.substr(0, cut)};
 }
+
+bool StartsWithAsciiIgnoreCase(std::string_view text, std::size_t pos,
+                               std::string_view needle) noexcept {
+  if (pos + needle.size() > text.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < needle.size(); ++i) {
+    const unsigned char a = static_cast<unsigned char>(text[pos + i]);
+    const unsigned char b = static_cast<unsigned char>(needle[i]);
+    if (std::tolower(a) != std::tolower(b)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Escapes literal wrapper boundary tags (case-insensitively) inside serialized
+// conversation text so user or tool output cannot prematurely close the
+// summarization envelope.
+std::string EscapeBoundaryTags(std::string_view text) {
+  constexpr std::string_view kTags[] = {
+      "<conversation>",
+      "</conversation>",
+      "<previous-summary>",
+      "</previous-summary>",
+  };
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == '<') {
+      bool matched = false;
+      for (const std::string_view tag : kTags) {
+        if (StartsWithAsciiIgnoreCase(text, i, tag)) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) {
+        out += "&lt;";
+        continue;
+      }
+    }
+    out.push_back(text[i]);
+  }
+  return out;
+}
+
+enum class DigestRenderMode : std::uint8_t {
+  kCompaction = 0,
+  kBranchSummary,
+};
 
 bool StartsTurn(const ConversationRecord& record) noexcept {
   if (const auto* bash = std::get_if<UserBashRecord>(&record)) {
@@ -127,11 +216,14 @@ void RenderAssistantBlock(const pike::ai::AssistantBlock& block,
       block);
 }
 
-std::string RenderRecord(const ConversationRecord& record,
-                         std::size_t max_record_bytes) {
+std::string RenderRecord(
+    const ConversationRecord& record, std::size_t max_record_bytes,
+    DigestRenderMode mode = DigestRenderMode::kCompaction) {
+  const bool include_runtime_and_tools =
+      (mode == DigestRenderMode::kCompaction);
   std::string text;
   std::visit(
-      [&text](const auto& value) {
+      [&text, include_runtime_and_tools](const auto& value) {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, UserPromptRecord>) {
           text = "User: ";
@@ -145,7 +237,7 @@ std::string RenderRecord(const ConversationRecord& record,
             }
           }
         } else if constexpr (std::is_same_v<T, RuntimeContextDeltaRecord>) {
-          if (!value.content.empty()) {
+          if (include_runtime_and_tools && !value.content.empty()) {
             text = "Runtime context (";
             text += value.kind;
             text += "): ";
@@ -172,6 +264,9 @@ std::string RenderRecord(const ConversationRecord& record,
             }
           }
         } else if constexpr (std::is_same_v<T, ToolExecutionRecord>) {
+          if (!include_runtime_and_tools) {
+            return;
+          }
           text = "Tool result ";
           text += value.tool_name;
           text += (value.success ? " (ok): " : " (error): ");
@@ -260,48 +355,49 @@ std::size_t EstimateRecordTokens(const CompactionConfig& config,
   return total;
 }
 
-// Digest selection: keep the newest summarized records that fit, prefixing a
-// marker when older records were dropped.
-std::string BuildDigest(std::span<const detail::LineageEntry> entries,
-                        std::size_t span_start, std::size_t cut,
-                        const CompactionConfig& config) {
-  std::vector<std::string> rendered;
-  rendered.reserve(cut - span_start);
-  for (std::size_t i = span_start; i < cut; ++i) {
-    if (!detail::IsVisibleContent(*entries[i].record)) {
-      continue;  // Previous summaries are passed separately; run outcome
-                 // markers carry no conversation fact.
-    }
-    rendered.push_back(
-        RenderRecord(*entries[i].record, config.max_record_bytes));
+// Digest selection: keep the newest rendered records that fit within byte and
+// optional token budgets, prefixing an omission marker when older records drop.
+std::string AssembleBoundedDigest(std::span<const std::string> rendered,
+                                  const CompactionConfig& config,
+                                  std::size_t token_budget = 0) {
+  if (rendered.empty()) {
+    return {};
   }
-
-  // Reserve room for the omission marker up front so the final truncation
-  // never cuts into the newest record that must survive.
   constexpr std::string_view kOmittedMarker = "[Earlier records omitted]\n";
   const std::size_t marker_bytes = kOmittedMarker.size();
-  const std::size_t budget = config.max_digest_bytes > marker_bytes
-                                 ? config.max_digest_bytes - marker_bytes
-                                 : 0;
+  const std::size_t byte_budget = config.max_digest_bytes > marker_bytes
+                                      ? config.max_digest_bytes - marker_bytes
+                                      : 0;
   std::vector<std::string> selected;
-  std::size_t used = 0;
+  std::size_t used_bytes = 0;
+  std::size_t used_tokens = 0;
   bool omitted = false;
   for (auto it = rendered.rbegin(); it != rendered.rend(); ++it) {
-    const std::size_t separator = selected.empty() ? 0 : 1;
-    if (used + separator + it->size() > budget) {
+    const std::size_t sep = selected.empty() ? 0 : 1;
+    const std::size_t entry_tokens = EstimateTextTokens(config, *it);
+    const bool over_bytes = used_bytes + sep + it->size() > byte_budget;
+    const bool over_tokens =
+        token_budget > 0 && used_tokens + entry_tokens > token_budget;
+    if (over_bytes || over_tokens) {
       if (selected.empty()) {
-        selected.push_back(TruncateUtf8(*it, budget));
+        const std::size_t cap = token_budget > 0
+                                    ? std::min(byte_budget, token_budget * 4)
+                                    : byte_budget;
+        if (cap > 0) {
+          selected.push_back(TruncateUtf8(*it, cap));
+        }
       }
       omitted = true;
       break;
     }
-    used += separator + it->size();
+    used_bytes += sep + it->size();
+    used_tokens += entry_tokens;
     selected.push_back(*it);
   }
   std::reverse(selected.begin(), selected.end());
 
   std::string digest;
-  if (omitted) {
+  if (omitted && !selected.empty()) {
     digest = std::string{kOmittedMarker};
   }
   for (const std::string& part : selected) {
@@ -311,6 +407,22 @@ std::string BuildDigest(std::span<const detail::LineageEntry> entries,
     digest += part;
   }
   return TruncateUtf8(digest, config.max_digest_bytes);
+}
+
+std::string BuildCompactionDigest(std::span<const detail::LineageEntry> entries,
+                                  std::size_t span_start, std::size_t cut,
+                                  const CompactionConfig& config) {
+  std::vector<std::string> rendered;
+  rendered.reserve(cut - span_start);
+  for (std::size_t i = span_start; i < cut; ++i) {
+    if (!detail::IsVisibleContent(*entries[i].record)) {
+      continue;  // Previous summaries are passed separately; run outcome
+                 // markers carry no conversation fact.
+    }
+    rendered.push_back(RenderRecord(*entries[i].record, config.max_record_bytes,
+                                    DigestRenderMode::kCompaction));
+  }
+  return AssembleBoundedDigest(rendered, config);
 }
 
 std::size_t ChooseCutPoint(const CompactionConfig& config,
@@ -364,7 +476,7 @@ bool IsSplitTurnCut(std::span<const detail::LineageEntry> entries,
   return false;
 }
 
-Result<std::optional<CompactionPlan>> BuildPlan(
+Result<std::optional<CompactionPlan>> BuildCompactionPlan(
     const CompactionConfig& config,
     std::span<const detail::LineageEntry> entries, bool force,
     std::string_view custom_instructions) {
@@ -432,7 +544,8 @@ Result<std::optional<CompactionPlan>> BuildPlan(
 
   plan.max_summary_tokens =
       std::max<std::size_t>(256, config.max_summary_bytes / 4);
-  plan.transcript_digest = BuildDigest(entries, window.span_start, cut, config);
+  plan.transcript_digest =
+      BuildCompactionDigest(entries, window.span_start, cut, config);
 
   std::string fallback =
       "Context compacted after " + std::to_string(plan.compacted_record_count) +
@@ -445,21 +558,136 @@ Result<std::optional<CompactionPlan>> BuildPlan(
   return std::optional<CompactionPlan>{std::move(plan)};
 }
 
-pike::ai::InferenceRequest BuildSummarizationRequest(const CompactionPlan& plan,
-                                                     std::string_view model) {
+std::vector<const HistoryEntry*> CollectAbandonedBranchEntries(
+    const ConversationHistory& history, std::string_view old_leaf_id,
+    std::string_view target_id) {
+  if (old_leaf_id.empty() || old_leaf_id == target_id) {
+    return {};
+  }
+  const std::vector<const HistoryEntry*> old_lineage =
+      history.BranchLineage(old_leaf_id);
+  if (old_lineage.empty()) {
+    return {};
+  }
+  std::string common_ancestor_id;
+  if (!target_id.empty()) {
+    std::unordered_set<std::string_view> old_ids;
+    old_ids.reserve(old_lineage.size());
+    for (const HistoryEntry* entry : old_lineage) {
+      old_ids.insert(entry->id);
+    }
+    const std::vector<const HistoryEntry*> target_lineage =
+        history.BranchLineage(target_id);
+    for (auto it = target_lineage.rbegin(); it != target_lineage.rend(); ++it) {
+      if (old_ids.contains((*it)->id)) {
+        common_ancestor_id = (*it)->id;
+        break;
+      }
+    }
+  }
+  std::size_t start_idx = 0;
+  if (!common_ancestor_id.empty()) {
+    bool found = false;
+    for (std::size_t i = 0; i < old_lineage.size(); ++i) {
+      if (old_lineage[i]->id == common_ancestor_id) {
+        start_idx = i + 1;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return {};
+    }
+  }
+  return std::vector<const HistoryEntry*>(
+      old_lineage.begin() + static_cast<std::ptrdiff_t>(start_idx),
+      old_lineage.end());
+}
+
+std::optional<CompactionPlan> BuildBranchSummaryPlan(
+    const CompactionConfig& config, const ConversationHistory& history,
+    const BranchSummaryRequest& request) {
+  const std::vector<const HistoryEntry*> abandoned =
+      CollectAbandonedBranchEntries(history, request.old_leaf_id,
+                                    request.target_id);
+  if (abandoned.empty()) {
+    return std::nullopt;
+  }
+
+  std::vector<std::string> rendered;
+  rendered.reserve(abandoned.size());
+  for (const HistoryEntry* entry : abandoned) {
+    if (entry == nullptr) {
+      continue;
+    }
+    std::string line = RenderRecord(entry->record, config.max_record_bytes,
+                                    DigestRenderMode::kBranchSummary);
+    if (!line.empty()) {
+      rendered.push_back(std::move(line));
+    }
+  }
+  if (rendered.empty()) {
+    return std::nullopt;
+  }
+
+  const std::size_t context_window =
+      config.context_window_tokens > 0 ? config.context_window_tokens : 128000;
+  const std::size_t token_budget = context_window > request.reserve_tokens
+                                       ? context_window - request.reserve_tokens
+                                       : 1024;
+
+  CompactionPlan plan;
+  plan.compacted_record_count = rendered.size();
+  plan.custom_instructions = request.custom_instructions;
+  plan.max_summary_tokens =
+      std::max<std::size_t>(256, config.max_summary_bytes / 4);
+  plan.transcript_digest =
+      AssembleBoundedDigest(rendered, config, token_budget);
+
+  std::string fallback =
+      "Abandoned branch summary after " +
+      std::to_string(plan.compacted_record_count) +
+      (plan.compacted_record_count == 1 ? " record." : " records.");
+  if (!plan.transcript_digest.empty()) {
+    fallback += "\n";
+    fallback += plan.transcript_digest;
+  }
+  plan.fallback_summary = TruncateUtf8(fallback, config.max_summary_bytes);
+  return plan;
+}
+
+pike::ai::InferenceRequest BuildSummaryInferenceRequest(
+    std::string_view model, std::string_view system_prompt,
+    std::string user_prompt, std::size_t max_summary_tokens) {
   pike::ai::InferenceRequest request;
   request.model.assign(model.data(), model.size());
-  request.system = std::string{kSummarizationSystemPrompt};
+  request.system.assign(system_prompt.data(), system_prompt.size());
+  request.cache.retention = pike::ai::CacheRetention::kNone;
+  request.messages.push_back(pike::ai::ModelMessage{
+      .role = pike::ai::MessageRole::kUser,
+      .content = std::move(user_prompt),
+  });
+  // Bound the generation so one summary cannot consume the whole context
+  // window it is trying to free.
+  const std::size_t summary_tokens =
+      std::max<std::size_t>(256, max_summary_tokens);
+  request.sampling.max_tokens = static_cast<std::int32_t>(std::min<std::size_t>(
+      summary_tokens,
+      static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())));
+  return request;
+}
 
+pike::ai::InferenceRequest BuildCompactionRequest(const CompactionPlan& plan,
+                                                  std::string_view model) {
   std::string prompt;
   if (!plan.transcript_digest.empty()) {
     prompt += "<conversation>\n";
-    prompt += plan.transcript_digest;
+    prompt += EscapeBoundaryTags(plan.transcript_digest);
     prompt += "\n</conversation>\n\n";
   }
   if (!plan.previous_summary.empty()) {
     prompt += "<previous-summary>\n";
-    prompt += plan.previous_summary;
+    prompt += EscapeBoundaryTags(plan.previous_summary);
     prompt += "\n</previous-summary>\n\n";
   }
   prompt += plan.previous_summary.empty() ? kInitialSummarizationPrompt
@@ -475,23 +703,113 @@ pike::ai::InferenceRequest BuildSummarizationRequest(const CompactionPlan& plan,
     prompt += "\nAdditional focus for this summary: ";
     prompt += plan.custom_instructions;
   }
+  return BuildSummaryInferenceRequest(model, kSummarizationSystemPrompt,
+                                      std::move(prompt),
+                                      plan.max_summary_tokens);
+}
 
-  request.messages.push_back(pike::ai::ModelMessage{
-      .role = pike::ai::MessageRole::kUser,
-      .content = std::move(prompt),
-  });
-  // Bound the generation so one summary cannot consume the whole context
-  // window it is trying to free.
-  const std::size_t summary_tokens =
-      std::max<std::size_t>(256, plan.max_summary_tokens);
-  request.sampling.max_tokens = static_cast<std::int32_t>(std::min<std::size_t>(
-      summary_tokens,
-      static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())));
-  return request;
+pike::ai::InferenceRequest BuildBranchSummaryInferenceRequest(
+    const CompactionPlan& plan, std::string_view model) {
+  std::string prompt;
+  if (!plan.transcript_digest.empty()) {
+    prompt += "<conversation>\n";
+    prompt += EscapeBoundaryTags(plan.transcript_digest);
+    prompt += "\n</conversation>\n\n";
+  }
+  prompt += kBranchSummaryPrompt;
+  if (!plan.custom_instructions.empty()) {
+    prompt += "\n\nAdditional focus: ";
+    prompt += plan.custom_instructions;
+  }
+  return BuildSummaryInferenceRequest(model, kBranchSummarySystemPrompt,
+                                      std::move(prompt),
+                                      plan.max_summary_tokens);
+}
+
+struct StreamedSummary {
+  std::string text{};
+  std::optional<pike::ai::TokenUsage> usage{};
+};
+
+// Single coroutine choke point for all summary LLM calls (context compaction
+// and branch summarization). Captures text + TokenUsage, rejects tool-call
+// preambles, and propagates CancelToken cleanly through
+// ProviderAdapter::Stream.
+pike::Task<Result<StreamedSummary>> StreamSummary(
+    pike::ai::ProviderAdapter& adapter, pike::ai::InferenceRequest request,
+    pike::CancelToken token) {
+  if (token.IsCancelled()) {
+    co_return Fail(ErrorCode::kCancelled, "summarization cancelled");
+  }
+  StreamedSummary out{};
+  bool saw_tool_call = false;
+  const pike::Status status = co_await adapter.Stream(
+      std::move(request),
+      [&out, &saw_tool_call](const pike::ai::StreamEvent& event) {
+        std::visit(
+            [&out, &saw_tool_call](const auto& item) {
+              using T = std::decay_t<decltype(item)>;
+              if constexpr (std::is_same_v<T, pike::ai::TextDelta>) {
+                out.text += item.text;
+              } else if constexpr (std::is_same_v<T, pike::ai::TokenUsage>) {
+                out.usage = item;
+              } else if constexpr (std::is_same_v<T, pike::ai::ToolCallDelta> ||
+                                   std::is_same_v<T, pike::ai::ToolCall>) {
+                saw_tool_call = true;
+              } else if constexpr (std::is_same_v<T,
+                                                  pike::ai::StreamFinished>) {
+                if (item.reason == pike::ai::FinishReason::kToolCalls) {
+                  saw_tool_call = true;
+                }
+              } else if constexpr (std::is_same_v<T, pike::ai::TextSignature> ||
+                                   std::is_same_v<T,
+                                                  pike::ai::ReasoningDelta> ||
+                                   std::is_same_v<
+                                       T, pike::ai::ThinkingSignature>) {
+                // Ignored for summary text capture.
+              } else {
+                static_assert(false, "unhandled stream event");
+              }
+            },
+            event);
+      },
+      token);
+  if (token.IsCancelled()) {
+    co_return Fail(ErrorCode::kCancelled, "summarization cancelled");
+  }
+  if (!status.has_value()) {
+    co_return std::unexpected(status.error());
+  }
+  // Never persist tool-call preambles (e.g. "Let me check that file...") as a
+  // checkpoint summary; clearing falls back deterministically to the digest.
+  if (saw_tool_call) {
+    out.text.clear();
+  }
+  co_return out;
+}
+
+pike::Task<Result<StreamedSummary>> SummarizePlanOrStream(
+    const CompactionPlan& plan, const CompactionSummarizer& summarizer,
+    pike::ai::ProviderAdapter& adapter, pike::ai::InferenceRequest request,
+    pike::CancelToken token) {
+  if (token.IsCancelled()) {
+    co_return Fail(ErrorCode::kCancelled, "summarization cancelled");
+  }
+  if (summarizer) {
+    auto summary = summarizer(plan);
+    if (!summary.has_value()) {
+      co_return std::unexpected(std::move(summary.error()));
+    }
+    co_return StreamedSummary{.text = std::move(*summary),
+                              .usage = std::nullopt};
+  }
+  co_return co_await StreamSummary(adapter, std::move(request),
+                                   std::move(token));
 }
 
 Result<std::optional<CompactionBoundaryRecord>> FinalizeCompactionBoundary(
-    CompactionPlan plan, std::string summary, std::size_t max_summary_bytes) {
+    CompactionPlan plan, std::string summary,
+    std::optional<pike::ai::TokenUsage> usage, std::size_t max_summary_bytes) {
   if (summary.empty()) {
     summary = plan.fallback_summary;
   }
@@ -506,6 +824,82 @@ Result<std::optional<CompactionBoundaryRecord>> FinalizeCompactionBoundary(
       .first_kept_record_id = std::move(plan.first_kept_record_id),
       .kept_record_count = plan.kept_record_count,
       .tokens_before = plan.tokens_before,
+      .usage = std::move(usage),
+  }};
+}
+
+std::string FinalizeBranchSummaryText(std::string_view raw_summary,
+                                      std::string_view fallback_summary,
+                                      std::size_t max_summary_bytes) {
+  std::string combined;
+  if (!raw_summary.empty()) {
+    combined = std::string{kBranchSummaryPreamble};
+    combined += raw_summary;
+  } else {
+    combined = std::string{fallback_summary};
+  }
+  return TruncateUtf8(combined, max_summary_bytes);
+}
+
+pike::Task<Result<std::optional<CompactionBoundaryRecord>>> CompactTask(
+    CompactionConfig config, const ConversationHistory& history,
+    pike::ai::ProviderAdapter& adapter, CompactionRequest request,
+    pike::CancelToken token) {
+  if (token.IsCancelled()) {
+    co_return Fail(ErrorCode::kCancelled, "compaction cancelled");
+  }
+  const std::vector<detail::LineageEntry> entries =
+      detail::CollectLineageEntries(history);
+  auto plan = BuildCompactionPlan(config, entries, request.force,
+                                  request.custom_instructions);
+  if (!plan.has_value()) {
+    co_return std::unexpected(std::move(plan.error()));
+  }
+  if (!plan->has_value()) {
+    co_return std::optional<CompactionBoundaryRecord>{std::nullopt};
+  }
+  CompactionPlan plan_value = std::move(**plan);
+  pike::ai::InferenceRequest summary_req =
+      request.summarizer ? pike::ai::InferenceRequest{}
+                         : BuildCompactionRequest(plan_value, request.model);
+  auto streamed =
+      co_await SummarizePlanOrStream(plan_value, request.summarizer, adapter,
+                                     std::move(summary_req), std::move(token));
+  if (!streamed.has_value()) {
+    co_return std::unexpected(std::move(streamed.error()));
+  }
+  co_return FinalizeCompactionBoundary(
+      std::move(plan_value), std::move(streamed->text),
+      std::move(streamed->usage), config.max_summary_bytes);
+}
+
+pike::Task<Result<std::optional<BranchSummaryResult>>> SummarizeBranchTask(
+    CompactionConfig config, const ConversationHistory& history,
+    pike::ai::ProviderAdapter& adapter, BranchSummaryRequest request,
+    pike::CancelToken token) {
+  if (token.IsCancelled()) {
+    co_return Fail(ErrorCode::kCancelled, "branch summarization cancelled");
+  }
+  std::optional<CompactionPlan> maybe_plan =
+      BuildBranchSummaryPlan(config, history, request);
+  if (!maybe_plan.has_value()) {
+    co_return std::optional<BranchSummaryResult>{std::nullopt};
+  }
+  CompactionPlan plan = std::move(*maybe_plan);
+  pike::ai::InferenceRequest summary_req =
+      request.summarizer
+          ? pike::ai::InferenceRequest{}
+          : BuildBranchSummaryInferenceRequest(plan, request.model);
+  auto streamed =
+      co_await SummarizePlanOrStream(plan, request.summarizer, adapter,
+                                     std::move(summary_req), std::move(token));
+  if (!streamed.has_value()) {
+    co_return std::unexpected(std::move(streamed.error()));
+  }
+  co_return std::optional<BranchSummaryResult>{BranchSummaryResult{
+      .summary = FinalizeBranchSummaryText(
+          streamed->text, plan.fallback_summary, config.max_summary_bytes),
+      .usage = std::move(streamed->usage),
   }};
 }
 
@@ -524,103 +918,22 @@ ContextCompaction::ContextCompaction(CompactionConfig config)
   }
 }
 
-pike::AsyncOp ContextCompaction::StartCompact(
-    const ConversationHistory& history, pike::ai::ProviderAdapter& adapter,
-    CompactionCallback on_complete, const CompactionRequest& request) const {
-  const std::vector<detail::LineageEntry> entries =
-      detail::CollectLineageEntries(history);
-  auto plan =
-      BuildPlan(config_, entries, request.force, request.custom_instructions);
-  if (!plan.has_value()) {
-    if (on_complete) {
-      on_complete(std::unexpected(std::move(plan.error())));
-    }
-    return {};
-  }
-  auto& maybe_plan = *plan;
-  if (!maybe_plan.has_value()) {
-    if (on_complete) {
-      on_complete(std::optional<CompactionBoundaryRecord>{std::nullopt});
-    }
-    return {};
-  }
-  CompactionPlan plan_value = std::move(*maybe_plan);
+pike::Task<Result<std::optional<CompactionBoundaryRecord>>>
+ContextCompaction::Compact(const ConversationHistory& history,
+                           pike::ai::ProviderAdapter& adapter,
+                           CompactionRequest request,
+                           pike::CancelToken token) const {
+  return CompactTask(config_, history, adapter, std::move(request),
+                     std::move(token));
+}
 
-  if (request.summarizer) {
-    auto summary = request.summarizer(plan_value);
-    if (!summary.has_value()) {
-      if (on_complete) {
-        on_complete(std::unexpected(std::move(summary.error())));
-      }
-      return {};
-    }
-    if (on_complete) {
-      on_complete(FinalizeCompactionBoundary(std::move(plan_value),
-                                             std::move(*summary),
-                                             config_.max_summary_bytes));
-    }
-    return {};
-  }
-
-  struct CompactState {
-    CompactionPlan plan;
-    std::size_t max_summary_bytes{8192};
-    std::string summary{};
-    CompactionCallback on_complete{};
-    bool done{false};
-  };
-
-  auto state = std::make_shared<CompactState>(CompactState{
-      .plan = std::move(plan_value),
-      .max_summary_bytes = config_.max_summary_bytes,
-      .on_complete = std::move(on_complete),
-  });
-
-  const pike::ai::InferenceRequest summary_req =
-      BuildSummarizationRequest(state->plan, request.model);
-  auto started = adapter.StartStream(
-      summary_req,
-      [state](const pike::ai::StreamEvent& event) {
-        if (const auto* delta = std::get_if<pike::ai::TextDelta>(&event)) {
-          state->summary += delta->text;
-        }
-      },
-      [state](pike::Result<void> status) {
-        if (state->done) {
-          return;
-        }
-        state->done = true;
-        CompactionCallback cb = std::move(state->on_complete);
-        if (!cb) {
-          return;
-        }
-        if (!status.has_value()) {
-          cb(std::unexpected(std::move(status.error())));
-          return;
-        }
-        cb(FinalizeCompactionBoundary(std::move(state->plan),
-                                      std::move(state->summary),
-                                      state->max_summary_bytes));
-      });
-  if (!started.has_value()) {
-    state->done = true;
-    CompactionCallback cb = std::move(state->on_complete);
-    if (cb) {
-      cb(std::unexpected(std::move(started.error())));
-    }
-    return {};
-  }
-
-  const pike::OpId op = *started;
-  return pike::AsyncOp{
-      .op = op,
-      .cancel =
-          [&adapter, op, state]() {
-            if (!state->done) {
-              (void)adapter.Cancel(op);
-            }
-          },
-  };
+pike::Task<Result<std::optional<BranchSummaryResult>>>
+ContextCompaction::SummarizeBranch(const ConversationHistory& history,
+                                   pike::ai::ProviderAdapter& adapter,
+                                   BranchSummaryRequest request,
+                                   pike::CancelToken token) const {
+  return SummarizeBranchTask(config_, history, adapter, std::move(request),
+                             std::move(token));
 }
 
 std::size_t ContextCompaction::EstimateRequestTokens(

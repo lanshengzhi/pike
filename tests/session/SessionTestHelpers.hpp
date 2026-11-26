@@ -21,28 +21,25 @@ CompactSync(pike::EventLoop& loop,
             const pike::session::ContextCompaction& compaction,
             const pike::session::ConversationHistory& history,
             pike::ai::ProviderAdapter& adapter,
-            const pike::session::CompactionRequest& request = {},
+            pike::session::CompactionRequest request = {},
             std::chrono::milliseconds timeout = std::chrono::seconds{30}) {
   const pike::OpId done_op = loop.CreateOp();
   std::optional<
       pike::Result<std::optional<pike::session::CompactionBoundaryRecord>>>
       result{};
-  auto op = compaction.StartCompact(
-      history, adapter,
+  auto op = pike::StartTask(
+      loop, compaction.Compact(history, adapter, std::move(request)),
       [&loop, done_op, &result](
           pike::Result<std::optional<pike::session::CompactionBoundaryRecord>>
               res) {
         result = std::move(res);
         loop.Complete(done_op);
-      },
-      request);
+      });
   if (!result.has_value()) {
     const pike::Status pumped =
         loop.RunUntil(done_op, pike::EventLoop::Now() + timeout);
     if (!pumped.has_value()) {
-      if (op.cancel) {
-        op.cancel();
-      }
+      op.Cancel();
       return std::unexpected(pumped.error());
     }
   }

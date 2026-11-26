@@ -29,6 +29,12 @@ inline constexpr std::size_t kLiveOnlySubscription =
 class ReadModelBroker {
  public:
   ReadModelBroker(ReadModelBase initial_state, std::size_t default_capacity);
+  ~ReadModelBroker();
+
+  ReadModelBroker(const ReadModelBroker&) = delete;
+  ReadModelBroker& operator=(const ReadModelBroker&) = delete;
+  ReadModelBroker(ReadModelBroker&&) = delete;
+  ReadModelBroker& operator=(ReadModelBroker&&) = delete;
 
   [[nodiscard]] const ReadModelBase& State() const noexcept { return state_; }
 
@@ -69,6 +75,7 @@ class ReadModelBroker {
   bool notifying_{false};
   std::vector<std::unique_ptr<Subscriber>> subscribers_{};
   std::uint64_t next_subscription_id_{1};
+  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
 };
 
 }  // namespace pike::session

@@ -73,6 +73,51 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
     bool record_local_policy_decision{true};
     std::move_only_function<void(pike::Result<ApprovalDecision>)> complete{};
   };
+  struct CancellableTask {
+    bool active{false};
+    std::uint64_t generation{0};
+    pike::CancelSource cancel{};
+    pike::AsyncOp op{};
+
+    [[nodiscard]] std::uint64_t Begin() {
+      Cancel();
+      ++generation;
+      active = true;
+      cancel = pike::CancelSource{};
+      op = {};
+      return generation;
+    }
+
+    void AttachOp(std::uint64_t gen, pike::AsyncOp pending) noexcept {
+      if (active && generation == gen) {
+        op = std::move(pending);
+      }
+    }
+
+    void Clear(std::uint64_t gen) noexcept {
+      if (generation == gen) {
+        active = false;
+        op = {};
+      }
+    }
+
+    void Cancel() {
+      if (!active) {
+        return;
+      }
+      // Detach all member state onto the stack BEFORE signalling cancellation:
+      // synchronous cancellation callbacks (e.g. ReadModel observers) may
+      // destroy SessionCoordinator or start a new task re-entrantly.
+      active = false;
+      ++generation;
+      auto local_cancel = std::move(cancel);
+      auto local_op = std::move(op);
+      cancel = pike::CancelSource{};
+      op = {};
+      local_cancel.Cancel();
+      local_op.Cancel();
+    }
+  };
   struct PromptRun;
 
   Impl(pike::EventLoop& loop_ref, pike::ai::ProviderAdapter& adapter_ref,
@@ -239,8 +284,8 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   std::optional<pike::Error> last_run_error{};
   std::optional<pike::OpId> active_user_bash_op{};
   std::move_only_function<void()> active_user_bash_cancel{};
-  std::move_only_function<void()> active_compact_cancel{};
-  std::move_only_function<void()> active_branch_summary_cancel{};
+  CancellableTask active_compact{};
+  CancellableTask active_branch_summary{};
   bool active_reload_in_flight{false};
   pike::CancelSource active_reload_cancel_src{};
   pike::AsyncOp active_reload_task_op{};

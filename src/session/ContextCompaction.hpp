@@ -1,14 +1,15 @@
 #pragma once
 
+#include "pike/ai/StreamEvent.hpp"
 #include "pike/session/CompactionConfig.hpp"
 #include "pike/session/ConversationRecord.hpp"
-#include "pike/support/EventLoop.hpp"
+#include "pike/support/CancelToken.hpp"
 #include "pike/support/Result.hpp"
+#include "pike/support/Task.hpp"
 
 #include <cstddef>
-#include <functional>
 #include <optional>
-#include <string_view>
+#include <string>
 
 namespace pike::ai {
 
@@ -23,9 +24,9 @@ class ConversationHistory;
 
 // Per-invocation parameters for one context compaction pass.
 struct CompactionRequest {
-  std::string_view model{};
+  std::string model{};
   // Manual `/compact [instructions]` focus; empty for automatic compaction.
-  std::string_view custom_instructions{};
+  std::string custom_instructions{};
   // Overflow recovery forces progress even when the active window fits the
   // keep-recent budget.
   bool force{false};
@@ -33,29 +34,52 @@ struct CompactionRequest {
   CompactionSummarizer summarizer{};
 };
 
-// Deep context compaction module (GLOSSARY.md "Context Compaction").
-// Owns proactive threshold evaluation, request token estimation, and the full
-// compaction pipeline: active-window resolution, cut-point selection, bounded
-// digest building, provider/custom summarization, deterministic fallback,
-// UTF-8-safe truncation, and CompactionBoundaryRecord construction.
+// Per-invocation parameters for summarizing an abandoned branch during
+// `SwitchBranch`.
+struct BranchSummaryRequest {
+  std::string model{};
+  std::string old_leaf_id{};
+  std::string target_id{};
+  std::string custom_instructions{};
+  std::size_t reserve_tokens{16384};
+  // Optional summarizer override; empty summarizes through the ProviderAdapter.
+  CompactionSummarizer summarizer{};
+};
+
+struct BranchSummaryResult {
+  std::string summary{};
+  std::optional<pike::ai::TokenUsage> usage{};
+};
+
+// Deep context compaction and branch summarization module (GLOSSARY.md
+// "Context Compaction"). Owns proactive threshold evaluation, request token
+// estimation, active-window resolution, cut-point selection, bounded digest
+// building, coroutine-native provider/custom summarization, deterministic
+// fallback, UTF-8-safe truncation, and boundary/branch summary construction.
 class ContextCompaction {
  public:
-  using CompactionCallback = std::move_only_function<void(
-      Result<std::optional<CompactionBoundaryRecord>>)>;
-
   ContextCompaction() = default;
   explicit ContextCompaction(CompactionConfig config);
 
   // Plans and summarizes one compaction boundary against the active branch of
-  // `history` asynchronously on the EventLoop without pumping RunUntil
-  // (ADR-0001). Delivers std::nullopt when the active window already fits the
-  // keep-recent budget (or has no new visible content since the latest
-  // boundary), kInvalidArgument on an empty active lineage, and propagates
-  // structured adapter or summarizer errors unchanged.
-  [[nodiscard]] pike::AsyncOp StartCompact(
-      const ConversationHistory& history, pike::ai::ProviderAdapter& adapter,
-      CompactionCallback on_complete,
-      const CompactionRequest& request = {}) const;
+  // `history` asynchronously via `co_await adapter.Stream(...)` (ADR-0001).
+  // Returns std::nullopt when the active window already fits the keep-recent
+  // budget (or has no new visible content since the latest boundary),
+  // kInvalidArgument on an empty active lineage, and propagates structured
+  // adapter, cancellation, or summarizer errors unchanged.
+  [[nodiscard]] pike::Task<Result<std::optional<CompactionBoundaryRecord>>>
+  Compact(const ConversationHistory& history,
+          pike::ai::ProviderAdapter& adapter, CompactionRequest request = {},
+          pike::CancelToken token = {}) const;
+
+  // Summarizes records on the abandoned branch between `request.old_leaf_id`
+  // and its lowest common ancestor with `request.target_id`. Returns
+  // std::nullopt when there are no visible abandoned records to summarize.
+  [[nodiscard]] pike::Task<Result<std::optional<BranchSummaryResult>>>
+  SummarizeBranch(const ConversationHistory& history,
+                  pike::ai::ProviderAdapter& adapter,
+                  BranchSummaryRequest request = {},
+                  pike::CancelToken token = {}) const;
 
   // Conservative request token estimate: system prompt, tool schemas, message
   // text/thinking/tool calls, and tool results.

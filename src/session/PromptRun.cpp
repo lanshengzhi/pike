@@ -1078,6 +1078,7 @@ struct SessionCoordinator::Impl::PromptRun
         CompactionRunSpec{
             .reason = std::move(reason),
             .model = host.Config().model,
+            .system_prompt = host.Config().system_prompt,
             .custom_instructions = {},
             .force = force,
             .will_retry_on_success = will_retry,
