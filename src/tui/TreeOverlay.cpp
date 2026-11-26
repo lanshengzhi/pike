@@ -4,7 +4,6 @@
 #include "PromptEditor.hpp"
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -353,7 +352,7 @@ void PopulateNodeFromRecord(
               BoundedUtf8Prefix(rec.task_summary, kMaxPreviewChars));
           node.timestamp_ms = rec.timestamp_ms;
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+          static_assert(false, "unhandled conversation record");
         }
       },
       record.record);

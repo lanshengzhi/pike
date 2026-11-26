@@ -3,7 +3,6 @@
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/frontend/ReadModelWireCodec.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <sys/epoll.h>
 #include <sys/socket.h>
@@ -361,7 +360,7 @@ struct UnixSocketSessionChannel::Impl {
           } else if constexpr (std::is_same_v<T, DaemonServerModelsRefreshed>) {
             HandleModelsRefreshedFrame(frame);
           } else {
-            static_assert(kAlwaysFalse<T>, "unhandled server frame");
+            static_assert(false, "unhandled server frame");
           }
         },
         *parsed);

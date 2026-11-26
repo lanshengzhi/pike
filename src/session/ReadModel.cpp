@@ -1,7 +1,6 @@
 #include "pike/session/ReadModel.hpp"
 #include "GeneratedId.hpp"
 #include "SqliteSessionStore.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -368,7 +367,7 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
           next.recovery.phase = RecoveryPhase::kIdle;
           next.recovery.retry_remaining_ms = 0;
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled read model patch");
+          static_assert(false, "unhandled read model patch");
         }
       },
       patch.payload);
@@ -513,7 +512,7 @@ void AccumulateRecordStats(
                              std::is_same_v<T, SubagentExecutionRecord>) {
           // Non-message bookkeeping.
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+          static_assert(false, "unhandled conversation record");
         }
       },
       record);

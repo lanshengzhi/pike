@@ -32,7 +32,7 @@ PIKE_PROVIDER=mock ./build/dev/pike exec --json "hello"
 ./build/dev/pike --connect
 ```
 
-Other presets in [CMakePresets.json](CMakePresets.json): `release`, `clang`, `sanitize`. To install the built binary:
+Other presets in [CMakePresets.json](CMakePresets.json): `gcc`, `release`, `sanitize`. To install the built binary:
 
 ```bash
 cmake --preset release
@@ -82,7 +82,7 @@ Source code, `CMakeLists.txt`, and `scripts/check_*.py` are the single source of
 ## Limitations and Non-Goals
 
 - **Linux only.** Windows and macOS are out of scope; the core targets `epoll` and Linux/POSIX primitives directly.
-- **No in-process scripting runtime.** Extensibility uses MCP, Skills, Prompt Templates, Themes, and machine JSON/RPC protocols ([ADR-0001](docs/adr/0001-single-threaded-epoll-coroutines-and-offload-pool.md)).
+- **No in-process scripting runtime.** Extensibility uses MCP, Skills, Prompt Templates, Themes, and machine JSON/RPC protocols ([ADR-0007](docs/adr/0007-native-runtime-boundaries-and-multi-session-hosting.md)).
 
 ## License
 

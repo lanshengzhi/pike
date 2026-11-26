@@ -111,33 +111,33 @@ target_link_libraries(pike_session
 
 # ---- Frontends & Entry Point ----
 
-file(GLOB PIKE_FRONTEND_RUNTIME_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/*.cpp")
-add_library(pike_frontend_runtime STATIC ${PIKE_FRONTEND_RUNTIME_SOURCES})
-target_include_directories(pike_frontend_runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend)
-target_link_libraries(pike_frontend_runtime
+file(GLOB PIKE_FRONTEND_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/*.cpp")
+add_library(pike_frontend STATIC ${PIKE_FRONTEND_SOURCES})
+target_include_directories(pike_frontend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend)
+target_link_libraries(pike_frontend
   PUBLIC pike_session pike_support pike_compile_options
   PRIVATE glaze::glaze
 )
 
-file(GLOB PIKE_FRONTEND_CLI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/cli/*.cpp")
-add_library(pike_frontend_cli STATIC ${PIKE_FRONTEND_CLI_SOURCES})
-target_include_directories(pike_frontend_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/cli)
-target_link_libraries(pike_frontend_cli
-  PUBLIC pike_frontend_runtime pike_session pike_support pike_compile_options
+file(GLOB PIKE_CLI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/cli/*.cpp")
+add_library(pike_cli STATIC ${PIKE_CLI_SOURCES})
+target_include_directories(pike_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/cli)
+target_link_libraries(pike_cli
+  PUBLIC pike_frontend pike_session pike_support pike_compile_options
   PRIVATE glaze::glaze
 )
 
-file(GLOB PIKE_FRONTEND_TUI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tui/*.cpp")
-add_library(pike_frontend_tui STATIC ${PIKE_FRONTEND_TUI_SOURCES})
-target_include_directories(pike_frontend_tui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tui)
-target_link_libraries(pike_frontend_tui
-  PUBLIC pike_frontend_runtime pike_session pike_support pike_compile_options
+file(GLOB PIKE_TUI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tui/*.cpp")
+add_library(pike_tui STATIC ${PIKE_TUI_SOURCES})
+target_include_directories(pike_tui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/tui)
+target_link_libraries(pike_tui
+  PUBLIC pike_frontend pike_session pike_support pike_compile_options
   PRIVATE glaze::glaze md4c utf8proc
 )
 
 add_executable(pike src/app/main.cpp)
 target_link_libraries(pike
-  PRIVATE pike_frontend_cli pike_frontend_tui pike_support pike_compile_options
+  PRIVATE pike_cli pike_tui pike_support pike_compile_options
 )
 
 include(GNUInstallDirs)
@@ -165,16 +165,17 @@ target_include_directories(pike_tests
     ${CMAKE_CURRENT_SOURCE_DIR}/src/session
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tools
     ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/cli
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/frontend/tui
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cli
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/tui
 )
 target_link_libraries(pike_tests
   PRIVATE
     pike_support
     pike_config
     pike_code_intel
-    pike_frontend_cli
-    pike_frontend_tui
+    pike_frontend
+    pike_cli
+    pike_tui
     pike_ai
     pike_tools
     pike_session

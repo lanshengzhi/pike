@@ -98,7 +98,7 @@ function(pike_verify_architecture_boundaries)
       endif()
 
       # Rule 1: Headless Core must never depend on any frontend or TUI target.
-      if(dep MATCHES "tui" OR dep MATCHES "^pike_frontend_" OR dep MATCHES "^(md4c|utf8proc)$")
+      if(dep MATCHES "tui" OR dep MATCHES "^pike_(frontend|cli)$" OR dep MATCHES "^(md4c|utf8proc)$")
         list(APPEND violations
           "Headless Core target '${core_target}' transitively depends on forbidden frontend/TUI target '${dep}'"
         )
@@ -116,7 +116,7 @@ function(pike_verify_architecture_boundaries)
   endforeach()
 
   # Rule 3: Frontend sublayer isolation + graph recording.
-  foreach(fe_target IN ITEMS pike_frontend_runtime pike_frontend_cli pike_frontend_tui pike pike_tests)
+  foreach(fe_target IN ITEMS pike_frontend pike_cli pike_tui pike pike_tests)
     if(TARGET "${fe_target}")
       set(fe_visited "")
       set(fe_edges "")
@@ -128,15 +128,15 @@ function(pike_verify_architecture_boundaries)
         if("${dep}" STREQUAL "${fe_target}")
           continue()
         endif()
-        if("${fe_target}" STREQUAL "pike_frontend_runtime" AND dep MATCHES "^(pike_frontend_cli|pike_frontend_tui|md4c|utf8proc)$")
+        if("${fe_target}" STREQUAL "pike_frontend" AND dep MATCHES "^(pike_cli|pike_tui|md4c|utf8proc)$")
           list(APPEND violations
             "Layering violation: '${fe_target}' must not depend on '${dep}'"
           )
-        elseif("${fe_target}" STREQUAL "pike_frontend_cli" AND dep MATCHES "^(pike_frontend_tui|md4c|utf8proc)$")
+        elseif("${fe_target}" STREQUAL "pike_cli" AND dep MATCHES "^(pike_tui|md4c|utf8proc)$")
           list(APPEND violations
             "Layering violation: '${fe_target}' must not depend on '${dep}'"
           )
-        elseif("${fe_target}" STREQUAL "pike_frontend_tui" AND dep STREQUAL "pike_frontend_cli")
+        elseif("${fe_target}" STREQUAL "pike_tui" AND dep STREQUAL "pike_cli")
           list(APPEND violations
             "Layering violation: '${fe_target}' must not depend on '${dep}'"
           )

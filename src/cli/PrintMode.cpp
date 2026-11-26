@@ -7,7 +7,6 @@
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/Result.hpp"
@@ -275,7 +274,7 @@ void ApplyPrintPatch(const pike::session::ReadModelPatch& patch,
             std::is_same_v<T, pike::session::SessionClosed>) {
           // Projected directly in NDJSON stream when json_mode is active.
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled read model patch");
+          static_assert(false, "unhandled read model patch");
         }
       },
       patch.payload);

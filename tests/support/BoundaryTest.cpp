@@ -34,7 +34,7 @@ Graph ParseGraph(std::string_view content) {
 
 bool IsForbiddenTargetForHeadlessCore(std::string_view name) {
   return name.find("tui") != std::string_view::npos ||
-         name.starts_with("pike_frontend_") || name == "md4c" ||
+         name == "pike_frontend" || name == "pike_cli" || name == "md4c" ||
          name == "utf8proc";
 }
 
@@ -131,7 +131,9 @@ TEST_CASE(
 
     const Graph g = ParseGraph(*content);
     CHECK(g.contains("pike_support"));
-    CHECK(g.contains("pike_frontend_cli"));
+    CHECK(g.contains("pike_frontend"));
+    CHECK(g.contains("pike_cli"));
+    CHECK(g.contains("pike_tui"));
 
     const auto status = CheckHeadlessCoreBoundaries(g);
     const std::string status_msg =
@@ -147,8 +149,11 @@ TEST_CASE(
         "pike_tools -> md4c\n");
     CHECK(!CheckHeadlessCoreBoundaries(bad_tui_dep).has_value());
 
-    const Graph bad_tui = ParseGraph("pike_session -> pike_frontend_tui\n");
+    const Graph bad_tui = ParseGraph("pike_session -> pike_tui\n");
     CHECK(!CheckHeadlessCoreBoundaries(bad_tui).has_value());
+
+    const Graph bad_fe = ParseGraph("pike_session -> pike_frontend\n");
+    CHECK(!CheckHeadlessCoreBoundaries(bad_fe).has_value());
 
     const Graph bad_layer = ParseGraph("pike_ai -> pike_session\n");
     CHECK(!CheckHeadlessCoreBoundaries(bad_layer).has_value());

@@ -1,7 +1,6 @@
 #include "pike/ai/AnthropicAdapter.hpp"
 
 #include "AdapterCommon.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -112,7 +111,7 @@ glz::generic BuildContentBlockObject(const ContentBlock& block) {
           obj["source"].data = std::move(source);
           return obj;
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled content block");
+          static_assert(false, "unhandled content block");
         }
       },
       block);
@@ -191,7 +190,7 @@ glz::generic::array_t BuildAssistantBlocksArray(const ModelMessage& msg) {
               obj["input"] = std::move(input_obj);
               arr.push_back(std::move(obj));
             } else {
-              static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+              static_assert(false, "unhandled assistant block");
             }
           },
           block);

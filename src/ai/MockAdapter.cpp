@@ -2,7 +2,6 @@
 
 #include "pike/ai/OpenAiStreamDecoder.hpp"
 #include "pike/ai/SseParser.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -177,7 +176,7 @@ CaptureMessage BuildCaptureMessage(const ModelMessage& message) {
                 .data = item.data,
             });
           } else {
-            static_assert(kAlwaysFalse<T>, "unhandled content block");
+            static_assert(false, "unhandled content block");
           }
         },
         block);
@@ -208,7 +207,7 @@ CaptureMessage BuildCaptureMessage(const ModelMessage& message) {
                 .input_json = item.input_json,
             });
           } else {
-            static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+            static_assert(false, "unhandled assistant block");
           }
         },
         block);

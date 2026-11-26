@@ -11,7 +11,6 @@
 #include "pike/session/RunOutcome.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/Version.hpp"
 
 #include <glaze/glaze.hpp>
@@ -527,7 +526,7 @@ struct AcpServer::Impl {
                                                 .mimeType = item.mime_type}})
                     .value_or("{}"));
           } else {
-            static_assert(kAlwaysFalse<T>, "unhandled user content block");
+            static_assert(false, "unhandled user content block");
           }
         },
         blk);
@@ -578,7 +577,7 @@ struct AcpServer::Impl {
                                                    .status = std::move(status)})
                     .value_or("{}"));
           } else {
-            static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+            static_assert(false, "unhandled assistant block");
           }
         },
         blk);
@@ -732,7 +731,7 @@ struct AcpServer::Impl {
                                  std::is_same_v<T, CheckpointRecord>) {
               // Non-replay bookkeeping records.
             } else {
-              static_assert(kAlwaysFalse<T>, "unhandled record replay");
+              static_assert(false, "unhandled record replay");
             }
           },
           entry->record);
@@ -1036,7 +1035,7 @@ struct AcpServer::Impl {
                                std::is_same_v<T, WorkspaceRestored>) {
             (void)p;
           } else {
-            static_assert(kAlwaysFalse<T>, "unhandled ACP patch");
+            static_assert(false, "unhandled ACP patch");
           }
         },
         patch.payload);

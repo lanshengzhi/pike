@@ -188,7 +188,7 @@ def main():
     parser.add_argument(
         '-p',
         '--build-dir',
-        help='Build directory containing compile_commands.json (default: build/dev or build/clang).',
+        help='Build directory containing compile_commands.json (default: build/dev).',
     )
     parser.add_argument(
         '--cxx',

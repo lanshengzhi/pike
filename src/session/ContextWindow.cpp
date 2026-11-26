@@ -1,7 +1,6 @@
 #include "ContextWindow.hpp"
 
 #include "ConversationHistory.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <type_traits>
 #include <variant>
@@ -50,7 +49,7 @@ bool IsVisibleContent(const ConversationRecord& record) noexcept {
                              std::is_same_v<T, CheckpointRecord>) {
           return false;
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+          static_assert(false, "unhandled conversation record");
         }
       },
       record);

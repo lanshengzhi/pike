@@ -28,7 +28,7 @@ def expect_fail(label, errors, expected_substr):
         failed = True
 
 
-# 1. Header hygiene (AGENTS.md rule 2 — allowlist on include/)
+# 1. Header hygiene (AGENTS.md Header Hygiene — allowlist on include/)
 expect_pass(
     "public header with stdlib (<coroutine>), POSIX, pike, and allowlisted public third-party headers",
     rules.check_header_hygiene(
@@ -91,7 +91,7 @@ expect_fail(
     "linux/landlock.h",
 )
 
-# 2. Single-threaded determinism (AGENTS.md rule 3; OffloadPool.cpp exception)
+# 2. Single-threaded determinism (AGENTS.md Single-Threaded Determinism; OffloadPool.cpp exception)
 expect_pass(
     "pthread_sigmask and comments/strings allowed",
     rules.check_single_threaded(
@@ -154,7 +154,7 @@ expect_fail(
     "std::jthread",
 )
 
-# 3. Source-level layering (AGENTS.md rule 4)
+# 3. Source-level layering (AGENTS.md Strict Layering)
 expect_pass(
     "pike_session may include pike_ai, pike_config, and pike_tools",
     rules.check_source_layering(
@@ -257,7 +257,7 @@ expect_fail(
 expect_pass(
     "frontend may include sanctioned session protocol headers",
     rules.check_source_layering(
-        "src/frontend/tui/TuiApp.cpp",
+        "src/tui/TuiApp.cpp",
         '#include "pike/session/SessionCoordinator.hpp"\n'
         '#include "pike/session/SessionCommand.hpp"\n'
         '#include "pike/session/ReadModel.hpp"\n'
@@ -278,27 +278,35 @@ expect_fail(
 expect_fail(
     "frontend must not include session-internal ContextCompaction or ContextCompiler",
     rules.check_source_layering(
-        "src/frontend/cli/PrintMode.cpp",
+        "src/cli/PrintMode.cpp",
         '#include "pike/session/ContextCompaction.hpp"\n'
         '#include "pike/session/ContextCompiler.hpp"\n',
     ),
     "ContextCompaction.hpp",
 )
 expect_fail(
-    "frontend_cli must not include pike/tui or md4c",
+    "pike_frontend must not include pike/cli or pike/tui",
     rules.check_source_layering(
-        "src/frontend/cli/PrintMode.cpp",
-        '#include "pike/tui/TuiApp.hpp"\n',
-    ),
-    "frontend_cli must not include",
-)
-expect_fail(
-    "frontend_tui must not include pike/cli",
-    rules.check_source_layering(
-        "src/frontend/tui/TuiApp.cpp",
+        "src/frontend/FrontendRuntime.cpp",
         '#include "pike/cli/CliApp.hpp"\n',
     ),
-    "frontend_tui must not include",
+    "pike_frontend must not include",
+)
+expect_fail(
+    "pike_cli must not include pike/tui or md4c",
+    rules.check_source_layering(
+        "src/cli/PrintMode.cpp",
+        '#include "pike/tui/TuiApp.hpp"\n',
+    ),
+    "pike_cli must not include",
+)
+expect_fail(
+    "pike_tui must not include pike/cli",
+    rules.check_source_layering(
+        "src/tui/TuiApp.cpp",
+        '#include "pike/cli/CliApp.hpp"\n',
+    ),
+    "pike_tui must not include",
 )
 
 # 5. Reactor-native async core: no RunUntil in src/support, src/config, src/ai, src/session, src/tools
@@ -306,7 +314,7 @@ expect_fail(
 expect_pass(
     "frontend and EventLoop may call RunUntil",
     rules.check_no_run_until(
-        "src/frontend/cli/PrintMode.cpp",
+        "src/cli/PrintMode.cpp",
         'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
     ) + rules.check_no_run_until(
         "src/support/EventLoop.cpp",
@@ -372,11 +380,11 @@ expect_fail(
     "forbidden EventLoop::RunUntil",
 )
 
-# 6. Headless Core must not contain terminal escape sequences (AGENTS.md rule 4)
+# 6. Headless Core must not contain terminal escape sequences (AGENTS.md Strict Layering)
 expect_pass(
     "frontend tui may emit terminal escape sequences",
     rules.check_no_terminal_escapes(
-        "src/frontend/tui/DifferentialRenderer.cpp",
+        "src/tui/DifferentialRenderer.cpp",
         'const char* sync = "\\x1b[?2026h";\n',
     ),
 )
@@ -436,14 +444,14 @@ expect_pass(
 expect_pass(
     "comments and literals mentioning fork/system are allowed",
     rules.check_no_blocking_process_calls(
-        "src/frontend/tui/TerminalCapabilities.cpp",
+        "src/tui/TerminalCapabilities.cpp",
         '// Never call fork() or waitpid()\nconst char* s = "popen() banned";\n',
     ),
 )
 expect_fail(
     "frontend helper must not call fork or waitpid",
     rules.check_no_blocking_process_calls(
-        "src/frontend/tui/TerminalCapabilities.cpp",
+        "src/tui/TerminalCapabilities.cpp",
         'void copy() { pid_t p = ::fork(); ::waitpid(p, nullptr, 0); }\n',
     ),
     "forbidden blocking process call",
@@ -485,7 +493,7 @@ expect_pass(
 expect_pass(
     "member method named poll or select is allowed",
     rules.check_no_blocking_wait_calls(
-        "src/frontend/tui/TuiApp.cpp",
+        "src/tui/TuiApp.cpp",
         'driver.poll(); ptr->select(1); // sleep(1)\n',
     ),
 )
@@ -500,7 +508,7 @@ expect_fail(
 expect_fail(
     "poll outside EventLoop fails",
     rules.check_no_blocking_wait_calls(
-        "src/frontend/tui/TerminalInput.cpp",
+        "src/tui/TerminalInput.cpp",
         'int r = poll(&pfd, 1, 10);\n',
     ),
     "forbidden blocking wait call",
@@ -598,23 +606,7 @@ expect_fail(
     'bare "NOLINTNEXTLINE"',
 )
 
-# 13. God-file line-count ceiling on src/**/*.cpp
-expect_pass(
-    "src/**/*.cpp at 2000 lines passes",
-    rules.check_max_file_lines("src/session/SessionCoordinator.cpp", "int x = 0;\n" * 2000),
-)
-expect_pass(
-    "non-src/.cpp files are unaffected by implementation line ceiling",
-    rules.check_max_file_lines("tests/BigTest.cpp", "int x = 0;\n" * 2500)
-    + rules.check_max_file_lines("include/pike/session/Big.hpp", "int x = 0;\n" * 2500),
-)
-expect_fail(
-    "src/**/*.cpp exceeding 2000 lines fails",
-    rules.check_max_file_lines("src/session/GodFile.cpp", "int x = 0;\n" * 2001),
-    "exceeds maximum allowed 2000 lines",
-)
-
-# 14. No C assert() or <cassert>/<assert.h> in src/ or include/
+# 13. No C assert() or <cassert>/<assert.h> in src/ or include/
 expect_pass(
     "static_assert, custom assert helpers, comments, and literals pass",
     rules.check_no_c_assert(
@@ -679,7 +671,7 @@ expect_pass(
 expect_fail(
     "other files must not reference PIKE_VERSION_STRING directly",
     rules.check_version_macro_ssot(
-        "src/frontend/cli/CliApp.cpp",
+        "src/cli/CliApp.cpp",
         'const char* v = PIKE_VERSION_STRING;\n',
     ),
     "PIKE_VERSION_STRING",

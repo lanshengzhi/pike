@@ -1,7 +1,6 @@
 #include "pike/frontend/ReadModelWireCodec.hpp"
 
 #include "pike/session/ConversationRecord.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -184,7 +183,7 @@ std::string SerializeReadModelEventJson(
           wire.revision = ev.revision;
           EncodeVariantByKind(ev.payload, wire.patch_kind, wire.payload.str);
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled read model event");
+          static_assert(false, "unhandled read model event");
         }
       },
       event);
@@ -257,7 +256,7 @@ std::string SerializeDaemonClientFrame(const DaemonClientFrame& frame) {
         } else if constexpr (std::is_same_v<T, DaemonClientDetach>) {
           wire.pike_channel = "detach";
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled daemon client frame");
+          static_assert(false, "unhandled daemon client frame");
         }
       },
       frame);
@@ -333,7 +332,7 @@ std::string SerializeDaemonServerFrame(const DaemonServerFrame& frame) {
             wire.available_models = f.available_models;
           }
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled daemon server frame");
+          static_assert(false, "unhandled daemon server frame");
         }
       },
       frame);

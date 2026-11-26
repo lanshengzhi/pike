@@ -1,7 +1,6 @@
 #include "SqliteRecordCodec.hpp"
 
 #include "GeneratedId.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -169,7 +168,7 @@ void AppendAssistantBlockSearchableText(const pike::ai::AssistantBlock& block,
           // Reasoning blocks are not FTS-indexed as user-facing transcript
           // text.
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+          static_assert(false, "unhandled assistant block");
         }
       },
       block);
@@ -247,7 +246,7 @@ RecordMetrics ExtractRecordMetrics(const ConversationRecord& record) {
                              std::is_same_v<T, LabelRecord>) {
           // Non-searchable metadata.
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+          static_assert(false, "unhandled conversation record");
         }
       },
       record);

@@ -1,18 +1,10 @@
 # Pike
 
-Pike is an autonomous coding-agent runtime for model-driven software engineering in a user's workspace. This context defines its execution model, conversation and inference boundaries, verification loop, and interactive presentation surfaces.
+Pike is an autonomous coding-agent runtime for model-driven software engineering in a user's workspace. Domain concepts and canonical names only; keep file paths, CLI flags, and implementation mechanics in source code and ADRs.
 
 ## Language
 
 ### Architecture, Execution, and Presentation
-
-**Verification Loop**:
-The closed-loop feedback cycle through which an agent edits, compiles, filters tests, and diagnoses failures with high signal-to-noise ratio.
-_Avoid_: CI pipeline, parity gate, test suite
-
-**Agentic Ergonomics**:
-The degree to which a repository lets a coding agent with only general engineering priors and the repository's public docs and tools discover its contracts, make a local and controlled change, run targeted deterministic checks, and act on structured feedback within bounded time and context, without human navigation, translation, or rescue.
-_Avoid_: agent-friendly, LLM-friendly, developer experience
 
 **Headless Core**:
 The conversation, tool orchestration, and session-state capability independent of any user interface or terminal presentation.
@@ -21,14 +13,6 @@ _Avoid_: UI-driven runtime, mixed controller-view engine, owner facade
 **Offload Pool**:
 The bounded background execution facility that runs isolated, pure-value computations off the main event reactor and delivers their results back onto the reactor turn.
 _Avoid_: shared-state thread pool, ad-hoc worker thread
-
-**Fullscreen Mode**:
-The default interactive terminal presentation mode using the alternate screen buffer with a scrollable transcript viewport, overlays, and configurable exit output.
-_Avoid_: Alt-screen hack, fixed-viewport UI
-
-**Main-Screen Mode**:
-The interactive terminal presentation mode on the primary screen where finalized output flows into native terminal scrollback, with state-driven clear-and-replay on session switches, visibility toggles, and resize.
-_Avoid_: Permanent immutable scrollback, append-only terminal
 
 ### Configuration, Trust, and Resources
 
@@ -106,23 +90,15 @@ _Avoid_: External mock server, test-only stub
 The association of inference requests with a session so that an upstream provider can recognize turns belonging to that session for prompt caching and routing.
 _Avoid_: Session metadata, auth token
 
-### Session Lifecycle and State Projection
-
-**Workspace Engine**:
-The multi-session runtime owner that hosts concurrent root and child sessions over shared inference, offload, and persistence infrastructure while isolating each session's workspace, worktree, toolset, and authorization policy.
-_Avoid_: Global session singleton, per-UI engine copy
-
-**Subagent**:
-A bounded-depth child session delegated by a parent session under a focused role that executes in its own context and sandbox—optionally inside an isolated worktree—and returns a synthesized result to its parent.
-_Avoid_: Unbounded recursive prompt, shared-context thread
+### Session Lifecycle and Queuing
 
 **Session Coordinator**:
 The session-lifetime owner responsible for command admission, active branch selection, activity serialization, and coordinated history commits.
-_Avoid_: God session object, UI controller
+_Avoid_: UI controller
 
 **Prompt Run**:
 The single-request lifecycle object governing one admitted user prompt from initial model streaming through tool batches, structured recovery, queued message injection, and terminal completion.
-_Avoid_: Session boolean flags, raw agent loop, Turn Engine
+_Avoid_: raw agent loop, Turn Engine
 
 **Aborted**:
 The terminal outcome of a Prompt Run that ended because the operator interrupted it — distinct from Error, which reports a failure. An aborted run is not a failure.
@@ -132,13 +108,35 @@ _Avoid_: cancelled, interrupted (as an outcome), soft failure
 The operator action that requests an in-flight Prompt Run to stop; its terminal result is an Aborted outcome.
 _Avoid_: cancel (as an action), kill
 
+**Recovery Policy**:
+The structured decision rule in a Prompt Run that maps typed inference failures to backoff retries, automatic context compaction, or terminal errors without inspecting error text.
+_Avoid_: Regex error matcher, adapter-level silent retry
+
+**Steering Message**:
+A user message submitted while a Prompt Run is active, injected after the current assistant response and all of its tool calls complete, before the next model request.
+_Avoid_: Mid-stream injection, immediate interrupt
+
+**Follow-Up Message**:
+A user message submitted while a Prompt Run is active that is injected only when no tool work and no Steering Message remain, i.e. when the run would otherwise settle.
+_Avoid_: Second prompt run, automatic restart
+
+**Prompt Queue**:
+The ordered, observable holding area for Steering and Follow-Up messages not yet injected into a Prompt Run; it survives an aborted run so a frontend can render and retrieve pending messages.
+_Avoid_: Worker queue, thread mailbox
+
+**Settled**:
+The session state in which no Prompt Run is active and no queued message remains, as opposed to the end of one low-level run that may leave queued messages behind.
+_Avoid_: Idle, finished flag
+
+### Tools, Checkpoints, and MCP
+
 **Tool Pipeline**:
-The five-stage execution sequence—validation, authorization, conservative scheduling, execution, and result normalization—applied to every tool call batch.
+The ordered validation, authorization, scheduling, execution, and result-normalization sequence applied to every tool call batch.
 _Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
 
 **Policy Gate**:
 The pre-execution authorization boundary in a session that classifies each tool invocation as allowed, requiring operator approval, or denied, suspending the active Prompt Run until an operator decision arrives or failing closed in non-interactive runs.
-_Avoid_: Ad-hoc regex blocker, UI-only confirmation modal
+_Avoid_: UI-only confirmation modal
 
 **Interactive Process Session**:
 A managed terminal or background child process that yields incremental output within bounded time budgets, retains long-running state across turns, and notifies the session when background work completes.
@@ -176,9 +174,7 @@ _Avoid_: Malformed frame, transport error
 How an MCP Peer takes a Protocol Violation: end the whole conversation, or fail only the exchange the message belonged to.
 _Avoid_: Error suppression, per-frame retry mode
 
-**Recovery Policy**:
-The structured decision rule in a Prompt Run that maps typed inference failures to backoff retries, automatic context compaction, or terminal errors without inspecting error text.
-_Avoid_: Regex error matcher, adapter-level silent retry
+### Persistence, Projection, and Hosting
 
 **Conversation History**:
 The in-memory branched tree of Conversation Records and active cursor for a session, distinct from its persistent storage encoding.
@@ -196,29 +192,21 @@ _Avoid_: Session file path, raw database filename
 An explicit intent submitted by a frontend to the Session Coordinator to mutate session state or start/cancel work.
 _Avoid_: Direct state mutation, shared mutable pointer
 
-**Steering Message**:
-A user message submitted while a Prompt Run is active, injected after the current assistant response and all of its tool calls complete, before the next model request.
-_Avoid_: Mid-stream injection, immediate interrupt
-
-**Follow-Up Message**:
-A user message submitted while a Prompt Run is active that is injected only when no tool work and no Steering Message remain, i.e. when the run would otherwise settle.
-_Avoid_: Second prompt run, automatic restart
-
-**Prompt Queue**:
-The ordered, observable holding area for Steering and Follow-Up messages not yet injected into a Prompt Run; it survives an aborted run so a frontend can render and retrieve pending messages.
-_Avoid_: Worker queue, thread mailbox
-
-**Settled**:
-The session state in which no Prompt Run is active and no queued message remains, as opposed to the end of one low-level run that may leave queued messages behind.
-_Avoid_: Idle, finished flag
-
 **Read Model**:
-The complete, self-sufficient, frontend-independent projection of session state published as a Base snapshot followed by ordered Patches, including active tool and subagent execution progress.
+The complete, self-sufficient, frontend-independent projection of session state, including active tool and subagent execution progress, that allows any client to reconstruct current state deterministically.
 _Avoid_: Multi-channel event stream, push-only tool delta
 
 **Session Channel**:
 The transport-agnostic client boundary through which interactive and headless frontends observe the Read Model and submit Session Commands identically against either an in-process engine or a remote Workspace Daemon.
 _Avoid_: Direct coordinator reference in UI, transport-specific TUI code
+
+**Workspace Engine**:
+The multi-session runtime owner that hosts concurrent root and child sessions over shared inference, offload, and persistence infrastructure while isolating each session's workspace, worktree, toolset, and authorization policy.
+_Avoid_: Global session singleton, per-UI engine copy
+
+**Subagent**:
+A bounded-depth child session delegated by a parent session under a focused role that executes in its own context and sandbox—optionally inside an isolated worktree—and returns a synthesized result to its parent.
+_Avoid_: Unbounded recursive prompt, shared-context thread
 
 **ACP Server**:
 The standard Agent Client Protocol endpoint that projects session lifecycle, streaming updates, permission requests, and history replay to external editors and orchestrators.
@@ -227,3 +215,13 @@ _Avoid_: Bespoke editor RPC dialect, UI-coupled adapter
 **Workspace Daemon**:
 The local socket host process that keeps a Workspace Engine alive across client disconnects so multiple terminal, CLI, and ACP clients can attach, detach, and reattach to live sessions without interrupting active work.
 _Avoid_: Remote network server, mandatory background service
+
+### Repository Engineering
+
+**Agentic Ergonomics**:
+The repository engineering standard (defined in [ADR-0005](./docs/adr/0005-agentic-ergonomics.md)) measuring how reliably a coding agent can discover contracts, make local changes, run targeted deterministic checks, and act on high-SNR feedback without human rescue.
+_Avoid_: agent-friendly, LLM-friendly, developer experience
+
+**Verification Loop**:
+The closed-loop feedback cycle through which an agent edits, compiles, filters tests, and diagnoses failures with high signal-to-noise ratio.
+_Avoid_: CI pipeline, parity gate, test suite

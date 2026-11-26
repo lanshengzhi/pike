@@ -401,7 +401,7 @@ TEST_CASE(
           std::chrono::milliseconds,
           pike::tools::McpExchangeCallback cb) -> pike::AsyncOp {
         const pike::OpId inner = loop.CreateOp();
-        pending_init = [&, id, inner,
+        pending_init = [&, inner,
                         cb = std::move(cb)](McpResult<McpIncoming> r) mutable {
           cb(std::move(r));
           loop.Complete(inner);

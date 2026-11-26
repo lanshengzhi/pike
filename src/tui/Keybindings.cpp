@@ -1,7 +1,5 @@
 #include "Keybindings.hpp"
 
-#include "pike/support/AlwaysFalse.hpp"
-
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
@@ -379,8 +377,7 @@ std::vector<std::string> NormalizeWireValue(
             }
           }
         } else {
-          static_assert(kAlwaysFalse<T>,
-                        "unhandled KeybindingValueWire alternative");
+          static_assert(false, "unhandled KeybindingValueWire alternative");
         }
       },
       wire_val);

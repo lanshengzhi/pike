@@ -1,7 +1,5 @@
 #include "Theme.hpp"
 
-#include "pike/support/AlwaysFalse.hpp"
-
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
@@ -754,8 +752,7 @@ std::optional<ThemeColorEntry> ResolveColorValue(
             }
           }
         } else {
-          static_assert(kAlwaysFalse<T>,
-                        "unhandled ColorValueWire alternative");
+          static_assert(false, "unhandled ColorValueWire alternative");
         }
       },
       val);

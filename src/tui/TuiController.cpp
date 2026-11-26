@@ -3,7 +3,6 @@
 #include "StartupHeader.hpp"
 #include "pike/config/ProjectTrust.hpp"
 #include "pike/session/SessionDirectory.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/ImageUtils.hpp"
 
 #include <algorithm>
@@ -775,7 +774,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             std::is_same_v<T, pike::session::BackgroundProcessesUpdated>) {
           // Projected directly in `base_`.
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled read model patch");
+          static_assert(false, "unhandled read model patch");
         }
       },
       patch->payload);

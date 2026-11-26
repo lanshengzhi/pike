@@ -3,7 +3,6 @@
 #include "TerminalSanitize.hpp"
 #include "TextLayout.hpp"
 #include "ToolRenderers.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/ImageUtils.hpp"
 
 #include <algorithm>
@@ -730,7 +729,7 @@ std::vector<std::string> TranscriptView::RenderRecord(
             std::is_same_v<T, pike::session::SubagentExecutionRecord>) {
           return {};
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+          static_assert(false, "unhandled conversation record");
         }
       },
       record);

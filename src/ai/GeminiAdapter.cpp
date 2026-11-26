@@ -1,7 +1,6 @@
 #include "pike/ai/GeminiAdapter.hpp"
 
 #include "AdapterCommon.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -87,7 +86,7 @@ glz::generic BuildGeminiUserPart(const ContentBlock& block) {
           obj["inlineData"].data = std::move(inline_data);
           return obj;
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled content block");
+          static_assert(false, "unhandled content block");
         }
       },
       block);
@@ -253,7 +252,7 @@ void AppendGeminiAssistantBlock(const AssistantBlock& block,
           }
           parts.push_back(std::move(p));
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+          static_assert(false, "unhandled assistant block");
         }
       },
       block);

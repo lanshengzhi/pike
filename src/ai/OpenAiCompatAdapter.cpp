@@ -2,7 +2,6 @@
 
 #include "AdapterCommon.hpp"
 #include "pike/ai/OpenAiStreamDecoder.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -53,7 +52,7 @@ glz::generic BuildCompatContentPart(const ContentBlock& block) {
           obj["image_url"].data = std::move(img_url);
           return obj;
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled content block");
+          static_assert(false, "unhandled content block");
         }
       },
       block);
@@ -124,7 +123,7 @@ glz::generic BuildCompatMessage(const ModelMessage& msg) {
               tc["function"].data = std::move(fn);
               tool_calls.push_back(std::move(tc));
             } else {
-              static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+              static_assert(false, "unhandled assistant block");
             }
           },
           b);

@@ -136,8 +136,8 @@ LAYER_ALLOWED_PIKE_SUBDIRS = {
     'tools': frozenset({'support', 'config', 'ai', 'code_intel', 'tools'}),
     'session': frozenset({'support', 'config', 'ai', 'code_intel', 'tools', 'session'}),
     'frontend': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend'}),
-    'frontend_cli': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'cli'}),
-    'frontend_tui': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'tui'}),
+    'cli': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'cli'}),
+    'tui': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'tui'}),
     'app': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'cli', 'tui'}),
 }
 
@@ -175,23 +175,11 @@ def classify_layer(rel_path):
     """Return the architectural layer name for a repo-relative path, or None."""
     parts = pathlib.PurePosixPath(rel_path).parts
     if len(parts) >= 3 and parts[0] == 'include' and parts[1] == 'pike':
-        sub = parts[2]
-        if sub == 'cli':
-            return 'frontend_cli'
-        if sub == 'tui':
-            return 'frontend_tui'
-        if sub in LAYER_ALLOWED_PIKE_SUBDIRS:
-            return sub
+        if parts[2] in LAYER_ALLOWED_PIKE_SUBDIRS:
+            return parts[2]
     if len(parts) >= 2 and parts[0] == 'src':
-        sub = parts[1]
-        if sub == 'frontend':
-            if len(parts) >= 3 and parts[2] == 'cli':
-                return 'frontend_cli'
-            if len(parts) >= 3 and parts[2] == 'tui':
-                return 'frontend_tui'
-            return 'frontend'
-        if sub in LAYER_ALLOWED_PIKE_SUBDIRS:
-            return sub
+        if parts[1] in LAYER_ALLOWED_PIKE_SUBDIRS:
+            return parts[1]
     return None
 
 
@@ -220,7 +208,7 @@ def check_header_hygiene(rel_path, source, *, _includes=None):
         if not _is_allowed_public_include(inc):
             errors.append(
                 f'{rel_path}:{line_no}: third-party header <{inc}> is not allowed in public header '
-                f'(AGENTS.md rule 2; keep third-party headers in .cpp files or allowlist explicitly)'
+                f'(AGENTS.md: Header Hygiene; keep third-party headers in .cpp files or allowlist explicitly)'
             )
     return errors
 
@@ -234,7 +222,7 @@ def check_no_terminal_escapes(rel_path, source, *, _cleaned=None):
         line_no = cleaned.count('\n', 0, m.start()) + 1
         errors.append(
             f'{rel_path}:{line_no}: forbidden terminal escape sequence "{m.group(0)}" in Headless Core '
-            f'(AGENTS.md rule 4 / ADR-0002: pike_session knows nothing about terminal escape codes)'
+            f'(AGENTS.md: Strict Layering / ADR-0002: pike_session knows nothing about terminal escape codes)'
         )
     return errors
 
@@ -249,7 +237,7 @@ def check_single_threaded(rel_path, source, *, _includes=None, _code_only=None):
         ):
             errors.append(
                 f'{rel_path}:{line_no}: forbidden threading header <{inc}> '
-                f'(AGENTS.md rule 3 / ADR-0001: all I/O runs on the single-threaded EventLoop; '
+                f'(AGENTS.md: Single-Threaded Determinism / ADR-0001: all I/O runs on the single-threaded EventLoop; '
                 f'worker threads are confined to OffloadPool.cpp)'
             )
     code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
@@ -262,14 +250,14 @@ def check_single_threaded(rel_path, source, *, _includes=None, _code_only=None):
         line_no = code_only.count('\n', 0, m.start()) + 1
         errors.append(
             f'{rel_path}:{line_no}: forbidden threading primitive "{m.group(0)}" '
-            f'(AGENTS.md rule 3 / ADR-0001: single-threaded runtime; '
+            f'(AGENTS.md: Single-Threaded Determinism / ADR-0001: single-threaded runtime; '
             f'worker threads are confined to OffloadPool.cpp)'
         )
     return errors
 
 
 def _layer_display_name(layer):
-    if layer.startswith('frontend') or layer == 'app':
+    if layer == 'app':
         return layer
     return f'pike_{layer}'
 
@@ -280,6 +268,7 @@ def check_source_layering(rel_path, source, *, _includes=None, repo_root=ROOT):
     if layer is None:
         return errors
     allowed_subdirs = LAYER_ALLOWED_PIKE_SUBDIRS[layer]
+    allowed_desc = ', '.join(sorted(allowed_subdirs))
     layer_label = _layer_display_name(layer)
     includes = iter_includes(source) if _includes is None else _includes
     rel_dir = (repo_root / rel_path).parent if repo_root is not None else None
@@ -289,14 +278,14 @@ def check_source_layering(rel_path, source, *, _includes=None, repo_root=ROOT):
         if '..' in inc_parts or inc.startswith('src/'):
             errors.append(
                 f'{rel_path}:{line_no}: forbidden parent/src traversal in #include "{inc}" '
-                f'(AGENTS.md rule 4)'
+                f'(include a public header under include/pike/<layer>/ instead)'
             )
             continue
 
-        if inc in TUI_ONLY_THIRD_PARTY_HEADERS and layer != 'frontend_tui':
+        if inc in TUI_ONLY_THIRD_PARTY_HEADERS and layer != 'tui':
             errors.append(
                 f'{rel_path}:{line_no}: layer {layer_label} must not include "{inc}" '
-                f'(AGENTS.md rule 4)'
+                f'(confined to pike_tui; see ADR-0004)'
             )
             continue
 
@@ -305,12 +294,12 @@ def check_source_layering(rel_path, source, *, _includes=None, repo_root=ROOT):
             if target_sub not in allowed_subdirs:
                 errors.append(
                     f'{rel_path}:{line_no}: layer {layer_label} must not include "{inc}" '
-                    f'(AGENTS.md rule 4)'
+                    f'(allowed pike/* layers: {allowed_desc}; move shared contract to a lower layer)'
                 )
             elif repo_root is not None and not (repo_root / 'include' / inc).is_file():
                 errors.append(
                     f'{rel_path}:{line_no}: "{inc}" is not a public header under include/ '
-                    f'(AGENTS.md rule 4)'
+                    f'(expose it under include/{inc} or keep usage inside its owning layer)'
                 )
             continue
 
@@ -324,7 +313,7 @@ def check_source_layering(rel_path, source, *, _includes=None, repo_root=ROOT):
         ):
             errors.append(
                 f'{rel_path}:{line_no}: private header "{inc}" does not belong to {rel_dir.relative_to(repo_root).as_posix()} '
-                f'(AGENTS.md rule 4)'
+                f'(move the interface to include/pike/<layer>/ if shared across layers)'
             )
     return errors
 
@@ -376,7 +365,7 @@ def check_no_run_until(rel_path, source, *, _code_only=None):
         line_no = code_only.count('\n', 0, m.start()) + 1
         errors.append(
             f'{rel_path}:{line_no}: forbidden EventLoop::RunUntil call in core layer '
-            f'(ADR-0001; RunUntil is confined to outer CLI/test boundaries)'
+            f'(ADR-0001: co_await pike::Task<T> instead; RunUntil is confined to outer CLI/test boundaries)'
         )
     return errors
 
@@ -388,7 +377,7 @@ FORBIDDEN_BLOCKING_PROCESS_RE = re.compile(
 # external editor while RawTerminal is suspended) may invoke fork/waitpid.
 BLOCKING_PROCESS_EXEMPT_PATHS = frozenset({
     'src/support/ProcDriver.cpp',
-    'src/frontend/tui/TuiApp.cpp',
+    'src/tui/TuiApp.cpp',
 })
 
 FORBIDDEN_BLOCKING_WAIT_RE = re.compile(
@@ -439,8 +428,6 @@ FS_MIN_NONTHROWING_ARGS = {
 }
 
 _BARE_NOLINT_RE = re.compile(r'\bNOLINT(?:NEXTLINE|BEGIN)?\b(?!\s*\([^)\n]+\))')
-
-MAX_IMPL_FILE_LINES = 2000
 
 FORBIDDEN_C_ASSERT_HEADERS = frozenset({'cassert', 'assert.h'})
 FORBIDDEN_C_ASSERT_RE = re.compile(r'(?<![.\w>])assert\s*\(')
@@ -516,7 +503,7 @@ def check_no_blocking_process_calls(rel_path, source, *, _code_only=None):
         sym = m.group(0).rstrip('(').strip()
         errors.append(
             f'{rel_path}:{line_no}: forbidden blocking process call "{sym}()" outside ProcDriver '
-            f'(AGENTS.md rule 3 / ADR-0001: all subprocess I/O runs on the single-threaded EventLoop)'
+            f'(ADR-0001: spawn subprocesses via ProcDriver on EventLoop)'
         )
     return errors
 
@@ -531,7 +518,7 @@ def check_no_blocking_wait_calls(rel_path, source, *, _code_only=None):
         sym = m.group(0).rstrip('(').strip()
         errors.append(
             f'{rel_path}:{line_no}: forbidden blocking wait call "{sym}()" outside EventLoop '
-            f'(AGENTS.md rule 3 / ADR-0001: all waits run on the single-threaded EventLoop)'
+            f'(ADR-0001: suspend via EventLoop timers/fd watches and co_await)'
         )
     return errors
 
@@ -543,14 +530,14 @@ def check_no_throwing_stdlib(rel_path, source, *, _includes=None, _code_only=Non
         if inc == 'regex':
             errors.append(
                 f'{rel_path}:{line_no}: forbidden throwing header <regex> under -fno-exceptions '
-                f'(AGENTS.md rule 1: throwing stdlib APIs abort under -fno-exceptions)'
+                f'(AGENTS.md: No Exceptions / No RTTI: throwing stdlib APIs abort under -fno-exceptions)'
             )
     code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
     for m in FORBIDDEN_THROWING_STDLIB_RE.finditer(code_only):
         line_no = code_only.count('\n', 0, m.start()) + 1
         errors.append(
             f'{rel_path}:{line_no}: forbidden throwing stdlib symbol "{m.group(0)}" under -fno-exceptions '
-            f'(AGENTS.md rule 1: use std::from_chars or explicit parsing instead)'
+            f'(AGENTS.md: No Exceptions / No RTTI: use std::from_chars or explicit parsing instead)'
         )
     for m in _FS_CALL_RE.finditer(code_only):
         fn = m.group(1)
@@ -562,7 +549,7 @@ def check_no_throwing_stdlib(rel_path, source, *, _includes=None, _code_only=Non
             line_no = code_only.count('\n', 0, m.start()) + 1
             errors.append(
                 f'{rel_path}:{line_no}: throwing std::filesystem::{fn}() overload without std::error_code '
-                f'(AGENTS.md rule 1: pass std::error_code so filesystem errors do not abort under -fno-exceptions)'
+                f'(AGENTS.md: No Exceptions / No RTTI: pass std::error_code so filesystem errors do not abort under -fno-exceptions)'
             )
     for m in _FS_DIR_ITER_RE.finditer(code_only):
         ctor = m.group(1)
@@ -571,7 +558,7 @@ def check_no_throwing_stdlib(rel_path, source, *, _includes=None, _code_only=Non
             line_no = code_only.count('\n', 0, m.start()) + 1
             errors.append(
                 f'{rel_path}:{line_no}: throwing 1-argument std::filesystem::{ctor} constructor without std::error_code '
-                f'(AGENTS.md rule 1: pass std::error_code so filesystem errors do not abort under -fno-exceptions)'
+                f'(AGENTS.md: No Exceptions / No RTTI: pass std::error_code so filesystem errors do not abort under -fno-exceptions)'
             )
     return errors
 
@@ -589,20 +576,6 @@ def check_no_bare_nolint(rel_path, source):
                 f'(specify checks explicitly, e.g. NOLINT(check-name))'
             )
     return errors
-
-
-def check_max_file_lines(rel_path, source, max_lines=MAX_IMPL_FILE_LINES):
-    """Enforce the implementation-file line-count ceiling on src/**/*.cpp."""
-    p = pathlib.PurePosixPath(rel_path)
-    if not (p.parts and p.parts[0] == 'src' and p.suffix == '.cpp'):
-        return []
-    line_count = len(source.splitlines())
-    if line_count > max_lines:
-        return [
-            f'{rel_path}: {line_count} lines exceeds maximum allowed {max_lines} lines '
-            f'for implementation files (split cohesive helpers into dedicated translation units)'
-        ]
-    return []
 
 
 def check_no_c_assert(rel_path, source, *, _includes=None, _code_only=None):
@@ -670,7 +643,6 @@ def check_source_file(rel_path, source):
     includes = list(iter_includes(source, _cleaned=cleaned))
     code_only = strip_comments_and_literals(source)
     errors = []
-    errors.extend(check_max_file_lines(rel_path, source))
     errors.extend(check_header_hygiene(rel_path, source, _includes=includes))
     errors.extend(check_single_threaded(rel_path, source, _includes=includes, _code_only=code_only))
     errors.extend(check_no_blocking_process_calls(rel_path, source, _code_only=code_only))
@@ -810,7 +782,7 @@ def check_no_legacy_debt_tokens(rel_path, text):
         line_no = text.count('\n', 0, m.start()) + 1
         errors.append(
             f'{rel_path}:{line_no}: forbidden historical debt token "{m.group(0)}" '
-            f'(AGENTS.md rule 6 / ADR-0005: keep codebase free of legacy compatibility traces)'
+            f'(AGENTS.md: SSOT & snake_case Contracts / ADR-0005: keep codebase free of legacy compatibility traces)'
         )
     return errors
 

@@ -567,7 +567,7 @@ class OverlayController {
                            const pike::session::ReadModelBase& base,
                            OverlayHost& host);
 
-  // Implemented in src/frontend/tui/TreeOverlay.cpp.
+  // Implemented in src/tui/TreeOverlay.cpp.
   void ResetTreeState();
   void PopulateTreeGraph(std::vector<TreeNode> nodes,
                          std::string active_leaf_id);

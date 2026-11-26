@@ -17,8 +17,6 @@ jobs:
       CXX: g++
     steps:
       - uses: actions/checkout@v4
-      - name: Variant visitor convention
-        run: python3 scripts/test_variant_visitors.py && python3 scripts/check_variant_visitors.py
       - name: Architecture rules
         run: python3 scripts/test_architecture_rules.py && python3 scripts/check_architecture_rules.py
       - name: check.sh self-tests

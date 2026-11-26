@@ -32,7 +32,7 @@ def resolve_build_dir(explicit):
     env_dir = os.environ.get('PIKE_CLANG_TIDY_BUILD_DIR', '').strip()
     if env_dir:
         return pathlib.Path(env_dir)
-    for candidate in (ROOT / 'build' / 'clang', ROOT / 'build' / 'dev'):
+    for candidate in (ROOT / 'build' / 'dev', ROOT / 'build' / 'clang'):
         if (candidate / 'compile_commands.json').is_file():
             return candidate
     return None
@@ -116,11 +116,6 @@ def _map_headers_to_tus(changed_headers, direct_cpp_files, build_dir):
         stem_candidates = []
         if hdr.is_relative_to((ROOT / 'include' / 'pike').resolve()):
             rel_sub = hdr.relative_to((ROOT / 'include' / 'pike').resolve())
-            parts = rel_sub.parts
-            if parts and parts[0] in ('cli', 'tui'):
-                stem_candidates.append(
-                    (ROOT / 'src' / 'frontend' / rel_sub.with_suffix('.cpp')).resolve()
-                )
             stem_candidates.append(
                 (ROOT / 'src' / rel_sub.with_suffix('.cpp')).resolve()
             )
@@ -216,7 +211,7 @@ def main():
     parser.add_argument(
         '-p',
         '--build-dir',
-        help='Build directory containing compile_commands.json (default: build/clang or build/dev).',
+        help='Build directory containing compile_commands.json (default: build/dev).',
     )
     parser.add_argument(
         '-j',
@@ -249,7 +244,7 @@ def main():
     build_dir = resolve_build_dir(args.build_dir)
     if build_dir is None or not (build_dir / 'compile_commands.json').is_file():
         print(
-            'FAIL: compile_commands.json not found — configure a Clang build first (e.g. build/clang)',
+            'FAIL: compile_commands.json not found — configure a Clang build first (e.g. `cmake --preset dev`)',
             file=sys.stderr,
         )
         return 1

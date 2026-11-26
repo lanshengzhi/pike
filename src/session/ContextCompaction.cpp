@@ -5,7 +5,6 @@
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/StreamEvent.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -122,7 +121,7 @@ void RenderAssistantBlock(const pike::ai::AssistantBlock& block,
         } else if constexpr (std::is_same_v<T, pike::ai::ThinkingBlock>) {
           // Reasoning blocks stay out of transcript digests.
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+          static_assert(false, "unhandled assistant block");
         }
       },
       block);
@@ -211,7 +210,7 @@ std::string RenderRecord(const ConversationRecord& record,
                              std::is_same_v<T, CheckpointRecord>) {
           // Never selected into digests or token budgets.
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+          static_assert(false, "unhandled conversation record");
         }
       },
       record);
@@ -650,7 +649,7 @@ std::size_t ContextCompaction::EstimateRequestTokens(
                 total += EstimateTextTokens(config_, value.name);
                 total += EstimateTextTokens(config_, value.input_json);
               } else {
-                static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+                static_assert(false, "unhandled assistant block");
               }
             },
             block);
@@ -672,7 +671,7 @@ std::size_t ContextCompaction::EstimateRequestTokens(
               } else if constexpr (std::is_same_v<T, pike::ai::ImageBlock>) {
                 total += kEstimatedTokensPerImage;
               } else {
-                static_assert(kAlwaysFalse<T>, "unhandled content block");
+                static_assert(false, "unhandled content block");
               }
             },
             block);

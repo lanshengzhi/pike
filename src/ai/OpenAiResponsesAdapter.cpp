@@ -1,7 +1,6 @@
 #include "pike/ai/OpenAiResponsesAdapter.hpp"
 
 #include "AdapterCommon.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -53,7 +52,7 @@ glz::generic BuildInputContentPart(const ContentBlock& block) {
           obj["image_url"] = "data:" + mime + ";base64," + item.data;
           return obj;
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled content block");
+          static_assert(false, "unhandled content block");
         }
       },
       block);
@@ -173,7 +172,7 @@ void AppendAssistantItems(const ModelMessage& msg,
                 b.input_json.empty() ? std::string{"{}"} : b.input_json;
             items.push_back(std::move(fc));
           } else {
-            static_assert(kAlwaysFalse<T>, "unhandled assistant block");
+            static_assert(false, "unhandled assistant block");
           }
         },
         block);

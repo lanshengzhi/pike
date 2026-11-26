@@ -10,7 +10,7 @@ Pike is developed primarily by coding agents. Without explicit engineering crite
 
 Evaluate repository structure, contracts, diagnostics, and verification loops against six dimensions (a repository property, distinct from Pike's runtime UX):
 
-1. **Prior Alignment:** One canonical `snake_case` vocabulary (`GLOSSARY.md`) and one authoritative entry point per concept; eliminate synonym drift, legacy aliases, and parallel APIs.
+1. **Prior Alignment:** One canonical domain vocabulary (`GLOSSARY.md`), `snake_case` wire contracts, and one authoritative entry point per concept; eliminate synonym drift, legacy aliases, and parallel APIs.
 2. **Low Edit Friction:** Behavior changes stay local to one declarative source (`Wire Struct`, `CMakeLists.txt`, or spec table) and its nearby test, with zero hand-synced mirrors.
 3. **Safe Change Surface:** Explicit module boundaries, compile-time `static_assert` invariants, fail-closed checks, and tested failure paths; hard-to-reverse choices get an ADR.
 4. **Granular Deterministic Verification:** Named tests selectable via `-tc`, 100% offline deterministic execution (`MockAdapter`, `OffloadPool::CreateInline`, recorded `.sse` fixtures, fake MCP servers), and ASan/UBSan coverage.

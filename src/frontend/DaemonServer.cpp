@@ -4,7 +4,6 @@
 #include "pike/config/AgentPaths.hpp"
 #include "pike/frontend/AcpServer.hpp"
 #include "pike/frontend/ReadModelWireCodec.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -163,7 +162,7 @@ bool EventMayMutateActiveTools(const pike::session::ReadModelEvent& ev) {
             std::is_same_v<T, pike::session::SessionClosed>) {
           return false;
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled patch tool check");
+          static_assert(false, "unhandled patch tool check");
         }
       },
       patch->payload);
@@ -869,7 +868,7 @@ struct DaemonServer::Impl {
           } else if constexpr (std::is_same_v<T, DaemonClientDetach>) {
             should_close = true;
           } else {
-            static_assert(kAlwaysFalse<T>, "unhandled client frame");
+            static_assert(false, "unhandled client frame");
           }
         },
         *parsed);

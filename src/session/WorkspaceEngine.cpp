@@ -6,7 +6,6 @@
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ContextFiles.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/WorkspaceSnapshotter.hpp"
 

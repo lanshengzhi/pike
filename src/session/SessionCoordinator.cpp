@@ -10,7 +10,6 @@
 #include "pike/ai/ProviderAdapter.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/tools/ToolPipeline.hpp"
@@ -218,7 +217,7 @@ CommandAdmission AdmissionFor(const SessionCommand& command) noexcept {
                      ? CommandAdmission::kOpenSession
                      : CommandAdmission::kIdleOnly;
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled session command admission");
+          static_assert(false, "unhandled session command admission");
         }
       },
       command);
@@ -371,7 +370,7 @@ std::string RenderBranchEntryForSummary(const ConversationRecord& record,
           // Tool results and non-conversation metadata are omitted from branch
           // summary digests.
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled conversation record");
+          static_assert(false, "unhandled conversation record");
         }
       },
       record);
@@ -1436,7 +1435,7 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command,
         } else if constexpr (std::is_same_v<T, CloseSession>) {
           return SubmitCloseSession();
         } else {
-          static_assert(kAlwaysFalse<T>, "unhandled session command variant");
+          static_assert(false, "unhandled session command variant");
         }
       },
       command);

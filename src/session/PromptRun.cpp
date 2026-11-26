@@ -15,7 +15,6 @@
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/RunOutcome.hpp"
-#include "pike/support/AlwaysFalse.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
@@ -588,7 +587,7 @@ struct StreamedTurn {
           } else if constexpr (std::is_same_v<T, pike::ai::StreamFinished>) {
             finish_reason = item.reason;
           } else {
-            static_assert(kAlwaysFalse<T>, "unhandled stream event");
+            static_assert(false, "unhandled stream event");
           }
         },
         event);

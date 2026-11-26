@@ -330,7 +330,7 @@ FetchContent_MakeAvailable(sqlite3_amalgamation)
 # ---- TUI Rendering Dependencies (ADR-0004) ----
 
 # utf8proc (grapheme/display-width measurement for the line-buffered TUI).
-# Linked PRIVATE into pike_frontend_tui; <utf8proc.h> never enters include/.
+# Linked PRIVATE into pike_tui; <utf8proc.h> never enters include/.
 set(UTF8PROC_INSTALL OFF CACHE BOOL "" FORCE)
 set(UTF8PROC_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 pike_declare_dependency(
@@ -343,7 +343,7 @@ pike_declare_dependency(
 )
 
 # md4c (CommonMark / GFM Markdown parser for the line-buffered TUI).
-# Linked PRIVATE into pike_frontend_tui; <md4c.h> never enters include/.
+# Linked PRIVATE into pike_tui; <md4c.h> never enters include/.
 set(BUILD_MD2HTML_EXECUTABLE OFF CACHE BOOL "" FORCE)
 pike_declare_dependency(
   md4c

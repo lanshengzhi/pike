@@ -342,7 +342,33 @@ def main() -> int:
         cmake_calls = [c for c in calls if c.startswith("cmake:")]
         assert cmake_calls == [f"cmake:--build {repo}/build/dev --target pike_tests pike"], cmake_calls
 
-    print("PASS: test_check_sh (12 scenarios)")
+        # 13. Clean configure prefers Clang when CC/CXX are unset, and respects explicit CC/CXX.
+        _write_executable(bin_dir / "clang", "#!/usr/bin/env bash\nexit 0\n")
+        _write_executable(bin_dir / "clang++", "#!/usr/bin/env bash\nexit 0\n")
+        (repo / "build" / "dev" / "build.ninja").unlink()
+        proc, calls = _run_check(
+            repo,
+            bin_dir,
+            log_file,
+            ["Unit*"],
+            extra_env={"CC": "", "CXX": ""},
+        )
+        assert proc.returncode == 0, proc.stderr
+        cmake_calls = [c for c in calls if c.startswith("cmake:")]
+        assert len(cmake_calls) >= 1 and "-DCMAKE_CXX_COMPILER=clang++" in cmake_calls[0], cmake_calls
+
+        proc, calls = _run_check(
+            repo,
+            bin_dir,
+            log_file,
+            ["Unit*"],
+            extra_env={"CC": "gcc", "CXX": "g++"},
+        )
+        assert proc.returncode == 0, proc.stderr
+        cmake_calls = [c for c in calls if c.startswith("cmake:")]
+        assert len(cmake_calls) >= 1 and "-DCMAKE_CXX_COMPILER=clang++" not in cmake_calls[0], cmake_calls
+
+    print("PASS: test_check_sh (13 scenarios)")
     return 0
 
 

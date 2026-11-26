@@ -44,14 +44,16 @@ fi
 
 if [[ "${run_lint}" == "1" ]]; then
   if has_changed_paths "scripts"; then
-    run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_variant_visitors.py"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_architecture_rules.py"
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/test_check_sh.py"
   fi
-  run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_variant_visitors.py"
   run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_architecture_rules.py"
   if [[ "${PIKE_SKIP_FORMAT_CHECK:-0}" != "1" ]] && (command -v clang-format-19 >/dev/null 2>&1 || command -v clang-format >/dev/null 2>&1); then
-    run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py"
+    if [[ -n "${CI:-}" ]]; then
+      run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py"
+    else
+      run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_format.py" --fix --changed
+    fi
   fi
 fi
 
@@ -293,10 +295,13 @@ detect_runtime_targets() {
   ' <<<"${xml_out}"
 }
 
-# 1. Configure if build directory is clean.
+# 1. Configure if build directory is clean (Clang-first unless CC/CXX are explicitly set).
 if [[ ! -f "${BUILD_DIR}/build.ninja" ]]; then
-  cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" -G Ninja \
-    -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" >"${tmp_log}" 2>&1
+  cmake_cfg_args=(-S "${REPO_ROOT}" -B "${BUILD_DIR}" -G Ninja "-DCMAKE_BUILD_TYPE=${BUILD_TYPE}")
+  if [[ -z "${CC:-}" && -z "${CXX:-}" ]] && command -v clang >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1; then
+    cmake_cfg_args+=("-DCMAKE_C_COMPILER=clang" "-DCMAKE_CXX_COMPILER=clang++")
+  fi
+  cmake "${cmake_cfg_args[@]}" >"${tmp_log}" 2>&1
   cfg_rc=$?
   if [[ ${cfg_rc} -ne 0 ]]; then
     strip_build_noise <"${tmp_log}" >&2
@@ -398,24 +403,46 @@ done
 tc_line="$(grep -E '^\[doctest\] test cases:' "${tmp_log}" | tail -n 1 || true)"
 as_line="$(grep -E '^\[doctest\] assertions:' "${tmp_log}" | tail -n 1 || true)"
 
+build_dir_uses_clang() {
+  local dir="$1"
+  if [[ -f "${dir}/CMakeCache.txt" ]]; then
+    grep -Eq '^CMAKE_CXX_COMPILER(:[A-Z]+)?=.*clang' "${dir}/CMakeCache.txt"
+    return $?
+  fi
+  if [[ -f "${dir}/compile_commands.json" ]]; then
+    grep -q 'clang' "${dir}/compile_commands.json"
+    return $?
+  fi
+  return 1
+}
+
 # 5. Changed-file header self-containment and clang-tidy checks (L2 finish).
 notes=()
 if [[ "${run_lint}" == "1" ]]; then
   if [[ "${PIKE_SKIP_HEADERS_CHECK:-0}" != "1" ]]; then
     run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_headers.py" -p "${BUILD_DIR}" --changed
   fi
-  if [[ "${PIKE_SKIP_TIDY_CHECK:-0}" != "1" ]] && has_changed_paths "src"; then
-    tidy_build_dir="${PIKE_CLANG_TIDY_BUILD_DIR:-${REPO_ROOT}/build/clang}"
+  if [[ "${PIKE_SKIP_TIDY_CHECK:-0}" != "1" ]] && (has_changed_paths "src" || has_changed_paths "include"); then
     has_tidy_bin=0
     if [[ -n "${PIKE_CLANG_TIDY:-}" ]] || command -v clang-tidy-19 >/dev/null 2>&1 || command -v clang-tidy >/dev/null 2>&1; then
       has_tidy_bin=1
     fi
-    if [[ "${has_tidy_bin}" == "1" && -f "${tidy_build_dir}/compile_commands.json" ]]; then
+    tidy_build_dir=""
+    if [[ -n "${PIKE_CLANG_TIDY_BUILD_DIR:-}" ]]; then
+      if [[ -f "${PIKE_CLANG_TIDY_BUILD_DIR}/compile_commands.json" ]]; then
+        tidy_build_dir="${PIKE_CLANG_TIDY_BUILD_DIR}"
+      fi
+    elif [[ -f "${BUILD_DIR}/compile_commands.json" ]] && build_dir_uses_clang "${BUILD_DIR}"; then
+      tidy_build_dir="${BUILD_DIR}"
+    elif [[ -f "${REPO_ROOT}/build/clang/compile_commands.json" ]]; then
+      tidy_build_dir="${REPO_ROOT}/build/clang"
+    fi
+    if [[ "${has_tidy_bin}" == "1" && -n "${tidy_build_dir}" ]]; then
       run_quiet_on_pass python3 "${REPO_ROOT}/scripts/check_tidy.py" -p "${tidy_build_dir}" --changed
     elif [[ "${has_tidy_bin}" == "0" ]]; then
       notes+=("NOTE: skipped clang-tidy --changed (clang-tidy not found)")
     else
-      notes+=("NOTE: skipped clang-tidy --changed (configure ${tidy_build_dir} with CC=clang CXX=clang++ cmake -S . -B build/clang -G Ninja -DCMAKE_BUILD_TYPE=Debug)")
+      notes+=("NOTE: skipped clang-tidy --changed (${BUILD_DIR} is not a Clang build; recreate with: rm -rf build/dev && cmake --preset dev)")
     fi
   fi
 fi
