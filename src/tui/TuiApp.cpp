@@ -1060,7 +1060,7 @@ int RunTuiWithChannel(pike::frontend::SessionChannel& channel,
 int RunTui(const TuiOptions& options) {
   if (options.connect_socket.has_value()) {
     pike::EventLoop loop;
-    auto remote = pike::frontend::UnixSocketSessionChannel::Connect(
+    auto remote = pike::frontend::SessionChannel::ConnectUnixSocket(
         loop, *options.connect_socket, options.runtime.session);
     if (!remote.has_value()) {
       std::fprintf(stderr, "%s\n", pike::FormatError(remote.error()).c_str());
@@ -1110,8 +1110,8 @@ int RunTui(const TuiOptions& options) {
   if (*needs_trust_prompt) {
     controller_options.prompt_project_trust_on_startup = true;
   }
-  pike::frontend::InProcessSessionChannel channel{**runtime};
-  return RunTuiChannelLoop(channel, controller_options, active_controller);
+  auto channel = pike::frontend::SessionChannel::CreateInProcess(**runtime);
+  return RunTuiChannelLoop(*channel, controller_options, active_controller);
 }
 
 }  // namespace pike::tui

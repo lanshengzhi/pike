@@ -33,7 +33,7 @@ struct TuiOptions {
 };
 
 // Runs the interactive TUI over an already-connected `SessionChannel`
-// (`InProcessSessionChannel` or `UnixSocketSessionChannel`).
+// (in-process or remote daemon `SessionTransport`).
 [[nodiscard]] int RunTuiWithChannel(pike::frontend::SessionChannel& channel,
                                     const TuiOptions& options);
 

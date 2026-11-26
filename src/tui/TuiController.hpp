@@ -337,7 +337,7 @@ class TuiController final : public OverlayHost {
     kBackward,
   };
 
-  std::unique_ptr<pike::frontend::InProcessSessionChannel> owned_channel_{};
+  std::unique_ptr<pike::frontend::SessionChannel> owned_channel_{};
   pike::frontend::SessionChannel& channel_;
   DifferentialRenderer& renderer_;
   TerminalHost& host_;

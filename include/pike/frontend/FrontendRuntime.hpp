@@ -165,6 +165,7 @@ class FrontendRuntime {
   [[nodiscard]] bool McpStartupPending() const noexcept;
   [[nodiscard]] std::uint32_t RecoveryMaxRetries() const noexcept;
   [[nodiscard]] std::vector<std::string> ActiveToolNames() const;
+  [[nodiscard]] bool UsingMockAdapter() const noexcept;
 
  private:
   struct Impl;

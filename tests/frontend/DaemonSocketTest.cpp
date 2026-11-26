@@ -174,13 +174,14 @@ TEST_CASE(
                                                  {.socket_path = sock_path});
   CHECK_FALSE(dup.has_value());
 
-  // 2. Client 1 attaches over UnixSocketSessionChannel, starts a prompt, and
+  // 2. Client 1 attaches over SessionChannel::ConnectUnixSocket, starts a
+  // prompt, and
   //    detaches MID-RUN before the 40ms reply completes!
   pike::session::SessionOpenSpec spec1;
   spec1.mode = pike::session::SessionOpenSpec::Mode::kNew;
   spec1.cwd = workspace.Path();
   auto client1 =
-      pike::frontend::UnixSocketSessionChannel::Connect(loop, sock_path, spec1);
+      pike::frontend::SessionChannel::ConnectUnixSocket(loop, sock_path, spec1);
   REQUIRE(client1.has_value());
   CHECK((*client1)->IsRemote());
   const std::string sid = (*client1)->Snapshot().session_id;
@@ -221,7 +222,7 @@ TEST_CASE(
   spec2.session_arg = sid;
   spec2.cwd = workspace.Path();
   auto client2 =
-      pike::frontend::UnixSocketSessionChannel::Connect(loop, sock_path, spec2);
+      pike::frontend::SessionChannel::ConnectUnixSocket(loop, sock_path, spec2);
   REQUIRE(client2.has_value());
 
   PumpUntil(loop, [&client2]() {
@@ -390,14 +391,14 @@ TEST_CASE(
   pike::session::SessionOpenSpec spec_a =
       pike::session::SessionOpenSpec::New("sess-a", session_dir);
   spec_a.cwd = workspace_a;
-  auto client_a = pike::frontend::UnixSocketSessionChannel::Connect(
+  auto client_a = pike::frontend::SessionChannel::ConnectUnixSocket(
       (*runtime)->Loop(), sock_path, spec_a);
   REQUIRE(client_a.has_value());
 
   pike::session::SessionOpenSpec spec_b =
       pike::session::SessionOpenSpec::New("sess-b", session_dir);
   spec_b.cwd = workspace_b;
-  auto client_b = pike::frontend::UnixSocketSessionChannel::Connect(
+  auto client_b = pike::frontend::SessionChannel::ConnectUnixSocket(
       (*runtime)->Loop(), sock_path, spec_b);
   REQUIRE(client_b.has_value());
   CHECK((*client_a)->Snapshot().session_id !=
@@ -513,7 +514,7 @@ TEST_CASE(
       pike::session::SessionOpenSpec::New("overflow-test", session_db.path());
   spec.cwd = workspace.Path();
   auto client =
-      pike::frontend::UnixSocketSessionChannel::Connect(loop, sock_path, spec);
+      pike::frontend::SessionChannel::ConnectUnixSocket(loop, sock_path, spec);
   REQUIRE(client.has_value());
 
   bool saw_base_convergence = false;
@@ -618,7 +619,7 @@ TEST_CASE(
       pike::session::SessionOpenSpec::New("shared-root", session_db.path());
   spec1.cwd = workspace.Path();
   auto client1 =
-      pike::frontend::UnixSocketSessionChannel::Connect(loop, sock_path, spec1);
+      pike::frontend::SessionChannel::ConnectUnixSocket(loop, sock_path, spec1);
   REQUIRE(client1.has_value());
   const std::string sid_orig = (*client1)->Snapshot().session_id;
 
@@ -626,7 +627,7 @@ TEST_CASE(
       pike::session::SessionOpenSpec::Open(sid_orig, session_db.path());
   spec2.cwd = workspace.Path();
   auto client2 =
-      pike::frontend::UnixSocketSessionChannel::Connect(loop, sock_path, spec2);
+      pike::frontend::SessionChannel::ConnectUnixSocket(loop, sock_path, spec2);
   REQUIRE(client2.has_value());
   CHECK((*client2)->Snapshot().session_id == sid_orig);
 
@@ -866,7 +867,7 @@ TEST_CASE(
       pike::session::SessionOpenSpec::New("shared", session_db.path());
   spec1.cwd = workspace.Path();
   auto client1 =
-      pike::frontend::UnixSocketSessionChannel::Connect(loop, sock_path, spec1);
+      pike::frontend::SessionChannel::ConnectUnixSocket(loop, sock_path, spec1);
   REQUIRE(client1.has_value());
   const std::string sid = (*client1)->Snapshot().session_id;
   pike::session::SessionCoordinator* const shared = (*engine)->GetSession(sid);
@@ -876,7 +877,7 @@ TEST_CASE(
       pike::session::SessionOpenSpec::Open(sid, session_db.path());
   spec2.cwd = workspace.Path();
   auto client2 =
-      pike::frontend::UnixSocketSessionChannel::Connect(loop, sock_path, spec2);
+      pike::frontend::SessionChannel::ConnectUnixSocket(loop, sock_path, spec2);
   REQUIRE(client2.has_value());
 
   REQUIRE((*client1)

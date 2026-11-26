@@ -182,8 +182,7 @@ TuiController::TuiController(pike::frontend::SessionChannel& channel,
 TuiController::TuiController(pike::frontend::FrontendRuntime& runtime,
                              DifferentialRenderer& renderer, TerminalHost& host,
                              const TuiOptions& options)
-    : owned_channel_(
-          std::make_unique<pike::frontend::InProcessSessionChannel>(runtime)),
+    : owned_channel_(pike::frontend::SessionChannel::CreateInProcess(runtime)),
       channel_(*owned_channel_),
       renderer_(renderer),
       host_(host),

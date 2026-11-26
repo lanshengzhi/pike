@@ -200,6 +200,10 @@ _Avoid_: Multi-channel event stream, push-only tool delta
 The transport-agnostic client boundary through which interactive and headless frontends observe the Read Model and submit Session Commands identically against either an in-process engine or a remote Workspace Daemon.
 _Avoid_: Direct coordinator reference in UI, transport-specific TUI code
 
+**Session Transport**:
+The narrow raw delivery seam beneath Session Channel that moves Session Commands, Read Model events, command acknowledgments, and model catalog refreshes across a specific link (in-process runtime or local daemon socket) without duplicating channel policy.
+_Avoid_: Channel subclass, duplicated client facade
+
 **Workspace Engine**:
 The multi-session runtime owner that hosts concurrent root and child sessions over shared inference, offload, and persistence infrastructure while isolating each session's workspace, worktree, toolset, and authorization policy.
 _Avoid_: Global session singleton, per-UI engine copy

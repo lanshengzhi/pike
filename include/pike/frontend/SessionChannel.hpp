@@ -11,6 +11,7 @@
 #include "pike/support/Result.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -55,9 +56,89 @@ class ChannelSubscription {
   std::move_only_function<void()> unsubscribe_{};
 };
 
-// Transport-agnostic protocol seam between interactive/headless clients
-// (`pike_tui`, `pike exec --connect`) and `WorkspaceEngine` (ADR-0001,
-// ADR-0002).
+// Narrow transport seam beneath `SessionChannel` (Ports & Adapters).
+// Implementations handle only transport mechanics (in-process runtime bridge,
+// AF_UNIX daemon socket, or test doubles); `SessionChannel` owns ReadModel
+// caching, subscriber fan-out, model/thinking cycling, and optimistic rollback.
+class SessionTransport {
+ public:
+  struct InitialState {
+    pike::session::ReadModelBase snapshot{};
+    std::vector<pike::ai::ModelInfo> available_models{};
+    std::vector<std::string> model_ids{};
+    std::vector<pike::ai::ScopedModel> scoped_models{};
+    bool prefer_unqualified_model_id{false};
+    std::string active_model_fallback{};
+    std::string provider_fallback{};
+    std::string workspace_root_fallback{};
+    std::string session_dir_fallback{};
+  };
+
+  struct EventSink {
+    std::function<void(const pike::session::ReadModelEvent&)> on_event{};
+    std::function<void(std::uint64_t req_id, bool ok,
+                       const std::optional<pike::Error>& error)>
+        on_command_ack{};
+    std::function<void(const pike::Error& error, bool disconnected)> on_error{};
+    std::function<void(std::vector<pike::ai::ModelInfo>)> on_models_updated{};
+  };
+
+  using ModelRefreshCallback = std::move_only_function<void(
+      pike::Result<std::vector<pike::ai::ModelInfo>>)>;
+
+  virtual ~SessionTransport() = default;
+
+  [[nodiscard]] virtual pike::EventLoop& Loop() noexcept = 0;
+  [[nodiscard]] virtual bool IsRemote() const noexcept = 0;
+  [[nodiscard]] virtual bool IsConnected() const noexcept = 0;
+
+  // Returns the initial snapshot and catalog metadata observed when the
+  // transport opened/attached. Called once by `SessionChannel` before `Start`.
+  [[nodiscard]] virtual InitialState LoadInitialState() const = 0;
+
+  // Registers `SessionChannel`'s single push sink on the transport.
+  virtual void Start(EventSink sink) = 0;
+
+  // Submits `command` over the transport and returns its correlation `req_id`
+  // (0 for synchronous local transports without async acks).
+  [[nodiscard]] virtual pike::Result<std::uint64_t> Submit(
+      const pike::session::SessionCommand& command) = 0;
+
+  // Refreshes the model catalog asynchronously on `Loop()`.
+  [[nodiscard]] virtual pike::AsyncOp RefreshModels(
+      ModelRefreshCallback on_complete) = 0;
+
+  // Detaches the transport cleanly without terminating remote daemon sessions.
+  virtual void Disconnect() = 0;
+
+  // Optional transport-owned live metadata (default-implemented so minimal
+  // transports and test doubles need not override them).
+  [[nodiscard]] virtual std::optional<pike::ai::ModelInfo>
+  ResolveCurrentModelInfo() const {
+    return std::nullopt;
+  }
+  [[nodiscard]] virtual std::vector<std::string> ActiveToolNames() const {
+    return {};
+  }
+  [[nodiscard]] virtual const std::vector<std::string>& StartupDiagnostics()
+      const noexcept {
+    static const std::vector<std::string> kEmpty{};
+    return kEmpty;
+  }
+  [[nodiscard]] virtual bool McpStartupPending() const noexcept {
+    return false;
+  }
+  virtual void OnScopedModelsChanged(
+      const std::vector<pike::ai::ScopedModel>& /*scoped*/) {}
+  [[nodiscard]] virtual std::optional<std::vector<pike::ai::ScopedModel>>
+  SyncedScopedModels() const {
+    return std::nullopt;
+  }
+};
+
+// Concrete transport-agnostic client channel between interactive/headless
+// frontends (`pike_tui`, `pike exec --connect`) and `WorkspaceEngine`
+// (ADR-0001, ADR-0002, ADR-0007).
 class SessionChannel {
  public:
   using EventCallback =
@@ -67,169 +148,72 @@ class SessionChannel {
   using ModelCycleResult = FrontendRuntime::ModelCycleResult;
   using ModelRefreshCallback = FrontendRuntime::ModelRefreshCallback;
 
-  virtual ~SessionChannel() = default;
+  // Constructs a `SessionChannel` over any `SessionTransport` implementation.
+  [[nodiscard]] static std::unique_ptr<SessionChannel> Create(
+      std::unique_ptr<SessionTransport> transport);
 
-  [[nodiscard]] virtual pike::EventLoop& Loop() noexcept = 0;
-  [[nodiscard]] virtual bool IsRemote() const noexcept = 0;
-  [[nodiscard]] virtual bool IsConnected() const noexcept = 0;
-
-  [[nodiscard]] virtual const pike::session::ReadModelBase& Snapshot()
-      const = 0;
-  [[nodiscard]] virtual pike::Result<void> Submit(
-      const pike::session::SessionCommand& command) = 0;
-  [[nodiscard]] virtual ChannelSubscription Subscribe(
-      EventCallback callback) = 0;
-  [[nodiscard]] virtual ChannelSubscription SubscribeErrors(
-      ErrorCallback callback) {
-    (void)callback;
-    return {};
-  }
-
-  [[nodiscard]] virtual const std::vector<pike::ai::ModelInfo>&
-  AvailableModels() const noexcept = 0;
-  [[nodiscard]] virtual const std::vector<std::string>& ModelIds()
-      const noexcept = 0;
-  [[nodiscard]] virtual const std::vector<pike::ai::ScopedModel>& ScopedModels()
-      const noexcept = 0;
-  virtual void SetScopedModels(std::vector<pike::ai::ScopedModel> scoped) = 0;
-
-  [[nodiscard]] virtual std::optional<pike::ai::ModelInfo> CurrentModelInfo()
-      const = 0;
-  [[nodiscard]] virtual std::vector<pike::ai::ThinkingLevel>
-  AvailableThinkingLevels() const = 0;
-
-  [[nodiscard]] virtual pike::Result<void> SwitchModel(
-      std::string_view model) = 0;
-  [[nodiscard]] virtual pike::Result<std::optional<ModelCycleResult>>
-  CycleModel(bool backward = false) = 0;
-  [[nodiscard]] virtual pike::Result<std::optional<pike::ai::ThinkingLevel>>
-  CycleThinkingLevel() = 0;
-  [[nodiscard]] virtual pike::AsyncOp RefreshModels(
-      ModelRefreshCallback on_complete = {}) = 0;
-
-  [[nodiscard]] virtual std::string_view ActiveModel() const noexcept = 0;
-  [[nodiscard]] virtual std::string_view ProviderName() const noexcept = 0;
-  [[nodiscard]] virtual std::string_view WorkspaceRoot() const noexcept = 0;
-  [[nodiscard]] virtual std::string_view SessionDir() const noexcept = 0;
-  [[nodiscard]] virtual std::vector<std::string> ActiveToolNames() const = 0;
-  [[nodiscard]] virtual const std::vector<std::string>& StartupDiagnostics()
-      const noexcept = 0;
-  [[nodiscard]] virtual bool McpStartupPending() const noexcept = 0;
-
-  // Detaches the client channel without terminating remote daemon sessions.
-  virtual void Disconnect() = 0;
-};
-
-// Direct in-process SessionChannel backed by FrontendRuntime / WorkspaceEngine.
-class InProcessSessionChannel final : public SessionChannel {
- public:
-  explicit InProcessSessionChannel(FrontendRuntime& runtime) noexcept;
-  ~InProcessSessionChannel() override;
-
-  InProcessSessionChannel(const InProcessSessionChannel&) = delete;
-  InProcessSessionChannel& operator=(const InProcessSessionChannel&) = delete;
-  InProcessSessionChannel(InProcessSessionChannel&&) = delete;
-  InProcessSessionChannel& operator=(InProcessSessionChannel&&) = delete;
-
-  pike::EventLoop& Loop() noexcept override;
-  bool IsRemote() const noexcept override;
-  bool IsConnected() const noexcept override;
-
-  const pike::session::ReadModelBase& Snapshot() const override;
-  pike::Result<void> Submit(
-      const pike::session::SessionCommand& command) override;
-  ChannelSubscription Subscribe(EventCallback callback) override;
-  ChannelSubscription SubscribeErrors(ErrorCallback callback) override;
-
-  const std::vector<pike::ai::ModelInfo>& AvailableModels()
-      const noexcept override;
-  const std::vector<std::string>& ModelIds() const noexcept override;
-  const std::vector<pike::ai::ScopedModel>& ScopedModels()
-      const noexcept override;
-  void SetScopedModels(std::vector<pike::ai::ScopedModel> scoped) override;
-
-  std::optional<pike::ai::ModelInfo> CurrentModelInfo() const override;
-  std::vector<pike::ai::ThinkingLevel> AvailableThinkingLevels() const override;
-
-  pike::Result<void> SwitchModel(std::string_view model) override;
-  pike::Result<std::optional<ModelCycleResult>> CycleModel(
-      bool backward = false) override;
-  pike::Result<std::optional<pike::ai::ThinkingLevel>> CycleThinkingLevel()
-      override;
-  pike::AsyncOp RefreshModels(ModelRefreshCallback on_complete = {}) override;
-
-  std::string_view ActiveModel() const noexcept override;
-  std::string_view ProviderName() const noexcept override;
-  std::string_view WorkspaceRoot() const noexcept override;
-  std::string_view SessionDir() const noexcept override;
-  std::vector<std::string> ActiveToolNames() const override;
-  const std::vector<std::string>& StartupDiagnostics() const noexcept override;
-  bool McpStartupPending() const noexcept override;
-
-  void Disconnect() override;
-
- private:
-  FrontendRuntime& runtime_;
-  bool connected_{true};
-};
-
-// Remote AF_UNIX stream client attached to a running `pike daemon` instance.
-class UnixSocketSessionChannel final : public SessionChannel {
- public:
-  ~UnixSocketSessionChannel() override;
-
-  UnixSocketSessionChannel(const UnixSocketSessionChannel&) = delete;
-  UnixSocketSessionChannel& operator=(const UnixSocketSessionChannel&) = delete;
-  UnixSocketSessionChannel(UnixSocketSessionChannel&&) = delete;
-  UnixSocketSessionChannel& operator=(UnixSocketSessionChannel&&) = delete;
+  // Creates an in-process `SessionChannel` backed by `FrontendRuntime`.
+  [[nodiscard]] static std::unique_ptr<SessionChannel> CreateInProcess(
+      FrontendRuntime& runtime);
 
   // Connects to `socket_path` (or default XDG runtime daemon.sock when empty),
-  // attaches/opens `spec` in the daemon's WorkspaceEngine, and synchronizes the
-  // initial ReadModelBase snapshot.
-  [[nodiscard]] static pike::Result<std::unique_ptr<UnixSocketSessionChannel>>
-  Connect(pike::EventLoop& loop, std::string_view socket_path,
-          pike::session::SessionOpenSpec spec);
+  // attaches/opens `spec` in the daemon's `WorkspaceEngine`, and returns a
+  // synchronized remote `SessionChannel`.
+  [[nodiscard]] static pike::Result<std::unique_ptr<SessionChannel>>
+  ConnectUnixSocket(pike::EventLoop& loop, std::string_view socket_path,
+                    pike::session::SessionOpenSpec spec);
 
-  pike::EventLoop& Loop() noexcept override;
-  bool IsRemote() const noexcept override;
-  bool IsConnected() const noexcept override;
+  ~SessionChannel();
 
-  const pike::session::ReadModelBase& Snapshot() const override;
-  pike::Result<void> Submit(
-      const pike::session::SessionCommand& command) override;
-  ChannelSubscription Subscribe(EventCallback callback) override;
-  ChannelSubscription SubscribeErrors(ErrorCallback callback) override;
+  SessionChannel(const SessionChannel&) = delete;
+  SessionChannel& operator=(const SessionChannel&) = delete;
+  SessionChannel(SessionChannel&&) = delete;
+  SessionChannel& operator=(SessionChannel&&) = delete;
 
-  const std::vector<pike::ai::ModelInfo>& AvailableModels()
-      const noexcept override;
-  const std::vector<std::string>& ModelIds() const noexcept override;
-  const std::vector<pike::ai::ScopedModel>& ScopedModels()
-      const noexcept override;
-  void SetScopedModels(std::vector<pike::ai::ScopedModel> scoped) override;
+  [[nodiscard]] pike::EventLoop& Loop() noexcept;
+  [[nodiscard]] bool IsRemote() const noexcept;
+  [[nodiscard]] bool IsConnected() const noexcept;
 
-  std::optional<pike::ai::ModelInfo> CurrentModelInfo() const override;
-  std::vector<pike::ai::ThinkingLevel> AvailableThinkingLevels() const override;
+  [[nodiscard]] const pike::session::ReadModelBase& Snapshot() const;
+  [[nodiscard]] pike::Result<void> Submit(
+      const pike::session::SessionCommand& command);
+  [[nodiscard]] ChannelSubscription Subscribe(EventCallback callback);
+  [[nodiscard]] ChannelSubscription SubscribeErrors(ErrorCallback callback);
 
-  pike::Result<void> SwitchModel(std::string_view model) override;
-  pike::Result<std::optional<ModelCycleResult>> CycleModel(
-      bool backward = false) override;
-  pike::Result<std::optional<pike::ai::ThinkingLevel>> CycleThinkingLevel()
-      override;
-  pike::AsyncOp RefreshModels(ModelRefreshCallback on_complete = {}) override;
+  [[nodiscard]] const std::vector<pike::ai::ModelInfo>& AvailableModels()
+      const noexcept;
+  [[nodiscard]] const std::vector<std::string>& ModelIds() const noexcept;
+  [[nodiscard]] const std::vector<pike::ai::ScopedModel>& ScopedModels()
+      const noexcept;
+  void SetScopedModels(std::vector<pike::ai::ScopedModel> scoped);
 
-  std::string_view ActiveModel() const noexcept override;
-  std::string_view ProviderName() const noexcept override;
-  std::string_view WorkspaceRoot() const noexcept override;
-  std::string_view SessionDir() const noexcept override;
-  std::vector<std::string> ActiveToolNames() const override;
-  const std::vector<std::string>& StartupDiagnostics() const noexcept override;
-  bool McpStartupPending() const noexcept override;
+  [[nodiscard]] std::optional<pike::ai::ModelInfo> CurrentModelInfo() const;
+  [[nodiscard]] std::vector<pike::ai::ThinkingLevel> AvailableThinkingLevels()
+      const;
 
-  void Disconnect() override;
+  [[nodiscard]] pike::Result<void> SwitchModel(std::string_view model);
+  [[nodiscard]] pike::Result<std::optional<ModelCycleResult>> CycleModel(
+      bool backward = false);
+  [[nodiscard]] pike::Result<std::optional<pike::ai::ThinkingLevel>>
+  CycleThinkingLevel();
+  [[nodiscard]] pike::AsyncOp RefreshModels(
+      ModelRefreshCallback on_complete = {});
+
+  [[nodiscard]] std::string_view ActiveModel() const noexcept;
+  [[nodiscard]] std::string_view ProviderName() const noexcept;
+  [[nodiscard]] std::string_view WorkspaceRoot() const noexcept;
+  [[nodiscard]] std::string_view SessionDir() const noexcept;
+  [[nodiscard]] std::vector<std::string> ActiveToolNames() const;
+  [[nodiscard]] const std::vector<std::string>& StartupDiagnostics()
+      const noexcept;
+  [[nodiscard]] bool McpStartupPending() const noexcept;
+
+  // Detaches the client channel without terminating remote daemon sessions.
+  void Disconnect();
 
  private:
   struct Impl;
-  explicit UnixSocketSessionChannel(std::unique_ptr<Impl> impl) noexcept;
+  explicit SessionChannel(std::unique_ptr<Impl> impl) noexcept;
   std::unique_ptr<Impl> impl_;
 };
 

@@ -3548,92 +3548,38 @@ TEST_CASE(
 TEST_CASE(
     "TuiController: remote SessionChannel renders subagent + approval dock, "
     "handles y/a/n approval keys, and detaches cleanly without stopping run") {
-  class FakeRemoteChannel final : public pike::frontend::SessionChannel {
+  class FakeRemoteTransport final : public pike::frontend::SessionTransport {
    public:
-    explicit FakeRemoteChannel(pike::EventLoop& loop) : loop_(loop) {
-      base_.session_id = "sess-remote-12345678";
-      base_.cwd = "/tmp/remote-ws";
-      base_.provider = "mock";
-      base_.model = "mock-pro";
-      base_.status = pike::session::SessionStatus::kRunning;
-    }
+    explicit FakeRemoteTransport(pike::EventLoop& loop) : loop_(loop) {}
 
     pike::EventLoop& Loop() noexcept override { return loop_; }
     bool IsRemote() const noexcept override { return true; }
     bool IsConnected() const noexcept override { return connected_; }
-    const pike::session::ReadModelBase& Snapshot() const override {
-      return base_;
+
+    InitialState LoadInitialState() const override {
+      InitialState init{};
+      init.snapshot.session_id = "sess-remote-12345678";
+      init.snapshot.cwd = "/tmp/remote-ws";
+      init.snapshot.provider = "mock";
+      init.snapshot.model = "mock-pro";
+      init.snapshot.status = pike::session::SessionStatus::kRunning;
+      return init;
     }
 
-    pike::Result<void> Submit(
+    void Start(EventSink sink) override { sink_ = std::move(sink); }
+
+    pike::Result<std::uint64_t> Submit(
         const pike::session::SessionCommand& command) override {
       submitted.push_back(command);
-      return pike::Ok();
+      return next_req_id_++;
     }
 
-    pike::frontend::ChannelSubscription Subscribe(
-        EventCallback callback) override {
-      cb_ = std::move(callback);
-      return pike::frontend::ChannelSubscription{[this]() { cb_ = {}; }};
-    }
-
-    pike::frontend::ChannelSubscription SubscribeErrors(
-        ErrorCallback callback) override {
-      err_cb_ = std::move(callback);
-      return pike::frontend::ChannelSubscription{[this]() { err_cb_ = {}; }};
-    }
-
-    const std::vector<pike::ai::ModelInfo>& AvailableModels()
-        const noexcept override {
-      return models_;
-    }
-    const std::vector<std::string>& ModelIds() const noexcept override {
-      return model_ids_;
-    }
-    const std::vector<pike::ai::ScopedModel>& ScopedModels()
-        const noexcept override {
-      return scoped_;
-    }
-    void SetScopedModels(std::vector<pike::ai::ScopedModel> s) override {
-      scoped_ = std::move(s);
-    }
-    std::optional<pike::ai::ModelInfo> CurrentModelInfo() const override {
-      return std::nullopt;
-    }
-    std::vector<pike::ai::ThinkingLevel> AvailableThinkingLevels()
-        const override {
-      return {pike::ai::ThinkingLevel::kOff};
-    }
-    pike::Result<void> SwitchModel(std::string_view) override {
-      return pike::Ok();
-    }
-    pike::Result<std::optional<ModelCycleResult>> CycleModel(bool) override {
-      return std::optional<ModelCycleResult>{std::nullopt};
-    }
-    pike::Result<std::optional<pike::ai::ThinkingLevel>> CycleThinkingLevel()
-        override {
-      return std::optional<pike::ai::ThinkingLevel>{std::nullopt};
-    }
     pike::AsyncOp RefreshModels(ModelRefreshCallback cb) override {
-      if (cb) cb(0);
+      if (cb) {
+        cb(std::vector<pike::ai::ModelInfo>{});
+      }
       return {};
     }
-    std::string_view ActiveModel() const noexcept override {
-      return base_.model;
-    }
-    std::string_view ProviderName() const noexcept override {
-      return base_.provider;
-    }
-    std::string_view WorkspaceRoot() const noexcept override {
-      return base_.cwd;
-    }
-    std::string_view SessionDir() const noexcept override { return {}; }
-    std::vector<std::string> ActiveToolNames() const override { return {}; }
-    const std::vector<std::string>& StartupDiagnostics()
-        const noexcept override {
-      return diags_;
-    }
-    bool McpStartupPending() const noexcept override { return false; }
 
     void Disconnect() override {
       connected_ = false;
@@ -3641,11 +3587,10 @@ TEST_CASE(
     }
 
     void PushPatch(pike::session::ReadModelPatchPayload payload) {
-      pike::session::ReadModelPatch patch{.revision = ++rev_,
-                                          .payload = std::move(payload)};
-      pike::session::ApplyReadModelPatchInPlace(base_, patch);
-      if (cb_) {
-        cb_(pike::session::ReadModelEvent{std::move(patch)});
+      if (sink_.on_event) {
+        sink_.on_event(
+            pike::session::ReadModelEvent{pike::session::ReadModelPatch{
+                .revision = ++rev_, .payload = std::move(payload)}});
       }
     }
 
@@ -3653,8 +3598,8 @@ TEST_CASE(
       if (disconnected) {
         connected_ = false;
       }
-      if (err_cb_) {
-        err_cb_(err, disconnected);
+      if (sink_.on_error) {
+        sink_.on_error(err, disconnected);
       }
     }
 
@@ -3665,17 +3610,15 @@ TEST_CASE(
     pike::EventLoop& loop_;
     bool connected_{true};
     std::uint64_t rev_{1};
-    pike::session::ReadModelBase base_{};
-    EventCallback cb_{};
-    ErrorCallback err_cb_{};
-    std::vector<pike::ai::ModelInfo> models_{};
-    std::vector<std::string> model_ids_{};
-    std::vector<pike::ai::ScopedModel> scoped_{};
-    std::vector<std::string> diags_{};
+    std::uint64_t next_req_id_{1};
+    EventSink sink_{};
   };
 
   pike::EventLoop loop;
-  FakeRemoteChannel channel{loop};
+  auto owned_transport = std::make_unique<FakeRemoteTransport>(loop);
+  FakeRemoteTransport& transport = *owned_transport;
+  auto channel =
+      pike::frontend::SessionChannel::Create(std::move(owned_transport));
   std::string rendered_bytes;
   DifferentialRenderer renderer(
       -1, TuiMode::kFullscreen,
@@ -3686,14 +3629,14 @@ TEST_CASE(
   opts.tui_mode = "fullscreen";
   opts.use_theme = "dark";
 
-  TuiController ctrl{channel, renderer, host, opts};
+  TuiController ctrl{*channel, renderer, host, opts};
   ctrl.Start();
   CHECK(pike::tui::StripAnsi(rendered_bytes).find("[daemon]") !=
         std::string::npos);
 
   // 1. SubagentStateChanged renders in the dock.
   rendered_bytes.clear();
-  channel.PushPatch(pike::session::SubagentStateChanged{
+  transport.PushPatch(pike::session::SubagentStateChanged{
       .subagent = pike::session::ActiveSubagent{
           .agent_id = "sub-explore-99",
           .role = "explore",
@@ -3706,7 +3649,7 @@ TEST_CASE(
   // 2. ApprovalRequested renders [y]/[a]/[n] prompt and single-key 'a' submits
   //    ResolveApproval{kApproveForSession}.
   rendered_bytes.clear();
-  channel.PushPatch(pike::session::ApprovalRequested{
+  transport.PushPatch(pike::session::ApprovalRequested{
       .approval = pike::session::PendingApproval{
           .approval_id = "ap-1",
           .tool_call_id = "tc-1",
@@ -3718,17 +3661,17 @@ TEST_CASE(
         std::string::npos);
 
   TypeText(ctrl, "a");
-  REQUIRE(channel.submitted.size() == 1);
+  REQUIRE(transport.submitted.size() == 1);
   const auto* resolved =
-      std::get_if<pike::session::ResolveApproval>(&channel.submitted[0]);
+      std::get_if<pike::session::ResolveApproval>(&transport.submitted[0]);
   REQUIRE(resolved != nullptr);
   CHECK(resolved->approval_id == "ap-1");
   CHECK(resolved->decision ==
         pike::session::ApprovalDecision::kApproveForSession);
 
   // `/approve` and `/reject` slash commands also carry explicit `approval_id`.
-  channel.submitted.clear();
-  channel.PushPatch(pike::session::ApprovalRequested{
+  transport.submitted.clear();
+  transport.PushPatch(pike::session::ApprovalRequested{
       .approval = pike::session::PendingApproval{
           .approval_id = "ap-slash-2",
           .tool_call_id = "tc-2",
@@ -3738,34 +3681,34 @@ TEST_CASE(
       }});
   TypeText(ctrl, "/approve");
   PressKey(ctrl, Key::kEnter);
-  REQUIRE(channel.submitted.size() == 1);
+  REQUIRE(transport.submitted.size() == 1);
   const auto* slash_approved =
-      std::get_if<pike::session::ResolveApproval>(&channel.submitted[0]);
+      std::get_if<pike::session::ResolveApproval>(&transport.submitted[0]);
   REQUIRE(slash_approved != nullptr);
   CHECK(slash_approved->approval_id == "ap-slash-2");
   CHECK(slash_approved->decision ==
         pike::session::ApprovalDecision::kApproveOnce);
 
-  channel.submitted.clear();
+  transport.submitted.clear();
   TypeText(ctrl, "/reject");
   PressKey(ctrl, Key::kEnter);
-  REQUIRE(channel.submitted.size() == 1);
+  REQUIRE(transport.submitted.size() == 1);
   const auto* slash_rejected =
-      std::get_if<pike::session::ResolveApproval>(&channel.submitted[0]);
+      std::get_if<pike::session::ResolveApproval>(&transport.submitted[0]);
   REQUIRE(slash_rejected != nullptr);
   CHECK(slash_rejected->approval_id == "ap-slash-2");
   CHECK(slash_rejected->decision == pike::session::ApprovalDecision::kReject);
 
   // Remote command errors and unexpected daemon disconnects surface via
   // SubscribeErrors.
-  channel.PushError(pike::MakeError(pike::ErrorCode::kInvalidArgument,
-                                    "cannot switch branch while busy"),
-                    /*disconnected=*/false);
+  transport.PushError(pike::MakeError(pike::ErrorCode::kInvalidArgument,
+                                      "cannot switch branch while busy"),
+                      /*disconnected=*/false);
   CHECK(ctrl.StatusMessage().find("cannot switch branch while busy") !=
         std::string::npos);
 
   rendered_bytes.clear();
-  channel.PushError(
+  transport.PushError(
       pike::MakeError(pike::ErrorCode::kIoError, "socket closed by peer"),
       /*disconnected=*/true);
   CHECK(ctrl.StatusMessage().find("disconnected from daemon") !=
@@ -3775,13 +3718,13 @@ TEST_CASE(
 
   // 3. `/detach` while remote run is active disconnects cleanly WITHOUT sending
   //    InterruptRun or CloseSession!
-  channel.submitted.clear();
+  transport.submitted.clear();
   TypeText(ctrl, "/detach");
   PressKey(ctrl, Key::kEnter);
   CHECK(ctrl.ExitRequested());
   CHECK(ctrl.ExitCode() == 0);
-  CHECK(channel.disconnect_calls == 1);
-  CHECK(channel.submitted.empty());
+  CHECK(transport.disconnect_calls == 1);
+  CHECK(transport.submitted.empty());
 
   ctrl.Stop();
 }

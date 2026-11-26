@@ -427,7 +427,7 @@ int RunPrintMode(const PrintOptions& options) {
 
   if (options.connect_socket.has_value()) {
     pike::EventLoop loop;
-    auto remote = pike::frontend::UnixSocketSessionChannel::Connect(
+    auto remote = pike::frontend::SessionChannel::ConnectUnixSocket(
         loop, *options.connect_socket, options.runtime.session);
     if (!remote.has_value()) {
       WriteStderr(pike::FormatError(remote.error()));
@@ -447,8 +447,8 @@ int RunPrintMode(const PrintOptions& options) {
     return 2;
   }
 
-  pike::frontend::InProcessSessionChannel channel{**runtime};
-  return RunPrintOverChannel(channel, options, runtime->get());
+  auto channel = pike::frontend::SessionChannel::CreateInProcess(**runtime);
+  return RunPrintOverChannel(*channel, options, runtime->get());
 }
 
 }  // namespace pike::cli

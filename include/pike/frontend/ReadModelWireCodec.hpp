@@ -17,12 +17,12 @@
 namespace pike::frontend {
 
 // Maximum inbound single-line NDJSON frame size (32 MiB) enforced across
-// `DaemonServer`, `UnixSocketSessionChannel`, and `RunAcpStdio`.
+// `DaemonServer`, `SessionChannel::ConnectUnixSocket`, and `RunAcpStdio`.
 inline constexpr std::size_t kMaxDaemonFrameBytes =
     std::size_t{32} * 1024U * 1024U;
 
 // Compact single-line NDJSON codec for `ReadModelEvent` (`pike exec --json`)
-// and native `DaemonServer` <-> `UnixSocketSessionChannel` protocol frames.
+// and native `DaemonServer` <-> remote `SessionChannel` protocol frames.
 
 [[nodiscard]] std::string SerializeReadModelEventJson(
     const pike::session::ReadModelEvent& event);
