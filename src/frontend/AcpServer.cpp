@@ -25,7 +25,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -315,23 +314,11 @@ struct AcpServer::Impl {
     std::string approval_id{};
   };
 
-  // An unresolved ACP `session/prompt` request. `queued_id` is 0 when the
-  // prompt started a run directly; otherwise it is the `QueuedPrompt::id` the
-  // coordinator assigned when the prompt was queued behind an active run. The
-  // raw (unexpanded) prompt is kept so a re-kick never re-expands an already
-  // expanded skill / prompt template.
-  struct PendingAcpPrompt {
-    std::string rpc_id{};
-    std::uint64_t queued_id{0};
-    std::string raw_prompt{};
-    std::vector<pike::ai::ImageBlock> images{};
-  };
-
   struct AttachedSession {
     std::string session_id{};
     pike::session::SessionCoordinator* coordinator{nullptr};
     pike::session::ReadModelSubscription sub{};
-    std::deque<PendingAcpPrompt> pending_prompts{};
+    std::optional<std::string> active_prompt_rpc_id{};
   };
 
   pike::session::WorkspaceEngine& engine;
@@ -361,7 +348,7 @@ struct AcpServer::Impl {
     *alive = false;
     for (auto& [_, sess] : attached) {
       sess->sub.Reset();
-      DrainPendingPromptsAsCancelled(*sess);
+      CancelActivePrompt(*sess);
     }
     attached.clear();
     pending_permissions.clear();
@@ -427,65 +414,16 @@ struct AcpServer::Impl {
     }
   }
 
-  void DrainPendingPromptsAsCancelled(AttachedSession& sess) {
-    if (sess.pending_prompts.empty()) {
+  void CancelActivePrompt(AttachedSession& sess) {
+    if (!sess.active_prompt_rpc_id.has_value()) {
       return;
     }
+    const std::string rpc_id = std::move(*sess.active_prompt_rpc_id);
+    sess.active_prompt_rpc_id.reset();
     const std::string cancelled_json =
         glz::write_json(SessionPromptResultWire{.stopReason = "cancelled"})
             .value_or("{}");
-    while (!sess.pending_prompts.empty()) {
-      const std::string rpc_id = std::move(sess.pending_prompts.front().rpc_id);
-      sess.pending_prompts.pop_front();
-      SendResult(rpc_id, cancelled_json);
-    }
-  }
-
-  void FailQueueRestoration(AttachedSession& sess, std::string diagnostic) {
-    SendError("", kJsonRpcInternalError, diagnostic);
-    // Interrupt first: its Aborted notification only drains pending RPCs and
-    // never requeues them. Close afterwards so the terminal RunFinished patch
-    // cannot overwrite Closed with Idle and no new prompt can be admitted.
-    if (const pike::Status st = sess.coordinator->Submit(
-            pike::session::SessionCommand{pike::session::InterruptRun{}});
-        !st.has_value()) {
-      SendError("", kJsonRpcInternalError,
-                diagnostic + "; interrupt failed: " + st.error().message);
-    }
-    if (const pike::Status st = sess.coordinator->Submit(
-            pike::session::SessionCommand{pike::session::CloseSession{}});
-        !st.has_value()) {
-      SendError("", kJsonRpcInternalError,
-                diagnostic + "; session close failed: " + st.error().message);
-    }
-  }
-
-  // Submits an ACP-owned prompt and tracks `entry` until its run finishes.
-  // Returns the synchronous Submit status; on failure `entry` is untracked.
-  pike::Status SubmitAcpPrompt(AttachedSession& sess, PendingAcpPrompt entry,
-                               pike::session::PromptDelivery delivery) {
-    pike::session::SessionCommand command{pike::session::SubmitPrompt{
-        .prompt = entry.raw_prompt,
-        .images = entry.images,
-        .delivery = delivery,
-    }};
-    // A live subscriber or a synchronous adapter can finish the run inside
-    // Submit. Register the RPC first and let Submit set its ID before
-    // publishing.
-    const std::string rpc_id = entry.rpc_id;
-    sess.pending_prompts.push_back(std::move(entry));
-    const pike::Status st = sess.coordinator->Submit(
-        command, &sess.pending_prompts.back().queued_id);
-    if (!st.has_value()) {
-      for (auto it = sess.pending_prompts.begin();
-           it != sess.pending_prompts.end(); ++it) {
-        if (it->rpc_id == rpc_id) {
-          sess.pending_prompts.erase(it);
-          break;
-        }
-      }
-    }
-    return st;
+    SendResult(rpc_id, cancelled_json);
   }
 
   AcpModelsStateWire BuildModelsState(
@@ -738,129 +676,14 @@ struct AcpServer::Impl {
     }
   }
 
-  void ScheduleQueueReconciliation(
-      const std::string& session_id,
-      std::vector<pike::session::QueuedPrompt> expected) {
-    const std::shared_ptr<bool> alive_ref = alive;
-    (void)engine.Loop().ScheduleTimerAfter(
-        std::chrono::milliseconds{0},
-        [this, alive_ref, session_id, expected = std::move(expected)]() {
-          if (!*alive_ref) {
-            return;
-          }
-          const auto it = attached.find(session_id);
-          if (it == attached.end()) {
-            return;
-          }
-          ReconcileQueuedPrompts(*it->second, expected);
-        });
-  }
-
-  void ReconcileQueuedPrompts(
-      AttachedSession& sess,
-      const std::vector<pike::session::QueuedPrompt>& expected) {
-    if (sess.pending_prompts.empty() || sess.coordinator == nullptr) {
-      return;
-    }
-    const auto& snap = sess.coordinator->Snapshot();
-    if (snap.status == pike::session::SessionStatus::kRunning ||
-        snap.status == pike::session::SessionStatus::kClosed) {
-      return;
-    }
-    const std::vector<pike::session::QueuedPrompt> leftovers =
-        snap.queued_prompts;
-    if (leftovers.size() != expected.size() ||
-        !std::equal(leftovers.begin(), leftovers.end(), expected.begin(),
-                    [](const pike::session::QueuedPrompt& a,
-                       const pike::session::QueuedPrompt& b) {
-                      return a.id == b.id;
-                    })) {
-      // Another ACP subscriber already rebuilt this queue, or a newer queue
-      // state supersedes this deferred notification.
-      return;
-    }
-    if (leftovers.empty()) {
-      return;
-    }
-
-    if (const pike::Status st = sess.coordinator->Submit(
-            pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
-        !st.has_value()) {
-      FailQueueRestoration(sess, "queue restoration failed while clearing: " +
-                                     st.error().message);
-      return;
-    }
-    // Restore every later entry before starting the first. A synchronous
-    // adapter may finish the first run inside Submit; it must observe a full,
-    // stable queue rather than a half-rebuilt one.
-    for (std::size_t i = 1; i < leftovers.size(); ++i) {
-      const pike::session::QueuedPrompt& qp = leftovers[i];
-      const pike::Status st = sess.coordinator->Submit(
-          pike::session::SessionCommand{pike::session::SubmitPrompt{
-              .prompt = qp.raw_text,
-              .images = qp.images,
-              .delivery = qp.delivery,
-              .queue_only = true,
-              .restore_queued_id = qp.id,
-          }});
-      if (!st.has_value()) {
-        FailQueueRestoration(
-            sess, "queue restoration failed for queued prompt " +
-                      std::to_string(qp.id) + ": " + st.error().message);
-        return;
-      }
-    }
-    const pike::session::QueuedPrompt& first = leftovers.front();
-    if (const pike::Status st = sess.coordinator->Submit(
-            pike::session::SessionCommand{pike::session::SubmitPrompt{
-                .prompt = first.raw_text,
-                .images = first.images,
-                .delivery = first.delivery,
-            }});
-        !st.has_value()) {
-      FailQueueRestoration(
-          sess, "queue restoration failed while restarting prompt " +
-                    std::to_string(first.id) + ": " + st.error().message);
-    }
-  }
-
   void HandleRunFinished(AttachedSession& sess,
                          const pike::session::RunFinished& p) {
     ErasePendingPermissions(sess.session_id);
-    if (sess.pending_prompts.empty()) {
+    if (!sess.active_prompt_rpc_id.has_value()) {
       return;
     }
-
-    if (p.outcome == pike::session::RunOutcome::kAborted) {
-      if (sess.coordinator != nullptr) {
-        const auto& snap = sess.coordinator->Snapshot();
-        if (!snap.queued_prompts.empty()) {
-          (void)sess.coordinator->Submit(pike::session::SessionCommand{
-              pike::session::ClearQueuedPrompts{}});
-        }
-      }
-      DrainPendingPromptsAsCancelled(sess);
-      return;
-    }
-
-    // The finished run absorbed every pending ACP prompt that is no longer in
-    // the coordinator queue (`queued_id == 0` started the run itself). Match by
-    // `QueuedPrompt::id`, never by queue length: background notifications and
-    // other clients' prompts share the queue.
-    // Initialize rather than copy-assign: under GCC -O3 inlining, the
-    // std::vector copy-assignment path trips a -Wnull-dereference false
-    // positive on the (never null) destination range.
-    std::vector<pike::session::QueuedPrompt> leftovers =
-        sess.coordinator != nullptr
-            ? sess.coordinator->Snapshot().queued_prompts
-            : std::vector<pike::session::QueuedPrompt>{};
-    const auto still_queued = [&leftovers](std::uint64_t queued_id) {
-      return queued_id != 0 &&
-             std::any_of(leftovers.begin(), leftovers.end(),
-                         [queued_id](const pike::session::QueuedPrompt& qp) {
-                           return qp.id == queued_id;
-                         });
-    };
+    const std::string rpc_id = std::move(*sess.active_prompt_rpc_id);
+    sess.active_prompt_rpc_id.reset();
 
     SessionPromptResultWire res{
         .stopReason = MapAcpStopReason(p.outcome, p.finish_reason),
@@ -869,32 +692,7 @@ struct AcpServer::Impl {
         !p.error_message.empty()) {
       res.errorMessage = p.error_message;
     }
-    const std::string res_json = glz::write_json(res).value_or("{}");
-
-    std::vector<std::string> completed;
-    std::deque<PendingAcpPrompt> unabsorbed;
-    for (PendingAcpPrompt& entry : sess.pending_prompts) {
-      if (still_queued(entry.queued_id)) {
-        unabsorbed.push_back(std::move(entry));
-      } else {
-        completed.push_back(std::move(entry.rpc_id));
-      }
-    }
-    sess.pending_prompts.clear();
-    for (const std::string& rpc_id : completed) {
-      SendResult(rpc_id, res_json);
-    }
-
-    // Queued ACP prompts left behind by a run that ended early never drain on
-    // their own. Re-queue in order, re-submitting ACP prompts from their raw
-    // text (the queued copy is already expanded) and keeping other entries'
-    // raw text; the first ACP prompt starts the next run.
-    if (unabsorbed.empty() || sess.coordinator == nullptr) {
-      sess.pending_prompts = std::move(unabsorbed);
-      return;
-    }
-    sess.pending_prompts = std::move(unabsorbed);
-    ScheduleQueueReconciliation(sess.session_id, std::move(leftovers));
+    SendResult(rpc_id, glz::write_json(res).value_or("{}"));
   }
 
   void HandleSessionPatch(AttachedSession& sess,
@@ -1014,7 +812,7 @@ struct AcpServer::Impl {
             ErasePendingPermissions(sid);
           } else if constexpr (std::is_same_v<T, SessionClosed>) {
             ErasePendingPermissions(sid);
-            DrainPendingPromptsAsCancelled(sess);
+            CancelActivePrompt(sess);
           } else if constexpr (std::is_same_v<T, PromptAdmitted> ||
                                std::is_same_v<T, QueuedPromptsChanged> ||
                                std::is_same_v<T, RecordAppended> ||
@@ -1258,21 +1056,29 @@ struct AcpServer::Impl {
       SendError(id, kJsonRpcInvalidParams, "unknown session '" + sid + "'");
       return;
     }
-    const pike::Status st =
-        id.empty() ? sess->coordinator->Submit(pike::session::SessionCommand{
-                         pike::session::SubmitPrompt{
-                             .prompt = std::move(prompt_text),
-                             .images = std::move(images),
-                         }})
-                   : SubmitAcpPrompt(*sess,
-                                     PendingAcpPrompt{
-                                         .rpc_id = std::string{id},
-                                         .raw_prompt = std::move(prompt_text),
-                                         .images = std::move(images),
-                                     },
-                                     pike::session::PromptDelivery::kSteer);
+    if (sess->active_prompt_rpc_id.has_value()) {
+      SendError(id, kJsonRpcInvalidRequest, "Prompt already in progress");
+      return;
+    }
+    // A synchronous adapter can publish RunFinished inside Submit. Record the
+    // RPC id first so HandleRunFinished can resolve and clear it.
+    if (!id.empty()) {
+      sess->active_prompt_rpc_id = std::string{id};
+    }
+    const pike::Status st = sess->coordinator->Submit(
+        pike::session::SessionCommand{pike::session::SubmitPrompt{
+            .prompt = std::move(prompt_text),
+            .images = std::move(images),
+            .reject_if_busy = true,
+        }});
     if (!st.has_value()) {
-      SendError(id, kJsonRpcInvalidParams, st.error().message);
+      if (!id.empty() && sess->active_prompt_rpc_id == id) {
+        sess->active_prompt_rpc_id.reset();
+      }
+      const int rpc_code = st.error().code == pike::ErrorCode::kBusy
+                               ? kJsonRpcInvalidRequest
+                               : kJsonRpcInvalidParams;
+      SendError(id, rpc_code, st.error().message);
     }
   }
 
@@ -1302,11 +1108,9 @@ struct AcpServer::Impl {
     }
     ErasePendingPermissions(sid);
     (void)sess->coordinator->Submit(
-        pike::session::SessionCommand{pike::session::ClearQueuedPrompts{}});
-    (void)sess->coordinator->Submit(
         pike::session::SessionCommand{pike::session::InterruptRun{}});
     if (!sess->coordinator->HasActiveWork()) {
-      DrainPendingPromptsAsCancelled(*sess);
+      CancelActivePrompt(*sess);
     }
     if (!id.empty()) {
       SendResult(id, EmptyResultJson());

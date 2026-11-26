@@ -306,11 +306,10 @@ class SessionCoordinator {
   // return immediately while publishing ReadModel patches asynchronously as
   // the reactor advances; terminal Prompt Run outcomes (completed/aborted/
   // error, ADR-0003) are published via RunFinished on the Read Model stream.
-  // SubmitPrompt while a run is active queues (never rejects) the message.
-  // When supplied, queued_prompt_id is set before any live subscribers are
-  // notified. Zero means the command did not enqueue a prompt.
-  [[nodiscard]] pike::Result<void> Submit(
-      const SessionCommand& command, std::uint64_t* queued_prompt_id = nullptr);
+  // SubmitPrompt while a run is active queues the message unless
+  // `reject_if_busy` is set, in which case active work or pending queued
+  // prompts fail with ErrorCode::kBusy.
+  [[nodiscard]] pike::Result<void> Submit(const SessionCommand& command);
 
   // True while a Prompt Run, UserBash subprocess, or manual compaction is in
   // flight on the reactor.

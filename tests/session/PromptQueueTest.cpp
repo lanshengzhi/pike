@@ -762,3 +762,68 @@ TEST_CASE(
   REQUIRE(applied.has_value());
   CHECK(*applied == coordinator.Snapshot());
 }
+
+TEST_CASE(
+    "PromptQueue: SubmitPrompt with reject_if_busy fails with kBusy when work "
+    "or queued prompts exist") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  pike::tools::ToolPipeline pipeline{loop,
+                                     {.workspace_root = workspace.Path()}};
+
+  MockTurn failing;
+  failing.events = {TextDelta{.text = "partial"}};
+  failing.terminal_error =
+      pike::MakeError(pike::ErrorCode::kUpstreamServerError, "mock 500");
+  MockScript script;
+  script.turns = {
+      std::move(failing),
+      MockTurn{.events = {TextDelta{.text = "fresh"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  pike::session::ConversationHistory history{"s-reject-busy"};
+  SessionCoordinator coordinator{
+      loop, adapter, pipeline, history, {.model = "mock-model"}};
+
+  std::optional<pike::ErrorCode> mid_run_err;
+  bool queued_normal = false;
+  auto live = coordinator.Subscribe(512, [&](const ReadModelEvent& event) {
+    const auto* patch = std::get_if<ReadModelPatch>(&event);
+    if (patch == nullptr || mid_run_err.has_value()) {
+      return;
+    }
+    if (!std::holds_alternative<pike::session::AssistantTextDelta>(
+            patch->payload)) {
+      return;
+    }
+    const auto busy = coordinator.Submit(SessionCommand{
+        SubmitPrompt{.prompt = "blocked", .reject_if_busy = true}});
+    REQUIRE(!busy.has_value());
+    mid_run_err = busy.error().code;
+    queued_normal =
+        coordinator.Submit(SessionCommand{SubmitPrompt{.prompt = "queued"}})
+            .has_value();
+  });
+
+  const auto first =
+      pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"first"});
+  REQUIRE(!first.has_value());
+  CHECK(mid_run_err == pike::ErrorCode::kBusy);
+  CHECK(queued_normal);
+  REQUIRE(coordinator.Snapshot().queued_prompts.size() == 1);
+
+  // Even after the run stops, a leftover queued prompt still rejects
+  // `reject_if_busy` callers so foreign queued work is never silently absorbed.
+  const auto leftover_busy = coordinator.Submit(SessionCommand{
+      SubmitPrompt{.prompt = "still blocked", .reject_if_busy = true}});
+  REQUIRE(!leftover_busy.has_value());
+  CHECK(leftover_busy.error().code == pike::ErrorCode::kBusy);
+
+  REQUIRE(coordinator.Submit(SessionCommand{ClearQueuedPrompts{}}).has_value());
+  const auto second = pike::test::SubmitPromptAndWait(
+      loop, coordinator,
+      SubmitPrompt{.prompt = "clean", .reject_if_busy = true});
+  REQUIRE(second.has_value());
+  DrainPatches(live);
+}

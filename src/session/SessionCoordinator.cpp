@@ -830,33 +830,18 @@ void SessionCoordinator::Impl::PublishQueue(std::vector<QueuedPrompt> prompts) {
 }
 
 Result<void> SessionCoordinator::Impl::EnqueuePrompt(
-    const SubmitPrompt& command, std::uint64_t* queued_prompt_id) {
+    const SubmitPrompt& command) {
   if (broker.State().queued_prompts.size() >= config.max_queued_prompts) {
     return Fail(ErrorCode::kInvalidArgument, "prompt queue is full");
   }
   std::vector<QueuedPrompt> queued = broker.State().queued_prompts;
-  const std::uint64_t restored_id = command.restore_queued_id;
-  if (restored_id != 0 &&
-      (restored_id >= next_queued_prompt_id ||
-       std::any_of(queued.begin(), queued.end(),
-                   [restored_id](const QueuedPrompt& prompt) {
-                     return prompt.id == restored_id;
-                   }))) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "restored queued prompt id is invalid or already live");
-  }
-  const std::uint64_t id =
-      restored_id != 0 ? restored_id : next_queued_prompt_id++;
   queued.push_back(QueuedPrompt{
-      .id = id,
+      .id = next_queued_prompt_id++,
       .delivery = command.delivery,
       .text = ExpandUserPrompt(command.prompt),
       .raw_text = command.prompt,
       .images = command.images,
   });
-  if (queued_prompt_id != nullptr) {
-    *queued_prompt_id = id;
-  }
   PublishQueue(std::move(queued));
   return Ok();
 }
@@ -884,9 +869,13 @@ std::vector<QueuedPrompt> SessionCoordinator::Impl::TakeQueuedPrompts(
 }
 
 Result<void> SessionCoordinator::Impl::SubmitPromptRun(
-    const SubmitPrompt& command, std::uint64_t* queued_prompt_id) {
-  if (broker.State().status == SessionStatus::kRunning || command.queue_only) {
-    return EnqueuePrompt(command, queued_prompt_id);
+    const SubmitPrompt& command) {
+  if (command.reject_if_busy &&
+      (HasActiveWork() || !broker.State().queued_prompts.empty())) {
+    return Fail(ErrorCode::kBusy, "Prompt already in progress");
+  }
+  if (broker.State().status == SessionStatus::kRunning) {
+    return EnqueuePrompt(command);
   }
   const std::string expanded = ExpandUserPrompt(command.prompt);
   last_run_error.reset();
@@ -1355,11 +1344,7 @@ Result<void> SessionCoordinator::Impl::SubmitCloseSession() {
   return Ok();
 }
 
-Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command,
-                                              std::uint64_t* queued_prompt_id) {
-  if (queued_prompt_id != nullptr) {
-    *queued_prompt_id = 0;
-  }
+Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command) {
   const CommandAdmission admission = AdmissionFor(command);
   if (admission != CommandAdmission::kAlways &&
       broker.State().status == SessionStatus::kClosed) {
@@ -1370,10 +1355,10 @@ Result<void> SessionCoordinator::Impl::Submit(const SessionCommand& command,
                 "cannot execute command while work is active");
   }
   return std::visit(
-      [this, queued_prompt_id](const auto& value) -> Result<void> {
+      [this](const auto& value) -> Result<void> {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, SubmitPrompt>) {
-          return SubmitPromptRun(value, queued_prompt_id);
+          return SubmitPromptRun(value);
         } else if constexpr (std::is_same_v<T, InterruptRun>) {
           return SubmitInterruptRun();
         } else if constexpr (std::is_same_v<T, SwitchBranch>) {
@@ -1483,9 +1468,8 @@ SessionCoordinator::~SessionCoordinator() {
   impl_->gate->owner = nullptr;
 }
 
-Result<void> SessionCoordinator::Submit(const SessionCommand& command,
-                                        std::uint64_t* queued_prompt_id) {
-  return impl_->Submit(command, queued_prompt_id);
+Result<void> SessionCoordinator::Submit(const SessionCommand& command) {
+  return impl_->Submit(command);
 }
 
 bool SessionCoordinator::HasActiveWork() const noexcept {

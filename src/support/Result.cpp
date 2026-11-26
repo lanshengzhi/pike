@@ -133,6 +133,8 @@ std::string_view ErrorCodeName(ErrorCode code) noexcept {
       return "DatabaseError";
     case ErrorCode::kRecursionLimitExceeded:
       return "RecursionLimitExceeded";
+    case ErrorCode::kBusy:
+      return "Busy";
   }
   return "Unknown";
 }
@@ -209,6 +211,9 @@ ErrorCode ErrorCodeFromName(std::string_view name) noexcept {
   }
   if (name == "RecursionLimitExceeded") {
     return ErrorCode::kRecursionLimitExceeded;
+  }
+  if (name == "Busy") {
+    return ErrorCode::kBusy;
   }
   return ErrorCode::kUnknown;
 }

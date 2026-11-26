@@ -22,10 +22,9 @@ struct SubmitPrompt {
   std::string prompt{};
   std::vector<pike::ai::ImageBlock> images{};
   PromptDelivery delivery{PromptDelivery::kSteer};
-  bool queue_only{false};
-  // Nonzero only when rebuilding an existing queue entry: preserve its stable
-  // QueuedPrompt::id so other subscribers can reconcile the same RunFinished.
-  std::uint64_t restore_queued_id{0};
+  // When true, fail with ErrorCode::kBusy if any work is active or any queued
+  // prompt remains instead of enqueuing into Prompt Queue.
+  bool reject_if_busy{false};
 };
 
 struct ClearQueuedPrompts {

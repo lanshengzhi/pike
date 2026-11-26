@@ -35,6 +35,7 @@ enum class ErrorCode : std::uint32_t {
   kSandboxTimeout,
   kDatabaseError,
   kRecursionLimitExceeded,
+  kBusy,
 };
 
 struct ErrorFrame {

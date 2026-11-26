@@ -124,7 +124,7 @@ TEST_CASE("ErrorCodeName and ErrorCodeFromName round-trip") {
   SUBCASE(
       "every ErrorCode round-trips through ErrorCodeName and "
       "ErrorCodeFromName") {
-    constexpr std::array<pike::ErrorCode, 24> kAllCodes = {
+    constexpr std::array<pike::ErrorCode, 25> kAllCodes = {
         pike::ErrorCode::kUnknown,
         pike::ErrorCode::kInvalidArgument,
         pike::ErrorCode::kNotFound,
@@ -149,6 +149,7 @@ TEST_CASE("ErrorCodeName and ErrorCodeFromName round-trip") {
         pike::ErrorCode::kSandboxTimeout,
         pike::ErrorCode::kDatabaseError,
         pike::ErrorCode::kRecursionLimitExceeded,
+        pike::ErrorCode::kBusy,
     };
 
     for (const pike::ErrorCode code : kAllCodes) {

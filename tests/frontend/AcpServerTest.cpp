@@ -587,7 +587,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "AcpServer: FIFO pending_prompt_rpc_ids, Glaze escaping, permission "
+    "AcpServer: busy prompt rejection, Glaze escaping, permission "
     "cleanup on external resolution, and rich session/load replay") {
   pike::EventLoop loop;
   auto pool = pike::OffloadPool::CreateInline(loop);
@@ -636,48 +636,55 @@ TEST_CASE(
   CHECK(outbound[0]["result"]["modelId"].get_string() ==
         "mock/quote\"back\\line\nx");
 
-  // 2. Concurrent/queued `session/prompt` RPC IDs resolve in strict FIFO order
-  //    without overwriting or orphaning `"fifo-1"`.
+  // 2. Overlapping `session/prompt` while a turn is active is rejected with
+  //    JSON-RPC Invalid Request (-32600), leaving the active prompt unaffected.
   outbound.clear();
   acp.HandleLine(
       std::string{
-          R"({"jsonrpc":"2.0","id":"fifo-1","method":"session/prompt","params":{"sessionId":")"} +
+          R"({"jsonrpc":"2.0","id":"turn-1","method":"session/prompt","params":{"sessionId":")"} +
       sid + R"(","prompt":[{"type":"text","text":"first prompt"}]}})");
   REQUIRE(adapter.streams.size() == 1);
 
   acp.HandleLine(
       std::string{
-          R"({"jsonrpc":"2.0","id":"fifo-2","method":"session/prompt","params":{"sessionId":")"} +
-      sid + R"(","prompt":[{"type":"text","text":"second queued prompt"}]}})");
+          R"({"jsonrpc":"2.0","id":"turn-2","method":"session/prompt","params":{"sessionId":")"} +
+      sid + R"(","prompt":[{"type":"text","text":"overlapping prompt"}]}})");
 
-  // Finish Turn 0 -> SessionCoordinator drains `"fifo-2"` into Turn 1 -> finish
-  // Turn 1 -> RunFinished resolves both RPC IDs in FIFO order!
-  adapter.CompleteFront("reply one");
-  PumpUntil(loop, [&adapter]() { return adapter.streams.size() == 1; });
-  adapter.CompleteFront("reply two");
-  PumpUntil(loop, [&outbound]() {
-    int count = 0;
-    for (const auto& m : outbound) {
-      if (m.contains("id") && m["id"].is_string() &&
-          (m["id"].get_string() == "fifo-1" ||
-           m["id"].get_string() == "fifo-2")) {
-        ++count;
-      }
-    }
-    return count == 2;
-  });
-
-  std::vector<std::string> resolved_ids;
+  bool saw_busy_error = false;
   for (const auto& m : outbound) {
-    if (m.contains("id") && m["id"].is_string()) {
-      resolved_ids.push_back(m["id"].get_string());
-      CHECK(m["result"]["stopReason"].get_string() == "end_turn");
+    if (m.contains("id") && m["id"].is_string() &&
+        m["id"].get_string() == "turn-2" && m.contains("error")) {
+      CHECK(m["error"]["code"].get_number() == -32600.0);
+      CHECK(m["error"]["message"].get_string() == "Prompt already in progress");
+      saw_busy_error = true;
     }
   }
-  CHECK(resolved_ids == std::vector<std::string>{"fifo-1", "fifo-2"});
+  CHECK(saw_busy_error);
+  CHECK((*engine)->GetSession(sid)->Snapshot().queued_prompts.empty());
 
-  // 3. `session/cancel` resolves both active and queued prompt RPC IDs with
-  //    `cancelled`.
+  adapter.CompleteFront("reply one");
+  PumpUntil(loop, [&outbound]() {
+    for (const auto& m : outbound) {
+      if (m.contains("id") && m["id"].is_string() &&
+          m["id"].get_string() == "turn-1" && m.contains("result")) {
+        return true;
+      }
+    }
+    return false;
+  });
+
+  bool saw_turn_1 = false;
+  for (const auto& m : outbound) {
+    if (m.contains("id") && m["id"].is_string() &&
+        m["id"].get_string() == "turn-1") {
+      REQUIRE(m.contains("result"));
+      CHECK(m["result"]["stopReason"].get_string() == "end_turn");
+      saw_turn_1 = true;
+    }
+  }
+  CHECK(saw_turn_1);
+
+  // 3. `session/cancel` resolves the active prompt RPC ID with `cancelled`.
   outbound.clear();
   acp.HandleLine(
       std::string{
@@ -686,23 +693,17 @@ TEST_CASE(
   REQUIRE(adapter.streams.size() == 1);
   acp.HandleLine(
       std::string{
-          R"({"jsonrpc":"2.0","id":"can-2","method":"session/prompt","params":{"sessionId":")"} +
-      sid + R"(","prompt":[{"type":"text","text":"cancel queued"}]}})");
-  acp.HandleLine(
-      std::string{
           R"({"jsonrpc":"2.0","id":99,"method":"session/cancel","params":{"sessionId":")"} +
       sid + R"("}})");
   PumpUntil(loop, [&outbound]() {
-    int cancelled_prompts = 0;
     for (const auto& m : outbound) {
       if (m.contains("id") && m["id"].is_string() &&
-          (m["id"].get_string() == "can-1" ||
-           m["id"].get_string() == "can-2")) {
+          m["id"].get_string() == "can-1" && m.contains("result")) {
         CHECK(m["result"]["stopReason"].get_string() == "cancelled");
-        ++cancelled_prompts;
+        return true;
       }
     }
-    return cancelled_prompts == 2;
+    return false;
   });
 
   // 4. `PendingPermissionCount()` is cleaned up when an approval is resolved
@@ -883,11 +884,22 @@ std::optional<std::string> FindStopReason(const std::vector<glz::generic>& out,
   return std::nullopt;
 }
 
+std::optional<double> FindErrorCode(const std::vector<glz::generic>& out,
+                                    std::string_view rpc_id) {
+  for (const auto& m : out) {
+    if (m.contains("id") && m["id"].is_string() &&
+        m["id"].get_string() == rpc_id && m.contains("error")) {
+      return m["error"]["code"].get_number();
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 TEST_CASE(
-    "AcpServer: queued prompt RPC ids resolve by QueuedPrompt id, and an "
-    "errored run re-kicks queued ACP prompts from their raw text") {
+    "AcpServer: rejects busy prompts across clients, preserves foreign "
+    "PromptQueue on cancel, and recovers after error/cancel") {
   pike::EventLoop loop;
   auto pool = pike::OffloadPool::CreateInline(loop);
   REQUIRE(pool.has_value());
@@ -902,158 +914,7 @@ TEST_CASE(
   cfg.base_session_config.approval_mode =
       pike::session::ApprovalPolicyMode::kAutoApprove;
   cfg.base_session_config.recovery.max_retries = 0;
-  // `/relay` expands to `/target`; expanding twice would yield TARGET-BODY.
-  cfg.base_session_config.resources = pike::config::ResourceLoaderOptions{
-      .cwd = workspace.Path(),
-      .config_dir = workspace.Path() + "/agent",
-  };
-  pike::config::ResourceSnapshot resources;
-  resources.cwd = workspace.Path();
-  resources.prompt_templates = {
-      pike::config::PromptTemplate{.name = "relay", .content = "/target"},
-      pike::config::PromptTemplate{.name = "target", .content = "TARGET-BODY"},
-  };
-  cfg.base_session_config.initial_resources = std::move(resources);
 
-  auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
-  REQUIRE(engine.has_value());
-
-  std::vector<glz::generic> outbound;
-  AcpServer acp{**engine, adapter.CatalogModels(),
-                [&outbound](std::string_view line) {
-                  if (auto doc = ParseJson(line); doc.has_value()) {
-                    outbound.push_back(std::move(*doc));
-                  }
-                }};
-  acp.HandleLine(
-      std::string{
-          R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
-      workspace.Path() + R"("}})");
-  REQUIRE(outbound.size() == 1);
-  const std::string sid = outbound[0]["result"]["sessionId"].get_string();
-  pike::session::SessionCoordinator* coord = (*engine)->GetSession(sid);
-  REQUIRE(coord != nullptr);
-  const auto prompt_line = [&sid](std::string_view rpc_id,
-                                  std::string_view text) {
-    return std::string{R"({"jsonrpc":"2.0","id":")"} + std::string{rpc_id} +
-           R"(","method":"session/prompt","params":{"sessionId":")" + sid +
-           R"(","prompt":[{"type":"text","text":")" + std::string{text} +
-           R"("}]}})";
-  };
-
-  // 1. A non-ACP follow-up (background notification / other client) sharing
-  //    the queue must not skew which ACP prompts the errored run absorbed.
-  outbound.clear();
-  acp.HandleLine(prompt_line("q-1", "first"));
-  REQUIRE(adapter.streams.size() == 1);
-  acp.HandleLine(prompt_line("q-2", "steer me"));
-  REQUIRE(
-      coord
-          ->Submit(pike::session::SessionCommand{pike::session::SubmitPrompt{
-              .prompt = "side note",
-              .delivery = pike::session::PromptDelivery::kFollowUp,
-              .queue_only = true,
-          }})
-          .has_value());
-  REQUIRE(coord->Snapshot().queued_prompts.size() == 2);
-
-  adapter.CompleteFront("turn one");  // drains steering "q-2" into turn two
-  PumpUntil(loop, [&adapter]() { return adapter.streams.size() == 1; });
-  adapter.FailFront("boom");
-  PumpUntil(loop, [&outbound]() {
-    return FindStopReason(outbound, "q-1").has_value() &&
-           FindStopReason(outbound, "q-2").has_value();
-  });
-  CHECK(FindStopReason(outbound, "q-1") == "error");
-  CHECK(FindStopReason(outbound, "q-2") == "error");
-  CHECK(adapter.streams.empty());
-  REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
-  CHECK(coord->Snapshot().queued_prompts[0].text == "side note");
-  REQUIRE(coord
-              ->Submit(pike::session::SessionCommand{
-                  pike::session::ClearQueuedPrompts{}})
-              .has_value());
-
-  // 2. Re-kicking an unabsorbed queued ACP prompt after an errored run
-  //    re-submits its raw text, expanding the template exactly once.
-  outbound.clear();
-  acp.HandleLine(prompt_line("x-1", "start"));
-  REQUIRE(adapter.streams.size() == 1);
-  acp.HandleLine(prompt_line("x-2", "/relay"));
-  REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
-  CHECK(coord->Snapshot().queued_prompts[0].text == "/target");
-
-  adapter.FailFront("boom again");
-  PumpUntil(loop, [&outbound, &adapter]() {
-    return FindStopReason(outbound, "x-1").has_value() &&
-           adapter.streams.size() == 1 && adapter.prompts.size() == 4 &&
-           adapter.prompts.back().ends_with("/target");
-  });
-  CHECK(FindStopReason(outbound, "x-1") == "error");
-  CHECK_FALSE(FindStopReason(outbound, "x-2").has_value());
-  REQUIRE(adapter.prompts.size() == 4);
-  CHECK(adapter.prompts.back().ends_with("/target"));
-  CHECK(adapter.prompts.back().find("TARGET-BODY") == std::string::npos);
-
-  adapter.CompleteFront("relayed");
-  PumpUntil(loop, [&outbound]() {
-    return FindStopReason(outbound, "x-2").has_value();
-  });
-  CHECK(FindStopReason(outbound, "x-2") == "end_turn");
-
-  // 3. Rebuilding a shared queue preserves FIFO and raw text. The earlier
-  //    native `/relay` must run before the later ACP prompt, and neither may
-  //    be expanded twice into TARGET-BODY.
-  outbound.clear();
-  acp.HandleLine(prompt_line("y-1", "start shared rebuild"));
-  REQUIRE(adapter.streams.size() == 1);
-  REQUIRE(
-      coord
-          ->Submit(pike::session::SessionCommand{pike::session::SubmitPrompt{
-              .prompt = "/relay",
-              .delivery = pike::session::PromptDelivery::kSteer,
-              .queue_only = true,
-          }})
-          .has_value());
-  acp.HandleLine(prompt_line("y-2", "ACP re-kick"));
-  REQUIRE(coord->Snapshot().queued_prompts.size() == 2);
-  CHECK(coord->Snapshot().queued_prompts[0].text == "/target");
-
-  adapter.FailFront("shared rebuild failure");
-  PumpUntil(loop, [&outbound, &adapter]() {
-    return FindStopReason(outbound, "y-1").has_value() &&
-           adapter.streams.size() == 1 && adapter.prompts.size() == 6;
-  });
-  REQUIRE(adapter.prompts.size() == 6);
-  CHECK(adapter.prompts[5].ends_with("/target"));
-  CHECK(adapter.prompts[5].find("TARGET-BODY") == std::string::npos);
-  adapter.CompleteFront("native prompt complete");
-  PumpUntil(loop, [&adapter]() { return adapter.prompts.size() == 7; });
-  REQUIRE(adapter.prompts.size() == 7);
-  CHECK(adapter.prompts.back() == "ACP re-kick");
-
-  adapter.CompleteFront("ACP re-kick complete");
-  PumpUntil(loop, [&outbound]() {
-    return FindStopReason(outbound, "y-2").has_value();
-  });
-  CHECK(FindStopReason(outbound, "y-2") == "end_turn");
-}
-
-TEST_CASE(
-    "AcpServer: shared queue rebuild preserves other client RPC ownership") {
-  pike::EventLoop loop;
-  auto pool = pike::OffloadPool::CreateInline(loop);
-  REQUIRE(pool.has_value());
-  TempDir workspace;
-  ControllableStreamAdapter adapter;
-  WorkspaceEngine::Config cfg;
-  cfg.default_workspace_root = workspace.Path();
-  cfg.in_memory_store = true;
-  cfg.base_session_config.model = "mock-model";
-  cfg.base_session_config.provider = "mock";
-  cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kAutoApprove;
-  cfg.base_session_config.recovery.max_retries = 0;
   auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
   REQUIRE(engine.has_value());
 
@@ -1083,6 +944,7 @@ TEST_CASE(
       sid + R"(","replayHistory":false}})");
   pike::session::SessionCoordinator* coord = (*engine)->GetSession(sid);
   REQUIRE(coord != nullptr);
+
   const auto prompt_line = [&sid](std::string_view rpc_id,
                                   std::string_view text) {
     return std::string{R"({"jsonrpc":"2.0","id":")"} + std::string{rpc_id} +
@@ -1091,289 +953,164 @@ TEST_CASE(
            R"("}]}})";
   };
 
-  acp_a.HandleLine(prompt_line("a-root", "root"));
+  // 1. A second ACP client is rejected with -32600 while client A owns the run.
+  out_a.clear();
+  out_b.clear();
+  acp_a.HandleLine(prompt_line("a-1", "first"));
   REQUIRE(adapter.streams.size() == 1);
-  acp_a.HandleLine(prompt_line("a-next", "A queued"));
-  acp_b.HandleLine(prompt_line("b-next", "B queued"));
-  REQUIRE(coord->Snapshot().queued_prompts.size() == 2);
-  const std::uint64_t b_queued_id = coord->Snapshot().queued_prompts[1].id;
+  acp_b.HandleLine(prompt_line("b-1", "concurrent from B"));
+  CHECK(FindErrorCode(out_b, "b-1") == -32600.0);
+  CHECK(coord->Snapshot().queued_prompts.empty());
 
-  adapter.FailFront("root failure");
-  PumpUntil(loop, [&adapter]() { return adapter.streams.size() == 1; });
-  CHECK(FindStopReason(out_a, "a-root") == "error");
-  CHECK_FALSE(FindStopReason(out_b, "b-next").has_value());
-  REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
-  CHECK(coord->Snapshot().queued_prompts[0].id == b_queued_id);
+  // 2. When client A's run fails, client A receives `error` (not client B),
+  //    and a follow-up prompt from client B immediately succeeds.
+  adapter.FailFront("upstream 500");
+  PumpUntil(loop,
+            [&out_a]() { return FindStopReason(out_a, "a-1").has_value(); });
+  CHECK(FindStopReason(out_a, "a-1") == "error");
+  CHECK_FALSE(FindStopReason(out_b, "b-1").has_value());
 
-  adapter.CompleteFront("A complete");
-  PumpUntil(loop, [&adapter]() { return adapter.prompts.size() == 3; });
+  out_b.clear();
+  acp_b.HandleLine(prompt_line("b-2", "after error"));
   REQUIRE(adapter.streams.size() == 1);
-  CHECK(adapter.prompts.back() == "B queued");
-  adapter.CompleteFront("B complete");
-  PumpUntil(loop, [&out_a, &out_b]() {
-    return FindStopReason(out_a, "a-next").has_value() &&
-           FindStopReason(out_b, "b-next").has_value();
-  });
-  CHECK(FindStopReason(out_a, "a-next") == "end_turn");
-  CHECK(FindStopReason(out_b, "b-next") == "end_turn");
-}
+  adapter.CompleteFront("recovered");
+  PumpUntil(loop,
+            [&out_b]() { return FindStopReason(out_b, "b-2").has_value(); });
+  CHECK(FindStopReason(out_b, "b-2") == "end_turn");
 
-TEST_CASE("AcpServer: admission id survives a reentrant queue subscriber") {
-  pike::EventLoop loop;
-  auto pool = pike::OffloadPool::CreateInline(loop);
-  REQUIRE(pool.has_value());
-  TempDir workspace;
-  ControllableStreamAdapter adapter;
-  WorkspaceEngine::Config cfg;
-  cfg.default_workspace_root = workspace.Path();
-  cfg.in_memory_store = true;
-  cfg.base_session_config.model = "mock-model";
-  cfg.base_session_config.provider = "mock";
-  cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kAutoApprove;
-  cfg.base_session_config.recovery.max_retries = 0;
-  auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
-  REQUIRE(engine.has_value());
-
-  std::vector<glz::generic> outbound;
-  AcpServer acp{**engine, adapter.CatalogModels(),
-                [&outbound](std::string_view line) {
-                  if (auto doc = ParseJson(line); doc.has_value()) {
-                    outbound.push_back(std::move(*doc));
-                  }
-                }};
-  acp.HandleLine(
-      std::string{
-          R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
-      workspace.Path() + R"("}})");
-  REQUIRE(outbound.size() == 1);
-  const std::string sid = outbound[0]["result"]["sessionId"].get_string();
-  pike::session::SessionCoordinator* coord = (*engine)->GetSession(sid);
-  REQUIRE(coord != nullptr);
-  const auto prompt_line = [&sid](std::string_view rpc_id,
-                                  std::string_view text) {
-    return std::string{R"({"jsonrpc":"2.0","id":")"} + std::string{rpc_id} +
-           R"(","method":"session/prompt","params":{"sessionId":")" + sid +
-           R"(","prompt":[{"type":"text","text":")" + std::string{text} +
-           R"("}]}})";
-  };
-  bool inject_follow_up = false;
-  const auto injection_sub = coord->Subscribe(
-      0,
-      [&inject_follow_up, coord](const pike::session::ReadModelEvent& event) {
-        if (!inject_follow_up) {
-          return;
-        }
-        const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
-        if (patch == nullptr) {
-          return;
-        }
-        const auto* queue =
-            std::get_if<pike::session::QueuedPromptsChanged>(&patch->payload);
-        if (queue == nullptr || queue->prompts.size() != 1 ||
-            queue->prompts[0].raw_text != "A queued") {
-          return;
-        }
-        inject_follow_up = false;
-        REQUIRE(
-            coord
-                ->Submit(
-                    pike::session::SessionCommand{pike::session::SubmitPrompt{
-                        .prompt = "native follow-up",
-                        .delivery = pike::session::PromptDelivery::kFollowUp,
-                        .queue_only = true,
-                    }})
-                .has_value());
-      });
-
-  acp.HandleLine(prompt_line("a-root", "root"));
-  inject_follow_up = true;
-  acp.HandleLine(prompt_line("a-next", "A queued"));
-  REQUIRE(coord->Snapshot().queued_prompts.size() == 2);
-  adapter.FailFront("root failure");
-  PumpUntil(loop, [&adapter]() { return adapter.streams.size() == 1; });
-  CHECK(adapter.prompts.back() == "A queued");
-
-  adapter.FailFront("re-kick failure");
-  PumpUntil(loop, [&outbound, &adapter]() {
-    return FindStopReason(outbound, "a-next").has_value() ||
-           adapter.streams.size() == 1;
-  });
-  CHECK(FindStopReason(outbound, "a-next") == "error");
-  CHECK(adapter.streams.empty());
-  const auto& remaining = coord->Snapshot().queued_prompts;
-  CHECK(remaining.size() == 1);
-  if (remaining.size() == 1) {
-    CHECK(remaining[0].raw_text == "native follow-up");
-  }
-}
-
-TEST_CASE(
-    "AcpServer: queue restoration failure is diagnostic and fail closed") {
-  pike::EventLoop loop;
-  auto pool = pike::OffloadPool::CreateInline(loop);
-  REQUIRE(pool.has_value());
-  TempDir workspace;
-  ControllableStreamAdapter adapter;
-  WorkspaceEngine::Config cfg;
-  cfg.default_workspace_root = workspace.Path();
-  cfg.in_memory_store = true;
-  cfg.base_session_config.model = "mock-model";
-  cfg.base_session_config.provider = "mock";
-  cfg.base_session_config.approval_mode =
-      pike::session::ApprovalPolicyMode::kAutoApprove;
-  cfg.base_session_config.recovery.max_retries = 0;
-  cfg.base_session_config.max_queued_prompts = 2;
-  auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
-  REQUIRE(engine.has_value());
-
-  std::vector<glz::generic> outbound;
-  AcpServer acp{**engine, adapter.CatalogModels(),
-                [&outbound](std::string_view line) {
-                  if (auto doc = ParseJson(line); doc.has_value()) {
-                    outbound.push_back(std::move(*doc));
-                  }
-                }};
-  acp.HandleLine(
-      std::string{
-          R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
-      workspace.Path() + R"("}})");
-  REQUIRE(outbound.size() == 1);
-  const std::string sid = outbound[0]["result"]["sessionId"].get_string();
-  pike::session::SessionCoordinator* coord = (*engine)->GetSession(sid);
-  REQUIRE(coord != nullptr);
-  const auto prompt_line = [&sid](std::string_view rpc_id,
-                                  std::string_view text) {
-    return std::string{R"({"jsonrpc":"2.0","id":")"} + std::string{rpc_id} +
-           R"(","method":"session/prompt","params":{"sessionId":")" + sid +
-           R"(","prompt":[{"type":"text","text":")" + std::string{text} +
-           R"("}]}})";
-  };
-  bool inject_on_clear = false;
-  const auto injection_sub = coord->Subscribe(
-      0, [&inject_on_clear, coord](const pike::session::ReadModelEvent& event) {
-        if (!inject_on_clear) {
-          return;
-        }
-        const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
-        if (patch == nullptr) {
-          return;
-        }
-        const auto* queue =
-            std::get_if<pike::session::QueuedPromptsChanged>(&patch->payload);
-        if (queue == nullptr || !queue->prompts.empty()) {
-          return;
-        }
-        inject_on_clear = false;
-        for (const std::string_view text : {"injected one", "injected two"}) {
-          const pike::Status st = coord->Submit(
-              pike::session::SessionCommand{pike::session::SubmitPrompt{
-                  .prompt = std::string{text},
-                  .queue_only = true,
-              }});
-          INFO("injection: " << text);
-          INFO("queue size: " << coord->Snapshot().queued_prompts.size());
-          if (!st.has_value()) {
-            INFO("injection error: " << st.error().message);
-          }
-          REQUIRE(st.has_value());
-        }
-      });
-
-  acp.HandleLine(prompt_line("a-root", "root"));
-  acp.HandleLine(prompt_line("a-next", "A queued"));
+  // 3. `session/cancel` interrupts the active run without clearing non-ACP
+  //    entries queued in `Prompt Queue`, and leftover queued entries cause
+  //    subsequent ACP prompts to fail with -32600 until cleared.
+  out_a.clear();
+  acp_a.HandleLine(prompt_line("a-cancel", "will cancel"));
+  REQUIRE(adapter.streams.size() == 1);
   REQUIRE(
       coord
           ->Submit(pike::session::SessionCommand{pike::session::SubmitPrompt{
-              .prompt = "native queued",
-              .queue_only = true,
+              .prompt = "tui queued steer",
+              .delivery = pike::session::PromptDelivery::kSteer,
           }})
           .has_value());
-  REQUIRE(coord->Snapshot().queued_prompts.size() == 2);
-  inject_on_clear = true;
-  adapter.FailFront("root failure");
-  PumpUntil(loop, [&adapter, coord]() {
-    return coord->Snapshot().status == pike::session::SessionStatus::kClosed ||
-           adapter.streams.size() == 1;
+  REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
+
+  acp_a.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":99,"method":"session/cancel","params":{"sessionId":")"} +
+      sid + R"("}})");
+  PumpUntil(loop, [&out_a]() {
+    return FindStopReason(out_a, "a-cancel").has_value();
   });
+  CHECK(FindStopReason(out_a, "a-cancel") == "cancelled");
+  REQUIRE(coord->Snapshot().queued_prompts.size() == 1);
+  CHECK(coord->Snapshot().queued_prompts[0].raw_text == "tui queued steer");
 
-  const bool restoration_diagnostic =
-      std::any_of(outbound.begin(), outbound.end(), [](const auto& message) {
-        return message.contains("error") &&
-               message["error"].contains("message") &&
-               message["error"]["message"].get_string().find(
-                   "queue restoration failed") != std::string::npos;
-      });
-  CHECK(restoration_diagnostic);
-  CHECK(coord->Snapshot().status == pike::session::SessionStatus::kClosed);
-  CHECK(FindStopReason(outbound, "a-root") == "error");
-  CHECK(FindStopReason(outbound, "a-next") == "cancelled");
-  CHECK(adapter.streams.empty());
+  acp_a.HandleLine(prompt_line("a-leftover-busy", "blocked by leftover queue"));
+  CHECK(FindErrorCode(out_a, "a-leftover-busy") == -32600.0);
 
-  // Repeat with an ACP-owned later entry. All queue entries share the same
-  // deferred restoration path; an owned-entry regression must also close and
-  // cancel rather than merely answering that one RPC.
+  REQUIRE(coord
+              ->Submit(pike::session::SessionCommand{
+                  pike::session::ClearQueuedPrompts{}})
+              .has_value());
+
+  // 4. Non-prompt active work (such as an active RunUserBash) also rejects
+  //    `session/prompt` with -32600 until it finishes.
+  REQUIRE(coord
+              ->Submit(pike::session::SessionCommand{pike::session::RunUserBash{
+                  .command = "sleep 5",
+              }})
+              .has_value());
+  REQUIRE(coord->HasActiveWork());
+  acp_a.HandleLine(prompt_line("a-bash-busy", "blocked by active bash"));
+  CHECK(FindErrorCode(out_a, "a-bash-busy") == -32600.0);
+  REQUIRE(coord
+              ->Submit(
+                  pike::session::SessionCommand{pike::session::AbortUserBash{}})
+              .has_value());
+  PumpUntil(loop, [coord]() { return !coord->HasActiveWork(); });
+
+  acp_a.HandleLine(prompt_line("a-after-clear", "runs once session is idle"));
+  REQUIRE(adapter.streams.size() == 1);
+  adapter.CompleteFront("clean");
+  PumpUntil(loop, [&out_a]() {
+    return FindStopReason(out_a, "a-after-clear").has_value();
+  });
+  CHECK(FindStopReason(out_a, "a-after-clear") == "end_turn");
+}
+
+TEST_CASE(
+    "AcpServer: synchronous adapter completion resolves prompt exactly once "
+    "and immediately allows the next prompt") {
+  pike::EventLoop loop;
+  auto pool = pike::OffloadPool::CreateInline(loop);
+  REQUIRE(pool.has_value());
+  TempDir workspace;
+
+  MockScript script;
+  script.turns = {
+      MockTurn{.events = {TextDelta{.text = "sync one"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+      MockTurn{.events = {TextDelta{.text = "sync two"},
+                          StreamFinished{.reason = FinishReason::kStop}}},
+  };
+  MockAdapter adapter{std::move(script)};
+  WorkspaceEngine::Config cfg;
+  cfg.default_workspace_root = workspace.Path();
+  cfg.in_memory_store = true;
+  cfg.base_session_config.model = "mock-model";
+  cfg.base_session_config.provider = "mock";
+  cfg.base_session_config.approval_mode =
+      pike::session::ApprovalPolicyMode::kAutoApprove;
+
+  auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
+  REQUIRE(engine.has_value());
+
+  std::vector<glz::generic> outbound;
+  AcpServer acp{**engine, adapter.CatalogModels(),
+                [&outbound](std::string_view line) {
+                  if (auto doc = ParseJson(line); doc.has_value()) {
+                    outbound.push_back(std::move(*doc));
+                  }
+                }};
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")"} +
+      workspace.Path() + R"("}})");
+  REQUIRE(outbound.size() == 1);
+  const std::string sid = outbound[0]["result"]["sessionId"].get_string();
+
   outbound.clear();
   acp.HandleLine(
       std::string{
-          R"({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":")"} +
-      workspace.Path() + R"("}})");
-  REQUIRE(outbound.size() == 1);
-  const std::string owned_sid = outbound[0]["result"]["sessionId"].get_string();
-  pike::session::SessionCoordinator* owned_coord =
-      (*engine)->GetSession(owned_sid);
-  REQUIRE(owned_coord != nullptr);
-  const auto owned_prompt_line = [&owned_sid](std::string_view rpc_id,
-                                              std::string_view text) {
-    return std::string{R"({"jsonrpc":"2.0","id":")"} + std::string{rpc_id} +
-           R"(","method":"session/prompt","params":{"sessionId":")" +
-           owned_sid + R"(","prompt":[{"type":"text","text":")" +
-           std::string{text} + R"("}]}})";
-  };
-  bool inject_owned_on_clear = false;
-  const auto owned_injection_sub = owned_coord->Subscribe(
-      0, [&inject_owned_on_clear,
-          owned_coord](const pike::session::ReadModelEvent& event) {
-        if (!inject_owned_on_clear) {
-          return;
-        }
-        const auto* patch = std::get_if<pike::session::ReadModelPatch>(&event);
-        if (patch == nullptr) {
-          return;
-        }
-        const auto* queue =
-            std::get_if<pike::session::QueuedPromptsChanged>(&patch->payload);
-        if (queue == nullptr || !queue->prompts.empty()) {
-          return;
-        }
-        inject_owned_on_clear = false;
-        for (const std::string_view text :
-             {"owned injected one", "owned injected two"}) {
-          REQUIRE(owned_coord
-                      ->Submit(pike::session::SessionCommand{
-                          pike::session::SubmitPrompt{
-                              .prompt = std::string{text},
-                              .queue_only = true,
-                          }})
-                      .has_value());
-        }
-      });
-  acp.HandleLine(owned_prompt_line("owned-root", "owned root"));
-  acp.HandleLine(owned_prompt_line("owned-next-1", "owned one"));
-  acp.HandleLine(owned_prompt_line("owned-next-2", "owned two"));
-  REQUIRE(owned_coord->Snapshot().queued_prompts.size() == 2);
-  inject_owned_on_clear = true;
-  adapter.FailFront("owned root failure");
-  PumpUntil(loop, [&adapter, owned_coord]() {
-    return owned_coord->Snapshot().status ==
-               pike::session::SessionStatus::kClosed ||
-           adapter.streams.size() == 1;
+          R"({"jsonrpc":"2.0","id":"sync-1","method":"session/prompt","params":{"sessionId":")"} +
+      sid + R"(","prompt":[{"type":"text","text":"one"}]}})");
+  PumpUntil(loop, [&outbound]() {
+    return FindStopReason(outbound, "sync-1").has_value();
   });
-  CHECK(owned_coord->Snapshot().status ==
-        pike::session::SessionStatus::kClosed);
-  CHECK(FindStopReason(outbound, "owned-next-1") == "cancelled");
-  CHECK(FindStopReason(outbound, "owned-next-2") == "cancelled");
-  CHECK(adapter.streams.empty());
+  CHECK(FindStopReason(outbound, "sync-1") == "end_turn");
+
+  acp.HandleLine(
+      std::string{
+          R"({"jsonrpc":"2.0","id":"sync-2","method":"session/prompt","params":{"sessionId":")"} +
+      sid + R"(","prompt":[{"type":"text","text":"two"}]}})");
+  PumpUntil(loop, [&outbound]() {
+    return FindStopReason(outbound, "sync-2").has_value();
+  });
+  CHECK(FindStopReason(outbound, "sync-2") == "end_turn");
+
+  int sync_1_responses = 0;
+  int sync_2_responses = 0;
+  for (const auto& m : outbound) {
+    if (!m.contains("id") || !m["id"].is_string()) {
+      continue;
+    }
+    if (m["id"].get_string() == "sync-1") {
+      ++sync_1_responses;
+    } else if (m["id"].get_string() == "sync-2") {
+      ++sync_2_responses;
+    }
+  }
+  CHECK(sync_1_responses == 1);
+  CHECK(sync_2_responses == 1);
 }
 
 TEST_CASE(
