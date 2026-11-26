@@ -170,6 +170,11 @@ class EventLoop {
   std::array<OpId, kCompletedRingSize> completed_ring_{};
   std::size_t completed_ring_cursor_{0};
   PumpWaiter* head_waiter_{nullptr};
+  // Waiter node storage for nested RunUntil() pumps, one slot per live
+  // depth. The slots live as long as the loop itself, so linking them into
+  // the waiter list never exposes the address of a shorter-lived local
+  // (which GCC's -Wdangling-pointer flags under -O2/-O3 inlining).
+  std::array<PumpWaiter, kMaxPumpDepth> waiter_stack_{};
   OpId next_op_id_{1};
 
   std::uint32_t pump_depth_{0};

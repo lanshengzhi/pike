@@ -848,10 +848,13 @@ struct AcpServer::Impl {
     // the coordinator queue (`queued_id == 0` started the run itself). Match by
     // `QueuedPrompt::id`, never by queue length: background notifications and
     // other clients' prompts share the queue.
-    std::vector<pike::session::QueuedPrompt> leftovers;
-    if (sess.coordinator != nullptr) {
-      leftovers = sess.coordinator->Snapshot().queued_prompts;
-    }
+    // Initialize rather than copy-assign: under GCC -O3 inlining, the
+    // std::vector copy-assignment path trips a -Wnull-dereference false
+    // positive on the (never null) destination range.
+    std::vector<pike::session::QueuedPrompt> leftovers =
+        sess.coordinator != nullptr
+            ? sess.coordinator->Snapshot().queued_prompts
+            : std::vector<pike::session::QueuedPrompt>{};
     const auto still_queued = [&leftovers](std::uint64_t queued_id) {
       return queued_id != 0 &&
              std::any_of(leftovers.begin(), leftovers.end(),

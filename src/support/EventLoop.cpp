@@ -309,15 +309,21 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
     return Ok();
   }
 
+  // RAII guard for one nested pump. The waiter node itself lives in the
+  // loop's waiter_stack_ slot for this depth (not in this guard): storing
+  // the address of a local into the longer-lived head_waiter_ is flagged
+  // by GCC's -Wdangling-pointer under -O2/-O3 inlining. Slots are reused
+  // across pumps at the same depth, so the node is fully re-initialized
+  // on entry.
   struct ScopedPump {
     EventLoop& loop;
-    PumpWaiter waiter;
+    PumpWaiter& waiter;
 
     ScopedPump(EventLoop& loop_ref, OpId target_op) noexcept
-        : loop(loop_ref),
-          waiter{.target = target_op,
-                 .completed = loop_ref.IsComplete(target_op),
-                 .next = loop_ref.head_waiter_} {
+        : loop(loop_ref), waiter(loop_ref.waiter_stack_[loop_ref.pump_depth_]) {
+      waiter = PumpWaiter{.target = target_op,
+                          .completed = loop_ref.IsComplete(target_op),
+                          .next = loop_ref.head_waiter_};
       ++loop.pump_depth_;
       loop.head_waiter_ = &waiter;
     }
