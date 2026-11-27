@@ -17,20 +17,10 @@ namespace pike::ai {
 namespace {
 
 std::string_view CompatReasoningEffort(ThinkingLevel level) noexcept {
-  switch (level) {
-    case ThinkingLevel::kOff:
-      return {};
-    case ThinkingLevel::kMinimal:
-    case ThinkingLevel::kLow:
-      return "low";
-    case ThinkingLevel::kMedium:
-      return "medium";
-    case ThinkingLevel::kHigh:
-    case ThinkingLevel::kXHigh:
-    case ThinkingLevel::kMax:
-      return "high";
+  if (level == ThinkingLevel::kOff) {
+    return {};
   }
-  return {};
+  return ThinkingLevelName(level);
 }
 
 glz::generic BuildCompatContentPart(const ContentBlock& block) {

@@ -154,3 +154,129 @@ TEST_CASE(
   CHECK(usage->input == 50);
   CHECK(usage->output == 10);
 }
+
+TEST_CASE(
+    "OpenAiCompatAdapter serializes full reasoning_effort levels without "
+    "collapsing minimal, xhigh, or max") {
+  struct Case {
+    ThinkingLevel level;
+    std::optional<std::string_view> expected;
+  };
+  const Case cases[] = {
+      {ThinkingLevel::kOff, std::nullopt},
+      {ThinkingLevel::kMinimal, std::string_view{"minimal"}},
+      {ThinkingLevel::kLow, std::string_view{"low"}},
+      {ThinkingLevel::kMedium, std::string_view{"medium"}},
+      {ThinkingLevel::kHigh, std::string_view{"high"}},
+      {ThinkingLevel::kXHigh, std::string_view{"xhigh"}},
+      {ThinkingLevel::kMax, std::string_view{"max"}},
+  };
+
+  for (const Case& c : cases) {
+    InferenceRequest req;
+    req.model = "custom/reasoning-model";
+    req.thinking = c.level;
+    req.messages = {
+        ModelMessage{.role = MessageRole::kUser, .content = "solve"}};
+
+    auto encoded = OpenAiCompatAdapter::EncodeRequestJson(req, "custom");
+    REQUIRE(encoded.has_value());
+    glz::generic doc{};
+    REQUIRE(!glz::read_json(doc, *encoded));
+    if (!c.expected.has_value()) {
+      CHECK(!doc.get_object().contains("reasoning_effort"));
+    } else {
+      REQUIRE(doc.get_object().contains("reasoning_effort"));
+      CHECK(doc["reasoning_effort"].get_string() == *c.expected);
+    }
+  }
+}
+
+TEST_CASE(
+    "OpenAiCompatAdapter distinguishes unknown pricing, free pricing, and "
+    "explicit zero provider cost") {
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+
+  std::string next_usage_json;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view) -> pike::testing::HttpResponseScript {
+        return pike::testing::HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                 "\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":" +
+                     next_usage_json + "}\n\n",
+                 "data: [DONE]\n\n"},
+        };
+      }};
+  REQUIRE(server.ok());
+
+  auto run_once = [&](OpenAiCompatAdapter& adapter, std::string usage_json) {
+    next_usage_json = std::move(usage_json);
+    InferenceRequest req;
+    req.model = "local/custom-unlisted-model";
+    req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "hi"}};
+    std::optional<TokenUsage> usage;
+    pike::Status st = pike::Ok();
+    auto op = pike::StartTask(
+        loop,
+        adapter.Stream(req,
+                       [&](const StreamEvent& ev) {
+                         if (const auto* tu = std::get_if<TokenUsage>(&ev)) {
+                           usage = *tu;
+                         }
+                       }),
+        [&st](pike::Status res) { st = std::move(res); });
+    REQUIRE(
+        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
+            .has_value());
+    REQUIRE(st.has_value());
+    REQUIRE(usage.has_value());
+    return *usage;
+  };
+
+  // Unknown pricing (std::nullopt) keeps usage.cost absent (not $0.00).
+  OpenAiCompatAdapter unknown_pricing{*http,
+                                      {.provider_name = "local",
+                                       .base_url = server.BaseUrl() + "/v1",
+                                       .require_api_key = false,
+                                       .pricing = std::nullopt}};
+  const TokenUsage u_unknown = run_once(
+      unknown_pricing,
+      R"({"prompt_tokens":100,"completion_tokens":50,"total_tokens":150})");
+  CHECK(!u_unknown.cost.has_value());
+
+  // Explicit free pricing (all zero rates) computes a known $0.00 cost.
+  OpenAiCompatAdapter free_pricing{
+      *http,
+      {.provider_name = "local",
+       .base_url = server.BaseUrl() + "/v1",
+       .require_api_key = false,
+       .pricing = pike::ai::ModelPricing{0.0, 0.0, 0.0, 0.0}}};
+  const TokenUsage u_free = run_once(
+      free_pricing,
+      R"({"prompt_tokens":100,"completion_tokens":50,"total_tokens":150})");
+  REQUIRE(u_free.cost.has_value());
+  CHECK(u_free.cost->total == doctest::Approx(0.0));
+  CHECK(!u_free.cost->total_from_provider);
+
+  // Explicit $0.00 cost reported by upstream is NOT overwritten by non-zero
+  // catalog pricing fallback!
+  OpenAiCompatAdapter paid_catalog{*http,
+                                   {.provider_name = "local",
+                                    .base_url = server.BaseUrl() + "/v1",
+                                    .require_api_key = false,
+                                    .pricing = pike::ai::ModelPricing{
+                                        .input_per_million = 5.0,
+                                        .output_per_million = 20.0,
+                                    }}};
+  const TokenUsage u_provider_zero = run_once(
+      paid_catalog,
+      R"({"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500,"cost":0})");
+  REQUIRE(u_provider_zero.cost.has_value());
+  CHECK(u_provider_zero.cost->total == doctest::Approx(0.0));
+  CHECK(u_provider_zero.cost->total_from_provider);
+}

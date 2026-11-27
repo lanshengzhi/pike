@@ -624,7 +624,7 @@ pike::Result<std::string> GeminiAdapter::EncodeRequestJson(
 pike::Result<pike::OpId> GeminiAdapter::StartStream(
     const InferenceRequest& request, EventCallback on_event,
     CompletionCallback on_complete) {
-  if (impl_->config.api_key.empty()) {
+  if (impl_->config.require_api_key && impl_->config.api_key.empty()) {
     return pike::Fail(
         pike::ErrorCode::kAuthError,
         "Missing Gemini API key: set GEMINI_API_KEY or GOOGLE_API_KEY, or "
@@ -641,7 +641,9 @@ pike::Result<pike::OpId> GeminiAdapter::StartStream(
   http_req.connect_timeout = impl_->config.connect_timeout;
   http_req.total_timeout = impl_->config.total_timeout;
   http_req.idle_timeout = impl_->config.idle_timeout;
-  http_req.headers.push_back({"x-goog-api-key", impl_->config.api_key});
+  if (!impl_->config.api_key.empty()) {
+    http_req.headers.push_back({"x-goog-api-key", impl_->config.api_key});
+  }
   http_req.headers.push_back({"content-type", "application/json"});
   http_req.headers.push_back({"accept", "text/event-stream"});
   for (const auto& [k, v] : impl_->config.extra_headers) {

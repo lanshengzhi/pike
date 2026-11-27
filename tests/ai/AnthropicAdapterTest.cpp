@@ -401,3 +401,73 @@ TEST_CASE(
             .has_value());
   }
 }
+
+TEST_CASE(
+    "AnthropicAdapter enforces require_api_key by default and omits empty "
+    "x-api-key when require_api_key is false") {
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+
+  std::string last_req;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
+        last_req = std::string{req};
+        return pike::testing::HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {"event: content_block_delta\n"
+                 "data: {\"type\":\"content_block_delta\",\"index\":0,"
+                 "\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"
+                 "event: message_stop\n"
+                 "data: {\"type\":\"message_stop\"}\n\n"},
+        };
+      }};
+  REQUIRE(server.ok());
+
+  InferenceRequest req;
+  req.model = "claude-local";
+  req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "ping"}};
+
+  // Default require_api_key=true fails closed on empty api_key.
+  AnthropicAdapter auth_required{
+      *http, AnthropicAdapter::Config{.base_url = server.BaseUrl()}};
+  pike::Status missing_st = pike::Ok();
+  auto missing_op = pike::StartTask(
+      loop, auth_required.Stream(req, {}),
+      [&missing_st](pike::Status res) { missing_st = std::move(res); });
+  REQUIRE(loop.RunUntil(missing_op.op,
+                        pike::EventLoop::Now() + std::chrono::seconds{2})
+              .has_value());
+  REQUIRE(!missing_st.has_value());
+  CHECK(missing_st.error().code == pike::ErrorCode::kAuthError);
+
+  // require_api_key=false allows empty api_key, omits x-api-key, and forwards
+  // extra_headers.
+  AnthropicAdapter unauth{
+      *http, AnthropicAdapter::Config{
+                 .base_url = server.BaseUrl(),
+                 .api_key = "",
+                 .require_api_key = false,
+                 .extra_headers = {{"authorization", "Bearer gw-token"}},
+             }};
+  std::string text;
+  pike::Status ok_st = pike::Ok();
+  auto ok_op = pike::StartTask(
+      loop,
+      unauth.Stream(req,
+                    [&](const StreamEvent& ev) {
+                      if (const auto* td = std::get_if<TextDelta>(&ev)) {
+                        text += td->text;
+                      }
+                    }),
+      [&ok_st](pike::Status res) { ok_st = std::move(res); });
+  REQUIRE(
+      loop.RunUntil(ok_op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
+          .has_value());
+  REQUIRE(ok_st.has_value());
+  CHECK(text == "ok");
+  CHECK(last_req.find("x-api-key:") == std::string::npos);
+  CHECK(last_req.find("authorization: Bearer gw-token") != std::string::npos);
+}

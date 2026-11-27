@@ -639,7 +639,7 @@ pike::Result<std::string> OpenAiResponsesAdapter::EncodeRequestJson(
 pike::Result<pike::OpId> OpenAiResponsesAdapter::StartStream(
     const InferenceRequest& request, EventCallback on_event,
     CompletionCallback on_complete) {
-  if (impl_->config.api_key.empty()) {
+  if (impl_->config.require_api_key && impl_->config.api_key.empty()) {
     return pike::Fail(pike::ErrorCode::kAuthError,
                       "Missing OpenAI API key: set OPENAI_API_KEY or configure "
                       "providers.openai.api_key_env in config.json");
@@ -653,8 +653,10 @@ pike::Result<pike::OpId> OpenAiResponsesAdapter::StartStream(
   http_req.connect_timeout = impl_->config.connect_timeout;
   http_req.total_timeout = impl_->config.total_timeout;
   http_req.idle_timeout = impl_->config.idle_timeout;
-  http_req.headers.push_back(
-      {"authorization", "Bearer " + impl_->config.api_key});
+  if (!impl_->config.api_key.empty()) {
+    http_req.headers.push_back(
+        {"authorization", "Bearer " + impl_->config.api_key});
+  }
   http_req.headers.push_back({"content-type", "application/json"});
   http_req.headers.push_back({"accept", "text/event-stream"});
   for (const auto& [k, v] : impl_->config.extra_headers) {

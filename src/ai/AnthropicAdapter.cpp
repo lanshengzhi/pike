@@ -700,7 +700,7 @@ pike::Result<std::string> AnthropicAdapter::EncodeRequestJson(
 pike::Result<pike::OpId> AnthropicAdapter::StartStream(
     const InferenceRequest& request, EventCallback on_event,
     CompletionCallback on_complete) {
-  if (impl_->config.api_key.empty()) {
+  if (impl_->config.require_api_key && impl_->config.api_key.empty()) {
     return pike::Fail(
         pike::ErrorCode::kAuthError,
         "Missing Anthropic API key: set ANTHROPIC_API_KEY or configure "
@@ -715,7 +715,9 @@ pike::Result<pike::OpId> AnthropicAdapter::StartStream(
   http_req.connect_timeout = impl_->config.connect_timeout;
   http_req.total_timeout = impl_->config.total_timeout;
   http_req.idle_timeout = impl_->config.idle_timeout;
-  http_req.headers.push_back({"x-api-key", impl_->config.api_key});
+  if (!impl_->config.api_key.empty()) {
+    http_req.headers.push_back({"x-api-key", impl_->config.api_key});
+  }
   http_req.headers.push_back(
       {"anthropic-version", impl_->config.anthropic_version});
   http_req.headers.push_back({"content-type", "application/json"});
