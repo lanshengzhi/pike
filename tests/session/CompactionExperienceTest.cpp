@@ -311,27 +311,118 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "SessionCoordinator: unknown context window never triggers proactive "
-    "compaction") {
+    "SessionCoordinator: unknown context window disables proactive compaction, "
+    "emits deduplicated actionable diagnostic, and keeps reactive overflow "
+    "compaction active") {
   pike::EventLoop loop;
   TempDir workspace;
   pike::tools::ToolPipeline pipeline{loop,
                                      {.workspace_root = workspace.Path()}};
   MockScript script;
-  script.turns = {TextTurn("plain answer")};
+  script.models = {
+      pike::ai::ModelInfo{
+          .id = "opaque-model",
+          .provider = "local_gw",
+          .context_window = 0,
+      },
+      pike::ai::ModelInfo{
+          .id = "known-model",
+          .provider = "local_gw",
+          .context_window = 128000,
+      },
+      pike::ai::ModelInfo{
+          .id = "opaque-model-2",
+          .provider = "local_gw",
+          .context_window = 0,
+      },
+  };
+  MockTurn overflow_turn;
+  overflow_turn.terminal_error = pike::MakeError(
+      pike::ErrorCode::kContextLengthExceeded, "prompt too long");
+  script.turns = {
+      TextTurn("plain answer"),
+      std::move(overflow_turn),
+      TextTurn("REACTIVE SUMMARY"),
+      TextTurn("recovered answer"),
+  };
   MockAdapter adapter{std::move(script)};
   ConversationHistory history{"s-unknown-window"};
 
   SessionCoordinator::Config config;
-  config.model = "mock-model";
+  config.provider = "local_gw";
+  config.model = "opaque-model";
+  config.compaction.enabled = true;
   config.compaction.context_window_tokens = 0;
   config.compaction.keep_recent_tokens = 0;
   SessionCoordinator coordinator{loop, adapter, pipeline, history, config};
-  const auto result =
+
+  auto count_compaction_diags = [&]() {
+    std::vector<pike::session::ReadResourceDiagnostic> out;
+    for (const auto& d : coordinator.Snapshot().resources.diagnostics) {
+      if (d.scope == "compaction") {
+        out.push_back(d);
+      }
+    }
+    return out;
+  };
+
+  // Startup emits exactly ONE actionable diagnostic naming the active model
+  // and config.json context_window declaration path.
+  {
+    const auto diags = count_compaction_diags();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].severity == "warning");
+    CHECK(diags[0].message.find("opaque-model") != std::string::npos);
+    CHECK(diags[0].message.find("providers.local_gw.models") !=
+          std::string::npos);
+    CHECK(diags[0].message.find("context_window") != std::string::npos);
+    CHECK(diags[0].message.find("config.json") != std::string::npos);
+  }
+
+  // Turn 1: proactive compaction does NOT run when context_window == 0, and
+  // the warning is NOT duplicated.
+  const auto first =
       pike::test::SubmitPromptAndWait(loop, coordinator, SubmitPrompt{"hello"});
-  REQUIRE(result.has_value());
+  REQUIRE(first.has_value());
   CHECK(adapter.Requests().size() == 1);
   CHECK(Boundaries(coordinator.Snapshot()).empty());
+  CHECK(count_compaction_diags().size() == 1);
+
+  // Turn 2: reactive overflow compaction on kContextLengthExceeded still runs!
+  const auto second = pike::test::SubmitPromptAndWait(
+      loop, coordinator, SubmitPrompt{"trigger overflow"});
+  REQUIRE(second.has_value());
+  CHECK(adapter.Requests().size() == 4);
+  REQUIRE(Boundaries(coordinator.Snapshot()).size() == 1);
+  CHECK(Boundaries(coordinator.Snapshot())[0].summary == "REACTIVE SUMMARY");
+  CHECK(count_compaction_diags().size() == 1);
+
+  // Switching to the same unknown-context model keeps the diagnostic count at 1
+  // (deduplicated).
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::SwitchModel{.model = "opaque-model"}})
+              .has_value());
+  CHECK(count_compaction_diags().size() == 1);
+
+  // Switching to a model with known context_window clears the compaction
+  // diagnostic.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::SwitchModel{.model = "known-model"}})
+              .has_value());
+  CHECK(count_compaction_diags().empty());
+
+  // Switching to a different unknown-context model emits one warning naming it.
+  REQUIRE(coordinator
+              .Submit(SessionCommand{
+                  pike::session::SwitchModel{.model = "opaque-model-2"}})
+              .has_value());
+  {
+    const auto diags = count_compaction_diags();
+    REQUIRE(diags.size() == 1);
+    CHECK(diags[0].message.find("opaque-model-2") != std::string::npos);
+  }
 }
 
 TEST_CASE(

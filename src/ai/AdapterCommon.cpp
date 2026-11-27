@@ -1,7 +1,5 @@
 #include "AdapterCommon.hpp"
 
-#include "pike/ai/ModelRouter.hpp"
-
 #include <glaze/glaze.hpp>
 
 #include <algorithm>
@@ -290,22 +288,6 @@ void ApplyPricingFallback(TokenUsage& usage,
       .total = in_cost + out_cost + cr_cost + cw_cost,
       .total_from_provider = false,
   };
-}
-
-std::optional<ModelPricing> LookupBuiltinPricing(std::string_view provider,
-                                                 std::string_view model_id) {
-  const std::string bare = StripProviderPrefix(model_id, provider);
-  const std::string lower_bare = ToLowerAscii(bare);
-  const std::string lower_prov = ToLowerAscii(provider);
-  for (const ModelInfo& info : BuiltinCatalog()) {
-    if (!lower_prov.empty() && ToLowerAscii(info.provider) != lower_prov) {
-      continue;
-    }
-    if (ToLowerAscii(info.id) == lower_bare && info.pricing.has_value()) {
-      return info.pricing;
-    }
-  }
-  return std::nullopt;
 }
 
 pike::Result<pike::OpId> ActiveHttpStreams::StartSseStream(

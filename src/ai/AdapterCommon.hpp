@@ -59,10 +59,6 @@ namespace pike::ai::detail {
 void ApplyPricingFallback(TokenUsage& usage,
                           const std::optional<ModelPricing>& pricing) noexcept;
 
-// Looks up pricing for `model` in the built-in catalog when available.
-[[nodiscard]] std::optional<ModelPricing> LookupBuiltinPricing(
-    std::string_view provider, std::string_view model_id);
-
 // Shared HTTP SSE stream lifecycle tracker for native provider adapters:
 // manages active OpId tracking, response status/error body buffering,
 // Retry-After extraction, SseParser feeding, partial_output_emitted tagging,

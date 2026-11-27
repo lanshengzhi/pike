@@ -664,13 +664,10 @@ pike::Result<pike::OpId> OpenAiResponsesAdapter::StartStream(
   }
   http_req.body = std::move(body);
 
-  std::optional<ModelPricing> pricing = impl_->config.pricing;
-  if (!pricing.has_value()) {
-    pricing = detail::LookupBuiltinPricing("openai", request.model);
-  }
+  const std::optional<ModelPricing> pricing = impl_->config.pricing;
   const std::size_t max_sse_buf = impl_->config.max_sse_buffer_bytes;
   auto decoder = std::make_shared<OpenAiResponsesStreamDecoder>(
-      on_event, std::move(pricing), max_sse_buf);
+      on_event, pricing, max_sse_buf);
 
   return impl_->streams.StartSseStream(
       std::move(http_req), "OpenAI", on_event,

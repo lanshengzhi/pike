@@ -926,9 +926,9 @@ TEST_CASE(
       .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
       .base_url = server.BaseUrl() + "/v1",
   };
-  router_cfg.catalog_overrides = {
-      {.id = "model-a", .provider = "local", .context_window = 100000},
-      {.id = "model-b", .provider = "local", .context_window = 200000},
+  router_cfg.declared_models["local"] = {
+      {.id = "model-a", .context_window = 100000},
+      {.id = "model-b", .context_window = 200000},
   };
   router_cfg.default_model = "local/model-a";
   pike::ai::ModelRouter runtime{*transport, std::move(router_cfg)};
@@ -997,15 +997,9 @@ TEST_CASE(
       .protocol = pike::ai::ProviderProtocol::kOpenAiChatCompletions,
       .base_url = server_a.BaseUrl() + "/v1",
   };
-  router_cfg.catalog_overrides = {
-      {.id = "window-a",
-       .provider = "local",
-       .context_window = 120,
-       .max_output_tokens = 8000},
-      {.id = "window-b",
-       .provider = "local",
-       .context_window = 0,
-       .max_output_tokens = 8000},
+  router_cfg.declared_models["local"] = {
+      {.id = "window-a", .context_window = 120, .max_output_tokens = 8000},
+      {.id = "window-b", .context_window = 0, .max_output_tokens = 8000},
   };
   router_cfg.default_model = "local/window-a";
   pike::ai::ModelRouter runtime{*transport, std::move(router_cfg)};

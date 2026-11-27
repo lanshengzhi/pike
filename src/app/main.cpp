@@ -153,7 +153,12 @@ int main(int argc, char** argv) {
           plan.list_models_search.has_value()
               ? std::optional<std::string_view>{*plan.list_models_search}
               : std::nullopt;
-      return pike::cli::RunListModels(search, plan.offline);
+      return pike::cli::RunListModels(pike::cli::ListModelsOptions{
+          .search_pattern = search,
+          .offline = plan.offline,
+          .refresh = plan.list_models_refresh,
+          .all = plan.list_models_all,
+      });
     }
     case pike::cli::CliAction::kAcp:
       return DispatchAcp(plan);

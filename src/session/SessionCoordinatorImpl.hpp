@@ -45,6 +45,8 @@ namespace detail {
     std::unique_ptr<pike::config::ResourceLoader>& resource_loader,
     std::optional<pike::config::ResourceSnapshot>& current_resources,
     std::vector<std::string>& base_sandbox_writable_paths);
+void SyncUnknownContextWindowDiagnostic(
+    ReadResources& resources, const SessionCoordinator::Config& config);
 
 }  // namespace detail
 
@@ -207,6 +209,7 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   void ApplySettingsToRuntime(const pike::config::Settings& merged);
   void RebuildSystemPromptSections();
   void ApplyResourceSnapshot(pike::config::ResourceSnapshot snapshot);
+  void PublishUnknownContextDiagnosticIfChanged();
   void FinishReloadWithSnapshot(pike::config::ResourceSnapshot next,
                                 std::shared_ptr<bool> cancelled);
   [[nodiscard]] std::string ExpandUserPrompt(std::string_view text);

@@ -322,6 +322,12 @@ int RunPrintOverChannel(pike::frontend::SessionChannel& channel,
   for (const std::string& diag : channel.StartupDiagnostics()) {
     WriteStderr("Warning: " + diag);
   }
+  for (const pike::session::ReadResourceDiagnostic& diag :
+       channel.Snapshot().resources.diagnostics) {
+    if (diag.scope == "compaction" && !diag.message.empty()) {
+      WriteStderr("Warning: " + diag.message);
+    }
+  }
 
   const bool json_mode = options.output_mode == PrintOutputMode::kJson;
   if (json_mode) {
@@ -436,8 +442,11 @@ int RunPrintMode(const PrintOptions& options) {
     return RunPrintOverChannel(**remote, options, nullptr);
   }
 
+  pike::frontend::FrontendRuntime::Options rt_opts = options.runtime;
+  rt_opts.prepare_exec_catalog = true;
   auto runtime = pike::frontend::FrontendRuntime::Open(
-      options.runtime, [](std::string_view server_name, std::string_view url) {
+      std::move(rt_opts),
+      [](std::string_view server_name, std::string_view url) {
         WriteStderr("MCP server '" + std::string{server_name} +
                     "' requires OAuth authorization; open:\n" +
                     std::string{url});

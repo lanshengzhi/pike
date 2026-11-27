@@ -47,8 +47,11 @@ struct CliPlan {
   // kSession: parsed `pike session <list|search|export|import|delete>` plan.
   SessionCliPlan session_cli{};
 
-  // kModels: optional fuzzy search query (`pike models [query]`).
+  // kModels: optional fuzzy search query and flags (`pike models [query]
+  // [--offline] [--refresh] [--all]`).
   std::optional<std::string> list_models_search{};
+  bool list_models_refresh{false};
+  bool list_models_all{false};
 
   // kAcp / kDaemon / kTui / kExec: validated runtime and session configuration.
   pike::frontend::FrontendRuntime::Options runtime{};

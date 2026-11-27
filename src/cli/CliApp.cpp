@@ -591,17 +591,29 @@ pike::frontend::FrontendRuntime::Options MakeRuntimeOptions(
 Result<CliPlan> ParseModelsSubcommand(std::span<const std::string_view> tail,
                                       const CliEnvironment& env) {
   bool offline = IsTruthyEnvFlag(env.env_offline);
+  bool refresh = false;
+  bool all = false;
   std::vector<std::string> query_parts;
   for (std::size_t i = 0; i < tail.size(); ++i) {
     const std::string_view arg = tail[i];
     if (arg == "-h" || arg == "--help") {
       return CliPlan{
           .action = CliAction::kHelp,
-          .output = "Usage:\n  pike models [SEARCH] [--offline]\n",
+          .output =
+              "Usage:\n  pike models [SEARCH] [--offline] [--refresh] "
+              "[--all]\n",
       };
     }
     if (arg == "--offline") {
       offline = true;
+      continue;
+    }
+    if (arg == "--refresh") {
+      refresh = true;
+      continue;
+    }
+    if (arg == "--all") {
+      all = true;
       continue;
     }
     if (arg.starts_with('-')) {
@@ -614,6 +626,8 @@ Result<CliPlan> ParseModelsSubcommand(std::span<const std::string_view> tail,
   CliPlan plan;
   plan.action = CliAction::kModels;
   plan.offline = offline;
+  plan.list_models_refresh = refresh;
+  plan.list_models_all = all;
   if (!query_parts.empty()) {
     std::string joined;
     for (std::size_t i = 0; i < query_parts.size(); ++i) {
@@ -778,7 +792,7 @@ std::string FormatPikeHelp(bool daemon_help) {
       "  pike acp [OPTIONS]\n"
       "  pike daemon [--socket <PATH>] [--idle-timeout-ms <MS>] [OPTIONS]\n"
       "  pike session <list|search|export|import|delete> [OPTIONS]\n"
-      "  pike models [SEARCH]\n"
+      "  pike models [SEARCH] [--offline] [--refresh] [--all]\n"
       "  pike mcp <add|remove|list|login|logout>\n\n"
       "Options:\n";
   out += "  -h, --help                 Show this help message and exit\n";
@@ -1032,6 +1046,7 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
       MakeRuntimeOptions(opts, std::move(session_spec), thinking_level, offline,
                          /*async_mcp_startup=*/false,
                          /*interactive_approval=*/false);
+  plan.runtime.prepare_exec_catalog = true;
   plan.prompt_parts = std::move(opts.prompt_parts);
   plan.connect_socket = std::move(connect_socket);
   plan.json_mode = json_mode;

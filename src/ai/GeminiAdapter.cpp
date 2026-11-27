@@ -651,13 +651,10 @@ pike::Result<pike::OpId> GeminiAdapter::StartStream(
   }
   http_req.body = std::move(body);
 
-  std::optional<ModelPricing> pricing = impl_->config.pricing;
-  if (!pricing.has_value()) {
-    pricing = detail::LookupBuiltinPricing("gemini", bare_model);
-  }
+  const std::optional<ModelPricing> pricing = impl_->config.pricing;
   const std::size_t max_sse_buf = impl_->config.max_sse_buffer_bytes;
-  auto decoder = std::make_shared<GeminiStreamDecoder>(
-      on_event, std::move(pricing), max_sse_buf);
+  auto decoder =
+      std::make_shared<GeminiStreamDecoder>(on_event, pricing, max_sse_buf);
 
   return impl_->streams.StartSseStream(
       std::move(http_req), "Gemini", on_event,

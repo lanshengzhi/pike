@@ -1,10 +1,12 @@
 #pragma once
 
+#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ProviderAdapter.hpp"
+#include "pike/ai/ProviderTypes.hpp"
 #include "pike/support/HttpClient.hpp"
 
-#include <cstdint>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <optional>
@@ -14,84 +16,22 @@
 
 namespace pike::ai {
 
-// Wire protocol family spoken by a configured provider route in `pike_ai`.
-enum class ProviderProtocol : std::uint8_t {
-  kAnthropicMessages = 0,
-  kOpenAiResponses,
-  kGeminiGenerateContent,
-  kOpenAiChatCompletions,
-};
-
-[[nodiscard]] std::string_view ProviderProtocolName(
-    ProviderProtocol protocol) noexcept;
-[[nodiscard]] std::optional<ProviderProtocol> ParseProviderProtocol(
-    std::string_view value) noexcept;
-[[nodiscard]] bool IsBuiltinProvider(std::string_view name) noexcept;
-
-struct ProviderRouteConfig {
-  ProviderProtocol protocol{ProviderProtocol::kOpenAiChatCompletions};
-  std::string base_url{};
-  std::string api_key_env{};
-  std::string api_key{};
-  std::string stored_api_key{};
-  std::map<std::string, std::string> extra_headers{};
-  std::vector<ModelInfo> extra_models{};
-};
-
-enum class ProviderAuthSource : std::uint8_t {
-  kMissing = 0,
-  kDirect,
-  kEnv,
-  kStored,
-  kHeader,
-  kLoopback,
-};
-
-[[nodiscard]] std::string_view ProviderAuthSourceName(
-    ProviderAuthSource source) noexcept;
-
-struct ProviderAuthResolution {
-  std::string api_key{};
-  bool required{true};
-  ProviderAuthSource source{ProviderAuthSource::kMissing};
-  std::string missing_hint{};
-
-  [[nodiscard]] bool IsReady() const noexcept {
-    return !required || !api_key.empty();
-  }
-};
-
-// Returns true iff `url` is an http(s) URL targeting localhost, 127.0.0.1, or
-// [::1] with strict host and delimiter parsing.
-[[nodiscard]] bool IsLoopbackUrl(std::string_view url) noexcept;
-
-// Returns true iff `extra_headers` carries a non-empty explicit authentication
-// header (`authorization`, `x-api-key`, `x-goog-api-key`, or `api-key`).
-[[nodiscard]] bool HasExplicitAuthHeader(
-    const std::map<std::string, std::string>& extra_headers) noexcept;
-
-// Resolves credentials uniformly across all four wire protocols in priority
-// order: direct inline override > explicit env var > stored_api_key >
-// explicit auth header in extra_headers > unauthenticated loopback.
-[[nodiscard]] ProviderAuthResolution ResolveProviderAuth(
-    std::string_view provider_name, const ProviderRouteConfig& route);
-
-// Offline built-in model catalog with context windows, output limits,
-// modalities, reasoning capabilities, and pricing so `pike models`, `/model`,
-// thinking clamping, and cost computation work 100% offline with zero daemon.
-[[nodiscard]] const std::vector<ModelInfo>& BuiltinCatalog();
-
-// Zero-daemon multi-provider router dispatching `<provider>/<model>` (or bare
-// catalog model IDs) to `AnthropicAdapter`, `OpenAiResponsesAdapter`,
-// `GeminiAdapter`, or `OpenAiCompatAdapter` with lazy API key resolution on
-// stream dispatch (ADR-0001).
+// Zero-daemon multi-provider router backed by `ModelCatalog`, dispatching
+// `<provider>/<model>` (or bare catalog model IDs) to `AnthropicAdapter`,
+// `OpenAiResponsesAdapter`, `GeminiAdapter`, or `OpenAiCompatAdapter` with
+// lazy credential resolution on stream dispatch (ADR-0001, ADR-0008).
 class ModelRouter final : public ProviderAdapter {
  public:
   struct Config {
     std::map<std::string, ProviderRouteConfig> providers{};
+    std::map<std::string, std::string> stored_api_keys{};
+    std::map<std::string, std::vector<DeclaredModelEntry>> declared_models{};
     std::string default_provider{};
-    std::string default_model{"anthropic/claude-sonnet-4-5"};
-    std::vector<ModelInfo> catalog_overrides{};
+    std::string default_model{};
+    std::string cache_path{};
+    std::chrono::seconds cache_ttl{ModelCatalog::kDefaultCacheTtl};
+    ModelCatalog::ClockFn clock{};
+    bool auto_load_cache{true};
   };
 
   ModelRouter(pike::HttpClient& http, Config config);
@@ -102,6 +42,24 @@ class ModelRouter final : public ProviderAdapter {
   ModelRouter& operator=(const ModelRouter&) = delete;
   ModelRouter(ModelRouter&&) noexcept;
   ModelRouter& operator=(ModelRouter&&) noexcept;
+
+  // Updates provider routes, stored credentials, declared models, and cache
+  // settings in place without invalidating references to this router or its
+  // ProviderAdapter base (supporting zero-restart hot reload in CLI/TUI).
+  void ReloadConfig(Config config);
+
+  [[nodiscard]] const ModelCatalog& Catalog() const noexcept;
+  [[nodiscard]] ModelCatalog& Catalog() noexcept;
+
+  [[nodiscard]] std::vector<ProviderStatus> ProviderStatuses() const;
+  [[nodiscard]] bool HasProviderCache(std::string_view provider_name) const;
+  [[nodiscard]] bool IsProviderCacheStale(std::string_view provider_name) const;
+  CacheLoadReport LoadCatalogCache();
+  [[nodiscard]] const CacheLoadReport& LastCacheLoadReport() const noexcept;
+
+  // Returns all resolved models for ready providers only (excluding inactive
+  // Provider Presets and uncredentialed routes).
+  [[nodiscard]] std::vector<ModelInfo> AvailableModels() const;
 
   [[nodiscard]] std::string_view ActiveProvider() const noexcept;
   [[nodiscard]] std::string_view ActiveModel() const noexcept;
@@ -119,6 +77,15 @@ class ModelRouter final : public ProviderAdapter {
   [[nodiscard]] std::vector<ModelInfo> CatalogModels() const override;
   [[nodiscard]] pike::AsyncOp StartRefreshCatalog(
       CatalogRefreshCallback on_complete) override;
+
+  // Full-report catalog refresh entry points forwarding directly to
+  // `ModelCatalog`.
+  [[nodiscard]] pike::AsyncOp StartRefreshCatalog(
+      ModelCatalog::RefreshCallback on_complete,
+      CatalogRefreshOptions options = {});
+  [[nodiscard]] pike::AsyncOp StartRefreshProvider(
+      std::string_view provider_name, ModelCatalog::RefreshCallback on_complete,
+      CatalogRefreshOptions options = {});
 
  private:
   struct Impl;

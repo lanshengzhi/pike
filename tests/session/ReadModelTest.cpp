@@ -1757,7 +1757,76 @@ TEST_CASE(
   // Only `a_expensive` (100k * $15/M + 10k * $75/M = $1.50 + $0.75 = $2.25)
   // matches active_opus; `a_cheap` and `u_cheap` ("gemini-2.5-flash") are NOT
   // falsely repriced as $90+!
+  CHECK(stats.has_known_cost);
   CHECK(stats.total_cost_usd == doctest::Approx(2.25));
+}
+
+TEST_CASE(
+    "ReadModel queries: ComputeSessionStats distinguishes unknown pricing from "
+    "explicit free pricing via has_known_cost") {
+  ReadModelBase base;
+  base.session_id = "s-unknown-cost";
+  base.records = {
+      ReadRecord{
+          .id = "a1",
+          .parent_id = "",
+          .record =
+              AssistantTurnRecord{
+                  .text = "hello",
+                  .model = "local-model",
+                  .usage =
+                      pike::ai::TokenUsage{
+                          .input = 1000,
+                          .output = 500,
+                          .total_tokens = 1500,
+                      },
+                  .stop_reason = "stop",
+              },
+      },
+  };
+  base.lineage = {"a1"};
+
+  // Unknown pricing -> has_known_cost == false, total_cost_usd == 0.0.
+  const pike::ai::ModelInfo unknown_price_model{
+      .id = "local-model",
+      .context_window = 0,
+      .pricing = std::nullopt,
+  };
+  const pike::session::SessionStats unknown_stats =
+      pike::session::ComputeSessionStats(base, unknown_price_model);
+  CHECK(!unknown_stats.has_known_cost);
+  CHECK(unknown_stats.total_cost_usd == doctest::Approx(0.0));
+  CHECK(unknown_stats.context_window == 0);
+
+  // Explicit free pricing -> has_known_cost == true, total_cost_usd == 0.0.
+  const pike::ai::ModelInfo free_model{
+      .id = "local-model",
+      .context_window = 32768,
+      .pricing = pike::ai::ModelPricing{0.0, 0.0, 0.0, 0.0},
+  };
+  const pike::session::SessionStats free_stats =
+      pike::session::ComputeSessionStats(base, free_model);
+  CHECK(free_stats.has_known_cost);
+  CHECK(free_stats.total_cost_usd == doctest::Approx(0.0));
+
+  // Explicit provider-reported $0.00 cost -> has_known_cost == true.
+  base.records[0].record = AssistantTurnRecord{
+      .text = "hello",
+      .model = "local-model",
+      .usage =
+          pike::ai::TokenUsage{
+              .input = 1000,
+              .output = 500,
+              .total_tokens = 1500,
+              .cost = pike::ai::TokenCost{.total = 0.0,
+                                          .total_from_provider = true},
+          },
+      .stop_reason = "stop",
+  };
+  const pike::session::SessionStats provider_zero_stats =
+      pike::session::ComputeSessionStats(base, unknown_price_model);
+  CHECK(provider_zero_stats.has_known_cost);
+  CHECK(provider_zero_stats.total_cost_usd == doctest::Approx(0.0));
 }
 
 TEST_CASE(

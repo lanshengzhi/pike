@@ -3,7 +3,10 @@
 #include <glaze/glaze.hpp>
 
 #include "LoopbackHttpServer.hpp"
+#include "pike/ai/ModelCatalog.hpp"
 #include "pike/cli/McpCommand.hpp"
+#include "pike/config/AgentPaths.hpp"
+#include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/ReadModel.hpp"
@@ -22,6 +25,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
@@ -932,64 +936,291 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "FrontendRuntime: zero-daemon ModelRouter catalog, custom provider routes, "
-    "and RefreshModels") {
+    "FrontendRuntime: discovered ModelCatalog startup, credential store, "
+    "disk cache, exec readiness, and in-place ReloadProviders") {
   TempDir dir;
   REQUIRE_FALSE(dir.Path().empty());
   const std::string agent_dir = dir.Path() + "/agent";
-  REQUIRE(std::system(("mkdir -p '" + agent_dir + "'").c_str()) == 0);
-  REQUIRE(WriteFile(agent_dir + "/config.json", R"({
-    "default_model": "anthropic/claude-sonnet-4-5",
-    "providers": {
-      "local_vllm": {
-        "protocol": "openai_chat_completions",
-        "base_url": "http://127.0.0.1:8000/v1"
-      }
-    }
-  })"));
+  const std::string data_dir = dir.Path() + "/data";
+  const std::string state_dir = dir.Path() + "/state";
+  REQUIRE(std::system(("mkdir -p '" + agent_dir + "' '" + data_dir + "' '" +
+                       state_dir + "'")
+                          .c_str()) == 0);
 
+  ScopedEnv clear_ant{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv clear_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv clear_gem{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv clear_goog{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv clear_or{"OPENROUTER_API_KEY", std::nullopt};
   ScopedEnv env_provider{"PIKE_PROVIDER", std::nullopt};
   ScopedEnv env_model{"PIKE_MODEL", std::nullopt};
   ScopedEnv env_offline{"PIKE_OFFLINE", std::nullopt};
   ScopedEnv env_workspace{"PIKE_WORKSPACE", dir.Path()};
   ScopedEnv env_agent{"PIKE_CONFIG_DIR", agent_dir};
+  ScopedEnv env_data{"PIKE_DATA_DIR", data_dir};
+  ScopedEnv env_state{"PIKE_STATE_DIR", state_dir};
   ScopedEnv env_mcp{"PIKE_MCP_CONFIG", std::nullopt};
 
   SUBCASE(
-      "native ModelRouter opens offline with BuiltinCatalog + custom routes") {
+      "zero ready providers opens cleanly for interactive use with empty "
+      "catalog, while prepare_exec_catalog fails with actionable hint") {
+    FrontendRuntime::Options tui_opts;
+    tui_opts.session = pike::session::SessionOpenSpec::InMemory();
+    tui_opts.tools.no_mcp = true;
+    auto tui_rt = FrontendRuntime::Open(std::move(tui_opts));
+    REQUIRE(tui_rt.has_value());
+    CHECK((*tui_rt)->AvailableModels().empty());
+    CHECK((*tui_rt)->ActiveModel().empty());
+    CHECK((*tui_rt)->ProviderName().empty());
+    const auto statuses = (*tui_rt)->ProviderStatuses();
+    REQUIRE(statuses.size() == 4);
+    for (const auto& st : statuses) {
+      CHECK(st.is_preset);
+      CHECK(!st.ready);
+    }
+
+    FrontendRuntime::Options exec_opts;
+    exec_opts.session = pike::session::SessionOpenSpec::InMemory();
+    exec_opts.tools.no_mcp = true;
+    exec_opts.prepare_exec_catalog = true;
+    auto exec_rt = FrontendRuntime::Open(std::move(exec_opts));
+    REQUIRE(!exec_rt.has_value());
+    CHECK(exec_rt.error().message.find("pike provider add") !=
+          std::string::npos);
+  }
+
+  SUBCASE(
+      "loads ProviderCredentialStore, declared models, and disk cache in 0ms "
+      "and fails closed on permissive credential store permissions") {
+    REQUIRE(WriteFile(agent_dir + "/config.json", R"({
+      "providers": {
+        "anthropic": {
+          "protocol": "anthropic_messages",
+          "models": [
+            {
+              "id": "custom-sonnet",
+              "name": "Custom Sonnet",
+              "context_window": 250000,
+              "max_output_tokens": 32000,
+              "input_modalities": ["text", "image"],
+              "reasoning_levels": ["low", "high", "xhigh"],
+              "pricing": {
+                "input_per_million": 2.0,
+                "output_per_million": 10.0,
+                "cache_read_per_million": 0.2,
+                "cache_write_per_million": 2.5
+              }
+            }
+          ]
+        },
+        "local_vllm": {
+          "protocol": "openai_chat_completions",
+          "base_url": "http://127.0.0.1:8000/v1"
+        }
+      }
+    })"));
+
+    const pike::config::ProviderCredentialStore cred_store{data_dir};
+    REQUIRE(cred_store.Set("anthropic", "sk-ant-stored-123").has_value());
+
+    REQUIRE(WriteFile(pike::config::ModelCatalogCachePath(state_dir), R"({
+      "version": 1,
+      "providers": {
+        "local_vllm": {
+          "endpoint_url": "http://127.0.0.1:8000/v1/models",
+          "fetched_at_unix_sec": 4102444800,
+          "etag": "\"v1\"",
+          "models": [
+            {
+              "id": "qwen-coder",
+              "name": "Qwen Coder",
+              "context_window": 65536,
+              "max_output_tokens": 8192
+            }
+          ]
+        }
+      }
+    })"));
+
     FrontendRuntime::Options opts;
     opts.session = pike::session::SessionOpenSpec::InMemory();
     opts.tools.no_mcp = true;
+    opts.offline = true;
     opts.model_scope_patterns = {"anthropic/*"};
     auto runtime = FrontendRuntime::Open(std::move(opts));
     REQUIRE(runtime.has_value());
 
-    CHECK(!(*runtime)->AvailableModels().empty());
-    CHECK((*runtime)->ActiveModel() == "anthropic/claude-sonnet-4-5");
+    // Ready models include declared anthropic model + cached local_vllm model,
+    // and exclude uncredentialed openai/gemini/openrouter presets.
+    REQUIRE((*runtime)->AvailableModels().size() == 2);
+    for (const auto& m : (*runtime)->AvailableModels()) {
+      CHECK(m.provider != "openai");
+      CHECK(m.provider != "gemini");
+      CHECK(m.provider != "openrouter");
+    }
+    CHECK((*runtime)->ActiveModel() == "anthropic/custom-sonnet");
     CHECK((*runtime)->ProviderName() == "anthropic");
-    REQUIRE(!(*runtime)->ScopedModels().empty());
+    REQUIRE((*runtime)->CurrentModelInfo().has_value());
+    CHECK((*runtime)->CurrentModelInfo()->context_window == 250000);
+    CHECK((*runtime)->CurrentModelInfo()->provenance ==
+          pike::ai::MetadataProvenance::kDeclared);
+    REQUIRE((*runtime)->CurrentModelInfo()->pricing.has_value());
+    CHECK((*runtime)->CurrentModelInfo()->pricing->input_per_million ==
+          doctest::Approx(2.0));
 
-    // Switching to OpenAI or custom local_vllm route succeeds without an API
-    // key at switch time (keys are resolved lazily when streaming).
-    REQUIRE((*runtime)->SwitchModel("openai/gpt-5.2-codex").has_value());
-    CHECK((*runtime)->ProviderName() == "openai");
     REQUIRE((*runtime)->SwitchModel("local_vllm/qwen-coder").has_value());
     CHECK((*runtime)->ProviderName() == "local_vllm");
+    REQUIRE((*runtime)->CurrentModelInfo().has_value());
+    CHECK((*runtime)->CurrentModelInfo()->context_window == 65536);
+    CHECK((*runtime)->CurrentModelInfo()->provenance ==
+          pike::ai::MetadataProvenance::kCached);
     CHECK_FALSE((*runtime)->SwitchModel("missing_prov/foo").has_value());
 
-    std::optional<pike::Result<std::size_t>> refresh_res;
-    pike::AsyncOp op =
-        (*runtime)->RefreshModels([&refresh_res](pike::Result<std::size_t> r) {
-          refresh_res = std::move(r);
+    // Permissive mode 0644 on provider-credentials.json fails closed with
+    // exact chmod 600 recovery command.
+    REQUIRE(::chmod(cred_store.path().c_str(), 0644) == 0);
+    FrontendRuntime::Options bad_opts;
+    bad_opts.session = pike::session::SessionOpenSpec::InMemory();
+    bad_opts.tools.no_mcp = true;
+    auto failed = FrontendRuntime::Open(std::move(bad_opts));
+    REQUIRE(!failed.has_value());
+    CHECK(failed.error().code == pike::ErrorCode::kPermissionDenied);
+    CHECK(failed.error().message.find("chmod 600") != std::string::npos);
+    REQUIRE(::chmod(cred_store.path().c_str(), 0600) == 0);
+  }
+
+  SUBCASE(
+      "EnsureExecCatalogReady handles cold probe, warm fresh cache, warm stale "
+      "async ETag revalidation, offline mode, and in-place ReloadProviders") {
+    FrontendRuntime::Options opts;
+    opts.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tools.no_mcp = true;
+    opts.catalog_cache_ttl = std::chrono::seconds{600};
+    auto runtime = FrontendRuntime::Open(std::move(opts));
+    REQUIRE(runtime.has_value());
+    CHECK((*runtime)->AvailableModels().empty());
+
+    int models_requests = 0;
+    std::string last_if_none_match;
+    bool return_304 = false;
+    bool delay_probe = false;
+    pike::testing::LoopbackHttpServer server{
+        (*runtime)->Loop(),
+        [&](std::string_view req) -> pike::testing::HttpResponseScript {
+          ++models_requests;
+          last_if_none_match.clear();
+          const std::string lower_hdr_key = "if-none-match:";
+          std::string req_str{req};
+          std::string req_lower = req_str;
+          std::transform(req_lower.begin(), req_lower.end(), req_lower.begin(),
+                         [](unsigned char c) {
+                           return static_cast<char>(std::tolower(c));
+                         });
+          if (const auto pos = req_lower.find(lower_hdr_key);
+              pos != std::string::npos) {
+            const auto line_end = req_str.find("\r\n", pos);
+            last_if_none_match =
+                req_str.substr(pos + lower_hdr_key.size(),
+                               line_end - (pos + lower_hdr_key.size()));
+          }
+          if (delay_probe) {
+            return pike::testing::HttpResponseScript{
+                .status = 200,
+                .headers = {{"Content-Type", "application/json"}},
+                .chunks = {R"({"data":[{"id":"slow-model"}]})"},
+                .chunk_delays_ms = {800},
+            };
+          }
+          if (return_304) {
+            return pike::testing::HttpResponseScript{
+                .status = 304,
+                .status_text = "Not Modified",
+                .headers = {{"ETag", "\"etag-1\""}},
+            };
+          }
+          return pike::testing::HttpResponseScript{
+              .status = 200,
+              .headers = {{"Content-Type", "application/json"},
+                          {"ETag", "\"etag-1\""}},
+              .chunks = {R"({
+                "data": [
+                  {
+                    "id": "live-coder",
+                    "name": "Live Coder",
+                    "context_window": 131072,
+                    "max_output_tokens": 16384
+                  }
+                ]
+              })"},
+          };
+        }};
+    REQUIRE(server.ok());
+
+    // Add a loopback gateway route to config.json and hot-reload in place.
+    REQUIRE(WriteFile(
+        agent_dir + "/config.json",
+        "{\"providers\":{\"gw\":{\"protocol\":\"openai_chat_completions\","
+        "\"base_url\":\"" +
+            server.BaseUrl() + "/v1\"}}}"));
+    REQUIRE((*runtime)->ReloadProviders().has_value());
+    CHECK((*runtime)->AvailableModels().empty());  // No cache yet.
+
+    // 1. Cold probe discovers models within bounded timeout and persists cache.
+    REQUIRE((*runtime)
+                ->EnsureExecCatalogReady(std::chrono::milliseconds{1500})
+                .has_value());
+    CHECK(models_requests == 1);
+    REQUIRE((*runtime)->AvailableModels().size() == 1);
+    CHECK((*runtime)->AvailableModels()[0].id == "live-coder");
+    CHECK((*runtime)->ActiveModel() == "gw/live-coder");
+
+    // 2. Warm fresh cache performs zero HTTP requests.
+    REQUIRE((*runtime)
+                ->EnsureExecCatalogReady(std::chrono::milliseconds{1500})
+                .has_value());
+    CHECK(models_requests == 1);
+
+    // 3. Stale cache starts immediately and kicks off non-blocking background
+    // If-None-Match (304) revalidation on the EventLoop.
+    REQUIRE(WriteFile(
+        pike::config::ModelCatalogCachePath(state_dir),
+        "{\"version\":1,\"providers\":{\"gw\":{\"endpoint_url\":\"" +
+            server.BaseUrl() +
+            "/v1/"
+            "models\",\"fetched_at_unix_sec\":1000,\"etag\":\"\\\"etag-1\\\""
+            "\",\"models\":[{\"id\":\"live-coder\",\"context_window\":131072}]"
+            "}}}"));
+    REQUIRE((*runtime)->ReloadProviders().has_value());
+    return_304 = true;
+    REQUIRE((*runtime)
+                ->EnsureExecCatalogReady(std::chrono::milliseconds{1500})
+                .has_value());
+    // Pump loop briefly so the non-blocking background 304 finishes.
+    const pike::OpId settle_op = (*runtime)->Loop().CreateOp();
+    (void)(*runtime)->Loop().ScheduleTimerAfter(
+        std::chrono::milliseconds{250},
+        [&loop = (*runtime)->Loop(), settle_op]() {
+          loop.Complete(settle_op);
         });
-    REQUIRE(
-        (*runtime)
-            ->Loop()
-            .RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{2})
-            .has_value());
-    REQUIRE(refresh_res.has_value());
-    REQUIRE(refresh_res->has_value());
-    CHECK(**refresh_res == (*runtime)->AvailableModels().size());
+    REQUIRE((*runtime)
+                ->Loop()
+                .RunUntil(settle_op,
+                          pike::EventLoop::Now() + std::chrono::seconds{2})
+                .has_value());
+    CHECK(models_requests == 2);
+    CHECK(last_if_none_match.find("\"etag-1\"") != std::string::npos);
+
+    // 4. Cold probe timeout degrades gracefully with a startup diagnostic.
+    return_304 = false;
+    delay_probe = true;
+    REQUIRE(std::remove(
+                pike::config::ModelCatalogCachePath(state_dir).c_str()) == 0);
+    REQUIRE((*runtime)->ReloadProviders().has_value());
+    const std::size_t diags_before = (*runtime)->StartupDiagnostics().size();
+    REQUIRE((*runtime)
+                ->EnsureExecCatalogReady(std::chrono::milliseconds{100})
+                .has_value());
+    CHECK((*runtime)->StartupDiagnostics().size() > diags_before);
   }
 
   SUBCASE("MockAdapter refresh is a deterministic synchronous no-op") {

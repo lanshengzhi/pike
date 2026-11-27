@@ -2,6 +2,7 @@
 
 #include "ModelControls.hpp"
 #include "pike/ai/MockAdapter.hpp"
+#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/ai/ModelRouter.hpp"
@@ -9,6 +10,7 @@
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/config/ContextFiles.hpp"
+#include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/config/ResourceLoader.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
@@ -18,6 +20,7 @@
 #include "pike/support/OffloadPool.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -316,6 +319,11 @@ class ConfiguredRouterAdapter final : public pike::ai::ProviderAdapter {
     return router_.StartRefreshCatalog(std::move(on_complete));
   }
 
+  [[nodiscard]] pike::ai::ModelRouter& Router() noexcept { return router_; }
+  [[nodiscard]] const pike::ai::ModelRouter& Router() const noexcept {
+    return router_;
+  }
+
  private:
   struct StreamWatch {
     pike::OpId op{0};
@@ -352,9 +360,70 @@ class ConfiguredRouterAdapter final : public pike::ai::ProviderAdapter {
   std::unordered_map<pike::OpId, std::shared_ptr<StreamWatch>> streams_{};
 };
 
+pike::ai::DeclaredModelEntry ConvertDeclaredModel(
+    const pike::config::DeclaredModelConfig& src) {
+  pike::ai::DeclaredModelEntry out{};
+  out.id = src.id;
+  out.name = src.name;
+  out.context_window = src.context_window;
+  out.max_output_tokens = src.max_output_tokens;
+  for (const std::string& raw_mod : src.input_modalities) {
+    if (const auto parsed = pike::ai::ParseInputModality(raw_mod);
+        parsed.has_value() &&
+        std::find(out.input_modalities.begin(), out.input_modalities.end(),
+                  *parsed) == out.input_modalities.end()) {
+      out.input_modalities.push_back(*parsed);
+    }
+  }
+  if (!src.reasoning_levels.empty()) {
+    std::vector<pike::ai::ThinkingLevel> parsed_levels;
+    for (const std::string& raw_lvl : src.reasoning_levels) {
+      if (const auto parsed = pike::ai::ParseThinkingLevel(raw_lvl);
+          parsed.has_value() && *parsed != pike::ai::ThinkingLevel::kOff &&
+          std::find(parsed_levels.begin(), parsed_levels.end(), *parsed) ==
+              parsed_levels.end()) {
+        parsed_levels.push_back(*parsed);
+      }
+    }
+    std::sort(parsed_levels.begin(), parsed_levels.end(),
+              [](pike::ai::ThinkingLevel a, pike::ai::ThinkingLevel b) {
+                return static_cast<std::uint8_t>(a) <
+                       static_cast<std::uint8_t>(b);
+              });
+    out.reasoning_levels = std::move(parsed_levels);
+  }
+  if (src.pricing.has_value()) {
+    out.pricing = pike::ai::ModelPricing{
+        .input_per_million = src.pricing->input_per_million,
+        .output_per_million = src.pricing->output_per_million,
+        .cache_read_per_million = src.pricing->cache_read_per_million,
+        .cache_write_per_million = src.pricing->cache_write_per_million,
+        .cache_write_1h_per_million = src.pricing->cache_write_1h_per_million,
+    };
+  }
+  return out;
+}
+
+pike::Result<std::map<std::string, std::string>> LoadStoredApiKeys(
+    std::string_view data_dir) {
+  std::map<std::string, std::string> out;
+  if (data_dir.empty()) {
+    return out;
+  }
+  const pike::config::ProviderCredentialStore store{data_dir};
+  PIKE_ASSIGN_OR_RETURN(const auto creds, store.LoadAll());
+  for (const auto& [name, cred] : creds) {
+    if (!cred.api_key.empty()) {
+      out.emplace(name, cred.api_key);
+    }
+  }
+  return out;
+}
+
 pike::ai::ModelRouter::Config BuildRouterConfig(
     const pike::config::Settings& merged,
-    std::vector<std::string>& diagnostics) {
+    std::map<std::string, std::string> stored_api_keys, std::string cache_path,
+    std::chrono::seconds cache_ttl, std::vector<std::string>& diagnostics) {
   pike::ai::ModelRouter::Config cfg;
   ApplyRouterIdleTimeoutIfSupported(cfg, merged.http_idle_timeout_ms);
   for (const auto& [name, ep] : merged.providers) {
@@ -372,7 +441,24 @@ pike::ai::ModelRouter::Config BuildRouterConfig(
     };
     ApplyRouteIdleTimeoutIfSupported(route, merged.http_idle_timeout_ms);
     cfg.providers.emplace(name, std::move(route));
+
+    if (!ep.models.empty()) {
+      std::vector<pike::ai::DeclaredModelEntry> declared;
+      declared.reserve(ep.models.size());
+      for (const pike::config::DeclaredModelConfig& dm : ep.models) {
+        if (!dm.id.empty()) {
+          declared.push_back(ConvertDeclaredModel(dm));
+        }
+      }
+      if (!declared.empty()) {
+        cfg.declared_models.emplace(name, std::move(declared));
+      }
+    }
   }
+  cfg.stored_api_keys = std::move(stored_api_keys);
+  cfg.cache_path = std::move(cache_path);
+  cfg.cache_ttl = cache_ttl;
+  cfg.auto_load_cache = true;
   if (merged.default_model.has_value() && !merged.default_model->empty()) {
     cfg.default_model = *merged.default_model;
   }
@@ -421,6 +507,7 @@ struct FrontendRuntime::Impl {
   pike::EventLoop loop{};
   std::unique_ptr<pike::HttpClient> http_client{};
   std::unique_ptr<pike::ai::ProviderAdapter> adapter{};
+  ConfiguredRouterAdapter* router_adapter{nullptr};
   std::unique_ptr<pike::OffloadPool> offload_pool{};
   PendingAsyncTask model_refresh{};
   std::unique_ptr<pike::session::WorkspaceEngine> engine{};
@@ -430,7 +517,11 @@ struct FrontendRuntime::Impl {
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
   pike::session::SessionCoordinator::Config session_config{};
   pike::tools::ToolPipeline::Config tool_config{};
+  pike::config::ResourceLoaderOptions resource_options{};
+  std::chrono::seconds catalog_cache_ttl{
+      pike::ai::ModelCatalog::kDefaultCacheTtl};
   std::string state_dir{};
+  std::string data_dir{};
   std::string session_dir{};
   std::string workspace_root{};
   std::string config_dir{};
@@ -549,8 +640,14 @@ struct FrontendRuntime::Impl {
       return pike::Ok();
     }
 
+    PIKE_ASSIGN_OR_RETURN(auto stored_keys, LoadStoredApiKeys(data_dir));
+    const std::string cache_path =
+        state_dir.empty() ? std::string{}
+                          : pike::config::ModelCatalogCachePath(state_dir);
+
     pike::ai::ModelRouter::Config router_cfg =
-        BuildRouterConfig(merged, startup_diagnostics);
+        BuildRouterConfig(merged, std::move(stored_keys), cache_path,
+                          catalog_cache_ttl, startup_diagnostics);
     if (provider_env != nullptr && *provider_env != '\0') {
       const std::string_view penv{provider_env};
       if (!pike::ai::IsBuiltinProvider(penv) &&
@@ -564,12 +661,6 @@ struct FrontendRuntime::Impl {
       router_cfg.default_provider = std::string{penv};
       if (!merged.default_model.has_value() || merged.default_model->empty()) {
         router_cfg.default_model.clear();
-        for (const pike::ai::ModelInfo& m : pike::ai::BuiltinCatalog()) {
-          if (m.provider == penv) {
-            router_cfg.default_model = m.provider + "/" + m.id;
-            break;
-          }
-        }
       }
     }
 
@@ -584,13 +675,20 @@ struct FrontendRuntime::Impl {
     }
     http_client = std::make_unique<pike::HttpClient>(std::move(created_http));
     pike::ai::ModelRouter router{*http_client, std::move(router_cfg)};
+    if (const auto& cache_report = router.LastCacheLoadReport();
+        cache_report.corrupted && !cache_report.warning.empty()) {
+      startup_diagnostics.push_back(cache_report.warning);
+    }
     provider = std::string{router.ActiveProvider()};
+    const std::string_view active_m = router.ActiveModel();
     session_config.model =
-        provider.empty() ? std::string{router.ActiveModel()}
-                         : (provider + "/" + std::string{router.ActiveModel()});
+        active_m.empty()
+            ? std::string{}
+            : (provider.empty() ? std::string{active_m}
+                                : (provider + "/" + std::string{active_m}));
     std::vector<pike::ai::ModelInfo> avail;
     std::vector<std::string> ids;
-    for (const pike::ai::ModelInfo& model : router.CatalogModels()) {
+    for (const pike::ai::ModelInfo& model : router.AvailableModels()) {
       if (model.kind == pike::ai::ModelKind::kChat) {
         avail.push_back(model);
         ids.push_back(model.id);
@@ -599,8 +697,10 @@ struct FrontendRuntime::Impl {
     models.SetInitialState(std::move(avail), std::move(ids), {},
                            /*user_overrode=*/false,
                            /*prefer_unqualified_id=*/false);
-    adapter = std::make_unique<ConfiguredRouterAdapter>(
+    auto configured_adapter = std::make_unique<ConfiguredRouterAdapter>(
         loop, std::move(router), merged.http_idle_timeout_ms);
+    router_adapter = configured_adapter.get();
+    adapter = std::move(configured_adapter);
     return pike::Ok();
   }
 
@@ -682,6 +782,12 @@ struct FrontendRuntime::Impl {
     if (!base_model.empty()) {
       PIKE_TRY(adapter->SelectModel(base_model));
       session_config.model = base_model;
+      if (!using_mock_adapter) {
+        if (const auto info = adapter->ResolveModel(base_model);
+            info.has_value() && !info->provider.empty()) {
+          provider = info->provider;
+        }
+      }
       model_selected_by_cli = true;
     }
     return pike::Ok();
@@ -762,20 +868,22 @@ struct FrontendRuntime::Impl {
     return pike::Ok();
   }
 
-  void ConfigureToolPipeline(
-      const Options& options,
-      const pike::config::ResourceSnapshot& initial_resources) {
+  void ResolveDataAndStateDirs() {
     state_dir.clear();
     if (auto resolved_state = pike::config::ResolveStateDir();
         resolved_state.has_value()) {
       state_dir = std::move(*resolved_state);
     }
-    std::string data_dir;
+    data_dir.clear();
     if (auto resolved_data = pike::config::ResolveDataDir();
         resolved_data.has_value()) {
       data_dir = std::move(*resolved_data);
     }
+  }
 
+  void ConfigureToolPipeline(
+      const Options& options,
+      const pike::config::ResourceSnapshot& initial_resources) {
     const auto& sb_cfg = initial_resources.settings.merged.sandbox;
     pike::LinuxSandboxSpec sandbox_spec{
         .enabled = sb_cfg.enabled,
@@ -882,7 +990,157 @@ struct FrontendRuntime::Impl {
                                   session_config.provider);
         }
       }
+    } else if (!using_mock_adapter && available.empty()) {
+      if (router_adapter != nullptr) {
+        const std::string_view active_prov =
+            router_adapter->Router().ActiveProvider();
+        const std::string_view active_mod =
+            router_adapter->Router().ActiveModel();
+        provider = std::string{active_prov};
+        session_config.provider = provider;
+        session_config.model =
+            active_mod.empty()
+                ? std::string{}
+                : (provider.empty()
+                       ? std::string{active_mod}
+                       : (provider + "/" + std::string{active_mod}));
+        if (engine != nullptr) {
+          engine->UpdateBaseModel(session_config.model,
+                                  session_config.provider);
+        }
+      }
     }
+  }
+
+  std::string ResolveActiveExecProvider() const {
+    if (router_adapter == nullptr) {
+      return {};
+    }
+    if (!provider.empty()) {
+      return provider;
+    }
+    if (const std::size_t slash = session_config.model.find('/');
+        slash != std::string::npos && slash > 0) {
+      return session_config.model.substr(0, slash);
+    }
+    for (const pike::ai::ProviderStatus& st :
+         router_adapter->Router().ProviderStatuses()) {
+      if (st.ready) {
+        return st.name;
+      }
+    }
+    return {};
+  }
+
+  pike::Status EnsureExecCatalogReadyImpl(
+      std::chrono::milliseconds cold_probe_timeout) {
+    if (using_mock_adapter || router_adapter == nullptr) {
+      return pike::Ok();
+    }
+    pike::ai::ModelRouter& router = router_adapter->Router();
+    const std::string active_prov = ResolveActiveExecProvider();
+    if (active_prov.empty()) {
+      return pike::Fail(
+          pike::ErrorCode::kAuthError,
+          "No configured LLM providers are ready. Run 'pike provider add' or "
+          "'pike provider login <provider>' to configure a provider.");
+    }
+    if (const auto st = router.Catalog().FindProviderStatus(active_prov);
+        st.has_value() && !st->ready) {
+      return pike::Fail(pike::ErrorCode::kAuthError, st->missing_reason);
+    }
+    if (offline) {
+      return pike::Ok();
+    }
+
+    // Warm cache: start immediately (0ms). If stale, kick off a non-blocking
+    // background If-None-Match refresh on the EventLoop without waiting.
+    if (router.HasProviderCache(active_prov)) {
+      if (router.IsProviderCacheStale(active_prov)) {
+        CancelPendingModelRefresh();
+        const pike::OpId op = loop.CreateOp();
+        auto finished = std::make_shared<bool>(false);
+        model_refresh.finished = finished;
+        model_refresh.outer_op = op;
+        const std::shared_ptr<bool> alive_ref = alive;
+        Impl* raw_impl = this;
+        pike::AsyncOp bg_op = router.StartRefreshProvider(
+            active_prov,
+            [raw_impl, alive_ref, finished,
+             op](pike::Result<pike::ai::CatalogRefreshReport> report) {
+              if (!*alive_ref || *finished) {
+                return;
+              }
+              *finished = true;
+              raw_impl->model_refresh.Clear();
+              if (report.has_value()) {
+                raw_impl->ApplyRefreshedCatalog(report->models);
+              }
+              raw_impl->loop.Complete(op);
+            },
+            pike::ai::CatalogRefreshOptions{
+                .force_refresh = false,
+                .save_cache = true,
+            });
+        if (*finished) {
+          model_refresh.Clear();
+        } else {
+          model_refresh.op = std::move(bg_op);
+        }
+      }
+      return pike::Ok();
+    }
+
+    // Cold start (no cache yet for active provider): perform one bounded
+    // short-timeout `/models` probe and degrade gracefully on timeout/failure.
+    const std::chrono::milliseconds bounded =
+        cold_probe_timeout.count() > 0 ? cold_probe_timeout
+                                       : std::chrono::milliseconds{1500};
+    std::optional<pike::Result<pike::ai::CatalogRefreshReport>> probe_result;
+    pike::AsyncOp probe_op = router.StartRefreshProvider(
+        active_prov,
+        [&probe_result](pike::Result<pike::ai::CatalogRefreshReport> report) {
+          probe_result = std::move(report);
+        },
+        pike::ai::CatalogRefreshOptions{
+            .force_refresh = true,
+            .connect_timeout = bounded,
+            .total_timeout = bounded,
+            .save_cache = true,
+        });
+    if (!probe_result.has_value() && probe_op.op != 0) {
+      const pike::Status pumped =
+          loop.RunUntil(probe_op.op, pike::EventLoop::Now() + bounded);
+      if (!pumped.has_value()) {
+        probe_op.Cancel();
+        startup_diagnostics.push_back(
+            "Timed out probing /models for provider '" + active_prov + "' (" +
+            std::to_string(bounded.count()) +
+            "ms); continuing with declared/heuristic metadata");
+        return pike::Ok();
+      }
+    }
+    if (!probe_result.has_value()) {
+      return pike::Ok();
+    }
+    if (!probe_result->has_value()) {
+      startup_diagnostics.push_back(
+          "Failed probing /models for provider '" + active_prov +
+          "': " + probe_result->error().message +
+          "; continuing with declared/heuristic metadata");
+      return pike::Ok();
+    }
+    for (const pike::ai::ProviderRefreshResult& pr :
+         (*probe_result)->providers) {
+      if (pr.outcome == pike::ai::ProviderRefreshOutcome::kFailed &&
+          !pr.error_message.empty()) {
+        startup_diagnostics.push_back(
+            "Failed probing /models for provider '" + pr.provider + "': " +
+            pr.error_message + "; continuing with declared/heuristic metadata");
+      }
+    }
+    ApplyRefreshedCatalog((*probe_result)->models);
+    return pike::Ok();
   }
 };
 
@@ -902,6 +1160,7 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   impl->async_mcp_startup = options.async_mcp_startup;
   impl->offline = options.offline || IsOfflineEnv();
   impl->cli_model_scope_patterns = SplitCsvTokens(options.model_scope_patterns);
+  impl->catalog_cache_ttl = options.catalog_cache_ttl;
 
   if (!options.session.cwd.empty()) {
     impl->workspace_root = options.session.cwd;
@@ -919,11 +1178,16 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   if (options.resources.cwd.empty()) {
     options.resources.cwd = impl->workspace_root;
   }
+  impl->resource_options = options.resources;
   pike::config::ResourceLoader loader{options.resources};
   PIKE_ASSIGN_OR_RETURN(pike::config::ResourceSnapshot initial_resources,
                         loader.Reload());
   impl->config_dir = initial_resources.config_dir;
 
+  // Resolve data_dir and state_dir BEFORE InitProviderAdapter so
+  // ProviderCredentialStore and ModelCatalog disk cache load synchronously in
+  // 0ms during startup (ADR-0008).
+  impl->ResolveDataAndStateDirs();
   PIKE_TRY(impl->InitProviderAdapter(initial_resources.settings.merged));
 
   if (!max_retries.has_value()) {
@@ -934,6 +1198,17 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   }
 
   PIKE_TRY(impl->ApplyModelAndThinkingSelection(options, initial_resources));
+  if (options.prepare_exec_catalog) {
+    const std::size_t before_count = impl->models.AvailableModels().size();
+    PIKE_TRY(impl->EnsureExecCatalogReadyImpl(options.exec_cold_probe_timeout));
+    if (impl->models.AvailableModels().size() != before_count &&
+        (!options.model_pattern.empty() ||
+         !options.model_scope_patterns.empty() ||
+         options.thinking_level.has_value())) {
+      PIKE_TRY(
+          impl->ApplyModelAndThinkingSelection(options, initial_resources));
+    }
+  }
   impl->ConfigureToolPipeline(options, initial_resources);
 
   PIKE_ASSIGN_OR_RETURN(impl->offload_pool,
@@ -994,64 +1269,210 @@ pike::Result<std::unique_ptr<FrontendRuntime>> FrontendRuntime::Open(
   return std::unique_ptr<FrontendRuntime>{new FrontendRuntime{std::move(impl)}};
 }
 
-pike::Result<std::vector<pike::ai::ModelInfo>> FrontendRuntime::DiscoverModels(
-    bool /*offline*/) {
+namespace {
+
+pike::Result<FrontendRuntime::ModelDiscoveryReport> DiscoverMockCatalog() {
+  FrontendRuntime::ModelDiscoveryReport report{};
+  PIKE_ASSIGN_OR_RETURN(pike::ai::MockScript script,
+                        pike::ai::MockScriptFromEnv());
+  report.using_mock_adapter = true;
+  for (const pike::ai::ModelInfo& m : script.models) {
+    if (m.kind == pike::ai::ModelKind::kChat) {
+      report.models.push_back(m);
+    }
+  }
+  if (report.models.empty()) {
+    report.models.push_back(pike::ai::ModelInfo{
+        .id = "mock",
+        .name = "Mock Model",
+        .provider = "mock",
+        .kind = pike::ai::ModelKind::kChat,
+        .input_modalities = {pike::ai::InputModality::kText,
+                             pike::ai::InputModality::kImage},
+        .reasoning_levels =
+            pike::ai::ThinkingLevelsUpTo(pike::ai::ThinkingLevel::kMax),
+        .context_window = 200000,
+        .max_output_tokens = 16384,
+    });
+  }
+  return report;
+}
+
+void RefreshDiscoveryCatalogOnline(pike::EventLoop& loop,
+                                   pike::ai::ModelCatalog& catalog,
+                                   std::string_view provider_filter,
+                                   bool force_refresh,
+                                   std::vector<std::string>& warnings) {
+  std::optional<pike::Result<pike::ai::CatalogRefreshReport>> refresh_res;
+  const pike::ai::CatalogRefreshOptions refresh_opts{
+      .force_refresh = force_refresh,
+      .save_cache = true,
+  };
+  auto on_done =
+      [&refresh_res](pike::Result<pike::ai::CatalogRefreshReport> r) {
+        refresh_res = std::move(r);
+      };
+  pike::AsyncOp op =
+      provider_filter.empty()
+          ? catalog.StartRefreshAll(std::move(on_done), refresh_opts)
+          : catalog.StartRefreshProvider(provider_filter, std::move(on_done),
+                                         refresh_opts);
+  if (!refresh_res.has_value() && op.op != 0) {
+    const pike::Status pumped =
+        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{15});
+    if (!pumped.has_value()) {
+      op.Cancel();
+      warnings.push_back(
+          "Timed out refreshing remote /models catalog; falling back to "
+          "cached/declared models");
+      return;
+    }
+  }
+  if (!refresh_res.has_value()) {
+    return;
+  }
+  if (!refresh_res->has_value()) {
+    warnings.push_back("Failed refreshing remote /models catalog: " +
+                       refresh_res->error().message +
+                       "; falling back to cached/declared models");
+    return;
+  }
+  for (const pike::ai::ProviderRefreshResult& pr : (*refresh_res)->providers) {
+    if (pr.outcome != pike::ai::ProviderRefreshOutcome::kFailed) {
+      continue;
+    }
+    std::string msg = "Failed refreshing models from '" + pr.provider +
+                      "': " + pr.error_message;
+    if (!catalog.ModelsForProvider(pr.provider).empty()) {
+      msg += " (using cached/declared catalog)";
+    }
+    warnings.push_back(std::move(msg));
+  }
+  if (!(*refresh_res)->cache_save_error.empty()) {
+    warnings.push_back("Could not save model catalog cache: " +
+                       (*refresh_res)->cache_save_error);
+  }
+}
+
+pike::config::Settings LoadSettingsForDiscovery(
+    const FrontendRuntime::ModelDiscoveryOptions& options) {
+  std::string cwd = options.cwd;
+  if (cwd.empty()) {
+    if (const auto resolved = ResolveWorkspaceRoot(); resolved.has_value()) {
+      cwd = *resolved;
+    }
+  }
+  if (cwd.empty() && options.config_dir.empty()) {
+    return {};
+  }
+  pike::config::ResourceLoaderOptions loader_opts{};
+  loader_opts.cwd = std::move(cwd);
+  loader_opts.config_dir = options.config_dir;
+  pike::config::ResourceLoader loader{std::move(loader_opts)};
+  if (auto snap = loader.Reload(); snap.has_value()) {
+    return std::move(snap->settings.merged);
+  }
+  return {};
+}
+
+}  // namespace
+
+pike::Result<FrontendRuntime::ModelDiscoveryReport>
+FrontendRuntime::DiscoverCatalog(ModelDiscoveryOptions options,
+                                 pike::EventLoop* external_loop) {
+  const bool offline = options.offline || IsOfflineEnv();
   const char* provider_env = std::getenv("PIKE_PROVIDER");
   if (provider_env != nullptr && std::string_view{provider_env} == "mock") {
-    PIKE_ASSIGN_OR_RETURN(pike::ai::MockScript script,
-                          pike::ai::MockScriptFromEnv());
-    std::vector<pike::ai::ModelInfo> models;
-    for (const pike::ai::ModelInfo& m : script.models) {
-      if (m.kind == pike::ai::ModelKind::kChat) {
-        models.push_back(m);
-      }
-    }
-    if (models.empty()) {
-      models.push_back(pike::ai::ModelInfo{
-          .id = "mock",
-          .name = "Mock Model",
-          .provider = "mock",
-          .kind = pike::ai::ModelKind::kChat,
-          .input_modalities = {pike::ai::InputModality::kText,
-                               pike::ai::InputModality::kImage},
-          .reasoning_levels =
-              pike::ai::ThinkingLevelsUpTo(pike::ai::ThinkingLevel::kMax),
-          .context_window = 200000,
-          .max_output_tokens = 16384,
-      });
-    }
-    return models;
+    return DiscoverMockCatalog();
   }
-  pike::config::Settings merged{};
-  if (const auto cwd = ResolveWorkspaceRoot(); cwd.has_value()) {
-    pike::config::ResourceLoader loader{
-        pike::config::ResourceLoaderOptions{.cwd = *cwd}};
-    if (auto snap = loader.Reload(); snap.has_value()) {
-      merged = std::move(snap->settings.merged);
+
+  const pike::config::Settings merged = LoadSettingsForDiscovery(options);
+  std::string data_dir = options.data_dir;
+  if (data_dir.empty()) {
+    if (auto resolved = pike::config::ResolveDataDir(); resolved.has_value()) {
+      data_dir = std::move(*resolved);
     }
   }
+  std::string state_dir = options.state_dir;
+  if (state_dir.empty()) {
+    if (auto resolved = pike::config::ResolveStateDir(); resolved.has_value()) {
+      state_dir = std::move(*resolved);
+    }
+  }
+
+  PIKE_ASSIGN_OR_RETURN(auto stored_keys, LoadStoredApiKeys(data_dir));
+  const std::string cache_path =
+      state_dir.empty() ? std::string{}
+                        : pike::config::ModelCatalogCachePath(state_dir);
+
+  ModelDiscoveryReport report{};
+  pike::ai::ModelRouter::Config router_cfg = BuildRouterConfig(
+      merged, std::move(stored_keys), cache_path,
+      pike::ai::ModelCatalog::kDefaultCacheTtl, report.warnings);
+
+  std::string provider_filter;
   if (provider_env != nullptr && *provider_env != '\0') {
     const std::string_view penv{provider_env};
     if (!pike::ai::IsBuiltinProvider(penv) &&
-        !merged.providers.contains(std::string{penv})) {
+        !router_cfg.providers.contains(std::string{penv})) {
       return pike::Fail(
           pike::ErrorCode::kInvalidArgument,
           "Unknown PIKE_PROVIDER '" + std::string{penv} +
               "': expected mock, anthropic, openai, gemini, openrouter, or "
               "a provider configured in config.json");
     }
+    provider_filter = std::string{penv};
   }
-  std::vector<pike::ai::ModelInfo> models;
-  for (const pike::ai::ModelInfo& m : pike::ai::BuiltinCatalog()) {
-    if (m.kind == pike::ai::ModelKind::kChat) {
-      if (provider_env != nullptr && *provider_env != '\0' &&
-          m.provider != std::string_view{provider_env}) {
-        continue;
-      }
-      models.push_back(m);
+
+  std::unique_ptr<pike::EventLoop> owned_loop;
+  pike::EventLoop* loop_ptr = external_loop;
+  if (loop_ptr == nullptr) {
+    owned_loop = std::make_unique<pike::EventLoop>();
+    loop_ptr = owned_loop.get();
+  }
+  bool used_config_proxy = false;
+  PIKE_ASSIGN_OR_RETURN(
+      pike::HttpClient http,
+      CreateConfiguredHttpClient(*loop_ptr, merged, used_config_proxy));
+
+  pike::ai::ModelCatalog::Config cat_cfg{
+      .providers = std::move(router_cfg.providers),
+      .stored_api_keys = std::move(router_cfg.stored_api_keys),
+      .declared_models = std::move(router_cfg.declared_models),
+      .cache_path = std::move(router_cfg.cache_path),
+      .cache_ttl = router_cfg.cache_ttl,
+  };
+  pike::ai::ModelCatalog catalog{http, std::move(cat_cfg)};
+  if (const auto load_rep = catalog.LoadCache();
+      load_rep.corrupted && !load_rep.warning.empty()) {
+    report.warnings.push_back(load_rep.warning);
+  }
+
+  if (!offline) {
+    RefreshDiscoveryCatalogOnline(*loop_ptr, catalog, provider_filter,
+                                  options.force_refresh, report.warnings);
+  }
+
+  for (const pike::ai::ModelInfo& m : catalog.ReadyModels()) {
+    if (m.kind == pike::ai::ModelKind::kChat &&
+        (provider_filter.empty() || m.provider == provider_filter)) {
+      report.models.push_back(m);
     }
   }
-  return models;
+  for (const pike::ai::ProviderStatus& st : catalog.ProviderStatuses()) {
+    if (provider_filter.empty() || st.name == provider_filter) {
+      report.provider_statuses.push_back(st);
+    }
+  }
+  return report;
+}
+
+pike::Result<std::vector<pike::ai::ModelInfo>> FrontendRuntime::DiscoverModels(
+    bool offline) {
+  PIKE_ASSIGN_OR_RETURN(
+      ModelDiscoveryReport report,
+      DiscoverCatalog(ModelDiscoveryOptions{.offline = offline}));
+  return std::move(report.models);
 }
 
 pike::EventLoop& FrontendRuntime::Loop() noexcept { return impl_->loop; }
@@ -1218,6 +1639,60 @@ pike::AsyncOp FrontendRuntime::RefreshModels(ModelRefreshCallback on_complete) {
             raw_impl->CancelPendingModelRefresh();
           },
   };
+}
+
+std::vector<pike::ai::ProviderStatus> FrontendRuntime::ProviderStatuses()
+    const {
+  if (impl_->router_adapter == nullptr) {
+    return {};
+  }
+  return impl_->router_adapter->Router().ProviderStatuses();
+}
+
+pike::Status FrontendRuntime::ReloadProviders() {
+  if (impl_->using_mock_adapter || impl_->router_adapter == nullptr) {
+    return pike::Ok();
+  }
+  impl_->CancelPendingModelRefresh();
+  impl_->ResolveDataAndStateDirs();
+
+  pike::config::ResourceLoader loader{impl_->resource_options};
+  PIKE_ASSIGN_OR_RETURN(pike::config::ResourceSnapshot reloaded,
+                        loader.Reload());
+  impl_->config_dir = reloaded.config_dir;
+
+  PIKE_ASSIGN_OR_RETURN(auto stored_keys, LoadStoredApiKeys(impl_->data_dir));
+  const std::string cache_path =
+      impl_->state_dir.empty()
+          ? std::string{}
+          : pike::config::ModelCatalogCachePath(impl_->state_dir);
+
+  pike::ai::ModelRouter::Config router_cfg = BuildRouterConfig(
+      reloaded.settings.merged, std::move(stored_keys), cache_path,
+      impl_->catalog_cache_ttl, impl_->startup_diagnostics);
+  if (const char* provider_env = std::getenv("PIKE_PROVIDER");
+      provider_env != nullptr && *provider_env != '\0' &&
+      std::string_view{provider_env} != "mock") {
+    router_cfg.default_provider = std::string{provider_env};
+    if (!reloaded.settings.merged.default_model.has_value() ||
+        reloaded.settings.merged.default_model->empty()) {
+      router_cfg.default_model.clear();
+    }
+  }
+
+  pike::ai::ModelRouter& router = impl_->router_adapter->Router();
+  router.ReloadConfig(std::move(router_cfg));
+  if (const auto& cache_rep = router.LastCacheLoadReport();
+      cache_rep.corrupted && !cache_rep.warning.empty()) {
+    impl_->startup_diagnostics.push_back(cache_rep.warning);
+  }
+  impl_->ApplyRefreshedCatalog(router.AvailableModels());
+  return pike::Ok();
+}
+
+pike::Status FrontendRuntime::EnsureExecCatalogReady(
+    std::chrono::milliseconds cold_probe_timeout) {
+  return impl_->EnsureExecCatalogReadyImpl(cold_probe_timeout);
 }
 
 std::string_view FrontendRuntime::ActiveModel() const noexcept {

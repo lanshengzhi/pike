@@ -8,7 +8,6 @@
 #include "pike/ai/OpenAiCompatAdapter.hpp"
 #include "pike/ai/OpenAiResponsesAdapter.hpp"
 
-#include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -16,18 +15,12 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace pike::ai {
 namespace {
 
-using detail::BuildCatalogRefreshRequest;
-using detail::InferFallbackReasoning;
-using detail::kMaxCatalogResponseBytes;
-using detail::ParsedCatalogEntry;
-using detail::ParseRemoteCatalogPayload;
 using detail::ToLowerAscii;
 using detail::TrimAscii;
 
@@ -51,251 +44,15 @@ std::string ReadEnvNonEmpty(const char* name) {
   return (val != nullptr && *val != '\0') ? std::string{val} : std::string{};
 }
 
-std::vector<ModelInfo> BuildDefaultCatalog() {
-  const auto text_and_image =
-      std::vector<InputModality>{InputModality::kText, InputModality::kImage};
-  const auto full_thinking = ThinkingLevelsUpTo(ThinkingLevel::kMax);
-  const auto high_thinking = ThinkingLevelsUpTo(ThinkingLevel::kHigh);
-
-  return {
-      ModelInfo{
-          .id = "claude-sonnet-4-5",
-          .name = "Claude Sonnet 4.5",
-          .provider = "anthropic",
-          .kind = ModelKind::kChat,
-          .input_modalities = text_and_image,
-          .reasoning_levels = full_thinking,
-          .context_window = 200'000,
-          .max_output_tokens = 64'000,
-          .pricing =
-              ModelPricing{
-                  .input_per_million = 3.0,
-                  .output_per_million = 15.0,
-                  .cache_read_per_million = 0.30,
-                  .cache_write_per_million = 3.75,
-              },
-      },
-      ModelInfo{
-          .id = "claude-opus-4-6",
-          .name = "Claude Opus 4.6",
-          .provider = "anthropic",
-          .kind = ModelKind::kChat,
-          .input_modalities = text_and_image,
-          .reasoning_levels = full_thinking,
-          .context_window = 200'000,
-          .max_output_tokens = 64'000,
-          .pricing =
-              ModelPricing{
-                  .input_per_million = 5.0,
-                  .output_per_million = 25.0,
-                  .cache_read_per_million = 0.50,
-                  .cache_write_per_million = 6.25,
-              },
-      },
-      ModelInfo{
-          .id = "claude-haiku-4-5",
-          .name = "Claude Haiku 4.5",
-          .provider = "anthropic",
-          .kind = ModelKind::kChat,
-          .input_modalities = text_and_image,
-          .reasoning_levels = full_thinking,
-          .context_window = 200'000,
-          .max_output_tokens = 64'000,
-          .pricing =
-              ModelPricing{
-                  .input_per_million = 1.0,
-                  .output_per_million = 5.0,
-                  .cache_read_per_million = 0.10,
-                  .cache_write_per_million = 1.25,
-              },
-      },
-      ModelInfo{
-          .id = "gpt-5.2-codex",
-          .name = "GPT-5.2 Codex",
-          .provider = "openai",
-          .kind = ModelKind::kChat,
-          .input_modalities = text_and_image,
-          .reasoning_levels = high_thinking,
-          .context_window = 400'000,
-          .max_output_tokens = 128'000,
-          .pricing =
-              ModelPricing{
-                  .input_per_million = 1.75,
-                  .output_per_million = 14.0,
-                  .cache_read_per_million = 0.175,
-                  .cache_write_per_million = 0.0,
-              },
-      },
-      ModelInfo{
-          .id = "gpt-5.2",
-          .name = "GPT-5.2",
-          .provider = "openai",
-          .kind = ModelKind::kChat,
-          .input_modalities = text_and_image,
-          .reasoning_levels = high_thinking,
-          .context_window = 400'000,
-          .max_output_tokens = 128'000,
-          .pricing =
-              ModelPricing{
-                  .input_per_million = 1.75,
-                  .output_per_million = 14.0,
-                  .cache_read_per_million = 0.175,
-                  .cache_write_per_million = 0.0,
-              },
-      },
-      ModelInfo{
-          .id = "gpt-5-mini",
-          .name = "GPT-5 Mini",
-          .provider = "openai",
-          .kind = ModelKind::kChat,
-          .input_modalities = text_and_image,
-          .reasoning_levels = high_thinking,
-          .context_window = 400'000,
-          .max_output_tokens = 128'000,
-          .pricing =
-              ModelPricing{
-                  .input_per_million = 0.25,
-                  .output_per_million = 2.0,
-                  .cache_read_per_million = 0.025,
-                  .cache_write_per_million = 0.0,
-              },
-      },
-      ModelInfo{
-          .id = "gemini-2.5-pro",
-          .name = "Gemini 2.5 Pro",
-          .provider = "gemini",
-          .kind = ModelKind::kChat,
-          .input_modalities = text_and_image,
-          .reasoning_levels = full_thinking,
-          .context_window = 1'048'576,
-          .max_output_tokens = 65'536,
-          .pricing =
-              ModelPricing{
-                  .input_per_million = 1.25,
-                  .output_per_million = 10.0,
-                  .cache_read_per_million = 0.31,
-                  .cache_write_per_million = 0.0,
-              },
-      },
-      ModelInfo{
-          .id = "gemini-2.5-flash",
-          .name = "Gemini 2.5 Flash",
-          .provider = "gemini",
-          .kind = ModelKind::kChat,
-          .input_modalities = text_and_image,
-          .reasoning_levels = full_thinking,
-          .context_window = 1'048'576,
-          .max_output_tokens = 65'536,
-          .pricing =
-              ModelPricing{
-                  .input_per_million = 0.30,
-                  .output_per_million = 2.50,
-                  .cache_read_per_million = 0.075,
-                  .cache_write_per_million = 0.0,
-              },
-      },
-      ModelInfo{
-          .id = "anthropic/claude-sonnet-4-5",
-          .name = "Claude Sonnet 4.5 (OpenRouter)",
-          .provider = "openrouter",
-          .kind = ModelKind::kChat,
-          .input_modalities = text_and_image,
-          .reasoning_levels = high_thinking,
-          .context_window = 200'000,
-          .max_output_tokens = 64'000,
-          .pricing =
-              ModelPricing{
-                  .input_per_million = 3.0,
-                  .output_per_million = 15.0,
-                  .cache_read_per_million = 0.30,
-                  .cache_write_per_million = 3.75,
-              },
-      },
+ModelCatalog::Config ToCatalogConfig(const ModelRouter::Config& cfg) {
+  return ModelCatalog::Config{
+      .providers = cfg.providers,
+      .stored_api_keys = cfg.stored_api_keys,
+      .declared_models = cfg.declared_models,
+      .cache_path = cfg.cache_path,
+      .cache_ttl = cfg.cache_ttl,
+      .clock = cfg.clock,
   };
-}
-
-void SeedBuiltinProviderRoutes(
-    std::map<std::string, ProviderRouteConfig>& providers) {
-  for (const ProviderPreset& preset : ProviderPresets()) {
-    auto it = providers.find(std::string{preset.name});
-    if (it == providers.end()) {
-      providers.emplace(
-          std::string{preset.name},
-          ProviderRouteConfig{
-              .protocol = preset.protocol,
-              .base_url = std::string{preset.default_base_url},
-              .api_key_env = std::string{preset.primary_api_key_env},
-          });
-      continue;
-    }
-    if (it->second.base_url.empty()) {
-      it->second.base_url = std::string{preset.default_base_url};
-    }
-  }
-}
-
-ModelInfo SynthesizePassthroughInfo(std::string_view provider_name,
-                                    std::string_view bare_id) {
-  return ModelInfo{
-      .id = std::string{bare_id},
-      .name = std::string{bare_id},
-      .provider = std::string{provider_name},
-      .kind = ModelKind::kChat,
-      .input_modalities = {InputModality::kText, InputModality::kImage},
-      .reasoning_levels = ThinkingLevelsUpTo(ThinkingLevel::kMax),
-  };
-}
-
-std::optional<std::vector<ParsedCatalogEntry>> ParseRemoteCatalogWithFallback(
-    std::string_view provider_name, ProviderProtocol protocol,
-    std::string_view body) {
-  auto parsed = ParseRemoteCatalogPayload(provider_name, protocol, body);
-  if (!parsed.has_value()) {
-    return std::nullopt;
-  }
-  for (ParsedCatalogEntry& entry : *parsed) {
-    if (!entry.has_explicit_reasoning) {
-      entry.info.reasoning_levels =
-          InferFallbackReasoning(entry.info.id, protocol);
-    }
-  }
-  return parsed;
-}
-
-void MergeProviderEntriesIntoCatalog(
-    std::vector<ModelInfo>& catalog,
-    const std::vector<ParsedCatalogEntry>& remote_entries) {
-  for (const ParsedCatalogEntry& remote : remote_entries) {
-    const std::string lower_prov = ToLowerAscii(remote.info.provider);
-    const std::string lower_id = ToLowerAscii(remote.info.id);
-    auto it = std::find_if(
-        catalog.begin(), catalog.end(), [&](const ModelInfo& existing) {
-          return ToLowerAscii(existing.provider) == lower_prov &&
-                 ToLowerAscii(existing.id) == lower_id;
-        });
-    if (it == catalog.end()) {
-      catalog.push_back(remote.info);
-      continue;
-    }
-    if (remote.has_explicit_name && !remote.info.name.empty()) {
-      it->name = remote.info.name;
-    }
-    if (remote.info.context_window > 0) {
-      it->context_window = remote.info.context_window;
-    }
-    if (remote.info.max_output_tokens > 0) {
-      it->max_output_tokens = remote.info.max_output_tokens;
-    }
-    if (remote.has_explicit_modalities) {
-      it->input_modalities = remote.info.input_modalities;
-    }
-    if (remote.has_explicit_reasoning) {
-      it->reasoning_levels = remote.info.reasoning_levels;
-    }
-    if (remote.info.pricing.has_value()) {
-      it->pricing = remote.info.pricing;
-    }
-  }
 }
 
 }  // namespace
@@ -515,11 +272,6 @@ ProviderAuthResolution ResolveProviderAuth(std::string_view provider_name,
   };
 }
 
-const std::vector<ModelInfo>& BuiltinCatalog() {
-  static const std::vector<ModelInfo> kCatalog = BuildDefaultCatalog();
-  return kCatalog;
-}
-
 struct ModelRouter::Impl {
   struct ResolvedRoute {
     std::string provider{};
@@ -528,43 +280,88 @@ struct ModelRouter::Impl {
   };
 
   Impl(pike::HttpClient& http_ref, Config cfg)
-      : http(http_ref), config(std::move(cfg)) {
-    SeedBuiltinProviderRoutes(config.providers);
-    base_catalog = config.catalog_overrides.empty() ? BuiltinCatalog()
-                                                    : config.catalog_overrides;
-    for (const auto& [prov_name, route_cfg] : config.providers) {
-      for (ModelInfo m : route_cfg.extra_models) {
-        if (m.provider.empty()) {
-          m.provider = prov_name;
-        }
-        base_catalog.push_back(std::move(m));
-      }
+      : http(http_ref), catalog(http_ref, ToCatalogConfig(cfg)) {
+    ApplyConfig(std::move(cfg), /*is_initial=*/true);
+  }
+
+  void ApplyConfig(Config cfg, bool is_initial) {
+    config = std::move(cfg);
+    if (!is_initial) {
+      catalog.UpdateConfig(ToCatalogConfig(config));
     }
-    catalog = base_catalog;
+    if (config.auto_load_cache && !config.cache_path.empty()) {
+      last_cache_report = catalog.LoadCache();
+    }
 
     default_provider = config.default_provider;
+    active_provider.clear();
+    active_model.clear();
+
     if (!config.default_model.empty()) {
-      if (const auto r = ResolveRouteExplicit(
-              config.default_model, default_provider.empty()
-                                        ? std::string_view{"anthropic"}
-                                        : std::string_view{default_provider});
+      if (const auto r =
+              ResolveRouteExplicit(config.default_model, default_provider);
           r.has_value()) {
         if (config.default_provider.empty()) {
           default_provider = r->provider;
         }
         active_provider = r->provider;
         active_model = r->bare_model;
+        return;
       }
     }
-    if (default_provider.empty()) {
-      default_provider = "anthropic";
-    }
-    if (active_provider.empty()) {
+
+    const std::vector<ModelInfo> ready_models = catalog.ReadyModels();
+    if (!default_provider.empty()) {
       active_provider = default_provider;
+      for (const ModelInfo& m : ready_models) {
+        if (m.kind == ModelKind::kChat && m.provider == default_provider) {
+          active_model = m.id;
+          return;
+        }
+      }
+      return;
     }
-    if (active_model.empty()) {
-      active_model = "claude-sonnet-4-5";
+
+    for (const ModelInfo& m : ready_models) {
+      if (m.kind == ModelKind::kChat) {
+        active_provider = m.provider;
+        active_model = m.id;
+        return;
+      }
     }
+    if (!ready_models.empty()) {
+      active_provider = ready_models.front().provider;
+      active_model = ready_models.front().id;
+    }
+  }
+
+  [[nodiscard]] bool HasKnownProvider(std::string_view provider_name) const {
+    return catalog.EffectiveRoute(provider_name).has_value();
+  }
+
+  [[nodiscard]] bool IsProviderReadyOrConfigured(
+      std::string_view provider_name) const {
+    if (config.providers.contains(std::string{provider_name})) {
+      return true;
+    }
+    if (const auto st = catalog.FindProviderStatus(provider_name);
+        st.has_value()) {
+      return st->ready;
+    }
+    return false;
+  }
+
+  [[nodiscard]] std::vector<std::string> KnownProviderNames() const {
+    std::vector<std::string> names;
+    for (const ProviderPreset& preset : ProviderPresets()) {
+      names.emplace_back(preset.name);
+    }
+    for (const auto& [name, _] : config.providers) {
+      if (FindProviderPreset(name) == nullptr) {
+        names.push_back(name);
+      }
+    }
+    return names;
   }
 
   pike::Result<ResolvedRoute> ResolveRoute(std::string_view spec) const {
@@ -573,7 +370,28 @@ struct ModelRouter::Impl {
         const std::string fallback = active_provider + "/" + active_model;
         return ResolveRouteExplicit(fallback, active_provider);
       }
-      return ResolveRouteExplicit(active_model, active_provider);
+      if (!active_model.empty()) {
+        return ResolveRouteExplicit(active_model, active_provider);
+      }
+      if (!active_provider.empty()) {
+        if (const auto route = catalog.EffectiveRoute(active_provider);
+            route.has_value()) {
+          const ProviderAuthResolution auth =
+              ResolveProviderAuth(active_provider, *route);
+          if (!auth.IsReady()) {
+            return pike::Fail(pike::ErrorCode::kAuthError, auth.missing_hint);
+          }
+        }
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "No active model selected for provider '" +
+                              active_provider + "': pass --model " +
+                              active_provider +
+                              "/<model> or declare models in config.json");
+      }
+      return pike::Fail(
+          pike::ErrorCode::kAuthError,
+          "No configured LLM providers are ready. Run 'pike provider add' or "
+          "'pike provider login <provider>' to configure a provider.");
     }
     return ResolveRouteExplicit(spec, default_provider);
   }
@@ -585,12 +403,12 @@ struct ModelRouter::Impl {
                         "ModelRouter requires a non-empty model id");
     }
 
-    // 1. Check explicit `<provider>/<model>` prefix against configured
-    // providers (longest provider name wins).
+    // 1. Check explicit `<provider>/<model>` prefix against all configured
+    // providers and built-in Provider Presets (longest provider name wins).
     const std::string lower_spec = ToLowerAscii(effective);
     std::string matched_provider;
     std::string remainder;
-    for (const auto& [prov_name, _] : config.providers) {
+    for (const std::string& prov_name : KnownProviderNames()) {
       const std::string prefix = ToLowerAscii(prov_name) + "/";
       if (lower_spec.starts_with(prefix) &&
           prov_name.size() >= matched_provider.size()) {
@@ -603,29 +421,19 @@ struct ModelRouter::Impl {
     }
 
     if (!matched_provider.empty()) {
-      std::optional<ModelInfo> found_info;
-      const std::string lower_rem = ToLowerAscii(remainder);
-      for (const ModelInfo& m : catalog) {
-        if (ToLowerAscii(m.provider) == ToLowerAscii(matched_provider) &&
-            ToLowerAscii(m.id) == lower_rem) {
-          found_info = m;
-          break;
-        }
-      }
-      if (!found_info.has_value()) {
-        found_info = SynthesizePassthroughInfo(matched_provider, remainder);
-      }
       return ResolvedRoute{
           .provider = matched_provider,
           .bare_model = remainder,
-          .model_info = std::move(found_info),
+          .model_info =
+              catalog.ResolveModelWithHeuristics(matched_provider, remainder),
       };
     }
 
-    // 2. Match bare model id against catalog (preferring preferred_provider
-    // when multiple providers expose the same bare id).
+    // 2. Match bare model id against ready catalog entries (preferring
+    // preferred_provider when multiple providers expose the same bare id).
+    const std::vector<ModelInfo> ready_models = catalog.ReadyModels();
     const ModelInfo* first_match = nullptr;
-    for (const ModelInfo& m : catalog) {
+    for (const ModelInfo& m : ready_models) {
       if (ToLowerAscii(m.id) == lower_spec) {
         if (ToLowerAscii(m.provider) == ToLowerAscii(preferred_provider)) {
           return ResolvedRoute{
@@ -639,8 +447,7 @@ struct ModelRouter::Impl {
         }
       }
     }
-    if (first_match != nullptr &&
-        config.providers.contains(first_match->provider)) {
+    if (first_match != nullptr && HasKnownProvider(first_match->provider)) {
       return ResolvedRoute{
           .provider = first_match->provider,
           .bare_model = first_match->id,
@@ -648,44 +455,48 @@ struct ModelRouter::Impl {
       };
     }
 
-    // 3. Infer provider from well-known model family prefixes if configured.
-    if (lower_spec.starts_with("claude-") &&
-        config.providers.contains("anthropic")) {
-      return ResolvedRoute{
-          .provider = "anthropic",
-          .bare_model = std::string{effective},
-          .model_info = SynthesizePassthroughInfo("anthropic", effective),
-      };
+    // 3. Infer provider from well-known model family prefixes when that preset
+    // is configured, ready, or explicitly selected as preferred_provider.
+    auto try_infer =
+        [&](std::string_view prov) -> std::optional<ResolvedRoute> {
+      if (preferred_provider == prov || IsProviderReadyOrConfigured(prov)) {
+        return ResolvedRoute{
+            .provider = std::string{prov},
+            .bare_model = std::string{effective},
+            .model_info = catalog.ResolveModelWithHeuristics(prov, effective),
+        };
+      }
+      return std::nullopt;
+    };
+    if (lower_spec.starts_with("claude-")) {
+      if (auto r = try_infer("anthropic"); r.has_value()) {
+        return *r;
+      }
     }
-    if ((lower_spec.starts_with("gpt-") || lower_spec.starts_with("o1") ||
-         lower_spec.starts_with("o3") || lower_spec.starts_with("o4") ||
-         lower_spec.starts_with("codex-")) &&
-        config.providers.contains("openai")) {
-      return ResolvedRoute{
-          .provider = "openai",
-          .bare_model = std::string{effective},
-          .model_info = SynthesizePassthroughInfo("openai", effective),
-      };
+    if (lower_spec.starts_with("gpt-") || lower_spec.starts_with("o1") ||
+        lower_spec.starts_with("o3") || lower_spec.starts_with("o4") ||
+        lower_spec.starts_with("codex-")) {
+      if (auto r = try_infer("openai"); r.has_value()) {
+        return *r;
+      }
     }
-    if (lower_spec.starts_with("gemini-") &&
-        config.providers.contains("gemini")) {
-      return ResolvedRoute{
-          .provider = "gemini",
-          .bare_model = std::string{effective},
-          .model_info = SynthesizePassthroughInfo("gemini", effective),
-      };
+    if (lower_spec.starts_with("gemini-")) {
+      if (auto r = try_infer("gemini"); r.has_value()) {
+        return *r;
+      }
     }
 
     // 4. If `effective` has a `<unknown_provider>/<model>` slash and doesn't
-    // match any configured provider, fail with actionable error unless
-    // preferred_provider is an aggregator like `openrouter`.
+    // match any configured provider or preset, fail with actionable error
+    // unless preferred_provider is an aggregator like `openrouter`.
     if (effective.find('/') != std::string_view::npos) {
       if (preferred_provider == "openrouter" &&
-          config.providers.contains("openrouter")) {
+          HasKnownProvider("openrouter")) {
         return ResolvedRoute{
             .provider = "openrouter",
             .bare_model = std::string{effective},
-            .model_info = SynthesizePassthroughInfo("openrouter", effective),
+            .model_info =
+                catalog.ResolveModelWithHeuristics("openrouter", effective),
         };
       }
       const std::string_view unknown_prov =
@@ -697,13 +508,12 @@ struct ModelRouter::Impl {
                             std::string{unknown_prov} + " in config.json");
     }
 
-    if (!preferred_provider.empty() &&
-        config.providers.contains(std::string{preferred_provider})) {
+    if (!preferred_provider.empty() && HasKnownProvider(preferred_provider)) {
       return ResolvedRoute{
           .provider = std::string{preferred_provider},
           .bare_model = std::string{effective},
           .model_info =
-              SynthesizePassthroughInfo(preferred_provider, effective),
+              catalog.ResolveModelWithHeuristics(preferred_provider, effective),
       };
     }
 
@@ -713,13 +523,13 @@ struct ModelRouter::Impl {
 
   pike::Result<std::unique_ptr<ProviderAdapter>> BuildAdapter(
       const ResolvedRoute& resolved) {
-    const auto it = config.providers.find(resolved.provider);
-    if (it == config.providers.end()) {
+    const auto route_opt = catalog.EffectiveRoute(resolved.provider);
+    if (!route_opt.has_value()) {
       return pike::Fail(
           pike::ErrorCode::kNotFound,
           "Provider '" + resolved.provider + "' is not configured");
     }
-    const ProviderRouteConfig& route = it->second;
+    const ProviderRouteConfig& route = *route_opt;
     const ProviderAuthResolution auth =
         ResolveProviderAuth(resolved.provider, route);
     if (!auth.IsReady()) {
@@ -778,15 +588,14 @@ struct ModelRouter::Impl {
   }
 
   pike::HttpClient& http;
-  Config config;
-  std::vector<ModelInfo> base_catalog{};
-  std::vector<ModelInfo> catalog{};
+  Config config{};
+  ModelCatalog catalog;
+  CacheLoadReport last_cache_report{};
   std::string default_provider{};
   std::string active_provider{};
   std::string active_model{};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
   std::unordered_map<pike::OpId, std::shared_ptr<ProviderAdapter>> in_flight{};
-  std::unordered_set<pike::OpId> active_refresh_ops{};
 
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
@@ -795,11 +604,6 @@ struct ModelRouter::Impl {
 
   ~Impl() {
     *alive = false;
-    auto refresh_copy = std::move(active_refresh_ops);
-    active_refresh_ops.clear();
-    for (const pike::OpId op : refresh_copy) {
-      (void)http.Cancel(op);
-    }
     auto copy = std::move(in_flight);
     in_flight.clear();
     for (auto& [op, adapter] : copy) {
@@ -819,6 +623,41 @@ ModelRouter::ModelRouter(pike::HttpClient& http)
 ModelRouter::~ModelRouter() = default;
 ModelRouter::ModelRouter(ModelRouter&&) noexcept = default;
 ModelRouter& ModelRouter::operator=(ModelRouter&&) noexcept = default;
+
+void ModelRouter::ReloadConfig(Config config) {
+  impl_->ApplyConfig(std::move(config), /*is_initial=*/false);
+}
+
+const ModelCatalog& ModelRouter::Catalog() const noexcept {
+  return impl_->catalog;
+}
+
+ModelCatalog& ModelRouter::Catalog() noexcept { return impl_->catalog; }
+
+std::vector<ProviderStatus> ModelRouter::ProviderStatuses() const {
+  return impl_->catalog.ProviderStatuses();
+}
+
+bool ModelRouter::HasProviderCache(std::string_view provider_name) const {
+  return impl_->catalog.HasProviderCache(provider_name);
+}
+
+bool ModelRouter::IsProviderCacheStale(std::string_view provider_name) const {
+  return impl_->catalog.IsProviderCacheStale(provider_name);
+}
+
+CacheLoadReport ModelRouter::LoadCatalogCache() {
+  impl_->last_cache_report = impl_->catalog.LoadCache();
+  return impl_->last_cache_report;
+}
+
+const CacheLoadReport& ModelRouter::LastCacheLoadReport() const noexcept {
+  return impl_->last_cache_report;
+}
+
+std::vector<ModelInfo> ModelRouter::AvailableModels() const {
+  return impl_->catalog.ReadyModels();
+}
 
 std::string_view ModelRouter::ActiveProvider() const noexcept {
   return impl_->active_provider;
@@ -906,156 +745,36 @@ std::optional<ModelInfo> ModelRouter::ResolveModel(
 }
 
 std::vector<ModelInfo> ModelRouter::CatalogModels() const {
-  return impl_->catalog;
+  return impl_->catalog.ReadyModels();
 }
 
 pike::AsyncOp ModelRouter::StartRefreshCatalog(
     CatalogRefreshCallback on_complete) {
-  struct ProviderFetchSpec {
-    std::string provider_name{};
-    ProviderProtocol protocol{ProviderProtocol::kOpenAiChatCompletions};
-    pike::HttpRequest request{};
-  };
+  return impl_->catalog.StartRefreshAll(
+      [cb = std::move(on_complete)](
+          pike::Result<CatalogRefreshReport> report) mutable {
+        if (!cb) {
+          return;
+        }
+        if (!report.has_value()) {
+          cb(std::unexpected(std::move(report.error())));
+          return;
+        }
+        cb(std::move(report->models));
+      },
+      CatalogRefreshOptions{.force_refresh = true, .save_cache = true});
+}
 
-  std::vector<ProviderFetchSpec> targets;
-  for (const auto& [prov_name, route] : impl_->config.providers) {
-    if (auto req = BuildCatalogRefreshRequest(prov_name, route);
-        req.has_value()) {
-      targets.push_back(ProviderFetchSpec{
-          .provider_name = prov_name,
-          .protocol = route.protocol,
-          .request = std::move(*req),
-      });
-    }
-  }
+pike::AsyncOp ModelRouter::StartRefreshCatalog(
+    ModelCatalog::RefreshCallback on_complete, CatalogRefreshOptions options) {
+  return impl_->catalog.StartRefreshAll(std::move(on_complete), options);
+}
 
-  if (targets.empty()) {
-    impl_->catalog = impl_->base_catalog;
-    if (on_complete) {
-      on_complete(impl_->catalog);
-    }
-    return {};
-  }
-
-  struct RefreshState {
-    CatalogRefreshCallback on_complete{};
-    std::vector<ModelInfo> base_catalog{};
-    std::vector<std::optional<std::vector<ParsedCatalogEntry>>> results{};
-    std::unordered_set<pike::OpId> in_flight_ops{};
-    std::size_t remaining{0};
-    bool starting{true};
-    bool completed{false};
-    bool cancelled{false};
-  };
-
-  auto state = std::make_shared<RefreshState>();
-  state->on_complete = std::move(on_complete);
-  state->base_catalog = impl_->base_catalog;
-  state->results.resize(targets.size());
-  state->remaining = targets.size();
-
-  const std::shared_ptr<bool> is_alive = impl_->alive;
-  Impl* raw_impl = impl_.get();
-  // The outer op spans every per-provider transfer and completes only after
-  // on_complete has observed the merged catalog (or the cancellation).
-  pike::EventLoop* loop = &impl_->http.Loop();
-  const pike::OpId outer_op = loop->CreateOp();
-
-  auto maybe_finish = [raw_impl, is_alive, state, loop, outer_op]() {
-    if (state->starting || state->completed || state->cancelled ||
-        state->remaining != 0) {
-      return;
-    }
-    state->completed = true;
-    std::vector<ModelInfo> merged = state->base_catalog;
-    for (const auto& slot : state->results) {
-      if (slot.has_value()) {
-        MergeProviderEntriesIntoCatalog(merged, *slot);
-      }
-    }
-    if (*is_alive) {
-      raw_impl->catalog = merged;
-    }
-    if (state->on_complete) {
-      auto cb = std::move(state->on_complete);
-      cb(std::move(merged));
-    }
-    loop->Complete(outer_op);
-  };
-
-  for (std::size_t idx = 0; idx < targets.size(); ++idx) {
-    const std::string prov_name = targets[idx].provider_name;
-    const ProviderProtocol proto = targets[idx].protocol;
-    auto op_holder = std::make_shared<pike::OpId>(0);
-    auto started = impl_->http.StartBuffered(
-        std::move(targets[idx].request), kMaxCatalogResponseBytes,
-        [raw_impl, is_alive, state, idx, prov_name, proto, op_holder,
-         maybe_finish](pike::Result<pike::HttpResponse> resp) {
-          if (*op_holder != 0) {
-            state->in_flight_ops.erase(*op_holder);
-            if (*is_alive) {
-              raw_impl->active_refresh_ops.erase(*op_holder);
-            }
-          }
-          if (!*is_alive || state->completed || state->cancelled) {
-            return;
-          }
-          if (resp.has_value() && resp->http_status >= 200 &&
-              resp->http_status < 300 && !resp->truncated) {
-            state->results[idx] =
-                ParseRemoteCatalogWithFallback(prov_name, proto, resp->body);
-          }
-          if (state->remaining > 0) {
-            --state->remaining;
-          }
-          maybe_finish();
-        });
-    if (!started.has_value()) {
-      if (state->remaining > 0) {
-        --state->remaining;
-      }
-      continue;
-    }
-    *op_holder = *started;
-    if (!state->completed) {
-      state->in_flight_ops.insert(*started);
-      impl_->active_refresh_ops.insert(*started);
-    }
-  }
-
-  state->starting = false;
-  if (state->remaining == 0) {
-    maybe_finish();
-    return pike::AsyncOp{.op = outer_op};
-  }
-
-  return pike::AsyncOp{
-      .op = outer_op,
-      .cancel =
-          [raw_impl, is_alive, state, loop, outer_op]() {
-            if (state->completed || state->cancelled) {
-              return;
-            }
-            state->cancelled = true;
-            const auto ops = std::move(state->in_flight_ops);
-            state->in_flight_ops.clear();
-            if (*is_alive) {
-              for (const pike::OpId sub_op : ops) {
-                raw_impl->active_refresh_ops.erase(sub_op);
-                (void)raw_impl->http.Cancel(sub_op);
-              }
-            }
-            state->completed = true;
-            if (state->on_complete) {
-              auto cb = std::move(state->on_complete);
-              cb(pike::Fail(pike::ErrorCode::kCancelled,
-                            "catalog refresh cancelled"));
-            }
-            if (*is_alive) {
-              loop->Complete(outer_op);
-            }
-          },
-  };
+pike::AsyncOp ModelRouter::StartRefreshProvider(
+    std::string_view provider_name, ModelCatalog::RefreshCallback on_complete,
+    CatalogRefreshOptions options) {
+  return impl_->catalog.StartRefreshProvider(provider_name,
+                                             std::move(on_complete), options);
 }
 
 }  // namespace pike::ai
