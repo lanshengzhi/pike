@@ -19,6 +19,7 @@ struct StartupHeaderOptions {
   std::string_view version{};
   const std::vector<std::string>* startup_diagnostics{nullptr};
   const std::vector<pike::ai::ScopedModel>* scoped_models{nullptr};
+  bool no_ready_providers{false};
 };
 
 [[nodiscard]] bool ShouldShowStartupHeader(

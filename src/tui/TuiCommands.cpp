@@ -874,6 +874,11 @@ bool TuiController::HandleWorkspaceSlash(const std::string& command,
     }
     return true;
   }
+  if (command == "/provider") {
+    ClearEditor();
+    OpenProviderOverlay();
+    return true;
+  }
   if (command == "/undo") {
     ClearEditor();
     auto res = channel_.Submit(
@@ -963,6 +968,9 @@ void TuiController::ShowSessionStats() {
     } else {
       body += "\nContext: ? / " + FormatCompactCount(u.context_window);
     }
+  } else if (u.context_tokens.has_value()) {
+    body += "\nContext: " + FormatCompactCount(*u.context_tokens) +
+            " (window unknown)";
   }
   transcript_.AddNotice(TranscriptNotice{
       .kind = TranscriptNotice::Kind::kInfo,
@@ -1108,7 +1116,8 @@ std::vector<pike::ai::ModelInfo> TuiController::BuildAvailableModelsList()
       });
     }
   }
-  if (out.empty()) {
+  if (out.empty() &&
+      (channel_.ProviderName() == "mock" || base_.provider == "mock")) {
     out.push_back(pike::ai::ModelInfo{
         .id = "mock",
         .name = "Mock Model",

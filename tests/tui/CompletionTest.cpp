@@ -116,13 +116,13 @@ TEST_CASE(
 TEST_CASE("Completion: slash candidates filter by prefix") {
   const std::vector<std::string> all = Inserts(CompleteSlashCommands("/"));
   CHECK(all == std::vector<std::string>{
-                   "/approve", "/clone",    "/compact",  "/copy",
-                   "/detach",  "/exit",     "/export",   "/fork",
-                   "/help",    "/hotkeys",  "/import",   "/mcp",
-                   "/model",   "/name",     "/new",      "/quit",
-                   "/reject",  "/reload",   "/resume",   "/scoped-models",
-                   "/session", "/settings", "/thinking", "/tree",
-                   "/trust",   "/undo"});
+                   "/approve",       "/clone",   "/compact",  "/copy",
+                   "/detach",        "/exit",    "/export",   "/fork",
+                   "/help",          "/hotkeys", "/import",   "/mcp",
+                   "/model",         "/name",    "/new",      "/provider",
+                   "/quit",          "/reject",  "/reload",   "/resume",
+                   "/scoped-models", "/session", "/settings", "/thinking",
+                   "/tree",          "/trust",   "/undo"});
 
   const std::vector<std::string> model = Inserts(CompleteSlashCommands("/mo"));
   CHECK(model ==

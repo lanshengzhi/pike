@@ -16,12 +16,14 @@
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
+#include "pike/frontend/ProviderManager.hpp"
 #include "pike/frontend/SessionChannel.hpp"
 #include "pike/session/ConversationRecord.hpp"
 #include "pike/session/PromptQueue.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/HttpClient.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
 #include "pike/tui/TuiApp.hpp"
@@ -33,6 +35,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -171,6 +174,13 @@ class TuiController final : public OverlayHost {
   void OnForkSession(const std::string& entry_id) override;
   void OnSetProjectTrust(const std::string& action) override;
   void OnMcpSubcommand(const std::string& argument) override;
+  void OnProviderLogin(const std::string& name,
+                       const std::string& api_key) override;
+  void OnProviderLogout(const std::string& name) override;
+  void OnProviderRemove(const std::string& name) override;
+  void OnProviderTest(const std::string& name) override;
+  void OnProviderAdd(const ProviderAddDraft& draft) override;
+  void OnProviderReload() override;
   void OnSessionSelected(const std::string& value) override;
   void OnToggleSessionScope(bool all_dirs) override;
   void OnRenameSession(const std::string& path, const std::string& new_name,
@@ -233,6 +243,7 @@ class TuiController final : public OverlayHost {
   void HandleEscape();
 
   // ---- Frame & dock rendering (TuiRender.cpp) ---------------------------
+  [[nodiscard]] bool HasZeroReadyProviders() const noexcept;
   void RefreshStartupHeader();
   void Render();
   void AppendQueuedDock(std::vector<std::string>& dock, int width);
@@ -308,7 +319,19 @@ class TuiController final : public OverlayHost {
   void OpenForkSelector();
   void OpenTrustSelector();
   void OpenMcpOverlay();
+  void OpenProviderOverlay();
   void OpenHotkeysOverlay();
+
+  // ---- Provider management & hot-reload (TuiProviders.cpp) --------------
+  [[nodiscard]] pike::frontend::ProviderManagerPaths
+  ProviderManagerPathsForSession() const;
+  [[nodiscard]] pike::HttpClient& EnsureProviderHttp();
+  [[nodiscard]] std::vector<ProviderOverlayEntry> BuildProviderOverlayEntries(
+      std::string* warning_out = nullptr) const;
+  void CancelPendingProviderOps() noexcept;
+  void ReloadProvidersAsync(bool refresh_catalog, std::string status_banner,
+                            bool is_error, bool is_success);
+  void OnCatalogUpdated();
 
   struct PendingImageMeta {
     std::uint32_t width{0};
@@ -343,6 +366,7 @@ class TuiController final : public OverlayHost {
   TerminalHost& host_;
   pike::frontend::ChannelSubscription subscription_{};
   pike::frontend::ChannelSubscription error_subscription_{};
+  pike::frontend::ChannelSubscription catalog_subscription_{};
   FileSearchLimits completion_limits_{};
   InputHistory history_{};
   OverlayController overlays_{};
@@ -442,6 +466,14 @@ class TuiController final : public OverlayHost {
   pike::EventLoop::Milliseconds trash_timeout_{5000};
   std::uint64_t session_delete_generation_{0};
   std::unordered_set<std::string> in_flight_delete_paths_{};
+
+  // ---- Async `/provider` HTTP probe & hot-reload state ------------------
+  std::optional<pike::HttpClient> provider_http_{};
+  pike::AsyncOp active_provider_probe_op_{};
+  pike::AsyncOp active_provider_reload_op_{};
+  std::uint64_t provider_op_generation_{0};
+  std::unordered_map<std::string, std::string> provider_unreachable_reasons_{};
+  std::unordered_map<std::string, std::string> provider_probe_notes_{};
 };
 
 }  // namespace pike::tui::detail

@@ -485,6 +485,8 @@ std::pair<std::string, std::string> OverlayController::OverlayHeaderMeta(
     case OverlayKind::kMcp:
       return {"MCP servers",
               "Enter toggle, r reconnect, e exposure, / search, Esc"};
+    case OverlayKind::kProvider:
+      return {BuildProviderTitle(), ""};
     case OverlayKind::kHotkeys:
       return {"Hotkeys", "up/down scroll, Esc close"};
     case OverlayKind::kNone:
@@ -584,7 +586,7 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
       kind_ == OverlayKind::kTree || kind_ == OverlayKind::kSession ||
       kind_ == OverlayKind::kSettings || kind_ == OverlayKind::kModel ||
       kind_ == OverlayKind::kScopedModels || kind_ == OverlayKind::kThinking ||
-      kind_ == OverlayKind::kMcp;
+      kind_ == OverlayKind::kMcp || kind_ == OverlayKind::kProvider;
   if (!self_managed_filter &&
       (!filter_.empty() || kind_ == OverlayKind::kTreeLabelInput)) {
     const std::string prefix =
@@ -623,6 +625,9 @@ std::optional<OverlaySpec> OverlayController::BuildModalOverlay(
     custom_footer = BuildThinkingFooter(keybindings);
   } else if (kind_ == OverlayKind::kMcp) {
     AppendMcpOverlayBody(lines, theme, inner_w, max_h);
+  } else if (kind_ == OverlayKind::kProvider) {
+    AppendProviderOverlayBody(lines, theme, inner_w, max_h);
+    custom_footer = BuildProviderFooter(keybindings);
   } else if (kind_ == OverlayKind::kHotkeys) {
     const int body_rows = std::max(1, max_h - 4);
     const int total = static_cast<int>(hotkey_lines_.size());
@@ -828,6 +833,7 @@ void OverlayController::ConfirmSelection(const SelectorItem& selected,
     case OverlayKind::kThinking:
     case OverlayKind::kSettings:
     case OverlayKind::kMcp:
+    case OverlayKind::kProvider:
     case OverlayKind::kSession:
     case OverlayKind::kNone:
     case OverlayKind::kTree:
@@ -883,6 +889,10 @@ bool OverlayController::HandleKey(const InputEvent& event,
   }
   if (kind_ == OverlayKind::kMcp) {
     HandleMcpOverlayKey(event, keybindings, base, host);
+    return true;
+  }
+  if (kind_ == OverlayKind::kProvider) {
+    HandleProviderOverlayKey(event, keybindings, host);
     return true;
   }
 

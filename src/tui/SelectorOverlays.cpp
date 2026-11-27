@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -372,6 +373,20 @@ ThemeToken McpStateToken(std::string_view state) noexcept {
   return ThemeToken::kMuted;
 }
 
+std::string FormatModelPricingSummary(
+    const std::optional<pike::ai::ModelPricing>& pricing) {
+  if (!pricing.has_value()) {
+    return "—";
+  }
+  if (pricing->IsFree()) {
+    return "free";
+  }
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "$%.2f/$%.2f per 1M",
+                pricing->input_per_million, pricing->output_per_million);
+  return buf;
+}
+
 }  // namespace
 
 void OverlayController::ResetSelectorOverlayStates() {
@@ -380,6 +395,7 @@ void OverlayController::ResetSelectorOverlayStates() {
   scoped_models_ = {};
   thinking_ = {};
   mcp_ = {};
+  ResetProviderState();
 }
 
 // ---- /model Overlay ------------------------------------------------------
@@ -538,8 +554,12 @@ void OverlayController::AppendModelOverlayBody(
   };
 
   if (model_.visible_indices.empty()) {
-    lines.push_back(WrapModalRow(
-        theme.Fg(ThemeToken::kMuted, "  No matching models"), theme, inner_w));
+    const std::string empty_msg =
+        active_list.empty() && filter_.empty()
+            ? "  No ready models — run /provider to connect a provider"
+            : "  No matching models";
+    lines.push_back(
+        WrapModalRow(theme.Fg(ThemeToken::kMuted, empty_msg), theme, inner_w));
     append_status();
     return;
   }
@@ -599,9 +619,10 @@ void OverlayController::AppendModelOverlayBody(
     const std::string disp_name = selected.name.empty()
                                       ? selected.id
                                       : SanitizeUntrustedOneLine(selected.name);
+    const std::string detail = "  Model Name: " + disp_name + " · Pricing: " +
+                               FormatModelPricingSummary(selected.pricing);
     lines.push_back(
-        WrapModalRow(theme.Fg(ThemeToken::kMuted, "  Model Name: " + disp_name),
-                     theme, inner_w));
+        WrapModalRow(theme.Fg(ThemeToken::kMuted, detail), theme, inner_w));
   }
   append_status();
 }
@@ -790,8 +811,12 @@ void OverlayController::AppendScopedModelsOverlayBody(
                                             : ThemeToken::kMuted);
 
   if (scoped_models_.items.empty()) {
-    lines.push_back(WrapModalRow(
-        theme.Fg(ThemeToken::kMuted, "  No matching models"), theme, inner_w));
+    const std::string empty_msg =
+        scoped_models_.all_models.empty() && filter_.empty()
+            ? "  No ready models — run /provider to connect a provider"
+            : "  No matching models";
+    lines.push_back(
+        WrapModalRow(theme.Fg(ThemeToken::kMuted, empty_msg), theme, inner_w));
     if (status_rows > 0) {
       lines.push_back(WrapModalRow(
           theme.Fg(status_tok, "  " + SanitizeUntrustedOneLine(
