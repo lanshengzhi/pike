@@ -12,6 +12,7 @@ Pike is a Linux-native C++23 coding-agent runtime. Source code, `CMakeLists.txt`
 - **Designing contracts, diagnostics, or reviewing PRs:** Apply [ADR-0005](./docs/adr/0005-agentic-ergonomics.md).
 - **Linux sandboxing, `PolicyGate`, or workspace checkpoints:** Read [ADR-0006](./docs/adr/0006-linux-sandboxing-policy-gate-and-workspace-checkpoints.md).
 - **Provider streaming, SQLite store, `WorkspaceEngine`, subagents, ACP, or daemon:** Read [ADR-0007](./docs/adr/0007-native-runtime-boundaries-and-multi-session-hosting.md).
+- **Model catalog discovery, metadata provenance, or `Provider Credential Store`:** Read [ADR-0008](./docs/adr/0008-discovered-model-catalog-and-provider-credentials.md).
 - **Dependencies or FetchContent cache:** Read [cmake/Dependencies.cmake](./cmake/Dependencies.cmake) (immutable tag-keyed cross-worktree cache).
 - **Issues or specs:** Query GitHub with `gh`.
 

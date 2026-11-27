@@ -75,8 +75,20 @@ The in-process routing boundary that resolves provider/model identities against 
 _Avoid_: External gateway daemon, provider singleton
 
 **Model Catalog**:
-The set of model identities and known capabilities available to the runtime, combining built-in offline metadata with operator-configured provider routes.
-_Avoid_: Provider configuration, endpoint list
+The runtime's resolved set of available model identities and capability metadata for active provider routes, assembled from operator declarations, cached and live provider discovery, and family heuristics with explicit provenance and unknown-value semantics.
+_Avoid_: Built-in model table, provider configuration, endpoint list
+
+**Provider Preset**:
+A built-in protocol and default-endpoint template for a well-known model vendor that stays inactive until the operator supplies credentials or configures it explicitly.
+_Avoid_: Built-in provider route, always-on provider
+
+**Provider Credential Store**:
+The private, mode-restricted local store holding operator-supplied provider API keys and gateway tokens separately from shareable configuration files, consulted below explicit environment overrides and above unauthenticated loopback access.
+_Avoid_: Inline config secret, shell-only auth
+
+**Metadata Provenance**:
+The recorded origin of a Model Catalog entry's capabilities and limits — declared by the operator, discovered live, loaded from local cache, inferred by model-family heuristic, or explicitly unknown.
+_Avoid_: Confidence score, implicit fallback
 
 **Provider Adapter**:
 Pike's inference boundary for streaming an Inference Request directly to a model protocol and emitting normalized events and terminal outcomes.
