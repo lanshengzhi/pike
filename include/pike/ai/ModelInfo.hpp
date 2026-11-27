@@ -101,6 +101,53 @@ struct PromptCacheMetadata {
   bool operator==(const PromptCacheMetadata&) const = default;
 };
 
+// Recorded origin of a Model Catalog entry or metadata field (ADR-0008).
+enum class MetadataProvenance : std::uint8_t {
+  kUnknown = 0,
+  kDeclared,
+  kDiscovered,
+  kCached,
+  kHeuristic,
+};
+
+[[nodiscard]] constexpr std::string_view MetadataProvenanceName(
+    MetadataProvenance provenance) noexcept {
+  switch (provenance) {
+    case MetadataProvenance::kUnknown:
+      return "unknown";
+    case MetadataProvenance::kDeclared:
+      return "declared";
+    case MetadataProvenance::kDiscovered:
+      return "discovered";
+    case MetadataProvenance::kCached:
+      return "cached";
+    case MetadataProvenance::kHeuristic:
+      return "heuristic";
+  }
+  return "unknown";
+}
+
+[[nodiscard]] inline std::optional<MetadataProvenance> ParseMetadataProvenance(
+    std::string_view name) noexcept {
+  using ai_detail::EqualsIgnoreCase;
+  if (EqualsIgnoreCase(name, "unknown")) {
+    return MetadataProvenance::kUnknown;
+  }
+  if (EqualsIgnoreCase(name, "declared")) {
+    return MetadataProvenance::kDeclared;
+  }
+  if (EqualsIgnoreCase(name, "discovered")) {
+    return MetadataProvenance::kDiscovered;
+  }
+  if (EqualsIgnoreCase(name, "cached")) {
+    return MetadataProvenance::kCached;
+  }
+  if (EqualsIgnoreCase(name, "heuristic")) {
+    return MetadataProvenance::kHeuristic;
+  }
+  return std::nullopt;
+}
+
 // Rich Model Catalog entry describing capabilities, limits, and optional
 // pricing/cache metadata.
 struct ModelInfo {
@@ -114,6 +161,10 @@ struct ModelInfo {
   std::int64_t max_output_tokens{0};
   std::optional<ModelPricing> pricing{};
   std::optional<PromptCacheMetadata> prompt_cache{};
+  MetadataProvenance provenance{MetadataProvenance::kUnknown};
+  MetadataProvenance context_window_provenance{MetadataProvenance::kUnknown};
+  MetadataProvenance pricing_provenance{MetadataProvenance::kUnknown};
+  MetadataProvenance reasoning_provenance{MetadataProvenance::kUnknown};
 
   [[nodiscard]] bool SupportsModality(InputModality modality) const noexcept {
     for (const InputModality entry : input_modalities) {
