@@ -2739,3 +2739,516 @@ TEST_CASE(
     ::unsetenv("PATH");
   }
 }
+
+TEST_CASE(
+    "ToolPipeline scheduling: read-only dynamic tools run concurrently in "
+    "waves while mutating tools serialize") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  WriteFile(JoinPath(workspace.Path(), "note.txt"), "hello wave\n");
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  std::vector<std::string> events;
+  pike::tools::DynamicTool::CompletionCallback finish_a1;
+  pike::tools::DynamicTool::CompletionCallback finish_a2;
+  pike::tools::DynamicTool::CompletionCallback finish_b;
+  pike::tools::DynamicTool::CompletionCallback finish_rw1;
+  pike::tools::DynamicTool::CompletionCallback finish_rw2;
+  int a_starts = 0;
+
+  REQUIRE(
+      pipeline
+          .RegisterTool(
+              {.schema = {.name = "mcp__wave__ro_a"},
+               .read_only = true,
+               .start = [&](const ToolCallRequest& req,
+                            pike::tools::DynamicTool::CompletionCallback done)
+                   -> pike::AsyncOp {
+                 events.push_back("start:" + req.id);
+                 if (++a_starts == 1) {
+                   finish_a1 = std::move(done);
+                 } else {
+                   finish_a2 = std::move(done);
+                 }
+                 return {};
+               }})
+          .has_value());
+  REQUIRE(
+      pipeline
+          .RegisterTool(
+              {.schema = {.name = "mcp__wave__ro_b"},
+               .read_only = true,
+               .start = [&](const ToolCallRequest& req,
+                            pike::tools::DynamicTool::CompletionCallback done)
+                   -> pike::AsyncOp {
+                 events.push_back("start:" + req.id);
+                 finish_b = std::move(done);
+                 return {};
+               }})
+          .has_value());
+  REQUIRE(
+      pipeline
+          .RegisterTool(
+              {.schema = {.name = "mcp__wave__rw1"},
+               .read_only = false,
+               .start = [&](const ToolCallRequest& req,
+                            pike::tools::DynamicTool::CompletionCallback done)
+                   -> pike::AsyncOp {
+                 events.push_back("start:" + req.id);
+                 finish_rw1 = std::move(done);
+                 return {};
+               }})
+          .has_value());
+  REQUIRE(
+      pipeline
+          .RegisterTool(
+              {.schema = {.name = "mcp__wave__rw2"},
+               .read_only = false,
+               .start = [&](const ToolCallRequest& req,
+                            pike::tools::DynamicTool::CompletionCallback done)
+                   -> pike::AsyncOp {
+                 events.push_back("start:" + req.id);
+                 finish_rw2 = std::move(done);
+                 return {};
+               }})
+          .has_value());
+
+  const std::vector<ToolCallRequest> calls{
+      ToolCallRequest{.id = "a1", .name = "mcp__wave__ro_a", .arguments = "{}"},
+      ToolCallRequest{
+          .id = "r1", .name = "read", .arguments = R"({"path":"note.txt"})"},
+      ToolCallRequest{.id = "b1", .name = "mcp__wave__ro_b", .arguments = "{}"},
+      ToolCallRequest{.id = "rw1", .name = "mcp__wave__rw1", .arguments = "{}"},
+      ToolCallRequest{.id = "rw2", .name = "mcp__wave__rw2", .arguments = "{}"},
+      ToolCallRequest{.id = "a2", .name = "mcp__wave__ro_a", .arguments = "{}"},
+  };
+
+  std::vector<ToolOutcome> outcomes;
+  const pike::OpId op = pipeline.StartBatch(
+      calls,
+      [&outcomes](std::vector<ToolOutcome> res) { outcomes = std::move(res); });
+
+  // Wave 1 (a1, r1, b1) starts both read-only dynamic tools concurrently
+  // without starting the serial `rw1`/`rw2` tools yet.
+  REQUIRE(finish_a1 != nullptr);
+  REQUIRE(finish_b != nullptr);
+  CHECK(finish_rw1 == nullptr);
+  CHECK(finish_rw2 == nullptr);
+  CHECK(finish_a2 == nullptr);
+  CHECK(events == std::vector<std::string>{"start:a1", "start:b1"});
+
+  // Complete b1 before a1 (out of order); rw1 must wait for the entire wave.
+  finish_b(pike::tools::DynamicToolResult{.content = "b1-out"});
+  CHECK(finish_rw1 == nullptr);
+
+  finish_a1(pike::tools::DynamicToolResult{.content = "a1-out"});
+  REQUIRE(finish_rw1 != nullptr);
+  // Adjacent read_only=false dynamic tools must serialize against each other.
+  CHECK(finish_rw2 == nullptr);
+  CHECK(finish_a2 == nullptr);
+
+  finish_rw1(pike::tools::DynamicToolResult{.content = "rw1-out"});
+  REQUIRE(finish_rw2 != nullptr);
+  CHECK(finish_a2 == nullptr);
+
+  // Wave 4 (a2) starts only after both serial rw tools finish.
+  finish_rw2(pike::tools::DynamicToolResult{.content = "rw2-out"});
+  REQUIRE(finish_a2 != nullptr);
+
+  finish_a2(pike::tools::DynamicToolResult{.content = "a2-out"});
+  REQUIRE(loop.RunUntil(op, pike::EventLoop::Now() + std::chrono::seconds{2})
+              .has_value());
+
+  REQUIRE(outcomes.size() == 6);
+  CHECK(outcomes[0].tool_call_id == "a1");
+  CHECK(outcomes[0].content == "a1-out");
+  CHECK(outcomes[1].tool_call_id == "r1");
+  CHECK(outcomes[1].success);
+  CHECK(outcomes[1].content == "hello wave\n");
+  CHECK(outcomes[2].tool_call_id == "b1");
+  CHECK(outcomes[2].content == "b1-out");
+  CHECK(outcomes[3].tool_call_id == "rw1");
+  CHECK(outcomes[3].content == "rw1-out");
+  CHECK(outcomes[4].tool_call_id == "rw2");
+  CHECK(outcomes[4].content == "rw2-out");
+  CHECK(outcomes[5].tool_call_id == "a2");
+  CHECK(outcomes[5].content == "a2-out");
+}
+
+TEST_CASE(
+    "ToolPipeline cancellation: cancelling a parallel read-only wave aborts "
+    "all in-flight tools and skips later steps") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+
+  int cancelled_count = 0;
+  int later_starts = 0;
+  std::vector<pike::tools::DynamicTool::CompletionCallback> pending_callbacks;
+
+  auto register_ro = [&](const std::string& name) {
+    REQUIRE(
+        pipeline
+            .RegisterTool(
+                {.schema = {.name = name},
+                 .read_only = true,
+                 .start = [&](const ToolCallRequest&,
+                              pike::tools::DynamicTool::CompletionCallback done)
+                     -> pike::AsyncOp {
+                   pending_callbacks.push_back(std::move(done));
+                   return pike::AsyncOp{
+                       .op = 0,
+                       .cancel = [&cancelled_count]() { ++cancelled_count; },
+                   };
+                 }})
+            .has_value());
+  };
+  register_ro("mcp__cancel__a");
+  register_ro("mcp__cancel__b");
+  REQUIRE(
+      pipeline
+          .RegisterTool(
+              {.schema = {.name = "mcp__cancel__after"},
+               .read_only = false,
+               .start = [&](const ToolCallRequest&,
+                            pike::tools::DynamicTool::CompletionCallback done)
+                   -> pike::AsyncOp {
+                 ++later_starts;
+                 done(pike::tools::DynamicToolResult{.content = "unexpected"});
+                 return {};
+               }})
+          .has_value());
+
+  const std::vector<ToolCallRequest> calls{
+      ToolCallRequest{.id = "c1", .name = "mcp__cancel__a", .arguments = "{}"},
+      ToolCallRequest{.id = "c2", .name = "mcp__cancel__b", .arguments = "{}"},
+      ToolCallRequest{
+          .id = "c3", .name = "mcp__cancel__after", .arguments = "{}"},
+  };
+
+  SUBCASE("StartBatch + Cancel(batch_op)") {
+    std::vector<ToolOutcome> outcomes;
+    const pike::OpId op =
+        pipeline.StartBatch(calls, [&outcomes](std::vector<ToolOutcome> res) {
+          outcomes = std::move(res);
+        });
+    REQUIRE(pending_callbacks.size() == 2);
+    CHECK(later_starts == 0);
+
+    CHECK(pipeline.Cancel(op));
+    CHECK(cancelled_count == 2);
+    CHECK(later_starts == 0);
+    REQUIRE(loop.RunUntil(op, pike::EventLoop::Now() + std::chrono::seconds{2})
+                .has_value());
+    REQUIRE(outcomes.size() == 3);
+    for (const ToolOutcome& out : outcomes) {
+      CHECK_FALSE(out.success);
+      CHECK(out.error.code == pike::ErrorCode::kCancelled);
+    }
+    CHECK(pipeline.CancelActive() == 0);
+  }
+
+  SUBCASE("ExecuteBatch + CancelToken") {
+    pike::CancelSource cancel_src;
+    std::vector<ToolOutcome> outcomes;
+    pike::AsyncOp task = pike::StartTask(
+        loop, pipeline.ExecuteBatch(calls, {}, cancel_src.Token()),
+        [&outcomes](std::vector<ToolOutcome> res) {
+          outcomes = std::move(res);
+        });
+    REQUIRE(pending_callbacks.size() == 2);
+    CHECK(later_starts == 0);
+
+    cancel_src.Cancel();
+    CHECK(cancelled_count == 2);
+    CHECK(later_starts == 0);
+    REQUIRE(
+        loop.RunUntil(task.op, pike::EventLoop::Now() + std::chrono::seconds{2})
+            .has_value());
+    REQUIRE(outcomes.size() == 3);
+    for (const ToolOutcome& out : outcomes) {
+      CHECK_FALSE(out.success);
+      CHECK(out.error.code == pike::ErrorCode::kCancelled);
+    }
+    CHECK(pipeline.CancelActive() == 0);
+  }
+
+  SUBCASE("ExecuteBatch + CancelActive") {
+    std::vector<ToolOutcome> outcomes;
+    pike::AsyncOp task =
+        pike::StartTask(loop, pipeline.ExecuteBatch(calls),
+                        [&outcomes](std::vector<ToolOutcome> res) {
+                          outcomes = std::move(res);
+                        });
+    REQUIRE(pending_callbacks.size() == 2);
+    CHECK(pipeline.CancelActive() == 1);
+    CHECK(cancelled_count == 2);
+    CHECK(later_starts == 0);
+    CHECK(pipeline.CancelActive() == 0);
+    REQUIRE(
+        loop.RunUntil(task.op, pike::EventLoop::Now() + std::chrono::seconds{2})
+            .has_value());
+    REQUIRE(outcomes.size() == 3);
+    for (const ToolOutcome& out : outcomes) {
+      CHECK_FALSE(out.success);
+      CHECK(out.error.code == pike::ErrorCode::kCancelled);
+    }
+  }
+
+  SUBCASE(
+      "Synchronous cancel in wave sibling skips remaining siblings without "
+      "observer noise") {
+    std::vector<std::pair<std::string, ToolPipeline::ExecutionPhase>> observed;
+    pipeline.SetExecutionObserver(
+        [&observed](const ToolCallRequest& req,
+                    ToolPipeline::ExecutionPhase phase) {
+          observed.emplace_back(req.id, phase);
+        });
+    int second_starts = 0;
+    REQUIRE(pipeline
+                .RegisterTool(
+                    {.schema = {.name = "mcp__cancel__self"},
+                     .read_only = true,
+                     .start = [&](const ToolCallRequest&,
+                                  pike::tools::DynamicTool::CompletionCallback)
+                         -> pike::AsyncOp {
+                       (void)pipeline.CancelActive();
+                       return {};
+                     }})
+                .has_value());
+    REQUIRE(
+        pipeline
+            .RegisterTool(
+                {.schema = {.name = "mcp__cancel__sibling"},
+                 .read_only = true,
+                 .start = [&](const ToolCallRequest&,
+                              pike::tools::DynamicTool::CompletionCallback done)
+                     -> pike::AsyncOp {
+                   ++second_starts;
+                   done(pike::tools::DynamicToolResult{.content = "bad"});
+                   return {};
+                 }})
+            .has_value());
+
+    const std::vector<ToolCallRequest> sync_calls{
+        ToolCallRequest{
+            .id = "s1", .name = "mcp__cancel__self", .arguments = "{}"},
+        ToolCallRequest{
+            .id = "s2", .name = "mcp__cancel__sibling", .arguments = "{}"},
+    };
+    const std::vector<ToolOutcome> outcomes =
+        pike::test::ExecuteBatchSync(loop, pipeline, sync_calls);
+    REQUIRE(outcomes.size() == 2);
+    CHECK(second_starts == 0);
+    for (const ToolOutcome& out : outcomes) {
+      CHECK_FALSE(out.success);
+      CHECK(out.error.code == pike::ErrorCode::kCancelled);
+    }
+    using Phase = ToolPipeline::ExecutionPhase;
+    CHECK(observed == std::vector<std::pair<std::string, Phase>>{
+                          {"s1", Phase::kStarted}, {"s1", Phase::kFinished}});
+  }
+}
+
+TEST_CASE(
+    "ToolPipeline teardown: destroying pipeline while async tools are in "
+    "flight cancels them safely") {
+  pike::EventLoop loop;
+  TempDir workspace;
+
+  SUBCASE("StartBatch suppresses late callbacks on destruction") {
+    int cancel_calls = 0;
+    pike::tools::DynamicTool::CompletionCallback leaked_cb;
+    bool batch_completed = false;
+
+    {
+      auto pipeline = std::make_unique<ToolPipeline>(
+          loop, ToolPipeline::Config{.workspace_root = workspace.Path()});
+      REQUIRE(pipeline
+                  ->RegisterTool(
+                      {.schema = {.name = "mcp__teardown__slow"},
+                       .read_only = true,
+                       .start = [&](const ToolCallRequest&,
+                                    pike::tools::DynamicTool::CompletionCallback
+                                        done) -> pike::AsyncOp {
+                         leaked_cb = std::move(done);
+                         return pike::AsyncOp{
+                             .op = 0,
+                             .cancel = [&cancel_calls]() { ++cancel_calls; },
+                         };
+                       }})
+                  .has_value());
+
+      const std::vector<ToolCallRequest> calls{
+          ToolCallRequest{
+              .id = "t1", .name = "mcp__teardown__slow", .arguments = "{}"},
+      };
+      (void)pipeline->StartBatch(calls,
+                                 [&batch_completed](std::vector<ToolOutcome>) {
+                                   batch_completed = true;
+                                 });
+      REQUIRE(leaked_cb != nullptr);
+
+      // Destroying the pipeline must cancel in-flight ops without crashing.
+      pipeline.reset();
+    }
+
+    CHECK(cancel_calls == 1);
+    // A late completion firing after destruction must be a safe no-op.
+    leaked_cb(pike::tools::DynamicToolResult{.content = "too late"});
+    const pike::OpId drain_op = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(
+        pike::EventLoop::Milliseconds{0},
+        [&loop, drain_op]() { loop.Complete(drain_op); });
+    REQUIRE(loop.RunUntil(drain_op,
+                          pike::EventLoop::Now() + std::chrono::seconds{2})
+                .has_value());
+    CHECK_FALSE(batch_completed);
+  }
+
+  SUBCASE(
+      "Multi-step ExecuteBatch fills all steps with kCancelled on "
+      "destruction") {
+    int cancel_calls = 0;
+    int second_starts = 0;
+    pike::tools::DynamicTool::CompletionCallback leaked_cb;
+    std::vector<ToolOutcome> outcomes;
+
+    auto pipeline = std::make_unique<ToolPipeline>(
+        loop, ToolPipeline::Config{.workspace_root = workspace.Path()});
+    REQUIRE(
+        pipeline
+            ->RegisterTool(
+                {.schema = {.name = "mcp__teardown__step1"},
+                 .read_only = false,
+                 .start = [&](const ToolCallRequest&,
+                              pike::tools::DynamicTool::CompletionCallback done)
+                     -> pike::AsyncOp {
+                   leaked_cb = std::move(done);
+                   return pike::AsyncOp{
+                       .op = 0,
+                       .cancel = [&cancel_calls]() { ++cancel_calls; },
+                   };
+                 }})
+            .has_value());
+    REQUIRE(
+        pipeline
+            ->RegisterTool(
+                {.schema = {.name = "mcp__teardown__step2"},
+                 .read_only = false,
+                 .start = [&](const ToolCallRequest&,
+                              pike::tools::DynamicTool::CompletionCallback done)
+                     -> pike::AsyncOp {
+                   ++second_starts;
+                   done(pike::tools::DynamicToolResult{.content = "bad"});
+                   return {};
+                 }})
+            .has_value());
+
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{
+            .id = "e1", .name = "mcp__teardown__step1", .arguments = "{}"},
+        ToolCallRequest{
+            .id = "e2", .name = "mcp__teardown__step2", .arguments = "{}"},
+    };
+    pike::AsyncOp task =
+        pike::StartTask(loop, pipeline->ExecuteBatch(calls),
+                        [&outcomes](std::vector<ToolOutcome> res) {
+                          outcomes = std::move(res);
+                        });
+    REQUIRE(leaked_cb != nullptr);
+
+    pipeline.reset();
+
+    REQUIRE(
+        loop.RunUntil(task.op, pike::EventLoop::Now() + std::chrono::seconds{2})
+            .has_value());
+    CHECK(cancel_calls == 1);
+    CHECK(second_starts == 0);
+    REQUIRE(outcomes.size() == 2);
+    CHECK(outcomes[0].tool_call_id == "e1");
+    CHECK(outcomes[0].name == "mcp__teardown__step1");
+    CHECK_FALSE(outcomes[0].success);
+    CHECK(outcomes[0].error.code == pike::ErrorCode::kCancelled);
+    CHECK(outcomes[1].tool_call_id == "e2");
+    CHECK(outcomes[1].name == "mcp__teardown__step2");
+    CHECK_FALSE(outcomes[1].success);
+    CHECK(outcomes[1].error.code == pike::ErrorCode::kCancelled);
+  }
+
+  SUBCASE(
+      "Re-entrant teardown during StartBatch suppresses late callback "
+      "even with offloaded sibling") {
+    auto pool_res = pike::OffloadPool::CreateInline(loop);
+    REQUIRE(pool_res.has_value());
+    WriteFile(JoinPath(workspace.Path(), "offload.txt"), "data\n");
+
+    bool batch_completed = false;
+    auto pipeline = std::make_unique<ToolPipeline>(
+        loop, ToolPipeline::Config{.workspace_root = workspace.Path(),
+                                   .offload_pool = pool_res->get()});
+    REQUIRE(pipeline
+                ->RegisterTool(
+                    {.schema = {.name = "mcp__teardown__destroy"},
+                     .read_only = true,
+                     .start = [&](const ToolCallRequest&,
+                                  pike::tools::DynamicTool::CompletionCallback)
+                         -> pike::AsyncOp {
+                       pipeline.reset();
+                       return {};
+                     }})
+                .has_value());
+
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{.id = "o1",
+                        .name = "read",
+                        .arguments = R"({"path":"offload.txt"})"},
+        ToolCallRequest{
+            .id = "o2", .name = "mcp__teardown__destroy", .arguments = "{}"},
+    };
+    (void)pipeline->StartBatch(calls,
+                               [&batch_completed](std::vector<ToolOutcome>) {
+                                 batch_completed = true;
+                               });
+    CHECK(pipeline == nullptr);
+
+    const pike::OpId drain_op = loop.CreateOp();
+    (void)loop.ScheduleTimerAfter(
+        pike::EventLoop::Milliseconds{0},
+        [&loop, drain_op]() { loop.Complete(drain_op); });
+    REQUIRE(loop.RunUntil(drain_op,
+                          pike::EventLoop::Now() + std::chrono::seconds{2})
+                .has_value());
+    CHECK_FALSE(batch_completed);
+  }
+
+  SUBCASE("Re-entrant teardown inside CancelActive callback is safe") {
+    auto pipeline = std::make_unique<ToolPipeline>(
+        loop, ToolPipeline::Config{.workspace_root = workspace.Path()});
+    pike::tools::DynamicTool::CompletionCallback pending;
+    REQUIRE(
+        pipeline
+            ->RegisterTool(
+                {.schema = {.name = "mcp__teardown__cancel_destroy"},
+                 .read_only = true,
+                 .start = [&](const ToolCallRequest&,
+                              pike::tools::DynamicTool::CompletionCallback done)
+                     -> pike::AsyncOp {
+                   pending = std::move(done);
+                   return pike::AsyncOp{
+                       .op = 0,
+                       .cancel = [&pipeline]() { pipeline.reset(); },
+                   };
+                 }})
+            .has_value());
+    const std::vector<ToolCallRequest> calls{
+        ToolCallRequest{.id = "cd1",
+                        .name = "mcp__teardown__cancel_destroy",
+                        .arguments = "{}"},
+    };
+    (void)pipeline->StartBatch(calls, [](std::vector<ToolOutcome>) {});
+    REQUIRE(pending != nullptr);
+    CHECK(pipeline->CancelActive() == 1);
+    CHECK(pipeline == nullptr);
+  }
+}

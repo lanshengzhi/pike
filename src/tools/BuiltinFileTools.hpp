@@ -43,14 +43,6 @@ struct ValidatedCall {
     const std::string& resolved, std::size_t max_read_bytes,
     std::optional<FileIdentity> authorized_identity);
 
-[[nodiscard]] std::move_only_function<void()> StartReadGroup(
-    pike::EventLoop& loop, pike::ProcDriver& procs,
-    const ToolPipeline::Config& config,
-    pike::code_intel::SymbolCache& symbol_cache, std::string_view session_id,
-    const std::vector<std::optional<ValidatedCall>>& validated,
-    std::span<const std::size_t> indices, std::vector<ToolOutcome>& outcomes,
-    std::move_only_function<void()> on_done);
-
 [[nodiscard]] ToolOutcome ExecuteRepoOutline(
     const ToolCallRequest& request, const RepoOutlineArgs& args,
     const std::string& resolved_path,

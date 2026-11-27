@@ -4,13 +4,14 @@
 #include "PtySessionManager.hpp"
 #include "ToolWireSchemas.hpp"
 #include "pike/code_intel/SymbolIndex.hpp"
+#include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
+#include "pike/support/Task.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -23,9 +24,12 @@
 namespace pike::tools {
 
 struct ToolPipeline::Impl {
-  struct BatchState;
-
-  using SingleToolCallback = std::move_only_function<void(ToolOutcome)>;
+  struct ActiveBatch {
+    pike::OpId op{0};
+    pike::CancelSource cancel{};
+    pike::AsyncOp task_op{};
+    bool cancelled{false};
+  };
 
   enum class ScheduleStepKind : std::uint8_t { kReadGroup, kSerial };
 
@@ -59,37 +63,54 @@ struct ToolPipeline::Impl {
   [[nodiscard]] bool IsActiveTool(std::string_view name) const;
   [[nodiscard]] std::vector<pike::ai::ToolSchema> ToolSchemas() const;
 
-  // ---- Validation, authorization & unified tool execution ----
+  // ---- Validation, authorization & unified coroutine execution ----
   [[nodiscard]] pike::Result<detail::ValidatedCall> Validate(
       const ToolCallRequest& call) const;
   [[nodiscard]] pike::Status AuthorizeCall(detail::ValidatedCall& call) const;
   [[nodiscard]] ToolOutcome ExecuteToolSearch(
       const ToolCallRequest& request, const detail::ToolSearchArgs& args);
-  [[nodiscard]] ToolOutcome ExecuteLocalSync(const detail::ValidatedCall& call);
-  [[nodiscard]] pike::AsyncOp StartDynamicCall(
-      const detail::ValidatedCall& call, SingleToolCallback on_complete);
   [[nodiscard]] const BashSessionEnv& ResolveBashSessionEnv(
       const ToolBatchContext& context) const noexcept;
-  [[nodiscard]] pike::AsyncOp StartBashCall(const detail::ValidatedCall& call,
-                                            const BashSessionEnv& bash_env,
-                                            SingleToolCallback on_complete);
-  [[nodiscard]] pike::AsyncOp StartExecCommandCall(
-      const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
-      SingleToolCallback on_complete);
-  [[nodiscard]] pike::AsyncOp StartWriteStdinCall(
-      const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
-      SingleToolCallback on_complete);
-  [[nodiscard]] pike::AsyncOp StartOffloadedFileMutationCall(
-      const detail::ValidatedCall& call, SingleToolCallback on_complete);
-  [[nodiscard]] pike::AsyncOp StartDelegateAgentCall(
-      const detail::ValidatedCall& call, SingleToolCallback on_complete);
-  [[nodiscard]] pike::AsyncOp StartWaitAgentsCall(
-      const detail::ValidatedCall& call, SingleToolCallback on_complete);
-  [[nodiscard]] pike::AsyncOp StartSearchCall(const detail::ValidatedCall& call,
-                                              const BashSessionEnv& bash_env,
-                                              SingleToolCallback on_complete);
   void Notify(const ToolCallRequest& request,
               ToolPipeline::ExecutionPhase phase);
+  [[nodiscard]] static pike::AsyncOp StartBashProcess(
+      Impl* impl, const std::shared_ptr<bool>& alive,
+      const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
+      std::move_only_function<void(ToolOutcome)> on_complete);
+  [[nodiscard]] static pike::Task<ToolOutcome> RunDynamicTool(
+      Impl* impl, const detail::ValidatedCall& call, pike::CancelToken token);
+  [[nodiscard]] static pike::Task<ToolOutcome> RunSymbolTool(
+      Impl* impl, std::shared_ptr<bool> alive,
+      const detail::ValidatedCall& call, pike::CancelToken token);
+  [[nodiscard]] static pike::Task<ToolOutcome> RunSearchTool(
+      Impl* impl, std::shared_ptr<bool> alive,
+      const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
+      pike::CancelToken token);
+  [[nodiscard]] static pike::Task<ToolOutcome> RunSubagentTool(
+      Impl* impl, const detail::ValidatedCall& call, pike::CancelToken token);
+  [[nodiscard]] static pike::Task<ToolOutcome> RunToolBody(
+      Impl* impl, std::shared_ptr<bool> alive,
+      const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
+      pike::CancelToken token);
+  [[nodiscard]] static pike::Task<ToolOutcome> ExecuteSingleCall(
+      Impl* impl, std::shared_ptr<bool> alive,
+      const detail::ValidatedCall& call, const BashSessionEnv& bash_env,
+      pike::CancelToken token);
+  [[nodiscard]] static std::vector<ScheduleStep> BuildBatchSchedule(
+      std::span<const std::optional<detail::ValidatedCall>> validated);
+  static void AuthorizeWave(
+      Impl* impl, const ScheduleStep& step,
+      std::vector<std::optional<detail::ValidatedCall>>& validated,
+      std::vector<ToolOutcome>& outcomes);
+  [[nodiscard]] static pike::Task<std::vector<ToolOutcome>> RunBatchCore(
+      Impl* impl, std::shared_ptr<bool> alive,
+      std::vector<ToolCallRequest> calls, ToolBatchContext context,
+      pike::CancelToken token);
+  [[nodiscard]] static pike::Task<std::vector<ToolOutcome>>
+  ExecuteBatchCoroutine(Impl* impl, std::shared_ptr<bool> alive,
+                        std::vector<ToolCallRequest> calls,
+                        ToolBatchContext context,
+                        pike::CancelToken external_token);
   // Canonicalizes `root` into config.workspace_root and records config_error
   // when it is empty or not an existing directory.
   void ApplyWorkspaceRoot(std::string root);
@@ -104,7 +125,7 @@ struct ToolPipeline::Impl {
   std::vector<std::string> active_tools{};
   std::unordered_set<std::string> promoted_tools{};
   std::vector<std::unique_ptr<DynamicTool>> dynamic_tools{};
-  std::unordered_map<pike::OpId, std::shared_ptr<BatchState>> active_batches{};
+  std::vector<std::shared_ptr<ActiveBatch>> active_batches{};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
 };
 

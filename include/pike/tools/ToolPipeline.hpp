@@ -281,8 +281,8 @@ class ToolPipeline {
   [[nodiscard]] pike::OpId StartBatch(std::span<const ToolCallRequest> calls,
                                       BatchCallback on_complete);
 
-  // Coroutine batch execution wrapper bridging StartBatch() + Cancel(batch_op)
-  // with CancelToken propagation and RAII destructor cancellation.
+  // Coroutine-native batch execution with `CancelToken` propagation and RAII
+  // destructor cancellation.
   [[nodiscard]] pike::Task<std::vector<ToolOutcome>> ExecuteBatch(
       std::span<const ToolCallRequest> calls, ToolBatchContext context = {},
       pike::CancelToken token = {});
