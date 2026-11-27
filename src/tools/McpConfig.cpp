@@ -112,13 +112,7 @@ constexpr std::size_t kDefaultMaxResponseBytes = 4u << 20;
 enum class LookupMode : std::uint8_t { kImplicit, kExplicit };
 
 bool IsPortableServerName(std::string_view name) noexcept {
-  if (name.empty() || name.size() > 64) {
-    return false;
-  }
-  return std::all_of(name.begin(), name.end(), [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_' || c == '-';
-  });
+  return IsValidMcpServerName(name);
 }
 
 std::string_view StripUtf8Bom(std::string_view text) noexcept {
@@ -1092,6 +1086,16 @@ std::string ExpandMcpEnvVars(std::string_view text) {
     ++i;
   }
   return out;
+}
+
+bool IsValidMcpServerName(std::string_view name) noexcept {
+  if (name.empty() || name.size() > 64) {
+    return false;
+  }
+  return std::all_of(name.begin(), name.end(), [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-';
+  });
 }
 
 Result<McpConfig> LoadMcpConfigFile(const std::string& path,

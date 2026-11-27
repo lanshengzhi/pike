@@ -106,7 +106,7 @@ add_library(pike_session STATIC ${PIKE_SESSION_SOURCES})
 target_include_directories(pike_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/session)
 target_link_libraries(pike_session
   PUBLIC pike_ai pike_config pike_tools pike_support pike_compile_options
-  PRIVATE pike_code_intel glaze::glaze pike_sqlite3
+  PRIVATE glaze::glaze pike_sqlite3
 )
 
 # ---- Frontends & Entry Point ----

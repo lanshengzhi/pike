@@ -30,7 +30,7 @@ namespace pike {
 // At reactor teardown only a non-blocking final reap is possible. A child
 // still exiting can remain a zombie until another owner reaps it or the
 // parent exits; SIGKILL does not guarantee prompt exit.
-// See docs/adr/0001-single-threaded-epoll-reactor-and-nested-pump.md.
+// See docs/adr/0001-single-threaded-epoll-coroutines-and-offload-pool.md.
 //
 // All methods must be called from the reactor's single thread. Spawned
 // operations resolve like any reactor operation: the returned OpId is passed

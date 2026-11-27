@@ -20,16 +20,14 @@
 
 namespace pike::frontend {
 
-class SessionMcpController;
-
 // Compiled RAII composition root shared by the CLI frontends (print mode and
 // the interactive TUI).
 //
 // Owns the single-threaded EventLoop, shared HttpClient, ProviderAdapter,
-// ToolPipeline, McpHost, and active SessionCoordinator in one Pimpl with a
-// fixed, acyclic destruction order:
-//   coordinator -> mcp_host (unregisters MCP tools, stops servers)
-//   -> pipeline -> adapter -> http_client -> loop.
+// OffloadPool, and WorkspaceEngine in one Pimpl with a fixed, acyclic
+// destruction order:
+//   engine (destroys each session in order: coordinator -> mcp -> pipeline)
+//   -> offload_pool -> adapter -> http_client -> loop.
 //
 // Frontends include only this header plus the sanctioned pike_session protocol
 // surface (SessionCommand, ReadModel, SessionDirectory, etc.) and never need
@@ -110,9 +108,8 @@ class FrontendRuntime {
   [[nodiscard]] pike::EventLoop& Loop() noexcept;
   [[nodiscard]] pike::session::WorkspaceEngine& Engine() noexcept;
   [[nodiscard]] pike::session::SessionCoordinator& Session() noexcept;
-  [[nodiscard]] SessionMcpController& McpController() noexcept;
 
-  // Opens or attaches a root session on Engine() with per-session MCP wiring.
+  // Opens or attaches a root session on Engine() with per-session MCP hosting.
   [[nodiscard]] pike::Result<pike::session::SessionCoordinator*> OpenSession(
       pike::session::SessionOpenSpec spec,
       std::optional<bool> async_mcp_startup = std::nullopt);

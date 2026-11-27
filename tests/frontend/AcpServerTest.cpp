@@ -518,8 +518,7 @@ TEST_CASE(
                   if (auto doc = ParseJson(line); doc.has_value()) {
                     outbound.push_back(std::move(*doc));
                   }
-                },
-                &(*runtime)->McpController()};
+                }};
 
   // 1. Standard ACP array `mcpServers` format on session/new.
   const std::string new_arr =
@@ -529,12 +528,11 @@ TEST_CASE(
       PIKE_FAKE_MCP_SERVER_BIN +
       R"(","args":["normal"],"exposure":"direct","env":[{"name":"ACP_TEST","value":"1"}]}]}})";
   acp.HandleLine(new_arr);
+  PumpUntil((*runtime)->Loop(), [&outbound]() { return !outbound.empty(); });
   REQUIRE(outbound.size() == 1);
   const std::string sid1 = outbound[0]["result"]["sessionId"].get_string();
   REQUIRE(!sid1.empty());
-
-  PumpUntil((*runtime)->Loop(),
-            [&runtime]() { return !(*runtime)->McpStartupPending(); });
+  CHECK_FALSE((*runtime)->McpStartupPending());
   CHECK((*runtime)->McpToolCount() == 2);
 
   outbound.clear();
@@ -571,12 +569,11 @@ TEST_CASE(
       PIKE_FAKE_MCP_SERVER_BIN +
       R"(","args":["normal"],"exposure":"direct"}}}})";
   acp.HandleLine(new_map);
+  PumpUntil((*runtime)->Loop(), [&outbound]() { return !outbound.empty(); });
   REQUIRE(outbound.size() == 1);
   const std::string sid2 = outbound[0]["result"]["sessionId"].get_string();
   CHECK(sid2 != sid1);
-
-  PumpUntil((*runtime)->Loop(),
-            [&runtime]() { return !(*runtime)->McpStartupPending(); });
+  CHECK_FALSE((*runtime)->McpStartupPending());
   CHECK((*runtime)->McpToolCount() == 4);
   auto* pipe2 = (*runtime)->Engine().GetSessionPipeline(
       (*runtime)->Engine().GetSession(sid2));
@@ -1114,8 +1111,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "AcpServer: standalone SessionMcpController wires the session "
-    "McpRuntimePort without a base_session_config") {
+    "AcpServer: standalone WorkspaceEngine wires the session "
+    "McpRuntimePort without FrontendRuntime") {
   TempDir dir;
   REQUIRE(!dir.Path().empty());
   const std::string ws = dir.Path() + "/ws";
@@ -1136,8 +1133,8 @@ TEST_CASE(
   auto engine = WorkspaceEngine::Create(loop, adapter, **pool, std::move(cfg));
   REQUIRE(engine.has_value());
 
-  // No controller passed: AcpServer owns one built without
-  // `base_session_config`, which must still wire `mcp_runtime`.
+  // Standalone WorkspaceEngine without FrontendRuntime still hosts MCP for
+  // ACP sessions via RAII inside ManagedSession.
   std::vector<glz::generic> outbound;
   AcpServer acp{**engine, {}, [&outbound](std::string_view line) {
                   if (auto doc = ParseJson(line); doc.has_value()) {
@@ -1150,6 +1147,7 @@ TEST_CASE(
       ws + R"(","mcpServers":[{"name":"demo","command":")" +
       PIKE_FAKE_MCP_SERVER_BIN +
       R"(","args":["normal"],"exposure":"direct"}]}})");
+  PumpUntil(loop, [&outbound]() { return !outbound.empty(); });
   REQUIRE(outbound.size() == 1);
   const std::string sid = outbound[0]["result"]["sessionId"].get_string();
   auto* coord = (*engine)->GetSession(sid);

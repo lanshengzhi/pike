@@ -2,6 +2,7 @@
 
 #include "GeneratedId.hpp"
 #include "ReadModelBroker.hpp"
+#include "SessionMcpAttachment.hpp"
 #include "SqliteSessionStore.hpp"
 #include "pike/ai/Thinking.hpp"
 #include "pike/config/AgentPaths.hpp"
@@ -368,7 +369,11 @@ struct WorkspaceEngine::Impl {
     std::string workspace_root{};
     std::string worktree_path{};
     std::size_t subagent_depth{0};
+    // Declaration order enforces RAII destruction in exact reverse order:
+    //   coordinator -> mcp (stops McpHost while ToolPipeline is alive) ->
+    //   pipeline.
     std::unique_ptr<pike::tools::ToolPipeline> pipeline{};
+    std::unique_ptr<detail::SessionMcpAttachment> mcp{};
     std::unique_ptr<SessionCoordinator> coordinator{};
   };
 
@@ -575,7 +580,8 @@ struct WorkspaceEngine::Impl {
 
   Result<ManagedSession*> CreateManagedSession(
       SessionOpenSpec spec, SessionCoordinator::Config sess_cfg,
-      pike::tools::ToolPipeline::Config tool_cfg, std::size_t depth) {
+      pike::tools::ToolPipeline::Config tool_cfg, std::size_t depth,
+      McpOpenOptions mcp_options = {}) {
     std::string ws =
         !spec.worktree_path.empty()
             ? spec.worktree_path
@@ -630,6 +636,23 @@ struct WorkspaceEngine::Impl {
       WireSubagentHandlers(*entry);
     }
 
+    WorkspaceMcpMode effective_mcp_mode = config.mcp.mode;
+    if (effective_mcp_mode == WorkspaceMcpMode::kDisabled) {
+      if (mcp_options.discover_if_unconfigured) {
+        effective_mcp_mode = WorkspaceMcpMode::kDiscoverConfig;
+      } else if (!mcp_options.explicit_servers.empty()) {
+        effective_mcp_mode = WorkspaceMcpMode::kExplicitOnly;
+      }
+    }
+    const bool attach_mcp = depth == 0 && sess_cfg.mcp_runtime == nullptr &&
+                            effective_mcp_mode != WorkspaceMcpMode::kDisabled;
+    if (attach_mcp) {
+      entry->mcp = std::make_unique<detail::SessionMcpAttachment>(
+          loop, config.mcp, effective_mcp_mode,
+          std::move(mcp_options.explicit_servers));
+      sess_cfg.mcp_runtime = &entry->mcp->Port();
+    }
+
     std::unique_ptr<SessionCoordinator> coordinator;
     if (spec.mode == SessionOpenSpec::Mode::kInMemory && store.is_persisted()) {
       PIKE_ASSIGN_OR_RETURN(
@@ -653,6 +676,13 @@ struct WorkspaceEngine::Impl {
     }
 
     entry->coordinator = std::move(coordinator);
+    if (entry->mcp != nullptr) {
+      const bool project_trusted =
+          entry->coordinator->Snapshot().resources.project_trusted;
+      entry->mcp->BindSession(*entry->coordinator, *entry->pipeline,
+                              entry->workspace_root);
+      PIKE_TRY(entry->mcp->Start(project_trusted, mcp_options.fail_fast));
+    }
     ManagedSession* raw = entry.get();
     sessions.push_back(std::move(entry));
     return raw;
@@ -1674,7 +1704,8 @@ Result<std::unique_ptr<WorkspaceEngine>> WorkspaceEngine::Create(
 Result<SessionCoordinator*> WorkspaceEngine::OpenSession(
     SessionOpenSpec spec,
     std::optional<SessionCoordinator::Config> session_config_override,
-    std::optional<pike::tools::ToolPipeline::Config> tool_config_override) {
+    std::optional<pike::tools::ToolPipeline::Config> tool_config_override,
+    McpOpenOptions mcp_options) {
   if ((spec.mode == SessionOpenSpec::Mode::kOpen ||
        spec.mode == SessionOpenSpec::Mode::kSessionId) &&
       (!spec.session_arg.empty() || !spec.session_id.empty())) {
@@ -1697,8 +1728,48 @@ Result<SessionCoordinator*> WorkspaceEngine::OpenSession(
   PIKE_ASSIGN_OR_RETURN(
       Impl::ManagedSession * entry,
       impl_->CreateManagedSession(std::move(spec), std::move(sess_cfg),
-                                  std::move(tool_cfg), /*depth=*/0));
+                                  std::move(tool_cfg), /*depth=*/0,
+                                  std::move(mcp_options)));
   return entry->coordinator.get();
+}
+
+void WorkspaceEngine::UpdateBaseModel(std::string model, std::string provider) {
+  impl_->config.base_session_config.model = std::move(model);
+  if (!provider.empty()) {
+    impl_->config.base_session_config.provider = std::move(provider);
+  }
+}
+
+pike::AsyncOp WorkspaceEngine::WatchSessionMcpStartup(
+    const SessionCoordinator* session,
+    std::move_only_function<void(Status)> on_complete) {
+  if (Impl::ManagedSession* m = impl_->FindManaged(session);
+      m != nullptr && m->mcp != nullptr) {
+    return m->mcp->WatchStartup(std::move(on_complete));
+  }
+  if (on_complete) {
+    on_complete(Ok());
+  }
+  return {};
+}
+
+std::size_t WorkspaceEngine::McpToolCount() const noexcept {
+  std::size_t total = 0;
+  for (const auto& entry : impl_->sessions) {
+    if (entry->mcp != nullptr) {
+      total += entry->mcp->ToolCount();
+    }
+  }
+  return total;
+}
+
+bool WorkspaceEngine::McpStartupPending() const noexcept {
+  for (const auto& entry : impl_->sessions) {
+    if (entry->mcp != nullptr && entry->mcp->IsStartupPending()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 SessionCoordinator* WorkspaceEngine::GetSession(

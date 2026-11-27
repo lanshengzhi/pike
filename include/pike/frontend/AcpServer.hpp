@@ -23,8 +23,7 @@ class AcpServer {
 
   AcpServer(pike::session::WorkspaceEngine& engine,
             std::vector<pike::ai::ModelInfo> available_models,
-            OutputCallback output,
-            SessionMcpController* mcp_controller = nullptr);
+            OutputCallback output);
   ~AcpServer();
 
   AcpServer(const AcpServer&) = delete;

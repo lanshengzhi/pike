@@ -37,8 +37,6 @@ class DaemonServer {
     // Optional async model-catalog refresh handler (wired automatically by
     // `Start(FrontendRuntime&, Config)` / `RunDaemonForeground`).
     ModelRefreshHandler refresh_models{};
-    // Optional shared per-session MCP controller from `FrontendRuntime`.
-    SessionMcpController* mcp_controller{nullptr};
   };
 
   ~DaemonServer();

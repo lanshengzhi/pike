@@ -134,7 +134,7 @@ LAYER_ALLOWED_PIKE_SUBDIRS = {
     'ai': frozenset({'support', 'ai'}),
     'code_intel': frozenset({'support', 'code_intel'}),
     'tools': frozenset({'support', 'config', 'ai', 'code_intel', 'tools'}),
-    'session': frozenset({'support', 'config', 'ai', 'code_intel', 'tools', 'session'}),
+    'session': frozenset({'support', 'config', 'ai', 'tools', 'session'}),
     'frontend': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend'}),
     'cli': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'cli'}),
     'tui': frozenset({'support', 'config', 'ai', 'tools', 'session', 'frontend', 'tui'}),
@@ -787,6 +787,62 @@ def check_no_legacy_debt_tokens(rel_path, text):
     return errors
 
 
+_CMAKE_COMMENT_RE = re.compile(r'#[^\n]*')
+_CMAKE_ALLOWED_LAYER_RE = re.compile(
+    r'^\s*set\(\s*_allowed_pike_([a-z_]+)\s+([^)]*)\)', re.MULTILINE
+)
+
+
+def check_cmake_layer_dag_sync(rel_path, cmake_text):
+    """Ensure ArchitectureBoundary.cmake and LAYER_ALLOWED_PIKE_SUBDIRS stay in exact 1:1 sync."""
+    errors = []
+    cleaned = _CMAKE_COMMENT_RE.sub(_preserve_newlines, cmake_text)
+    cmake_layers = {}
+    for m in _CMAKE_ALLOWED_LAYER_RE.finditer(cleaned):
+        layer = m.group(1)
+        if layer in cmake_layers:
+            line_no = cleaned.count('\n', 0, m.start()) + 1
+            errors.append(
+                f'{rel_path}:{line_no}: duplicate _allowed_pike_{layer} definition'
+            )
+            continue
+        raw_deps = m.group(2).strip()
+        deps = set()
+        if raw_deps and raw_deps != '""':
+            for tok in raw_deps.split():
+                tok = tok.strip('"')
+                if tok.startswith('pike_'):
+                    deps.add(tok.removeprefix('pike_'))
+                elif tok:
+                    deps.add(tok)
+        cmake_layers[layer] = frozenset(deps)
+
+    expected_layers = {
+        layer: frozenset(allowed - {layer})
+        for layer, allowed in LAYER_ALLOWED_PIKE_SUBDIRS.items()
+        if layer != 'app'
+    }
+
+    for layer in sorted(set(expected_layers) | set(cmake_layers)):
+        if layer not in cmake_layers:
+            errors.append(
+                f'{rel_path}: missing _allowed_pike_{layer} definition '
+                f'(must match LAYER_ALLOWED_PIKE_SUBDIRS in scripts/check_architecture_rules.py)'
+            )
+            continue
+        if layer not in expected_layers:
+            errors.append(
+                f'{rel_path}: unexpected _allowed_pike_{layer} definition not in LAYER_ALLOWED_PIKE_SUBDIRS'
+            )
+            continue
+        if cmake_layers[layer] != expected_layers[layer]:
+            errors.append(
+                f'{rel_path}: _allowed_pike_{layer} ({sorted(cmake_layers[layer])}) drifted from '
+                f'LAYER_ALLOWED_PIKE_SUBDIRS[{layer!r}] ({sorted(expected_layers[layer])})'
+            )
+    return errors
+
+
 def main():
     errors = []
     valid_adr_ids, adr_errors = collect_accepted_adrs(ROOT)
@@ -858,6 +914,8 @@ def main():
             continue
         errors.extend(check_adr_references(rel_extra, extra_text, valid_adr_ids))
         errors.extend(check_no_legacy_debt_tokens(rel_extra, extra_text))
+        if rel_extra == 'cmake/ArchitectureBoundary.cmake':
+            errors.extend(check_cmake_layer_dag_sync(rel_extra, extra_text))
 
     self_rel = pathlib.Path(__file__).resolve().relative_to(ROOT).as_posix()
     self_text = pathlib.Path(__file__).resolve().read_text(encoding='utf-8')

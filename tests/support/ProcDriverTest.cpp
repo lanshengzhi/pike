@@ -519,27 +519,38 @@ TEST_CASE("ProcDriver output callback may cancel its own operation safely") {
   CHECK(captured.outcome.stdout_data == "onetwo");
 }
 
-TEST_CASE("ProcDriver child resolves inside a nested RunUntil pump") {
+TEST_CASE(
+    "ProcDriver child spawned inside active RunUntil resolves asynchronously "
+    "while re-entrant RunUntil fails closed") {
   EventLoop loop;
   ProcDriver procs(loop);
   const auto base = EventLoop::Now();
 
+  Captured captured;
+  std::optional<pike::ErrorCode> reentrant_error;
   const pike::OpId outer = loop.CreateOp();
   (void)loop.ScheduleTimer(base + 20ms, [&] {
-    Captured captured;
-    const auto spawn = procs.Spawn({"/bin/sh", "-c", "printf nested; exit 4"},
-                                   {}, {}, CaptureExit(captured));
+    const auto spawn =
+        procs.Spawn({"/bin/sh", "-c", "printf async-child; exit 4"}, {}, {},
+                    [&](pike::OpId, const ProcDriver::Outcome& outcome) {
+                      captured.outcome = outcome;
+                      captured.finished = true;
+                      ++captured.exit_callback_count;
+                      loop.Complete(outer);
+                    });
     REQUIRE(spawn.has_value());
     const pike::Status pump = loop.RunUntil(*spawn, base + 5s);
-    CHECK(pump.has_value());
-    CHECK(captured.finished);
-    CHECK(captured.outcome.exit_code == 4);
-    CHECK(captured.outcome.stdout_data == "nested");
-    loop.Complete(outer);
+    REQUIRE(!pump.has_value());
+    reentrant_error = pump.error().code;
   });
 
   const pike::Status st = loop.RunUntil(outer, base + 5s);
   REQUIRE(st.has_value());
+  REQUIRE(reentrant_error.has_value());
+  CHECK(*reentrant_error == pike::ErrorCode::kRecursionLimitExceeded);
+  CHECK(captured.finished);
+  CHECK(captured.outcome.exit_code == 4);
+  CHECK(captured.outcome.stdout_data == "async-child");
 }
 
 TEST_CASE("ProcDriver destruction hands in-flight children to the reactor") {
@@ -721,41 +732,33 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ProcDriver Spawn succeeds at max nested-pump depth without pumping "
-    "RunUntil") {
+    "ProcDriver Spawn succeeds inside an active RunUntil callback without "
+    "pumping RunUntil") {
   EventLoop loop;
   ProcDriver procs(loop);
   const long fds_before = CountOpenFds();
 
-  // Descend kMaxPumpDepth nested RunUntil pumps. At the bottom the reactor
-  // refuses any additional RunUntil call with kRecursionLimitExceeded, so
-  // Spawn succeeding proves it never pumps RunUntil internally.
+  // Inside an active RunUntil pump, any re-entrant RunUntil call fails closed
+  // with kRecursionLimitExceeded, so Spawn succeeding proves it never pumps
+  // RunUntil internally.
   std::optional<pike::OpId> spawned_op;
   Captured captured;
-  std::function<void(int)> descend = [&](int remaining) {
-    if (remaining == 0) {
-      const auto probe = loop.CreateOp();
-      const pike::Status blocked = loop.RunUntil(probe, EventLoop::Now() + 1s);
-      REQUIRE(!blocked.has_value());
-      CHECK(blocked.error().code == pike::ErrorCode::kRecursionLimitExceeded);
-      loop.Complete(probe);
+  const pike::OpId outer_op = loop.CreateOp();
+  (void)loop.ScheduleTimer(EventLoop::Now(), [&] {
+    const auto probe = loop.CreateOp();
+    const pike::Status blocked = loop.RunUntil(probe, EventLoop::Now() + 1s);
+    REQUIRE(!blocked.has_value());
+    CHECK(blocked.error().code == pike::ErrorCode::kRecursionLimitExceeded);
+    loop.Complete(probe);
 
-      const auto spawn = procs.Spawn({"/bin/sh", "-c", "printf ok; exit 0"}, {},
-                                     {}, CaptureExit(captured));
-      REQUIRE(spawn.has_value());
-      spawned_op = *spawn;
-      CHECK(!captured.finished);
-      return;
-    }
-    const pike::OpId op = loop.CreateOp();
-    (void)loop.ScheduleTimer(EventLoop::Now(), [&, op, remaining] {
-      descend(remaining - 1);
-      loop.Complete(op);
-    });
-    const pike::Status st = loop.RunUntil(op, EventLoop::Now() + 5s);
-    REQUIRE(st.has_value());
-  };
-  descend(pike::EventLoop::kMaxPumpDepth);
+    const auto spawn = procs.Spawn({"/bin/sh", "-c", "printf ok; exit 0"}, {},
+                                   {}, CaptureExit(captured));
+    REQUIRE(spawn.has_value());
+    spawned_op = *spawn;
+    CHECK(!captured.finished);
+    loop.Complete(outer_op);
+  });
+  REQUIRE(loop.RunUntil(outer_op, EventLoop::Now() + 5s).has_value());
 
   REQUIRE(spawned_op.has_value());
   REQUIRE(loop.RunUntil(*spawned_op, EventLoop::Now() + 5s).has_value());

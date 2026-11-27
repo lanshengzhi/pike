@@ -250,73 +250,86 @@ TEST_CASE("EventLoop fd readiness dispatches without busy-waiting") {
   }
 }
 
-TEST_CASE("EventLoop nested RunUntil pumps events inside an active callback") {
-  SUBCASE("pump resolves the target operation on the same thread") {
+TEST_CASE("EventLoop RunUntil is strictly non-reentrant") {
+  SUBCASE("re-entrant RunUntil inside an active callback fails closed") {
     Pipe pipe;
     REQUIRE(pipe.read_fd >= 0);
     EventLoop loop;
-    const auto main_thread = std::this_thread::get_id();
     std::vector<const char*> steps;
-    std::thread::id inner_thread;
+    std::optional<pike::ErrorCode> inner_error;
     const auto base = EventLoop::Now();
 
     const pike::OpId inner = loop.CreateOp();
     const pike::OpId outer = loop.CreateOp();
     REQUIRE(loop.RegisterFd(pipe.read_fd, EPOLLIN,
                             [&](std::uint32_t) {
-                              inner_thread = std::this_thread::get_id();
                               char buf[8];
                               CHECK(read(pipe.read_fd, buf, sizeof(buf)) == 4);
                               steps.push_back("inner-read");
                               loop.Complete(inner);
+                              loop.Complete(outer);
                             })
                 .has_value());
     (void)loop.ScheduleTimer(
-        base + 30ms, [&] { CHECK(write(pipe.write_fd, "ping", 4) == 4); });
+        base + 25ms, [&] { CHECK(write(pipe.write_fd, "ping", 4) == 4); });
     (void)loop.ScheduleTimer(base + 10ms, [&] {
-      steps.push_back("outer-enter");
+      steps.push_back("reentrant-attempt");
       const pike::Status pump = loop.RunUntil(inner, base + 5s);
-      steps.push_back(pump.has_value() ? "outer-exit-ok" : "outer-exit-err");
-      loop.Complete(outer);
+      REQUIRE(!pump.has_value());
+      inner_error = pump.error().code;
+      steps.push_back("reentrant-rejected");
     });
 
     const pike::Status st = loop.RunUntil(outer, base + 5s);
     REQUIRE(st.has_value());
-    CHECK(steps == std::vector<const char*>{"outer-enter", "inner-read",
-                                            "outer-exit-ok"});
-    CHECK(inner_thread == main_thread);
+    REQUIRE(inner_error.has_value());
+    CHECK(*inner_error == pike::ErrorCode::kRecursionLimitExceeded);
+    CHECK(steps == std::vector<const char*>{"reentrant-attempt",
+                                            "reentrant-rejected",
+                                            "inner-read"});
+    CHECK(loop.IsComplete(inner));
   }
 
-  SUBCASE("pump expires with kTimeout when the deadline passes first") {
+  SUBCASE("re-entrant RunUntil fails closed even for a pre-completed op") {
     EventLoop loop;
-    pike::ErrorCode pump_error = pike::ErrorCode::kUnknown;
     const auto base = EventLoop::Now();
-    auto elapsed = EventLoop::Clock::duration::zero();
+    const pike::OpId already_done = loop.CreateOp();
+    loop.Complete(already_done);
+    const pike::OpId outer = loop.CreateOp();
+    std::optional<pike::ErrorCode> inner_error;
 
-    const pike::OpId never = loop.CreateOp();
-    const pike::OpId done = loop.CreateOp();
-    (void)loop.ScheduleTimer(base + 10ms, [&] {
-      const auto start = EventLoop::Now();
-      const pike::Status pump = loop.RunUntil(never, base + 40ms);
-      elapsed = EventLoop::Now() - start;
-      pump_error =
-          pump.has_value() ? pike::ErrorCode::kUnknown : pump.error().code;
-      loop.Complete(done);
+    (void)loop.ScheduleTimer(base + 5ms, [&] {
+      const pike::Status pump = loop.RunUntil(already_done, base + 5s);
+      REQUIRE(!pump.has_value());
+      inner_error = pump.error().code;
+      loop.Complete(outer);
     });
 
-    const pike::Status st = loop.RunUntil(done, base + 5s);
-    REQUIRE(st.has_value());
-    CHECK(pump_error == pike::ErrorCode::kTimeout);
-    CHECK(elapsed >= 25ms);
-    CHECK(!loop.IsComplete(never));
+    REQUIRE(loop.RunUntil(outer, base + 5s).has_value());
+    REQUIRE(inner_error.has_value());
+    CHECK(*inner_error == pike::ErrorCode::kRecursionLimitExceeded);
+    // The pre-completed op was not consumed by the rejected re-entrant call.
+    CHECK(loop.IsComplete(already_done));
+    CHECK(loop.RunUntil(already_done, base + 5s).has_value());
+  }
+
+  SUBCASE("sequential top-level RunUntil calls succeed after pump exits") {
+    EventLoop loop;
+    const auto base = EventLoop::Now();
+    const pike::OpId first = loop.CreateOp();
+    const pike::OpId second = loop.CreateOp();
+    (void)loop.ScheduleTimer(base + 5ms, [&] { loop.Complete(first); });
+    REQUIRE(loop.RunUntil(first, base + 5s).has_value());
+
+    (void)loop.ScheduleTimer(base + 10ms, [&] { loop.Complete(second); });
+    REQUIRE(loop.RunUntil(second, base + 5s).has_value());
   }
 }
 
 TEST_CASE(
-    "EventLoop overdue timers remain visible to callbacks and nested pumps") {
+    "EventLoop overdue timers remain visible to callbacks for cancellation") {
   EventLoop loop;
   const auto at = EventLoop::Now();
-  const auto inner = loop.CreateOp();
   const auto outer = loop.CreateOp();
   std::vector<int> fired;
   pike::OpId cancelled = 0;
@@ -324,48 +337,15 @@ TEST_CASE(
   (void)loop.ScheduleTimer(at, [&] {
     fired.push_back(1);
     CHECK(loop.CancelTimer(cancelled));
-    CHECK(loop.RunUntil(inner, EventLoop::Now() + 200ms).has_value());
-    fired.push_back(3);
-    loop.Complete(outer);
   });
   cancelled = loop.ScheduleTimer(at, [&] { fired.push_back(99); });
   (void)loop.ScheduleTimer(at, [&] {
     fired.push_back(2);
-    loop.Complete(inner);
+    loop.Complete(outer);
   });
 
   REQUIRE(loop.RunUntil(outer, EventLoop::Now() + 1s).has_value());
-  CHECK(fired == std::vector<int>{1, 2, 3});
-}
-
-TEST_CASE("EventLoop nested pump exceeds maximum recursion depth") {
-  EventLoop loop;
-  const auto base = EventLoop::Now();
-  std::optional<pike::ErrorCode> depth_error;
-  std::uint32_t ok_pumps = 0;
-
-  std::vector<pike::OpId> ops(EventLoop::kMaxPumpDepth + 1);
-  for (pike::OpId& op : ops) {
-    op = loop.CreateOp();
-  }
-  for (std::uint32_t k = 0; k < EventLoop::kMaxPumpDepth; ++k) {
-    (void)loop.ScheduleTimer(
-        base + std::chrono::milliseconds(2 * (k + 1)), [&, k] {
-          const pike::Status pump = loop.RunUntil(ops[k + 1], base + 30s);
-          if (pump.has_value()) {
-            ++ok_pumps;
-          } else if (!depth_error.has_value()) {
-            depth_error = pump.error().code;
-          }
-          loop.Complete(ops[k]);
-        });
-  }
-
-  const pike::Status st = loop.RunUntil(ops[0], base + 30s);
-  REQUIRE(st.has_value());
-  REQUIRE(depth_error.has_value());
-  CHECK(*depth_error == pike::ErrorCode::kRecursionLimitExceeded);
-  CHECK(ok_pumps == EventLoop::kMaxPumpDepth - 1);
+  CHECK(fired == std::vector<int>{1, 2});
 }
 
 TEST_CASE("EventLoop DescribePending lists exactly the live reactor state") {

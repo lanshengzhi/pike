@@ -36,7 +36,7 @@ struct AsyncOp {
 };
 
 // Single-threaded Linux epoll reactor with monotonic timer deadlines
-// (timerfd) and a bounded nested event pump (RunUntil) used by outer CLI/test
+// (timerfd) and a non-reentrant event pump (RunUntil) used by outer CLI/test
 // boundaries to drive asynchronous operations to completion on the same
 // thread. See
 // docs/adr/0001-single-threaded-epoll-coroutines-and-offload-pool.md.
@@ -45,9 +45,6 @@ struct AsyncOp {
 // ordered by deadline; simultaneous deadlines fire in schedule order.
 class EventLoop {
  public:
-  // Maximum number of nested RunUntil pumps allowed on the call stack.
-  // Exceeding this depth fails fast with ErrorCode::kRecursionLimitExceeded.
-  static constexpr std::uint32_t kMaxPumpDepth = 64;
   // Bounded ring of recently completed OpIds so pre-completed operations can be
   // observed by IsComplete()/RunUntil() without unbounded retention when
   // CreateOp()/Complete() run in pure coroutine/callback mode.
@@ -102,12 +99,13 @@ class EventLoop {
   [[nodiscard]] Status ModifyFd(int fd, std::uint32_t epoll_events) noexcept;
   [[nodiscard]] Status RemoveFd(int fd) noexcept;
 
-  // ---- Nested event pump ----
+  // ---- Non-reentrant event pump ----
   // Processes reactor events on the current thread until `target` completes
   // or `deadline` expires. Returns Ok() on completion, kTimeout when the
-  // deadline expires first, or kRecursionLimitExceeded when the maximum
-  // nesting depth would be exceeded. The kTimeout message carries a
-  // DescribePending() dump of what the reactor still held.
+  // deadline expires first, or kRecursionLimitExceeded if called re-entrantly
+  // while another RunUntil() pump is already active on this reactor. The
+  // kTimeout message carries a DescribePending() dump of what the reactor
+  // still held.
   [[nodiscard]] Status RunUntil(OpId target, Deadline deadline);
 
   // ---- Diagnostics ----
@@ -142,12 +140,6 @@ class EventLoop {
     }
   };
 
-  struct PumpWaiter {
-    OpId target{0};
-    bool completed{false};
-    PumpWaiter* next{nullptr};
-  };
-
   void ArmTimerFd();
   void DrainTimerFd();
   void FireExpiredTimers();
@@ -169,15 +161,12 @@ class EventLoop {
   std::unordered_set<OpId> pending_ops_;
   std::array<OpId, kCompletedRingSize> completed_ring_{};
   std::size_t completed_ring_cursor_{0};
-  PumpWaiter* head_waiter_{nullptr};
-  // Waiter node storage for nested RunUntil() pumps, one slot per live
-  // depth. The slots live as long as the loop itself, so linking them into
-  // the waiter list never exposes the address of a shorter-lived local
-  // (which GCC's -Wdangling-pointer flags under -O2/-O3 inlining).
-  std::array<PumpWaiter, kMaxPumpDepth> waiter_stack_{};
   OpId next_op_id_{1};
 
-  std::uint32_t pump_depth_{0};
+  // Non-reentrant RunUntil() active-pump state.
+  bool pumping_{false};
+  OpId active_target_{0};
+  bool active_target_completed_{false};
 
   struct FdEntry {
     std::uint32_t events;

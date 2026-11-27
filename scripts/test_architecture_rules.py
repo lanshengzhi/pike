@@ -239,6 +239,82 @@ expect_fail(
     "pike_support must not include",
 )
 expect_fail(
+    "pike_session must not include pike_code_intel",
+    rules.check_source_layering(
+        "src/session/WorkspaceEngine.cpp",
+        '#include "pike/code_intel/SymbolIndex.hpp"\n',
+    ),
+    "pike_session must not include",
+)
+expect_pass(
+    "ArchitectureBoundary.cmake layer DAG matches LAYER_ALLOWED_PIKE_SUBDIRS",
+    rules.check_cmake_layer_dag_sync(
+        "cmake/ArchitectureBoundary.cmake",
+        (rules.ROOT / "cmake" / "ArchitectureBoundary.cmake").read_text(encoding="utf-8"),
+    ),
+)
+expect_fail(
+    "drifted ArchitectureBoundary.cmake layer DAG is rejected",
+    rules.check_cmake_layer_dag_sync(
+        "cmake/ArchitectureBoundary.cmake",
+        "\n".join(
+            [
+                'set(_allowed_pike_support "")',
+                "set(_allowed_pike_config pike_support)",
+                "set(_allowed_pike_ai pike_support)",
+                "set(_allowed_pike_code_intel pike_support)",
+                "set(_allowed_pike_tools pike_support pike_config pike_ai pike_code_intel)",
+                "set(_allowed_pike_session pike_support pike_config pike_ai pike_code_intel pike_tools)",
+                "set(_allowed_pike_frontend pike_support pike_config pike_ai pike_tools pike_session)",
+                "set(_allowed_pike_cli pike_support pike_config pike_ai pike_tools pike_session pike_frontend)",
+                "set(_allowed_pike_tui pike_support pike_config pike_ai pike_tools pike_session pike_frontend)",
+            ]
+        ),
+    ),
+    "drifted from",
+)
+expect_pass(
+    "commented-out _allowed_pike_* lines in ArchitectureBoundary.cmake are ignored",
+    rules.check_cmake_layer_dag_sync(
+        "cmake/ArchitectureBoundary.cmake",
+        "\n".join(
+            [
+                "# set(_allowed_pike_session pike_support pike_code_intel)",
+                'set(_allowed_pike_support "")  # root layer',
+                "set(_allowed_pike_config pike_support)",
+                "set(_allowed_pike_ai pike_support)",
+                "set(_allowed_pike_code_intel pike_support)",
+                "set(_allowed_pike_tools pike_support pike_config pike_ai pike_code_intel)",
+                "set(_allowed_pike_session pike_support pike_config pike_ai pike_tools)",
+                "set(_allowed_pike_frontend pike_support pike_config pike_ai pike_tools pike_session)",
+                "set(_allowed_pike_cli pike_support pike_config pike_ai pike_tools pike_session pike_frontend)",
+                "set(_allowed_pike_tui pike_support pike_config pike_ai pike_tools pike_session pike_frontend)",
+            ]
+        ),
+    ),
+)
+expect_fail(
+    "duplicate _allowed_pike_* definition in ArchitectureBoundary.cmake is rejected",
+    rules.check_cmake_layer_dag_sync(
+        "cmake/ArchitectureBoundary.cmake",
+        "\n".join(
+            [
+                'set(_allowed_pike_support "")',
+                "set(_allowed_pike_config pike_support)",
+                "set(_allowed_pike_ai pike_support)",
+                "set(_allowed_pike_code_intel pike_support)",
+                "set(_allowed_pike_tools pike_support pike_config pike_ai pike_code_intel)",
+                "set(_allowed_pike_session pike_support pike_config pike_ai pike_tools)",
+                "set(_allowed_pike_session pike_support pike_config pike_ai pike_tools)",
+                "set(_allowed_pike_frontend pike_support pike_config pike_ai pike_tools pike_session)",
+                "set(_allowed_pike_cli pike_support pike_config pike_ai pike_tools pike_session pike_frontend)",
+                "set(_allowed_pike_tui pike_support pike_config pike_ai pike_tools pike_session pike_frontend)",
+            ]
+        ),
+    ),
+    "duplicate _allowed_pike_session",
+)
+expect_fail(
     "src/code_intel must not call RunUntil",
     rules.check_no_run_until(
         "src/code_intel/LspDiagnosticsBridge.cpp",

@@ -69,12 +69,49 @@ function(pike_verify_architecture_boundaries)
     pike_session
   )
 
+  # Canonical direct layer allowlist (kept mechanically in sync with
+  # `LAYER_ALLOWED_PIKE_SUBDIRS` in `scripts/check_architecture_rules.py`).
   set(_allowed_pike_support "")
   set(_allowed_pike_config pike_support)
   set(_allowed_pike_ai pike_support)
   set(_allowed_pike_code_intel pike_support)
   set(_allowed_pike_tools pike_support pike_config pike_ai pike_code_intel)
-  set(_allowed_pike_session pike_support pike_config pike_ai pike_code_intel pike_tools)
+  set(_allowed_pike_session pike_support pike_config pike_ai pike_tools)
+  set(_allowed_pike_frontend pike_support pike_config pike_ai pike_tools pike_session)
+  set(_allowed_pike_cli pike_support pike_config pike_ai pike_tools pike_session pike_frontend)
+  set(_allowed_pike_tui pike_support pike_config pike_ai pike_tools pike_session pike_frontend)
+
+  set(all_layer_targets
+    pike_support
+    pike_config
+    pike_ai
+    pike_code_intel
+    pike_tools
+    pike_session
+    pike_frontend
+    pike_cli
+    pike_tui
+  )
+
+  # Compute transitive allowed core closures from the direct allowlist above so
+  # indirect links through private implementation dependencies (such as
+  # pike_session -> pike_tools -> PRIVATE pike_code_intel) stay permitted while
+  # direct links remain strictly checked against `_allowed_<target>`.
+  foreach(layer_target IN LISTS all_layer_targets)
+    set(_allowed_closure_${layer_target} "")
+    set(_queue ${_allowed_${layer_target}})
+    while(_queue)
+      list(POP_FRONT _queue _item)
+      if(NOT "${_item}" IN_LIST _allowed_closure_${layer_target})
+        list(APPEND _allowed_closure_${layer_target} "${_item}")
+        foreach(_next IN LISTS _allowed_${_item})
+          if(NOT "${_next}" IN_LIST _allowed_closure_${layer_target})
+            list(APPEND _queue "${_next}")
+          endif()
+        endforeach()
+      endif()
+    endwhile()
+  endforeach()
 
   set(all_graph_lines "")
   set(violations "")
@@ -90,6 +127,14 @@ function(pike_verify_architecture_boundaries)
 
     foreach(edge IN LISTS edges)
       list(APPEND all_graph_lines "${edge}")
+      if(edge MATCHES "^${core_target} -> (pike_(support|config|ai|code_intel|tools|session|frontend|cli|tui))$")
+        set(_direct_dep "${CMAKE_MATCH_1}")
+        if(NOT "${_direct_dep}" IN_LIST _allowed_${core_target})
+          list(APPEND violations
+            "Direct layering violation: '${core_target}' must not directly link '${_direct_dep}'"
+          )
+        endif()
+      endif()
     endforeach()
 
     foreach(dep IN LISTS visited)
@@ -106,7 +151,7 @@ function(pike_verify_architecture_boundaries)
 
       # Rule 2: Strict acyclic core DAG (lower layers cannot depend on upper layers).
       if(dep MATCHES "^pike_(support|config|ai|code_intel|tools|session)$")
-        if(NOT "${dep}" IN_LIST _allowed_${core_target})
+        if(NOT "${dep}" IN_LIST _allowed_closure_${core_target})
           list(APPEND violations
             "Layering violation: '${core_target}' must not depend on '${dep}'"
           )
@@ -115,7 +160,7 @@ function(pike_verify_architecture_boundaries)
     endforeach()
   endforeach()
 
-  # Rule 3: Frontend sublayer isolation + graph recording.
+  # Rule 3: Frontend sublayer isolation + direct allowlist + graph recording.
   foreach(fe_target IN ITEMS pike_frontend pike_cli pike_tui pike pike_tests)
     if(TARGET "${fe_target}")
       set(fe_visited "")
@@ -123,20 +168,30 @@ function(pike_verify_architecture_boundaries)
       _pike_collect_link_closure("${fe_target}" fe_visited fe_edges)
       foreach(edge IN LISTS fe_edges)
         list(APPEND all_graph_lines "${edge}")
+        if(DEFINED _allowed_${fe_target} AND
+           edge MATCHES "^${fe_target} -> (pike_(support|config|ai|code_intel|tools|session|frontend|cli|tui))$")
+          set(_direct_dep "${CMAKE_MATCH_1}")
+          if(NOT "${_direct_dep}" IN_LIST _allowed_${fe_target})
+            list(APPEND violations
+              "Direct layering violation: '${fe_target}' must not directly link '${_direct_dep}'"
+            )
+          endif()
+        endif()
       endforeach()
       foreach(dep IN LISTS fe_visited)
         if("${dep}" STREQUAL "${fe_target}")
           continue()
         endif()
-        if("${fe_target}" STREQUAL "pike_frontend" AND dep MATCHES "^(pike_cli|pike_tui|md4c|utf8proc)$")
-          list(APPEND violations
-            "Layering violation: '${fe_target}' must not depend on '${dep}'"
-          )
-        elseif("${fe_target}" STREQUAL "pike_cli" AND dep MATCHES "^(pike_tui|md4c|utf8proc)$")
-          list(APPEND violations
-            "Layering violation: '${fe_target}' must not depend on '${dep}'"
-          )
-        elseif("${fe_target}" STREQUAL "pike_tui" AND dep STREQUAL "pike_cli")
+        if(DEFINED _allowed_closure_${fe_target} AND
+           dep MATCHES "^pike_(support|config|ai|code_intel|tools|session|frontend|cli|tui)$")
+          if(NOT "${dep}" IN_LIST _allowed_closure_${fe_target})
+            list(APPEND violations
+              "Layering violation: '${fe_target}' must not depend on '${dep}'"
+            )
+          endif()
+        endif()
+        if(("${fe_target}" STREQUAL "pike_frontend" OR "${fe_target}" STREQUAL "pike_cli") AND
+           dep MATCHES "^(md4c|utf8proc)$")
           list(APPEND violations
             "Layering violation: '${fe_target}' must not depend on '${dep}'"
           )

@@ -111,8 +111,8 @@ class HttpClient {
 
   // Destruction cancels every in-flight transfer: each pending on_complete
   // fires exactly once with kCancelled and the transfer's RunUntil pump is
-  // released, so host teardown never strands a nested pump. Destroy only from
-  // host code outside the client's own callbacks.
+  // released, so host teardown never strands an outer RunUntil waiter. Destroy
+  // only from host code outside the client's own callbacks.
   ~HttpClient();
   HttpClient(const HttpClient&) = delete;
   HttpClient& operator=(const HttpClient&) = delete;

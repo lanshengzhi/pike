@@ -1,6 +1,5 @@
 #include "pike/frontend/DaemonServer.hpp"
 
-#include "SessionMcpController.hpp"
 #include "pike/config/AgentPaths.hpp"
 #include "pike/frontend/AcpServer.hpp"
 #include "pike/frontend/ReadModelWireCodec.hpp"
@@ -226,7 +225,6 @@ struct DaemonServer::Impl {
   std::string lock_path{};
   int lock_fd{-1};
   int listen_fd{-1};
-  std::unique_ptr<SessionMcpController> owned_mcp_controller{};
   std::unordered_map<int, std::unique_ptr<ClientConn>> clients{};
   std::vector<pike::AsyncOp> active_refresh_ops{};
   pike::OpId idle_timer_id{0};
@@ -242,12 +240,7 @@ struct DaemonServer::Impl {
         config(std::move(cfg)),
         socket_path(std::move(resolved_socket)),
         lock_path(std::move(resolved_lock)),
-        lock_fd(acquired_lock_fd) {
-    if (config.mcp_controller == nullptr) {
-      owned_mcp_controller = std::make_unique<SessionMcpController>(
-          engine, SessionMcpController::Options{.async_startup = true});
-    }
-  }
+        lock_fd(acquired_lock_fd) {}
 
   ~Impl() { Stop(); }
 
@@ -256,9 +249,12 @@ struct DaemonServer::Impl {
   Impl(Impl&&) = delete;
   Impl& operator=(Impl&&) = delete;
 
-  SessionMcpController& ActiveMcpController() noexcept {
-    return config.mcp_controller != nullptr ? *config.mcp_controller
-                                            : *owned_mcp_controller;
+  pike::Result<pike::session::SessionCoordinator*> OpenSessionWithMcp(
+      pike::session::SessionOpenSpec spec) {
+    return engine.OpenSession(std::move(spec), std::nullopt, std::nullopt,
+                              pike::session::WorkspaceEngine::McpOpenOptions{
+                                  .discover_if_unconfigured = true,
+                              });
   }
 
   std::vector<std::string> QueryActiveTools(
@@ -349,10 +345,6 @@ struct DaemonServer::Impl {
       CloseClient(fd);
     }
     clients.clear();
-
-    if (owned_mcp_controller != nullptr) {
-      owned_mcp_controller->ShutdownAll();
-    }
 
     if (listen_fd >= 0) {
       (void)engine.Loop().RemoveFd(listen_fd);
@@ -612,7 +604,7 @@ struct DaemonServer::Impl {
       spec.session_id = ns->session_id;
       spec.parent_session_id = ns->parent_session;
       spec.cwd = cwd;
-      return ActiveMcpController().OpenSession(std::move(spec));
+      return OpenSessionWithMcp(std::move(spec));
     }
 
     if (const auto* rs = std::get_if<pike::session::ResumeSession>(&command)) {
@@ -625,7 +617,7 @@ struct DaemonServer::Impl {
       pike::session::SessionOpenSpec spec =
           pike::session::SessionOpenSpec::Open(rs->session_path_or_id,
                                                session_dir);
-      return ActiveMcpController().OpenSession(std::move(spec));
+      return OpenSessionWithMcp(std::move(spec));
     }
 
     const bool is_fork =
@@ -649,7 +641,7 @@ struct DaemonServer::Impl {
           is_fork ? std::string{} : old_snap.session_name, session_dir);
       spec.parent_session_id = old_locator;
       spec.cwd = cwd;
-      return ActiveMcpController().OpenSession(std::move(spec));
+      return OpenSessionWithMcp(std::move(spec));
     }
 
     // Open an independent coordinator loaded with `old_sid`'s history (setting
@@ -662,9 +654,8 @@ struct DaemonServer::Impl {
     pike::session::SessionOpenSpec carrier_spec =
         pike::session::SessionOpenSpec::Open(old_sid, session_dir, anchor_id);
     carrier_spec.cwd = cwd;
-    PIKE_ASSIGN_OR_RETURN(
-        pike::session::SessionCoordinator * isolated,
-        ActiveMcpController().OpenSession(std::move(carrier_spec)));
+    PIKE_ASSIGN_OR_RETURN(pike::session::SessionCoordinator * isolated,
+                          OpenSessionWithMcp(std::move(carrier_spec)));
     if (old_snap.active_cursor.empty()) {
       (void)isolated->Submit(pike::session::SessionCommand{
           pike::session::SwitchBranch{.record_id = {}}});
@@ -838,7 +829,7 @@ struct DaemonServer::Impl {
           using T = std::decay_t<decltype(frame)>;
           if constexpr (std::is_same_v<T, DaemonClientAttach>) {
             conn.sub.Reset();
-            auto opened = ActiveMcpController().OpenSession(frame.spec);
+            auto opened = OpenSessionWithMcp(frame.spec);
             if (!opened.has_value()) {
               SendToClient(
                   fd, SerializeDaemonServerFrame(
@@ -895,8 +886,7 @@ struct DaemonServer::Impl {
               if (*alive_ref) {
                 SendToClient(fd, out_line);
               }
-            },
-            &ActiveMcpController());
+            });
       }
     }
     if (conn.protocol == ClientProtocol::kAcp) {
@@ -1119,9 +1109,6 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
 
 pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
     FrontendRuntime& runtime, Config config) {
-  if (config.mcp_controller == nullptr) {
-    config.mcp_controller = &runtime.McpController();
-  }
   if (!config.refresh_models) {
     config.refresh_models = [&runtime](auto done) -> pike::AsyncOp {
       return runtime.RefreshModels([&runtime, done = std::move(done)](

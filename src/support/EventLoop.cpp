@@ -107,11 +107,8 @@ void EventLoop::Complete(OpId op) noexcept {
   if (pending_ops_.empty() && pending_ops_.bucket_count() > 64) {
     std::unordered_set<OpId>{}.swap(pending_ops_);
   }
-  for (PumpWaiter* waiter = head_waiter_; waiter != nullptr;
-       waiter = waiter->next) {
-    if (waiter->target == op) {
-      waiter->completed = true;
-    }
+  if (pumping_ && active_target_ == op) {
+    active_target_completed_ = true;
   }
   completed_ring_[completed_ring_cursor_++ % kCompletedRingSize] = op;
 }
@@ -120,11 +117,8 @@ bool EventLoop::IsComplete(OpId op) const noexcept {
   if (op == 0) {
     return false;
   }
-  for (const PumpWaiter* waiter = head_waiter_; waiter != nullptr;
-       waiter = waiter->next) {
-    if (waiter->target == op && waiter->completed) {
-      return true;
-    }
+  if (pumping_ && active_target_ == op && active_target_completed_) {
+    return true;
   }
   for (const OpId entry : completed_ring_) {
     if (entry == op) {
@@ -265,8 +259,8 @@ void EventLoop::DrainTimerFd() {
 }
 
 void EventLoop::FireExpiredTimers() {
-  // Leave all but the current timer in the queue so callbacks can cancel
-  // them and nested pumps can dispatch them, even if already overdue.
+  // Leave all but the current timer in the queue so callbacks can inspect or
+  // cancel subsequent timers even when they are already overdue.
   while (!timers_.empty() && timers_.begin()->deadline <= Now()) {
     auto node = timers_.extract(timers_.begin());
     timer_index_.erase(node.value().id);
@@ -300,44 +294,30 @@ int EventLoop::ComputeWaitMs(Deadline deadline) const noexcept {
 }
 
 Status EventLoop::RunUntil(OpId target, Deadline deadline) {
-  if (pump_depth_ >= kMaxPumpDepth) {
-    return Fail(ErrorCode::kRecursionLimitExceeded,
-                "EventLoop::RunUntil exceeded maximum nested pump depth")
-        .WithSysOrHttpCode(static_cast<std::int64_t>(pump_depth_));
+  if (pumping_) {
+    return Fail(
+        ErrorCode::kRecursionLimitExceeded,
+        "EventLoop::RunUntil is non-reentrant: cannot call RunUntil while "
+        "another RunUntil pump is active (ADR-0001; compose async work with "
+        "co_await or callbacks instead)");
   }
   if (ConsumeCompletedFromRing(target)) {
     return Ok();
   }
 
-  // RAII guard for one nested pump. The waiter node itself lives in the
-  // loop's waiter_stack_ slot for this depth (not in this guard): storing
-  // the address of a local into the longer-lived head_waiter_ is flagged
-  // by GCC's -Wdangling-pointer under -O2/-O3 inlining. Slots are reused
-  // across pumps at the same depth, so the node is fully re-initialized
-  // on entry.
   struct ScopedPump {
     EventLoop& loop;
-    PumpWaiter& waiter;
 
-    ScopedPump(EventLoop& loop_ref, OpId target_op) noexcept
-        : loop(loop_ref), waiter(loop_ref.waiter_stack_[loop_ref.pump_depth_]) {
-      waiter = PumpWaiter{.target = target_op,
-                          .completed = loop_ref.IsComplete(target_op),
-                          .next = loop_ref.head_waiter_};
-      ++loop.pump_depth_;
-      loop.head_waiter_ = &waiter;
+    ScopedPump(EventLoop& loop_ref, OpId target_op) noexcept : loop(loop_ref) {
+      loop.pumping_ = true;
+      loop.active_target_ = target_op;
+      loop.active_target_completed_ = loop.IsComplete(target_op);
     }
 
     ~ScopedPump() {
-      PumpWaiter** cur = &loop.head_waiter_;
-      while (*cur != nullptr) {
-        if (*cur == &waiter) {
-          *cur = waiter.next;
-          break;
-        }
-        cur = &(*cur)->next;
-      }
-      --loop.pump_depth_;
+      loop.pumping_ = false;
+      loop.active_target_ = 0;
+      loop.active_target_completed_ = false;
     }
 
     ScopedPump(const ScopedPump&) = delete;
@@ -348,7 +328,7 @@ Status EventLoop::RunUntil(OpId target, Deadline deadline) {
 
   ScopedPump pump{*this, target};
 
-  while (!pump.waiter.completed) {
+  while (!active_target_completed_) {
     if (Now() >= deadline) {
       return Fail(ErrorCode::kTimeout,
                   std::format("EventLoop::RunUntil deadline expired before "

@@ -1,6 +1,5 @@
 #include "pike/frontend/AcpServer.hpp"
 
-#include "SessionMcpController.hpp"
 #include "pike/ai/ModelMessage.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/ai/Thinking.hpp"
@@ -12,6 +11,7 @@
 #include "pike/session/SessionCommand.hpp"
 #include "pike/session/SessionCoordinator.hpp"
 #include "pike/support/Version.hpp"
+#include "pike/tools/McpConfig.hpp"
 
 #include <glaze/glaze.hpp>
 
@@ -306,6 +306,169 @@ pike::session::ApprovalDecision MapPermissionOption(std::string_view option) {
   return pike::session::ApprovalDecision::kReject;
 }
 
+pike::Result<std::vector<std::pair<std::string, std::string>>> ParseKeyValueMap(
+    const glz::generic& node, std::string_view field_label) {
+  std::vector<std::pair<std::string, std::string>> pairs;
+  if (node.is_null()) {
+    return pairs;
+  }
+  if (node.is_object()) {
+    for (const auto& [k, v] : node.get_object()) {
+      if (!v.is_string()) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "MCP server " + std::string{field_label} +
+                              " values must be strings");
+      }
+      pairs.emplace_back(k, pike::tools::ExpandMcpEnvVars(v.get_string()));
+    }
+    return pairs;
+  }
+  if (node.is_array()) {
+    for (const glz::generic& item : node.get_array()) {
+      if (!item.is_object() || !item.contains("name") ||
+          !item["name"].is_string() || !item.contains("value") ||
+          !item["value"].is_string()) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "MCP server " + std::string{field_label} +
+                              " array entries require string name and value");
+      }
+      pairs.emplace_back(
+          item["name"].get_string(),
+          pike::tools::ExpandMcpEnvVars(item["value"].get_string()));
+    }
+    return pairs;
+  }
+  return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                    "MCP server " + std::string{field_label} +
+                        " must be an object or array of {name, value}");
+}
+
+pike::Result<pike::tools::McpServerDefinition> ParseSingleAcpMcpServer(
+    std::string name, const glz::generic& obj) {
+  if (!obj.is_object()) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "MCP server entry must be a JSON object");
+  }
+  if (name.empty() && obj.contains("name") && obj["name"].is_string()) {
+    name = obj["name"].get_string();
+  }
+  if (!pike::tools::IsValidMcpServerName(name)) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "invalid MCP server name '" + name +
+                          "' (expected [A-Za-z0-9_-]{1,64})");
+  }
+
+  pike::tools::McpServerDefinition def;
+  def.scope = pike::tools::McpConfigScope::kExplicit;
+  def.source_path = "acp:session/new";
+  def.exposure = pike::tools::ToolExposure::kDirect;
+  if (obj.contains("enabled") && obj["enabled"].is_boolean()) {
+    def.enabled = obj["enabled"].get_boolean();
+  }
+  if (obj.contains("description") && obj["description"].is_string()) {
+    def.description = obj["description"].get_string();
+  }
+  if (obj.contains("exposure") && obj["exposure"].is_string()) {
+    PIKE_ASSIGN_OR_RETURN(def.exposure, pike::tools::ParseToolExposure(
+                                            obj["exposure"].get_string()));
+  }
+
+  const bool has_url = obj.contains("url") && obj["url"].is_string() &&
+                       !obj["url"].get_string().empty();
+  const bool has_cmd = obj.contains("command") && obj["command"].is_string() &&
+                       !obj["command"].get_string().empty();
+  if (has_url == has_cmd) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "MCP server '" + name + "' must specify either 'command' or 'url'");
+  }
+
+  if (has_cmd) {
+    def.transport = pike::tools::McpTransport::kStdio;
+    def.stdio.name = name;
+    def.stdio.argv.push_back(
+        pike::tools::ExpandMcpEnvVars(obj["command"].get_string()));
+    if (obj.contains("args")) {
+      if (!obj["args"].is_array()) {
+        return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                          "MCP server '" + name + "' args must be an array");
+      }
+      for (const glz::generic& a : obj["args"].get_array()) {
+        if (!a.is_string()) {
+          return pike::Fail(
+              pike::ErrorCode::kInvalidArgument,
+              "MCP server '" + name + "' args entries must be strings");
+        }
+        def.stdio.argv.push_back(pike::tools::ExpandMcpEnvVars(a.get_string()));
+      }
+    }
+    if (obj.contains("cwd") && obj["cwd"].is_string()) {
+      def.stdio.cwd = pike::tools::ExpandMcpEnvVars(obj["cwd"].get_string());
+    }
+    if (obj.contains("env")) {
+      PIKE_ASSIGN_OR_RETURN(def.stdio.env, ParseKeyValueMap(obj["env"], "env"));
+    }
+    return def;
+  }
+
+  const std::string url =
+      pike::tools::ExpandMcpEnvVars(obj["url"].get_string());
+  if (!url.starts_with("http://") && !url.starts_with("https://")) {
+    return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                      "MCP HTTP server '" + name +
+                          "' url must start with http:// or https://");
+  }
+  def.transport = pike::tools::McpTransport::kHttp;
+  def.http.name = name;
+  def.http.url = url;
+  if (obj.contains("headers")) {
+    PIKE_ASSIGN_OR_RETURN(def.http.headers,
+                          ParseKeyValueMap(obj["headers"], "headers"));
+  }
+  return def;
+}
+
+pike::Result<std::vector<pike::tools::McpServerDefinition>> ParseAcpMcpServers(
+    std::string_view raw_json) {
+  std::vector<pike::tools::McpServerDefinition> out;
+  const std::size_t first = raw_json.find_first_not_of(" \t\r\n");
+  if (first == std::string_view::npos) {
+    return out;
+  }
+  const std::string_view trimmed = raw_json.substr(first);
+  if (trimmed == "null") {
+    return out;
+  }
+
+  glz::generic doc{};
+  if (const auto ec = glz::read<kLenient>(doc, trimmed); ec) {
+    return pike::Fail(
+        pike::ErrorCode::kInvalidArgument,
+        "invalid mcpServers JSON: " + glz::format_error(ec, trimmed));
+  }
+  if (doc.is_null()) {
+    return out;
+  }
+  if (doc.is_array()) {
+    for (const glz::generic& item : doc.get_array()) {
+      PIKE_ASSIGN_OR_RETURN(pike::tools::McpServerDefinition def,
+                            ParseSingleAcpMcpServer({}, item));
+      out.push_back(std::move(def));
+    }
+    return out;
+  }
+  if (doc.is_object()) {
+    for (const auto& [key, val] : doc.get_object()) {
+      PIKE_ASSIGN_OR_RETURN(pike::tools::McpServerDefinition def,
+                            ParseSingleAcpMcpServer(key, val));
+      out.push_back(std::move(def));
+    }
+    return out;
+  }
+  return pike::Fail(pike::ErrorCode::kInvalidArgument,
+                    "mcpServers must be a JSON array or object");
+}
+
 }  // namespace
 
 struct AcpServer::Impl {
@@ -321,51 +484,53 @@ struct AcpServer::Impl {
     std::optional<std::string> active_prompt_rpc_id{};
   };
 
+  struct PendingSessionOpen {
+    pike::AsyncOp watch_op{};
+    pike::session::SessionCoordinator* coordinator{nullptr};
+    std::shared_ptr<bool> done{std::make_shared<bool>(false)};
+  };
+
   pike::session::WorkspaceEngine& engine;
   std::vector<pike::ai::ModelInfo> available_models{};
   OutputCallback output{};
-  SessionMcpController* shared_mcp_controller{nullptr};
-  std::unique_ptr<SessionMcpController> owned_mcp_controller{};
   std::unordered_map<std::string, std::unique_ptr<AttachedSession>> attached{};
   std::unordered_map<std::string, PendingPermissionReq> pending_permissions{};
+  std::vector<std::shared_ptr<PendingSessionOpen>> pending_session_opens{};
   std::uint64_t next_server_req_seq{1};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
 
   Impl(pike::session::WorkspaceEngine& eng,
-       std::vector<pike::ai::ModelInfo> models, OutputCallback out_cb,
-       SessionMcpController* mcp_ctrl)
+       std::vector<pike::ai::ModelInfo> models, OutputCallback out_cb)
       : engine(eng),
         available_models(std::move(models)),
-        output(std::move(out_cb)),
-        shared_mcp_controller(mcp_ctrl) {
-    if (shared_mcp_controller == nullptr) {
-      owned_mcp_controller = std::make_unique<SessionMcpController>(
-          engine, SessionMcpController::Options{.async_startup = true});
-    }
-  }
+        output(std::move(out_cb)) {}
 
   ~Impl() {
     *alive = false;
+    auto pending_opens = std::move(pending_session_opens);
+    pending_session_opens.clear();
+    for (const auto& open : pending_opens) {
+      if (!*open->done) {
+        *open->done = true;
+        open->watch_op.Cancel();
+        if (open->coordinator != nullptr) {
+          (void)engine.CloseSession(open->coordinator);
+          open->coordinator = nullptr;
+        }
+      }
+    }
     for (auto& [_, sess] : attached) {
       sess->sub.Reset();
       CancelActivePrompt(*sess);
     }
     attached.clear();
     pending_permissions.clear();
-    if (owned_mcp_controller != nullptr) {
-      owned_mcp_controller->ShutdownAll();
-    }
   }
 
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
   Impl(Impl&&) = delete;
   Impl& operator=(Impl&&) = delete;
-
-  SessionMcpController& ActiveMcpController() noexcept {
-    return shared_mcp_controller != nullptr ? *shared_mcp_controller
-                                            : *owned_mcp_controller;
-  }
 
   void EmitLine(const std::string& json) {
     if (output) {
@@ -939,25 +1104,67 @@ struct AcpServer::Impl {
     if (!cwd.empty()) {
       spec.cwd = cwd;
     }
-    // When explicit `mcpServers` are provided on `session/new`, start them
-    // synchronously so they are immediately registered before a subsequent
-    // `session/prompt`; otherwise use the controller's default startup mode.
-    const std::optional<bool> async_override =
-        parsed_mcp->empty() ? std::nullopt : std::optional<bool>{false};
-    auto opened = ActiveMcpController().OpenSession(
-        std::move(spec), std::move(*parsed_mcp), async_override);
+    // When explicit `mcpServers` are provided on `session/new`, defer the
+    // JSON-RPC reply until MCP startup completes asynchronously on the reactor
+    // (never pumping nested `EventLoop::RunUntil` inside live callbacks,
+    // ADR-0001) so tools are registered before a subsequent `session/prompt`.
+    const bool has_explicit_mcp = !parsed_mcp->empty();
+    auto opened =
+        engine.OpenSession(std::move(spec), std::nullopt, std::nullopt,
+                           pike::session::WorkspaceEngine::McpOpenOptions{
+                               .discover_if_unconfigured = true,
+                               .explicit_servers = std::move(*parsed_mcp),
+                               .fail_fast = has_explicit_mcp,
+                           });
     if (!opened.has_value()) {
       SendError(id, kJsonRpcInternalError, opened.error().message);
       return;
     }
-    const auto& snap = (*opened)->Snapshot();
-    const std::string sid = snap.session_id;
-    SessionOpenResultWire res{
-        .sessionId = sid,
-        .models = BuildModelsState(snap),
+
+    auto finish_session_new = [this](std::string_view rpc_id,
+                                     pike::session::SessionCoordinator* coord) {
+      const auto& snap = coord->Snapshot();
+      const std::string sid = snap.session_id;
+      SessionOpenResultWire res{
+          .sessionId = sid,
+          .models = BuildModelsState(snap),
+      };
+      (void)EnsureAttached(sid, coord);
+      SendResult(rpc_id, glz::write_json(res).value_or("{}"));
     };
-    (void)EnsureAttached(sid, *opened);
-    SendResult(id, glz::write_json(res).value_or("{}"));
+
+    if (!has_explicit_mcp) {
+      finish_session_new(id, *opened);
+      return;
+    }
+
+    auto pending = std::make_shared<PendingSessionOpen>();
+    pending->coordinator = *opened;
+    const std::shared_ptr<bool> alive_ref = alive;
+    std::string req_id{id};
+    pike::AsyncOp watch_op = engine.WatchSessionMcpStartup(
+        *opened, [this, alive_ref, pending, req_id = std::move(req_id),
+                  finish_session_new](pike::Status st) {
+          if (!*alive_ref || *pending->done) {
+            return;
+          }
+          *pending->done = true;
+          pike::session::SessionCoordinator* coord = pending->coordinator;
+          pending->coordinator = nullptr;
+          std::erase(pending_session_opens, pending);
+          if (!st.has_value()) {
+            if (coord != nullptr) {
+              (void)engine.CloseSession(coord);
+            }
+            SendError(req_id, kJsonRpcInternalError, st.error().message);
+            return;
+          }
+          finish_session_new(req_id, coord);
+        });
+    if (!*pending->done) {
+      pending->watch_op = std::move(watch_op);
+      pending_session_opens.push_back(std::move(pending));
+    }
   }
 
   void HandleSessionLoad(std::string_view id, std::string_view params_json) {
@@ -979,7 +1186,11 @@ struct AcpServer::Impl {
     if (!cwd.empty()) {
       spec.cwd = cwd;
     }
-    auto opened = ActiveMcpController().OpenSession(std::move(spec));
+    auto opened =
+        engine.OpenSession(std::move(spec), std::nullopt, std::nullopt,
+                           pike::session::WorkspaceEngine::McpOpenOptions{
+                               .discover_if_unconfigured = true,
+                           });
     if (!opened.has_value()) {
       SendError(id, kJsonRpcInvalidParams, opened.error().message);
       return;
@@ -1312,10 +1523,9 @@ struct AcpServer::Impl {
 
 AcpServer::AcpServer(pike::session::WorkspaceEngine& engine,
                      std::vector<pike::ai::ModelInfo> available_models,
-                     OutputCallback output,
-                     SessionMcpController* mcp_controller)
+                     OutputCallback output)
     : impl_(std::make_unique<Impl>(engine, std::move(available_models),
-                                   std::move(output), mcp_controller)) {}
+                                   std::move(output))) {}
 
 AcpServer::~AcpServer() = default;
 
@@ -1469,27 +1679,25 @@ int RunAcpStdio(FrontendRuntime& runtime) {
   bool shutting_down = false;
 
   std::optional<AcpServer> server;
-  server.emplace(
-      runtime.Engine(), runtime.AvailableModels(),
-      [&](std::string_view json_line) {
-        out_buf.append(json_line);
-        out_buf.push_back('\n');
-        if (shutting_down) {
-          return;
-        }
-        FlushNonBlockingStdout(out_buf, loop, out_registered);
-        if (!out_buf.empty() && !out_registered) {
-          if (loop.RegisterFd(STDOUT_FILENO, EPOLLOUT,
-                              [&](std::uint32_t) {
-                                FlushNonBlockingStdout(out_buf, loop,
-                                                       out_registered);
-                              })
-                  .has_value()) {
-            out_registered = true;
-          }
-        }
-      },
-      &runtime.McpController());
+  server.emplace(runtime.Engine(), runtime.AvailableModels(),
+                 [&](std::string_view json_line) {
+                   out_buf.append(json_line);
+                   out_buf.push_back('\n');
+                   if (shutting_down) {
+                     return;
+                   }
+                   FlushNonBlockingStdout(out_buf, loop, out_registered);
+                   if (!out_buf.empty() && !out_registered) {
+                     if (loop.RegisterFd(STDOUT_FILENO, EPOLLOUT,
+                                         [&](std::uint32_t) {
+                                           FlushNonBlockingStdout(
+                                               out_buf, loop, out_registered);
+                                         })
+                             .has_value()) {
+                       out_registered = true;
+                     }
+                   }
+                 });
 
   const pike::OpId done_op = loop.CreateOp();
   bool finished = false;

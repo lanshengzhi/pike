@@ -856,6 +856,16 @@ TEST_CASE(
     auto runtime = FrontendRuntime::Open(std::move(opts));
     REQUIRE(runtime.has_value());
     CHECK((*runtime)->McpStartupPending());
+
+    // Reattaching to an already-open session with async_mcp_startup=false must
+    // return it immediately without blocking on or closing the live session.
+    const std::string sid = (*runtime)->Session().Snapshot().session_id;
+    auto reattached = (*runtime)->OpenSession(
+        pike::session::SessionOpenSpec::Open(sid), /*async_mcp_startup=*/false);
+    REQUIRE(reattached.has_value());
+    CHECK(*reattached == &(*runtime)->Session());
+    CHECK((*runtime)->McpStartupPending());
+
     REQUIRE((*runtime)
                 ->Session()
                 .Submit(pike::session::SessionCommand{

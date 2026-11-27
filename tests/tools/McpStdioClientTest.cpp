@@ -369,8 +369,8 @@ TEST_CASE(
   // not torn down, so a later call can time out again rather than deadlock.
   CHECK(client.Running());
 
-  // The reactor is still healthy after the timeout: a timer and a nested pump
-  // complete normally.
+  // The reactor is still healthy after the timeout: a timer and subsequent
+  // RunUntil pump complete normally.
   const pike::OpId probe = loop.CreateOp();
   (void)loop.ScheduleTimerAfter(10ms, [&loop, probe] { loop.Complete(probe); });
   REQUIRE(loop.RunUntil(probe, pike::EventLoop::Now() + 2s).has_value());
