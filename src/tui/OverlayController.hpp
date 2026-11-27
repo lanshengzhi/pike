@@ -5,8 +5,10 @@
 #include "Keybindings.hpp"
 #include "TerminalInput.hpp"
 #include "Theme.hpp"
+#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/Thinking.hpp"
+#include "pike/frontend/ProviderManager.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionDirectory.hpp"
 
@@ -35,6 +37,7 @@ enum class OverlayKind : std::uint8_t {
   kFork,
   kTrust,
   kMcp,
+  kProvider,
   kHotkeys,
   kComplete,
 };
@@ -229,6 +232,70 @@ struct McpOverlayState {
   bool search_active{false};
 };
 
+enum class ProviderOverlayMode : std::uint8_t {
+  kList = 0,
+  kActions,
+  kApiKeyInput,
+  kAddName,
+  kAddUrl,
+  kAddProtocol,
+  kAddAuthMode,
+  kAddAuthValue,
+  kAddConfirmHttp,
+  kProbing,
+};
+
+struct ProviderOverlayEntry {
+  pike::ai::ProviderStatus status{};
+  bool has_stored_key{false};
+  bool unreachable{false};
+  std::string probe_note{};
+  bool is_add_custom{false};
+};
+
+struct ProviderAddDraft {
+  std::string name{};
+  std::string base_url{};
+  pike::ai::ProviderProtocol protocol{
+      pike::ai::ProviderProtocol::kOpenAiChatCompletions};
+  pike::frontend::ProviderAuthMode auth_mode{
+      pike::frontend::ProviderAuthMode::kStoredKey};
+  std::string api_key{};
+  std::string api_key_env{};
+  bool is_loopback{false};
+  bool needs_http_confirm{false};
+  bool allow_insecure_http{false};
+};
+
+enum class ProviderActionKind : std::uint8_t {
+  kSetApiKey = 0,
+  kTestConnection,
+  kLogoutKey,
+  kRemoveProvider,
+};
+
+struct ProviderOverlayAction {
+  ProviderActionKind kind{ProviderActionKind::kSetApiKey};
+  std::string label{};
+  std::string detail{};
+};
+
+struct ProviderOverlayState {
+  ProviderOverlayMode mode{ProviderOverlayMode::kList};
+  std::vector<ProviderOverlayEntry> entries{};
+  std::string target_provider{};
+  std::vector<ProviderOverlayAction> actions{};
+  std::size_t sub_index{0};
+  std::string input_buffer{};
+  // Stored in memory only during masked entry; never echoed or rendered.
+  std::string secret_buffer{};
+  ProviderAddDraft draft{};
+  std::string status_banner{};
+  bool status_is_error{false};
+  bool status_is_success{false};
+  std::string probing_message{};
+};
+
 enum class SessionSortMode : std::uint8_t {
   kThreaded = 0,
   kRecent,
@@ -290,6 +357,13 @@ class OverlayHost {
   virtual void OnForkSession(const std::string& entry_id) = 0;
   virtual void OnSetProjectTrust(const std::string& action) = 0;
   virtual void OnMcpSubcommand(const std::string& argument) = 0;
+  virtual void OnProviderLogin(const std::string& /*name*/,
+                               const std::string& /*api_key*/) {}
+  virtual void OnProviderLogout(const std::string& /*name*/) {}
+  virtual void OnProviderRemove(const std::string& /*name*/) {}
+  virtual void OnProviderTest(const std::string& /*name*/) {}
+  virtual void OnProviderAdd(const ProviderAddDraft& /*draft*/) {}
+  virtual void OnProviderReload() {}
   virtual void OnSessionSelected(const std::string& value) = 0;
   virtual void OnToggleSessionScope(bool all_dirs) = 0;
   virtual void OnRenameSession(const std::string& path,
@@ -421,6 +495,12 @@ class OverlayController {
   [[nodiscard]] bool McpSearchActive() const noexcept {
     return mcp_.search_active;
   }
+  [[nodiscard]] const ProviderOverlayState& ProviderState() const noexcept {
+    return provider_;
+  }
+  [[nodiscard]] ProviderOverlayMode ProviderMode() const noexcept {
+    return provider_.mode;
+  }
   void SetAutocompleteMaxVisible(int max_visible) noexcept {
     autocomplete_max_visible_ = std::max(1, max_visible);
   }
@@ -458,6 +538,19 @@ class OverlayController {
   void OpenThinkingOverlay(ThinkingOverlayState state);
   void OpenMcpOverlay(std::vector<pike::session::ReadMcpServer> servers);
   void RefreshMcpOverlay(std::vector<pike::session::ReadMcpServer> servers);
+  void OpenProviderOverlay(std::vector<ProviderOverlayEntry> entries,
+                           std::string status_banner = {},
+                           bool status_is_error = false,
+                           bool status_is_success = false);
+  void RefreshProviderOverlay(std::vector<ProviderOverlayEntry> entries,
+                              std::string status_banner = {},
+                              bool status_is_error = false,
+                              bool status_is_success = false,
+                              bool return_to_list = true);
+  void SetProviderProbing(std::string message);
+  void SetProviderError(
+      std::string error_message,
+      std::optional<ProviderOverlayMode> fallback_mode = std::nullopt);
   void OpenTreeOverlay(
       std::vector<TreeNode> nodes, std::string active_leaf_id,
       TreeFilterMode initial_filter_mode = TreeFilterMode::kDefault,
@@ -567,6 +660,17 @@ class OverlayController {
                            const pike::session::ReadModelBase& base,
                            OverlayHost& host);
 
+  // ---- /provider overlay (ProviderOverlay.cpp) ---------------------------
+  void ResetProviderState();
+  [[nodiscard]] std::string BuildProviderTitle() const;
+  [[nodiscard]] std::string BuildProviderFooter(
+      const KeybindingsManager* keybindings) const;
+  void AppendProviderOverlayBody(std::vector<std::string>& lines,
+                                 const Theme& theme, int inner_w, int max_h);
+  void HandleProviderOverlayKey(const InputEvent& event,
+                                const KeybindingsManager& keybindings,
+                                OverlayHost& host);
+
   // Implemented in src/tui/TreeOverlay.cpp.
   void ResetTreeState();
   void PopulateTreeGraph(std::vector<TreeNode> nodes,
@@ -671,6 +775,7 @@ class OverlayController {
   ScopedModelsOverlayState scoped_models_{};
   ThinkingOverlayState thinking_{};
   McpOverlayState mcp_{};
+  ProviderOverlayState provider_{};
   std::vector<SelectorItem> selector_items_{};
   std::size_t selector_index_{0};
   std::string filter_{};

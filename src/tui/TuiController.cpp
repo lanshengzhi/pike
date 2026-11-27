@@ -204,9 +204,26 @@ TuiController::~TuiController() {
   OnLiveStateStop();
   *alive_ = false;
   CancelPendingSessionDeletes();
+  CancelPendingProviderOps();
   CancelFlashTimer();
   StopTerminalProgressKeepalive();
   active_model_refresh_op_.Cancel();
+}
+
+bool TuiController::HasZeroReadyProviders() const noexcept {
+  if (channel_.ProviderName() == "mock" || base_.provider == "mock") {
+    return false;
+  }
+  if (!channel_.AvailableModels().empty() || !channel_.ActiveModel().empty() ||
+      !base_.model.empty()) {
+    return false;
+  }
+  for (const pike::ai::ProviderStatus& st : channel_.ProviderStatuses()) {
+    if (st.ready) {
+      return false;
+    }
+  }
+  return true;
 }
 
 void TuiController::RefreshStartupHeader() {
@@ -222,6 +239,7 @@ void TuiController::RefreshStartupHeader() {
       .output_pad = static_cast<int>(eff.tui.output_pad),
       .startup_diagnostics = &channel_.StartupDiagnostics(),
       .scoped_models = &channel_.ScopedModels(),
+      .no_ready_providers = HasZeroReadyProviders(),
   };
   transcript_.SetStartupHeaderLines(RenderStartupHeaderLines(
       base_, keybindings_, theme_, content_w, header_opts));
@@ -265,6 +283,8 @@ void TuiController::Start() {
       [this](const pike::Error& err, bool disconnected) {
         OnChannelError(err, disconnected);
       });
+  catalog_subscription_ =
+      channel_.SubscribeCatalogUpdated([this]() { OnCatalogUpdated(); });
 
   bool should_prompt_trust = prompt_project_trust_on_startup_;
   if (!should_prompt_trust && !has_cli_trust_override_ &&
@@ -287,6 +307,11 @@ void TuiController::Start() {
   } else if (open_resume_picker_) {
     OpenSessionSelector(/*all_dirs=*/false);
   } else {
+    if (status_message_.empty() && HasZeroReadyProviders()) {
+      status_message_ =
+          "No providers configured — run /provider to connect a preset or "
+          "custom gateway";
+    }
     Render();
   }
 }
@@ -295,6 +320,7 @@ void TuiController::Stop() {
   *alive_ = false;
   OnLiveStateStop();
   CancelPendingSessionDeletes();
+  CancelPendingProviderOps();
   CancelFlashTimer();
   StopTerminalProgressKeepalive();
   pending_model_refresh_after_reload_ = false;
@@ -303,6 +329,7 @@ void TuiController::Stop() {
   active_model_refresh_op_.Cancel();
   active_model_refresh_op_ = {};
   host_.SetKeepAwake(false);
+  catalog_subscription_ = {};
   error_subscription_ = {};
   subscription_ = {};
   renderer_.CloseSearch();

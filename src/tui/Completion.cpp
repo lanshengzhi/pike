@@ -32,6 +32,7 @@ constexpr SlashCommandSpec kSlashCommands[] = {
     {"/model", "switch the active model", false},
     {"/name", "set or show the session display name", true},
     {"/new", "start a new session", false},
+    {"/provider", "manage LLM providers and credentials", false},
     {"/quit", "leave the TUI", true},
     {"/reject", "reject pending tool call", true},
     {"/reload", "reload settings, context files, skills, prompts, and MCP",

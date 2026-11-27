@@ -425,12 +425,25 @@ std::vector<std::string> RenderStartupHeaderLines(
   }
 
   out.emplace_back();
-  AppendWrappedLine(
-      out,
-      theme.Fg(ThemeToken::kDim,
-               "Pike can explain its own features and docs — type a prompt to "
-               "begin."),
-      layout);
+  if (options.no_ready_providers) {
+    AppendWrappedLine(out,
+                      theme.Bold(theme.Fg(ThemeToken::kWarning,
+                                          "No LLM providers configured yet.")),
+                      layout);
+    AppendWrappedLine(
+        out,
+        theme.Fg(ThemeToken::kText,
+                 "Run /provider to connect a preset or custom gateway (or "
+                 "'pike provider add' in your shell)."),
+        layout);
+  } else {
+    AppendWrappedLine(
+        out,
+        theme.Fg(ThemeToken::kDim,
+                 "Pike can explain its own features and docs — type a prompt "
+                 "to begin."),
+        layout);
+  }
   out.emplace_back();
 
   if (show_details) {

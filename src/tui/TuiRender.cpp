@@ -389,6 +389,8 @@ std::string BuildFooterLeftStats(const pike::session::ReadModelBase& base,
       ctx_display =
           "?/" + FormatFooterTokens(usage.context_window) + auto_suffix;
     }
+  } else if (usage.context_tokens.has_value()) {
+    ctx_display = FormatFooterTokens(*usage.context_tokens) + " ctx";
   }
 
   std::string styled_left;
@@ -426,7 +428,16 @@ std::string BuildFooterRightModelText(
   } else if (channel.ProviderName() == "mock") {
     model_name = "mock";
   } else {
-    model_name = "no-model";
+    bool any_ready = false;
+    for (const pike::ai::ProviderStatus& st : channel.ProviderStatuses()) {
+      if (st.ready) {
+        any_ready = true;
+        break;
+      }
+    }
+    model_name = (!any_ready && channel.AvailableModels().empty())
+                     ? "no provider (/provider)"
+                     : "no-model";
   }
 
   const bool show_thinking =
