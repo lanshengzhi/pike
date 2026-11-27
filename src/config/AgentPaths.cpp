@@ -339,12 +339,20 @@ std::string McpCredentialsPath(std::string_view data_dir) {
   return ResolvePath("mcp-credentials.json", data_dir);
 }
 
+std::string ProviderCredentialsPath(std::string_view data_dir) {
+  return ResolvePath("provider-credentials.json", data_dir);
+}
+
 std::string ArtifactsDir(std::string_view state_dir) {
   return ResolvePath("artifacts", state_dir);
 }
 
 std::string SnapshotsDir(std::string_view state_dir) {
   return ResolvePath("snapshots", state_dir);
+}
+
+std::string ModelCatalogCachePath(std::string_view state_dir) {
+  return ResolvePath("model-catalog-cache.json", state_dir);
 }
 
 std::string DaemonSocketPath(std::string_view runtime_dir) {
