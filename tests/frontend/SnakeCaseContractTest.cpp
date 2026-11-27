@@ -2,12 +2,14 @@
 
 #include <glaze/glaze.hpp>
 
+#include "pike/ai/ModelCatalog.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/frontend/ReadModelWireCodec.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
 #include "pike/support/EventLoop.hpp"
+#include "pike/support/HttpClient.hpp"
 #include "pike/tools/ToolPipeline.hpp"
 
 #include <cctype>
@@ -253,6 +255,74 @@ TEST_CASE("Contract: Pike-owned JSON wire schemas strictly use snake_case") {
     std::ostringstream oss;
     oss << ifs.rdbuf();
     AssertJsonSnakeCase("provider-credentials.json", oss.str());
+
+    fs::remove_all(tmp_dir, ec);
+  }
+
+  SUBCASE("ModelCatalog persisted model-catalog-cache.json") {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path tmp_dir =
+        fs::temp_directory_path(ec) /
+        ("pike-snake-case-catalog-cache-" + std::to_string(::getpid()));
+    REQUIRE(!ec);
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+    REQUIRE(!ec);
+
+    const fs::path cache_path = tmp_dir / "model-catalog-cache.json";
+    {
+      std::ofstream seed(cache_path, std::ios::binary | std::ios::trunc);
+      REQUIRE(seed.good());
+      seed << R"({
+        "version": 1,
+        "providers": {
+          "local_gateway": {
+            "endpoint_url": "http://127.0.0.1:4000/v1/models",
+            "fetched_at_unix_sec": 1700000000,
+            "etag": "\"v1\"",
+            "models": [
+              {
+                "id": "gw-pro",
+                "name": "Gateway Pro",
+                "kind": "chat",
+                "input_modalities": ["text", "image"],
+                "has_explicit_modalities": true,
+                "reasoning_levels": ["low", "high", "xhigh"],
+                "has_explicit_reasoning": true,
+                "context_window": 200000,
+                "max_output_tokens": 16384,
+                "pricing": {
+                  "input_per_million": 3.0,
+                  "output_per_million": 15.0,
+                  "cache_read_per_million": 0.3,
+                  "cache_write_per_million": 3.75,
+                  "cache_write_1h_per_million": 6.0
+                },
+                "prompt_cache": {
+                  "short_ttl_seconds": 300,
+                  "long_ttl_seconds": 3600
+                }
+              }
+            ]
+          }
+        }
+      })";
+    }
+
+    pike::EventLoop loop;
+    pike::HttpClient http = pike::HttpClient::CreateUntraced(loop);
+    pike::ai::ModelCatalog::Config cfg{};
+    cfg.cache_path = cache_path.string();
+    pike::ai::ModelCatalog catalog(http, std::move(cfg));
+    REQUIRE(catalog.LoadCache().loaded);
+    REQUIRE(catalog.SaveCache().has_value());
+
+    std::ifstream ifs(cache_path);
+    REQUIRE(ifs.good());
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    AssertJsonSnakeCase("model-catalog-cache.json", oss.str());
 
     fs::remove_all(tmp_dir, ec);
   }
