@@ -38,6 +38,7 @@ struct ProviderEndpointWire {
   std::optional<std::string> base_url{};
   std::optional<std::string> api_key_env{};
   std::optional<std::map<std::string, std::string>> extra_headers{};
+  std::optional<std::vector<DeclaredModelConfig>> models{};
 };
 
 struct SandboxPolicyWire {
@@ -185,9 +186,23 @@ struct StringMapValue<std::map<std::string, V>> {
 };
 
 template <typename T>
+struct VectorValue {
+  static constexpr bool kIsVector = false;
+  using Type = void;
+};
+template <typename E>
+struct VectorValue<std::vector<E>> {
+  static constexpr bool kIsVector = true;
+  using Type = E;
+};
+
+template <typename T>
 inline constexpr bool kIsNestedWireStruct =
     std::is_aggregate_v<T> && std::is_class_v<T> &&
     !std::is_same_v<T, std::string>;
+
+static_assert(kIsNestedWireStruct<DeclaredModelPricingConfig>);
+static_assert(kIsNestedWireStruct<DeclaredModelConfig>);
 
 template <typename WireT>
 void ValidateConfigTreeKeys(const glz::generic::object_t& obj,
@@ -241,6 +256,26 @@ void ValidateConfigTreeKeys(const glz::generic::object_t& obj,
                                                scope_label, diagnostics,
                                                full_key + "." + map_key);
              }
+           }
+         }
+       } else if constexpr (VectorValue<Inner>::kIsVector &&
+                            kIsNestedWireStruct<
+                                typename VectorValue<Inner>::Type>) {
+         constexpr std::string_view kKey = kWireKeys[Is];
+         const auto it = obj.find(kKey);
+         if (it == obj.end() || !it->second.is_array()) {
+           return;
+         }
+         const std::string full_key =
+             prefix.empty() ? std::string{kKey}
+                            : (std::string{prefix} + "." + std::string{kKey});
+         using VecElem = typename VectorValue<Inner>::Type;
+         const auto& arr = it->second.get_array();
+         for (std::size_t idx = 0; idx < arr.size(); ++idx) {
+           if (arr[idx].is_object()) {
+             ValidateConfigTreeKeys<VecElem>(
+                 arr[idx].get_object(), path, scope_label, diagnostics,
+                 full_key + "[" + std::to_string(idx) + "]");
            }
          }
        }
@@ -351,6 +386,42 @@ void ProjectProvidersWire(const config_wire::ConfigWire& w, Settings& s) {
     }
     if (pw.extra_headers.has_value()) {
       cfg.extra_headers = *pw.extra_headers;
+    }
+    if (pw.models.has_value()) {
+      cfg.models.reserve(pw.models->size());
+      for (DeclaredModelConfig model : *pw.models) {
+        if (model.context_window < 0) {
+          model.context_window = 0;
+        }
+        if (model.max_output_tokens < 0) {
+          model.max_output_tokens = 0;
+        }
+        if (model.pricing.has_value()) {
+          auto& p = *model.pricing;
+          if (!std::isfinite(p.input_per_million) ||
+              p.input_per_million < 0.0) {
+            p.input_per_million = 0.0;
+          }
+          if (!std::isfinite(p.output_per_million) ||
+              p.output_per_million < 0.0) {
+            p.output_per_million = 0.0;
+          }
+          if (!std::isfinite(p.cache_read_per_million) ||
+              p.cache_read_per_million < 0.0) {
+            p.cache_read_per_million = 0.0;
+          }
+          if (!std::isfinite(p.cache_write_per_million) ||
+              p.cache_write_per_million < 0.0) {
+            p.cache_write_per_million = 0.0;
+          }
+          if (p.cache_write_1h_per_million.has_value() &&
+              (!std::isfinite(*p.cache_write_1h_per_million) ||
+               *p.cache_write_1h_per_million < 0.0)) {
+            p.cache_write_1h_per_million = std::nullopt;
+          }
+        }
+        cfg.models.push_back(std::move(model));
+      }
     }
     s.providers[name] = std::move(cfg);
   }
@@ -661,9 +732,40 @@ glz::generic::object_t& EnsureSubObject(glz::generic::object_t& root,
   return root[std::string{key}].get_object();
 }
 
+glz::generic SerializeProviderEndpointToJson(
+    const ProviderEndpointConfig& cfg) {
+  config_wire::ProviderEndpointWire wire{};
+  if (!cfg.protocol.empty()) {
+    wire.protocol = cfg.protocol;
+  }
+  if (!cfg.base_url.empty()) {
+    wire.base_url = cfg.base_url;
+  }
+  if (!cfg.api_key_env.empty()) {
+    wire.api_key_env = cfg.api_key_env;
+  }
+  if (!cfg.extra_headers.empty()) {
+    wire.extra_headers = cfg.extra_headers;
+  }
+  if (!cfg.models.empty()) {
+    wire.models = cfg.models;
+  }
+  std::string encoded;
+  if (glz::write<glz::opts{.skip_null_members = true}>(wire, encoded)) {
+    return glz::generic::object_t{};
+  }
+  glz::generic parsed{};
+  if (glz::read_json(parsed, encoded) || !parsed.is_object()) {
+    return glz::generic::object_t{};
+  }
+  return parsed;
+}
+
 void ApplyCorePatchToJsonObject(glz::generic::object_t& root,
                                 const UserSettingsPatch& patch) {
-  if (patch.default_model.has_value()) {
+  if (patch.clear_default_model) {
+    root.erase("default_model");
+  } else if (patch.default_model.has_value()) {
     root["default_model"] = *patch.default_model;
   }
   if (patch.default_thinking.has_value()) {
@@ -705,6 +807,33 @@ void ApplyCorePatchToJsonObject(glz::generic::object_t& root,
       arr.emplace_back(m);
     }
     root["enabled_models"] = arr;
+  }
+  if (!patch.providers.empty()) {
+    const auto it = root.find("providers");
+    const bool had_providers = (it != root.end() && it->second.is_object());
+    bool has_upsert = false;
+    for (const auto& [name, maybe_cfg] : patch.providers) {
+      if (!name.empty() && maybe_cfg.has_value()) {
+        has_upsert = true;
+        break;
+      }
+    }
+    if (had_providers || has_upsert) {
+      auto& providers = EnsureSubObject(root, "providers");
+      for (const auto& [name, maybe_cfg] : patch.providers) {
+        if (name.empty()) {
+          continue;
+        }
+        if (maybe_cfg.has_value()) {
+          providers[name] = SerializeProviderEndpointToJson(*maybe_cfg);
+        } else {
+          providers.erase(name);
+        }
+      }
+      if (providers.empty()) {
+        root.erase("providers");
+      }
+    }
   }
 }
 

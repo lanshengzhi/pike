@@ -34,11 +34,39 @@ enum class QueueDeliveryMode : std::uint8_t {
 [[nodiscard]] std::optional<QueueDeliveryMode> ParseQueueDeliveryMode(
     std::string_view value) noexcept;
 
+// Declarative per-million-token USD pricing for an operator-declared model
+// entry in `config.json` (ADR-0008). Distinct from omitted pricing
+// (`std::nullopt` = unknown); explicit zero rates denote a free model.
+struct DeclaredModelPricingConfig {
+  double input_per_million{0.0};
+  double output_per_million{0.0};
+  double cache_read_per_million{0.0};
+  double cache_write_per_million{0.0};
+  std::optional<double> cache_write_1h_per_million{};
+
+  bool operator==(const DeclaredModelPricingConfig&) const = default;
+};
+
+// Single snake_case Wire Struct for `providers.<name>.models[]` entries in
+// `config.json` (ADR-0008).
+struct DeclaredModelConfig {
+  std::string id{};
+  std::string name{};
+  std::int64_t context_window{0};
+  std::int64_t max_output_tokens{0};
+  std::vector<std::string> input_modalities{};
+  std::vector<std::string> reasoning_levels{};
+  std::optional<DeclaredModelPricingConfig> pricing{};
+
+  bool operator==(const DeclaredModelConfig&) const = default;
+};
+
 struct ProviderEndpointConfig {
   std::string protocol{"anthropic_messages"};
   std::string base_url{};
   std::string api_key_env{};
   std::map<std::string, std::string> extra_headers{};
+  std::vector<DeclaredModelConfig> models{};
 
   bool operator==(const ProviderEndpointConfig&) const = default;
 };
@@ -224,6 +252,10 @@ struct UserSettingsPatch {
   std::optional<std::string> markdown_mermaid{};
   std::optional<std::vector<std::string>> enabled_models{};
   bool clear_enabled_models{false};
+  bool clear_default_model{false};
+  // Maps provider name -> route definition to upsert under `providers.<name>`,
+  // or std::nullopt to erase that provider entry from `providers`.
+  std::map<std::string, std::optional<ProviderEndpointConfig>> providers{};
 };
 
 [[nodiscard]] pike::Status UpdateUserSettings(std::string_view config_dir,
