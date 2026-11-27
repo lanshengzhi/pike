@@ -256,8 +256,7 @@ void ApplyPricingFallback(TokenUsage& usage,
                          std::max<std::int64_t>(0, usage.cache_read) +
                          std::max<std::int64_t>(0, usage.cache_write);
   }
-  if (!pricing.has_value() ||
-      (usage.cost.has_value() && usage.cost->total > 0.0)) {
+  if (!pricing.has_value() || usage.cost.has_value()) {
     return;
   }
   constexpr double kPerMillion = 1'000'000.0;

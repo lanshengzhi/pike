@@ -482,3 +482,563 @@ TEST_CASE(
   REQUIRE(fb.has_value());
   CHECK(fb->context_window == 32768);
 }
+
+TEST_CASE(
+    "IsLoopbackUrl strictly parses host and delimiter boundaries without "
+    "accepting spoofed hosts") {
+  CHECK(pike::ai::IsLoopbackUrl("http://localhost"));
+  CHECK(pike::ai::IsLoopbackUrl("http://localhost:8080/v1"));
+  CHECK(pike::ai::IsLoopbackUrl("https://LOCALHOST:8443/v1"));
+  CHECK(pike::ai::IsLoopbackUrl("http://localhost?foo=bar"));
+  CHECK(pike::ai::IsLoopbackUrl("http://127.0.0.1"));
+  CHECK(pike::ai::IsLoopbackUrl("http://127.0.0.1:11434/v1"));
+  CHECK(pike::ai::IsLoopbackUrl("https://127.0.0.1:8443"));
+  CHECK(pike::ai::IsLoopbackUrl("http://[::1]"));
+  CHECK(pike::ai::IsLoopbackUrl("http://[::1]:8080/v1"));
+  CHECK(pike::ai::IsLoopbackUrl("https://[::1]:8443/v1"));
+
+  CHECK_FALSE(pike::ai::IsLoopbackUrl(""));
+  CHECK_FALSE(pike::ai::IsLoopbackUrl("http://localhost.evil.com/v1"));
+  CHECK_FALSE(pike::ai::IsLoopbackUrl("https://localhost.evil.com:8080/v1"));
+  CHECK_FALSE(pike::ai::IsLoopbackUrl("http://127.0.0.1.evil.com/v1"));
+  CHECK_FALSE(pike::ai::IsLoopbackUrl("http://127.0.0.10:8080/v1"));
+  CHECK_FALSE(pike::ai::IsLoopbackUrl("http://localhost@evil.com/v1"));
+  CHECK_FALSE(pike::ai::IsLoopbackUrl("http://[::1].evil.com/v1"));
+  CHECK_FALSE(pike::ai::IsLoopbackUrl("http://[::1]evil/v1"));
+  CHECK_FALSE(pike::ai::IsLoopbackUrl("http://192.168.1.5:8080/v1"));
+  CHECK_FALSE(pike::ai::IsLoopbackUrl("https://api.openai.com/v1"));
+  CHECK_FALSE(pike::ai::IsLoopbackUrl("ftp://localhost:8080/v1"));
+}
+
+TEST_CASE(
+    "ModelRouter enforces uniform credential precedence, extra_headers auth, "
+    "and unauthenticated loopback across all four wire protocols") {
+  ScopedEnv clear_ant{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv clear_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv clear_gem{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv clear_goog{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv clear_or{"OPENROUTER_API_KEY", std::nullopt};
+  ScopedEnv clear_custom{"PIKE_TEST_PREC_KEY", std::nullopt};
+
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+
+  std::string last_req;
+  pike::testing::LoopbackHttpServer server{loop,
+                                           [&](std::
+                                                   string_view req) -> pike::testing::
+                                                                        HttpResponseScript {
+                                                                          last_req =
+                                                                              std::string{
+                                                                                  req};
+                                                                          const auto nl =
+                                                                              req.find(
+                                                                                  "\r\n");
+                                                                          const std::string first_line{
+                                                                              req.substr(
+                                                                                  0,
+                                                                                  nl)};
+                                                                          if (first_line
+                                                                                  .starts_with(
+                                                                                      "GET ")) {
+                                                                            if (first_line
+                                                                                    .find(
+                                                                                        "/v1beta/models") !=
+                                                                                std::string::
+                                                                                    npos) {
+                                                                              return pike::testing::HttpResponseScript{
+                                                                                  .status =
+                                                                                      200,
+                                                                                  .headers =
+                                                                                      {{"Content-Type",
+                                                                                        "application/json"}},
+                                                                                  .chunks =
+                                                                                      {R"({"models":[{"name":"models/gem-local","supportedGenerationMethods":["generateContent"]}]})"},
+                                                                              };
+                                                                            }
+                                                                            return pike::testing::HttpResponseScript{
+                                                                                .status =
+                                                                                    200,
+                                                                                .headers =
+                                                                                    {{"Content-Type",
+                                                                                      "application/json"}},
+                                                                                .chunks =
+                                                                                    {R"({"data":[{"id":"discovered-local"}]})"},
+                                                                            };
+                                                                          }
+                                                                          if (first_line
+                                                                                  .find(
+                                                                                      "/v1/messages") !=
+                                                                              std::string::
+                                                                                  npos) {
+                                                                            return pike::testing::HttpResponseScript{
+                                                                                .status =
+                                                                                    200,
+                                                                                .headers =
+                                                                                    {{"Content-Type",
+                                                                                      "text/event-stream"}},
+                                                                                .chunks =
+                                                                                    {"event: content_block_delta\n"
+                                                                                     "data: {\"type\":\"content_block_delta\",\"index\":0,"
+                                                                                     "\"delta\":{\"type\":\"text_delta\",\"text\":\"ant-ok\"}}"
+                                                                                     "\n\n"
+                                                                                     "event: message_stop\ndata: {\"type\":\"message_stop\"}"
+                                                                                     "\n\n"},
+                                                                            };
+                                                                          }
+                                                                          if (first_line
+                                                                                  .find(
+                                                                                      "/v1/responses") !=
+                                                                              std::string::
+                                                                                  npos) {
+                                                                            return pike::testing::HttpResponseScript{
+                                                                                .status =
+                                                                                    200,
+                                                                                .headers =
+                                                                                    {{"Content-Type",
+                                                                                      "text/event-stream"}},
+                                                                                .chunks =
+                                                                                    {"data: {\"type\":\"response.output_text.delta\","
+                                                                                     "\"delta\":\"oai-ok\"}\n\n"
+                                                                                     "data: {\"type\":\"response.completed\",\"response\":{}}"
+                                                                                     "\n\n"},
+                                                                            };
+                                                                          }
+                                                                          if (first_line
+                                                                                  .find(
+                                                                                      ":streamGenerateContent") !=
+                                                                              std::string::
+                                                                                  npos) {
+                                                                            return pike::testing::HttpResponseScript{
+                                                                                .status =
+                                                                                    200,
+                                                                                .headers =
+                                                                                    {{"Content-Type",
+                                                                                      "text/event-stream"}},
+                                                                                .chunks =
+                                                                                    {"data: {\"candidates\":[{\"content\":{\"role\":\"model\","
+                                                                                     "\"parts\":[{\"text\":\"gem-ok\"}]},\"finishReason\":"
+                                                                                     "\"STOP\"}]}\n\n"},
+                                                                            };
+                                                                          }
+                                                                          return pike::testing::HttpResponseScript{
+                                                                              .status =
+                                                                                  200,
+                                                                              .headers =
+                                                                                  {{"Content-Type",
+                                                                                    "text/event-stream"}},
+                                                                              .chunks =
+                                                                                  {"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                                                                                   "\"compat-ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                                                                                   "data: [DONE]\n\n"},
+                                                                          };
+                                                                        }};
+  REQUIRE(server.ok());
+
+  auto stream_once = [&](ModelRouter& router, std::string model,
+                         std::string& out_text) {
+    out_text.clear();
+    InferenceRequest req;
+    req.model = std::move(model);
+    req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "hi"}};
+    pike::Status st = pike::Ok();
+    auto op = pike::StartTask(
+        loop,
+        router.Stream(req,
+                      [&out_text](const StreamEvent& ev) {
+                        if (const auto* td = std::get_if<TextDelta>(&ev)) {
+                          out_text += td->text;
+                        }
+                      }),
+        [&st](pike::Status res) { st = std::move(res); });
+    REQUIRE(
+        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
+            .has_value());
+    return st;
+  };
+
+  SUBCASE("unauthenticated loopback succeeds across all four wire protocols") {
+    ModelRouter::Config cfg;
+    cfg.providers["local_ant"] = ProviderRouteConfig{
+        .protocol = ProviderProtocol::kAnthropicMessages,
+        .base_url = server.BaseUrl(),
+    };
+    cfg.providers["local_oai"] = ProviderRouteConfig{
+        .protocol = ProviderProtocol::kOpenAiResponses,
+        .base_url = server.BaseUrl(),
+    };
+    cfg.providers["local_gem"] = ProviderRouteConfig{
+        .protocol = ProviderProtocol::kGeminiGenerateContent,
+        .base_url = server.BaseUrl(),
+    };
+    cfg.providers["local_compat"] = ProviderRouteConfig{
+        .protocol = ProviderProtocol::kOpenAiChatCompletions,
+        .base_url = server.BaseUrl() + "/v1",
+    };
+    ModelRouter router{*http, std::move(cfg)};
+
+    std::string out;
+    REQUIRE(stream_once(router, "local_ant/m1", out).has_value());
+    CHECK(out == "ant-ok");
+    CHECK(last_req.find("x-api-key:") == std::string::npos);
+
+    REQUIRE(stream_once(router, "local_oai/m2", out).has_value());
+    CHECK(out == "oai-ok");
+    CHECK(last_req.find("authorization:") == std::string::npos);
+
+    REQUIRE(stream_once(router, "local_gem/m3", out).has_value());
+    CHECK(out == "gem-ok");
+    CHECK(last_req.find("x-goog-api-key:") == std::string::npos);
+
+    REQUIRE(stream_once(router, "local_compat/m4", out).has_value());
+    CHECK(out == "compat-ok");
+    CHECK(last_req.find("authorization:") == std::string::npos);
+
+    // /models catalog refresh also queries all 4 unauthenticated loopback
+    // protocols without sending empty auth headers.
+    std::optional<pike::Result<std::vector<pike::ai::ModelInfo>>> refreshed;
+    auto refresh_op = router.StartRefreshCatalog(
+        [&](pike::Result<std::vector<pike::ai::ModelInfo>> res) {
+          refreshed = std::move(res);
+        });
+    REQUIRE(refresh_op.op != 0);
+    REQUIRE(loop.RunUntil(refresh_op.op,
+                          pike::EventLoop::Now() + std::chrono::seconds{5})
+                .has_value());
+    REQUIRE(refreshed.has_value());
+    REQUIRE(refreshed->has_value());
+    CHECK(router.ResolveModel("local_ant/discovered-local").has_value());
+    CHECK(router.ResolveModel("local_oai/discovered-local").has_value());
+    CHECK(router.ResolveModel("local_gem/gem-local").has_value());
+    CHECK(router.ResolveModel("local_compat/discovered-local").has_value());
+  }
+
+  SUBCASE(
+      "non-loopback routes without credentials fail closed across all four "
+      "protocols, including spoofed localhost.evil.com") {
+    ModelRouter::Config cfg;
+    cfg.providers["rem_ant"] = ProviderRouteConfig{
+        .protocol = ProviderProtocol::kAnthropicMessages,
+        .base_url = "http://localhost.evil.com",
+    };
+    cfg.providers["rem_oai"] = ProviderRouteConfig{
+        .protocol = ProviderProtocol::kOpenAiResponses,
+        .base_url = "https://gateway.example.com",
+    };
+    cfg.providers["rem_gem"] = ProviderRouteConfig{
+        .protocol = ProviderProtocol::kGeminiGenerateContent,
+        .base_url = "https://gateway.example.com",
+    };
+    cfg.providers["rem_compat"] = ProviderRouteConfig{
+        .protocol = ProviderProtocol::kOpenAiChatCompletions,
+        .base_url = "http://127.0.0.1.evil.com/v1",
+        .extra_headers = {{"Authorization", "   "}},  // empty value rejected
+    };
+    ModelRouter router{*http, std::move(cfg)};
+
+    std::string out;
+    for (const char* model :
+         {"rem_ant/m1", "rem_oai/m2", "rem_gem/m3", "rem_compat/m4"}) {
+      pike::Status st = stream_once(router, model, out);
+      REQUIRE(!st.has_value());
+      CHECK(st.error().code == pike::ErrorCode::kAuthError);
+    }
+  }
+
+  SUBCASE(
+      "explicit env var beats stored_api_key, stored_api_key beats "
+      "extra_headers and loopback, and extra_headers satisfies non-loopback "
+      "auth across all four protocols") {
+    struct ProtoSpec {
+      const char* name;
+      ProviderProtocol protocol;
+      const char* expected_header_prefix;
+    };
+    const ProtoSpec protos[] = {
+        {"p_ant", ProviderProtocol::kAnthropicMessages, "x-api-key: "},
+        {"p_oai", ProviderProtocol::kOpenAiResponses, "authorization: Bearer "},
+        {"p_gem", ProviderProtocol::kGeminiGenerateContent, "x-goog-api-key: "},
+        {"p_compat", ProviderProtocol::kOpenAiChatCompletions,
+         "authorization: Bearer "},
+    };
+
+    for (const ProtoSpec& ps : protos) {
+      // 1. Env var beats stored_api_key.
+      {
+        ScopedEnv set_env{"PIKE_TEST_PREC_KEY", std::string{"env-wins-key"}};
+        ModelRouter::Config cfg;
+        cfg.providers[ps.name] = ProviderRouteConfig{
+            .protocol = ps.protocol,
+            .base_url = server.BaseUrl(),
+            .api_key_env = "PIKE_TEST_PREC_KEY",
+            .stored_api_key = "stored-fallback-key",
+        };
+        const auto resolved =
+            pike::ai::ResolveProviderAuth(ps.name, cfg.providers[ps.name]);
+        CHECK(resolved.source == pike::ai::ProviderAuthSource::kEnv);
+        CHECK(resolved.api_key == "env-wins-key");
+
+        ModelRouter router{*http, std::move(cfg)};
+        std::string out;
+        REQUIRE(
+            stream_once(router, std::string{ps.name} + "/m", out).has_value());
+        CHECK(last_req.find(std::string{ps.expected_header_prefix} +
+                            "env-wins-key") != std::string::npos);
+      }
+
+      // 2. When env var is unset, stored_api_key is used over extra_headers &
+      // loopback.
+      {
+        ModelRouter::Config cfg;
+        cfg.providers[ps.name] = ProviderRouteConfig{
+            .protocol = ps.protocol,
+            .base_url = server.BaseUrl(),
+            .api_key_env = "PIKE_TEST_PREC_KEY",
+            .stored_api_key = "stored-fallback-key",
+            .extra_headers = {{"X-Api-Key", "header-lower-priority"}},
+        };
+        const auto resolved =
+            pike::ai::ResolveProviderAuth(ps.name, cfg.providers[ps.name]);
+        CHECK(resolved.source == pike::ai::ProviderAuthSource::kStored);
+        CHECK(resolved.api_key == "stored-fallback-key");
+
+        ModelRouter router{*http, std::move(cfg)};
+        std::string out;
+        REQUIRE(
+            stream_once(router, std::string{ps.name} + "/m", out).has_value());
+        CHECK(last_req.find(std::string{ps.expected_header_prefix} +
+                            "stored-fallback-key") != std::string::npos);
+      }
+
+      // 3. Explicit auth header in extra_headers satisfies non-loopback auth
+      // and streams without an empty default auth header.
+      {
+        const ProviderRouteConfig remote_with_hdr{
+            .protocol = ps.protocol,
+            .base_url = "https://gateway.example.com",
+            .extra_headers = {{"X-API-Key", "hdr-only-key"}},
+        };
+        const auto resolved =
+            pike::ai::ResolveProviderAuth(ps.name, remote_with_hdr);
+        CHECK(resolved.source == pike::ai::ProviderAuthSource::kHeader);
+        CHECK(resolved.IsReady());
+        CHECK(!resolved.required);
+        CHECK(resolved.api_key.empty());
+      }
+    }
+
+    // Verify all four recognized auth header names case-insensitively.
+    for (const char* hdr_name :
+         {"Authorization", "x-api-key", "X-Goog-Api-Key", "API-Key"}) {
+      const ProviderRouteConfig route{
+          .protocol = ProviderProtocol::kAnthropicMessages,
+          .base_url = "https://gateway.example.com",
+          .extra_headers = {{hdr_name, "token-123"}},
+      };
+      const auto resolved = pike::ai::ResolveProviderAuth("custom_hdr", route);
+      CHECK(resolved.source == pike::ai::ProviderAuthSource::kHeader);
+      CHECK(resolved.IsReady());
+    }
+
+    // Verify extra_headers auth works end-to-end over wire even when
+    // api_key_env is set (and unset in env) with no empty default header.
+    ModelRouter::Config cfg;
+    cfg.providers["hdr_ant"] = ProviderRouteConfig{
+        .protocol = ProviderProtocol::kAnthropicMessages,
+        .base_url = server.BaseUrl(),
+        .api_key_env = "PIKE_TEST_PREC_KEY",
+        .extra_headers = {{"Authorization", "Bearer gw-hdr-token"}},
+    };
+    ModelRouter router{*http, std::move(cfg)};
+    std::string out;
+    REQUIRE(stream_once(router, "hdr_ant/m1", out).has_value());
+    CHECK(out == "ant-ok");
+    CHECK(last_req.find("x-api-key:") == std::string::npos);
+    CHECK(last_req.find("Authorization: Bearer gw-hdr-token") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "ModelRouter remote /models discovery parses modalities.input, explicit "
+    "reasoning_levels with full xhigh/max fidelity, and unknown vs free "
+    "pricing") {
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+
+  std::string last_chat_req;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
+        const auto nl = req.find("\r\n");
+        const std::string first_line{req.substr(0, nl)};
+        if (first_line.starts_with("GET /gw/v1/models")) {
+          return pike::testing::HttpResponseScript{
+              .status = 200,
+              .headers = {{"Content-Type", "application/json"}},
+              .chunks = {R"({
+                "data": [
+                  {
+                    "id": "vision-xhigh",
+                    "name": "Vision XHigh",
+                    "context_window": 262144,
+                    "max_output_tokens": 32768,
+                    "modalities": {"input": ["text", "image"], "output": ["text"]},
+                    "reasoning": true,
+                    "reasoning_levels": ["max", "minimal", "high", "xhigh", "low", "medium", "high"],
+                    "pricing": {
+                      "input_per_million": 2.5,
+                      "output_per_million": 10.0,
+                      "cache_read_per_million": 0.25,
+                      "cache_write_per_million": 3.0,
+                      "cache_write_1h_per_million": 6.0
+                    }
+                  },
+                  {
+                    "id": "supported-xhigh-free",
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                    "thinking": true,
+                    "supported_reasoning_levels": ["off", "low", "medium", "high", "xhigh"],
+                    "pricing": {
+                      "input_per_million": 0,
+                      "output_per_million": 0
+                    }
+                  },
+                  {
+                    "id": "openrouter-free",
+                    "reasoning": true,
+                    "reasoning_levels": [],
+                    "pricing": {
+                      "prompt": "0",
+                      "completion": "0"
+                    }
+                  },
+                  {
+                    "id": "unknown-price-absent"
+                  },
+                  {
+                    "id": "unknown-price-empty",
+                    "pricing": {}
+                  },
+                  {
+                    "id": "unknown-price-negative",
+                    "pricing": {
+                      "input_per_million": -1,
+                      "output_per_million": -1
+                    }
+                  }
+                ]
+              })"},
+          };
+        }
+        last_chat_req = std::string{req};
+        return pike::testing::HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                 "\"done\"},\"finish_reason\":\"stop\"}]}\n\n"
+                 "data: [DONE]\n\n"},
+        };
+      }};
+  REQUIRE(server.ok());
+
+  ScopedEnv clear_ant{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv clear_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv clear_gem{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv clear_goog{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv clear_or{"OPENROUTER_API_KEY", std::nullopt};
+
+  ModelRouter::Config cfg;
+  cfg.providers["gw"] = ProviderRouteConfig{
+      .protocol = ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/gw/v1",
+  };
+  ModelRouter router{*http, std::move(cfg)};
+
+  std::optional<pike::Result<std::vector<pike::ai::ModelInfo>>> refreshed;
+  auto refresh_op = router.StartRefreshCatalog(
+      [&](pike::Result<std::vector<pike::ai::ModelInfo>> res) {
+        refreshed = std::move(res);
+      });
+  REQUIRE(refresh_op.op != 0);
+  REQUIRE(loop.RunUntil(refresh_op.op,
+                        pike::EventLoop::Now() + std::chrono::seconds{5})
+              .has_value());
+  REQUIRE(refreshed.has_value());
+  REQUIRE(refreshed->has_value());
+
+  // 1. modalities.input + full reasoning_levels + paid pricing w/ 1h cache
+  const auto vision = router.ResolveModel("gw/vision-xhigh");
+  REQUIRE(vision.has_value());
+  CHECK(vision->SupportsImageInput());
+  CHECK(vision->SupportsModality(pike::ai::InputModality::kText));
+  const std::vector<ThinkingLevel> expected_all = {
+      ThinkingLevel::kMinimal, ThinkingLevel::kLow,   ThinkingLevel::kMedium,
+      ThinkingLevel::kHigh,    ThinkingLevel::kXHigh, ThinkingLevel::kMax,
+  };
+  CHECK(vision->reasoning_levels == expected_all);
+  REQUIRE(vision->pricing.has_value());
+  CHECK(!vision->pricing->IsFree());
+  CHECK(vision->pricing->input_per_million == doctest::Approx(2.5));
+  CHECK(vision->pricing->output_per_million == doctest::Approx(10.0));
+  CHECK(vision->pricing->cache_read_per_million == doctest::Approx(0.25));
+  CHECK(vision->pricing->cache_write_per_million == doctest::Approx(3.0));
+  REQUIRE(vision->pricing->cache_write_1h_per_million.has_value());
+  CHECK(*vision->pricing->cache_write_1h_per_million == doctest::Approx(6.0));
+
+  // Streaming xhigh and max through ModelRouter transmits them faithfully on
+  // the wire without downgrading to high.
+  for (const auto& [level, wire_str] :
+       std::vector<std::pair<ThinkingLevel, std::string>>{
+           {ThinkingLevel::kXHigh, "\"reasoning_effort\":\"xhigh\""},
+           {ThinkingLevel::kMax, "\"reasoning_effort\":\"max\""},
+       }) {
+    InferenceRequest req;
+    req.model = "gw/vision-xhigh";
+    req.thinking = level;
+    req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "go"}};
+    pike::Status st = pike::Ok();
+    auto op = pike::StartTask(loop, router.Stream(req, {}),
+                              [&st](pike::Status res) { st = std::move(res); });
+    REQUIRE(
+        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
+            .has_value());
+    REQUIRE(st.has_value());
+    CHECK(last_chat_req.find(wire_str) != std::string::npos);
+  }
+
+  // 2. supported_reasoning_levels + text-only modalities.input + explicit free
+  const auto sup = router.ResolveModel("gw/supported-xhigh-free");
+  REQUIRE(sup.has_value());
+  CHECK(!sup->SupportsImageInput());
+  CHECK(sup->SupportsModality(pike::ai::InputModality::kText));
+  const std::vector<ThinkingLevel> expected_sup = {
+      ThinkingLevel::kLow,
+      ThinkingLevel::kMedium,
+      ThinkingLevel::kHigh,
+      ThinkingLevel::kXHigh,
+  };
+  CHECK(sup->reasoning_levels == expected_sup);
+  CHECK(sup->ClampThinking(ThinkingLevel::kMax) == ThinkingLevel::kXHigh);
+  REQUIRE(sup->pricing.has_value());
+  CHECK(sup->pricing->IsFree());
+
+  // 3. Explicit empty reasoning_levels overrides boolean reasoning:true, and
+  // OpenRouter zero per-token strings yield explicit free pricing.
+  const auto or_free = router.ResolveModel("gw/openrouter-free");
+  REQUIRE(or_free.has_value());
+  CHECK(!or_free->SupportsReasoning());
+  CHECK(or_free->reasoning_levels.empty());
+  REQUIRE(or_free->pricing.has_value());
+  CHECK(or_free->pricing->IsFree());
+
+  // 4. Absent, empty, or negative pricing yields unknown (std::nullopt).
+  for (const char* id : {"gw/unknown-price-absent", "gw/unknown-price-empty",
+                         "gw/unknown-price-negative"}) {
+    const auto m = router.ResolveModel(id);
+    REQUIRE(m.has_value());
+    CHECK(!m->pricing.has_value());
+  }
+}

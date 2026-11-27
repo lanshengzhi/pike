@@ -24,6 +24,7 @@ class GeminiAdapter final : public ProviderAdapter {
   struct Config {
     std::string base_url{"https://generativelanguage.googleapis.com"};
     std::string api_key{};
+    bool require_api_key{true};
     std::map<std::string, std::string> extra_headers{};
     std::optional<ModelPricing> pricing{};
     std::chrono::milliseconds connect_timeout{10'000};

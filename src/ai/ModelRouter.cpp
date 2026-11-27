@@ -37,11 +37,25 @@ std::string ToLowerAscii(std::string_view s) {
   return out;
 }
 
-bool IsLocalLoopbackUrl(std::string_view url) {
-  const std::string lower = ToLowerAscii(url);
-  return lower.starts_with("http://localhost") ||
-         lower.starts_with("http://127.0.0.1") ||
-         lower.starts_with("http://[::1]");
+std::string_view TrimAscii(std::string_view s) noexcept {
+  const std::size_t first = s.find_first_not_of(" \t\r\n");
+  if (first == std::string_view::npos) {
+    return {};
+  }
+  const std::size_t last = s.find_last_not_of(" \t\r\n");
+  return s.substr(first, last - first + 1);
+}
+
+bool IsAllAsciiDigits(std::string_view s) noexcept {
+  if (s.empty()) {
+    return false;
+  }
+  for (const char c : s) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::string ReadEnvNonEmpty(const char* name) {
@@ -280,72 +294,7 @@ void SeedBuiltinProviderRoutes(
     if (it->second.base_url.empty()) {
       it->second.base_url = std::string{spec.base_url};
     }
-    if (it->second.api_key_env.empty()) {
-      it->second.api_key_env = spec.api_key_env;
-    }
   }
-}
-
-struct ResolvedKey {
-  std::string key{};
-  bool required{true};
-  std::string missing_hint{};
-};
-
-ResolvedKey ResolveProviderApiKey(std::string_view provider_name,
-                                  const ProviderRouteConfig& route) {
-  if (!route.api_key.empty()) {
-    return ResolvedKey{.key = route.api_key, .required = true};
-  }
-  const BuiltinProviderSpec* builtin = FindBuiltinProvider(provider_name);
-  const std::string primary_env =
-      !route.api_key_env.empty() ? route.api_key_env
-      : (builtin != nullptr && builtin->api_key_env != nullptr)
-          ? std::string{builtin->api_key_env}
-          : std::string{};
-  if (!primary_env.empty()) {
-    const std::string from_primary = ReadEnvNonEmpty(primary_env.c_str());
-    if (!from_primary.empty()) {
-      return ResolvedKey{.key = from_primary, .required = true};
-    }
-    if (builtin != nullptr && builtin->fallback_api_key_env != nullptr &&
-        primary_env == builtin->api_key_env) {
-      const std::string fallback =
-          ReadEnvNonEmpty(builtin->fallback_api_key_env);
-      if (!fallback.empty()) {
-        return ResolvedKey{.key = fallback, .required = true};
-      }
-      return ResolvedKey{
-          .key = {},
-          .required = true,
-          .missing_hint = "Missing API key for provider '" +
-                          std::string{provider_name} + "': set " + primary_env +
-                          " or " + builtin->fallback_api_key_env +
-                          " in the environment",
-      };
-    }
-    return ResolvedKey{
-        .key = {},
-        .required = true,
-        .missing_hint = "Missing API key for provider '" +
-                        std::string{provider_name} + "': set " + primary_env +
-                        " in the environment",
-    };
-  }
-
-  // Custom OpenAI-compatible local server (e.g. llama.cpp / vLLM on loopback)
-  // may run unauthenticated when no api_key_env is configured.
-  const bool local_unauth_ok =
-      route.protocol == ProviderProtocol::kOpenAiChatCompletions &&
-      IsLocalLoopbackUrl(route.base_url);
-  return ResolvedKey{
-      .key = {},
-      .required = !local_unauth_ok,
-      .missing_hint = "Missing API key for provider '" +
-                      std::string{provider_name} + "': configure providers." +
-                      std::string{provider_name} +
-                      ".api_key_env in config.json",
-  };
 }
 
 ModelInfo SynthesizePassthroughInfo(std::string_view provider_name,
@@ -432,26 +381,39 @@ std::optional<std::vector<InputModality>> ExtractRemoteModalities(
   if (const auto it = obj.find("input_modalities");
       it != obj.end() && it->second.is_array()) {
     mod_arr = &it->second.get_array();
-  } else if (const auto ait = obj.find("architecture");
-             ait != obj.end() && ait->second.is_object()) {
-    const auto& aobj = ait->second.get_object();
-    if (const auto imit = aobj.find("input_modalities");
-        imit != aobj.end() && imit->second.is_array()) {
-      mod_arr = &imit->second.get_array();
-    } else if (const auto mit = aobj.find("modality");
-               mit != aobj.end() && mit->second.is_string()) {
-      const std::string lower_mod =
-          ToLowerAscii(mit->second.get<std::string>());
-      const auto arrow = lower_mod.find("->");
-      const std::string_view in_part =
-          arrow == std::string::npos
-              ? std::string_view{lower_mod}
-              : std::string_view{lower_mod}.substr(0, arrow);
-      std::vector<InputModality> mods{InputModality::kText};
-      if (in_part.find("image") != std::string_view::npos) {
-        mods.push_back(InputModality::kImage);
+  }
+  if (mod_arr == nullptr) {
+    if (const auto mit = obj.find("modalities");
+        mit != obj.end() && mit->second.is_object()) {
+      const auto& mobj = mit->second.get_object();
+      if (const auto in_it = mobj.find("input");
+          in_it != mobj.end() && in_it->second.is_array()) {
+        mod_arr = &in_it->second.get_array();
       }
-      return mods;
+    }
+  }
+  if (mod_arr == nullptr) {
+    if (const auto ait = obj.find("architecture");
+        ait != obj.end() && ait->second.is_object()) {
+      const auto& aobj = ait->second.get_object();
+      if (const auto imit = aobj.find("input_modalities");
+          imit != aobj.end() && imit->second.is_array()) {
+        mod_arr = &imit->second.get_array();
+      } else if (const auto amod = aobj.find("modality");
+                 amod != aobj.end() && amod->second.is_string()) {
+        const std::string lower_mod =
+            ToLowerAscii(amod->second.get<std::string>());
+        const auto arrow = lower_mod.find("->");
+        const std::string_view in_part =
+            arrow == std::string::npos
+                ? std::string_view{lower_mod}
+                : std::string_view{lower_mod}.substr(0, arrow);
+        std::vector<InputModality> mods{InputModality::kText};
+        if (in_part.find("image") != std::string_view::npos) {
+          mods.push_back(InputModality::kImage);
+        }
+        return mods;
+      }
     }
   }
 
@@ -477,6 +439,36 @@ std::optional<std::vector<InputModality>> ExtractRemoteModalities(
 
 std::optional<std::vector<ThinkingLevel>> ExtractRemoteReasoning(
     const glz::generic::object_t& obj, ProviderProtocol protocol) {
+  const glz::generic::array_t* explicit_levels = nullptr;
+  if (const auto it = obj.find("reasoning_levels");
+      it != obj.end() && it->second.is_array()) {
+    explicit_levels = &it->second.get_array();
+  } else if (const auto sit = obj.find("supported_reasoning_levels");
+             sit != obj.end() && sit->second.is_array()) {
+    explicit_levels = &sit->second.get_array();
+  }
+  if (explicit_levels != nullptr) {
+    std::vector<ThinkingLevel> levels;
+    for (const glz::generic& item : *explicit_levels) {
+      if (!item.is_string()) {
+        continue;
+      }
+      const auto parsed =
+          ParseThinkingLevel(TrimAscii(item.get<std::string>()));
+      if (!parsed.has_value() || *parsed == ThinkingLevel::kOff) {
+        continue;
+      }
+      if (std::find(levels.begin(), levels.end(), *parsed) == levels.end()) {
+        levels.push_back(*parsed);
+      }
+    }
+    std::sort(
+        levels.begin(), levels.end(), [](ThinkingLevel a, ThinkingLevel b) {
+          return static_cast<std::uint8_t>(a) < static_cast<std::uint8_t>(b);
+        });
+    return levels;
+  }
+
   if (const auto it = obj.find("thinking");
       it != obj.end() && it->second.is_boolean()) {
     return it->second.get<bool>() ? ThinkingLevelsUpTo(ThinkingLevel::kMax)
@@ -544,24 +536,43 @@ std::optional<ModelPricing> ExtractRemotePricing(
   }
   const auto& pobj = pit->second.get_object();
 
-  if (const auto in_pm = ParseJsonDouble(pobj.contains("input_per_million")
-                                             ? pobj.at("input_per_million")
-                                             : glz::generic{});
-      in_pm.has_value()) {
-    ModelPricing pricing{};
-    pricing.input_per_million = std::max(0.0, *in_pm);
-    if (const auto it = pobj.find("output_per_million"); it != pobj.end()) {
-      pricing.output_per_million =
-          std::max(0.0, ParseJsonDouble(it->second).value_or(0.0));
+  const auto in_pm_it = pobj.find("input_per_million");
+  const auto out_pm_it = pobj.find("output_per_million");
+  if (in_pm_it != pobj.end() || out_pm_it != pobj.end()) {
+    const auto in_pm = in_pm_it != pobj.end()
+                           ? ParseJsonDouble(in_pm_it->second)
+                           : std::nullopt;
+    const auto out_pm = out_pm_it != pobj.end()
+                            ? ParseJsonDouble(out_pm_it->second)
+                            : std::nullopt;
+    if (!in_pm.has_value() && !out_pm.has_value()) {
+      return std::nullopt;
     }
+    if (in_pm.value_or(0.0) < 0.0 || out_pm.value_or(0.0) < 0.0) {
+      return std::nullopt;
+    }
+    ModelPricing pricing{};
+    pricing.input_per_million = in_pm.value_or(0.0);
+    pricing.output_per_million = out_pm.value_or(0.0);
     if (const auto it = pobj.find("cache_read_per_million"); it != pobj.end()) {
-      pricing.cache_read_per_million =
-          std::max(0.0, ParseJsonDouble(it->second).value_or(0.0));
+      if (const auto v = ParseJsonDouble(it->second);
+          v.has_value() && *v >= 0.0) {
+        pricing.cache_read_per_million = *v;
+      }
     }
     if (const auto it = pobj.find("cache_write_per_million");
         it != pobj.end()) {
-      pricing.cache_write_per_million =
-          std::max(0.0, ParseJsonDouble(it->second).value_or(0.0));
+      if (const auto v = ParseJsonDouble(it->second);
+          v.has_value() && *v >= 0.0) {
+        pricing.cache_write_per_million = *v;
+      }
+    }
+    if (const auto it = pobj.find("cache_write_1h_per_million");
+        it != pobj.end()) {
+      if (const auto v = ParseJsonDouble(it->second);
+          v.has_value() && *v >= 0.0) {
+        pricing.cache_write_1h_per_million = v;
+      }
     }
     return pricing;
   }
@@ -719,8 +730,8 @@ std::optional<std::vector<ParsedCatalogEntry>> ParseRemoteCatalogPayload(
 
 std::optional<pike::HttpRequest> BuildCatalogRefreshRequest(
     std::string_view provider_name, const ProviderRouteConfig& route) {
-  const ResolvedKey key = ResolveProviderApiKey(provider_name, route);
-  if (key.required && key.key.empty()) {
+  const ProviderAuthResolution auth = ResolveProviderAuth(provider_name, route);
+  if (!auth.IsReady()) {
     return std::nullopt;
   }
 
@@ -739,31 +750,31 @@ std::optional<pike::HttpRequest> BuildCatalogRefreshRequest(
     case ProviderProtocol::kAnthropicMessages:
       req.url = detail::BuildEndpointUrl(
           effective_base, "https://api.anthropic.com", "/v1", "/models");
-      if (!key.key.empty()) {
-        req.headers.push_back({"x-api-key", key.key});
+      if (!auth.api_key.empty()) {
+        req.headers.push_back({"x-api-key", auth.api_key});
       }
       req.headers.push_back({"anthropic-version", "2023-06-01"});
       break;
     case ProviderProtocol::kOpenAiResponses:
       req.url = detail::BuildEndpointUrl(
           effective_base, "https://api.openai.com", "/v1", "/models");
-      if (!key.key.empty()) {
-        req.headers.push_back({"authorization", "Bearer " + key.key});
+      if (!auth.api_key.empty()) {
+        req.headers.push_back({"authorization", "Bearer " + auth.api_key});
       }
       break;
     case ProviderProtocol::kGeminiGenerateContent:
       req.url = detail::BuildEndpointUrl(
           effective_base, "https://generativelanguage.googleapis.com",
           "/v1beta", "/models");
-      if (!key.key.empty()) {
-        req.headers.push_back({"x-goog-api-key", key.key});
+      if (!auth.api_key.empty()) {
+        req.headers.push_back({"x-goog-api-key", auth.api_key});
       }
       break;
     case ProviderProtocol::kOpenAiChatCompletions:
       req.url = detail::BuildEndpointUrl(
           effective_base, "https://openrouter.ai/api/v1", "/v1", "/models");
-      if (!key.key.empty()) {
-        req.headers.push_back({"authorization", "Bearer " + key.key});
+      if (!auth.api_key.empty()) {
+        req.headers.push_back({"authorization", "Bearer " + auth.api_key});
       }
       break;
   }
@@ -844,6 +855,186 @@ std::optional<ProviderProtocol> ParseProviderProtocol(
 
 bool IsBuiltinProvider(std::string_view name) noexcept {
   return FindBuiltinProvider(name) != nullptr;
+}
+
+std::string_view ProviderAuthSourceName(ProviderAuthSource source) noexcept {
+  switch (source) {
+    case ProviderAuthSource::kMissing:
+      return "missing";
+    case ProviderAuthSource::kDirect:
+      return "direct";
+    case ProviderAuthSource::kEnv:
+      return "env";
+    case ProviderAuthSource::kStored:
+      return "stored";
+    case ProviderAuthSource::kHeader:
+      return "header";
+    case ProviderAuthSource::kLoopback:
+      return "loopback";
+  }
+  return "missing";
+}
+
+bool IsLoopbackUrl(std::string_view url) noexcept {
+  const std::string_view trimmed = TrimAscii(url);
+  std::string_view rest;
+  if (trimmed.size() >= 7 &&
+      ai_detail::EqualsIgnoreCase(trimmed.substr(0, 7), "http://")) {
+    rest = trimmed.substr(7);
+  } else if (trimmed.size() >= 8 &&
+             ai_detail::EqualsIgnoreCase(trimmed.substr(0, 8), "https://")) {
+    rest = trimmed.substr(8);
+  } else {
+    return false;
+  }
+
+  const std::size_t auth_end = rest.find_first_of("/?#");
+  std::string_view authority =
+      auth_end == std::string_view::npos ? rest : rest.substr(0, auth_end);
+  if (const std::size_t at_pos = authority.rfind('@');
+      at_pos != std::string_view::npos) {
+    authority = authority.substr(at_pos + 1);
+  }
+  if (authority.empty()) {
+    return false;
+  }
+
+  if (authority.front() == '[') {
+    const std::size_t close_bracket = authority.find(']');
+    if (close_bracket == std::string_view::npos) {
+      return false;
+    }
+    const std::string_view ipv6_host = authority.substr(1, close_bracket - 1);
+    const std::string_view after_bracket = authority.substr(close_bracket + 1);
+    if (!after_bracket.empty() &&
+        (after_bracket.front() != ':' ||
+         !IsAllAsciiDigits(after_bracket.substr(1)))) {
+      return false;
+    }
+    return ipv6_host == "::1";
+  }
+
+  std::string_view host = authority;
+  if (const std::size_t colon = authority.find(':');
+      colon != std::string_view::npos) {
+    host = authority.substr(0, colon);
+    if (!IsAllAsciiDigits(authority.substr(colon + 1))) {
+      return false;
+    }
+  }
+  return ai_detail::EqualsIgnoreCase(host, "localhost") || host == "127.0.0.1";
+}
+
+bool HasExplicitAuthHeader(
+    const std::map<std::string, std::string>& extra_headers) noexcept {
+  for (const auto& [name, value] : extra_headers) {
+    if (TrimAscii(value).empty()) {
+      continue;
+    }
+    if (ai_detail::EqualsIgnoreCase(name, "authorization") ||
+        ai_detail::EqualsIgnoreCase(name, "x-api-key") ||
+        ai_detail::EqualsIgnoreCase(name, "x-goog-api-key") ||
+        ai_detail::EqualsIgnoreCase(name, "api-key")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+ProviderAuthResolution ResolveProviderAuth(std::string_view provider_name,
+                                           const ProviderRouteConfig& route) {
+  if (!route.api_key.empty()) {
+    return ProviderAuthResolution{
+        .api_key = route.api_key,
+        .required = true,
+        .source = ProviderAuthSource::kDirect,
+    };
+  }
+
+  const BuiltinProviderSpec* builtin = FindBuiltinProvider(provider_name);
+  const std::string primary_env =
+      !route.api_key_env.empty() ? route.api_key_env
+      : (builtin != nullptr && builtin->api_key_env != nullptr)
+          ? std::string{builtin->api_key_env}
+          : std::string{};
+  const bool has_fallback_env = builtin != nullptr &&
+                                builtin->fallback_api_key_env != nullptr &&
+                                primary_env == builtin->api_key_env;
+
+  if (!primary_env.empty()) {
+    const std::string from_primary = ReadEnvNonEmpty(primary_env.c_str());
+    if (!from_primary.empty()) {
+      return ProviderAuthResolution{
+          .api_key = from_primary,
+          .required = true,
+          .source = ProviderAuthSource::kEnv,
+      };
+    }
+    if (has_fallback_env) {
+      const std::string fallback =
+          ReadEnvNonEmpty(builtin->fallback_api_key_env);
+      if (!fallback.empty()) {
+        return ProviderAuthResolution{
+            .api_key = fallback,
+            .required = true,
+            .source = ProviderAuthSource::kEnv,
+        };
+      }
+    }
+  }
+
+  if (!route.stored_api_key.empty()) {
+    return ProviderAuthResolution{
+        .api_key = route.stored_api_key,
+        .required = true,
+        .source = ProviderAuthSource::kStored,
+    };
+  }
+
+  if (HasExplicitAuthHeader(route.extra_headers)) {
+    return ProviderAuthResolution{
+        .api_key = {},
+        .required = false,
+        .source = ProviderAuthSource::kHeader,
+    };
+  }
+
+  const std::string_view effective_base =
+      route.base_url.empty() ? DefaultBaseUrlForProtocol(route.protocol)
+                             : std::string_view{route.base_url};
+  if (route.api_key_env.empty() && IsLoopbackUrl(effective_base)) {
+    return ProviderAuthResolution{
+        .api_key = {},
+        .required = false,
+        .source = ProviderAuthSource::kLoopback,
+    };
+  }
+
+  std::string hint;
+  if (!primary_env.empty()) {
+    hint = "Missing API key for provider '" + std::string{provider_name} +
+           "': set " + primary_env;
+    if (has_fallback_env) {
+      hint += " or ";
+      hint += builtin->fallback_api_key_env;
+    }
+    hint +=
+        " in the environment or store a credential with 'pike provider "
+        "login " +
+        std::string{provider_name} + "'";
+  } else {
+    hint = "Missing API key for provider '" + std::string{provider_name} +
+           "': configure providers." + std::string{provider_name} +
+           ".api_key_env in config.json or store a credential with 'pike "
+           "provider login " +
+           std::string{provider_name} + "'";
+  }
+  return ProviderAuthResolution{
+      .api_key = {},
+      .required = true,
+      .source = ProviderAuthSource::kMissing,
+      .missing_hint = std::move(hint),
+  };
 }
 
 const std::vector<ModelInfo>& BuiltinCatalog() {
@@ -1051,9 +1242,10 @@ struct ModelRouter::Impl {
           "Provider '" + resolved.provider + "' is not configured");
     }
     const ProviderRouteConfig& route = it->second;
-    const ResolvedKey key = ResolveProviderApiKey(resolved.provider, route);
-    if (key.required && key.key.empty()) {
-      return pike::Fail(pike::ErrorCode::kAuthError, key.missing_hint);
+    const ProviderAuthResolution auth =
+        ResolveProviderAuth(resolved.provider, route);
+    if (!auth.IsReady()) {
+      return pike::Fail(pike::ErrorCode::kAuthError, auth.missing_hint);
     }
 
     const std::optional<ModelPricing> pricing =
@@ -1070,7 +1262,8 @@ struct ModelRouter::Impl {
         return std::make_unique<AnthropicAdapter>(
             http, AnthropicAdapter::Config{
                       .base_url = effective_base_url,
-                      .api_key = key.key,
+                      .api_key = auth.api_key,
+                      .require_api_key = auth.required,
                       .extra_headers = route.extra_headers,
                       .pricing = pricing,
                   });
@@ -1078,7 +1271,8 @@ struct ModelRouter::Impl {
         return std::make_unique<OpenAiResponsesAdapter>(
             http, OpenAiResponsesAdapter::Config{
                       .base_url = effective_base_url,
-                      .api_key = key.key,
+                      .api_key = auth.api_key,
+                      .require_api_key = auth.required,
                       .extra_headers = route.extra_headers,
                       .pricing = pricing,
                   });
@@ -1086,7 +1280,8 @@ struct ModelRouter::Impl {
         return std::make_unique<GeminiAdapter>(
             http, GeminiAdapter::Config{
                       .base_url = effective_base_url,
-                      .api_key = key.key,
+                      .api_key = auth.api_key,
+                      .require_api_key = auth.required,
                       .extra_headers = route.extra_headers,
                       .pricing = pricing,
                   });
@@ -1095,8 +1290,8 @@ struct ModelRouter::Impl {
             http, OpenAiCompatAdapter::Config{
                       .provider_name = resolved.provider,
                       .base_url = effective_base_url,
-                      .api_key = key.key,
-                      .require_api_key = key.required,
+                      .api_key = auth.api_key,
+                      .require_api_key = auth.required,
                       .extra_headers = route.extra_headers,
                       .pricing = pricing,
                   });

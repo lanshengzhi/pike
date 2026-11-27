@@ -22,6 +22,7 @@ class AnthropicAdapter final : public ProviderAdapter {
   struct Config {
     std::string base_url{"https://api.anthropic.com"};
     std::string api_key{};
+    bool require_api_key{true};
     std::string anthropic_version{"2023-06-01"};
     std::map<std::string, std::string> extra_headers{};
     std::optional<ModelPricing> pricing{};

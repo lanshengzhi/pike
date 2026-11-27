@@ -83,6 +83,13 @@ struct ModelPricing {
   // Optional 1h cache-write rate when advertised separately by the gateway;
   // defaults to `cache_write_per_million` when absent.
   std::optional<double> cache_write_1h_per_million{};
+
+  [[nodiscard]] bool IsFree() const noexcept {
+    return input_per_million == 0.0 && output_per_million == 0.0 &&
+           cache_read_per_million == 0.0 && cache_write_per_million == 0.0 &&
+           cache_write_1h_per_million.value_or(0.0) == 0.0;
+  }
+
   bool operator==(const ModelPricing&) const = default;
 };
 
