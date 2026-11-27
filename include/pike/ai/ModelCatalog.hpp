@@ -93,6 +93,7 @@ struct ProviderStatus {
   bool is_preset{false};
   bool configured{false};
   bool ready{false};
+  bool has_stored_key{false};
   ProviderAuthSource auth_source{ProviderAuthSource::kMissing};
   std::string missing_reason{};
   std::size_t model_count{0};

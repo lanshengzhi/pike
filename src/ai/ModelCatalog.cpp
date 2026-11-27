@@ -33,19 +33,6 @@ constexpr std::uint32_t kCacheSchemaVersion = 1;
 constexpr glz::opts kReadOpts{.error_on_unknown_keys = false};
 constexpr glz::opts kWriteOpts{.prettify = true};
 
-struct CachedPricingWire {
-  double input_per_million{0.0};
-  double output_per_million{0.0};
-  double cache_read_per_million{0.0};
-  double cache_write_per_million{0.0};
-  std::optional<double> cache_write_1h_per_million{};
-};
-
-struct CachedPromptCacheWire {
-  std::optional<std::int64_t> short_ttl_seconds{};
-  std::optional<std::int64_t> long_ttl_seconds{};
-};
-
 struct CachedModelWire {
   std::string id{};
   std::string name{};
@@ -56,8 +43,8 @@ struct CachedModelWire {
   bool has_explicit_reasoning{false};
   std::int64_t context_window{0};
   std::int64_t max_output_tokens{0};
-  std::optional<CachedPricingWire> pricing{};
-  std::optional<CachedPromptCacheWire> prompt_cache{};
+  std::optional<ModelPricing> pricing{};
+  std::optional<PromptCacheMetadata> prompt_cache{};
 };
 
 struct CachedProviderWire {
@@ -225,24 +212,6 @@ bool MatchesShortFamilyPrefix(std::string_view id,
   return next == '-' || next == '.' || next == '_' || next == ':';
 }
 
-DeclaredModelEntry ModelInfoToDeclared(const ModelInfo& info) {
-  DeclaredModelEntry entry{};
-  entry.id = info.id;
-  if (!info.name.empty() && info.name != info.id) {
-    entry.name = info.name;
-  }
-  entry.kind = info.kind;
-  entry.context_window = info.context_window;
-  entry.max_output_tokens = info.max_output_tokens;
-  entry.input_modalities = info.input_modalities;
-  if (!info.reasoning_levels.empty()) {
-    entry.reasoning_levels = info.reasoning_levels;
-  }
-  entry.pricing = info.pricing;
-  entry.prompt_cache = info.prompt_cache;
-  return entry;
-}
-
 model_catalog_cache_wire::CachedModelWire ToCachedModelWire(
     const detail::ParsedCatalogEntry& entry) {
   using namespace model_catalog_cache_wire;
@@ -266,22 +235,8 @@ model_catalog_cache_wire::CachedModelWire ToCachedModelWire(
   }
   w.context_window = entry.info.context_window;
   w.max_output_tokens = entry.info.max_output_tokens;
-  if (entry.info.pricing.has_value()) {
-    w.pricing = CachedPricingWire{
-        .input_per_million = entry.info.pricing->input_per_million,
-        .output_per_million = entry.info.pricing->output_per_million,
-        .cache_read_per_million = entry.info.pricing->cache_read_per_million,
-        .cache_write_per_million = entry.info.pricing->cache_write_per_million,
-        .cache_write_1h_per_million =
-            entry.info.pricing->cache_write_1h_per_million,
-    };
-  }
-  if (entry.info.prompt_cache.has_value()) {
-    w.prompt_cache = CachedPromptCacheWire{
-        .short_ttl_seconds = entry.info.prompt_cache->short_ttl_seconds,
-        .long_ttl_seconds = entry.info.prompt_cache->long_ttl_seconds,
-    };
-  }
+  w.pricing = entry.info.pricing;
+  w.prompt_cache = entry.info.prompt_cache;
   return w;
 }
 
@@ -341,21 +296,8 @@ std::optional<detail::ParsedCatalogEntry> FromCachedModelWire(
   entry.info.context_window = w.context_window > 0 ? w.context_window : 0;
   entry.info.max_output_tokens =
       w.max_output_tokens > 0 ? w.max_output_tokens : 0;
-  if (w.pricing.has_value()) {
-    entry.info.pricing = ModelPricing{
-        .input_per_million = w.pricing->input_per_million,
-        .output_per_million = w.pricing->output_per_million,
-        .cache_read_per_million = w.pricing->cache_read_per_million,
-        .cache_write_per_million = w.pricing->cache_write_per_million,
-        .cache_write_1h_per_million = w.pricing->cache_write_1h_per_million,
-    };
-  }
-  if (w.prompt_cache.has_value()) {
-    entry.info.prompt_cache = PromptCacheMetadata{
-        .short_ttl_seconds = w.prompt_cache->short_ttl_seconds,
-        .long_ttl_seconds = w.prompt_cache->long_ttl_seconds,
-    };
-  }
+  entry.info.pricing = w.pricing;
+  entry.info.prompt_cache = w.prompt_cache;
   return entry;
 }
 
@@ -714,29 +656,11 @@ struct ModelCatalog::Impl {
 
   std::vector<DeclaredModelEntry> DeclaredEntriesFor(
       std::string_view provider_name) const {
-    std::vector<DeclaredModelEntry> result;
-    const std::string key{provider_name};
-    if (const auto it = config.declared_models.find(key);
-        it != config.declared_models.end()) {
-      result = it->second;
+    const auto it = config.declared_models.find(std::string{provider_name});
+    if (it == config.declared_models.end()) {
+      return {};
     }
-    if (const auto pit = config.providers.find(key);
-        pit != config.providers.end() && !pit->second.extra_models.empty()) {
-      for (const ModelInfo& extra : pit->second.extra_models) {
-        if (extra.id.empty()) {
-          continue;
-        }
-        const std::string lower_id = detail::ToLowerAscii(extra.id);
-        const bool already_declared = std::any_of(
-            result.begin(), result.end(), [&](const DeclaredModelEntry& d) {
-              return detail::ToLowerAscii(d.id) == lower_id;
-            });
-        if (!already_declared) {
-          result.push_back(ModelInfoToDeclared(extra));
-        }
-      }
-    }
-    return result;
+    return it->second;
   }
 
   const ProviderRemoteState* ActiveRemoteFor(
@@ -829,9 +753,14 @@ struct ModelCatalog::Impl {
     st.protocol = route->protocol;
     st.base_url = route->base_url;
     st.endpoint_url = endpoint_url;
+    const auto stored_it = config.stored_api_keys.find(key);
     st.is_preset = (preset != nullptr);
     st.configured = configured;
     st.ready = ready;
+    st.has_stored_key = !route->stored_api_key.empty() ||
+                        (stored_it != config.stored_api_keys.end() &&
+                         !stored_it->second.empty()) ||
+                        auth.source == ProviderAuthSource::kStored;
     st.auth_source = auth.source;
     st.missing_reason = ready ? std::string{} : auth.missing_hint;
     st.model_count =

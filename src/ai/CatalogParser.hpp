@@ -40,10 +40,6 @@ struct ParsedCatalogEntry {
 ParseRemoteCatalogPayload(std::string_view provider_name,
                           ProviderProtocol protocol, std::string_view body);
 
-// Legacy fallback reasoning helper used by `ModelRouter` before cutover (#33).
-[[nodiscard]] std::vector<ThinkingLevel> InferFallbackReasoning(
-    std::string_view model_id, ProviderProtocol protocol);
-
 // Builds an authenticated GET `/models` HTTP request for `route` when
 // credentials (or loopback/header auth) are ready. Returns `std::nullopt` when
 // credentials are missing.

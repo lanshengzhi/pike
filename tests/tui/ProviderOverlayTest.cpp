@@ -1032,3 +1032,147 @@ TEST_CASE(
   (*ch2)->Disconnect();
   (*daemon)->Stop();
 }
+
+TEST_CASE(
+    "ProviderOverlay: env-var add with unset variable saves cleanly and "
+    "removing last ready provider re-engages zero-provider onboarding") {
+  IsolatedProviderEnv env;
+  ScopedEnv unset_var{"PIKE_TEST_UNSET_GATEWAY_KEY", std::nullopt};
+
+  FrontendRuntime::Options opts;
+  opts.session.mode = pike::session::SessionOpenSpec::Mode::kInMemory;
+  opts.session.cwd = env.workspace_dir;
+  opts.resources.cwd = env.workspace_dir;
+  opts.resources.config_dir = env.config_dir;
+  opts.tools.no_mcp = true;
+
+  auto rt = FrontendRuntime::Open(std::move(opts));
+  REQUIRE(rt.has_value());
+  pike::EventLoop& loop = (*rt)->Loop();
+  auto ch = SessionChannel::CreateInProcess(**rt);
+
+  std::string out;
+  DifferentialRenderer renderer(-1, TuiMode::kFullscreen,
+                                [&out](std::string_view c) { out += c; });
+  renderer.SetSize(100, 26);
+  FakeTerminalHost host;
+  TuiOptions tui_opts;
+  tui_opts.runtime.resources.cwd = env.workspace_dir;
+  tui_opts.runtime.resources.config_dir = env.config_dir;
+  TuiController ctrl{*ch, renderer, host, tui_opts};
+  ctrl.Start();
+
+  // 1. Add a custom provider using Environment variable auth where the env var
+  //    is currently unset -> must persist without blocking on a probe and show
+  //    export guidance.
+  TypeText(ctrl, "/provider");
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.Overlays().Kind() == OverlayKind::kProvider);
+
+  const auto add_idx = FindProviderRowIndex(ctrl, "", /*add_custom=*/true);
+  REQUIRE(add_idx.has_value());
+  SelectProviderRow(ctrl, *add_idx);
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.Overlays().ProviderMode() ==
+          pike::tui::detail::ProviderOverlayMode::kAddName);
+  TypeText(ctrl, "env_gw");
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.Overlays().ProviderMode() ==
+          pike::tui::detail::ProviderOverlayMode::kAddUrl);
+  TypeText(ctrl, "https://gateway.example.invalid/v1");
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.Overlays().ProviderMode() ==
+          pike::tui::detail::ProviderOverlayMode::kAddProtocol);
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.Overlays().ProviderMode() ==
+          pike::tui::detail::ProviderOverlayMode::kAddAuthMode);
+  // Index 1 = Environment variable.
+  PressKey(ctrl, Key::kDown);
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.Overlays().ProviderMode() ==
+          pike::tui::detail::ProviderOverlayMode::kAddAuthValue);
+  TypeText(ctrl, "PIKE_TEST_UNSET_GATEWAY_KEY");
+  PressKey(ctrl, Key::kEnter);
+
+  REQUIRE(PumpUntil(loop, [&ctrl]() {
+    return ctrl.Overlays().ProviderMode() ==
+           pike::tui::detail::ProviderOverlayMode::kList;
+  }));
+  const std::string saved_overlay = StripAnsi(RenderOverlayRaw(ctrl));
+  CHECK(saved_overlay.find(
+            "Saved 'env_gw'; export PIKE_TEST_UNSET_GATEWAY_KEY to activate") !=
+        std::string::npos);
+  CHECK(ReadTextFile(env.config_dir + "/config.json")
+            .find("PIKE_TEST_UNSET_GATEWAY_KEY") != std::string::npos);
+
+  // 2. Add a ready loopback gateway, then remove it via `/provider` ->
+  //    removing the last ready provider clears active model/provider and
+  //    re-engages zero-provider onboarding.
+  pike::testing::LoopbackHttpServer gw{
+      loop, [](std::string_view /*req*/) -> pike::testing::HttpResponseScript {
+        return pike::testing::HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "application/json"}},
+            .chunks = {R"({"data":[{"id":"temp-gw-model"}]})"},
+        };
+      }};
+  REQUIRE(gw.ok());
+
+  const auto add_idx2 = FindProviderRowIndex(ctrl, "", /*add_custom=*/true);
+  REQUIRE(add_idx2.has_value());
+  SelectProviderRow(ctrl, *add_idx2);
+  PressKey(ctrl, Key::kEnter);
+  TypeText(ctrl, "temp_gw");
+  PressKey(ctrl, Key::kEnter);
+  TypeText(ctrl, gw.BaseUrl() + "/v1");
+  PressKey(ctrl, Key::kEnter);
+  PressKey(ctrl, Key::kEnter);  // protocol
+  PressKey(ctrl, Key::kDown);
+  PressKey(ctrl, Key::kDown);  // Loopback no-auth
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(PumpUntil(loop, [&]() {
+    return ctrl.Overlays().ProviderMode() ==
+               pike::tui::detail::ProviderOverlayMode::kList &&
+           ch->AvailableModels().size() == 1;
+  }));
+  CHECK((*rt)->Session().Snapshot().model == "temp_gw/temp-gw-model");
+
+  // Remove temp_gw from `/provider` actions menu.
+  const auto temp_idx = FindProviderRowIndex(ctrl, "temp_gw");
+  REQUIRE(temp_idx.has_value());
+  SelectProviderRow(ctrl, *temp_idx);
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(ctrl.Overlays().ProviderMode() ==
+          pike::tui::detail::ProviderOverlayMode::kActions);
+  const auto& actions = ctrl.Overlays().ProviderState().actions;
+  std::optional<std::size_t> remove_idx;
+  for (std::size_t i = 0; i < actions.size(); ++i) {
+    if (actions[i].kind ==
+        pike::tui::detail::ProviderActionKind::kRemoveProvider) {
+      remove_idx = i;
+      break;
+    }
+  }
+  REQUIRE(remove_idx.has_value());
+  for (std::size_t i = 0; i < *remove_idx; ++i) {
+    PressKey(ctrl, Key::kDown);
+  }
+  out.clear();
+  PressKey(ctrl, Key::kEnter);
+  REQUIRE(PumpUntil(loop, [&]() {
+    return ctrl.Overlays().ProviderMode() ==
+               pike::tui::detail::ProviderOverlayMode::kList &&
+           ch->AvailableModels().empty();
+  }));
+  PressKey(ctrl, Key::kEscape);
+
+  // Active model/provider cleared and zero-provider onboarding banner is back.
+  CHECK((*rt)->Session().Snapshot().model.empty());
+  CHECK((*rt)->Session().Snapshot().provider.empty());
+  const std::string after_remove = StripAnsi(out);
+  CHECK(after_remove.find("no provider") != std::string::npos);
+  CHECK(after_remove.find("pike provider add") != std::string::npos);
+  CHECK(after_remove.find("/provider") != std::string::npos);
+
+  ctrl.Stop();
+}

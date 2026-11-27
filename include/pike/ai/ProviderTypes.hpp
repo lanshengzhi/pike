@@ -23,7 +23,6 @@ enum class ProviderProtocol : std::uint8_t {
     ProviderProtocol protocol) noexcept;
 [[nodiscard]] std::optional<ProviderProtocol> ParseProviderProtocol(
     std::string_view value) noexcept;
-[[nodiscard]] bool IsBuiltinProvider(std::string_view name) noexcept;
 
 struct ProviderRouteConfig {
   ProviderProtocol protocol{ProviderProtocol::kOpenAiChatCompletions};
@@ -32,7 +31,6 @@ struct ProviderRouteConfig {
   std::string api_key{};
   std::string stored_api_key{};
   std::map<std::string, std::string> extra_headers{};
-  std::vector<ModelInfo> extra_models{};
 };
 
 enum class ProviderAuthSource : std::uint8_t {

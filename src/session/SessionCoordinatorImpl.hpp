@@ -236,6 +236,8 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   Result<void> SubmitResolveApproval(const ResolveApproval& command);
   Result<void> SubmitUndoLastTurn(const UndoLastTurn& command);
   Result<void> SubmitSwitchModel(const SwitchModel& command);
+  void RefreshModelMetadata();
+  void ClearActiveModel();
   Result<void> SubmitSetThinkingLevel(const SetThinkingLevel& command);
   Result<void> SubmitCompact(const CompactSession& command);
   Result<void> SubmitSetAutoCompaction(const SetAutoCompaction& command);

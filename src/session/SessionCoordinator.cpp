@@ -632,6 +632,43 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
   return Ok();
 }
 
+void SessionCoordinator::Impl::RefreshModelMetadata() {
+  if (broker.State().status == SessionStatus::kClosed || config.model.empty()) {
+    return;
+  }
+  const std::optional<pike::ai::ModelInfo> info =
+      adapter.ResolveModel(config.model);
+  if (info.has_value()) {
+    const std::string prev_provider = config.provider;
+    ApplyModelMetadataToConfig(config, *info);
+    if (config.provider != prev_provider) {
+      Publish(SessionSettingsChanged{.provider = config.provider});
+    }
+  } else {
+    config.compaction.context_window_tokens = 0;
+  }
+  PublishUnknownContextDiagnosticIfChanged();
+}
+
+void SessionCoordinator::Impl::ClearActiveModel() {
+  if (broker.State().status == SessionStatus::kClosed) {
+    return;
+  }
+  const bool changed = !config.model.empty() || !config.provider.empty() ||
+                       !broker.State().model.empty() ||
+                       !broker.State().provider.empty();
+  config.model.clear();
+  config.provider.clear();
+  config.compaction.context_window_tokens = 0;
+  if (changed) {
+    Publish(SessionSettingsChanged{
+        .provider = std::string{},
+        .model = std::string{},
+    });
+  }
+  PublishUnknownContextDiagnosticIfChanged();
+}
+
 Result<void> SessionCoordinator::Impl::SubmitSetThinkingLevel(
     const SetThinkingLevel& command) {
   pike::ai::ThinkingLevel effective = command.level;
@@ -1185,6 +1222,12 @@ std::optional<pike::ai::ModelInfo> SessionCoordinator::CurrentModelInfo()
     const {
   return impl_->adapter.ResolveModel(impl_->config.model);
 }
+
+void SessionCoordinator::RefreshModelMetadata() {
+  impl_->RefreshModelMetadata();
+}
+
+void SessionCoordinator::ClearActiveModel() { impl_->ClearActiveModel(); }
 
 ReadModelSubscription SessionCoordinator::Subscribe(
     std::size_t queue_capacity,

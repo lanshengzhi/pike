@@ -759,13 +759,7 @@ struct DaemonServer::Impl {
                  }}));
   }
 
-  void BroadcastModelsToOtherNativeClients(int exclude_fd) {
-    const std::string line = SerializeDaemonServerFrame(
-        DaemonServerFrame{DaemonServerModelsRefreshed{
-            .req_id = 0,
-            .ok = true,
-            .available_models = available_models,
-        }});
+  void BroadcastToOtherNativeClients(int exclude_fd, const std::string& line) {
     std::vector<int> targets;
     targets.reserve(clients.size());
     for (const auto& [client_fd, conn] : clients) {
@@ -779,6 +773,16 @@ struct DaemonServer::Impl {
     }
   }
 
+  void BroadcastModelsToOtherNativeClients(int exclude_fd) {
+    const std::string line = SerializeDaemonServerFrame(
+        DaemonServerFrame{DaemonServerModelsRefreshed{
+            .req_id = 0,
+            .ok = true,
+            .available_models = available_models,
+        }});
+    BroadcastToOtherNativeClients(exclude_fd, line);
+  }
+
   void BroadcastProvidersReloadedToOtherNativeClients(int exclude_fd) {
     const std::string line = SerializeDaemonServerFrame(
         DaemonServerFrame{DaemonServerProvidersReloaded{
@@ -787,17 +791,7 @@ struct DaemonServer::Impl {
             .available_models = available_models,
             .provider_statuses = provider_statuses,
         }});
-    std::vector<int> targets;
-    targets.reserve(clients.size());
-    for (const auto& [client_fd, conn] : clients) {
-      if (client_fd != exclude_fd && !conn->closing &&
-          conn->protocol == ClientProtocol::kNativeChannel) {
-        targets.push_back(client_fd);
-      }
-    }
-    for (const int target_fd : targets) {
-      SendToClient(target_fd, line);
-    }
+    BroadcastToOtherNativeClients(exclude_fd, line);
   }
 
   void HandleNativeRefreshModels(int fd,

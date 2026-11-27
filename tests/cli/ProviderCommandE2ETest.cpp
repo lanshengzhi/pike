@@ -292,10 +292,20 @@ TEST_CASE(
   CHECK(list_json.stdout_text.find("\"is_preset\"") != std::string::npos);
   CHECK(list_json.stdout_text.find("\"local_gw\"") != std::string::npos);
 
-  const auto preset_add = RunPikeOnLoop(
+  // Undocumented --skip-probe flag is rejected cleanly as an unknown option.
+  const auto rejected_skip = RunPikeOnLoop(
       loop,
       {"provider", "add", "openrouter", "--api-key-stdin", "--skip-probe"}, env,
       dir.Path(), "sk-or-preset-key\n");
+  CHECK(rejected_skip.exit_code == 2);
+  CHECK(rejected_skip.stderr_text.find("unknown option '--skip-probe'") !=
+        std::string::npos);
+
+  auto offline_env = env;
+  offline_env.push_back("PIKE_OFFLINE=1");
+  const auto preset_add =
+      RunPikeOnLoop(loop, {"provider", "add", "openrouter", "--api-key-stdin"},
+                    offline_env, dir.Path(), "sk-or-preset-key\n");
   CHECK(preset_add.exit_code == 0);
   CHECK(preset_add.stdout_text.find("https://openrouter.ai/api/v1") !=
         std::string::npos);

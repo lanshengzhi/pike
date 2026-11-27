@@ -1,6 +1,8 @@
 #include "pike/frontend/ProviderManager.hpp"
 
+#include "ProviderConfigBridge.hpp"
 #include "pike/config/AgentPaths.hpp"
+#include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/config/Settings.hpp"
 
@@ -79,64 +81,31 @@ pike::Result<ResolvedDirs> ResolveManagerDirs(
   return out;
 }
 
-pike::ai::DeclaredModelEntry ConvertDeclaredModel(
-    const pike::config::DeclaredModelConfig& src) {
-  pike::ai::DeclaredModelEntry out{};
-  out.id = src.id;
-  out.name = src.name;
-  out.context_window = src.context_window;
-  out.max_output_tokens = src.max_output_tokens;
-  for (const std::string& raw_mod : src.input_modalities) {
-    if (const auto parsed = pike::ai::ParseInputModality(raw_mod);
-        parsed.has_value() &&
-        std::find(out.input_modalities.begin(), out.input_modalities.end(),
-                  *parsed) == out.input_modalities.end()) {
-      out.input_modalities.push_back(*parsed);
-    }
-  }
-  if (!src.reasoning_levels.empty()) {
-    std::vector<pike::ai::ThinkingLevel> parsed_levels;
-    for (const std::string& raw_lvl : src.reasoning_levels) {
-      if (const auto parsed = pike::ai::ParseThinkingLevel(raw_lvl);
-          parsed.has_value() && *parsed != pike::ai::ThinkingLevel::kOff &&
-          std::find(parsed_levels.begin(), parsed_levels.end(), *parsed) ==
-              parsed_levels.end()) {
-        parsed_levels.push_back(*parsed);
+pike::config::LoadedSettings LoadSettingsWithSavedProjectTrust(
+    const std::string& cwd, const std::string& config_dir,
+    std::vector<std::string>* warnings = nullptr) {
+  const pike::config::LoadedSettings user_only =
+      pike::config::LoadSettings(cwd, config_dir, /*project_trusted=*/false);
+  const pike::config::ResolvedProjectTrust trust =
+      pike::config::ResolveProjectTrust(
+          pike::config::ResolveProjectTrustOptions{
+              .cwd = cwd,
+              .config_dir = config_dir,
+              .trust_override = std::nullopt,
+              .default_project_trust = user_only.user.default_project_trust,
+              .has_ui = false,
+          });
+  if (warnings != nullptr) {
+    for (const auto& diag : trust.diagnostics) {
+      if (!diag.message.empty()) {
+        warnings->push_back(diag.message);
       }
     }
-    std::sort(parsed_levels.begin(), parsed_levels.end(),
-              [](pike::ai::ThinkingLevel a, pike::ai::ThinkingLevel b) {
-                return static_cast<std::uint8_t>(a) <
-                       static_cast<std::uint8_t>(b);
-              });
-    out.reasoning_levels = std::move(parsed_levels);
   }
-  if (src.pricing.has_value()) {
-    out.pricing = pike::ai::ModelPricing{
-        .input_per_million = src.pricing->input_per_million,
-        .output_per_million = src.pricing->output_per_million,
-        .cache_read_per_million = src.pricing->cache_read_per_million,
-        .cache_write_per_million = src.pricing->cache_write_per_million,
-        .cache_write_1h_per_million = src.pricing->cache_write_1h_per_million,
-    };
+  if (!trust.trusted) {
+    return user_only;
   }
-  return out;
-}
-
-pike::Result<std::map<std::string, std::string>> LoadStoredKeysMap(
-    std::string_view data_dir) {
-  std::map<std::string, std::string> keys;
-  if (data_dir.empty()) {
-    return keys;
-  }
-  const pike::config::ProviderCredentialStore store{data_dir};
-  PIKE_ASSIGN_OR_RETURN(const auto all, store.LoadAll());
-  for (const auto& [name, cred] : all) {
-    if (!cred.api_key.empty()) {
-      keys.emplace(name, cred.api_key);
-    }
-  }
-  return keys;
+  return pike::config::LoadSettings(cwd, config_dir, /*project_trusted=*/true);
 }
 
 pike::ai::ModelCatalog::Config BuildCatalogConfig(
@@ -162,7 +131,7 @@ pike::ai::ModelCatalog::Config BuildCatalogConfig(
       declared.reserve(ep.models.size());
       for (const pike::config::DeclaredModelConfig& dm : ep.models) {
         if (!dm.id.empty()) {
-          declared.push_back(ConvertDeclaredModel(dm));
+          declared.push_back(detail::ConvertDeclaredModel(dm));
         }
       }
       if (!declared.empty()) {
@@ -342,10 +311,10 @@ pike::ai::ProviderProtocol ProviderManager::InferDefaultProtocol(
 
 pike::Result<ProviderListReport> ProviderManager::ListProviders() const {
   PIKE_ASSIGN_OR_RETURN(const ResolvedDirs dirs, ResolveManagerDirs(paths_));
-  const pike::config::LoadedSettings loaded = pike::config::LoadSettings(
-      dirs.cwd, dirs.config_dir, /*project_trusted=*/false);
 
   ProviderListReport report{};
+  const pike::config::LoadedSettings loaded = LoadSettingsWithSavedProjectTrust(
+      dirs.cwd, dirs.config_dir, &report.warnings);
   report.default_model = loaded.merged.default_model;
   for (const auto& diag : loaded.diagnostics) {
     if (!diag.message.empty()) {
@@ -353,7 +322,8 @@ pike::Result<ProviderListReport> ProviderManager::ListProviders() const {
     }
   }
 
-  PIKE_ASSIGN_OR_RETURN(auto stored_keys, LoadStoredKeysMap(dirs.data_dir));
+  PIKE_ASSIGN_OR_RETURN(auto stored_keys,
+                        detail::LoadStoredApiKeys(dirs.data_dir));
   const std::string cache_path =
       dirs.state_dir.empty()
           ? std::string{}
@@ -377,9 +347,10 @@ ProviderManager::BuildProbeRequestForProvider(std::string_view name,
                                               bool allow_insecure_http) const {
   PIKE_TRY(ValidateProviderName(name));
   PIKE_ASSIGN_OR_RETURN(const ResolvedDirs dirs, ResolveManagerDirs(paths_));
-  const pike::config::LoadedSettings loaded = pike::config::LoadSettings(
-      dirs.cwd, dirs.config_dir, /*project_trusted=*/false);
-  PIKE_ASSIGN_OR_RETURN(auto stored_keys, LoadStoredKeysMap(dirs.data_dir));
+  const pike::config::LoadedSettings loaded =
+      LoadSettingsWithSavedProjectTrust(dirs.cwd, dirs.config_dir);
+  PIKE_ASSIGN_OR_RETURN(auto stored_keys,
+                        detail::LoadStoredApiKeys(dirs.data_dir));
 
   const std::string name_str{name};
   const pike::ai::ProviderPreset* preset = pike::ai::FindProviderPreset(name);
@@ -706,10 +677,17 @@ pike::Result<AddProviderResult> ProviderManager::AddProvider(
   const pike::config::ProviderCredentialStore cred_store{dirs.data_dir};
   bool credential_saved = false;
   bool had_previous_cred = false;
+  std::optional<std::string> removed_previous_key{};
   if (request.auth_mode == ProviderAuthMode::kStoredKey) {
     PIKE_ASSIGN_OR_RETURN(had_previous_cred, cred_store.Has(request.name));
     PIKE_TRY(cred_store.Set(request.name, trimmed_key));
     credential_saved = true;
+  } else {
+    PIKE_ASSIGN_OR_RETURN(const auto prev_cred, cred_store.Get(request.name));
+    if (prev_cred.has_value() && !prev_cred->api_key.empty()) {
+      removed_previous_key = prev_cred->api_key;
+      PIKE_TRY(cred_store.Remove(request.name));
+    }
   }
 
   pike::config::UserSettingsPatch patch{};
@@ -733,6 +711,8 @@ pike::Result<AddProviderResult> ProviderManager::AddProvider(
   if (!cfg_st.has_value()) {
     if (credential_saved && !had_previous_cred) {
       (void)cred_store.Remove(request.name);
+    } else if (removed_previous_key.has_value()) {
+      (void)cred_store.Set(request.name, *removed_previous_key);
     }
     return std::unexpected(cfg_st.error());
   }
@@ -758,8 +738,8 @@ pike::Status ProviderManager::LoginProvider(std::string_view name,
   }
 
   PIKE_ASSIGN_OR_RETURN(const ResolvedDirs dirs, ResolveManagerDirs(paths_));
-  const pike::config::LoadedSettings loaded = pike::config::LoadSettings(
-      dirs.cwd, dirs.config_dir, /*project_trusted=*/false);
+  const pike::config::LoadedSettings loaded =
+      LoadSettingsWithSavedProjectTrust(dirs.cwd, dirs.config_dir);
   const std::string name_str{name};
   const bool known = pike::ai::FindProviderPreset(name) != nullptr ||
                      loaded.merged.providers.contains(name_str);

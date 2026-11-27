@@ -562,6 +562,7 @@ TEST_CASE(
               "name": "Gateway Free",
               "context_window": 65536,
               "max_output_tokens": 8192,
+              "reasoning_levels": [],
               "pricing": {
                 "input_per_million": 0.0,
                 "output_per_million": 0.0
@@ -585,7 +586,8 @@ TEST_CASE(
     CHECK(models[0].max_output_tokens == 16384);
     CHECK(models[0].input_modalities ==
           std::vector<std::string>{"text", "image"});
-    CHECK(models[0].reasoning_levels ==
+    REQUIRE(models[0].reasoning_levels.has_value());
+    CHECK(*models[0].reasoning_levels ==
           std::vector<std::string>{"low", "medium", "high", "xhigh"});
     REQUIRE(models[0].pricing.has_value());
     CHECK(models[0].pricing->input_per_million == doctest::Approx(3.5));
@@ -601,10 +603,14 @@ TEST_CASE(
     CHECK(models[1].context_window == 128000);
     CHECK(models[1].max_output_tokens == 0);
     CHECK(models[1].input_modalities.empty());
-    CHECK(models[1].reasoning_levels.empty());
+    // Absent in JSON -> std::nullopt (falls through to discovered/heuristic).
+    CHECK_FALSE(models[1].reasoning_levels.has_value());
     CHECK_FALSE(models[1].pricing.has_value());
 
     CHECK(models[2].id == "gw-free");
+    // Explicit `"reasoning_levels": []` -> engaged empty vector.
+    REQUIRE(models[2].reasoning_levels.has_value());
+    CHECK(models[2].reasoning_levels->empty());
     REQUIRE(models[2].pricing.has_value());
     CHECK(models[2].pricing->input_per_million == doctest::Approx(0.0));
     CHECK(models[2].pricing->output_per_million == doctest::Approx(0.0));
@@ -682,7 +688,8 @@ TEST_CASE(
                   .context_window = 200000,
                   .max_output_tokens = 16384,
                   .input_modalities = {"text", "image"},
-                  .reasoning_levels = {"low", "medium", "high", "xhigh"},
+                  .reasoning_levels = std::vector<std::string>{"low", "medium",
+                                                               "high", "xhigh"},
                   .pricing =
                       pike::config::DeclaredModelPricingConfig{
                           .input_per_million = 3.0,
@@ -695,6 +702,11 @@ TEST_CASE(
               pike::config::DeclaredModelConfig{
                   .id = "gw-bare",
                   .context_window = 64000,
+              },
+              pike::config::DeclaredModelConfig{
+                  .id = "gw-no-reasoning",
+                  .context_window = 64000,
+                  .reasoning_levels = std::vector<std::string>{},
               },
           },
   };
@@ -729,6 +741,19 @@ TEST_CASE(
   CHECK(raw_after_add.find("\"custom_user_note\"") != std::string::npos);
   CHECK(raw_after_add.find("\"api_key_env\"") != std::string::npos);
   CHECK(raw_after_add.find("\"api_key\"") == std::string::npos);
+  // Explicit empty `reasoning_levels: []` is serialized verbatim, while
+  // omitted `reasoning_levels` (`std::nullopt`) round-trips as nullopt.
+  CHECK(raw_after_add.find("\"reasoning_levels\": []") != std::string::npos);
+  REQUIRE(after_add.merged.providers.at("local_gw").models.size() == 3);
+  CHECK_FALSE(after_add.merged.providers.at("local_gw")
+                  .models[1]
+                  .reasoning_levels.has_value());
+  REQUIRE(after_add.merged.providers.at("local_gw")
+              .models[2]
+              .reasoning_levels.has_value());
+  CHECK(after_add.merged.providers.at("local_gw")
+            .models[2]
+            .reasoning_levels->empty());
 
   // 2. Update existing provider route (replaces fields cleanly).
   pike::config::ProviderEndpointConfig updated_gw{

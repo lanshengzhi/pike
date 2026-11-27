@@ -123,6 +123,14 @@ class WorkspaceEngine {
   // Updates base model/provider inherited by subsequently opened sessions.
   void UpdateBaseModel(std::string model, std::string provider);
 
+  // Propagates refreshed adapter model metadata (e.g. updated context_window
+  // and proactive-compaction diagnostics) to every open session.
+  void RefreshSessionModelMetadata();
+
+  // Clears stale active model/provider state on the base config and every idle
+  // open session (e.g. when the last ready provider is removed).
+  void ClearActiveModels();
+
   // Watches an in-flight initial MCP startup for `session` without blocking
   // the reactor. Invokes `on_complete(Ok())` synchronously and returns an empty
   // `AsyncOp` when no startup is pending.

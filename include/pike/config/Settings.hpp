@@ -55,7 +55,9 @@ struct DeclaredModelConfig {
   std::int64_t context_window{0};
   std::int64_t max_output_tokens{0};
   std::vector<std::string> input_modalities{};
-  std::vector<std::string> reasoning_levels{};
+  // Absent (`std::nullopt`) falls through to discovered/cached/heuristic;
+  // engaged empty (`[]`) explicitly disables reasoning for this model.
+  std::optional<std::vector<std::string>> reasoning_levels{};
   std::optional<DeclaredModelPricingConfig> pricing{};
 
   bool operator==(const DeclaredModelConfig&) const = default;
