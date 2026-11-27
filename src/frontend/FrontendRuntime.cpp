@@ -942,47 +942,71 @@ struct FrontendRuntime::Impl {
     }
   }
 
-  void ApplyRefreshedCatalog(const std::vector<pike::ai::ModelInfo>& catalog) {
+  void SelectFallbackModelAfterRefresh(
+      const std::optional<std::string>& preferred_default) {
+    const auto& available = models.AvailableModels();
+    const auto& scoped = models.ScopedModels();
+    std::string select_key;
+    std::string fallback_active;
+    std::string fallback_provider;
+    if (preferred_default.has_value() && !preferred_default->empty()) {
+      if (const auto info = adapter->ResolveModel(*preferred_default);
+          info.has_value()) {
+        select_key = info->provider.empty() ? info->id
+                                            : (info->provider + "/" + info->id);
+        fallback_active = FormatActiveModelId(*info);
+        fallback_provider = info->provider;
+      }
+    }
+    if (select_key.empty()) {
+      const pike::ai::ModelInfo& fallback =
+          !scoped.empty() ? scoped.front().model : available.front();
+      select_key = fallback.provider.empty()
+                       ? fallback.id
+                       : (fallback.provider + "/" + fallback.id);
+      fallback_active = FormatActiveModelId(fallback);
+      fallback_provider = fallback.provider;
+    }
+    if (!adapter->SelectModel(select_key).has_value()) {
+      return;
+    }
+    session_config.model = fallback_active;
+    if (!fallback_provider.empty()) {
+      provider = fallback_provider;
+      session_config.provider = fallback_provider;
+    }
+    if (engine != nullptr) {
+      engine->UpdateBaseModel(session_config.model, session_config.provider);
+    }
+    if (coordinator != nullptr && !coordinator->HasActiveWork() &&
+        coordinator->Snapshot().status !=
+            pike::session::SessionStatus::kClosed) {
+      (void)coordinator->Submit(pike::session::SessionCommand{
+          pike::session::SwitchModel{.model = fallback_active}});
+    }
+  }
+
+  void ApplyRefreshedCatalog(
+      const std::vector<pike::ai::ModelInfo>& catalog,
+      const std::optional<std::string>& preferred_default = std::nullopt) {
     std::vector<std::string> scope_patterns = cli_model_scope_patterns;
     if (scope_patterns.empty() && coordinator != nullptr) {
-      const auto& snap = coordinator->Snapshot();
-      scope_patterns = snap.resources.settings.enabled_models;
+      scope_patterns =
+          coordinator->Snapshot().resources.settings.enabled_models;
     }
     models.ApplyCatalog(catalog, scope_patterns, /*filter_chat_only=*/true);
 
     const auto& available = models.AvailableModels();
-    const auto& scoped = models.ScopedModels();
     if (adapter && !available.empty()) {
       const bool active_still_exists =
           !session_config.model.empty() &&
           adapter->ResolveModel(session_config.model).has_value();
       if (!active_still_exists) {
-        const pike::ai::ModelInfo& fallback =
-            !scoped.empty() ? scoped.front().model : available.front();
-        const std::string select_key =
-            fallback.provider.empty() ? fallback.id
-                                      : (fallback.provider + "/" + fallback.id);
-        const std::string fallback_active = FormatActiveModelId(fallback);
-        if (adapter->SelectModel(select_key).has_value()) {
-          session_config.model = fallback_active;
-          if (!fallback.provider.empty()) {
-            provider = fallback.provider;
-            session_config.provider = fallback.provider;
-          }
-          if (engine != nullptr) {
-            engine->UpdateBaseModel(session_config.model,
-                                    session_config.provider);
-          }
-          if (coordinator != nullptr && !coordinator->HasActiveWork()) {
-            const auto& snap = coordinator->Snapshot();
-            if (snap.status != pike::session::SessionStatus::kClosed) {
-              (void)coordinator->Submit(pike::session::SessionCommand{
-                  pike::session::SwitchModel{.model = fallback_active}});
-            }
-          }
-        }
-      } else if (const auto info = adapter->ResolveModel(session_config.model);
-                 info.has_value() && !info->provider.empty()) {
+        SelectFallbackModelAfterRefresh(preferred_default);
+        return;
+      }
+      if (const auto info = adapter->ResolveModel(session_config.model);
+          info.has_value() && !info->provider.empty()) {
         provider = info->provider;
         session_config.provider = info->provider;
         if (engine != nullptr) {
@@ -990,24 +1014,22 @@ struct FrontendRuntime::Impl {
                                   session_config.provider);
         }
       }
-    } else if (!using_mock_adapter && available.empty()) {
-      if (router_adapter != nullptr) {
-        const std::string_view active_prov =
-            router_adapter->Router().ActiveProvider();
-        const std::string_view active_mod =
-            router_adapter->Router().ActiveModel();
-        provider = std::string{active_prov};
-        session_config.provider = provider;
-        session_config.model =
-            active_mod.empty()
-                ? std::string{}
-                : (provider.empty()
-                       ? std::string{active_mod}
-                       : (provider + "/" + std::string{active_mod}));
-        if (engine != nullptr) {
-          engine->UpdateBaseModel(session_config.model,
-                                  session_config.provider);
-        }
+      return;
+    }
+    if (!using_mock_adapter && available.empty() && router_adapter != nullptr) {
+      const std::string_view active_prov =
+          router_adapter->Router().ActiveProvider();
+      const std::string_view active_mod =
+          router_adapter->Router().ActiveModel();
+      provider = std::string{active_prov};
+      session_config.provider = provider;
+      session_config.model =
+          active_mod.empty()
+              ? std::string{}
+              : (provider.empty() ? std::string{active_mod}
+                                  : (provider + "/" + std::string{active_mod}));
+      if (engine != nullptr) {
+        engine->UpdateBaseModel(session_config.model, session_config.provider);
       }
     }
   }
@@ -1686,7 +1708,8 @@ pike::Status FrontendRuntime::ReloadProviders() {
       cache_rep.corrupted && !cache_rep.warning.empty()) {
     impl_->startup_diagnostics.push_back(cache_rep.warning);
   }
-  impl_->ApplyRefreshedCatalog(router.AvailableModels());
+  impl_->ApplyRefreshedCatalog(router.AvailableModels(),
+                               reloaded.settings.merged.default_model);
   return pike::Ok();
 }
 

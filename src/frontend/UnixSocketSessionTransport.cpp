@@ -43,6 +43,13 @@ class UnixSocketSessionTransport final : public SessionTransport {
     std::shared_ptr<bool> finished{std::make_shared<bool>(false)};
   };
 
+  struct PendingProviderReload {
+    std::uint64_t req_id{0};
+    pike::OpId op{0};
+    ProviderReloadCallback cb{};
+    std::shared_ptr<bool> finished{std::make_shared<bool>(false)};
+  };
+
   explicit UnixSocketSessionTransport(pike::EventLoop& loop_ref)
       : loop_(loop_ref) {}
 
@@ -141,6 +148,7 @@ class UnixSocketSessionTransport final : public SessionTransport {
     InitialState init{};
     init.snapshot = initial_snapshot_;
     init.available_models = initial_models_;
+    init.provider_statuses = initial_provider_statuses_;
     return init;
   }
 
@@ -204,6 +212,60 @@ class UnixSocketSessionTransport final : public SessionTransport {
                 if (cb) {
                   cb(pike::Fail(pike::ErrorCode::kCancelled,
                                 "model refresh cancelled"));
+                }
+              }
+              loop_.Complete(op);
+            },
+    };
+  }
+
+  pike::AsyncOp ReloadProviders(bool refresh_catalog,
+                                ProviderReloadCallback on_complete) override {
+    const pike::OpId op = loop_.CreateOp();
+    if (!connected_ || fd_ < 0) {
+      if (on_complete) {
+        on_complete(pike::Fail(pike::ErrorCode::kIoError,
+                               "disconnected from pike daemon"));
+      }
+      loop_.Complete(op);
+      return pike::AsyncOp{.op = op};
+    }
+
+    const std::uint64_t req_id = next_req_id_++;
+    auto finished = std::make_shared<bool>(false);
+    pending_provider_reloads_.push_back(PendingProviderReload{
+        .req_id = req_id,
+        .op = op,
+        .cb = std::move(on_complete),
+        .finished = finished,
+    });
+
+    SendLine(SerializeDaemonClientFrame(
+        DaemonClientFrame{DaemonClientReloadProviders{
+            .req_id = req_id,
+            .refresh_catalog = refresh_catalog,
+        }}));
+
+    const std::shared_ptr<bool> alive_ref = alive_;
+    return pike::AsyncOp{
+        .op = op,
+        .cancel =
+            [this, alive_ref, req_id, op, finished]() {
+              if (!*alive_ref || *finished) {
+                return;
+              }
+              *finished = true;
+              auto it = std::find_if(pending_provider_reloads_.begin(),
+                                     pending_provider_reloads_.end(),
+                                     [req_id](const PendingProviderReload& pr) {
+                                       return pr.req_id == req_id;
+                                     });
+              if (it != pending_provider_reloads_.end()) {
+                auto cb = std::move(it->cb);
+                pending_provider_reloads_.erase(it);
+                if (cb) {
+                  cb(pike::Fail(pike::ErrorCode::kCancelled,
+                                "provider reload cancelled"));
                 }
               }
               loop_.Complete(op);
@@ -282,6 +344,20 @@ class UnixSocketSessionTransport final : public SessionTransport {
         }
       }
     }
+    std::vector<PendingProviderReload> drained_reloads =
+        std::move(pending_provider_reloads_);
+    pending_provider_reloads_.clear();
+    for (PendingProviderReload& pr : drained_reloads) {
+      if (pr.finished && !*pr.finished) {
+        *pr.finished = true;
+        if (pr.cb) {
+          pr.cb(std::unexpected(err));
+        }
+        if (pr.op != 0) {
+          loop_.Complete(pr.op);
+        }
+      }
+    }
   }
 
   void CloseSocket(bool send_detach,
@@ -333,6 +409,7 @@ class UnixSocketSessionTransport final : public SessionTransport {
     } else {
       initial_snapshot_ = frame.snapshot;
       initial_models_ = frame.available_models;
+      initial_provider_statuses_ = frame.provider_statuses;
       active_tools_ = frame.active_tools;
     }
     if (!attach_completed_ && attach_op_ != 0) {
@@ -425,6 +502,51 @@ class UnixSocketSessionTransport final : public SessionTransport {
     }
   }
 
+  void HandleProvidersReloadedFrame(
+      const DaemonServerProvidersReloaded& frame) {
+    auto it = std::find_if(
+        pending_provider_reloads_.begin(), pending_provider_reloads_.end(),
+        [id = frame.req_id](const PendingProviderReload& pr) {
+          return pr.req_id == id;
+        });
+    if (it == pending_provider_reloads_.end()) {
+      if (frame.ok) {
+        if (!started_) {
+          initial_models_ = frame.available_models;
+          initial_provider_statuses_ = frame.provider_statuses;
+        } else if (sink_.on_providers_reloaded) {
+          sink_.on_providers_reloaded(frame.available_models,
+                                      frame.provider_statuses);
+        } else if (sink_.on_models_updated) {
+          sink_.on_models_updated(frame.available_models);
+        }
+      }
+      return;
+    }
+    PendingProviderReload pr = std::move(*it);
+    pending_provider_reloads_.erase(it);
+    if (!pr.finished || *pr.finished) {
+      return;
+    }
+    *pr.finished = true;
+    if (pr.cb) {
+      if (frame.ok) {
+        pr.cb(ProviderReloadResult{
+            .available_models = frame.available_models,
+            .provider_statuses = frame.provider_statuses,
+        });
+      } else {
+        pr.cb(std::unexpected(pike::MakeError(
+            DecodeRemoteErrorCode(frame.error_code),
+            frame.error_message.empty() ? "remote provider reload failed"
+                                        : frame.error_message)));
+      }
+    }
+    if (pr.op != 0) {
+      loop_.Complete(pr.op);
+    }
+  }
+
   void HandleLine(std::string_view line) {
     if (line.empty()) {
       return;
@@ -444,6 +566,9 @@ class UnixSocketSessionTransport final : public SessionTransport {
             HandleEventFrame(frame);
           } else if constexpr (std::is_same_v<T, DaemonServerModelsRefreshed>) {
             HandleModelsRefreshedFrame(frame);
+          } else if constexpr (std::is_same_v<T,
+                                              DaemonServerProvidersReloaded>) {
+            HandleProvidersReloadedFrame(frame);
           } else {
             static_assert(false, "unhandled server frame");
           }
@@ -522,8 +647,10 @@ class UnixSocketSessionTransport final : public SessionTransport {
 
   pike::session::ReadModelBase initial_snapshot_{};
   std::vector<pike::ai::ModelInfo> initial_models_{};
+  std::vector<pike::ai::ProviderStatus> initial_provider_statuses_{};
   std::vector<std::string> active_tools_{};
   std::vector<PendingRefresh> pending_refreshes_{};
+  std::vector<PendingProviderReload> pending_provider_reloads_{};
 
   bool attach_completed_{false};
   bool started_{false};

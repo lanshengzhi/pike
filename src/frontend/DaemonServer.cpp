@@ -220,6 +220,7 @@ struct DaemonServer::Impl {
 
   pike::session::WorkspaceEngine& engine;
   std::vector<pike::ai::ModelInfo> available_models;
+  std::vector<pike::ai::ProviderStatus> provider_statuses;
   Config config;
   std::string socket_path{};
   std::string lock_path{};
@@ -237,6 +238,7 @@ struct DaemonServer::Impl {
        int acquired_lock_fd)
       : engine(eng),
         available_models(std::move(models)),
+        provider_statuses(cfg.initial_provider_statuses),
         config(std::move(cfg)),
         socket_path(std::move(resolved_socket)),
         lock_path(std::move(resolved_lock)),
@@ -757,6 +759,47 @@ struct DaemonServer::Impl {
                  }}));
   }
 
+  void BroadcastModelsToOtherNativeClients(int exclude_fd) {
+    const std::string line = SerializeDaemonServerFrame(
+        DaemonServerFrame{DaemonServerModelsRefreshed{
+            .req_id = 0,
+            .ok = true,
+            .available_models = available_models,
+        }});
+    std::vector<int> targets;
+    targets.reserve(clients.size());
+    for (const auto& [client_fd, conn] : clients) {
+      if (client_fd != exclude_fd && !conn->closing &&
+          conn->protocol == ClientProtocol::kNativeChannel) {
+        targets.push_back(client_fd);
+      }
+    }
+    for (const int target_fd : targets) {
+      SendToClient(target_fd, line);
+    }
+  }
+
+  void BroadcastProvidersReloadedToOtherNativeClients(int exclude_fd) {
+    const std::string line = SerializeDaemonServerFrame(
+        DaemonServerFrame{DaemonServerProvidersReloaded{
+            .req_id = 0,
+            .ok = true,
+            .available_models = available_models,
+            .provider_statuses = provider_statuses,
+        }});
+    std::vector<int> targets;
+    targets.reserve(clients.size());
+    for (const auto& [client_fd, conn] : clients) {
+      if (client_fd != exclude_fd && !conn->closing &&
+          conn->protocol == ClientProtocol::kNativeChannel) {
+        targets.push_back(client_fd);
+      }
+    }
+    for (const int target_fd : targets) {
+      SendToClient(target_fd, line);
+    }
+  }
+
   void HandleNativeRefreshModels(int fd,
                                  const DaemonClientRefreshModels& frame) {
     if (!config.refresh_models) {
@@ -775,6 +818,7 @@ struct DaemonServer::Impl {
                                .ok = true,
                                .available_models = available_models,
                            }}));
+      BroadcastModelsToOtherNativeClients(fd);
       return;
     }
 
@@ -806,6 +850,65 @@ struct DaemonServer::Impl {
                                    .ok = true,
                                    .available_models = available_models,
                                }}));
+          BroadcastModelsToOtherNativeClients(fd);
+        });
+    if (op.cancel) {
+      active_refresh_ops.push_back(std::move(op));
+    }
+  }
+
+  void HandleNativeReloadProviders(int fd,
+                                   const DaemonClientReloadProviders& frame) {
+    if (!config.reload_providers) {
+      std::vector<pike::ai::ModelInfo> next;
+      for (const pike::ai::ModelInfo& m : engine.Adapter().CatalogModels()) {
+        if (m.kind == pike::ai::ModelKind::kChat) {
+          next.push_back(m);
+        }
+      }
+      available_models = std::move(next);
+      SendToClient(fd, SerializeDaemonServerFrame(
+                           DaemonServerFrame{DaemonServerProvidersReloaded{
+                               .req_id = frame.req_id,
+                               .ok = true,
+                               .available_models = available_models,
+                               .provider_statuses = provider_statuses,
+                           }}));
+      BroadcastProvidersReloadedToOtherNativeClients(fd);
+      return;
+    }
+
+    const std::shared_ptr<bool> alive_ref = alive;
+    const std::uint64_t req_id = frame.req_id;
+    pike::AsyncOp op = config.reload_providers(
+        frame.refresh_catalog,
+        [this, alive_ref, fd, req_id](pike::Result<ProviderReloadResult> res) {
+          if (!*alive_ref || stopped) {
+            return;
+          }
+          if (!res.has_value()) {
+            SendToClient(
+                fd,
+                SerializeDaemonServerFrame(
+                    DaemonServerFrame{DaemonServerProvidersReloaded{
+                        .req_id = req_id,
+                        .ok = false,
+                        .error_code =
+                            std::string{pike::ErrorCodeName(res.error().code)},
+                        .error_message = res.error().message,
+                    }}));
+            return;
+          }
+          available_models = std::move(res->available_models);
+          provider_statuses = std::move(res->provider_statuses);
+          SendToClient(fd, SerializeDaemonServerFrame(
+                               DaemonServerFrame{DaemonServerProvidersReloaded{
+                                   .req_id = req_id,
+                                   .ok = true,
+                                   .available_models = available_models,
+                                   .provider_statuses = provider_statuses,
+                               }}));
+          BroadcastProvidersReloadedToOtherNativeClients(fd);
         });
     if (op.cancel) {
       active_refresh_ops.push_back(std::move(op));
@@ -850,12 +953,15 @@ struct DaemonServer::Impl {
                                      .snapshot = snap,
                                      .available_models = available_models,
                                      .active_tools = std::move(tools),
+                                     .provider_statuses = provider_statuses,
                                  }}));
             BindNativeClientSubscription(fd, conn, coord);
           } else if constexpr (std::is_same_v<T, DaemonClientCommand>) {
             HandleNativeCommand(fd, conn, frame);
           } else if constexpr (std::is_same_v<T, DaemonClientRefreshModels>) {
             HandleNativeRefreshModels(fd, frame);
+          } else if constexpr (std::is_same_v<T, DaemonClientReloadProviders>) {
+            HandleNativeReloadProviders(fd, frame);
           } else if constexpr (std::is_same_v<T, DaemonClientDetach>) {
             should_close = true;
           } else {
@@ -1109,6 +1215,9 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
 
 pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
     FrontendRuntime& runtime, Config config) {
+  if (config.initial_provider_statuses.empty()) {
+    config.initial_provider_statuses = runtime.ProviderStatuses();
+  }
   if (!config.refresh_models) {
     config.refresh_models = [&runtime](auto done) -> pike::AsyncOp {
       return runtime.RefreshModels([&runtime, done = std::move(done)](
@@ -1118,6 +1227,38 @@ pike::Result<std::unique_ptr<DaemonServer>> DaemonServer::Start(
           return;
         }
         done(runtime.AvailableModels());
+      });
+    };
+  }
+  if (!config.reload_providers) {
+    config.reload_providers = [&runtime](bool refresh_catalog,
+                                         auto done) -> pike::AsyncOp {
+      const pike::Status st = runtime.ReloadProviders();
+      if (!st.has_value()) {
+        if (done) {
+          done(std::unexpected(st.error()));
+        }
+        return {};
+      }
+      if (!refresh_catalog) {
+        if (done) {
+          done(ProviderReloadResult{
+              .available_models = runtime.AvailableModels(),
+              .provider_statuses = runtime.ProviderStatuses(),
+          });
+        }
+        return {};
+      }
+      return runtime.RefreshModels([&runtime, done = std::move(done)](
+                                       pike::Result<std::size_t> res) mutable {
+        if (!res.has_value()) {
+          done(std::unexpected(std::move(res.error())));
+          return;
+        }
+        done(ProviderReloadResult{
+            .available_models = runtime.AvailableModels(),
+            .provider_statuses = runtime.ProviderStatuses(),
+        });
       });
     };
   }

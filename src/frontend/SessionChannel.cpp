@@ -77,9 +77,15 @@ struct SessionChannel::Impl {
     ErrorCallback cb{};
   };
 
+  struct CatalogSubscriber {
+    std::uint64_t id{0};
+    CatalogUpdatedCallback cb{};
+  };
+
   std::unique_ptr<SessionTransport> transport{};
   pike::session::ReadModelBase base{};
   detail::ModelControls models{};
+  std::vector<pike::ai::ProviderStatus> provider_statuses{};
   std::string active_model_fallback{};
   std::string provider_fallback{};
   std::string workspace_root_fallback{};
@@ -94,6 +100,7 @@ struct SessionChannel::Impl {
   std::uint64_t next_sub_id{1};
   std::vector<Subscriber> subscribers{};
   std::vector<ErrorSubscriber> error_subscribers{};
+  std::vector<CatalogSubscriber> catalog_subscribers{};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
 
   explicit Impl(std::unique_ptr<SessionTransport> t)
@@ -103,6 +110,7 @@ struct SessionChannel::Impl {
     *alive = false;
     subscribers.clear();
     error_subscribers.clear();
+    catalog_subscribers.clear();
   }
 
   Impl(const Impl&) = delete;
@@ -279,6 +287,15 @@ struct SessionChannel::Impl {
     BroadcastError(err, disconnected);
   }
 
+  void BroadcastCatalogUpdated() {
+    const std::vector<CatalogSubscriber> copy = catalog_subscribers;
+    for (const CatalogSubscriber& sub : copy) {
+      if (sub.cb) {
+        sub.cb();
+      }
+    }
+  }
+
   void OnModelsUpdated(std::vector<pike::ai::ModelInfo> updated) {
     if (!*alive) {
       return;
@@ -287,11 +304,22 @@ struct SessionChannel::Impl {
       models.ApplyCatalog(std::move(updated), std::span<const std::string>{},
                           /*filter_chat_only=*/false);
       models.ReplaceScopedModels(std::move(*synced));
+    } else {
+      models.ApplyCatalog(std::move(updated),
+                          base.resources.settings.enabled_models,
+                          /*filter_chat_only=*/false);
+    }
+    BroadcastCatalogUpdated();
+  }
+
+  void OnProvidersReloaded(
+      std::vector<pike::ai::ModelInfo> updated_models,
+      std::vector<pike::ai::ProviderStatus> updated_statuses) {
+    if (!*alive) {
       return;
     }
-    models.ApplyCatalog(std::move(updated),
-                        base.resources.settings.enabled_models,
-                        /*filter_chat_only=*/false);
+    provider_statuses = std::move(updated_statuses);
+    OnModelsUpdated(std::move(updated_models));
   }
 
   pike::Result<void> SubmitCommand(
@@ -337,6 +365,7 @@ std::unique_ptr<SessionChannel> SessionChannel::Create(
   impl->provider_fallback = std::move(init.provider_fallback);
   impl->workspace_root_fallback = std::move(init.workspace_root_fallback);
   impl->session_dir_fallback = std::move(init.session_dir_fallback);
+  impl->provider_statuses = std::move(init.provider_statuses);
   impl->models.SetInitialState(
       std::move(init.available_models), std::move(init.model_ids),
       std::move(init.scoped_models), /*user_overrode=*/false,
@@ -376,6 +405,13 @@ std::unique_ptr<SessionChannel> SessionChannel::Create(
           [raw, alive_ref](std::vector<pike::ai::ModelInfo> models) {
             if (*alive_ref) {
               raw->OnModelsUpdated(std::move(models));
+            }
+          },
+      .on_providers_reloaded =
+          [raw, alive_ref](std::vector<pike::ai::ModelInfo> models,
+                           std::vector<pike::ai::ProviderStatus> statuses) {
+            if (*alive_ref) {
+              raw->OnProvidersReloaded(std::move(models), std::move(statuses));
             }
           },
   });
@@ -439,6 +475,25 @@ ChannelSubscription SessionChannel::SubscribeErrors(ErrorCallback callback) {
   }};
 }
 
+ChannelSubscription SessionChannel::SubscribeCatalogUpdated(
+    CatalogUpdatedCallback callback) {
+  const std::uint64_t id = impl_->next_sub_id++;
+  impl_->catalog_subscribers.push_back(
+      Impl::CatalogSubscriber{.id = id, .cb = std::move(callback)});
+  Impl* raw = impl_.get();
+  const std::shared_ptr<bool> alive_ref = impl_->alive;
+  return ChannelSubscription{[raw, alive_ref, id]() {
+    if (!*alive_ref) {
+      return;
+    }
+    raw->catalog_subscribers.erase(
+        std::remove_if(
+            raw->catalog_subscribers.begin(), raw->catalog_subscribers.end(),
+            [id](const Impl::CatalogSubscriber& s) { return s.id == id; }),
+        raw->catalog_subscribers.end());
+  }};
+}
+
 const std::vector<pike::ai::ModelInfo>& SessionChannel::AvailableModels()
     const noexcept {
   return impl_->models.AvailableModels();
@@ -451,6 +506,11 @@ const std::vector<std::string>& SessionChannel::ModelIds() const noexcept {
 const std::vector<pike::ai::ScopedModel>& SessionChannel::ScopedModels()
     const noexcept {
   return impl_->models.ScopedModels();
+}
+
+const std::vector<pike::ai::ProviderStatus>& SessionChannel::ProviderStatuses()
+    const noexcept {
+  return impl_->provider_statuses;
 }
 
 void SessionChannel::SetScopedModels(
@@ -532,6 +592,29 @@ pike::AsyncOp SessionChannel::RefreshModels(ModelRefreshCallback on_complete) {
         }
         if (cb) {
           cb(count);
+        }
+      });
+}
+
+pike::AsyncOp SessionChannel::ReloadProviders(
+    ProviderReloadCallback on_complete, bool refresh_catalog) {
+  Impl* raw = impl_.get();
+  const std::shared_ptr<bool> alive_ref = impl_->alive;
+  return impl_->transport->ReloadProviders(
+      refresh_catalog, [raw, alive_ref, cb = std::move(on_complete)](
+                           pike::Result<ProviderReloadResult> res) mutable {
+        if (!res.has_value()) {
+          if (cb) {
+            cb(std::unexpected(std::move(res.error())));
+          }
+          return;
+        }
+        if (*alive_ref) {
+          raw->OnProvidersReloaded(res->available_models,
+                                   res->provider_statuses);
+        }
+        if (cb) {
+          cb(std::move(*res));
         }
       });
 }

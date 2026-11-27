@@ -17,6 +17,7 @@ enum class CliAction : std::uint8_t {
   kHelp = 0,
   kVersion,
   kMcp,
+  kProvider,
   kSession,
   kModels,
   kAcp,
@@ -43,6 +44,10 @@ struct CliPlan {
   // kMcp: arguments following the leading `mcp` subcommand, forwarded verbatim
   // to RunMcpCommand.
   std::vector<std::string> mcp_args{};
+
+  // kProvider: arguments following the leading `provider` subcommand, forwarded
+  // verbatim to RunProviderCommand.
+  std::vector<std::string> provider_args{};
 
   // kSession: parsed `pike session <list|search|export|import|delete>` plan.
   SessionCliPlan session_cli{};
