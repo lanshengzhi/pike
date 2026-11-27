@@ -1,13 +1,10 @@
 #include "TuiController.hpp"
 
-#include "pike/config/AgentPaths.hpp"
-#include "pike/config/ProviderCredentialStore.hpp"
-
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -79,27 +76,11 @@ std::vector<ProviderOverlayEntry> TuiController::BuildProviderOverlayEntries(
     }
   }
 
-  std::unordered_set<std::string> stored_key_names;
-  if (auto data_dir = pike::config::ResolveDataDir(); data_dir.has_value()) {
-    const pike::config::ProviderCredentialStore store{*data_dir};
-    if (auto all = store.LoadAll(); all.has_value()) {
-      for (const auto& [name, cred] : *all) {
-        if (!cred.api_key.empty()) {
-          stored_key_names.insert(name);
-        }
-      }
-    } else if (warning_out != nullptr && warning_out->empty()) {
-      *warning_out = all.error().message;
-    }
-  }
-
   std::vector<ProviderOverlayEntry> ready_entries;
   std::vector<ProviderOverlayEntry> inactive_entries;
   for (pike::ai::ProviderStatus& st : statuses) {
     ProviderOverlayEntry entry{};
-    entry.has_stored_key =
-        stored_key_names.contains(st.name) ||
-        st.auth_source == pike::ai::ProviderAuthSource::kStored;
+    entry.has_stored_key = st.has_stored_key;
     if (const auto err_it = provider_unreachable_reasons_.find(st.name);
         err_it != provider_unreachable_reasons_.end()) {
       entry.unreachable = true;
@@ -146,6 +127,21 @@ void TuiController::OpenProviderOverlay() {
   Render();
 }
 
+void TuiController::SwitchRemoteToFirstAvailableModelIfIdle() {
+  if (!channel_.IsRemote() || !base_.model.empty() ||
+      channel_.AvailableModels().empty() ||
+      base_.status != pike::session::SessionStatus::kIdle) {
+    return;
+  }
+  const auto& scoped = channel_.ScopedModels();
+  const pike::ai::ModelInfo& first = !scoped.empty()
+                                         ? scoped.front().model
+                                         : channel_.AvailableModels().front();
+  const std::string key =
+      first.provider.empty() ? first.id : (first.provider + "/" + first.id);
+  (void)channel_.SwitchModel(key);
+}
+
 void TuiController::ReloadProvidersAsync(bool refresh_catalog,
                                          std::string status_banner,
                                          bool is_error, bool is_success) {
@@ -175,18 +171,7 @@ void TuiController::ReloadProvidersAsync(bool refresh_catalog,
         }
         status_message_ = final_banner;
         RefreshStartupHeader();
-        if (channel_.IsRemote() && base_.model.empty() &&
-            !channel_.AvailableModels().empty() &&
-            base_.status == pike::session::SessionStatus::kIdle) {
-          const auto& scoped = channel_.ScopedModels();
-          const pike::ai::ModelInfo& first =
-              !scoped.empty() ? scoped.front().model
-                              : channel_.AvailableModels().front();
-          const std::string key = first.provider.empty()
-                                      ? first.id
-                                      : (first.provider + "/" + first.id);
-          (void)channel_.SwitchModel(key);
-        }
+        SwitchRemoteToFirstAvailableModelIfIdle();
         if (overlays_.Kind() == OverlayKind::kProvider) {
           overlays_.RefreshProviderOverlay(BuildProviderOverlayEntries(),
                                            std::move(final_banner), final_error,
@@ -208,17 +193,7 @@ void TuiController::OnCatalogUpdated() {
       status_message_.starts_with("No providers configured")) {
     status_message_.clear();
   }
-  if (channel_.IsRemote() && base_.model.empty() &&
-      !channel_.AvailableModels().empty() &&
-      base_.status == pike::session::SessionStatus::kIdle) {
-    const auto& scoped = channel_.ScopedModels();
-    const pike::ai::ModelInfo& first = !scoped.empty()
-                                           ? scoped.front().model
-                                           : channel_.AvailableModels().front();
-    const std::string key =
-        first.provider.empty() ? first.id : (first.provider + "/" + first.id);
-    (void)channel_.SwitchModel(key);
-  }
+  SwitchRemoteToFirstAvailableModelIfIdle();
   if (overlays_.Kind() == OverlayKind::kModel) {
     std::vector<pike::ai::ModelInfo> scoped;
     for (const auto& sm : channel_.ScopedModels()) {
@@ -375,6 +350,40 @@ void TuiController::OnProviderAdd(const ProviderAddDraft& draft) {
   active_provider_probe_op_.Cancel();
   active_provider_probe_op_ = {};
   const std::uint64_t gen = ++provider_op_generation_;
+
+  if (draft.auth_mode == pike::frontend::ProviderAuthMode::kEnvVar) {
+    const char* env_val = !draft.api_key_env.empty()
+                              ? std::getenv(draft.api_key_env.c_str())
+                              : nullptr;
+    if (env_val == nullptr || env_val[0] == '\0') {
+      const pike::frontend::AddProviderRequest add_req{
+          .name = draft.name,
+          .base_url = draft.base_url,
+          .protocol = draft.protocol,
+          .auth_mode = draft.auth_mode,
+          .api_key = draft.api_key,
+          .api_key_env = draft.api_key_env,
+          .allow_insecure_http = draft.allow_insecure_http,
+      };
+      const auto saved = mgr.AddProvider(add_req);
+      if (!saved.has_value()) {
+        status_message_ = ResultMessage(saved.error());
+        overlays_.SetProviderError(saved.error().message,
+                                   ProviderOverlayMode::kList);
+        Render();
+        return;
+      }
+      provider_unreachable_reasons_.erase(draft.name);
+      provider_probe_notes_.erase(draft.name);
+      ReloadProvidersAsync(
+          /*refresh_catalog=*/false,
+          "Saved '" + draft.name + "'; export " + draft.api_key_env +
+              " to activate",
+          /*is_error=*/false, /*is_success=*/true);
+      return;
+    }
+  }
+
   overlays_.SetProviderProbing("Probing " + draft.name + " /models...");
   Render();
 

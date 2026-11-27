@@ -732,7 +732,7 @@ glz::generic::object_t& EnsureSubObject(glz::generic::object_t& root,
   return root[std::string{key}].get_object();
 }
 
-glz::generic SerializeProviderEndpointToJson(
+pike::Result<glz::generic> SerializeProviderEndpointToJson(
     const ProviderEndpointConfig& cfg) {
   config_wire::ProviderEndpointWire wire{};
   if (!cfg.protocol.empty()) {
@@ -751,18 +751,24 @@ glz::generic SerializeProviderEndpointToJson(
     wire.models = cfg.models;
   }
   std::string encoded;
-  if (glz::write<glz::opts{.skip_null_members = true}>(wire, encoded)) {
-    return glz::generic::object_t{};
+  if (const auto ec =
+          glz::write<glz::opts{.skip_null_members = true}>(wire, encoded);
+      ec) {
+    return pike::Fail(pike::ErrorCode::kInternal,
+                      "failed to serialize provider endpoint config");
   }
   glz::generic parsed{};
-  if (glz::read_json(parsed, encoded) || !parsed.is_object()) {
-    return glz::generic::object_t{};
+  if (const auto ec = glz::read_json(parsed, encoded);
+      ec || !parsed.is_object()) {
+    return pike::Fail(pike::ErrorCode::kInternal,
+                      "failed to convert serialized provider endpoint config "
+                      "to JSON object");
   }
   return parsed;
 }
 
-void ApplyCorePatchToJsonObject(glz::generic::object_t& root,
-                                const UserSettingsPatch& patch) {
+pike::Status ApplyCorePatchToJsonObject(glz::generic::object_t& root,
+                                        const UserSettingsPatch& patch) {
   if (patch.clear_default_model) {
     root.erase("default_model");
   } else if (patch.default_model.has_value()) {
@@ -825,7 +831,9 @@ void ApplyCorePatchToJsonObject(glz::generic::object_t& root,
           continue;
         }
         if (maybe_cfg.has_value()) {
-          providers[name] = SerializeProviderEndpointToJson(*maybe_cfg);
+          PIKE_ASSIGN_OR_RETURN(glz::generic serialized_ep,
+                                SerializeProviderEndpointToJson(*maybe_cfg));
+          providers[name] = std::move(serialized_ep);
         } else {
           providers.erase(name);
         }
@@ -835,6 +843,7 @@ void ApplyCorePatchToJsonObject(glz::generic::object_t& root,
       }
     }
   }
+  return pike::Ok();
 }
 
 bool HasTuiPatchFields(const UserSettingsPatch& patch) {
@@ -864,11 +873,11 @@ bool HasTuiPatchFields(const UserSettingsPatch& patch) {
   return top || layout || media;
 }
 
-void ApplyPatchToJsonObject(glz::generic::object_t& root,
-                            const UserSettingsPatch& patch) {
-  ApplyCorePatchToJsonObject(root, patch);
+pike::Status ApplyPatchToJsonObject(glz::generic::object_t& root,
+                                    const UserSettingsPatch& patch) {
+  PIKE_TRY(ApplyCorePatchToJsonObject(root, patch));
   if (!HasTuiPatchFields(patch)) {
-    return;
+    return pike::Ok();
   }
 
   auto& tui = EnsureSubObject(root, "tui");
@@ -985,6 +994,7 @@ void ApplyPatchToJsonObject(glz::generic::object_t& root,
   if (patch.markdown_mermaid.has_value()) {
     EnsureSubObject(tui, "markdown")["mermaid"] = *patch.markdown_mermaid;
   }
+  return pike::Ok();
 }
 
 }  // namespace
@@ -1163,7 +1173,7 @@ pike::Status UpdateUserSettings(std::string_view config_dir,
     }
   }
 
-  ApplyPatchToJsonObject(root.get_object(), patch);
+  PIKE_TRY(ApplyPatchToJsonObject(root.get_object(), patch));
 
   const fs::path parent = target.parent_path();
   if (!parent.empty()) {

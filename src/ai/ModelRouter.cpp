@@ -88,10 +88,6 @@ std::optional<ProviderProtocol> ParseProviderProtocol(
   return std::nullopt;
 }
 
-bool IsBuiltinProvider(std::string_view name) noexcept {
-  return FindProviderPreset(name) != nullptr;
-}
-
 std::string_view ProviderAuthSourceName(ProviderAuthSource source) noexcept {
   switch (source) {
     case ProviderAuthSource::kMissing:

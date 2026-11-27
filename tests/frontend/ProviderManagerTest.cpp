@@ -4,6 +4,7 @@
 #include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ProviderTypes.hpp"
 #include "pike/config/AgentPaths.hpp"
+#include "pike/config/ProjectTrust.hpp"
 #include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/frontend/DaemonServer.hpp"
@@ -566,4 +567,178 @@ TEST_CASE(
   (*remote1)->Disconnect();
   (*remote2)->Disconnect();
   (*daemon)->Stop();
+}
+
+TEST_CASE(
+    "ProviderManager removes stale stored credential when re-adding with "
+    "kNoAuth or kEnvVar") {
+  using pike::ai::ProviderAuthSource;
+  using pike::ai::ProviderProtocol;
+  using pike::frontend::AddProviderRequest;
+  using pike::frontend::ProviderAuthMode;
+  using pike::frontend::ProviderManager;
+
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const auto paths = MakePaths(dir);
+  const ProviderManager mgr{paths};
+
+  std::string last_auth_header;
+  pike::EventLoop loop;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
+        last_auth_header.clear();
+        const std::string req_str{req};
+        std::string lower = req_str;
+        std::transform(
+            lower.begin(), lower.end(), lower.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (const auto pos = lower.find("authorization:");
+            pos != std::string::npos) {
+          const auto end = req_str.find("\r\n", pos);
+          last_auth_header = req_str.substr(pos, end - pos);
+        }
+        return pike::testing::HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "application/json"}},
+            .chunks = {R"({"data":[{"id":"local-m1"}]})"},
+        };
+      }};
+  REQUIRE(server.ok());
+
+  // 1. Save loopback route with a stored API key.
+  REQUIRE(
+      mgr.AddProvider(AddProviderRequest{
+                          .name = "local_gw",
+                          .base_url = server.BaseUrl() + "/v1",
+                          .protocol = ProviderProtocol::kOpenAiChatCompletions,
+                          .auth_mode = ProviderAuthMode::kStoredKey,
+                          .api_key = "sk-old-loopback-secret",
+                      })
+          .has_value());
+
+  const pike::config::ProviderCredentialStore store{paths.data_dir};
+  CHECK(store.Has("local_gw").value_or(false));
+  const auto list1 = mgr.ListProviders();
+  REQUIRE(list1.has_value());
+  bool saw_stored = false;
+  for (const auto& st : list1->providers) {
+    if (st.name == "local_gw") {
+      saw_stored = true;
+      CHECK(st.has_stored_key);
+      CHECK(st.auth_source == ProviderAuthSource::kStored);
+    }
+  }
+  CHECK(saw_stored);
+
+  // 2. Re-add the same route with kNoAuth -> stored key must be removed and
+  //    subsequent requests must NOT send the old secret.
+  REQUIRE(
+      mgr.AddProvider(AddProviderRequest{
+                          .name = "local_gw",
+                          .base_url = server.BaseUrl() + "/v1",
+                          .protocol = ProviderProtocol::kOpenAiChatCompletions,
+                          .auth_mode = ProviderAuthMode::kNoAuth,
+                      })
+          .has_value());
+  CHECK_FALSE(store.Has("local_gw").value_or(true));
+
+  const auto list2 = mgr.ListProviders();
+  REQUIRE(list2.has_value());
+  for (const auto& st : list2->providers) {
+    if (st.name == "local_gw") {
+      CHECK_FALSE(st.has_stored_key);
+      CHECK(st.auth_source == ProviderAuthSource::kLoopback);
+    }
+  }
+
+  const auto tested = mgr.TestProvider("local_gw", &loop);
+  REQUIRE(tested.has_value());
+  CHECK(tested->ok);
+  CHECK(last_auth_header.empty());
+
+  // 3. Re-add with stored key, then switch to kEnvVar -> stored key removed.
+  REQUIRE(
+      mgr.AddProvider(AddProviderRequest{
+                          .name = "local_gw",
+                          .base_url = server.BaseUrl() + "/v1",
+                          .protocol = ProviderProtocol::kOpenAiChatCompletions,
+                          .auth_mode = ProviderAuthMode::kStoredKey,
+                          .api_key = "sk-second-secret",
+                      })
+          .has_value());
+  CHECK(store.Has("local_gw").value_or(false));
+  REQUIRE(
+      mgr.AddProvider(AddProviderRequest{
+                          .name = "local_gw",
+                          .base_url = server.BaseUrl() + "/v1",
+                          .protocol = ProviderProtocol::kOpenAiChatCompletions,
+                          .auth_mode = ProviderAuthMode::kEnvVar,
+                          .api_key_env = "LOCAL_GW_SWITCHED_KEY",
+                      })
+          .has_value());
+  CHECK_FALSE(store.Has("local_gw").value_or(true));
+}
+
+TEST_CASE(
+    "ProviderManager respects saved ProjectTrust for .pike/config.json "
+    "routes") {
+  using pike::config::ProjectTrustStore;
+  using pike::config::TrustDecision;
+  using pike::frontend::ProviderManager;
+
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const auto paths = MakePaths(dir);
+  const ProviderManager mgr{paths};
+
+  pike::EventLoop loop;
+  pike::testing::LoopbackHttpServer server{
+      loop, [](std::string_view /*req*/) -> pike::testing::HttpResponseScript {
+        return pike::testing::HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "application/json"}},
+            .chunks = {R"({"data":[{"id":"proj-model-1"}]})"},
+        };
+      }};
+  REQUIRE(server.ok());
+
+  std::error_code ec;
+  std::filesystem::create_directories(dir.Path() + "/.pike", ec);
+  REQUIRE_FALSE(ec);
+  {
+    std::ofstream ofs(dir.Path() + "/.pike/config.json", std::ios::binary);
+    REQUIRE(ofs.good());
+    ofs << R"({"providers":{"proj_gw":{"protocol":"openai_chat_completions","base_url":")"
+        << server.BaseUrl() << R"(/v1"}}})";
+  }
+
+  auto has_proj_gw = [](const pike::frontend::ProviderListReport& rep) {
+    return std::any_of(rep.providers.begin(), rep.providers.end(),
+                       [](const pike::ai::ProviderStatus& st) {
+                         return st.name == "proj_gw";
+                       });
+  };
+
+  // Untrusted workspace: .pike/config.json route is NOT visible.
+  const auto untrusted_list = mgr.ListProviders();
+  REQUIRE(untrusted_list.has_value());
+  CHECK_FALSE(has_proj_gw(*untrusted_list));
+  CHECK_FALSE(mgr.LoginProvider("proj_gw", "sk-proj").has_value());
+
+  // Trust workspace in <config_dir>/trust.json -> route becomes visible across
+  // ListProviders, TestProvider, and LoginProvider.
+  const ProjectTrustStore trust_store{paths.config_dir};
+  REQUIRE(trust_store.Set(paths.cwd, TrustDecision::kTrusted).has_value());
+
+  const auto trusted_list = mgr.ListProviders();
+  REQUIRE(trusted_list.has_value());
+  CHECK(has_proj_gw(*trusted_list));
+
+  const auto tested = mgr.TestProvider("proj_gw", &loop);
+  REQUIRE(tested.has_value());
+  CHECK(tested->ok);
+  CHECK(tested->model_count == 1);
+
+  CHECK(mgr.LoginProvider("proj_gw", "sk-proj-token").has_value());
 }

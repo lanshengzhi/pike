@@ -328,8 +328,18 @@ class SessionCoordinator {
 
   // Metadata for the active model when the adapter is a routing runtime.
   // CompactionConfig::context_window_tokens is refreshed whenever SwitchModel
-  // succeeds.
+  // succeeds or RefreshModelMetadata() runs after catalog hot-reload.
   [[nodiscard]] std::optional<pike::ai::ModelInfo> CurrentModelInfo() const;
+
+  // Re-resolves the active model against the adapter after a live catalog or
+  // provider hot-reload, updating compaction context_window_tokens and
+  // publishing unknown-context-window diagnostics without restarting.
+  void RefreshModelMetadata();
+
+  // Clears the active model/provider selection on this session (e.g. when the
+  // last ready provider is removed during hot-reload) and publishes the cleared
+  // state to ReadModel subscribers.
+  void ClearActiveModel();
 
   // Subscribes to the stream. `queue_capacity` bounds the queued patch
   // backlog (0 uses Config::subscription_capacity); `live` optionally

@@ -357,3 +357,105 @@ TEST_CASE(
   CHECK(exec_res.stderr_text.find("context_window") != std::string::npos);
   CHECK(exec_res.stderr_text.find("config.json") != std::string::npos);
 }
+
+TEST_CASE(
+    "Cold pike exec probes /models before selecting bare CLI --model, "
+    "config.json default_model, and enabled_models") {
+  TempDir dir;
+  REQUIRE_FALSE(dir.Path().empty());
+  const std::string cfg_dir = dir.Path() + "/config";
+  const std::string data_dir = dir.Path() + "/data";
+  const std::string state_dir = dir.Path() + "/state";
+  const std::string cache_file = state_dir + "/model-catalog-cache.json";
+
+  const std::vector<std::string> base_env = {
+      "HOME=" + dir.Path(),           "PIKE_CONFIG_DIR=" + cfg_dir,
+      "PIKE_DATA_DIR=" + data_dir,    "PIKE_STATE_DIR=" + state_dir,
+      "PIKE_WORKSPACE=" + dir.Path(),
+  };
+
+  std::string last_post_body;
+  int models_hits = 0;
+  pike::EventLoop loop;
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
+        if (req.starts_with("GET ")) {
+          ++models_hits;
+          return pike::testing::HttpResponseScript{
+              .status = 200,
+              .headers = {{"Content-Type", "application/json"}},
+              .chunks = {R"({
+                "data": [
+                  {"id": "first-model", "context_window": 131072},
+                  {"id": "bare-cli-model", "context_window": 131072},
+                  {"id": "bare-default-model", "context_window": 131072},
+                  {"id": "scoped-only-model", "context_window": 131072}
+                ]
+              })"},
+          };
+        }
+        const std::size_t sep = req.find("\r\n\r\n");
+        last_post_body = sep != std::string_view::npos
+                             ? std::string{req.substr(sep + 4)}
+                             : std::string{};
+        return pike::testing::HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":"
+                 "\"cold-ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                 "data: [DONE]\n\n"},
+        };
+      }};
+  REQUIRE(server.ok());
+
+  // 1. Cold start (no cache) with bare discovered model via CLI --model.
+  REQUIRE(WriteText(
+      cfg_dir + "/config.json",
+      "{\"providers\":{\"local_gw\":{\"protocol\":\"openai_chat_completions\","
+      "\"base_url\":\"" +
+          server.BaseUrl() + "/v1\"}}}"));
+  (void)std::remove(cache_file.c_str());
+
+  const auto cli_bare = RunPikeOnLoop(
+      loop,
+      {"exec", "--no-session", "--no-mcp", "--model", "bare-cli-model", "hi"},
+      base_env, dir.Path());
+  CHECK(cli_bare.exit_code == 0);
+  CHECK(cli_bare.stdout_text.find("cold-ok") != std::string::npos);
+  CHECK(models_hits == 1);
+  CHECK(last_post_body.find("\"bare-cli-model\"") != std::string::npos);
+
+  // 2. Cold start (no cache) with bare discovered model via config.json
+  //    default_model.
+  REQUIRE(WriteText(
+      cfg_dir + "/config.json",
+      "{\"default_model\":\"bare-default-model\",\"providers\":{\"local_gw\":{"
+      "\"protocol\":\"openai_chat_completions\",\"base_url\":\"" +
+          server.BaseUrl() + "/v1\"}}}"));
+  (void)std::remove(cache_file.c_str());
+  last_post_body.clear();
+
+  const auto cfg_default = RunPikeOnLoop(
+      loop, {"exec", "--no-session", "--no-mcp", "hi"}, base_env, dir.Path());
+  CHECK(cfg_default.exit_code == 0);
+  CHECK(cfg_default.stdout_text.find("cold-ok") != std::string::npos);
+  CHECK(models_hits == 2);
+  CHECK(last_post_body.find("\"bare-default-model\"") != std::string::npos);
+
+  // 3. Cold start (no cache) honoring config.json enabled_models scope.
+  REQUIRE(WriteText(
+      cfg_dir + "/config.json",
+      "{\"enabled_models\":[\"local_gw/scoped-only-model\"],\"providers\":{"
+      "\"local_gw\":{\"protocol\":\"openai_chat_completions\",\"base_url\":\"" +
+          server.BaseUrl() + "/v1\"}}}"));
+  (void)std::remove(cache_file.c_str());
+  last_post_body.clear();
+
+  const auto cfg_scoped = RunPikeOnLoop(
+      loop, {"exec", "--no-session", "--no-mcp", "hi"}, base_env, dir.Path());
+  CHECK(cfg_scoped.exit_code == 0);
+  CHECK(cfg_scoped.stdout_text.find("cold-ok") != std::string::npos);
+  CHECK(models_hits == 3);
+  CHECK(last_post_body.find("\"scoped-only-model\"") != std::string::npos);
+}

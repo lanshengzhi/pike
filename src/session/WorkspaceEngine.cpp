@@ -1735,8 +1735,27 @@ Result<SessionCoordinator*> WorkspaceEngine::OpenSession(
 
 void WorkspaceEngine::UpdateBaseModel(std::string model, std::string provider) {
   impl_->config.base_session_config.model = std::move(model);
-  if (!provider.empty()) {
+  if (!provider.empty() || impl_->config.base_session_config.model.empty()) {
     impl_->config.base_session_config.provider = std::move(provider);
+  }
+}
+
+void WorkspaceEngine::RefreshSessionModelMetadata() {
+  for (const auto& entry : impl_->sessions) {
+    if (entry->coordinator) {
+      entry->coordinator->RefreshModelMetadata();
+    }
+  }
+}
+
+void WorkspaceEngine::ClearActiveModels() {
+  impl_->config.base_session_config.model.clear();
+  impl_->config.base_session_config.provider.clear();
+  impl_->config.base_session_config.compaction.context_window_tokens = 0;
+  for (const auto& entry : impl_->sessions) {
+    if (entry->coordinator && !entry->coordinator->HasActiveWork()) {
+      entry->coordinator->ClearActiveModel();
+    }
   }
 }
 

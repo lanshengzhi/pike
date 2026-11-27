@@ -1245,6 +1245,132 @@ TEST_CASE(
     CHECK((*runtime)->ModelIds() == std::vector<std::string>{"mock/a"});
     (void)op;
   }
+
+  SUBCASE(
+      "declared reasoning_levels: [] in config.json overrides cached and "
+      "heuristic reasoning levels") {
+    REQUIRE(WriteFile(agent_dir + "/config.json", R"({
+      "default_model": "local_gw/claude-sonnet-4-5",
+      "providers": {
+        "local_gw": {
+          "protocol": "openai_chat_completions",
+          "base_url": "http://127.0.0.1:8000/v1",
+          "models": [
+            {
+              "id": "claude-sonnet-4-5",
+              "reasoning_levels": []
+            }
+          ]
+        }
+      }
+    })"));
+    REQUIRE(WriteFile(pike::config::ModelCatalogCachePath(state_dir), R"({
+      "version": 1,
+      "providers": {
+        "local_gw": {
+          "endpoint_url": "http://127.0.0.1:8000/v1/models",
+          "fetched_at_unix_sec": 4102444800,
+          "models": [
+            {
+              "id": "claude-sonnet-4-5",
+              "has_explicit_reasoning": true,
+              "reasoning_levels": ["low", "medium", "high"],
+              "context_window": 200000
+            }
+          ]
+        }
+      }
+    })"));
+
+    FrontendRuntime::Options opts;
+    opts.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tools.no_mcp = true;
+    opts.offline = true;
+    auto runtime = FrontendRuntime::Open(std::move(opts));
+    REQUIRE(runtime.has_value());
+
+    const auto info = (*runtime)->CurrentModelInfo();
+    REQUIRE(info.has_value());
+    CHECK(info->id == "claude-sonnet-4-5");
+    CHECK(info->reasoning_levels.empty());
+    CHECK(info->reasoning_provenance ==
+          pike::ai::MetadataProvenance::kDeclared);
+    CHECK((*runtime)->AvailableThinkingLevels() ==
+          std::vector<pike::ai::ThinkingLevel>{pike::ai::ThinkingLevel::kOff});
+  }
+
+  SUBCASE(
+      "ReloadProviders propagates updated context_window to active session "
+      "compaction diagnostics and clears stale model when last provider is "
+      "removed") {
+    REQUIRE(WriteFile(agent_dir + "/config.json", R"({
+      "default_model": "local_gw/opaque-model",
+      "providers": {
+        "local_gw": {
+          "protocol": "openai_chat_completions",
+          "base_url": "http://127.0.0.1:8000/v1",
+          "models": [
+            {
+              "id": "opaque-model"
+            }
+          ]
+        }
+      }
+    })"));
+
+    FrontendRuntime::Options opts;
+    opts.session = pike::session::SessionOpenSpec::InMemory();
+    opts.tools.no_mcp = true;
+    opts.offline = true;
+    auto runtime = FrontendRuntime::Open(std::move(opts));
+    REQUIRE(runtime.has_value());
+
+    auto has_compaction_warning = [](const pike::session::ReadModelBase& snap) {
+      for (const auto& d : snap.resources.diagnostics) {
+        if (d.scope == "compaction") {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    CHECK((*runtime)->ActiveModel() == "local_gw/opaque-model");
+    CHECK((*runtime)->Session().Snapshot().model == "local_gw/opaque-model");
+    CHECK(has_compaction_warning((*runtime)->Session().Snapshot()));
+
+    // Update config.json to declare context_window and hot-reload in place.
+    REQUIRE(WriteFile(agent_dir + "/config.json", R"({
+      "default_model": "local_gw/opaque-model",
+      "providers": {
+        "local_gw": {
+          "protocol": "openai_chat_completions",
+          "base_url": "http://127.0.0.1:8000/v1",
+          "models": [
+            {
+              "id": "opaque-model",
+              "context_window": 131072
+            }
+          ]
+        }
+      }
+    })"));
+    REQUIRE((*runtime)->ReloadProviders().has_value());
+    REQUIRE((*runtime)->CurrentModelInfo().has_value());
+    CHECK((*runtime)->CurrentModelInfo()->context_window == 131072);
+    CHECK_FALSE(has_compaction_warning((*runtime)->Session().Snapshot()));
+
+    // Remove the last ready provider and hot-reload -> active model/provider
+    // must be cleared across FrontendRuntime, WorkspaceEngine, and ReadModel.
+    REQUIRE(WriteFile(agent_dir + "/config.json", R"({})"));
+    REQUIRE((*runtime)->ReloadProviders().has_value());
+    CHECK((*runtime)->AvailableModels().empty());
+    CHECK((*runtime)->ActiveModel().empty());
+    CHECK((*runtime)->ProviderName().empty());
+    CHECK((*runtime)->Session().Snapshot().model.empty());
+    CHECK((*runtime)->Session().Snapshot().provider.empty());
+    CHECK((*runtime)->Engine().BaseSessionConfig().model.empty());
+    CHECK((*runtime)->Engine().BaseSessionConfig().provider.empty());
+  }
 }
 
 TEST_CASE("McpCommand: add/list/remove/logout parity flags and JSON output") {

@@ -331,34 +331,6 @@ std::string ResolveModelsEndpointUrl(const ProviderRouteConfig& route) {
                           "/models");
 }
 
-std::vector<ThinkingLevel> InferFallbackReasoning(std::string_view model_id,
-                                                  ProviderProtocol protocol) {
-  const std::string lower = ToLowerAscii(model_id);
-  if (lower.find("claude-3-7") != std::string::npos ||
-      lower.find("claude-sonnet-4") != std::string::npos ||
-      lower.find("claude-opus-4") != std::string::npos ||
-      lower.find("claude-haiku-4") != std::string::npos ||
-      lower.find("gemini-2.5") != std::string::npos ||
-      lower.find("gemini-3") != std::string::npos) {
-    return ThinkingLevelsUpTo(ThinkingLevel::kMax);
-  }
-  if (lower.starts_with("gpt-5") || lower.starts_with("o1") ||
-      lower.starts_with("o3") || lower.starts_with("o4") ||
-      lower.find("/gpt-5") != std::string::npos ||
-      lower.find("/o1") != std::string::npos ||
-      lower.find("/o3") != std::string::npos ||
-      lower.find("/o4") != std::string::npos ||
-      lower.find("deepseek-r1") != std::string::npos ||
-      lower.find("qwq") != std::string::npos) {
-    return ThinkingLevelsUpTo(ThinkingLevel::kHigh);
-  }
-  if (protocol == ProviderProtocol::kAnthropicMessages ||
-      protocol == ProviderProtocol::kOpenAiResponses) {
-    return ThinkingLevelsUpTo(ThinkingLevel::kHigh);
-  }
-  return {};
-}
-
 std::optional<std::vector<ParsedCatalogEntry>> ParseRemoteCatalogPayload(
     std::string_view provider_name, ProviderProtocol protocol,
     std::string_view body) {

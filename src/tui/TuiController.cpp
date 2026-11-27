@@ -580,6 +580,23 @@ void TuiController::HandleSessionReplaced(
   UpdateProgramStatus();
 }
 
+void TuiController::HandleSessionSettingsChanged(
+    const pike::session::SessionSettingsChanged& payload) {
+  if (payload.model.has_value() || payload.provider.has_value()) {
+    RefreshStartupHeader();
+  }
+  if (payload.user_settings.has_value()) {
+    hide_thinking_ = payload.user_settings->tui.hide_thinking_block;
+    ApplySettingsAndResources(/*is_reload=*/true);
+    if (overlays_.Kind() == OverlayKind::kSettings) {
+      const pike::config::Settings& eff = EffectiveSettings();
+      overlays_.RefreshSettingsOverlay(BuildSettingsItems(),
+                                       eff.tui.model_thinking_levels,
+                                       eff.default_thinking.value_or("off"));
+    }
+  }
+}
+
 void TuiController::HandleMcpStateUpdated(
     const pike::session::McpStateUpdated& payload) {
   if (!payload.status_message.empty()) {
@@ -723,16 +740,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
           HandleMcpStateUpdated(payload);
         } else if constexpr (std::is_same_v<
                                  T, pike::session::SessionSettingsChanged>) {
-          if (payload.user_settings.has_value()) {
-            hide_thinking_ = payload.user_settings->tui.hide_thinking_block;
-            ApplySettingsAndResources(/*is_reload=*/true);
-            if (overlays_.Kind() == OverlayKind::kSettings) {
-              const pike::config::Settings& eff = EffectiveSettings();
-              overlays_.RefreshSettingsOverlay(
-                  BuildSettingsItems(), eff.tui.model_thinking_levels,
-                  eff.default_thinking.value_or("off"));
-            }
-          }
+          HandleSessionSettingsChanged(payload);
         } else if constexpr (std::is_same_v<T, pike::session::SessionClosed>) {
           host_.SetKeepAwake(false);
           ClearOAuthBlocked();

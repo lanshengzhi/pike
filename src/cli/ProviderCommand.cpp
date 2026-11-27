@@ -957,7 +957,6 @@ struct ParsedAddFlags {
   std::optional<std::string> api_key_env{};
   bool no_auth{false};
   bool allow_insecure_http{false};
-  bool skip_probe{false};
   std::optional<std::string> default_model{};
 };
 
@@ -1015,10 +1014,6 @@ bool ParseAddFlags(std::span<const std::string_view> args, ParsedAddFlags& out,
     }
     if (arg == "--allow-insecure-http") {
       out.allow_insecure_http = true;
-      continue;
-    }
-    if (arg == "--skip-probe") {
-      out.skip_probe = true;
       continue;
     }
     if (MatchesOption(arg, "--default-model")) {
@@ -1147,7 +1142,7 @@ int CmdAdd(std::span<const std::string_view> args,
   const bool env_var_set =
       auth_mode == ProviderAuthMode::kEnvVar && IsEnvVarNonEmpty(resolved_env);
   const bool should_probe =
-      !flags.skip_probe && !IsOfflineEnv() &&
+      !IsOfflineEnv() &&
       (auth_mode == ProviderAuthMode::kStoredKey ||
        auth_mode == ProviderAuthMode::kNoAuth || env_var_set);
 
@@ -1173,7 +1168,7 @@ int CmdAdd(std::span<const std::string_view> args,
     }
     PrintProbeSuccess(*probed, out);
   } else if (auth_mode == ProviderAuthMode::kEnvVar && !env_var_set &&
-             !flags.skip_probe && !IsOfflineEnv()) {
+             !IsOfflineEnv()) {
     EmitOut("Note: skipped live /models probe because environment variable '" +
                 resolved_env + "' is not currently set.",
             out);

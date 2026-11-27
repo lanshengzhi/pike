@@ -202,6 +202,8 @@ class TuiController final : public OverlayHost {
   void HandleRunFinished(const pike::session::RunFinished& payload);
   void HandleSessionReplaced(const pike::session::SessionReplaced& payload);
   void HandleMcpStateUpdated(const pike::session::McpStateUpdated& payload);
+  void HandleSessionSettingsChanged(
+      const pike::session::SessionSettingsChanged& payload);
   void HandleCompactionFinished(
       const pike::session::CompactionFinished& payload);
   void OnEvent(const pike::session::ReadModelEvent& event);
@@ -329,6 +331,7 @@ class TuiController final : public OverlayHost {
   [[nodiscard]] std::vector<ProviderOverlayEntry> BuildProviderOverlayEntries(
       std::string* warning_out = nullptr) const;
   void CancelPendingProviderOps() noexcept;
+  void SwitchRemoteToFirstAvailableModelIfIdle();
   void ReloadProvidersAsync(bool refresh_catalog, std::string status_banner,
                             bool is_error, bool is_success);
   void OnCatalogUpdated();

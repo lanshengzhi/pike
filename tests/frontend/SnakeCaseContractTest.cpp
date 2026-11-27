@@ -212,7 +212,8 @@ TEST_CASE("Contract: Pike-owned JSON wire schemas strictly use snake_case") {
                     .context_window = 200000,
                     .max_output_tokens = 16384,
                     .input_modalities = {"text", "image"},
-                    .reasoning_levels = {"low", "high", "xhigh"},
+                    .reasoning_levels =
+                        std::vector<std::string>{"low", "high", "xhigh"},
                     .pricing =
                         pike::config::DeclaredModelPricingConfig{
                             .input_per_million = 3.0,

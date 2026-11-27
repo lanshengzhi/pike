@@ -397,7 +397,7 @@ TEST_CASE(
           };
         }
         // Broken local endpoint returns 503; refresh must still succeed and
-        // retain extra_models + built-in catalog entries!
+        // retain declared_models!
         return pike::testing::HttpResponseScript{
             .status = 503,
             .headers = {{"Content-Type", "application/json"}},
@@ -420,13 +420,12 @@ TEST_CASE(
   cfg.providers["broken_vllm"] = ProviderRouteConfig{
       .protocol = ProviderProtocol::kOpenAiChatCompletions,
       .base_url = server.BaseUrl() + "/broken/v1",
-      .extra_models = {pike::ai::ModelInfo{
-          .id = "fallback-coder",
-          .name = "Fallback Coder",
-          .provider = "broken_vllm",
-          .context_window = 32768,
-      }},
   };
+  cfg.declared_models["broken_vllm"] = {pike::ai::DeclaredModelEntry{
+      .id = "fallback-coder",
+      .name = "Fallback Coder",
+      .context_window = 32768,
+  }};
 
   ModelRouter router{*http, std::move(cfg)};
 
@@ -480,7 +479,7 @@ TEST_CASE(
   }
 
   // Uncredentialed presets are NOT seeded into
-  // CatalogModels()/AvailableModels(), while broken_vllm's extra_models
+  // CatalogModels()/AvailableModels(), while broken_vllm's declared_models
   // survived intact!
   for (const auto& m : router.CatalogModels()) {
     CHECK(m.provider != "anthropic");
