@@ -2,6 +2,7 @@
 
 #include <glaze/glaze.hpp>
 
+#include "pike/config/ProviderCredentialStore.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/frontend/ReadModelWireCodec.hpp"
 #include "pike/session/ReadModel.hpp"
@@ -196,6 +197,31 @@ TEST_CASE("Contract: Pike-owned JSON wire schemas strictly use snake_case") {
     patch.markdown_mermaid = "streaming";
     patch.enabled_models =
         std::vector<std::string>{"anthropic/claude-sonnet-4-5"};
+    patch.providers["local_gateway"] = pike::config::ProviderEndpointConfig{
+        .protocol = "openai_chat_completions",
+        .base_url = "http://127.0.0.1:4000/v1",
+        .api_key_env = "LOCAL_GATEWAY_KEY",
+        .extra_headers = {{"x_custom_header", "value"}},
+        .models =
+            {
+                pike::config::DeclaredModelConfig{
+                    .id = "gw-pro",
+                    .name = "Gateway Pro",
+                    .context_window = 200000,
+                    .max_output_tokens = 16384,
+                    .input_modalities = {"text", "image"},
+                    .reasoning_levels = {"low", "high", "xhigh"},
+                    .pricing =
+                        pike::config::DeclaredModelPricingConfig{
+                            .input_per_million = 3.0,
+                            .output_per_million = 15.0,
+                            .cache_read_per_million = 0.3,
+                            .cache_write_per_million = 3.75,
+                            .cache_write_1h_per_million = 6.0,
+                        },
+                },
+            },
+    };
 
     const auto status =
         pike::config::UpdateUserSettings(tmp_dir.string(), patch);
@@ -206,6 +232,27 @@ TEST_CASE("Contract: Pike-owned JSON wire schemas strictly use snake_case") {
     std::ostringstream oss;
     oss << ifs.rdbuf();
     AssertJsonSnakeCase("config.json", oss.str());
+
+    fs::remove_all(tmp_dir, ec);
+  }
+
+  SUBCASE("ProviderCredentialStore persisted provider-credentials.json") {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path tmp_dir =
+        fs::temp_directory_path(ec) /
+        ("pike-snake-case-creds-" + std::to_string(::getpid()));
+    REQUIRE(!ec);
+    fs::remove_all(tmp_dir, ec);
+
+    const pike::config::ProviderCredentialStore store{tmp_dir.string()};
+    REQUIRE(store.Set("local_gateway", "sk-test-token").has_value());
+
+    std::ifstream ifs(store.path());
+    REQUIRE(ifs.good());
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    AssertJsonSnakeCase("provider-credentials.json", oss.str());
 
     fs::remove_all(tmp_dir, ec);
   }

@@ -128,10 +128,14 @@ TEST_CASE(
           tmp.Path() + "/.local/share/pike/pike.db");
     CHECK(pike::config::McpCredentialsPath(*data) ==
           tmp.Path() + "/.local/share/pike/mcp-credentials.json");
+    CHECK(pike::config::ProviderCredentialsPath(*data) ==
+          tmp.Path() + "/.local/share/pike/provider-credentials.json");
     CHECK(pike::config::ArtifactsDir(*state) ==
           tmp.Path() + "/.local/state/pike/artifacts");
     CHECK(pike::config::SnapshotsDir(*state) ==
           tmp.Path() + "/.local/state/pike/snapshots");
+    CHECK(pike::config::ModelCatalogCachePath(*state) ==
+          tmp.Path() + "/.local/state/pike/model-catalog-cache.json");
     CHECK(pike::config::DaemonSocketPath(*rt) == *rt + "/daemon.sock");
   }
 
@@ -517,6 +521,263 @@ TEST_CASE(
   REQUIRE(std::fclose(f) == 0);
   raw.resize(n);
   CHECK(raw.find("\"custom_user_note\"") != std::string::npos);
+}
+
+TEST_CASE(
+    "Config Settings: parses providers.<name>.models Wire Struct and warns on "
+    "unknown nested model keys") {
+  TempDir tmp;
+  const std::string config_dir = tmp.Path() + "/config";
+  const std::string project_dir = tmp.Path() + "/project";
+
+  SUBCASE(
+      "parses declared models with full, omitted, and explicit-free pricing") {
+    WriteFile(config_dir + "/config.json", R"({
+      "providers": {
+        "local_gw": {
+          "protocol": "openai_chat_completions",
+          "base_url": "http://127.0.0.1:4000/v1",
+          "models": [
+            {
+              "id": "gw-pro",
+              "name": "Gateway Pro",
+              "context_window": 200000,
+              "max_output_tokens": 16384,
+              "input_modalities": ["text", "image"],
+              "reasoning_levels": ["low", "medium", "high", "xhigh"],
+              "pricing": {
+                "input_per_million": 3.5,
+                "output_per_million": 15.0,
+                "cache_read_per_million": 0.3,
+                "cache_write_per_million": 3.75,
+                "cache_write_1h_per_million": 6.0
+              }
+            },
+            {
+              "id": "gw-unknown-price",
+              "context_window": 128000
+            },
+            {
+              "id": "gw-free",
+              "name": "Gateway Free",
+              "context_window": 65536,
+              "max_output_tokens": 8192,
+              "pricing": {
+                "input_per_million": 0.0,
+                "output_per_million": 0.0
+              }
+            }
+          ]
+        }
+      }
+    })");
+
+    const auto loaded =
+        pike::config::LoadSettings(project_dir, config_dir, false);
+    CHECK(loaded.diagnostics.empty());
+    REQUIRE(loaded.merged.providers.count("local_gw") == 1);
+    const auto& models = loaded.merged.providers.at("local_gw").models;
+    REQUIRE(models.size() == 3);
+
+    CHECK(models[0].id == "gw-pro");
+    CHECK(models[0].name == "Gateway Pro");
+    CHECK(models[0].context_window == 200000);
+    CHECK(models[0].max_output_tokens == 16384);
+    CHECK(models[0].input_modalities ==
+          std::vector<std::string>{"text", "image"});
+    CHECK(models[0].reasoning_levels ==
+          std::vector<std::string>{"low", "medium", "high", "xhigh"});
+    REQUIRE(models[0].pricing.has_value());
+    CHECK(models[0].pricing->input_per_million == doctest::Approx(3.5));
+    CHECK(models[0].pricing->output_per_million == doctest::Approx(15.0));
+    CHECK(models[0].pricing->cache_read_per_million == doctest::Approx(0.3));
+    CHECK(models[0].pricing->cache_write_per_million == doctest::Approx(3.75));
+    REQUIRE(models[0].pricing->cache_write_1h_per_million.has_value());
+    CHECK(*models[0].pricing->cache_write_1h_per_million ==
+          doctest::Approx(6.0));
+
+    CHECK(models[1].id == "gw-unknown-price");
+    CHECK(models[1].name.empty());
+    CHECK(models[1].context_window == 128000);
+    CHECK(models[1].max_output_tokens == 0);
+    CHECK(models[1].input_modalities.empty());
+    CHECK(models[1].reasoning_levels.empty());
+    CHECK_FALSE(models[1].pricing.has_value());
+
+    CHECK(models[2].id == "gw-free");
+    REQUIRE(models[2].pricing.has_value());
+    CHECK(models[2].pricing->input_per_million == doctest::Approx(0.0));
+    CHECK(models[2].pricing->output_per_million == doctest::Approx(0.0));
+    CHECK_FALSE(models[2].pricing->cache_write_1h_per_million.has_value());
+  }
+
+  SUBCASE("emits warnings for unknown keys inside providers.<name>.models[]") {
+    WriteFile(config_dir + "/config.json", R"({
+      "providers": {
+        "local_gw": {
+          "protocol": "openai_chat_completions",
+          "base_url": "http://127.0.0.1:4000/v1",
+          "models": [
+            {
+              "id": "gw-pro",
+              "contextWindow": 200000,
+              "pricing": {
+                "input_per_million": 1.0,
+                "inputPerMillion": 2.0
+              }
+            }
+          ]
+        }
+      }
+    })");
+
+    const auto loaded =
+        pike::config::LoadSettings(project_dir, config_dir, false);
+    REQUIRE(loaded.merged.providers.count("local_gw") == 1);
+    REQUIRE(loaded.merged.providers.at("local_gw").models.size() == 1);
+    CHECK(loaded.merged.providers.at("local_gw").models[0].id == "gw-pro");
+    REQUIRE(loaded.diagnostics.size() == 2);
+    CHECK(loaded.diagnostics[0].severity ==
+          pike::config::DiagnosticSeverity::kWarning);
+    CHECK(loaded.diagnostics[0].message.find(
+              "providers.local_gw.models[0].contextWindow") !=
+          std::string::npos);
+    CHECK(loaded.diagnostics[1].severity ==
+          pike::config::DiagnosticSeverity::kWarning);
+    CHECK(loaded.diagnostics[1].message.find(
+              "providers.local_gw.models[0].pricing.inputPerMillion") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE(
+    "Config UpdateUserSettings: upserts and removes provider routes with "
+    "declared models while preserving unrelated keys and writing no secrets") {
+  TempDir tmp;
+  const std::string config_dir = tmp.Path() + "/config";
+  const std::string project_dir = tmp.Path() + "/project";
+
+  WriteFile(config_dir + "/config.json", R"({
+    "default_model": "keep_provider/m0",
+    "custom_user_note": "keep-me",
+    "providers": {
+      "keep_provider": {
+        "protocol": "anthropic_messages",
+        "base_url": "http://127.0.0.1:8080"
+      }
+    }
+  })");
+
+  // 1. Add a new provider with declared models and pricing.
+  pike::config::ProviderEndpointConfig gw_cfg{
+      .protocol = "openai_chat_completions",
+      .base_url = "http://127.0.0.1:4000/v1",
+      .api_key_env = "LOCAL_GW_TOKEN",
+      .extra_headers = {{"X-Gateway-Mode", "dev"}},
+      .models =
+          {
+              pike::config::DeclaredModelConfig{
+                  .id = "gw-pro",
+                  .name = "Gateway Pro",
+                  .context_window = 200000,
+                  .max_output_tokens = 16384,
+                  .input_modalities = {"text", "image"},
+                  .reasoning_levels = {"low", "medium", "high", "xhigh"},
+                  .pricing =
+                      pike::config::DeclaredModelPricingConfig{
+                          .input_per_million = 3.0,
+                          .output_per_million = 15.0,
+                          .cache_read_per_million = 0.3,
+                          .cache_write_per_million = 3.75,
+                          .cache_write_1h_per_million = 6.0,
+                      },
+              },
+              pike::config::DeclaredModelConfig{
+                  .id = "gw-bare",
+                  .context_window = 64000,
+              },
+          },
+  };
+
+  pike::config::UserSettingsPatch add_patch;
+  add_patch.providers["local_gw"] = gw_cfg;
+  REQUIRE(pike::config::UpdateUserSettings(config_dir, add_patch).has_value());
+
+  const auto after_add =
+      pike::config::LoadSettings(project_dir, config_dir, false);
+  REQUIRE(after_add.merged.providers.count("keep_provider") == 1);
+  REQUIRE(after_add.merged.providers.count("local_gw") == 1);
+  CHECK(after_add.merged.providers.at("local_gw") == gw_cfg);
+  // Only the unknown custom_user_note emits a warning; declared models are
+  // clean.
+  REQUIRE(after_add.diagnostics.size() == 1);
+  CHECK(after_add.diagnostics[0].message.find("custom_user_note") !=
+        std::string::npos);
+
+  // Verify raw config.json preserves unrelated keys and contains no secret key
+  // field.
+  auto read_raw_config = [&]() {
+    std::FILE* f = std::fopen((config_dir + "/config.json").c_str(), "rb");
+    REQUIRE(f != nullptr);
+    std::string raw(16384, '\0');
+    const std::size_t n = std::fread(raw.data(), 1, raw.size(), f);
+    REQUIRE(std::fclose(f) == 0);
+    raw.resize(n);
+    return raw;
+  };
+  const std::string raw_after_add = read_raw_config();
+  CHECK(raw_after_add.find("\"custom_user_note\"") != std::string::npos);
+  CHECK(raw_after_add.find("\"api_key_env\"") != std::string::npos);
+  CHECK(raw_after_add.find("\"api_key\"") == std::string::npos);
+
+  // 2. Update existing provider route (replaces fields cleanly).
+  pike::config::ProviderEndpointConfig updated_gw{
+      .protocol = "openai_responses",
+      .base_url = "http://127.0.0.1:4001/v1",
+      .models =
+          {
+              pike::config::DeclaredModelConfig{
+                  .id = "gw-v2",
+                  .context_window = 128000,
+              },
+          },
+  };
+  pike::config::UserSettingsPatch update_patch;
+  update_patch.providers["local_gw"] = updated_gw;
+  REQUIRE(
+      pike::config::UpdateUserSettings(config_dir, update_patch).has_value());
+
+  const auto after_update =
+      pike::config::LoadSettings(project_dir, config_dir, false);
+  REQUIRE(after_update.merged.providers.count("local_gw") == 1);
+  CHECK(after_update.merged.providers.at("local_gw") == updated_gw);
+  CHECK(after_update.merged.providers.count("keep_provider") == 1);
+
+  // 3. Remove local_gw while keeping keep_provider.
+  pike::config::UserSettingsPatch remove_one;
+  remove_one.providers["local_gw"] = std::nullopt;
+  REQUIRE(pike::config::UpdateUserSettings(config_dir, remove_one).has_value());
+
+  const auto after_remove_one =
+      pike::config::LoadSettings(project_dir, config_dir, false);
+  CHECK(after_remove_one.merged.providers.count("local_gw") == 0);
+  CHECK(after_remove_one.merged.providers.count("keep_provider") == 1);
+
+  // 4. Remove last provider and clear default_model; unrelated keys survive.
+  pike::config::UserSettingsPatch remove_last;
+  remove_last.providers["keep_provider"] = std::nullopt;
+  remove_last.clear_default_model = true;
+  REQUIRE(
+      pike::config::UpdateUserSettings(config_dir, remove_last).has_value());
+
+  const auto after_remove_last =
+      pike::config::LoadSettings(project_dir, config_dir, false);
+  CHECK(after_remove_last.merged.providers.empty());
+  CHECK_FALSE(after_remove_last.merged.default_model.has_value());
+  const std::string raw_after_last = read_raw_config();
+  CHECK(raw_after_last.find("\"providers\"") == std::string::npos);
+  CHECK(raw_after_last.find("\"default_model\"") == std::string::npos);
+  CHECK(raw_after_last.find("\"custom_user_note\"") != std::string::npos);
 }
 
 TEST_CASE(

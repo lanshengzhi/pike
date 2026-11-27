@@ -92,8 +92,10 @@ inline constexpr std::string_view kProjectConfigDirName = ".pike";
 // Data / State / Runtime locations.
 [[nodiscard]] std::string DatabasePath(std::string_view data_dir);
 [[nodiscard]] std::string McpCredentialsPath(std::string_view data_dir);
+[[nodiscard]] std::string ProviderCredentialsPath(std::string_view data_dir);
 [[nodiscard]] std::string ArtifactsDir(std::string_view state_dir);
 [[nodiscard]] std::string SnapshotsDir(std::string_view state_dir);
+[[nodiscard]] std::string ModelCatalogCachePath(std::string_view state_dir);
 [[nodiscard]] std::string DaemonSocketPath(std::string_view runtime_dir);
 
 }  // namespace pike::config
