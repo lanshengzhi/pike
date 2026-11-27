@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelRouter.hpp"
 #include "pike/ai/StreamEvent.hpp"
 #include "pike/support/EventLoop.hpp"
@@ -10,17 +11,22 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <unistd.h>
 #include <utility>
 #include <variant>
 
 namespace {
 
-using pike::ai::BuiltinCatalog;
+using pike::ai::DeclaredModelEntry;
 using pike::ai::InferenceRequest;
 using pike::ai::MessageRole;
+using pike::ai::MetadataProvenance;
+using pike::ai::ModelCatalog;
 using pike::ai::ModelMessage;
 using pike::ai::ModelRouter;
 using pike::ai::ProviderProtocol;
@@ -60,9 +66,6 @@ class ScopedEnv {
 TEST_CASE(
     "ModelRouter routes <provider>/<model>, clamps thinking, resolves lazy API "
     "keys, and streams multi-protocol loopback") {
-  const auto& builtin = BuiltinCatalog();
-  CHECK(!builtin.empty());
-
   pike::EventLoop loop;
   auto http = pike::HttpClient::Create(loop);
   REQUIRE(http.has_value());
@@ -476,8 +479,13 @@ TEST_CASE(
     CHECK(m.id != "text-embedding-004");
   }
 
-  // Built-in anthropic catalog and broken_vllm's extra_models survived intact!
-  CHECK(router.ResolveModel("anthropic/claude-sonnet-4-5").has_value());
+  // Uncredentialed presets are NOT seeded into
+  // CatalogModels()/AvailableModels(), while broken_vllm's extra_models
+  // survived intact!
+  for (const auto& m : router.CatalogModels()) {
+    CHECK(m.provider != "anthropic");
+    CHECK(m.provider != "openai");
+  }
   const auto fb = router.ResolveModel("broken_vllm/fallback-coder");
   REQUIRE(fb.has_value());
   CHECK(fb->context_window == 32768);
@@ -1041,4 +1049,162 @@ TEST_CASE(
     REQUIRE(m.has_value());
     CHECK(!m->pricing.has_value());
   }
+}
+
+TEST_CASE(
+    "ModelRouter backed by ModelCatalog: zero-provider defaults, cache "
+    "metadata, targeted refresh, and in-place ReloadConfig") {
+  ScopedEnv clear_ant{"ANTHROPIC_API_KEY", std::nullopt};
+  ScopedEnv clear_oai{"OPENAI_API_KEY", std::nullopt};
+  ScopedEnv clear_gem{"GEMINI_API_KEY", std::nullopt};
+  ScopedEnv clear_goog{"GOOGLE_API_KEY", std::nullopt};
+  ScopedEnv clear_or{"OPENROUTER_API_KEY", std::nullopt};
+
+  pike::EventLoop loop;
+  auto http = pike::HttpClient::Create(loop);
+  REQUIRE(http.has_value());
+
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path tmp_dir =
+      fs::temp_directory_path(ec) /
+      ("pike-router-catalog-test-" + std::to_string(::getpid()));
+  REQUIRE(!ec);
+  fs::remove_all(tmp_dir, ec);
+  fs::create_directories(tmp_dir, ec);
+  REQUIRE(!ec);
+  const std::string cache_path =
+      (tmp_dir / "model-catalog-cache.json").string();
+
+  std::string current_reply = "reply-v1";
+  std::string current_models_json = R"({
+    "data": [
+      {"id": "gw-alpha", "context_window": 131072, "max_output_tokens": 16384}
+    ]
+  })";
+  pike::testing::LoopbackHttpServer server{
+      loop, [&](std::string_view req) -> pike::testing::HttpResponseScript {
+        const auto nl = req.find("\r\n");
+        const std::string first_line{req.substr(0, nl)};
+        if (first_line.starts_with("GET ")) {
+          return pike::testing::HttpResponseScript{
+              .status = 200,
+              .headers = {{"Content-Type", "application/json"},
+                          {"ETag", "\"etag-v1\""}},
+              .chunks = {current_models_json},
+          };
+        }
+        return pike::testing::HttpResponseScript{
+            .status = 200,
+            .headers = {{"Content-Type", "text/event-stream"}},
+            .chunks =
+                {"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
+                 current_reply +
+                 "\"},\"finish_reason\":\"stop\"}]}\n\n"
+                 "data: [DONE]\n\n"},
+        };
+      }};
+  REQUIRE(server.ok());
+
+  // 1. Zero ready providers: empty AvailableModels/ActiveModel, never
+  // fabricates anthropic/claude-sonnet-4-5, and StartStream emits actionable
+  // onboarding hint.
+  ModelRouter router{*http, ModelRouter::Config{}};
+  CHECK(router.AvailableModels().empty());
+  CHECK(router.CatalogModels().empty());
+  CHECK(router.ActiveModel().empty());
+  CHECK(router.ActiveProvider().empty());
+  const auto initial_statuses = router.ProviderStatuses();
+  REQUIRE(initial_statuses.size() == 4);
+  for (const auto& st : initial_statuses) {
+    CHECK(st.is_preset);
+    CHECK(!st.ready);
+  }
+  {
+    InferenceRequest req;
+    req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "hi"}};
+    auto started = router.StartStream(req, {}, {});
+    REQUIRE(!started.has_value());
+    CHECK(started.error().message.find("pike provider add") !=
+          std::string::npos);
+  }
+
+  // 2. ReloadConfig in place (keeping the same ModelRouter& address!) wires
+  // stored credentials, declared models, and disk cache cleanly.
+  const ModelRouter* router_addr = &router;
+  std::int64_t now_sec = 1'700'000'000;
+  ModelRouter::Config reloaded_cfg;
+  reloaded_cfg.providers["gw"] = ProviderRouteConfig{
+      .protocol = ProviderProtocol::kOpenAiChatCompletions,
+      .base_url = server.BaseUrl() + "/v1",
+  };
+  reloaded_cfg.declared_models["gw"] = {
+      DeclaredModelEntry{
+          .id = "declared-only",
+          .name = "Declared Only",
+          .context_window = 65536,
+          .max_output_tokens = 8192,
+      },
+  };
+  reloaded_cfg.cache_path = cache_path;
+  reloaded_cfg.cache_ttl = std::chrono::seconds{600};
+  reloaded_cfg.clock = [&now_sec]() { return now_sec; };
+  router.ReloadConfig(std::move(reloaded_cfg));
+  CHECK(&router == router_addr);
+
+  CHECK(!router.HasProviderCache("gw"));
+  CHECK(router.IsProviderCacheStale("gw"));
+  REQUIRE(router.AvailableModels().size() == 1);
+  CHECK(router.AvailableModels()[0].id == "declared-only");
+  CHECK(router.AvailableModels()[0].provenance ==
+        MetadataProvenance::kDeclared);
+  CHECK(router.ActiveProvider() == "gw");
+  CHECK(router.ActiveModel() == "declared-only");
+
+  // 3. Targeted single-provider refresh populates cache and makes it fresh.
+  std::optional<pike::Result<pike::ai::CatalogRefreshReport>> refresh_report;
+  auto op = router.StartRefreshProvider(
+      "gw",
+      [&](pike::Result<pike::ai::CatalogRefreshReport> r) {
+        refresh_report = std::move(r);
+      },
+      pike::ai::CatalogRefreshOptions{.force_refresh = true});
+  REQUIRE(op.op != 0);
+  REQUIRE(loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
+              .has_value());
+  REQUIRE(refresh_report.has_value());
+  REQUIRE(refresh_report->has_value());
+  CHECK(router.HasProviderCache("gw"));
+  CHECK(!router.IsProviderCacheStale("gw"));
+  const auto alpha = router.ResolveModel("gw/gw-alpha");
+  REQUIRE(alpha.has_value());
+  CHECK(alpha->context_window == 131072);
+  CHECK(alpha->provenance == MetadataProvenance::kDiscovered);
+
+  // Advancing clock past TTL marks cache stale.
+  now_sec += 601;
+  CHECK(router.IsProviderCacheStale("gw"));
+
+  // Streaming through the reloaded router works in place without recreating it.
+  InferenceRequest req;
+  req.model = "gw/gw-alpha";
+  req.messages = {ModelMessage{.role = MessageRole::kUser, .content = "ping"}};
+  std::string streamed;
+  pike::Status st = pike::Ok();
+  auto stream_op = pike::StartTask(
+      loop,
+      router.Stream(req,
+                    [&](const StreamEvent& ev) {
+                      if (const auto* td = std::get_if<TextDelta>(&ev)) {
+                        streamed += td->text;
+                      }
+                    }),
+      [&](pike::Status res) { st = std::move(res); });
+  REQUIRE(loop.RunUntil(stream_op.op,
+                        pike::EventLoop::Now() + std::chrono::seconds{5})
+              .has_value());
+  REQUIRE(st.has_value());
+  CHECK(streamed == "reply-v1");
+
+  fs::remove_all(tmp_dir, ec);
 }

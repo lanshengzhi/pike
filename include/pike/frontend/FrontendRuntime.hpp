@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/ai/Thinking.hpp"
@@ -9,6 +10,7 @@
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/Result.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -79,6 +81,33 @@ class FrontendRuntime {
     // When false (used by `pike acp` and `pike daemon`), initializes
     // WorkspaceEngine without opening an initial root session upfront.
     bool open_initial_session{true};
+    // When true (`pike exec`), runs catalog readiness before opening the
+    // session: 0ms warm cache (with async background ETag refresh if stale),
+    // bounded cold `/models` probe when uncached and online, zero network I/O
+    // under `--offline`, and clean error when zero providers are ready.
+    bool prepare_exec_catalog{false};
+    // Timeout for a cold `/models` probe in `pike exec`.
+    std::chrono::milliseconds exec_cold_probe_timeout{
+        std::chrono::milliseconds{1500}};
+    // TTL for the on-disk Model Catalog cache (`model-catalog-cache.json`).
+    std::chrono::seconds catalog_cache_ttl{
+        pike::ai::ModelCatalog::kDefaultCacheTtl};
+  };
+
+  struct ModelDiscoveryOptions {
+    bool offline{false};
+    bool force_refresh{false};
+    std::string cwd{};
+    std::string config_dir{};
+    std::string data_dir{};
+    std::string state_dir{};
+  };
+
+  struct ModelDiscoveryReport {
+    std::vector<pike::ai::ModelInfo> models{};
+    std::vector<pike::ai::ProviderStatus> provider_statuses{};
+    std::vector<std::string> warnings{};
+    bool using_mock_adapter{false};
   };
 
   ~FrontendRuntime();
@@ -93,9 +122,17 @@ class FrontendRuntime {
   [[nodiscard]] static pike::Result<std::unique_ptr<FrontendRuntime>> Open(
       Options options, OAuthPromptCallback on_oauth = {});
 
-  // Discovers available chat models for `pike models [search]`. Uses
-  // MockAdapter when `PIKE_PROVIDER=mock`, otherwise returns the built-in
-  // catalog merged with configured provider overrides.
+  // Discovers available chat models and authoritative provider readiness
+  // statuses through `ModelCatalog` (or `MockAdapter` when
+  // `PIKE_PROVIDER=mock`). When `external_loop` is provided, runs HTTP
+  // transfers on that EventLoop instead of creating a local one.
+  [[nodiscard]] static pike::Result<ModelDiscoveryReport> DiscoverCatalog(
+      ModelDiscoveryOptions options, pike::EventLoop* external_loop = nullptr);
+  [[nodiscard]] static pike::Result<ModelDiscoveryReport> DiscoverCatalog() {
+    return DiscoverCatalog(ModelDiscoveryOptions{}, nullptr);
+  }
+
+  // Convenience wrapper returning discovered chat models only.
   [[nodiscard]] static pike::Result<std::vector<pike::ai::ModelInfo>>
   DiscoverModels(bool offline = false);
 
@@ -145,6 +182,24 @@ class FrontendRuntime {
   // synchronously as a no-op without performing network I/O.
   [[nodiscard]] pike::AsyncOp RefreshModels(
       ModelRefreshCallback on_complete = {});
+
+  // Returns authoritative readiness status for every configured provider and
+  // built-in Provider Preset (empty when using MockAdapter).
+  [[nodiscard]] std::vector<pike::ai::ProviderStatus> ProviderStatuses() const;
+
+  // Re-reads `config.json`, `ProviderCredentialStore`, and the Model Catalog
+  // disk cache, updating `ModelRouter` in place without invalidating live
+  // `ProviderAdapter&` references held by `WorkspaceEngine` or sessions.
+  [[nodiscard]] pike::Status ReloadProviders();
+
+  // Executes headless `pike exec` catalog readiness for the active provider:
+  // warm cache starts in 0ms (launching non-blocking ETag refresh if stale and
+  // online), uncached online provider runs one bounded cold `/models` probe,
+  // offline mode performs zero network I/O, and zero ready providers returns
+  // an actionable `pike provider add` error.
+  [[nodiscard]] pike::Status EnsureExecCatalogReady(
+      std::chrono::milliseconds cold_probe_timeout = std::chrono::milliseconds{
+          1500});
 
   [[nodiscard]] std::string_view ActiveModel() const noexcept;
   [[nodiscard]] std::string_view ProviderName() const noexcept;

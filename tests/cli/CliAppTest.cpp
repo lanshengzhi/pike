@@ -189,6 +189,21 @@ TEST_CASE("ParsePikeCli parses flags, repeatable options, --, and env") {
         CHECK(res->action == CliAction::kModels);
         CHECK(res->list_models_search == std::optional<std::string>{"claude"});
         CHECK_FALSE(res->offline);
+        CHECK_FALSE(res->list_models_refresh);
+        CHECK_FALSE(res->list_models_all);
+      }
+    }
+    {
+      const std::array<std::string_view, 5> args{"pike", "models", "--refresh",
+                                                 "--all", "coder"};
+      auto res = ParsePikeCli(args);
+      REQUIRE(res.has_value());
+      if (res.has_value()) {
+        CHECK(res->action == CliAction::kModels);
+        CHECK(res->list_models_search == std::optional<std::string>{"coder"});
+        CHECK(res->list_models_refresh);
+        CHECK(res->list_models_all);
+        CHECK_FALSE(res->offline);
       }
     }
   }

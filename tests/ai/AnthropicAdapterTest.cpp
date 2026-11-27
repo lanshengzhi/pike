@@ -316,6 +316,47 @@ TEST_CASE(
     CHECK(finish == FinishReason::kToolCalls);
   }
 
+  SUBCASE(
+      "omits usage.cost when config.pricing is unknown instead of fabricating "
+      "builtin rates") {
+    AnthropicAdapter no_pricing_adapter{*http, AnthropicAdapter::Config{
+                                                   .base_url = server.BaseUrl(),
+                                                   .api_key = "sk-ant-test",
+                                                   .pricing = std::nullopt,
+                                               }};
+    next_script = pike::testing::HttpResponseScript{
+        .status = 200,
+        .headers = {{"Content-Type", "text/event-stream"}},
+        .chunks =
+            {"event: message_start\n"
+             "data: {\"type\":\"message_start\",\"message\":{\"usage\":"
+             "{\"input_tokens\":100,\"output_tokens\":0}}}\n\n"
+             "event: message_delta\n"
+             "data: {\"type\":\"message_delta\","
+             "\"delta\":{\"stop_reason\":\"end_turn\"},"
+             "\"usage\":{\"output_tokens\":20}}\n\n"
+             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"},
+    };
+    std::optional<TokenUsage> usage;
+    pike::Status st = pike::Ok();
+    auto op = pike::StartTask(
+        loop,
+        no_pricing_adapter.Stream(req,
+                                  [&](const StreamEvent& ev) {
+                                    if (const auto* tu =
+                                            std::get_if<TokenUsage>(&ev)) {
+                                      usage = *tu;
+                                    }
+                                  }),
+        [&st](pike::Status res) { st = std::move(res); });
+    REQUIRE(
+        loop.RunUntil(op.op, pike::EventLoop::Now() + std::chrono::seconds{5})
+            .has_value());
+    REQUIRE(st.has_value());
+    REQUIRE(usage.has_value());
+    CHECK(!usage->cost.has_value());
+  }
+
   SUBCASE("classifies HTTP 429 Retry-After, 400 overflow, and SSE error") {
     next_script = pike::testing::HttpResponseScript{
         .status = 429,

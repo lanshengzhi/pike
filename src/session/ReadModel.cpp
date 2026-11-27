@@ -448,6 +448,7 @@ void AccumulateStatsUsage(
   stats.total_tokens += component_sum > 0 ? component_sum : u.total_tokens;
   if (u.cost.has_value()) {
     stats.total_cost_usd += u.cost->total;
+    stats.has_known_cost = true;
   } else if (active_model.has_value() && active_model->pricing.has_value() &&
              (record_model.empty() || active_model->id.empty() ||
               record_model == active_model->id)) {
@@ -455,12 +456,20 @@ void AccumulateStatsUsage(
     // cost AND was not produced by a different model id (prevents repricing
     // historical turns after a model switch).
     const pike::ai::ModelPricing& p = *active_model->pricing;
+    const std::int64_t write_1h =
+        std::max<std::int64_t>(0, u.cache_write_1h.value_or(0));
+    const std::int64_t write_5m =
+        std::max<std::int64_t>(0, u.cache_write - write_1h);
+    const double rate_1h =
+        p.cache_write_1h_per_million.value_or(p.cache_write_per_million);
     stats.total_cost_usd +=
         (static_cast<double>(u.input) * p.input_per_million +
          static_cast<double>(u.output) * p.output_per_million +
          static_cast<double>(u.cache_read) * p.cache_read_per_million +
-         static_cast<double>(u.cache_write) * p.cache_write_per_million) /
+         static_cast<double>(write_5m) * p.cache_write_per_million +
+         static_cast<double>(write_1h) * rate_1h) /
         1'000'000.0;
+    stats.has_known_cost = true;
   }
 }
 

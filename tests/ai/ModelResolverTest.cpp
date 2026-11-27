@@ -173,4 +173,6 @@ TEST_CASE(
   CHECK(FormatTokenCount(1000000) == "1M");
   CHECK(FormatTokenCount(1500000) == "1.5M");
   CHECK(FormatTokenCount(512) == "512");
+  CHECK(FormatTokenCount(0) == "—");
+  CHECK(FormatTokenCount(-1) == "—");
 }

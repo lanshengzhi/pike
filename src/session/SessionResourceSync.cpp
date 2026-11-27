@@ -239,6 +239,41 @@ std::optional<std::string> InitializeResourcesForReadModel(
   return initial_thinking_override;
 }
 
+void SyncUnknownContextWindowDiagnostic(
+    ReadResources& resources, const SessionCoordinator::Config& config) {
+  std::erase_if(resources.diagnostics, [](const ReadResourceDiagnostic& d) {
+    return d.scope == "compaction";
+  });
+  if (!config.compaction.enabled || config.model.empty() ||
+      config.compaction.context_window_tokens > 0) {
+    return;
+  }
+  std::string provider_label = config.provider;
+  if (provider_label.empty()) {
+    if (const std::size_t slash = config.model.find('/');
+        slash != std::string::npos && slash > 0) {
+      provider_label = config.model.substr(0, slash);
+    } else {
+      provider_label = "<name>";
+    }
+  }
+  const std::string source_path = !resources.config_dir.empty()
+                                      ? (resources.config_dir + "/config.json")
+                                      : std::string{"config.json"};
+  resources.diagnostics.push_back(ReadResourceDiagnostic{
+      .severity = "warning",
+      .scope = "compaction",
+      .path = source_path,
+      .message =
+          "Proactive compaction disabled for model '" + config.model +
+          "': context_window is unknown (reactive overflow compaction remains "
+          "active). Declare providers." +
+          provider_label +
+          ".models[].context_window in config.json to enable proactive "
+          "compaction.",
+  });
+}
+
 }  // namespace detail
 
 void SessionCoordinator::Impl::EnsureResourceLoader() {
@@ -290,6 +325,7 @@ void SessionCoordinator::Impl::ApplyResourceSnapshot(
   ++reload_generation;
   ReadResources projected =
       detail::ProjectResources(snapshot, reload_generation);
+  detail::SyncUnknownContextWindowDiagnostic(projected, config);
   current_resources = std::move(snapshot);
 
   Publish(ResourcesReloaded{
@@ -339,6 +375,18 @@ void SessionCoordinator::Impl::CancelInFlightMcpWork() {
     active_mcp_cancel = {};
     cancel_fn();
   }
+}
+
+void SessionCoordinator::Impl::PublishUnknownContextDiagnosticIfChanged() {
+  ReadResources updated = broker.State().resources;
+  detail::SyncUnknownContextWindowDiagnostic(updated, config);
+  if (updated.diagnostics == broker.State().resources.diagnostics) {
+    return;
+  }
+  Publish(ResourcesReloaded{
+      .resources = std::move(updated),
+      .thinking_level = std::nullopt,
+  });
 }
 
 void SessionCoordinator::Impl::FinishReloadWithSnapshot(
@@ -636,6 +684,7 @@ Result<void> SessionCoordinator::Impl::SubmitSetAutoCompaction(
   Publish(SessionSettingsChanged{
       .auto_compaction_enabled = value.enabled,
   });
+  PublishUnknownContextDiagnosticIfChanged();
   return Ok();
 }
 

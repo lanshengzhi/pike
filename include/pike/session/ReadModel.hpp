@@ -598,6 +598,10 @@ struct SessionStats {
   std::int64_t cache_write_tokens{0};
   std::int64_t total_tokens{0};
   double total_cost_usd{0.0};
+  // True iff at least one usage record carried provider-reported cost or
+  // matched known model pricing (distinguishing unknown pricing from $0.00
+  // free pricing; ADR-0008).
+  bool has_known_cost{false};
   // Active branch's latest post-compaction context tokens (nullopt when no
   // post-compaction assistant turn with valid usage exists).
   std::optional<std::int64_t> context_tokens{};

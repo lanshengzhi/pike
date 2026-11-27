@@ -1,7 +1,7 @@
 #pragma once
 
 #include "pike/ai/ModelInfo.hpp"
-#include "pike/ai/ModelRouter.hpp"
+#include "pike/ai/ProviderTypes.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/HttpClient.hpp"
 #include "pike/support/Result.hpp"

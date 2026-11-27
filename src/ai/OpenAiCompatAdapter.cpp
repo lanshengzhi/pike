@@ -271,11 +271,7 @@ pike::Result<pike::OpId> OpenAiCompatAdapter::StartStream(
   }
   http_req.body = std::move(body);
 
-  std::optional<ModelPricing> pricing = impl_->config.pricing;
-  if (!pricing.has_value()) {
-    pricing = detail::LookupBuiltinPricing(impl_->config.provider_name,
-                                           request.model);
-  }
+  const std::optional<ModelPricing> pricing = impl_->config.pricing;
 
   const std::size_t max_sse_buf = impl_->config.max_sse_buffer_bytes;
   struct DecoderState {

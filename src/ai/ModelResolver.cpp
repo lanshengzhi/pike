@@ -582,6 +582,9 @@ std::vector<ThinkingLevel> AvailableThinkingLevels(
 }
 
 std::string FormatTokenCount(std::int64_t count) {
+  if (count <= 0) {
+    return "—";
+  }
   if (count >= 1'000'000) {
     if (count % 1'000'000 == 0) {
       return std::format("{}M", count / 1'000'000);

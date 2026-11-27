@@ -154,6 +154,7 @@ ReadModelBase BuildInitialReadModel(
   if (current_resources.has_value()) {
     base.resources = detail::ProjectResources(*current_resources, 0);
   }
+  detail::SyncUnknownContextWindowDiagnostic(base.resources, config);
   if (config.mcp_runtime != nullptr) {
     base.mcp_servers = config.mcp_runtime->SnapshotServers();
   }
@@ -627,6 +628,7 @@ Result<void> SessionCoordinator::Impl::SubmitSwitchModel(
         .model = config.model,
     });
   }
+  PublishUnknownContextDiagnosticIfChanged();
   return Ok();
 }
 

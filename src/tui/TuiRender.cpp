@@ -348,7 +348,7 @@ std::string BuildFooterPreContextStats(
     std::snprintf(ch_buf, sizeof(ch_buf), "CH%.1f%%", *latest_cache_hit);
     parts.emplace_back(ch_buf);
   }
-  if (usage.total_cost_usd > 0.0) {
+  if (usage.has_known_cost && usage.total_cost_usd > 0.0) {
     char cost_buf[32];
     std::snprintf(cost_buf, sizeof(cost_buf), "$%.3f", usage.total_cost_usd);
     parts.emplace_back(cost_buf);

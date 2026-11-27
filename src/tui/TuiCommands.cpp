@@ -924,8 +924,12 @@ void TuiController::ShowSessionStats() {
   const auto model_info = channel_.CurrentModelInfo();
   const pike::session::SessionStats u =
       pike::session::ComputeSessionStats(base_, model_info);
-  char cost_buf[32];
-  std::snprintf(cost_buf, sizeof(cost_buf), "$%.4f", u.total_cost_usd);
+  std::string cost_display = "—";
+  if (u.has_known_cost) {
+    char cost_buf[32];
+    std::snprintf(cost_buf, sizeof(cost_buf), "$%.4f", u.total_cost_usd);
+    cost_display = cost_buf;
+  }
 
   std::string body = "ID: " + base_.session_id;
   if (!base_.session_name.empty()) {
@@ -947,7 +951,8 @@ void TuiController::ShowSessionStats() {
           " out=" + std::to_string(u.output_tokens) +
           " cacheRead=" + std::to_string(u.cache_read_tokens) +
           " cacheWrite=" + std::to_string(u.cache_write_tokens) +
-          " total=" + std::to_string(u.total_tokens) + "  Cost: " + cost_buf;
+          " total=" + std::to_string(u.total_tokens) +
+          "  Cost: " + cost_display;
   if (u.context_window > 0) {
     if (u.context_tokens.has_value()) {
       const int pct = static_cast<int>(std::min<std::int64_t>(
