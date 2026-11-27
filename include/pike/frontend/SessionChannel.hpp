@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/ai/ModelResolver.hpp"
 #include "pike/ai/Thinking.hpp"
@@ -67,11 +68,17 @@ class SessionTransport {
     std::vector<pike::ai::ModelInfo> available_models{};
     std::vector<std::string> model_ids{};
     std::vector<pike::ai::ScopedModel> scoped_models{};
+    std::vector<pike::ai::ProviderStatus> provider_statuses{};
     bool prefer_unqualified_model_id{false};
     std::string active_model_fallback{};
     std::string provider_fallback{};
     std::string workspace_root_fallback{};
     std::string session_dir_fallback{};
+  };
+
+  struct ProviderReloadResult {
+    std::vector<pike::ai::ModelInfo> available_models{};
+    std::vector<pike::ai::ProviderStatus> provider_statuses{};
   };
 
   struct EventSink {
@@ -81,10 +88,15 @@ class SessionTransport {
         on_command_ack{};
     std::function<void(const pike::Error& error, bool disconnected)> on_error{};
     std::function<void(std::vector<pike::ai::ModelInfo>)> on_models_updated{};
+    std::function<void(std::vector<pike::ai::ModelInfo>,
+                       std::vector<pike::ai::ProviderStatus>)>
+        on_providers_reloaded{};
   };
 
   using ModelRefreshCallback = std::move_only_function<void(
       pike::Result<std::vector<pike::ai::ModelInfo>>)>;
+  using ProviderReloadCallback =
+      std::move_only_function<void(pike::Result<ProviderReloadResult>)>;
 
   virtual ~SessionTransport() = default;
 
@@ -107,6 +119,28 @@ class SessionTransport {
   // Refreshes the model catalog asynchronously on `Loop()`.
   [[nodiscard]] virtual pike::AsyncOp RefreshModels(
       ModelRefreshCallback on_complete) = 0;
+
+  // Hot-reloads provider configuration, stored credentials, and disk catalog
+  // cache (and optionally refreshes remote `/models` when `refresh_catalog` is
+  // true) asynchronously on `Loop()`.
+  [[nodiscard]] virtual pike::AsyncOp ReloadProviders(
+      bool refresh_catalog, ProviderReloadCallback on_complete) {
+    (void)refresh_catalog;
+    return RefreshModels(
+        [cb = std::move(on_complete)](
+            pike::Result<std::vector<pike::ai::ModelInfo>> res) mutable {
+          if (!cb) {
+            return;
+          }
+          if (!res.has_value()) {
+            cb(std::unexpected(std::move(res.error())));
+            return;
+          }
+          cb(ProviderReloadResult{
+              .available_models = std::move(*res),
+          });
+        });
+  }
 
   // Detaches the transport cleanly without terminating remote daemon sessions.
   virtual void Disconnect() = 0;
@@ -145,8 +179,11 @@ class SessionChannel {
       std::function<void(const pike::session::ReadModelEvent&)>;
   using ErrorCallback =
       std::function<void(const pike::Error& error, bool disconnected)>;
+  using CatalogUpdatedCallback = std::function<void()>;
   using ModelCycleResult = FrontendRuntime::ModelCycleResult;
   using ModelRefreshCallback = FrontendRuntime::ModelRefreshCallback;
+  using ProviderReloadResult = SessionTransport::ProviderReloadResult;
+  using ProviderReloadCallback = SessionTransport::ProviderReloadCallback;
 
   // Constructs a `SessionChannel` over any `SessionTransport` implementation.
   [[nodiscard]] static std::unique_ptr<SessionChannel> Create(
@@ -179,11 +216,15 @@ class SessionChannel {
       const pike::session::SessionCommand& command);
   [[nodiscard]] ChannelSubscription Subscribe(EventCallback callback);
   [[nodiscard]] ChannelSubscription SubscribeErrors(ErrorCallback callback);
+  [[nodiscard]] ChannelSubscription SubscribeCatalogUpdated(
+      CatalogUpdatedCallback callback);
 
   [[nodiscard]] const std::vector<pike::ai::ModelInfo>& AvailableModels()
       const noexcept;
   [[nodiscard]] const std::vector<std::string>& ModelIds() const noexcept;
   [[nodiscard]] const std::vector<pike::ai::ScopedModel>& ScopedModels()
+      const noexcept;
+  [[nodiscard]] const std::vector<pike::ai::ProviderStatus>& ProviderStatuses()
       const noexcept;
   void SetScopedModels(std::vector<pike::ai::ScopedModel> scoped);
 
@@ -198,6 +239,10 @@ class SessionChannel {
   CycleThinkingLevel();
   [[nodiscard]] pike::AsyncOp RefreshModels(
       ModelRefreshCallback on_complete = {});
+  // Hot-reloads provider configuration, credentials, and catalog across both
+  // in-process and remote `Workspace Daemon` transports without restarting.
+  [[nodiscard]] pike::AsyncOp ReloadProviders(
+      ProviderReloadCallback on_complete = {}, bool refresh_catalog = false);
 
   [[nodiscard]] std::string_view ActiveModel() const noexcept;
   [[nodiscard]] std::string_view ProviderName() const noexcept;

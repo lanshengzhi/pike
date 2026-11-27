@@ -793,6 +793,7 @@ std::string FormatPikeHelp(bool daemon_help) {
       "  pike daemon [--socket <PATH>] [--idle-timeout-ms <MS>] [OPTIONS]\n"
       "  pike session <list|search|export|import|delete> [OPTIONS]\n"
       "  pike models [SEARCH] [--offline] [--refresh] [--all]\n"
+      "  pike provider <list|add|remove|login|logout|test>\n"
       "  pike mcp <add|remove|list|login|logout>\n\n"
       "Options:\n";
   out += "  -h, --help                 Show this help message and exit\n";
@@ -831,6 +832,9 @@ std::string FormatPikeHelp(bool daemon_help) {
                      "delete)");
   out += std::format("  {:<26} {}\n", "models",
                      "List available models with optional fuzzy search");
+  out += std::format("  {:<26} {}\n", "provider",
+                     "Manage LLM providers and credentials "
+                     "(list|add|remove|login|logout|test)");
   out += std::format("  {:<26} {}\n", "mcp",
                      "Manage MCP servers (add|remove|list|login|logout)");
   return out;
@@ -933,6 +937,12 @@ Result<CliPlan> ParsePikeCli(std::span<const std::string_view> args,
       CliPlan plan;
       plan.action = CliAction::kMcp;
       plan.mcp_args.assign(args.begin() + 2, args.end());
+      return plan;
+    }
+    if (first == "provider") {
+      CliPlan plan;
+      plan.action = CliAction::kProvider;
+      plan.provider_args.assign(args.begin() + 2, args.end());
       return plan;
     }
     if (first == "models") {

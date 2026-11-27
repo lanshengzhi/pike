@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/frontend/FrontendRuntime.hpp"
 #include "pike/session/WorkspaceEngine.hpp"
@@ -25,6 +26,15 @@ class DaemonServer {
       std::move_only_function<void(
           pike::Result<std::vector<pike::ai::ModelInfo>>)>)>;
 
+  struct ProviderReloadResult {
+    std::vector<pike::ai::ModelInfo> available_models{};
+    std::vector<pike::ai::ProviderStatus> provider_statuses{};
+  };
+
+  using ProviderReloadHandler = std::function<pike::AsyncOp(
+      bool refresh_catalog,
+      std::move_only_function<void(pike::Result<ProviderReloadResult>)>)>;
+
   struct Config {
     // Explicit socket path (`--socket`); empty resolves
     // `DaemonSocketPath(ResolveRuntimeDir())`.
@@ -37,6 +47,11 @@ class DaemonServer {
     // Optional async model-catalog refresh handler (wired automatically by
     // `Start(FrontendRuntime&, Config)` / `RunDaemonForeground`).
     ModelRefreshHandler refresh_models{};
+    // Optional async provider hot-reload handler (wired automatically by
+    // `Start(FrontendRuntime&, Config)` / `RunDaemonForeground`).
+    ProviderReloadHandler reload_providers{};
+    // Initial provider statuses announced to attaching native clients.
+    std::vector<pike::ai::ProviderStatus> initial_provider_statuses{};
   };
 
   ~DaemonServer();

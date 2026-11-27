@@ -2,6 +2,7 @@
 #include "pike/cli/ListModelsCommand.hpp"
 #include "pike/cli/McpCommand.hpp"
 #include "pike/cli/PrintMode.hpp"
+#include "pike/cli/ProviderCommand.hpp"
 #include "pike/cli/SessionCliCommand.hpp"
 #include "pike/frontend/AcpServer.hpp"
 #include "pike/frontend/DaemonServer.hpp"
@@ -145,6 +146,14 @@ int main(int argc, char** argv) {
         mcp_views.emplace_back(arg);
       }
       return pike::cli::RunMcpCommand(mcp_views);
+    }
+    case pike::cli::CliAction::kProvider: {
+      std::vector<std::string_view> provider_views;
+      provider_views.reserve(plan.provider_args.size());
+      for (const std::string& arg : plan.provider_args) {
+        provider_views.emplace_back(arg);
+      }
+      return pike::cli::RunProviderCommand(provider_views);
     }
     case pike::cli::CliAction::kSession:
       return pike::cli::RunSessionCliCommand(plan.session_cli);

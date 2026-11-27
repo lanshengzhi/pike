@@ -38,6 +38,7 @@ class InProcessSessionTransport final : public SessionTransport {
     init.available_models = runtime_.AvailableModels();
     init.model_ids = runtime_.ModelIds();
     init.scoped_models = runtime_.ScopedModels();
+    init.provider_statuses = runtime_.ProviderStatuses();
     init.active_model_fallback = std::string{runtime_.ActiveModel()};
     init.provider_fallback = std::string{runtime_.ProviderName()};
     init.workspace_root_fallback = std::string{runtime_.WorkspaceRoot()};
@@ -108,6 +109,48 @@ class InProcessSessionTransport final : public SessionTransport {
               shared_op->Cancel();
             },
     };
+  }
+
+  pike::AsyncOp ReloadProviders(bool refresh_catalog,
+                                ProviderReloadCallback on_complete) override {
+    const pike::Status st = runtime_.ReloadProviders();
+    if (!st.has_value()) {
+      const pike::OpId op = runtime_.Loop().CreateOp();
+      if (on_complete) {
+        on_complete(std::unexpected(st.error()));
+      }
+      runtime_.Loop().Complete(op);
+      return pike::AsyncOp{.op = op};
+    }
+    if (!refresh_catalog) {
+      const pike::OpId op = runtime_.Loop().CreateOp();
+      if (on_complete) {
+        on_complete(ProviderReloadResult{
+            .available_models = runtime_.AvailableModels(),
+            .provider_statuses = runtime_.ProviderStatuses(),
+        });
+      }
+      runtime_.Loop().Complete(op);
+      return pike::AsyncOp{.op = op};
+    }
+    const std::shared_ptr<bool> alive_ref = alive_;
+    return RefreshModels(
+        [this, alive_ref, cb = std::move(on_complete)](
+            pike::Result<std::vector<pike::ai::ModelInfo>> res) mutable {
+          if (!cb) {
+            return;
+          }
+          if (!res.has_value()) {
+            cb(std::unexpected(std::move(res.error())));
+            return;
+          }
+          cb(ProviderReloadResult{
+              .available_models = std::move(*res),
+              .provider_statuses =
+                  *alive_ref ? runtime_.ProviderStatuses()
+                             : std::vector<pike::ai::ProviderStatus>{},
+          });
+        });
   }
 
   void Disconnect() override {

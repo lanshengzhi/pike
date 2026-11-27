@@ -48,6 +48,7 @@ TEST_CASE("ParsePikeCli handles --version, --help, and mcp subcommand") {
       CHECK(res->output.find("--fork") != std::string::npos);
       CHECK(res->output.find("--approve") != std::string::npos);
       CHECK(res->output.find("Subcommands:") != std::string::npos);
+      CHECK(res->output.find("provider") != std::string::npos);
       CHECK(res->output.find("mcp") != std::string::npos);
       CHECK(res->output.find("--print") == std::string::npos);
       CHECK(res->output.find("--list-models") == std::string::npos);
@@ -85,6 +86,30 @@ TEST_CASE("ParsePikeCli handles --version, --help, and mcp subcommand") {
     if (help_res.has_value()) {
       CHECK(help_res->action == CliAction::kMcp);
       CHECK(help_res->mcp_args == std::vector<std::string>{"--help"});
+    }
+  }
+
+  SUBCASE("leading provider token forwards all arguments verbatim") {
+    const std::array<std::string_view, 7> args{
+        "pike",     "provider", "add",
+        "gw",       "--url",    "http://127.0.0.1:4000/v1",
+        "--no-auth"};
+    auto res = ParsePikeCli(args);
+    REQUIRE(res.has_value());
+    if (res.has_value()) {
+      CHECK(res->action == CliAction::kProvider);
+      CHECK(res->provider_args ==
+            std::vector<std::string>{"add", "gw", "--url",
+                                     "http://127.0.0.1:4000/v1", "--no-auth"});
+    }
+
+    const std::array<std::string_view, 3> exec_provider{"pike", "exec",
+                                                        "provider"};
+    auto exec_res = ParsePikeCli(exec_provider);
+    REQUIRE(exec_res.has_value());
+    if (exec_res.has_value()) {
+      CHECK(exec_res->action == CliAction::kExec);
+      CHECK(exec_res->prompt_parts == std::vector<std::string>{"provider"});
     }
   }
 

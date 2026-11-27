@@ -34,22 +34,24 @@ struct SessionCommandWire {
 };
 
 struct DaemonClientWire {
-  std::string
-      pike_channel{};  // "attach" | "command" | "refresh_models" | "detach"
+  std::string pike_channel{};  // "attach" | "command" | "refresh_models" |
+                               // "reload_providers" | "detach"
   std::uint64_t req_id{0};
+  bool refresh_catalog{false};
   std::optional<pike::session::SessionOpenSpec> spec{};
   glz::raw_json command{};
 };
 
 struct DaemonServerWire {
-  std::string
-      pike_channel{};  // "attached" | "ack" | "event" | "models_refreshed"
+  std::string pike_channel{};  // "attached" | "ack" | "event" |
+                               // "models_refreshed" | "providers_reloaded"
   std::uint64_t req_id{0};
   bool ok{true};
   std::string error_code{};
   std::string error_message{};
   glz::raw_json snapshot_event{};
   std::vector<pike::ai::ModelInfo> available_models{};
+  std::vector<pike::ai::ProviderStatus> provider_statuses{};
   std::vector<std::string> active_tools{};
   std::optional<std::vector<std::string>> updated_active_tools{};
   glz::raw_json event{};
@@ -253,6 +255,10 @@ std::string SerializeDaemonClientFrame(const DaemonClientFrame& frame) {
         } else if constexpr (std::is_same_v<T, DaemonClientRefreshModels>) {
           wire.pike_channel = "refresh_models";
           wire.req_id = f.req_id;
+        } else if constexpr (std::is_same_v<T, DaemonClientReloadProviders>) {
+          wire.pike_channel = "reload_providers";
+          wire.req_id = f.req_id;
+          wire.refresh_catalog = f.refresh_catalog;
         } else if constexpr (std::is_same_v<T, DaemonClientDetach>) {
           wire.pike_channel = "detach";
         } else {
@@ -285,6 +291,12 @@ pike::Result<DaemonClientFrame> ParseDaemonClientFrame(std::string_view json) {
   if (wire.pike_channel == "refresh_models") {
     return DaemonClientFrame{DaemonClientRefreshModels{.req_id = wire.req_id}};
   }
+  if (wire.pike_channel == "reload_providers") {
+    return DaemonClientFrame{DaemonClientReloadProviders{
+        .req_id = wire.req_id,
+        .refresh_catalog = wire.refresh_catalog,
+    }};
+  }
   if (wire.pike_channel == "detach") {
     return DaemonClientFrame{DaemonClientDetach{}};
   }
@@ -309,6 +321,7 @@ std::string SerializeDaemonServerFrame(const DaemonServerFrame& frame) {
             wire.snapshot_event.str = SerializeReadModelEventJson(
                 pike::session::ReadModelEvent{f.snapshot});
             wire.available_models = f.available_models;
+            wire.provider_statuses = f.provider_statuses;
             wire.active_tools = f.active_tools;
           }
         } else if constexpr (std::is_same_v<T, DaemonServerAck>) {
@@ -331,6 +344,16 @@ std::string SerializeDaemonServerFrame(const DaemonServerFrame& frame) {
           if (f.ok) {
             wire.available_models = f.available_models;
           }
+        } else if constexpr (std::is_same_v<T, DaemonServerProvidersReloaded>) {
+          wire.pike_channel = "providers_reloaded";
+          wire.req_id = f.req_id;
+          wire.ok = f.ok;
+          wire.error_code = f.error_code;
+          wire.error_message = f.error_message;
+          if (f.ok) {
+            wire.available_models = f.available_models;
+            wire.provider_statuses = f.provider_statuses;
+          }
         } else {
           static_assert(false, "unhandled daemon server frame");
         }
@@ -352,6 +375,7 @@ pike::Result<DaemonServerFrame> ParseDaemonServerFrame(std::string_view json) {
         .error_message = std::move(wire.error_message),
         .available_models = std::move(wire.available_models),
         .active_tools = std::move(wire.active_tools),
+        .provider_statuses = std::move(wire.provider_statuses),
     };
     if (out.ok && !wire.snapshot_event.str.empty() &&
         wire.snapshot_event.str != "null") {
@@ -387,6 +411,16 @@ pike::Result<DaemonServerFrame> ParseDaemonServerFrame(std::string_view json) {
         .error_code = std::move(wire.error_code),
         .error_message = std::move(wire.error_message),
         .available_models = std::move(wire.available_models),
+    }};
+  }
+  if (wire.pike_channel == "providers_reloaded") {
+    return DaemonServerFrame{DaemonServerProvidersReloaded{
+        .req_id = wire.req_id,
+        .ok = wire.ok,
+        .error_code = std::move(wire.error_code),
+        .error_message = std::move(wire.error_message),
+        .available_models = std::move(wire.available_models),
+        .provider_statuses = std::move(wire.provider_statuses),
     }};
   }
   return pike::Fail(

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pike/ai/ModelCatalog.hpp"
 #include "pike/ai/ModelInfo.hpp"
 #include "pike/session/ReadModel.hpp"
 #include "pike/session/SessionCommand.hpp"
@@ -47,11 +48,17 @@ struct DaemonClientRefreshModels {
   std::uint64_t req_id{0};
 };
 
+struct DaemonClientReloadProviders {
+  std::uint64_t req_id{0};
+  bool refresh_catalog{false};
+};
+
 struct DaemonClientDetach {};
 
 using DaemonClientFrame =
     std::variant<DaemonClientAttach, DaemonClientCommand,
-                 DaemonClientRefreshModels, DaemonClientDetach>;
+                 DaemonClientRefreshModels, DaemonClientReloadProviders,
+                 DaemonClientDetach>;
 
 [[nodiscard]] std::string SerializeDaemonClientFrame(
     const DaemonClientFrame& frame);
@@ -65,6 +72,7 @@ struct DaemonServerAttached {
   pike::session::ReadModelBase snapshot{};
   std::vector<pike::ai::ModelInfo> available_models{};
   std::vector<std::string> active_tools{};
+  std::vector<pike::ai::ProviderStatus> provider_statuses{};
 };
 
 struct DaemonServerAck {
@@ -88,9 +96,18 @@ struct DaemonServerModelsRefreshed {
   std::vector<pike::ai::ModelInfo> available_models{};
 };
 
+struct DaemonServerProvidersReloaded {
+  std::uint64_t req_id{0};
+  bool ok{true};
+  std::string error_code{};
+  std::string error_message{};
+  std::vector<pike::ai::ModelInfo> available_models{};
+  std::vector<pike::ai::ProviderStatus> provider_statuses{};
+};
+
 using DaemonServerFrame =
     std::variant<DaemonServerAttached, DaemonServerAck, DaemonServerEvent,
-                 DaemonServerModelsRefreshed>;
+                 DaemonServerModelsRefreshed, DaemonServerProvidersReloaded>;
 
 [[nodiscard]] std::string SerializeDaemonServerFrame(
     const DaemonServerFrame& frame);
