@@ -451,6 +451,26 @@ FORBIDDEN_RAW_FOPEN_RE = re.compile(
 FORBIDDEN_IGNORED_CHMOD_RE = re.compile(
     r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:::\s*)?f?chmod\s*\('
 )
+FORBIDDEN_IGNORED_REGISTER_FD_RE = re.compile(
+    r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:[A-Za-z_]\w*(?:\.|->))?RegisterFd\s*\('
+)
+FORBIDDEN_IGNORED_FCNTL_SETFL_RE = re.compile(
+    r'(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>\s*\()\s*(?:::\s*)?fcntl\s*\([^;\n]*\bF_SETFL\b'
+)
+REACTOR_IO_PREFIXES = (
+    'src/cli/',
+    'src/frontend/',
+    'src/support/',
+    'src/tui/',
+)
+FORBIDDEN_UNREDACTED_PARSE_ERROR_PREFIXES = (
+    'src/cli/',
+    'src/frontend/',
+)
+FORBIDDEN_GLZ_FORMAT_ERROR_RE = re.compile(r'\bglz\s*::\s*format_error\s*\(')
+ORPHAN_PUBLIC_HEADER_ALLOWLIST = frozenset({
+    'include/pike/support/Overloaded.hpp',
+})
 FORBIDDEN_SHARED_BOOL_ALIVE_RE = re.compile(
     r'\b(?:std\s*::\s*)?shared_ptr\s*<\s*bool\s*>\s+[A-Za-z_]*alive\w*\b'
 )
@@ -699,6 +719,66 @@ def check_no_ignored_permission_syscalls(rel_path, source, *, _code_only=None):
     return errors
 
 
+def check_no_ignored_io_setup(rel_path, source, *, _code_only=None):
+    """Ban silently discarding RegisterFd() or reactor fcntl(..., F_SETFL, ...) errors (ADR-0001 / ADR-0005)."""
+    errors = []
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
+    for m in FORBIDDEN_IGNORED_REGISTER_FD_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: ignored RegisterFd() return value '
+            f'(ADR-0001 / ADR-0005: check the Status and fail closed so queued I/O is never stranded)'
+        )
+    if rel_path.startswith(REACTOR_IO_PREFIXES):
+        for m in FORBIDDEN_IGNORED_FCNTL_SETFL_RE.finditer(code_only):
+            line_no = code_only.count('\n', 0, m.start()) + 1
+            errors.append(
+                f'{rel_path}:{line_no}: ignored fcntl(..., F_SETFL, ...) return value '
+                f'(ADR-0001 / ADR-0005: verify O_NONBLOCK setup or fail closed with errno)'
+            )
+    return errors
+
+
+def check_no_unredacted_parse_errors(rel_path, source, *, _code_only=None):
+    """Ban echoing raw input payloads via glz::format_error() in CLI/frontend wire boundaries (ADR-0005)."""
+    errors = []
+    if not rel_path.startswith(FORBIDDEN_UNREDACTED_PARSE_ERROR_PREFIXES):
+        return errors
+    code_only = strip_comments_and_literals(source) if _code_only is None else _code_only
+    for m in FORBIDDEN_GLZ_FORMAT_ERROR_RE.finditer(code_only):
+        line_no = code_only.count('\n', 0, m.start()) + 1
+        errors.append(
+            f'{rel_path}:{line_no}: forbidden glz::format_error() in external wire/CLI boundary '
+            f'(ADR-0005: emit a redacted diagnostic without echoing raw input bytes)'
+        )
+    return errors
+
+
+def check_no_orphan_public_headers(source_entries):
+    """Ensure every public header under include/pike/ is included by production code or another public header."""
+    public_headers = set()
+    included_pike_headers = set()
+    for rel_path, source in source_entries:
+        if rel_path.startswith('include/pike/') and rel_path.endswith('.hpp'):
+            public_headers.add(rel_path)
+        for _, inc in iter_includes(source):
+            if inc.startswith('pike/'):
+                target = 'include/' + inc
+                if target != rel_path:
+                    included_pike_headers.add(target)
+
+    errors = []
+    for hdr in sorted(public_headers):
+        if hdr in ORPHAN_PUBLIC_HEADER_ALLOWLIST:
+            continue
+        if hdr not in included_pike_headers:
+            errors.append(
+                f'{hdr}: orphan public header with no production include under include/ or src/ '
+                f'(remove dead code or wire it into a production module)'
+            )
+    return errors
+
+
 def check_no_shared_bool_liveness_guard(rel_path, source, *, _code_only=None):
     """Ban hand-rolled shared_ptr<bool> owner-liveness tokens in favor of LifetimeOwner/WeakHandle."""
     errors = []
@@ -752,6 +832,8 @@ def check_source_file(rel_path, source):
     errors.extend(check_no_raw_heap_management(rel_path, source, _code_only=code_only))
     errors.extend(check_no_raw_fd_or_file_handles(rel_path, source, _code_only=code_only))
     errors.extend(check_no_ignored_permission_syscalls(rel_path, source, _code_only=code_only))
+    errors.extend(check_no_ignored_io_setup(rel_path, source, _code_only=code_only))
+    errors.extend(check_no_unredacted_parse_errors(rel_path, source, _code_only=code_only))
     errors.extend(check_no_shared_bool_liveness_guard(rel_path, source, _code_only=code_only))
     errors.extend(check_no_bare_nolint(rel_path, source))
     errors.extend(check_source_layering(rel_path, source, _includes=includes))
@@ -956,6 +1038,7 @@ def main():
         for p in (ROOT / directory).rglob('*')
         if p.suffix in ('.cpp', '.hpp')
     )
+    source_entries = []
     for path in source_paths:
         rel_path = path.relative_to(ROOT).as_posix()
         try:
@@ -963,9 +1046,11 @@ def main():
         except (OSError, UnicodeError) as exc:
             errors.append(f'{rel_path}: {exc}')
             continue
+        source_entries.append((rel_path, content))
         errors.extend(check_source_file(rel_path, content))
         errors.extend(check_adr_references(rel_path, content, valid_adr_ids))
         errors.extend(check_no_legacy_debt_tokens(rel_path, content))
+    errors.extend(check_no_orphan_public_headers(source_entries))
 
     markdown_paths = [
         p for p in (ROOT / 'AGENTS.md', ROOT / 'README.md', ROOT / 'GLOSSARY.md')

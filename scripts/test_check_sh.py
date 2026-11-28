@@ -368,7 +368,29 @@ def main() -> int:
         cmake_calls = [c for c in calls if c.startswith("cmake:")]
         assert len(cmake_calls) >= 1 and "-DCMAKE_CXX_COMPILER=clang++" not in cmake_calls[0], cmake_calls
 
-    print("PASS: test_check_sh (13 scenarios)")
+        # 14. Full L2 finish gate runs headers --changed BEFORE pike_tests so static checks fail fast.
+        (repo / "build" / "dev" / "build.ninja").write_text("# fake\n", encoding="utf-8")
+        _install_fake_pike_tests(pike_tests, log_file, cases)
+        for stub_name in ("check_architecture_rules.py", "check_format.py", "check_headers.py"):
+            (repo / "scripts" / stub_name).write_text(
+                f"import pathlib\nwith pathlib.Path({str(log_file)!r}).open('a', encoding='utf-8') as f:\n"
+                f"    f.write({stub_name!r} + '\\n')\n",
+                encoding="utf-8",
+            )
+        proc, calls = _run_check(
+            repo,
+            bin_dir,
+            log_file,
+            [],
+            extra_env={"PIKE_SKIP_LINT": "0", "PIKE_SKIP_FORMAT_CHECK": "1", "PIKE_SKIP_TIDY_CHECK": "1"},
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "check_headers.py" in calls, calls
+        test_idx = next(i for i, c in enumerate(calls) if c.startswith("pike_tests:"))
+        hdr_idx = calls.index("check_headers.py")
+        assert hdr_idx < test_idx, f"expected headers check before tests: {calls}"
+
+    print("PASS: test_check_sh (14 scenarios)")
     return 0
 
 

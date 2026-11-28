@@ -40,9 +40,9 @@ has_changed_paths() {
 }
 
 # L2 local finish gate (no filter args, unless PIKE_SKIP_LINT=1 in CI build/test
-# legs): run fail-fast static checks first, then build + test, then changed-only
-# header self-containment and clang-tidy. Targeted filter runs (L1 inner loop)
-# skip full-repo lint sweeps to keep edit-build-test latency sub-second.
+# legs): run fail-fast static checks first, then build + changed-only header
+# self-containment and cached clang-tidy, then full test suite. Targeted filter
+# runs (L1 inner loop) skip full-repo lint sweeps for fast edit-build-test loops.
 run_lint=0
 if [[ $# -eq 0 && "${PIKE_SKIP_LINT:-0}" != "1" ]]; then
   run_lint=1
@@ -393,28 +393,6 @@ if [[ -f "${BUILD_DIR}/compile_commands.json" ]]; then
   ln -sfn "${BUILD_DIR}/compile_commands.json" "${REPO_ROOT}/compile_commands.json"
 fi
 
-# 4. Run single doctest executable (repeated PIKE_TEST_REPEAT times when set).
-progress_log "tests"
-repeat_count=1
-if [[ "${TEST_REPEAT}" =~ ^[1-9][0-9]*$ ]]; then
-  repeat_count="${TEST_REPEAT}"
-fi
-
-for ((iter = 1; iter <= repeat_count; ++iter)); do
-  "${BUILD_DIR}/pike_tests" "${test_args[@]}" >"${tmp_log}" 2>&1
-  test_rc=$?
-  if [[ ${test_rc} -ne 0 ]]; then
-    if [[ ${repeat_count} -gt 1 ]]; then
-      printf 'FAIL: pike_tests failed on repeat %d/%d\n' "${iter}" "${repeat_count}" >&2
-    fi
-    grep -v -E '^(\[doctest\] doctest version|\[doctest\] run with "--help")' "${tmp_log}" >&2 || cat "${tmp_log}" >&2
-    exit "${test_rc}"
-  fi
-done
-
-tc_line="$(grep -E '^\[doctest\] test cases:' "${tmp_log}" | tail -n 1 || true)"
-as_line="$(grep -E '^\[doctest\] assertions:' "${tmp_log}" | tail -n 1 || true)"
-
 build_dir_uses_clang() {
   local dir="$1"
   if [[ -f "${dir}/CMakeCache.txt" ]]; then
@@ -428,7 +406,8 @@ build_dir_uses_clang() {
   return 1
 }
 
-# 5. Changed-file header self-containment and clang-tidy checks (L2 finish).
+# 4. Changed-file header self-containment and cached clang-tidy checks before
+#    the full test suite so lint/complexity regressions fail fast (5-10s).
 notes=()
 if [[ "${run_lint}" == "1" ]]; then
   if [[ "${PIKE_SKIP_HEADERS_CHECK:-0}" != "1" ]]; then
@@ -467,6 +446,28 @@ if [[ "${run_lint}" == "1" ]]; then
     fi
   fi
 fi
+
+# 5. Run single doctest executable (repeated PIKE_TEST_REPEAT times when set).
+progress_log "tests"
+repeat_count=1
+if [[ "${TEST_REPEAT}" =~ ^[1-9][0-9]*$ ]]; then
+  repeat_count="${TEST_REPEAT}"
+fi
+
+for ((iter = 1; iter <= repeat_count; ++iter)); do
+  "${BUILD_DIR}/pike_tests" "${test_args[@]}" >"${tmp_log}" 2>&1
+  test_rc=$?
+  if [[ ${test_rc} -ne 0 ]]; then
+    if [[ ${repeat_count} -gt 1 ]]; then
+      printf 'FAIL: pike_tests failed on repeat %d/%d\n' "${iter}" "${repeat_count}" >&2
+    fi
+    grep -v -E '^(\[doctest\] doctest version|\[doctest\] run with "--help")' "${tmp_log}" >&2 || cat "${tmp_log}" >&2
+    exit "${test_rc}"
+  fi
+done
+
+tc_line="$(grep -E '^\[doctest\] test cases:' "${tmp_log}" | tail -n 1 || true)"
+as_line="$(grep -E '^\[doctest\] assertions:' "${tmp_log}" | tail -n 1 || true)"
 
 # 6. Single-line summary on success.
 tc_total="$(awk -F: '{print $2}' <<<"${tc_line}" | awk -F'|' '{gsub(/[^0-9]/, "", $1); print $1}')"

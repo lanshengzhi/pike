@@ -925,6 +925,59 @@ expect_fail(
     "LifetimeOwner",
 )
 
+# 19. No ignored RegisterFd / reactor fcntl(F_SETFL), no unredacted glz::format_error, no orphan headers
+expect_pass(
+    "checked RegisterFd and fcntl(F_SETFL) pass",
+    rules.check_no_ignored_io_setup(
+        "src/cli/RpcMode.cpp",
+        'if (::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) { return Fail(ErrorCode::kIoError, "bad"); }\n'
+        'const Status reg = loop.RegisterFd(fd, EPOLLIN, cb);\n',
+    ) + rules.check_no_unredacted_parse_errors(
+        "src/cli/RpcMode.cpp",
+        'EmitError(std::nullopt, "parse", "Failed to parse command: invalid JSON");\n',
+    ),
+)
+expect_fail(
+    "rejects ignored RegisterFd return value",
+    rules.check_no_ignored_io_setup(
+        "src/cli/RpcMode.cpp",
+        '(void)loop.RegisterFd(fd, EPOLLOUT, cb);\n',
+    ),
+    "ignored RegisterFd()",
+)
+expect_fail(
+    "rejects ignored fcntl(F_SETFL) in reactor I/O layer",
+    rules.check_no_ignored_io_setup(
+        "src/cli/HeadlessRuntime.hpp",
+        '(void)::fcntl(fd_, F_SETFL, flags | O_NONBLOCK);\n',
+    ),
+    "ignored fcntl(..., F_SETFL, ...)",
+)
+expect_fail(
+    "rejects glz::format_error in CLI wire boundary",
+    rules.check_no_unredacted_parse_errors(
+        "src/cli/RpcMode.cpp",
+        'EmitError(std::nullopt, "parse", glz::format_error(ec, trimmed));\n',
+    ),
+    "forbidden glz::format_error()",
+)
+expect_pass(
+    "public header included by src/ and allowlisted Overloaded.hpp pass",
+    rules.check_no_orphan_public_headers([
+        ("include/pike/support/Overloaded.hpp", "#pragma once\n"),
+        ("include/pike/cli/RpcMode.hpp", "#pragma once\n"),
+        ("src/cli/RpcMode.cpp", '#include "pike/cli/RpcMode.hpp"\n'),
+    ]),
+)
+expect_fail(
+    "rejects orphan public header with zero production includes",
+    rules.check_no_orphan_public_headers([
+        ("include/pike/frontend/DeadCodec.hpp", "#pragma once\n"),
+        ("src/frontend/FrontendRuntime.cpp", '#include "pike/frontend/FrontendRuntime.hpp"\n'),
+    ]),
+    "orphan public header",
+)
+
 if failed:
     sys.exit(1)
 print("PASS: architecture rules tests")
