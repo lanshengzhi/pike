@@ -2,7 +2,6 @@
 
 #include "BashOutput.hpp"
 #include "ToolWireSchemas.hpp"
-#include "pike/code_intel/SymbolIndex.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/ProcDriver.hpp"
 #include "pike/support/Result.hpp"
@@ -42,16 +41,6 @@ struct ValidatedCall {
     const ToolCallRequest& request, const ReadArgs& args,
     const std::string& resolved, std::size_t max_read_bytes,
     std::optional<FileIdentity> authorized_identity);
-
-[[nodiscard]] ToolOutcome ExecuteRepoOutline(
-    const ToolCallRequest& request, const RepoOutlineArgs& args,
-    const std::string& resolved_path,
-    pike::code_intel::SymbolCache* cache = nullptr);
-
-[[nodiscard]] ToolOutcome ExecuteReadSymbol(
-    const ToolCallRequest& request, const ReadSymbolArgs& args,
-    const std::string& resolved_path,
-    pike::code_intel::SymbolCache* cache = nullptr);
 
 [[nodiscard]] ToolOutcome ExecuteWrite(
     const ToolCallRequest& request, const WriteArgs& args,

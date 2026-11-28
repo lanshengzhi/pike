@@ -136,16 +136,6 @@ struct ActiveToolExecution {
   bool operator==(const ActiveToolExecution&) const = default;
 };
 
-struct ReadBackgroundProcess {
-  std::string session_id{};
-  std::string command{};
-  std::string workdir{};
-  bool tty{true};
-  bool running{true};
-  int exit_code{-1};
-  bool operator==(const ReadBackgroundProcess&) const = default;
-};
-
 enum class SubagentLifecycle : std::uint8_t {
   kRunning = 0,
   kCompleted,
@@ -248,8 +238,6 @@ struct ReadModelBase {
   // Connected/configured MCP server statuses projected for `/mcp`.
   std::vector<ReadMcpServer> mcp_servers{};
   std::string last_mcp_status{};
-  // Background PTY/pipe sessions managed by PtySessionManager.
-  std::vector<ReadBackgroundProcess> background_processes{};
   // Child subagent sessions spawned from this session (ADR-0001).
   std::vector<ActiveSubagent> active_subagents{};
 
@@ -476,12 +464,6 @@ struct McpStateUpdated {
   bool operator==(const McpStateUpdated&) const = default;
 };
 
-struct BackgroundProcessesUpdated {
-  static constexpr std::string_view kKind = "background_processes_updated";
-  std::vector<ReadBackgroundProcess> processes{};
-  bool operator==(const BackgroundProcessesUpdated&) const = default;
-};
-
 struct SubagentStateChanged {
   static constexpr std::string_view kKind = "subagent_state_changed";
   ActiveSubagent subagent{};
@@ -500,8 +482,7 @@ using ReadModelPatchPayload = std::variant<
     InterruptRequested, RecoveryRetryScheduled, RecoveryRetryCountdown,
     RecoveryRetryStarted, CompactionStarted, CompactionFinished,
     SessionSettingsChanged, RunFinished, SessionReplaced, SessionExported,
-    ResourcesReloaded, McpStateUpdated, BackgroundProcessesUpdated,
-    SubagentStateChanged, SessionClosed>;
+    ResourcesReloaded, McpStateUpdated, SubagentStateChanged, SessionClosed>;
 
 inline constexpr auto kReadModelPatchKinds =
     variant_detail::MakeVariantKinds<ReadModelPatchPayload>(

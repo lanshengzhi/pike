@@ -221,8 +221,6 @@ TEST_CASE(
   CHECK_FALSE(HasToolNamed(child_req, "write"));
   CHECK_FALSE(HasToolNamed(child_req, "edit"));
   CHECK_FALSE(HasToolNamed(child_req, "bash"));
-  CHECK_FALSE(HasToolNamed(child_req, "exec_command"));
-  CHECK_FALSE(HasToolNamed(child_req, "apply_patch"));
   // max_subagent_depth = 1 prevents nested delegation at depth 1.
   CHECK_FALSE(HasToolNamed(child_req, "delegate_agent"));
 

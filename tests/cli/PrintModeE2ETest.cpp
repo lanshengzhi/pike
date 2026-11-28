@@ -297,17 +297,14 @@ TEST_CASE(
   REQUIRE(request1.has_value());
   REQUIRE(request3.has_value());
 
-  CHECK((*request0)["tools"].get_array().size() == 16);
+  CHECK((*request0)["tools"].get_array().size() == 6);
   std::vector<std::string> advertised_tools;
   for (const auto& tool : (*request0)["tools"].get_array()) {
     advertised_tools.push_back(tool.get_string());
   }
-  CHECK(advertised_tools ==
-        std::vector<std::string>{"read", "bash", "edit", "write", "grep",
-                                 "find", "ls", "session_search", "exec_command",
-                                 "write_stdin", "manage_process", "apply_patch",
-                                 "repo_outline", "read_symbol",
-                                 "delegate_agent", "wait_agents"});
+  CHECK(advertised_tools == std::vector<std::string>{"read", "bash", "edit",
+                                                     "write", "delegate_agent",
+                                                     "wait_agents"});
   const std::string system_prompt = (*request0)["system"].get_string();
   CHECK(system_prompt.find("- read:") != std::string::npos);
   CHECK(system_prompt.find("- write:") != std::string::npos);
@@ -801,15 +798,18 @@ TEST_CASE(
   // MockAdapter captures the model-facing InferenceRequest: the tool catalog
   // is the list of advertised tool names, including both direct MCP tools.
   const auto& tools = (*request0)["tools"].get_array();
-  CHECK(tools.size() ==
-        18);  // sixteen default built-ins + two direct MCP tools.
-  bool advertised = false;
+  bool advertised_read = false;
+  bool advertised_echo = false;
+  bool advertised_fail = false;
   for (const auto& tool : tools) {
-    if (tool.get_string() == "mcp__demo__echo") {
-      advertised = true;
-    }
+    const std::string& name = tool.get_string();
+    advertised_read = advertised_read || name == "read";
+    advertised_echo = advertised_echo || name == "mcp__demo__echo";
+    advertised_fail = advertised_fail || name == "mcp__demo__fail_tool";
   }
-  CHECK(advertised);
+  CHECK(advertised_read);
+  CHECK(advertised_echo);
+  CHECK(advertised_fail);
 
   const auto& messages = (*request1)["messages"].get_array();
   REQUIRE(messages.size() == 3);
@@ -1173,11 +1173,9 @@ TEST_CASE(
   for (const auto& t : (*req0)["tools"].get_array()) {
     tools.push_back(t.get_string());
   }
-  CHECK(tools == std::vector<std::string>{
-                     "read", "bash", "edit", "grep", "find", "ls",
-                     "session_search", "exec_command", "write_stdin",
-                     "manage_process", "apply_patch", "repo_outline",
-                     "read_symbol", "delegate_agent", "wait_agents"});
+  CHECK(tools == std::vector<std::string>{"read", "bash", "edit",
+                                          "delegate_agent", "wait_agents",
+                                          "grep"});
   CHECK((*req1)["messages"].get_array()[2]["content"].get_string().find(
             "pike|true") != std::string::npos);
 }

@@ -1,8 +1,8 @@
 # Automated Architecture-Boundary Verification
 #
 # Enforces the strict acyclic DAG and Headless Core isolation rules:
-#   - Headless Core targets (pike_support, pike_config, pike_ai, pike_code_intel,
-#     pike_tools, pike_session) must NEVER link or depend on any frontend or TUI target.
+#   - Headless Core targets (pike_support, pike_config, pike_ai, pike_tools,
+#     pike_session) must NEVER link or depend on any frontend or TUI target.
 #   - Lower core layers must never depend on higher core layers.
 #   - Frontend sublayers (runtime, cli, tui) remain acyclic and decoupled.
 
@@ -64,7 +64,6 @@ function(pike_verify_architecture_boundaries)
     pike_support
     pike_config
     pike_ai
-    pike_code_intel
     pike_tools
     pike_session
   )
@@ -74,8 +73,7 @@ function(pike_verify_architecture_boundaries)
   set(_allowed_pike_support "")
   set(_allowed_pike_config pike_support)
   set(_allowed_pike_ai pike_support)
-  set(_allowed_pike_code_intel pike_support)
-  set(_allowed_pike_tools pike_support pike_config pike_ai pike_code_intel)
+  set(_allowed_pike_tools pike_support pike_config pike_ai)
   set(_allowed_pike_session pike_support pike_config pike_ai pike_tools)
   set(_allowed_pike_frontend pike_support pike_config pike_ai pike_tools pike_session)
   set(_allowed_pike_cli pike_support pike_config pike_ai pike_tools pike_session pike_frontend)
@@ -85,7 +83,6 @@ function(pike_verify_architecture_boundaries)
     pike_support
     pike_config
     pike_ai
-    pike_code_intel
     pike_tools
     pike_session
     pike_frontend
@@ -94,9 +91,8 @@ function(pike_verify_architecture_boundaries)
   )
 
   # Compute transitive allowed core closures from the direct allowlist above so
-  # indirect links through private implementation dependencies (such as
-  # pike_session -> pike_tools -> PRIVATE pike_code_intel) stay permitted while
-  # direct links remain strictly checked against `_allowed_<target>`.
+  # indirect links through private implementation dependencies stay permitted
+  # while direct links remain strictly checked against `_allowed_<target>`.
   foreach(layer_target IN LISTS all_layer_targets)
     set(_allowed_closure_${layer_target} "")
     set(_queue ${_allowed_${layer_target}})
@@ -127,9 +123,10 @@ function(pike_verify_architecture_boundaries)
 
     foreach(edge IN LISTS edges)
       list(APPEND all_graph_lines "${edge}")
-      if(edge MATCHES "^${core_target} -> (pike_(support|config|ai|code_intel|tools|session|frontend|cli|tui))$")
+      if(edge MATCHES "^${core_target} -> ([^ ]+)$")
         set(_direct_dep "${CMAKE_MATCH_1}")
-        if(NOT "${_direct_dep}" IN_LIST _allowed_${core_target})
+        if("${_direct_dep}" IN_LIST all_layer_targets AND
+           NOT "${_direct_dep}" IN_LIST _allowed_${core_target})
           list(APPEND violations
             "Direct layering violation: '${core_target}' must not directly link '${_direct_dep}'"
           )
@@ -150,7 +147,7 @@ function(pike_verify_architecture_boundaries)
       endif()
 
       # Rule 2: Strict acyclic core DAG (lower layers cannot depend on upper layers).
-      if(dep MATCHES "^pike_(support|config|ai|code_intel|tools|session)$")
+      if("${dep}" IN_LIST headless_core_targets)
         if(NOT "${dep}" IN_LIST _allowed_closure_${core_target})
           list(APPEND violations
             "Layering violation: '${core_target}' must not depend on '${dep}'"
@@ -169,9 +166,10 @@ function(pike_verify_architecture_boundaries)
       foreach(edge IN LISTS fe_edges)
         list(APPEND all_graph_lines "${edge}")
         if(DEFINED _allowed_${fe_target} AND
-           edge MATCHES "^${fe_target} -> (pike_(support|config|ai|code_intel|tools|session|frontend|cli|tui))$")
+           edge MATCHES "^${fe_target} -> ([^ ]+)$")
           set(_direct_dep "${CMAKE_MATCH_1}")
-          if(NOT "${_direct_dep}" IN_LIST _allowed_${fe_target})
+          if("${_direct_dep}" IN_LIST all_layer_targets AND
+             NOT "${_direct_dep}" IN_LIST _allowed_${fe_target})
             list(APPEND violations
               "Direct layering violation: '${fe_target}' must not directly link '${_direct_dep}'"
             )
@@ -183,7 +181,7 @@ function(pike_verify_architecture_boundaries)
           continue()
         endif()
         if(DEFINED _allowed_closure_${fe_target} AND
-           dep MATCHES "^pike_(support|config|ai|code_intel|tools|session|frontend|cli|tui)$")
+           "${dep}" IN_LIST all_layer_targets)
           if(NOT "${dep}" IN_LIST _allowed_closure_${fe_target})
             list(APPEND violations
               "Layering violation: '${fe_target}' must not depend on '${dep}'"

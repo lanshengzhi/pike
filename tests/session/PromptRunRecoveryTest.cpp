@@ -518,7 +518,7 @@ TEST_CASE(
   REQUIRE(adapter.Requests()[2].messages.size() == 1);
   CHECK(adapter.Requests()[2].messages[0].content ==
         "[Compaction summary] summary of the prior work");
-  CHECK(adapter.Requests()[2].tools.size() == 16);
+  CHECK(adapter.Requests()[2].tools.size() == pipeline.ToolSchemas().size());
 
   bool compaction_started = false;
   for (const ReadModelPatch& patch : patches) {
@@ -724,7 +724,7 @@ TEST_CASE(
   REQUIRE(adapter.Requests()[3].messages.size() == 1);
   CHECK(adapter.Requests()[3].messages[0].content ==
         "[Compaction summary] Work summary: the file was appended once.");
-  CHECK(adapter.Requests()[3].tools.size() == 16);
+  CHECK(adapter.Requests()[3].tools.size() == pipeline.ToolSchemas().size());
 
   CapturedStream captured = DrainAll(stream);
   REQUIRE(captured.saw_base);

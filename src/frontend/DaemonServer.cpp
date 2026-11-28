@@ -155,7 +155,6 @@ bool EventMayMutateActiveTools(const pike::session::ReadModelEvent& ev) {
             std::is_same_v<T, pike::session::SessionSettingsChanged> ||
             std::is_same_v<T, pike::session::RunFinished> ||
             std::is_same_v<T, pike::session::SessionExported> ||
-            std::is_same_v<T, pike::session::BackgroundProcessesUpdated> ||
             std::is_same_v<T, pike::session::SubagentStateChanged> ||
             std::is_same_v<T, pike::session::SessionClosed>) {
           return false;

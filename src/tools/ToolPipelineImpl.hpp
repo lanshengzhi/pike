@@ -1,9 +1,7 @@
 #pragma once
 
 #include "BuiltinFileTools.hpp"
-#include "PtySessionManager.hpp"
 #include "ToolWireSchemas.hpp"
-#include "pike/code_intel/SymbolIndex.hpp"
 #include "pike/support/CancelToken.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/LifetimeGuard.hpp"
@@ -81,9 +79,6 @@ struct ToolPipeline::Impl {
       std::move_only_function<void(ToolOutcome)> on_complete);
   [[nodiscard]] static pike::Task<ToolOutcome> RunDynamicTool(
       Impl* impl, const detail::ValidatedCall& call, pike::CancelToken token);
-  [[nodiscard]] static pike::Task<ToolOutcome> RunSymbolTool(
-      pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
-      pike::CancelToken token);
   [[nodiscard]] static pike::Task<ToolOutcome> RunSearchTool(
       pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
       const BashSessionEnv& bash_env, pike::CancelToken token);
@@ -116,8 +111,6 @@ struct ToolPipeline::Impl {
   pike::EventLoop& loop;
   Config config;
   pike::ProcDriver procs;
-  PtySessionManager pty_sessions;
-  pike::code_intel::SymbolCache symbol_cache{};
   std::optional<pike::Error> config_error;
   ToolSelectionOptions selection{};
   std::vector<std::string> active_tools{};

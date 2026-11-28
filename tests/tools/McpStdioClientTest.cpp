@@ -461,15 +461,19 @@ TEST_CASE(
               .has_value());
 
   ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
+  const std::size_t base_tools = pipeline.ToolSchemas().size();
   REQUIRE(pike::tools::RegisterMcpTools(pipeline, client).has_value());
   CHECK(pipeline.HasTool("mcp__demo__echo"));
   CHECK(pipeline.HasTool("mcp__demo__fail_tool"));
 
   const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 18);  // 16 default built-ins + two MCP tools.
-  CHECK(schemas[16].name == "mcp__demo__echo");
-  CHECK(schemas[16].description == "Echo the params JSON back.");
-  CHECK(schemas[16].parameters_json.find("\"text\"") != std::string::npos);
+  REQUIRE(schemas.size() == base_tools + 2);
+  const auto echo_it =
+      std::find_if(schemas.begin(), schemas.end(),
+                   [](const auto& s) { return s.name == "mcp__demo__echo"; });
+  REQUIRE(echo_it != schemas.end());
+  CHECK(echo_it->description == "Echo the params JSON back.");
+  CHECK(echo_it->parameters_json.find("\"text\"") != std::string::npos);
 
   const std::vector<pike::tools::ToolCallRequest> calls{
       pike::tools::ToolCallRequest{

@@ -24,14 +24,7 @@ enum class ToolKind : std::uint8_t {
   kGrep,
   kFind,
   kLs,
-  kSessionSearch,
   kToolSearch,
-  kExecCommand,
-  kWriteStdin,
-  kManageProcess,
-  kApplyPatch,
-  kRepoOutline,
-  kReadSymbol,
   kDelegateAgent,
   kWaitAgents,
 };
@@ -41,6 +34,7 @@ struct ToolSpec {
   ToolKind kind;
   bool read_only;
   ToolExposure exposure;
+  bool default_active;
   std::string_view prompt_snippet;
   std::string_view description;
   std::string_view parameters_schema;
@@ -72,55 +66,9 @@ struct BashArgs {
   std::optional<double> timeout_seconds{};
 };
 
-struct SessionSearchArgs {
-  std::string query{};
-  bool all_workspaces{false};
-  std::uint64_t limit{10};
-};
-
 struct ToolSearchArgs {
   std::string query{};
   std::uint64_t limit{kDefaultToolSearchLimit};
-};
-
-struct ExecCommandArgs {
-  std::string cmd{};
-  std::optional<std::string> workdir{};
-  std::uint64_t yield_time_ms{10000};
-  bool tty{true};
-};
-
-struct WriteStdinArgs {
-  std::string session_id{};
-  std::string chars{};
-  std::uint64_t yield_time_ms{5000};
-};
-
-enum class ManageProcessAction : std::uint8_t {
-  kList = 0,
-  kKill,
-  kResize,
-};
-
-struct ManageProcessArgs {
-  ManageProcessAction action{ManageProcessAction::kList};
-  std::optional<std::string> session_id{};
-  std::optional<std::uint16_t> cols{};
-  std::optional<std::uint16_t> rows{};
-};
-
-struct ApplyPatchArgs {
-  std::string patch{};
-};
-
-struct RepoOutlineArgs {
-  std::optional<std::string> path{};
-  std::uint64_t max_files{100};
-};
-
-struct ReadSymbolArgs {
-  std::string path{};
-  std::string symbol{};
 };
 
 struct WaitAgentsArgs {
@@ -129,10 +77,8 @@ struct WaitAgentsArgs {
 
 using ValidatedArgs =
     std::variant<ReadArgs, WriteArgs, EditArgs, BashArgs, GrepParams,
-                 FindParams, LsParams, SessionSearchArgs, ToolSearchArgs,
-                 ExecCommandArgs, WriteStdinArgs, ManageProcessArgs,
-                 ApplyPatchArgs, RepoOutlineArgs, ReadSymbolArgs,
-                 SubagentDelegateRequest, WaitAgentsArgs>;
+                 FindParams, LsParams, ToolSearchArgs, SubagentDelegateRequest,
+                 WaitAgentsArgs>;
 
 [[nodiscard]] std::span<const ToolSpec> BuiltinToolSpecs() noexcept;
 [[nodiscard]] std::span<const std::string_view>

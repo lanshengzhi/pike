@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <pike/support/EventLoop.hpp>
+#include <pike/support/UniqueFd.hpp>
 #include <pike/tools/ToolPipeline.hpp>
 
 #include "BashOutput.hpp"
@@ -147,8 +148,8 @@ TEST_CASE("ToolPipeline validation: wrong argument types are rejected") {
 }
 
 TEST_CASE(
-    "ResolveDefaultTools derives direct defaults from kToolSpecs including "
-    "subagent tools") {
+    "ResolveDefaultTools derives default-active tools from kToolSpecs "
+    "including subagent tools") {
   const auto resolved =
       pike::tools::ResolveDefaultTools({"+mcp__extra__ping", "-write"});
   auto contains = [&](std::string_view name) {
@@ -950,30 +951,20 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ToolPipeline schema: default active tools include all 16 direct built-ins "
-    "and ExecuteBatch coroutine") {
+    "ToolPipeline schema: default active tools include Pi coding defaults plus "
+    "subagent tools and ExecuteBatch coroutine") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
 
   const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 16);
+  REQUIRE(schemas.size() == 6);
   CHECK(schemas[0].name == "read");
   CHECK(schemas[1].name == "bash");
   CHECK(schemas[2].name == "edit");
   CHECK(schemas[3].name == "write");
-  CHECK(schemas[4].name == "grep");
-  CHECK(schemas[5].name == "find");
-  CHECK(schemas[6].name == "ls");
-  CHECK(schemas[7].name == "session_search");
-  CHECK(schemas[8].name == "exec_command");
-  CHECK(schemas[9].name == "write_stdin");
-  CHECK(schemas[10].name == "manage_process");
-  CHECK(schemas[11].name == "apply_patch");
-  CHECK(schemas[12].name == "repo_outline");
-  CHECK(schemas[13].name == "read_symbol");
-  CHECK(schemas[14].name == "delegate_agent");
-  CHECK(schemas[15].name == "wait_agents");
+  CHECK(schemas[4].name == "delegate_agent");
+  CHECK(schemas[5].name == "wait_agents");
 
   CHECK(schemas[0].parameters_json.find("\"offset\"") != std::string::npos);
   CHECK(schemas[0].parameters_json.find("\"limit\"") != std::string::npos);
@@ -984,22 +975,33 @@ TEST_CASE(
   CHECK(schemas[2].parameters_json.find("\"old_text\"") != std::string::npos);
   CHECK(schemas[2].parameters_json.find("\"new_text\"") != std::string::npos);
   CHECK(schemas[2].parameters_json.find("oldText") == std::string::npos);
-  CHECK(schemas[4].parameters_json.find("\"ignore_case\"") !=
-        std::string::npos);
-  CHECK(schemas[4].parameters_json.find("ignoreCase") == std::string::npos);
-  CHECK(schemas[7].parameters_json.find("\"query\"") != std::string::npos);
-  CHECK(schemas[7].parameters_json.find("\"all_workspaces\"") !=
-        std::string::npos);
 
   CHECK(pipeline.HasTool("grep"));
   CHECK(pipeline.HasTool("find"));
   CHECK(pipeline.HasTool("ls"));
-  CHECK(pipeline.HasTool("session_search"));
   CHECK(pipeline.HasTool("tool_search"));
 
   CHECK(!pipeline.HasTool("read_file"));
   CHECK(!pipeline.HasTool("write_file"));
   CHECK(!pipeline.HasTool("edit_file"));
+  CHECK(!pipeline.HasTool("session_search"));
+  CHECK(!pipeline.HasTool("exec_command"));
+  CHECK(!pipeline.HasTool("write_stdin"));
+  CHECK(!pipeline.HasTool("manage_process"));
+  CHECK(!pipeline.HasTool("apply_patch"));
+  CHECK(!pipeline.HasTool("repo_outline"));
+  CHECK(!pipeline.HasTool("read_symbol"));
+
+  // Activating grep/find/ls exposes their snake_case schemas.
+  pipeline.SetActiveTools({"read", "grep", "find", "ls"});
+  const std::vector<pike::ai::ToolSchema> search_schemas =
+      pipeline.ToolSchemas();
+  REQUIRE(search_schemas.size() == 4);
+  CHECK(search_schemas[1].name == "grep");
+  CHECK(search_schemas[1].parameters_json.find("\"ignore_case\"") !=
+        std::string::npos);
+  CHECK(search_schemas[1].parameters_json.find("ignoreCase") ==
+        std::string::npos);
 
   const ToolOutcome legacy =
       RunOne(loop, pipeline, "old_name", "read_file", R"({"path":"x.txt"})");
@@ -1007,17 +1009,13 @@ TEST_CASE(
   CHECK(legacy.error.code == pike::ErrorCode::kToolValidationFailed);
   CHECK(legacy.error.message.find("unknown tool") != std::string::npos);
 
-  // Verify session_search hook & ExecuteBatch coroutine.
-  pipeline.SetSessionSearchHandler([](const pike::tools::SessionSearchQuery& q)
-                                       -> pike::Result<std::string> {
-    return "hits for " + q.query + (q.all_workspaces ? " (all)" : " (ws)") +
-           " limit=" + std::to_string(q.limit);
-  });
+  // Verify ExecuteBatch coroutine directly.
+  WriteFile(JoinPath(workspace.Path(), "coro.txt"), "hello coro\n");
   std::vector<ToolOutcome> coro_outcomes;
   const std::vector<ToolCallRequest> coro_calls{ToolCallRequest{
-      .id = "ss1",
-      .name = "session_search",
-      .arguments = R"({"query":"sqlite wal","all_workspaces":true,"limit":5})",
+      .id = "rd1",
+      .name = "read",
+      .arguments = R"({"path":"coro.txt"})",
   }};
   auto op = pike::StartTask(loop, pipeline.ExecuteBatch(coro_calls),
                             [&coro_outcomes](std::vector<ToolOutcome> res) {
@@ -1027,7 +1025,7 @@ TEST_CASE(
               .has_value());
   REQUIRE(coro_outcomes.size() == 1);
   CHECK(coro_outcomes[0].success);
-  CHECK(coro_outcomes[0].content == "hits for sqlite wal (all) limit=5");
+  CHECK(coro_outcomes[0].content == "hello coro\n");
 }
 
 TEST_CASE(
@@ -1395,11 +1393,50 @@ TEST_CASE(
   CHECK(outcomes[0].error.code == pike::ErrorCode::kInvalidArgument);
 }
 
+TEST_CASE("ToolPipeline bash: >16 KiB output spillover to artifacts log") {
+  pike::EventLoop loop;
+  TempDir workspace;
+  TempDir artifacts;
+
+  ToolPipeline::Config cfg{};
+  cfg.workspace_root = workspace.Path();
+  cfg.artifacts_dir = artifacts.Path();
+  cfg.spillover_threshold_bytes = 16 * 1024;
+  cfg.bash_session_env.session_id = "sess-spill";
+
+  ToolPipeline pipeline{loop, std::move(cfg)};
+
+  // >16 KiB bash output spills to <artifacts_dir>/<session_id>/<call_id>.log
+  const std::vector<ToolCallRequest> spill_calls{ToolCallRequest{
+      .id = "call_big_out",
+      .name = "bash",
+      .arguments =
+          R"({"command":"python3 -c 'for i in range(600): print(f\"LINE_{i:04d}_\" + \"x\" * 40)'"})",
+  }};
+  const auto spill_outcomes =
+      pike::test::ExecuteBatchSync(loop, pipeline, spill_calls);
+  REQUIRE(spill_outcomes.size() == 1);
+  CHECK(spill_outcomes[0].success);
+  REQUIRE(spill_outcomes[0].spilled_output_path.has_value());
+  CHECK(spill_outcomes[0].raw_byte_size > 16 * 1024);
+  CHECK(spill_outcomes[0].content.find("bytes / ") != std::string::npos);
+  CHECK(spill_outcomes[0].content.find(
+            "lines omitted — full output saved at ") != std::string::npos);
+  CHECK(spill_outcomes[0].content.find("LINE_0000_") != std::string::npos);
+  CHECK(spill_outcomes[0].content.find("LINE_0599_") != std::string::npos);
+  const auto disk_log =
+      pike::ReadFileToString(*spill_outcomes[0].spilled_output_path);
+  REQUIRE(disk_log.has_value());
+  CHECK(disk_log->size() == spill_outcomes[0].raw_byte_size);
+  CHECK(disk_log->find("LINE_0300_") != std::string::npos);
+}
+
 TEST_CASE(
     "ToolPipeline registers dynamic tools and advertises them to the model") {
   pike::EventLoop loop;
   TempDir workspace;
   ToolPipeline pipeline = MakePipeline(loop, workspace.Path());
+  const std::size_t base_tools = pipeline.ToolSchemas().size();
 
   int calls = 0;
   std::string seen_arguments;
@@ -1425,7 +1462,7 @@ TEST_CASE(
   CHECK(!pipeline.HasTool("mcp__fake__missing"));
 
   const std::vector<pike::ai::ToolSchema> schemas = pipeline.ToolSchemas();
-  REQUIRE(schemas.size() == 17);  // 16 default built-ins + one dynamic tool.
+  REQUIRE(schemas.size() == base_tools + 1);
   CHECK(schemas.back().name == "mcp__fake__echo");
   CHECK(schemas.back().description == "Echo text through an MCP server.");
   CHECK(schemas.back().parameters_json.find("\"text\"") != std::string::npos);
@@ -2322,8 +2359,8 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "ToolPipeline OffloadPool: executes builtin file, patch, symbol, and "
-    "fallback search tools off-reactor with cancellation") {
+    "ToolPipeline OffloadPool: executes builtin file and fallback search tools "
+    "off-reactor with cancellation") {
   pike::EventLoop loop;
   auto pool_res = pike::OffloadPool::Create(loop, 2);
   REQUIRE(pool_res.has_value());
@@ -2333,7 +2370,7 @@ TEST_CASE(
       loop,
       {.workspace_root = workspace.Path(), .offload_pool = pool_res->get()}};
 
-  // 1. Offloaded write -> edit (unified diff) -> apply_patch -> read -> ls
+  // 1. Offloaded write -> edit (unified diff) -> write helper
   const std::vector<ToolCallRequest> mut_calls{
       ToolCallRequest{
           .id = "op_w",
@@ -2348,10 +2385,10 @@ TEST_CASE(
               R"json({"path":"src/calc.rs","edits":[{"old_text":"a + b","new_text":"a.saturating_add(b)"}]})json",
       },
       ToolCallRequest{
-          .id = "op_p",
-          .name = "apply_patch",
+          .id = "op_w2",
+          .name = "write",
           .arguments =
-              R"json({"patch":"*** Begin Patch\n*** Add File: src/helper.py\n+def greet(\n+    name: str,\n+) -> str:\n+    return name\n*** End Patch\n"})json",
+              R"json({"path":"src/helper.py","content":"def greet(\n    name: str,\n) -> str:\n    return name\n"})json",
       },
   };
   const std::vector<ToolOutcome> mut_out =
@@ -2364,32 +2401,21 @@ TEST_CASE(
       std::string::npos);
   CHECK(mut_out[2].success);
 
-  // 2. Concurrent offloaded read group: read + ls + repo_outline + read_symbol
+  // 2. Concurrent offloaded read group: read + ls
   const std::vector<ToolCallRequest> ro_calls{
       ToolCallRequest{.id = "op_r",
                       .name = "read",
                       .arguments = R"({"path":"src/calc.rs"})"},
       ToolCallRequest{
           .id = "op_ls", .name = "ls", .arguments = R"({"path":"src"})"},
-      ToolCallRequest{
-          .id = "op_out", .name = "repo_outline", .arguments = R"({})"},
-      ToolCallRequest{
-          .id = "op_sym",
-          .name = "read_symbol",
-          .arguments = R"({"path":"src/calc.rs","symbol":"Calc::add"})"},
   };
   const std::vector<ToolOutcome> ro_out =
       pike::test::ExecuteBatchSync(loop, pipeline, ro_calls);
-  REQUIRE(ro_out.size() == 4);
+  REQUIRE(ro_out.size() == 2);
   CHECK(ro_out[0].success);
   CHECK(ro_out[0].content.find("saturating_add") != std::string::npos);
   CHECK(ro_out[1].success);
   CHECK(ro_out[1].content.find("calc.rs") != std::string::npos);
-  CHECK(ro_out[2].success);
-  CHECK(ro_out[2].content.find("Calc::add") != std::string::npos);
-  CHECK(ro_out[2].content.find("greet") != std::string::npos);
-  CHECK(ro_out[3].success);
-  CHECK(ro_out[3].content.find("saturating_add") != std::string::npos);
 
   // 3. Fallback grep & find on OffloadPool (when rg/fd are absent from PATH) +
   // cancellation support.

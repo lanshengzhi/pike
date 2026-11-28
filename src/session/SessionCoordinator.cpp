@@ -156,17 +156,6 @@ ReadModelBase BuildInitialReadModel(
   if (config.mcp_runtime != nullptr) {
     base.mcp_servers = config.mcp_runtime->SnapshotServers();
   }
-  for (const pike::tools::BackgroundProcessInfo& proc :
-       pipeline.ListBackgroundProcesses()) {
-    base.background_processes.push_back(ReadBackgroundProcess{
-        .session_id = proc.session_id,
-        .command = proc.command,
-        .workdir = proc.workdir,
-        .tty = proc.tty,
-        .running = proc.running,
-        .exit_code = proc.exit_code,
-    });
-  }
   return base;
 }
 
@@ -271,7 +260,6 @@ void SessionCoordinator::Impl::FinishConstruction() {
     SyncRuntimeWorkspace(cwd);
   }
   AttachPipelineObservers();
-  AttachBackgroundProcessObserver();
   SyncActiveToolsFromHistory();
 }
 
@@ -365,39 +353,6 @@ void SessionCoordinator::Impl::AttachPipelineObservers() {
           self->pending_tools_added.push_back(schema);
         }
       });
-  pipeline.SetSessionSearchHandler([weak](
-                                       const pike::tools::SessionSearchQuery& q)
-                                       -> pike::Result<std::string> {
-    Impl* self = weak.Get();
-    if (self == nullptr || self->owned == nullptr ||
-        self->owned->store == nullptr) {
-      return std::string{"No persisted session store attached."};
-    }
-    const std::string ws_filter =
-        q.all_workspaces ? std::string{} : std::string{self->history.cwd()};
-    PIKE_ASSIGN_OR_RETURN(
-        std::vector<SessionSearchHit> hits,
-        self->owned->store->SearchSessions(q.query, ws_filter, q.limit));
-    if (hits.empty()) {
-      return std::string{"No matching session entries found."};
-    }
-    std::string out = "Found " + std::to_string(hits.size()) +
-                      " matching session hit" + (hits.size() == 1 ? "" : "s") +
-                      ":";
-    for (std::size_t i = 0; i < hits.size(); ++i) {
-      const SessionSearchHit& hit = hits[i];
-      out += "\n" + std::to_string(i + 1) + ". session_id=" + hit.session_id;
-      if (!hit.title.empty()) {
-        out += " | title=\"" + hit.title + "\"";
-      }
-      out += " | kind=" + hit.kind +
-             " | timestamp=" + detail::FormatIsoTimestampMs(hit.created_at_ms);
-      if (!hit.snippet.empty()) {
-        out += "\n   " + hit.snippet;
-      }
-    }
-    return out;
-  });
 }
 
 pike::tools::BashSessionEnv SessionCoordinator::Impl::BuildBashSessionEnv()

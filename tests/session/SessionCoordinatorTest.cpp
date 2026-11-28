@@ -1937,9 +1937,7 @@ TEST_CASE(
   CHECK(mcp_port.reload_cancels == 2);
 }
 
-TEST_CASE(
-    "SessionCoordinator: JSONL export and built-in session_search query "
-    "persisted SQLite FTS5 history") {
+TEST_CASE("SessionCoordinator: JSONL export persists SQLite session history") {
   auto read_text_file = [](const std::string& path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     REQUIRE(fd >= 0);
@@ -1961,14 +1959,6 @@ TEST_CASE(
   MockAdapter adapter{MockScript{
       .turns = {
           MockTurn{.events = {TextDelta{.text = "Fixed FTS5 tokenizer crash"},
-                              StreamFinished{.reason = FinishReason::kStop}}},
-          MockTurn{
-              .events = {ToolCall{.index = 0,
-                                  .id = "c_ss",
-                                  .name = "session_search",
-                                  .arguments = R"({"query":"FTS5 tokenizer"})"},
-                         StreamFinished{.reason = FinishReason::kToolCalls}}},
-          MockTurn{.events = {TextDelta{.text = "Found prior session"},
                               StreamFinished{.reason = FinishReason::kStop}}},
       }}};
 
@@ -1994,25 +1984,6 @@ TEST_CASE(
   const std::string exported = read_text_file(jsonl_path);
   CHECK(exported.find("\"pike_session_v1\"") != std::string::npos);
   CHECK(exported.find("Fixed FTS5 tokenizer crash") != std::string::npos);
-
-  // Switch to a brand-new session in the same SQLite DB and run
-  // `session_search` during a PromptRun!
-  REQUIRE(coordinator.Submit(SessionCommand{pike::session::NewSession{}})
-              .has_value());
-  REQUIRE(pike::test::SubmitPromptAndWait(
-              loop, coordinator, SubmitPrompt{"what did we fix earlier?"})
-              .has_value());
-  REQUIRE(adapter.Requests().size() == 3);
-  const auto& search_turn_req = adapter.Requests()[2];
-  bool saw_fts_hit = false;
-  for (const auto& m : search_turn_req.messages) {
-    if (m.role == pike::ai::MessageRole::kTool &&
-        m.content.find("Tokenizer Investigation") != std::string::npos &&
-        m.content.find("FTS5") != std::string::npos) {
-      saw_fts_hit = true;
-    }
-  }
-  CHECK(saw_fts_hit);
 }
 
 TEST_CASE(

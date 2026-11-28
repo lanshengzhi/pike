@@ -154,8 +154,6 @@ struct SessionCoordinator::Impl final : public PromptRunHost {
   // ---- Coordinator lifecycle & helpers ----------------------------------
   void FinishConstruction();
   void AttachPipelineObservers();
-  void AttachBackgroundProcessObserver();
-  void EnqueueBackgroundNotification(std::string message);
   [[nodiscard]] pike::tools::BashSessionEnv BuildBashSessionEnv() const;
   void SyncActiveToolsFromHistory();
   // Re-roots the runtime (user bash working directory and tool pipeline) on

@@ -75,13 +75,14 @@ bool HasActiveSchema(const ToolPipeline& pipeline, std::string_view name) {
 TEST_CASE("McpHost: empty configuration starts cleanly with zero tools") {
   EventLoop loop;
   ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
+  const std::size_t base_tools = pipeline.ToolSchemas().size();
 
   auto host = pike::test::StartMcpHostSync(loop, pipeline, McpConfig{});
   REQUIRE(host.has_value());
   CHECK(host->ServerCount() == 0);
   CHECK(host->ToolCount() == 0);
   CHECK_FALSE(host->HasTools());
-  CHECK(pipeline.ToolSchemas().size() == 16);
+  CHECK(pipeline.ToolSchemas().size() == base_tools);
 }
 
 TEST_CASE(
@@ -89,7 +90,7 @@ TEST_CASE(
     "destruction") {
   EventLoop loop;
   ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
-  REQUIRE(pipeline.ToolSchemas().size() == 16);
+  const std::size_t base_tools = pipeline.ToolSchemas().size();
 
   {
     McpConfig config;
@@ -103,7 +104,7 @@ TEST_CASE(
     CHECK(host->HasTools());
     CHECK(pipeline.HasTool("mcp__demo__echo"));
     CHECK(pipeline.HasTool("mcp__demo__fail_tool"));
-    CHECK(pipeline.ToolSchemas().size() == 18);
+    CHECK(pipeline.ToolSchemas().size() == base_tools + 2);
 
     const std::vector<ToolCallRequest> calls{ToolCallRequest{
         .id = "call_1",
@@ -120,7 +121,7 @@ TEST_CASE(
 
   CHECK_FALSE(pipeline.HasTool("mcp__demo__echo"));
   CHECK_FALSE(pipeline.HasTool("mcp__demo__fail_tool"));
-  CHECK(pipeline.ToolSchemas().size() == 16);
+  CHECK(pipeline.ToolSchemas().size() == base_tools);
 }
 
 TEST_CASE(
@@ -130,6 +131,7 @@ TEST_CASE(
   FakeMcpHttpServer server{loop};
 
   ToolPipeline pipeline{loop, {.workspace_root = "/tmp"}};
+  const std::size_t base_tools = pipeline.ToolSchemas().size();
   McpConfig config;
   config.servers.push_back(HttpServer("remote", server, ToolExposure::kDirect));
 
@@ -155,7 +157,7 @@ TEST_CASE(
   CHECK(host->ToolCount() == 0);
   CHECK_FALSE(host->HasTools());
   CHECK_FALSE(pipeline.HasTool("mcp__remote__echo"));
-  CHECK(pipeline.ToolSchemas().size() == 16);
+  CHECK(pipeline.ToolSchemas().size() == base_tools);
 
   host->Stop();
 }

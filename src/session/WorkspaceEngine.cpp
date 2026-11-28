@@ -36,9 +36,9 @@ namespace fs = std::filesystem;
 
 constexpr std::string_view kExploreSystemPrompt =
     "You are Pike's read-only Explore subagent. Investigate the codebase "
-    "quickly using read, grep, find, ls, repo_outline, read_symbol, and "
-    "session_search. Do not attempt file edits or shell mutations. Return a "
-    "concise, high-signal report with exact file:line citations.";
+    "quickly using your available read-only tools. Do not attempt file edits "
+    "or shell mutations. Return a concise, high-signal report with exact "
+    "file:line citations.";
 
 constexpr std::string_view kWorkerSystemPrompt =
     "You are Pike's Worker subagent operating in an isolated workspace. "
@@ -47,11 +47,10 @@ constexpr std::string_view kWorkerSystemPrompt =
     "modified files and verification results.";
 
 constexpr std::string_view kReviewerSystemPrompt =
-    "You are Pike's independent Reviewer subagent with a clean context. "
-    "Inspect the codebase and specification objectively, run non-destructive "
-    "verification commands if needed, and report concrete bugs, regressions, "
-    "or missing requirements ordered by severity with exact file:line "
-    "citations.";
+    "You are Pike's independent read-only Reviewer subagent with a clean "
+    "context. Inspect the codebase and specification objectively using your "
+    "available read-only tools, and report concrete bugs, regressions, or "
+    "missing requirements ordered by severity with exact file:line citations.";
 
 std::string TrimOutput(std::string_view raw) {
   const std::size_t begin = raw.find_first_not_of(" \t\r\n");
@@ -327,22 +326,15 @@ std::vector<std::string> ActiveToolsForSubagent(pike::tools::SubagentRole role,
   std::vector<std::string> tools;
   switch (role) {
     case pike::tools::SubagentRole::kExplore:
-      tools = {"read",         "grep",        "find",          "ls",
-               "repo_outline", "read_symbol", "session_search"};
+    case pike::tools::SubagentRole::kReviewer:
+      tools = {"read", "grep", "find", "ls"};
       break;
     case pike::tools::SubagentRole::kWorker:
-      tools = {"read",         "write",       "edit",           "apply_patch",
-               "exec_command", "write_stdin", "manage_process", "grep",
-               "find",         "ls",          "repo_outline",   "read_symbol"};
+      tools = {"read", "write", "edit", "bash", "grep", "find", "ls"};
       if (allow_nested_subagents) {
         tools.emplace_back("delegate_agent");
         tools.emplace_back("wait_agents");
       }
-      break;
-    case pike::tools::SubagentRole::kReviewer:
-      tools = {"read",         "grep",         "find",
-               "ls",           "repo_outline", "read_symbol",
-               "exec_command", "write_stdin",  "manage_process"};
       break;
   }
   return tools;

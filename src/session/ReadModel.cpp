@@ -329,8 +329,6 @@ void ApplyReadModelPatchInPlace(ReadModelBase& next,
         } else if constexpr (std::is_same_v<T, McpStateUpdated>) {
           next.mcp_servers = value.servers;
           next.last_mcp_status = value.status_message;
-        } else if constexpr (std::is_same_v<T, BackgroundProcessesUpdated>) {
-          next.background_processes = value.processes;
         } else if constexpr (std::is_same_v<T, SubagentStateChanged>) {
           auto it = std::find_if(
               next.active_subagents.begin(), next.active_subagents.end(),

@@ -788,8 +788,7 @@ void TuiController::OnEvent(const pike::session::ReadModelEvent& event) {
             std::is_same_v<T, pike::session::ToolPhaseChanged> ||
             std::is_same_v<T, pike::session::RecoveryRetryScheduled> ||
             std::is_same_v<T, pike::session::RecoveryRetryCountdown> ||
-            std::is_same_v<T, pike::session::RecoveryRetryStarted> ||
-            std::is_same_v<T, pike::session::BackgroundProcessesUpdated>) {
+            std::is_same_v<T, pike::session::RecoveryRetryStarted>) {
           // Projected directly in `base_`.
         } else {
           static_assert(false, "unhandled read model patch");

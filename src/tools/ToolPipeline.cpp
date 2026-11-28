@@ -7,7 +7,6 @@
 #include "ToolPipelineImpl.hpp"
 #include "ToolSearchRanker.hpp"
 #include "ToolWireSchemas.hpp"
-#include "pike/code_intel/PatchApplier.hpp"
 #include "pike/config/Settings.hpp"
 #include "pike/support/EventLoop.hpp"
 #include "pike/support/PathUtils.hpp"
@@ -62,7 +61,6 @@ ToolPipeline::Impl::Impl(pike::EventLoop& loop_ref, Config cfg)
     : loop(loop_ref),
       config(std::move(cfg)),
       procs(loop_ref),
-      pty_sessions(loop_ref),
       selection(config.selection) {
   ApplyWorkspaceRoot(std::move(config.workspace_root));
 
@@ -417,8 +415,6 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
           detail::InspectFileTarget(call.resolved_path, raw_path));
       return pike::Ok();
     }
-    case detail::ToolKind::kApplyPatch:
-      return pike::Ok();
     case detail::ToolKind::kGrep: {
       const auto& g = std::get<detail::GrepParams>(call.args);
       const std::string_view p = (g.path.has_value() && !g.path->empty())
@@ -440,30 +436,8 @@ pike::Status ToolPipeline::Impl::ResolveCallTargets(
                                      : std::string_view{"."};
       return resolve_target(p);
     }
-    case detail::ToolKind::kExecCommand: {
-      const auto& ex = std::get<detail::ExecCommandArgs>(call.args);
-      const std::string_view p =
-          (ex.workdir.has_value() && !ex.workdir->empty())
-              ? std::string_view{*ex.workdir}
-              : std::string_view{"."};
-      return resolve_target(p);
-    }
-    case detail::ToolKind::kRepoOutline: {
-      const auto& ro = std::get<detail::RepoOutlineArgs>(call.args);
-      const std::string_view p = (ro.path.has_value() && !ro.path->empty())
-                                     ? std::string_view{*ro.path}
-                                     : std::string_view{"."};
-      return resolve_target(p);
-    }
-    case detail::ToolKind::kReadSymbol: {
-      const auto& rs = std::get<detail::ReadSymbolArgs>(call.args);
-      return resolve_target(rs.path);
-    }
     case detail::ToolKind::kBash:
-    case detail::ToolKind::kSessionSearch:
     case detail::ToolKind::kToolSearch:
-    case detail::ToolKind::kWriteStdin:
-    case detail::ToolKind::kManageProcess:
     case detail::ToolKind::kDelegateAgent:
     case detail::ToolKind::kWaitAgents:
       return pike::Ok();
@@ -614,8 +588,8 @@ bool IsReadOnlyCall(const detail::ValidatedCall& call) noexcept {
 
 // Reusable coroutine awaiter bridging any `pike::AsyncOp`-returning tool
 // starter (`DynamicTool::start`, `ProcDriver::Spawn`, `StartGrep`/`StartFind`,
-// `PtySessionManager`, subagent handlers) with `CancelToken` propagation and
-// RAII destructor cancellation.
+// subagent handlers) with `CancelToken` propagation and RAII destructor
+// cancellation.
 template <typename StartFn>
 class AsyncToolAwaiter {
  public:
@@ -906,59 +880,6 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunDynamicTool(
       std::move(token));
 }
 
-pike::Task<ToolOutcome> ToolPipeline::Impl::RunSymbolTool(
-    pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
-    pike::CancelToken token) {
-  Impl* impl = owner.Get();
-  if (impl == nullptr) {
-    co_return CancelledOutcome(call.request);
-  }
-  const bool is_outline = (call.spec->kind == detail::ToolKind::kRepoOutline);
-  if (impl->config.offload_pool == nullptr) {
-    co_return is_outline
-        ? detail::ExecuteRepoOutline(
-              call.request, std::get<detail::RepoOutlineArgs>(call.args),
-              call.resolved_path, &impl->symbol_cache)
-        : detail::ExecuteReadSymbol(call.request,
-                                    std::get<detail::ReadSymbolArgs>(call.args),
-                                    call.resolved_path, &impl->symbol_cache);
-  }
-  struct OffloadedSymbolResult {
-    ToolOutcome outcome{};
-    pike::code_intel::SymbolCache cache{};
-  };
-  ToolCallRequest req = call.request;
-  detail::ValidatedArgs args = call.args;
-  std::string resolved = call.resolved_path;
-  pike::code_intel::SymbolCache cache_snapshot = impl->symbol_cache;
-  pike::Result<OffloadedSymbolResult> res =
-      co_await impl->config.offload_pool->Run(
-          [is_outline, req, args = std::move(args),
-           resolved = std::move(resolved),
-           cache = std::move(cache_snapshot)]() mutable
-              -> pike::Result<OffloadedSymbolResult> {
-            ToolOutcome outcome =
-                is_outline ? detail::ExecuteRepoOutline(
-                                 req, std::get<detail::RepoOutlineArgs>(args),
-                                 resolved, &cache)
-                           : detail::ExecuteReadSymbol(
-                                 req, std::get<detail::ReadSymbolArgs>(args),
-                                 resolved, &cache);
-            return OffloadedSymbolResult{.outcome = std::move(outcome),
-                                         .cache = std::move(cache)};
-          },
-          std::move(token));
-  if (!res.has_value()) {
-    co_return res.error().code == pike::ErrorCode::kCancelled
-        ? CancelledOutcome(call.request)
-        : detail::FailOutcome(call.request, std::move(res.error()));
-  }
-  if (Impl* cur = owner.Get()) {
-    cur->symbol_cache.MergeFrom(res->cache);
-  }
-  co_return std::move(res->outcome);
-}
-
 pike::Task<ToolOutcome> ToolPipeline::Impl::RunSearchTool(
     pike::WeakHandle<Impl> owner, const detail::ValidatedCall& call,
     const BashSessionEnv& bash_env, pike::CancelToken token) {
@@ -1111,49 +1032,9 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
             return detail::ExecuteEdit(req, args, resolved, max_read, auth_id);
           });
 
-    case detail::ToolKind::kApplyPatch:
-      co_return co_await RunMaybeOffloaded(
-          pool, call.request, std::move(token),
-          [req = call.request,
-           patch = std::get<detail::ApplyPatchArgs>(call.args).patch,
-           ws_root =
-               impl->config.workspace_root]() -> pike::Result<ToolOutcome> {
-            auto applied =
-                pike::code_intel::PatchApplier::Apply(patch, ws_root);
-            return applied.has_value()
-                       ? detail::OkOutcome(req, std::move(applied->summary))
-                       : detail::FailOutcome(req, std::move(applied.error()));
-          });
-
-    case detail::ToolKind::kRepoOutline:
-    case detail::ToolKind::kReadSymbol:
-      co_return co_await RunSymbolTool(std::move(owner), call,
-                                       std::move(token));
-
-    case detail::ToolKind::kSessionSearch: {
-      const auto& args = std::get<detail::SessionSearchArgs>(call.args);
-      if (!impl->config.session_search_handler) {
-        co_return detail::OkOutcome(call.request,
-                                    "No session store configured.");
-      }
-      auto res = impl->config.session_search_handler(SessionSearchQuery{
-          .query = args.query,
-          .all_workspaces = args.all_workspaces,
-          .limit = static_cast<std::size_t>(args.limit),
-      });
-      co_return res.has_value()
-          ? detail::OkOutcome(call.request, std::move(*res))
-          : detail::FailOutcome(call.request, std::move(res.error()));
-    }
-
     case detail::ToolKind::kToolSearch:
       co_return impl->ExecuteToolSearch(
           call.request, std::get<detail::ToolSearchArgs>(call.args));
-
-    case detail::ToolKind::kManageProcess:
-      co_return impl->pty_sessions.ExecuteManageProcess(
-          call.request, std::get<detail::ManageProcessArgs>(call.args),
-          impl->config);
 
     case detail::ToolKind::kGrep:
     case detail::ToolKind::kFind:
@@ -1166,26 +1047,6 @@ pike::Task<ToolOutcome> ToolPipeline::Impl::RunToolBody(
           [owner = std::move(owner), &call,
            &bash_env](SingleToolCallback done) -> pike::AsyncOp {
             return StartBashProcess(owner, call, bash_env, std::move(done));
-          },
-          std::move(token));
-
-    case detail::ToolKind::kExecCommand:
-      co_return co_await AwaitAsyncTool(
-          call.request,
-          [impl, &call, &bash_env](SingleToolCallback done) -> pike::AsyncOp {
-            return impl->pty_sessions.StartExecCommand(
-                call.request, std::get<detail::ExecCommandArgs>(call.args),
-                call.resolved_path, impl->config, bash_env, std::move(done));
-          },
-          std::move(token));
-
-    case detail::ToolKind::kWriteStdin:
-      co_return co_await AwaitAsyncTool(
-          call.request,
-          [impl, &call, &bash_env](SingleToolCallback done) -> pike::AsyncOp {
-            return impl->pty_sessions.StartWriteStdin(
-                call.request, std::get<detail::WriteStdinArgs>(call.args),
-                impl->config, bash_env, std::move(done));
           },
           std::move(token));
 
@@ -1438,24 +1299,10 @@ void ToolPipeline::SetToolsActivatedObserver(ToolsActivatedObserver observer) {
   impl_->config.tools_activated_observer = std::move(observer);
 }
 
-void ToolPipeline::SetSessionSearchHandler(SessionSearchHandler handler) {
-  impl_->config.session_search_handler = std::move(handler);
-}
-
-void ToolPipeline::SetBackgroundProcessObserver(
-    BackgroundProcessObserver observer) {
-  impl_->config.background_process_observer = std::move(observer);
-}
-
 void ToolPipeline::SetSubagentHandlers(SubagentDelegateHandler delegate_handler,
                                        SubagentWaitHandler wait_handler) {
   impl_->config.subagent_delegate_handler = std::move(delegate_handler);
   impl_->config.subagent_wait_handler = std::move(wait_handler);
-}
-
-std::vector<BackgroundProcessInfo> ToolPipeline::ListBackgroundProcesses()
-    const {
-  return impl_->pty_sessions.ListBackgroundProcesses();
 }
 
 void ToolPipeline::UpdateWorkspaceRoot(std::string workspace_root) {

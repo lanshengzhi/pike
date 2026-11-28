@@ -1,15 +1,12 @@
 #include "pike/support/ProcDriver.hpp"
 
 #include <sys/epoll.h>
-#include <sys/ioctl.h>
 #ifdef __linux__
-#include <pty.h>
 #include <sys/prctl.h>
 #endif
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <termios.h>
 
 #include <csignal>
 #include <fcntl.h>
@@ -531,65 +528,44 @@ ProcDriver::~ProcDriver() {
 namespace {
 
 [[noreturn]] void ExecInChild(
-    int pty_slave_fd, int pty_master_close_a, int pty_master_close_b,
     int in_read_fd, int out_write_fd, int err_write_fd, int exec_write_fd,
     pid_t parent_pid, const CaughtSignals& caught_signals,
     const sigset_t* saved_sigmask,
     const std::optional<std::string>& working_directory, char* const* argv_ptrs,
     char** envp_ptrs) {
   // Child: only async-signal-safe setup, no allocation, then exec.
-  if (pty_master_close_a >= 0) {
-    close(pty_master_close_a);
-  }
-  if (pty_master_close_b >= 0) {
-    close(pty_master_close_b);
-  }
   setsid();
-  if (pty_slave_fd >= 0) {
-    (void)::ioctl(pty_slave_fd, TIOCSCTTY, 0);
-    dup2(pty_slave_fd, STDIN_FILENO);
-    dup2(pty_slave_fd, STDOUT_FILENO);
-    dup2(pty_slave_fd, STDERR_FILENO);
-    if (pty_slave_fd > STDERR_FILENO) {
-      close(pty_slave_fd);
+  if (in_read_fd >= 0) {
+    dup2(in_read_fd, STDIN_FILENO);
+    if (in_read_fd != STDIN_FILENO) {
+      close(in_read_fd);
     }
-    const int tty_flags = fcntl(STDIN_FILENO, F_GETFL);
-    if (tty_flags >= 0) {
-      fcntl(STDIN_FILENO, F_SETFL, tty_flags & ~O_NONBLOCK);
+    // The pipe ends were created O_NONBLOCK for the parent's end; the
+    // child's stdin must stay blocking so its reads never see EAGAIN.
+    const int in_flags = fcntl(STDIN_FILENO, F_GETFL);
+    if (in_flags >= 0) {
+      fcntl(STDIN_FILENO, F_SETFL, in_flags & ~O_NONBLOCK);
     }
   } else {
-    if (in_read_fd >= 0) {
-      dup2(in_read_fd, STDIN_FILENO);
-      if (in_read_fd != STDIN_FILENO) {
-        close(in_read_fd);
-      }
-      // The pipe ends were created O_NONBLOCK for the parent's end; the
-      // child's stdin must stay blocking so its reads never see EAGAIN.
-      const int in_flags = fcntl(STDIN_FILENO, F_GETFL);
-      if (in_flags >= 0) {
-        fcntl(STDIN_FILENO, F_SETFL, in_flags & ~O_NONBLOCK);
-      }
-    } else {
-      const int null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-      if (null_fd >= 0) {
-        dup2(null_fd, STDIN_FILENO);
-        if (null_fd != STDIN_FILENO) {
-          close(null_fd);
-        }
+    const int null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (null_fd >= 0) {
+      dup2(null_fd, STDIN_FILENO);
+      if (null_fd != STDIN_FILENO) {
+        close(null_fd);
       }
     }
-    dup2(out_write_fd, STDOUT_FILENO);
-    dup2(err_write_fd, STDERR_FILENO);
-    // Pipe write ends were created O_NONBLOCK for the parent; the child's
-    // stdio must stay blocking so its writes never see EAGAIN.
-    const int out_flags = fcntl(STDOUT_FILENO, F_GETFL);
-    if (out_flags >= 0) {
-      fcntl(STDOUT_FILENO, F_SETFL, out_flags & ~O_NONBLOCK);
-    }
-    const int err_flags = fcntl(STDERR_FILENO, F_GETFL);
-    if (err_flags >= 0) {
-      fcntl(STDERR_FILENO, F_SETFL, err_flags & ~O_NONBLOCK);
-    }
+  }
+  dup2(out_write_fd, STDOUT_FILENO);
+  dup2(err_write_fd, STDERR_FILENO);
+  // Pipe write ends were created O_NONBLOCK for the parent; the child's
+  // stdio must stay blocking so its writes never see EAGAIN.
+  const int out_flags = fcntl(STDOUT_FILENO, F_GETFL);
+  if (out_flags >= 0) {
+    fcntl(STDOUT_FILENO, F_SETFL, out_flags & ~O_NONBLOCK);
+  }
+  const int err_flags = fcntl(STDERR_FILENO, F_GETFL);
+  if (err_flags >= 0) {
+    fcntl(STDERR_FILENO, F_SETFL, err_flags & ~O_NONBLOCK);
   }
 #ifdef __linux__
   // Orphan backstop for abrupt parent death (SIGKILL, OOM, crash): pdeathsig
@@ -703,44 +679,10 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   OwnedPipe out_pipe;
   OwnedPipe err_pipe;
   OwnedPipe in_pipe;
-  OwnedPipe pty_pair;   // read_fd = master_read, write_fd = slave
-  OwnedPipe pty_write;  // read_fd unused, write_fd = dup'd master_write
-  if (config.allocate_pty) {
-    struct winsize ws{};
-    ws.ws_col = config.pty_cols > 0 ? config.pty_cols : std::uint16_t{120};
-    ws.ws_row = config.pty_rows > 0 ? config.pty_rows : std::uint16_t{40};
-    int master_fd = -1;
-    int slave_fd = -1;
-    if (::openpty(&master_fd, &slave_fd, nullptr, nullptr, &ws) != 0) {
-      const int err = errno;
-      return Fail(ErrorCode::kIoError,
-                  std::string{"ProcDriver::Spawn openpty failed: "} +
-                      std::strerror(err))
-          .WithSysOrHttpCode(err);
-    }
-    pty_pair.read_fd = master_fd;
-    pty_pair.write_fd = slave_fd;
-    (void)::fcntl(pty_pair.read_fd, F_SETFD, FD_CLOEXEC);
-    (void)::fcntl(pty_pair.write_fd, F_SETFD, FD_CLOEXEC);
-    const int mflags = ::fcntl(pty_pair.read_fd, F_GETFL);
-    if (mflags >= 0) {
-      (void)::fcntl(pty_pair.read_fd, F_SETFL, mflags | O_NONBLOCK);
-    }
-    const int dup_master = ::fcntl(pty_pair.read_fd, F_DUPFD_CLOEXEC, 0);
-    if (dup_master < 0) {
-      const int err = errno;
-      return Fail(ErrorCode::kIoError,
-                  std::string{"ProcDriver::Spawn dup pty master failed: "} +
-                      std::strerror(err))
-          .WithSysOrHttpCode(err);
-    }
-    pty_write.write_fd = dup_master;
-  } else {
-    PIKE_ASSIGN_OR_RETURN(out_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
-    PIKE_ASSIGN_OR_RETURN(err_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
-    if (config.stdin_pipe) {
-      PIKE_ASSIGN_OR_RETURN(in_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
-    }
+  PIKE_ASSIGN_OR_RETURN(out_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
+  PIKE_ASSIGN_OR_RETURN(err_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
+  if (config.stdin_pipe) {
+    PIKE_ASSIGN_OR_RETURN(in_pipe, MakePipe(O_NONBLOCK | O_CLOEXEC));
   }
   // CLOEXEC makes a successful exec close this end; the child writes its
   // exec errno here when execvp fails. Non-blocking so the confirmation can
@@ -773,8 +715,7 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
 
   const pid_t pid = fork();
   if (pid == 0) {
-    ExecInChild(pty_pair.write_fd, pty_pair.read_fd, pty_write.write_fd,
-                in_pipe.read_fd, out_pipe.write_fd, err_pipe.write_fd,
+    ExecInChild(in_pipe.read_fd, out_pipe.write_fd, err_pipe.write_fd,
                 exec_pipe.write_fd, parent_pid, caught_signals,
                 sigmask_saved ? &saved_signals : nullptr,
                 config.working_directory, argv_ptrs.data(),
@@ -790,9 +731,7 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
         .WithSysOrHttpCode(fork_errno);
   }
 
-  // The child holds its own copies; the parent only reads/writes master or pipe
-  // ends.
-  CloseFd(pty_pair.write_fd);
+  // The child holds its own copies; the parent only reads/writes its pipe ends.
   CloseFd(out_pipe.write_fd);
   CloseFd(err_pipe.write_fd);
   CloseFd(exec_pipe.write_fd);
@@ -820,17 +759,10 @@ Result<OpId> ProcDriver::Spawn(std::vector<std::string> argv,
   child->executable = argv[0];
   child->state = ChildState::kConfirmingExec;
   child->exec_read = exec_pipe.Release().read_fd;
-  if (config.allocate_pty) {
-    child->out_read = pty_pair.Release().read_fd;
-    child->err_read = -1;
-    child->err_eof = true;
-    child->in_write = pty_write.Release().write_fd;
-  } else {
-    child->out_read = out_pipe.Release().read_fd;
-    child->err_read = err_pipe.Release().read_fd;
-    if (config.stdin_pipe) {
-      child->in_write = in_pipe.Release().write_fd;
-    }
+  child->out_read = out_pipe.Release().read_fd;
+  child->err_read = err_pipe.Release().read_fd;
+  if (config.stdin_pipe) {
+    child->in_write = in_pipe.Release().write_fd;
   }
   child->op = op;
   child->config = std::move(config);
@@ -896,13 +828,13 @@ Result<std::size_t> ProcDriver::WriteStdin(OpId op, std::string_view data) {
   }
   Child& child = *it->second;
   if (child.in_write < 0) {
-    if (child.config.stdin_pipe || child.config.allocate_pty) {
+    if (child.config.stdin_pipe) {
       return Fail(ErrorCode::kCancelled,
                   "ProcDriver::WriteStdin: child stdin is closed");
     }
     return Fail(ErrorCode::kInvalidArgument,
                 "ProcDriver::WriteStdin: operation was not spawned with "
-                "stdin_pipe or allocate_pty");
+                "stdin_pipe");
   }
 
   std::size_t written = 0;
@@ -923,7 +855,7 @@ Result<std::size_t> ProcDriver::WriteStdin(OpId op, std::string_view data) {
       }
       break;
     }
-    if (n < 0 && (errno == EPIPE || errno == EIO)) {
+    if (n < 0 && errno == EPIPE) {
       // The child closed its stdin (or exited): EOF-equivalent, and the
       // remaining bytes are undeliverable. If exec confirmation is still
       // pending and already carries an exec/chdir errno, surface that
@@ -962,10 +894,10 @@ Status ProcDriver::SetStdinWritableCallback(OpId op,
     return Fail(ErrorCode::kNotFound,
                 "ProcDriver::SetStdinWritableCallback: unknown operation");
   }
-  if (!it->second->config.stdin_pipe && !it->second->config.allocate_pty) {
+  if (!it->second->config.stdin_pipe) {
     return Fail(ErrorCode::kInvalidArgument,
                 "ProcDriver::SetStdinWritableCallback: operation was not "
-                "spawned with stdin_pipe or allocate_pty");
+                "spawned with stdin_pipe");
   }
   it->second->on_stdin_writable = std::move(callback);
   return Ok();
@@ -978,67 +910,6 @@ Status ProcDriver::CloseStdin(OpId op) {
                 "ProcDriver::CloseStdin: unknown operation");
   }
   CloseChildStdin(op);
-  return Ok();
-}
-
-Status ProcDriver::ResizePty(OpId op, std::uint16_t cols, std::uint16_t rows) {
-  const auto it = children_.find(op);
-  if (it == children_.end()) {
-    return Fail(ErrorCode::kNotFound,
-                "ProcDriver::ResizePty: unknown operation");
-  }
-  Child& child = *it->second;
-  if (!child.config.allocate_pty) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "ProcDriver::ResizePty: operation was not spawned with "
-                "allocate_pty");
-  }
-  if (cols == 0 || rows == 0) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "ProcDriver::ResizePty: cols and rows must be > 0");
-  }
-  const int pty_fd = child.out_read >= 0 ? child.out_read : child.in_write;
-  if (pty_fd < 0) {
-    return Fail(ErrorCode::kCancelled,
-                "ProcDriver::ResizePty: PTY master is closed");
-  }
-  struct winsize ws{};
-  ws.ws_col = cols;
-  ws.ws_row = rows;
-  if (::ioctl(pty_fd, TIOCSWINSZ, &ws) != 0) {
-    const int err = errno;
-    return Fail(ErrorCode::kIoError,
-                std::string{"ProcDriver::ResizePty: "} + std::strerror(err))
-        .WithSysOrHttpCode(err);
-  }
-  child.config.pty_cols = cols;
-  child.config.pty_rows = rows;
-  return Ok();
-}
-
-Status ProcDriver::SendSignal(OpId op, int sig) {
-  const auto it = children_.find(op);
-  if (it == children_.end()) {
-    return Fail(ErrorCode::kNotFound,
-                "ProcDriver::SendSignal: unknown operation");
-  }
-  if (sig <= 0) {
-    return Fail(ErrorCode::kInvalidArgument,
-                "ProcDriver::SendSignal: invalid signal number");
-  }
-  Child& child = *it->second;
-  if (::kill(-child.pid, sig) != 0) {
-    if (errno == ESRCH && ::kill(child.pid, sig) == 0) {
-      return Ok();
-    }
-    if (errno == ESRCH) {
-      return Ok();
-    }
-    const int err = errno;
-    return Fail(ErrorCode::kIoError,
-                std::string{"ProcDriver::SendSignal: "} + std::strerror(err))
-        .WithSysOrHttpCode(err);
-  }
   return Ok();
 }
 

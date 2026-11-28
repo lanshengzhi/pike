@@ -2,7 +2,7 @@
 
 [![verification](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml/badge.svg)](https://github.com/lanshengzhi/pike/actions/workflows/verify.yml)
 
-**pike** is a deterministic, standalone, Linux-native C++23 coding-agent runtime ([ADR-0001](docs/adr/0001-single-threaded-epoll-coroutines-and-offload-pool.md)). It combines a single-threaded `epoll` reactor, zero-exception `Task<T>` coroutines, an `eventfd`-backed `OffloadPool`, direct multi-provider streaming, a multi-session `WorkspaceEngine` with isolated subagents, cache-monotonic context compilation, SQLite WAL session persistence with full-text search, interactive PTY sessions, `tree-sitter` symbol navigation, MCP (`stdio` and Streamable HTTP), a standard ACP JSON-RPC 2.0 server (`pike acp`), an optional local `AF_UNIX` daemon (`pike daemon` / `--connect`), and a differential TUI ([ADR-0004](docs/adr/0004-line-buffered-differential-terminal-renderer.md)).
+**pike** is a deterministic, standalone, Linux-native C++23 coding-agent runtime ([ADR-0001](docs/adr/0001-single-threaded-epoll-coroutines-and-offload-pool.md)). It combines a single-threaded `epoll` reactor, zero-exception `Task<T>` coroutines, an `eventfd`-backed `OffloadPool`, direct multi-provider streaming, a multi-session `WorkspaceEngine` with isolated subagents, cache-monotonic context compilation, SQLite WAL session persistence with full-text search, MCP (`stdio` and Streamable HTTP), a standard ACP JSON-RPC 2.0 server (`pike acp`), an optional local `AF_UNIX` daemon (`pike daemon` / `--connect`), and a differential TUI ([ADR-0004](docs/adr/0004-line-buffered-differential-terminal-renderer.md)).
 
 ## Requirements
 

@@ -75,12 +75,12 @@ expect_fail(
     "utf8proc.h",
 )
 expect_fail(
-    "public header rejects tree_sitter/api.h and linux/landlock.h",
+    "public header rejects third-party C headers",
     rules.check_header_hygiene(
-        "include/pike/code_intel/SymbolIndex.hpp",
-        '#pragma once\n#include <tree_sitter/api.h>\n',
+        "include/pike/tools/ToolPipeline.hpp",
+        '#pragma once\n#include <sqlite3.h>\n',
     ),
-    "tree_sitter/api.h",
+    "sqlite3.h",
 )
 expect_fail(
     "public support header rejects linux/landlock.h",
@@ -212,41 +212,6 @@ expect_fail(
     "pike_tools must not include",
 )
 expect_pass(
-    "pike_code_intel may include pike_support, and pike_tools may include pike_code_intel",
-    rules.check_source_layering(
-        "src/code_intel/SymbolIndex.cpp",
-        '#include "pike/support/Result.hpp"\n',
-    )
-    + rules.check_source_layering(
-        "src/tools/ToolPipeline.cpp",
-        '#include "pike/code_intel/SymbolIndex.hpp"\n',
-    ),
-)
-expect_fail(
-    "pike_code_intel must not include pike_tools or pike_ai or pike_config",
-    rules.check_source_layering(
-        "src/code_intel/SymbolIndex.cpp",
-        '#include "pike/tools/ToolPipeline.hpp"\n',
-    ),
-    "pike_code_intel must not include",
-)
-expect_fail(
-    "pike_support must not include pike_code_intel",
-    rules.check_source_layering(
-        "src/support/ProcDriver.cpp",
-        '#include "pike/code_intel/SymbolIndex.hpp"\n',
-    ),
-    "pike_support must not include",
-)
-expect_fail(
-    "pike_session must not include pike_code_intel",
-    rules.check_source_layering(
-        "src/session/WorkspaceEngine.cpp",
-        '#include "pike/code_intel/SymbolIndex.hpp"\n',
-    ),
-    "pike_session must not include",
-)
-expect_pass(
     "ArchitectureBoundary.cmake layer DAG matches LAYER_ALLOWED_PIKE_SUBDIRS",
     rules.check_cmake_layer_dag_sync(
         "cmake/ArchitectureBoundary.cmake",
@@ -262,9 +227,8 @@ expect_fail(
                 'set(_allowed_pike_support "")',
                 "set(_allowed_pike_config pike_support)",
                 "set(_allowed_pike_ai pike_support)",
-                "set(_allowed_pike_code_intel pike_support)",
-                "set(_allowed_pike_tools pike_support pike_config pike_ai pike_code_intel)",
-                "set(_allowed_pike_session pike_support pike_config pike_ai pike_code_intel pike_tools)",
+                "set(_allowed_pike_tools pike_support pike_config pike_ai pike_session)",
+                "set(_allowed_pike_session pike_support pike_config pike_ai pike_tools)",
                 "set(_allowed_pike_frontend pike_support pike_config pike_ai pike_tools pike_session)",
                 "set(_allowed_pike_cli pike_support pike_config pike_ai pike_tools pike_session pike_frontend)",
                 "set(_allowed_pike_tui pike_support pike_config pike_ai pike_tools pike_session pike_frontend)",
@@ -279,12 +243,11 @@ expect_pass(
         "cmake/ArchitectureBoundary.cmake",
         "\n".join(
             [
-                "# set(_allowed_pike_session pike_support pike_code_intel)",
+                "# set(_allowed_pike_tools pike_support pike_session)",
                 'set(_allowed_pike_support "")  # root layer',
                 "set(_allowed_pike_config pike_support)",
                 "set(_allowed_pike_ai pike_support)",
-                "set(_allowed_pike_code_intel pike_support)",
-                "set(_allowed_pike_tools pike_support pike_config pike_ai pike_code_intel)",
+                "set(_allowed_pike_tools pike_support pike_config pike_ai)",
                 "set(_allowed_pike_session pike_support pike_config pike_ai pike_tools)",
                 "set(_allowed_pike_frontend pike_support pike_config pike_ai pike_tools pike_session)",
                 "set(_allowed_pike_cli pike_support pike_config pike_ai pike_tools pike_session pike_frontend)",
@@ -302,8 +265,7 @@ expect_fail(
                 'set(_allowed_pike_support "")',
                 "set(_allowed_pike_config pike_support)",
                 "set(_allowed_pike_ai pike_support)",
-                "set(_allowed_pike_code_intel pike_support)",
-                "set(_allowed_pike_tools pike_support pike_config pike_ai pike_code_intel)",
+                "set(_allowed_pike_tools pike_support pike_config pike_ai)",
                 "set(_allowed_pike_session pike_support pike_config pike_ai pike_tools)",
                 "set(_allowed_pike_session pike_support pike_config pike_ai pike_tools)",
                 "set(_allowed_pike_frontend pike_support pike_config pike_ai pike_tools pike_session)",
@@ -315,9 +277,9 @@ expect_fail(
     "duplicate _allowed_pike_session",
 )
 expect_fail(
-    "src/code_intel must not call RunUntil",
+    "src/tools must not call RunUntil",
     rules.check_no_run_until(
-        "src/code_intel/LspDiagnosticsBridge.cpp",
+        "src/tools/ToolPipeline.cpp",
         'void f(EventLoop& loop, OpId op) { (void)loop.RunUntil(op, EventLoop::Now()); }\n',
     ),
     "forbidden EventLoop::RunUntil",

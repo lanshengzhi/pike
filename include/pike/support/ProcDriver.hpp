@@ -108,12 +108,6 @@ class ProcDriver {
     // then inserts or replaces each (key, value) pair.
     std::vector<std::pair<std::string, std::string>> env_set{};
     std::vector<std::string> env_unset{};
-    // When true, allocates a pseudo-terminal via openpty(): the child runs as
-    // a session leader attached to the controlling slave TTY (stdin/stdout/
-    // stderr unified), and the parent reads/writes the non-blocking PTY master.
-    bool allocate_pty{false};
-    std::uint16_t pty_cols{120};
-    std::uint16_t pty_rows{40};
   };
 
   // Invoked on the reactor thread with each captured chunk as it arrives.
@@ -186,14 +180,6 @@ class ProcDriver {
   // Closes the child's stdin (EOF). Idempotent: closing an already closed or
   // absent stdin pipe is a no-op. Unknown operations fail with kNotFound.
   [[nodiscard]] Status CloseStdin(OpId op);
-
-  // Resizes the PTY window (`TIOCSWINSZ`) for a child spawned with
-  // `allocate_pty = true`.
-  [[nodiscard]] Status ResizePty(OpId op, std::uint16_t cols,
-                                 std::uint16_t rows);
-
-  // Sends `sig` to the child's process group (`-pgid`, falling back to `pid`).
-  [[nodiscard]] Status SendSignal(OpId op, int sig);
 
   // Cancels every in-flight child (honoring each child's termination_grace).
   // Returns how many operations were cancelled. Completions arrive through

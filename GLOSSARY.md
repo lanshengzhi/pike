@@ -146,14 +146,6 @@ _Avoid_: Idle, finished flag
 The ordered validation, path-resolution, scheduling, execution, and result-normalization sequence applied to every tool call batch.
 _Avoid_: Ad-hoc tool callback, unguarded parallel dispatch
 
-**Interactive Process Session**:
-A managed terminal or background child process that yields incremental output within bounded time budgets, retains long-running state across turns, and notifies the session when background work completes.
-_Avoid_: Orphaned background shell, blocking subprocess wrapper
-
-**Symbol Index**:
-The structural code-intelligence index that extracts file outlines and named symbol definitions so the agent can navigate declarations and read targeted symbol bodies without loading whole source files.
-_Avoid_: Whole-file text dump, external indexing daemon
-
 **Tool Schema**:
 The model-facing declaration of a tool's name, description, and argument shape, carried in every Inference Request; a built-in tool's schema is derived from its Wire Struct, and a remote server's is taken as received.
 _Avoid_: Function signature, JSON blob, tool descriptor

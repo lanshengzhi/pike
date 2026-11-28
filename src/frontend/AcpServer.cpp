@@ -876,8 +876,7 @@ struct AcpServer::Impl {
                                std::is_same_v<T, SessionSettingsChanged> ||
                                std::is_same_v<T, SessionExported> ||
                                std::is_same_v<T, ResourcesReloaded> ||
-                               std::is_same_v<T, McpStateUpdated> ||
-                               std::is_same_v<T, BackgroundProcessesUpdated>) {
+                               std::is_same_v<T, McpStateUpdated>) {
             (void)p;
           } else {
             static_assert(false, "unhandled ACP patch");

@@ -69,7 +69,7 @@ struct ToolSelectionOptions {
 
 // Resolves a `config.json` `default_tools` entry list against the canonical
 // built-in `ToolSpec` table (expanding modifier-only lists like `["+mcp__x"]`
-// against all `kDirect` built-in tools).
+// against the default-active built-in tools).
 [[nodiscard]] std::vector<std::string> ResolveDefaultTools(
     const std::vector<std::string>& entries);
 
@@ -126,31 +126,6 @@ struct ToolOutputChunk {
   std::string text{};
 };
 
-// Query parameters passed to the session-search hook registered by
-// `pike_session` so `pike_tools` never depends upward on `pike_session`.
-struct SessionSearchQuery {
-  std::string query{};
-  bool all_workspaces{false};
-  std::size_t limit{10};
-};
-
-struct BackgroundProcessInfo {
-  std::string session_id{};
-  std::string command{};
-  std::string workdir{};
-  bool tty{true};
-  bool running{true};
-  int exit_code{-1};
-  bool operator==(const BackgroundProcessInfo&) const = default;
-};
-
-struct BackgroundProcessCompletion {
-  std::string session_id{};
-  std::string command{};
-  int exit_code{-1};
-  std::string output_tail{};
-};
-
 enum class SubagentRole : std::uint8_t {
   kExplore = 0,
   kWorker,
@@ -203,11 +178,6 @@ class ToolPipeline {
   using OutputObserver = std::function<void(const ToolOutputChunk&)>;
   using ToolsActivatedObserver =
       std::function<void(std::vector<pike::ai::ToolSchema>)>;
-  using SessionSearchHandler =
-      std::function<pike::Result<std::string>(const SessionSearchQuery&)>;
-  using BackgroundProcessObserver = std::function<void(
-      const std::vector<BackgroundProcessInfo>& active_processes,
-      const std::optional<BackgroundProcessCompletion>& completed)>;
   using SubagentDelegateCallback =
       std::move_only_function<void(pike::Result<SubagentRunResult>)>;
   using SubagentDelegateHandler = std::function<pike::AsyncOp(
@@ -230,8 +200,6 @@ class ToolPipeline {
     ExecutionObserver observer{};
     OutputObserver output_observer{};
     ToolsActivatedObserver tools_activated_observer{};
-    SessionSearchHandler session_search_handler{};
-    BackgroundProcessObserver background_process_observer{};
     SubagentDelegateHandler subagent_delegate_handler{};
     SubagentWaitHandler subagent_wait_handler{};
     pike::OffloadPool* offload_pool{nullptr};
@@ -279,13 +247,8 @@ class ToolPipeline {
   void SetExecutionObserver(ExecutionObserver observer);
   void SetOutputObserver(OutputObserver observer);
   void SetToolsActivatedObserver(ToolsActivatedObserver observer);
-  void SetSessionSearchHandler(SessionSearchHandler handler);
-  void SetBackgroundProcessObserver(BackgroundProcessObserver observer);
   void SetSubagentHandlers(SubagentDelegateHandler delegate_handler,
                            SubagentWaitHandler wait_handler);
-
-  [[nodiscard]] std::vector<BackgroundProcessInfo> ListBackgroundProcesses()
-      const;
 
   // Re-roots the pipeline when the session's workspace changes (settings
   // reload, project trust, cross-cwd resume): re-canonicalizes

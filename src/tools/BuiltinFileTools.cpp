@@ -2,7 +2,6 @@
 
 #include "BuiltinSearchTools.hpp"
 #include "UnifiedDiff.hpp"
-#include "pike/code_intel/SymbolIndex.hpp"
 #include "pike/support/ImageUtils.hpp"
 #include "pike/support/UniqueFd.hpp"
 
@@ -897,61 +896,6 @@ pike::EventLoop::Milliseconds BashTimeout(const BashArgs& args,
     return pike::EventLoop::Milliseconds{std::max<std::int64_t>(1, ms)};
   }
   return config.bash_default_timeout;
-}
-
-ToolOutcome ExecuteRepoOutline(const ToolCallRequest& request,
-                               const RepoOutlineArgs& args,
-                               const std::string& resolved_path,
-                               pike::code_intel::SymbolCache* cache) {
-  auto outlines = pike::code_intel::SymbolIndex::BuildRepoOutline(
-      resolved_path, static_cast<std::size_t>(args.max_files), cache);
-  if (!outlines.has_value()) {
-    return FailOutcome(request, std::move(outlines.error()));
-  }
-  if (outlines->empty()) {
-    return OkOutcome(request, "No supported source files found.");
-  }
-  std::string text;
-  for (const pike::code_intel::FileOutline& file : *outlines) {
-    if (!text.empty()) {
-      text.push_back('\n');
-    }
-    text += file.relative_path + "\n";
-    if (file.symbols.empty()) {
-      text += "  (no top-level symbols)\n";
-      continue;
-    }
-    for (const pike::code_intel::SymbolEntry& sym : file.symbols) {
-      text += "  [";
-      text.append(pike::code_intel::SymbolKindToString(sym.kind));
-      text += "] " + sym.qualified_name + " (L" +
-              std::to_string(sym.start_line) + "-L" +
-              std::to_string(sym.end_line) + ")";
-      if (!sym.signature.empty()) {
-        text += ": " + sym.signature;
-      }
-      text.push_back('\n');
-    }
-  }
-  return OkOutcome(request, std::move(text));
-}
-
-ToolOutcome ExecuteReadSymbol(const ToolCallRequest& request,
-                              const ReadSymbolArgs& args,
-                              const std::string& resolved_path,
-                              pike::code_intel::SymbolCache* cache) {
-  auto snippet = pike::code_intel::SymbolIndex::ReadSymbol(resolved_path,
-                                                           args.symbol, cache);
-  if (!snippet.has_value()) {
-    return FailOutcome(request, std::move(snippet.error()));
-  }
-  std::string text = "[";
-  text.append(pike::code_intel::SymbolKindToString(snippet->symbol.kind));
-  text += "] " + snippet->symbol.qualified_name + " (lines " +
-          std::to_string(snippet->symbol.start_line) + "-" +
-          std::to_string(snippet->symbol.end_line) + ")\n";
-  text += snippet->numbered_source;
-  return OkOutcome(request, std::move(text));
 }
 
 }  // namespace pike::tools::detail

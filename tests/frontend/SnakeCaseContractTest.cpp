@@ -339,11 +339,6 @@ TEST_CASE("Contract: Pike-owned JSON wire schemas strictly use snake_case") {
         .arguments_json = R"({"command":"echo hi"})",
         .running = true,
     });
-    base.background_processes.push_back(pike::session::ReadBackgroundProcess{
-        .session_id = "bg_1",
-        .command = "sleep 1",
-        .workdir = "/tmp",
-    });
     base.active_subagents.push_back(pike::session::ActiveSubagent{
         .agent_id = "sub_1",
         .role = "explore",
